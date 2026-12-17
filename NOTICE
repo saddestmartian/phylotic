@@ -1,0 +1,12 @@
+Phylotic
+Copyright 2026 Phylotic Contributors (saddestmartian)
+
+This product includes software licensed under the Apache License, Version 2.0.
+
+Third-party model & algorithm acknowledgements:
+- Target weights for the Qwen4-35B-A3B-MDD (.jane) release package are derived
+  from Qwen4-35B-A3B-Abliterated-v3 (Apache-2.0 / Qwen license terms apply to
+  model weights).
+- Lossless per-layer embedding storage uses DFloat11 entropy compression.
+- Exact speculative verification implements Leviathan et al. (TVD=0) rejection
+  sampling.

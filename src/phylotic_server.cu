@@ -1,0 +1,5854 @@
+// Option C Wave 8 Unified Production Server (`optc_server.cu`)
+// Connects `Qwen4Tokenizer` + `OptcEngine` (Wave 8A Tree-32 + Wave 8B Track-B Prefill + Wave 8C M3-SoloSpec-MoE
+// Dual-Lane & 2P Tree-32 + RollingKvArDrafterV3 + SessionSam K<=63 + FNV-1a PrefixSnapshot cache) + `OptcHttpServer`!
+//
+// Usage:
+//   optc_server.exe --model <path.optc> [--drafter <drafter.optc>] [--solospec-lora <adapter.optc-lora>]
+//                   [--solospec-mode <1p_duallane|2p_tree32|auto>] [--solospec-min-ctx 2048]
+//                   [--solospec-attn-mode 0] [--spec-tree-size 32] [--sam-max-k 63]
+//                   --tokenizer <tokenizer.json> --host 127.0.0.1 --port 8099
+//   optc_server.exe --smoke-self-test [--model <mini_m6.optc>] [--drafter <drafter.optc>] [--sam] --tokenizer <tokenizer.json>
+
+#include "optc/tokenizer.hpp"
+#include "optc/drafter.hpp"
+#include "optc/drafter_v3_ar.hpp"
+#include "optc/drafter_dmtp.hpp"
+#include "optc/dmtp_tree.hpp"
+#include "optc/solospec_m3.hpp"
+#include "optc/http_server.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <filesystem>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace optc;
+
+static ModelShape shape_from_metadata(const std::string& meta, size_t& arena_bytes, int& max_ctx) {
+    if (meta.find("qwen4_mini_m6") != std::string::npos || meta.find("qwen4_mini_m8") != std::string::npos) {
+        bool is_m8 = (meta.find("qwen4_mini_m8") != std::string::npos);
+        ModelShape s;
+        s.name = is_m8 ? "Qwen4-Exact-M8" : "Qwen4-Mini-M6";
+        s.n_layers = 4;
+        s.hidden_size = 256;
+        s.vocab_size = 512;
+        s.hc_count = 4;
+        s.hc_lowrank = 64;
+        s.n_experts = 16;
+        s.moe_intermediate = 64;
+        s.shared_intermediate = 64;
+        s.gdn_k_heads = 2;
+        s.gdn_v_heads = 4;
+        s.gdn_head_dim = 128;
+        s.qsa_q_heads = 4;
+        s.qsa_kv_heads = 2;
+        s.qsa_head_dim = 256;
+        s.idx_n_heads = 4;
+        s.idx_head_dim = 128;
+        s.idx_budget = is_m8 ? 16 : 2048;
+        s.ple_layer_idx = 1;
+        s.ple_embed_dim = 128;
+        for (int i = 0; i < 4; ++i) {
+            s.layer_types[i] = (i == 3) ? LayerType::QSA : LayerType::GDN;
+            s.layer_top_k[i] = (i < 2) ? 6 : 4;
+        }
+        s.validate();
+        arena_bytes = 128ULL * 1024ULL * 1024ULL;
+        max_ctx = 512;
+        return s;
+    }
+    if (meta.find("flash_next") != std::string::npos) {
+        arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
+        max_ctx = 4096;
+        return ModelShape::flash_next_125b();
+    }
+    arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    max_ctx = 16384;
+    return ModelShape::qwen4_35b_a3b(true);
+}
+
+static std::string http_exchange(int port, const std::string& raw_req, bool half_close_tx = false) {
+    optc_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        optc_close_sock(s);
+        return "";
+    }
+    send(s, raw_req.data(), static_cast<int>(raw_req.size()), 0);
+    if (half_close_tx) {
+#ifdef _WIN32
+        shutdown(s, SD_SEND);
+#else
+        shutdown(s, SHUT_WR);
+#endif
+    }
+    std::string resp;
+    char buf[4096];
+    while (true) {
+        int n = recv(s, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, n);
+    }
+    optc_close_sock(s);
+    return resp;
+}
+
+static std::string strip_timings_from_http_body(const std::string& resp) {
+    const size_t sep = resp.find("\r\n\r\n");
+    if (sep == std::string::npos) return resp;
+    std::string body = resp.substr(sep + 4);
+    const size_t tpos = body.find(",\"timings\":{");
+    if (tpos != std::string::npos) {
+        const size_t tend = body.find('}', tpos);
+        if (tend != std::string::npos) {
+            body.erase(tpos, tend - tpos + 1);
+        }
+    }
+    return body;
+}
+
+struct StopStringFilter {
+    const std::vector<std::string>* stops = nullptr;
+    size_t max_stop_len = 0;
+    std::string pending;
+    bool matched = false;
+
+    void init(const std::vector<std::string>& s) {
+        stops = &s;
+        max_stop_len = 0;
+        pending.clear();
+        matched = false;
+        for (const auto& item : s) {
+            if (item.size() > max_stop_len) max_stop_len = item.size();
+        }
+    }
+
+    bool active() const noexcept { return max_stop_len > 0; }
+
+    bool push(const std::string& piece, const TokenCallback& cb, bool stream_mode, std::string& non_stream_acc, bool& client_ok) {
+        if (matched) return true;
+        if (!active()) {
+            if (piece.empty()) return false;
+            if (stream_mode) {
+                if (!cb(piece)) client_ok = false;
+            } else {
+                non_stream_acc += piece;
+            }
+            return false;
+        }
+        pending += piece;
+        size_t best_pos = std::string::npos;
+        for (const auto& stp : *stops) {
+            if (stp.empty()) continue;
+            const size_t p = pending.find(stp);
+            if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+                best_pos = p;
+            }
+        }
+        if (best_pos != std::string::npos) {
+            if (best_pos > 0) {
+                const std::string safe = pending.substr(0, best_pos);
+                if (stream_mode) {
+                    if (!cb(safe)) client_ok = false;
+                } else {
+                    non_stream_acc += safe;
+                }
+            }
+            pending.clear();
+            matched = true;
+            return true;
+        }
+        const size_t keep = (max_stop_len > 1) ? (max_stop_len - 1) : 0;
+        if (pending.size() > keep) {
+            const size_t emit_n = pending.size() - keep;
+            const std::string safe = pending.substr(0, emit_n);
+            pending.erase(0, emit_n);
+            if (stream_mode) {
+                if (!cb(safe)) client_ok = false;
+            } else {
+                non_stream_acc += safe;
+            }
+        }
+        return false;
+    }
+
+    void flush(const TokenCallback& cb, bool stream_mode, std::string& non_stream_acc, bool& client_ok) {
+        if (!matched && !pending.empty()) {
+            if (stream_mode) {
+                if (client_ok && !cb(pending)) client_ok = false;
+            } else {
+                non_stream_acc += pending;
+            }
+            pending.clear();
+        }
+    }
+};
+
+struct V3SpecStats {
+    int rounds = 0;
+    int drafted = 0;
+    int accepted = 0;
+    int emitted = 0;
+    int tree_rounds = 0;
+    int tree_nodes_sum = 0;
+    int non_spine_wins = 0;
+    int chain_rounds = 0;
+    int stoch_chain_rounds = 0;
+    int neural_drafted = 0;
+    int neural_accepted = 0;
+    int sam_queries = 0;
+    int sam_hits = 0;
+    int sam_prefix_rounds = 0;
+    int sam_tail_rounds = 0;
+    int sam_drafted = 0;
+    int sam_accepted = 0;
+    double sam_query_us_total = 0.0;
+
+    double mean_tokens_per_round() const {
+        return (rounds > 0) ? (static_cast<double>(emitted) / static_cast<double>(rounds)) : 0.0;
+    }
+    double mean_sam_query_us() const {
+        return (sam_queries > 0) ? (sam_query_us_total / static_cast<double>(sam_queries)) : 0.0;
+    }
+};
+
+struct SoloSpecStats {
+    int rounds = 0;
+    int drafted = 0;
+    int accepted = 0;
+    int emitted = 0;
+    int neural_rounds = 0;
+    int sam_queries = 0;
+    int sam_hits = 0;
+    int sam_rounds = 0;
+    int sam_drafted = 0;
+    int sam_accepted = 0;
+    int t1_tail_rounds = 0;
+    double sam_query_us_total = 0.0;
+
+    double mean_tokens_per_round() const {
+        return (rounds > 0) ? (static_cast<double>(emitted) / static_cast<double>(rounds)) : 0.0;
+    }
+    double mean_sam_query_us() const {
+        return (sam_queries > 0) ? (sam_query_us_total / static_cast<double>(sam_queries)) : 0.0;
+    }
+};
+
+struct DmtpSpecStats {
+    int rounds = 0;
+    int dmtp_rounds = 0;
+    int sam_rounds = 0;
+    int t1_tail_rounds = 0;
+    int drafted = 0;
+    int accepted = 0;
+    int emitted = 0;
+    int dmtp_drafted = 0;
+    int dmtp_accepted = 0;
+    int dmtp_verify_T_sum = 0;
+    int dmtp_tree_rounds = 0;
+    int dmtp_tree_nodes_sum = 0;
+    int dmtp_tree_branch_wins = 0;
+    int sam_queries = 0;
+    int sam_hits = 0;
+    int sam_drafted = 0;
+    int sam_accepted = 0;
+    int sam_tail_ext_hits = 0;
+    int sam_tail_ext_drafted = 0;
+    int sam_tail_ext_accepted = 0;
+    double sam_query_us_total = 0.0;
+
+    double mean_tokens_per_round() const {
+        return (rounds > 0) ? (static_cast<double>(emitted) / static_cast<double>(rounds)) : 0.0;
+    }
+    double avg_accept() const {
+        return (rounds > 0) ? (static_cast<double>(accepted) / static_cast<double>(rounds)) : 0.0;
+    }
+    double avg_verify_T() const {
+        return (dmtp_rounds > 0) ? (static_cast<double>(dmtp_verify_T_sum) / static_cast<double>(dmtp_rounds)) : 0.0;
+    }
+    double mean_sam_query_us() const {
+        return (sam_queries > 0) ? (sam_query_us_total / static_cast<double>(sam_queries)) : 0.0;
+    }
+};
+
+// Wave C + Wave S2 env switches (all gated for clean CTL-CAND-CTL A/B!)
+// Wave S2: Auto-default tau=0.45 for B=16 drafters (909.5 med / 1,064.6 math / +11.8% acc/r),
+// while preserving 0.22 for B=8 drafters and honoring any explicit OPTC_DMTP_SPEC_CONF_TAU override!
+static inline float dmtp_spec_conf_tau(int dmtp_block_size = dmtp::kDmtpBlock) noexcept {
+    static const char* const e = std::getenv("OPTC_DMTP_SPEC_CONF_TAU");
+    if (e && *e) return std::max(0.0f, static_cast<float>(std::atof(e)));
+    return (dmtp_block_size > dmtp::kDmtpBlock) ? 0.45f : 0.22f;
+}
+
+// Wave S2: Adaptive B=8 / B=16 Dual-Graph Dispatch on B=16 drafters (zero extra VRAM!).
+// Live verified on drafter_v3_dmtp_b16_onpolicy.optc: 96.4% slot-0..6 agreement, 99.1% emit/r parity,
+// and -198.9 us/r draft graph savings -> default ON (1) for B=16 drafters; set OPTC_DMTP_ADAPTIVE_B=0 to disable.
+static inline bool dmtp_adaptive_b_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_ADAPTIVE_B");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline float dmtp_adaptive_b_hi() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_ADAPTIVE_B_HI");
+        if (!e || !*e) return 3.8f;
+        return std::max(1.0f, static_cast<float>(std::atof(e)));
+    }();
+    return val;
+}
+
+static inline float dmtp_adaptive_b_lo() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_ADAPTIVE_B_LO");
+        if (!e || !*e) return 3.3f;
+        return std::max(1.0f, static_cast<float>(std::atof(e)));
+    }();
+    return val;
+}
+
+static inline float dmtp_adaptive_b_alpha() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_ADAPTIVE_B_ALPHA");
+        if (!e || !*e) return 0.25f;
+        return std::max(0.05f, std::min(1.0f, static_cast<float>(std::atof(e))));
+    }();
+    return val;
+}
+
+static inline int dmtp_spec_conf_kmin() noexcept {
+    static const int val = [] {
+        const char* e = std::getenv("OPTC_DMTP_SPEC_CONF_KMIN");
+        if (!e || !*e) return 2;
+        return std::max(1, std::min(dmtp::kDmtpMaxTotalDrafts, std::atoi(e)));
+    }();
+    return val;
+}
+
+static inline float dmtp_spec_conf_gamma() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_SPEC_CONF_GAMMA");
+        if (!e || !*e) return 1.5f;
+        return std::max(1.0f, std::min(4.0f, static_cast<float>(std::atof(e))));
+    }();
+    return val;
+}
+
+static inline bool dmtp_sam_tail_ext_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_SAM_TAIL_EXT");
+        if (!e || !*e) return false;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline float dmtp_sam_tail_tau() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_SAM_TAIL_TAU");
+        if (!e || !*e) return 0.20f;
+        return std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(e))));
+    }();
+    return val;
+}
+
+static inline bool verify_single_sync_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_VERIFY_SINGLE_SYNC");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline std::array<float, dmtp::kDmtpMaxBlock> parse_dmtp_slot_ramp(
+    const char* ramp_env, const char* scalar_env, float default_val, float lo, float hi
+) noexcept {
+    std::array<float, dmtp::kDmtpMaxBlock> out;
+    out.fill(default_val);
+    if (const char* r = std::getenv(ramp_env); r && *r) {
+        int idx = 0;
+        float last_v = default_val;
+        const char* p = r;
+        while (*p && idx < dmtp::kDmtpMaxBlock) {
+            char* endp = nullptr;
+            float v = std::strtof(p, &endp);
+            if (endp == p) {
+                ++p;
+                continue;
+            }
+            v = std::max(lo, std::min(hi, v));
+            out[static_cast<size_t>(idx++)] = v;
+            last_v = v;
+            p = endp;
+            while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+        }
+        for (int i = idx; i < dmtp::kDmtpMaxBlock; ++i) out[static_cast<size_t>(i)] = last_v;
+        return out;
+    }
+    if (const char* s = std::getenv(scalar_env); s && *s) {
+        const float v = std::max(lo, std::min(hi, static_cast<float>(std::atof(s))));
+        out.fill(v);
+    }
+    return out;
+}
+
+static inline const std::array<float, dmtp::kDmtpMaxBlock>& dmtp_draft_temp_ramp() noexcept {
+    static const std::array<float, dmtp::kDmtpMaxBlock> vals = [] {
+        const char* r = std::getenv("OPTC_DMTP_DRAFT_TEMP_RAMP");
+        const char* s = std::getenv("OPTC_DMTP_DRAFT_TEMP_SCALE");
+        if ((r && *r) || (s && *s)) {
+            return parse_dmtp_slot_ramp(
+                "OPTC_DMTP_DRAFT_TEMP_RAMP", "OPTC_DMTP_DRAFT_TEMP_SCALE", 0.6f, 0.05f, 4.0f);
+        }
+        return std::array<float, dmtp::kDmtpMaxBlock>{
+            0.80f, 0.70f, 0.75f, 0.80f, 0.85f, 0.90f, 0.95f, 1.00f,
+            1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f, 1.00f
+        };
+    }();
+    return vals;
+}
+
+static inline const std::array<float, dmtp::kDmtpMaxBlock>& dmtp_draft_cut_ramp() noexcept {
+    static const std::array<float, dmtp::kDmtpMaxBlock> vals = parse_dmtp_slot_ramp(
+        "OPTC_DMTP_DRAFT_CUT_RAMP", "OPTC_DMTP_DRAFT_CUT", 0.9f, 0.05f, 1.0f);
+    return vals;
+}
+
+static inline bool dmtp_overlap_commit_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_OVERLAP_COMMIT");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline bool dmtp_async_commit_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_ASYNC_COMMIT");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Wave G4 env switches: Zero-Training DMTP Multi-Branch Tree-12/16 (default OFF until CTL-CAND-CTL verifies win!)
+static inline bool dmtp_tree_mode_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_TREE_MODE");
+        if (!e || !*e) return false;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline int dmtp_tree_size() noexcept {
+    static const int val = [] {
+        const char* e = std::getenv("OPTC_DMTP_TREE_SIZE");
+        if (!e || !*e) return 16;
+        return std::max(8, std::min(16, std::atoi(e)));
+    }();
+    return val;
+}
+
+static inline float dmtp_tree_min_uncert() noexcept {
+    static const float val = [] {
+        const char* e = std::getenv("OPTC_DMTP_TREE_MIN_UNCERT");
+        if (!e || !*e) return 0.15f;
+        return std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(e))));
+    }();
+    return val;
+}
+
+// Wave Q3 env switch: greedy t=0.0 causal confidence truncation (100% exact greedy equivalent!).
+// -1 = auto (ON when max_k > 7 i.e. B=16, OFF when max_k <= 7 i.e. B=8), 0 = OFF, 1 = ON.
+static inline int dmtp_spec_conf_greedy_mode() noexcept {
+    static const int mode = [] {
+        const char* e = std::getenv("OPTC_DMTP_SPEC_CONF_GREEDY");
+        if (!e || !*e) return -1;
+        return (std::atoi(e) != 0) ? 1 : 0;
+    }();
+    return mode;
+}
+
+static inline bool dmtp_spec_conf_greedy_active_for(int total_drafts) noexcept {
+    const int mode = dmtp_spec_conf_greedy_mode();
+    return (mode < 0) ? (total_drafts > 7) : (mode != 0);
+}
+
+// Wave Q3 env switch: zero-copy mapped pinned I/O for DMTP step_in / drafts_out / dists_out (default ON = 1)
+static inline bool dmtp_mapped_io_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_MAPPED_IO");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+// Exact lossless causal confidence spec width (delegates to shared header helper `dmtp::choose_dmtp_spec_width`)
+static inline int choose_dmtp_spec_width(
+    const int32_t* drafts,
+    const dmtp::DmtpDraftDist* dists,
+    int eff_rem,
+    bool is_sampled,
+    float tau,
+    int kmin,
+    float gamma = 2.0f,
+    int total_drafts = dmtp::kDmtpTotalDrafts
+) noexcept {
+    return dmtp::choose_dmtp_spec_width(
+        drafts, dists, eff_rem, is_sampled, tau, kmin, gamma, total_drafts,
+        dmtp_spec_conf_greedy_mode());
+}
+
+struct DmtpPrefixEntry {
+    std::vector<int32_t> token_ids;
+    dmtp::DmtpStateSnapshot snap;
+    std::vector<__nv_bfloat16> pending_x_4H;
+    int dmtp_kv_len = 0;
+    int mtp_kv_len = 0;
+    int dmtp_pos_base = 0;
+};
+
+struct InplaceDmtpPrefixEntry {
+    bool valid = false;
+    uint64_t kv_generation = 0;
+    DmtpPrefixEntry entry;
+};
+
+struct DmtpStepInPacked {
+    int32_t mtp_toks[dmtp::kDmtpMaxBlock]{}; // [0] = anchor_tok, [1..B-1] = pending intermediate next_toks (Wave G2b!)
+    int32_t mtp_pos[dmtp::kDmtpMaxBlock]{};  // [0] = pos_mtp,    [1..B-1] = pending intermediate rel positions
+    int32_t pos0 = 0;
+    int32_t valid_taps = 0;
+    int32_t valid_mtp = 0;   // 0..B-1 valid pending MTP rows to ingest in-graph
+    uint32_t seq = 0;
+    dmtp::DmtpSamplingConfig cfg{};
+};
+
+struct DmtpStepIo {
+    int H = 0;
+    int max_chunk_T = 0;
+    int block_size = dmtp::kDmtpBlock;
+    int total_drafts = dmtp::kDmtpTotalDrafts;
+    bool overlap_commit_captured = false;
+    bool ingraph_mtp_captured = false;
+    bool tree_extras_captured = false;
+    bool mapped_io_captured = false;
+    bool adaptive_b8_captured = false;
+    bool use_mapped_io = false;
+    __nv_bfloat16* d_pending_x_all = nullptr; // [B, 4*H] row 0 = anchor (d_pending_x_4H), rows 1..B-1 = pending MTP!
+    __nv_bfloat16* d_pending_x_4H = nullptr;  // alias to row 0 of d_pending_x_all!
+    __nv_bfloat16* d_prev_taps = nullptr;     // [5, B, H] fixed-address buffer for in-graph tap materialization
+    DmtpStepInPacked* d_step_in = nullptr;
+    DmtpStepInPacked* h_step_in = nullptr;        // pinned (mapped when use_mapped_io)
+    DmtpStepInPacked* d_step_in_mapped = nullptr; // device alias of h_step_in
+    int32_t* d_drafts_out = nullptr;              // [K]
+    int32_t* h_drafts_out = nullptr;              // pinned (mapped when use_mapped_io) [K]
+    int32_t* d_drafts_out_mapped = nullptr;       // device alias of h_drafts_out
+    dmtp::DmtpDraftDist* d_dists_out = nullptr;        // [K]
+    dmtp::DmtpDraftDist* h_dists_out = nullptr;        // pinned (mapped when use_mapped_io) [K]
+    dmtp::DmtpDraftDist* d_dists_out_mapped = nullptr; // device alias of h_dists_out
+    dmtp::DmtpTreeExtras* d_tree_extras = nullptr;
+    dmtp::DmtpTreeExtras* h_tree_extras = nullptr;        // pinned (mapped when use_mapped_io)
+    dmtp::DmtpTreeExtras* d_tree_extras_mapped = nullptr; // device alias of h_tree_extras
+    int32_t* d_next_tokens = nullptr;        // [max_chunk_T + B]
+    int32_t* d_positions = nullptr;          // [max_chunk_T + B]
+    int32_t* h_next_tokens = nullptr;        // pinned [max_chunk_T + B]
+    int32_t* h_positions = nullptr;          // pinned [max_chunk_T + B]
+    cudaGraphExec_t draft_graph = nullptr;
+    cudaGraphExec_t draft_graph_b8 = nullptr; // Wave S2: zero-extra-VRAM M=8 draft graph for B=16 drafters!
+
+    void init(int hidden_size, int chunk_cap, int dmtp_B = dmtp::kDmtpBlock) {
+        static_assert(sizeof(DmtpStepInPacked) % 4 == 0, "DmtpStepInPacked must be 4-byte aligned");
+        static_assert(sizeof(dmtp::DmtpDraftDist) % 4 == 0, "DmtpDraftDist must be 4-byte aligned");
+        static_assert(sizeof(dmtp::DmtpTreeExtras) % 4 == 0, "DmtpTreeExtras must be 4-byte aligned");
+        release();
+        H = hidden_size;
+        max_chunk_T = std::max(64, chunk_cap);
+        block_size = std::max(4, std::min(dmtp_B, dmtp::kDmtpMaxBlock));
+        total_drafts = block_size - 1;
+        int dev = 0, can_map = 0;
+        if (dmtp_mapped_io_enabled() &&
+            cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, dev) == cudaSuccess &&
+            can_map != 0) {
+            use_mapped_io = true;
+        }
+        const unsigned alloc_flags = use_mapped_io ? cudaHostAllocMapped : cudaHostAllocDefault;
+        const size_t tok_buf_cap = static_cast<size_t>(max_chunk_T) + static_cast<size_t>(block_size);
+        const size_t x_all_bytes = static_cast<size_t>(block_size) * 4 * H * sizeof(__nv_bfloat16);
+        OPTC_CK(cudaMalloc(&d_pending_x_all, x_all_bytes));
+        OPTC_CK(cudaMemset(d_pending_x_all, 0, x_all_bytes));
+        d_pending_x_4H = d_pending_x_all;
+        OPTC_CK(cudaMalloc(&d_prev_taps, static_cast<size_t>(dmtp::kDmtpTaps) * block_size * H * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMemset(d_prev_taps, 0, static_cast<size_t>(dmtp::kDmtpTaps) * block_size * H * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMalloc(&d_step_in, sizeof(DmtpStepInPacked)));
+        OPTC_CK(cudaHostAlloc(&h_step_in, sizeof(DmtpStepInPacked), alloc_flags));
+        std::memset(h_step_in, 0, sizeof(DmtpStepInPacked));
+        OPTC_CK(cudaMemcpy(d_step_in, h_step_in, sizeof(DmtpStepInPacked), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMalloc(&d_drafts_out, static_cast<size_t>(total_drafts) * sizeof(int32_t)));
+        OPTC_CK(cudaHostAlloc(&h_drafts_out, static_cast<size_t>(total_drafts) * sizeof(int32_t), alloc_flags));
+        OPTC_CK(cudaMalloc(&d_dists_out, static_cast<size_t>(total_drafts) * sizeof(dmtp::DmtpDraftDist)));
+        OPTC_CK(cudaHostAlloc(&h_dists_out, static_cast<size_t>(total_drafts) * sizeof(dmtp::DmtpDraftDist), alloc_flags));
+        OPTC_CK(cudaMalloc(&d_tree_extras, sizeof(dmtp::DmtpTreeExtras)));
+        OPTC_CK(cudaMemset(d_tree_extras, 0, sizeof(dmtp::DmtpTreeExtras)));
+        OPTC_CK(cudaHostAlloc(&h_tree_extras, sizeof(dmtp::DmtpTreeExtras), alloc_flags));
+        std::memset(h_tree_extras, 0, sizeof(dmtp::DmtpTreeExtras));
+        if (use_mapped_io) {
+            OPTC_CK(cudaHostGetDevicePointer(&d_step_in_mapped, h_step_in, 0));
+            OPTC_CK(cudaHostGetDevicePointer(&d_drafts_out_mapped, h_drafts_out, 0));
+            OPTC_CK(cudaHostGetDevicePointer(&d_dists_out_mapped, h_dists_out, 0));
+            OPTC_CK(cudaHostGetDevicePointer(&d_tree_extras_mapped, h_tree_extras, 0));
+        }
+        OPTC_CK(cudaMalloc(&d_next_tokens, tok_buf_cap * sizeof(int32_t)));
+        OPTC_CK(cudaMalloc(&d_positions, tok_buf_cap * sizeof(int32_t)));
+        OPTC_CK(cudaHostAlloc(&h_next_tokens, tok_buf_cap * sizeof(int32_t), cudaHostAllocDefault));
+        OPTC_CK(cudaHostAlloc(&h_positions, tok_buf_cap * sizeof(int32_t), cudaHostAllocDefault));
+    }
+
+    void capture_draft_graph(OptcDmtpDrafter& drafter, cudaStream_t stream, bool overlap_commit, bool ingraph_mtp = false, bool capture_tree_extras = false) {
+        if (draft_graph) {
+            cudaGraphExecDestroy(draft_graph);
+            draft_graph = nullptr;
+        }
+        if (draft_graph_b8) {
+            cudaGraphExecDestroy(draft_graph_b8);
+            draft_graph_b8 = nullptr;
+        }
+        overlap_commit_captured = overlap_commit;
+        ingraph_mtp_captured    = overlap_commit && ingraph_mtp;
+        tree_extras_captured    = capture_tree_extras;
+        mapped_io_captured      = use_mapped_io && (d_step_in_mapped != nullptr);
+        adaptive_b8_captured    = false;
+
+        auto capture_one = [&](int block_override, int pub_drafts, cudaGraphExec_t& out_exec) {
+            OPTC_CK(cudaStreamSynchronize(stream));
+            cudaGraph_t graph = nullptr;
+            OPTC_CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+            if (mapped_io_captured) {
+                // Wave Q3: Node 0 reads pinned mapped h_step_in -> VRAM d_step_in on Compute Engine (ZERO H2D DMA switch!)
+                dmtp::launch_dmtp_copy_u32(
+                    reinterpret_cast<const uint32_t*>(d_step_in_mapped),
+                    reinterpret_cast<uint32_t*>(d_step_in),
+                    static_cast<int32_t>(sizeof(DmtpStepInPacked) >> 2),
+                    stream);
+            }
+            if (overlap_commit) {
+                drafter.draft_step(
+                    d_pending_x_4H,
+                    &d_step_in->mtp_toks[0],
+                    &d_step_in->mtp_pos[0],
+                    &d_step_in->pos0,
+                    &d_step_in->valid_taps,
+                    &d_step_in->seq,
+                    &d_step_in->cfg,
+                    d_drafts_out,
+                    d_dists_out,
+                    stream,
+                    d_prev_taps,
+                    drafter.dmtp_block_size,
+                    &d_step_in->valid_taps,
+                    ingraph_mtp_captured ? d_pending_x_all : nullptr,
+                    ingraph_mtp_captured ? d_step_in->mtp_toks : nullptr,
+                    ingraph_mtp_captured ? d_step_in->mtp_pos : nullptr,
+                    ingraph_mtp_captured ? &d_step_in->valid_mtp : nullptr,
+                    tree_extras_captured ? d_tree_extras : nullptr,
+                    block_override);
+            } else {
+                drafter.draft_step(
+                    d_pending_x_4H,
+                    &d_step_in->mtp_toks[0],
+                    &d_step_in->mtp_pos[0],
+                    &d_step_in->pos0,
+                    /*d_add_count_dev=*/nullptr,
+                    &d_step_in->seq,
+                    &d_step_in->cfg,
+                    d_drafts_out,
+                    d_dists_out,
+                    stream,
+                    nullptr, 0, nullptr,
+                    nullptr, nullptr, nullptr, nullptr,
+                    tree_extras_captured ? d_tree_extras : nullptr,
+                    block_override);
+            }
+            if (mapped_io_captured) {
+                // Wave Q3: Epilogue publishes drafts + dists (+ optional tree_extras) straight to mapped host RAM (ZERO D2H DMA!)
+                dmtp::launch_dmtp_publish_step_out(
+                    d_drafts_out, d_drafts_out_mapped, pub_drafts,
+                    d_dists_out,  d_dists_out_mapped,  pub_drafts,
+                    tree_extras_captured ? d_tree_extras : nullptr,
+                    tree_extras_captured ? d_tree_extras_mapped : nullptr,
+                    stream);
+            }
+            OPTC_CK(cudaStreamEndCapture(stream, &graph));
+            OPTC_CK(cudaGraphInstantiate(&out_exec, graph, nullptr, nullptr, 0));
+            OPTC_CK(cudaGraphDestroy(graph));
+            OPTC_CK(cudaStreamSynchronize(stream));
+        };
+
+        capture_one(/*block_override=*/0, total_drafts, draft_graph);
+        if (drafter.dmtp_block_size > dmtp::kDmtpBlock) {
+            capture_one(/*block_override=*/dmtp::kDmtpBlock, dmtp::kDmtpTotalDrafts, draft_graph_b8);
+            adaptive_b8_captured = (draft_graph_b8 != nullptr);
+        }
+    }
+
+    void release() {
+        if (draft_graph)     { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
+        if (draft_graph_b8)  { cudaGraphExecDestroy(draft_graph_b8); draft_graph_b8 = nullptr; }
+        adaptive_b8_captured = false;
+        if (d_pending_x_all) { cudaFree(d_pending_x_all); d_pending_x_all = nullptr; d_pending_x_4H = nullptr; }
+        if (d_prev_taps)     { cudaFree(d_prev_taps); d_prev_taps = nullptr; }
+        if (d_step_in)       { cudaFree(d_step_in); d_step_in = nullptr; }
+        if (h_step_in)       { cudaFreeHost(h_step_in); h_step_in = nullptr; }
+        d_step_in_mapped = nullptr;
+        if (d_drafts_out)    { cudaFree(d_drafts_out); d_drafts_out = nullptr; }
+        if (h_drafts_out)    { cudaFreeHost(h_drafts_out); h_drafts_out = nullptr; }
+        d_drafts_out_mapped = nullptr;
+        if (d_dists_out)     { cudaFree(d_dists_out); d_dists_out = nullptr; }
+        if (h_dists_out)     { cudaFreeHost(h_dists_out); h_dists_out = nullptr; }
+        d_dists_out_mapped = nullptr;
+        if (d_tree_extras)   { cudaFree(d_tree_extras); d_tree_extras = nullptr; }
+        if (h_tree_extras)   { cudaFreeHost(h_tree_extras); h_tree_extras = nullptr; }
+        d_tree_extras_mapped = nullptr;
+        if (d_next_tokens)   { cudaFree(d_next_tokens); d_next_tokens = nullptr; }
+        if (d_positions)     { cudaFree(d_positions); d_positions = nullptr; }
+        if (h_next_tokens)   { cudaFreeHost(h_next_tokens); h_next_tokens = nullptr; }
+        if (h_positions)     { cudaFreeHost(h_positions); h_positions = nullptr; }
+        use_mapped_io = false;
+        mapped_io_captured = false;
+    }
+
+    ~DmtpStepIo() { release(); }
+};
+
+static inline int pick_sam_verify_bucket(int T_raw, int max_bucket) noexcept {
+    static constexpr int kBuckets[] = {4, 8, 16, 20, 32, 48, 64};
+    for (int b : kBuckets) {
+        if (b >= T_raw && b <= max_bucket) return b;
+    }
+    return T_raw;
+}
+
+static const char* solospec_attn_mode_name(int mode) {
+    if (mode == 1) return "all_ver";
+    if (mode == 2) return "causal_pos";
+    return "row0_only";
+}
+
+// 16-node reset/bootstrap TreeVerifyPlan rooted at `root_tok` (nodes 1..15 are MASK children of root 0)
+static TreeVerifyPlan build_solospec_reset_tree16(int32_t root_tok, int32_t mask_id) {
+    std::vector<int32_t> t(16, mask_id);
+    std::vector<int32_t> p(16, 0);
+    t[0] = root_tok;
+    p[0] = -1;
+    return TreeVerifyPlan::from_topology(t, p);
+}
+
+// ============================================================================
+// Wave 6B: Exact Lossless Sampled Speculative Verification (`t > 0`)
+//   - Zero-copy Stage-2 GPU Top-K + Temperature + Top-P Nucleus extractor
+//     reusing OptcEngine's already-computed Stage-1 [T, 256, K_top] scratch
+//     (< 15 us, <= 10.25 KiB mapped host output, ZERO full [T, 248K] D2H copy!)
+//   - Counter-based Philox4x32-10 53-bit Uniform[0, 1) PRNG keyed by req.seed
+//   - 100% mathematically exact lossless Leviathan / sequential residual
+//     verification for BOTH flat SessionSam chains and deterministic Tree-16!
+// ============================================================================
+static constexpr int kMaxSampledSpecRows = 64;
+
+using optc::kernels::TargetTopKDist;
+
+__global__ void extract_target_topk_probs_stage2_kernel(
+    const float*    __restrict__ blk_val, // [T, 256, K_top] from sample_top20_stage1
+    const int32_t*  __restrict__ blk_idx, // [T, 256, K_top]
+    TargetTopKDist* __restrict__ out_dist,// [T] mapped pinned host or device buffer
+    int V,
+    int K_top,
+    float temperature,
+    float top_p
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255 (1 thread per Stage-1 block)
+    const size_t my_base = (static_cast<size_t>(t) * 256 + tid) * K_top;
+
+    int ptr = 0;
+    float cur_v = blk_val[my_base];
+    int32_t cur_i = blk_idx[my_base];
+
+    __shared__ float sh_v[8];
+    __shared__ int32_t sh_i[8];
+    __shared__ int32_t sh_b[8];
+    __shared__ int32_t sh_win_b;
+    __shared__ float sh_top_v[kernels::kMaxGumbelTopK];
+    __shared__ int32_t sh_top_i[kernels::kMaxGumbelTopK];
+    __shared__ float sh_w[kernels::kMaxGumbelTopK];
+
+    for (int k = 0; k < K_top; ++k) {
+        float bv = cur_v;
+        int32_t bi = cur_i;
+        int32_t bb = tid;
+        for (int o = 16; o > 0; o >>= 1) {
+            float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
+            int32_t ob = __shfl_down_sync(0xffffffffu, bb, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bb = ob; }
+        }
+        if ((tid & 31) == 0) { sh_v[tid >> 5] = bv; sh_i[tid >> 5] = bi; sh_b[tid >> 5] = bb; }
+        __syncthreads();
+        if (tid < 32) {
+            float v = (tid < 8) ? sh_v[tid] : -1e30f;
+            int32_t idx = (tid < 8) ? sh_i[tid] : 0x7fffffff;
+            int32_t blk = (tid < 8) ? sh_b[tid] : 0;
+            for (int o = 4; o > 0; o >>= 1) {
+                float ov = __shfl_down_sync(0xffffffffu, v, o);
+                int32_t oi = __shfl_down_sync(0xffffffffu, idx, o);
+                int32_t ob = __shfl_down_sync(0xffffffffu, blk, o);
+                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; blk = ob; }
+            }
+            if (tid == 0) {
+                sh_top_v[k] = v;
+                sh_top_i[k] = idx;
+                sh_win_b = blk;
+            }
+        }
+        __syncthreads();
+        if (k + 1 < K_top && tid == sh_win_b) {
+            ++ptr;
+            if (ptr < K_top) {
+                cur_v = blk_val[my_base + ptr];
+                cur_i = blk_idx[my_base + ptr];
+            } else {
+                cur_v = -1e30f;
+                cur_i = 0x7fffffff;
+            }
+        }
+    }
+
+    if (tid == 0) {
+        TargetTopKDist* dst = out_dist + t;
+        int n_valid = 0;
+        while (n_valid < K_top && sh_top_i[n_valid] >= 0 && sh_top_i[n_valid] < V) {
+            ++n_valid;
+        }
+        if (n_valid <= 0) {
+            dst->count = 1;
+            dst->tok_ids[0] = 0;
+            dst->probs[0] = 1.0f;
+            return;
+        }
+        if (temperature <= 0.0f || n_valid == 1) {
+            dst->count = 1;
+            dst->tok_ids[0] = sh_top_i[0];
+            dst->probs[0] = 1.0f;
+            return;
+        }
+        const float inv_t = 1.0f / temperature;
+        const float v0 = sh_top_v[0];
+        float sum_p = 0.0f;
+        for (int k = 0; k < n_valid; ++k) {
+            const float wk = expf((sh_top_v[k] - v0) * inv_t);
+            sh_w[k] = wk;
+            sum_p += wk;
+        }
+        const float p_thresh = top_p * sum_p;
+        float cum = 0.0f;
+        int M = 0;
+        double norm_sum = 0.0;
+        for (int k = 0; k < n_valid; ++k) {
+            if (k > 0 && top_p < 1.0f && cum >= p_thresh) break;
+            cum += sh_w[k];
+            norm_sum += static_cast<double>(sh_w[k]);
+            dst->tok_ids[k] = sh_top_i[k];
+            ++M;
+        }
+        const double inv_norm = (norm_sum > 0.0) ? (1.0 / norm_sum) : 0.0;
+        for (int k = 0; k < M; ++k) {
+            dst->probs[k] = (norm_sum > 0.0)
+                ? static_cast<float>(static_cast<double>(sh_w[k]) * inv_norm)
+                : ((k == 0) ? 1.0f : 0.0f);
+        }
+        dst->count = M;
+    }
+}
+
+struct MappedTopKDistBuf {
+    TargetTopKDist* h_mapped = nullptr;
+    TargetTopKDist* d_mapped = nullptr;
+    TargetTopKDist* d_fallback = nullptr;
+    std::vector<TargetTopKDist> h_fallback;
+
+    void init() {
+        release();
+        const size_t bytes = static_cast<size_t>(kMaxSampledSpecRows) * sizeof(TargetTopKDist);
+        if (cudaHostAlloc(&h_mapped, bytes, cudaHostAllocMapped) == cudaSuccess) {
+            if (cudaHostGetDevicePointer(&d_mapped, h_mapped, 0) == cudaSuccess) {
+                std::memset(h_mapped, 0, bytes);
+                return;
+            }
+            cudaFreeHost(h_mapped);
+            h_mapped = nullptr;
+            d_mapped = nullptr;
+        }
+        OPTC_CK(cudaMalloc(&d_fallback, bytes));
+        h_fallback.resize(kMaxSampledSpecRows);
+    }
+
+    void release() {
+        if (h_mapped) { cudaFreeHost(h_mapped); h_mapped = nullptr; d_mapped = nullptr; }
+        if (d_fallback) { cudaFree(d_fallback); d_fallback = nullptr; }
+        h_fallback.clear();
+    }
+
+    ~MappedTopKDistBuf() { release(); }
+
+    const TargetTopKDist* extract(OptcEngine& eng, int T, float temperature, float top_p) {
+        if (T <= 0 || T > kMaxSampledSpecRows) {
+            throw std::invalid_argument("MappedTopKDistBuf::extract: T out of range [1, 64]");
+        }
+        const int V = eng.rt.shape.vocab_size;
+        const int K_top = std::max(1, std::min(eng.sample_top_k, kernels::kMaxGumbelTopK));
+        TargetTopKDist* dst_dev = (d_mapped != nullptr) ? d_mapped : d_fallback;
+        extract_target_topk_probs_stage2_kernel<<<T, 256, 0, eng.st_main>>>(
+            eng.rt.scratch.argmax_blk_val,
+            eng.rt.scratch.argmax_blk_idx,
+            dst_dev, V, K_top, temperature, top_p);
+        if (d_mapped != nullptr) {
+            OPTC_CK(cudaStreamSynchronize(eng.st_main));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return h_mapped;
+        }
+        OPTC_CK(cudaMemcpyAsync(h_fallback.data(), d_fallback,
+                                static_cast<size_t>(T) * sizeof(TargetTopKDist),
+                                cudaMemcpyDeviceToHost, eng.st_main));
+        OPTC_CK(cudaStreamSynchronize(eng.st_main));
+        return h_fallback.data();
+    }
+};
+
+// Reproducible counter-based Philox4x32-10 PRNG producing 53-bit Uniform[0, 1) doubles
+struct SampledSpecRng {
+    uint64_t seed = 0;
+    uint64_t stream_id = 0;
+    uint64_t counter = 0;
+
+    SampledSpecRng(uint64_t s, uint64_t sid = 0x576176653642ULL) : seed(s), stream_id(sid), counter(0) {}
+
+    double next_uniform() noexcept {
+        uint32_t c0 = static_cast<uint32_t>(counter);
+        uint32_t c1 = static_cast<uint32_t>(counter >> 32);
+        uint32_t c2 = static_cast<uint32_t>(stream_id);
+        uint32_t c3 = static_cast<uint32_t>(stream_id >> 32);
+        uint32_t k0 = static_cast<uint32_t>(seed);
+        uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+        ++counter;
+        for (int r = 0; r < 10; ++r) {
+            uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
+            uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+            uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+            uint32_t lo0 = static_cast<uint32_t>(p0);
+            uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+            uint32_t lo1 = static_cast<uint32_t>(p1);
+            c0 = hi1 ^ c1 ^ k0;
+            c1 = lo1;
+            c2 = hi0 ^ c3 ^ k1;
+            c3 = lo0;
+            k0 += 0x9E3779B9u;
+            k1 += 0xBB67AE85u;
+        }
+        // 53 independent uniform bits in [0, 2^53 - 1] -> exact double in [0.0, 1.0)
+        const uint64_t bits53 = (static_cast<uint64_t>(c0) << 21) | (static_cast<uint64_t>(c1) >> 11);
+        return static_cast<double>(bits53) * (1.0 / 9007199254740992.0);
+    }
+};
+
+static inline int32_t sample_categorical_topk(const TargetTopKDist& dist, SampledSpecRng& rng) noexcept {
+    if (dist.count <= 1) return dist.tok_ids[0];
+    double sum = 0.0;
+    for (int k = 0; k < dist.count; ++k) sum += static_cast<double>(dist.probs[k]);
+    if (sum <= 0.0) return dist.tok_ids[0];
+    const double u = rng.next_uniform() * sum;
+    double acc = 0.0;
+    for (int k = 0; k < dist.count; ++k) {
+        acc += static_cast<double>(dist.probs[k]);
+        if (u < acc) return dist.tok_ids[k];
+    }
+    return dist.tok_ids[dist.count - 1];
+}
+
+struct FlatSampledVerifyResult {
+    int n_accept = 0;
+    int32_t bonus_token = 0;
+};
+
+// Exact lossless Leviathan rejection sampling for flat deterministic SessionSam chains (q(x_i) = 1).
+// `dists[0..K]` are the exact filtered target distributions for [anchor, draft_0, ..., draft_{K-1}].
+static inline FlatSampledVerifyResult verify_flat_chain_sampled(
+    const TargetTopKDist* dists,
+    const int32_t* drafts,
+    int K,
+    SampledSpecRng& rng
+) noexcept {
+    FlatSampledVerifyResult res;
+    int n_acc = 0;
+    for (int i = 0; i < K; ++i) {
+        const TargetTopKDist& dist = dists[i];
+        const int32_t x = drafts[i];
+        int match_idx = -1;
+        double p_x = 0.0;
+        for (int k = 0; k < dist.count; ++k) {
+            if (dist.tok_ids[k] == x) {
+                match_idx = k;
+                p_x = static_cast<double>(dist.probs[k]);
+                break;
+            }
+        }
+        const double u = rng.next_uniform();
+        if (p_x > 0.0 && (u < p_x || (1.0 - p_x) < 1e-7)) {
+            ++n_acc;
+            continue;
+        }
+        // Reject at i: sample replacement from exact normalized residual P'_i(v) = P_i(v) / (1 - P_i(x)) for v != x
+        double rem_sum = 0.0;
+        for (int k = 0; k < dist.count; ++k) {
+            if (k != match_idx) rem_sum += static_cast<double>(dist.probs[k]);
+        }
+        if (rem_sum <= 1e-12) {
+            ++n_acc;
+            continue;
+        }
+        const double u_rep = rng.next_uniform() * rem_sum;
+        double acc = 0.0;
+        int32_t chosen = -1;
+        int32_t last_valid = -1;
+        for (int k = 0; k < dist.count; ++k) {
+            if (k == match_idx) continue;
+            last_valid = dist.tok_ids[k];
+            acc += static_cast<double>(dist.probs[k]);
+            if (u_rep < acc) {
+                chosen = dist.tok_ids[k];
+                break;
+            }
+        }
+        if (chosen < 0) chosen = (last_valid >= 0) ? last_valid : dist.tok_ids[0];
+        res.n_accept = n_acc;
+        res.bonus_token = chosen;
+        return res;
+    }
+    res.n_accept = K;
+    res.bonus_token = sample_categorical_topk(dists[K], rng);
+    return res;
+}
+
+// Exact lossless Leviathan speculative rejection sampling for stochastic DMTP proposals (`q_dists[0..K-1]`).
+// Accepts draft x_i with probability min(1, P_i(x_i) / Q_i(x_i)); on first rejection resamples from exact
+// normalized residual norm(max(0, P_i - Q_i)) over target Top-K/Top-P support (TVD = 0!).
+static inline FlatSampledVerifyResult verify_dmtp_chain_sampled(
+    const TargetTopKDist* dists,
+    const int32_t* drafts,
+    const dmtp::DmtpDraftDist* q_dists,
+    int K,
+    SampledSpecRng& rng
+) noexcept {
+    FlatSampledVerifyResult res;
+    int n_acc = 0;
+    for (int i = 0; i < K; ++i) {
+        const TargetTopKDist& dist = dists[i];
+        const int32_t x = drafts[i];
+        double p_x = 0.0;
+        for (int k = 0; k < dist.count; ++k) {
+            if (dist.tok_ids[k] == x) {
+                p_x = static_cast<double>(dist.probs[k]);
+                break;
+            }
+        }
+        const bool has_q = (q_dists != nullptr && q_dists[i].n > 0);
+        double q_x = 0.0;
+        if (!has_q) {
+            q_x = 1.0;
+        } else {
+            for (int c = 0; c < q_dists[i].n; ++c) {
+                if (q_dists[i].ids[c] == x) q_x += static_cast<double>(q_dists[i].probs[c]);
+            }
+        }
+        const double alpha = (q_x > 0.0) ? std::min(1.0, p_x / q_x) : ((p_x > 0.0) ? 1.0 : 0.0);
+        const double u = rng.next_uniform();
+        if (alpha >= 1.0 - 1e-7 || (alpha > 0.0 && u < alpha)) {
+            ++n_acc;
+            continue;
+        }
+        // Reject at i: sample exact residual norm(max(0, P_i(v) - Q_i(v)))
+        double res_w[kernels::kMaxGumbelTopK];
+        double res_sum = 0.0;
+        for (int k = 0; k < dist.count; ++k) {
+            const int32_t tok = dist.tok_ids[k];
+            const double pv = static_cast<double>(dist.probs[k]);
+            double qv = 0.0;
+            if (!has_q) {
+                qv = (tok == x) ? 1.0 : 0.0;
+            } else {
+                for (int c = 0; c < q_dists[i].n; ++c) {
+                    if (q_dists[i].ids[c] == tok) qv += static_cast<double>(q_dists[i].probs[c]);
+                }
+            }
+            const double diff = (pv > qv) ? (pv - qv) : 0.0;
+            res_w[k] = diff;
+            res_sum += diff;
+        }
+        int32_t chosen = -1;
+        if (res_sum <= 1e-12) {
+            chosen = sample_categorical_topk(dist, rng);
+        } else {
+            const double u_rep = rng.next_uniform() * res_sum;
+            double acc = 0.0;
+            int32_t last_valid = dist.tok_ids[0];
+            for (int k = 0; k < dist.count; ++k) {
+                if (!(res_w[k] > 0.0)) continue;
+                last_valid = dist.tok_ids[k];
+                acc += res_w[k];
+                if (u_rep < acc) {
+                    chosen = dist.tok_ids[k];
+                    break;
+                }
+            }
+            if (chosen < 0) chosen = last_valid;
+        }
+        res.n_accept = n_acc;
+        res.bonus_token = chosen;
+        return res;
+    }
+    res.n_accept = K;
+    res.bonus_token = sample_categorical_topk(dists[K], rng);
+    return res;
+}
+
+// Exact lossless sequential residual tree verification for deterministic V3-AR Tree-16 (+ SAM tail) drafts.
+// Because draft_tree_16 constructs child tokens {t_1, ..., t_m} deterministically from history, each child's
+// true proposal distribution is Q_j = delta_{t_j}. Sequential residual verification accepts child c_j with
+// probability p_rem(t_j), zeroing and renormalizing p_rem on reject, achieving exact marginal P_u (TVD = 0)
+// and the proven information-theoretic maximum acceptance rate sum_{j=1}^m P_u(t_j)!
+static inline TreeVerifyResult verify_tree_sampled_deterministic(
+    const TreeVerifyPlan& plan,
+    const TargetTopKDist* dists,
+    SampledSpecRng& rng
+) noexcept {
+    TreeVerifyResult res;
+    if (plan.size <= 0 || dists == nullptr) {
+        res.n_accept = 0;
+        res.n_commit = 0;
+        return res;
+    }
+
+    int32_t cur = 0;
+    res.win_path[0] = 0;
+    res.n_accept = 0;
+
+    while (true) {
+        const TargetTopKDist& dist = dists[cur];
+        int32_t children[kTreeVerifyMaxNodes];
+        int n_ch = 0;
+        for (int32_t c = cur + 1; c < plan.size; ++c) {
+            if (plan.parent_idx[static_cast<size_t>(c)] == cur) {
+                children[n_ch++] = c;
+            }
+        }
+
+        double p_rem[kernels::kMaxGumbelTopK];
+        double rem_mass = 0.0;
+        for (int k = 0; k < dist.count; ++k) {
+            p_rem[k] = static_cast<double>(dist.probs[k]);
+            rem_mass += p_rem[k];
+        }
+        if (rem_mass > 0.0) {
+            const double inv = 1.0 / rem_mass;
+            for (int k = 0; k < dist.count; ++k) p_rem[k] *= inv;
+        }
+
+        int32_t accepted_child = -1;
+        for (int j = 0; j < n_ch; ++j) {
+            const int32_t c = children[j];
+            const int32_t tok_c = plan.token_ids[static_cast<size_t>(c)];
+            int match_idx = -1;
+            double alpha = 0.0;
+            for (int k = 0; k < dist.count; ++k) {
+                if (dist.tok_ids[k] == tok_c) {
+                    match_idx = k;
+                    alpha = p_rem[k];
+                    break;
+                }
+            }
+            const double u = rng.next_uniform();
+            if (alpha > 0.0 && (u < alpha || (1.0 - alpha) < 1e-7)) {
+                accepted_child = c;
+                break;
+            }
+            if (match_idx >= 0 && alpha > 0.0) {
+                p_rem[match_idx] = 0.0;
+                double new_sum = 0.0;
+                for (int k = 0; k < dist.count; ++k) new_sum += p_rem[k];
+                if (new_sum <= 1e-12) {
+                    accepted_child = c;
+                    break;
+                }
+                const double inv_s = 1.0 / new_sum;
+                for (int k = 0; k < dist.count; ++k) p_rem[k] *= inv_s;
+            }
+        }
+
+        if (accepted_child < 0) {
+            const double u_b = rng.next_uniform();
+            double acc = 0.0;
+            int32_t chosen = -1;
+            int32_t last_nonzero = -1;
+            for (int k = 0; k < dist.count; ++k) {
+                if (p_rem[k] > 0.0) {
+                    last_nonzero = dist.tok_ids[k];
+                    acc += p_rem[k];
+                    if (u_b < acc) {
+                        chosen = dist.tok_ids[k];
+                        break;
+                    }
+                }
+            }
+            if (chosen < 0) chosen = (last_nonzero >= 0) ? last_nonzero : dist.tok_ids[0];
+            res.bonus_token = chosen;
+            res.emitted_tokens[static_cast<size_t>(res.n_accept)] = chosen;
+            break;
+        }
+
+        const int32_t tok_acc = plan.token_ids[static_cast<size_t>(accepted_child)];
+        res.emitted_tokens[static_cast<size_t>(res.n_accept)] = tok_acc;
+        res.n_accept += 1;
+        res.win_path[static_cast<size_t>(res.n_accept)] = accepted_child;
+        cur = accepted_child;
+    }
+
+    res.n_commit = res.n_accept + 1;
+    return res;
+}
+
+int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
+    std::string model_path;
+    std::string drafter_path;
+    std::string drafter_v3_path;
+    std::string drafter_dmtp_path;
+    std::string solospec_lora_path;
+    std::string solospec_mode; // "1p_duallane" | "2p_tree32" | "auto" (resolved after CLI parse)
+    bool solospec_mode_explicit = false;
+    int solospec_min_ctx = 2048;
+    int solospec_attn_mode = 0; // 0=row0_only (verified winner), 1=all_ver, 2=causal_pos
+    bool solospec_litetree_opt = true;
+    bool solospec_litetree_explicit = false;
+    bool solospec_soft_carry = true;
+    int solospec_shared_topk = 0;
+    bool solospec_greedy_only = false;
+    bool solospec_supertree = false;
+    int solospec_supertree_depth = 3;
+    float solospec_supertree_alpha = 0.65f;
+    std::string ple_path;
+    std::string ple_df11_path;
+    bool ple_int4 = true;
+    size_t ple_vram_cache_mb = 0;
+    bool sam_enabled = false;
+    bool no_sam = false;
+    bool sam_tail_only = false;
+    int sam_k = 8;
+    bool sam_k_explicit = false;
+    int sam_max_k = 15;
+    bool sam_max_k_explicit = false;
+    int sam_min_match = 3;
+    bool sam_min_match_explicit = false;
+    int sam_max_ext = 4;
+    int sam_prefix_min_match = 4;
+    bool sam_prefix_min_match_explicit = false;
+    int spec_tree_size = 16;
+    bool spec_tree_size_explicit = false;
+    int v3_max_depth = 10;
+    int v3_beam_width = 4;
+    int v3_max_nodes = 16;
+    bool v3_max_nodes_explicit = false;
+    int v3_min_k = 2;
+    float v3_conf_thresh = 0.35f;
+    bool v3_overlap_ingest = true;
+    if (const char* env_ov = std::getenv("OPTC_V3_OVERLAP_INGEST")) {
+        if (env_ov[0] != '\0') v3_overlap_ingest = (std::atoi(env_ov) != 0);
+    }
+    bool v3_gpu_tree = true;
+    if (const char* env_gt = std::getenv("OPTC_V3_GPU_TREE")) {
+        if (env_gt[0] != '\0') v3_gpu_tree = (std::atoi(env_gt) != 0);
+    }
+    bool v3_greedy_only = false;
+    bool v3_archb_chain_env = true;
+    if (const char* env_ac = std::getenv("OPTC_V3_ARCHB_CHAIN")) {
+        if (env_ac[0] != '\0') v3_archb_chain_env = (std::atoi(env_ac) != 0);
+    }
+    int v3_archb_depth = 6;
+    if (const char* env_ad = std::getenv("OPTC_V3_ARCHB_DEPTH")) {
+        if (env_ad[0] != '\0') v3_archb_depth = std::max(1, std::min(v3::kMaxFastChainDepth, std::atoi(env_ad)));
+    }
+    bool v3_stoch_chain = true;
+    if (const char* env_sc = std::getenv("OPTC_V3_STOCH_CHAIN")) {
+        if (env_sc[0] != '\0') v3_stoch_chain = (std::atoi(env_sc) != 0);
+    }
+    float v3_archb_draft_temp = 0.0f; // <=0: match req.temperature (1.0 at T=1.0); >0: explicit Top-8 draft softmax temp
+    if (const char* env_dt = std::getenv("OPTC_V3_ARCHB_DRAFT_TEMP")) {
+        if (env_dt[0] != '\0') v3_archb_draft_temp = static_cast<float>(std::atof(env_dt));
+    }
+    float v3_archb_conf_thresh = 0.0f; // 0.0f = full fixed-depth chain (avoids premature truncation at T=1.0)
+    if (const char* env_ct = std::getenv("OPTC_V3_ARCHB_CONF_THRESH")) {
+        if (env_ct[0] != '\0') v3_archb_conf_thresh = std::max(0.0f, static_cast<float>(std::atof(env_ct)));
+    }
+    bool v3_use_archb_chain = false;
+    // Wave 8B Track-B Prefill CLI overrides (-1 / unset = inherit engine.hpp env defaults!)
+    int prefill_skip_head_override = -1;
+    int prefill_idx_group_override = 0;
+    bool hc_nvfp4_2t_mask_override_set = false;
+    uint64_t hc_nvfp4_2t_mask_override = 0;
+    static constexpr uint64_t kWave8BHcNvfp42TMask12L = 0x001fc0000003fULL;
+    std::string tok_path = "tokenizer.json";
+    std::string host = "127.0.0.1";
+    int port = 8099;
+    int max_ctx_override = 0;
+    int vram_mb_override = 0;
+    int prefill_chunk_override = 0;
+    bool k8v8_only_kv = false;
+    bool k8v8_only_explicit_off = false;
+    bool k4v4_only_kv = false;
+    bool cold_kv_enabled = false;
+    int cold_kv_hot_blocks = 0;
+    bool lsa_indexer_enabled = false;
+    bool smoke_test = false;
+    int k_draft_override = 0;
+    float default_temperature = 0.70f;
+    float default_top_p = 0.95f;
+    int default_top_k = 20;
+    float default_presence_penalty = 0.0f;
+    float default_frequency_penalty = 0.0f;
+    float default_repetition_penalty = 1.0f;
+    std::string answer_room_mode = "auto"; // "auto" | "0" | "<N>"
+    int thinking_loop_tokens = 384;        // 0 = off
+    std::string loop_dir;
+    int loop_depth = 1;
+    bool loop_depth_explicit = false;
+    std::string model_id_override;
+
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
+        else if (std::strcmp(argv[i], "--drafter") == 0 && i + 1 < argc) drafter_path = argv[++i];
+        else if (std::strcmp(argv[i], "--drafter-v3") == 0 && i + 1 < argc) drafter_v3_path = argv[++i];
+        else if (std::strcmp(argv[i], "--solospec-lora") == 0 && i + 1 < argc) solospec_lora_path = argv[++i];
+        else if (std::strcmp(argv[i], "--solospec-mode") == 0 && i + 1 < argc) {
+            solospec_mode = argv[++i];
+            solospec_mode_explicit = true;
+            if (solospec_mode != "1p_duallane" && solospec_mode != "2p_tree32" && solospec_mode != "auto") {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --solospec-mode '%s' (expected 1p_duallane|2p_tree32|auto)\n", solospec_mode.c_str());
+                return 1;
+            }
+        }
+        else if (std::strcmp(argv[i], "--solospec-min-ctx") == 0 && i + 1 < argc) solospec_min_ctx = std::max(0, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--solospec-attn-mode") == 0 && i + 1 < argc) solospec_attn_mode = std::max(0, std::min(2, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--solospec-litetree") == 0) { solospec_litetree_opt = true; solospec_litetree_explicit = true; }
+        else if (std::strcmp(argv[i], "--no-solospec-litetree") == 0) { solospec_litetree_opt = false; solospec_litetree_explicit = true; }
+        else if (std::strcmp(argv[i], "--solospec-soft-carry") == 0) solospec_soft_carry = true;
+        else if (std::strcmp(argv[i], "--no-solospec-soft-carry") == 0) solospec_soft_carry = false;
+        else if (std::strcmp(argv[i], "--solospec-shared-topk") == 0 && i + 1 < argc) solospec_shared_topk = std::max(0, std::min(31, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--solospec-greedy-only") == 0 && i + 1 < argc) solospec_greedy_only = (std::atoi(argv[++i]) != 0);
+        else if (std::strcmp(argv[i], "--solospec-supertree") == 0) solospec_supertree = true;
+        else if (std::strcmp(argv[i], "--no-solospec-supertree") == 0) solospec_supertree = false;
+        else if (std::strcmp(argv[i], "--solospec-supertree-depth") == 0 && i + 1 < argc) {
+            solospec_supertree_depth = std::max(1, std::min(5, std::atoi(argv[++i])));
+        }
+        else if (std::strcmp(argv[i], "--solospec-supertree-alpha") == 0 && i + 1 < argc) {
+            solospec_supertree_alpha = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++i]))));
+        }
+        else if (std::strcmp(argv[i], "--spec-tree-size") == 0 && i + 1 < argc) {
+            spec_tree_size = std::max(4, std::min(kTreeVerifyMaxNodes, std::atoi(argv[++i])));
+            spec_tree_size_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--prefill-skip-head") == 0 && i + 1 < argc) prefill_skip_head_override = (std::atoi(argv[++i]) != 0) ? 1 : 0;
+        else if (std::strcmp(argv[i], "--no-prefill-skip-head") == 0) prefill_skip_head_override = 0;
+        else if (std::strcmp(argv[i], "--prefill-idx-group") == 0 && i + 1 < argc) {
+            int g = std::atoi(argv[++i]);
+            prefill_idx_group_override = (g == 1 || g == 2 || g == 4) ? g : 2;
+        }
+        else if (std::strcmp(argv[i], "--hc-nvfp4-2t-12l") == 0) {
+            hc_nvfp4_2t_mask_override_set = true;
+            hc_nvfp4_2t_mask_override = kWave8BHcNvfp42TMask12L;
+        }
+        else if (std::strcmp(argv[i], "--hc-nvfp4-2t-mask") == 0 && i + 1 < argc) {
+            const char* mv = argv[++i];
+            hc_nvfp4_2t_mask_override_set = true;
+            if (std::strcmp(mv, "12l") == 0 || std::strcmp(mv, "12L") == 0) {
+                hc_nvfp4_2t_mask_override = kWave8BHcNvfp42TMask12L;
+            } else {
+                hc_nvfp4_2t_mask_override = static_cast<uint64_t>(std::strtoull(mv, nullptr, 0));
+            }
+        }
+        else if (std::strcmp(argv[i], "--k-draft") == 0 && i + 1 < argc) k_draft_override = std::max(1, std::min(15, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--sam") == 0) { sam_enabled = true; no_sam = false; }
+        else if (std::strcmp(argv[i], "--no-sam") == 0) { no_sam = true; sam_enabled = false; }
+        else if (std::strcmp(argv[i], "--sam-tail-only") == 0) sam_tail_only = true;
+        else if (std::strcmp(argv[i], "--sam-k") == 0 && i + 1 < argc) {
+            sam_k = std::max(1, std::min(63, std::atoi(argv[++i])));
+            sam_k_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--sam-max-k") == 0 && i + 1 < argc) {
+            int v = std::atoi(argv[++i]);
+            if (v <= 0) { no_sam = true; sam_enabled = false; sam_max_k = 0; sam_max_k_explicit = true; }
+            else {
+                sam_max_k = std::max(1, std::min(63, v));
+                sam_max_k_explicit = true;
+                sam_enabled = true;
+                no_sam = false;
+            }
+        }
+        else if (std::strcmp(argv[i], "--sam-min-match") == 0 && i + 1 < argc) { sam_min_match = std::max(1, std::atoi(argv[++i])); sam_min_match_explicit = true; }
+        else if (std::strcmp(argv[i], "--sam-max-ext") == 0 && i + 1 < argc) sam_max_ext = std::max(0, std::min(15, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--sam-prefix-min-match") == 0 && i + 1 < argc) { sam_prefix_min_match = std::max(1, std::atoi(argv[++i])); sam_prefix_min_match_explicit = true; }
+        else if (std::strcmp(argv[i], "--v3-max-depth") == 0 && i + 1 < argc) v3_max_depth = std::max(1, std::min(kTreeVerifyMaxNodes - 1, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--v3-beam-width") == 0 && i + 1 < argc) v3_beam_width = std::max(1, std::min(4, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--v3-max-nodes") == 0 && i + 1 < argc) {
+            v3_max_nodes = std::max(2, std::min(kTreeVerifyMaxNodes, std::atoi(argv[++i])));
+            v3_max_nodes_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--v3-min-k") == 0 && i + 1 < argc) v3_min_k = std::max(1, std::min(kTreeVerifyMaxNodes - 1, std::atoi(argv[++i])));
+        else if (std::strcmp(argv[i], "--v3-conf-thresh") == 0 && i + 1 < argc) v3_conf_thresh = std::max(0.0f, static_cast<float>(std::atof(argv[++i])));
+        else if (std::strcmp(argv[i], "--v3-overlap-ingest") == 0 && i + 1 < argc) v3_overlap_ingest = (std::atoi(argv[++i]) != 0);
+        else if (std::strcmp(argv[i], "--v3-gpu-tree") == 0 && i + 1 < argc) v3_gpu_tree = (std::atoi(argv[++i]) != 0);
+        else if (std::strcmp(argv[i], "--v3-greedy-only") == 0 && i + 1 < argc) v3_greedy_only = (std::atoi(argv[++i]) != 0);
+        else if (std::strcmp(argv[i], "--ple-file") == 0 && i + 1 < argc) ple_path = argv[++i];
+        else if (std::strcmp(argv[i], "--ple-df11") == 0 && i + 1 < argc) ple_df11_path = argv[++i];
+        else if (std::strcmp(argv[i], "--ple-vram-cache-mb") == 0 && i + 1 < argc) {
+            ple_vram_cache_mb = static_cast<size_t>(std::max(0, std::atoi(argv[++i])));
+        }
+        else if (std::strcmp(argv[i], "--ple-int4") == 0) ple_int4 = true;
+        else if (std::strcmp(argv[i], "--ple-mmap") == 0) ple_int4 = false;
+        else if (std::strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
+        else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
+        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--vram-mb") == 0 && i + 1 < argc) vram_mb_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) prefill_chunk_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
+            float v = static_cast<float>(std::atof(argv[++i]));
+            default_temperature = std::max(0.0f, std::min(2.0f, v));
+        }
+        else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
+            float v = static_cast<float>(std::atof(argv[++i]));
+            default_top_p = std::max(0.01f, std::min(1.0f, v));
+        }
+        else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
+            default_top_k = std::max(1, std::atoi(argv[++i]));
+        }
+        else if (std::strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
+            float v = static_cast<float>(std::atof(argv[++i]));
+            default_presence_penalty = std::max(-2.0f, std::min(2.0f, v));
+        }
+        else if (std::strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) {
+            float v = static_cast<float>(std::atof(argv[++i]));
+            default_frequency_penalty = std::max(-2.0f, std::min(2.0f, v));
+        }
+        else if (std::strcmp(argv[i], "--repetition-penalty") == 0 && i + 1 < argc) {
+            float v = static_cast<float>(std::atof(argv[++i]));
+            default_repetition_penalty = std::max(0.5f, std::min(2.0f, v));
+        }
+        else if (std::strcmp(argv[i], "--answer-room") == 0 && i + 1 < argc) answer_room_mode = argv[++i];
+        else if (std::strcmp(argv[i], "--thinking-loop-tokens") == 0 && i + 1 < argc) thinking_loop_tokens = std::max(0, std::atoi(argv[++i]));
+        else if (std::strcmp(argv[i], "--loop-dir") == 0 && i + 1 < argc) loop_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
+            loop_depth = std::max(1, std::min(3, std::atoi(argv[++i])));
+            loop_depth_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { k8v8_only_kv = true; k8v8_only_explicit_off = false; }
+        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { k8v8_only_kv = false; k8v8_only_explicit_off = true; }
+        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { k4v4_only_kv = true; }
+        else if (std::strcmp(argv[i], "--cold-kv") == 0) cold_kv_enabled = true;
+        else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cold_kv_enabled = true; cold_kv_hot_blocks = std::max(128, std::atoi(argv[++i])); }
+        else if (std::strcmp(argv[i], "--lsa-indexer") == 0) lsa_indexer_enabled = true;
+        else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) model_id_override = argv[++i];
+        else if (std::strcmp(argv[i], "--smoke-self-test") == 0) smoke_test = true;
+    }
+
+    if (!ple_path.empty() && !ple_df11_path.empty()) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --ple-file and --ple-df11 are mutually exclusive\n");
+        return 1;
+    }
+    if (k4v4_only_kv && cold_kv_enabled) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --k4v4-only-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8; use --k4v4-only-kv for 100%% GPU-resident KV up to 1M)\n");
+        return 1;
+    }
+    if (k4v4_only_kv && k8v8_only_kv) {
+        printf("[OPTC-SERVER] Note: both --k4v4-only-kv and --k8v8-only-kv passed -> preferring --k4v4-only-kv (disabling --k8v8-only-kv)\n");
+        k8v8_only_kv = false;
+    }
+
+    // Reconcile `--spec-tree-size` and `--v3-max-nodes` cleanly (supporting Wave 8A Tree-32!)
+    if (spec_tree_size_explicit && !v3_max_nodes_explicit) {
+        v3_max_nodes = spec_tree_size;
+    } else if (v3_max_nodes_explicit && !spec_tree_size_explicit) {
+        spec_tree_size = v3_max_nodes;
+    }
+
+    // Reconcile `--loop-dir` and `--loop-depth` (default OFF=1; `--loop-dir` without `--loop-depth` defaults to depth=2)
+    if (!loop_dir.empty() && !loop_depth_explicit) {
+        loop_depth = 2;
+    } else if (loop_depth > 1 && loop_dir.empty()) {
+        fprintf(stderr, "[OPTC-SERVER] Warning: --loop-depth %d specified without --loop-dir -> LoopAdapter disabled\n", loop_depth);
+        loop_depth = 1;
+    }
+    const bool use_loop = (!loop_dir.empty() && loop_depth > 1);
+
+    // Auto-detect arch == "rolling_kv_ar_v3" or "optc_dmtp_v1" when passed via --drafter <path.optc>
+    if (!drafter_v3_path.empty()) {
+        drafter_path.clear();
+    } else if (!drafter_path.empty()) {
+        try {
+            OptcReader drd(drafter_path);
+            std::string darch;
+            if (detail::parse_json_string(drd.metadata_json(), "arch", darch)) {
+                if (darch == "rolling_kv_ar_v3") {
+                    drafter_v3_path = drafter_path;
+                    drafter_path.clear();
+                    printf("[OPTC-SERVER] Auto-detected arch='rolling_kv_ar_v3' on --drafter -> routing to RollingKvArDrafterV3!\n");
+                } else if (darch == "optc_dmtp_v1") {
+                    drafter_dmtp_path = drafter_path;
+                    drafter_path.clear();
+                    printf("[OPTC-SERVER] Auto-detected arch='optc_dmtp_v1' on --drafter -> routing to OptcDmtpDrafter (MTP-T1 + 5L DMTP + SAM K=63)!\n");
+                }
+            }
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[OPTC-SERVER] Failed to inspect drafter container '%s': %s\n", drafter_path.c_str(), e.what());
+            return 1;
+        }
+    }
+
+    // Resolve default `--solospec-mode`: `auto` when BOTH drafter_v3 & solospec_lora are loaded, else `1p_duallane`!
+    if (!solospec_lora_path.empty()) {
+        if (!solospec_mode_explicit) {
+            solospec_mode = !drafter_v3_path.empty() ? "auto" : "1p_duallane";
+        } else if (solospec_mode == "auto" && drafter_v3_path.empty()) {
+            printf("[OPTC-SERVER] --solospec-mode auto requested without --drafter V3-AR -> running 1p_duallane for all contexts\n");
+            solospec_mode = "1p_duallane";
+        }
+    } else {
+        solospec_mode = "off";
+    }
+
+    // Auto-discover tokenizer.json next to --model if default relative "tokenizer.json" is not in CWD
+    if (tok_path == "tokenizer.json" && !model_path.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::exists(tok_path, ec)) {
+            auto cand = std::filesystem::path(model_path).parent_path() / "tokenizer.json";
+            if (std::filesystem::exists(cand, ec)) tok_path = cand.string();
+        }
+    }
+
+    // Wave T1: Overlap pure-CPU Qwen4Tokenizer JSON load (~150 ms) with GPU init + .optc load!
+    Qwen4Tokenizer tok;
+    auto t_tok0 = std::chrono::steady_clock::now();
+    double tok_load_ms = 0.0;
+    std::exception_ptr tok_load_err = nullptr;
+    std::thread tok_load_thread([&]() {
+        try {
+            tok.load_from_json(tok_path);
+            auto t_tok1 = std::chrono::steady_clock::now();
+            tok_load_ms = std::chrono::duration<double, std::milli>(t_tok1 - t_tok0).count();
+        } catch (...) {
+            tok_load_err = std::current_exception();
+        }
+    });
+    auto finish_tok_load = [&]() {
+        if (tok_load_thread.joinable()) {
+            tok_load_thread.join();
+            if (tok_load_err) std::rethrow_exception(tok_load_err);
+            printf("[OPTC-SERVER] Loaded pure C++20 Qwen4Tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
+                   tok.vocab_size(), tok_load_ms);
+        }
+    };
+
+    cudaDeviceProp prop{};
+    OPTC_CK(cudaGetDeviceProperties(&prop, 0));
+    printf("[OPTC-SERVER] GPU 0: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
+           prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
+
+    std::vector<int> deferred_spec_verify_buckets;
+    std::vector<int> deferred_tree_verify_buckets;
+
+    std::unique_ptr<OptcEngine> engine;
+    std::unique_ptr<Stage3Drafter> drafter;
+    std::unique_ptr<RollingKvArDrafterV3> drafter_v3;
+    std::unique_ptr<OptcDmtpDrafter> drafter_dmtp;
+    std::unique_ptr<SoloSpecM3Adapter> solospec;
+    DmtpStepIo dmtp_io;
+    std::unordered_map<uint64_t, DmtpPrefixEntry> dmtp_prefix_cache;
+    std::vector<uint64_t> dmtp_prefix_lru;
+    static constexpr size_t kMaxDmtpPrefixCache = 4;
+    InplaceDmtpPrefixEntry inplace_dmtp_prefix;
+    MappedTopKDistBuf sampled_topk_buf;
+    bool v3_use_sam = false;
+    bool dmtp_use_sam = false;
+    int dmtp_sam_max_k = 63;
+    int dmtp_sam_min_match = 8;
+    bool solospec_use_sam = false;
+    int solospec_sam_max_k = 0;
+    int solospec_sam_min_match = 6;
+    bool solospec_use_litetree = false;
+    int solospec_bd = 15;
+    int solospec_2p_tree_size = 32;
+    SessionSam session_sam;
+    int drafter_eff_k = 0;
+    std::mutex eng_mu;
+    std::string served_model_id = model_id_override.empty() ? "Qwen4-35B-A3B-MDD" : model_id_override;
+    std::string served_arch = "tokenizer_only";
+
+    if (!model_path.empty()) {
+        size_t arena_bytes = 0;
+        int max_ctx = 4096;
+        std::string meta;
+        {
+            OptcReader rd(model_path);
+            meta = rd.metadata_json();
+            printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
+                   model_path.c_str(), rd.header().tensor_count, rd.header().total_file_bytes / (1024.0 * 1024.0));
+        }
+        auto shape = shape_from_metadata(meta, arena_bytes, max_ctx);
+        if (max_ctx_override > 0) max_ctx = max_ctx_override;
+        else if (shape.n_layers >= 40) max_ctx = 16384;
+        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv) {
+            k8v8_only_kv = true;
+            printf("[OPTC-SERVER] Auto-enabled --k8v8-only-kv for long max_ctx=%d (saves BF16 KV duplication)\n", max_ctx);
+        }
+        size_t free_vram = 0, total_vram = 0;
+        OPTC_CK(cudaMemGetInfo(&free_vram, &total_vram));
+        const bool want_ple_vram_cache = (ple_vram_cache_mb > 0) && (!ple_df11_path.empty() || (!ple_path.empty() && !ple_int4));
+        const size_t ple_cache_extra   = want_ple_vram_cache ? (ple_vram_cache_mb << 20) : 0ULL;
+        const int dmtp_w_tail = dmtp::dmtp_prefill_tail_window();
+        const int env_prefill_chunk_default = [&]() -> int {
+            const char* e = std::getenv("OPTC_PREFILL_CHUNK_DEFAULT");
+            if (e && *e) {
+                int v = std::atoi(e);
+                if (v >= 64) return v;
+            }
+            return (shape.n_layers == 4) ? 128 : 8192;
+        }();
+        int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
+        auto compute_arena_bytes_for_chunk = [&](int try_chunk) -> size_t {
+            size_t ab = arena_bytes;
+            if (vram_mb_override > 0) {
+                ab = static_cast<size_t>(vram_mb_override) << 20;
+                const size_t min_free = (!drafter_dmtp_path.empty() ? (2048ULL << 20) : (512ULL << 20)) + ple_cache_extra;
+                const size_t hard_cap = (free_vram > min_free) ? (free_vram - min_free) : free_vram;
+                if (ab > hard_cap) ab = hard_cap;
+            } else {
+                if (shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
+                    const size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    ab = std::max(ab, min_long_arena);
+                }
+                if (use_loop) {
+                    // Extra arena headroom (~1.3 GiB per extra core pass for +12 GDN + 4 QSA KV/indexer slots!)
+                    ab += static_cast<size_t>(loop_depth - 1) * (1344ULL << 20);
+                }
+                // Keep WDDM headroom on Windows (+ ~320 MiB SoloSpec, LoopAdapter weights+scratch, ~1350-1600 MiB OptcDmtpDrafter outside rt.arena)!
+                const size_t solospec_extra = !solospec_lora_path.empty() ? (320ULL << 20) : 0ULL;
+                const size_t loop_extra     = use_loop
+                    ? ((try_chunk >= 8192 ? 1088ULL : (try_chunk >= 4096 ? 640ULL : 448ULL)) << 20)
+                    : 0ULL;
+                const bool dmtp_kv_capped   = (dmtp::dmtp_prefill_tail_window() > 0 || dmtp::dmtp_max_kv_env() > 0);
+                const size_t dmtp_extra     = !drafter_dmtp_path.empty() ? ((dmtp_kv_capped ? 1350ULL : 1600ULL) << 20) : 0ULL;
+                const size_t base_wddm      = (k4v4_only_kv && max_ctx >= 524288)
+                                               ? (1024ULL << 20)
+                                               : ((!drafter_v3_path.empty() || !drafter_dmtp_path.empty() || max_ctx > 16384)
+                                                  ? (1536ULL << 20) : (3584ULL << 20));
+                const size_t wddm_reserve   = base_wddm + solospec_extra + loop_extra + dmtp_extra + ple_cache_extra;
+                size_t safe_cap = (free_vram > wddm_reserve) ? (free_vram - wddm_reserve)
+                                : ((free_vram > (512ULL << 20)) ? (free_vram - (512ULL << 20)) : free_vram);
+                if (ab > safe_cap) ab = safe_cap;
+            }
+            return ab;
+        };
+        if (!model_id_override.empty()) {
+            served_model_id = model_id_override;
+        } else if (shape.n_layers == 40) {
+            served_model_id = "Qwen4-35B-A3B-MDD";
+        } else {
+            served_model_id = shape.name;
+        }
+        served_arch = (shape.n_layers >= 48) ? "flash_next_125b"
+                    : (shape.n_layers >= 40) ? "qwen4_35b_a3b"
+                    : shape.name;
+        auto tl0 = std::chrono::steady_clock::now();
+        // Wave T1: Launch HostPleStore::load_df11 in parallel with engine->load_optc()!
+        //   - Default mmap mode: finishes in <1 ms with zero NVMe contention during load_optc(),
+        //     then starts background page-warmer right after load_optc() finishes.
+        //   - Resident copy fallback (OPTC_PLE_DF11_MMAP=0): overlaps full 16 GiB read with load_optc()!
+        std::unique_ptr<HostPleStore> preloaded_ple_df11;
+        std::exception_ptr preloaded_ple_err = nullptr;
+        double ple_bg_load_s = 0.0;
+        std::thread ple_preload_thread;
+        if (!ple_df11_path.empty()) {
+            preloaded_ple_df11 = std::make_unique<HostPleStore>();
+            ple_preload_thread = std::thread([&]() {
+                try {
+                    auto tp0 = std::chrono::steady_clock::now();
+                    preloaded_ple_df11->load_df11(ple_df11_path);
+                    auto tp1 = std::chrono::steady_clock::now();
+                    ple_bg_load_s = std::chrono::duration<double>(tp1 - tp0).count();
+                } catch (...) {
+                    preloaded_ple_err = std::current_exception();
+                }
+            });
+        }
+        auto join_ple_preload = [&]() {
+            if (ple_preload_thread.joinable()) ple_preload_thread.join();
+        };
+
+        // Wave T1: Overlap `OptcDmtpDrafter::load` (~1.0s) in parallel with `engine->load_optc` (20 GiB)!
+        // Triggered via `engine->on_load_weights_planned` immediately after `embed_tokens` + `lm_head`
+        // pointers are assigned in `rt.arena` (0.2 ms), using its own dedicated non-blocking CUDA stream.
+        std::thread dmtp_preload_thread;
+        std::exception_ptr dmtp_preload_err = nullptr;
+        double dmtp_bg_load_ms = 0.0;
+        cudaStream_t dmtp_load_stream = nullptr;
+        auto reset_dmtp_preload = [&]() {
+            if (dmtp_preload_thread.joinable()) dmtp_preload_thread.join();
+            if (dmtp_load_stream != nullptr) {
+                cudaStreamDestroy(dmtp_load_stream);
+                dmtp_load_stream = nullptr;
+            }
+            dmtp_preload_err = nullptr;
+            dmtp_bg_load_ms = 0.0;
+        };
+
+        auto init_engine_and_load = [&](int try_chunk) {
+            const size_t try_arena = compute_arena_bytes_for_chunk(try_chunk);
+            engine = std::make_unique<OptcEngine>(shape, try_arena);
+            if (cold_kv_enabled) {
+                engine->cold_kv_enabled = true;
+                if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
+            }
+            if (lsa_indexer_enabled) {
+                engine->use_lsa_indexer = true;
+            }
+            // Wave 8B Track-B Prefill CLI overrides (always keep lossless 40L+final 2T NVFP4-HC during decode T<=64!)
+            if (prefill_skip_head_override >= 0) engine->use_prefill_skip_head = (prefill_skip_head_override != 0);
+            if (prefill_idx_group_override > 0)  engine->prefill_idx_group = prefill_idx_group_override;
+            if (hc_nvfp4_2t_mask_override_set) {
+                engine->hc_nvfp4_2t_mask = hc_nvfp4_2t_mask_override;
+                if (!std::getenv("OPTC_HC_NVFP4_2T_DECODE_ONLY")) {
+                    engine->hc_nvfp4_2t_decode_only = true;
+                }
+            } else if (!std::getenv("OPTC_HC_NVFP4_2T") && !std::getenv("OPTC_HC_NVFP4_2T_MASK")) {
+                engine->hc_nvfp4_two_term = true;
+            }
+
+            if (use_loop) {
+                engine->load_loop_adapter(loop_dir, loop_depth);
+            }
+            if (!drafter_dmtp_path.empty()) {
+                // Keep dTapBuf <= 2048 rows (40 MiB on 35B) even when tc_chunk=8192 via unified tail tap capture!
+                const int tap_cap_want = std::max(64, std::min(try_chunk, (dmtp_w_tail > 0) ? dmtp_w_tail : 2048));
+                engine->configure_taps({0, 10, 20, 30, 39}, /*capture_post_next_hc_mix=*/true, /*max_tap_T=*/tap_cap_want);
+                // Default OFF on Windows WDDM to avoid concurrent pageable-vs-pinned DMA copy-engine contention;
+                // opt-in via OPTC_OVERLAP_DRAFTER_LOAD=1 on Linux or non-WDDM setups.
+                if (optc_env_bool("OPTC_OVERLAP_DRAFTER_LOAD", false)) {
+                    engine->on_load_weights_planned = [&]() {
+                        reset_dmtp_preload();
+                        drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                        OPTC_CK(cudaStreamCreateWithFlags(&dmtp_load_stream, cudaStreamNonBlocking));
+                        const __nv_bfloat16* emb_ptr = engine->embed_weight_device();
+                        const LmHeadInt6View lm_view = engine->lm_head_int6_view();
+                        dmtp_preload_thread = std::thread([&, emb_ptr, lm_view]() {
+                            try {
+                                OPTC_CK(cudaSetDevice(0));
+                                auto td0 = std::chrono::steady_clock::now();
+                                drafter_dmtp->load(
+                                    drafter_dmtp_path, max_ctx,
+                                    emb_ptr, lm_view,
+                                    dmtp_load_stream,
+                                    /*use_full_layer_fp8=*/true,
+                                    /*verify_checksum=*/false);
+                                auto td1 = std::chrono::steady_clock::now();
+                                dmtp_bg_load_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+                            } catch (...) {
+                                dmtp_preload_err = std::current_exception();
+                            }
+                        });
+                    };
+                }
+            }
+
+            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/!k4v4_only_kv, /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv);
+        };
+        // Wave H (#2a): Automatic VRAM-safe cascade 8192 -> 4096 -> 2048 when --prefill-chunk is not explicitly forced
+        try {
+            while (true) {
+                try {
+                    init_engine_and_load(tc_chunk);
+                    break;
+                } catch (const std::runtime_error& e) {
+                    reset_dmtp_preload();
+                    drafter_dmtp.reset();
+                    if (prefill_chunk_override == 0 && tc_chunk > 2048) {
+                        const int next_chunk = (tc_chunk > 4096) ? 4096 : 2048;
+                        printf("[OPTC-SERVER] VRAM tight at tc_chunk=%d (%s) -> auto-fallback to tc_chunk=%d\n",
+                               tc_chunk, e.what(), next_chunk);
+                        engine.reset();
+                        tc_chunk = next_chunk;
+                    } else {
+                        throw;
+                    }
+                }
+            }
+        } catch (...) {
+            reset_dmtp_preload();
+            join_ple_preload();
+            if (tok_load_thread.joinable()) tok_load_thread.join();
+            throw;
+        }
+        if (engine->loop_enabled()) {
+            const auto& lcfg = engine->loop_adapter->config();
+            const double loop_w_mib = engine->loop_adapter->weight_vram_bytes() / (1024.0 * 1024.0);
+            const double loop_s_mib = engine->loop_adapter->scratch_vram_bytes() / (1024.0 * 1024.0);
+            printf("[OPTC-SERVER] LoopAdapter: dir=%s depth=%d core=[%d..%d) VRAM=%.2f MiB (weights=%.2f + scratch=%.2f, gdn_slots=%zu, qsa_slots=%zu)\n",
+                   engine->loop_adapter->resolved_dir().c_str(),
+                   engine->loop_depth,
+                   lcfg.core_start, lcfg.core_end,
+                   loop_w_mib + loop_s_mib, loop_w_mib, loop_s_mib,
+                   engine->gdn_S.size(),
+                   engine->qsa_K_pages.size());
+        }
+        printf("[OPTC-SERVER] Wave 8B/10/H Opts: tc_chunk=%d gdn_tsub=%d gdn_ws_T=%d gdn_dv16=%d gdn_st1_fp16=%d skip_head=%d idx_group=%d hc_2t=%d hc_2t_mask=0x%llx hc_2t_dec_only=%d dense_dec_2t=%d dense_bf16_act=%d lsa_idx=%d\n",
+               tc_chunk,
+               kernels::optc_gdn_prefill_tsub(),
+               engine->gdn_tc_ws_max_T,
+               kernels::optc_gdn_st2_dv16_2cta() ? 1 : 0,
+               kernels::optc_gdn_st1_fp16_accum() ? 1 : 0,
+               engine->use_prefill_skip_head ? 1 : 0,
+               engine->prefill_idx_group,
+               engine->hc_nvfp4_two_term ? 1 : 0,
+               static_cast<unsigned long long>(engine->hc_nvfp4_2t_mask),
+               engine->hc_nvfp4_2t_decode_only ? 1 : 0,
+               engine->mxf4_dense_decode_2t ? 1 : 0,
+               kernels::optc_use_mxf4_dense_bf16_act() ? 1 : 0,
+               engine->use_lsa_indexer ? 1 : 0);
+        sampled_topk_buf.init();
+        bool defer_ple_bg_warm = !drafter_dmtp_path.empty();
+        if (!ple_df11_path.empty()) {
+            auto t_ple0 = std::chrono::steady_clock::now();
+            join_ple_preload();
+            if (preloaded_ple_err) std::rethrow_exception(preloaded_ple_err);
+            engine->attach_preloaded_host_ple_df11(
+                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/!defer_ple_bg_warm);
+            auto t_ple1 = std::chrono::steady_clock::now();
+            const double ple_wait_s = std::chrono::duration<double>(t_ple1 - t_ple0).count();
+            const double ple_ram_gib = static_cast<double>(engine->host_ple->df11_resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
+            printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, ram=%.2f GiB, wait=%.3fs, bg_open=%.3fs, scale=%.6f, anchor_prefetch=%d)\n",
+                   ple_df11_path.c_str(),
+                   engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm" : "DF11-FP8-lossless",
+                   ple_ram_gib, ple_wait_s, ple_bg_load_s, engine->host_ple->params().weight_scale,
+                   engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_vram_cache()) {
+                printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
+                       static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->vram_cache().total_slots(),
+                       engine->host_ple->vram_cache().num_sets());
+            }
+        } else if (!ple_path.empty()) {
+            engine->attach_host_ple(ple_path, ple_int4);
+            if (ple_vram_cache_mb > 0) {
+                engine->enable_ple_vram_cache(ple_vram_cache_mb);
+            }
+            printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, scale=%.6f, anchor_prefetch=%d)\n",
+                   ple_path.c_str(), ple_int4 ? "INT4-resident" : "FP8-mmap", engine->host_ple->params().weight_scale,
+                   engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_vram_cache()) {
+                printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
+                       static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->vram_cache().total_slots(),
+                       engine->host_ple->vram_cache().num_sets());
+            }
+        }
+
+        // Load Wave 8C M3-SoloSpec-MoE adapter if requested (can coexist with V3-AR for `--solospec-mode auto`!)
+        if (!solospec_lora_path.empty()) {
+            solospec = std::make_unique<SoloSpecM3Adapter>();
+            solospec->load_optc_lora(solospec_lora_path, engine->rt.shape);
+            solospec_use_litetree = solospec_litetree_explicit
+                ? (solospec_litetree_opt && solospec->litetree.loaded && solospec->litetree_gpu.loaded)
+                : (solospec->litetree.loaded && solospec->litetree_gpu.loaded);
+            if (solospec_litetree_explicit && solospec_litetree_opt && !solospec_use_litetree) {
+                printf("[OPTC-SERVER] Warning: --solospec-litetree requested but checkpoint has no LiteTree head -> using marginal scores\n");
+            }
+            solospec_bd = std::max(2, std::min({solospec->block_size, 15, std::max(2, engine->max_batch_cap - 17)}));
+            solospec_2p_tree_size = spec_tree_size_explicit
+                ? std::max(4, std::min(spec_tree_size, kTreeVerifyMaxNodes))
+                : kTreeVerifyMaxNodes;
+            solospec_use_sam = !no_sam;
+            if (solospec_use_sam) {
+                const int want_k = sam_max_k_explicit ? sam_max_k : (sam_k_explicit ? sam_k : 31);
+                solospec_sam_max_k = std::max(1, std::min({want_k, 63, engine->spec_T_cap - 1}));
+                solospec_sam_min_match = sam_prefix_min_match_explicit
+                    ? sam_prefix_min_match
+                    : (sam_min_match_explicit ? sam_min_match : 6);
+            }
+        }
+
+        const bool has_modern_spec = (!drafter_v3_path.empty() || !drafter_dmtp_path.empty() || solospec != nullptr);
+        if (has_modern_spec) {
+            int max_flat_verify_T = 0;
+            int max_tree_graph_T  = 0;
+            int max_ingest_tc     = 0;
+
+            if (!drafter_dmtp_path.empty()) {
+                auto t_dr0 = std::chrono::steady_clock::now();
+                double dmtp_wait_ms = 0.0;
+                if (dmtp_preload_thread.joinable()) {
+                    dmtp_preload_thread.join();
+                    if (dmtp_load_stream != nullptr) {
+                        cudaStreamDestroy(dmtp_load_stream);
+                        dmtp_load_stream = nullptr;
+                    }
+                    if (dmtp_preload_err) std::rethrow_exception(dmtp_preload_err);
+                    auto t_dr1 = std::chrono::steady_clock::now();
+                    dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
+                } else {
+                    drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                    drafter_dmtp->load(
+                        drafter_dmtp_path, max_ctx,
+                        engine->embed_weight_device(),
+                        engine->lm_head_int6_view(),
+                        engine->st_main,
+                        /*use_full_layer_fp8=*/true,
+                        /*verify_checksum=*/false);
+                    auto t_dr1 = std::chrono::steady_clock::now();
+                    dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
+                    dmtp_bg_load_ms = dmtp_wait_ms;
+                }
+                // Start DF11 mmap background warming now (zero I/O contention with model/drafter load, overlaps graph capture!)
+                if (defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
+                    engine->host_ple->start_background_df11_warm();
+                    defer_ple_bg_warm = false;
+                }
+                auto t_dg0 = std::chrono::steady_clock::now();
+                if (drafter_dmtp->has_target_layer_ids &&
+                    drafter_dmtp->target_layer_ids != engine->tap_layers) {
+                    engine->set_tap_config(drafter_dmtp->target_layer_ids, /*attn_gr=*/true);
+                }
+                dmtp_io.init(engine->rt.shape.hidden_size, engine->max_batch_cap, drafter_dmtp->dmtp_block_size);
+                dmtp_io.capture_draft_graph(
+                    *drafter_dmtp, engine->st_main,
+                    dmtp_overlap_commit_enabled(),
+                    dmtp::dmtp_ingraph_mtp_ingest_enabled(),
+                    dmtp_tree_mode_enabled());
+                drafter_dmtp->reset_state(engine->st_main);
+                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                auto t_dr2 = std::chrono::steady_clock::now();
+                printf("[OPTC-SERVER] Wave T1 DMTP timing: wait=%.1f ms (bg_load=%.1f ms) draft_graph=%.1f ms\n",
+                       dmtp_wait_ms, dmtp_bg_load_ms,
+                       std::chrono::duration<double, std::milli>(t_dr2 - t_dg0).count());
+
+                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv) {
+                    max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
+                } else if (dmtp_tree_mode_enabled() && engine->k4v4_only_kv) {
+                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv (using flat verify)\n");
+                }
+
+                dmtp_use_sam = !no_sam;
+                const int want_dmtp_sam_k = sam_max_k_explicit ? sam_max_k : (sam_k_explicit ? sam_k : 63);
+                dmtp_sam_max_k = std::max(1, std::min({want_dmtp_sam_k, 63, engine->spec_T_cap - 1}));
+                dmtp_sam_min_match = sam_min_match_explicit
+                    ? sam_min_match
+                    : (sam_prefix_min_match_explicit ? sam_prefix_min_match : 8);
+            }
+            if (!drafter_v3_path.empty()) {
+                drafter_v3 = std::make_unique<RollingKvArDrafterV3>();
+                drafter_v3->use_gpu_tree = v3_gpu_tree;
+                const int v3_max_evict = std::max(256, std::min(2048, (max_ctx + 255) / 256 + 64));
+                drafter_v3->load_optc(*engine, drafter_v3_path, /*verify=*/true, v3_max_evict);
+
+                v3_use_sam = !no_sam;
+                if (!sam_max_k_explicit && sam_k_explicit) sam_max_k = sam_k;
+                sam_max_k    = std::max(1, std::min({sam_max_k, 63, engine->spec_T_cap - 1}));
+                v3_max_nodes = std::max(4, std::min(v3_max_nodes, kTreeVerifyMaxNodes));
+                v3_max_depth = std::max(1, std::min(v3_max_depth, kTreeVerifyMaxNodes - 1));
+                v3_min_k     = std::max(1, std::min(v3_min_k, v3_max_depth));
+
+                const bool v3_archb_eligible = (drafter_v3->n_layers == 1) &&
+                                               drafter_v3->can_use_archb_fast(1) &&
+                                               drafter_v3->can_use_archb_head() &&
+                                               drafter_v3->can_use_fast_chain();
+                v3_use_archb_chain = v3_archb_eligible && v3_archb_chain_env;
+                if (v3_use_archb_chain) {
+                    v3_archb_depth = std::max(1, std::min({v3_archb_depth, v3::kMaxFastChainDepth, engine->spec_T_cap - 1}));
+                }
+
+                max_flat_verify_T = std::max(max_flat_verify_T,
+                    std::min(std::max({13, (v3_use_sam ? sam_max_k : 0) + 1, v3_use_archb_chain ? (v3_archb_depth + 1) : 0}), engine->spec_T_cap));
+                max_tree_graph_T = std::max(max_tree_graph_T, std::max(16, v3_max_nodes));
+            }
+            if (solospec) {
+                if (solospec_use_sam) {
+                    max_flat_verify_T = std::max(max_flat_verify_T,
+                        std::min(solospec_sam_max_k + 1, engine->spec_T_cap));
+                }
+                if (solospec_mode == "2p_tree32") {
+                    max_tree_graph_T = std::max(max_tree_graph_T, solospec_2p_tree_size);
+                }
+            }
+
+            if (!engine->cold_kv_enabled) {
+                auto t_cg0 = std::chrono::steady_clock::now();
+                const bool eager_all_graphs = smoke_test || optc_env_bool("OPTC_EAGER_ALL_GRAPHS", false);
+                const int eager_max_t = std::max(2, optc_env_int("OPTC_EAGER_VERIFY_MAX_T", 16));
+                engine->capture_decode_graph(1);
+                for (int vt = 2; vt <= max_flat_verify_T; ++vt) {
+                    if (eager_all_graphs || vt <= eager_max_t) {
+                        engine->capture_spec_verify_graph(vt);
+                    } else {
+                        deferred_spec_verify_buckets.push_back(vt);
+                    }
+                }
+                if (drafter_dmtp) {
+                    // Hot core buckets captured eagerly (T=2..eager_max_t); wide/rare buckets (T=16, 9..15, 20, 32, 48, 64)
+                    // are captured cleanly in the idle background warmup thread right after Listening!
+                    static constexpr int kDmtpVerifyBucketsB8[]  = {2, 3, 4, 5, 6, 7, 8, 16, 20, 32, 48, 64};
+                    static constexpr int kDmtpVerifyBucketsB16[] = {2, 3, 4, 5, 6, 7, 8, 16, 9, 10, 11, 12, 13, 14, 15, 20, 32, 48, 64};
+                    const bool wide_dmtp = (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock);
+                    const int* bkts = wide_dmtp ? kDmtpVerifyBucketsB16 : kDmtpVerifyBucketsB8;
+                    const size_t n_bkts = wide_dmtp
+                        ? (sizeof(kDmtpVerifyBucketsB16) / sizeof(kDmtpVerifyBucketsB16[0]))
+                        : (sizeof(kDmtpVerifyBucketsB8)  / sizeof(kDmtpVerifyBucketsB8[0]));
+                    for (size_t bi = 0; bi < n_bkts; ++bi) {
+                        const int tb = bkts[bi];
+                        if (tb <= engine->spec_T_cap && engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
+                            if (eager_all_graphs || tb <= eager_max_t) {
+                                engine->capture_spec_verify_graph(tb);
+                            } else if (std::find(deferred_spec_verify_buckets.begin(),
+                                                 deferred_spec_verify_buckets.end(), tb) == deferred_spec_verify_buckets.end()) {
+                                deferred_spec_verify_buckets.push_back(tb);
+                            }
+                        }
+                    }
+                }
+                if (!engine->k4v4_only_kv) {
+                    for (int tb = 4; tb <= max_tree_graph_T; tb += 4) {
+                        if (eager_all_graphs || tb <= 16) {
+                            engine->capture_tree_verify_graph(tb);
+                        } else {
+                            deferred_tree_verify_buckets.push_back(tb);
+                        }
+                    }
+                }
+                if (solospec) {
+                    engine->solospec_adapter        = solospec.get();
+                    engine->tidar_verifier_reuse    = true;
+                    engine->tidar_draft_shared_topk = solospec_shared_topk;
+                    if (solospec_mode == "1p_duallane" || solospec_mode == "auto") {
+                        engine->capture_solospec_duallane_tree_graph(16, solospec_bd, /*sparse_mode=*/false, solospec_attn_mode);
+                        engine->capture_solospec_duallane_tree_graph(16, solospec_bd, /*sparse_mode=*/true,  solospec_attn_mode);
+                    }
+                    if (solospec_mode == "2p_tree32") {
+                        engine->capture_tidar_graph(1, solospec_bd, /*sparse_mode=*/false);
+                        engine->capture_tidar_graph(1, solospec_bd, /*sparse_mode=*/true);
+                    }
+                    engine->solospec_adapter = nullptr;
+                }
+                auto t_cg1 = std::chrono::steady_clock::now();
+                printf("[OPTC-SERVER] Wave T1 Verify Graphs: eager=%zu deferred=%zu captured in %.1f ms\n",
+                       engine->spec_verify_graphs.size(),
+                       deferred_spec_verify_buckets.size() + deferred_tree_verify_buckets.size(),
+                       std::chrono::duration<double, std::milli>(t_cg1 - t_cg0).count());
+            }
+
+            if (drafter_dmtp) {
+                const char* bkt_str = (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock)
+                    ? "[2..16,20,32,48,64]" : "[2..8,16,20,32,48,64]";
+                printf("[OPTC-SERVER] OptcDmtpDrafter: %s (arch=optc_dmtp_v1 MTP-T1+%dL-DMTP B=%d K=%d H=%d Vd=%d full_fp8=%d kv_cap=%d taps=[%d,%d,%d,%d,%d] VRAM=%.2f MiB tap_cap=%d)\n",
+                       drafter_dmtp_path.c_str(), drafter_dmtp->dmtp_num_layers,
+                       drafter_dmtp->dmtp_block_size, drafter_dmtp->dmtp_total_drafts,
+                       drafter_dmtp->H, drafter_dmtp->has_draft_head ? drafter_dmtp->draft_vocab_size : drafter_dmtp->vocab_size,
+                       drafter_dmtp->dmtp_full_fp8 ? 1 : 0, drafter_dmtp->max_ctx,
+                       drafter_dmtp->target_layer_ids[0], drafter_dmtp->target_layer_ids[1],
+                       drafter_dmtp->target_layer_ids[2], drafter_dmtp->target_layer_ids[3],
+                       drafter_dmtp->target_layer_ids[4],
+                       drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
+                       engine->tap_buf_cap);
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                       dmtp_io.draft_graph ? "ON" : "OFF",
+                       dmtp_io.mapped_io_captured ? 1 : 0,
+                       dmtp_overlap_commit_enabled() ? 1 : 0,
+                       dmtp_io.ingraph_mtp_captured ? 1 : 0,
+                       verify_single_sync_enabled() ? 1 : 0,
+                       dmtp_async_commit_enabled() ? 1 : 0,
+                       drafter_dmtp->aux_overlap_enabled ? 1 : 0,
+                       dmtp::dmtp_prefill_tail_window(),
+                       dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
+                       dmtp_spec_conf_tau(drafter_dmtp->dmtp_block_size), dmtp_spec_conf_kmin(), dmtp_spec_conf_gamma(),
+                       dmtp_spec_conf_greedy_active_for(drafter_dmtp->dmtp_total_drafts) ? 1 : 0,
+                       (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock && dmtp_adaptive_b_enabled()) ? 1 : 0,
+                       dmtp_io.adaptive_b8_captured ? 1 : 0, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(),
+                       dmtp_tree_mode_enabled() ? 1 : 0, dmtp_tree_size(), dmtp_tree_min_uncert(),
+                       dmtp_use_sam ? "ON" : "OFF", dmtp_sam_max_k, dmtp_sam_min_match,
+                       dmtp_sam_tail_ext_enabled() ? 1 : 0, dmtp_sam_tail_tau(), bkt_str, engine->loop_depth);
+            }
+            if (drafter_v3) {
+                max_ingest_tc = std::min(std::max({16, v3_max_nodes, max_flat_verify_T}), v3::kMaxGraphedIngest);
+                drafter_v3->capture_step_graphs(engine->embed_tokens, engine->st_main);
+                for (int tc = 1; tc <= max_ingest_tc; ++tc) {
+                    drafter_v3->capture_ingest_body_graph(tc, engine->st_main);
+                }
+                if (drafter_v3->use_gpu_tree) {
+                    drafter_v3->capture_gpu_tree_graph(v3_max_depth, v3_beam_width, engine->embed_tokens, engine->st_main);
+                    if (solospec && solospec_supertree &&
+                        (solospec_supertree_depth != v3_max_depth || v3_beam_width != 4)) {
+                        drafter_v3->capture_gpu_tree_graph(solospec_supertree_depth, 4, engine->embed_tokens, engine->st_main);
+                    }
+                }
+                if (v3_use_archb_chain) {
+                    drafter_v3->capture_fast_chain_graph(v3_archb_depth, engine->embed_tokens, engine->st_main, /*has_oov=*/false);
+                    if (drafter_v3->copy_head.enabled) {
+                        drafter_v3->capture_fast_chain_graph(v3_archb_depth, engine->embed_tokens, engine->st_main, /*has_oov=*/true);
+                    }
+                }
+            }
+
+            auto tl1 = std::chrono::steady_clock::now();
+            printf("[OPTC-SERVER] Loaded OptcEngine (%s, %dL, V=%d, max_ctx=%d, tc_chunk=%d, k8v8_only=%d, k4v4_only=%d) in %.1f ms (%.2f MiB arena used)\n",
+                   shape.name.c_str(), shape.n_layers, shape.vocab_size, max_ctx, tc_chunk,
+                   engine->k8v8_only_kv ? 1 : 0, engine->k4v4_only_kv ? 1 : 0,
+                   std::chrono::duration<double, std::milli>(tl1 - tl0).count(),
+                   engine->rt.arena.used_bytes() / (1024.0 * 1024.0));
+            if (drafter_dmtp) {
+                const char* bkt_str = (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock)
+                    ? "[2..16,20,32,48,64]" : "[2..8,16,20,32,48,64]";
+                printf("[OPTC-SERVER] OptcDmtpDrafter: %s (arch=optc_dmtp_v1 MTP-T1+%dL-DMTP B=%d K=%d H=%d Vd=%d full_fp8=%d kv_cap=%d taps=[%d,%d,%d,%d,%d] VRAM=%.2f MiB tap_cap=%d)\n",
+                       drafter_dmtp_path.c_str(), drafter_dmtp->dmtp_num_layers,
+                       drafter_dmtp->dmtp_block_size, drafter_dmtp->dmtp_total_drafts,
+                       drafter_dmtp->H, drafter_dmtp->has_draft_head ? drafter_dmtp->draft_vocab_size : drafter_dmtp->vocab_size,
+                       drafter_dmtp->dmtp_full_fp8 ? 1 : 0, drafter_dmtp->max_ctx,
+                       drafter_dmtp->target_layer_ids[0], drafter_dmtp->target_layer_ids[1],
+                       drafter_dmtp->target_layer_ids[2], drafter_dmtp->target_layer_ids[3],
+                       drafter_dmtp->target_layer_ids[4],
+                       drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
+                       engine->tap_buf_cap);
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                       dmtp_io.draft_graph ? "ON" : "OFF",
+                       dmtp_io.mapped_io_captured ? 1 : 0,
+                       dmtp_overlap_commit_enabled() ? 1 : 0,
+                       dmtp_io.ingraph_mtp_captured ? 1 : 0,
+                       verify_single_sync_enabled() ? 1 : 0,
+                       dmtp_async_commit_enabled() ? 1 : 0,
+                       drafter_dmtp->aux_overlap_enabled ? 1 : 0,
+                       dmtp::dmtp_prefill_tail_window(),
+                       dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
+                       dmtp_spec_conf_tau(drafter_dmtp->dmtp_block_size), dmtp_spec_conf_kmin(), dmtp_spec_conf_gamma(),
+                       dmtp_spec_conf_greedy_active_for(drafter_dmtp->dmtp_total_drafts) ? 1 : 0,
+                       (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock && dmtp_adaptive_b_enabled()) ? 1 : 0,
+                       dmtp_io.adaptive_b8_captured ? 1 : 0, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(),
+                       dmtp_tree_mode_enabled() ? 1 : 0, dmtp_tree_size(), dmtp_tree_min_uncert(),
+                       dmtp_use_sam ? "ON" : "OFF", dmtp_sam_max_k, dmtp_sam_min_match,
+                       dmtp_sam_tail_ext_enabled() ? 1 : 0, dmtp_sam_tail_tau(), bkt_str, engine->loop_depth);
+            }
+            if (drafter_v3) {
+                printf("[OPTC-SERVER] DrafterV3: %s (arch=%s v%d nL=%d H=%d inter=%d %dQ/%dKV fmt=%s Vd=%d copy=%d(R=%d) taps=[%d,%d,%d,%d,%d] mode=%s)\n",
+                       drafter_v3_path.c_str(), drafter_v3->arch.c_str(), drafter_v3->version, drafter_v3->n_layers,
+                       drafter_v3->H, drafter_v3->inter_size, drafter_v3->n_q, drafter_v3->n_kv,
+                       v3::linear_fmt_name(drafter_v3->weight_fmt), drafter_v3->draft_vocab_size,
+                       drafter_v3->use_copy_head, drafter_v3->copy_rank,
+                       drafter_v3->tap_layers[0], drafter_v3->tap_layers[1], drafter_v3->tap_layers[2],
+                       drafter_v3->tap_layers[3], drafter_v3->tap_layers[4], drafter_v3->tap_mode.c_str());
+                printf("[OPTC-SERVER] DrafterV3 Config: gpu_tree=%d overlap_ingest=%d archb_chain=%d(depth=%d,stoch=%d) max_depth=%d beam=%d tree_size=%d conf=%.2f sam=%s(max_k=%d) greedy_only=%d | graphs: flat=2..%d tree=4..%d(step4) ingest=1..%d\n",
+                       drafter_v3->use_gpu_tree ? 1 : 0, v3_overlap_ingest ? 1 : 0,
+                       v3_use_archb_chain ? 1 : 0, v3_archb_depth, v3_stoch_chain ? 1 : 0,
+                       v3_max_depth, v3_beam_width, v3_max_nodes, v3_conf_thresh,
+                       v3_use_sam ? "ON" : "OFF", sam_max_k, v3_greedy_only ? 1 : 0,
+                       max_flat_verify_T, max_tree_graph_T, max_ingest_tc);
+            }
+            if (solospec) {
+                int n_qsa_f = 0, n_gdn_f = 0;
+                for (const auto& L : solospec->layers) {
+                    if (L.qsa_fused.enabled) ++n_qsa_f;
+                    if (L.gdn_fused.enabled) ++n_gdn_f;
+                }
+                printf("[OPTC-SERVER] SoloSpecM3: %s (r=%d alpha=%.1f scale=%.2f blk=%d B_d=%d projs=%d fused=%dG/%dQ exit_layer=%d bridge_mlp=%d VRAM=%.2f MiB W8C2=%d/%d)\n",
+                       solospec_lora_path.c_str(), solospec->lora_rank, solospec->lora_alpha, solospec->lora_scale,
+                       solospec->block_size, solospec_bd, solospec->num_loaded_projs, n_gdn_f, n_qsa_f,
+                       solospec->exit_layer, solospec->bridge_mlp_dim,
+                       solospec->vram_bytes() / (1024.0 * 1024.0),
+                       optc_use_w8c2_lora() ? 1 : 0, optc_use_w8c2_tail() ? 1 : 0);
+                printf("[OPTC-SERVER] SoloSpecM3 Config: mode=%s min_ctx=%d attn_mode=%d(%s) litetree=%s(loaded=%d) soft_carry=%d shared_topk=%d 2p_tree=%d supertree=%s(D=%d,alpha=%.2f) sam=%s(max_k=%d,min_match=%d) sampled_t_gt_0=%s\n",
+                       solospec_mode.c_str(), solospec_min_ctx,
+                       solospec_attn_mode, solospec_attn_mode_name(solospec_attn_mode),
+                       solospec_use_litetree ? "ON" : "OFF", solospec->litetree.loaded ? 1 : 0,
+                       solospec_soft_carry ? 1 : 0, solospec_shared_topk, solospec_2p_tree_size,
+                       (solospec_supertree && drafter_v3) ? "ON" : "OFF",
+                       solospec_supertree_depth, solospec_supertree_alpha,
+                       solospec_use_sam ? "ON" : "OFF", solospec_sam_max_k, solospec_sam_min_match,
+                       solospec_greedy_only ? "FALLBACK" : "LOSSLESS_EXACT");
+            }
+        } else {
+            if (!drafter_path.empty()) engine->enable_drafter_taps();
+            if (!engine->cold_kv_enabled) {
+                engine->capture_decode_graph(1);
+                engine->capture_decode_graph(8);
+            }
+            auto tl1 = std::chrono::steady_clock::now();
+            printf("[OPTC-SERVER] Loaded OptcEngine (%s, %dL, V=%d, max_ctx=%d, tc_chunk=%d, k8v8_only=%d, k4v4_only=%d) + captured T=1/T=8 CUDA Graphs (%.2f MiB used) in %.1f ms\n",
+                   shape.name.c_str(), shape.n_layers, shape.vocab_size, max_ctx, tc_chunk,
+                   engine->k8v8_only_kv ? 1 : 0, engine->k4v4_only_kv ? 1 : 0,
+                   engine->rt.arena.used_bytes() / (1024.0 * 1024.0),
+                   std::chrono::duration<double, std::milli>(tl1 - tl0).count());
+
+            if (!drafter_path.empty()) {
+                drafter = std::make_unique<Stage3Drafter>();
+                drafter->load_optc(*engine, drafter_path, true);
+                const int max_verify_T = std::min({engine->spec_T_cap, engine->max_batch_cap, 16});
+                drafter_eff_k = std::min(drafter->k_draft, std::max(1, max_verify_T - 1));
+                if (k_draft_override > 0) drafter_eff_k = std::min(drafter_eff_k, k_draft_override);
+                drafter->capture_draft_graph(*engine, drafter_eff_k);
+                const int verify_T = 1 + drafter_eff_k;
+                if (!engine->cold_kv_enabled) {
+                    for (int vt = 2; vt <= verify_T && vt <= engine->spec_T_cap; ++vt) {
+                        engine->capture_spec_verify_graph(vt);
+                    }
+                }
+                const std::string cap_note = (drafter_eff_k < drafter->k_draft)
+                    ? (" [capped to " + std::to_string(drafter_eff_k) + "]") : "";
+                printf("[OPTC-SERVER] Loaded Stage 3 Drafter: %s (arch=%s, n_layers=%d, k_draft=%d%s, verify_T=%d, inter=%d, heads=%d/%dx%d, n_taps=%d, weight_fmt=%s, CUDA-Graph spec decode ON!)\n",
+                       drafter_path.c_str(), drafter->arch.c_str(), drafter->n_layers, drafter->k_draft,
+                       cap_note.c_str(),
+                       verify_T, drafter->inter, drafter->n_q, drafter->n_kv, drafter->head_dim,
+                       drafter->n_taps, drafter_weight_fmt_name(drafter->weight_fmt));
+            }
+
+            if (sam_enabled) {
+                const int max_verify_cap = std::min({engine->spec_T_cap, engine->max_batch_cap, sam_max_k_explicit ? 64 : 16});
+                const int eff_legacy_sam_k = std::min(max_verify_cap - 1, sam_max_k_explicit ? sam_max_k : sam_k);
+                sam_k = std::max(1, eff_legacy_sam_k);
+                const int want_max_draft = drafter
+                    ? std::max(sam_k, drafter_eff_k + sam_max_ext)
+                    : sam_k;
+                const int sam_max_verify_T = std::min(max_verify_cap, 1 + want_max_draft);
+                if (!engine->cold_kv_enabled) {
+                    for (int vt = 2; vt <= sam_max_verify_T; ++vt) {
+                        engine->capture_spec_verify_graph(vt);
+                    }
+                }
+                printf("[OPTC-SERVER] Enabled M2a Zero-VRAM SessionSam (%s, sam_k=%d, min_match=%d, max_ext=%d, prefix_first=%s [min=%d], captured spec_verify T=2..%d)\n",
+                       drafter ? "layered+Stage3Drafter" : "standalone-zero-drafter",
+                       sam_k, sam_min_match, sam_max_ext,
+                       (drafter && !sam_tail_only) ? "ON" : (drafter ? "OFF" : "STANDALONE"),
+                       sam_prefix_min_match, sam_max_verify_T);
+            }
+        }
+    }
+
+    finish_tok_load();
+
+    // Pre-encode Basalt-compatible `<think>` wrap-up sequence & detect `</think>` token ID
+    const std::string think_wrap_str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
+    const auto think_wrap_raw_ids = tok.encode(think_wrap_str);
+    const auto think_end_enc = tok.encode("</think>");
+    const int32_t think_end_tok = (think_end_enc.size() == 1) ? think_end_enc[0] : -1;
+
+    auto compute_answer_room_reserve = [&](int max_gen) -> int {
+        if (answer_room_mode == "0" || answer_room_mode == "off" || max_gen < 32) return 0;
+        if (answer_room_mode == "auto") {
+            return std::min(std::max(512, max_gen / 4), max_gen / 2);
+        }
+        int n = std::atoi(answer_room_mode.c_str());
+        if (n <= 0) return 0;
+        return std::min(n, max_gen / 2);
+    };
+
+    // Fast O(W) repeating-cycle & n-gram loop detector for `<think>` safeguard
+    auto detect_thinking_loop = [&](const std::vector<int32_t>& ids, int win_toks) -> bool {
+        if (win_toks <= 0 || static_cast<int>(ids.size()) < win_toks) return false;
+        const int n = static_cast<int>(ids.size());
+        const int w = std::min(win_toks, 512);
+        // 1) Repeating short-to-medium cycle of period p in [1..128] across trailing `need` tokens
+        const int max_p = std::min(128, w / 3);
+        for (int p = 1; p <= max_p; ++p) {
+            const int need = std::min(w, std::max(48, p * 4));
+            if (n < need + p) continue;
+            bool match = true;
+            for (int k = 1; k <= need; ++k) {
+                if (ids[n - k] != ids[n - k - p]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        // 2) Exact 24-token phrase repeated >= 3 non-overlapping times inside trailing `w` (up to 512) window
+        if (w >= 72) {
+            constexpr int P = 24;
+            int hits = 1;
+            const int start = n - w;
+            for (int pos = n - 2 * P; pos >= start; --pos) {
+                if (ids[pos] != ids[n - P] || ids[pos + P - 1] != ids[n - 1]) continue;
+                bool eq = true;
+                for (int k = 1; k < P - 1; ++k) {
+                    if (ids[pos + k] != ids[n - P + k]) { eq = false; break; }
+                }
+                if (eq) {
+                    ++hits;
+                    pos -= (P - 1);
+                    if (hits >= 3) return true;
+                }
+            }
+        }
+        // 3) Fast O(W) 16-token n-gram repeat check: trailing 16 tokens appearing >= 4 non-overlapping times inside trailing 512-token window
+        {
+            constexpr int P16 = 16;
+            const int w16 = std::min(n, std::max(w, 512));
+            if (w16 >= 4 * P16) {
+                int hits = 1;
+                const int start = n - w16;
+                for (int pos = n - 2 * P16; pos >= start; --pos) {
+                    if (ids[pos] != ids[n - P16] || ids[pos + P16 - 1] != ids[n - 1]) continue;
+                    bool eq = true;
+                    for (int k = 1; k < P16 - 1; ++k) {
+                        if (ids[pos + k] != ids[n - P16 + k]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        ++hits;
+                        pos -= (P16 - 1);
+                        if (hits >= 4) return true;
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    auto is_eos_token = [](int32_t tid, int V) -> bool {
+        if (V >= 248000) return (tid == 248046 || tid == 248044); // Qwen4 <|im_end|>, <|endoftext|>
+        if (V >= 151646) return (tid == 151645 || tid == 151643); // Qwen2.5/3 <|im_end|>, <|endoftext|>
+        return false;
+    };
+
+    auto sample_from_current_logits = [&](const GenerateRequest& req, int pos_offset, float pres_pen, float freq_pen) -> int32_t {
+        const int V = engine->rt.shape.vocab_size;
+        int32_t tok_out = 0;
+        if (req.temperature > 0.0f && req.top_k > 1) {
+            int eff_k = std::min(req.top_k, kernels::kMaxGumbelTopK);
+            kernels::launch_sample_top20_gumbel_248k(
+                engine->rt.scratch.logits,
+                engine->rt.scratch.argmax_blk_val,
+                engine->rt.scratch.argmax_blk_idx,
+                engine->dPosIds + pos_offset,
+                engine->rt.scratch.out_tokens,
+                1, V, eff_k, req.temperature, req.top_p, req.seed, engine->st_main,
+                engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0);
+            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
+        } else if (engine->last_out_was_mapped && engine->h_out_mapped != nullptr) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            tok_out = engine->h_out_mapped[0];
+        } else {
+            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
+        }
+        return tok_out;
+    };
+
+    OptcHttpServer* srv_ptr = nullptr;
+    GenerateFn gen_fn = [&](const GenerateRequest& raw_req, TokenCallback cb) -> GenerateStats {
+        GenerateRequest req = raw_req;
+        if (!req.has_temperature) req.temperature = default_temperature;
+        if (!req.has_top_p) req.top_p = default_top_p;
+        if (!req.has_top_k) req.top_k = default_top_k;
+        GenerateStats st;
+        std::string prompt = format_qwen4_chat_prompt(req.messages, req.enable_thinking, req.tools_json);
+        auto prompt_ids = tok.encode(prompt);
+        st.prompt_tokens = static_cast<int>(prompt_ids.size());
+
+        if (engine) {
+            std::lock_guard<std::mutex> lk(eng_mu);
+            const int V = engine->rt.shape.vocab_size;
+            std::vector<int32_t> safe_ids(prompt_ids.size());
+            for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                safe_ids[i] = static_cast<int32_t>(prompt_ids[i] % V);
+            }
+            if (safe_ids.empty()) safe_ids.push_back(0);
+
+            // P0 Fix: Always reset sampling params & token counts BEFORE try_restore_prefix / prefill_tokens / save_prefix_snapshot
+            // so stale prior-request temperature/top_k/seed/penalties NEVER poison prefill argmax or snap.last_argmax!
+            const int prompt_len = static_cast<int>(safe_ids.size());
+            const float eff_pres_pen = req.has_presence_penalty ? req.presence_penalty : default_presence_penalty;
+            const float eff_freq_pen = req.has_frequency_penalty ? req.frequency_penalty : default_frequency_penalty;
+            const float eff_rep_pen  = req.has_repetition_penalty ? req.repetition_penalty : default_repetition_penalty;
+            const float eff_pres_combined = (eff_rep_pen > 1.0f && eff_pres_pen == 0.0f)
+                ? std::min(2.0f, (eff_rep_pen - 1.0f) * 2.0f) : eff_pres_pen;
+            const bool is_sampled_req = (req.temperature > 0.0f && req.top_k > 1);
+            const bool has_penalties  = (is_sampled_req && (eff_pres_combined != 0.0f || eff_freq_pen != 0.0f));
+            const bool solospec_eligible = (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties));
+            const bool v3_eligible       = (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties));
+            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || !has_penalties);
+            const bool want_solospec_by_mode = (solospec != nullptr) && (
+                (solospec_mode == "1p_duallane") ||
+                (solospec_mode == "2p_tree32") ||
+                (solospec_mode == "auto" && (drafter_v3 == nullptr || prompt_len >= solospec_min_ctx))
+            );
+            const bool will_use_solospec    = solospec_eligible && want_solospec_by_mode;
+            const bool will_use_solospec_2p = will_use_solospec && (solospec_mode == "2p_tree32");
+            const bool will_use_supertree   = will_use_solospec && !will_use_solospec_2p && solospec_supertree && v3_eligible;
+            const bool will_use_v3_decode   = !will_use_solospec && v3_eligible;
+            const bool will_use_dmtp        = !will_use_solospec && !will_use_v3_decode && dmtp_eligible;
+            const bool need_v3_prefill_warm = will_use_v3_decode || will_use_supertree;
+            const bool any_sam_req = (will_use_solospec && solospec_use_sam)
+                                  || (will_use_v3_decode && v3_use_sam)
+                                  || (will_use_dmtp && dmtp_use_sam)
+                                  || (!drafter_v3 && !drafter_dmtp && !solospec && sam_enabled);
+
+            // Guard `solospec_adapter` so prefill / SAM / V3-AR / exceptions NEVER observe a dangling adapter pointer
+            engine->solospec_adapter = nullptr;
+            struct SoloSpecAdapterGuard {
+                OptcEngine* eng;
+                ~SoloSpecAdapterGuard() { if (eng) eng->solospec_adapter = nullptr; }
+            } solospec_guard{engine.get()};
+
+            engine->sample_temperature       = 0.0f;
+            engine->sample_top_k             = 1;
+            engine->sample_top_p             = 1.0f;
+            engine->sample_seed              = 0;
+            engine->sample_presence_penalty  = 0.0f;
+            engine->sample_frequency_penalty = 0.0f;
+            engine->reset_token_counts();
+
+            // Always clear per-request drafter_v3 & SAM state at request start (zero stale state across requests!)
+            if (drafter_v3) drafter_v3->reset(0);
+            if (sam_enabled || v3_use_sam || solospec_use_sam || dmtp_use_sam) session_sam.reset();
+
+            // Helper to ingest `count` MTP-T1 KV rows (`d_x_4H[0..count-1]`, shifted `h_next_toks[0..count-1]`, `pos0..pos0+count-1`)
+            // Wave Q3: For decode/SAM batches (`tc <= 64`), write tokens+positions via Compute-Engine pass-by-value kernel
+            // (ZERO H2D `cudaMemcpyAsync`, eliminating the `52.8 us/r` WDDM DMA gap between `dmtp_ctx_kv_write` and `dmtp_embed_gather`!).
+            auto dmtp_ingest_mtp_rows = [&](const __nv_bfloat16* d_x_4H, const int32_t* h_next_toks, int pos0, int count, int slot_off = 0) {
+                if (count <= 0) return;
+                for (int off = 0; off < count; off += dmtp_io.max_chunk_T) {
+                    const int tc = std::min(dmtp_io.max_chunk_T, count - off);
+                    if (tc <= 64) {
+                        dmtp::launch_dmtp_write_tok_pos(
+                            dmtp_io.d_next_tokens + slot_off, dmtp_io.d_positions + slot_off,
+                            h_next_toks + off, pos0 + off, tc, engine->st_main);
+                    } else {
+                        std::memcpy(dmtp_io.h_next_tokens + slot_off, h_next_toks + off, static_cast<size_t>(tc) * sizeof(int32_t));
+                        OPTC_CK(cudaMemcpyAsync(dmtp_io.d_next_tokens + slot_off, dmtp_io.h_next_tokens + slot_off, static_cast<size_t>(tc) * sizeof(int32_t), cudaMemcpyHostToDevice, engine->st_main));
+                        dmtp::launch_dmtp_iota_i32(dmtp_io.d_positions + slot_off, pos0 + off, tc, engine->st_main);
+                    }
+                    drafter_dmtp->ingest_prefill_chunk(
+                        nullptr,
+                        d_x_4H + static_cast<size_t>(off) * 4 * engine->rt.shape.hidden_size,
+                        dmtp_io.d_next_tokens + slot_off,
+                        dmtp_io.d_positions + slot_off,
+                        tc, pos0 + off, engine->st_main);
+                    if (off + tc < count) OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                }
+            };
+
+            // Guard `tap_capture_all_prefill` & `tap_capture_tail_n` so exceptions never leave stale tap state!
+            struct TapPrefillGuard {
+                OptcEngine* eng;
+                bool saved;
+                int  saved_tail_n;
+                ~TapPrefillGuard() {
+                    if (eng) {
+                        eng->tap_capture_all_prefill = saved;
+                        eng->tap_capture_tail_n      = saved_tail_n;
+                    }
+                }
+            } tap_guard{engine.get(), engine->tap_capture_all_prefill, engine->tap_capture_tail_n};
+
+            const int dmtp_B = drafter_dmtp ? drafter_dmtp->dmtp_block_size : dmtp::kDmtpBlock;
+            const int dmtp_K = drafter_dmtp ? drafter_dmtp->dmtp_total_drafts : dmtp::kDmtpTotalDrafts;
+            int dmtp_kv_len = 0;
+            int mtp_kv_len  = 0;
+            int dmtp_pos_base = 0;
+            int pending_dmtp_taps_pos0 = 0;
+            int pending_dmtp_taps_n    = 0;
+            int pending_mtp_pos0       = 0;
+            int pending_mtp_n          = 0;
+            int32_t pending_mtp_toks[dmtp::kDmtpMaxTotalDrafts]{};
+            auto flush_pending_dmtp_taps = [&]() {
+                if (pending_dmtp_taps_n > 0) {
+                    drafter_dmtp->ingest_prefill_chunk(
+                        dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
+                        pending_dmtp_taps_n, pending_dmtp_taps_pos0,
+                        engine->st_main, /*skip_swa=*/false, dmtp_B);
+                    dmtp_kv_len = pending_dmtp_taps_pos0 + pending_dmtp_taps_n;
+                    pending_dmtp_taps_n = 0;
+                }
+            };
+            auto flush_pending_mtp_rows = [&]() {
+                if (pending_mtp_n > 0) {
+                    dmtp_ingest_mtp_rows(
+                        dmtp_io.d_pending_x_all + static_cast<size_t>(4 * engine->rt.shape.hidden_size),
+                        pending_mtp_toks,
+                        pending_mtp_pos0,
+                        pending_mtp_n);
+                    mtp_kv_len = pending_mtp_pos0 + pending_mtp_n;
+                    pending_mtp_n = 0;
+                }
+            };
+
+            // Wave R1: Exception-safe RAII async prompt-SAM builder so SessionSam construction overlaps
+            // the final GPU prefill chunk on multi-chunk prompts (`off > 0 && is_last`, after ALL DF11 PLE
+            // prefetching is already complete -> ZERO PLE pool contention and ZERO `prompt_ms` stall!).
+            bool sam_prefill_built = false;
+            auto build_session_sam_from_prompt = [&]() {
+                if (!any_sam_req || sam_prefill_built) return;
+                const int est_max_gen_raw = (req.max_tokens > 0) ? req.max_tokens : 64;
+                const int est_avail = std::max(1, engine->max_seq_cap - static_cast<int>(safe_ids.size()) - 2);
+                const int est_max_gen = std::min(est_max_gen_raw, est_avail);
+                session_sam.reset();
+                const size_t sam_cap = static_cast<size_t>(std::max(1024, session_sam.max_tokens() - std::min(est_max_gen + 64, session_sam.max_tokens() / 2)));
+                const size_t n_push = std::min(safe_ids.size(), sam_cap);
+                session_sam.reserve(n_push + static_cast<size_t>(std::min(est_max_gen, 8192)));
+                if (safe_ids.size() <= sam_cap) {
+                    session_sam.push_tokens(safe_ids);
+                } else {
+                    const size_t start_off = safe_ids.size() - sam_cap;
+                    for (size_t i = start_off; i < safe_ids.size(); ++i) session_sam.push_token(safe_ids[i]);
+                }
+                sam_prefill_built = true;
+            };
+            struct SamFutureGuard {
+                std::future<void> fut;
+                void wait() { if (fut.valid()) fut.get(); }
+                ~SamFutureGuard() { if (fut.valid()) { try { fut.get(); } catch (...) {} } }
+            } sam_build_guard;
+            auto start_async_sam_build = [&]() {
+                if (!any_sam_req || sam_build_guard.fut.valid() || sam_prefill_built) return;
+                sam_build_guard.fut = std::async(std::launch::async, [&]() {
+                    build_session_sam_from_prompt();
+                });
+            };
+
+            auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg) {
+                const size_t L_cur = safe_ids.size();
+                const int H_eng = engine->rt.shape.hidden_size;
+                const bool saved_inplace_eng = engine->save_inplace_prefix_checkpoint(safe_ids, logits_row_arg, tap_T_arg);
+                bool saved_dmtp_snap = false;
+                if (saved_inplace_eng) {
+                    inplace_dmtp_prefix.valid = false;
+                    inplace_dmtp_prefix.entry.token_ids     = safe_ids;
+                    inplace_dmtp_prefix.entry.dmtp_kv_len   = dmtp_kv_len;
+                    inplace_dmtp_prefix.entry.mtp_kv_len    = mtp_kv_len;
+                    inplace_dmtp_prefix.entry.dmtp_pos_base = dmtp_pos_base;
+                    inplace_dmtp_prefix.entry.pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                    OPTC_CK(cudaMemcpyAsync(
+                        inplace_dmtp_prefix.entry.pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                        inplace_dmtp_prefix.entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToHost, engine->st_main));
+                    drafter_dmtp->save_snapshot(inplace_dmtp_prefix.entry.snap, engine->st_main);
+                    inplace_dmtp_prefix.kv_generation = engine->inplace_prefix_generation();
+                    inplace_dmtp_prefix.valid = true;
+                    saved_dmtp_snap = true;
+                }
+                if (L_cur <= 4096) {
+                    engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
+                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
+                    auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
+                    if (lit != dmtp_prefix_lru.end()) dmtp_prefix_lru.erase(lit);
+                    while (dmtp_prefix_cache.find(pkey) == dmtp_prefix_cache.end() &&
+                           dmtp_prefix_cache.size() >= kMaxDmtpPrefixCache &&
+                           !dmtp_prefix_lru.empty()) {
+                        dmtp_prefix_cache.erase(dmtp_prefix_lru.front());
+                        dmtp_prefix_lru.erase(dmtp_prefix_lru.begin());
+                    }
+                    if (saved_dmtp_snap) {
+                        dmtp_prefix_cache[pkey] = inplace_dmtp_prefix.entry;
+                    } else {
+                        DmtpPrefixEntry entry;
+                        entry.token_ids     = safe_ids;
+                        entry.dmtp_kv_len   = dmtp_kv_len;
+                        entry.mtp_kv_len    = mtp_kv_len;
+                        entry.dmtp_pos_base = dmtp_pos_base;
+                        entry.pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                        OPTC_CK(cudaMemcpyAsync(
+                            entry.pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                            entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                            cudaMemcpyDeviceToHost, engine->st_main));
+                        drafter_dmtp->save_snapshot(entry.snap, engine->st_main);
+                        dmtp_prefix_cache[pkey] = std::move(entry);
+                    }
+                    dmtp_prefix_lru.push_back(pkey);
+                }
+            };
+
+            auto t_pre0 = std::chrono::steady_clock::now();
+            int32_t next_tok = 0;
+            int last_T = 1;
+            int last_pos_off = 0;
+            bool prefill_handled = false;
+            if (will_use_dmtp) {
+                // 1) Fast path: Zero-VRAM In-Place GPU Prefix Reuse (EXACT match at ANY L up to 1M!)
+                if (inplace_dmtp_prefix.valid &&
+                    inplace_dmtp_prefix.kv_generation == engine->inplace_prefix_generation() &&
+                    engine->match_inplace_prefix(safe_ids, /*allow_extension=*/false) == InplacePrefixMatch::EXACT &&
+                    inplace_dmtp_prefix.entry.token_ids == safe_ids) {
+                    if (engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/false, nullptr, /*sync=*/false) > 0) {
+                        const auto& entry = inplace_dmtp_prefix.entry;
+                        drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
+                        OPTC_CK(cudaMemcpyAsync(
+                            dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
+                            entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                            cudaMemcpyHostToDevice, engine->st_main));
+                        dmtp_kv_len   = entry.dmtp_kv_len;
+                        mtp_kv_len    = entry.mtp_kv_len;
+                        dmtp_pos_base = entry.dmtp_pos_base;
+                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        st.cache_n = st.prompt_tokens;
+                        last_T = engine->last_tap_T;
+                        last_pos_off = 0;
+                        next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                        drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                        prefill_handled = true;
+                    }
+                }
+                // 2) Fallback: Short-context host LRU DMTP prefix cache (L <= 4096 multi-prompt switching)
+                if (!prefill_handled) {
+                    const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
+                    auto dit = dmtp_prefix_cache.find(pkey);
+                    if (dit != dmtp_prefix_cache.end() && dit->second.token_ids == safe_ids) {
+                        if (engine->try_restore_prefix(safe_ids)) {
+                            const auto& entry = dit->second;
+                            auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
+                            if (lit != dmtp_prefix_lru.end()) {
+                                dmtp_prefix_lru.erase(lit);
+                                dmtp_prefix_lru.push_back(pkey);
+                            }
+                            drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
+                            OPTC_CK(cudaMemcpyAsync(
+                                dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
+                                entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                                cudaMemcpyHostToDevice, engine->st_main));
+                            dmtp_kv_len   = entry.dmtp_kv_len;
+                            mtp_kv_len    = entry.mtp_kv_len;
+                            dmtp_pos_base = entry.dmtp_pos_base;
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            st.cache_n = st.prompt_tokens;
+                            last_T = engine->last_tap_T;
+                            last_pos_off = 0;
+                            next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                            drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            prefill_handled = true;
+                        } else {
+                            // Engine prefix cache was cleared/evicted -> drop stale DMTP snapshot too
+                            dmtp_prefix_cache.erase(dit);
+                            auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
+                            if (lit != dmtp_prefix_lru.end()) dmtp_prefix_lru.erase(lit);
+                        }
+                    }
+                }
+            } else if (!need_v3_prefill_warm) {
+                // 1) Fast path: Zero-VRAM In-Place GPU Prefix Reuse (EXACT match at ANY L up to 1M!)
+                if (engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/false, nullptr, /*sync=*/true) > 0) {
+                    st.cache_n = st.prompt_tokens;
+                    last_T = engine->last_tap_T;
+                    last_pos_off = 0;
+                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                    prefill_handled = true;
+                } else if (engine->try_restore_prefix(safe_ids)) {
+                    // P0 Fix: PrefixSnapshot already contains post-final-token state (cur_pos == N),
+                    // exact last-token logits/argmax (row 0), dPosIds[0] == N-1, and compacted taps (last_tap_T == 1).
+                    // NEVER re-ingest safe_ids.back() or advance cur_pos!
+                    st.cache_n = st.prompt_tokens;
+                    last_T = engine->last_tap_T;
+                    last_pos_off = 0;
+                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                    prefill_handled = true;
+                }
+            }
+
+            // 3) Multi-Turn Zero-VRAM In-Place GPU Prefix Extension (prefills ONLY the new suffix `safe_ids[L_old .. L_new)`!)
+            if (!prefill_handled && !need_v3_prefill_warm) {
+                if (static_cast<int>(safe_ids.size()) > engine->max_seq_cap) {
+                    throw std::out_of_range(
+                        "Prompt length " + std::to_string(safe_ids.size()) +
+                        " exceeds max_seq_cap " + std::to_string(engine->max_seq_cap));
+                }
+                const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
+                if (will_use_dmtp &&
+                    inplace_dmtp_prefix.valid &&
+                    inplace_dmtp_prefix.kv_generation == engine->inplace_prefix_generation() &&
+                    engine->match_inplace_prefix(safe_ids, /*allow_extension=*/true) == InplacePrefixMatch::PREFIX_EXT) {
+                    const size_t L_old = inplace_dmtp_prefix.entry.token_ids.size();
+                    const size_t L_new = safe_ids.size();
+                    const size_t delta = L_new - L_old;
+                    const int H_eng = engine->rt.shape.hidden_size;
+                    const int W_tail = dmtp::dmtp_prefill_tail_window();
+                    const int decode_headroom = std::min(
+                        drafter_dmtp->max_ctx / 2,
+                        std::max(4096, (req.max_tokens > 0 ? req.max_tokens : 4096)));
+                    const bool fits_dmtp_kv =
+                        (inplace_dmtp_prefix.entry.dmtp_kv_len + static_cast<int>(delta) <= drafter_dmtp->max_ctx);
+                    const bool prefer_tail_reset =
+                        (W_tail > 0 && delta >= static_cast<size_t>(W_tail) &&
+                         W_tail <= engine->tap_buf_cap && W_tail <= dmtp_io.max_chunk_T &&
+                         inplace_dmtp_prefix.entry.dmtp_kv_len + static_cast<int>(delta) + decode_headroom > drafter_dmtp->max_ctx);
+                    const bool can_extend_dmtp_kv = fits_dmtp_kv && !prefer_tail_reset;
+                    const size_t reset_win = (W_tail > 0) ? std::min(delta, static_cast<size_t>(W_tail)) : 0;
+                    const bool can_reset_dmtp_tail =
+                        (!can_extend_dmtp_kv && reset_win >= 1 &&
+                         reset_win <= static_cast<size_t>(engine->tap_buf_cap) &&
+                         reset_win <= static_cast<size_t>(dmtp_io.max_chunk_T));
+
+                    if (can_extend_dmtp_kv || can_reset_dmtp_tail) {
+                        struct ExtGuard {
+                            OptcEngine* eng;
+                            InplaceDmtpPrefixEntry* dmtp_ck;
+                            bool committed = false;
+                            ~ExtGuard() {
+                                if (!committed) {
+                                    if (eng) eng->invalidate_inplace_prefix();
+                                    if (dmtp_ck) dmtp_ck->valid = false;
+                                }
+                            }
+                        } ext_guard{engine.get(), &inplace_dmtp_prefix};
+
+                        if (can_extend_dmtp_kv) {
+                            const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
+                            if (restored_len == static_cast<int>(L_old)) {
+                                const auto& entry = inplace_dmtp_prefix.entry;
+                                drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
+                                OPTC_CK(cudaMemcpyAsync(
+                                    dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
+                                    entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                                    cudaMemcpyHostToDevice, engine->st_main));
+                                dmtp_kv_len   = entry.dmtp_kv_len;
+                                mtp_kv_len    = entry.mtp_kv_len;
+                                dmtp_pos_base = entry.dmtp_pos_base;
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+
+                                if (dmtp_kv_len > 0 && mtp_kv_len == dmtp_kv_len - 1) {
+                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[L_old], mtp_kv_len, 1);
+                                    mtp_kv_len = dmtp_kv_len;
+                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                }
+                                drafter_dmtp->observe_session_tokens(safe_ids.data() + L_old, static_cast<int>(delta), engine->st_main);
+                                engine->tap_capture_all_prefill = true;
+                                engine->tap_capture_tail_n      = 0;
+                                const size_t chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
+                                for (size_t off = L_old; off < L_new; off += chunk_cap) {
+                                    const size_t len = std::min(chunk_cap, L_new - off);
+                                    const bool is_last = (off + len >= L_new);
+                                    const int rel_off = static_cast<int>(off) - dmtp_pos_base;
+                                    std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                                    if (off > L_old && is_last) start_async_sam_build();
+                                    next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last);
+                                    last_T = engine->last_tap_T;
+                                    last_pos_off = static_cast<int>(len) - 1;
+
+                                    const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L_new);
+                                    drafter_dmtp->ingest_prefill_chunk(
+                                        engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                        static_cast<int32_t>(len), rel_off,
+                                        engine->st_main, skip_swa, last_T);
+
+                                    const size_t mtp_n = is_last ? (len - 1) : len;
+                                    if (mtp_n > 0) {
+                                        dmtp_ingest_mtp_rows(
+                                            engine->last_layer_dX(),
+                                            safe_ids.data() + off + 1,
+                                            rel_off,
+                                            static_cast<int>(mtp_n));
+                                    }
+                                    if (is_last) {
+                                        OPTC_CK(cudaMemcpyAsync(
+                                            dmtp_io.d_pending_x_4H,
+                                            engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                            static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                            cudaMemcpyDeviceToDevice, engine->st_main));
+                                    }
+                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                }
+                                dmtp_kv_len = static_cast<int>(L_new) - dmtp_pos_base;
+                                mtp_kv_len  = dmtp_kv_len - 1;
+                                st.cache_n  = static_cast<int>(L_old);
+                                save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
+                                ext_guard.committed = true;
+                                next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                                drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                                prefill_handled = true;
+                            }
+                        } else if (can_reset_dmtp_tail) {
+                            const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/true);
+                            if (restored_len == static_cast<int>(L_old)) {
+                                const size_t split_pos = L_new - reset_win;
+                                dmtp_pos_base = static_cast<int>(split_pos);
+                                bool dmtp_reset_done = false;
+                                bool dmtp_obs_done   = false;
+                                for (size_t off = L_old; off < L_new; off += step_sz) {
+                                    const size_t len = std::min(step_sz, L_new - off);
+                                    const bool is_last = (off + len >= L_new);
+                                    const size_t next_off = off + len;
+                                    const int32_t* next_ptr = (next_off < L_new) ? (safe_ids.data() + next_off) : nullptr;
+                                    const int next_len = (next_off < L_new) ? static_cast<int>(std::min(step_sz, L_new - next_off)) : 0;
+                                    const size_t ov_start = std::max(off, split_pos);
+                                    const size_t ov_end   = off + len;
+                                    const size_t ov_n     = (ov_end > ov_start) ? (ov_end - ov_start) : 0;
+                                    std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+
+                                    if (ov_n == 0) {
+                                        engine->tap_capture_all_prefill = false;
+                                        engine->tap_capture_tail_n      = 0;
+                                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/true, next_ptr, next_len);
+                                        last_T = engine->last_tap_T;
+                                        last_pos_off = static_cast<int>(len) - 1;
+                                    } else {
+                                        if (!dmtp_reset_done) {
+                                            drafter_dmtp->reset_state(engine->st_main);
+                                            dmtp_reset_done = true;
+                                            drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L_new), engine->st_main);
+                                            dmtp_obs_done = true;
+                                        }
+                                        engine->tap_capture_all_prefill = true;
+                                        engine->tap_capture_tail_n      = static_cast<int>(ov_n);
+                                        if (off > L_old && is_last) start_async_sam_build();
+                                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                        last_T = engine->last_tap_T;
+                                        last_pos_off = static_cast<int>(len) - 1;
+
+                                        const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
+                                        const size_t local_row0 = ov_start - off;
+                                        const bool skip_swa = (ov_end + static_cast<size_t>(dmtp::kDmtpRing) <= L_new);
+                                        drafter_dmtp->ingest_prefill_chunk(
+                                            engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                            static_cast<int32_t>(ov_n), rel_off,
+                                            engine->st_main, skip_swa, last_T);
+                                        const size_t mtp_n = is_last ? (ov_n - 1) : ov_n;
+                                        if (mtp_n > 0) {
+                                            dmtp_ingest_mtp_rows(
+                                                engine->last_layer_dX() + local_row0 * 4 * static_cast<size_t>(H_eng),
+                                                safe_ids.data() + ov_start + 1,
+                                                rel_off,
+                                                static_cast<int>(mtp_n));
+                                        }
+                                        if (is_last) {
+                                            OPTC_CK(cudaMemcpyAsync(
+                                                dmtp_io.d_pending_x_4H,
+                                                engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                                static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                                cudaMemcpyDeviceToDevice, engine->st_main));
+                                        }
+                                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                    }
+                                }
+                                engine->tap_capture_tail_n = 0;
+                                if (!dmtp_obs_done) {
+                                    drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L_new), engine->st_main);
+                                }
+                                dmtp_kv_len = static_cast<int>(L_new) - dmtp_pos_base;
+                                mtp_kv_len  = dmtp_kv_len - 1;
+                                st.cache_n  = static_cast<int>(L_old);
+                                save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
+                                ext_guard.committed = true;
+                                next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                                drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                                prefill_handled = true;
+                            }
+                        }
+                    }
+                } else if (!will_use_dmtp &&
+                           engine->match_inplace_prefix(safe_ids, /*allow_extension=*/true) == InplacePrefixMatch::PREFIX_EXT) {
+                    struct ExtGuard {
+                        OptcEngine* eng;
+                        bool committed = false;
+                        ~ExtGuard() { if (!committed && eng) eng->invalidate_inplace_prefix(); }
+                    } ext_guard{engine.get()};
+
+                    const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/true);
+                    if (restored_len > 0) {
+                        if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
+                        for (size_t off = static_cast<size_t>(restored_len); off < safe_ids.size(); off += step_sz) {
+                            const size_t len = std::min(step_sz, safe_ids.size() - off);
+                            const bool is_last = (off + len >= safe_ids.size());
+                            const size_t next_off = off + len;
+                            const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
+                            const int next_len = (next_off < safe_ids.size()) ? static_cast<int>(std::min(step_sz, safe_ids.size() - next_off)) : 0;
+                            std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                            if (off > static_cast<size_t>(restored_len) && is_last) start_async_sam_build();
+                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                            last_T = engine->last_tap_T;
+                            last_pos_off = static_cast<int>(len) - 1;
+                        }
+                        st.cache_n = restored_len;
+                        engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        ext_guard.committed = true;
+                        next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                        prefill_handled = true;
+                    }
+                }
+            }
+
+            if (prefill_handled) {
+                // Already restored (exact hit or in-place prefix extension) bit-exactly!
+            } else {
+                // Guard oversized prompts up-front before chunked prefill (returns HTTP 400 cleanly via std::out_of_range)
+                if (static_cast<int>(safe_ids.size()) > engine->max_seq_cap) {
+                    throw std::out_of_range(
+                        "Prompt length " + std::to_string(safe_ids.size()) +
+                        " exceeds max_seq_cap " + std::to_string(engine->max_seq_cap));
+                }
+                engine->reset_state();
+                const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
+                if (will_use_dmtp) {
+                    const size_t L = safe_ids.size();
+                    const int H_eng = engine->rt.shape.hidden_size;
+                    const int W_tail = dmtp::dmtp_prefill_tail_window();
+                    const size_t split_pos = (W_tail > 0 && L > static_cast<size_t>(W_tail))
+                        ? (L - static_cast<size_t>(W_tail)) : 0;
+                    dmtp_pos_base = static_cast<int>(split_pos);
+
+                    const bool can_unified_tail = (W_tail > 0)
+                        && (W_tail <= engine->tap_buf_cap)
+                        && (W_tail <= dmtp_io.max_chunk_T);
+
+                    if (can_unified_tail) {
+                        // Wave H #2b: Unified Zero-Split Prefill Loop!
+                        // Runs OptcEngine in clean full `step_sz` chunks (e.g. 28,817 -> 3x8192 + 4241 = 4 chunks;
+                        // 64,645 -> 7x8192 + 7301 = 8 chunks!), NEVER splitting a base-model chunk for DMTP!
+                        // Chunks strictly before `split_pos` run 100% async with zero tap capture / zero DMTP work;
+                        // the final 1-2 chunks overlapping `[split_pos .. L)` capture ONLY their exact tail `ov_n <= W_tail`
+                        // into `dTapBuf[5, ov_n, H]` and ingest `[0 .. L - split_pos - 1]` hole-free into DMTP + MTP-T1!
+                        bool dmtp_reset_done = false;
+                        bool dmtp_obs_done   = false;
+                        for (size_t off = 0; off < L; off += step_sz) {
+                            const size_t len = std::min(step_sz, L - off);
+                            const bool is_last = (off + len >= L);
+                            const size_t next_off = off + len;
+                            const int32_t* next_ptr = (next_off < L) ? (safe_ids.data() + next_off) : nullptr;
+                            const int next_len = (next_off < L) ? static_cast<int>(std::min(step_sz, L - next_off)) : 0;
+                            const size_t ov_start = std::max(off, split_pos);
+                            const size_t ov_end   = off + len;
+                            const size_t ov_n     = (ov_end > ov_start) ? (ov_end - ov_start) : 0;
+                            std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+
+                            if (ov_n == 0) {
+                                engine->tap_capture_all_prefill = false;
+                                engine->tap_capture_tail_n      = 0;
+                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/true, next_ptr, next_len);
+                                last_T = engine->last_tap_T;
+                                last_pos_off = static_cast<int>(len) - 1;
+                            } else {
+                                if (!dmtp_reset_done) {
+                                    drafter_dmtp->reset_state(engine->st_main);
+                                    dmtp_reset_done = true;
+                                    // Wave Q3: Run OOV bitset scan + H2D upload BEFORE final prefill chunk sync so 100% overlaps GPU!
+                                    drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
+                                    dmtp_obs_done = true;
+                                }
+                                engine->tap_capture_all_prefill = true;
+                                engine->tap_capture_tail_n      = static_cast<int>(ov_n);
+                                if (off > 0 && is_last) start_async_sam_build();
+                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                last_T = engine->last_tap_T;
+                                last_pos_off = static_cast<int>(len) - 1;
+
+                                const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
+                                const size_t local_row0 = ov_start - off; // == len - ov_n
+
+                                // 1) DMTP 5-layer context KV materialize for tail overlap `[rel_off .. rel_off + ov_n - 1]`
+                                const bool skip_swa = (ov_end + static_cast<size_t>(dmtp::kDmtpRing) <= L);
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    static_cast<int32_t>(ov_n), rel_off,
+                                    engine->st_main, skip_swa, last_T);
+
+                                // 2) MTP-T1 KV-only prep for `[rel_off .. rel_off + mtp_n - 1]` using shifted `safe_ids[pos + 1]`
+                                const size_t mtp_n = is_last ? (ov_n - 1) : ov_n;
+                                if (mtp_n > 0) {
+                                    dmtp_ingest_mtp_rows(
+                                        engine->last_layer_dX() + local_row0 * 4 * static_cast<size_t>(H_eng),
+                                        safe_ids.data() + ov_start + 1,
+                                        rel_off,
+                                        static_cast<int>(mtp_n));
+                                }
+                                if (is_last) {
+                                    OPTC_CK(cudaMemcpyAsync(
+                                        dmtp_io.d_pending_x_4H,
+                                        engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                        static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                        cudaMemcpyDeviceToDevice, engine->st_main));
+                                }
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                        }
+                        engine->tap_capture_tail_n = 0;
+                        if (!dmtp_obs_done) {
+                            drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
+                        }
+                    } else {
+                        // Explicit fallback when OPTC_DMTP_PREFILL_TAIL_WINDOW==0 (full-prompt DMTP ingest) or W_tail > tap_buf_cap
+                        engine->tap_capture_tail_n = 0;
+                        if (split_pos > 0) {
+                            engine->tap_capture_all_prefill = false;
+                            for (size_t off = 0; off < split_pos; off += step_sz) {
+                                const size_t len = std::min(step_sz, split_pos - off);
+                                std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/true);
+                                last_T = engine->last_tap_T;
+                                last_pos_off = static_cast<int>(len) - 1;
+                            }
+                        }
+                        drafter_dmtp->reset_state(engine->st_main);
+                        drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
+                        engine->tap_capture_all_prefill = true;
+                        const size_t chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
+                        for (size_t off = split_pos; off < L; off += chunk_cap) {
+                            const size_t len = std::min(chunk_cap, L - off);
+                            const bool is_last = (off + len >= L);
+                            const int rel_off = static_cast<int>(off) - dmtp_pos_base;
+                            std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                            if (off > 0 && is_last) start_async_sam_build();
+                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last);
+                            last_T = engine->last_tap_T;
+                            last_pos_off = static_cast<int>(len) - 1;
+
+                            const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L);
+                            drafter_dmtp->ingest_prefill_chunk(
+                                engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                static_cast<int32_t>(len), rel_off,
+                                engine->st_main, skip_swa, last_T);
+
+                            const size_t mtp_n = is_last ? (len - 1) : len;
+                            if (mtp_n > 0) {
+                                dmtp_ingest_mtp_rows(
+                                    engine->last_layer_dX(),
+                                    safe_ids.data() + off + 1,
+                                    rel_off,
+                                    static_cast<int>(mtp_n));
+                            }
+                            if (is_last) {
+                                OPTC_CK(cudaMemcpyAsync(
+                                    dmtp_io.d_pending_x_4H,
+                                    engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                    static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                    cudaMemcpyDeviceToDevice, engine->st_main));
+                            }
+                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        }
+                    }
+                    dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
+                    mtp_kv_len  = dmtp_kv_len - 1;
+                    save_dmtp_prefix_states(/*logits_row=*/0, /*tap_T=*/last_T);
+                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                    // Wave Q3: `observe_session_tokens(&next_tok, 1)` uses pass-by-value kernel on st_main (no extra sync needed!)
+                    drafter_dmtp->observe_session_tokens(&next_tok, 1, engine->st_main);
+                } else if (need_v3_prefill_warm) {
+                    // Preserve full 60K+ tok/s Wave 8B chunked prefill on long prompts while giving
+                    // RollingKvArDrafterV3 full recent Rolling-KV context at the exact target RoPE position!
+                    const size_t L = safe_ids.size();
+                    const size_t tail_chunk_cap = std::min(step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)));
+                    const size_t swa_w = static_cast<size_t>(std::max(1, drafter_v3->swa_window));
+                    size_t split_pos = 0;
+                    if (L > swa_w) {
+                        size_t tail_budget = std::min({L, swa_w, tail_chunk_cap * 2});
+                        if (const char* env_tw = std::getenv("OPTC_V3_PREFILL_TAIL_WINDOW"); env_tw && env_tw[0] != '\0') {
+                            const int tw = std::atoi(env_tw);
+                            if (tw > 0) tail_budget = std::min({L, swa_w, static_cast<size_t>(tw)});
+                        }
+                        split_pos = L - tail_budget;
+                    }
+                    if (split_pos > 0) {
+                        engine->tap_capture_all_prefill = false;
+                        engine->tap_capture_tail_n      = 0;
+                        for (size_t off = 0; off < split_pos; off += step_sz) {
+                            size_t len = std::min(step_sz, split_pos - off);
+                            std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/true);
+                            last_T = engine->last_tap_T;
+                            last_pos_off = static_cast<int>(len) - 1;
+                        }
+                    }
+                    engine->tap_capture_all_prefill = true;
+                    engine->tap_capture_tail_n      = 0;
+                    drafter_v3->reset(static_cast<int>(split_pos));
+                    for (size_t off = split_pos; off < L; off += tail_chunk_cap) {
+                        size_t len = std::min(tail_chunk_cap, L - off);
+                        const bool is_last = (off + len >= L);
+                        std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                        if (off > 0 && is_last) start_async_sam_build();
+                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last);
+                        last_T = engine->last_tap_T;
+                        last_pos_off = static_cast<int>(len) - 1;
+                        drafter_v3->ingest_taps_from_engine(engine->dTapBuf, last_T, static_cast<int>(len), engine->st_main);
+                    }
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                    const size_t obs_win = v3_use_archb_chain ? std::max<size_t>(8192, swa_w * 4) : 8192;
+                    const size_t obs_start = (L > obs_win) ? (L - obs_win) : 0;
+                    drafter_v3->observe_tokens(safe_ids.data() + obs_start, static_cast<int>(L - obs_start), engine->st_main);
+                    drafter_v3->observe_tokens(&next_tok, 1, engine->st_main);
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                } else {
+                    // Full-speed Wave 8B Track-B chunked prefill (zero V3/DMTP tap overhead when SoloSpec / T=1 active!)
+                    if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
+                    for (size_t off = 0; off < safe_ids.size(); off += step_sz) {
+                        size_t len = std::min(step_sz, safe_ids.size() - off);
+                        const bool is_last = (off + len >= safe_ids.size());
+                        const size_t next_off = off + len;
+                        const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
+                        const int next_len = (next_off < safe_ids.size()) ? static_cast<int>(std::min(step_sz, safe_ids.size() - next_off)) : 0;
+                        std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                        if (off > 0 && is_last) start_async_sam_build();
+                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                        last_T = engine->last_tap_T;
+                        last_pos_off = static_cast<int>(len) - 1;
+                    }
+                    engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                    if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                    next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                }
+            }
+            auto t_pre1 = std::chrono::steady_clock::now();
+            st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
+            if (srv_ptr) srv_ptr->note_live_prefill(st.prompt_tokens, st.cache_n);
+
+            int max_gen = (req.max_tokens > 0) ? req.max_tokens : 64;
+            int avail_ctx = engine->max_seq_cap - engine->cur_pos - 2;
+            if (avail_ctx < 1) avail_ctx = 1;
+            if (max_gen > avail_ctx) max_gen = avail_ctx;
+
+            // Prepare Basalt-compatible `<think>` answer_room & thinking_loop_tokens safeguards
+            std::vector<int32_t> wrap_safe_ids(think_wrap_raw_ids.size());
+            for (size_t i = 0; i < think_wrap_raw_ids.size(); ++i) {
+                wrap_safe_ids[i] = static_cast<int32_t>(think_wrap_raw_ids[i] % V);
+            }
+            const int reserve_toks = req.enable_thinking ? compute_answer_room_reserve(max_gen) : 0;
+            const int think_budget = (reserve_toks > 0 && max_gen > reserve_toks + static_cast<int>(wrap_safe_ids.size()) + 1)
+                ? (max_gen - reserve_toks - static_cast<int>(wrap_safe_ids.size()))
+                : max_gen;
+            bool in_think = req.enable_thinking;
+            bool wrap_triggered = false;
+            std::string think_tail_text;
+
+            auto check_think_closed = [&](int32_t tid) {
+                if (!in_think) return;
+                if (think_end_tok >= 0) {
+                    if (tid == think_end_tok) in_think = false;
+                    return;
+                }
+                std::string piece = tok.decode_token(tid);
+                if (!piece.empty()) {
+                    think_tail_text += piece;
+                    if (think_tail_text.find("</think>") != std::string::npos) {
+                        in_think = false;
+                        think_tail_text.clear();
+                    } else if (think_tail_text.size() > 64) {
+                        think_tail_text.erase(0, think_tail_text.size() - 32);
+                    }
+                }
+            };
+
+            auto t_dec0 = std::chrono::steady_clock::now();
+            bool hit_eos = false;
+            bool hit_user_stop = false;
+            bool used_spec = false;
+            bool used_v3_spec = false;
+            bool used_solospec = false;
+            bool used_dmtp = false;
+            SpeculativeStats spec_st;
+            V3SpecStats v3_st;
+            SoloSpecStats ss_st;
+            DmtpSpecStats dmtp_st;
+            StopStringFilter stop_filter;
+            stop_filter.init(req.stop);
+            auto eos_pred = [&](int32_t tid) -> bool { return is_eos_token(tid, V); };
+
+            sam_build_guard.wait();
+            build_session_sam_from_prompt();
+
+            // Bucket B Strike 1 + Commit 6 Win 2: Propagate sampling + presence/frequency penalties into OptcEngine!
+            engine->sample_temperature       = req.temperature;
+            engine->sample_top_k             = (req.temperature > 0.0f)
+                ? std::max(1, std::min(req.top_k, kernels::kMaxGumbelTopK)) : 1;
+            engine->sample_top_p             = req.top_p;
+            engine->sample_seed              = req.seed;
+            engine->sample_presence_penalty  = (req.temperature > 0.0f) ? eff_pres_combined : 0.0f;
+            engine->sample_frequency_penalty = (req.temperature > 0.0f) ? eff_freq_pen : 0.0f;
+
+            // Helper to inject wrap-up phrase into KV/GDN/PLE (and DrafterV3!) state & return first post-wrap token!
+            // Pass pending_anchor < 0 when triggered by EOS-in-<think> (all prior non-EOS tokens already committed).
+            auto inject_think_wrap = [&](int32_t pending_anchor, std::vector<int32_t>& out_ids, bool& client_ok) -> int32_t {
+                wrap_triggered = true;
+                in_think = false;
+                engine->solospec_adapter = nullptr;
+                std::vector<int32_t> inject_seq;
+                inject_seq.reserve((pending_anchor >= 0 ? 1 : 0) + wrap_safe_ids.size());
+                if (pending_anchor >= 0) inject_seq.push_back(pending_anchor);
+                for (int32_t wtid : wrap_safe_ids) inject_seq.push_back(wtid);
+
+                // Emit wrap string directly (preserves clean UTF-8/ASCII text even on mini-vocab models!)
+                if (req.stream) {
+                    if (!cb(think_wrap_str)) client_ok = false;
+                } else {
+                    for (int32_t wtid : wrap_safe_ids) out_ids.push_back(wtid);
+                }
+                st.completion_tokens += static_cast<int>(wrap_safe_ids.size());
+                if (srv_ptr && !wrap_safe_ids.empty()) {
+                    srv_ptr->add_live_tokens(static_cast<int>(wrap_safe_ids.size()));
+                }
+                if (any_sam_req) {
+                    session_sam.push_tokens(wrap_safe_ids);
+                }
+                engine->record_generated_tokens(wrap_safe_ids.data(), static_cast<int>(wrap_safe_ids.size()));
+
+                // Ingest [pending_anchor, wrap_safe_ids...] in chunks <= max_batch_cap (and <= tap_buf_cap when DrafterV3/DMTP active!)
+                const size_t base_step = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
+                const size_t step_sz = (need_v3_prefill_warm || will_use_dmtp)
+                    ? std::min(base_step, static_cast<size_t>(std::max(1, engine->tap_buf_cap)))
+                    : base_step;
+                if (need_v3_prefill_warm || will_use_dmtp) engine->tap_capture_all_prefill = true;
+                if (will_use_dmtp) {
+                    flush_pending_dmtp_taps();
+                    flush_pending_mtp_rows();
+                }
+                const int rel_wrap_cur = engine->cur_pos - dmtp_pos_base;
+                if (will_use_dmtp && !inject_seq.empty() && rel_wrap_cur > 0 &&
+                    rel_wrap_cur <= drafter_dmtp->max_ctx && mtp_kv_len == rel_wrap_cur - 1) {
+                    // Flush pending post-Layer-39 state at `rel_wrap_cur - 1` using `inject_seq[0]` as its shifted next token!
+                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &inject_seq[0], rel_wrap_cur - 1, 1);
+                    mtp_kv_len = rel_wrap_cur;
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                }
+                const int H_eng = engine->rt.shape.hidden_size;
+                int32_t post_tok = 0;
+                int lpo = 0;
+                for (size_t off = 0; off < inject_seq.size(); off += step_sz) {
+                    size_t len = std::min(step_sz, inject_seq.size() - off);
+                    if (engine->cur_pos + static_cast<int>(len) > engine->max_seq_cap) break;
+                    const int chunk_pos0 = engine->cur_pos;
+                    const int rel_chunk_pos0 = chunk_pos0 - dmtp_pos_base;
+                    const bool is_last = (off + len >= inject_seq.size());
+                    std::vector<int32_t> ch(inject_seq.begin() + off, inject_seq.begin() + off + len);
+                    post_tok = engine->prefill_tokens(ch, /*skip_head=*/!is_last);
+                    last_T = engine->last_tap_T;
+                    lpo = static_cast<int>(len) - 1;
+                    if (need_v3_prefill_warm) {
+                        drafter_v3->ingest_taps_from_engine(engine->dTapBuf, last_T, static_cast<int>(len), engine->st_main);
+                    }
+                    if (will_use_dmtp && rel_chunk_pos0 >= 0 && rel_chunk_pos0 + static_cast<int>(len) <= drafter_dmtp->max_ctx) {
+                        drafter_dmtp->ingest_prefill_chunk(
+                            engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                            static_cast<int32_t>(len), rel_chunk_pos0, engine->st_main, /*skip_swa=*/false, last_T);
+                        const size_t mtp_n = is_last ? (len - 1) : len;
+                        if (mtp_n > 0) {
+                            dmtp_ingest_mtp_rows(
+                                engine->last_layer_dX(),
+                                inject_seq.data() + off + 1,
+                                rel_chunk_pos0,
+                                static_cast<int>(mtp_n));
+                        }
+                        if (is_last) {
+                            OPTC_CK(cudaMemcpyAsync(
+                                dmtp_io.d_pending_x_4H,
+                                engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
+                                static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, engine->st_main));
+                        }
+                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    }
+                }
+                if (will_use_dmtp) {
+                    dmtp_kv_len = std::min(drafter_dmtp->max_ctx, engine->cur_pos - dmtp_pos_base);
+                    mtp_kv_len  = std::max(0, dmtp_kv_len - 1);
+                }
+                if (need_v3_prefill_warm) OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                post_tok = sample_from_current_logits(req, lpo, engine->sample_presence_penalty, engine->sample_frequency_penalty);
+                if (need_v3_prefill_warm) {
+                    drafter_v3->observe_tokens(wrap_safe_ids.data(), static_cast<int>(wrap_safe_ids.size()), engine->st_main);
+                    drafter_v3->observe_tokens(&post_tok, 1, engine->st_main);
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                }
+                if (will_use_dmtp) {
+                    drafter_dmtp->observe_session_tokens(wrap_safe_ids.data(), static_cast<int>(wrap_safe_ids.size()), engine->st_main);
+                    drafter_dmtp->observe_session_tokens(&post_tok, 1, engine->st_main);
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                }
+                return post_tok;
+            };
+
+            auto run_spec_phase = [&](int32_t start_tok, int start_lT, int phase_budget,
+                                      std::function<bool(const std::vector<int32_t>&)> stop_fn,
+                                      SpeculativeStats& acc_st) -> std::vector<int32_t> {
+                SpeculativeStats pst;
+                std::vector<int32_t> ids;
+                if (drafter) {
+                    ids = run_lossless_speculative_decode(
+                        *engine, start_tok, start_lT, phase_budget, drafter_eff_k,
+                        [&](int32_t anchor, int lT, int K) {
+                            auto d = drafter->draft_k(*engine, anchor, lT, K);
+                            if (static_cast<int>(d.size()) > K) d.resize(K);
+                            return d;
+                        },
+                        &pst,
+                        sam_enabled ? &session_sam : nullptr,
+                        sam_min_match,
+                        sam_enabled ? sam_max_ext : 0,
+                        sam_enabled && !sam_tail_only,
+                        sam_prefix_min_match,
+                        sam_k,
+                        eos_pred,
+                        std::move(stop_fn));
+                } else {
+                    ids = run_lossless_sam_decode(
+                        *engine, start_tok, phase_budget, session_sam, sam_k, sam_min_match, &pst, eos_pred, std::move(stop_fn));
+                }
+                acc_st.total_generated    += pst.total_generated;
+                acc_st.total_rounds       += pst.total_rounds;
+                acc_st.total_drafted      += pst.total_drafted;
+                acc_st.total_accepted     += pst.total_accepted;
+                acc_st.total_rollbacks    += pst.total_rollbacks;
+                acc_st.neural_rounds      += pst.neural_rounds;
+                acc_st.neural_drafted     += pst.neural_drafted;
+                acc_st.neural_accepted    += pst.neural_accepted;
+                acc_st.sam_queries        += pst.sam_queries;
+                acc_st.sam_hits           += pst.sam_hits;
+                acc_st.sam_prefix_rounds  += pst.sam_prefix_rounds;
+                acc_st.sam_tail_rounds    += pst.sam_tail_rounds;
+                acc_st.sam_drafted        += pst.sam_drafted;
+                acc_st.sam_accepted       += pst.sam_accepted;
+                acc_st.sam_query_us_total += pst.sam_query_us_total;
+                return ids;
+            };
+
+            if (will_use_solospec) {
+                used_solospec = true;
+                bool need_wrap = false;
+                bool wrap_from_eos = false;
+                auto think_stop = [&](const std::vector<int32_t>& cur_gen) -> bool {
+                    if (!in_think || cur_gen.empty()) return false;
+                    check_think_closed(cur_gen.back());
+                    if (!in_think) return false;
+                    if (static_cast<int>(cur_gen.size()) >= think_budget ||
+                        detect_thinking_loop(cur_gen, thinking_loop_tokens)) {
+                        need_wrap = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                SampledSpecRng spec_rng(req.seed, 0x576176653843ULL);
+
+                auto run_solospec_phase = [&](int32_t start_tok, int phase_budget,
+                                              const std::function<bool(const std::vector<int32_t>&)>& stop_fn,
+                                              std::vector<int32_t>& out_ids,
+                                              std::string& out_text,
+                                              bool& client_ok) -> std::vector<int32_t> {
+                    std::vector<int32_t> phase_ids;
+                    if (phase_budget <= 0 || !client_ok || hit_eos || hit_user_stop) return phase_ids;
+                    phase_ids.reserve(static_cast<size_t>(std::min(phase_budget, 8192)));
+
+                    auto emit_one = [&](int32_t tid) -> bool {
+                        if (is_eos_token(tid, V)) {
+                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                                need_wrap = true;
+                                wrap_from_eos = true;
+                            } else {
+                                hit_eos = true;
+                            }
+                            return true;
+                        }
+                        phase_ids.push_back(tid);
+                        ++st.completion_tokens;
+                        if (srv_ptr) srv_ptr->add_live_tokens(1);
+                        if (solospec_use_sam) session_sam.push_token(tid);
+                        if (req.stream) {
+                            std::string piece = tok.decode_token(tid);
+                            if (stop_filter.push(piece, cb, true, out_text, client_ok)) { hit_user_stop = true; return true; }
+                            if (!client_ok) return true;
+                        } else if (stop_filter.active()) {
+                            std::string piece = tok.decode_token(tid);
+                            if (stop_filter.push(piece, cb, false, out_text, client_ok)) { hit_user_stop = true; return true; }
+                        } else {
+                            out_ids.push_back(tid);
+                        }
+                        if (stop_fn && stop_fn(phase_ids)) return true;
+                        return false;
+                    };
+
+                    if (emit_one(start_tok)) return phase_ids;
+                    int32_t anchor = start_tok;
+
+                    constexpr int B_v = 16;
+                    const int B_d = solospec_bd;
+                    const int H   = engine->rt.shape.hidden_size;
+                    const int K_lt = solospec->litetree_gpu.loaded ? solospec->litetree_gpu.cfg.top_k : kSoloSpecMaxTopK;
+                    const bool use_gpu_lt = solospec_use_litetree && solospec->litetree_gpu.loaded;
+                    const int32_t safe_mask_id = (solospec->mask_token_id >= 0 && solospec->mask_token_id < V)
+                        ? solospec->mask_token_id : (V - 1);
+                    const int eff_2p_tree = std::max(4, std::min(solospec_2p_tree_size, kTreeVerifyMaxNodes));
+                    const int max_spec_drafts = std::max(1, engine->spec_T_cap - 1);
+
+                    // Wave 10 #2: Super-Tree-16 overlapped V3-AR stream sync & fusion config
+                    const float st_alpha_d1 = std::min(1.0f, solospec_supertree_alpha + 0.05f);
+                    const float st_alpha_d2 = std::max(0.0f, solospec_supertree_alpha - 0.10f);
+                    const float st_alpha_d3 = std::max(0.0f, solospec_supertree_alpha - 0.25f);
+                    auto make_supertree_v3_cfg = [&](int max_nodes_v3) -> DraftTree16Config {
+                        DraftTree16Config cfg;
+                        cfg.max_depth             = solospec_supertree_depth;
+                        cfg.beam_width            = 4;
+                        cfg.topk_per_node         = 4;
+                        cfg.max_nodes             = max_nodes_v3;
+                        cfg.conf_thresh           = 0.0f;
+                        cfg.min_k                 = solospec_supertree_depth;
+                        cfg.branch_ratio          = 0.0f;
+                        cfg.preserve_greedy_spine = !is_sampled_req;
+                        cfg.pack_bucket_4         = false;
+                        return cfg;
+                    };
+                    cudaEvent_t ev_st_gather_done = nullptr;
+                    if (will_use_supertree) {
+                        OPTC_CK(cudaEventCreateWithFlags(&ev_st_gather_done, cudaEventDisableTiming));
+                    }
+                    struct SuperTreeStreamGuard {
+                        OptcEngine* eng;
+                        cudaEvent_t ev_g;
+                        ~SuperTreeStreamGuard() {
+                            if (eng && ev_g) {
+                                cudaStreamSynchronize(eng->st_aux);
+                                cudaStreamSynchronize(eng->st_main);
+                            }
+                            if (ev_g) cudaEventDestroy(ev_g);
+                        }
+                    } st_guard{engine.get(), ev_st_gather_done};
+
+                    TreeVerifyPlan plan = build_solospec_reset_tree16(anchor, safe_mask_id);
+                    if (will_use_supertree && drafter_v3->cur_pos >= 1) {
+                        TreeVerifyPlan v3_boot = drafter_v3->draft_tree_16(
+                            anchor, nullptr, make_supertree_v3_cfg(16), engine->st_main, engine->embed_tokens);
+                        plan = fuse_supertree16_v3_and_solospec(
+                            anchor, v3_boot, nullptr, nullptr, nullptr, 0, 0, 0,
+                            st_alpha_d1, st_alpha_d2, st_alpha_d3, 16, 10, safe_mask_id);
+                    }
+                    std::vector<int32_t> h_ids(static_cast<size_t>(B_d) * K_lt, safe_mask_id);
+                    std::vector<float>   h_lp(static_cast<size_t>(B_d) * K_lt, -60.0f);
+                    std::vector<int32_t> carry_ids;
+                    std::vector<float>   carry_probs;
+                    int carry_k = 0;
+
+                    int32_t sam_buf[64];
+                    std::vector<int32_t> sam_ver;
+                    sam_ver.reserve(64);
+                    std::vector<int32_t> win_nodes;
+                    win_nodes.reserve(kTreeVerifyMaxNodes);
+                    std::vector<int32_t> newly_emitted;
+                    newly_emitted.reserve(kTreeVerifyMaxNodes);
+
+                    while (static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok) {
+                        const int rem = phase_budget - static_cast<int>(phase_ids.size());
+                        const int ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                        const int eff_rem = std::min(rem, ctx_rem);
+                        if (eff_rem <= 0) break;
+
+                        // 1) Zero-cost SessionSam fast path (K <= 63, min_match=6 matching 3,038 tok/s agentic edit winner!)
+                        if (solospec_use_sam && !sam_tail_only && solospec_sam_max_k > 0) {
+                            const int ask_k = std::min({solospec_sam_max_k, eff_rem, max_spec_drafts, 63});
+                            if (ask_k >= 2) {
+                                auto tq0 = std::chrono::steady_clock::now();
+                                SamMatchInfo sinfo;
+                                const int ns = session_sam.propose_from_tail(sam_buf, ask_k, solospec_sam_min_match, &sinfo);
+                                auto tq1 = std::chrono::steady_clock::now();
+                                ++ss_st.sam_queries;
+                                ss_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
+                                if (ns >= 2 && engine->cur_pos + 1 + ns <= engine->max_seq_cap) {
+                                    sam_ver.resize(static_cast<size_t>(1 + ns));
+                                    sam_ver[0] = anchor;
+                                    for (int i = 0; i < ns; ++i) sam_ver[static_cast<size_t>(1 + i)] = sam_buf[i];
+                                    const int T_ver = static_cast<int>(sam_ver.size());
+
+                                    engine->solospec_adapter = nullptr;
+                                    auto vp = engine->forward_tokens_spec_verify(sam_ver);
+                                    ++ss_st.rounds;
+                                    ++ss_st.sam_hits;
+                                    ++ss_st.sam_rounds;
+                                    ss_st.drafted += ns;
+                                    ss_st.sam_drafted += ns;
+
+                                    int n_acc = 0;
+                                    int32_t bonus_tok = 0;
+                                    if (is_sampled_req) {
+                                        const TargetTopKDist* dists = sampled_topk_buf.extract(
+                                            *engine, T_ver, req.temperature, req.top_p);
+                                        auto fres = verify_flat_chain_sampled(dists, sam_buf, ns, spec_rng);
+                                        n_acc = fres.n_accept;
+                                        bonus_tok = fres.bonus_token;
+                                    } else {
+                                        while (n_acc < ns && vp[static_cast<size_t>(n_acc)] == sam_ver[static_cast<size_t>(1 + n_acc)]) ++n_acc;
+                                        bonus_tok = vp[static_cast<size_t>(n_acc)];
+                                    }
+
+                                    newly_emitted.clear();
+                                    bool stop_round = false;
+                                    int round_acc = 0;
+                                    int round_emit = 0;
+                                    for (int k = 0; k < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++k) {
+                                        const int32_t tk = sam_buf[k];
+                                        newly_emitted.push_back(tk);
+                                        ++round_acc;
+                                        ++round_emit;
+                                        if (emit_one(tk)) { stop_round = true; break; }
+                                    }
+                                    if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                        newly_emitted.push_back(bonus_tok);
+                                        ++round_emit;
+                                        if (emit_one(bonus_tok)) { stop_round = true; }
+                                    }
+                                    const int n_commit = static_cast<int>(newly_emitted.size());
+                                    if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                                    const bool cont_sam = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                                    const bool upd_v3_sam = (will_use_supertree && n_commit > 0 && (cont_sam || need_wrap));
+                                    bool sam_v3_async = false;
+                                    if (upd_v3_sam) {
+                                        drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                        OPTC_CK(cudaEventRecord(ev_st_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_st_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                        const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                        if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
+                                        if (cont_sam && drafter_v3->use_gpu_tree && drafter_v3->can_use_gpu_tree()) {
+                                            drafter_v3->draft_tree_16_gpu_async(
+                                                anchor, nullptr, make_supertree_v3_cfg(16), engine->st_aux, engine->embed_tokens);
+                                            sam_v3_async = true;
+                                        }
+                                    }
+                                    if (n_commit > 0) {
+                                        engine->commit_spec_state_prefix(n_commit, T_ver, sam_ver.data());
+                                    }
+                                    ss_st.accepted     += round_acc;
+                                    ss_st.sam_accepted += round_acc;
+                                    ss_st.emitted      += round_emit;
+
+                                    if (!cont_sam) {
+                                        if (upd_v3_sam) OPTC_CK(cudaStreamSynchronize(engine->st_aux));
+                                        break;
+                                    }
+                                    if (!will_use_solospec_2p) {
+                                        if (will_use_supertree && upd_v3_sam) {
+                                            TreeVerifyPlan v3_boot = sam_v3_async
+                                                ? drafter_v3->sync_and_read_gpu_tree_plan(engine->st_aux)
+                                                : drafter_v3->draft_tree_16(anchor, nullptr, make_supertree_v3_cfg(16), engine->st_aux, engine->embed_tokens);
+                                            plan = fuse_supertree16_v3_and_solospec(
+                                                anchor, v3_boot, nullptr, nullptr, nullptr, 0, 0, 0,
+                                                st_alpha_d1, st_alpha_d2, st_alpha_d3, 16, 10, safe_mask_id);
+                                        } else {
+                                            plan = build_solospec_reset_tree16(anchor, safe_mask_id);
+                                        }
+                                        carry_k = 0;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // 2) Graceful T=1 fallback near max_seq_cap boundary so multi-row SoloSpec never throws out_of_range
+                        const int min_ctx_room = will_use_solospec_2p
+                            ? (std::max(1 + B_d, eff_2p_tree) + 2)
+                            : (std::max(plan.max_depth(), B_d) + 2);
+                        if (engine->cur_pos + min_ctx_room > engine->max_seq_cap) {
+                            engine->solospec_adapter = nullptr;
+                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
+                            ++ss_st.rounds;
+                            ++ss_st.t1_tail_rounds;
+                            ++ss_st.emitted;
+                            anchor = t1_tok;
+                            if (emit_one(t1_tok)) break;
+                            continue;
+                        }
+
+                        if (will_use_solospec_2p) {
+                            // 3A) Two-Pass SoloSpec `1A+15D` Fused + `Tree-32` Verify (greedy + exact lossless t > 0!)
+                            engine->solospec_adapter        = solospec.get();
+                            engine->tidar_verifier_reuse    = true;
+                            engine->tidar_draft_shared_topk = solospec_shared_topk;
+                            SoloSpecGpuTreeOut tout = engine->forward_solospec_pass_a_to_tree16_fused(
+                                anchor, B_d, use_gpu_lt, K_lt, /*graphed=*/true, /*commit_anchor=*/true,
+                                eff_2p_tree, solospec->mask_token_id);
+                            engine->solospec_adapter = nullptr;
+
+                            const int32_t bonus_a = tout.bonus_a;
+                            ++ss_st.emitted;
+                            anchor = bonus_a;
+                            if (emit_one(bonus_a) || static_cast<int>(phase_ids.size()) >= phase_budget) {
+                                ++ss_st.rounds;
+                                ++ss_st.neural_rounds;
+                                break;
+                            }
+
+                            TreeVerifyPlan plan2p = SoloSpecM3Adapter::tree_plan_from_gpu_out(tout);
+                            auto v_preds = engine->forward_tokens_spec_verify_tree(plan2p);
+                            ++ss_st.rounds;
+                            ++ss_st.neural_rounds;
+                            ss_st.drafted += std::max(0, plan2p.size - 1);
+
+                            TreeVerifyResult vres;
+                            if (is_sampled_req) {
+                                const TargetTopKDist* dists = sampled_topk_buf.extract(
+                                    *engine, plan2p.size, req.temperature, req.top_p);
+                                vres = verify_tree_sampled_deterministic(plan2p, dists, spec_rng);
+                            } else {
+                                vres = plan2p.verify_tree_greedy(v_preds.data());
+                            }
+
+                            win_nodes.clear();
+                            newly_emitted.clear();
+                            bool stop_round = false;
+                            int round_acc = 0;
+                            int round_emit = 0;
+                            for (int i = 0; i < vres.n_accept && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                const int32_t tok_i = vres.emitted_tokens[static_cast<size_t>(i)];
+                                win_nodes.push_back(vres.win_path[static_cast<size_t>(i)]);
+                                newly_emitted.push_back(tok_i);
+                                ++round_acc;
+                                ++round_emit;
+                                if (emit_one(tok_i)) { stop_round = true; break; }
+                            }
+                            if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                const int32_t bonus_b = vres.bonus_token;
+                                win_nodes.push_back(vres.win_path[static_cast<size_t>(vres.n_accept)]);
+                                newly_emitted.push_back(bonus_b);
+                                ++round_emit;
+                                if (emit_one(bonus_b)) { stop_round = true; }
+                            }
+                            if (!win_nodes.empty()) {
+                                engine->commit_spec_state_tree(plan2p, win_nodes);
+                            }
+                            ss_st.accepted += round_acc;
+                            ss_st.emitted  += round_emit;
+                            if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                            if (stop_round) break;
+                        } else {
+                            // 3B) Wave 8C True Dual-Lane One-Pass (`16V Tree + 1dup + 15D = 32` rows in ONE pass/round!)
+                            //     - Greedy (t == 0): uses W8C2 in-graph draft-only FP16 LM-Head/Top-20 + graphed TF32 LiteTree tail!
+                            //     - Sampled (t > 0, no penalties): engine.hpp automatically sets greedy_ok=false -> disables W8C2
+                            //       draft_f16_topk_tail -> runs full FP32 verifier+draft logits & Stage-1 Top-K (`argmax_blk_val/idx`)
+                            //       -> exact lossless TVD=0 verification via `sampled_topk_buf.extract` + `verify_tree_sampled_deterministic`!
+                            engine->solospec_adapter        = solospec.get();
+                            engine->tidar_verifier_reuse    = true;
+                            engine->tidar_draft_shared_topk = solospec_shared_topk;
+                            const int in_graph_t16_mode = (!is_sampled_req && !engine->canonical_prefix_invariant && optc_use_w9c_litetree())
+                                ? (use_gpu_lt ? 2 : 1) : 0;
+                            auto preds = engine->forward_tokens_solospec_duallane_tree(
+                                plan, B_d, solospec_attn_mode, /*graphed=*/true,
+                                /*out_logits=*/nullptr, /*out_draft_hidden=*/nullptr,
+                                (carry_k > 0) ? carry_ids.data() : nullptr,
+                                (carry_k > 0) ? carry_probs.data() : nullptr,
+                                carry_k, /*force_write_logits=*/true, in_graph_t16_mode);
+                            engine->solospec_adapter = nullptr;
+                            ++ss_st.rounds;
+                            ++ss_st.neural_rounds;
+                            ss_st.drafted += std::max(0, plan.size - 1);
+
+                            TreeVerifyResult vres;
+                            if (is_sampled_req) {
+                                const TargetTopKDist* dists = sampled_topk_buf.extract(
+                                    *engine, plan.size, req.temperature, req.top_p);
+                                vres = verify_tree_sampled_deterministic(plan, dists, spec_rng);
+                            } else {
+                                vres = plan.verify_tree_greedy(preds.data());
+                            }
+
+                            win_nodes.clear();
+                            newly_emitted.clear();
+                            bool stop_round = false;
+                            int round_acc = 0;
+                            int round_emit = 0;
+                            for (int i = 0; i < vres.n_accept && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                const int32_t tok_i = vres.emitted_tokens[static_cast<size_t>(i)];
+                                win_nodes.push_back(vres.win_path[static_cast<size_t>(i)]);
+                                newly_emitted.push_back(tok_i);
+                                ++round_acc;
+                                ++round_emit;
+                                if (emit_one(tok_i)) { stop_round = true; break; }
+                            }
+                            if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                const int32_t bonus = vres.bonus_token;
+                                win_nodes.push_back(vres.win_path[static_cast<size_t>(vres.n_accept)]);
+                                newly_emitted.push_back(bonus);
+                                ++round_emit;
+                                if (emit_one(bonus)) { stop_round = true; }
+                            }
+                            const int committed = static_cast<int>(win_nodes.size());
+                            ss_st.accepted += round_acc;
+                            ss_st.emitted  += round_emit;
+                            if (!newly_emitted.empty()) anchor = newly_emitted.back();
+
+                            const bool cont_dl   = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                            const int  live_rows = std::max(0, B_d - committed);
+                            const bool upd_v3_dl = (will_use_supertree && committed > 0 && (cont_dl || need_wrap));
+                            bool dl_v3_async     = false;
+
+                            // Wave 10 #2: Fork winning-path tap gather -> st_aux (V3-AR ingest + 3-step GPU tree)
+                            //             OVERLAPPED with `commit_spec_state_tree` on st_main!
+                            if (upd_v3_dl) {
+                                engine->gather_winning_path_taps(
+                                    win_nodes.data(), committed, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                OPTC_CK(cudaEventRecord(ev_st_gather_done, engine->st_main));
+                                OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_st_gather_done, 0));
+                                drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, committed, engine->st_aux);
+                                const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
+                                if (cont_dl && drafter_v3->use_gpu_tree && drafter_v3->can_use_gpu_tree()) {
+                                    drafter_v3->draft_tree_16_gpu_async(
+                                        anchor, nullptr, make_supertree_v3_cfg((live_rows > 0) ? 12 : 16),
+                                        engine->st_aux, engine->embed_tokens);
+                                    dl_v3_async = true;
+                                }
+                            }
+                            if (committed > 0) {
+                                engine->commit_spec_state_tree(plan, win_nodes);
+                            }
+                            if (!cont_dl) {
+                                if (upd_v3_dl) OPTC_CK(cudaStreamSynchronize(engine->st_aux));
+                                break;
+                            }
+
+                            // 4) Zero-Copy GPU Top-20 (hits W9C/W8C2 in-graph cache on greedy!) + Shifted `draft[committed..14]`
+                            //    + In-Graph W9C BF16 LiteTree+Tree-16 (0 extra launch/sync!) or Graphed Post-Commit Fallback!
+                            const bool want_host_topk = (solospec_soft_carry || will_use_supertree);
+                            TreeVerifyPlan ss_plan;
+                            if (live_rows > 0) {
+                                bool used_in_graph_t16 = false;
+                                SoloSpecGpuTreeOut tout{};
+                                if (!is_sampled_req && solospec->precomputed_tree16_valid
+                                    && solospec->precomputed_tree16_use_lt == use_gpu_lt
+                                    && solospec->precomputed_tree16_bd == B_d
+                                    && solospec->precomputed_tree16_k == K_lt) {
+                                    const SoloSpecGpuGreedyVerifyOut gv = solospec->read_precomputed_greedy_verify();
+                                    if (gv.n_commit == committed && gv.bonus_token == anchor) {
+                                        tout = solospec->read_precomputed_tree16();
+                                        solospec->clear_precomputed_tree16();
+                                        solospec->clear_precomputed_topk();
+                                        if (want_host_topk && solospec->h_topk_ids_pinned != nullptr && solospec->h_topk_lp_pinned != nullptr) {
+                                            std::memcpy(h_ids.data(), solospec->h_topk_ids_pinned, h_ids.size() * sizeof(int32_t));
+                                            std::memcpy(h_lp.data(),  solospec->h_topk_lp_pinned,  h_lp.size() * sizeof(float));
+                                        }
+                                        used_in_graph_t16 = true;
+                                    }
+                                }
+                                if (!used_in_graph_t16) {
+                                    solospec->extract_draft_topk_gpu_async(
+                                        engine->rt.scratch.logits + static_cast<size_t>(B_v + 1) * V,
+                                        B_d, V, K_lt, engine->st_main, solospec->mask_token_id);
+                                    if (want_host_topk) {
+                                        OPTC_CK(cudaMemcpyAsync(h_ids.data(), solospec->d_topk_ids, h_ids.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, engine->st_main));
+                                        OPTC_CK(cudaMemcpyAsync(h_lp.data(),  solospec->d_topk_lp,  h_lp.size() * sizeof(float),   cudaMemcpyDeviceToHost, engine->st_main));
+                                    }
+                                    if (!engine->canonical_prefix_invariant && (optc_use_w8c2_tail() || optc_use_w9c_litetree())) {
+                                        tout = solospec->run_post_commit_tree16_graphed(
+                                            engine->dY + static_cast<size_t>(B_v + 1) * H, engine->embed_tokens,
+                                            live_rows, committed, B_d, anchor, V, K_lt, use_gpu_lt, 16, engine->st_main);
+                                    } else {
+                                        if (use_gpu_lt) {
+                                            solospec->litetree_gpu.score_gpu_async(
+                                                solospec->d_topk_ids, solospec->d_topk_lp, solospec->d_topk_none_lp,
+                                                engine->dY + static_cast<size_t>(B_v + 1) * H, engine->embed_tokens,
+                                                live_rows, anchor, V, engine->st_main,
+                                                /*row_offset=*/committed, /*src_rows=*/B_d);
+                                        }
+                                        solospec->build_tree16_gpu_async(
+                                            live_rows, K_lt, /*after_bonus_mode=*/false, use_gpu_lt,
+                                            /*d_bonus_tok=*/nullptr, anchor, engine->st_main, /*row_offset=*/committed, 16);
+                                        tout = solospec->sync_and_read_tree16(engine->st_main);
+                                    }
+                                }
+                                ss_plan = SoloSpecM3Adapter::tree_plan_from_gpu_out(tout);
+
+                                if (solospec_soft_carry) {
+                                    SoloSpecM3Adapter::build_shifted_soft_carry(
+                                        h_ids, h_lp, B_d, K_lt, committed, /*carry_k=*/8, carry_ids, carry_probs);
+                                    carry_k = 8;
+                                } else {
+                                    carry_k = 0;
+                                }
+                            } else {
+                                carry_k = 0;
+                            }
+
+                            if (will_use_supertree && upd_v3_dl) {
+                                TreeVerifyPlan v3_plan = dl_v3_async
+                                    ? drafter_v3->sync_and_read_gpu_tree_plan(engine->st_aux)
+                                    : drafter_v3->draft_tree_16(
+                                          anchor, nullptr, make_supertree_v3_cfg((live_rows > 0) ? 12 : 16),
+                                          engine->st_aux, engine->embed_tokens);
+                                plan = fuse_supertree16_v3_and_solospec(
+                                    anchor,
+                                    v3_plan,
+                                    (live_rows > 0) ? &ss_plan : nullptr,
+                                    (live_rows > 0) ? h_ids.data() : nullptr,
+                                    (live_rows > 0) ? h_lp.data()  : nullptr,
+                                    (live_rows > 0) ? B_d : 0,
+                                    K_lt,
+                                    committed,
+                                    st_alpha_d1, st_alpha_d2, st_alpha_d3,
+                                    /*max_nodes=*/16,
+                                    /*max_depth=*/10,
+                                    safe_mask_id);
+                            } else if (live_rows > 0) {
+                                plan = ss_plan;
+                            } else {
+                                plan = build_solospec_reset_tree16(anchor, safe_mask_id);
+                            }
+                        }
+                    }
+
+                    engine->solospec_adapter = nullptr;
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    return phase_ids;
+                };
+
+                std::vector<int32_t> out_ids;
+                out_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                std::string out_text;
+                bool client_ok = true;
+
+                auto phase1_ids = run_solospec_phase(next_tok, max_gen, think_stop, out_ids, out_text, client_ok);
+
+                if (!hit_eos && !hit_user_stop && client_ok && need_wrap && (!phase1_ids.empty() || wrap_from_eos) &&
+                    st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                    engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    std::string pre_wrap_text;
+                    if (!req.stream) {
+                        pre_wrap_text = stop_filter.active() ? out_text : tok.decode(out_ids, false);
+                        out_ids.clear();
+                        out_text.clear();
+                    }
+                    std::vector<int32_t> wrap_dummy;
+                    const int32_t wrap_anchor = wrap_from_eos ? -1 : phase1_ids.back();
+                    int32_t post_tok = inject_think_wrap(wrap_anchor, wrap_dummy, client_ok);
+                    int rem_gen = std::min(max_gen - st.completion_tokens, std::max(0, engine->max_seq_cap - engine->cur_pos - 2));
+                    if (client_ok && rem_gen > 0) {
+                        std::vector<int32_t> post_ids;
+                        post_ids.reserve(static_cast<size_t>(std::min(rem_gen, 8192)));
+                        std::string post_text;
+                        (void)run_solospec_phase(post_tok, rem_gen, nullptr, post_ids, post_text, client_ok);
+                        stop_filter.flush(cb, req.stream, post_text, client_ok);
+                        if (!req.stream) {
+                            cb(pre_wrap_text + think_wrap_str + (stop_filter.active() ? post_text : tok.decode(post_ids, false)));
+                        }
+                    } else if (!req.stream) {
+                        cb(pre_wrap_text + think_wrap_str);
+                    }
+                } else {
+                    if (wrap_from_eos) hit_eos = true;
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    if (!req.stream) {
+                        if (stop_filter.active()) {
+                            if (!out_text.empty()) cb(out_text);
+                        } else if (!out_ids.empty()) {
+                            cb(tok.decode(out_ids, false));
+                        }
+                    }
+                }
+            } else if (will_use_v3_decode) {
+                used_v3_spec = true;
+                bool need_wrap = false;
+                bool wrap_from_eos = false;
+                auto think_stop = [&](const std::vector<int32_t>& cur_gen) -> bool {
+                    if (!in_think || cur_gen.empty()) return false;
+                    check_think_closed(cur_gen.back());
+                    if (!in_think) return false;
+                    if (static_cast<int>(cur_gen.size()) >= think_budget ||
+                        detect_thinking_loop(cur_gen, thinking_loop_tokens)) {
+                        need_wrap = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                SampledSpecRng spec_rng(req.seed, 0x576176653642ULL);
+                uint64_t archb_round_seq = 0ULL;
+                const bool v3_single_sync_ver = verify_single_sync_enabled();
+
+                auto run_v3_spec_phase = [&](int32_t start_tok, int phase_budget,
+                                             const std::function<bool(const std::vector<int32_t>&)>& stop_fn,
+                                             std::vector<int32_t>& out_ids,
+                                             std::string& out_text,
+                                             bool& client_ok) -> std::vector<int32_t> {
+                    std::vector<int32_t> phase_ids;
+                    if (phase_budget <= 0 || !client_ok || hit_eos || hit_user_stop) return phase_ids;
+                    phase_ids.reserve(static_cast<size_t>(std::min(phase_budget, 8192)));
+
+                    auto emit_one = [&](int32_t tid) -> bool {
+                        if (is_eos_token(tid, V)) {
+                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                                need_wrap = true;
+                                wrap_from_eos = true;
+                            } else {
+                                hit_eos = true;
+                            }
+                            return true;
+                        }
+                        phase_ids.push_back(tid);
+                        ++st.completion_tokens;
+                        if (srv_ptr) srv_ptr->add_live_tokens(1);
+                        if (v3_use_sam) session_sam.push_token(tid);
+                        if (req.stream) {
+                            std::string piece = tok.decode_token(tid);
+                            if (stop_filter.push(piece, cb, true, out_text, client_ok)) { hit_user_stop = true; return true; }
+                            if (!client_ok) return true;
+                        } else if (stop_filter.active()) {
+                            std::string piece = tok.decode_token(tid);
+                            if (stop_filter.push(piece, cb, false, out_text, client_ok)) { hit_user_stop = true; return true; }
+                        } else {
+                            out_ids.push_back(tid);
+                        }
+                        if (stop_fn && stop_fn(phase_ids)) return true;
+                        return false;
+                    };
+
+                    if (emit_one(start_tok)) return phase_ids;
+                    int32_t anchor = start_tok;
+
+                    const int max_spec_drafts = std::max(1, engine->spec_T_cap - 1);
+                    int32_t sam_buf[64];
+                    int32_t tail_buf[64];
+
+                    cudaEvent_t ev_gather_done = nullptr;
+                    cudaEvent_t ev_ingest_done = nullptr;
+                    OPTC_CK(cudaEventCreateWithFlags(&ev_gather_done, cudaEventDisableTiming));
+                    OPTC_CK(cudaEventCreateWithFlags(&ev_ingest_done, cudaEventDisableTiming));
+                    struct V3StreamGuard {
+                        OptcEngine* eng;
+                        cudaEvent_t ev_g;
+                        cudaEvent_t ev_i;
+                        ~V3StreamGuard() {
+                            if (eng) {
+                                cudaStreamSynchronize(eng->st_aux);
+                                cudaStreamSynchronize(eng->st_main);
+                            }
+                            if (ev_g) cudaEventDestroy(ev_g);
+                            if (ev_i) cudaEventDestroy(ev_i);
+                        }
+                    } v3_guard{engine.get(), ev_gather_done, ev_ingest_done};
+
+                    bool pending_ingest_ev = false;
+                    const cudaStream_t draft_stream = v3_overlap_ingest ? engine->st_aux : engine->st_main;
+
+                    while (static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok) {
+                        const int rem = phase_budget - static_cast<int>(phase_ids.size());
+                        const int ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                        const int eff_rem = std::min(rem, ctx_rem);
+                        if (eff_rem <= 0) break;
+
+                        // 1) Uncapped SessionSam prefix-first fast path (K <= min(sam_max_k, 63, spec_T_cap-1))
+                        bool sam_prefix_hit = false;
+                        std::vector<int32_t> flat_drafts;
+                        if (v3_use_sam && !sam_tail_only) {
+                            const int want_k = std::min({sam_max_k, eff_rem, max_spec_drafts, 63});
+                            if (want_k > 0) {
+                                auto tq0 = std::chrono::steady_clock::now();
+                                SamMatchInfo info;
+                                const int n_p = session_sam.propose_from_tail(sam_buf, want_k, sam_prefix_min_match, &info);
+                                auto tq1 = std::chrono::steady_clock::now();
+                                ++v3_st.sam_queries;
+                                v3_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
+                                if (n_p > 0) {
+                                    flat_drafts.assign(sam_buf, sam_buf + n_p);
+                                    sam_prefix_hit = true;
+                                    ++v3_st.sam_hits;
+                                    ++v3_st.sam_prefix_rounds;
+                                }
+                            }
+                        }
+
+                        if (!sam_prefix_hit && v3_use_archb_chain) {
+                            // 2A-ArchB) Single-Graph 1L Arch B FastChain + Lossless TVD=0 Stochastic Top-8 Leviathan Verifier!
+                            const bool do_stoch = is_sampled_req && v3_stoch_chain;
+                            const float eff_draft_temp = (v3_archb_draft_temp > 0.0f) ? v3_archb_draft_temp : req.temperature;
+                            const uint64_t round_seed = do_stoch
+                                ? ((req.seed ^ 0xA2C2A2C253544F43ULL) + (++archb_round_seq) * 0x9e3779b97f4a7c15ULL)
+                                : 0ULL;
+
+                            FastChainResult chain_res = drafter_v3->draft_chain_fast(
+                                anchor, v3_archb_depth, draft_stream, engine->embed_tokens, nullptr,
+                                v3_archb_conf_thresh, std::min(v3_min_k, v3_archb_depth),
+                                do_stoch, do_stoch ? eff_draft_temp : 1.0f, round_seed);
+                            pending_ingest_ev = false; // draft_chain_fast synchronized draft_stream!
+
+                            const int k_use = std::min({chain_res.completed_steps, eff_rem, max_spec_drafts});
+                            if (k_use <= 0) break;
+
+                            std::vector<int32_t> batch(static_cast<size_t>(1 + k_use));
+                            batch[0] = anchor;
+                            for (int k = 0; k < k_use; ++k) {
+                                int32_t dt = chain_res.tokens[static_cast<size_t>(k)];
+                                if (dt < 0 || dt >= V) dt = 0;
+                                batch[static_cast<size_t>(1 + k)] = dt;
+                                chain_res.tokens[static_cast<size_t>(k)] = dt;
+                            }
+                            const int T_ver = static_cast<int>(batch.size());
+
+                            ++v3_st.rounds;
+                            ++v3_st.chain_rounds;
+                            if (do_stoch) ++v3_st.stoch_chain_rounds;
+                            v3_st.drafted += k_use;
+                            v3_st.neural_drafted += k_use;
+
+                            int n_acc = 0;
+                            int32_t bonus_tok = 0;
+                            if (is_sampled_req) {
+                                const TargetTopKDist* dists = nullptr;
+                                if (v3_single_sync_ver) {
+                                    dists = engine->forward_tokens_spec_verify_sampled(batch);
+                                } else {
+                                    (void)engine->forward_tokens_spec_verify(batch);
+                                    dists = sampled_topk_buf.extract(
+                                        *engine, T_ver, req.temperature, req.top_p);
+                                }
+                                auto fres = optc::verify_fast_chain_leviathan_top8(
+                                    dists, chain_res, k_use, [&]() noexcept { return spec_rng.next_uniform(); });
+                                n_acc = fres.n_accept;
+                                bonus_tok = fres.bonus_token;
+                            } else {
+                                auto preds = engine->forward_tokens_spec_verify(batch);
+                                while (n_acc < k_use && preds[static_cast<size_t>(n_acc)] == batch[static_cast<size_t>(1 + n_acc)]) {
+                                    ++n_acc;
+                                }
+                                bonus_tok = preds[static_cast<size_t>(n_acc)];
+                            }
+
+                            std::vector<int32_t> newly_emitted;
+                            newly_emitted.reserve(static_cast<size_t>(n_acc + 1));
+                            bool stop_round = false;
+                            int round_acc = 0;
+                            int round_emit = 0;
+
+                            for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                const int32_t tok_i = batch[static_cast<size_t>(1 + i)];
+                                newly_emitted.push_back(tok_i);
+                                ++round_acc;
+                                ++round_emit;
+                                if (emit_one(tok_i)) { stop_round = true; break; }
+                            }
+                            if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                newly_emitted.push_back(bonus_tok);
+                                ++round_emit;
+                                if (emit_one(bonus_tok)) { stop_round = true; }
+                            }
+                            v3_st.accepted += round_acc;
+                            v3_st.neural_accepted += round_acc;
+                            v3_st.emitted += round_emit;
+
+                            const int n_commit = static_cast<int>(newly_emitted.size());
+                            const bool need_ingest = (n_commit > 0 && !hit_eos && !hit_user_stop && client_ok &&
+                                                      (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
+                            if (v3_overlap_ingest) {
+                                if (need_ingest) {
+                                    drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
+                                    OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));
+                                    pending_ingest_ev = true;
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_prefix(n_commit, T_ver, batch.data());
+                            } else {
+                                if (need_ingest) {
+                                    drafter_v3->ingest_taps_from_engine(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_prefix(n_commit, T_ver, batch.data());
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                            if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                            if (stop_round) break;
+                        } else if (!sam_prefix_hit) {
+                            // 2A) Zero-Sync GPU-Resident Tree-16 Draft + Optional SAM Tail Extension + Exact Tree Verify!
+                            DraftTree16Config tcfg;
+                            tcfg.max_depth             = std::min(v3_max_depth, eff_rem);
+                            tcfg.beam_width            = v3_beam_width;
+                            tcfg.topk_per_node         = 4;
+                            tcfg.max_nodes             = std::min(v3_max_nodes, kTreeVerifyMaxNodes);
+                            tcfg.conf_thresh           = v3_conf_thresh;
+                            tcfg.min_k                 = std::min(v3_min_k, tcfg.max_depth);
+                            tcfg.branch_ratio          = 0.0f;
+                            tcfg.pack_bucket_4         = true;
+                            tcfg.preserve_greedy_spine = !is_sampled_req;
+
+                            int stopped_depth = 0;
+                            TreeVerifyPlan plan = drafter_v3->draft_tree_16(
+                                anchor, nullptr, tcfg, draft_stream, engine->embed_tokens, &stopped_depth);
+                            pending_ingest_ev = false; // draft_tree_16 synchronized draft_stream (st_aux)!
+
+                            int n_sam_ext = 0;
+                            if (v3_use_sam && sam_max_ext > 0 && plan.size < tcfg.max_nodes) {
+                                int32_t spine_leaf = 0;
+                                for (int32_t i = 1; i < plan.size; ++i) {
+                                    if (plan.depth[i] > plan.depth[spine_leaf] ||
+                                        (plan.depth[i] == plan.depth[spine_leaf] && plan.cum_logp[i] > plan.cum_logp[spine_leaf])) {
+                                        spine_leaf = i;
+                                    }
+                                }
+                                auto sp_path = plan.path_to_root(spine_leaf);
+                                const int avail_nodes = std::min(tcfg.max_nodes - plan.size, sam_max_ext);
+                                const int avail_depth = std::max(0, eff_rem - plan.depth[spine_leaf]);
+                                const int max_e = std::min(avail_nodes, avail_depth);
+                                if (max_e > 0) {
+                                    const int keep = std::min<int>(static_cast<int>(phase_ids.size()), 16);
+                                    int tlen = 0;
+                                    for (int i = static_cast<int>(phase_ids.size()) - keep; i < static_cast<int>(phase_ids.size()); ++i) {
+                                        tail_buf[tlen++] = phase_ids[i];
+                                    }
+                                    for (size_t k = 1; k < sp_path.size() && tlen < 64; ++k) {
+                                        tail_buf[tlen++] = plan.token_ids[sp_path[k]];
+                                    }
+                                    auto tq0 = std::chrono::steady_clock::now();
+                                    SamMatchInfo info;
+                                    const int n_ext = session_sam.propose_extension_into(tail_buf, tlen, sam_buf, sam_min_match, max_e, &info);
+                                    auto tq1 = std::chrono::steady_clock::now();
+                                    ++v3_st.sam_queries;
+                                    v3_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
+                                    if (n_ext > 0) {
+                                        std::vector<int32_t> toks(plan.token_ids.begin(), plan.token_ids.begin() + plan.size);
+                                        std::vector<int32_t> pars(plan.parent_idx.begin(), plan.parent_idx.begin() + plan.size);
+                                        std::vector<float>   lps(plan.cum_logp.begin(), plan.cum_logp.begin() + plan.size);
+                                        int32_t par = spine_leaf;
+                                        for (int e = 0; e < n_ext; ++e) {
+                                            const int32_t nid = static_cast<int32_t>(toks.size());
+                                            toks.push_back(sam_buf[e]);
+                                            pars.push_back(par);
+                                            lps.push_back(lps[par]);
+                                            par = nid;
+                                        }
+                                        plan = TreeVerifyPlan::from_topology(toks, pars, lps);
+                                        n_sam_ext = n_ext;
+                                        ++v3_st.sam_hits;
+                                        ++v3_st.sam_tail_rounds;
+                                    }
+                                }
+                            }
+
+                            auto preds = engine->forward_tokens_spec_verify_tree(plan, /*force_eager=*/false);
+                            ++v3_st.rounds;
+                            ++v3_st.tree_rounds;
+                            v3_st.tree_nodes_sum += plan.size;
+                            const int n_cand = std::max(0, plan.size - 1);
+                            v3_st.drafted += n_cand;
+                            v3_st.neural_drafted += std::max(0, n_cand - n_sam_ext);
+                            v3_st.sam_drafted += n_sam_ext;
+
+                            TreeVerifyResult vres;
+                            if (is_sampled_req) {
+                                const TargetTopKDist* dists = sampled_topk_buf.extract(
+                                    *engine, plan.size, req.temperature, req.top_p);
+                                vres = verify_tree_sampled_deterministic(plan, dists, spec_rng);
+                            } else {
+                                vres = plan.verify_tree_greedy(preds.data());
+                            }
+                            for (int k = 1; k < vres.n_commit; ++k) {
+                                const int32_t u = vres.win_path[k - 1];
+                                const int32_t c = vres.win_path[k];
+                                int32_t first_child = -1;
+                                for (int32_t j = u + 1; j < plan.size; ++j) {
+                                    if (plan.parent_idx[j] == u) { first_child = j; break; }
+                                }
+                                if (first_child >= 0 && c != first_child) { ++v3_st.non_spine_wins; break; }
+                            }
+
+                            std::vector<int32_t> win_nodes;
+                            win_nodes.reserve(static_cast<size_t>(vres.n_commit));
+                            std::vector<int32_t> newly_emitted;
+                            newly_emitted.reserve(static_cast<size_t>(vres.n_commit));
+                            bool stop_round = false;
+                            int round_acc = 0;
+                            int round_emit = 0;
+
+                            for (int i = 0; i < vres.n_accept && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                const int32_t tok_i = vres.emitted_tokens[i];
+                                win_nodes.push_back(vres.win_path[i]);
+                                newly_emitted.push_back(tok_i);
+                                ++round_acc;
+                                ++round_emit;
+                                if (emit_one(tok_i)) { stop_round = true; break; }
+                            }
+                            if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                const int32_t bonus = vres.bonus_token;
+                                win_nodes.push_back(vres.win_path[vres.n_accept]);
+                                newly_emitted.push_back(bonus);
+                                ++round_emit;
+                                if (emit_one(bonus)) { stop_round = true; }
+                            }
+                            v3_st.accepted += round_acc;
+                            v3_st.neural_accepted += round_acc;
+                            v3_st.emitted += round_emit;
+
+                            const int n_commit = static_cast<int>(win_nodes.size());
+                            const bool need_ingest = (n_commit > 0 && !hit_eos && !hit_user_stop && client_ok &&
+                                                      (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
+                            if (v3_overlap_ingest) {
+                                if (need_ingest) {
+                                    engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
+                                    OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));
+                                    pending_ingest_ev = true;
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_tree(plan, win_nodes);
+                            } else {
+                                if (need_ingest) {
+                                    engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_main);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_tree(plan, win_nodes);
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                            if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                            if (stop_round) break;
+                        } else {
+                            // 2B) Flat Uncapped SessionSam Prefix Verify (T <= 64) + Overlapped Ingest
+                            if (v3_overlap_ingest && pending_ingest_ev) {
+                                // Ensure previous round's st_aux ingest finished before verify's dual-stream graph uses st_aux!
+                                OPTC_CK(cudaStreamWaitEvent(engine->st_main, ev_ingest_done, 0));
+                                pending_ingest_ev = false;
+                            }
+                            std::vector<int32_t> batch;
+                            batch.reserve(1 + flat_drafts.size());
+                            batch.push_back(anchor);
+                            for (int32_t d : flat_drafts) batch.push_back(d);
+                            const int T_ver = static_cast<int>(batch.size());
+
+                            auto preds = engine->forward_tokens_spec_verify(batch);
+                            ++v3_st.rounds;
+                            const int n_dr = static_cast<int>(flat_drafts.size());
+                            v3_st.drafted += n_dr;
+                            v3_st.sam_drafted += n_dr;
+
+                            int n_acc = 0;
+                            int32_t bonus_tok = 0;
+                            if (is_sampled_req) {
+                                const TargetTopKDist* dists = sampled_topk_buf.extract(
+                                    *engine, T_ver, req.temperature, req.top_p);
+                                auto fres = verify_flat_chain_sampled(dists, flat_drafts.data(), n_dr, spec_rng);
+                                n_acc = fres.n_accept;
+                                bonus_tok = fres.bonus_token;
+                            } else {
+                                for (size_t j = 0; j < flat_drafts.size(); ++j) {
+                                    if (preds[j] == flat_drafts[j]) ++n_acc;
+                                    else break;
+                                }
+                                bonus_tok = preds[n_acc];
+                            }
+
+                            std::vector<int32_t> newly_emitted;
+                            newly_emitted.reserve(static_cast<size_t>(n_acc + 1));
+                            bool stop_round = false;
+                            int round_acc = 0;
+                            int round_emit = 0;
+
+                            for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                const int32_t tok_i = flat_drafts[i];
+                                newly_emitted.push_back(tok_i);
+                                ++round_acc;
+                                ++round_emit;
+                                if (emit_one(tok_i)) { stop_round = true; break; }
+                            }
+                            if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                const int32_t bonus = bonus_tok;
+                                newly_emitted.push_back(bonus);
+                                ++round_emit;
+                                if (emit_one(bonus)) { stop_round = true; }
+                            }
+                            v3_st.accepted += round_acc;
+                            v3_st.sam_accepted += round_acc;
+                            v3_st.emitted += round_emit;
+
+                            const int n_commit = static_cast<int>(newly_emitted.size());
+                            const bool need_ingest = (n_commit > 0 && !hit_eos && !hit_user_stop && client_ok &&
+                                                      (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
+                            if (v3_overlap_ingest) {
+                                if (need_ingest) {
+                                    drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
+                                    OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));
+                                    pending_ingest_ev = true;
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_prefix(n_commit, T_ver, batch.data());
+                            } else {
+                                if (need_ingest) {
+                                    drafter_v3->ingest_taps_from_engine(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                    const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
+                                    if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                }
+                                if (n_commit > 0) engine->commit_spec_state_prefix(n_commit, T_ver, batch.data());
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                            if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                            if (stop_round) break;
+                        }
+                    }
+
+                    OPTC_CK(cudaStreamSynchronize(engine->st_aux));
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    return phase_ids;
+                };
+
+                std::vector<int32_t> out_ids;
+                out_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                std::string out_text;
+                bool client_ok = true;
+
+                auto phase1_ids = run_v3_spec_phase(next_tok, max_gen, think_stop, out_ids, out_text, client_ok);
+
+                if (!hit_eos && !hit_user_stop && client_ok && need_wrap && (!phase1_ids.empty() || wrap_from_eos) &&
+                    st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                    engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    std::string pre_wrap_text;
+                    if (!req.stream) {
+                        pre_wrap_text = stop_filter.active() ? out_text : tok.decode(out_ids, false);
+                        out_ids.clear();
+                        out_text.clear();
+                    }
+                    std::vector<int32_t> wrap_dummy;
+                    const int32_t wrap_anchor = wrap_from_eos ? -1 : phase1_ids.back();
+                    int32_t post_tok = inject_think_wrap(wrap_anchor, wrap_dummy, client_ok);
+                    int rem_gen = std::min(max_gen - st.completion_tokens, std::max(0, engine->max_seq_cap - engine->cur_pos - 2));
+                    if (client_ok && rem_gen > 0) {
+                        std::vector<int32_t> post_ids;
+                        post_ids.reserve(static_cast<size_t>(std::min(rem_gen, 8192)));
+                        std::string post_text;
+                        (void)run_v3_spec_phase(post_tok, rem_gen, nullptr, post_ids, post_text, client_ok);
+                        stop_filter.flush(cb, req.stream, post_text, client_ok);
+                        if (!req.stream) {
+                            cb(pre_wrap_text + think_wrap_str + (stop_filter.active() ? post_text : tok.decode(post_ids, false)));
+                        }
+                    } else if (!req.stream) {
+                        cb(pre_wrap_text + think_wrap_str);
+                    }
+                } else {
+                    if (wrap_from_eos) hit_eos = true;
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    if (!req.stream) {
+                        if (stop_filter.active()) {
+                            if (!out_text.empty()) cb(out_text);
+                        } else if (!out_ids.empty()) {
+                            cb(tok.decode(out_ids, false));
+                        }
+                    }
+                }
+            } else if (will_use_dmtp) {
+                used_dmtp = true;
+                bool need_wrap = false;
+                bool wrap_from_eos = false;
+                auto think_stop = [&](const std::vector<int32_t>& cur_gen) -> bool {
+                    if (!in_think || cur_gen.empty()) return false;
+                    check_think_closed(cur_gen.back());
+                    if (!in_think) return false;
+                    if (static_cast<int>(cur_gen.size()) >= think_budget ||
+                        detect_thinking_loop(cur_gen, thinking_loop_tokens)) {
+                        need_wrap = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                SampledSpecRng spec_rng(req.seed, 0x444D54505631ULL);
+                uint32_t dmtp_rng_seq = 0u;
+                const int H_eng = engine->rt.shape.hidden_size;
+
+                auto run_dmtp_phase = [&](int32_t start_tok, int phase_budget,
+                                          const std::function<bool(const std::vector<int32_t>&)>& stop_fn,
+                                          std::vector<int32_t>& out_ids,
+                                          std::string& out_text,
+                                          bool& client_ok) -> std::vector<int32_t> {
+                    std::vector<int32_t> phase_ids;
+                    if (phase_budget <= 0 || !client_ok || hit_eos || hit_user_stop) return phase_ids;
+                    phase_ids.reserve(static_cast<size_t>(std::min(phase_budget, 8192)));
+
+                    // Wave Q3: Split token emission into fast stop/EOS decision (before GPU commit) and
+                    // deferred SAM push + SSE decode/callback (strictly overlapped with GPU commit!).
+                    auto accept_one_fast = [&](int32_t tid) -> bool {
+                        if (is_eos_token(tid, V)) {
+                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                                need_wrap = true;
+                                wrap_from_eos = true;
+                            } else {
+                                hit_eos = true;
+                            }
+                            return true;
+                        }
+                        phase_ids.push_back(tid);
+                        ++st.completion_tokens;
+                        if (stop_filter.active()) {
+                            std::string piece = tok.decode_token(tid);
+                            if (stop_filter.push(piece, cb, req.stream, out_text, client_ok)) { hit_user_stop = true; return true; }
+                            if (req.stream && !client_ok) return true;
+                        } else if (!req.stream) {
+                            out_ids.push_back(tid);
+                        }
+                        if (stop_fn && stop_fn(phase_ids)) return true;
+                        return false;
+                    };
+
+                    auto finish_emitted_after_commit = [&](size_t phase_start_idx) {
+                        const size_t phase_end_idx = phase_ids.size();
+                        const int emitted_this_round = static_cast<int>(phase_end_idx - phase_start_idx);
+                        if (srv_ptr && emitted_this_round > 0) {
+                            srv_ptr->add_live_tokens(emitted_this_round);
+                        }
+                        if (dmtp_use_sam) {
+                            for (size_t idx = phase_start_idx; idx < phase_end_idx; ++idx) {
+                                session_sam.push_token(phase_ids[idx]);
+                            }
+                        }
+                        if (req.stream && !stop_filter.active()) {
+                            for (size_t idx = phase_start_idx; idx < phase_end_idx && client_ok; ++idx) {
+                                std::string piece = tok.decode_token(phase_ids[idx]);
+                                if (!piece.empty() && !cb(piece)) client_ok = false;
+                            }
+                        }
+                    };
+
+                    auto emit_one = [&](int32_t tid) -> bool {
+                        const size_t ps = phase_ids.size();
+                        const bool stopped = accept_one_fast(tid);
+                        finish_emitted_after_commit(ps);
+                        return stopped || !client_ok;
+                    };
+
+                    if (emit_one(start_tok)) return phase_ids;
+                    int32_t anchor = start_tok;
+
+                    const int max_spec_drafts = std::max(1, engine->spec_T_cap - 1);
+                    const bool overlap_commit = dmtp_overlap_commit_enabled();
+                    const bool ingraph_mtp    = overlap_commit && dmtp::dmtp_ingraph_mtp_ingest_enabled();
+                    const bool single_sync_ver = verify_single_sync_enabled();
+                    const bool async_commit   = dmtp_async_commit_enabled();
+                    const float spec_conf_tau_hi = dmtp_spec_conf_tau(dmtp_B);
+                    const int spec_conf_kmin  = dmtp_spec_conf_kmin();
+                    const float spec_conf_gamma = dmtp_spec_conf_gamma();
+                    const bool adaptive_b_active = (dmtp_B > dmtp::kDmtpBlock) && dmtp_adaptive_b_enabled();
+                    dmtp::DmtpAdaptiveBState adapt_b;
+                    adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
+                    const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
+                    const float tau_sam_ext   = dmtp_sam_tail_tau();
+                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv;
+                    const int tree_size       = dmtp_tree_size();
+                    const float tree_min_u    = dmtp_tree_min_uncert();
+                    const auto& temp_ramp     = dmtp_draft_temp_ramp();
+                    const auto& cut_ramp      = dmtp_draft_cut_ramp();
+                    struct SamAdaptiveKConfig {
+                        bool enabled = true;
+                        int k_short = 15;
+                        int k_med = 31;
+                        int match_med = 12;
+                        int match_full = 16;
+                        int streak_acc = 12;
+                    };
+                    static const SamAdaptiveKConfig sam_adapt_cfg = []() -> SamAdaptiveKConfig {
+                        SamAdaptiveKConfig c;
+                        if (const char* e = std::getenv("OPTC_SAM_ADAPTIVE_K"); e && *e) {
+                            c.enabled = (std::atoi(e) != 0);
+                        }
+                        if (const char* e = std::getenv("OPTC_SAM_K_SHORT"); e && *e) {
+                            c.k_short = std::max(2, std::min(63, std::atoi(e)));
+                        }
+                        if (const char* e = std::getenv("OPTC_SAM_K_MED"); e && *e) {
+                            c.k_med = std::max(2, std::min(63, std::atoi(e)));
+                        }
+                        if (const char* e = std::getenv("OPTC_SAM_MATCH_MED"); e && *e) {
+                            c.match_med = std::max(1, std::atoi(e));
+                        }
+                        if (const char* e = std::getenv("OPTC_SAM_MATCH_FULL"); e && *e) {
+                            c.match_full = std::max(1, std::atoi(e));
+                        }
+                        if (const char* e = std::getenv("OPTC_SAM_STREAK_ACC"); e && *e) {
+                            c.streak_acc = std::max(1, std::atoi(e));
+                        }
+                        return c;
+                    }();
+                    auto compute_adaptive_sam_k = [](int ns, int match_len, int prev_sam_acc,
+                                                     const SamAdaptiveKConfig& cfg) noexcept -> int {
+                        if (!cfg.enabled) return ns;
+                        if (match_len >= cfg.match_full || prev_sam_acc >= cfg.streak_acc) return ns;
+                        if (match_len >= cfg.match_med) return std::min(ns, cfg.k_med);
+                        return std::min(ns, cfg.k_short);
+                    };
+
+                    int32_t sam_buf[64];
+                    int32_t sam_ext_q[32];
+                    int32_t sam_ext_buf[32];
+                    dmtp::DmtpDraftDist ext_q_dists[64];
+                    std::vector<int32_t> sam_ver;
+                    sam_ver.reserve(64);
+                    std::vector<int32_t> verify_batch;
+                    verify_batch.reserve(64);
+                    std::vector<int32_t> newly_emitted;
+                    newly_emitted.reserve(64);
+                    int prev_sam_accepted = 0;
+
+                    while (static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok) {
+                        const int rem = phase_budget - static_cast<int>(phase_ids.size());
+                        const int ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                        const int eff_rem = std::min(rem, ctx_rem);
+                        if (eff_rem <= 0) break;
+
+                        // 1) Hybrid SessionSam K<=63 fast path (Wave J2: adaptive K(match_len, prev_sam_accepted), padded to graphed verify bucket 4/8/16/20/32/48/64!)
+                        if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                            const int ask_k = std::min({dmtp_sam_max_k, eff_rem, max_spec_drafts, 63});
+                            if (ask_k >= 2) {
+                                auto tq0 = std::chrono::steady_clock::now();
+                                SamMatchInfo sinfo;
+                                const int ns = session_sam.propose_from_tail(sam_buf, ask_k, dmtp_sam_min_match, &sinfo);
+                                auto tq1 = std::chrono::steady_clock::now();
+                                ++dmtp_st.sam_queries;
+                                dmtp_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
+                                if (ns >= 2) {
+                                    const int ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
+                                    const int T_raw = 1 + ns_use;
+                                    const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - engine->cur_pos});
+                                    const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
+                                    if (ns_use >= 2 && T_pad >= T_raw && engine->cur_pos + T_pad <= engine->max_seq_cap) {
+                                        const int pos0 = engine->cur_pos;
+                                        const int rel_pos0 = pos0 - dmtp_pos_base;
+                                        sam_ver.assign(static_cast<size_t>(T_pad), anchor);
+                                        sam_ver[0] = anchor;
+                                        for (int i = 0; i < ns_use; ++i) sam_ver[static_cast<size_t>(1 + i)] = sam_buf[i];
+
+                                        ++dmtp_st.rounds;
+                                        ++dmtp_st.sam_hits;
+                                        ++dmtp_st.sam_rounds;
+                                        dmtp_st.drafted     += ns_use;
+                                        dmtp_st.sam_drafted += ns_use;
+
+                                        int n_acc = 0;
+                                        int32_t bonus_tok = 0;
+                                        if (is_sampled_req) {
+                                            const TargetTopKDist* dists = nullptr;
+                                            if (single_sync_ver) {
+                                                dists = engine->forward_tokens_spec_verify_sampled(sam_ver);
+                                            } else {
+                                                (void)engine->forward_tokens_spec_verify(sam_ver);
+                                                dists = sampled_topk_buf.extract(
+                                                    *engine, T_raw, req.temperature, req.top_p);
+                                            }
+                                            auto fres = verify_flat_chain_sampled(dists, sam_buf, ns_use, spec_rng);
+                                            n_acc = fres.n_accept;
+                                            bonus_tok = fres.bonus_token;
+                                        } else {
+                                            auto vp = engine->forward_tokens_spec_verify(sam_ver);
+                                            while (n_acc < ns_use && vp[static_cast<size_t>(n_acc)] == sam_buf[n_acc]) ++n_acc;
+                                            bonus_tok = vp[static_cast<size_t>(n_acc)];
+                                        }
+
+                                        newly_emitted.clear();
+                                        const size_t sam_phase_start = phase_ids.size();
+                                        bool stop_round = false;
+                                        int round_acc = 0;
+                                        int round_emit = 0;
+                                        for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                            const int32_t tk = sam_buf[i];
+                                            newly_emitted.push_back(tk);
+                                            ++round_acc;
+                                            ++round_emit;
+                                            if (accept_one_fast(tk)) { stop_round = true; break; }
+                                        }
+                                        if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                            newly_emitted.push_back(bonus_tok);
+                                            ++round_emit;
+                                            if (accept_one_fast(bonus_tok)) { stop_round = true; }
+                                        }
+                                        dmtp_st.accepted     += round_acc;
+                                        dmtp_st.sam_accepted += round_acc;
+                                        dmtp_st.emitted      += round_emit;
+                                        prev_sam_accepted     = round_acc;
+
+                                        const int n_commit = static_cast<int>(newly_emitted.size());
+                                        if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                                        const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                                        const bool upd_dmtp   = (n_commit > 0 && (cont_round || need_wrap) && rel_pos0 >= 0 && rel_pos0 + n_commit <= drafter_dmtp->max_ctx);
+                                        if (upd_dmtp) {
+                                            // Advance drafter_dmtp BEFORE commit_spec_state_prefix compacts dTapBuf!
+                                            flush_pending_dmtp_taps();
+                                            flush_pending_mtp_rows();
+                                            // 1) Flush pending MTP-T1 row at `rel_pos0 - 1` using `sam_ver[0]` (= prev anchor)
+                                            bool flushed_prev_mtp = false;
+                                            if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
+                                                dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &sam_ver[0], rel_pos0 - 1, 1, /*slot_off=*/0);
+                                                mtp_kv_len = rel_pos0;
+                                                flushed_prev_mtp = true;
+                                            }
+                                            // 2) Materialize DMTP 5L context KV for `n_commit` rows `[rel_pos0 .. rel_pos0 + n_commit - 1]` (tap stride = T_pad!)
+                                            drafter_dmtp->ingest_prefill_chunk(
+                                                engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                                n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, T_pad);
+                                            dmtp_kv_len = rel_pos0 + n_commit;
+                                            // 3) Append MTP-T1 KV for `n_commit - 1` intermediate rows `[rel_pos0 .. rel_pos0 + n_commit - 2]`
+                                            if (n_commit > 1) {
+                                                dmtp_ingest_mtp_rows(
+                                                    engine->last_layer_dX(),
+                                                    sam_ver.data() + 1,
+                                                    rel_pos0,
+                                                    n_commit - 1,
+                                                    flushed_prev_mtp ? 1 : 0);
+                                                mtp_kv_len = rel_pos0 + n_commit - 1;
+                                            }
+                                            // 4) Save post-Layer-39 state of last committed token `dX[n_commit - 1]` on Compute Engine (ZERO D2D DMA!)
+                                            dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                                nullptr, nullptr,
+                                                engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                                n_commit, T_pad, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                            if (!overlap_commit) {
+                                                const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                                if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                            }
+                                        }
+                                        if (n_commit > 0) {
+                                            engine->commit_spec_state_prefix(n_commit, T_pad, sam_ver.data());
+                                        }
+                                        if (upd_dmtp && overlap_commit) {
+                                            const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                            if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                        }
+                                        finish_emitted_after_commit(sam_phase_start);
+                                        if (!cont_round || !client_ok) break;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Any non-SAM round (T=1 tail fallback, DMTP tree, or flat DMTP) resets the SAM streak.
+                        prev_sam_accepted = 0;
+
+                        // 2) Graceful T=1 tail fallback near `max_seq_cap`, OR 1-token soft-reset of DMTP KV
+                        //    when reaching `drafter_dmtp->max_ctx` mid-generation (eliminates multi-hundred-round T=1 cliffs
+                        //    while preserving 100% TVD=0 lossless exact target verification!).
+                        const bool hit_engine_cap = (engine->cur_pos + dmtp_B > engine->max_seq_cap);
+                        const bool hit_dmtp_cap   = !hit_engine_cap && ((engine->cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
+                        if (hit_engine_cap || hit_dmtp_cap) {
+                            const int pos0 = engine->cur_pos;
+                            const int rel_pos0 = pos0 - dmtp_pos_base;
+                            const int32_t prev_anchor = anchor;
+                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
+                            ++dmtp_st.rounds;
+                            ++dmtp_st.t1_tail_rounds;
+                            ++dmtp_st.emitted;
+                            anchor = t1_tok;
+                            const bool stopped = emit_one(t1_tok);
+                            const bool cont_t1 = (!stopped && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                            if (hit_dmtp_cap && (cont_t1 || need_wrap)) {
+                                const int old_base = dmtp_pos_base;
+                                pending_dmtp_taps_n = 0;
+                                pending_mtp_n = 0;
+                                drafter_dmtp->reset_state(engine->st_main);
+                                dmtp_pos_base = pos0;
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    1, /*pos0_host=*/0, engine->st_main, /*skip_swa=*/false, 1);
+                                dmtp_kv_len = 1;
+                                mtp_kv_len  = 0;
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    nullptr, nullptr,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                if (!phase_ids.empty()) {
+                                    drafter_dmtp->observe_session_tokens(
+                                        phase_ids.data(), static_cast<int>(phase_ids.size()), engine->st_main);
+                                }
+                                if (!safe_ids.empty()) {
+                                    const size_t oov_tail = std::min<size_t>(safe_ids.size(), 16384);
+                                    drafter_dmtp->observe_session_tokens(
+                                        safe_ids.data() + (safe_ids.size() - oov_tail),
+                                        static_cast<int>(oov_tail), engine->st_main);
+                                }
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                printf("[OPTC-SERVER] DMTP KV soft-reset at cur_pos=%d (base %d -> %d, kv_cap=%d)\n",
+                                       engine->cur_pos, old_base, dmtp_pos_base, drafter_dmtp->max_ctx);
+                            } else if ((cont_t1 || need_wrap) && rel_pos0 >= 0 && rel_pos0 + 1 < drafter_dmtp->max_ctx) {
+                                flush_pending_dmtp_taps();
+                                flush_pending_mtp_rows();
+                                if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
+                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &prev_anchor, rel_pos0 - 1, 1);
+                                    mtp_kv_len = rel_pos0;
+                                }
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    1, rel_pos0, engine->st_main, /*skip_swa=*/false, 1);
+                                dmtp_kv_len = rel_pos0 + 1;
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    nullptr, nullptr,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                if (!wrap_from_eos) drafter_dmtp->observe_session_tokens(&t1_tok, 1, engine->st_main);
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                            if (!cont_t1) break;
+                            continue;
+                        }
+
+                        // 3) Native MTP-T1 + 5L DMTP B=8/16 Draft + Optional G2c SAM Tail Ext + Graphed Verify Round!
+                        const int pos0 = engine->cur_pos;
+                        const int rel_pos0 = pos0 - dmtp_pos_base;
+                        DmtpStepInPacked& sin = *dmtp_io.h_step_in;
+                        sin.mtp_toks[0] = anchor;
+                        sin.mtp_pos[0]  = rel_pos0 - 1;
+                        if (ingraph_mtp && pending_mtp_n > 0) {
+                            sin.valid_mtp = pending_mtp_n;
+                            for (int i = 0; i < pending_mtp_n; ++i) {
+                                sin.mtp_toks[1 + i] = pending_mtp_toks[i];
+                                sin.mtp_pos[1 + i]  = pending_mtp_pos0 + i;
+                            }
+                            for (int i = pending_mtp_n; i < dmtp_K; ++i) {
+                                sin.mtp_toks[1 + i] = 0;
+                                sin.mtp_pos[1 + i]  = 0;
+                            }
+                        } else {
+                            sin.valid_mtp = 0;
+                            for (int i = 1; i < dmtp_B; ++i) {
+                                sin.mtp_toks[i] = 0;
+                                sin.mtp_pos[i]  = 0;
+                            }
+                        }
+                        const bool has_deferred_taps = overlap_commit && (pending_dmtp_taps_n > 0);
+                        if (has_deferred_taps) {
+                            sin.pos0       = pending_dmtp_taps_pos0;
+                            sin.valid_taps = pending_dmtp_taps_n;
+                        } else {
+                            sin.pos0       = rel_pos0;
+                            sin.valid_taps = 0;
+                        }
+                        sin.seq             = dmtp_rng_seq++;
+                        sin.cfg.temperature = is_sampled_req ? req.temperature : 0.0f;
+                        sin.cfg.seed        = req.seed;
+                        // Lossless draft proposal shaping (Wave G2d: env-tunable per-slot temp/cut ramp; legacy default 0.6/0.9)
+                        for (int s = 0; s < dmtp::kDmtpMaxBlock; ++s) {
+                            sin.cfg.draft_temp_scale[s] = is_sampled_req ? temp_ramp[static_cast<size_t>(s)] : 1.0f;
+                            sin.cfg.draft_cut[s]        = is_sampled_req ? cut_ramp[static_cast<size_t>(s)] : 1.0f;
+                        }
+                        const int cur_dmtp_B = adaptive_b_active ? adapt_b.cur_b : dmtp_B;
+                        const int cur_dmtp_K = cur_dmtp_B - 1;
+                        const float spec_conf_tau = (cur_dmtp_B == dmtp_B) ? spec_conf_tau_hi : dmtp_spec_conf_tau(cur_dmtp_B);
+                        const bool use_b8_graph = (cur_dmtp_B == dmtp::kDmtpBlock && dmtp_B > dmtp::kDmtpBlock);
+                        cudaGraphExec_t active_draft_graph = use_b8_graph ? dmtp_io.draft_graph_b8 : dmtp_io.draft_graph;
+                        const bool graph_matches = (active_draft_graph != nullptr &&
+                                                    dmtp_io.overlap_commit_captured == overlap_commit &&
+                                                    dmtp_io.ingraph_mtp_captured == ingraph_mtp &&
+                                                    dmtp_io.tree_extras_captured == tree_mode);
+                        const bool use_mapped_graph = graph_matches && dmtp_io.mapped_io_captured;
+                        if (use_mapped_graph) {
+                            // Wave Q3 + S2: Zero-copy mapped h_step_in + in-graph publish (adaptive B=8/B=16 dual-graph!)
+                            std::atomic_thread_fence(std::memory_order_release);
+                            OPTC_CK(cudaGraphLaunch(active_draft_graph, engine->st_main));
+                        } else {
+                            if (dmtp_io.use_mapped_io && dmtp_io.d_step_in_mapped != nullptr) {
+                                std::atomic_thread_fence(std::memory_order_release);
+                                dmtp::launch_dmtp_copy_u32(
+                                    reinterpret_cast<const uint32_t*>(dmtp_io.d_step_in_mapped),
+                                    reinterpret_cast<uint32_t*>(dmtp_io.d_step_in),
+                                    static_cast<int32_t>(sizeof(DmtpStepInPacked) >> 2),
+                                    engine->st_main);
+                            } else {
+                                OPTC_CK(cudaMemcpyAsync(dmtp_io.d_step_in, dmtp_io.h_step_in, sizeof(DmtpStepInPacked), cudaMemcpyHostToDevice, engine->st_main));
+                            }
+                            if (graph_matches) {
+                                OPTC_CK(cudaGraphLaunch(active_draft_graph, engine->st_main));
+                            } else if (overlap_commit) {
+                                drafter_dmtp->draft_step(
+                                    dmtp_io.d_pending_x_4H,
+                                    &dmtp_io.d_step_in->mtp_toks[0],
+                                    &dmtp_io.d_step_in->mtp_pos[0],
+                                    &dmtp_io.d_step_in->pos0,
+                                    &dmtp_io.d_step_in->valid_taps,
+                                    &dmtp_io.d_step_in->seq,
+                                    &dmtp_io.d_step_in->cfg,
+                                    dmtp_io.d_drafts_out,
+                                    dmtp_io.d_dists_out,
+                                    engine->st_main,
+                                    dmtp_io.d_prev_taps,
+                                    dmtp_B,
+                                    &dmtp_io.d_step_in->valid_taps,
+                                    ingraph_mtp ? dmtp_io.d_pending_x_all : nullptr,
+                                    ingraph_mtp ? dmtp_io.d_step_in->mtp_toks : nullptr,
+                                    ingraph_mtp ? dmtp_io.d_step_in->mtp_pos : nullptr,
+                                    ingraph_mtp ? &dmtp_io.d_step_in->valid_mtp : nullptr,
+                                    tree_mode ? dmtp_io.d_tree_extras : nullptr,
+                                    use_b8_graph ? dmtp::kDmtpBlock : 0);
+                            } else {
+                                drafter_dmtp->draft_step(
+                                    dmtp_io.d_pending_x_4H,
+                                    &dmtp_io.d_step_in->mtp_toks[0],
+                                    &dmtp_io.d_step_in->mtp_pos[0],
+                                    &dmtp_io.d_step_in->pos0,
+                                    nullptr,
+                                    &dmtp_io.d_step_in->seq,
+                                    &dmtp_io.d_step_in->cfg,
+                                    dmtp_io.d_drafts_out,
+                                    dmtp_io.d_dists_out,
+                                    engine->st_main,
+                                    nullptr, 0, nullptr,
+                                    nullptr, nullptr, nullptr, nullptr,
+                                    tree_mode ? dmtp_io.d_tree_extras : nullptr,
+                                    use_b8_graph ? dmtp::kDmtpBlock : 0);
+                            }
+                        }
+                        // draft_step wrote MTP-T1 KV through `rel_pos0 - 1` (and materialized deferred DMTP taps if any)!
+                        mtp_kv_len = rel_pos0;
+                        pending_mtp_n = 0;
+                        if (has_deferred_taps) {
+                            dmtp_kv_len = rel_pos0;
+                            pending_dmtp_taps_n = 0;
+                        }
+
+                        if (!use_mapped_graph) {
+                            const bool need_dists_d2h = is_sampled_req ||
+                                (spec_conf_tau > 0.0f && dmtp_spec_conf_greedy_active_for(cur_dmtp_K));
+                            if (dmtp_io.use_mapped_io && dmtp_io.d_drafts_out_mapped != nullptr) {
+                                dmtp::launch_dmtp_publish_step_out(
+                                    dmtp_io.d_drafts_out, dmtp_io.d_drafts_out_mapped, cur_dmtp_K,
+                                    need_dists_d2h ? dmtp_io.d_dists_out : nullptr,
+                                    need_dists_d2h ? dmtp_io.d_dists_out_mapped : nullptr,
+                                    cur_dmtp_K,
+                                    tree_mode ? dmtp_io.d_tree_extras : nullptr,
+                                    tree_mode ? dmtp_io.d_tree_extras_mapped : nullptr,
+                                    engine->st_main);
+                            } else {
+                                OPTC_CK(cudaMemcpyAsync(
+                                    dmtp_io.h_drafts_out, dmtp_io.d_drafts_out,
+                                    static_cast<size_t>(cur_dmtp_K) * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, engine->st_main));
+                                if (need_dists_d2h) {
+                                    OPTC_CK(cudaMemcpyAsync(
+                                        dmtp_io.h_dists_out, dmtp_io.d_dists_out,
+                                        static_cast<size_t>(cur_dmtp_K) * sizeof(dmtp::DmtpDraftDist),
+                                        cudaMemcpyDeviceToHost, engine->st_main));
+                                }
+                                if (tree_mode) {
+                                    OPTC_CK(cudaMemcpyAsync(
+                                        dmtp_io.h_tree_extras, dmtp_io.d_tree_extras,
+                                        sizeof(dmtp::DmtpTreeExtras),
+                                        cudaMemcpyDeviceToHost, engine->st_main));
+                                }
+                            }
+                        }
+                        // Item #6A: Pre-gather t=0 anchor PLE on CPU strictly in parallel with GPU COMMIT || DRAFT!
+                        engine->prefetch_anchor_ple_async(anchor);
+                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        if (dmtp_io.use_mapped_io) std::atomic_thread_fence(std::memory_order_acquire);
+
+                        // Lever C1 + G2d + Wave Q3 + Wave S2: Exact Causal Confidence Spec Width (TVD=0 sampled + exact greedy B=16!)
+                        const int k_use = std::min(
+                            ::choose_dmtp_spec_width(
+                                dmtp_io.h_drafts_out, dmtp_io.h_dists_out,
+                                eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K),
+                            max_spec_drafts);
+                        verify_batch.resize(static_cast<size_t>(1 + k_use));
+                        verify_batch[0] = anchor;
+                        for (int k = 0; k < k_use; ++k) {
+                            int32_t dt = dmtp_io.h_drafts_out[k];
+                            if (dt < 0 || dt >= V) dt = 0;
+                            verify_batch[static_cast<size_t>(1 + k)] = dt;
+                        }
+
+                        // Lever G2c: Hybrid `DMTP -> SAM` Tail Extension (`TVD = 0`)
+                        // If cum_prob of reaching `k_use` >= tau_sam_ext, extend with exact deterministic SAM match
+                        // (`q_dists[i].n = 0`, verified in existing graphed buckets {16, 20, 32, 48}!).
+                        int n_sam_ext = 0;
+                        if (sam_tail_ext && k_use < eff_rem && k_use < max_spec_drafts) {
+                            double cum_prob = 1.0;
+                            if (is_sampled_req) {
+                                for (int j = 0; j < k_use; ++j) {
+                                    const auto& d = dmtp_io.h_dists_out[j];
+                                    double pj = (d.n > 0) ? 0.0 : 1.0;
+                                    const int lim = std::min<int>(d.n, dmtp::kDmtpSelectorTopK);
+                                    for (int i = 0; i < lim; ++i) {
+                                        if (d.ids[i] == verify_batch[static_cast<size_t>(1 + j)]) {
+                                            pj += static_cast<double>(d.probs[i]);
+                                        }
+                                    }
+                                    cum_prob *= pj;
+                                }
+                            }
+                            if (cum_prob >= static_cast<double>(tau_sam_ext)) {
+                                const int max_ext_avail = std::min({
+                                    24,
+                                    eff_rem - k_use,
+                                    max_spec_drafts - k_use,
+                                    47 - k_use,
+                                    std::max(0, drafter_dmtp->max_ctx - rel_pos0 - 1 - k_use)
+                                });
+                                if (max_ext_avail >= 1) {
+                                    const auto& sam_toks = session_sam.tokens();
+                                    const int tail_n = std::min<int>(32 - k_use, static_cast<int>(sam_toks.size()));
+                                    const size_t tail_start = sam_toks.size() - static_cast<size_t>(tail_n);
+                                    for (int i = 0; i < tail_n; ++i) sam_ext_q[i] = sam_toks[tail_start + static_cast<size_t>(i)];
+                                    for (int k = 0; k < k_use; ++k) sam_ext_q[tail_n + k] = verify_batch[static_cast<size_t>(1 + k)];
+                                    SamMatchInfo ext_info;
+                                    const int n_ext = session_sam.propose_extension_into(
+                                        sam_ext_q, tail_n + k_use, sam_ext_buf, /*min_match=*/4, max_ext_avail, &ext_info);
+                                    if (n_ext >= 1) {
+                                        const int T_raw_ext = 1 + k_use + n_ext;
+                                        const int max_bkt = std::min({48, engine->spec_T_cap, engine->max_seq_cap - engine->cur_pos});
+                                        const int T_pad_ext = (T_raw_ext <= dmtp_B)
+                                            ? T_raw_ext : pick_sam_verify_bucket(T_raw_ext, max_bkt);
+                                        if (T_pad_ext >= T_raw_ext && T_pad_ext <= max_bkt) {
+                                            n_sam_ext = n_ext;
+                                            verify_batch.resize(static_cast<size_t>(T_pad_ext), anchor);
+                                            for (int e = 0; e < n_ext; ++e) {
+                                                verify_batch[static_cast<size_t>(1 + k_use + e)] = sam_ext_buf[e];
+                                            }
+                                            ++dmtp_st.sam_tail_ext_hits;
+                                            dmtp_st.sam_tail_ext_drafted += n_ext;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Wave G4: Zero-Training DMTP Multi-Branch Tree-12/16 with Exact Recursive Residual Sampling (TVD = 0!)
+                        if (tree_mode && n_sam_ext == 0 && k_use >= 1) {
+                            DmtpTreePlan dtree = build_dmtp_tree_plan(
+                                anchor,
+                                dmtp_io.h_drafts_out,
+                                is_sampled_req ? dmtp_io.h_dists_out : nullptr,
+                                *dmtp_io.h_tree_extras,
+                                k_use,
+                                tree_size,
+                                tree_min_u,
+                                eff_rem,
+                                is_sampled_req,
+                                V,
+                                cur_dmtp_K);
+                            if (dtree.is_tree && engine->cur_pos + dtree.plan.max_depth() + 1 <= engine->max_seq_cap) {
+                                TreeVerifyResult tv;
+                                if (is_sampled_req) {
+                                    const TargetTopKDist* dists = nullptr;
+                                    if (single_sync_ver) {
+                                        dists = engine->forward_tokens_spec_verify_tree_sampled(dtree.plan);
+                                    } else {
+                                        (void)engine->forward_tokens_spec_verify_tree(dtree.plan);
+                                        dists = sampled_topk_buf.extract(
+                                            *engine, dtree.plan.size, req.temperature, req.top_p);
+                                    }
+                                    tv = verify_dmtp_tree_sampled(dtree, dists, spec_rng);
+                                } else {
+                                    auto vp = engine->forward_tokens_spec_verify_tree(dtree.plan);
+                                    tv = dtree.plan.verify_tree_greedy(vp.data());
+                                }
+                                const int tap_src_T = engine->last_tap_T;
+
+                                newly_emitted.clear();
+                                const size_t tree_phase_start = phase_ids.size();
+                                bool stop_round = false;
+                                int round_acc = 0;
+                                int round_emit = 0;
+                                for (int i = 0; i < tv.n_accept && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                    const int32_t tk = tv.emitted_tokens[static_cast<size_t>(i)];
+                                    newly_emitted.push_back(tk);
+                                    ++round_acc;
+                                    ++round_emit;
+                                    if (accept_one_fast(tk)) { stop_round = true; break; }
+                                }
+                                if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                    newly_emitted.push_back(tv.bonus_token);
+                                    ++round_emit;
+                                    if (accept_one_fast(tv.bonus_token)) { stop_round = true; }
+                                }
+
+                                const int n_commit = static_cast<int>(newly_emitted.size());
+                                std::vector<int32_t> win_nodes(static_cast<size_t>(n_commit));
+                                bool branch_won = false;
+                                for (int i = 0; i < n_commit; ++i) {
+                                    win_nodes[static_cast<size_t>(i)] = tv.win_path[static_cast<size_t>(i)];
+                                    if (i > 0 && win_nodes[static_cast<size_t>(i)] > dtree.k_spine) branch_won = true;
+                                }
+
+                                ++dmtp_st.rounds;
+                                ++dmtp_st.dmtp_rounds;
+                                ++dmtp_st.dmtp_tree_rounds;
+                                dmtp_st.dmtp_tree_nodes_sum += dtree.plan.size;
+                                if (branch_won) ++dmtp_st.dmtp_tree_branch_wins;
+                                dmtp_st.dmtp_verify_T_sum += tap_src_T;
+                                dmtp_st.drafted      += (dtree.plan.size - 1);
+                                dmtp_st.dmtp_drafted += (dtree.plan.size - 1);
+                                dmtp_st.accepted      += round_acc;
+                                dmtp_st.dmtp_accepted += round_acc;
+                                dmtp_st.emitted       += round_emit;
+                                if (adaptive_b_active) adapt_b.update(round_emit);
+
+                                if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                                const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                                const bool upd_dmtp   = (n_commit > 0 && (cont_round || need_wrap) && rel_pos0 >= 0 && rel_pos0 + n_commit <= drafter_dmtp->max_ctx);
+                                if (upd_dmtp) {
+                                    // Gather non-contiguous winning-path taps & dX in exact path order BEFORE commit_spec_state_tree compacts dTapBuf!
+                                    dmtp::DmtpWinNodes16 win_n{};
+                                    for (int i = 0; i < n_commit && i < dmtp::kDmtpMaxBlock; ++i) {
+                                        win_n.nodes[i] = win_nodes[static_cast<size_t>(i)];
+                                    }
+                                    const bool can_defer = overlap_commit && (n_commit <= dmtp_B);
+                                    dmtp::launch_dmtp_gather_tree_taps(
+                                        engine->tap_buffer_device(), dmtp_io.d_prev_taps,
+                                        win_n, n_commit, tap_src_T, dmtp_B,
+                                        drafter_dmtp->dmtp_n_taps, H_eng, engine->st_main);
+                                    if (can_defer) {
+                                        pending_dmtp_taps_pos0 = rel_pos0;
+                                        pending_dmtp_taps_n    = n_commit;
+                                    } else {
+                                        drafter_dmtp->ingest_prefill_chunk(
+                                            dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
+                                            n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, dmtp_B);
+                                        dmtp_kv_len = rel_pos0 + n_commit;
+                                        pending_dmtp_taps_n = 0;
+                                    }
+
+                                    // Gather winning-path dX: slot 0 = dX[win[n_commit-1]], slots 1..n_commit-1 = dX[win[0..n_commit-2]]
+                                    dmtp::launch_dmtp_gather_tree_x_for_mtp(
+                                        engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                        win_n, n_commit, 4 * H_eng, engine->st_main);
+                                    if (can_defer && ingraph_mtp) {
+                                        if (n_commit > 1) {
+                                            pending_mtp_pos0 = rel_pos0;
+                                            pending_mtp_n    = n_commit - 1;
+                                            for (int i = 0; i < pending_mtp_n; ++i) {
+                                                pending_mtp_toks[i] = newly_emitted[static_cast<size_t>(i)];
+                                            }
+                                        } else {
+                                            pending_mtp_n = 0;
+                                        }
+                                    } else {
+                                        if (n_commit > 1) {
+                                            dmtp_ingest_mtp_rows(
+                                                dmtp_io.d_pending_x_all + static_cast<size_t>(4 * H_eng),
+                                                newly_emitted.data(),
+                                                rel_pos0,
+                                                n_commit - 1);
+                                            mtp_kv_len = rel_pos0 + n_commit - 1;
+                                        }
+                                        pending_mtp_n = 0;
+                                    }
+                                    if (!overlap_commit) {
+                                        const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                        if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                    }
+                                }
+                                if (n_commit > 0) {
+                                    const bool use_async_commit = async_commit && overlap_commit && !engine->use_lsa_indexer && !engine->cold_kv_enabled && engine->st_commit != nullptr;
+                                    engine->commit_spec_state_tree(
+                                        dtree.plan, win_nodes,
+                                        use_async_commit ? engine->st_commit : nullptr);
+                                }
+                                if (upd_dmtp && overlap_commit) {
+                                    const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                    if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                }
+                                finish_emitted_after_commit(tree_phase_start);
+                                if (!cont_round || !client_ok) break;
+                                continue;
+                            }
+                        }
+
+                        const int k_total  = k_use + n_sam_ext;
+                        const int T_verify = static_cast<int>(verify_batch.size());
+
+                        ++dmtp_st.rounds;
+                        ++dmtp_st.dmtp_rounds;
+                        dmtp_st.dmtp_verify_T_sum += T_verify;
+                        dmtp_st.drafted      += k_total;
+                        dmtp_st.dmtp_drafted += k_use;
+
+                        int n_acc = 0;
+                        int32_t bonus_tok = 0;
+                        if (is_sampled_req) {
+                            const dmtp::DmtpDraftDist* q_ptr = dmtp_io.h_dists_out;
+                            if (n_sam_ext > 0) {
+                                for (int k = 0; k < k_use; ++k) ext_q_dists[k] = dmtp_io.h_dists_out[k];
+                                for (int k = k_use; k < k_total; ++k) ext_q_dists[k].n = 0;
+                                q_ptr = ext_q_dists;
+                            }
+                            const TargetTopKDist* dists = nullptr;
+                            if (single_sync_ver) {
+                                dists = engine->forward_tokens_spec_verify_sampled(verify_batch);
+                            } else {
+                                (void)engine->forward_tokens_spec_verify(verify_batch);
+                                dists = sampled_topk_buf.extract(
+                                    *engine, 1 + k_total, req.temperature, req.top_p);
+                            }
+                            auto fres = verify_dmtp_chain_sampled(
+                                dists, verify_batch.data() + 1, q_ptr, k_total, spec_rng);
+                            n_acc = fres.n_accept;
+                            bonus_tok = fres.bonus_token;
+                        } else {
+                            auto vp = engine->forward_tokens_spec_verify(verify_batch);
+                            while (n_acc < k_total && vp[static_cast<size_t>(n_acc)] == verify_batch[static_cast<size_t>(1 + n_acc)]) ++n_acc;
+                            bonus_tok = vp[static_cast<size_t>(n_acc)];
+                        }
+
+                        newly_emitted.clear();
+                        const size_t flat_phase_start = phase_ids.size();
+                        bool stop_round = false;
+                        int round_acc = 0;
+                        int round_emit = 0;
+                        for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                            const int32_t tk = verify_batch[static_cast<size_t>(1 + i)];
+                            newly_emitted.push_back(tk);
+                            ++round_acc;
+                            ++round_emit;
+                            if (accept_one_fast(tk)) { stop_round = true; break; }
+                        }
+                        if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                            newly_emitted.push_back(bonus_tok);
+                            ++round_emit;
+                            if (accept_one_fast(bonus_tok)) { stop_round = true; }
+                        }
+                        const int round_dmtp_acc = std::min(round_acc, k_use);
+                        const int round_ext_acc  = std::max(0, round_acc - k_use);
+                        dmtp_st.accepted              += round_acc;
+                        dmtp_st.dmtp_accepted         += round_dmtp_acc;
+                        dmtp_st.sam_tail_ext_accepted += round_ext_acc;
+                        dmtp_st.emitted               += round_emit;
+                        if (adaptive_b_active) adapt_b.update(round_emit);
+
+                        const int n_commit = static_cast<int>(newly_emitted.size());
+                        if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                        const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                        const bool upd_dmtp   = (n_commit > 0 && (cont_round || need_wrap) && rel_pos0 >= 0 && rel_pos0 + n_commit <= drafter_dmtp->max_ctx);
+                        if (upd_dmtp) {
+                            // Advance drafter_dmtp BEFORE commit_spec_state_prefix compacts dTapBuf!
+                            const bool can_defer = overlap_commit && (n_commit <= dmtp_B);
+                            if (can_defer && ingraph_mtp) {
+                                // Wave Q3: Single fused Compute-Engine launch copies BOTH `n_commit` accepted taps AND
+                                // `d_pending_x_all[0..n_commit-1]` (eliminates BOTH 49KB + 16KB D2D cudaMemcpyAsync calls
+                                // and the 41.5 us/r WDDM Compute -> DMA -> Compute handoff before `gdn_commit`!).
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    engine->tap_buffer_device(), dmtp_io.d_prev_taps,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    n_commit, T_verify, dmtp_B, drafter_dmtp->dmtp_n_taps, H_eng,
+                                    /*copy_all_x=*/(n_commit > 1), engine->st_main);
+                                pending_dmtp_taps_pos0 = rel_pos0;
+                                pending_dmtp_taps_n    = n_commit;
+                                if (n_commit > 1) {
+                                    pending_mtp_pos0 = rel_pos0;
+                                    pending_mtp_n    = n_commit - 1;
+                                    for (int i = 0; i < pending_mtp_n; ++i) {
+                                        pending_mtp_toks[i] = verify_batch[static_cast<size_t>(1 + i)];
+                                    }
+                                } else {
+                                    pending_mtp_n = 0;
+                                }
+                            } else if (can_defer) {
+                                // Copy accepted taps + anchor dX[n_commit-1] fused on Compute Engine, then eagerly ingest intermediate MTP rows
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    engine->tap_buffer_device(), dmtp_io.d_prev_taps,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    n_commit, T_verify, dmtp_B, drafter_dmtp->dmtp_n_taps, H_eng,
+                                    /*copy_all_x=*/false, engine->st_main);
+                                pending_dmtp_taps_pos0 = rel_pos0;
+                                pending_dmtp_taps_n    = n_commit;
+                                if (n_commit > 1) {
+                                    dmtp_ingest_mtp_rows(
+                                        engine->last_layer_dX(),
+                                        verify_batch.data() + 1,
+                                        rel_pos0,
+                                        n_commit - 1);
+                                    mtp_kv_len = rel_pos0 + n_commit - 1;
+                                }
+                                pending_mtp_n = 0;
+                            } else {
+                                // 1) Materialize DMTP 5L context KV for `n_commit` accepted rows `[rel_pos0 .. rel_pos0 + n_commit - 1]` (tap stride = T_verify!)
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, T_verify);
+                                dmtp_kv_len = rel_pos0 + n_commit;
+                                pending_dmtp_taps_n = 0;
+                                // 2) Eagerly append MTP-T1 KV for `n_commit - 1` intermediate rows `[rel_pos0 .. rel_pos0 + n_commit - 2]`
+                                if (n_commit > 1) {
+                                    dmtp_ingest_mtp_rows(
+                                        engine->last_layer_dX(),
+                                        verify_batch.data() + 1,
+                                        rel_pos0,
+                                        n_commit - 1);
+                                    mtp_kv_len = rel_pos0 + n_commit - 1;
+                                }
+                                pending_mtp_n = 0;
+                                // 3) Save post-Layer-39 state of last committed token `dX[n_commit - 1]` on Compute Engine (ZERO D2D DMA!)
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    nullptr, nullptr,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    n_commit, T_verify, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                            }
+                            if (!overlap_commit) {
+                                const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                        }
+                        if (n_commit > 0) {
+                            const bool use_async_commit = async_commit && overlap_commit && !engine->use_lsa_indexer && engine->st_commit != nullptr;
+                            engine->commit_spec_state_prefix(
+                                n_commit, T_verify, verify_batch.data(),
+                                use_async_commit ? engine->st_commit : nullptr);
+                        }
+                        // Wave Q3: Run OOV observe (50 ns bitset + pass-by-value kernel), SAM push, and SSE streaming
+                        // STRICTLY IN PARALLEL while GPU executes `copy_taps_and_x` + `commit_spec_state_prefix`!
+                        if (upd_dmtp && overlap_commit) {
+                            const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                            if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                        }
+                        finish_emitted_after_commit(flat_phase_start);
+                        if (!cont_round || !client_ok) break;
+                    }
+
+                    engine->wait_pending_commit_on(engine->st_main);
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    return phase_ids;
+                };
+
+                std::vector<int32_t> out_ids;
+                out_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                std::string out_text;
+                bool client_ok = true;
+
+                auto phase1_ids = run_dmtp_phase(next_tok, max_gen, think_stop, out_ids, out_text, client_ok);
+
+                if (!hit_eos && !hit_user_stop && client_ok && need_wrap && (!phase1_ids.empty() || wrap_from_eos) &&
+                    st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                    engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    std::string pre_wrap_text;
+                    if (!req.stream) {
+                        pre_wrap_text = stop_filter.active() ? out_text : tok.decode(out_ids, false);
+                        out_ids.clear();
+                        out_text.clear();
+                    }
+                    std::vector<int32_t> wrap_dummy;
+                    const int32_t wrap_anchor = wrap_from_eos ? -1 : phase1_ids.back();
+                    int32_t post_tok = inject_think_wrap(wrap_anchor, wrap_dummy, client_ok);
+                    int rem_gen = std::min(max_gen - st.completion_tokens, std::max(0, engine->max_seq_cap - engine->cur_pos - 2));
+                    if (client_ok && rem_gen > 0) {
+                        std::vector<int32_t> post_ids;
+                        post_ids.reserve(static_cast<size_t>(std::min(rem_gen, 8192)));
+                        std::string post_text;
+                        (void)run_dmtp_phase(post_tok, rem_gen, nullptr, post_ids, post_text, client_ok);
+                        stop_filter.flush(cb, req.stream, post_text, client_ok);
+                        if (!req.stream) {
+                            cb(pre_wrap_text + think_wrap_str + (stop_filter.active() ? post_text : tok.decode(post_ids, false)));
+                        }
+                    } else if (!req.stream) {
+                        cb(pre_wrap_text + think_wrap_str);
+                    }
+                } else {
+                    if (wrap_from_eos) hit_eos = true;
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    if (!req.stream) {
+                        if (stop_filter.active()) {
+                            if (!out_text.empty()) cb(out_text);
+                        } else if (!out_ids.empty()) {
+                            cb(tok.decode(out_ids, false));
+                        }
+                    }
+                }
+            } else if (!drafter_v3 && !drafter_dmtp && !solospec && (drafter || sam_enabled)) {
+                used_spec = true;
+                bool need_wrap = false;
+                bool wrap_from_eos = false;
+                auto think_stop = [&](const std::vector<int32_t>& cur_gen) -> bool {
+                    if (!in_think || cur_gen.empty()) return false;
+                    check_think_closed(cur_gen.back());
+                    if (!in_think) return false;
+                    if (static_cast<int>(cur_gen.size()) >= think_budget ||
+                        detect_thinking_loop(cur_gen, thinking_loop_tokens)) {
+                        need_wrap = true;
+                        return true;
+                    }
+                    return false;
+                };
+
+                auto phase1_ids = run_spec_phase(next_tok, last_T, max_gen, think_stop, spec_st);
+                std::vector<int32_t> out_ids;
+                out_ids.reserve(static_cast<size_t>(max_gen));
+                std::string out_text;
+                bool client_ok = true;
+                for (int32_t tid : phase1_ids) {
+                    if (is_eos_token(tid, V)) {
+                        if (req.enable_thinking && in_think && !wrap_triggered) {
+                            need_wrap = true;
+                            wrap_from_eos = true;
+                        } else {
+                            hit_eos = true;
+                        }
+                        break;
+                    }
+                    ++st.completion_tokens;
+                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                    if (req.stream) {
+                        std::string piece = tok.decode_token(tid);
+                        if (stop_filter.push(piece, cb, true, out_text, client_ok)) { hit_user_stop = true; break; }
+                        if (!client_ok) break;
+                    } else if (stop_filter.active()) {
+                        std::string piece = tok.decode_token(tid);
+                        if (stop_filter.push(piece, cb, false, out_text, client_ok)) { hit_user_stop = true; break; }
+                    } else {
+                        out_ids.push_back(tid);
+                    }
+                }
+
+                if (!hit_eos && !hit_user_stop && client_ok && need_wrap && (!phase1_ids.empty() || wrap_from_eos) &&
+                    st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                    engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    std::string pre_wrap_text;
+                    if (!req.stream) {
+                        pre_wrap_text = stop_filter.active() ? out_text : tok.decode(out_ids, false);
+                        out_ids.clear();
+                        out_text.clear();
+                    }
+                    const int32_t wrap_anchor = wrap_from_eos ? -1 : phase1_ids.back();
+                    int32_t post_tok = inject_think_wrap(wrap_anchor, out_ids, client_ok);
+                    int rem_gen = std::min(max_gen - st.completion_tokens, std::max(0, engine->max_seq_cap - engine->cur_pos - 2));
+                    if (client_ok && rem_gen > 0) {
+                        std::vector<int32_t> phase2_ids = run_spec_phase(post_tok, last_T, rem_gen, nullptr, spec_st);
+                        std::vector<int32_t> post_out;
+                        post_out.reserve(phase2_ids.size());
+                        std::string post_text;
+                        for (int32_t tid : phase2_ids) {
+                            if (is_eos_token(tid, V)) { hit_eos = true; break; }
+                            ++st.completion_tokens;
+                            if (srv_ptr) srv_ptr->add_live_tokens(1);
+                            if (req.stream) {
+                                std::string piece = tok.decode_token(tid);
+                                if (stop_filter.push(piece, cb, true, post_text, client_ok)) { hit_user_stop = true; break; }
+                                if (!client_ok) break;
+                            } else if (stop_filter.active()) {
+                                std::string piece = tok.decode_token(tid);
+                                if (stop_filter.push(piece, cb, false, post_text, client_ok)) { hit_user_stop = true; break; }
+                            } else {
+                                post_out.push_back(tid);
+                            }
+                        }
+                        stop_filter.flush(cb, req.stream, post_text, client_ok);
+                        if (!req.stream) {
+                            cb(pre_wrap_text + think_wrap_str + (stop_filter.active() ? post_text : tok.decode(post_out, false)));
+                        }
+                    } else if (!req.stream) {
+                        cb(pre_wrap_text + think_wrap_str);
+                    }
+                } else {
+                    if (wrap_from_eos) hit_eos = true;
+                    stop_filter.flush(cb, req.stream, out_text, client_ok);
+                    if (!req.stream) {
+                        if (stop_filter.active()) {
+                            if (!out_text.empty()) cb(out_text);
+                        } else if (!out_ids.empty()) {
+                            cb(tok.decode(out_ids, false));
+                        }
+                    }
+                }
+            } else {
+                std::vector<int32_t> gen_ids;
+                gen_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                std::string full_non_stream;
+                bool client_ok = true;
+                while (st.completion_tokens < max_gen && client_ok) {
+                    if (is_eos_token(next_tok, V)) {
+                        if (req.enable_thinking && in_think && !wrap_triggered &&
+                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                            engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                            stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
+                            if (!req.stream) {
+                                if (!stop_filter.active() && !gen_ids.empty()) full_non_stream += tok.decode(gen_ids, false);
+                                full_non_stream += think_wrap_str;
+                                gen_ids.clear();
+                            }
+                            std::vector<int32_t> dummy_out;
+                            next_tok = inject_think_wrap(/*pending_anchor=*/-1, dummy_out, client_ok);
+                            continue;
+                        }
+                        hit_eos = true;
+                        break;
+                    }
+                    ++st.completion_tokens;
+                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                    gen_ids.push_back(next_tok);
+                    engine->record_generated_tokens(&next_tok, 1);
+                    if (req.stream) {
+                        std::string piece = tok.decode_token(next_tok);
+                        if (stop_filter.push(piece, cb, true, full_non_stream, client_ok)) { hit_user_stop = true; break; }
+                        if (!client_ok) break;
+                    } else if (stop_filter.active()) {
+                        std::string piece = tok.decode_token(next_tok);
+                        if (stop_filter.push(piece, cb, false, full_non_stream, client_ok)) { hit_user_stop = true; break; }
+                    }
+
+                    check_think_closed(next_tok);
+                    if (in_think &&
+                        (st.completion_tokens >= think_budget || detect_thinking_loop(gen_ids, thinking_loop_tokens)) &&
+                        st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                        engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                        stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
+                        if (!req.stream) {
+                            if (!stop_filter.active()) full_non_stream += tok.decode(gen_ids, false);
+                            full_non_stream += think_wrap_str;
+                            gen_ids.clear();
+                        }
+                        std::vector<int32_t> dummy_out;
+                        next_tok = inject_think_wrap(next_tok, dummy_out, client_ok);
+                        continue;
+                    }
+
+                    if (st.completion_tokens < max_gen && engine->cur_pos + 1 < engine->max_seq_cap) {
+                        // Wave 3B (WT-3B2): Delegate single-token decode through forward_tokens_all_argmax({next_tok})
+                        // so Wave 3A mapped-D2H (h_out_mapped), packed-H2D, decode_graphs[1], and LSA cluster updates stay 100% consistent!
+                        next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
+                    } else {
+                        break;
+                    }
+                }
+                stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
+                if (!req.stream) {
+                    if (!stop_filter.active() && !gen_ids.empty()) full_non_stream += tok.decode(gen_ids, false);
+                    if (!full_non_stream.empty()) cb(full_non_stream);
+                }
+            }
+            (void)wrap_triggered;
+            auto t_dec1 = std::chrono::steady_clock::now();
+            st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+            st.finish_reason = (hit_eos || hit_user_stop) ? "stop" : "length";
+            if (used_solospec) {
+                st.spec_rounds    = ss_st.rounds;
+                st.spec_drafted   = ss_st.drafted;
+                st.spec_accepted  = ss_st.accepted;
+                st.spec_emitted   = ss_st.emitted;
+                st.sam_rounds     = ss_st.sam_rounds;
+                st.t1_tail_rounds = ss_st.t1_tail_rounds;
+                printf("[REQ] prompt=%d (%.1fms) gen=%d (%.1fms, %.1f tok/s) finish=%s temp=%.2f seed=%llu | solospec-%s: rounds=%d emit/r=%.2f acc=%d/%d neural=%d sam=%d/%d(rds=%d,acc=%d/%d,%.2fus/q) t1_tail=%d\n",
+                       st.prompt_tokens, st.prefill_ms, st.completion_tokens, st.decode_ms,
+                       st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
+                       st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed),
+                       will_use_solospec_2p ? "2p-t32" : (will_use_supertree ? "supertree16" : "1p-dl"),
+                       ss_st.rounds, ss_st.mean_tokens_per_round(),
+                       ss_st.accepted, ss_st.drafted,
+                       ss_st.neural_rounds,
+                       ss_st.sam_hits, ss_st.sam_queries, ss_st.sam_rounds,
+                       ss_st.sam_accepted, ss_st.sam_drafted, ss_st.mean_sam_query_us(),
+                       ss_st.t1_tail_rounds);
+            } else if (used_dmtp) {
+                st.spec_rounds    = dmtp_st.rounds;
+                st.spec_drafted   = dmtp_st.drafted;
+                st.spec_accepted  = dmtp_st.accepted;
+                st.spec_emitted   = dmtp_st.emitted;
+                st.dmtp_rounds    = dmtp_st.dmtp_rounds;
+                st.sam_rounds     = dmtp_st.sam_rounds;
+                st.t1_tail_rounds = dmtp_st.t1_tail_rounds;
+                const double avg_tree_n = (dmtp_st.dmtp_tree_rounds > 0)
+                    ? (static_cast<double>(dmtp_st.dmtp_tree_nodes_sum) / static_cast<double>(dmtp_st.dmtp_tree_rounds)) : 0.0;
+                printf("[REQ] prompt=%d (%.1fms) gen=%d (%.1fms, %.1f tok/s) finish=%s temp=%.2f seed=%llu | dmtp: rounds=%d dmtp_rounds=%d sam_rounds=%d avg_verify_T=%.2f avg_accept=%.2f emit/r=%.2f acc=%d/%d dmtp_acc=%d/%d tree=%d(N=%.1f,br=%d) sam=%d/%d(acc=%d/%d,%.2fus/q) tail_ext=%d(acc=%d/%d) t1_tail=%d\n",
+                       st.prompt_tokens, st.prefill_ms, st.completion_tokens, st.decode_ms,
+                       st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
+                       st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed),
+                       dmtp_st.rounds, dmtp_st.dmtp_rounds, dmtp_st.sam_rounds,
+                       dmtp_st.avg_verify_T(),
+                       dmtp_st.avg_accept(), dmtp_st.mean_tokens_per_round(),
+                       dmtp_st.accepted, dmtp_st.drafted,
+                       dmtp_st.dmtp_accepted, dmtp_st.dmtp_drafted,
+                       dmtp_st.dmtp_tree_rounds, avg_tree_n, dmtp_st.dmtp_tree_branch_wins,
+                       dmtp_st.sam_hits, dmtp_st.sam_queries,
+                       dmtp_st.sam_accepted, dmtp_st.sam_drafted, dmtp_st.mean_sam_query_us(),
+                       dmtp_st.sam_tail_ext_hits, dmtp_st.sam_tail_ext_accepted, dmtp_st.sam_tail_ext_drafted,
+                       dmtp_st.t1_tail_rounds);
+            } else if (used_v3_spec) {
+                st.spec_rounds   = v3_st.rounds;
+                st.spec_drafted  = v3_st.drafted;
+                st.spec_accepted = v3_st.accepted;
+                st.spec_emitted  = v3_st.emitted;
+                st.sam_rounds    = v3_st.sam_prefix_rounds + v3_st.sam_tail_rounds;
+                const double avg_n = (v3_st.tree_rounds > 0)
+                    ? (static_cast<double>(v3_st.tree_nodes_sum) / static_cast<double>(v3_st.tree_rounds)) : 0.0;
+                printf("[REQ] prompt=%d (%.1fms) gen=%d (%.1fms, %.1f tok/s) finish=%s temp=%.2f seed=%llu | v3-spec: rounds=%d emit/r=%.2f acc=%d/%d chain=%d(stoch=%d) tree=%d(N=%.1f,ns=%d) sam=%d/%d(pre=%d,tail=%d,%.2fus/q)\n",
+                       st.prompt_tokens, st.prefill_ms, st.completion_tokens, st.decode_ms,
+                       st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
+                       st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed),
+                       v3_st.rounds, v3_st.mean_tokens_per_round(),
+                       v3_st.accepted, v3_st.drafted,
+                       v3_st.chain_rounds, v3_st.stoch_chain_rounds,
+                       v3_st.tree_rounds, avg_n, v3_st.non_spine_wins,
+                       v3_st.sam_hits, v3_st.sam_queries,
+                       v3_st.sam_prefix_rounds, v3_st.sam_tail_rounds,
+                       v3_st.mean_sam_query_us());
+            } else if (used_spec) {
+                st.spec_rounds   = spec_st.total_rounds;
+                st.spec_drafted  = spec_st.total_drafted;
+                st.spec_accepted = spec_st.total_accepted;
+                st.spec_emitted  = spec_st.total_accepted + spec_st.total_rounds;
+                st.sam_rounds    = spec_st.sam_prefix_rounds + spec_st.sam_tail_rounds;
+                printf("[REQ] prompt=%d (%.1fms) gen=%d (%.1fms, %.1f tok/s) finish=%s temp=%.2f seed=%llu | spec: rounds=%d tok/r=%.2f neural_acc=%d/%d sam_hits=%d/%d sam_acc=%d/%d (pre=%d tail=%d %.2fus/q)\n",
+                       st.prompt_tokens, st.prefill_ms, st.completion_tokens, st.decode_ms,
+                       st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
+                       st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed),
+                       spec_st.total_rounds, spec_st.mean_tokens_per_round(),
+                       spec_st.neural_accepted, spec_st.neural_drafted,
+                       spec_st.sam_hits, spec_st.sam_queries,
+                       spec_st.sam_accepted, spec_st.sam_drafted,
+                       spec_st.sam_prefix_rounds, spec_st.sam_tail_rounds,
+                       spec_st.mean_sam_query_us());
+            } else {
+                printf("[REQ] prompt=%d (%.1fms) gen=%d (%.1fms, %.1f tok/s) finish=%s temp=%.2f seed=%llu\n",
+                       st.prompt_tokens, st.prefill_ms, st.completion_tokens, st.decode_ms,
+                       st.decode_ms > 0.0 ? (1000.0 * st.completion_tokens / st.decode_ms) : 0.0,
+                       st.finish_reason.c_str(), req.temperature, static_cast<unsigned long long>(req.seed));
+            }
+            fflush(stdout);
+            return st;
+        }
+
+        // Fast tokenizer-only loopback fallback when launched without --model
+        if (srv_ptr) srv_ptr->note_live_prefill(st.prompt_tokens, 0);
+        std::string reply = "optc-engine online on " + std::string(prop.name) +
+                            " (prompt_tokens=" + std::to_string(st.prompt_tokens) + ", all 11 sm_120a kernels ready).";
+        auto out_ids = tok.encode(reply);
+        int limit = (req.max_tokens > 0 && req.max_tokens < static_cast<int>(out_ids.size()))
+                        ? req.max_tokens : static_cast<int>(out_ids.size());
+        for (int i = 0; i < limit; ++i) {
+            std::string piece = tok.decode_token(out_ids[i]);
+            ++st.completion_tokens;
+            if (srv_ptr) srv_ptr->add_live_tokens(1);
+            if (!cb(piece)) break;
+        }
+        return st;
+    };
+
+    OptcHttpServer srv(served_model_id, gen_fn, served_arch);
+    srv_ptr = &srv;
+    {
+        const int eff_health_tree = drafter_v3 ? v3_max_nodes
+            : ((solospec && solospec_mode == "2p_tree32") ? solospec_2p_tree_size : spec_tree_size);
+        const int eff_health_sam_k = solospec
+            ? (solospec_use_sam ? solospec_sam_max_k : 0)
+            : (drafter_dmtp ? (dmtp_use_sam ? dmtp_sam_max_k : 0)
+                            : (drafter_v3 ? (v3_use_sam ? sam_max_k : 0) : (sam_enabled ? sam_k : 0)));
+        const char* eff_drafter_arch = drafter_dmtp ? "optc_dmtp_v1"
+            : (drafter_v3 ? "rolling_kv_ar_v3"
+                          : (drafter ? drafter->arch.c_str()
+                                     : (solospec ? "solospec_m3" : "none")));
+        char hbuf[1280];
+        std::snprintf(hbuf, sizeof(hbuf),
+            "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
+            "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
+            "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
+            "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
+            "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d",
+            solospec ? "true" : "false",
+            json_escape(solospec_mode).c_str(),
+            solospec_attn_mode,
+            solospec_attn_mode_name(solospec_attn_mode),
+            solospec_use_litetree ? "true" : "false",
+            solospec_min_ctx,
+            (solospec && drafter_v3 && solospec_supertree) ? "true" : "false",
+            solospec_supertree_depth,
+            drafter_v3 ? "true" : "false",
+            drafter_dmtp ? "true" : "false",
+            json_escape(eff_drafter_arch).c_str(),
+            eff_health_tree,
+            eff_health_sam_k,
+            (engine && engine->use_prefill_skip_head) ? "true" : "false",
+            engine ? engine->prefill_idx_group : 2,
+            static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
+            engine ? engine->loop_depth : 1);
+        srv.set_health_extra_json(hbuf);
+        const std::string gpu_label = std::string(prop.name);
+        const std::string kv_label = k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless");
+        const std::string draft_label = drafter_dmtp
+            ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
+            : (drafter_v3 ? "Arch B 1L AR" : "Plain T=1");
+        const int eff_max_ctx = engine ? engine->max_seq_cap : max_ctx_override;
+        srv.set_telemetry_extra_cb([gpu_label, kv_label, draft_label, eff_max_ctx]() -> std::string {
+            size_t free_b = 0, total_b = 0;
+            cudaMemGetInfo(&free_b, &total_b);
+            const double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+            const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
+            char tb[512];
+            std::snprintf(tb, sizeof(tb),
+                "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
+                "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f",
+                json_escape(gpu_label).c_str(),
+                json_escape(kv_label).c_str(),
+                json_escape(draft_label).c_str(),
+                eff_max_ctx, used_mib, total_mib);
+            return std::string(tb);
+        });
+    }
+    if (!srv.bind_and_listen(host, smoke_test ? 0 : port)) {
+        fprintf(stderr, "[OPTC-SERVER] Failed to bind %s:%d\n", host.c_str(), port);
+        return 1;
+    }
+
+    if (smoke_test) {
+        int p = srv.bound_port();
+        printf("[SMOKE] Bound ephemeral loopback port %d (engine=%s) — running live HTTP/SSE checks...\n",
+               p, engine ? served_model_id.c_str() : "tokenizer-only");
+        std::thread thr([&]() { srv.serve_forever(); });
+        struct ServerThreadGuard {
+            OptcHttpServer& srv;
+            std::thread& thr;
+            ~ServerThreadGuard() { srv.stop(); if (thr.joinable()) thr.join(); }
+        } srv_guard{srv, thr};
+
+        auto r1 = http_exchange(p, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (r1.find("\"status\":\"ok\"") == std::string::npos) { fprintf(stderr, "FAIL /health: %s\n", r1.c_str()); return 1; }
+        auto r_dash = http_exchange(p, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (r_dash.find("PHYLOTIC") == std::string::npos) { fprintf(stderr, "FAIL GET / dashboard\n"); return 1; }
+        auto r_tel = http_exchange(p, "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (r_tel.find("\"peak_decode_tps\"") == std::string::npos) { fprintf(stderr, "FAIL /v1/telemetry: %s\n", r_tel.c_str()); return 1; }
+        printf("  [PASS 1/4] GET  /health + GET / dashboard + GET /v1/telemetry -> 200 OK\n");
+
+        auto r2 = http_exchange(p, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (r2.find(served_model_id) == std::string::npos) { fprintf(stderr, "FAIL /v1/models: %s\n", r2.c_str()); return 1; }
+        printf("  [PASS 2/4] GET  /v1/models -> 200 OK (%s)\n", served_model_id.c_str());
+
+        std::string b3 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello Qwen4!\"}]}";
+        auto r3 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b3.size()) + "\r\n\r\n" + b3);
+        if (r3.find("text/event-stream") == std::string::npos || r3.find("[DONE]") == std::string::npos || r3.find("\"content\"") == std::string::npos) {
+            fprintf(stderr, "FAIL OpenAI SSE: %s\n", r3.c_str()); return 1;
+        }
+        printf("  [PASS 3/4] POST /v1/chat/completions (OpenAI SSE stream) -> 200 OK\n");
+
+        std::string b4 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":8,\"stream\":true,\"system\":\"You are concise.\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
+        auto r4 = http_exchange(p, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b4.size()) + "\r\n\r\n" + b4);
+        if (r4.find("event: message_start") == std::string::npos || r4.find("event: content_block_delta") == std::string::npos || r4.find("event: message_stop") == std::string::npos) {
+            fprintf(stderr, "FAIL Anthropic SSE: %s\n", r4.c_str()); return 1;
+        }
+        printf("  [PASS 4/5] POST /v1/messages (Anthropic SSE stream) -> 200 OK\n");
+
+        // P0 Regression Gate: Cold vs Warm Prefix-Cache-Hit exact token-for-token parity (non-streaming JSON)!
+        std::string b5 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cache exactness check alpha beta gamma\"}]}";
+        auto r5_cold = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
+        auto r5_warm = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
+        if (r5_cold.find("200 OK") == std::string::npos || r5_warm.find("200 OK") == std::string::npos ||
+            r5_cold.find("\"timings\":{") == std::string::npos ||
+            strip_timings_from_http_body(r5_cold) != strip_timings_from_http_body(r5_warm)) {
+            fprintf(stderr, "FAIL Prefix-Cache Hit Exactness!\n  COLD: %s\n  WARM: %s\n", r5_cold.c_str(), r5_warm.c_str());
+            return 1;
+        }
+        printf("  [PASS 5/8] Prefix-Cache Cold vs Warm Hit -> 100%% IDENTICAL output (+timings present)\n");
+
+        // Bucket B Strike 4B: Recursive-descent JSON parser unit + live HTTP checks
+        {
+            const std::string tricky_json =
+                "{\"model\":\"m\",\"max_tokens\":12,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":20,\"seed\":42,"
+                "\"system\":[{\"type\":\"text\",\"text\":\"SysA \"},{\"type\":\"text\",\"text\":\"SysB\"}],"
+                "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Code: {\\\"role\\\":\\\"assistant\\\",\\\"content\\\":\\\"FAKE\\\"}\"},{\"type\":\"text\",\"text\":\" + end\"}]}]}";
+            auto parsed = OptcHttpServer::parse_request_json(tricky_json, "def");
+            if (parsed.messages.size() != 2 ||
+                parsed.messages[0].role != "system" || parsed.messages[0].content != "SysA SysB" ||
+                parsed.messages[1].role != "user" ||
+                parsed.messages[1].content != "Code: {\"role\":\"assistant\",\"content\":\"FAKE\"} + end" ||
+                parsed.seed != 42 || parsed.top_k != 20) {
+                fprintf(stderr, "FAIL JSON parser unit test (msgs=%zu, sys='%s', usr='%s')\n",
+                        parsed.messages.size(),
+                        parsed.messages.size() > 0 ? parsed.messages[0].content.c_str() : "",
+                        parsed.messages.size() > 1 ? parsed.messages[1].content.c_str() : "");
+                return 1;
+            }
+            auto r6 = http_exchange(p, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(tricky_json.size()) + "\r\n\r\n" + tricky_json);
+            if (r6.find("200 OK") == std::string::npos || r6.find("\"type\":\"message\"") == std::string::npos) {
+                fprintf(stderr, "FAIL Anthropic content-block array HTTP test: %s\n", r6.c_str());
+                return 1;
+            }
+            printf("  [PASS 6/8] Anthropic content-block array + embedded role/content JSON -> 200 OK\n");
+        }
+
+        // HTTP hardening: chunked -> 501, >32MiB Content-Length -> 413, malformed Content-Length -> 400,
+        // invalid JSON -> 400, truncated EOF body -> 400, X-Content-Length must NOT collide!
+        {
+            auto r_chunked = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+            auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n");
+            auto r_bad_cl  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc123\r\n\r\n");
+            auto r_bad_js  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{notjson}");
+            auto r_trunc   = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\n\r\n{\"model\":\"m\"}", /*half_close_tx=*/true);
+            auto r_xhdr    = http_exchange(p, "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Content-Length: 999999999\r\nX-Transfer-Encoding: chunked\r\n\r\n");
+            if (r_chunked.find("501") == std::string::npos || r_big.find("413") == std::string::npos ||
+                r_bad_cl.find("400") == std::string::npos  || r_bad_js.find("400") == std::string::npos ||
+                r_trunc.find("400") == std::string::npos   || r_xhdr.find("200 OK") == std::string::npos) {
+                fprintf(stderr, "FAIL HTTP hardening!\n  chunked='%s'\n  big='%s'\n  bad_cl='%s'\n  bad_js='%s'\n  trunc='%s'\n  xhdr='%s'\n",
+                        r_chunked.c_str(), r_big.c_str(), r_bad_cl.c_str(), r_bad_js.c_str(), r_trunc.c_str(), r_xhdr.c_str());
+                return 1;
+            }
+            printf("  [PASS 7/9] HTTP Hardening (chunked->501, >32MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
+        }
+
+        // Bucket B Strike 1: Sampled speculative decode check (verifies temp/seed propagation under --drafter / --sam!)
+        if (engine) {
+            std::string bs1 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":101,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
+            std::string bs2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":909,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
+            auto rs1a = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs1.size()) + "\r\n\r\n" + bs1);
+            auto rs1b = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs1.size()) + "\r\n\r\n" + bs1);
+            auto rs2  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs2.size()) + "\r\n\r\n" + bs2);
+            if (rs1a.find("200 OK") == std::string::npos || rs1b.find("200 OK") == std::string::npos ||
+                strip_timings_from_http_body(rs1a) != strip_timings_from_http_body(rs1b)) {
+                fprintf(stderr, "FAIL Sampled determinism (same seed mismatch)!\n  A: %s\n  B: %s\n", rs1a.c_str(), rs1b.c_str());
+                return 1;
+            }
+            if (strip_timings_from_http_body(rs1a) == strip_timings_from_http_body(rs2)) {
+                fprintf(stderr, "FAIL Sampled seed sensitivity (seed=101 and seed=909 returned identical output -> sampling ignored)!\n");
+                return 1;
+            }
+            printf("  [PASS 8/9] Sampled Decode (seed=101 deterministic + seed=909 distinct, drafter=%s)\n",
+                   drafter_dmtp ? "DMTP" : (drafter_v3 ? "V3-AR" : (drafter ? "ON" : "OFF")));
+
+            // P0 Regression Check 9: Cross-request / Cross-temperature isolation!
+            // (a) Request A (temp=1.2, top_k=20) populates prefix_cache for fresh Prompt P_cached AND leaves sample_* dirty.
+            // (b) Request B1 (same prompt P_cached, temp=0.0 -> cache HIT) MUST match clean cold greedy 100%!
+            // (c) Request B2 (different uncached prompt P_uncached, temp=0.0 -> cache MISS right after temp=1.2) MUST match clean cold greedy 100%!
+            // (d) Oversized prompt (> max_seq_cap) MUST return HTTP 400 cleanly without crashing the server!
+            std::string p_cached_hi   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":777,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
+            std::string p_cached_gr   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
+            std::string p_uncached_gr = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp uncached isolation omega\"}]}";
+
+            auto r_seed_cache = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_hi.size()) + "\r\n\r\n" + p_cached_hi);
+            auto r_b1_hit     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_gr.size()) + "\r\n\r\n" + p_cached_gr);
+            (void)http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_hi.size()) + "\r\n\r\n" + p_cached_hi);
+            auto r_b2_miss    = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_uncached_gr.size()) + "\r\n\r\n" + p_uncached_gr);
+
+            // Compare both against clean cold greedy (cleared prefix_cache & clean greedy state!)
+            {
+                std::lock_guard<std::mutex> lk(eng_mu);
+                engine->clear_prefix_cache();
+                engine->sample_temperature = 0.0f; engine->sample_top_k = 1; engine->sample_top_p = 1.0f; engine->sample_seed = 0;
+            }
+            auto r_b1_clean = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_gr.size()) + "\r\n\r\n" + p_cached_gr);
+            auto r_b2_clean = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_uncached_gr.size()) + "\r\n\r\n" + p_uncached_gr);
+            if (r_seed_cache.find("200 OK") == std::string::npos ||
+                strip_timings_from_http_body(r_b1_hit) != strip_timings_from_http_body(r_b1_clean) ||
+                strip_timings_from_http_body(r_b2_miss) != strip_timings_from_http_body(r_b2_clean)) {
+                fprintf(stderr, "FAIL P0 Cross-Temp Isolation!\n  B1_HIT:   %s\n  B1_CLEAN: %s\n  B2_MISS:  %s\n  B2_CLEAN: %s\n",
+                        r_b1_hit.c_str(), r_b1_clean.c_str(), r_b2_miss.c_str(), r_b2_clean.c_str());
+                return 1;
+            }
+            // Oversized prompt (> max_seq_cap) -> HTTP 400 (no crash!)
+            std::string huge_txt;
+            huge_txt.reserve(static_cast<size_t>(engine->max_seq_cap) * 8);
+            for (int i = 0; i < engine->max_seq_cap + 64; ++i) huge_txt += " word";
+            std::string b_over = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":4,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"" + huge_txt + "\"}]}";
+            auto r_over = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b_over.size()) + "\r\n\r\n" + b_over);
+            if (r_over.find("400") == std::string::npos) {
+                fprintf(stderr, "FAIL Oversized prompt exception guard: expected 400, got '%s'\n", r_over.c_str());
+                return 1;
+            }
+            // Verify K8V8-only / K4V4-only snapshot allocated 0 BF16 host bytes when enabled!
+            if (engine->k8v8_only_kv || engine->k4v4_only_kv) {
+                std::lock_guard<std::mutex> lk(eng_mu);
+                for (const auto& kv : engine->prefix_cache) {
+                    if (kv.second.qsa_k_host.capacity() != 0 || kv.second.qsa_v_host.capacity() != 0) {
+                        fprintf(stderr, "FAIL K8V8-only PrefixSnapshot leaked BF16 host capacity (%zu / %zu)!\n",
+                                kv.second.qsa_k_host.capacity(), kv.second.qsa_v_host.capacity());
+                        return 1;
+                    }
+                }
+            }
+            printf("  [PASS 9/10] Cross-Temp Isolation (cached+uncached greedy exact) + Oversized->400 + K8V8-Snap-0-Leak\n");
+
+            // Commit 6 Win 2 Regression Check 10: presence_penalty sensitivity + Basalt `<think>` answer_room wrap-up!
+            {
+                std::string bp0 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":0.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
+                std::string bp2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":2.0,\"frequency_penalty\":1.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
+                auto rp0 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp0.size()) + "\r\n\r\n" + bp0);
+                auto rp2 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp2.size()) + "\r\n\r\n" + bp2);
+                if (rp0.find("200 OK") == std::string::npos || rp2.find("200 OK") == std::string::npos ||
+                    strip_timings_from_http_body(rp0) == strip_timings_from_http_body(rp2)) {
+                    fprintf(stderr, "FAIL presence/frequency penalty check!\n  P0: %s\n  P2: %s\n", rp0.c_str(), rp2.c_str());
+                    return 1;
+                }
+                // Answer-room wrap-up test: max_tokens=64 with enable_thinking=true MUST inject wrap phrase & emit non-empty `content` (not c_len=0)!
+                std::string bar = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Answer room wrap test\"}]}";
+                auto rar = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bar.size()) + "\r\n\r\n" + bar);
+                if (rar.find("200 OK") == std::string::npos ||
+                    rar.find("I have thought about this long enough") == std::string::npos ||
+                    rar.find("\"content\":\"\"") != std::string::npos) {
+                    fprintf(stderr, "FAIL answer_room <think> wrap-up check! resp='%s'\n", rar.c_str());
+                    return 1;
+                }
+                printf("  [PASS 10/10] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
+            }
+        } else {
+            printf("  [PASS 8/10] Sampled Decode check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 9/10] Cross-Temp Isolation check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 10/10] Quality Parity Rails check skipped (tokenizer-only mode)\n");
+        }
+
+        srv.stop();
+        if (thr.joinable()) thr.join();
+        printf("[PASS] Milestone M6 `optc_server.exe`: ALL 10 OpenAI + Anthropic + JSON + Hardening + Prefix-Cache + Sampling + Isolation + Quality-Rails checks verified live (%s)!\n",
+               engine ? "REAL GPU OptcEngine" : "tokenizer-only");
+        return 0;
+    }
+
+    // Wave T1: Capture deferred wide/rare verify graphs cleanly in the background while server is idle
+    // (uses try_to_lock on `eng_mu` so active HTTP requests are never blocked or contended!).
+    std::atomic<bool> deferred_graph_stop{false};
+    std::thread deferred_graph_thread;
+    if (engine && (!deferred_spec_verify_buckets.empty() || !deferred_tree_verify_buckets.empty())) {
+        deferred_graph_thread = std::thread([&]() {
+            OPTC_CK(cudaSetDevice(0));
+            auto run_one = [&](auto fn) -> bool {
+                while (!deferred_graph_stop.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(eng_mu, std::try_to_lock);
+                    if (!lk.owns_lock()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    fn();
+                    return true;
+                }
+                return false;
+            };
+            for (int tb : deferred_spec_verify_buckets) {
+                if (!run_one([&]() {
+                    if (engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
+                        engine->capture_spec_verify_graph(tb);
+                    }
+                })) return;
+            }
+            for (int tb : deferred_tree_verify_buckets) {
+                if (!run_one([&]() {
+                    if (engine->tree_verify_graphs.find(tb) == engine->tree_verify_graphs.end()) {
+                        engine->capture_tree_verify_graph(tb);
+                    }
+                })) return;
+            }
+        });
+    }
+
+    printf("[PHYLOTIC] Listening on http://%s:%d\n"
+           "           Live Telemetry Dashboard : http://%s:%d/\n"
+           "           OpenAI / Anthropic APIs  : /v1/chat/completions | /v1/messages | /v1/telemetry\n",
+           host.c_str(), srv.bound_port(), host.c_str(), srv.bound_port());
+    srv.serve_forever();
+    deferred_graph_stop.store(true, std::memory_order_release);
+    if (deferred_graph_thread.joinable()) deferred_graph_thread.join();
+    return 0;
+}

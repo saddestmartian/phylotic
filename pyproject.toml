@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phylotic"
+version = "0.1.0"
+description = "Simplified CLI launcher, Hugging Face .jane model puller, and converter for the Phylotic Blackwell CUDA inference engine."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+hf = ["huggingface_hub>=0.24"]
+convert = ["torch>=2.4", "safetensors>=0.4", "numpy>=1.26"]
+
+[project.scripts]
+phylotic = "phylotic_cli.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["phylotic_cli*"]
