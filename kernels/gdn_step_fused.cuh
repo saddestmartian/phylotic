@@ -6135,7 +6135,8 @@ inline bool optc_gdn_s1s2_overlap_y4() noexcept {
 inline bool optc_gdn_s1s2_carveout_y4() noexcept {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_GDN_S1S2_CARVEOUT_Y4");
-        if (!v || !*v) return true;
+        // Default OFF: carv=def (711.2 us) beats carv=100 (712.4 us) on sm_120a while preserving default L1/SMEM split.
+        if (!v || !*v) return false;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();
