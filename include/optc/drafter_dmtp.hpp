@@ -470,11 +470,13 @@ inline bool& dmtp_gemv_y2_state() noexcept {
 inline bool dmtp_gemv_y2_enabled() noexcept { return dmtp_gemv_y2_state(); }
 inline void set_dmtp_gemv_y2(bool en) noexcept { dmtp_gemv_y2_state() = en; }
 
-// Wave Y3 (Goal 1a) env switch: Target-Tail `aux_stream` Speculative Draft Overlap (`OPTC_TAIL_DRAFT_OVERLAP_Y2`, default ON = 1)
+// Wave Y3 (Goal 1a) env switch: Target-Tail `aux_stream` Speculative Draft Overlap (`OPTC_TAIL_DRAFT_OVERLAP_Y2`, default OFF = 0)
+// Opt-in `=1` overlaps read-only DMTP/MTP front-end precompute on target `st_aux` behind `LM_HEAD + SAMPLE`.
+// Default OFF because live RTX 5090 `nsys` verified HBM contention slows `lm_head_int6_g32_v3_tc_bk256` (+40.3 us) more than draft front-end savings (~29 us standalone / ~6 us in-graph).
 inline bool& tail_draft_overlap_y2_state() noexcept {
     static bool enabled = [] {
         const char* e = std::getenv("OPTC_TAIL_DRAFT_OVERLAP_Y2");
-        if (e == nullptr || e[0] == '\0') return true;
+        if (e == nullptr || e[0] == '\0') return false;
         if (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') return false;
         return true;
     }();
