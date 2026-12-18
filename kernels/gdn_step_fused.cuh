@@ -6108,13 +6108,39 @@ inline void launch_gdn_commit_state_all_layers(
 inline int optc_gdn_prefill_tsub() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_GDN_PREFILL_TSUB");
-        if (!v || !*v) return 4096;
+        // Wave Y4a: default 2048 (live 88.8K cold prefill A/B: -7.6 ms vs 4096, identical CTL medians).
+        if (!v || !*v) return 2048;
         int n = std::atoi(v);
         if (n <= 0) return 0; // 0 disables sub-chunking (full T)
         if (n < 128) n = 128;
         return (n + 63) & ~63;
     }();
     return val;
+}
+
+// Wave Y4a: Stage 1(s+1) || Stage 2(s) sub-chunk software pipeline (`OPTC_GDN_S1S2_OVERLAP_Y4`).
+//   1 = conv1d(s+1) + Stage 1(s+1) run on st_aux into a double-buffered Q/K/V sub-buffer + W/P/U/G workspace
+//       while Stage 2(s) + norm_gate(s) run on st_main (identical math -> bit-identical outputs).
+//   0 = exact serial baseline (single-buffered, everything on st_main).
+inline bool optc_gdn_s1s2_overlap_y4() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_GDN_S1S2_OVERLAP_Y4");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+inline bool optc_gdn_s1s2_carveout_y4() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_GDN_S1S2_CARVEOUT_Y4");
+        // Default OFF: carv=def (711.2 us) beats carv=100 (712.4 us) on sm_120a while preserving default L1/SMEM split.
+        if (!v || !*v) return false;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
 }
 
 inline bool optc_gdn_st2_dv16_2cta() noexcept {
@@ -9705,6 +9731,22 @@ void gdn_ck64_stage2_scan_y3_kernel(
     }
 }
 
+inline void init_gdn_r3_attrs_once() {
+    constexpr size_t kSt2R3Smem32 = gdn_ck64_stage2_r3_smem_bytes<32>();
+    constexpr size_t kSt2Y3Smem32 = gdn_ck64_stage2_y3_smem_bytes<32>();
+    static bool attr_init = false;
+    if (!attr_init) {
+        cudaFuncSetAttribute(gdn_ck64_stage2_scan_r3_kernel<32, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSt2R3Smem32));
+        cudaFuncSetAttribute(gdn_ck64_stage2_scan_y3_kernel<false, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSt2Y3Smem32));
+        if (optc_gdn_s1s2_overlap_y4() && optc_gdn_s1s2_carveout_y4()) {
+            // sm_120 100 KB SMEM carveout enables 1 CTA of Stage 1 (44.8 KB) to co-reside with 1 CTA of Stage 2 (54.0 KB)!
+            cudaFuncSetAttribute(gdn_ck64_stage2_scan_r3_kernel<32, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(gdn_ck64_stage1_wy_r3_kernel<true, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        }
+        attr_init = true;
+    }
+}
+
 inline void launch_gdn_ck64_stage2_r3_or_y3(
     float* S, const __nv_bfloat16* Q, const __nv_bfloat16* K,
     const GdnCk64V2Workspace& ws, __nv_bfloat16* Y_raw_bf16,
@@ -9712,12 +9754,7 @@ inline void launch_gdn_ck64_stage2_r3_or_y3(
 ) {
     constexpr size_t kSt2R3Smem32 = gdn_ck64_stage2_r3_smem_bytes<32>();
     constexpr size_t kSt2Y3Smem32 = gdn_ck64_stage2_y3_smem_bytes<32>();
-    static bool attr_init = false;
-    if (!attr_init) {
-        cudaFuncSetAttribute(gdn_ck64_stage2_scan_r3_kernel<32, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSt2R3Smem32));
-        cudaFuncSetAttribute(gdn_ck64_stage2_scan_y3_kernel<false, false>,    cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(kSt2Y3Smem32));
-        attr_init = true;
-    }
+    init_gdn_r3_attrs_once();
     if (y3_mode != 0) {
         gdn_ck64_stage2_scan_y3_kernel<false, false><<<dim3(Hv, 4), 256, kSt2Y3Smem32, stream>>>(
             S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
@@ -10557,7 +10594,8 @@ inline void launch_gdn_wy_ck64_v2_norm_gate_h64(
     uint32_t* Y_mxf4_q4 = nullptr, uint8_t* Y_mxf4_s1 = nullptr,
     uint8_t* Y_fp8 = nullptr, float* Y_fp8_sc = nullptr, float fp8_inv_max_val = (1.0f / 448.0f),
     int t_global_off = 0, int T_total = 0, int st1_fp16_override = -1, int h2_opt_override = -1,
-    int conv_h3_override = -1, int r3_opt_override = -1, int s2_y3_override = -1
+    int conv_h3_override = -1, int r3_opt_override = -1, int s2_y3_override = -1,
+    int phase = 0 // Wave Y4a: 0 = S1+S2+NG, 1 = S1 ONLY, 2 = S2 ONLY, 3 = NG ONLY
 ) {
     constexpr size_t kSt2Smem     = gdn_ck64_stage2_v2_smem_bytes<DV>();
     constexpr size_t kSt2H2Smem   = gdn_ck64_stage2_h2_smem_bytes<DV>();
@@ -10582,22 +10620,30 @@ inline void launch_gdn_wy_ck64_v2_norm_gate_h64(
     const bool use_h2       = (h2_opt_override >= 0)   ? (h2_opt_override != 0)   : optc_gdn_h2_opt();
     const bool use_r3       = !use_st1_fp16 && !use_h2 && ((r3_opt_override >= 0) ? (r3_opt_override != 0) : optc_gdn_prefill_r3());
     const int  s2_y3_mode   = (s2_y3_override >= 0) ? s2_y3_override : optc_gdn_s2_prefill_y3_mode();
-    if (use_r3) {
-        gdn_ck64_stage1_wy_r3_kernel<true, false><<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
-        launch_gdn_ck64_stage2_r3_or_y3(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc, stream, s2_y3_mode);
-    } else {
-        if (use_st1_fp16) {
-            gdn_ck64_stage1_wy_v2_fp16_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
-        } else if (use_h2) {
-            gdn_ck64_stage1_wy_h2_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+    if (phase != 3) {
+        if (use_r3) {
+            init_gdn_r3_attrs_once();
+            if (phase != 2) gdn_ck64_stage1_wy_r3_kernel<true, false><<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+            if (phase == 1) return;
+            launch_gdn_ck64_stage2_r3_or_y3(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc, stream, s2_y3_mode);
         } else {
-            gdn_ck64_stage1_wy_v2_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+            if (phase == 2) {
+                // Stage 1 already issued by a prior phase-1 call on the same workspace.
+            } else if (use_st1_fp16) {
+                gdn_ck64_stage1_wy_v2_fp16_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+            } else if (use_h2) {
+                gdn_ck64_stage1_wy_h2_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+            } else {
+                gdn_ck64_stage1_wy_v2_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);
+            }
+            if (phase == 1) return;
+            if (use_h2) {
+                gdn_ck64_stage2_scan_h2_kernel<DV><<<dim3(Hv, 128 / DV), 256, kSt2H2Smem, stream>>>(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc);
+            } else {
+                gdn_ck64_stage2_scan_v2_kernel<DV><<<dim3(Hv, 128 / DV), 256, kSt2Smem, stream>>>(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc);
+            }
         }
-        if (use_h2) {
-            gdn_ck64_stage2_scan_h2_kernel<DV><<<dim3(Hv, 128 / DV), 256, kSt2H2Smem, stream>>>(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc);
-        } else {
-            gdn_ck64_stage2_scan_v2_kernel<DV><<<dim3(Hv, 128 / DV), 256, kSt2Smem, stream>>>(S, Q, K, ws, Y_raw_bf16_tmp, T, Hk, Hv, nc);
-        }
+        if (phase == 2) return;
     }
     if (Y_fp8 != nullptr && Y_fp8_sc != nullptr) {
         const bool use_conv_h3 = (conv_h3_override >= 0) ? (conv_h3_override != 0) : optc_gdn_conv_h3();

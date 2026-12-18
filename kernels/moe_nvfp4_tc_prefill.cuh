@@ -1785,6 +1785,163 @@ __global__ void build_moe_tc_tiles_bm128_kernel(
 }
 
 // ----------------------------------------------------------------------------
+// Wave Y4c: First-Touch-Leveled BM=128 Tile Builder (`OPTC_MOE_TILE_LEVEL_Y4`)
+//   The baseline builder emits tiles in ascending compacted-expert order (== ascending expert ID),
+//   and the GU/down grids dispatch tiles in that order. Only the FIRST tile of each expert pulls its
+//   weight slab from DRAM (siblings hit L2), so any correlation between expert ID and hit count
+//   (e.g. a hot-first expert permutation) segregates all single-tile, DRAM-heavy CTAs into the
+//   last waves of the 1-CTA/SM GU kernel. Same tile SET as the baseline, different ORDER:
+//     mode 1: monotonic-ascending Bresenham merge of single-tile experts (blk=1, preserves ascending
+//             DRAM/TLB streams for both multi-tile and single-tile experts).
+//     mode 2: monotonic-ascending 4-tile-aligned Bresenham merge (blk=4, also preserves
+//             `moe_l2_swizzle` kGroupT=4 sibling contiguity).
+//     mode 3: monotonic-ascending 8-tile-aligned Bresenham merge (blk=8).
+//     mode 4: bit-reversed expert order + 4-tile-aligned Bresenham merge (maximum hot-first leveling).
+//   O(1) per tile (closed-form merge rank, no sort), 1 CTA x 256 threads, U <= 256 single pass
+//   (falls back to baseline ascending order when U > 256). Output rows of every tile are disjoint,
+//   so GU results are bit-identical for any tile order.
+// ----------------------------------------------------------------------------
+__device__ __forceinline__ void moe_y4_block_excl_scan2(
+    int va, int vb, int* sh_a, int* sh_b, int& ex_a, int& ex_b, int& tot_a, int& tot_b
+) {
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    int sa = va, sb = vb;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int ua = __shfl_up_sync(0xffffffffu, sa, o);
+        const int ub = __shfl_up_sync(0xffffffffu, sb, o);
+        if (lane >= o) { sa += ua; sb += ub; }
+    }
+    if (lane == 31) { sh_a[warp] = sa; sh_b[warp] = sb; }
+    __syncthreads();
+    if (warp == 0) {
+        const int wa = (lane < 8) ? sh_a[lane] : 0;
+        const int wb = (lane < 8) ? sh_b[lane] : 0;
+        int pa = wa, pb = wb;
+        #pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int ua = __shfl_up_sync(0xffffffffu, pa, o);
+            const int ub = __shfl_up_sync(0xffffffffu, pb, o);
+            if (lane >= o) { pa += ua; pb += ub; }
+        }
+        if (lane < 8) { sh_a[lane] = pa - wa; sh_b[lane] = pb - wb; }
+        if (lane == 7) { sh_a[8] = pa; sh_b[8] = pb; }
+    }
+    __syncthreads();
+    ex_a  = sh_a[warp] + sa - va;
+    ex_b  = sh_b[warp] + sb - vb;
+    tot_a = sh_a[8];
+    tot_b = sh_b[8];
+}
+
+__global__ __launch_bounds__(256, 1)
+void build_moe_tc_tiles_bm128_level_y4_kernel(
+    const int32_t* __restrict__ d_U_active,
+    const int32_t* __restrict__ tok_offsets,
+    MoeTcTile*     __restrict__ tiles,
+    int32_t*       __restrict__ d_n_tiles,
+    int U_static,
+    int mode
+) {
+    const int tid = threadIdx.x; // 0..255
+    const int U = (d_U_active != nullptr) ? *d_U_active : U_static;
+    __shared__ int sh_a[9], sh_b[9];
+
+    if (U > 256 || mode <= 0) {
+        int tile_offset = 0;
+        for (int u_base = 0; u_base < U; u_base += 256) {
+            const int u   = u_base + tid;
+            const int cnt = (u < U) ? (tok_offsets[u + 1] - tok_offsets[u]) : 0;
+            const int nt  = (cnt > 0) ? ((cnt + 127) >> 7) : 0;
+            int ex, ex_b, tot, tot_b;
+            moe_y4_block_excl_scan2(nt, 0, sh_a, sh_b, ex, ex_b, tot, tot_b);
+            for (int k = 0; k < nt; ++k) {
+                const int ms = k * 128;
+                tiles[tile_offset + ex + k] = {u, ms, (cnt - ms < 128) ? (cnt - ms) : 128};
+            }
+            tile_offset += tot;
+            __syncthreads();
+        }
+        if (tid == 0) *d_n_tiles = tile_offset;
+        return;
+    }
+
+    const int u   = (mode == 4) ? static_cast<int>(__brev(static_cast<unsigned>(tid)) >> 24) : tid;
+    const int cnt = (u < U) ? (tok_offsets[u + 1] - tok_offsets[u]) : 0;
+    const int nt  = (cnt > 0) ? ((cnt + 127) >> 7) : 0;
+    const int va  = (nt >= 2) ? nt : 0;   // multi-tile stream A (ascending u for modes 1..3)
+    const int vb  = (nt == 1) ? 1  : 0;   // single-tile stream B (ascending u for modes 1..3)
+
+    int ex_a, ex_b, NA, NB;
+    moe_y4_block_excl_scan2(va, vb, sh_a, sh_b, ex_a, ex_b, NA, NB);
+
+    // Block granularity: mode 1 -> blk=1 (shift=0), mode 2/4 -> blk=4 (shift=2), mode 3 -> blk=8 (shift=3)
+    const int shift     = (mode == 1) ? 0 : ((mode == 3) ? 3 : 2);
+    const int mask      = (1 << shift) - 1;
+    const int GA        = NA >> shift;
+    const int GB        = NB >> shift;
+    const int tail_base = (GA + GB) << shift;
+    const int rem_a     = NA - (GA << shift);
+
+    // Exact merge of full blk-tile groups GA and GB by keys (2g+1)/(2GA) vs (2g+1)/(2GB), ties -> A first;
+    // any <blk remainder tiles of A then B append at tail_base.
+    if (va > 0) {
+        for (int k = 0; k < nt; ++k) {
+            const int i = ex_a + k;
+            const int g = i >> shift;
+            int pos;
+            if (g < GA) {
+                const int nb_g = (GB > 0) ? min(GB, ((((2 * g + 1) * GB) - 1) / GA + 1) >> 1) : 0;
+                pos = ((g + nb_g) << shift) + (i & mask);
+            } else {
+                pos = tail_base + (i - (GA << shift));
+            }
+            const int ms = k * 128;
+            tiles[pos] = {u, ms, (cnt - ms < 128) ? (cnt - ms) : 128};
+        }
+    }
+    if (vb > 0) {
+        const int j = ex_b;
+        const int g = j >> shift;
+        int pos;
+        if (g < GB) {
+            const int na_g = (GA > 0) ? min(GA, (((2 * g + 1) * GA) / GB + 1) >> 1) : 0;
+            pos = ((g + na_g) << shift) + (j & mask);
+        } else {
+            pos = tail_base + rem_a + (j - (GB << shift));
+        }
+        tiles[pos] = {u, 0, cnt};
+    }
+    if (tid == 0) *d_n_tiles = NA + NB;
+}
+
+// Wave Y4c: `OPTC_MOE_TILE_LEVEL_Y4` = 0 (baseline ascending), 1 (mono blk=1),
+//           2 (mono blk=4), 3 (mono blk=8), 4 (bit-reversed blk=4).
+inline int optc_moe_tile_level_y4() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_TILE_LEVEL_Y4");
+        if (!v || !*v) return 0; // default OFF until Cold-L2 verified
+        if (v[0] >= '0' && v[0] <= '4' && v[1] == '\0') return v[0] - '0';
+        return (v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') ? 0 : 2;
+    }();
+    return mode;
+}
+
+inline void launch_build_moe_tc_tiles_bm128(
+    const int32_t* d_U_active, const int32_t* tok_offsets, MoeTcTile* tiles, int32_t* d_n_tiles,
+    int U_static, cudaStream_t stream = nullptr, int level_override = -1
+) {
+    const int mode = (level_override >= 0) ? level_override : optc_moe_tile_level_y4();
+    if (mode <= 0) {
+        build_moe_tc_tiles_bm128_kernel<<<1, 256, 0, stream>>>(d_U_active, tok_offsets, tiles, d_n_tiles, U_static);
+    } else {
+        build_moe_tc_tiles_bm128_level_y4_kernel<<<1, 256, 0, stream>>>(d_U_active, tok_offsets, tiles, d_n_tiles, U_static, mode);
+    }
+}
+
+// ----------------------------------------------------------------------------
 // Kernel 1 (W3C1): BM=128, BN=64, BK=128 | 256 threads (4x2 warps) | 1-Term ONLY
 //   - Zero dead sh_a_lo/sh_sa_lo -> EXACTLY 36,864 B (36.0 KB) static SMEM -> 2 CTAs/SM!
 //   - 2x weight reuse (bg/bu feed mi=0,1), 4x activation reuse (a0/a1 feed 4 G + 4 U MMAs)
@@ -4552,7 +4709,8 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     int gu_l1_override = -1,
     int down_l1_override = -1,
     int down_m3_override = -1,
-    int gu_y2_override = -1
+    int gu_y2_override = -1,
+    int tile_level_override = -1
 ) {
     const bool use_h2 = ((h2_override >= 0) ? (h2_override != 0) : optc_moe_prefill_h2())
                      && ((H & 127) == 0) && ((I & 127) == 0);
@@ -4564,8 +4722,8 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
         quant_bf16_to_nvfp4_vec2_zero_kernel<<<(x_g16 + 31) / 32, 256, 0, stream>>>(
             X, ws.x_q4_hi, ws.x_s1_hi, fuse_zero ? Y_moe_bf16 : nullptr, T, H);
 
-        build_moe_tc_tiles_bm128_kernel<<<1, 256, 0, stream>>>(
-            d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid);
+        launch_build_moe_tc_tiles_bm128(
+            d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid, stream, tile_level_override);
 
         const bool use_gu_y2 = (gu_y2_override >= 0)
             ? (gu_y2_override != 0)
@@ -4634,8 +4792,8 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     quant_bf16_to_nvfp4_vec2_kernel<false><<<(x_g16 + 31) / 32, 256, 0, stream>>>(
         X, ws.x_q4_hi, ws.x_s1_hi, ws.x_q4_lo, ws.x_s1_lo, T, H);
 
-    build_moe_tc_tiles_bm128_kernel<<<1, 256, 0, stream>>>(
-        d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid);
+    launch_build_moe_tc_tiles_bm128(
+        d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid, stream, tile_level_override);
 
     launch_moe_nvfp4_tc_gu_swiglu_bm128_1t(
         ws.x_q4_hi, ws.x_s1_hi,
