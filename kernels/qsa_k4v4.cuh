@@ -295,16 +295,6 @@ __device__ __forceinline__ void u64_to_u32x2(uint64_t v, uint32_t& lo, uint32_t&
     asm("mov.b64 {%0, %1}, %2;\n" : "=r"(lo), "=r"(hi) : "l"(v));
 }
 
-__device__ __forceinline__ uint16_t f32x2_to_e4m3x2_u16(float x0, float x1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint16_t out;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(x0), "f"(x1));
-    return out;
-#else
-    return __nv_cvt_float2_to_fp8x2(make_float2(x0, x1), __NV_SATFINITE, __NV_E4M3);
-#endif
-}
-
 __device__ __forceinline__ uint32_t mxf4_quant_e2m1_nib_sw(float v) {
     const uint32_t sign = signbit(v) ? 8u : 0u;
     const float av = fabsf(v);
@@ -2348,12 +2338,13 @@ __global__ void __launch_bounds__(256, 2) qsa_flash_sparse_k4v4_g1_kernel(
 //     (`qsa_flash_sparse_k4v4_y3_g{1,2,4}_kernel`, controlled by `OPTC_QSA_K4V4_PREFILL_Z1`, default ON)
 //   - Eliminates `sh_K4` (8 KB) AND `sh_V4[2]` (16 KB) completely via direct-to-register 1x LDG.256
 //     (`ld.global.nc.L1::no_allocate.L2::256B.v4.b64`) for K_u4 and 1x LDG.256 for V_u4!
-//   - Double-buffered `k_reg[4]` (8 regs) + `v_reg[4]` (8 regs) = 16 regs total -> 100% overlap:
-//       * `V_u4[cur]` issued before Q@K^T -> hidden across Q@K^T + Barrier #1 + Softmax + Barrier #2
-//       * `K_u4[nxt]` issued before P@V   -> hidden across full P@V
+//   - Double-buffered `k_reg[4]` (8 regs) + `v_reg[4]` (8 regs) = 16 regs total + early P1 K-prefetch:
+//       * `V_u4[cur]` issued at top of tile -> hidden across Q@K^T + Barrier #1 + Softmax + Barrier #2
+//       * `K_u4[nxt]` issued right after Barrier #1 -> hidden across Softmax + Barrier #2 + full P@V!
 //   - Zero-SMEM 4-token x 4-byte in-warp butterfly transpose (6 shfl + 4 PRMT per 16-dim tile, amortized across G queries!)
-//   - Drops static SMEM from 32+ KB -> 8,320 B (G=2) -> 5-6 CTAs/SM (20-24 warps/SM) + 64 KB L1, 2 barriers/tile, 0B spills!
-//   - Preserves exact H256 rotation, exact `-8*sum(q)` & `-8*sum(pw)` offset-8 dequant, and all 4 epilogues!
+//   - Drops static SMEM from 31.8 KB -> 8,288 B (G=2) -> 5 CTAs/SM (20 warps/SM) + 64 KB L1, 2 barriers/tile, 0B spills!
+//   - Preserves exact H256 rotation, exact `-8*sum(q)` & `-8*sum(pw)` offset-8 dequant, hardened NaN-free masking,
+//     and BF16 / FUSE_H64_ROT / EMIT_MXF4_1T epilogues!
 // ============================================================================
 inline bool optc_qsa_k4v4_prefill_z1() noexcept {
     static const bool enabled = []() -> bool {
@@ -2370,8 +2361,7 @@ template <
     int D = 256,
     bool FUSE_H64_ROT = true,
     bool EMIT_MXF4_1T = false,
-    bool ROUND_BF16 = true,
-    bool EMIT_FP8 = false
+    bool ROUND_BF16 = true
 >
 __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
     const __nv_bfloat16* __restrict__ Q,
@@ -2387,10 +2377,7 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
     int T, int Hq, int Hkv, float scale,
     const int32_t* __restrict__ blk_phys_slots,
     uint32_t* __restrict__ X_mxf4_q4,
-    uint8_t*  __restrict__ X_mxf4_s1,
-    uint8_t*  __restrict__ fp8_out,
-    float*    __restrict__ fp8_sc_out,
-    float act_max
+    uint8_t*  __restrict__ X_mxf4_s1
 ) {
     static_assert(G == 1 || G == 2 || G == 4, "qsa_flash_sparse_k4v4_y3_impl supports G in {1, 2, 4}");
     static_assert(D == 256, "qsa_flash_sparse_k4v4_y3_impl requires D == 256");
@@ -2402,7 +2389,7 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
     const int warp = tid >> 5;    // 0..3
     const int lane = tid & 31;    // 0..31
 
-    // Static SMEM: G=2 -> 8,320 B (8.125 KB -> 5-6 CTAs/SM + 64 KB L1!); G=1 -> 8,288 B; G=4 -> 15,104 B
+    // Static SMEM: G=2 -> 8,288 B (~8.09 KB -> 5 CTAs/SM + 64 KB L1!); G=1 -> 8,256 B; G=4 -> 15,088 B
     union alignas(16) Y3K4V4SmemUnion {
         struct {
             alignas(16) uint32_t sh_Q[Q_ROWS][64];      // K-permuted + XOR-swizzled s8 H256(Q) for ldmatrix.x4
@@ -2425,7 +2412,6 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
     __shared__ Y3K4V4SmemUnion sh;
     __shared__ alignas(8)  float   sh_l[G][8];          // persistent across loop -> epilogue
     __shared__ alignas(16) int32_t sh_cfg[12];          // [0]=t0 [1]=hkv [2]=hq_grp [3]=gqa [4]=n_hq_grp [5]=mcl [6]=total_blks [7]=use_sparse
-    __shared__ alignas(16) float   sh_amax_w[4];        // for EMIT_FP8 epilogue
 
     // 1) Load Q, apply in-warp H256, quantize to symmetric s8 in K-permuted nibble-split order -> sh.m.sh_Q!
     //    Matches direct 1x LDG.256 K_u4 lane layout (`w = tl*8 + ks`), preserving exact int32 dot + `-8*sum(q)`!
@@ -2610,11 +2596,8 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
         asm volatile("cp.async.commit_group;\n");
     };
 
-    // Double-buffered k_reg[4] + v_reg_buf[4] for !EMIT_FP8 (100% K & V overlap, 0B spills!);
-    // single-buffered for EMIT_FP8 so extra fp8 pointer/scale args fit <=96 regs with 0B spills!
-    constexpr bool DBUF_KV = !EMIT_FP8;
-    uint64_t k_reg[4];
-    uint64_t v_reg_buf[DBUF_KV ? 4 : 1];
+    // Double-buffered k_reg[4] + v_reg[4] (16 regs total, 100% compute-overlapped K & V, 0B spills!)
+    uint64_t k_reg[4], v_reg[4];
     auto load_k_regs = [&](int slot) {
         const int g_k  = lane >> 2; // 0..7 (8 K-tokens per warp = 2 blocks)
         const int tl_k = lane & 3;  // 0..3 (4 x 32B = 128B per K-token)
@@ -2631,22 +2614,12 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
         const int g_v  = lane >> 2; // 0..7 ((g_v&4) -> bf0/bf1, (g_v&3) -> tok 0..3)
         const int tl_v = lane & 3;  // 0..3 (block index within half)
         const uint32_t bf = sh.m.sh_blk_flat[slot][(g_v & 4) + tl_v];
-        if constexpr (DBUF_KV) {
-            if (bf != 0xFFFFFFFFu) {
-                const uint32_t* p = KV_pages_k4v4 + static_cast<size_t>(bf) * 256 + 128 + (g_v & 3) * 32 + warp * 8;
-                qsa_k4v4_detail::ldg256_u64x4(p, v_reg_buf);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) v_reg_buf[i] = 0ULL;
-            }
+        if (bf != 0xFFFFFFFFu) {
+            const uint32_t* p = KV_pages_k4v4 + static_cast<size_t>(bf) * 256 + 128 + (g_v & 3) * 32 + warp * 8;
+            qsa_k4v4_detail::ldg256_u64x4(p, v_reg);
         } else {
-            if (bf != 0xFFFFFFFFu) {
-                const uint32_t* p = KV_pages_k4v4 + static_cast<size_t>(bf) * 256 + 128 + (g_v & 3) * 32 + warp * 8;
-                qsa_k4v4_detail::ldg256_u64x4(p, k_reg);
-            } else {
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) k_reg[i] = 0ULL;
-            }
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v_reg[i] = 0ULL;
         }
     };
 
@@ -2660,8 +2633,15 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
         const int cur = ti & 1;
         const int nxt = cur ^ 1;
 
-        // Pre-issue 1x LDG.256 V_u4[cur] BEFORE Q@K^T when DBUF_KV -> overlapped across Q@K^T + Softmax!
-        if constexpr (DBUF_KV) load_v_regs(cur);
+        // Pre-issue 1x LDG.256 V_u4[cur] BEFORE Q@K^T -> overlapped across Q@K^T + Barrier #1 + Softmax + Barrier #2!
+        load_v_regs(cur);
+        // Early K-prefetch (P1): prepare slot nxt at top of tile (dead since B2(ti-1)); commit empty group on last tile
+        // so wait_group 1 at B1 always completes cur's scales and lets load_k_regs(nxt) start right after B1!
+        if (ti + 1 < n_tiles) {
+            prepare_meta(nxt, ti + 1);
+        } else {
+            asm volatile("cp.async.commit_group;\n");
+        }
 
         // 2) Full-D INT8 Q @ K^T: ldmatrix.x4(sh_Q) x direct-register k_reg (ZERO sh_K4!)
         {
@@ -2726,12 +2706,12 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
             }
         }
 
-        // If !DBUF_KV (G==4), reuse k_reg for V_u4[cur] right after Q@K^T -> overlapped across Barrier #1 + Softmax!
-        if constexpr (!DBUF_KV) load_v_regs(cur);
-
-        // Barrier #1 of 2: sh_S + async sh_ksc[cur]/sh_vsc[cur] ready
-        asm volatile("cp.async.wait_group 0;\n");
+        // Barrier #1 of 2: sh_S + async sh_ksc[cur]/sh_vsc[cur] + sh_blk_flat[nxt] ready!
+        asm volatile("cp.async.wait_group 1;\n");
         __syncthreads();
+
+        // Early K-prefetch (P1): k_reg is dead after Q@K^T -> hide K[nxt] across Softmax + B2 + full P@V!
+        if (ti + 1 < n_tiles) load_k_regs(nxt);
 
         // 3) Online Softmax + 2-shfl u8 P*V_sc quant + exact `-8*sum(q)` & `-8*sum(pw)` offset-8 biases!
         {
@@ -2800,16 +2780,8 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
             }
         }
 
-        // Prefetch tile (ti+1) metadata + async scales BEFORE Barrier #2!
-        if (ti + 1 < n_tiles) prepare_meta(nxt, ti + 1);
-
-        // Barrier #2 of 2: sh_PW2, sh_alpha, sh_pwsc, sh_pwbias, sh_blk_flat[nxt], sh_kpos[nxt] ready!
+        // Barrier #2 of 2: sh_PW2, sh_alpha, sh_pwsc, sh_pwbias ready!
         __syncthreads();
-
-        // Pre-issue 1x LDG.256 K_u4[nxt] BEFORE P@V when DBUF_KV -> 100% overlapped with P@V compute!
-        if constexpr (DBUF_KV) {
-            if (ti + 1 < n_tiles) load_k_regs(nxt);
-        }
 
         // 4) INT8 P @ V: Zero-SMEM 4-tok x 4-byte butterfly transpose + m16n8k32.s8.u8 (amortized across G!)
         {
@@ -2822,11 +2794,7 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
             #pragma unroll
             for (int dt = 0; dt < 4; ++dt) {
                 uint32_t wa, wb;
-                if constexpr (DBUF_KV) {
-                    qsa_k4v4_detail::u64_to_u32x2(v_reg_buf[dt], wa, wb);
-                } else {
-                    qsa_k4v4_detail::u64_to_u32x2(k_reg[dt], wa, wb);
-                }
+                qsa_k4v4_detail::u64_to_u32x2(v_reg[dt], wa, wb);
                 uint32_t va0, va1, va2, va3;
                 {
                     const uint32_t wa1 = __byte_perm(wa, __shfl_xor_sync(0xffffffffu, wa, 4), sel1);
@@ -2866,26 +2834,23 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
                 }
                 if constexpr (G <= 2) __syncwarp();
             }
-            if constexpr (!DBUF_KV) {
-                if (ti + 1 < n_tiles) load_k_regs(nxt);
-            }
         }
     }
+    if (n_tiles > 0) asm volatile("cp.async.wait_group 0;\n");
 
     // 5) Epilogue: reuse sh.sh_out[8][256] (8 KB), un-permute D (`d_in_w`), apply inverse H256 + epilogue!
     __syncthreads();
-    const int t0       = sh_cfg[0];
-    const int hkv      = sh_cfg[1];
-    const int hq_grp   = sh_cfg[2];
-    const int gqa      = sh_cfg[3];
-    const int n_hq_grp = sh_cfg[4];
-    const int hq_sub0  = hq_grp * 8;
-    const int hq_cnt   = min(8, gqa - hq_sub0);
-    const int hq_base  = hkv * gqa + hq_sub0;
-    const int d_warp   = warp * 64;
-    const int g_e      = lane >> 2;
-    const int tl_e     = lane & 3;
-    const int d_in_w   = (g_e & 1) | ((g_e & 2) << 1) | ((g_e & 4) >> 1);
+    const int t0      = sh_cfg[0];
+    const int hkv     = sh_cfg[1];
+    const int hq_grp  = sh_cfg[2];
+    const int gqa     = sh_cfg[3];
+    const int hq_sub0 = hq_grp * 8;
+    const int hq_cnt  = min(8, gqa - hq_sub0);
+    const int hq_base = hkv * gqa + hq_sub0;
+    const int d_warp  = warp * 64;
+    const int g_e     = lane >> 2;
+    const int tl_e    = lane & 3;
+    const int d_in_w  = (g_e & 1) | ((g_e & 2) << 1) | ((g_e & 4) >> 1);
 
     #pragma unroll
     for (int q = 0; q < G; ++q) {
@@ -2904,19 +2869,18 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
         }
         __syncthreads();
 
-        if constexpr (EMIT_FP8) {
-            float amax = 0.0f;
-            #pragma unroll 1
-            for (int hp = 0; hp < 2; ++hp) {
-                const int h = warp + hp * 4;
-                if (h < hq_cnt) {
-                    const int hq = hq_base + h;
-                    float o8[8];
-                    const float* rp = &sh.sh_out[h][lane * 8];
-                    const float4 f0 = *reinterpret_cast<const float4*>(rp);
-                    const float4 f1 = *reinterpret_cast<const float4*>(rp + 4);
-                    o8[0] = f0.x; o8[1] = f0.y; o8[2] = f0.z; o8[3] = f0.w;
-                    o8[4] = f1.x; o8[5] = f1.y; o8[6] = f1.z; o8[7] = f1.w;
+        #pragma unroll 1
+        for (int hp = 0; hp < 2; ++hp) {
+            const int h = warp + hp * 4;
+            if (h < hq_cnt) {
+                const int hq = hq_base + h;
+                float o8[8];
+                const float* rp = &sh.sh_out[h][lane * 8];
+                const float4 f0 = *reinterpret_cast<const float4*>(rp);
+                const float4 f1 = *reinterpret_cast<const float4*>(rp + 4);
+                o8[0] = f0.x; o8[1] = f0.y; o8[2] = f0.z; o8[3] = f0.w;
+                o8[4] = f1.x; o8[5] = f1.y; o8[6] = f1.z; o8[7] = f1.w;
+                if constexpr (EMIT_MXF4_1T) {
                     qsa_k4v4_detail::wht256_warp_8(o8, lane, 1.0f);
                     const size_t y_off = (static_cast<size_t>(t_idx) * Hq + hq) * D + lane * 8;
                     if (gate != nullptr) {
@@ -2952,95 +2916,11 @@ __device__ __forceinline__ void qsa_flash_sparse_k4v4_y3_impl(
                         }
                         *reinterpret_cast<uint4*>(Y + y_off) = out_u4;
                     }
-                    float* wp = &sh.sh_out[h][lane * 8];
-                    *reinterpret_cast<float4*>(wp)     = make_float4(o8[0], o8[1], o8[2], o8[3]);
-                    *reinterpret_cast<float4*>(wp + 4) = make_float4(o8[4], o8[5], o8[6], o8[7]);
-                    #pragma unroll
-                    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(o8[i]));
-                }
-            }
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-            if (lane == 0) sh_amax_w[warp] = amax;
-            __syncthreads();
-            const float block_amax = fmaxf(fmaxf(sh_amax_w[0], sh_amax_w[1]), fmaxf(sh_amax_w[2], sh_amax_w[3]));
-            const float sc     = fmaxf(block_amax / act_max, 1e-12f);
-            const float inv_sc = 1.0f / sc;
-            if (tid == 0 && fp8_sc_out != nullptr) {
-                fp8_sc_out[(static_cast<size_t>(t_idx) * Hkv + hkv) * n_hq_grp + hq_grp] = sc;
-            }
-            if (fp8_out != nullptr) {
-                #pragma unroll 1
-                for (int hp = 0; hp < 2; ++hp) {
-                    const int h = warp + hp * 4;
-                    if (h < hq_cnt) {
-                        const int hq = hq_base + h;
-                        const float* rp = &sh.sh_out[h][lane * 8];
-                        const size_t y_off = (static_cast<size_t>(t_idx) * Hq + hq) * D + lane * 8;
-                        const uint16_t e0 = qsa_k4v4_detail::f32x2_to_e4m3x2_u16(rp[0] * inv_sc, rp[1] * inv_sc);
-                        const uint16_t e1 = qsa_k4v4_detail::f32x2_to_e4m3x2_u16(rp[2] * inv_sc, rp[3] * inv_sc);
-                        const uint16_t e2 = qsa_k4v4_detail::f32x2_to_e4m3x2_u16(rp[4] * inv_sc, rp[5] * inv_sc);
-                        const uint16_t e3 = qsa_k4v4_detail::f32x2_to_e4m3x2_u16(rp[6] * inv_sc, rp[7] * inv_sc);
-                        *reinterpret_cast<uint2*>(fp8_out + y_off) = make_uint2(
-                            static_cast<uint32_t>(e0) | (static_cast<uint32_t>(e1) << 16),
-                            static_cast<uint32_t>(e2) | (static_cast<uint32_t>(e3) << 16));
-                    }
-                }
-            }
-        } else {
-            #pragma unroll 1
-            for (int hp = 0; hp < 2; ++hp) {
-                const int h = warp + hp * 4;
-                if (h < hq_cnt) {
-                    const int hq = hq_base + h;
-                    float o8[8];
-                    const float* rp = &sh.sh_out[h][lane * 8];
-                    const float4 f0 = *reinterpret_cast<const float4*>(rp);
-                    const float4 f1 = *reinterpret_cast<const float4*>(rp + 4);
-                    o8[0] = f0.x; o8[1] = f0.y; o8[2] = f0.z; o8[3] = f0.w;
-                    o8[4] = f1.x; o8[5] = f1.y; o8[6] = f1.z; o8[7] = f1.w;
-                    if constexpr (EMIT_MXF4_1T) {
-                        qsa_k4v4_detail::wht256_warp_8(o8, lane, 1.0f);
-                        const size_t y_off = (static_cast<size_t>(t_idx) * Hq + hq) * D + lane * 8;
-                        if (gate != nullptr) {
-                            const size_t g_off = (gate_row_stride > 0)
-                                ? (static_cast<size_t>(t_idx) * gate_row_stride + static_cast<size_t>(hq) * D + lane * 8)
-                                : y_off;
-                            const uint4 graw = __ldg(reinterpret_cast<const uint4*>(gate + g_off));
-                            const auto* gv = reinterpret_cast<const __nv_bfloat162*>(&graw);
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                const float2 gf = __bfloat1622float2(gv[p]);
-                                o8[p * 2 + 0] *= (1.0f / (1.0f + __expf(-gf.x)));
-                                o8[p * 2 + 1] *= (1.0f / (1.0f + __expf(-gf.y)));
-                            }
-                        }
-                        if constexpr (ROUND_BF16) {
-                            uint4 out_u4;
-                            auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u4);
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                ob[p] = __floats2bfloat162_rn(o8[p * 2 + 0], o8[p * 2 + 1]);
-                                const float2 yf = __bfloat1622float2(ob[p]);
-                                o8[p * 2 + 0] = yf.x;
-                                o8[p * 2 + 1] = yf.y;
-                            }
-                            if (Y != nullptr) *reinterpret_cast<uint4*>(Y + y_off) = out_u4;
-                        } else if (Y != nullptr) {
-                            uint4 out_u4;
-                            auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u4);
-                            #pragma unroll
-                            for (int p = 0; p < 4; ++p) {
-                                ob[p] = __floats2bfloat162_rn(o8[p * 2 + 0], o8[p * 2 + 1]);
-                            }
-                            *reinterpret_cast<uint4*>(Y + y_off) = out_u4;
-                        }
-                        const size_t row_gid_base = (static_cast<size_t>(t_idx) * Hq + hq) * (D >> 4);
-                        qsa_k4v4_detail::emit_mxf4_g16_warp_8(o8, lane, row_gid_base, X_mxf4_q4, X_mxf4_s1);
-                    } else {
-                        qsa_k4v4_detail::k4v4_epilogue_warp_8<D, FUSE_H64_ROT>(
-                            o8, 1.0f, gate, gate_row_stride, Y, t_idx, hq, Hq, lane);
-                    }
+                    const size_t row_gid_base = (static_cast<size_t>(t_idx) * Hq + hq) * (D >> 4);
+                    qsa_k4v4_detail::emit_mxf4_g16_warp_8(o8, lane, row_gid_base, X_mxf4_q4, X_mxf4_s1);
+                } else {
+                    qsa_k4v4_detail::k4v4_epilogue_warp_8<D, FUSE_H64_ROT>(
+                        o8, 1.0f, gate, gate_row_stride, Y, t_idx, hq, Hq, lane);
                 }
             }
         }
@@ -3052,8 +2932,7 @@ template <
     int D = 256,
     bool FUSE_H64_ROT = true,
     bool EMIT_MXF4_1T = false,
-    bool ROUND_BF16 = true,
-    bool EMIT_FP8 = false
+    bool ROUND_BF16 = true
 >
 __global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k4v4_y3_g2_kernel(
     const __nv_bfloat16* __restrict__ Q,
@@ -3069,24 +2948,19 @@ __global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k4v4_y3_g2_kernel(
     int T, int Hq, int Hkv, float scale,
     const int32_t* __restrict__ blk_phys_slots = nullptr,
     uint32_t* __restrict__ X_mxf4_q4 = nullptr,
-    uint8_t*  __restrict__ X_mxf4_s1 = nullptr,
-    uint8_t*  __restrict__ fp8_out = nullptr,
-    float*    __restrict__ fp8_sc_out = nullptr,
-    float act_max = 7.0f
+    uint8_t*  __restrict__ X_mxf4_s1 = nullptr
 ) {
-    qsa_flash_sparse_k4v4_y3_impl<2, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, EMIT_FP8>(
+    qsa_flash_sparse_k4v4_y3_impl<2, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16>(
         Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
         sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-        fp8_out, fp8_sc_out, act_max);
+        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
 }
 
 template <
     int D = 256,
     bool FUSE_H64_ROT = true,
     bool EMIT_MXF4_1T = false,
-    bool ROUND_BF16 = true,
-    bool EMIT_FP8 = false
+    bool ROUND_BF16 = true
 >
 __global__ void __launch_bounds__(128, 4) qsa_flash_sparse_k4v4_y3_g4_kernel(
     const __nv_bfloat16* __restrict__ Q,
@@ -3102,24 +2976,19 @@ __global__ void __launch_bounds__(128, 4) qsa_flash_sparse_k4v4_y3_g4_kernel(
     int T, int Hq, int Hkv, float scale,
     const int32_t* __restrict__ blk_phys_slots = nullptr,
     uint32_t* __restrict__ X_mxf4_q4 = nullptr,
-    uint8_t*  __restrict__ X_mxf4_s1 = nullptr,
-    uint8_t*  __restrict__ fp8_out = nullptr,
-    float*    __restrict__ fp8_sc_out = nullptr,
-    float act_max = 7.0f
+    uint8_t*  __restrict__ X_mxf4_s1 = nullptr
 ) {
-    qsa_flash_sparse_k4v4_y3_impl<4, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, EMIT_FP8>(
+    qsa_flash_sparse_k4v4_y3_impl<4, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16>(
         Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
         sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-        fp8_out, fp8_sc_out, act_max);
+        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
 }
 
 template <
     int D = 256,
     bool FUSE_H64_ROT = true,
     bool EMIT_MXF4_1T = false,
-    bool ROUND_BF16 = true,
-    bool EMIT_FP8 = false
+    bool ROUND_BF16 = true
 >
 __global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k4v4_y3_g1_kernel(
     const __nv_bfloat16* __restrict__ Q,
@@ -3135,16 +3004,12 @@ __global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k4v4_y3_g1_kernel(
     int T, int Hq, int Hkv, float scale,
     const int32_t* __restrict__ blk_phys_slots = nullptr,
     uint32_t* __restrict__ X_mxf4_q4 = nullptr,
-    uint8_t*  __restrict__ X_mxf4_s1 = nullptr,
-    uint8_t*  __restrict__ fp8_out = nullptr,
-    float*    __restrict__ fp8_sc_out = nullptr,
-    float act_max = 7.0f
+    uint8_t*  __restrict__ X_mxf4_s1 = nullptr
 ) {
-    qsa_flash_sparse_k4v4_y3_impl<1, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, EMIT_FP8>(
+    qsa_flash_sparse_k4v4_y3_impl<1, D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16>(
         Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
         sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-        fp8_out, fp8_sc_out, act_max);
+        T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
 }
 
 template <int D = 256, bool FUSE_H64_ROT = true, bool EMIT_MXF4_1T = false, bool ROUND_BF16 = true>
@@ -3164,63 +3029,35 @@ inline void launch_qsa_flash_sparse_k4v4_prefill(
     cudaStream_t stream = nullptr,
     const int32_t* blk_phys_slots = nullptr,
     uint32_t* X_mxf4_q4 = nullptr,
-    uint8_t*  X_mxf4_s1 = nullptr,
-    uint8_t*  fp8_out = nullptr,
-    float*    fp8_sc_out = nullptr,
-    float     act_max = 7.0f
+    uint8_t*  X_mxf4_s1 = nullptr
 ) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0) return;
     const int gqa      = Hq / Hkv;
     const int n_hq_grp = (gqa + 7) / 8;
-    const bool emit_fp8 = (!FUSE_H64_ROT && !EMIT_MXF4_1T && fp8_out != nullptr && fp8_sc_out != nullptr);
-    const bool use_z1  = (D == 256) && (optc_qsa_k4v4_prefill_z1() || EMIT_MXF4_1T || emit_fp8);
+    const bool use_z1  = (D == 256) && (optc_qsa_k4v4_prefill_z1() || EMIT_MXF4_1T);
     if (use_z1) {
-        if (idx_group == 4) {
-            const int n_t = (T + 3) / 4;
-            dim3 grid(n_t * n_hq_grp, Hkv, 1);
-            if (emit_fp8) {
-                qsa_flash_sparse_k4v4_y3_g4_kernel<D, false, false, ROUND_BF16, true><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-                    fp8_out, fp8_sc_out, act_max);
-            } else {
-                qsa_flash_sparse_k4v4_y3_g4_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, false><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
-            }
-            return;
-        } else if (idx_group == 2) {
+        if (idx_group == 2) {
             const int n_t = (T + 1) / 2;
             dim3 grid(n_t * n_hq_grp, Hkv, 1);
-            if (emit_fp8) {
-                qsa_flash_sparse_k4v4_y3_g2_kernel<D, false, false, ROUND_BF16, true><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-                    fp8_out, fp8_sc_out, act_max);
-            } else {
-                qsa_flash_sparse_k4v4_y3_g2_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, false><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
-            }
+            qsa_flash_sparse_k4v4_y3_g2_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16><<<grid, 128, 0, stream>>>(
+                Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
+                sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
+                T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
             return;
-        } else if (EMIT_MXF4_1T || emit_fp8) {
+        } else if (idx_group == 4) {
+            const int n_t = (T + 3) / 4;
+            dim3 grid(n_t * n_hq_grp, Hkv, 1);
+            qsa_flash_sparse_k4v4_y3_g4_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16><<<grid, 128, 0, stream>>>(
+                Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
+                sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
+                T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
+            return;
+        } else if (EMIT_MXF4_1T) {
             dim3 grid(T * n_hq_grp, Hkv, 1);
-            if (emit_fp8) {
-                qsa_flash_sparse_k4v4_y3_g1_kernel<D, false, false, ROUND_BF16, true><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
-                    fp8_out, fp8_sc_out, act_max);
-            } else {
-                qsa_flash_sparse_k4v4_y3_g1_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16, false><<<grid, 128, 0, stream>>>(
-                    Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
-                    sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
-                    T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
-            }
+            qsa_flash_sparse_k4v4_y3_g1_kernel<D, FUSE_H64_ROT, EMIT_MXF4_1T, ROUND_BF16><<<grid, 128, 0, stream>>>(
+                Q, KV_pages_k4v4, KV_pages_sc, page_table, pos_ids,
+                sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
+                T, Hq, Hkv, scale, blk_phys_slots, X_mxf4_q4, X_mxf4_s1);
             return;
         }
     }
