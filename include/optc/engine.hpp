@@ -30,6 +30,7 @@
 #include <array>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -2105,6 +2106,11 @@ public:
     bool tap_config_explicit_ = false;           // true when configure_taps() called before load_optc()
     bool tap_eager_alloc_ = false;               // allocate dTapBuf automatically at end of load_optc()
     int  tap_requested_cap_ = 0;                 // requested tap_buf_cap (0 -> max(spec_T_cap, max_batch_cap))
+    // Wave Y3 (Goal 1a): Optional read-only speculative tail-draft precompute hook forked onto `st_aux`
+    // right after Layer-39 tap capture and joined right after `enqueue_lm_head_and_sample` inside verify graphs.
+    // Contract: 100% read-only wrt engine state/KV/dTapBuf/dX/dY and 100% CUDA-Graph capturable (no internal stream forks!).
+    std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)> tail_draft_hook;
+    int  tail_draft_hook_max_T = 0;              // >0 caps which T buckets fork `tail_draft_hook` (0 = any T <= tap_buf_cap)
     void* gdn_tc_ws = nullptr;                   // Tensor-Core chunk-parallel GDN prefill workspace
     int gdn_tc_max_T = 0;
     int gdn_tc_ws_max_T = 0;                     // Right-sized GDN v2 workspace token cap (e.g., T_sub=1024 for L2 pinning & 8K chunks!)
@@ -3519,6 +3525,22 @@ public:
     const __nv_bfloat16* embed_weight_device() const noexcept { return embed_tokens; }
     LmHeadInt6View lm_head_int6_view() const noexcept { return lm_head; }
     const __nv_bfloat16* tap_buffer_device() const noexcept { return dTapBuf; }
+
+    void set_tail_draft_hook(
+        std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)> hook,
+        int max_T = 0,
+        bool recapture_existing = false
+    ) {
+        tail_draft_hook = std::move(hook);
+        tail_draft_hook_max_T = max_T;
+        if (recapture_existing) {
+            std::vector<int> spec_keys, tr_keys;
+            for (const auto& kv : spec_verify_graphs) spec_keys.push_back(kv.first);
+            for (const auto& kv : tree_verify_graphs) tr_keys.push_back(kv.first);
+            for (int tg : spec_keys) capture_spec_verify_graph(tg);
+            for (int tg : tr_keys) capture_tree_verify_graph(tg);
+        }
+    }
 
     // Configure 5 aligned tap layers & capture mode BEFORE or AFTER `load_optc(...)` (preserves config across `load_optc`
     // and ensures `dTapBuf` is allocated with full prefill+spec capacity before CUDA graph capture!).
@@ -6603,8 +6625,20 @@ public:
                 }
             }
             if (!skip_head) {
+                const bool run_tail_hook = spec_read_only && static_cast<bool>(tail_draft_hook)
+                                        && use_dual && (dTapBuf != nullptr) && (T <= tap_buf_cap)
+                                        && (tail_draft_hook_max_T <= 0 || T <= tail_draft_hook_max_T);
+                if (run_tail_hook) {
+                    OPTC_CK(cudaEventRecord(ev_fork, st_main));
+                    OPTC_CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+                    tail_draft_hook(dTapBuf, dX, T, st_aux);
+                    OPTC_CK(cudaEventRecord(ev_join, st_aux));
+                }
                 const __nv_bfloat16* dY_lm = (T_head == 1 && T_final_hc > 1) ? (dY + static_cast<size_t>(T_final_hc - 1) * H) : dY;
                 enqueue_lm_head_and_sample(dY_lm, dPos_head, T_head, use_dev_sampler, (T_head > 1 ? 1 : 0), argmax_only, false, /*allow_fused_topk256=*/spec_read_only, /*extract_dist=*/extract_dist);
+                if (run_tail_hook) {
+                    OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                }
             }
         }
         // Fixed-Origin No-Straddle non-speculative path: commit full 16-token boundary state on GPU ONLY when (pos_end+1)%16==0!
@@ -8543,7 +8577,19 @@ public:
                 }
             }
         }
+        const bool run_tail_hook = static_cast<bool>(tail_draft_hook)
+                                && use_dual && (dTapBuf != nullptr) && (T <= tap_buf_cap)
+                                && (tail_draft_hook_max_T <= 0 || T <= tail_draft_hook_max_T);
+        if (run_tail_hook) {
+            OPTC_CK(cudaEventRecord(ev_fork, st_main));
+            OPTC_CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+            tail_draft_hook(dTapBuf, dX, T, st_aux);
+            OPTC_CK(cudaEventRecord(ev_join, st_aux));
+        }
         enqueue_lm_head_and_sample(dY, dPosIds, T, use_dev_sampler, 0, argmax_only, false, false, extract_dist);
+        if (run_tail_hook) {
+            OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+        }
     }
 
     // Capture Tree-16/32 Read-Only Speculative Verify Dual-Stream CUDA Graph(s) for bucket T_g in {4, 8, ..., 32}!

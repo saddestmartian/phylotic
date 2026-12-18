@@ -566,10 +566,13 @@ struct DmtpStepIo {
     bool tree_extras_captured = false;
     bool mapped_io_captured = false;
     bool adaptive_b8_captured = false;
+    bool tail_overlap_captured = false;
     bool use_mapped_io = false;
     __nv_bfloat16* d_pending_x_all = nullptr; // [B, 4*H] row 0 = anchor (d_pending_x_4H), rows 1..B-1 = pending MTP!
     __nv_bfloat16* d_pending_x_4H = nullptr;  // alias to row 0 of d_pending_x_all!
     __nv_bfloat16* d_prev_taps = nullptr;     // [5, B, H] fixed-address buffer for in-graph tap materialization
+    __nv_bfloat16* d_prev_ctx_n = nullptr;    // [B, H] Wave Y3 fixed-address precomputed DMTP ctx_n buffer (64 KB @ B=16)
+    __nv_bfloat16* d_prev_mtp_h = nullptr;    // [B, 4*H] Wave Y3 fixed-address precomputed MTP fc_hidden buffer (256 KB @ B=16)
     DmtpStepInPacked* d_step_in = nullptr;
     DmtpStepInPacked* h_step_in = nullptr;        // pinned (mapped when use_mapped_io)
     DmtpStepInPacked* d_step_in_mapped = nullptr; // device alias of h_step_in
@@ -613,6 +616,10 @@ struct DmtpStepIo {
         d_pending_x_4H = d_pending_x_all;
         OPTC_CK(cudaMalloc(&d_prev_taps, static_cast<size_t>(dmtp::kDmtpTaps) * block_size * H * sizeof(__nv_bfloat16)));
         OPTC_CK(cudaMemset(d_prev_taps, 0, static_cast<size_t>(dmtp::kDmtpTaps) * block_size * H * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMalloc(&d_prev_ctx_n, static_cast<size_t>(block_size) * H * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMemset(d_prev_ctx_n, 0, static_cast<size_t>(block_size) * H * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMalloc(&d_prev_mtp_h, x_all_bytes));
+        OPTC_CK(cudaMemset(d_prev_mtp_h, 0, x_all_bytes));
         OPTC_CK(cudaMalloc(&d_step_in, sizeof(DmtpStepInPacked)));
         OPTC_CK(cudaHostAlloc(&h_step_in, sizeof(DmtpStepInPacked), alloc_flags));
         std::memset(h_step_in, 0, sizeof(DmtpStepInPacked));
@@ -637,7 +644,7 @@ struct DmtpStepIo {
         OPTC_CK(cudaHostAlloc(&h_positions, tok_buf_cap * sizeof(int32_t), cudaHostAllocDefault));
     }
 
-    void capture_draft_graph(OptcDmtpDrafter& drafter, cudaStream_t stream, bool overlap_commit, bool ingraph_mtp = false, bool capture_tree_extras = false) {
+    void capture_draft_graph(OptcDmtpDrafter& drafter, cudaStream_t stream, bool overlap_commit, bool ingraph_mtp = false, bool capture_tree_extras = false, bool tail_overlap = false) {
         if (draft_graph) {
             cudaGraphExecDestroy(draft_graph);
             draft_graph = nullptr;
@@ -650,6 +657,7 @@ struct DmtpStepIo {
         ingraph_mtp_captured    = overlap_commit && ingraph_mtp;
         tree_extras_captured    = capture_tree_extras;
         mapped_io_captured      = use_mapped_io && (d_step_in_mapped != nullptr);
+        tail_overlap_captured   = overlap_commit && tail_overlap;
         adaptive_b8_captured    = false;
 
         auto capture_one = [&](int block_override, int pub_drafts, cudaGraphExec_t& out_exec) {
@@ -666,7 +674,7 @@ struct DmtpStepIo {
             }
             if (overlap_commit) {
                 drafter.draft_step(
-                    d_pending_x_4H,
+                    tail_overlap_captured ? d_prev_mtp_h : d_pending_x_4H,
                     &d_step_in->mtp_toks[0],
                     &d_step_in->mtp_pos[0],
                     &d_step_in->pos0,
@@ -676,15 +684,17 @@ struct DmtpStepIo {
                     d_drafts_out,
                     d_dists_out,
                     stream,
-                    d_prev_taps,
+                    tail_overlap_captured ? d_prev_ctx_n : d_prev_taps,
                     drafter.dmtp_block_size,
                     &d_step_in->valid_taps,
-                    ingraph_mtp_captured ? d_pending_x_all : nullptr,
+                    ingraph_mtp_captured ? (tail_overlap_captured ? d_prev_mtp_h : d_pending_x_all) : nullptr,
                     ingraph_mtp_captured ? d_step_in->mtp_toks : nullptr,
                     ingraph_mtp_captured ? d_step_in->mtp_pos : nullptr,
                     ingraph_mtp_captured ? &d_step_in->valid_mtp : nullptr,
                     tree_extras_captured ? d_tree_extras : nullptr,
-                    block_override);
+                    block_override,
+                    /*capture_chain2_bridge=*/false,
+                    /*precomputed_tail_spec=*/tail_overlap_captured);
             } else {
                 drafter.draft_step(
                     d_pending_x_4H,
@@ -728,8 +738,11 @@ struct DmtpStepIo {
         if (draft_graph)     { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
         if (draft_graph_b8)  { cudaGraphExecDestroy(draft_graph_b8); draft_graph_b8 = nullptr; }
         adaptive_b8_captured = false;
+        tail_overlap_captured = false;
         if (d_pending_x_all) { cudaFree(d_pending_x_all); d_pending_x_all = nullptr; d_pending_x_4H = nullptr; }
         if (d_prev_taps)     { cudaFree(d_prev_taps); d_prev_taps = nullptr; }
+        if (d_prev_ctx_n)    { cudaFree(d_prev_ctx_n); d_prev_ctx_n = nullptr; }
+        if (d_prev_mtp_h)    { cudaFree(d_prev_mtp_h); d_prev_mtp_h = nullptr; }
         if (d_step_in)       { cudaFree(d_step_in); d_step_in = nullptr; }
         if (h_step_in)       { cudaFreeHost(h_step_in); h_step_in = nullptr; }
         d_step_in_mapped = nullptr;
@@ -1621,6 +1634,7 @@ int main(int argc, char** argv) {
     bool dmtp_use_sam = false;
     int dmtp_sam_max_k = 63;
     int dmtp_sam_min_match = 8;
+    int dmtp_tail_hook_max_T = 0;
     bool solospec_use_sam = false;
     int solospec_sam_max_k = 0;
     int solospec_sam_min_match = 6;
@@ -1967,11 +1981,13 @@ int main(int argc, char** argv) {
                     engine->set_tap_config(drafter_dmtp->target_layer_ids, /*attn_gr=*/true);
                 }
                 dmtp_io.init(engine->rt.shape.hidden_size, engine->max_batch_cap, drafter_dmtp->dmtp_block_size);
+                const bool dmtp_tail_overlap_y2 = dmtp::tail_draft_overlap_y2_enabled() && dmtp_overlap_commit_enabled();
                 dmtp_io.capture_draft_graph(
                     *drafter_dmtp, engine->st_main,
                     dmtp_overlap_commit_enabled(),
                     dmtp::dmtp_ingraph_mtp_ingest_enabled(),
-                    dmtp_tree_mode_enabled());
+                    dmtp_tree_mode_enabled(),
+                    dmtp_tail_overlap_y2);
                 drafter_dmtp->reset_state(engine->st_main);
                 OPTC_CK(cudaStreamSynchronize(engine->st_main));
                 auto t_dr2 = std::chrono::steady_clock::now();
@@ -1983,6 +1999,25 @@ int main(int argc, char** argv) {
                     max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
                 } else if (dmtp_tree_mode_enabled() && engine->k4v4_only_kv) {
                     printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv (using flat verify)\n");
+                }
+
+                // Wave Y3 (Goal 1a): Install read-only target-tail `st_aux` speculative hook BEFORE verify graph capture!
+                if (dmtp_tail_overlap_y2) {
+                    dmtp_tail_hook_max_T = std::min(
+                        OptcDmtpDrafter::tail_spec_max_T(),
+                        std::max(drafter_dmtp->dmtp_block_size, max_tree_graph_T));
+                    OptcDmtpDrafter* dr_raw = drafter_dmtp.get();
+                    const int cap_T = dmtp_tail_hook_max_T;
+                    engine->set_tail_draft_hook(
+                        [dr_raw, cap_T](const __nv_bfloat16* dTapBuf, const __nv_bfloat16* dX, int T, cudaStream_t st_aux) {
+                            if (T > 0 && T <= cap_T) {
+                                dr_raw->tail_spec_precompute(dTapBuf, dX, T, st_aux);
+                            }
+                        },
+                        dmtp_tail_hook_max_T);
+                } else {
+                    dmtp_tail_hook_max_T = 0;
+                    engine->set_tail_draft_hook(nullptr, 0);
                 }
 
                 dmtp_use_sam = !no_sam;
@@ -2105,7 +2140,7 @@ int main(int argc, char** argv) {
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
@@ -2114,6 +2149,7 @@ int main(int argc, char** argv) {
                        dmtp_async_commit_enabled() ? 1 : 0,
                        (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
                        dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
+                       dmtp_io.tail_overlap_captured ? 1 : 0, dmtp_tail_hook_max_T,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -2165,7 +2201,7 @@ int main(int argc, char** argv) {
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d tail_y2=%d(maxT=%d) aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
@@ -2174,6 +2210,7 @@ int main(int argc, char** argv) {
                        dmtp_async_commit_enabled() ? 1 : 0,
                        (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
                        dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
+                       dmtp_io.tail_overlap_captured ? 1 : 0, dmtp_tail_hook_max_T,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -2456,7 +2493,7 @@ int main(int argc, char** argv) {
             // Helper to ingest `count` MTP-T1 KV rows (`d_x_4H[0..count-1]`, shifted `h_next_toks[0..count-1]`, `pos0..pos0+count-1`)
             // Wave Q3: For decode/SAM batches (`tc <= 64`), write tokens+positions via Compute-Engine pass-by-value kernel
             // (ZERO H2D `cudaMemcpyAsync`, eliminating the `52.8 us/r` WDDM DMA gap between `dmtp_ctx_kv_write` and `dmtp_embed_gather`!).
-            auto dmtp_ingest_mtp_rows = [&](const __nv_bfloat16* d_x_4H, const int32_t* h_next_toks, int pos0, int count, int slot_off = 0) {
+            auto dmtp_ingest_mtp_rows = [&](const __nv_bfloat16* d_x_4H, const int32_t* h_next_toks, int pos0, int count, int slot_off = 0, bool precomputed_fc_hid = false) {
                 if (count <= 0) return;
                 for (int off = 0; off < count; off += dmtp_io.max_chunk_T) {
                     const int tc = std::min(dmtp_io.max_chunk_T, count - off);
@@ -2474,7 +2511,8 @@ int main(int argc, char** argv) {
                         d_x_4H + static_cast<size_t>(off) * 4 * engine->rt.shape.hidden_size,
                         dmtp_io.d_next_tokens + slot_off,
                         dmtp_io.d_positions + slot_off,
-                        tc, pos0 + off, engine->st_main);
+                        tc, pos0 + off, engine->st_main,
+                        /*skip_swa=*/false, /*tap_T=*/-1, precomputed_fc_hid);
                     if (off + tc < count) OPTC_CK(cudaStreamSynchronize(engine->st_main));
                 }
             };
@@ -2501,24 +2539,44 @@ int main(int argc, char** argv) {
             int pending_dmtp_taps_n    = 0;
             int pending_mtp_pos0       = 0;
             int pending_mtp_n          = 0;
+            bool pending_dmtp_ctx_precomp = false;
+            bool pending_mtp_h_ready      = false;
             int32_t pending_mtp_toks[dmtp::kDmtpMaxTotalDrafts]{};
             auto flush_pending_dmtp_taps = [&]() {
                 if (pending_dmtp_taps_n > 0) {
-                    drafter_dmtp->ingest_prefill_chunk(
-                        dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
-                        pending_dmtp_taps_n, pending_dmtp_taps_pos0,
-                        engine->st_main, /*skip_swa=*/false, dmtp_B);
+                    if (pending_dmtp_ctx_precomp) {
+                        drafter_dmtp->ingest_precomputed_dmtp_ctx_n(
+                            dmtp_io.d_prev_ctx_n,
+                            pending_dmtp_taps_n, pending_dmtp_taps_pos0,
+                            engine->st_main, /*skip_swa=*/false);
+                    } else {
+                        drafter_dmtp->ingest_prefill_chunk(
+                            dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
+                            pending_dmtp_taps_n, pending_dmtp_taps_pos0,
+                            engine->st_main, /*skip_swa=*/false, dmtp_B);
+                    }
                     dmtp_kv_len = pending_dmtp_taps_pos0 + pending_dmtp_taps_n;
                     pending_dmtp_taps_n = 0;
+                    pending_dmtp_ctx_precomp = false;
                 }
             };
             auto flush_pending_mtp_rows = [&]() {
                 if (pending_mtp_n > 0) {
-                    dmtp_ingest_mtp_rows(
-                        dmtp_io.d_pending_x_all + static_cast<size_t>(4 * engine->rt.shape.hidden_size),
-                        pending_mtp_toks,
-                        pending_mtp_pos0,
-                        pending_mtp_n);
+                    if (pending_mtp_h_ready) {
+                        dmtp_ingest_mtp_rows(
+                            dmtp_io.d_prev_mtp_h + static_cast<size_t>(4 * engine->rt.shape.hidden_size),
+                            pending_mtp_toks,
+                            pending_mtp_pos0,
+                            pending_mtp_n,
+                            /*slot_off=*/0,
+                            /*precomputed_fc_hid=*/true);
+                    } else {
+                        dmtp_ingest_mtp_rows(
+                            dmtp_io.d_pending_x_all + static_cast<size_t>(4 * engine->rt.shape.hidden_size),
+                            pending_mtp_toks,
+                            pending_mtp_pos0,
+                            pending_mtp_n);
+                    }
                     mtp_kv_len = pending_mtp_pos0 + pending_mtp_n;
                     pending_mtp_n = 0;
                 }
@@ -3244,7 +3302,9 @@ int main(int argc, char** argv) {
                 if (will_use_dmtp && !inject_seq.empty() && rel_wrap_cur > 0 &&
                     rel_wrap_cur <= drafter_dmtp->max_ctx && mtp_kv_len == rel_wrap_cur - 1) {
                     // Flush pending post-Layer-39 state at `rel_wrap_cur - 1` using `inject_seq[0]` as its shifted next token!
-                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &inject_seq[0], rel_wrap_cur - 1, 1);
+                    dmtp_ingest_mtp_rows(
+                        pending_mtp_h_ready ? dmtp_io.d_prev_mtp_h : dmtp_io.d_pending_x_4H,
+                        &inject_seq[0], rel_wrap_cur - 1, 1, /*slot_off=*/0, pending_mtp_h_ready);
                     mtp_kv_len = rel_wrap_cur;
                     OPTC_CK(cudaStreamSynchronize(engine->st_main));
                 }
@@ -3282,6 +3342,7 @@ int main(int argc, char** argv) {
                                 engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
                                 static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
                                 cudaMemcpyDeviceToDevice, engine->st_main));
+                            pending_mtp_h_ready = false;
                         }
                         OPTC_CK(cudaStreamSynchronize(engine->st_main));
                     }
@@ -4472,6 +4533,7 @@ int main(int argc, char** argv) {
                     const int max_spec_drafts = std::max(1, engine->spec_T_cap - 1);
                     const bool overlap_commit = dmtp_overlap_commit_enabled();
                     const bool ingraph_mtp    = overlap_commit && dmtp::dmtp_ingraph_mtp_ingest_enabled();
+                    const bool tail_overlap_active = overlap_commit && dmtp::tail_draft_overlap_y2_enabled() && dmtp_io.tail_overlap_captured;
                     const bool single_sync_ver = verify_single_sync_enabled();
                     const bool async_commit   = dmtp_async_commit_enabled();
                     const bool eager_draft_launch = overlap_commit && dmtp_eager_draft_launch_enabled();
@@ -4613,6 +4675,22 @@ int main(int argc, char** argv) {
                             sin.pos0       = rel_pos0_in;
                             sin.valid_taps = 0;
                         }
+                        // Wave Y3 (Goal 1a): Ensure precomputed buffers are populated on cold/non-spec/fallback boundaries
+                        // so `draft_graph` (captured with `precomputed_tail_spec=true`) NEVER reads stale scratch!
+                        if (tail_overlap_active) {
+                            if (has_deferred_taps && !pending_dmtp_ctx_precomp) {
+                                drafter_dmtp->precompute_dmtp_ctx_n(
+                                    dmtp_io.d_prev_taps, dmtp_io.d_prev_ctx_n,
+                                    pending_dmtp_taps_n, dmtp_B, engine->st_main);
+                                pending_dmtp_ctx_precomp = true;
+                            }
+                            if (!pending_mtp_h_ready) {
+                                const int n_h = (ingraph_mtp && pending_mtp_n > 0) ? (1 + pending_mtp_n) : 1;
+                                drafter_dmtp->precompute_mtp_fc_hidden(
+                                    dmtp_io.d_pending_x_all, dmtp_io.d_prev_mtp_h, n_h, engine->st_main);
+                                pending_mtp_h_ready = true;
+                            }
+                        }
                         sin.seq             = dmtp_rng_seq++;
                         sin.cfg.temperature = is_sampled_req ? req.temperature : 0.0f;
                         sin.cfg.seed        = req.seed;
@@ -4629,7 +4707,8 @@ int main(int argc, char** argv) {
                         const bool graph_matches = (active_draft_graph != nullptr &&
                                                     dmtp_io.overlap_commit_captured == overlap_commit &&
                                                     dmtp_io.ingraph_mtp_captured == ingraph_mtp &&
-                                                    dmtp_io.tree_extras_captured == tree_mode);
+                                                    dmtp_io.tree_extras_captured == tree_mode &&
+                                                    dmtp_io.tail_overlap_captured == tail_overlap_active);
                         const bool use_mapped_graph = graph_matches && dmtp_io.mapped_io_captured;
                         if (use_mapped_graph) {
                             // Wave Q3 + S2: Zero-copy mapped h_step_in + in-graph publish (adaptive B=8/B=16 dual-graph!)
@@ -4650,7 +4729,7 @@ int main(int argc, char** argv) {
                                 OPTC_CK(cudaGraphLaunch(active_draft_graph, engine->st_main));
                             } else if (overlap_commit) {
                                 drafter_dmtp->draft_step(
-                                    dmtp_io.d_pending_x_4H,
+                                    tail_overlap_active ? dmtp_io.d_prev_mtp_h : dmtp_io.d_pending_x_4H,
                                     &dmtp_io.d_step_in->mtp_toks[0],
                                     &dmtp_io.d_step_in->mtp_pos[0],
                                     &dmtp_io.d_step_in->pos0,
@@ -4660,15 +4739,17 @@ int main(int argc, char** argv) {
                                     dmtp_io.d_drafts_out,
                                     dmtp_io.d_dists_out,
                                     engine->st_main,
-                                    dmtp_io.d_prev_taps,
+                                    tail_overlap_active ? dmtp_io.d_prev_ctx_n : dmtp_io.d_prev_taps,
                                     dmtp_B,
                                     &dmtp_io.d_step_in->valid_taps,
-                                    ingraph_mtp ? dmtp_io.d_pending_x_all : nullptr,
+                                    ingraph_mtp ? (tail_overlap_active ? dmtp_io.d_prev_mtp_h : dmtp_io.d_pending_x_all) : nullptr,
                                     ingraph_mtp ? dmtp_io.d_step_in->mtp_toks : nullptr,
                                     ingraph_mtp ? dmtp_io.d_step_in->mtp_pos : nullptr,
                                     ingraph_mtp ? &dmtp_io.d_step_in->valid_mtp : nullptr,
                                     tree_mode ? dmtp_io.d_tree_extras : nullptr,
-                                    use_b8_graph ? dmtp::kDmtpBlock : 0);
+                                    use_b8_graph ? dmtp::kDmtpBlock : 0,
+                                    /*capture_chain2_bridge=*/false,
+                                    /*precomputed_tail_spec=*/tail_overlap_active);
                             } else {
                                 drafter_dmtp->draft_step(
                                     dmtp_io.d_pending_x_4H,
@@ -4690,9 +4771,11 @@ int main(int argc, char** argv) {
                         // draft_step wrote MTP-T1 KV through `rel_pos0_in - 1` (and materialized deferred DMTP taps if any)!
                         mtp_kv_len = rel_pos0_in;
                         pending_mtp_n = 0;
+                        pending_mtp_h_ready = false;
                         if (has_deferred_taps) {
                             dmtp_kv_len = rel_pos0_in;
                             pending_dmtp_taps_n = 0;
+                            pending_dmtp_ctx_precomp = false;
                         }
 
                         if (!use_mapped_graph) {
@@ -4861,7 +4944,9 @@ int main(int argc, char** argv) {
                                     // 1) Flush pending MTP-T1 row at `rel_pos0 - 1` using `sam_ver[0]` (= prev anchor)
                                     bool flushed_prev_mtp = false;
                                     if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
-                                        dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &sam_ver[0], rel_pos0 - 1, 1, /*slot_off=*/0);
+                                        dmtp_ingest_mtp_rows(
+                                            pending_mtp_h_ready ? dmtp_io.d_prev_mtp_h : dmtp_io.d_pending_x_4H,
+                                            &sam_ver[0], rel_pos0 - 1, 1, /*slot_off=*/0, pending_mtp_h_ready);
                                         mtp_kv_len = rel_pos0;
                                         flushed_prev_mtp = true;
                                     }
@@ -4885,6 +4970,7 @@ int main(int argc, char** argv) {
                                         nullptr, nullptr,
                                         engine->last_layer_dX(), dmtp_io.d_pending_x_all,
                                         n_commit, T_pad, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                    pending_mtp_h_ready = false;
                                     if (!overlap_commit) {
                                         const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
                                         if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
@@ -4926,7 +5012,9 @@ int main(int argc, char** argv) {
                             if (hit_dmtp_cap && (cont_t1 || need_wrap)) {
                                 const int old_base = dmtp_pos_base;
                                 pending_dmtp_taps_n = 0;
+                                pending_dmtp_ctx_precomp = false;
                                 pending_mtp_n = 0;
+                                pending_mtp_h_ready = false;
                                 drafter_dmtp->reset_state(engine->st_main);
                                 dmtp_pos_base = pos0;
                                 drafter_dmtp->ingest_prefill_chunk(
@@ -4955,7 +5043,9 @@ int main(int argc, char** argv) {
                                 flush_pending_dmtp_taps();
                                 flush_pending_mtp_rows();
                                 if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
-                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &prev_anchor, rel_pos0 - 1, 1);
+                                    dmtp_ingest_mtp_rows(
+                                        pending_mtp_h_ready ? dmtp_io.d_prev_mtp_h : dmtp_io.d_pending_x_4H,
+                                        &prev_anchor, rel_pos0 - 1, 1, /*slot_off=*/0, pending_mtp_h_ready);
                                     mtp_kv_len = rel_pos0;
                                 }
                                 drafter_dmtp->ingest_prefill_chunk(
@@ -4966,6 +5056,7 @@ int main(int argc, char** argv) {
                                     nullptr, nullptr,
                                     engine->last_layer_dX(), dmtp_io.d_pending_x_all,
                                     1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                pending_mtp_h_ready = false;
                                 if (!wrap_from_eos) drafter_dmtp->observe_session_tokens(&t1_tok, 1, engine->st_main);
                                 OPTC_CK(cudaStreamSynchronize(engine->st_main));
                             }
@@ -5141,45 +5232,86 @@ int main(int argc, char** argv) {
                                         win_n.nodes[i] = win_nodes[static_cast<size_t>(i)];
                                     }
                                     const bool can_defer = overlap_commit && (n_commit <= dmtp_B);
-                                    dmtp::launch_dmtp_gather_tree_taps(
-                                        engine->tap_buffer_device(), dmtp_io.d_prev_taps,
-                                        win_n, n_commit, tap_src_T, dmtp_B,
-                                        drafter_dmtp->dmtp_n_taps, H_eng, engine->st_main);
-                                    if (can_defer) {
-                                        pending_dmtp_taps_pos0 = rel_pos0;
-                                        pending_dmtp_taps_n    = n_commit;
-                                    } else {
-                                        drafter_dmtp->ingest_prefill_chunk(
-                                            dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
-                                            n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, dmtp_B);
-                                        dmtp_kv_len = rel_pos0 + n_commit;
-                                        pending_dmtp_taps_n = 0;
-                                    }
-
-                                    // Gather winning-path dX: slot 0 = dX[win[n_commit-1]], slots 1..n_commit-1 = dX[win[0..n_commit-2]]
-                                    dmtp::launch_dmtp_gather_tree_x_for_mtp(
-                                        engine->last_layer_dX(), dmtp_io.d_pending_x_all,
-                                        win_n, n_commit, 4 * H_eng, engine->st_main);
-                                    if (can_defer && ingraph_mtp) {
-                                        if (n_commit > 1) {
-                                            pending_mtp_pos0 = rel_pos0;
-                                            pending_mtp_n    = n_commit - 1;
-                                            for (int i = 0; i < pending_mtp_n; ++i) {
-                                                pending_mtp_toks[i] = newly_emitted[static_cast<size_t>(i)];
+                                    const bool use_tail_spec = tail_overlap_active && can_defer &&
+                                                               (tap_src_T > 0) && (tap_src_T <= dmtp_tail_hook_max_T) &&
+                                                               (drafter_dmtp->spec_dmtp_ctx_n_device() != nullptr) &&
+                                                               (drafter_dmtp->spec_mtp_fc_hid_device() != nullptr);
+                                    if (use_tail_spec) {
+                                        // Wave Y3 (Goal 1a): ONE fused 5-plane gather copies precomputed `ctx_n[win]` + `fc_hid[win]`!
+                                        dmtp::launch_dmtp_gather_tree_spec_ctx_and_h(
+                                            drafter_dmtp->spec_dmtp_ctx_n_device(), dmtp_io.d_prev_ctx_n,
+                                            drafter_dmtp->spec_mtp_fc_hid_device(), dmtp_io.d_prev_mtp_h,
+                                            win_n, n_commit, H_eng, /*copy_all_h=*/(n_commit > 1), engine->st_main);
+                                        pending_dmtp_taps_pos0   = rel_pos0;
+                                        pending_dmtp_taps_n      = n_commit;
+                                        pending_dmtp_ctx_precomp = true;
+                                        pending_mtp_h_ready      = true;
+                                        if (ingraph_mtp) {
+                                            if (n_commit > 1) {
+                                                pending_mtp_pos0 = rel_pos0;
+                                                pending_mtp_n    = n_commit - 1;
+                                                for (int i = 0; i < pending_mtp_n; ++i) {
+                                                    pending_mtp_toks[i] = newly_emitted[static_cast<size_t>(i)];
+                                                }
+                                            } else {
+                                                pending_mtp_n = 0;
                                             }
                                         } else {
+                                            if (n_commit > 1) {
+                                                dmtp_ingest_mtp_rows(
+                                                    dmtp_io.d_prev_mtp_h + static_cast<size_t>(4 * H_eng),
+                                                    newly_emitted.data(),
+                                                    rel_pos0,
+                                                    n_commit - 1,
+                                                    /*slot_off=*/0,
+                                                    /*precomputed_fc_hid=*/true);
+                                                mtp_kv_len = rel_pos0 + n_commit - 1;
+                                            }
                                             pending_mtp_n = 0;
                                         }
                                     } else {
-                                        if (n_commit > 1) {
-                                            dmtp_ingest_mtp_rows(
-                                                dmtp_io.d_pending_x_all + static_cast<size_t>(4 * H_eng),
-                                                newly_emitted.data(),
-                                                rel_pos0,
-                                                n_commit - 1);
-                                            mtp_kv_len = rel_pos0 + n_commit - 1;
+                                        dmtp::launch_dmtp_gather_tree_taps(
+                                            engine->tap_buffer_device(), dmtp_io.d_prev_taps,
+                                            win_n, n_commit, tap_src_T, dmtp_B,
+                                            drafter_dmtp->dmtp_n_taps, H_eng, engine->st_main);
+                                        pending_dmtp_ctx_precomp = false;
+                                        pending_mtp_h_ready      = false;
+                                        if (can_defer) {
+                                            pending_dmtp_taps_pos0 = rel_pos0;
+                                            pending_dmtp_taps_n    = n_commit;
+                                        } else {
+                                            drafter_dmtp->ingest_prefill_chunk(
+                                                dmtp_io.d_prev_taps, nullptr, nullptr, nullptr,
+                                                n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, dmtp_B);
+                                            dmtp_kv_len = rel_pos0 + n_commit;
+                                            pending_dmtp_taps_n = 0;
                                         }
-                                        pending_mtp_n = 0;
+
+                                        // Gather winning-path dX: slot 0 = dX[win[n_commit-1]], slots 1..n_commit-1 = dX[win[0..n_commit-2]]
+                                        dmtp::launch_dmtp_gather_tree_x_for_mtp(
+                                            engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                            win_n, n_commit, 4 * H_eng, engine->st_main);
+                                        if (can_defer && ingraph_mtp) {
+                                            if (n_commit > 1) {
+                                                pending_mtp_pos0 = rel_pos0;
+                                                pending_mtp_n    = n_commit - 1;
+                                                for (int i = 0; i < pending_mtp_n; ++i) {
+                                                    pending_mtp_toks[i] = newly_emitted[static_cast<size_t>(i)];
+                                                }
+                                            } else {
+                                                pending_mtp_n = 0;
+                                            }
+                                        } else {
+                                            if (n_commit > 1) {
+                                                dmtp_ingest_mtp_rows(
+                                                    dmtp_io.d_pending_x_all + static_cast<size_t>(4 * H_eng),
+                                                    newly_emitted.data(),
+                                                    rel_pos0,
+                                                    n_commit - 1);
+                                                mtp_kv_len = rel_pos0 + n_commit - 1;
+                                            }
+                                            pending_mtp_n = 0;
+                                        }
                                     }
                                     if (!overlap_commit) {
                                         const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
@@ -5271,7 +5403,51 @@ int main(int argc, char** argv) {
                         if (upd_dmtp) {
                             // Advance drafter_dmtp BEFORE commit_spec_state_prefix compacts dTapBuf!
                             const bool can_defer = overlap_commit && (n_commit <= dmtp_B);
-                            if (can_defer && ingraph_mtp) {
+                            const bool use_tail_spec = tail_overlap_active && can_defer &&
+                                                       (T_verify > 0) && (T_verify <= dmtp_tail_hook_max_T) &&
+                                                       (drafter_dmtp->spec_dmtp_ctx_n_device() != nullptr) &&
+                                                       (drafter_dmtp->spec_mtp_fc_hid_device() != nullptr);
+                            if (use_tail_spec && ingraph_mtp) {
+                                // Wave Y3 (Goal 1a): Single 5-plane Compute-Engine launch copies precomputed
+                                // `d_dmtp_ctx_n_spec_[0..n_commit-1]` + `d_mtp_fc_hid_spec_` -> skips `dmtp_fc` + `mtp.fc_hidden` in `draft_step`!
+                                dmtp::launch_dmtp_copy_spec_ctx_and_h(
+                                    drafter_dmtp->spec_dmtp_ctx_n_device(), dmtp_io.d_prev_ctx_n,
+                                    drafter_dmtp->spec_mtp_fc_hid_device(), dmtp_io.d_prev_mtp_h,
+                                    n_commit, H_eng, /*copy_all_h=*/(n_commit > 1), engine->st_main);
+                                pending_dmtp_taps_pos0   = rel_pos0;
+                                pending_dmtp_taps_n      = n_commit;
+                                pending_dmtp_ctx_precomp = true;
+                                pending_mtp_h_ready      = true;
+                                if (n_commit > 1) {
+                                    pending_mtp_pos0 = rel_pos0;
+                                    pending_mtp_n    = n_commit - 1;
+                                    for (int i = 0; i < pending_mtp_n; ++i) {
+                                        pending_mtp_toks[i] = verify_batch[static_cast<size_t>(1 + i)];
+                                    }
+                                } else {
+                                    pending_mtp_n = 0;
+                                }
+                            } else if (use_tail_spec) {
+                                dmtp::launch_dmtp_copy_spec_ctx_and_h(
+                                    drafter_dmtp->spec_dmtp_ctx_n_device(), dmtp_io.d_prev_ctx_n,
+                                    drafter_dmtp->spec_mtp_fc_hid_device(), dmtp_io.d_prev_mtp_h,
+                                    n_commit, H_eng, /*copy_all_h=*/false, engine->st_main);
+                                pending_dmtp_taps_pos0   = rel_pos0;
+                                pending_dmtp_taps_n      = n_commit;
+                                pending_dmtp_ctx_precomp = true;
+                                pending_mtp_h_ready      = true;
+                                if (n_commit > 1) {
+                                    dmtp_ingest_mtp_rows(
+                                        drafter_dmtp->spec_mtp_fc_hid_device(),
+                                        verify_batch.data() + 1,
+                                        rel_pos0,
+                                        n_commit - 1,
+                                        /*slot_off=*/0,
+                                        /*precomputed_fc_hid=*/true);
+                                    mtp_kv_len = rel_pos0 + n_commit - 1;
+                                }
+                                pending_mtp_n = 0;
+                            } else if (can_defer && ingraph_mtp) {
                                 // Wave Q3: Single fused Compute-Engine launch copies BOTH `n_commit` accepted taps AND
                                 // `d_pending_x_all[0..n_commit-1]` (eliminates BOTH 49KB + 16KB D2D cudaMemcpyAsync calls
                                 // and the 41.5 us/r WDDM Compute -> DMA -> Compute handoff before `gdn_commit`!).
@@ -5280,8 +5456,10 @@ int main(int argc, char** argv) {
                                     engine->last_layer_dX(), dmtp_io.d_pending_x_all,
                                     n_commit, T_verify, dmtp_B, drafter_dmtp->dmtp_n_taps, H_eng,
                                     /*copy_all_x=*/(n_commit > 1), engine->st_main);
-                                pending_dmtp_taps_pos0 = rel_pos0;
-                                pending_dmtp_taps_n    = n_commit;
+                                pending_dmtp_taps_pos0   = rel_pos0;
+                                pending_dmtp_taps_n      = n_commit;
+                                pending_dmtp_ctx_precomp = false;
+                                pending_mtp_h_ready      = false;
                                 if (n_commit > 1) {
                                     pending_mtp_pos0 = rel_pos0;
                                     pending_mtp_n    = n_commit - 1;
@@ -5298,8 +5476,10 @@ int main(int argc, char** argv) {
                                     engine->last_layer_dX(), dmtp_io.d_pending_x_all,
                                     n_commit, T_verify, dmtp_B, drafter_dmtp->dmtp_n_taps, H_eng,
                                     /*copy_all_x=*/false, engine->st_main);
-                                pending_dmtp_taps_pos0 = rel_pos0;
-                                pending_dmtp_taps_n    = n_commit;
+                                pending_dmtp_taps_pos0   = rel_pos0;
+                                pending_dmtp_taps_n      = n_commit;
+                                pending_dmtp_ctx_precomp = false;
+                                pending_mtp_h_ready      = false;
                                 if (n_commit > 1) {
                                     dmtp_ingest_mtp_rows(
                                         engine->last_layer_dX(),
@@ -5316,6 +5496,7 @@ int main(int argc, char** argv) {
                                     n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, T_verify);
                                 dmtp_kv_len = rel_pos0 + n_commit;
                                 pending_dmtp_taps_n = 0;
+                                pending_dmtp_ctx_precomp = false;
                                 // 2) Eagerly append MTP-T1 KV for `n_commit - 1` intermediate rows `[rel_pos0 .. rel_pos0 + n_commit - 2]`
                                 if (n_commit > 1) {
                                     dmtp_ingest_mtp_rows(
@@ -5331,6 +5512,7 @@ int main(int argc, char** argv) {
                                     nullptr, nullptr,
                                     engine->last_layer_dX(), dmtp_io.d_pending_x_all,
                                     n_commit, T_verify, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                pending_mtp_h_ready = false;
                             }
                             if (!overlap_commit) {
                                 const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;

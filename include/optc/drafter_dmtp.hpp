@@ -470,6 +470,19 @@ inline bool& dmtp_gemv_y2_state() noexcept {
 inline bool dmtp_gemv_y2_enabled() noexcept { return dmtp_gemv_y2_state(); }
 inline void set_dmtp_gemv_y2(bool en) noexcept { dmtp_gemv_y2_state() = en; }
 
+// Wave Y3 (Goal 1a) env switch: Target-Tail `aux_stream` Speculative Draft Overlap (`OPTC_TAIL_DRAFT_OVERLAP_Y2`, default ON = 1)
+inline bool& tail_draft_overlap_y2_state() noexcept {
+    static bool enabled = [] {
+        const char* e = std::getenv("OPTC_TAIL_DRAFT_OVERLAP_Y2");
+        if (e == nullptr || e[0] == '\0') return true;
+        if (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+inline bool tail_draft_overlap_y2_enabled() noexcept { return tail_draft_overlap_y2_state(); }
+inline void set_tail_draft_overlap_y2(bool en) noexcept { tail_draft_overlap_y2_state() = en; }
+
 inline bool dmtp_pdl_supported() noexcept {
     static const bool ok = []() -> bool {
 #if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
@@ -7188,6 +7201,115 @@ inline void launch_dmtp_copy_taps_and_x_for_mtp(
         n_commit, src_T, dst_T, do_taps ? n_taps : 0, H, copy_all_x ? 1 : 0);
 }
 
+// Wave Y3 (Goal 1a): Fused Compute-Engine Handoff Kernel for precomputed target-tail speculative scratch!
+// Copies `n_commit` accepted `d_dmtp_ctx_n_spec_[0..n_commit-1, H]` -> `dst_ctx_n[0..n_commit-1, H]` (5x smaller than 5 taps!)
+// AND `d_mtp_fc_hid_spec_` (`dst_mtp_h[0] <- src[n_commit-1]`, optional `dst_mtp_h[1..n_commit-1] <- src[0..n_commit-2]`)
+// in ONE 5-plane Compute-Engine launch (zero D2D DMA switch!).
+__global__ __launch_bounds__(256, 4)
+void dmtp_copy_spec_ctx_and_h_kernel(
+    const __nv_bfloat16* __restrict__ src_ctx_n,  // nullable [src_T, H]
+    __nv_bfloat16*       __restrict__ dst_ctx_n,  // nullable [dst_T, H]
+    const __nv_bfloat16* __restrict__ src_fc_hid, // nullable [src_T, 4, H]
+    __nv_bfloat16*       __restrict__ dst_mtp_h,  // nullable [dst_T, 4, H]
+    int32_t n_commit, int32_t H, int32_t copy_all_h
+) {
+    const int t     = static_cast<int>(blockIdx.x);
+    const int plane = static_cast<int>(blockIdx.y);
+    if (t >= n_commit) return;
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int chunks = H >> 3;
+    const int ctx_planes = (src_ctx_n != nullptr && dst_ctx_n != nullptr) ? 1 : 0;
+
+    if (plane < ctx_planes) {
+        const auto* src = reinterpret_cast<const uint4*>(src_ctx_n + static_cast<int64_t>(t) * H);
+        auto*       dst = reinterpret_cast<uint4*>(dst_ctx_n + static_cast<int64_t>(t) * H);
+        for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
+        return;
+    }
+
+    const int s = plane - ctx_planes; // 0..3 HC stream slice
+    if (s >= 4 || src_fc_hid == nullptr || dst_mtp_h == nullptr) return;
+    if (!copy_all_h && t > 0) return;
+
+    const int src_row = (t == 0) ? (n_commit - 1) : (t - 1);
+    const auto* src = reinterpret_cast<const uint4*>(
+        src_fc_hid + (static_cast<int64_t>(src_row) * 4 + s) * H);
+    auto* dst = reinterpret_cast<uint4*>(
+        dst_mtp_h + (static_cast<int64_t>(t) * 4 + s) * H);
+    for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
+}
+
+inline void launch_dmtp_copy_spec_ctx_and_h(
+    const __nv_bfloat16* src_ctx_n, __nv_bfloat16* dst_ctx_n,
+    const __nv_bfloat16* src_fc_hid, __nv_bfloat16* dst_mtp_h,
+    int32_t n_commit, int32_t H, bool copy_all_h, cudaStream_t stream
+) {
+    if (n_commit <= 0) return;
+    const bool do_ctx = (src_ctx_n != nullptr && dst_ctx_n != nullptr);
+    const bool do_h   = (src_fc_hid != nullptr && dst_mtp_h != nullptr);
+    if (!do_ctx && !do_h) return;
+    const int32_t grid_x = (do_ctx || copy_all_h) ? n_commit : 1;
+    const int32_t grid_y = (do_ctx ? 1 : 0) + (do_h ? 4 : 0);
+    dmtp_copy_spec_ctx_and_h_kernel<<<dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y)), 256, 0, stream>>>(
+        do_ctx ? src_ctx_n : nullptr, do_ctx ? dst_ctx_n : nullptr,
+        do_h ? src_fc_hid : nullptr, do_h ? dst_mtp_h : nullptr,
+        n_commit, H, copy_all_h ? 1 : 0);
+}
+
+// Wave Y3 (Goal 1a): Fused Tree Winning-Path Gather for precomputed `d_dmtp_ctx_n_spec_` + `d_mtp_fc_hid_spec_`!
+__global__ __launch_bounds__(256, 4)
+void dmtp_gather_tree_spec_ctx_and_h_kernel(
+    const __nv_bfloat16* __restrict__ src_ctx_n,  // nullable [T_tree, H]
+    __nv_bfloat16*       __restrict__ dst_ctx_n,  // nullable [dst_T, H]
+    const __nv_bfloat16* __restrict__ src_fc_hid, // nullable [T_tree, 4, H]
+    __nv_bfloat16*       __restrict__ dst_mtp_h,  // nullable [dst_T, 4, H]
+    DmtpWinNodes16 win,
+    int32_t n_commit, int32_t H, int32_t copy_all_h
+) {
+    const int t     = static_cast<int>(blockIdx.x);
+    const int plane = static_cast<int>(blockIdx.y);
+    if (t >= n_commit) return;
+    const int tid    = static_cast<int>(threadIdx.x);
+    const int chunks = H >> 3;
+    const int ctx_planes = (src_ctx_n != nullptr && dst_ctx_n != nullptr) ? 1 : 0;
+
+    if (plane < ctx_planes) {
+        const int src_node = win.nodes[t];
+        const auto* src = reinterpret_cast<const uint4*>(src_ctx_n + static_cast<int64_t>(src_node) * H);
+        auto*       dst = reinterpret_cast<uint4*>(dst_ctx_n + static_cast<int64_t>(t) * H);
+        for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
+        return;
+    }
+
+    const int s = plane - ctx_planes;
+    if (s >= 4 || src_fc_hid == nullptr || dst_mtp_h == nullptr) return;
+    if (!copy_all_h && t > 0) return;
+
+    const int src_node = (t == 0) ? win.nodes[n_commit - 1] : win.nodes[t - 1];
+    const auto* src = reinterpret_cast<const uint4*>(
+        src_fc_hid + (static_cast<int64_t>(src_node) * 4 + s) * H);
+    auto* dst = reinterpret_cast<uint4*>(
+        dst_mtp_h + (static_cast<int64_t>(t) * 4 + s) * H);
+    for (int c = tid; c < chunks; c += 256) dst[c] = src[c];
+}
+
+inline void launch_dmtp_gather_tree_spec_ctx_and_h(
+    const __nv_bfloat16* src_ctx_n, __nv_bfloat16* dst_ctx_n,
+    const __nv_bfloat16* src_fc_hid, __nv_bfloat16* dst_mtp_h,
+    const DmtpWinNodes16& win, int32_t n_commit, int32_t H, bool copy_all_h, cudaStream_t stream
+) {
+    if (n_commit <= 0) return;
+    const bool do_ctx = (src_ctx_n != nullptr && dst_ctx_n != nullptr);
+    const bool do_h   = (src_fc_hid != nullptr && dst_mtp_h != nullptr);
+    if (!do_ctx && !do_h) return;
+    const int32_t grid_x = (do_ctx || copy_all_h) ? n_commit : 1;
+    const int32_t grid_y = (do_ctx ? 1 : 0) + (do_h ? 4 : 0);
+    dmtp_gather_tree_spec_ctx_and_h_kernel<<<dim3(static_cast<unsigned>(grid_x), static_cast<unsigned>(grid_y)), 256, 0, stream>>>(
+        do_ctx ? src_ctx_n : nullptr, do_ctx ? dst_ctx_n : nullptr,
+        do_h ? src_fc_hid : nullptr, do_h ? dst_mtp_h : nullptr,
+        win, n_commit, H, copy_all_h ? 1 : 0);
+}
+
 // Wave Q3: Compute-Engine Small Struct / Mapped-IO Copy Kernels (zero WDDM Compute->DMA switches!)
 __global__ __launch_bounds__(128, 1)
 void dmtp_copy_u32_kernel(
@@ -8453,7 +8575,8 @@ public:
         int32_t pos0_host,
         cudaStream_t stream = nullptr,
         bool skip_swa = false,
-        int32_t tap_T = -1
+        int32_t tap_T = -1,
+        bool precomputed_fc_hid = false
     ) {
         if (T <= 0) return;
         const int32_t eff_tap_T = (tap_T > 0) ? tap_T : T;
@@ -8494,7 +8617,116 @@ public:
                     d_x_pre_mixer_Tx4H + static_cast<int64_t>(off) * 4 * H,
                     d_next_tokens + off,
                     d_positions + off,
-                    tc, stream, /*kv_only=*/dmtp::dmtp_kv_only_prefill_enabled());
+                    tc, stream, /*kv_only=*/dmtp::dmtp_kv_only_prefill_enabled(), precomputed_fc_hid);
+            }
+        }
+        cur_kv_len = std::max(cur_kv_len, pos0_host + T);
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave Y3 (Goal 1a): Target-Tail `aux_stream` Speculative Precompute Hooks
+    // ------------------------------------------------------------------------
+    static constexpr int tail_spec_max_T() noexcept { return kTailSpecMaxT_; }
+    const __nv_bfloat16* spec_dmtp_ctx_n_device() const noexcept { return d_dmtp_ctx_n_spec_; }
+    const __nv_bfloat16* spec_mtp_fc_hid_device() const noexcept { return d_mtp_fc_hid_spec_; }
+
+    // 100% read-only & CUDA-Graph-safe speculative scratch pre-computation invoked on engine `st_aux`
+    // right after Layer-39 tap capture, concurrently with Target `LM_HEAD + SAMPLE` (~293 us)!
+    // NEVER mutates committed KV caches, NEVER allocates, NEVER forks internal sub-streams!
+    void tail_spec_precompute(
+        const __nv_bfloat16* d_taps_5xTxH, // [dmtp_n_taps, T, H]
+        const __nv_bfloat16* d_x_Tx4H,     // [T, 4*H]
+        int32_t T,
+        cudaStream_t stream
+    ) {
+        if (T <= 0 || T > kTailSpecMaxT_) return;
+        if (d_taps_5xTxH != nullptr && d_dmtp_ctx_n_spec_ != nullptr) {
+            dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(T), static_cast<unsigned>(dmtp_n_taps)), 256, 0, stream>>>(
+                d_taps_5xTxH, d_dmtp_feat_, T, T, dmtp_n_taps, H);
+            run_linear_(d_dmtp_feat_, dmtp_fc_, d_dmtp_ctx_, T, stream, LinearScratchSlot::Main);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                d_dmtp_ctx_, dmtp_hidden_norm_, d_dmtp_ctx_n_spec_, T, H, rms_norm_eps, stream);
+        }
+        if (d_x_Tx4H != nullptr && d_mtp_fc_hid_spec_ != nullptr) {
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                d_x_Tx4H, mtp_.pre_fc_norm_hidden, d_mtp_hid_n_, T, 4 * H, rms_norm_eps, stream);
+            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_fc_hid_spec_, T * 4, stream, LinearScratchSlot::Main);
+        }
+    }
+
+    // Materialize `dst_ctx_n[0..T-1, H]` from raw `d_taps_5xTxH[5, tap_T, H]` on non-overlapped fallback boundaries.
+    void precompute_dmtp_ctx_n(
+        const __nv_bfloat16* d_taps_5xTxH,
+        __nv_bfloat16*       dst_ctx_n_TxH,
+        int32_t T,
+        int32_t tap_T,
+        cudaStream_t stream
+    ) {
+        if (T <= 0 || d_taps_5xTxH == nullptr || dst_ctx_n_TxH == nullptr) return;
+        const int32_t eff_tap_T = (tap_T > 0) ? tap_T : T;
+        constexpr int32_t kChunk = 64;
+        for (int32_t off = 0; off < T; off += kChunk) {
+            const int32_t tc = std::min(kChunk, T - off);
+            dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(tc), static_cast<unsigned>(dmtp_n_taps)), 256, 0, stream>>>(
+                d_taps_5xTxH + static_cast<int64_t>(off) * H,
+                d_dmtp_feat_, tc, eff_tap_T, dmtp_n_taps, H);
+            run_linear_(d_dmtp_feat_, dmtp_fc_, d_dmtp_ctx_, tc, stream, LinearScratchSlot::Main);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                d_dmtp_ctx_, dmtp_hidden_norm_,
+                dst_ctx_n_TxH + static_cast<size_t>(off) * H,
+                tc, H, rms_norm_eps, stream);
+        }
+    }
+
+    // Materialize `dst_fc_hid[0..T-1, 4*H]` from raw target `src_x[0..T-1, 4*H]` on cold/non-spec boundaries
+    // (prefill end, prefix-cache restore, SAM round, T=1 fallback, think-wrap inject).
+    void precompute_mtp_fc_hidden(
+        const __nv_bfloat16* src_x_Tx4H,
+        __nv_bfloat16*       dst_fc_hid_Tx4H,
+        int32_t T,
+        cudaStream_t stream
+    ) {
+        if (T <= 0 || src_x_Tx4H == nullptr || dst_fc_hid_Tx4H == nullptr) return;
+        constexpr int32_t kChunk = 64;
+        for (int32_t off = 0; off < T; off += kChunk) {
+            const int32_t tc = std::min(kChunk, T - off);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                src_x_Tx4H + static_cast<size_t>(off) * 4 * H,
+                mtp_.pre_fc_norm_hidden, d_mtp_hid_n_, tc, 4 * H, rms_norm_eps, stream);
+            run_linear_(
+                d_mtp_hid_n_, mtp_.fc_hidden,
+                dst_fc_hid_Tx4H + static_cast<size_t>(off) * 4 * H,
+                tc * 4, stream, LinearScratchSlot::Main);
+        }
+    }
+
+    // Flush precomputed `d_ctx_n[0..T-1, H]` directly into 5L DMTP KV caches (skips repack + fc + hidden_norm).
+    void ingest_precomputed_dmtp_ctx_n(
+        const __nv_bfloat16* d_ctx_n_TxH,
+        int32_t T,
+        int32_t pos0_host,
+        cudaStream_t stream,
+        bool skip_swa = false
+    ) {
+        if (T <= 0 || d_ctx_n_TxH == nullptr) return;
+        constexpr int32_t kMaxChunkT = 256;
+        for (int32_t off = 0; off < T; off += kMaxChunkT) {
+            const int32_t tc = std::min(kMaxChunkT, T - off);
+            const __nv_bfloat16* src = d_ctx_n_TxH + static_cast<size_t>(off) * H;
+            if (chain2_enabled && d_chain2_last_ctx_n_ != nullptr) {
+                dmtp::dmtp_chain2_copy_last_ctx_row_kernel<<<1, 256, 0, stream>>>(
+                    src, nullptr, tc - 1, d_chain2_last_ctx_n_, H);
+            }
+            for (int l = 0; l < dmtp_num_layers; ++l) {
+                const bool ring = (l + 1 < dmtp_num_layers);
+                if (ring && skip_swa) continue;
+                run_linear_(src, dmtp_layers_[static_cast<size_t>(l)].kv_slice, d_dmtp_ctx_kv_, tc, stream);
+                dmtp::launch_dmtp_ctx_kv_write(
+                    d_dmtp_ctx_kv_, dmtp_layers_[static_cast<size_t>(l)].k_norm,
+                    nullptr, nullptr, tc, 0, pos0_host + off,
+                    ring ? (dmtp::kDmtpRing - 1) : 0x7fffffff,
+                    d_dmtp_k_[l], d_dmtp_v_[l], stream,
+                    ring ? nullptr : (dmtp_full_fp8 ? d_dmtp_full_scales_ : nullptr));
             }
         }
         cur_kv_len = std::max(cur_kv_len, pos0_host + T);
@@ -8528,13 +8760,16 @@ public:
         const int32_t*                  d_valid_mtp = nullptr,          // Wave G2b: nullable [1] 0..7 valid pending MTP rows
         dmtp::DmtpTreeExtras*           d_tree_extras_out = nullptr,    // Wave G4: nullable tree candidate extras
         int32_t                         block_size_override = 0,        // Wave S2: optional M=8 runtime override on B=16 weights!
-        bool                            capture_chain2_bridge = false   // Arch A probe (OPTC_DMTP_CHAIN2=1 only!)
+        bool                            capture_chain2_bridge = false,  // Arch A probe (OPTC_DMTP_CHAIN2=1 only!)
+        bool                            precomputed_tail_spec = false   // Wave Y3: d_taps_verify is [T_taps, H] ctx_n & d_x is precomputed fc_hidden!
     ) {
         const bool use_aux = aux_overlap_enabled && (st_aux_ != nullptr);
 
         // 0) Optional verify-step DMTP context tap materialization (CUDA-graph safe!)
         //    When `aux_overlap_enabled`, overlaps on dedicated `st_taps_` concurrently with
         //    MTP-T1 + T1 proposal + conditioner + block embed, joining right BEFORE DMTP 5L!
+        //    Wave Y3: When `precomputed_tail_spec == true`, `d_taps_verify` already holds `ctx_n[T_taps, H]`
+        //    computed on target `st_aux` behind `LM_HEAD + SAMPLE` -> skips repack + 10.5 MB dmtp_fc + hidden_norm!
         bool taps_on_aux = false;
         if (d_taps_verify != nullptr && T_taps > 0) {
             taps_on_aux = aux_overlap_enabled && (st_taps_ != nullptr) && (T_taps <= kMaxTapsScratchT_);
@@ -8544,18 +8779,23 @@ public:
                 OPTC_CK(cudaEventRecord(ev_taps_fork_, stream));
                 OPTC_CK(cudaStreamWaitEvent(st_taps_, ev_taps_fork_, 0));
             }
-            dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(T_taps), static_cast<unsigned>(dmtp_n_taps)), 256, 0, taps_st>>>(
-                d_taps_verify, d_dmtp_feat_, T_taps, T_taps, dmtp_n_taps, H);
-            run_linear_(d_dmtp_feat_, dmtp_fc_, d_dmtp_ctx_, T_taps, taps_st, taps_slot);
-            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
-                d_dmtp_ctx_, dmtp_hidden_norm_, d_dmtp_ctx_n_, T_taps, H, rms_norm_eps, taps_st);
+            const __nv_bfloat16* ctx_n_src = d_dmtp_ctx_n_;
+            if (precomputed_tail_spec) {
+                ctx_n_src = d_taps_verify;
+            } else {
+                dmtp::dmtp_repack_taps_kernel<<<dim3(static_cast<unsigned>(T_taps), static_cast<unsigned>(dmtp_n_taps)), 256, 0, taps_st>>>(
+                    d_taps_verify, d_dmtp_feat_, T_taps, T_taps, dmtp_n_taps, H);
+                run_linear_(d_dmtp_feat_, dmtp_fc_, d_dmtp_ctx_, T_taps, taps_st, taps_slot);
+                dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                    d_dmtp_ctx_, dmtp_hidden_norm_, d_dmtp_ctx_n_, T_taps, H, rms_norm_eps, taps_st);
+            }
             if (capture_chain2_bridge && chain2_enabled && d_chain2_last_ctx_n_ != nullptr) {
                 dmtp::dmtp_chain2_copy_last_ctx_row_kernel<<<1, 256, 0, taps_st>>>(
-                    d_dmtp_ctx_n_, d_valid_taps, T_taps - 1, d_chain2_last_ctx_n_, H);
+                    ctx_n_src, d_valid_taps, T_taps - 1, d_chain2_last_ctx_n_, H);
             }
             for (int l = 0; l < dmtp_num_layers; ++l) {
                 const bool ring = (l + 1 < dmtp_num_layers);
-                run_linear_(d_dmtp_ctx_n_, dmtp_layers_[static_cast<size_t>(l)].kv_slice, d_dmtp_ctx_kv_, T_taps, taps_st, taps_slot);
+                run_linear_(ctx_n_src, dmtp_layers_[static_cast<size_t>(l)].kv_slice, d_dmtp_ctx_kv_, T_taps, taps_st, taps_slot);
                 dmtp::launch_dmtp_ctx_kv_write(
                     d_dmtp_ctx_kv_, dmtp_layers_[static_cast<size_t>(l)].k_norm,
                     d_pos0_dev, d_valid_taps, T_taps, 0, 0,
@@ -8573,9 +8813,9 @@ public:
         //     intermediate MTP-KV rows with row-0 anchor in ONE shared-weight front-end pass inside the graph!)
         if (d_pending_x_all_8x4H != nullptr && d_mtp_toks_8 != nullptr &&
             d_mtp_pos_8 != nullptr && d_valid_mtp != nullptr) {
-            run_mtp_single_step_batched_(d_pending_x_all_8x4H, d_mtp_toks_8, d_mtp_pos_8, d_valid_mtp, stream);
+            run_mtp_single_step_batched_(d_pending_x_all_8x4H, d_mtp_toks_8, d_mtp_pos_8, d_valid_mtp, stream, precomputed_tail_spec);
         } else {
-            run_mtp_single_step_(d_x_pre_mixer_4H, d_anchor_tok, d_pos_mtp, stream);
+            run_mtp_single_step_(d_x_pre_mixer_4H, d_anchor_tok, d_pos_mtp, stream, precomputed_tail_spec);
         }
 
         // 2+3) Overlap MTP Prefix Conditioner (+ Wave W2 OOV Supp!) (`st_aux_`) || T1 proposal + `dmtp_t1_select` (`stream`)
@@ -9520,6 +9760,10 @@ private:
     __nv_bfloat16* d_dmtp_ctx_      = nullptr; // [kMaxChunkT, H]
     __nv_bfloat16* d_dmtp_ctx_n_    = nullptr; // [kMaxChunkT, H]
     __nv_bfloat16* d_dmtp_ctx_kv_   = nullptr; // [kMaxChunkT, 2*512]
+    // Wave Y3 (Goal 1a): Fixed-address read-only speculative tail scratch (written on target `st_aux` behind LM_HEAD+SAMPLE)
+    static constexpr int kTailSpecMaxT_ = 32;
+    __nv_bfloat16* d_dmtp_ctx_n_spec_ = nullptr; // [kTailSpecMaxT_, H]
+    __nv_bfloat16* d_mtp_fc_hid_spec_ = nullptr; // [kTailSpecMaxT_, 4*H]
     __nv_bfloat16* d_cond_norm_     = nullptr; // [H]
     __nv_bfloat16* d_cond_r_        = nullptr; // [256]
     __nv_bfloat16* d_cond_delta_    = nullptr; // [H]
@@ -9670,6 +9914,10 @@ private:
         d_dmtp_ctx_     = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kMaxChunkT_) * H);
         d_dmtp_ctx_n_   = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kMaxChunkT_) * H);
         d_dmtp_ctx_kv_  = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kMaxChunkT_) * 2 * dmtp::kDmtpKvDim);
+        d_dmtp_ctx_n_spec_ = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kTailSpecMaxT_) * H);
+        d_mtp_fc_hid_spec_ = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kTailSpecMaxT_) * 4 * H);
+        OPTC_CK(cudaMemsetAsync(d_dmtp_ctx_n_spec_, 0, static_cast<size_t>(kTailSpecMaxT_) * H * sizeof(__nv_bfloat16), stream));
+        OPTC_CK(cudaMemsetAsync(d_mtp_fc_hid_spec_, 0, static_cast<size_t>(kTailSpecMaxT_) * 4 * H * sizeof(__nv_bfloat16), stream));
         d_cond_norm_    = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(H));
         d_cond_r_       = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(dmtp_cond_rank));
         d_cond_delta_   = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(H));
@@ -9871,12 +10119,13 @@ private:
     // and 4 indexer Q-heads (5x smaller indexer proj), producing 100% bit-exact KV & indexer caches!
     void run_mtp_kv_prep_(
         const __nv_bfloat16* d_x_pre_mixer, const int32_t* d_tokens, const int32_t* d_positions,
-        int32_t T, cudaStream_t stream, bool kv_only = false
+        int32_t T, cudaStream_t stream, bool kv_only = false, bool precomputed_fc_hid = false
     ) {
         const bool use_aux = aux_overlap_enabled && (st_aux_ != nullptr);
 
         // 1) Front-end norms & projections: overlap `fc_embedding` (`stream`) || `fc_hidden` (`st_aux_`)
-        if (use_aux) {
+        //    Wave Y3: When `precomputed_fc_hid == true`, `d_x_pre_mixer` already holds `fc_hidden(pre_fc_norm_hidden(dX))`!
+        if (!precomputed_fc_hid && use_aux) {
             OPTC_CK(cudaEventRecord(ev_fork_, stream));
             OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_fork_, 0));
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
@@ -9891,7 +10140,10 @@ private:
             d_mtp_emb_, mtp_.pre_fc_norm_embedding, d_mtp_emb_n_, T, H, rms_norm_eps, stream);
         run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T, stream, LinearScratchSlot::Main);
 
-        if (use_aux) {
+        const __nv_bfloat16* h_ptr = d_mtp_h_;
+        if (precomputed_fc_hid) {
+            h_ptr = d_x_pre_mixer;
+        } else if (use_aux) {
             OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
         } else {
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
@@ -9900,7 +10152,7 @@ private:
         }
 
         // Broadcast merge: `X_mtp[t, s, d] = bf16(h[t, s, d] + e[t, d])`
-        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(d_mtp_h_, d_mtp_e_, d_mtp_X_, T, H, stream);
+        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(h_ptr, d_mtp_e_, d_mtp_X_, T, H, stream);
 
         // 2) Attn HC readout -> overlap (`qsa_q_gate + kv + scatter` on `stream`) || (`idx_qk + norm_rope + pack` on `st_aux_`)
         run_hc_readout_<false>(d_mtp_X_, nullptr, nullptr, mtp_.attn_hc, d_mtp_inj_, d_mtp_mix_, T, stream);
@@ -9959,15 +10211,16 @@ private:
     // up to 7 device-masked pending intermediate rows, followed by exact row-0 FlashDecode + MoE -> `d_h_mtp_`).
     void run_mtp_single_step_batched_(
         const __nv_bfloat16* d_x_all_8x4H, const int32_t* d_toks_8, const int32_t* d_pos_8,
-        const int32_t* d_valid_mtp, cudaStream_t stream
+        const int32_t* d_valid_mtp, cudaStream_t stream, bool precomputed_fc_hid = false
     ) {
         const int32_t T_bat  = dmtp_block_size; // 8 for B=8, 16 for B=16: row 0 = anchor, rows 1..T_bat-1 = pending intermediate
         const int32_t T_prev = T_bat - 1;       // 7 for B=8, 15 for B=16
         const bool use_aux = aux_overlap_enabled && (st_aux_ != nullptr);
         const int C_kv = mtp_qsa_kv_heads * mtp_qsa_head_dim;
 
-        // 1) Shared-weight front-end for all 8 rows (100% weight HBM reuse across anchor + pending MTP rows!)
-        if (use_aux) {
+        // 1) Shared-weight front-end for all 8/16 rows (100% weight HBM reuse across anchor + pending MTP rows!)
+        //    Wave Y3: When `precomputed_fc_hid == true`, `d_x_all_8x4H` already holds `fc_hidden` from target `st_aux`!
+        if (!precomputed_fc_hid && use_aux) {
             OPTC_CK(cudaEventRecord(ev_fork_, stream));
             OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_fork_, 0));
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
@@ -9982,7 +10235,10 @@ private:
             d_mtp_emb_, mtp_.pre_fc_norm_embedding, d_mtp_emb_n_, T_bat, H, rms_norm_eps, stream);
         run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T_bat, stream, LinearScratchSlot::Main);
 
-        if (use_aux) {
+        const __nv_bfloat16* h_ptr = d_mtp_h_;
+        if (precomputed_fc_hid) {
+            h_ptr = d_x_all_8x4H;
+        } else if (use_aux) {
             OPTC_CK(cudaStreamWaitEvent(stream, ev_join_, 0));
         } else {
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
@@ -9990,7 +10246,7 @@ private:
             run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, stream, LinearScratchSlot::Main, d_valid_mtp);
         }
 
-        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(d_mtp_h_, d_mtp_e_, d_mtp_X_, T_bat, H, stream);
+        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(h_ptr, d_mtp_e_, d_mtp_X_, T_bat, H, stream);
         run_hc_readout_<false>(d_mtp_X_, nullptr, nullptr, mtp_.attn_hc, d_mtp_inj_, d_mtp_mix_, T_bat, stream);
 
         // 2) Indexer QK (`T=8/16` shared-weight proj on `st_aux_`): row-0 Q+K + masked rows 1..T_prev K + contiguous block pack
@@ -10044,9 +10300,10 @@ private:
 
     // MTP-T1 Single-Token Full Forward -> `d_h_mtp_` [1, H]
     void run_mtp_single_step_(
-        const __nv_bfloat16* d_x_pre_mixer_4H, const int32_t* d_anchor_tok, const int32_t* d_pos_mtp, cudaStream_t stream
+        const __nv_bfloat16* d_x_pre_mixer_4H, const int32_t* d_anchor_tok, const int32_t* d_pos_mtp,
+        cudaStream_t stream, bool precomputed_fc_hid = false
     ) {
-        run_mtp_kv_prep_(d_x_pre_mixer_4H, d_anchor_tok, d_pos_mtp, 1, stream, /*kv_only=*/false);
+        run_mtp_kv_prep_(d_x_pre_mixer_4H, d_anchor_tok, d_pos_mtp, 1, stream, /*kv_only=*/false, precomputed_fc_hid);
         run_mtp_single_step_tail_(d_pos_mtp, stream);
     }
 
