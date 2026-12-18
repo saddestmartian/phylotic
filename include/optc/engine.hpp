@@ -2001,6 +2001,9 @@ public:
     cudaStream_t st_aux  = nullptr;
     cudaEvent_t  ev_fork = nullptr;
     cudaEvent_t  ev_join = nullptr;
+    // Wave Y4a: Double-buffered GDN Stage 1(s+1) || Stage 2(s) pipeline events (CUDA-Graph safe)
+    cudaEvent_t  ev_gdn_s1_done[2]   = {nullptr, nullptr};
+    cudaEvent_t  ev_gdn_slot_free[2] = {nullptr, nullptr};
 
     // Wave E1: Dedicated non-blocking stream + events for COMMIT || DRAFT overlap
     cudaStream_t st_commit      = nullptr;
@@ -2113,7 +2116,10 @@ public:
     int  tail_draft_hook_max_T = 0;              // >0 caps which T buckets fork `tail_draft_hook` (0 = any T <= tap_buf_cap)
     void* gdn_tc_ws = nullptr;                   // Tensor-Core chunk-parallel GDN prefill workspace
     int gdn_tc_max_T = 0;
-    int gdn_tc_ws_max_T = 0;                     // Right-sized GDN v2 workspace token cap (e.g., T_sub=1024 for L2 pinning & 8K chunks!)
+    int gdn_tc_ws_max_T = 0;                     // Right-sized GDN v2 workspace token cap (default T_sub=2048)
+    int gdn_tc_ws_slots = 1;                     // Wave Y4a: 2 when double-buffered S1||S2 overlap enabled, else 1
+    size_t gdn_tc_ws_slot_bytes = 0;             // 256B-aligned per-slot workspace stride in bytes
+    size_t gdn_qkv_slot_elems = 0;               // Per-slot Q/K/V element stride inside dQsaBuf
     float *dInjZero = nullptr, *dHcInj = nullptr, *dHcInj_alt = nullptr, *dDec = nullptr, *dBeta = nullptr;
     uint32_t *dHcSplitkDone = nullptr; // [32] non-aliased self-resetting per-bx finish counter for fused HC split-K epilogue!
     uint32_t *dSplitKDone_main = nullptr; // [256] self-resetting Wave 2A split-K turnstile counters (st_main)
@@ -2411,6 +2417,10 @@ public:
         OPTC_CK(cudaStreamCreate(&st_aux));
         OPTC_CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_gdn_s1_done[0],   cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_gdn_s1_done[1],   cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_gdn_slot_free[0], cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_gdn_slot_free[1], cudaEventDisableTiming));
         OPTC_CK(cudaStreamCreateWithFlags(&st_commit, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_fork, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_done, cudaEventDisableTiming));
@@ -2544,6 +2554,10 @@ public:
         if (ev_commit_fork) cudaEventDestroy(ev_commit_fork);
         if (ev_commit_done) cudaEventDestroy(ev_commit_done);
         if (st_commit)      cudaStreamDestroy(st_commit);
+        if (ev_gdn_s1_done[0])   cudaEventDestroy(ev_gdn_s1_done[0]);
+        if (ev_gdn_s1_done[1])   cudaEventDestroy(ev_gdn_s1_done[1]);
+        if (ev_gdn_slot_free[0]) cudaEventDestroy(ev_gdn_slot_free[0]);
+        if (ev_gdn_slot_free[1]) cudaEventDestroy(ev_gdn_slot_free[1]);
         if (ev_fork) cudaEventDestroy(ev_fork);
         if (ev_join) cudaEventDestroy(ev_join);
         if (st_main) cudaStreamDestroy(st_main);
@@ -3249,14 +3263,19 @@ public:
         if (has_fp8_dense) {
             rt.allocate_fp8_dense_scratch(alloc_T, max_rot, std::max(H, s.shared_intermediate));
         }
-        // Wave H (#2a + #4a): Right-size GDN v2 workspace to L2-pinned `T_sub` (default 1024 -> 4x-8x smaller!)
+        // Wave H (#2a + #4a) + Wave Y4a: Right-size GDN v2 workspace to `T_sub` (default 2048);
+        // when `OPTC_GDN_S1S2_OVERLAP_Y4` is active and `gdn_ws_T < max_tc_prefill_T`, allocate 2 ping-pong slots
+        // for Q/K/V and W/P/U/G (at T_sub=2048, 2 slots = exact same VRAM footprint as single-buffered T_sub=4096!).
         const int env_gdn_tsub = kernels::optc_gdn_prefill_tsub();
         const bool will_use_gdn_v2 = (max_tc_prefill_T >= 128 && s.gdn_head_dim == 128);
         const int gdn_ws_T = (max_tc_prefill_T >= 64)
             ? ((will_use_gdn_v2 && env_gdn_tsub > 0) ? std::min(max_tc_prefill_T, std::max(128, env_gdn_tsub)) : max_tc_prefill_T)
             : 0;
+        const bool want_gdn_db = will_use_gdn_v2 && kernels::optc_gdn_s1s2_overlap_y4() && (gdn_ws_T < max_tc_prefill_T);
+        const int gdn_db_slots = want_gdn_db ? 2 : 1;
+        const size_t gdn_qkv_slot_n = will_use_gdn_v2 ? (static_cast<size_t>(gdn_ws_T) * C_qkv) : 0;
         const size_t qsa_buf_gdn_elems = will_use_gdn_v2
-            ? std::max(static_cast<size_t>(gdn_ws_T) * C_qkv,
+            ? std::max(static_cast<size_t>(gdn_db_slots) * gdn_qkv_slot_n,
                        static_cast<size_t>(std::min(alloc_T, 128)) * (C_qkv + C_z))
             : static_cast<size_t>(alloc_T) * (C_qkv + C_z);
         const size_t qsa_buf_elems = std::max(
@@ -3423,9 +3442,12 @@ public:
         const size_t b_po = static_cast<size_t>(flash_dec_T) * s.qsa_q_heads * kernels::kQsaFlashSplits * s.qsa_head_dim * sizeof(float);
         const size_t pm_pl_po_bytes = align256(b_pm) + align256(b_pl) + align256(b_po);
 
+        const size_t gdn_v2_slot_bytes = (max_tc_prefill_T >= 64 && will_use_gdn_v2)
+            ? align256(kernels::gdn_ck64_v2_workspace_bytes(gdn_ws_T, s.gdn_v_heads))
+            : 0;
         const size_t gdn_ws_bytes = (max_tc_prefill_T >= 64)
             ? (will_use_gdn_v2
-                ? std::max(kernels::gdn_ck64_v2_workspace_bytes(gdn_ws_T, s.gdn_v_heads),
+                ? std::max(static_cast<size_t>(gdn_db_slots) * gdn_v2_slot_bytes,
                            kernels::gdn_tc_prefill_workspace_bytes(std::min(max_tc_prefill_T, 127), s.gdn_v_heads))
                 : kernels::gdn_tc_prefill_workspace_bytes(max_tc_prefill_T, s.gdn_v_heads))
             : 0;
@@ -3451,9 +3473,12 @@ public:
             dPo = static_cast<float*>(carve_ptr(cur, b_po));
         }
         if (max_tc_prefill_T >= 64) {
-            gdn_tc_max_T    = max_tc_prefill_T;
-            gdn_tc_ws_max_T = gdn_ws_T;
-            gdn_tc_ws       = pool_phase;
+            gdn_tc_max_T         = max_tc_prefill_T;
+            gdn_tc_ws_max_T      = gdn_ws_T;
+            gdn_tc_ws            = pool_phase;
+            gdn_tc_ws_slots      = gdn_db_slots;
+            gdn_tc_ws_slot_bytes = gdn_v2_slot_bytes;
+            gdn_qkv_slot_elems   = gdn_qkv_slot_n;
             rt.allocate_moe_tc_prefill_scratch(max_tc_prefill_T, 8, pool_phase, phase_ws_bytes);
         }
 
@@ -5869,55 +5894,121 @@ public:
                     const float fp8_inv_max = 1.0f / kernels::optc_fp8_prefill_act_max();
                     const bool use_sig = (s.output_gate == OutputGateType::SIGMOID);
 
-                    for (int t_off = 0; t_off < T; t_off += t_sub) {
-                        const int len_sub = std::min(t_sub, T - t_off);
-                        auto* dQ_sub = dQsaBuf;
-                        auto* dK_sub = dQ_sub + static_cast<size_t>(len_sub) * C_k;
-                        auto* dV_sub = dK_sub + static_cast<size_t>(len_sub) * C_k;
+                    const int n_sub = (T + t_sub - 1) / t_sub;
+                    const bool use_gdn_overlap = kernels::optc_gdn_s1s2_overlap_y4()
+                                              && use_dual
+                                              && (n_sub >= 2)
+                                              && (gdn_tc_ws_slots >= 2)
+                                              && (gdn_tc_ws_slot_bytes > 0)
+                                              && (gdn_qkv_slot_elems >= static_cast<size_t>(t_sub) * C_qkv);
 
+                    auto launch_conv_sub = [&](int t_off_c, int len_c, __nv_bfloat16* dQ_c, __nv_bfloat16* dK_c, __nv_bfloat16* dV_c, cudaStream_t st_c) {
                         if (use_w3d_gdn_conv_v3 && T >= 512) {
                             kernels::launch_gdn_conv1d_silu_qkv_l2norm_v3(
-                                dTmp, gdn_conv[gi], lw.gdn_conv_w, dQ_sub, dK_sub, dV_sub,
-                                t_off, len_sub, s.gdn_k_heads, s.gdn_v_heads, st_main);
+                                dTmp, gdn_conv[gi], lw.gdn_conv_w, dQ_c, dK_c, dV_c,
+                                t_off_c, len_c, s.gdn_k_heads, s.gdn_v_heads, st_c);
                         } else {
-                            kernels::gdn_conv1d_silu_qkv_l2norm_v2_kernel<<<dim3((n_qkv_heads + 3) / 4, (len_sub + 63) / 64), 128, 0, st_main>>>(
-                                dTmp, gdn_conv[gi], lw.gdn_conv_w, dQ_sub, dK_sub, dV_sub,
-                                t_off, len_sub, s.gdn_k_heads, s.gdn_v_heads);
+                            kernels::gdn_conv1d_silu_qkv_l2norm_v2_kernel<<<dim3((n_qkv_heads + 3) / 4, (len_c + 63) / 64), 128, 0, st_c>>>(
+                                dTmp, gdn_conv[gi], lw.gdn_conv_w, dQ_c, dK_c, dV_c,
+                                t_off_c, len_c, s.gdn_k_heads, s.gdn_v_heads);
                         }
+                    };
 
-                        // Join fused a/b gate from st_aux right before sub-chunk 0's Stage 1 (overlaps a/b with qkvz + conv1d[0]!)
-                        if (t_off == 0 && use_dual) {
-                            OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
-                        }
-
-                        __nv_bfloat16* st_upd = (t_off + len_sub == T) ? gdn_conv[gi] : nullptr;
+                    auto launch_wy_phase = [&](int t_off_c, int len_c, int slot_c, int phase_c, cudaStream_t st_c) {
+                        auto* qkv_base = dQsaBuf + static_cast<size_t>(slot_c) * gdn_qkv_slot_elems;
+                        auto* dQ_sub = qkv_base;
+                        auto* dK_sub = dQ_sub + static_cast<size_t>(len_c) * C_k;
+                        auto* dV_sub = dK_sub + static_cast<size_t>(len_c) * C_k;
+                        void* ws_sub = static_cast<uint8_t*>(gdn_tc_ws) + static_cast<size_t>(slot_c) * gdn_tc_ws_slot_bytes;
+                        __nv_bfloat16* st_upd = (t_off_c + len_c == T) ? gdn_conv[gi] : nullptr;
                         __nv_bfloat16* y_rot_sub = (emit_gdn_q8 || emit_gdn_mxf4 || emit_gdn_fp8)
-                            ? nullptr : (dAttnRot + static_cast<size_t>(t_off) * C_v);
-                        int8_t*   y_q8_sub   = emit_gdn_q8   ? (pq8_main + static_cast<size_t>(t_off) * C_v) : nullptr;
-                        float*    y_sc_sub   = emit_gdn_q8   ? (psc_main + static_cast<size_t>(t_off)) : nullptr;
-                        uint32_t* y_mxf4_q4  = emit_gdn_mxf4 ? (rt.scratch.mxf4_x_q4_main + static_cast<size_t>(t_off) * (C_v >> 3)) : nullptr;
-                        uint8_t*  y_mxf4_s1  = emit_gdn_mxf4 ? (rt.scratch.mxf4_x_s1_main + static_cast<size_t>(t_off) * (C_v >> 4)) : nullptr;
-                        uint8_t*  y_fp8_sub  = emit_gdn_fp8  ? (rt.scratch.fp8_x_main + static_cast<size_t>(t_off) * C_v) : nullptr;
-                        float*    y_fp8s_sub = emit_gdn_fp8  ? (rt.scratch.fp8_xsc_main + static_cast<size_t>(t_off)) : nullptr;
+                            ? nullptr : (dAttnRot + static_cast<size_t>(t_off_c) * C_v);
+                        int8_t*   y_q8_sub   = emit_gdn_q8   ? (pq8_main + static_cast<size_t>(t_off_c) * C_v) : nullptr;
+                        float*    y_sc_sub   = emit_gdn_q8   ? (psc_main + static_cast<size_t>(t_off_c)) : nullptr;
+                        uint32_t* y_mxf4_q4  = emit_gdn_mxf4 ? (rt.scratch.mxf4_x_q4_main + static_cast<size_t>(t_off_c) * (C_v >> 3)) : nullptr;
+                        uint8_t*  y_mxf4_s1  = emit_gdn_mxf4 ? (rt.scratch.mxf4_x_s1_main + static_cast<size_t>(t_off_c) * (C_v >> 4)) : nullptr;
+                        uint8_t*  y_fp8_sub  = emit_gdn_fp8  ? (rt.scratch.fp8_x_main + static_cast<size_t>(t_off_c) * C_v) : nullptr;
+                        float*    y_fp8s_sub = emit_gdn_fp8  ? (rt.scratch.fp8_xsc_main + static_cast<size_t>(t_off_c)) : nullptr;
 
                         if (use_dv16) {
                             kernels::launch_gdn_wy_ck64_v2_norm_gate_h64<16>(
-                                gdn_S[gi], gdn_tc_ws, dTmp, st_upd, dQ_sub, dK_sub, dV_sub,
-                                dec_dst + static_cast<size_t>(t_off) * s.gdn_v_heads,
-                                beta_dst + static_cast<size_t>(t_off) * s.gdn_v_heads,
+                                gdn_S[gi], ws_sub, dTmp, st_upd, dQ_sub, dK_sub, dV_sub,
+                                dec_dst + static_cast<size_t>(t_off_c) * s.gdn_v_heads,
+                                beta_dst + static_cast<size_t>(t_off_c) * s.gdn_v_heads,
                                 lw.gdn_norm_w, dTmp2, y_rot_sub,
-                                len_sub, s.gdn_k_heads, s.gdn_v_heads, use_sig, st_main,
+                                len_c, s.gdn_k_heads, s.gdn_v_heads, use_sig, st_c,
                                 y_q8_sub, y_sc_sub, y_mxf4_q4, y_mxf4_s1, y_fp8_sub, y_fp8s_sub, fp8_inv_max,
-                                t_off, T);
+                                t_off_c, T, -1, -1, -1, -1, -1, phase_c);
                         } else {
                             kernels::launch_gdn_wy_ck64_v2_norm_gate_h64<32>(
-                                gdn_S[gi], gdn_tc_ws, dTmp, st_upd, dQ_sub, dK_sub, dV_sub,
-                                dec_dst + static_cast<size_t>(t_off) * s.gdn_v_heads,
-                                beta_dst + static_cast<size_t>(t_off) * s.gdn_v_heads,
+                                gdn_S[gi], ws_sub, dTmp, st_upd, dQ_sub, dK_sub, dV_sub,
+                                dec_dst + static_cast<size_t>(t_off_c) * s.gdn_v_heads,
+                                beta_dst + static_cast<size_t>(t_off_c) * s.gdn_v_heads,
                                 lw.gdn_norm_w, dTmp2, y_rot_sub,
-                                len_sub, s.gdn_k_heads, s.gdn_v_heads, use_sig, st_main,
+                                len_c, s.gdn_k_heads, s.gdn_v_heads, use_sig, st_c,
                                 y_q8_sub, y_sc_sub, y_mxf4_q4, y_mxf4_s1, y_fp8_sub, y_fp8s_sub, fp8_inv_max,
-                                t_off, T);
+                                t_off_c, T, -1, -1, -1, -1, -1, phase_c);
+                        }
+                    };
+
+                    if (use_gdn_overlap) {
+                        // Wave Y4a: Double-buffered software pipeline — conv1d(s+1) + Stage 1(s+1) on st_aux
+                        // overlap with Stage 2(s) + norm_gate(s) on st_main (100% CUDA-Graph safe, bit-exact).
+                        const int len0 = std::min(t_sub, T);
+                        auto* q0 = dQsaBuf;
+                        auto* k0 = q0 + static_cast<size_t>(len0) * C_k;
+                        auto* v0 = k0 + static_cast<size_t>(len0) * C_k;
+                        launch_conv_sub(0, len0, q0, k0, v0, st_main);
+                        OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                        launch_wy_phase(0, len0, 0, /*phase=S1*/1, st_main);
+                        // Signal dTmp ready & S1(0) complete so st_aux can start conv1d(1) + S1(1) into slot 1.
+                        OPTC_CK(cudaEventRecord(ev_gdn_slot_free[1], st_main));
+
+                        for (int sc = 0; sc < n_sub; ++sc) {
+                            const int slot = sc & 1;
+                            const int t_off = sc * t_sub;
+                            const int len_sub = std::min(t_sub, T - t_off);
+
+                            if (sc > 0) {
+                                OPTC_CK(cudaStreamWaitEvent(st_main, ev_gdn_s1_done[slot], 0));
+                            }
+                            // Enqueue critical-path Stage 2(sc) on st_main FIRST so it claims SMs ahead of st_aux!
+                            launch_wy_phase(t_off, len_sub, slot, /*phase=S2*/2, st_main);
+                            if (sc + 2 < n_sub) {
+                                // Q/K/V[slot] & ws[slot] are dead once Stage 2(sc) finishes (norm_gate only reads dTmp2/dTmp).
+                                OPTC_CK(cudaEventRecord(ev_gdn_slot_free[slot], st_main));
+                            }
+
+                            if (sc + 1 < n_sub) {
+                                const int next_slot = (sc + 1) & 1;
+                                const int next_off  = (sc + 1) * t_sub;
+                                const int next_len  = std::min(t_sub, T - next_off);
+                                auto* qn = dQsaBuf + static_cast<size_t>(next_slot) * gdn_qkv_slot_elems;
+                                auto* kn = qn + static_cast<size_t>(next_len) * C_k;
+                                auto* vn = kn + static_cast<size_t>(next_len) * C_k;
+                                OPTC_CK(cudaStreamWaitEvent(st_aux, ev_gdn_slot_free[next_slot], 0));
+                                launch_conv_sub(next_off, next_len, qn, kn, vn, st_aux);
+                                launch_wy_phase(next_off, next_len, next_slot, /*phase=S1*/1, st_aux);
+                                OPTC_CK(cudaEventRecord(ev_gdn_s1_done[next_slot], st_aux));
+                            }
+
+                            launch_wy_phase(t_off, len_sub, slot, /*phase=NG*/3, st_main);
+                        }
+                    } else {
+                        for (int t_off = 0; t_off < T; t_off += t_sub) {
+                            const int len_sub = std::min(t_sub, T - t_off);
+                            auto* dQ_sub = dQsaBuf;
+                            auto* dK_sub = dQ_sub + static_cast<size_t>(len_sub) * C_k;
+                            auto* dV_sub = dK_sub + static_cast<size_t>(len_sub) * C_k;
+
+                            launch_conv_sub(t_off, len_sub, dQ_sub, dK_sub, dV_sub, st_main);
+
+                            // Join fused a/b gate from st_aux right before sub-chunk 0's Stage 1 (overlaps a/b with qkvz + conv1d[0]!)
+                            if (t_off == 0 && use_dual) {
+                                OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                            }
+
+                            launch_wy_phase(t_off, len_sub, 0, /*phase=ALL*/0, st_main);
                         }
                     }
                     gdn_out_already_q8   = emit_gdn_q8;
