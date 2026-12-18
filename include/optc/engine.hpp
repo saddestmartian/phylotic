@@ -2250,7 +2250,7 @@ public:
     bool     use_h64i8_turnstile_sk     = false; // OPTC_H64I8_TURNSTILE_SK: H64-INT8 T=2..16 turnstile split-K (rejected +0.28ms)
     bool     use_qsa_fp16_idx_decode    = true;  // OPTC_QSA_FP16_IDX_DECODE: deep-context QSA FP16 Tensor-Core indexer + 2-pass FP16 TopK at T=2..64
     bool     use_short_prefill_y1       = true;  // OPTC_SHORT_PREFILL_Y1: Wave Y1c fast T=17..127 GDN v2 + dynamic QSA idx + HC turnstile + fast reset/snapshot
-    bool     use_commit_graph_y1        = true;  // OPTC_COMMIT_GRAPH_Y1: Wave Y1c CUDA-Graphed commit_spec_state_prefix per (n_commit, T_verify)
+    bool     use_commit_graph_y1        = false; // OPTC_COMMIT_GRAPH_Y1: opt-in (default OFF on WDDM: 4-kernel graph launch adds +62 us/r vs direct async commit || draft)
     bool     use_packed_io_y1           = true;  // OPTC_PACKED_IO_Y1: Wave Y1c compact 64-tok decode slot in d_io_packed (eliminates 64 KB H2D dead padding!)
     bool     prefill_sync_each_chunk    = false; // Diagnostic A/B toggle: force inter-chunk st_main sync even when skip_head==true
     bool     k8v8_only_kv               = false; // Optional: skip allocating BF16 KV pages completely (-10 GiB @ 512K!)
@@ -2395,7 +2395,7 @@ public:
         use_h64i8_turnstile_sk       = optc_env_bool("OPTC_H64I8_TURNSTILE_SK",        false);
         use_qsa_fp16_idx_decode      = optc_env_bool("OPTC_QSA_FP16_IDX_DECODE",       true);
         use_short_prefill_y1         = optc_env_bool("OPTC_SHORT_PREFILL_Y1",          true);
-        use_commit_graph_y1          = optc_env_bool("OPTC_COMMIT_GRAPH_Y1",           true);
+        use_commit_graph_y1          = optc_env_bool("OPTC_COMMIT_GRAPH_Y1",           false);
         use_packed_io_y1             = optc_env_bool("OPTC_PACKED_IO_Y1",              true);
         use_ple_anchor_prefetch      = optc_env_bool("OPTC_PLE_ANCHOR_PREFETCH",       true);
         use_commit_batched_r1        = optc_env_bool("OPTC_COMMIT_BATCHED_R1",         true);
