@@ -2078,6 +2078,8 @@ public:
         // Debug ground-truth reference buffers (populated ONLY when `OPTC_Z1C_DEBUG_VERIFY=1`)
         std::vector<uint8_t> debug_ref_slab;
         std::vector<uint8_t> debug_ref_qsa;
+        // Pre-evicted / recycled snapshot slot popped synchronously in `finalize_prefix_checkpoint_z1`
+        std::shared_ptr<PrefixSnapshot> reuse_snap;
     };
 
     struct PrefixArchiveState {
@@ -4043,33 +4045,7 @@ public:
                         std::fflush(stderr);
                     }
                     if (j.commit_l2) {
-                        std::shared_ptr<PrefixSnapshot> snap_ptr;
-                        {
-                            std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
-                            if (max_prefix_cache_entries > 0) {
-                                auto existing_it = prefix_cache.find(j.key);
-                                if (existing_it != prefix_cache.end()) {
-                                    auto old_ptr = std::move(existing_it->second);
-                                    prefix_cache.erase(existing_it);
-                                    auto lit = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), j.key);
-                                    if (lit != prefix_cache_lru.end()) prefix_cache_lru.erase(lit);
-                                    if (old_ptr && old_ptr.use_count() == 1) {
-                                        snap_ptr = std::move(old_ptr);
-                                    }
-                                } else if (prefix_cache.size() >= max_prefix_cache_entries && !prefix_cache_lru.empty()) {
-                                    const uint64_t evict_key = prefix_cache_lru.front();
-                                    auto ev_it = prefix_cache.find(evict_key);
-                                    if (ev_it != prefix_cache.end()) {
-                                        auto old_ptr = std::move(ev_it->second);
-                                        prefix_cache.erase(ev_it);
-                                        if (old_ptr && old_ptr.use_count() == 1) {
-                                            snap_ptr = std::move(old_ptr);
-                                        }
-                                    }
-                                    prefix_cache_lru.erase(prefix_cache_lru.begin());
-                                }
-                            }
-                        }
+                        std::shared_ptr<PrefixSnapshot> snap_ptr = std::move(j.reuse_snap);
                         if (!snap_ptr) {
                             snap_ptr = std::make_shared<PrefixSnapshot>();
                         }
@@ -4610,6 +4586,34 @@ public:
             ensure_prefix_archive_worker();
             {
                 std::lock_guard<std::mutex> lk(prefix_archive_.mu);
+                // Synchronously evict LRU / existing key BEFORE releasing control so eviction semantics
+                // are 100% deterministic immediately on return, and hand any unshared slot to the worker!
+                if (pending_z1_job_.commit_l2 && max_prefix_cache_entries > 0) {
+                    const uint64_t jkey = pending_z1_job_.key;
+                    auto existing_it = prefix_cache.find(jkey);
+                    if (existing_it != prefix_cache.end()) {
+                        auto old_ptr = std::move(existing_it->second);
+                        prefix_cache.erase(existing_it);
+                        auto lit = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), jkey);
+                        if (lit != prefix_cache_lru.end()) prefix_cache_lru.erase(lit);
+                        if (old_ptr && old_ptr.use_count() == 1) {
+                            pending_z1_job_.reuse_snap = std::move(old_ptr);
+                        }
+                    } else {
+                        while (prefix_cache.size() >= max_prefix_cache_entries && !prefix_cache_lru.empty()) {
+                            const uint64_t evict_key = prefix_cache_lru.front();
+                            prefix_cache_lru.erase(prefix_cache_lru.begin());
+                            auto ev_it = prefix_cache.find(evict_key);
+                            if (ev_it != prefix_cache.end()) {
+                                auto old_ptr = std::move(ev_it->second);
+                                prefix_cache.erase(ev_it);
+                                if (!pending_z1_job_.reuse_snap && old_ptr && old_ptr.use_count() == 1) {
+                                    pending_z1_job_.reuse_snap = std::move(old_ptr);
+                                }
+                            }
+                        }
+                    }
+                }
                 prefix_archive_.active_key = pending_z1_job_.commit_l2 ? pending_z1_job_.key : 0ULL;
                 prefix_archive_.job        = std::move(pending_z1_job_);
                 prefix_archive_.active     = true;
