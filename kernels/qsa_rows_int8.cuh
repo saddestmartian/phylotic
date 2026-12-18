@@ -1949,6 +1949,124 @@ qsa_indexer_pack_defect_z2_kernel(
     }
 }
 
+// Wave Z3b: T<=16 Single-Block-Per-CTA Zero-Codebook-SMEM DEFECT Encoder (`576 B` SMEM vs `6.9 KB`, 0B spills!)
+//   - 1 CTA = 1 touched block (256 threads = 64 pairs x 4 threads/pair -> 1x LDG.128 directly into registers!).
+//   - Warp 0 computes exact pre-RoPE RMSNorm in parallel with all 8 warps prefetching their 4 register centroids.
+//   - Bit-exact identical output to `qsa_indexer_pack_defect_z2_kernel` (0-ULP RMSNorm + deterministic tie-break).
+inline bool optc_defect_pack_dec_z3() {
+    static const bool v = []() {
+        const char* e = std::getenv("OPTC_DEFECT_PACK_DEC_Z3");
+        return (e == nullptr) ? true : (std::atoi(e) != 0);
+    }();
+    return v;
+}
+
+__global__ void __launch_bounds__(256, 6)
+qsa_indexer_pack_defect_dec_z3_kernel(
+    const float* __restrict__ K_ring_raw,
+    const float* __restrict__ k_norm_w,
+    const int32_t* __restrict__ pos_ids,
+    uint8_t* __restrict__ K_defect,
+    DefectKidxLayerDesc desc,
+    int T,
+    float eps,
+    int raw_ring_mask
+) {
+    const int pos_start = pos_ids[0];
+    const int pos_end   = pos_ids[T - 1];
+    const int blk       = (pos_start >> 2) + static_cast<int>(blockIdx.x);
+    if (blk > (pos_end >> 2)) return;
+
+    __shared__ float   sh_v[128];    // 512 B
+    __shared__ uint8_t sh_codes[64]; // 64 B
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid >> 5;
+    const int lane  = tid & 31;
+    const int p     = tid >> 2;
+    const int lane4 = tid & 3;
+
+    // All 256 threads issue 1x coalesced LDG.128 directly into registers (ZERO sh_cb SMEM!)
+    __half2 cb_reg[4];
+    if ((reinterpret_cast<uintptr_t>(desc.cb_enc_f16) & 15u) == 0u) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(desc.cb_enc_f16) + tid);
+        *reinterpret_cast<uint4*>(cb_reg) = raw;
+    } else {
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) cb_reg[s] = __ldg(desc.cb_enc_f16 + tid * 4 + s);
+    }
+
+    // Warp 0 computes exact pre-RoPE RMSNorm concurrently with centroid LDG.128!
+    if (warp == 0) {
+        const int p0  = blk * 4;
+        const int cnt = min(4, pos_end - p0 + 1);
+        const float inv_cnt = (cnt > 0) ? (1.0f / static_cast<float>(cnt)) : 0.0f;
+        float mv[4];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int d = lane + u * 32;
+            float acc = 0.0f;
+            for (int i = 0; i < cnt; ++i) {
+                acc += K_ring_raw[static_cast<size_t>((p0 + i) & raw_ring_mask) * 128 + d];
+            }
+            mv[u] = acc * inv_cnt;
+            ss = fmaf(mv[u], mv[u], ss);
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv_rms = rsqrtf(ss * (1.0f / 128.0f) + eps);
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int d = lane + u * 32;
+            sh_v[d] = mv[u] * inv_rms * __ldg(k_norm_w + d);
+        }
+    }
+    __syncthreads();
+
+    const int dx_idx = (p < 32) ? p : (64 + 2 * (p - 32));
+    const int dy_idx = (p < 32) ? (p + 32) : (64 + 2 * (p - 32) + 1);
+    const float kx = sh_v[dx_idx];
+    const float ky = sh_v[dy_idx];
+
+    float bd = 3.402823466e+38f;
+    uint32_t bk = 0u;
+    const uint32_t k_base = static_cast<uint32_t>(lane4 * 4);
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const uint32_t k = k_base + static_cast<uint32_t>(s);
+        const float2 cv = __half22float2(cb_reg[s]);
+        const float dx = kx - cv.x;
+        const float dy = ky - cv.y;
+        const float d2 = fmaf(dx, dx, dy * dy);
+        if (d2 < bd || (d2 == bd && k < bk)) { bd = d2; bk = k; }
+    }
+    #pragma unroll
+    for (int off = 2; off >= 1; off >>= 1) {
+        const float od = __shfl_xor_sync(0xffffffffu, bd, off);
+        const uint32_t ok = __shfl_xor_sync(0xffffffffu, bk, off);
+        if (od < bd || (od == bd && ok < bk)) { bd = od; bk = ok; }
+    }
+    if (lane4 == 0) sh_codes[p] = static_cast<uint8_t>(bk & 15u);
+    __syncthreads();
+
+    if (tid < 8) {
+        const int w = tid;
+        const uint32_t r0 = sh_codes[w * 4 + 0];
+        const uint32_t r1 = sh_codes[w * 4 + 1];
+        const uint32_t r2 = sh_codes[w * 4 + 2];
+        const uint32_t r3 = sh_codes[w * 4 + 3];
+        const uint32_t n0 = sh_codes[32 + w * 4 + 0];
+        const uint32_t n1 = sh_codes[32 + w * 4 + 1];
+        const uint32_t n2 = sh_codes[32 + w * 4 + 2];
+        const uint32_t n3 = sh_codes[32 + w * 4 + 3];
+        const uint32_t packed = r0 | (r1 << 4) | (r2 << 8) | (r3 << 12)
+                              | (n0 << 16) | (n1 << 20) | (n2 << 24) | (n3 << 28);
+        uint32_t* dst = reinterpret_cast<uint32_t*>(K_defect) + static_cast<size_t>(blk >> 5) * 256u;
+        dst[w * 32 + (blk & 31)] = packed;
+    }
+}
+
 // V5 Batched Single-Block DEFECT Repack after partial speculative rejection (all QSA layers in 1 launch, ZERO RMW!)
 __global__ void __launch_bounds__(256, 4)
 qsa_indexer_repack_single_block_defect_batched_z2_kernel(
@@ -2639,6 +2757,11 @@ inline void launch_qsa_indexer_pack_defect_z2(
 ) {
     if (T <= 0) return;
     const int max_touched_blks = (T + 3) / 4 + 1;
+    if (T <= 16 && optc_defect_pack_dec_z3()) {
+        qsa_indexer_pack_defect_dec_z3_kernel<<<max_touched_blks, 256, 0, stream>>>(
+            K_ring_raw, k_norm_w, pos_ids, K_defect, desc, T, eps, raw_ring_mask);
+        return;
+    }
     const int grid = (max_touched_blks + 3) / 4; // 4 blocks per CTA
     qsa_indexer_pack_defect_z2_kernel<<<grid, 256, 0, stream>>>(
         K_ring_raw, k_norm_w, pos_ids, K_defect, desc, T, eps, raw_ring_mask);
