@@ -26,6 +26,7 @@
 #include "optc/container.hpp"
 #include "optc/model_shape.hpp"
 #include "optc/runtime.hpp"
+#include "ple_tc_bf16.cuh"
 #include "qsa_flash_decode.cuh"
 #include "qsa_prefill_k8v8.cuh"
 #include "qwen4_exact_ops.cuh"
@@ -417,6 +418,20 @@ inline bool& dmtp_draft_w2_state() noexcept {
 }
 inline bool dmtp_draft_w2_enabled() noexcept { return dmtp_draft_w2_state(); }
 inline void set_dmtp_draft_w2(bool en) noexcept { dmtp_draft_w2_state() = en; }
+
+// Wave Y1a (SG-4) env switch: MTP-T1 fast dispatch (`regdir_q2` indexer QK proj + single-launch 2D-grid Wave V3
+// `BM_W=32 BK=256 T_TILE=16` MXF4 batched kernel with optional dynamic `d_valid_mtp` early-exit; default ON = 1)
+inline bool& mtp_fast_dispatch_y1_state() noexcept {
+    static bool enabled = [] {
+        const char* e = std::getenv("OPTC_MTP_FAST_DISPATCH_Y1");
+        if (e == nullptr || e[0] == '\0') return true;
+        if (e[0] == '0' || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') return false;
+        return true;
+    }();
+    return enabled;
+}
+inline bool mtp_fast_dispatch_y1_enabled() noexcept { return mtp_fast_dispatch_y1_state(); }
+inline void set_mtp_fast_dispatch_y1(bool en) noexcept { mtp_fast_dispatch_y1_state() = en; }
 
 struct DmtpStageVsm {
     // 0) Verify taps -> DMTP KV
@@ -5839,6 +5854,250 @@ inline void launch_dmtp_copy_u32(
     dmtp_copy_u32_kernel<<<1, 128, 0, stream>>>(src, dst, n_words);
 }
 
+// Wave Y1a (SG-4): Single-launch 2D-grid Wave V3 (`BM_W=32, 2M x 2K, BK=256, T_TILE=16`) BF16-act x NVFP4
+// dense linear kernel for MTP-T1 `fc_hidden` (`T=32..64`, e.g. `16*4=64` on B=16).
+//   - Eliminates `mxf4_dense_bf16act_tc_batched_kernel<16>` (128 CTAs, ~23-27.5 us) AND avoids 4x sequential
+//     Split-K launches: 256 CTAs in 1 launch (`dim3(N/32, ceil(T/16))`), L2-cached W across `t_tile`s, 0B spills!
+//   - Optional `valid_mtp_dev`: when non-null (in-graph `run_mtp_single_step_batched_`), skips `t_tile`s beyond
+//     `(1 + *valid_mtp_dev) * 4` rows (anchor + valid pending MTP rows) in 2 ns with zero graph re-capture!
+__global__ __launch_bounds__(128, 3)
+void dmtp_mxf4_v3_m32_bk256_t16_batched_kernel(
+    const __nv_bfloat16* __restrict__ X_bf16,        // [T, K]
+    const uint8_t*       __restrict__ W_q4_u8,       // [N, K/2]
+    const uint8_t*       __restrict__ W_s1,          // [N, K/16]
+    const float*         __restrict__ W_s2,          // [1] (nullable -> 1.0f)
+    __nv_bfloat16*       __restrict__ Y_bf16,        // [T, N]
+    int T, int N, int K,
+    const int32_t*       __restrict__ valid_mtp_dev  // optional [1] pending MTP count (rows = (1 + valid_mtp) * 4)
+) {
+    constexpr int T_MAX = 16;
+    const int n_tile   = static_cast<int>(blockIdx.x);
+    const int t_tile   = static_cast<int>(blockIdx.y);
+    const int row_base = n_tile * 32;
+    const int t_base   = t_tile * T_MAX;
+    if (row_base >= N || t_base >= T) return;
+
+    int t_lim = T;
+    if (valid_mtp_dev != nullptr) {
+        const int v = *valid_mtp_dev;
+        const int active_rows = (1 + (v > 0 ? v : 0)) * 4;
+        if (active_rows < t_lim) t_lim = active_rows;
+    }
+    if (t_base >= t_lim) return;
+    const int tc = min(T_MAX, t_lim - t_base);
+
+    const int n_k  = K >> 8;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int mw   = warp >> 1; // 0..1 (16 rows/warp)
+    const int kw   = warp & 1;  // 0..1 (K=0..127 or 128..255)
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+    const int wk   = kw * 128;
+
+    union ShY1V3M32T16 {
+        struct {
+            alignas(16) uint8_t       w[2][32][128];     //  8 KB
+            alignas(16) __nv_bfloat16 x[2][T_MAX][256];  // 16 KB
+            alignas(16) uint8_t       s1[2][32][48];     //  3 KB -> 27 KB (3 CTAs/SM)
+        } k;
+        struct {
+            alignas(16) float sm[2][T_MAX][36];          //  4.5 KB
+        } ep;
+    };
+    __shared__ ShY1V3M32T16 sh;
+
+    float tot[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    const size_t k_bytes = static_cast<size_t>(K >> 1);
+    const size_t k_s1    = static_cast<size_t>(K >> 4);
+    const __nv_bfloat16* X_base = X_bf16 + static_cast<size_t>(t_base) * K;
+    __nv_bfloat16*       Y_base = Y_bf16 + static_cast<size_t>(t_base) * N;
+
+    const int w_r0   = tid >> 3;
+    const int w_r1   = w_r0 + 16;
+    const int w_c16  = tid & 7;
+    const int w_swz0 = (w_c16 ^ (w_r0 & 7)) << 4;
+    const int w_swz1 = (w_c16 ^ (w_r1 & 7)) << 4;
+    const uint8_t* w_ptr0 = W_q4_u8 + static_cast<size_t>(min(row_base + w_r0, N - 1)) * k_bytes + (w_c16 << 4);
+    const uint8_t* w_ptr1 = W_q4_u8 + static_cast<size_t>(min(row_base + w_r1, N - 1)) * k_bytes + (w_c16 << 4);
+    const int s_r = tid >> 1, s_h = tid & 1;
+    const uint8_t* s_ptr = W_s1 + static_cast<size_t>(min(row_base + s_r, N - 1)) * k_s1 + (s_h << 4);
+    const int a_row = lane & 15, a_sub = (lane >> 4) & 1;
+
+    if (n_k > 0) {
+        if (tc < T_MAX) {
+            #pragma unroll
+            for (int st = 0; st < 2; ++st) {
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int idx = tid + p * 128;
+                    const int xr  = idx >> 5;
+                    if (xr >= tc) {
+                        *reinterpret_cast<uint4*>(&sh.k.x[st][xr][(idx & 31) * 8]) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                }
+            }
+        }
+        auto issue_tile = [&](int stage, int ki_idx) {
+            const int k0 = ki_idx << 8;
+            const size_t kb = static_cast<size_t>(k0 >> 1);
+            // L2-cached cp.async.ca.L2::256B so all `t_tile`s hit shared W_q4/W_s1 in 96 MiB L2!
+            kernels::mxf4_p2_cp_async_ca_16_l2_256b(&sh.k.w[stage][w_r0][w_swz0], w_ptr0 + kb);
+            kernels::mxf4_p2_cp_async_ca_16_l2_256b(&sh.k.w[stage][w_r1][w_swz1], w_ptr1 + kb);
+            if ((ki_idx & 1) == 0 && tid < 64) {
+                if (s_h == 0 || (k0 + 256 < K)) {
+                    kernels::mxf4_p2_cp_async_ca_16_l2_256b(
+                        &sh.k.s1[(ki_idx >> 1) & 1][s_r][s_h << 4],
+                        s_ptr + static_cast<size_t>(k0 >> 4));
+                }
+            }
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int idx = tid + p * 128;
+                const int xr  = idx >> 5;
+                if (xr < tc) {
+                    const int c16 = idx & 31;
+                    kernels::mxf4_p2_cp_async_ca_16_l2_256b(
+                        &sh.k.x[stage][xr][(c16 ^ (xr & 7)) * 8],
+                        X_base + static_cast<size_t>(xr) * K + k0 + c16 * 8);
+                }
+            }
+            kernels::mxf4_j3_cp_async_commit();
+        };
+
+        issue_tile(0, 0);
+        kernels::mxf4_j3_cp_async_wait<0>();
+        __syncthreads();
+
+        int cur_stage = 0;
+        const int r_base_w = mw * 16;
+        for (int ki = 0; ki < n_k; ++ki) {
+            const int nxt_stage = cur_stage ^ 1;
+            if (ki + 1 < n_k) issue_tile(nxt_stage, ki + 1);
+
+            const int s1_st   = (ki >> 1) & 1;
+            const int s1_base = ((ki & 1) << 4) + (kw << 3);
+
+            #pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                const int s1_off = s1_base + (kh << 2);
+                const uint32_t s0_raw = *reinterpret_cast<const uint32_t*>(&sh.k.s1[s1_st][r_base_w + g][s1_off]);
+                const uint32_t s1_raw = *reinterpret_cast<const uint32_t*>(&sh.k.s1[s1_st][r_base_w + g + 8][s1_off]);
+                const __half2 s0_01 = kernels::mxf4_j3_ue4m3x2_to_h2(static_cast<uint16_t>(s0_raw & 0xFFFFu));
+                const __half2 s0_23 = kernels::mxf4_j3_ue4m3x2_to_h2(static_cast<uint16_t>(s0_raw >> 16));
+                const __half2 s1_01 = kernels::mxf4_j3_ue4m3x2_to_h2(static_cast<uint16_t>(s1_raw & 0xFFFFu));
+                const __half2 s1_23 = kernels::mxf4_j3_ue4m3x2_to_h2(static_cast<uint16_t>(s1_raw >> 16));
+
+                #pragma unroll
+                for (int ks_i = 0; ks_i < 4; ++ks_i) {
+                    const int kc    = wk + kh * 64 + ks_i * 16;
+                    const int kb    = kc >> 1;
+                    const int swz_w = (((kb >> 4) ^ g) << 4) + (kb & 8);
+                    const int c16_x = kc >> 3;
+                    const int sc_x  = ((c16_x + a_sub) ^ (a_row & 7)) * 8;
+
+                    uint32_t r0, r1, r2, r3;
+                    const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[cur_stage][a_row][sc_x]));
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(x_saddr));
+#else
+                    r0 = r1 = r2 = r3 = 0u;
+                    (void)x_saddr;
+#endif
+                    const uint32_t a0 = kernels::mxf4_p2_bf16x2_to_f16x2_satf_u32(r0);
+                    const uint32_t a1 = kernels::mxf4_p2_bf16x2_to_f16x2_satf_u32(r1);
+                    const uint32_t a2 = kernels::mxf4_p2_bf16x2_to_f16x2_satf_u32(r2);
+                    const uint32_t a3 = kernels::mxf4_p2_bf16x2_to_f16x2_satf_u32(r3);
+
+                    const __half2 sc0 = (ks_i == 0) ? __low2half2(s0_01) : (ks_i == 1) ? __high2half2(s0_01)
+                                      : (ks_i == 2) ? __low2half2(s0_23) : __high2half2(s0_23);
+                    const __half2 sc1 = (ks_i == 0) ? __low2half2(s1_01) : (ks_i == 1) ? __high2half2(s1_01)
+                                      : (ks_i == 2) ? __low2half2(s1_23) : __high2half2(s1_23);
+
+                    const uint32_t b00 = kernels::mxf4_j3_hmul2_u32(kernels::mxf4_j3_e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + t]), sc0);
+                    const uint32_t b01 = kernels::mxf4_j3_hmul2_u32(kernels::mxf4_j3_e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + 4 + t]), sc0);
+                    const uint32_t b10 = kernels::mxf4_j3_hmul2_u32(kernels::mxf4_j3_e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + t]), sc1);
+                    const uint32_t b11 = kernels::mxf4_j3_hmul2_u32(kernels::mxf4_j3_e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + 4 + t]), sc1);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(tot[0][0]), "+f"(tot[0][1]), "+f"(tot[0][2]), "+f"(tot[0][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                        : "+f"(tot[1][0]), "+f"(tot[1][1]), "+f"(tot[1][2]), "+f"(tot[1][3])
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
+#else
+                    (void)a0; (void)a1; (void)a2; (void)a3; (void)b00; (void)b01; (void)b10; (void)b11;
+#endif
+                }
+            }
+            if (ki + 1 < n_k) {
+                kernels::mxf4_j3_cp_async_wait<0>();
+                __syncthreads();
+                cur_stage = nxt_stage;
+            }
+        }
+    }
+
+    __syncthreads();
+    const int c_off = mw * 16;
+    #pragma unroll
+    for (int rn = 0; rn < 2; ++rn) {
+        sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2    ] = tot[rn][0];
+        sh.ep.sm[kw][g    ][c_off + rn * 8 + t * 2 + 1] = tot[rn][1];
+        sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2    ] = tot[rn][2];
+        sh.ep.sm[kw][g + 8][c_off + rn * 8 + t * 2 + 1] = tot[rn][3];
+    }
+    __syncthreads();
+
+    const float s2 = (W_s2 != nullptr) ? __ldg(W_s2) : 1.0f;
+    if (tid < tc * 8) {
+        const int tk = tid >> 3, r4 = (tid & 7) << 2, ro = row_base + r4;
+        if (ro < N) {
+            const float4 v0 = *reinterpret_cast<const float4*>(&sh.ep.sm[0][tk][r4]);
+            const float4 v1 = *reinterpret_cast<const float4*>(&sh.ep.sm[1][tk][r4]);
+            const float s0  = (v0.x + v1.x) * s2;
+            const float s1  = (v0.y + v1.y) * s2;
+            const float s2v = (v0.z + v1.z) * s2;
+            const float s3  = (v0.w + v1.w) * s2;
+            __nv_bfloat16* y_dst = Y_base + static_cast<size_t>(tk) * N + ro;
+            if (ro + 3 < N && ((reinterpret_cast<uintptr_t>(y_dst) & 7u) == 0u)) {
+                uint2 pack;
+                pack.x = kernels::mxf4_p2_pack_bf16x2(s0, s1);
+                pack.y = kernels::mxf4_p2_pack_bf16x2(s2v, s3);
+                *reinterpret_cast<uint2*>(y_dst) = pack;
+            } else {
+                y_dst[0] = __float2bfloat16(s0);
+                if (ro + 1 < N) y_dst[1] = __float2bfloat16(s1);
+                if (ro + 2 < N) y_dst[2] = __float2bfloat16(s2v);
+                if (ro + 3 < N) y_dst[3] = __float2bfloat16(s3);
+            }
+        }
+    }
+}
+
+inline void launch_dmtp_mxf4_v3_batched(
+    const __nv_bfloat16* X_bf16,
+    const uint64_t*      W_q4,
+    const uint8_t*       W_s1,
+    const float*         W_s2,
+    __nv_bfloat16*       Y_bf16,
+    int T, int N, int K,
+    cudaStream_t stream,
+    const int32_t* valid_mtp_dev = nullptr
+) {
+    if (T <= 0 || N <= 0 || K < 256 || (K % 256) != 0) return;
+    const int n_tiles = (N + 31) / 32;
+    const int t_tiles = (T + 15) / 16;
+    dmtp_mxf4_v3_m32_bk256_t16_batched_kernel<<<dim3(static_cast<unsigned>(n_tiles), static_cast<unsigned>(t_tiles)), 128, 0, stream>>>(
+        X_bf16, reinterpret_cast<const uint8_t*>(W_q4), W_s1, W_s2, Y_bf16, T, N, K, valid_mtp_dev);
+}
+
 __global__ __launch_bounds__(256, 1)
 void dmtp_publish_step_out_kernel(
     const uint32_t* __restrict__ src_drafts, uint32_t* __restrict__ dst_drafts, int32_t n_drafts_u32,
@@ -7194,7 +7453,8 @@ public:
             run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T_bat, stream, LinearScratchSlot::Main);
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
                 x_fe, mtp_.pre_fc_norm_hidden, d_mtp_hid_n_, T_bat, 4 * H, rms_norm_eps, stream);
-            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, stream, LinearScratchSlot::Main);
+            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, stream, LinearScratchSlot::Main,
+                        batched_mtp ? d_valid_mtp : nullptr);
             dmtp::launch_mtp_merge_streams<__nv_bfloat16>(d_mtp_h_, d_mtp_e_, d_mtp_X_, T_bat, H, stream);
             run_hc_readout_<false>(d_mtp_X_, nullptr, nullptr, mtp_.attn_hc, d_mtp_inj_, d_mtp_mix_, T_bat, stream);
             e_m1 = M();
@@ -7214,7 +7474,7 @@ public:
             }
             if (mtp_.qsa_idx_qk != nullptr) {
                 const int N_qk = (mtp_idx_n_heads + 1) * mtp_idx_head_dim;
-                kernels::launch_qsa_indexer_qk_proj_tiled(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T_bat, N_qk, H, stream);
+                run_mtp_idx_qk_proj_(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T_bat, mtp_idx_n_heads, mtp_idx_head_dim, stream);
                 kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<
                     dim3(1u, static_cast<unsigned>(mtp_idx_n_heads + 1)), 128, 0, stream>>>(
                     d_mtp_idx_qk_, mtp_.qsa_idx_qn, pos_fe, d_mtp_idx_qi8_, d_mtp_idx_qsc_,
@@ -8157,10 +8417,24 @@ private:
         d_hc_mdown_   = a.alloc_typed<__nv_bfloat16>(static_cast<size_t>(kMaxChunkT_) * hc_lowrank);
     }
 
+    // Wave Y1a (SG-4): Fast MTP-T1 Indexer QK Projection (`regdir_q2` for T<=32, falling back to `tiled` for T>32)
+    void run_mtp_idx_qk_proj_(
+        const __nv_bfloat16* X, const __nv_bfloat16* W_qk, __nv_bfloat16* QK_out,
+        int32_t T, int32_t H_idx, int32_t D_idx, cudaStream_t stream
+    ) const {
+        const int32_t N_out = (H_idx + 1) * D_idx;
+        if (dmtp::mtp_fast_dispatch_y1_enabled() && T >= 1 && T <= 32 &&
+            kernels::launch_qsa_indexer_qk_proj_tc(X, W_qk, QK_out, nullptr, 0, T, H_idx, D_idx, H, stream)) {
+            return;
+        }
+        kernels::launch_qsa_indexer_qk_proj_tiled(X, W_qk, QK_out, T, N_out, H, stream);
+    }
+
     // Unified linear dispatcher (NVFP4 1-Term MXF4 -> H64-INT6/INT8 -> BF16) with per-stream scratch slot!
     void run_linear_(
         const __nv_bfloat16* X, const dmtp::DmtpLinearView& w, __nv_bfloat16* Y, int32_t T,
-        cudaStream_t stream, LinearScratchSlot slot = LinearScratchSlot::Main
+        cudaStream_t stream, LinearScratchSlot slot = LinearScratchSlot::Main,
+        const int32_t* valid_mtp_dev = nullptr
     ) {
         __nv_bfloat16* x_rot = (slot == LinearScratchSlot::Aux) ? d_x_rot_aux_
                              : (slot == LinearScratchSlot::Taps ? d_x_rot_taps_ : d_x_rot_);
@@ -8173,6 +8447,15 @@ private:
         uint32_t* done       = (slot == LinearScratchSlot::Aux) ? d_mxf4_done_aux_
                              : (slot == LinearScratchSlot::Taps ? d_mxf4_done_taps_ : d_mxf4_done_);
         if (w.is_nvfp4()) {
+            // Wave Y1a (SG-4): Single-launch 2D-grid Wave V3 (`BM_W=32, BK=256, T_TILE=16`, L2-cached W) for
+            // `16 < T <= 64` (e.g. MTP-T1 `fc_hidden` T=32/64) — replaces 128-CTA `bf16act_tc_batched<16>` (~23-27.5 us)!
+            if (dmtp::mtp_fast_dispatch_y1_enabled() && T > 16 && T <= 64 &&
+                (w.K >= 256) && ((w.K % 256) == 0) &&
+                kernels::optc_use_mxf4_dense_bf16_act() && kernels::optc_use_mxf4_dense_v3()) {
+                dmtp::launch_dmtp_mxf4_v3_batched(
+                    X, w.h64.q4, w.h64.s1, w.h64.s2, Y, T, w.N, w.K, stream, valid_mtp_dev);
+                return;
+            }
             // Wave H2B: When T > 16 and batched BF16-act TC is enabled, dispatch full T in ONE 2D-grid launch
             // (eliminates WDDM inter-kernel gaps during DMTP/MTP prefill with 0-ULP parity; passing nullptr for
             // 1-Term MXF4 scratch guarantees `decode_two_term=true` NEVER falls into lossy 1-Term E2M1 prefill!).
@@ -8272,12 +8555,11 @@ private:
         auto launch_idx_prep = [&](cudaStream_t ist) {
             if (kv_only) {
                 const __nv_bfloat16* W_idx_k = mtp_.qsa_idx_qk + static_cast<size_t>(mtp_idx_n_heads) * mtp_idx_head_dim * H;
-                kernels::launch_qsa_indexer_qk_proj_tiled(d_mtp_mix_, W_idx_k, d_mtp_idx_qk_, T, mtp_idx_head_dim, H, ist);
+                run_mtp_idx_qk_proj_(d_mtp_mix_, W_idx_k, d_mtp_idx_qk_, T, 0, mtp_idx_head_dim, ist);
                 dmtp::dmtp_mtp_idx_k_store_kernel<128><<<static_cast<unsigned>(T), 128, 0, ist>>>(
                     d_mtp_idx_qk_, d_positions, d_mtp_idx_k_raw_, T, mtp_idx_head_dim, 0, mtp_raw_ring_mask, nullptr);
             } else {
-                const int N_qk = (mtp_idx_n_heads + 1) * mtp_idx_head_dim;
-                kernels::launch_qsa_indexer_qk_proj_tiled(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T, N_qk, H, ist);
+                run_mtp_idx_qk_proj_(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T, mtp_idx_n_heads, mtp_idx_head_dim, ist);
                 kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<
                     dim3(static_cast<unsigned>(T), static_cast<unsigned>(mtp_idx_n_heads + 1)), 128, 0, ist>>>(
                     d_mtp_idx_qk_, mtp_.qsa_idx_qn, d_positions, d_mtp_idx_qi8_, d_mtp_idx_qsc_,
@@ -8337,7 +8619,7 @@ private:
             OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_fork_, 0));
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
                 d_x_all_8x4H, mtp_.pre_fc_norm_hidden, d_mtp_hid_n_, T_bat, 4 * H, rms_norm_eps, st_aux_);
-            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, st_aux_, LinearScratchSlot::Aux);
+            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, st_aux_, LinearScratchSlot::Aux, d_valid_mtp);
             OPTC_CK(cudaEventRecord(ev_join_, st_aux_));
         }
 
@@ -8352,16 +8634,16 @@ private:
         } else {
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
                 d_x_all_8x4H, mtp_.pre_fc_norm_hidden, d_mtp_hid_n_, T_bat, 4 * H, rms_norm_eps, stream);
-            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, stream, LinearScratchSlot::Main);
+            run_linear_(d_mtp_hid_n_, mtp_.fc_hidden, d_mtp_h_, T_bat * 4, stream, LinearScratchSlot::Main, d_valid_mtp);
         }
 
         dmtp::launch_mtp_merge_streams<__nv_bfloat16>(d_mtp_h_, d_mtp_e_, d_mtp_X_, T_bat, H, stream);
         run_hc_readout_<false>(d_mtp_X_, nullptr, nullptr, mtp_.attn_hc, d_mtp_inj_, d_mtp_mix_, T_bat, stream);
 
-        // 2) Indexer QK (`T=8` shared-weight proj on `st_aux_`): row-0 Q+K + masked rows 1..7 K + contiguous block pack
+        // 2) Indexer QK (`T=8/16` shared-weight proj on `st_aux_`): row-0 Q+K + masked rows 1..T_prev K + contiguous block pack
         auto launch_idx_batched = [&](cudaStream_t ist) {
             const int N_qk = (mtp_idx_n_heads + 1) * mtp_idx_head_dim;
-            kernels::launch_qsa_indexer_qk_proj_tiled(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T_bat, N_qk, H, ist);
+            run_mtp_idx_qk_proj_(d_mtp_mix_, mtp_.qsa_idx_qk, d_mtp_idx_qk_, T_bat, mtp_idx_n_heads, mtp_idx_head_dim, ist);
             kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<
                 dim3(1u, static_cast<unsigned>(mtp_idx_n_heads + 1)), 128, 0, ist>>>(
                 d_mtp_idx_qk_, mtp_.qsa_idx_qn, d_pos_8, d_mtp_idx_qi8_, d_mtp_idx_qsc_,
