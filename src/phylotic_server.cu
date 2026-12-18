@@ -1372,6 +1372,7 @@ int main(int argc, char** argv) {
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
+    std::string defect_kidx_codebook_path;
     bool smoke_test = false;
     int k_draft_override = 0;
     float default_temperature = 0.70f;
@@ -1425,6 +1426,9 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--prefill-idx-group") == 0 && i + 1 < argc) {
             int g = std::atoi(argv[++i]);
             prefill_idx_group_override = (g == 1 || g == 2 || g == 4) ? g : 2;
+        }
+        else if (std::strcmp(argv[i], "--defect-kidx-codebook") == 0 && i + 1 < argc) {
+            defect_kidx_codebook_path = argv[++i];
         }
         else if (std::strcmp(argv[i], "--hc-nvfp4-2t-12l") == 0) {
             hc_nvfp4_2t_mask_override_set = true;
@@ -1786,6 +1790,9 @@ int main(int argc, char** argv) {
             if (lsa_indexer_enabled) {
                 engine->use_lsa_indexer = true;
             }
+            if (!defect_kidx_codebook_path.empty()) {
+                engine->set_defect_kidx_codebook(defect_kidx_codebook_path);
+            }
             // Wave 8B Track-B Prefill CLI overrides (always keep lossless 40L+final 2T NVFP4-HC during decode T<=64!)
             if (prefill_skip_head_override >= 0) engine->use_prefill_skip_head = (prefill_skip_head_override != 0);
             if (prefill_idx_group_override > 0)  engine->prefill_idx_group = prefill_idx_group_override;
@@ -1874,7 +1881,7 @@ int main(int argc, char** argv) {
                    engine->gdn_S.size(),
                    engine->qsa_K_pages.size());
         }
-        printf("[OPTC-SERVER] Wave 8B/10/H Opts: tc_chunk=%d gdn_tsub=%d gdn_ws_T=%d gdn_dv16=%d gdn_st1_fp16=%d skip_head=%d idx_group=%d hc_2t=%d hc_2t_mask=0x%llx hc_2t_dec_only=%d dense_dec_2t=%d dense_bf16_act=%d lsa_idx=%d\n",
+        printf("[OPTC-SERVER] Wave 8B/10/H Opts: tc_chunk=%d gdn_tsub=%d gdn_ws_T=%d gdn_dv16=%d gdn_st1_fp16=%d skip_head=%d idx_group=%d hc_2t=%d hc_2t_mask=0x%llx hc_2t_dec_only=%d dense_dec_2t=%d dense_bf16_act=%d lsa_idx=%d defect_idx=%d\n",
                tc_chunk,
                kernels::optc_gdn_prefill_tsub(),
                engine->gdn_tc_ws_max_T,
@@ -1887,7 +1894,8 @@ int main(int argc, char** argv) {
                engine->hc_nvfp4_2t_decode_only ? 1 : 0,
                engine->mxf4_dense_decode_2t ? 1 : 0,
                kernels::optc_use_mxf4_dense_bf16_act() ? 1 : 0,
-               engine->use_lsa_indexer ? 1 : 0);
+               engine->use_lsa_indexer ? 1 : 0,
+               engine->use_defect_kidx_z2 ? 1 : 0);
         sampled_topk_buf.init();
         bool defer_ple_bg_warm = !drafter_dmtp_path.empty();
         if (!ple_df11_path.empty()) {

@@ -28,8 +28,10 @@
 #include "tidar_dual_mode.cuh"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -1677,6 +1679,7 @@ struct PrefixSnapshot {
     int idx_raw_rows = 0;
     std::vector<int32_t> idx_k_i8_host;
     std::vector<float> idx_k_sc_host;
+    std::vector<uint8_t> idx_k_defect_host; // used when use_defect_kidx_z2 == true (32-block SoA, 32 B/blk)
     // Fixed-Origin CK=16 open-chunk history (preserved as-is without rounding for 0-bit-exact mid-chunk restore!)
     std::vector<__nv_bfloat16> fo_gdn_k_host;
     std::vector<__nv_bfloat16> fo_gdn_v_host;
@@ -1971,6 +1974,17 @@ public:
     std::vector<float*> qsa_idx_K_sc;            // per QSA layer: [max_blocks]
     kernels::QsaIdxRepackSlotDesc* d_qsa_repack_descs = nullptr; // [n_qsa_repack_descs] in rt.arena (Wave R1)
     int n_qsa_repack_descs = 0;
+    // Wave Z2b: DEFECT-K_idx V5 Uniform-4b 32-block SoA (`2.000 BPE`, `32 B/blk`, `0B sh_cb`)
+    std::vector<uint8_t*> qsa_idx_K_defect;      // per QSA layer: defect_kidx_buf_bytes(max_idx_blocks)
+    std::vector<kernels::DefectKidxLayerDesc> qsa_defect_descs;
+    __half2*  d_defect_cb_enc_f16    = nullptr;
+    __half2*  d_defect_cb_rope_s_f16 = nullptr;
+    uint16_t* d_defect_cb_nope_i8x2  = nullptr;
+    kernels::DefectKidxRepackSlotDesc* d_qsa_defect_repack_descs = nullptr;
+    int n_qsa_defect_repack_descs = 0;
+    std::string defect_kidx_codebook_path_;
+    bool use_defect_kidx_z2 = false;
+    void set_defect_kidx_codebook(const std::string& path) { defect_kidx_codebook_path_ = path; }
     // Option 3A: 2-Stage GPU LSA Ward-16 QSA Indexer tables (~30 MiB @ 1M ctx across 10 QSA layers!)
     std::vector<int32_t*> qsa_lsa_cent_i8;       // per QSA layer: [max_lsa_clusters, 32]
     std::vector<float*>   qsa_lsa_cent_sc;       // per QSA layer: [max_lsa_clusters]
@@ -2047,6 +2061,7 @@ public:
         bool has_ple_conv = false;
         bool has_router_ema = false;
         bool has_idx_boundary = false;
+        bool is_idx_defect = false;
         int idx_raw_row0 = 0;
         int idx_raw_rows = 0;
         PleNgramHistory ple_history{};
@@ -3316,38 +3331,205 @@ public:
         }
         d_qsa_repack_descs = nullptr;
         n_qsa_repack_descs = 0;
+        qsa_idx_K_defect.clear();
+        qsa_defect_descs.clear();
+        d_defect_cb_enc_f16 = nullptr;
+        d_defect_cb_rope_s_f16 = nullptr;
+        d_defect_cb_nope_i8x2 = nullptr;
+        d_qsa_defect_repack_descs = nullptr;
+        n_qsa_defect_repack_descs = 0;
+        use_defect_kidx_z2 = false;
         if (any_qsa_idx) {
             qsa_idx_K_raw.resize(n_qsa_slots);
-            qsa_idx_K_i8.resize(n_qsa_slots);
-            qsa_idx_K_sc.resize(n_qsa_slots);
             for (int i = 0; i < n_qsa_slots; ++i) {
                 qsa_idx_K_raw[i] = rt.arena.alloc_typed<float>(static_cast<size_t>(idx_raw_ring_cap) * s.idx_head_dim);
-                qsa_idx_K_i8[i]  = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(max_idx_blocks) * (s.idx_head_dim >> 2));
-                qsa_idx_K_sc[i]  = rt.arena.alloc_typed<float>(max_idx_blocks);
             }
-            spec_qsa_idx_K_raw_all = rt.arena.alloc_typed<float>(static_cast<size_t>(n_qsa_slots) * spec_T_cap * s.idx_head_dim);
-            // Wave R1: Pre-populate device descriptor table ONCE at load_optc() (ZERO per-round H2D!).
-            std::vector<kernels::QsaIdxRepackSlotDesc> h_descs;
-            h_descs.reserve(static_cast<size_t>(n_qsa_slots));
-            for (int qi = 0; qi < n_qsa_slots; ++qi) {
-                const int li = qsa_layer_of_slot[static_cast<size_t>(qi)];
-                if (li >= 0 && layers[li].qsa_idx_qk != nullptr) {
-                    kernels::QsaIdxRepackSlotDesc desc{};
-                    desc.k_raw  = qsa_idx_K_raw[qi];
-                    desc.k_norm = layers[li].qsa_idx_kn;
-                    desc.k_i8x4 = qsa_idx_K_i8[qi];
-                    desc.k_sc   = qsa_idx_K_sc[qi];
-                    h_descs.push_back(desc);
+            // Wave Z2b: Enable DEFECT-K_idx when a DKB1 codebook is provided (CLI or OPTC_DEFECT_KIDX_CODEBOOK)
+            // and OPTC_DEFECT_KIDX_Z2 is not explicitly disabled (=0).
+            std::string cb_path = defect_kidx_codebook_path_;
+            if (cb_path.empty()) {
+                if (const char* env_cb = std::getenv("OPTC_DEFECT_KIDX_CODEBOOK")) {
+                    if (env_cb[0] != '\0') cb_path = env_cb;
                 }
             }
-            if (!h_descs.empty()) {
-                n_qsa_repack_descs = static_cast<int>(h_descs.size());
-                d_qsa_repack_descs = rt.arena.alloc_typed<kernels::QsaIdxRepackSlotDesc>(h_descs.size());
-                OPTC_CK(cudaMemcpy(
-                    d_qsa_repack_descs, h_descs.data(),
-                    h_descs.size() * sizeof(kernels::QsaIdxRepackSlotDesc),
-                    cudaMemcpyHostToDevice));
+            if (!cb_path.empty() && !kernels::optc_defect_kidx_z2_env_explicit_off() && s.idx_head_dim == 128) {
+                std::ifstream f(cb_path, std::ios::binary);
+                if (!f) {
+                    throw std::runtime_error("DEFECT-K_idx: cannot open codebook file: " + cb_path);
+                }
+                char magic[4] = {};
+                uint32_t hdr_u[6] = {};
+                float hdr_f[3] = {};
+                uint32_t tc = 0, mlc = 0, res[4] = {};
+                f.read(magic, 4);
+                f.read(reinterpret_cast<char*>(hdr_u), sizeof(hdr_u));
+                f.read(reinterpret_cast<char*>(hdr_f), sizeof(hdr_f));
+                f.read(reinterpret_cast<char*>(&tc), sizeof(uint32_t));
+                f.read(reinterpret_cast<char*>(&mlc), sizeof(uint32_t));
+                f.read(reinterpret_cast<char*>(res), sizeof(res));
+                if (!f || std::memcmp(magic, "DKB1", 4) != 0 || hdr_u[0] != 1u) {
+                    throw std::runtime_error("DEFECT-K_idx: invalid DKB1 header in " + cb_path);
+                }
+                const uint32_t cb_layers = hdr_u[1];
+                const uint32_t cb_d_idx  = hdr_u[2];
+                const uint32_t cb_n_rot  = hdr_u[3];
+                const uint32_t cb_pairs  = hdr_u[4];
+                const float    cb_bpe    = hdr_f[1];
+                const float    cb_theta  = hdr_f[2];
+                if (cb_layers != static_cast<uint32_t>(n_qsa_slots) || cb_d_idx != 128u || cb_n_rot != 64u || cb_pairs != 64u) {
+                    throw std::runtime_error("DEFECT-K_idx: codebook shape mismatch with model QSA indexer");
+                }
+                if (std::fabs(cb_theta - s.rope_theta) > 1e-3f * std::max(1.0f, std::fabs(s.rope_theta))) {
+                    throw std::runtime_error("DEFECT-K_idx: codebook rope_theta mismatch with model");
+                }
+                struct DkbLayerTmp {
+                    uint32_t blk_bytes = 0, n_cent = 0, cb_off = 0;
+                    float layer_max_abs = 0.0f;
+                    std::array<uint8_t, 64> pair_bits{};
+                };
+                std::vector<DkbLayerTmp> ly_tmp(cb_layers);
+                std::vector<uint32_t> dummy_meta(64);
+                uint64_t sum_cent = 0;
+                for (uint32_t l = 0; l < cb_layers; ++l) {
+                    f.read(reinterpret_cast<char*>(&ly_tmp[l].blk_bytes), 4);
+                    f.read(reinterpret_cast<char*>(&ly_tmp[l].n_cent), 4);
+                    f.read(reinterpret_cast<char*>(&ly_tmp[l].cb_off), 4);
+                    f.read(reinterpret_cast<char*>(&ly_tmp[l].layer_max_abs), 4);
+                    f.read(reinterpret_cast<char*>(ly_tmp[l].pair_bits.data()), 64);
+                    f.read(reinterpret_cast<char*>(dummy_meta.data()), 64 * 4);
+                    if (!f) throw std::runtime_error("DEFECT-K_idx: truncated DKB1 layer table");
+                    for (int p = 0; p < 64; ++p) {
+                        if (ly_tmp[l].pair_bits[p] > 4u) {
+                            throw std::runtime_error("DEFECT-K_idx V5 requires all pair_bits <= 4 (fit with --uniform-4b / --max-bits 4)");
+                        }
+                    }
+                    sum_cent += ly_tmp[l].n_cent;
+                }
+                if (sum_cent != static_cast<uint64_t>(tc)) {
+                    throw std::runtime_error("DEFECT-K_idx: centroid count mismatch in DKB1");
+                }
+                std::vector<float2> centroids(tc);
+                f.read(reinterpret_cast<char*>(centroids.data()), static_cast<std::streamsize>(tc * sizeof(float2)));
+                if (!f) throw std::runtime_error("DEFECT-K_idx: truncated DKB1 centroid payload");
+
+                std::vector<__half2>  h_enc(static_cast<size_t>(cb_layers) * 1024u, __floats2half2_rn(60000.0f, 60000.0f));
+                std::vector<__half2>  h_rope(static_cast<size_t>(cb_layers) * 512u, __floats2half2_rn(0.0f, 0.0f));
+                std::vector<uint16_t> h_nope(static_cast<size_t>(cb_layers) * 512u, 0u);
+                std::vector<float>    layer_k_sc(cb_layers, 1.0f);
+                for (uint32_t l = 0; l < cb_layers; ++l) {
+                    const auto& ly = ly_tmp[l];
+                    float max_v = 1e-6f;
+                    uint32_t cur = 0;
+                    for (int p = 0; p < 64; ++p) {
+                        const uint32_t nc = 1u << ly.pair_bits[p];
+                        if (ly.cb_off + cur + nc > tc) {
+                            throw std::runtime_error("DEFECT-K_idx: centroid offset out of bounds");
+                        }
+                        for (uint32_t k = 0; k < nc; ++k) {
+                            const float2 pt = centroids[ly.cb_off + cur + k];
+                            if (p < 32) max_v = std::max(max_v, std::hypot(pt.x, pt.y));
+                            else        max_v = std::max(max_v, std::max(std::fabs(pt.x), std::fabs(pt.y)));
+                        }
+                        cur += nc;
+                    }
+                    const float lsc = std::max(max_v / 126.5f, 1e-8f);
+                    const float inv_sc = 1.0f / lsc;
+                    layer_k_sc[l] = lsc;
+                    cur = 0;
+                    for (int p = 0; p < 64; ++p) {
+                        const uint32_t nc = 1u << ly.pair_bits[p];
+                        for (uint32_t k = 0; k < nc; ++k) {
+                            const float2 pt = centroids[ly.cb_off + cur + k];
+                            h_enc[static_cast<size_t>(l) * 1024u + p * 16 + k] = __floats2half2_rn(pt.x, pt.y);
+                            if (p < 32) {
+                                h_rope[static_cast<size_t>(l) * 512u + p * 16 + k] = __floats2half2_rn(pt.x * inv_sc, pt.y * inv_sc);
+                            } else {
+                                const int qx = static_cast<int>(std::lrintf(std::max(-127.0f, std::min(127.0f, pt.x * inv_sc))));
+                                const int qy = static_cast<int>(std::lrintf(std::max(-127.0f, std::min(127.0f, pt.y * inv_sc))));
+                                h_nope[static_cast<size_t>(l) * 512u + (p - 32) * 16 + k] = static_cast<uint16_t>((qx & 0xFF) | ((qy & 0xFF) << 8));
+                            }
+                        }
+                        cur += nc;
+                    }
+                }
+                d_defect_cb_enc_f16    = rt.arena.alloc_typed<__half2>(h_enc.size());
+                d_defect_cb_rope_s_f16 = rt.arena.alloc_typed<__half2>(h_rope.size());
+                d_defect_cb_nope_i8x2  = rt.arena.alloc_typed<uint16_t>(h_nope.size());
+                OPTC_CK(cudaMemcpy(d_defect_cb_enc_f16, h_enc.data(), h_enc.size() * sizeof(__half2), cudaMemcpyHostToDevice));
+                OPTC_CK(cudaMemcpy(d_defect_cb_rope_s_f16, h_rope.data(), h_rope.size() * sizeof(__half2), cudaMemcpyHostToDevice));
+                OPTC_CK(cudaMemcpy(d_defect_cb_nope_i8x2, h_nope.data(), h_nope.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+                qsa_defect_descs.resize(n_qsa_slots);
+                qsa_idx_K_defect.resize(n_qsa_slots);
+                const size_t def_buf_bytes = kernels::defect_kidx_buf_bytes(max_idx_blocks);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    qsa_idx_K_defect[i] = rt.arena.alloc_typed<uint8_t>(def_buf_bytes);
+                    qsa_defect_descs[i].cb_enc_f16    = d_defect_cb_enc_f16 + static_cast<size_t>(i) * 1024u;
+                    qsa_defect_descs[i].cb_rope_s_f16 = d_defect_cb_rope_s_f16 + static_cast<size_t>(i) * 512u;
+                    qsa_defect_descs[i].cb_nope_i8x2  = d_defect_cb_nope_i8x2 + static_cast<size_t>(i) * 512u;
+                    qsa_defect_descs[i].blk_bytes     = 32u;
+                    qsa_defect_descs[i].layer_k_sc    = layer_k_sc[static_cast<size_t>(i)];
+                    qsa_defect_descs[i].rope_theta    = s.rope_theta;
+                }
+                std::vector<kernels::DefectKidxRepackSlotDesc> h_def_descs;
+                h_def_descs.reserve(static_cast<size_t>(n_qsa_slots));
+                for (int qi = 0; qi < n_qsa_slots; ++qi) {
+                    const int li = qsa_layer_of_slot[static_cast<size_t>(qi)];
+                    if (li >= 0 && layers[li].qsa_idx_qk != nullptr) {
+                        kernels::DefectKidxRepackSlotDesc d{};
+                        d.k_raw    = qsa_idx_K_raw[qi];
+                        d.k_norm   = layers[li].qsa_idx_kn;
+                        d.k_defect = qsa_idx_K_defect[qi];
+                        d.desc     = qsa_defect_descs[qi];
+                        h_def_descs.push_back(d);
+                    }
+                }
+                if (!h_def_descs.empty()) {
+                    n_qsa_defect_repack_descs = static_cast<int>(h_def_descs.size());
+                    d_qsa_defect_repack_descs = rt.arena.alloc_typed<kernels::DefectKidxRepackSlotDesc>(h_def_descs.size());
+                    OPTC_CK(cudaMemcpy(
+                        d_qsa_defect_repack_descs, h_def_descs.data(),
+                        h_def_descs.size() * sizeof(kernels::DefectKidxRepackSlotDesc),
+                        cudaMemcpyHostToDevice));
+                }
+                qsa_idx_K_i8.clear();
+                qsa_idx_K_sc.clear();
+                use_defect_kidx_z2 = true;
+                use_lsa_indexer = false; // DEFECT replaces INT8 K_idx directly
+                std::printf("[OPTC] DEFECT-K_idx Z2b enabled: %u QSA layers, %.3f BPE (32 B/blk SoA, %.1f MiB @ %d blks)\n",
+                            cb_layers, cb_bpe, (static_cast<double>(def_buf_bytes) * n_qsa_slots) / (1024.0 * 1024.0), max_idx_blocks);
             }
+            if (!use_defect_kidx_z2) {
+                qsa_idx_K_i8.resize(n_qsa_slots);
+                qsa_idx_K_sc.resize(n_qsa_slots);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    qsa_idx_K_i8[i]  = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(max_idx_blocks) * (s.idx_head_dim >> 2));
+                    qsa_idx_K_sc[i]  = rt.arena.alloc_typed<float>(max_idx_blocks);
+                }
+                // Wave R1: Pre-populate device descriptor table ONCE at load_optc() (ZERO per-round H2D!).
+                std::vector<kernels::QsaIdxRepackSlotDesc> h_descs;
+                h_descs.reserve(static_cast<size_t>(n_qsa_slots));
+                for (int qi = 0; qi < n_qsa_slots; ++qi) {
+                    const int li = qsa_layer_of_slot[static_cast<size_t>(qi)];
+                    if (li >= 0 && layers[li].qsa_idx_qk != nullptr) {
+                        kernels::QsaIdxRepackSlotDesc desc{};
+                        desc.k_raw  = qsa_idx_K_raw[qi];
+                        desc.k_norm = layers[li].qsa_idx_kn;
+                        desc.k_i8x4 = qsa_idx_K_i8[qi];
+                        desc.k_sc   = qsa_idx_K_sc[qi];
+                        h_descs.push_back(desc);
+                    }
+                }
+                if (!h_descs.empty()) {
+                    n_qsa_repack_descs = static_cast<int>(h_descs.size());
+                    d_qsa_repack_descs = rt.arena.alloc_typed<kernels::QsaIdxRepackSlotDesc>(h_descs.size());
+                    OPTC_CK(cudaMemcpy(
+                        d_qsa_repack_descs, h_descs.data(),
+                        h_descs.size() * sizeof(kernels::QsaIdxRepackSlotDesc),
+                        cudaMemcpyHostToDevice));
+                }
+            }
+            spec_qsa_idx_K_raw_all = rt.arena.alloc_typed<float>(static_cast<size_t>(n_qsa_slots) * spec_T_cap * s.idx_head_dim);
         }
         if (n_qsa_slots > 0) {
             const size_t C_kv_sz = static_cast<size_t>(s.qsa_kv_heads) * s.qsa_head_dim;
@@ -3884,8 +4066,13 @@ public:
         if (dLsaNClusters)      OPTC_CK(cudaMemsetAsync(dLsaNClusters, 0, sizeof(int32_t), st_main));
         for (auto* p : qsa_idx_K_raw) OPTC_CK(cudaMemsetAsync(p, 0, static_cast<size_t>(idx_raw_ring_cap) * s.idx_head_dim * 4, st_main));
         if (zero_blks > 0) {
-            for (auto* p : qsa_idx_K_i8)  OPTC_CK(cudaMemsetAsync(p, 0, static_cast<size_t>(zero_blks) * (s.idx_head_dim >> 2) * 4, st_main));
-            for (auto* p : qsa_idx_K_sc)  OPTC_CK(cudaMemsetAsync(p, 0, static_cast<size_t>(zero_blks) * 4, st_main));
+            if (use_defect_kidx_z2) {
+                const size_t def_b = kernels::defect_kidx_buf_bytes(zero_blks);
+                for (auto* p : qsa_idx_K_defect) OPTC_CK(cudaMemsetAsync(p, 0, def_b, st_main));
+            } else {
+                for (auto* p : qsa_idx_K_i8)  OPTC_CK(cudaMemsetAsync(p, 0, static_cast<size_t>(zero_blks) * (s.idx_head_dim >> 2) * 4, st_main));
+                for (auto* p : qsa_idx_K_sc)  OPTC_CK(cudaMemsetAsync(p, 0, static_cast<size_t>(zero_blks) * 4, st_main));
+            }
         }
         if (dPleConvState) OPTC_CK(cudaMemsetAsync(dPleConvState, 0, static_cast<size_t>(4 * s.hidden_size) * 12 * 2, st_main));
         if (d_router_ema_state) OPTC_CK(cudaMemsetAsync(d_router_ema_state, 0, static_cast<size_t>(s.n_layers) * s.n_experts * sizeof(float), st_main));
@@ -4109,11 +4296,19 @@ public:
                             snap.idx_k_raw_host.clear();
                         }
                         if (j.qsa_slab != nullptr && j.bytes_idx_i8 > 0) {
-                            assign_pod_bytes_(snap.idx_k_i8_host, j.qsa_slab + j.off_idx_i8, j.bytes_idx_i8);
-                            assign_pod_bytes_(snap.idx_k_sc_host, j.qsa_slab + j.off_idx_sc, j.bytes_idx_sc);
+                            if (j.is_idx_defect) {
+                                assign_pod_bytes_(snap.idx_k_defect_host, j.qsa_slab + j.off_idx_i8, j.bytes_idx_i8);
+                                snap.idx_k_i8_host.clear();
+                                snap.idx_k_sc_host.clear();
+                            } else {
+                                assign_pod_bytes_(snap.idx_k_i8_host, j.qsa_slab + j.off_idx_i8, j.bytes_idx_i8);
+                                assign_pod_bytes_(snap.idx_k_sc_host, j.qsa_slab + j.off_idx_sc, j.bytes_idx_sc);
+                                snap.idx_k_defect_host.clear();
+                            }
                         } else {
                             snap.idx_k_i8_host.clear();
                             snap.idx_k_sc_host.clear();
+                            snap.idx_k_defect_host.clear();
                         }
 
                         std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
@@ -4236,8 +4431,8 @@ public:
         const bool want_idx = (n_qsa > 0 && cur_pos > 0);
         const int idx_rows  = want_idx ? std::min(4, idx_raw_ring_cap) : 0;
         const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
-        const size_t idx_i8_per  = want_idx ? (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t)) : 0ULL;
-        const size_t idx_sc_per  = want_idx ? sizeof(float) : 0ULL;
+        const size_t idx_i8_per  = want_idx ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
+        const size_t idx_sc_per  = (want_idx && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
 
         size_t cur_off = 0;
         ck.off_gdn_s       = cur_off; ck.bytes_gdn_s       = gdn_s_bytes; cur_off = align64(cur_off + gdn_s_bytes);
@@ -4299,10 +4494,17 @@ public:
                 }
             }
             if (want_idx) {
-                idx_i8_layer_b = static_cast<size_t>(n_blks_used) * (s.idx_head_dim >> 2) * sizeof(int32_t);
-                idx_sc_layer_b = static_cast<size_t>(n_blks_used) * sizeof(float);
-                idx_i8_tot = qsa_idx_K_i8.size() * idx_i8_layer_b;
-                idx_sc_tot = qsa_idx_K_sc.size() * idx_sc_layer_b;
+                if (use_defect_kidx_z2) {
+                    idx_i8_layer_b = kernels::defect_kidx_buf_bytes(n_blks_used);
+                    idx_sc_layer_b = 0ULL;
+                    idx_i8_tot = qsa_idx_K_defect.size() * idx_i8_layer_b;
+                    idx_sc_tot = 0ULL;
+                } else {
+                    idx_i8_layer_b = static_cast<size_t>(n_blks_used) * (s.idx_head_dim >> 2) * sizeof(int32_t);
+                    idx_sc_layer_b = static_cast<size_t>(n_blks_used) * sizeof(float);
+                    idx_i8_tot = qsa_idx_K_i8.size() * idx_i8_layer_b;
+                    idx_sc_tot = qsa_idx_K_sc.size() * idx_sc_layer_b;
+                }
             }
             q_off = 0;
             qsa_off_a  = q_off; q_off = align64(q_off + qsa_a_tot);
@@ -4373,12 +4575,18 @@ public:
                 OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_raw + qi * idx_raw_per,
                                         qsa_idx_K_raw[qi] + static_cast<size_t>(b_r0) * s.idx_head_dim,
                                         idx_raw_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
-                                        qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
-                                        idx_i8_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_sc + qi * idx_sc_per,
-                                        qsa_idx_K_sc[qi] + b_blk,
-                                        idx_sc_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                if (use_defect_kidx_z2) {
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
+                                            qsa_idx_K_defect[qi] + static_cast<size_t>(b_blk >> 5) * 1024ULL,
+                                            idx_i8_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
+                                            qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
+                                            idx_i8_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_sc + qi * idx_sc_per,
+                                            qsa_idx_K_sc[qi] + b_blk,
+                                            idx_sc_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
             }
         }
         if (do_l2 && qsa_snap_pinned_ != nullptr) {
@@ -4399,9 +4607,15 @@ public:
                 }
             }
             if (want_idx && idx_i8_tot > 0) {
-                for (size_t i = 0; i < qsa_idx_K_i8.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_i8 + i * idx_i8_layer_b, qsa_idx_K_i8[i], idx_i8_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
-                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_sc + i * idx_sc_layer_b, qsa_idx_K_sc[i], idx_sc_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                if (use_defect_kidx_z2) {
+                    for (size_t i = 0; i < qsa_idx_K_defect.size(); ++i) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_i8 + i * idx_i8_layer_b, qsa_idx_K_defect[i], idx_i8_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    }
+                } else {
+                    for (size_t i = 0; i < qsa_idx_K_i8.size(); ++i) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_i8 + i * idx_i8_layer_b, qsa_idx_K_i8[i], idx_i8_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                        OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_sc + i * idx_sc_layer_b, qsa_idx_K_sc[i], idx_sc_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    }
                 }
             }
         }
@@ -4448,6 +4662,7 @@ public:
             j.has_ple_conv        = (ple_bytes > 0);
             j.has_router_ema      = (ema_bytes > 0);
             j.has_idx_boundary    = want_idx;
+            j.is_idx_defect       = use_defect_kidx_z2;
             j.idx_raw_row0        = b_r0;
             j.idx_raw_rows        = idx_rows;
             j.ple_history         = ple_history;
@@ -4542,12 +4757,18 @@ public:
                     OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_raw + qi * ck.bytes_idx_raw_per_slot,
                                             qsa_idx_K_raw[qi] + static_cast<size_t>(ck.idx_boundary_raw_off) * s.idx_head_dim,
                                             ck.bytes_idx_raw_per_slot, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
-                                            qsa_idx_K_i8[qi] + static_cast<size_t>(ck.idx_boundary_blk) * (s.idx_head_dim >> 2),
-                                            ck.bytes_idx_i8_per_slot, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_sc + qi * ck.bytes_idx_sc_per_slot,
-                                            qsa_idx_K_sc[qi] + ck.idx_boundary_blk,
-                                            ck.bytes_idx_sc_per_slot, cudaMemcpyDeviceToHost, st_main));
+                    if (use_defect_kidx_z2) {
+                        OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
+                                                qsa_idx_K_defect[qi] + static_cast<size_t>(ck.idx_boundary_blk >> 5) * 1024ULL,
+                                                ck.bytes_idx_i8_per_slot, cudaMemcpyDeviceToHost, st_main));
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
+                                                qsa_idx_K_i8[qi] + static_cast<size_t>(ck.idx_boundary_blk) * (s.idx_head_dim >> 2),
+                                                ck.bytes_idx_i8_per_slot, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(rs + ck.off_idx_sc + qi * ck.bytes_idx_sc_per_slot,
+                                                qsa_idx_K_sc[qi] + ck.idx_boundary_blk,
+                                                ck.bytes_idx_sc_per_slot, cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
             }
             if (j.commit_l2 && pending_z1_dbg_qsa_b_ > 0) {
@@ -4570,9 +4791,15 @@ public:
                     }
                 }
                 if (j.has_idx_boundary && j.bytes_idx_i8 > 0) {
-                    for (size_t i = 0; i < qsa_idx_K_i8.size(); ++i) {
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_idx_i8 + i * pending_z1_dbg_i8_lp_, qsa_idx_K_i8[i], pending_z1_dbg_i8_lp_, cudaMemcpyDeviceToHost, st_main));
-                        OPTC_CK(cudaMemcpyAsync(rq + j.off_idx_sc + i * pending_z1_dbg_sc_lp_, qsa_idx_K_sc[i], pending_z1_dbg_sc_lp_, cudaMemcpyDeviceToHost, st_main));
+                    if (use_defect_kidx_z2) {
+                        for (size_t i = 0; i < qsa_idx_K_defect.size(); ++i) {
+                            OPTC_CK(cudaMemcpyAsync(rq + j.off_idx_i8 + i * pending_z1_dbg_i8_lp_, qsa_idx_K_defect[i], pending_z1_dbg_i8_lp_, cudaMemcpyDeviceToHost, st_main));
+                        }
+                    } else {
+                        for (size_t i = 0; i < qsa_idx_K_i8.size(); ++i) {
+                            OPTC_CK(cudaMemcpyAsync(rq + j.off_idx_i8 + i * pending_z1_dbg_i8_lp_, qsa_idx_K_i8[i], pending_z1_dbg_i8_lp_, cudaMemcpyDeviceToHost, st_main));
+                            OPTC_CK(cudaMemcpyAsync(rq + j.off_idx_sc + i * pending_z1_dbg_sc_lp_, qsa_idx_K_sc[i], pending_z1_dbg_sc_lp_, cudaMemcpyDeviceToHost, st_main));
+                        }
                     }
                 }
             }
@@ -4797,8 +5024,16 @@ public:
         if (!qsa_idx_K_raw.empty() && cur_pos > 0) {
             const int n_blks_used = (cur_pos + 3) / 4;
             const size_t i8_cnt = static_cast<size_t>(n_blks_used) * (s.idx_head_dim >> 2);
-            snap.idx_k_i8_host.resize(qsa_idx_K_i8.size() * i8_cnt);
-            snap.idx_k_sc_host.resize(qsa_idx_K_sc.size() * n_blks_used);
+            const size_t def_b  = use_defect_kidx_z2 ? kernels::defect_kidx_buf_bytes(n_blks_used) : 0ULL;
+            if (use_defect_kidx_z2) {
+                snap.idx_k_defect_host.resize(qsa_idx_K_defect.size() * def_b);
+                snap.idx_k_i8_host.clear();
+                snap.idx_k_sc_host.clear();
+            } else {
+                snap.idx_k_i8_host.resize(qsa_idx_K_i8.size() * i8_cnt);
+                snap.idx_k_sc_host.resize(qsa_idx_K_sc.size() * n_blks_used);
+                snap.idx_k_defect_host.clear();
+            }
             if (use_short_prefill_y1) {
                 // Only the 4 boundary rows [p0..p0+3] of qsa_idx_K_raw are needed on restore (20 KB vs 80 MiB ring!)
                 const int p0   = (cur_pos - 1) & ~3;
@@ -4821,8 +5056,12 @@ public:
                                                 qsa_idx_K_raw[i] + static_cast<size_t>(row0) * s.idx_head_dim,
                                                 r_cnt * sizeof(float), cudaMemcpyDeviceToHost, st_main));
                     }
-                    OPTC_CK(cudaMemcpyAsync(snap.idx_k_i8_host.data() + i * i8_cnt, qsa_idx_K_i8[i], i8_cnt * 4, cudaMemcpyDeviceToHost, st_main));
-                    OPTC_CK(cudaMemcpyAsync(snap.idx_k_sc_host.data() + i * n_blks_used, qsa_idx_K_sc[i], n_blks_used * 4, cudaMemcpyDeviceToHost, st_main));
+                    if (use_defect_kidx_z2) {
+                        OPTC_CK(cudaMemcpyAsync(snap.idx_k_defect_host.data() + i * def_b, qsa_idx_K_defect[i], def_b, cudaMemcpyDeviceToHost, st_main));
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(snap.idx_k_i8_host.data() + i * i8_cnt, qsa_idx_K_i8[i], i8_cnt * 4, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.idx_k_sc_host.data() + i * n_blks_used, qsa_idx_K_sc[i], n_blks_used * 4, cudaMemcpyDeviceToHost, st_main));
+                    }
                 }
                 async_d2h_issued = true;
             } else {
@@ -4830,8 +5069,12 @@ public:
                 snap.idx_k_raw_host.resize(qsa_idx_K_raw.size() * r_cnt);
                 for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
                     OPTC_CK(cudaMemcpy(snap.idx_k_raw_host.data() + i * r_cnt, qsa_idx_K_raw[i], r_cnt * 4, cudaMemcpyDeviceToHost));
-                    OPTC_CK(cudaMemcpy(snap.idx_k_i8_host.data() + i * i8_cnt, qsa_idx_K_i8[i], i8_cnt * 4, cudaMemcpyDeviceToHost));
-                    OPTC_CK(cudaMemcpy(snap.idx_k_sc_host.data() + i * n_blks_used, qsa_idx_K_sc[i], n_blks_used * 4, cudaMemcpyDeviceToHost));
+                    if (use_defect_kidx_z2) {
+                        OPTC_CK(cudaMemcpy(snap.idx_k_defect_host.data() + i * def_b, qsa_idx_K_defect[i], def_b, cudaMemcpyDeviceToHost));
+                    } else {
+                        OPTC_CK(cudaMemcpy(snap.idx_k_i8_host.data() + i * i8_cnt, qsa_idx_K_i8[i], i8_cnt * 4, cudaMemcpyDeviceToHost));
+                        OPTC_CK(cudaMemcpy(snap.idx_k_sc_host.data() + i * n_blks_used, qsa_idx_K_sc[i], n_blks_used * 4, cudaMemcpyDeviceToHost));
+                    }
                 }
             }
         }
@@ -4935,20 +5178,29 @@ public:
         if (!qsa_idx_K_raw.empty() && snap.kv_len > 0 && !snap.idx_k_raw_host.empty()) {
             const int n_blks_used = (snap.kv_len + 3) / 4;
             const size_t i8_cnt = static_cast<size_t>(n_blks_used) * (s.idx_head_dim >> 2);
+            const size_t def_b  = use_defect_kidx_z2 ? kernels::defect_kidx_buf_bytes(n_blks_used) : 0ULL;
             if (snap.idx_raw_rows > 0) {
                 const size_t r_cnt = static_cast<size_t>(snap.idx_raw_rows) * s.idx_head_dim;
                 for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(qsa_idx_K_raw[i] + static_cast<size_t>(snap.idx_raw_row0) * s.idx_head_dim,
                                             snap.idx_k_raw_host.data() + i * r_cnt, r_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    if (use_defect_kidx_z2) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_defect[i], snap.idx_k_defect_host.data() + i * def_b, def_b, cudaMemcpyHostToDevice, st_main));
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    }
                 }
             } else {
                 const size_t r_cnt = static_cast<size_t>(idx_raw_ring_cap) * s.idx_head_dim;
                 for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(qsa_idx_K_raw[i], snap.idx_k_raw_host.data() + i * r_cnt, r_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    if (use_defect_kidx_z2) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_defect[i], snap.idx_k_defect_host.data() + i * def_b, def_b, cudaMemcpyHostToDevice, st_main));
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    }
                 }
             }
         }
@@ -5037,8 +5289,8 @@ public:
         const bool want_idx = (n_qsa > 0 && cur_pos > 0);
         const int idx_rows  = want_idx ? std::min(4, idx_raw_ring_cap) : 0;
         const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
-        const size_t idx_i8_per  = want_idx ? (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t)) : 0ULL;
-        const size_t idx_sc_per  = want_idx ? sizeof(float) : 0ULL;
+        const size_t idx_i8_per  = want_idx ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
+        const size_t idx_sc_per  = (want_idx && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
 
         size_t cur_off = 0;
         ck.off_gdn_s       = cur_off; ck.bytes_gdn_s       = gdn_s_bytes; cur_off = align64(cur_off + gdn_s_bytes);
@@ -5116,12 +5368,18 @@ public:
                 OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_raw + qi * idx_raw_per,
                                         qsa_idx_K_raw[qi] + static_cast<size_t>(b_r0) * s.idx_head_dim,
                                         idx_raw_per, cudaMemcpyDeviceToHost, st_main));
-                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
-                                        qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
-                                        idx_i8_per, cudaMemcpyDeviceToHost, st_main));
-                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_sc + qi * idx_sc_per,
-                                        qsa_idx_K_sc[qi] + b_blk,
-                                        idx_sc_per, cudaMemcpyDeviceToHost, st_main));
+                if (use_defect_kidx_z2) {
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
+                                            qsa_idx_K_defect[qi] + static_cast<size_t>(b_blk >> 5) * 1024ULL,
+                                            idx_i8_per, cudaMemcpyDeviceToHost, st_main));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
+                                            qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
+                                            idx_i8_per, cudaMemcpyDeviceToHost, st_main));
+                    OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_sc + qi * idx_sc_per,
+                                            qsa_idx_K_sc[qi] + b_blk,
+                                            idx_sc_per, cudaMemcpyDeviceToHost, st_main));
+                }
             }
         }
         OPTC_CK(cudaStreamSynchronize(st_main));
@@ -5213,12 +5471,18 @@ public:
                 OPTC_CK(cudaMemcpyAsync(qsa_idx_K_raw[qi] + static_cast<size_t>(b_r0) * s.idx_head_dim,
                                         slab + ck.off_idx_raw + qi * ck.bytes_idx_raw_per_slot,
                                         ck.bytes_idx_raw_per_slot, cudaMemcpyHostToDevice, st_main));
-                OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
-                                        slab + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
-                                        ck.bytes_idx_i8_per_slot, cudaMemcpyHostToDevice, st_main));
-                OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[qi] + b_blk,
-                                        slab + ck.off_idx_sc + qi * ck.bytes_idx_sc_per_slot,
-                                        ck.bytes_idx_sc_per_slot, cudaMemcpyHostToDevice, st_main));
+                if (use_defect_kidx_z2) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_defect[qi] + static_cast<size_t>(b_blk >> 5) * 1024ULL,
+                                            slab + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
+                                            ck.bytes_idx_i8_per_slot, cudaMemcpyHostToDevice, st_main));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
+                                            slab + ck.off_idx_i8 + qi * ck.bytes_idx_i8_per_slot,
+                                            ck.bytes_idx_i8_per_slot, cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[qi] + b_blk,
+                                            slab + ck.off_idx_sc + qi * ck.bytes_idx_sc_per_slot,
+                                            ck.bytes_idx_sc_per_slot, cudaMemcpyHostToDevice, st_main));
+                }
             }
         }
         lsa_clustered_blks = ck.lsa_clustered_blks;
@@ -7024,9 +7288,15 @@ public:
                     }
                     kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
                         dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
-                    int max_touched = (T + 3) / 4 + 1;
-                    kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
-                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                    if (use_defect_kidx_z2) {
+                        kernels::launch_qsa_indexer_pack_defect_z2(
+                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                            T, 1e-6f, idx_raw_ring_mask, aux_st);
+                    } else {
+                        int max_touched = (T + 3) / 4 + 1;
+                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                    }
                     if (!dense_causal_prefill) {
                         const bool need_sorted_topk = (T >= 32) && ((qsa_KV_k8v8.empty() && qsa_KV_k4v4.empty()) || canonical_prefix_invariant);
                         const bool run_lsa = use_lsa_indexer && !qsa_lsa_cent_i8.empty()
@@ -7107,19 +7377,57 @@ public:
                             } else if (use_fp16_qsa) {
                                 __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
                                 if (eff_idx_group == 2) {
-                                    kernels::launch_qsa_grouped_indexer_topk_fp16<2>(
-                                        qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], pos_p,
-                                        rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
-                                        scores_h, sb_p, tc, nb_use, B_budget,
-                                        /*pool_mode=*/0, s.idx_head_dim, aux_st, need_sorted_topk, use_w5a_idx_v3);
+                                    if (use_defect_kidx_z2) {
+                                        const int T_grp = (tc + 1) / 2;
+                                        kernels::launch_qsa_pool_idx_q<2>(
+                                            qi8_p, qsc_p, pos_p,
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
+                                            tc, /*pool_mode=*/0, s.idx_head_dim, aux_st);
+                                        const int32_t* d_pos_last = (rt.scratch.qsa_idx_pos_grp != nullptr)
+                                            ? (rt.scratch.qsa_idx_pos_grp + (T_grp - 1))
+                                            : (pos_p + (tc - 1));
+                                        kernels::launch_qsa_rows_defect_z2<true>(
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp,
+                                            qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                            scores_h, T_grp, nb_use, 170, aux_st, d_pos_last);
+                                        kernels::launch_qsa_indexer_topk_blocks_grouped_fp16_2pass<2>(
+                                            scores_h, pos_p, sb_p, tc, nb_use, B_budget, aux_st, need_sorted_topk);
+                                    } else {
+                                        kernels::launch_qsa_grouped_indexer_topk_fp16<2>(
+                                            qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], pos_p,
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
+                                            scores_h, sb_p, tc, nb_use, B_budget,
+                                            /*pool_mode=*/0, s.idx_head_dim, aux_st, need_sorted_topk, use_w5a_idx_v3);
+                                    }
                                 } else if (eff_idx_group == 4) {
-                                    kernels::launch_qsa_grouped_indexer_topk_fp16<4>(
-                                        qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], pos_p,
-                                        rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
-                                        scores_h, sb_p, tc, nb_use, B_budget,
-                                        /*pool_mode=*/0, s.idx_head_dim, aux_st, need_sorted_topk, use_w5a_idx_v3);
+                                    if (use_defect_kidx_z2) {
+                                        const int T_grp = (tc + 3) / 4;
+                                        kernels::launch_qsa_pool_idx_q<4>(
+                                            qi8_p, qsc_p, pos_p,
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
+                                            tc, /*pool_mode=*/0, s.idx_head_dim, aux_st);
+                                        const int32_t* d_pos_last = (rt.scratch.qsa_idx_pos_grp != nullptr)
+                                            ? (rt.scratch.qsa_idx_pos_grp + (T_grp - 1))
+                                            : (pos_p + (tc - 1));
+                                        kernels::launch_qsa_rows_defect_z2<true>(
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp,
+                                            qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                            scores_h, T_grp, nb_use, 170, aux_st, d_pos_last);
+                                        kernels::launch_qsa_indexer_topk_blocks_grouped_fp16_2pass<4>(
+                                            scores_h, pos_p, sb_p, tc, nb_use, B_budget, aux_st, need_sorted_topk);
+                                    } else {
+                                        kernels::launch_qsa_grouped_indexer_topk_fp16<4>(
+                                            qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], pos_p,
+                                            rt.scratch.qsa_idx_q_i8_grp, rt.scratch.qsa_idx_q_sc_grp, rt.scratch.qsa_idx_pos_grp,
+                                            scores_h, sb_p, tc, nb_use, B_budget,
+                                            /*pool_mode=*/0, s.idx_head_dim, aux_st, need_sorted_topk, use_w5a_idx_v3);
+                                    }
                                 } else {
-                                    if (use_w5a_idx_v3) {
+                                    if (use_defect_kidx_z2) {
+                                        kernels::launch_qsa_rows_defect_z2<true>(
+                                            qi8_p, qsc_p, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                            scores_h, tc, nb_use, 170, aux_st, pos_p + (tc - 1));
+                                    } else if (use_w5a_idx_v3) {
                                         kernels::launch_qsa_rows_int8_fp16_v3(
                                             qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
                                             scores_h, tc, nb_use, s.idx_head_dim, aux_st, pos_p + (tc - 1));
@@ -7137,9 +7445,15 @@ public:
                                         scores_h, pos_p, sb_p, tc, nb_use, B_budget, aux_st, need_sorted_topk);
                                 }
                             } else {
-                                kernels::launch_qsa_rows_int8(
-                                    qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                    dIdxScores, tc, nb_use, s.idx_head_dim, 170, aux_st, pos_p + (tc - 1));
+                                if (use_defect_kidx_z2) {
+                                    kernels::launch_qsa_rows_defect_z2<false>(
+                                        qi8_p, qsc_p, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                        dIdxScores, tc, nb_use, 170, aux_st, pos_p + (tc - 1));
+                                } else {
+                                    kernels::launch_qsa_rows_int8(
+                                        qi8_p, qsc_p, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                        dIdxScores, tc, nb_use, s.idx_head_dim, 170, aux_st, pos_p + (tc - 1));
+                                }
                                 if (T > 1) {
                                     kernels::qsa_indexer_fix_self_block_score_kernel<128, 64><<<tc, 128, 0, aux_st>>>(
                                         qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_p, qi8_p, qsc_p,
@@ -7788,8 +8102,14 @@ public:
                         int32_t* sb_b = dSparseBlocks + t_off * B_budget;
                         kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(L_br, s.idx_n_heads + 1), 128, 0, aux_st>>>(
                             qk_b, lw.qsa_idx_qn, pos_b, qi8_b, qsc_b, qsa_idx_K_raw[qi], L_br, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
-                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
-                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], L_br, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        if (use_defect_kidx_z2) {
+                            kernels::launch_qsa_indexer_pack_defect_z2(
+                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                L_br, 1e-6f, idx_raw_ring_mask, aux_st);
+                        } else {
+                            kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                                qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], L_br, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        }
                         if (run_lsa) {
                             const int P_use = std::min(std::min(lsa_P_buckets, 1024), lsa_n_clusters);
                             const int tail_cap = kernels::kLsaWardWindowBlks;
@@ -7811,9 +8131,15 @@ public:
                             kernels::lsa_small_topk_remap_kernel<false><<<L_br, 256, 0, aux_st>>>(
                                 dLsaCandScores, dLsaCandIds, sb_b, n_cand, n_cand, B_budget);
                         } else {
-                            kernels::launch_qsa_rows_int8(
-                                qi8_b, qsc_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                dIdxScores, L_br, max_idx_blocks, s.idx_head_dim, 170, aux_st, pos_b + (L_br - 1));
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_rows_defect_z2<false>(
+                                    qi8_b, qsc_b, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    dIdxScores, L_br, max_idx_blocks, 170, aux_st, pos_b + (L_br - 1));
+                            } else {
+                                kernels::launch_qsa_rows_int8(
+                                    qi8_b, qsc_b, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                    dIdxScores, L_br, max_idx_blocks, s.idx_head_dim, 170, aux_st, pos_b + (L_br - 1));
+                            }
                             if (L_br > 1) {
                                 kernels::qsa_indexer_fix_self_block_score_kernel<128, 64><<<L_br, 128, 0, aux_st>>>(
                                     qsa_idx_K_raw[qi], lw.qsa_idx_kn, pos_b, qi8_b, qsc_b,
@@ -8733,7 +9059,10 @@ public:
             }
             if (n_commit < T_verify && !qsa_idx_K_raw.empty()) {
                 const int pos_end = cur_pos + n_commit - 1;
-                if (d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
+                if (use_defect_kidx_z2 && d_qsa_defect_repack_descs != nullptr && n_qsa_defect_repack_descs > 0) {
+                    kernels::qsa_indexer_repack_single_block_defect_batched_z2_kernel<<<n_qsa_defect_repack_descs, 256, 0, cst>>>(
+                        d_qsa_defect_repack_descs, n_qsa_defect_repack_descs, pos_end, 1e-6f, idx_raw_ring_mask);
+                } else if (d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
                     kernels::qsa_indexer_repack_single_block_batched_kernel<128, 64><<<n_qsa_repack_descs, 128, 0, cst>>>(
                         d_qsa_repack_descs, n_qsa_repack_descs, pos_end, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                 } else {
@@ -8803,7 +9132,10 @@ public:
         // 3) If partial rejection, repack ONLY the single boundary 4-token QSA indexer block so even PrefixSnapshot is 100% bit-exact!
         if (n_commit < T_verify && !qsa_idx_K_raw.empty()) {
             const int pos_end = cur_pos + n_commit - 1;
-            if (use_commit_batched_r1 && d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
+            if (use_defect_kidx_z2 && d_qsa_defect_repack_descs != nullptr && n_qsa_defect_repack_descs > 0) {
+                kernels::qsa_indexer_repack_single_block_defect_batched_z2_kernel<<<n_qsa_defect_repack_descs, 256, 0, cst>>>(
+                    d_qsa_defect_repack_descs, n_qsa_defect_repack_descs, pos_end, 1e-6f, idx_raw_ring_mask);
+            } else if (use_commit_batched_r1 && d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
                 kernels::qsa_indexer_repack_single_block_batched_kernel<128, 64><<<n_qsa_repack_descs, 128, 0, cst>>>(
                     d_qsa_repack_descs, n_qsa_repack_descs, pos_end, s.rope_theta, 1e-6f, idx_raw_ring_mask);
             } else {
@@ -9088,14 +9420,23 @@ public:
                     const float* idx_win = spec_qsa_idx_K_raw_all + (static_cast<size_t>(qi) * spec_T_cap + t_off) * s.idx_head_dim;
                     restore_qsa_idx_k_raw_kernel<<<n_commit, s.idx_head_dim, 0, st_main>>>(
                         idx_win, qsa_idx_K_raw[qi], n_commit, cur_pos, s.idx_head_dim, idx_raw_ring_mask);
-                    kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, st_main>>>(
-                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                        n_commit, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                    if (use_defect_kidx_z2) {
+                        kernels::launch_qsa_indexer_pack_defect_z2(
+                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                            n_commit, 1e-6f, idx_raw_ring_mask, st_main);
+                    } else {
+                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, st_main>>>(
+                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                            n_commit, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                    }
                 }
             }
         } else if (n_commit < L_br && !qsa_idx_K_raw.empty()) {
             const int pos_end = cur_pos + n_commit - 1;
-            if (use_commit_batched_r1 && d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
+            if (use_defect_kidx_z2 && d_qsa_defect_repack_descs != nullptr && n_qsa_defect_repack_descs > 0) {
+                kernels::qsa_indexer_repack_single_block_defect_batched_z2_kernel<<<n_qsa_defect_repack_descs, 256, 0, st_main>>>(
+                    d_qsa_defect_repack_descs, n_qsa_defect_repack_descs, pos_end, 1e-6f, idx_raw_ring_mask);
+            } else if (use_commit_batched_r1 && d_qsa_repack_descs != nullptr && n_qsa_repack_descs > 0) {
                 kernels::qsa_indexer_repack_single_block_batched_kernel<128, 64><<<n_qsa_repack_descs, 128, 0, st_main>>>(
                     d_qsa_repack_descs, n_qsa_repack_descs, pos_end, s.rope_theta, 1e-6f, idx_raw_ring_mask);
             } else {
@@ -9321,16 +9662,28 @@ public:
                         } else if (use_w8a1 && use_w3c_qsa_topk_fp16 && B_budget <= 512 && s.idx_head_dim == 128) {
                             // Wave 8A1 Sparse fast-path: lossless FP16 INT8-TC scorer + 2-Pass SMEM-compacting TopK
                             __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
-                            kernels::launch_qsa_rows_int8_fp16(
-                                dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                scores_h, T, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_rows_defect_z2<true>(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    scores_h, T, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                            } else {
+                                kernels::launch_qsa_rows_int8_fp16(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                    scores_h, T, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                            }
                             kernels::launch_qsa_indexer_topk_blocks_fp16_2pass(
                                 scores_h, dTreeCommittedPos, dSparseBlocks, T, max_idx_blocks, B_budget, aux_st,
                                 /*sort_asc=*/false);
                         } else {
-                            kernels::launch_qsa_rows_int8(
-                                dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                dIdxScores, T, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos, canonical_prefix_invariant);
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_rows_defect_z2<false>(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    dIdxScores, T, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                            } else {
+                                kernels::launch_qsa_rows_int8(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                    dIdxScores, T, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos, canonical_prefix_invariant);
+                            }
                             if (canonical_prefix_invariant && spec_qsa_idx_K_raw_all != nullptr) {
                                 const float* tree_k_raw = spec_qsa_idx_K_raw_all + static_cast<size_t>(qi) * spec_T_cap * s.idx_head_dim;
                                 const int max_tail_blks = (T + 3) / 4 + 1;
@@ -10011,9 +10364,15 @@ public:
                 const float* idx_src = spec_qsa_idx_K_raw_all + static_cast<size_t>(qi) * spec_T_cap * s.idx_head_dim;
                 restore_qsa_idx_k_raw_tree_kernel<<<n_commit, s.idx_head_dim, 0, cst>>>(
                     idx_src, dTreeWinNodes, qsa_idx_K_raw[qi], n_commit, cur_pos, s.idx_head_dim, idx_raw_ring_mask);
-                kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, cst>>>(
-                    qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                    n_commit, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                if (use_defect_kidx_z2) {
+                    kernels::launch_qsa_indexer_pack_defect_z2(
+                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                        n_commit, 1e-6f, idx_raw_ring_mask, cst);
+                } else {
+                    kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, cst>>>(
+                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                        n_commit, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                }
             }
         }
 
@@ -10536,9 +10895,15 @@ public:
                                                && (B_budget <= 512) && (s.idx_head_dim == 128);
                         if (use_fp16_idx) {
                             __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
-                            kernels::launch_qsa_rows_int8_fp16(
-                                dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                scores_h, T_cur, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_rows_defect_z2<true>(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    scores_h, T_cur, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                            } else {
+                                kernels::launch_qsa_rows_int8_fp16(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                    scores_h, T_cur, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                            }
                             if (tidar_k_raw_dst != nullptr) {
                                 kernels::launch_qsa_indexer_fix_tidar_tail_scores_fp16<128, 64>(
                                     qsa_idx_K_raw[qi], tidar_k_raw_dst, lw.qsa_idx_kn, dPosIds, dTreeBasePos,
@@ -10549,9 +10914,15 @@ public:
                                 scores_h, dTidarIdxPos, dSparseBlocks, T_cur, max_idx_blocks, B_budget, aux_st,
                                 /*sort_asc=*/true);
                         } else {
-                            kernels::launch_qsa_rows_int8(
-                                dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                dIdxScores, T_cur, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos);
+                            if (use_defect_kidx_z2) {
+                                kernels::launch_qsa_rows_defect_z2<false>(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                    dIdxScores, T_cur, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                            } else {
+                                kernels::launch_qsa_rows_int8(
+                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                    dIdxScores, T_cur, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos);
+                            }
                             if (tidar_k_raw_dst != nullptr) {
                                 kernels::launch_qsa_indexer_fix_tidar_tail_scores<128, 64>(
                                     qsa_idx_K_raw[qi], tidar_k_raw_dst, lw.qsa_idx_kn, dPosIds, dTreeBasePos,
@@ -11609,16 +11980,28 @@ public:
                                     dLsaCandScores, dLsaCandIds, dSparseBlocks, n_cand, n_cand, B_budget);
                             } else if (use_w8a1 && use_w3c_qsa_topk_fp16 && B_budget <= 512 && s.idx_head_dim == 128) {
                                 __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
-                                kernels::launch_qsa_rows_int8_fp16(
-                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                    scores_h, T_ver, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                                if (use_defect_kidx_z2) {
+                                    kernels::launch_qsa_rows_defect_z2<true>(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                        scores_h, T_ver, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                                } else {
+                                    kernels::launch_qsa_rows_int8_fp16(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                        scores_h, T_ver, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                                }
                                 kernels::launch_qsa_indexer_topk_blocks_fp16_2pass(
                                     scores_h, dTreeCommittedPos, dSparseBlocks, T_ver, max_idx_blocks, B_budget, aux_st,
                                     /*sort_asc=*/false);
                             } else {
-                                kernels::launch_qsa_rows_int8(
-                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                    dIdxScores, T_ver, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos, canonical_prefix_invariant);
+                                if (use_defect_kidx_z2) {
+                                    kernels::launch_qsa_rows_defect_z2<false>(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                        dIdxScores, T_ver, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                                } else {
+                                    kernels::launch_qsa_rows_int8(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                        dIdxScores, T_ver, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos, canonical_prefix_invariant);
+                                }
                                 if (canonical_prefix_invariant && tree_k_raw_dst != nullptr) {
                                     const int max_tail_blks = (T_ver + 3) / 4 + 1;
                                     qsa_indexer_fix_tree_tail_scores_kernel<128, 64><<<dim3(T_ver, max_tail_blks), 128, 0, aux_st>>>(
@@ -11736,9 +12119,15 @@ public:
                                     dLsaCandScores, dLsaCandIds, dSparseBlocks, n_cand, n_cand, B_budget);
                             } else if (use_fp16_idx) {
                                 __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
-                                kernels::launch_qsa_rows_int8_fp16(
-                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                    scores_h, T_tot, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                                if (use_defect_kidx_z2) {
+                                    kernels::launch_qsa_rows_defect_z2<true>(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                        scores_h, T_tot, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                                } else {
+                                    kernels::launch_qsa_rows_int8_fp16(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                        scores_h, T_tot, max_idx_blocks, s.idx_head_dim, aux_st, dTreeCommittedPos);
+                                }
                                 if (use_w8c1_qsa) {
                                     kernels::launch_qsa_indexer_topk_blocks_fp16_2pass(
                                         scores_h, dTidarIdxPos, dSparseBlocks, T_tot, max_idx_blocks, B_budget, aux_st,
@@ -11749,9 +12138,15 @@ public:
                                         /*sort_asc=*/true);
                                 }
                             } else {
-                                kernels::launch_qsa_rows_int8(
-                                    dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                                    dIdxScores, T_tot, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos);
+                                if (use_defect_kidx_z2) {
+                                    kernels::launch_qsa_rows_defect_z2<false>(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                                        dIdxScores, T_tot, max_idx_blocks, 170, aux_st, dTreeCommittedPos);
+                                } else {
+                                    kernels::launch_qsa_rows_int8(
+                                        dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                                        dIdxScores, T_tot, max_idx_blocks, s.idx_head_dim, 170, aux_st, dTreeCommittedPos);
+                                }
                                 if (canonical_prefix_invariant && tree_k_raw_dst != nullptr) {
                                     qsa_indexer_fix_tree_tail_scores_kernel<128, 64><<<dim3(T_ver, 5), 128, 0, aux_st>>>(
                                         qsa_idx_K_raw[qi], tree_k_raw_dst, lw.qsa_idx_kn, dPosIds, dTreeBasePos, dTreeAncestorMask,
@@ -12429,9 +12824,15 @@ public:
                 const float* idx_src = spec_qsa_idx_K_raw_all + static_cast<size_t>(qi) * spec_T_cap * s.idx_head_dim;
                 restore_qsa_idx_k_raw_kernel<<<n_accept, s.idx_head_dim, 0, st_main>>>(
                     idx_src, qsa_idx_K_raw[qi], n_accept, cur_pos, s.idx_head_dim, idx_raw_ring_mask);
-                kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, st_main>>>(
-                    qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
-                    n_accept, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                if (use_defect_kidx_z2) {
+                    kernels::launch_qsa_indexer_pack_defect_z2(
+                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_defect[qi], qsa_defect_descs[qi],
+                        n_accept, 1e-6f, idx_raw_ring_mask, st_main);
+                } else {
+                    kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, st_main>>>(
+                        qsa_idx_K_raw[qi], lw.qsa_idx_kn, dTreeCommitPos, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+                        n_accept, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                }
             }
         }
 
