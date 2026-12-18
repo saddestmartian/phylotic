@@ -5266,6 +5266,211 @@ __global__ void qsa_topk_splitk_merge_kernel(
     }
 }
 
+// ============================================================================
+// Wave Z1a: CUDA-Graph-Safe Short-Context (<= B_budget blocks) Top-K Bypass
+//   Eliminates wasted multi-CTA / multi-stage kernel launches (`qsa_topk_y1_p1/p2/p3`,
+//   `qsa_topk_s3_p1/p2`, and 9-stage `qsa_topk_splitk_*`) whenever every token in the
+//   batch has `max_blk <= B_budget` (ctx <= 2048 for B=512).
+//   - Host-known `n_blocks <= B_budget`: single 0-SMEM vectorized int4 fill kernel.
+//   - Active CUDA Graph capture (`n_blocks > B_budget`): single 0-SMEM gate+fill kernel
+//     evaluating device `pos_ids[0..T-1]` dynamically on every replay + hardware
+//     `cudaGraphCondTypeIf` conditional node wrapping the multi-stage Top-K body.
+//     100% safe across dynamic context growth (`511 -> 512 -> 513`) and shrink
+//     (`513 -> 512 -> 511`) inside the SAME captured CUDA Graph!
+//   Env toggle: `OPTC_QSA_TOPK_BYPASS_Z1` (default ON = 1; 0 restores baseline).
+// ============================================================================
+inline int optc_qsa_topk_bypass_z1() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_QSA_TOPK_BYPASS_Z1");
+        if (!v || !*v) return 1;
+        if ((v[0] == '0' && v[1] == '\0') ||
+            v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') {
+            return 0;
+        }
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
+__device__ __forceinline__ void qsa_topk_z1_fill_row(
+    int32_t* __restrict__ out, int max_blk, int B_budget, int tid
+) {
+    const bool vec4_ok = ((B_budget & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+    if (vec4_ok) {
+        const int B4 = B_budget >> 2;
+        int4* out4 = reinterpret_cast<int4*>(out);
+        for (int j = tid; j < B4; j += 128) {
+            const int i0 = j << 2;
+            out4[j] = make_int4(
+                (i0 + 0 < max_blk) ? (i0 + 0) : max_blk,
+                (i0 + 1 < max_blk) ? (i0 + 1) : max_blk,
+                (i0 + 2 < max_blk) ? (i0 + 2) : max_blk,
+                (i0 + 3 < max_blk) ? (i0 + 3) : max_blk
+            );
+        }
+    } else {
+        for (int i = tid; i < B_budget; i += 128) {
+            out[i] = (i < max_blk) ? i : max_blk;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128, 8) qsa_topk_z1_fill_trivial_kernel(
+    const int32_t* __restrict__ pos_ids,
+    int32_t* __restrict__ sparse_blocks,
+    int T, int n_blocks, int B_budget
+) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int max_blk = max(0, min(n_blocks, (__ldg(pos_ids + t) >> 2) + 1));
+    qsa_topk_z1_fill_row(sparse_blocks + static_cast<size_t>(t) * B_budget, max_blk, B_budget, threadIdx.x);
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+__global__ void __launch_bounds__(128, 8) qsa_topk_z1_gate_kernel(
+    const int32_t* __restrict__ pos_ids,
+    int32_t* __restrict__ sparse_blocks,
+    int T, int n_blocks, int B_budget,
+    cudaGraphConditionalHandle cond_handle
+) {
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x;
+    // Sole writer (blockIdx.x == 0, threadIdx.x == 0) evaluates all T tokens in 1 warp -> race-free!
+    if (t == 0 && tid < 32) {
+        bool local_over = false;
+        for (int k = tid; k < T; k += 32) {
+            const int mb = max(0, min(n_blocks, (__ldg(pos_ids + k) >> 2) + 1));
+            if (mb > B_budget) local_over = true;
+        }
+        const unsigned any_mask = __ballot_sync(0xffffffffu, local_over);
+        if (tid == 0) {
+            cudaGraphSetConditional(cond_handle, (any_mask != 0u) ? 1u : 0u);
+        }
+    }
+    if (t >= T) return;
+    const int max_blk = max(0, min(n_blocks, (__ldg(pos_ids + t) >> 2) + 1));
+    if (max_blk <= B_budget) {
+        qsa_topk_z1_fill_row(sparse_blocks + static_cast<size_t>(t) * B_budget, max_blk, B_budget, tid);
+    }
+}
+
+struct QsaTopkZ1CondCapture {
+    cudaGraph_t     cap_graph  = nullptr;
+    cudaGraph_t     body_graph = nullptr;
+    cudaGraphNode_t cond_node  = nullptr;
+    bool            active     = false;
+};
+
+inline QsaTopkZ1CondCapture qsa_topk_z1_try_begin_cond_if(
+    const int32_t* pos_ids,
+    int32_t* sparse_blocks,
+    int T, int n_blocks, int B_budget,
+    cudaStream_t st
+) {
+    QsaTopkZ1CondCapture res{};
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    unsigned long long cap_id = 0;
+    cudaGraph_t cap_graph = nullptr;
+    const cudaGraphNode_t* cap_deps = nullptr;
+    size_t n_cap_deps = 0;
+#if CUDART_VERSION >= 13000
+    const cudaGraphEdgeData* cap_edges = nullptr;
+    if (cudaStreamGetCaptureInfo(st, &cap_status, &cap_id, &cap_graph, &cap_deps, &cap_edges, &n_cap_deps) != cudaSuccess
+        || cap_status != cudaStreamCaptureStatusActive || cap_graph == nullptr) {
+        return res;
+    }
+#else
+    if (cudaStreamGetCaptureInfo(st, &cap_status, &cap_id, &cap_graph, &cap_deps, &n_cap_deps) != cudaSuccess
+        || cap_status != cudaStreamCaptureStatusActive || cap_graph == nullptr) {
+        return res;
+    }
+#endif
+
+    cudaGraphConditionalHandle cond_handle = 0;
+    if (cudaGraphConditionalHandleCreate(&cond_handle, cap_graph, 0u, cudaGraphCondAssignDefault) != cudaSuccess) {
+        return res;
+    }
+
+    cudaGraphNode_t gate_node = nullptr;
+    cudaGraphNodeParams gate_p{};
+    gate_p.type                  = cudaGraphNodeTypeKernel;
+    gate_p.kernel.func           = reinterpret_cast<void*>(&qsa_topk_z1_gate_kernel);
+    gate_p.kernel.gridDim        = dim3(static_cast<unsigned int>(T), 1u, 1u);
+    gate_p.kernel.blockDim       = dim3(128u, 1u, 1u);
+    gate_p.kernel.sharedMemBytes = 0u;
+    const int32_t* pos_arg = pos_ids;
+    int32_t*       out_arg = sparse_blocks;
+    int            T_arg   = T;
+    int            nb_arg  = n_blocks;
+    int            B_arg   = B_budget;
+    cudaGraphConditionalHandle h_arg = cond_handle;
+    void* gate_args[] = { &pos_arg, &out_arg, &T_arg, &nb_arg, &B_arg, &h_arg };
+    gate_p.kernel.kernelParams = gate_args;
+#if CUDART_VERSION >= 13000
+    gate_p.kernel.functionType = cudaKernelFunctionTypeDeviceEntry;
+    if (cudaGraphAddNode(&gate_node, cap_graph, cap_deps, cap_edges, n_cap_deps, &gate_p) != cudaSuccess) {
+        return res;
+    }
+#else
+    if (cudaGraphAddNode(&gate_node, cap_graph, cap_deps, n_cap_deps, &gate_p) != cudaSuccess) {
+        return res;
+    }
+#endif
+
+    cudaGraphNode_t cond_node = nullptr;
+    cudaGraphNodeParams cond_p{};
+    cond_p.type               = cudaGraphNodeTypeConditional;
+    cond_p.conditional.handle = cond_handle;
+    cond_p.conditional.type   = cudaGraphCondTypeIf;
+    cond_p.conditional.size   = 1u;
+#if CUDART_VERSION >= 13000
+    const cudaError_t cond_err = cudaGraphAddNode(&cond_node, cap_graph, &gate_node, nullptr, 1, &cond_p);
+#else
+    const cudaError_t cond_err = cudaGraphAddNode(&cond_node, cap_graph, &gate_node, 1, &cond_p);
+#endif
+    if (cond_err != cudaSuccess || cond_node == nullptr
+        || cond_p.conditional.phGraph_out == nullptr
+        || cond_p.conditional.phGraph_out[0] == nullptr) {
+        return res;
+    }
+
+    res.cap_graph  = cap_graph;
+    res.body_graph = cond_p.conditional.phGraph_out[0];
+    res.cond_node  = cond_node;
+    res.active     = true;
+    return res;
+}
+
+inline bool qsa_topk_z1_add_knode(
+    cudaGraph_t graph,
+    cudaGraphNode_t* out_node,
+    const cudaGraphNode_t* dep,
+    void* func,
+    dim3 grid,
+    dim3 block,
+    void** kernel_params
+) {
+    cudaKernelNodeParams kp{};
+    kp.func           = func;
+    kp.gridDim        = grid;
+    kp.blockDim       = block;
+    kp.sharedMemBytes = 0u;
+    kp.kernelParams   = kernel_params;
+    kp.extra          = nullptr;
+    return cudaGraphAddKernelNode(out_node, graph, dep, (dep != nullptr) ? 1 : 0, &kp) == cudaSuccess;
+}
+
+inline bool qsa_topk_z1_finish_cond_if(cudaStream_t st, QsaTopkZ1CondCapture& cond) {
+#if CUDART_VERSION >= 13000
+    return cudaStreamUpdateCaptureDependencies(
+        st, &cond.cond_node, nullptr, 1, cudaStreamSetCaptureDependencies) == cudaSuccess;
+#else
+    return cudaStreamUpdateCaptureDependencies(
+        st, &cond.cond_node, 1, cudaStreamSetCaptureDependencies) == cudaSuccess;
+#endif
+}
+#endif // CUDART_VERSION >= 12040
+
 // Fast 8-CTA/SM Vectorized Exact Top-B Selector (`qsa_indexer_topk_blocks_v2_kernel` v3)
 // - Only 10.6 KB static SMEM -> 8 CTAs/SM (64 warps/SM = 100% occupancy on sm_120a!)
 // - Pass 1 & 2: float4 vectorized loads + zero-score warp-ballot fast-path (avoids __match_any_sync overhead!)
@@ -5564,16 +5769,23 @@ __global__ void qsa_indexer_topk_blocks_v2_kernel(
     sort_win_ascending_and_store();
 }
 
-inline void launch_qsa_indexer_topk_blocks(
+inline void launch_qsa_indexer_topk_blocks_impl(
     const float* scores,
     const int32_t* pos_ids,
     int32_t* sparse_blocks,
     int T, int n_blocks, int B_budget,
-    cudaStream_t st = nullptr,
-    const QsaTopkSplitKWorkspace* ws = nullptr,
-    bool sort_asc = false,
-    bool canonical = false
+    cudaStream_t st,
+    const QsaTopkSplitKWorkspace* ws,
+    bool sort_asc,
+    bool canonical,
+    int bypass_z1_override = -1
 ) {
+    if (T <= 0 || B_budget <= 0) return;
+    const int z1_bypass = (bypass_z1_override >= 0) ? bypass_z1_override : optc_qsa_topk_bypass_z1();
+    if (z1_bypass != 0 && n_blocks <= B_budget) {
+        qsa_topk_z1_fill_trivial_kernel<<<T, 128, 0, st>>>(pos_ids, sparse_blocks, T, n_blocks, B_budget);
+        return;
+    }
     // P1 Fix: When strictly ascending block IDs are required (e.g. G=8 tile-union prefill),
     // ALWAYS route through v2<true> for ALL T>=1 (including trailing chunk remainders 1<=tc<32
     // and n_blocks>8192) so split-K merge or unsorted fallback can NEVER break ascending order!
@@ -5597,6 +5809,54 @@ inline void launch_qsa_indexer_topk_blocks(
         qsa_indexer_topk_blocks_kernel<false><<<T, 256, 0, st>>>(scores, pos_ids, sparse_blocks, T, n_blocks, B_budget);
         return;
     }
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    if (z1_bypass != 0) {
+        auto cond = qsa_topk_z1_try_begin_cond_if(pos_ids, sparse_blocks, T, n_blocks, B_budget, st);
+        if (cond.active) {
+            const float*    s_arg     = scores;
+            const int32_t*  p_arg     = pos_ids;
+            int32_t*        o_arg     = sparse_blocks;
+            uint32_t*       hist_arg  = ws->d_hist;
+            uint32_t*       st_arg    = ws->d_state;
+            const uint32_t* cst_arg   = ws->d_state;
+            uint32_t*       scnt_arg  = ws->d_split_cnt;
+            const uint32_t* cscnt_arg = ws->d_split_cnt;
+            int32_t*        cgt_arg   = ws->d_cand_gt;
+            const int32_t*  ccgt_arg  = ws->d_cand_gt;
+            int32_t*        ceq_arg   = ws->d_cand_eq;
+            const int32_t*  cceq_arg  = ws->d_cand_eq;
+            int             T_arg     = T;
+            int             nb_arg    = n_blocks;
+            int             B_arg     = B_budget;
+            int             S_arg     = S;
+            int             maxS_arg  = ws->max_splits;
+
+            void* init_args[]  = { &p_arg, &o_arg, &hist_arg, &st_arg, &T_arg, &nb_arg, &B_arg };
+            void* hist_args[]  = { &s_arg, &p_arg, &cst_arg, &hist_arg, &T_arg, &nb_arg, &B_arg, &S_arg };
+            void* red_args[]   = { &p_arg, &hist_arg, &st_arg, &T_arg, &nb_arg, &B_arg };
+            void* ext_args[]   = { &s_arg, &p_arg, &cst_arg, &scnt_arg, &cgt_arg, &ceq_arg, &T_arg, &nb_arg, &B_arg, &S_arg, &maxS_arg };
+            void* merge_args[] = { &p_arg, &cst_arg, &cscnt_arg, &ccgt_arg, &cceq_arg, &o_arg, &T_arg, &nb_arg, &B_arg, &S_arg, &maxS_arg };
+
+            const dim3 gT(static_cast<unsigned int>(T), 1u, 1u);
+            const dim3 gST(static_cast<unsigned int>(S), static_cast<unsigned int>(T), 1u);
+            const dim3 blk(256u, 1u, 1u);
+            cudaGraphNode_t n0 = nullptr, n1 = nullptr, n2 = nullptr, n3 = nullptr, n4 = nullptr;
+            cudaGraphNode_t n5 = nullptr, n6 = nullptr, n7 = nullptr, n8 = nullptr;
+            if (qsa_topk_z1_add_knode(cond.body_graph, &n0, nullptr, reinterpret_cast<void*>(&qsa_topk_splitk_init_kernel),      gT,  blk, init_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n1, &n0,  reinterpret_cast<void*>(&qsa_topk_splitk_hist_kernel<1>),   gST, blk, hist_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n2, &n1,  reinterpret_cast<void*>(&qsa_topk_splitk_reduce_kernel<1>), gT,  blk, red_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n3, &n2,  reinterpret_cast<void*>(&qsa_topk_splitk_hist_kernel<2>),   gST, blk, hist_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n4, &n3,  reinterpret_cast<void*>(&qsa_topk_splitk_reduce_kernel<2>), gT,  blk, red_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n5, &n4,  reinterpret_cast<void*>(&qsa_topk_splitk_hist_kernel<3>),   gST, blk, hist_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n6, &n5,  reinterpret_cast<void*>(&qsa_topk_splitk_reduce_kernel<3>), gT,  blk, red_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n7, &n6,  reinterpret_cast<void*>(&qsa_topk_splitk_extract_kernel),   gST, blk, ext_args)
+                && qsa_topk_z1_add_knode(cond.body_graph, &n8, &n7,  reinterpret_cast<void*>(&qsa_topk_splitk_merge_kernel),     gT,  blk, merge_args)
+                && qsa_topk_z1_finish_cond_if(st, cond)) {
+                return;
+            }
+        }
+    }
+#endif
     qsa_topk_splitk_init_kernel<<<T, 256, 0, st>>>(pos_ids, sparse_blocks, ws->d_hist, ws->d_state, T, n_blocks, B_budget);
     qsa_topk_splitk_hist_kernel<1><<<dim3(S, T), 256, 0, st>>>(scores, pos_ids, ws->d_state, ws->d_hist, T, n_blocks, B_budget, S);
     qsa_topk_splitk_reduce_kernel<1><<<T, 256, 0, st>>>(pos_ids, ws->d_hist, ws->d_state, T, n_blocks, B_budget);
@@ -5608,6 +5868,20 @@ inline void launch_qsa_indexer_topk_blocks(
         scores, pos_ids, ws->d_state, ws->d_split_cnt, ws->d_cand_gt, ws->d_cand_eq, T, n_blocks, B_budget, S, ws->max_splits);
     qsa_topk_splitk_merge_kernel<<<T, 256, 0, st>>>(
         pos_ids, ws->d_state, ws->d_split_cnt, ws->d_cand_gt, ws->d_cand_eq, sparse_blocks, T, n_blocks, B_budget, S, ws->max_splits);
+}
+
+inline void launch_qsa_indexer_topk_blocks(
+    const float* scores,
+    const int32_t* pos_ids,
+    int32_t* sparse_blocks,
+    int T, int n_blocks, int B_budget,
+    cudaStream_t st = nullptr,
+    const QsaTopkSplitKWorkspace* ws = nullptr,
+    bool sort_asc = false,
+    bool canonical = false
+) {
+    launch_qsa_indexer_topk_blocks_impl(
+        scores, pos_ids, sparse_blocks, T, n_blocks, B_budget, st, ws, sort_asc, canonical, -1);
 }
 
 // ============================================================================
@@ -7601,9 +7875,15 @@ inline void launch_qsa_indexer_topk_blocks_fp16_2pass_impl(
     int T, int n_blocks, int B_budget,
     cudaStream_t st,
     bool sort_asc,
-    int y1_mode_override
+    int y1_mode_override,
+    int bypass_z1_override = -1
 ) {
     if (T <= 0 || B_budget <= 0) return;
+    const int z1_bypass = (bypass_z1_override >= 0) ? bypass_z1_override : optc_qsa_topk_bypass_z1();
+    if (z1_bypass != 0 && n_blocks <= B_budget) {
+        qsa_topk_z1_fill_trivial_kernel<<<T, 128, 0, st>>>(pos_ids, sparse_blocks, T, n_blocks, B_budget);
+        return;
+    }
     const int s3_mode = optc_qsa_topk_s3_mode();
     const int y1_mode = (y1_mode_override >= 0) ? y1_mode_override : optc_qsa_topk_y1_mode();
     if (s3_mode != 0 && B_budget <= 512 && n_blocks <= 0x00FFFFFF) {
@@ -7615,6 +7895,28 @@ inline void launch_qsa_indexer_topk_blocks_fp16_2pass_impl(
                 S = min(S, kY1TopkMaxS);
                 if (S > 1) {
                     dim3 grid(S, T);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                    if (z1_bypass != 0) {
+                        auto cond = qsa_topk_z1_try_begin_cond_if(pos_ids, sparse_blocks, T, n_blocks, B_budget, st);
+                        if (cond.active) {
+                            const __half*  s_arg  = scores;
+                            const int32_t* p_arg  = pos_ids;
+                            int32_t*       o_arg  = sparse_blocks;
+                            int            T_arg  = T;
+                            int            nb_arg = n_blocks;
+                            int            B_arg  = B_budget;
+                            int            S_arg  = S;
+                            void* args[] = { &s_arg, &p_arg, &o_arg, &T_arg, &nb_arg, &B_arg, &S_arg };
+                            cudaGraphNode_t n1 = nullptr, n2 = nullptr, n3 = nullptr;
+                            if (qsa_topk_z1_add_knode(cond.body_graph, &n1, nullptr, reinterpret_cast<void*>(&qsa_topk_y1_p1_kernel), grid, dim3(256u), args)
+                                && qsa_topk_z1_add_knode(cond.body_graph, &n2, &n1,  reinterpret_cast<void*>(&qsa_topk_y1_p2_kernel), grid, dim3(256u), args)
+                                && qsa_topk_z1_add_knode(cond.body_graph, &n3, &n2,  reinterpret_cast<void*>(&qsa_topk_y1_p3_kernel), grid, dim3(256u), args)
+                                && qsa_topk_z1_finish_cond_if(st, cond)) {
+                                return;
+                            }
+                        }
+                    }
+#endif
                     qsa_topk_y1_p1_kernel<<<grid, 256, 0, st>>>(
                         scores, pos_ids, sparse_blocks, T, n_blocks, B_budget, S);
                     qsa_topk_y1_p2_kernel<<<grid, 256, 0, st>>>(
@@ -7626,6 +7928,27 @@ inline void launch_qsa_indexer_topk_blocks_fp16_2pass_impl(
             }
             if (S > 1) {
                 dim3 grid(S, T);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                if (z1_bypass != 0) {
+                    auto cond = qsa_topk_z1_try_begin_cond_if(pos_ids, sparse_blocks, T, n_blocks, B_budget, st);
+                    if (cond.active) {
+                        const __half*  s_arg  = scores;
+                        const int32_t* p_arg  = pos_ids;
+                        int32_t*       o_arg  = sparse_blocks;
+                        int            T_arg  = T;
+                        int            nb_arg = n_blocks;
+                        int            B_arg  = B_budget;
+                        int            S_arg  = S;
+                        void* args[] = { &s_arg, &p_arg, &o_arg, &T_arg, &nb_arg, &B_arg, &S_arg };
+                        cudaGraphNode_t n1 = nullptr, n2 = nullptr;
+                        if (qsa_topk_z1_add_knode(cond.body_graph, &n1, nullptr, reinterpret_cast<void*>(&qsa_topk_s3_p1_kernel), grid, dim3(256u), args)
+                            && qsa_topk_z1_add_knode(cond.body_graph, &n2, &n1,  reinterpret_cast<void*>(&qsa_topk_s3_p2_kernel), grid, dim3(256u), args)
+                            && qsa_topk_z1_finish_cond_if(st, cond)) {
+                            return;
+                        }
+                    }
+                }
+#endif
                 qsa_topk_s3_p1_kernel<<<grid, 256, 0, st>>>(
                     scores, pos_ids, sparse_blocks, T, n_blocks, B_budget, S);
                 qsa_topk_s3_p2_kernel<<<grid, 256, 0, st>>>(
