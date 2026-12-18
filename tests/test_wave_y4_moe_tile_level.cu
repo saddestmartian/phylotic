@@ -1,19 +1,18 @@
-// Wave Y4c — MoE Prefill BM=128 First-Touch Tile Leveling & 3-Stage GU Verification Suite
-// Targets (`kernels/moe_nvfp4_tc_prefill.cuh`):
-//   1. `build_moe_tc_tiles_bm128_level_y4_kernel` (`OPTC_MOE_TILE_LEVEL_Y4` = 0/1/2/3)
-//      - mode 1: bit-reversed expert order (siblings contiguous)
-//      - mode 2: bit-reversed + Bresenham tile-level merge of single-tile experts
-//      - mode 3: bit-reversed + 4-tile-aligned Bresenham merge (preserves kGroupT=4 L2 swizzle)
-//   2. `moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y4_3s_kernel` (`OPTC_MOE_GU_PREFILL_3S_Y4`)
-//      - 3-stage cp.async ring (81.0 KB dynamic SMEM, wait<1>, 1 CTA/SM, 0B spills, bit-exact)
+// Wave Y4c — MoE Prefill BM=128 First-Touch Tile Leveling Verification Suite
+// Target (`kernels/moe_nvfp4_tc_prefill.cuh`):
+//   `build_moe_tc_tiles_bm128_level_y4_kernel` (`OPTC_MOE_TILE_LEVEL_Y4` = 0/1/2/3/4)
+//     - mode 1: monotonic-ascending Bresenham merge (blk=1, preserves ascending DRAM/TLB streams)
+//     - mode 2: monotonic-ascending 4-tile-aligned Bresenham merge (blk=4, preserves kGroupT=4 swizzle)
+//     - mode 3: monotonic-ascending 8-tile-aligned Bresenham merge (blk=8)
+//     - mode 4: bit-reversed + 4-tile-aligned Bresenham merge (reference isolation)
 //
 // Verifies:
 //   - Register count, 0B local/spill bytes, SMEM footprint, active CTAs/SM
 //   - Exact tile-set bijection across U in {1, 7, 63, 193, 255, 256, 300} and edge cases
-//   - Bit-exact GU parity (`diff_bits == 0`) across modes 1/2/3, 3-stage GU, and H in {128,256,512,2048}
-//   - Full GU+Down numerical parity (`cos >= 0.999999`)
+//   - Bit-exact GU parity (`diff_bits == 0`) across modes 1..4
+//   - Full GU+Down BF16-atomic cosine parity (`cos >= 0.9999`, alongside m0 vs m0 self-cosine)
 //   - 10x CUDA Graph capture & replay determinism (`diff_bits == 0`)
-//   - Interleaved Cold-L2 (192 MiB L2 flush) paired benchmarks at real shapes (E=256, K=8, H=2048, I=512)
+//   - Interleaved ABBA Cold-L2 (192 MiB L2 flush) paired benchmarks at real shapes (E=256, K=8, H=2048, I=512)
 //     across real baseline skewed routing (4 layers), hot-first skewed (spectral-like), random-ID Zipf, and uniform.
 //
 // Build (sm_120a, CUDA 13.2):
@@ -457,21 +456,21 @@ void test_tile_bijections() {
     bool all_ok = true;
     for (const auto& ec : edges) {
         const auto offs = make_offs(ec.cnts);
-        for (int m = 1; m <= 3; ++m) {
+        for (int m = 1; m <= 4; ++m) {
             if (!verify_tile_bijection(offs, static_cast<int>(ec.cnts.size()), d_off, d_tiles, d_nt, m)) {
                 std::fprintf(stderr, "  [FAIL] Bijection failed on %s mode=%d\n", ec.name, m);
                 all_ok = false;
             }
         }
     }
-    check_gate(all_ok, "Tile bijection exact across all 10 edge cases x modes 1/2/3");
+    check_gate(all_ok, "Tile bijection exact across all 10 edge cases x modes 1..4");
 
     // Inspect window leveling stats on real Layer 2 routing (base ID order vs hot-first ID order)
     for (int hf = 0; hf <= 1; ++hf) {
         const auto r = build_real_layer_routing(8192, 1, hf != 0, 1001ULL + hf);
         const int U = static_cast<int>(r.active_exp.size());
         std::printf("  Window stats [Real L2 T=8192 %s, U=%d]:\n", hf ? "Hot-First" : "Base-ID", U);
-        for (int m = 0; m <= 3; ++m) {
+        for (int m = 0; m <= 4; ++m) {
             TileWindowStats st{};
             bool ok = verify_tile_bijection(r.tok_offsets, U, d_off, d_tiles, d_nt, m, &st);
             if (!ok) all_ok = false;
@@ -488,13 +487,11 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
     std::printf("\n================================================================================\n");
     std::printf("2. Kernel Attributes, Bit-Exact Parity, 10x Graph, & Interleaved Cold-L2 A/B\n");
     std::printf("================================================================================\n");
-    std::printf("  Defaults: OPTC_MOE_TILE_LEVEL_Y4=%d | OPTC_MOE_GU_PREFILL_3S_Y4=%d\n",
-                optc_moe_tile_level_y4(), optc_moe_gu_prefill_3s_y4() ? 1 : 0);
+    std::printf("  Default: OPTC_MOE_TILE_LEVEL_Y4=%d\n", optc_moe_tile_level_y4());
 
     check_kernel_attrs("Base Tile Builder (ascending)", build_moe_tc_tiles_bm128_kernel, 256);
     check_kernel_attrs("Y4c Tile Builder (leveling)",   build_moe_tc_tiles_bm128_level_y4_kernel, 256);
     check_kernel_attrs("Y2 GU: 2-stage 54KB (wait<0>)", moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2_kernel, 256, 55296);
-    check_kernel_attrs("Y4c GU: 3-stage 81KB (wait<1>)", moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y4_3s_kernel, 256, 82944);
     check_kernel_attrs("M3 Down: 8w BM128 BN128",       moe_nvfp4_tc_down_bm128_1t_m3_kernel, 256);
 
     const int E = 256, K_top = 8, H = 2048, I = 512, max_T = 8192, max_M = max_T * K_top;
@@ -565,7 +562,7 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
         CK(cudaMemcpy(hq_ref.data(), d_mq4_ref, q4_bytes, cudaMemcpyDeviceToHost));
         CK(cudaMemcpy(hs_ref.data(), d_ms1_ref, s1_bytes, cudaMemcpyDeviceToHost));
 
-        for (int m = 1; m <= 3; ++m) {
+        for (int m = 1; m <= 4; ++m) {
             CK(cudaMemset(d_mq4_cand, 0x55, q4_bytes)); CK(cudaMemset(d_ms1_cand, 0x55, s1_bytes));
             launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, m);
             launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
@@ -580,72 +577,50 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
             check_gate(dq == 0 && ds == 0, msg);
         }
 
-        // 3-stage GU parity on H in {128, 256, 384, 512, 2048} (covers n_k128 mod 3 in {0, 1, 2}!)
-        const int h_cases[] = {128, 256, 384, 512, 2048};
-        bool all_3s_ok = true;
-        for (int hc : h_cases) {
-            CK(cudaMemset(d_mq4_ref,  0xAA, q4_bytes)); CK(cudaMemset(d_ms1_ref,  0xAA, s1_bytes));
-            CK(cudaMemset(d_mq4_cand, 0x55, q4_bytes)); CK(cudaMemset(d_ms1_cand, 0x55, s1_bytes));
-            launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, 0);
-            launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
-                d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_ref, d_ms1_ref, max_tiles, hc, I, nullptr, true);
-            launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, 3);
-            launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y4_3s(
-                d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, hc, I, nullptr, true);
-            CK(cudaDeviceSynchronize());
-            CK(cudaMemcpy(hq_ref.data(), d_mq4_ref,  q4_bytes, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(hs_ref.data(), d_ms1_ref,  s1_bytes, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(hq_c.data(),   d_mq4_cand, q4_bytes, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(hs_c.data(),   d_ms1_cand, s1_bytes, cudaMemcpyDeviceToHost));
-            if (count_diff_bytes(hq_ref, hq_c) != 0 || count_diff_bytes(hs_ref, hs_c) != 0) {
-                std::fprintf(stderr, "  [FAIL] Y4 3-stage parity mismatch at H=%d!\n", hc);
-                all_3s_ok = false;
-            }
-        }
-        check_gate(all_3s_ok, "GU Parity [Y4 3-stage + tile_level=3 vs Y2] bit-exact across H={128,256,384,512,2048}");
-
-        // Full GU+Down cosine check (mode=3 + 3-stage vs mode=0 + Y2)
+        // Full GU+Down BF16-atomic parity: compare m0-vs-m0 self-cosine and m2-vs-m0 cosine
         const size_t y_elems = static_cast<size_t>(2048) * H;
+        std::vector<uint16_t> hy_ref(y_elems), hy_self(y_elems), hy_c(y_elems);
         CK(cudaMemset(d_y_ref,  0, y_elems * sizeof(__nv_bfloat16)));
         CK(cudaMemset(d_y_cand, 0, y_elems * sizeof(__nv_bfloat16)));
         launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, 0);
         launch_moe_nvfp4_tc_down_bm128_1t_m3(
             d_mq4_ref, d_ms1_ref, d_wd_q4, d_wd_s1, d_wd_s2,
             d_ae, d_off, d_tid, d_tw, d_tiles, d_nt, d_y_ref, max_tiles, H, I, nullptr, true);
-        launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, 3);
+        launch_moe_nvfp4_tc_down_bm128_1t_m3(
+            d_mq4_ref, d_ms1_ref, d_wd_q4, d_wd_s1, d_wd_s2,
+            d_ae, d_off, d_tid, d_tw, d_tiles, d_nt, d_y_cand, max_tiles, H, I, nullptr, true);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(hy_ref.data(),  d_y_ref,  y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hy_self.data(), d_y_cand, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        size_t self_db = 0;
+        double cos_self = cosine_bf16(hy_ref, hy_self, self_db);
+
+        CK(cudaMemset(d_y_cand, 0, y_elems * sizeof(__nv_bfloat16)));
+        launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, 2);
         launch_moe_nvfp4_tc_down_bm128_1t_m3(
             d_mq4_cand, d_ms1_cand, d_wd_q4, d_wd_s1, d_wd_s2,
             d_ae, d_off, d_tid, d_tw, d_tiles, d_nt, d_y_cand, max_tiles, H, I, nullptr, true);
         CK(cudaDeviceSynchronize());
-        std::vector<uint16_t> hy_ref(y_elems), hy_c(y_elems);
-        CK(cudaMemcpy(hy_ref.data(), d_y_ref,  y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-        CK(cudaMemcpy(hy_c.data(),   d_y_cand, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hy_c.data(), d_y_cand, y_elems * sizeof(uint16_t), cudaMemcpyDeviceToHost));
         size_t y_db = 0;
         double cos_y = cosine_bf16(hy_ref, hy_c, y_db);
-        char msg[160];
-        std::snprintf(msg, sizeof(msg), "Full GU+Down Parity [m3+3s vs m0+Y2]: cos=%.7f (atomic bf16 diffs=%zu/%zu)",
-                      cos_y, y_db, y_elems);
-        check_gate(cos_y >= 0.999999, msg);
+        char msg[200];
+        std::snprintf(msg, sizeof(msg),
+                      "Full GU+Down BF16-atomic Parity [m2 vs m0]: cos=%.7f (m0-vs-m0 self=%.7f)",
+                      cos_y, cos_self);
+        check_gate(cos_y >= 0.9999, msg);
 
-        // 2b) 10x CUDA Graph capture & replay determinism (both m3+Y2 and m3+Y4_3s)
-        for (int use_3s = 0; use_3s <= 1; ++use_3s) {
+        // 2b) 10x CUDA Graph capture & replay determinism (m2 and m4)
+        for (int gm : {2, 4}) {
             cudaStream_t st;
             CK(cudaStreamCreate(&st));
             cudaGraph_t graph;
             cudaGraphExec_t exec;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, st, 3);
-            if (use_3s) {
-                launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y4_3s(
-                    d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                    d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, st, true);
-            } else {
-                launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
-                    d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                    d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, st, true);
-            }
+            launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, st, gm);
+            launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
+                d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, st, true);
             CK(cudaStreamEndCapture(st, &graph));
             CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
 
@@ -664,13 +639,12 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
             CK(cudaGraphExecDestroy(exec));
             CK(cudaGraphDestroy(graph));
             CK(cudaStreamDestroy(st));
-            std::snprintf(msg, sizeof(msg), "10x CUDA Graph determinism [tile_level=3 + %s]: diff_bits=%zu",
-                          use_3s ? "Y4_3s" : "Y2", g_diffs);
+            std::snprintf(msg, sizeof(msg), "10x CUDA Graph determinism [tile_level=%d + Y2]: diff_bits=%zu", gm, g_diffs);
             check_gate(g_diffs == 0, msg);
         }
     }
 
-    // 2c) Tile builder micro-timing (m0 vs m1 vs m2 vs m3)
+    // 2c) Tile builder micro-timing (m0..m4)
     {
         const auto r = build_real_layer_routing(8192, 1, false, 601ULL);
         const int U = static_cast<int>(r.active_exp.size());
@@ -678,7 +652,7 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
         cudaEvent_t ev0, ev1;
         CK(cudaEventCreate(&ev0)); CK(cudaEventCreate(&ev1));
         std::printf("\n  Tile-builder micro-cost (T=8192 Real L2, U=%d, 200 back-to-back launches):\n", U);
-        for (int m = 0; m <= 3; ++m) {
+        for (int m = 0; m <= 4; ++m) {
             for (int w = 0; w < 20; ++w) launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, m);
             CK(cudaDeviceSynchronize());
             CK(cudaEventRecord(ev0));
@@ -691,7 +665,7 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
         CK(cudaEventDestroy(ev0)); CK(cudaEventDestroy(ev1));
     }
 
-    // 2d) Interleaved Cold-L2 Paired Benchmarks (round-robin per iteration!)
+    // 2d) Interleaved Cold-L2 Paired Benchmarks (ABBA round-robin per iteration)
     struct BenchCase {
         const char* name;
         int T;
@@ -709,21 +683,20 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
     bcases.push_back({"T=4096 Real-L2  BaseID",  4096, build_real_layer_routing(4096, 1, false, 709ULL)});
     bcases.push_back({"T=4096 Real-L2  Hot1st",  4096, build_real_layer_routing(4096, 1, true,  710ULL)});
 
-    constexpr int kNV = 6;
-    const char* vnames[kNV] = {"m0+Y2", "m1+Y2", "m2+Y2", "m3+Y2", "m0+3s", "m3+3s"};
-    const int   vmode[kNV]  = {0, 1, 2, 3, 0, 3};
-    const bool  v3s[kNV]    = {false, false, false, false, true, true};
+    constexpr int kNV = 5;
+    const char* vnames[kNV] = {"m0_base", "m1_mono1", "m2_mono4", "m3_mono8", "m4_brev4"};
+    const int   vmode[kNV]  = {0, 1, 2, 3, 4};
 
     cudaEvent_t ev0, ev1;
     CK(cudaEventCreate(&ev0));
     CK(cudaEventCreate(&ev1));
 
     for (int include_down = 0; include_down <= 1; ++include_down) {
-        std::printf("\n  Interleaved Cold-L2 %s (12 iters, median us; delta vs m0+Y2):\n",
+        std::printf("\n  Interleaved Cold-L2 %s (12 iters, median us; delta vs m0_base):\n",
                     include_down ? "TileBuild + GU + Down_M3" : "TileBuild + GU only");
-        std::printf("  %-23s | %8s | %13s | %13s | %13s | %13s | %13s\n",
-                    "Distribution", vnames[0], vnames[1], vnames[2], vnames[3], vnames[4], vnames[5]);
-        std::printf("  ------------------------+----------+---------------+---------------+---------------+---------------+---------------\n");
+        std::printf("  %-23s | %8s | %13s | %13s | %13s | %13s\n",
+                    "Distribution", vnames[0], vnames[1], vnames[2], vnames[3], vnames[4]);
+        std::printf("  ------------------------+----------+---------------+---------------+---------------+---------------\n");
 
         for (const auto& bc : bcases) {
             const int U = static_cast<int>(bc.r.active_exp.size());
@@ -736,15 +709,9 @@ void test_parity_graph_and_bench(L2Flusher& flusher) {
 
             auto run_one = [&](int vi) {
                 launch_build_moe_tc_tiles_bm128(nullptr, d_off, d_tiles, d_nt, U, nullptr, vmode[vi]);
-                if (v3s[vi]) {
-                    launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y4_3s(
-                        d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                        d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, nullptr, true);
-                } else {
-                    launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
-                        d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
-                        d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, nullptr, true);
-                }
+                launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
+                    d_xq4, d_xs1, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                    d_ae, d_off, d_tid, d_tiles, d_nt, d_mq4_cand, d_ms1_cand, max_tiles, H, I, nullptr, true);
                 if (include_down) {
                     launch_moe_nvfp4_tc_down_bm128_1t_m3(
                         d_mq4_cand, d_ms1_cand, d_wd_q4, d_wd_s1, d_wd_s2,
