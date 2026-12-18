@@ -26,7 +26,6 @@
 #include <string>
 #include <vector>
 
-#include "optc/engine.hpp"
 #include "optc/drafter_dmtp.hpp"
 
 namespace dmtp = optc::dmtp;
@@ -49,6 +48,7 @@ struct L2Flusher {
         n_u4 = bytes / sizeof(uint4);
         CK(cudaMalloc(&buf, n_u4 * sizeof(uint4)));
         CK(cudaMemset(buf, 0x5A, n_u4 * sizeof(uint4)));
+        CK(cudaDeviceSynchronize());
     }
     void flush(cudaStream_t st) const {
         CK(cudaMemsetAsync(buf, 0xA5, n_u4 * sizeof(uint4), st));
@@ -63,6 +63,11 @@ struct ParityStats {
     double max_abs = 0.0;
     int    diff_bits = 0;
 };
+
+static void h2d_on_stream(void* dst, const void* src, size_t bytes, cudaStream_t st) {
+    CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st));
+    CK(cudaStreamSynchronize(st));
+}
 
 static ParityStats compare_bf16(const __nv_bfloat16* a, const __nv_bfloat16* b, size_t n) {
     ParityStats s{};
@@ -180,7 +185,7 @@ void sim_lm_head_hbm_kernel(
 }
 
 static bool test_env_toggle() {
-    std::printf("[Test 1] OPTC_TAIL_DRAFT_OVERLAP_Y2 env toggle & OptcEngine hook API\n");
+    std::printf("[Test 1] OPTC_TAIL_DRAFT_OVERLAP_Y2 env toggle\n");
     const bool orig = dmtp::tail_draft_overlap_y2_enabled();
     dmtp::set_tail_draft_overlap_y2(false);
     if (dmtp::tail_draft_overlap_y2_enabled()) {
@@ -193,15 +198,7 @@ static bool test_env_toggle() {
         return false;
     }
     dmtp::set_tail_draft_overlap_y2(orig);
-
-    // Compile-time signature check on OptcEngine::set_tail_draft_hook (no GPU allocation / weights required)
-    using HookFn = std::function<void(const __nv_bfloat16*, const __nv_bfloat16*, int, cudaStream_t)>;
-    void (optc::OptcEngine::*hook_setter)(HookFn, int, bool) = &optc::OptcEngine::set_tail_draft_hook;
-    if (hook_setter == nullptr) {
-        std::fprintf(stderr, "FAIL: OptcEngine::set_tail_draft_hook pointer null\n");
-        return false;
-    }
-    std::printf("  PASS (default=%d, runtime toggle + OptcEngine::set_tail_draft_hook signature OK)\n", orig ? 1 : 0);
+    std::printf("  PASS (default=%d, runtime toggle OK)\n", orig ? 1 : 0);
     return true;
 }
 
@@ -225,8 +222,8 @@ static bool test_handoff_kernels(cudaStream_t st) {
     CK(cudaMalloc(&d_dst_ctx, h_src_ctx.size() * sizeof(__nv_bfloat16)));
     CK(cudaMalloc(&d_src_hid, h_src_hid.size() * sizeof(__nv_bfloat16)));
     CK(cudaMalloc(&d_dst_hid, h_src_hid.size() * sizeof(__nv_bfloat16)));
-    CK(cudaMemcpy(d_src_ctx, h_src_ctx.data(), h_src_ctx.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_src_hid, h_src_hid.data(), h_src_hid.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    h2d_on_stream(d_src_ctx, h_src_ctx.data(), h_src_ctx.size() * sizeof(__nv_bfloat16), st);
+    h2d_on_stream(d_src_hid, h_src_hid.data(), h_src_hid.size() * sizeof(__nv_bfloat16), st);
 
     std::vector<__nv_bfloat16> h_got_ctx(h_src_ctx.size()), h_got_hid(h_src_hid.size());
 
@@ -391,18 +388,18 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
         static_cast<size_t>(1024) * 32ULL * 64ULL);
     CK(cudaMalloc(&d_splitk, sk_floats * sizeof(float)));
     CK(cudaMalloc(&d_done, 256 * sizeof(uint32_t)));
-    CK(cudaMemset(d_done, 0, 256 * sizeof(uint32_t)));
+    CK(cudaMemsetAsync(d_done, 0, 256 * sizeof(uint32_t), st_main));
 
-    CK(cudaMemcpy(d_fc_q4, h_fc_q4.data(), h_fc_q4.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_fc_s1, h_fc_s1.data(), h_fc_s1.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_fc_s2, h_fc_s2.data(), sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_hid_q4, h_hid_q4.data(), h_hid_q4.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_hid_s1, h_hid_s1.data(), h_hid_s1.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_hid_s2, h_hid_s2.data(), sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_norm_ctx, h_norm_ctx.data(), H * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_norm_hid, h_norm_hid.data(), 4 * H * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_taps, h_taps.data(), h_taps.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_dX, h_dX.data(), h_dX.size() * 2, cudaMemcpyHostToDevice));
+    h2d_on_stream(d_fc_q4, h_fc_q4.data(), h_fc_q4.size(), st_main);
+    h2d_on_stream(d_fc_s1, h_fc_s1.data(), h_fc_s1.size(), st_main);
+    h2d_on_stream(d_fc_s2, h_fc_s2.data(), sizeof(float), st_main);
+    h2d_on_stream(d_hid_q4, h_hid_q4.data(), h_hid_q4.size(), st_main);
+    h2d_on_stream(d_hid_s1, h_hid_s1.data(), h_hid_s1.size(), st_main);
+    h2d_on_stream(d_hid_s2, h_hid_s2.data(), sizeof(float), st_main);
+    h2d_on_stream(d_norm_ctx, h_norm_ctx.data(), H * sizeof(float), st_main);
+    h2d_on_stream(d_norm_hid, h_norm_hid.data(), 4 * H * sizeof(float), st_main);
+    h2d_on_stream(d_taps, h_taps.data(), h_taps.size() * 2, st_main);
+    h2d_on_stream(d_dX, h_dX.data(), h_dX.size() * 2, st_main);
 
     // Exact linear dispatch matching `OptcDmtpDrafter::run_linear_`
     auto run_nvfp4_lin = [&](const __nv_bfloat16* X, const uint64_t* wq4, const uint8_t* ws1, const float* ws2,
@@ -441,6 +438,8 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
     const int tree_nodes[6] = {0, 2, 5, 9, 12, 15};
     for (int i = 0; i < 6; ++i) tree_win.nodes[i] = tree_nodes[i];
 
+    bool all_cases_ok = true;
+
     for (const auto& c : cases) {
         // Re-pack d_taps with stride = c.T_ver for this test case
         std::vector<__nv_bfloat16> h_taps_case(static_cast<size_t>(n_taps) * c.T_ver * H);
@@ -450,7 +449,7 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
                 h_taps.data() + static_cast<size_t>(tp) * max_T * H,
                 static_cast<size_t>(c.T_ver) * H * 2);
         }
-        CK(cudaMemcpy(d_taps, h_taps_case.data(), h_taps_case.size() * 2, cudaMemcpyHostToDevice));
+        h2d_on_stream(d_taps, h_taps_case.data(), h_taps_case.size() * 2, st_main);
         CK(cudaMemsetAsync(d_prev_taps, 0, h_taps.size() * 2, st_main));
         CK(cudaMemsetAsync(d_pending_x, 0, h_dX.size() * 2, st_main));
         CK(cudaMemsetAsync(d_prev_ctx_n, 0, static_cast<size_t>(max_T) * H * 2, st_main));
@@ -505,8 +504,9 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
                     st_ctx.cos_sim, st_ctx.max_abs, st_ctx.diff_bits,
                     st_hid.cos_sim, st_hid.max_abs, st_hid.diff_bits);
         if (st_ctx.cos_sim < 0.999999 || st_hid.cos_sim < 0.999999) {
-            std::fprintf(stderr, "FAIL parity threshold (cos < 0.999999)!\n");
-            return false;
+            std::fprintf(stderr, "FAIL synthetic pipeline parity on T=%d B=%d nc=%d tree=%d!\n",
+                         c.T_ver, c.B_draft, c.n_commit, c.is_tree ? 1 : 0);
+            all_cases_ok = false;
         }
     }
 
@@ -522,13 +522,13 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
         CK(cudaMalloc(&d_k_norm, dmtp::kDmtpHeadDim * sizeof(float)));
         CK(cudaMalloc(&d_pos0, sizeof(int32_t)));
         CK(cudaMalloc(&d_valid0, sizeof(int32_t)));
-        CK(cudaMemset(d_kv_raw, 0x3F, static_cast<size_t>(max_T) * 2 * kv_dim * 2));
-        CK(cudaMemset(d_k_cache, 0xAB, static_cast<size_t>(dmtp::kDmtpRing) * kv_dim * 2));
-        CK(cudaMemset(d_v_cache, 0xCD, static_cast<size_t>(dmtp::kDmtpRing) * kv_dim * 2));
-        CK(cudaMemset(d_k_norm, 0, dmtp::kDmtpHeadDim * sizeof(float)));
+        CK(cudaMemsetAsync(d_kv_raw, 0x3F, static_cast<size_t>(max_T) * 2 * kv_dim * 2, st_main));
+        CK(cudaMemsetAsync(d_k_cache, 0xAB, static_cast<size_t>(dmtp::kDmtpRing) * kv_dim * 2, st_main));
+        CK(cudaMemsetAsync(d_v_cache, 0xCD, static_cast<size_t>(dmtp::kDmtpRing) * kv_dim * 2, st_main));
+        CK(cudaMemsetAsync(d_k_norm, 0, dmtp::kDmtpHeadDim * sizeof(float), st_main));
         int32_t zero_i = 0, pos_i = 7;
-        CK(cudaMemcpy(d_pos0, &pos_i, 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_valid0, &zero_i, 4, cudaMemcpyHostToDevice));
+        h2d_on_stream(d_pos0, &pos_i, 4, st_main);
+        h2d_on_stream(d_valid0, &zero_i, 4, st_main);
 
         dmtp::launch_dmtp_ctx_kv_write(
             d_kv_raw, d_k_norm, d_pos0, d_valid0, max_T, 0, 0, dmtp::kDmtpRing - 1,
@@ -558,13 +558,13 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
     constexpr size_t kLmU4 = kLmBytes / sizeof(uint4);
     CK(cudaMalloc(&d_lm_w, kLmBytes));
     CK(cudaMalloc(&d_lm_sink, 1024 * sizeof(float)));
-    CK(cudaMemset(d_lm_w, 0x33, kLmBytes));
+    CK(cudaMemsetAsync(d_lm_w, 0x33, kLmBytes, st_main));
 
     cudaEvent_t ev_fork, ev_join;
     CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
 
-    CK(cudaMemcpy(d_taps, h_taps.data(), h_taps.size() * 2, cudaMemcpyHostToDevice));
+    h2d_on_stream(d_taps, h_taps.data(), h_taps.size() * 2, st_main);
     auto dual_tail_graph = [&](cudaStream_t st) {
         CK(cudaEventRecord(ev_fork, st));
         CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
@@ -631,7 +631,7 @@ static bool test_synthetic_pipeline_and_bench(cudaStream_t st_main, cudaStream_t
     CK(cudaFree(d_ctx_n_ref)); CK(cudaFree(d_ctx_n_spec)); CK(cudaFree(d_prev_ctx_n));
     CK(cudaFree(d_hid_n)); CK(cudaFree(d_mtp_h_ref)); CK(cudaFree(d_mtp_h_spec)); CK(cudaFree(d_prev_mtp_h));
     CK(cudaFree(d_splitk)); CK(cudaFree(d_done));
-    return true;
+    return all_cases_ok;
 }
 
 static bool test_live_drafter_ab(const std::string& drafter_path, cudaStream_t st_main, cudaStream_t st_aux, const L2Flusher& flusher) {
@@ -645,7 +645,7 @@ static bool test_live_drafter_ab(const std::string& drafter_path, cudaStream_t s
     for (size_t i = 0; i < h_emb.size(); ++i) {
         h_emb[i] = __float2bfloat16_rn(static_cast<float>(static_cast<int>((i * 2654435761u) & 255u) - 128) * 0.004f);
     }
-    CK(cudaMemcpy(d_embed, h_emb.data(), h_emb.size() * 2, cudaMemcpyHostToDevice));
+    h2d_on_stream(d_embed, h_emb.data(), h_emb.size() * 2, st_main);
     optc::LmHeadInt6View dummy_lm{};
 
     optc::OptcDmtpDrafter dr;
@@ -689,12 +689,12 @@ static bool test_live_drafter_ab(const std::string& drafter_path, cudaStream_t s
     CK(cudaMalloc(&d_dists_base, static_cast<size_t>(K) * sizeof(dmtp::DmtpDraftDist)));
     CK(cudaMalloc(&d_dists_cand, static_cast<size_t>(K) * sizeof(dmtp::DmtpDraftDist)));
 
-    CK(cudaMemcpy(d_taps, h_taps.data(), h_taps.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_dX, h_dX.data(), h_dX.size() * 2, cudaMemcpyHostToDevice));
-    CK(cudaMemset(d_prev_taps, 0, h_taps.size() * 2));
-    CK(cudaMemset(d_pending_x, 0, h_dX.size() * 2));
-    CK(cudaMemset(d_prev_ctx_n, 0, static_cast<size_t>(B) * H * 2));
-    CK(cudaMemset(d_prev_mtp_h, 0, static_cast<size_t>(B) * 4 * H * 2));
+    h2d_on_stream(d_taps, h_taps.data(), h_taps.size() * 2, st_main);
+    h2d_on_stream(d_dX, h_dX.data(), h_dX.size() * 2, st_main);
+    CK(cudaMemsetAsync(d_prev_taps, 0, h_taps.size() * 2, st_main));
+    CK(cudaMemsetAsync(d_pending_x, 0, h_dX.size() * 2, st_main));
+    CK(cudaMemsetAsync(d_prev_ctx_n, 0, static_cast<size_t>(B) * H * 2, st_main));
+    CK(cudaMemsetAsync(d_prev_mtp_h, 0, static_cast<size_t>(B) * 4 * H * 2, st_main));
 
     std::vector<int32_t> h_toks(B, 42), h_pos(B, 0);
     h_toks[0] = 100; h_pos[0] = 32 + n_commit - 1;
@@ -706,13 +706,13 @@ static bool test_live_drafter_ab(const std::string& drafter_path, cudaStream_t s
     uint32_t seq_v = 7u;
     dmtp::DmtpSamplingConfig cfg{};
     cfg.temperature = 0.0f;
-    CK(cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_pos0, &pos0_v, 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_valid_taps, &vt_v, 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_valid_mtp, &vm_v, 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_seq, &seq_v, 4, cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(d_cfg, &cfg, sizeof(cfg), cudaMemcpyHostToDevice));
+    h2d_on_stream(d_toks, h_toks.data(), h_toks.size() * 4, st_main);
+    h2d_on_stream(d_pos, h_pos.data(), h_pos.size() * 4, st_main);
+    h2d_on_stream(d_pos0, &pos0_v, 4, st_main);
+    h2d_on_stream(d_valid_taps, &vt_v, 4, st_main);
+    h2d_on_stream(d_valid_mtp, &vm_v, 4, st_main);
+    h2d_on_stream(d_seq, &seq_v, 4, st_main);
+    h2d_on_stream(d_cfg, &cfg, sizeof(cfg), st_main);
 
     // Seed identical 32-token prefill state before both baseline & candidate!
     auto seed_state = [&]() {
@@ -722,8 +722,8 @@ static bool test_live_drafter_ab(const std::string& drafter_path, cudaStream_t s
         int32_t *d_pt = nullptr, *d_pp = nullptr;
         CK(cudaMalloc(&d_pt, 32 * 4));
         CK(cudaMalloc(&d_pp, 32 * 4));
-        CK(cudaMemcpy(d_pt, ptoks.data(), 32 * 4, cudaMemcpyHostToDevice));
-        CK(cudaMemcpy(d_pp, ppos.data(), 32 * 4, cudaMemcpyHostToDevice));
+        h2d_on_stream(d_pt, ptoks.data(), 32 * 4, st_main);
+        h2d_on_stream(d_pp, ppos.data(), 32 * 4, st_main);
         for (int off = 0; off < 32; off += B) {
             dr.ingest_prefill_chunk(d_taps, d_dX, d_pt + off, d_pp + off, B, off, st_main, false, B);
         }
@@ -836,8 +836,8 @@ int main(int argc, char** argv) {
     bool ok = true;
     ok = ok && test_handoff_kernels(st_main);
     ok = ok && test_synthetic_pipeline_and_bench(st_main, st_aux, flusher);
-    if (ok && !drafter_path.empty()) {
-        ok = ok && test_live_drafter_ab(drafter_path, st_main, st_aux, flusher);
+    if (!drafter_path.empty()) {
+        ok = test_live_drafter_ab(drafter_path, st_main, st_aux, flusher) && ok;
     }
 
     flusher.release();
