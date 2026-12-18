@@ -76,14 +76,18 @@ def load_expert_order(source: str | Path | dict[str, Any] | list[list[int]]) -> 
 def compute_spectral_hot_order(
     coactivation_or_freq: np.ndarray,
     hot_k: int = 64,
+    tiered_cold: bool = True,
 ) -> list[int]:
     """Compute pack-time hot-K frequency + spectral (Fiedler) expert permutation `perm[new_e] = old_e`.
 
     - Places the top `hot_k` most frequently activated experts into contiguous indices `0..hot_k-1`
       so hot experts pack into contiguous DRAM rows/L2 pages.
-    - When a 2D `[E, E]` symmetric co-activation matrix is supplied, orders experts within the hot
-      partition (and cold partition) by the Fiedler vector of the normalized graph Laplacian so
-      frequently co-activated experts sit adjacent in HBM.
+    - When `tiered_cold=True` and `E > 2 * hot_k` (e.g. `E=256, hot_k=64`), keeps the next `hot_k`
+      warm experts in `[hot_k .. 2*hot_k - 1]` so warm experts stay adjacent to the hot bank rather
+      than scattering to the tail of HBM.
+    - When a 2D `[E, E]` symmetric co-activation matrix is supplied, orders experts within each
+      tier by the Fiedler vector of the normalized graph Laplacian (sign-oriented toward higher
+      frequency) so frequently co-activated experts sit adjacent in HBM.
     - Returns a verified strict bijection of `0..E-1`.
     """
     arr = np.asarray(coactivation_or_freq, dtype=np.float64)
@@ -112,6 +116,9 @@ def compute_spectral_hot_order(
         lap = np.eye(len(indices)) - (inv_sqrt_d[:, None] * sub * inv_sqrt_d[None, :])
         _, evecs = np.linalg.eigh(lap)
         fiedler = evecs[:, 1]
+        # Eigenvector sign is arbitrary; orient so higher-frequency experts sit closer to lower indices.
+        if float(np.dot(fiedler, np.array([freq[e] for e in indices], dtype=np.float64))) > 0.0:
+            fiedler = -fiedler
         order_local = sorted(
             range(len(indices)),
             key=lambda i: (float(fiedler[i]), -float(freq[indices[i]]), indices[i]),
@@ -121,6 +128,10 @@ def compute_spectral_hot_order(
     ranked = sorted(range(n_exp), key=lambda e: (-float(freq[e]), e))
     hk = max(0, min(int(hot_k), n_exp))
     hot = _spectral_order(ranked[:hk])
+    if tiered_cold and hk > 0 and n_exp > 2 * hk:
+        warm = _spectral_order(ranked[hk:2 * hk])
+        cold = _spectral_order(ranked[2 * hk:])
+        return validate_expert_permutation(hot + warm + cold, n_experts=n_exp)
     cold = _spectral_order(ranked[hk:])
     return validate_expert_permutation(hot + cold, n_experts=n_exp)
 
