@@ -6203,9 +6203,9 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(eng_mu);
                 engine->wait_prefix_archive_done();
                 for (const auto& kv : engine->prefix_cache) {
-                    if (kv.second.qsa_k_host.capacity() != 0 || kv.second.qsa_v_host.capacity() != 0) {
+                    if (kv.second && (kv.second->qsa_k_host.capacity() != 0 || kv.second->qsa_v_host.capacity() != 0)) {
                         fprintf(stderr, "FAIL K8V8-only PrefixSnapshot leaked BF16 host capacity (%zu / %zu)!\n",
-                                kv.second.qsa_k_host.capacity(), kv.second.qsa_v_host.capacity());
+                                kv.second->qsa_k_host.capacity(), kv.second->qsa_v_host.capacity());
                         return 1;
                     }
                 }

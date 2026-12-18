@@ -358,7 +358,7 @@ int main() {
         fx.eng.wait_prefix_archive_done();
         bool zero_bf16_cap = (fx.eng.prefix_cache.size() == 16);
         for (const auto& kv : fx.eng.prefix_cache) {
-            if (kv.second.qsa_k_host.capacity() != 0 || kv.second.qsa_v_host.capacity() != 0) {
+            if (kv.second && (kv.second->qsa_k_host.capacity() != 0 || kv.second->qsa_v_host.capacity() != 0)) {
                 zero_bf16_cap = false;
             }
         }
@@ -467,7 +467,41 @@ int main() {
         std::printf("  L2 LRU restore med:             CTL=%.3f ms  ->  Z1c=%.3f ms  (delta=%.3f ms)\n",
                     b_l2, c_l2, c_l2 - b_l2);
         check_gate(c_fresh < b_fresh * 0.25 && c_evict < b_evict * 0.25,
-                   "Gate 8: Wave Z1c cuts host critical-path save latency by >75% in BOTH fresh-alloc & eviction regimes");
+                   "Gate 8a: Wave Z1c cuts host critical-path save latency by >75% in BOTH fresh-alloc & eviction regimes");
+        check_gate(c_l2 <= b_l2 * 1.05 + 0.2,
+                   "Gate 8b: L2 LRU restore latency has zero regression vs CTL");
+    }
+
+    // ------------------------------------------------------------------------
+    // Gate 9: R2 Debug Fence-Proof Knobs (`z1c_debug_d2h_delay_ms=50`, `z1c_debug_verify=1`)
+    //         on BOTH `save_l2=true` (short) AND `save_l2=false` (88.8K verify-only) with immediate VRAM poison!
+    // ------------------------------------------------------------------------
+    {
+        fx.eng.clear_prefix_cache();
+        fx.eng.use_short_ttft_z1 = true;
+        fx.eng.z1c_debug_d2h_delay_ms = 50;
+        fx.eng.z1c_debug_verify = true;
+        fx.eng.z1c_debug_verify_mismatches_.store(0);
+
+        const auto ids_s = make_prompt(89, 700);
+        fx.populate_state(89, 0x77770001u, 7001);
+        fx.eng.begin_prefix_checkpoint_z1(ids_s, 0, fx.eng.last_tap_T, /*save_l2=*/true, /*defer=*/true);
+        fx.eng.finalize_prefix_checkpoint_z1(0);
+        fx.poison_gpu_state(0xBAD00001u);
+        fx.eng.wait_prefix_archive_done();
+
+        const auto ids_l = make_prompt(127, 701);
+        fx.populate_state(127, 0x77770002u, 7002);
+        fx.eng.begin_prefix_checkpoint_z1(ids_l, 0, fx.eng.last_tap_T, /*save_l2=*/false, /*defer=*/true);
+        fx.eng.finalize_prefix_checkpoint_z1(0);
+        fx.poison_gpu_state(0xBAD00002u);
+        fx.eng.wait_prefix_archive_done();
+
+        const uint64_t mm = fx.eng.z1c_debug_verify_mismatches_.load();
+        fx.eng.z1c_debug_d2h_delay_ms = 0;
+        fx.eng.z1c_debug_verify = false;
+        check_gate(mm == 0,
+                   "Gate 9: OPTC_Z1C_DEBUG_D2H_DELAY_MS=50 + OPTC_Z1C_DEBUG_VERIFY=1 -> 0 mismatch bytes (L2=1 & L2=0)");
     }
 
     if (g_failures == 0) {
