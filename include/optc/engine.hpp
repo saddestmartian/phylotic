@@ -2011,10 +2011,104 @@ public:
     cudaEvent_t  ev_commit_done = nullptr;
     bool         commit_pending = false;
 
+    // Wave Z1c (`OPTC_SHORT_TTFT_Z1`): Dedicated non-blocking D2H stream + pinned QSA staging +
+    // persistent background CPU worker for L2 host LRU `PrefixSnapshot` archiving (zero TTFT host stall!).
+    cudaStream_t st_prefix_d2h       = nullptr;
+    cudaEvent_t  ev_prefix_src_ready = nullptr;
+    cudaEvent_t  ev_prefix_d2h_done  = nullptr;
+    std::atomic<bool> prefix_d2h_gpu_pending_{false};
+    std::atomic<bool> prefix_d2h_host_pending_{false};
+    std::mutex   prefix_d2h_sync_mu_;
+    uint8_t*     qsa_snap_pinned_     = nullptr;
+    size_t       qsa_snap_pinned_cap_ = 0;
+    bool         token_counts_dirty_  = true;
+
+    struct PrefixArchiveJob {
+        uint64_t key = 0;
+        int kv_len = 0;
+        std::vector<int32_t> token_ids;
+        int32_t last_argmax = 0;
+        bool has_last_logits = false;
+        bool has_last_taps = false;
+        bool has_fo_gdn = false;
+        bool has_ple_conv = false;
+        bool has_router_ema = false;
+        bool has_idx_boundary = false;
+        int idx_raw_row0 = 0;
+        int idx_raw_rows = 0;
+        PleNgramHistory ple_history{};
+
+        // Read-only pointers into `inplace_prefix_.pinned_slab` (live until worker finishes!)
+        const uint8_t* slab = nullptr;
+        size_t off_gdn_s = 0,       bytes_gdn_s = 0;
+        size_t off_gdn_conv = 0,    bytes_gdn_conv = 0;
+        size_t off_fo_k = 0,        bytes_fo_k = 0;
+        size_t off_fo_v = 0,        bytes_fo_v = 0;
+        size_t off_fo_dec = 0,      bytes_fo_dec = 0;
+        size_t off_fo_beta = 0,     bytes_fo_beta = 0;
+        size_t off_ple_conv = 0,    bytes_ple_conv = 0;
+        size_t off_router_ema = 0,  bytes_router_ema = 0;
+        size_t off_last_logits = 0, bytes_last_logits = 0;
+        size_t off_last_taps = 0,   bytes_last_taps = 0;
+        size_t off_idx_raw = 0,     bytes_idx_raw_total = 0;
+
+        // Read-only pointers into `qsa_snap_pinned_` (live until worker finishes!)
+        const uint8_t* qsa_slab = nullptr;
+        int qsa_kv_kind = 0; // 0=none, 1=bf16(k+v), 2=k4v4(k4+sc), 3=k8v8(k8+sc)
+        size_t off_qsa_a = 0,  bytes_qsa_a = 0;
+        size_t off_qsa_b = 0,  bytes_qsa_b = 0;
+        size_t off_idx_i8 = 0, bytes_idx_i8 = 0;
+        size_t off_idx_sc = 0, bytes_idx_sc = 0;
+    };
+
+    struct PrefixArchiveState {
+        std::mutex              mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::thread             worker;
+        int                     device_id  = 0;
+        bool                    stop       = false;
+        bool                    active     = false;
+        uint64_t                active_key = 0;
+        PrefixArchiveJob        job{};
+        std::exception_ptr      ex         = nullptr;
+    } prefix_archive_;
+
+    PrefixArchiveJob pending_z1_job_{};
+    bool             pending_z1_want_l2_ = false;
+    bool             pending_z1_active_  = false;
+
+    void wait_pending_prefix_d2h_on(cudaStream_t target_st = nullptr) {
+        if (!prefix_d2h_gpu_pending_.load(std::memory_order_acquire)) return;
+        OPTC_CK(cudaStreamWaitEvent(target_st ? target_st : st_main, ev_prefix_d2h_done, 0));
+        prefix_d2h_gpu_pending_.store(false, std::memory_order_release);
+    }
+
+    void wait_prefix_d2h_host() {
+        if (!prefix_d2h_host_pending_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(prefix_d2h_sync_mu_);
+        if (!prefix_d2h_host_pending_.load(std::memory_order_relaxed)) return;
+        OPTC_CK(cudaEventSynchronize(ev_prefix_d2h_done));
+        prefix_d2h_host_pending_.store(false, std::memory_order_release);
+        prefix_d2h_gpu_pending_.store(false, std::memory_order_release);
+    }
+
+    void wait_prefix_d2h_host_nothrow() noexcept {
+        if (!prefix_d2h_host_pending_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(prefix_d2h_sync_mu_);
+        if (!prefix_d2h_host_pending_.load(std::memory_order_relaxed)) return;
+        if (ev_prefix_d2h_done) cudaEventSynchronize(ev_prefix_d2h_done);
+        prefix_d2h_host_pending_.store(false, std::memory_order_release);
+        prefix_d2h_gpu_pending_.store(false, std::memory_order_release);
+    }
+
     void wait_pending_commit_on(cudaStream_t target_st = nullptr) {
-        if (!commit_pending) return;
-        OPTC_CK(cudaStreamWaitEvent(target_st ? target_st : st_main, ev_commit_done, 0));
-        commit_pending = false;
+        cudaStream_t st = target_st ? target_st : st_main;
+        if (commit_pending) {
+            OPTC_CK(cudaStreamWaitEvent(st, ev_commit_done, 0));
+            commit_pending = false;
+        }
+        wait_pending_prefix_d2h_on(st);
     }
 
     __nv_bfloat16 *dX = nullptr, *dY = nullptr, *dY_in = nullptr, *dY_sh = nullptr;
@@ -2262,6 +2356,7 @@ public:
     bool     use_h64i8_turnstile_sk     = false; // OPTC_H64I8_TURNSTILE_SK: H64-INT8 T=2..16 turnstile split-K (rejected +0.28ms)
     bool     use_qsa_fp16_idx_decode    = true;  // OPTC_QSA_FP16_IDX_DECODE: deep-context QSA FP16 Tensor-Core indexer + 2-pass FP16 TopK at T=2..64
     bool     use_short_prefill_y1       = true;  // OPTC_SHORT_PREFILL_Y1: Wave Y1c fast T=17..127 GDN v2 + dynamic QSA idx + HC turnstile + fast reset/snapshot
+    bool     use_short_ttft_z1          = true;  // OPTC_SHORT_TTFT_Z1: Wave Z1c async pinned prefix ckpt + background L2 LRU archive (zero host TTFT stall!)
     bool     use_commit_graph_y1        = false; // OPTC_COMMIT_GRAPH_Y1: opt-in (default OFF on WDDM: 4-kernel graph launch adds +62 us/r vs direct async commit || draft)
     bool     use_packed_io_y1           = true;  // OPTC_PACKED_IO_Y1: Wave Y1c compact 64-tok decode slot in d_io_packed (eliminates 64 KB H2D dead padding!)
     bool     prefill_sync_each_chunk    = false; // Diagnostic A/B toggle: force inter-chunk st_main sync even when skip_head==true
@@ -2360,8 +2455,15 @@ public:
     }
 
     void clear_prefix_cache() {
-        prefix_cache.clear();
-        prefix_cache_lru.clear();
+        wait_prefix_archive_done();
+        wait_prefix_d2h_host();
+        {
+            std::lock_guard<std::mutex> lk(prefix_archive_.mu);
+            prefix_cache.clear();
+            prefix_cache_lru.clear();
+        }
+        pending_z1_active_ = false;
+        pending_z1_want_l2_ = false;
         invalidate_inplace_prefix();
     }
 
@@ -2407,6 +2509,7 @@ public:
         use_h64i8_turnstile_sk       = optc_env_bool("OPTC_H64I8_TURNSTILE_SK",        false);
         use_qsa_fp16_idx_decode      = optc_env_bool("OPTC_QSA_FP16_IDX_DECODE",       true);
         use_short_prefill_y1         = optc_env_bool("OPTC_SHORT_PREFILL_Y1",          true);
+        use_short_ttft_z1            = optc_env_bool("OPTC_SHORT_TTFT_Z1",             true);
         use_commit_graph_y1          = optc_env_bool("OPTC_COMMIT_GRAPH_Y1",           false);
         use_packed_io_y1             = optc_env_bool("OPTC_PACKED_IO_Y1",              true);
         use_ple_anchor_prefetch      = optc_env_bool("OPTC_PLE_ANCHOR_PREFETCH",       true);
@@ -2424,6 +2527,9 @@ public:
         OPTC_CK(cudaStreamCreateWithFlags(&st_commit, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_fork, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_commit_done, cudaEventDisableTiming));
+        OPTC_CK(cudaStreamCreateWithFlags(&st_prefix_d2h, cudaStreamNonBlocking));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_prefix_src_ready, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_prefix_d2h_done, cudaEventDisableTiming));
         OPTC_CK(cudaStreamCreateWithFlags(&st_ple_h2d, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_ple_done[0], cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_ple_done[1], cudaEventDisableTiming));
@@ -2460,6 +2566,8 @@ public:
 
     ~OptcEngine() {
         stop_ple_prefetch_worker();
+        stop_prefix_archive_worker();
+        wait_prefix_d2h_host_nothrow();
         for (auto& kv : decode_graphs) {
             if (kv.second) cudaGraphExecDestroy(kv.second);
         }
@@ -2544,6 +2652,11 @@ public:
             inplace_prefix_.pinned_slab = nullptr;
             inplace_prefix_.pinned_slab_cap = 0;
         }
+        if (qsa_snap_pinned_) {
+            cudaFreeHost(qsa_snap_pinned_);
+            qsa_snap_pinned_ = nullptr;
+            qsa_snap_pinned_cap_ = 0;
+        }
         for (int i = 0; i < 2; ++i) {
             if (ev_ple_done[i]) { cudaEventDestroy(ev_ple_done[i]); ev_ple_done[i] = nullptr; }
             if (ev_io_done[i])  { cudaEventDestroy(ev_io_done[i]);  ev_io_done[i]  = nullptr; }
@@ -2551,6 +2664,9 @@ public:
         if (ev_ple_consumed)  { cudaEventDestroy(ev_ple_consumed);  ev_ple_consumed  = nullptr; }
         if (ev_ple_h2d_ready) { cudaEventDestroy(ev_ple_h2d_ready); ev_ple_h2d_ready = nullptr; }
         if (st_ple_h2d)       { cudaStreamDestroy(st_ple_h2d);      st_ple_h2d       = nullptr; }
+        if (ev_prefix_src_ready) { cudaEventDestroy(ev_prefix_src_ready); ev_prefix_src_ready = nullptr; }
+        if (ev_prefix_d2h_done)  { cudaEventDestroy(ev_prefix_d2h_done);  ev_prefix_d2h_done  = nullptr; }
+        if (st_prefix_d2h)       { cudaStreamDestroy(st_prefix_d2h);      st_prefix_d2h       = nullptr; }
         if (ev_commit_fork) cudaEventDestroy(ev_commit_fork);
         if (ev_commit_done) cudaEventDestroy(ev_commit_done);
         if (st_commit)      cudaStreamDestroy(st_commit);
@@ -3368,6 +3484,7 @@ public:
         const int hc_prefill_done_n = std::max(64, (alloc_T + 63) / 64 + 16);
         dHcPrefillDone   = rt.arena.alloc_typed<uint32_t>(hc_prefill_done_n);
         OPTC_CK(cudaMemset(dTokenCounts, 0, static_cast<size_t>(V) * sizeof(int32_t)));
+        token_counts_dirty_ = false;
         OPTC_CK(cudaMemset(dHcSplitkDone, 0, 32 * sizeof(uint32_t)));
         OPTC_CK(cudaMemset(dSplitKDone_main, 0, 256 * sizeof(uint32_t)));
         OPTC_CK(cudaMemset(dSplitKDone_aux,  0, 256 * sizeof(uint32_t)));
@@ -3742,6 +3859,7 @@ public:
         if (dPleConvState) OPTC_CK(cudaMemsetAsync(dPleConvState, 0, static_cast<size_t>(4 * s.hidden_size) * 12 * 2, st_main));
         if (d_router_ema_state) OPTC_CK(cudaMemsetAsync(d_router_ema_state, 0, static_cast<size_t>(s.n_layers) * s.n_experts * sizeof(float), st_main));
         if (dTokenCounts)  OPTC_CK(cudaMemsetAsync(dTokenCounts,  0, static_cast<size_t>(s.vocab_size) * sizeof(int32_t), st_main));
+        token_counts_dirty_ = false;
         OPTC_CK(cudaStreamSynchronize(st_main));
         kv_ever_zeroed_ = true;
         kv_high_water_pos_ = 0;
@@ -3757,13 +3875,16 @@ public:
 
     void reset_token_counts() {
         if (dTokenCounts) {
+            if (use_short_ttft_z1 && !token_counts_dirty_) return;
             OPTC_CK(cudaMemsetAsync(dTokenCounts, 0, static_cast<size_t>(rt.shape.vocab_size) * sizeof(int32_t), st_main));
+            token_counts_dirty_ = false;
         }
     }
 
     void record_generated_tokens(const int32_t* toks, int n) {
         if (!dTokenCounts || !dPenaltyTmp || !h_io_pinned || !toks || n <= 0) return;
         if (sample_presence_penalty == 0.0f && sample_frequency_penalty == 0.0f) return;
+        token_counts_dirty_ = true;
         const int V = rt.shape.vocab_size;
         for (int off = 0; off < n; off += 64) {
             const int c = std::min(64, n - off);
@@ -3810,8 +3931,518 @@ public:
         return h;
     }
 
+    template <typename T>
+    static inline void assign_pod_bytes_(std::vector<T>& dst, const void* src, size_t n_bytes) {
+        const size_t n_elems = n_bytes / sizeof(T);
+        if (n_elems == 0) {
+            dst.clear();
+            return;
+        }
+        const T* p = reinterpret_cast<const T*>(src);
+        dst.assign(p, p + n_elems);
+    }
+
+    void ensure_prefix_archive_worker() {
+        std::lock_guard<std::mutex> lk(prefix_archive_.mu);
+        if (prefix_archive_.worker.joinable()) return;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        prefix_archive_.device_id = dev;
+        prefix_archive_.stop = false;
+        prefix_archive_.worker = std::thread([this, dev]() {
+            cudaSetDevice(dev);
+            for (;;) {
+                PrefixArchiveJob j;
+                {
+                    std::unique_lock<std::mutex> wlk(prefix_archive_.mu);
+                    prefix_archive_.cv_work.wait(wlk, [&]() {
+                        return prefix_archive_.stop || prefix_archive_.active;
+                    });
+                    if (prefix_archive_.stop && !prefix_archive_.active) break;
+                    j = std::move(prefix_archive_.job);
+                }
+                std::exception_ptr job_ex = nullptr;
+                try {
+                    wait_prefix_d2h_host();
+                    PrefixSnapshot snap;
+                    {
+                        std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
+                        if (max_prefix_cache_entries > 0) {
+                            auto existing_it = prefix_cache.find(j.key);
+                            if (existing_it != prefix_cache.end()) {
+                                snap = std::move(existing_it->second);
+                            } else if (prefix_cache.size() >= max_prefix_cache_entries && !prefix_cache_lru.empty()) {
+                                const uint64_t evict_key = prefix_cache_lru.front();
+                                auto ev_it = prefix_cache.find(evict_key);
+                                if (ev_it != prefix_cache.end()) {
+                                    snap = std::move(ev_it->second);
+                                    prefix_cache.erase(ev_it);
+                                }
+                                prefix_cache_lru.erase(prefix_cache_lru.begin());
+                            }
+                        }
+                    }
+                    snap.kv_len          = j.kv_len;
+                    snap.token_ids       = std::move(j.token_ids);
+                    snap.last_argmax     = j.last_argmax;
+                    snap.has_last_logits = j.has_last_logits;
+                    snap.idx_raw_row0    = j.idx_raw_row0;
+                    snap.idx_raw_rows    = j.idx_raw_rows;
+                    snap.ple_history     = j.ple_history;
+
+                    if (j.has_last_logits && j.bytes_last_logits > 0) {
+                        assign_pod_bytes_(snap.last_logits_host, j.slab + j.off_last_logits, j.bytes_last_logits);
+                    } else {
+                        snap.last_logits_host.clear();
+                    }
+                    if (j.has_last_taps && j.bytes_last_taps > 0) {
+                        assign_pod_bytes_(snap.last_taps_host, j.slab + j.off_last_taps, j.bytes_last_taps);
+                    } else {
+                        snap.last_taps_host.clear();
+                    }
+                    assign_pod_bytes_(snap.gdn_states_host,  j.slab + j.off_gdn_s,    j.bytes_gdn_s);
+                    assign_pod_bytes_(snap.conv_states_host, j.slab + j.off_gdn_conv, j.bytes_gdn_conv);
+                    if (j.has_fo_gdn) {
+                        assign_pod_bytes_(snap.fo_gdn_k_host,    j.slab + j.off_fo_k,    j.bytes_fo_k);
+                        assign_pod_bytes_(snap.fo_gdn_v_host,    j.slab + j.off_fo_v,    j.bytes_fo_v);
+                        assign_pod_bytes_(snap.fo_gdn_dec_host,  j.slab + j.off_fo_dec,  j.bytes_fo_dec);
+                        assign_pod_bytes_(snap.fo_gdn_beta_host, j.slab + j.off_fo_beta, j.bytes_fo_beta);
+                    } else {
+                        snap.fo_gdn_k_host.clear();
+                        snap.fo_gdn_v_host.clear();
+                        snap.fo_gdn_dec_host.clear();
+                        snap.fo_gdn_beta_host.clear();
+                    }
+                    if (j.has_ple_conv && j.bytes_ple_conv > 0) {
+                        assign_pod_bytes_(snap.ple_conv_host, j.slab + j.off_ple_conv, j.bytes_ple_conv);
+                    } else {
+                        snap.ple_conv_host.clear();
+                    }
+                    if (j.has_router_ema && j.bytes_router_ema > 0) {
+                        assign_pod_bytes_(snap.router_ema_host, j.slab + j.off_router_ema, j.bytes_router_ema);
+                    } else {
+                        snap.router_ema_host.clear();
+                    }
+                    if (j.qsa_kv_kind == 1 && j.qsa_slab != nullptr) {
+                        assign_pod_bytes_(snap.qsa_k_host, j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
+                        assign_pod_bytes_(snap.qsa_v_host, j.qsa_slab + j.off_qsa_b, j.bytes_qsa_b);
+                    } else if (j.qsa_kv_kind == 2 && j.qsa_slab != nullptr) {
+                        // Never touch qsa_k_host/qsa_v_host in K4V4-only mode (0 BF16 capacity invariant!)
+                        assign_pod_bytes_(snap.qsa_k4v4_host,  j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
+                        assign_pod_bytes_(snap.qsa_kv_sc_host, j.qsa_slab + j.off_qsa_b, j.bytes_qsa_b);
+                    } else if (j.qsa_kv_kind == 3 && j.qsa_slab != nullptr) {
+                        // Never touch qsa_k_host/qsa_v_host in K8V8-only mode (0 BF16 capacity invariant!)
+                        assign_pod_bytes_(snap.qsa_k8v8_host,  j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
+                        assign_pod_bytes_(snap.qsa_kv_sc_host, j.qsa_slab + j.off_qsa_b, j.bytes_qsa_b);
+                    }
+                    if (j.has_idx_boundary && j.bytes_idx_raw_total > 0) {
+                        assign_pod_bytes_(snap.idx_k_raw_host, j.slab + j.off_idx_raw, j.bytes_idx_raw_total);
+                    } else {
+                        snap.idx_k_raw_host.clear();
+                    }
+                    if (j.qsa_slab != nullptr && j.bytes_idx_i8 > 0) {
+                        assign_pod_bytes_(snap.idx_k_i8_host, j.qsa_slab + j.off_idx_i8, j.bytes_idx_i8);
+                        assign_pod_bytes_(snap.idx_k_sc_host, j.qsa_slab + j.off_idx_sc, j.bytes_idx_sc);
+                    } else {
+                        snap.idx_k_i8_host.clear();
+                        snap.idx_k_sc_host.clear();
+                    }
+
+                    std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
+                    if (!prefix_archive_.stop && max_prefix_cache_entries > 0) {
+                        auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), j.key);
+                        if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
+                        while (prefix_cache.find(j.key) == prefix_cache.end() &&
+                               prefix_cache.size() >= max_prefix_cache_entries &&
+                               !prefix_cache_lru.empty()) {
+                            prefix_cache.erase(prefix_cache_lru.front());
+                            prefix_cache_lru.erase(prefix_cache_lru.begin());
+                        }
+                        prefix_cache[j.key] = std::move(snap);
+                        prefix_cache_lru.push_back(j.key);
+                    }
+                } catch (...) {
+                    job_ex = std::current_exception();
+                }
+                {
+                    std::lock_guard<std::mutex> dlk(prefix_archive_.mu);
+                    prefix_archive_.active     = false;
+                    prefix_archive_.active_key = 0;
+                    if (job_ex) prefix_archive_.ex = job_ex;
+                }
+                prefix_archive_.cv_done.notify_all();
+            }
+        });
+    }
+
+    void wait_prefix_archive_done() {
+        std::exception_ptr ep = nullptr;
+        {
+            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
+            if (!prefix_archive_.active && !prefix_archive_.ex) return;
+            prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
+            ep = prefix_archive_.ex;
+            prefix_archive_.ex = nullptr;
+        }
+        if (ep) std::rethrow_exception(ep);
+    }
+
+    void stop_prefix_archive_worker() noexcept {
+        std::thread to_join;
+        {
+            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
+            prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
+            prefix_archive_.ex   = nullptr;
+            prefix_archive_.stop = true;
+            to_join = std::move(prefix_archive_.worker);
+        }
+        prefix_archive_.cv_work.notify_all();
+        if (to_join.joinable()) to_join.join();
+    }
+
+    void note_prefill_stream_synced() noexcept {
+        prefill_io_pending[0] = prefill_io_pending[1] = false;
+        prefill_ple_h2d_pending[0] = prefill_ple_h2d_pending[1] = false;
+        prefill_ple_consumed_pending = false;
+        bool keep_dirty = false;
+        if (ple_prefetch_.worker.joinable()) {
+            std::lock_guard<std::mutex> lk(ple_prefetch_.mu);
+            keep_dirty = (ple_prefetch_.active || ple_prefetch_.ready);
+        }
+        prefill_ple_io_dirty_ = keep_dirty;
+    }
+
+    void abort_pending_prefix_checkpoint_z1() noexcept {
+        if (!pending_z1_active_) return;
+        pending_z1_active_  = false;
+        pending_z1_want_l2_ = false;
+        pending_z1_job_     = PrefixArchiveJob{};
+        invalidate_inplace_prefix();
+    }
+
+    // Wave Z1c (`OPTC_SHORT_TTFT_Z1`): Non-blocking pinned D2H of in-place checkpoint + optional L2 QSA/idx
+    // staging onto dedicated `st_prefix_d2h`, paired with background CPU `PrefixSnapshot` archiving!
+    // Device reads are strictly fenced BEFORE any subsequent decode mutation via `wait_pending_commit_on()`.
+    bool begin_prefix_checkpoint_z1(
+        const std::vector<int32_t>& ids,
+        int logits_row = 0,
+        int tap_T = -1,
+        bool save_l2 = false,
+        bool defer_argmax_and_archive = false
+    ) {
+        if (cold_kv_enabled || ids.empty() || cur_pos <= 0 || cur_pos != static_cast<int>(ids.size())) {
+            return false;
+        }
+        wait_pending_commit_on(st_main);
+        wait_prefix_archive_done();
+        wait_prefix_d2h_host();
+
+        const auto& s = rt.shape;
+        auto align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };
+
+        auto& ck = inplace_prefix_;
+        ck.valid = false;
+        pending_z1_active_  = false;
+        pending_z1_want_l2_ = false;
+
+        const size_t n_gdn = gdn_S.size();
+        const size_t n_qsa = qsa_idx_K_raw.size();
+        const size_t gdn_s_bytes = (n_gdn > 0 && gdn_S_all != nullptr)
+            ? (n_gdn * static_cast<size_t>(s.gdn_v_heads) * s.gdn_head_dim * s.gdn_head_dim * sizeof(float))
+            : 0ULL;
+        const size_t gdn_c_bytes = (n_gdn > 0 && gdn_conv_all != nullptr)
+            ? (n_gdn * static_cast<size_t>(2 * s.gdn_k_heads * s.gdn_head_dim + s.gdn_v_heads * s.gdn_head_dim) * 3ULL * sizeof(__nv_bfloat16))
+            : 0ULL;
+        const bool want_fo = (fo_gdn_K_all != nullptr && n_gdn > 0);
+        const size_t fo_k_bytes = want_fo ? (n_gdn * 16ULL * s.gdn_k_heads * s.gdn_head_dim * sizeof(__nv_bfloat16)) : 0ULL;
+        const size_t fo_v_bytes = want_fo ? (n_gdn * 16ULL * s.gdn_v_heads * s.gdn_head_dim * sizeof(__nv_bfloat16)) : 0ULL;
+        const size_t fo_d_bytes = want_fo ? (n_gdn * 16ULL * s.gdn_v_heads * sizeof(float)) : 0ULL;
+        const size_t ple_bytes  = (dPleConvState != nullptr) ? (static_cast<size_t>(4 * s.hidden_size) * 12ULL * sizeof(__nv_bfloat16)) : 0ULL;
+        const size_t ema_bytes  = (has_causal_ema_router_ && d_router_ema_state != nullptr)
+            ? (static_cast<size_t>(s.n_layers) * s.n_experts * sizeof(float)) : 0ULL;
+        const bool want_logits  = (rt.scratch.logits != nullptr && rt.scratch.out_tokens != nullptr);
+        const size_t log_bytes  = want_logits ? (static_cast<size_t>(s.vocab_size) * sizeof(float)) : 0ULL;
+        const bool want_taps    = (dTapBuf != nullptr);
+        const size_t tap_bytes  = want_taps ? (5ULL * static_cast<size_t>(s.hidden_size) * sizeof(__nv_bfloat16)) : 0ULL;
+
+        const bool want_idx = (n_qsa > 0 && cur_pos > 0);
+        const int idx_rows  = want_idx ? std::min(4, idx_raw_ring_cap) : 0;
+        const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
+        const size_t idx_i8_per  = want_idx ? (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t)) : 0ULL;
+        const size_t idx_sc_per  = want_idx ? sizeof(float) : 0ULL;
+
+        size_t cur_off = 0;
+        ck.off_gdn_s       = cur_off; ck.bytes_gdn_s       = gdn_s_bytes; cur_off = align64(cur_off + gdn_s_bytes);
+        ck.off_gdn_conv    = cur_off; ck.bytes_gdn_conv    = gdn_c_bytes; cur_off = align64(cur_off + gdn_c_bytes);
+        ck.off_fo_k        = cur_off; ck.bytes_fo_k        = fo_k_bytes;  cur_off = align64(cur_off + fo_k_bytes);
+        ck.off_fo_v        = cur_off; ck.bytes_fo_v        = fo_v_bytes;  cur_off = align64(cur_off + fo_v_bytes);
+        ck.off_fo_dec      = cur_off; ck.bytes_fo_dec      = fo_d_bytes;  cur_off = align64(cur_off + fo_d_bytes);
+        ck.off_fo_beta     = cur_off; ck.bytes_fo_beta     = fo_d_bytes;  cur_off = align64(cur_off + fo_d_bytes);
+        ck.off_ple_conv    = cur_off; ck.bytes_ple_conv    = ple_bytes;   cur_off = align64(cur_off + ple_bytes);
+        ck.off_router_ema  = cur_off; ck.bytes_router_ema  = ema_bytes;   cur_off = align64(cur_off + ema_bytes);
+        ck.off_last_logits = cur_off; ck.bytes_last_logits = log_bytes;   cur_off = align64(cur_off + log_bytes);
+        ck.off_last_taps   = cur_off; ck.bytes_last_taps   = tap_bytes;   cur_off = align64(cur_off + tap_bytes);
+        ck.off_idx_raw     = cur_off; ck.bytes_idx_raw_per_slot = idx_raw_per; cur_off = align64(cur_off + n_qsa * idx_raw_per);
+        ck.off_idx_i8      = cur_off; ck.bytes_idx_i8_per_slot  = idx_i8_per;  cur_off = align64(cur_off + n_qsa * idx_i8_per);
+        ck.off_idx_sc      = cur_off; ck.bytes_idx_sc_per_slot  = idx_sc_per;  cur_off = align64(cur_off + n_qsa * idx_sc_per);
+        ck.off_scalars     = cur_off; cur_off = align64(cur_off + 4ULL * sizeof(int32_t));
+
+        if (ck.pinned_slab == nullptr || ck.pinned_slab_cap < cur_off) {
+            if (ck.pinned_slab != nullptr) {
+                OPTC_CK(cudaFreeHost(ck.pinned_slab));
+                ck.pinned_slab = nullptr;
+                ck.pinned_slab_cap = 0;
+            }
+            OPTC_CK(cudaMallocHost(reinterpret_cast<void**>(&ck.pinned_slab), cur_off));
+            ck.pinned_slab_cap = cur_off;
+        }
+        uint8_t* slab = ck.pinned_slab;
+        auto* scalars = reinterpret_cast<int32_t*>(slab + ck.off_scalars);
+
+        const bool do_l2 = save_l2 && (max_prefix_cache_entries > 0);
+        int qsa_kv_kind = 0;
+        size_t qsa_a_per = 0, qsa_b_per = 0, qsa_a_tot = 0, qsa_b_tot = 0;
+        size_t qsa_off_a = 0, qsa_off_b = 0, qsa_off_i8 = 0, qsa_off_sc = 0;
+        size_t idx_i8_tot = 0, idx_sc_tot = 0, idx_i8_layer_b = 0, idx_sc_layer_b = 0;
+        int n_pages_used = (cur_pos + 511) / 512;
+        int n_blks_used  = (cur_pos + 3) / 4;
+        if (do_l2) {
+            const size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
+            if (kv_cnt > 0 && !qsa_K_pages.empty()) {
+                if (qsa_K_pages[0] != nullptr) {
+                    qsa_kv_kind = 1;
+                    qsa_a_per = kv_cnt * 2ULL;
+                    qsa_b_per = kv_cnt * 2ULL;
+                    qsa_a_tot = qsa_K_pages.size() * qsa_a_per;
+                    qsa_b_tot = qsa_V_pages.size() * qsa_b_per;
+                } else if (!qsa_KV_k4v4.empty()) {
+                    qsa_kv_kind = 2;
+                    qsa_a_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 1024ULL;
+                    qsa_b_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                    qsa_a_tot = qsa_KV_k4v4.size() * qsa_a_per;
+                    qsa_b_tot = qsa_KV_sc.size() * qsa_b_per;
+                } else if (!qsa_KV_k8v8.empty()) {
+                    qsa_kv_kind = 3;
+                    qsa_a_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 2048ULL;
+                    qsa_b_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                    qsa_a_tot = qsa_KV_k8v8.size() * qsa_a_per;
+                    qsa_b_tot = qsa_KV_sc.size() * qsa_b_per;
+                }
+            }
+            if (want_idx) {
+                idx_i8_layer_b = static_cast<size_t>(n_blks_used) * (s.idx_head_dim >> 2) * sizeof(int32_t);
+                idx_sc_layer_b = static_cast<size_t>(n_blks_used) * sizeof(float);
+                idx_i8_tot = qsa_idx_K_i8.size() * idx_i8_layer_b;
+                idx_sc_tot = qsa_idx_K_sc.size() * idx_sc_layer_b;
+            }
+            size_t q_off = 0;
+            qsa_off_a  = q_off; q_off = align64(q_off + qsa_a_tot);
+            qsa_off_b  = q_off; q_off = align64(q_off + qsa_b_tot);
+            qsa_off_i8 = q_off; q_off = align64(q_off + idx_i8_tot);
+            qsa_off_sc = q_off; q_off = align64(q_off + idx_sc_tot);
+            if (q_off > 0 && (qsa_snap_pinned_ == nullptr || qsa_snap_pinned_cap_ < q_off)) {
+                if (qsa_snap_pinned_ != nullptr) {
+                    OPTC_CK(cudaFreeHost(qsa_snap_pinned_));
+                    qsa_snap_pinned_ = nullptr;
+                    qsa_snap_pinned_cap_ = 0;
+                }
+                OPTC_CK(cudaMallocHost(reinterpret_cast<void**>(&qsa_snap_pinned_), q_off));
+                qsa_snap_pinned_cap_ = q_off;
+            }
+        }
+
+        // Fork `st_prefix_d2h` right after current `st_main` prefill work!
+        OPTC_CK(cudaEventRecord(ev_prefix_src_ready, st_main));
+        OPTC_CK(cudaStreamWaitEvent(st_prefix_d2h, ev_prefix_src_ready, 0));
+
+        if (gdn_s_bytes > 0) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_gdn_s, gdn_S_all, gdn_s_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (gdn_c_bytes > 0) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_gdn_conv, gdn_conv_all, gdn_c_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (want_fo) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_fo_k,    fo_gdn_K_all,    fo_k_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_fo_v,    fo_gdn_V_all,    fo_v_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_fo_dec,  fo_gdn_dec_all,  fo_d_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_fo_beta, fo_gdn_beta_all, fo_d_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (ple_bytes > 0) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_ple_conv, dPleConvState, ple_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (ema_bytes > 0) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_router_ema, d_router_ema_state, ema_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (want_logits) {
+            OPTC_CK(cudaMemcpyAsync(slab + ck.off_last_logits,
+                                    rt.scratch.logits + static_cast<size_t>(logits_row) * s.vocab_size,
+                                    log_bytes, cudaMemcpyDeviceToHost, st_prefix_d2h));
+        }
+        if (want_taps) {
+            const int max_cap = std::max(spec_T_cap, tap_buf_cap);
+            const int eff_tap_T = std::max(1, std::min(max_cap, (tap_T > 0) ? tap_T : last_tap_T));
+            const int H = s.hidden_size;
+            auto* dst_taps = reinterpret_cast<__nv_bfloat16*>(slab + ck.off_last_taps);
+            for (int tp = 0; tp < 5; ++tp) {
+                const __nv_bfloat16* src = dTapBuf + (static_cast<size_t>(tp) * eff_tap_T + (eff_tap_T - 1)) * H;
+                OPTC_CK(cudaMemcpyAsync(dst_taps + static_cast<size_t>(tp) * H,
+                                        src, static_cast<size_t>(H) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, st_prefix_d2h));
+            }
+        }
+        int b_blk = -1;
+        int b_r0  = 0;
+        if (want_idx) {
+            b_blk = (cur_pos - 1) >> 2;
+            const int p0 = b_blk * 4;
+            b_r0 = p0 & idx_raw_ring_mask;
+            for (size_t qi = 0; qi < n_qsa; ++qi) {
+                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_raw + qi * idx_raw_per,
+                                        qsa_idx_K_raw[qi] + static_cast<size_t>(b_r0) * s.idx_head_dim,
+                                        idx_raw_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_i8 + qi * idx_i8_per,
+                                        qsa_idx_K_i8[qi] + static_cast<size_t>(b_blk) * (s.idx_head_dim >> 2),
+                                        idx_i8_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                OPTC_CK(cudaMemcpyAsync(slab + ck.off_idx_sc + qi * idx_sc_per,
+                                        qsa_idx_K_sc[qi] + b_blk,
+                                        idx_sc_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+            }
+        }
+        if (do_l2 && qsa_snap_pinned_ != nullptr) {
+            if (qsa_kv_kind == 1) {
+                for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_K_pages[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_V_pages[i], qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            } else if (qsa_kv_kind == 2) {
+                for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k4v4[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            } else if (qsa_kv_kind == 3) {
+                for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k8v8[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],   qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            }
+            if (want_idx && idx_i8_tot > 0) {
+                for (size_t i = 0; i < qsa_idx_K_i8.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_i8 + i * idx_i8_layer_b, qsa_idx_K_i8[i], idx_i8_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_sc + i * idx_sc_layer_b, qsa_idx_K_sc[i], idx_sc_layer_b, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            }
+        }
+
+        OPTC_CK(cudaEventRecord(ev_prefix_d2h_done, st_prefix_d2h));
+        prefix_d2h_gpu_pending_.store(true, std::memory_order_release);
+        prefix_d2h_host_pending_.store(true, std::memory_order_release);
+
+        scalars[1] = (cur_pos > 0) ? (cur_pos - 1) : 0;
+        scalars[2] = lsa_clustered_blks;
+        scalars[3] = lsa_n_clusters;
+
+        const uint64_t pkey = hash_prefix(ids);
+        ck.kv_len               = cur_pos;
+        ck.token_ids            = ids;
+        ck.prefix_hash          = pkey;
+        ck.has_last_logits      = want_logits;
+        ck.has_last_taps        = want_taps;
+        ck.has_fo_gdn           = want_fo;
+        ck.has_ple_conv         = (ple_bytes > 0);
+        ck.has_router_ema       = (ema_bytes > 0);
+        ck.has_idx_boundary     = want_idx;
+        ck.lsa_clustered_blks   = lsa_clustered_blks;
+        ck.lsa_n_clusters       = lsa_n_clusters;
+        ck.idx_boundary_blk     = b_blk;
+        ck.idx_boundary_raw_off = b_r0;
+        ck.idx_boundary_raw_rows = idx_rows;
+        ck.n_gdn_saved          = static_cast<int>(n_gdn);
+        ck.n_qsa_saved          = static_cast<int>(n_qsa);
+        ck.ple_history          = ple_history;
+        ++inplace_prefix_gen_;
+        ck.kv_generation        = inplace_prefix_gen_;
+
+        if (do_l2) {
+            PrefixArchiveJob j;
+            j.key                 = pkey;
+            j.kv_len              = cur_pos;
+            j.token_ids           = ids;
+            j.has_last_logits     = want_logits;
+            j.has_last_taps       = want_taps;
+            j.has_fo_gdn          = want_fo;
+            j.has_ple_conv        = (ple_bytes > 0);
+            j.has_router_ema      = (ema_bytes > 0);
+            j.has_idx_boundary    = want_idx;
+            j.idx_raw_row0        = b_r0;
+            j.idx_raw_rows        = idx_rows;
+            j.ple_history         = ple_history;
+            j.slab                = slab;
+            j.off_gdn_s           = ck.off_gdn_s;       j.bytes_gdn_s       = ck.bytes_gdn_s;
+            j.off_gdn_conv        = ck.off_gdn_conv;    j.bytes_gdn_conv    = ck.bytes_gdn_conv;
+            j.off_fo_k            = ck.off_fo_k;        j.bytes_fo_k        = ck.bytes_fo_k;
+            j.off_fo_v            = ck.off_fo_v;        j.bytes_fo_v        = ck.bytes_fo_v;
+            j.off_fo_dec          = ck.off_fo_dec;      j.bytes_fo_dec      = ck.bytes_fo_dec;
+            j.off_fo_beta         = ck.off_fo_beta;     j.bytes_fo_beta     = ck.bytes_fo_beta;
+            j.off_ple_conv        = ck.off_ple_conv;    j.bytes_ple_conv    = ck.bytes_ple_conv;
+            j.off_router_ema      = ck.off_router_ema;  j.bytes_router_ema  = ck.bytes_router_ema;
+            j.off_last_logits     = ck.off_last_logits; j.bytes_last_logits = ck.bytes_last_logits;
+            j.off_last_taps       = ck.off_last_taps;   j.bytes_last_taps   = ck.bytes_last_taps;
+            j.off_idx_raw         = ck.off_idx_raw;     j.bytes_idx_raw_total = n_qsa * idx_raw_per;
+            j.qsa_slab            = qsa_snap_pinned_;
+            j.qsa_kv_kind         = qsa_kv_kind;
+            j.off_qsa_a           = qsa_off_a;          j.bytes_qsa_a       = qsa_a_tot;
+            j.off_qsa_b           = qsa_off_b;          j.bytes_qsa_b       = qsa_b_tot;
+            j.off_idx_i8          = qsa_off_i8;         j.bytes_idx_i8      = idx_i8_tot;
+            j.off_idx_sc          = qsa_off_sc;         j.bytes_idx_sc      = idx_sc_tot;
+            pending_z1_job_       = std::move(j);
+            pending_z1_want_l2_   = true;
+        }
+        pending_z1_active_ = true;
+
+        if (!defer_argmax_and_archive) {
+            finalize_prefix_checkpoint_z1(logits_row);
+        }
+        return true;
+    }
+
+    // Must be called AFTER `st_main` has finished the prefill LMHead (so `h_out_mapped` / `out_tokens` holds
+    // exact greedy argmax) and BEFORE `sample_from_current_logits()` writes `out_tokens`!
+    void finalize_prefix_checkpoint_z1(int logits_row = 0) {
+        if (!pending_z1_active_) return;
+        auto& ck = inplace_prefix_;
+        auto* scalars = reinterpret_cast<int32_t*>(ck.pinned_slab + ck.off_scalars);
+        if (ck.has_last_logits && rt.scratch.out_tokens != nullptr) {
+            if (last_out_was_mapped && h_out_mapped != nullptr && logits_row >= 0 && logits_row < 64) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                ck.last_argmax = h_out_mapped[logits_row];
+            } else {
+                OPTC_CK(cudaMemcpy(&ck.last_argmax, rt.scratch.out_tokens + logits_row, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+            scalars[0] = ck.last_argmax;
+        }
+        ck.valid = true;
+        pending_z1_active_ = false;
+        if (pending_z1_want_l2_) {
+            pending_z1_want_l2_ = false;
+            pending_z1_job_.last_argmax = ck.last_argmax;
+            ensure_prefix_archive_worker();
+            {
+                std::lock_guard<std::mutex> lk(prefix_archive_.mu);
+                prefix_archive_.active_key = pending_z1_job_.key;
+                prefix_archive_.job        = std::move(pending_z1_job_);
+                prefix_archive_.active     = true;
+            }
+            prefix_archive_.cv_work.notify_one();
+        }
+    }
+
+    bool save_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1, bool save_l2 = false) {
+        return begin_prefix_checkpoint_z1(ids, logits_row, tap_T, save_l2, /*defer_argmax_and_archive=*/false);
+    }
+
     void save_prefix_snapshot(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1) {
         wait_pending_commit_on(st_main);
+        wait_prefix_archive_done();
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         const auto& s = rt.shape;
         size_t s_cnt = static_cast<size_t>(s.gdn_v_heads) * s.gdn_head_dim * s.gdn_head_dim;
@@ -4028,6 +4659,25 @@ public:
     bool try_restore_prefix(const std::vector<int32_t>& ids) {
         wait_pending_commit_on(st_main);
         const uint64_t key = hash_prefix(ids);
+        // Wave Z1c: Fast non-blocking miss check when an unrelated background archive is in flight;
+        // if the in-flight archive IS for `key` (rapid A->B->A), wait for it so the hit is deterministic!
+        {
+            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
+            if (prefix_archive_.active && prefix_archive_.active_key == key) {
+                prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
+            }
+            if (prefix_archive_.ex) {
+                auto ep = prefix_archive_.ex;
+                prefix_archive_.ex = nullptr;
+                lk.unlock();
+                std::rethrow_exception(ep);
+            }
+            auto it = prefix_cache.find(key);
+            if (it == prefix_cache.end() || it->second.token_ids != ids) return false;
+        }
+        // Hit! Drain any unrelated background archive + host D2H so `prefix_cache` & pinned staging slabs are quiescent.
+        wait_prefix_archive_done();
+        wait_prefix_d2h_host();
         auto it = prefix_cache.find(key);
         if (it == prefix_cache.end()) return false;
         const auto& snap = it->second;
@@ -4045,21 +4695,51 @@ public:
         size_t c_cnt = static_cast<size_t>(2 * s.gdn_k_heads * s.gdn_head_dim + s.gdn_v_heads * s.gdn_head_dim) * 3;
         int n_pages_used = (snap.kv_len + 511) / 512;
         size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
-        for (size_t i = 0; i < gdn_S.size(); ++i)
-            OPTC_CK(cudaMemcpyAsync(gdn_S[i], snap.gdn_states_host.data() + i * s_cnt, s_cnt * 4, cudaMemcpyHostToDevice, st_main));
-        for (size_t i = 0; i < gdn_conv.size(); ++i)
-            OPTC_CK(cudaMemcpyAsync(gdn_conv[i], snap.conv_states_host.data() + i * c_cnt, c_cnt * 2, cudaMemcpyHostToDevice, st_main));
-        if (fo_gdn_K_all && !snap.fo_gdn_k_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(fo_gdn_K_all,    snap.fo_gdn_k_host.data(),    snap.fo_gdn_k_host.size() * 2,    cudaMemcpyHostToDevice, st_main));
-            OPTC_CK(cudaMemcpyAsync(fo_gdn_V_all,    snap.fo_gdn_v_host.data(),    snap.fo_gdn_v_host.size() * 2,    cudaMemcpyHostToDevice, st_main));
-            OPTC_CK(cudaMemcpyAsync(fo_gdn_dec_all,  snap.fo_gdn_dec_host.data(),  snap.fo_gdn_dec_host.size() * 4,  cudaMemcpyHostToDevice, st_main));
-            OPTC_CK(cudaMemcpyAsync(fo_gdn_beta_all, snap.fo_gdn_beta_host.data(), snap.fo_gdn_beta_host.size() * 4, cudaMemcpyHostToDevice, st_main));
+
+        // Wave Z1c: Stage L2 restore through already-allocated pinned slabs (`inplace_prefix_.pinned_slab` &
+        // `qsa_snap_pinned_`, now free after `invalidate_inplace_prefix()`) to avoid 60+ pageable WDDM H2D stalls!
+        uint8_t* p_slab = use_short_ttft_z1 ? inplace_prefix_.pinned_slab : nullptr;
+        const size_t p_cap = p_slab ? inplace_prefix_.pinned_slab_cap : 0ULL;
+        size_t p_off = 0;
+        auto align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };
+        auto h2d_staged = [&](void* dst_dev, const void* src_host, size_t nbytes, uint8_t* stage_buf, size_t stage_cap, size_t& stage_off) {
+            if (nbytes == 0) return;
+            if (stage_buf != nullptr && stage_off + nbytes <= stage_cap) {
+                uint8_t* ptr = stage_buf + stage_off;
+                stage_off = align64(stage_off + nbytes);
+                std::memcpy(ptr, src_host, nbytes);
+                OPTC_CK(cudaMemcpyAsync(dst_dev, ptr, nbytes, cudaMemcpyHostToDevice, st_main));
+            } else {
+                OPTC_CK(cudaMemcpyAsync(dst_dev, src_host, nbytes, cudaMemcpyHostToDevice, st_main));
+            }
+        };
+
+        if (use_short_ttft_z1 && gdn_S_all && !gdn_S.empty()) {
+            h2d_staged(gdn_S_all, snap.gdn_states_host.data(), gdn_S.size() * s_cnt * 4, p_slab, p_cap, p_off);
+        } else {
+            for (size_t i = 0; i < gdn_S.size(); ++i)
+                OPTC_CK(cudaMemcpyAsync(gdn_S[i], snap.gdn_states_host.data() + i * s_cnt, s_cnt * 4, cudaMemcpyHostToDevice, st_main));
         }
+        if (use_short_ttft_z1 && gdn_conv_all && !gdn_conv.empty()) {
+            h2d_staged(gdn_conv_all, snap.conv_states_host.data(), gdn_conv.size() * c_cnt * 2, p_slab, p_cap, p_off);
+        } else {
+            for (size_t i = 0; i < gdn_conv.size(); ++i)
+                OPTC_CK(cudaMemcpyAsync(gdn_conv[i], snap.conv_states_host.data() + i * c_cnt, c_cnt * 2, cudaMemcpyHostToDevice, st_main));
+        }
+        if (fo_gdn_K_all && !snap.fo_gdn_k_host.empty()) {
+            h2d_staged(fo_gdn_K_all,    snap.fo_gdn_k_host.data(),    snap.fo_gdn_k_host.size() * 2,    p_slab, p_cap, p_off);
+            h2d_staged(fo_gdn_V_all,    snap.fo_gdn_v_host.data(),    snap.fo_gdn_v_host.size() * 2,    p_slab, p_cap, p_off);
+            h2d_staged(fo_gdn_dec_all,  snap.fo_gdn_dec_host.data(),  snap.fo_gdn_dec_host.size() * 4,  p_slab, p_cap, p_off);
+            h2d_staged(fo_gdn_beta_all, snap.fo_gdn_beta_host.data(), snap.fo_gdn_beta_host.size() * 4, p_slab, p_cap, p_off);
+        }
+        uint8_t* q_slab = use_short_ttft_z1 ? qsa_snap_pinned_ : nullptr;
+        const size_t q_cap = q_slab ? qsa_snap_pinned_cap_ : 0ULL;
+        size_t q_off = 0;
         if (kv_cnt > 0 && !qsa_K_pages.empty()) {
             if (qsa_K_pages[0] != nullptr && !snap.qsa_k_host.empty()) {
                 for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_K_pages[i], snap.qsa_k_host.data() + i * kv_cnt, kv_cnt * 2, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_V_pages[i], snap.qsa_v_host.data() + i * kv_cnt, kv_cnt * 2, cudaMemcpyHostToDevice, st_main));
+                    h2d_staged(qsa_K_pages[i], snap.qsa_k_host.data() + i * kv_cnt, kv_cnt * 2, q_slab, q_cap, q_off);
+                    h2d_staged(qsa_V_pages[i], snap.qsa_v_host.data() + i * kv_cnt, kv_cnt * 2, q_slab, q_cap, q_off);
                     if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) {
                         kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(n_pages_used, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
                             qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], n_pages_used, s.qsa_kv_heads);
@@ -4069,23 +4749,23 @@ public:
                 const size_t k4_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 1024;
                 const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
                 for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_k4v4[i], snap.qsa_k4v4_host.data() + i * k4_cnt, k4_cnt, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    h2d_staged(qsa_KV_k4v4[i], snap.qsa_k4v4_host.data() + i * k4_cnt, k4_cnt, q_slab, q_cap, q_off);
+                    h2d_staged(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), q_slab, q_cap, q_off);
                 }
             } else if (!qsa_KV_k8v8.empty() && !snap.qsa_k8v8_host.empty()) {
                 const size_t k8_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 2048;
                 const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128 * 8;
                 for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_k8v8[i], snap.qsa_k8v8_host.data() + i * k8_cnt, k8_cnt, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
+                    h2d_staged(qsa_KV_k8v8[i], snap.qsa_k8v8_host.data() + i * k8_cnt, k8_cnt, q_slab, q_cap, q_off);
+                    h2d_staged(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), q_slab, q_cap, q_off);
                 }
             }
         }
         if (dPleConvState && !snap.ple_conv_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(dPleConvState, snap.ple_conv_host.data(), snap.ple_conv_host.size() * 2, cudaMemcpyHostToDevice, st_main));
+            h2d_staged(dPleConvState, snap.ple_conv_host.data(), snap.ple_conv_host.size() * 2, p_slab, p_cap, p_off);
         }
         if (d_router_ema_state != nullptr && !snap.router_ema_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(d_router_ema_state, snap.router_ema_host.data(), snap.router_ema_host.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
+            h2d_staged(d_router_ema_state, snap.router_ema_host.data(), snap.router_ema_host.size() * sizeof(float), p_slab, p_cap, p_off);
         }
         if (!qsa_idx_K_raw.empty() && snap.kv_len > 0 && !snap.idx_k_raw_host.empty()) {
             const int n_blks_used = (snap.kv_len + 3) / 4;
@@ -4093,32 +4773,31 @@ public:
             if (snap.idx_raw_rows > 0) {
                 const size_t r_cnt = static_cast<size_t>(snap.idx_raw_rows) * s.idx_head_dim;
                 for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_raw[i] + static_cast<size_t>(snap.idx_raw_row0) * s.idx_head_dim,
-                                            snap.idx_k_raw_host.data() + i * r_cnt, r_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    h2d_staged(qsa_idx_K_raw[i] + static_cast<size_t>(snap.idx_raw_row0) * s.idx_head_dim,
+                               snap.idx_k_raw_host.data() + i * r_cnt, r_cnt * 4, p_slab, p_cap, p_off);
+                    h2d_staged(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, q_slab, q_cap, q_off);
+                    h2d_staged(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, q_slab, q_cap, q_off);
                 }
             } else {
                 const size_t r_cnt = static_cast<size_t>(idx_raw_ring_cap) * s.idx_head_dim;
                 for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(qsa_idx_K_raw[i], snap.idx_k_raw_host.data() + i * r_cnt, r_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, cudaMemcpyHostToDevice, st_main));
-                    OPTC_CK(cudaMemcpyAsync(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, cudaMemcpyHostToDevice, st_main));
+                    h2d_staged(qsa_idx_K_i8[i], snap.idx_k_i8_host.data() + i * i8_cnt, i8_cnt * 4, q_slab, q_cap, q_off);
+                    h2d_staged(qsa_idx_K_sc[i], snap.idx_k_sc_host.data() + i * n_blks_used, n_blks_used * 4, q_slab, q_cap, q_off);
                 }
             }
         }
+        int32_t p_last = (snap.kv_len > 0) ? (snap.kv_len - 1) : 0;
         if (snap.has_last_logits && !snap.last_logits_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(rt.scratch.logits, snap.last_logits_host.data(),
-                                    snap.last_logits_host.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
-            OPTC_CK(cudaMemcpyAsync(rt.scratch.out_tokens, &snap.last_argmax,
-                                    sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+            h2d_staged(rt.scratch.logits, snap.last_logits_host.data(),
+                       snap.last_logits_host.size() * sizeof(float), p_slab, p_cap, p_off);
+            h2d_staged(rt.scratch.out_tokens, &snap.last_argmax, sizeof(int32_t), p_slab, p_cap, p_off);
             if (h_out_mapped != nullptr) h_out_mapped[0] = snap.last_argmax;
-            int32_t p_last = (snap.kv_len > 0) ? (snap.kv_len - 1) : 0;
-            OPTC_CK(cudaMemcpyAsync(dPosIds, &p_last, sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+            h2d_staged(dPosIds, &p_last, sizeof(int32_t), p_slab, p_cap, p_off);
         }
         if (dTapBuf != nullptr && !snap.last_taps_host.empty()) {
-            OPTC_CK(cudaMemcpyAsync(dTapBuf, snap.last_taps_host.data(),
-                                    snap.last_taps_host.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, st_main));
+            h2d_staged(dTapBuf, snap.last_taps_host.data(),
+                       snap.last_taps_host.size() * sizeof(__nv_bfloat16), p_slab, p_cap, p_off);
             last_tap_T = 1;
         }
         cur_pos = snap.kv_len;
@@ -4161,6 +4840,8 @@ public:
             return false;
         }
         wait_pending_commit_on(st_main);
+        wait_prefix_archive_done();
+        wait_prefix_d2h_host();
         const auto& s = rt.shape;
         auto align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };
 
@@ -4330,6 +5011,7 @@ public:
             if (out_is_exact) *out_is_exact = false;
             return 0;
         }
+        wait_prefix_d2h_host();
         ensure_fixed_origin_gdn();
         const auto& ck = inplace_prefix_;
         const auto& s  = rt.shape;
@@ -7196,6 +7878,7 @@ public:
             cudaGraphExecDestroy(branch_verify_argmax_graphs[gkey]);
             branch_verify_argmax_graphs.erase(gkey);
         }
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         cudaGraph_t graph = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
@@ -7237,6 +7920,7 @@ public:
             cudaGraphExecDestroy(spec_verify_sampled_graphs[T_g]);
             spec_verify_sampled_graphs.erase(T_g);
         }
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         cudaGraph_t graph = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
@@ -7280,6 +7964,7 @@ public:
             decode_graphs.erase(T_g);
         }
         // Save/restore state around capture warmup so capture never pollutes live state!
+        wait_prefix_d2h_host();
         int saved_pos = save_spec_state_gpu();
         OPTC_CK(cudaStreamSynchronize(st_main));
 
@@ -8711,6 +9396,7 @@ public:
             cudaGraphExecDestroy(tree_verify_sparse_sampled_graphs[T_g]);
             tree_verify_sparse_sampled_graphs.erase(T_g);
         }
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         const bool split_dense_sparse = !canonical_prefix_invariant && kernels::optc_use_w8a1_t32();
         auto capture_one = [&](bool use_dev_sampler, bool argmax_only, bool sparse_mode, bool extract_dist = false) -> cudaGraphExec_t {
@@ -9060,6 +9746,7 @@ public:
             OPTC_CK(cudaEventSynchronize(ev_commit_done));
             commit_pending = false;
         }
+        wait_pending_prefix_d2h_on(st_main);
         const int n_commit = static_cast<int>(win_nodes.size());
         if (n_commit <= 0) return;
         if (n_commit > kTreeVerifyMaxNodes || n_commit > plan.size) {
@@ -9949,6 +10636,7 @@ public:
                 ++it;
             }
         }
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         cudaGraph_t graph = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
@@ -11167,6 +11855,7 @@ public:
         }
         if (duallane_argmax_graphs.count(key))     { cudaGraphExecDestroy(duallane_argmax_graphs[key]);     duallane_argmax_graphs.erase(key); }
 
+        wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         {
             cudaGraph_t g = nullptr;
@@ -11664,7 +12353,8 @@ public:
         const std::vector<int32_t>& tokens,
         bool skip_head = false,
         const int32_t* next_tokens = nullptr,
-        int next_T = 0
+        int next_T = 0,
+        bool defer_sync = false
     ) {
         wait_pending_commit_on(st_main);
         const int T = static_cast<int>(tokens.size());
@@ -11803,18 +12493,10 @@ public:
         sample_top_k = 1; sample_temperature = 0.0f; sample_top_p = 1.0f; sample_seed = 0;
         enqueue_forward_body(T, use_tc, false, /*logits_last_only=*/true, false, false, eff_skip_head);
         sample_top_k = saved_k; sample_temperature = saved_t; sample_top_p = saved_p; sample_seed = saved_s;
-        if (!eff_skip_head || cold_kv_enabled || prefill_sync_each_chunk) {
+        const bool eff_defer_sync = defer_sync && use_short_ttft_z1 && !eff_skip_head && !cold_kv_enabled && !prefill_sync_each_chunk && !use_lsa_indexer;
+        if (!eff_defer_sync && (!eff_skip_head || cold_kv_enabled || prefill_sync_each_chunk)) {
             OPTC_CK(cudaStreamSynchronize(st_main));
-            prefill_io_pending[0] = prefill_io_pending[1] = false;
-            prefill_ple_h2d_pending[0] = prefill_ple_h2d_pending[1] = false;
-            prefill_ple_consumed_pending = false;
-            // Preserve any lookahead prefetch already running/ready for the next chunk!
-            bool keep_dirty = false;
-            if (ple_prefetch_.worker.joinable()) {
-                std::lock_guard<std::mutex> lk(ple_prefetch_.mu);
-                keep_dirty = (ple_prefetch_.active || ple_prefetch_.ready);
-            }
-            prefill_ple_io_dirty_ = keep_dirty;
+            note_prefill_stream_synced();
         }
         cur_pos += T;
         maybe_update_lsa_clusters();
@@ -11823,7 +12505,7 @@ public:
         } else {
             last_tap_T = (tap_capture_all_prefill && T <= tap_buf_cap) ? T : 1;
         }
-        if (eff_skip_head) {
+        if (eff_skip_head || eff_defer_sync) {
             return -1;
         }
         int32_t last_tok = -1;
