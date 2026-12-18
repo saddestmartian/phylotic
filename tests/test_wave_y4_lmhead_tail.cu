@@ -342,7 +342,7 @@ static bool test_parity_and_graph10(cudaStream_t st) {
             CK(cudaMemcpy(h_ref.data(), d_log_ref, n_log * sizeof(float), cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(t_ref.data(), d_tok_ref, T * sizeof(int32_t), cudaMemcpyDeviceToHost));
 
-            for (int mode : {2, 3}) {
+            for (int mode : {1, 2, 3}) {
                 if (mode == 3 && sh.H != 2048) continue;
                 optc_set_lmhead_tail_y4_mode(mode);
 
@@ -545,7 +545,7 @@ static void run_roofline_and_cold_l2_bench(cudaStream_t st, const L2Flusher& flu
             }
         }
 
-        // 5B) arg_only (live greedy verify path!) on Qwen4_pad
+        // 5B) Default mode=1 A/B (logits_only, log+arg, arg_only) + V4_pref_g162 vs V4_wbal_g170 on arg_only
         if (sh.V == 248320) {
             for (int T : {8, 16}) {
                 std::vector<BenchArm> arms;
@@ -553,12 +553,12 @@ static void run_roofline_and_cold_l2_bench(cudaStream_t st, const L2Flusher& flu
                     optc_set_lmhead_tail_y4_mode(0);
                     launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, nullptr, T, sh.V, sh.H, s, d_bval, d_bidx, d_tok);
                 }});
-                arms.push_back({"V4_pref_g340", [&, T](cudaStream_t s) {
+                arms.push_back({"V4_pref_g162", [&, T](cudaStream_t s) {
                     optc_set_lmhead_tail_y4_mode(2);
                     launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, nullptr, T, sh.V, sh.H, s, d_bval, d_bidx, d_tok);
                 }});
-                arms.push_back({"V4_wbal_g170", [&, T](cudaStream_t s) {
-                    optc_set_lmhead_tail_y4_mode(3);
+                arms.push_back({"V4_auto_m1", [&, T](cudaStream_t s) {
+                    optc_set_lmhead_tail_y4_mode(1);
                     launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, nullptr, T, sh.V, sh.H, s, d_bval, d_bidx, d_tok);
                 }});
                 auto stats = bench_interleaved_cold_graphs(st, flusher, arms, 6, 25);
@@ -573,7 +573,39 @@ static void run_roofline_and_cold_l2_bench(cudaStream_t st, const L2Flusher& flu
                                 stats[i].p50 - base_p50, gbs, pct_roof);
                 }
             }
-            optc_set_lmhead_tail_y4_mode(0);
+            for (int T : {8, 16}) {
+                const double tot_bytes = w_bytes + static_cast<double>(T) * sh.V * 4.0;
+                const double floor_us  = tot_bytes / (roof_gbs * 1e3);
+                std::vector<BenchArm> arms;
+                arms.push_back({"V3_log_def", [&, T](cudaStream_t s) {
+                    optc_set_lmhead_tail_y4_mode(0);
+                    launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, d_logits, T, sh.V, sh.H, s);
+                }});
+                arms.push_back({"V4_auto_m1", [&, T](cudaStream_t s) {
+                    optc_set_lmhead_tail_y4_mode(1);
+                    launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, d_logits, T, sh.V, sh.H, s);
+                }});
+                arms.push_back({"V3_logarg_def", [&, T](cudaStream_t s) {
+                    optc_set_lmhead_tail_y4_mode(0);
+                    launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, d_logits, T, sh.V, sh.H, s, d_bval, d_bidx, d_tok);
+                }});
+                arms.push_back({"V4_logarg_m1", [&, T](cudaStream_t s) {
+                    optc_set_lmhead_tail_y4_mode(1);
+                    launch_lm_head_int6_g32_tc_batch(d_h, d_qlo, d_qhi, d_sc, d_logits, T, sh.V, sh.H, s, d_bval, d_bidx, d_tok);
+                }});
+                auto stats = bench_interleaved_cold_graphs(st, flusher, arms, 6, 25);
+                std::printf("  --- %s default mode=1 A/B T=%2d (bytes=%.2f MB | floor@roof=%.2f us) ---\n",
+                            sh.name, T, tot_bytes / 1e6, floor_us);
+                for (size_t i = 0; i < arms.size(); ++i) {
+                    const double ref = stats[(i < 2) ? 0 : 2].p50;
+                    const double gbs = (tot_bytes / (stats[i].p50 * 1e-6)) / 1e9;
+                    const double pct_roof = 100.0 * (floor_us / stats[i].p50);
+                    std::printf("    %-14s | p50=%6.2f us  min=%6.2f us | d=%+6.2f us | %7.1f GB/s (%5.1f%% roof)\n",
+                                arms[i].name.c_str(), stats[i].p50, stats[i].min_v,
+                                stats[i].p50 - ref, gbs, pct_roof);
+                }
+            }
+            optc_set_lmhead_tail_y4_mode(1);
         }
 
         CK(cudaFree(d_qlo)); CK(cudaFree(d_qhi)); CK(cudaFree(d_sc));

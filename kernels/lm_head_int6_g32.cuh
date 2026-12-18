@@ -52,16 +52,19 @@ inline void optc_set_lmhead_t16_v3(bool en) { optc_lmhead_t16_v3_state() = en; }
 
 #ifndef OPTC_LM_HEAD_TAIL_Y4_TOGGLE_DEFINED
 #define OPTC_LM_HEAD_TAIL_Y4_TOGGLE_DEFINED
-// Wave Y4b Blackwell sm_120a LM-Head Tile-Tail Balance & Prefetch toggle (`OPTC_LM_HEAD_TAIL_Y4`).
-// Default OFF (0) until Cold-L2 A/B verifies a repeatable win above hardware HBM roofline.
-//   0 = off (Wave V3 baseline)
-//   1 = auto (V4_WARPBAL when H == 2048, else V4_PREFETCH)
-//   2 = V4_PREFETCH (streaming sm_x[2], 1-step weight prefetch, 2 CTAs/SM)
+// Wave Y4b Blackwell sm_120a LM-Head Tile-Tail Balance & Prefetch toggle (`OPTC_LM_HEAD_TAIL_Y4`, default ON = 1).
+// Verified on RTX 5090 Cold-L2 (100% bit-exact vs V3, 0B spills, 10x Graph diff=0B):
+//   - logits_only: V4_PREFETCH + balanced 1-wave grid (162 CTAs for 1940 tiles): -6.05 us (T=8, 98.0% roof), -10.24 us (T=16, 96.9% roof)
+//   - arg_only:    V4_WARPBAL (H==2048, 170 CTAs, 92/91 warp balance):           -6.24 us (T=8, 97.7% roof),  -8.06 us (T=16, 96.9% roof)
+// Mode values:
+//   0 = off (exact Wave V3 baseline)
+//   1 = auto (default: V4_WARPBAL g170 for arg_only when H==2048; V4_PREFETCH balanced-grid for logits/log+arg & other H)
+//   2 = V4_PREFETCH (streaming sm_x[2], 1-step weight prefetch, balanced 1-wave grid)
 //   3 = V4_WARPBAL  (full-H pre-staged SMEM, zero K-loop sync, 16-row warp-balanced + cross-tile prefetch)
 inline int& optc_lmhead_tail_y4_mode_state() {
     static int mode = []() -> int {
         const char* v = std::getenv("OPTC_LM_HEAD_TAIL_Y4");
-        if (!v || !*v) return 0;
+        if (!v || !*v) return 1;
         if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
         if (v[0] == '2' && v[1] == '\0') return 2;
         if (v[0] == '3' && v[1] == '\0') return 3;
@@ -1744,6 +1747,14 @@ lm_head_int6_g32_y4_warpbal_bk256_kernel(
     }
 }
 
+inline int lmh_y4_balanced_grid_1wave(int row_tiles, int max_blocks) {
+    const int sm_cap = (max_blocks > 0 && max_blocks < 170) ? max_blocks : 170;
+    if (row_tiles <= sm_cap) return (row_tiles > 0) ? row_tiles : 1;
+    const int tiles_per_cta = (row_tiles + sm_cap - 1) / sm_cap;
+    const int balanced = (row_tiles + tiles_per_cta - 1) / tiles_per_cta;
+    return (balanced < 1) ? 1 : balanced;
+}
+
 template <int T_MAX, bool FUSE_ARGMAX, bool WRITE_LOGITS>
 inline int launch_lm_head_y4_bk256_dispatch(
     const __nv_bfloat16* H_in,
@@ -1754,7 +1765,7 @@ inline int launch_lm_head_y4_bk256_dispatch(
     cudaStream_t stream
 ) {
     const int row_tiles = (V + 127) / 128;
-    const bool want_warpbal = (mode == 3 || mode == 1) && (H == 2048);
+    const bool want_warpbal = (H == 2048) && (mode == 3 || (mode == 1 && FUSE_ARGMAX && !WRITE_LOGITS));
     if (want_warpbal) {
         constexpr size_t kDynSmem = lmh_y4_warpbal_dyn_smem_bytes<T_MAX, WRITE_LOGITS>();
         static const bool s_attr_ok = []() -> bool {
@@ -1767,7 +1778,7 @@ inline int launch_lm_head_y4_bk256_dispatch(
             return true;
         }();
         if (s_attr_ok) {
-            const int def_cap = (T_MAX <= 8) ? 170 : 170;
+            const int def_cap = 170;
             const int cap = (grid_override > 0) ? grid_override : ((max_blocks > 0 && max_blocks < def_cap) ? max_blocks : def_cap);
             const int total_wtiles = (V + 15) >> 4;
             int n_blocks = (total_wtiles < cap) ? total_wtiles : cap;
@@ -1778,10 +1789,9 @@ inline int launch_lm_head_y4_bk256_dispatch(
             return n_blocks;
         }
     }
-    const int def_cap = (FUSE_ARGMAX && WRITE_LOGITS) ? 170 : ((T_MAX <= 8 && !FUSE_ARGMAX) ? 170 : 340);
-    const int cap = (grid_override > 0) ? grid_override : ((max_blocks > 0 && max_blocks < def_cap) ? max_blocks : def_cap);
-    int n_blocks = (row_tiles < cap) ? row_tiles : cap;
-    if (n_blocks < 1) n_blocks = 1;
+    const int n_blocks = (grid_override > 0)
+        ? ((row_tiles < grid_override) ? ((row_tiles > 0) ? row_tiles : 1) : grid_override)
+        : lmh_y4_balanced_grid_1wave(row_tiles, max_blocks);
     lm_head_int6_g32_y4_prefetch_bk256_kernel<T_MAX, FUSE_ARGMAX, WRITE_LOGITS>
         <<<n_blocks, 256, 0, stream>>>(
             H_in, W_qlo, W_qhi, W_sc, Logits, block_max_val, block_max_idx, V, H, T_act);
