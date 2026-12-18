@@ -514,6 +514,16 @@ static inline bool dmtp_mapped_io_enabled() noexcept {
     return enabled;
 }
 
+// Wave Z1c (`SG-Y4-3`) env switch: async pinned prefix checkpoint + background L2 LRU archive + zero-copy DMTP snapshot share (default ON = 1; 0 restores Wave Y4 baseline)
+static inline bool short_ttft_z1_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_SHORT_TTFT_Z1");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 // Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
 // which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
 static inline int choose_dmtp_spec_width(
@@ -543,7 +553,7 @@ struct DmtpPrefixEntry {
 struct InplaceDmtpPrefixEntry {
     bool valid = false;
     uint64_t kv_generation = 0;
-    DmtpPrefixEntry entry;
+    std::shared_ptr<DmtpPrefixEntry> entry;
 };
 
 struct DmtpStepInPacked {
@@ -1625,8 +1635,9 @@ int main(int argc, char** argv) {
     std::unique_ptr<OptcDmtpDrafter> drafter_dmtp;
     std::unique_ptr<SoloSpecM3Adapter> solospec;
     DmtpStepIo dmtp_io;
-    std::unordered_map<uint64_t, DmtpPrefixEntry> dmtp_prefix_cache;
+    std::unordered_map<uint64_t, std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_cache;
     std::vector<uint64_t> dmtp_prefix_lru;
+    std::vector<std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_recycle;
     static constexpr size_t kMaxDmtpPrefixCache = 4;
     InplaceDmtpPrefixEntry inplace_dmtp_prefix;
     MappedTopKDistBuf sampled_topk_buf;
@@ -2615,53 +2626,124 @@ int main(int argc, char** argv) {
                 });
             };
 
+            const bool short_ttft_z1 = short_ttft_z1_enabled() && engine->use_short_ttft_z1;
+            bool z1_eng_ckpt_started = false;
+            struct Z1CkptGuard {
+                OptcEngine* eng;
+                bool* started;
+                ~Z1CkptGuard() {
+                    if (eng && started && *started) {
+                        eng->abort_pending_prefix_checkpoint_z1();
+                        *started = false;
+                    }
+                }
+            } z1_ckpt_guard{engine.get(), &z1_eng_ckpt_started};
+
+            auto acquire_dmtp_prefix_entry = [&]() -> std::shared_ptr<DmtpPrefixEntry> {
+                if (short_ttft_z1) {
+                    if (inplace_dmtp_prefix.entry && inplace_dmtp_prefix.entry.use_count() == 1) {
+                        auto p = std::move(inplace_dmtp_prefix.entry);
+                        inplace_dmtp_prefix.valid = false;
+                        return p;
+                    }
+                    if (!dmtp_prefix_recycle.empty()) {
+                        auto p = std::move(dmtp_prefix_recycle.back());
+                        dmtp_prefix_recycle.pop_back();
+                        return p;
+                    }
+                }
+                return std::make_shared<DmtpPrefixEntry>();
+            };
+
+            auto recycle_dmtp_prefix_entry = [&](std::shared_ptr<DmtpPrefixEntry>&& p) {
+                if (short_ttft_z1 && p && p.use_count() == 1 && dmtp_prefix_recycle.size() < 2) {
+                    dmtp_prefix_recycle.push_back(std::move(p));
+                }
+            };
+
             auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg) {
                 const size_t L_cur = safe_ids.size();
                 const int H_eng = engine->rt.shape.hidden_size;
-                const bool saved_inplace_eng = engine->save_inplace_prefix_checkpoint(safe_ids, logits_row_arg, tap_T_arg);
+                bool saved_inplace_eng = false;
+                bool engine_l2_handled = false;
+                if (short_ttft_z1) {
+                    if (z1_eng_ckpt_started) {
+                        engine->finalize_prefix_checkpoint_z1(logits_row_arg);
+                        z1_eng_ckpt_started = false;
+                        saved_inplace_eng = true;
+                        engine_l2_handled = (L_cur <= 4096);
+                    } else {
+                        saved_inplace_eng = engine->save_prefix_checkpoint_z1(
+                            safe_ids, logits_row_arg, tap_T_arg, /*save_l2=*/(L_cur <= 4096));
+                        engine_l2_handled = saved_inplace_eng && (L_cur <= 4096);
+                    }
+                } else {
+                    saved_inplace_eng = engine->save_inplace_prefix_checkpoint(safe_ids, logits_row_arg, tap_T_arg);
+                }
                 bool saved_dmtp_snap = false;
                 if (saved_inplace_eng) {
                     inplace_dmtp_prefix.valid = false;
-                    inplace_dmtp_prefix.entry.token_ids     = safe_ids;
-                    inplace_dmtp_prefix.entry.dmtp_kv_len   = dmtp_kv_len;
-                    inplace_dmtp_prefix.entry.mtp_kv_len    = mtp_kv_len;
-                    inplace_dmtp_prefix.entry.dmtp_pos_base = dmtp_pos_base;
-                    inplace_dmtp_prefix.entry.pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                    auto ep = acquire_dmtp_prefix_entry();
+                    ep->token_ids     = safe_ids;
+                    ep->dmtp_kv_len   = dmtp_kv_len;
+                    ep->mtp_kv_len    = mtp_kv_len;
+                    ep->dmtp_pos_base = dmtp_pos_base;
+                    ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
                     OPTC_CK(cudaMemcpyAsync(
-                        inplace_dmtp_prefix.entry.pending_x_4H.data(), dmtp_io.d_pending_x_4H,
-                        inplace_dmtp_prefix.entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                        ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                        ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToHost, engine->st_main));
-                    drafter_dmtp->save_snapshot(inplace_dmtp_prefix.entry.snap, engine->st_main);
+                    drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
+                    inplace_dmtp_prefix.entry = std::move(ep);
                     inplace_dmtp_prefix.kv_generation = engine->inplace_prefix_generation();
                     inplace_dmtp_prefix.valid = true;
                     saved_dmtp_snap = true;
                 }
                 if (L_cur <= 4096) {
-                    engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
+                    if (!engine_l2_handled) {
+                        engine->save_prefix_snapshot(safe_ids, logits_row_arg, tap_T_arg);
+                    }
                     const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
                     auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
                     if (lit != dmtp_prefix_lru.end()) dmtp_prefix_lru.erase(lit);
                     while (dmtp_prefix_cache.find(pkey) == dmtp_prefix_cache.end() &&
                            dmtp_prefix_cache.size() >= kMaxDmtpPrefixCache &&
                            !dmtp_prefix_lru.empty()) {
-                        dmtp_prefix_cache.erase(dmtp_prefix_lru.front());
+                        auto ev_it = dmtp_prefix_cache.find(dmtp_prefix_lru.front());
+                        if (ev_it != dmtp_prefix_cache.end()) {
+                            auto ev_ptr = std::move(ev_it->second);
+                            dmtp_prefix_cache.erase(ev_it);
+                            recycle_dmtp_prefix_entry(std::move(ev_ptr));
+                        }
                         dmtp_prefix_lru.erase(dmtp_prefix_lru.begin());
                     }
                     if (saved_dmtp_snap) {
-                        dmtp_prefix_cache[pkey] = inplace_dmtp_prefix.entry;
+                        if (short_ttft_z1) {
+                            // Wave Z1c: O(1) zero-copy immutable shared_ptr share (eliminates 4.55 ms 18.6 MiB deep copy!)
+                            auto prev_it = dmtp_prefix_cache.find(pkey);
+                            if (prev_it != dmtp_prefix_cache.end()) {
+                                auto old_ptr = std::move(prev_it->second);
+                                prev_it->second = inplace_dmtp_prefix.entry;
+                                recycle_dmtp_prefix_entry(std::move(old_ptr));
+                            } else {
+                                dmtp_prefix_cache[pkey] = inplace_dmtp_prefix.entry;
+                            }
+                        } else {
+                            dmtp_prefix_cache[pkey] = std::make_shared<DmtpPrefixEntry>(*inplace_dmtp_prefix.entry);
+                        }
                     } else {
-                        DmtpPrefixEntry entry;
-                        entry.token_ids     = safe_ids;
-                        entry.dmtp_kv_len   = dmtp_kv_len;
-                        entry.mtp_kv_len    = mtp_kv_len;
-                        entry.dmtp_pos_base = dmtp_pos_base;
-                        entry.pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                        auto ep = acquire_dmtp_prefix_entry();
+                        ep->token_ids     = safe_ids;
+                        ep->dmtp_kv_len   = dmtp_kv_len;
+                        ep->mtp_kv_len    = mtp_kv_len;
+                        ep->dmtp_pos_base = dmtp_pos_base;
+                        ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
                         OPTC_CK(cudaMemcpyAsync(
-                            entry.pending_x_4H.data(), dmtp_io.d_pending_x_4H,
-                            entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
+                            ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                            ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
                             cudaMemcpyDeviceToHost, engine->st_main));
-                        drafter_dmtp->save_snapshot(entry.snap, engine->st_main);
-                        dmtp_prefix_cache[pkey] = std::move(entry);
+                        drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
+                        dmtp_prefix_cache[pkey] = std::move(ep);
                     }
                     dmtp_prefix_lru.push_back(pkey);
                 }
@@ -2675,11 +2757,12 @@ int main(int argc, char** argv) {
             if (will_use_dmtp) {
                 // 1) Fast path: Zero-VRAM In-Place GPU Prefix Reuse (EXACT match at ANY L up to 1M!)
                 if (inplace_dmtp_prefix.valid &&
+                    inplace_dmtp_prefix.entry != nullptr &&
                     inplace_dmtp_prefix.kv_generation == engine->inplace_prefix_generation() &&
                     engine->match_inplace_prefix(safe_ids, /*allow_extension=*/false) == InplacePrefixMatch::EXACT &&
-                    inplace_dmtp_prefix.entry.token_ids == safe_ids) {
+                    inplace_dmtp_prefix.entry->token_ids == safe_ids) {
                     if (engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/false, nullptr, /*sync=*/false) > 0) {
-                        const auto& entry = inplace_dmtp_prefix.entry;
+                        const auto& entry = *inplace_dmtp_prefix.entry;
                         drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
                         OPTC_CK(cudaMemcpyAsync(
                             dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
@@ -2701,9 +2784,9 @@ int main(int argc, char** argv) {
                 if (!prefill_handled) {
                     const uint64_t pkey = OptcEngine::hash_prefix(safe_ids);
                     auto dit = dmtp_prefix_cache.find(pkey);
-                    if (dit != dmtp_prefix_cache.end() && dit->second.token_ids == safe_ids) {
+                    if (dit != dmtp_prefix_cache.end() && dit->second != nullptr && dit->second->token_ids == safe_ids) {
                         if (engine->try_restore_prefix(safe_ids)) {
-                            const auto& entry = dit->second;
+                            const auto& entry = *dit->second;
                             auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
                             if (lit != dmtp_prefix_lru.end()) {
                                 dmtp_prefix_lru.erase(lit);
@@ -2727,7 +2810,9 @@ int main(int argc, char** argv) {
                             prefill_handled = true;
                         } else {
                             // Engine prefix cache was cleared/evicted -> drop stale DMTP snapshot too
+                            auto ev_ptr = std::move(dit->second);
                             dmtp_prefix_cache.erase(dit);
+                            recycle_dmtp_prefix_entry(std::move(ev_ptr));
                             auto lit = std::find(dmtp_prefix_lru.begin(), dmtp_prefix_lru.end(), pkey);
                             if (lit != dmtp_prefix_lru.end()) dmtp_prefix_lru.erase(lit);
                         }
@@ -2763,9 +2848,10 @@ int main(int argc, char** argv) {
                 const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
                 if (will_use_dmtp &&
                     inplace_dmtp_prefix.valid &&
+                    inplace_dmtp_prefix.entry != nullptr &&
                     inplace_dmtp_prefix.kv_generation == engine->inplace_prefix_generation() &&
                     engine->match_inplace_prefix(safe_ids, /*allow_extension=*/true) == InplacePrefixMatch::PREFIX_EXT) {
-                    const size_t L_old = inplace_dmtp_prefix.entry.token_ids.size();
+                    const size_t L_old = inplace_dmtp_prefix.entry->token_ids.size();
                     const size_t L_new = safe_ids.size();
                     const size_t delta = L_new - L_old;
                     const int H_eng = engine->rt.shape.hidden_size;
@@ -2774,11 +2860,11 @@ int main(int argc, char** argv) {
                         drafter_dmtp->max_ctx / 2,
                         std::max(4096, (req.max_tokens > 0 ? req.max_tokens : 4096)));
                     const bool fits_dmtp_kv =
-                        (inplace_dmtp_prefix.entry.dmtp_kv_len + static_cast<int>(delta) <= drafter_dmtp->max_ctx);
+                        (inplace_dmtp_prefix.entry->dmtp_kv_len + static_cast<int>(delta) <= drafter_dmtp->max_ctx);
                     const bool prefer_tail_reset =
                         (W_tail > 0 && delta >= static_cast<size_t>(W_tail) &&
                          W_tail <= engine->tap_buf_cap && W_tail <= dmtp_io.max_chunk_T &&
-                         inplace_dmtp_prefix.entry.dmtp_kv_len + static_cast<int>(delta) + decode_headroom > drafter_dmtp->max_ctx);
+                         inplace_dmtp_prefix.entry->dmtp_kv_len + static_cast<int>(delta) + decode_headroom > drafter_dmtp->max_ctx);
                     const bool can_extend_dmtp_kv = fits_dmtp_kv && !prefer_tail_reset;
                     const size_t reset_win = (W_tail > 0) ? std::min(delta, static_cast<size_t>(W_tail)) : 0;
                     const bool can_reset_dmtp_tail =
@@ -2802,7 +2888,7 @@ int main(int argc, char** argv) {
                         if (can_extend_dmtp_kv) {
                             const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
                             if (restored_len == static_cast<int>(L_old)) {
-                                const auto& entry = inplace_dmtp_prefix.entry;
+                                const auto& entry = *inplace_dmtp_prefix.entry;
                                 drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
                                 OPTC_CK(cudaMemcpyAsync(
                                     dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
@@ -2828,9 +2914,14 @@ int main(int argc, char** argv) {
                                     const int rel_off = static_cast<int>(off) - dmtp_pos_base;
                                     std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
                                     if (off > L_old && is_last) start_async_sam_build();
-                                    next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last);
+                                    next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, nullptr, 0, /*defer_sync=*/(is_last && short_ttft_z1));
                                     last_T = engine->last_tap_T;
                                     last_pos_off = static_cast<int>(len) - 1;
+                                    if (is_last && short_ttft_z1) {
+                                        z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
+                                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
+                                            /*save_l2=*/(L_new <= 4096), /*defer_argmax_and_archive=*/true);
+                                    }
 
                                     const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L_new);
                                     drafter_dmtp->ingest_prefill_chunk(
@@ -2854,6 +2945,7 @@ int main(int argc, char** argv) {
                                             cudaMemcpyDeviceToDevice, engine->st_main));
                                     }
                                     OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                    if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
                                 }
                                 dmtp_kv_len = static_cast<int>(L_new) - dmtp_pos_base;
                                 mtp_kv_len  = dmtp_kv_len - 1;
@@ -2898,9 +2990,14 @@ int main(int argc, char** argv) {
                                         engine->tap_capture_all_prefill = true;
                                         engine->tap_capture_tail_n      = static_cast<int>(ov_n);
                                         if (off > L_old && is_last) start_async_sam_build();
-                                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len, /*defer_sync=*/(is_last && short_ttft_z1));
                                         last_T = engine->last_tap_T;
                                         last_pos_off = static_cast<int>(len) - 1;
+                                        if (is_last && short_ttft_z1) {
+                                            z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
+                                                safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
+                                                /*save_l2=*/(L_new <= 4096), /*defer_argmax_and_archive=*/true);
+                                        }
 
                                         const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
                                         const size_t local_row0 = ov_start - off;
@@ -2925,6 +3022,7 @@ int main(int argc, char** argv) {
                                                 cudaMemcpyDeviceToDevice, engine->st_main));
                                         }
                                         OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                        if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
                                     }
                                 }
                                 engine->tap_capture_tail_n = 0;
@@ -2966,8 +3064,16 @@ int main(int argc, char** argv) {
                             last_pos_off = static_cast<int>(len) - 1;
                         }
                         st.cache_n = restored_len;
-                        engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                        if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        if (short_ttft_z1) {
+                            const bool saved_z1 = engine->save_prefix_checkpoint_z1(
+                                safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096));
+                            if (!saved_z1 && safe_ids.size() <= 4096) {
+                                engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                            }
+                        } else {
+                            engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                            if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        }
                         ext_guard.committed = true;
                         next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                         prefill_handled = true;
@@ -3035,9 +3141,14 @@ int main(int argc, char** argv) {
                                 engine->tap_capture_all_prefill = true;
                                 engine->tap_capture_tail_n      = static_cast<int>(ov_n);
                                 if (off > 0 && is_last) start_async_sam_build();
-                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len, /*defer_sync=*/(is_last && short_ttft_z1));
                                 last_T = engine->last_tap_T;
                                 last_pos_off = static_cast<int>(len) - 1;
+                                if (is_last && short_ttft_z1) {
+                                    z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
+                                        safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
+                                        /*save_l2=*/(L <= 4096), /*defer_argmax_and_archive=*/true);
+                                }
 
                                 const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
                                 const size_t local_row0 = ov_start - off; // == len - ov_n
@@ -3066,6 +3177,7 @@ int main(int argc, char** argv) {
                                         cudaMemcpyDeviceToDevice, engine->st_main));
                                 }
                                 OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
                             }
                         }
                         engine->tap_capture_tail_n = 0;
@@ -3095,9 +3207,14 @@ int main(int argc, char** argv) {
                             const int rel_off = static_cast<int>(off) - dmtp_pos_base;
                             std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
                             if (off > 0 && is_last) start_async_sam_build();
-                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last);
+                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, nullptr, 0, /*defer_sync=*/(is_last && short_ttft_z1));
                             last_T = engine->last_tap_T;
                             last_pos_off = static_cast<int>(len) - 1;
+                            if (is_last && short_ttft_z1) {
+                                z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
+                                    safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
+                                    /*save_l2=*/(L <= 4096), /*defer_argmax_and_archive=*/true);
+                            }
 
                             const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L);
                             drafter_dmtp->ingest_prefill_chunk(
@@ -3121,6 +3238,7 @@ int main(int argc, char** argv) {
                                     cudaMemcpyDeviceToDevice, engine->st_main));
                             }
                             OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
                         }
                     }
                     dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
@@ -3190,8 +3308,16 @@ int main(int argc, char** argv) {
                         last_T = engine->last_tap_T;
                         last_pos_off = static_cast<int>(len) - 1;
                     }
-                    engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                    if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                    if (short_ttft_z1) {
+                        const bool saved_z1 = engine->save_prefix_checkpoint_z1(
+                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096));
+                        if (!saved_z1 && safe_ids.size() <= 4096) {
+                            engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        }
+                    } else {
+                        engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                    }
                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                 }
             }
@@ -6075,10 +6201,11 @@ int main(int argc, char** argv) {
             // Verify K8V8-only / K4V4-only snapshot allocated 0 BF16 host bytes when enabled!
             if (engine->k8v8_only_kv || engine->k4v4_only_kv) {
                 std::lock_guard<std::mutex> lk(eng_mu);
+                engine->wait_prefix_archive_done();
                 for (const auto& kv : engine->prefix_cache) {
-                    if (kv.second.qsa_k_host.capacity() != 0 || kv.second.qsa_v_host.capacity() != 0) {
+                    if (kv.second && (kv.second->qsa_k_host.capacity() != 0 || kv.second->qsa_v_host.capacity() != 0)) {
                         fprintf(stderr, "FAIL K8V8-only PrefixSnapshot leaked BF16 host capacity (%zu / %zu)!\n",
-                                kv.second.qsa_k_host.capacity(), kv.second.qsa_v_host.capacity());
+                                kv.second->qsa_k_host.capacity(), kv.second->qsa_v_host.capacity());
                         return 1;
                     }
                 }
