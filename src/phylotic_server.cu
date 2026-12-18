@@ -4753,7 +4753,7 @@ int main(int argc, char** argv) {
                     };
                     PrefetchedSamState prefetched_sam{};
 
-                    auto probe_sam_fast_path = [&](int cur_eff_rem) -> PrefetchedSamState {
+                    auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1) -> PrefetchedSamState {
                         PrefetchedSamState res{};
                         res.valid = true;
                         if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
@@ -4766,11 +4766,12 @@ int main(int argc, char** argv) {
                         ++dmtp_st.sam_queries;
                         dmtp_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
                         if (ns >= 2) {
+                            const int eff_pos = (pos_override >= 0) ? pos_override : engine->cur_pos;
                             const int ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
                             const int T_raw = 1 + ns_use;
-                            const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - engine->cur_pos});
+                            const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - eff_pos});
                             const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
-                            if (ns_use >= 2 && T_pad >= T_raw && engine->cur_pos + T_pad <= engine->max_seq_cap) {
+                            if (ns_use >= 2 && T_pad >= T_raw && eff_pos + T_pad <= engine->max_seq_cap) {
                                 res.hit = true;
                                 res.ns_use = ns_use;
                                 res.T_raw = T_raw;
@@ -4962,32 +4963,36 @@ int main(int argc, char** argv) {
                         return ds;
                     };
 
-                    auto finish_round_with_eager_overlap = [&](size_t round_phase_start, bool upd_dmtp_in, bool cont_round_in) {
+                    auto finish_round_with_eager_overlap = [&](size_t round_phase_start, bool upd_dmtp_in, bool cont_round_in,
+                                                               int pos_override = -1, const std::function<void()>& deferred_commit = nullptr) {
                         push_emitted_sam_and_stats(round_phase_start);
+                        const int eff_cur_pos = (pos_override >= 0) ? pos_override : engine->cur_pos;
                         bool did_eager = false;
                         if (eager_draft_launch && upd_dmtp_in && cont_round_in && client_ok) {
                             const int next_rem     = phase_budget - static_cast<int>(phase_ids.size());
-                            const int next_ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                            const int next_ctx_rem = std::max(0, engine->max_seq_cap - eff_cur_pos - 1);
                             const int next_eff_rem = std::min(next_rem, next_ctx_rem);
                             if (next_eff_rem > 0) {
-                                const bool next_hit_engine_cap = (engine->cur_pos + dmtp_B > engine->max_seq_cap);
-                                const bool next_hit_dmtp_cap   = !next_hit_engine_cap && ((engine->cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
+                                const bool next_hit_engine_cap = (eff_cur_pos + dmtp_B > engine->max_seq_cap);
+                                const bool next_hit_dmtp_cap   = !next_hit_engine_cap && ((eff_cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
                                 bool sam_will_hit = false;
                                 if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
-                                    prefetched_sam = probe_sam_fast_path(next_eff_rem);
+                                    prefetched_sam = probe_sam_fast_path(next_eff_rem, eff_cur_pos);
                                     sam_will_hit = prefetched_sam.hit;
                                 }
                                 if (!sam_will_hit && !next_hit_engine_cap && !next_hit_dmtp_cap) {
                                     prev_sam_accepted = 0;
-                                    const int next_pos0 = engine->cur_pos;
+                                    const int next_pos0 = eff_cur_pos;
                                     const int next_rel_pos0 = next_pos0 - dmtp_pos_base;
                                     eager_draft = launch_dmtp_draft_round(next_pos0, next_rel_pos0, /*run_prefetch_ple=*/false);
                                     did_eager = true;
                                 }
                             }
                         }
+                        // Wave Z3a: Enqueue async `st_commit` AFTER critical-path `draft_graph` has launched & kicked WDDM!
+                        if (deferred_commit) deferred_commit();
                         // Wave Y1a (SG-2): Run UTF-8 decode + HTTP SSE socket flush + anchor PLE gather
-                        // STRICTLY IN PARALLEL while GPU executes `st_commit || active_draft_graph`!
+                        // STRICTLY IN PARALLEL while GPU executes `draft_graph || st_commit`!
                         flush_emitted_sse(round_phase_start);
                         if (did_eager && client_ok) {
                             engine->prefetch_anchor_ple_async(anchor);
@@ -5453,17 +5458,30 @@ int main(int argc, char** argv) {
                                         OPTC_CK(cudaStreamSynchronize(engine->st_main));
                                     }
                                 }
-                                if (n_commit > 0) {
-                                    const bool use_async_commit = async_commit && overlap_commit && !engine->use_lsa_indexer && !engine->cold_kv_enabled && engine->st_commit != nullptr;
-                                    engine->commit_spec_state_tree(
-                                        dtree.plan, win_nodes,
-                                        use_async_commit ? engine->st_commit : nullptr);
-                                }
-                                if (upd_dmtp && overlap_commit) {
+                                const bool use_async_commit_tree = (n_commit > 0) && async_commit && overlap_commit && !engine->use_lsa_indexer && !engine->cold_kv_enabled && engine->st_commit != nullptr;
+                                const bool draft_first_tree = engine->use_z3_draft_first && use_async_commit_tree && eager_draft_launch && upd_dmtp && cont_round && client_ok;
+                                if (draft_first_tree) {
+                                    engine->record_commit_fork_on(engine->st_main);
                                     const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
                                     if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                    finish_round_with_eager_overlap(
+                                        tree_phase_start, upd_dmtp, cont_round,
+                                        /*pos_override=*/engine->cur_pos + n_commit,
+                                        [&]() {
+                                            engine->commit_spec_state_tree(dtree.plan, win_nodes, engine->st_commit, /*fork_already_recorded=*/true);
+                                        });
+                                } else {
+                                    if (n_commit > 0) {
+                                        engine->commit_spec_state_tree(
+                                            dtree.plan, win_nodes,
+                                            use_async_commit_tree ? engine->st_commit : nullptr);
+                                    }
+                                    if (upd_dmtp && overlap_commit) {
+                                        const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                        if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                    }
+                                    finish_round_with_eager_overlap(tree_phase_start, upd_dmtp, cont_round);
                                 }
-                                finish_round_with_eager_overlap(tree_phase_start, upd_dmtp, cont_round);
                                 if (!cont_round || !client_ok) break;
                                 continue;
                             }
@@ -5654,19 +5672,34 @@ int main(int argc, char** argv) {
                                 OPTC_CK(cudaStreamSynchronize(engine->st_main));
                             }
                         }
-                        if (n_commit > 0) {
-                            const bool use_async_commit = async_commit && overlap_commit && !engine->use_lsa_indexer && engine->st_commit != nullptr;
-                            engine->commit_spec_state_prefix(
-                                n_commit, T_verify, verify_batch.data(),
-                                use_async_commit ? engine->st_commit : nullptr);
-                        }
-                        // Wave Q3: Run OOV observe (50 ns bitset + pass-by-value kernel), SAM push, and SSE streaming
-                        // STRICTLY IN PARALLEL while GPU executes `copy_taps_and_x` + `commit_spec_state_prefix`!
-                        if (upd_dmtp && overlap_commit) {
+                        const bool use_async_commit_flat = (n_commit > 0) && async_commit && overlap_commit && !engine->use_lsa_indexer && engine->st_commit != nullptr;
+                        const bool draft_first_flat = engine->use_z3_draft_first && use_async_commit_flat && eager_draft_launch && upd_dmtp && cont_round && client_ok;
+                        if (draft_first_flat) {
+                            // Wave Z3a: Record fork right after copy_taps_and_x, launch critical-path `draft_graph` FIRST,
+                            // then enqueue `st_commit` concurrently underneath the running 650us `draft_graph`!
+                            engine->record_commit_fork_on(engine->st_main);
                             const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
                             if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                            finish_round_with_eager_overlap(
+                                flat_phase_start, upd_dmtp, cont_round,
+                                /*pos_override=*/engine->cur_pos + n_commit,
+                                [&]() {
+                                    engine->commit_spec_state_prefix(n_commit, T_verify, verify_batch.data(), engine->st_commit, /*fork_already_recorded=*/true);
+                                });
+                        } else {
+                            if (n_commit > 0) {
+                                engine->commit_spec_state_prefix(
+                                    n_commit, T_verify, verify_batch.data(),
+                                    use_async_commit_flat ? engine->st_commit : nullptr);
+                            }
+                            // Wave Q3: Run OOV observe (50 ns bitset + pass-by-value kernel), SAM push, and SSE streaming
+                            // STRICTLY IN PARALLEL while GPU executes `copy_taps_and_x` + `commit_spec_state_prefix`!
+                            if (upd_dmtp && overlap_commit) {
+                                const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                            }
+                            finish_round_with_eager_overlap(flat_phase_start, upd_dmtp, cont_round);
                         }
-                        finish_round_with_eager_overlap(flat_phase_start, upd_dmtp, cont_round);
                         if (!cont_round || !client_ok) break;
                     }
 
