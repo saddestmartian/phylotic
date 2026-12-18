@@ -122,6 +122,22 @@ inline bool optc_use_gdn_conv_x1() { return optc_gdn_conv_x1_state(); }
 inline void optc_set_gdn_conv_x1(bool en) { optc_gdn_conv_x1_state() = en; }
 #endif
 
+#ifndef OPTC_GDN_AB_T1_Y1_TOGGLE_DEFINED
+#define OPTC_GDN_AB_T1_Y1_TOGGLE_DEFINED
+// Wave Y1c T=1 GDN a/b 8-warp uint4 kernel toggle (default ON; set OPTC_GDN_AB_T1_Y1=0 for Wave Q2 T=1 A/B)
+inline bool& optc_gdn_ab_t1_y1_state() {
+    static bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_GDN_AB_T1_Y1");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+inline bool optc_use_gdn_ab_t1_y1() { return optc_gdn_ab_t1_y1_state(); }
+inline void optc_set_gdn_ab_t1_y1(bool en) { optc_gdn_ab_t1_y1_state() = en; }
+#endif
+
 // 1) Token embedding lookup [T] -> 4-stream BF16 HC residual X[T, 4, H] in ONE launch!
 __global__ void embed_tokens_to_hc4_kernel(
     const int32_t* __restrict__ token_ids,     // [T]
@@ -2889,6 +2905,77 @@ __device__ __forceinline__ uint2 gdn_ab_q2_ldg_evict_256b_u2(const void* ptr, ui
 #endif
 }
 
+// Y1-T1: 64-CTA x 256T (8 warps, 8 BF16/thread uint4, 22 regs, 0B spills) for T == 1 (H % 8 == 0)
+//        Beats Q2-T1 (49.8 vs 51.8 us/30L Cold-L2) with 2x warps/CTA and lower reg pressure for aux-stream overlap.
+template <bool H_IS_2048>
+__global__ void __launch_bounds__(256, 6) gdn_ab_gemv_gate_y1_t1_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const __nv_bfloat16* __restrict__ W_a,
+    const __nv_bfloat16* __restrict__ W_b,
+    const float* __restrict__ A_log,
+    const float* __restrict__ dt_bias,
+    float* __restrict__ decay_out,
+    float* __restrict__ beta_out,
+    int Hv, int H
+) {
+    const int h = static_cast<int>(blockIdx.x);
+    if (h >= Hv) return;
+    const bool is_b = (blockIdx.y != 0);
+    const int tid  = static_cast<int>(threadIdx.x); // 0..255 (8 warps)
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const __nv_bfloat16* w_row = (is_b ? W_b : W_a) + static_cast<size_t>(h) * H;
+    const float neg_exp_a = (!is_b && tid == 0) ? -__expf(A_log[h]) : 0.0f;
+    const float dt_b      = (!is_b && tid == 0) ? dt_bias[h] : 0.0f;
+    float acc = 0.0f;
+
+    if constexpr (H_IS_2048) {
+        const int col = tid * 8;
+        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + col));
+        acc = fmaf(__uint_as_float(xv.x << 16),         __uint_as_float(wv.x << 16),         acc);
+        acc = fmaf(__uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(wv.x & 0xFFFF0000u), acc);
+        acc = fmaf(__uint_as_float(xv.y << 16),         __uint_as_float(wv.y << 16),         acc);
+        acc = fmaf(__uint_as_float(xv.y & 0xFFFF0000u), __uint_as_float(wv.y & 0xFFFF0000u), acc);
+        acc = fmaf(__uint_as_float(xv.z << 16),         __uint_as_float(wv.z << 16),         acc);
+        acc = fmaf(__uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(wv.z & 0xFFFF0000u), acc);
+        acc = fmaf(__uint_as_float(xv.w << 16),         __uint_as_float(wv.w << 16),         acc);
+        acc = fmaf(__uint_as_float(xv.w & 0xFFFF0000u), __uint_as_float(wv.w & 0xFFFF0000u), acc);
+    } else {
+        for (int col = tid * 8; col < H; col += 2048) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + col));
+            const uint4 xv = __ldg(reinterpret_cast<const uint4*>(X + col));
+            acc = fmaf(__uint_as_float(xv.x << 16),         __uint_as_float(wv.x << 16),         acc);
+            acc = fmaf(__uint_as_float(xv.x & 0xFFFF0000u), __uint_as_float(wv.x & 0xFFFF0000u), acc);
+            acc = fmaf(__uint_as_float(xv.y << 16),         __uint_as_float(wv.y << 16),         acc);
+            acc = fmaf(__uint_as_float(xv.y & 0xFFFF0000u), __uint_as_float(wv.y & 0xFFFF0000u), acc);
+            acc = fmaf(__uint_as_float(xv.z << 16),         __uint_as_float(wv.z << 16),         acc);
+            acc = fmaf(__uint_as_float(xv.z & 0xFFFF0000u), __uint_as_float(wv.z & 0xFFFF0000u), acc);
+            acc = fmaf(__uint_as_float(xv.w << 16),         __uint_as_float(wv.w << 16),         acc);
+            acc = fmaf(__uint_as_float(xv.w & 0xFFFF0000u), __uint_as_float(wv.w & 0xFFFF0000u), acc);
+        }
+    }
+
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = acc;
+    __syncthreads();
+
+    if (tid == 0) {
+        const float v = ((sm[0] + sm[1]) + (sm[2] + sm[3])) + ((sm[4] + sm[5]) + (sm[6] + sm[7]));
+        if (!is_b) {
+            const float a  = __bfloat162float(__float2bfloat16(v)) + dt_b;
+            const float sp = (a > 20.0f) ? a : log1pf(__expf(a));
+            decay_out[h] = neg_exp_a * sp;
+        } else {
+            const float b = __bfloat162float(__float2bfloat16(v));
+            beta_out[h] = 1.0f / (1.0f + __expf(-b));
+        }
+    }
+}
+
 // Q2-T1: 64-CTA x 128T (4 warps) 256-bit streaming W + X for T == 1 (H % 2048 == 0 or H % 16 == 0)
 template <bool H_IS_2048>
 __global__ void __launch_bounds__(128, 8) gdn_ab_gemv_gate_q2_t1_kernel(
@@ -3233,7 +3320,11 @@ inline void launch_gdn_ab_gemv_gate_fused(
         gdn_ab_tc_prefill_kernel<<<dim3(Hv / 32, (T + 63) / 64), 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, T, Hv, H);
     } else if (!canonical && optc_use_gdn_qsa_dec_q2() && T >= 1 && T <= 16 && Hv > 0 && H > 0 && ((H & 7) == 0)) {
         const bool is_2048 = (H == 2048);
-        if (T == 1 && ((H & 15) == 0)) {
+        if (T == 1 && optc_use_gdn_ab_t1_y1()) {
+            const dim3 grid(static_cast<unsigned int>(Hv), 2u);
+            if (is_2048) gdn_ab_gemv_gate_y1_t1_kernel<true><<<grid, 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
+            else         gdn_ab_gemv_gate_y1_t1_kernel<false><<<grid, 256, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
+        } else if (T == 1 && ((H & 15) == 0)) {
             const dim3 grid(static_cast<unsigned int>(Hv), 2u);
             if (is_2048) gdn_ab_gemv_gate_q2_t1_kernel<true><<<grid, 128, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
             else         gdn_ab_gemv_gate_q2_t1_kernel<false><<<grid, 128, 0, stream>>>(X, W_a, W_b, A_log, dt_bias, decay_out, beta_out, Hv, H);
