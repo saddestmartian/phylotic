@@ -15,7 +15,7 @@
   <a href="#live-localhost-telemetry-cockpit"><img src="https://img.shields.io/badge/Live_UI-Localhost_Cockpit-38bdf8.svg" alt="Live Localhost Cockpit" /></a>
 </p>
 
-> *Instantaneous phylotic links — **`1,053 mean / 1,049 median tok/s`** uncached exact speculative decode (**`1,439` peak**, **`3,229 tok/s`** code-edit), **`61.2K tok/s`** cold prefill, **`4.64 ms/r`** round time, **`5.2–7.8 ms`** warm TTFT, **`1M`** GPU-resident context, and an embedded real-time localhost telemetry cockpit — all in a single zero-dependency C++20/CUDA binary for **RTX 5090 (`24 GB – 32 GB`)**.*
+> *Instantaneous phylotic links — **`1,058–1,213 tok/s`** uncached exact speculative decode (**`1,464` peak**, **`3,229 tok/s`** code-edit), **`63.6K tok/s`** cold prefill (`53.5K` @ `1M`), **`4.38 ms/r`** round time (`4.76 ms/r` @ `1M`), **`4.3–7.3 ms`** warm TTFT (`20.7 ms` short cold), **`1M`** GPU-resident context, and an embedded real-time localhost telemetry cockpit — all in a single zero-dependency C++20/CUDA binary for **RTX 5090 (`24 GB – 32 GB`)**.*
 
 ---
 
@@ -53,7 +53,7 @@ phylotic bench --tier full       # Full 1K -> 64K -> 256K -> 512K -> 1M suite
 
 Built-in presets, loop control & provider defaults:
 - `--preset 32gb` — **Flagship 32 GB Desktop (`~30.0 GiB` VRAM):** `512K K8V8` (default lossless), `5L DMTP B=16` (`joint_longctx`)
-- `--preset 1m` — **768K–1M Context GPU-Resident (32 GB):** `--k4v4-only-kv` (`768K–1M`, default `1,064,960` max context), `47.2K pp/s`, `3/3` needles PASS
+- `--preset 1m` — **768K–1M Context GPU-Resident (32 GB):** `--k4v4-only-kv` (`768K–1M`, default `1,064,960` max context), `53.2–53.5K pp/s` (`19.1–19.2 s` cold), `4.76–4.99 ms/r`, `3/3` needles PASS
 - `--preset 24gb` — **24 GB Laptop (`256K` GPU-Resident):** `22.99 GiB` total VRAM (`--k4v4-only-kv --prefill-chunk 4096`)
 - `--loop-depth 1 | 2 | 3` — **Forward Pass / LoopAdapter Control:** `1` = standard single-pass flagship default (`1,053 tok/s`, `131/154` K8V8); `2` / `3` = optional multi-pass recurrent LoopAdapter refinement (requires `--loop-dir <adapter_dir>`)
 - **Provider Default Sampling (Overridable per request or CLI):** `T=0.70`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0`, `frequency_penalty=0.0`, `repetition_penalty=1.0`, `max_tokens`/`max_completion_tokens=8192` (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`, `--frequency-penalty`, `--repetition-penalty`)
@@ -97,32 +97,35 @@ All Phylotic measurements below were verified on **`1× NVIDIA RTX 5090 (32 GB, 
 
 | Metric (`c=1`, `1× RTX 5090 32 GB`) | Basalt `v0.7.2` | **Phylotic** |
 |---|---:|---:|
-| **Uncached Speculative Decode (`1K`, Headline)** | `508 / 601 t/s` | **`1,053.4 mean / 1,048.6 med`** (`1,439.5` peak, **`4.64 ms/r`**, `5L DMTP B=16`) |
+| **Uncached Speculative Decode (`1K`, Headline)** | `508 / 601 t/s` | **`1,057.9 cold / 1,212.6 warm`** (**`1,464.4`** peak, **`4.38 ms/r`** `T=0` / `4.46 ms/r` `T=1.0`, `5L DMTP B=16`) |
 | **Code-Edit / Cached Decode Peak** | `~1,100 t/s` | **`3,228.7 t/s`** (`SAM K=63`, **`2.9×`**) |
-| **Plain `T=1` Decode (No Drafter)** | — | **`420.1 t/s`** warm (`396.9` desktop) |
-| **Peak Cold Prefill (`64K`) / Round Time** | `36.0K t/s` (`1.82 s`) | **`61,244 t/s`** (`1.06 s`, **`1.70×`**) / **`4.87 ms/r`** |
-| **`256K` Cold Prefill / Decode** | `33.4K t/s` | **`56.9K t/s`** / **`532.3 t/s`** (`K8V8`, `1/1` needle) |
-| **`512K` Cold Prefill / Round Time** | `31.4K t/s` | **`53.0K t/s`** / **`5.39 ms/r`** (`610.6 t/s`, `3/3` needles) |
-| **`1M` (`981–1,032K`) Cold PP / Decode** | `24.2K` / `335 t/s` | **`47,177 t/s`** (`21.8 s`) / **`458–483 t/s`** (`5.81–5.94 ms/r`, **`3/3` needles**) |
-| **Warm Prefix TTFT (`1K → 1M`)** | `3.8–6.2 ms` | **`5.2 – 7.8 ms`** |
+| **Plain `T=1` Decode (No Drafter)** | — | **`417.6–420.1 t/s`** (`2.40 ms/tok`) |
+| **Short Cold TTFT (`<128` tok)** | — | **`20.7 ms`** (`T=1.0`) · **`27.3 ms`** (`T=0`) · **`4.3–4.5 ms`** warm |
+| **Peak Cold Prefill (`64K`) / Round Time** | `36.0K t/s` (`1.82 s`) | **`63,621 t/s`** (`1.02 s`, **`1.77×`**) / **`4.75 ms/r`** |
+| **`256K` Cold Prefill / Decode** | `33.4K t/s` | **`61.8K t/s`** (`4.21 s`) / **`748–918 t/s`** (`4.98 ms/r`, `K8V8`, `1/1` needle) |
+| **`512K` Cold Prefill / Round Time** | `31.4K t/s` | **`58.6K t/s`** (`8.69 s`) / **`4.75 ms/r`** (`674.2 t/s`, `3/3` needles) |
+| **`1M` (`1,020K`) Cold PP / Decode (`K4V4`)** | `24.2K` / `335 t/s` | **`53,165–53,504 t/s`** (`19.07–19.19 s`, **`2.21×`**) / **`655–751 t/s`** (**`4.76–4.99 ms/r`**, `3/3` needles) |
+| **Warm Prefix TTFT (`1K → 1M`)** | `3.8–6.2 ms` | **`4.4 – 7.3 ms`** (`6.70 ms` @ `1M` w/ opt-in DEFECT-`K_idx` `2.0 BPE`, `-254 MiB` VRAM) |
 | **Model Load Time** | — | **`~2.4 s`** warm RAM / **`4.2–4.6 s`** cold Gen4 NVMe |
 | **154-Item Quality (`MMLU+GPQA+IFEval+LCB`)** | `92/114` (`80.7%`) | **`131/154 (85.1%)`** `K8V8` (`98/114`) · **`123/154 (79.9%)`** `K4V4` (`94/114`) |
 | **RTX 5090 (`24 GB`) Budget (`256K` GPU-Resident)** | — | **`22.99 GiB`** total VRAM (`--k4v4-only-kv --prefill-chunk 4096`) |
 
 ### 2. Full `1K → 1M` Context Depth Scaling (`K8V8` vs `K4V4` vs `--cold-kv`)
 
-#### `Loop-1` (`--loop-depth 1`, Flagship Speed + Quality)
+#### `Loop-1` (`--loop-depth 1`, Flagship Speed + Quality, `0` `t1_tail` Fallbacks)
 
 | Context Depth | KV Mode | Cold Prefill (`pp/s`) | Cold TTFT | Warm TTFT | Decode (`tok/s`) | Round Time (`ms/r`) | Needles |
 |---:|---|---:|---:|---:|---:|---:|:---:|
-| **`1K`** | `K8V8` (default) | `10,154` | `98 ms` | `5.29 ms` | **`1,053.4` mean / `1,439.5` peak** | **`4.64 ms/r`** | — |
-| **`32K`** | `K8V8` (default) | `58,949` | `0.56 s` | `5.53 ms` | `589.1` med / `612.0` max | `4.99 ms/r` | — |
-| **`64K`** | `K8V8` (default) | **`61,244`** | **`1.06 s`** | `5.28 ms` | `525.9` med / `560+` max | **`4.87 ms/r`** | **PASS** |
-| **`128K`** | `K8V8` (default) | `58,818` | `2.23 s` | `5.70 ms` | `507.0` med / `523.4` max | `4.96 ms/r` | — |
-| **`256K`** | `K8V8` (default) | `56,944` | `4.60 s` | `5.88 ms` | **`532.3`** (`T=1` `joint_longctx`) | `5.26 ms/r` | **1 / 1 PASS** |
-| **`512K`** | `K8V8` (default) | **`53,000`** | `9.89 s` | `6.54 ms` | **`610.6`** (`v1prefix`) / `422–448` prose | **`5.39 ms/r`** | **3 / 3 PASS** |
-| **`1M` (`1,032K`)** | **`K4V4` (`--k4v4-only-kv`)** | **`47,177`** | **`21.8 s`** | **`7.79 ms`** | **`458.4 – 483.3`** | **`5.81 – 5.94 ms/r`** | **3 / 3 PASS** |
-| **`1M` (`1,032K`)** | `K8V8` Host (`--cold-kv`) | `4,075` | `253.2 s` | — | `118.1` | `22.01 ms/r` | — |
+| **Short (`<128`t)** | `K8V8` (default) | — | **`20.7–27.3 ms`** | **`4.34–4.47 ms`** | **`954–988` 6-prompt mean / `1,464.4` peak** | **`4.38–4.46 ms/r`** | — |
+| **`1K`** (`1,018`t) | `K8V8` (default) | **`25,183`** | **`40.4 ms`** | **`4.44 ms`** | **`1,057.9` cold / `1,212.6` warm** | **`4.65 ms/r`** | **PASS** |
+| **`32K`** (`32,116`t) | `K8V8` (default) | **`62,381`** | **`0.515 s`** | **`4.59 ms`** | **`690.0` cold / `673.1` warm** | **`4.53 ms/r`** | **PASS** |
+| **`64K`** (`64,900`t) | `K8V8` (default) | **`63,621`** | **`1.020 s`** | `5.75 ms` | **`816.4` cold / `813.6` warm** | **`4.75 ms/r`** | **PASS** |
+| **`128K`** (`130,575`t) | `K8V8` (default) | **`63,491`** | **`2.057 s`** | **`4.72 ms`** | **`623.2` cold / `848.1` warm** | **`4.56 ms/r`** | **PASS** |
+| **`256K`** (`260,449`t) | `K8V8` (default) | **`61,833`** | **`4.212 s`** | **`5.07 ms`** | **`917.5` cold / `747.7` warm** | **`4.98 ms/r`** | **PASS** |
+| **`512K`** (`509,714`t) | `K8V8` (default) | **`58,639`** | **`8.693 s`** | **`5.93 ms`** | **`674.2`** (`v1prefix`) / **`659.9`** (`joint`) | **`4.75–4.85 ms/r`** | **3 / 3 PASS** |
+| **`1M`** (`1,020,229`t) | **`K4V4` (`--k4v4-only-kv`)** | **`53,165`** | **`19.190 s`** | **`7.29 ms`** | **`733.3` cold / `751.2` warm** | **`4.99 ms/r`** | **3 / 3 PASS** |
+| **`1M`** (`1,020,229`t) | **`K4V4` + DEFECT `2.0 BPE`** *(opt-in)* | **`53,504`** | **`19.068 s`** | **`6.70 ms`** | **`654.7` cold / `655.5` warm** (`-254 MiB`) | **`4.76–4.89 ms/r`** | **3 / 3 PASS** |
+| **`1M`** (`1,032K`) | `K8V8` Host (`--cold-kv`) | `4,075` | `253.2 s` | — | `118.1` | `22.01 ms/r` | — |
 
 #### `Loop-2` (`--loop-depth 2 --loop-dir <adapter_dir> --k4v4-only-kv`, Optional 2-Pass Recurrent Refinement)
 
@@ -152,7 +155,7 @@ Phylotic targets **NVIDIA Blackwell (`sm_120a`)** native instructions (`NVFP4` `
 
 | GPU Tier | VRAM | Recommended Preset | Verified / Expected Context | Status |
 |---|---:|---|---|---|
-| **RTX 5090 (`32 GB` Desktop)** | `32 GB` | `--preset 32gb` (`K8V8`) or `--preset 1m` (`K4V4`) | `512K` `K8V8` (default lossless) / **`768K–1M` `K4V4`** | **Primary — Fully Verified** (`61.2K pp/s`, `4.64 ms/r`, `131/154`) |
+| **RTX 5090 (`32 GB` Desktop)** | `32 GB` | `--preset 32gb` (`K8V8`) or `--preset 1m` (`K4V4`) | `512K` `K8V8` (default lossless) / **`768K–1M` `K4V4`** | **Primary — Fully Verified** (`63.6K pp/s`, `4.38 ms/r`, `131/154`) |
 | **RTX 5090 (`24 GB` Laptop)** | `24 GB` | `--preset 24gb` (`--k4v4-only-kv --prefill-chunk 4096`) | **`256K` GPU-resident** (`22.99 GiB` total) | **VRAM Budget Verified** (`22.99 GiB` peak on `sm_120a`) |
 | **RTX PRO 6000 Blackwell** | `96 GB` | `--max-ctx 1064960` (`K8V8`, full `1M` lossless) | **`1M+` `K8V8` Lossless** (+ optional VRAM-resident PLE) | **Supported (`sm_120a`)** — same binary |
 | **Ada (`sm_89`) / Ampere (`sm_86`)** | `24 GB` | *Not currently supported* | — | Requires native Blackwell `sm_120a` `NVFP4`/`FP8` PTX |
@@ -173,7 +176,7 @@ phylotic-server \
   --drafter qwen4-35b-a3b-mdd-dmtp-b16-joint-longctx.jane \
   --loop-depth 1 --max-ctx 524288 --port 8099
 
-# 768K-1M Context 100% GPU-Resident (32 GB RTX 5090, K4V4)
+# 768K-1M Context 100% GPU-Resident (32 GB RTX 5090, K4V4; add --defect-kidx-codebook <file.bin> for opt-in 2.0 BPE DEFECT indexer, -254 MiB VRAM & 4.76 ms/r)
 phylotic-server \
   --model qwen4-35b-a3b-mdd.jane \
   --ple-df11 qwen4-35b-a3b-mdd-ple-df11.bin \
@@ -187,7 +190,7 @@ phylotic-server \
   --drafter qwen4-35b-a3b-mdd-dmtp-b16-joint-longctx.jane \
   --loop-depth 1 --k4v4-only-kv --prefill-chunk 4096 --max-ctx 262144 --port 8099
 
-# High-burst speculative tuning preset (4.64 ms/r, 1,053+ mean / 1,439 peak)
+# High-burst speculative tuning preset (4.38 ms/r, 1,058–1,213 t/s @ 1K / 1,464 peak)
 OPTC_DMTP_SPEC_CONF_TAU=0.35 OPTC_DMTP_ADAPTIVE_B=0 phylotic-server ...
 ```
 
@@ -217,16 +220,16 @@ See the complete step-by-step guide, quantization layouts (`NVFP4`, `FP8-E4M3`, 
 - **Blackwell `sm_120a` Custom Kernel Suite (`kernels/*.cuh`, `0B` Register Spills):**
   - `865 TOPS` zero-overflow FP8-E4M3 Prefill TC (`fp8_prefill_u3.cuh`)
   - `1,620 GB/s` 1-kernel pipelined `NVFP4` MoE + Register-Direct `SK=4` TC Router (`moe_nvfp4_bf16tc_decode.cuh`, `router_topk_sort.cuh`)
-  - `1,504 GB/s` persistent `BK=256 LDG.256` H64-INT6 LM-Head (`lm_head_int6_g32.cuh`)
-  - `3.0×` Tensor Core `K8V8` & `-62%` Tensor Core `K4V4` Split-K FlashDecode + `7.7×` INT8 Indexer (`qsa_flash_decode.cuh`, `qsa_k4v4.cuh`, `qsa_rows_int8.cuh`)
-  - Unified 8-lane `LDG.256` GDN Spec-RO + `2.1×` Multi-CTA `170`-SM GDN Conv1D (`gdn_step_fused.cuh`, `ple_embed_conv.cuh`)
-  - `864 us` CUDA-Graph `5L DMTP B=16` Drafter + `SAM K=63` Suffix Automaton (`drafter_dmtp.hpp`, `session_sam.hpp`)
+  - `1,630+ GB/s` (`99.2%` roof) persistent `BK=256 LDG.256` balanced-grid H64-INT6 LM-Head (`lm_head_int6_g32.cuh`)
+  - Zero-KV-SMEM `LDG.256` `K8V8` & `K4V4` Sparse Flash Prefill/Decode + `9+7`-bit `LDG.256` `ATOMS.POPC` QSA Top-K (`2.76–3.12×` @ `1M`) + opt-in `2.0 BPE` Uniform-4b DEFECT-`K_idx` (`qsa_flash_decode.cuh`, `qsa_k4v4.cuh`, `qsa_rows_int8.cuh`, `qwen4_exact_ops.cuh`)
+  - Unified 8-lane `LDG.256` GDN Spec-RO + `S1||S2` Prefill Overlap + `2.1×` Multi-CTA `170`-SM GDN Conv1D (`gdn_step_fused.cuh`, `ple_embed_conv.cuh`)
+  - `864 us` CUDA-Graph `5L DMTP B=16` Drafter + `Commit||Draft` Overlap + Async Pinned Prefix Checkpoint (`20.7 ms` short cold TTFT) + `SAM K=63` Suffix Automaton (`drafter_dmtp.hpp`, `session_sam.hpp`)
 
 ---
 
 ## Near-Term Backlog & Roadmap Toward `2,000+ tok/s`
 
-With our core 40-layer target verify pass now operating near hardware roofline (`4.54–4.64 ms/r`), our active near-term backlog focuses on benchmark depth, model coverage, community governance, and pushing lossless throughput even further:
+With our core 40-layer target verify pass now operating at `4.38 ms/r` (`1K`) and `4.76–4.99 ms/r` (`1M`), our active near-term backlog focuses on benchmark depth, model coverage, community governance, and pushing lossless throughput even further:
 
 1. **Full Standard Quality Benchmarks:** Run and publish full `AIME 2024 + 2025`, full `GPQA Diamond (198)`, and full `LiveCodeBench v6` scorecards on `Qwen4-35B-A3B-MDD` (`K8V8`) directly in this README.
 2. **Public Contributions & Maintainer Governance:** Define PR/issue expectations, review gates, and `CONTRIBUTING.md` guidelines for external contributors.
