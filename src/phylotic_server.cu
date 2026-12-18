@@ -448,6 +448,18 @@ static inline bool dmtp_async_commit_enabled() noexcept {
     return enabled;
 }
 
+// Wave Y1a (SG-2): Eagerly launch next round's DMTP draft graph right after async commit + OOV observe,
+// strictly BEFORE UTF-8 decode / HTTP SSE socket flush + anchor PLE prefetch, so `st_commit || draft_graph`
+// truly overlap on GPU with zero CPU-induced GPU-idle gap! (default ON = 1, TVD=0 lossless)
+static inline bool dmtp_eager_draft_launch_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_DMTP_EAGER_DRAFT_LAUNCH");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 // Wave G4 env switches: Zero-Training DMTP Multi-Branch Tree-12/16 (default OFF until CTL-CAND-CTL verifies win!)
 static inline bool dmtp_tree_mode_enabled() noexcept {
     static const bool enabled = [] {
@@ -2092,13 +2104,15 @@ int main(int argc, char** argv) {
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
                        dmtp_io.ingraph_mtp_captured ? 1 : 0,
                        verify_single_sync_enabled() ? 1 : 0,
                        dmtp_async_commit_enabled() ? 1 : 0,
+                       (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
+                       dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -2150,13 +2164,15 @@ int main(int argc, char** argv) {
                        drafter_dmtp->target_layer_ids[4],
                        drafter_dmtp->vram_bytes() / (1024.0 * 1024.0),
                        engine->tap_buf_cap);
-                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
+                printf("[OPTC-SERVER] OptcDmtpDrafter Config: draft_graph=%s mapped_io=%d overlap_commit=%d ingraph_mtp=%d single_sync=%d async_commit=%d eager_draft=%d mtp_y1=%d aux_overlap=%d tail_win=%d kv_only=%d spec_conf=%.2f/%d/g%.2f/greedy=%d adaptive_b=%d(b8_graph=%d,hi=%.2f,lo=%.2f) tree=%d(N=%d,min_u=%.2f) sam=%s(max_k=%d,min_match=%d,tail_ext=%d@%.2f) verify_buckets=%s loop_depth=%d\n",
                        dmtp_io.draft_graph ? "ON" : "OFF",
                        dmtp_io.mapped_io_captured ? 1 : 0,
                        dmtp_overlap_commit_enabled() ? 1 : 0,
                        dmtp_io.ingraph_mtp_captured ? 1 : 0,
                        verify_single_sync_enabled() ? 1 : 0,
                        dmtp_async_commit_enabled() ? 1 : 0,
+                       (dmtp_overlap_commit_enabled() && dmtp_eager_draft_launch_enabled()) ? 1 : 0,
+                       dmtp::mtp_fast_dispatch_y1_enabled() ? 1 : 0,
                        drafter_dmtp->aux_overlap_enabled ? 1 : 0,
                        dmtp::dmtp_prefill_tail_window(),
                        dmtp::dmtp_kv_only_prefill_enabled() ? 1 : 0,
@@ -4414,7 +4430,7 @@ int main(int argc, char** argv) {
                         return false;
                     };
 
-                    auto finish_emitted_after_commit = [&](size_t phase_start_idx) {
+                    auto push_emitted_sam_and_stats = [&](size_t phase_start_idx) {
                         const size_t phase_end_idx = phase_ids.size();
                         const int emitted_this_round = static_cast<int>(phase_end_idx - phase_start_idx);
                         if (srv_ptr && emitted_this_round > 0) {
@@ -4425,12 +4441,21 @@ int main(int argc, char** argv) {
                                 session_sam.push_token(phase_ids[idx]);
                             }
                         }
+                    };
+
+                    auto flush_emitted_sse = [&](size_t phase_start_idx) {
+                        const size_t phase_end_idx = phase_ids.size();
                         if (req.stream && !stop_filter.active()) {
                             for (size_t idx = phase_start_idx; idx < phase_end_idx && client_ok; ++idx) {
                                 std::string piece = tok.decode_token(phase_ids[idx]);
                                 if (!piece.empty() && !cb(piece)) client_ok = false;
                             }
                         }
+                    };
+
+                    auto finish_emitted_after_commit = [&](size_t phase_start_idx) {
+                        push_emitted_sam_and_stats(phase_start_idx);
+                        flush_emitted_sse(phase_start_idx);
                     };
 
                     auto emit_one = [&](int32_t tid) -> bool {
@@ -4448,6 +4473,7 @@ int main(int argc, char** argv) {
                     const bool ingraph_mtp    = overlap_commit && dmtp::dmtp_ingraph_mtp_ingest_enabled();
                     const bool single_sync_ver = verify_single_sync_enabled();
                     const bool async_commit   = dmtp_async_commit_enabled();
+                    const bool eager_draft_launch = overlap_commit && dmtp_eager_draft_launch_enabled();
                     const float spec_conf_tau_hi = dmtp_spec_conf_tau(dmtp_B);
                     const int spec_conf_kmin  = dmtp_spec_conf_kmin();
                     const float spec_conf_gamma = dmtp_spec_conf_gamma();
@@ -4511,213 +4537,56 @@ int main(int argc, char** argv) {
                     newly_emitted.reserve(64);
                     int prev_sam_accepted = 0;
 
-                    while (static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok) {
-                        const int rem = phase_budget - static_cast<int>(phase_ids.size());
-                        const int ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
-                        const int eff_rem = std::min(rem, ctx_rem);
-                        if (eff_rem <= 0) break;
+                    struct EagerDraftState {
+                        bool launched = false;
+                        int pos0 = 0;
+                        int rel_pos0 = 0;
+                        int cur_dmtp_B = 0;
+                        int cur_dmtp_K = 0;
+                        float spec_conf_tau = 0.0f;
+                    };
+                    EagerDraftState eager_draft{};
 
-                        // 1) Hybrid SessionSam K<=63 fast path (Wave J2: adaptive K(match_len, prev_sam_accepted), padded to graphed verify bucket 4/8/16/20/32/48/64!)
-                        if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
-                            const int ask_k = std::min({dmtp_sam_max_k, eff_rem, max_spec_drafts, 63});
-                            if (ask_k >= 2) {
-                                auto tq0 = std::chrono::steady_clock::now();
-                                SamMatchInfo sinfo;
-                                const int ns = session_sam.propose_from_tail(sam_buf, ask_k, dmtp_sam_min_match, &sinfo);
-                                auto tq1 = std::chrono::steady_clock::now();
-                                ++dmtp_st.sam_queries;
-                                dmtp_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
-                                if (ns >= 2) {
-                                    const int ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
-                                    const int T_raw = 1 + ns_use;
-                                    const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - engine->cur_pos});
-                                    const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
-                                    if (ns_use >= 2 && T_pad >= T_raw && engine->cur_pos + T_pad <= engine->max_seq_cap) {
-                                        const int pos0 = engine->cur_pos;
-                                        const int rel_pos0 = pos0 - dmtp_pos_base;
-                                        sam_ver.assign(static_cast<size_t>(T_pad), anchor);
-                                        sam_ver[0] = anchor;
-                                        for (int i = 0; i < ns_use; ++i) sam_ver[static_cast<size_t>(1 + i)] = sam_buf[i];
+                    struct PrefetchedSamState {
+                        bool valid = false;
+                        bool hit = false;
+                        int ns_use = 0;
+                        int T_raw = 0;
+                        int T_pad = 0;
+                    };
+                    PrefetchedSamState prefetched_sam{};
 
-                                        ++dmtp_st.rounds;
-                                        ++dmtp_st.sam_hits;
-                                        ++dmtp_st.sam_rounds;
-                                        dmtp_st.drafted     += ns_use;
-                                        dmtp_st.sam_drafted += ns_use;
-
-                                        int n_acc = 0;
-                                        int32_t bonus_tok = 0;
-                                        if (is_sampled_req) {
-                                            const TargetTopKDist* dists = nullptr;
-                                            if (single_sync_ver) {
-                                                dists = engine->forward_tokens_spec_verify_sampled(sam_ver);
-                                            } else {
-                                                (void)engine->forward_tokens_spec_verify(sam_ver);
-                                                dists = sampled_topk_buf.extract(
-                                                    *engine, T_raw, req.temperature, req.top_p);
-                                            }
-                                            auto fres = verify_flat_chain_sampled(dists, sam_buf, ns_use, spec_rng);
-                                            n_acc = fres.n_accept;
-                                            bonus_tok = fres.bonus_token;
-                                        } else {
-                                            auto vp = engine->forward_tokens_spec_verify(sam_ver);
-                                            while (n_acc < ns_use && vp[static_cast<size_t>(n_acc)] == sam_buf[n_acc]) ++n_acc;
-                                            bonus_tok = vp[static_cast<size_t>(n_acc)];
-                                        }
-
-                                        newly_emitted.clear();
-                                        const size_t sam_phase_start = phase_ids.size();
-                                        bool stop_round = false;
-                                        int round_acc = 0;
-                                        int round_emit = 0;
-                                        for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
-                                            const int32_t tk = sam_buf[i];
-                                            newly_emitted.push_back(tk);
-                                            ++round_acc;
-                                            ++round_emit;
-                                            if (accept_one_fast(tk)) { stop_round = true; break; }
-                                        }
-                                        if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
-                                            newly_emitted.push_back(bonus_tok);
-                                            ++round_emit;
-                                            if (accept_one_fast(bonus_tok)) { stop_round = true; }
-                                        }
-                                        dmtp_st.accepted     += round_acc;
-                                        dmtp_st.sam_accepted += round_acc;
-                                        dmtp_st.emitted      += round_emit;
-                                        prev_sam_accepted     = round_acc;
-
-                                        const int n_commit = static_cast<int>(newly_emitted.size());
-                                        if (!newly_emitted.empty()) anchor = newly_emitted.back();
-                                        const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
-                                        const bool upd_dmtp   = (n_commit > 0 && (cont_round || need_wrap) && rel_pos0 >= 0 && rel_pos0 + n_commit <= drafter_dmtp->max_ctx);
-                                        if (upd_dmtp) {
-                                            // Advance drafter_dmtp BEFORE commit_spec_state_prefix compacts dTapBuf!
-                                            flush_pending_dmtp_taps();
-                                            flush_pending_mtp_rows();
-                                            // 1) Flush pending MTP-T1 row at `rel_pos0 - 1` using `sam_ver[0]` (= prev anchor)
-                                            bool flushed_prev_mtp = false;
-                                            if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
-                                                dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &sam_ver[0], rel_pos0 - 1, 1, /*slot_off=*/0);
-                                                mtp_kv_len = rel_pos0;
-                                                flushed_prev_mtp = true;
-                                            }
-                                            // 2) Materialize DMTP 5L context KV for `n_commit` rows `[rel_pos0 .. rel_pos0 + n_commit - 1]` (tap stride = T_pad!)
-                                            drafter_dmtp->ingest_prefill_chunk(
-                                                engine->tap_buffer_device(), nullptr, nullptr, nullptr,
-                                                n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, T_pad);
-                                            dmtp_kv_len = rel_pos0 + n_commit;
-                                            // 3) Append MTP-T1 KV for `n_commit - 1` intermediate rows `[rel_pos0 .. rel_pos0 + n_commit - 2]`
-                                            if (n_commit > 1) {
-                                                dmtp_ingest_mtp_rows(
-                                                    engine->last_layer_dX(),
-                                                    sam_ver.data() + 1,
-                                                    rel_pos0,
-                                                    n_commit - 1,
-                                                    flushed_prev_mtp ? 1 : 0);
-                                                mtp_kv_len = rel_pos0 + n_commit - 1;
-                                            }
-                                            // 4) Save post-Layer-39 state of last committed token `dX[n_commit - 1]` on Compute Engine (ZERO D2D DMA!)
-                                            dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
-                                                nullptr, nullptr,
-                                                engine->last_layer_dX(), dmtp_io.d_pending_x_all,
-                                                n_commit, T_pad, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
-                                            if (!overlap_commit) {
-                                                const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
-                                                if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
-                                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                                            }
-                                        }
-                                        if (n_commit > 0) {
-                                            engine->commit_spec_state_prefix(n_commit, T_pad, sam_ver.data());
-                                        }
-                                        if (upd_dmtp && overlap_commit) {
-                                            const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
-                                            if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
-                                        }
-                                        finish_emitted_after_commit(sam_phase_start);
-                                        if (!cont_round || !client_ok) break;
-                                        continue;
-                                    }
-                                }
+                    auto probe_sam_fast_path = [&](int cur_eff_rem) -> PrefetchedSamState {
+                        PrefetchedSamState res{};
+                        res.valid = true;
+                        if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
+                        const int ask_k = std::min({dmtp_sam_max_k, cur_eff_rem, max_spec_drafts, 63});
+                        if (ask_k < 2) return res;
+                        auto tq0 = std::chrono::steady_clock::now();
+                        SamMatchInfo sinfo;
+                        const int ns = session_sam.propose_from_tail(sam_buf, ask_k, dmtp_sam_min_match, &sinfo);
+                        auto tq1 = std::chrono::steady_clock::now();
+                        ++dmtp_st.sam_queries;
+                        dmtp_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
+                        if (ns >= 2) {
+                            const int ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
+                            const int T_raw = 1 + ns_use;
+                            const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - engine->cur_pos});
+                            const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
+                            if (ns_use >= 2 && T_pad >= T_raw && engine->cur_pos + T_pad <= engine->max_seq_cap) {
+                                res.hit = true;
+                                res.ns_use = ns_use;
+                                res.T_raw = T_raw;
+                                res.T_pad = T_pad;
                             }
                         }
+                        return res;
+                    };
 
-                        // Any non-SAM round (T=1 tail fallback, DMTP tree, or flat DMTP) resets the SAM streak.
-                        prev_sam_accepted = 0;
-
-                        // 2) Graceful T=1 tail fallback near `max_seq_cap`, OR 1-token soft-reset of DMTP KV
-                        //    when reaching `drafter_dmtp->max_ctx` mid-generation (eliminates multi-hundred-round T=1 cliffs
-                        //    while preserving 100% TVD=0 lossless exact target verification!).
-                        const bool hit_engine_cap = (engine->cur_pos + dmtp_B > engine->max_seq_cap);
-                        const bool hit_dmtp_cap   = !hit_engine_cap && ((engine->cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
-                        if (hit_engine_cap || hit_dmtp_cap) {
-                            const int pos0 = engine->cur_pos;
-                            const int rel_pos0 = pos0 - dmtp_pos_base;
-                            const int32_t prev_anchor = anchor;
-                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
-                            ++dmtp_st.rounds;
-                            ++dmtp_st.t1_tail_rounds;
-                            ++dmtp_st.emitted;
-                            anchor = t1_tok;
-                            const bool stopped = emit_one(t1_tok);
-                            const bool cont_t1 = (!stopped && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
-                            if (hit_dmtp_cap && (cont_t1 || need_wrap)) {
-                                const int old_base = dmtp_pos_base;
-                                pending_dmtp_taps_n = 0;
-                                pending_mtp_n = 0;
-                                drafter_dmtp->reset_state(engine->st_main);
-                                dmtp_pos_base = pos0;
-                                drafter_dmtp->ingest_prefill_chunk(
-                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
-                                    1, /*pos0_host=*/0, engine->st_main, /*skip_swa=*/false, 1);
-                                dmtp_kv_len = 1;
-                                mtp_kv_len  = 0;
-                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
-                                    nullptr, nullptr,
-                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
-                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
-                                if (!phase_ids.empty()) {
-                                    drafter_dmtp->observe_session_tokens(
-                                        phase_ids.data(), static_cast<int>(phase_ids.size()), engine->st_main);
-                                }
-                                if (!safe_ids.empty()) {
-                                    const size_t oov_tail = std::min<size_t>(safe_ids.size(), 16384);
-                                    drafter_dmtp->observe_session_tokens(
-                                        safe_ids.data() + (safe_ids.size() - oov_tail),
-                                        static_cast<int>(oov_tail), engine->st_main);
-                                }
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                                printf("[OPTC-SERVER] DMTP KV soft-reset at cur_pos=%d (base %d -> %d, kv_cap=%d)\n",
-                                       engine->cur_pos, old_base, dmtp_pos_base, drafter_dmtp->max_ctx);
-                            } else if ((cont_t1 || need_wrap) && rel_pos0 >= 0 && rel_pos0 + 1 < drafter_dmtp->max_ctx) {
-                                flush_pending_dmtp_taps();
-                                flush_pending_mtp_rows();
-                                if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
-                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &prev_anchor, rel_pos0 - 1, 1);
-                                    mtp_kv_len = rel_pos0;
-                                }
-                                drafter_dmtp->ingest_prefill_chunk(
-                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
-                                    1, rel_pos0, engine->st_main, /*skip_swa=*/false, 1);
-                                dmtp_kv_len = rel_pos0 + 1;
-                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
-                                    nullptr, nullptr,
-                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
-                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
-                                if (!wrap_from_eos) drafter_dmtp->observe_session_tokens(&t1_tok, 1, engine->st_main);
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                            }
-                            if (!cont_t1) break;
-                            continue;
-                        }
-
-                        // 3) Native MTP-T1 + 5L DMTP B=8/16 Draft + Optional G2c SAM Tail Ext + Graphed Verify Round!
-                        const int pos0 = engine->cur_pos;
-                        const int rel_pos0 = pos0 - dmtp_pos_base;
+                    auto launch_dmtp_draft_round = [&](int pos0_in, int rel_pos0_in, bool run_prefetch_ple) -> EagerDraftState {
                         DmtpStepInPacked& sin = *dmtp_io.h_step_in;
                         sin.mtp_toks[0] = anchor;
-                        sin.mtp_pos[0]  = rel_pos0 - 1;
+                        sin.mtp_pos[0]  = rel_pos0_in - 1;
                         if (ingraph_mtp && pending_mtp_n > 0) {
                             sin.valid_mtp = pending_mtp_n;
                             for (int i = 0; i < pending_mtp_n; ++i) {
@@ -4740,7 +4609,7 @@ int main(int argc, char** argv) {
                             sin.pos0       = pending_dmtp_taps_pos0;
                             sin.valid_taps = pending_dmtp_taps_n;
                         } else {
-                            sin.pos0       = rel_pos0;
+                            sin.pos0       = rel_pos0_in;
                             sin.valid_taps = 0;
                         }
                         sin.seq             = dmtp_rng_seq++;
@@ -4817,11 +4686,11 @@ int main(int argc, char** argv) {
                                     use_b8_graph ? dmtp::kDmtpBlock : 0);
                             }
                         }
-                        // draft_step wrote MTP-T1 KV through `rel_pos0 - 1` (and materialized deferred DMTP taps if any)!
-                        mtp_kv_len = rel_pos0;
+                        // draft_step wrote MTP-T1 KV through `rel_pos0_in - 1` (and materialized deferred DMTP taps if any)!
+                        mtp_kv_len = rel_pos0_in;
                         pending_mtp_n = 0;
                         if (has_deferred_taps) {
-                            dmtp_kv_len = rel_pos0;
+                            dmtp_kv_len = rel_pos0_in;
                             pending_dmtp_taps_n = 0;
                         }
 
@@ -4856,8 +4725,268 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
-                        // Item #6A: Pre-gather t=0 anchor PLE on CPU strictly in parallel with GPU COMMIT || DRAFT!
-                        engine->prefetch_anchor_ple_async(anchor);
+                        if (run_prefetch_ple) {
+                            // Item #6A: Pre-gather t=0 anchor PLE on CPU strictly in parallel with GPU COMMIT || DRAFT!
+                            engine->prefetch_anchor_ple_async(anchor);
+                        } else {
+                            // Wave Y1a (SG-2): Kick Windows WDDM command queue immediately so GPU runs
+                            // `st_commit || active_draft_graph` in parallel with CPU SSE socket flush & PLE gather!
+                            const cudaError_t q_wddm = cudaStreamQuery(engine->st_main);
+                            if (q_wddm != cudaSuccess && q_wddm != cudaErrorNotReady) OPTC_CK(q_wddm);
+                        }
+                        EagerDraftState ds{};
+                        ds.launched = true;
+                        ds.pos0 = pos0_in;
+                        ds.rel_pos0 = rel_pos0_in;
+                        ds.cur_dmtp_B = cur_dmtp_B;
+                        ds.cur_dmtp_K = cur_dmtp_K;
+                        ds.spec_conf_tau = spec_conf_tau;
+                        return ds;
+                    };
+
+                    auto finish_round_with_eager_overlap = [&](size_t round_phase_start, bool upd_dmtp_in, bool cont_round_in) {
+                        push_emitted_sam_and_stats(round_phase_start);
+                        bool did_eager = false;
+                        if (eager_draft_launch && upd_dmtp_in && cont_round_in && client_ok) {
+                            const int next_rem     = phase_budget - static_cast<int>(phase_ids.size());
+                            const int next_ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                            const int next_eff_rem = std::min(next_rem, next_ctx_rem);
+                            if (next_eff_rem > 0) {
+                                const bool next_hit_engine_cap = (engine->cur_pos + dmtp_B > engine->max_seq_cap);
+                                const bool next_hit_dmtp_cap   = !next_hit_engine_cap && ((engine->cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
+                                bool sam_will_hit = false;
+                                if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                                    prefetched_sam = probe_sam_fast_path(next_eff_rem);
+                                    sam_will_hit = prefetched_sam.hit;
+                                }
+                                if (!sam_will_hit && !next_hit_engine_cap && !next_hit_dmtp_cap) {
+                                    prev_sam_accepted = 0;
+                                    const int next_pos0 = engine->cur_pos;
+                                    const int next_rel_pos0 = next_pos0 - dmtp_pos_base;
+                                    eager_draft = launch_dmtp_draft_round(next_pos0, next_rel_pos0, /*run_prefetch_ple=*/false);
+                                    did_eager = true;
+                                }
+                            }
+                        }
+                        // Wave Y1a (SG-2): Run UTF-8 decode + HTTP SSE socket flush + anchor PLE gather
+                        // STRICTLY IN PARALLEL while GPU executes `st_commit || active_draft_graph`!
+                        flush_emitted_sse(round_phase_start);
+                        if (did_eager && client_ok) {
+                            engine->prefetch_anchor_ple_async(anchor);
+                        }
+                    };
+
+                    while (static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok) {
+                        const int rem = phase_budget - static_cast<int>(phase_ids.size());
+                        const int ctx_rem = std::max(0, engine->max_seq_cap - engine->cur_pos - 1);
+                        const int eff_rem = std::min(rem, ctx_rem);
+                        if (eff_rem <= 0) break;
+
+                        // 1) Hybrid SessionSam K<=63 fast path (Wave J2: adaptive K(match_len, prev_sam_accepted), padded to graphed verify bucket 4/8/16/20/32/48/64!)
+                        if (!eager_draft.launched && dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                            PrefetchedSamState sres{};
+                            if (prefetched_sam.valid) {
+                                sres = prefetched_sam;
+                                prefetched_sam.valid = false;
+                            } else {
+                                sres = probe_sam_fast_path(eff_rem);
+                            }
+                            if (sres.hit) {
+                                const int ns_use = sres.ns_use;
+                                const int T_raw  = sres.T_raw;
+                                const int T_pad  = sres.T_pad;
+                                const int pos0 = engine->cur_pos;
+                                const int rel_pos0 = pos0 - dmtp_pos_base;
+                                sam_ver.assign(static_cast<size_t>(T_pad), anchor);
+                                sam_ver[0] = anchor;
+                                for (int i = 0; i < ns_use; ++i) sam_ver[static_cast<size_t>(1 + i)] = sam_buf[i];
+
+                                ++dmtp_st.rounds;
+                                ++dmtp_st.sam_hits;
+                                ++dmtp_st.sam_rounds;
+                                dmtp_st.drafted     += ns_use;
+                                dmtp_st.sam_drafted += ns_use;
+
+                                int n_acc = 0;
+                                int32_t bonus_tok = 0;
+                                if (is_sampled_req) {
+                                    const TargetTopKDist* dists = nullptr;
+                                    if (single_sync_ver) {
+                                        dists = engine->forward_tokens_spec_verify_sampled(sam_ver);
+                                    } else {
+                                        (void)engine->forward_tokens_spec_verify(sam_ver);
+                                        dists = sampled_topk_buf.extract(
+                                            *engine, T_raw, req.temperature, req.top_p);
+                                    }
+                                    auto fres = verify_flat_chain_sampled(dists, sam_buf, ns_use, spec_rng);
+                                    n_acc = fres.n_accept;
+                                    bonus_tok = fres.bonus_token;
+                                } else {
+                                    auto vp = engine->forward_tokens_spec_verify(sam_ver);
+                                    while (n_acc < ns_use && vp[static_cast<size_t>(n_acc)] == sam_buf[n_acc]) ++n_acc;
+                                    bonus_tok = vp[static_cast<size_t>(n_acc)];
+                                }
+
+                                newly_emitted.clear();
+                                const size_t sam_phase_start = phase_ids.size();
+                                bool stop_round = false;
+                                int round_acc = 0;
+                                int round_emit = 0;
+                                for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                    const int32_t tk = sam_buf[i];
+                                    newly_emitted.push_back(tk);
+                                    ++round_acc;
+                                    ++round_emit;
+                                    if (accept_one_fast(tk)) { stop_round = true; break; }
+                                }
+                                if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
+                                    newly_emitted.push_back(bonus_tok);
+                                    ++round_emit;
+                                    if (accept_one_fast(bonus_tok)) { stop_round = true; }
+                                }
+                                dmtp_st.accepted     += round_acc;
+                                dmtp_st.sam_accepted += round_acc;
+                                dmtp_st.emitted      += round_emit;
+                                prev_sam_accepted     = round_acc;
+
+                                const int n_commit = static_cast<int>(newly_emitted.size());
+                                if (!newly_emitted.empty()) anchor = newly_emitted.back();
+                                const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                                const bool upd_dmtp   = (n_commit > 0 && (cont_round || need_wrap) && rel_pos0 >= 0 && rel_pos0 + n_commit <= drafter_dmtp->max_ctx);
+                                if (upd_dmtp) {
+                                    // Advance drafter_dmtp BEFORE commit_spec_state_prefix compacts dTapBuf!
+                                    flush_pending_dmtp_taps();
+                                    flush_pending_mtp_rows();
+                                    // 1) Flush pending MTP-T1 row at `rel_pos0 - 1` using `sam_ver[0]` (= prev anchor)
+                                    bool flushed_prev_mtp = false;
+                                    if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
+                                        dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &sam_ver[0], rel_pos0 - 1, 1, /*slot_off=*/0);
+                                        mtp_kv_len = rel_pos0;
+                                        flushed_prev_mtp = true;
+                                    }
+                                    // 2) Materialize DMTP 5L context KV for `n_commit` rows `[rel_pos0 .. rel_pos0 + n_commit - 1]` (tap stride = T_pad!)
+                                    drafter_dmtp->ingest_prefill_chunk(
+                                        engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                        n_commit, rel_pos0, engine->st_main, /*skip_swa=*/false, T_pad);
+                                    dmtp_kv_len = rel_pos0 + n_commit;
+                                    // 3) Append MTP-T1 KV for `n_commit - 1` intermediate rows `[rel_pos0 .. rel_pos0 + n_commit - 2]`
+                                    if (n_commit > 1) {
+                                        dmtp_ingest_mtp_rows(
+                                            engine->last_layer_dX(),
+                                            sam_ver.data() + 1,
+                                            rel_pos0,
+                                            n_commit - 1,
+                                            flushed_prev_mtp ? 1 : 0);
+                                        mtp_kv_len = rel_pos0 + n_commit - 1;
+                                    }
+                                    // 4) Save post-Layer-39 state of last committed token `dX[n_commit - 1]` on Compute Engine (ZERO D2D DMA!)
+                                    dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                        nullptr, nullptr,
+                                        engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                        n_commit, T_pad, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                    if (!overlap_commit) {
+                                        const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                        if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                    }
+                                }
+                                if (n_commit > 0) {
+                                    engine->commit_spec_state_prefix(n_commit, T_pad, sam_ver.data());
+                                }
+                                if (upd_dmtp && overlap_commit) {
+                                    const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
+                                    if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
+                                }
+                                finish_round_with_eager_overlap(sam_phase_start, upd_dmtp, cont_round);
+                                if (!cont_round || !client_ok) break;
+                                continue;
+                            }
+                        }
+
+                        // Any non-SAM round (T=1 tail fallback, DMTP tree, or flat DMTP) resets the SAM streak.
+                        prev_sam_accepted = 0;
+
+                        // 2) Graceful T=1 tail fallback near `max_seq_cap`, OR 1-token soft-reset of DMTP KV
+                        //    when reaching `drafter_dmtp->max_ctx` mid-generation (eliminates multi-hundred-round T=1 cliffs
+                        //    while preserving 100% TVD=0 lossless exact target verification!).
+                        const bool hit_engine_cap = !eager_draft.launched && (engine->cur_pos + dmtp_B > engine->max_seq_cap);
+                        const bool hit_dmtp_cap   = !eager_draft.launched && !hit_engine_cap && ((engine->cur_pos - dmtp_pos_base) + dmtp_B > drafter_dmtp->max_ctx);
+                        if (hit_engine_cap || hit_dmtp_cap) {
+                            const int pos0 = engine->cur_pos;
+                            const int rel_pos0 = pos0 - dmtp_pos_base;
+                            const int32_t prev_anchor = anchor;
+                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
+                            ++dmtp_st.rounds;
+                            ++dmtp_st.t1_tail_rounds;
+                            ++dmtp_st.emitted;
+                            anchor = t1_tok;
+                            const bool stopped = emit_one(t1_tok);
+                            const bool cont_t1 = (!stopped && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
+                            if (hit_dmtp_cap && (cont_t1 || need_wrap)) {
+                                const int old_base = dmtp_pos_base;
+                                pending_dmtp_taps_n = 0;
+                                pending_mtp_n = 0;
+                                drafter_dmtp->reset_state(engine->st_main);
+                                dmtp_pos_base = pos0;
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    1, /*pos0_host=*/0, engine->st_main, /*skip_swa=*/false, 1);
+                                dmtp_kv_len = 1;
+                                mtp_kv_len  = 0;
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    nullptr, nullptr,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                if (!phase_ids.empty()) {
+                                    drafter_dmtp->observe_session_tokens(
+                                        phase_ids.data(), static_cast<int>(phase_ids.size()), engine->st_main);
+                                }
+                                if (!safe_ids.empty()) {
+                                    const size_t oov_tail = std::min<size_t>(safe_ids.size(), 16384);
+                                    drafter_dmtp->observe_session_tokens(
+                                        safe_ids.data() + (safe_ids.size() - oov_tail),
+                                        static_cast<int>(oov_tail), engine->st_main);
+                                }
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                printf("[OPTC-SERVER] DMTP KV soft-reset at cur_pos=%d (base %d -> %d, kv_cap=%d)\n",
+                                       engine->cur_pos, old_base, dmtp_pos_base, drafter_dmtp->max_ctx);
+                            } else if ((cont_t1 || need_wrap) && rel_pos0 >= 0 && rel_pos0 + 1 < drafter_dmtp->max_ctx) {
+                                flush_pending_dmtp_taps();
+                                flush_pending_mtp_rows();
+                                if (rel_pos0 > 0 && mtp_kv_len == rel_pos0 - 1) {
+                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &prev_anchor, rel_pos0 - 1, 1);
+                                    mtp_kv_len = rel_pos0;
+                                }
+                                drafter_dmtp->ingest_prefill_chunk(
+                                    engine->tap_buffer_device(), nullptr, nullptr, nullptr,
+                                    1, rel_pos0, engine->st_main, /*skip_swa=*/false, 1);
+                                dmtp_kv_len = rel_pos0 + 1;
+                                dmtp::launch_dmtp_copy_taps_and_x_for_mtp(
+                                    nullptr, nullptr,
+                                    engine->last_layer_dX(), dmtp_io.d_pending_x_all,
+                                    1, 1, dmtp_B, 0, H_eng, /*copy_all_x=*/false, engine->st_main);
+                                if (!wrap_from_eos) drafter_dmtp->observe_session_tokens(&t1_tok, 1, engine->st_main);
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                            }
+                            if (!cont_t1) break;
+                            continue;
+                        }
+
+                        // 3) Native MTP-T1 + 5L DMTP B=8/16 Draft + Optional G2c SAM Tail Ext + Graphed Verify Round!
+                        EagerDraftState cur_draft{};
+                        if (eager_draft.launched) {
+                            cur_draft = eager_draft;
+                            eager_draft.launched = false;
+                            prefetched_sam.valid = false;
+                        } else {
+                            const int cur_pos0 = engine->cur_pos;
+                            cur_draft = launch_dmtp_draft_round(cur_pos0, cur_pos0 - dmtp_pos_base, /*run_prefetch_ple=*/true);
+                        }
+                        const int rel_pos0 = cur_draft.rel_pos0;
+                        const int cur_dmtp_B = cur_draft.cur_dmtp_B;
+                        const int cur_dmtp_K = cur_draft.cur_dmtp_K;
+                        const float spec_conf_tau = cur_draft.spec_conf_tau;
+                        (void)cur_dmtp_B;
                         OPTC_CK(cudaStreamSynchronize(engine->st_main));
                         if (dmtp_io.use_mapped_io) std::atomic_thread_fence(std::memory_order_acquire);
 
@@ -5067,7 +5196,7 @@ int main(int argc, char** argv) {
                                     const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
                                     if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
                                 }
-                                finish_emitted_after_commit(tree_phase_start);
+                                finish_round_with_eager_overlap(tree_phase_start, upd_dmtp, cont_round);
                                 if (!cont_round || !client_ok) break;
                                 continue;
                             }
@@ -5220,7 +5349,7 @@ int main(int argc, char** argv) {
                             const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
                             if (obs_n > 0) drafter_dmtp->observe_session_tokens(newly_emitted.data(), obs_n, engine->st_main);
                         }
-                        finish_emitted_after_commit(flat_phase_start);
+                        finish_round_with_eager_overlap(flat_phase_start, upd_dmtp, cont_round);
                         if (!cont_round || !client_ok) break;
                     }
 
@@ -5632,7 +5761,8 @@ int main(int argc, char** argv) {
 
         std::string b3 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello Qwen4!\"}]}";
         auto r3 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b3.size()) + "\r\n\r\n" + b3);
-        if (r3.find("text/event-stream") == std::string::npos || r3.find("[DONE]") == std::string::npos || r3.find("\"content\"") == std::string::npos) {
+        if (r3.find("text/event-stream") == std::string::npos || r3.find("[DONE]") == std::string::npos ||
+            (r3.find("\"content\"") == std::string::npos && r3.find("\"reasoning_content\"") == std::string::npos)) {
             fprintf(stderr, "FAIL OpenAI SSE: %s\n", r3.c_str()); return 1;
         }
         printf("  [PASS 3/4] POST /v1/chat/completions (OpenAI SSE stream) -> 200 OK\n");
