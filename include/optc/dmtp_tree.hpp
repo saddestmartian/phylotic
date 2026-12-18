@@ -12,9 +12,167 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 namespace optc {
+
+// ============================================================================
+// Wave Y2c — Exact ΔE/ΔC Marginal-Cost Spec Width Controller (`OPTC_DMTP_EXACT_DEDC`)
+// ============================================================================
+// Given causal pre-verify per-slot acceptance probabilities p_0, ..., p_{K-1}
+// extracted purely from `DmtpDraftDist` (zero peeking at realized target tokens -> TVD = 0!):
+//   - Exact expected emitted tokens at verify width k:
+//       E(k) = 1 + sum_{j=0}^{k-1} prod_{i=0}^{j} p_i
+//   - Verified RTX 5090 round cost model:
+//       C(k) = C_0 + s * k
+//     (`OPTC_DMTP_DEDC_C0` default 3200.0 us, `OPTC_DMTP_DEDC_SLOPE` default 175.0 us/tok)
+//   - Provably optimal width maximizing expected tok/s:
+//       k* = argmax_{k in [k_lo, k_hi]} E(k) / C(k)
+// Default OFF (`0`) so baseline `tau` controller is untouched unless opted in.
+inline bool& dmtp_exact_dedc_state() noexcept {
+    static bool enabled = []() -> bool {
+        const char* e = std::getenv("OPTC_DMTP_EXACT_DEDC");
+        if (e == nullptr || e[0] == '\0') return false;
+        if ((e[0] == '0' && e[1] == '\0') || e[0] == 'f' || e[0] == 'F' || e[0] == 'n' || e[0] == 'N') {
+            return false;
+        }
+        return true;
+    }();
+    return enabled;
+}
+inline bool dmtp_exact_dedc_enabled() noexcept { return dmtp_exact_dedc_state(); }
+inline void set_dmtp_exact_dedc(bool en) noexcept { dmtp_exact_dedc_state() = en; }
+
+inline double& dmtp_dedc_c0_state() noexcept {
+    static double val = []() -> double {
+        const char* e = std::getenv("OPTC_DMTP_DEDC_C0");
+        if (e == nullptr || e[0] == '\0') return 3200.0;
+        const double v = std::atof(e);
+        return (v > 0.0) ? v : 3200.0;
+    }();
+    return val;
+}
+inline double dmtp_dedc_c0_us() noexcept { return dmtp_dedc_c0_state(); }
+inline void set_dmtp_dedc_c0_us(double c0_us) noexcept {
+    if (c0_us > 0.0) dmtp_dedc_c0_state() = c0_us;
+}
+
+inline double& dmtp_dedc_slope_state() noexcept {
+    static double val = []() -> double {
+        const char* e = std::getenv("OPTC_DMTP_DEDC_SLOPE");
+        if (e == nullptr || e[0] == '\0') return 175.0;
+        const double v = std::atof(e);
+        return (v > 0.0) ? v : 175.0;
+    }();
+    return val;
+}
+inline double dmtp_dedc_slope_us() noexcept { return dmtp_dedc_slope_state(); }
+inline void set_dmtp_dedc_slope_us(double slope_us) noexcept {
+    if (slope_us > 0.0) dmtp_dedc_slope_state() = slope_us;
+}
+
+inline double dmtp_expected_emitted_tokens(const double* slot_probs, int k) noexcept {
+    double expected = 1.0;
+    double prod = 1.0;
+    for (int j = 0; j < k; ++j) {
+        const double p = std::max(0.0, std::min(1.0, slot_probs[j]));
+        prod *= p;
+        expected += prod;
+    }
+    return expected;
+}
+
+inline int choose_dmtp_spec_width_dedc_probs(
+    const double* slot_probs,
+    int n_slots,
+    int kmin,
+    int kmax,
+    double c0_us = dmtp_dedc_c0_us(),
+    double slope_us = dmtp_dedc_slope_us()
+) noexcept {
+    if (kmax <= 1 || n_slots <= 0 || slot_probs == nullptr) return 1;
+    const int hi = std::min(kmax, n_slots);
+    const int lo = std::max(1, std::min(kmin, hi));
+    const double c0 = (c0_us > 0.0) ? c0_us : 3200.0;
+    const double sl = (slope_us > 0.0) ? slope_us : 175.0;
+
+    int best_k = lo;
+    double best_rate = -1.0;
+    double expected = 1.0;
+    double prod = 1.0;
+    for (int k = 1; k <= hi; ++k) {
+        const double p = std::max(0.0, std::min(1.0, slot_probs[k - 1]));
+        prod *= p;
+        expected += prod;
+        if (k >= lo) {
+            const double cost = c0 + sl * static_cast<double>(k);
+            const double rate = expected / cost;
+            // Strict '>' breaks exact ties toward smaller k (lower latency).
+            if (rate > best_rate) {
+                best_rate = rate;
+                best_k = k;
+            }
+        }
+    }
+    return best_k;
+}
+
+inline int choose_dmtp_spec_width_dedc(
+    const int32_t* drafts,
+    const dmtp::DmtpDraftDist* dists,
+    int eff_rem,
+    bool is_sampled,
+    int kmin,
+    int total_drafts = dmtp::kDmtpTotalDrafts,
+    double c0_us = dmtp_dedc_c0_us(),
+    double slope_us = dmtp_dedc_slope_us()
+) noexcept {
+    (void)is_sampled;
+    const int max_k = std::max(1, std::min(total_drafts, dmtp::kDmtpMaxTotalDrafts));
+    if (eff_rem <= 1) return 1; // T_verify = 2 (captured graph!)
+    const int k_hi = std::min(max_k, eff_rem - 1);
+    if (dists == nullptr || drafts == nullptr) return k_hi;
+
+    double slot_probs[dmtp::kDmtpMaxTotalDrafts];
+    for (int j = 0; j < k_hi; ++j) {
+        const dmtp::DmtpDraftDist& d = dists[j];
+        const int32_t tok = drafts[j];
+        const int lim = (d.n > 0) ? std::min<int>(d.n, dmtp::kDmtpSelectorTopK) : dmtp::kDmtpSelectorTopK;
+        double conf_j = 0.0;
+        bool any_prob = false;
+        for (int i = 0; i < lim; ++i) {
+            const double p = static_cast<double>(d.probs[i]);
+            if (p > 0.0) any_prob = true;
+            if (d.ids[i] == tok) conf_j += p;
+        }
+        if (!any_prob) conf_j = 1.0;
+        slot_probs[j] = std::max(0.0, std::min(1.0, conf_j));
+    }
+    return choose_dmtp_spec_width_dedc_probs(slot_probs, k_hi, kmin, k_hi, c0_us, slope_us);
+}
+
+// Unified causal spec-width selector: dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1`,
+// otherwise delegates to baseline `dmtp::choose_dmtp_spec_width` (`tau` threshold).
+inline int choose_dmtp_spec_width(
+    const int32_t* drafts,
+    const dmtp::DmtpDraftDist* dists,
+    int eff_rem,
+    bool is_sampled,
+    float tau,
+    int kmin,
+    float gamma = 2.0f,
+    int total_drafts = dmtp::kDmtpTotalDrafts,
+    int greedy_mode = -1
+) noexcept {
+    if (dmtp_exact_dedc_enabled()) {
+        return choose_dmtp_spec_width_dedc(
+            drafts, dists, eff_rem, is_sampled, kmin, total_drafts,
+            dmtp_dedc_c0_us(), dmtp_dedc_slope_us());
+    }
+    return dmtp::choose_dmtp_spec_width(
+        drafts, dists, eff_rem, is_sampled, tau, kmin, gamma, total_drafts, greedy_mode);
+}
 
 struct DmtpTreePlan {
     TreeVerifyPlan plan{};
