@@ -190,6 +190,26 @@ __global__ void fill_sentinel_i32_kernel(int32_t* dst, size_t n, int32_t val) {
     for (size_t idx = i; idx < n; idx += s) dst[idx] = val;
 }
 
+// Non-PDL consumer kernel that immediately reads `src` (sparse_blocks) and copies to `dst`
+__global__ void consumer_copy_i32_kernel(const int32_t* __restrict__ src, int32_t* __restrict__ dst, size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t s = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for (size_t idx = i; idx < n; idx += s) dst[idx] = __ldg(src + idx);
+}
+
+// Device verifier that counts mismatches against a precomputed reference row buffer
+__global__ void verify_equal_i32_kernel(
+    const int32_t* __restrict__ got, const int32_t* __restrict__ ref, size_t n, uint32_t* __restrict__ d_err
+) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t s = static_cast<size_t>(gridDim.x) * blockDim.x;
+    uint32_t loc = 0u;
+    for (size_t idx = i; idx < n; idx += s) {
+        if (got[idx] != ref[idx]) ++loc;
+    }
+    if (loc) atomicAdd(d_err, loc);
+}
+
 void fill_sentinel_i32(int32_t* dst, size_t n, cudaStream_t st) {
     const int blocks = static_cast<int>(std::min<size_t>(256, (n + 255) / 256));
     fill_sentinel_i32_kernel<<<blocks, 256, 0, st>>>(dst, n, static_cast<int32_t>(0xDEADBEEFu));
@@ -622,6 +642,224 @@ void run_gate2_dynamic_graph_boundary() {
 }
 
 // ============================================================================
+// Gate 2C: 1000-Replay PDL Consumer-Visibility Stress Test
+//   Verifies that head's <2K identity writes AND >2K slow-path writes (incl.
+//   Y1 p3 overflow path & Split-K 4-stage path) are 100% visible to:
+//     (1) an immediately following non-PDL consumer on the SAME stream, AND
+//     (2) an event-joined non-PDL consumer on ANOTHER stream,
+//   across 1000 CUDA Graph replays with 0xDEADBEEF sentinel pre-fills!
+// ============================================================================
+void run_gate2c_pdl_consumer_visibility() {
+    std::printf("\n=== Gate 2C: 1000-Replay PDL Consumer-Visibility Stress Test (Same-Stream + Cross-Stream) ===\n");
+    cudaStream_t st_main = nullptr, st_aux = nullptr;
+    cudaEvent_t  ev_fork = nullptr, ev_join = nullptr;
+    CK(cudaStreamCreate(&st_main));
+    CK(cudaStreamCreate(&st_aux));
+    CK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+
+    const int n_blocks = 262144;
+    const int B_budget = 512;
+    const int T        = 16;
+    const size_t out_n = static_cast<size_t>(T) * B_budget;
+    const int c_blks   = static_cast<int>((out_n + 255) / 256);
+
+    uint32_t* d_err = nullptr;
+    CK(cudaMalloc(&d_err, sizeof(uint32_t)));
+
+    // 2C-1) FP16 Y1 (including all-zero p3 overflow scores + realistic scores)
+    {
+        __half*  d_scores_real = nullptr;
+        __half*  d_scores_zero = nullptr;
+        int32_t* d_pos         = nullptr;
+        int32_t* d_out         = nullptr;
+        int32_t* d_copy_same   = nullptr;
+        int32_t* d_copy_xst    = nullptr;
+        int32_t* d_ref_id      = nullptr;
+        int32_t* d_ref_slow    = nullptr;
+        int32_t* d_ref_strad   = nullptr;
+        int32_t* d_ref_ovf     = nullptr;
+        CK(cudaMalloc(&d_scores_real, static_cast<size_t>(T) * n_blocks * sizeof(__half)));
+        CK(cudaMalloc(&d_scores_zero, static_cast<size_t>(T) * n_blocks * sizeof(__half)));
+        CK(cudaMalloc(&d_pos,         T * sizeof(int32_t)));
+        CK(cudaMalloc(&d_out,         out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_copy_same,   out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_copy_xst,    out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_id,      out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_slow,    out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_strad,   out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_ovf,     out_n * sizeof(int32_t)));
+
+        std::vector<uint16_t> h_scores;
+        fill_fp16_scores(h_scores, T, n_blocks, 135792468ULL);
+        CK(cudaMemcpy(d_scores_real, h_scores.data(), h_scores.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_scores_zero, 0, static_cast<size_t>(T) * n_blocks * sizeof(__half)));
+
+        std::vector<int32_t> h_pos_id(T, 2047), h_pos_slow(T, 2048), h_pos_strad(T);
+        for (int t = 0; t < T; ++t) h_pos_strad[t] = 2040 + t;
+
+        // Precompute baseline (bypass=0) device references
+        CK(cudaMemcpy(d_pos, h_pos_id.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_fp16_2pass_impl(d_scores_real, d_pos, d_ref_id, T, n_blocks, B_budget, st_main, false, 1, 0);
+        CK(cudaMemcpy(d_pos, h_pos_slow.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_fp16_2pass_impl(d_scores_real, d_pos, d_ref_slow, T, n_blocks, B_budget, st_main, false, 1, 0);
+        launch_qsa_indexer_topk_blocks_fp16_2pass_impl(d_scores_zero, d_pos, d_ref_ovf, T, n_blocks, B_budget, st_main, false, 1, 0);
+        CK(cudaMemcpy(d_pos, h_pos_strad.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_fp16_2pass_impl(d_scores_real, d_pos, d_ref_strad, T, n_blocks, B_budget, st_main, false, 1, 0);
+        CK(cudaStreamSynchronize(st_main));
+
+        // Capture ONE dual-stream graph: sentinel -> fork -> PDL TopK -> same-stream copy -> join -> cross-stream copy!
+        auto capture_vis_graph = [&](const __half* d_sc, cudaGraph_t& g, cudaGraphExec_t& ex) {
+            CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+            fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_out, out_n, static_cast<int32_t>(0xDEADBEEFu));
+            fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, out_n, static_cast<int32_t>(0xDEADBEEFu));
+            fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst, out_n, static_cast<int32_t>(0xDEADBEEFu));
+            CK(cudaEventRecord(ev_fork, st_main));
+            CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+            launch_qsa_indexer_topk_blocks_fp16_2pass_impl(d_sc, d_pos, d_out, T, n_blocks, B_budget, st_aux, false, 1, 1);
+            consumer_copy_i32_kernel<<<c_blks, 256, 0, st_aux>>>(d_out, d_copy_same, out_n);
+            CK(cudaEventRecord(ev_join, st_aux));
+            CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+            consumer_copy_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_out, d_copy_xst, out_n);
+            CK(cudaStreamEndCapture(st_main, &g));
+            CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+        };
+
+        cudaGraph_t g_real = nullptr, g_ovf = nullptr;
+        cudaGraphExec_t ex_real = nullptr, ex_ovf = nullptr;
+        capture_vis_graph(d_scores_real, g_real, ex_real);
+        capture_vis_graph(d_scores_zero, g_ovf, ex_ovf);
+
+        CK(cudaMemset(d_err, 0, sizeof(uint32_t)));
+        for (int r = 0; r < 1000; ++r) {
+            const int mode = r % 4;
+            if (mode == 0) {
+                CK(cudaMemcpyAsync(d_pos, h_pos_id.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                CK(cudaGraphLaunch(ex_real, st_main));
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, d_ref_id, out_n, d_err);
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst,  d_ref_id, out_n, d_err);
+            } else if (mode == 1) {
+                CK(cudaMemcpyAsync(d_pos, h_pos_slow.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                CK(cudaGraphLaunch(ex_real, st_main));
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, d_ref_slow, out_n, d_err);
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst,  d_ref_slow, out_n, d_err);
+            } else if (mode == 2) {
+                CK(cudaMemcpyAsync(d_pos, h_pos_strad.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                CK(cudaGraphLaunch(ex_real, st_main));
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, d_ref_strad, out_n, d_err);
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst,  d_ref_strad, out_n, d_err);
+            } else {
+                CK(cudaMemcpyAsync(d_pos, h_pos_slow.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                CK(cudaGraphLaunch(ex_ovf, st_main));
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, d_ref_ovf, out_n, d_err);
+                verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst,  d_ref_ovf, out_n, d_err);
+            }
+        }
+        CK(cudaStreamSynchronize(st_main));
+        uint32_t h_err = 0u;
+        CK(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "FP16 Y1 1000x PDL same-stream + cross-stream consumer visibility (id/slow/straddle/p3-ovf): errs=%u", h_err);
+        check_gate(h_err == 0u, msg);
+        if (h_err == 0u) std::printf("  [PASS] %s\n", msg);
+
+        CK(cudaGraphExecDestroy(ex_real)); CK(cudaGraphDestroy(g_real));
+        CK(cudaGraphExecDestroy(ex_ovf));  CK(cudaGraphDestroy(g_ovf));
+        CK(cudaFree(d_scores_real)); CK(cudaFree(d_scores_zero));
+        CK(cudaFree(d_pos)); CK(cudaFree(d_out));
+        CK(cudaFree(d_copy_same)); CK(cudaFree(d_copy_xst));
+        CK(cudaFree(d_ref_id)); CK(cudaFree(d_ref_slow));
+        CK(cudaFree(d_ref_strad)); CK(cudaFree(d_ref_ovf));
+    }
+
+    // 2C-2) FP32 Split-K 4-Stage PDL (T=16 straddle + id + slow across 1000 replays)
+    {
+        float*   d_scores    = nullptr;
+        int32_t* d_pos       = nullptr;
+        int32_t* d_out       = nullptr;
+        int32_t* d_copy_same = nullptr;
+        int32_t* d_copy_xst  = nullptr;
+        int32_t* d_ref_id    = nullptr;
+        int32_t* d_ref_slow  = nullptr;
+        int32_t* d_ref_strad = nullptr;
+        CK(cudaMalloc(&d_scores,    static_cast<size_t>(T) * n_blocks * sizeof(float)));
+        CK(cudaMalloc(&d_pos,       T * sizeof(int32_t)));
+        CK(cudaMalloc(&d_out,       out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_copy_same, out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_copy_xst,  out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_id,    out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_slow,  out_n * sizeof(int32_t)));
+        CK(cudaMalloc(&d_ref_strad, out_n * sizeof(int32_t)));
+
+        SplitKWsOwner ws_ref, ws_cand;
+        ws_ref.alloc(T, 64);
+        ws_cand.alloc(T, 64);
+
+        std::vector<float> h_scores;
+        fill_fp32_scores(h_scores, T, n_blocks, 246813579ULL);
+        CK(cudaMemcpy(d_scores, h_scores.data(), h_scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        std::vector<int32_t> h_pos_id(T, 2047), h_pos_slow(T, 2048), h_pos_strad(T);
+        for (int t = 0; t < T; ++t) h_pos_strad[t] = 2040 + t;
+
+        CK(cudaMemcpy(d_pos, h_pos_id.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_impl(d_scores, d_pos, d_ref_id, T, n_blocks, B_budget, st_main, &ws_ref.ws, false, false, 0);
+        CK(cudaMemcpy(d_pos, h_pos_slow.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_impl(d_scores, d_pos, d_ref_slow, T, n_blocks, B_budget, st_main, &ws_ref.ws, false, false, 0);
+        CK(cudaMemcpy(d_pos, h_pos_strad.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_indexer_topk_blocks_impl(d_scores, d_pos, d_ref_strad, T, n_blocks, B_budget, st_main, &ws_ref.ws, false, false, 0);
+        CK(cudaStreamSynchronize(st_main));
+
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ex = nullptr;
+        CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+        fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_out, out_n, static_cast<int32_t>(0xDEADBEEFu));
+        fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, out_n, static_cast<int32_t>(0xDEADBEEFu));
+        fill_sentinel_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst, out_n, static_cast<int32_t>(0xDEADBEEFu));
+        CK(cudaEventRecord(ev_fork, st_main));
+        CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+        launch_qsa_indexer_topk_blocks_impl(d_scores, d_pos, d_out, T, n_blocks, B_budget, st_aux, &ws_cand.ws, false, false, 1);
+        consumer_copy_i32_kernel<<<c_blks, 256, 0, st_aux>>>(d_out, d_copy_same, out_n);
+        CK(cudaEventRecord(ev_join, st_aux));
+        CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+        consumer_copy_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_out, d_copy_xst, out_n);
+        CK(cudaStreamEndCapture(st_main, &g));
+        CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+
+        CK(cudaMemset(d_err, 0, sizeof(uint32_t)));
+        for (int r = 0; r < 1000; ++r) {
+            const int mode = r % 3;
+            const int32_t* ref_p = (mode == 0) ? d_ref_id : ((mode == 1) ? d_ref_slow : d_ref_strad);
+            const auto& h_p      = (mode == 0) ? h_pos_id : ((mode == 1) ? h_pos_slow : h_pos_strad);
+            CK(cudaMemcpyAsync(d_pos, h_p.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+            CK(cudaGraphLaunch(ex, st_main));
+            verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_same, ref_p, out_n, d_err);
+            verify_equal_i32_kernel<<<c_blks, 256, 0, st_main>>>(d_copy_xst,  ref_p, out_n, d_err);
+        }
+        CK(cudaStreamSynchronize(st_main));
+        uint32_t h_err = 0u;
+        CK(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        char msg[256];
+        std::snprintf(msg, sizeof(msg), "FP32 SplitK 4-Stage 1000x PDL same-stream + cross-stream consumer visibility (id/slow/straddle): errs=%u", h_err);
+        check_gate(h_err == 0u, msg);
+        if (h_err == 0u) std::printf("  [PASS] %s\n", msg);
+
+        ws_ref.free_all();
+        ws_cand.free_all();
+        CK(cudaGraphExecDestroy(ex)); CK(cudaGraphDestroy(g));
+        CK(cudaFree(d_scores)); CK(cudaFree(d_pos)); CK(cudaFree(d_out));
+        CK(cudaFree(d_copy_same)); CK(cudaFree(d_copy_xst));
+        CK(cudaFree(d_ref_id)); CK(cudaFree(d_ref_slow)); CK(cudaFree(d_ref_strad));
+    }
+
+    CK(cudaFree(d_err));
+    CK(cudaEventDestroy(ev_fork));
+    CK(cudaEventDestroy(ev_join));
+    CK(cudaStreamDestroy(st_aux));
+    CK(cudaStreamDestroy(st_main));
+}
+
+// ============================================================================
 // Gate 3: 10x CUDA Graph Determinism (`diff_bits == 0`) for FP16 Y1 & FP32 Split-K
 // ============================================================================
 void run_gate3_determinism() {
@@ -975,6 +1213,7 @@ int main() {
 
     run_gate1_parity_sweep();
     run_gate2_dynamic_graph_boundary();
+    run_gate2c_pdl_consumer_visibility();
     run_gate3_determinism();
     run_gate4_benchmarks();
 
