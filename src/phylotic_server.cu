@@ -514,7 +514,8 @@ static inline bool dmtp_mapped_io_enabled() noexcept {
     return enabled;
 }
 
-// Exact lossless causal confidence spec width (delegates to shared header helper `dmtp::choose_dmtp_spec_width`)
+// Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
+// which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
 static inline int choose_dmtp_spec_width(
     const int32_t* drafts,
     const dmtp::DmtpDraftDist* dists,
@@ -525,7 +526,7 @@ static inline int choose_dmtp_spec_width(
     float gamma = 2.0f,
     int total_drafts = dmtp::kDmtpTotalDrafts
 ) noexcept {
-    return dmtp::choose_dmtp_spec_width(
+    return optc::choose_dmtp_spec_width(
         drafts, dists, eff_rem, is_sampled, tau, kmin, gamma, total_drafts,
         dmtp_spec_conf_greedy_mode());
 }
