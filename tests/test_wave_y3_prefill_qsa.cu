@@ -705,27 +705,9 @@ void run_cold_l2_bench_case(
             dQ, dKV_all + pi * one_pool_u32, dSC_all + pi * one_pool_sc, dPageTable, dPosIds,
             dSparse, B, gate_ptr, gate_stride, nullptr, T, Hq, Hkv, scale, nullptr, dQ4, dS1);
     });
-    auto r_y3_c0_5 = bench_cold_l2(flusher, st, n_warm, n_iters, [&](int it, cudaStream_t s) {
-        const size_t pi = static_cast<size_t>(it % n_pools);
-        qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 0, 5><<<grid_y3, 128, 0, s>>>(
-            dQ, dKV_all + pi * one_pool_u32, dSC_all + pi * one_pool_sc, dPageTable, dPosIds,
-            dSparse, B, gate_ptr, gate_stride, nullptr, T, Hq, Hkv, scale, nullptr, dQ4, dS1);
-    });
     auto r_y3_c1_5 = bench_cold_l2(flusher, st, n_warm, n_iters, [&](int it, cudaStream_t s) {
         const size_t pi = static_cast<size_t>(it % n_pools);
-        qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 1, 5><<<grid_y3, 128, 0, s>>>(
-            dQ, dKV_all + pi * one_pool_u32, dSC_all + pi * one_pool_sc, dPageTable, dPosIds,
-            dSparse, B, gate_ptr, gate_stride, nullptr, T, Hq, Hkv, scale, nullptr, dQ4, dS1);
-    });
-    auto r_y3_c0_4 = bench_cold_l2(flusher, st, n_warm, n_iters, [&](int it, cudaStream_t s) {
-        const size_t pi = static_cast<size_t>(it % n_pools);
-        qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 0, 4><<<grid_y3, 128, 0, s>>>(
-            dQ, dKV_all + pi * one_pool_u32, dSC_all + pi * one_pool_sc, dPageTable, dPosIds,
-            dSparse, B, gate_ptr, gate_stride, nullptr, T, Hq, Hkv, scale, nullptr, dQ4, dS1);
-    });
-    auto r_y3_c2_5 = bench_cold_l2(flusher, st, n_warm, n_iters, [&](int it, cudaStream_t s) {
-        const size_t pi = static_cast<size_t>(it % n_pools);
-        qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 2, 5><<<grid_y3, 128, 0, s>>>(
+        qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false><<<grid_y3, 128, 0, s>>>(
             dQ, dKV_all + pi * one_pool_u32, dSC_all + pi * one_pool_sc, dPageTable, dPosIds,
             dSparse, B, gate_ptr, gate_stride, nullptr, T, Hq, Hkv, scale, nullptr, dQ4, dS1);
     });
@@ -742,14 +724,8 @@ void run_cold_l2_bench_case(
                 pattern == 0 ? "realistic-QSA" : "uniform-rand");
     std::printf("  Baseline g2_4cta<2> CTL1/CTL2 : %7.1f / %7.1f us (avg %7.1f us)\n",
                 r_base_ctl1.med_us, r_base_ctl2.med_us, base_med);
-    std::printf("  Y3 [L1+L2::256B,   5-CTA]     : %7.1f us (min %7.1f) -> %5.2fx (%+.1f us)\n",
-                r_y3_c0_5.med_us, r_y3_c0_5.min_us, base_med / r_y3_c0_5.med_us, r_y3_c0_5.med_us - base_med);
-    std::printf("  Y3 [L1::noalloc,   5-CTA]     : %7.1f us (min %7.1f) -> %5.2fx (%+.1f us)\n",
+    std::printf("  Y3 [L1::noalloc.L2::256B 5CTA]: %7.1f us (min %7.1f) -> %5.2fx (%+.1f us)\n",
                 r_y3_c1_5.med_us, r_y3_c1_5.min_us, base_med / r_y3_c1_5.med_us, r_y3_c1_5.med_us - base_med);
-    std::printf("  Y3 [L1+L2::256B,   4-CTA]     : %7.1f us (min %7.1f) -> %5.2fx (%+.1f us)\n",
-                r_y3_c0_4.med_us, r_y3_c0_4.min_us, base_med / r_y3_c0_4.med_us, r_y3_c0_4.med_us - base_med);
-    std::printf("  Y3 [L2::evict_1st, 5-CTA]     : %7.1f us (min %7.1f) -> %5.2fx (%+.1f us)\n",
-                r_y3_c2_5.med_us, r_y3_c2_5.min_us, base_med / r_y3_c2_5.med_us, r_y3_c2_5.med_us - base_med);
 
     CK(cudaStreamDestroy(st));
     CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY));
@@ -774,18 +750,14 @@ int main() {
                        qsa_flash_sparse_k8v8_g2_4cta_kernel<2, 256, false, true, true, false>, 128);
     print_kernel_attrs("Baseline g2_4cta<2> [H64_ROT]",
                        qsa_flash_sparse_k8v8_g2_4cta_kernel<2, 256, true, false, true, false>, 128);
-    print_kernel_attrs("Y3 g2 [MXF4_1T, C0, 5-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 0, 5>, 128);
-    print_kernel_attrs("Y3 g2 [H64_ROT, C0, 5-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, true, false, true, false, 0, 5>, 128);
-    print_kernel_attrs("Y3 g2 [BF16,    C0, 5-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, false, true, false, 0, 5>, 128);
-    print_kernel_attrs("Y3 g2 [FP8,     C0, 5-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, false, true, true, 0, 5>, 128);
     print_kernel_attrs("Y3 g2 [MXF4_1T, C1, 5-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 1, 5>, 128);
-    print_kernel_attrs("Y3 g2 [MXF4_1T, C0, 4-CTA]",
-                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false, 0, 4>, 128);
+                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, true, true, false>, 128);
+    print_kernel_attrs("Y3 g2 [H64_ROT, C1, 5-CTA]",
+                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, true, false, true, false>, 128);
+    print_kernel_attrs("Y3 g2 [BF16,    C1, 5-CTA]",
+                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, false, true, false>, 128);
+    print_kernel_attrs("Y3 g2 [FP8,     C1, 5-CTA]",
+                       qsa_flash_sparse_k8v8_y3_g2_kernel<256, false, false, true, true>, 128);
 
     std::printf("\n=== Numerical Parity Tests ===\n");
     run_parity_case("T=4096  ctx=8192   G2 H16/2",      4096,   8192, 16, 2, 512, 2, true,  false, 0, 101);

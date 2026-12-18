@@ -59,12 +59,13 @@ inline bool optc_qsa_sparse_h3() noexcept {
 }
 
 // Wave Y3: Blackwell sm_120a Direct-LDG.256 Zero-KV-SMEM G=2 QSA Sparse K8V8 Prefill (default ON)
-// - Eliminates sh_K (8 KB) and sh_V (8 KB) completely via coalesced 2x LDG.256 directly to registers
+// - Eliminates sh_K (8 KB) and sh_V (8 KB) completely via coalesced 2x LDG.256
+//   (`ld.global.nc.L1::no_allocate.L2::256B.v4.b64`: bypasses L1 thrash, preserves L2 reuse + 256B prefetch)
 //   using exact K-dim permutation invariance for Q@K^T and epilogue D-unpermutation for P@V
-// - Drops static SMEM from 23.63 KB -> 8.08 KB (6 CTAs/SM = 24 warps/SM + 64 KB L1 cache!)
+// - Drops static SMEM from 24,200 B -> 8,288 B (5-6 CTAs/SM = 20-24 warps/SM, 0B spills)
 // - Cuts CTA barriers from 3 -> 2 per tile (192 -> 128 for B=512) with zero cp.async.wait stalls on KV
-// - ldmatrix.x4 Q loads, interleaved G=2 folded-LOG2E ex2.approx + rcp.approx softmax (row_m/row_l in regs),
-//   2-shfl sh_PW2 pack, hoisted 6x LDS.64 P@V, and 1-thread/16 async metadata/scale prefetch
+// - ldmatrix.x4 Q loads, folded-LOG2E ex2.approx + rcp.approx softmax, 2-shfl sh_PW2 pack,
+//   hoisted 6x LDS.64 P@V, and 1-thread/16 async metadata/scale prefetch
 inline bool optc_qsa_prefill_y3() noexcept {
     static const bool enabled = optc_qsa_env_flag("OPTC_QSA_PREFILL_Y3", true);
     return enabled;
@@ -4217,19 +4218,10 @@ __global__ void __launch_bounds__(256, 2) qsa_flash_sparse_k8v8_h3_g2_kernel(
 // 11) Wave Y3: Blackwell sm_120a Direct-LDG.256 Zero-KV-SMEM G=2 QSA Sparse K8V8 Prefill
 //     (`qsa_flash_sparse_k8v8_y3_g2_kernel`, controlled by `OPTC_QSA_PREFILL_Y3`, default ON)
 // ============================================================================
-template <int CACHE_MODE = 0>
 __device__ __forceinline__ void qsa_y3_ldg256_u64x4(const uint32_t* ptr, uint64_t (&out)[4]) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
-    if constexpr (CACHE_MODE == 0) {
-        asm volatile("ld.global.nc.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
-                     : "=l"(out[0]), "=l"(out[1]), "=l"(out[2]), "=l"(out[3]) : "l"(ptr));
-    } else if constexpr (CACHE_MODE == 1) {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
-                     : "=l"(out[0]), "=l"(out[1]), "=l"(out[2]), "=l"(out[3]) : "l"(ptr));
-    } else {
-        asm volatile("ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
-                     : "=l"(out[0]), "=l"(out[1]), "=l"(out[2]), "=l"(out[3]) : "l"(ptr));
-    }
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+                 : "=l"(out[0]), "=l"(out[1]), "=l"(out[2]), "=l"(out[3]) : "l"(ptr));
 #else
     const ulonglong2 v0 = __ldg(reinterpret_cast<const ulonglong2*>(ptr));
     const ulonglong2 v1 = __ldg(reinterpret_cast<const ulonglong2*>(ptr + 4));
@@ -4246,11 +4238,9 @@ template <
     bool FUSE_H64_ROT = true,
     bool EMIT_MXF4_1T = false,
     bool ROUND_BF16 = true,
-    bool EMIT_FP8 = false,
-    int CACHE_MODE = 0,
-    int MIN_CTAS = 5
+    bool EMIT_FP8 = false
 >
-__global__ void __launch_bounds__(128, MIN_CTAS) qsa_flash_sparse_k8v8_y3_g2_kernel(
+__global__ void __launch_bounds__(128, 5) qsa_flash_sparse_k8v8_y3_g2_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const uint32_t* __restrict__ KV_pages_k8v8,
     const float* __restrict__ KV_pages_sc,
@@ -4478,8 +4468,8 @@ __global__ void __launch_bounds__(128, MIN_CTAS) qsa_flash_sparse_k8v8_y3_g2_ker
         const uint32_t bf = sh.m.sh_blk_flat[slot][warp * 2 + (g_k >> 2)];
         if (bf != 0xFFFFFFFFu) {
             const uint32_t* p = KV_pages_k8v8 + static_cast<size_t>(bf) * 512 + (g_k & 3) * 64 + tl_k * 8;
-            qsa_y3_ldg256_u64x4<CACHE_MODE>(p, kv0_reg);
-            qsa_y3_ldg256_u64x4<CACHE_MODE>(p + 32, kv1_reg);
+            qsa_y3_ldg256_u64x4(p, kv0_reg);
+            qsa_y3_ldg256_u64x4(p + 32, kv1_reg);
         } else {
             #pragma unroll
             for (int i = 0; i < 4; ++i) { kv0_reg[i] = 0ULL; kv1_reg[i] = 0ULL; }
@@ -4540,13 +4530,13 @@ __global__ void __launch_bounds__(128, MIN_CTAS) qsa_flash_sparse_k8v8_y3_g2_ker
             const uint32_t bf0 = sh.m.sh_blk_flat[cur][tl_v];
             const uint32_t bf1 = sh.m.sh_blk_flat[cur][tl_v + 4];
             if (bf0 != 0xFFFFFFFFu) {
-                qsa_y3_ldg256_u64x4<CACHE_MODE>(KV_pages_k8v8 + static_cast<size_t>(bf0) * 512 + 256 + d_off, kv0_reg);
+                qsa_y3_ldg256_u64x4(KV_pages_k8v8 + static_cast<size_t>(bf0) * 512 + 256 + d_off, kv0_reg);
             } else {
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) kv0_reg[i] = 0ULL;
             }
             if (bf1 != 0xFFFFFFFFu) {
-                qsa_y3_ldg256_u64x4<CACHE_MODE>(KV_pages_k8v8 + static_cast<size_t>(bf1) * 512 + 256 + d_off, kv1_reg);
+                qsa_y3_ldg256_u64x4(KV_pages_k8v8 + static_cast<size_t>(bf1) * 512 + 256 + d_off, kv1_reg);
             } else {
                 #pragma unroll
                 for (int i = 0; i < 4; ++i) kv1_reg[i] = 0ULL;
@@ -4673,9 +4663,9 @@ __global__ void __launch_bounds__(128, MIN_CTAS) qsa_flash_sparse_k8v8_y3_g2_ker
                     o_acc[1][dt][3] = fmaf(static_cast<float>(dv[3]), sq1.y, o_acc[1][dt][3] * aq1.y);
                 }
             }
+            __syncwarp();
+            if (ti + 1 < n_tiles) load_k_regs(nxt);
         }
-        __syncwarp();
-        if (ti + 1 < n_tiles) load_k_regs(nxt);
     }
 
     // 5) Epilogue: reuse sh.sh_out[4][512] (8 KB), un-permute D!
