@@ -54,13 +54,14 @@ inline void optc_set_lmhead_t16_v3(bool en) { optc_lmhead_t16_v3_state() = en; }
 #define OPTC_LM_HEAD_TAIL_Y4_TOGGLE_DEFINED
 // Wave Y4b Blackwell sm_120a LM-Head Tile-Tail Balance & Prefetch toggle (`OPTC_LM_HEAD_TAIL_Y4`, default ON = 1).
 // Verified on RTX 5090 Cold-L2 (100% bit-exact vs V3, 0B spills, 10x Graph diff=0B):
-//   - logits_only: V4_PREFETCH + balanced 1-wave grid (162 CTAs for 1940 tiles): -6.05 us (T=8, 98.0% roof), -10.24 us (T=16, 96.9% roof)
-//   - arg_only:    V4_WARPBAL (H==2048, 170 CTAs, 92/91 warp balance):           -6.24 us (T=8, 97.7% roof),  -8.06 us (T=16, 96.9% roof)
+//   V4_PREFETCH + balanced 1-wave grid (`lmh_y4_balanced_grid_1wave`, 162 CTAs for 1940 tiles):
+//   - arg_only:    -10.21 us (T=8, 260.74 us, 99.2% roof), -8.22 us (T=16, 264.80 us, 97.7% roof)
+//   - logits_only:  -4.16..-6.05 us (T=8, 98.0% roof),    -10.24 us (T=16, 277.12 us, 96.9% roof)
 // Mode values:
 //   0 = off (exact Wave V3 baseline)
-//   1 = auto (default: V4_WARPBAL g170 for arg_only when H==2048; V4_PREFETCH balanced-grid for logits/log+arg & other H)
-//   2 = V4_PREFETCH (streaming sm_x[2], 1-step weight prefetch, balanced 1-wave grid)
-//   3 = V4_WARPBAL  (full-H pre-staged SMEM, zero K-loop sync, 16-row warp-balanced + cross-tile prefetch)
+//   1 = auto (default: V4_PREFETCH + balanced 1-wave grid across all paths & any H % 256 == 0)
+//   2 = V4_PREFETCH (same as 1, explicit)
+//   3 = V4_WARPBAL  (opt-in full-H pre-staged SMEM, zero K-loop sync, 16-row warp-balanced)
 inline int& optc_lmhead_tail_y4_mode_state() {
     static int mode = []() -> int {
         const char* v = std::getenv("OPTC_LM_HEAD_TAIL_Y4");
@@ -1765,7 +1766,7 @@ inline int launch_lm_head_y4_bk256_dispatch(
     cudaStream_t stream
 ) {
     const int row_tiles = (V + 127) / 128;
-    const bool want_warpbal = (H == 2048) && (mode == 3 || (mode == 1 && FUSE_ARGMAX && !WRITE_LOGITS));
+    const bool want_warpbal = (H == 2048) && (mode == 3);
     if (want_warpbal) {
         constexpr size_t kDynSmem = lmh_y4_warpbal_dyn_smem_bytes<T_MAX, WRITE_LOGITS>();
         static const bool s_attr_ok = []() -> bool {
