@@ -15,9 +15,7 @@
 #include "optc/tokenizer.hpp"
 
 #include "dense_hybrid_attn.cuh"
-#include "lm_head_int6_g32.cuh"
 #include "nvfp4_dense_gemm.cuh"
-#include "sampler.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -36,6 +34,328 @@
 
 namespace optc {
 namespace {
+
+// Self-contained 0B-spill, 0B-stack dense argmax + Top-K (K <= 64) + Top-P + Philox4x32-10
+// Gumbel-Max sampler (internal linkage only -> zero LNK2005 with qwen4_runner.obj!).
+namespace dense_sampler {
+
+static constexpr int kMaxTopK      = 64;
+static constexpr int kStage1Blocks = 256;
+
+struct SampleParamsDevice {
+    int32_t  top_k;
+    float    temperature;
+    float    top_p;
+    uint64_t seed;
+    float    presence_penalty;
+    float    frequency_penalty;
+};
+
+__device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+    __threadfence_system();
+    *reinterpret_cast<volatile int32_t*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ float philox4x32_10_gumbel(
+    uint64_t seed, uint32_t abs_pos, uint32_t token_id
+) {
+    uint32_t c0 = token_id;
+    uint32_t c1 = abs_pos;
+    uint32_t c2 = 0u;
+    uint32_t c3 = 0u;
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
+        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const float u = (static_cast<float>(c0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return -logf(-logf(u));
+}
+
+__device__ __forceinline__ bool better_pair(float av, int32_t ai, float bv, int32_t bi) {
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+__device__ __forceinline__ float load_penalized_logit(
+    const float* __restrict__ row,
+    const int32_t* __restrict__ token_counts,
+    int idx, int V, bool use_pen, float pres_pen, float freq_pen
+) {
+    if (idx >= V) return -1e30f;
+    float v = row[idx];
+    if (use_pen) {
+        const int32_t c = token_counts[idx];
+        if (c > 0) v -= (pres_pen + freq_pen * static_cast<float>(c));
+    }
+    return v;
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_increment_token_counts_kernel(
+    int32_t* __restrict__ counts,
+    const int32_t* __restrict__ toks,
+    int n,
+    int V
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    for (int i = 0; i < n; ++i) {
+        const int32_t id = toks[i];
+        if (id >= 0 && id < V) counts[id] += 1;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void dense_sample_stage1_kernel(
+    const float* __restrict__ Logits,            // [T, V]
+    float*       __restrict__ blk_val,           // [T, 256, kMaxTopK]
+    int32_t*     __restrict__ blk_idx,           // [T, 256, kMaxTopK]
+    int V,
+    const SampleParamsDevice* __restrict__ params,
+    const int32_t* __restrict__ token_counts     // optional [V]
+) {
+    const int t   = blockIdx.y;
+    const int b   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    const int wp  = tid >> 5;
+    const int ln  = tid & 31;
+
+    const SampleParamsDevice sp = *params;
+    const int K_eff = (sp.temperature <= 0.0f || sp.top_k <= 1)
+        ? 1
+        : ((sp.top_k > kMaxTopK) ? kMaxTopK : sp.top_k);
+    const bool use_pen = (token_counts != nullptr) &&
+                         (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+    const float* row = Logits + static_cast<size_t>(t) * V;
+    const size_t out_base = (static_cast<size_t>(t) * kStage1Blocks + b) * kMaxTopK;
+
+    __shared__ float   sh_v[8];
+    __shared__ int32_t sh_i[8];
+    __shared__ int32_t sh_win_i;
+
+    if (K_eff == 1) {
+        float   bv = -1e30f;
+        int32_t bi = 0x7fffffff;
+        const int stride = kStage1Blocks * 256;
+        for (int idx = b * 256 + tid; idx < V; idx += stride) {
+            const float v = load_penalized_logit(row, token_counts, idx, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+            if (better_pair(v, idx, bv, bi)) { bv = v; bi = idx; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (ln == 0) { sh_v[wp] = bv; sh_i[wp] = bi; }
+        __syncthreads();
+        if (tid < 32) {
+            float   vv = (tid < 8) ? sh_v[tid] : -1e30f;
+            int32_t ii = (tid < 8) ? sh_i[tid] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   ov = __shfl_down_sync(0xffffffffu, vv, off);
+                const int32_t oi = __shfl_down_sync(0xffffffffu, ii, off);
+                if (better_pair(ov, oi, vv, ii)) { vv = ov; ii = oi; }
+            }
+            if (tid == 0) {
+                blk_val[out_base] = vv;
+                blk_idx[out_base] = ii;
+            }
+        }
+        return;
+    }
+
+    // Exact per-block Top-K (K_eff <= 64, V <= 262,144): 4 scalar regs/thread -> 0B stack frame!
+    int32_t i0 = b * 256 + tid;
+    int32_t i1 = i0 + 65536;
+    int32_t i2 = i0 + 131072;
+    int32_t i3 = i0 + 196608;
+    float v0 = load_penalized_logit(row, token_counts, i0, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v1 = load_penalized_logit(row, token_counts, i1, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v2 = load_penalized_logit(row, token_counts, i2, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v3 = load_penalized_logit(row, token_counts, i3, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    if (i0 >= V) i0 = 0x7fffffff;
+    if (i1 >= V) i1 = 0x7fffffff;
+    if (i2 >= V) i2 = 0x7fffffff;
+    if (i3 >= V) i3 = 0x7fffffff;
+
+    for (int k = 0; k < K_eff; ++k) {
+        float   bv = v0;
+        int32_t bi = i0;
+        if (better_pair(v1, i1, bv, bi)) { bv = v1; bi = i1; }
+        if (better_pair(v2, i2, bv, bi)) { bv = v2; bi = i2; }
+        if (better_pair(v3, i3, bv, bi)) { bv = v3; bi = i3; }
+
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (ln == 0) { sh_v[wp] = bv; sh_i[wp] = bi; }
+        __syncthreads();
+        if (tid < 32) {
+            float   vv = (tid < 8) ? sh_v[tid] : -1e30f;
+            int32_t ii = (tid < 8) ? sh_i[tid] : 0x7fffffff;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   ov = __shfl_down_sync(0xffffffffu, vv, off);
+                const int32_t oi = __shfl_down_sync(0xffffffffu, ii, off);
+                if (better_pair(ov, oi, vv, ii)) { vv = ov; ii = oi; }
+            }
+            if (tid == 0) {
+                blk_val[out_base + k] = vv;
+                blk_idx[out_base + k] = ii;
+                sh_win_i = ii;
+            }
+        }
+        __syncthreads();
+        const int32_t wi = sh_win_i;
+        if (i0 == wi) { v0 = -1e30f; i0 = 0x7fffffff; }
+        if (i1 == wi) { v1 = -1e30f; i1 = 0x7fffffff; }
+        if (i2 == wi) { v2 = -1e30f; i2 = 0x7fffffff; }
+        if (i3 == wi) { v3 = -1e30f; i3 = 0x7fffffff; }
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void dense_sample_stage2_kernel(
+    const float*   __restrict__ blk_val, // [T, 256, kMaxTopK]
+    const int32_t* __restrict__ blk_idx, // [T, 256, kMaxTopK]
+    const int32_t* __restrict__ pos_ids, // [T]
+    int32_t*       __restrict__ out_tok, // [T]
+    const SampleParamsDevice* __restrict__ params
+) {
+    const int t   = blockIdx.x;
+    const int tid = threadIdx.x; // 0..255
+    const int wp  = tid >> 5;
+    const int ln  = tid & 31;
+
+    const SampleParamsDevice sp = *params;
+    const int K_eff = (sp.temperature <= 0.0f || sp.top_k <= 1)
+        ? 1
+        : ((sp.top_k > kMaxTopK) ? kMaxTopK : sp.top_k);
+    const size_t base = (static_cast<size_t>(t) * kStage1Blocks + tid) * kMaxTopK;
+
+    int     cur_k = 0;
+    float   cur_v = blk_val[base];
+    int32_t cur_i = blk_idx[base];
+
+    __shared__ float   sh_v[8];
+    __shared__ int32_t sh_i[8];
+    __shared__ int32_t sh_tid[8];
+    __shared__ int32_t sh_win_tid;
+    __shared__ float   top_v[kMaxTopK];
+    __shared__ int32_t top_i[kMaxTopK];
+    __shared__ float   top_prob[kMaxTopK];
+
+    for (int k = 0; k < K_eff; ++k) {
+        float   bv = cur_v;
+        int32_t bi = cur_i;
+        int32_t bt = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float   ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
+            const int32_t ot = __shfl_down_sync(0xffffffffu, bt, off);
+            if (better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; bt = ot; }
+        }
+        if (ln == 0) { sh_v[wp] = bv; sh_i[wp] = bi; sh_tid[wp] = bt; }
+        __syncthreads();
+        if (tid < 32) {
+            float   vv = (tid < 8) ? sh_v[tid]   : -1e30f;
+            int32_t ii = (tid < 8) ? sh_i[tid]   : 0x7fffffff;
+            int32_t tt = (tid < 8) ? sh_tid[tid] : -1;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float   ov = __shfl_down_sync(0xffffffffu, vv, off);
+                const int32_t oi = __shfl_down_sync(0xffffffffu, ii, off);
+                const int32_t ot = __shfl_down_sync(0xffffffffu, tt, off);
+                if (better_pair(ov, oi, vv, ii)) { vv = ov; ii = oi; tt = ot; }
+            }
+            if (tid == 0) {
+                top_v[k] = vv;
+                top_i[k] = (ii == 0x7fffffff) ? 0 : ii;
+                sh_win_tid = tt;
+            }
+        }
+        __syncthreads();
+        if (tid == sh_win_tid) {
+            cur_k += 1;
+            if (cur_k < K_eff) {
+                cur_v = blk_val[base + cur_k];
+                cur_i = blk_idx[base + cur_k];
+            } else {
+                cur_v = -1e30f;
+                cur_i = 0x7fffffff;
+            }
+        }
+    }
+
+    if (tid == 0) {
+        if (sp.temperature <= 0.0f || K_eff == 1) {
+            store_release_sys_s32(&out_tok[t], top_i[0]);
+            return;
+        }
+        const float inv_t = 1.0f / sp.temperature;
+        const float v0    = top_v[0];
+        float sum_p = 0.0f;
+        for (int k = 0; k < K_eff; ++k) {
+            const float p = (top_v[k] > -1e29f) ? expf((top_v[k] - v0) * inv_t) : 0.0f;
+            top_prob[k] = p;
+            sum_p += p;
+        }
+        const float p_thresh = sp.top_p * sum_p;
+        float   cum      = 0.0f;
+        float   best_sc  = -1e30f;
+        int32_t best_tok = top_i[0];
+        const uint32_t abs_pos = static_cast<uint32_t>(pos_ids[t]);
+        for (int k = 0; k < K_eff; ++k) {
+            if (top_v[k] <= -1e29f) break;
+            if (k > 0 && sp.top_p < 1.0f && cum >= p_thresh) break;
+            cum += top_prob[k];
+            const float sc = (top_v[k] - v0) * inv_t
+                           + philox4x32_10_gumbel(sp.seed, abs_pos, static_cast<uint32_t>(top_i[k]));
+            if (better_pair(sc, top_i[k], best_sc, best_tok)) {
+                best_sc  = sc;
+                best_tok = top_i[k];
+            }
+        }
+        store_release_sys_s32(&out_tok[t], best_tok);
+    }
+}
+
+inline void launch_sample_dev(
+    const float* Logits, float* blk_val, int32_t* blk_idx,
+    const int32_t* pos_ids, int32_t* out_tok,
+    int T, int V,
+    const SampleParamsDevice* d_params,
+    const int32_t* d_token_counts,
+    cudaStream_t stream
+) {
+    dense_sample_stage1_kernel<<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
+        Logits, blk_val, blk_idx, V, d_params, d_token_counts);
+    dense_sample_stage2_kernel<<<T, 256, 0, stream>>>(
+        blk_val, blk_idx, pos_ids, out_tok, d_params);
+}
+
+} // namespace dense_sampler
 
 // Forward-compatible C++20 accessors for Muse-Glimmer ModelShape v2 fields
 // (bind directly to ModelShape fields when present, with verified ground-truth defaults).
@@ -174,7 +494,6 @@ struct DenseLinearView {
     int N = 0;
     int K = 0;
     bool is_nvfp4() const noexcept { return q4 != nullptr; }
-    bool is_bf16()  const noexcept { return bf16 != nullptr; }
 };
 
 struct DenseLmHeadView {
@@ -182,10 +501,6 @@ struct DenseLmHeadView {
     const uint64_t*      q4   = nullptr;
     const uint8_t*       s1   = nullptr;
     const float*         s2   = nullptr;
-    // Optional: INT6-g32
-    const uint32_t*      qlo  = nullptr;
-    const uint16_t*      qhi  = nullptr;
-    const __half*        sc   = nullptr;
     // Fallback: BF16
     const __nv_bfloat16* bf16 = nullptr;
     int V = 0;
@@ -250,6 +565,10 @@ public:
         if (shape_.qsa_head_dim != kernels::kDenseAttnHeadDim) {
             throw std::runtime_error("DenseHybridRunner currently requires head_dim == 128, got " +
                                      std::to_string(shape_.qsa_head_dim));
+        }
+        if (shape_.vocab_size > 262144) {
+            throw std::runtime_error("DenseHybridRunner sampler requires vocab_size <= 262144, got " +
+                                     std::to_string(shape_.vocab_size));
         }
 
         rms_norm_eps_            = dh_rms_norm_eps(shape_);
@@ -466,14 +785,13 @@ public:
         std::vector<uint32_t> ref_logit_bits(static_cast<size_t>(shape_.vocab_size));
         std::vector<uint32_t> cur_logit_bits(static_cast<size_t>(shape_.vocab_size));
 
-        kernels::SampleParamsDevice sp{};
+        dense_sampler::SampleParamsDevice sp{};
         sp.top_k = 1;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
         sp.seed = 0;
         sp.presence_penalty = 0.0f;
         sp.frequency_penalty = 0.0f;
-        sp.apply_batch_pen = 0;
         OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
 
         for (int r = 0; r < replays; ++r) {
@@ -542,19 +860,18 @@ public:
         // 2. Resolve effective sampling parameters (request overrides -> ServerConfig defaults)
         const float eff_temp  = req.has_temperature ? req.temperature : cfg_.default_temperature;
         const float eff_top_p = req.has_top_p       ? req.top_p       : cfg_.default_top_p;
-        const int   eff_top_k = std::min(req.has_top_k ? req.top_k : cfg_.default_top_k, kernels::kMaxGumbelTopK);
+        const int   eff_top_k = std::min(req.has_top_k ? req.top_k : cfg_.default_top_k, dense_sampler::kMaxTopK);
         const float eff_pres  = req.has_presence_penalty  ? req.presence_penalty  : cfg_.default_presence_penalty;
         const float eff_freq  = req.has_frequency_penalty ? req.frequency_penalty : cfg_.default_frequency_penalty;
         const uint64_t eff_seed = req.seed;
 
-        kernels::SampleParamsDevice sp{};
+        dense_sampler::SampleParamsDevice sp{};
         sp.top_k             = (eff_temp <= 0.0f) ? 1 : std::max(1, eff_top_k);
         sp.temperature       = (eff_temp < 0.0f) ? 0.0f : eff_temp;
         sp.top_p             = std::max(0.01f, std::min(1.0f, eff_top_p));
         sp.seed              = eff_seed;
         sp.presence_penalty  = eff_pres;
         sp.frequency_penalty = eff_freq;
-        sp.apply_batch_pen   = 0;
 
         ensure_t1_graph_captured();
 
@@ -646,7 +963,7 @@ public:
             // Update per-request token counts for presence/frequency penalty (Check 10!)
             if (eff_pres != 0.0f || eff_freq != 0.0f) {
                 OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-                kernels::increment_token_counts_kernel<<<1, 1, 0, st_main_>>>(
+                dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
                     d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
             }
 
@@ -711,8 +1028,8 @@ private:
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * sizeof(float)) * 2; // part_m, part_l
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * kernels::kDenseAttnHeadDim * sizeof(float)); // part_o
         tot += align256(16ULL * V * sizeof(float));                  // dLogits (up to T=16 for DFlash-2!)
-        tot += align256(16ULL * 256ULL * kernels::kMaxGumbelTopK * sizeof(float));
-        tot += align256(16ULL * 256ULL * kernels::kMaxGumbelTopK * sizeof(int32_t));
+        tot += align256(16ULL * 256ULL * dense_sampler::kMaxTopK * sizeof(float));
+        tot += align256(16ULL * 256ULL * dense_sampler::kMaxTopK * sizeof(int32_t));
         tot += align256(V * sizeof(int32_t));                        // dTokenCounts
         tot += align256(T * sizeof(int32_t)) * 2;                    // dTokIn, dPosIds
         tot += align256(static_cast<size_t>((max_ctx_ + 511) / 512) * sizeof(int32_t)); // dPageTable
@@ -792,7 +1109,7 @@ private:
         // Final norm: ALWAYS STANDARD `w` (NO +1.0!)
         final_norm_w_ = upload_norm_f32(rd, "final_norm.weight", /*add_one_if_bf16=*/false);
 
-        // LM Head: NVFP4 primary, INT6-g32 or BF16 fallback
+        // LM Head: NVFP4 primary, BF16 fallback (INT6-g32 fails loud)
         lm_head_.V = V;
         lm_head_.H = H;
         if (rd.has("lm_head.q4")) {
@@ -800,9 +1117,8 @@ private:
             lm_head_.s1 = upload_raw<uint8_t>(rd,  "lm_head.s1");
             lm_head_.s2 = upload_raw<float>(rd,    "lm_head.s2");
         } else if (rd.has("lm_head.qlo")) {
-            lm_head_.qlo = upload_raw<uint32_t>(rd, "lm_head.qlo");
-            lm_head_.qhi = upload_raw<uint16_t>(rd, "lm_head.qhi");
-            lm_head_.sc  = upload_raw<__half>(rd,   "lm_head.sc");
+            throw std::runtime_error(
+                "DenseHybridRunner does not support INT6-g32 lm_head; pack lm_head as NVFP4 (default) or BF16");
         } else {
             lm_head_.bf16 = upload_raw<__nv_bfloat16>(rd, "lm_head.weight");
         }
@@ -902,14 +1218,14 @@ private:
         d_part_o_ = arena_->alloc_typed<float>(16ULL * Hq * max_sp * D);
 
         d_logits_        = arena_->alloc_typed<float>(16ULL * V);
-        d_argmax_val_    = arena_->alloc_typed<float>(16ULL * 256ULL * kernels::kMaxGumbelTopK);
-        d_argmax_idx_    = arena_->alloc_typed<int32_t>(16ULL * 256ULL * kernels::kMaxGumbelTopK);
+        d_argmax_val_    = arena_->alloc_typed<float>(16ULL * 256ULL * dense_sampler::kMaxTopK);
+        d_argmax_idx_    = arena_->alloc_typed<int32_t>(16ULL * 256ULL * dense_sampler::kMaxTopK);
         d_token_counts_  = arena_->alloc_typed<int32_t>(V);
         d_tok_in_        = arena_->alloc_typed<int32_t>(T);
         d_pos_ids_       = arena_->alloc_typed<int32_t>(T);
         d_out_tok_       = arena_->alloc_typed<int32_t>(16);
         d_single_tok_tmp_= arena_->alloc_typed<int32_t>(1);
-        d_sample_params_ = arena_->alloc_typed<kernels::SampleParamsDevice>(1);
+        d_sample_params_ = arena_->alloc_typed<dense_sampler::SampleParamsDevice>(1);
 
         if (!shape_.tap_layers.empty()) {
             d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(shape_.tap_layers.size() * 16ULL * H);
@@ -969,13 +1285,6 @@ private:
             kernels::launch_nvfp4_lm_head_f32(
                 H_final, lm_head_.q4, lm_head_.s1, lm_head_.s2, d_logits_,
                 T_head, lm_head_.V, lm_head_.H,
-                output_multiplier_, final_logit_softcapping_, st_main_);
-        } else if (lm_head_.qlo != nullptr) {
-            kernels::launch_lm_head_int6_g32(
-                H_final, lm_head_.qlo, lm_head_.qhi, lm_head_.sc, d_logits_,
-                T_head, lm_head_.V, lm_head_.H, st_main_);
-            kernels::launch_apply_logit_scale_softcap_f32(
-                d_logits_, T_head, lm_head_.V,
                 output_multiplier_, final_logit_softcapping_, st_main_);
         } else {
             kernels::launch_bf16_lm_head_f32(
@@ -1142,7 +1451,7 @@ private:
 
         // Safe dummy inputs at pos=0 during capture
         const int32_t zero_i = 0;
-        kernels::SampleParamsDevice sp{};
+        dense_sampler::SampleParamsDevice sp{};
         sp.top_k = 1; sp.temperature = 0.0f; sp.top_p = 1.0f;
         OPTC_CK(cudaMemcpyAsync(d_tok_in_, &zero_i, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &zero_i, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -1151,9 +1460,9 @@ private:
 
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/false);
-        kernels::launch_sample_top20_gumbel_248k_dev(
+        dense_sampler::launch_sample_dev(
             d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_,
-            1, shape_.vocab_size, d_sample_params_, d_token_counts_, nullptr, st_main_);
+            1, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_);
         OPTC_CK(cudaStreamEndCapture(st_main_, &decode_graph_t1_));
         OPTC_CK(cudaGraphInstantiate(&decode_graph_t1_exec_, decode_graph_t1_, 0));
     }
@@ -1171,9 +1480,9 @@ private:
 
     int32_t sample_current_logits_dev(int32_t abs_pos) {
         OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &abs_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-        kernels::launch_sample_top20_gumbel_248k_dev(
+        dense_sampler::launch_sample_dev(
             d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_,
-            1, shape_.vocab_size, d_sample_params_, d_token_counts_, nullptr, st_main_);
+            1, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_);
         OPTC_CK(cudaEventRecord(ev_step_, st_main_));
         wddm_safe_wait_event(ev_step_);
         int32_t out_tok = 0;
@@ -1182,14 +1491,7 @@ private:
     }
 
     int32_t sample_current_logits_greedy(int32_t abs_pos) {
-        (void)abs_pos;
-        kernels::launch_argmax_248k(
-            d_logits_, d_argmax_val_, d_argmax_idx_, d_out_tok_, 1, shape_.vocab_size, st_main_);
-        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
-        wddm_safe_wait_event(ev_step_);
-        int32_t out_tok = 0;
-        OPTC_CK(cudaMemcpy(&out_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost));
-        return out_tok;
+        return sample_current_logits_dev(abs_pos);
     }
 
     DensePrefixSnapshot capture_snapshot(const std::vector<int32_t>& tokens, int seq_len) {
@@ -1359,7 +1661,7 @@ private:
     int32_t* d_pos_ids_        = nullptr;
     int32_t* d_out_tok_        = nullptr;
     int32_t* d_single_tok_tmp_ = nullptr;
-    kernels::SampleParamsDevice* d_sample_params_ = nullptr;
+    dense_sampler::SampleParamsDevice* d_sample_params_ = nullptr;
 
     std::deque<DensePrefixSnapshot> prefix_cache_;
     std::mutex mu_;
