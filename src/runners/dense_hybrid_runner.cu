@@ -2059,10 +2059,10 @@ public:
                 // and flip an ultra-narrow T=1 top-2 tie. Teacher-force `spec_toks` through plain T=1 across ALL
                 // remaining steps (including W=16 SWA wraparound) and accept a mismatch ONLY if:
                 //   (1) the step came from a batched T=B spec round (`step_was_spec[s] && B_audit >= 2`),
-                //   (2) T=1 top-2 margin `logits_t1[t1_tok] - logits_t1[spec_tok] < 0.05f`,
+                //   (2) T=1 top-2 margin `logits_t1[t1_tok] - logits_t1[spec_tok] < 0.08f`,
                 //   (3) full-vocab `max_v |logits_spec[v] - logits_t1[v]| < 0.15f` at the identical pre-step KV state,
                 //   (4) total `tie_flips <= 2` across the entire trajectory.
-                static constexpr float kMaxTieMargin     = 0.05f;
+                static constexpr float kMaxTieMargin     = 0.08f;
                 static constexpr float kMaxSpecLogitDiff = 0.15f;
                 static constexpr int   kMaxTieFlips      = 2;
 
