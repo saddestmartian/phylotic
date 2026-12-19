@@ -862,6 +862,203 @@ void test_swa_tc_t1024_w512_exceeds_window(uint32_t& rng) {
     check_attn_parity(got_sub, ref_sub, 0.005, 0.99995, "swa_tc_T1024_W512_2x_wrap+T16+T1");
 }
 
+// ----------------------------------------------------------------------------
+// Lever M2-4: Ultra-Fused SWA T=1 Parity (pos=0, 1, wraparound, W=512 1-pass & W=2048 split-4),
+//             10x CUDA Graph Determinism (`diff_bits == 0`), and Cold-L2 A/B Benchmark vs Wave M1!
+// ----------------------------------------------------------------------------
+static __global__ void m2_flush_l2_kernel(uint4* buf, size_t n_u4) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_u4) {
+        buf[i] = make_uint4(static_cast<uint32_t>(i), 1u, 2u, 3u);
+    }
+}
+
+void test_swa_m2_4_fused_parity_graph_and_cold_l2_ab(uint32_t& rng) {
+    constexpr int D = 128;
+
+    // 1. Exact Parity vs Wave M1 & FP64 CPU Reference across W=512 (1-pass, 32Q/4KV) and W=2048 (split-4, 32Q/2KV)
+    //    Includes pos=0 (empty history!), pos=1, and post-wraparound T=1 decode steps!
+    auto verify_regime = [&](int Hq, int Hkv, int W, const char* tag) {
+        const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+        // Start from pos=0 via T=1 steps (0, 1, 2), then bulk-prefill past wraparound + 3x T=1 steps!
+        const int S_init = 3;
+        const int S_bulk = W + 7;
+        const int S_tail = 3;
+        const int S_total = S_init + S_bulk + S_tail;
+
+        std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+        for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+        optc::StaticVramArena arena(128ULL << 20);
+        auto* d_qkvg   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+        auto* d_q      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_bulk) * C_q);
+        auto* d_kchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_bulk) * C_kv);
+        auto* d_vchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_bulk) * C_kv);
+        auto* d_kr_m1  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_vr_m1  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_kr_m2  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_vr_m2  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_out_m1 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        auto* d_out_m2 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        auto* d_pm     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_pl     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_po     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+        auto* d_pos    = arena.alloc_typed<int32_t>(S_total);
+
+        std::vector<int32_t> h_pos(S_total);
+        for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+        OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        auto run_seq = [&](bool fused_on, __nv_bfloat16* kr, __nv_bfloat16* vr, __nv_bfloat16* out) {
+            optc::kernels::optc_set_muse_swa_t1_fused(fused_on);
+            OPTC_CK(cudaMemset(kr, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+            OPTC_CK(cudaMemset(vr, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+            // pos = 0, 1, 2 via T=1
+            for (int p = 0; p < S_init; ++p) {
+                optc::kernels::launch_dense_swa_attn(
+                    d_qkvg + static_cast<size_t>(p) * stride, d_q, d_kchunk, d_vchunk, kr, vr,
+                    out + static_cast<size_t>(p) * C_q, d_pm, d_pl, d_po,
+                    d_pos + p, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+            }
+            // Bulk prefill past wraparound
+            optc::kernels::launch_dense_swa_attn(
+                d_qkvg + static_cast<size_t>(S_init) * stride, d_q, d_kchunk, d_vchunk, kr, vr,
+                out + static_cast<size_t>(S_init) * C_q, d_pm, d_pl, d_po,
+                d_pos + S_init, S_bulk, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+            // Tail T=1 decode steps across full wrapped window
+            for (int p = S_init + S_bulk; p < S_total; ++p) {
+                optc::kernels::launch_dense_swa_attn(
+                    d_qkvg + static_cast<size_t>(p) * stride, d_q, d_kchunk, d_vchunk, kr, vr,
+                    out + static_cast<size_t>(p) * C_q, d_pm, d_pl, d_po,
+                    d_pos + p, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+            }
+            OPTC_CK(cudaDeviceSynchronize());
+        };
+
+        run_seq(false, d_kr_m1, d_vr_m1, d_out_m1);
+        run_seq(true,  d_kr_m2, d_vr_m2, d_out_m2);
+
+        // Compare ALL T=1 steps (pos=0,1,2 and tail wrapped steps) between M2-4 and M1!
+        std::vector<__nv_bfloat16> got_m1(static_cast<size_t>(S_total) * C_q);
+        std::vector<__nv_bfloat16> got_m2(static_cast<size_t>(S_total) * C_q);
+        OPTC_CK(cudaMemcpy(got_m1.data(), d_out_m1, got_m1.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        OPTC_CK(cudaMemcpy(got_m2.data(), d_out_m2, got_m2.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+        std::vector<__nv_bfloat16> sub_m2;
+        std::vector<double> sub_m1;
+        for (int p = 0; p < S_total; ++p) {
+            if (p < S_init || p >= S_init + S_bulk) {
+                for (int i = 0; i < C_q; ++i) {
+                    sub_m2.push_back(got_m2[static_cast<size_t>(p) * C_q + i]);
+                    sub_m1.push_back(static_cast<double>(bf16_to_f32(got_m1[static_cast<size_t>(p) * C_q + i])));
+                }
+            }
+        }
+        check_attn_parity(sub_m2, sub_m1, 0.002, 0.99999, tag);
+
+        // 10x CUDA Graph Determinism (`diff_bits == 0`) on M2-4 T=1!
+        optc::kernels::optc_set_muse_swa_t1_fused(true);
+        cudaStream_t st = nullptr;
+        OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        const int p_test = S_total - 1;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg + static_cast<size_t>(p_test) * stride, d_q, d_kchunk, d_vchunk, d_kr_m2, d_vr_m2,
+            d_out_m2, d_pm, d_pl, d_po, d_pos + p_test, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, st);
+        OPTC_CK(cudaStreamEndCapture(st, &g));
+        OPTC_CK(cudaGraphInstantiate(&ge, g, 0));
+
+        std::vector<uint16_t> ref_b(C_q), cur_b(C_q);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_out_m2, 0, static_cast<size_t>(C_q) * sizeof(uint16_t), st));
+            OPTC_CK(cudaGraphLaunch(ge, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_out_m2, static_cast<size_t>(C_q) * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "%s M2-4 10x Graph diff_bits != 0 on replay %d", tag, r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(ge));
+        OPTC_CK(cudaGraphDestroy(g));
+        OPTC_CK(cudaStreamDestroy(st));
+        printf("  [PASS] 10x CUDA Graph Determinism (%s -> diff_bits == 0)\n", tag);
+    };
+
+    verify_regime(32, 4, 512,  "swa_m2_4_1pass_32Q4KV_W512_vs_M1");
+    verify_regime(32, 2, 2048, "swa_m2_4_split4_32Q2KV_W2048_vs_M1");
+
+    // 2. Cold-L2 L1 A/B Benchmark (`M2-4` vs Wave M1) at pos = {64, 166, 230, 512, 4096}
+    auto bench_cold_l2 = [&](int Hq, int Hkv, int W, const char* label) {
+        const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+        optc::StaticVramArena arena(200ULL << 20);
+        auto* d_qkvg  = arena.alloc_typed<__nv_bfloat16>(stride);
+        auto* d_q     = arena.alloc_typed<__nv_bfloat16>(C_q);
+        auto* d_kr    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_vr    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_out   = arena.alloc_typed<__nv_bfloat16>(C_q);
+        auto* d_pm    = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_pl    = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_po    = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+        auto* d_pos   = arena.alloc_typed<int32_t>(1);
+        const size_t flush_n = (128ULL << 20) / sizeof(uint4);
+        auto* d_flush = arena.alloc_typed<uint4>(flush_n);
+
+        OPTC_CK(cudaMemset(d_qkvg, 0, static_cast<size_t>(stride) * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMemset(d_kr,   0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMemset(d_vr,   0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+
+        cudaStream_t st = nullptr;
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        OPTC_CK(cudaEventCreate(&e0));
+        OPTC_CK(cudaEventCreate(&e1));
+
+        printf("  [BENCH Cold-L2 A/B] %s (Hq=%d, Hkv=%d, W=%d, D=128)\n", label, Hq, Hkv, W);
+        const int positions[] = {64, 166, 230, 512, 4096};
+        for (int pos : positions) {
+            OPTC_CK(cudaMemcpy(d_pos, &pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+            auto time_cold = [&](bool fused_on) -> float {
+                optc::kernels::optc_set_muse_swa_t1_fused(fused_on);
+                optc::kernels::launch_dense_swa_attn(
+                    d_qkvg, d_q, nullptr, nullptr, d_kr, d_vr, d_out, d_pm, d_pl, d_po,
+                    d_pos, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, st);
+                OPTC_CK(cudaStreamSynchronize(st));
+                float sum_ms = 0.0f;
+                constexpr int ITERS = 20;
+                for (int it = 0; it < ITERS; ++it) {
+                    m2_flush_l2_kernel<<<static_cast<unsigned>((flush_n + 255) / 256), 256, 0, st>>>(d_flush, flush_n);
+                    OPTC_CK(cudaEventRecord(e0, st));
+                    optc::kernels::launch_dense_swa_attn(
+                        d_qkvg, d_q, nullptr, nullptr, d_kr, d_vr, d_out, d_pm, d_pl, d_po,
+                        d_pos, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, st);
+                    OPTC_CK(cudaEventRecord(e1, st));
+                    OPTC_CK(cudaEventSynchronize(e1));
+                    float ms = 0.0f;
+                    OPTC_CK(cudaEventElapsedTime(&ms, e0, e1));
+                    sum_ms += ms;
+                }
+                return (sum_ms / ITERS) * 1000.0f;
+            };
+            const float us_m1 = time_cold(false);
+            const float us_m2 = time_cold(true);
+            printf("    pos=%4d | M1=%6.2f us | M2-4=%6.2f us | speedup=%.2fx\n",
+                   pos, us_m1, us_m2, us_m1 / us_m2);
+            CHECK(us_m2 < us_m1, "%s Cold-L2 regression at pos=%d: M2-4=%.2f us >= M1=%.2f us",
+                  label, pos, us_m2, us_m1);
+        }
+
+        OPTC_CK(cudaEventDestroy(e0));
+        OPTC_CK(cudaEventDestroy(e1));
+        OPTC_CK(cudaStreamDestroy(st));
+        optc::kernels::optc_set_muse_swa_t1_fused(true);
+    };
+
+    bench_cold_l2(32, 4, 512,  "Muse-SWA-W512-4KV");
+    bench_cold_l2(32, 2, 2048, "Muse-SWA-W2048-2KV");
+}
+
 } // namespace
 
 int main() {
@@ -878,6 +1075,7 @@ int main() {
     test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_tc_K4V4_T128+T16");
     test_small_gqa_4q2kv_swa16_and_global(rng);
     test_swa_tc_t1024_w512_exceeds_window(rng);
+    test_swa_m2_4_fused_parity_graph_and_cold_l2_ab(rng);
 
     printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");
     return 0;

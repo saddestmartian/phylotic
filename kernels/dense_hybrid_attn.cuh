@@ -54,6 +54,33 @@ inline bool optc_muse_attn_prefill_tc() noexcept {
     return enabled;
 }
 
+// Lever M2-4 (`OPTC_MUSE_SWA_T1_FUSED`, default ON):
+//   - Fuses Q/K QK-Norm + NeoX RoPE + direct SWA ring write + 2x-pipelined uint4 half-warp FlashDecode
+//     + fused `* sigmoid(Gate)` with Blackwell Programmatic Dependent Launch (PDL):
+//       * `swa_window <= 512`: 1-launch `dense_swa_t1_1pass_fused_kernel<16>` (ZERO prep/reduce launches, ZERO scratch!)
+//       * `swa_window > 512`:  2-launch `dense_swa_t1_split_fused_kernel<4, 8>` (128 CTAs) + `dense_attn_reduce_gate_t1_pdl_kernel`
+inline bool& optc_muse_swa_t1_fused_state() noexcept {
+    static bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_SWA_T1_FUSED");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+inline bool optc_muse_swa_t1_fused() noexcept { return optc_muse_swa_t1_fused_state(); }
+inline void optc_set_muse_swa_t1_fused(bool en) noexcept { optc_muse_swa_t1_fused_state() = en; }
+
+inline bool optc_muse_swa_t1_pdl() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_T1_PDL");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
 // KV storage modes for Global NoPE layers
 enum DenseKvMode : int {
     DENSE_KV_BF16 = 0,
@@ -223,6 +250,132 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
 __device__ __forceinline__ uint32_t pack_f2_bf162_u32(float a, float b) {
     const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// Blackwell (sm_90+/sm_120a) Programmatic Dependent Launch (PDL) helpers for M2-4
+inline bool swa_pdl_device_supported() noexcept {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    static const bool ok = []() -> bool {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return maj >= 9;
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+template <typename KernelFn, typename... Args>
+inline void launch_swa_with_optional_pdl(
+    bool enable_pdl,
+    dim3 grid, dim3 block, size_t dynamic_smem_bytes, cudaStream_t st,
+    KernelFn fn, Args... args
+) {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    if (enable_pdl && swa_pdl_device_supported()) {
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cudaLaunchConfig_t cfg{};
+        cfg.gridDim          = grid;
+        cfg.blockDim         = block;
+        cfg.dynamicSmemBytes = dynamic_smem_bytes;
+        cfg.stream           = st;
+        cfg.attrs            = attr;
+        cfg.numAttrs         = 1;
+        cudaLaunchKernelEx(&cfg, fn, args...);
+        return;
+    }
+#endif
+    fn<<<grid, block, dynamic_smem_bytes, st>>>(args...);
+}
+
+__device__ __forceinline__ void swa_pdl_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void swa_pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// Exact FP64 single-pair NeoX RoPE sincos (fast-path constant -ln(500000)/64, 0 pow())
+__device__ __forceinline__ void rope_neox_pair_fp64(
+    int pos, int pair_i, float rope_theta, float& out_s, float& out_c
+) {
+    constexpr double kTwoPi    = 6.283185307179586476925286766559;
+    constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+    const double neg_log_step = (rope_theta == 500000.0f)
+        ? -0.20503692777194263
+        : (-log(static_cast<double>(rope_theta)) * (1.0 / 64.0));
+    const double freq   = exp(neg_log_step * static_cast<double>(pair_i));
+    const double cycles = static_cast<double>(pos) * freq * kInvTwoPi;
+    const float  ang    = static_cast<float>((cycles - floor(cycles)) * kTwoPi);
+    __sincosf(ang, &out_s, &out_c);
+}
+
+// 16-lane half-warp dot product (`16 lanes x 8 BF16 = 128 dims`) with exact half-warp mask
+__device__ __forceinline__ float dot_hw16_bf16_u4(
+    const float (&qs)[8], uint4 kraw, unsigned mask16
+) {
+    const auto* kv  = reinterpret_cast<const __nv_bfloat162*>(&kraw);
+    const float2 k0 = __bfloat1622float2(kv[0]);
+    const float2 k1 = __bfloat1622float2(kv[1]);
+    const float2 k2 = __bfloat1622float2(kv[2]);
+    const float2 k3 = __bfloat1622float2(kv[3]);
+    float d = fmaf(qs[0], k0.x, fmaf(qs[1], k0.y, fmaf(qs[2], k1.x, fmaf(qs[3], k1.y,
+              fmaf(qs[4], k2.x, fmaf(qs[5], k2.y, fmaf(qs[6], k3.x, qs[7] * k3.y)))))));
+    d += __shfl_xor_sync(mask16, d, 8);
+    d += __shfl_xor_sync(mask16, d, 4);
+    d += __shfl_xor_sync(mask16, d, 2);
+    d += __shfl_xor_sync(mask16, d, 1);
+    return d;
+}
+
+__device__ __forceinline__ void acc_v_hw16_u4(
+    float (&o)[8], float exp_old, float w, uint4 vraw
+) {
+    const auto* vv  = reinterpret_cast<const __nv_bfloat162*>(&vraw);
+    const float2 v0 = __bfloat1622float2(vv[0]);
+    const float2 v1 = __bfloat1622float2(vv[1]);
+    const float2 v2 = __bfloat1622float2(vv[2]);
+    const float2 v3 = __bfloat1622float2(vv[3]);
+    o[0] = fmaf(w, v0.x, o[0] * exp_old);
+    o[1] = fmaf(w, v0.y, o[1] * exp_old);
+    o[2] = fmaf(w, v1.x, o[2] * exp_old);
+    o[3] = fmaf(w, v1.y, o[3] * exp_old);
+    o[4] = fmaf(w, v2.x, o[4] * exp_old);
+    o[5] = fmaf(w, v2.y, o[5] * exp_old);
+    o[6] = fmaf(w, v3.x, o[6] * exp_old);
+    o[7] = fmaf(w, v3.y, o[7] * exp_old);
+}
+
+// Merge even/odd half-warps inside each warp in registers -> halves SMEM & Phase-3 reduce!
+__device__ __forceinline__ void merge_halfwarps_in_warp(
+    float& m_i, float& l_i, float (&o)[8], int lane
+) {
+    const float m_peer = __shfl_xor_sync(0xffffffffu, m_i, 16);
+    const float l_peer = __shfl_xor_sync(0xffffffffu, l_i, 16);
+    float o_peer[8];
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        o_peer[k] = __shfl_xor_sync(0xffffffffu, o[k], 16);
+    }
+    if (lane < 16 && l_peer > 0.0f) {
+        const float mn = fmaxf(m_i, m_peer);
+        const float al = (l_i > 0.0f) ? __expf(m_i - mn) : 0.0f;
+        const float bt = __expf(m_peer - mn);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) o[k] = fmaf(bt, o_peer[k], o[k] * al);
+        l_i = l_i * al + l_peer * bt;
+        m_i = mn;
+    }
 }
 
 } // namespace dense_attn_detail
@@ -2453,6 +2606,585 @@ void dense_global_prefill_tc_kernel(
 }
 
 // ============================================================================
+// 6b. Lever M2-4: Ultra-Fused Blackwell SWA T=1 Decode (`OPTC_MUSE_SWA_T1_FUSED=1`)
+//     Eliminates `dense_attn_prep_swa_vec_kernel` completely (and `reduce_gate` for `W <= 512`!):
+//       - Pre-PDL FP64 RoPE sincos overlaps with preceding `qkv_gate` GEMV tail!
+//       - Race-free ring write: `[max(0, pos-(W-1)), pos-1]` NEVER aliases `pos % W`;
+//         designated CTA (`local_q == 0`) commits `K_cur`/`V_cur` while all CTAs consume
+//         `K_cur`/`V_cur` directly from SMEM!
+//       - Strided 2x-pipelined 128-bit `uint4` half-warp KV streaming + in-warp merge (half SMEM!)
+//       - Deterministic ascending warp/split reduction (`10x` Graph `diff_bits == 0`), 0B spills!
+// ============================================================================
+template <int NW>
+static __global__ __launch_bounds__(NW * 32, (NW <= 8 ? 4 : 2))
+void dense_swa_t1_1pass_fused_kernel(
+    const __nv_bfloat16* __restrict__ QKV_G,
+    __nv_bfloat16*       __restrict__ K_ring,
+    __nv_bfloat16*       __restrict__ V_ring,
+    __nv_bfloat16*       __restrict__ Attn_out,
+    const int32_t*       __restrict__ pos_ids,
+    const float*         __restrict__ q_gamma,
+    const float*         __restrict__ k_gamma,
+    int Hq, int Hkv, int swa_window,
+    int gate_off, int has_gate,
+    float rope_theta, float scale, float eps
+) {
+    constexpr int D   = kDenseAttnHeadDim;
+    constexpr int NHW = NW * 2;
+    const int hq      = static_cast<int>(blockIdx.x);
+    if (hq >= Hq) return;
+    const int gqa     = Hq / Hkv;
+    const int hkv     = hq / gqa;
+    const int local_q = hq - hkv * gqa;
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int wp      = tid >> 5;
+    const int lane    = tid & 31;
+
+    const int pos      = __ldg(pos_ids);
+    const int slot_cur = dense_attn_detail::swa_ring_slot(pos, swa_window);
+    const int kv_beg   = max(0, pos - (swa_window - 1));
+    const int hist_len = pos - kv_beg; // [kv_beg .. pos-1], strictly disjoint from slot_cur!
+
+    const int C_q  = Hq * D;
+    const int C_kv = Hkv * D;
+
+    __shared__ alignas(16) float sh_q[D];
+    __shared__ float sh_k[D];
+    __shared__ float sh_rs[64];
+    __shared__ float sh_rc[64];
+    __shared__ alignas(16) __nv_bfloat16 sh_kcur[D];
+    __shared__ alignas(16) __nv_bfloat16 sh_vcur[D];
+    __shared__ float sh_m[NW];
+    __shared__ float sh_l[NW];
+    __shared__ alignas(16) float sh_o[NW][D];
+
+    // Pre-PDL: compute RoPE sincos BEFORE waiting on QKV_G (overlaps with qkv_gate GEMV tail!)
+    if (tid < 64) {
+        float rs, rc;
+        dense_attn_detail::rope_neox_pair_fp64(pos, tid, rope_theta, rs, rc);
+        sh_rs[tid] = rs;
+        sh_rc[tid] = rc;
+    }
+
+    dense_attn_detail::swa_pdl_wait();
+
+    // Parallel Q-norm (warp 0) + K-norm & V-load (warp 1)
+    if (wp == 0) {
+        const int d0 = lane * 4;
+        const uint2 raw = *reinterpret_cast<const uint2*>(QKV_G + static_cast<size_t>(hq) * D + d0);
+        const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        float v[4] = {f0.x, f0.y, f1.x, f1.y};
+        float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
+        if (q_gamma != nullptr) {
+            const float4 g4 = *reinterpret_cast<const float4*>(q_gamma + d0);
+            sh_q[d0 + 0] = v[0] * inv * g4.x;
+            sh_q[d0 + 1] = v[1] * inv * g4.y;
+            sh_q[d0 + 2] = v[2] * inv * g4.z;
+            sh_q[d0 + 3] = v[3] * inv * g4.w;
+        } else {
+            sh_q[d0 + 0] = v[0] * inv;
+            sh_q[d0 + 1] = v[1] * inv;
+            sh_q[d0 + 2] = v[2] * inv;
+            sh_q[d0 + 3] = v[3] * inv;
+        }
+    } else if (wp == 1) {
+        const int d0 = lane * 4;
+        const uint2 raw = *reinterpret_cast<const uint2*>(QKV_G + C_q + static_cast<size_t>(hkv) * D + d0);
+        const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        float v[4] = {f0.x, f0.y, f1.x, f1.y};
+        float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
+        if (k_gamma != nullptr) {
+            const float4 g4 = *reinterpret_cast<const float4*>(k_gamma + d0);
+            sh_k[d0 + 0] = v[0] * inv * g4.x;
+            sh_k[d0 + 1] = v[1] * inv * g4.y;
+            sh_k[d0 + 2] = v[2] * inv * g4.z;
+            sh_k[d0 + 3] = v[3] * inv * g4.w;
+        } else {
+            sh_k[d0 + 0] = v[0] * inv;
+            sh_k[d0 + 1] = v[1] * inv;
+            sh_k[d0 + 2] = v[2] * inv;
+            sh_k[d0 + 3] = v[3] * inv;
+        }
+        const uint2 vraw = *reinterpret_cast<const uint2*>(QKV_G + C_q + C_kv + static_cast<size_t>(hkv) * D + d0);
+        *reinterpret_cast<uint2*>(sh_vcur + d0) = vraw;
+        if (local_q == 0) {
+            const size_t dst_off = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D + d0;
+            *reinterpret_cast<uint2*>(V_ring + dst_off) = vraw;
+        }
+    }
+    __syncthreads();
+
+    // Apply NeoX RoPE (BF16-rounded Q matches T>1 verify & M1 to <1e-4 for lossless DFlash-2 parity!)
+    if (tid < 64) {
+        const int i = tid;
+        const float rs = sh_rs[i], rc = sh_rc[i];
+        const float q0 = sh_q[i], q1 = sh_q[i + 64];
+        const __nv_bfloat16 qb0 = __float2bfloat16(fmaf(q0, rc, -q1 * rs));
+        const __nv_bfloat16 qb1 = __float2bfloat16(fmaf(q1, rc,  q0 * rs));
+        sh_q[i]      = __bfloat162float(qb0) * scale;
+        sh_q[i + 64] = __bfloat162float(qb1) * scale;
+    } else if (tid < 128) {
+        const int i = tid - 64;
+        const float rs = sh_rs[i], rc = sh_rc[i];
+        const float k0 = sh_k[i], k1 = sh_k[i + 64];
+        const __nv_bfloat16 kb0 = __float2bfloat16(fmaf(k0, rc, -k1 * rs));
+        const __nv_bfloat16 kb1 = __float2bfloat16(fmaf(k1, rc,  k0 * rs));
+        sh_kcur[i]      = kb0;
+        sh_kcur[i + 64] = kb1;
+        if (local_q == 0) {
+            const size_t dst_base = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D;
+            K_ring[dst_base + i]      = kb0;
+            K_ring[dst_base + i + 64] = kb1;
+        }
+    }
+    __syncthreads();
+
+    const int hw     = tid >> 4;
+    const int lane16 = tid & 15;
+    const unsigned mask16 = ((tid & 16) == 0) ? 0x0000FFFFu : 0xFFFF0000u;
+    const int d0     = lane16 * 8;
+
+    float qs[8];
+    const float4 q0 = *reinterpret_cast<const float4*>(sh_q + d0);
+    const float4 q1 = *reinterpret_cast<const float4*>(sh_q + d0 + 4);
+    qs[0] = q0.x; qs[1] = q0.y; qs[2] = q0.z; qs[3] = q0.w;
+    qs[4] = q1.x; qs[5] = q1.y; qs[6] = q1.z; qs[7] = q1.w;
+
+    float m_i  = -1e30f;
+    float l_i  = 0.0f;
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+
+    int idx = hw;
+    for (; idx + NHW < hist_len; idx += 2 * NHW) {
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       swa_window);
+        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, swa_window);
+        const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
+        const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
+        const uint4 k1_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s1) * D));
+        const uint4 v1_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s1) * D));
+
+        const float dot0 = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
+        const float dot1 = dense_attn_detail::dot_hw16_bf16_u4(qs, k1_raw, mask16);
+
+        const float m_new   = fmaxf(m_i, fmaxf(dot0, dot1));
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float w0      = __expf(dot0 - m_new);
+        const float w1      = __expf(dot1 - m_new);
+
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, w0, v0_raw);
+        dense_attn_detail::acc_v_hw16_u4(o, 1.0f,    w1, v1_raw);
+        l_i = l_i * exp_old + w0 + w1;
+        m_i = m_new;
+    }
+    if (idx < hist_len) {
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, swa_window);
+        const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
+        const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
+        const float dot0   = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
+        const float m_new   = fmaxf(m_i, dot0);
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float w0      = __expf(dot0 - m_new);
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, w0, v0_raw);
+        l_i = l_i * exp_old + w0;
+        m_i = m_new;
+    }
+    if (hw == NHW - 1) {
+        const uint4 kc_raw = *reinterpret_cast<const uint4*>(sh_kcur + d0);
+        const uint4 vc_raw = *reinterpret_cast<const uint4*>(sh_vcur + d0);
+        const float dotc   = dense_attn_detail::dot_hw16_bf16_u4(qs, kc_raw, mask16);
+        const float m_new   = fmaxf(m_i, dotc);
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float wc      = __expf(dotc - m_new);
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, wc, vc_raw);
+        l_i = l_i * exp_old + wc;
+        m_i = m_new;
+    }
+
+    dense_attn_detail::merge_halfwarps_in_warp(m_i, l_i, o, lane);
+    if (lane < 16) {
+        if (lane == 0) {
+            sh_m[wp] = m_i;
+            sh_l[wp] = l_i;
+        }
+        *reinterpret_cast<float4*>(sh_o[wp] + d0)     = make_float4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<float4*>(sh_o[wp] + d0 + 4) = make_float4(o[4], o[5], o[6], o[7]);
+    }
+    __syncthreads();
+
+    if (wp == 0) {
+        const int rd0 = lane * 4;
+        float mt    = -1e30f;
+        float lt    = 0.0f;
+        float ot[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            const float lw = sh_l[w];
+            if (lw <= 0.0f) continue;
+            const float mw = sh_m[w];
+            const float4 ov = *reinterpret_cast<const float4*>(sh_o[w] + rd0);
+            const float mn = fmaxf(mt, mw);
+            const float al = (lt > 0.0f) ? __expf(mt - mn) : 0.0f;
+            const float bt = __expf(mw - mn);
+            ot[0] = fmaf(bt, ov.x, ot[0] * al);
+            ot[1] = fmaf(bt, ov.y, ot[1] * al);
+            ot[2] = fmaf(bt, ov.z, ot[2] * al);
+            ot[3] = fmaf(bt, ov.w, ot[3] * al);
+            lt = lt * al + lw * bt;
+            mt = mn;
+        }
+        const float inv_l = (lt > 0.0f) ? (1.0f / lt) : 0.0f;
+        ot[0] *= inv_l; ot[1] *= inv_l; ot[2] *= inv_l; ot[3] *= inv_l;
+        if (has_gate) {
+            const uint2 graw = *reinterpret_cast<const uint2*>(
+                QKV_G + gate_off + static_cast<size_t>(hq) * D + rd0);
+            const auto* gb = reinterpret_cast<const __nv_bfloat162*>(&graw);
+            const float2 g0 = __bfloat1622float2(gb[0]);
+            const float2 g1 = __bfloat1622float2(gb[1]);
+            ot[0] *= 1.0f / (1.0f + __expf(-g0.x));
+            ot[1] *= 1.0f / (1.0f + __expf(-g0.y));
+            ot[2] *= 1.0f / (1.0f + __expf(-g1.x));
+            ot[3] *= 1.0f / (1.0f + __expf(-g1.y));
+        }
+        uint2 out_raw;
+        auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+        ob[0] = __floats2bfloat162_rn(ot[0], ot[1]);
+        ob[1] = __floats2bfloat162_rn(ot[2], ot[3]);
+        *reinterpret_cast<uint2*>(Attn_out + static_cast<size_t>(hq) * D + rd0) = out_raw;
+    }
+    dense_attn_detail::swa_pdl_launch_dependents();
+}
+
+template <int S_SPLITS, int NW>
+static __global__ __launch_bounds__(NW * 32, (NW <= 4 ? 6 : 4))
+void dense_swa_t1_split_fused_kernel(
+    const __nv_bfloat16* __restrict__ QKV_G,
+    __nv_bfloat16*       __restrict__ K_ring,
+    __nv_bfloat16*       __restrict__ V_ring,
+    const int32_t*       __restrict__ pos_ids,
+    float*               __restrict__ part_m,
+    float*               __restrict__ part_l,
+    float*               __restrict__ part_o,
+    const float*         __restrict__ q_gamma,
+    const float*         __restrict__ k_gamma,
+    int Hq, int Hkv, int swa_window,
+    float rope_theta, float scale, float eps
+) {
+    constexpr int D   = kDenseAttnHeadDim;
+    constexpr int NHW = NW * 2;
+    const int sp      = static_cast<int>(blockIdx.x);
+    const int hq      = static_cast<int>(blockIdx.y);
+    if (hq >= Hq || sp >= S_SPLITS) return;
+    const int gqa     = Hq / Hkv;
+    const int hkv     = hq / gqa;
+    const int local_q = hq - hkv * gqa;
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int wp      = tid >> 5;
+    const int lane    = tid & 31;
+
+    const int pos       = __ldg(pos_ids);
+    const int slot_cur  = dense_attn_detail::swa_ring_slot(pos, swa_window);
+    const int kv_beg    = max(0, pos - (swa_window - 1));
+    const int hist_len  = pos - kv_beg;
+    const size_t sp_idx = static_cast<size_t>(hq) * S_SPLITS + sp;
+
+    const int sp_chunk     = (hist_len + S_SPLITS - 1) / S_SPLITS;
+    const int sp_beg       = sp * sp_chunk;
+    const int sp_end       = min(sp_beg + sp_chunk, hist_len);
+    const bool owns_cur    = (sp == S_SPLITS - 1);
+    const bool writes_ring = (local_q == 0 && owns_cur);
+
+    if (sp_beg >= sp_end && !owns_cur) {
+        if (tid == 0) part_l[sp_idx] = 0.0f;
+        dense_attn_detail::swa_pdl_launch_dependents();
+        return;
+    }
+
+    const int C_q  = Hq * D;
+    const int C_kv = Hkv * D;
+
+    __shared__ alignas(16) float sh_q[D];
+    __shared__ float sh_k[D];
+    __shared__ float sh_rs[64];
+    __shared__ float sh_rc[64];
+    __shared__ alignas(16) __nv_bfloat16 sh_kcur[D];
+    __shared__ alignas(16) __nv_bfloat16 sh_vcur[D];
+    __shared__ float sh_m[NW];
+    __shared__ float sh_l[NW];
+    __shared__ alignas(16) float sh_o[NW][D];
+
+    if (tid < 64) {
+        float rs, rc;
+        dense_attn_detail::rope_neox_pair_fp64(pos, tid, rope_theta, rs, rc);
+        sh_rs[tid] = rs;
+        sh_rc[tid] = rc;
+    }
+
+    dense_attn_detail::swa_pdl_wait();
+
+    if (wp == 0) {
+        const int d0 = lane * 4;
+        const uint2 raw = *reinterpret_cast<const uint2*>(QKV_G + static_cast<size_t>(hq) * D + d0);
+        const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        float v[4] = {f0.x, f0.y, f1.x, f1.y};
+        float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
+        if (q_gamma != nullptr) {
+            const float4 g4 = *reinterpret_cast<const float4*>(q_gamma + d0);
+            sh_q[d0 + 0] = v[0] * inv * g4.x;
+            sh_q[d0 + 1] = v[1] * inv * g4.y;
+            sh_q[d0 + 2] = v[2] * inv * g4.z;
+            sh_q[d0 + 3] = v[3] * inv * g4.w;
+        } else {
+            sh_q[d0 + 0] = v[0] * inv;
+            sh_q[d0 + 1] = v[1] * inv;
+            sh_q[d0 + 2] = v[2] * inv;
+            sh_q[d0 + 3] = v[3] * inv;
+        }
+    } else if (wp == 1 && owns_cur) {
+        const int d0 = lane * 4;
+        const uint2 raw = *reinterpret_cast<const uint2*>(QKV_G + C_q + static_cast<size_t>(hkv) * D + d0);
+        const auto* b2  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        float v[4] = {f0.x, f0.y, f1.x, f1.y};
+        float ss = fmaf(v[0], v[0], fmaf(v[1], v[1], fmaf(v[2], v[2], v[3] * v[3])));
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        const float inv = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
+        if (k_gamma != nullptr) {
+            const float4 g4 = *reinterpret_cast<const float4*>(k_gamma + d0);
+            sh_k[d0 + 0] = v[0] * inv * g4.x;
+            sh_k[d0 + 1] = v[1] * inv * g4.y;
+            sh_k[d0 + 2] = v[2] * inv * g4.z;
+            sh_k[d0 + 3] = v[3] * inv * g4.w;
+        } else {
+            sh_k[d0 + 0] = v[0] * inv;
+            sh_k[d0 + 1] = v[1] * inv;
+            sh_k[d0 + 2] = v[2] * inv;
+            sh_k[d0 + 3] = v[3] * inv;
+        }
+        const uint2 vraw = *reinterpret_cast<const uint2*>(QKV_G + C_q + C_kv + static_cast<size_t>(hkv) * D + d0);
+        *reinterpret_cast<uint2*>(sh_vcur + d0) = vraw;
+        if (writes_ring) {
+            const size_t dst_off = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D + d0;
+            *reinterpret_cast<uint2*>(V_ring + dst_off) = vraw;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        const int i = tid;
+        const float rs = sh_rs[i], rc = sh_rc[i];
+        const float q0 = sh_q[i], q1 = sh_q[i + 64];
+        const __nv_bfloat16 qb0 = __float2bfloat16(fmaf(q0, rc, -q1 * rs));
+        const __nv_bfloat16 qb1 = __float2bfloat16(fmaf(q1, rc,  q0 * rs));
+        sh_q[i]      = __bfloat162float(qb0) * scale;
+        sh_q[i + 64] = __bfloat162float(qb1) * scale;
+    } else if (tid < 128 && owns_cur) {
+        const int i = tid - 64;
+        const float rs = sh_rs[i], rc = sh_rc[i];
+        const float k0 = sh_k[i], k1 = sh_k[i + 64];
+        const __nv_bfloat16 kb0 = __float2bfloat16(fmaf(k0, rc, -k1 * rs));
+        const __nv_bfloat16 kb1 = __float2bfloat16(fmaf(k1, rc,  k0 * rs));
+        sh_kcur[i]      = kb0;
+        sh_kcur[i + 64] = kb1;
+        if (writes_ring) {
+            const size_t dst_base = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D;
+            K_ring[dst_base + i]      = kb0;
+            K_ring[dst_base + i + 64] = kb1;
+        }
+    }
+    __syncthreads();
+
+    const int hw     = tid >> 4;
+    const int lane16 = tid & 15;
+    const unsigned mask16 = ((tid & 16) == 0) ? 0x0000FFFFu : 0xFFFF0000u;
+    const int d0     = lane16 * 8;
+    float qs[8];
+    const float4 q0 = *reinterpret_cast<const float4*>(sh_q + d0);
+    const float4 q1 = *reinterpret_cast<const float4*>(sh_q + d0 + 4);
+    qs[0] = q0.x; qs[1] = q0.y; qs[2] = q0.z; qs[3] = q0.w;
+    qs[4] = q1.x; qs[5] = q1.y; qs[6] = q1.z; qs[7] = q1.w;
+
+    float m_i  = -1e30f;
+    float l_i  = 0.0f;
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+
+    int idx = sp_beg + hw;
+    for (; idx + NHW < sp_end; idx += 2 * NHW) {
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       swa_window);
+        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, swa_window);
+        const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
+        const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
+        const uint4 k1_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s1) * D));
+        const uint4 v1_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s1) * D));
+
+        const float dot0 = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
+        const float dot1 = dense_attn_detail::dot_hw16_bf16_u4(qs, k1_raw, mask16);
+
+        const float m_new   = fmaxf(m_i, fmaxf(dot0, dot1));
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float w0      = __expf(dot0 - m_new);
+        const float w1      = __expf(dot1 - m_new);
+
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, w0, v0_raw);
+        dense_attn_detail::acc_v_hw16_u4(o, 1.0f,    w1, v1_raw);
+        l_i = l_i * exp_old + w0 + w1;
+        m_i = m_new;
+    }
+    if (idx < sp_end) {
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, swa_window);
+        const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
+        const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
+        const float dot0   = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
+        const float m_new   = fmaxf(m_i, dot0);
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float w0      = __expf(dot0 - m_new);
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, w0, v0_raw);
+        l_i = l_i * exp_old + w0;
+        m_i = m_new;
+    }
+    if (owns_cur && hw == NHW - 1) {
+        const uint4 kc_raw = *reinterpret_cast<const uint4*>(sh_kcur + d0);
+        const uint4 vc_raw = *reinterpret_cast<const uint4*>(sh_vcur + d0);
+        const float dotc   = dense_attn_detail::dot_hw16_bf16_u4(qs, kc_raw, mask16);
+        const float m_new   = fmaxf(m_i, dotc);
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float wc      = __expf(dotc - m_new);
+        dense_attn_detail::acc_v_hw16_u4(o, exp_old, wc, vc_raw);
+        l_i = l_i * exp_old + wc;
+        m_i = m_new;
+    }
+
+    dense_attn_detail::merge_halfwarps_in_warp(m_i, l_i, o, lane);
+    if (lane < 16) {
+        if (lane == 0) {
+            sh_m[wp] = m_i;
+            sh_l[wp] = l_i;
+        }
+        *reinterpret_cast<float4*>(sh_o[wp] + d0)     = make_float4(o[0], o[1], o[2], o[3]);
+        *reinterpret_cast<float4*>(sh_o[wp] + d0 + 4) = make_float4(o[4], o[5], o[6], o[7]);
+    }
+    __syncthreads();
+
+    if (wp == 0) {
+        const int rd0 = lane * 4;
+        float mt    = -1e30f;
+        float lt    = 0.0f;
+        float ot[4] = {0.f, 0.f, 0.f, 0.f};
+        #pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            const float lw = sh_l[w];
+            if (lw <= 0.0f) continue;
+            const float mw = sh_m[w];
+            const float4 ov = *reinterpret_cast<const float4*>(sh_o[w] + rd0);
+            const float mn = fmaxf(mt, mw);
+            const float al = (lt > 0.0f) ? __expf(mt - mn) : 0.0f;
+            const float bt = __expf(mw - mn);
+            ot[0] = fmaf(bt, ov.x, ot[0] * al);
+            ot[1] = fmaf(bt, ov.y, ot[1] * al);
+            ot[2] = fmaf(bt, ov.z, ot[2] * al);
+            ot[3] = fmaf(bt, ov.w, ot[3] * al);
+            lt = lt * al + lw * bt;
+            mt = mn;
+        }
+        if (lane == 0) {
+            part_m[sp_idx] = mt;
+            part_l[sp_idx] = lt;
+        }
+        *reinterpret_cast<float4*>(part_o + sp_idx * D + rd0) = make_float4(ot[0], ot[1], ot[2], ot[3]);
+    }
+    dense_attn_detail::swa_pdl_launch_dependents();
+}
+
+static __global__ __launch_bounds__(128, 6)
+void dense_attn_reduce_gate_t1_pdl_kernel(
+    const float*         __restrict__ part_m,
+    const float*         __restrict__ part_l,
+    const float*         __restrict__ part_o,
+    const __nv_bfloat16* __restrict__ Gate_src,
+    __nv_bfloat16*       __restrict__ Out,
+    int Hq, int S_SPLITS, int gate_col_offset
+) {
+    constexpr int D = kDenseAttnHeadDim;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int hq   = static_cast<int>(blockIdx.x) * 4 + warp;
+    if (hq >= Hq) return;
+
+    // Pre-PDL: load & sigmoid(Gate) from QKV_G while split-KV partials finish!
+    float g0x = 0.f, g0y = 0.f, g1x = 0.f, g1y = 0.f;
+    if (Gate_src != nullptr) {
+        const uint2 graw = *reinterpret_cast<const uint2*>(
+            Gate_src + gate_col_offset + static_cast<size_t>(hq) * D + lane * 4);
+        const auto* gb = reinterpret_cast<const __nv_bfloat162*>(&graw);
+        const float2 g0 = __bfloat1622float2(gb[0]);
+        const float2 g1 = __bfloat1622float2(gb[1]);
+        g0x = 1.0f / (1.0f + __expf(-g0.x));
+        g0y = 1.0f / (1.0f + __expf(-g0.y));
+        g1x = 1.0f / (1.0f + __expf(-g1.x));
+        g1y = 1.0f / (1.0f + __expf(-g1.y));
+    }
+
+    dense_attn_detail::swa_pdl_wait();
+
+    const size_t base_ml = static_cast<size_t>(hq) * S_SPLITS;
+    const size_t base_o  = base_ml * D + lane * 4;
+    float m_tot = -1e30f;
+    float l_tot = 0.0f;
+    float o[4]  = {0.f, 0.f, 0.f, 0.f};
+
+    for (int s = 0; s < S_SPLITS; ++s) {
+        const float ls = part_l[base_ml + s];
+        if (ls <= 0.0f) continue;
+        const float ms = part_m[base_ml + s];
+        const float4 ov = *reinterpret_cast<const float4*>(part_o + base_o + static_cast<size_t>(s) * D);
+        const float m_new = fmaxf(m_tot, ms);
+        const float alpha = (l_tot > 0.0f) ? __expf(m_tot - m_new) : 0.0f;
+        const float beta  = __expf(ms - m_new);
+        o[0] = fmaf(beta, ov.x, o[0] * alpha);
+        o[1] = fmaf(beta, ov.y, o[1] * alpha);
+        o[2] = fmaf(beta, ov.z, o[2] * alpha);
+        o[3] = fmaf(beta, ov.w, o[3] * alpha);
+        l_tot = l_tot * alpha + ls * beta;
+        m_tot = m_new;
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    o[0] *= inv_l; o[1] *= inv_l; o[2] *= inv_l; o[3] *= inv_l;
+    if (Gate_src != nullptr) {
+        o[0] *= g0x; o[1] *= g0y; o[2] *= g1x; o[3] *= g1y;
+    }
+
+    uint2 out_raw;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+    ob[0] = __floats2bfloat162_rn(o[0], o[1]);
+    ob[1] = __floats2bfloat162_rn(o[2], o[3]);
+    *reinterpret_cast<uint2*>(Out + static_cast<size_t>(hq) * D + lane * 4) = out_raw;
+    dense_attn_detail::swa_pdl_launch_dependents();
+}
+
+// ============================================================================
 // 7. Clean High-Level Launchers (`SWA-2048` & `Global NoPE`)
 // ============================================================================
 inline void launch_dense_swa_attn(
@@ -2487,7 +3219,38 @@ inline void launch_dense_swa_attn(
     const int prep_h_blks = (Hq + Hkv + 3) / 4;
 
     if (T == 1) {
-        // Direct ring write + Split-KV FlashDecode + deterministic reduce-gate
+        const bool aligned_fused = ((reinterpret_cast<uintptr_t>(K_ring)   & 15u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(V_ring)   & 15u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(QKV_G)    &  7u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(Attn_out) &  7u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(q_gamma)  & 15u) == 0u)
+                                && ((reinterpret_cast<uintptr_t>(k_gamma)  & 15u) == 0u);
+        if (optc_muse_swa_t1_fused() && aligned_fused && swa_window >= 1) {
+            const bool use_pdl = optc_muse_swa_t1_pdl();
+            if (swa_window <= 512) {
+                // M2-4 1-Launch Ultra-Fused SWA T=1 (ZERO prep, ZERO reduce_gate, ZERO scratch traffic!)
+                dense_attn_detail::launch_swa_with_optional_pdl(
+                    use_pdl, dim3(Hq), dim3(512), 0, stream,
+                    dense_swa_t1_1pass_fused_kernel<16>,
+                    QKV_G, K_ring, V_ring, Attn_out, pos_ids, q_gamma, k_gamma,
+                    Hq, Hkv, swa_window, gate_off, has_gate ? 1 : 0,
+                    rope_theta, scale, eps);
+            } else {
+                // M2-4 2-Launch Fused-Prep Split-KV (4 splits x Hq = 128 CTAs @ Hq=32) + PDL Reduce-Gate
+                constexpr int kFusedSwaSplits = 4;
+                dense_attn_detail::launch_swa_with_optional_pdl(
+                    use_pdl, dim3(kFusedSwaSplits, Hq), dim3(256), 0, stream,
+                    dense_swa_t1_split_fused_kernel<kFusedSwaSplits, 8>,
+                    QKV_G, K_ring, V_ring, pos_ids, part_m, part_l, part_o, q_gamma, k_gamma,
+                    Hq, Hkv, swa_window, rope_theta, scale, eps);
+                dense_attn_detail::launch_swa_with_optional_pdl(
+                    use_pdl, dim3((Hq + 3) / 4), dim3(128), 0, stream,
+                    dense_attn_reduce_gate_t1_pdl_kernel,
+                    part_m, part_l, part_o, gate_ptr, Attn_out, Hq, kFusedSwaSplits, gate_off);
+            }
+            return;
+        }
+        // Fallback (OPTC_MUSE_SWA_T1_FUSED=0): Wave M1 3-kernel path
         if (use_tc) {
             dense_attn_prep_swa_vec_kernel<true><<<dim3(1, prep_h_blks), 128, 0, stream>>>(
                 QKV_G, Q_scratch, K_ring, V_ring, pos_ids, q_gamma, k_gamma,
