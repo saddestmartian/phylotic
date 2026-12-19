@@ -22,6 +22,7 @@ static inline void optc_close_sock(optc_sock_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
 using optc_sock_t = int;
@@ -292,8 +293,10 @@ public:
         std::string arch = "qwen4_35b_a3b",
         std::shared_ptr<const IChatTemplate> chat_template = nullptr)
         : model_id_(std::move(model_id)),
+          escaped_model_id_(json_escape(model_id_)),
           gen_fn_(std::move(gen_fn)),
           arch_(std::move(arch)),
+          escaped_arch_(json_escape(arch_)),
           chat_template_(chat_template ? std::move(chat_template) : create_chat_template("qwen4")) {}
 
     void set_chat_template(std::shared_ptr<const IChatTemplate> tmpl) {
@@ -375,6 +378,11 @@ public:
                 if (!running_.load()) break;
                 continue;
             }
+            // Disable Nagle's algorithm immediately to eliminate ~40-200ms Windows/POSIX
+            // Nagle + Delayed-ACK spikes on small per-token SSE frames!
+            int nodelay = 1;
+            setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
+                       reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
             // Handle each socket on a lightweight thread so GET / and GET /v1/telemetry
             // stay sub-millisecond responsive during active streaming generation!
             std::thread([this, client]() {
@@ -632,8 +640,10 @@ public:
 
 private:
     std::string model_id_;
+    std::string escaped_model_id_;
     GenerateFn gen_fn_;
     std::string arch_ = "qwen4_35b_a3b";
+    std::string escaped_arch_;
     std::shared_ptr<const IChatTemplate> chat_template_;
     optc_sock_t listen_sock_ = INVALID_SOCKET;
     int bound_port_ = 0;
@@ -781,8 +791,8 @@ private:
             if (dt_s > 1e-4) live_tps = static_cast<double>(ltok) / dt_s;
         }
         std::ostringstream oss;
-        oss << "{\"status\":\"ok\",\"engine\":\"phylotic\",\"model_id\":\"" << json_escape(model_id_)
-            << "\",\"arch\":\"" << json_escape(arch_) << "\",\"sm\":\"sm_120a\"";
+        oss << "{\"status\":\"ok\",\"engine\":\"phylotic\",\"model_id\":\"" << escaped_model_id_
+            << "\",\"arch\":\"" << escaped_arch_ << "\",\"sm\":\"sm_120a\"";
         if (!health_extra_json_.empty()) oss << "," << health_extra_json_;
         if (telemetry_extra_cb_) {
             std::string ex = telemetry_extra_cb_();
@@ -899,7 +909,7 @@ private:
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
 #endif
         std::string raw;
-        char buf[4096];
+        char buf[16384];
         size_t header_end = std::string::npos;
         size_t content_len = 0;
         bool is_chunked = false;
@@ -971,6 +981,9 @@ private:
                         send_json(s, 501, "Not Implemented", "{\"error\":\"Transfer-Encoding: chunked is not supported\"}");
                         return;
                     }
+                    if (content_len > 0) {
+                        raw.reserve(header_end + 4 + content_len);
+                    }
                 }
             }
             if (header_end != std::string::npos) {
@@ -1003,7 +1016,7 @@ private:
             return;
         }
         if (req_line.rfind("GET /health", 0) == 0) {
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + json_escape(arch_) + "\",\"sm\":\"sm_120a\"";
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + escaped_arch_ + "\",\"sm\":\"sm_120a\"";
             if (!health_extra_json_.empty()) {
                 payload += ",";
                 payload += health_extra_json_;
@@ -1018,7 +1031,7 @@ private:
                 std::lock_guard<std::mutex> lk(status_mu_);
                 lt = last_timings_json_;
             }
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + json_escape(arch_) + "\",\"sm\":\"sm_120a\"";
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + escaped_arch_ + "\",\"sm\":\"sm_120a\"";
             if (!health_extra_json_.empty()) {
                 payload += ",";
                 payload += health_extra_json_;
@@ -1029,7 +1042,7 @@ private:
         }
         if (req_line.rfind("GET /v1/models", 0) == 0) {
             send_json(s, 200, "OK",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"" + json_escape(model_id_) + "\",\"object\":\"model\",\"owned_by\":\"phylotic\"}]}");
+                "{\"object\":\"list\",\"data\":[{\"id\":\"" + escaped_model_id_ + "\",\"object\":\"model\",\"owned_by\":\"phylotic\"}]}");
             return;
         }
         if (req_line.rfind("POST /v1/chat/completions", 0) == 0) {
@@ -1044,12 +1057,23 @@ private:
                 if (req.stream) {
                     if (!send_sse_headers(s)) return;
                     sse_started = true;
+                    const std::string sse_chunk_prefix =
+                        "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
+                        escaped_model_id_ + "\",\"choices\":[{\"index\":0,\"delta\":{\"";
+                    std::string sse_buf;
+                    sse_buf.reserve(sse_chunk_prefix.size() + 128);
                     auto emit_delta_field = [&](const char* field, const std::string& txt) -> bool {
                         if (txt.empty()) return true;
-                        std::string chunk = "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                            json_escape(model_id_) + "\",\"choices\":[{\"index\":0,\"delta\":{\"" + field + "\":\"" +
-                            json_escape(txt) + "\"},\"finish_reason\":null}]}\n\n";
-                        return send_all(s, chunk);
+                        const std::string esc_txt = json_escape(txt);
+                        const size_t flen = std::strlen(field);
+                        sse_buf.clear();
+                        sse_buf.reserve(sse_chunk_prefix.size() + flen + esc_txt.size() + 32);
+                        sse_buf.append(sse_chunk_prefix);
+                        sse_buf.append(field, flen);
+                        sse_buf.append("\":\"", 3);
+                        sse_buf.append(esc_txt);
+                        sse_buf.append("\"},\"finish_reason\":null}]}\n\n", 28);
+                        return send_all(s, sse_buf);
                     };
                     auto emit_thinking = [&](const std::string& txt) -> bool {
                         return emit_delta_field("reasoning_content", txt);
@@ -1072,7 +1096,7 @@ private:
                             std::string cid = tc.id.empty() ? ("call_phylotic_" + std::to_string(ci)) : tc.id;
                             std::ostringstream tco;
                             tco << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                                << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+                                << escaped_model_id_ << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
                                 << ci << ",\"id\":\"" << json_escape(cid) << "\",\"type\":\"function\",\"function\":{\"name\":\""
                                 << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments_json)
                                 << "\"}}]},\"finish_reason\":null}]}\n\n";
@@ -1082,7 +1106,7 @@ private:
                     }
                     std::ostringstream fin;
                     fin << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                        << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+                        << escaped_model_id_ << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
                         << json_escape(final_finish) << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
                         << ",\"completion_tokens\":" << st.completion_tokens
                         << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)
@@ -1097,7 +1121,7 @@ private:
                     std::string final_finish = split.tool_calls.empty() ? st.finish_reason : "tool_calls";
                     const bool include_reasoning_field = tmpl->tags().supports_thinking || !split.reasoning.empty();
                     std::ostringstream oss;
-                    oss << "{\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion\",\"model\":\"" << json_escape(model_id_)
+                    oss << "{\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion\",\"model\":\"" << escaped_model_id_
                         << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(split.content) << "\"";
                     if (include_reasoning_field) {
                         oss << ",\"reasoning_content\":\"" << json_escape(split.reasoning) << "\"";
@@ -1157,7 +1181,7 @@ private:
                         const int uncached_in = (std::max)(0, prompt_n - cache_n);
                         std::ostringstream ms;
                         ms << "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_phylotic\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
-                           << json_escape(model_id_)
+                           << escaped_model_id_
                            << "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":"
                            << uncached_in << ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":"
                            << cache_n << ",\"output_tokens\":0}}}\n\n";
@@ -1171,6 +1195,8 @@ private:
                         open_block_kind = 0;
                         return send_all(s, ev);
                     };
+                    std::string anth_ev_buf;
+                    anth_ev_buf.reserve(256);
                     auto emit_thinking = [&](const std::string& txt) -> bool {
                         if (txt.empty()) return true;
                         if (!ensure_message_start(live_prompt_n_.load(std::memory_order_relaxed),
@@ -1183,10 +1209,16 @@ private:
                                 std::to_string(open_block_idx) + ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
                             if (!send_all(s, st_ev)) return false;
                         }
-                        std::string ev = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
-                            std::to_string(open_block_idx) + ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"" +
-                            json_escape(txt) + "\"}}\n\n";
-                        return send_all(s, ev);
+                        const std::string esc_txt = json_escape(txt);
+                        const std::string idx_s = std::to_string(open_block_idx);
+                        anth_ev_buf.clear();
+                        anth_ev_buf.reserve(112 + idx_s.size() + esc_txt.size());
+                        anth_ev_buf.append("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                        anth_ev_buf.append(idx_s);
+                        anth_ev_buf.append(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
+                        anth_ev_buf.append(esc_txt);
+                        anth_ev_buf.append("\"}}\n\n");
+                        return send_all(s, anth_ev_buf);
                     };
                     auto emit_text = [&](const std::string& txt) -> bool {
                         if (txt.empty()) return true;
@@ -1200,10 +1232,16 @@ private:
                                 std::to_string(open_block_idx) + ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
                             if (!send_all(s, st_ev)) return false;
                         }
-                        std::string ev = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":" +
-                            std::to_string(open_block_idx) + ",\"delta\":{\"type\":\"text_delta\",\"text\":\"" +
-                            json_escape(txt) + "\"}}\n\n";
-                        return send_all(s, ev);
+                        const std::string esc_txt = json_escape(txt);
+                        const std::string idx_s = std::to_string(open_block_idx);
+                        anth_ev_buf.clear();
+                        anth_ev_buf.reserve(104 + idx_s.size() + esc_txt.size());
+                        anth_ev_buf.append("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+                        anth_ev_buf.append(idx_s);
+                        anth_ev_buf.append(",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
+                        anth_ev_buf.append(esc_txt);
+                        anth_ev_buf.append("\"}}\n\n");
+                        return send_all(s, anth_ev_buf);
                     };
                     auto on_think_end = [&]() -> bool {
                         return (open_block_kind == 1) ? close_open_block() : true;
@@ -1256,7 +1294,7 @@ private:
                     const int uncached_in = (std::max)(0, st.prompt_tokens - st.cache_n);
                     std::ostringstream oss;
                     oss << "{\"id\":\"msg_phylotic\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
-                        << json_escape(model_id_) << "\",\"content\":[";
+                        << escaped_model_id_ << "\",\"content\":[";
                     bool first_blk = true;
                     if (!split.reasoning.empty()) {
                         oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(split.reasoning) << "\"}";

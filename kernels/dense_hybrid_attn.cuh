@@ -31,6 +31,8 @@
 #include <cmath>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
+#include "dense_global_attn_m3.cuh"
+#include "dense_swa_t16_m3.cuh"
 
 namespace optc::kernels {
 
@@ -857,9 +859,11 @@ void dense_swa_decode_split_kernel(
     float*               __restrict__ part_l,  // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,  // [T, Hq, S_SPLITS, 128]
     int T, int Hq, int Hkv, int swa_window, int S_SPLITS, float scale,
-    int adaptive_splits = 1
+    int adaptive_splits = 1,
+    int ring_cap = 0
 ) {
     constexpr int D = kDenseAttnHeadDim;
+    const int rcap    = (ring_cap > 0) ? ring_cap : swa_window;
     const int sp      = static_cast<int>(blockIdx.x);
     const int gqa     = Hq / Hkv;
     const int q_grps  = (gqa + 7) >> 3;
@@ -899,12 +903,12 @@ void dense_swa_decode_split_kernel(
     float l_i = 0.0f;
     float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
-    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * swa_window * D + lane * 4;
-    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * swa_window * D + lane * 4;
+    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * rcap * D + lane * 4;
+    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * rcap * D + lane * 4;
 
     for (int idx = i_beg; idx < i_end; ++idx) {
         const int kv_pos = kv_beg + idx;
-        const int slot   = dense_attn_detail::swa_ring_slot(kv_pos, swa_window);
+        const int slot   = dense_attn_detail::swa_ring_slot(kv_pos, rcap);
         const uint2 kraw = __ldg(reinterpret_cast<const uint2*>(k_head + static_cast<size_t>(slot) * D));
         const auto* kv   = reinterpret_cast<const __nv_bfloat162*>(&kraw);
         const float2 kf0 = __bfloat1622float2(kv[0]);
@@ -956,10 +960,12 @@ void dense_swa_prefill_tiled_kernel(
     __nv_bfloat16*       __restrict__ Out,      // [T, Hq, 128]
     const int32_t*       __restrict__ pos_ids,  // [T] (monotonically increasing chunk_start_pos + t)
     int T, int Hq, int Hkv, int swa_window,
-    int gate_row_stride, int gate_col_offset, float scale
+    int gate_row_stride, int gate_col_offset, float scale,
+    int ring_cap = 0
 ) {
     constexpr int D = kDenseAttnHeadDim;
     constexpr int BKV = 32;
+    const int rcap = (ring_cap > 0) ? ring_cap : swa_window;
 
     const int t      = static_cast<int>(blockIdx.x);
     const int gqa    = Hq / Hkv;
@@ -1011,8 +1017,8 @@ void dense_swa_prefill_tiled_kernel(
                 const __nv_bfloat16* k_src;
                 const __nv_bfloat16* v_src;
                 if (kv_pos < chunk_start_pos) {
-                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, swa_window);
-                    const size_t off = (static_cast<size_t>(hkv) * swa_window + slot) * D + ld_d;
+                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, rcap);
+                    const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * D + ld_d;
                     k_src = K_ring + off;
                     v_src = V_ring + off;
                 } else {
@@ -1666,11 +1672,13 @@ void dense_swa_small_t_tc_kernel(
     __nv_bfloat16*       __restrict__ Out,      // [T, Hq, 128]
     const int32_t*       __restrict__ pos_ids,  // [T]
     int T, int Hq, int Hkv, int swa_window,
-    int gate_row_stride, int gate_col_offset, float scale
+    int gate_row_stride, int gate_col_offset, float scale,
+    int ring_cap = 0
 ) {
     constexpr int D = kDenseAttnHeadDim;
     constexpr int kWarps = 4;
     constexpr int BKV_W  = 16;
+    const int rcap = (ring_cap > 0) ? ring_cap : swa_window;
 
     const int t          = static_cast<int>(blockIdx.x);
     const int gqa        = Hq / Hkv;
@@ -1742,8 +1750,8 @@ void dense_swa_small_t_tc_kernel(
             if (tk < tile_n) {
                 const int kv_pos = kv_beg + tile_off + tk;
                 if (kv_pos < chunk_start_pos) {
-                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, swa_window);
-                    const size_t off = (static_cast<size_t>(hkv) * swa_window + slot) * D + ld_c8 * 8;
+                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, rcap);
+                    const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * D + ld_c8 * 8;
                     kv_val = __ldg(reinterpret_cast<const uint4*>(K_ring + off));
                     vv_val = __ldg(reinterpret_cast<const uint4*>(V_ring + off));
                 } else {
@@ -1922,11 +1930,13 @@ void dense_swa_prefill_tc_kernel(
     __nv_bfloat16*       __restrict__ Out,      // [T, Hq, 128]
     const int32_t*       __restrict__ pos_ids,  // [T]
     int T, int Hq, int Hkv, int swa_window,
-    int gate_row_stride, int gate_col_offset, float scale
+    int gate_row_stride, int gate_col_offset, float scale,
+    int ring_cap = 0
 ) {
     constexpr int D      = kDenseAttnHeadDim;
     constexpr int kWarps = 4;
     constexpr int BKV    = 32;
+    const int rcap       = (ring_cap > 0) ? ring_cap : swa_window;
 
     const int gqa     = Hq / Hkv;
     const int total_q = T * gqa;
@@ -2013,8 +2023,8 @@ void dense_swa_prefill_tc_kernel(
             if (tk < tile_n) {
                 const int kv_pos = tile_kv0 + tk;
                 if (kv_pos < chunk_start_pos) {
-                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, swa_window);
-                    const size_t off = (static_cast<size_t>(hkv) * swa_window + slot) * D + ld_c8 * 8;
+                    const int slot = dense_attn_detail::swa_ring_slot(kv_pos, rcap);
+                    const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * D + ld_c8 * 8;
                     kv_val = __ldg(reinterpret_cast<const uint4*>(K_ring + off));
                     vv_val = __ldg(reinterpret_cast<const uint4*>(V_ring + off));
                 } else {
@@ -2627,10 +2637,12 @@ void dense_swa_t1_1pass_fused_kernel(
     const float*         __restrict__ k_gamma,
     int Hq, int Hkv, int swa_window,
     int gate_off, int has_gate,
-    float rope_theta, float scale, float eps
+    float rope_theta, float scale, float eps,
+    int ring_cap = 0
 ) {
     constexpr int D   = kDenseAttnHeadDim;
     constexpr int NHW = NW * 2;
+    const int rcap    = (ring_cap > 0) ? ring_cap : swa_window;
     const int hq      = static_cast<int>(blockIdx.x);
     if (hq >= Hq) return;
     const int gqa     = Hq / Hkv;
@@ -2641,7 +2653,7 @@ void dense_swa_t1_1pass_fused_kernel(
     const int lane    = tid & 31;
 
     const int pos      = __ldg(pos_ids);
-    const int slot_cur = dense_attn_detail::swa_ring_slot(pos, swa_window);
+    const int slot_cur = dense_attn_detail::swa_ring_slot(pos, rcap);
     const int kv_beg   = max(0, pos - (swa_window - 1));
     const int hist_len = pos - kv_beg; // [kv_beg .. pos-1], strictly disjoint from slot_cur!
 
@@ -2718,7 +2730,7 @@ void dense_swa_t1_1pass_fused_kernel(
         const uint2 vraw = *reinterpret_cast<const uint2*>(QKV_G + C_q + C_kv + static_cast<size_t>(hkv) * D + d0);
         *reinterpret_cast<uint2*>(sh_vcur + d0) = vraw;
         if (local_q == 0) {
-            const size_t dst_off = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D + d0;
+            const size_t dst_off = (static_cast<size_t>(hkv) * rcap + slot_cur) * D + d0;
             *reinterpret_cast<uint2*>(V_ring + dst_off) = vraw;
         }
     }
@@ -2742,7 +2754,7 @@ void dense_swa_t1_1pass_fused_kernel(
         sh_kcur[i]      = kb0;
         sh_kcur[i + 64] = kb1;
         if (local_q == 0) {
-            const size_t dst_base = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D;
+            const size_t dst_base = (static_cast<size_t>(hkv) * rcap + slot_cur) * D;
             K_ring[dst_base + i]      = kb0;
             K_ring[dst_base + i + 64] = kb1;
         }
@@ -2764,13 +2776,13 @@ void dense_swa_t1_1pass_fused_kernel(
     float l_i  = 0.0f;
     float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
-    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * rcap * D + d0;
+    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * rcap * D + d0;
 
     int idx = hw;
     for (; idx + NHW < hist_len; idx += 2 * NHW) {
-        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       swa_window);
-        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, swa_window);
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       rcap);
+        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, rcap);
         const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
         const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
         const uint4 k1_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s1) * D));
@@ -2790,7 +2802,7 @@ void dense_swa_t1_1pass_fused_kernel(
         m_i = m_new;
     }
     if (idx < hist_len) {
-        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, swa_window);
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, rcap);
         const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
         const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
         const float dot0   = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
@@ -2880,10 +2892,12 @@ void dense_swa_t1_split_fused_kernel(
     const float*         __restrict__ q_gamma,
     const float*         __restrict__ k_gamma,
     int Hq, int Hkv, int swa_window,
-    float rope_theta, float scale, float eps
+    float rope_theta, float scale, float eps,
+    int ring_cap = 0
 ) {
     constexpr int D   = kDenseAttnHeadDim;
     constexpr int NHW = NW * 2;
+    const int rcap    = (ring_cap > 0) ? ring_cap : swa_window;
     const int sp      = static_cast<int>(blockIdx.x);
     const int hq      = static_cast<int>(blockIdx.y);
     if (hq >= Hq || sp >= S_SPLITS) return;
@@ -2895,7 +2909,7 @@ void dense_swa_t1_split_fused_kernel(
     const int lane    = tid & 31;
 
     const int pos       = __ldg(pos_ids);
-    const int slot_cur  = dense_attn_detail::swa_ring_slot(pos, swa_window);
+    const int slot_cur  = dense_attn_detail::swa_ring_slot(pos, rcap);
     const int kv_beg    = max(0, pos - (swa_window - 1));
     const int hist_len  = pos - kv_beg;
     const size_t sp_idx = static_cast<size_t>(hq) * S_SPLITS + sp;
@@ -2983,7 +2997,7 @@ void dense_swa_t1_split_fused_kernel(
         const uint2 vraw = *reinterpret_cast<const uint2*>(QKV_G + C_q + C_kv + static_cast<size_t>(hkv) * D + d0);
         *reinterpret_cast<uint2*>(sh_vcur + d0) = vraw;
         if (writes_ring) {
-            const size_t dst_off = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D + d0;
+            const size_t dst_off = (static_cast<size_t>(hkv) * rcap + slot_cur) * D + d0;
             *reinterpret_cast<uint2*>(V_ring + dst_off) = vraw;
         }
     }
@@ -3006,7 +3020,7 @@ void dense_swa_t1_split_fused_kernel(
         sh_kcur[i]      = kb0;
         sh_kcur[i + 64] = kb1;
         if (writes_ring) {
-            const size_t dst_base = (static_cast<size_t>(hkv) * swa_window + slot_cur) * D;
+            const size_t dst_base = (static_cast<size_t>(hkv) * rcap + slot_cur) * D;
             K_ring[dst_base + i]      = kb0;
             K_ring[dst_base + i + 64] = kb1;
         }
@@ -3027,13 +3041,13 @@ void dense_swa_t1_split_fused_kernel(
     float l_i  = 0.0f;
     float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
-    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * swa_window * D + d0;
+    const __nv_bfloat16* k_head = K_ring + static_cast<size_t>(hkv) * rcap * D + d0;
+    const __nv_bfloat16* v_head = V_ring + static_cast<size_t>(hkv) * rcap * D + d0;
 
     int idx = sp_beg + hw;
     for (; idx + NHW < sp_end; idx += 2 * NHW) {
-        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       swa_window);
-        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, swa_window);
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx,       rcap);
+        const int s1 = dense_attn_detail::swa_ring_slot(kv_beg + idx + NHW, rcap);
         const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
         const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
         const uint4 k1_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s1) * D));
@@ -3053,7 +3067,7 @@ void dense_swa_t1_split_fused_kernel(
         m_i = m_new;
     }
     if (idx < sp_end) {
-        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, swa_window);
+        const int s0 = dense_attn_detail::swa_ring_slot(kv_beg + idx, rcap);
         const uint4 k0_raw = __ldg(reinterpret_cast<const uint4*>(k_head + static_cast<size_t>(s0) * D));
         const uint4 v0_raw = __ldg(reinterpret_cast<const uint4*>(v_head + static_cast<size_t>(s0) * D));
         const float dot0   = dense_attn_detail::dot_hw16_bf16_u4(qs, k0_raw, mask16);
@@ -3203,10 +3217,12 @@ inline void launch_dense_swa_attn(
     bool has_gate, float rope_theta, float qk_scale_factor, float eps,
     cudaStream_t stream = nullptr,
     const float* q_gamma = nullptr,
-    const float* k_gamma = nullptr
+    const float* k_gamma = nullptr,
+    int ring_cap = 0
 ) {
     if (T <= 0) return;
     constexpr int D = kDenseAttnHeadDim;
+    const int rcap = (ring_cap > 0) ? ring_cap : swa_window;
     const int C_q  = Hq * D;
     const int C_kv = Hkv * D;
     const int row_stride = has_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
@@ -3234,7 +3250,7 @@ inline void launch_dense_swa_attn(
                     dense_swa_t1_1pass_fused_kernel<16>,
                     QKV_G, K_ring, V_ring, Attn_out, pos_ids, q_gamma, k_gamma,
                     Hq, Hkv, swa_window, gate_off, has_gate ? 1 : 0,
-                    rope_theta, scale, eps);
+                    rope_theta, scale, eps, rcap);
             } else {
                 // M2-4 2-Launch Fused-Prep Split-KV (4 splits x Hq = 128 CTAs @ Hq=32) + PDL Reduce-Gate
                 constexpr int kFusedSwaSplits = 4;
@@ -3242,7 +3258,7 @@ inline void launch_dense_swa_attn(
                     use_pdl, dim3(kFusedSwaSplits, Hq), dim3(256), 0, stream,
                     dense_swa_t1_split_fused_kernel<kFusedSwaSplits, 8>,
                     QKV_G, K_ring, V_ring, pos_ids, part_m, part_l, part_o, q_gamma, k_gamma,
-                    Hq, Hkv, swa_window, rope_theta, scale, eps);
+                    Hq, Hkv, swa_window, rope_theta, scale, eps, rcap);
                 dense_attn_detail::launch_swa_with_optional_pdl(
                     use_pdl, dim3((Hq + 3) / 4), dim3(128), 0, stream,
                     dense_attn_reduce_gate_t1_pdl_kernel,
@@ -3254,57 +3270,68 @@ inline void launch_dense_swa_attn(
         if (use_tc) {
             dense_attn_prep_swa_vec_kernel<true><<<dim3(1, prep_h_blks), 128, 0, stream>>>(
                 QKV_G, Q_scratch, K_ring, V_ring, pos_ids, q_gamma, k_gamma,
-                1, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/1, rope_theta, eps);
+                1, Hq, Hkv, row_stride, rcap, /*direct_ring=*/1, rope_theta, eps);
         } else {
             dense_attn_prep_swa_kernel<true><<<dim3(1, Hq + Hkv), 128, 0, stream>>>(
                 QKV_G, Q_scratch, K_ring, V_ring, pos_ids, q_gamma, k_gamma,
-                1, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/1, rope_theta, eps);
+                1, Hq, Hkv, row_stride, rcap, /*direct_ring=*/1, rope_theta, eps);
         }
         // Salvage #1: keep full S_SPLITS active (adaptive_splits=0) so RTX 5090's 170 SMs stay fed at short pos!
         dense_swa_decode_split_kernel<<<dim3(kDenseAttnSwaSplits, Hkv * q_grps, 1), 256, 0, stream>>>(
             Q_scratch, K_ring, V_ring, pos_ids, part_m, part_l, part_o,
-            1, Hq, Hkv, swa_window, kDenseAttnSwaSplits, scale, /*adaptive_splits=*/0);
+            1, Hq, Hkv, swa_window, kDenseAttnSwaSplits, scale, /*adaptive_splits=*/0, rcap);
         dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, 1), 128, 0, stream>>>(
             part_m, part_l, part_o, gate_ptr, Attn_out,
             1, Hq, kDenseAttnSwaSplits, row_stride, gate_off);
     } else {
+        // Wave M3 P0-2a: KV-Shared Split-KV TC SWA (`T=2..16`, 5.4x faster at pos>=2048!)
+        if (T <= 16 && optc_muse_swa_t16_m3() &&
+            dense_swa_t16_m3_can_run(Q_scratch, K_ring, V_ring, K_chunk_scratch, V_chunk_scratch,
+                                     Attn_out, T, Hq, Hkv, swa_window)) {
+            launch_dense_swa_t16_m3(
+                QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch,
+                K_ring, V_ring, Attn_out, pos_ids,
+                T, Hq, Hkv, swa_window, has_gate, rope_theta, qk_scale_factor, eps,
+                stream, q_gamma, k_gamma, rcap);
+            return;
+        }
         // Lock #4: write linear K_chunk/V_chunk first, run prefill reading pre-chunk ring + linear chunk,
-        // THEN commit trailing min(T, swa_window) tokens into the ring buffer!
+        // THEN commit trailing min(T, rcap) tokens into the ring buffer!
         if (use_tc) {
             dense_attn_prep_swa_vec_kernel<true><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
                 QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch, pos_ids, q_gamma, k_gamma,
-                T, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/0, rope_theta, eps);
+                T, Hq, Hkv, row_stride, rcap, /*direct_ring=*/0, rope_theta, eps);
             if (T <= 32) {
                 const int q_m16_grps = (gqa + 15) >> 4;
                 dense_swa_small_t_tc_kernel<<<dim3(T, Hkv * q_m16_grps), 128, 0, stream>>>(
                     Q_scratch, K_ring, V_ring, K_chunk_scratch, V_chunk_scratch,
                     gate_ptr, Attn_out, pos_ids, T, Hq, Hkv, swa_window,
-                    row_stride, gate_off, scale);
+                    row_stride, gate_off, scale, rcap);
             } else {
                 const int q_blks = (T * gqa + 63) / 64;
                 dense_swa_prefill_tc_kernel<<<dim3(q_blks, Hkv), 128, 0, stream>>>(
                     Q_scratch, K_ring, V_ring, K_chunk_scratch, V_chunk_scratch,
                     gate_ptr, Attn_out, pos_ids, T, Hq, Hkv, swa_window,
-                    row_stride, gate_off, scale);
+                    row_stride, gate_off, scale, rcap);
             }
-            const int n_commit = (T < swa_window) ? T : swa_window;
+            const int n_commit = (T < rcap) ? T : rcap;
             const int t_start  = T - n_commit;
             dense_swa_ring_commit_vec_kernel<<<(n_commit * Hkv + 7) / 8, 128, 0, stream>>>(
                 K_chunk_scratch, V_chunk_scratch, K_ring, V_ring, pos_ids,
-                t_start, n_commit, Hkv, swa_window);
+                t_start, n_commit, Hkv, rcap);
         } else {
             dense_attn_prep_swa_kernel<true><<<dim3(T, Hq + Hkv), 128, 0, stream>>>(
                 QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch, pos_ids, q_gamma, k_gamma,
-                T, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/0, rope_theta, eps);
+                T, Hq, Hkv, row_stride, rcap, /*direct_ring=*/0, rope_theta, eps);
             dense_swa_prefill_tiled_kernel<<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
                 Q_scratch, K_ring, V_ring, K_chunk_scratch, V_chunk_scratch,
                 gate_ptr, Attn_out, pos_ids, T, Hq, Hkv, swa_window,
-                row_stride, gate_off, scale);
-            const int n_commit = (T < swa_window) ? T : swa_window;
+                row_stride, gate_off, scale, rcap);
+            const int n_commit = (T < rcap) ? T : rcap;
             const int t_start  = T - n_commit;
             dense_swa_ring_commit_kernel<<<dim3(n_commit, Hkv), 128, 0, stream>>>(
                 K_chunk_scratch, V_chunk_scratch, K_ring, V_ring, pos_ids,
-                t_start, n_commit, Hkv, swa_window);
+                t_start, n_commit, Hkv, rcap);
         }
     }
 }
@@ -3326,7 +3353,10 @@ inline void launch_dense_global_nope_attn(
     bool has_gate, float qk_scale_factor, float eps,
     cudaStream_t stream = nullptr,
     const float* q_gamma = nullptr,
-    const float* k_gamma = nullptr
+    const float* k_gamma = nullptr,
+    void* global_m3_scratch = nullptr,
+    size_t global_m3_scratch_bytes = 0,
+    int global_m3_max_splits = 170
 ) {
     if (T <= 0) return;
     constexpr int D = kDenseAttnHeadDim;
@@ -3335,6 +3365,7 @@ inline void launch_dense_global_nope_attn(
     const int row_stride = has_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
     const int gate_off   = C_q + 2 * C_kv;
     const __nv_bfloat16* gate_ptr = has_gate ? QKV_G : nullptr;
+    const __nv_bfloat16* gate_m3  = has_gate ? (QKV_G + gate_off) : nullptr;
     const float scale = qk_scale_factor / sqrtf(static_cast<float>(D));
     const int gqa = Hq / Hkv;
     const int q_grps = (gqa + 7) >> 3;
@@ -3347,60 +3378,102 @@ inline void launch_dense_global_nope_attn(
             QKV_G, Q_scratch, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
             page_table, pos_ids, q_gamma, k_gamma, T, Hq, Hkv, row_stride, eps);
         if (T <= 16) {
+            if (launch_dense_global_decode_m3_bf16(
+                    Q_scratch, gate_m3, K_pages_bf16, V_pages_bf16, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
             dense_global_decode_split_bf16_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, K_pages_bf16, V_pages_bf16, page_table, pos_ids,
                 part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
-        } else if (use_tc) {
-            dense_global_prefill_tc_kernel<DENSE_KV_BF16><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
-                Q_scratch, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
         } else {
-            dense_global_prefill_tiled_kernel<DENSE_KV_BF16><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
-                Q_scratch, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            if (launch_dense_global_prefill_m3_bf16(
+                    Q_scratch, gate_m3, K_pages_bf16, V_pages_bf16, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
+            if (use_tc) {
+                dense_global_prefill_tc_kernel<DENSE_KV_BF16><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
+                    Q_scratch, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            } else {
+                dense_global_prefill_tiled_kernel<DENSE_KV_BF16><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
+                    Q_scratch, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            }
         }
     } else if (kv_mode == DENSE_KV_K8V8) {
         dense_attn_prep_global_nope_kernel<DENSE_KV_K8V8><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
             QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
             page_table, pos_ids, q_gamma, k_gamma, T, Hq, Hkv, row_stride, eps);
         if (T <= 16) {
+            if (launch_dense_global_decode_m3_k8v8(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
             dense_global_decode_split_k8v8_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, KV_pages_q, KV_pages_sc, page_table, pos_ids,
                 part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
-        } else if (use_tc) {
-            dense_global_prefill_tc_kernel<DENSE_KV_K8V8><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
-                Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
         } else {
-            dense_global_prefill_tiled_kernel<DENSE_KV_K8V8><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
-                Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            if (launch_dense_global_prefill_m3_k8v8(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
+            if (use_tc) {
+                dense_global_prefill_tc_kernel<DENSE_KV_K8V8><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            } else {
+                dense_global_prefill_tiled_kernel<DENSE_KV_K8V8><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            }
         }
     } else {
         dense_attn_prep_global_nope_kernel<DENSE_KV_K4V4><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
             QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
             page_table, pos_ids, q_gamma, k_gamma, T, Hq, Hkv, row_stride, eps);
         if (T <= 16) {
+            if (launch_dense_global_decode_m3_k4v4(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
             dense_global_decode_split_k4v4_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, KV_pages_q, KV_pages_sc, page_table, pos_ids,
                 part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<true><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
-        } else if (use_tc) {
-            dense_global_prefill_tc_kernel<DENSE_KV_K4V4><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
-                Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
         } else {
-            dense_global_prefill_tiled_kernel<DENSE_KV_K4V4><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
-                Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
-                gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            if (launch_dense_global_prefill_m3_k4v4(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
+            if (use_tc) {
+                dense_global_prefill_tc_kernel<DENSE_KV_K4V4><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            } else {
+                dense_global_prefill_tiled_kernel<DENSE_KV_K4V4><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            }
         }
     }
 }

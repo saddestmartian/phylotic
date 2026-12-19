@@ -14,6 +14,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace optc {
@@ -183,6 +185,14 @@ inline std::string format_qwen4_chat_prompt(
     }
 
     std::string p;
+    {
+        size_t est = merged_sys.size() + 1024;
+        for (const auto& tj : tools_json) est += tj.size() + 2;
+        for (size_t i = start_idx; i < msgs.size(); ++i) {
+            est += msgs[i].content.size() + msgs[i].reasoning_content.size() + 64;
+        }
+        p.reserve(est);
+    }
     if (!tools_json.empty()) {
         p += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
         for (const auto& tj : tools_json) {
@@ -402,29 +412,187 @@ inline void replace_all_inplace(std::string& s, const std::string& from, const s
     }
 }
 
-inline std::string esc(std::string s) {
-    replace_all_inplace(s, "<|", "< |");
-    replace_all_inplace(s, "<image>", "< image>");
-    replace_all_inplace(s, "<video>", "< video>");
-    return s;
-}
-
-inline std::string esc_header(std::string s) {
-    s = esc(std::move(s));
-    for (char& c : s) {
-        if (c == '\r' || c == '\n') c = ' ';
+// Single-pass O(N) Muse escape writer: `<|` -> `< |`, `<image>` -> `< image>`, `<video>` -> `< video>`.
+inline void append_escaped(std::string& dst, std::string_view src) {
+    size_t pos = 0;
+    const size_t n = src.size();
+    while (pos < n) {
+        const size_t lt = src.find('<', pos);
+        if (lt == std::string_view::npos) {
+            dst.append(src.data() + pos, n - pos);
+            break;
+        }
+        if (lt > pos) {
+            dst.append(src.data() + pos, lt - pos);
+        }
+        if (lt + 1 < n && src[lt + 1] == '|') {
+            dst.append("< |", 3);
+            pos = lt + 2;
+        } else if (lt + 7 <= n && src.compare(lt, 7, "<image>") == 0) {
+            dst.append("< image>", 8);
+            pos = lt + 7;
+        } else if (lt + 7 <= n && src.compare(lt, 7, "<video>") == 0) {
+            dst.append("< video>", 8);
+            pos = lt + 7;
+        } else {
+            dst.push_back('<');
+            pos = lt + 1;
+        }
     }
-    return s;
 }
 
-inline std::string esc_attr(std::string s) {
-    s = esc_header(std::move(s));
-    replace_all_inplace(s, "&", "&amp;");
-    replace_all_inplace(s, "\"", "&quot;");
-    replace_all_inplace(s, "'", "&#39;");
-    replace_all_inplace(s, "<", "&lt;");
-    replace_all_inplace(s, ">", "&gt;");
-    return s;
+inline void append_escaped_header(std::string& dst, std::string_view src) {
+    size_t run_start = 0;
+    const size_t n = src.size();
+    size_t i = 0;
+    while (i < n) {
+        const char c = src[i];
+        if (c == '<') {
+            if (i > run_start) dst.append(src.data() + run_start, i - run_start);
+            if (i + 1 < n && src[i + 1] == '|') {
+                dst.append("< |", 3);
+                i += 2;
+            } else if (i + 7 <= n && src.compare(i, 7, "<image>") == 0) {
+                dst.append("< image>", 8);
+                i += 7;
+            } else if (i + 7 <= n && src.compare(i, 7, "<video>") == 0) {
+                dst.append("< video>", 8);
+                i += 7;
+            } else {
+                dst.push_back('<');
+                ++i;
+            }
+            run_start = i;
+        } else if (c == '\r' || c == '\n') {
+            if (i > run_start) dst.append(src.data() + run_start, i - run_start);
+            dst.push_back(' ');
+            ++i;
+            run_start = i;
+        } else {
+            ++i;
+        }
+    }
+    if (run_start < n) dst.append(src.data() + run_start, n - run_start);
+}
+
+inline void append_escaped_attr(std::string& dst, std::string_view src) {
+    size_t run_start = 0;
+    const size_t n = src.size();
+    size_t i = 0;
+    while (i < n) {
+        const char c = src[i];
+        if (c == '<') {
+            if (i > run_start) dst.append(src.data() + run_start, i - run_start);
+            if (i + 1 < n && src[i + 1] == '|') {
+                dst.append("&lt; |", 6);
+                i += 2;
+            } else if (i + 7 <= n && src.compare(i, 7, "<image>") == 0) {
+                dst.append("&lt; image&gt;", 14);
+                i += 7;
+            } else if (i + 7 <= n && src.compare(i, 7, "<video>") == 0) {
+                dst.append("&lt; video&gt;", 14);
+                i += 7;
+            } else {
+                dst.append("&lt;", 4);
+                ++i;
+            }
+            run_start = i;
+        } else if (c == '>' || c == '&' || c == '"' || c == '\'' || c == '\r' || c == '\n') {
+            if (i > run_start) dst.append(src.data() + run_start, i - run_start);
+            switch (c) {
+                case '>':  dst.append("&gt;", 4); break;
+                case '&':  dst.append("&amp;", 5); break;
+                case '"':  dst.append("&quot;", 6); break;
+                case '\'': dst.append("&#39;", 5); break;
+                default:   dst.push_back(' '); break;
+            }
+            ++i;
+            run_start = i;
+        } else {
+            ++i;
+        }
+    }
+    if (run_start < n) dst.append(src.data() + run_start, n - run_start);
+}
+
+inline std::string esc(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    append_escaped(out, s);
+    return out;
+}
+
+inline std::string esc_header(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    append_escaped_header(out, s);
+    return out;
+}
+
+inline std::string esc_attr(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    append_escaped_attr(out, s);
+    return out;
+}
+
+// Single-pass O(N) replacement of the 4 "Reasoning effort" casing variants -> "Reasoning strength".
+inline std::string replace_reasoning_effort_single_pass(std::string_view src) {
+    if (src.find("ffort") == std::string_view::npos && src.find("FFORT") == std::string_view::npos) {
+        return std::string(src);
+    }
+    std::string out;
+    out.reserve(src.size() + 32);
+    size_t pos = 0;
+    const size_t n = src.size();
+    while (pos < n) {
+        if (pos + 16 <= n && (src[pos] == 'R' || src[pos] == 'r')) {
+            if (src.compare(pos, 16, "Reasoning effort") == 0) {
+                out.append("Reasoning strength", 18);
+                pos += 16;
+                continue;
+            }
+            if (src.compare(pos, 16, "Reasoning Effort") == 0) {
+                out.append("Reasoning Strength", 18);
+                pos += 16;
+                continue;
+            }
+            if (src.compare(pos, 16, "reasoning effort") == 0) {
+                out.append("reasoning strength", 18);
+                pos += 16;
+                continue;
+            }
+            if (src.compare(pos, 16, "REASONING EFFORT") == 0) {
+                out.append("REASONING STRENGTH", 18);
+                pos += 16;
+                continue;
+            }
+        }
+        out.push_back(src[pos]);
+        ++pos;
+    }
+    return out;
+}
+
+inline bool contains_ascii_ci(std::string_view hay, std::string_view needle_lower) noexcept {
+    const size_t m = needle_lower.size();
+    if (m == 0) return true;
+    if (hay.size() < m) return false;
+    const size_t lim = hay.size() - m;
+    const char f_lo = needle_lower[0];
+    const char f_hi = (f_lo >= 'a' && f_lo <= 'z') ? static_cast<char>(f_lo - 'a' + 'A') : f_lo;
+    for (size_t i = 0; i <= lim; ++i) {
+        const char c0 = hay[i];
+        if (c0 != f_lo && c0 != f_hi) continue;
+        bool ok = true;
+        for (size_t j = 1; j < m; ++j) {
+            char c = hay[i + j];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != needle_lower[j]) { ok = false; break; }
+        }
+        if (ok) return true;
+    }
+    return false;
 }
 
 inline std::string unesc_attr(std::string s) {
@@ -465,7 +633,7 @@ inline std::string json_val_to_jinja_string(const JsonVal& v) {
     return "null";
 }
 
-inline std::string render_fn_line(const std::string& name, const JsonVal& fn) {
+inline void append_fn_line(std::string& dst, const std::string& name, const JsonVal& fn) {
     std::string desc;
     if (const JsonVal* dv = fn.get("description"); dv && dv->kind == JsonVal::JStr) {
         desc = dv->str;
@@ -483,13 +651,32 @@ inline std::string render_fn_line(const std::string& name, const JsonVal& fn) {
     } else {
         p_str = json_val_to_jinja_string(*pv);
     }
-    return "\n{\"name\": " + esc("\"" + json_escape(name) + "\"") +
-           ", \"description\": " + esc("\"" + json_escape(desc) + "\"") +
-           ", \"parameters\": " + esc(p_str) + "}";
+    dst.append("\n{\"name\": \"");
+    append_escaped(dst, json_escape(name));
+    dst.append("\", \"description\": \"");
+    append_escaped(dst, json_escape(desc));
+    dst.append("\", \"parameters\": ");
+    append_escaped(dst, p_str);
+    dst.push_back('}');
 }
 
-inline std::string render_tool_defs(const std::vector<std::string>& tools_json) {
-    std::string out =
+inline std::string render_fn_line(const std::string& name, const JsonVal& fn) {
+    std::string out;
+    out.reserve(name.size() + 256);
+    append_fn_line(out, name, fn);
+    return out;
+}
+
+inline std::string render_tool_defs_and_first_name(
+    const std::vector<std::string>& tools_json,
+    std::string& first_nonempty_name_out)
+{
+    first_nonempty_name_out.clear();
+    size_t est = 2048;
+    for (const auto& tj : tools_json) est += tj.size() + 96;
+    std::string out;
+    out.reserve(est);
+    out.append(
         "In this environment you have access to a set of tools you can use to answer the user's question.\n\n"
         "You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n"
         "<atem:function_calls>\n"
@@ -500,10 +687,11 @@ inline std::string render_tool_defs(const std::vector<std::string>& tools_json) 
         "</atem:function_calls>\n\n"
         "String and scalar parameters should be specified as is, while lists and objects should use JSON format. "
         "Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n"
-        "Here are the functions available in JSONSchema format:\n";
+        "Here are the functions available in JSONSchema format:\n");
 
     std::string td_meta;
     std::string td_fns;
+    td_fns.reserve(est - 1024);
     bool td_loose = false;
 
     for (const auto& tj : tools_json) {
@@ -513,14 +701,22 @@ inline std::string render_tool_defs(const std::vector<std::string>& tools_json) 
         const JsonVal& fobj = (fn && fn->kind == JsonVal::JObj) ? *fn : tv;
         const JsonVal* nm = fobj.get("name");
         if (!nm || nm->kind != JsonVal::JStr) continue;
+        if (first_nonempty_name_out.empty() && !nm->str.empty()) {
+            first_nonempty_name_out = nm->str;
+        }
         if (!td_loose) {
             td_meta += "\n{\"name\": \"\", \"description\": \"\"}";
             td_loose = true;
         }
-        td_fns += render_fn_line(nm->str, fobj);
+        append_fn_line(td_fns, nm->str, fobj);
     }
 
-    out += "// Tool metadata" + td_meta + "\n// Function schemas" + td_fns + "\n\n"
+    out.append("// Tool metadata");
+    out.append(td_meta);
+    out.append("\n// Function schemas");
+    out.append(td_fns);
+    out.append(
+        "\n\n"
         "Here are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n"
         "(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
         "to=example_tool_name_1.example_function_name_1\n\n"
@@ -537,46 +733,48 @@ inline std::string render_tool_defs(const std::vector<std::string>& tools_json) 
         "</atem:invoke>\n"
         "</atem:function_calls>\n\n"
         "Tool Use Constraints:\n"
-        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.";
+        "You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    return out;
+}
+
+inline std::string render_tool_defs(const std::vector<std::string>& tools_json) {
+    std::string unused_first;
+    return render_tool_defs_and_first_name(tools_json, unused_first);
+}
+
+inline std::string render_valid_recipients_from_first(bool has_tools, const std::string& first_tool_name) {
+    std::string out;
+    out.reserve(640 + first_tool_name.size());
+    out.append("Use the appropriate recipient for each message:\n\n");
+    out.append("- \"self\": private reasoning and tool planning.\n");
+    out.append("- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n");
+    if (has_tools) {
+        out.append("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+    }
+    out.append("- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n");
+    out.append("\n# Valid recipients: \"self\", \"commentary\"");
+    if (has_tools && !first_tool_name.empty()) {
+        out.append(", \"");
+        append_escaped_header(out, "[func_name] (e.g., " + first_tool_name + ")");
+        out.push_back('"');
+    }
+    out.append(", \"user\".");
     return out;
 }
 
 inline std::string render_valid_recipients(const std::vector<std::string>& tools_json) {
-    std::vector<std::string> recipients;
-    std::string out = "Use the appropriate recipient for each message:\n\n";
-    recipients.push_back("\"self\"");
-    out += "- \"self\": private reasoning and tool planning.\n";
-    recipients.push_back("\"commentary\"");
-    out += "- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n";
-    if (!tools_json.empty()) {
-        std::set<std::string> rt_names;
-        bool has_first = false;
-        for (const auto& tj : tools_json) {
-            JsonVal tv;
-            if (!parse_json_root_public(tj, tv) || tv.kind != JsonVal::JObj) continue;
-            const JsonVal* fn = tv.get("function");
-            const JsonVal& fobj = (fn && fn->kind == JsonVal::JObj) ? *fn : tv;
-            const JsonVal* nm = fobj.get("name");
-            if (!nm || nm->kind != JsonVal::JStr || nm->str.empty()) continue;
-            if (!has_first) {
-                rt_names.insert("[func_name] (e.g., " + nm->str + ")");
-                has_first = true;
-            }
-        }
-        for (const auto& name : rt_names) {
-            recipients.push_back("\"" + esc_header(name) + "\"");
-        }
-        out += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
+    std::string first_name;
+    for (const auto& tj : tools_json) {
+        JsonVal tv;
+        if (!parse_json_root_public(tj, tv) || tv.kind != JsonVal::JObj) continue;
+        const JsonVal* fn = tv.get("function");
+        const JsonVal& fobj = (fn && fn->kind == JsonVal::JObj) ? *fn : tv;
+        const JsonVal* nm = fobj.get("name");
+        if (!nm || nm->kind != JsonVal::JStr || nm->str.empty()) continue;
+        first_name = nm->str;
+        break;
     }
-    recipients.push_back("\"user\"");
-    out += "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n";
-    out += "\n# Valid recipients: ";
-    for (size_t i = 0; i < recipients.size(); ++i) {
-        if (i > 0) out += ", ";
-        out += recipients[i];
-    }
-    out += ".";
-    return out;
+    return render_valid_recipients_from_first(!tools_json.empty(), first_name);
 }
 
 inline size_t tail_prefix_len_local(const std::string& buf, const char* tag) noexcept {
@@ -595,28 +793,36 @@ inline bool is_prefix_of_tag(std::string_view s, std::string_view tag) noexcept 
 
 } // namespace muse_detail
 
-inline std::string format_muse_tool_call_atem(const ToolCallSpec& tc) {
-    std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + muse_detail::esc_attr(tc.name) + "\">\n";
+inline void append_muse_tool_call_atem(std::string& out, const ToolCallSpec& tc) {
+    out.append("<atem:function_calls>\n<atem:invoke name=\"");
+    muse_detail::append_escaped_attr(out, tc.name);
+    out.append("\">\n");
     JsonVal args_v;
     if (!tc.arguments_json.empty() && parse_json_root_public(tc.arguments_json, args_v) &&
         args_v.kind == JsonVal::JObj) {
         for (const auto& kv : args_v.obj) {
-            out += "<atem:parameter name=\"" + muse_detail::esc_attr(kv.first) + "\">";
+            out.append("<atem:parameter name=\"");
+            muse_detail::append_escaped_attr(out, kv.first);
+            out.append("\">");
             if (kv.second.kind == JsonVal::JBool) {
-                out += kv.second.b ? "true" : "false";
+                out.append(kv.second.b ? "true" : "false");
             } else if (kv.second.kind == JsonVal::JNull) {
-                out += "null";
+                out.append("null");
             } else if (kv.second.kind == JsonVal::JObj || kv.second.kind == JsonVal::JArr) {
-                out += muse_detail::esc(muse_detail::json_val_to_jinja_string(kv.second));
-            } else if (kv.second.kind == JsonVal::JStr) {
-                out += muse_detail::esc(kv.second.str);
+                muse_detail::append_escaped(out, muse_detail::json_val_to_jinja_string(kv.second));
             } else {
-                out += muse_detail::esc(kv.second.str);
+                muse_detail::append_escaped(out, kv.second.str);
             }
-            out += "</atem:parameter>\n";
+            out.append("</atem:parameter>\n");
         }
     }
-    out += "</atem:invoke>\n</atem:function_calls>";
+    out.append("</atem:invoke>\n</atem:function_calls>");
+}
+
+inline std::string format_muse_tool_call_atem(const ToolCallSpec& tc) {
+    std::string out;
+    out.reserve(tc.name.size() + tc.arguments_json.size() + 128);
+    append_muse_tool_call_atem(out, tc);
     return out;
 }
 
@@ -744,44 +950,57 @@ inline std::string format_muse_chat_prompt(
     bool enable_thinking = true,
     const std::vector<std::string>& tools_json = {})
 {
-    std::string out = "<|begin_of_text|>";
+    size_t est_bytes = 2560;
+    for (const auto& tj : tools_json) est_bytes += tj.size() + 96;
+    for (const auto& m : msgs) {
+        est_bytes += m.content.size() + m.reasoning_content.size() + 80;
+        for (const auto& tc : m.tool_calls) {
+            est_bytes += tc.name.size() + tc.arguments_json.size() + 128;
+        }
+    }
+
+    std::string out;
+    out.reserve(est_bytes);
+    out.append("<|begin_of_text|>");
+
     std::string instructions;
     size_t rest_start = 0;
 
     if (!msgs.empty() && (msgs[0].role == "system" || msgs[0].role == "developer")) {
-        instructions = muse_detail::esc(msgs[0].content);
-        muse_detail::replace_all_inplace(instructions, "Reasoning effort", "Reasoning strength");
-        muse_detail::replace_all_inplace(instructions, "Reasoning Effort", "Reasoning Strength");
-        muse_detail::replace_all_inplace(instructions, "reasoning effort", "reasoning strength");
-        muse_detail::replace_all_inplace(instructions, "REASONING EFFORT", "REASONING STRENGTH");
+        const std::string escaped_sys = muse_detail::esc(msgs[0].content);
+        instructions = muse_detail::replace_reasoning_effort_single_pass(escaped_sys);
         rest_start = 1;
     }
 
-    std::vector<std::string> sys_parts;
-    sys_parts.push_back("You are an open source large language model trained by Meta Superintelligence Labs");
-    sys_parts.push_back("Knowledge cutoff: 2026-02-28.");
-    if (!instructions.empty()) {
-        sys_parts.push_back(instructions);
-    }
+    std::string first_tool_name;
+    std::string tool_defs_str;
     if (!tools_json.empty()) {
-        sys_parts.push_back(trim_ascii(muse_detail::render_tool_defs(tools_json)));
+        tool_defs_str = trim_ascii(muse_detail::render_tool_defs_and_first_name(tools_json, first_tool_name));
     }
-    std::string instr_lower = instructions;
-    for (char& c : instr_lower) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    if (instr_lower.find("reasoning strength:") == std::string::npos) {
-        // Official reasoning_effort_map: {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
-        sys_parts.push_back(enable_thinking ? "Reasoning strength: 512." : "Reasoning strength: 8.");
-    }
-    sys_parts.push_back(trim_ascii(muse_detail::render_valid_recipients(tools_json)));
 
-    out += "<|start|>system<|message|>";
-    for (size_t i = 0; i < sys_parts.size(); ++i) {
-        if (i > 0) out += "\n\n";
-        out += sys_parts[i];
+    out.append("<|start|>system<|message|>");
+    out.append("You are an open source large language model trained by Meta Superintelligence Labs\n\n");
+    out.append("Knowledge cutoff: 2026-02-28.");
+    if (!instructions.empty()) {
+        out.append("\n\n");
+        out.append(instructions);
     }
-    out += "<|eot|>";
+    if (!tool_defs_str.empty()) {
+        out.append("\n\n");
+        out.append(tool_defs_str);
+    }
+    if (!muse_detail::contains_ascii_ci(instructions, "reasoning strength:")) {
+        // Official reasoning_effort_map: {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512}
+        out.append("\n\n");
+        out.append(enable_thinking ? "Reasoning strength: 512." : "Reasoning strength: 8.");
+    }
+    out.append("\n\n");
+    out.append(trim_ascii(muse_detail::render_valid_recipients_from_first(!tools_json.empty(), first_tool_name)));
+    out.append("<|eot|>");
+
+    // Lazy O(1) tool_call_id -> tool name index for multi-turn agentic trajectories (eliminates O(N^2) scan!)
+    bool tool_map_built = false;
+    std::unordered_map<std::string_view, std::string_view> tool_id_to_name;
 
     for (size_t i = rest_start; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
@@ -789,45 +1008,82 @@ inline std::string format_muse_chat_prompt(
         const char* end_token = (i + 1 < msgs.size() && msgs[i + 1].role == role) ? "<|eom|>" : "<|eot|>";
 
         if (role == "system" || role == "developer") {
-            out += "<|start|>" + role + "<|message|>" + muse_detail::esc(m.content) + "<|eot|>";
+            out.append("<|start|>");
+            out.append(role);
+            out.append("<|message|>");
+            muse_detail::append_escaped(out, m.content);
+            out.append("<|eot|>");
         } else if (role == "user") {
-            out += "<|start|>user<|message|>" + muse_detail::esc(m.content) + "<|eot|>";
+            out.append("<|start|>user<|message|>");
+            muse_detail::append_escaped(out, m.content);
+            out.append("<|eot|>");
         } else if (role == "tool") {
-            std::string tname = m.tool_call_id;
+            std::string_view tname = m.tool_call_id;
             if (!m.tool_call_id.empty()) {
-                for (const auto& prev : msgs) {
-                    for (const auto& tc : prev.tool_calls) {
-                        if (!tc.id.empty() && tc.id == m.tool_call_id) {
-                            tname = tc.name;
+                if (msgs.size() > 8) {
+                    if (!tool_map_built) {
+                        for (const auto& prev : msgs) {
+                            for (const auto& tc : prev.tool_calls) {
+                                if (!tc.id.empty()) {
+                                    tool_id_to_name[tc.id] = tc.name;
+                                }
+                            }
+                        }
+                        tool_map_built = true;
+                    }
+                    auto it = tool_id_to_name.find(m.tool_call_id);
+                    if (it != tool_id_to_name.end()) tname = it->second;
+                } else {
+                    bool found = false;
+                    for (size_t k = msgs.size(); k-- > 0 && !found; ) {
+                        const auto& tcs = msgs[k].tool_calls;
+                        for (size_t j = tcs.size(); j-- > 0; ) {
+                            if (!tcs[j].id.empty() && tcs[j].id == m.tool_call_id) {
+                                tname = tcs[j].name;
+                                found = true;
+                                break;
+                            }
                         }
                     }
                 }
             }
             if (tname.empty()) tname = "tool";
-            out += "<|start|>tool " + muse_detail::esc_header(tname) + "<|message|><tool_output name=\"" +
-                   muse_detail::esc_attr(tname) + "\">\n" + muse_detail::esc(m.content) + "\n</tool_output><|eot|>";
+            out.append("<|start|>tool ");
+            muse_detail::append_escaped_header(out, tname);
+            out.append("<|message|><tool_output name=\"");
+            muse_detail::append_escaped_attr(out, tname);
+            out.append("\">\n");
+            muse_detail::append_escaped(out, m.content);
+            out.append("\n</tool_output><|eot|>");
         } else if (role == "assistant") {
             if (!m.reasoning_content.empty()) {
-                out += "<|start|>assistant to=self<|message|>" + muse_detail::esc(m.reasoning_content) + "<|eom|>";
+                out.append("<|start|>assistant to=self<|message|>");
+                muse_detail::append_escaped(out, m.reasoning_content);
+                out.append("<|eom|>");
             }
-            const std::string body = muse_detail::esc(m.content);
             if (!m.tool_calls.empty()) {
-                if (!body.empty()) {
-                    out += "<|start|>assistant to=commentary<|message|>" + body + "<|eom|>";
+                if (!m.content.empty()) {
+                    out.append("<|start|>assistant to=commentary<|message|>");
+                    muse_detail::append_escaped(out, m.content);
+                    out.append("<|eom|>");
                 }
                 for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
                     const auto& tc = m.tool_calls[ti];
-                    out += "<|start|>assistant to=" + muse_detail::esc_header(tc.name) + "<|message|>" +
-                           format_muse_tool_call_atem(tc) +
-                           ((ti + 1 == m.tool_calls.size()) ? end_token : "<|eom|>");
+                    out.append("<|start|>assistant to=");
+                    muse_detail::append_escaped_header(out, tc.name);
+                    out.append("<|message|>");
+                    append_muse_tool_call_atem(out, tc);
+                    out.append((ti + 1 == m.tool_calls.size()) ? end_token : "<|eom|>");
                 }
-            } else if (!body.empty() || m.reasoning_content.empty()) {
-                out += "<|start|>assistant to=user<|message|>" + body + "<|eot|>";
+            } else if (!m.content.empty() || m.reasoning_content.empty()) {
+                out.append("<|start|>assistant to=user<|message|>");
+                muse_detail::append_escaped(out, m.content);
+                out.append("<|eot|>");
             }
         }
     }
 
-    out += "<|start|>assistant";
+    out.append("<|start|>assistant");
     return out;
 }
 

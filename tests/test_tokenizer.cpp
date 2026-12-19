@@ -5,6 +5,7 @@
 //   - decode_stream_piece UTF-8 carry across split 2/3/4-byte sequences (zero U+FFFD!)
 //   - P1-5 regressions: '}' inside added_tokens "content" and "special": false respected
 
+#include "optc/chat_template.hpp"
 #include "optc/json_mini.hpp"
 #include "optc/tokenizer.hpp"
 
@@ -17,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace optc;
@@ -324,6 +326,161 @@ static void test_muse_tokenizer_parity_and_perf(const std::string& fixtures_dir)
         std::printf("[PASS] MuseTokenizer parity (%zu/%zu HF exact) + 2,048-special O(N) bench (%.1f KB in %.2f ms)\n",
                     idx, idx, payload.size() / 1024.0, ms);
     }
+
+    // M3 P1-3: Multi-turn incremental prefix cache bit-exactness + 64K-token encode/decode bench + thread-safety
+    {
+        auto fresh_encode = [&](std::string_view text, bool add_bos, bool parse_special) {
+            MuseTokenizer fresh;
+            CHECK(fresh.load_from_file(muse_tok_path));
+            return fresh.encode(text, add_bos, parse_special);
+        };
+
+        // 1) Synthetic >=64K-token realistic multi-turn Muse prompt
+        std::string turn1 =
+            "<|begin_of_text|><|start|>system<|message|>You are an open source large language model. "
+            "Reasoning strength: 512.<|eot|><|start|>user<|message|>";
+        const std::string block =
+            "The quick brown fox jumps over the lazy dog 1234567890. "
+            "def compute_attention(q, k, v, mask=None):\n"
+            "    # Compute scaled dot-product attention for 64K context window\n"
+            "    scores = (q @ k.transpose(-2, -1)) * (q.shape[-1] ** -0.5)\n"
+            "    return softmax(scores) @ v\n\n";
+        while (turn1.size() < 90000) {
+            turn1 += block;
+        }
+        turn1 += "<|eot|><|start|>assistant";
+
+        const std::string turn2 = turn1 +
+            " to=self<|message|>Reviewing the 64K context carefully.<|eom|>"
+            "<|start|>assistant to=user<|message|>The attention function looks clean.<|eot|>"
+            "<|start|>user<|message|>Now summarize section 42 and optimize it.<|eot|><|start|>assistant";
+
+        const std::string turn3 = turn2 +
+            " to=self<|message|>Drafting final optimization notes.<|eom|>"
+            "<|start|>assistant to=user<|message|>Use tiled FlashAttention.<|eot|>"
+            "<|start|>user<|message|>Thanks!<|eot|><|start|>assistant";
+
+        // Mid-prompt divergence (mutates content halfway through turn1)
+        std::string diverged = turn2;
+        const size_t mid = turn1.size() / 2;
+        diverged[mid] = (diverged[mid] == 'X') ? 'Y' : 'X';
+
+        MuseTokenizer cached_tok;
+        CHECK(cached_tok.load_from_file(muse_tok_path));
+
+        auto t0 = std::chrono::steady_clock::now();
+        const auto ids1_cached = cached_tok.encode(turn1, false, true);
+        auto t1 = std::chrono::steady_clock::now();
+        const double cold_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        CHECK(ids1_cached.size() >= 65536);
+
+        auto t2 = std::chrono::steady_clock::now();
+        const auto ids2_cached = cached_tok.encode(turn2, false, true);
+        auto t3 = std::chrono::steady_clock::now();
+        const double incr_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+
+        // Bit-exact verification vs fresh uncached tokenizer on Turn 1, Turn 2, Turn 3, exact repeat, and mid-prompt edit
+        const auto ids2_fresh = fresh_encode(turn2, false, true);
+        CHECK(ids2_cached == ids2_fresh);
+        CHECK(cached_tok.encode(turn2, false, true) == ids2_fresh); // exact repeat hit
+        CHECK(cached_tok.encode(turn3, false, true) == fresh_encode(turn3, false, true));
+        CHECK(cached_tok.encode(diverged, false, true) == fresh_encode(diverged, false, true));
+        CHECK(cached_tok.encode(turn2, true, true) == fresh_encode(turn2, true, true));
+        CHECK(cached_tok.encode(turn2, false, false) == fresh_encode(turn2, false, false));
+
+        // O(1) decode_token() throughput & exact roundtrip over all >=64K tokens
+        auto d0 = std::chrono::steady_clock::now();
+        std::string rebuilt;
+        rebuilt.reserve(turn2.size());
+        for (int32_t id : ids2_cached) {
+            rebuilt += cached_tok.decode_token(id);
+        }
+        auto d1 = std::chrono::steady_clock::now();
+        const double dec_ms = std::chrono::duration<double, std::milli>(d1 - d0).count();
+        CHECK(rebuilt == turn2);
+        CHECK(cached_tok.decode(ids2_cached, false) == turn2);
+
+        // Concurrent multi-threaded lock-safety stress test on shared MuseTokenizer
+        std::vector<std::thread> workers;
+        for (int w = 0; w < 4; ++w) {
+            workers.emplace_back([&, w]() {
+                const std::string& p = (w % 2 == 0) ? turn2 : turn3;
+                const auto& expected = (w % 2 == 0) ? ids2_fresh : fresh_encode(turn3, false, true);
+                for (int r = 0; r < 3; ++r) {
+                    const auto got = cached_tok.encode(p, false, true);
+                    CHECK(got == expected);
+                    CHECK(cached_tok.decode_token(got.front()) == "<|begin_of_text|>");
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+
+        std::printf("[BENCH] Muse 64K (%zu toks): cold=%.3f ms | Turn2 incremental=%.3f ms | decode_token=%.3f ms (100%% bit-exact)\n",
+                    ids2_cached.size(), cold_ms, incr_ms, dec_ms);
+    }
+
+    // M3 P1-3: MuseChatTemplate single-pass escape & tool-parse byte-exact oracle parity
+    {
+        auto oracle_esc = [](std::string s) {
+            muse_detail::replace_all_inplace(s, "<|", "< |");
+            muse_detail::replace_all_inplace(s, "<image>", "< image>");
+            muse_detail::replace_all_inplace(s, "<video>", "< video>");
+            return s;
+        };
+        auto oracle_esc_header = [&](std::string s) {
+            s = oracle_esc(std::move(s));
+            for (char& c : s) if (c == '\r' || c == '\n') c = ' ';
+            return s;
+        };
+        auto oracle_esc_attr = [&](std::string s) {
+            s = oracle_esc_header(std::move(s));
+            muse_detail::replace_all_inplace(s, "&", "&amp;");
+            muse_detail::replace_all_inplace(s, "\"", "&quot;");
+            muse_detail::replace_all_inplace(s, "'", "&#39;");
+            muse_detail::replace_all_inplace(s, "<", "&lt;");
+            muse_detail::replace_all_inplace(s, ">", "&gt;");
+            return s;
+        };
+
+        const std::vector<std::string> edge_cases = {
+            "",
+            "plain text without tags",
+            "<|eot|><|start|><image><video>",
+            "<<|<|<image><|><video>><imagex><videox>",
+            "line1\r\nline2\n<|tag|> & \"quoted\" 'single' <a href=\"x\">",
+            "Reasoning effort Reasoning Effort reasoning effort REASONING EFFORT"
+        };
+        for (const auto& s : edge_cases) {
+            CHECK(muse_detail::esc(s) == oracle_esc(s));
+            CHECK(muse_detail::esc_header(s) == oracle_esc_header(s));
+            CHECK(muse_detail::esc_attr(s) == oracle_esc_attr(s));
+        }
+
+        // Verify multi-tool (20 tools, 20 tool-call turns) resolves every tool_call_id cleanly
+        std::vector<std::string> tools;
+        for (int i = 0; i < 20; ++i) {
+            tools.push_back(
+                R"({"type":"function","function":{"name":"fn_)" + std::to_string(i) +
+                R"(","description":"Tool )" + std::to_string(i) +
+                R"( with <|x|>","parameters":{"type":"object","properties":{"p":{"type":"string"}}}}})");
+        }
+        std::vector<ChatMessage> msgs;
+        msgs.push_back({"system", "Check Reasoning effort & <|sys|> <image> <video>.", "", "", {}});
+        msgs.push_back({"user", "Run all tools on <|user|> data.", "", "", {}});
+        for (int i = 0; i < 20; ++i) {
+            msgs.push_back({"assistant", "", "Step " + std::to_string(i), "",
+                            {{"cid_" + std::to_string(i), "fn_" + std::to_string(i), R"({"p":"v"})"}}});
+            msgs.push_back({"tool", "out_" + std::to_string(i), "", "cid_" + std::to_string(i), {}});
+        }
+        const std::string formatted = format_muse_chat_prompt(msgs, true, tools);
+        CHECK(formatted.find("Check Reasoning strength & < |sys|> < image> < video>.") != std::string::npos);
+        CHECK(formatted.find("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., fn_0)\", \"user\".") != std::string::npos);
+        for (int i = 0; i < 20; ++i) {
+            const std::string expected_tool_hdr = "<|start|>tool fn_" + std::to_string(i) + "<|message|><tool_output name=\"fn_" + std::to_string(i) + "\">";
+            CHECK(formatted.find(expected_tool_hdr) != std::string::npos);
+        }
+        std::printf("[PASS] MuseChatTemplate single-pass escaping + 20-tool O(1) index parity\n");
+    }
 }
 
 int main(int argc, char** argv) {
@@ -446,6 +603,27 @@ int main(int argc, char** argv) {
     }
 
     test_stream_utf8_carry(*tok);
+
+    // Qwen4 multi-turn incremental prefix cache bit-exactness check (pipe + non-pipe added tokens)
+    {
+        Qwen4Tokenizer q_cached;
+        CHECK(q_cached.load_from_file(tok_path));
+        auto q_fresh_enc = [&](std::string_view s, bool parse_sp) {
+            Qwen4Tokenizer f;
+            CHECK(f.load_from_file(tok_path));
+            return f.encode(s, false, parse_sp);
+        };
+        std::string qt1 = "<|im_start|>system\nYou are Qwen.<|im_end|>\n<|im_start|>user\n";
+        for (int i = 0; i < 60; ++i) qt1 += "def fib(n): return n if n <= 1 else fib(n-1)+fib(n-2)\n";
+        qt1 += "<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        const std::string qt2 = qt1 + "Let's verify.\n</think>\n\nDone.<|im_end|>\n<|im_start|>user\nNext?<|im_end|>\n<|im_start|>assistant\n<think>\n";
+        const auto q1 = q_cached.encode(qt1, false, true);
+        const auto q2 = q_cached.encode(qt2, false, true);
+        CHECK(q1 == q_fresh_enc(qt1, true));
+        CHECK(q2 == q_fresh_enc(qt2, true));
+        CHECK(q_cached.encode(qt2, false, false) == q_fresh_enc(qt2, false));
+        std::printf("[PASS] Qwen4Tokenizer incremental prefix cache bit-exactness\n");
+    }
 
     // Throughput smoke check
     {
