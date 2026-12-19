@@ -15,6 +15,7 @@
 #include "optc/tokenizer.hpp"
 
 #include "dense_hybrid_attn.cuh"
+#include "dflash2_drafter.cuh"
 #include "nvfp4_dense_gemm.cuh"
 
 #include <algorithm>
@@ -95,12 +96,16 @@ __device__ __forceinline__ bool better_pair(float av, int32_t ai, float bv, int3
 __device__ __forceinline__ float load_penalized_logit(
     const float* __restrict__ row,
     const int32_t* __restrict__ token_counts,
+    const int32_t* sh_intra, int n_intra,
     int idx, int V, bool use_pen, float pres_pen, float freq_pen
 ) {
     if (idx >= V) return -1e30f;
     float v = row[idx];
     if (use_pen) {
-        const int32_t c = token_counts[idx];
+        int32_t c = token_counts[idx];
+        for (int u = 0; u < n_intra; ++u) {
+            if (sh_intra[u] == idx) c += 1;
+        }
         if (c > 0) v -= (pres_pen + freq_pen * static_cast<float>(c));
     }
     return v;
@@ -127,7 +132,9 @@ void dense_sample_stage1_kernel(
     int32_t*     __restrict__ blk_idx,           // [T, 256, kMaxTopK]
     int V,
     const SampleParamsDevice* __restrict__ params,
-    const int32_t* __restrict__ token_counts     // optional [V]
+    const int32_t* __restrict__ token_counts,    // optional [V]
+    const int32_t* __restrict__ batch_toks,      // optional [T] ([anchor, d_1, ..., d_{T-1}])
+    int32_t apply_batch_pen
 ) {
     const int t   = blockIdx.y;
     const int b   = blockIdx.x;
@@ -147,13 +154,22 @@ void dense_sample_stage1_kernel(
     __shared__ float   sh_v[8];
     __shared__ int32_t sh_i[8];
     __shared__ int32_t sh_win_i;
+    __shared__ int32_t sh_intra[16];
+
+    const int n_intra = (use_pen && apply_batch_pen && batch_toks != nullptr && t > 0)
+        ? ((t < 16) ? t : 16) : 0;
+    if (tid < n_intra) {
+        sh_intra[tid] = batch_toks[tid + 1];
+    }
+    if (n_intra > 0) __syncthreads();
 
     if (K_eff == 1) {
         float   bv = -1e30f;
         int32_t bi = 0x7fffffff;
         const int stride = kStage1Blocks * 256;
         for (int idx = b * 256 + tid; idx < V; idx += stride) {
-            const float v = load_penalized_logit(row, token_counts, idx, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+            const float v = load_penalized_logit(
+                row, token_counts, sh_intra, n_intra, idx, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
             if (better_pair(v, idx, bv, bi)) { bv = v; bi = idx; }
         }
         #pragma unroll
@@ -186,10 +202,10 @@ void dense_sample_stage1_kernel(
     int32_t i1 = i0 + 65536;
     int32_t i2 = i0 + 131072;
     int32_t i3 = i0 + 196608;
-    float v0 = load_penalized_logit(row, token_counts, i0, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
-    float v1 = load_penalized_logit(row, token_counts, i1, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
-    float v2 = load_penalized_logit(row, token_counts, i2, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
-    float v3 = load_penalized_logit(row, token_counts, i3, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v0 = load_penalized_logit(row, token_counts, sh_intra, n_intra, i0, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v1 = load_penalized_logit(row, token_counts, sh_intra, n_intra, i1, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v2 = load_penalized_logit(row, token_counts, sh_intra, n_intra, i2, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
+    float v3 = load_penalized_logit(row, token_counts, sh_intra, n_intra, i3, V, use_pen, sp.presence_penalty, sp.frequency_penalty);
     if (i0 >= V) i0 = 0x7fffffff;
     if (i1 >= V) i1 = 0x7fffffff;
     if (i2 >= V) i2 = 0x7fffffff;
@@ -347,10 +363,12 @@ inline void launch_sample_dev(
     int T, int V,
     const SampleParamsDevice* d_params,
     const int32_t* d_token_counts,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* d_batch_toks = nullptr,
+    int32_t apply_batch_pen = 0
 ) {
     dense_sample_stage1_kernel<<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
-        Logits, blk_val, blk_idx, V, d_params, d_token_counts);
+        Logits, blk_val, blk_idx, V, d_params, d_token_counts, d_batch_toks, apply_batch_pen);
     dense_sample_stage2_kernel<<<T, 256, 0, stream>>>(
         blk_val, blk_idx, pos_ids, out_tok, d_params);
 }
@@ -531,11 +549,126 @@ struct DenseLayerWeights {
     int  tap_slot = -1;                   // Phase 1B DFlash-2 tap index (0..tap_layers.size()-1, or -1)
 };
 
+struct DFlash2Config {
+    int n_layers = 0;
+    int hidden_size = 0;
+    int intermediate_size = 0;
+    int vocab_size = 0;
+    int q_heads = 0;
+    int kv_heads = 0;
+    int head_dim = 128;
+    int swa_window = 2048;
+    float rope_theta = 500000.0f;
+    float rms_norm_eps = 1e-5f;
+    int block_size = 16;
+    int32_t mask_token_id = 201818;
+    std::vector<int> target_layer_ids;
+    int conv_kernel_size = 2;
+    int conv_group_size = 16;
+    int selector_rank = 256;
+    int selector_top_k = 16;
+};
+
+struct DFlash2LayerWeights {
+    const float* input_norm = nullptr;     // FP32 [H] standard `w`
+    const float* post_attn_norm = nullptr; // FP32 [H] standard `w`
+    const float* q_norm = nullptr;         // FP32 [D] weighted standard `w`
+    const float* k_norm = nullptr;         // FP32 [D] weighted standard `w`
+    DenseLinearView qkv;                   // [(Hq+2*Hkv)*D, H]
+    DenseLinearView kv_slice;              // [2*Hkv*D, H] view into `qkv` rows [Hq*D .. end]
+    DenseLinearView o_proj;                // [H, Hq*D]
+    DenseLinearView gate_up;               // [2*I, H]
+    DenseLinearView down_proj;             // [H, I]
+    const __nv_bfloat16* attn_conv_base = nullptr; // [2, 2, H]
+    const __nv_bfloat16* attn_conv_proj = nullptr; // [4*G, H]
+    const __nv_bfloat16* mlp_conv_base  = nullptr; // [2, 2, H]
+    const __nv_bfloat16* mlp_conv_proj  = nullptr; // [4*G, H]
+};
+
+struct DFlash2Weights {
+    DenseLinearView fc;                             // [H, N_taps * H]
+    const float*    hidden_norm = nullptr;          // FP32 [H] standard `w`
+    const float*    final_norm  = nullptr;          // FP32 [H] standard `w`
+    const __nv_bfloat16* sel_hidden_proj = nullptr; // BF16 [R, H]
+    const __nv_bfloat16* sel_pred_cb     = nullptr; // BF16 [V, R]
+    const __nv_bfloat16* sel_succ_cb     = nullptr; // BF16 [V, R]
+    std::vector<DFlash2LayerWeights> layers;
+};
+
+inline DFlash2Config parse_dflash2_config(const OptcReader& rd, const ModelShape& target) {
+    JsonVal root;
+    if (!parse_json_root_public(rd.metadata_json(), root) || root.kind != JsonVal::JObj) {
+        throw std::runtime_error("DFlash-2 metadata JSON must be a valid object");
+    }
+    const auto* af = root.get("arch_family");
+    if (!af || af->kind != JsonVal::JStr || af->str != "muse_dflash2") {
+        throw std::runtime_error("Unsupported drafter arch_family for DenseHybridRunner (expected 'muse_dflash2')");
+    }
+    auto req_int = [&](const char* k) -> int {
+        const auto* v = root.get(k);
+        if (!v) throw std::runtime_error(std::string("DFlash-2 metadata missing key: ") + k);
+        return detail::parse_meta_int(*v, k);
+    };
+    auto req_f32 = [&](const char* k) -> float {
+        const auto* v = root.get(k);
+        if (!v) throw std::runtime_error(std::string("DFlash-2 metadata missing key: ") + k);
+        return detail::parse_meta_float(*v, k);
+    };
+
+    DFlash2Config c;
+    c.n_layers          = req_int("n_layers");
+    c.hidden_size       = req_int("hidden_size");
+    c.intermediate_size = req_int("intermediate_size");
+    c.vocab_size        = req_int("vocab_size");
+    c.q_heads           = req_int("q_heads");
+    c.kv_heads          = req_int("kv_heads");
+    c.head_dim          = req_int("head_dim");
+    c.swa_window        = req_int("swa_window");
+    c.rope_theta        = req_f32("rope_theta");
+    c.rms_norm_eps      = req_f32("rms_norm_eps");
+    c.block_size        = req_int("block_size");
+    c.mask_token_id     = static_cast<int32_t>(req_int("mask_token_id"));
+    c.conv_kernel_size  = req_int("conv_kernel_size");
+    c.conv_group_size   = req_int("conv_group_size");
+    c.selector_rank     = req_int("selector_rank");
+    c.selector_top_k    = req_int("selector_top_k");
+
+    const auto* tids = root.get("target_layer_ids");
+    if (!tids || tids->kind != JsonVal::JArr || tids->arr.empty()) {
+        throw std::runtime_error("DFlash-2 metadata missing non-empty target_layer_ids");
+    }
+    for (const auto& item : tids->arr) {
+        const int lid = detail::parse_meta_int(item, "target_layer_ids[]");
+        if (lid < 0 || lid >= target.n_layers) {
+            throw std::runtime_error("DFlash-2 target_layer_ids out of range for target model");
+        }
+        c.target_layer_ids.push_back(lid);
+    }
+
+    if (c.hidden_size != target.hidden_size || c.vocab_size != target.vocab_size) {
+        throw std::runtime_error("DFlash-2 hidden_size/vocab_size mismatch with target model");
+    }
+    if (c.head_dim != kernels::kDFlash2HeadDim || c.conv_kernel_size != 2 || c.conv_group_size <= 0 ||
+        (c.hidden_size % c.conv_group_size) != 0) {
+        throw std::runtime_error("DFlash-2 unsupported head_dim or conv geometry");
+    }
+    if (c.block_size < 2 || c.block_size > kernels::kDFlash2MaxBlockSize ||
+        c.selector_top_k < 1 || c.selector_top_k > kernels::kDFlash2MaxTopK) {
+        throw std::runtime_error("DFlash-2 block_size or selector_top_k out of supported range [2..16]/[1..16]");
+    }
+    if (c.q_heads <= 0 || c.kv_heads <= 0 || (c.q_heads % c.kv_heads) != 0 || c.swa_window <= 0) {
+        throw std::runtime_error("DFlash-2 invalid attention geometry");
+    }
+    return c;
+}
+
 struct DensePrefixSnapshot {
     std::vector<int32_t> tokens;
     int seq_len = 0;
     // SWA ring buffers (BF16): [n_swa * 2 * Hkv * swa_window * 128]
     std::vector<uint16_t> swa_kv_bf16;
+    // Optional DFlash-2 draft SWA ring buffers (BF16): empty when !has_drafter_
+    std::vector<uint16_t> draft_swa_kv_bf16;
     // Global NoPE active pages (ONLY allocated for the active KV mode — 0 leaked BF16 bytes in K8V8/K4V4!)
     int n_global_pages = 0;
     std::vector<uint16_t> global_kv_bf16; // empty unless kv_mode == DENSE_KV_BF16!
@@ -585,6 +718,15 @@ public:
 
         // Open container and inspect exact weight footprint
         OptcReader rd(cfg_.model_path);
+        std::unique_ptr<OptcReader> draft_rd;
+        if (!cfg_.drafter_path.empty()) {
+            draft_rd = std::make_unique<OptcReader>(cfg_.drafter_path);
+            dflash2_cfg_ = parse_dflash2_config(*draft_rd, shape_);
+            has_drafter_ = true;
+            n_taps_ = static_cast<int>(dflash2_cfg_.target_layer_ids.size());
+        } else {
+            n_taps_ = static_cast<int>(shape_.tap_layers.size());
+        }
 
         n_swa_    = shape_.num_swa_layers();
         n_global_ = shape_.num_global_nope_layers();
@@ -618,21 +760,39 @@ public:
         if (max_prefill_chunk_ > max_ctx_) max_prefill_chunk_ = max_ctx_;
 
         // Exact weights bytes (including possible BF16 -> FP32 norm promotion)
-        size_t weights_bytes = 0;
-        for (const auto& ent : rd.entries()) {
-            size_t nb = static_cast<size_t>(ent.nbytes);
-            if (std::string(ent.name).find("norm") != std::string::npos &&
-                ent.format == static_cast<uint8_t>(QuantFormat::BF16)) {
-                nb *= 2;
+        auto measure_weights_bytes = [](const OptcReader& r) -> size_t {
+            size_t tot = 0;
+            for (const auto& ent : r.entries()) {
+                size_t nb = static_cast<size_t>(ent.nbytes);
+                if (std::string(ent.name).find("norm") != std::string::npos &&
+                    ent.format == static_cast<uint8_t>(QuantFormat::BF16)) {
+                    nb *= 2;
+                }
+                tot += (nb + StaticVramArena::kAlign - 1) & ~(StaticVramArena::kAlign - 1);
             }
-            weights_bytes += (nb + StaticVramArena::kAlign - 1) & ~(StaticVramArena::kAlign - 1);
+            return tot;
+        };
+        size_t weights_bytes = measure_weights_bytes(rd);
+        if (has_drafter_) {
+            weights_bytes += measure_weights_bytes(*draft_rd);
         }
 
         // Exact SWA ring buffer bytes (fixed BF16, fits in 96 MiB L2 for 30B!)
         const size_t swa_per_layer_elems =
             static_cast<size_t>(shape_.qsa_kv_heads) * static_cast<size_t>(std::max(1, shape_.swa_window)) * kernels::kDenseAttnHeadDim;
-        const size_t swa_total_bytes =
+        size_t swa_total_bytes =
             static_cast<size_t>(n_swa_) * 2ULL * ((swa_per_layer_elems * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL);
+        if (has_drafter_) {
+            // Draft 5L SWA-W ring + target SWA B-slot rollback backup (624 KiB on 30B)
+            const size_t d_ring_elems =
+                static_cast<size_t>(dflash2_cfg_.kv_heads) * static_cast<size_t>(dflash2_cfg_.swa_window) * kernels::kDFlash2HeadDim;
+            swa_total_bytes += static_cast<size_t>(dflash2_cfg_.n_layers) * 2ULL *
+                ((d_ring_elems * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL);
+            const size_t bak_elems =
+                static_cast<size_t>(dflash2_cfg_.block_size) * static_cast<size_t>(shape_.qsa_kv_heads) * kernels::kDenseAttnHeadDim;
+            swa_total_bytes += static_cast<size_t>(n_swa_) * 2ULL *
+                ((bak_elems * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL);
+        }
 
         // Per-page bytes across ALL Global NoPE layers
         const size_t global_per_page_bytes = compute_global_kv_bytes_per_page();
@@ -673,6 +833,9 @@ public:
 
         // Load all weights into StaticVramArena
         load_weights(rd);
+        if (has_drafter_) {
+            load_dflash2_weights(*draft_rd);
+        }
 
         // Allocate SWA ring buffers, Global NoPE paged KV, and execution scratch
         allocate_kv_and_scratch();
@@ -693,13 +856,15 @@ public:
         info_.kv_label    = (kv_mode_ == kernels::DENSE_KV_K4V4) ? "SWA-BF16+Global-K4V4"
                           : (kv_mode_ == kernels::DENSE_KV_K8V8) ? "SWA-BF16+Global-K8V8"
                                                                  : "SWA-BF16+Global-BF16";
-        info_.drafter_label = "none";
+        info_.drafter_label = has_drafter_
+            ? ("DFlash-2-B" + std::to_string(dflash2_cfg_.block_size))
+            : "none";
 
         printf("[DENSE-HYBRID] Loaded %s (%dL = %d SWA-%d + %d Global-NoPE, H=%d, I=%d, %dQ/%dKV D=128, V=%d) | "
-               "KV=%s max_ctx=%d | Arena=%.1f/%.1f MiB\n",
+               "KV=%s Drafter=%s max_ctx=%d | Arena=%.1f/%.1f MiB\n",
                info_.model_id.c_str(), shape_.n_layers, n_swa_, shape_.swa_window, n_global_,
                shape_.hidden_size, shape_.dense_intermediate, shape_.qsa_q_heads, shape_.qsa_kv_heads,
-               shape_.vocab_size, info_.kv_label.c_str(), max_ctx_,
+               shape_.vocab_size, info_.kv_label.c_str(), info_.drafter_label.c_str(), max_ctx_,
                arena_->used_bytes() / (1024.0 * 1024.0), arena_->capacity_bytes() / (1024.0 * 1024.0));
         fflush(stdout);
     }
@@ -830,6 +995,109 @@ public:
             }
         }
 
+        // When DFlash-2 drafter is attached, ALSO verify:
+        //   (a) 10x CUDA Graph determinism of the DFlash-2 draft block forward (`diff_bits == 0`), AND
+        //   (b) 100% Exact Lossless Greedy Parity (DFlash-2 B-speculative == plain T=1 target across SWA wraparound)!
+        if (has_drafter_) {
+            const int spec_steps = std::max(steps, 24);
+            // Reference plain T=1 greedy trajectory (`spec_steps` tokens)
+            restore_snapshot(base_snap);
+            OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
+            int32_t t1_tok = sample_current_logits_greedy(static_cast<int>(seed_prompt.size()) - 1);
+            int t1_pos = static_cast<int>(seed_prompt.size());
+            std::vector<int32_t> plain_toks;
+            plain_toks.reserve(static_cast<size_t>(spec_steps));
+            plain_toks.push_back(t1_tok);
+            for (int s = 1; s < spec_steps && t1_pos < max_ctx_ - 1; ++s) {
+                t1_tok = run_t1_graphed_step(t1_tok, t1_pos);
+                ++t1_pos;
+                plain_toks.push_back(t1_tok);
+            }
+
+            // 10x CUDA Graph Determinism on DFlash-2 draft block forward
+            restore_snapshot(base_snap);
+            const int B_test = std::min(dflash2_cfg_.block_size, max_ctx_ - static_cast<int>(seed_prompt.size()));
+            const int32_t anchor0 = plain_toks[0];
+            const int32_t pos0    = static_cast<int32_t>(seed_prompt.size());
+            OPTC_CK(cudaMemcpyAsync(d_draft_anchor_tok_, &anchor0, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_draft_anchor_pos_, &pos0, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+
+            cudaGraph_t dg = nullptr;
+            cudaGraphExec_t dge = nullptr;
+            OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+            run_dflash2_draft_block_device(B_test, 0.0f, 0);
+            OPTC_CK(cudaStreamEndCapture(st_main_, &dg));
+            OPTC_CK(cudaGraphInstantiate(&dge, dg, 0));
+
+            std::vector<int32_t> dref_toks(static_cast<size_t>(B_test)), dcur_toks(static_cast<size_t>(B_test));
+            for (int r = 0; r < replays; ++r) {
+                OPTC_CK(cudaGraphLaunch(dge, st_main_));
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                OPTC_CK(cudaMemcpy(dcur_toks.data(), d_draft_block_toks_,
+                                   static_cast<size_t>(B_test) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (r == 0) dref_toks = dcur_toks;
+                else if (dcur_toks != dref_toks) {
+                    cudaGraphExecDestroy(dge);
+                    cudaGraphDestroy(dg);
+                    err_out = "DFlash-2 draft block 10x CUDA Graph determinism mismatch on replay " + std::to_string(r);
+                    return false;
+                }
+            }
+            OPTC_CK(cudaGraphExecDestroy(dge));
+            OPTC_CK(cudaGraphDestroy(dg));
+
+            // Exact Lossless Greedy Parity: DFlash-2 B-speculative vs plain T=1 (`spec_steps` tokens!)
+            restore_snapshot(base_snap);
+            OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
+            int32_t sp_anchor = sample_current_logits_greedy(static_cast<int>(seed_prompt.size()) - 1);
+            int sp_pos = static_cast<int>(seed_prompt.size());
+            std::vector<int32_t> spec_toks;
+            spec_toks.reserve(static_cast<size_t>(spec_steps));
+            spec_toks.push_back(sp_anchor);
+
+            int sp_rounds = 0, sp_acc = 0;
+            while (static_cast<int>(spec_toks.size()) < spec_steps && sp_pos < max_ctx_ - 1) {
+                const int B_eff = std::min(dflash2_cfg_.block_size, max_ctx_ - sp_pos);
+                const int rem = spec_steps - static_cast<int>(spec_toks.size());
+                if (B_eff < 2 || rem < 2) {
+                    sp_anchor = run_t1_graphed_step(sp_anchor, sp_pos);
+                    ++sp_pos;
+                    spec_toks.push_back(sp_anchor);
+                    continue;
+                }
+                int32_t h_draft[kernels::kDFlash2MaxBlockSize];
+                int32_t h_pred[kernels::kDFlash2MaxBlockSize];
+                int accepted_draft = 0;
+                run_dflash2_spec_round(
+                    sp_anchor, sp_pos, B_eff, /*temp=*/0.0f, /*seed=*/0, /*use_pen=*/false,
+                    h_draft, h_pred, accepted_draft);
+                ++sp_rounds;
+                sp_acc += accepted_draft;
+                const int n_commit = accepted_draft + 1;
+                for (int j = 0; j < n_commit && static_cast<int>(spec_toks.size()) < spec_steps; ++j) {
+                    spec_toks.push_back(h_pred[j]);
+                }
+                if (static_cast<int>(spec_toks.size()) < spec_steps) {
+                    update_dflash2_ctx_kv(n_commit);
+                    sp_pos += n_commit;
+                    sp_anchor = h_pred[accepted_draft];
+                }
+            }
+            if (spec_toks != plain_toks) {
+                size_t first_diff = 0;
+                while (first_diff < spec_toks.size() && first_diff < plain_toks.size() &&
+                       spec_toks[first_diff] == plain_toks[first_diff]) ++first_diff;
+                err_out = "DFlash-2 lossless greedy parity mismatch at step " + std::to_string(first_diff) +
+                          " (spec=" + std::to_string(first_diff < spec_toks.size() ? spec_toks[first_diff] : -1) +
+                          " vs T1=" + std::to_string(first_diff < plain_toks.size() ? plain_toks[first_diff] : -1) + ")";
+                return false;
+            }
+            printf("  [PASS DFLASH-2] %dx Draft Graph Determinism + %d-Step Lossless Greedy Parity (rounds=%d acc=%d -> 100%% exact vs T=1)\n",
+                   replays, spec_steps, sp_rounds, sp_acc);
+            fflush(stdout);
+        }
+
         // Clean state after verification
         reset_kv_and_counts();
         printf("  [PASS 11/11] DenseHybridRunner %dx CUDA Graph Determinism (%d steps -> diff_bits == 0)\n",
@@ -935,41 +1203,95 @@ public:
         int cur_pos = prompt_n;
         int emitted = 0;
         st.finish_reason = "length";
+        const bool use_pen = (eff_pres != 0.0f || eff_freq != 0.0f);
 
-        for (int step = 0; step < max_gen; ++step) {
-            const int32_t tok = next_tok;
+        auto emit_token = [&](int32_t tok) -> bool {
             if (is_eos_token(tok)) {
                 st.finish_reason = "stop";
-                break;
+                return false;
             }
-
             ++emitted;
             hooks_.emit_tokens(1);
-
             const std::string piece = tok_->decode_stream_piece(tok, utf8_carry);
             const bool hit_stop = stop_filter.push(piece, cb, req.stream, non_stream_acc, client_ok);
-            if (hit_stop) {
+            if (hit_stop || (req.stream && !client_ok)) {
                 st.finish_reason = "stop";
-                break;
+                return false;
             }
-            if (req.stream && !client_ok) {
-                st.finish_reason = "stop";
-                break;
-            }
-            if (step + 1 >= max_gen || cur_pos >= max_ctx_ - 1) {
-                break;
-            }
+            return true;
+        };
 
-            // Update per-request token counts for presence/frequency penalty (Check 10!)
-            if (eff_pres != 0.0f || eff_freq != 0.0f) {
-                OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-                dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
-                    d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
-            }
+        if (!has_drafter_) {
+            for (int step = 0; step < max_gen; ++step) {
+                const int32_t tok = next_tok;
+                if (!emit_token(tok)) break;
+                if (step + 1 >= max_gen || cur_pos >= max_ctx_ - 1) break;
 
-            // Run 100% CUDA-Graphed T=1 decode step!
-            next_tok = run_t1_graphed_step(tok, cur_pos);
-            ++cur_pos;
+                if (use_pen) {
+                    OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                    dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
+                        d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
+                }
+
+                next_tok = run_t1_graphed_step(tok, cur_pos);
+                ++cur_pos;
+            }
+        } else {
+            // Phase 1B: Exact Lossless DFlash-2 B-Token Speculative Decode (Greedy + Stochastic + Penalties!)
+            int32_t anchor = next_tok;
+            if (emit_token(anchor)) {
+                while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
+                    const int B_eff = std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos);
+                    const int rem   = max_gen - emitted;
+                    if (B_eff < 2 || rem < 2) {
+                        if (use_pen) {
+                            OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                            dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
+                                d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
+                        }
+                        anchor = run_t1_graphed_step(anchor, cur_pos);
+                        ++cur_pos;
+                        if (!emit_token(anchor)) break;
+                        continue;
+                    }
+
+                    int32_t h_draft[kernels::kDFlash2MaxBlockSize];
+                    int32_t h_pred[kernels::kDFlash2MaxBlockSize];
+                    int accepted_draft = 0;
+                    run_dflash2_spec_round(
+                        anchor, cur_pos, B_eff, sp.temperature, sp.seed, use_pen,
+                        h_draft, h_pred, accepted_draft);
+
+                    const int n_commit = accepted_draft + 1;
+                    st.spec_rounds   += 1;
+                    st.spec_drafted  += (B_eff - 1);
+                    st.spec_accepted += accepted_draft;
+
+                    bool keep_going = true;
+                    for (int j = 0; j < n_commit; ++j) {
+                        if (emitted >= max_gen) { keep_going = false; break; }
+                        st.spec_emitted += 1;
+                        if (!emit_token(h_pred[j])) { keep_going = false; break; }
+                    }
+                    if (!keep_going || emitted >= max_gen || cur_pos + n_commit >= max_ctx_ - 1) {
+                        break;
+                    }
+
+                    // Update token counts for accepted draft tokens h_draft[1..accepted_draft]
+                    // (anchor was counted before verify; new anchor h_pred[accepted_draft] will be counted next round!)
+                    if (use_pen && accepted_draft > 0) {
+                        OPTC_CK(cudaMemcpyAsync(d_draft_pen_tmp_, &h_draft[1],
+                                                static_cast<size_t>(accepted_draft) * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, st_main_));
+                        dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
+                            d_token_counts_, d_draft_pen_tmp_, accepted_draft, shape_.vocab_size);
+                    }
+                    // Commit ONLY accepted target taps 0..n_commit-1 into DFlash-2 draft SWA context KV!
+                    update_dflash2_ctx_kv(n_commit);
+                    cur_pos += n_commit;
+                    anchor   = h_pred[accepted_draft];
+                }
+            }
         }
 
         if (!utf8_carry.empty() && !stop_filter.matched) {
@@ -1016,7 +1338,6 @@ private:
         const size_t C_qkvg = shape_.attn_output_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
         const size_t V    = static_cast<size_t>(shape_.vocab_size);
         const size_t max_splits = static_cast<size_t>(kernels::kDenseAttnGlobalSplits);
-        const size_t tap_cnt = shape_.tap_layers.size();
 
         size_t tot = 0;
         tot += align256(T * H * sizeof(__nv_bfloat16)) * 3;          // dH, dX, dSubOut
@@ -1033,8 +1354,31 @@ private:
         tot += align256(V * sizeof(int32_t));                        // dTokenCounts
         tot += align256(T * sizeof(int32_t)) * 2;                    // dTokIn, dPosIds
         tot += align256(static_cast<size_t>((max_ctx_ + 511) / 512) * sizeof(int32_t)); // dPageTable
-        if (tap_cnt > 0) {
-            tot += align256(tap_cnt * 16ULL * H * sizeof(__nv_bfloat16)); // Phase 1B DFlash-2 tap ring!
+        if (has_drafter_) {
+            const size_t B = static_cast<size_t>(dflash2_cfg_.block_size);
+            const size_t T_tap = std::max(T, B);
+            const size_t Hq_d  = static_cast<size_t>(dflash2_cfg_.q_heads);
+            const size_t Hkv_d = static_cast<size_t>(dflash2_cfg_.kv_heads);
+            const size_t I_d   = static_cast<size_t>(dflash2_cfg_.intermediate_size);
+            const size_t G_d   = H / static_cast<size_t>(dflash2_cfg_.conv_group_size);
+            const size_t R_d   = static_cast<size_t>(dflash2_cfg_.selector_rank);
+            tot += align256(T_tap * static_cast<size_t>(n_taps_) * H * sizeof(__nv_bfloat16)); // d_tap_buf_
+            tot += align256(T_tap * H * sizeof(__nv_bfloat16)) * 2;                            // d_draft_ctx_proj_, d_draft_ctx_
+            tot += align256(T_tap * 2ULL * Hkv_d * kernels::kDFlash2HeadDim * sizeof(__nv_bfloat16)); // d_draft_ctx_kv_
+            tot += align256(B * H * sizeof(__nv_bfloat16)) * 3;                                // d_draft_h_, d_draft_x_, d_draft_conv_out_
+            tot += align256(B * 4ULL * G_d * sizeof(__nv_bfloat16));                           // d_draft_delta_
+            tot += align256(B * (Hq_d + 2ULL * Hkv_d) * kernels::kDFlash2HeadDim * sizeof(__nv_bfloat16)); // d_draft_qkv_
+            tot += align256(B * Hq_d * kernels::kDFlash2HeadDim * sizeof(__nv_bfloat16)) * 2;  // d_draft_q_, d_draft_attn_out_
+            tot += align256(B * Hkv_d * kernels::kDFlash2HeadDim * sizeof(__nv_bfloat16)) * 2; // d_draft_k_blk_, d_draft_v_blk_
+            tot += align256(B * 2ULL * I_d * sizeof(__nv_bfloat16));                           // d_draft_gate_up_
+            tot += align256(B * I_d * sizeof(__nv_bfloat16));                                  // d_draft_mlp_mid_
+            tot += align256(B * R_d * sizeof(__nv_bfloat16));                                  // d_draft_z_
+            tot += align256(B * 256ULL * kernels::kDFlash2MaxTopK * sizeof(float));            // d_draft_topk_val_
+            tot += align256(B * 256ULL * kernels::kDFlash2MaxTopK * sizeof(int32_t));          // d_draft_topk_idx_
+            tot += align256(B * kernels::kDFlash2MaxTopK * sizeof(float));                     // d_draft_cand_unary_
+            tot += align256(B * kernels::kDFlash2MaxTopK * sizeof(int32_t));                   // d_draft_cand_ids_
+        } else if (n_taps_ > 0) {
+            tot += align256(static_cast<size_t>(n_taps_) * 16ULL * H * sizeof(__nv_bfloat16));
         }
         tot += 4ULL << 20; // misc tiny structs
         return tot;
@@ -1148,9 +1492,63 @@ private:
             if (L.is_swa) L.swa_idx = swa_c++;
             else          L.global_idx = glob_c++;
 
-            for (int ts = 0; ts < static_cast<int>(shape_.tap_layers.size()); ++ts) {
-                if (shape_.tap_layers[ts] == i) { L.tap_slot = ts; break; }
+            L.tap_slot = -1;
+            const auto& tap_list = has_drafter_ ? dflash2_cfg_.target_layer_ids : shape_.tap_layers;
+            for (int ts = 0; ts < static_cast<int>(tap_list.size()); ++ts) {
+                if (tap_list[ts] == i) { L.tap_slot = ts; break; }
             }
+        }
+    }
+
+    void load_dflash2_weights(OptcReader& drd) {
+        const int H     = dflash2_cfg_.hidden_size;
+        const int I     = dflash2_cfg_.intermediate_size;
+        const int Hq    = dflash2_cfg_.q_heads;
+        const int Hkv   = dflash2_cfg_.kv_heads;
+        const int D     = dflash2_cfg_.head_dim;
+        const int C_q   = Hq * D;
+        const int C_kv  = Hkv * D;
+        const int C_qkv = C_q + 2 * C_kv;
+
+        // ALL DFlash-2 norms are STANDARD `w` FP32 (NO +1.0!)
+        dflash2_w_.fc          = upload_linear(drd, "fc", H, n_taps_ * H);
+        dflash2_w_.hidden_norm = upload_norm_f32(drd, "hidden_norm.weight", /*add_one_if_bf16=*/false);
+        dflash2_w_.final_norm  = upload_norm_f32(drd, "final_norm.weight",  /*add_one_if_bf16=*/false);
+
+        dflash2_w_.sel_hidden_proj = upload_raw<__nv_bfloat16>(drd, "candidate_selector.hidden_projection");
+        dflash2_w_.sel_pred_cb     = upload_raw<__nv_bfloat16>(drd, "candidate_selector.predecessor_codebook");
+        dflash2_w_.sel_succ_cb     = upload_raw<__nv_bfloat16>(drd, "candidate_selector.successor_codebook");
+
+        dflash2_w_.layers.resize(static_cast<size_t>(dflash2_cfg_.n_layers));
+        for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+            auto& DL = dflash2_w_.layers[l];
+            const std::string p = "layers." + std::to_string(l);
+            DL.input_norm     = upload_norm_f32(drd, p + ".input_layernorm.weight",          false);
+            DL.post_attn_norm = upload_norm_f32(drd, p + ".post_attention_layernorm.weight", false);
+            DL.q_norm         = upload_norm_f32(drd, p + ".self_attn.q_norm.weight",         false);
+            DL.k_norm         = upload_norm_f32(drd, p + ".self_attn.k_norm.weight",         false);
+
+            DL.qkv = upload_linear(drd, p + ".self_attn.qkv", C_qkv, H);
+            // Zero-copy view into rows [C_q .. C_q + 2*C_kv) of `qkv` (shared `s2`!) for fast context KV projection
+            DL.kv_slice.N = 2 * C_kv;
+            DL.kv_slice.K = H;
+            if (DL.qkv.is_nvfp4()) {
+                const size_t ng = static_cast<size_t>(H) / 16ULL;
+                DL.kv_slice.q4 = DL.qkv.q4 + static_cast<size_t>(C_q) * ng;
+                DL.kv_slice.s1 = DL.qkv.s1 + static_cast<size_t>(C_q) * ng;
+                DL.kv_slice.s2 = DL.qkv.s2;
+            } else {
+                DL.kv_slice.bf16 = DL.qkv.bf16 + static_cast<size_t>(C_q) * static_cast<size_t>(H);
+            }
+
+            DL.o_proj    = upload_linear(drd, p + ".self_attn.o_proj", H, C_q);
+            DL.gate_up   = upload_linear(drd, p + ".mlp.gate_up",      2 * I, H);
+            DL.down_proj = upload_linear(drd, p + ".mlp.down_proj",    H, I);
+
+            DL.attn_conv_base = upload_raw<__nv_bfloat16>(drd, p + ".attention_conv.base_kernel");
+            DL.attn_conv_proj = upload_raw<__nv_bfloat16>(drd, p + ".attention_conv.kernel_projection");
+            DL.mlp_conv_base  = upload_raw<__nv_bfloat16>(drd, p + ".mlp_conv.base_kernel");
+            DL.mlp_conv_proj  = upload_raw<__nv_bfloat16>(drd, p + ".mlp_conv.kernel_projection");
         }
     }
 
@@ -1227,8 +1625,56 @@ private:
         d_single_tok_tmp_= arena_->alloc_typed<int32_t>(1);
         d_sample_params_ = arena_->alloc_typed<dense_sampler::SampleParamsDevice>(1);
 
-        if (!shape_.tap_layers.empty()) {
-            d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(shape_.tap_layers.size() * 16ULL * H);
+        if (has_drafter_) {
+            const size_t B     = static_cast<size_t>(dflash2_cfg_.block_size);
+            const size_t T_tap = std::max(T, B);
+            const size_t Hq_d  = static_cast<size_t>(dflash2_cfg_.q_heads);
+            const size_t Hkv_d = static_cast<size_t>(dflash2_cfg_.kv_heads);
+            const size_t I_d   = static_cast<size_t>(dflash2_cfg_.intermediate_size);
+            const size_t G_d   = H / static_cast<size_t>(dflash2_cfg_.conv_group_size);
+            const size_t R_d   = static_cast<size_t>(dflash2_cfg_.selector_rank);
+
+            draft_swa_ring_elems_ = Hkv_d * static_cast<size_t>(dflash2_cfg_.swa_window) * D;
+            d_draft_swa_k_.resize(static_cast<size_t>(dflash2_cfg_.n_layers), nullptr);
+            d_draft_swa_v_.resize(static_cast<size_t>(dflash2_cfg_.n_layers), nullptr);
+            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                d_draft_swa_k_[l] = arena_->alloc_typed<__nv_bfloat16>(draft_swa_ring_elems_);
+                d_draft_swa_v_[l] = arena_->alloc_typed<__nv_bfloat16>(draft_swa_ring_elems_);
+            }
+            const size_t bak_elems = B * Hkv * D;
+            d_swa_bak_k_.resize(static_cast<size_t>(n_swa_), nullptr);
+            d_swa_bak_v_.resize(static_cast<size_t>(n_swa_), nullptr);
+            for (int s = 0; s < n_swa_; ++s) {
+                d_swa_bak_k_[s] = arena_->alloc_typed<__nv_bfloat16>(bak_elems);
+                d_swa_bak_v_[s] = arena_->alloc_typed<__nv_bfloat16>(bak_elems);
+            }
+
+            d_tap_buf_          = arena_->alloc_typed<__nv_bfloat16>(T_tap * static_cast<size_t>(n_taps_) * H);
+            d_draft_ctx_proj_   = arena_->alloc_typed<__nv_bfloat16>(T_tap * H);
+            d_draft_ctx_        = arena_->alloc_typed<__nv_bfloat16>(T_tap * H);
+            d_draft_ctx_kv_     = arena_->alloc_typed<__nv_bfloat16>(T_tap * 2ULL * Hkv_d * D);
+            d_draft_h_          = arena_->alloc_typed<__nv_bfloat16>(B * H);
+            d_draft_x_          = arena_->alloc_typed<__nv_bfloat16>(B * H);
+            d_draft_conv_out_   = arena_->alloc_typed<__nv_bfloat16>(B * H);
+            d_draft_delta_      = arena_->alloc_typed<__nv_bfloat16>(B * 4ULL * G_d);
+            d_draft_qkv_        = arena_->alloc_typed<__nv_bfloat16>(B * (Hq_d + 2ULL * Hkv_d) * D);
+            d_draft_q_          = arena_->alloc_typed<__nv_bfloat16>(B * Hq_d * D);
+            d_draft_attn_out_   = arena_->alloc_typed<__nv_bfloat16>(B * Hq_d * D);
+            d_draft_k_blk_      = arena_->alloc_typed<__nv_bfloat16>(B * Hkv_d * D);
+            d_draft_v_blk_      = arena_->alloc_typed<__nv_bfloat16>(B * Hkv_d * D);
+            d_draft_gate_up_    = arena_->alloc_typed<__nv_bfloat16>(B * 2ULL * I_d);
+            d_draft_mlp_mid_    = arena_->alloc_typed<__nv_bfloat16>(B * I_d);
+            d_draft_z_          = arena_->alloc_typed<__nv_bfloat16>(B * R_d);
+            d_draft_topk_val_   = arena_->alloc_typed<float>(B * 256ULL * kernels::kDFlash2MaxTopK);
+            d_draft_topk_idx_   = arena_->alloc_typed<int32_t>(B * 256ULL * kernels::kDFlash2MaxTopK);
+            d_draft_cand_unary_ = arena_->alloc_typed<float>(B * kernels::kDFlash2MaxTopK);
+            d_draft_cand_ids_   = arena_->alloc_typed<int32_t>(B * kernels::kDFlash2MaxTopK);
+            d_draft_block_toks_ = arena_->alloc_typed<int32_t>(B);
+            d_draft_pen_tmp_    = arena_->alloc_typed<int32_t>(B);
+            d_draft_anchor_tok_ = arena_->alloc_typed<int32_t>(1);
+            d_draft_anchor_pos_ = arena_->alloc_typed<int32_t>(1);
+        } else if (n_taps_ > 0) {
+            d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_taps_) * 16ULL * H);
         }
 
         reset_kv_and_counts();
@@ -1263,6 +1709,12 @@ private:
             OPTC_CK(cudaMemsetAsync(d_swa_k_[s], 0, swa_ring_elems_ * sizeof(__nv_bfloat16), st_main_));
             OPTC_CK(cudaMemsetAsync(d_swa_v_[s], 0, swa_ring_elems_ * sizeof(__nv_bfloat16), st_main_));
         }
+        if (has_drafter_) {
+            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                OPTC_CK(cudaMemsetAsync(d_draft_swa_k_[l], 0, draft_swa_ring_elems_ * sizeof(__nv_bfloat16), st_main_));
+                OPTC_CK(cudaMemsetAsync(d_draft_swa_v_[l], 0, draft_swa_ring_elems_ * sizeof(__nv_bfloat16), st_main_));
+            }
+        }
     }
 
     void reset_kv_and_counts() {
@@ -1293,9 +1745,21 @@ private:
         }
     }
 
-    // Core T-token forward pass (T=1 for CUDA Graph decode, T=2..16 for DFlash-2 verify, T>16 for prefill).
-    // If `head_last_only == true`, computes logits only for token index `T - 1` into `d_logits_[0..V-1]`.
-    void forward_tokens(int T, bool head_last_only, bool capture_taps = false) {
+    // DFlash-2 shared target LM Head with raw unary logits (`scale = 1.0`, NO softcap!)
+    void run_lm_head_raw(const __nv_bfloat16* H_final, int T_head) {
+        if (lm_head_.q4 != nullptr) {
+            kernels::launch_nvfp4_lm_head_f32(
+                H_final, lm_head_.q4, lm_head_.s1, lm_head_.s2, d_logits_,
+                T_head, lm_head_.V, lm_head_.H,
+                /*output_multiplier=*/1.0f, /*softcap=*/0.0f, st_main_);
+        } else {
+            kernels::launch_bf16_lm_head_f32(
+                H_final, lm_head_.bf16, d_logits_, T_head, lm_head_.V, lm_head_.H,
+                /*output_multiplier=*/1.0f, /*softcap=*/0.0f, st_main_);
+        }
+    }
+
+    void forward_layers(int T, bool capture_taps, bool apply_final_norm) {
         const int H   = shape_.hidden_size;
         const int I   = shape_.dense_intermediate;
         const int Hq  = shape_.qsa_q_heads;
@@ -1353,17 +1817,26 @@ private:
             run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T);
 
             // Fused post_feedforward_layernorm (eps=1e-8) + residual add + next input_norm (or final_norm!)
-            // + optional Phase 1B DFlash-2 tap capture after target layers {1, 13, 25, 37, 49}!
-            const float* next_pre_w = (i + 1 < shape_.n_layers) ? layers_[i + 1].input_norm : final_norm_w_;
-            __nv_bfloat16* tap_dst = (capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0 && T <= 16)
-                ? (d_tap_buf_ + static_cast<size_t>(L.tap_slot) * 16ULL * H)
-                : nullptr;
+            const float* next_pre_w = (i + 1 < shape_.n_layers)
+                ? layers_[i + 1].input_norm
+                : (apply_final_norm ? final_norm_w_ : nullptr);
             kernels::launch_post_norm_res_pre_norm_f32w(
-                d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, d_x_,
-                T, H, post_norm_eps_, rms_norm_eps_, st_main_, tap_dst);
-        }
+                d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
+                T, H, post_norm_eps_, rms_norm_eps_, st_main_, nullptr);
 
-        // 4. Final LM Head + FP32 output_multiplier + tanh softcapping
+            // Phase 1B DFlash-2 tap capture: post-layer residual `d_h_` into flat `[T, N_taps * H]`!
+            if (capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0) {
+                kernels::launch_dflash2_copy_tap_slot(
+                    d_h_, d_tap_buf_, T, H, L.tap_slot, n_taps_, st_main_);
+            }
+        }
+    }
+
+    // Core T-token forward pass (T=1 for CUDA Graph decode, T=2..16 for DFlash-2 verify, T>16 for prefill).
+    // If `head_last_only == true`, computes logits only for token index `T - 1` into `d_logits_[0..V-1]`.
+    void forward_tokens(int T, bool head_last_only, bool capture_taps = false) {
+        const int H = shape_.hidden_size;
+        forward_layers(T, capture_taps, /*apply_final_norm=*/true);
         if (head_last_only) {
             run_lm_head(d_x_ + static_cast<size_t>(T - 1) * H, 1);
         } else {
@@ -1374,75 +1847,195 @@ private:
     void prefill_tokens(const int32_t* toks, int n_toks, int start_pos) {
         if (n_toks <= 0) return;
         std::vector<int32_t> pos_buf(static_cast<size_t>(max_prefill_chunk_));
+        const int total_end = start_pos + n_toks;
         int off = 0;
         while (off < n_toks) {
             const int chunk = std::min(max_prefill_chunk_, n_toks - off);
             const bool is_last_chunk = (off + chunk == n_toks);
+            const bool need_draft_taps = has_drafter_ &&
+                ((start_pos + off + chunk) > (total_end - dflash2_cfg_.swa_window));
             for (int k = 0; k < chunk; ++k) pos_buf[k] = start_pos + off + k;
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks + off, static_cast<size_t>(chunk) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(), static_cast<size_t>(chunk) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
-            // Compute logits only on the very last chunk!
             if (is_last_chunk) {
-                forward_tokens(chunk, /*head_last_only=*/true, /*capture_taps=*/false);
+                forward_tokens(chunk, /*head_last_only=*/true, /*capture_taps=*/need_draft_taps);
             } else {
-                forward_tokens_no_head(chunk);
+                forward_layers(chunk, /*capture_taps=*/need_draft_taps, /*apply_final_norm=*/false);
+            }
+            if (need_draft_taps) {
+                update_dflash2_ctx_kv(chunk);
             }
             off += chunk;
         }
     }
 
-    void forward_tokens_no_head(int T) {
-        const int H   = shape_.hidden_size;
-        const int I   = shape_.dense_intermediate;
-        const int Hq  = shape_.qsa_q_heads;
-        const int Hkv = shape_.qsa_kv_heads;
+    // Project `T_ctx` verified target taps from `d_tap_buf_[0..T_ctx-1]` at `d_pos_ids_[0..T_ctx-1]`
+    // into DFlash-2's 5L SWA-W context KV ring buffer!
+    void update_dflash2_ctx_kv(int T_ctx) {
+        if (!has_drafter_ || T_ctx <= 0) return;
+        const int H     = dflash2_cfg_.hidden_size;
+        const int Hkv_d = dflash2_cfg_.kv_heads;
+        run_linear(d_tap_buf_, dflash2_w_.fc, d_draft_ctx_proj_, T_ctx);
+        kernels::launch_rmsnorm_bf16_f32w(
+            d_draft_ctx_proj_, dflash2_w_.hidden_norm, d_draft_ctx_,
+            T_ctx, H, dflash2_cfg_.rms_norm_eps, st_main_);
+        for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+            const auto& DL = dflash2_w_.layers[l];
+            run_linear(d_draft_ctx_, DL.kv_slice, d_draft_ctx_kv_, T_ctx);
+            kernels::launch_dflash2_ctx_kv_prep_ring(
+                d_draft_ctx_kv_, DL.k_norm, d_pos_ids_,
+                d_draft_swa_k_[l], d_draft_swa_v_[l],
+                T_ctx, Hkv_d, dflash2_cfg_.swa_window, dflash2_cfg_.rope_theta, dflash2_cfg_.rms_norm_eps,
+                st_main_);
+        }
+    }
 
+    // 100% CUDA-Graphable DFlash-2 draft block forward (`d_draft_anchor_tok_`, `d_draft_anchor_pos_` -> `d_draft_block_toks_[0..B-1]`)
+    void run_dflash2_draft_block_device(int B, float temperature, uint64_t seed) {
+        const int H     = dflash2_cfg_.hidden_size;
+        const int I_d   = dflash2_cfg_.intermediate_size;
+        const int Hq_d  = dflash2_cfg_.q_heads;
+        const int Hkv_d = dflash2_cfg_.kv_heads;
+        const int G_d   = H / dflash2_cfg_.conv_group_size;
+        const int S     = B - 1;
+
+        // 1. Fill `[anchor_tok, mask_id, ..., mask_id]` and lookup RAW un-normed target embeddings!
+        kernels::launch_dflash2_fill_block_ids(
+            d_draft_anchor_tok_, d_draft_block_toks_, dflash2_cfg_.mask_token_id, B, st_main_);
         if (embed_.q4 != nullptr) {
             kernels::launch_nvfp4_embed_lookup_norm(
-                d_tok_in_, embed_.q4, embed_.s1, embed_.s2, d_h_,
-                T, embed_.V, H, embed_norm_scaleless_, rms_norm_eps_, st_main_);
+                d_draft_block_toks_, embed_.q4, embed_.s1, embed_.s2, d_draft_h_,
+                B, embed_.V, H, /*apply_scaleless_norm=*/false, dflash2_cfg_.rms_norm_eps, st_main_);
         } else {
             kernels::launch_bf16_embed_lookup_norm(
-                d_tok_in_, embed_.bf16, d_h_,
-                T, embed_.V, H, embed_norm_scaleless_, rms_norm_eps_, st_main_);
+                d_draft_block_toks_, embed_.bf16, d_draft_h_,
+                B, embed_.V, H, /*apply_scaleless_norm=*/false, dflash2_cfg_.rms_norm_eps, st_main_);
         }
-        kernels::launch_rmsnorm_bf16_f32w(d_h_, layers_[0].input_norm, d_x_, T, H, rms_norm_eps_, st_main_);
 
-        for (int i = 0; i < shape_.n_layers; ++i) {
-            const auto& L = layers_[i];
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, T);
-            if (L.is_swa) {
-                kernels::launch_dense_swa_attn(
-                    d_qkvg_, d_q_scratch_, d_k_chunk_, d_v_chunk_,
-                    d_swa_k_[L.swa_idx], d_swa_v_[L.swa_idx], d_attn_out_,
-                    d_part_m_, d_part_l_, d_part_o_, d_pos_ids_,
-                    T, Hq, Hkv, shape_.swa_window,
-                    shape_.attn_output_gate, shape_.rope_theta, qk_scale_factor_, rms_norm_eps_,
-                    st_main_);
-            } else {
-                kernels::launch_dense_global_nope_attn(
-                    d_qkvg_, d_q_scratch_,
-                    d_glob_k_bf16_[L.global_idx], d_glob_v_bf16_[L.global_idx],
-                    d_glob_kv_q_[L.global_idx], d_glob_kv_sc_[L.global_idx],
-                    d_attn_out_, d_part_m_, d_part_l_, d_part_o_,
-                    d_page_table_, d_pos_ids_,
-                    T, Hq, Hkv, kv_mode_,
-                    shape_.attn_output_gate, qk_scale_factor_, rms_norm_eps_,
-                    st_main_);
+        // 2. Draft Decoder Layers (standard-`w` norms, grouped dynamic conv, non-causal SWA-W attn, SwiGLU MLP)
+        for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+            const auto& DL = dflash2_w_.layers[l];
+
+            kernels::launch_rmsnorm_bf16_f32w(
+                d_draft_h_, DL.input_norm, d_draft_x_, B, H, dflash2_cfg_.rms_norm_eps, st_main_);
+            kernels::launch_dflash2_bf16_linear_b16(
+                d_draft_x_, DL.attn_conv_proj, d_draft_delta_, B, 4 * G_d, H, st_main_);
+            kernels::launch_dflash2_grouped_conv_apply(
+                d_draft_x_, DL.attn_conv_base, d_draft_delta_, d_draft_conv_out_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/0, st_main_);
+
+            run_linear(d_draft_conv_out_, DL.qkv, d_draft_qkv_, B);
+            kernels::launch_dflash2_qkv_prep_block(
+                d_draft_qkv_, DL.q_norm, DL.k_norm, d_draft_anchor_pos_,
+                d_draft_q_, d_draft_k_blk_, d_draft_v_blk_,
+                B, Hq_d, Hkv_d, dflash2_cfg_.rope_theta, dflash2_cfg_.rms_norm_eps, st_main_);
+            kernels::launch_dflash2_noncausal_swa_attn(
+                d_draft_q_, d_draft_swa_k_[l], d_draft_swa_v_[l],
+                d_draft_k_blk_, d_draft_v_blk_, d_draft_attn_out_,
+                d_draft_anchor_pos_, B, Hq_d, Hkv_d, dflash2_cfg_.swa_window, st_main_);
+            run_linear(d_draft_attn_out_, DL.o_proj, d_draft_x_, B);
+
+            kernels::launch_dflash2_grouped_conv_apply(
+                d_draft_x_, DL.attn_conv_base, d_draft_delta_, d_draft_conv_out_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, st_main_);
+            kernels::launch_dflash2_add_residual_bf16(d_draft_h_, d_draft_conv_out_, B * H, st_main_);
+
+            kernels::launch_rmsnorm_bf16_f32w(
+                d_draft_h_, DL.post_attn_norm, d_draft_x_, B, H, dflash2_cfg_.rms_norm_eps, st_main_);
+            kernels::launch_dflash2_bf16_linear_b16(
+                d_draft_x_, DL.mlp_conv_proj, d_draft_delta_, B, 4 * G_d, H, st_main_);
+            kernels::launch_dflash2_grouped_conv_apply(
+                d_draft_x_, DL.mlp_conv_base, d_draft_delta_, d_draft_conv_out_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/0, st_main_);
+
+            run_linear(d_draft_conv_out_, DL.gate_up, d_draft_gate_up_, B);
+            kernels::launch_swiglu_packed_bf16(d_draft_gate_up_, d_draft_mlp_mid_, B, I_d, st_main_);
+            run_linear(d_draft_mlp_mid_, DL.down_proj, d_draft_x_, B);
+
+            kernels::launch_dflash2_grouped_conv_apply(
+                d_draft_x_, DL.mlp_conv_base, d_draft_delta_, d_draft_conv_out_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, st_main_);
+            kernels::launch_dflash2_add_residual_bf16(d_draft_h_, d_draft_conv_out_, B * H, st_main_);
+        }
+
+        // 3. Final standard-`w` norm on positions 1..B-1 -> shared target raw `lm_head` -> Bilinear CandidateSelector!
+        kernels::launch_rmsnorm_bf16_f32w(
+            d_draft_h_ + H, dflash2_w_.final_norm, d_draft_x_, S, H, dflash2_cfg_.rms_norm_eps, st_main_);
+        run_lm_head_raw(d_draft_x_, S);
+        kernels::launch_dflash2_bf16_linear_b16(
+            d_draft_x_, dflash2_w_.sel_hidden_proj, d_draft_z_, S, dflash2_cfg_.selector_rank, H, st_main_);
+        kernels::launch_dflash2_candidate_selector(
+            d_logits_, d_draft_topk_val_, d_draft_topk_idx_,
+            d_draft_cand_unary_, d_draft_cand_ids_,
+            d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
+            d_draft_anchor_tok_, d_draft_anchor_pos_, d_draft_block_toks_,
+            S, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank, dflash2_cfg_.vocab_size,
+            temperature, seed, st_main_);
+    }
+
+    // One complete lossless DFlash-2 draft + batched target verify + SWA ring rollback round!
+    void run_dflash2_spec_round(
+        int32_t anchor, int pos_0, int B_eff, float temperature, uint64_t seed, bool use_pen,
+        int32_t* h_draft_out, int32_t* h_pred_out, int& accepted_draft_out
+    ) {
+        const int32_t pos0_i32 = static_cast<int32_t>(pos_0);
+        OPTC_CK(cudaMemcpyAsync(d_draft_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_draft_anchor_pos_, &pos0_i32, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+
+        // 1. Draft `[anchor, d_1, ..., d_{B_eff-1}]` on device
+        run_dflash2_draft_block_device(B_eff, temperature, seed);
+
+        // 2. Count already-emitted `anchor` before batched verify (matches T=1 decode!)
+        if (use_pen) {
+            dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
+                d_token_counts_, d_draft_anchor_tok_, 1, shape_.vocab_size);
+        }
+
+        // 3. Backup target SWA ring slots `(pos_0 + 0..B_eff-1) % W` across all SWA layers (100% lossless rollback!)
+        for (int s = 0; s < n_swa_; ++s) {
+            kernels::launch_dflash2_swa_ring_backup(
+                d_swa_k_[s], d_swa_v_[s], d_swa_bak_k_[s], d_swa_bak_v_[s],
+                pos_0, B_eff, shape_.qsa_kv_heads, shape_.swa_window, st_main_);
+        }
+
+        // 4. Batched `T = B_eff` target forward + tap capture + exact Philox Gumbel-Max verification
+        int32_t pos_arr[kernels::kDFlash2MaxBlockSize];
+        for (int k = 0; k < B_eff; ++k) pos_arr[k] = pos_0 + k;
+        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_arr, static_cast<size_t>(B_eff) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, d_draft_block_toks_, static_cast<size_t>(B_eff) * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, st_main_));
+
+        forward_tokens(B_eff, /*head_last_only=*/false, /*capture_taps=*/true);
+
+        dense_sampler::launch_sample_dev(
+            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_,
+            B_eff, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_,
+            d_tok_in_, use_pen ? 1 : 0);
+
+        OPTC_CK(cudaMemcpyAsync(h_draft_out, d_draft_block_toks_, static_cast<size_t>(B_eff) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st_main_));
+        OPTC_CK(cudaMemcpyAsync(h_pred_out, d_out_tok_, static_cast<size_t>(B_eff) * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, st_main_));
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+
+        int acc = 0;
+        while (acc < B_eff - 1 && h_pred_out[acc] == h_draft_out[acc + 1]) {
+            ++acc;
+        }
+        accepted_draft_out = acc;
+
+        // 5. Restore rejected target SWA ring slots `n_commit .. B_eff - 1` (0-diff rollback!)
+        const int n_commit = acc + 1;
+        if (n_commit < B_eff) {
+            for (int s = 0; s < n_swa_; ++s) {
+                kernels::launch_dflash2_swa_ring_restore_tail(
+                    d_swa_k_[s], d_swa_v_[s], d_swa_bak_k_[s], d_swa_bak_v_[s],
+                    pos_0, n_commit, B_eff, shape_.qsa_kv_heads, shape_.swa_window, st_main_);
             }
-            run_linear(d_attn_out_, L.o_proj, d_sub_out_, T);
-            kernels::launch_post_norm_res_pre_norm_f32w(
-                d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
-                T, H, post_norm_eps_, rms_norm_eps_, st_main_);
-            run_linear(d_x_, L.gate_up, d_gate_up_, T);
-            kernels::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st_main_);
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T);
-            const float* next_pre_w = (i + 1 < shape_.n_layers) ? layers_[i + 1].input_norm : nullptr;
-            kernels::launch_post_norm_res_pre_norm_f32w(
-                d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
-                T, H, post_norm_eps_, rms_norm_eps_, st_main_);
         }
     }
 
@@ -1508,6 +2101,15 @@ private:
             OPTC_CK(cudaMemcpy(dst_k, d_swa_k_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost));
             OPTC_CK(cudaMemcpy(dst_v, d_swa_v_[s], swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost));
         }
+        if (has_drafter_) {
+            snap.draft_swa_kv_bf16.resize(static_cast<size_t>(dflash2_cfg_.n_layers) * 2ULL * draft_swa_ring_elems_);
+            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                uint16_t* dst_k = snap.draft_swa_kv_bf16.data() + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
+                uint16_t* dst_v = snap.draft_swa_kv_bf16.data() + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
+                OPTC_CK(cudaMemcpy(dst_k, d_draft_swa_k_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(dst_v, d_draft_swa_v_[l], draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+        }
 
         // Global NoPE active pages (ZERO BF16 host bytes when kv_mode != DENSE_KV_BF16!)
         const int n_pages = (seq_len + 511) / 512;
@@ -1552,6 +2154,14 @@ private:
             const uint16_t* src_v = snap.swa_kv_bf16.data() + static_cast<size_t>(2 * s + 1) * swa_ring_elems_;
             OPTC_CK(cudaMemcpyAsync(d_swa_k_[s], src_k, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_swa_v_[s], src_v, swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+        }
+        if (has_drafter_ && !snap.draft_swa_kv_bf16.empty()) {
+            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                const uint16_t* src_k = snap.draft_swa_kv_bf16.data() + static_cast<size_t>(2 * l) * draft_swa_ring_elems_;
+                const uint16_t* src_v = snap.draft_swa_kv_bf16.data() + static_cast<size_t>(2 * l + 1) * draft_swa_ring_elems_;
+                OPTC_CK(cudaMemcpyAsync(d_draft_swa_k_[l], src_k, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(d_draft_swa_v_[l], src_v, draft_swa_ring_elems_ * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
+            }
         }
         const int n_pages = snap.n_global_pages;
         const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
@@ -1662,6 +2272,40 @@ private:
     int32_t* d_out_tok_        = nullptr;
     int32_t* d_single_tok_tmp_ = nullptr;
     dense_sampler::SampleParamsDevice* d_sample_params_ = nullptr;
+
+    // Optional Phase 1B DFlash-2 Speculative Drafter state (zero allocations when !has_drafter_)
+    bool           has_drafter_ = false;
+    int            n_taps_      = 0;
+    DFlash2Config  dflash2_cfg_;
+    DFlash2Weights dflash2_w_;
+    size_t         draft_swa_ring_elems_ = 0;
+    std::vector<__nv_bfloat16*> d_draft_swa_k_;
+    std::vector<__nv_bfloat16*> d_draft_swa_v_;
+    std::vector<__nv_bfloat16*> d_swa_bak_k_;
+    std::vector<__nv_bfloat16*> d_swa_bak_v_;
+    __nv_bfloat16* d_draft_ctx_proj_   = nullptr;
+    __nv_bfloat16* d_draft_ctx_        = nullptr;
+    __nv_bfloat16* d_draft_ctx_kv_     = nullptr;
+    __nv_bfloat16* d_draft_h_          = nullptr;
+    __nv_bfloat16* d_draft_x_          = nullptr;
+    __nv_bfloat16* d_draft_conv_out_   = nullptr;
+    __nv_bfloat16* d_draft_delta_      = nullptr;
+    __nv_bfloat16* d_draft_qkv_        = nullptr;
+    __nv_bfloat16* d_draft_q_          = nullptr;
+    __nv_bfloat16* d_draft_attn_out_   = nullptr;
+    __nv_bfloat16* d_draft_k_blk_      = nullptr;
+    __nv_bfloat16* d_draft_v_blk_      = nullptr;
+    __nv_bfloat16* d_draft_gate_up_    = nullptr;
+    __nv_bfloat16* d_draft_mlp_mid_    = nullptr;
+    __nv_bfloat16* d_draft_z_          = nullptr;
+    float*         d_draft_topk_val_   = nullptr;
+    int32_t*       d_draft_topk_idx_   = nullptr;
+    float*         d_draft_cand_unary_ = nullptr;
+    int32_t*       d_draft_cand_ids_   = nullptr;
+    int32_t*       d_draft_block_toks_ = nullptr;
+    int32_t*       d_draft_pen_tmp_    = nullptr;
+    int32_t*       d_draft_anchor_tok_ = nullptr;
+    int32_t*       d_draft_anchor_pos_ = nullptr;
 
     std::deque<DensePrefixSnapshot> prefix_cache_;
     std::mutex mu_;
