@@ -187,6 +187,16 @@ if(PHYLOTIC_BUILD_TESTS)
     )
     set_tests_properties(py_gen_mini_muse_jane_selftest PROPERTIES LABELS "cpu")
 
+    add_test(NAME py_pack_muse_dflash2_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_muse_dflash2.py" --self-test
+    )
+    set_tests_properties(py_pack_muse_dflash2_selftest PROPERTIES LABELS "cpu")
+
+    add_test(NAME py_gen_mini_muse_dflash2_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_dflash2.py" --self-test
+    )
+    set_tests_properties(py_gen_mini_muse_dflash2_selftest PROPERTIES LABELS "cpu")
+
     add_test(NAME py_pack_ple_df11_selftest
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_ple_df11.py" --self-test
     )
@@ -304,6 +314,7 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_add_cuda_test(test_qsa_k4v4 tests/test_qsa_k4v4.cu)
     phylotic_add_cuda_test(test_phase1_nvfp4_dense tests/test_phase1_nvfp4_dense.cu)
     phylotic_add_cuda_test(test_phase1_dense_hybrid_attn tests/test_phase1_dense_hybrid_attn.cu)
+    phylotic_add_cuda_test(test_phase1b_dflash2 tests/test_phase1b_dflash2.cu)
 
     # =========================================================================
     # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Tests (Checks 1-11)
@@ -351,6 +362,30 @@ if(PHYLOTIC_BUILD_TESTS)
     )
     set_tests_properties(phylotic_smoke_muse_mini_gpu PROPERTIES
         FIXTURES_REQUIRED mini_muse_jane_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME gen_mini_muse_dflash2_fixture
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_dflash2.py"
+            --output "${CMAKE_BINARY_DIR}/test_tmp/muse_mini_dflash2.jane"
+            --verify
+    )
+    set_tests_properties(gen_mini_muse_dflash2_fixture PROPERTIES
+        FIXTURES_SETUP mini_muse_dflash2_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME phylotic_smoke_muse_mini_dflash2_gpu
+        COMMAND $<TARGET_FILE:phylotic-server>
+            --smoke-self-test
+            --model "${CMAKE_BINARY_DIR}/test_tmp/muse_mini.jane"
+            --drafter "${CMAKE_BINARY_DIR}/test_tmp/muse_mini_dflash2.jane"
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_muse_tokenizer.json"
+    )
+    set_tests_properties(phylotic_smoke_muse_mini_dflash2_gpu PROPERTIES
+        FIXTURES_REQUIRED "mini_muse_jane_fixture;mini_muse_dflash2_fixture"
         LABELS "gpu"
         RUN_SERIAL TRUE
     )
