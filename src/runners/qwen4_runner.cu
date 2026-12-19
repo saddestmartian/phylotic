@@ -1,22 +1,18 @@
-// Option C Wave 8 Unified Production Server (`optc_server.cu`)
-// Connects `Qwen4Tokenizer` + `OptcEngine` (Wave 8A Tree-32 + Wave 8B Track-B Prefill + Wave 8C M3-SoloSpec-MoE
-// Dual-Lane & 2P Tree-32 + RollingKvArDrafterV3 + SessionSam K<=63 + FNV-1a PrefixSnapshot cache) + `OptcHttpServer`!
-//
-// Usage:
-//   optc_server.exe --model <path.optc> [--drafter <drafter.optc>] [--solospec-lora <adapter.optc-lora>]
-//                   [--solospec-mode <1p_duallane|2p_tree32|auto>] [--solospec-min-ctx 2048]
-//                   [--solospec-attn-mode 0] [--spec-tree-size 32] [--sam-max-k 63]
-//                   --tokenizer <tokenizer.json> --host 127.0.0.1 --port 8099
-//   optc_server.exe --smoke-self-test [--model <mini_m6.optc>] [--drafter <drafter.optc>] [--sam] --tokenizer <tokenizer.json>
+// Qwen4-Exp Blackwell CUDA Runner (`qwen4_runner.cu`, sm_120a, -rdc=false)
+// Houses OptcEngine, DMTP/V3-AR/SoloSpec/Stage3 drafters, SessionSam, W-1v2 WHILE decode chain,
+// W-6 host pipeline, deferred graph warmup, and all CUDA runtime calls behind `IModelRunner`.
 
-#include "optc/tokenizer.hpp"
-#include "optc/model_metadata.hpp"
+#include "optc/chat_template.hpp"
 #include "optc/drafter.hpp"
 #include "optc/drafter_v3_ar.hpp"
 #include "optc/drafter_dmtp.hpp"
 #include "optc/dmtp_tree.hpp"
+#include "optc/json_mini.hpp"
+#include "optc/model_metadata.hpp"
+#include "optc/model_runner.hpp"
+#include "optc/runner_factory.hpp"
 #include "optc/solospec_m3.hpp"
-#include "optc/http_server.hpp"
+#include "optc/tokenizer.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -24,60 +20,18 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <future>
 #include <memory>
 #include <mutex>
-#include <filesystem>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
-using namespace optc;
-
-static std::string http_exchange(int port, const std::string& raw_req, bool half_close_tx = false) {
-    optc_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(static_cast<uint16_t>(port));
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-    if (connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-        optc_close_sock(s);
-        return "";
-    }
-    send(s, raw_req.data(), static_cast<int>(raw_req.size()), 0);
-    if (half_close_tx) {
-#ifdef _WIN32
-        shutdown(s, SD_SEND);
-#else
-        shutdown(s, SHUT_WR);
-#endif
-    }
-    std::string resp;
-    char buf[4096];
-    while (true) {
-        int n = recv(s, buf, sizeof(buf), 0);
-        if (n <= 0) break;
-        resp.append(buf, n);
-    }
-    optc_close_sock(s);
-    return resp;
-}
-
-static std::string strip_timings_from_http_body(const std::string& resp) {
-    const size_t sep = resp.find("\r\n\r\n");
-    if (sep == std::string::npos) return resp;
-    std::string body = resp.substr(sep + 4);
-    for (const char* key : { ",\"timings\":{", ",\"prompt_tokens_details\":{" }) {
-        const size_t pos = body.find(key);
-        if (pos != std::string::npos) {
-            const size_t end = body.find('}', pos);
-            if (end != std::string::npos) {
-                body.erase(pos, end - pos + 1);
-            }
-        }
-    }
-    return body;
-}
+namespace optc {
+namespace {
 
 struct StopStringFilter {
     const std::vector<std::string>* stops = nullptr;
@@ -486,7 +440,7 @@ static inline bool short_ttft_z1_enabled() noexcept {
 
 // Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
 // which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
-static inline int choose_dmtp_spec_width(
+static inline int choose_dmtp_spec_width_local(
     const int32_t* drafts,
     const dmtp::DmtpDraftDist* dists,
     int eff_rem,
@@ -1240,402 +1194,149 @@ static inline TreeVerifyResult verify_tree_sampled_deterministic(
     return res;
 }
 
-int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);
-    setvbuf(stderr, nullptr, _IONBF, 0);
-    std::string model_path;
-    std::string drafter_path;
-    std::string drafter_v3_path;
-    std::string drafter_dmtp_path;
-    std::string solospec_lora_path;
-    std::string solospec_mode; // "1p_duallane" | "2p_tree32" | "auto" (resolved after CLI parse)
-    bool solospec_mode_explicit = false;
-    int solospec_min_ctx = 2048;
-    int solospec_attn_mode = 0; // 0=row0_only (verified winner), 1=all_ver, 2=causal_pos
-    bool solospec_litetree_opt = true;
-    bool solospec_litetree_explicit = false;
-    bool solospec_soft_carry = true;
-    int solospec_shared_topk = 0;
-    bool solospec_greedy_only = false;
-    bool solospec_supertree = false;
-    int solospec_supertree_depth = 3;
-    float solospec_supertree_alpha = 0.65f;
-    std::string ple_path;
-    std::string ple_df11_path;
-    bool ple_int4 = true;
-    size_t ple_vram_cache_mb = 0;
-    bool sam_enabled = false;
-    bool no_sam = false;
-    bool sam_tail_only = false;
-    int sam_k = 8;
-    bool sam_k_explicit = false;
-    int sam_max_k = 15;
-    bool sam_max_k_explicit = false;
-    int sam_min_match = 3;
-    bool sam_min_match_explicit = false;
-    int sam_max_ext = 4;
-    int sam_prefix_min_match = 4;
-    bool sam_prefix_min_match_explicit = false;
-    int spec_tree_size = 16;
-    bool spec_tree_size_explicit = false;
-    int v3_max_depth = 10;
-    int v3_beam_width = 4;
-    int v3_max_nodes = 16;
-    bool v3_max_nodes_explicit = false;
-    int v3_min_k = 2;
-    float v3_conf_thresh = 0.35f;
-    bool v3_overlap_ingest = true;
-    if (const char* env_ov = std::getenv("OPTC_V3_OVERLAP_INGEST")) {
-        if (env_ov[0] != '\0') v3_overlap_ingest = (std::atoi(env_ov) != 0);
-    }
-    bool v3_gpu_tree = true;
-    if (const char* env_gt = std::getenv("OPTC_V3_GPU_TREE")) {
-        if (env_gt[0] != '\0') v3_gpu_tree = (std::atoi(env_gt) != 0);
-    }
-    bool v3_greedy_only = false;
-    bool v3_archb_chain_env = true;
-    if (const char* env_ac = std::getenv("OPTC_V3_ARCHB_CHAIN")) {
-        if (env_ac[0] != '\0') v3_archb_chain_env = (std::atoi(env_ac) != 0);
-    }
-    int v3_archb_depth = 6;
-    if (const char* env_ad = std::getenv("OPTC_V3_ARCHB_DEPTH")) {
-        if (env_ad[0] != '\0') v3_archb_depth = std::max(1, std::min(v3::kMaxFastChainDepth, std::atoi(env_ad)));
-    }
-    bool v3_stoch_chain = true;
-    if (const char* env_sc = std::getenv("OPTC_V3_STOCH_CHAIN")) {
-        if (env_sc[0] != '\0') v3_stoch_chain = (std::atoi(env_sc) != 0);
-    }
-    float v3_archb_draft_temp = 0.0f; // <=0: match req.temperature (1.0 at T=1.0); >0: explicit Top-8 draft softmax temp
-    if (const char* env_dt = std::getenv("OPTC_V3_ARCHB_DRAFT_TEMP")) {
-        if (env_dt[0] != '\0') v3_archb_draft_temp = static_cast<float>(std::atof(env_dt));
-    }
-    float v3_archb_conf_thresh = 0.0f; // 0.0f = full fixed-depth chain (avoids premature truncation at T=1.0)
-    if (const char* env_ct = std::getenv("OPTC_V3_ARCHB_CONF_THRESH")) {
-        if (env_ct[0] != '\0') v3_archb_conf_thresh = std::max(0.0f, static_cast<float>(std::atof(env_ct)));
-    }
-    bool v3_use_archb_chain = false;
-    // Wave 8B Track-B Prefill CLI overrides (-1 / unset = inherit engine.hpp env defaults!)
-    int prefill_skip_head_override = -1;
-    int prefill_idx_group_override = 0;
-    bool hc_nvfp4_2t_mask_override_set = false;
-    uint64_t hc_nvfp4_2t_mask_override = 0;
-    static constexpr uint64_t kWave8BHcNvfp42TMask12L = 0x001fc0000003fULL;
-    std::string tok_path = "tokenizer.json";
-    std::string host = "127.0.0.1";
-    int port = 8099;
-    int max_ctx_override = 0;
-    int vram_mb_override = 0;
-    int prefill_chunk_override = 0;
-    bool k8v8_only_kv = false;
-    bool k8v8_only_explicit_off = false;
-    bool k4v4_only_kv = false;
-    bool cold_kv_enabled = false;
-    int cold_kv_hot_blocks = 0;
-    bool lsa_indexer_enabled = false;
-    std::string defect_kidx_codebook_path;
-    bool smoke_test = false;
-    int k_draft_override = 0;
-    float default_temperature = 0.70f;
-    float default_top_p = 0.95f;
-    int default_top_k = 20;
-    float default_presence_penalty = 0.0f;
-    float default_frequency_penalty = 0.0f;
-    float default_repetition_penalty = 1.0f;
-    std::string answer_room_mode = "auto"; // "auto" | "0" | "<N>"
-    int thinking_loop_tokens = 384;        // 0 = off
-    std::string loop_dir;
-    int loop_depth = 1;
-    bool loop_depth_explicit = false;
-    std::string model_id_override;
+class Qwen4Runner final : public IModelRunner {
+public:
+    Qwen4Runner(
+        const ServerConfig& in_cfg,
+        std::shared_ptr<ITokenizer> tok_ptr,
+        std::function<void()> finish_tok_load,
+        std::shared_ptr<const IChatTemplate> chat_tmpl,
+        const ParsedModelMeta& parsed_meta)
+        : cfg_(in_cfg),
+          tok_(std::move(tok_ptr)),
+          chat_tmpl_(std::move(chat_tmpl)),
+          shape_(parsed_meta.shape)
+    {
+        if (!tok_) {
+            throw std::invalid_argument("Qwen4Runner requires a non-null ITokenizer");
+        }
+        if (!chat_tmpl_) {
+            chat_tmpl_ = create_chat_template("qwen4");
+        }
 
-    for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) model_path = argv[++i];
-        else if (std::strcmp(argv[i], "--drafter") == 0 && i + 1 < argc) drafter_path = argv[++i];
-        else if (std::strcmp(argv[i], "--drafter-v3") == 0 && i + 1 < argc) drafter_v3_path = argv[++i];
-        else if (std::strcmp(argv[i], "--solospec-lora") == 0 && i + 1 < argc) solospec_lora_path = argv[++i];
-        else if (std::strcmp(argv[i], "--solospec-mode") == 0 && i + 1 < argc) {
-            solospec_mode = argv[++i];
-            solospec_mode_explicit = true;
-            if (solospec_mode != "1p_duallane" && solospec_mode != "2p_tree32" && solospec_mode != "auto") {
-                fprintf(stderr, "[OPTC-SERVER] Invalid --solospec-mode '%s' (expected 1p_duallane|2p_tree32|auto)\n", solospec_mode.c_str());
-                return 1;
-            }
-        }
-        else if (std::strcmp(argv[i], "--solospec-min-ctx") == 0 && i + 1 < argc) solospec_min_ctx = std::max(0, std::atoi(argv[++i]));
-        else if (std::strcmp(argv[i], "--solospec-attn-mode") == 0 && i + 1 < argc) solospec_attn_mode = std::max(0, std::min(2, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--solospec-litetree") == 0) { solospec_litetree_opt = true; solospec_litetree_explicit = true; }
-        else if (std::strcmp(argv[i], "--no-solospec-litetree") == 0) { solospec_litetree_opt = false; solospec_litetree_explicit = true; }
-        else if (std::strcmp(argv[i], "--solospec-soft-carry") == 0) solospec_soft_carry = true;
-        else if (std::strcmp(argv[i], "--no-solospec-soft-carry") == 0) solospec_soft_carry = false;
-        else if (std::strcmp(argv[i], "--solospec-shared-topk") == 0 && i + 1 < argc) solospec_shared_topk = std::max(0, std::min(31, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--solospec-greedy-only") == 0 && i + 1 < argc) solospec_greedy_only = (std::atoi(argv[++i]) != 0);
-        else if (std::strcmp(argv[i], "--solospec-supertree") == 0) solospec_supertree = true;
-        else if (std::strcmp(argv[i], "--no-solospec-supertree") == 0) solospec_supertree = false;
-        else if (std::strcmp(argv[i], "--solospec-supertree-depth") == 0 && i + 1 < argc) {
-            solospec_supertree_depth = std::max(1, std::min(5, std::atoi(argv[++i])));
-        }
-        else if (std::strcmp(argv[i], "--solospec-supertree-alpha") == 0 && i + 1 < argc) {
-            solospec_supertree_alpha = std::max(0.0f, std::min(1.0f, static_cast<float>(std::atof(argv[++i]))));
-        }
-        else if (std::strcmp(argv[i], "--spec-tree-size") == 0 && i + 1 < argc) {
-            spec_tree_size = std::max(4, std::min(kTreeVerifyMaxNodes, std::atoi(argv[++i])));
-            spec_tree_size_explicit = true;
-        }
-        else if (std::strcmp(argv[i], "--prefill-skip-head") == 0 && i + 1 < argc) prefill_skip_head_override = (std::atoi(argv[++i]) != 0) ? 1 : 0;
-        else if (std::strcmp(argv[i], "--no-prefill-skip-head") == 0) prefill_skip_head_override = 0;
-        else if (std::strcmp(argv[i], "--prefill-idx-group") == 0 && i + 1 < argc) {
-            int g = std::atoi(argv[++i]);
-            prefill_idx_group_override = (g == 1 || g == 2 || g == 4) ? g : 2;
-        }
-        else if (std::strcmp(argv[i], "--defect-kidx-codebook") == 0 && i + 1 < argc) {
-            defect_kidx_codebook_path = argv[++i];
-        }
-        else if (std::strcmp(argv[i], "--hc-nvfp4-2t-12l") == 0) {
-            hc_nvfp4_2t_mask_override_set = true;
-            hc_nvfp4_2t_mask_override = kWave8BHcNvfp42TMask12L;
-        }
-        else if (std::strcmp(argv[i], "--hc-nvfp4-2t-mask") == 0 && i + 1 < argc) {
-            const char* mv = argv[++i];
-            hc_nvfp4_2t_mask_override_set = true;
-            if (std::strcmp(mv, "12l") == 0 || std::strcmp(mv, "12L") == 0) {
-                hc_nvfp4_2t_mask_override = kWave8BHcNvfp42TMask12L;
-            } else {
-                hc_nvfp4_2t_mask_override = static_cast<uint64_t>(std::strtoull(mv, nullptr, 0));
-            }
-        }
-        else if (std::strcmp(argv[i], "--k-draft") == 0 && i + 1 < argc) k_draft_override = std::max(1, std::min(15, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--sam") == 0) { sam_enabled = true; no_sam = false; }
-        else if (std::strcmp(argv[i], "--no-sam") == 0) { no_sam = true; sam_enabled = false; }
-        else if (std::strcmp(argv[i], "--sam-tail-only") == 0) sam_tail_only = true;
-        else if (std::strcmp(argv[i], "--sam-k") == 0 && i + 1 < argc) {
-            sam_k = std::max(1, std::min(63, std::atoi(argv[++i])));
-            sam_k_explicit = true;
-        }
-        else if (std::strcmp(argv[i], "--sam-max-k") == 0 && i + 1 < argc) {
-            int v = std::atoi(argv[++i]);
-            if (v <= 0) { no_sam = true; sam_enabled = false; sam_max_k = 0; sam_max_k_explicit = true; }
-            else {
-                sam_max_k = std::max(1, std::min(63, v));
-                sam_max_k_explicit = true;
-                sam_enabled = true;
-                no_sam = false;
-            }
-        }
-        else if (std::strcmp(argv[i], "--sam-min-match") == 0 && i + 1 < argc) { sam_min_match = std::max(1, std::atoi(argv[++i])); sam_min_match_explicit = true; }
-        else if (std::strcmp(argv[i], "--sam-max-ext") == 0 && i + 1 < argc) sam_max_ext = std::max(0, std::min(15, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--sam-prefix-min-match") == 0 && i + 1 < argc) { sam_prefix_min_match = std::max(1, std::atoi(argv[++i])); sam_prefix_min_match_explicit = true; }
-        else if (std::strcmp(argv[i], "--v3-max-depth") == 0 && i + 1 < argc) v3_max_depth = std::max(1, std::min(kTreeVerifyMaxNodes - 1, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--v3-beam-width") == 0 && i + 1 < argc) v3_beam_width = std::max(1, std::min(4, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--v3-max-nodes") == 0 && i + 1 < argc) {
-            v3_max_nodes = std::max(2, std::min(kTreeVerifyMaxNodes, std::atoi(argv[++i])));
-            v3_max_nodes_explicit = true;
-        }
-        else if (std::strcmp(argv[i], "--v3-min-k") == 0 && i + 1 < argc) v3_min_k = std::max(1, std::min(kTreeVerifyMaxNodes - 1, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--v3-conf-thresh") == 0 && i + 1 < argc) v3_conf_thresh = std::max(0.0f, static_cast<float>(std::atof(argv[++i])));
-        else if (std::strcmp(argv[i], "--v3-overlap-ingest") == 0 && i + 1 < argc) v3_overlap_ingest = (std::atoi(argv[++i]) != 0);
-        else if (std::strcmp(argv[i], "--v3-gpu-tree") == 0 && i + 1 < argc) v3_gpu_tree = (std::atoi(argv[++i]) != 0);
-        else if (std::strcmp(argv[i], "--v3-greedy-only") == 0 && i + 1 < argc) v3_greedy_only = (std::atoi(argv[++i]) != 0);
-        else if (std::strcmp(argv[i], "--ple-file") == 0 && i + 1 < argc) ple_path = argv[++i];
-        else if (std::strcmp(argv[i], "--ple-df11") == 0 && i + 1 < argc) ple_df11_path = argv[++i];
-        else if (std::strcmp(argv[i], "--ple-vram-cache-mb") == 0 && i + 1 < argc) {
-            ple_vram_cache_mb = static_cast<size_t>(std::max(0, std::atoi(argv[++i])));
-        }
-        else if (std::strcmp(argv[i], "--ple-int4") == 0) ple_int4 = true;
-        else if (std::strcmp(argv[i], "--ple-mmap") == 0) ple_int4 = false;
-        else if (std::strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) tok_path = argv[++i];
-        else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
-        else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) max_ctx_override = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--vram-mb") == 0 && i + 1 < argc) vram_mb_override = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) prefill_chunk_override = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
-            float v = static_cast<float>(std::atof(argv[++i]));
-            default_temperature = std::max(0.0f, std::min(2.0f, v));
-        }
-        else if (std::strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) {
-            float v = static_cast<float>(std::atof(argv[++i]));
-            default_top_p = std::max(0.01f, std::min(1.0f, v));
-        }
-        else if (std::strcmp(argv[i], "--top-k") == 0 && i + 1 < argc) {
-            default_top_k = std::max(1, std::atoi(argv[++i]));
-        }
-        else if (std::strcmp(argv[i], "--presence-penalty") == 0 && i + 1 < argc) {
-            float v = static_cast<float>(std::atof(argv[++i]));
-            default_presence_penalty = std::max(-2.0f, std::min(2.0f, v));
-        }
-        else if (std::strcmp(argv[i], "--frequency-penalty") == 0 && i + 1 < argc) {
-            float v = static_cast<float>(std::atof(argv[++i]));
-            default_frequency_penalty = std::max(-2.0f, std::min(2.0f, v));
-        }
-        else if (std::strcmp(argv[i], "--repetition-penalty") == 0 && i + 1 < argc) {
-            float v = static_cast<float>(std::atof(argv[++i]));
-            default_repetition_penalty = std::max(0.5f, std::min(2.0f, v));
-        }
-        else if (std::strcmp(argv[i], "--answer-room") == 0 && i + 1 < argc) answer_room_mode = argv[++i];
-        else if (std::strcmp(argv[i], "--thinking-loop-tokens") == 0 && i + 1 < argc) thinking_loop_tokens = std::max(0, std::atoi(argv[++i]));
-        else if (std::strcmp(argv[i], "--loop-dir") == 0 && i + 1 < argc) loop_dir = argv[++i];
-        else if (std::strcmp(argv[i], "--loop-depth") == 0 && i + 1 < argc) {
-            loop_depth = std::max(1, std::min(3, std::atoi(argv[++i])));
-            loop_depth_explicit = true;
-        }
-        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { k8v8_only_kv = true; k8v8_only_explicit_off = false; }
-        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { k8v8_only_kv = false; k8v8_only_explicit_off = true; }
-        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { k4v4_only_kv = true; }
-        else if (std::strcmp(argv[i], "--cold-kv") == 0) cold_kv_enabled = true;
-        else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cold_kv_enabled = true; cold_kv_hot_blocks = std::max(128, std::atoi(argv[++i])); }
-        else if (std::strcmp(argv[i], "--lsa-indexer") == 0) lsa_indexer_enabled = true;
-        else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) model_id_override = argv[++i];
-        else if (std::strcmp(argv[i], "--smoke-self-test") == 0) smoke_test = true;
-    }
+        model_path                    = cfg_.model_path;
+        drafter_path                  = cfg_.drafter_path;
+        drafter_v3_path               = cfg_.drafter_v3_path;
+        drafter_dmtp_path             = cfg_.drafter_dmtp_path;
+        solospec_lora_path            = cfg_.solospec_lora_path;
+        solospec_mode                 = cfg_.solospec_mode;
+        solospec_mode_explicit        = cfg_.solospec_mode_explicit;
+        solospec_min_ctx              = cfg_.solospec_min_ctx;
+        solospec_attn_mode            = cfg_.solospec_attn_mode;
+        solospec_litetree_opt         = cfg_.solospec_litetree_opt;
+        solospec_litetree_explicit    = cfg_.solospec_litetree_explicit;
+        solospec_soft_carry           = cfg_.solospec_soft_carry;
+        solospec_shared_topk          = cfg_.solospec_shared_topk;
+        solospec_greedy_only          = cfg_.solospec_greedy_only;
+        solospec_supertree            = cfg_.solospec_supertree;
+        solospec_supertree_depth      = cfg_.solospec_supertree_depth;
+        solospec_supertree_alpha      = cfg_.solospec_supertree_alpha;
+        ple_path                      = cfg_.ple_path;
+        ple_df11_path                 = cfg_.ple_df11_path;
+        ple_int4                      = cfg_.ple_int4;
+        ple_vram_cache_mb             = cfg_.ple_vram_cache_mb;
+        sam_enabled                   = cfg_.sam_enabled;
+        no_sam                        = cfg_.no_sam;
+        sam_tail_only                 = cfg_.sam_tail_only;
+        sam_k                         = cfg_.sam_k;
+        sam_k_explicit                = cfg_.sam_k_explicit;
+        sam_max_k                     = cfg_.sam_max_k;
+        sam_max_k_explicit            = cfg_.sam_max_k_explicit;
+        sam_min_match                 = cfg_.sam_min_match;
+        sam_min_match_explicit        = cfg_.sam_min_match_explicit;
+        sam_max_ext                   = cfg_.sam_max_ext;
+        sam_prefix_min_match          = cfg_.sam_prefix_min_match;
+        sam_prefix_min_match_explicit = cfg_.sam_prefix_min_match_explicit;
+        spec_tree_size                = cfg_.spec_tree_size;
+        spec_tree_size_explicit       = cfg_.spec_tree_size_explicit;
+        v3_max_depth                  = cfg_.v3_max_depth;
+        v3_beam_width                 = cfg_.v3_beam_width;
+        v3_max_nodes                  = cfg_.v3_max_nodes;
+        v3_max_nodes_explicit         = cfg_.v3_max_nodes_explicit;
+        v3_min_k                      = cfg_.v3_min_k;
+        v3_conf_thresh                = cfg_.v3_conf_thresh;
+        v3_overlap_ingest             = cfg_.v3_overlap_ingest;
+        v3_gpu_tree                   = cfg_.v3_gpu_tree;
+        v3_greedy_only                = cfg_.v3_greedy_only;
+        v3_archb_chain_env            = cfg_.v3_archb_chain_env;
+        v3_archb_depth                = cfg_.v3_archb_depth;
+        v3_stoch_chain                = cfg_.v3_stoch_chain;
+        v3_archb_draft_temp           = cfg_.v3_archb_draft_temp;
+        v3_archb_conf_thresh          = cfg_.v3_archb_conf_thresh;
+        prefill_skip_head_override    = cfg_.prefill_skip_head_override;
+        prefill_idx_group_override    = cfg_.prefill_idx_group_override;
+        hc_nvfp4_2t_mask_override_set = cfg_.hc_nvfp4_2t_mask_override_set;
+        hc_nvfp4_2t_mask_override     = cfg_.hc_nvfp4_2t_mask_override;
+        max_ctx_override              = cfg_.max_ctx_override;
+        vram_mb_override              = cfg_.vram_mb_override;
+        prefill_chunk_override        = cfg_.prefill_chunk_override;
+        k8v8_only_kv                  = cfg_.k8v8_only_kv;
+        k8v8_only_explicit_off        = cfg_.k8v8_only_explicit_off;
+        k4v4_only_kv                  = cfg_.k4v4_only_kv;
+        cold_kv_enabled               = cfg_.cold_kv_enabled;
+        cold_kv_hot_blocks            = cfg_.cold_kv_hot_blocks;
+        lsa_indexer_enabled           = cfg_.lsa_indexer_enabled;
+        defect_kidx_codebook_path     = cfg_.defect_kidx_codebook_path;
+        smoke_test                    = cfg_.smoke_test;
+        k_draft_override              = cfg_.k_draft_override;
+        default_temperature           = cfg_.default_temperature;
+        default_top_p                 = cfg_.default_top_p;
+        default_top_k                 = cfg_.default_top_k;
+        default_presence_penalty      = cfg_.default_presence_penalty;
+        default_frequency_penalty     = cfg_.default_frequency_penalty;
+        default_repetition_penalty    = cfg_.default_repetition_penalty;
+        answer_room_mode              = cfg_.answer_room_mode;
+        thinking_loop_tokens          = cfg_.thinking_loop_tokens;
+        loop_dir                      = cfg_.loop_dir;
+        loop_depth                    = cfg_.loop_depth;
+        model_id_override             = cfg_.model_id_override;
+        const bool use_loop           = (!loop_dir.empty() && loop_depth > 1);
 
-    if (!ple_path.empty() && !ple_df11_path.empty()) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --ple-file and --ple-df11 are mutually exclusive\n");
-        return 1;
-    }
-    if (k4v4_only_kv && cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --k4v4-only-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8; use --k4v4-only-kv for 100%% GPU-resident KV up to 1M)\n");
-        return 1;
-    }
-    if (k4v4_only_kv && k8v8_only_kv) {
-        printf("[OPTC-SERVER] Note: both --k4v4-only-kv and --k8v8-only-kv passed -> preferring --k4v4-only-kv (disabling --k8v8-only-kv)\n");
-        k8v8_only_kv = false;
-    }
-
-    // Reconcile `--spec-tree-size` and `--v3-max-nodes` cleanly (supporting Wave 8A Tree-32!)
-    if (spec_tree_size_explicit && !v3_max_nodes_explicit) {
-        v3_max_nodes = spec_tree_size;
-    } else if (v3_max_nodes_explicit && !spec_tree_size_explicit) {
-        spec_tree_size = v3_max_nodes;
-    }
-
-    // Reconcile `--loop-dir` and `--loop-depth` (default OFF=1; `--loop-dir` without `--loop-depth` defaults to depth=2)
-    if (!loop_dir.empty() && !loop_depth_explicit) {
-        loop_depth = 2;
-    } else if (loop_depth > 1 && loop_dir.empty()) {
-        fprintf(stderr, "[OPTC-SERVER] Warning: --loop-depth %d specified without --loop-dir -> LoopAdapter disabled\n", loop_depth);
-        loop_depth = 1;
-    }
-    const bool use_loop = (!loop_dir.empty() && loop_depth > 1);
-
-    // Auto-detect arch == "rolling_kv_ar_v3" or "optc_dmtp_v1" when passed via --drafter <path.optc>
-    if (!drafter_v3_path.empty()) {
-        drafter_path.clear();
-    } else if (!drafter_path.empty()) {
-        try {
+        // P0-3: Auto-detect arch == "rolling_kv_ar_v3" or "optc_dmtp_v1" on --drafter using json_mini.hpp
+        if (!drafter_v3_path.empty()) {
+            drafter_path.clear();
+        } else if (!drafter_path.empty()) {
             OptcReader drd(drafter_path);
-            std::string darch;
-            if (detail::parse_json_string(drd.metadata_json(), "arch", darch)) {
-                if (darch == "rolling_kv_ar_v3") {
-                    drafter_v3_path = drafter_path;
-                    drafter_path.clear();
-                    printf("[OPTC-SERVER] Auto-detected arch='rolling_kv_ar_v3' on --drafter -> routing to RollingKvArDrafterV3!\n");
-                } else if (darch == "optc_dmtp_v1") {
-                    drafter_dmtp_path = drafter_path;
-                    drafter_path.clear();
-                    printf("[OPTC-SERVER] Auto-detected arch='optc_dmtp_v1' on --drafter -> routing to OptcDmtpDrafter (MTP-T1 + 5L DMTP + SAM K=63)!\n");
+            JsonVal droot;
+            if (parse_json_root_public(drd.metadata_json(), droot) && droot.kind == JsonVal::JObj) {
+                if (const JsonVal* av = droot.get("arch"); av && av->kind == JsonVal::JStr) {
+                    const std::string& darch = av->str;
+                    if (darch == "rolling_kv_ar_v3") {
+                        drafter_v3_path = drafter_path;
+                        drafter_path.clear();
+                        printf("[OPTC-SERVER] Auto-detected arch='rolling_kv_ar_v3' on --drafter -> routing to RollingKvArDrafterV3!\n");
+                    } else if (darch == "optc_dmtp_v1") {
+                        drafter_dmtp_path = drafter_path;
+                        drafter_path.clear();
+                        printf("[OPTC-SERVER] Auto-detected arch='optc_dmtp_v1' on --drafter -> routing to OptcDmtpDrafter (MTP-T1 + 5L DMTP + SAM K=63)!\n");
+                    }
                 }
             }
-        } catch (const std::exception& e) {
-            fprintf(stderr, "[OPTC-SERVER] Failed to inspect drafter container '%s': %s\n", drafter_path.c_str(), e.what());
-            return 1;
         }
-    }
 
-    // Resolve default `--solospec-mode`: `auto` when BOTH drafter_v3 & solospec_lora are loaded, else `1p_duallane`!
-    if (!solospec_lora_path.empty()) {
-        if (!solospec_mode_explicit) {
-            solospec_mode = !drafter_v3_path.empty() ? "auto" : "1p_duallane";
-        } else if (solospec_mode == "auto" && drafter_v3_path.empty()) {
-            printf("[OPTC-SERVER] --solospec-mode auto requested without --drafter V3-AR -> running 1p_duallane for all contexts\n");
-            solospec_mode = "1p_duallane";
+        // Resolve default `--solospec-mode`: `auto` when BOTH drafter_v3 & solospec_lora are loaded, else `1p_duallane`!
+        if (!solospec_lora_path.empty()) {
+            if (!solospec_mode_explicit) {
+                solospec_mode = !drafter_v3_path.empty() ? "auto" : "1p_duallane";
+            } else if (solospec_mode == "auto" && drafter_v3_path.empty()) {
+                printf("[OPTC-SERVER] --solospec-mode auto requested without --drafter V3-AR -> running 1p_duallane for all contexts\n");
+                solospec_mode = "1p_duallane";
+            }
+        } else {
+            solospec_mode = "off";
         }
-    } else {
-        solospec_mode = "off";
-    }
 
-    // Auto-discover tokenizer.json next to --model if default relative "tokenizer.json" is not in CWD
-    if (tok_path == "tokenizer.json" && !model_path.empty()) {
-        std::error_code ec;
-        if (!std::filesystem::exists(tok_path, ec)) {
-            auto cand = std::filesystem::path(model_path).parent_path() / "tokenizer.json";
-            if (std::filesystem::exists(cand, ec)) tok_path = cand.string();
-        }
-    }
+        OPTC_CK(cudaGetDeviceProperties(&prop_, 0));
+        printf("[OPTC-SERVER] GPU 0: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
+               prop_.name, prop_.major, prop_.minor, prop_.multiProcessorCount,
+               prop_.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
 
-    // Wave T1: Overlap pure-CPU Qwen4Tokenizer JSON load (~150 ms) with GPU init + .optc load!
-    Qwen4Tokenizer tok;
-    auto t_tok0 = std::chrono::steady_clock::now();
-    double tok_load_ms = 0.0;
-    std::exception_ptr tok_load_err = nullptr;
-    std::thread tok_load_thread([&]() {
-        try {
-            tok.load_from_json(tok_path);
-            auto t_tok1 = std::chrono::steady_clock::now();
-            tok_load_ms = std::chrono::duration<double, std::milli>(t_tok1 - t_tok0).count();
-        } catch (...) {
-            tok_load_err = std::current_exception();
-        }
-    });
-    auto finish_tok_load = [&]() {
-        if (tok_load_thread.joinable()) {
-            tok_load_thread.join();
-            if (tok_load_err) std::rethrow_exception(tok_load_err);
-            printf("[OPTC-SERVER] Loaded pure C++20 Qwen4Tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
-                   tok.vocab_size(), tok_load_ms);
-        }
-    };
+        ModelShape shape = shape_;
+        size_t arena_bytes = parsed_meta.default_arena_bytes;
+        int max_ctx = parsed_meta.default_max_ctx;
+        served_model_id = model_id_override.empty() ? "Qwen4-35B-A3B-MDD" : model_id_override;
+        served_arch = "qwen4_exp";
 
-    cudaDeviceProp prop{};
-    OPTC_CK(cudaGetDeviceProperties(&prop, 0));
-    printf("[OPTC-SERVER] GPU 0: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
-           prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
-
-    std::vector<int> deferred_spec_verify_buckets;
-    std::vector<int> deferred_tree_verify_buckets;
-
-    std::unique_ptr<OptcEngine> engine;
-    std::unique_ptr<Stage3Drafter> drafter;
-    std::unique_ptr<RollingKvArDrafterV3> drafter_v3;
-    std::unique_ptr<OptcDmtpDrafter> drafter_dmtp;
-    std::unique_ptr<SoloSpecM3Adapter> solospec;
-    DmtpStepIo dmtp_io;
-    std::unordered_map<uint64_t, std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_cache;
-    std::vector<uint64_t> dmtp_prefix_lru;
-    std::vector<std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_recycle;
-    static constexpr size_t kMaxDmtpPrefixCache = 4;
-    InplaceDmtpPrefixEntry inplace_dmtp_prefix;
-    MappedTopKDistBuf sampled_topk_buf;
-    bool v3_use_sam = false;
-    bool dmtp_use_sam = false;
-    int dmtp_sam_max_k = 63;
-    int dmtp_sam_min_match = 8;
-    int dmtp_tail_hook_max_T = 0;
-    bool solospec_use_sam = false;
-    int solospec_sam_max_k = 0;
-    int solospec_sam_min_match = 6;
-    bool solospec_use_litetree = false;
-    int solospec_bd = 15;
-    int solospec_2p_tree_size = 32;
-    SessionSam session_sam;
-    int drafter_eff_k = 0;
-    std::mutex eng_mu;
-    std::string served_model_id = model_id_override.empty() ? "Qwen4-35B-A3B-MDD" : model_id_override;
-    std::string served_arch = "tokenizer_only";
-
-    if (!model_path.empty()) {
-        size_t arena_bytes = 0;
-        int max_ctx = 4096;
-        std::string meta;
-        {
-            OptcReader rd(model_path);
-            meta = rd.metadata_json();
-            printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
-                   model_path.c_str(), rd.header().tensor_count, rd.header().total_file_bytes / (1024.0 * 1024.0));
-        }
-        const auto parsed_meta = parse_jane_metadata(meta);
-        auto shape = parsed_meta.shape;
-        arena_bytes = parsed_meta.default_arena_bytes;
-        max_ctx = parsed_meta.default_max_ctx;
         if (max_ctx_override > 0) max_ctx = max_ctx_override;
         else if (shape.n_layers >= 40) max_ctx = 16384;
         if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv) {
@@ -1697,9 +1398,17 @@ int main(int argc, char** argv) {
         } else {
             served_model_id = shape.name;
         }
-        served_arch = (shape.n_layers >= 48) ? "flash_next_125b"
-                    : (shape.n_layers >= 40) ? "qwen4_35b_a3b"
-                    : shape.name;
+        if (shape.arch_family == ArchFamily::QWEN4_EXP) {
+            if (shape.n_layers == 40 && shape.hidden_size == 2048) {
+                served_arch = "qwen4_35b_a3b";
+            } else if (shape.n_layers >= 48 && shape.hidden_size >= 2560) {
+                served_arch = "flash_next_125b";
+            } else {
+                served_arch = shape.name.empty() ? arch_family_name(shape.arch_family) : shape.name;
+            }
+        } else {
+            served_arch = arch_family_name(shape.arch_family);
+        }
         auto tl0 = std::chrono::steady_clock::now();
         // Wave T1: Launch HostPleStore::load_df11 in parallel with engine->load_optc()!
         //   - Default mmap mode: finishes in <1 ms with zero NVMe contention during load_optc(),
@@ -1829,7 +1538,7 @@ int main(int argc, char** argv) {
         } catch (...) {
             reset_dmtp_preload();
             join_ple_preload();
-            if (tok_load_thread.joinable()) tok_load_thread.join();
+            // tok_load_thread joined by caller TokThreadGuard on unwind
             throw;
         }
         if (engine->loop_enabled()) {
@@ -2296,131 +2005,314 @@ int main(int argc, char** argv) {
                        sam_prefix_min_match, sam_max_verify_T);
             }
         }
+
+        // P1-5: Join overlapped CPU tokenizer load right AFTER 20 GiB load_optc & graph capture!
+        if (finish_tok_load) {
+            finish_tok_load();
+        }
+
+        // P1-2: Resolve EOS token IDs from ModelShape (legacy V fallback strictly gated on QWEN4_EXP + empty)
+        if (!shape.eos_token_ids.empty()) {
+            resolved_eos_ids_ = shape.eos_token_ids;
+        } else if (shape.arch_family == ArchFamily::QWEN4_EXP) {
+            if (shape.vocab_size >= 248000) {
+                resolved_eos_ids_ = {248046, 248044};
+            } else if (shape.vocab_size >= 151646) {
+                resolved_eos_ids_ = {151645, 151643};
+            }
+        }
+        eos0_ = (resolved_eos_ids_.size() >= 1) ? resolved_eos_ids_[0] : -1;
+        eos1_ = (resolved_eos_ids_.size() >= 2) ? resolved_eos_ids_[1] : -1;
+
+        // P1-2: Pre-encode `<think>` wrap-up phrase from IChatTemplate (gated on supports_thinking)
+        const ChatTemplateTags tags = chat_tmpl_->tags();
+        supports_think_  = tags.supports_thinking;
+        think_close_tag_ = tags.think_close;
+        if (supports_think_ && !tags.answer_room_wrap_phrase.empty()) {
+            think_wrap_str     = tags.answer_room_wrap_phrase;
+            think_wrap_raw_ids = tok_->encode(think_wrap_str);
+        }
+        if (supports_think_ && !tags.think_close.empty()) {
+            const auto think_end_enc = tok_->encode(tags.think_close);
+            think_end_tok = (think_end_enc.size() == 1) ? think_end_enc[0] : -1;
+        } else {
+            think_end_tok = -1;
+        }
+
+        // Populate RunnerInfo & health/telemetry metadata
+        info_.model_id      = served_model_id;
+        info_.arch_family   = served_arch;
+        info_.max_context   = engine ? engine->max_seq_cap : max_ctx;
+        info_.vocab_size    = shape.vocab_size;
+        info_.is_gpu_engine = true;
+        info_.gpu_label     = std::string(prop_.name);
+        info_.kv_label      = k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless");
+        info_.drafter_label = drafter_dmtp
+            ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
+            : (drafter_v3 ? "Arch B 1L AR" : (drafter ? "Stage3" : "Plain T=1"));
+
+        const int eff_health_tree = drafter_v3 ? v3_max_nodes
+            : ((solospec && solospec_mode == "2p_tree32") ? solospec_2p_tree_size : spec_tree_size);
+        const int eff_health_sam_k = solospec
+            ? (solospec_use_sam ? solospec_sam_max_k : 0)
+            : (drafter_dmtp ? (dmtp_use_sam ? dmtp_sam_max_k : 0)
+                            : (drafter_v3 ? (v3_use_sam ? sam_max_k : 0) : (sam_enabled ? sam_k : 0)));
+        const char* eff_drafter_arch = drafter_dmtp ? "optc_dmtp_v1"
+            : (drafter_v3 ? "rolling_kv_ar_v3"
+                          : (drafter ? drafter->arch.c_str()
+                                     : (solospec ? "solospec_m3" : "none")));
+        char hbuf[1280];
+        std::snprintf(hbuf, sizeof(hbuf),
+            "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
+            "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
+            "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
+            "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
+            "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d",
+            solospec ? "true" : "false",
+            json_escape(solospec_mode).c_str(),
+            solospec_attn_mode,
+            solospec_attn_mode_name(solospec_attn_mode),
+            solospec_use_litetree ? "true" : "false",
+            solospec_min_ctx,
+            (solospec && drafter_v3 && solospec_supertree) ? "true" : "false",
+            solospec_supertree_depth,
+            drafter_v3 ? "true" : "false",
+            drafter_dmtp ? "true" : "false",
+            json_escape(eff_drafter_arch).c_str(),
+            eff_health_tree,
+            eff_health_sam_k,
+            (engine && engine->use_prefill_skip_head) ? "true" : "false",
+            engine ? engine->prefill_idx_group : 2,
+            static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
+            engine ? engine->loop_depth : 1);
+        health_extra_json_ = hbuf;
     }
 
-    finish_tok_load();
+    ~Qwen4Runner() override {
+        stop_background_warmup();
+    }
 
-    // Pre-encode Basalt-compatible `<think>` wrap-up sequence & detect `</think>` token ID
-    const std::string think_wrap_str = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n";
-    const auto think_wrap_raw_ids = tok.encode(think_wrap_str);
-    const auto think_end_enc = tok.encode("</think>");
-    const int32_t think_end_tok = (think_end_enc.size() == 1) ? think_end_enc[0] : -1;
+    RunnerInfo info() const override { return info_; }
 
-    auto compute_answer_room_reserve = [&](int max_gen) -> int {
-        if (answer_room_mode == "0" || answer_room_mode == "off" || max_gen < 32) return 0;
-        if (answer_room_mode == "auto") {
-            return std::min(std::max(512, max_gen / 4), max_gen / 2);
-        }
-        int n = std::atoi(answer_room_mode.c_str());
-        if (n <= 0) return 0;
-        return std::min(n, max_gen / 2);
-    };
+    std::string health_extra_json() const override { return health_extra_json_; }
 
-    // Fast O(W) repeating-cycle & n-gram loop detector for `<think>` safeguard
-    auto detect_thinking_loop = [&](const std::vector<int32_t>& ids, int win_toks) -> bool {
-        if (win_toks <= 0 || static_cast<int>(ids.size()) < win_toks) return false;
-        const int n = static_cast<int>(ids.size());
-        const int w = std::min(win_toks, 512);
-        // 1) Repeating short-to-medium cycle of period p in [1..128] across trailing `need` tokens
-        const int max_p = std::min(128, w / 3);
-        for (int p = 1; p <= max_p; ++p) {
-            const int need = std::min(w, std::max(48, p * 4));
-            if (n < need + p) continue;
-            bool match = true;
-            for (int k = 1; k <= need; ++k) {
-                if (ids[n - k] != ids[n - k - p]) { match = false; break; }
-            }
-            if (match) return true;
-        }
-        // 2) Exact 24-token phrase repeated >= 3 non-overlapping times inside trailing `w` (up to 512) window
-        if (w >= 72) {
-            constexpr int P = 24;
-            int hits = 1;
-            const int start = n - w;
-            for (int pos = n - 2 * P; pos >= start; --pos) {
-                if (ids[pos] != ids[n - P] || ids[pos + P - 1] != ids[n - 1]) continue;
-                bool eq = true;
-                for (int k = 1; k < P - 1; ++k) {
-                    if (ids[pos + k] != ids[n - P + k]) { eq = false; break; }
-                }
-                if (eq) {
-                    ++hits;
-                    pos -= (P - 1);
-                    if (hits >= 3) return true;
-                }
-            }
-        }
-        // 3) Fast O(W) 16-token n-gram repeat check: trailing 16 tokens appearing >= 4 non-overlapping times inside trailing 512-token window
-        {
-            constexpr int P16 = 16;
-            const int w16 = std::min(n, std::max(w, 512));
-            if (w16 >= 4 * P16) {
-                int hits = 1;
-                const int start = n - w16;
-                for (int pos = n - 2 * P16; pos >= start; --pos) {
-                    if (ids[pos] != ids[n - P16] || ids[pos + P16 - 1] != ids[n - 1]) continue;
-                    bool eq = true;
-                    for (int k = 1; k < P16 - 1; ++k) {
-                        if (ids[pos + k] != ids[n - P16 + k]) { eq = false; break; }
-                    }
-                    if (eq) {
-                        ++hits;
-                        pos -= (P16 - 1);
-                        if (hits >= 4) return true;
-                    }
-                }
+    std::string telemetry_extra_json() const override {
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const double used_mib  = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
+        const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
+        char tb[512];
+        std::snprintf(tb, sizeof(tb),
+            "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
+            "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f",
+            json_escape(info_.gpu_label).c_str(),
+            json_escape(info_.kv_label).c_str(),
+            json_escape(info_.drafter_label).c_str(),
+            info_.max_context, used_mib, total_mib);
+        return std::string(tb);
+    }
+
+    void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override {
+        hooks_ = hooks;
+    }
+
+    void clear_caches_and_reset_sampling() override {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (!engine) return;
+        engine->clear_prefix_cache();
+        engine->sample_temperature = 0.0f;
+        engine->sample_top_k       = 1;
+        engine->sample_top_p       = 1.0f;
+        engine->sample_seed        = 0;
+    }
+
+    RunnerDiagnostics diagnostics() override {
+        RunnerDiagnostics d;
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (!engine) return d;
+        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv);
+        // P2-3: Wait for any async prefix archive before inspecting host capacities
+        engine->wait_prefix_archive_done();
+        for (const auto& kv : engine->prefix_cache) {
+            if (kv.second) {
+                d.leaked_bf16_snapshot_bytes += kv.second->qsa_k_host.capacity() * sizeof(__nv_bfloat16);
+                d.leaked_bf16_snapshot_bytes += kv.second->qsa_v_host.capacity() * sizeof(__nv_bfloat16);
             }
         }
-        return false;
-    };
+        return d;
+    }
 
-    auto is_eos_token = [](int32_t tid, int V) -> bool {
-        if (V >= 248000) return (tid == 248046 || tid == 248044); // Qwen4 <|im_end|>, <|endoftext|>
-        if (V >= 151646) return (tid == 151645 || tid == 151643); // Qwen2.5/3 <|im_end|>, <|endoftext|>
-        return false;
-    };
+    bool verify_graph_determinism(int steps, int replays, std::string& err_out) override {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (!engine || !engine->can_run_decode_chain_t1() || engine->decode_graph_while == nullptr) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                "decode_graph_while not captured/ready (can_run=%d, graph=%p)",
+                (engine && engine->can_run_decode_chain_t1()) ? 1 : 0,
+                engine ? static_cast<void*>(engine->decode_graph_while) : nullptr);
+            err_out = buf;
+            return false;
+        }
+        engine->clear_prefix_cache();
+        engine->reset_kv();
+        engine->sample_temperature       = 0.0f;
+        engine->sample_top_k             = 1;
+        engine->sample_top_p             = 1.0f;
+        engine->sample_seed              = 0;
+        engine->sample_presence_penalty  = 0.0f;
+        engine->sample_frequency_penalty = 0.0f;
 
-    auto sample_from_current_logits = [&](const GenerateRequest& req, int pos_offset, float pres_pen, float freq_pen) -> int32_t {
-        const int V = engine->rt.shape.vocab_size;
-        int32_t tok_out = 0;
-        if (req.temperature > 0.0f && req.top_k > 1) {
-            int eff_k = std::min(req.top_k, kernels::kMaxGumbelTopK);
-            kernels::launch_sample_top20_gumbel_248k(
-                engine->rt.scratch.logits,
-                engine->rt.scratch.argmax_blk_val,
-                engine->rt.scratch.argmax_blk_idx,
-                engine->dPosIds + pos_offset,
-                engine->rt.scratch.out_tokens,
-                1, V, eff_k, req.temperature, req.top_p, req.seed, engine->st_main,
-                engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0);
+        const int32_t V = engine->rt.shape.vocab_size;
+        const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
+        std::vector<int32_t> prompt_ids = tok_->encode("Check 11 decode_graph_while determinism");
+        if (prompt_ids.empty()) prompt_ids = {1, 2, 3, 4};
+        for (auto& id : prompt_ids) {
+            if (id < 0 || id >= V) {
+                if (is_synthetic_mini) {
+                    id = ((id % V) + V) % V;
+                } else {
+                    err_out = "Check 11 prompt token out of range for vocab_size=" + std::to_string(V);
+                    return false;
+                }
+            }
+        }
+        const int32_t anchor_tok = engine->prefill_tokens(prompt_ids);
+        const int saved_pos = engine->save_spec_state_gpu();
+
+        std::vector<int32_t> ref_tokens;
+        std::vector<uint32_t> ref_logits_bits(static_cast<size_t>(V), 0u);
+        std::vector<uint32_t> cur_logits_bits(static_cast<size_t>(V), 0u);
+        const auto& sh = engine->rt.shape;
+        const size_t gdn_s_elems = engine->gdn_S.size()
+            * static_cast<size_t>(sh.gdn_v_heads) * sh.gdn_head_dim * sh.gdn_head_dim;
+        std::vector<uint32_t> ref_gdn_bits(gdn_s_elems, 0u);
+        std::vector<uint32_t> cur_gdn_bits(gdn_s_elems, 0u);
+
+        for (int rep = 0; rep < replays; ++rep) {
+            engine->restore_spec_state_gpu(saved_pos);
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
-            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
-        } else if (engine->last_out_was_mapped && engine->h_out_mapped != nullptr) {
-            std::atomic_thread_fence(std::memory_order_acquire);
-            tok_out = engine->h_out_mapped[0];
-        } else {
-            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
+            std::vector<int32_t> cur_tokens;
+            cur_tokens.reserve(static_cast<size_t>(steps));
+            auto cres = engine->run_decode_chain_t1(
+                anchor_tok, steps, /*eos0=*/-1, /*eos1=*/-1,
+                [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
+                    cur_tokens.push_back(tk);
+                    return optc::OptcEngine::ChainStepAction::CONTINUE;
+                });
+            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+            if (static_cast<int>(cur_tokens.size()) != steps || cres.hit_eos || cres.stopped_by_cb ||
+                engine->cur_pos != saved_pos + steps) {
+                char buf[256];
+                std::snprintf(buf, sizeof(buf),
+                    "rep=%d produced %zu tokens (cur_pos=%d, expected %d, eos=%d, stopped=%d)",
+                    rep, cur_tokens.size(), engine->cur_pos, saved_pos + steps,
+                    cres.hit_eos ? 1 : 0, cres.stopped_by_cb ? 1 : 0);
+                err_out = buf;
+                return false;
+            }
+            if (engine->rt.scratch.logits != nullptr) {
+                OPTC_CK(cudaMemcpy(cur_logits_bits.data(), engine->rt.scratch.logits,
+                                   static_cast<size_t>(V) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            }
+            if (gdn_s_elems > 0 && engine->gdn_S_all != nullptr) {
+                OPTC_CK(cudaMemcpy(cur_gdn_bits.data(), engine->gdn_S_all,
+                                   gdn_s_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            }
+            if (rep == 0) {
+                ref_tokens = std::move(cur_tokens);
+                ref_logits_bits = cur_logits_bits;
+                ref_gdn_bits = cur_gdn_bits;
+            } else {
+                if (cur_tokens != ref_tokens) {
+                    err_out = "token sequence mismatch on rep=" + std::to_string(rep);
+                    return false;
+                }
+                size_t diff_bits = 0;
+                for (size_t i = 0; i < ref_logits_bits.size(); ++i) {
+                    if (cur_logits_bits[i] != ref_logits_bits[i]) ++diff_bits;
+                }
+                for (size_t i = 0; i < ref_gdn_bits.size(); ++i) {
+                    if (cur_gdn_bits[i] != ref_gdn_bits[i]) ++diff_bits;
+                }
+                if (diff_bits != 0) {
+                    err_out = "rep=" + std::to_string(rep) + " bitwise drift (diff_bits=" + std::to_string(diff_bits) + " != 0)";
+                    return false;
+                }
+            }
         }
-        return tok_out;
-    };
+        printf("  [PASS 11/11] Wave Z4b decode_graph_while Determinism (%dx %d-step replays, diff_bits=0, host_ple=%d)\n",
+               replays, steps, engine->decode_graph_chain_uses_ple_wait ? 1 : 0);
+        return true;
+    }
 
-    OptcHttpServer* srv_ptr = nullptr;
-    GenerateFn gen_fn = [&](const GenerateRequest& raw_req, TokenCallback cb) -> GenerateStats {
+    void start_background_warmup() override {
+        if (!engine || (deferred_spec_verify_buckets.empty() && deferred_tree_verify_buckets.empty())) {
+            return;
+        }
+        if (deferred_graph_thread_.joinable()) return;
+        deferred_graph_stop_.store(false, std::memory_order_release);
+        deferred_graph_thread_ = std::thread([this]() {
+            OPTC_CK(cudaSetDevice(0));
+            auto run_one = [&](auto fn) -> bool {
+                while (!deferred_graph_stop_.load(std::memory_order_acquire)) {
+                    std::unique_lock<std::mutex> lk(eng_mu, std::try_to_lock);
+                    if (!lk.owns_lock()) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        continue;
+                    }
+                    fn();
+                    return true;
+                }
+                return false;
+            };
+            for (int tb : deferred_spec_verify_buckets) {
+                if (!run_one([&]() {
+                    if (engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
+                        engine->capture_spec_verify_graph(tb);
+                    }
+                })) return;
+            }
+            for (int tb : deferred_tree_verify_buckets) {
+                if (!run_one([&]() {
+                    if (engine->tree_verify_graphs.find(tb) == engine->tree_verify_graphs.end()) {
+                        engine->capture_tree_verify_graph(tb);
+                    }
+                })) return;
+            }
+        });
+    }
+
+    void stop_background_warmup() override {
+        deferred_graph_stop_.store(true, std::memory_order_release);
+        if (deferred_graph_thread_.joinable()) {
+            deferred_graph_thread_.join();
+        }
+    }
+
+    GenerateStats generate(const GenerateRequest& raw_req, TokenCallback cb) override {
+        ITokenizer& tok = *tok_;
         GenerateRequest req = raw_req;
         if (!req.has_temperature) req.temperature = default_temperature;
         if (!req.has_top_p) req.top_p = default_top_p;
         if (!req.has_top_k) req.top_k = default_top_k;
         GenerateStats st;
-        std::string prompt = format_qwen4_chat_prompt(req.messages, req.enable_thinking, req.tools_json);
+        std::string prompt = chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
         auto prompt_ids = tok.encode(prompt);
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
 
-        if (engine) {
-            std::lock_guard<std::mutex> lk(eng_mu);
+        std::lock_guard<std::mutex> lk(eng_mu);
             const int V = engine->rt.shape.vocab_size;
+            const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
+            auto normalize_tok_id = [&](int32_t id) -> int32_t {
+                if (id >= 0 && id < V) return id;
+                if (is_synthetic_mini) return ((id % V) + V) % V;
+                throw std::runtime_error(
+                    "Token ID " + std::to_string(id) + " out of range for model vocab_size=" +
+                    std::to_string(V) + " (tokenizer/model vocab mismatch)");
+            };
             std::vector<int32_t> safe_ids(prompt_ids.size());
             for (size_t i = 0; i < prompt_ids.size(); ++i) {
-                safe_ids[i] = static_cast<int32_t>(prompt_ids[i] % V);
+                safe_ids[i] = normalize_tok_id(prompt_ids[i]);
             }
             if (safe_ids.empty()) safe_ids.push_back(0);
 
@@ -3294,23 +3186,27 @@ int main(int argc, char** argv) {
             }
             auto t_pre1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
-            if (srv_ptr) srv_ptr->note_live_prefill(st.prompt_tokens, st.cache_n);
+            hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
 
             int max_gen = (req.max_tokens > 0) ? req.max_tokens : 64;
             int avail_ctx = engine->max_seq_cap - engine->cur_pos - 2;
             if (avail_ctx < 1) avail_ctx = 1;
             if (max_gen > avail_ctx) max_gen = avail_ctx;
 
-            // Prepare Basalt-compatible `<think>` answer_room & thinking_loop_tokens safeguards
-            std::vector<int32_t> wrap_safe_ids(think_wrap_raw_ids.size());
-            for (size_t i = 0; i < think_wrap_raw_ids.size(); ++i) {
-                wrap_safe_ids[i] = static_cast<int32_t>(think_wrap_raw_ids[i] % V);
+            // Prepare `<think>` answer_room & thinking_loop_tokens safeguards (P1-2: gated on supports_thinking)
+            const bool use_think_wrap = req.enable_thinking && supports_think_ && !think_wrap_str.empty();
+            std::vector<int32_t> wrap_safe_ids;
+            if (use_think_wrap) {
+                wrap_safe_ids.resize(think_wrap_raw_ids.size());
+                for (size_t i = 0; i < think_wrap_raw_ids.size(); ++i) {
+                    wrap_safe_ids[i] = normalize_tok_id(think_wrap_raw_ids[i]);
+                }
             }
-            const int reserve_toks = req.enable_thinking ? compute_answer_room_reserve(max_gen) : 0;
+            const int reserve_toks = use_think_wrap ? compute_answer_room_reserve(max_gen) : 0;
             const int think_budget = (reserve_toks > 0 && max_gen > reserve_toks + static_cast<int>(wrap_safe_ids.size()) + 1)
                 ? (max_gen - reserve_toks - static_cast<int>(wrap_safe_ids.size()))
                 : max_gen;
-            bool in_think = req.enable_thinking;
+            bool in_think = use_think_wrap;
             bool wrap_triggered = false;
             std::string think_tail_text;
 
@@ -3323,7 +3219,7 @@ int main(int argc, char** argv) {
                 std::string piece = tok.decode_token(tid);
                 if (!piece.empty()) {
                     think_tail_text += piece;
-                    if (think_tail_text.find("</think>") != std::string::npos) {
+                    if (!think_close_tag_.empty() && think_tail_text.find(think_close_tag_) != std::string::npos) {
                         in_think = false;
                         think_tail_text.clear();
                     } else if (think_tail_text.size() > 64) {
@@ -3377,8 +3273,8 @@ int main(int argc, char** argv) {
                     for (int32_t wtid : wrap_safe_ids) out_ids.push_back(wtid);
                 }
                 st.completion_tokens += static_cast<int>(wrap_safe_ids.size());
-                if (srv_ptr && !wrap_safe_ids.empty()) {
-                    srv_ptr->add_live_tokens(static_cast<int>(wrap_safe_ids.size()));
+                if (!wrap_safe_ids.empty()) {
+                    hooks_.emit_tokens(static_cast<int>(wrap_safe_ids.size()));
                 }
                 if (any_sam_req) {
                     session_sam.push_tokens(wrap_safe_ids);
@@ -3536,7 +3432,7 @@ int main(int argc, char** argv) {
 
                     auto emit_one = [&](int32_t tid) -> bool {
                         if (is_eos_token(tid, V)) {
-                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                            if (use_think_wrap && in_think && !wrap_triggered) {
                                 need_wrap = true;
                                 wrap_from_eos = true;
                             } else {
@@ -3546,7 +3442,7 @@ int main(int argc, char** argv) {
                         }
                         phase_ids.push_back(tid);
                         ++st.completion_tokens;
-                        if (srv_ptr) srv_ptr->add_live_tokens(1);
+                        hooks_.emit_tokens(1);
                         if (solospec_use_sam) session_sam.push_token(tid);
                         if (req.stream) {
                             std::string piece = tok.decode_token(tid);
@@ -4067,7 +3963,7 @@ int main(int argc, char** argv) {
 
                     auto emit_one = [&](int32_t tid) -> bool {
                         if (is_eos_token(tid, V)) {
-                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                            if (use_think_wrap && in_think && !wrap_triggered) {
                                 need_wrap = true;
                                 wrap_from_eos = true;
                             } else {
@@ -4077,7 +3973,7 @@ int main(int argc, char** argv) {
                         }
                         phase_ids.push_back(tid);
                         ++st.completion_tokens;
-                        if (srv_ptr) srv_ptr->add_live_tokens(1);
+                        hooks_.emit_tokens(1);
                         if (v3_use_sam) session_sam.push_token(tid);
                         if (req.stream) {
                             std::string piece = tok.decode_token(tid);
@@ -4568,7 +4464,7 @@ int main(int argc, char** argv) {
                     // deferred SAM push + SSE decode/callback (strictly overlapped with GPU commit!).
                     auto accept_one_fast = [&](int32_t tid) -> bool {
                         if (is_eos_token(tid, V)) {
-                            if (req.enable_thinking && in_think && !wrap_triggered) {
+                            if (use_think_wrap && in_think && !wrap_triggered) {
                                 need_wrap = true;
                                 wrap_from_eos = true;
                             } else {
@@ -4592,8 +4488,8 @@ int main(int argc, char** argv) {
                     auto push_emitted_sam_and_stats = [&](size_t phase_start_idx) {
                         const size_t phase_end_idx = phase_ids.size();
                         const int emitted_this_round = static_cast<int>(phase_end_idx - phase_start_idx);
-                        if (srv_ptr && emitted_this_round > 0) {
-                            srv_ptr->add_live_tokens(emitted_this_round);
+                        if (emitted_this_round > 0) {
+                            hooks_.emit_tokens(emitted_this_round);
                         }
                         if (dmtp_use_sam) {
                             for (size_t idx = phase_start_idx; idx < phase_end_idx; ++idx) {
@@ -5186,7 +5082,7 @@ int main(int argc, char** argv) {
 
                         // Lever C1 + G2d + Wave Q3 + Wave S2: Exact Causal Confidence Spec Width (TVD=0 sampled + exact greedy B=16!)
                         const int k_use = std::min(
-                            ::choose_dmtp_spec_width(
+                            choose_dmtp_spec_width_local(
                                 dmtp_io.h_drafts_out, dmtp_io.h_dists_out,
                                 eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K),
                             max_spec_drafts);
@@ -5738,7 +5634,7 @@ int main(int argc, char** argv) {
                 bool client_ok = true;
                 for (int32_t tid : phase1_ids) {
                     if (is_eos_token(tid, V)) {
-                        if (req.enable_thinking && in_think && !wrap_triggered) {
+                        if (use_think_wrap && in_think && !wrap_triggered) {
                             need_wrap = true;
                             wrap_from_eos = true;
                         } else {
@@ -5747,7 +5643,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     ++st.completion_tokens;
-                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                    hooks_.emit_tokens(1);
                     if (req.stream) {
                         std::string piece = tok.decode_token(tid);
                         if (stop_filter.push(piece, cb, true, out_text, client_ok)) { hit_user_stop = true; break; }
@@ -5781,7 +5677,7 @@ int main(int argc, char** argv) {
                         for (int32_t tid : phase2_ids) {
                             if (is_eos_token(tid, V)) { hit_eos = true; break; }
                             ++st.completion_tokens;
-                            if (srv_ptr) srv_ptr->add_live_tokens(1);
+                            hooks_.emit_tokens(1);
                             if (req.stream) {
                                 std::string piece = tok.decode_token(tid);
                                 if (stop_filter.push(piece, cb, true, post_text, client_ok)) { hit_user_stop = true; break; }
@@ -5818,7 +5714,7 @@ int main(int argc, char** argv) {
                 bool client_ok = true;
                 while (st.completion_tokens < max_gen && client_ok) {
                     if (is_eos_token(next_tok, V)) {
-                        if (req.enable_thinking && in_think && !wrap_triggered &&
+                        if (use_think_wrap && in_think && !wrap_triggered &&
                             st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
                             engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
                             stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
@@ -5835,7 +5731,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                     ++st.completion_tokens;
-                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                    hooks_.emit_tokens(1);
                     gen_ids.push_back(next_tok);
                     engine->record_generated_tokens(&next_tok, 1);
                     if (req.stream) {
@@ -5880,14 +5776,14 @@ int main(int argc, char** argv) {
                                                 && (engine->sample_presence_penalty == 0.0f)
                                                 && (engine->sample_frequency_penalty == 0.0f);
                         if (can_chain_now) {
-                            const int32_t eos0 = (V >= 248000) ? 248046 : ((V >= 151646) ? 151645 : -1);
-                            const int32_t eos1 = (V >= 248000) ? 248044 : ((V >= 151646) ? 151643 : -1);
+                            const int32_t eos0 = eos0_;
+                            const int32_t eos1 = eos1_;
                             bool need_loop_wrap = false;
                             auto cres = engine->run_decode_chain_t1(
                                 next_tok, chain_steps, eos0, eos1,
                                 [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
                                     ++st.completion_tokens;
-                                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                                    hooks_.emit_tokens(1);
                                     gen_ids.push_back(tk);
                                     if (req.stream) {
                                         std::string piece = tok.decode_token(tk);
@@ -6050,426 +5946,248 @@ int main(int argc, char** argv) {
             }
             fflush(stdout);
             return st;
-        }
-
-        // Fast tokenizer-only loopback fallback when launched without --model
-        if (srv_ptr) srv_ptr->note_live_prefill(st.prompt_tokens, 0);
-        std::string reply = "optc-engine online on " + std::string(prop.name) +
-                            " (prompt_tokens=" + std::to_string(st.prompt_tokens) + ", all 11 sm_120a kernels ready).";
-        auto out_ids = tok.encode(reply);
-        int limit = (req.max_tokens > 0 && req.max_tokens < static_cast<int>(out_ids.size()))
-                        ? req.max_tokens : static_cast<int>(out_ids.size());
-        for (int i = 0; i < limit; ++i) {
-            std::string piece = tok.decode_token(out_ids[i]);
-            ++st.completion_tokens;
-            if (srv_ptr) srv_ptr->add_live_tokens(1);
-            if (!cb(piece)) break;
-        }
-        return st;
-    };
-
-    OptcHttpServer srv(served_model_id, gen_fn, served_arch);
-    srv_ptr = &srv;
-    {
-        const int eff_health_tree = drafter_v3 ? v3_max_nodes
-            : ((solospec && solospec_mode == "2p_tree32") ? solospec_2p_tree_size : spec_tree_size);
-        const int eff_health_sam_k = solospec
-            ? (solospec_use_sam ? solospec_sam_max_k : 0)
-            : (drafter_dmtp ? (dmtp_use_sam ? dmtp_sam_max_k : 0)
-                            : (drafter_v3 ? (v3_use_sam ? sam_max_k : 0) : (sam_enabled ? sam_k : 0)));
-        const char* eff_drafter_arch = drafter_dmtp ? "optc_dmtp_v1"
-            : (drafter_v3 ? "rolling_kv_ar_v3"
-                          : (drafter ? drafter->arch.c_str()
-                                     : (solospec ? "solospec_m3" : "none")));
-        char hbuf[1280];
-        std::snprintf(hbuf, sizeof(hbuf),
-            "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
-            "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
-            "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
-            "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
-            "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d",
-            solospec ? "true" : "false",
-            json_escape(solospec_mode).c_str(),
-            solospec_attn_mode,
-            solospec_attn_mode_name(solospec_attn_mode),
-            solospec_use_litetree ? "true" : "false",
-            solospec_min_ctx,
-            (solospec && drafter_v3 && solospec_supertree) ? "true" : "false",
-            solospec_supertree_depth,
-            drafter_v3 ? "true" : "false",
-            drafter_dmtp ? "true" : "false",
-            json_escape(eff_drafter_arch).c_str(),
-            eff_health_tree,
-            eff_health_sam_k,
-            (engine && engine->use_prefill_skip_head) ? "true" : "false",
-            engine ? engine->prefill_idx_group : 2,
-            static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
-            engine ? engine->loop_depth : 1);
-        srv.set_health_extra_json(hbuf);
-        const std::string gpu_label = std::string(prop.name);
-        const std::string kv_label = k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless");
-        const std::string draft_label = drafter_dmtp
-            ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
-            : (drafter_v3 ? "Arch B 1L AR" : "Plain T=1");
-        const int eff_max_ctx = engine ? engine->max_seq_cap : max_ctx_override;
-        srv.set_telemetry_extra_cb([gpu_label, kv_label, draft_label, eff_max_ctx]() -> std::string {
-            size_t free_b = 0, total_b = 0;
-            cudaMemGetInfo(&free_b, &total_b);
-            const double used_mib = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
-            const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
-            char tb[512];
-            std::snprintf(tb, sizeof(tb),
-                "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
-                "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f",
-                json_escape(gpu_label).c_str(),
-                json_escape(kv_label).c_str(),
-                json_escape(draft_label).c_str(),
-                eff_max_ctx, used_mib, total_mib);
-            return std::string(tb);
-        });
-    }
-    if (!srv.bind_and_listen(host, smoke_test ? 0 : port)) {
-        fprintf(stderr, "[OPTC-SERVER] Failed to bind %s:%d\n", host.c_str(), port);
-        return 1;
     }
 
-    if (smoke_test) {
-        int p = srv.bound_port();
-        printf("[SMOKE] Bound ephemeral loopback port %d (engine=%s) — running live HTTP/SSE checks...\n",
-               p, engine ? served_model_id.c_str() : "tokenizer-only");
-        std::thread thr([&]() { srv.serve_forever(); });
-        struct ServerThreadGuard {
-            OptcHttpServer& srv;
-            std::thread& thr;
-            ~ServerThreadGuard() { srv.stop(); if (thr.joinable()) thr.join(); }
-        } srv_guard{srv, thr};
-
-        auto r1 = http_exchange(p, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        if (r1.find("\"status\":\"ok\"") == std::string::npos) { fprintf(stderr, "FAIL /health: %s\n", r1.c_str()); return 1; }
-        auto r_dash = http_exchange(p, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        if (r_dash.find("PHYLOTIC") == std::string::npos) { fprintf(stderr, "FAIL GET / dashboard\n"); return 1; }
-        auto r_tel = http_exchange(p, "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        if (r_tel.find("\"peak_decode_tps\"") == std::string::npos) { fprintf(stderr, "FAIL /v1/telemetry: %s\n", r_tel.c_str()); return 1; }
-        printf("  [PASS 1/4] GET  /health + GET / dashboard + GET /v1/telemetry -> 200 OK\n");
-
-        auto r2 = http_exchange(p, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        if (r2.find(served_model_id) == std::string::npos) { fprintf(stderr, "FAIL /v1/models: %s\n", r2.c_str()); return 1; }
-        printf("  [PASS 2/4] GET  /v1/models -> 200 OK (%s)\n", served_model_id.c_str());
-
-        std::string b3 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":8,\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Hello Qwen4!\"}]}";
-        auto r3 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b3.size()) + "\r\n\r\n" + b3);
-        if (r3.find("text/event-stream") == std::string::npos || r3.find("[DONE]") == std::string::npos ||
-            (r3.find("\"content\"") == std::string::npos && r3.find("\"reasoning_content\"") == std::string::npos)) {
-            fprintf(stderr, "FAIL OpenAI SSE: %s\n", r3.c_str()); return 1;
+private:
+    int compute_answer_room_reserve(int max_gen) const {
+        if (answer_room_mode == "0" || answer_room_mode == "off" || max_gen < 32) return 0;
+        if (answer_room_mode == "auto") {
+            return std::min(std::max(512, max_gen / 4), max_gen / 2);
         }
-        printf("  [PASS 3/4] POST /v1/chat/completions (OpenAI SSE stream) -> 200 OK\n");
+        int n = std::atoi(answer_room_mode.c_str());
+        if (n <= 0) return 0;
+        return std::min(n, max_gen / 2);
+    }
 
-        std::string b4 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":8,\"stream\":true,\"system\":\"You are concise.\",\"messages\":[{\"role\":\"user\",\"content\":\"Ping\"}]}";
-        auto r4 = http_exchange(p, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b4.size()) + "\r\n\r\n" + b4);
-        if (r4.find("event: message_start") == std::string::npos || r4.find("event: content_block_delta") == std::string::npos || r4.find("event: message_stop") == std::string::npos) {
-            fprintf(stderr, "FAIL Anthropic SSE: %s\n", r4.c_str()); return 1;
+    static bool detect_thinking_loop(const std::vector<int32_t>& ids, int win_toks) {
+        if (win_toks <= 0 || static_cast<int>(ids.size()) < win_toks) return false;
+        const int n = static_cast<int>(ids.size());
+        const int w = std::min(win_toks, 512);
+        const int max_p = std::min(128, w / 3);
+        for (int p = 1; p <= max_p; ++p) {
+            const int need = std::min(w, std::max(48, p * 4));
+            if (n < need + p) continue;
+            bool match = true;
+            for (int k = 1; k <= need; ++k) {
+                if (ids[n - k] != ids[n - k - p]) { match = false; break; }
+            }
+            if (match) return true;
         }
-        printf("  [PASS 4/5] POST /v1/messages (Anthropic SSE stream) -> 200 OK\n");
-
-        // P0 Regression Gate: Cold vs Warm Prefix-Cache-Hit exact token-for-token parity (non-streaming JSON)!
-        std::string b5 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cache exactness check alpha beta gamma\"}]}";
-        auto r5_cold = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
-        auto r5_warm = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
-        if (r5_cold.find("200 OK") == std::string::npos || r5_warm.find("200 OK") == std::string::npos ||
-            r5_cold.find("\"timings\":{") == std::string::npos ||
-            (engine && r5_warm.find("\"cached_tokens\":0") != std::string::npos) ||
-            strip_timings_from_http_body(r5_cold) != strip_timings_from_http_body(r5_warm)) {
-            fprintf(stderr, "FAIL Prefix-Cache Hit Exactness!\n  COLD: %s\n  WARM: %s\n", r5_cold.c_str(), r5_warm.c_str());
-            return 1;
+        if (w >= 72) {
+            constexpr int P = 24;
+            int hits = 1;
+            const int start = n - w;
+            for (int pos = n - 2 * P; pos >= start; --pos) {
+                if (ids[pos] != ids[n - P] || ids[pos + P - 1] != ids[n - 1]) continue;
+                bool eq = true;
+                for (int k = 1; k < P - 1; ++k) {
+                    if (ids[pos + k] != ids[n - P + k]) { eq = false; break; }
+                }
+                if (eq) {
+                    ++hits;
+                    pos -= (P - 1);
+                    if (hits >= 3) return true;
+                }
+            }
         }
-        printf("  [PASS 5/8] Prefix-Cache Cold vs Warm Hit -> 100%% IDENTICAL output (+timings present)\n");
-
-        // Bucket B Strike 4B: Recursive-descent JSON parser unit + live HTTP checks
         {
-            const std::string tricky_json =
-                "{\"model\":\"m\",\"max_tokens\":12,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":20,\"seed\":42,"
-                "\"system\":[{\"type\":\"text\",\"text\":\"SysA \"},{\"type\":\"text\",\"text\":\"SysB\"}],"
-                "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Code: {\\\"role\\\":\\\"assistant\\\",\\\"content\\\":\\\"FAKE\\\"}\"},{\"type\":\"text\",\"text\":\" + end\"}]}]}";
-            auto parsed = OptcHttpServer::parse_request_json(tricky_json, "def");
-            if (parsed.messages.size() != 2 ||
-                parsed.messages[0].role != "system" || parsed.messages[0].content != "SysA SysB" ||
-                parsed.messages[1].role != "user" ||
-                parsed.messages[1].content != "Code: {\"role\":\"assistant\",\"content\":\"FAKE\"} + end" ||
-                parsed.seed != 42 || parsed.top_k != 20) {
-                fprintf(stderr, "FAIL JSON parser unit test (msgs=%zu, sys='%s', usr='%s')\n",
-                        parsed.messages.size(),
-                        parsed.messages.size() > 0 ? parsed.messages[0].content.c_str() : "",
-                        parsed.messages.size() > 1 ? parsed.messages[1].content.c_str() : "");
-                return 1;
+            constexpr int P16 = 16;
+            const int w16 = std::min(n, std::max(w, 512));
+            if (w16 >= 4 * P16) {
+                int hits = 1;
+                const int start = n - w16;
+                for (int pos = n - 2 * P16; pos >= start; --pos) {
+                    if (ids[pos] != ids[n - P16] || ids[pos + P16 - 1] != ids[n - 1]) continue;
+                    bool eq = true;
+                    for (int k = 1; k < P16 - 1; ++k) {
+                        if (ids[pos + k] != ids[n - P16 + k]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        ++hits;
+                        pos -= (P16 - 1);
+                        if (hits >= 4) return true;
+                    }
+                }
             }
-            auto r6 = http_exchange(p, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(tricky_json.size()) + "\r\n\r\n" + tricky_json);
-            if (r6.find("200 OK") == std::string::npos || r6.find("\"type\":\"message\"") == std::string::npos) {
-                fprintf(stderr, "FAIL Anthropic content-block array HTTP test: %s\n", r6.c_str());
-                return 1;
-            }
-            printf("  [PASS 6/8] Anthropic content-block array + embedded role/content JSON -> 200 OK\n");
         }
+        return false;
+    }
 
-        // HTTP hardening: chunked -> 501, >32MiB Content-Length -> 413, malformed Content-Length -> 400,
-        // invalid JSON -> 400, truncated EOF body -> 400, X-Content-Length must NOT collide!
-        {
-            auto r_chunked = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-            auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n");
-            auto r_bad_cl  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc123\r\n\r\n");
-            auto r_bad_js  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{notjson}");
-            auto r_trunc   = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\n\r\n{\"model\":\"m\"}", /*half_close_tx=*/true);
-            auto r_xhdr    = http_exchange(p, "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Content-Length: 999999999\r\nX-Transfer-Encoding: chunked\r\n\r\n");
-            if (r_chunked.find("501") == std::string::npos || r_big.find("413") == std::string::npos ||
-                r_bad_cl.find("400") == std::string::npos  || r_bad_js.find("400") == std::string::npos ||
-                r_trunc.find("400") == std::string::npos   || r_xhdr.find("200 OK") == std::string::npos) {
-                fprintf(stderr, "FAIL HTTP hardening!\n  chunked='%s'\n  big='%s'\n  bad_cl='%s'\n  bad_js='%s'\n  trunc='%s'\n  xhdr='%s'\n",
-                        r_chunked.c_str(), r_big.c_str(), r_bad_cl.c_str(), r_bad_js.c_str(), r_trunc.c_str(), r_xhdr.c_str());
-                return 1;
-            }
-            printf("  [PASS 7/9] HTTP Hardening (chunked->501, >32MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
+    bool is_eos_token(int32_t tid, int /*V*/) const noexcept {
+        for (int32_t e : resolved_eos_ids_) {
+            if (tid == e) return true;
         }
+        return false;
+    }
 
-        // Bucket B Strike 1: Sampled speculative decode check (verifies temp/seed propagation under --drafter / --sam!)
-        if (engine) {
-            std::string bs1 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":101,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
-            std::string bs2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":909,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
-            auto rs1a = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs1.size()) + "\r\n\r\n" + bs1);
-            auto rs1b = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs1.size()) + "\r\n\r\n" + bs1);
-            auto rs2  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs2.size()) + "\r\n\r\n" + bs2);
-            if (rs1a.find("200 OK") == std::string::npos || rs1b.find("200 OK") == std::string::npos ||
-                strip_timings_from_http_body(rs1a) != strip_timings_from_http_body(rs1b)) {
-                fprintf(stderr, "FAIL Sampled determinism (same seed mismatch)!\n  A: %s\n  B: %s\n", rs1a.c_str(), rs1b.c_str());
-                return 1;
-            }
-            if (strip_timings_from_http_body(rs1a) == strip_timings_from_http_body(rs2)) {
-                fprintf(stderr, "FAIL Sampled seed sensitivity (seed=101 and seed=909 returned identical output -> sampling ignored)!\n");
-                return 1;
-            }
-            printf("  [PASS 8/9] Sampled Decode (seed=101 deterministic + seed=909 distinct, drafter=%s)\n",
-                   drafter_dmtp ? "DMTP" : (drafter_v3 ? "V3-AR" : (drafter ? "ON" : "OFF")));
-
-            // P0 Regression Check 9: Cross-request / Cross-temperature isolation!
-            // (a) Request A (temp=1.2, top_k=20) populates prefix_cache for fresh Prompt P_cached AND leaves sample_* dirty.
-            // (b) Request B1 (same prompt P_cached, temp=0.0 -> cache HIT) MUST match clean cold greedy 100%!
-            // (c) Request B2 (different uncached prompt P_uncached, temp=0.0 -> cache MISS right after temp=1.2) MUST match clean cold greedy 100%!
-            // (d) Oversized prompt (> max_seq_cap) MUST return HTTP 400 cleanly without crashing the server!
-            std::string p_cached_hi   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":777,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
-            std::string p_cached_gr   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
-            std::string p_uncached_gr = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp uncached isolation omega\"}]}";
-
-            auto r_seed_cache = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_hi.size()) + "\r\n\r\n" + p_cached_hi);
-            auto r_b1_hit     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_gr.size()) + "\r\n\r\n" + p_cached_gr);
-            (void)http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_hi.size()) + "\r\n\r\n" + p_cached_hi);
-            auto r_b2_miss    = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_uncached_gr.size()) + "\r\n\r\n" + p_uncached_gr);
-
-            // Compare both against clean cold greedy (cleared prefix_cache & clean greedy state!)
-            {
-                std::lock_guard<std::mutex> lk(eng_mu);
-                engine->clear_prefix_cache();
-                engine->sample_temperature = 0.0f; engine->sample_top_k = 1; engine->sample_top_p = 1.0f; engine->sample_seed = 0;
-            }
-            auto r_b1_clean = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_cached_gr.size()) + "\r\n\r\n" + p_cached_gr);
-            auto r_b2_clean = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(p_uncached_gr.size()) + "\r\n\r\n" + p_uncached_gr);
-            if (r_seed_cache.find("200 OK") == std::string::npos ||
-                strip_timings_from_http_body(r_b1_hit) != strip_timings_from_http_body(r_b1_clean) ||
-                strip_timings_from_http_body(r_b2_miss) != strip_timings_from_http_body(r_b2_clean)) {
-                fprintf(stderr, "FAIL P0 Cross-Temp Isolation!\n  B1_HIT:   %s\n  B1_CLEAN: %s\n  B2_MISS:  %s\n  B2_CLEAN: %s\n",
-                        r_b1_hit.c_str(), r_b1_clean.c_str(), r_b2_miss.c_str(), r_b2_clean.c_str());
-                return 1;
-            }
-            // Oversized prompt (> max_seq_cap) -> HTTP 400 (no crash!)
-            std::string huge_txt;
-            huge_txt.reserve(static_cast<size_t>(engine->max_seq_cap) * 8);
-            for (int i = 0; i < engine->max_seq_cap + 64; ++i) huge_txt += " word";
-            std::string b_over = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":4,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"" + huge_txt + "\"}]}";
-            auto r_over = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b_over.size()) + "\r\n\r\n" + b_over);
-            if (r_over.find("400") == std::string::npos) {
-                fprintf(stderr, "FAIL Oversized prompt exception guard: expected 400, got '%s'\n", r_over.c_str());
-                return 1;
-            }
-            // Verify K8V8-only / K4V4-only snapshot allocated 0 BF16 host bytes when enabled!
-            if (engine->k8v8_only_kv || engine->k4v4_only_kv) {
-                std::lock_guard<std::mutex> lk(eng_mu);
-                engine->wait_prefix_archive_done();
-                for (const auto& kv : engine->prefix_cache) {
-                    if (kv.second && (kv.second->qsa_k_host.capacity() != 0 || kv.second->qsa_v_host.capacity() != 0)) {
-                        fprintf(stderr, "FAIL K8V8-only PrefixSnapshot leaked BF16 host capacity (%zu / %zu)!\n",
-                                kv.second->qsa_k_host.capacity(), kv.second->qsa_v_host.capacity());
-                        return 1;
-                    }
-                }
-            }
-            printf("  [PASS 9/10] Cross-Temp Isolation (cached+uncached greedy exact) + Oversized->400 + K8V8-Snap-0-Leak\n");
-
-            // Commit 6 Win 2 Regression Check 10: presence_penalty sensitivity + Basalt `<think>` answer_room wrap-up!
-            {
-                std::string bp0 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":0.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
-                std::string bp2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":2.0,\"frequency_penalty\":1.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
-                auto rp0 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp0.size()) + "\r\n\r\n" + bp0);
-                auto rp2 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp2.size()) + "\r\n\r\n" + bp2);
-                if (rp0.find("200 OK") == std::string::npos || rp2.find("200 OK") == std::string::npos ||
-                    strip_timings_from_http_body(rp0) == strip_timings_from_http_body(rp2)) {
-                    fprintf(stderr, "FAIL presence/frequency penalty check!\n  P0: %s\n  P2: %s\n", rp0.c_str(), rp2.c_str());
-                    return 1;
-                }
-                // Answer-room wrap-up test: max_tokens=64 with enable_thinking=true MUST inject wrap phrase & emit non-empty `content` (not c_len=0)!
-                std::string bar = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Answer room wrap test\"}]}";
-                auto rar = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bar.size()) + "\r\n\r\n" + bar);
-                if (rar.find("200 OK") == std::string::npos ||
-                    rar.find("I have thought about this long enough") == std::string::npos ||
-                    rar.find("\"content\":\"\"") != std::string::npos) {
-                    fprintf(stderr, "FAIL answer_room <think> wrap-up check! resp='%s'\n", rar.c_str());
-                    return 1;
-                }
-                printf("  [PASS 10/11] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
-            }
-
-            // Phase 0 Check 11: 10x `decode_graph_while` determinism (`diff_bits == 0` on identical KV state)!
-            {
-                std::lock_guard<std::mutex> lk(eng_mu);
-                if (!engine->can_run_decode_chain_t1() || engine->decode_graph_while == nullptr) {
-                    fprintf(stderr, "FAIL Check 11: decode_graph_while not captured/ready (can_run=%d, graph=%p)\n",
-                            engine->can_run_decode_chain_t1() ? 1 : 0,
-                            static_cast<void*>(engine->decode_graph_while));
-                    return 1;
-                }
-                engine->clear_prefix_cache();
-                engine->reset_kv();
-                engine->sample_temperature = 0.0f;
-                engine->sample_top_k = 1;
-                engine->sample_top_p = 1.0f;
-                engine->sample_seed = 0;
-                engine->sample_presence_penalty = 0.0f;
-                engine->sample_frequency_penalty = 0.0f;
-
-                const int32_t V = engine->rt.shape.vocab_size;
-                std::vector<int32_t> prompt_ids = tok.encode("Check 11 decode_graph_while determinism");
-                if (prompt_ids.empty()) prompt_ids = {1, 2, 3, 4};
-                for (auto& id : prompt_ids) {
-                    if (id < 0 || id >= V) id = ((id % V) + V) % V;
-                }
-                const int32_t anchor_tok = engine->prefill_tokens(prompt_ids);
-                const int saved_pos = engine->save_spec_state_gpu();
-
-                constexpr int kWhileReps = 10;
-                constexpr int kWhileSteps = 12;
-                std::vector<int32_t> ref_tokens;
-                std::vector<uint32_t> ref_logits_bits(static_cast<size_t>(V), 0u);
-                std::vector<uint32_t> cur_logits_bits(static_cast<size_t>(V), 0u);
-                const auto& sh = engine->rt.shape;
-                const size_t gdn_s_elems = engine->gdn_S.size()
-                    * static_cast<size_t>(sh.gdn_v_heads) * sh.gdn_head_dim * sh.gdn_head_dim;
-                std::vector<uint32_t> ref_gdn_bits(gdn_s_elems, 0u);
-                std::vector<uint32_t> cur_gdn_bits(gdn_s_elems, 0u);
-
-                for (int rep = 0; rep < kWhileReps; ++rep) {
-                    engine->restore_spec_state_gpu(saved_pos);
-                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                    std::vector<int32_t> cur_tokens;
-                    cur_tokens.reserve(kWhileSteps);
-                    auto cres = engine->run_decode_chain_t1(
-                        anchor_tok, kWhileSteps, /*eos0=*/-1, /*eos1=*/-1,
-                        [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
-                            cur_tokens.push_back(tk);
-                            return optc::OptcEngine::ChainStepAction::CONTINUE;
-                        });
-                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                    if (static_cast<int>(cur_tokens.size()) != kWhileSteps || cres.hit_eos || cres.stopped_by_cb ||
-                        engine->cur_pos != saved_pos + kWhileSteps) {
-                        fprintf(stderr, "FAIL Check 11: rep=%d produced %zu tokens (cur_pos=%d, expected %d, eos=%d, stopped=%d)\n",
-                                rep, cur_tokens.size(), engine->cur_pos, saved_pos + kWhileSteps,
-                                cres.hit_eos ? 1 : 0, cres.stopped_by_cb ? 1 : 0);
-                        return 1;
-                    }
-                    if (engine->rt.scratch.logits != nullptr) {
-                        OPTC_CK(cudaMemcpy(cur_logits_bits.data(), engine->rt.scratch.logits,
-                                           static_cast<size_t>(V) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-                    }
-                    if (gdn_s_elems > 0 && engine->gdn_S_all != nullptr) {
-                        OPTC_CK(cudaMemcpy(cur_gdn_bits.data(), engine->gdn_S_all,
-                                           gdn_s_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
-                    }
-                    if (rep == 0) {
-                        ref_tokens = std::move(cur_tokens);
-                        ref_logits_bits = cur_logits_bits;
-                        ref_gdn_bits = cur_gdn_bits;
-                    } else {
-                        if (cur_tokens != ref_tokens) {
-                            fprintf(stderr, "FAIL Check 11: token sequence mismatch on rep=%d!\n", rep);
-                            return 1;
-                        }
-                        size_t diff_bits = 0;
-                        for (size_t i = 0; i < ref_logits_bits.size(); ++i) {
-                            if (cur_logits_bits[i] != ref_logits_bits[i]) ++diff_bits;
-                        }
-                        for (size_t i = 0; i < ref_gdn_bits.size(); ++i) {
-                            if (cur_gdn_bits[i] != ref_gdn_bits[i]) ++diff_bits;
-                        }
-                        if (diff_bits != 0) {
-                            fprintf(stderr, "FAIL Check 11: rep=%d bitwise drift (diff_bits=%zu != 0)!\n", rep, diff_bits);
-                            return 1;
-                        }
-                    }
-                }
-                printf("  [PASS 11/11] Wave Z4b decode_graph_while Determinism (10x %d-step replays, diff_bits=0, host_ple=%d)\n",
-                       kWhileSteps, engine->decode_graph_chain_uses_ple_wait ? 1 : 0);
-            }
+    int32_t sample_from_current_logits(const GenerateRequest& req, int pos_offset, float pres_pen, float freq_pen) {
+        const int V = engine->rt.shape.vocab_size;
+        int32_t tok_out = 0;
+        if (req.temperature > 0.0f && req.top_k > 1) {
+            int eff_k = std::min(req.top_k, kernels::kMaxGumbelTopK);
+            kernels::launch_sample_top20_gumbel_248k(
+                engine->rt.scratch.logits,
+                engine->rt.scratch.argmax_blk_val,
+                engine->rt.scratch.argmax_blk_idx,
+                engine->dPosIds + pos_offset,
+                engine->rt.scratch.out_tokens,
+                1, V, eff_k, req.temperature, req.top_p, req.seed, engine->st_main,
+                engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0);
+            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
+        } else if (engine->last_out_was_mapped && engine->h_out_mapped != nullptr) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            tok_out = engine->h_out_mapped[0];
         } else {
-            printf("  [PASS 8/11] Sampled Decode check skipped (tokenizer-only mode)\n");
-            printf("  [PASS 9/11] Cross-Temp Isolation check skipped (tokenizer-only mode)\n");
-            printf("  [PASS 10/11] Quality Parity Rails check skipped (tokenizer-only mode)\n");
-            printf("  [PASS 11/11] Wave Z4b decode_graph_while Determinism skipped (tokenizer-only mode)\n");
+            OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
         }
-
-        srv.stop();
-        if (thr.joinable()) thr.join();
-        printf("[PASS] Milestone M6 `optc_server.exe`: ALL 11 OpenAI + Anthropic + JSON + Hardening + Prefix-Cache + Sampling + Isolation + Quality-Rails + WHILE-Determinism checks verified live (%s)!\n",
-               engine ? "REAL GPU OptcEngine" : "tokenizer-only");
-        return 0;
+        return tok_out;
     }
 
-    // Wave T1: Capture deferred wide/rare verify graphs cleanly in the background while server is idle
-    // (uses try_to_lock on `eng_mu` so active HTTP requests are never blocked or contended!).
-    std::atomic<bool> deferred_graph_stop{false};
-    std::thread deferred_graph_thread;
-    if (engine && (!deferred_spec_verify_buckets.empty() || !deferred_tree_verify_buckets.empty())) {
-        deferred_graph_thread = std::thread([&]() {
-            OPTC_CK(cudaSetDevice(0));
-            auto run_one = [&](auto fn) -> bool {
-                while (!deferred_graph_stop.load(std::memory_order_acquire)) {
-                    std::unique_lock<std::mutex> lk(eng_mu, std::try_to_lock);
-                    if (!lk.owns_lock()) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                        continue;
-                    }
-                    fn();
-                    return true;
-                }
-                return false;
-            };
-            for (int tb : deferred_spec_verify_buckets) {
-                if (!run_one([&]() {
-                    if (engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
-                        engine->capture_spec_verify_graph(tb);
-                    }
-                })) return;
-            }
-            for (int tb : deferred_tree_verify_buckets) {
-                if (!run_one([&]() {
-                    if (engine->tree_verify_graphs.find(tb) == engine->tree_verify_graphs.end()) {
-                        engine->capture_tree_verify_graph(tb);
-                    }
-                })) return;
-            }
-        });
-    }
+    ServerConfig cfg_;
+    std::shared_ptr<ITokenizer> tok_;
+    std::shared_ptr<const IChatTemplate> chat_tmpl_;
+    ModelShape shape_;
+    cudaDeviceProp prop_{};
+    RunnerInfo info_;
+    std::string health_extra_json_;
+    LiveTelemetryHooks hooks_;
 
-    printf("[PHYLOTIC] Listening on http://%s:%d\n"
-           "           Live Telemetry Dashboard : http://%s:%d/\n"
-           "           OpenAI / Anthropic APIs  : /v1/chat/completions | /v1/messages | /v1/telemetry\n",
-           host.c_str(), srv.bound_port(), host.c_str(), srv.bound_port());
-    srv.serve_forever();
-    deferred_graph_stop.store(true, std::memory_order_release);
-    if (deferred_graph_thread.joinable()) deferred_graph_thread.join();
-    return 0;
+    // Config mirrors matching original local names in Qwen4 hot paths
+    std::string model_path;
+    std::string drafter_path;
+    std::string drafter_v3_path;
+    std::string drafter_dmtp_path;
+    std::string solospec_lora_path;
+    std::string solospec_mode;
+    bool solospec_mode_explicit = false;
+    int solospec_min_ctx = 2048;
+    int solospec_attn_mode = 0;
+    bool solospec_litetree_opt = true;
+    bool solospec_litetree_explicit = false;
+    bool solospec_soft_carry = true;
+    int solospec_shared_topk = 0;
+    bool solospec_greedy_only = false;
+    bool solospec_supertree = false;
+    int solospec_supertree_depth = 3;
+    float solospec_supertree_alpha = 0.65f;
+    std::string ple_path;
+    std::string ple_df11_path;
+    bool ple_int4 = true;
+    size_t ple_vram_cache_mb = 0;
+    bool sam_enabled = false;
+    bool no_sam = false;
+    bool sam_tail_only = false;
+    int sam_k = 8;
+    bool sam_k_explicit = false;
+    int sam_max_k = 15;
+    bool sam_max_k_explicit = false;
+    int sam_min_match = 3;
+    bool sam_min_match_explicit = false;
+    int sam_max_ext = 4;
+    int sam_prefix_min_match = 4;
+    bool sam_prefix_min_match_explicit = false;
+    int spec_tree_size = 16;
+    bool spec_tree_size_explicit = false;
+    int v3_max_depth = 10;
+    int v3_beam_width = 4;
+    int v3_max_nodes = 16;
+    bool v3_max_nodes_explicit = false;
+    int v3_min_k = 2;
+    float v3_conf_thresh = 0.35f;
+    bool v3_overlap_ingest = true;
+    bool v3_gpu_tree = true;
+    bool v3_greedy_only = false;
+    bool v3_archb_chain_env = true;
+    int v3_archb_depth = 6;
+    bool v3_stoch_chain = true;
+    float v3_archb_draft_temp = 0.0f;
+    float v3_archb_conf_thresh = 0.0f;
+    bool v3_use_archb_chain = false;
+    int prefill_skip_head_override = -1;
+    int prefill_idx_group_override = 0;
+    bool hc_nvfp4_2t_mask_override_set = false;
+    uint64_t hc_nvfp4_2t_mask_override = 0;
+    int max_ctx_override = 0;
+    int vram_mb_override = 0;
+    int prefill_chunk_override = 0;
+    bool k8v8_only_kv = false;
+    bool k8v8_only_explicit_off = false;
+    bool k4v4_only_kv = false;
+    bool cold_kv_enabled = false;
+    int cold_kv_hot_blocks = 0;
+    bool lsa_indexer_enabled = false;
+    std::string defect_kidx_codebook_path;
+    bool smoke_test = false;
+    int k_draft_override = 0;
+    float default_temperature = 0.70f;
+    float default_top_p = 0.95f;
+    int default_top_k = 20;
+    float default_presence_penalty = 0.0f;
+    float default_frequency_penalty = 0.0f;
+    float default_repetition_penalty = 1.0f;
+    std::string answer_room_mode = "auto";
+    int thinking_loop_tokens = 384;
+    std::string loop_dir;
+    int loop_depth = 1;
+    std::string model_id_override;
+
+    std::vector<int> deferred_spec_verify_buckets;
+    std::vector<int> deferred_tree_verify_buckets;
+
+    std::unique_ptr<OptcEngine> engine;
+    std::unique_ptr<Stage3Drafter> drafter;
+    std::unique_ptr<RollingKvArDrafterV3> drafter_v3;
+    std::unique_ptr<OptcDmtpDrafter> drafter_dmtp;
+    std::unique_ptr<SoloSpecM3Adapter> solospec;
+    DmtpStepIo dmtp_io;
+    std::unordered_map<uint64_t, std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_cache;
+    std::vector<uint64_t> dmtp_prefix_lru;
+    std::vector<std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_recycle;
+    static constexpr size_t kMaxDmtpPrefixCache = 4;
+    InplaceDmtpPrefixEntry inplace_dmtp_prefix;
+    MappedTopKDistBuf sampled_topk_buf;
+    bool v3_use_sam = false;
+    bool dmtp_use_sam = false;
+    int dmtp_sam_max_k = 63;
+    int dmtp_sam_min_match = 8;
+    int dmtp_tail_hook_max_T = 0;
+    bool solospec_use_sam = false;
+    int solospec_sam_max_k = 0;
+    int solospec_sam_min_match = 6;
+    bool solospec_use_litetree = false;
+    int solospec_bd = 15;
+    int solospec_2p_tree_size = 32;
+    SessionSam session_sam;
+    int drafter_eff_k = 0;
+    std::mutex eng_mu;
+    std::string served_model_id;
+    std::string served_arch;
+
+    std::vector<int32_t> resolved_eos_ids_;
+    int32_t eos0_ = -1;
+    int32_t eos1_ = -1;
+    bool supports_think_ = true;
+    std::string think_close_tag_;
+    std::string think_wrap_str;
+    std::vector<int32_t> think_wrap_raw_ids;
+    int32_t think_end_tok = -1;
+
+    std::atomic<bool> deferred_graph_stop_{false};
+    std::thread deferred_graph_thread_;
+};
+
+} // namespace
+
+std::unique_ptr<IModelRunner> create_qwen4_runner(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> tok,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> chat_tmpl,
+    const ParsedModelMeta& parsed_meta)
+{
+    return std::make_unique<Qwen4Runner>(
+        cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), parsed_meta);
 }
+
+} // namespace optc

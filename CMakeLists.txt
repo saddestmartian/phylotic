@@ -18,7 +18,9 @@ set(CMAKE_CUDA_ARCHITECTURES "${CUDA_ARCH}")
 find_package(CUDAToolkit REQUIRED)
 
 add_executable(phylotic-server
-    src/phylotic_server.cu
+    src/phylotic_server.cpp
+    src/runners/runner_factory.cpp
+    src/runners/qwen4_runner.cu
 )
 
 set_target_properties(phylotic-server PROPERTIES
@@ -119,6 +121,27 @@ if(PHYLOTIC_BUILD_TESTS)
         $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
     )
 
+    add_executable(test_runner_seam
+        tests/test_runner_seam.cpp
+        src/runners/runner_factory.cpp
+    )
+    target_include_directories(test_runner_seam PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_options(test_runner_seam PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+    )
+    target_link_libraries(test_runner_seam PRIVATE
+        $<$<PLATFORM_ID:Windows>:ws2_32>
+        $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+    )
+    add_test(NAME test_runner_seam
+        COMMAND $<TARGET_FILE:test_runner_seam>
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_tokenizer.json"
+    )
+    set_tests_properties(test_runner_seam PROPERTIES LABELS "cpu")
+
     add_executable(test_sampled_spec_exactness tests/test_sampled_spec_exactness.cu)
     set_target_properties(test_sampled_spec_exactness PROPERTIES
         CUDA_SEPARABLE_COMPILATION OFF
@@ -196,7 +219,7 @@ if(PHYLOTIC_BUILD_TESTS)
             list(APPEND _ptxas_nvcc_args "-Xcompiler" "/MT /EHsc /utf-8 /bigobj")
         endif()
         list(APPEND _ptxas_nvcc_args
-            "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/phylotic_server.cu"
+            "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/qwen4_runner.cu"
             "-o" "${CMAKE_BINARY_DIR}/phylotic_ptxas_probe.o"
         )
         add_custom_command(
@@ -207,7 +230,7 @@ if(PHYLOTIC_BUILD_TESTS)
                 "${CMAKE_CUDA_COMPILER}"
                 ${_ptxas_nvcc_args}
             DEPENDS
-                "${CMAKE_CURRENT_SOURCE_DIR}/src/phylotic_server.cu"
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/qwen4_runner.cu"
                 ${PHYLOTIC_PTXAS_HEADERS}
             COMMENT "Capturing nvcc -Xptxas=-v report -> ${PHYLOTIC_PTXAS_LOG}"
             VERBATIM

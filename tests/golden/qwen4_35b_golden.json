@@ -15,11 +15,12 @@
     "server_flags": {
       "plain": [
         "--max-ctx",
-        "16384"
+        "8192"
       ],
       "dmtp": [
         "--max-ctx",
-        "16384"
+        "16384",
+        "--k8v8-only-kv"
       ],
       "prefill": [
         "--max-ctx",
@@ -83,7 +84,7 @@
       "top_p": 1.0,
       "seed": 42,
       "enable_thinking": false,
-      "expected_sha256": null
+      "expected_sha256": "443f9024f668d8662aa8ee3ff8601bdc8464b4e02cc4da47ddc9fa532e0641ec"
     },
     {
       "id": "42",
@@ -130,7 +131,7 @@
         "top_p": 1.0,
         "seed": 101,
         "max_tokens": 256,
-        "enable_thinking": false,
+        "enable_thinking": true,
         "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
       },
       {
@@ -141,7 +142,7 @@
         "top_p": 0.95,
         "seed": 202,
         "max_tokens": 256,
-        "enable_thinking": false,
+        "enable_thinking": true,
         "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
       },
       {
@@ -152,7 +153,7 @@
         "top_p": 1.0,
         "seed": 101,
         "max_tokens": 256,
-        "enable_thinking": false,
+        "enable_thinking": true,
         "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
       }
     ],
