@@ -1051,4 +1051,89 @@ inline void launch_sample_top20_extract_dist_248k_dev(
         blk_val_scratch, blk_idx_scratch, out_dist, V, d_params);
 }
 
+// ============================================================================
+// Wave Z4b (W-1): Depth-2 Pre-Queued Self-Chained Decode Control Kernels (0B Spills!)
+//   - `chain_init_kernel`: pass-by-value single-launch setup (0 H2D DMA!)
+//   - `chain_cond_gate_kernel`: reads `d_ctrl->active`, drives CUDA 12.4+ IF conditional node
+//   - `chain_epilogue_advance_kernel`: advances `dTokIn`/`dPosIds`/`ple_target_seq` on-device,
+//     clears `d_ctrl->active` on EOS so already-queued next graph skips body with 0 state mutation,
+//     and publishes output token to mapped host slot LAST via `st.release.sys.global.s32`!
+// ============================================================================
+struct ChainControlDevice {
+    int32_t  active;            // 1 = run conditional body, 0 = EOS reached -> skip body!
+    int32_t  eos0;              // primary EOS token ID (-1 if none)
+    int32_t  eos1;              // secondary EOS token ID (-1 if none)
+    int32_t  vocab_size;        // V
+    uint64_t ple_target_seq[2]; // per-slot expected host PLE ready seq (+= 2 in epilogue)
+    uint32_t steps_executed;    // exact count of conditional bodies executed in chain
+    uint32_t pad0;
+};
+
+__global__ void chain_init_kernel(
+    ChainControlDevice* __restrict__ d_ctrl,
+    SampleParamsDevice* __restrict__ d_sp,
+    int32_t*            __restrict__ d_tok_in,
+    int32_t*            __restrict__ d_pos_ids,
+    SampleParamsDevice sp_val,
+    int32_t first_tok,
+    int32_t first_pos,
+    int32_t eos0,
+    int32_t eos1,
+    int32_t vocab_size,
+    uint64_t seq0,
+    uint64_t seq1
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        d_ctrl->active            = 1;
+        d_ctrl->eos0              = eos0;
+        d_ctrl->eos1              = eos1;
+        d_ctrl->vocab_size        = vocab_size;
+        d_ctrl->ple_target_seq[0] = seq0;
+        d_ctrl->ple_target_seq[1] = seq1;
+        d_ctrl->steps_executed    = 0u;
+        d_ctrl->pad0              = 0u;
+        if (d_sp != nullptr)      *d_sp = sp_val;
+        if (d_tok_in != nullptr)  *d_tok_in = first_tok;
+        if (d_pos_ids != nullptr) *d_pos_ids = first_pos;
+    }
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+__global__ void chain_cond_gate_kernel(
+    const int32_t* __restrict__ d_active,
+    cudaGraphConditionalHandle cond_handle
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const unsigned int run = (*d_active != 0) ? 1u : 0u;
+        cudaGraphSetConditional(cond_handle, run);
+    }
+}
+#endif
+
+__global__ void chain_epilogue_advance_kernel(
+    const int32_t*      __restrict__ d_tok_in_out,      // [1] device output token written by sampler
+    int32_t*            __restrict__ d_next_tok_in,     // [1] dTokIn (advanced on-device for next step)
+    int32_t*            __restrict__ d_pos_ids,         // [1] dPosIds (incremented += 1 on-device)
+    ChainControlDevice* __restrict__ d_ctrl,            // [1] chain control block
+    int32_t*            __restrict__ d_out_mapped_slot, // [1] mapped host output slot (st.release.sys LAST!)
+    int slot
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int32_t tok  = *d_tok_in_out;
+        const int32_t eos0 = d_ctrl->eos0;
+        const int32_t eos1 = d_ctrl->eos1;
+        const int32_t V    = d_ctrl->vocab_size;
+        const bool is_eos  = (tok == eos0) || (tok == eos1) || (tok < 0) || (tok >= V);
+        if (is_eos) {
+            d_ctrl->active = 0;
+        } else {
+            *d_next_tok_in = tok;
+            *d_pos_ids     = *d_pos_ids + 1;
+        }
+        d_ctrl->ple_target_seq[slot & 1] += 2ULL;
+        d_ctrl->steps_executed           += 1u;
+        optc_store_release_sys_s32(d_out_mapped_slot, tok);
+    }
+}
+
 } // namespace optc::kernels

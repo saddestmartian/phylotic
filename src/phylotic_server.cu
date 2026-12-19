@@ -5901,6 +5901,90 @@ int main(int argc, char** argv) {
                     }
 
                     if (st.completion_tokens < max_gen && engine->cur_pos + 1 < engine->max_seq_cap) {
+                        // Wave Z4b (W-1 + W-6): Depth-2 Pre-Queued Self-Chained Conditional Decode Graphs + Host Pipeline!
+                        const int rem_gen = max_gen - st.completion_tokens;
+                        const int rem_ctx = std::max(0, (engine->max_seq_cap - 1) - engine->cur_pos);
+                        int rem_think = rem_gen;
+                        if (in_think &&
+                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                            engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                            rem_think = std::max(0, think_budget - st.completion_tokens);
+                        }
+                        const int chain_steps = std::min({rem_gen, rem_ctx, rem_think});
+                        const bool can_chain_now = engine->can_run_decode_chain_t1()
+                                                && (chain_steps >= 3)
+                                                && !stop_filter.active()
+                                                && (engine->sample_presence_penalty == 0.0f)
+                                                && (engine->sample_frequency_penalty == 0.0f);
+                        if (can_chain_now) {
+                            const int32_t eos0 = (V >= 248000) ? 248046 : ((V >= 151646) ? 151645 : -1);
+                            const int32_t eos1 = (V >= 248000) ? 248044 : ((V >= 151646) ? 151643 : -1);
+                            bool need_loop_wrap = false;
+                            auto cres = engine->run_decode_chain_t1(
+                                next_tok, chain_steps, eos0, eos1,
+                                [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
+                                    ++st.completion_tokens;
+                                    if (srv_ptr) srv_ptr->add_live_tokens(1);
+                                    gen_ids.push_back(tk);
+                                    if (req.stream) {
+                                        std::string piece = tok.decode_token(tk);
+                                        if (!cb(piece)) {
+                                            client_ok = false;
+                                            return optc::OptcEngine::ChainStepAction::STOP_NOW;
+                                        }
+                                    }
+                                    check_think_closed(tk);
+                                    if (in_think &&
+                                        detect_thinking_loop(gen_ids, thinking_loop_tokens) &&
+                                        st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                                        engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                                        need_loop_wrap = true;
+                                        return optc::OptcEngine::ChainStepAction::STOP_NOW;
+                                    }
+                                    return optc::OptcEngine::ChainStepAction::CONTINUE;
+                                });
+                            if (cres.hit_eos) {
+                                next_tok = cres.next_tok;
+                                continue;
+                            }
+                            if (cres.stopped_by_cb) {
+                                if (!client_ok) break;
+                                if (need_loop_wrap) {
+                                    stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
+                                    if (!req.stream) {
+                                        if (!stop_filter.active()) full_non_stream += tok.decode(gen_ids, false);
+                                        full_non_stream += think_wrap_str;
+                                        gen_ids.clear();
+                                    }
+                                    std::vector<int32_t> dummy_out;
+                                    next_tok = inject_think_wrap(cres.cb_ingested_extra ? -1 : cres.next_tok, dummy_out, client_ok);
+                                    continue;
+                                }
+                                break;
+                            }
+                            // Chain completed all `chain_steps` tokens cleanly (all already emitted via on_token)!
+                            next_tok = cres.next_tok;
+                            if (st.completion_tokens >= max_gen || !client_ok) break;
+                            if (in_think &&
+                                (st.completion_tokens >= think_budget || detect_thinking_loop(gen_ids, thinking_loop_tokens)) &&
+                                st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
+                                engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
+                                stop_filter.flush(cb, req.stream, full_non_stream, client_ok);
+                                if (!req.stream) {
+                                    if (!stop_filter.active()) full_non_stream += tok.decode(gen_ids, false);
+                                    full_non_stream += think_wrap_str;
+                                    gen_ids.clear();
+                                }
+                                std::vector<int32_t> dummy_out;
+                                next_tok = inject_think_wrap(next_tok, dummy_out, client_ok);
+                                continue;
+                            }
+                            if (engine->cur_pos + 1 < engine->max_seq_cap) {
+                                next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
+                                continue;
+                            }
+                            break;
+                        }
                         // Wave 3B (WT-3B2): Delegate single-token decode through forward_tokens_all_argmax({next_tok})
                         // so Wave 3A mapped-D2H (h_out_mapped), packed-H2D, decode_graphs[1], and LSA cluster updates stay 100% consistent!
                         next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
