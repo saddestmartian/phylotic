@@ -2458,6 +2458,7 @@ public:
     bool     use_short_ttft_z1          = true;  // OPTC_SHORT_TTFT_Z1: Wave Z1c async pinned prefix ckpt + background L2 LRU archive (zero host TTFT stall!)
     bool     use_outgraph_z3            = true;  // OPTC_OUTGRAPH_Z3: Wave Z3a master switch (mapped verify H2D default ON)
     bool     use_z3_mapped_in           = true;  // OPTC_Z3_MAPPED_IN: zero-copy mapped h_io_packed -> in-graph verify copy
+    bool     use_z4a_decode_mapped_in   = true;  // OPTC_Z4A_DECODE_MAPPED_IN: extend zero-copy mapped h_io_packed to decode_graphs[1..64] (Plain T=1 OutGraph!)
     bool     use_z3_draft_first         = false; // OPTC_Z3_DRAFT_FIRST: opt-in draft-first launch (default OFF; wins forced T=16, slight st_commit contention at tau=0.35)
     bool     use_gdn_prefill_graph_z3   = false; // OPTC_GDN_PREFILL_GRAPH_Z3: opt-in (default OFF: cuts gdn_idle 19.6->1.9ms, but +22.5ms SM contention cancels net 88K/512K wall)
     bool     use_commit_graph_y1        = false; // OPTC_COMMIT_GRAPH_Y1: opt-in (default OFF on WDDM: 4-kernel graph launch adds +62 us/r vs direct async commit || draft)
@@ -2496,6 +2497,7 @@ public:
     std::unordered_map<int, cudaGraphExec_t> decode_graphs;
     std::unordered_map<int, GraphSampleKey>  decode_graph_sample;
     std::unordered_map<int, bool>            decode_graph_mapped;
+    std::unordered_map<int, size_t>          decode_graph_mapped_in_bytes;
     std::unordered_map<int, cudaGraphExec_t> spec_verify_graphs;
     std::unordered_map<int, cudaGraphExec_t> spec_verify_argmax_graphs;
     std::unordered_map<int, cudaGraphExec_t> spec_verify_sampled_graphs;
@@ -2617,6 +2619,7 @@ public:
         use_short_ttft_z1            = optc_env_bool("OPTC_SHORT_TTFT_Z1",             true);
         use_outgraph_z3              = optc_env_bool("OPTC_OUTGRAPH_Z3",               true);
         use_z3_mapped_in             = use_outgraph_z3 && optc_env_bool("OPTC_Z3_MAPPED_IN",   true);
+        use_z4a_decode_mapped_in     = use_z3_mapped_in && optc_env_bool("OPTC_Z4A_DECODE_MAPPED_IN", true);
         use_z3_draft_first           = use_outgraph_z3 && optc_env_bool("OPTC_Z3_DRAFT_FIRST", false);
         use_gdn_prefill_graph_z3     = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z3",      false);
         z1c_debug_d2h_delay_ms       = std::max(0, optc_env_int("OPTC_Z1C_DEBUG_D2H_DELAY_MS", 0));
@@ -2867,6 +2870,7 @@ public:
         clear_map(duallane_argmax_graphs);
         clear_map(commit_prefix_graphs);
         clear_map(gdn_prefill_graphs);
+        decode_graph_mapped_in_bytes.clear();
         spec_verify_graph_mapped_in_bytes.clear();
     }
 
@@ -6935,9 +6939,9 @@ public:
             for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = cur_pos + t;
         }
 
-        // Wave Z3a: Zero-copy mapped input gather inside captured spec-verify graphs (eliminates pre-verify H2D DMA switch!)
+        // Wave Z3a + Z4a: Zero-copy mapped input gather inside captured spec-verify & decode graphs (eliminates pre-launch H2D DMA switch!)
         last_captured_mapped_in_bytes = 0;
-        if (use_z3_mapped_in && body_capturing && spec_read_only && T <= 64 &&
+        if (use_z3_mapped_in && body_capturing && (spec_read_only || use_z4a_decode_mapped_in) && T <= 64 &&
             use_packed_h2d && !canonical_prefix_invariant && d_io_packed_mapped != nullptr && d_io_packed != nullptr) {
             size_t copy_end = io_off_pos + static_cast<size_t>(T) * sizeof(int32_t);
             if (!use_ple_vram_cache_for(T) && host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
@@ -8607,6 +8611,7 @@ public:
         if (decode_graphs.count(T_g)) {
             cudaGraphExecDestroy(decode_graphs[T_g]);
             decode_graphs.erase(T_g);
+            decode_graph_mapped_in_bytes.erase(T_g);
         }
         // Save/restore state around capture warmup so capture never pollutes live state!
         wait_prefix_d2h_host();
@@ -8624,6 +8629,7 @@ public:
         decode_graphs[T_g] = exec;
         decode_graph_sample[T_g] = current_sample_key();
         decode_graph_mapped[T_g] = want_mapped_out(T_g);
+        decode_graph_mapped_in_bytes[T_g] = last_captured_mapped_in_bytes;
 
         restore_spec_state_gpu(saved_pos);
         OPTC_CK(cudaStreamSynchronize(st_main));
@@ -13047,25 +13053,64 @@ public:
         ensure_fixed_origin_gdn();
         const auto& s = rt.shape;
 
-        std::vector<int32_t> pos(T);
-        for (int t = 0; t < T; ++t) pos[t] = cur_pos + t;
-        OPTC_CK(cudaMemcpyAsync(dTokIn, tokens.data(), T * 4, cudaMemcpyHostToDevice, st_main));
-        OPTC_CK(cudaMemcpyAsync(dPosIds, pos.data(), T * 4, cudaMemcpyHostToDevice, st_main));
-        prepare_host_ple_step(tokens.data(), T);
-
         auto git = decode_graphs.find(T);
+        const bool use_graph = (!force_eager && !cold_kv_enabled && git != decode_graphs.end());
+        const auto mit_z4a = (use_graph && use_z4a_decode_mapped_in) ? decode_graph_mapped_in_bytes.find(T) : decode_graph_mapped_in_bytes.end();
+        const size_t captured_map_b = (mit_z4a != decode_graph_mapped_in_bytes.end()) ? mit_z4a->second : 0;
+        const bool packed_mapped = use_graph && captured_map_b > 0 && use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
+
         bool used_last_only = false;
         bool out_mapped = false;
-        if (!force_eager && !cold_kv_enabled && git != decode_graphs.end()) {
-            upload_sample_params(/*apply_batch_pen=*/T > 1);
+        if (packed_mapped) {
+            sync_pending_prefill_ple_io();
+            fill_sample_params_struct(*reinterpret_cast<kernels::SampleParamsDevice*>(h_io_packed + io_off_sp), /*apply_batch_pen=*/T > 1);
+            auto* h_tok = reinterpret_cast<int32_t*>(h_io_packed + io_off_tok);
+            auto* h_pos = reinterpret_cast<int32_t*>(h_io_packed + io_off_pos);
+            for (int t = 0; t < T; ++t) {
+                h_tok[t] = tokens[t];
+                h_pos[t] = cur_pos + t;
+            }
+            size_t copy_end = io_off_pos + static_cast<size_t>(T) * sizeof(int32_t);
+            if (use_ple_vram_cache_for(T)) {
+                if (captured_map_b == (copy_end - io_off_sp)) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
+                upload_host_ple_vram_cache_seq(tokens.data(), T, /*advance_history=*/true, /*allow_anchor_prefetch=*/false);
+            } else {
+                if (host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
+                    host_ple->gather_tokens(tokens.data(), T, ple_history, h_ple_raw_pinned);
+                    ple_history = ple_history.advanced(tokens.data(), T, host_ple->params().eos);
+                    invalidate_anchor_ple_prefetch();
+                    copy_end = io_off_ple + static_cast<size_t>(T) * host_ple->token_bytes();
+                }
+                if (captured_map_b == (copy_end - io_off_sp)) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
+            }
             OPTC_CK(cudaGraphLaunch(git->second, st_main));
             out_mapped = decode_graph_mapped[T];
             last_out_was_mapped = out_mapped;
         } else {
-            bool use_tc = (!force_eager && T >= 64 && gdn_tc_ws != nullptr && T <= gdn_tc_max_T);
-            used_last_only = (T >= 32);
-            enqueue_forward_body(T, use_tc, false, used_last_only);
-            out_mapped = last_out_was_mapped;
+            std::vector<int32_t> pos(T);
+            for (int t = 0; t < T; ++t) pos[t] = cur_pos + t;
+            OPTC_CK(cudaMemcpyAsync(dTokIn, tokens.data(), T * 4, cudaMemcpyHostToDevice, st_main));
+            OPTC_CK(cudaMemcpyAsync(dPosIds, pos.data(), T * 4, cudaMemcpyHostToDevice, st_main));
+            prepare_host_ple_step(tokens.data(), T);
+            if (use_graph) {
+                upload_sample_params(/*apply_batch_pen=*/T > 1);
+                OPTC_CK(cudaGraphLaunch(git->second, st_main));
+                out_mapped = decode_graph_mapped[T];
+                last_out_was_mapped = out_mapped;
+            } else {
+                bool use_tc = (!force_eager && T >= 64 && gdn_tc_ws != nullptr && T <= gdn_tc_max_T);
+                used_last_only = (T >= 32);
+                enqueue_forward_body(T, use_tc, false, used_last_only);
+                out_mapped = last_out_was_mapped;
+            }
         }
         OPTC_CK(cudaStreamSynchronize(st_main));
         cur_pos += T;
@@ -13313,8 +13358,14 @@ public:
                 h_pos[t] = cur_pos + t;
             }
             size_t copy_end = io_off_pos + static_cast<size_t>(T) * sizeof(int32_t);
+            const auto mit_z4a = (use_graph && use_z4a_decode_mapped_in) ? decode_graph_mapped_in_bytes.find(T) : decode_graph_mapped_in_bytes.end();
+            const size_t captured_map_b = (mit_z4a != decode_graph_mapped_in_bytes.end()) ? mit_z4a->second : 0;
             if (use_ple_vram_cache_for(T)) {
-                OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                if (captured_map_b == (copy_end - io_off_sp) && captured_map_b > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
                 upload_host_ple_vram_cache_seq(tokens.data(), T, /*advance_history=*/true, /*allow_anchor_prefetch=*/false);
             } else {
                 if (host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
@@ -13323,7 +13374,11 @@ public:
                     invalidate_anchor_ple_prefetch();
                     copy_end = io_off_ple + static_cast<size_t>(T) * host_ple->token_bytes();
                 }
-                OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                if (captured_map_b == (copy_end - io_off_sp) && captured_map_b > 0) {
+                    std::atomic_thread_fence(std::memory_order_release);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_sp, h_io_packed + io_off_sp, copy_end - io_off_sp, cudaMemcpyHostToDevice, st_main));
+                }
             }
         } else {
             if (T <= 64 && h_io_pinned != nullptr) {
