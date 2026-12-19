@@ -10,6 +10,7 @@
 //   optc_server.exe --smoke-self-test [--model <mini_m6.optc>] [--drafter <drafter.optc>] [--sam] --tokenizer <tokenizer.json>
 
 #include "optc/tokenizer.hpp"
+#include "optc/model_metadata.hpp"
 #include "optc/drafter.hpp"
 #include "optc/drafter_v3_ar.hpp"
 #include "optc/drafter_dmtp.hpp"
@@ -32,49 +33,6 @@
 #include <vector>
 
 using namespace optc;
-
-static ModelShape shape_from_metadata(const std::string& meta, size_t& arena_bytes, int& max_ctx) {
-    if (meta.find("qwen4_mini_m6") != std::string::npos || meta.find("qwen4_mini_m8") != std::string::npos) {
-        bool is_m8 = (meta.find("qwen4_mini_m8") != std::string::npos);
-        ModelShape s;
-        s.name = is_m8 ? "Qwen4-Exact-M8" : "Qwen4-Mini-M6";
-        s.n_layers = 4;
-        s.hidden_size = 256;
-        s.vocab_size = 512;
-        s.hc_count = 4;
-        s.hc_lowrank = 64;
-        s.n_experts = 16;
-        s.moe_intermediate = 64;
-        s.shared_intermediate = 64;
-        s.gdn_k_heads = 2;
-        s.gdn_v_heads = 4;
-        s.gdn_head_dim = 128;
-        s.qsa_q_heads = 4;
-        s.qsa_kv_heads = 2;
-        s.qsa_head_dim = 256;
-        s.idx_n_heads = 4;
-        s.idx_head_dim = 128;
-        s.idx_budget = is_m8 ? 16 : 2048;
-        s.ple_layer_idx = 1;
-        s.ple_embed_dim = 128;
-        for (int i = 0; i < 4; ++i) {
-            s.layer_types[i] = (i == 3) ? LayerType::QSA : LayerType::GDN;
-            s.layer_top_k[i] = (i < 2) ? 6 : 4;
-        }
-        s.validate();
-        arena_bytes = 128ULL * 1024ULL * 1024ULL;
-        max_ctx = 512;
-        return s;
-    }
-    if (meta.find("flash_next") != std::string::npos) {
-        arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
-        max_ctx = 4096;
-        return ModelShape::flash_next_125b();
-    }
-    arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
-    max_ctx = 16384;
-    return ModelShape::qwen4_35b_a3b(true);
-}
 
 static std::string http_exchange(int port, const std::string& raw_req, bool half_close_tx = false) {
     optc_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
@@ -109,11 +67,13 @@ static std::string strip_timings_from_http_body(const std::string& resp) {
     const size_t sep = resp.find("\r\n\r\n");
     if (sep == std::string::npos) return resp;
     std::string body = resp.substr(sep + 4);
-    const size_t tpos = body.find(",\"timings\":{");
-    if (tpos != std::string::npos) {
-        const size_t tend = body.find('}', tpos);
-        if (tend != std::string::npos) {
-            body.erase(tpos, tend - tpos + 1);
+    for (const char* key : { ",\"timings\":{", ",\"prompt_tokens_details\":{" }) {
+        const size_t pos = body.find(key);
+        if (pos != std::string::npos) {
+            const size_t end = body.find('}', pos);
+            if (end != std::string::npos) {
+                body.erase(pos, end - pos + 1);
+            }
         }
     }
     return body;
@@ -1672,7 +1632,10 @@ int main(int argc, char** argv) {
             printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
                    model_path.c_str(), rd.header().tensor_count, rd.header().total_file_bytes / (1024.0 * 1024.0));
         }
-        auto shape = shape_from_metadata(meta, arena_bytes, max_ctx);
+        const auto parsed_meta = parse_jane_metadata(meta);
+        auto shape = parsed_meta.shape;
+        arena_bytes = parsed_meta.default_arena_bytes;
+        max_ctx = parsed_meta.default_max_ctx;
         if (max_ctx_override > 0) max_ctx = max_ctx_override;
         else if (shape.n_layers >= 40) max_ctx = 16384;
         if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv) {
@@ -6214,6 +6177,7 @@ int main(int argc, char** argv) {
         auto r5_warm = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
         if (r5_cold.find("200 OK") == std::string::npos || r5_warm.find("200 OK") == std::string::npos ||
             r5_cold.find("\"timings\":{") == std::string::npos ||
+            (engine && r5_warm.find("\"cached_tokens\":0") != std::string::npos) ||
             strip_timings_from_http_body(r5_cold) != strip_timings_from_http_body(r5_warm)) {
             fprintf(stderr, "FAIL Prefix-Cache Hit Exactness!\n  COLD: %s\n  WARM: %s\n", r5_cold.c_str(), r5_warm.c_str());
             return 1;
@@ -6357,17 +6321,109 @@ int main(int argc, char** argv) {
                     fprintf(stderr, "FAIL answer_room <think> wrap-up check! resp='%s'\n", rar.c_str());
                     return 1;
                 }
-                printf("  [PASS 10/10] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
+                printf("  [PASS 10/11] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
+            }
+
+            // Phase 0 Check 11: 10x `decode_graph_while` determinism (`diff_bits == 0` on identical KV state)!
+            {
+                std::lock_guard<std::mutex> lk(eng_mu);
+                if (!engine->can_run_decode_chain_t1() || engine->decode_graph_while == nullptr) {
+                    fprintf(stderr, "FAIL Check 11: decode_graph_while not captured/ready (can_run=%d, graph=%p)\n",
+                            engine->can_run_decode_chain_t1() ? 1 : 0,
+                            static_cast<void*>(engine->decode_graph_while));
+                    return 1;
+                }
+                engine->clear_prefix_cache();
+                engine->reset_kv();
+                engine->sample_temperature = 0.0f;
+                engine->sample_top_k = 1;
+                engine->sample_top_p = 1.0f;
+                engine->sample_seed = 0;
+                engine->sample_presence_penalty = 0.0f;
+                engine->sample_frequency_penalty = 0.0f;
+
+                const int32_t V = engine->rt.shape.vocab_size;
+                std::vector<int32_t> prompt_ids = tok.encode("Check 11 decode_graph_while determinism");
+                if (prompt_ids.empty()) prompt_ids = {1, 2, 3, 4};
+                for (auto& id : prompt_ids) {
+                    if (id < 0 || id >= V) id = ((id % V) + V) % V;
+                }
+                const int32_t anchor_tok = engine->prefill_tokens(prompt_ids);
+                const int saved_pos = engine->save_spec_state_gpu();
+
+                constexpr int kWhileReps = 10;
+                constexpr int kWhileSteps = 12;
+                std::vector<int32_t> ref_tokens;
+                std::vector<uint32_t> ref_logits_bits(static_cast<size_t>(V), 0u);
+                std::vector<uint32_t> cur_logits_bits(static_cast<size_t>(V), 0u);
+                const auto& sh = engine->rt.shape;
+                const size_t gdn_s_elems = engine->gdn_S.size()
+                    * static_cast<size_t>(sh.gdn_v_heads) * sh.gdn_head_dim * sh.gdn_head_dim;
+                std::vector<uint32_t> ref_gdn_bits(gdn_s_elems, 0u);
+                std::vector<uint32_t> cur_gdn_bits(gdn_s_elems, 0u);
+
+                for (int rep = 0; rep < kWhileReps; ++rep) {
+                    engine->restore_spec_state_gpu(saved_pos);
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    std::vector<int32_t> cur_tokens;
+                    cur_tokens.reserve(kWhileSteps);
+                    auto cres = engine->run_decode_chain_t1(
+                        anchor_tok, kWhileSteps, /*eos0=*/-1, /*eos1=*/-1,
+                        [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
+                            cur_tokens.push_back(tk);
+                            return optc::OptcEngine::ChainStepAction::CONTINUE;
+                        });
+                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                    if (static_cast<int>(cur_tokens.size()) != kWhileSteps || cres.hit_eos || cres.stopped_by_cb ||
+                        engine->cur_pos != saved_pos + kWhileSteps) {
+                        fprintf(stderr, "FAIL Check 11: rep=%d produced %zu tokens (cur_pos=%d, expected %d, eos=%d, stopped=%d)\n",
+                                rep, cur_tokens.size(), engine->cur_pos, saved_pos + kWhileSteps,
+                                cres.hit_eos ? 1 : 0, cres.stopped_by_cb ? 1 : 0);
+                        return 1;
+                    }
+                    if (engine->rt.scratch.logits != nullptr) {
+                        OPTC_CK(cudaMemcpy(cur_logits_bits.data(), engine->rt.scratch.logits,
+                                           static_cast<size_t>(V) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    }
+                    if (gdn_s_elems > 0 && engine->gdn_S_all != nullptr) {
+                        OPTC_CK(cudaMemcpy(cur_gdn_bits.data(), engine->gdn_S_all,
+                                           gdn_s_elems * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    }
+                    if (rep == 0) {
+                        ref_tokens = std::move(cur_tokens);
+                        ref_logits_bits = cur_logits_bits;
+                        ref_gdn_bits = cur_gdn_bits;
+                    } else {
+                        if (cur_tokens != ref_tokens) {
+                            fprintf(stderr, "FAIL Check 11: token sequence mismatch on rep=%d!\n", rep);
+                            return 1;
+                        }
+                        size_t diff_bits = 0;
+                        for (size_t i = 0; i < ref_logits_bits.size(); ++i) {
+                            if (cur_logits_bits[i] != ref_logits_bits[i]) ++diff_bits;
+                        }
+                        for (size_t i = 0; i < ref_gdn_bits.size(); ++i) {
+                            if (cur_gdn_bits[i] != ref_gdn_bits[i]) ++diff_bits;
+                        }
+                        if (diff_bits != 0) {
+                            fprintf(stderr, "FAIL Check 11: rep=%d bitwise drift (diff_bits=%zu != 0)!\n", rep, diff_bits);
+                            return 1;
+                        }
+                    }
+                }
+                printf("  [PASS 11/11] Wave Z4b decode_graph_while Determinism (10x %d-step replays, diff_bits=0, host_ple=%d)\n",
+                       kWhileSteps, engine->decode_graph_chain_uses_ple_wait ? 1 : 0);
             }
         } else {
-            printf("  [PASS 8/10] Sampled Decode check skipped (tokenizer-only mode)\n");
-            printf("  [PASS 9/10] Cross-Temp Isolation check skipped (tokenizer-only mode)\n");
-            printf("  [PASS 10/10] Quality Parity Rails check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 8/11] Sampled Decode check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 9/11] Cross-Temp Isolation check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 10/11] Quality Parity Rails check skipped (tokenizer-only mode)\n");
+            printf("  [PASS 11/11] Wave Z4b decode_graph_while Determinism skipped (tokenizer-only mode)\n");
         }
 
         srv.stop();
         if (thr.joinable()) thr.join();
-        printf("[PASS] Milestone M6 `optc_server.exe`: ALL 10 OpenAI + Anthropic + JSON + Hardening + Prefix-Cache + Sampling + Isolation + Quality-Rails checks verified live (%s)!\n",
+        printf("[PASS] Milestone M6 `optc_server.exe`: ALL 11 OpenAI + Anthropic + JSON + Hardening + Prefix-Cache + Sampling + Isolation + Quality-Rails + WHILE-Determinism checks verified live (%s)!\n",
                engine ? "REAL GPU OptcEngine" : "tokenizer-only");
         return 0;
     }
