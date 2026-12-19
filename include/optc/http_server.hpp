@@ -36,29 +36,17 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
+#include "chat_template.hpp"
 #include "dashboard_html.hpp"
 #include "json_mini.hpp"
 
 namespace optc {
-
-struct ToolCallSpec {
-    std::string id;
-    std::string name;
-    std::string arguments_json = "{}";
-};
-
-struct ChatMessage {
-    std::string role;
-    std::string content;
-    std::string reasoning_content;
-    std::string tool_call_id;
-    std::vector<ToolCallSpec> tool_calls;
-};
 
 struct GenerateRequest {
     std::vector<ChatMessage> messages;
@@ -102,103 +90,202 @@ struct GenerateStats {
 using TokenCallback = std::function<bool(const std::string& text_piece)>;
 using GenerateFn = std::function<GenerateStats(const GenerateRequest&, TokenCallback)>;
 
-inline std::string trim_ascii(const std::string& s) {
-    size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
-    size_t e = s.size();
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
-    return s.substr(b, e - b);
+namespace detail {
+
+// Computes longest proper suffix of `buf` that matches a prefix of `tag`.
+// Guarded for empty/1-byte tags so `tlen - 1` can NEVER underflow to SIZE_MAX (P0-4).
+inline size_t tail_prefix_len(const std::string& buf, const std::string& tag) noexcept {
+    const size_t tlen = tag.size();
+    if (tlen <= 1 || buf.empty()) return 0;
+    const size_t max_k = (std::min)(buf.size(), tlen - 1);
+    for (size_t k = max_k; k > 0; --k) {
+        if (buf.compare(buf.size() - k, k, tag.data(), k) == 0) return k;
+    }
+    return 0;
 }
 
-inline std::string format_qwen4_tool_call_xml(const ToolCallSpec& tc);
-inline bool parse_qwen4_tool_calls(const std::string& text, std::string& clean_text, std::vector<ToolCallSpec>& out_calls);
+struct NonStreamSplitResult {
+    std::string reasoning;
+    std::string content;
+    std::vector<ToolCallSpec> tool_calls;
+};
 
-inline std::string format_qwen4_chat_prompt(
-    const std::vector<ChatMessage>& msgs,
-    bool enable_thinking = true,
-    const std::vector<std::string>& tools_json = {})
+// Unified non-streaming thinking/tool tag splitter shared by OpenAI & Anthropic handlers (P0-4).
+inline NonStreamSplitResult split_non_stream_output(
+    const IChatTemplate& tmpl,
+    bool req_enable_thinking,
+    const std::string& full,
+    const std::string& finish_reason)
 {
-    std::string merged_sys;
-    size_t start_idx = 0;
-    while (start_idx < msgs.size() && (msgs[start_idx].role == "system" || msgs[start_idx].role == "developer")) {
-        if (!msgs[start_idx].content.empty()) {
-            if (!merged_sys.empty()) merged_sys += "\n\n";
-            merged_sys += msgs[start_idx].content;
-        }
-        ++start_idx;
-    }
+    const ChatTemplateTags& tags = tmpl.tags();
+    const bool use_think = req_enable_thinking && tags.supports_thinking && !tags.think_close.empty();
+    const bool use_tools = !tags.tool_open.empty();
 
-    std::string p;
-    if (!tools_json.empty()) {
-        p += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
-        for (const auto& tj : tools_json) {
-            p += "\n";
-            p += tj;
-        }
-        p += "\n</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
-             "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
-             "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
-             "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
-             "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
-             "- Required parameters MUST be specified\n"
-             "- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\n"
-             "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
-             "</IMPORTANT>";
-        if (!merged_sys.empty()) {
-            p += "\n\n";
-            p += merged_sys;
-        }
-        p += "<|im_end|>\n";
-    } else if (!merged_sys.empty()) {
-        p += "<|im_start|>system\n" + merged_sys + "<|im_end|>\n";
-    }
+    NonStreamSplitResult out;
+    out.content = full;
 
-    for (size_t i = start_idx; i < msgs.size(); ++i) {
-        const auto& m = msgs[i];
-        if (m.role == "tool") {
-            if (i == start_idx || msgs[i - 1].role != "tool") {
-                p += "<|im_start|>user";
+    if (use_think) {
+        const size_t end_th = full.find(tags.think_close);
+        if (end_th != std::string::npos) {
+            out.reasoning = full.substr(0, end_th);
+            if (!tags.think_open.empty() && out.reasoning.rfind(tags.think_open, 0) == 0) {
+                out.reasoning.erase(0, tags.think_open.size());
             }
-            p += "\n<tool_response>\n" + m.content + "\n</tool_response>";
-            if (i + 1 >= msgs.size() || msgs[i + 1].role != "tool") {
-                p += "<|im_end|>\n";
+            out.content = full.substr(end_th + tags.think_close.size());
+            const size_t first_non_nl = out.content.find_first_not_of("\r\n");
+            if (first_non_nl != std::string::npos) out.content = out.content.substr(first_non_nl);
+            else out.content.clear();
+        } else if (finish_reason == "stop") {
+            std::string cleaned = full;
+            if (!tags.think_open.empty() && cleaned.rfind(tags.think_open, 0) == 0) {
+                cleaned.erase(0, tags.think_open.size());
             }
-        } else if (m.role == "assistant") {
-            p += "<|im_start|>assistant\n";
-            if (!m.reasoning_content.empty()) {
-                p += "<think>\n" + trim_ascii(m.reasoning_content) + "\n</think>\n\n";
-            }
-            std::string body = trim_ascii(m.content);
-            p += body;
-            if (!m.tool_calls.empty()) {
-                for (size_t ti = 0; ti < m.tool_calls.size(); ++ti) {
-                    if (ti == 0) {
-                        if (!body.empty()) p += "\n\n";
-                    } else {
-                        p += "\n";
-                    }
-                    p += format_qwen4_tool_call_xml(m.tool_calls[ti]);
-                }
-            }
-            p += "<|im_end|>\n";
+            const size_t first_non_nl = cleaned.find_first_not_of("\r\n");
+            if (first_non_nl != std::string::npos) cleaned = cleaned.substr(first_non_nl);
+            else cleaned.clear();
+            out.content = std::move(cleaned);
+            out.reasoning.clear();
         } else {
-            const std::string role = (m.role == "developer") ? "system" : m.role;
-            p += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+            out.reasoning = full;
+            out.content.clear();
         }
     }
 
-    if (enable_thinking) {
-        p += "<|im_start|>assistant\n<think>\n";
-    } else {
-        p += "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    if (use_tools && out.content.find(tags.tool_open) != std::string::npos) {
+        std::string clean_content;
+        std::vector<ToolCallSpec> calls;
+        if (tmpl.parse_tool_calls(out.content, clean_content, calls) && !calls.empty()) {
+            out.content = std::move(clean_content);
+            out.tool_calls = std::move(calls);
+        }
     }
-    return p;
+    return out;
 }
+
+// Unified stateful SSE streaming splitter shared by OpenAI & Anthropic handlers (P0-4).
+class StreamTagSplitter {
+public:
+    StreamTagSplitter(const IChatTemplate& tmpl, bool req_enable_thinking)
+        : tmpl_(tmpl),
+          tags_(tmpl.tags()),
+          use_think_(req_enable_thinking && tags_.supports_thinking && !tags_.think_close.empty()),
+          use_tools_(!tags_.tool_open.empty()),
+          in_think_(use_think_),
+          saw_first_piece_(!use_think_ || tags_.think_open.empty()) {}
+
+    template <typename OnThinking, typename OnThinkEnd, typename OnContent>
+    bool push(const std::string& piece, OnThinking&& on_thinking, OnThinkEnd&& on_think_end, OnContent&& on_content) {
+        if (in_tool_buf_) {
+            tool_raw_ += piece;
+            return true;
+        }
+        pending_ += piece;
+        if (!saw_first_piece_) {
+            const size_t open_len = tags_.think_open.size();
+            if (pending_.size() >= open_len) {
+                saw_first_piece_ = true;
+                if (pending_.compare(0, open_len, tags_.think_open) == 0) {
+                    pending_.erase(0, open_len);
+                }
+            } else if (tags_.think_open.compare(0, pending_.size(), pending_) == 0) {
+                return true; // wait to strip optional leading think_open
+            } else {
+                saw_first_piece_ = true;
+            }
+        }
+        while (!pending_.empty()) {
+            if (in_think_) {
+                const size_t close_pos = pending_.find(tags_.think_close);
+                if (close_pos != std::string::npos) {
+                    if (close_pos > 0 && !on_thinking(pending_.substr(0, close_pos))) return false;
+                    if (!on_think_end()) return false;
+                    pending_.erase(0, close_pos + tags_.think_close.size());
+                    while (!pending_.empty() && (pending_[0] == '\r' || pending_[0] == '\n')) pending_.erase(0, 1);
+                    in_think_ = false;
+                    continue;
+                }
+                const size_t keep = tail_prefix_len(pending_, tags_.think_close);
+                if (pending_.size() > keep) {
+                    if (!on_thinking(pending_.substr(0, pending_.size() - keep))) return false;
+                    pending_.erase(0, pending_.size() - keep);
+                }
+                break;
+            } else if (use_tools_) {
+                const size_t tc_pos = pending_.find(tags_.tool_open);
+                if (tc_pos != std::string::npos) {
+                    if (tc_pos > 0 && !on_content(pending_.substr(0, tc_pos))) return false;
+                    tool_raw_ = pending_.substr(tc_pos);
+                    pending_.clear();
+                    in_tool_buf_ = true;
+                    break;
+                }
+                const size_t keep = tail_prefix_len(pending_, tags_.tool_open);
+                if (pending_.size() > keep) {
+                    if (!on_content(pending_.substr(0, pending_.size() - keep))) return false;
+                    pending_.erase(0, pending_.size() - keep);
+                }
+                break;
+            } else {
+                if (!on_content(pending_)) return false;
+                pending_.clear();
+                break;
+            }
+        }
+        return true;
+    }
+
+    template <typename OnThinking, typename OnContent>
+    bool finish(OnThinking&& on_thinking, OnContent&& on_content, std::vector<ToolCallSpec>& out_calls) {
+        out_calls.clear();
+        if (!pending_.empty()) {
+            if (in_think_) on_thinking(pending_);
+            else on_content(pending_);
+            pending_.clear();
+        }
+        if (in_tool_buf_ && !tool_raw_.empty()) {
+            std::string extra_text;
+            if (tmpl_.parse_tool_calls(tool_raw_, extra_text, out_calls) && !out_calls.empty()) {
+                if (!extra_text.empty()) on_content(extra_text);
+                return true;
+            }
+            on_content(tool_raw_);
+        }
+        return false;
+    }
+
+private:
+    const IChatTemplate& tmpl_;
+    const ChatTemplateTags& tags_;
+    bool use_think_ = false;
+    bool use_tools_ = false;
+    bool in_think_ = false;
+    bool in_tool_buf_ = false;
+    bool saw_first_piece_ = true;
+    std::string pending_;
+    std::string tool_raw_;
+};
+
+} // namespace detail
 
 class OptcHttpServer {
 public:
-    OptcHttpServer(std::string model_id, GenerateFn gen_fn, std::string arch = "qwen4_35b_a3b")
-        : model_id_(std::move(model_id)), gen_fn_(std::move(gen_fn)), arch_(std::move(arch)) {}
+    OptcHttpServer(
+        std::string model_id,
+        GenerateFn gen_fn,
+        std::string arch = "qwen4_35b_a3b",
+        std::shared_ptr<const IChatTemplate> chat_template = nullptr)
+        : model_id_(std::move(model_id)),
+          gen_fn_(std::move(gen_fn)),
+          arch_(std::move(arch)),
+          chat_template_(chat_template ? std::move(chat_template) : create_chat_template("qwen4")) {}
+
+    void set_chat_template(std::shared_ptr<const IChatTemplate> tmpl) {
+        chat_template_ = tmpl ? std::move(tmpl) : create_chat_template("qwen4");
+    }
+
+    const std::shared_ptr<const IChatTemplate>& chat_template() const noexcept {
+        return chat_template_;
+    }
 
     void set_health_extra_json(std::string extra_fields) {
         health_extra_json_ = std::move(extra_fields);
@@ -530,6 +617,7 @@ private:
     std::string model_id_;
     GenerateFn gen_fn_;
     std::string arch_ = "qwen4_35b_a3b";
+    std::shared_ptr<const IChatTemplate> chat_template_;
     optc_sock_t listen_sock_ = INVALID_SOCKET;
     int bound_port_ = 0;
     std::atomic<bool> running_{false};
@@ -935,17 +1023,10 @@ private:
             }
             bool sse_started = false;
             try {
+                const auto tmpl = chat_template_;
                 if (req.stream) {
                     if (!send_sse_headers(s)) return;
                     sse_started = true;
-                    // Stateful SSE splitter: separates <think>...</think> into delta.reasoning_content,
-                    // streams visible text into delta.content, and cleanly parses <tool_call>...</tool_call>
-                    // into standard OpenAI delta.tool_calls without leaking raw XML tags.
-                    bool in_think = req.enable_thinking;
-                    bool in_tool_buf = false;
-                    bool saw_first_piece = false;
-                    std::string pending;
-                    std::string tool_raw;
                     auto emit_delta_field = [&](const char* field, const std::string& txt) -> bool {
                         if (txt.empty()) return true;
                         std::string chunk = "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
@@ -953,96 +1034,34 @@ private:
                             json_escape(txt) + "\"},\"finish_reason\":null}]}\n\n";
                         return send_all(s, chunk);
                     };
-                    auto tail_prefix_len = [](const std::string& buf, const char* tag) -> size_t {
-                        const size_t tlen = std::strlen(tag);
-                        const size_t max_k = (std::min)(buf.size(), tlen - 1);
-                        for (size_t k = max_k; k > 0; --k) {
-                            if (buf.compare(buf.size() - k, k, tag, k) == 0) return k;
-                        }
-                        return 0;
+                    auto emit_thinking = [&](const std::string& txt) -> bool {
+                        return emit_delta_field("reasoning_content", txt);
                     };
+                    auto emit_content = [&](const std::string& txt) -> bool {
+                        return emit_delta_field("content", txt);
+                    };
+                    auto on_think_end = []() -> bool { return true; };
+
+                    detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
                     auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool {
-                        if (in_tool_buf) {
-                            tool_raw += piece;
-                            return true;
-                        }
-                        pending += piece;
-                        if (!saw_first_piece && req.enable_thinking) {
-                            if (pending.size() >= 7) {
-                                saw_first_piece = true;
-                                if (pending.rfind("<think>", 0) == 0) pending.erase(0, 7);
-                            } else if (std::string("<think>").rfind(pending, 0) == 0) {
-                                return true; // wait to strip optional leading <think>
-                            } else {
-                                saw_first_piece = true;
-                            }
-                        }
-                        while (!pending.empty()) {
-                            if (in_think) {
-                                size_t close_pos = pending.find("</think>");
-                                if (close_pos != std::string::npos) {
-                                    if (!emit_delta_field("reasoning_content", pending.substr(0, close_pos))) return false;
-                                    pending.erase(0, close_pos + 8);
-                                    while (!pending.empty() && (pending[0] == '\r' || pending[0] == '\n')) pending.erase(0, 1);
-                                    in_think = false;
-                                    continue;
-                                }
-                                size_t keep = tail_prefix_len(pending, "</think>");
-                                if (pending.size() > keep) {
-                                    if (!emit_delta_field("reasoning_content", pending.substr(0, pending.size() - keep))) return false;
-                                    pending.erase(0, pending.size() - keep);
-                                }
-                                break;
-                            } else {
-                                size_t tc_pos = pending.find("<tool_call>");
-                                if (tc_pos != std::string::npos) {
-                                    if (tc_pos > 0) {
-                                        if (!emit_delta_field("content", pending.substr(0, tc_pos))) return false;
-                                    }
-                                    tool_raw = pending.substr(tc_pos);
-                                    pending.clear();
-                                    in_tool_buf = true;
-                                    break;
-                                }
-                                size_t keep = tail_prefix_len(pending, "<tool_call>");
-                                if (pending.size() > keep) {
-                                    if (!emit_delta_field("content", pending.substr(0, pending.size() - keep))) return false;
-                                    pending.erase(0, pending.size() - keep);
-                                }
-                                break;
-                            }
-                        }
-                        return true;
+                        return splitter.push(piece, emit_thinking, on_think_end, emit_content);
                     });
-                    if (!pending.empty()) {
-                        if (in_think) {
-                            emit_delta_field("reasoning_content", pending);
-                        } else {
-                            emit_delta_field("content", pending);
-                        }
-                        pending.clear();
-                    }
+
                     std::string final_finish = st.finish_reason;
-                    if (in_tool_buf && !tool_raw.empty()) {
-                        std::string extra_text;
-                        std::vector<ToolCallSpec> calls;
-                        if (parse_qwen4_tool_calls(tool_raw, extra_text, calls) && !calls.empty()) {
-                            if (!extra_text.empty()) emit_delta_field("content", extra_text);
-                            for (size_t ci = 0; ci < calls.size(); ++ci) {
-                                const auto& tc = calls[ci];
-                                std::string cid = tc.id.empty() ? ("call_phylotic_" + std::to_string(ci)) : tc.id;
-                                std::ostringstream tco;
-                                tco << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                                    << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
-                                    << ci << ",\"id\":\"" << json_escape(cid) << "\",\"type\":\"function\",\"function\":{\"name\":\""
-                                    << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments_json)
-                                    << "\"}}]},\"finish_reason\":null}]}\n\n";
-                                send_all(s, tco.str());
-                            }
-                            final_finish = "tool_calls";
-                        } else {
-                            emit_delta_field("content", tool_raw);
+                    std::vector<ToolCallSpec> calls;
+                    if (splitter.finish(emit_thinking, emit_content, calls)) {
+                        for (size_t ci = 0; ci < calls.size(); ++ci) {
+                            const auto& tc = calls[ci];
+                            std::string cid = tc.id.empty() ? ("call_phylotic_" + std::to_string(ci)) : tc.id;
+                            std::ostringstream tco;
+                            tco << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
+                                << json_escape(model_id_) << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+                                << ci << ",\"id\":\"" << json_escape(cid) << "\",\"type\":\"function\",\"function\":{\"name\":\""
+                                << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments_json)
+                                << "\"}}]},\"finish_reason\":null}]}\n\n";
+                            send_all(s, tco.str());
                         }
+                        final_finish = "tool_calls";
                     }
                     std::ostringstream fin;
                     fin << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
@@ -1057,46 +1076,20 @@ private:
                     std::string full;
                     auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool { full += piece; return true; });
                     const std::string timings_json = format_timings_json(st);
-                    std::string reasoning;
-                    std::string content = full;
-                    if (req.enable_thinking) {
-                        size_t end_th = full.find("</think>");
-                        if (end_th != std::string::npos) {
-                            reasoning = full.substr(0, end_th);
-                            if (reasoning.rfind("<think>", 0) == 0) reasoning = reasoning.substr(7);
-                            content = full.substr(end_th + 8);
-                            size_t first_non_nl = content.find_first_not_of("\r\n");
-                            if (first_non_nl != std::string::npos) content = content.substr(first_non_nl);
-                            else content.clear();
-                        } else if (st.finish_reason == "stop") {
-                            std::string cleaned = full;
-                            if (cleaned.rfind("<think>", 0) == 0) cleaned = cleaned.substr(7);
-                            size_t first_non_nl = cleaned.find_first_not_of("\r\n");
-                            if (first_non_nl != std::string::npos) cleaned = cleaned.substr(first_non_nl);
-                            else cleaned.clear();
-                            content = std::move(cleaned);
-                            reasoning.clear();
-                        } else {
-                            reasoning = full;
-                            content.clear();
-                        }
-                    }
-                    std::string clean_content = content;
-                    std::vector<ToolCallSpec> calls;
-                    std::string final_finish = st.finish_reason;
-                    if (content.find("<tool_call>") != std::string::npos &&
-                        parse_qwen4_tool_calls(content, clean_content, calls) && !calls.empty()) {
-                        final_finish = "tool_calls";
-                    }
+                    auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
+                    std::string final_finish = split.tool_calls.empty() ? st.finish_reason : "tool_calls";
+                    const bool include_reasoning_field = tmpl->tags().supports_thinking || !split.reasoning.empty();
                     std::ostringstream oss;
                     oss << "{\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion\",\"model\":\"" << json_escape(model_id_)
-                        << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(clean_content)
-                        << "\",\"reasoning_content\":\"" << json_escape(reasoning) << "\"";
-                    if (!calls.empty()) {
+                        << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(split.content) << "\"";
+                    if (include_reasoning_field) {
+                        oss << ",\"reasoning_content\":\"" << json_escape(split.reasoning) << "\"";
+                    }
+                    if (!split.tool_calls.empty()) {
                         oss << ",\"tool_calls\":[";
-                        for (size_t ci = 0; ci < calls.size(); ++ci) {
+                        for (size_t ci = 0; ci < split.tool_calls.size(); ++ci) {
                             if (ci > 0) oss << ",";
-                            const auto& tc = calls[ci];
+                            const auto& tc = split.tool_calls[ci];
                             std::string cid = tc.id.empty() ? ("call_phylotic_" + std::to_string(ci)) : tc.id;
                             oss << "{\"id\":\"" << json_escape(cid) << "\",\"type\":\"function\",\"function\":{\"name\":\""
                                 << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments_json) << "\"}}";
@@ -1132,6 +1125,7 @@ private:
             }
             bool sse_started = false;
             try {
+                const auto tmpl = chat_template_;
                 if (req.stream) {
                     if (!send_sse_headers(s)) return;
                     sse_started = true;
@@ -1139,11 +1133,6 @@ private:
                     int next_block_idx = 0;
                     int open_block_idx = -1;
                     int open_block_kind = 0; // 0=none, 1=thinking, 2=text
-                    bool in_think = req.enable_thinking;
-                    bool in_tool_buf = false;
-                    bool saw_first_piece = false;
-                    std::string pending;
-                    std::string tool_raw;
 
                     auto ensure_message_start = [&](int prompt_n, int cache_n) -> bool {
                         if (sent_msg_start) return true;
@@ -1199,103 +1188,37 @@ private:
                             json_escape(txt) + "\"}}\n\n";
                         return send_all(s, ev);
                     };
-                    auto tail_prefix_len = [](const std::string& buf, const char* tag) -> size_t {
-                        const size_t tlen = std::strlen(tag);
-                        const size_t max_k = (std::min)(buf.size(), tlen - 1);
-                        for (size_t k = max_k; k > 0; --k) {
-                            if (buf.compare(buf.size() - k, k, tag, k) == 0) return k;
-                        }
-                        return 0;
+                    auto on_think_end = [&]() -> bool {
+                        return (open_block_kind == 1) ? close_open_block() : true;
                     };
 
+                    detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
                     auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool {
-                        if (in_tool_buf) {
-                            tool_raw += piece;
-                            return true;
-                        }
-                        pending += piece;
-                        if (!saw_first_piece && req.enable_thinking) {
-                            if (pending.size() >= 7) {
-                                saw_first_piece = true;
-                                if (pending.rfind("<think>", 0) == 0) pending.erase(0, 7);
-                            } else if (std::string("<think>").rfind(pending, 0) == 0) {
-                                return true;
-                            } else {
-                                saw_first_piece = true;
-                            }
-                        }
-                        while (!pending.empty()) {
-                            if (in_think) {
-                                size_t close_pos = pending.find("</think>");
-                                if (close_pos != std::string::npos) {
-                                    if (!emit_thinking(pending.substr(0, close_pos))) return false;
-                                    if (open_block_kind == 1 && !close_open_block()) return false;
-                                    pending.erase(0, close_pos + 8);
-                                    while (!pending.empty() && (pending[0] == '\r' || pending[0] == '\n')) pending.erase(0, 1);
-                                    in_think = false;
-                                    continue;
-                                }
-                                size_t keep = tail_prefix_len(pending, "</think>");
-                                if (pending.size() > keep) {
-                                    if (!emit_thinking(pending.substr(0, pending.size() - keep))) return false;
-                                    pending.erase(0, pending.size() - keep);
-                                }
-                                break;
-                            } else {
-                                size_t tc_pos = pending.find("<tool_call>");
-                                if (tc_pos != std::string::npos) {
-                                    if (tc_pos > 0) {
-                                        if (!emit_text(pending.substr(0, tc_pos))) return false;
-                                    }
-                                    tool_raw = pending.substr(tc_pos);
-                                    pending.clear();
-                                    in_tool_buf = true;
-                                    break;
-                                }
-                                size_t keep = tail_prefix_len(pending, "<tool_call>");
-                                if (pending.size() > keep) {
-                                    if (!emit_text(pending.substr(0, pending.size() - keep))) return false;
-                                    pending.erase(0, pending.size() - keep);
-                                }
-                                break;
-                            }
-                        }
-                        return true;
+                        return splitter.push(piece, emit_thinking, on_think_end, emit_text);
                     });
 
                     ensure_message_start(st.prompt_tokens, st.cache_n);
-                    if (!pending.empty()) {
-                        if (in_think) emit_thinking(pending);
-                        else emit_text(pending);
-                        pending.clear();
-                    }
                     std::string stop_reason = (st.finish_reason == "length") ? "max_tokens" : "end_turn";
-                    if (in_tool_buf && !tool_raw.empty()) {
-                        std::string extra_text;
-                        std::vector<ToolCallSpec> calls;
-                        if (parse_qwen4_tool_calls(tool_raw, extra_text, calls) && !calls.empty()) {
-                            if (!extra_text.empty()) emit_text(extra_text);
-                            close_open_block();
-                            for (size_t ci = 0; ci < calls.size(); ++ci) {
-                                const auto& tc = calls[ci];
-                                const int idx = next_block_idx++;
-                                const std::string tid = tc.id.empty() ? ("toolu_phylotic_" + std::to_string(ci)) : tc.id;
-                                std::string args_str = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
-                                std::ostringstream tco;
-                                tco << "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
-                                    << idx << ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"" << json_escape(tid)
-                                    << "\",\"name\":\"" << json_escape(tc.name) << "\",\"input\":{}}}\n\n"
-                                    << "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
-                                    << idx << ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\""
-                                    << json_escape(args_str) << "\"}}\n\n"
-                                    << "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
-                                    << idx << "}\n\n";
-                                send_all(s, tco.str());
-                            }
-                            stop_reason = "tool_use";
-                        } else {
-                            emit_text(tool_raw);
+                    std::vector<ToolCallSpec> calls;
+                    if (splitter.finish(emit_thinking, emit_text, calls)) {
+                        close_open_block();
+                        for (size_t ci = 0; ci < calls.size(); ++ci) {
+                            const auto& tc = calls[ci];
+                            const int idx = next_block_idx++;
+                            const std::string tid = tc.id.empty() ? ("toolu_phylotic_" + std::to_string(ci)) : tc.id;
+                            std::string args_str = tc.arguments_json.empty() ? "{}" : tc.arguments_json;
+                            std::ostringstream tco;
+                            tco << "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":"
+                                << idx << ",\"content_block\":{\"type\":\"tool_use\",\"id\":\"" << json_escape(tid)
+                                << "\",\"name\":\"" << json_escape(tc.name) << "\",\"input\":{}}}\n\n"
+                                << "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":"
+                                << idx << ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\""
+                                << json_escape(args_str) << "\"}}\n\n"
+                                << "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":"
+                                << idx << "}\n\n";
+                            send_all(s, tco.str());
                         }
+                        stop_reason = "tool_use";
                     }
                     close_open_block();
                     const int uncached_in = (std::max)(0, st.prompt_tokens - st.cache_n);
@@ -1309,55 +1232,28 @@ private:
                 } else {
                     std::string full;
                     auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool { full += piece; return true; });
-                    std::string reasoning;
-                    std::string content = full;
-                    if (req.enable_thinking) {
-                        size_t end_th = full.find("</think>");
-                        if (end_th != std::string::npos) {
-                            reasoning = full.substr(0, end_th);
-                            if (reasoning.rfind("<think>", 0) == 0) reasoning = reasoning.substr(7);
-                            content = full.substr(end_th + 8);
-                            size_t first_non_nl = content.find_first_not_of("\r\n");
-                            if (first_non_nl != std::string::npos) content = content.substr(first_non_nl);
-                            else content.clear();
-                        } else if (st.finish_reason == "stop") {
-                            std::string cleaned = full;
-                            if (cleaned.rfind("<think>", 0) == 0) cleaned = cleaned.substr(7);
-                            size_t first_non_nl = cleaned.find_first_not_of("\r\n");
-                            if (first_non_nl != std::string::npos) cleaned = cleaned.substr(first_non_nl);
-                            else cleaned.clear();
-                            content = std::move(cleaned);
-                            reasoning.clear();
-                        } else {
-                            reasoning = full;
-                            content.clear();
-                        }
-                    }
-                    std::string clean_content = content;
-                    std::vector<ToolCallSpec> calls;
-                    std::string stop_reason = (st.finish_reason == "length") ? "max_tokens" : "end_turn";
-                    if (content.find("<tool_call>") != std::string::npos &&
-                        parse_qwen4_tool_calls(content, clean_content, calls) && !calls.empty()) {
-                        stop_reason = "tool_use";
-                    }
+                    auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
+                    std::string stop_reason = !split.tool_calls.empty()
+                        ? "tool_use"
+                        : ((st.finish_reason == "length") ? "max_tokens" : "end_turn");
                     const int uncached_in = (std::max)(0, st.prompt_tokens - st.cache_n);
                     std::ostringstream oss;
                     oss << "{\"id\":\"msg_phylotic\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
                         << json_escape(model_id_) << "\",\"content\":[";
                     bool first_blk = true;
-                    if (!reasoning.empty()) {
-                        oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(reasoning) << "\"}";
+                    if (!split.reasoning.empty()) {
+                        oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(split.reasoning) << "\"}";
                         first_blk = false;
                     }
-                    if (!clean_content.empty()) {
+                    if (!split.content.empty()) {
                         if (!first_blk) oss << ",";
-                        oss << "{\"type\":\"text\",\"text\":\"" << json_escape(clean_content) << "\"}";
+                        oss << "{\"type\":\"text\",\"text\":\"" << json_escape(split.content) << "\"}";
                         first_blk = false;
                     }
-                    for (size_t ci = 0; ci < calls.size(); ++ci) {
+                    for (size_t ci = 0; ci < split.tool_calls.size(); ++ci) {
                         if (!first_blk) oss << ",";
                         first_blk = false;
-                        const auto& tc = calls[ci];
+                        const auto& tc = split.tool_calls[ci];
                         const std::string tid = tc.id.empty() ? ("toolu_phylotic_" + std::to_string(ci)) : tc.id;
                         std::string input_obj = "{}";
                         JsonVal iv;
@@ -1389,123 +1285,5 @@ private:
         send_json(s, 404, "Not Found", "{\"error\":\"not_found\"}");
     }
 };
-
-inline std::string format_qwen4_tool_call_xml(const ToolCallSpec& tc) {
-    std::string out = "<tool_call>\n<function=" + tc.name + ">\n";
-    OptcHttpServer::JsonVal args_v;
-    if (!tc.arguments_json.empty() && OptcHttpServer::parse_json_root_public(tc.arguments_json, args_v) &&
-        args_v.kind == OptcHttpServer::JsonVal::JObj) {
-        for (const auto& kv : args_v.obj) {
-            out += "<parameter=" + kv.first + ">\n";
-            if (kv.second.kind == OptcHttpServer::JsonVal::JStr) {
-                out += kv.second.str;
-            } else {
-                out += OptcHttpServer::json_val_to_string(kv.second);
-            }
-            out += "\n</parameter>\n";
-        }
-    }
-    out += "</function>\n</tool_call>";
-    return out;
-}
-
-inline bool parse_qwen4_tool_calls(const std::string& text, std::string& clean_text, std::vector<ToolCallSpec>& out_calls) {
-    out_calls.clear();
-    clean_text.clear();
-    size_t pos = 0;
-    const std::string open_tag = "<tool_call>";
-    const std::string close_tag = "</tool_call>";
-    while (pos < text.size()) {
-        size_t s = text.find(open_tag, pos);
-        if (s == std::string::npos) {
-            clean_text += text.substr(pos);
-            break;
-        }
-        clean_text += text.substr(pos, s - pos);
-        size_t body_start = s + open_tag.size();
-        size_t e = text.find(close_tag, body_start);
-        std::string inner = (e == std::string::npos) ? text.substr(body_start) : text.substr(body_start, e - body_start);
-        std::string trimmed = trim_ascii(inner);
-
-        ToolCallSpec tc;
-        bool parsed_one = false;
-
-        // Primary Qwen4 native XML form: <function=NAME>\n<parameter=KEY>\nVAL\n</parameter>\n</function>
-        size_t fn_pos = trimmed.find("<function=");
-        if (fn_pos != std::string::npos) {
-            size_t fn_gt = trimmed.find('>', fn_pos + 10);
-            if (fn_gt != std::string::npos) {
-                tc.name = trim_ascii(trimmed.substr(fn_pos + 10, fn_gt - (fn_pos + 10)));
-                size_t fn_end = trimmed.find("</function>", fn_gt + 1);
-                std::string params_str = (fn_end == std::string::npos)
-                    ? trimmed.substr(fn_gt + 1)
-                    : trimmed.substr(fn_gt + 1, fn_end - (fn_gt + 1));
-                std::ostringstream aj;
-                aj << "{";
-                bool first_p = true;
-                size_t pcur = 0;
-                while (pcur < params_str.size()) {
-                    size_t ps = params_str.find("<parameter=", pcur);
-                    if (ps == std::string::npos) break;
-                    size_t pgt = params_str.find('>', ps + 11);
-                    if (pgt == std::string::npos) break;
-                    std::string pkey = trim_ascii(params_str.substr(ps + 11, pgt - (ps + 11)));
-                    size_t pe = params_str.find("</parameter>", pgt + 1);
-                    std::string pval = (pe == std::string::npos)
-                        ? params_str.substr(pgt + 1)
-                        : params_str.substr(pgt + 1, pe - (pgt + 1));
-                    // Strip single leading/trailing newline added by template around parameter value
-                    if (!pval.empty() && pval.front() == '\r') pval.erase(0, 1);
-                    if (!pval.empty() && pval.front() == '\n') pval.erase(0, 1);
-                    if (!pval.empty() && pval.back() == '\n') pval.pop_back();
-                    if (!pval.empty() && pval.back() == '\r') pval.pop_back();
-                    if (!first_p) aj << ",";
-                    first_p = false;
-                    aj << "\"" << json_escape(pkey) << "\":";
-                    // Preserve native JSON booleans/numbers/arrays/objects when exact JSON; otherwise quote as string
-                    OptcHttpServer::JsonVal pv;
-                    std::string ptrim = trim_ascii(pval);
-                    if (!ptrim.empty() &&
-                        (ptrim == "true" || ptrim == "false" || ptrim == "null" ||
-                         ptrim[0] == '{' || ptrim[0] == '[' || ptrim[0] == '-' ||
-                         (ptrim[0] >= '0' && ptrim[0] <= '9')) &&
-                        OptcHttpServer::parse_json_root_public(ptrim, pv) &&
-                        pv.kind != OptcHttpServer::JsonVal::JStr) {
-                        aj << OptcHttpServer::json_val_to_string(pv);
-                    } else {
-                        aj << "\"" << json_escape(pval) << "\"";
-                    }
-                    pcur = (pe == std::string::npos) ? params_str.size() : (pe + 12);
-                }
-                aj << "}";
-                tc.arguments_json = aj.str();
-                parsed_one = !tc.name.empty();
-            }
-        } else if (!trimmed.empty() && trimmed.front() == '{') {
-            // Fallback JSON form: {"name": "...", "arguments": {...}}
-            OptcHttpServer::JsonVal jv;
-            if (OptcHttpServer::parse_json_root_public(trimmed, jv) && jv.kind == OptcHttpServer::JsonVal::JObj) {
-                const auto* nm = jv.get("name");
-                const auto* ar = jv.get("arguments");
-                if (nm && nm->kind == OptcHttpServer::JsonVal::JStr && !nm->str.empty()) {
-                    tc.name = nm->str;
-                    if (ar && ar->kind == OptcHttpServer::JsonVal::JObj) tc.arguments_json = OptcHttpServer::json_val_to_string(*ar);
-                    else if (ar && ar->kind == OptcHttpServer::JsonVal::JStr) tc.arguments_json = ar->str;
-                    else tc.arguments_json = "{}";
-                    parsed_one = true;
-                }
-            }
-        }
-
-        if (parsed_one) {
-            out_calls.push_back(std::move(tc));
-        } else {
-            clean_text += (e == std::string::npos) ? text.substr(s) : text.substr(s, (e + close_tag.size()) - s);
-        }
-        pos = (e == std::string::npos) ? text.size() : (e + close_tag.size());
-    }
-    clean_text = trim_ascii(clean_text);
-    return !out_calls.empty();
-}
 
 } // namespace optc
