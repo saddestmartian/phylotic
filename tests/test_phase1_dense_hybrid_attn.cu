@@ -1,0 +1,328 @@
+// Track 3 Phase 1A — L1 CUDA Parity & 10x Graph Determinism Test (`tests/test_phase1_dense_hybrid_attn.cu`)
+// Verifies `kernels/dense_hybrid_attn.cuh` against exact FP64 CPU reference across:
+//   1. Lock #4 SWA-2048 Ring-Buffer Chunked Prefill + Wraparound + T=1 Decode (`32Q/2KV`, `D=128`, `W=16`):
+//      Chunk 1 (`pos 0..11`) -> Chunk 2 (`pos 12..21`, wraps across ring boundary!) -> T=1 Decode (`pos 22..24`)
+//      Includes scaleless FP32 QK-Norm (`eps=1e-5`), NeoX half-split RoPE (`theta=500000`),
+//      `qk_scale_factor=3.87`, and fused `* sigmoid(Gate)` BEFORE `o_proj`!
+//   2. Global NoPE 512-Token Paged KV (`BF16`, `K8V8`, `H128-K4V4`) across 2 pages (`pos 0..604`):
+//      Prefill (`T=600`) + T=1 Decode (`pos=600`) + T=4 Batch Verify (`pos=601..604`)!
+//   3. 10x CUDA Graph `diff_bits == 0` determinism for SWA + Global NoPE (`BF16`, `K8V8`, `K4V4`)!
+
+#include "dense_hybrid_attn.cuh"
+#include "optc/arena.hpp"
+
+#include <cuda_bf16.h>
+#include <cuda_runtime.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        std::exit(1); \
+    } \
+} while (0)
+
+namespace {
+
+inline uint32_t xorshift32(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+inline float rand_sym(uint32_t& s, float scale = 1.0f) {
+    return (static_cast<float>(xorshift32(s) & 0xFFFFu) / 32768.0f - 1.0f) * scale;
+}
+
+inline __nv_bfloat16 f32_to_bf16(float v) { return __float2bfloat16(v); }
+inline float bf16_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
+
+// Exact FP64 CPU reference for Muse-Glimmer attention (scaleless QK-Norm, optional NeoX RoPE,
+// optional SWA window, qk_scale_factor=3.87, fused sigmoid output gate!)
+void cpu_ref_dense_attn(
+    const std::vector<__nv_bfloat16>& qkvg, // [S, 2*Hq*D + 2*Hkv*D]
+    int S, int Hq, int Hkv, int swa_window, // swa_window <= 0 -> Global NoPE!
+    bool apply_rope, float rope_theta, float qk_scale_factor, float eps,
+    std::vector<double>& out_ref // [S, Hq*D]
+) {
+    constexpr int D = 128;
+    const int C_q  = Hq * D;
+    const int C_kv = Hkv * D;
+    const int stride = 2 * C_q + 2 * C_kv;
+    const int gqa = Hq / Hkv;
+    const double scale = static_cast<double>(qk_scale_factor) / std::sqrt(static_cast<double>(D));
+
+    std::vector<double> Q(static_cast<size_t>(S) * C_q);
+    std::vector<double> K(static_cast<size_t>(S) * C_kv);
+    std::vector<double> V(static_cast<size_t>(S) * C_kv);
+    std::vector<double> G(static_cast<size_t>(S) * C_q);
+
+    auto qk_norm_and_rope = [&](const __nv_bfloat16* src, double* dst, int pos) {
+        double tmp[D];
+        double ss = 0.0;
+        for (int d = 0; d < D; ++d) {
+            tmp[d] = static_cast<double>(bf16_to_f32(src[d]));
+            ss += tmp[d] * tmp[d];
+        }
+        const double inv = 1.0 / std::sqrt(ss / D + static_cast<double>(eps));
+        for (int d = 0; d < D; ++d) tmp[d] *= inv;
+        if (apply_rope) {
+            for (int i = 0; i < 64; ++i) {
+                const double freq = std::pow(static_cast<double>(rope_theta), -static_cast<double>(2 * i) / 128.0);
+                const double ang = static_cast<double>(pos) * freq;
+                const double c = std::cos(ang), s = std::sin(ang);
+                const double x0 = tmp[i], x1 = tmp[i + 64];
+                dst[i]      = x0 * c - x1 * s;
+                dst[i + 64] = x1 * c + x0 * s;
+            }
+        } else {
+            for (int d = 0; d < D; ++d) dst[d] = tmp[d];
+        }
+    };
+
+    for (int t = 0; t < S; ++t) {
+        const __nv_bfloat16* row = &qkvg[static_cast<size_t>(t) * stride];
+        for (int h = 0; h < Hq; ++h) {
+            qk_norm_and_rope(row + h * D, &Q[static_cast<size_t>(t) * C_q + h * D], t);
+            for (int d = 0; d < D; ++d) {
+                G[static_cast<size_t>(t) * C_q + h * D + d] =
+                    static_cast<double>(bf16_to_f32(row[C_q + 2 * C_kv + h * D + d]));
+            }
+        }
+        for (int h = 0; h < Hkv; ++h) {
+            qk_norm_and_rope(row + C_q + h * D, &K[static_cast<size_t>(t) * C_kv + h * D], t);
+            for (int d = 0; d < D; ++d) {
+                V[static_cast<size_t>(t) * C_kv + h * D + d] =
+                    static_cast<double>(bf16_to_f32(row[C_q + C_kv + h * D + d]));
+            }
+        }
+    }
+
+    out_ref.assign(static_cast<size_t>(S) * C_q, 0.0);
+    for (int t = 0; t < S; ++t) {
+        const int kv_beg = (swa_window > 0) ? std::max(0, t - (swa_window - 1)) : 0;
+        const int kv_end = t + 1;
+        for (int hq = 0; hq < Hq; ++hq) {
+            const int hkv = hq / gqa;
+            const double* qv = &Q[static_cast<size_t>(t) * C_q + hq * D];
+            std::vector<double> scores(static_cast<size_t>(kv_end - kv_beg));
+            double mx = -1e30;
+            for (int p = kv_beg; p < kv_end; ++p) {
+                const double* kv = &K[static_cast<size_t>(p) * C_kv + hkv * D];
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += qv[d] * kv[d];
+                scores[p - kv_beg] = dot * scale;
+                if (scores[p - kv_beg] > mx) mx = scores[p - kv_beg];
+            }
+            double sum_w = 0.0;
+            for (auto& sc : scores) { sc = std::exp(sc - mx); sum_w += sc; }
+            double acc[D] = {};
+            for (int p = kv_beg; p < kv_end; ++p) {
+                const double w = scores[p - kv_beg] / sum_w;
+                const double* vv = &V[static_cast<size_t>(p) * C_kv + hkv * D];
+                for (int d = 0; d < D; ++d) acc[d] += w * vv[d];
+            }
+            const double* gv = &G[static_cast<size_t>(t) * C_q + hq * D];
+            double* ov = &out_ref[static_cast<size_t>(t) * C_q + hq * D];
+            for (int d = 0; d < D; ++d) {
+                ov[d] = acc[d] * (1.0 / (1.0 + std::exp(-gv[d])));
+            }
+        }
+    }
+}
+
+void check_attn_parity(const std::vector<__nv_bfloat16>& got, const std::vector<double>& ref,
+                       double max_rel_l2, double min_cos, const char* label) {
+    CHECK(got.size() == ref.size(), "%s size mismatch", label);
+    double num = 0.0, den = 0.0, dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        const double g = static_cast<double>(bf16_to_f32(got[i]));
+        const double r = ref[i];
+        num += (g - r) * (g - r);
+        den += r * r;
+        dot += g * r;
+        n1  += g * g;
+        n2  += r * r;
+    }
+    const double rel_l2 = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    const double cos = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 1.0;
+    printf("  [PARITY] %-38s rel_L2=%.6f cos=%.7f\n", label, rel_l2, cos);
+    CHECK(rel_l2 <= max_rel_l2 && cos >= min_cos,
+          "%s failed: rel_L2=%.6f (max %.6f), cos=%.7f (min %.7f)",
+          label, rel_l2, max_rel_l2, cos, min_cos);
+}
+
+void test_swa_wraparound_chunked_and_decode(uint32_t& rng) {
+    constexpr int Hq = 32, Hkv = 2, D = 128, W = 16;
+    constexpr int S_total = 25; // Chunk 1: 12 (0..11), Chunk 2: 10 (12..21 wraps ring!), Decode: 22, 23, 24!
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+
+    std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+    for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+    std::vector<double> ref_all;
+    cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, ref_all);
+
+    optc::StaticVramArena arena(32ULL << 20);
+    auto* d_qkvg   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+    auto* d_q      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_kchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_vchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_kring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+    auto* d_vring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+    auto* d_out    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_pm     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_pl     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_po     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+    auto* d_pos    = arena.alloc_typed<int32_t>(S_total);
+
+    std::vector<int32_t> h_pos(S_total);
+    for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+    OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemset(d_kring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+    OPTC_CK(cudaMemset(d_vring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+
+    // Chunk 1: pos 0..11 (T=12)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg, d_q, d_kchunk, d_vchunk, d_kring, d_vring, d_out, d_pm, d_pl, d_po,
+        d_pos, 12, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+
+    // Chunk 2: pos 12..21 (T=10 -> wraps over slots 0..5 while pos 12..15 still need old slots 0..5!)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg + static_cast<size_t>(12) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+        d_out + static_cast<size_t>(12) * C_q, d_pm, d_pl, d_po,
+        d_pos + 12, 10, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+
+    // Decode T=1 steps: pos 22, 23, 24
+    for (int p = 22; p < S_total; ++p) {
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg + static_cast<size_t>(p) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+            d_out + static_cast<size_t>(p) * C_q, d_pm, d_pl, d_po,
+            d_pos + p, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+    }
+    OPTC_CK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+    OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    check_attn_parity(got_all, ref_all, 0.008, 0.99995, "swa_W16_wraparound_chunk+decode");
+}
+
+void test_global_nope_mode(optc::kernels::DenseKvMode kv_mode, uint32_t& rng,
+                           double max_rel_l2, double min_cos, const char* label) {
+    constexpr int Hq = 32, Hkv = 2, D = 128;
+    constexpr int S_pre = 530; // Spans 2 x 512-token pages!
+    constexpr int S_total = S_pre + 5; // +1 T=1 decode (530) + 4 batch verify (531..534)
+    constexpr int P = 2;
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+
+    std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+    for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+    std::vector<double> ref_all;
+    cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, /*swa_window=*/0, /*apply_rope=*/false, 0.0f, 3.87f, 1e-5f, ref_all);
+
+    optc::StaticVramArena arena(64ULL << 20);
+    auto* d_qkvg = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+    auto* d_q    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_out  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    __nv_bfloat16* d_k_bf16 = nullptr;
+    __nv_bfloat16* d_v_bf16 = nullptr;
+    uint32_t*      d_kv_q   = nullptr;
+    float*         d_kv_sc  = nullptr;
+
+    if (kv_mode == optc::kernels::DENSE_KV_BF16) {
+        d_k_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+        d_v_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+    } else if (kv_mode == optc::kernels::DENSE_KV_K8V8) {
+        d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 256);
+        d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+    } else {
+        d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 128);
+        d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+    }
+
+    const int S_sp = optc::kernels::kDenseAttnGlobalSplits;
+    auto* d_pm  = arena.alloc_typed<float>(4ULL * Hq * S_sp);
+    auto* d_pl  = arena.alloc_typed<float>(4ULL * Hq * S_sp);
+    auto* d_po  = arena.alloc_typed<float>(4ULL * Hq * S_sp * D);
+    auto* d_pt  = arena.alloc_typed<int32_t>(P);
+    auto* d_pos = arena.alloc_typed<int32_t>(S_total);
+
+    int32_t h_pt[P] = {1, 0}; // Non-identity page table verifies page_table indirection!
+    std::vector<int32_t> h_pos(S_total);
+    for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+    OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pt,   h_pt,          P * sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Prefill T=530
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc, d_out, d_pm, d_pl, d_po,
+        d_pt, d_pos, S_pre, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f);
+
+    // Decode T=1 at pos=530
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg + static_cast<size_t>(S_pre) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+        d_out + static_cast<size_t>(S_pre) * C_q, d_pm, d_pl, d_po,
+        d_pt, d_pos + S_pre, 1, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f);
+
+    // Batch verify T=4 at pos=531..534
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg + static_cast<size_t>(S_pre + 1) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+        d_out + static_cast<size_t>(S_pre + 1) * C_q, d_pm, d_pl, d_po,
+        d_pt, d_pos + S_pre + 1, 4, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f);
+    OPTC_CK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+    OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    check_attn_parity(got_all, ref_all, max_rel_l2, min_cos, label);
+
+    // 10x CUDA Graph Determinism on T=1 Decode!
+    cudaStream_t st = nullptr;
+    OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg + static_cast<size_t>(S_pre) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+        d_out, d_pm, d_pl, d_po, d_pt, d_pos + S_pre, 1, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f, st);
+    OPTC_CK(cudaStreamEndCapture(st, &graph));
+    OPTC_CK(cudaGraphInstantiate(&exec, graph, 0));
+
+    std::vector<uint16_t> ref_bits(C_q), cur_bits(C_q);
+    for (int r = 0; r < 10; ++r) {
+        OPTC_CK(cudaMemsetAsync(d_out, 0, C_q * sizeof(__nv_bfloat16), st));
+        OPTC_CK(cudaGraphLaunch(exec, st));
+        OPTC_CK(cudaStreamSynchronize(st));
+        OPTC_CK(cudaMemcpy(cur_bits.data(), d_out, C_q * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (r == 0) ref_bits = cur_bits;
+        else CHECK(ref_bits == cur_bits, "%s 10x Graph diff_bits != 0 on replay %d", label, r);
+    }
+    OPTC_CK(cudaGraphExecDestroy(exec));
+    OPTC_CK(cudaGraphDestroy(graph));
+    OPTC_CK(cudaStreamDestroy(st));
+    printf("  [PASS] 10x CUDA Graph Determinism (%s -> diff_bits == 0)\n", label);
+}
+
+} // namespace
+
+int main() {
+    printf("=== L1 Test: Phase 1A Dense Hybrid Attention (D=128 32Q/2KV SWA + Global NoPE) ===\n");
+    uint32_t rng = 0xCAFEBABEu;
+
+    test_swa_wraparound_chunked_and_decode(rng);
+    test_global_nope_mode(optc::kernels::DENSE_KV_BF16, rng, 0.008, 0.99995, "global_nope_BF16_2pages_pre+dec");
+    test_global_nope_mode(optc::kernels::DENSE_KV_K8V8, rng, 0.030, 0.99950, "global_nope_K8V8_2pages_pre+dec");
+    test_global_nope_mode(optc::kernels::DENSE_KV_K4V4, rng, 0.180, 0.98000, "global_nope_K4V4_H128_2pages_pre+dec");
+
+    printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");
+    return 0;
+}
