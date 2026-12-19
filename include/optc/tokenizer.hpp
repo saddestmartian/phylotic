@@ -12,6 +12,7 @@
 #include "json_mini.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -140,7 +141,7 @@ inline std::string flush_utf8_stream_carry(std::string& utf8_carry, std::string_
 
 } // namespace detail
 
-class Qwen4Tokenizer final : public ITokenizer {
+class ByteLevelBpeTokenizer : public ITokenizer {
 public:
     bool load_from_file(const std::string& path) override {
         std::ifstream f(path, std::ios::binary);
@@ -159,6 +160,7 @@ public:
 
         init_byte_tables();
         parse_tokenizer_json(buf);
+
         // Sort added-token match tables longest-first for greedy matching
         auto by_len_desc = [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); };
         std::sort(special_tokens_.begin(), special_tokens_.end(), by_len_desc);
@@ -168,13 +170,10 @@ public:
         all_added_tokens_.insert(all_added_tokens_.end(), non_special_added_tokens_.begin(), non_special_added_tokens_.end());
         std::sort(all_added_tokens_.begin(), all_added_tokens_.end(), by_len_desc);
 
-        // Populate canonical Qwen4 EOS token IDs if present in the loaded vocabulary
-        for (const char* eos_tok : {"<|im_end|>", "<|endoftext|>"}) {
-            auto it = vocab_.find(eos_tok);
-            if (it != vocab_.end()) {
-                eos_ids_.push_back(it->second);
-            }
-        }
+        build_added_lookup(all_added_tokens_, lookup_all_);
+        build_added_lookup(non_special_added_tokens_, lookup_nonspec_);
+
+        configure_special_ids();
         return true;
     }
 
@@ -188,31 +187,31 @@ public:
         if (add_bos && bos_id_ >= 0) {
             out.push_back(bos_id_);
         }
-        const auto& active_added = parse_special ? all_added_tokens_ : non_special_added_tokens_;
-        if (active_added.empty()) {
+        const AddedLookup& lookup = parse_special ? lookup_all_ : lookup_nonspec_;
+        if (lookup.empty) {
             encode_normal_segment(text, out);
             return out;
         }
         size_t pos = 0;
         while (pos < text.size()) {
-            // Check active added tokens first (longest match)
-            bool matched_added = false;
-            for (const auto& [tok_str, tok_id] : active_added) {
-                if (pos + tok_str.size() <= text.size() &&
-                    text.compare(pos, tok_str.size(), tok_str) == 0) {
-                    out.push_back(tok_id);
-                    pos += tok_str.size();
-                    matched_added = true;
-                    break;
-                }
+            int32_t matched_id = -1;
+            size_t matched_len = 0;
+            if (match_added_at(lookup, text, pos, matched_id, matched_len)) {
+                out.push_back(matched_id);
+                pos += matched_len;
+                continue;
             }
-            if (matched_added) continue;
-
-            // Find next active added token boundary
-            size_t next_added = text.size();
-            for (const auto& [tok_str, _] : active_added) {
-                size_t p = text.find(tok_str, pos);
-                if (p != std::string_view::npos && p < next_added) next_added = p;
+            // Single O(N) forward scan to the next active added-token boundary (avoids O(N * 2048)!)
+            size_t next_added = pos + 1;
+            while (next_added < text.size()) {
+                if (lookup.lead_mask[static_cast<uint8_t>(text[next_added])]) {
+                    int32_t tmp_id = -1;
+                    size_t tmp_len = 0;
+                    if (match_added_at(lookup, text, next_added, tmp_id, tmp_len)) {
+                        break;
+                    }
+                }
+                ++next_added;
             }
             encode_normal_segment(text.substr(pos, next_added - pos), out);
             pos = next_added;
@@ -264,14 +263,24 @@ public:
 
     std::vector<int32_t> eos_token_ids() const override { return eos_ids_; }
 
-    const char* tokenizer_kind() const noexcept override { return "qwen4_bpe"; }
+protected:
+    struct AddedLookup {
+        bool empty = true;
+        std::array<bool, 256> lead_mask{};
+        // O(1) fast path for standard `<|...|>` added tokens (2,048 tokens in Muse-Glimmer!)
+        std::unordered_map<std::string, int32_t> pipe_map;
+        size_t max_pipe_len = 0;
+        // All other added tokens bucketed by lead byte, sorted longest-first
+        std::array<std::vector<std::pair<std::string, int32_t>>, 256> buckets;
+    };
 
-private:
     std::unordered_map<std::string, int32_t> vocab_;
     std::vector<std::string> id_to_token_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
     std::vector<std::pair<std::string, int32_t>> all_added_tokens_;
+    AddedLookup lookup_all_;
+    AddedLookup lookup_nonspec_;
     std::unordered_map<int32_t, bool> is_special_id_;
     std::unordered_map<int32_t, bool> is_added_id_;
     // Merge rank map: key = (uint64_t(left_id) << 32) | right_id -> (rank, merged_id)
@@ -281,6 +290,80 @@ private:
 
     std::string byte_to_utf8_[256];
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+
+    virtual void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const = 0;
+    virtual void configure_special_ids() = 0;
+
+    static bool is_simple_pipe_token(const std::string& tok) {
+        if (tok.size() < 5) return false;
+        if (tok[0] != '<' || tok[1] != '|') return false;
+        if (tok[tok.size() - 2] != '|' || tok[tok.size() - 1] != '>') return false;
+        // Ensure no inner `|>` so scanning for first `|>` is exact
+        return tok.find("|>", 2) == tok.size() - 2;
+    }
+
+    static void build_added_lookup(const std::vector<std::pair<std::string, int32_t>>& sorted_desc, AddedLookup& dst) {
+        dst = AddedLookup{};
+        dst.empty = sorted_desc.empty();
+        dst.lead_mask.fill(false);
+        for (const auto& [tok, id] : sorted_desc) {
+            if (tok.empty()) continue;
+            const uint8_t lead = static_cast<uint8_t>(tok[0]);
+            dst.lead_mask[lead] = true;
+            if (is_simple_pipe_token(tok)) {
+                if (dst.pipe_map.find(tok) == dst.pipe_map.end()) {
+                    dst.pipe_map.emplace(tok, id);
+                    if (tok.size() > dst.max_pipe_len) dst.max_pipe_len = tok.size();
+                }
+            } else {
+                dst.buckets[lead].emplace_back(tok, id);
+            }
+        }
+    }
+
+    static bool match_added_at(const AddedLookup& lookup, std::string_view text, size_t pos, int32_t& out_id, size_t& out_len) {
+        const uint8_t lead = static_cast<uint8_t>(text[pos]);
+        if (!lookup.lead_mask[lead]) return false;
+
+        int32_t best_id = -1;
+        size_t best_len = 0;
+
+        // 1. Check O(1) `<|...|>` hash table when text starts with `<|`
+        if (lead == static_cast<uint8_t>('<') && !lookup.pipe_map.empty() &&
+            pos + 4 < text.size() && text[pos + 1] == '|') {
+            const size_t search_lim = (std::min)(text.size(), pos + lookup.max_pipe_len);
+            const std::string_view window = text.substr(pos + 2, search_lim - (pos + 2));
+            const size_t rel_close = window.find("|>");
+            if (rel_close != std::string_view::npos) {
+                const size_t cand_len = rel_close + 4;
+                std::string key(text.substr(pos, cand_len));
+                auto it = lookup.pipe_map.find(key);
+                if (it != lookup.pipe_map.end()) {
+                    best_id = it->second;
+                    best_len = cand_len;
+                }
+            }
+        }
+
+        // 2. Check bucket for `lead` (already sorted longest-first)
+        const auto& bkt = lookup.buckets[lead];
+        for (const auto& [tok_str, tok_id] : bkt) {
+            if (tok_str.size() <= best_len) break;
+            if (pos + tok_str.size() <= text.size() &&
+                text.compare(pos, tok_str.size(), tok_str) == 0) {
+                best_id = tok_id;
+                best_len = tok_str.size();
+                break;
+            }
+        }
+
+        if (best_len > 0) {
+            out_id = best_id;
+            out_len = best_len;
+            return true;
+        }
+        return false;
+    }
 
     static void append_utf8(uint32_t cp, std::string& dst) {
         append_utf8_cp(cp, dst);
@@ -340,6 +423,43 @@ private:
     static bool is_unicode_mark(uint32_t cp) {
         return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0xFE20 && cp <= 0xFE2F);
     }
+    static bool is_unicode_upper_or_title(uint32_t cp) {
+        if (cp >= 'A' && cp <= 'Z') return true;
+        if (cp < 0x80) return false;
+        if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) return true; // Latin-1 Lu
+        if (cp >= 0x0100 && cp <= 0x0137) return (cp & 1u) == 0;                           // Latin Ext-A Lu
+        if (cp >= 0x0139 && cp <= 0x0148) return (cp & 1u) == 1;
+        if (cp >= 0x014A && cp <= 0x0177) return (cp & 1u) == 0;
+        if (cp == 0x0178) return true;
+        if (cp >= 0x0179 && cp <= 0x017E) return (cp & 1u) == 1;
+        if (cp == 0x0386 || (cp >= 0x0388 && cp <= 0x038A) || cp == 0x038C ||
+            cp == 0x038E || cp == 0x038F || (cp >= 0x0391 && cp <= 0x03AB)) return true;   // Greek Lu
+        if (cp >= 0x0400 && cp <= 0x042F) return true;                                     // Cyrillic Lu
+        if (cp >= 0x0460 && cp <= 0x0481) return (cp & 1u) == 0;
+        if (cp >= 0x048A && cp <= 0x04BF) return (cp & 1u) == 0;
+        if (cp >= 0x04C1 && cp <= 0x04CE) return (cp & 1u) == 1;
+        if (cp >= 0x04D0 && cp <= 0x04FF) return (cp & 1u) == 0;
+        if (cp >= 0x1E00 && cp <= 0x1EFF) return (cp & 1u) == 0;                           // Latin Ext Additional Lu
+        return false;
+    }
+    static bool is_unicode_lower(uint32_t cp) {
+        if (cp >= 'a' && cp <= 'z') return true;
+        if (cp < 0x80) return false;
+        if ((cp >= 0x00DF && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FF)) return true; // Latin-1 Ll
+        if (cp >= 0x0100 && cp <= 0x0137) return (cp & 1u) == 1;                           // Latin Ext-A Ll
+        if (cp == 0x0138 || cp == 0x0149 || cp == 0x017F) return true;
+        if (cp >= 0x0139 && cp <= 0x0148) return (cp & 1u) == 0;
+        if (cp >= 0x014A && cp <= 0x0177) return (cp & 1u) == 1;
+        if (cp >= 0x0179 && cp <= 0x017E) return (cp & 1u) == 0;
+        if (cp >= 0x03AC && cp <= 0x03CE) return true;                                     // Greek Ll
+        if (cp >= 0x0430 && cp <= 0x045F) return true;                                     // Cyrillic Ll
+        if (cp >= 0x0460 && cp <= 0x0481) return (cp & 1u) == 1;
+        if (cp >= 0x048A && cp <= 0x04BF) return (cp & 1u) == 1;
+        if (cp >= 0x04C1 && cp <= 0x04CE) return (cp & 1u) == 0;
+        if (cp >= 0x04D0 && cp <= 0x04FF) return (cp & 1u) == 1;
+        if (cp >= 0x1E00 && cp <= 0x1EFF) return (cp & 1u) == 1;                           // Latin Ext Additional Ll
+        return false;
+    }
     static bool is_unicode_letter(uint32_t cp) {
         if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
         if (cp < 0x80) return false;
@@ -354,98 +474,10 @@ private:
     }
     static bool is_lm(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_mark(cp); }
 
-    // Exact Qwen4 pre-tokenizer regex matcher:
-    //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-    void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const {
-        // Decode segment into codepoints + byte offsets
-        std::vector<uint32_t> cps;
-        std::vector<size_t> offs;
-        cps.reserve(seg.size());
-        offs.reserve(seg.size() + 1);
-        size_t bi = 0;
-        while (bi < seg.size()) {
-            offs.push_back(bi);
-            cps.push_back(next_utf8(seg, bi));
-        }
-        offs.push_back(seg.size());
-
-        const size_t n = cps.size();
-        size_t i = 0;
-        auto lower_ascii = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
-
-        while (i < n) {
-            size_t start = i;
-            // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-            if (cps[i] == '\'' && i + 1 < n) {
-                uint32_t c1 = lower_ascii(cps[i + 1]);
-                uint32_t c2 = (i + 2 < n) ? lower_ascii(cps[i + 2]) : 0;
-                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                    i += 2;
-                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                    continue;
-                }
-                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    i += 3;
-                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                    continue;
-                }
-            }
-            // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-            if (is_lm(cps[i])) {
-                while (i < n && is_lm(cps[i])) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
-            }
-            if (cps[i] != '\r' && cps[i] != '\n' && !is_unicode_letter(cps[i]) && !is_unicode_number(cps[i]) &&
-                i + 1 < n && is_lm(cps[i + 1])) {
-                ++i;
-                while (i < n && is_lm(cps[i])) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
-            }
-            // Branch 3: \p{N} (single digit!)
-            if (is_unicode_number(cps[i])) {
-                ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
-            }
-            // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-            auto is_punct = [](uint32_t c) { return !is_unicode_space(c) && !is_lm(c) && !is_unicode_number(c); };
-            if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
-                if (cps[i] == ' ') ++i;
-                while (i < n && is_punct(cps[i])) ++i;
-                while (i < n && (cps[i] == '\r' || cps[i] == '\n')) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
-            }
-            // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
-            if (is_unicode_space(cps[i])) {
-                size_t j = i;
-                size_t last_nl = std::string::npos;
-                while (j < n && is_unicode_space(cps[j])) {
-                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
-                    ++j;
-                }
-                if (last_nl != std::string::npos) {
-                    i = last_nl + 1; // \s*[\r\n]+
-                } else if (j < n && j - i > 1) {
-                    i = j - 1; // \s+(?!\S) leaves 1 space before non-space!
-                } else {
-                    i = j; // \s+
-                }
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
-            }
-            // Fallback single codepoint
-            ++i;
-            bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-        }
-    }
-
     // O(N log N) linked-list + min-heap BPE encoder
     void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
         if (chunk.empty()) return;
-        // Fast path: whole chunk directly in vocab
+        // Fast path: whole chunk directly in vocab (also satisfies `ignore_merges = true` for Muse)
         std::string mapped;
         mapped.reserve(chunk.size() * 2);
         for (unsigned char b : chunk) mapped += byte_to_utf8_[b];
@@ -513,6 +545,7 @@ private:
         }
     }
 
+private:
     // Fast zero-dependency streaming JSON helpers for large vocab/merges arrays in HuggingFace `tokenizer.json`
     static std::string parse_json_string(const std::string& s, size_t& i) {
         std::string out;
@@ -662,9 +695,286 @@ private:
     }
 };
 
+class Qwen4Tokenizer final : public ByteLevelBpeTokenizer {
+public:
+    const char* tokenizer_kind() const noexcept override { return "qwen4_bpe"; }
+
+protected:
+    void configure_special_ids() override {
+        bos_id_ = -1;
+        // Populate canonical Qwen4 EOS token IDs if present in the loaded vocabulary
+        for (const char* eos_tok : {"<|im_end|>", "<|endoftext|>"}) {
+            auto it = vocab_.find(eos_tok);
+            if (it != vocab_.end()) {
+                eos_ids_.push_back(it->second);
+            }
+        }
+    }
+
+    // Exact Qwen4 pre-tokenizer regex matcher:
+    //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+    void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const override {
+        std::vector<uint32_t> cps;
+        std::vector<size_t> offs;
+        cps.reserve(seg.size());
+        offs.reserve(seg.size() + 1);
+        size_t bi = 0;
+        while (bi < seg.size()) {
+            offs.push_back(bi);
+            cps.push_back(next_utf8(seg, bi));
+        }
+        offs.push_back(seg.size());
+
+        const size_t n = cps.size();
+        size_t i = 0;
+        auto lower_ascii = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
+
+        while (i < n) {
+            size_t start = i;
+            // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+            if (cps[i] == '\'' && i + 1 < n) {
+                uint32_t c1 = lower_ascii(cps[i + 1]);
+                uint32_t c2 = (i + 2 < n) ? lower_ascii(cps[i + 2]) : 0;
+                if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
+                    i += 2;
+                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                    continue;
+                }
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                    i += 3;
+                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                    continue;
+                }
+            }
+            // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+            if (is_lm(cps[i])) {
+                while (i < n && is_lm(cps[i])) ++i;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            if (cps[i] != '\r' && cps[i] != '\n' && !is_unicode_letter(cps[i]) && !is_unicode_number(cps[i]) &&
+                i + 1 < n && is_lm(cps[i + 1])) {
+                ++i;
+                while (i < n && is_lm(cps[i])) ++i;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            // Branch 3: \p{N} (single digit!)
+            if (is_unicode_number(cps[i])) {
+                ++i;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+            auto is_punct = [](uint32_t c) { return !is_unicode_space(c) && !is_lm(c) && !is_unicode_number(c); };
+            if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
+                if (cps[i] == ' ') ++i;
+                while (i < n && is_punct(cps[i])) ++i;
+                while (i < n && (cps[i] == '\r' || cps[i] == '\n')) ++i;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_unicode_space(cps[i])) {
+                size_t j = i;
+                size_t last_nl = std::string::npos;
+                while (j < n && is_unicode_space(cps[j])) {
+                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
+                    ++j;
+                }
+                if (last_nl != std::string::npos) {
+                    i = last_nl + 1; // \s*[\r\n]+
+                } else if (j < n && j - i > 1) {
+                    i = j - 1; // \s+(?!\S) leaves 1 space before non-space!
+                } else {
+                    i = j; // \s+
+                }
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            // Fallback single codepoint
+            ++i;
+            bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+        }
+    }
+};
+
+class MuseTokenizer final : public ByteLevelBpeTokenizer {
+public:
+    const char* tokenizer_kind() const noexcept override { return "muse_bpe"; }
+
+protected:
+    void configure_special_ids() override {
+        auto bos_it = vocab_.find("<|begin_of_text|>");
+        bos_id_ = (bos_it != vocab_.end()) ? bos_it->second : -1;
+        // Canonical Muse-Glimmer stop tokens: <|end_of_text|> (200001) and <|eot|> (200008).
+        // NOTE: <|eom|> (200007) is an intra-turn channel separator and MUST NOT be in eos_ids_!
+        for (const char* eos_tok : {"<|end_of_text|>", "<|eot|>"}) {
+            auto it = vocab_.find(eos_tok);
+            if (it != vocab_.end()) {
+                eos_ids_.push_back(it->second);
+            }
+        }
+    }
+
+    static bool is_muse_other_letter(uint32_t cp) {
+        return is_unicode_letter(cp) && !is_unicode_upper_or_title(cp) && !is_unicode_lower(cp);
+    }
+    static bool is_muse_U(uint32_t cp) {
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+        return is_unicode_upper_or_title(cp) || is_muse_other_letter(cp) || is_unicode_mark(cp);
+    }
+    static bool is_muse_L(uint32_t cp) {
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+        return is_unicode_lower(cp) || is_muse_other_letter(cp) || is_unicode_mark(cp);
+    }
+    static bool is_muse_prefix(uint32_t cp) {
+        // [^\r\n\p{L}\p{N}]
+        return cp != '\r' && cp != '\n' && !is_unicode_letter(cp) && !is_unicode_number(cp);
+    }
+    static bool is_muse_punct(uint32_t cp) {
+        // [^\s\p{L}\p{N}]
+        return !is_unicode_space(cp) && !is_unicode_letter(cp) && !is_unicode_number(cp);
+    }
+
+    // Exact Muse-Glimmer (Llama-4 / o200k-style) pre-tokenizer regex:
+    //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
+    // | \p{N}{1,3}
+    // |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    // | \s*[\r\n]+
+    // | \s+(?!\S)
+    // | \s+
+    void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const override {
+        std::vector<uint32_t> cps;
+        std::vector<size_t> offs;
+        cps.reserve(seg.size());
+        offs.reserve(seg.size() + 1);
+        size_t bi = 0;
+        while (bi < seg.size()) {
+            offs.push_back(bi);
+            cps.push_back(next_utf8(seg, bi));
+        }
+        offs.push_back(seg.size());
+
+        const size_t n = cps.size();
+        size_t i = 0;
+        auto lower_ascii = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
+        auto match_contraction = [&](size_t idx) -> size_t {
+            if (idx + 1 >= n || cps[idx] != '\'') return 0;
+            const uint32_t c1 = lower_ascii(cps[idx + 1]);
+            if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+            if (idx + 2 < n) {
+                const uint32_t c2 = lower_ascii(cps[idx + 2]);
+                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+            }
+            return 0;
+        };
+
+        auto try_branch1_at = [&](size_t k, size_t& end_out) -> bool {
+            size_t j = k;
+            while (j < n && is_muse_U(cps[j])) ++j;
+            if (j < n && is_muse_L(cps[j])) {
+                while (j < n && is_muse_L(cps[j])) ++j;
+            } else {
+                while (j > k && !is_muse_L(cps[j - 1])) --j;
+                if (j == k) return false;
+            }
+            j += match_contraction(j);
+            end_out = j;
+            return true;
+        };
+
+        auto try_branch2_at = [&](size_t k, size_t& end_out) -> bool {
+            if (k >= n || !is_muse_U(cps[k])) return false;
+            size_t j = k + 1;
+            while (j < n && is_muse_U(cps[j])) ++j;
+            while (j < n && is_muse_L(cps[j])) ++j;
+            j += match_contraction(j);
+            end_out = j;
+            return true;
+        };
+
+        while (i < n) {
+            const size_t start = i;
+            size_t end = i;
+
+            // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
+            if (is_muse_prefix(cps[i]) && try_branch1_at(i + 1, end)) {
+                i = end;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            if (try_branch1_at(i, end)) {
+                i = end;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
+            if (is_muse_prefix(cps[i]) && try_branch2_at(i + 1, end)) {
+                i = end;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+            if (try_branch2_at(i, end)) {
+                i = end;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 3: \p{N}{1,3}
+            if (is_unicode_number(cps[i])) {
+                size_t cnt = 0;
+                while (i < n && cnt < 3 && is_unicode_number(cps[i])) {
+                    ++i;
+                    ++cnt;
+                }
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (is_muse_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_muse_punct(cps[i + 1]))) {
+                if (cps[i] == ' ') ++i;
+                while (i < n && is_muse_punct(cps[i])) ++i;
+                while (i < n && (cps[i] == '\r' || cps[i] == '\n' || cps[i] == '/')) ++i;
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+
+            // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_unicode_space(cps[i])) {
+                size_t j = i;
+                size_t last_nl = std::string::npos;
+                while (j < n && is_unicode_space(cps[j])) {
+                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
+                    ++j;
+                }
+                if (last_nl != std::string::npos) {
+                    i = last_nl + 1; // \s*[\r\n]+
+                } else if (j < n && j - i > 1) {
+                    i = j - 1; // \s+(?!\S)
+                } else {
+                    i = j; // \s+
+                }
+                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                continue;
+            }
+
+            // Fallback single codepoint
+            ++i;
+            bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+        }
+    }
+};
+
 inline std::unique_ptr<ITokenizer> create_tokenizer(const std::string& tokenizer_type) {
     if (tokenizer_type.empty() || tokenizer_type == "qwen4_bpe") {
         return std::make_unique<Qwen4Tokenizer>();
+    }
+    if (tokenizer_type == "muse_bpe") {
+        return std::make_unique<MuseTokenizer>();
     }
     throw std::invalid_argument("Unknown tokenizer_type: " + tokenizer_type);
 }

@@ -117,6 +117,15 @@ inline NonStreamSplitResult split_non_stream_output(
     const std::string& full,
     const std::string& finish_reason)
 {
+    SplitResponseResult custom;
+    if (tmpl.split_response(req_enable_thinking, full, finish_reason, custom)) {
+        NonStreamSplitResult out;
+        out.reasoning = std::move(custom.reasoning);
+        out.content = std::move(custom.content);
+        out.tool_calls = std::move(custom.tool_calls);
+        return out;
+    }
+
     const ChatTemplateTags& tags = tmpl.tags();
     const bool use_think = req_enable_thinking && tags.supports_thinking && !tags.think_close.empty();
     const bool use_tools = !tags.tool_open.empty();
@@ -168,6 +177,7 @@ public:
     StreamTagSplitter(const IChatTemplate& tmpl, bool req_enable_thinking)
         : tmpl_(tmpl),
           tags_(tmpl.tags()),
+          custom_(tmpl.create_stream_splitter(req_enable_thinking)),
           use_think_(req_enable_thinking && tags_.supports_thinking && !tags_.think_close.empty()),
           use_tools_(!tags_.tool_open.empty()),
           in_think_(use_think_),
@@ -175,6 +185,9 @@ public:
 
     template <typename OnThinking, typename OnThinkEnd, typename OnContent>
     bool push(const std::string& piece, OnThinking&& on_thinking, OnThinkEnd&& on_think_end, OnContent&& on_content) {
+        if (custom_) {
+            return custom_->push(piece, on_thinking, on_think_end, on_content);
+        }
         if (in_tool_buf_) {
             tool_raw_ += piece;
             return true;
@@ -236,6 +249,9 @@ public:
 
     template <typename OnThinking, typename OnContent>
     bool finish(OnThinking&& on_thinking, OnContent&& on_content, std::vector<ToolCallSpec>& out_calls) {
+        if (custom_) {
+            return custom_->finish(on_thinking, on_content, out_calls);
+        }
         out_calls.clear();
         if (!pending_.empty()) {
             if (in_think_) on_thinking(pending_);
@@ -256,6 +272,7 @@ public:
 private:
     const IChatTemplate& tmpl_;
     const ChatTemplateTags& tags_;
+    std::unique_ptr<IResponseStreamSplitter> custom_;
     bool use_think_ = false;
     bool use_tools_ = false;
     bool in_think_ = false;

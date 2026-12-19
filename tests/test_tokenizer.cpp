@@ -39,6 +39,10 @@ static void test_factory() {
     CHECK(t2 != nullptr);
     CHECK(std::string(t2->tokenizer_kind()) == "qwen4_bpe");
 
+    auto t3 = create_tokenizer("muse_bpe");
+    CHECK(t3 != nullptr);
+    CHECK(std::string(t3->tokenizer_kind()) == "muse_bpe");
+
     bool threw = false;
     try {
         (void)create_tokenizer("unsupported_tokenizer_kind");
@@ -188,6 +192,140 @@ static void test_added_tokens_p15_regressions() {
     std::printf("[PASS] P1-5 regressions ('}' inside added_tokens content + \"special\": false)\n");
 }
 
+static void test_muse_tokenizer_parity_and_perf(const std::string& fixtures_dir) {
+    const auto base = fixtures_dir.empty() ? std::filesystem::path("tests/fixtures") : std::filesystem::path(fixtures_dir);
+    const std::string muse_tok_path = (base / "mini_muse_tokenizer.json").string();
+    const std::string muse_ref_path = (base / "mini_muse_tok_ref.json").string();
+    if (!std::filesystem::exists(muse_tok_path) || !std::filesystem::exists(muse_ref_path)) {
+        std::fprintf(stderr, "[FAIL] Missing Muse tokenizer fixtures: %s / %s\n",
+                     muse_tok_path.c_str(), muse_ref_path.c_str());
+        std::abort();
+    }
+
+    auto tok = create_tokenizer("muse_bpe");
+    CHECK(tok->load_from_file(muse_tok_path));
+    CHECK(tok->vocab_size() == 512);
+    CHECK(tok->bos_token_id() == 504);
+
+    // Canonical EOS must contain <|end_of_text|> (505) and <|eot|> (507), and MUST NOT contain <|eom|> (506)!
+    const auto eos = tok->eos_token_ids();
+    CHECK((eos == std::vector<int32_t>{505, 507}));
+    CHECK(tok->token_to_id("<|eom|>") == 506);
+    CHECK(tok->is_special_token(506));
+
+    // add_bos=true prepends 504; add_bos=false does NOT double-prepend BOS
+    const auto with_bos = tok->encode("Hello", /*add_bos=*/true, /*parse_special=*/true);
+    const auto no_bos = tok->encode("Hello", /*add_bos=*/false, /*parse_special=*/true);
+    CHECK(!with_bos.empty() && with_bos[0] == 504);
+    CHECK(with_bos.size() == no_bos.size() + 1);
+
+    // Verify 3-digit grouping `\p{N}{1,3}` ("1234567" -> single merged token "123" + "456" + "7")
+    const int32_t id_123 = tok->token_to_id("123");
+    const int32_t id_456 = tok->token_to_id("456");
+    CHECK(id_123 >= 256 && id_456 >= 256);
+    const auto num_ids = tok->encode("1234567", false, true);
+    CHECK(num_ids.size() == 3 && num_ids[0] == id_123 && num_ids[1] == id_456);
+
+    // Exact token-for-token parity against Rust HF `tokenizers` reference fixture
+    std::ifstream rf(muse_ref_path, std::ios::binary);
+    CHECK(rf.good());
+    const std::string ref_s((std::istreambuf_iterator<char>(rf)), std::istreambuf_iterator<char>());
+    JsonVal ref_root;
+    CHECK(parse_json_root_public(ref_s, ref_root));
+    CHECK(ref_root.kind == JsonVal::JArr && !ref_root.arr.empty());
+
+    size_t idx = 0;
+    for (const auto& entry : ref_root.arr) {
+        CHECK(entry.kind == JsonVal::JObj);
+        const JsonVal* tv = entry.get("text");
+        const JsonVal* iv = entry.get("ids");
+        CHECK(tv && tv->kind == JsonVal::JStr);
+        CHECK(iv && iv->kind == JsonVal::JArr);
+
+        std::vector<int32_t> ref_ids;
+        ref_ids.reserve(iv->arr.size());
+        for (const auto& id_node : iv->arr) {
+            CHECK(id_node.kind == JsonVal::JNum && id_node.has_u64);
+            ref_ids.push_back(static_cast<int32_t>(id_node.u64));
+        }
+
+        const auto got = tok->encode(tv->str, false, true);
+        const auto dec = tok->decode(got, false);
+        if (got != ref_ids) {
+            std::fprintf(stderr, "[FAIL] Muse prompt %zu mismatch for text: %s\n  REF:", idx, tv->str.c_str());
+            for (int32_t x : ref_ids) std::fprintf(stderr, " %d", x);
+            std::fprintf(stderr, "\n  GOT:");
+            for (int32_t x : got) std::fprintf(stderr, " %d", x);
+            std::fprintf(stderr, "\n");
+            std::abort();
+        }
+        CHECK(dec == tv->str);
+        ++idx;
+    }
+
+    // parse_special=false & skip_special=true checks
+    const auto sp_on = tok->encode("<|start|>hi<|eot|>", false, true);
+    const auto sp_off = tok->encode("<|start|>hi<|eot|>", false, false);
+    CHECK(sp_on.front() == 509 && sp_on.back() == 507);
+    CHECK(tok->decode(sp_on, true) == "hi");
+    CHECK(sp_off.size() > sp_on.size());
+    for (int32_t id : sp_off) CHECK(id != 509 && id != 507);
+    CHECK(tok->decode(sp_off, false) == "<|start|>hi<|eot|>");
+
+    test_stream_utf8_carry(*tok);
+
+    // O(N) fast `<|...|>` lookup benchmark with 2,048 reserved special tokens (real Muse count!)
+    {
+        std::string big_tok_json = "{\"version\":\"1.0\",\"added_tokens\":[";
+        for (int s = 0; s < 2048; ++s) {
+            if (s > 0) big_tok_json += ",";
+            std::string nm = (s == 0) ? "<|begin_of_text|>"
+                           : (s == 1) ? "<|end_of_text|>"
+                           : (s == 8) ? "<|eot|>"
+                           : ("<|reserved_special_token_" + std::to_string(s) + "|>");
+            big_tok_json += "{\"id\":" + std::to_string(256 + s) + ",\"content\":\"" + nm + "\",\"special\":true}";
+        }
+        big_tok_json += "],\"model\":{\"type\":\"BPE\",\"vocab\":{";
+        for (int c = 33; c <= 126; ++c) {
+            if (c > 33) big_tok_json += ",";
+            std::string ch(1, static_cast<char>(c));
+            big_tok_json += "\"" + json_escape(ch) + "\":" + std::to_string(c);
+        }
+        big_tok_json += ",\"\xC4\xA0\":32},\"merges\":[]}}";
+
+        const auto tmp_p = std::filesystem::temp_directory_path() / "phylotic_test_muse_2048_spec.json";
+        struct Cleanup {
+            std::filesystem::path p;
+            ~Cleanup() { std::error_code ec; std::filesystem::remove(p, ec); }
+        } cleanup{tmp_p};
+        {
+            std::ofstream wf(tmp_p, std::ios::binary | std::ios::trunc);
+            CHECK(wf.good());
+            wf.write(big_tok_json.data(), static_cast<std::streamsize>(big_tok_json.size()));
+        }
+
+        MuseTokenizer m2k;
+        CHECK(m2k.load_from_file(tmp_p.string()));
+        CHECK(m2k.bos_token_id() == 256);
+        CHECK((m2k.eos_token_ids() == std::vector<int32_t>{257, 264}));
+
+        std::string payload;
+        payload.reserve(65536);
+        for (int k = 0; k < 1000; ++k) {
+            payload += "Hello world 123456 <|reserved_special_token_1818|> fast path check ";
+        }
+        auto t0 = std::chrono::steady_clock::now();
+        const auto ids = m2k.encode(payload, false, true);
+        auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        CHECK(!ids.empty());
+        CHECK(m2k.decode(ids, false) == payload);
+        CHECK(ms < 1000.0); // O(N) lookup must stay well under 1s (typically ~5-20ms)
+        std::printf("[PASS] MuseTokenizer parity (%zu/%zu HF exact) + 2,048-special O(N) bench (%.1f KB in %.2f ms)\n",
+                    idx, idx, payload.size() / 1024.0, ms);
+    }
+}
+
 int main(int argc, char** argv) {
     std::string tok_path = "tests/fixtures/mini_tokenizer.json";
     std::string ref_path = "tests/fixtures/mini_tok_ref.json";
@@ -206,6 +344,7 @@ int main(int argc, char** argv) {
 
     test_factory();
     test_added_tokens_p15_regressions();
+    test_muse_tokenizer_parity_and_perf(std::filesystem::path(tok_path).parent_path().string());
 
     auto t0 = std::chrono::steady_clock::now();
     std::unique_ptr<ITokenizer> tok = create_tokenizer("qwen4_bpe");
