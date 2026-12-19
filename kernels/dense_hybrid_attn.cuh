@@ -235,7 +235,7 @@ void dense_attn_prep_swa_kernel(
 
 // Lock #4: Commit trailing `min(T, swa_window)` tokens from linear `K_chunk`/`V_chunk` into `K_ring`/`V_ring`
 // AFTER chunked SWA prefill attention completes (ZERO ring overwrite aliasing!).
-__global__ __launch_bounds__(128, 8)
+static __global__ __launch_bounds__(128, 8)
 void dense_swa_ring_commit_kernel(
     const __nv_bfloat16* __restrict__ K_chunk,  // [T, Hkv, 128]
     const __nv_bfloat16* __restrict__ V_chunk,  // [T, Hkv, 128]
@@ -492,7 +492,7 @@ void dense_attn_reduce_gate_kernel(
 //    - Grid: (S_SPLITS, Hkv * q_grps, T) where q_grps = ceil(gqa / 8), Block: 256 (8 warps = 8 Q-heads)
 //    - Exact inclusive window: `[max(0, pos - (swa_window - 1)), pos]`
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void dense_swa_decode_split_kernel(
     const __nv_bfloat16* __restrict__ Q,       // [T, Hq, 128]
     const __nv_bfloat16* __restrict__ K_ring,  // [Hkv, swa_window, 128]
@@ -580,7 +580,7 @@ void dense_swa_decode_split_kernel(
 //    - Tiled `BKV = 32` SMEM-KV (`16 KiB` total) shared across 8 Q-heads -> 8x K/V reuse!
 //    - Applies fused `* sigmoid(Gate)` directly before writeback!
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void dense_swa_prefill_tiled_kernel(
     const __nv_bfloat16* __restrict__ Q,        // [T, Hq, 128]
     const __nv_bfloat16* __restrict__ K_ring,   // [Hkv, swa_window, 128] (pre-chunk history!)
@@ -724,7 +724,7 @@ void dense_swa_prefill_tiled_kernel(
 //    - Feeds `dense_attn_reduce_gate_kernel<KV_MODE == DENSE_KV_K4V4>` for deterministic
 //      ascending-order merge + optional H128 inverse + fused `* sigmoid(Gate)`!
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void dense_global_decode_split_bf16_kernel(
     const __nv_bfloat16* __restrict__ Q,            // [T, Hq, 128]
     const __nv_bfloat16* __restrict__ K_pages_bf16, // [P, Hkv, 512, 128]
@@ -828,7 +828,7 @@ void dense_global_decode_split_bf16_kernel(
 }
 
 // K8V8 Split-KV Global NoPE FlashDecode (1 KB/4-tok-blk: 1x __dp4a per token + 1x uint4 V load for 4 tokens!)
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void dense_global_decode_split_k8v8_kernel(
     const __nv_bfloat16* __restrict__ Q,             // [T, Hq, 128]
     const uint32_t*      __restrict__ KV_pages_k8v8, // [P, Hkv, 128, 256] u32 (1024 B/blk)
@@ -943,7 +943,7 @@ void dense_global_decode_split_k8v8_kernel(
 }
 
 // H128-Rotated K4V4 Split-KV Global NoPE FlashDecode (512 B/4-tok-blk = 3.45 GiB @ 1M ctx!)
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void dense_global_decode_split_k4v4_kernel(
     const __nv_bfloat16* __restrict__ Q,             // [T, Hq, 128]
     const uint32_t*      __restrict__ KV_pages_k4v4, // [P, Hkv, 128, 128] u32 (512 B/blk)

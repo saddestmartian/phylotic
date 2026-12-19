@@ -39,11 +39,145 @@
 #include <cstdint>
 #include <cmath>
 #include "ptx_cache_hints.cuh"
-#include "mxf4_dense_gemm.cuh"
+#include "mxf4_dense_decode_j3.cuh"
 
 namespace optc::kernels {
 
 namespace nvfp4_dense_detail {
+
+struct alignas(32) u32x8 {
+    uint32_t x0, x1, x2, x3, x4, x5, x6, x7;
+};
+
+__device__ __forceinline__ u32x8 ldg256_evict(const void* ptr) {
+    u32x8 r;
+#if OPTC_ENABLE_L2_EVICT_FIRST && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint64_t q0, q1, q2, q3;
+    asm volatile(
+        "ld.global.nc.L1::no_allocate.L2::evict_first.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+        : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3) : "l"(ptr));
+    r.x0 = static_cast<uint32_t>(q0);       r.x1 = static_cast<uint32_t>(q0 >> 32);
+    r.x2 = static_cast<uint32_t>(q1);       r.x3 = static_cast<uint32_t>(q1 >> 32);
+    r.x4 = static_cast<uint32_t>(q2);       r.x5 = static_cast<uint32_t>(q2 >> 32);
+    r.x6 = static_cast<uint32_t>(q3);       r.x7 = static_cast<uint32_t>(q3 >> 32);
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    const uint4 a = __ldg(p);
+    const uint4 b = __ldg(p + 1);
+    r.x0 = a.x; r.x1 = a.y; r.x2 = a.z; r.x3 = a.w;
+    r.x4 = b.x; r.x5 = b.y; r.x6 = b.z; r.x7 = b.w;
+#endif
+    return r;
+}
+
+__device__ __forceinline__ u32x8 ldg256_l2(const void* ptr) {
+    u32x8 r;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint64_t q0, q1, q2, q3;
+    asm volatile(
+        "ld.global.nc.L2::256B.v4.b64 {%0,%1,%2,%3}, [%4];\n"
+        : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3) : "l"(ptr));
+    r.x0 = static_cast<uint32_t>(q0);       r.x1 = static_cast<uint32_t>(q0 >> 32);
+    r.x2 = static_cast<uint32_t>(q1);       r.x3 = static_cast<uint32_t>(q1 >> 32);
+    r.x4 = static_cast<uint32_t>(q2);       r.x5 = static_cast<uint32_t>(q2 >> 32);
+    r.x6 = static_cast<uint32_t>(q3);       r.x7 = static_cast<uint32_t>(q3 >> 32);
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    const uint4 a = __ldg(p);
+    const uint4 b = __ldg(p + 1);
+    r.x0 = a.x; r.x1 = a.y; r.x2 = a.z; r.x3 = a.w;
+    r.x4 = b.x; r.x5 = b.y; r.x6 = b.z; r.x7 = b.w;
+#endif
+    return r;
+}
+
+__device__ __forceinline__ uint32_t ldg_s1_u32(const uint32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+    return v;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ float decode_ue4m3(uint8_t bits) {
+    __nv_fp8_e4m3 f;
+    f.__x = bits;
+    return static_cast<float>(f);
+}
+
+__device__ __forceinline__ float2 decode_ue4m3x2_f2(uint16_t raw2) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t h2;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(raw2));
+    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
+#else
+    return make_float2(
+        decode_ue4m3(static_cast<uint8_t>(raw2 & 0xFFu)),
+        decode_ue4m3(static_cast<uint8_t>(raw2 >> 8)));
+#endif
+}
+
+__device__ __forceinline__ __half2 decode_e2m1x2_h2(uint32_t byte8) {
+    return __half2(__nv_cvt_fp4x2_to_halfraw2(
+        static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1));
+}
+
+__device__ __forceinline__ void decode_e2m1x16_u32pair_to_h2(uint32_t lo, uint32_t hi, __half2 (&w)[8]) {
+    w[0] = decode_e2m1x2_h2(lo);
+    w[1] = decode_e2m1x2_h2(lo >> 8);
+    w[2] = decode_e2m1x2_h2(lo >> 16);
+    w[3] = decode_e2m1x2_h2(lo >> 24);
+    w[4] = decode_e2m1x2_h2(hi);
+    w[5] = decode_e2m1x2_h2(hi >> 8);
+    w[6] = decode_e2m1x2_h2(hi >> 16);
+    w[7] = decode_e2m1x2_h2(hi >> 24);
+}
+
+__device__ __forceinline__ void decode_e2m1x16_to_h2(uint64_t q16, __half2 (&w)[8]) {
+    decode_e2m1x16_u32pair_to_h2(static_cast<uint32_t>(q16), static_cast<uint32_t>(q16 >> 32), w);
+}
+
+__device__ __forceinline__ float dot8_h2(const __half2 (&w)[8], const __half2 (&x)[8]) {
+    __half2 acc = __hmul2(x[0], w[0]);
+    acc = __hfma2(x[1], w[1], acc);
+    acc = __hfma2(x[2], w[2], acc);
+    acc = __hfma2(x[3], w[3], acc);
+    acc = __hfma2(x[4], w[4], acc);
+    acc = __hfma2(x[5], w[5], acc);
+    acc = __hfma2(x[6], w[6], acc);
+    acc = __hfma2(x[7], w[7], acc);
+    const float2 hf = __half22float2(acc);
+    return hf.x + hf.y;
+}
+
+__device__ __forceinline__ void load_bf16x16_to_h2(const __nv_bfloat16* ptr, __half2 (&out)[8]) {
+    const uint4 r0 = __ldg(reinterpret_cast<const uint4*>(ptr));
+    const uint4 r1 = __ldg(reinterpret_cast<const uint4*>(ptr + 8));
+    const auto* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const auto* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    out[0] = __float22half2_rn(__bfloat1622float2(b0[0]));
+    out[1] = __float22half2_rn(__bfloat1622float2(b0[1]));
+    out[2] = __float22half2_rn(__bfloat1622float2(b0[2]));
+    out[3] = __float22half2_rn(__bfloat1622float2(b0[3]));
+    out[4] = __float22half2_rn(__bfloat1622float2(b1[0]));
+    out[5] = __float22half2_rn(__bfloat1622float2(b1[1]));
+    out[6] = __float22half2_rn(__bfloat1622float2(b1[2]));
+    out[7] = __float22half2_rn(__bfloat1622float2(b1[3]));
+}
+
+__device__ __forceinline__ void load_bf16x16_ldg256_to_h2(const __nv_bfloat16* ptr, __half2 (&out)[8]) {
+    const u32x8 xv = ldg256_l2(ptr);
+    out[0] = __floats2half2_rn(__uint_as_float(xv.x0 << 16), __uint_as_float(xv.x0 & 0xFFFF0000u));
+    out[1] = __floats2half2_rn(__uint_as_float(xv.x1 << 16), __uint_as_float(xv.x1 & 0xFFFF0000u));
+    out[2] = __floats2half2_rn(__uint_as_float(xv.x2 << 16), __uint_as_float(xv.x2 & 0xFFFF0000u));
+    out[3] = __floats2half2_rn(__uint_as_float(xv.x3 << 16), __uint_as_float(xv.x3 & 0xFFFF0000u));
+    out[4] = __floats2half2_rn(__uint_as_float(xv.x4 << 16), __uint_as_float(xv.x4 & 0xFFFF0000u));
+    out[5] = __floats2half2_rn(__uint_as_float(xv.x5 << 16), __uint_as_float(xv.x5 & 0xFFFF0000u));
+    out[6] = __floats2half2_rn(__uint_as_float(xv.x6 << 16), __uint_as_float(xv.x6 & 0xFFFF0000u));
+    out[7] = __floats2half2_rn(__uint_as_float(xv.x7 << 16), __uint_as_float(xv.x7 & 0xFFFF0000u));
+}
 
 // Exact bank-conflict-free SMEM index for g16 group `g` in [0, 128) (2048 K-elems):
 //   - Each g16 group occupies 2 x uint4 (16 __half = 32 B)
@@ -89,7 +223,7 @@ __device__ __forceinline__ float block_reduce_sum_256_f32(float v, int tid, floa
 
 __device__ __forceinline__ void decode_e2m1x16_to_f32(uint64_t q16, float (&out)[16]) {
     __half2 h[8];
-    decode_e2m1x16_to_h2(q16, h);
+    nvfp4_dense_detail::decode_e2m1x16_to_h2(q16, h);
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const float2 f = __half22float2(h[i]);
@@ -135,7 +269,7 @@ void nvfp4_dense_gemv_t1_smemx_kernel(
     // Stage X[0..K-1] BF16->FP16 cooperatively into 0-way-bank-conflict SMEM ONCE per CTA
     for (int g = tid; g < n_g16; g += BLOCK_T) {
         __half2 xh[8];
-        mxf4_t2_io::load_bf16x16_ldg256_to_h2(X_bf16 + g * 16, xh);
+        nvfp4_dense_detail::load_bf16x16_ldg256_to_h2(X_bf16 + g * 16, xh);
         const int chk = g >> 7;
         const int loc = g & 127;
         const int ln  = loc >> 2;
@@ -161,25 +295,25 @@ void nvfp4_dense_gemv_t1_smemx_kernel(
         const int stride_g = 128 * K_WARPS;
         for (int g0 = kw * 128 + lane * 4; g0 < n_g16; g0 += stride_g) {
             const int chk = g0 >> 7;
-            const mxf4_t2_io::u32x8 w0 = mxf4_t2_io::ldg256_evict(wr0 + g0);
-            const uint32_t s4_0        = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
-            mxf4_t2_io::u32x8 w1{};
+            const nvfp4_dense_detail::u32x8 w0 = nvfp4_dense_detail::ldg256_evict(wr0 + g0);
+            const uint32_t s4_0        = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
+            nvfp4_dense_detail::u32x8 w1{};
             uint32_t s4_1 = 0u;
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    w1   = mxf4_t2_io::ldg256_evict(wr1 + g0);
-                    s4_1 = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
+                    w1   = nvfp4_dense_detail::ldg256_evict(wr1 + g0);
+                    s4_1 = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
                 }
             }
 
-            const float2 sc0_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
-            const float2 sc0_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
+            const float2 sc0_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
+            const float2 sc0_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
             float2 sc1_lo = make_float2(0.0f, 0.0f);
             float2 sc1_hi = make_float2(0.0f, 0.0f);
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    sc1_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
-                    sc1_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
+                    sc1_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
+                    sc1_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
                 }
             }
 
@@ -187,38 +321,38 @@ void nvfp4_dense_gemv_t1_smemx_kernel(
             // Group 0
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 0, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 0, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.x, acc1);
             }
             // Group 1
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 1, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 1, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.y, acc1);
             }
             // Group 2
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 2, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 2, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.x, acc1);
             }
             // Group 3
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 3, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 3, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.y, acc1);
             }
         }
     }
@@ -310,7 +444,7 @@ void nvfp4_dense_gemv_t1_tiled_kernel(
         // Stage up to 128 g16 groups (2048 K-elems) into 4 KiB SMEM once across all warps
         for (int loc = tid; loc < g_lim; loc += BLOCK_T) {
             __half2 xh[8];
-            mxf4_t2_io::load_bf16x16_ldg256_to_h2(X_bf16 + (g_base + loc) * 16, xh);
+            nvfp4_dense_detail::load_bf16x16_ldg256_to_h2(X_bf16 + (g_base + loc) * 16, xh);
             const int ln = loc >> 2;
             const int g4 = loc & 3;
             sh_x[g4][0][ln] = *reinterpret_cast<const uint4*>(&xh[0]);
@@ -320,63 +454,63 @@ void nvfp4_dense_gemv_t1_tiled_kernel(
 
         const int g0 = g_base + lane * 4;
         if (r0_ok && (lane * 4 < g_lim)) {
-            const mxf4_t2_io::u32x8 w0 = mxf4_t2_io::ldg256_evict(wr0 + g0);
-            const uint32_t s4_0        = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
-            mxf4_t2_io::u32x8 w1{};
+            const nvfp4_dense_detail::u32x8 w0 = nvfp4_dense_detail::ldg256_evict(wr0 + g0);
+            const uint32_t s4_0        = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
+            nvfp4_dense_detail::u32x8 w1{};
             uint32_t s4_1 = 0u;
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    w1   = mxf4_t2_io::ldg256_evict(wr1 + g0);
-                    s4_1 = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
+                    w1   = nvfp4_dense_detail::ldg256_evict(wr1 + g0);
+                    s4_1 = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
                 }
             }
 
-            const float2 sc0_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
-            const float2 sc0_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
+            const float2 sc0_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
+            const float2 sc0_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
             float2 sc1_lo = make_float2(0.0f, 0.0f);
             float2 sc1_hi = make_float2(0.0f, 0.0f);
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    sc1_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
-                    sc1_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
+                    sc1_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
+                    sc1_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
                 }
             }
 
             __half2 xh[8], wh[8];
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[0][0][lane];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[0][1][lane];
-            decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.x, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[1][0][lane];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[1][1][lane];
-            decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.y, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[2][0][lane];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[2][1][lane];
-            decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.x, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[3][0][lane];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[3][1][lane];
-            decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.y, acc1);
             }
         }
         __syncthreads();
@@ -399,10 +533,53 @@ void nvfp4_dense_gemv_t1_tiled_kernel(
     }
 }
 
+// Generic exact NVFP4 dense linear fallback (arbitrary K % 16 == 0, T >= 1, 0B stack/spills)
+static __global__ __launch_bounds__(128, 4)
+void nvfp4_dense_gemm_fallback_kernel(
+    const __nv_bfloat16* __restrict__ X_bf16, // [T, K]
+    const uint64_t*      __restrict__ W_q4,   // [N, K/16]
+    const uint8_t*       __restrict__ W_s1,   // [N, K/16]
+    const float*         __restrict__ W_s2,   // [1]
+    __nv_bfloat16*       __restrict__ Y_bf16, // [T, N]
+    int T, int N, int K
+) {
+    const int t    = blockIdx.y;
+    const int wp   = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row  = blockIdx.x * 4 + wp;
+    if (t >= T || row >= N) return;
+
+    const int ng = K >> 4;
+    const __nv_bfloat16* x_row = X_bf16 + static_cast<size_t>(t) * K;
+    const uint64_t* wq_row     = W_q4 + static_cast<size_t>(row) * ng;
+    const uint8_t*  ws_row     = W_s1 + static_cast<size_t>(row) * ng;
+
+    float acc = 0.0f;
+    for (int g = lane; g < ng; g += 32) {
+        const uint64_t q = wq_row[g];
+        const float s1 = static_cast<float>(reinterpret_cast<const __nv_fp8_e4m3*>(ws_row)[g]);
+        const __nv_bfloat16* xg = x_row + (g << 4);
+        const uint32_t qlo = static_cast<uint32_t>(q);
+        const uint32_t qhi = static_cast<uint32_t>(q >> 32);
+        __half2 wh[8], xh[8];
+        nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(qlo, qhi, wh);
+        nvfp4_dense_detail::load_bf16x16_to_h2(xg, xh);
+        acc = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), s1, acc);
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        acc += __shfl_down_sync(0xffffffffu, acc, off);
+    }
+    if (lane == 0) {
+        Y_bf16[static_cast<size_t>(t) * N + row] = __float2bfloat16(acc * W_s2[0]);
+    }
+}
+
 // ============================================================================
 // 3. Unified Dense NVFP4 Linear Dispatcher (`T=1`, `T=2..16`, `T>16`)
-//    - `bf16_act_prefill=true` (default): exact BF16-act x NVFP4 TC for T>16 (matches W4A16 QAD).
-//    - `bf16_act_prefill=false` (with scratch_x_q4/s1): 1-Term MXF4 BM256/BM128 (~1,027 TOPS).
+//    - Zero non-template external kernel deps (`mxf4_dense_decode_j3.cuh` is 100% templated).
+//    - `T=1`: roofline LDG.256 + bank-conflict-free SMEM-X / tiled GEMV.
+//    - `T>=2` (`K % 256 == 0`): Blackwell Wave J3/P2/V3 BF16-act x NVFP4 TC (16-row tiled).
 // ============================================================================
 inline void launch_nvfp4_dense_linear(
     const __nv_bfloat16* X_bf16,
@@ -412,11 +589,11 @@ inline void launch_nvfp4_dense_linear(
     __nv_bfloat16*       Y_bf16,
     int T, int N, int K,
     cudaStream_t stream = nullptr,
-    uint32_t* scratch_x_q4 = nullptr,
-    uint8_t*  scratch_x_s1 = nullptr,
+    uint32_t* /*scratch_x_q4*/ = nullptr,
+    uint8_t*  /*scratch_x_s1*/ = nullptr,
     float*    splitk_y_part = nullptr,
     uint32_t* splitk_done_ctr = nullptr,
-    bool bf16_act_prefill = true
+    bool /*bf16_act_prefill*/ = true
 ) {
     if (T <= 0 || N <= 0 || K <= 0) return;
 
@@ -445,35 +622,27 @@ inline void launch_nvfp4_dense_linear(
                 X_bf16, W_q4, W_s1, W_s2, Y_bf16, N, K);
             return;
         }
-        launch_mxf4_dense_linear(
-            X_bf16, W_q4, W_s1, W_s2, Y_bf16, 1, N, K, stream,
-            nullptr, nullptr, false, nullptr, nullptr, true, false);
+        nvfp4_dense_gemm_fallback_kernel<<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(
+            X_bf16, W_q4, W_s1, W_s2, Y_bf16, 1, N, K);
         return;
     }
 
-    if (T <= 16 && K >= 256 && (K % 256) == 0) {
-        launch_mxf4_dense_bf16act_decode(
-            X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream,
+    if (optc_use_mxf4_dec_j3() && K >= 256 && (K % 256) == 0) {
+        // Keep every Wave J3/P2/V3 chunk in [2..16] rows; dispatch any single trailing row via T=1 GEMV.
+        const int main_t = (T > 16 && (T % 16) == 1) ? (T - 1) : T;
+        launch_mxf4_dense_bf16act_decode_j3(
+            X_bf16, W_q4, W_s1, W_s2, Y_bf16, main_t, N, K, stream,
             splitk_y_part, splitk_done_ctr);
-        return;
-    }
-
-    if (T > 16 && (K % 128) == 0) {
-        if (bf16_act_prefill || scratch_x_q4 == nullptr || scratch_x_s1 == nullptr) {
-            launch_mxf4_dense_bf16act_batched(X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream);
-            return;
+        if (main_t < T) {
+            launch_nvfp4_dense_linear(
+                X_bf16 + static_cast<size_t>(main_t) * K, W_q4, W_s1, W_s2,
+                Y_bf16 + static_cast<size_t>(main_t) * N, 1, N, K, stream);
         }
-        launch_mxf4_dense_linear(
-            X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream,
-            scratch_x_q4, scratch_x_s1, false, splitk_y_part, splitk_done_ctr,
-            /*decode_two_term=*/false, /*canonical=*/false);
         return;
     }
 
-    launch_mxf4_dense_linear(
-        X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream,
-        scratch_x_q4, scratch_x_s1, false, splitk_y_part, splitk_done_ctr,
-        /*decode_two_term=*/true, /*canonical=*/false);
+    nvfp4_dense_gemm_fallback_kernel<<<dim3((N + 3) / 4, T), 128, 0, stream>>>(
+        X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K);
 }
 
 // ============================================================================
@@ -509,7 +678,7 @@ void nvfp4_embed_lookup_norm_kernel(
     if constexpr (APPLY_SCALELESS_NORM) {
         float ss = 0.0f;
         for (int g = tid; g < n_g16; g += 256) {
-            const float sc = decode_ue4m3(__ldg(sr + g)) * s2;
+            const float sc = nvfp4_dense_detail::decode_ue4m3(__ldg(sr + g)) * s2;
             float vals[16];
             nvfp4_dense_detail::decode_e2m1x16_to_f32(__ldg(wr + g), vals);
             #pragma unroll
@@ -524,7 +693,7 @@ void nvfp4_embed_lookup_norm_kernel(
     }
 
     for (int g = tid; g < n_g16; g += 256) {
-        const float sc = decode_ue4m3(__ldg(sr + g)) * s2 * inv_rms;
+        const float sc = nvfp4_dense_detail::decode_ue4m3(__ldg(sr + g)) * s2 * inv_rms;
         float vals[16];
         nvfp4_dense_detail::decode_e2m1x16_to_f32(__ldg(wr + g), vals);
         uint4 pack0, pack1;
@@ -655,7 +824,7 @@ void nvfp4_lm_head_t1_f32_kernel(
 
     for (int g = tid; g < n_g16; g += BLOCK_T) {
         __half2 xh[8];
-        mxf4_t2_io::load_bf16x16_ldg256_to_h2(H_in + g * 16, xh);
+        nvfp4_dense_detail::load_bf16x16_ldg256_to_h2(H_in + g * 16, xh);
         const int chk = g >> 7;
         const int loc = g & 127;
         const int ln  = loc >> 2;
@@ -687,63 +856,63 @@ void nvfp4_lm_head_t1_f32_kernel(
 
         for (int g0 = lane * 4; g0 < n_g16; g0 += 128) {
             const int chk = g0 >> 7;
-            const mxf4_t2_io::u32x8 w0 = mxf4_t2_io::ldg256_evict(wr0 + g0);
-            const uint32_t s4_0        = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
-            mxf4_t2_io::u32x8 w1{};
+            const nvfp4_dense_detail::u32x8 w0 = nvfp4_dense_detail::ldg256_evict(wr0 + g0);
+            const uint32_t s4_0        = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr0 + g0));
+            nvfp4_dense_detail::u32x8 w1{};
             uint32_t s4_1 = 0u;
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    w1   = mxf4_t2_io::ldg256_evict(wr1 + g0);
-                    s4_1 = mxf4_t2_io::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
+                    w1   = nvfp4_dense_detail::ldg256_evict(wr1 + g0);
+                    s4_1 = nvfp4_dense_detail::ldg_s1_u32(reinterpret_cast<const uint32_t*>(sr1 + g0));
                 }
             }
 
-            const float2 sc0_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
-            const float2 sc0_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
+            const float2 sc0_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 & 0xFFFFu));
+            const float2 sc0_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_0 >> 16));
             float2 sc1_lo = make_float2(0.0f, 0.0f);
             float2 sc1_hi = make_float2(0.0f, 0.0f);
             if constexpr (ROWS_PER_WP == 2) {
                 if (r1_ok) {
-                    sc1_lo = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
-                    sc1_hi = mxf4_t2_io::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
+                    sc1_lo = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 & 0xFFFFu));
+                    sc1_hi = nvfp4_dense_detail::decode_ue4m3x2_f2(static_cast<uint16_t>(s4_1 >> 16));
                 }
             }
 
             __half2 xh[8], wh[8];
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 0, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 0, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x0, w0.x1, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x0, w1.x1, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.x, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 1, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 1, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_lo.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x2, w0.x3, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_lo.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_lo.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x2, w1.x3, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_lo.y, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 2, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 2, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.x, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x4, w0.x5, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.x, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.x, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x4, w1.x5, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.x, acc1);
             }
 
             *reinterpret_cast<uint4*>(&xh[0]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 3, 0, lane)];
             *reinterpret_cast<uint4*>(&xh[4]) = sh_x[nvfp4_dense_detail::smem_x_idx(chk, 3, 1, lane)];
-            decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
-            acc0 = fmaf(dot8_h2(wh, xh), sc0_hi.y, acc0);
+            nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w0.x6, w0.x7, wh);
+            acc0 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc0_hi.y, acc0);
             if constexpr (ROWS_PER_WP == 2) if (r1_ok) {
-                decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
-                acc1 = fmaf(dot8_h2(wh, xh), sc1_hi.y, acc1);
+                nvfp4_dense_detail::decode_e2m1x16_u32pair_to_h2(w1.x6, w1.x7, wh);
+                acc1 = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), sc1_hi.y, acc1);
             }
         }
 
@@ -803,15 +972,15 @@ void nvfp4_lm_head_batch_f32_kernel(
 
     for (int g = lane; g < n_g16; g += 32) {
         const uint64_t q16 = ldg_stream_u64(wr + g, l2_pol);
-        const float s1 = decode_ue4m3(ldg_stream_u8(sr + g, l2_pol));
+        const float s1 = nvfp4_dense_detail::decode_ue4m3(ldg_stream_u8(sr + g, l2_pol));
         __half2 wh[8];
-        decode_e2m1x16_to_h2(q16, wh);
+        nvfp4_dense_detail::decode_e2m1x16_to_h2(q16, wh);
         #pragma unroll
         for (int t = 0; t < TILE_T; ++t) {
             if (t < nt) {
                 __half2 xh[8];
-                load_bf16x16_to_h2(H_in + static_cast<size_t>(t_block + t) * H + g * 16, xh);
-                acc[t] = fmaf(dot8_h2(wh, xh), s1, acc[t]);
+                nvfp4_dense_detail::load_bf16x16_to_h2(H_in + static_cast<size_t>(t_block + t) * H + g * 16, xh);
+                acc[t] = fmaf(nvfp4_dense_detail::dot8_h2(wh, xh), s1, acc[t]);
             }
         }
     }
@@ -865,7 +1034,7 @@ inline void launch_nvfp4_lm_head_f32(
 }
 
 // In-place FP32 logit scaling + tanh softcapping (used for INT6-g32 & BF16 lm_head fallbacks)
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void apply_logit_scale_softcap_f32_kernel(
     float* __restrict__ Logits, // [T, V]
     size_t total_elems,
@@ -889,7 +1058,7 @@ inline void launch_apply_logit_scale_softcap_f32(
 }
 
 // BF16 LM Head fallback (`Logits[T, V]` FP32 + fused multiplier/softcap)
-__global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void bf16_lm_head_f32_kernel(
     const __nv_bfloat16* __restrict__ H_in,   // [T, H]
     const __nv_bfloat16* __restrict__ W_bf16, // [V, H]
@@ -944,7 +1113,7 @@ inline void launch_bf16_lm_head_f32(
 //      - FP32 norm weights (`w_f32`) are ALWAYS pre-folded (kernel multiplies directly by `w_f32`).
 //      - BF16 norm weights (`w_bf16`) apply `(1.0f + float(w))` when `ADD_ONE=true`, else `float(w)`.
 // ============================================================================
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void rmsnorm_bf16_f32w_kernel(
     const __nv_bfloat16* __restrict__ X,     // [T, H]
     const float*         __restrict__ W_f32, // [H] pre-folded FP32 weight (nullable -> scaleless 1.0f!)
@@ -1052,7 +1221,7 @@ void rmsnorm_bf16_bf16w_kernel(
 //   3. Optional: `X_next = bf16(rmsnorm(H_res, pre_w, pre_eps))` (pre_eps = 1e-5!)
 //   4. Optional: `tap_dst[t, :] = H_res[t, :]` (Phase 1B DFlash-2 tap hook!)
 // All FP32 accumulation, exact BF16 rounding between stages -> 0-bit diff vs unfused HF!
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void post_norm_res_pre_norm_f32w_kernel(
     __nv_bfloat16*       __restrict__ H_res,    // [T, H] residual stream (in/out)
     const __nv_bfloat16* __restrict__ sub_out,  // [T, H] attn o_proj or mlp down_proj output
@@ -1201,7 +1370,7 @@ inline void launch_post_norm_res_pre_norm_f32w(
 }
 
 // Fused Packed SwiGLU: reads `gate_up[T, 2*I]` BF16 ([Gate(I), Up(I)]), writes `out[T, I]` BF16
-__global__ __launch_bounds__(256, 4)
+static __global__ __launch_bounds__(256, 4)
 void swiglu_packed_bf16_kernel(
     const __nv_bfloat16* __restrict__ gate_up, // [T, 2*I]
     __nv_bfloat16*       __restrict__ out,     // [T, I]
@@ -1244,7 +1413,7 @@ inline void launch_swiglu_packed_bf16(
 }
 
 // BF16 Dense Linear fallback (`Y[T, N] = X[T, K] @ W[N, K]^T`)
-__global__ __launch_bounds__(128, 4)
+static __global__ __launch_bounds__(128, 4)
 void bf16_dense_linear_kernel(
     const __nv_bfloat16* __restrict__ X, // [T, K]
     const __nv_bfloat16* __restrict__ W, // [N, K]
