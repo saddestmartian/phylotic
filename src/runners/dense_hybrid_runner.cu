@@ -168,7 +168,7 @@ inline size_t optc_muse_prefix_snap_max_bytes() noexcept {
 // Until then, target SWA rings already allocate `W+B` capacity while `swa_ring_cap_` stays `W`
 // so standalone builds maintain 100% lossless wraparound parity.
 #ifndef OPTC_MUSE_SWA_RING_CAP_SUPPORTED
-#define OPTC_MUSE_SWA_RING_CAP_SUPPORTED 0
+#define OPTC_MUSE_SWA_RING_CAP_SUPPORTED 1
 #endif
 
 // Self-contained 0B-spill, 0B-stack dense argmax + Top-K (K <= 64) + Top-P + Philox4x32-10
@@ -3295,7 +3295,8 @@ private:
                         d_page_table_, d_pos_last,
                         1, Hq, Hkv, kv_mode_,
                         shape_.attn_output_gate, qk_scale_factor_, rms_norm_eps_,
-                        st_main_);
+                        st_main_, nullptr, nullptr,
+                        global_m3_scratch_, global_m3_scratch_bytes_, 170);
                     run_linear(d_attn_out_, L.o_proj, d_sub_out_, 1);
                     kernels::launch_post_norm_res_pre_norm_f32w(
                         d_h_last, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_last,
@@ -3313,14 +3314,13 @@ private:
             run_linear(d_x_, L.qkv_gate, d_qkvg_, T);
 
             if (L.is_swa) {
-                // Note for m3-verifier: when OPTC_MUSE_SWA_RING_CAP_SUPPORTED=1, pass `swa_ring_cap_` here!
                 kernels::launch_dense_swa_attn(
                     d_qkvg_, d_q_scratch_, d_k_chunk_, d_v_chunk_,
                     d_swa_k_[L.swa_idx], d_swa_v_[L.swa_idx], d_attn_out_,
                     d_part_m_, d_part_l_, d_part_o_, d_pos_ids_,
                     T, Hq, Hkv, shape_.swa_window,
                     shape_.attn_output_gate, shape_.rope_theta, qk_scale_factor_, rms_norm_eps_,
-                    st_main_);
+                    st_main_, nullptr, nullptr, swa_ring_cap_);
             } else {
                 kernels::launch_dense_global_nope_attn(
                     d_qkvg_, d_q_scratch_,
@@ -3330,7 +3330,8 @@ private:
                     d_page_table_, d_pos_ids_,
                     T, Hq, Hkv, kv_mode_,
                     shape_.attn_output_gate, qk_scale_factor_, rms_norm_eps_,
-                    st_main_);
+                    st_main_, nullptr, nullptr,
+                    global_m3_scratch_, global_m3_scratch_bytes_, 170);
             }
 
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, T);
@@ -3487,11 +3488,14 @@ private:
         }
 
         // 2. Draft Decoder Layers (standard-`w` norms, grouped dynamic conv, non-causal SWA-W attn, SwiGLU MLP)
+        //    Wave M3 P1-2: Fused `conv(side=1) + residual + next rmsnorm` eliminates 20 launches/round!
+        if (dflash2_cfg_.n_layers > 0) {
+            kernels::launch_rmsnorm_bf16_f32w(
+                d_draft_h_, dflash2_w_.layers[0].input_norm, d_draft_x_, B, H, dflash2_cfg_.rms_norm_eps, st_main_);
+        }
         for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
             const auto& DL = dflash2_w_.layers[l];
 
-            kernels::launch_rmsnorm_bf16_f32w(
-                d_draft_h_, DL.input_norm, d_draft_x_, B, H, dflash2_cfg_.rms_norm_eps, st_main_);
             kernels::launch_dflash2_bf16_linear_b16(
                 d_draft_x_, DL.attn_conv_proj, d_draft_delta_, B, 4 * G_d, H, st_main_);
             kernels::launch_dflash2_grouped_conv_apply(
@@ -3507,15 +3511,14 @@ private:
                 d_draft_q_, d_draft_swa_k_[l], d_draft_swa_v_[l],
                 d_draft_k_blk_, d_draft_v_blk_, d_draft_attn_out_,
                 d_draft_anchor_pos_, B, Hq_d, Hkv_d, dflash2_cfg_.swa_window, st_main_);
-            run_linear(d_draft_attn_out_, DL.o_proj, d_draft_x_, B);
+            run_linear(d_draft_attn_out_, DL.o_proj, d_draft_conv_out_, B);
 
-            kernels::launch_dflash2_grouped_conv_apply(
-                d_draft_x_, DL.attn_conv_base, d_draft_delta_, d_draft_conv_out_,
-                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, st_main_);
-            kernels::launch_dflash2_add_residual_bf16(d_draft_h_, d_draft_conv_out_, B * H, st_main_);
+            kernels::launch_dflash2_conv_res_norm_bf16(
+                d_draft_conv_out_, DL.attn_conv_base, d_draft_delta_, d_draft_h_,
+                DL.post_attn_norm, d_draft_x_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, dflash2_cfg_.rms_norm_eps,
+                st_main_, /*norm_row_offset=*/0);
 
-            kernels::launch_rmsnorm_bf16_f32w(
-                d_draft_h_, DL.post_attn_norm, d_draft_x_, B, H, dflash2_cfg_.rms_norm_eps, st_main_);
             kernels::launch_dflash2_bf16_linear_b16(
                 d_draft_x_, DL.mlp_conv_proj, d_draft_delta_, B, 4 * G_d, H, st_main_);
             kernels::launch_dflash2_grouped_conv_apply(
@@ -3524,17 +3527,25 @@ private:
 
             run_linear(d_draft_conv_out_, DL.gate_up, d_draft_gate_up_, B);
             kernels::launch_swiglu_packed_bf16(d_draft_gate_up_, d_draft_mlp_mid_, B, I_d, st_main_);
-            run_linear(d_draft_mlp_mid_, DL.down_proj, d_draft_x_, B);
+            run_linear(d_draft_mlp_mid_, DL.down_proj, d_draft_conv_out_, B);
 
-            kernels::launch_dflash2_grouped_conv_apply(
-                d_draft_x_, DL.mlp_conv_base, d_draft_delta_, d_draft_conv_out_,
-                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, st_main_);
-            kernels::launch_dflash2_add_residual_bf16(d_draft_h_, d_draft_conv_out_, B * H, st_main_);
+            const bool is_last_draft_l = (l + 1 == dflash2_cfg_.n_layers);
+            const float* next_norm_w = is_last_draft_l
+                ? dflash2_w_.final_norm
+                : dflash2_w_.layers[l + 1].input_norm;
+            kernels::launch_dflash2_conv_res_norm_bf16(
+                d_draft_conv_out_, DL.mlp_conv_base, d_draft_delta_, d_draft_h_,
+                next_norm_w, d_draft_x_,
+                B, H, dflash2_cfg_.conv_group_size, /*side=*/1, dflash2_cfg_.rms_norm_eps,
+                st_main_, /*norm_row_offset=*/is_last_draft_l ? 1 : 0);
         }
 
-        // 3. Final standard-`w` norm on positions 1..B-1 -> shared target raw `lm_head` -> Bilinear CandidateSelector!
-        kernels::launch_rmsnorm_bf16_f32w(
-            d_draft_h_ + H, dflash2_w_.final_norm, d_draft_x_, S, H, dflash2_cfg_.rms_norm_eps, st_main_);
+        // 3. Final standard-`w` norm on positions 1..B-1 (already computed in `d_draft_x_` above!)
+        //    -> shared target raw `lm_head` -> Bilinear CandidateSelector!
+        if (dflash2_cfg_.n_layers == 0) {
+            kernels::launch_rmsnorm_bf16_f32w(
+                d_draft_h_ + H, dflash2_w_.final_norm, d_draft_x_, S, H, dflash2_cfg_.rms_norm_eps, st_main_);
+        }
         run_lm_head_raw(d_draft_x_, S);
         kernels::launch_dflash2_bf16_linear_b16(
             d_draft_x_, dflash2_w_.sel_hidden_proj, d_draft_z_, S, dflash2_cfg_.selector_rank, H, st_main_);
