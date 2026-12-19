@@ -328,7 +328,7 @@ public:
             ? (static_cast<size_t>(cfg_.vram_mb_override) << 20)
             : ((free_vram > (1200ULL << 20)) ? (free_vram - (1200ULL << 20)) : (free_vram * 85 / 100));
 
-        const size_t base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (32ULL << 20);
+        const size_t base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
         if (base_fixed > vram_cap) {
             throw std::runtime_error("DenseHybridRunner VRAM budget exceeded before KV pool: need " +
                                      std::to_string(base_fixed >> 20) + " MiB, cap " +
@@ -349,7 +349,7 @@ public:
         num_global_pages_ = std::max(1, num_pages);
 
         const size_t arena_bytes =
-            base_fixed + static_cast<size_t>(num_global_pages_) * global_per_page_bytes + (16ULL << 20);
+            base_fixed + static_cast<size_t>(num_global_pages_) * global_per_page_bytes;
         arena_ = std::make_unique<StaticVramArena>(arena_bytes);
 
         // Load all weights into StaticVramArena
@@ -606,7 +606,7 @@ public:
         OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
 
         const int max_gen = std::max(1, std::min(req.max_tokens, max_ctx_ - prompt_n));
-        int32_t next_tok = sample_current_logits_dev(prompt_n);
+        int32_t next_tok = sample_current_logits_dev(prompt_n - 1);
 
         DenseStopFilter stop_filter;
         stop_filter.init(req.stop);
