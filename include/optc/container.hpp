@@ -36,7 +36,7 @@
 #include <unistd.h>
 #endif
 
-#if defined(__CUDACC__) || defined(CUDA_VERSION)
+#if defined(__CUDACC__)
 #include <cuda_runtime.h>
 #endif
 
@@ -381,7 +381,7 @@ private:
 #endif
 };
 
-#if defined(__CUDACC__) || defined(CUDA_VERSION)
+#if defined(__CUDACC__)
 // Wave T1: High-throughput sequential multi-threaded OS reader + multi-buffered pinned host
 // staging ring + non-blocking async H2D DMA uploader for `.optc` weight containers.
 // Eliminates per-tensor `std::ifstream` open, pageable `std::vector` zero-fault churn, and
