@@ -1789,6 +1789,8 @@ private:
         tot += align256(T * (2 * I) * sizeof(__nv_bfloat16));        // dGateUp
         tot += align256(T * I * sizeof(__nv_bfloat16));              // dMlpMid
         tot += align256(compute_prequant_scratch_bytes(max_T));      // prequant_scratch_ (M2-1!)
+        tot += align256(kernels::nvfp4_t16_m2_splitk_y_part_bytes(16, 16384)); // d_splitk_y_part_ (M2-2a!)
+        tot += align256(2048ULL * sizeof(uint32_t));                           // d_splitk_done_ctr_ (M2-2a!)
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * sizeof(float)) * 2; // part_m, part_l
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * kernels::kDenseAttnHeadDim * sizeof(float)); // part_o
         tot += align256(16ULL * V * sizeof(float));                  // dLogits (up to T=16 for DFlash-2!)
@@ -2076,6 +2078,12 @@ private:
         const size_t pq_q4_bytes = ((T * compute_prequant_k_max()) + 255ULL) & ~255ULL;
         prequant_x_s1_          = reinterpret_cast<uint8_t*>(prequant_scratch_) + pq_q4_bytes;
 
+        // Reusable M2-2a T=2..16 Split-K scratch (`SK <= 4`, `N < 16384`, 100% self-resetting turnstile)
+        const size_t sk_y_bytes = kernels::nvfp4_t16_m2_splitk_y_part_bytes(16, 16384);
+        d_splitk_y_part_        = reinterpret_cast<float*>(arena_->alloc_typed<uint8_t>(sk_y_bytes));
+        d_splitk_done_ctr_      = arena_->alloc_typed<uint32_t>(2048ULL);
+        OPTC_CK(cudaMemset(d_splitk_done_ctr_, 0, 2048ULL * sizeof(uint32_t)));
+
         if (has_drafter_) {
             const size_t B     = static_cast<size_t>(dflash2_cfg_.block_size);
             const size_t T_tap = std::max(T, B);
@@ -2189,9 +2197,14 @@ private:
 
     void run_linear(const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T) {
         if (W.is_nvfp4()) {
+            const bool use_m2_sk = kernels::optc_use_muse_t16_m2();
             kernels::launch_nvfp4_dense_linear(
                 X, W.q4, W.s1, W.s2, Y, T, W.N, W.K, st_main_,
-                prequant_x_q4_, prequant_x_s1_, nullptr, nullptr, /*bf16_act_prefill=*/true);
+                prequant_x_q4_, prequant_x_s1_,
+                use_m2_sk ? d_splitk_y_part_ : nullptr,
+                use_m2_sk ? d_splitk_done_ctr_ : nullptr,
+                /*bf16_act_prefill=*/true,
+                prequant_scratch_, prequant_scratch_bytes_);
         } else {
             kernels::launch_bf16_dense_linear(X, W.bf16, Y, T, W.N, W.K, st_main_);
         }
@@ -3080,6 +3093,9 @@ private:
     size_t    prequant_scratch_bytes_ = 0;
     uint32_t* prequant_x_q4_          = nullptr;
     uint8_t*  prequant_x_s1_          = nullptr;
+    // Reusable T=2..16 Split-K scratch (provisioned for Wave M2-2a)
+    float*    d_splitk_y_part_        = nullptr;
+    uint32_t* d_splitk_done_ctr_      = nullptr;
 
     // Optional Phase 1B DFlash-2 Speculative Drafter state (zero allocations when !has_drafter_)
     bool           has_drafter_ = false;

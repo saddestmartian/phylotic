@@ -315,6 +315,8 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_add_cuda_test(test_phase1_nvfp4_dense tests/test_phase1_nvfp4_dense.cu)
     phylotic_add_cuda_test(test_phase1_dense_hybrid_attn tests/test_phase1_dense_hybrid_attn.cu)
     phylotic_add_cuda_test(test_phase1b_dflash2 tests/test_phase1b_dflash2.cu)
+    phylotic_add_cuda_test(test_m2_prefill_nvfp4 tests/test_m2_prefill_nvfp4.cu)
+    phylotic_add_cuda_test(test_m2_t16_nvfp4 tests/test_m2_t16_nvfp4.cu)
 
     # =========================================================================
     # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Tests (Checks 1-11)

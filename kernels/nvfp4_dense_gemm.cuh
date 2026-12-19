@@ -41,6 +41,8 @@
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
 #include "mxf4_dense_decode_j3.cuh"
+#include "nvfp4_dense_prefill_m2.cuh"
+#include "nvfp4_dense_t16_m2.cuh"
 
 namespace optc::kernels {
 
@@ -1192,7 +1194,9 @@ inline void launch_nvfp4_dense_linear(
     uint8_t*  /*scratch_x_s1*/ = nullptr,
     float*    splitk_y_part = nullptr,
     uint32_t* splitk_done_ctr = nullptr,
-    bool /*bf16_act_prefill*/ = true
+    bool /*bf16_act_prefill*/ = true,
+    void*     prequant_scratch = nullptr,
+    size_t    prequant_scratch_bytes = 0
 ) {
     if (T <= 0 || N <= 0 || K <= 0) return;
 
@@ -1235,6 +1239,15 @@ inline void launch_nvfp4_dense_linear(
         return;
     }
 
+    // M2-1: Blackwell pre-quantized 2-Term `mxf4nvf4.m16n8k64` prefill TC (`T > 16`, `K % 128 == 0`)
+    if (T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0) {
+        if (launch_nvfp4_prefill_m2(
+                X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                prequant_scratch, prequant_scratch_bytes, stream)) {
+            return;
+        }
+    }
+
     // M1-2: Blackwell native `mxf4nvf4.m16n8k64` inline-quantized prefill TC (`T > 16`, `K % 128 == 0`)
     const int prefill_tc_mode = optc_muse_prefill_tc_mode();
     if (prefill_tc_mode > 0 && T > 16 && K >= 128 && ((K & 127) == 0) &&
@@ -1250,6 +1263,15 @@ inline void launch_nvfp4_dense_linear(
                 X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K);
         }
         return;
+    }
+
+    // M2-2a: Blackwell `sm_120a` HBM-roofline CpAsync-XCA Split-K BF16-act TC (`T = 2..16`)
+    if (T >= 2 && T <= 16) {
+        if (launch_nvfp4_t16_m2(
+                X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                splitk_y_part, splitk_done_ctr, optc_use_muse_t1_pdl(), stream)) {
+            return;
+        }
     }
 
     if (optc_use_mxf4_dec_j3() && K >= 256 && (K % 256) == 0) {
@@ -2231,6 +2253,11 @@ inline void launch_post_norm_res_pre_norm_f32w(
 ) {
     if (T <= 0) return;
     const bool use_pdl = optc_use_muse_t1_pdl() && (T <= 16);
+    if (optc_use_muse_norm_m2()) {
+        launch_post_norm_res_pre_norm_m2_f32w(
+            H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps, stream, tap_dst, use_pdl);
+        return;
+    }
     nvfp4_dense_detail::launch_with_optional_pdl(
         use_pdl, dim3(T), dim3(256), 0, stream,
         post_norm_res_pre_norm_f32w_kernel,
@@ -2282,8 +2309,12 @@ inline void launch_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I, cudaStream_t stream = nullptr
 ) {
     if (T <= 0 || I <= 0) return;
-    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(I >> 3);
     const bool use_pdl = optc_use_muse_t1_pdl() && (T <= 16);
+    if (optc_use_muse_norm_m2()) {
+        launch_swiglu_packed_m2_bf16(gate_up, out, T, I, stream, use_pdl);
+        return;
+    }
+    const size_t total = static_cast<size_t>(T) * static_cast<size_t>(I >> 3);
     nvfp4_dense_detail::launch_with_optional_pdl(
         use_pdl, dim3(static_cast<unsigned>((total + 255) / 256)), dim3(256), 0, stream,
         swiglu_packed_bf16_kernel, gate_up, out, T, I);
