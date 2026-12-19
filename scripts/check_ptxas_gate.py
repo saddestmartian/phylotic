@@ -379,24 +379,111 @@ def check_ptxas_against_budgets(log_path: Path, budgets_path: Path) -> tuple[boo
 # ============================================================================
 # Dynamic SMEM Audit (P0-1: inspects cudaFuncSetAttribute + k*Smem* constants)
 # ============================================================================
-_RE_DYN_ATTR = re.compile(
-    r"cudaFuncSetAttribute\s*\(\s*([A-Za-z_][A-Za-z0-9_:]*)(?:\s*<[^>]*>)?\s*,\s*"
-    r"cudaFuncAttributeMaxDynamicSharedMemorySize\s*,\s*([^;]+?)\)",
-    re.DOTALL,
+_RE_DYN_ATTR_HEAD = re.compile(r"cudaFuncSetAttribute\s*\(")
+_RE_CONSTEXPR_FN_HEAD = re.compile(
+    r"(?:template\s*<([^>]*)>\s*)?constexpr\s+size_t\s+(\w*smem_bytes)\s*\(\s*\)\s*\{"
 )
-_RE_CONSTEXPR_VAL = re.compile(r"constexpr\s+(?:size_t|int|uint32_t)\s+(k\w*Smem\w*)\s*=\s*([^;]+);")
-_RE_CONSTEXPR_FN = re.compile(
-    r"(?:template\s*<([^>]*)>\s*)?constexpr\s+size_t\s+(\w*smem_bytes)\s*\(\s*\)\s*\{([^}]*)\}",
-    re.DOTALL,
-)
+_RE_CONSTEXPR_VAR = re.compile(r"constexpr\s+(?:size_t|int|uint32_t)\s+(\w+)\s*=\s*([^;]+);")
+
+
+def _extract_balanced(src: str, open_idx: int, open_ch: str, close_ch: str) -> int:
+    """Returns index of matching `close_ch` for `open_ch` at `open_idx`, skipping comments/strings, or -1."""
+    depth = 0
+    i = open_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            nl = src.find("\n", i + 2)
+            i = n if nl == -1 else nl + 1
+            continue
+        if ch == "/" and i + 1 < n and src[i + 1] == "*":
+            end = src.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < n:
+                if src[i] == "\\":
+                    i += 2
+                    continue
+                if src[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return -1
+
+
+def _split_top_level_args(arg_str: str) -> list[str]:
+    """Splits a C++ call argument list on commas at paren/bracket/angle depth 0."""
+    parts: list[str] = []
+    cur: list[str] = []
+    p_depth = 0
+    a_depth = 0
+    b_depth = 0
+    i = 0
+    n = len(arg_str)
+    while i < n:
+        ch = arg_str[i]
+        if ch == "(":
+            p_depth += 1
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+        elif ch == "[":
+            b_depth += 1
+        elif ch == "]":
+            b_depth = max(0, b_depth - 1)
+        elif ch == "<":
+            a_depth += 1
+        elif ch == ">":
+            a_depth = max(0, a_depth - 1)
+        elif ch == "," and p_depth == 0 and a_depth == 0 and b_depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _strip_cpp_comments(s: str) -> str:
+    s = re.sub(r"//[^\n]*", "", s)
+    s = re.sub(r"/\*.*?\*/", "", s, flags=re.DOTALL)
+    return s
+
+
+def _strip_outer_static_cast(expr: str) -> str:
+    cleaned = _strip_cpp_comments(expr).strip()
+    while True:
+        m = re.match(r"^static_cast\s*<[^>]+>\s*\((.*)\)$", cleaned, re.DOTALL)
+        if not m:
+            break
+        inner = m.group(1).strip()
+        # Verify the closing paren matches the opening paren of static_cast<...>(
+        open_pos = cleaned.find("(", cleaned.find(">"))
+        if _extract_balanced(cleaned, open_pos, "(", ")") == len(cleaned) - 1:
+            cleaned = inner
+        else:
+            break
+    return cleaned
 
 
 def _safe_eval_int_expr(expr: str, env: dict[str, int]) -> int | None:
     """Safely evaluates a C++ integer constexpr arithmetic expression."""
-    cleaned = expr
-    # Strip C++ comments
-    cleaned = re.sub(r"//[^\n]*", "", cleaned)
-    cleaned = re.sub(r"/\*.*?\*/", "", cleaned, flags=re.DOTALL)
+    cleaned = _strip_cpp_comments(expr)
     # Replace sizeof(...) with exact byte sizes
     sizeof_map = {
         "uint4": "16",
@@ -412,22 +499,27 @@ def _safe_eval_int_expr(expr: str, env: dict[str, int]) -> int | None:
     }
     for ty, sz in sizeof_map.items():
         cleaned = re.sub(rf"sizeof\s*\(\s*{re.escape(ty)}\s*\)", sz, cleaned)
-    # Strip static_cast<...>(...)
-    while True:
-        nxt = re.sub(r"static_cast\s*<[^>]+>\s*\(([^()]+)\)", r"(\1)", cleaned)
-        if nxt == cleaned:
+    # Strip any static_cast<...>(...) recursively
+    while "static_cast" in cleaned:
+        m_sc = re.search(r"static_cast\s*<[^>]+>\s*\(", cleaned)
+        if not m_sc:
             break
-        cleaned = nxt
+        open_p = m_sc.end() - 1
+        close_p = _extract_balanced(cleaned, open_p, "(", ")")
+        if close_p < 0:
+            break
+        cleaned = cleaned[: m_sc.start()] + "(" + cleaned[open_p + 1 : close_p] + ")" + cleaned[close_p + 1 :]
     # Strip integer suffixes (u, U, ull, ULL, ul)
     cleaned = re.sub(r"\b(\d+)[uUlL]+\b", r"\1", cleaned)
     # Convert C ternary `a ? b : c` (simple single-level) to Python `(b if a else c)`
     if "?" in cleaned and ":" in cleaned:
-        m_t = re.match(r"^\s*(.+?)\?(.+?):(.+?)\s*$", cleaned)
+        m_t = re.match(r"^\s*(.+?)\?(.+?):(.+?)\s*$", cleaned, re.DOTALL)
         if m_t:
             cleaned = f"({m_t.group(2)}) if ({m_t.group(1)}) else ({m_t.group(3)})"
     cleaned = cleaned.replace("&&", " and ").replace("||", " or ").replace("true", "True").replace("false", "False")
+    cleaned = " ".join(cleaned.split())
     try:
-        tree = ast.parse(cleaned.strip(), mode="eval")
+        tree = ast.parse(cleaned, mode="eval")
     except SyntaxError:
         return None
 
@@ -473,13 +565,13 @@ def _safe_eval_int_expr(expr: str, env: dict[str, int]) -> int | None:
 
 def _eval_constexpr_smem_fn(body: str, tparams_str: str | None) -> int | None:
     """Evaluates worst-case return value of a `constexpr size_t *_smem_bytes()` function."""
-    # Determine representative worst-case template instantiations
+    clean_body = _strip_cpp_comments(body)
     param_sets: list[dict[str, int]] = [{}]
     if tparams_str:
         if "DV" in tparams_str:
             param_sets = [{"DV": 16}, {"DV": 32}]
         elif "BM" in tparams_str:
-            if "BM == 32" in body:
+            if "BM == 32" in clean_body and "BM == 64" not in clean_body:
                 param_sets = [{"BM": 32}]
             else:
                 param_sets = [{"BM": 32}, {"BM": 64}]
@@ -489,10 +581,10 @@ def _eval_constexpr_smem_fn(body: str, tparams_str: str | None) -> int | None:
     best: int | None = None
     for pset in param_sets:
         env = dict(pset)
-        # Handle simple `if constexpr (DV == 16) { return ...; } else { return ...; }`
+        # Handle `if constexpr (DV == 16) { return ...; } else { return ...; }`
         m_if = re.search(
             r"if\s+constexpr\s*\(\s*DV\s*==\s*16\s*\)\s*\{\s*return\s+([^;]+);\s*\}\s*else\s*\{\s*return\s+([^;]+);\s*\}",
-            body,
+            clean_body,
             re.DOTALL,
         )
         if m_if:
@@ -503,11 +595,11 @@ def _eval_constexpr_smem_fn(body: str, tparams_str: str | None) -> int | None:
             continue
 
         # Sequentially evaluate local `constexpr size_t kFoo = ...;` statements then `return ...;`
-        for m_loc in re.finditer(r"constexpr\s+(?:size_t|int)\s+(\w+)\s*=\s*([^;]+);", body):
+        for m_loc in _RE_CONSTEXPR_VAR.finditer(clean_body):
             lv = _safe_eval_int_expr(m_loc.group(2), env)
             if lv is not None:
                 env[m_loc.group(1)] = lv
-        m_ret = re.search(r"return\s+([^;]+);", body)
+        m_ret = re.search(r"\breturn\s+([^;]+);", clean_body)
         if m_ret:
             v = _safe_eval_int_expr(m_ret.group(1), env)
             if v is not None:
@@ -530,7 +622,6 @@ def run_dynamic_smem_audit(
 
     findings: list[dict[str, Any]] = []
     violations: list[str] = []
-    seen_kernels: dict[str, int] = {}
 
     scan_dirs = [repo_root / "kernels", repo_root / "include" / "optc"]
     files: list[Path] = []
@@ -544,43 +635,67 @@ def run_dynamic_smem_audit(
         if "cudaFuncAttributeMaxDynamicSharedMemorySize" not in src:
             continue
 
-        # Collect constexpr constants & *_smem_bytes() functions defined in this file
-        local_consts: dict[str, int] = {}
+        # 1) Parse all `constexpr size_t *_smem_bytes()` functions with balanced brace scanning
         local_fns: dict[str, int] = {}
-        for m_fn in _RE_CONSTEXPR_FN.finditer(src):
-            val = _eval_constexpr_smem_fn(m_fn.group(3), m_fn.group(1))
+        for m_fh in _RE_CONSTEXPR_FN_HEAD.finditer(src):
+            open_b = m_fh.end() - 1
+            close_b = _extract_balanced(src, open_b, "{", "}")
+            if close_b < 0:
+                continue
+            body = src[open_b + 1 : close_b]
+            val = _eval_constexpr_smem_fn(body, m_fh.group(1))
             if val is not None:
-                local_fns[m_fn.group(2)] = val
+                local_fns[m_fh.group(2)] = val
 
-        for m_c in re.finditer(r"constexpr\s+(?:size_t|int|uint32_t)\s+(\w+)\s*=\s*([^;]+);", src):
-            cname, cexpr = m_c.group(1), m_c.group(2).strip()
-            # Check if cexpr invokes a local *_smem_bytes() function
-            m_call = re.match(r"^(\w*smem_bytes)\s*(?:<[^>]*>)?\s*\(\s*\)$", cexpr)
-            if m_call and m_call.group(1) in local_fns:
-                local_consts[cname] = local_fns[m_call.group(1)]
-            else:
-                v = _safe_eval_int_expr(cexpr, local_consts)
-                if v is not None:
-                    local_consts[cname] = v
+        # 2) Collect all constexpr variable declarations with their exact source positions
+        const_decls: list[tuple[int, str, str]] = [
+            (m_c.start(), m_c.group(1), m_c.group(2).strip())
+            for m_c in _RE_CONSTEXPR_VAR.finditer(src)
+        ]
 
-        for m_attr in _RE_DYN_ATTR.finditer(src):
-            kernel_name = m_attr.group(1).split("::")[-1]
-            arg_expr = m_attr.group(2).strip()
-            line_no = src[: m_attr.start()].count("\n") + 1
+        # 3) Walk every `cudaFuncSetAttribute(...)` call site with balanced-paren extraction
+        for m_ah in _RE_DYN_ATTR_HEAD.finditer(src):
+            # Ignore matches inside single-line comments
+            line_start = src.rfind("\n", 0, m_ah.start()) + 1
+            if "//" in src[line_start : m_ah.start()]:
+                continue
+            open_p = m_ah.end() - 1
+            close_p = _extract_balanced(src, open_p, "(", ")")
+            if close_p < 0:
+                continue
+            call_args = _split_top_level_args(src[open_p + 1 : close_p])
+            if len(call_args) != 3:
+                continue
+            if _strip_cpp_comments(call_args[1]).strip() != "cudaFuncAttributeMaxDynamicSharedMemorySize":
+                continue
 
-            # Resolve byte value from arg_expr (may be `static_cast<int>(kSmemBytes)` or `static_cast<int>(fn<BM>())`)
+            kern_raw = _strip_cpp_comments(call_args[0]).strip()
+            kernel_name = re.sub(r"<.*>$", "", kern_raw).strip().split("::")[-1]
+            arg_expr = _strip_cpp_comments(call_args[2]).strip()
+            line_no = src[: m_ah.start()].count("\n") + 1
+
+            # Build source-ordered `local_consts` strictly up to this call site (prevents later
+            # `else if` branches from overwriting preceding `kSmemBytes` definitions!)
+            local_consts: dict[str, int] = {}
+            for pos, cname, cexpr in const_decls:
+                if pos >= m_ah.start():
+                    break
+                m_call = re.match(r"^(\w*smem_bytes)\s*(?:<[^>]*>)?\s*\(\s*\)$", _strip_cpp_comments(cexpr).strip())
+                if m_call and m_call.group(1) in local_fns:
+                    local_consts[cname] = local_fns[m_call.group(1)]
+                else:
+                    v = _safe_eval_int_expr(cexpr, local_consts)
+                    if v is not None:
+                        local_consts[cname] = v
+
+            # Resolve the 3rd argument strictly (NO substring fallback!)
+            unwrapped = _strip_outer_static_cast(arg_expr)
             resolved: int | None = None
-            m_fn_call = re.search(r"(\w*smem_bytes)\s*(?:<[^>]*>)?\s*\(\s*\)", arg_expr)
+            m_fn_call = re.match(r"^(\w*smem_bytes)\s*(?:<[^>]*>)?\s*\(\s*\)$", unwrapped)
             if m_fn_call and m_fn_call.group(1) in local_fns:
                 resolved = local_fns[m_fn_call.group(1)]
             else:
-                # Try resolving identifier inside static_cast or direct expression
-                resolved = _safe_eval_int_expr(arg_expr, local_consts)
-                if resolved is None:
-                    for cname, cval in local_consts.items():
-                        if re.search(rf"\b{re.escape(cname)}\b", arg_expr):
-                            resolved = cval
-                            break
+                resolved = _safe_eval_int_expr(unwrapped, local_consts)
 
             findings.append({
                 "kernel": kernel_name,
@@ -594,7 +709,6 @@ def run_dynamic_smem_audit(
                 violations.append(f"[DYN SMEM UNRESOLVED] {rel}:{line_no} {kernel_name}: could not resolve '{arg_expr}'")
                 continue
 
-            seen_kernels[kernel_name] = max(seen_kernels.get(kernel_name, 0), resolved)
             if resolved > sm_hw_max:
                 violations.append(
                     f"[DYN SMEM HW LIMIT] {rel}:{line_no} {kernel_name}: {resolved} B > sm_120a limit {sm_hw_max} B"
@@ -703,13 +817,38 @@ ptxas info    : Used 96 registers, used 1 barriers, 8 bytes cumulative stack siz
         ok, viols, _ = check_ptxas_against_budgets(empty_log, base_json)
         assert not ok, "Empty ptxas log must fail!"
 
-    # 8) Verify live dynamic SMEM audit on repo `kernels/*.cuh`
+    # 8) Verify live dynamic SMEM audit on repo `kernels/*.cuh` with EXACT per-kernel resolved byte assertions!
     ok_dyn, viols_dyn, findings_dyn = run_dynamic_smem_audit(repo_root)
     assert ok_dyn and not viols_dyn, f"Dynamic SMEM audit failed: {viols_dyn}"
-    assert len(findings_dyn) >= 10, f"Expected >= 10 dynamic SMEM sites, found {len(findings_dyn)}"
+    assert len(findings_dyn) >= 15, f"Expected >= 15 dynamic SMEM sites, found {len(findings_dyn)}"
+    by_kern: dict[str, int] = {}
+    for item in findings_dyn:
+        assert item["bytes"] is not None, f"Unresolved dynamic SMEM entry: {item}"
+        k = item["kernel"]
+        by_kern[k] = max(by_kern.get(k, 0), int(item["bytes"]))
+    expected_exact = {
+        "gdn_ck64_stage1_wy_kernel": 68096,
+        "gdn_ck64_stage2_scan_v2_kernel": 61952,
+        "gdn_ck64_stage2_scan_h2_kernel": 62208,
+        "gdn_ck64_stage2_scan_r3_kernel": 54016,
+        "gdn_ck64_stage2_scan_y3_kernel": 53888,
+        "h64_int6_tc_prefill_i8_pertok_bk128_kernel": 89088,
+        "h64_int8_tc_prefill_i8_pertok_bk128_kernel": 73728,
+        "lm_head_int6_g32_y4_warpbal_bk256_kernel": 75776,
+        "moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2_kernel": 55296,
+        "mxf4_dense_prefill_1t_8w_bm256_bn128_bk128_2s_y2_kernel": 55296,
+        "qsa_flash_dense_k4v4_bm_kernel": 73728,
+        "qsa_flash_dense_k8v8_bm_kernel": 73728,
+        "router_gate_softmax_topk_1pass_v2_kernel": 81920,
+        "router_gate_softmax_topk_1pass_v4_kernel": 49152,
+        "router_gate_softmax_topk_1pass_v5_kernel": 41216,
+    }
+    for kname, exp_b in expected_exact.items():
+        got_b = by_kern.get(kname)
+        assert got_b == exp_b, f"Dynamic SMEM mismatch for {kname}: got {got_b} B != expected {exp_b} B"
     print(
         f"[PASS] check_ptxas_gate.py --self-test OK "
-        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites audited cleanly)",
+        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites / {len(expected_exact)} exact byte assertions)",
         flush=True,
     )
 

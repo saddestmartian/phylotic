@@ -511,7 +511,7 @@ def evaluate_scorecard(
             )
 
     # 3) Plain T=1 thresholds + paired regression ceiling
-    if suite in ("plain", "all") and cand.plain_metrics:
+    if suite in ("plain", "all"):
         pt = thr["plain_t1"]
         checks = [
             ("t0_ns", pt["t0_ns_max_us_per_tok"], pt["t0_ns_min_tok_per_s"]),
@@ -539,24 +539,43 @@ def evaluate_scorecard(
                             f"(+{reg_pct:.2f}% > +{max_reg:.2f}% ceiling)"
                         )
 
-    # 4) DMTP thresholds
-    if suite in ("dmtp", "all") and cand.dmtp_metrics:
+    # 4) DMTP thresholds + paired regression ceiling
+    if suite in ("dmtp", "all"):
         dt = thr["dmtp_5l_1k_k8v8"]
+        max_dmtp_reg = float(dt.get("paired_cand_vs_ctl_max_regression_pct", 2.0))
         m = cand.dmtp_metrics.get("dmtp_1k_default")
-        if m and m["median_ms_per_round"] > dt["default_tau_max_ms_per_round"]:
-            failures.append(
-                f"[DMTP FAIL] default_tau: {m['median_ms_per_round']:.3f} ms/r > {dt['default_tau_max_ms_per_round']:.3f} ms/r"
-            )
+        if not m or float(m.get("median_ms_per_round", 0.0)) <= 0.0:
+            failures.append("[DMTP FAIL] missing/zero timing for 'dmtp_1k_default'")
+        else:
+            cand_ms = float(m["median_ms_per_round"])
+            if cand_ms > dt["default_tau_max_ms_per_round"]:
+                failures.append(
+                    f"[DMTP FAIL] default_tau: {cand_ms:.3f} ms/r > {dt['default_tau_max_ms_per_round']:.3f} ms/r"
+                )
+            if ctl1 and ctl2 and "dmtp_1k_default" in ctl1.dmtp_metrics and "dmtp_1k_default" in ctl2.dmtp_metrics:
+                c1_ms = float(ctl1.dmtp_metrics["dmtp_1k_default"].get("median_ms_per_round", 0.0))
+                c2_ms = float(ctl2.dmtp_metrics["dmtp_1k_default"].get("median_ms_per_round", 0.0))
+                ctl_ms = 0.5 * (c1_ms + c2_ms)
+                if ctl_ms > 0.0:
+                    reg_pct = 100.0 * (cand_ms - ctl_ms) / ctl_ms
+                    if reg_pct > max_dmtp_reg:
+                        failures.append(
+                            f"[PAIRED DMTP FAIL] dmtp_1k_default: CAND {cand_ms:.3f} ms/r vs CTL avg {ctl_ms:.3f} ms/r "
+                            f"(+{reg_pct:.2f}% > +{max_dmtp_reg:.2f}% ceiling)"
+                        )
 
     # 5) 88.8K cold prefill thresholds
-    if suite in ("prefill", "all") and cand.prefill_metrics:
+    if suite in ("prefill", "all"):
         pf_t = thr["prefill_88k_cold"]
-        pps = cand.prefill_metrics.get("prompt_per_second", 0.0)
-        needles_ok = cand.prefill_metrics.get("needles_passed", 0)
-        if pps < pf_t["min_prompt_per_second"]:
-            failures.append(f"[PREFILL FAIL] {pps:.1f} pp/s < {pf_t['min_prompt_per_second']:.1f} pp/s")
-        if needles_ok < pf_t["min_needles_passed"]:
-            failures.append(f"[PREFILL FAIL] needles {needles_ok}/{pf_t['total_needles']} < {pf_t['min_needles_passed']}")
+        if not cand.prefill_metrics or float(cand.prefill_metrics.get("prompt_per_second", 0.0)) <= 0.0:
+            failures.append("[PREFILL FAIL] missing/zero timing for 'prefill_88k_cold'")
+        else:
+            pps = float(cand.prefill_metrics.get("prompt_per_second", 0.0))
+            needles_ok = int(cand.prefill_metrics.get("needles_passed", 0))
+            if pps < pf_t["min_prompt_per_second"]:
+                failures.append(f"[PREFILL FAIL] {pps:.1f} pp/s < {pf_t['min_prompt_per_second']:.1f} pp/s")
+            if needles_ok < pf_t["min_needles_passed"]:
+                failures.append(f"[PREFILL FAIL] needles {needles_ok}/{pf_t['total_needles']} < {pf_t['min_needles_passed']}")
 
     # 6) Peak VRAM ceiling
     max_vram = float(thr["long_ctx"]["peak_vram_max_gib"])
@@ -624,7 +643,28 @@ def run_self_test(golden_path: Path) -> None:
     )
     assert not ok and any("PLAIN FAIL" in f for f in fails) and any("PAIRED FAIL" in f for f in fails), f"Expected latency fail: {fails}"
 
-    print("[PASS] verify_golden_qwen4.py --self-test OK (7/7 parity + anti-flake + threshold checks)", flush=True)
+    # 8) DMTP zero/missing timing MUST fail hard (no false-green!)
+    dmtp_zero = RunResult(label="cand", dmtp_metrics={"dmtp_1k_default": {"median_ms_per_round": 0.0, "median_tok_per_s": 0.0}})
+    ok, fails, _ = evaluate_scorecard(golden, dmtp_zero, None, None, "dmtp")
+    assert not ok and any("DMTP FAIL" in f for f in fails), f"Expected DMTP zero-timing fail: {fails}"
+
+    dmtp_missing = RunResult(label="cand", dmtp_metrics={})
+    ok, fails, _ = evaluate_scorecard(golden, dmtp_missing, None, None, "dmtp")
+    assert not ok and any("DMTP FAIL" in f for f in fails), f"Expected DMTP missing fail: {fails}"
+
+    # 9) DMTP paired regression > 2.0% MUST fail hard even when below absolute 4.65 ms/r ceiling
+    dmtp_ctl1 = RunResult(label="ctl1", dmtp_metrics={"dmtp_1k_default": {"median_ms_per_round": 4.20, "median_tok_per_s": 900.0}})
+    dmtp_ctl2 = RunResult(label="ctl2", dmtp_metrics={"dmtp_1k_default": {"median_ms_per_round": 4.20, "median_tok_per_s": 900.0}})
+    dmtp_reg = RunResult(label="cand", dmtp_metrics={"dmtp_1k_default": {"median_ms_per_round": 4.35, "median_tok_per_s": 870.0}})
+    ok, fails, _ = evaluate_scorecard(golden, dmtp_reg, dmtp_ctl1, dmtp_ctl2, "dmtp")
+    assert not ok and any("PAIRED DMTP FAIL" in f for f in fails), f"Expected DMTP paired regression fail: {fails}"
+
+    # 10) DMTP clean paired pass
+    dmtp_ok = RunResult(label="cand", dmtp_metrics={"dmtp_1k_default": {"median_ms_per_round": 4.22, "median_tok_per_s": 895.0}})
+    ok, fails, _ = evaluate_scorecard(golden, dmtp_ok, dmtp_ctl1, dmtp_ctl2, "dmtp")
+    assert ok and not fails, f"Expected clean DMTP pass: {fails}"
+
+    print("[PASS] verify_golden_qwen4.py --self-test OK (10/10 parity + anti-flake + plain/DMTP threshold checks)", flush=True)
 
 
 def main(argv: list[str] | None = None) -> int:
