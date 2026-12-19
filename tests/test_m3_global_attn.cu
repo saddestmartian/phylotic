@@ -731,6 +731,48 @@ int main() {
                       "muse_mini %s T=%d rel=%.6f cos=%.7f", mode_name(mode), T, sr.rel_l2, sr.cos);
             }
         }
+        // Regression guard for muse_mini DFlash-2 Check 11 (greedy T=1 vs T=16 exactness):
+        // BF16 T=1 and T=16 MUST be bit-identical (`diff_bits == 0`) across short contexts (pos=0..111,
+        // crossing BKV=16/32/64 boundaries where 1-ULP drift can flip near-tie random-weight argmax!).
+        {
+            const int starts[] = {0, 12, 24, 48, 96};
+            const size_t row_elems = static_cast<size_t>(Hq_mini) * 128;
+            std::vector<__nv_bfloat16> h_t16(16 * row_elems), h_t1(row_elems);
+            int total_diff_bits = 0;
+            for (int start_p : starts) {
+                std::vector<int32_t> h_pos16(16);
+                for (int i = 0; i < 16; ++i) h_pos16[i] = start_p + i;
+                CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pos16.data(), 16 * sizeof(int32_t), cudaMemcpyHostToDevice));
+                CHECK(launch_dense_global_decode_m3_bf16(
+                          d_Q, d_Gate, d_K_bf16, d_V_bf16, d_page_table, d_pos_ids, d_Out_m3,
+                          16, Hq_mini, Hkv_mini, scale, max_sp,
+                          d_m3_scratch, m3_scratch_bytes, st, g_stride_mini),
+                      "muse_mini BF16 T=16 failed");
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK_CUDA(cudaMemcpy(h_t16.data(), d_Out_m3, 16 * row_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                for (int t = 0; t < 16; ++t) {
+                    const int32_t p = start_p + t;
+                    CHECK_CUDA(cudaMemcpy(d_pos_ids, &p, sizeof(int32_t), cudaMemcpyHostToDevice));
+                    CHECK(launch_dense_global_decode_m3_bf16(
+                              d_Q + t * row_elems, d_Gate + static_cast<size_t>(t) * g_stride_mini,
+                              d_K_bf16, d_V_bf16, d_page_table, d_pos_ids, d_Out_m2,
+                              1, Hq_mini, Hkv_mini, scale, max_sp,
+                              d_m3_scratch, m3_scratch_bytes, st, g_stride_mini),
+                          "muse_mini BF16 T=1 failed");
+                    CHECK_CUDA(cudaStreamSynchronize(st));
+                    CHECK_CUDA(cudaMemcpy(h_t1.data(), d_Out_m2, row_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                    for (size_t k = 0; k < row_elems; ++k) {
+                        uint16_t a = 0, b = 0;
+                        std::memcpy(&a, &h_t1[k], 2);
+                        std::memcpy(&b, &h_t16[t * row_elems + k], 2);
+                        if (a != b) ++total_diff_bits;
+                    }
+                }
+            }
+            CHECK(total_diff_bits == 0,
+                  "muse_mini BF16 T=1 vs T=16 bit-exact parity failed: diff_bits=%d", total_diff_bits);
+            printf("  [PASS] muse_mini BF16 T=1 vs T=16 bit-exact parity (pos=0..111): diff_bits == 0!\n");
+        }
         // Restore main Q/Gate
         fill_q_gate_kernel<<<dim3(max_T, Hq_main), 128, 0, st>>>(
             d_Q, d_Gate, max_T, Hq_main, gate_stride_main, 0xCAFEBABEu);

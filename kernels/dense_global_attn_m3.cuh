@@ -337,9 +337,11 @@ __device__ __forceinline__ void wht128_warp_4(float (&v)[4], int lane) {
 }
 
 // Deterministic dynamic effective split count (shared between split & reduce kernels, 100% Graph-safe!)
+// Floor division ensures every active split receives >= min_blks_per_split blocks AND guarantees
+// eff_sp == 1 for short contexts (causal_len <= 124 with min_blks=16) so T=1 and T=2..16 match bit-for-bit!
 __device__ __forceinline__ int compute_eff_splits(int max_causal_len, int S_launch, int min_blks_per_split) {
     const int total_blks = (max_causal_len + 3) >> 2;
-    const int want = (total_blks + min_blks_per_split - 1) / min_blks_per_split;
+    const int want = total_blks / min_blks_per_split;
     return max(1, min(S_launch, want));
 }
 
@@ -1123,9 +1125,10 @@ void dense_global_m3_t1_bf16_kernel(
     const int ld_c8 = lane & 15;
     const int ld_r  = lane >> 4; // 0..1
 
-    const int n_chunks = ((kv_end - kv_beg) + 15) >> 4;
+    const int n_chunks32 = ((kv_end - kv_beg) + 31) >> 5;
+    const bool seq_short = (n_chunks32 <= 4); // <= 128 toks (all eff_sp==1): single-warp exact match with T=2..16 BKV=32!
 
-    auto issue_bf16_tile = [&](int chunk_kv0, bool is_v) {
+    auto issue_bf16_16 = [&](int chunk_kv0, bool is_v) {
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const int tk = p * 2 + ld_r;
@@ -1146,19 +1149,20 @@ void dense_global_m3_t1_bf16_kernel(
         cp_async_commit();
     };
 
-    if (wp < n_chunks) {
-        issue_bf16_tile(kv_beg + wp * 16, false);
+    const int ci_start = seq_short ? (wp == 0 ? 0 : n_chunks32) : wp;
+    const int ci_step  = seq_short ? 1 : NW;
+
+    for (int ci = ci_start; ci < n_chunks32; ci += ci_step) {
+        const int chunk_kv0 = kv_beg + ci * 32;
+        const int tile_n    = min(32, kv_end - chunk_kv0);
+
+        // Compute Q @ K[0..31]^T in two 16-token halves reusing sh.kv.k[wp] (ZERO extra SMEM!)
+        float s[4][4] = {};
+        issue_bf16_16(chunk_kv0, false);
         cp_async_wait_all();
         __syncwarp();
-    }
-
-    for (int ci = wp; ci < n_chunks; ci += NW) {
-        const int chunk_kv0 = kv_beg + ci * 16;
-        const int tile_n    = min(16, kv_end - chunk_kv0);
-
-        issue_bf16_tile(chunk_kv0, true); // Overlap V[cur] with Q@K^T!
-
-        float s[2][4] = {};
+        // Overlap V[0..15] load with Q @ K[0..15]^T!
+        issue_bf16_16(chunk_kv0, true);
         #pragma unroll
         for (int kd = 0; kd < 8; ++kd) {
             uint32_t a0, a1, a2, a3;
@@ -1175,10 +1179,36 @@ void dense_global_m3_t1_bf16_kernel(
                 mma_m16n8k16_bf16(s[nt][0], s[nt][1], s[nt][2], s[nt][3], a0, a1, a2, a3, b0, b1);
             }
         }
+        if (tile_n > 16) {
+            // Load K[16..31] into sh.kv.k[wp] (V[0..15] is in sh.kv.v[wp], wait both cleanly!)
+            issue_bf16_16(chunk_kv0 + 16, false);
+            cp_async_wait_all();
+            __syncwarp();
+            #pragma unroll
+            for (int kd = 0; kd < 8; ++kd) {
+                uint32_t a0, a1, a2, a3;
+                const uint32_t aq = static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh_q[rq][swz_bf16_128_chunk(rq, kd * 2 + cq_h)]));
+                ldmatrix_x4(a0, a1, a2, a3, aq);
+                #pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    uint32_t b0, b1;
+                    const int r_k = nt * 8 + rk;
+                    const uint32_t ak = static_cast<uint32_t>(__cvta_generic_to_shared(
+                        &sh.kv.k[wp][r_k][swz_bf16_128_chunk(r_k, kd * 2 + ck_h)]));
+                    ldmatrix_x2(b0, b1, ak);
+                    mma_m16n8k16_bf16(s[2 + nt][0], s[2 + nt][1], s[2 + nt][2], s[2 + nt][3], a0, a1, a2, a3, b0, b1);
+                }
+            }
+        } else {
+            cp_async_wait_all();
+            __syncwarp();
+        }
 
+        // Exact 32-token online softmax (bit-identical to dense_global_m3_bf16_kernel BKV=32!)
         float mt_lo = -1e30f, mt_hi = -1e30f;
         #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) {
+        for (int nt = 0; nt < 4; ++nt) {
             const int tk0 = nt * 8 + t4 * 2;
             const int tk1 = tk0 + 1;
             const bool v0 = (tk0 < tile_n);
@@ -1210,16 +1240,27 @@ void dense_global_m3_t1_bf16_kernel(
             }
         }
 
-        const float p00 = (s[0][0] > -1e29f) ? ex2_approx_f32(s[0][0] - mn_lo) : 0.0f;
-        const float p01 = (s[0][1] > -1e29f) ? ex2_approx_f32(s[0][1] - mn_lo) : 0.0f;
-        const float p10 = (s[1][0] > -1e29f) ? ex2_approx_f32(s[1][0] - mn_lo) : 0.0f;
-        const float p11 = (s[1][1] > -1e29f) ? ex2_approx_f32(s[1][1] - mn_lo) : 0.0f;
-        const float p02 = (s[0][2] > -1e29f) ? ex2_approx_f32(s[0][2] - mn_hi) : 0.0f;
-        const float p03 = (s[0][3] > -1e29f) ? ex2_approx_f32(s[0][3] - mn_hi) : 0.0f;
-        const float p12 = (s[1][2] > -1e29f) ? ex2_approx_f32(s[1][2] - mn_hi) : 0.0f;
-        const float p13 = (s[1][3] > -1e29f) ? ex2_approx_f32(s[1][3] - mn_hi) : 0.0f;
-        float ps_lo = (p00 + p01) + (p10 + p11);
-        float ps_hi = (p02 + p03) + (p12 + p13);
+        float ps_lo = 0.0f, ps_hi = 0.0f;
+        uint32_t pa[2][4];
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int n0 = ks * 2;
+            const int n1 = n0 + 1;
+            const float p00 = (s[n0][0] > -1e29f) ? ex2_approx_f32(s[n0][0] - mn_lo) : 0.0f;
+            const float p01 = (s[n0][1] > -1e29f) ? ex2_approx_f32(s[n0][1] - mn_lo) : 0.0f;
+            const float p10 = (s[n1][0] > -1e29f) ? ex2_approx_f32(s[n1][0] - mn_lo) : 0.0f;
+            const float p11 = (s[n1][1] > -1e29f) ? ex2_approx_f32(s[n1][1] - mn_lo) : 0.0f;
+            ps_lo += (p00 + p01) + (p10 + p11);
+            const float p02 = (s[n0][2] > -1e29f) ? ex2_approx_f32(s[n0][2] - mn_hi) : 0.0f;
+            const float p03 = (s[n0][3] > -1e29f) ? ex2_approx_f32(s[n0][3] - mn_hi) : 0.0f;
+            const float p12 = (s[n1][2] > -1e29f) ? ex2_approx_f32(s[n1][2] - mn_hi) : 0.0f;
+            const float p13 = (s[n1][3] > -1e29f) ? ex2_approx_f32(s[n1][3] - mn_hi) : 0.0f;
+            ps_hi += (p02 + p03) + (p12 + p13);
+            pa[ks][0] = pack_f2_bf162_u32(p00, p01);
+            pa[ks][1] = pack_f2_bf162_u32(p02, p03);
+            pa[ks][2] = pack_f2_bf162_u32(p10, p11);
+            pa[ks][3] = pack_f2_bf162_u32(p12, p13);
+        }
         ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
         ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
         ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
@@ -1227,31 +1268,46 @@ void dense_global_m3_t1_bf16_kernel(
         if (any_lo) { l_lo = l_lo * al_lo + ps_lo; m_lo = mn_lo; }
         if (any_hi) { l_hi = l_hi * al_hi + ps_hi; m_hi = mn_hi; }
 
-        const uint32_t pa0 = pack_f2_bf162_u32(p00, p01);
-        const uint32_t pa1 = pack_f2_bf162_u32(p02, p03);
-        const uint32_t pa2 = pack_f2_bf162_u32(p10, p11);
-        const uint32_t pa3 = pack_f2_bf162_u32(p12, p13);
-
-        cp_async_wait_all();
-        __syncwarp();
-
-        if (ci + NW < n_chunks) {
-            issue_bf16_tile(kv_beg + (ci + NW) * 16, false); // Overlap K[next] with P@V!
+        // P[0..15] @ V[0..15] (V[0..15] is already ready in sh.kv.v[wp]!)
+        // Overlap V[16..31] load into sh.kv.k[wp] (free!) while computing P[0..15] @ V[0..15]!
+        if (tile_n > 16) {
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int tk = p * 2 + ld_r;
+                const int kv_pos = chunk_kv0 + 16 + tk;
+                __nv_bfloat16* dst = &sh.kv.k[wp][tk][swz_bf16_128_chunk(tk, ld_c8)];
+                if (kv_pos < kv_end) {
+                    const int page_id = __ldg(page_table + (kv_pos >> 9));
+                    const int slot    = kv_pos & 511;
+                    const size_t off  = (((static_cast<size_t>(page_id) * Hkv + hkv) * 512) + slot) * D + ld_c8 * 8;
+                    cp_async_cg_16_stream(dst, V_pages_bf16 + off, l2_pol);
+                } else {
+                    *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+            cp_async_commit();
         }
-
         #pragma unroll
         for (int dt = 0; dt < 16; ++dt) {
             uint32_t vb0, vb1;
             const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
                 &sh.kv.v[wp][rv][swz_bf16_128_chunk(rv, dt)]));
             ldmatrix_x2_trans(vb0, vb1, av);
-            mma_m16n8k16_bf16(o[dt][0], o[dt][1], o[dt][2], o[dt][3], pa0, pa1, pa2, pa3, vb0, vb1);
+            mma_m16n8k16_bf16(o[dt][0], o[dt][1], o[dt][2], o[dt][3], pa[0][0], pa[0][1], pa[0][2], pa[0][3], vb0, vb1);
         }
-
-        if (ci + NW < n_chunks) {
+        if (tile_n > 16) {
             cp_async_wait_all();
             __syncwarp();
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                uint32_t vb0, vb1;
+                const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh.kv.k[wp][rv][swz_bf16_128_chunk(rv, dt)]));
+                ldmatrix_x2_trans(vb0, vb1, av);
+                mma_m16n8k16_bf16(o[dt][0], o[dt][1], o[dt][2], o[dt][3], pa[1][0], pa[1][1], pa[1][2], pa[1][3], vb0, vb1);
+            }
         }
+        __syncwarp();
     }
 
     // Epilogue: deterministic ascending merge across NW warps
@@ -1609,7 +1665,7 @@ void dense_global_m3_i8_kernel(
 
     auto issue_k_k4v4_async = [&](int tile_blk0) {
         if constexpr (KV_MODE == kKvModeK4V4) {
-            #pragma unroll
+            #pragma unroll 1
             for (int p = 0; p < kPassesK4; ++p) {
                 const int idx = p * N_THREADS + tid; // 0..255
                 const int b   = idx >> 4;            // 0..15 (16 blocks)
@@ -1642,7 +1698,7 @@ void dense_global_m3_i8_kernel(
 
     auto issue_v_k4v4_async = [&](int tile_blk0) {
         if constexpr (KV_MODE == kKvModeK4V4) {
-            #pragma unroll
+            #pragma unroll 1
             for (int p = 0; p < kPassesK4; ++p) {
                 const int idx = p * N_THREADS + tid; // 0..255
                 const int b   = idx >> 4;            // 0..15
@@ -1675,7 +1731,7 @@ void dense_global_m3_i8_kernel(
 
     auto unpack_k_k4v4_from_smem = [&]() {
         if constexpr (KV_MODE == kKvModeK4V4) {
-            #pragma unroll
+            #pragma unroll 1
             for (int p = 0; p < kPassesK4; ++p) {
                 const int idx = p * N_THREADS + tid; // 0..255
                 const int tk  = idx >> 2;            // 0..63
@@ -1698,7 +1754,7 @@ void dense_global_m3_i8_kernel(
 
     auto unpack_v_k4v4_from_smem = [&]() {
         if constexpr (KV_MODE == kKvModeK4V4) {
-            #pragma unroll
+            #pragma unroll 1
             for (int p = 0; p < kPassesK4; ++p) {
                 const int idx = p * N_THREADS + tid; // 0..255
                 const int b   = idx >> 4;            // 0..15
@@ -1976,7 +2032,7 @@ void dense_global_m3_i8_kernel(
     #pragma unroll
     for (int half = 0; half < 2; ++half) {
         const float mult = WRITE_PARTIAL ? 1.0f : ((half == 0) ? inv_lo : inv_hi);
-        #pragma unroll
+        #pragma unroll 1
         for (int grp = 0; grp < 4; ++grp) {
             const int r0 = grp * 2;
             if (g == r0 || g == r0 + 1) {
@@ -2683,16 +2739,14 @@ inline bool launch_decode_impl(
         // Min 32 blocks (128 tokens = 4 warps x 32 toks) per split for K8V8/K4V4, 16 blocks (64 toks) for BF16
         const int min_blks = (KV_MODE == kKvModeBf16) ? 16 : 32;
         const ScratchViews sv = bind_scratch(m3_scratch, 1, Hq, S);
+        // Producer split kernels do NOT set PDL secondary-launch attribute (no pdl_wait on prep);
+        // they call pdl_trigger() at completion so the dependent reduce_gate (with PDL attr) overlaps safely!
         if constexpr (KV_MODE == kKvModeBf16) {
-            launch_with_optional_pdl(
-                use_pdl, dim3(S, base_ctas, 1), dim3(128), 0, stream,
-                dense_global_m3_t1_bf16_kernel<4>,
+            dense_global_m3_t1_bf16_kernel<4><<<dim3(S, base_ctas, 1), dim3(128), 0, stream>>>(
                 Q, K_pages_bf16, V_pages_bf16, page_table, pos_ids,
                 sv.part_m, sv.part_l, sv.part_o, Hq, Hkv, S, min_blks, scale);
         } else {
-            launch_with_optional_pdl(
-                use_pdl, dim3(S, base_ctas, 1), dim3(128), 0, stream,
-                dense_global_m3_t1_i8_kernel<KV_MODE, 4>,
+            dense_global_m3_t1_i8_kernel<KV_MODE, 4><<<dim3(S, base_ctas, 1), dim3(128), 0, stream>>>(
                 Q, KV_pages_q, KV_pages_sc, page_table, pos_ids,
                 sv.part_m, sv.part_l, sv.part_o, Hq, Hkv, S, min_blks, scale);
         }
@@ -2707,9 +2761,7 @@ inline bool launch_decode_impl(
         const int q_blks = (total_q + 63) / 64;
         const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 340);
         const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
-        launch_with_optional_pdl(
-            use_pdl, dim3(q_blks, S, Hkv), dim3(128), 0, stream,
-            dense_global_m3_bf16_kernel<4, true>,
+        dense_global_m3_bf16_kernel<4, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
             Q, nullptr, K_pages_bf16, V_pages_bf16, page_table, pos_ids,
             nullptr, sv.part_m, sv.part_l, sv.part_o,
             T, Hq, Hkv, S, min_blks, g_stride, scale);
@@ -2718,9 +2770,7 @@ inline bool launch_decode_impl(
         const int q_blks = (total_q + 63) / 64;
         const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 340);
         const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
-        launch_with_optional_pdl(
-            use_pdl, dim3(q_blks, S, Hkv), dim3(128), 0, stream,
-            dense_global_m3_i8_kernel<KV_MODE, 4, true>,
+        dense_global_m3_i8_kernel<KV_MODE, 4, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
             Q, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids,
             nullptr, sv.part_m, sv.part_l, sv.part_o,
             T, Hq, Hkv, S, min_blks, g_stride, scale);
@@ -2729,9 +2779,7 @@ inline bool launch_decode_impl(
         const int q_blks = (total_q + 127) / 128;
         const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 170);
         const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
-        launch_with_optional_pdl(
-            use_pdl, dim3(q_blks, S, Hkv), dim3(256), 0, stream,
-            dense_global_m3_i8_kernel<KV_MODE, 8, true>,
+        dense_global_m3_i8_kernel<KV_MODE, 8, true><<<dim3(q_blks, S, Hkv), dim3(256), 0, stream>>>(
             Q, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids,
             nullptr, sv.part_m, sv.part_l, sv.part_o,
             T, Hq, Hkv, S, min_blks, g_stride, scale);
@@ -2783,9 +2831,7 @@ inline bool launch_prefill_impl(
                 const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 340);
                 if (S >= 2) {
                     const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
-                    launch_with_optional_pdl(
-                        use_pdl, dim3(q_blks, S, Hkv), dim3(128), 0, stream,
-                        dense_global_m3_bf16_kernel<4, true>,
+                    dense_global_m3_bf16_kernel<4, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
                         Q, nullptr, K_pages_bf16, V_pages_bf16, page_table, pos_ids,
                         nullptr, sv.part_m, sv.part_l, sv.part_o,
                         T, Hq, Hkv, S, min_blks, g_stride, scale);
@@ -2799,16 +2845,12 @@ inline bool launch_prefill_impl(
                 if (S >= 2) {
                     const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
                     if (use_nw4) {
-                        launch_with_optional_pdl(
-                            use_pdl, dim3(q_blks, S, Hkv), dim3(128), 0, stream,
-                            dense_global_m3_i8_kernel<KV_MODE, 4, true>,
+                        dense_global_m3_i8_kernel<KV_MODE, 4, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
                             Q, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids,
                             nullptr, sv.part_m, sv.part_l, sv.part_o,
                             T, Hq, Hkv, S, min_blks, g_stride, scale);
                     } else {
-                        launch_with_optional_pdl(
-                            use_pdl, dim3(q_blks, S, Hkv), dim3(256), 0, stream,
-                            dense_global_m3_i8_kernel<KV_MODE, 8, true>,
+                        dense_global_m3_i8_kernel<KV_MODE, 8, true><<<dim3(q_blks, S, Hkv), dim3(256), 0, stream>>>(
                             Q, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids,
                             nullptr, sv.part_m, sv.part_l, sv.part_o,
                             T, Hq, Hkv, S, min_blks, g_stride, scale);
