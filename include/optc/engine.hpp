@@ -2361,26 +2361,20 @@ public:
     double    z4s_ema_spec_us_[65] = {};
     int       z4s_hybrid_spin_margin_us_ = 15000;
     uint64_t  z4s_hybrid_step_count_ = 0;
-    // Wave Z4b (W-1): Depth-2 Pre-Queued Self-Chained Conditional Decode Graph state
+    // Wave Z4b (W-1v2): Single-Launch `cudaGraphCondTypeWhile` Self-Chained Decode Graph state
+    static constexpr int kChainWhileRingCap = 256;
     struct alignas(64) ChainIoMapped {
-        alignas(64) int32_t  out_tok_0;
-        alignas(64) int32_t  out_tok_1;
-        alignas(64) uint64_t ple_ready_seq_0;
-        alignas(64) uint64_t ple_ready_seq_1;
+        alignas(64) uint64_t ple_ready_seq;
+        alignas(64) int32_t  host_cancel;
+        alignas(64) int32_t  out_ring[kChainWhileRingCap];
     };
-    static inline int32_t* chain_out_ptr(ChainIoMapped* p, int s) noexcept {
-        return ((s & 1) == 0) ? &p->out_tok_0 : &p->out_tok_1;
-    }
-    static inline uint64_t* chain_seq_ptr(ChainIoMapped* p, int s) noexcept {
-        return ((s & 1) == 0) ? &p->ple_ready_seq_0 : &p->ple_ready_seq_1;
-    }
     ChainIoMapped*               h_chain_io_mapped = nullptr;
     ChainIoMapped*               d_chain_io_mapped = nullptr;
     kernels::ChainControlDevice* d_chain_ctrl      = nullptr;
-    uint8_t*                     d_io_packed_alt_mapped = nullptr;
-    cudaGraphExec_t              decode_graph_chain[2] = {nullptr, nullptr};
+    cudaGraphExec_t              decode_graph_while = nullptr;
     bool                         decode_graph_chain_ready = false;
     bool                         decode_graph_chain_uses_ple_wait = false;
+    int                          z4b_chain_chunk_steps_ = 128; // ~280 ms << 2s Windows WDDM TDR!
     // Wave G2b: Zero-copy mapped TargetTopKDist[64] for Single-Sync t>0 Speculative Verify!
     kernels::TargetTopKDist* h_topk_dist_mapped = nullptr;
     kernels::TargetTopKDist* d_topk_dist_mapped = nullptr;
@@ -2673,6 +2667,7 @@ public:
         z4s_hybrid_spin_margin_us_   = std::max(0, optc_env_int("OPTC_Z4S_HYBRID_SPIN_MARGIN_US", 15000));
         use_z4s_l0_overlap_ple       = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4S_L0_OVERLAP_PLE", true);
         use_z4b_chain_decode         = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4B_CHAIN_DECODE",   true);
+        z4b_chain_chunk_steps_       = std::max(4, std::min(kChainWhileRingCap, optc_env_int("OPTC_Z4B_CHAIN_CHUNK_STEPS", 128)));
         use_z4s_prio_draft_first     = use_outgraph_z3 && optc_env_bool("OPTC_Z4S_PRIO_DRAFT_FIRST", false);
         z4s_draft_first_max_commit   = std::max(1, optc_env_int("OPTC_Z4S_DRAFT_FIRST_MAX_COMMIT", 4));
         z1c_debug_d2h_delay_ms       = std::max(0, optc_env_int("OPTC_Z1C_DEBUG_D2H_DELAY_MS", 0));
@@ -2851,7 +2846,6 @@ public:
         }
         free_decode_chain_graphs();
         d_io_packed_mapped = nullptr;
-        d_io_packed_alt_mapped = nullptr;
         if (h_io_packed) {
             cudaFreeHost(h_io_packed);
             h_io_packed = nullptr;
@@ -2988,11 +2982,9 @@ public:
     }
 
     void free_decode_chain_graphs() noexcept {
-        for (int s = 0; s < 2; ++s) {
-            if (decode_graph_chain[s]) {
-                cudaGraphExecDestroy(decode_graph_chain[s]);
-                decode_graph_chain[s] = nullptr;
-            }
+        if (decode_graph_while) {
+            cudaGraphExecDestroy(decode_graph_while);
+            decode_graph_while = nullptr;
         }
         decode_graph_chain_ready = false;
         decode_graph_chain_uses_ple_wait = false;
@@ -3008,8 +3000,7 @@ public:
         const bool has_host_ple = (ple.enabled && ple.embed_table == nullptr && host_ple && host_ple->is_loaded());
         if (has_host_ple) {
             if (host_ple->is_int4() || use_ple_vram_cache_for(1)) return false;
-            if (d_io_packed_mapped == nullptr || d_io_packed_alt_mapped == nullptr) return false;
-            if (h_ple_raw_pinned_buf[0] == nullptr || h_ple_raw_pinned_buf[1] == nullptr) return false;
+            if (d_io_packed_mapped == nullptr || h_ple_raw_pinned == nullptr) return false;
         }
         return true;
 #endif
@@ -3993,9 +3984,8 @@ public:
             OPTC_CK(cudaMemset(d_io_packed, 0, io_packed_total));
             sync_pending_prefill_ple_io();
             if (h_io_packed) { cudaFreeHost(h_io_packed); h_io_packed = nullptr; d_io_packed_mapped = nullptr; h_ple_raw_pinned = nullptr; }
-            if (h_io_packed_alt) { cudaFreeHost(h_io_packed_alt); h_io_packed_alt = nullptr; d_io_packed_alt_mapped = nullptr; }
+            if (h_io_packed_alt) { cudaFreeHost(h_io_packed_alt); h_io_packed_alt = nullptr; }
             d_io_packed_mapped = nullptr;
-            d_io_packed_alt_mapped = nullptr;
             if (use_z3_mapped_in && cudaHostAlloc(&h_io_packed, io_packed_total, cudaHostAllocMapped) == cudaSuccess) {
                 void* dp_map = nullptr;
                 if (cudaHostGetDevicePointer(&dp_map, h_io_packed, 0) == cudaSuccess) {
@@ -4006,15 +3996,7 @@ public:
                 OPTC_CK(cudaHostAlloc(&h_io_packed, io_packed_total, cudaHostAllocDefault));
             }
             std::memset(h_io_packed, 0, io_packed_total);
-            if (use_z3_mapped_in && cudaHostAlloc(&h_io_packed_alt, io_packed_total, cudaHostAllocMapped) == cudaSuccess) {
-                void* dp_map_alt = nullptr;
-                if (cudaHostGetDevicePointer(&dp_map_alt, h_io_packed_alt, 0) == cudaSuccess) {
-                    d_io_packed_alt_mapped = static_cast<uint8_t*>(dp_map_alt);
-                }
-            }
-            if (h_io_packed_alt == nullptr) {
-                OPTC_CK(cudaHostAlloc(&h_io_packed_alt, io_packed_total, cudaHostAllocDefault));
-            }
+            OPTC_CK(cudaHostAlloc(&h_io_packed_alt, io_packed_total, cudaHostAllocDefault));
             std::memset(h_io_packed_alt, 0, io_packed_total);
             dTreeMeta         = reinterpret_cast<TreeDeviceMeta*>(d_io_packed + io_off_tm);
             dTreeAncestorMask = dTreeMeta->ancestor_mask;
@@ -7254,13 +7236,10 @@ public:
                         finish_pending_prefill_ple_upload_for_layer1();
                     }
                     if (!ple_async_used && body_capturing && (chain_slot >= 0) && d_chain_ctrl != nullptr && d_chain_io_mapped != nullptr) {
-                        uint8_t* d_ple_slot_map = ((chain_slot & 1) == 0)
-                            ? (d_io_packed_mapped + io_off_ple)
-                            : (d_io_packed_alt_mapped + io_off_ple);
                         kernels::launch_ple_dequant_fp8_mapped_wait(
-                            d_ple_slot_map,
-                            chain_seq_ptr(d_chain_io_mapped, chain_slot & 1),
-                            &d_chain_ctrl->ple_target_seq[chain_slot & 1],
+                            d_io_packed_mapped + io_off_ple,
+                            &d_chain_io_mapped->ple_ready_seq,
+                            &d_chain_ctrl->ple_target_seq[0],
                             host_ple->params().weight_scale,
                             dPleIn,
                             z4s_ple_wait_max_cycles_,
@@ -9003,10 +8982,9 @@ public:
         }
     }
 
-    // Wave Z4b (W-1): Capture Ping-Pong Depth-2 Conditional (`IF`) `decode_graph_chain[0/1]` for T=1!
-    // Each graph runs a 1-thread `chain_cond_gate_kernel` -> `cudaGraphNodeTypeConditional` (`IF`) wrapping
-    // the full 40L dual-stream body + `chain_epilogue_advance_kernel` (on-device dTokIn/dPosIds advance +
-    // EOS gate clear + `st.release.sys` mapped output publish). Zero WDDM inter-token launch gap!
+    // Wave Z4b (W-1v2): Capture Single-Launch `cudaGraphCondTypeWhile` `decode_graph_while` for T=1!
+    // ONE `cudaGraphLaunch` executes up to `z4b_chain_chunk_steps_` (default 128, ~280 ms << 2s WDDM TDR)
+    // tokens on GPU with ZERO inter-graph WDDM launch boundaries and ZERO per-token CPU `cudaGraphLaunch` calls!
     void capture_decode_chain_graphs() {
         free_decode_chain_graphs();
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -9016,70 +8994,39 @@ public:
         OPTC_CK(cudaStreamSynchronize(st_main));
 
         const bool uses_ple_wait = (ple.enabled && ple.embed_table == nullptr && host_ple && host_ple->is_loaded());
-        bool ok = true;
-        for (int s = 0; s < 2; ++s) {
-            cudaGraph_t root_g = nullptr;
-            if (cudaGraphCreate(&root_g, 0) != cudaSuccess) { ok = false; break; }
-            cudaGraphConditionalHandle cond_h = 0;
-            if (cudaGraphConditionalHandleCreate(&cond_h, root_g, 0, cudaGraphCondAssignDefault) != cudaSuccess) {
-                cudaGraphDestroy(root_g);
-                ok = false;
-                break;
+        bool ok = false;
+        cudaGraph_t root_g = nullptr;
+        if (cudaGraphCreate(&root_g, 0) == cudaSuccess) {
+            cudaGraphConditionalHandle wh = 0;
+            if (cudaGraphConditionalHandleCreate(&wh, root_g, 1u, cudaGraphCondAssignDefault) == cudaSuccess) {
+                cudaGraphNode_t cond_node = nullptr;
+                cudaGraphNodeParams cond_np{};
+                std::memset(&cond_np, 0, sizeof(cond_np));
+                cond_np.type               = cudaGraphNodeTypeConditional;
+                cond_np.conditional.handle = wh;
+                cond_np.conditional.type   = cudaGraphCondTypeWhile;
+                cond_np.conditional.size   = 1;
+                if (cudaGraphAddNode(&cond_node, root_g, nullptr, nullptr, 0, &cond_np) == cudaSuccess) {
+                    cudaGraph_t body_g = cond_np.conditional.phGraph_out[0];
+                    if (cudaStreamBeginCaptureToGraph(st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                        enqueue_forward_body(1, false, /*spec_read_only=*/false, /*logits_last_only=*/false,
+                                             /*use_dev_sampler=*/true, /*argmax_only=*/false, /*skip_head=*/false,
+                                             /*extract_dist=*/false, /*chain_slot=*/0);
+                        kernels::chain_while_epilogue_kernel<<<1, 1, 0, st_main>>>(
+                            rt.scratch.out_tokens, dTokIn_dec, dPosIds_dec, d_chain_ctrl,
+                            d_chain_io_mapped->out_ring, &d_chain_io_mapped->host_cancel, wh);
+                        cudaGraph_t cap_out = nullptr;
+                        if (cudaStreamEndCapture(st_main, &cap_out) == cudaSuccess) {
+                            cudaGraphExec_t exec = nullptr;
+                            if (cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0) == cudaSuccess) {
+                                decode_graph_while = exec;
+                                ok = true;
+                            }
+                        }
+                    }
+                }
             }
-            cudaGraphNode_t gate_node = nullptr;
-            int32_t* active_ptr = &d_chain_ctrl->active;
-            void* gate_args[2] = { &active_ptr, &cond_h };
-            cudaKernelNodeParams gate_kp{};
-            gate_kp.func           = reinterpret_cast<void*>(kernels::chain_cond_gate_kernel);
-            gate_kp.gridDim        = dim3(1, 1, 1);
-            gate_kp.blockDim       = dim3(1, 1, 1);
-            gate_kp.sharedMemBytes = 0;
-            gate_kp.kernelParams   = gate_args;
-            gate_kp.extra          = nullptr;
-            if (cudaGraphAddKernelNode(&gate_node, root_g, nullptr, 0, &gate_kp) != cudaSuccess) {
-                cudaGraphDestroy(root_g);
-                ok = false;
-                break;
-            }
-            cudaGraphNode_t cond_node = nullptr;
-            cudaGraphNodeParams cond_np{};
-            std::memset(&cond_np, 0, sizeof(cond_np));
-            cond_np.type               = cudaGraphNodeTypeConditional;
-            cond_np.conditional.handle = cond_h;
-            cond_np.conditional.type   = cudaGraphCondTypeIf;
-            cond_np.conditional.size   = 1;
-            if (cudaGraphAddNode(&cond_node, root_g, &gate_node, nullptr, 1, &cond_np) != cudaSuccess) {
-                cudaGraphDestroy(root_g);
-                ok = false;
-                break;
-            }
-            cudaGraph_t body_g = cond_np.conditional.phGraph_out[0];
-            if (cudaStreamBeginCaptureToGraph(st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal) != cudaSuccess) {
-                cudaGraphDestroy(root_g);
-                ok = false;
-                break;
-            }
-            enqueue_forward_body(1, false, /*spec_read_only=*/false, /*logits_last_only=*/false,
-                                 /*use_dev_sampler=*/true, /*argmax_only=*/false, /*skip_head=*/false,
-                                 /*extract_dist=*/false, /*chain_slot=*/s);
-            kernels::chain_epilogue_advance_kernel<<<1, 1, 0, st_main>>>(
-                rt.scratch.out_tokens, dTokIn_dec, dPosIds_dec, d_chain_ctrl,
-                chain_out_ptr(d_chain_io_mapped, s), s);
-            cudaGraph_t cap_out = nullptr;
-            cudaError_t e_end = cudaStreamEndCapture(st_main, &cap_out);
-            if (e_end != cudaSuccess) {
-                cudaGraphDestroy(root_g);
-                ok = false;
-                break;
-            }
-            cudaGraphExec_t exec = nullptr;
-            cudaError_t e_inst = cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0);
             cudaGraphDestroy(root_g);
-            if (e_inst != cudaSuccess) {
-                ok = false;
-                break;
-            }
-            decode_graph_chain[s] = exec;
         }
         restore_spec_state_gpu(saved_pos);
         OPTC_CK(cudaStreamSynchronize(st_main));
@@ -14020,7 +13967,7 @@ public:
         OnTokenFn&& on_token
     ) {
         DecodeChainResult res{};
-        if (max_steps <= 0 || !can_run_decode_chain_t1()) {
+        if (max_steps <= 0 || !can_run_decode_chain_t1() || decode_graph_while == nullptr) {
             res.next_tok = first_anchor_tok;
             return res;
         }
@@ -14034,153 +13981,175 @@ public:
         kernels::SampleParamsDevice sp{};
         fill_sample_params_struct(sp, /*apply_batch_pen=*/false);
 
-        const uint64_t seq0 = ple_ready_seq_counter_ + 1ULL;
-        const uint64_t seq1 = ple_ready_seq_counter_ + 2ULL;
-        ple_ready_seq_counter_ += static_cast<uint64_t>(max_steps + 2);
-        uint64_t slot_seq[2] = { seq0, seq1 };
+        auto set_host_cancel_release = [&]() noexcept {
+            std::atomic_thread_fence(std::memory_order_release);
+            *reinterpret_cast<volatile int32_t*>(&h_chain_io_mapped->host_cancel) = 1;
+        };
 
-        if (uses_ple_wait) {
-            store_release_u64_host(&h_chain_io_mapped->ple_ready_seq_0, seq0 - 1ULL);
-            store_release_u64_host(&h_chain_io_mapped->ple_ready_seq_1, seq0 - 1ULL);
-        }
-        *reinterpret_cast<volatile int32_t*>(&h_chain_io_mapped->out_tok_0) = -1;
-        *reinterpret_cast<volatile int32_t*>(&h_chain_io_mapped->out_tok_1) = -1;
-        std::atomic_thread_fence(std::memory_order_release);
-
-        kernels::chain_init_kernel<<<1, 1, 0, st_main>>>(
-            d_chain_ctrl, dSampleParams, dTokIn_dec, dPosIds_dec,
-            sp, first_anchor_tok, cur_pos, eos0, eos1, V, seq0, seq1);
-
-        int launched = 0;
-        OPTC_CK(cudaGraphLaunch(decode_graph_chain[0], st_main));
-        ++launched;
-        if (max_steps >= 2) {
-            OPTC_CK(cudaGraphLaunch(decode_graph_chain[1], st_main));
-            ++launched;
-        }
-        (void)cudaStreamQuery(st_main);
-
-        auto wait_chain_slot = [&](int slot) -> int32_t {
-            const int32_t* p = chain_out_ptr(h_chain_io_mapped, slot);
+        auto wait_ring_slot = [&](int step_idx, uint64_t unblock_seq) -> int32_t {
+            const int32_t* p = h_chain_io_mapped->out_ring + step_idx;
             const auto t0 = std::chrono::steady_clock::now();
             uint32_t spins = 0;
-            bool done = false;
             for (;;) {
                 if (*reinterpret_cast<const volatile int32_t*>(p) != -1) {
-                    done = true;
                     break;
                 }
                 OPTC_CPU_PAUSE();
                 if ((++spins & 1023u) == 0u) {
-                    if (std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now() - t0).count() >= 50) {
-                        break;
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+                    if (ms >= 50) {
+                        // Never call cudaStreamSynchronize mid-WHILE while GPU is still active (would deadlock PLE wait!).
+                        cudaError_t q = cudaStreamQuery(st_main);
+                        if (q == cudaSuccess) {
+                            break;
+                        }
+                        if (q != cudaErrorNotReady) {
+                            OPTC_CK(q);
+                        }
+                        if (ms >= 5000) {
+                            set_host_cancel_release();
+                            if (uses_ple_wait) {
+                                store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, unblock_seq);
+                            }
+                            OPTC_CK(cudaStreamSynchronize(st_main));
+                            break;
+                        }
+                        std::this_thread::yield();
                     }
                 }
-            }
-            if (!done) {
-                OPTC_CK(cudaStreamSynchronize(st_main));
             }
             std::atomic_thread_fence(std::memory_order_acquire);
             return *reinterpret_cast<const volatile int32_t*>(p);
         };
 
-        // Step 0 PLE gather (overlapped with step 0 WDDM submit + Layer 0!)
-        if (uses_ple_wait) {
-            std::exception_ptr ple_ex = nullptr;
-            try {
-                host_ple->gather_tokens(&first_anchor_tok, 1, ple_history, h_ple_raw_pinned_buf[0], /*force_serial=*/true);
-            } catch (...) {
-                ple_ex = std::current_exception();
-            }
-            store_release_u64_host(&h_chain_io_mapped->ple_ready_seq_0, seq0);
-            if (ple_ex) {
-                if (launched >= 2) store_release_u64_host(&h_chain_io_mapped->ple_ready_seq_1, seq1);
-                (void)cudaStreamSynchronize(st_main);
-                std::rethrow_exception(ple_ex);
-            }
-        }
-
         int32_t cur_anchor = first_anchor_tok;
-        for (int step = 0; step < max_steps; ++step) {
-            const int s  = step & 1;
-            const int ns = s ^ 1;
-            const int32_t tok = wait_chain_slot(s);
+        int rem_steps = max_steps;
+        const int max_chunk = std::max(1, std::min(z4b_chain_chunk_steps_, kChainWhileRingCap));
 
-            // Step `step` definitely executed on GPU with input `cur_anchor`!
-            cur_pos += 1;
+        while (rem_steps > 0) {
+            const int chunk_steps = std::min(rem_steps, max_chunk);
+            const uint64_t seq0 = ple_ready_seq_counter_ + 1ULL;
+            ple_ready_seq_counter_ += static_cast<uint64_t>(chunk_steps + 2);
+
             if (uses_ple_wait) {
-                ple_history = ple_history.advanced(&cur_anchor, 1, host_ple->params().eos);
-                invalidate_anchor_ple_prefetch();
+                store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 - 1ULL);
             }
-            cur_anchor = tok;
-            slot_seq[s] += 2ULL;
+            *reinterpret_cast<volatile int32_t*>(&h_chain_io_mapped->host_cancel) = 0;
+            std::memset(h_chain_io_mapped->out_ring, 0xFF, static_cast<size_t>(chunk_steps) * sizeof(int32_t));
+            std::atomic_thread_fence(std::memory_order_release);
 
-            const bool is_eos = (tok == eos0) || (tok == eos1) || (tok < 0) || (tok >= V);
-            if (is_eos) {
-                // On-device epilogue already cleared d_chain_ctrl->active=0 -> pre-queued step+1 skips cleanly!
-                res.next_tok = tok;
-                res.hit_eos  = true;
-                OPTC_CK(cudaStreamSynchronize(st_main));
-                last_tap_T = 1;
-                return res;
-            }
+            // Single-launch WHILE loop: ZERO inter-token WDDM launch boundaries for all `chunk_steps` tokens!
+            kernels::chain_init_kernel<<<1, 1, 0, st_main>>>(
+                d_chain_ctrl, dSampleParams, dTokIn_dec, dPosIds_dec,
+                sp, cur_anchor, cur_pos, eos0, eos1, V, seq0, seq0, static_cast<uint32_t>(chunk_steps));
+            OPTC_CK(cudaGraphLaunch(decode_graph_while, st_main));
+            (void)cudaStreamQuery(st_main);
 
-            // 1) Time-critical: immediately produce PLE for ALREADY-QUEUED step+1 inside its ~55-60 us Layer-0 window!
-            const bool next_is_queued = (step + 1 < launched);
-            if (uses_ple_wait && next_is_queued) {
+            // Step 0 PLE gather (overlapped with chunk WDDM submit + Layer 0!)
+            if (uses_ple_wait) {
                 std::exception_ptr ple_ex = nullptr;
                 try {
-                    host_ple->gather_tokens(&tok, 1, ple_history, h_ple_raw_pinned_buf[ns], /*force_serial=*/true);
+                    host_ple->gather_tokens(&cur_anchor, 1, ple_history, h_ple_raw_pinned, /*force_serial=*/true);
                 } catch (...) {
                     ple_ex = std::current_exception();
                 }
-                store_release_u64_host(chain_seq_ptr(h_chain_io_mapped, ns), slot_seq[ns]);
                 if (ple_ex) {
+                    set_host_cancel_release();
+                    store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 + static_cast<uint64_t>(chunk_steps));
                     (void)cudaStreamSynchronize(st_main);
                     std::rethrow_exception(ple_ex);
                 }
+                store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0);
             }
 
-            // 2) W-6 Host Pipeline: run decode_token / SSE flush / loop detection behind step+1's ~2.1 ms GPU execution!
-            ChainStepAction act = ChainStepAction::CONTINUE;
-            try {
-                act = on_token(tok);
-            } catch (...) {
-                (void)cudaStreamSynchronize(st_main);
-                throw;
-            }
+            for (int step = 0; step < chunk_steps; ++step) {
+                const int32_t tok = wait_ring_slot(step, seq0 + static_cast<uint64_t>(chunk_steps));
 
-            if (act == ChainStepAction::STOP_NOW) {
-                // Do NOT pre-queue step+2! Drain step+1 cleanly if it was already queued.
-                if (next_is_queued) {
-                    (void)wait_chain_slot(ns);
-                    cur_pos += 1;
-                    if (uses_ple_wait) {
-                        ple_history = ple_history.advanced(&tok, 1, host_ple->params().eos);
-                        invalidate_anchor_ple_prefetch();
-                    }
-                    res.cb_ingested_extra = true;
+                // Step `step` definitely executed on GPU with input `cur_anchor`!
+                cur_pos += 1;
+                if (uses_ple_wait) {
+                    ple_history = ple_history.advanced(&cur_anchor, 1, host_ple->params().eos);
+                    invalidate_anchor_ple_prefetch();
                 }
-                OPTC_CK(cudaStreamSynchronize(st_main));
-                res.next_tok      = tok;
-                res.stopped_by_cb = true;
-                last_tap_T = 1;
-                return res;
+                cur_anchor = tok;
+
+                const bool is_eos = (tok == eos0) || (tok == eos1) || (tok < 0) || (tok >= V);
+                if (is_eos) {
+                    // On-device epilogue already cleared WHILE handle -> exits cleanly with 0 state mutation!
+                    res.next_tok = tok;
+                    res.hit_eos  = true;
+                    OPTC_CK(cudaStreamSynchronize(st_main));
+                    last_tap_T = 1;
+                    return res;
+                }
+
+                // 1) Time-critical: immediately produce PLE for step+1 inside ~75 us (WHILE back-edge + Layer 0) window!
+                const bool has_next_in_chunk = (step + 1 < chunk_steps);
+                if (uses_ple_wait && has_next_in_chunk) {
+                    std::exception_ptr ple_ex = nullptr;
+                    try {
+                        host_ple->gather_tokens(&tok, 1, ple_history, h_ple_raw_pinned, /*force_serial=*/true);
+                    } catch (...) {
+                        ple_ex = std::current_exception();
+                    }
+                    if (ple_ex) {
+                        set_host_cancel_release();
+                        store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 + static_cast<uint64_t>(chunk_steps));
+                        (void)cudaStreamSynchronize(st_main);
+                        std::rethrow_exception(ple_ex);
+                    }
+                    store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 + static_cast<uint64_t>(step + 1));
+                }
+
+                // 2) W-6 Host Pipeline: run decode_token / SSE flush / loop detection behind step+1's ~2.1 ms GPU execution!
+                ChainStepAction act = ChainStepAction::CONTINUE;
+                try {
+                    act = on_token(tok);
+                } catch (...) {
+                    set_host_cancel_release();
+                    if (uses_ple_wait) {
+                        store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 + static_cast<uint64_t>(chunk_steps));
+                    }
+                    (void)cudaStreamSynchronize(st_main);
+                    throw;
+                }
+
+                if (act == ChainStepAction::STOP_NOW) {
+                    set_host_cancel_release();
+                    if (uses_ple_wait) {
+                        // Unblock any step+2 that may have started if on_token() stalled > 1 GPU step (0 ms drain!).
+                        store_release_u64_host(&h_chain_io_mapped->ple_ready_seq, seq0 + static_cast<uint64_t>(chunk_steps));
+                    }
+                    OPTC_CK(cudaStreamSynchronize(st_main));
+                    kernels::ChainControlDevice h_ctrl{};
+                    OPTC_CK(cudaMemcpy(&h_ctrl, d_chain_ctrl, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
+                    const uint32_t ran = h_ctrl.steps_executed;
+                    const uint32_t accounted = static_cast<uint32_t>(step + 1);
+                    if (ran > accounted) {
+                        const uint32_t extra = ran - accounted;
+                        cur_pos += static_cast<int>(extra);
+                        if (uses_ple_wait) {
+                            for (uint32_t k = 0; k < extra; ++k) {
+                                const int32_t extra_in_tok = h_chain_io_mapped->out_ring[step + static_cast<int>(k)];
+                                ple_history = ple_history.advanced(&extra_in_tok, 1, host_ple->params().eos);
+                            }
+                            invalidate_anchor_ple_prefetch();
+                        }
+                        res.cb_ingested_extra = true;
+                    }
+                    res.next_tok      = tok;
+                    res.stopped_by_cb = true;
+                    last_tap_T = 1;
+                    return res;
+                }
+                res.next_tok = tok;
             }
 
-            // 3) Pre-queue step+2 onto just-finished slot `s` (hidden behind step+1's ~2.1 ms GPU execution)!
-            if (launched < max_steps) {
-                *reinterpret_cast<volatile int32_t*>(chain_out_ptr(h_chain_io_mapped, s)) = -1;
-                std::atomic_thread_fence(std::memory_order_release);
-                OPTC_CK(cudaGraphLaunch(decode_graph_chain[s], st_main));
-                (void)cudaStreamQuery(st_main);
-                ++launched;
-            }
-            res.next_tok = tok;
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            rem_steps -= chunk_steps;
         }
 
-        OPTC_CK(cudaStreamSynchronize(st_main));
         last_tap_T = 1;
         return res;
     }
