@@ -10355,8 +10355,8 @@ void hc_wb_rms_t1_y1_pdl_kernel(
     cudaGridDependencySynchronize();
 #endif
     if constexpr (RESET_FUSED_DONE) {
-        if (s == 0 && tid < 8) {
-            g_hc_z4s_chunk_done[tid * 32] = 0u;
+        if (s == 0 && tid == 0) {
+            g_hc_z4s_chunk_done[0] = 0u;
         }
     }
     uint4 xraw = fp8_ld_global_l2_256b_u4(xr);
@@ -10624,11 +10624,12 @@ inline bool optc_hc_t1_z4a_260() noexcept {
 
 // Wave Z4a-Salvage HC T=1 env kill-switches:
 //   - OPTC_Z4S_HC_MID_PDL   (HC-4, default ON): Mid-PDL trigger right after W_down FMA + outgoing ST2_UP PDL
-//   - OPTC_Z4S_HC_FP16_340  (HC-3, default OFF until silicon-verified; 1=260x128T ST1, 2=260x256T ST1):
-//                           FP16 M_down + unclamped F16x2 340-CTA ST2_UP + coalesced 260x128T ST1_DOWN
-//   - OPTC_Z4S_HC_FUSED_170 (HC-2, default OFF until silicon-verified; 1=12/13 BF16, 2=12/13 FP16,
-//                           3=16/9/8 balanced BF16, 4=16/9/8 balanced FP16):
-//                           170-CTA 1-wave fused W_down+W_up + 8-chunk k8-pipelined 128B-padded sync
+//   - OPTC_Z4S_HC_FP16_340  (HC-3, 0=off, 1=260x256T FP16 + 340-CTA F16x2, 2=260x256T BF16 + 340-CTA BF16,
+//                           3=170x256T 1-wave FP16 + 340-CTA F16x2, 4=170x256T 1-wave BF16 + 340-CTA BF16)
+//   - OPTC_Z4S_HC_FUSED_170 (HC-2v2, 0=off, 1=16/9/8 balanced BF16 exact, 2=16/9/8 balanced FP16 F16x2,
+//                           3=12/13 uniform BF16 exact, 4=12/13 uniform FP16 F16x2):
+//                           170-CTA 1-wave coalesced k8=lane&7 fused W_down+W_up + prefetched W_up_sc +
+//                           single 128B-padded PTX-MCM ld.relaxed/ld.acquire counter + CTA-0 ST0 reset
 inline bool optc_z4s_hc_mid_pdl() noexcept {
     static const bool enabled = optc_fp8_env_flag("OPTC_Z4S_HC_MID_PDL", true);
     return enabled;
@@ -10641,7 +10642,7 @@ inline int optc_z4s_hc_fp16_340_mode() noexcept {
         if ((v[0] == '0' && v[1] == '\0') ||
             v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
         const int parsed = std::atoi(v);
-        return (parsed >= 1 && parsed <= 2) ? parsed : 1;
+        return (parsed >= 1 && parsed <= 4) ? parsed : 1;
     }();
     return mode;
 }
@@ -10819,172 +10820,200 @@ void hc_down_inj_fp8_t1_z4s_260x256_fp16_pdl_kernel(
 
 // ============================================================================
 // Wave Z4a-Salvage HC-3 (`OPTC_Z4S_HC_FP16_340`):
-//   - ST1_DOWN: Coalesced `260 x 128T` (`k=0..1, col=k*4096+tid*32`, 24 live data regs,
-//               0B spills, 4-warp reduction, Mid-PDL) emitting headroom-scaled FP16 M_down!
-//   - ST2_UP  : `340`-CTA (`2.00` CTAs/SM, 6/7 ch/CTA, killing 512's +33% 4th-wave tail)
-//               x `224T` (`7` warps, warp 6 exits early on 6-ch CTAs) unclamped `F16x2`
-//               (`cvt.rn.f16x2.e4m3x2` + dual-accum `__hfma2`) + outgoing PDL!
+//   - ST1_DOWN (`260x256T` OR `170x256T` 1-wave): Mid-PDL right after W_down FMA,
+//     pre-PDL W_down_sc prefetch, emitting BF16 (0-bit exact) or 2^-3 scaled FP16 M_down!
+//   - ST2_UP (`340` CTAs x `224T`, `2.00` CTAs/SM, `6/7` ch/CTA, killing 512's +33%
+//     4th-wave tail, 0B SMEM, 0 barriers, outgoing PDL):
+//     * `USE_FP16_MDOWN=true` : unclamped `F16x2` (`cvt.rn.f16x2.e4m3x2` + dual-accum `__hfma2`)
+//     * `USE_FP16_MDOWN=false`: exact BF16 + FP32 FMA (0-bit exact vs Z4A_260CTA!)
 // ============================================================================
-__global__ __launch_bounds__(128, 8)
-void hc_down_inj_fp8_t1_z4s_260x128_fp16_pdl_kernel(
-    const __nv_bfloat16* __restrict__ X_norm,      // [1, 8192]
-    const uint8_t*       __restrict__ W_down_fp8,  // [256, 8192]
-    const float*         __restrict__ W_down_sc,   // [256]
-    const __nv_bfloat16* __restrict__ W_inj,       // [4, 8192] or nullptr
-    __half*              __restrict__ M_down_fp16, // [1, 256] FP16 (scaled by 1/8)
-    float*               __restrict__ Inj_out      // [1, 4] or nullptr
+template <bool OUT_FP16>
+__global__ __launch_bounds__(256, 4)
+void hc_down_inj_fp8_t1_z4s_170x256_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X_norm,     // [1, 8192]
+    const uint8_t*       __restrict__ W_down_fp8, // [256, 8192]
+    const float*         __restrict__ W_down_sc,  // [256]
+    const __nv_bfloat16* __restrict__ W_inj,      // [4, 8192] or nullptr
+    void*                __restrict__ M_down_raw, // [1, 256] BF16 or FP16
+    float*               __restrict__ Inj_out     // [1, 4] or nullptr
 ) {
     constexpr int H4 = 8192;
-    const int bx   = static_cast<int>(blockIdx.x);
+    const int bx   = static_cast<int>(blockIdx.x); // 0..169 (or 0..165 when !has_inj)
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int col0 = tid * 32;
-    const int col1 = 4096 + tid * 32;
-    const bool is_down = (bx < 256);
-    const bool is_inj  = (!is_down && W_inj != nullptr && Inj_out != nullptr && bx < 260);
-    if (!is_down && !is_inj) return;
+    const int col  = tid * 32;
 
-    // Pre-PDL: issue BOTH coalesced 1024B/warp W_down LDG.256 loads (16 regs live!)
+    const bool is_1row = (bx < 76);
+    const bool is_2row = (bx >= 76 && bx < 166);
+    const bool is_inj  = (bx >= 166 && bx < 170 && W_inj != nullptr && Inj_out != nullptr);
+    if (!is_1row && !is_2row && !is_inj) return;
+
+    const int r0 = is_1row ? bx : (76 + (bx - 76) * 2);
+
+    // Pre-PDL: issue cold W_down / W_inj LDG.256 + W_down_sc BEFORE Stage-0 sync!
     fp8_u32x8 w0{}, w1{};
-    if (is_down) {
-        const uint8_t* wrow = W_down_fp8 + static_cast<size_t>(bx) * H4;
-        w0 = fp8_r3_ldg256_evict(wrow + col0);
-        w1 = fp8_r3_ldg256_evict(wrow + col1);
+    float dsc0 = 0.0f, dsc1 = 0.0f;
+    if (is_1row) {
+        w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0) * H4 + col);
+        if (tid == 0) dsc0 = __ldg(W_down_sc + r0);
+    } else if (is_2row) {
+        w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0)     * H4 + col);
+        w1 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0 + 1) * H4 + col);
+        if (tid == 0) {
+            dsc0 = __ldg(W_down_sc + r0);
+            dsc1 = __ldg(W_down_sc + r0 + 1);
+        }
     } else {
-        const __nv_bfloat16* wrow = W_inj + static_cast<size_t>(bx - 256) * H4;
-        w0 = fp8_r3_ldg256_evict(wrow + col0);
-        w1 = fp8_r3_ldg256_evict(wrow + col0 + 16);
+        const int ir = bx - 166;
+        w0 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col);
+        w1 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col + 16);
     }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
-    if (is_down) {
+    const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col);
+    const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col + 16);
+    const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+    const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+
+    __shared__ float sh_red[2][8];
+
+    if (is_1row) {
+        const uint32_t wu0[8] = {w0.x0, w0.x1, w0.x2, w0.x3, w0.x4, w0.x5, w0.x6, w0.x7};
         float acc0 = 0.0f;
-        // k = 0 (col0 = tid*32): 24 live data regs (w0 + w1 + x)
-        {
-            const uint32_t wu[8] = {w0.x0, w0.x1, w0.x2, w0.x3, w0.x4, w0.x5, w0.x6, w0.x7};
-            const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col0);
-            const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 xf0 = __bfloat1622float2(xv0[p * 2 + 0]), xf1 = __bfloat1622float2(xv0[p * 2 + 1]);
-                const float2 wa = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] & 0xFFFFu));
-                const float2 wb = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] >> 16));
-                acc0 = fmaf(wa.x, xf0.x, fmaf(wa.y, xf0.y, fmaf(wb.x, xf1.x, fmaf(wb.y, xf1.y, acc0))));
-            }
-            const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col0 + 16);
-            const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 xf0 = __bfloat1622float2(xv1[p * 2 + 0]), xf1 = __bfloat1622float2(xv1[p * 2 + 1]);
-                const float2 wa = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
-                const float2 wb = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] >> 16));
-                acc0 = fmaf(wa.x, xf0.x, fmaf(wa.y, xf0.y, fmaf(wb.x, xf1.x, fmaf(wb.y, xf1.y, acc0))));
-            }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv0[p * 2 + 0]), xf1 = __bfloat1622float2(xv0[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
         }
-        // k = 1 (col1 = 4096 + tid*32): 16 live data regs (w1 + x)
-        {
-            const uint32_t wu[8] = {w1.x0, w1.x1, w1.x2, w1.x3, w1.x4, w1.x5, w1.x6, w1.x7};
-            const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col1);
-            const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 xf0 = __bfloat1622float2(xv0[p * 2 + 0]), xf1 = __bfloat1622float2(xv0[p * 2 + 1]);
-                const float2 wa = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] & 0xFFFFu));
-                const float2 wb = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] >> 16));
-                acc0 = fmaf(wa.x, xf0.x, fmaf(wa.y, xf0.y, fmaf(wb.x, xf1.x, fmaf(wb.y, xf1.y, acc0))));
-            }
-            const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col1 + 16);
-            const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const float2 xf0 = __bfloat1622float2(xv1[p * 2 + 0]), xf1 = __bfloat1622float2(xv1[p * 2 + 1]);
-                const float2 wa = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
-                const float2 wb = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] >> 16));
-                acc0 = fmaf(wa.x, xf0.x, fmaf(wa.y, xf0.y, fmaf(wb.x, xf1.x, fmaf(wb.y, xf1.y, acc0))));
-            }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv1[p * 2 + 0]), xf1 = __bfloat1622float2(xv1[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
         }
-        // Mid-PDL: W_down HBM reads are 100% consumed -> overlap ST2_UP launch with reduction/SiLU!
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
         cudaTriggerProgrammaticLaunchCompletion();
 #endif
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
-        __shared__ float sh_red[4];
-        if (lane == 0) sh_red[warp] = acc0;
+        if (lane == 0) sh_red[0][warp] = acc0;
         __syncthreads();
-        if (tid == 0) {
-            const float v0   = (sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]);
-            const float s0   = v0 * __ldg(W_down_sc + bx) * 0.25f;
-            const float silu = s0 / (1.0f + __expf(-s0));
-            const float sc   = fmaxf(-65504.0f, fminf(65504.0f, silu * kHcZ4sMdownFp16Scale));
-            M_down_fp16[bx]  = __float2half_rn(sc);
+        if (warp == 0) {
+            float v0 = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v0 += __shfl_down_sync(0xffffffffu, v0, o);
+            if (lane == 0) {
+                const float s0   = v0 * dsc0 * 0.25f;
+                const float silu = s0 / (1.0f + __expf(-s0));
+                if constexpr (OUT_FP16) {
+                    const float sc = fmaxf(-65504.0f, fminf(65504.0f, silu * kHcZ4sMdownFp16Scale));
+                    reinterpret_cast<__half*>(M_down_raw)[r0] = __float2half_rn(sc);
+                } else {
+                    reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0] = __float2bfloat16(silu);
+                }
+            }
+        }
+    } else if (is_2row) {
+        const uint32_t wu0[8] = {w0.x0, w0.x1, w0.x2, w0.x3, w0.x4, w0.x5, w0.x6, w0.x7};
+        const uint32_t wu1[8] = {w1.x0, w1.x1, w1.x2, w1.x3, w1.x4, w1.x5, w1.x6, w1.x7};
+        float acc0 = 0.0f, acc1 = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv0[p * 2 + 0]), xf1 = __bfloat1622float2(xv0[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] >> 16));
+            const float2 w1a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu1[p] & 0xFFFFu));
+            const float2 w1b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu1[p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
+            acc1 = fmaf(w1a.x, xf0.x, fmaf(w1a.y, xf0.y, fmaf(w1b.x, xf1.x, fmaf(w1b.y, xf1.y, acc1))));
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv1[p * 2 + 0]), xf1 = __bfloat1622float2(xv1[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] >> 16));
+            const float2 w1a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu1[4 + p] & 0xFFFFu));
+            const float2 w1b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu1[4 + p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
+            acc1 = fmaf(w1a.x, xf0.x, fmaf(w1a.y, xf0.y, fmaf(w1b.x, xf1.x, fmaf(w1b.y, xf1.y, acc1))));
+        }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+            acc1 += __shfl_down_sync(0xffffffffu, acc1, o);
+        }
+        if (lane == 0) { sh_red[0][warp] = acc0; sh_red[1][warp] = acc1; }
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            float v1 = (lane < 8) ? sh_red[1][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                v0 += __shfl_down_sync(0xffffffffu, v0, o);
+                v1 += __shfl_down_sync(0xffffffffu, v1, o);
+            }
+            if (lane == 0) {
+                const float s0    = v0 * dsc0 * 0.25f;
+                const float s1    = v1 * dsc1 * 0.25f;
+                const float silu0 = s0 / (1.0f + __expf(-s0));
+                const float silu1 = s1 / (1.0f + __expf(-s1));
+                if constexpr (OUT_FP16) {
+                    const float sc0 = fmaxf(-65504.0f, fminf(65504.0f, silu0 * kHcZ4sMdownFp16Scale));
+                    const float sc1 = fmaxf(-65504.0f, fminf(65504.0f, silu1 * kHcZ4sMdownFp16Scale));
+                    reinterpret_cast<__half*>(M_down_raw)[r0]     = __float2half_rn(sc0);
+                    reinterpret_cast<__half*>(M_down_raw)[r0 + 1] = __float2half_rn(sc1);
+                } else {
+                    reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0]     = __float2bfloat16(silu0);
+                    reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0 + 1] = __float2bfloat16(silu1);
+                }
+            }
         }
     } else {
-        const __nv_bfloat16* wrow = W_inj + static_cast<size_t>(bx - 256) * H4;
+        const __nv_bfloat162* wv0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+        const __nv_bfloat162* wv1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
         float acc = 0.0f;
-        {
-            const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col0);
-            const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            const __nv_bfloat162* wv0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float2 xf = __bfloat1622float2(xv0[j]), wf = __bfloat1622float2(wv0[j]);
-                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
-            }
-            const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col0 + 16);
-            const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            const __nv_bfloat162* wv1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float2 xf = __bfloat1622float2(xv1[j]), wf = __bfloat1622float2(wv1[j]);
-                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
-            }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv0[j]), wf = __bfloat1622float2(wv0[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
         }
-        // Second half of W_inj (reuses w0/w1 registers -> peak 24 live data regs!)
-        w0 = fp8_r3_ldg256_evict(wrow + col1);
-        w1 = fp8_r3_ldg256_evict(wrow + col1 + 16);
-        {
-            const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col1);
-            const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
-            const __nv_bfloat162* wv0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float2 xf = __bfloat1622float2(xv0[j]), wf = __bfloat1622float2(wv0[j]);
-                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
-            }
-            const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col1 + 16);
-            const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
-            const __nv_bfloat162* wv1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const float2 xf = __bfloat1622float2(xv1[j]), wf = __bfloat1622float2(wv1[j]);
-                acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
-            }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv1[j]), wf = __bfloat1622float2(wv1[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
         }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
         cudaTriggerProgrammaticLaunchCompletion();
 #endif
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
-        __shared__ float sh_ri[4];
-        if (lane == 0) sh_ri[warp] = acc;
+        if (lane == 0) sh_red[0][warp] = acc;
         __syncthreads();
-        if (tid == 0) {
-            const float v = (sh_ri[0] + sh_ri[1]) + (sh_ri[2] + sh_ri[3]);
-            Inj_out[bx - 256] = v * 0.25f;
+        if (warp == 0) {
+            float v = (lane < 8) ? sh_red[0][lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) Inj_out[bx - 166] = v * 0.25f;
         }
     }
 }
 
+template <bool USE_FP16_MDOWN>
 __global__ __launch_bounds__(224, 4)
-void hc_up_mix_fp8_t1_z4s_340_fp16_pdl_kernel(
-    const __half*        __restrict__ M_down_fp16, // [1, 256] FP16 (scaled by 1/8)
-    const uint8_t*       __restrict__ W_up_fp8,    // [4*H, 256]
-    const float*         __restrict__ W_up_sc,     // [4*H]
-    const __nv_bfloat16* __restrict__ X_norm,      // [1, 4*H]
-    __nv_bfloat16*       __restrict__ Y_out,       // [1, H]
+void hc_up_mix_fp8_t1_z4s_340_pdl_kernel(
+    const void*          __restrict__ M_down_raw, // [1, 256] FP16 (scaled 1/8) or BF16
+    const uint8_t*       __restrict__ W_up_fp8,   // [4*H, 256]
+    const float*         __restrict__ W_up_sc,    // [4*H]
+    const __nv_bfloat16* __restrict__ X_norm,     // [1, 4*H]
+    __nv_bfloat16*       __restrict__ Y_out,      // [1, H]
     int H
 ) {
     constexpr int R = 256;
@@ -11003,36 +11032,57 @@ void hc_up_mix_fp8_t1_z4s_340_fp16_pdl_kernel(
     const int k8      = lane & 7;
     const int row     = s * H + ch;
 
-    // Issue cold W_up LDG.256 + W_up_sc BEFORE waiting on Stage-1 M_down_fp16!
+    // Issue cold W_up LDG.256 + W_up_sc BEFORE waiting on Stage-1 M_down!
     const fp8_u32x8 w256 = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row) * R + k8 * 32);
-    const float w_sc     = (k8 == 0) ? (__ldg(W_up_sc + row) * kHcZ4sMdownFp16InvScale) : 0.0f;
+    const float w_sc     = (k8 == 0) ? (__ldg(W_up_sc + row) * (USE_FP16_MDOWN ? kHcZ4sMdownFp16InvScale : 1.0f)) : 0.0f;
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaGridDependencySynchronize();
 #endif
-    // Unclamped native F16x2 (cvt.rn.f16x2.e4m3x2 + dual-accum __hfma2, zero BF16->FP16 clamp!)
-    const fp8_u32x8 m0 = fp8_r3_ld256_256b(M_down_fp16 + k8 * 32);
-    const fp8_u32x8 m1 = fp8_r3_ld256_256b(M_down_fp16 + k8 * 32 + 16);
-    const __half2* mv0 = reinterpret_cast<const __half2*>(&m0);
-    const __half2* mv1 = reinterpret_cast<const __half2*>(&m1);
+    const fp8_u32x8 m0 = fp8_r3_ld256_256b(reinterpret_cast<const uint16_t*>(M_down_raw) + k8 * 32);
+    const fp8_u32x8 m1 = fp8_r3_ld256_256b(reinterpret_cast<const uint16_t*>(M_down_raw) + k8 * 32 + 16);
     const uint32_t wu[8] = {w256.x0, w256.x1, w256.x2, w256.x3, w256.x4, w256.x5, w256.x6, w256.x7};
 
-    __half2 ha0 = __float2half2_rn(0.0f);
-    __half2 ha1 = __float2half2_rn(0.0f);
-    #pragma unroll
-    for (int p = 0; p < 4; ++p) {
-        const uint32_t h0_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[p] & 0xFFFFu));
-        const uint32_t h1_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[p] >> 16));
-        const uint32_t h2_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
-        const uint32_t h3_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[4 + p] >> 16));
-        ha0 = __hfma2(*reinterpret_cast<const __half2*>(&h0_u), mv0[p * 2 + 0], ha0);
-        ha1 = __hfma2(*reinterpret_cast<const __half2*>(&h2_u), mv1[p * 2 + 0], ha1);
-        ha0 = __hfma2(*reinterpret_cast<const __half2*>(&h1_u), mv0[p * 2 + 1], ha0);
-        ha1 = __hfma2(*reinterpret_cast<const __half2*>(&h3_u), mv1[p * 2 + 1], ha1);
+    float acc = 0.0f;
+    if constexpr (USE_FP16_MDOWN) {
+        const __half2* mv0 = reinterpret_cast<const __half2*>(&m0);
+        const __half2* mv1 = reinterpret_cast<const __half2*>(&m1);
+        __half2 ha0 = __float2half2_rn(0.0f);
+        __half2 ha1 = __float2half2_rn(0.0f);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t h0_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[p] & 0xFFFFu));
+            const uint32_t h1_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[p] >> 16));
+            const uint32_t h2_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
+            const uint32_t h3_u = fp8_e4m3x2_to_f16x2_u32(static_cast<uint16_t>(wu[4 + p] >> 16));
+            ha0 = __hfma2(*reinterpret_cast<const __half2*>(&h0_u), mv0[p * 2 + 0], ha0);
+            ha1 = __hfma2(*reinterpret_cast<const __half2*>(&h2_u), mv1[p * 2 + 0], ha1);
+            ha0 = __hfma2(*reinterpret_cast<const __half2*>(&h1_u), mv0[p * 2 + 1], ha0);
+            ha1 = __hfma2(*reinterpret_cast<const __half2*>(&h3_u), mv1[p * 2 + 1], ha1);
+        }
+        const float2 f0 = __half22float2(ha0);
+        const float2 f1 = __half22float2(ha1);
+        acc = (f0.x + f0.y) + (f1.x + f1.y);
+    } else {
+        const __nv_bfloat162* mv0 = reinterpret_cast<const __nv_bfloat162*>(&m0);
+        const __nv_bfloat162* mv1 = reinterpret_cast<const __nv_bfloat162*>(&m1);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 wf0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] & 0xFFFFu));
+            const float2 wf1 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] >> 16));
+            const float2 mf0 = __bfloat1622float2(mv0[p * 2 + 0]);
+            const float2 mf1 = __bfloat1622float2(mv0[p * 2 + 1]);
+            acc = fmaf(wf0.x, mf0.x, fmaf(wf0.y, mf0.y, fmaf(wf1.x, mf1.x, fmaf(wf1.y, mf1.y, acc))));
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 wf0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] & 0xFFFFu));
+            const float2 wf1 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[4 + p] >> 16));
+            const float2 mf0 = __bfloat1622float2(mv1[p * 2 + 0]);
+            const float2 mf1 = __bfloat1622float2(mv1[p * 2 + 1]);
+            acc = fmaf(wf0.x, mf0.x, fmaf(wf0.y, mf0.y, fmaf(wf1.x, mf1.x, fmaf(wf1.y, mf1.y, acc))));
+        }
     }
-    const float2 f0 = __half22float2(ha0);
-    const float2 f1 = __half22float2(ha1);
-    float acc = (f0.x + f0.y) + (f1.x + f1.y);
 
     acc += __shfl_xor_sync(0xffffffffu, acc, 1, 8);
     acc += __shfl_xor_sync(0xffffffffu, acc, 2, 8);
@@ -11051,44 +11101,26 @@ void hc_up_mix_fp8_t1_z4s_340_fp16_pdl_kernel(
 }
 
 // ============================================================================
-// Wave Z4a-Salvage HC-2 (`OPTC_Z4S_HC_FUSED_170`):
-//   Exact `170`-CTA 1-wave fused `W_down + W_up` (`1.00` CTA/SM on RTX 5090):
-//     - Phase 1 (`W_down` + `W_inj`): `76` 1-row `W_down` CTAs (`bx=0..75`, chunks 0,1 + 12 of 2)
-//       + `90` 2-row `W_down` CTAs (`bx=76..165`, 10 of chunk 2 + 16 each for chunks 3..7)
-//       + `4` `W_inj` CTAs (`bx=166..169`) = exact `170` CTAs, `256` rows, 0 CTAs straddling chunks!
-//     - 8-Chunk `k8`-Pipelined Sync: each warp `w` (`0..7`) owns chunk `k8 = w`!
-//       128B-padded `g_hc_z4s_chunk_done[w * 32]` (0 false sharing, 0 exit atomics — reset by
-//       CTA 0 of `ST0` after PDL sync!). Warps `1..7` prefetch cold `W_up` immediately after
-//       Phase-1 `__syncthreads()`; lane 0 polls `ld.global.cg.u32` + `nanosleep.u32 16` until
-//       chunk `w` arrives (chunks 0,1 finish ~2x earlier!), executes a single `fence.acq_rel.gpu`,
-//       and loads 64B `M_down[w*32..+31]` via coherent `ld.global.cg` into `sh_m[w]`!
-//     - Phase 2 (`W_up`):
-//       * `BALANCED_UP=false`: uniform `12`/`13` ch/CTA (`bx=0..7` get 13 ch, `bx=8..169` get 12 ch)
-//       * `BALANCED_UP=true` : byte-balanced `16`/`9`/`8` ch/CTA (`bx=0..75` 1-row CTAs get 16 ch
-//         = 24 KB total; `bx=76..155` get 9 ch = 25 KB; `bx=156..169` get 8 ch = 24 KB -> 4% max skew!)
-//     - `USE_FP16_MDOWN=false`: exact BF16 M_down + FP32 FMA (**0-bit exact vs Z4A_260CTA!**)
-//     - `USE_FP16_MDOWN=true` : scaled FP16 M_down + unclamped `F16x2` (`cvt.rn.f16x2.e4m3x2` + `__hfma2`)
+// Wave Z4a-Salvage HC-2v2 (`OPTC_Z4S_HC_FUSED_170`):
+//   Exact `170`-CTA 1-wave coalesced fused `W_down + W_up` (`1.00` CTA/SM on RTX 5090):
+//     - Phase 1 (`W_down` + `W_inj`): `76` 1-row `W_down` (`bx=0..75`) + `90` 2-row
+//       `W_down` (`bx=76..165`) + `4` `W_inj` (`bx=166..169`) = exact `170` CTAs, `256` rows.
+//       Pre-PDL cold `W_down` + `W_down_sc` loads; `red.release.gpu` on single 128B-padded
+//       `g_hc_z4s_chunk_done[0]` (reset by CTA 0 of `ST0` after PDL sync -> 0 exit atomics!).
+//     - Phase 2 (`W_up`): **100% coalesced `k8 = lane & 7, s = lane >> 3`** (each warp `w`
+//       owns channels `ch_base + w` and `ch_base + 8 + w` if `< n_ch` -> ZERO `sh_up`,
+//       ZERO Phase-2 epilogue, 576B total SMEM!).
+//       * Warps `1..7` prefetch BOTH `W_up` (`wp0, wp1`) AND `W_up_sc` (`w_sc0, w_sc1`)
+//         immediately after Phase-1 `__syncthreads()`; warp 0 prefetches its own right after
+//         `red.release.gpu`, then ONLY `lane == 0` of warp 0 spins `ld.relaxed.gpu.global.u32`
+//         (0 `nanosleep`!), `__syncwarp()`, 1 warp-coalesced `ld.acquire.gpu.global.u32`
+//         (formal PTX-MCM happens-before!), and 1 coalesced 512B load into `uint4 sh_m[32]`!
+//     - `BALANCED_UP=true`: byte-balanced `16/9/8` ch/CTA (24..25 KB/SM, 4% max skew)
+//     - `BALANCED_UP=false`: uniform `12/13` ch/CTA
+//     - `USE_FP16_MDOWN=false`: 0-bit exact BF16 + FP32 FMA; `true`: scaled FP16 + unclamped `F16x2`
 //     - Outgoing `cudaTriggerProgrammaticLaunchCompletion()` at end!
-//     - Host-guarded for co-residency (`cudaOccupancyMaxActiveBlocksPerMultiprocessor * sm_count >= 170`).
+//     - Per-instantiation host co-residency guard (`bps * sm_count >= 170`).
 // ============================================================================
-template <typename KernelFn>
-inline bool hc_z4s_fused_170_coresident(KernelFn fn, int threads) noexcept {
-    static const bool ok = [&]() -> bool {
-        int dev = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess) return false;
-        int sm_cnt = 0;
-        if (cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_cnt <= 0) {
-            return false;
-        }
-        int bps = 0;
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, fn, threads, 0) != cudaSuccess || bps <= 0) {
-            return false;
-        }
-        return (bps * sm_cnt) >= 170;
-    }();
-    return ok;
-}
-
 template <bool USE_FP16_MDOWN, bool BALANCED_UP>
 __global__ __launch_bounds__(256, 1)
 void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
@@ -11108,32 +11140,28 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
 
     const int bx   = static_cast<int>(blockIdx.x); // 0..169
     const int tid  = threadIdx.x;                  // 0..255
-    const int warp = tid >> 5;                     // 0..7 (also k8 chunk in Phase 2!)
+    const int warp = tid >> 5;                     // 0..7
     const int lane = tid & 31;                     // 0..31
     const int col  = tid * 32;
 
     const bool is_1row = (bx < 76);
     const bool is_2row = (bx >= 76 && bx < 166);
     const bool is_inj  = (bx >= 166 && W_inj != nullptr && Inj_out != nullptr);
+    const int r0 = is_1row ? bx : (76 + (bx - 76) * 2);
 
-    // Map CTA to exact W_down row(s) and chunk index c in 0..7 (zero chunk-boundary splits!)
-    int r0 = 0;
-    int chunk_c = 0;
-    if (is_1row) {
-        r0 = bx;
-        chunk_c = bx >> 5; // bx=0..31 -> c=0; 32..63 -> c=1; 64..75 -> c=2
-    } else if (is_2row) {
-        r0 = 76 + (bx - 76) * 2;
-        chunk_c = (bx < 86) ? 2 : (3 + ((bx - 86) >> 4)); // 76..85 -> c=2; 86..165 -> c=3..7
-    }
-
-    // Pre-PDL: issue cold W_down / W_inj LDG.256 BEFORE waiting on Stage-0 X_norm & chunk_done reset!
+    // Pre-PDL: issue cold W_down / W_inj LDG.256 + W_down_sc BEFORE Stage-0 sync!
     fp8_u32x8 w0{}, w1{};
+    float dsc0 = 0.0f, dsc1 = 0.0f;
     if (is_1row) {
         w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0) * H4 + col);
+        if (tid == 0) dsc0 = __ldg(W_down_sc + r0);
     } else if (is_2row) {
         w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0)     * H4 + col);
         w1 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(r0 + 1) * H4 + col);
+        if (tid == 0) {
+            dsc0 = __ldg(W_down_sc + r0);
+            dsc1 = __ldg(W_down_sc + r0 + 1);
+        }
     } else if (is_inj) {
         const int ir = bx - 166;
         w0 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col);
@@ -11144,12 +11172,11 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
     cudaGridDependencySynchronize();
 #endif
 
-    // Separate SMEM buffers so warps 1..7 can start Phase-2 W_up prefetch without waiting for warp 0!
+    // Total SMEM = 64B + 512B = 576 bytes (0B sh_up!)
     __shared__ float sh_red[2][8];
-    __shared__ uint4 sh_m[8][4];
-    __shared__ float sh_up[64][9];
+    __shared__ uint4 sh_m[32];
 
-    // Phase 1: W_down / W_inj compute & per-chunk release arrival
+    // Phase 1: W_down / W_inj compute & release arrival on g_hc_z4s_chunk_done[0]
     if (is_1row || is_2row || is_inj) {
         const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col);
         const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col + 16);
@@ -11182,7 +11209,7 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
                 #pragma unroll
                 for (int o = 4; o > 0; o >>= 1) v0 += __shfl_down_sync(0xffffffffu, v0, o);
                 if (lane == 0) {
-                    const float s0   = v0 * __ldg(W_down_sc + r0) * 0.25f;
+                    const float s0   = v0 * dsc0 * 0.25f;
                     const float silu = s0 / (1.0f + __expf(-s0));
                     if constexpr (USE_FP16_MDOWN) {
                         const float sc = fmaxf(-65504.0f, fminf(65504.0f, silu * kHcZ4sMdownFp16Scale));
@@ -11190,7 +11217,7 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
                     } else {
                         reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0] = __float2bfloat16(silu);
                     }
-                    uint32_t* done_ptr = g_hc_z4s_chunk_done + chunk_c * 32;
+                    uint32_t* done_ptr = &g_hc_z4s_chunk_done[0];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                     asm volatile("red.release.gpu.global.add.u32 [%0], 1;\n" :: "l"(done_ptr) : "memory");
 #else
@@ -11239,8 +11266,8 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
                     v1 += __shfl_down_sync(0xffffffffu, v1, o);
                 }
                 if (lane == 0) {
-                    const float s0    = v0 * __ldg(W_down_sc + r0)     * 0.25f;
-                    const float s1    = v1 * __ldg(W_down_sc + r0 + 1) * 0.25f;
+                    const float s0    = v0 * dsc0 * 0.25f;
+                    const float s1    = v1 * dsc1 * 0.25f;
                     const float silu0 = s0 / (1.0f + __expf(-s0));
                     const float silu1 = s1 / (1.0f + __expf(-s1));
                     if constexpr (USE_FP16_MDOWN) {
@@ -11252,7 +11279,7 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
                         reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0]     = __float2bfloat16(silu0);
                         reinterpret_cast<__nv_bfloat16*>(M_down_raw)[r0 + 1] = __float2bfloat16(silu1);
                     }
-                    uint32_t* done_ptr = g_hc_z4s_chunk_done + chunk_c * 32;
+                    uint32_t* done_ptr = &g_hc_z4s_chunk_done[0];
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
                     asm volatile("red.release.gpu.global.add.u32 [%0], 1;\n" :: "l"(done_ptr) : "memory");
 #else
@@ -11291,7 +11318,6 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
     // Phase 2: Per-CTA W_up channel partition (sum across 170 CTAs == 2048)
     int ch_base = 0, n_ch = 0;
     if constexpr (BALANCED_UP) {
-        // Byte-balanced: 76 x 16ch (24KB total) + 80 x 9ch (25KB) + 14 x 8ch (24KB) = 2048!
         if (bx < 76) {
             n_ch = 16;
             ch_base = bx * 16;
@@ -11303,7 +11329,6 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
             ch_base = 1936 + (bx - 156) * 8;
         }
     } else {
-        // Uniform 12/13 ch/CTA: bx=0..7 (1-row light CTAs) get 13 ch, bx=8..169 get 12 ch = 2048!
         if (bx < 8) {
             n_ch = 13;
             ch_base = bx * 13;
@@ -11313,61 +11338,65 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
         }
     }
 
-    // PREFETCH_UP: issue ALL cold W_up LDG.256 for this warp's k8=warp slice BEFORE polling chunk_done!
+    // PREFETCH_UP: 100% coalesced k8=lane&7 W_up LDG.256 + cold W_up_sc BEFORE polling!
+    // Warps 1..7 issue these immediately while warp 0 finishes Phase-1 SiLU + red.release!
     const int s    = lane >> 3; // 0..3
-    const int c8   = lane & 7;  // 0..7
-    const int n_p1 = n_ch - 8;  // 0..8
-    const int row0 = s * H + ch_base + c8;
-    const fp8_u32x8 wp0 = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row0) * R + warp * 32);
+    const int k8   = lane & 7;  // 0..7
+    const float sc_mul = USE_FP16_MDOWN ? kHcZ4sMdownFp16InvScale : 1.0f;
+    const int ch0  = ch_base + warp;
+    const int row0 = s * H + ch0;
+    const fp8_u32x8 wp0 = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row0) * R + k8 * 32);
+    const float w_sc0   = (k8 == 0) ? (__ldg(W_up_sc + row0) * sc_mul) : 0.0f;
+
+    const bool has_p1 = (warp + 8 < n_ch);
+    const int ch1  = ch_base + 8 + warp;
+    const int row1 = s * H + ch1;
     fp8_u32x8 wp1{};
-    if (c8 < n_p1) {
-        const int row1 = s * H + ch_base + 8 + c8;
-        wp1 = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row1) * R + warp * 32);
+    float w_sc1 = 0.0f;
+    if (has_p1) {
+        wp1   = fp8_r3_ldg256_evict(W_up_fp8 + static_cast<size_t>(row1) * R + k8 * 32);
+        w_sc1 = (k8 == 0) ? (__ldg(W_up_sc + row1) * sc_mul) : 0.0f;
     }
 
-    // 8-chunk k8-pipelined sync: ONLY lane 0 of warp w polls g_hc_z4s_chunk_done[w * 32]
-    // with ld.global.cg.u32 + short nanosleep backoff -> single fence.acq_rel.gpu -> coherent L2 M_down load!
-    if (lane == 0) {
-        const uint32_t expected = (warp < 2) ? 32u : ((warp == 2) ? 22u : 16u);
-        const uint32_t* done_ptr = g_hc_z4s_chunk_done + warp * 32;
-        while (true) {
-            uint32_t v;
+    // Formal PTX-MCM sync: ONLY lane 0 of warp 0 spins ld.relaxed.gpu (0 nanosleep, 0 L1 flush!),
+    // then 1 warp-coalesced ld.acquire.gpu + 1 coalesced 512B L2 load of M_down into sh_m[32]!
+    if (warp == 0) {
+        const uint32_t* done_ptr = &g_hc_z4s_chunk_done[0];
+        if (lane == 0) {
+            while (true) {
+                uint32_t v;
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-            asm volatile("ld.global.cg.u32 %0, [%1];\n" : "=r"(v) : "l"(done_ptr));
+                asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];\n" : "=r"(v) : "l"(done_ptr));
 #else
-            v = __ldcg(done_ptr);
+                v = __ldcg(done_ptr);
 #endif
-            if (v >= expected) break;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-            asm volatile("nanosleep.u32 16;\n");
-#endif
+                if (v >= 166u) break;
+            }
         }
+        __syncwarp();
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-        asm volatile("fence.acq_rel.gpu;\n" ::: "memory");
+        uint32_t acq_val;
+        asm volatile("ld.acquire.gpu.global.u32 %0, [%1];\n" : "=r"(acq_val) : "l"(done_ptr) : "memory");
+        const uint4* mp = reinterpret_cast<const uint4*>(M_down_raw);
+        uint4 mv;
+        asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(mv.x), "=r"(mv.y), "=r"(mv.z), "=r"(mv.w) : "l"(mp + lane));
+        sh_m[lane] = mv;
 #else
         __threadfence();
+        sh_m[lane] = __ldcg(reinterpret_cast<const uint4*>(M_down_raw) + lane);
 #endif
-        const uint4* mp = reinterpret_cast<const uint4*>(
-            reinterpret_cast<const uint16_t*>(M_down_raw) + warp * 32);
-        #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            uint4 mv;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-            asm volatile("ld.global.cg.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(mv.x), "=r"(mv.y), "=r"(mv.z), "=r"(mv.w) : "l"(mp + q));
-#else
-            mv = __ldcg(mp + q);
-#endif
-            sh_m[warp][q] = mv;
-        }
     }
-    __syncwarp();
+    __syncthreads();
 
-    // Uniform 1-cycle SMEM broadcast of 64B M_down[warp*32 .. +31] across all 32 lanes
-    const uint4 mq[4] = {sh_m[warp][0], sh_m[warp][1], sh_m[warp][2], sh_m[warp][3]};
+    // Load 64B M_down[k8*32 .. +31] once from 1-cycle SMEM and reuse across Pass 0 & Pass 1!
+    const uint4 mq[4] = {
+        sh_m[k8 * 4 + 0], sh_m[k8 * 4 + 1], sh_m[k8 * 4 + 2], sh_m[k8 * 4 + 3]
+    };
 
-    auto dot32_wup = [&](const fp8_u32x8& wv) -> float {
+    auto eval_wup_channel = [&](const fp8_u32x8& wv, float w_sc, int row, int ch) {
         const uint32_t wu[8] = {wv.x0, wv.x1, wv.x2, wv.x3, wv.x4, wv.x5, wv.x6, wv.x7};
+        float acc = 0.0f;
         if constexpr (USE_FP16_MDOWN) {
             const __half2* mv = reinterpret_cast<const __half2*>(mq);
             __half2 ha0 = __float2half2_rn(0.0f);
@@ -11385,10 +11414,9 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
             }
             const float2 f0 = __half22float2(ha0);
             const float2 f1 = __half22float2(ha1);
-            return (f0.x + f0.y) + (f1.x + f1.y);
+            acc = (f0.x + f0.y) + (f1.x + f1.y);
         } else {
             const __nv_bfloat162* mv = reinterpret_cast<const __nv_bfloat162*>(mq);
-            float acc = 0.0f;
             #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 const float2 wf0 = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu[p] & 0xFFFFu));
@@ -11405,40 +11433,46 @@ void hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel(
                 const float2 mf1 = __bfloat1622float2(mv[8 + p * 2 + 1]);
                 acc = fmaf(wf0.x, mf0.x, fmaf(wf0.y, mf0.y, fmaf(wf1.x, mf1.x, fmaf(wf1.y, mf1.y, acc))));
             }
-            return acc;
         }
+        acc += __shfl_xor_sync(0xffffffffu, acc, 1, 8);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 2, 8);
+        acc += __shfl_xor_sync(0xffffffffu, acc, 4, 8);
+        float contrib = 0.0f;
+        if (k8 == 0) {
+            const float gate = 1.0f / (1.0f + __expf(-(acc * w_sc)));
+            contrib = __bfloat162float(X_norm[row]) * gate;
+        }
+        contrib += __shfl_xor_sync(0xffffffffu, contrib, 8);
+        contrib += __shfl_xor_sync(0xffffffffu, contrib, 16);
+        if (lane == 0) Y_out[ch] = __float2bfloat16(contrib * 0.25f);
     };
 
-    // Bank-conflict-free writes into sh_up[c_local * 4 + s][warp] (gcd(9, 32) == 1!)
-    sh_up[c8 * 4 + s][warp] = dot32_wup(wp0);
-    if (c8 < n_p1) {
-        sh_up[(8 + c8) * 4 + s][warp] = dot32_wup(wp1);
-    }
-    __syncthreads();
-
-    // Epilogue: warps 0 & 1 (all 32 lanes converged!) reduce 8 chunks + 4 streams -> Y_out
-    if (tid < 64) {
-        const int c_loc = tid >> 2;
-        const int s_loc = tid & 3;
-        float contrib = 0.0f;
-        if (c_loc < n_ch) {
-            const int row = s_loc * H + ch_base + c_loc;
-            const float w_sc  = __ldg(W_up_sc + row) * (USE_FP16_MDOWN ? kHcZ4sMdownFp16InvScale : 1.0f);
-            const float x_val = __bfloat162float(X_norm[row]);
-            const float acc   = ((sh_up[tid][0] + sh_up[tid][1]) + (sh_up[tid][2] + sh_up[tid][3]))
-                              + ((sh_up[tid][4] + sh_up[tid][5]) + (sh_up[tid][6] + sh_up[tid][7]));
-            const float gate  = 1.0f / (1.0f + __expf(-(acc * w_sc)));
-            contrib = x_val * gate;
-        }
-        contrib += __shfl_xor_sync(0xffffffffu, contrib, 1, 4);
-        contrib += __shfl_xor_sync(0xffffffffu, contrib, 2, 4);
-        if (s_loc == 0 && c_loc < n_ch) {
-            Y_out[ch_base + c_loc] = __float2bfloat16(contrib * 0.25f);
-        }
+    eval_wup_channel(wp0, w_sc0, row0, ch0);
+    if (has_p1) {
+        eval_wup_channel(wp1, w_sc1, row1, ch1);
     }
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
     cudaTriggerProgrammaticLaunchCompletion();
 #endif
+}
+
+template <bool USE_FP16_MDOWN, bool BALANCED_UP>
+inline bool hc_z4s_fused_170_coresident() noexcept {
+    static const bool ok = []() -> bool {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int sm_cnt = 0;
+        if (cudaDeviceGetAttribute(&sm_cnt, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_cnt <= 0) {
+            return false;
+        }
+        int bps = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                &bps, hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel<USE_FP16_MDOWN, BALANCED_UP>, 256, 0) != cudaSuccess || bps <= 0) {
+            return false;
+        }
+        return (bps * sm_cnt) >= 170;
+    }();
+    return ok;
 }
 
 template <bool DO_WRITEBACK>
@@ -11466,31 +11500,32 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
     cfg.attrs    = attr;
     cfg.numAttrs = 1;
 
-    // HC-2 (`OPTC_Z4S_HC_FUSED_170`): 170-CTA 1-wave fused W_down+W_up + 8-chunk k8-pipelined sync
+    // HC-2v2 (`OPTC_Z4S_HC_FUSED_170`): 170-CTA 1-wave coalesced fused W_down+W_up
+    //   1 = 16/9/8 balanced BF16 exact, 2 = 16/9/8 balanced FP16 F16x2,
+    //   3 = 12/13 uniform BF16 exact,   4 = 12/13 uniform FP16 F16x2
     const int fused_mode = (H == 2048) ? optc_z4s_hc_fused_170_mode() : 0;
     if (fused_mode > 0) {
         auto try_fused = [&](auto fp16_tag, auto bal_tag) -> bool {
             constexpr bool USE_FP16 = decltype(fp16_tag)::value;
             constexpr bool BAL_UP   = decltype(bal_tag)::value;
-            auto* kfn = hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel<USE_FP16, BAL_UP>;
-            if (!hc_z4s_fused_170_coresident(kfn, 256)) return false;
+            if (!hc_z4s_fused_170_coresident<USE_FP16, BAL_UP>()) return false;
             cfg.gridDim  = dim3(4, 1, 1);
             cfg.blockDim = dim3(256, 1, 1);
             (void)cudaLaunchKernelEx(&cfg, hc_wb_rms_t1_y1_pdl_kernel<DO_WRITEBACK, true>,
                 X, block_out, prev_inj, gamma, X_norm_tmp, 1e-6f);
             cfg.gridDim  = dim3(170, 1, 1);
             cfg.blockDim = dim3(256, 1, 1);
-            (void)cudaLaunchKernelEx(&cfg, kfn,
+            (void)cudaLaunchKernelEx(&cfg, hc_fused_down_up_fp8_t1_z4s_170_pdl_kernel<USE_FP16, BAL_UP>,
                 X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr,
                 W_up.fp8, W_up.fp8_sc, static_cast<void*>(M_down_tmp),
                 has_inj ? Inj_out : nullptr, Y_out);
             return true;
         };
         bool launched = false;
-        if      (fused_mode == 1) launched = try_fused(std::false_type{}, std::false_type{});
-        else if (fused_mode == 2) launched = try_fused(std::true_type{},  std::false_type{});
-        else if (fused_mode == 3) launched = try_fused(std::false_type{}, std::true_type{});
-        else                      launched = try_fused(std::true_type{},  std::true_type{});
+        if      (fused_mode == 1) launched = try_fused(std::false_type{}, std::true_type{});
+        else if (fused_mode == 2) launched = try_fused(std::true_type{},  std::true_type{});
+        else if (fused_mode == 3) launched = try_fused(std::false_type{}, std::false_type{});
+        else                      launched = try_fused(std::true_type{},  std::false_type{});
         if (launched) return;
     }
 
@@ -11499,25 +11534,49 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
     (void)cudaLaunchKernelEx(&cfg, hc_wb_rms_t1_y1_pdl_kernel<DO_WRITEBACK, false>,
         X, block_out, prev_inj, gamma, X_norm_tmp, 1e-6f);
 
-    // HC-3 (`OPTC_Z4S_HC_FP16_340`): FP16 M_down + unclamped F16x2 340-CTA ST2_UP + coalesced 260x128T ST1_DOWN
+    // HC-3 (`OPTC_Z4S_HC_FP16_340`): 340-CTA balanced ST2_UP (FP16 F16x2 or BF16 exact) + 260/170 ST1_DOWN
+    //   1 = 260x256T FP16 + 340-CTA F16x2, 2 = 260x256T BF16 + 340-CTA BF16 exact,
+    //   3 = 170x256T 1-wave FP16 + 340-CTA F16x2, 4 = 170x256T 1-wave BF16 + 340-CTA BF16 exact
     const int fp16_340_mode = (H == 2048) ? optc_z4s_hc_fp16_340_mode() : 0;
     if (fp16_340_mode > 0) {
-        __half* m_fp16 = reinterpret_cast<__half*>(M_down_tmp);
-        if (fp16_340_mode == 2) {
+        if (fp16_340_mode == 1) {
+            __half* m_fp16 = reinterpret_cast<__half*>(M_down_tmp);
             cfg.gridDim  = dim3(has_inj ? 260u : 256u, 1, 1);
             cfg.blockDim = dim3(256, 1, 1);
             (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4s_260x256_fp16_pdl_kernel,
                 X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, m_fp16, has_inj ? Inj_out : nullptr);
-        } else {
+            cfg.gridDim  = dim3(340, 1, 1);
+            cfg.blockDim = dim3(224, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_up_mix_fp8_t1_z4s_340_pdl_kernel<true>,
+                static_cast<const void*>(m_fp16), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, H);
+        } else if (fp16_340_mode == 2) {
             cfg.gridDim  = dim3(has_inj ? 260u : 256u, 1, 1);
-            cfg.blockDim = dim3(128, 1, 1);
-            (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4s_260x128_fp16_pdl_kernel,
-                X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, m_fp16, has_inj ? Inj_out : nullptr);
+            cfg.blockDim = dim3(256, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4s_260_mid_pdl_kernel,
+                X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, M_down_tmp, has_inj ? Inj_out : nullptr);
+            cfg.gridDim  = dim3(340, 1, 1);
+            cfg.blockDim = dim3(224, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_up_mix_fp8_t1_z4s_340_pdl_kernel<false>,
+                static_cast<const void*>(M_down_tmp), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, H);
+        } else if (fp16_340_mode == 3) {
+            cfg.gridDim  = dim3(has_inj ? 170u : 166u, 1, 1);
+            cfg.blockDim = dim3(256, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4s_170x256_pdl_kernel<true>,
+                X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, static_cast<void*>(M_down_tmp), has_inj ? Inj_out : nullptr);
+            cfg.gridDim  = dim3(340, 1, 1);
+            cfg.blockDim = dim3(224, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_up_mix_fp8_t1_z4s_340_pdl_kernel<true>,
+                static_cast<const void*>(M_down_tmp), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, H);
+        } else {
+            cfg.gridDim  = dim3(has_inj ? 170u : 166u, 1, 1);
+            cfg.blockDim = dim3(256, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4s_170x256_pdl_kernel<false>,
+                X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, static_cast<void*>(M_down_tmp), has_inj ? Inj_out : nullptr);
+            cfg.gridDim  = dim3(340, 1, 1);
+            cfg.blockDim = dim3(224, 1, 1);
+            (void)cudaLaunchKernelEx(&cfg, hc_up_mix_fp8_t1_z4s_340_pdl_kernel<false>,
+                static_cast<const void*>(M_down_tmp), W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, H);
         }
-        cfg.gridDim  = dim3(340, 1, 1);
-        cfg.blockDim = dim3(224, 1, 1);
-        (void)cudaLaunchKernelEx(&cfg, hc_up_mix_fp8_t1_z4s_340_fp16_pdl_kernel,
-            m_fp16, W_up.fp8, W_up.fp8_sc, X_norm_tmp, Y_out, H);
         return;
     }
 
