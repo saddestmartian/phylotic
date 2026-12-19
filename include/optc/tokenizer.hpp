@@ -14,8 +14,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -144,11 +146,26 @@ inline std::string flush_utf8_stream_carry(std::string& utf8_carry, std::string_
 class ByteLevelBpeTokenizer : public ITokenizer {
 public:
     bool load_from_file(const std::string& path) override {
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("Cannot open tokenizer.json: " + path);
-        std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::streampos end_pos = f.tellg();
+        std::string buf;
+        if (end_pos > 0) {
+            buf.resize(static_cast<size_t>(end_pos));
+            f.seekg(0, std::ios::beg);
+            if (!f.read(buf.data(), static_cast<std::streamsize>(buf.size()))) {
+                buf.resize(static_cast<size_t>(f.gcount()));
+            }
+        } else if (end_pos < 0) {
+            f.clear();
+            f.seekg(0, std::ios::beg);
+            buf.assign((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        }
+
         vocab_.clear();
         id_to_token_.clear();
+        id_to_bytes_.clear();
+        is_special_vec_.clear();
         special_tokens_.clear();
         non_special_added_tokens_.clear();
         all_added_tokens_.clear();
@@ -157,9 +174,41 @@ public:
         merges_.clear();
         bos_id_ = -1;
         eos_ids_.clear();
+        byte_to_id_.fill(-1);
+        {
+            std::lock_guard<std::mutex> lk(prefix_cache_mu_);
+            prefix_cache_ = PrefixCacheEntry{};
+        }
 
         init_byte_tables();
         parse_tokenizer_json(buf);
+
+        // Pre-compute O(1) dense lookup tables once at load time:
+        //   - byte_to_id_[256] for zero-hash single-byte BPE init
+        //   - is_special_vec_[id] for zero-hash is_special_token()
+        //   - id_to_bytes_[id] for zero-hash O(1) decode_token() / decode() / decode_stream_piece()
+        for (int b = 0; b < 256; ++b) {
+            auto it = vocab_.find(byte_to_utf8_[b]);
+            byte_to_id_[static_cast<size_t>(b)] = (it != vocab_.end()) ? it->second : -1;
+        }
+        const size_t vsz = id_to_token_.size();
+        is_special_vec_.assign(vsz, 0);
+        for (const auto& [sid, flag] : is_special_id_) {
+            if (flag && sid >= 0 && static_cast<size_t>(sid) < vsz) {
+                is_special_vec_[static_cast<size_t>(sid)] = 1;
+            }
+        }
+        id_to_bytes_.resize(vsz);
+        for (size_t uid = 0; uid < vsz; ++uid) {
+            const std::string& tok = id_to_token_[uid];
+            if (tok.empty()) continue;
+            if (is_added_id_.find(static_cast<int32_t>(uid)) != is_added_id_.end()) {
+                id_to_bytes_[uid] = tok;
+            } else {
+                id_to_bytes_[uid].reserve(tok.size());
+                decode_byte_level(tok, id_to_bytes_[uid]);
+            }
+        }
 
         // Sort added-token match tables longest-first for greedy matching
         auto by_len_desc = [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); };
@@ -183,21 +232,96 @@ public:
     }
 
     std::vector<int32_t> encode(std::string_view text, bool add_bos = false, bool parse_special = true) const override {
-        std::vector<int32_t> out;
-        if (add_bos && bos_id_ >= 0) {
-            out.push_back(bos_id_);
-        }
         const AddedLookup& lookup = parse_special ? lookup_all_ : lookup_nonspec_;
+        std::vector<int32_t> out;
+
         if (lookup.empty) {
-            encode_normal_segment(text, out);
+            out.reserve((text.size() >> 2) + 8);
+            if (add_bos && bos_id_ >= 0) {
+                out.push_back(bos_id_);
+            }
+            BpeScratch scratch;
+            scratch.init_cache(text.size());
+            encode_normal_segment_fast(text, out, scratch);
             return out;
         }
+
+        // Lock-safe 1-entry incremental prefix encode cache:
+        // Only reuses tokens up to a mathematically safe added/special-token boundary where
+        // neither `match_added_at` nor `encode_normal_segment` can read past the matching prefix.
         size_t pos = 0;
+        std::vector<AddedBoundary> boundaries;
+        {
+            std::lock_guard<std::mutex> lk(prefix_cache_mu_);
+            if (prefix_cache_.valid &&
+                prefix_cache_.add_bos == add_bos &&
+                prefix_cache_.parse_special == parse_special) {
+                const size_t lcp = longest_common_prefix(prefix_cache_.text, text);
+                if (lcp == text.size() && lcp == prefix_cache_.text.size()) {
+                    return prefix_cache_.ids;
+                }
+                if (lcp > 0 && !prefix_cache_.boundaries.empty()) {
+                    auto it = std::upper_bound(
+                        prefix_cache_.boundaries.begin(),
+                        prefix_cache_.boundaries.end(),
+                        lcp,
+                        [](size_t val, const AddedBoundary& b) { return val < b.byte_end; });
+                    while (it != prefix_cache_.boundaries.begin()) {
+                        --it;
+                        const bool safe = it->is_pipe
+                            ? (lookup.max_bucket_len <= lcp - it->byte_start)
+                            : (lookup.max_added_len <= lcp - it->byte_end);
+                        if (safe) {
+                            const size_t rem_bytes = text.size() - it->byte_end;
+                            out.reserve(it->tok_end + (rem_bytes >> 2) + 16);
+                            out.insert(out.end(),
+                                       prefix_cache_.ids.begin(),
+                                       prefix_cache_.ids.begin() + static_cast<std::ptrdiff_t>(it->tok_end));
+                            const size_t b_cnt = static_cast<size_t>(it - prefix_cache_.boundaries.begin()) + 1;
+                            boundaries.reserve(b_cnt + 16);
+                            boundaries.insert(boundaries.end(),
+                                              prefix_cache_.boundaries.begin(),
+                                              prefix_cache_.boundaries.begin() + static_cast<std::ptrdiff_t>(b_cnt));
+                            pos = it->byte_end;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (pos == 0) {
+            out.reserve((text.size() >> 2) + 16);
+            if (add_bos && bos_id_ >= 0) {
+                out.push_back(bos_id_);
+            }
+        }
+
+        BpeScratch scratch;
+        scratch.init_cache(text.size() - pos);
+
+        bool has_pending = false;
+        int32_t pending_id = -1;
+        size_t pending_len = 0;
+        bool pending_is_pipe = false;
+
         while (pos < text.size()) {
             int32_t matched_id = -1;
             size_t matched_len = 0;
-            if (match_added_at(lookup, text, pos, matched_id, matched_len)) {
+            bool matched_is_pipe = false;
+            if (has_pending) {
+                matched_id = pending_id;
+                matched_len = pending_len;
+                matched_is_pipe = pending_is_pipe;
+                has_pending = false;
                 out.push_back(matched_id);
+                boundaries.push_back({pos, pos + matched_len, out.size(), matched_is_pipe});
+                pos += matched_len;
+                continue;
+            }
+            if (match_added_at(lookup, text, pos, matched_id, matched_len, matched_is_pipe)) {
+                out.push_back(matched_id);
+                boundaries.push_back({pos, pos + matched_len, out.size(), matched_is_pipe});
                 pos += matched_len;
                 continue;
             }
@@ -207,45 +331,59 @@ public:
                 if (lookup.lead_mask[static_cast<uint8_t>(text[next_added])]) {
                     int32_t tmp_id = -1;
                     size_t tmp_len = 0;
-                    if (match_added_at(lookup, text, next_added, tmp_id, tmp_len)) {
+                    bool tmp_is_pipe = false;
+                    if (match_added_at(lookup, text, next_added, tmp_id, tmp_len, tmp_is_pipe)) {
+                        has_pending = true;
+                        pending_id = tmp_id;
+                        pending_len = tmp_len;
+                        pending_is_pipe = tmp_is_pipe;
                         break;
                     }
                 }
                 ++next_added;
             }
-            encode_normal_segment(text.substr(pos, next_added - pos), out);
+            encode_normal_segment_fast(text.substr(pos, next_added - pos), out, scratch);
             pos = next_added;
         }
+
+        // Cache multi-turn / structured prompts without letting tiny helper strings evict large prefixes
+        if ((boundaries.size() >= 2 || (text.size() >= 128 && !boundaries.empty())) &&
+            text.size() <= 16ULL * 1024ULL * 1024ULL) {
+            std::lock_guard<std::mutex> lk(prefix_cache_mu_);
+            prefix_cache_.text.assign(text.data(), text.size());
+            prefix_cache_.ids = out;
+            prefix_cache_.boundaries = std::move(boundaries);
+            prefix_cache_.add_bos = add_bos;
+            prefix_cache_.parse_special = parse_special;
+            prefix_cache_.valid = true;
+        }
+
         return out;
     }
 
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const override {
         std::string out;
+        out.reserve(ids.size() * 4);
+        const size_t vsz = id_to_bytes_.size();
         for (int32_t id : ids) {
-            if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) continue;
-            if (skip_special && is_special_token(id)) continue;
-            const std::string& tok = id_to_token_[static_cast<size_t>(id)];
-            if (is_added_id_.find(id) != is_added_id_.end()) {
-                out += tok;
-            } else {
-                decode_byte_level(tok, out);
-            }
+            if (id < 0 || static_cast<size_t>(id) >= vsz) continue;
+            const size_t uid = static_cast<size_t>(id);
+            if (skip_special && is_special_vec_[uid] != 0) continue;
+            out.append(id_to_bytes_[uid]);
         }
         return out;
     }
 
     std::string decode_token(int32_t id) const override {
-        if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return "";
-        const std::string& tok = id_to_token_[static_cast<size_t>(id)];
-        if (is_added_id_.find(id) != is_added_id_.end()) return tok;
-        std::string out;
-        decode_byte_level(tok, out);
-        return out;
+        if (id < 0 || static_cast<size_t>(id) >= id_to_bytes_.size()) return "";
+        return id_to_bytes_[static_cast<size_t>(id)];
     }
 
     std::string decode_stream_piece(int32_t id, std::string& utf8_carry) const override {
-        const std::string raw = decode_token(id);
-        return detail::flush_utf8_stream_carry(utf8_carry, raw);
+        if (id < 0 || static_cast<size_t>(id) >= id_to_bytes_.size()) {
+            return detail::flush_utf8_stream_carry(utf8_carry, std::string_view{});
+        }
+        return detail::flush_utf8_stream_carry(utf8_carry, id_to_bytes_[static_cast<size_t>(id)]);
     }
 
     size_t vocab_size() const override { return id_to_token_.size(); }
@@ -256,7 +394,8 @@ public:
     }
 
     bool is_special_token(int32_t id) const override {
-        return is_special_id_.find(id) != is_special_id_.end();
+        return id >= 0 && static_cast<size_t>(id) < is_special_vec_.size() &&
+               is_special_vec_[static_cast<size_t>(id)] != 0;
     }
 
     int32_t bos_token_id() const override { return bos_id_; }
@@ -264,18 +403,103 @@ public:
     std::vector<int32_t> eos_token_ids() const override { return eos_ids_; }
 
 protected:
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+    struct TransparentStringEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept {
+            return a == b;
+        }
+    };
+    using StringIntMap = std::unordered_map<std::string, int32_t, TransparentStringHash, TransparentStringEq>;
+
     struct AddedLookup {
         bool empty = true;
         std::array<bool, 256> lead_mask{};
         // O(1) fast path for standard `<|...|>` added tokens (2,048 tokens in Muse-Glimmer!)
-        std::unordered_map<std::string, int32_t> pipe_map;
+        StringIntMap pipe_map;
         size_t max_pipe_len = 0;
+        size_t max_bucket_len = 0;
+        size_t max_added_len = 0;
         // All other added tokens bucketed by lead byte, sorted longest-first
         std::array<std::vector<std::pair<std::string, int32_t>>, 256> buckets;
     };
 
-    std::unordered_map<std::string, int32_t> vocab_;
+    struct AddedBoundary {
+        size_t byte_start = 0;
+        size_t byte_end = 0;
+        size_t tok_end = 0;
+        bool is_pipe = false;
+    };
+
+    struct PrefixCacheEntry {
+        std::string text;
+        std::vector<int32_t> ids;
+        std::vector<AddedBoundary> boundaries;
+        bool add_bos = false;
+        bool parse_special = true;
+        bool valid = false;
+    };
+
+    struct BpeEntry {
+        int32_t rank;
+        int left;
+        int right;
+        int32_t merged;
+        bool operator>(const BpeEntry& o) const noexcept {
+            return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
+        }
+    };
+
+    struct ChunkCacheSlot {
+        uint64_t hash = 0;
+        std::string_view key;
+        uint32_t pool_off = 0;
+        uint16_t len = 0;
+        int32_t inline_id = -1;
+    };
+
+    struct BpeScratch {
+        std::string mapped;
+        std::vector<int32_t> sym;
+        std::vector<int> prev;
+        std::vector<int> next;
+        std::vector<uint8_t> alive;
+        std::vector<BpeEntry> heap;
+        std::vector<ChunkCacheSlot> cache;
+        std::vector<int32_t> cache_ids_pool;
+        size_t cache_mask = 0;
+
+        void init_cache(size_t est_bytes) {
+            if (est_bytes >= 4096) {
+                cache.assign(4096, ChunkCacheSlot{});
+                cache_mask = 4095;
+                cache_ids_pool.reserve(4096);
+            } else if (est_bytes >= 256) {
+                cache.assign(512, ChunkCacheSlot{});
+                cache_mask = 511;
+                cache_ids_pool.reserve(512);
+            } else {
+                cache.clear();
+                cache_mask = 0;
+            }
+            mapped.reserve(64);
+        }
+    };
+
+    struct ByteUtf8 {
+        char ch[2];
+        uint8_t len;
+    };
+
+    StringIntMap vocab_;
     std::vector<std::string> id_to_token_;
+    std::vector<std::string> id_to_bytes_;
+    std::vector<uint8_t> is_special_vec_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
     std::vector<std::pair<std::string, int32_t>> all_added_tokens_;
@@ -289,10 +513,45 @@ protected:
     std::vector<int32_t> eos_ids_;
 
     std::string byte_to_utf8_[256];
-    std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
+    std::array<ByteUtf8, 256> byte_utf8_lut_{};
+    std::array<int32_t, 256> byte_to_id_{};
+    std::array<int16_t, 512> cp_to_byte_lut_{};
+
+    mutable std::mutex prefix_cache_mu_;
+    mutable PrefixCacheEntry prefix_cache_;
 
     virtual void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const = 0;
+    virtual void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& /*scratch*/) const {
+        encode_normal_segment(seg, out);
+    }
     virtual void configure_special_ids() = 0;
+
+    static size_t longest_common_prefix(std::string_view a, std::string_view b) noexcept {
+        const size_t lim = (std::min)(a.size(), b.size());
+        const char* pa = a.data();
+        const char* pb = b.data();
+        size_t i = 0;
+        constexpr size_t kBlock = 4096;
+        while (i + kBlock <= lim && std::memcmp(pa + i, pb + i, kBlock) == 0) {
+            i += kBlock;
+        }
+        while (i + 64 <= lim && std::memcmp(pa + i, pb + i, 64) == 0) {
+            i += 64;
+        }
+        while (i < lim && pa[i] == pb[i]) {
+            ++i;
+        }
+        return i;
+    }
+
+    static inline uint64_t hash_chunk(std::string_view sv) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : sv) {
+            h ^= c;
+            h *= 1099511628211ULL;
+        }
+        return h ^ (h >> 33);
+    }
 
     static bool is_simple_pipe_token(const std::string& tok) {
         if (tok.size() < 5) return false;
@@ -310,6 +569,7 @@ protected:
             if (tok.empty()) continue;
             const uint8_t lead = static_cast<uint8_t>(tok[0]);
             dst.lead_mask[lead] = true;
+            if (tok.size() > dst.max_added_len) dst.max_added_len = tok.size();
             if (is_simple_pipe_token(tok)) {
                 if (dst.pipe_map.find(tok) == dst.pipe_map.end()) {
                     dst.pipe_map.emplace(tok, id);
@@ -317,18 +577,27 @@ protected:
                 }
             } else {
                 dst.buckets[lead].emplace_back(tok, id);
+                if (tok.size() > dst.max_bucket_len) dst.max_bucket_len = tok.size();
             }
         }
     }
 
-    static bool match_added_at(const AddedLookup& lookup, std::string_view text, size_t pos, int32_t& out_id, size_t& out_len) {
+    static bool match_added_at(
+        const AddedLookup& lookup,
+        std::string_view text,
+        size_t pos,
+        int32_t& out_id,
+        size_t& out_len,
+        bool& out_is_pipe)
+    {
         const uint8_t lead = static_cast<uint8_t>(text[pos]);
         if (!lookup.lead_mask[lead]) return false;
 
         int32_t best_id = -1;
         size_t best_len = 0;
+        bool best_is_pipe = false;
 
-        // 1. Check O(1) `<|...|>` hash table when text starts with `<|`
+        // 1. Check O(1) `<|...|>` hash table when text starts with `<|` (zero-allocation string_view lookup!)
         if (lead == static_cast<uint8_t>('<') && !lookup.pipe_map.empty() &&
             pos + 4 < text.size() && text[pos + 1] == '|') {
             const size_t search_lim = (std::min)(text.size(), pos + lookup.max_pipe_len);
@@ -336,11 +605,11 @@ protected:
             const size_t rel_close = window.find("|>");
             if (rel_close != std::string_view::npos) {
                 const size_t cand_len = rel_close + 4;
-                std::string key(text.substr(pos, cand_len));
-                auto it = lookup.pipe_map.find(key);
+                auto it = lookup.pipe_map.find(text.substr(pos, cand_len));
                 if (it != lookup.pipe_map.end()) {
                     best_id = it->second;
                     best_len = cand_len;
+                    best_is_pipe = true;
                 }
             }
         }
@@ -353,6 +622,7 @@ protected:
                 text.compare(pos, tok_str.size(), tok_str) == 0) {
                 best_id = tok_id;
                 best_len = tok_str.size();
+                best_is_pipe = false;
                 break;
             }
         }
@@ -360,16 +630,22 @@ protected:
         if (best_len > 0) {
             out_id = best_id;
             out_len = best_len;
+            out_is_pipe = best_is_pipe;
             return true;
         }
         return false;
+    }
+
+    static bool match_added_at(const AddedLookup& lookup, std::string_view text, size_t pos, int32_t& out_id, size_t& out_len) {
+        bool dummy_pipe = false;
+        return match_added_at(lookup, text, pos, out_id, out_len, dummy_pipe);
     }
 
     static void append_utf8(uint32_t cp, std::string& dst) {
         append_utf8_cp(cp, dst);
     }
 
-    static uint32_t next_utf8(std::string_view s, size_t& i) {
+    static inline uint32_t next_utf8(std::string_view s, size_t& i) noexcept {
         uint8_t c = static_cast<uint8_t>(s[i]);
         if (c < 0x80) { ++i; return c; }
         if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
@@ -388,17 +664,34 @@ protected:
         ++i; return c;
     }
 
+    static inline uint32_t peek_utf8(std::string_view s, size_t pos, size_t& next_pos) noexcept {
+        const uint8_t c = static_cast<uint8_t>(s[pos]);
+        if (c < 0x80u) {
+            next_pos = pos + 1;
+            return c;
+        }
+        next_pos = pos;
+        return next_utf8(s, next_pos);
+    }
+
     void init_byte_tables() {
         bool direct[256] = {};
         for (int b = '!'; b <= '~'; ++b) direct[b] = true;
         for (int b = 0xA1; b <= 0xAC; ++b) direct[b] = true;
         for (int b = 0xAE; b <= 0xFF; ++b) direct[b] = true;
+        cp_to_byte_lut_.fill(-1);
         uint32_t extra = 256;
         for (int b = 0; b < 256; ++b) {
             uint32_t cp = direct[b] ? static_cast<uint32_t>(b) : extra++;
             byte_to_utf8_[b].clear();
             append_utf8(cp, byte_to_utf8_[b]);
-            cp_to_byte_[cp] = static_cast<uint8_t>(b);
+            byte_utf8_lut_[static_cast<size_t>(b)].len = static_cast<uint8_t>(byte_to_utf8_[b].size());
+            byte_utf8_lut_[static_cast<size_t>(b)].ch[0] = byte_to_utf8_[b][0];
+            byte_utf8_lut_[static_cast<size_t>(b)].ch[1] =
+                (byte_to_utf8_[b].size() > 1) ? byte_to_utf8_[b][1] : '\0';
+            if (cp < cp_to_byte_lut_.size()) {
+                cp_to_byte_lut_[cp] = static_cast<int16_t>(b);
+            }
         }
     }
 
@@ -406,21 +699,25 @@ protected:
         size_t i = 0;
         while (i < tok.size()) {
             uint32_t cp = next_utf8(tok, i);
-            auto it = cp_to_byte_.find(cp);
-            if (it != cp_to_byte_.end()) out.push_back(static_cast<char>(it->second));
-            else append_utf8(cp, out);
+            if (cp < cp_to_byte_lut_.size() && cp_to_byte_lut_[cp] >= 0) {
+                out.push_back(static_cast<char>(cp_to_byte_lut_[cp]));
+            } else {
+                append_utf8(cp, out);
+            }
         }
     }
 
     // Minimal Unicode category helpers covering ASCII, Latin, Greek, Cyrillic, CJK, Kana, Hangul, Arabic, Combining Marks
-    static bool is_unicode_space(uint32_t cp) {
-        return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' || cp == '\f' ||
-               cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000;
+    static inline bool is_unicode_space(uint32_t cp) noexcept {
+        if (cp < 0x80u) return cp == ' ' || (cp >= '\t' && cp <= '\r');
+        return cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000;
     }
-    static bool is_unicode_number(uint32_t cp) {
-        return (cp >= '0' && cp <= '9') || (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0xFF10 && cp <= 0xFF19);
+    static inline bool is_unicode_number(uint32_t cp) noexcept {
+        if (cp < 0x80u) return cp >= '0' && cp <= '9';
+        return (cp >= 0x0660 && cp <= 0x0669) || (cp >= 0xFF10 && cp <= 0xFF19);
     }
-    static bool is_unicode_mark(uint32_t cp) {
+    static inline bool is_unicode_mark(uint32_t cp) noexcept {
+        if (cp < 0x80u) return false;
         return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) || (cp >= 0xFE20 && cp <= 0xFE2F);
     }
     static bool is_unicode_upper_or_title(uint32_t cp) {
@@ -472,77 +769,177 @@ protected:
         if ((cp >= 0x1E00 && cp <= 0x1EFF)) return true; // Latin Extended Additional (Vietnamese etc.)
         return false;
     }
-    static bool is_lm(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_mark(cp); }
+    static inline bool is_lm(uint32_t cp) noexcept {
+        if (cp < 0x80u) return ((cp | 32u) >= 'a' && (cp | 32u) <= 'z');
+        return is_unicode_letter(cp) || is_unicode_mark(cp);
+    }
 
-    // O(N log N) linked-list + min-heap BPE encoder
-    void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
+    // O(N log N) linked-list + min-heap BPE encoder using reusable scratch buffers,
+    // byte_to_id_[256] LUT, and a 100%-exact direct-mapped chunk->ids cache.
+    void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out, BpeScratch& scratch) const {
         if (chunk.empty()) return;
-        // Fast path: whole chunk directly in vocab (also satisfies `ignore_merges = true` for Muse)
-        std::string mapped;
-        mapped.reserve(chunk.size() * 2);
-        for (unsigned char b : chunk) mapped += byte_to_utf8_[b];
-        auto fast_it = vocab_.find(mapped);
+
+        // 0. Exact direct-mapped chunk cache (zero string copy, L2-resident, handles repeated words in 64K prompts!)
+        uint64_t ch_hash = 0;
+        const bool use_cache = (scratch.cache_mask != 0 && chunk.size() <= 64);
+        if (use_cache) {
+            ch_hash = hash_chunk(chunk);
+            const ChunkCacheSlot& slot = scratch.cache[ch_hash & scratch.cache_mask];
+            if (slot.len > 0 && slot.hash == ch_hash && slot.key == chunk) {
+                if (slot.len == 1) {
+                    out.push_back(slot.inline_id);
+                } else {
+                    const int32_t* base = scratch.cache_ids_pool.data() + slot.pool_off;
+                    out.insert(out.end(), base, base + slot.len);
+                }
+                return;
+            }
+        }
+
+        // 1. Fast path: whole chunk directly in vocab (also satisfies `ignore_merges = true` for Muse).
+        //    For printable ASCII chunks ('!'..'~'), byte_to_utf8 is the identity map -> zero-copy vocab_ lookup!
+        bool all_direct_ascii = true;
+        for (unsigned char b : chunk) {
+            if (b < static_cast<unsigned char>('!') || b > static_cast<unsigned char>('~')) {
+                all_direct_ascii = false;
+                break;
+            }
+        }
+
+        StringIntMap::const_iterator fast_it;
+        if (all_direct_ascii) {
+            fast_it = vocab_.find(chunk);
+        } else {
+            std::string& mapped = scratch.mapped;
+            mapped.clear();
+            if (mapped.capacity() < chunk.size() * 2) mapped.reserve(chunk.size() * 2);
+            for (unsigned char b : chunk) {
+                const ByteUtf8& u = byte_utf8_lut_[b];
+                mapped.push_back(u.ch[0]);
+                if (u.len == 2) mapped.push_back(u.ch[1]);
+            }
+            fast_it = vocab_.find(std::string_view(mapped));
+        }
+
         if (fast_it != vocab_.end()) {
-            out.push_back(fast_it->second);
+            const int32_t tid = fast_it->second;
+            out.push_back(tid);
+            if (use_cache) {
+                ChunkCacheSlot& slot = scratch.cache[ch_hash & scratch.cache_mask];
+                slot.hash = ch_hash;
+                slot.key = chunk;
+                slot.pool_off = 0;
+                slot.len = 1;
+                slot.inline_id = tid;
+            }
             return;
         }
 
-        // Split into single byte-level tokens
-        std::vector<int32_t> sym;
-        sym.reserve(chunk.size());
+        // 2. Split into single byte-level tokens via O(1) byte_to_id_[256] LUT (zero hash lookups!)
+        auto& sym = scratch.sym;
+        sym.clear();
+        if (sym.capacity() < chunk.size()) sym.reserve(chunk.size());
         for (unsigned char b : chunk) {
-            auto it = vocab_.find(byte_to_utf8_[b]);
-            if (it != vocab_.end()) sym.push_back(it->second);
+            const int32_t bid = byte_to_id_[b];
+            if (bid >= 0) sym.push_back(bid);
         }
         const int n = static_cast<int>(sym.size());
         if (n <= 1) {
-            for (int32_t s : sym) out.push_back(s);
+            if (n == 1) {
+                out.push_back(sym[0]);
+                if (use_cache) {
+                    ChunkCacheSlot& slot = scratch.cache[ch_hash & scratch.cache_mask];
+                    slot.hash = ch_hash;
+                    slot.key = chunk;
+                    slot.pool_off = 0;
+                    slot.len = 1;
+                    slot.inline_id = sym[0];
+                }
+            }
             return;
         }
 
-        std::vector<int> prev(n), next(n);
-        std::vector<bool> alive(n, true);
-        for (int i = 0; i < n; ++i) { prev[i] = i - 1; next[i] = (i + 1 < n) ? (i + 1) : -1; }
+        auto& prev = scratch.prev;
+        auto& next = scratch.next;
+        auto& alive = scratch.alive;
+        auto& heap = scratch.heap;
+        prev.resize(static_cast<size_t>(n));
+        next.resize(static_cast<size_t>(n));
+        alive.assign(static_cast<size_t>(n), 1);
+        heap.clear();
+        for (int i = 0; i < n; ++i) {
+            prev[static_cast<size_t>(i)] = i - 1;
+            next[static_cast<size_t>(i)] = (i + 1 < n) ? (i + 1) : -1;
+        }
 
-        struct Entry {
-            int32_t rank;
-            int left;
-            int right;
-            int32_t merged;
-            bool operator>(const Entry& o) const {
-                return (rank != o.rank) ? (rank > o.rank) : (left > o.left);
-            }
-        };
-        std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
-
+        constexpr std::greater<BpeEntry> heap_cmp{};
         auto push_pair = [&](int l, int r) {
             if (l < 0 || r < 0) return;
-            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(sym[l])) << 32) | static_cast<uint32_t>(sym[r]);
+            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(sym[static_cast<size_t>(l)])) << 32) |
+                           static_cast<uint32_t>(sym[static_cast<size_t>(r)]);
             auto it = merges_.find(key);
-            if (it != merges_.end()) pq.push({it->second.first, l, r, it->second.second});
+            if (it != merges_.end()) {
+                heap.push_back({it->second.first, l, r, it->second.second});
+                std::push_heap(heap.begin(), heap.end(), heap_cmp);
+            }
         };
         for (int i = 0; i + 1 < n; ++i) push_pair(i, i + 1);
 
-        while (!pq.empty()) {
-            Entry e = pq.top(); pq.pop();
-            if (!alive[e.left] || !alive[e.right] || next[e.left] != e.right) continue;
+        while (!heap.empty()) {
+            std::pop_heap(heap.begin(), heap.end(), heap_cmp);
+            const BpeEntry e = heap.back();
+            heap.pop_back();
+            if (!alive[static_cast<size_t>(e.left)] || !alive[static_cast<size_t>(e.right)] ||
+                next[static_cast<size_t>(e.left)] != e.right) continue;
             // Re-verify symbols haven't mutated since push
-            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(sym[e.left])) << 32) | static_cast<uint32_t>(sym[e.right]);
+            uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(sym[static_cast<size_t>(e.left)])) << 32) |
+                           static_cast<uint32_t>(sym[static_cast<size_t>(e.right)]);
             auto it = merges_.find(key);
             if (it == merges_.end() || it->second.first != e.rank) continue;
 
-            sym[e.left] = e.merged;
-            alive[e.right] = false;
-            int rn = next[e.right];
-            next[e.left] = rn;
-            if (rn >= 0) prev[rn] = e.left;
-            push_pair(prev[e.left], e.left);
+            sym[static_cast<size_t>(e.left)] = e.merged;
+            alive[static_cast<size_t>(e.right)] = 0;
+            const int rn = next[static_cast<size_t>(e.right)];
+            next[static_cast<size_t>(e.left)] = rn;
+            if (rn >= 0) prev[static_cast<size_t>(rn)] = e.left;
+            push_pair(prev[static_cast<size_t>(e.left)], e.left);
             push_pair(e.left, rn);
         }
 
-        for (int i = 0; i >= 0; i = next[i]) {
-            if (alive[i]) out.push_back(sym[i]);
+        const size_t emit_start = out.size();
+        for (int i = 0; i >= 0; i = next[static_cast<size_t>(i)]) {
+            if (alive[static_cast<size_t>(i)]) out.push_back(sym[static_cast<size_t>(i)]);
         }
+
+        if (use_cache) {
+            const size_t emit_len = out.size() - emit_start;
+            if (emit_len == 1) {
+                ChunkCacheSlot& slot = scratch.cache[ch_hash & scratch.cache_mask];
+                slot.hash = ch_hash;
+                slot.key = chunk;
+                slot.pool_off = 0;
+                slot.len = 1;
+                slot.inline_id = out[emit_start];
+            } else if (emit_len > 1 && emit_len <= 65535 &&
+                       scratch.cache_ids_pool.size() <= (1ULL << 22)) {
+                const uint32_t off = static_cast<uint32_t>(scratch.cache_ids_pool.size());
+                scratch.cache_ids_pool.insert(
+                    scratch.cache_ids_pool.end(),
+                    out.begin() + static_cast<std::ptrdiff_t>(emit_start),
+                    out.end());
+                ChunkCacheSlot& slot = scratch.cache[ch_hash & scratch.cache_mask];
+                slot.hash = ch_hash;
+                slot.key = chunk;
+                slot.pool_off = off;
+                slot.len = static_cast<uint16_t>(emit_len);
+                slot.inline_id = -1;
+            }
+        }
+    }
+
+    void bpe_encode_chunk(std::string_view chunk, std::vector<int32_t>& out) const {
+        BpeScratch scratch;
+        bpe_encode_chunk(chunk, out, scratch);
     }
 
 private:
@@ -661,33 +1058,45 @@ private:
         i = mg_brack + 1;
         merges_.reserve(est_entries);
         int32_t rank = 0;
+        std::string a, b, ab, pair_s;
         while (i < s.size()) {
             skip_ws(s, i);
             if (i >= s.size()) break;
             if (s[i] == ']') break;
             if (s[i] == ',') { ++i; continue; }
-            std::string a, b;
+            a.clear();
+            b.clear();
             if (s[i] == '"') {
-                std::string pair_s = parse_json_string(s, i);
+                if (!parse_json_str(s, i, pair_s)) {
+                    throw std::runtime_error("Invalid or unterminated JSON string in tokenizer.json");
+                }
                 size_t sp = pair_s.find(' ');
                 if (sp != std::string::npos) {
-                    a = pair_s.substr(0, sp);
-                    b = pair_s.substr(sp + 1);
+                    a.assign(pair_s, 0, sp);
+                    b.assign(pair_s, sp + 1, pair_s.size() - (sp + 1));
                 }
             } else if (s[i] == '[') {
                 ++i; skip_ws(s, i);
-                a = parse_json_string(s, i);
+                if (!parse_json_str(s, i, a)) {
+                    throw std::runtime_error("Invalid or unterminated JSON string in tokenizer.json");
+                }
                 skip_ws(s, i); if (i < s.size() && s[i] == ',') ++i; skip_ws(s, i);
-                b = parse_json_string(s, i);
+                if (!parse_json_str(s, i, b)) {
+                    throw std::runtime_error("Invalid or unterminated JSON string in tokenizer.json");
+                }
                 skip_ws(s, i); if (i < s.size() && s[i] == ']') ++i;
             }
             if (!a.empty() && !b.empty()) {
                 auto ia = vocab_.find(a);
                 auto ib = vocab_.find(b);
-                auto im = vocab_.find(a + b);
-                if (ia != vocab_.end() && ib != vocab_.end() && im != vocab_.end()) {
-                    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ia->second)) << 32) | static_cast<uint32_t>(ib->second);
-                    merges_[key] = {rank, im->second};
+                if (ia != vocab_.end() && ib != vocab_.end()) {
+                    ab.assign(a);
+                    ab.append(b);
+                    auto im = vocab_.find(ab);
+                    if (im != vocab_.end()) {
+                        uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(ia->second)) << 32) | static_cast<uint32_t>(ib->second);
+                        merges_[key] = {rank, im->second};
+                    }
                 }
                 ++rank;
             }
@@ -711,90 +1120,114 @@ protected:
         }
     }
 
-    // Exact Qwen4 pre-tokenizer regex matcher:
+    // Exact Qwen4 pre-tokenizer regex matcher (zero-allocation single-pass streaming over UTF-8 bytes):
     //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
     void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const override {
-        std::vector<uint32_t> cps;
-        std::vector<size_t> offs;
-        cps.reserve(seg.size());
-        offs.reserve(seg.size() + 1);
-        size_t bi = 0;
-        while (bi < seg.size()) {
-            offs.push_back(bi);
-            cps.push_back(next_utf8(seg, bi));
-        }
-        offs.push_back(seg.size());
+        BpeScratch scratch;
+        scratch.init_cache(seg.size());
+        encode_normal_segment_fast(seg, out, scratch);
+    }
 
-        const size_t n = cps.size();
-        size_t i = 0;
-        auto lower_ascii = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
+    void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        const size_t n = seg.size();
+        size_t pos = 0;
+        auto lower_ascii = [](uint32_t c) noexcept -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
+        auto is_punct = [](uint32_t c) noexcept { return !is_unicode_space(c) && !is_lm(c) && !is_unicode_number(c); };
 
-        while (i < n) {
-            size_t start = i;
+        while (pos < n) {
+            const size_t start = pos;
+            size_t p1 = pos;
+            const uint32_t cp0 = peek_utf8(seg, pos, p1);
+
             // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
-            if (cps[i] == '\'' && i + 1 < n) {
-                uint32_t c1 = lower_ascii(cps[i + 1]);
-                uint32_t c2 = (i + 2 < n) ? lower_ascii(cps[i + 2]) : 0;
+            if (cp0 == '\'' && p1 < n) {
+                size_t p2 = p1;
+                const uint32_t c1 = lower_ascii(peek_utf8(seg, p1, p2));
                 if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
-                    i += 2;
-                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                    pos = p2;
+                    bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                     continue;
                 }
-                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
-                    i += 3;
-                    bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                    continue;
+                if (p2 < n) {
+                    size_t p3 = p2;
+                    const uint32_t c2 = lower_ascii(peek_utf8(seg, p2, p3));
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+                        pos = p3;
+                        bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                        continue;
+                    }
                 }
             }
             // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-            if (is_lm(cps[i])) {
-                while (i < n && is_lm(cps[i])) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (is_lm(cp0)) {
+                pos = p1;
+                while (pos < n) {
+                    size_t nxt = pos;
+                    if (!is_lm(peek_utf8(seg, pos, nxt))) break;
+                    pos = nxt;
+                }
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
-            if (cps[i] != '\r' && cps[i] != '\n' && !is_unicode_letter(cps[i]) && !is_unicode_number(cps[i]) &&
-                i + 1 < n && is_lm(cps[i + 1])) {
-                ++i;
-                while (i < n && is_lm(cps[i])) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
-                continue;
+            if (cp0 != '\r' && cp0 != '\n' && !is_unicode_letter(cp0) && !is_unicode_number(cp0) && p1 < n) {
+                size_t p2 = p1;
+                if (is_lm(peek_utf8(seg, p1, p2))) {
+                    pos = p2;
+                    while (pos < n) {
+                        size_t nxt = pos;
+                        if (!is_lm(peek_utf8(seg, pos, nxt))) break;
+                        pos = nxt;
+                    }
+                    bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                    continue;
+                }
             }
             // Branch 3: \p{N} (single digit!)
-            if (is_unicode_number(cps[i])) {
-                ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (is_unicode_number(cp0)) {
+                pos = p1;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
             // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
-            auto is_punct = [](uint32_t c) { return !is_unicode_space(c) && !is_lm(c) && !is_unicode_number(c); };
-            if (is_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_punct(cps[i + 1]))) {
-                if (cps[i] == ' ') ++i;
-                while (i < n && is_punct(cps[i])) ++i;
-                while (i < n && (cps[i] == '\r' || cps[i] == '\n')) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (is_punct(cp0) || (cp0 == ' ' && p1 < n && [&]() { size_t tmp; return is_punct(peek_utf8(seg, p1, tmp)); }())) {
+                pos = (cp0 == ' ') ? p1 : pos;
+                while (pos < n) {
+                    size_t nxt = pos;
+                    if (!is_punct(peek_utf8(seg, pos, nxt))) break;
+                    pos = nxt;
+                }
+                while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n')) ++pos;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
             // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
-            if (is_unicode_space(cps[i])) {
-                size_t j = i;
-                size_t last_nl = std::string::npos;
-                while (j < n && is_unicode_space(cps[j])) {
-                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
-                    ++j;
+            if (is_unicode_space(cp0)) {
+                size_t j = pos;
+                size_t prev_pos = pos;
+                size_t last_nl_end = std::string::npos;
+                size_t cnt = 0;
+                while (j < n) {
+                    size_t nxt = j;
+                    const uint32_t cj = peek_utf8(seg, j, nxt);
+                    if (!is_unicode_space(cj)) break;
+                    prev_pos = j;
+                    ++cnt;
+                    j = nxt;
+                    if (cj == '\r' || cj == '\n') last_nl_end = j;
                 }
-                if (last_nl != std::string::npos) {
-                    i = last_nl + 1; // \s*[\r\n]+
-                } else if (j < n && j - i > 1) {
-                    i = j - 1; // \s+(?!\S) leaves 1 space before non-space!
+                if (last_nl_end != std::string::npos) {
+                    pos = last_nl_end; // \s*[\r\n]+
+                } else if (j < n && cnt > 1) {
+                    pos = prev_pos; // \s+(?!\S) leaves 1 space before non-space!
                 } else {
-                    i = j; // \s+
+                    pos = j; // \s+
                 }
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
             // Fallback single codepoint
-            ++i;
-            bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            pos = p1;
+            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
         }
     }
 };
@@ -817,27 +1250,40 @@ protected:
         }
     }
 
-    static bool is_muse_other_letter(uint32_t cp) {
+    static inline bool is_muse_other_letter(uint32_t cp) noexcept {
+        if (cp < 0x80u) return false;
         return is_unicode_letter(cp) && !is_unicode_upper_or_title(cp) && !is_unicode_lower(cp);
     }
-    static bool is_muse_U(uint32_t cp) {
+    static inline bool is_muse_U(uint32_t cp) noexcept {
         // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+        if (cp < 0x80u) return cp >= 'A' && cp <= 'Z';
         return is_unicode_upper_or_title(cp) || is_muse_other_letter(cp) || is_unicode_mark(cp);
     }
-    static bool is_muse_L(uint32_t cp) {
+    static inline bool is_muse_L(uint32_t cp) noexcept {
         // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+        if (cp < 0x80u) return cp >= 'a' && cp <= 'z';
         return is_unicode_lower(cp) || is_muse_other_letter(cp) || is_unicode_mark(cp);
     }
-    static bool is_muse_prefix(uint32_t cp) {
+    static inline bool is_muse_prefix(uint32_t cp) noexcept {
         // [^\r\n\p{L}\p{N}]
+        if (cp < 0x80u) {
+            return cp != '\r' && cp != '\n' &&
+                   !((cp | 32u) >= 'a' && (cp | 32u) <= 'z') &&
+                   !(cp >= '0' && cp <= '9');
+        }
         return cp != '\r' && cp != '\n' && !is_unicode_letter(cp) && !is_unicode_number(cp);
     }
-    static bool is_muse_punct(uint32_t cp) {
+    static inline bool is_muse_punct(uint32_t cp) noexcept {
         // [^\s\p{L}\p{N}]
+        if (cp < 0x80u) {
+            return cp != ' ' && !(cp >= '\t' && cp <= '\r') &&
+                   !((cp | 32u) >= 'a' && (cp | 32u) <= 'z') &&
+                   !(cp >= '0' && cp <= '9');
+        }
         return !is_unicode_space(cp) && !is_unicode_letter(cp) && !is_unicode_number(cp);
     }
 
-    // Exact Muse-Glimmer (Llama-4 / o200k-style) pre-tokenizer regex:
+    // Exact Muse-Glimmer (Llama-4 / o200k-style) pre-tokenizer regex (zero-allocation single-pass streaming):
     //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?
     // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?
     // | \p{N}{1,3}
@@ -846,125 +1292,172 @@ protected:
     // | \s+(?!\S)
     // | \s+
     void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const override {
-        std::vector<uint32_t> cps;
-        std::vector<size_t> offs;
-        cps.reserve(seg.size());
-        offs.reserve(seg.size() + 1);
-        size_t bi = 0;
-        while (bi < seg.size()) {
-            offs.push_back(bi);
-            cps.push_back(next_utf8(seg, bi));
-        }
-        offs.push_back(seg.size());
+        BpeScratch scratch;
+        scratch.init_cache(seg.size());
+        encode_normal_segment_fast(seg, out, scratch);
+    }
 
-        const size_t n = cps.size();
-        size_t i = 0;
-        auto lower_ascii = [](uint32_t c) -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
-        auto match_contraction = [&](size_t idx) -> size_t {
-            if (idx + 1 >= n || cps[idx] != '\'') return 0;
-            const uint32_t c1 = lower_ascii(cps[idx + 1]);
+    void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        const size_t n = seg.size();
+        size_t pos = 0;
+        auto lower_ascii = [](uint32_t c) noexcept -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
+        auto match_contraction = [&](size_t idx) noexcept -> size_t {
+            if (idx + 1 >= n || seg[idx] != '\'') return 0;
+            const uint8_t b1 = static_cast<uint8_t>(seg[idx + 1]);
+            if (b1 >= 0x80u) return 0;
+            const uint32_t c1 = lower_ascii(b1);
             if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
             if (idx + 2 < n) {
-                const uint32_t c2 = lower_ascii(cps[idx + 2]);
-                if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+                const uint8_t b2 = static_cast<uint8_t>(seg[idx + 2]);
+                if (b2 < 0x80u) {
+                    const uint32_t c2 = lower_ascii(b2);
+                    if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
+                }
             }
             return 0;
         };
 
-        auto try_branch1_at = [&](size_t k, size_t& end_out) -> bool {
+        auto try_branch1_at = [&](size_t k, size_t& end_out) noexcept -> bool {
+            if (k >= n) return false;
             size_t j = k;
-            while (j < n && is_muse_U(cps[j])) ++j;
-            if (j < n && is_muse_L(cps[j])) {
-                while (j < n && is_muse_L(cps[j])) ++j;
+            size_t last_L_end = k;
+            while (j < n) {
+                size_t nxt = j;
+                const uint32_t cp = peek_utf8(seg, j, nxt);
+                if (!is_muse_U(cp)) break;
+                if (is_muse_L(cp)) last_L_end = nxt;
+                j = nxt;
+            }
+            if (j < n) {
+                size_t nxt = j;
+                const uint32_t cp = peek_utf8(seg, j, nxt);
+                if (is_muse_L(cp)) {
+                    j = nxt;
+                    while (j < n) {
+                        size_t nxt2 = j;
+                        if (!is_muse_L(peek_utf8(seg, j, nxt2))) break;
+                        j = nxt2;
+                    }
+                } else {
+                    if (last_L_end == k) return false;
+                    j = last_L_end;
+                }
             } else {
-                while (j > k && !is_muse_L(cps[j - 1])) --j;
-                if (j == k) return false;
+                if (last_L_end == k) return false;
+                j = last_L_end;
             }
             j += match_contraction(j);
             end_out = j;
             return true;
         };
 
-        auto try_branch2_at = [&](size_t k, size_t& end_out) -> bool {
-            if (k >= n || !is_muse_U(cps[k])) return false;
-            size_t j = k + 1;
-            while (j < n && is_muse_U(cps[j])) ++j;
-            while (j < n && is_muse_L(cps[j])) ++j;
+        auto try_branch2_at = [&](size_t k, size_t& end_out) noexcept -> bool {
+            if (k >= n) return false;
+            size_t j = k;
+            const uint32_t first_cp = peek_utf8(seg, k, j);
+            if (!is_muse_U(first_cp)) return false;
+            while (j < n) {
+                size_t nxt = j;
+                if (!is_muse_U(peek_utf8(seg, j, nxt))) break;
+                j = nxt;
+            }
+            while (j < n) {
+                size_t nxt = j;
+                if (!is_muse_L(peek_utf8(seg, j, nxt))) break;
+                j = nxt;
+            }
             j += match_contraction(j);
             end_out = j;
             return true;
         };
 
-        while (i < n) {
-            const size_t start = i;
-            size_t end = i;
+        while (pos < n) {
+            const size_t start = pos;
+            size_t p1 = pos;
+            const uint32_t cp0 = peek_utf8(seg, pos, p1);
+            size_t end = pos;
 
+            const bool pref = is_muse_prefix(cp0);
             // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
-            if (is_muse_prefix(cps[i]) && try_branch1_at(i + 1, end)) {
-                i = end;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (pref && try_branch1_at(p1, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
-            if (try_branch1_at(i, end)) {
-                i = end;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (try_branch1_at(pos, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
 
             // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
-            if (is_muse_prefix(cps[i]) && try_branch2_at(i + 1, end)) {
-                i = end;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (pref && try_branch2_at(p1, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
-            if (try_branch2_at(i, end)) {
-                i = end;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (try_branch2_at(pos, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
 
             // Branch 3: \p{N}{1,3}
-            if (is_unicode_number(cps[i])) {
-                size_t cnt = 0;
-                while (i < n && cnt < 3 && is_unicode_number(cps[i])) {
-                    ++i;
+            if (is_unicode_number(cp0)) {
+                pos = p1;
+                size_t cnt = 1;
+                while (pos < n && cnt < 3) {
+                    size_t nxt = pos;
+                    if (!is_unicode_number(peek_utf8(seg, pos, nxt))) break;
+                    pos = nxt;
                     ++cnt;
                 }
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
 
             // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
-            if (is_muse_punct(cps[i]) || (cps[i] == ' ' && i + 1 < n && is_muse_punct(cps[i + 1]))) {
-                if (cps[i] == ' ') ++i;
-                while (i < n && is_muse_punct(cps[i])) ++i;
-                while (i < n && (cps[i] == '\r' || cps[i] == '\n' || cps[i] == '/')) ++i;
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            if (is_muse_punct(cp0) || (cp0 == ' ' && p1 < n && [&]() { size_t tmp; return is_muse_punct(peek_utf8(seg, p1, tmp)); }())) {
+                pos = (cp0 == ' ') ? p1 : pos;
+                while (pos < n) {
+                    size_t nxt = pos;
+                    if (!is_muse_punct(peek_utf8(seg, pos, nxt))) break;
+                    pos = nxt;
+                }
+                while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n' || seg[pos] == '/')) ++pos;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
 
             // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
-            if (is_unicode_space(cps[i])) {
-                size_t j = i;
-                size_t last_nl = std::string::npos;
-                while (j < n && is_unicode_space(cps[j])) {
-                    if (cps[j] == '\r' || cps[j] == '\n') last_nl = j;
-                    ++j;
+            if (is_unicode_space(cp0)) {
+                size_t j = pos;
+                size_t prev_pos = pos;
+                size_t last_nl_end = std::string::npos;
+                size_t cnt = 0;
+                while (j < n) {
+                    size_t nxt = j;
+                    const uint32_t cj = peek_utf8(seg, j, nxt);
+                    if (!is_unicode_space(cj)) break;
+                    prev_pos = j;
+                    ++cnt;
+                    j = nxt;
+                    if (cj == '\r' || cj == '\n') last_nl_end = j;
                 }
-                if (last_nl != std::string::npos) {
-                    i = last_nl + 1; // \s*[\r\n]+
-                } else if (j < n && j - i > 1) {
-                    i = j - 1; // \s+(?!\S)
+                if (last_nl_end != std::string::npos) {
+                    pos = last_nl_end; // \s*[\r\n]+
+                } else if (j < n && cnt > 1) {
+                    pos = prev_pos; // \s+(?!\S)
                 } else {
-                    i = j; // \s+
+                    pos = j; // \s+
                 }
-                bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
                 continue;
             }
 
             // Fallback single codepoint
-            ++i;
-            bpe_encode_chunk(seg.substr(offs[start], offs[i] - offs[start]), out);
+            pos = p1;
+            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
         }
     }
 };
