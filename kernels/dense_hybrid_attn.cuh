@@ -1962,15 +1962,16 @@ void dense_swa_prefill_tc_kernel(
             pa[ks][2] = dense_attn_detail::pack_f2_bf162_u32(p10, p11);
             pa[ks][3] = dense_attn_detail::pack_f2_bf162_u32(p12, p13);
         }
+        // Unconditional warp shuffles (CRITICAL when gqa < 16: any_lo/any_hi can diverge across g=0..7!)
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
         if (any_lo) {
-            ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
-            ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
             l_lo = l_lo * al_lo + ps_lo;
             m_lo = mn_lo;
         }
         if (any_hi) {
-            ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
-            ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
             l_hi = l_hi * al_hi + ps_hi;
             m_hi = mn_hi;
         }
@@ -2369,15 +2370,16 @@ void dense_global_prefill_tc_kernel(
             pa[ks][2] = dense_attn_detail::pack_f2_bf162_u32(p10, p11);
             pa[ks][3] = dense_attn_detail::pack_f2_bf162_u32(p12, p13);
         }
+        // Unconditional warp shuffles (CRITICAL when gqa < 16: any_lo/any_hi can diverge across g=0..7!)
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
         if (any_lo) {
-            ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
-            ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
             l_lo = l_lo * al_lo + ps_lo;
             m_lo = mn_lo;
         }
         if (any_hi) {
-            ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
-            ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
             l_hi = l_hi * al_hi + ps_hi;
             m_hi = mn_hi;
         }

@@ -1003,6 +1003,7 @@ public:
 
     ~DenseHybridRunner() override {
         stop_background_warmup();
+        if (st_main_) cudaStreamSynchronize(st_main_);
         if (spec_round_graph_exec_) cudaGraphExecDestroy(spec_round_graph_exec_);
         if (spec_round_graph_) cudaGraphDestroy(spec_round_graph_);
         if (decode_graph_t1_mapped_exec_) cudaGraphExecDestroy(decode_graph_t1_mapped_exec_);

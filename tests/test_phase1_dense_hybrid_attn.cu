@@ -606,6 +606,130 @@ void test_global_nope_tc_t16_t128_and_graph(
     printf("  [PASS] 10x CUDA Graph Determinism (%s T=128 & T=16 -> diff_bits == 0)\n", label);
 }
 
+// ----------------------------------------------------------------------------
+// Regression test for small-GQA (`4Q/2KV`, `gqa=2`) + `swa_window=16` + odd `T`
+// (divergent causal/SWA rows inside a single m16 warp — catches any warp-sync deadlock!)
+// ----------------------------------------------------------------------------
+void test_small_gqa_4q2kv_swa16_and_global(uint32_t& rng) {
+    constexpr int Hq = 4, Hkv = 2, D = 128, W = 16;
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+
+    // 1. SWA-16: T1=37 (>32, partial warp + diagonal SWA divergence) + T2=17 (<=32 wraparound) + 2x T=1
+    {
+        constexpr int T1 = 37, T2 = 17, S_total = T1 + T2 + 2;
+        std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+        for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+        std::vector<double> ref_all;
+        cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, ref_all);
+
+        optc::StaticVramArena arena(16ULL << 20);
+        auto* d_qkvg   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+        auto* d_q      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        auto* d_kchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+        auto* d_vchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+        auto* d_kring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_vring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+        auto* d_out    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        auto* d_pm     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_pl     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+        auto* d_po     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+        auto* d_pos    = arena.alloc_typed<int32_t>(S_total);
+
+        std::vector<int32_t> h_pos(S_total);
+        for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+        OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemset(d_kring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+        OPTC_CK(cudaMemset(d_vring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg, d_q, d_kchunk, d_vchunk, d_kring, d_vring, d_out, d_pm, d_pl, d_po,
+            d_pos, T1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg + static_cast<size_t>(T1) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+            d_out + static_cast<size_t>(T1) * C_q, d_pm, d_pl, d_po,
+            d_pos + T1, T2, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+        for (int p = T1 + T2; p < S_total; ++p) {
+            optc::kernels::launch_dense_swa_attn(
+                d_qkvg + static_cast<size_t>(p) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+                d_out + static_cast<size_t>(p) * C_q, d_pm, d_pl, d_po,
+                d_pos + p, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+        }
+        OPTC_CK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+        OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        check_attn_parity(got_all, ref_all, 0.008, 0.99995, "swa_4Q2KV_W16_T37+T17+T1_odd_gqa");
+    }
+
+    // 2. Global NoPE (BF16, K8V8, K4V4): T1=19 (>16 partial warp) + T2=37 (multi-tile divergent) + T=1
+    const optc::kernels::DenseKvMode modes[3] = {
+        optc::kernels::DENSE_KV_BF16, optc::kernels::DENSE_KV_K8V8, optc::kernels::DENSE_KV_K4V4
+    };
+    const double l2_lim[3]  = {0.008, 0.030, 0.300};
+    const double cos_lim[3] = {0.99995, 0.99950, 0.95000};
+    const char*  names[3]   = {"global_4Q2KV_BF16_T19+T37+T1", "global_4Q2KV_K8V8_T19+T37+T1", "global_4Q2KV_K4V4_T19+T37+T1"};
+
+    for (int m = 0; m < 3; ++m) {
+        constexpr int T1 = 19, T2 = 37, S_total = T1 + T2 + 1;
+        constexpr int P = 1;
+        std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+        for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+        std::vector<double> ref_all;
+        cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, 0, false, 0.0f, 3.87f, 1e-5f, ref_all);
+
+        optc::StaticVramArena arena(16ULL << 20);
+        auto* d_qkvg = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+        auto* d_q    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        auto* d_out  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+        __nv_bfloat16* d_k_bf16 = nullptr;
+        __nv_bfloat16* d_v_bf16 = nullptr;
+        uint32_t*      d_kv_q   = nullptr;
+        float*         d_kv_sc  = nullptr;
+        if (modes[m] == optc::kernels::DENSE_KV_BF16) {
+            d_k_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+            d_v_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+        } else if (modes[m] == optc::kernels::DENSE_KV_K8V8) {
+            d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 256);
+            d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+        } else {
+            d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 128);
+            d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+        }
+        const int S_sp = optc::kernels::kDenseAttnGlobalSplits;
+        auto* d_pm  = arena.alloc_typed<float>(static_cast<size_t>(Hq) * S_sp);
+        auto* d_pl  = arena.alloc_typed<float>(static_cast<size_t>(Hq) * S_sp);
+        auto* d_po  = arena.alloc_typed<float>(static_cast<size_t>(Hq) * S_sp * D);
+        auto* d_pt  = arena.alloc_typed<int32_t>(P);
+        auto* d_pos = arena.alloc_typed<int32_t>(S_total);
+        const int32_t h_pt[P] = {0};
+        std::vector<int32_t> h_pos(S_total);
+        for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+        OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_pt,   h_pt,          P * sizeof(int32_t), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        optc::kernels::launch_dense_global_nope_attn(
+            d_qkvg, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc, d_out, d_pm, d_pl, d_po,
+            d_pt, d_pos, T1, Hq, Hkv, modes[m], true, 3.87f, 1e-5f);
+        optc::kernels::launch_dense_global_nope_attn(
+            d_qkvg + static_cast<size_t>(T1) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+            d_out + static_cast<size_t>(T1) * C_q, d_pm, d_pl, d_po,
+            d_pt, d_pos + T1, T2, Hq, Hkv, modes[m], true, 3.87f, 1e-5f);
+        optc::kernels::launch_dense_global_nope_attn(
+            d_qkvg + static_cast<size_t>(T1 + T2) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+            d_out + static_cast<size_t>(T1 + T2) * C_q, d_pm, d_pl, d_po,
+            d_pt, d_pos + T1 + T2, 1, Hq, Hkv, modes[m], true, 3.87f, 1e-5f);
+        OPTC_CK(cudaDeviceSynchronize());
+
+        std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+        OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+        check_attn_parity(got_all, ref_all, l2_lim[m], cos_lim[m], names[m]);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -620,6 +744,7 @@ int main() {
     test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_BF16, rng, 0.008, 0.99995, "global_tc_BF16_T128+T16");
     test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K8V8, rng, 0.030, 0.99950, "global_tc_K8V8_T128+T16");
     test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_tc_K4V4_T128+T16");
+    test_small_gqa_4q2kv_swa16_and_global(rng);
 
     printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");
     return 0;
