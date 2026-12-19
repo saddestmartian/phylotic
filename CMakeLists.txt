@@ -21,6 +21,7 @@ add_executable(phylotic-server
     src/phylotic_server.cpp
     src/runners/runner_factory.cpp
     src/runners/qwen4_runner.cu
+    src/runners/dense_hybrid_runner.cu
 )
 
 set_target_properties(phylotic-server PROPERTIES
@@ -176,6 +177,26 @@ if(PHYLOTIC_BUILD_TESTS)
     )
     set_tests_properties(py_pack_jane_selftest PROPERTIES LABELS "cpu")
 
+    add_test(NAME py_pack_muse_jane_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_muse_jane.py" --self-test
+    )
+    set_tests_properties(py_pack_muse_jane_selftest PROPERTIES LABELS "cpu")
+
+    add_test(NAME py_gen_mini_muse_jane_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_jane.py" --self-test
+    )
+    set_tests_properties(py_gen_mini_muse_jane_selftest PROPERTIES LABELS "cpu")
+
+    add_test(NAME py_pack_muse_dflash2_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_muse_dflash2.py" --self-test
+    )
+    set_tests_properties(py_pack_muse_dflash2_selftest PROPERTIES LABELS "cpu")
+
+    add_test(NAME py_gen_mini_muse_dflash2_selftest
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_dflash2.py" --self-test
+    )
+    set_tests_properties(py_gen_mini_muse_dflash2_selftest PROPERTIES LABELS "cpu")
+
     add_test(NAME py_pack_ple_df11_selftest
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_ple_df11.py" --self-test
     )
@@ -209,18 +230,23 @@ if(PHYLOTIC_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/include/optc/*.hpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/kernels/*.cuh"
         )
-        set(_ptxas_nvcc_args
+        set(_ptxas_nvcc_common_args
             "-O3" "-std=c++20" "-arch=sm_${CUDA_ARCH}" "--use_fast_math" "-Xptxas=-v"
             "-ccbin" "${CMAKE_CXX_COMPILER}"
             "-I${CMAKE_CURRENT_SOURCE_DIR}/include"
             "-I${CMAKE_CURRENT_SOURCE_DIR}/kernels"
         )
         if(MSVC)
-            list(APPEND _ptxas_nvcc_args "-Xcompiler" "/MT /EHsc /utf-8 /bigobj")
+            list(APPEND _ptxas_nvcc_common_args "-Xcompiler" "/MT /EHsc /utf-8 /bigobj")
         endif()
-        list(APPEND _ptxas_nvcc_args
+        set(_ptxas_nvcc_args ${_ptxas_nvcc_common_args}
             "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/qwen4_runner.cu"
             "-o" "${CMAKE_BINARY_DIR}/phylotic_ptxas_probe.o"
+        )
+        set(PHYLOTIC_PTXAS_DENSE_HYBRID_LOG "${CMAKE_BINARY_DIR}/ptxas_dense_hybrid.log")
+        set(_ptxas_dense_hybrid_args ${_ptxas_nvcc_common_args}
+            "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/dense_hybrid_runner.cu"
+            "-o" "${CMAKE_BINARY_DIR}/phylotic_ptxas_dense_hybrid_probe.o"
         )
         add_custom_command(
             OUTPUT "${PHYLOTIC_PTXAS_LOG}"
@@ -235,7 +261,23 @@ if(PHYLOTIC_BUILD_TESTS)
             COMMENT "Capturing nvcc -Xptxas=-v report -> ${PHYLOTIC_PTXAS_LOG}"
             VERBATIM
         )
-        add_custom_target(phylotic_ptxas_report ALL DEPENDS "${PHYLOTIC_PTXAS_LOG}")
+        add_custom_command(
+            OUTPUT "${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+            COMMAND ${Python3_EXECUTABLE} -c
+                "import pathlib, subprocess, sys; log = pathlib.Path(sys.argv[1]); log.parent.mkdir(parents=True, exist_ok=True); r = subprocess.run(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace'); log.write_text(r.stdout, encoding='utf-8'); (sys.stderr.write(r.stdout) if r.returncode != 0 else None); sys.exit(r.returncode)"
+                "${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+                "${CMAKE_CUDA_COMPILER}"
+                ${_ptxas_dense_hybrid_args}
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/dense_hybrid_runner.cu"
+                ${PHYLOTIC_PTXAS_HEADERS}
+            COMMENT "Capturing nvcc -Xptxas=-v report (dense_hybrid_runner) -> ${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+            VERBATIM
+        )
+        add_custom_target(phylotic_ptxas_report ALL DEPENDS
+            "${PHYLOTIC_PTXAS_LOG}"
+            "${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+        )
 
         add_test(NAME ptxas_spill_smem_gate
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
@@ -245,7 +287,19 @@ if(PHYLOTIC_BUILD_TESTS)
                 --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(ptxas_spill_smem_gate PROPERTIES
-            LABELS "gpu"
+            LABELS "cpu;gpu"
+            RUN_SERIAL TRUE
+        )
+
+        add_test(NAME ptxas_dense_hybrid_spill_smem_gate
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
+                --check "${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+                --budgets "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/ptxas_budgets.json"
+                --check-dynamic-smem-audit
+                --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(ptxas_dense_hybrid_spill_smem_gate PROPERTIES
+            LABELS "cpu;gpu"
             RUN_SERIAL TRUE
         )
     endif()
@@ -258,9 +312,12 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_add_cuda_test(test_wave_z2_defect_kidx tests/test_wave_z2_defect_kidx.cu)
     phylotic_add_cuda_test(test_wave_z3_outgraph_gdn_pack tests/test_wave_z3_outgraph_gdn_pack.cu)
     phylotic_add_cuda_test(test_qsa_k4v4 tests/test_qsa_k4v4.cu)
+    phylotic_add_cuda_test(test_phase1_nvfp4_dense tests/test_phase1_nvfp4_dense.cu)
+    phylotic_add_cuda_test(test_phase1_dense_hybrid_attn tests/test_phase1_dense_hybrid_attn.cu)
+    phylotic_add_cuda_test(test_phase1b_dflash2 tests/test_phase1b_dflash2.cu)
 
     # =========================================================================
-    # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Test (Checks 1-11)
+    # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Tests (Checks 1-11)
     # =========================================================================
     add_test(NAME gen_mini_jane_fixture
         COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_jane.py"
@@ -284,5 +341,52 @@ if(PHYLOTIC_BUILD_TESTS)
         LABELS "gpu"
         RUN_SERIAL TRUE
         ENVIRONMENT_MODIFICATION "OPTC_USE_GDN_AB_T1_Y1=unset:"
+    )
+
+    add_test(NAME gen_mini_muse_jane_fixture
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_jane.py"
+            --output "${CMAKE_BINARY_DIR}/test_tmp/muse_mini.jane"
+            --verify
+    )
+    set_tests_properties(gen_mini_muse_jane_fixture PROPERTIES
+        FIXTURES_SETUP mini_muse_jane_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME phylotic_smoke_muse_mini_gpu
+        COMMAND $<TARGET_FILE:phylotic-server>
+            --smoke-self-test
+            --model "${CMAKE_BINARY_DIR}/test_tmp/muse_mini.jane"
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_muse_tokenizer.json"
+    )
+    set_tests_properties(phylotic_smoke_muse_mini_gpu PROPERTIES
+        FIXTURES_REQUIRED mini_muse_jane_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME gen_mini_muse_dflash2_fixture
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_muse_dflash2.py"
+            --output "${CMAKE_BINARY_DIR}/test_tmp/muse_mini_dflash2.jane"
+            --verify
+    )
+    set_tests_properties(gen_mini_muse_dflash2_fixture PROPERTIES
+        FIXTURES_SETUP mini_muse_dflash2_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME phylotic_smoke_muse_mini_dflash2_gpu
+        COMMAND $<TARGET_FILE:phylotic-server>
+            --smoke-self-test
+            --model "${CMAKE_BINARY_DIR}/test_tmp/muse_mini.jane"
+            --drafter "${CMAKE_BINARY_DIR}/test_tmp/muse_mini_dflash2.jane"
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_muse_tokenizer.json"
+    )
+    set_tests_properties(phylotic_smoke_muse_mini_dflash2_gpu PROPERTIES
+        FIXTURES_REQUIRED "mini_muse_jane_fixture;mini_muse_dflash2_fixture"
+        LABELS "gpu"
+        RUN_SERIAL TRUE
     )
 endif()

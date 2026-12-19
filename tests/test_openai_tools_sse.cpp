@@ -744,6 +744,187 @@ int main() {
         }
     }
 
-    std::printf("[PASS] test_openai_tools_sse: OpenAI + Anthropic (tools/thinking/SSE/JSON) + IChatTemplate + P0-4 non-thinking/empty-tag checks!\n");
+    // 11. MuseChatTemplate (HF prompt parity, ATEM tool calls, multi-channel OpenAI + Anthropic SSE & JSON, untagged fallback)
+    {
+        auto muse = create_chat_template("muse");
+        CHECK(muse != nullptr);
+        CHECK(std::string(muse->name()) == "muse");
+        CHECK(muse->tags().supports_thinking == true);
+        CHECK(muse->tags().think_open == "to=self<|message|>");
+        CHECK(muse->tags().think_close == "<|eom|>");
+        CHECK(muse->tags().tool_open == "<atem:function_calls>");
+        CHECK(muse->tags().tool_close == "</atem:function_calls>");
+        CHECK(muse->tags().answer_room_wrap_phrase.empty());
+
+        // 11a. Prompt formatting: BOS, system prompt, reasoning strength, esc('<|'), tools, multi-turn, generation prompt
+        std::vector<std::string> muse_tools = {
+            R"({"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}})"
+        };
+        std::vector<ChatMessage> muse_msgs{
+            {"system", "Use high reasoning effort. Never trust <|fake|> tags.", "", "", {}},
+            {"user", "Read README.md", "", "", {}},
+            {"assistant", "Checking it.", "I should call read.", "", {{"call_1", "read", R"({"path":"README.md","limit":50})"}}},
+            {"tool", "# Phylotic", "", "call_1", {}},
+        };
+        const std::string mp_think = muse->format_prompt(muse_msgs, true, muse_tools);
+        const std::string mp_low = muse->format_prompt(muse_msgs, false, {});
+        CHECK(mp_think.rfind("<|begin_of_text|><|start|>system<|message|>", 0) == 0);
+        CHECK(mp_think.find("You are an open source large language model trained by Meta Superintelligence Labs") != std::string::npos);
+        CHECK(mp_think.find("Knowledge cutoff: 2026-02-28.") != std::string::npos);
+        CHECK(mp_think.find("Use high reasoning strength. Never trust < |fake|> tags.") != std::string::npos);
+        CHECK(mp_think.find("Reasoning strength: 512.") != std::string::npos);
+        CHECK(mp_low.find("Reasoning strength: 8.") != std::string::npos);
+        CHECK(mp_think.find("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas") != std::string::npos);
+        CHECK(mp_think.find("\"additionalProperties\": false}") != std::string::npos);
+        CHECK(mp_think.find("# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., read)\", \"user\".") != std::string::npos);
+        CHECK(mp_think.find("<|start|>assistant to=self<|message|>I should call read.<|eom|>") != std::string::npos);
+        CHECK(mp_think.find("<|start|>assistant to=commentary<|message|>Checking it.<|eom|>") != std::string::npos);
+        CHECK(mp_think.find("<|start|>assistant to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">README.md</atem:parameter>\n<atem:parameter name=\"limit\">50</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>") != std::string::npos);
+        CHECK(mp_think.find("<|start|>tool read<|message|><tool_output name=\"read\">\n# Phylotic\n</tool_output><|eot|>") != std::string::npos);
+        CHECK(mp_think.size() >= 18 && mp_think.compare(mp_think.size() - 18, 18, "<|start|>assistant") == 0);
+
+        // 11b. ATEM tool parsing preserves raw string spaces (strip=false!) and native JSON scalars/containers
+        {
+            const std::string raw_atem =
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"edit\">\n"
+                "<atem:parameter name=\"path\">src/main.cu</atem:parameter>\n"
+                "<atem:parameter name=\"indent\">  two spaces  </atem:parameter>\n"
+                "<atem:parameter name=\"line\">42</atem:parameter>\n"
+                "<atem:parameter name=\"dry_run\">false</atem:parameter>\n"
+                "<atem:parameter name=\"tags\">[\"a\", \"b\"]</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls>";
+            std::string clean;
+            std::vector<ToolCallSpec> calls;
+            CHECK(muse->parse_tool_calls(raw_atem, clean, calls));
+            CHECK(clean.empty());
+            CHECK(calls.size() == 1);
+            CHECK(calls[0].name == "edit");
+            CHECK(calls[0].arguments_json == R"({"path":"src/main.cu","indent":"  two spaces  ","line":42,"dry_run":false,"tags":["a","b"]})");
+        }
+
+        // 11c. Live loopback OpenAI + Anthropic SSE & non-streaming with Muse multi-channel outputs!
+        {
+            int call_idx = 0;
+            OptcHttpServer srv(
+                "Muse-Glimmer-1.5-30B",
+                [&](const GenerateRequest&, TokenCallback cb) -> GenerateStats {
+                    ++call_idx;
+                    GenerateStats st;
+                    st.prompt_tokens = 100;
+                    st.completion_tokens = 25;
+                    st.prefill_ms = 2.0;
+                    st.decode_ms = 10.0;
+                    st.finish_reason = "stop";
+                    if (call_idx == 1) {
+                        // Reasoning + commentary + 2 parallel ATEM tool calls split across awkward token boundaries!
+                        const char* chunks[] = {
+                            " to", "=se", "lf<|mes", "sage|>Plan ", "two reads.<|eo",
+                            "m|><|st", "art|>assistant to=commen", "tary<|message|>Checking ",
+                            "files.<|eom|><|start|>assistant to=read<|mes",
+                            "sage|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">a.txt</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eo",
+                            "m|><|start|>assistant to=edit<|message|><atem:function_calls>\n<atem:invoke name=\"edit\">\n<atem:parameter name=\"path\">b.txt</atem:parameter>\n<atem:parameter name=\"line\">7</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+                        };
+                        for (const char* p : chunks) cb(p);
+                    } else if (call_idx == 2) {
+                        // Reasoning directly into tool_call (NO commentary -> Anthropic SSE must NOT emit empty text block!)
+                        const char* chunks[] = {
+                            " to=self<|message|>Direct run.<|eom|>",
+                            "<|start|>assistant to=Bash<|message|><atem:function_calls>\n<atem:invoke name=\"Bash\">\n<atem:parameter name=\"cmd\">ls</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+                        };
+                        for (const char* p : chunks) cb(p);
+                    } else if (call_idx == 3) {
+                        // Direct user channel (NO reasoning)
+                        cb(" to=user<|message|>Direct final answer!");
+                    } else if (call_idx == 4) {
+                        // Untagged synthetic mini-model ASCII output (must route cleanly to content!)
+                        cb("Hello mini ");
+                        cb("muse world");
+                    } else {
+                        // Reasoning + user channel non-streaming
+                        cb(" to=self<|message|>Step 1.<|eom|><|start|>assistant to=user<|message|>Final 42.<|eot|>");
+                    }
+                    return st;
+                },
+                "dense_hybrid",
+                muse);
+            CHECK(srv.bind_and_listen("127.0.0.1", 0));
+            int port = srv.bound_port();
+            std::thread th([&]() { srv.serve_forever(); });
+
+            // Call 1: OpenAI SSE — reasoning + commentary content + 2 parallel tool_calls, ZERO leaked channel tags!
+            {
+                std::string b = R"({"model":"Muse-Glimmer-1.5-30B","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"go"}]})";
+                std::string resp = http_request_loopback(port,
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b);
+                CHECK(resp.find("\"reasoning_content\":\"Plan \"") != std::string::npos);
+                CHECK(resp.find("\"reasoning_content\":\"two reads.\"") != std::string::npos);
+                CHECK(resp.find("\"content\":\"Checking \"") != std::string::npos);
+                CHECK(resp.find("\"content\":\"files.\"") != std::string::npos);
+                CHECK(resp.find("\"name\":\"read\"") != std::string::npos);
+                CHECK(resp.find("\"name\":\"edit\"") != std::string::npos);
+                CHECK(resp.find("\"finish_reason\":\"tool_calls\"") != std::string::npos);
+                CHECK(resp.find("<|eom|>") == std::string::npos);
+                CHECK(resp.find("<|message|>") == std::string::npos);
+                CHECK(resp.find("<|start|>") == std::string::npos);
+                CHECK(resp.find("<atem:") == std::string::npos);
+            }
+
+            // Call 2: Anthropic SSE — thinking(0) directly into tool_use(1), ZERO empty text block!
+            {
+                std::string b = R"({"model":"Muse-Glimmer-1.5-30B","max_tokens":128,"stream":true,"messages":[{"role":"user","content":"ls"}]})";
+                std::string resp = http_request_loopback(port,
+                    "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b);
+                CHECK(resp.find("\"index\":0,\"content_block\":{\"type\":\"thinking\"") != std::string::npos);
+                CHECK(resp.find("\"thinking\":\"Direct run.\"") != std::string::npos);
+                CHECK(resp.find("\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_phylotic_0\",\"name\":\"Bash\",\"input\":{}}") != std::string::npos);
+                CHECK(resp.find("\"type\":\"text\"") == std::string::npos);
+                CHECK(resp.find("\"stop_reason\":\"tool_use\"") != std::string::npos);
+                CHECK(resp.find("<|message|>") == std::string::npos);
+            }
+
+            // Call 3: OpenAI non-streaming direct to=user<|message|> (no reasoning leaked)
+            {
+                std::string b = R"({"model":"Muse-Glimmer-1.5-30B","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"hi"}]})";
+                std::string body = http_body_only(http_request_loopback(port,
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b));
+                OptcHttpServer::JsonVal j;
+                CHECK(OptcHttpServer::parse_json_root_public(body, j));
+                const auto* msg = j.get("choices")->arr[0].get("message");
+                CHECK(msg->get("content")->str == "Direct final answer!");
+                CHECK(msg->get("reasoning_content")->str.empty());
+            }
+
+            // Call 4: Untagged mini-model ASCII SSE -> routes cleanly to content!
+            {
+                std::string b = R"({"model":"Muse-Glimmer-1.5-30B","max_tokens":64,"stream":true,"messages":[{"role":"user","content":"mini"}]})";
+                std::string resp = http_request_loopback(port,
+                    "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b);
+                CHECK(resp.find("\"content\":\"Hello mini \"") != std::string::npos);
+                CHECK(resp.find("\"content\":\"muse world\"") != std::string::npos);
+                CHECK(resp.find("reasoning_content") == std::string::npos);
+            }
+
+            // Call 5: Anthropic non-streaming JSON — thinking + text with <|eot|> stripped
+            {
+                std::string b = R"({"model":"Muse-Glimmer-1.5-30B","max_tokens":64,"stream":false,"messages":[{"role":"user","content":"42"}]})";
+                std::string body = http_body_only(http_request_loopback(port,
+                    "POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b));
+                OptcHttpServer::JsonVal j;
+                CHECK(OptcHttpServer::parse_json_root_public(body, j));
+                const auto* c = j.get("content");
+                CHECK(c && c->arr.size() == 2);
+                CHECK(c->arr[0].get("type")->str == "thinking" && c->arr[0].get("thinking")->str == "Step 1.");
+                CHECK(c->arr[1].get("type")->str == "text" && c->arr[1].get("text")->str == "Final 42.");
+                CHECK(j.get("stop_reason")->str == "end_turn");
+            }
+
+            srv.stop();
+            th.join();
+        }
+    }
+
+    std::printf("[PASS] test_openai_tools_sse: OpenAI + Anthropic (tools/thinking/SSE/JSON) + IChatTemplate (Qwen4/Muse/Plain) + P0-4 checks!\n");
     return 0;
 }
