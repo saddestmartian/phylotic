@@ -2915,12 +2915,13 @@ void mxf4_dense_gemv_t1_t2_kernel(
 //   - Fires chunk-0 LDG.256 weights at cycle 0 BEFORE cooperative X BF16->FP16 staging!
 //   - Converts X ONCE per CTA across WARPS * ROWS_PER_WP rows (4..16x fewer BF16->FP16 converts!)
 //   - 0-bank-conflict LDS.128 layout `sh_x[chunk][g4][half][lane]` (4 KB for K=2048, 8 KB for K=4096!)
+// Wave Z4b HC-1-PDL: default MoE-only (`OPTC_Z4B_PRODUCER_OUT_PDL=1`, -7.1 us, 0-bit exact);
+// set `OPTC_Z4B_PRODUCER_OUT_PDL=2` to also enable opt-in MXF4/FP8 o_proj outgoing PDL.
 inline bool optc_mxf4_z4b_producer_out_pdl() noexcept {
     static const bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_Z4B_PRODUCER_OUT_PDL");
-        if (!v || !*v) return true;
-        return !(v[0] == '0' && v[1] == '\0') &&
-               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+        if (!v || !*v) return false;
+        return std::atoi(v) >= 2;
     }();
     return enabled;
 }

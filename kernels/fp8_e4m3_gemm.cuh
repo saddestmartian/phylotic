@@ -962,9 +962,14 @@ void fp8_e4m3_gemv_t1_t2_k512_kernel(
     }
 }
 
-// Wave Z4b HC-1-PDL kill-switch (`OPTC_Z4B_PRODUCER_OUT_PDL`, default ON)
+// Wave Z4b HC-1-PDL: default MoE-only (`OPTC_Z4B_PRODUCER_OUT_PDL=1`, -7.1 us, 0-bit exact);
+// set `OPTC_Z4B_PRODUCER_OUT_PDL=2` to also enable opt-in MXF4/FP8 o_proj outgoing PDL.
 inline bool optc_fp8_z4b_producer_out_pdl() noexcept {
-    static const bool enabled = optc_fp8_env_flag("OPTC_Z4B_PRODUCER_OUT_PDL", true);
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_Z4B_PRODUCER_OUT_PDL");
+        if (!v || !*v) return false;
+        return std::atoi(v) >= 2;
+    }();
     return enabled;
 }
 
