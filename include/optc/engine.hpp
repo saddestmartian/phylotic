@@ -2359,7 +2359,7 @@ public:
 #endif
     double    z4s_ema_t1_us_ = 2100.0;
     double    z4s_ema_spec_us_[65] = {};
-    int       z4s_hybrid_spin_margin_us_ = 350;
+    int       z4s_hybrid_spin_margin_us_ = 15000;
     uint64_t  z4s_hybrid_step_count_ = 0;
     // Wave G2b: Zero-copy mapped TargetTopKDist[64] for Single-Sync t>0 Speculative Verify!
     kernels::TargetTopKDist* h_topk_dist_mapped = nullptr;
@@ -2476,9 +2476,10 @@ public:
     bool     use_z4a_decode_mapped_in   = true;  // OPTC_Z4A_DECODE_MAPPED_IN: extend zero-copy mapped h_io_packed to decode_graphs[1..64] (Plain T=1 OutGraph!)
     bool     use_z3_draft_first         = false; // OPTC_Z3_DRAFT_FIRST: opt-in draft-first launch (default OFF; wins forced T=16, slight st_commit contention at tau=0.35)
     bool     use_gdn_prefill_graph_z3   = false; // OPTC_GDN_PREFILL_GRAPH_Z3: opt-in (default OFF: cuts gdn_idle 19.6->1.9ms, but +22.5ms SM contention cancels net 88K/512K wall)
-    bool     use_gdn_prefill_graph_z4s  = true;  // OPTC_GDN_PREFILL_GRAPH_Z4S: Wave Z4s W-2 single-stream serialized GDN prefill graph (T==gdn_tc_max_T, 0 SM clash!)
-    bool     use_z4s_hybrid_sync        = true;  // OPTC_Z4S_HYBRID_SYNC: Wave Z4s W-4 hybrid high-res sleep-then-spin on h_out_mapped (T==1, 0% CPU burn during sleep!)
-    bool     use_z4s_hybrid_sync_spec   = false; // OPTC_Z4S_HYBRID_SYNC_SPEC: Wave Z4s W-4 opt-in hybrid sleep-then-spin for T>=2 spec_verify
+    bool     use_gdn_prefill_graph_z4s  = false; // OPTC_GDN_PREFILL_GRAPH_Z4S: Wave Z4s W-2v2 opt-in NG-overlap GDN prefill graph (T==gdn_tc_max_T, Stage2 solo, Stage1||norm_gate)
+    bool     use_z4s_hybrid_sync        = true;  // OPTC_Z4S_HYBRID_SYNC: Wave Z4s W-4 pure 1T _mm_pause() spin on h_out_mapped (T==1, gated on DF11 spinners asleep!)
+    bool     use_z4s_hybrid_sync_force  = false; // OPTC_Z4S_HYBRID_SYNC_FORCE: opt-in force W-4 spin even when W-3=0 (diagnostic A/B)
+    bool     use_z4s_hybrid_sync_spec   = false; // OPTC_Z4S_HYBRID_SYNC_SPEC: Wave Z4s W-4 opt-in mapped-out spin for T>=2 spec_verify
     bool     use_z4s_l0_overlap_ple     = true;  // OPTC_Z4S_L0_OVERLAP_PLE: Wave Z4s W-3 Layer-0 overlapped 1T serial DF11 PLE + zero-copy mapped-wait dequant (T==1)
     bool     use_z4s_prio_draft_first   = false; // OPTC_Z4S_PRIO_DRAFT_FIRST: Wave Z4s W-5 opt-in stream priorities (st_main high, st_commit low) + n_commit<=4 draft-first
     int      z4s_draft_first_max_commit = 4;     // OPTC_Z4S_DRAFT_FIRST_MAX_COMMIT: max n_commit for W-5 gated draft-first
@@ -2644,10 +2645,11 @@ public:
         use_z4a_decode_mapped_in     = use_z3_mapped_in && optc_env_bool("OPTC_Z4A_DECODE_MAPPED_IN", true);
         use_z3_draft_first           = use_outgraph_z3 && optc_env_bool("OPTC_Z3_DRAFT_FIRST", false);
         use_gdn_prefill_graph_z3     = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z3",      false);
-        use_gdn_prefill_graph_z4s    = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z4S",     true);
+        use_gdn_prefill_graph_z4s    = optc_env_bool("OPTC_GDN_PREFILL_GRAPH_Z4S",     false);
         use_z4s_hybrid_sync          = optc_env_bool("OPTC_Z4S_HYBRID_SYNC",           true);
+        use_z4s_hybrid_sync_force    = optc_env_bool("OPTC_Z4S_HYBRID_SYNC_FORCE",     false);
         use_z4s_hybrid_sync_spec     = optc_env_bool("OPTC_Z4S_HYBRID_SYNC_SPEC",      false);
-        z4s_hybrid_spin_margin_us_   = std::max(0, optc_env_int("OPTC_Z4S_HYBRID_SPIN_MARGIN_US", 350));
+        z4s_hybrid_spin_margin_us_   = std::max(0, optc_env_int("OPTC_Z4S_HYBRID_SPIN_MARGIN_US", 15000));
         use_z4s_l0_overlap_ple       = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4S_L0_OVERLAP_PLE", true);
         use_z4s_prio_draft_first     = use_outgraph_z3 && optc_env_bool("OPTC_Z4S_PRIO_DRAFT_FIRST", false);
         z4s_draft_first_max_commit   = std::max(1, optc_env_int("OPTC_Z4S_DRAFT_FIRST_MAX_COMMIT", 4));
@@ -7420,6 +7422,48 @@ public:
                         }
                     };
 
+                    auto enqueue_gdn_ng_overlap_body = [&]() {
+                        // Wave Z4s W-2v2: Stage 2(sc) runs 100% SOLO on st_main (zero 68KB Stage1 || 42.75KB Stage2 SMEM clash!),
+                        // then ev_gdn_slot_free[next_slot] fires IMMEDIATELY after Stage 2(sc) so st_aux overlaps
+                        // conv1d(sc+1) + Stage 1(sc+1) concurrently ONLY with st_main's lightweight norm_gate(sc)!
+                        const int len0 = std::min(t_sub, T);
+                        auto* q0 = dQsaBuf;
+                        auto* k0 = q0 + static_cast<size_t>(len0) * C_k;
+                        auto* v0 = k0 + static_cast<size_t>(len0) * C_k;
+                        launch_conv_sub(0, len0, q0, k0, v0, st_main);
+                        OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                        launch_wy_phase(0, len0, 0, /*phase=S1*/1, st_main);
+
+                        for (int sc = 0; sc < n_sub; ++sc) {
+                            const int slot = sc & 1;
+                            const int t_off = sc * t_sub;
+                            const int len_sub = std::min(t_sub, T - t_off);
+
+                            if (sc > 0) {
+                                OPTC_CK(cudaStreamWaitEvent(st_main, ev_gdn_s1_done[slot], 0));
+                            }
+                            // Stage 2(sc) runs SOLO on st_main (100% SM/L2 ownership, 0 clash with Stage 1!)
+                            launch_wy_phase(t_off, len_sub, slot, /*phase=S2*/2, st_main);
+
+                            if (sc + 1 < n_sub) {
+                                const int next_slot = (sc + 1) & 1;
+                                const int next_off  = (sc + 1) * t_sub;
+                                const int next_len  = std::min(t_sub, T - next_off);
+                                auto* qn = dQsaBuf + static_cast<size_t>(next_slot) * gdn_qkv_slot_elems;
+                                auto* kn = qn + static_cast<size_t>(next_len) * C_k;
+                                auto* vn = kn + static_cast<size_t>(next_len) * C_k;
+                                // Signal AFTER Stage 2(sc) completes -> st_aux overlaps ONLY with norm_gate(sc)!
+                                OPTC_CK(cudaEventRecord(ev_gdn_slot_free[next_slot], st_main));
+                                OPTC_CK(cudaStreamWaitEvent(st_aux, ev_gdn_slot_free[next_slot], 0));
+                                launch_conv_sub(next_off, next_len, qn, kn, vn, st_aux);
+                                launch_wy_phase(next_off, next_len, next_slot, /*phase=S1*/1, st_aux);
+                                OPTC_CK(cudaEventRecord(ev_gdn_s1_done[next_slot], st_aux));
+                            }
+
+                            launch_wy_phase(t_off, len_sub, slot, /*phase=NG*/3, st_main);
+                        }
+                    };
+
                     auto enqueue_gdn_serial_body = [&]() {
                         for (int t_off = 0; t_off < T; t_off += t_sub) {
                             const int len_sub = std::min(t_sub, T - t_off);
@@ -7438,15 +7482,16 @@ public:
                         }
                     };
 
-                    // Wave Z4s (W-2) + Z3b: Capture ONLY full `T == gdn_tc_max_T` (e.g. 8192) chunks so remainder chunks never pay capture tax!
-                    // W-2 (`OPTC_GDN_PREFILL_GRAPH_Z4S`, default ON) captures the single-stream serialized sub-chunk loop (retaining the -17.7 ms
-                    // WDDM idle win with 0 ms Stage1||Stage2 SM/L2 clash; keeping lightweight gdn_ab on st_aux!).
+                    // Wave Z4s (W-2v2) + Z3b: Capture ONLY full `T == gdn_tc_max_T` (e.g. 8192) chunks so remainder chunks never pay capture tax!
+                    // W-2v2 (`OPTC_GDN_PREFILL_GRAPH_Z4S`, opt-in default OFF for final 88.8K A/B) captures `enqueue_gdn_ng_overlap_body`
+                    // (Stage2 solo on st_main, conv1d+Stage1 overlapped ONLY with norm_gate on st_aux).
                     const bool can_gdn_graph_z3  = use_gdn_prefill_graph_z3 && !body_capturing && use_gdn_overlap
                                                 && !canonical_prefix_invariant && (T >= 2048) && (T <= 65535) && (t_sub <= 16383)
                                                 && (gi < 64) && (T == gdn_tc_max_T);
                     const bool can_gdn_graph_z4s = use_gdn_prefill_graph_z4s && !can_gdn_graph_z3 && !body_capturing
                                                 && !canonical_prefix_invariant && (T >= 2048) && (T <= 65535) && (t_sub <= 16383)
                                                 && (gi < 64) && (T == gdn_tc_max_T);
+                    const bool z4s_use_ng_overlap = can_gdn_graph_z4s && use_gdn_overlap;
                     if (can_gdn_graph_z3 || can_gdn_graph_z4s) {
                         const uint64_t gflags = (use_dv16 ? 1ULL : 0ULL)
                                               | ((use_w3d_gdn_conv_v3 ? 1ULL : 0ULL) << 1)
@@ -7460,7 +7505,8 @@ public:
                                               | ((use_w2_prefill ? 1ULL : 0ULL) << 9)
                                               | ((mxf4_dense_1t ? 1ULL : 0ULL) << 10)
                                               | ((mxf4_dense_decode_2t ? 1ULL : 0ULL) << 11)
-                                              | ((can_gdn_graph_z3 ? 1ULL : 0ULL) << 12);
+                                              | ((can_gdn_graph_z3 ? 1ULL : 0ULL) << 12)
+                                              | ((z4s_use_ng_overlap ? 1ULL : 0ULL) << 13);
                         const uint64_t gkey = (static_cast<uint64_t>(gi & 63))
                                             | (static_cast<uint64_t>(T & 0xFFFF) << 6)
                                             | (static_cast<uint64_t>(t_sub & 0x3FFF) << 22)
@@ -7473,6 +7519,8 @@ public:
                             enqueue_gdn_ab_and_qkvz();
                             if (can_gdn_graph_z3) {
                                 enqueue_gdn_overlap_body();
+                            } else if (z4s_use_ng_overlap) {
+                                enqueue_gdn_ng_overlap_body();
                             } else {
                                 enqueue_gdn_serial_body();
                             }
@@ -13624,8 +13672,12 @@ public:
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool use_l0_overlap = use_graph && l0_overlap_valid;
         const bool out_mapped_graph = use_graph && decode_graph_mapped[T];
+        // Gate W-4 pure 1T spin on DF11 spinners being asleep (use_l0_overlap or no host_ple loaded) so
+        // 5 busy-spinning DF11 cores never collide with the spin thread (verified -19.4 us & 40.9->4.3 us spread!).
+        const bool df11_spinners_asleep = use_l0_overlap || !(host_ple && host_ple->is_loaded());
         const bool use_hybrid_sync = use_z4s_hybrid_sync && use_graph && out_mapped_graph
-                                  && (T == 1) && !fixed_origin_gdn && (h_out_mapped != nullptr);
+                                  && (T == 1) && !fixed_origin_gdn && (h_out_mapped != nullptr)
+                                  && (df11_spinners_asleep || use_z4s_hybrid_sync_force);
 
         bool out_mapped = false;
         std::chrono::steady_clock::time_point t_launch{};
