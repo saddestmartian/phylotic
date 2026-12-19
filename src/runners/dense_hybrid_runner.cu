@@ -43,6 +43,20 @@
 namespace optc {
 namespace {
 
+// Salvage #2 (`OPTC_MUSE_PREFILL_CHUNK`, default 1024): fills full `kGroupM=8` L2 waves on
+// `BM64` NVFP4 TC prefill and cuts 4K weight-read passes from 17x -> 5x (bounded by `max_ctx_` & VRAM cap!).
+inline int optc_muse_prefill_chunk_default() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_MUSE_PREFILL_CHUNK");
+        if (!v || !*v) return 1024;
+        const int parsed = std::atoi(v);
+        if (parsed < 32) return 32;
+        if (parsed > 1024) return 1024;
+        return parsed;
+    }();
+    return val;
+}
+
 // Lever M1-4 (`OPTC_MUSE_SPEC_GRAPH`, default ON):
 //   - Captured combined DFlash-2 Draft + Batched SWA Backup + Target T=B Verify CUDA Graph
 //   - Zero-copy mapped host I/O (`cudaHostAllocMapped` + `st.release.sys`) + pure 1T `_mm_pause()` spin wait
@@ -886,7 +900,9 @@ public:
         if (max_ctx_ < 512) max_ctx_ = 512;
         max_ctx_ = ((max_ctx_ + 511) / 512) * 512;
 
-        max_prefill_chunk_ = (cfg_.prefill_chunk_override > 0) ? cfg_.prefill_chunk_override : 256;
+        max_prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
+            ? cfg_.prefill_chunk_override
+            : optc_muse_prefill_chunk_default();
         if (max_prefill_chunk_ < 32) max_prefill_chunk_ = 32;
         if (max_prefill_chunk_ > 1024) max_prefill_chunk_ = 1024;
         if (max_prefill_chunk_ > max_ctx_) max_prefill_chunk_ = max_ctx_;
@@ -929,17 +945,24 @@ public:
         // Per-page bytes across ALL Global NoPE layers
         const size_t global_per_page_bytes = compute_global_kv_bytes_per_page();
 
-        // Scratch & activations budget
-        const size_t scratch_bytes = compute_scratch_bytes(max_prefill_chunk_);
-
-        // Respect free VRAM / --vram-mb ceiling, scaling max_ctx_ down safely if needed
+        // Respect free VRAM / --vram-mb ceiling, scaling prefill chunk (if default) & max_ctx_ down safely if needed
         size_t free_vram = 0, total_vram = 0;
         OPTC_CK(cudaMemGetInfo(&free_vram, &total_vram));
         const size_t vram_cap = (cfg_.vram_mb_override > 0)
             ? (static_cast<size_t>(cfg_.vram_mb_override) << 20)
             : ((free_vram > (1200ULL << 20)) ? (free_vram - (1200ULL << 20)) : (free_vram * 85 / 100));
 
-        const size_t base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
+        // Auto-shrink default prefill chunk (1024 -> 512 -> 256) when a tight --vram-mb cap leaves <1 Global KV page
+        size_t scratch_bytes = compute_scratch_bytes(max_prefill_chunk_);
+        size_t base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
+        if (cfg_.prefill_chunk_override <= 0) {
+            const size_t min_kv = (n_global_ > 0) ? global_per_page_bytes : 0ULL;
+            while (max_prefill_chunk_ > 256 && (base_fixed + min_kv) > vram_cap) {
+                max_prefill_chunk_ >>= 1;
+                scratch_bytes = compute_scratch_bytes(max_prefill_chunk_);
+                base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
+            }
+        }
         if (base_fixed > vram_cap) {
             throw std::runtime_error("DenseHybridRunner VRAM budget exceeded before KV pool: need " +
                                      std::to_string(base_fixed >> 20) + " MiB, cap " +

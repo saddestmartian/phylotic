@@ -2497,9 +2497,10 @@ inline void launch_dense_swa_attn(
                 QKV_G, Q_scratch, K_ring, V_ring, pos_ids, q_gamma, k_gamma,
                 1, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/1, rope_theta, eps);
         }
+        // Salvage #1: keep full S_SPLITS active (adaptive_splits=0) so RTX 5090's 170 SMs stay fed at short pos!
         dense_swa_decode_split_kernel<<<dim3(kDenseAttnSwaSplits, Hkv * q_grps, 1), 256, 0, stream>>>(
             Q_scratch, K_ring, V_ring, pos_ids, part_m, part_l, part_o,
-            1, Hq, Hkv, swa_window, kDenseAttnSwaSplits, scale, use_tc ? 1 : 0);
+            1, Hq, Hkv, swa_window, kDenseAttnSwaSplits, scale, /*adaptive_splits=*/0);
         dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, 1), 128, 0, stream>>>(
             part_m, part_l, part_o, gate_ptr, Attn_out,
             1, Hq, kDenseAttnSwaSplits, row_stride, gate_off);
@@ -2585,7 +2586,7 @@ inline void launch_dense_global_nope_attn(
         if (T <= 16) {
             dense_global_decode_split_bf16_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, K_pages_bf16, V_pages_bf16, page_table, pos_ids,
-                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, use_tc ? 1 : 0);
+                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
@@ -2605,7 +2606,7 @@ inline void launch_dense_global_nope_attn(
         if (T <= 16) {
             dense_global_decode_split_k8v8_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, KV_pages_q, KV_pages_sc, page_table, pos_ids,
-                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, use_tc ? 1 : 0);
+                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
@@ -2625,7 +2626,7 @@ inline void launch_dense_global_nope_attn(
         if (T <= 16) {
             dense_global_decode_split_k4v4_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
                 Q_scratch, KV_pages_q, KV_pages_sc, page_table, pos_ids,
-                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, use_tc ? 1 : 0);
+                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
             dense_attn_reduce_gate_kernel<true><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
                 part_m, part_l, part_o, gate_ptr, Attn_out,
                 T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
