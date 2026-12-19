@@ -23,7 +23,7 @@ where nvcc >nul 2>&1 || (
 :nvcc_ok
 if not exist build mkdir build
 
-echo [BUILD 1/4] Compiling CUDA TU src\runners\qwen4_runner.cu ^(sm_120a, -rdc=false, /MT^)...
+echo [BUILD 1/5] Compiling CUDA TU src\runners\qwen4_runner.cu ^(sm_120a, -rdc=false, /MT^)...
 "%NVCC%" -c -O3 -std=c++20 -arch=sm_120a --use_fast_math -Xptxas=-v ^
   -Xcompiler "/MT /EHsc /utf-8 /bigobj" ^
   -Iinclude -Ikernels ^
@@ -34,17 +34,28 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [BUILD 2/4] Compiling CPU TU src\phylotic_server.cpp ^(/MT, zero CUDA^)...
+echo [BUILD 2/5] Compiling CUDA TU src\runners\dense_hybrid_runner.cu ^(sm_120a, -rdc=false, /MT^)...
+"%NVCC%" -c -O3 -std=c++20 -arch=sm_120a --use_fast_math -Xptxas=-v ^
+  -Xcompiler "/MT /EHsc /utf-8 /bigobj" ^
+  -Iinclude -Ikernels ^
+  src\runners\dense_hybrid_runner.cu ^
+  -o build\dense_hybrid_runner.obj > build\ptxas_dense_hybrid.log 2>&1
+if errorlevel 1 (
+    type build\ptxas_dense_hybrid.log
+    exit /b 1
+)
+
+echo [BUILD 3/5] Compiling CPU TU src\phylotic_server.cpp ^(/MT, zero CUDA^)...
 cl /nologo /O2 /std:c++20 /EHsc /utf-8 /bigobj /MT /Iinclude /c src\phylotic_server.cpp /Fo:build\phylotic_server.obj
 if errorlevel 1 exit /b 1
 
-echo [BUILD 3/4] Compiling CPU TU src\runners\runner_factory.cpp ^(/MT, zero CUDA^)...
+echo [BUILD 4/5] Compiling CPU TU src\runners\runner_factory.cpp ^(/MT, zero CUDA^)...
 cl /nologo /O2 /std:c++20 /EHsc /utf-8 /bigobj /MT /Iinclude /c src\runners\runner_factory.cpp /Fo:build\runner_factory.obj
 if errorlevel 1 exit /b 1
 
-echo [BUILD 4/4] Linking build\phylotic-server.exe via nvcc ^(/MT^)...
+echo [BUILD 5/5] Linking build\phylotic-server.exe via nvcc ^(/MT^)...
 "%NVCC%" -Xcompiler "/MT" ^
-  build\phylotic_server.obj build\runner_factory.obj build\qwen4_runner.obj ^
+  build\phylotic_server.obj build\runner_factory.obj build\qwen4_runner.obj build\dense_hybrid_runner.obj ^
   -lcublas -lcudart -lws2_32 ^
   -o build\phylotic-server.exe
 if errorlevel 1 exit /b 1
@@ -52,5 +63,5 @@ if errorlevel 1 exit /b 1
 if exist tokenizer.json (
     build\phylotic-server.exe --smoke-self-test --tokenizer tokenizer.json
 ) else (
-    echo [BUILD OK] build\phylotic-server.exe built cleanly ^(ptxas log: build\ptxas_report.log^). Run with --smoke-self-test --tokenizer ^<path\to\tokenizer.json^> to self-test.
+    echo [BUILD OK] build\phylotic-server.exe built cleanly ^(ptxas logs: build\ptxas_report.log, build\ptxas_dense_hybrid.log^). Run with --smoke-self-test --tokenizer ^<path\to\tokenizer.json^> to self-test.
 )

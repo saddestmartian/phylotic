@@ -144,9 +144,8 @@ std::unique_ptr<IModelRunner> create_model_runner(
             return create_qwen4_runner(
                 cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
         case ArchFamily::DENSE_HYBRID:
-            throw std::runtime_error(
-                "Model architecture 'dense_hybrid' (ArchFamily::DENSE_HYBRID, model='" +
-                parsed_meta->shape.name + "') is not yet implemented in this build (scheduled for Phase 1)");
+            return create_dense_hybrid_runner(
+                cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
         case ArchFamily::NEMOCHONK_LATENT_MOE:
             throw std::runtime_error(
                 "Model architecture 'nemochonk_latent_moe' (ArchFamily::NEMOCHONK_LATENT_MOE, model='" +

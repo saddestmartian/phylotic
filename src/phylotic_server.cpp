@@ -313,7 +313,11 @@ static std::string auto_discover_tokenizer_path(
     return cfg.tok_path;
 }
 
-static int run_smoke_self_test(OptcHttpServer& srv, IModelRunner& runner, const RunnerInfo& rinfo) {
+static int run_smoke_self_test(
+    OptcHttpServer& srv,
+    IModelRunner& runner,
+    const RunnerInfo& rinfo,
+    const IChatTemplate& chat_tmpl) {
     const int p = srv.bound_port();
     const std::string& served_model_id = rinfo.model_id;
     printf("[SMOKE] Bound ephemeral loopback port %d (engine=%s) — running live HTTP/SSE checks...\n",
@@ -479,16 +483,21 @@ static int run_smoke_self_test(OptcHttpServer& srv, IModelRunner& runner, const 
                 fprintf(stderr, "FAIL presence/frequency penalty check!\n  P0: %s\n  P2: %s\n", rp0.c_str(), rp2.c_str());
                 return 1;
             }
-            // Answer-room wrap-up test: max_tokens=64 with enable_thinking=true MUST inject wrap phrase & emit non-empty `content`!
-            std::string bar = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Answer room wrap test\"}]}";
-            auto rar = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bar.size()) + "\r\n\r\n" + bar);
-            if (rar.find("200 OK") == std::string::npos ||
-                rar.find("I have thought about this long enough") == std::string::npos ||
-                rar.find("\"content\":\"\"") != std::string::npos) {
-                fprintf(stderr, "FAIL answer_room <think> wrap-up check! resp='%s'\n", rar.c_str());
-                return 1;
+            if (!chat_tmpl.tags().answer_room_wrap_phrase.empty()) {
+                // Answer-room wrap-up test: max_tokens=64 with enable_thinking=true MUST inject wrap phrase & emit non-empty `content`!
+                std::string bar = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Answer room wrap test\"}]}";
+                auto rar = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bar.size()) + "\r\n\r\n" + bar);
+                if (rar.find("200 OK") == std::string::npos ||
+                    rar.find("I have thought about this long enough") == std::string::npos ||
+                    rar.find("\"content\":\"\"") != std::string::npos) {
+                    fprintf(stderr, "FAIL answer_room <think> wrap-up check! resp='%s'\n", rar.c_str());
+                    return 1;
+                }
+                printf("  [PASS 10/11] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
+            } else {
+                printf("  [PASS 10/11] Quality Parity Rails (presence/frequency penalty active; <think> answer_room wrap N/A for '%s')\n",
+                       chat_tmpl.name());
             }
-            printf("  [PASS 10/11] Quality Parity Rails (presence/frequency penalty active + <think> answer_room wrap-up -> non-empty content)\n");
         }
 
         // Phase 0 Check 11: 10x `decode_graph_while` determinism (`diff_bits == 0` on identical KV state)!
@@ -610,7 +619,7 @@ int main(int argc, char** argv) {
         }
 
         if (cfg.smoke_test) {
-            return run_smoke_self_test(srv, *runner, rinfo);
+            return run_smoke_self_test(srv, *runner, rinfo, *chat_tmpl);
         }
 
         // P2-3: RAII guard ensures deferred background graph warmup thread is always cleanly stopped
