@@ -28,4 +28,12 @@ std::unique_ptr<IModelRunner> create_qwen4_runner(
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta& parsed_meta);
 
+// Dense-Hybrid CUDA runner entry point (implemented in `src/runners/dense_hybrid_runner.cu`, sm_120a -rdc=false).
+std::unique_ptr<IModelRunner> create_dense_hybrid_runner(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> tok,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> chat_tmpl,
+    const ParsedModelMeta& parsed_meta);
+
 } // namespace optc

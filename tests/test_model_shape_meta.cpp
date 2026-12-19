@@ -76,6 +76,13 @@ static bool shapes_equal(const ModelShape& a, const ModelShape& b) {
     if (std::fabs(a.rope_theta - b.rope_theta) > 1e-2f) return false;
     if (a.output_gate != b.output_gate) return false;
     if (a.hnorm_scope != b.hnorm_scope) return false;
+    if (std::fabs(a.rms_norm_eps - b.rms_norm_eps) > 1e-10f) return false;
+    if (std::fabs(a.post_norm_eps - b.post_norm_eps) > 1e-12f) return false;
+    if (a.sandwich_norms != b.sandwich_norms) return false;
+    if (a.embed_norm_scaleless != b.embed_norm_scaleless) return false;
+    if (std::fabs(a.qk_scale_factor - b.qk_scale_factor) > 1e-4f) return false;
+    if (std::fabs(a.output_multiplier - b.output_multiplier) > 1e-6f) return false;
+    if (std::fabs(a.final_logit_softcapping - b.final_logit_softcapping) > 1e-4f) return false;
     if (a.ple_layer_idx != b.ple_layer_idx) return false;
     if (a.ple_embed_dim != b.ple_embed_dim) return false;
     if (a.ple_conv_dilation != b.ple_conv_dilation) return false;
@@ -85,6 +92,8 @@ static bool shapes_equal(const ModelShape& a, const ModelShape& b) {
     if (a.drafter_hidden != b.drafter_hidden) return false;
     if (a.drafter_n_experts != b.drafter_n_experts) return false;
     if (a.tap_layers != b.tap_layers) return false;
+    if (a.bos_token_id != b.bos_token_id) return false;
+    if (a.pad_token_id != b.pad_token_id) return false;
     if (a.eos_token_ids != b.eos_token_ids) return false;
     if (a.expert_tier != b.expert_tier) return false;
     if (a.ple_store != b.ple_store) return false;
@@ -152,11 +161,13 @@ static void test_presets() {
         CHECK(fn.num_qsa_layers() == 12);
     }
 
-    // 3. Muse-Glimmer-30B (DENSE_HYBRID)
+    // 3. Muse-Glimmer-1.5-30B (DENSE_HYBRID — 100% verified ground-truth preset)
     {
         ModelShape mg = ModelShape::muse_glimmer_30b();
         CHECK(mg.arch_family == ArchFamily::DENSE_HYBRID);
-        CHECK(mg.norm_type == NormType::STANDARD_W);
+        CHECK(mg.tokenizer_type == "muse_bpe");
+        CHECK(mg.chat_template == "muse");
+        CHECK(mg.norm_type == NormType::ONE_PLUS_W);
         CHECK(mg.act_type == ActType::SWIGLU);
         CHECK(mg.n_layers == 52);
         CHECK(mg.hidden_size == 6656);
@@ -166,6 +177,7 @@ static void test_presets() {
         CHECK(mg.qsa_q_heads == 32);
         CHECK(mg.qsa_kv_heads == 2);
         CHECK(mg.qsa_head_dim == 128);
+        CHECK(mg.rope_rot_dim == 128);
         CHECK(std::fabs(mg.rope_theta - 500000.0f) < 1e-2f);
         CHECK(mg.hc_count == 1);
         CHECK(mg.hc_lowrank == 0);
@@ -176,6 +188,19 @@ static void test_presets() {
         CHECK(mg.idx_head_dim == 0);
         CHECK(mg.qk_norm_scaleless == true);
         CHECK(mg.attn_output_gate == true);
+        CHECK(mg.output_gate == OutputGateType::SIGMOID);
+        CHECK(std::fabs(mg.rms_norm_eps - 1e-5f) < 1e-10f);
+        CHECK(std::fabs(mg.post_norm_eps - 1e-8f) < 1e-12f);
+        CHECK(mg.sandwich_norms == true);
+        CHECK(mg.embed_norm_scaleless == true);
+        CHECK(std::fabs(mg.qk_scale_factor - 3.87f) < 1e-4f);
+        CHECK(std::fabs(mg.output_multiplier - 0.19611613513818404f) < 1e-6f);
+        CHECK(std::fabs(mg.final_logit_softcapping - 20.0f) < 1e-4f);
+        CHECK(mg.bos_token_id == 200000);
+        CHECK(mg.pad_token_id == 200018);
+        CHECK((mg.eos_token_ids == std::vector<int32_t>{200001, 200008}));
+        CHECK(mg.dense_quant == QuantFormat::NVFP4_UE4M3_G16);
+        CHECK(mg.lm_head_quant == QuantFormat::NVFP4_UE4M3_G16);
         CHECK((mg.tap_layers == std::vector<int>{1, 13, 25, 37, 49}));
         CHECK(mg.num_swa_layers() == 39);
         CHECK(mg.num_global_nope_layers() == 13);
@@ -288,8 +313,33 @@ static void test_negative_validate() {
         s.hidden_size = 2000; // Not multiple of 64
         expect_throws_invalid_arg([&] { s.validate(); }, "hidden_size%64!=0");
     }
+    {
+        auto s = ModelShape::muse_glimmer_30b();
+        s.rms_norm_eps = 0.0f;
+        expect_throws_invalid_arg([&] { s.validate(); }, "rms_norm_eps=0");
+    }
+    {
+        auto s = ModelShape::muse_glimmer_30b();
+        s.post_norm_eps = -1e-8f;
+        expect_throws_invalid_arg([&] { s.validate(); }, "post_norm_eps<0");
+    }
+    {
+        auto s = ModelShape::muse_glimmer_30b();
+        s.qk_scale_factor = 0.0f;
+        expect_throws_invalid_arg([&] { s.validate(); }, "qk_scale_factor=0");
+    }
+    {
+        auto s = ModelShape::muse_glimmer_30b();
+        s.output_multiplier = 0.0f;
+        expect_throws_invalid_arg([&] { s.validate(); }, "output_multiplier=0");
+    }
+    {
+        auto s = ModelShape::muse_glimmer_30b();
+        s.final_logit_softcapping = -1.0f;
+        expect_throws_invalid_arg([&] { s.validate(); }, "final_logit_softcapping<0");
+    }
 
-    std::printf("[PASS] ModelShape::validate() negative checks (14/14 threw std::invalid_argument)\n");
+    std::printf("[PASS] ModelShape::validate() negative checks (19/19 threw std::invalid_argument)\n");
 }
 
 static void test_json_mini_strict() {
@@ -501,7 +551,7 @@ static void test_metadata_v1_and_v2() {
         CHECK(pm.default_max_ctx == 512);
     }
 
-    // 4. v2 explicit arena/ctx override
+    // 4. v2 explicit arena/ctx override + DENSE_HYBRID omitted-field defaults
     {
         auto mg = ModelShape::muse_glimmer_30b();
         std::string json = serialize_model_shape_v2_json(mg, 20ULL * 1024ULL * 1024ULL * 1024ULL, 32768);
@@ -510,6 +560,45 @@ static void test_metadata_v1_and_v2() {
         CHECK(pm.default_arena_bytes == 20ULL * 1024ULL * 1024ULL * 1024ULL);
         CHECK(pm.default_max_ctx == 32768);
         CHECK(shapes_equal(pm.shape, mg));
+
+        // Minimal dense_hybrid v2 JSON should inherit Muse-Glimmer defaults cleanly
+        const std::string mini_muse = R"({
+            "schema_version": 2,
+            "arch_family": "dense_hybrid",
+            "model_shape": {
+                "name": "Muse-Glimmer-Mini-4L",
+                "n_layers": 4,
+                "hidden_size": 256,
+                "vocab_size": 512,
+                "dense_intermediate": 512,
+                "qsa_q_heads": 4,
+                "qsa_kv_heads": 2,
+                "qsa_head_dim": 128,
+                "swa_window": 16,
+                "bos_token_id": 504,
+                "pad_token_id": 508,
+                "eos_token_ids": [505, 507],
+                "layer_types": ["SWA", "SWA", "SWA", "GLOBAL_NOPE"]
+            }
+        })";
+        auto pm_mini = parse_jane_metadata(mini_muse);
+        CHECK(pm_mini.schema_version == 2);
+        CHECK(pm_mini.shape.arch_family == ArchFamily::DENSE_HYBRID);
+        CHECK(pm_mini.shape.tokenizer_type == "muse_bpe");
+        CHECK(pm_mini.shape.chat_template == "muse");
+        CHECK(pm_mini.shape.norm_type == NormType::ONE_PLUS_W);
+        CHECK(pm_mini.shape.sandwich_norms == true);
+        CHECK(pm_mini.shape.embed_norm_scaleless == true);
+        CHECK(std::fabs(pm_mini.shape.rms_norm_eps - 1e-5f) < 1e-10f);
+        CHECK(std::fabs(pm_mini.shape.post_norm_eps - 1e-8f) < 1e-12f);
+        CHECK(std::fabs(pm_mini.shape.qk_scale_factor - 3.87f) < 1e-4f);
+        CHECK(std::fabs(pm_mini.shape.final_logit_softcapping - 20.0f) < 1e-4f);
+        CHECK(pm_mini.shape.dense_quant == QuantFormat::NVFP4_UE4M3_G16);
+        CHECK(pm_mini.shape.lm_head_quant == QuantFormat::NVFP4_UE4M3_G16);
+        CHECK(pm_mini.shape.bos_token_id == 504 && pm_mini.shape.pad_token_id == 508);
+        CHECK((pm_mini.shape.eos_token_ids == std::vector<int32_t>{505, 507}));
+        CHECK(pm_mini.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
+        CHECK(pm_mini.default_max_ctx == 512);
     }
 
     // 5. v2 negative tests (corrupt / unsupported metadata must throw, never silently misconfigure)

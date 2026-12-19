@@ -35,6 +35,7 @@ using namespace optc;
 namespace {
 
 int g_mock_qwen4_calls = 0;
+int g_mock_dense_hybrid_calls = 0;
 
 class MockRunner final : public IModelRunner {
 public:
@@ -79,7 +80,7 @@ private:
 
 } // namespace
 
-// Pure-CPU test stub for create_qwen4_runner so test_runner_seam links with ZERO CUDA!
+// Pure-CPU test stubs for CUDA runners so test_runner_seam links with ZERO CUDA!
 namespace optc {
 std::unique_ptr<IModelRunner> create_qwen4_runner(
     const ServerConfig& cfg,
@@ -92,6 +93,19 @@ std::unique_ptr<IModelRunner> create_qwen4_runner(
     if (finish_tok_load) finish_tok_load();
     const std::string id = cfg.model_id_override.empty() ? parsed_meta.shape.name : cfg.model_id_override;
     return std::make_unique<MockRunner>(id, "qwen4_exp");
+}
+
+std::unique_ptr<IModelRunner> create_dense_hybrid_runner(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> /*tok*/,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> /*chat_tmpl*/,
+    const ParsedModelMeta& parsed_meta)
+{
+    ++g_mock_dense_hybrid_calls;
+    if (finish_tok_load) finish_tok_load();
+    const std::string id = cfg.model_id_override.empty() ? parsed_meta.shape.name : cfg.model_id_override;
+    return std::make_unique<MockRunner>(id, "dense_hybrid");
 }
 } // namespace optc
 
@@ -250,7 +264,7 @@ static void test_arch_family_dispatch(const std::string& tok_path) {
         CHECK(runner->info().arch_family == "qwen4_exp");
     }
 
-    // 2. DENSE_HYBRID (Muse-Glimmer-30B) -> clear diagnostic error naming dense_hybrid / DENSE_HYBRID
+    // 2. DENSE_HYBRID (Muse-Glimmer-30B) -> dispatches to create_dense_hybrid_runner and invokes finish_tok_load
     {
         ServerConfig cfg;
         cfg.model_path = "dummy_muse.jane";
@@ -260,17 +274,13 @@ static void test_arch_family_dispatch(const std::string& tok_path) {
         pm.default_max_ctx = 16384;
         pm.schema_version = 2;
 
-        bool threw = false;
-        std::string msg;
-        try {
-            (void)create_model_runner(cfg, tok, nullptr, tmpl, &pm);
-        } catch (const std::runtime_error& e) {
-            threw = true;
-            msg = e.what();
-        }
-        CHECK(threw);
-        CHECK(msg.find("dense_hybrid") != std::string::npos);
-        CHECK(msg.find("DENSE_HYBRID") != std::string::npos);
+        int joined = 0;
+        const int before = g_mock_dense_hybrid_calls;
+        auto runner = create_model_runner(cfg, tok, [&]() { ++joined; }, tmpl, &pm);
+        CHECK(runner != nullptr);
+        CHECK(g_mock_dense_hybrid_calls == before + 1);
+        CHECK(joined == 1);
+        CHECK(runner->info().arch_family == "dense_hybrid");
     }
 
     // 3. NEMOCHONK_LATENT_MOE -> clear diagnostic error naming nemochonk_latent_moe
