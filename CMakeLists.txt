@@ -98,6 +98,21 @@ if(PHYLOTIC_BUILD_TESTS)
     # =========================================================================
     phylotic_add_cpu_test(test_model_shape_meta tests/test_model_shape_meta.cpp)
 
+    add_executable(test_tokenizer tests/test_tokenizer.cpp)
+    target_include_directories(test_tokenizer PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_compile_options(test_tokenizer PRIVATE
+        $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+        $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+    )
+    add_test(NAME test_tokenizer
+        COMMAND $<TARGET_FILE:test_tokenizer>
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_tokenizer.json"
+            --ref "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_tok_ref.json"
+    )
+    set_tests_properties(test_tokenizer PROPERTIES LABELS "cpu")
+
     phylotic_add_cpu_test(test_openai_tools_sse tests/test_openai_tools_sse.cpp)
     target_link_libraries(test_openai_tools_sse PRIVATE
         $<$<PLATFORM_ID:Windows>:ws2_32>
