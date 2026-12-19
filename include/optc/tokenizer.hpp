@@ -1,16 +1,20 @@
 #pragma once
-// Option C Milestone M5 — Zero-Dependency Pure C++20 Qwen4 Byte-Level BPE Tokenizer (`tokenizer.hpp`)
+// Option C Milestone M5 — Zero-Dependency Pure C++20 Tokenizer Interface & Qwen4 Byte-Level BPE (`tokenizer.hpp`)
 // Loads official `Qwen/Qwen4-35B-A3B` `tokenizer-compat/tokenizer.json` directly with ZERO Python & ZERO external deps!
 // Implements:
-//   - Exact Qwen4 special-token splitter (33 added_tokens: <|im_start|>, <|im_end|>, <think>, </think>, etc.)
+//   - `ITokenizer` abstract interface + `create_tokenizer()` factory
+//   - Exact Qwen4 special-token splitter (added_tokens with `"special": true`)
 //   - Exact Qwen4 Unicode UTF-8 pre-tokenizer (`(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|...`)
 //   - Exact GPT-2 ByteLevel UTF-8 <-> printable-Unicode mapping (`bytes_to_unicode`)
-//   - O(N log N) linked-list + priority-queue BPE merge engine (247,587 merges, 248,077 tokens)
-//   - Exact streaming UTF-8 decoder (token IDs -> UTF-8 string)
+//   - O(N log N) linked-list + priority-queue BPE merge engine
+//   - Exact streaming UTF-8 carry decoder (`decode_stream_piece`)
+
+#include "json_mini.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <queue>
 #include <stdexcept>
 #include <string>
@@ -21,56 +25,208 @@
 
 namespace optc {
 
-class Qwen4Tokenizer {
+class ITokenizer {
 public:
-    bool load_from_json(const std::string& path) {
+    virtual ~ITokenizer() = default;
+
+    virtual bool load_from_file(const std::string& path) = 0;
+    virtual std::vector<int32_t> encode(std::string_view text, bool add_bos = false, bool parse_special = true) const = 0;
+    virtual std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const = 0;
+    virtual std::string decode_token(int32_t id) const = 0;
+    virtual std::string decode_stream_piece(int32_t id, std::string& utf8_carry) const = 0;
+    virtual size_t vocab_size() const = 0;
+    virtual int32_t token_to_id(const std::string& tok) const = 0;
+    virtual bool is_special_token(int32_t id) const = 0;
+    virtual int32_t bos_token_id() const = 0;
+    virtual std::vector<int32_t> eos_token_ids() const = 0;
+    virtual const char* tokenizer_kind() const noexcept = 0;
+};
+
+namespace detail {
+
+// Appends raw decoded bytes into `utf8_carry`, emits all complete valid UTF-8 sequences
+// (and any non-completable invalid bytes), and retains only a valid incomplete trailing UTF-8
+// prefix (1..3 bytes) in `utf8_carry` so split multi-byte tokens never corrupt into U+FFFD.
+inline std::string flush_utf8_stream_carry(std::string& utf8_carry, std::string_view new_bytes) {
+    utf8_carry.append(new_bytes.data(), new_bytes.size());
+    std::string out;
+    out.reserve(utf8_carry.size());
+    const size_t n = utf8_carry.size();
+    size_t i = 0;
+    while (i < n) {
+        const uint8_t c = static_cast<uint8_t>(utf8_carry[i]);
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        if (c >= 0xC2u && c <= 0xDFu) {
+            if (i + 1 >= n) break; // Incomplete 2-byte sequence at tail
+            const uint8_t c1 = static_cast<uint8_t>(utf8_carry[i + 1]);
+            if ((c1 & 0xC0u) == 0x80u) {
+                out.append(utf8_carry, i, 2);
+                i += 2;
+            } else {
+                out.push_back(static_cast<char>(c));
+                ++i;
+            }
+            continue;
+        }
+        if (c >= 0xE0u && c <= 0xEFu) {
+            if (i + 1 < n) {
+                const uint8_t c1 = static_cast<uint8_t>(utf8_carry[i + 1]);
+                const bool c1_ok = ((c1 & 0xC0u) == 0x80u) &&
+                                   !(c == 0xE0u && c1 < 0xA0u) &&
+                                   !(c == 0xEDu && c1 > 0x9Fu);
+                if (!c1_ok) {
+                    out.push_back(static_cast<char>(c));
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 2 >= n) break; // Incomplete 3-byte sequence at tail
+            const uint8_t c2 = static_cast<uint8_t>(utf8_carry[i + 2]);
+            if ((c2 & 0xC0u) == 0x80u) {
+                out.append(utf8_carry, i, 3);
+                i += 3;
+            } else {
+                out.push_back(static_cast<char>(c));
+                ++i;
+            }
+            continue;
+        }
+        if (c >= 0xF0u && c <= 0xF4u) {
+            if (i + 1 < n) {
+                const uint8_t c1 = static_cast<uint8_t>(utf8_carry[i + 1]);
+                const bool c1_ok = ((c1 & 0xC0u) == 0x80u) &&
+                                   !(c == 0xF0u && c1 < 0x90u) &&
+                                   !(c == 0xF4u && c1 > 0x8Fu);
+                if (!c1_ok) {
+                    out.push_back(static_cast<char>(c));
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 2 < n) {
+                const uint8_t c2 = static_cast<uint8_t>(utf8_carry[i + 2]);
+                if ((c2 & 0xC0u) != 0x80u) {
+                    out.push_back(static_cast<char>(c));
+                    ++i;
+                    continue;
+                }
+            }
+            if (i + 3 >= n) break; // Incomplete 4-byte sequence at tail
+            const uint8_t c3 = static_cast<uint8_t>(utf8_carry[i + 3]);
+            if ((c3 & 0xC0u) == 0x80u) {
+                out.append(utf8_carry, i, 4);
+                i += 4;
+            } else {
+                out.push_back(static_cast<char>(c));
+                ++i;
+            }
+            continue;
+        }
+        // Invalid lead or orphan continuation byte: flush immediately so carry never stalls
+        out.push_back(static_cast<char>(c));
+        ++i;
+    }
+    if (i == n) {
+        utf8_carry.clear();
+    } else if (i > 0) {
+        utf8_carry.erase(0, i);
+    }
+    return out;
+}
+
+} // namespace detail
+
+class Qwen4Tokenizer final : public ITokenizer {
+public:
+    bool load_from_file(const std::string& path) override {
         std::ifstream f(path, std::ios::binary);
         if (!f) throw std::runtime_error("Cannot open tokenizer.json: " + path);
         std::string buf((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        vocab_.clear();
+        id_to_token_.clear();
+        special_tokens_.clear();
+        non_special_added_tokens_.clear();
+        all_added_tokens_.clear();
+        is_special_id_.clear();
+        is_added_id_.clear();
+        merges_.clear();
+        bos_id_ = -1;
+        eos_ids_.clear();
+
         init_byte_tables();
         parse_tokenizer_json(buf);
-        // Sort special tokens longest-first for greedy matching
-        std::sort(special_tokens_.begin(), special_tokens_.end(),
-                  [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+        // Sort added-token match tables longest-first for greedy matching
+        auto by_len_desc = [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); };
+        std::sort(special_tokens_.begin(), special_tokens_.end(), by_len_desc);
+        std::sort(non_special_added_tokens_.begin(), non_special_added_tokens_.end(), by_len_desc);
+        all_added_tokens_.reserve(special_tokens_.size() + non_special_added_tokens_.size());
+        all_added_tokens_.insert(all_added_tokens_.end(), special_tokens_.begin(), special_tokens_.end());
+        all_added_tokens_.insert(all_added_tokens_.end(), non_special_added_tokens_.begin(), non_special_added_tokens_.end());
+        std::sort(all_added_tokens_.begin(), all_added_tokens_.end(), by_len_desc);
+
+        // Populate canonical Qwen4 EOS token IDs if present in the loaded vocabulary
+        for (const char* eos_tok : {"<|im_end|>", "<|endoftext|>"}) {
+            auto it = vocab_.find(eos_tok);
+            if (it != vocab_.end()) {
+                eos_ids_.push_back(it->second);
+            }
+        }
         return true;
     }
 
-    std::vector<int32_t> encode(std::string_view text) const {
+    // Legacy compatibility alias
+    bool load_from_json(const std::string& path) {
+        return load_from_file(path);
+    }
+
+    std::vector<int32_t> encode(std::string_view text, bool add_bos = false, bool parse_special = true) const override {
         std::vector<int32_t> out;
+        if (add_bos && bos_id_ >= 0) {
+            out.push_back(bos_id_);
+        }
+        const auto& active_added = parse_special ? all_added_tokens_ : non_special_added_tokens_;
+        if (active_added.empty()) {
+            encode_normal_segment(text, out);
+            return out;
+        }
         size_t pos = 0;
         while (pos < text.size()) {
-            // Check special tokens first (longest match)
-            bool matched_special = false;
-            for (const auto& [tok_str, tok_id] : special_tokens_) {
+            // Check active added tokens first (longest match)
+            bool matched_added = false;
+            for (const auto& [tok_str, tok_id] : active_added) {
                 if (pos + tok_str.size() <= text.size() &&
                     text.compare(pos, tok_str.size(), tok_str) == 0) {
                     out.push_back(tok_id);
                     pos += tok_str.size();
-                    matched_special = true;
+                    matched_added = true;
                     break;
                 }
             }
-            if (matched_special) continue;
+            if (matched_added) continue;
 
-            // Find next special token boundary
-            size_t next_spec = text.size();
-            for (const auto& [tok_str, _] : special_tokens_) {
+            // Find next active added token boundary
+            size_t next_added = text.size();
+            for (const auto& [tok_str, _] : active_added) {
                 size_t p = text.find(tok_str, pos);
-                if (p != std::string_view::npos && p < next_spec) next_spec = p;
+                if (p != std::string_view::npos && p < next_added) next_added = p;
             }
-            encode_normal_segment(text.substr(pos, next_spec - pos), out);
-            pos = next_spec;
+            encode_normal_segment(text.substr(pos, next_added - pos), out);
+            pos = next_added;
         }
         return out;
     }
 
-    std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const {
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const override {
         std::string out;
         for (int32_t id : ids) {
             if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) continue;
-            if (skip_special && is_special_id_.count(id)) continue;
-            const std::string& tok = id_to_token_[id];
-            if (is_special_id_.count(id)) {
+            if (skip_special && is_special_token(id)) continue;
+            const std::string& tok = id_to_token_[static_cast<size_t>(id)];
+            if (is_added_id_.find(id) != is_added_id_.end()) {
                 out += tok;
             } else {
                 decode_byte_level(tok, out);
@@ -79,47 +235,55 @@ public:
         return out;
     }
 
-    std::string decode_token(int32_t id) const {
+    std::string decode_token(int32_t id) const override {
         if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size()) return "";
-        if (is_special_id_.count(id)) return id_to_token_[id];
+        const std::string& tok = id_to_token_[static_cast<size_t>(id)];
+        if (is_added_id_.find(id) != is_added_id_.end()) return tok;
         std::string out;
-        decode_byte_level(id_to_token_[id], out);
+        decode_byte_level(tok, out);
         return out;
     }
 
-    size_t vocab_size() const { return id_to_token_.size(); }
-    int32_t token_to_id(const std::string& tok) const {
+    std::string decode_stream_piece(int32_t id, std::string& utf8_carry) const override {
+        const std::string raw = decode_token(id);
+        return detail::flush_utf8_stream_carry(utf8_carry, raw);
+    }
+
+    size_t vocab_size() const override { return id_to_token_.size(); }
+
+    int32_t token_to_id(const std::string& tok) const override {
         auto it = vocab_.find(tok);
         return (it != vocab_.end()) ? it->second : -1;
     }
+
+    bool is_special_token(int32_t id) const override {
+        return is_special_id_.find(id) != is_special_id_.end();
+    }
+
+    int32_t bos_token_id() const override { return bos_id_; }
+
+    std::vector<int32_t> eos_token_ids() const override { return eos_ids_; }
+
+    const char* tokenizer_kind() const noexcept override { return "qwen4_bpe"; }
 
 private:
     std::unordered_map<std::string, int32_t> vocab_;
     std::vector<std::string> id_to_token_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
+    std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
+    std::vector<std::pair<std::string, int32_t>> all_added_tokens_;
     std::unordered_map<int32_t, bool> is_special_id_;
+    std::unordered_map<int32_t, bool> is_added_id_;
     // Merge rank map: key = (uint64_t(left_id) << 32) | right_id -> (rank, merged_id)
     std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;
+    int32_t bos_id_ = -1;
+    std::vector<int32_t> eos_ids_;
 
     std::string byte_to_utf8_[256];
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
 
     static void append_utf8(uint32_t cp, std::string& dst) {
-        if (cp < 0x80) {
-            dst.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            dst.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            dst.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            dst.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            dst.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            dst.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            dst.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            dst.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
+        append_utf8_cp(cp, dst);
     }
 
     static uint32_t next_utf8(std::string_view s, size_t& i) {
@@ -349,65 +513,18 @@ private:
         }
     }
 
-    // Fast zero-dependency streaming JSON parser tailored to HuggingFace `tokenizer.json`
+    // Fast zero-dependency streaming JSON helpers for large vocab/merges arrays in HuggingFace `tokenizer.json`
     static std::string parse_json_string(const std::string& s, size_t& i) {
-        if (s[i] != '"') throw std::runtime_error("Expected JSON string");
-        ++i;
         std::string out;
-        while (i < s.size()) {
-            char c = s[i++];
-            if (c == '"') return out;
-            if (c == '\\' && i < s.size()) {
-                char esc = s[i++];
-                switch (esc) {
-                    case '"': out.push_back('"'); break;
-                    case '\\': out.push_back('\\'); break;
-                    case '/': out.push_back('/'); break;
-                    case 'b': out.push_back('\b'); break;
-                    case 'f': out.push_back('\f'); break;
-                    case 'n': out.push_back('\n'); break;
-                    case 'r': out.push_back('\r'); break;
-                    case 't': out.push_back('\t'); break;
-                    case 'u': {
-                        uint32_t cp = 0;
-                        for (int k = 0; k < 4 && i < s.size(); ++k) {
-                            char h = s[i++];
-                            cp <<= 4;
-                            if (h >= '0' && h <= '9') cp |= (h - '0');
-                            else if (h >= 'a' && h <= 'f') cp |= (h - 'a' + 10);
-                            else if (h >= 'A' && h <= 'F') cp |= (h - 'A' + 10);
-                        }
-                        // Handle UTF-16 surrogate pair
-                        if (cp >= 0xD800 && cp <= 0xDBFF && i + 6 <= s.size() && s[i] == '\\' && s[i + 1] == 'u') {
-                            i += 2;
-                            uint32_t lo = 0;
-                            for (int k = 0; k < 4; ++k) {
-                                char h = s[i++];
-                                lo <<= 4;
-                                if (h >= '0' && h <= '9') lo |= (h - '0');
-                                else if (h >= 'a' && h <= 'f') lo |= (h - 'a' + 10);
-                                else if (h >= 'A' && h <= 'F') lo |= (h - 'A' + 10);
-                            }
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                        }
-                        append_utf8(cp, out);
-                        break;
-                    }
-                    default: out.push_back(esc); break;
-                }
-            } else {
-                out.push_back(c);
-            }
+        if (!parse_json_str(s, i, out)) {
+            throw std::runtime_error("Invalid or unterminated JSON string in tokenizer.json");
         }
-        throw std::runtime_error("Unterminated JSON string");
-    }
-
-    static void skip_ws(const std::string& s, size_t& i) {
-        while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) ++i;
+        return out;
     }
 
     static int32_t parse_json_int(const std::string& s, size_t& i) {
         skip_ws(s, i);
+        if (i >= s.size()) throw std::runtime_error("Unexpected EOF while parsing int in tokenizer.json");
         bool neg = false;
         if (s[i] == '-') { neg = true; ++i; }
         int32_t v = 0;
@@ -415,77 +532,105 @@ private:
         return neg ? -v : v;
     }
 
-    void add_vocab_entry(const std::string& tok, int32_t id, bool is_special) {
+    void add_vocab_entry(const std::string& tok, int32_t id, bool is_added, bool is_special) {
+        if (id < 0) return;
         vocab_[tok] = id;
         if (static_cast<size_t>(id) >= id_to_token_.size()) id_to_token_.resize(static_cast<size_t>(id) + 1);
-        id_to_token_[id] = tok;
-        if (is_special) {
-            special_tokens_.emplace_back(tok, id);
-            is_special_id_[id] = true;
+        id_to_token_[static_cast<size_t>(id)] = tok;
+        if (is_added) {
+            const bool is_new = (is_added_id_.find(id) == is_added_id_.end());
+            is_added_id_[id] = true;
+            if (is_special) {
+                if (is_special_id_.find(id) == is_special_id_.end()) {
+                    special_tokens_.emplace_back(tok, id);
+                    is_special_id_[id] = true;
+                }
+            } else if (is_new) {
+                non_special_added_tokens_.emplace_back(tok, id);
+            }
         }
     }
 
     void parse_tokenizer_json(const std::string& s) {
-        // 1) Parse "added_tokens": [ { "id": ..., "content": ... }, ... ]
+        // 1) Parse "added_tokens": [ { "id": ..., "content": ..., "special": ... }, ... ]
+        //    Uses quote-aware strict JsonVal parsing (json_mini.hpp) so '}' inside "content" never
+        //    truncates the object, and honors `"special": false` (P1-5).
+        size_t after_added = 0;
         size_t at_pos = s.find("\"added_tokens\"");
         if (at_pos != std::string::npos) {
-            size_t i = s.find('[', at_pos);
-            if (i != std::string::npos) {
-                ++i;
-                while (i < s.size()) {
-                    skip_ws(s, i);
-                    if (s[i] == ']') break;
-                    if (s[i] == ',') { ++i; continue; }
-                    if (s[i] == '{') {
-                        size_t obj_end = s.find('}', i);
-                        std::string sub = s.substr(i, obj_end - i + 1);
-                        int32_t id = -1;
-                        std::string content;
-                        size_t p_id = sub.find("\"id\"");
-                        if (p_id != std::string::npos) {
-                            size_t c = sub.find(':', p_id) + 1;
-                            id = parse_json_int(sub, c);
+            size_t colon = s.find(':', at_pos + 14);
+            if (colon != std::string::npos) {
+                size_t i = colon + 1;
+                skip_ws(s, i);
+                if (i < s.size() && s[i] == '[') {
+                    ++i;
+                    while (i < s.size()) {
+                        skip_ws(s, i);
+                        if (i >= s.size() || s[i] == ']') {
+                            if (i < s.size()) ++i;
+                            break;
                         }
-                        size_t p_ct = sub.find("\"content\"");
-                        if (p_ct != std::string::npos) {
-                            size_t c = sub.find(':', p_ct) + 1;
-                            skip_ws(sub, c);
-                            content = parse_json_string(sub, c);
+                        if (s[i] == ',') { ++i; continue; }
+                        JsonVal entry;
+                        if (!parse_json_value(s, i, entry, 0)) {
+                            throw std::runtime_error("Malformed entry in added_tokens of tokenizer.json");
                         }
-                        if (id >= 0 && !content.empty()) add_vocab_entry(content, id, true);
-                        i = obj_end + 1;
-                    } else ++i;
+                        if (entry.kind == JsonVal::JObj) {
+                            const JsonVal* id_v = entry.get("id");
+                            const JsonVal* ct_v = entry.get("content");
+                            const JsonVal* sp_v = entry.get("special");
+                            const bool is_spec = (sp_v && sp_v->kind == JsonVal::JBool) ? sp_v->b : false;
+                            if (id_v && id_v->kind == JsonVal::JNum && ct_v && ct_v->kind == JsonVal::JStr && !ct_v->str.empty()) {
+                                const int32_t id = static_cast<int32_t>(id_v->num);
+                                if (id >= 0) {
+                                    add_vocab_entry(ct_v->str, id, /*is_added=*/true, is_spec);
+                                }
+                            }
+                        }
+                    }
+                    after_added = i;
                 }
             }
         }
 
         // 2) Parse "model" -> "vocab": { "tok": id, ... }
-        size_t m_pos = s.find("\"model\"");
+        size_t m_pos = s.find("\"model\"", after_added);
+        if (m_pos == std::string::npos) m_pos = s.find("\"model\"");
         if (m_pos == std::string::npos) throw std::runtime_error("Missing model section in tokenizer.json");
         size_t v_pos = s.find("\"vocab\"", m_pos);
         if (v_pos == std::string::npos) throw std::runtime_error("Missing vocab section in tokenizer.json");
-        size_t i = s.find('{', v_pos) + 1;
-        vocab_.reserve(260000);
-        id_to_token_.reserve(250000);
+        size_t v_brace = s.find('{', v_pos);
+        if (v_brace == std::string::npos) throw std::runtime_error("Malformed vocab section in tokenizer.json");
+        size_t i = v_brace + 1;
+
+        // Scale reservations from file size rather than allocating 260K buckets for small vocabs (P1-5)
+        const size_t est_entries = std::clamp<size_t>(s.size() / 40, 256, 300000);
+        vocab_.reserve(est_entries);
+        id_to_token_.reserve(est_entries);
+
         while (i < s.size()) {
             skip_ws(s, i);
+            if (i >= s.size()) break;
             if (s[i] == '}') { ++i; break; }
             if (s[i] == ',') { ++i; continue; }
             std::string tok = parse_json_string(s, i);
             skip_ws(s, i);
-            if (s[i] == ':') ++i;
+            if (i < s.size() && s[i] == ':') ++i;
             int32_t id = parse_json_int(s, i);
-            if (!is_special_id_.count(id)) add_vocab_entry(tok, id, false);
+            if (is_added_id_.find(id) == is_added_id_.end()) add_vocab_entry(tok, id, /*is_added=*/false, /*is_special=*/false);
         }
 
         // 3) Parse "merges": [ "a b" | ["a","b"], ... ]
         size_t mg_pos = s.find("\"merges\"", i);
         if (mg_pos == std::string::npos) throw std::runtime_error("Missing merges section in tokenizer.json");
-        i = s.find('[', mg_pos) + 1;
-        merges_.reserve(260000);
+        size_t mg_brack = s.find('[', mg_pos);
+        if (mg_brack == std::string::npos) throw std::runtime_error("Malformed merges section in tokenizer.json");
+        i = mg_brack + 1;
+        merges_.reserve(est_entries);
         int32_t rank = 0;
         while (i < s.size()) {
             skip_ws(s, i);
+            if (i >= s.size()) break;
             if (s[i] == ']') break;
             if (s[i] == ',') { ++i; continue; }
             std::string a, b;
@@ -499,9 +644,9 @@ private:
             } else if (s[i] == '[') {
                 ++i; skip_ws(s, i);
                 a = parse_json_string(s, i);
-                skip_ws(s, i); if (s[i] == ',') ++i; skip_ws(s, i);
+                skip_ws(s, i); if (i < s.size() && s[i] == ',') ++i; skip_ws(s, i);
                 b = parse_json_string(s, i);
-                skip_ws(s, i); if (s[i] == ']') ++i;
+                skip_ws(s, i); if (i < s.size() && s[i] == ']') ++i;
             }
             if (!a.empty() && !b.empty()) {
                 auto ia = vocab_.find(a);
@@ -516,5 +661,12 @@ private:
         }
     }
 };
+
+inline std::unique_ptr<ITokenizer> create_tokenizer(const std::string& tokenizer_type) {
+    if (tokenizer_type.empty() || tokenizer_type == "qwen4_bpe") {
+        return std::make_unique<Qwen4Tokenizer>();
+    }
+    throw std::invalid_argument("Unknown tokenizer_type: " + tokenizer_type);
+}
 
 } // namespace optc
