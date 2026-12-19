@@ -2126,7 +2126,7 @@ __global__ void lm_head_argmax_stage2_kernel(
             int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
             if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
         }
-        if (tid == 0) out_tok[0] = ii;
+        if (tid == 0) optc_store_release_sys_s32(&out_tok[0], ii);
     }
 }
 
@@ -2883,7 +2883,7 @@ __global__ void lm_head_argmax_batch_stage2_kernel(
             const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
             if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
         }
-        if (tid == 0) out_tok[t] = ii;
+        if (tid == 0) optc_store_release_sys_s32(&out_tok[t], ii);
     }
 }
 

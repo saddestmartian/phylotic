@@ -9279,7 +9279,6 @@ public:
         const bool want_argmax_only = use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T)
                                    && !(sample_temperature > 0.0f && sample_top_k > 1);
         bool out_mapped = false;
-        bool launched_argmax_only_graph = false;
         cudaGraphExec_t launch_exec = nullptr;
         if (use_graph) {
             launch_exec = git->second;
@@ -9287,14 +9286,13 @@ public:
                 auto ait = spec_verify_argmax_graphs.find(T);
                 if (ait != spec_verify_argmax_graphs.end()) {
                     launch_exec = ait->second;
-                    launched_argmax_only_graph = true;
                 }
             }
             out_mapped = spec_verify_graph_mapped[T];
         }
         const bool use_hybrid_sync_spec = use_z4s_hybrid_sync_spec && use_graph && out_mapped
                                        && (T >= 2) && (T <= 64) && !fixed_origin_gdn
-                                       && !launched_argmax_only_graph && (h_out_mapped != nullptr);
+                                       && (h_out_mapped != nullptr);
         std::chrono::steady_clock::time_point t_launch{};
         if (use_graph) {
             if (use_hybrid_sync_spec) {
