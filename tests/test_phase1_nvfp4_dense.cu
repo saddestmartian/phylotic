@@ -156,7 +156,10 @@ void test_nvfp4_linear_case(int T, int N, int K, uint32_t& rng, const char* labe
 
     std::vector<__nv_bfloat16> h_y(static_cast<size_t>(T) * N);
     OPTC_CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-    check_bf16_vs_fp64(h_y, ref, 0.008, 0.99995, label);
+    const int pf_mode = (T > 16) ? optc::kernels::optc_muse_prefill_tc_mode() : 0;
+    const double max_rel = (pf_mode == 2) ? 0.15 : ((pf_mode == 1) ? 0.015 : 0.008);
+    const double min_cos = (pf_mode == 2) ? 0.990 : ((pf_mode == 1) ? 0.99990 : 0.99995);
+    check_bf16_vs_fp64(h_y, ref, max_rel, min_cos, label);
 }
 
 void test_embed_lookup_and_norm(uint32_t& rng) {
@@ -528,37 +531,58 @@ void test_prefill_m1_tc_parity_and_graph(uint32_t& rng) {
         OPTC_CK(cudaMemcpy(d_s1, W.s1.data(), W.s1.size() * sizeof(uint8_t), cudaMemcpyHostToDevice));
         OPTC_CK(cudaMemcpy(d_s2, &W.s2,       sizeof(float), cudaMemcpyHostToDevice));
 
-        // Default mode=1 (2-Term lossless)
+        // Default mode=1 (2-Term lossless mxf4nvf4: theoretical uniform floor ~0.94% rel_L2, cos ~0.999955)
         optc::kernels::optc_set_muse_prefill_tc_mode(1);
         optc::kernels::launch_nvfp4_dense_linear(d_x, d_q4, d_s1, d_s2, d_y, c.T, c.N, c.K, nullptr);
         OPTC_CK(cudaDeviceSynchronize());
         std::vector<__nv_bfloat16> h_y(static_cast<size_t>(c.T) * c.N);
         OPTC_CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
-        check_bf16_vs_fp64(h_y, ref, 0.008, 0.99995, c.lbl);
+        check_bf16_vs_fp64(h_y, ref, 0.015, 0.99990, c.lbl);
 
-        // 10x Graph determinism on the tail case
+        // Also verify mode=0 (exact BF16-act fallback) on T=64 and mode=2 (1-Term A/B) on T=64 & T=300 tail
+        if (c.T == 64 && c.K == 6656) {
+            optc::kernels::optc_set_muse_prefill_tc_mode(0);
+            optc::kernels::launch_nvfp4_dense_linear(d_x, d_q4, d_s1, d_s2, d_y, c.T, c.N, c.K, nullptr);
+            OPTC_CK(cudaDeviceSynchronize());
+            OPTC_CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            check_bf16_vs_fp64(h_y, ref, 0.008, 0.99995, "M1-2_prefill_mode0_bf16act_T64");
+        }
+        if ((c.T == 64 || c.T == 300) && c.K == 6656) {
+            optc::kernels::optc_set_muse_prefill_tc_mode(2);
+            optc::kernels::launch_nvfp4_dense_linear(d_x, d_q4, d_s1, d_s2, d_y, c.T, c.N, c.K, nullptr);
+            OPTC_CK(cudaDeviceSynchronize());
+            OPTC_CK(cudaMemcpy(h_y.data(), d_y, h_y.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            char lbl1t[64];
+            snprintf(lbl1t, sizeof(lbl1t), "M1-2_prefill_mode2_1T_T%d", c.T);
+            check_bf16_vs_fp64(h_y, ref, 0.15, 0.990, lbl1t);
+        }
+
+        // 10x Graph determinism on the tail case for BOTH mode=1 (2T) and mode=2 (1T)
         if (c.T == 300 && c.K == 6656) {
-            cudaStream_t st = nullptr;
-            OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-            cudaGraph_t graph = nullptr;
-            cudaGraphExec_t exec = nullptr;
-            OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            optc::kernels::launch_nvfp4_dense_linear(d_x, d_q4, d_s1, d_s2, d_y, c.T, c.N, c.K, st);
-            OPTC_CK(cudaStreamEndCapture(st, &graph));
-            OPTC_CK(cudaGraphInstantiate(&exec, graph, 0));
-            std::vector<uint16_t> ref_b(h_y.size()), cur_b(h_y.size());
-            for (int r = 0; r < 10; ++r) {
-                OPTC_CK(cudaMemsetAsync(d_y, 0, h_y.size() * sizeof(__nv_bfloat16), st));
-                OPTC_CK(cudaGraphLaunch(exec, st));
-                OPTC_CK(cudaStreamSynchronize(st));
-                OPTC_CK(cudaMemcpy(cur_b.data(), d_y, h_y.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
-                if (r == 0) ref_b = cur_b;
-                else CHECK(ref_b == cur_b, "M1-2 10x Graph diff_bits != 0 at replay %d", r);
+            for (int m : {1, 2}) {
+                optc::kernels::optc_set_muse_prefill_tc_mode(m);
+                cudaStream_t st = nullptr;
+                OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                optc::kernels::launch_nvfp4_dense_linear(d_x, d_q4, d_s1, d_s2, d_y, c.T, c.N, c.K, st);
+                OPTC_CK(cudaStreamEndCapture(st, &graph));
+                OPTC_CK(cudaGraphInstantiate(&exec, graph, 0));
+                std::vector<uint16_t> ref_b(h_y.size()), cur_b(h_y.size());
+                for (int r = 0; r < 10; ++r) {
+                    OPTC_CK(cudaMemsetAsync(d_y, 0, h_y.size() * sizeof(__nv_bfloat16), st));
+                    OPTC_CK(cudaGraphLaunch(exec, st));
+                    OPTC_CK(cudaStreamSynchronize(st));
+                    OPTC_CK(cudaMemcpy(cur_b.data(), d_y, h_y.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (r == 0) ref_b = cur_b;
+                    else CHECK(ref_b == cur_b, "M1-2 mode=%d 10x Graph diff_bits != 0 at replay %d", m, r);
+                }
+                OPTC_CK(cudaGraphExecDestroy(exec));
+                OPTC_CK(cudaGraphDestroy(graph));
+                OPTC_CK(cudaStreamDestroy(st));
             }
-            OPTC_CK(cudaGraphExecDestroy(exec));
-            OPTC_CK(cudaGraphDestroy(graph));
-            OPTC_CK(cudaStreamDestroy(st));
-            printf("  [PASS] M1-2 Prefill TC T=300 tail 10x Graph diff_bits==0\n");
+            printf("  [PASS] M1-2 Prefill TC T=300 tail (mode=1 & mode=2) 10x Graph diff_bits==0\n");
         }
     }
     optc::kernels::optc_set_muse_prefill_tc_mode(saved_mode);

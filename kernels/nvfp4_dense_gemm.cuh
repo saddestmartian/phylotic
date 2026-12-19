@@ -945,14 +945,14 @@ void nvfp4_prefill_inline_bm64_bn128_bk128_kernel(
 
     union alignas(16) ShMemPrefill {
         struct {
-            uint32_t a_hi[2][64][16];                           //  8,192 B
-            uint32_t a_lo[TWO_TERM ? 2 : 1][TWO_TERM ? 64 : 1][TWO_TERM ? 16 : 1]; // 8,192 B or 4 B
-            uint32_t b[2][128][16];                             // 16,384 B
-            uint32_t sa_hi[2][64][2];                           //  1,024 B
-            uint32_t sa_lo[TWO_TERM ? 2 : 1][TWO_TERM ? 64 : 1][TWO_TERM ? 2 : 1]; // 1,024 B or 4 B
-            uint32_t sb[2][128][2];                             //  2,048 B
-        } k;                                                    // 36,864 B (2T) or 27,656 B (1T)
-        __nv_bfloat16 y[64][136];                               // 17,408 B (single-pass epilogue)
+            alignas(16) uint32_t a_hi[2][64][16];                           //  8,192 B
+            alignas(16) uint32_t a_lo[TWO_TERM ? 2 : 1][TWO_TERM ? 64 : 1][TWO_TERM ? 16 : 1]; // 8,192 B or 16 B padded
+            alignas(16) uint32_t b[2][128][16];                             // 16,384 B
+            alignas(16) uint32_t sa_hi[2][64][2];                           //  1,024 B
+            alignas(16) uint32_t sa_lo[TWO_TERM ? 2 : 1][TWO_TERM ? 64 : 1][TWO_TERM ? 2 : 1]; // 1,024 B or 16 B padded
+            alignas(16) uint32_t sb[2][128][2];                             //  2,048 B
+        } k;                                                    // 36,864 B (2T) or 27,680 B (1T)
+        alignas(16) __nv_bfloat16 y[64][136];                   // 17,408 B (single-pass epilogue)
     };
     __shared__ alignas(16) ShMemPrefill sh;
 
@@ -1149,7 +1149,7 @@ void nvfp4_prefill_inline_bm64_bn128_bk128_kernel(
     }
     __syncthreads();
 
-    const bool n_aligned8 = ((N & 7) == 0);
+    const bool n_aligned8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u);
     const int ep_r0 = tid >> 4;       // 0..15
     const int ep_c  = (tid & 15) * 8; // 0, 8, ..., 120
     #pragma unroll
