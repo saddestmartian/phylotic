@@ -329,25 +329,23 @@ void dense_attn_prep_global_nope_kernel(
     const int page_id = __ldg(page_table + (pos >> 9));
     const int slot    = pos & 511;
 
-    uint2 k_bf_raw;
-    auto* kb = reinterpret_cast<__nv_bfloat162*>(&k_bf_raw);
-    kb[0] = __floats2bfloat162_rn(v[0], v[1]);
-    kb[1] = __floats2bfloat162_rn(v[2], v[3]);
     const uint2 v_bf_raw = *reinterpret_cast<const uint2*>(
         QKV_G + row_off + C_q + C_kv + static_cast<size_t>(h_idx) * D + d0);
 
     if constexpr (KV_MODE == DENSE_KV_BF16) {
+        uint2 k_bf_raw;
+        auto* kb = reinterpret_cast<__nv_bfloat162*>(&k_bf_raw);
+        kb[0] = __floats2bfloat162_rn(v[0], v[1]);
+        kb[1] = __floats2bfloat162_rn(v[2], v[3]);
         const size_t kv_off = (((static_cast<size_t>(page_id) * Hkv + h_idx) * 512) + slot) * D + d0;
         *reinterpret_cast<uint2*>(K_pages_bf16 + kv_off) = k_bf_raw;
         *reinterpret_cast<uint2*>(V_pages_bf16 + kv_off) = v_bf_raw;
     } else if constexpr (KV_MODE == DENSE_KV_K8V8) {
         const auto* vb = reinterpret_cast<const __nv_bfloat162*>(&v_bf_raw);
-        const float2 kf0 = __bfloat1622float2(kb[0]);
-        const float2 kf1 = __bfloat1622float2(kb[1]);
         const float2 vf0 = __bfloat1622float2(vb[0]);
         const float2 vf1 = __bfloat1622float2(vb[1]);
 
-        float kamax = fmaxf(fmaxf(fabsf(kf0.x), fabsf(kf0.y)), fmaxf(fabsf(kf1.x), fabsf(kf1.y)));
+        float kamax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
         float vamax = fmaxf(fmaxf(fabsf(vf0.x), fabsf(vf0.y)), fmaxf(fabsf(vf1.x), fabsf(vf1.y)));
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
@@ -366,7 +364,7 @@ void dense_attn_prep_global_nope_kernel(
 
         // K_i8[tok_in_blk][lane] at u32[0..127] (32 lanes x 4B = 128B coalesced!)
         blk_u32[tok_in_blk * 32 + lane] = static_cast<uint32_t>(
-            dense_attn_detail::pack4_s8_i32(kf0.x, kf0.y, kf1.x, kf1.y, inv_ksc));
+            dense_attn_detail::pack4_s8_i32(v[0], v[1], v[2], v[3], inv_ksc));
 
         // V_blk[d][tok_in_blk] at bytes [512..1023]
         uint8_t* v_bytes = reinterpret_cast<uint8_t*>(blk_u32 + 128);
@@ -382,12 +380,11 @@ void dense_attn_prep_global_nope_kernel(
         }
     } else if constexpr (KV_MODE == DENSE_KV_K4V4) {
         const auto* vb = reinterpret_cast<const __nv_bfloat162*>(&v_bf_raw);
-        const float2 kf0 = __bfloat1622float2(kb[0]);
-        const float2 kf1 = __bfloat1622float2(kb[1]);
         const float2 vf0 = __bfloat1622float2(vb[0]);
         const float2 vf1 = __bfloat1622float2(vb[1]);
 
-        float kf[4] = {kf0.x, kf0.y, kf1.x, kf1.y};
+        // Feed FP32 post-QK-Norm K directly to WHT128 + INT4 quant (eliminates BF16 double-rounding!)
+        float kf[4] = {v[0], v[1], v[2], v[3]};
         float vf[4] = {vf0.x, vf0.y, vf1.x, vf1.y};
         dense_attn_detail::wht128_warp_4(kf, lane);
         dense_attn_detail::wht128_warp_4(vf, lane);
