@@ -5459,7 +5459,7 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 const bool use_async_commit_tree = (n_commit > 0) && async_commit && overlap_commit && !engine->use_lsa_indexer && !engine->cold_kv_enabled && engine->st_commit != nullptr;
-                                const bool draft_first_tree = engine->use_z3_draft_first && use_async_commit_tree && eager_draft_launch && upd_dmtp && cont_round && client_ok;
+                                const bool draft_first_tree = engine->should_draft_first(n_commit) && use_async_commit_tree && eager_draft_launch && upd_dmtp && cont_round && client_ok;
                                 if (draft_first_tree) {
                                     engine->record_commit_fork_on(engine->st_main);
                                     const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
@@ -5673,7 +5673,7 @@ int main(int argc, char** argv) {
                             }
                         }
                         const bool use_async_commit_flat = (n_commit > 0) && async_commit && overlap_commit && !engine->use_lsa_indexer && engine->st_commit != nullptr;
-                        const bool draft_first_flat = engine->use_z3_draft_first && use_async_commit_flat && eager_draft_launch && upd_dmtp && cont_round && client_ok;
+                        const bool draft_first_flat = engine->should_draft_first(n_commit) && use_async_commit_flat && eager_draft_launch && upd_dmtp && cont_round && client_ok;
                         if (draft_first_flat) {
                             // Wave Z3a: Record fork right after copy_taps_and_x, launch critical-path `draft_graph` FIRST,
                             // then enqueue `st_commit` concurrently underneath the running 650us `draft_graph`!
