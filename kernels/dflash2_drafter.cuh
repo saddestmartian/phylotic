@@ -720,13 +720,16 @@ inline void launch_dflash2_grouped_conv_apply(
 // ============================================================================
 // 4b. P1-2 Fused `grouped_conv_apply(side) + residual_add(H_res += conv) + rmsnorm_bf16_f32w`
 //     Eliminates 2 kernel launches + intermediate conv_out & H_res HBM/L2 round-trips per sub-layer!
-//     - Fast register-cached 1-pass vectorized `uint4` kernel for `H <= 4096, (H&7)==0, (G_sz&7)==0`
-//       (covers Muse 30B `H=4096` and `muse_mini` `H=512` with ZERO re-reads of `X_in`/`H_res`!).
-//     - General fallback kernel handles arbitrary `H` and `conv_group_size`.
+//     - Fast register-cached 1-pass vectorized `uint4` kernel for `H <= 8192, (H&7)==0, (G_sz&7)==0`:
+//       * `THREADS=256` (`H <= 4096`, e.g. `muse_mini` `H=512`)
+//       * `THREADS=512` (`4096 < H <= 8192`, e.g. Muse-Glimmer-30B `H=6656`, `G_sz=16`)
+//       Each thread holds 2 x `uint4` (16 BF16) in registers -> ZERO re-reads of `X_in`/`H_res`, 0B spills!
+//     - General fallback kernel handles arbitrary `H > 8192` or unaligned pointers/group sizes.
 //     - NOTE: `X_norm_out` must NOT alias `X_in` when `B > 1` (CTA `b` reads `X_in[b-1]`).
 //     - `norm_row_offset`: `0` for normal layers; `1` for final layer (`b=1..B-1 -> X_norm_out[0..B-2]`).
 // ============================================================================
-static __global__ __launch_bounds__(256, 4)
+template <int THREADS>
+static __global__ __launch_bounds__(THREADS, (THREADS <= 256) ? 4 : 2)
 void dflash2_conv_res_norm_vec_bf16_kernel(
     const __nv_bfloat16* __restrict__ X_in,        // [B, H] (16B aligned)
     const __nv_bfloat16* __restrict__ base_kernel, // [2, 2, H] (16B aligned)
@@ -736,9 +739,10 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
     __nv_bfloat16*       __restrict__ X_norm_out,  // optional [B - norm_row_offset, H] (16B aligned, != X_in)
     int B, int H, int conv_group_size, int side, float eps, int norm_row_offset
 ) {
+    constexpr int kWarps = THREADS / 32;
     const int b   = static_cast<int>(blockIdx.x);
-    const int tid = threadIdx.x; // 0..255
-    const int wp  = tid >> 5;    // 0..7
+    const int tid = threadIdx.x; // 0..THREADS-1
+    const int wp  = tid >> 5;    // 0..kWarps-1
     const int ln  = tid & 31;    // 0..31
     if (b >= B) return;
 
@@ -748,9 +752,9 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
     const __nv_bfloat16* del0_ptr  = delta + static_cast<size_t>((b * 2 + side) * 2 + 0) * G;
     const __nv_bfloat16* del1_ptr  = delta + static_cast<size_t>((b * 2 + side) * 2 + 1) * G;
 
-    // Pre-PDL: prefetch immutable `base_kernel` & `norm_w` chunks (up to 2 x 8 = 16 channels/thread -> H <= 4096)
+    // Pre-PDL: prefetch immutable `base_kernel` & `norm_w` chunks (2 x 8 = 16 channels/thread -> H <= THREADS * 16)
     const int c_off0 = tid * 8;
-    const int c_off1 = (tid + 256) * 8;
+    const int c_off1 = (tid + THREADS) * 8;
     const bool has0  = (c_off0 < H);
     const bool has1  = (c_off1 < H);
     const bool do_norm = (norm_w != nullptr && X_norm_out != nullptr && b >= norm_row_offset);
@@ -833,12 +837,12 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             ss += __shfl_xor_sync(0xffffffffu, ss, off);
         }
-        __shared__ alignas(16) float sh_red[8];
+        __shared__ alignas(16) float sh_red[kWarps];
         if (ln == 0) sh_red[wp] = ss;
         __syncthreads();
-        float tot = (ln < 8) ? sh_red[ln] : 0.0f;
+        float tot = (ln < kWarps) ? sh_red[ln] : 0.0f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = kWarps / 2; off > 0; off >>= 1) {
             tot += __shfl_xor_sync(0xffffffffu, tot, off);
         }
         tot = __shfl_sync(0xffffffffu, tot, 0);
@@ -878,6 +882,7 @@ void dflash2_conv_res_norm_generic_bf16_kernel(
     __nv_bfloat16*       __restrict__ X_norm_out,
     int B, int H, int conv_group_size, int side, float eps, int norm_row_offset
 ) {
+    constexpr int kWarps = 8;
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x;
     const int wp  = tid >> 5;
@@ -915,12 +920,12 @@ void dflash2_conv_res_norm_generic_bf16_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             ss += __shfl_xor_sync(0xffffffffu, ss, off);
         }
-        __shared__ alignas(16) float sh_red[8];
+        __shared__ alignas(16) float sh_red[kWarps];
         if (ln == 0) sh_red[wp] = ss;
         __syncthreads();
-        float tot = (ln < 8) ? sh_red[ln] : 0.0f;
+        float tot = (ln < kWarps) ? sh_red[ln] : 0.0f;
         #pragma unroll
-        for (int off = 4; off > 0; off >>= 1) {
+        for (int off = kWarps / 2; off > 0; off >>= 1) {
             tot += __shfl_xor_sync(0xffffffffu, tot, off);
         }
         tot = __shfl_sync(0xffffffffu, tot, 0);
@@ -948,18 +953,26 @@ inline void launch_dflash2_conv_res_norm_bf16(
     int norm_row_offset = 0
 ) {
     if (B <= 0 || H <= 0 || conv_group_size <= 0) return;
-    const bool vec_ok = (H <= 4096) && ((H & 7) == 0) && ((conv_group_size & 7) == 0)
+    const bool vec_ok = (H <= 8192) && ((H & 7) == 0) && ((conv_group_size & 7) == 0)
                      && ((reinterpret_cast<uintptr_t>(X_in)        & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(base_kernel) & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(H_res)       & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(norm_w)      & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(X_norm_out)  & 15u) == 0u);
     if (vec_ok) {
-        dflash2_detail::launch_pdl(
-            optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
-            dflash2_conv_res_norm_vec_bf16_kernel,
-            X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
-            B, H, conv_group_size, side, eps, norm_row_offset);
+        if (H <= 4096) {
+            dflash2_detail::launch_pdl(
+                optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
+                dflash2_conv_res_norm_vec_bf16_kernel<256>,
+                X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                B, H, conv_group_size, side, eps, norm_row_offset);
+        } else {
+            dflash2_detail::launch_pdl(
+                optc_muse_dflash_pdl(), dim3(B), dim3(512), 0, stream,
+                dflash2_conv_res_norm_vec_bf16_kernel<512>,
+                X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                B, H, conv_group_size, side, eps, norm_row_offset);
+        }
     } else {
         dflash2_detail::launch_pdl(
             optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,

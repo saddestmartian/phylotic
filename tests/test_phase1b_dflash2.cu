@@ -1057,9 +1057,11 @@ void test_p0_2b_dflash2_swa_attn_m3(uint32_t& rng) {
 // ----------------------------------------------------------------------------
 void test_p1_2_drafter_flatten_and_wb_ring(uint32_t& rng) {
     printf("\n--- Test 9 (P1-2): Fused conv+res+rmsnorm, W+B Ring & R=256 Selector ---\n");
-    // 9a. Fused `launch_dflash2_conv_res_norm_bf16` vs unfused 3-launch chain (H=4096 & norm_row_offset=1!)
-    {
-        constexpr int B = 16, H = 4096, G_sz = 16, G = H / G_sz;
+    // 9a. Fused `launch_dflash2_conv_res_norm_bf16` vs unfused 3-launch chain
+    //     Tests BOTH `H=4096` (`<256>`) AND real Muse-Glimmer-30B `H=6656` (`<512>`, Salvage #1)!
+    auto test_fused_conv_res_norm = [&](int H, const char* h_tag) {
+        constexpr int B = 16, G_sz = 16;
+        const int G = H / G_sz;
         constexpr float eps = 1e-5f;
         std::vector<__nv_bfloat16> h_x(B * H), h_h0(B * H), h_base(2 * 2 * H), h_del(B * 4 * G);
         std::vector<float> h_nw(H);
@@ -1106,8 +1108,12 @@ void test_p1_2_drafter_flatten_and_wb_ring(uint32_t& rng) {
             href_d[i] = static_cast<double>(bf16_to_f32(href[i]));
             nref_d[i] = static_cast<double>(bf16_to_f32(nref[i]));
         }
-        check_bf16_parity(hfus, href_d, 0.001, 0.999999, "fused_conv_res_norm_H4096_Hres_vs_unfused");
-        check_bf16_parity(nfus, nref_d, 0.001, 0.999999, "fused_conv_res_norm_H4096_Xnorm_vs_unfused");
+        char lbl_h[80], lbl_x[80], lbl_o1[80];
+        snprintf(lbl_h,  sizeof(lbl_h),  "fused_conv_res_norm_%s_Hres_vs_unfused",  h_tag);
+        snprintf(lbl_x,  sizeof(lbl_x),  "fused_conv_res_norm_%s_Xnorm_vs_unfused", h_tag);
+        snprintf(lbl_o1, sizeof(lbl_o1), "fused_conv_res_norm_%s_final_offset1",    h_tag);
+        check_bf16_parity(hfus, href_d, 0.001, 0.999999, lbl_h);
+        check_bf16_parity(nfus, nref_d, 0.001, 0.999999, lbl_x);
 
         // Final-layer mode (`norm_row_offset = 1`: emits b=1..15 into X_norm_out[0..14]!)
         OPTC_CK(cudaMemcpy(d_h_fus, h_h0.data(), h_h0.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
@@ -1117,7 +1123,7 @@ void test_p1_2_drafter_flatten_and_wb_ring(uint32_t& rng) {
         std::vector<__nv_bfloat16> nfus_s((B - 1) * H);
         OPTC_CK(cudaMemcpy(nfus_s.data(), d_n_fus, nfus_s.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
         std::vector<double> nref_s(nref_d.begin() + H, nref_d.end());
-        check_bf16_parity(nfus_s, nref_s, 0.001, 0.999999, "fused_conv_res_norm_final_offset1");
+        check_bf16_parity(nfus_s, nref_s, 0.001, 0.999999, lbl_o1);
 
         // 10x CUDA Graph Determinism on fused conv+res+norm
         cudaStream_t st = nullptr;
@@ -1137,13 +1143,15 @@ void test_p1_2_drafter_flatten_and_wb_ring(uint32_t& rng) {
             OPTC_CK(cudaStreamSynchronize(st));
             OPTC_CK(cudaMemcpy(cur_b.data(), d_n_fus, cur_b.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
             if (r == 0) ref_b = cur_b;
-            else CHECK(ref_b == cur_b, "fused_conv_res_norm 10x Graph diff_bits != 0 on replay %d", r);
+            else CHECK(ref_b == cur_b, "fused_conv_res_norm %s 10x Graph diff_bits != 0 on replay %d", h_tag, r);
         }
         OPTC_CK(cudaGraphExecDestroy(exec));
         OPTC_CK(cudaGraphDestroy(graph));
         OPTC_CK(cudaStreamDestroy(st));
-        printf("  [PASS] 10x CUDA Graph Determinism (fused_conv_res_norm -> diff_bits == 0)\n");
-    }
+        printf("  [PASS] 10x CUDA Graph Determinism (fused_conv_res_norm_%s -> diff_bits == 0)\n", h_tag);
+    };
+    test_fused_conv_res_norm(4096, "H4096");
+    test_fused_conv_res_norm(6656, "H6656");
 
     // 9b. `W + B` zero-rollback ring_cap test on `ctx_kv_prep_ring` + `swa_ring_backup`/`restore_tail`
     {
@@ -1405,10 +1413,10 @@ void bench_m3_cold_l2_ab() {
         arena.rewind(mark);
     }
 
-    // 3. P1-2 Fused `conv(side=1)+res+rmsnorm` (`B=16, H=4096, G_sz=16`, 10 sub-layers/round!)
+    // 3. P1-2 Fused `conv(side=1)+res+rmsnorm` (`B=16, H=6656, G_sz=16`, real Muse-30B 10 sub-layers/round!)
     {
         const size_t mark = arena.save_mark();
-        constexpr int H = 4096, G_sz = 16, G = H / G_sz, NSUB = 10;
+        constexpr int H = 6656, G_sz = 16, G = H / G_sz, NSUB = 10;
         auto* d_x    = arena.alloc_typed<__nv_bfloat16>(T * H);
         auto* d_base = arena.alloc_typed<__nv_bfloat16>(2 * 2 * H);
         auto* d_del  = arena.alloc_typed<__nv_bfloat16>(T * 4 * G);
@@ -1429,15 +1437,25 @@ void bench_m3_cold_l2_ab() {
                 optc::kernels::launch_rmsnorm_bf16_f32w(d_h, d_nw, d_n, T, H, 1e-5f, st);
             }
         });
+        const float ms_generic = time_graph_cold_l2([&]() {
+            for (int k = 0; k < NSUB; ++k) {
+                optc::kernels::dflash2_conv_res_norm_generic_bf16_kernel<<<T, 256, 0, st>>>(
+                    d_x, d_base, d_del, d_h, d_nw, d_n, T, H, G_sz, 1, 1e-5f, 0);
+            }
+        });
         const float ms_fused = time_graph_cold_l2([&]() {
             for (int k = 0; k < NSUB; ++k) {
                 optc::kernels::launch_dflash2_conv_res_norm_bf16(d_x, d_base, d_del, d_h, d_nw, d_n, T, H, G_sz, 1, 1e-5f, st);
             }
         });
-        printf("  [BENCH Cold-L2 Graph P1-2 Drafter conv(side=1)+res+rmsnorm B=16 H=4096 (10x/round)]\n");
-        printf("    Unfused(30x) = %5.2f us/sub (%5.3f ms/10x) | Fused(10x) = %5.2f us/sub (%5.3f ms/10x) | speedup = %.2fx\n",
-               ms_unfused * 1000.0f / NSUB, ms_unfused, ms_fused * 1000.0f / NSUB, ms_fused, ms_unfused / ms_fused);
-        CHECK(ms_fused < ms_unfused, "P1-2 fused conv+res+norm Cold-L2 regression!");
+        printf("  [BENCH Cold-L2 Graph P1-2 Drafter conv(side=1)+res+rmsnorm B=16 H=6656 (10x/round)]\n");
+        printf("    Unfused(30x) = %5.2f us/sub (%5.3f ms/10x) | Generic(10x) = %5.2f us/sub (%5.3f ms/10x) | FusedVec512(10x) = %5.2f us/sub (%5.3f ms/10x) | vsGen=%.2fx vsUnf=%.2fx\n",
+               ms_unfused * 1000.0f / NSUB, ms_unfused,
+               ms_generic * 1000.0f / NSUB, ms_generic,
+               ms_fused * 1000.0f / NSUB, ms_fused,
+               ms_generic / ms_fused, ms_unfused / ms_fused);
+        CHECK(ms_fused < ms_unfused && ms_fused < ms_generic,
+              "P1-2 fused vec512 conv+res+norm H=6656 Cold-L2 regression!");
         arena.rewind(mark);
     }
 
