@@ -486,8 +486,8 @@ static int run_smoke_self_test(
 
         // Commit 6 Win 2 Regression Check 10: presence_penalty sensitivity + Basalt `<think>` answer_room wrap-up!
         {
-            std::string bp0 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":0.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
-            std::string bp2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":24,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":2.0,\"frequency_penalty\":1.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
+            std::string bp0 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":48,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":0.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
+            std::string bp2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":48,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":2.0,\"frequency_penalty\":1.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
             auto rp0 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp0.size()) + "\r\n\r\n" + bp0);
             auto rp2 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp2.size()) + "\r\n\r\n" + bp2);
             if (rp0.find("200 OK") == std::string::npos || rp2.find("200 OK") == std::string::npos ||
