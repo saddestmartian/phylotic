@@ -52,14 +52,20 @@ import numpy as np
 
 try:
     import torch
-except ImportError as exc:
-    raise RuntimeError("pack_drafter_dmtp.py requires PyTorch (`torch`)") from exc
+    _no_grad = torch.no_grad
+except ImportError:
+    torch = None
+    def _no_grad():
+        return lambda fn: fn
 
 _ENGINE_DIR = Path(__file__).resolve().parent
 if str(_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(_ENGINE_DIR))
 
 import pack_optc as po
+
+VALID_MAGICS = getattr(po, "VALID_MAGICS", (b"OPTCv001", b"JANEv001"))
+EXIT_SKIP_NO_TORCH = getattr(po, "EXIT_SKIP_NO_TORCH", 77)
 
 
 # ============================================================================
@@ -167,15 +173,15 @@ def load_vocab_ids_any(vocab_path: Path, expected_size: int | None = None) -> to
 
 
 def read_optc_container(path: Path) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    """Reads an `OPTCv001` header, metadata JSON, and tensor directory (CPU verification helper)."""
+    """Reads an `OPTCv001` or `JANEv001` header, metadata JSON, and tensor directory (CPU verification helper)."""
     with path.open("rb") as f:
         hdr_fmt = "<8sIIQQQQQ"
         hdr_sz = struct.calcsize(hdr_fmt)
         magic, ver, tcount, dir_off, data_off, meta_off, meta_bytes, total_bytes = struct.unpack(
             hdr_fmt, f.read(hdr_sz)
         )
-        if magic != po.MAGIC or ver != 1:
-            raise ValueError(f"Invalid OPTC header in {path}: magic={magic!r}, ver={ver}")
+        if magic not in VALID_MAGICS or ver != 1:
+            raise ValueError(f"Invalid container header in {path}: magic={magic!r}, ver={ver}")
         f.seek(meta_off)
         meta = json.loads(f.read(meta_bytes).decode("utf-8"))
         f.seek(dir_off)
@@ -196,9 +202,16 @@ def read_optc_container(path: Path) -> tuple[dict[str, Any], dict[str, dict[str,
 
 
 def slice_lm_head_rows(target_path: Path, vocab_ids: torch.Tensor) -> torch.Tensor:
-    """Extracts FP32 rows `vocab_ids` from a target `lm_head` (supports `.optc` INT6-g32 OR safetensors)."""
+    """Extracts FP32 rows `vocab_ids` from a target `lm_head` (supports `.optc`/`.jane` INT6-g32 OR safetensors)."""
     vids_np = vocab_ids.cpu().numpy().astype(np.int64)
-    if target_path.is_file() and target_path.suffix.lower() == ".optc":
+    is_container = False
+    if target_path.is_file():
+        if target_path.suffix.lower() in (".optc", ".jane"):
+            is_container = True
+        else:
+            with target_path.open("rb") as f_peek:
+                is_container = f_peek.read(8) in VALID_MAGICS
+    if is_container:
         _, entries = read_optc_container(target_path)
         if "lm_head.qlo" in entries and "lm_head.qhi" in entries and "lm_head.sc" in entries:
             e_lo = entries["lm_head.qlo"]
@@ -244,7 +257,7 @@ def slice_lm_head_rows(target_path: Path, vocab_ids: torch.Tensor) -> torch.Tens
 # ============================================================================
 # Core Packer: MTP-T1 + DMTP 5-Layer + 32K H64-INT6 Draft Head -> OPTCv001
 # ============================================================================
-@torch.no_grad()
+@_no_grad()
 def pack_dmtp_to_optc(
     mtp_path: Path,
     dmtp_path: Path,
@@ -672,9 +685,37 @@ def pack_dmtp_to_optc(
 # ============================================================================
 # CPU Self-Test (Zero GPU Required!)
 # ============================================================================
-@torch.no_grad()
-def run_self_test() -> None:
+def run_magic_container_cpu_self_test() -> None:
+    """Pure-CPU check that read_optc_container accepts BOTH OPTCv001 and JANEv001 magics."""
+    with tempfile.TemporaryDirectory() as td:
+        for mgc in VALID_MAGICS:
+            p = Path(td) / f"dmtp_{mgc.decode('ascii')}.jane"
+            wr = po.OptcContainerWriter()
+            wr.add("dmtp.test", po.FMT_FP32, [4], np.zeros(4, dtype=np.float32).tobytes())
+            wr.write(p, {"arch": "optc_dmtp_v1", "optc_version": 1}, magic=mgc)
+            meta, entries = read_optc_container(p)
+            assert meta["arch"] == "optc_dmtp_v1" and "dmtp.test" in entries
+        p_bad = Path(td) / "bad.jane"
+        p_bad.write_bytes(struct.pack("<8sIIQQQQQ", b"BADMAGIC", 1, 0, 256, 256, 256, 2, 258))
+        rejected = False
+        try:
+            read_optc_container(p_bad)
+        except ValueError:
+            rejected = True
+        assert rejected, "Invalid magic not rejected by read_optc_container"
+    print("[PASS] pack_drafter_dmtp.py dual-magic (OPTCv001 + JANEv001) reader check OK", flush=True)
+
+
+@_no_grad()
+def run_self_test(require_torch: bool = False) -> None:
     """Creates a tiny synthetic MTP-T1 + DMTP + target lm_head on CPU, packs to OPTCv001, and checks roundtrip."""
+    run_magic_container_cpu_self_test()
+    if torch is None:
+        if require_torch:
+            print("[FAIL] --require-torch specified, but PyTorch (`torch`) is not installed", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(f"[SKIP] torch not installed; skipped torch-only DMTP packer self-test (exit {EXIT_SKIP_NO_TORCH})", flush=True)
+        sys.exit(EXIT_SKIP_NO_TORCH)
     from safetensors.torch import save_file
 
     t0 = time.time()
@@ -920,6 +961,7 @@ def run_self_test() -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Pack MTP-T1 + DMTP 5L into canonical OPTCv001 (`optc_dmtp_v1`) container")
     ap.add_argument("--self-test", action="store_true", help="Run CPU synthetic roundtrip verification and exit")
+    ap.add_argument("--require-torch", action="store_true", help="Fail (exit 1) instead of skipping (exit 77) in --self-test when torch is missing")
     ap.add_argument("--mtp-path", type=str, default="", help="Path to MTP-T1 .safetensors file or HF checkpoint dir")
     ap.add_argument("--dmtp-dir", type=str, default="", help="Path to DMTP dir (with model.safetensors + config.json) or .safetensors file")
     ap.add_argument("--out", type=str, default="", help="Output .optc path")
@@ -947,8 +989,11 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.self_test:
-        run_self_test()
+        run_self_test(require_torch=args.require_torch)
         return
+
+    if torch is None:
+        raise RuntimeError("pack_drafter_dmtp.py requires PyTorch (`torch`) for packing checkpoints")
 
     if not args.mtp_path or not args.dmtp_dir or not args.out:
         ap.error("--mtp-path, --dmtp-dir, and --out are required unless --self-test is passed")

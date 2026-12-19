@@ -22,15 +22,18 @@ where nvcc >nul 2>&1 || (
 )
 :nvcc_ok
 if not exist build mkdir build
-"%NVCC%" -O3 -std=c++20 -arch=sm_120a --use_fast_math ^
-  -Xcompiler "/EHsc /utf-8 /bigobj" ^
+"%NVCC%" -O3 -std=c++20 -arch=sm_120a --use_fast_math -Xptxas=-v ^
+  -Xcompiler "/MT /EHsc /utf-8 /bigobj" ^
   -Iinclude -Ikernels ^
   src\phylotic_server.cu ^
   -lcublas -lcudart -lws2_32 ^
-  -o build\phylotic-server.exe
-if errorlevel 1 exit /b 1
+  -o build\phylotic-server.exe > build\ptxas_report.log 2>&1
+if errorlevel 1 (
+    type build\ptxas_report.log
+    exit /b 1
+)
 if exist tokenizer.json (
     build\phylotic-server.exe --smoke-self-test --tokenizer tokenizer.json
 ) else (
-    echo [BUILD OK] build\phylotic-server.exe built cleanly. Run with --smoke-self-test --tokenizer ^<path\to\tokenizer.json^> to self-test.
+    echo [BUILD OK] build\phylotic-server.exe built cleanly ^(ptxas log: build\ptxas_report.log^). Run with --smoke-self-test --tokenizer ^<path\to\tokenizer.json^> to self-test.
 )

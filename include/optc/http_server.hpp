@@ -40,9 +40,9 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include <sstream>
 #include <string>
 #include <thread>
-#include "dashboard_html.hpp"
-#include <thread>
 #include <vector>
+#include "dashboard_html.hpp"
+#include "json_mini.hpp"
 
 namespace optc {
 
@@ -101,70 +101,6 @@ struct GenerateStats {
 
 using TokenCallback = std::function<bool(const std::string& text_piece)>;
 using GenerateFn = std::function<GenerateStats(const GenerateRequest&, TokenCallback)>;
-
-inline std::string json_escape(const std::string& s) {
-    std::string out;
-    out.reserve(s.size() + 16);
-    const size_t n = s.size();
-    size_t i = 0;
-    while (i < n) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80) {
-            switch (c) {
-                case '"':  out += "\\\""; break;
-                case '\\': out += "\\\\"; break;
-                case '\b': out += "\\b"; break;
-                case '\f': out += "\\f"; break;
-                case '\n': out += "\\n"; break;
-                case '\r': out += "\\r"; break;
-                case '\t': out += "\\t"; break;
-                default:
-                    if (c < 0x20) {
-                        char buf[8];
-                        std::snprintf(buf, sizeof(buf), "\\u%04x", c);
-                        out += buf;
-                    } else {
-                        out.push_back(static_cast<char>(c));
-                    }
-            }
-            ++i;
-            continue;
-        }
-        // Validate multi-byte UTF-8 sequences; replace any malformed/truncated bytes with U+FFFD
-        size_t seq_len = 0;
-        uint32_t cp = 0;
-        if ((c & 0xE0) == 0xC0 && i + 1 < n) {
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
-            if ((c1 & 0xC0) == 0x80) {
-                cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
-                if (cp >= 0x80) seq_len = 2;
-            }
-        } else if ((c & 0xF0) == 0xE0 && i + 2 < n) {
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
-            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
-                cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
-                if (cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF)) seq_len = 3;
-            }
-        } else if ((c & 0xF8) == 0xF0 && i + 3 < n) {
-            const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
-            const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
-            const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
-            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
-                cp = ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
-                if (cp >= 0x10000 && cp <= 0x10FFFF) seq_len = 4;
-            }
-        }
-        if (seq_len > 0) {
-            out.append(s, i, seq_len);
-            i += seq_len;
-        } else {
-            out += "\xEF\xBF\xBD"; // UTF-8 U+FFFD replacement char
-            ++i;
-        }
-    }
-    return out;
-}
 
 inline std::string trim_ascii(const std::string& s) {
     size_t b = 0;
@@ -354,25 +290,9 @@ public:
 
     static constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB DoS cap
     static constexpr size_t kMaxHeaderBytes = 64ULL * 1024ULL;
-    static constexpr int    kMaxJsonDepth = 64;
+    static constexpr int    kMaxJsonDepth = ::optc::kMaxJsonDepth;
 
-    struct JsonVal {
-        enum Kind { JNull, JBool, JNum, JStr, JArr, JObj } kind = JNull;
-        bool b = false;
-        double num = 0.0;
-        uint64_t u64 = 0;
-        std::string str;
-        std::vector<JsonVal> arr;
-        std::vector<std::pair<std::string, JsonVal>> obj;
-
-        const JsonVal* get(const char* key) const {
-            if (kind != JObj) return nullptr;
-            for (const auto& kv : obj) {
-                if (kv.first == key) return &kv.second;
-            }
-            return nullptr;
-        }
-    };
+    using JsonVal = ::optc::JsonVal;
 
     static std::string flatten_content_blocks(const JsonVal& v) {
         if (v.kind == JsonVal::JStr) return v.str;
@@ -593,44 +513,11 @@ public:
     }
 
     static bool parse_json_root_public(const std::string& s, JsonVal& out) {
-        size_t pos = 0;
-        if (!parse_json_value(s, pos, out, 0)) return false;
-        skip_ws(s, pos);
-        return pos == s.size();
+        return ::optc::parse_json_root_public(s, out);
     }
 
     static std::string json_val_to_string(const JsonVal& v) {
-        switch (v.kind) {
-            case JsonVal::JNull: return "null";
-            case JsonVal::JBool: return v.b ? "true" : "false";
-            case JsonVal::JNum:
-                if (!v.str.empty()) return v.str;
-                {
-                    char nb[64];
-                    std::snprintf(nb, sizeof(nb), "%.15g", v.num);
-                    return std::string(nb);
-                }
-            case JsonVal::JStr: return "\"" + json_escape(v.str) + "\"";
-            case JsonVal::JArr: {
-                std::string out = "[";
-                for (size_t i = 0; i < v.arr.size(); ++i) {
-                    if (i > 0) out += ",";
-                    out += json_val_to_string(v.arr[i]);
-                }
-                out += "]";
-                return out;
-            }
-            case JsonVal::JObj: {
-                std::string out = "{";
-                for (size_t i = 0; i < v.obj.size(); ++i) {
-                    if (i > 0) out += ",";
-                    out += "\"" + json_escape(v.obj[i].first) + "\":" + json_val_to_string(v.obj[i].second);
-                }
-                out += "}";
-                return out;
-            }
-        }
-        return "null";
+        return ::optc::json_val_to_string(v);
     }
 
     static GenerateRequest parse_request_json(const std::string& body, const std::string& def_model) {
@@ -896,145 +783,6 @@ private:
             "Cache-Control: no-cache\r\n"
             "Connection: close\r\n\r\n";
         return send_all(s, hdr);
-    }
-
-    static int hex_val(char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-        return -1;
-    }
-
-    static void append_utf8_cp(uint32_t cp, std::string& out) {
-        if (cp < 0x80) {
-            out.push_back(static_cast<char>(cp));
-        } else if (cp < 0x800) {
-            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else if (cp < 0x10000) {
-            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        } else {
-            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-        }
-    }
-
-    static void skip_ws(const std::string& s, size_t& pos) {
-        while (pos < s.size()) {
-            char c = s[pos];
-            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') ++pos;
-            else break;
-        }
-    }
-
-    static bool parse_json_str(const std::string& body, size_t& pos, std::string& out) {
-        if (pos >= body.size() || body[pos] != '"') return false;
-        ++pos;
-        out.clear();
-        while (pos < body.size()) {
-            char c = body[pos++];
-            if (c == '"') return true;
-            if (c == '\\' && pos < body.size()) {
-                char e = body[pos++];
-                if (e == 'n') out.push_back('\n');
-                else if (e == 'r') out.push_back('\r');
-                else if (e == 't') out.push_back('\t');
-                else if (e == 'b') out.push_back('\b');
-                else if (e == 'f') out.push_back('\f');
-                else if (e == '"') out.push_back('"');
-                else if (e == '\\') out.push_back('\\');
-                else if (e == '/') out.push_back('/');
-                else if (e == 'u' && pos + 4 <= body.size()) {
-                    int h0 = hex_val(body[pos]), h1 = hex_val(body[pos+1]), h2 = hex_val(body[pos+2]), h3 = hex_val(body[pos+3]);
-                    if (h0 >= 0 && h1 >= 0 && h2 >= 0 && h3 >= 0) {
-                        uint32_t cp = static_cast<uint32_t>((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-                        pos += 4;
-                        if (cp >= 0xD800 && cp <= 0xDBFF && pos + 6 <= body.size() && body[pos] == '\\' && body[pos+1] == 'u') {
-                            int l0 = hex_val(body[pos+2]), l1 = hex_val(body[pos+3]), l2 = hex_val(body[pos+4]), l3 = hex_val(body[pos+5]);
-                            if (l0 >= 0 && l1 >= 0 && l2 >= 0 && l3 >= 0) {
-                                uint32_t lo = static_cast<uint32_t>((l0 << 12) | (l1 << 8) | (l2 << 4) | l3);
-                                if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                                    pos += 6;
-                                }
-                            }
-                        }
-                        append_utf8_cp(cp, out);
-                    }
-                } else out.push_back(e);
-            } else out.push_back(c);
-        }
-        return false;
-    }
-
-    static bool parse_json_value(const std::string& s, size_t& pos, JsonVal& out, int depth) {
-        if (depth > kMaxJsonDepth) return false;
-        skip_ws(s, pos);
-        if (pos >= s.size()) return false;
-        char c = s[pos];
-        if (c == '"') {
-            out.kind = JsonVal::JStr;
-            return parse_json_str(s, pos, out.str);
-        }
-        if (c == '{') {
-            out.kind = JsonVal::JObj;
-            out.obj.clear();
-            ++pos;
-            skip_ws(s, pos);
-            if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
-            while (pos < s.size()) {
-                skip_ws(s, pos);
-                std::string key;
-                if (!parse_json_str(s, pos, key)) return false;
-                skip_ws(s, pos);
-                if (pos >= s.size() || s[pos] != ':') return false;
-                ++pos;
-                JsonVal val;
-                if (!parse_json_value(s, pos, val, depth + 1)) return false;
-                out.obj.emplace_back(std::move(key), std::move(val));
-                skip_ws(s, pos);
-                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
-                if (pos < s.size() && s[pos] == '}') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (c == '[') {
-            out.kind = JsonVal::JArr;
-            out.arr.clear();
-            ++pos;
-            skip_ws(s, pos);
-            if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
-            while (pos < s.size()) {
-                JsonVal elem;
-                if (!parse_json_value(s, pos, elem, depth + 1)) return false;
-                out.arr.push_back(std::move(elem));
-                skip_ws(s, pos);
-                if (pos < s.size() && s[pos] == ',') { ++pos; continue; }
-                if (pos < s.size() && s[pos] == ']') { ++pos; return true; }
-                return false;
-            }
-            return false;
-        }
-        if (s.compare(pos, 4, "true") == 0)  { out.kind = JsonVal::JBool; out.b = true;  pos += 4; return true; }
-        if (s.compare(pos, 5, "false") == 0) { out.kind = JsonVal::JBool; out.b = false; pos += 5; return true; }
-        if (s.compare(pos, 4, "null") == 0)  { out.kind = JsonVal::JNull; pos += 4; return true; }
-        if (c == '-' || (c >= '0' && c <= '9')) {
-            out.kind = JsonVal::JNum;
-            const char* p0 = s.c_str() + pos;
-            char* endp = nullptr;
-            out.num = std::strtod(p0, &endp);
-            if (endp == p0) return false;
-            out.str.assign(p0, static_cast<size_t>(endp - p0));
-            out.u64 = (c == '-') ? 0ULL : static_cast<uint64_t>(std::strtoull(p0, nullptr, 10));
-            pos += static_cast<size_t>(endp - p0);
-            return true;
-        }
-        return false;
     }
 
     void handle_client(optc_sock_t s) {

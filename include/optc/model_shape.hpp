@@ -1,21 +1,41 @@
 #pragma once
-// Option C Private Engine (`optc-engine`) — 11-Axis Future-Proof ModelShape Contract
-// Supports BOTH Qwen4-35B-A3B (primary RTX 5090 32 GiB target) AND Qwen 4 Flash-Next (125B+ MoE)
-// with ZERO hardcoded power-of-2 assumptions (every tiled width aligns to multiples of 64).
+// Option C Private Engine (`optc-engine`) — Multi-Arch ModelShape Contract
+// Supports Qwen4-35B-A3B, Qwen4 Flash-Next (125B MoE), Dense-Hybrid (Muse-Glimmer-1.5-30B),
+// and Latent-MoE architectures with zero hardcoded power-of-2 assumptions (every tiled width aligns to multiples of 64).
 
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace optc {
 
 static constexpr int kMaxLayers = 96;
 
 enum class LayerType : uint8_t {
-    GDN = 0, // GatedDeltaNet linear attention
-    QSA = 1, // Sparse Query-Key-Value full attention + indexer
+    GDN = 0,         // GatedDeltaNet linear attention
+    QSA = 1,         // Sparse Query-Key-Value full attention + indexer
+    SWA = 2,         // Sliding Window Attention
+    GLOBAL_NOPE = 3, // Global NoPE full attention (no RoPE)
+    GDP = 4,         // Gated Delta / sparse-indexed attention
+};
+
+enum class ArchFamily : uint8_t {
+    QWEN4_EXP = 0,
+    DENSE_HYBRID = 1,
+    NEMOCHONK_LATENT_MOE = 2,
+};
+
+enum class NormType : uint8_t {
+    ONE_PLUS_W = 0, // RMSNorm with (1 + weight)
+    STANDARD_W = 1, // RMSNorm with weight
+};
+
+enum class ActType : uint8_t {
+    SWIGLU = 0,
+    CLAMPED_RELU2 = 1,
 };
 
 enum class OutputGateType : uint8_t {
@@ -30,7 +50,7 @@ enum class HNormScope : uint8_t {
 
 enum class ExpertTierMode : uint8_t {
     VRAM_RESIDENT = 0,      // Mode 0 (35B): 100% VRAM resident, zero PCIe doorbell
-    PINNED_RAM_ROTATION = 1 // Mode 1 (125B+): Strata pinned-RAM + exchange rotation + cudaMemcpyBatchAsync
+    PINNED_RAM_ROTATION = 1 // Mode 1 (125B+): Tiered pinned-RAM + exchange rotation + cudaMemcpyBatchAsync
 };
 
 enum class PleStoreMode : uint8_t {
@@ -54,27 +74,38 @@ enum class QuantFormat : uint8_t {
 struct ModelShape {
     std::string name;
 
+    // Multi-architecture dispatch & tokenizer/template metadata (Qwen4-compatible defaults)
+    ArchFamily arch_family = ArchFamily::QWEN4_EXP;
+    std::string tokenizer_type = "qwen4_bpe";
+    std::string chat_template = "qwen4";
+    NormType norm_type = NormType::ONE_PLUS_W;
+    ActType act_type = ActType::SWIGLU;
+
     // Axis 1-2: Layer topology & non-pow2 multiple-of-64 widths
     int n_layers = 40;
-    int hidden_size = 2048;        // 2048 (35B) | 2560 (Flash-Next 125B)
+    int hidden_size = 2048;        // 2048 (35B) | 2560 (Flash-Next 125B) | 6656 (Muse-Glimmer 30B)
     int vocab_size = 248320;       // Exact Qwen4 / Flash-Next vocab
-    int hc_count = 4;              // Hyper-connection residual streams
-    int hc_lowrank = 256;          // 256 (35B) | 320 (Flash-Next 125B)
+    int hc_count = 4;              // Hyper-connection residual streams (4=QWEN4_EXP, 1=DENSE_HYBRID, 3=NEMOCHONK)
+    int hc_lowrank = 256;          // 256 (35B) | 320 (Flash-Next 125B) | 0 (DENSE_HYBRID)
 
-    // Axis 3: MoE geometry + per-layer adaptive top_k (Stage 2a locked: L0..15:6 / L16..39:4!)
+    // Axis 3: MoE / Dense MLP geometry + per-layer adaptive top_k (Stage 2a locked: L0..15:6 / L16..39:4!)
     int n_experts = 256;
-    int moe_intermediate = 512;    // 512 (35B) | 640 (Flash-Next 125B)
-    int shared_intermediate = 512; // 512 (35B) | 640 (Flash-Next 125B)
+    int moe_intermediate = 512;    // 512 (35B) | 640 (Flash-Next 125B) | 0 (dense)
+    int shared_intermediate = 512; // 512 (35B) | 640 (Flash-Next 125B) | 0 (dense)
+    int dense_intermediate = 0;    // 0 (MoE) | 19968 (Muse-Glimmer 30B)
     std::array<uint8_t, kMaxLayers> layer_top_k{};
     std::array<LayerType, kMaxLayers> layer_types{};
 
-    // Axis 4-6: GDN + QSA + Indexer geometry
-    int gdn_k_heads = 16;          // 16 (35B) | 24 (Flash-Next)
+    // Axis 4-6: GDN + QSA/SWA/Global + Indexer geometry
+    int gdn_k_heads = 16;          // 16 (35B / Flash-Next)
     int gdn_v_heads = 32;          // 32 (35B) | 48 (Flash-Next)
     int gdn_head_dim = 128;
-    int qsa_q_heads = 16;
+    int qsa_q_heads = 16;          // 16 (35B) | 24 (Flash-Next) | 32 (Muse-Glimmer)
     int qsa_kv_heads = 2;
-    int qsa_head_dim = 256;
+    int qsa_head_dim = 256;        // 256 (35B / Flash-Next) | 128 (Muse-Glimmer)
+    int swa_window = 0;            // 0 (no SWA) | 2048 (Muse-Glimmer)
+    bool qk_norm_scaleless = false;
+    bool attn_output_gate = false;
     int idx_n_heads = 4;
     int idx_head_dim = 128;        // 128 (35B) | 128 or 256 (Flash-Next)
     int idx_compress_ratio = 4;
@@ -85,7 +116,7 @@ struct ModelShape {
     // Axis 7-8: Gates, norms & PLE
     OutputGateType output_gate = OutputGateType::SILU; // SIGMOID for real Qwen4-35B; SILU default for legacy mini tests
     HNormScope hnorm_scope = HNormScope::PER_STREAM;
-    int ple_layer_idx = 1;         // Layer 1 PLE
+    int ple_layer_idx = 1;         // Layer 1 PLE (-1 = disabled)
     int ple_embed_dim = 1024;
     int ple_conv_dilation = 4;     // 3 for real Qwen4-35B; 4 default for legacy M8 mini test
     int ple_ngram_size = 4;
@@ -95,6 +126,8 @@ struct ModelShape {
     int drafter_layers = 4;
     int drafter_hidden = 2048;
     int drafter_n_experts = 0;     // 0 = dense T1/M1 drafter
+    std::vector<int> tap_layers;   // Optional drafter tap layer indices (empty = use engine/drafter default)
+    std::vector<int32_t> eos_token_ids; // Explicit EOS token IDs (empty = legacy Qwen4 fallback when QWEN4_EXP)
 
     // Axis 10-11: Dual-Mode Expert Tier & PLE Store + Quantization Contract
     ExpertTierMode expert_tier = ExpertTierMode::VRAM_RESIDENT;
@@ -104,7 +137,7 @@ struct ModelShape {
     QuantFormat lm_head_quant = QuantFormat::INT6_G32;
     QuantFormat residual_x_dtype = QuantFormat::BF16;
 
-    // Paged KV Pool (TensorFold 512-token pages)
+    // Paged KV Pool (512-token pages)
     int kv_page_tokens = 512;
     int max_context_tokens = 1048576; // 1M exact context
 
@@ -116,18 +149,84 @@ struct ModelShape {
         };
         if (n_layers <= 0 || n_layers > kMaxLayers)
             throw std::invalid_argument("n_layers out of range");
+        if (vocab_size <= 0)
+            throw std::invalid_argument("vocab_size must be >0");
         check_m64(hidden_size, "hidden_size");
-        check_m64(hc_lowrank, "hc_lowrank");
-        check_m64(moe_intermediate, "moe_intermediate");
-        check_m64(shared_intermediate, "shared_intermediate");
-        check_m64(gdn_head_dim, "gdn_head_dim");
-        check_m64(qsa_head_dim, "qsa_head_dim");
-        check_m64(idx_head_dim, "idx_head_dim");
-        if (hc_count != 4)
-            throw std::invalid_argument("hc_count must be 4 in v1 kernels");
+
+        switch (arch_family) {
+            case ArchFamily::QWEN4_EXP:
+                if (hc_count != 4)
+                    throw std::invalid_argument("hc_count must be 4 for QWEN4_EXP");
+                check_m64(hc_lowrank, "hc_lowrank");
+                break;
+            case ArchFamily::DENSE_HYBRID:
+                if (hc_count != 1)
+                    throw std::invalid_argument("hc_count must be 1 for DENSE_HYBRID");
+                if (hc_lowrank != 0)
+                    throw std::invalid_argument("hc_lowrank must be 0 for DENSE_HYBRID");
+                check_m64(dense_intermediate, "dense_intermediate");
+                break;
+            case ArchFamily::NEMOCHONK_LATENT_MOE:
+                if (hc_count != 3)
+                    throw std::invalid_argument("hc_count must be 3 for NEMOCHONK_LATENT_MOE");
+                if (hc_lowrank < 0 || (hc_lowrank > 0 && (hc_lowrank % 64) != 0))
+                    throw std::invalid_argument("hc_lowrank must be 0 or multiple of 64 for NEMOCHONK_LATENT_MOE");
+                break;
+            default:
+                throw std::invalid_argument("unknown arch_family");
+        }
+
+        bool has_gdn = false;
+        bool has_qsa = false;
+        bool has_swa = false;
+        bool has_global_nope = false;
+        bool has_gdp = false;
         for (int i = 0; i < n_layers; ++i) {
-            if (layer_top_k[i] == 0 || layer_top_k[i] > n_experts)
-                throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
+            switch (layer_types[i]) {
+                case LayerType::GDN:         has_gdn = true; break;
+                case LayerType::QSA:         has_qsa = true; break;
+                case LayerType::SWA:         has_swa = true; break;
+                case LayerType::GLOBAL_NOPE: has_global_nope = true; break;
+                case LayerType::GDP:         has_gdp = true; break;
+                default:
+                    throw std::invalid_argument("unknown layer_type at layer " + std::to_string(i));
+            }
+        }
+
+        if (n_experts < 0)
+            throw std::invalid_argument("n_experts must be >= 0");
+        if (n_experts > 0) {
+            check_m64(moe_intermediate, "moe_intermediate");
+            check_m64(shared_intermediate, "shared_intermediate");
+            for (int i = 0; i < n_layers; ++i) {
+                if (layer_top_k[i] == 0 || layer_top_k[i] > n_experts)
+                    throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
+            }
+        } else {
+            check_m64(dense_intermediate, "dense_intermediate");
+        }
+
+        if (has_gdn) {
+            check_m64(gdn_head_dim, "gdn_head_dim");
+            if (gdn_k_heads <= 0 || gdn_v_heads <= 0)
+                throw std::invalid_argument("gdn_k_heads and gdn_v_heads must be >0 when GDN layers exist");
+        }
+        if (has_qsa || has_swa || has_global_nope || has_gdp) {
+            check_m64(qsa_head_dim, "qsa_head_dim");
+            if (qsa_q_heads <= 0 || qsa_kv_heads <= 0)
+                throw std::invalid_argument("qsa_q_heads and qsa_kv_heads must be >0 when attention layers exist");
+        }
+        if (has_qsa || has_gdp) {
+            check_m64(idx_head_dim, "idx_head_dim");
+        }
+        if (has_swa && swa_window <= 0) {
+            throw std::invalid_argument("swa_window must be >0 when SWA layers exist");
+        }
+
+        for (int tl : tap_layers) {
+            if (tl < 0 || tl >= n_layers) {
+                throw std::invalid_argument("tap_layer out of range: " + std::to_string(tl));
+            }
         }
     }
 
@@ -143,9 +242,26 @@ struct ModelShape {
         return c;
     }
 
+    int num_swa_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::SWA) ++c;
+        return c;
+    }
+
+    int num_global_nope_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GLOBAL_NOPE) ++c;
+        return c;
+    }
+
     static ModelShape qwen4_35b_a3b(bool adaptive_l0_15_k6 = true) {
         ModelShape s;
         s.name = adaptive_l0_15_k6 ? "Qwen4-35B-A3B-OptC-Adaptive64" : "Qwen4-35B-A3B-OptC-Top4";
+        s.arch_family = ArchFamily::QWEN4_EXP;
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "qwen4";
+        s.norm_type = NormType::ONE_PLUS_W;
+        s.act_type = ActType::SWIGLU;
         s.n_layers = 40;
         s.hidden_size = 2048;
         s.vocab_size = 248320;
@@ -168,6 +284,7 @@ struct ModelShape {
         s.output_gate = OutputGateType::SIGMOID;
         s.ple_embed_dim = 2048;
         s.ple_conv_dilation = 3;
+        s.eos_token_ids = {248046, 248044};
         s.expert_tier = ExpertTierMode::VRAM_RESIDENT;
         s.ple_store = PleStoreMode::RAM_INT4_RESIDENT;
         for (int i = 0; i < s.n_layers; ++i) {
@@ -178,21 +295,27 @@ struct ModelShape {
         return s;
     }
 
+    // Schema-validated preset for Qwen4-Flash-Next-125B (execution caps in engine/runtime updated in Phase 2a).
     static ModelShape flash_next_125b() {
         ModelShape s;
         s.name = "Qwen4-Flash-Next-125B-FutureProof";
+        s.arch_family = ArchFamily::QWEN4_EXP;
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "qwen4";
+        s.norm_type = NormType::ONE_PLUS_W;
+        s.act_type = ActType::SWIGLU;
         s.n_layers = 48;
         s.hidden_size = 2560; // Non-pow2! Multiple of 64!
         s.vocab_size = 248320;
         s.hc_count = 4;
         s.hc_lowrank = 320;   // Non-pow2! Multiple of 64!
-        s.n_experts = 256;
+        s.n_experts = 512;
         s.moe_intermediate = 640;
         s.shared_intermediate = 640;
-        s.gdn_k_heads = 24;
+        s.gdn_k_heads = 16;
         s.gdn_v_heads = 48;
         s.gdn_head_dim = 128;
-        s.qsa_q_heads = 20;
+        s.qsa_q_heads = 24;
         s.qsa_kv_heads = 2;
         s.qsa_head_dim = 256;
         s.idx_n_heads = 4;
@@ -201,13 +324,58 @@ struct ModelShape {
         s.idx_budget = 2048;
         s.rope_theta = 10000000.0f;
         s.output_gate = OutputGateType::SIGMOID;
-        s.ple_embed_dim = 2048;
+        s.ple_embed_dim = 2560;
         s.ple_conv_dilation = 3;
+        s.eos_token_ids = {248046, 248044};
         s.expert_tier = ExpertTierMode::PINNED_RAM_ROTATION;
         s.ple_store = PleStoreMode::DIRECT_NVME_CACHE;
         for (int i = 0; i < s.n_layers; ++i) {
             s.layer_types[i] = ((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN;
-            s.layer_top_k[i] = (i < 16) ? 6 : 4;
+            s.layer_top_k[i] = 10;
+        }
+        s.validate();
+        return s;
+    }
+
+    static ModelShape muse_glimmer_30b() {
+        ModelShape s;
+        s.name = "Muse-Glimmer-1.5-30B";
+        s.arch_family = ArchFamily::DENSE_HYBRID;
+        s.tokenizer_type = "muse_bpe";
+        s.chat_template = "muse";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::SWIGLU;
+        s.n_layers = 52;
+        s.hidden_size = 6656; // 104 * 64
+        s.vocab_size = 202048;
+        s.hc_count = 1;
+        s.hc_lowrank = 0;
+        s.n_experts = 0;
+        s.moe_intermediate = 0;
+        s.shared_intermediate = 0;
+        s.dense_intermediate = 19968; // 312 * 64
+        s.gdn_k_heads = 0;
+        s.gdn_v_heads = 0;
+        s.gdn_head_dim = 0;
+        s.qsa_q_heads = 32;
+        s.qsa_kv_heads = 2;
+        s.qsa_head_dim = 128;
+        s.swa_window = 2048;
+        s.qk_norm_scaleless = true;
+        s.attn_output_gate = true;
+        s.idx_n_heads = 0;
+        s.idx_head_dim = 0;
+        s.idx_compress_ratio = 0;
+        s.idx_budget = 0;
+        s.rope_rot_dim = 128;
+        s.rope_theta = 500000.0f;
+        s.output_gate = OutputGateType::SIGMOID;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.tap_layers = {1, 13, 25, 37, 49};
+        for (int i = 0; i < s.n_layers; ++i) {
+            s.layer_types[i] = ((i + 1) % 4 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA;
+            s.layer_top_k[i] = 0;
         }
         s.validate();
         return s;

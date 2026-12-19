@@ -1,0 +1,201 @@
+{
+  "schema_version": 1,
+  "baseline_tag": "v0.2.0-qwen4-golden",
+  "baseline_commit": "81fb588",
+  "model_id": "Qwen4-35B-A3B-MDD",
+  "hardware_reference": "1x NVIDIA RTX 5090 (sm_120a)",
+  "notes": "Public-safe golden acceptance scorecard & locked benchmark protocol for Qwen4-35B-A3B-MDD. Local model/binary paths are supplied via CLI flags to scripts/verify_golden_qwen4.py.",
+  "protocol": {
+    "port_default": 8191,
+    "warmup_reps": 1,
+    "timed_reps": 3,
+    "aggregation": "median",
+    "health_timeout_s": 180,
+    "request_timeout_s": 300,
+    "server_flags": {
+      "plain": [
+        "--max-ctx",
+        "16384"
+      ],
+      "dmtp": [
+        "--max-ctx",
+        "16384"
+      ],
+      "prefill": [
+        "--max-ctx",
+        "131072",
+        "--k8v8-only-kv"
+      ],
+      "long_ctx_512k": [
+        "--max-ctx",
+        "524288",
+        "--k8v8-only-kv"
+      ],
+      "long_ctx_1m": [
+        "--max-ctx",
+        "1048576",
+        "--k4v4-only-kv"
+      ]
+    }
+  },
+  "thresholds": {
+    "plain_t1": {
+      "t0_ns_max_us_per_tok": 2280.0,
+      "t0_ns_min_tok_per_s": 438.6,
+      "t1_ns_max_us_per_tok": 2295.0,
+      "t1_ns_min_tok_per_s": 435.7,
+      "t0_sse_max_us_per_tok": 2280.0,
+      "t0_sse_min_tok_per_s": 438.6,
+      "paired_cand_vs_ctl_max_regression_pct": 1.5
+    },
+    "dmtp_5l_1k_k8v8": {
+      "default_tau_max_ms_per_round": 4.65,
+      "forced_t16_max_ms_per_round": 5.90,
+      "forced_t16_min_tok_per_s": 800.0,
+      "paired_cand_vs_ctl_max_regression_pct": 2.0
+    },
+    "prefill_88k_cold": {
+      "min_prompt_per_second": 63000.0,
+      "min_needles_passed": 3,
+      "total_needles": 3
+    },
+    "long_ctx": {
+      "ctx_512k_k8v8_max_ms_per_round": 4.65,
+      "ctx_512k_min_needles": 3,
+      "ctx_1m_k4v4_max_ms_per_round": 4.90,
+      "ctx_1m_min_needles": 3,
+      "peak_vram_max_gib": 30.8
+    }
+  },
+  "parity_prompts": [
+    {
+      "id": "count",
+      "description": "Short deterministic counting sequence",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Count from 1 to 40 separated by single spaces. Output only the numbers."
+        }
+      ],
+      "max_tokens": 128,
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "seed": 42,
+      "enable_thinking": false,
+      "expected_sha256": null
+    },
+    {
+      "id": "42",
+      "description": "Canonical concise explanation prompt",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Explain why 42 is famous in science fiction and list three mathematical properties of the number 42."
+        }
+      ],
+      "max_tokens": 192,
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "seed": 42,
+      "enable_thinking": false,
+      "expected_sha256": null
+    },
+    {
+      "id": "1k",
+      "description": "Structured ~1K-context deterministic summarization prompt",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Summarize the key engineering tradeoffs of paged KV caches, sparse query-key indexing, and mixture-of-experts routing in modern large language model inference engines. Organize your answer into three numbered paragraphs covering memory bandwidth, latency under decode batch size 1, and long-context prefill throughput."
+        }
+      ],
+      "max_tokens": 256,
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "seed": 42,
+      "enable_thinking": false,
+      "expected_sha256": null
+    }
+  ],
+  "perf_cases": {
+    "plain_t1": [
+      {
+        "id": "t0_ns",
+        "stream": false,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+        "seed": 101,
+        "max_tokens": 256,
+        "enable_thinking": false,
+        "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
+      },
+      {
+        "id": "t1_ns",
+        "stream": false,
+        "temperature": 1.0,
+        "top_k": 20,
+        "top_p": 0.95,
+        "seed": 202,
+        "max_tokens": 256,
+        "enable_thinking": false,
+        "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
+      },
+      {
+        "id": "t0_sse",
+        "stream": true,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+        "seed": 101,
+        "max_tokens": 256,
+        "enable_thinking": false,
+        "prompt": "Write a detailed technical essay on GPU memory hierarchies, warp scheduling, shared memory bank conflicts, and roofline performance analysis for transformer inference."
+      }
+    ],
+    "dmtp": [
+      {
+        "id": "dmtp_1k_default",
+        "stream": false,
+        "temperature": 0.0,
+        "top_k": 1,
+        "top_p": 1.0,
+        "seed": 303,
+        "max_tokens": 256,
+        "enable_thinking": false,
+        "target_prompt_tokens": 1024,
+        "prompt_seed_text": "Implement a clean, well-documented C++20 lock-free ring buffer with power-of-two capacity, cache-line padding for producer and consumer cursors, and unit tests verifying wraparound and memory ordering."
+      }
+    ],
+    "prefill_88k": {
+      "target_prompt_tokens": 88800,
+      "max_tokens": 64,
+      "temperature": 0.0,
+      "top_k": 1,
+      "top_p": 1.0,
+      "seed": 404,
+      "enable_thinking": false,
+      "needles": [
+        {
+          "position_frac": 0.15,
+          "fact": "The orbital telemetry beacon passphrase for Station Alpha is COBALT-7491.",
+          "expected": "COBALT-7491"
+        },
+        {
+          "position_frac": 0.50,
+          "fact": "The archival vault calibration key for Sector Meridian is AMBER-3826.",
+          "expected": "AMBER-3826"
+        },
+        {
+          "position_frac": 0.85,
+          "fact": "The deep-sea acoustic relay code for Trench Horizon is QUARTZ-9154.",
+          "expected": "QUARTZ-9154"
+        }
+      ],
+      "question": "List the exact passphrase for Station Alpha, calibration key for Sector Meridian, and relay code for Trench Horizon."
+    }
+  }
+}
