@@ -9,6 +9,16 @@
 
 namespace optc::kernels {
 
+// Wave Z4s (W-4): Formally system-ordered GPU->Host token write for zero-copy mapped output polling.
+__device__ __forceinline__ void optc_store_release_sys_s32(int32_t* ptr, int32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
+#else
+    __threadfence_system();
+    *reinterpret_cast<volatile int32_t*>(ptr) = val;
+#endif
+}
+
 // 2-stage block-reduce Argmax over V=248,320 FP32 logits (stage 1: 256 blocks/token -> stage 2: 1 block/token)
 __global__ void argmax_stage1_kernel(
     const float* __restrict__ Logits, // [T, V]
@@ -81,7 +91,7 @@ __global__ void argmax_stage2_kernel(
             int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
             if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
         }
-        if (tid == 0) out_tok[t] = ii;
+        if (tid == 0) optc_store_release_sys_s32(&out_tok[t], ii);
     }
 }
 
@@ -472,7 +482,7 @@ __global__ void sample_top20_gumbel_stage2_kernel(
 
     if (tid == 0) {
         if (temperature <= 0.0f || K_top <= 1) {
-            out_tok[t] = sh_top_i[0];
+            optc_store_release_sys_s32(&out_tok[t], sh_top_i[0]);
             return;
         }
         const float inv_t = 1.0f / temperature;
@@ -497,7 +507,7 @@ __global__ void sample_top20_gumbel_stage2_kernel(
                 best_tok = sh_top_i[k];
             }
         }
-        out_tok[t] = best_tok;
+        optc_store_release_sys_s32(&out_tok[t], best_tok);
     }
 }
 
@@ -570,7 +580,7 @@ __global__ void sample_top20_gumbel_stage2_dev_kernel(
 
     if (tid == 0) {
         if (greedy) {
-            out_tok[t] = sh_top_i[0];
+            optc_store_release_sys_s32(&out_tok[t], sh_top_i[0]);
             return;
         }
         const float inv_t = 1.0f / p.temperature;
@@ -595,7 +605,7 @@ __global__ void sample_top20_gumbel_stage2_dev_kernel(
                 best_tok = sh_top_i[k];
             }
         }
-        out_tok[t] = best_tok;
+        optc_store_release_sys_s32(&out_tok[t], best_tok);
     }
 }
 
@@ -701,7 +711,7 @@ __global__ void __launch_bounds__(256, 4) sample_top20_gumbel_stage2_nblk_kernel
 
     if (tid == 0) {
         if (temperature <= 0.0f || K_top <= 1) {
-            out_tok[t] = sh_top_i[0];
+            optc_store_release_sys_s32(&out_tok[t], sh_top_i[0]);
             return;
         }
         const float inv_t = 1.0f / temperature;
@@ -726,7 +736,7 @@ __global__ void __launch_bounds__(256, 4) sample_top20_gumbel_stage2_nblk_kernel
                 best_tok = sh_top_i[k];
             }
         }
-        out_tok[t] = best_tok;
+        optc_store_release_sys_s32(&out_tok[t], best_tok);
     }
 }
 
@@ -832,7 +842,7 @@ __global__ void __launch_bounds__(256, 4) sample_top20_gumbel_stage2_nblk_dev_ke
 
     if (tid == 0) {
         if (greedy) {
-            out_tok[t] = sh_top_i[0];
+            optc_store_release_sys_s32(&out_tok[t], sh_top_i[0]);
             return;
         }
         const float inv_t = 1.0f / p.temperature;
@@ -857,7 +867,7 @@ __global__ void __launch_bounds__(256, 4) sample_top20_gumbel_stage2_nblk_dev_ke
                 best_tok = sh_top_i[k];
             }
         }
-        out_tok[t] = best_tok;
+        optc_store_release_sys_s32(&out_tok[t], best_tok);
     }
 }
 

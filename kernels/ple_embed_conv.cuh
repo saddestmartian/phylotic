@@ -3738,4 +3738,92 @@ inline void launch_ple_dequant_fp8_vram_cache(
         d_cache_fp8, d_slot_idx, d_miss_fp8, d_promote_slot, weight_scale, d_out_bf16, T);
 }
 
+// ============================================================================
+// 8) Wave Z4s (W-3): Zero-Copy Mapped-RAM PLE Wait + FP8 E4M3 -> BF16 Dequantizer (T=1, 1 CTA x 256T, 0B Spills!)
+//    - Thread 0 reads `*d_ple_target_seq` (copied pre-L0 by optc_copy_u4_vec_kernel into d_io_packed) and polls
+//      mapped host `*d_ple_ready_seq_mapped` via `ld.acquire.sys.global.u64` + `nanosleep.u32 64` + `clock64()`
+//      safety guard (~200 ms) so GPU can never hang even on host exception.
+//    - After `__syncthreads()`, all 256 threads load 8 FP8 bytes each (coalesced 8B PCIe read via `ld.global.cv.v2.u32`,
+//      bypassing L1 so stale cache lines across CUDA Graph replays are impossible) directly from `d_ple_raw_mapped`
+//      (zero HBM bounce!) and dequantize into `out_bf16[0..2047]` (0-bit diff vs `ple_dequant_fp8_e4m3_kernel`!).
+// ============================================================================
+__global__ void __launch_bounds__(256, 1) ple_dequant_fp8_mapped_wait_kernel(
+    const uint8_t*  __restrict__ d_ple_raw_mapped,       // [2048] mapped pinned host FP8 E4M3 (8B+ aligned)
+    const uint64_t* __restrict__ d_ple_ready_seq_mapped, // [1] mapped pinned host release-stored seq
+    const uint64_t* __restrict__ d_ple_target_seq,       // [1] device target seq in d_io_packed
+    float weight_scale,
+    __nv_bfloat16*  __restrict__ out_bf16,               // [2048] BF16 PLE output
+    uint64_t max_wait_cycles
+) {
+    const int tid = threadIdx.x; // 0..255
+    if (tid == 0) {
+        const uint64_t target = *d_ple_target_seq;
+        if (target != 0ULL) {
+            const uint64_t t0 = static_cast<uint64_t>(clock64());
+            for (;;) {
+                uint64_t cur = 0ULL;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(cur) : "l"(d_ple_ready_seq_mapped) : "memory");
+#else
+                cur = *reinterpret_cast<const volatile uint64_t*>(d_ple_ready_seq_mapped);
+                __threadfence_system();
+#endif
+                if (cur >= target) break;
+                if (max_wait_cycles > 0ULL && (static_cast<uint64_t>(clock64()) - t0) >= max_wait_cycles) {
+                    break;
+                }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+                asm volatile("nanosleep.u32 64;");
+#endif
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* src8 = d_ple_raw_mapped + static_cast<size_t>(tid) * 8ULL;
+    uint32_t lo = 0u, hi = 0u;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("ld.global.cv.v2.u32 {%0, %1}, [%2];"
+                 : "=r"(lo), "=r"(hi) : "l"(src8) : "memory");
+#else
+    const volatile uint32_t* p32 = reinterpret_cast<const volatile uint32_t*>(src8);
+    lo = p32[0];
+    hi = p32[1];
+#endif
+    uint8_t b[8];
+    b[0] = static_cast<uint8_t>(lo);
+    b[1] = static_cast<uint8_t>(lo >> 8);
+    b[2] = static_cast<uint8_t>(lo >> 16);
+    b[3] = static_cast<uint8_t>(lo >> 24);
+    b[4] = static_cast<uint8_t>(hi);
+    b[5] = static_cast<uint8_t>(hi >> 8);
+    b[6] = static_cast<uint8_t>(hi >> 16);
+    b[7] = static_cast<uint8_t>(hi >> 24);
+
+    __nv_bfloat16 out[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __nv_fp8_e4m3 f;
+        f.__x = b[i];
+        out[i] = __float2bfloat16(static_cast<float>(f) * weight_scale);
+    }
+    *reinterpret_cast<uint4*>(out_bf16 + static_cast<size_t>(tid) * 8ULL) =
+        *reinterpret_cast<const uint4*>(out);
+}
+
+inline void launch_ple_dequant_fp8_mapped_wait(
+    const uint8_t* d_ple_raw_mapped,
+    const uint64_t* d_ple_ready_seq_mapped,
+    const uint64_t* d_ple_target_seq,
+    float weight_scale,
+    __nv_bfloat16* d_out_bf16,
+    uint64_t max_wait_cycles,
+    cudaStream_t st = nullptr
+) {
+    ple_dequant_fp8_mapped_wait_kernel<<<1, 256, 0, st>>>(
+        d_ple_raw_mapped, d_ple_ready_seq_mapped, d_ple_target_seq,
+        weight_scale, d_out_bf16, max_wait_cycles);
+}
+
 } // namespace optc::kernels
