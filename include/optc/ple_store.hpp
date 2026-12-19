@@ -2258,11 +2258,14 @@ public:
     }
 
     // Gathers raw FP8 [T, 16, 128] or INT4 [T, 16, 72] rows into pinned host staging buffer!
+    // When `force_serial == true` (Wave Z4s W-3 overlapped T=1 decode), runs DF11 decode on the
+    // calling thread without waking the 5-core spin-then-park worker pool!
     void gather_tokens(
         const int32_t* tokens,
         int T,
         const PleNgramHistory& history,
-        uint8_t* staging_dst
+        uint8_t* staging_dst,
+        bool force_serial = false
     ) const {
         if (T <= 0) return;
         constexpr int kStackMaxT = 16;
@@ -2277,7 +2280,9 @@ public:
         }
         ple_ngram_row_ids(params_, tokens, T, history, ids);
         if (mode_ == HostPleStorageMode::DF11_FP8) {
-            if (T >= 16) {
+            if (force_serial) {
+                decode_df11_batch_pipelined_serial(ids, n, staging_dst);
+            } else if (T >= 16) {
                 run_parallel_pool(n, [&](size_t beg, size_t end) {
                     decode_df11_batch_pipelined_serial(
                         ids + beg, end - beg,
