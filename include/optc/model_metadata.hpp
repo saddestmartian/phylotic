@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -373,6 +374,8 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
 
     // Apply clean arch-family defaults for omitted fields before reading explicit fields
     if (s.arch_family == ArchFamily::DENSE_HYBRID) {
+        s.tokenizer_type = "muse_bpe";
+        s.chat_template = "muse";
         s.hc_count = 1;
         s.hc_lowrank = 0;
         s.n_experts = 0;
@@ -387,7 +390,16 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         s.idx_budget = 0;
         s.ple_layer_idx = -1;
         s.ple_embed_dim = 0;
-        s.norm_type = NormType::STANDARD_W;
+        s.norm_type = NormType::ONE_PLUS_W;
+        s.rms_norm_eps = 1e-5f;
+        s.post_norm_eps = 1e-8f;
+        s.sandwich_norms = true;
+        s.embed_norm_scaleless = true;
+        s.qk_scale_factor = 3.87f;
+        s.output_multiplier = 0.19611613513818404f;
+        s.final_logit_softcapping = 20.0f;
+        s.dense_quant = QuantFormat::NVFP4_UE4M3_G16;
+        s.lm_head_quant = QuantFormat::NVFP4_UE4M3_G16;
     } else if (s.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
         s.hc_count = 3;
         s.hc_lowrank = 0;
@@ -435,6 +447,13 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
 
     if (const JsonVal* v = get_field("output_gate"))         s.output_gate         = detail::parse_output_gate(*v);
     if (const JsonVal* v = get_field("hnorm_scope"))         s.hnorm_scope         = detail::parse_hnorm_scope(*v);
+    if (const JsonVal* v = get_field("rms_norm_eps"))        s.rms_norm_eps        = detail::parse_meta_float(*v, "rms_norm_eps");
+    if (const JsonVal* v = get_field("post_norm_eps"))       s.post_norm_eps       = detail::parse_meta_float(*v, "post_norm_eps");
+    if (const JsonVal* v = get_field("sandwich_norms"))      s.sandwich_norms      = detail::parse_meta_bool(*v, "sandwich_norms");
+    if (const JsonVal* v = get_field("embed_norm_scaleless")) s.embed_norm_scaleless = detail::parse_meta_bool(*v, "embed_norm_scaleless");
+    if (const JsonVal* v = get_field("qk_scale_factor"))     s.qk_scale_factor     = detail::parse_meta_float(*v, "qk_scale_factor");
+    if (const JsonVal* v = get_field("output_multiplier"))   s.output_multiplier   = detail::parse_meta_float(*v, "output_multiplier");
+    if (const JsonVal* v = get_field("final_logit_softcapping")) s.final_logit_softcapping = detail::parse_meta_float(*v, "final_logit_softcapping");
     if (const JsonVal* v = get_field("ple_layer_idx"))       s.ple_layer_idx       = detail::parse_meta_int(*v, "ple_layer_idx");
     if (const JsonVal* v = get_field("ple_embed_dim"))       s.ple_embed_dim       = detail::parse_meta_int(*v, "ple_embed_dim");
     if (const JsonVal* v = get_field("ple_conv_dilation"))   s.ple_conv_dilation   = detail::parse_meta_int(*v, "ple_conv_dilation");
@@ -514,6 +533,12 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         }
     }
 
+    if (const JsonVal* v = get_field_or_root("bos_token_id")) {
+        s.bos_token_id = static_cast<int32_t>(detail::parse_meta_int(*v, "bos_token_id"));
+    }
+    if (const JsonVal* v = get_field_or_root("pad_token_id")) {
+        s.pad_token_id = static_cast<int32_t>(detail::parse_meta_int(*v, "pad_token_id"));
+    }
     if (const JsonVal* eos_v = get_field_or_root("eos_token_ids")) {
         s.eos_token_ids.clear();
         if (eos_v->kind == JsonVal::JArr) {
@@ -539,6 +564,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     } else if (s.arch_family == ArchFamily::QWEN4_EXP && s.n_layers >= 48) {
         out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 4096;
+    } else if (s.arch_family == ArchFamily::DENSE_HYBRID) {
+        out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+        out.default_max_ctx = 65536;
     } else {
         out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 16384;
@@ -608,6 +636,14 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"rope_theta\":" << s.rope_theta
         << ",\"output_gate\":\"" << output_gate_name(s.output_gate) << "\""
         << ",\"hnorm_scope\":" << static_cast<int>(s.hnorm_scope)
+        << std::setprecision(9)
+        << ",\"rms_norm_eps\":" << s.rms_norm_eps
+        << ",\"post_norm_eps\":" << s.post_norm_eps
+        << ",\"sandwich_norms\":" << (s.sandwich_norms ? "true" : "false")
+        << ",\"embed_norm_scaleless\":" << (s.embed_norm_scaleless ? "true" : "false")
+        << ",\"qk_scale_factor\":" << s.qk_scale_factor
+        << ",\"output_multiplier\":" << s.output_multiplier
+        << ",\"final_logit_softcapping\":" << s.final_logit_softcapping
         << ",\"ple_layer_idx\":" << s.ple_layer_idx
         << ",\"ple_embed_dim\":" << s.ple_embed_dim
         << ",\"ple_conv_dilation\":" << s.ple_conv_dilation
@@ -639,7 +675,9 @@ inline std::string serialize_model_shape_v2_json(
         if (i > 0) oss << ",";
         oss << s.tap_layers[i];
     }
-    oss << "],\"eos_token_ids\":[";
+    oss << "],\"bos_token_id\":" << s.bos_token_id
+        << ",\"pad_token_id\":" << s.pad_token_id
+        << ",\"eos_token_ids\":[";
     for (size_t i = 0; i < s.eos_token_ids.size(); ++i) {
         if (i > 0) oss << ",";
         oss << s.eos_token_ids[i];

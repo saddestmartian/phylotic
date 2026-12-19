@@ -4,6 +4,7 @@
 // and Latent-MoE architectures with zero hardcoded power-of-2 assumptions (every tiled width aligns to multiples of 64).
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -116,6 +117,13 @@ struct ModelShape {
     // Axis 7-8: Gates, norms & PLE
     OutputGateType output_gate = OutputGateType::SILU; // SIGMOID for real Qwen4-35B; SILU default for legacy mini tests
     HNormScope hnorm_scope = HNormScope::PER_STREAM;
+    float rms_norm_eps = 1e-6f;            // 1e-6 (Qwen4) | 1e-5 (Muse-Glimmer pre-norms, qk_norm, embed_norm, final_norm)
+    float post_norm_eps = 1e-6f;           // 1e-8 (Muse-Glimmer post_attention_layernorm & post_feedforward_layernorm)
+    bool sandwich_norms = false;           // true (Muse-Glimmer: 4 per-layer centered 1+w norms + standard-w final norm)
+    bool embed_norm_scaleless = false;     // true (Muse-Glimmer: scaleless RMSNorm on target embed_tokens; raw for DFlash-2)
+    float qk_scale_factor = 1.0f;          // 3.87f (Muse-Glimmer: Q *= qk_scale_factor -> attn_scale = qk_scale_factor / sqrt(D))
+    float output_multiplier = 1.0f;        // 0.19611613513818404f (Muse-Glimmer: 1 / sqrt(26))
+    float final_logit_softcapping = 0.0f;  // 20.0f (Muse-Glimmer: 20 * tanh((logits * output_multiplier) / 20); 0 = disabled)
     int ple_layer_idx = 1;         // Layer 1 PLE (-1 = disabled)
     int ple_embed_dim = 1024;
     int ple_conv_dilation = 4;     // 3 for real Qwen4-35B; 4 default for legacy M8 mini test
@@ -127,6 +135,8 @@ struct ModelShape {
     int drafter_hidden = 2048;
     int drafter_n_experts = 0;     // 0 = dense T1/M1 drafter
     std::vector<int> tap_layers;   // Optional drafter tap layer indices (empty = use engine/drafter default)
+    int32_t bos_token_id = -1;     // -1 (Qwen4) | 200000 (Muse-Glimmer <|begin_of_text|>)
+    int32_t pad_token_id = -1;     // -1 (Qwen4) | 200018 (Muse-Glimmer <|finetune_right_pad|>)
     std::vector<int32_t> eos_token_ids; // Explicit EOS token IDs (empty = legacy Qwen4 fallback when QWEN4_EXP)
 
     // Axis 10-11: Dual-Mode Expert Tier & PLE Store + Quantization Contract
@@ -227,6 +237,21 @@ struct ModelShape {
             if (tl < 0 || tl >= n_layers) {
                 throw std::invalid_argument("tap_layer out of range: " + std::to_string(tl));
             }
+        }
+        if (!std::isfinite(rms_norm_eps) || rms_norm_eps <= 0.0f) {
+            throw std::invalid_argument("rms_norm_eps must be finite and > 0");
+        }
+        if (!std::isfinite(post_norm_eps) || post_norm_eps <= 0.0f) {
+            throw std::invalid_argument("post_norm_eps must be finite and > 0");
+        }
+        if (!std::isfinite(qk_scale_factor) || qk_scale_factor <= 0.0f) {
+            throw std::invalid_argument("qk_scale_factor must be finite and > 0");
+        }
+        if (!std::isfinite(output_multiplier) || output_multiplier <= 0.0f) {
+            throw std::invalid_argument("output_multiplier must be finite and > 0");
+        }
+        if (!std::isfinite(final_logit_softcapping) || final_logit_softcapping < 0.0f) {
+            throw std::invalid_argument("final_logit_softcapping must be finite and >= 0");
         }
     }
 
@@ -343,7 +368,8 @@ struct ModelShape {
         s.arch_family = ArchFamily::DENSE_HYBRID;
         s.tokenizer_type = "muse_bpe";
         s.chat_template = "muse";
-        s.norm_type = NormType::STANDARD_W;
+        // Per-layer 4 sandwich norms use (1+w); final_norm is ALWAYS STANDARD_W (no +1) for DENSE_HYBRID.
+        s.norm_type = NormType::ONE_PLUS_W;
         s.act_type = ActType::SWIGLU;
         s.n_layers = 52;
         s.hidden_size = 6656; // 104 * 64
@@ -370,9 +396,21 @@ struct ModelShape {
         s.rope_rot_dim = 128;
         s.rope_theta = 500000.0f;
         s.output_gate = OutputGateType::SIGMOID;
+        s.rms_norm_eps = 1e-5f;
+        s.post_norm_eps = 1e-8f;
+        s.sandwich_norms = true;
+        s.embed_norm_scaleless = true;
+        s.qk_scale_factor = 3.87f;
+        s.output_multiplier = 0.19611613513818404f; // 1 / sqrt(26)
+        s.final_logit_softcapping = 20.0f;
         s.ple_layer_idx = -1;
         s.ple_embed_dim = 0;
         s.tap_layers = {1, 13, 25, 37, 49};
+        s.bos_token_id = 200000;
+        s.pad_token_id = 200018;
+        s.eos_token_ids = {200001, 200008};
+        s.dense_quant = QuantFormat::NVFP4_UE4M3_G16;
+        s.lm_head_quant = QuantFormat::NVFP4_UE4M3_G16;
         for (int i = 0; i < s.n_layers; ++i) {
             s.layer_types[i] = ((i + 1) % 4 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA;
             s.layer_top_k[i] = 0;
