@@ -398,8 +398,8 @@ def read_safetensors_ple_meta(safetensors_path: Path) -> tuple[int, float, int, 
 def read_ple_params_from_optc(optc_path: Path) -> dict:
     with optc_path.open("rb") as rf:
         magic, _v, _f, _nt, _do, m_off, m_bytes, _r = struct.unpack("<8sIIQQQQQ", rf.read(56))
-        if magic != b"OPTCv001":
-            raise ValueError(f"Unexpected .optc magic {magic!r} in {optc_path}")
+        if magic not in (b"OPTCv001", b"JANEv001"):
+            raise ValueError(f"Unexpected container magic {magic!r} in {optc_path}")
         rf.seek(m_off)
         meta = json.loads(rf.read(m_bytes).decode("utf-8"))
     return meta.get("ple_params", {})
@@ -852,6 +852,27 @@ def run_synthetic_self_test() -> None:
         )
         assert int(np.count_nonzero(decoded != raw_ms)) == 0
         print(f"  [PASS] Multi-shard ({n_sh} x {sh_r} rows, shard_rows%16={sh_r % 16}): 0 mismatches")
+
+    # Case E: Dual-magic container metadata reading (OPTCv001 & JANEv001)
+    with tempfile.TemporaryDirectory() as td:
+        sample_ple = {"eos_token_id": DEFAULT_EOS, "multipliers": [1, 2, 3]}
+        meta_b = json.dumps({"ple_params": sample_ple}, separators=(",", ":")).encode("utf-8")
+        for mgc in (b"OPTCv001", b"JANEv001"):
+            p = Path(td) / f"meta_{mgc.decode('ascii')}.jane"
+            hdr = struct.pack("<8sIIQQQQQ", mgc, 1, 0, 256, 256, 256, len(meta_b), 256 + len(meta_b))
+            p.write_bytes(hdr + b"\x00" * (256 - len(hdr)) + meta_b)
+            got = read_ple_params_from_optc(p)
+            assert got == sample_ple, f"Dual-magic read mismatch for {mgc!r}: {got}"
+        p_bad = Path(td) / "meta_bad.jane"
+        hdr_bad = struct.pack("<8sIIQQQQQ", b"BADMAGIC", 1, 0, 256, 256, 256, len(meta_b), 256 + len(meta_b))
+        p_bad.write_bytes(hdr_bad + b"\x00" * (256 - len(hdr_bad)) + meta_b)
+        rejected = False
+        try:
+            read_ple_params_from_optc(p_bad)
+        except ValueError:
+            rejected = True
+        assert rejected, "Invalid magic was not rejected by read_ple_params_from_optc"
+        print("  [PASS] Dual-magic container reader (OPTCv001 + JANEv001 accepted, invalid rejected)")
 
 
 def run_shard0_test(safetensors_path: Path, n_rows: int = 100_000, verify_rows: int = 2000) -> None:

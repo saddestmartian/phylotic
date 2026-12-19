@@ -10,7 +10,7 @@ the exact sm_120a binary kernel layouts consumed by `optc-engine`:
 Every tensor is 256-byte aligned with an FNV-1a 64-bit checksum verified by C++ `optc::OptcReader`.
 """
 from __future__ import annotations
-import argparse, json, math, struct, tempfile, time
+import argparse, json, math, struct, sys, tempfile, time
 from pathlib import Path
 import numpy as np
 try:
@@ -22,7 +22,10 @@ except ImportError:
         return lambda fn: fn
 
 MAGIC = b"OPTCv001"
+JANE_MAGIC = b"JANEv001"
+VALID_MAGICS = (MAGIC, JANE_MAGIC)
 ALIGN = 256
+EXIT_SKIP_NO_TORCH = 77
 
 FMT_BF16 = 0
 FMT_FP32 = 1
@@ -314,7 +317,8 @@ class OptcContainerWriter:
         else:
             self.items.append((name, fmt, list(shape), raw, nbytes, chk, 0))
 
-    def write(self, path: str | Path, metadata: dict):
+    def write(self, path: str | Path, metadata: dict, magic: bytes = MAGIC):
+        assert magic in VALID_MAGICS, f"Unsupported container magic: {magic!r}"
         meta_bytes = json.dumps(metadata, separators=(",", ":")).encode("utf-8")
         hdr_size = struct.calcsize("<8sIIQQQQQ")
         entry_size = struct.calcsize("<128sBBH4IQQQ")
@@ -338,7 +342,7 @@ class OptcContainerWriter:
                 self._tmp_fh.close()
                 self._tmp_fh = None
             with out_p.open("wb") as f:
-                f.write(struct.pack("<8sIIQQQQQ", MAGIC, 1, len(self.items), dir_off, data_off, meta_off, len(meta_bytes), total_bytes))
+                f.write(struct.pack("<8sIIQQQQQ", magic, 1, len(self.items), dir_off, data_off, meta_off, len(meta_bytes), total_bytes))
                 f.write(b"\x00" * (meta_off - f.tell()))
                 f.write(meta_bytes)
                 f.write(b"\x00" * (dir_off - f.tell()))
@@ -428,11 +432,171 @@ def run_fp8_e4m3_cpu_self_test():
     print(f"[PASS] pack_optc.py FP8-E4M3 CPU self-test OK in {time.time()-t0:.2f}s", flush=True)
 
 
-def run_self_test():
+def build_v2_model_shape_meta(
+    *,
+    name: str,
+    n_layers: int,
+    hidden_size: int,
+    vocab_size: int,
+    hc_count: int = 4,
+    hc_lowrank: int = 256,
+    n_experts: int = 256,
+    moe_intermediate: int = 512,
+    shared_intermediate: int = 512,
+    gdn_k_heads: int = 16,
+    gdn_v_heads: int = 32,
+    gdn_head_dim: int = 128,
+    qsa_q_heads: int = 16,
+    qsa_kv_heads: int = 2,
+    qsa_head_dim: int = 256,
+    idx_n_heads: int = 4,
+    idx_head_dim: int = 128,
+    idx_compress_ratio: int = 4,
+    idx_budget: int = 2048,
+    rope_rot_dim: int = 64,
+    rope_theta: float = 1e7,
+    output_gate: str = "sigmoid",
+    ple_layer_idx: int = 1,
+    ple_embed_dim: int = 2048,
+    ple_conv_dilation: int = 3,
+    layer_types: list[str] | None = None,
+    layer_top_k: list[int] | None = None,
+    eos_token_ids: list[int] | None = None,
+    arch_family: str = "qwen4_exp",
+    tokenizer_type: str = "qwen4_bpe",
+    chat_template: str = "qwen4",
+) -> dict:
+    """Builds canonical additive `.jane` v2 `model_shape` payload matching `include/optc/model_shape.hpp`."""
+    if layer_types is None:
+        layer_types = ["QSA" if ((i + 1) % 4 == 0) else "GDN" for i in range(n_layers)]
+    if layer_top_k is None:
+        if n_layers == 4:
+            layer_top_k = [6 if i < 2 else 4 for i in range(n_layers)]
+        elif n_layers == 48 and n_experts >= 512:
+            layer_top_k = [10] * n_layers
+        else:
+            layer_top_k = [6 if i < 16 else 4 for i in range(n_layers)]
+    if eos_token_ids is None:
+        eos_token_ids = [248044, 248046] if vocab_size >= 248000 else []
+    return {
+        "name": name,
+        "arch_family": arch_family,
+        "tokenizer_type": tokenizer_type,
+        "chat_template": chat_template,
+        "n_layers": int(n_layers),
+        "hidden_size": int(hidden_size),
+        "vocab_size": int(vocab_size),
+        "hc_count": int(hc_count),
+        "hc_lowrank": int(hc_lowrank),
+        "n_experts": int(n_experts),
+        "moe_intermediate": int(moe_intermediate),
+        "shared_intermediate": int(shared_intermediate),
+        "gdn_k_heads": int(gdn_k_heads),
+        "gdn_v_heads": int(gdn_v_heads),
+        "gdn_head_dim": int(gdn_head_dim),
+        "qsa_q_heads": int(qsa_q_heads),
+        "qsa_kv_heads": int(qsa_kv_heads),
+        "qsa_head_dim": int(qsa_head_dim),
+        "idx_n_heads": int(idx_n_heads),
+        "idx_head_dim": int(idx_head_dim),
+        "idx_compress_ratio": int(idx_compress_ratio),
+        "idx_budget": int(idx_budget),
+        "rope_rot_dim": int(rope_rot_dim),
+        "rope_theta": float(rope_theta),
+        "output_gate": str(output_gate),
+        "ple_layer_idx": int(ple_layer_idx),
+        "ple_embed_dim": int(ple_embed_dim),
+        "ple_conv_dilation": int(ple_conv_dilation),
+        "layer_types": list(layer_types),
+        "layer_top_k": [int(k) for k in layer_top_k],
+        "eos_token_ids": [int(e) for e in eos_token_ids],
+    }
+
+
+def run_v2_metadata_and_magic_self_test():
+    """Pure-CPU v2 metadata & dual-magic (OPTCv001 + JANEv001) container roundtrip self-test."""
+    rng = np.random.default_rng(202604)
+    w = (rng.standard_normal((16, 64)).astype(np.float32)) * 0.05
+    raw_f32 = w.tobytes()
+    model_shape = build_v2_model_shape_meta(
+        name="Qwen4-Exact-M8",
+        n_layers=4,
+        hidden_size=256,
+        vocab_size=512,
+        hc_count=4,
+        hc_lowrank=64,
+        n_experts=16,
+        moe_intermediate=64,
+        shared_intermediate=64,
+        gdn_k_heads=2,
+        gdn_v_heads=4,
+        gdn_head_dim=128,
+        qsa_q_heads=4,
+        qsa_kv_heads=2,
+        qsa_head_dim=256,
+        idx_n_heads=4,
+        idx_head_dim=128,
+        idx_budget=16,
+        rope_theta=1e6,
+        output_gate="silu",
+        ple_layer_idx=1,
+        ple_embed_dim=128,
+        ple_conv_dilation=4,
+        layer_types=["GDN", "GDN", "GDN", "QSA"],
+        layer_top_k=[6, 6, 4, 4],
+    )
+    meta_v2 = {
+        "arch": "qwen4_mini_m8",
+        "optc_version": 1,
+        "schema_version": 2,
+        "arch_family": "qwen4_exp",
+        "tokenizer_type": "qwen4_bpe",
+        "chat_template": "qwen4",
+        "n_layers": 4,
+        "hidden_size": 256,
+        "vocab_size": 512,
+        "layer_top_k": [6, 6, 4, 4],
+        "model_shape": model_shape,
+    }
+    hdr_fmt = "<8sIIQQQQQ"
+    hdr_sz = struct.calcsize(hdr_fmt)
+    with tempfile.TemporaryDirectory() as td:
+        for idx, mgc in enumerate(VALID_MAGICS):
+            p_in = Path(td) / f"v2_in_{idx}.jane"
+            p_out = Path(td) / f"v2_out_{idx}.jane"
+            wr = OptcContainerWriter()
+            wr.add("layers.0.mlp.gate.weight", FMT_FP32, [16, 64], raw_f32)
+            wr.write(p_in, meta_v2, magic=mgc)
+            raw = p_in.read_bytes()
+            magic, ver, n_tens, _, _, meta_off, meta_bytes, _ = struct.unpack(hdr_fmt, raw[:hdr_sz])
+            assert magic == mgc and magic in VALID_MAGICS
+            assert ver == 1 and n_tens == 1
+            meta_rd = json.loads(raw[meta_off:meta_off + meta_bytes].decode("utf-8"))
+            assert meta_rd["optc_version"] == 1
+            assert meta_rd["schema_version"] == 2
+            assert meta_rd["arch_family"] == "qwen4_exp"
+            assert meta_rd["tokenizer_type"] == "qwen4_bpe"
+            assert meta_rd["chat_template"] == "qwen4"
+            assert meta_rd["model_shape"] == model_shape
+            # Verify optimize_optc_container reads BOTH OPTCv001 and JANEv001 and preserves v2 metadata!
+            optimize_optc_container(p_in, p_out, hc_fmt="bf16")
+            raw_opt = p_out.read_bytes()
+            o_magic, o_ver, o_nt, _, _, o_moff, o_mbytes, _ = struct.unpack(hdr_fmt, raw_opt[:hdr_sz])
+            assert o_magic in VALID_MAGICS and o_ver == 1 and o_nt == 1
+            meta_opt = json.loads(raw_opt[o_moff:o_moff + o_mbytes].decode("utf-8"))
+            assert meta_opt["schema_version"] == 2 and meta_opt["model_shape"] == model_shape
+    print("[PASS] pack_optc.py v2 metadata + OPTCv001/JANEv001 magic roundtrip OK", flush=True)
+
+
+def run_self_test(require_torch: bool = False):
     run_fp8_e4m3_cpu_self_test()
+    run_v2_metadata_and_magic_self_test()
     if torch is None:
-        print("[INFO] torch not installed; skipped torch-only NVFP4/H64-INT6 self-test", flush=True)
-        return
+        if require_torch:
+            print("[FAIL] --require-torch specified, but PyTorch (`torch`) is not installed", file=sys.stderr, flush=True)
+            sys.exit(1)
+        print(f"[SKIP] torch not installed; skipped torch-only NVFP4/H64-INT6 self-test (exit {EXIT_SKIP_NO_TORCH})", flush=True)
+        sys.exit(EXIT_SKIP_NO_TORCH)
     device = torch.device("cpu")
     t0 = time.time()
     # Test all 3 Option C quantization packers on BOTH Qwen4-35B AND Flash-Next non-pow2 widths!
@@ -739,6 +903,23 @@ def pack_checkpoint_dir(
     wr.add("lm_head.sc", FMT_INT6_G32, [V, H // 32], hsc)
     counts["int6_g32"] += 1
 
+    # Track observed layer geometry for additive v2 `model_shape` metadata
+    layer_types_seen: list[str] = []
+    hc_lowrank_seen: int | None = None
+    n_experts_seen: int | None = None
+    moe_inter_seen: int | None = None
+    shared_inter_seen: int | None = None
+    gdn_k_heads_seen: int | None = None
+    gdn_v_heads_seen: int | None = None
+    gdn_head_dim_seen: int | None = None
+    qsa_q_heads_seen: int | None = None
+    qsa_kv_heads_seen: int | None = None
+    qsa_head_dim_seen: int | None = None
+    idx_n_heads_seen: int | None = None
+    idx_head_dim_seen: int | None = None
+    ple_layer_idx_seen: int | None = None
+    ple_embed_dim_seen: int | None = None
+
     # 2) Per-layer canonical packing (exact official Qwen4MoeTextRMSNorm 1.0+w folding + q_proj deinterleave!)
     for li in range(n_layers):
         lp = f"{pfx}layers.{li}"
@@ -747,6 +928,8 @@ def pack_checkpoint_dir(
         # Optional Layer-1 PLE weights (NEVER packs 16.4-20.5 GB FP8 n-gram table into GPU .optc; records hash metadata!)
         if has_t(f"{lp}.ple.key_proj.weight"):
             kp = get_t(f"{lp}.ple.key_proj.weight")
+            ple_layer_idx_seen = li
+            ple_embed_dim_seen = int(kp.shape[1])
             add_bf16("ple.key_proj.weight", kp)
             add_bf16("ple.value_proj.weight", get_t(f"{lp}.ple.value_proj.weight"))
             add_fp32("ple.norm_key.weight", _ensure_4_h_gamma(get_t(f"{lp}.ple.norm_key.weight"), add_one=True))
@@ -773,9 +956,10 @@ def pack_checkpoint_dir(
                         shdr = json.loads(sf0.read(hn))
                     shard_rows = int(shdr[f"{ple_emb_pfx}.ngram_embedding.shard_0.weight"]["shape"][0])
                 elif ple_ref_path is not None and ple_ref_path.exists():
-                    if ple_ref_path.suffix == ".optc":
+                    if ple_ref_path.suffix.lower() in (".optc", ".jane"):
                         with ple_ref_path.open("rb") as rf:
-                            _, _, _, _, _, m_off, m_bytes, _ = struct.unpack("<8sIIQQQQQ", rf.read(56))
+                            ref_magic, _, _, _, _, m_off, m_bytes, _ = struct.unpack("<8sIIQQQQQ", rf.read(56))
+                            assert ref_magic in VALID_MAGICS, f"Bad magic in ple_ref {ple_ref_path}: {ref_magic!r}"
                             rf.seek(m_off)
                             ref_ple = json.loads(rf.read(m_bytes).decode("utf-8")).get("ple_params", {})
                         ws_val = float(ref_ple.get("weight_scale", ws_val))
@@ -835,14 +1019,23 @@ def pack_checkpoint_dir(
                 counts["static_hc"] += 1
                 has_any_static_hc = True
             elif has_dyn:
-                add_hc_mat(f"{op}.{dst_sub}.w_down", get_t(f"{sub_pfx}.input_mix_weight_down.weight"))
+                w_dn_t = get_t(f"{sub_pfx}.input_mix_weight_down.weight")
+                if hc_lowrank_seen is None:
+                    hc_lowrank_seen = int(w_dn_t.shape[0])
+                add_hc_mat(f"{op}.{dst_sub}.w_down", w_dn_t)
                 add_hc_mat(f"{op}.{dst_sub}.w_up", get_t(f"{sub_pfx}.input_mix_weight_up.weight"))
                 add_bf16(f"{op}.{dst_sub}.w_inj", get_t(f"{sub_pfx}.block_inject_weight.weight"))
 
         # GDN or QSA attention
         if has_t(f"{lp}.linear_attn.in_proj_qkv.weight"):
+            layer_types_seen.append("GDN")
             qkv_w = get_t(f"{lp}.linear_attn.in_proj_qkv.weight")
             z_w = get_t(f"{lp}.linear_attn.in_proj_z.weight")
+            norm_gdn_w = get_t(f"{lp}.linear_attn.norm.weight")
+            if gdn_head_dim_seen is None:
+                gdn_head_dim_seen = int(norm_gdn_w.numel())
+                gdn_v_heads_seen = int(z_w.shape[0]) // gdn_head_dim_seen
+                gdn_k_heads_seen = (int(qkv_w.shape[0]) - int(z_w.shape[0])) // (2 * gdn_head_dim_seen)
             add_h64(f"{op}.gdn.in_proj_qkvz", torch.cat([qkv_w, z_w], dim=0))
             add_h64(f"{op}.gdn.out_proj", get_t(f"{lp}.linear_attn.out_proj.weight"))
             cw = get_t(f"{lp}.linear_attn.conv1d.weight")
@@ -854,14 +1047,19 @@ def pack_checkpoint_dir(
             add_fp32(f"{op}.gdn.A_log", get_t(f"{lp}.linear_attn.A_log"))
             add_fp32(f"{op}.gdn.dt_bias", get_t(f"{lp}.linear_attn.dt_bias"))
             # Note: GDN uses Qwen4MoeTextRMSNormGated (initialized to ones, NO +1.0!)
-            add_fp32(f"{op}.gdn.norm_w", get_t(f"{lp}.linear_attn.norm.weight"))
+            add_fp32(f"{op}.gdn.norm_w", norm_gdn_w)
         else:
+            layer_types_seen.append("QSA")
             q_raw = get_t(f"{lp}.self_attn.q_proj.weight")
             q_norm_raw = get_t(f"{lp}.self_attn.q_norm.weight")
             d_qsa = int(q_norm_raw.numel())
             add_h64(f"{op}.qsa.q_gate", _deinterleave_q_gate(q_raw, head_dim=d_qsa))
             k_w = get_t(f"{lp}.self_attn.k_proj.weight")
             v_w = get_t(f"{lp}.self_attn.v_proj.weight")
+            if qsa_head_dim_seen is None:
+                qsa_head_dim_seen = d_qsa
+                qsa_q_heads_seen = int(q_raw.shape[0]) // (2 * d_qsa)
+                qsa_kv_heads_seen = int(k_w.shape[0]) // d_qsa
             add_h64(f"{op}.qsa.kv", torch.cat([k_w, v_w], dim=0))
             add_h64(f"{op}.qsa.o_proj", get_t(f"{lp}.self_attn.o_proj.weight"))
             add_fp32(f"{op}.qsa.q_norm", q_norm_raw.float() + 1.0)
@@ -870,6 +1068,11 @@ def pack_checkpoint_dir(
                 full_k = f"{lp}.self_attn.indexer.{idx_k}"
                 if has_t(full_k):
                     t_idx = get_t(full_k)
+                    if idx_k == "q_layernorm.weight" and idx_head_dim_seen is None:
+                        idx_head_dim_seen = int(t_idx.numel())
+                    elif idx_k == "index_qk_proj.weight" and idx_n_heads_seen is None:
+                        d_i = idx_head_dim_seen or 128
+                        idx_n_heads_seen = (int(t_idx.shape[0]) // d_i) - 1
                     if t_idx.ndim == 1:
                         add_fp32(f"{op}.qsa.indexer.{idx_k}", t_idx.float() + 1.0)
                     else:
@@ -878,6 +1081,8 @@ def pack_checkpoint_dir(
         # MoE routed experts (auto-detect ModelOpt NVFP4 direct pass-through vs BF16 quantize!) + Shared Expert + exact shared_expert_gate!
         gate_w = get_t(f"{lp}.mlp.gate.weight")
         n_exp = int(gate_w.shape[0])
+        if n_experts_seen is None:
+            n_experts_seen = n_exp
         perm = expert_perms.get(li, None)
         if perm is not None:
             assert len(perm) == n_exp and sorted(perm) == list(range(n_exp)), f"Invalid expert perm at L{li}"
@@ -885,6 +1090,8 @@ def pack_checkpoint_dir(
             gate_w = gate_w.index_select(0, perm_t).contiguous()
         add_bf16(f"{op}.mlp.gate.weight", gate_w)
         if has_t(f"{lp}.mlp.experts.0.gate_proj.weight_scale"):
+            if moe_inter_seen is None:
+                moe_inter_seen = int(get_t(f"{lp}.mlp.experts.0.gate_proj.weight").shape[0])
             add_nvfp4_modelopt_passthrough(f"{op}.mlp.experts.w_gate", f"{lp}.mlp.experts", "gate_proj", n_exp, perm=perm)
             add_nvfp4_modelopt_passthrough(f"{op}.mlp.experts.w_up", f"{lp}.mlp.experts", "up_proj", n_exp, perm=perm)
             add_nvfp4_modelopt_passthrough(f"{op}.mlp.experts.w_down", f"{lp}.mlp.experts", "down_proj", n_exp, perm=perm)
@@ -896,6 +1103,8 @@ def pack_checkpoint_dir(
                 gu = gu.index_select(0, perm_t).contiguous()
                 dn = dn.index_select(0, perm_t).contiguous()
             half_i = gu.shape[1] // 2
+            if moe_inter_seen is None:
+                moe_inter_seen = int(half_i)
             add_nvfp4(f"{op}.mlp.experts.w_gate", gu[:, :half_i, :].contiguous())
             add_nvfp4(f"{op}.mlp.experts.w_up", gu[:, half_i:, :].contiguous())
             add_nvfp4(f"{op}.mlp.experts.w_down", dn)
@@ -905,12 +1114,16 @@ def pack_checkpoint_dir(
             wg = torch.stack([get_t(f"{lp}.mlp.experts.{e}.gate_proj.weight") for e in order], dim=0)
             wu = torch.stack([get_t(f"{lp}.mlp.experts.{e}.up_proj.weight") for e in order], dim=0)
             wd = torch.stack([get_t(f"{lp}.mlp.experts.{e}.down_proj.weight") for e in order], dim=0)
+            if moe_inter_seen is None:
+                moe_inter_seen = int(wg.shape[1])
             add_nvfp4(f"{op}.mlp.experts.w_gate", wg)
             add_nvfp4(f"{op}.mlp.experts.w_up", wu)
             add_nvfp4(f"{op}.mlp.experts.w_down", wd)
 
         sh_g = get_t(f"{lp}.mlp.shared_expert.gate_proj.weight")
         sh_u = get_t(f"{lp}.mlp.shared_expert.up_proj.weight")
+        if shared_inter_seen is None:
+            shared_inter_seen = int(sh_g.shape[0])
         add_h64(f"{op}.mlp.shared_gate_up", torch.cat([sh_g, sh_u], dim=0))
         add_h64(f"{op}.mlp.shared_down", get_t(f"{lp}.mlp.shared_expert.down_proj.weight"))
         if has_t(f"{lp}.mlp.shared_expert_gate.weight"):
@@ -926,9 +1139,62 @@ def pack_checkpoint_dir(
         "mxf4_1t": FMT_NVFP4,
         "fp8_e4m3": FMT_FP8_E4M3,
     }
+    meta_file = ckpt_dir / "optc_meta.json"
+    s2b_meta = json.loads(meta_file.read_text()) if meta_file.exists() else None
+    is_mini = arch in ("qwen4_mini_m6", "qwen4_mini_m8") or n_layers == 4
+    is_flash = ("flash_next" in arch) or (n_layers >= 48)
+    resolved_layer_top_k: list[int]
+    if top_k_uniform > 0:
+        resolved_layer_top_k = [int(top_k_uniform)] * n_layers
+    elif s2b_meta is not None and isinstance(s2b_meta.get("k_list"), list) and len(s2b_meta["k_list"]) == n_layers:
+        resolved_layer_top_k = [int(x) for x in s2b_meta["k_list"]]
+    elif is_mini:
+        resolved_layer_top_k = [6 if i < 2 else 4 for i in range(n_layers)]
+    elif is_flash:
+        resolved_layer_top_k = [10] * n_layers
+    else:
+        resolved_layer_top_k = [6 if i < 16 else 4 for i in range(n_layers)]
+
+    default_lowrank = 64 if is_mini else (320 if is_flash else 256)
+    default_ple_dim = 128 if is_mini else (2560 if is_flash else 2048)
+    model_shape_v2 = build_v2_model_shape_meta(
+        name=arch,
+        n_layers=n_layers,
+        hidden_size=H,
+        vocab_size=V,
+        hc_count=4,
+        hc_lowrank=hc_lowrank_seen or default_lowrank,
+        n_experts=n_experts_seen or (16 if is_mini else (512 if is_flash else 256)),
+        moe_intermediate=moe_inter_seen or (64 if is_mini else (640 if is_flash else 512)),
+        shared_intermediate=shared_inter_seen or (64 if is_mini else (640 if is_flash else 512)),
+        gdn_k_heads=gdn_k_heads_seen or (2 if is_mini else 16),
+        gdn_v_heads=gdn_v_heads_seen or (4 if is_mini else (48 if is_flash else 32)),
+        gdn_head_dim=gdn_head_dim_seen or 128,
+        qsa_q_heads=qsa_q_heads_seen or (4 if is_mini else (24 if is_flash else 16)),
+        qsa_kv_heads=qsa_kv_heads_seen or 2,
+        qsa_head_dim=qsa_head_dim_seen or 256,
+        idx_n_heads=idx_n_heads_seen or 4,
+        idx_head_dim=idx_head_dim_seen or 128,
+        idx_compress_ratio=4,
+        idx_budget=16 if arch == "qwen4_mini_m8" else 2048,
+        rope_rot_dim=64,
+        rope_theta=1e6 if is_mini else 1e7,
+        output_gate="silu" if is_mini else "sigmoid",
+        ple_layer_idx=ple_layer_idx_seen if ple_layer_idx_seen is not None else 1,
+        ple_embed_dim=ple_embed_dim_seen or default_ple_dim,
+        ple_conv_dilation=4 if is_mini else 3,
+        layer_types=layer_types_seen,
+        layer_top_k=resolved_layer_top_k,
+        eos_token_ids=[cfg_eos, 248046] if V >= 248000 else [],
+    )
+
     meta: dict = {
         "arch": arch,
         "optc_version": 1,
+        "schema_version": 2,
+        "arch_family": "qwen4_exp",
+        "tokenizer_type": "qwen4_bpe",
+        "chat_template": "qwen4",
         "n_layers": n_layers,
         "hidden_size": H,
         "vocab_size": V,
@@ -938,9 +1204,8 @@ def pack_checkpoint_dir(
         "static_hc": bool(has_any_static_hc),
         "expert_permuted": bool(expert_perms),
         "counts": counts,
+        "model_shape": model_shape_v2,
     }
-    meta_file = ckpt_dir / "optc_meta.json"
-    s2b_meta = json.loads(meta_file.read_text()) if meta_file.exists() else None
     if top_k_uniform > 0:
         meta["top_k_uniform"] = int(top_k_uniform)
         meta["layer_top_k"] = [int(top_k_uniform)] * n_layers
@@ -1044,7 +1309,7 @@ def optimize_optc_container(
 
     with in_path.open("rb") as f:
         magic, ver, n_tensors, dir_off, data_off, meta_off, meta_bytes, total_bytes = struct.unpack(hdr_fmt, f.read(hdr_sz))
-        assert magic == MAGIC, f"Bad magic: {magic}"
+        assert magic in VALID_MAGICS, f"Bad magic: {magic!r}"
         f.seek(meta_off)
         meta = json.loads(f.read(meta_bytes).decode("utf-8"))
         f.seek(dir_off)
@@ -1120,6 +1385,7 @@ def optimize_optc_container(
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--require-torch", action="store_true", help="Fail (exit 1) instead of skipping (exit 77) in --self-test when torch is missing")
     ap.add_argument("--test-hf-canonical", default="", help="Output path for mock sharded Qwen4 HF -> .optc test")
     ap.add_argument("--ckpt-dir", default="", help="Stage 2b sharded safetensors checkpoint directory")
     ap.add_argument("--optimize-optc", default="", help="Existing .optc file to upgrade with INT8 HC and/or expert permutation")
@@ -1137,7 +1403,7 @@ if __name__ == "__main__":
     perm_p = Path(args.expert_perm) if args.expert_perm else None
     ple_ref_p = Path(args.ple_ref) if args.ple_ref else None
     if args.self_test:
-        run_self_test()
+        run_self_test(require_torch=args.require_torch)
     elif args.test_hf_canonical:
         run_hf_canonical_test(Path(args.test_hf_canonical))
     elif args.optimize_optc and args.out:
