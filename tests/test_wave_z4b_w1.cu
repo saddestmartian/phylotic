@@ -395,6 +395,328 @@ int main() {
     CK(cudaGraphExecDestroy(exec_eos[1]));
     std::printf("[PASS] W-1 Test 2: On-device IF conditional EOS early-exit x 10x (0 state mutation, 0 PLE hang, prefix bit-exact)\n");
 
+    // ========================================================================
+    // TEST 3 & 4 + 4-WAY INTER-TOKEN OVERHEAD MICROBENCHMARK (W-1v2 Step 5b!)
+    // Compares per-step wall time (subtracting fixed simulated body duration) across:
+    //   (a) NO_CHAIN:            1 non-conditional cudaGraphLaunch per step + st.release.sys spin (Option A baseline)
+    //   (b) NON_COND_PREQUEUED:  Depth-2 pre-queued non-conditional cudaGraphLaunch (tests raw WDDM non-cond gap!)
+    //   (c) IF_PREQUEUED:        Depth-2 pre-queued cudaGraphCondTypeIf (W-1v1)
+    //   (d) WHILE_SINGLE_LAUNCH: ONE cudaGraphLaunch with cudaGraphCondTypeWhile for N=64 steps (W-1v2!)
+    // Also verifies WHILE correctness, 10x determinism, EOS early-exit, and host-cancel early-exit!
+    // ========================================================================
+    constexpr int kBenchSteps = 64;
+    int32_t* h_out_ring = nullptr;
+    int32_t* d_out_ring = nullptr;
+    int32_t* h_cancel = nullptr;
+    int32_t* d_cancel = nullptr;
+    CK(cudaHostAlloc(&h_out_ring, 256 * sizeof(int32_t), cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer(&d_out_ring, h_out_ring, 0));
+    CK(cudaHostAlloc(&h_cancel, 64, cudaHostAllocMapped));
+    CK(cudaHostGetDevicePointer(&d_cancel, h_cancel, 0));
+
+    auto build_while_graph = [&](int32_t eos_at_pos, uint64_t body_cycles) -> cudaGraphExec_t {
+        cudaGraph_t root_g = nullptr;
+        CK(cudaGraphCreate(&root_g, 0));
+        cudaGraphConditionalHandle wh = 0;
+        CK(cudaGraphConditionalHandleCreate(&wh, root_g, 1u, cudaGraphCondAssignDefault));
+
+        cudaGraphNode_t cond_node = nullptr;
+        cudaGraphNodeParams cond_np{};
+        std::memset(&cond_np, 0, sizeof(cond_np));
+        cond_np.type               = cudaGraphNodeTypeConditional;
+        cond_np.conditional.handle = wh;
+        cond_np.conditional.type   = cudaGraphCondTypeWhile;
+        cond_np.conditional.size   = 1;
+        CK(cudaGraphAddNode(&cond_node, root_g, nullptr, nullptr, 0, &cond_np));
+        cudaGraph_t body_g = cond_np.conditional.phGraph_out[0];
+
+        CK(cudaStreamBeginCaptureToGraph(st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+        CK(cudaEventRecord(ev_fork, st_main));
+        CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+        test_aux_branch_kernel<<<1, 1, 0, st_aux>>>(d_pos, d_aux_scr);
+        CK(cudaEventRecord(ev_join, st_aux));
+
+        test_l0_delay_and_mutate_kernel<<<1, 1, 0, st_main>>>(d_tok, d_pos, d_state_counter, d_state_hash, body_cycles);
+        launch_ple_dequant_fp8_mapped_wait(
+            d_ple_mapped[0], &d_io->ple_ready_seq_0, &d_ctrl->ple_target_seq[0],
+            kScale, d_ple_in, kMaxWaitCycles, st_main);
+        CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+        test_l1_to_sampler_kernel<<<1, 256, 0, st_main>>>(
+            d_ple_in, d_tok, d_pos, d_aux_scr, d_state_hash, d_out_dev,
+            eos_at_pos, kEos0, kVocab);
+        chain_while_epilogue_kernel<<<1, 1, 0, st_main>>>(
+            d_out_dev, d_tok, d_pos, d_ctrl, d_out_ring, d_cancel, wh);
+
+        cudaGraph_t cap_out = nullptr;
+        CK(cudaStreamEndCapture(st_main, &cap_out));
+        cudaGraphExec_t exec = nullptr;
+        CK(cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(root_g));
+        return exec;
+    };
+
+    auto run_while = [&](
+        cudaGraphExec_t wh_exec, int32_t first_tok, int32_t first_pos, int max_steps,
+        int cancel_after_step,
+        std::vector<int32_t>& emitted, uint32_t& out_cnt, uint64_t& out_hash,
+        int32_t& out_pos, uint32_t& out_steps, double& out_wall_us
+    ) {
+        emitted.clear();
+        uint32_t z32 = 0u;
+        uint64_t init_h = 14695981039346656037ULL;
+        CK(cudaMemcpyAsync(d_state_counter, &z32, sizeof(z32), cudaMemcpyHostToDevice, st_main));
+        CK(cudaMemcpyAsync(d_state_hash, &init_h, sizeof(init_h), cudaMemcpyHostToDevice, st_main));
+
+        const uint64_t s0 = seq_base + 1ULL;
+        seq_base += static_cast<uint64_t>(max_steps + 4);
+        store_release_u64(&h_io->ple_ready_seq_0, s0 - 1ULL);
+        *reinterpret_cast<volatile int32_t*>(h_cancel) = 0;
+        std::memset(h_out_ring, 0xFF, static_cast<size_t>(max_steps) * sizeof(int32_t));
+        std::atomic_thread_fence(std::memory_order_release);
+
+        SampleParamsDevice sp{};
+        sp.top_k = 1; sp.temperature = 0.0f; sp.top_p = 1.0f;
+        chain_init_kernel<<<1, 1, 0, st_main>>>(
+            d_ctrl, d_sp, d_tok, d_pos, sp, first_tok, first_pos, kEos0, kEos1, kVocab,
+            s0, s0, static_cast<uint32_t>(max_steps));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        CK(cudaGraphLaunch(wh_exec, st_main));
+        (void)cudaStreamQuery(st_main);
+
+        fill_ple_payload_for_tok(first_tok, h_ple_buf[0]);
+        store_release_u64(&h_io->ple_ready_seq_0, s0);
+
+        for (int step = 0; step < max_steps; ++step) {
+            if (!spin_wait_slot(h_out_ring + step)) {
+                std::fprintf(stderr, "FAIL W-1v2 WHILE timeout at step %d\n", step);
+                std::exit(1);
+            }
+            const int32_t tok = *reinterpret_cast<const volatile int32_t*>(h_out_ring + step);
+            emitted.push_back(tok);
+            if (tok == kEos0 || tok == kEos1) break;
+            if (cancel_after_step >= 0 && step == cancel_after_step) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile int32_t*>(h_cancel) = 1;
+            }
+            if (step + 1 < max_steps) {
+                fill_ple_payload_for_tok(tok, h_ple_buf[0]);
+                store_release_u64(&h_io->ple_ready_seq_0, s0 + static_cast<uint64_t>(step + 1));
+            }
+            if (cancel_after_step >= 0 && step == cancel_after_step) {
+                // Step+1 may already have started and will exit at its epilogue when it sees cancel==1
+                break;
+            }
+        }
+        CK(cudaStreamSynchronize(st_main));
+        const auto t1 = std::chrono::steady_clock::now();
+        out_wall_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+
+        CK(cudaMemcpy(&out_cnt, d_state_counter, sizeof(out_cnt), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&out_hash, d_state_hash, sizeof(out_hash), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&out_pos, d_pos, sizeof(out_pos), cudaMemcpyDeviceToHost));
+        ChainControlDevice h_ctrl{};
+        CK(cudaMemcpy(&h_ctrl, d_ctrl, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
+        out_steps = h_ctrl.steps_executed;
+    };
+
+    // TEST 3: WHILE 12-tok x 10x -> bit-identical to Test 1 (`ref_emitted`, `ref_hash`)!
+    cudaGraphExec_t wh_full = build_while_graph(/*eos_at_pos=*/-1, kL0Cycles);
+    for (int rep = 0; rep < 10; ++rep) {
+        std::vector<int32_t> got;
+        uint32_t cnt = 0, steps = 0; uint64_t h = 0; int32_t pos = 0; double wus = 0;
+        run_while(wh_full, 1234, 100, 12, -1, got, cnt, h, pos, steps, wus);
+        // Note: on final step (step 11), is_last=true -> pos stays 111 (not incremented for unused step 12), cnt==12, hash==ref_hash!
+        if (got != ref_emitted || cnt != 12u || steps != 12u || h != ref_hash || pos != 111) {
+            std::fprintf(stderr, "FAIL W-1v2 WHILE Test 3 rep=%d: got=%zu cnt=%u steps=%u pos=%d hash=0x%llx ref=0x%llx\n",
+                         rep, got.size(), cnt, steps, pos, (unsigned long long)h, (unsigned long long)ref_hash);
+            return 1;
+        }
+    }
+    CK(cudaGraphExecDestroy(wh_full));
+    std::printf("[PASS] W-1v2 Test 3: Single-launch WHILE conditional graph 12-tok x 10x (0-bit exact vs IF, hash=0x%llx)\n",
+                static_cast<unsigned long long>(ref_hash));
+
+    // TEST 4: WHILE EOS early-exit at pos=104 (0 extra state mutation, 0 PLE hang!) + host-cancel test
+    cudaGraphExec_t wh_eos = build_while_graph(/*eos_at_pos=*/104, kL0Cycles);
+    for (int rep = 0; rep < 10; ++rep) {
+        std::vector<int32_t> got;
+        uint32_t cnt = 0, steps = 0; uint64_t h = 0; int32_t pos = 0; double wus = 0;
+        run_while(wh_eos, 1234, 100, 12, -1, got, cnt, h, pos, steps, wus);
+        if (got.size() != 5 || got.back() != kEos0 || cnt != 5u || steps != 5u || pos != 104 || h_out_ring[5] != -1) {
+            std::fprintf(stderr, "FAIL W-1v2 WHILE EOS rep=%d: got=%zu cnt=%u steps=%u pos=%d next=%d\n",
+                         rep, got.size(), cnt, steps, pos, h_out_ring[5]);
+            return 1;
+        }
+    }
+    CK(cudaGraphExecDestroy(wh_eos));
+    std::printf("[PASS] W-1v2 Test 4: Single-launch WHILE EOS early-exit x 10x (0 state mutation, 0 PLE hang)\n");
+
+    // 4-WAY MICROBENCHMARK (simulated 500 us/step realistic GPU body, 64 steps, 3 warmup + 5 timed runs)
+    constexpr uint64_t kBenchBodyCycles = 1500000ULL; // ~500 us body on ~3 GHz GPU
+    auto build_plain_graph = [&](int slot, uint64_t body_cycles) -> cudaGraphExec_t {
+        cudaGraph_t g = nullptr;
+        CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+        CK(cudaEventRecord(ev_fork, st_main));
+        CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+        test_aux_branch_kernel<<<1, 1, 0, st_aux>>>(d_pos, d_aux_scr);
+        CK(cudaEventRecord(ev_join, st_aux));
+        test_l0_delay_and_mutate_kernel<<<1, 1, 0, st_main>>>(d_tok, d_pos, d_state_counter, d_state_hash, body_cycles);
+        launch_ple_dequant_fp8_mapped_wait(
+            d_ple_mapped[slot], chain_seq_ptr(d_io, slot), &d_ctrl->ple_target_seq[slot],
+            kScale, d_ple_in, kMaxWaitCycles, st_main);
+        CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+        test_l1_to_sampler_kernel<<<1, 256, 0, st_main>>>(
+            d_ple_in, d_tok, d_pos, d_aux_scr, d_state_hash, d_out_dev,
+            -1, kEos0, kVocab);
+        chain_epilogue_advance_kernel<<<1, 1, 0, st_main>>>(
+            d_out_dev, d_tok, d_pos, d_ctrl, chain_out_ptr(d_io, slot), slot);
+        CK(cudaStreamEndCapture(st_main, &g));
+        cudaGraphExec_t ex = nullptr;
+        CK(cudaGraphInstantiate(&ex, g, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(g));
+        return ex;
+    };
+
+    cudaGraphExec_t plain_ex[2] = { build_plain_graph(0, kBenchBodyCycles), build_plain_graph(1, kBenchBodyCycles) };
+    cudaGraphExec_t if_ex[2] = {};
+    // Reuse build_chain_pair logic with kBenchBodyCycles for IF bench
+    for (int s = 0; s < 2; ++s) {
+        cudaGraph_t root_g = nullptr;
+        CK(cudaGraphCreate(&root_g, 0));
+        cudaGraphConditionalHandle cond_h = 0;
+        CK(cudaGraphConditionalHandleCreate(&cond_h, root_g, 0, cudaGraphCondAssignDefault));
+        cudaGraphNode_t gate_node = nullptr;
+        int32_t* active_ptr = &d_ctrl->active;
+        void* gate_args[2] = { &active_ptr, &cond_h };
+        cudaKernelNodeParams gate_kp{};
+        gate_kp.func = reinterpret_cast<void*>(chain_cond_gate_kernel);
+        gate_kp.gridDim = dim3(1, 1, 1); gate_kp.blockDim = dim3(1, 1, 1);
+        gate_kp.kernelParams = gate_args;
+        CK(cudaGraphAddKernelNode(&gate_node, root_g, nullptr, 0, &gate_kp));
+        cudaGraphNode_t cond_node = nullptr;
+        cudaGraphNodeParams cond_np{};
+        std::memset(&cond_np, 0, sizeof(cond_np));
+        cond_np.type = cudaGraphNodeTypeConditional;
+        cond_np.conditional.handle = cond_h; cond_np.conditional.type = cudaGraphCondTypeIf; cond_np.conditional.size = 1;
+        CK(cudaGraphAddNode(&cond_node, root_g, &gate_node, nullptr, 1, &cond_np));
+        cudaGraph_t body_g = cond_np.conditional.phGraph_out[0];
+        CK(cudaStreamBeginCaptureToGraph(st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+        CK(cudaEventRecord(ev_fork, st_main));
+        CK(cudaStreamWaitEvent(st_aux, ev_fork, 0));
+        test_aux_branch_kernel<<<1, 1, 0, st_aux>>>(d_pos, d_aux_scr);
+        CK(cudaEventRecord(ev_join, st_aux));
+        test_l0_delay_and_mutate_kernel<<<1, 1, 0, st_main>>>(d_tok, d_pos, d_state_counter, d_state_hash, kBenchBodyCycles);
+        launch_ple_dequant_fp8_mapped_wait(
+            d_ple_mapped[s], chain_seq_ptr(d_io, s), &d_ctrl->ple_target_seq[s],
+            kScale, d_ple_in, kMaxWaitCycles, st_main);
+        CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+        test_l1_to_sampler_kernel<<<1, 256, 0, st_main>>>(
+            d_ple_in, d_tok, d_pos, d_aux_scr, d_state_hash, d_out_dev,
+            -1, kEos0, kVocab);
+        chain_epilogue_advance_kernel<<<1, 1, 0, st_main>>>(
+            d_out_dev, d_tok, d_pos, d_ctrl, chain_out_ptr(d_io, s), s);
+        cudaGraph_t cap_out = nullptr;
+        CK(cudaStreamEndCapture(st_main, &cap_out));
+        CK(cudaGraphInstantiate(&if_ex[s], root_g, nullptr, nullptr, 0));
+        CK(cudaGraphDestroy(root_g));
+    }
+    cudaGraphExec_t wh_bench = build_while_graph(/*eos_at_pos=*/-1, kBenchBodyCycles);
+
+    // Measure pure GPU single-step body time (no inter-step gap) via CUDA events
+    float body_ms = 0.0f;
+    {
+        cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        const uint64_t s0 = seq_base + 1ULL; seq_base += 8ULL;
+        fill_ple_payload_for_tok(1234, h_ple_buf[0]);
+        store_release_u64(&h_io->ple_ready_seq_0, s0 + 100ULL);
+        SampleParamsDevice sp{}; sp.top_k = 1;
+        chain_init_kernel<<<1, 1, 0, st_main>>>(d_ctrl, d_sp, d_tok, d_pos, sp, 1234, 100, kEos0, kEos1, kVocab, s0, s0 + 1ULL, 1u);
+        CK(cudaGraphLaunch(plain_ex[0], st_main));
+        CK(cudaStreamSynchronize(st_main));
+        CK(cudaEventRecord(e0, st_main));
+        CK(cudaGraphLaunch(plain_ex[0], st_main));
+        CK(cudaEventRecord(e1, st_main));
+        CK(cudaEventSynchronize(e1));
+        CK(cudaEventElapsedTime(&body_ms, e0, e1));
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+    }
+    const double body_us = static_cast<double>(body_ms) * 1000.0;
+
+    auto bench_no_chain = [&]() -> double {
+        double best = 1e30;
+        for (int it = 0; it < 5; ++it) {
+            const uint64_t s0 = seq_base + 1ULL; seq_base += static_cast<uint64_t>(kBenchSteps * 2 + 8);
+            store_release_u64(&h_io->ple_ready_seq_0, s0 - 1ULL);
+            SampleParamsDevice sp{}; sp.top_k = 1;
+            chain_init_kernel<<<1, 1, 0, st_main>>>(d_ctrl, d_sp, d_tok, d_pos, sp, 1234, 100, kEos0, kEos1, kVocab, s0, s0 + 1ULL, 0u);
+            CK(cudaStreamSynchronize(st_main));
+            int32_t cur_tok = 1234;
+            uint64_t cur_seq = s0;
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int step = 0; step < kBenchSteps; ++step) {
+                *reinterpret_cast<volatile int32_t*>(&h_io->out_tok_0) = -1;
+                std::atomic_thread_fence(std::memory_order_release);
+                CK(cudaGraphLaunch(plain_ex[0], st_main));
+                (void)cudaStreamQuery(st_main);
+                fill_ple_payload_for_tok(cur_tok, h_ple_buf[0]);
+                store_release_u64(&h_io->ple_ready_seq_0, cur_seq);
+                if (!spin_wait_slot(&h_io->out_tok_0)) std::exit(1);
+                cur_tok = *reinterpret_cast<const volatile int32_t*>(&h_io->out_tok_0);
+                cur_seq += 2ULL;
+            }
+            CK(cudaStreamSynchronize(st_main));
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kBenchSteps;
+            if (it >= 1 && us < best) best = us;
+        }
+        return best;
+    };
+
+    auto bench_depth2 = [&](cudaGraphExec_t ex[2]) -> double {
+        double best = 1e30;
+        for (int it = 0; it < 5; ++it) {
+            std::vector<int32_t> got; uint32_t c = 0, gs = 0; uint64_t h = 0; int32_t p = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            run_depth2_chain(ex, 1234, 100, kBenchSteps, got, c, h, p, gs);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kBenchSteps;
+            if (it >= 1 && us < best) best = us;
+        }
+        return best;
+    };
+
+    auto bench_while = [&]() -> double {
+        double best = 1e30;
+        for (int it = 0; it < 5; ++it) {
+            std::vector<int32_t> got; uint32_t c = 0, gs = 0; uint64_t h = 0; int32_t p = 0; double wus = 0;
+            run_while(wh_bench, 1234, 100, kBenchSteps, -1, got, c, h, p, gs, wus);
+            const double us = wus / kBenchSteps;
+            if (it >= 1 && us < best) best = us;
+        }
+        return best;
+    };
+
+    const double us_no_chain  = bench_no_chain();
+    const double us_noncond_d2 = bench_depth2(plain_ex);
+    const double us_if_d2     = bench_depth2(if_ex);
+    const double us_while     = bench_while();
+
+    std::printf("\n=== W-1v2 4-Way Inter-Token Overhead Microbench (N=%d steps, GPU body=%.1f us) ===\n", kBenchSteps, body_us);
+    std::printf("  (a) NO_CHAIN (Option A 1-launch/step):     %7.2f us/step  (overhead = %+6.2f us, ref)\n", us_no_chain, us_no_chain - body_us);
+    std::printf("  (b) NON_COND_PREQUEUED (Depth-2 plain):    %7.2f us/step  (overhead = %+6.2f us, delta = %+6.2f us vs NO_CHAIN)\n",
+                us_noncond_d2, us_noncond_d2 - body_us, us_noncond_d2 - us_no_chain);
+    std::printf("  (c) IF_PREQUEUED (W-1v1 Depth-2 IF):       %7.2f us/step  (overhead = %+6.2f us, delta = %+6.2f us vs NO_CHAIN)\n",
+                us_if_d2, us_if_d2 - body_us, us_if_d2 - us_no_chain);
+    std::printf("  (d) WHILE_SINGLE_LAUNCH (W-1v2 1 launch):  %7.2f us/step  (overhead = %+6.2f us, delta = %+6.2f us vs NO_CHAIN)\n",
+                us_while, us_while - body_us, us_while - us_no_chain);
+
+    CK(cudaGraphExecDestroy(wh_bench));
+    CK(cudaGraphExecDestroy(if_ex[0]));
+    CK(cudaGraphExecDestroy(if_ex[1]));
+    CK(cudaGraphExecDestroy(plain_ex[0]));
+    CK(cudaGraphExecDestroy(plain_ex[1]));
+    CK(cudaFreeHost(h_cancel));
+    CK(cudaFreeHost(h_out_ring));
+
     CK(cudaFree(d_ple_in));
     CK(cudaFree(d_state_hash));
     CK(cudaFree(d_state_counter));

@@ -1064,10 +1064,22 @@ struct ChainControlDevice {
     int32_t  eos0;              // primary EOS token ID (-1 if none)
     int32_t  eos1;              // secondary EOS token ID (-1 if none)
     int32_t  vocab_size;        // V
-    uint64_t ple_target_seq[2]; // per-slot expected host PLE ready seq (+= 2 in epilogue)
+    uint64_t ple_target_seq[2]; // per-slot expected host PLE ready seq (+= 2 in IF epilogue, [0] += 1 in WHILE)
     uint32_t steps_executed;    // exact count of conditional bodies executed in chain
-    uint32_t pad0;
+    uint32_t max_steps;         // max iterations for WHILE single-launch chunk (<= 128 for TDR safety!)
 };
+
+__device__ __forceinline__ int32_t optc_load_acquire_sys_s32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t v = 0;
+    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    int32_t v = *reinterpret_cast<const volatile int32_t*>(ptr);
+    __threadfence_system();
+    return v;
+#endif
+}
 
 __global__ void chain_init_kernel(
     ChainControlDevice* __restrict__ d_ctrl,
@@ -1081,7 +1093,8 @@ __global__ void chain_init_kernel(
     int32_t eos1,
     int32_t vocab_size,
     uint64_t seq0,
-    uint64_t seq1
+    uint64_t seq1,
+    uint32_t max_steps = 0u
 ) {
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         d_ctrl->active            = 1;
@@ -1091,7 +1104,7 @@ __global__ void chain_init_kernel(
         d_ctrl->ple_target_seq[0] = seq0;
         d_ctrl->ple_target_seq[1] = seq1;
         d_ctrl->steps_executed    = 0u;
-        d_ctrl->pad0              = 0u;
+        d_ctrl->max_steps         = max_steps;
         if (d_sp != nullptr)      *d_sp = sp_val;
         if (d_tok_in != nullptr)  *d_tok_in = first_tok;
         if (d_pos_ids != nullptr) *d_pos_ids = first_pos;
@@ -1106,6 +1119,43 @@ __global__ void chain_cond_gate_kernel(
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const unsigned int run = (*d_active != 0) ? 1u : 0u;
         cudaGraphSetConditional(cond_handle, run);
+    }
+}
+
+// Wave Z4b (W-1v2): Single-Launch `cudaGraphCondTypeWhile` Epilogue Kernel (0B Spills!)
+// Advances `dTokIn`/`dPosIds`/`ple_target_seq[0]`, checks EOS / `max_steps` / mapped `d_host_cancel_mapped`,
+// calls `cudaGraphSetConditional(while_handle, keep_going)` directly inside the WHILE body (ZERO inter-graph
+// WDDM launch boundaries!), and publishes `tok` to `d_out_ring_mapped[step]` LAST via `st.release.sys`!
+__global__ void chain_while_epilogue_kernel(
+    const int32_t*      __restrict__ d_tok_in_out,         // [1] device sampler output
+    int32_t*            __restrict__ d_next_tok_in,        // [1] dTokIn
+    int32_t*            __restrict__ d_pos_ids,            // [1] dPosIds
+    ChainControlDevice* __restrict__ d_ctrl,               // [1] chain control block
+    int32_t*            __restrict__ d_out_ring_mapped,    // [max_chunk_steps] mapped host token ring
+    const int32_t*      __restrict__ d_host_cancel_mapped, // [1] mapped host cancel flag (0=run, 1=stop)
+    cudaGraphConditionalHandle while_handle
+) {
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int32_t  tok   = *d_tok_in_out;
+        const uint32_t step  = d_ctrl->steps_executed;
+        const uint32_t nexts = step + 1u;
+        const int32_t  eos0  = d_ctrl->eos0;
+        const int32_t  eos1  = d_ctrl->eos1;
+        const int32_t  V     = d_ctrl->vocab_size;
+        const bool is_eos    = (tok == eos0) || (tok == eos1) || (tok < 0) || (tok >= V);
+        const bool is_last   = (nexts >= d_ctrl->max_steps);
+        const bool canceled  = (d_host_cancel_mapped != nullptr) && (optc_load_acquire_sys_s32(d_host_cancel_mapped) != 0);
+        const bool keep      = (!is_eos && !is_last && !canceled);
+        if (keep) {
+            *d_next_tok_in = tok;
+            *d_pos_ids     = *d_pos_ids + 1;
+            d_ctrl->ple_target_seq[0] += 1ULL;
+        } else {
+            d_ctrl->active = 0;
+        }
+        d_ctrl->steps_executed = nexts;
+        cudaGraphSetConditional(while_handle, keep ? 1u : 0u);
+        optc_store_release_sys_s32(d_out_ring_mapped + step, tok);
     }
 }
 #endif
