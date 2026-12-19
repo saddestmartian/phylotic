@@ -2915,7 +2915,17 @@ void mxf4_dense_gemv_t1_t2_kernel(
 //   - Fires chunk-0 LDG.256 weights at cycle 0 BEFORE cooperative X BF16->FP16 staging!
 //   - Converts X ONCE per CTA across WARPS * ROWS_PER_WP rows (4..16x fewer BF16->FP16 converts!)
 //   - 0-bank-conflict LDS.128 layout `sh_x[chunk][g4][half][lane]` (4 KB for K=2048, 8 KB for K=4096!)
-template <int K_FIXED, int WARPS, int ROWS_PER_WP>
+inline bool optc_mxf4_z4b_producer_out_pdl() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_Z4B_PRODUCER_OUT_PDL");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+template <int K_FIXED, int WARPS, int ROWS_PER_WP, bool OUT_PDL = false>
 __global__ __launch_bounds__(WARPS * 32, (WARPS <= 2 ? 10 : 6))
 void mxf4_dense_gemv_t1_t2_smemx_kernel(
     const __nv_bfloat16* __restrict__ X_bf16,
@@ -3033,6 +3043,13 @@ void mxf4_dense_gemv_t1_t2_smemx_kernel(
         consume_chunk(1, w1, s1);
     } else {
         consume_chunk(0, w0, s0);
+    }
+
+    // Wave Z4b HC-1-PDL: all W_q4/W_s1 HBM loads consumed -> overlap next ST0_WB_RMS launch + cold gamma!
+    if constexpr (OUT_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
     }
 
     #pragma unroll
@@ -5577,11 +5594,20 @@ inline void launch_mxf4_dense_linear_impl(
         if (use_v2 && optc_use_mxf4_t1_t2() && t2_aligned && K >= 2048) {
             const bool use_v3 = optc_use_mxf4_dense_v3();
             if (K == 4096) {
+                const bool out_pdl = optc_mxf4_z4b_producer_out_pdl();
                 if (use_v3 && N >= 1024) {
                     // Wave V3: 4-warp SMEM-X (512 CTAs on gdn_out_proj [2048,4096], 2x fewer sh_x fills, 57 regs, 0B spills!)
-                    mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 4, 1><<<(N + 3) / 4, 128, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    if (out_pdl) {
+                        mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 4, 1, true><<<(N + 3) / 4, 128, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    } else {
+                        mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 4, 1, false><<<(N + 3) / 4, 128, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    }
                 } else {
-                    mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 2, 1><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    if (out_pdl) {
+                        mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 2, 1, true><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    } else {
+                        mxf4_dense_gemv_t1_t2_smemx_kernel<4096, 2, 1, false><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_q4, W_s1, W_s2, Y_bf16, N);
+                    }
                 }
             } else if (K == 2048) {
                 if (use_v3 && N >= 4096) {

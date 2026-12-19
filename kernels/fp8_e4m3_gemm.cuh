@@ -962,8 +962,14 @@ void fp8_e4m3_gemv_t1_t2_k512_kernel(
     }
 }
 
+// Wave Z4b HC-1-PDL kill-switch (`OPTC_Z4B_PRODUCER_OUT_PDL`, default ON)
+inline bool optc_fp8_z4b_producer_out_pdl() noexcept {
+    static const bool enabled = optc_fp8_env_flag("OPTC_Z4B_PRODUCER_OUT_PDL", true);
+    return enabled;
+}
+
 // T2 Round-3: Cycle-0 Overlapped `LDG.256` + Coalesced `sh_x` FP8-E4M3 GEMV (K == 2048 or 4096)
-template <int K_FIXED, int WARPS, int ROWS_PER_WP>
+template <int K_FIXED, int WARPS, int ROWS_PER_WP, bool OUT_PDL = false>
 __global__ __launch_bounds__(WARPS * 32, (WARPS <= 2 ? 10 : 6))
 void fp8_e4m3_gemv_t1_t2_smemx_kernel(
     const __nv_bfloat16* __restrict__ X,
@@ -1037,6 +1043,13 @@ void fp8_e4m3_gemv_t1_t2_smemx_kernel(
             #pragma unroll
             for (int r = 0; r < ROWS_PER_WP; ++r) w_cur[r] = w_nxt[r];
         }
+    }
+
+    // Wave Z4b HC-1-PDL: all W_fp8 HBM loads consumed -> overlap next ST0_WB_RMS launch + cold gamma!
+    if constexpr (OUT_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
     }
 
     #pragma unroll
@@ -3511,7 +3524,11 @@ inline void launch_fp8_e4m3_gemm_decode(
         if (optc_fp8_t1_t2() && t2_aligned && K >= 1024) {
             if (K == 4096) {
                 // Graph Cold-L2 verified winner on [2048,4096]: 6.60 us vs 6.78 us BASE (-0.18 us/call, 48 regs, 0B spills!)
-                fp8_e4m3_gemv_t1_t2_smemx_kernel<4096, 2, 1><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_fp8, W_sc, Y_bf16, N, residual);
+                if (optc_fp8_z4b_producer_out_pdl()) {
+                    fp8_e4m3_gemv_t1_t2_smemx_kernel<4096, 2, 1, true><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_fp8, W_sc, Y_bf16, N, residual);
+                } else {
+                    fp8_e4m3_gemv_t1_t2_smemx_kernel<4096, 2, 1, false><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_fp8, W_sc, Y_bf16, N, residual);
+                }
             } else if (K == 2048 && N >= 8192 && N < 12288) {
                 // Graph Cold-L2 verified winner on [8192,2048]: 11.70 us vs 12.08 us BASE (-0.38 us/call, 1,438 GB/s!)
                 fp8_e4m3_gemv_t1_t2_smemx_kernel<2048, 2, 1><<<(N + 1) / 2, 64, 0, stream>>>(X_bf16, W_fp8, W_sc, Y_bf16, N, residual);
