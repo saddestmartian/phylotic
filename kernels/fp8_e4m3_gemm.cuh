@@ -10626,8 +10626,9 @@ inline bool optc_hc_t1_z4a_260() noexcept {
 //   - OPTC_Z4S_HC_MID_PDL   (HC-4, default ON): Mid-PDL trigger right after W_down FMA + outgoing ST2_UP PDL
 //   - OPTC_Z4S_HC_FP16_340  (HC-3, 0=off, 1=260x256T FP16 + 340-CTA F16x2, 2=260x256T BF16 + 340-CTA BF16,
 //                           3=170x256T 1-wave FP16 + 340-CTA F16x2, 4=170x256T 1-wave BF16 + 340-CTA BF16)
-//   - OPTC_Z4S_HC_FUSED_170 (HC-2v2, 0=off, 1=16/9/8 balanced BF16 exact, 2=16/9/8 balanced FP16 F16x2,
-//                           3=12/13 uniform BF16 exact, 4=12/13 uniform FP16 F16x2):
+//   - OPTC_Z4S_HC_FUSED_170 (HC-2v2, default ON = 1 [UNI_BF16, 0-bit exact, 397.1 us / -77.8 us vs Z4a];
+//                           0=off, 1=12/13 uniform BF16 exact, 2=12/13 uniform FP16 F16x2,
+//                           3=16/9/8 balanced BF16 exact, 4=16/9/8 balanced FP16 F16x2):
 //                           170-CTA 1-wave coalesced k8=lane&7 fused W_down+W_up + prefetched W_up_sc +
 //                           single 128B-padded PTX-MCM ld.relaxed/ld.acquire counter + CTA-0 ST0 reset
 inline bool optc_z4s_hc_mid_pdl() noexcept {
@@ -10650,7 +10651,7 @@ inline int optc_z4s_hc_fp16_340_mode() noexcept {
 inline int optc_z4s_hc_fused_170_mode() noexcept {
     static const int mode = []() -> int {
         const char* v = std::getenv("OPTC_Z4S_HC_FUSED_170");
-        if (!v || !*v) return 0;
+        if (!v || !*v) return 1;
         if ((v[0] == '0' && v[1] == '\0') ||
             v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
         const int parsed = std::atoi(v);
@@ -11500,9 +11501,9 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
     cfg.attrs    = attr;
     cfg.numAttrs = 1;
 
-    // HC-2v2 (`OPTC_Z4S_HC_FUSED_170`): 170-CTA 1-wave coalesced fused W_down+W_up
-    //   1 = 16/9/8 balanced BF16 exact, 2 = 16/9/8 balanced FP16 F16x2,
-    //   3 = 12/13 uniform BF16 exact,   4 = 12/13 uniform FP16 F16x2
+    // HC-2v2 (`OPTC_Z4S_HC_FUSED_170`, default ON = 1 [UNI_BF16]): 170-CTA 1-wave coalesced fused W_down+W_up
+    //   1 = 12/13 uniform BF16 exact,  2 = 12/13 uniform FP16 F16x2,
+    //   3 = 16/9/8 balanced BF16 exact, 4 = 16/9/8 balanced FP16 F16x2
     const int fused_mode = (H == 2048) ? optc_z4s_hc_fused_170_mode() : 0;
     if (fused_mode > 0) {
         auto try_fused = [&](auto fp16_tag, auto bal_tag) -> bool {
@@ -11522,10 +11523,10 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
             return true;
         };
         bool launched = false;
-        if      (fused_mode == 1) launched = try_fused(std::false_type{}, std::true_type{});
-        else if (fused_mode == 2) launched = try_fused(std::true_type{},  std::true_type{});
-        else if (fused_mode == 3) launched = try_fused(std::false_type{}, std::false_type{});
-        else                      launched = try_fused(std::true_type{},  std::false_type{});
+        if      (fused_mode == 1) launched = try_fused(std::false_type{}, std::false_type{});
+        else if (fused_mode == 2) launched = try_fused(std::true_type{},  std::false_type{});
+        else if (fused_mode == 3) launched = try_fused(std::false_type{}, std::true_type{});
+        else                      launched = try_fused(std::true_type{},  std::true_type{});
         if (launched) return;
     }
 
