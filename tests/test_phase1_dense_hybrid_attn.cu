@@ -44,13 +44,51 @@ inline float rand_sym(uint32_t& s, float scale = 1.0f) {
 inline __nv_bfloat16 f32_to_bf16(float v) { return __float2bfloat16(v); }
 inline float bf16_to_f32(__nv_bfloat16 v) { return __bfloat162float(v); }
 
+inline void wht128_cpu_f64(double (&x)[128]) {
+    for (int step = 1; step < 128; step <<= 1) {
+        for (int base = 0; base < 128; base += (step << 1)) {
+            for (int j = 0; j < step; ++j) {
+                const double a = x[base + j];
+                const double b = x[base + j + step];
+                x[base + j]        = a + b;
+                x[base + j + step] = a - b;
+            }
+        }
+    }
+    const double inv_s = 1.0 / std::sqrt(128.0);
+    for (int d = 0; d < 128; ++d) x[d] *= inv_s;
+}
+
+inline void quant_dequant_h128_k4_cpu_f64(double* vec) {
+    double tmp[128];
+    for (int d = 0; d < 128; ++d) tmp[d] = vec[d];
+    wht128_cpu_f64(tmp);
+    double amax = 0.0, sum2 = 0.0;
+    for (int d = 0; d < 128; ++d) {
+        const double a = std::fabs(tmp[d]);
+        if (a > amax) amax = a;
+        sum2 += tmp[d] * tmp[d];
+    }
+    const double rms = std::sqrt(sum2 / 128.0);
+    const double eff_max = (amax <= 4.0 * rms) ? std::min(amax, 2.55 * rms) : amax;
+    const double sc = std::max(eff_max / 7.0, 1e-12);
+    const double inv_sc = 1.0 / sc;
+    for (int d = 0; d < 128; ++d) {
+        const double q = std::max(-7.0, std::min(7.0, std::nearbyint(tmp[d] * inv_sc)));
+        tmp[d] = q * sc;
+    }
+    wht128_cpu_f64(tmp);
+    for (int d = 0; d < 128; ++d) vec[d] = tmp[d];
+}
+
 // Exact FP64 CPU reference for Muse-Glimmer attention (scaleless QK-Norm, optional NeoX RoPE,
-// optional SWA window, qk_scale_factor=3.87, fused sigmoid output gate!)
+// optional SWA window, qk_scale_factor=3.87, fused sigmoid output gate, optional exact H128-K4V4 sim!)
 void cpu_ref_dense_attn(
     const std::vector<__nv_bfloat16>& qkvg, // [S, 2*Hq*D + 2*Hkv*D]
     int S, int Hq, int Hkv, int swa_window, // swa_window <= 0 -> Global NoPE!
     bool apply_rope, float rope_theta, float qk_scale_factor, float eps,
-    std::vector<double>& out_ref // [S, Hq*D]
+    std::vector<double>& out_ref, // [S, Hq*D]
+    bool simulate_h128_k4v4 = false
 ) {
     constexpr int D = 128;
     const int C_q  = Hq * D;
@@ -97,10 +135,15 @@ void cpu_ref_dense_attn(
             }
         }
         for (int h = 0; h < Hkv; ++h) {
-            qk_norm_and_rope(row + C_q + h * D, &K[static_cast<size_t>(t) * C_kv + h * D], t);
+            double* kd = &K[static_cast<size_t>(t) * C_kv + h * D];
+            double* vd = &V[static_cast<size_t>(t) * C_kv + h * D];
+            qk_norm_and_rope(row + C_q + h * D, kd, t);
             for (int d = 0; d < D; ++d) {
-                V[static_cast<size_t>(t) * C_kv + h * D + d] =
-                    static_cast<double>(bf16_to_f32(row[C_q + C_kv + h * D + d]));
+                vd[d] = static_cast<double>(bf16_to_f32(row[C_q + C_kv + h * D + d]));
+            }
+            if (simulate_h128_k4v4) {
+                quant_dequant_h128_k4_cpu_f64(kd);
+                quant_dequant_h128_k4_cpu_f64(vd);
             }
         }
     }
@@ -284,6 +327,12 @@ void test_global_nope_mode(optc::kernels::DenseKvMode kv_mode, uint32_t& rng,
     std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
     OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
     check_attn_parity(got_all, ref_all, max_rel_l2, min_cos, label);
+    if (kv_mode == optc::kernels::DENSE_KV_K4V4) {
+        std::vector<double> ref_k4v4_q;
+        cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, /*swa_window=*/0, /*apply_rope=*/false, 0.0f, 3.87f, 1e-5f,
+                           ref_k4v4_q, /*simulate_h128_k4v4=*/true);
+        check_attn_parity(got_all, ref_k4v4_q, 0.015, 0.99980, "global_nope_K4V4_vs_exact_quant_ref");
+    }
 
     // 10x CUDA Graph Determinism on T=1 Decode!
     cudaStream_t st = nullptr;
@@ -321,7 +370,7 @@ int main() {
     test_swa_wraparound_chunked_and_decode(rng);
     test_global_nope_mode(optc::kernels::DENSE_KV_BF16, rng, 0.008, 0.99995, "global_nope_BF16_2pages_pre+dec");
     test_global_nope_mode(optc::kernels::DENSE_KV_K8V8, rng, 0.030, 0.99950, "global_nope_K8V8_2pages_pre+dec");
-    test_global_nope_mode(optc::kernels::DENSE_KV_K4V4, rng, 0.180, 0.98000, "global_nope_K4V4_H128_2pages_pre+dec");
+    test_global_nope_mode(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_nope_K4V4_H128_2pages_pre+dec");
 
     printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");
     return 0;
