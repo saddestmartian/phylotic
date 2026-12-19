@@ -31,6 +31,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -71,12 +72,40 @@ inline bool optc_muse_spec_graph() noexcept {
     return enabled;
 }
 
+// Lever M2-3 (`OPTC_MUSE_WHILE_DECODE`, default ON):
+//   - Single-launch `cudaGraphCondTypeWhile` GPU decode loop for Plain T=1 decode (TDR-safe chunk <= 128,
+//     default 64 tokens/launch ~ 0.64s << 2s WDDM TDR), streaming tokens via zero-copy mapped host ring
+//     (`st.release.sys` + 1T `_mm_pause()` consumer) while hiding detokenize/SSE/stop-filter behind GPU!
+inline bool optc_muse_while_decode() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_WHILE_DECODE");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+inline int optc_muse_while_chunk_steps() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_MUSE_WHILE_CHUNK_STEPS");
+        if (!v || !*v) return 64;
+        const int parsed = std::atoi(v);
+        if (parsed < 1) return 1;
+        if (parsed > 128) return 128;
+        return parsed;
+    }();
+    return val;
+}
+
 // Self-contained 0B-spill, 0B-stack dense argmax + Top-K (K <= 64) + Top-P + Philox4x32-10
 // Gumbel-Max sampler (internal linkage only -> zero LNK2005 with qwen4_runner.obj!).
 namespace dense_sampler {
 
 static constexpr int kMaxTopK      = 64;
 static constexpr int kStage1Blocks = 256;
+static constexpr int kWhileRingCap = 128;
+static constexpr int kMaxWhileEos  = 8;
 
 struct SampleParamsDevice {
     int32_t  top_k;
@@ -85,6 +114,21 @@ struct SampleParamsDevice {
     uint64_t seed;
     float    presence_penalty;
     float    frequency_penalty;
+};
+
+struct alignas(64) WhileControlDevice {
+    uint32_t steps_executed;
+    uint32_t max_steps;
+    int32_t  vocab_size;
+    int32_t  use_pen;
+    int32_t  num_eos;
+    int32_t  pad0;
+    int32_t  eos_ids[kMaxWhileEos];
+};
+
+struct alignas(64) WhileIoMapped {
+    alignas(64) int32_t host_cancel;
+    alignas(64) int32_t out_ring[kWhileRingCap];
 };
 
 struct alignas(64) MappedIoBlock {
@@ -111,6 +155,87 @@ __device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val)
     *reinterpret_cast<volatile int32_t*>(ptr) = val;
 #endif
 }
+
+__device__ __forceinline__ int32_t load_acquire_sys_s32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t v = 0;
+    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+    return v;
+#else
+    int32_t v = *reinterpret_cast<const volatile int32_t*>(ptr);
+    __threadfence_system();
+    return v;
+#endif
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_while_init_kernel(
+    WhileControlDevice* __restrict__ d_ctrl,
+    SampleParamsDevice* __restrict__ d_sp,
+    int32_t*            __restrict__ d_tok_in,
+    int32_t*            __restrict__ d_pos_ids,
+    int32_t*            __restrict__ d_token_counts,
+    SampleParamsDevice  sp_val,
+    WhileControlDevice  ctrl_init,
+    int32_t             first_tok,
+    int32_t             first_pos
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    *d_ctrl      = ctrl_init;
+    *d_sp        = sp_val;
+    d_tok_in[0]  = first_tok;
+    d_pos_ids[0] = first_pos;
+    if (ctrl_init.use_pen != 0 && d_token_counts != nullptr &&
+        first_tok >= 0 && first_tok < ctrl_init.vocab_size) {
+        d_token_counts[first_tok] += 1;
+    }
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+// Lever M2-3: Single-Launch `cudaGraphCondTypeWhile` Epilogue Kernel (0B Spills, 0B Stack!)
+// Advances `d_tok_in`/`d_pos_ids` (+ optional `d_token_counts`), checks EOS / `max_steps` /
+// mapped `d_host_cancel_mapped`, calls `cudaGraphSetConditional(while_handle, keep)`,
+// and publishes `tok` to `d_out_ring_mapped[step]` LAST via `st.release.sys`!
+static __global__ __launch_bounds__(32, 1)
+void dense_while_epilogue_kernel(
+    const int32_t*             __restrict__ d_out_tok,
+    int32_t*                   __restrict__ d_tok_in,
+    int32_t*                   __restrict__ d_pos_ids,
+    int32_t*                   __restrict__ d_token_counts,
+    WhileControlDevice*        __restrict__ d_ctrl,
+    int32_t*                   __restrict__ d_out_ring_mapped,
+    const int32_t*             __restrict__ d_host_cancel_mapped,
+    cudaGraphConditionalHandle while_handle
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int32_t  tok   = d_out_tok[0];
+    const uint32_t step  = d_ctrl->steps_executed;
+    const uint32_t nexts = step + 1u;
+    const int32_t  V     = d_ctrl->vocab_size;
+    bool is_eos = (tok < 0 || tok >= V);
+    const int32_t n_eos = d_ctrl->num_eos;
+    for (int i = 0; i < n_eos; ++i) {
+        if (tok == d_ctrl->eos_ids[i]) {
+            is_eos = true;
+            break;
+        }
+    }
+    const bool is_last  = (nexts >= d_ctrl->max_steps);
+    const bool canceled = (d_host_cancel_mapped != nullptr) &&
+                          (load_acquire_sys_s32(d_host_cancel_mapped) != 0);
+    const bool keep     = (!is_eos && !is_last && !canceled);
+    if (keep) {
+        d_tok_in[0]  = tok;
+        d_pos_ids[0] = d_pos_ids[0] + 1;
+        if (d_ctrl->use_pen != 0 && d_token_counts != nullptr && tok >= 0 && tok < V) {
+            d_token_counts[tok] += 1;
+        }
+    }
+    d_ctrl->steps_executed = nexts;
+    cudaGraphSetConditional(while_handle, keep ? 1u : 0u);
+    store_release_sys_s32(d_out_ring_mapped + step, tok);
+}
+#endif
 
 static __global__ __launch_bounds__(32, 1)
 void dense_stage_t1_inputs_kernel(
@@ -850,7 +975,9 @@ public:
         OPTC_CK(cudaStreamCreateWithFlags(&st_main_, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
 
-        use_spec_graph_ = optc_muse_spec_graph();
+        use_spec_graph_    = optc_muse_spec_graph();
+        use_while_decode_  = optc_muse_while_decode();
+        while_chunk_steps_ = optc_muse_while_chunk_steps();
         if (cudaHostAlloc(&h_io_mapped_, sizeof(dense_sampler::MappedIoBlock), cudaHostAllocMapped) == cudaSuccess) {
             std::memset(h_io_mapped_, 0, sizeof(dense_sampler::MappedIoBlock));
             if (cudaHostGetDevicePointer(&d_io_mapped_, h_io_mapped_, 0) == cudaSuccess) {
@@ -859,6 +986,16 @@ public:
                 cudaFreeHost(h_io_mapped_);
                 h_io_mapped_ = nullptr;
                 d_io_mapped_ = nullptr;
+            }
+        }
+        if (cudaHostAlloc(&h_while_io_mapped_, sizeof(dense_sampler::WhileIoMapped), cudaHostAllocMapped) == cudaSuccess) {
+            std::memset(h_while_io_mapped_, 0, sizeof(dense_sampler::WhileIoMapped));
+            if (cudaHostGetDevicePointer(&d_while_io_mapped_, h_while_io_mapped_, 0) == cudaSuccess) {
+                while_io_ready_ = true;
+            } else {
+                cudaFreeHost(h_while_io_mapped_);
+                h_while_io_mapped_ = nullptr;
+                d_while_io_mapped_ = nullptr;
             }
         }
 
@@ -1027,12 +1164,14 @@ public:
     ~DenseHybridRunner() override {
         stop_background_warmup();
         if (st_main_) cudaStreamSynchronize(st_main_);
+        if (decode_graph_while_exec_) cudaGraphExecDestroy(decode_graph_while_exec_);
         if (spec_round_graph_exec_) cudaGraphExecDestroy(spec_round_graph_exec_);
         if (spec_round_graph_) cudaGraphDestroy(spec_round_graph_);
         if (decode_graph_t1_mapped_exec_) cudaGraphExecDestroy(decode_graph_t1_mapped_exec_);
         if (decode_graph_t1_mapped_) cudaGraphDestroy(decode_graph_t1_mapped_);
         if (decode_graph_t1_exec_) cudaGraphExecDestroy(decode_graph_t1_exec_);
         if (decode_graph_t1_) cudaGraphDestroy(decode_graph_t1_);
+        if (h_while_io_mapped_) cudaFreeHost(h_while_io_mapped_);
         if (h_io_mapped_) cudaFreeHost(h_io_mapped_);
         if (ev_step_) cudaEventDestroy(ev_step_);
         if (st_main_) cudaStreamDestroy(st_main_);
@@ -1083,9 +1222,12 @@ public:
     }
 
     void start_background_warmup() override {
-        // Capture T=1 (and DFlash-2 spec round when attached) CUDA Graphs eagerly once
+        // Capture T=1, WHILE (Plain T=1), and DFlash-2 spec round CUDA Graphs eagerly once
         std::lock_guard<std::mutex> lk(mu_);
         ensure_t1_graph_captured();
+        if (can_use_while_decode()) {
+            ensure_while_graph_captured();
+        }
         if (has_drafter_ && use_spec_graph_ && mapped_io_ready_) {
             ensure_spec_round_graph_captured();
         }
@@ -1157,6 +1299,89 @@ public:
                     err_out = "DenseHybridRunner graph determinism logit diff_bits != 0 on replay " + std::to_string(r);
                     return false;
                 }
+            }
+        }
+
+        // Lever M2-3 (`OPTC_MUSE_WHILE_DECODE=1`): verify 10x CUDA Graph Determinism (`diff_bits == 0`),
+        // bit-exact greedy parity vs non-WHILE T=1 (`while_toks == ref_toks` & `logit diff_bits == 0`),
+        // AND on-device EOS early-exit inside `cudaGraphCondTypeWhile`!
+        if (can_use_while_decode()) {
+            ensure_while_graph_captured();
+            if (decode_graph_while_exec_ == nullptr) {
+                err_out = "DenseHybridRunner WHILE decode graph failed to capture";
+                return false;
+            }
+            const int n_while_steps = static_cast<int>(ref_toks.size()) - 1;
+            if (n_while_steps > 0) {
+                for (int r = 0; r < replays; ++r) {
+                    restore_snapshot(base_snap);
+                    OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
+
+                    int32_t cur_tok = sample_current_logits_greedy(static_cast<int>(seed_prompt.size()));
+                    int cur_pos = static_cast<int>(seed_prompt.size());
+                    std::vector<int32_t> while_toks;
+                    while_toks.reserve(ref_toks.size());
+                    while_toks.push_back(cur_tok);
+
+                    int rem = n_while_steps;
+                    while (rem > 0) {
+                        const int chunk = std::min(rem, while_chunk_steps_);
+                        launch_while_chunk(cur_tok, cur_pos, chunk, sp, /*use_pen=*/false, /*enable_eos=*/false);
+                        for (int s = 0; s < chunk; ++s) {
+                            cur_tok = wait_while_ring_slot(s);
+                            ++cur_pos;
+                            while_toks.push_back(cur_tok);
+                        }
+                        OPTC_CK(cudaStreamSynchronize(st_main_));
+                        rem -= chunk;
+                    }
+
+                    OPTC_CK(cudaMemcpy(cur_logit_bits.data(), d_logits_,
+                                       static_cast<size_t>(shape_.vocab_size) * sizeof(float), cudaMemcpyDeviceToHost));
+                    if (while_toks != ref_toks) {
+                        err_out = "DenseHybridRunner WHILE parity token mismatch vs non-WHILE T=1 on replay " + std::to_string(r);
+                        return false;
+                    }
+                    if (std::memcmp(cur_logit_bits.data(), ref_logit_bits.data(),
+                                    ref_logit_bits.size() * sizeof(uint32_t)) != 0) {
+                        err_out = "DenseHybridRunner WHILE parity logit diff_bits != 0 vs non-WHILE T=1 on replay " + std::to_string(r);
+                        return false;
+                    }
+                }
+
+                // Verify on-device EOS early-exit stops at exact step without running trailing steps!
+                if (n_while_steps >= 4) {
+                    const int32_t target_eos = ref_toks[3];
+                    const bool distinct_prefix = (ref_toks[1] != target_eos) && (ref_toks[2] != target_eos);
+                    if (distinct_prefix) {
+                        restore_snapshot(base_snap);
+                        OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
+                        const int32_t tok0 = sample_current_logits_greedy(static_cast<int>(seed_prompt.size()));
+                        const int32_t pos0 = static_cast<int32_t>(seed_prompt.size());
+                        launch_while_chunk(tok0, pos0, n_while_steps, sp, /*use_pen=*/false,
+                                           /*enable_eos=*/true, /*eos_override=*/target_eos);
+                        for (int s = 0; s < 3; ++s) {
+                            const int32_t got = wait_while_ring_slot(s);
+                            if (got != ref_toks[static_cast<size_t>(s + 1)]) {
+                                OPTC_CK(cudaStreamSynchronize(st_main_));
+                                err_out = "DenseHybridRunner WHILE EOS early-exit token mismatch at step " + std::to_string(s);
+                                return false;
+                            }
+                        }
+                        OPTC_CK(cudaStreamSynchronize(st_main_));
+                        dense_sampler::WhileControlDevice h_ctrl{};
+                        OPTC_CK(cudaMemcpy(&h_ctrl, d_while_ctrl_, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
+                        if (h_ctrl.steps_executed != 3u) {
+                            err_out = "DenseHybridRunner WHILE EOS early-exit expected steps_executed==3, got " +
+                                      std::to_string(h_ctrl.steps_executed);
+                            return false;
+                        }
+                    }
+                }
+
+                printf("  [PASS M2-3 WHILE] %dx CUDA Graph Determinism + Bit-Exact Greedy Parity vs T=1 (diff_bits == 0, chunk=%d)\n",
+                       replays, while_chunk_steps_);
+                fflush(stdout);
             }
         }
 
@@ -1307,6 +1532,9 @@ public:
         sp.frequency_penalty = eff_freq;
 
         ensure_t1_graph_captured();
+        if (can_use_while_decode()) {
+            ensure_while_graph_captured();
+        }
         if (has_drafter_ && use_spec_graph_ && mapped_io_ready_) {
             ensure_spec_round_graph_captured();
         }
@@ -1390,13 +1618,49 @@ public:
         };
 
         if (!has_drafter_) {
-            for (int step = 0; step < max_gen; ++step) {
-                const int32_t tok = next_tok;
-                if (!emit_token(tok)) break;
-                if (step + 1 >= max_gen || cur_pos >= max_ctx_ - 1) break;
-
-                next_tok = run_t1_graphed_step(tok, cur_pos, use_pen);
-                ++cur_pos;
+            if (emit_token(next_tok)) {
+                const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
+                if (max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_ != nullptr) {
+                    int32_t cur_tok = next_tok;
+                    int rem_steps   = max_steps;
+                    bool stop_early = false;
+                    while (rem_steps > 0 && !stop_early) {
+                        const int chunk_steps = std::min(rem_steps, while_chunk_steps_);
+                        launch_while_chunk(cur_tok, cur_pos, chunk_steps, sp, use_pen, /*enable_eos=*/true);
+                        for (int s = 0; s < chunk_steps; ++s) {
+                            const int32_t tok = wait_while_ring_slot(s);
+                            ++cur_pos;
+                            cur_tok = tok;
+                            if (is_eos_token(tok) || tok < 0 || tok >= shape_.vocab_size) {
+                                // On-device WHILE epilogue already cleared handle -> exits cleanly!
+                                st.finish_reason = "stop";
+                                stop_early = true;
+                                break;
+                            }
+                            bool keep_going = false;
+                            try {
+                                keep_going = emit_token(tok);
+                            } catch (...) {
+                                signal_while_host_cancel();
+                                (void)cudaStreamSynchronize(st_main_);
+                                throw;
+                            }
+                            if (!keep_going) {
+                                signal_while_host_cancel();
+                                stop_early = true;
+                                break;
+                            }
+                        }
+                        OPTC_CK(cudaStreamSynchronize(st_main_));
+                        rem_steps -= chunk_steps;
+                    }
+                } else {
+                    for (int step = 0; step < max_steps; ++step) {
+                        next_tok = run_t1_graphed_step(next_tok, cur_pos, use_pen);
+                        ++cur_pos;
+                        if (!emit_token(next_tok)) break;
+                    }
+                }
             }
         } else {
             // Phase 1B: Exact Lossless DFlash-2 B-Token Speculative Decode (Greedy + Stochastic + Penalties!)
@@ -1485,6 +1749,27 @@ private:
         return static_cast<size_t>(n_global_) * ((per_layer + 255ULL) & ~255ULL);
     }
 
+    size_t compute_prequant_k_max() const noexcept {
+        size_t K_max = std::max<size_t>(shape_.hidden_size, shape_.dense_intermediate);
+        if (has_drafter_) {
+            K_max = std::max(K_max, static_cast<size_t>(n_taps_) * static_cast<size_t>(shape_.hidden_size));
+            K_max = std::max(K_max, static_cast<size_t>(dflash2_cfg_.intermediate_size));
+        }
+        return K_max;
+    }
+
+    // Reusable pre-quantized NVFP4 activation scratch for Wave M2-1 prefill TC:
+    //   2-term Q4 (`T * K_max` bytes) + 2-term UE4M3 S1 (`T * K_max / 8` bytes) + 64 KiB scale/align headroom
+    //   (~22 MiB plain 30B @ T=1024, ~37 MiB with DFlash-2 tap fc; fully accounted in `--vram-mb`!)
+    size_t compute_prequant_scratch_bytes(int max_T) const noexcept {
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+        const size_t T     = static_cast<size_t>(max_T);
+        const size_t K_max = compute_prequant_k_max();
+        const size_t q4_bytes = align256(T * K_max);
+        const size_t s1_bytes = align256(T * ((K_max + 7ULL) / 8ULL));
+        return q4_bytes + s1_bytes + (64ULL << 10);
+    }
+
     size_t compute_scratch_bytes(int max_T) const noexcept {
         auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
         const size_t T    = static_cast<size_t>(max_T);
@@ -1503,6 +1788,7 @@ private:
         tot += align256(T * C_kv * sizeof(__nv_bfloat16)) * 2;       // dKChunk, dVChunk (Lock #4!)
         tot += align256(T * (2 * I) * sizeof(__nv_bfloat16));        // dGateUp
         tot += align256(T * I * sizeof(__nv_bfloat16));              // dMlpMid
+        tot += align256(compute_prequant_scratch_bytes(max_T));      // prequant_scratch_ (M2-1!)
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * sizeof(float)) * 2; // part_m, part_l
         tot += align256(16ULL * shape_.qsa_q_heads * max_splits * kernels::kDenseAttnHeadDim * sizeof(float)); // part_o
         tot += align256(16ULL * V * sizeof(float));                  // dLogits (up to T=16 for DFlash-2!)
@@ -1781,6 +2067,14 @@ private:
         d_out_tok_       = arena_->alloc_typed<int32_t>(16);
         d_single_tok_tmp_= arena_->alloc_typed<int32_t>(1);
         d_sample_params_ = arena_->alloc_typed<dense_sampler::SampleParamsDevice>(1);
+        d_while_ctrl_    = arena_->alloc_typed<dense_sampler::WhileControlDevice>(1);
+
+        // Reusable M2-1 prefill activation pre-quant scratch (`max_prefill_chunk_ x max(H, I, ...)`)
+        prequant_scratch_bytes_ = compute_prequant_scratch_bytes(max_prefill_chunk_);
+        prequant_scratch_       = arena_->alloc_typed<uint8_t>(prequant_scratch_bytes_);
+        prequant_x_q4_          = reinterpret_cast<uint32_t*>(prequant_scratch_);
+        const size_t pq_q4_bytes = ((T * compute_prequant_k_max()) + 255ULL) & ~255ULL;
+        prequant_x_s1_          = reinterpret_cast<uint8_t*>(prequant_scratch_) + pq_q4_bytes;
 
         if (has_drafter_) {
             const size_t B     = static_cast<size_t>(dflash2_cfg_.block_size);
@@ -1897,7 +2191,7 @@ private:
         if (W.is_nvfp4()) {
             kernels::launch_nvfp4_dense_linear(
                 X, W.q4, W.s1, W.s2, Y, T, W.N, W.K, st_main_,
-                nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+                prequant_x_q4_, prequant_x_s1_, nullptr, nullptr, /*bf16_act_prefill=*/true);
         } else {
             kernels::launch_bf16_dense_linear(X, W.bf16, Y, T, W.N, W.K, st_main_);
         }
@@ -2360,6 +2654,138 @@ private:
         }
     }
 
+    bool can_use_while_decode() const noexcept {
+#if !defined(CUDART_VERSION) || (CUDART_VERSION < 12040)
+        return false;
+#else
+        return use_while_decode_
+            && !has_drafter_
+            && while_io_ready_
+            && (h_while_io_mapped_ != nullptr)
+            && (d_while_io_mapped_ != nullptr)
+            && (d_while_ctrl_ != nullptr)
+            && (eos_ids_.size() <= static_cast<size_t>(dense_sampler::kMaxWhileEos));
+#endif
+    }
+
+    // Lever M2-3: Capture Single-Launch `cudaGraphCondTypeWhile` Plain T=1 Decode Graph!
+    // ONE `cudaGraphLaunch` executes up to `while_chunk_steps_` (default 64, <= 128) tokens on GPU
+    // with ZERO inter-token WDDM launch overhead and streams tokens via mapped `out_ring[step]`!
+    void ensure_while_graph_captured() {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        if (decode_graph_while_exec_ != nullptr || !can_use_while_decode()) return;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        cudaGraph_t root_g = nullptr;
+        if (cudaGraphCreate(&root_g, 0) == cudaSuccess) {
+            cudaGraphConditionalHandle wh = 0;
+            if (cudaGraphConditionalHandleCreate(&wh, root_g, 1u, cudaGraphCondAssignDefault) == cudaSuccess) {
+                cudaGraphNode_t cond_node = nullptr;
+                cudaGraphNodeParams cond_np{};
+                std::memset(&cond_np, 0, sizeof(cond_np));
+                cond_np.type               = cudaGraphNodeTypeConditional;
+                cond_np.conditional.handle = wh;
+                cond_np.conditional.type   = cudaGraphCondTypeWhile;
+                cond_np.conditional.size   = 1;
+                if (cudaGraphAddNode(&cond_node, root_g, nullptr, nullptr, 0, &cond_np) == cudaSuccess) {
+                    cudaGraph_t body_g = cond_np.conditional.phGraph_out[0];
+                    if (cudaStreamBeginCaptureToGraph(
+                            st_main_, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/false);
+                        dense_sampler::launch_sample_dev(
+                            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_,
+                            1, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_);
+                        dense_sampler::dense_while_epilogue_kernel<<<1, 1, 0, st_main_>>>(
+                            d_out_tok_, d_tok_in_, d_pos_ids_, d_token_counts_, d_while_ctrl_,
+                            d_while_io_mapped_->out_ring, &d_while_io_mapped_->host_cancel, wh);
+                        cudaGraph_t cap_out = nullptr;
+                        if (cudaStreamEndCapture(st_main_, &cap_out) == cudaSuccess) {
+                            cudaGraphExec_t exec = nullptr;
+                            if (cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0) == cudaSuccess) {
+                                decode_graph_while_exec_ = exec;
+                            }
+                        }
+                    }
+                }
+            }
+            cudaGraphDestroy(root_g);
+        }
+#endif
+    }
+
+    void signal_while_host_cancel() noexcept {
+        if (h_while_io_mapped_ != nullptr) {
+            std::atomic_thread_fence(std::memory_order_release);
+            *reinterpret_cast<volatile int32_t*>(&h_while_io_mapped_->host_cancel) = 1;
+        }
+    }
+
+    void launch_while_chunk(
+        int32_t first_tok, int32_t first_pos, int chunk_steps,
+        const dense_sampler::SampleParamsDevice& sp,
+        bool use_pen, bool enable_eos, int32_t eos_override = -1
+    ) {
+        dense_sampler::WhileControlDevice ctrl{};
+        ctrl.steps_executed = 0u;
+        ctrl.max_steps      = static_cast<uint32_t>(chunk_steps);
+        ctrl.vocab_size     = shape_.vocab_size;
+        ctrl.use_pen        = use_pen ? 1 : 0;
+        ctrl.num_eos        = 0;
+        if (enable_eos) {
+            if (eos_override >= 0) {
+                ctrl.eos_ids[0] = eos_override;
+                ctrl.num_eos    = 1;
+            } else {
+                const int n = std::min(static_cast<int>(eos_ids_.size()), dense_sampler::kMaxWhileEos);
+                for (int i = 0; i < n; ++i) ctrl.eos_ids[i] = eos_ids_[static_cast<size_t>(i)];
+                ctrl.num_eos = n;
+            }
+        }
+
+        *reinterpret_cast<volatile int32_t*>(&h_while_io_mapped_->host_cancel) = 0;
+        std::memset(h_while_io_mapped_->out_ring, 0xFF, static_cast<size_t>(chunk_steps) * sizeof(int32_t));
+        std::atomic_thread_fence(std::memory_order_release);
+
+        dense_sampler::dense_while_init_kernel<<<1, 1, 0, st_main_>>>(
+            d_while_ctrl_, d_sample_params_, d_tok_in_, d_pos_ids_, d_token_counts_,
+            sp, ctrl, first_tok, first_pos);
+        OPTC_CK(cudaGraphLaunch(decode_graph_while_exec_, st_main_));
+        (void)cudaStreamQuery(st_main_); // Kick WDDM command buffer submission immediately
+    }
+
+    int32_t wait_while_ring_slot(int step_idx) {
+        const int32_t* p = h_while_io_mapped_->out_ring + step_idx;
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        for (;;) {
+            if (*reinterpret_cast<const volatile int32_t*>(p) != -1) {
+                break;
+            }
+            DENSE_CPU_PAUSE();
+            if ((++spins & 1023u) == 0u) {
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (ms >= 50) {
+                    const cudaError_t q = cudaStreamQuery(st_main_);
+                    if (q == cudaSuccess) {
+                        break;
+                    }
+                    if (q != cudaErrorNotReady) {
+                        OPTC_CK(q);
+                    }
+                    if (ms >= 10000) {
+                        signal_while_host_cancel();
+                        OPTC_CK(cudaStreamSynchronize(st_main_));
+                        break;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return *reinterpret_cast<const volatile int32_t*>(p);
+    }
+
     void ensure_t1_graph_captured() {
         if (use_spec_graph_ && mapped_io_ready_) {
             if (decode_graph_t1_mapped_exec_ != nullptr) return;
@@ -2594,12 +3020,18 @@ private:
     cudaGraphExec_t decode_graph_t1_mapped_exec_ = nullptr;
     cudaGraph_t     spec_round_graph_            = nullptr;
     cudaGraphExec_t spec_round_graph_exec_       = nullptr;
+    cudaGraphExec_t decode_graph_while_exec_     = nullptr;
 
     bool                            use_spec_graph_   = true;
+    bool                            use_while_decode_ = true;
+    int                             while_chunk_steps_= 64;
     bool                            mapped_io_ready_  = false;
+    bool                            while_io_ready_   = false;
     uint32_t                        mapped_sync_count_= 0;
     dense_sampler::MappedIoBlock*   h_io_mapped_      = nullptr;
     dense_sampler::MappedIoBlock*   d_io_mapped_      = nullptr;
+    dense_sampler::WhileIoMapped*   h_while_io_mapped_= nullptr;
+    dense_sampler::WhileIoMapped*   d_while_io_mapped_= nullptr;
     dense_sampler::SampleParamsDevice cur_sample_params_{};
 
     DenseEmbedView  embed_;
@@ -2642,6 +3074,12 @@ private:
     int32_t* d_out_tok_        = nullptr;
     int32_t* d_single_tok_tmp_ = nullptr;
     dense_sampler::SampleParamsDevice* d_sample_params_ = nullptr;
+    dense_sampler::WhileControlDevice* d_while_ctrl_    = nullptr;
+    // Reusable prefill pre-quant activation scratch (provisioned for Wave M2-1)
+    void*     prequant_scratch_       = nullptr;
+    size_t    prequant_scratch_bytes_ = 0;
+    uint32_t* prequant_x_q4_          = nullptr;
+    uint8_t*  prequant_x_s1_          = nullptr;
 
     // Optional Phase 1B DFlash-2 Speculative Drafter state (zero allocations when !has_drafter_)
     bool           has_drafter_ = false;
