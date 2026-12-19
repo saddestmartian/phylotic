@@ -5,16 +5,25 @@
 #include "optc/model_metadata.hpp"
 #include "optc/model_shape.hpp"
 
-#include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 using namespace optc;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "[FAIL] %s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, \
+                         #cond);                                                         \
+            std::abort();                                                                \
+        }                                                                                \
+    } while (0)
 
 template <typename Fn>
 static void expect_throws_invalid_arg(Fn&& fn, const char* label) {
@@ -92,88 +101,88 @@ static void test_presets() {
     // 1. Qwen4-35B-A3B (adaptive & top4)
     {
         ModelShape s = ModelShape::qwen4_35b_a3b(true);
-        assert(s.arch_family == ArchFamily::QWEN4_EXP);
-        assert(s.tokenizer_type == "qwen4_bpe");
-        assert(s.chat_template == "qwen4");
-        assert(s.norm_type == NormType::ONE_PLUS_W);
-        assert(s.act_type == ActType::SWIGLU);
-        assert(s.n_layers == 40);
-        assert(s.hidden_size == 2048);
-        assert(s.vocab_size == 248320);
-        assert(s.hc_count == 4);
-        assert(s.hc_lowrank == 256);
-        assert(s.n_experts == 256);
-        assert(s.moe_intermediate == 512);
-        assert(s.shared_intermediate == 512);
-        assert(s.dense_intermediate == 0);
-        assert(s.num_qsa_layers() == 10);
-        assert(s.tap_layers.empty());
-        assert((s.eos_token_ids == std::vector<int32_t>{248046, 248044}));
+        CHECK(s.arch_family == ArchFamily::QWEN4_EXP);
+        CHECK(s.tokenizer_type == "qwen4_bpe");
+        CHECK(s.chat_template == "qwen4");
+        CHECK(s.norm_type == NormType::ONE_PLUS_W);
+        CHECK(s.act_type == ActType::SWIGLU);
+        CHECK(s.n_layers == 40);
+        CHECK(s.hidden_size == 2048);
+        CHECK(s.vocab_size == 248320);
+        CHECK(s.hc_count == 4);
+        CHECK(s.hc_lowrank == 256);
+        CHECK(s.n_experts == 256);
+        CHECK(s.moe_intermediate == 512);
+        CHECK(s.shared_intermediate == 512);
+        CHECK(s.dense_intermediate == 0);
+        CHECK(s.num_qsa_layers() == 10);
+        CHECK(s.tap_layers.empty());
+        CHECK((s.eos_token_ids == std::vector<int32_t>{248046, 248044}));
         for (int i = 0; i < 40; ++i) {
-            assert(s.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN));
-            assert(s.layer_top_k[i] == (i < 16 ? 6 : 4));
+            CHECK(s.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN));
+            CHECK(s.layer_top_k[i] == (i < 16 ? 6 : 4));
         }
 
         ModelShape s4 = ModelShape::qwen4_35b_a3b(false);
-        assert(std::fabs(s4.avg_top_k() - 4.0) < 1e-9);
+        CHECK(std::fabs(s4.avg_top_k() - 4.0) < 1e-9);
     }
 
     // 2. Flash-Next-125B — verify all 5 fixed fields
     {
         ModelShape fn = ModelShape::flash_next_125b();
-        assert(fn.arch_family == ArchFamily::QWEN4_EXP);
-        assert(fn.n_layers == 48);
-        assert(fn.hidden_size == 2560);
-        assert(fn.hc_count == 4);
-        assert(fn.hc_lowrank == 320);
-        assert(fn.moe_intermediate == 640);
-        assert(fn.shared_intermediate == 640);
+        CHECK(fn.arch_family == ArchFamily::QWEN4_EXP);
+        CHECK(fn.n_layers == 48);
+        CHECK(fn.hidden_size == 2560);
+        CHECK(fn.hc_count == 4);
+        CHECK(fn.hc_lowrank == 320);
+        CHECK(fn.moe_intermediate == 640);
+        CHECK(fn.shared_intermediate == 640);
         // All 5 fixed fields:
-        assert(fn.n_experts == 512);
-        assert(fn.gdn_k_heads == 16);
-        assert(fn.gdn_v_heads == 48);
-        assert(fn.qsa_q_heads == 24);
-        assert(fn.qsa_kv_heads == 2);
-        assert(fn.ple_embed_dim == 2560);
+        CHECK(fn.n_experts == 512);
+        CHECK(fn.gdn_k_heads == 16);
+        CHECK(fn.gdn_v_heads == 48);
+        CHECK(fn.qsa_q_heads == 24);
+        CHECK(fn.qsa_kv_heads == 2);
+        CHECK(fn.ple_embed_dim == 2560);
         for (int i = 0; i < 48; ++i) {
-            assert(fn.layer_top_k[i] == 10);
-            assert(fn.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN));
+            CHECK(fn.layer_top_k[i] == 10);
+            CHECK(fn.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN));
         }
-        assert(std::fabs(fn.avg_top_k() - 10.0) < 1e-9);
-        assert(fn.num_qsa_layers() == 12);
+        CHECK(std::fabs(fn.avg_top_k() - 10.0) < 1e-9);
+        CHECK(fn.num_qsa_layers() == 12);
     }
 
     // 3. Muse-Glimmer-30B (DENSE_HYBRID)
     {
         ModelShape mg = ModelShape::muse_glimmer_30b();
-        assert(mg.arch_family == ArchFamily::DENSE_HYBRID);
-        assert(mg.norm_type == NormType::STANDARD_W);
-        assert(mg.act_type == ActType::SWIGLU);
-        assert(mg.n_layers == 52);
-        assert(mg.hidden_size == 6656);
-        assert(mg.dense_intermediate == 19968);
-        assert(mg.vocab_size == 202048);
-        assert(mg.swa_window == 2048);
-        assert(mg.qsa_q_heads == 32);
-        assert(mg.qsa_kv_heads == 2);
-        assert(mg.qsa_head_dim == 128);
-        assert(std::fabs(mg.rope_theta - 500000.0f) < 1e-2f);
-        assert(mg.hc_count == 1);
-        assert(mg.hc_lowrank == 0);
-        assert(mg.n_experts == 0);
-        assert(mg.moe_intermediate == 0);
-        assert(mg.shared_intermediate == 0);
-        assert(mg.gdn_head_dim == 0);
-        assert(mg.idx_head_dim == 0);
-        assert(mg.qk_norm_scaleless == true);
-        assert(mg.attn_output_gate == true);
-        assert((mg.tap_layers == std::vector<int>{1, 13, 25, 37, 49}));
-        assert(mg.num_swa_layers() == 39);
-        assert(mg.num_global_nope_layers() == 13);
-        assert(mg.num_qsa_layers() == 0);
+        CHECK(mg.arch_family == ArchFamily::DENSE_HYBRID);
+        CHECK(mg.norm_type == NormType::STANDARD_W);
+        CHECK(mg.act_type == ActType::SWIGLU);
+        CHECK(mg.n_layers == 52);
+        CHECK(mg.hidden_size == 6656);
+        CHECK(mg.dense_intermediate == 19968);
+        CHECK(mg.vocab_size == 202048);
+        CHECK(mg.swa_window == 2048);
+        CHECK(mg.qsa_q_heads == 32);
+        CHECK(mg.qsa_kv_heads == 2);
+        CHECK(mg.qsa_head_dim == 128);
+        CHECK(std::fabs(mg.rope_theta - 500000.0f) < 1e-2f);
+        CHECK(mg.hc_count == 1);
+        CHECK(mg.hc_lowrank == 0);
+        CHECK(mg.n_experts == 0);
+        CHECK(mg.moe_intermediate == 0);
+        CHECK(mg.shared_intermediate == 0);
+        CHECK(mg.gdn_head_dim == 0);
+        CHECK(mg.idx_head_dim == 0);
+        CHECK(mg.qk_norm_scaleless == true);
+        CHECK(mg.attn_output_gate == true);
+        CHECK((mg.tap_layers == std::vector<int>{1, 13, 25, 37, 49}));
+        CHECK(mg.num_swa_layers() == 39);
+        CHECK(mg.num_global_nope_layers() == 13);
+        CHECK(mg.num_qsa_layers() == 0);
         for (int i = 0; i < 52; ++i) {
-            assert(mg.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA));
-            assert(mg.layer_top_k[i] == 0);
+            CHECK(mg.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA));
+            CHECK(mg.layer_top_k[i] == 0);
         }
     }
 
@@ -287,111 +296,111 @@ static void test_json_mini_strict() {
     JsonVal v;
 
     // 1. Scientific notation must NEVER populate u64 (P1-4: 1e7 -> u64=0, has_u64=false, num=1e7)
-    assert(parse_json_root_public("1e7", v));
-    assert(v.kind == JsonVal::JNum);
-    assert(std::fabs(v.num - 10000000.0) < 1e-6);
-    assert(!v.has_u64 && v.u64 == 0);
-    assert(v.str == "1e7");
+    CHECK(parse_json_root_public("1e7", v));
+    CHECK(v.kind == JsonVal::JNum);
+    CHECK(std::fabs(v.num - 10000000.0) < 1e-6);
+    CHECK(!v.has_u64 && v.u64 == 0);
+    CHECK(v.str == "1e7");
 
-    assert(parse_json_root_public("1.5e-3", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
-    assert(std::fabs(v.num - 0.0015) < 1e-12);
+    CHECK(parse_json_root_public("1.5e-3", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
+    CHECK(std::fabs(v.num - 0.0015) < 1e-12);
 
-    assert(parse_json_root_public("3.14", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
+    CHECK(parse_json_root_public("3.14", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
 
-    assert(parse_json_root_public("-42", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == -42.0);
+    CHECK(parse_json_root_public("-42", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == -42.0);
 
     // 2. Non-negative integers populate u64 exactly up to UINT64_MAX
-    assert(parse_json_root_public("0", v));
-    assert(v.kind == JsonVal::JNum && v.has_u64 && v.u64 == 0 && v.num == 0.0);
+    CHECK(parse_json_root_public("0", v));
+    CHECK(v.kind == JsonVal::JNum && v.has_u64 && v.u64 == 0 && v.num == 0.0);
 
-    assert(parse_json_root_public("0.0", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == 0.0);
+    CHECK(parse_json_root_public("0.0", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == 0.0);
 
-    assert(parse_json_root_public("-0.0", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == 0.0);
+    CHECK(parse_json_root_public("-0.0", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0 && v.num == 0.0);
 
-    assert(parse_json_root_public("18446744073709551615", v));
-    assert(v.kind == JsonVal::JNum && v.has_u64 && v.u64 == (std::numeric_limits<uint64_t>::max)());
+    CHECK(parse_json_root_public("18446744073709551615", v));
+    CHECK(v.kind == JsonVal::JNum && v.has_u64 && v.u64 == (std::numeric_limits<uint64_t>::max)());
 
     // 3. uint64_t overflow (2^64) must NOT silently clamp to UINT64_MAX!
-    assert(parse_json_root_public("18446744073709551616", v));
-    assert(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
-    assert(std::isfinite(v.num) && v.num > 1.84e19);
+    CHECK(parse_json_root_public("18446744073709551616", v));
+    CHECK(v.kind == JsonVal::JNum && !v.has_u64 && v.u64 == 0);
+    CHECK(std::isfinite(v.num) && v.num > 1.84e19);
 
     // 4. strtod ERANGE overflow must be rejected
-    assert(!parse_json_root_public("1e309", v));
-    assert(!parse_json_root_public("-1e309", v));
-    assert(!parse_json_root_public("1e9999", v));
+    CHECK(!parse_json_root_public("1e309", v));
+    CHECK(!parse_json_root_public("-1e309", v));
+    CHECK(!parse_json_root_public("1e9999", v));
 
     // 5. Reject C99 hex floats, leading zeros, malformed numbers
-    assert(!parse_json_root_public("0x10", v));
-    assert(!parse_json_root_public("0X1p4", v));
-    assert(!parse_json_root_public("0123", v));
-    assert(!parse_json_root_public("-01", v));
-    assert(!parse_json_root_public("00", v));
-    assert(!parse_json_root_public("+5", v));
-    assert(!parse_json_root_public(".5", v));
-    assert(!parse_json_root_public("1.", v));
-    assert(!parse_json_root_public("1e", v));
-    assert(!parse_json_root_public("1e+", v));
-    assert(!parse_json_root_public("1.2.3", v));
-    assert(!parse_json_root_public("NaN", v));
-    assert(!parse_json_root_public("Infinity", v));
-    assert(!parse_json_root_public("-Infinity", v));
-    assert(!parse_json_root_public("[0x10]", v));
-    assert(!parse_json_root_public("{\"a\":0123}", v));
+    CHECK(!parse_json_root_public("0x10", v));
+    CHECK(!parse_json_root_public("0X1p4", v));
+    CHECK(!parse_json_root_public("0123", v));
+    CHECK(!parse_json_root_public("-01", v));
+    CHECK(!parse_json_root_public("00", v));
+    CHECK(!parse_json_root_public("+5", v));
+    CHECK(!parse_json_root_public(".5", v));
+    CHECK(!parse_json_root_public("1.", v));
+    CHECK(!parse_json_root_public("1e", v));
+    CHECK(!parse_json_root_public("1e+", v));
+    CHECK(!parse_json_root_public("1.2.3", v));
+    CHECK(!parse_json_root_public("NaN", v));
+    CHECK(!parse_json_root_public("Infinity", v));
+    CHECK(!parse_json_root_public("-Infinity", v));
+    CHECK(!parse_json_root_public("[0x10]", v));
+    CHECK(!parse_json_root_public("{\"a\":0123}", v));
 
     // 6. Reject unescaped control chars (< 0x20)
-    assert(!parse_json_root_public("\"line1\nline2\"", v));
-    assert(!parse_json_root_public("\"tab\there\"", v));
-    assert(!parse_json_root_public("\"ctrl\x01x\"", v));
+    CHECK(!parse_json_root_public("\"line1\nline2\"", v));
+    CHECK(!parse_json_root_public("\"tab\there\"", v));
+    CHECK(!parse_json_root_public("\"ctrl\x01x\"", v));
     {
         std::string with_nul("\"a", 2);
         with_nul.push_back('\0');
         with_nul += "b\"";
-        assert(!parse_json_root_public(with_nul, v));
+        CHECK(!parse_json_root_public(with_nul, v));
     }
 
     // 7. Reject invalid escapes & truncated \uXXXX
-    assert(!parse_json_root_public("\"\\a\"", v));
-    assert(!parse_json_root_public("\"\\x41\"", v));
-    assert(!parse_json_root_public("\"\\'\"", v));
-    assert(!parse_json_root_public("\"\\u123\"", v));
-    assert(!parse_json_root_public("\"\\uZZZZ\"", v));
-    assert(!parse_json_root_public("\"\\", v));
+    CHECK(!parse_json_root_public("\"\\a\"", v));
+    CHECK(!parse_json_root_public("\"\\x41\"", v));
+    CHECK(!parse_json_root_public("\"\\'\"", v));
+    CHECK(!parse_json_root_public("\"\\u123\"", v));
+    CHECK(!parse_json_root_public("\"\\uZZZZ\"", v));
+    CHECK(!parse_json_root_public("\"\\", v));
 
     // 8. UTF-16 surrogates: reject lone high/low surrogates, accept valid surrogate pairs
-    assert(!parse_json_root_public("\"\\uD83D\"", v));           // lone high surrogate
-    assert(!parse_json_root_public("\"\\uD83Dabc\"", v));        // high surrogate followed by ASCII
-    assert(!parse_json_root_public("\"\\uD83D\\u0041\"", v));    // high surrogate + non-low escape
-    assert(!parse_json_root_public("\"\\uD83D\\uD83D\"", v));    // high + high
-    assert(!parse_json_root_public("\"\\uDE00\"", v));           // lone low surrogate
-    assert(!parse_json_root_public("\"\\uDC00\"", v));           // lone low surrogate boundary
+    CHECK(!parse_json_root_public("\"\\uD83D\"", v));           // lone high surrogate
+    CHECK(!parse_json_root_public("\"\\uD83Dabc\"", v));        // high surrogate followed by ASCII
+    CHECK(!parse_json_root_public("\"\\uD83D\\u0041\"", v));    // high surrogate + non-low escape
+    CHECK(!parse_json_root_public("\"\\uD83D\\uD83D\"", v));    // high + high
+    CHECK(!parse_json_root_public("\"\\uDE00\"", v));           // lone low surrogate
+    CHECK(!parse_json_root_public("\"\\uDC00\"", v));           // lone low surrogate boundary
 
-    assert(parse_json_root_public("\"\\uD83D\\uDE00\"", v));     // U+1F600 grinning face
-    assert(v.kind == JsonVal::JStr && v.str == "\xF0\x9F\x98\x80");
+    CHECK(parse_json_root_public("\"\\uD83D\\uDE00\"", v));     // U+1F600 grinning face
+    CHECK(v.kind == JsonVal::JStr && v.str == "\xF0\x9F\x98\x80");
 
-    assert(parse_json_root_public("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"", v));
-    assert(v.kind == JsonVal::JStr && v.str == "\"\\/\b\f\n\r\tA");
+    CHECK(parse_json_root_public("\"\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\"", v));
+    CHECK(v.kind == JsonVal::JStr && v.str == "\"\\/\b\f\n\r\tA");
 
     // 9. Round-trip serialization
-    assert(parse_json_root_public(R"({"k":[true,false,null,42,1e7,"hi"]})", v));
+    CHECK(parse_json_root_public(R"({"k":[true,false,null,42,1e7,"hi"]})", v));
     std::string ser = json_val_to_string(v);
     JsonVal v2;
-    assert(parse_json_root_public(ser, v2));
-    assert(json_val_to_string(v2) == ser);
+    CHECK(parse_json_root_public(ser, v2));
+    CHECK(json_val_to_string(v2) == ser);
 
     // 10. Depth limit & trailing garbage
     {
         std::string deep(kMaxJsonDepth + 5, '[');
         deep.append(kMaxJsonDepth + 5, ']');
-        assert(!parse_json_root_public(deep, v));
+        CHECK(!parse_json_root_public(deep, v));
     }
-    assert(!parse_json_root_public("{} extra", v));
-    assert(!parse_json_root_public("true1", v));
+    CHECK(!parse_json_root_public("{} extra", v));
+    CHECK(!parse_json_root_public("true1", v));
 
     std::printf("[PASS] json_mini.hpp strict RFC 8259 parser & P1-4 edge cases\n");
 }
@@ -400,38 +409,38 @@ static void test_metadata_v1_and_v2() {
     // 1. v1 legacy fallbacks (100% bit-identical to legacy shape_from_metadata)
     {
         auto m6 = parse_jane_metadata(R"({"arch":"qwen4_mini_m6","optc_version":1})");
-        assert(m6.schema_version == 1);
-        assert(m6.shape.name == "Qwen4-Mini-M6");
-        assert(m6.shape.n_layers == 4 && m6.shape.hidden_size == 256 && m6.shape.vocab_size == 512);
-        assert(m6.shape.n_experts == 16 && m6.shape.idx_budget == 2048 && m6.shape.ple_embed_dim == 128);
-        assert(m6.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
-        assert(m6.default_max_ctx == 512);
-        assert(m6.shape.layer_types[3] == LayerType::QSA && m6.shape.layer_types[0] == LayerType::GDN);
-        assert(m6.shape.layer_top_k[0] == 6 && m6.shape.layer_top_k[2] == 4);
+        CHECK(m6.schema_version == 1);
+        CHECK(m6.shape.name == "Qwen4-Mini-M6");
+        CHECK(m6.shape.n_layers == 4 && m6.shape.hidden_size == 256 && m6.shape.vocab_size == 512);
+        CHECK(m6.shape.n_experts == 16 && m6.shape.idx_budget == 2048 && m6.shape.ple_embed_dim == 128);
+        CHECK(m6.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
+        CHECK(m6.default_max_ctx == 512);
+        CHECK(m6.shape.layer_types[3] == LayerType::QSA && m6.shape.layer_types[0] == LayerType::GDN);
+        CHECK(m6.shape.layer_top_k[0] == 6 && m6.shape.layer_top_k[2] == 4);
 
         auto m8 = parse_jane_metadata(R"({"arch":"qwen4_mini_m8","optc_version":1})");
-        assert(m8.schema_version == 1);
-        assert(m8.shape.name == "Qwen4-Exact-M8");
-        assert(m8.shape.idx_budget == 16);
-        assert(m8.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
-        assert(m8.default_max_ctx == 512);
+        CHECK(m8.schema_version == 1);
+        CHECK(m8.shape.name == "Qwen4-Exact-M8");
+        CHECK(m8.shape.idx_budget == 16);
+        CHECK(m8.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
+        CHECK(m8.default_max_ctx == 512);
 
         auto fn = parse_jane_metadata(R"({"arch":"flash_next","optc_version":1})");
-        assert(fn.schema_version == 1);
-        assert(shapes_equal(fn.shape, ModelShape::flash_next_125b()));
-        assert(fn.default_arena_bytes == 28ULL * 1024ULL * 1024ULL * 1024ULL);
-        assert(fn.default_max_ctx == 4096);
+        CHECK(fn.schema_version == 1);
+        CHECK(shapes_equal(fn.shape, ModelShape::flash_next_125b()));
+        CHECK(fn.default_arena_bytes == 28ULL * 1024ULL * 1024ULL * 1024ULL);
+        CHECK(fn.default_max_ctx == 4096);
 
         auto def = parse_jane_metadata(R"({"arch":"qwen4_35b_a3b","optc_version":1})");
-        assert(def.schema_version == 1);
-        assert(shapes_equal(def.shape, ModelShape::qwen4_35b_a3b(true)));
-        assert(def.default_arena_bytes == 24ULL * 1024ULL * 1024ULL * 1024ULL);
-        assert(def.default_max_ctx == 16384);
+        CHECK(def.schema_version == 1);
+        CHECK(shapes_equal(def.shape, ModelShape::qwen4_35b_a3b(true)));
+        CHECK(def.default_arena_bytes == 24ULL * 1024ULL * 1024ULL * 1024ULL);
+        CHECK(def.default_max_ctx == 16384);
 
         // Empty / non-JSON string falls back cleanly to default Qwen4-35B
         auto empty_meta = parse_jane_metadata("");
-        assert(empty_meta.schema_version == 1);
-        assert(shapes_equal(empty_meta.shape, ModelShape::qwen4_35b_a3b(true)));
+        CHECK(empty_meta.schema_version == 1);
+        CHECK(shapes_equal(empty_meta.shape, ModelShape::qwen4_35b_a3b(true)));
     }
 
     // 2. v2 full round-trips for all 3 presets
@@ -442,8 +451,8 @@ static void test_metadata_v1_and_v2() {
                  ModelShape::muse_glimmer_30b()}) {
             std::string json = serialize_model_shape_v2_json(preset);
             auto parsed = parse_jane_metadata(json);
-            assert(parsed.schema_version == 2);
-            assert(shapes_equal(parsed.shape, preset));
+            CHECK(parsed.schema_version == 2);
+            CHECK(shapes_equal(parsed.shape, preset));
         }
     }
 
@@ -486,10 +495,10 @@ static void test_metadata_v1_and_v2() {
         })";
         auto pm = parse_jane_metadata(mini_v2);
         auto v1 = parse_jane_metadata(R"({"arch":"qwen4_mini_m8"})");
-        assert(pm.schema_version == 2);
-        assert(shapes_equal(pm.shape, v1.shape));
-        assert(pm.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
-        assert(pm.default_max_ctx == 512);
+        CHECK(pm.schema_version == 2);
+        CHECK(shapes_equal(pm.shape, v1.shape));
+        CHECK(pm.default_arena_bytes == 128ULL * 1024ULL * 1024ULL);
+        CHECK(pm.default_max_ctx == 512);
     }
 
     // 4. v2 explicit arena/ctx override
@@ -497,10 +506,10 @@ static void test_metadata_v1_and_v2() {
         auto mg = ModelShape::muse_glimmer_30b();
         std::string json = serialize_model_shape_v2_json(mg, 20ULL * 1024ULL * 1024ULL * 1024ULL, 32768);
         auto pm = parse_jane_metadata(json);
-        assert(pm.schema_version == 2);
-        assert(pm.default_arena_bytes == 20ULL * 1024ULL * 1024ULL * 1024ULL);
-        assert(pm.default_max_ctx == 32768);
-        assert(shapes_equal(pm.shape, mg));
+        CHECK(pm.schema_version == 2);
+        CHECK(pm.default_arena_bytes == 20ULL * 1024ULL * 1024ULL * 1024ULL);
+        CHECK(pm.default_max_ctx == 32768);
+        CHECK(shapes_equal(pm.shape, mg));
     }
 
     // 5. v2 negative tests (corrupt / unsupported metadata must throw, never silently misconfigure)
