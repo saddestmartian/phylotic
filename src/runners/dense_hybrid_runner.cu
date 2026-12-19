@@ -33,8 +33,29 @@
 #include <string>
 #include <vector>
 
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define DENSE_CPU_PAUSE() _mm_pause()
+#else
+#define DENSE_CPU_PAUSE() ((void)0)
+#endif
+
 namespace optc {
 namespace {
+
+// Lever M1-4 (`OPTC_MUSE_SPEC_GRAPH`, default ON):
+//   - Captured combined DFlash-2 Draft + Batched SWA Backup + Target T=B Verify CUDA Graph
+//   - Zero-copy mapped host I/O (`cudaHostAllocMapped` + `st.release.sys`) + pure 1T `_mm_pause()` spin wait
+//     with 50 ms `cudaStreamQuery` TDR safety fallback for BOTH Plain T=1 AND DFlash-2 rounds!
+inline bool optc_muse_spec_graph() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MUSE_SPEC_GRAPH");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
 
 // Self-contained 0B-spill, 0B-stack dense argmax + Top-K (K <= 64) + Top-P + Philox4x32-10
 // Gumbel-Max sampler (internal linkage only -> zero LNK2005 with qwen4_runner.obj!).
@@ -52,6 +73,22 @@ struct SampleParamsDevice {
     float    frequency_penalty;
 };
 
+struct alignas(64) MappedIoBlock {
+    int32_t  tok_in[kernels::kDFlash2MaxBlockSize];
+    int32_t  pos_ids[kernels::kDFlash2MaxBlockSize];
+    int32_t  anchor_tok;
+    int32_t  anchor_pos;
+    int32_t  use_pen;
+    int32_t  pad0;
+    float    draft_temperature;
+    uint32_t pad1;
+    uint64_t draft_seed;
+    SampleParamsDevice sample_params;
+    // Device -> Host output cachelines (separated from H->D inputs)
+    alignas(64) int32_t draft_tok[kernels::kDFlash2MaxBlockSize];
+    alignas(64) int32_t out_tok[kernels::kDFlash2MaxBlockSize];
+};
+
 __device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
@@ -59,6 +96,89 @@ __device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val)
     __threadfence_system();
     *reinterpret_cast<volatile int32_t*>(ptr) = val;
 #endif
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_stage_t1_inputs_kernel(
+    const MappedIoBlock* __restrict__ io,
+    int32_t*             __restrict__ d_tok_in,
+    int32_t*             __restrict__ d_pos_ids,
+    SampleParamsDevice*  __restrict__ d_sp,
+    int32_t*             __restrict__ d_token_counts,
+    int V
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int32_t tok = io->tok_in[0];
+    d_tok_in[0]  = tok;
+    d_pos_ids[0] = io->pos_ids[0];
+    *d_sp        = io->sample_params;
+    if (io->use_pen != 0 && d_token_counts != nullptr && tok >= 0 && tok < V) {
+        d_token_counts[tok] += 1;
+    }
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_stage_spec_inputs_kernel(
+    const MappedIoBlock* __restrict__ io,
+    int32_t*             __restrict__ d_anchor_tok,
+    int32_t*             __restrict__ d_anchor_pos,
+    float*               __restrict__ d_draft_temp,
+    uint64_t*            __restrict__ d_draft_seed,
+    int32_t*             __restrict__ d_pos_ids,
+    SampleParamsDevice*  __restrict__ d_sp,
+    int32_t*             __restrict__ d_token_counts,
+    int B, int V
+) {
+    if (blockIdx.x != 0) return;
+    const int i = threadIdx.x;
+    if (i < B) {
+        d_pos_ids[i] = io->pos_ids[i];
+    }
+    if (i == 0) {
+        const int32_t anchor = io->anchor_tok;
+        *d_anchor_tok = anchor;
+        *d_anchor_pos = io->anchor_pos;
+        *d_draft_temp = io->draft_temperature;
+        *d_draft_seed = io->draft_seed;
+        *d_sp         = io->sample_params;
+        if (io->use_pen != 0 && d_token_counts != nullptr && anchor >= 0 && anchor < V) {
+            d_token_counts[anchor] += 1;
+        }
+    }
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_copy_i32_vec_kernel(
+    const int32_t* __restrict__ src,
+    int32_t*       __restrict__ dst,
+    int n
+) {
+    const int i = threadIdx.x;
+    if (blockIdx.x == 0 && i < n) {
+        dst[i] = src[i];
+    }
+}
+
+static __global__ __launch_bounds__(32, 1)
+void dense_publish_spec_out_kernel(
+    const int32_t* __restrict__ d_draft_toks,
+    const int32_t* __restrict__ d_pred_toks,
+    MappedIoBlock* __restrict__ io,
+    int B
+) {
+    if (blockIdx.x != 0) return;
+    const int i = threadIdx.x;
+    if (i < B) {
+        io->draft_tok[i] = d_draft_toks[i];
+    }
+    __syncthreads();
+    if (i == 0) {
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (i < B) {
+        store_release_sys_s32(&io->out_tok[i], d_pred_toks[i]);
+    }
 }
 
 __device__ __forceinline__ float philox4x32_10_gumbel(
@@ -716,6 +836,18 @@ public:
         OPTC_CK(cudaStreamCreateWithFlags(&st_main_, cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
 
+        use_spec_graph_ = optc_muse_spec_graph();
+        if (cudaHostAlloc(&h_io_mapped_, sizeof(dense_sampler::MappedIoBlock), cudaHostAllocMapped) == cudaSuccess) {
+            std::memset(h_io_mapped_, 0, sizeof(dense_sampler::MappedIoBlock));
+            if (cudaHostGetDevicePointer(&d_io_mapped_, h_io_mapped_, 0) == cudaSuccess) {
+                mapped_io_ready_ = true;
+            } else {
+                cudaFreeHost(h_io_mapped_);
+                h_io_mapped_ = nullptr;
+                d_io_mapped_ = nullptr;
+            }
+        }
+
         // Open container and inspect exact weight footprint
         OptcReader rd(cfg_.model_path);
         std::unique_ptr<OptcReader> draft_rd;
@@ -871,8 +1003,13 @@ public:
 
     ~DenseHybridRunner() override {
         stop_background_warmup();
+        if (spec_round_graph_exec_) cudaGraphExecDestroy(spec_round_graph_exec_);
+        if (spec_round_graph_) cudaGraphDestroy(spec_round_graph_);
+        if (decode_graph_t1_mapped_exec_) cudaGraphExecDestroy(decode_graph_t1_mapped_exec_);
+        if (decode_graph_t1_mapped_) cudaGraphDestroy(decode_graph_t1_mapped_);
         if (decode_graph_t1_exec_) cudaGraphExecDestroy(decode_graph_t1_exec_);
         if (decode_graph_t1_) cudaGraphDestroy(decode_graph_t1_);
+        if (h_io_mapped_) cudaFreeHost(h_io_mapped_);
         if (ev_step_) cudaEventDestroy(ev_step_);
         if (st_main_) cudaStreamDestroy(st_main_);
     }
@@ -922,9 +1059,12 @@ public:
     }
 
     void start_background_warmup() override {
-        // Capture T=1 CUDA Graph eagerly once (fast, deterministic, zero background GPU contention)
+        // Capture T=1 (and DFlash-2 spec round when attached) CUDA Graphs eagerly once
         std::lock_guard<std::mutex> lk(mu_);
         ensure_t1_graph_captured();
+        if (has_drafter_ && use_spec_graph_ && mapped_io_ready_) {
+            ensure_spec_round_graph_captured();
+        }
     }
 
     void stop_background_warmup() override {}
@@ -957,7 +1097,7 @@ public:
         sp.seed = 0;
         sp.presence_penalty = 0.0f;
         sp.frequency_penalty = 0.0f;
-        OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+        set_sample_params(sp);
 
         for (int r = 0; r < replays; ++r) {
             restore_snapshot(base_snap);
@@ -976,6 +1116,7 @@ public:
                 run_toks.push_back(cur_tok);
             }
 
+            OPTC_CK(cudaStreamSynchronize(st_main_));
             OPTC_CK(cudaMemcpy(cur_logit_bits.data(), d_logits_,
                                static_cast<size_t>(shape_.vocab_size) * sizeof(float), cudaMemcpyDeviceToHost));
 
@@ -1142,6 +1283,9 @@ public:
         sp.frequency_penalty = eff_freq;
 
         ensure_t1_graph_captured();
+        if (has_drafter_ && use_spec_graph_ && mapped_io_ready_) {
+            ensure_spec_round_graph_captured();
+        }
 
         // 3. Prefix cache lookup (exact match or longest cached prefix!)
         auto t_pre0 = std::chrono::steady_clock::now();
@@ -1188,7 +1332,7 @@ public:
         hooks_.emit_prefill(prompt_n, cache_n);
 
         // 4. Upload per-request sampling params & sample first generated token from prompt logits
-        OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+        set_sample_params(sp);
 
         const int max_gen = std::max(1, std::min(req.max_tokens, max_ctx_ - prompt_n));
         int32_t next_tok = sample_current_logits_dev(prompt_n - 1);
@@ -1227,13 +1371,7 @@ public:
                 if (!emit_token(tok)) break;
                 if (step + 1 >= max_gen || cur_pos >= max_ctx_ - 1) break;
 
-                if (use_pen) {
-                    OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-                    dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
-                        d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
-                }
-
-                next_tok = run_t1_graphed_step(tok, cur_pos);
+                next_tok = run_t1_graphed_step(tok, cur_pos, use_pen);
                 ++cur_pos;
             }
         } else {
@@ -1244,12 +1382,7 @@ public:
                     const int B_eff = std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos);
                     const int rem   = max_gen - emitted;
                     if (B_eff < 2 || rem < 2) {
-                        if (use_pen) {
-                            OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-                            dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
-                                d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
-                        }
-                        anchor = run_t1_graphed_step(anchor, cur_pos);
+                        anchor = run_t1_graphed_step(anchor, cur_pos, use_pen);
                         ++cur_pos;
                         if (!emit_token(anchor)) break;
                         continue;
@@ -1673,6 +1806,20 @@ private:
             d_draft_pen_tmp_    = arena_->alloc_typed<int32_t>(B);
             d_draft_anchor_tok_ = arena_->alloc_typed<int32_t>(1);
             d_draft_anchor_pos_ = arena_->alloc_typed<int32_t>(1);
+            d_draft_temp_       = arena_->alloc_typed<float>(1);
+            d_draft_seed_       = arena_->alloc_typed<uint64_t>(1);
+
+            if (n_swa_ > 0) {
+                d_swa_k_ptrs_     = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                d_swa_v_ptrs_     = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                d_swa_bak_k_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                d_swa_bak_v_ptrs_ = arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_swa_));
+                const size_t ptr_bytes = static_cast<size_t>(n_swa_) * sizeof(__nv_bfloat16*);
+                OPTC_CK(cudaMemcpy(d_swa_k_ptrs_,     d_swa_k_.data(),     ptr_bytes, cudaMemcpyHostToDevice));
+                OPTC_CK(cudaMemcpy(d_swa_v_ptrs_,     d_swa_v_.data(),     ptr_bytes, cudaMemcpyHostToDevice));
+                OPTC_CK(cudaMemcpy(d_swa_bak_k_ptrs_, d_swa_bak_k_.data(), ptr_bytes, cudaMemcpyHostToDevice));
+                OPTC_CK(cudaMemcpy(d_swa_bak_v_ptrs_, d_swa_bak_v_.data(), ptr_bytes, cudaMemcpyHostToDevice));
+            }
         } else if (n_taps_ > 0) {
             d_tap_buf_ = arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_taps_) * 16ULL * H);
         }
@@ -1899,7 +2046,10 @@ private:
     }
 
     // 100% CUDA-Graphable DFlash-2 draft block forward (`d_draft_anchor_tok_`, `d_draft_anchor_pos_` -> `d_draft_block_toks_[0..B-1]`)
-    void run_dflash2_draft_block_device(int B, float temperature, uint64_t seed) {
+    void run_dflash2_draft_block_device(
+        int B, float temperature, uint64_t seed,
+        const float* d_temp_override = nullptr, const uint64_t* d_seed_override = nullptr
+    ) {
         const int H     = dflash2_cfg_.hidden_size;
         const int I_d   = dflash2_cfg_.intermediate_size;
         const int Hq_d  = dflash2_cfg_.q_heads;
@@ -1972,13 +2122,116 @@ private:
         run_lm_head_raw(d_draft_x_, S);
         kernels::launch_dflash2_bf16_linear_b16(
             d_draft_x_, dflash2_w_.sel_hidden_proj, d_draft_z_, S, dflash2_cfg_.selector_rank, H, st_main_);
-        kernels::launch_dflash2_candidate_selector(
-            d_logits_, d_draft_topk_val_, d_draft_topk_idx_,
-            d_draft_cand_unary_, d_draft_cand_ids_,
-            d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
-            d_draft_anchor_tok_, d_draft_anchor_pos_, d_draft_block_toks_,
-            S, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank, dflash2_cfg_.vocab_size,
-            temperature, seed, st_main_);
+        if (d_temp_override != nullptr && d_seed_override != nullptr) {
+            kernels::launch_dflash2_candidate_selector_dev(
+                d_logits_, d_draft_topk_val_, d_draft_topk_idx_,
+                d_draft_cand_unary_, d_draft_cand_ids_,
+                d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
+                d_draft_anchor_tok_, d_draft_anchor_pos_, d_temp_override, d_seed_override,
+                d_draft_block_toks_, S, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank,
+                dflash2_cfg_.vocab_size, st_main_);
+        } else {
+            kernels::launch_dflash2_candidate_selector(
+                d_logits_, d_draft_topk_val_, d_draft_topk_idx_,
+                d_draft_cand_unary_, d_draft_cand_ids_,
+                d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
+                d_draft_anchor_tok_, d_draft_anchor_pos_, d_draft_block_toks_,
+                S, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank, dflash2_cfg_.vocab_size,
+                temperature, seed, st_main_);
+        }
+    }
+
+    void set_sample_params(const dense_sampler::SampleParamsDevice& sp) {
+        cur_sample_params_ = sp;
+        if (mapped_io_ready_ && h_io_mapped_ != nullptr) {
+            h_io_mapped_->sample_params = sp;
+        }
+        OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+    }
+
+    // Lever M1-4: Pure 1T `_mm_pause()` spin wait on zero-copy `h_io_mapped_->out_tok[0..T-1]`
+    // with immediate WDDM command-buffer kick and 50 ms `cudaStreamQuery` TDR safety fallback!
+    void wait_mapped_out_spin(int T) {
+        (void)cudaStreamQuery(st_main_); // Immediately kick WDDM command buffer submission
+        auto all_ready = [&]() noexcept -> bool {
+            for (int t = 0; t < T; ++t) {
+                if (*reinterpret_cast<const volatile int32_t*>(h_io_mapped_->out_tok + t) == -1) return false;
+            }
+            return true;
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        bool done = false;
+        for (;;) {
+            if (all_ready()) {
+                done = true;
+                break;
+            }
+            DENSE_CPU_PAUSE();
+            if ((++spins & 1023u) == 0u) {
+                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0).count();
+                if (elapsed_us >= 50000) {
+                    const cudaError_t q = cudaStreamQuery(st_main_);
+                    if (q == cudaSuccess) {
+                        done = all_ready();
+                        if (done) break;
+                    } else if (q != cudaErrorNotReady) {
+                        OPTC_CK(q);
+                    }
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                    done = true;
+                    break;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (done && ((++mapped_sync_count_ & 15u) == 0u)) {
+            (void)cudaStreamQuery(st_main_);
+        }
+    }
+
+    // Lever M1-4: Capture ONE combined CUDA Graph covering the entire DFlash-2 steady-state round:
+    //   Stage mapped inputs -> DFlash-2 Draft Block -> Batched SWA Ring Backup ->
+    //   Copy Draft IDs -> Target T=B Verify + Taps -> Sampler -> Release-Publish Mapped Output!
+    void ensure_spec_round_graph_captured() {
+        if (spec_round_graph_exec_ != nullptr || !has_drafter_ || !mapped_io_ready_) return;
+        const int B = dflash2_cfg_.block_size;
+
+        // Safe zero dummy state in mapped I/O during capture (kernels are NOT executed during capture)
+        std::memset(h_io_mapped_, 0, sizeof(dense_sampler::MappedIoBlock));
+        h_io_mapped_->sample_params.top_k = 1;
+        h_io_mapped_->sample_params.top_p = 1.0f;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+        // 1. Stage anchor, pos_ids[0..B-1], draft temp/seed, sample_params, optional anchor penalty count
+        dense_sampler::dense_stage_spec_inputs_kernel<<<1, 32, 0, st_main_>>>(
+            d_io_mapped_, d_draft_anchor_tok_, d_draft_anchor_pos_,
+            d_draft_temp_, d_draft_seed_, d_pos_ids_, d_sample_params_,
+            d_token_counts_, B, shape_.vocab_size);
+        // 2. DFlash-2 Draft Block (`d_draft_block_toks_[0..B-1]`)
+        run_dflash2_draft_block_device(B, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_);
+        // 3. Single-launch batched SWA ring backup across ALL SWA layers reading `d_draft_anchor_pos_`
+        if (n_swa_ > 0) {
+            kernels::launch_dflash2_swa_ring_backup_batched_dev(
+                d_swa_k_ptrs_, d_swa_v_ptrs_, d_swa_bak_k_ptrs_, d_swa_bak_v_ptrs_,
+                d_draft_anchor_pos_, B, shape_.qsa_kv_heads, shape_.swa_window, n_swa_, st_main_);
+        }
+        // 4. Copy `d_draft_block_toks_[0..B-1]` -> `d_tok_in_[0..B-1]` inside graph (ZERO D2D memcpy!)
+        dense_sampler::dense_copy_i32_vec_kernel<<<1, 32, 0, st_main_>>>(
+            d_draft_block_toks_, d_tok_in_, B);
+        // 5. Target T=B Verify Forward + Tap Capture + Sampler (apply_batch_pen=1 gated internally on penalty!=0!)
+        forward_tokens(B, /*head_last_only=*/false, /*capture_taps=*/true);
+        dense_sampler::launch_sample_dev(
+            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_,
+            B, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_,
+            d_tok_in_, /*apply_batch_pen=*/1);
+        // 6. Publish `draft_tok[0..B-1]` + system-release `out_tok[0..B-1]` directly to mapped host memory!
+        dense_sampler::dense_publish_spec_out_kernel<<<1, 32, 0, st_main_>>>(
+            d_draft_block_toks_, d_out_tok_, d_io_mapped_, B);
+        OPTC_CK(cudaStreamEndCapture(st_main_, &spec_round_graph_));
+        OPTC_CK(cudaGraphInstantiate(&spec_round_graph_exec_, spec_round_graph_, 0));
     }
 
     // One complete lossless DFlash-2 draft + batched target verify + SWA ring rollback round!
@@ -1986,6 +2239,44 @@ private:
         int32_t anchor, int pos_0, int B_eff, float temperature, uint64_t seed, bool use_pen,
         int32_t* h_draft_out, int32_t* h_pred_out, int& accepted_draft_out
     ) {
+        if (use_spec_graph_ && mapped_io_ready_ && B_eff == dflash2_cfg_.block_size) {
+            ensure_spec_round_graph_captured();
+            h_io_mapped_->anchor_tok        = anchor;
+            h_io_mapped_->anchor_pos        = static_cast<int32_t>(pos_0);
+            h_io_mapped_->use_pen           = use_pen ? 1 : 0;
+            h_io_mapped_->draft_temperature = temperature;
+            h_io_mapped_->draft_seed        = seed;
+            h_io_mapped_->sample_params     = cur_sample_params_;
+            for (int k = 0; k < B_eff; ++k) {
+                h_io_mapped_->pos_ids[k] = static_cast<int32_t>(pos_0 + k);
+                *reinterpret_cast<volatile int32_t*>(&h_io_mapped_->out_tok[k]) = -1;
+            }
+            std::atomic_thread_fence(std::memory_order_release);
+
+            OPTC_CK(cudaGraphLaunch(spec_round_graph_exec_, st_main_));
+            wait_mapped_out_spin(B_eff);
+
+            for (int k = 0; k < B_eff; ++k) {
+                h_draft_out[k] = *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->draft_tok[k]);
+                h_pred_out[k]  = *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[k]);
+            }
+
+            int acc = 0;
+            while (acc < B_eff - 1 && h_pred_out[acc] == h_draft_out[acc + 1]) {
+                ++acc;
+            }
+            accepted_draft_out = acc;
+
+            const int n_commit = acc + 1;
+            if (n_commit < B_eff && n_swa_ > 0) {
+                kernels::launch_dflash2_swa_ring_restore_tail_batched(
+                    d_swa_k_ptrs_, d_swa_v_ptrs_, d_swa_bak_k_ptrs_, d_swa_bak_v_ptrs_,
+                    pos_0, n_commit, B_eff, shape_.qsa_kv_heads, shape_.swa_window, n_swa_, st_main_);
+            }
+            return;
+        }
+
+        // Eager fallback (`OPTC_MUSE_SPEC_GRAPH=0` or `B_eff < block_size` tail)
         const int32_t pos0_i32 = static_cast<int32_t>(pos_0);
         OPTC_CK(cudaMemcpyAsync(d_draft_anchor_tok_, &anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_draft_anchor_pos_, &pos0_i32, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -2046,6 +2337,25 @@ private:
     }
 
     void ensure_t1_graph_captured() {
+        if (use_spec_graph_ && mapped_io_ready_) {
+            if (decode_graph_t1_mapped_exec_ != nullptr) return;
+            std::memset(h_io_mapped_, 0, sizeof(dense_sampler::MappedIoBlock));
+            h_io_mapped_->sample_params.top_k = 1;
+            h_io_mapped_->sample_params.top_p = 1.0f;
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+
+            OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+            dense_sampler::dense_stage_t1_inputs_kernel<<<1, 32, 0, st_main_>>>(
+                d_io_mapped_, d_tok_in_, d_pos_ids_, d_sample_params_, d_token_counts_, shape_.vocab_size);
+            forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/false);
+            dense_sampler::launch_sample_dev(
+                d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_io_mapped_->out_tok,
+                1, shape_.vocab_size, d_sample_params_, d_token_counts_, st_main_);
+            OPTC_CK(cudaStreamEndCapture(st_main_, &decode_graph_t1_mapped_));
+            OPTC_CK(cudaGraphInstantiate(&decode_graph_t1_mapped_exec_, decode_graph_t1_mapped_, 0));
+            return;
+        }
+
         if (decode_graph_t1_exec_ != nullptr) return;
 
         // Safe dummy inputs at pos=0 during capture
@@ -2066,7 +2376,26 @@ private:
         OPTC_CK(cudaGraphInstantiate(&decode_graph_t1_exec_, decode_graph_t1_, 0));
     }
 
-    int32_t run_t1_graphed_step(int32_t tok_id, int32_t pos) {
+    int32_t run_t1_graphed_step(int32_t tok_id, int32_t pos, bool use_pen = false) {
+        if (use_spec_graph_ && mapped_io_ready_) {
+            ensure_t1_graph_captured();
+            h_io_mapped_->tok_in[0]     = tok_id;
+            h_io_mapped_->pos_ids[0]    = pos;
+            h_io_mapped_->use_pen       = use_pen ? 1 : 0;
+            h_io_mapped_->sample_params = cur_sample_params_;
+            *reinterpret_cast<volatile int32_t*>(&h_io_mapped_->out_tok[0]) = -1;
+            std::atomic_thread_fence(std::memory_order_release);
+
+            OPTC_CK(cudaGraphLaunch(decode_graph_t1_mapped_exec_, st_main_));
+            wait_mapped_out_spin(1);
+            return *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[0]);
+        }
+
+        if (use_pen) {
+            OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            dense_sampler::dense_increment_token_counts_kernel<<<1, 32, 0, st_main_>>>(
+                d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size);
+        }
         OPTC_CK(cudaMemcpyAsync(d_tok_in_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaGraphLaunch(decode_graph_t1_exec_, st_main_));
@@ -2235,8 +2564,19 @@ private:
     std::unique_ptr<StaticVramArena> arena_;
     cudaStream_t st_main_ = nullptr;
     cudaEvent_t  ev_step_ = nullptr;
-    cudaGraph_t     decode_graph_t1_      = nullptr;
-    cudaGraphExec_t decode_graph_t1_exec_ = nullptr;
+    cudaGraph_t     decode_graph_t1_             = nullptr;
+    cudaGraphExec_t decode_graph_t1_exec_        = nullptr;
+    cudaGraph_t     decode_graph_t1_mapped_      = nullptr;
+    cudaGraphExec_t decode_graph_t1_mapped_exec_ = nullptr;
+    cudaGraph_t     spec_round_graph_            = nullptr;
+    cudaGraphExec_t spec_round_graph_exec_       = nullptr;
+
+    bool                            use_spec_graph_   = true;
+    bool                            mapped_io_ready_  = false;
+    uint32_t                        mapped_sync_count_= 0;
+    dense_sampler::MappedIoBlock*   h_io_mapped_      = nullptr;
+    dense_sampler::MappedIoBlock*   d_io_mapped_      = nullptr;
+    dense_sampler::SampleParamsDevice cur_sample_params_{};
 
     DenseEmbedView  embed_;
     DenseLmHeadView lm_head_;
@@ -2312,6 +2652,12 @@ private:
     int32_t*       d_draft_pen_tmp_    = nullptr;
     int32_t*       d_draft_anchor_tok_ = nullptr;
     int32_t*       d_draft_anchor_pos_ = nullptr;
+    float*         d_draft_temp_       = nullptr;
+    uint64_t*      d_draft_seed_       = nullptr;
+    __nv_bfloat16** d_swa_k_ptrs_      = nullptr;
+    __nv_bfloat16** d_swa_v_ptrs_      = nullptr;
+    __nv_bfloat16** d_swa_bak_k_ptrs_  = nullptr;
+    __nv_bfloat16** d_swa_bak_v_ptrs_  = nullptr;
 
     std::deque<DensePrefixSnapshot> prefix_cache_;
     std::mutex mu_;

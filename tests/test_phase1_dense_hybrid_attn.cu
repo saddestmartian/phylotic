@@ -361,6 +361,251 @@ void test_global_nope_mode(optc::kernels::DenseKvMode kv_mode, uint32_t& rng,
     printf("  [PASS] 10x CUDA Graph Determinism (%s -> diff_bits == 0)\n", label);
 }
 
+// ----------------------------------------------------------------------------
+// Lever M1-5: Blackwell m16n8k16 BF16 TC FlashAttn SWA Wraparound (`T=128` + `T=16` + `T=1`)
+//             + 10x CUDA Graph Determinism (`diff_bits == 0`)
+// ----------------------------------------------------------------------------
+void test_swa_tc_t16_and_t128_wraparound_and_graph(uint32_t& rng) {
+    constexpr int Hq = 32, Hkv = 2, D = 128, W = 64;
+    constexpr int T1 = 128, T2 = 16, T_dec = 2;
+    constexpr int S_total = T1 + T2 + T_dec; // 146 tokens across W=64 wraparound!
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+
+    std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+    for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+    std::vector<double> ref_all;
+    cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, ref_all);
+
+    optc::StaticVramArena arena(64ULL << 20);
+    auto* d_qkvg   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+    auto* d_q      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_kchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_vchunk = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_kv);
+    auto* d_kring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+    auto* d_vring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * W * D);
+    auto* d_out    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_pm     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_pl     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits);
+    auto* d_po     = arena.alloc_typed<float>(static_cast<size_t>(Hq) * optc::kernels::kDenseAttnSwaSplits * D);
+    auto* d_pos    = arena.alloc_typed<int32_t>(S_total);
+
+    std::vector<int32_t> h_pos(S_total);
+    for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+    OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemset(d_kring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+    OPTC_CK(cudaMemset(d_vring, 0, static_cast<size_t>(Hkv) * W * D * sizeof(__nv_bfloat16)));
+
+    // Chunk 1: T=128 (exercises dense_swa_prefill_tc_kernel + vec prep + vec commit with T > W!)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg, d_q, d_kchunk, d_vchunk, d_kring, d_vring, d_out, d_pm, d_pl, d_po,
+        d_pos, T1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+
+    // Save pre-chunk2 ring state so we can replay T=16 inside a 10x CUDA Graph!
+    std::vector<uint16_t> h_kr_snap(static_cast<size_t>(Hkv) * W * D);
+    std::vector<uint16_t> h_vr_snap(static_cast<size_t>(Hkv) * W * D);
+    OPTC_CK(cudaDeviceSynchronize());
+    OPTC_CK(cudaMemcpy(h_kr_snap.data(), d_kring, h_kr_snap.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    OPTC_CK(cudaMemcpy(h_vr_snap.data(), d_vring, h_vr_snap.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+    // Chunk 2: T=16 (exercises dense_swa_small_t_tc_kernel reading pre-chunk ring + chunk!)
+    optc::kernels::launch_dense_swa_attn(
+        d_qkvg + static_cast<size_t>(T1) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+        d_out + static_cast<size_t>(T1) * C_q, d_pm, d_pl, d_po,
+        d_pos + T1, T2, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+
+    // Decode T=1 steps (exercises adaptive split SWA decode + vec prep!)
+    for (int p = T1 + T2; p < S_total; ++p) {
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg + static_cast<size_t>(p) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+            d_out + static_cast<size_t>(p) * C_q, d_pm, d_pl, d_po,
+            d_pos + p, 1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f);
+    }
+    OPTC_CK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+    OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    check_attn_parity(got_all, ref_all, 0.008, 0.99995, "swa_tc_W64_T128+T16+T1_wraparound");
+
+    // 10x CUDA Graph Determinism for T=16 SWA TC & T=128 SWA TC
+    cudaStream_t st = nullptr;
+    OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    {
+        cudaGraph_t g16 = nullptr;
+        cudaGraphExec_t e16 = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg + static_cast<size_t>(T1) * stride, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+            d_out, d_pm, d_pl, d_po, d_pos + T1, T2, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, st);
+        OPTC_CK(cudaStreamEndCapture(st, &g16));
+        OPTC_CK(cudaGraphInstantiate(&e16, g16, 0));
+
+        std::vector<uint16_t> ref_b(static_cast<size_t>(T2) * C_q), cur_b(static_cast<size_t>(T2) * C_q);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemcpyAsync(d_kring, h_kr_snap.data(), h_kr_snap.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            OPTC_CK(cudaMemcpyAsync(d_vring, h_vr_snap.data(), h_vr_snap.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            OPTC_CK(cudaMemsetAsync(d_out, 0, ref_b.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaGraphLaunch(e16, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_out, cur_b.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "swa_tc T=16 10x Graph diff_bits != 0 on replay %d", r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(e16));
+        OPTC_CK(cudaGraphDestroy(g16));
+        printf("  [PASS] 10x CUDA Graph Determinism (swa_tc_T16 -> diff_bits == 0)\n");
+    }
+    {
+        cudaGraph_t g128 = nullptr;
+        cudaGraphExec_t e128 = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dense_swa_attn(
+            d_qkvg, d_q, d_kchunk, d_vchunk, d_kring, d_vring,
+            d_out, d_pm, d_pl, d_po, d_pos, T1, Hq, Hkv, W, true, 500000.0f, 3.87f, 1e-5f, st);
+        OPTC_CK(cudaStreamEndCapture(st, &g128));
+        OPTC_CK(cudaGraphInstantiate(&e128, g128, 0));
+
+        std::vector<uint16_t> ref_b(static_cast<size_t>(T1) * C_q), cur_b(static_cast<size_t>(T1) * C_q);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_kring, 0, h_kr_snap.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaMemsetAsync(d_vring, 0, h_vr_snap.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaMemsetAsync(d_out, 0, ref_b.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaGraphLaunch(e128, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_out, cur_b.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "swa_tc T=128 10x Graph diff_bits != 0 on replay %d", r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(e128));
+        OPTC_CK(cudaGraphDestroy(g128));
+        printf("  [PASS] 10x CUDA Graph Determinism (swa_tc_T128 -> diff_bits == 0)\n");
+    }
+    OPTC_CK(cudaStreamDestroy(st));
+}
+
+// ----------------------------------------------------------------------------
+// Lever M1-5: Global NoPE TC FlashAttn (`BF16`/`K8V8`/`K4V4`) at `T=128` AND `T=16`
+//             + 10x CUDA Graph Determinism (`diff_bits == 0`)
+// ----------------------------------------------------------------------------
+void test_global_nope_tc_t16_t128_and_graph(
+    optc::kernels::DenseKvMode kv_mode, uint32_t& rng,
+    double max_rel_l2, double min_cos, const char* label
+) {
+    constexpr int Hq = 32, Hkv = 2, D = 128;
+    constexpr int T128 = 128, T16 = 16;
+    constexpr int S_total = T128 + T16; // 144 tokens
+    constexpr int P = 1;
+    const int C_q = Hq * D, C_kv = Hkv * D, stride = 2 * C_q + 2 * C_kv;
+
+    std::vector<__nv_bfloat16> h_qkvg(static_cast<size_t>(S_total) * stride);
+    for (auto& v : h_qkvg) v = f32_to_bf16(rand_sym(rng, 1.0f));
+
+    std::vector<double> ref_all;
+    cpu_ref_dense_attn(h_qkvg, S_total, Hq, Hkv, 0, false, 0.0f, 3.87f, 1e-5f, ref_all);
+
+    optc::StaticVramArena arena(64ULL << 20);
+    auto* d_qkvg = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * stride);
+    auto* d_q    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    auto* d_out  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(S_total) * C_q);
+    __nv_bfloat16* d_k_bf16 = nullptr;
+    __nv_bfloat16* d_v_bf16 = nullptr;
+    uint32_t*      d_kv_q   = nullptr;
+    float*         d_kv_sc  = nullptr;
+
+    if (kv_mode == optc::kernels::DENSE_KV_BF16) {
+        d_k_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+        d_v_bf16 = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(P) * Hkv * 512 * D);
+    } else if (kv_mode == optc::kernels::DENSE_KV_K8V8) {
+        d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 256);
+        d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+    } else {
+        d_kv_q  = arena.alloc_typed<uint32_t>(static_cast<size_t>(P) * Hkv * 128 * 128);
+        d_kv_sc = arena.alloc_typed<float>(static_cast<size_t>(P) * Hkv * 128 * 8);
+    }
+
+    const int S_sp = optc::kernels::kDenseAttnGlobalSplits;
+    auto* d_pm  = arena.alloc_typed<float>(static_cast<size_t>(T16) * Hq * S_sp);
+    auto* d_pl  = arena.alloc_typed<float>(static_cast<size_t>(T16) * Hq * S_sp);
+    auto* d_po  = arena.alloc_typed<float>(static_cast<size_t>(T16) * Hq * S_sp * D);
+    auto* d_pt  = arena.alloc_typed<int32_t>(P);
+    auto* d_pos = arena.alloc_typed<int32_t>(S_total);
+
+    const int32_t h_pt[P] = {0};
+    std::vector<int32_t> h_pos(S_total);
+    for (int i = 0; i < S_total; ++i) h_pos[i] = i;
+    OPTC_CK(cudaMemcpy(d_qkvg, h_qkvg.data(), h_qkvg.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pt,   h_pt,          P * sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_pos,  h_pos.data(),  S_total * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Prefill T=128 (exercises dense_global_prefill_tc_kernel<KV_MODE>!)
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc, d_out, d_pm, d_pl, d_po,
+        d_pt, d_pos, T128, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f);
+    // Batch verify T=16 (exercises adaptive split decode at T=16!)
+    optc::kernels::launch_dense_global_nope_attn(
+        d_qkvg + static_cast<size_t>(T128) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+        d_out + static_cast<size_t>(T128) * C_q, d_pm, d_pl, d_po,
+        d_pt, d_pos + T128, T16, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f);
+    OPTC_CK(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> got_all(static_cast<size_t>(S_total) * C_q);
+    OPTC_CK(cudaMemcpy(got_all.data(), d_out, got_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    check_attn_parity(got_all, ref_all, max_rel_l2, min_cos, label);
+
+    // 10x CUDA Graph Determinism for T=128 AND T=16!
+    cudaStream_t st = nullptr;
+    OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    {
+        cudaGraph_t g128 = nullptr;
+        cudaGraphExec_t e128 = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dense_global_nope_attn(
+            d_qkvg, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc, d_out, d_pm, d_pl, d_po,
+            d_pt, d_pos, T128, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f, st);
+        OPTC_CK(cudaStreamEndCapture(st, &g128));
+        OPTC_CK(cudaGraphInstantiate(&e128, g128, 0));
+
+        std::vector<uint16_t> ref_b(static_cast<size_t>(T128) * C_q), cur_b(static_cast<size_t>(T128) * C_q);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_out, 0, ref_b.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaGraphLaunch(e128, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_out, cur_b.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "%s T=128 10x Graph diff_bits != 0 on replay %d", label, r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(e128));
+        OPTC_CK(cudaGraphDestroy(g128));
+    }
+    {
+        cudaGraph_t g16 = nullptr;
+        cudaGraphExec_t e16 = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dense_global_nope_attn(
+            d_qkvg + static_cast<size_t>(T128) * stride, d_q, d_k_bf16, d_v_bf16, d_kv_q, d_kv_sc,
+            d_out + static_cast<size_t>(T128) * C_q, d_pm, d_pl, d_po,
+            d_pt, d_pos + T128, T16, Hq, Hkv, kv_mode, true, 3.87f, 1e-5f, st);
+        OPTC_CK(cudaStreamEndCapture(st, &g16));
+        OPTC_CK(cudaGraphInstantiate(&e16, g16, 0));
+
+        std::vector<uint16_t> ref_b(static_cast<size_t>(T16) * C_q), cur_b(static_cast<size_t>(T16) * C_q);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_out + static_cast<size_t>(T128) * C_q, 0, ref_b.size() * sizeof(uint16_t), st));
+            OPTC_CK(cudaGraphLaunch(e16, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_out + static_cast<size_t>(T128) * C_q,
+                               cur_b.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "%s T=16 10x Graph diff_bits != 0 on replay %d", label, r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(e16));
+        OPTC_CK(cudaGraphDestroy(g16));
+    }
+    OPTC_CK(cudaStreamDestroy(st));
+    printf("  [PASS] 10x CUDA Graph Determinism (%s T=128 & T=16 -> diff_bits == 0)\n", label);
+}
+
 } // namespace
 
 int main() {
@@ -371,6 +616,10 @@ int main() {
     test_global_nope_mode(optc::kernels::DENSE_KV_BF16, rng, 0.008, 0.99995, "global_nope_BF16_2pages_pre+dec");
     test_global_nope_mode(optc::kernels::DENSE_KV_K8V8, rng, 0.030, 0.99950, "global_nope_K8V8_2pages_pre+dec");
     test_global_nope_mode(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_nope_K4V4_H128_2pages_pre+dec");
+    test_swa_tc_t16_and_t128_wraparound_and_graph(rng);
+    test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_BF16, rng, 0.008, 0.99995, "global_tc_BF16_T128+T16");
+    test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K8V8, rng, 0.030, 0.99950, "global_tc_K8V8_T128+T16");
+    test_global_nope_tc_t16_t128_and_graph(optc::kernels::DENSE_KV_K4V4, rng, 0.300, 0.95000, "global_tc_K4V4_T128+T16");
 
     printf("[PASS] test_phase1_dense_hybrid_attn: ALL checks passed!\n");
     return 0;
