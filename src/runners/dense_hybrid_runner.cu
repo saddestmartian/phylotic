@@ -882,7 +882,7 @@ public:
     std::string health_extra_json() const override {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-                      ",\"arch\":\"dense_hybrid\",\"kv_mode\":\"%s\",\"max_context\":%d,\"vram_used_mb\":%.1f",
+                      "\"kv_mode\":\"%s\",\"max_context\":%d,\"vram_used_mb\":%.1f",
                       info_.kv_label.c_str(), max_ctx_,
                       arena_ ? (arena_->used_bytes() / (1024.0 * 1024.0)) : 0.0);
         return std::string(buf);

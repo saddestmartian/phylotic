@@ -329,13 +329,25 @@ static int run_smoke_self_test(
         ~ServerThreadGuard() { srv.stop(); if (thr.joinable()) thr.join(); }
     } srv_guard{srv, thr};
 
+    auto http_body_of = [](const std::string& resp) -> std::string {
+        const size_t sep = resp.find("\r\n\r\n");
+        return (sep == std::string::npos) ? std::string{} : resp.substr(sep + 4);
+    };
     auto r1 = http_exchange(p, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    if (r1.find("\"status\":\"ok\"") == std::string::npos) { fprintf(stderr, "FAIL /health: %s\n", r1.c_str()); return 1; }
+    JsonVal r1_js;
+    if (r1.find("\"status\":\"ok\"") == std::string::npos ||
+        !OptcHttpServer::parse_json_root_public(http_body_of(r1), r1_js) || r1_js.kind != JsonVal::JObj) {
+        fprintf(stderr, "FAIL /health (invalid JSON or status): %s\n", r1.c_str()); return 1;
+    }
     auto r_dash = http_exchange(p, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
     if (r_dash.find("PHYLOTIC") == std::string::npos) { fprintf(stderr, "FAIL GET / dashboard\n"); return 1; }
     auto r_tel = http_exchange(p, "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
-    if (r_tel.find("\"peak_decode_tps\"") == std::string::npos) { fprintf(stderr, "FAIL /v1/telemetry: %s\n", r_tel.c_str()); return 1; }
-    printf("  [PASS 1/4] GET  /health + GET / dashboard + GET /v1/telemetry -> 200 OK\n");
+    JsonVal r_tel_js;
+    if (r_tel.find("\"peak_decode_tps\"") == std::string::npos ||
+        !OptcHttpServer::parse_json_root_public(http_body_of(r_tel), r_tel_js) || r_tel_js.kind != JsonVal::JObj) {
+        fprintf(stderr, "FAIL /v1/telemetry (invalid JSON or missing key): %s\n", r_tel.c_str()); return 1;
+    }
+    printf("  [PASS 1/4] GET  /health + GET / dashboard + GET /v1/telemetry -> 200 OK (valid JSON)\n");
 
     auto r2 = http_exchange(p, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
     if (r2.find(served_model_id) == std::string::npos) { fprintf(stderr, "FAIL /v1/models: %s\n", r2.c_str()); return 1; }
