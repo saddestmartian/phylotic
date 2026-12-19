@@ -149,35 +149,39 @@ __device__ __forceinline__ f32x8 ldg256_f32_l2(const float* ptr) {
 __device__ __forceinline__ void cp_async_ca_16_l2_256b(void* smem_dst, const void* gmem_src) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src));
+    asm volatile("cp.async.ca.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
 #else
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
 #endif
 }
 
 __device__ __forceinline__ void cp_async_cg_16_stream(void* smem_dst, const void* gmem_src, uint64_t l2_pol) {
+#if OPTC_ENABLE_L2_EVICT_FIRST && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    // Materialize `saddr` into a regular GPR so CUDA 13.2 sm_120a ptxas never folds a uniform-register
+    // offset `[R+UR]` into `LDGSTS.E.BYPASS.LTC256B.128` alongside `desc[UR<even>]`.
+    asm volatile("" : "+r"(saddr));
+    asm volatile("cp.async.cg.shared.global.L2::256B.L2::cache_hint [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gmem_src), "l"(l2_pol) : "memory");
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     (void)l2_pol;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    // NOTE: On CUDA 13.2 sm_120a, combining `.L2::cache_hint` with a uniform-register stage offset
-    // in `cp.async.cg.shared.global.L2::256B.L2::cache_hint` triggers a ptxas SASS mis-encoding
-    // (`LDGSTS.E.BYPASS.LTC256B.128 [R+UR0], desc[UR1][R.64]` -> illegal instruction).
-    // Plain `cp.async.cg.shared.global.L2::256B` already bypasses L1 (`BYPASS`) and hits 96.2% HBM ceiling.
     const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
-    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16;\n" :: "r"(saddr), "l"(gmem_src) : "memory");
 #else
+    (void)l2_pol;
     *reinterpret_cast<uint4*>(smem_dst) = *reinterpret_cast<const uint4*>(gmem_src);
 #endif
 }
 
 __device__ __forceinline__ void cp_async_commit() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("cp.async.commit_group;\n");
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
 #endif
 }
 
 __device__ __forceinline__ void cp_async_wait_0() {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("cp.async.wait_group 0;\n");
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 #endif
 }
 
@@ -412,16 +416,20 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
     }
 
     if (n_k > 0) {
-        auto issue_tile = [&](int stage, int ki_idx) {
+        const int r_base_w = mw * 16;
+
+        auto issue_tile = [&]<int STAGE, bool LOAD_S1>(int ki_idx, int s1_st) {
             const int k0 = k_start + (ki_idx << 8);
             const size_t kb = static_cast<size_t>(k0 >> 1);
-            nvfp4_t16_m2_detail::cp_async_cg_16_stream(&sh.k.w[stage][w_r0][w_swz0], w_ptr0 + kb, l2_pol);
-            nvfp4_t16_m2_detail::cp_async_cg_16_stream(&sh.k.w[stage][w_r1][w_swz1], w_ptr1 + kb, l2_pol);
-            if ((ki_idx & 1) == 0 && tid < BM_N * 2) {
-                if (s_h == 0 || (k0 + 256 < k_end)) {
-                    nvfp4_t16_m2_detail::cp_async_cg_16_stream(
-                        &sh.k.s1[(ki_idx >> 1) & 1][s_r][s_h << 4],
-                        s_ptr + static_cast<size_t>(k0 >> 4), l2_pol);
+            nvfp4_t16_m2_detail::cp_async_cg_16_stream(&sh.k.w[STAGE][w_r0][w_swz0], w_ptr0 + kb, l2_pol);
+            nvfp4_t16_m2_detail::cp_async_cg_16_stream(&sh.k.w[STAGE][w_r1][w_swz1], w_ptr1 + kb, l2_pol);
+            if constexpr (LOAD_S1) {
+                if (tid < BM_N * 2) {
+                    if (s_h == 0 || (k0 + 256 < k_end)) {
+                        nvfp4_t16_m2_detail::cp_async_cg_16_stream(
+                            &sh.k.s1[s1_st][s_r][s_h << 4],
+                            s_ptr + static_cast<size_t>(k0 >> 4), l2_pol);
+                    }
                 }
             }
             #pragma unroll
@@ -431,26 +439,15 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                 if (xr < T) {
                     const int c16 = idx & 31;
                     nvfp4_t16_m2_detail::cp_async_ca_16_l2_256b(
-                        &sh.k.x[stage][xr][(c16 ^ (xr & 7)) * 8],
+                        &sh.k.x[STAGE][xr][(c16 ^ (xr & 7)) * 8],
                         X_bf16 + static_cast<size_t>(xr) * K + k0 + c16 * 8);
                 }
             }
             nvfp4_t16_m2_detail::cp_async_commit();
         };
 
-        issue_tile(0, 0);
-        nvfp4_t16_m2_detail::cp_async_wait_0();
-        __syncthreads();
-
-        int cur_stage = 0;
-        const int r_base_w = mw * 16;
-
-        #pragma unroll 1
-        for (int ki = 0; ki < n_k; ++ki) {
-            if (ki + 1 < n_k) issue_tile(cur_stage ^ 1, ki + 1);
-
-            const int s1_st   = (ki >> 1) & 1;
-            const int s1_base = ((ki & 1) << 4) + (kw << 3);
+        auto compute_tile = [&]<int STAGE, int S1_HALF>(int s1_st) {
+            const int s1_base = (S1_HALF << 4) + (kw << 3);
 
             #pragma unroll
             for (int kh = 0; kh < 2; ++kh) {
@@ -477,7 +474,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                     if constexpr (T_MAX == 16) {
                         const int sc_x = ((c16_x + a_sub) ^ (a_row & 7)) * 8;
                         uint32_t r0, r1, r2, r3;
-                        const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[cur_stage][a_row][sc_x]));
+                        const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[STAGE][a_row][sc_x]));
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                         asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                                      : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(x_saddr));
@@ -490,13 +487,13 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                         const uint32_t a3 = nvfp4_t16_m2_detail::bf16x2_to_f16x2_satf_u32(r3);
 
                         const uint32_t b00 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + t]), sc0);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g][swz_w + t]), sc0);
                         const uint32_t b01 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + 4 + t]), sc0);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g][swz_w + 4 + t]), sc0);
                         const uint32_t b10 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + t]), sc1);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g + 8][swz_w + t]), sc1);
                         const uint32_t b11 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + 4 + t]), sc1);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g + 8][swz_w + 4 + t]), sc1);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                         asm volatile(
                             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -515,7 +512,7 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                         // T <= 8: A=W[16,16], B=X[8,16] -> 1 ldmatrix.x2 + 1 m16n8k16 per 16 rows!
                         const int sc_x = ((c16_x + b_sub) ^ b_lr0) * 8;
                         uint32_t b0_raw, b1_raw;
-                        const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[cur_stage][b_lr0][sc_x]));
+                        const uint32_t x_saddr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.k.x[STAGE][b_lr0][sc_x]));
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                         asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                                      : "=r"(b0_raw), "=r"(b1_raw) : "r"(x_saddr));
@@ -526,13 +523,13 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                         const uint32_t b1 = nvfp4_t16_m2_detail::bf16x2_to_f16x2_satf_u32(b1_raw);
 
                         const uint32_t a0 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + t]), sc0);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g][swz_w + t]), sc0);
                         const uint32_t a1 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + t]), sc1);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g + 8][swz_w + t]), sc1);
                         const uint32_t a2 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g][swz_w + 4 + t]), sc0);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g][swz_w + 4 + t]), sc0);
                         const uint32_t a3 = nvfp4_t16_m2_detail::hmul2_u32(
-                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[cur_stage][r_base_w + g + 8][swz_w + 4 + t]), sc1);
+                            nvfp4_t16_m2_detail::e2m1x2_to_h2(sh.k.w[STAGE][r_base_w + g + 8][swz_w + 4 + t]), sc1);
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
                         asm volatile(
                             "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
@@ -545,11 +542,30 @@ void nvfp4_t16_m2_cpasync_xca_kernel(
                     }
                 }
             }
+        };
 
-            if (ki + 1 < n_k) {
+        issue_tile.template operator()<0, true>(0, 0);
+        nvfp4_t16_m2_detail::cp_async_wait_0();
+        __syncthreads();
+
+        int s1_cur = 0;
+
+        #pragma unroll 1
+        for (int ki = 0; ki < n_k; ki += 2) {
+            if (ki + 1 < n_k) issue_tile.template operator()<1, false>(ki + 1, 0);
+            compute_tile.template operator()<0, 0>(s1_cur);
+            if (ki + 1 >= n_k) break;
+
+            nvfp4_t16_m2_detail::cp_async_wait_0();
+            __syncthreads();
+
+            const int s1_next = s1_cur ^ 1;
+            if (ki + 2 < n_k) issue_tile.template operator()<0, true>(ki + 2, s1_next);
+            compute_tile.template operator()<1, 1>(s1_cur);
+            if (ki + 2 < n_k) {
                 nvfp4_t16_m2_detail::cp_async_wait_0();
                 __syncthreads();
-                cur_stage ^= 1;
+                s1_cur = s1_next;
             }
         }
     }
@@ -702,19 +718,20 @@ inline void pick_t16_m2_config(int N, int K, bool has_scratch, int& out_bm_n, in
         out_sk   = 1;
         return;
     }
-    // Deep-K medium-N (e.g. down_proj [6656, 19968], fc [6656, 33280]): BM_N=64 SK=3 -> 1,500-1,520 GB/s (92%!)
+    // Deep-K medium-N (e.g. down_proj [6656, 19968], fc [6656, 33280]): BM_N=64 SK=3 -> 1,514-1,536 GB/s (92%!)
     if (N >= 4096 && K >= 16384) {
         out_bm_n = 64;
         out_sk   = 3;
         return;
     }
-    // Wide-medium-N (e.g. qkv_gate [8704, 6656]): BM_N=64 SK=2 -> 1,428 GB/s!
-    if (N >= 8192 && K >= 4096) {
-        out_bm_n = 64;
-        out_sk   = 2;
+    // Wide-medium-N moderate-K (e.g. qkv_gate [8704, 6656]): BM_N=32 SK=1 (272 CTAs fit in 1 wave on 170 SMs,
+    // zero Split-K Y_part L2 traffic, eliminates E2E SK=2 overhead vs V3).
+    if (N >= 8192) {
+        out_bm_n = 32;
+        out_sk   = 1;
         return;
     }
-    // Medium-N moderate-K (e.g. o_proj [6656, 4096]): BM_N=32 SK=2 -> 1,307 GB/s!
+    // Medium-N moderate-K (e.g. o_proj [6656, 4096]): BM_N=32 SK=2 strictly beats SK=1 (-0.34..-0.52 us, 1,358 GB/s)
     if (N >= 4096 && K >= 4096) {
         out_bm_n = 32;
         out_sk   = 2;

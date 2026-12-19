@@ -635,6 +635,80 @@ void bench_cold_l2_ab() {
     cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(st);
 }
 
+static __global__ void touch_hot_l2_f4_kernel(const float4* __restrict__ buf, float* __restrict__ out, size_t n) {
+    const size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    float acc = 0.0f;
+    for (size_t i = tid; i < n; i += stride) {
+        const float4 v = __ldg(buf + i);
+        acc += v.x + v.y + v.z + v.w;
+    }
+    if (tid == 0) out[0] = acc;
+}
+
+void test_l2_preservation() {
+    printf("\n=== 7. L2 Cache Preservation Check (`L2::evict_first` on 450 MiB Streaming Weights) ===\n");
+    int dev = 0, l2_bytes = 0;
+    CHECK_CUDA(cudaGetDevice(&dev));
+    CHECK_CUDA(cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev));
+    const size_t hot_bytes = 48ULL << 20;
+    const size_t hot_f4 = hot_bytes / 16ULL;
+    float4* d_hot; float* d_out;
+    CHECK_CUDA(cudaMalloc(&d_hot, hot_bytes));
+    CHECK_CUDA(cudaMalloc(&d_out, 16));
+    CHECK_CUDA(cudaMemset(d_hot, 1, hot_bytes));
+
+    const int N = 39936, K = 6656, slots = 3;
+    const size_t sq4 = static_cast<size_t>(N) * (K / 16);
+    const size_t ss1 = sq4;
+    uint64_t* d_q4; uint8_t* d_s1; float *d_s2, *d_yp; uint32_t* d_ctr;
+    __nv_bfloat16 *d_x, *d_y;
+    CHECK_CUDA(cudaMalloc(&d_q4, slots * sq4 * 8));
+    CHECK_CUDA(cudaMalloc(&d_s1, slots * ss1));
+    CHECK_CUDA(cudaMalloc(&d_s2, 4));
+    CHECK_CUDA(cudaMalloc(&d_x,  16ULL * K * 2));
+    CHECK_CUDA(cudaMalloc(&d_y,  16ULL * N * 2));
+    CHECK_CUDA(cudaMalloc(&d_yp, 4ULL << 20));
+    CHECK_CUDA(cudaMalloc(&d_ctr, 1024 * 4));
+    const float one = 1.0f;
+    CHECK_CUDA(cudaMemcpy(d_s2, &one, 4, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemset(d_q4, 0x11, slots * sq4 * 8));
+    CHECK_CUDA(cudaMemset(d_s1, 0x38, slots * ss1));
+    CHECK_CUDA(cudaMemset(d_x,  0x3c, 16ULL * K * 2));
+    CHECK_CUDA(cudaMemset(d_ctr, 0, 1024 * 4));
+
+    cudaEvent_t t0, t1; CHECK_CUDA(cudaEventCreate(&t0)); CHECK_CUDA(cudaEventCreate(&t1));
+    for (int w = 0; w < 3; ++w) touch_hot_l2_f4_kernel<<<340, 256>>>(d_hot, d_out, hot_f4);
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaEventRecord(t0));
+    touch_hot_l2_f4_kernel<<<340, 256>>>(d_hot, d_out, hot_f4);
+    CHECK_CUDA(cudaEventRecord(t1)); CHECK_CUDA(cudaEventSynchronize(t1));
+    float ms_warm = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_warm, t0, t1));
+
+    for (int s = 0; s < slots; ++s) {
+        CHECK(optc::kernels::launch_nvfp4_t16_m2(
+                  d_x, d_q4 + s * sq4, d_s1 + s * ss1, d_s2, d_y, 16, N, K, d_yp, d_ctr, true, nullptr),
+              "L2 test M2-2a launch failed");
+    }
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaEventRecord(t0));
+    touch_hot_l2_f4_kernel<<<340, 256>>>(d_hot, d_out, hot_f4);
+    CHECK_CUDA(cudaEventRecord(t1)); CHECK_CUDA(cudaEventSynchronize(t1));
+    float ms_after_m2 = 0.0f; CHECK_CUDA(cudaEventElapsedTime(&ms_after_m2, t0, t1));
+
+    const double gb_warm = static_cast<double>(hot_bytes) / (ms_warm * 1e6);
+    const double gb_m2   = static_cast<double>(hot_bytes) / (ms_after_m2 * 1e6);
+    printf("  48 MiB hot buf: Warm-L2=%.2f us (%.0f GB/s) | After 450 MiB M2-2a=%.2f us (%.0f GB/s)\n",
+           ms_warm * 1000.0, gb_warm, ms_after_m2 * 1000.0, gb_m2);
+    if (l2_bytes >= (64 << 20)) {
+        CHECK(gb_m2 > 2200.0, "L2::evict_first regression: hot buffer fell out of L2 (%.0f GB/s)!", gb_m2);
+    }
+
+    cudaEventDestroy(t0); cudaEventDestroy(t1);
+    cudaFree(d_hot); cudaFree(d_out); cudaFree(d_q4); cudaFree(d_s1);
+    cudaFree(d_s2); cudaFree(d_x); cudaFree(d_y); cudaFree(d_yp); cudaFree(d_ctr);
+}
+
 } // namespace
 
 int main() {
@@ -645,6 +719,7 @@ int main() {
     test_norm_and_swiglu_parity(rng);
     test_graph_determinism_10x(rng);
     bench_cold_l2_ab();
-    printf("\n[PASS] test_m2_t16_nvfp4: ALL L1 parity, 10x Graph, and Cold-L2 A/B checks PASSED!\n");
+    test_l2_preservation();
+    printf("\n[PASS] test_m2_t16_nvfp4: ALL L1 parity, 10x Graph, Cold-L2 A/B, and L2-preservation checks PASSED!\n");
     return 0;
 }
