@@ -179,8 +179,15 @@ inline void launch_dflash2_ctx_kv_prep_ring(
     cudaStream_t stream = nullptr
 ) {
     if (T_ctx <= 0 || Hkv <= 0 || swa_window <= 0) return;
-    dflash2_ctx_kv_prep_ring_kernel<<<dim3(Hkv, T_ctx), 128, 0, stream>>>(
-        KV_ctx, k_norm_w, pos_ids, K_ring, V_ring, T_ctx, Hkv, swa_window, rope_theta, eps);
+    // Clamp to trailing min(T_ctx, swa_window) tokens so distinct CTAs never race on the same ring slot!
+    const int n_eff  = (T_ctx > swa_window) ? swa_window : T_ctx;
+    const int t_skip = T_ctx - n_eff;
+    const size_t kv_row_elems = 2ULL * static_cast<size_t>(Hkv) * kDFlash2HeadDim;
+    dflash2_ctx_kv_prep_ring_kernel<<<dim3(Hkv, n_eff), 128, 0, stream>>>(
+        KV_ctx + static_cast<size_t>(t_skip) * kv_row_elems,
+        k_norm_w,
+        pos_ids + t_skip,
+        K_ring, V_ring, n_eff, Hkv, swa_window, rope_theta, eps);
 }
 
 // ============================================================================

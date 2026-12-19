@@ -1871,23 +1871,29 @@ private:
         }
     }
 
-    // Project `T_ctx` verified target taps from `d_tap_buf_[0..T_ctx-1]` at `d_pos_ids_[0..T_ctx-1]`
-    // into DFlash-2's 5L SWA-W context KV ring buffer!
+    // Project trailing `min(T_ctx, swa_window)` verified target taps from `d_tap_buf_[0..T_ctx-1]`
+    // into DFlash-2's 5L SWA-W context KV ring buffer (zero ring-slot write race & zero wasted FLOPs!).
     void update_dflash2_ctx_kv(int T_ctx) {
         if (!has_drafter_ || T_ctx <= 0) return;
-        const int H     = dflash2_cfg_.hidden_size;
-        const int Hkv_d = dflash2_cfg_.kv_heads;
-        run_linear(d_tap_buf_, dflash2_w_.fc, d_draft_ctx_proj_, T_ctx);
+        const int H      = dflash2_cfg_.hidden_size;
+        const int Hkv_d  = dflash2_cfg_.kv_heads;
+        const int n_eff  = std::min(T_ctx, dflash2_cfg_.swa_window);
+        const int t_skip = T_ctx - n_eff;
+        const __nv_bfloat16* tap_src = d_tap_buf_ +
+            static_cast<size_t>(t_skip) * static_cast<size_t>(n_taps_) * static_cast<size_t>(H);
+        const int32_t* pos_src = d_pos_ids_ + t_skip;
+
+        run_linear(tap_src, dflash2_w_.fc, d_draft_ctx_proj_, n_eff);
         kernels::launch_rmsnorm_bf16_f32w(
             d_draft_ctx_proj_, dflash2_w_.hidden_norm, d_draft_ctx_,
-            T_ctx, H, dflash2_cfg_.rms_norm_eps, st_main_);
+            n_eff, H, dflash2_cfg_.rms_norm_eps, st_main_);
         for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
             const auto& DL = dflash2_w_.layers[l];
-            run_linear(d_draft_ctx_, DL.kv_slice, d_draft_ctx_kv_, T_ctx);
+            run_linear(d_draft_ctx_, DL.kv_slice, d_draft_ctx_kv_, n_eff);
             kernels::launch_dflash2_ctx_kv_prep_ring(
-                d_draft_ctx_kv_, DL.k_norm, d_pos_ids_,
+                d_draft_ctx_kv_, DL.k_norm, pos_src,
                 d_draft_swa_k_[l], d_draft_swa_v_[l],
-                T_ctx, Hkv_d, dflash2_cfg_.swa_window, dflash2_cfg_.rope_theta, dflash2_cfg_.rms_norm_eps,
+                n_eff, Hkv_d, dflash2_cfg_.swa_window, dflash2_cfg_.rope_theta, dflash2_cfg_.rms_norm_eps,
                 st_main_);
         }
     }
