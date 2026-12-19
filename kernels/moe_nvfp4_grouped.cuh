@@ -6051,7 +6051,20 @@ inline int pick_resident_grid_ctas(int block_threads, int max_ctas_per_sm, bool 
 //   - Vectorized uint32 coalesced s1 scale loads + warp shuffle + s2 hoisted outside K-loop
 //   - L2::evict_first on all Wg/Wu/Wd weights; L2-coherent ld.global.cg on Mid after turnstile sync
 // ----------------------------------------------------------------------------
-template <bool FUSE_SHARED_HC, int MAX_H_ITERS = 2, int MAX_I_ITERS = 1, bool CANONICAL_BF16_SLOTS = true>
+// Wave Z4b HC-1-PDL kill-switch (`OPTC_Z4B_PRODUCER_OUT_PDL`, default ON):
+// triggers outgoing Mid-PDL in T=1 MoE/o_proj producers so downstream ST0_WB_RMS
+// launches & prefetches cold `gamma` LDG.256 behind producer epilogues (0-bit exact!).
+inline bool optc_moe_z4b_producer_out_pdl() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_Z4B_PRODUCER_OUT_PDL");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+template <bool FUSE_SHARED_HC, int MAX_H_ITERS = 2, int MAX_I_ITERS = 1, bool CANONICAL_BF16_SLOTS = true, bool OUT_PDL = false>
 __global__ __launch_bounds__(128, 4)
 void moe_nvfp4_fused_t1_persist170_kernel(
     const __nv_bfloat16* __restrict__ X,           // [1, H] BF16
@@ -6416,6 +6429,14 @@ void moe_nvfp4_fused_t1_persist170_kernel(
         }
     }
 
+    // Wave Z4b HC-1-PDL: all Wd HBM reads consumed & X_hc4 stores issued -> trigger next ST0_WB_RMS
+    // launch + cold gamma LDG.256 prefetch while MoE completes d_sync[1] retirement!
+    if constexpr (OUT_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+
     // Race-free self-reset: last retiring CTA zeroes both turnstile & retire counters!
     __threadfence();
     __syncthreads();
@@ -6473,8 +6494,13 @@ inline void launch_moe_nvfp4_fused_t1_persist170(
         }
     } else {
         if (small_h && small_i) {
-            if (canonical_bf16_slots) dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, true>>();
-            else                      dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, false>>();
+            if (optc_moe_z4b_producer_out_pdl()) {
+                if (canonical_bf16_slots) dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, true, true>>();
+                else                      dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, false, true>>();
+            } else {
+                if (canonical_bf16_slots) dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, true, false>>();
+                else                      dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 2, 1, false, false>>();
+            }
         } else {
             if (canonical_bf16_slots) dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 3, 2, true>>();
             else                      dispatch.template operator()<moe_nvfp4_fused_t1_persist170_kernel<true, 3, 2, false>>();
