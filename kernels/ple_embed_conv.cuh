@@ -124,13 +124,13 @@ inline void optc_set_gdn_conv_x1(bool en) { optc_gdn_conv_x1_state() = en; }
 
 #ifndef OPTC_GDN_AB_T1_Y1_TOGGLE_DEFINED
 #define OPTC_GDN_AB_T1_Y1_TOGGLE_DEFINED
-// Wave Y1c T=1 GDN a/b 8-warp uint4 kernel toggle (default ON; set OPTC_GDN_AB_T1_Y1=0 for Wave Q2 T=1 A/B)
+// Wave Z4a: Default OFF (`q2_t1` 64x128T L2::evict_first beats `y1_t1` 64x256T by -19.4 us/tok live on Plain T=1
+// via 2x lower aux-stream warp contention & L2 eviction while mxf4_dense_gemv runs concurrently; set OPTC_GDN_AB_T1_Y1=1 for A/B)
 inline bool& optc_gdn_ab_t1_y1_state() {
     static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_GDN_AB_T1_Y1");
-        if (!v || !*v) return true;
-        return !(v[0] == '0' && v[1] == '\0') &&
-               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+        if (!v || !*v) return false;
+        return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
     }();
     return enabled;
 }

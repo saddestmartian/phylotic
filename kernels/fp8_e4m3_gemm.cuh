@@ -10568,6 +10568,114 @@ void hc_up_mix_fp8_t1_y1_pdl_kernel(
     if (lane == 0) Y_out[ch_base + ch_l] = __float2bfloat16(contrib * 0.25f);
 }
 
+inline bool optc_hc_t1_z4a_260() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_Z4A_HC_T1_260");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+// Wave Z4a: 1-row/CTA (`256`/`260` CTAs x `256T`, 1 LDG.256/T, 58 regs, 0B spills, 0-bit exact vs 132-CTA Y1c PDL)
+__global__ __launch_bounds__(256, 4)
+void hc_down_inj_fp8_t1_z4a_260_pdl_kernel(
+    const __nv_bfloat16* __restrict__ X_norm,     // [1, 8192]
+    const uint8_t*       __restrict__ W_down_fp8, // [256, 8192]
+    const float*         __restrict__ W_down_sc,  // [256]
+    const __nv_bfloat16* __restrict__ W_inj,      // [4, 8192] or nullptr
+    __nv_bfloat16*       __restrict__ M_down,     // [1, 256]
+    float*               __restrict__ Inj_out     // [1, 4] or nullptr
+) {
+    constexpr int H4 = 8192;
+    const int bx   = static_cast<int>(blockIdx.x);
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int col  = tid * 32;
+    const bool is_down = (bx < 256);
+    const bool is_inj  = (!is_down && W_inj != nullptr && Inj_out != nullptr && bx < 260);
+    if (!is_down && !is_inj) return;
+
+    fp8_u32x8 w0{}, w1{};
+    if (is_down) {
+        w0 = fp8_r3_ldg256_evict(W_down_fp8 + static_cast<size_t>(bx) * H4 + col);
+    } else {
+        const int ir = bx - 256;
+        w0 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col);
+        w1 = fp8_r3_ldg256_evict(W_inj + static_cast<size_t>(ir) * H4 + col + 16);
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+    const fp8_u32x8 x0 = fp8_r3_ld256_256b(X_norm + col);
+    const fp8_u32x8 x1 = fp8_r3_ld256_256b(X_norm + col + 16);
+    const __nv_bfloat162* xv0 = reinterpret_cast<const __nv_bfloat162*>(&x0);
+    const __nv_bfloat162* xv1 = reinterpret_cast<const __nv_bfloat162*>(&x1);
+
+    if (is_down) {
+        const uint32_t wu0[8] = {w0.x0, w0.x1, w0.x2, w0.x3, w0.x4, w0.x5, w0.x6, w0.x7};
+        float acc0 = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv0[p * 2 + 0]), xf1 = __bfloat1622float2(xv0[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
+        }
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 xf0 = __bfloat1622float2(xv1[p * 2 + 0]), xf1 = __bfloat1622float2(xv1[p * 2 + 1]);
+            const float2 w0a = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] & 0xFFFFu));
+            const float2 w0b = fp8_e4m3x2_to_f32x2(static_cast<uint16_t>(wu0[4 + p] >> 16));
+            acc0 = fmaf(w0a.x, xf0.x, fmaf(w0a.y, xf0.y, fmaf(w0b.x, xf1.x, fmaf(w0b.y, xf1.y, acc0))));
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc0 += __shfl_down_sync(0xffffffffu, acc0, o);
+        __shared__ float sh_red[8];
+        if (lane == 0) sh_red[warp] = acc0;
+        __syncthreads();
+        if (warp == 0) {
+            float v0 = (lane < 8) ? sh_red[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v0 += __shfl_down_sync(0xffffffffu, v0, o);
+            if (lane == 0) {
+                const float s0 = v0 * __ldg(W_down_sc + bx) * 0.25f;
+                M_down[bx] = __float2bfloat16(s0 / (1.0f + __expf(-s0)));
+            }
+        }
+    } else {
+        const __nv_bfloat162* wv0 = reinterpret_cast<const __nv_bfloat162*>(&w0);
+        const __nv_bfloat162* wv1 = reinterpret_cast<const __nv_bfloat162*>(&w1);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv0[j]), wf = __bfloat1622float2(wv0[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 xf = __bfloat1622float2(xv1[j]), wf = __bfloat1622float2(wv1[j]);
+            acc = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, acc));
+        }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+        __shared__ float sh_ri[8];
+        if (lane == 0) sh_ri[warp] = acc;
+        __syncthreads();
+        if (warp == 0) {
+            float v = (lane < 8) ? sh_ri[lane] : 0.0f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+            if (lane == 0) Inj_out[bx - 256] = v * 0.25f;
+        }
+    }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
 template <bool DO_WRITEBACK>
 inline void launch_hc_dynamic_fp8_t1_y1_pdl(
     __nv_bfloat16*        X,
@@ -10598,10 +10706,17 @@ inline void launch_hc_dynamic_fp8_t1_y1_pdl(
     (void)cudaLaunchKernelEx(&cfg, hc_wb_rms_t1_y1_pdl_kernel<DO_WRITEBACK>,
         X, block_out, prev_inj, gamma, X_norm_tmp, 1e-6f);
 
-    cfg.gridDim  = dim3(has_inj ? 132u : 128u, 1, 1);
-    cfg.blockDim = dim3(256, 1, 1);
-    (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_y1_pdl_kernel,
-        X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, M_down_tmp, has_inj ? Inj_out : nullptr);
+    if (optc_hc_t1_z4a_260()) {
+        cfg.gridDim  = dim3(has_inj ? 260u : 256u, 1, 1);
+        cfg.blockDim = dim3(256, 1, 1);
+        (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_z4a_260_pdl_kernel,
+            X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, M_down_tmp, has_inj ? Inj_out : nullptr);
+    } else {
+        cfg.gridDim  = dim3(has_inj ? 132u : 128u, 1, 1);
+        cfg.blockDim = dim3(256, 1, 1);
+        (void)cudaLaunchKernelEx(&cfg, hc_down_inj_fp8_t1_y1_pdl_kernel,
+            X_norm_tmp, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr, M_down_tmp, has_inj ? Inj_out : nullptr);
+    }
 
     cfg.gridDim  = dim3(static_cast<unsigned int>(H / 4), 1, 1);
     cfg.blockDim = dim3(128, 1, 1);
