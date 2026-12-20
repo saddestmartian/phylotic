@@ -3218,7 +3218,8 @@ inline void launch_dense_swa_attn(
     cudaStream_t stream = nullptr,
     const float* q_gamma = nullptr,
     const float* k_gamma = nullptr,
-    int ring_cap = 0
+    int ring_cap = 0,
+    const float2* rope_cos_sin = nullptr
 ) {
     if (T <= 0) return;
     constexpr int D = kDenseAttnHeadDim;
@@ -3295,12 +3296,30 @@ inline void launch_dense_swa_attn(
                 stream, q_gamma, k_gamma, rcap);
             return;
         }
+        // Wave M4-2a: Split-KV SWA Suffix Prefill TC (`T = 17..128`, `swa_window > 128`, 3-6x faster warm multi-turn suffix!)
+        if (T > 16 && T <= kSwaSuffixM4MaxT && swa_window > 128 && optc_muse_swa_suffix_m4() &&
+            dense_swa_suffix_m4_can_run(Q_scratch, K_ring, V_ring, K_chunk_scratch, V_chunk_scratch,
+                                        Attn_out, T, Hq, Hkv, swa_window)) {
+            launch_dense_swa_suffix_m4(
+                QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch,
+                K_ring, V_ring, Attn_out, pos_ids,
+                T, Hq, Hkv, swa_window, has_gate, rope_theta, qk_scale_factor, eps,
+                stream, q_gamma, k_gamma, rcap, rope_cos_sin);
+            return;
+        }
         // Lock #4: write linear K_chunk/V_chunk first, run prefill reading pre-chunk ring + linear chunk,
         // THEN commit trailing min(T, rcap) tokens into the ring buffer!
         if (use_tc) {
-            dense_attn_prep_swa_vec_kernel<true><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
-                QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch, pos_ids, q_gamma, k_gamma,
-                T, Hq, Hkv, row_stride, rcap, /*direct_ring=*/0, rope_theta, eps);
+            // Wave M4-2b: Cached chunk RoPE (`[T, 64] float2(cos,sin)` computed once across all 39 SWA layers!)
+            if (rope_cos_sin != nullptr && optc_muse_rope_cache()) {
+                launch_dense_attn_prep_swa_vec_cached(
+                    QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch, pos_ids, rope_cos_sin,
+                    q_gamma, k_gamma, T, Hq, Hkv, row_stride, swa_window, /*direct_ring=*/0, eps, stream, rcap);
+            } else {
+                dense_attn_prep_swa_vec_kernel<true><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
+                    QKV_G, Q_scratch, K_chunk_scratch, V_chunk_scratch, pos_ids, q_gamma, k_gamma,
+                    T, Hq, Hkv, row_stride, rcap, /*direct_ring=*/0, rope_theta, eps);
+            }
             if (T <= 32) {
                 const int q_m16_grps = (gqa + 15) >> 4;
                 dense_swa_small_t_tc_kernel<<<dim3(T, Hkv * q_m16_grps), 128, 0, stream>>>(

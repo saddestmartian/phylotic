@@ -42,6 +42,7 @@
 #include "ptx_cache_hints.cuh"
 #include "mxf4_dense_decode_j3.cuh"
 #include "nvfp4_dense_prefill_m2.cuh"
+#include "nvfp4_dense_prefill_m4.cuh"
 #include "nvfp4_dense_t16_m2.cuh"
 
 namespace optc::kernels {
@@ -1196,7 +1197,8 @@ inline void launch_nvfp4_dense_linear(
     uint32_t* splitk_done_ctr = nullptr,
     bool /*bf16_act_prefill*/ = true,
     void*     prequant_scratch = nullptr,
-    size_t    prequant_scratch_bytes = 0
+    size_t    prequant_scratch_bytes = 0,
+    bool      x_is_prequantized = false
 ) {
     if (T <= 0 || N <= 0 || K <= 0) return;
 
@@ -1237,6 +1239,23 @@ inline void launch_nvfp4_dense_linear(
         nvfp4_dense_gemm_fallback_kernel<<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(
             X_bf16, W_q4, W_s1, W_s2, Y_bf16, 1, N, K);
         return;
+    }
+
+    // M4-1a: Blackwell 32B-scale pre-quantized 2-Term `mxf4nvf4.m16n8k64` prefill TC + Split-K (`T > 16`, `K % 128 == 0`)
+    if (T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0) {
+        if (x_is_prequantized) {
+            if (launch_nvfp4_prefill_m4_from_prequant(
+                    W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        } else {
+            if (launch_nvfp4_prefill_m4(
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        }
     }
 
     // M2-1: Blackwell pre-quantized 2-Term `mxf4nvf4.m16n8k64` prefill TC (`T > 16`, `K % 128 == 0`)

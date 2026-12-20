@@ -313,6 +313,133 @@ static __global__ void flush_l2_kernel(uint4* buf, size_t n_u4, uint32_t tag) {
     }
 }
 
+// Fill SWA ring [Hkv, rcap, 128] or linear chunk [T, Hkv, 128] deterministically
+static __global__ void fill_swa_kv_kernel(
+    __nv_bfloat16* K_dst, __nv_bfloat16* V_dst,
+    int n_rows, int Hkv, uint32_t seed, bool ring_layout
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x); // 0..127
+    if (r >= n_rows || h >= Hkv) return;
+
+    const uint32_t key = seed ^ (static_cast<uint32_t>(r) * 73856093u)
+                              ^ (static_cast<uint32_t>(h) * 19349663u)
+                              ^ (static_cast<uint32_t>(d) * 83492791u);
+    float kv = hash_sym(key) + 0.30f * sinf(static_cast<float>((r + h * 7 + d) & 63) * 0.2f);
+    if ((r & 127) == 13) kv += 0.7f * cosf(static_cast<float>(d) * 0.15f);
+    float vv = hash_sym(key ^ 0x517CC1B7u) * (0.5f + 1.2f * fabsf(hash_sym(static_cast<uint32_t>(r) * 1664525u + h)));
+
+    __shared__ float sh_ss[4];
+    float ss = kv * kv;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((d & 31) == 0) sh_ss[d >> 5] = ss;
+    __syncthreads();
+    kv *= rsqrtf((sh_ss[0] + sh_ss[1] + sh_ss[2] + sh_ss[3]) * (1.0f / 128.0f) + 1e-5f);
+
+    const size_t off = ring_layout
+        ? ((static_cast<size_t>(h) * n_rows + r) * 128 + d)
+        : ((static_cast<size_t>(r) * Hkv + h) * 128 + d);
+    K_dst[off] = __float2bfloat16(kv);
+    V_dst[off] = __float2bfloat16(vv);
+}
+
+// Fill QKV_G [T, row_stride] deterministically for M4-2b cached RoPE prep testing
+static __global__ void fill_qkvg_kernel(__nv_bfloat16* QKV_G, int T, int row_stride, uint32_t seed) {
+    const int t = static_cast<int>(blockIdx.y);
+    const int c = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (t >= T || c >= row_stride) return;
+    const uint32_t key = seed ^ (static_cast<uint32_t>(t) * 2654435761u) ^ (static_cast<uint32_t>(c) * 2246822519u);
+    const float v = hash_sym(key) * 1.4f + 0.25f * sinf(static_cast<float>((t + c) & 63) * 0.17f);
+    QKV_G[static_cast<size_t>(t) * row_stride + c] = __float2bfloat16(v);
+}
+
+// Exact FP32 GPU Reference Kernel for SWA (ring + chunk, arbitrary ring_cap, causal + inclusive window)
+static __global__ void exact_fp32_swa_ref_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const __nv_bfloat16* __restrict__ K_ring,
+    const __nv_bfloat16* __restrict__ V_ring,
+    const __nv_bfloat16* __restrict__ K_chunk,
+    const __nv_bfloat16* __restrict__ V_chunk,
+    const __nv_bfloat16* __restrict__ Gate_src,
+    const int32_t*       __restrict__ pos_ids,
+    float*               __restrict__ Out_f32,
+    int T, int Hq, int Hkv, int swa_window, int rcap,
+    int gate_row_stride, int gate_col_offset, float scale
+) {
+    const int t    = static_cast<int>(blockIdx.x);
+    const int hq   = static_cast<int>(blockIdx.y) * 4 + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    if (t >= T || hq >= Hq) return;
+
+    const int gqa = Hq / Hkv;
+    const int hkv = hq / gqa;
+    const int d0  = lane * 4;
+    const int chunk_start_pos = pos_ids[0];
+    const int q_pos           = pos_ids[t];
+    const int kv_beg          = max(0, q_pos - (swa_window - 1));
+
+    const uint2 qraw = *reinterpret_cast<const uint2*>(Q + (static_cast<size_t>(t) * Hq + hq) * 128 + d0);
+    const auto* qv   = reinterpret_cast<const __nv_bfloat162*>(&qraw);
+    const float2 q0  = __bfloat1622float2(qv[0]);
+    const float2 q1  = __bfloat1622float2(qv[1]);
+    const float qf[4] = {q0.x, q0.y, q1.x, q1.y};
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int p = kv_beg; p <= q_pos; ++p) {
+        uint2 kr, vr;
+        if (p < chunk_start_pos) {
+            const int slot = ((rcap & (rcap - 1)) == 0) ? (p & (rcap - 1)) : (p % rcap);
+            const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * 128 + d0;
+            kr = *reinterpret_cast<const uint2*>(K_ring + off);
+            vr = *reinterpret_cast<const uint2*>(V_ring + off);
+        } else {
+            const int c_idx = p - chunk_start_pos;
+            const size_t off = (static_cast<size_t>(c_idx) * Hkv + hkv) * 128 + d0;
+            kr = *reinterpret_cast<const uint2*>(K_chunk + off);
+            vr = *reinterpret_cast<const uint2*>(V_chunk + off);
+        }
+        const auto* kb = reinterpret_cast<const __nv_bfloat162*>(&kr);
+        const auto* vb = reinterpret_cast<const __nv_bfloat162*>(&vr);
+        const float2 k0 = __bfloat1622float2(kb[0]), k1 = __bfloat1622float2(kb[1]);
+        const float2 v0 = __bfloat1622float2(vb[0]), v1 = __bfloat1622float2(vb[1]);
+        float dot = fmaf(qf[0], k0.x, fmaf(qf[1], k0.y, fmaf(qf[2], k1.x, qf[3] * k1.y)));
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+        dot *= scale;
+        const float m_new = fmaxf(m_i, dot);
+        const float al    = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+        const float w     = expf(dot - m_new);
+        o[0] = fmaf(w, v0.x, o[0] * al);
+        o[1] = fmaf(w, v0.y, o[1] * al);
+        o[2] = fmaf(w, v1.x, o[2] * al);
+        o[3] = fmaf(w, v1.y, o[3] * al);
+        l_i = l_i * al + w;
+        m_i = m_new;
+    }
+
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) o[i] *= inv_l;
+    if (Gate_src != nullptr) {
+        const uint2 graw = *reinterpret_cast<const uint2*>(
+            Gate_src + static_cast<size_t>(t) * gate_row_stride + gate_col_offset + static_cast<size_t>(hq) * 128 + d0);
+        const auto* gb  = reinterpret_cast<const __nv_bfloat162*>(&graw);
+        const float2 g0 = __bfloat1622float2(gb[0]);
+        const float2 g1 = __bfloat1622float2(gb[1]);
+        o[0] *= 1.0f / (1.0f + expf(-g0.x));
+        o[1] *= 1.0f / (1.0f + expf(-g0.y));
+        o[2] *= 1.0f / (1.0f + expf(-g1.x));
+        o[3] *= 1.0f / (1.0f + expf(-g1.y));
+    }
+    *reinterpret_cast<float4*>(Out_f32 + (static_cast<size_t>(t) * Hq + hq) * 128 + d0) =
+        make_float4(o[0], o[1], o[2], o[3]);
+}
+
 struct ParityStats {
     double rel_l2 = 0.0;
     double cos    = 0.0;
@@ -889,9 +1016,9 @@ int main() {
         {"120K T=16  (DFlash-2)",  122879,   16, 21},
     };
 
-    printf("\n%-25s | %-4s | %10s | %10s | %8s | %10s | %10s\n",
-           "Workload", "Mode", "M2 (us/L)", "M3 (us/L)", "Speedup", "M2 13L ms", "M3 13L ms");
-    printf("--------------------------+------+------------+------------+----------+------------+-----------\n");
+    printf("\n%-25s | %-4s | %10s | %10s | %10s | %8s | %8s\n",
+           "Workload", "Mode", "M2 (us/L)", "M3 (us/L)", "M4 (us/L)", "M4/M2", "M4/M3");
+    printf("--------------------------+------+------------+------------+------------+----------+---------\n");
 
     for (const auto& bc : bcases) {
         std::vector<int32_t> h_pos(bc.T);
@@ -910,6 +1037,7 @@ int main() {
                     bc.T, Hq_main, Hkv_main, gate_stride_main, scale, st);
             }, 3, bc.iters);
 
+            optc_set_muse_global_prefill_m4(false);
             const double m3_us = bench_cold_l2([&]() {
                 launch_wave_m3(
                     mode, d_Q, d_Gate, d_K_bf16, d_V_bf16, kv_q, kv_s,
@@ -918,10 +1046,418 @@ int main() {
                     d_m3_scratch, m3_scratch_bytes, st, gate_stride_main);
             }, 3, bc.iters);
 
-            printf("%-25s | %-4s | %10.1f | %10.1f | %7.2fx | %10.2f | %10.2f\n",
-                   bc.label, mode_name(mode), m2_us, m3_us, m2_us / m3_us,
-                   m2_us * 13.0 / 1000.0, m3_us * 13.0 / 1000.0);
+            optc_set_muse_global_prefill_m4(true);
+            const double m4_us = bench_cold_l2([&]() {
+                launch_wave_m3(
+                    mode, d_Q, d_Gate, d_K_bf16, d_V_bf16, kv_q, kv_s,
+                    d_page_table, d_pos_ids, d_Out_m3,
+                    bc.T, Hq_main, Hkv_main, scale, max_sp,
+                    d_m3_scratch, m3_scratch_bytes, st, gate_stride_main);
+            }, 3, bc.iters);
+
+            printf("%-25s | %-4s | %10.1f | %10.1f | %10.1f | %7.2fx | %7.2fx\n",
+                   bc.label, mode_name(mode), m2_us, m3_us, m4_us, m2_us / m4_us, m3_us / m4_us);
         }
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. Wave M4-2a (`OPTC_MUSE_SWA_SUFFIX_M4=1`): Split-KV SWA Suffix (`T=17..128`)
+    //    Exactness vs FP32 ref (W=2048, ring_cap=W & W+16, muse_mini 4Q/2KV W=16 & 32, ungated),
+    //    10x CUDA Graph diff_bits == 0, and Cold-L2 A/B vs Wave M3 SWA prefill!
+    // ------------------------------------------------------------------------
+    printf("\n[5/6] Wave M4-2a Split-KV SWA Suffix (T=17..128) Verification & Cold-L2 A/B...\n");
+    {
+        const int W_main = 2048;
+        const int rcap_max = W_main + 16; // 2064
+        __nv_bfloat16 *d_K_ring = nullptr, *d_V_ring = nullptr;
+        __nv_bfloat16 *d_K_chunk = nullptr, *d_V_chunk = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_K_ring,  static_cast<size_t>(Hkv_main) * rcap_max * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_V_ring,  static_cast<size_t>(Hkv_main) * rcap_max * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_K_chunk, static_cast<size_t>(max_T)    * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_V_chunk, static_cast<size_t>(max_T)    * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+
+        fill_swa_kv_kernel<<<dim3(rcap_max, Hkv_main), 128, 0, st>>>(d_K_ring, d_V_ring, rcap_max, Hkv_main, 0x24681357u, true);
+        fill_swa_kv_kernel<<<dim3(max_T, Hkv_main), 128, 0, st>>>(d_K_chunk, d_V_chunk, max_T, Hkv_main, 0x97531864u, false);
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        const int swa_Ts[]    = {17, 27, 46, 96, 128};
+        const int swa_pos[]   = {45, 511, 2048, 64092};
+        const int swa_rcaps[] = {W_main, W_main + 16};
+        double worst_swa_rel = 0.0, worst_swa_cos = 1.0;
+        int swa_cases = 0;
+
+        for (int rcap : swa_rcaps) {
+            for (int p_end : swa_pos) {
+                for (int T : swa_Ts) {
+                    const int eff_end = std::max(p_end, T - 1);
+                    const int start_p = eff_end - T + 1;
+                    std::vector<int32_t> h_pos(T);
+                    for (int i = 0; i < T; ++i) h_pos[i] = start_p + i;
+                    CHECK_CUDA(cudaMemcpyAsync(d_pos_ids, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+
+                    CHECK(dense_swa_suffix_m4_can_run(d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Out_m3,
+                                                      T, Hq_main, Hkv_main, W_main), "M4-2a can_run failed");
+                    launch_dense_swa_suffix_m4_attn(
+                        d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m3, d_pos_ids,
+                        T, Hq_main, Hkv_main, W_main, gate_stride_main, 0, scale, st, rcap);
+                    exact_fp32_swa_ref_kernel<<<dim3(T, (Hq_main + 3) / 4), 128, 0, st>>>(
+                        d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_pos_ids, d_Ref_f32,
+                        T, Hq_main, Hkv_main, W_main, rcap, gate_stride_main, 0, scale);
+                    CHECK_CUDA(cudaStreamSynchronize(st));
+
+                    const size_t n_out = static_cast<size_t>(T) * Hq_main * 128;
+                    std::vector<__nv_bfloat16> h_m4(n_out);
+                    std::vector<float> h_ref(n_out);
+                    CHECK_CUDA(cudaMemcpy(h_m4.data(),  d_Out_m3,  n_out * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(h_ref.data(), d_Ref_f32, n_out * sizeof(float),         cudaMemcpyDeviceToHost));
+                    const ParityStats sr = compare_bf16_vs_f32(h_m4, h_ref);
+                    worst_swa_rel = std::max(worst_swa_rel, sr.rel_l2);
+                    worst_swa_cos = std::min(worst_swa_cos, sr.cos);
+                    ++swa_cases;
+                    CHECK(sr.n_bad == 0 && sr.rel_l2 < 0.005 && sr.cos > 0.99998,
+                          "M4-2a SWA suffix failed rcap=%d pos=%d T=%d: rel=%.6f cos=%.7f bad=%d",
+                          rcap, eff_end, T, sr.rel_l2, sr.cos, sr.n_bad);
+                }
+            }
+        }
+        printf("  [PASS] M4-2a SWA suffix %d cases (rcap={2048,2064} x pos={45..64092} x T={17..128}): worst rel_L2=%.6f cos=%.7f\n",
+               swa_cases, worst_swa_rel, worst_swa_cos);
+
+        // Ungated check (Gate == nullptr) at T=46, pos=64092, rcap=2064
+        {
+            const int T = 46;
+            std::vector<int32_t> h_pos(T);
+            for (int i = 0; i < T; ++i) h_pos[i] = 64092 - T + 1 + i;
+            CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+            launch_dense_swa_suffix_m4_attn(
+                d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, nullptr, d_Out_m3, d_pos_ids,
+                T, Hq_main, Hkv_main, W_main, 0, 0, scale, st, W_main + 16);
+            exact_fp32_swa_ref_kernel<<<dim3(T, (Hq_main + 3) / 4), 128, 0, st>>>(
+                d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, nullptr, d_pos_ids, d_Ref_f32,
+                T, Hq_main, Hkv_main, W_main, W_main + 16, 0, 0, scale);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            const size_t n_out = static_cast<size_t>(T) * Hq_main * 128;
+            std::vector<__nv_bfloat16> h_m4(n_out);
+            std::vector<float> h_ref(n_out);
+            CHECK_CUDA(cudaMemcpy(h_m4.data(),  d_Out_m3,  n_out * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_ref.data(), d_Ref_f32, n_out * sizeof(float),         cudaMemcpyDeviceToHost));
+            const ParityStats sr = compare_bf16_vs_f32(h_m4, h_ref);
+            CHECK(sr.n_bad == 0 && sr.rel_l2 < 0.005 && sr.cos > 0.99998, "M4-2a ungated failed rel=%.6f", sr.rel_l2);
+        }
+
+        // muse_mini guard (4Q/2KV gqa=2, W=16, rcap={16, 32} AND W=256, rcap={256, 272})
+        {
+            const int Hq_m = 4, Hkv_m = 2, g_str_m = Hq_m * 128;
+            fill_q_gate_kernel<<<dim3(128, Hq_m), 128, 0, st>>>(d_Q, d_Gate, 128, Hq_m, g_str_m, 0x55AA1234u);
+            const int mini_Ws[] = {16, 256};
+            for (int Wm : mini_Ws) {
+                const int rcaps_m[] = {Wm, Wm + 16};
+                for (int rcap : rcaps_m) {
+                    for (int T : swa_Ts) {
+                        std::vector<int32_t> h_pos(T);
+                        for (int i = 0; i < T; ++i) h_pos[i] = 1024 - T + 1 + i;
+                        CHECK_CUDA(cudaMemcpyAsync(d_pos_ids, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+                        launch_dense_swa_suffix_m4_attn(
+                            d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m3, d_pos_ids,
+                            T, Hq_m, Hkv_m, Wm, g_str_m, 0, scale, st, rcap);
+                        exact_fp32_swa_ref_kernel<<<dim3(T, 1), 128, 0, st>>>(
+                            d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_pos_ids, d_Ref_f32,
+                            T, Hq_m, Hkv_m, Wm, rcap, g_str_m, 0, scale);
+                        CHECK_CUDA(cudaStreamSynchronize(st));
+                        const size_t n_out = static_cast<size_t>(T) * Hq_m * 128;
+                        std::vector<__nv_bfloat16> h_m4(n_out);
+                        std::vector<float> h_ref(n_out);
+                        CHECK_CUDA(cudaMemcpy(h_m4.data(),  d_Out_m3,  n_out * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                        CHECK_CUDA(cudaMemcpy(h_ref.data(), d_Ref_f32, n_out * sizeof(float),         cudaMemcpyDeviceToHost));
+                        const ParityStats sr = compare_bf16_vs_f32(h_m4, h_ref);
+                        CHECK(sr.n_bad == 0 && sr.rel_l2 < 0.005 && sr.cos > 0.99998,
+                              "muse_mini M4-2a W=%d rcap=%d T=%d failed: rel=%.6f cos=%.7f", Wm, rcap, T, sr.rel_l2, sr.cos);
+                    }
+                }
+            }
+            fill_q_gate_kernel<<<dim3(max_T, Hq_main), 128, 0, st>>>(d_Q, d_Gate, max_T, Hq_main, gate_stride_main, 0xCAFEBABEu);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            printf("  [PASS] M4-2a muse_mini (4Q/2KV, W={16,256}, rcap={W,W+16}, T={17..128}) & ungated passed!\n");
+        }
+
+        // 10x CUDA Graph determinism for M4-2a
+        {
+            const int gTs[] = {17, 46, 128};
+            for (int rcap : swa_rcaps) {
+                for (int T : gTs) {
+                    std::vector<int32_t> h_pos(T);
+                    for (int i = 0; i < T; ++i) h_pos[i] = 64092 - T + 1 + i;
+                    CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+                    cudaGraph_t graph = nullptr;
+                    cudaGraphExec_t exec = nullptr;
+                    CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                    launch_dense_swa_suffix_m4_attn(
+                        d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m3, d_pos_ids,
+                        T, Hq_main, Hkv_main, W_main, gate_stride_main, 0, scale, st, rcap);
+                    CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+                    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                    const size_t n_bytes = static_cast<size_t>(T) * Hq_main * 128 * sizeof(__nv_bfloat16);
+                    std::vector<uint8_t> ref_b(n_bytes), cur_b(n_bytes);
+                    for (int rep = 0; rep < 10; ++rep) {
+                        CHECK_CUDA(cudaMemsetAsync(d_Out_m3, 0, n_bytes, st));
+                        CHECK_CUDA(cudaGraphLaunch(exec, st));
+                        CHECK_CUDA(cudaStreamSynchronize(st));
+                        CHECK_CUDA(cudaMemcpy(cur_b.data(), d_Out_m3, n_bytes, cudaMemcpyDeviceToHost));
+                        if (rep == 0) ref_b = cur_b;
+                        else CHECK(std::memcmp(ref_b.data(), cur_b.data(), n_bytes) == 0,
+                                   "M4-2a 10x Graph diff_bits != 0 for T=%d rcap=%d rep=%d", T, rcap, rep);
+                    }
+                    CHECK_CUDA(cudaGraphExecDestroy(exec));
+                    CHECK_CUDA(cudaGraphDestroy(graph));
+                }
+            }
+            printf("  [PASS] M4-2a 10x CUDA Graph diff_bits == 0 (T={17,46,128} x rcap={2048,2064})\n");
+        }
+
+        // Cold-L2 A/B Benchmark: M3 SWA prefill vs M4-2a Split-KV SWA Suffix (W=2048, rcap=2064, pos=64092)
+        printf("\n  %-20s | %10s | %10s | %8s | %10s | %10s\n",
+               "SWA Suffix Workload", "M3 (us/L)", "M4 (us/L)", "Speedup", "M3 39L ms", "M4 39L ms");
+        printf("  ---------------------+------------+------------+----------+------------+-----------\n");
+        const int gqa_main = Hq_main / Hkv_main;
+        for (int T : swa_Ts) {
+            std::vector<int32_t> h_pos(T);
+            for (int i = 0; i < T; ++i) h_pos[i] = 64092 - T + 1 + i;
+            CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+            const int rcap = W_main + 16;
+
+            const double m3_swa_us = bench_cold_l2([&]() {
+                if (T <= 32) {
+                    const int q_m16_grps = (gqa_main + 15) >> 4;
+                    dense_swa_small_t_tc_kernel<<<dim3(T, Hkv_main * q_m16_grps), 128, 0, st>>>(
+                        d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m2, d_pos_ids,
+                        T, Hq_main, Hkv_main, W_main, gate_stride_main, 0, scale, rcap);
+                } else {
+                    const int q_blks = (T * gqa_main + 63) / 64;
+                    dense_swa_prefill_tc_kernel<<<dim3(q_blks, Hkv_main), 128, 0, st>>>(
+                        d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m2, d_pos_ids,
+                        T, Hq_main, Hkv_main, W_main, gate_stride_main, 0, scale, rcap);
+                }
+            }, 5, 25);
+
+            const double m4_swa_us = bench_cold_l2([&]() {
+                launch_dense_swa_suffix_m4_attn(
+                    d_Q, d_K_ring, d_V_ring, d_K_chunk, d_V_chunk, d_Gate, d_Out_m3, d_pos_ids,
+                    T, Hq_main, Hkv_main, W_main, gate_stride_main, 0, scale, st, rcap);
+            }, 5, 25);
+
+            printf("  64K T=%-3d (W=2048)   | %10.1f | %10.1f | %7.2fx | %10.2f | %10.2f\n",
+                   T, m3_swa_us, m4_swa_us, m3_swa_us / m4_swa_us,
+                   m3_swa_us * 39.0 / 1000.0, m4_swa_us * 39.0 / 1000.0);
+        }
+
+        // ------------------------------------------------------------------------
+        // 6. Wave M4-2b (`OPTC_MUSE_ROPE_CACHE=1`): Per-Chunk Cached NeoX RoPE
+        //    Exactness (`rel_L2 < 1e-6`), 10x Graph `diff_bits == 0`, & Cold-L2 A/B (T=1024 x 39L)!
+        // ------------------------------------------------------------------------
+        printf("\n[6/6] Wave M4-2b Cached RoPE Verification & Cold-L2 A/B...\n");
+        const float rope_theta = 500000.0f;
+        const float eps = 1e-5f;
+        const int row_stride_qkvg = 2 * Hq_main * 128 + 2 * Hkv_main * 128;
+        __nv_bfloat16* d_QKV_G = nullptr;
+        __nv_bfloat16 *d_Q_ref = nullptr, *d_K_ref = nullptr, *d_V_ref = nullptr;
+        __nv_bfloat16 *d_Q_cch = nullptr, *d_K_cch = nullptr, *d_V_cch = nullptr;
+        float2* d_rope_cs = nullptr;
+        float *d_qg = nullptr, *d_kg = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_QKV_G,   static_cast<size_t>(max_T) * row_stride_qkvg * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_Q_ref,   static_cast<size_t>(max_T) * Hq_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_K_ref,   static_cast<size_t>(max_T) * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_V_ref,   static_cast<size_t>(max_T) * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_Q_cch,   static_cast<size_t>(max_T) * Hq_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_K_cch,   static_cast<size_t>(max_T) * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_V_cch,   static_cast<size_t>(max_T) * Hkv_main * 128 * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_rope_cs, dense_rope_cache_bytes(max_T)));
+        CHECK_CUDA(cudaMalloc(&d_qg,      128 * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_kg,      128 * sizeof(float)));
+
+        fill_qkvg_kernel<<<dim3((row_stride_qkvg + 255) / 256, max_T), 256, 0, st>>>(d_QKV_G, max_T, row_stride_qkvg, 0x778899AAu);
+        std::vector<float> h_qg(128), h_kg(128);
+        for (int i = 0; i < 128; ++i) {
+            h_qg[i] = 0.8f + 0.4f * std::sin(i * 0.13f);
+            h_kg[i] = 0.9f + 0.3f * std::cos(i * 0.11f);
+        }
+        CHECK_CUDA(cudaMemcpy(d_qg, h_qg.data(), 128 * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_kg, h_kg.data(), 128 * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+
+        // 6a. Exactness of precomputed rope_cos_sin vs host FP64 pow() reference across pos up to 120K
+        {
+            const int T_chk = 1024;
+            std::vector<int32_t> h_pos(T_chk);
+            for (int i = 0; i < T_chk; ++i) h_pos[i] = (i < 512) ? i : (120000 + i);
+            CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pos.data(), T_chk * sizeof(int32_t), cudaMemcpyHostToDevice));
+            launch_dense_precompute_rope_chunk(d_pos_ids, d_rope_cs, T_chk, rope_theta, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+
+            std::vector<float2> h_cs(static_cast<size_t>(T_chk) * 64);
+            CHECK_CUDA(cudaMemcpy(h_cs.data(), d_rope_cs, h_cs.size() * sizeof(float2), cudaMemcpyDeviceToHost));
+            double num = 0.0, den = 0.0;
+            constexpr double kTwoPi    = 6.283185307179586476925286766559;
+            constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
+            for (int t = 0; t < T_chk; ++t) {
+                for (int p = 0; p < 64; ++p) {
+                    const double freq = std::pow(static_cast<double>(rope_theta), -static_cast<double>(2 * p) / 128.0);
+                    double ang = static_cast<double>(h_pos[t]) * freq;
+                    ang -= std::floor(ang * kInvTwoPi) * kTwoPi;
+                    const double rc = std::cos(ang);
+                    const double rs = std::sin(ang);
+                    const float2 got = h_cs[static_cast<size_t>(t) * 64 + p];
+                    num += (got.x - rc) * (got.x - rc) + (got.y - rs) * (got.y - rs);
+                    den += rc * rc + rs * rs;
+                }
+            }
+            const double rel_cs = std::sqrt(num / den);
+            CHECK(rel_cs < 1e-6, "M4-2b rope_cos_sin FP64 parity failed: rel_L2=%.9e", rel_cs);
+            printf("  [PASS] M4-2b rope_cos_sin vs host FP64 pow() (pos=0..121023): rel_L2=%.3e (< 1e-6)\n", rel_cs);
+
+            // 6b. Exactness of launch_dense_attn_prep_swa_vec_cached vs dense_attn_prep_swa_vec_kernel<true>
+            //     across direct_ring={0,1}, rcap={2048,2064}, scaleless & weighted!
+            const int prep_h_blks = (Hq_main + Hkv_main + 3) / 4;
+            for (int weighted = 0; weighted <= 1; ++weighted) {
+                const float* qg = weighted ? d_qg : nullptr;
+                const float* kg = weighted ? d_kg : nullptr;
+                // Linear chunk (direct_ring = 0)
+                dense_attn_prep_swa_vec_kernel<true><<<dim3(T_chk, prep_h_blks), 128, 0, st>>>(
+                    d_QKV_G, d_Q_ref, d_K_ref, d_V_ref, d_pos_ids, qg, kg,
+                    T_chk, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/0, rope_theta, eps);
+                launch_dense_attn_prep_swa_vec_cached(
+                    d_QKV_G, d_Q_cch, d_K_cch, d_V_cch, d_pos_ids, d_rope_cs, qg, kg,
+                    T_chk, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/0, eps, st, W_main);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                const size_t nq = static_cast<size_t>(T_chk) * Hq_main * 128;
+                const size_t nk = static_cast<size_t>(T_chk) * Hkv_main * 128;
+                std::vector<__nv_bfloat16> hqr(nq), hqc(nq), hkr(nk), hkc(nk), hvr(nk), hvc(nk);
+                CHECK_CUDA(cudaMemcpy(hqr.data(), d_Q_ref, nq * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hqc.data(), d_Q_cch, nq * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hkr.data(), d_K_ref, nk * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hkc.data(), d_K_cch, nk * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hvr.data(), d_V_ref, nk * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hvc.data(), d_V_cch, nk * 2, cudaMemcpyDeviceToHost));
+                const ParityStats sq = compare_bf16_vs_bf16(hqc, hqr);
+                const ParityStats sk = compare_bf16_vs_bf16(hkc, hkr);
+                const ParityStats sv = compare_bf16_vs_bf16(hvc, hvr);
+                CHECK(sq.n_bad == 0 && sq.rel_l2 < 1e-4 && sk.n_bad == 0 && sk.rel_l2 < 1e-4 && sv.rel_l2 == 0.0,
+                      "M4-2b prep linear weighted=%d failed: Q=%.6e K=%.6e V=%.6e", weighted, sq.rel_l2, sk.rel_l2, sv.rel_l2);
+            }
+            // Direct ring (direct_ring = 1) with ring_cap = W + 16 (2064)
+            {
+                const int T_dr = 46;
+                const int rcap = W_main + 16;
+                std::vector<int32_t> h_pdr(T_dr);
+                for (int i = 0; i < T_dr; ++i) h_pdr[i] = 64092 + i;
+                CHECK_CUDA(cudaMemcpy(d_pos_ids, h_pdr.data(), T_dr * sizeof(int32_t), cudaMemcpyHostToDevice));
+                launch_dense_precompute_rope_chunk(d_pos_ids, d_rope_cs, T_dr, rope_theta, st);
+
+                __nv_bfloat16 *d_Kr2 = nullptr, *d_Vr2 = nullptr;
+                CHECK_CUDA(cudaMalloc(&d_Kr2, static_cast<size_t>(Hkv_main) * rcap * 128 * 2));
+                CHECK_CUDA(cudaMalloc(&d_Vr2, static_cast<size_t>(Hkv_main) * rcap * 128 * 2));
+                CHECK_CUDA(cudaMemsetAsync(d_K_ring, 0, static_cast<size_t>(Hkv_main) * rcap * 128 * 2, st));
+                CHECK_CUDA(cudaMemsetAsync(d_V_ring, 0, static_cast<size_t>(Hkv_main) * rcap * 128 * 2, st));
+                CHECK_CUDA(cudaMemsetAsync(d_Kr2,    0, static_cast<size_t>(Hkv_main) * rcap * 128 * 2, st));
+                CHECK_CUDA(cudaMemsetAsync(d_Vr2,    0, static_cast<size_t>(Hkv_main) * rcap * 128 * 2, st));
+
+                dense_attn_prep_swa_vec_kernel<true><<<dim3(T_dr, prep_h_blks), 128, 0, st>>>(
+                    d_QKV_G, d_Q_ref, d_K_ring, d_V_ring, d_pos_ids, nullptr, nullptr,
+                    T_dr, Hq_main, Hkv_main, row_stride_qkvg, rcap, /*direct_ring=*/1, rope_theta, eps);
+                launch_dense_attn_prep_swa_vec_cached(
+                    d_QKV_G, d_Q_cch, d_Kr2, d_Vr2, d_pos_ids, d_rope_cs, nullptr, nullptr,
+                    T_dr, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/1, eps, st, rcap);
+                CHECK_CUDA(cudaStreamSynchronize(st));
+
+                const size_t nr = static_cast<size_t>(Hkv_main) * rcap * 128;
+                std::vector<__nv_bfloat16> hk1(nr), hk2(nr), hv1(nr), hv2(nr);
+                CHECK_CUDA(cudaMemcpy(hk1.data(), d_K_ring, nr * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hk2.data(), d_Kr2,    nr * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hv1.data(), d_V_ring, nr * 2, cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(hv2.data(), d_Vr2,    nr * 2, cudaMemcpyDeviceToHost));
+                const ParityStats sk = compare_bf16_vs_bf16(hk2, hk1);
+                const ParityStats sv = compare_bf16_vs_bf16(hv2, hv1);
+                CHECK(sk.n_bad == 0 && sk.rel_l2 < 1e-4 && sv.rel_l2 == 0.0,
+                      "M4-2b direct_ring rcap=2064 failed: K=%.6e V=%.6e", sk.rel_l2, sv.rel_l2);
+                CHECK_CUDA(cudaFree(d_Kr2));
+                CHECK_CUDA(cudaFree(d_Vr2));
+            }
+            printf("  [PASS] M4-2b cached SWA prep exact parity (linear, direct_ring rcap=2064, scaleless & weighted) passed!\n");
+
+            // 6c. 10x CUDA Graph determinism
+            {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                launch_dense_precompute_rope_chunk(d_pos_ids, d_rope_cs, T_chk, rope_theta, st);
+                launch_dense_attn_prep_swa_vec_cached(
+                    d_QKV_G, d_Q_cch, d_K_cch, d_V_cch, d_pos_ids, d_rope_cs, nullptr, nullptr,
+                    T_chk, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/0, eps, st, W_main);
+                CHECK_CUDA(cudaStreamEndCapture(st, &graph));
+                CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                const size_t n_bytes = static_cast<size_t>(T_chk) * Hq_main * 128 * 2;
+                std::vector<uint8_t> ref_b(n_bytes), cur_b(n_bytes);
+                for (int rep = 0; rep < 10; ++rep) {
+                    CHECK_CUDA(cudaMemsetAsync(d_Q_cch, 0, n_bytes, st));
+                    CHECK_CUDA(cudaGraphLaunch(exec, st));
+                    CHECK_CUDA(cudaStreamSynchronize(st));
+                    CHECK_CUDA(cudaMemcpy(cur_b.data(), d_Q_cch, n_bytes, cudaMemcpyDeviceToHost));
+                    if (rep == 0) ref_b = cur_b;
+                    else CHECK(std::memcmp(ref_b.data(), cur_b.data(), n_bytes) == 0,
+                               "M4-2b 10x Graph diff_bits != 0 at rep=%d", rep);
+                }
+                CHECK_CUDA(cudaGraphExecDestroy(exec));
+                CHECK_CUDA(cudaGraphDestroy(graph));
+                printf("  [PASS] M4-2b 10x CUDA Graph diff_bits == 0 (T=1024)\n");
+            }
+
+            // 6d. Cold-L2 A/B Benchmark at T=1024 (1 chunk = 39 SWA layers; 64 chunks = 64K prefill!)
+            {
+                const int prep_h_blks = (Hq_main + Hkv_main + 3) / 4;
+                const double precomp_us = bench_cold_l2([&]() {
+                    launch_dense_precompute_rope_chunk(d_pos_ids, d_rope_cs, 1024, rope_theta, st);
+                }, 5, 25);
+
+                const double m3_39l_us = bench_cold_l2([&]() {
+                    for (int l = 0; l < 39; ++l) {
+                        dense_attn_prep_swa_vec_kernel<true><<<dim3(1024, prep_h_blks), 128, 0, st>>>(
+                            d_QKV_G, d_Q_ref, d_K_ref, d_V_ref, d_pos_ids, nullptr, nullptr,
+                            1024, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/0, rope_theta, eps);
+                    }
+                }, 3, 15);
+
+                const double m4_39l_us = bench_cold_l2([&]() {
+                    launch_dense_precompute_rope_chunk(d_pos_ids, d_rope_cs, 1024, rope_theta, st);
+                    for (int l = 0; l < 39; ++l) {
+                        launch_dense_attn_prep_swa_vec_cached(
+                            d_QKV_G, d_Q_cch, d_K_cch, d_V_cch, d_pos_ids, d_rope_cs, nullptr, nullptr,
+                            1024, Hq_main, Hkv_main, row_stride_qkvg, W_main, /*direct_ring=*/0, eps, st, W_main);
+                    }
+                }, 3, 15);
+
+                printf("\n  M4-2b Cached RoPE A/B (T=1024, 39 SWA layers, Cold-L2):\n");
+                printf("    precompute_rope_chunk(T=1024): %.2f us\n", precomp_us);
+                printf("    39L SWA prep: M3 = %.1f us (%.1f ms @ 64K) -> M4 = %.1f us (%.1f ms @ 64K) | Speedup = %.2fx\n",
+                       m3_39l_us, m3_39l_us * 64.0 / 1000.0,
+                       m4_39l_us, m4_39l_us * 64.0 / 1000.0,
+                       m3_39l_us / m4_39l_us);
+            }
+        }
+
+        CHECK_CUDA(cudaFree(d_kg));
+        CHECK_CUDA(cudaFree(d_qg));
+        CHECK_CUDA(cudaFree(d_rope_cs));
+        CHECK_CUDA(cudaFree(d_V_cch));
+        CHECK_CUDA(cudaFree(d_K_cch));
+        CHECK_CUDA(cudaFree(d_Q_cch));
+        CHECK_CUDA(cudaFree(d_V_ref));
+        CHECK_CUDA(cudaFree(d_K_ref));
+        CHECK_CUDA(cudaFree(d_Q_ref));
+        CHECK_CUDA(cudaFree(d_QKV_G));
+        CHECK_CUDA(cudaFree(d_V_chunk));
+        CHECK_CUDA(cudaFree(d_K_chunk));
+        CHECK_CUDA(cudaFree(d_V_ring));
+        CHECK_CUDA(cudaFree(d_K_ring));
     }
 
     CHECK_CUDA(cudaEventDestroy(ev0));

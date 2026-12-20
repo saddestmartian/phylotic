@@ -78,6 +78,21 @@
       "max_bytes": 73728,
       "notes": "Wave M2-1 pre-quantized 2-Term NVFP4 prefill TC BM64xBN128xBK256 2-stage (72.0 KiB)"
     },
+    "nvfp4_prefill_m4_bm64_bn256_bk128_32b_kernel": {
+      "file": "kernels/nvfp4_dense_prefill_m4.cuh",
+      "max_bytes": 73728,
+      "notes": "Wave M4-1a 32B-scale quad-step NVFP4 prefill TC BM64xBN256xBK128 2-stage (72.0 KiB)"
+    },
+    "nvfp4_prefill_m4_bm64_bn128_bk256_32b_kernel": {
+      "file": "kernels/nvfp4_dense_prefill_m4.cuh",
+      "max_bytes": 81920,
+      "notes": "Wave M4-1a 32B-scale double-step NVFP4 prefill TC BM64xBN128xBK256 2-stage (80.0 KiB)"
+    },
+    "nvfp4_prefill_m4_bm64_bn256_bk128_8b_kernel": {
+      "file": "kernels/nvfp4_dense_prefill_m4.cuh",
+      "max_bytes": 55296,
+      "notes": "Wave M4-1a 8B-scale fallback NVFP4 prefill TC BM64xBN256xBK128 2-stage (54.0 KiB)"
+    },
     "qsa_flash_dense_k4v4_bm_kernel": {
       "file": "kernels/qsa_k4v4.cuh",
       "max_bytes": 73728,
