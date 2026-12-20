@@ -431,7 +431,7 @@ inline void launch_dense_swa_ring_commit_m3(
 ) {
     if (T <= 0 || Hkv <= 0 || swa_window <= 0) return;
     const int rcap     = (ring_cap > 0) ? ring_cap : swa_window;
-    const int n_commit = (T < swa_window) ? T : swa_window;
+    const int n_commit = (T < rcap) ? T : rcap;
     const int t_start  = T - n_commit;
     swa_t16_m3_detail::launch_pdl(
         swa_t16_m3_detail::pdl_enabled(),

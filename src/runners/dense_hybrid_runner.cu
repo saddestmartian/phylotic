@@ -1845,6 +1845,7 @@ public:
         final_logit_softcapping_ = dh_final_logit_softcapping(shape_);
 
         OPTC_CK(cudaGetDeviceProperties(&prop_, 0));
+        kernels::nvfp4_prefill_m4_detail::ensure_m4_smem_configured();
         OPTC_CK(cudaStreamCreateWithFlags(&st_main_, cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_aux_,  cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_step_,          cudaEventDisableTiming));
@@ -2907,15 +2908,21 @@ public:
                                        static_cast<size_t>(V) * sizeof(float), cudaMemcpyDeviceToHost));
                 };
 
-                // Run Check 12 with `use_skip_dead_l51_ = false` for uniform T>16 prefill kernel across
-                // BOTH multi-turn partial-prefix chunks AND single-shot cold prefill (proves < 1e-3 vs cold!).
-                const bool saved_skip_l51 = use_skip_dead_l51_;
+                // Run Check 12 with `use_skip_dead_l51_ = false` and `swa_suffix_m4 = false` for uniform T>16 prefill
+                // kernel across BOTH multi-turn partial-prefix chunks AND single-shot cold prefill (proves < 1e-3 vs cold!).
+                const bool saved_skip_l51    = use_skip_dead_l51_;
+                const bool saved_swa_suffix  = kernels::optc_muse_swa_suffix_m4();
                 use_skip_dead_l51_ = false;
-                struct RestoreSkipL51Guard {
+                kernels::optc_set_muse_swa_suffix_m4(false);
+                struct RestoreCheck12FlagsGuard {
                     bool& flag;
-                    bool saved;
-                    ~RestoreSkipL51Guard() { flag = saved; }
-                } skip_l51_guard{use_skip_dead_l51_, saved_skip_l51};
+                    bool saved_l51;
+                    bool saved_swa;
+                    ~RestoreCheck12FlagsGuard() {
+                        flag = saved_l51;
+                        kernels::optc_set_muse_swa_suffix_m4(saved_swa);
+                    }
+                } skip_l51_guard{use_skip_dead_l51_, saved_skip_l51, saved_swa_suffix};
 
                 // Build multi-turn state: Turn 1 prefill (L1) -> Turn 1 decode (L1+D1) -> Turn 2 prefill (L1+D1+U2)
                 invalidate_live_vram_state();
@@ -3752,16 +3759,21 @@ private:
         return K_max;
     }
 
-    // Reusable pre-quantized NVFP4 activation scratch for Wave M2-1 prefill TC:
-    //   2-term Q4 (`T * K_max` bytes) + 2-term UE4M3 S1 (`T * K_max / 8` bytes) + 64 KiB scale/align headroom
-    //   (~22 MiB plain 30B @ T=1024, ~37 MiB with DFlash-2 tap fc; fully accounted in `--vram-mb`!)
+    // Reusable pre-quantized NVFP4 activation scratch for Wave M2-1 / M4-1 prefill TC (+ M4-1a Split-K):
+    //   2-term Q4 + 2-term UE4M3 S1 + M4-1a Split-K FP32 workspace (fully accounted in `--vram-mb`!)
     size_t compute_prequant_scratch_bytes(int max_T) const noexcept {
         auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
         const size_t T     = static_cast<size_t>(max_T);
         const size_t K_max = compute_prequant_k_max();
         const size_t q4_bytes = align256(T * K_max);
         const size_t s1_bytes = align256(T * ((K_max + 7ULL) / 8ULL));
-        return q4_bytes + s1_bytes + (64ULL << 10);
+        const size_t m2_bytes = q4_bytes + s1_bytes + (64ULL << 10);
+        const size_t C_q  = static_cast<size_t>(shape_.qsa_q_heads) * kernels::kDenseAttnHeadDim;
+        const size_t C_kv = static_cast<size_t>(shape_.qsa_kv_heads) * kernels::kDenseAttnHeadDim;
+        const size_t C_qkvg = shape_.attn_output_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
+        const int max_sk_n = static_cast<int>(std::min<size_t>(8704ULL, std::max<size_t>(static_cast<size_t>(shape_.hidden_size), C_qkvg)));
+        const size_t m4_bytes = kernels::nvfp4_prefill_m4_scratch_bytes(max_T, static_cast<int>(K_max), max_sk_n);
+        return std::max(m2_bytes, m4_bytes);
     }
 
     size_t max_spec_batch_tokens() const noexcept {
@@ -4400,7 +4412,10 @@ private:
         token_counts_dirty_ = false;
     }
 
-    void run_linear(const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T) {
+    void run_linear(
+        const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T,
+        bool x_is_prequantized = false
+    ) {
         if (W.is_nvfp4()) {
             const bool use_m2_sk = kernels::optc_use_muse_t16_m2();
             kernels::launch_nvfp4_dense_linear(
@@ -4409,7 +4424,8 @@ private:
                 use_m2_sk ? d_splitk_y_part_ : nullptr,
                 use_m2_sk ? d_splitk_done_ctr_ : nullptr,
                 /*bf16_act_prefill=*/true,
-                prequant_scratch_, prequant_scratch_bytes_);
+                prequant_scratch_, prequant_scratch_bytes_,
+                x_is_prequantized);
         } else {
             kernels::launch_bf16_dense_linear(X, W.bf16, Y, T, W.N, W.K, st_main_);
         }
@@ -4500,8 +4516,25 @@ private:
                 T, embed_.V, H, embed_norm_scaleless_, rms_norm_eps_, st_main_);
         }
 
-        // 2. Layer 0 pre-attention norm
+        // 2. Layer 0 pre-attention norm + Wave M4-2b chunk-level cached RoPE (`[T, 64] float2` once for all 39 SWA layers!)
         kernels::launch_rmsnorm_bf16_f32w(d_h_, layers_[0].input_norm, d_x_, T, H, rms_norm_eps_, st_main_);
+        const float2* rope_cos_sin = nullptr;
+        if (T > 16 && n_swa_ > 0 && d_rope_cos_sin_ != nullptr && kernels::optc_muse_rope_cache()) {
+            kernels::launch_dense_precompute_rope_chunk(d_pos_ids_, d_rope_cos_sin_, T, shape_.rope_theta, st_main_);
+            rope_cos_sin = d_rope_cos_sin_;
+        }
+
+        // Wave M4-1b fused prequant eligibility helper (guaranteed match with `launch_nvfp4_prefill_m4_from_prequant`)
+        const bool m4_fused_pq_base = (T > 16) && (prequant_scratch_ != nullptr) &&
+                                      kernels::optc_use_muse_prefill_m4() &&
+                                      kernels::optc_use_muse_fused_prequant();
+        auto can_use_fused_pq = [&](const DenseLinearView& W, int K_in) -> bool {
+            return m4_fused_pq_base && W.is_nvfp4() && K_in >= 128 && ((K_in & 127) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(W.q4) & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
+                   (prequant_scratch_bytes_ >= kernels::nvfp4_prefill_m4_prequant_only_bytes(T, K_in));
+        };
+        bool x_prequant_ready = false;
 
         // 3. 52 Decoder Layers (39 SWA-2048 + 13 Global NoPE)
         for (int i = 0; i < shape_.n_layers; ++i) {
@@ -4514,7 +4547,8 @@ private:
                 (!capture_taps || L.tap_slot < 0) && (!apply_final_norm || head_last_only)) {
                 if (!apply_final_norm) {
                     // Non-last chunk: compute K/V write ONLY for all T tokens (skips Q/Attn/o_proj/MLP!)
-                    run_linear(d_x_, L.kv_slice, d_qkvg_, T);
+                    run_linear(d_x_, L.kv_slice, d_qkvg_, T, x_prequant_ready);
+                    x_prequant_ready = false;
                     dense_m3::launch_dense_global_kv_only_scatter(
                         d_qkvg_,
                         d_glob_k_bf16_[L.global_idx], d_glob_v_bf16_[L.global_idx],
@@ -4523,6 +4557,7 @@ private:
                     break;
                 } else {
                     // Last chunk (`head_last_only`): K/V write ONLY for tokens 0..T-2, then full T=1 on token T-1!
+                    x_prequant_ready = false;
                     run_linear(d_x_, L.kv_slice, d_qkvg_, T - 1);
                     dense_m3::launch_dense_global_kv_only_scatter(
                         d_qkvg_,
@@ -4559,7 +4594,8 @@ private:
                 }
             }
 
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, T);
+            run_linear(d_x_, L.qkv_gate, d_qkvg_, T, x_prequant_ready);
+            x_prequant_ready = false;
 
             if (L.is_swa) {
                 kernels::launch_dense_swa_attn(
@@ -4568,7 +4604,7 @@ private:
                     d_part_m_, d_part_l_, d_part_o_, d_pos_ids_,
                     T, Hq, Hkv, shape_.swa_window,
                     shape_.attn_output_gate, shape_.rope_theta, qk_scale_factor_, rms_norm_eps_,
-                    st_main_, nullptr, nullptr, swa_ring_cap_);
+                    st_main_, nullptr, nullptr, swa_ring_cap_, rope_cos_sin);
             } else {
                 kernels::launch_dense_global_nope_attn(
                     d_qkvg_, d_q_scratch_,
@@ -4585,20 +4621,57 @@ private:
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, T);
 
             // Fused post_attention_layernorm (eps=1e-8) + residual add + pre_feedforward_layernorm (eps=1e-5)
-            kernels::launch_post_norm_res_pre_norm_f32w(
-                d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
-                T, H, post_norm_eps_, rms_norm_eps_, st_main_);
+            // + Wave M4-1b direct 2-Term NVFP4 prequant for `gate_up` (skips BF16 `d_x_` round-trip!)
+            bool gu_pq = false;
+            if (can_use_fused_pq(L.gate_up, H)) {
+                gu_pq = kernels::launch_post_norm_res_pre_norm_prequant_m4(
+                    d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, /*X_next=*/nullptr,
+                    T, H, post_norm_eps_, rms_norm_eps_,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st_main_);
+            } else {
+                kernels::launch_post_norm_res_pre_norm_f32w(
+                    d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
+                    T, H, post_norm_eps_, rms_norm_eps_, st_main_);
+            }
 
-            run_linear(d_x_, L.gate_up, d_gate_up_, T);
-            kernels::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st_main_);
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T);
+            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq);
+
+            // Fused SwiGLU + Wave M4-1b direct 2-Term NVFP4 prequant for `down_proj` (skips 40.9 MiB/L BF16!)
+            bool down_pq = false;
+            if (can_use_fused_pq(L.down_proj, I)) {
+                down_pq = kernels::launch_swiglu_packed_prequant_m4(
+                    d_gate_up_, /*out=*/nullptr, T, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st_main_);
+            } else {
+                kernels::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st_main_);
+            }
+            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq);
 
             // Fused post_feedforward_layernorm + residual add + next input_norm (or final_norm!)
-            // + FUSED strided DFlash-2 tap write (drops 5x `dflash2_copy_tap_slot` launches!)
+            // + FUSED strided DFlash-2 tap write + Wave M4-1b direct prequant for next layer's `qkv_gate`/`kv_slice`!
             const float* next_pre_w = (i + 1 < shape_.n_layers)
                 ? layers_[i + 1].input_norm
                 : (apply_final_norm ? final_norm_w_ : nullptr);
-            if (capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0) {
+            bool fuse_next_pq = false;
+            if (i + 1 < shape_.n_layers && next_pre_w != nullptr) {
+                const auto& NL = layers_[i + 1];
+                const bool next_dead_l51_eligible = (i + 1 == last_l) && use_skip_dead_l51_ && T > 1 && !NL.is_swa &&
+                                                    (!capture_taps || NL.tap_slot < 0);
+                const bool next_dead_l51_split  = next_dead_l51_eligible && apply_final_norm && head_last_only;
+                const bool next_dead_l51_kvonly = next_dead_l51_eligible && !apply_final_norm;
+                if (!next_dead_l51_split) {
+                    const DenseLinearView& next_w = next_dead_l51_kvonly ? NL.kv_slice : NL.qkv_gate;
+                    fuse_next_pq = can_use_fused_pq(next_w, H);
+                }
+            }
+            if (fuse_next_pq) {
+                const bool do_tap = capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0;
+                x_prequant_ready = kernels::launch_post_norm_res_pre_norm_prequant_m4(
+                    d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, /*X_next=*/nullptr,
+                    T, H, post_norm_eps_, rms_norm_eps_,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st_main_,
+                    do_tap ? d_tap_buf_ : nullptr, do_tap ? L.tap_slot : -1, do_tap ? n_taps_ : 0);
+            } else if (capture_taps && d_tap_buf_ != nullptr && L.tap_slot >= 0) {
                 dense_m3::launch_post_norm_res_pre_norm_with_tap(
                     d_h_, d_sub_out_, L.post_ffn_norm, next_pre_w, (next_pre_w ? d_x_ : nullptr),
                     d_tap_buf_, T, H, L.tap_slot, n_taps_, post_norm_eps_, rms_norm_eps_, st_main_);
