@@ -503,8 +503,12 @@ def _inspect_lineage(target: Path, *, exclude_parent_dir: Path | None = None) ->
         if variant:
             lineage = _classify_lineage_text(variant)
     if lineage == "unknown":
-        # Secondary hint from target name + immediate parent dir only (never ancestor system paths)
-        tail = target.name if target.is_dir() else f"{target.parent.name}/{target.name}"
+        # Secondary hint from target name (+ immediate parent dir only if it is not the base checkpoint dir)
+        exclude_parent = (
+            exclude_parent_dir is not None
+            and target.parent.resolve() == exclude_parent_dir.resolve()
+        )
+        tail = target.name if (target.is_dir() or exclude_parent) else f"{target.parent.name}/{target.name}"
         lineage = _classify_lineage_text(tail)
 
     return {
@@ -2058,6 +2062,26 @@ def run_self_test() -> None:
         )
         assert res_match["meta"]["overlays"]["guard"]["lm_head"]["mismatch_overridden"] is False
         assert res_match["meta"]["overlays"]["lm_head"]["bpw"] == "5.0"
+
+        # 7d-bis) Regression: unannotated overlay dropped directly inside an abliterated-named base_dir
+        # MUST NOT inherit base_dir's parent name as overlay lineage!
+        ablit_named_ck = td_p / "honkware_2.12bpw"
+        ablit_named_ck.mkdir()
+        (ablit_named_ck / "config.json").write_text(json.dumps(cfg_obj), encoding="utf-8")
+        pm.write_raw_safetensors(ablit_named_ck / "model.safetensors", st)
+        colocated_ov = ablit_named_ck / "exl3_h2_full.safetensors"
+        _write_raw_safetensors_with_metadata(colocated_ov, trunk_st, {"pack": "exl3_h2_full.safetensors"})
+        threw = False
+        try:
+            pack_nemochonk_exl3_checkpoint(
+                ablit_named_ck,
+                None,
+                dry_run=True,
+                overlay_trunk=colocated_ov,
+            )
+        except ValueError as e:
+            threw = "Base-model safety guard rejected" in str(e)
+        assert threw, "Unannotated overlay co-located inside abliterated-named base_dir bypassed safety guard!"
 
         # 7e) Canonical HF trunk overlay naming + bad overlay mul1 / shape mismatch fail-loud + CSV parser
         assert parse_expert_layers_csv("3, 4, 5, 7, 10, 12, 32, 33") == [3, 4, 5, 7, 10, 12, 32, 33]
