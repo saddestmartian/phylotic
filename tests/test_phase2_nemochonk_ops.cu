@@ -9,6 +9,7 @@
 //      decode (`T=1,4,16`) + prefill (`T=64`), dense & sparse (`kv_len=2560 > 2048`), FP16 & K8V8 paged KV
 //   6. Optional `--oracle <path>`: verifies every kernel directly against live PyTorch/ExLlamaV3 reference dump (<1e-3).
 
+#include "dflash2_drafter.cuh"
 #include "nemochonk_ops.cuh"
 
 #include <cuda_bf16.h>
@@ -3424,6 +3425,1305 @@ void test_wave_n3_levers() {
     printf("=== ALL WAVE N3 LEVER CHECKS PASSED ===\n");
 }
 
+// ============================================================================
+// Wave N4: Tree-DFlash2 Phase 1 Target-Side Ops Parity, Determinism & Microbench
+// ============================================================================
+static optc::kernels::DFlash2TreePlanDevice build_host_tree_plan(
+    const std::vector<int32_t>& parents,
+    const std::vector<int32_t>& tokens,
+    int32_t anchor_pos
+) {
+    optc::kernels::DFlash2TreePlanDevice plan{};
+    const int sz = static_cast<int>(parents.size());
+    CHECK(sz >= 1 && sz <= 32 && static_cast<int>(tokens.size()) == sz, "invalid tree size %d", sz);
+    CHECK(parents[0] == -1, "root parent must be -1");
+
+    plan.size = sz;
+    std::vector<int32_t> child_cnt(32, 0), child_cur(32, 0);
+    std::vector<int8_t>  fork_slot(32, -1);
+
+    for (int i = 0; i < sz; ++i) {
+        const int32_t p = parents[i];
+        if (i > 0) CHECK(p >= 0 && p < i, "non-topological parent[%d]=%d", i, p);
+        plan.token_ids[i]  = tokens[i];
+        plan.parent_idx[i] = p;
+        plan.depth[i]      = (i == 0) ? 0 : (plan.depth[p] + 1);
+        plan.abs_pos[i]    = anchor_pos + plan.depth[i];
+        plan.kv_slot[i]    = anchor_pos + i;
+        plan.ancestor_mask[i] = (i == 0) ? 1u : (plan.ancestor_mask[p] | (1u << i));
+        if (i > 0) child_cnt[p] += 1;
+
+        for (int step_k = 1; step_k <= 3; ++step_k) {
+            int32_t cur = i;
+            int32_t res = 0;
+            for (int s = 0; s < step_k; ++s) {
+                const int32_t par = plan.parent_idx[cur];
+                if (par < 0) {
+                    res = -(step_k - s);
+                    cur = -1;
+                    break;
+                }
+                cur = par;
+            }
+            plan.conv_tap[i][step_k - 1] = (cur < 0) ? res : cur;
+        }
+    }
+    for (int i = sz; i < 32; ++i) {
+        plan.token_ids[i]     = tokens[0];
+        plan.parent_idx[i]    = -1;
+        plan.depth[i]         = 0;
+        plan.abs_pos[i]       = anchor_pos;
+        plan.kv_slot[i]       = anchor_pos;
+        plan.ancestor_mask[i] = 0u;
+        plan.conv_tap[i][0]   = -1;
+        plan.conv_tap[i][1]   = -2;
+        plan.conv_tap[i][2]   = -3;
+    }
+
+    int32_t off_acc = 0;
+    int32_t n_forks = 0;
+    for (int u = 0; u < sz; ++u) {
+        plan.child_offsets[u] = off_acc;
+        child_cur[u] = off_acc;
+        off_acc += child_cnt[u];
+        if (child_cnt[u] >= 2) {
+            fork_slot[u] = static_cast<int8_t>(n_forks++);
+        }
+    }
+    for (int u = sz; u <= 32; ++u) plan.child_offsets[u] = off_acc;
+    plan.num_forks = n_forks;
+    CHECK(n_forks <= gdp_tree_max_forks(sz), "fork bound violated: %d > %d", n_forks, gdp_tree_max_forks(sz));
+
+    for (int i = 0; i < 32; ++i) plan.children[i] = -1;
+    for (int i = 1; i < sz; ++i) {
+        plan.children[child_cur[parents[i]]++] = i;
+    }
+
+    std::vector<int8_t> stk_node, stk_load;
+    stk_node.push_back(0);
+    stk_load.push_back(-1);
+    int dfs_step = 0;
+    while (!stk_node.empty()) {
+        const int u  = static_cast<int>(stk_node.back()); stk_node.pop_back();
+        const int8_t ld = stk_load.back(); stk_load.pop_back();
+        plan.dfs_order[dfs_step]     = u;
+        plan.dfs_load_slot[dfs_step] = ld;
+        plan.dfs_save_slot[dfs_step] = fork_slot[u];
+        ++dfs_step;
+        const int cbeg = plan.child_offsets[u];
+        const int cend = plan.child_offsets[u + 1];
+        for (int k = cend - 1; k >= cbeg; --k) {
+            stk_node.push_back(static_cast<int8_t>(plan.children[k]));
+            stk_load.push_back((k == cbeg) ? static_cast<int8_t>(-1) : fork_slot[u]);
+        }
+    }
+    CHECK(dfs_step == sz, "DFS visit count mismatch: %d vs %d", dfs_step, sz);
+    for (int i = dfs_step; i < 32; ++i) {
+        plan.dfs_order[i] = 0;
+        plan.dfs_load_slot[i] = -1;
+        plan.dfs_save_slot[i] = -1;
+    }
+    return plan;
+}
+
+static std::vector<int32_t> extract_root_to_node_path(const optc::kernels::DFlash2TreePlanDevice& plan, int node) {
+    std::vector<int32_t> path;
+    for (int cur = node; cur >= 0; cur = plan.parent_idx[cur]) {
+        path.push_back(cur);
+    }
+    std::reverse(path.begin(), path.end());
+    return path;
+}
+
+void test_wave_n4_tree_dflash2() {
+    printf("\n=== Wave N4 Tree-DFlash2 Target-Side Ops Parity & Determinism ===\n");
+
+    auto verify_graph_10x_bytes = [](auto launch_fn, const void* d_out, size_t nbytes, const char* tag) {
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+        launch_fn(gs);
+        CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+
+        std::vector<uint8_t> ref(nbytes), cur(nbytes);
+        CUDA_CHECK(cudaGraphLaunch(ge, gs));
+        CUDA_CHECK(cudaStreamSynchronize(gs));
+        CUDA_CHECK(cudaMemcpy(ref.data(), d_out, nbytes, cudaMemcpyDeviceToHost));
+        for (int r = 1; r < 10; ++r) {
+            CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            CUDA_CHECK(cudaMemcpy(cur.data(), d_out, nbytes, cudaMemcpyDeviceToHost));
+            int diff_bits = 0;
+            for (size_t i = 0; i < nbytes; ++i) {
+                uint8_t x = static_cast<uint8_t>(ref[i] ^ cur[i]);
+                while (x) { diff_bits += (x & 1u); x >>= 1; }
+            }
+            CHECK(diff_bits == 0, "[%s] 10x CUDA Graph diff_bits=%d on run %d", tag, diff_bits, r);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaStreamDestroy(gs));
+        printf("[N4 Graph 10x] %-38s diff_bits=0 PASS\n", tag);
+    };
+
+    // -------------------------------------------------------------------------
+    // 1) GDP Tree Conv1d + DFS Fork-Stack Forward + All-Layers Winning-Path Commit
+    //    Tested across 4 diverse topologies:
+    //      - B=16 mixed branching (depth 6, num_forks=5)
+    //      - B=16 max-fork binary tree (num_forks=7 = exact (16-1)/2 bound!)
+    //      - B=16 pure depth-1 wide star (num_forks=1)
+    //      - B=32 deep+wide tree (num_forks=14, depth 6)
+    // -------------------------------------------------------------------------
+    {
+        struct TreeCase {
+            const char* name;
+            std::vector<int32_t> parents;
+        };
+        const std::vector<TreeCase> cases = {
+            {"B16-branch-d6",   {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 10, 11, 14}},
+            {"B16-maxfork-F7",  {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,  6,  6,  7}},
+            {"B16-star-d1",     {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,  0,  0,  0}},
+            {"B32-branch-F14",  {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,  6,  6,  7,
+                                  7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 15, 30}},
+        };
+
+        constexpr int H = 24, Dk = 128, Dv = 64, P_hh = 3;
+        constexpr int dq = H * Dk, dk = H * P_hh * Dk, dv = H * P_hh * Dv, dtot = dq + dk + dv;
+        constexpr int n_layers_test = 4;
+
+        uint32_t rng = 0x4E341234u;
+        auto fill_h16 = [&](size_t n, float sc) {
+            std::vector<__half> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = __float2half_rn(rand_sym(rng, sc));
+            return v;
+        };
+        auto fill_bf16 = [&](size_t n, float sc) {
+            std::vector<__nv_bfloat16> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = __float2bfloat16_rn(rand_sym(rng, sc));
+            return v;
+        };
+        auto fill_f32 = [&](size_t n, float sc) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = rand_sym(rng, sc);
+            return v;
+        };
+
+        std::vector<__nv_bfloat16> h_conv_w = fill_bf16(static_cast<size_t>(dtot) * 4, 0.25f);
+        std::vector<float> h_A_log = fill_f32(H, 0.5f);
+        std::vector<float> h_dt_bias = fill_f32(H, 0.5f);
+        std::vector<float> h_onorm_w(H * Dv);
+        for (int i = 0; i < H * Dv; ++i) h_onorm_w[i] = 0.8f + rand_sym(rng, 0.25f);
+
+        DevBuf<__nv_bfloat16> d_conv_w(h_conv_w.size()); d_conv_w.h2d(h_conv_w);
+        DevBuf<float> d_A_log(H), d_dt_bias(H), d_onorm_w(H * Dv);
+        d_A_log.h2d(h_A_log); d_dt_bias.h2d(h_dt_bias); d_onorm_w.h2d(h_onorm_w);
+
+        for (const auto& tc : cases) {
+            const int B = static_cast<int>(tc.parents.size());
+            std::vector<int32_t> toks(B);
+            for (int i = 0; i < B; ++i) toks[i] = 1000 + i * 7;
+            auto h_plan = build_host_tree_plan(tc.parents, toks, /*anchor_pos=*/64);
+
+            DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+            // Per-layer initial S_live & conv_live + raw inputs
+            std::vector<std::vector<float>>         h_S_init(n_layers_test);
+            std::vector<std::vector<__nv_bfloat16>> h_conv_init(n_layers_test);
+            std::vector<std::vector<__half>>        h_q_raw(n_layers_test), h_k_raw(n_layers_test), h_v_raw(n_layers_test);
+            std::vector<std::vector<__half>>        h_z(n_layers_test), h_b(n_layers_test), h_a(n_layers_test);
+
+            std::vector<DevBuf<float>>         d_S_live(n_layers_test);
+            std::vector<DevBuf<__nv_bfloat16>> d_conv_live(n_layers_test);
+            std::vector<float*>                h_S_ptrs(n_layers_test);
+            std::vector<__nv_bfloat16*>        h_conv_ptrs(n_layers_test);
+
+            for (int g = 0; g < n_layers_test; ++g) {
+                h_S_init[g]    = fill_f32(static_cast<size_t>(H) * Dv * Dk, 0.25f);
+                h_conv_init[g] = fill_bf16(static_cast<size_t>(3) * dtot, 0.3f);
+                h_q_raw[g]     = fill_h16(static_cast<size_t>(B) * dq, 0.35f);
+                h_k_raw[g]     = fill_h16(static_cast<size_t>(B) * dk, 0.35f);
+                h_v_raw[g]     = fill_h16(static_cast<size_t>(B) * dv, 0.35f);
+                h_z[g]         = fill_h16(static_cast<size_t>(B) * H * Dv, 0.5f);
+                h_b[g]         = fill_h16(static_cast<size_t>(B) * H * P_hh, 0.5f);
+                h_a[g]         = fill_h16(static_cast<size_t>(B) * H, 0.4f);
+
+                d_S_live[g].h2d(h_S_init[g]);
+                d_conv_live[g].h2d(h_conv_init[g]);
+                h_S_ptrs[g]    = d_S_live[g].ptr;
+                h_conv_ptrs[g] = d_conv_live[g].ptr;
+            }
+            DevBuf<float*>         d_S_ptrs(n_layers_test); d_S_ptrs.h2d(h_S_ptrs);
+            DevBuf<__nv_bfloat16*> d_conv_ptrs(n_layers_test); d_conv_ptrs.h2d(h_conv_ptrs);
+
+            DevBuf<__half>  d_qr(static_cast<size_t>(B) * dq), d_kr(static_cast<size_t>(B) * dk), d_vr(static_cast<size_t>(B) * dv);
+            DevBuf<__half>  d_z(static_cast<size_t>(B) * H * Dv), d_b(static_cast<size_t>(B) * H * P_hh), d_a(static_cast<size_t>(B) * H);
+            DevBuf<float>   d_qc(static_cast<size_t>(B) * dq), d_kc(static_cast<size_t>(B) * dk), d_vc(static_cast<size_t>(B) * dv);
+            DevBuf<__half>  d_out_cl(static_cast<size_t>(B) * H * Dv), d_out_nc(static_cast<size_t>(B) * H * Dv);
+
+            DevBuf<uint8_t> d_fork_buf(gdp_tree_fork_stack_bytes(B, H, Dv, Dk));
+            DevBuf<uint8_t> d_cc_f32_buf(gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(n_layers_test, B, H, dtot));
+            auto cc_f32 = gdp_tree_bind_commit_cache<float, __nv_bfloat16>(d_cc_f32_buf.ptr, n_layers_test, B, H, dtot);
+            DevBuf<uint8_t> d_cc_f16_buf(gdp_tree_commit_cache_bytes<__half, __nv_bfloat16>(n_layers_test, B, H, dtot));
+            auto cc_f16 = gdp_tree_bind_commit_cache<__half, __nv_bfloat16>(d_cc_f16_buf.ptr, n_layers_test, B, H, dtot);
+
+            // Run tree forward across all n_layers_test (layer 0 outputs checked across EVERY node!)
+            std::vector<__half> h_out_cl_l0, h_out_nc_l0;
+            std::vector<float>  h_qc_l0, h_kc_l0, h_vc_l0;
+            for (int g = 0; g < n_layers_test; ++g) {
+                d_qr.h2d(h_q_raw[g]); d_kr.h2d(h_k_raw[g]); d_vr.h2d(h_v_raw[g]);
+                d_z.h2d(h_z[g]); d_b.h2d(h_b[g]); d_a.h2d(h_a[g]);
+
+                gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                    d_qr.ptr, d_kr.ptr, d_vr.ptr, d_conv_w.ptr, nullptr,
+                    d_conv_live[g].ptr, cc_f32.conv_layer(g),
+                    d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv);
+
+                gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                    d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                    d_S_live[g].ptr, reinterpret_cast<float*>(d_fork_buf.ptr),
+                    cc_f32.k_layer(g), cc_f32.v_layer(g), cc_f32.bd_layer(g),
+                    d_plan.ptr, d_out_cl.ptr, B, H, 1e-5f, false, 0.0f, nullptr, /*use_cluster=*/true);
+
+                // Also populate FP16 commit cache & test non-cluster variant on same layer!
+                gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                    d_qr.ptr, d_kr.ptr, d_vr.ptr, d_conv_w.ptr, nullptr,
+                    d_conv_live[g].ptr, cc_f16.conv_layer(g),
+                    d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv);
+
+                gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, __half>(
+                    d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                    d_S_live[g].ptr, reinterpret_cast<float*>(d_fork_buf.ptr),
+                    cc_f16.k_layer(g), cc_f16.v_layer(g), cc_f16.bd_layer(g),
+                    d_plan.ptr, d_out_nc.ptr, B, H, 1e-5f, false, 0.0f, nullptr, /*use_cluster=*/false);
+
+                CUDA_CHECK(cudaDeviceSynchronize());
+                if (g == 0) {
+                    d_out_cl.d2h(h_out_cl_l0);
+                    d_out_nc.d2h(h_out_nc_l0);
+                    d_qc.d2h(h_qc_l0); d_kc.d2h(h_kc_l0); d_vc.d2h(h_vc_l0);
+                }
+                // Verify S_live and conv_live remained 100% READ-ONLY during tree forward!
+                std::vector<float> cur_S; d_S_live[g].d2h(cur_S);
+                std::vector<__nv_bfloat16> cur_C; d_conv_live[g].d2h(cur_C);
+                CHECK(std::memcmp(cur_S.data(), h_S_init[g].data(), cur_S.size() * sizeof(float)) == 0,
+                      "GDP tree forward mutated S_live on %s layer %d!", tc.name, g);
+                CHECK(std::memcmp(cur_C.data(), h_conv_init[g].data(), cur_C.size() * sizeof(__nv_bfloat16)) == 0,
+                      "GDP tree forward mutated conv_live on %s layer %d!", tc.name, g);
+            }
+
+            // Compare cluster vs non-cluster outputs (exact parity!)
+            float cl_vs_nc_max = 0.0f;
+            for (size_t i = 0; i < h_out_cl_l0.size(); ++i) {
+                cl_vs_nc_max = std::max(cl_vs_nc_max, std::fabs(__half2float(h_out_cl_l0[i]) - __half2float(h_out_nc_l0[i])));
+            }
+            CHECK(cl_vs_nc_max <= 1e-3f, "%s cluster vs non-cluster mismatch: %.4e", tc.name, cl_vs_nc_max);
+
+            // Verify EVERY leaf (and every node along every root->leaf path!) on layer 0 vs sequential T=1!
+            DevBuf<__half>        d_qr1(dq), d_kr1(dk), d_vr1(dv), d_z1(H * Dv), d_b1(H * P_hh), d_a1(H), d_o1(H * Dv);
+            DevBuf<float>         d_qc1(dq), d_kc1(dk), d_vc1(dv), d_S_seq(static_cast<size_t>(H) * Dv * Dk);
+            DevBuf<__nv_bfloat16> d_C_seq(static_cast<size_t>(3) * dtot);
+
+            std::vector<bool> node_checked(B, false);
+            int max_conv_ulp_diff = 0;
+            float max_out_diff = 0.0f;
+            int out_gt1_ulp = 0;
+
+            for (int u = 0; u < B; ++u) {
+                const bool is_leaf = (h_plan.child_offsets[u] == h_plan.child_offsets[u + 1]);
+                if (!is_leaf) continue;
+                const auto path = extract_root_to_node_path(h_plan, u);
+                d_S_seq.h2d(h_S_init[0]);
+                d_C_seq.h2d(h_conv_init[0]);
+                for (int node : path) {
+                    CUDA_CHECK(cudaMemcpy(d_qr1.ptr, h_q_raw[0].data() + static_cast<size_t>(node) * dq, dq * sizeof(__half), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_kr1.ptr, h_k_raw[0].data() + static_cast<size_t>(node) * dk, dk * sizeof(__half), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_vr1.ptr, h_v_raw[0].data() + static_cast<size_t>(node) * dv, dv * sizeof(__half), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_z1.ptr,  h_z[0].data() + static_cast<size_t>(node) * H * Dv, H * Dv * sizeof(__half), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_b1.ptr,  h_b[0].data() + static_cast<size_t>(node) * H * P_hh, H * P_hh * sizeof(__half), cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(d_a1.ptr,  h_a[0].data() + static_cast<size_t>(node) * H, H * sizeof(__half), cudaMemcpyHostToDevice));
+
+                    gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                        d_qr1.ptr, d_kr1.ptr, d_vr1.ptr, d_conv_w.ptr, nullptr,
+                        d_C_seq.ptr, d_C_seq.ptr, nullptr,
+                        d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, 1, dq, dk, dv);
+                    gdp_decode_fused<float, __half, __half>(
+                        d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, d_z1.ptr, d_b1.ptr, d_a1.ptr,
+                        d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                        d_S_seq.ptr, d_S_seq.ptr, nullptr,
+                        d_o1.ptr, 1, H, 1e-5f, false, 0.0f);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+
+                    if (!node_checked[node]) {
+                        node_checked[node] = true;
+                        std::vector<float> qc_seq, kc_seq, vc_seq;
+                        d_qc1.d2h(qc_seq); d_kc1.d2h(kc_seq); d_vc1.d2h(vc_seq);
+                        for (int i = 0; i < dq; ++i) {
+                            uint32_t a_b, b_b;
+                            std::memcpy(&a_b, &h_qc_l0[static_cast<size_t>(node) * dq + i], 4);
+                            std::memcpy(&b_b, &qc_seq[i], 4);
+                            if (a_b != b_b) max_conv_ulp_diff++;
+                        }
+                        for (int i = 0; i < dk; ++i) {
+                            uint32_t a_b, b_b;
+                            std::memcpy(&a_b, &h_kc_l0[static_cast<size_t>(node) * dk + i], 4);
+                            std::memcpy(&b_b, &kc_seq[i], 4);
+                            if (a_b != b_b) max_conv_ulp_diff++;
+                        }
+                        for (int i = 0; i < dv; ++i) {
+                            uint32_t a_b, b_b;
+                            std::memcpy(&a_b, &h_vc_l0[static_cast<size_t>(node) * dv + i], 4);
+                            std::memcpy(&b_b, &vc_seq[i], 4);
+                            if (a_b != b_b) max_conv_ulp_diff++;
+                        }
+                        std::vector<__half> o_seq; d_o1.d2h(o_seq);
+                        std::vector<float> o_ref_f(H * Dv);
+                        std::vector<__half> o_tree_node(H * Dv);
+                        for (int i = 0; i < H * Dv; ++i) {
+                            o_ref_f[i] = __half2float(o_seq[i]);
+                            o_tree_node[i] = h_out_cl_l0[static_cast<size_t>(node) * H * Dv + i];
+                            max_out_diff = std::max(max_out_diff, std::fabs(__half2float(o_tree_node[i]) - o_ref_f[i]));
+                        }
+                        int gt1 = 0;
+                        (void)max_rel_or_abs_f16_f32(o_tree_node, o_ref_f, &gt1);
+                        out_gt1_ulp += gt1;
+                    }
+                }
+            }
+            for (int u = 0; u < B; ++u) CHECK(node_checked[u], "%s missed node %d", tc.name, u);
+            CHECK(max_conv_ulp_diff == 0, "%s tree conv1d not 0-ULP exact (%d diffs)", tc.name, max_conv_ulp_diff);
+            CHECK(max_out_diff < 1e-3f && out_gt1_ulp == 0, "%s tree GDP out diff=%.4e gt1=%d", tc.name, max_out_diff, out_gt1_ulp);
+
+            // Verify `gdp_commit_tree_path_all_layers` across ALL n_layers_test for BOTH n_commit=1, n_commit=2, AND deepest leaf!
+            int deepest_node = 0;
+            for (int u = 1; u < B; ++u) if (h_plan.depth[u] > h_plan.depth[deepest_node]) deepest_node = u;
+            const auto deepest_path = extract_root_to_node_path(h_plan, deepest_node);
+
+            std::vector<std::vector<int32_t>> test_paths;
+            test_paths.push_back({0}); // n_commit = 1 (root mismatch)
+            if (deepest_path.size() >= 2) test_paths.push_back({deepest_path[0], deepest_path[1]}); // n_commit = 2
+            if (deepest_path.size() >= 3) test_paths.push_back(deepest_path); // full deepest leaf
+
+            float max_S_f32_err = 0.0f;
+            float max_S_f16_err = 0.0f;
+            for (const auto& wpath : test_paths) {
+                const int nc = static_cast<int>(wpath.size());
+                DevBuf<int32_t> d_wp(32), d_nc(1);
+                std::vector<int32_t> h_wp32(32, 0);
+                for (int i = 0; i < nc; ++i) h_wp32[i] = wpath[i];
+                std::vector<int32_t> h_nc1(1, nc);
+                d_wp.h2d(h_wp32); d_nc.h2d(h_nc1);
+
+                // Reset S_live & conv_live, run FP32 commit across all n_layers_test in ONE launch!
+                for (int g = 0; g < n_layers_test; ++g) {
+                    d_S_live[g].h2d(h_S_init[g]);
+                    d_conv_live[g].h2d(h_conv_init[g]);
+                }
+                gdp_commit_tree_path_all_layers<float, __nv_bfloat16>(
+                    d_S_ptrs.ptr, d_conv_ptrs.ptr, cc_f32, d_wp.ptr, d_nc.ptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                for (int g = 0; g < n_layers_test; ++g) {
+                    // Sequential T=1 reference for layer g along wpath
+                    d_S_seq.h2d(h_S_init[g]);
+                    d_C_seq.h2d(h_conv_init[g]);
+                    for (int node : wpath) {
+                        CUDA_CHECK(cudaMemcpy(d_qr1.ptr, h_q_raw[g].data() + static_cast<size_t>(node) * dq, dq * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_kr1.ptr, h_k_raw[g].data() + static_cast<size_t>(node) * dk, dk * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_vr1.ptr, h_v_raw[g].data() + static_cast<size_t>(node) * dv, dv * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_z1.ptr,  h_z[g].data() + static_cast<size_t>(node) * H * Dv, H * Dv * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_b1.ptr,  h_b[g].data() + static_cast<size_t>(node) * H * P_hh, H * P_hh * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_a1.ptr,  h_a[g].data() + static_cast<size_t>(node) * H, H * sizeof(__half), cudaMemcpyHostToDevice));
+                        gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                            d_qr1.ptr, d_kr1.ptr, d_vr1.ptr, d_conv_w.ptr, nullptr,
+                            d_C_seq.ptr, d_C_seq.ptr, nullptr,
+                            d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, 1, dq, dk, dv);
+                        gdp_decode_fused<float, __half, __half>(
+                            d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, d_z1.ptr, d_b1.ptr, d_a1.ptr,
+                            d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                            d_S_seq.ptr, d_S_seq.ptr, nullptr,
+                            d_o1.ptr, 1, H, 1e-5f, false, 0.0f);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+
+                    std::vector<float> s_comm, s_ref;
+                    d_S_live[g].d2h(s_comm); d_S_seq.d2h(s_ref);
+                    for (size_t i = 0; i < s_comm.size(); ++i) {
+                        max_S_f32_err = std::max(max_S_f32_err, std::fabs(s_comm[i] - s_ref[i]));
+                    }
+                    std::vector<__nv_bfloat16> c_comm, c_ref;
+                    d_conv_live[g].d2h(c_comm); d_C_seq.d2h(c_ref);
+                    CHECK(std::memcmp(c_comm.data(), c_ref.data(), c_comm.size() * sizeof(__nv_bfloat16)) == 0,
+                          "%s layer %d nc=%d conv_live commit not 0-ULP exact!", tc.name, g, nc);
+                }
+
+                // Also check compact FP16 commit cache on deepest path
+                if (nc == static_cast<int>(deepest_path.size())) {
+                    for (int g = 0; g < n_layers_test; ++g) {
+                        d_S_live[g].h2d(h_S_init[g]);
+                        d_conv_live[g].h2d(h_conv_init[g]);
+                    }
+                    gdp_commit_tree_path_all_layers<__half, __nv_bfloat16>(
+                        d_S_ptrs.ptr, d_conv_ptrs.ptr, cc_f16, d_wp.ptr, d_nc.ptr);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    d_S_seq.h2d(h_S_init[0]);
+                    d_C_seq.h2d(h_conv_init[0]);
+                    for (int node : wpath) {
+                        CUDA_CHECK(cudaMemcpy(d_qr1.ptr, h_q_raw[0].data() + static_cast<size_t>(node) * dq, dq * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_kr1.ptr, h_k_raw[0].data() + static_cast<size_t>(node) * dk, dk * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_vr1.ptr, h_v_raw[0].data() + static_cast<size_t>(node) * dv, dv * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_z1.ptr,  h_z[0].data() + static_cast<size_t>(node) * H * Dv, H * Dv * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_b1.ptr,  h_b[0].data() + static_cast<size_t>(node) * H * P_hh, H * P_hh * sizeof(__half), cudaMemcpyHostToDevice));
+                        CUDA_CHECK(cudaMemcpy(d_a1.ptr,  h_a[0].data() + static_cast<size_t>(node) * H, H * sizeof(__half), cudaMemcpyHostToDevice));
+                        gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                            d_qr1.ptr, d_kr1.ptr, d_vr1.ptr, d_conv_w.ptr, nullptr,
+                            d_C_seq.ptr, d_C_seq.ptr, nullptr, d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, 1, dq, dk, dv);
+                        gdp_decode_fused<float, __half, __half>(
+                            d_qc1.ptr, d_kc1.ptr, d_vc1.ptr, d_z1.ptr, d_b1.ptr, d_a1.ptr,
+                            d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                            d_S_seq.ptr, d_S_seq.ptr, nullptr, d_o1.ptr, 1, H, 1e-5f, false, 0.0f);
+                    }
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<float> s_comm, s_ref;
+                    d_S_live[0].d2h(s_comm); d_S_seq.d2h(s_ref);
+                    for (size_t i = 0; i < s_comm.size(); ++i) {
+                        max_S_f16_err = std::max(max_S_f16_err, std::fabs(s_comm[i] - s_ref[i]));
+                    }
+                }
+            }
+            CHECK(max_S_f32_err < 1e-5f, "%s FP32 commit S_live err=%.4e", tc.name, max_S_f32_err);
+            CHECK(max_S_f16_err < 2e-3f, "%s FP16 commit S_live err=%.4e", tc.name, max_S_f16_err);
+            printf("[N4 GDP Tree %-14s] F=%2d conv_ulp=0 out_err=%.2e (>1ulp=0) S_f32=%.2e S_f16=%.2e conv_commit=0ulp PASS\n",
+                   tc.name, h_plan.num_forks, max_out_diff, max_S_f32_err, max_S_f16_err);
+
+            // 10x CUDA Graph Determinism on primary B=16 case
+            if (tc.parents.size() == 16 && h_plan.num_forks == 4) {
+                d_qr.h2d(h_q_raw[0]); d_kr.h2d(h_k_raw[0]); d_vr.h2d(h_v_raw[0]);
+                d_z.h2d(h_z[0]); d_b.h2d(h_b[0]); d_a.h2d(h_a[0]);
+                d_S_live[0].h2d(h_S_init[0]); d_conv_live[0].h2d(h_conv_init[0]);
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                        d_qr.ptr, d_kr.ptr, d_vr.ptr, d_conv_w.ptr, nullptr,
+                        d_conv_live[0].ptr, cc_f32.conv_layer(0),
+                        d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+                }, d_qc.ptr, d_qc.count * sizeof(float), "N4 gdp_conv1d_tree B=16");
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                        d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                        d_S_live[0].ptr, reinterpret_cast<float*>(d_fork_buf.ptr),
+                        cc_f32.k_layer(0), cc_f32.v_layer(0), cc_f32.bd_layer(0),
+                        d_plan.ptr, d_out_cl.ptr, B, H, 1e-5f, false, 0.0f, st, true);
+                }, d_out_cl.ptr, d_out_cl.count * sizeof(__half), "N4 gdp_decode_tree_cluster B=16");
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                        d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_A_log.ptr, d_dt_bias.ptr, d_onorm_w.ptr,
+                        d_S_live[0].ptr, reinterpret_cast<float*>(d_fork_buf.ptr),
+                        cc_f32.k_layer(0), cc_f32.v_layer(0), cc_f32.bd_layer(0),
+                        d_plan.ptr, d_out_nc.ptr, B, H, 1e-5f, false, 0.0f, st, false);
+                }, d_out_nc.ptr, d_out_nc.count * sizeof(__half), "N4 gdp_decode_tree_noclust B=16");
+
+                // Determinism for gdp_commit_tree_path_all_layers (reset S_live before each launch inside graph!)
+                DevBuf<float> d_S_init0(h_S_init[0].size()); d_S_init0.h2d(h_S_init[0]);
+                DevBuf<int32_t> d_wp_g(32), d_nc_g(1);
+                std::vector<int32_t> h_wpg(32, 0), h_ncg(1, static_cast<int32_t>(deepest_path.size()));
+                for (size_t i = 0; i < deepest_path.size(); ++i) h_wpg[i] = deepest_path[i];
+                d_wp_g.h2d(h_wpg); d_nc_g.h2d(h_ncg);
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    CUDA_CHECK(cudaMemcpyAsync(d_S_live[0].ptr, d_S_init0.ptr, d_S_init0.count * sizeof(float), cudaMemcpyDeviceToDevice, st));
+                    gdp_commit_tree_path_all_layers<float, __nv_bfloat16>(
+                        d_S_ptrs.ptr, d_conv_ptrs.ptr, cc_f32, d_wp_g.ptr, d_nc_g.ptr, 0, st);
+                }, d_S_live[0].ptr, d_S_live[0].count * sizeof(float), "N4 gdp_commit_all_layers");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2) NoPE Sparse MQA + DSA Tree Masking (FP16, K8V8, K4V4) across:
+    //    - Dense short context (P=48 <= 2048)
+    //    - Mixed dense-root / sparse-child boundary (P=2047, topk=2048)
+    //    - Sparse long context (P=4096 and P=65500, topk=2048, B=16 & B=32)
+    // -------------------------------------------------------------------------
+    {
+        constexpr int HQ = 16, D = 256, HI = 4, DI = 128, TOPK = 2048;
+        const float attn_scale = 0.0625f;
+        const float idx_scale  = 1.0f / std::sqrt(static_cast<float>(HI * DI));
+        uint32_t rng = 0x4E34ABCDu;
+
+        struct QsaRegime {
+            const char* name;
+            int P;
+            int B;
+            std::vector<int32_t> parents;
+        };
+        const std::vector<QsaRegime> regimes = {
+            {"dense-P48-B16",   48,    16, {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 10, 11, 14}},
+            {"bound-P2047-B16", 2047,  16, {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 10, 11, 14}},
+            {"sparse-P4096-B16",4096,  16, {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 10, 11, 14}},
+            {"sparse-64K-B32",  65500, 32, {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5,  6,  6,  7,
+                                            7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 15, 30}},
+        };
+
+        for (const auto& rg : regimes) {
+            const int P = rg.P;
+            const int B = rg.B;
+            const int total_slots = P + B;
+            const int n_pages = (total_slots + 511) / 512;
+            const int score_stride = ((total_slots + 15) & ~15);
+
+            std::vector<int32_t> toks(B);
+            for (int i = 0; i < B; ++i) toks[i] = 500 + i;
+            auto h_plan = build_host_tree_plan(rg.parents, toks, P);
+            DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+            // Non-identity page table to verify paged addressing too!
+            std::vector<int32_t> h_pt(n_pages);
+            for (int p = 0; p < n_pages; ++p) h_pt[p] = n_pages - 1 - p;
+            DevBuf<int32_t> d_pt(n_pages); d_pt.h2d(h_pt);
+
+            const size_t kv_toks = static_cast<size_t>(n_pages) * 512;
+            DevBuf<int8_t>  d_Ki8(kv_toks * D), d_Vi8(kv_toks * D);
+            DevBuf<uint8_t> d_Ku4(kv_toks * (D / 2)), d_Vu4(kv_toks * (D / 2));
+            DevBuf<float>   d_Ks(kv_toks), d_Vs(kv_toks);
+            DevBuf<uint8_t> d_Kidx_fp8(kv_toks * DI), d_Kidx_sc(kv_toks);
+
+            // Fast GPU init of prefix + tree KV and DSA K_idx pages
+            bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Ki8.count + 255) / 256), 256>>>(
+                reinterpret_cast<uint8_t*>(d_Ki8.ptr), d_Ki8.count, 701u + P);
+            bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Vi8.count + 255) / 256), 256>>>(
+                reinterpret_cast<uint8_t*>(d_Vi8.ptr), d_Vi8.count, 702u + P);
+            bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Ku4.count + 255) / 256), 256>>>(
+                d_Ku4.ptr, d_Ku4.count, 703u + P);
+            bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Vu4.count + 255) / 256), 256>>>(
+                d_Vu4.ptr, d_Vu4.count, 704u + P);
+            bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Kidx_fp8.count + 255) / 256), 256>>>(
+                d_Kidx_fp8.ptr, d_Kidx_fp8.count, 705u + P);
+            {
+                std::vector<float> h_sc(kv_toks);
+                std::vector<uint8_t> h_ue8(kv_toks);
+                for (size_t i = 0; i < kv_toks; ++i) {
+                    h_sc[i]  = 0.008f + 0.004f * static_cast<float>(i & 7u);
+                    h_ue8[i] = static_cast<uint8_t>(124u + (i % 6u));
+                }
+                d_Ks.h2d(h_sc); d_Vs.h2d(h_sc); d_Kidx_sc.h2d(h_ue8);
+            }
+
+            // Tree query inputs Q[B, 16, 256], q_idx[B, 4, 128], w_idx[B, 4]
+            std::vector<__half> h_Q(static_cast<size_t>(B) * HQ * D);
+            std::vector<__half> h_qidx(static_cast<size_t>(B) * HI * DI);
+            std::vector<__half> h_widx(static_cast<size_t>(B) * HI);
+            for (auto& v : h_Q)    v = __float2half_rn(rand_sym(rng, 0.5f));
+            for (auto& v : h_qidx) v = __float2half_rn(rand_sym(rng, 0.6f));
+            for (auto& v : h_widx) v = __float2half_rn(0.3f + rand_sym(rng, 0.4f));
+
+            DevBuf<__half>  d_Q(h_Q.size()), d_qidx(h_qidx.size()), d_widx(h_widx.size());
+            d_Q.h2d(h_Q); d_qidx.h2d(h_qidx); d_widx.h2d(h_widx);
+
+            DevBuf<float>   d_scores(static_cast<size_t>(B) * score_stride);
+            d_scores.zero();
+            DevBuf<int32_t> d_topk(static_cast<size_t>(B) * TOPK);
+            DevBuf<uint8_t> d_mqa_sc(nope_mqa_decode_scratch_bytes(B, HQ, D, 64));
+            DevBuf<__half>  d_O_k8(static_cast<size_t>(B) * HQ * D), d_O_k4(static_cast<size_t>(B) * HQ * D);
+
+            // Run Tree DSA Scorer + Tree DSA TopK + Tree NoPE MQA (K8V8 & K4V4)
+            dsa_indexer_score_fp8_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __half>(
+                d_qidx.ptr, d_widx.ptr, d_Kidx_fp8.ptr, d_Kidx_sc.ptr, d_pt.ptr,
+                d_plan.ptr, d_scores.ptr, B, total_slots, score_stride, TOPK, idx_scale);
+            dsa_topk_select_tree_plan<optc::kernels::DFlash2TreePlanDevice>(
+                d_scores.ptr, d_plan.ptr, d_topk.ptr, B, score_stride, TOPK, /*emit_short_identity=*/true);
+            nope_mqa_decode_tree_plan<optc::kernels::DFlash2TreePlanDevice, true, __half, __half>(
+                d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_plan.ptr, d_topk.ptr, TOPK, d_mqa_sc.ptr, d_O_k8.ptr, B, 64, attn_scale);
+            nope_mqa_decode_k4v4_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __half>(
+                d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_plan.ptr, d_topk.ptr, TOPK, d_mqa_sc.ptr, d_O_k4.ptr, B, HQ, 64, attn_scale);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float>   h_scores; d_scores.d2h(h_scores);
+            std::vector<int32_t> h_topk;   d_topk.d2h(h_topk);
+            std::vector<__half>  h_O_k8, h_O_k4; d_O_k8.d2h(h_O_k8); d_O_k4.d2h(h_O_k4);
+
+            // Verify ZERO non-ancestor leakage in scores AND topk for EVERY tree node t!
+            for (int t = 0; t < B; ++t) {
+                const int valid_len = P + h_plan.depth[t] + 1;
+                const uint32_t mask = h_plan.ancestor_mask[t];
+                const int32_t* tk_row = h_topk.data() + static_cast<size_t>(t) * TOPK;
+                if (valid_len <= TOPK) {
+                    int expect_cnt = 0;
+                    for (int i = 0; i < P; ++i) {
+                        CHECK(tk_row[expect_cnt++] == i, "%s t=%d short topk[%d]=%d != %d", rg.name, t, i, tk_row[i], i);
+                    }
+                    for (int j = 0; j < B; ++j) {
+                        if ((mask >> j) & 1u) {
+                            CHECK(tk_row[expect_cnt] == P + j, "%s t=%d short anc topk[%d]=%d != %d",
+                                  rg.name, t, expect_cnt, tk_row[expect_cnt], P + j);
+                            ++expect_cnt;
+                        }
+                    }
+                    CHECK(expect_cnt == valid_len, "%s t=%d valid_len mismatch %d vs %d", rg.name, t, expect_cnt, valid_len);
+                    for (int i = valid_len; i < TOPK; ++i) {
+                        CHECK(tk_row[i] == -1, "%s t=%d pad[%d]=%d != -1", rg.name, t, i, tk_row[i]);
+                    }
+                } else {
+                    // Check masked scores are exact -INFINITY and no non-ancestor appears in topk!
+                    const float* s_row = h_scores.data() + static_cast<size_t>(t) * score_stride;
+                    for (int j = 0; j < B; ++j) {
+                        uint32_t bits = 0u;
+                        std::memcpy(&bits, &s_row[P + j], 4);
+                        if (((mask >> j) & 1u) == 0u) {
+                            CHECK(bits == 0xFF800000u, "%s t=%d non-ancestor j=%d score bits=0x%08x != -INF", rg.name, t, j, bits);
+                        } else {
+                            CHECK(bits != 0xFF800000u, "%s t=%d ancestor j=%d unexpectedly masked!", rg.name, t, j);
+                        }
+                    }
+                    for (int i = 0; i < TOPK; ++i) {
+                        const int s = tk_row[i];
+                        CHECK(s >= 0 && s < total_slots, "%s t=%d topk[%d]=%d OOB", rg.name, t, i, s);
+                        if (i > 0) CHECK(tk_row[i] > tk_row[i - 1], "%s t=%d topk not strictly ascending!", rg.name, t);
+                        if (s >= P) {
+                            const int j = s - P;
+                            CHECK(((mask >> j) & 1u) != 0u, "%s t=%d NON-ANCESTOR LEAKAGE s=%d (j=%d)!", rg.name, t, s, j);
+                        }
+                    }
+                }
+            }
+
+            // Verify exact parity vs sequential linear decode on 4 representative tree nodes (root, mid-branch, 2 leaves)!
+            std::vector<int> check_nodes = {0, 1, 5, B - 1};
+            float max_k8_err = 0.0f, max_k4_err = 0.0f;
+            int gt1_k8 = 0, gt1_k4 = 0;
+
+            DevBuf<__half>  d_Q1(HQ * D), d_O1(HQ * D);
+            DevBuf<int32_t> d_pos1(1), d_tk1(TOPK);
+            DevBuf<uint8_t> d_sc1(nope_mqa_decode_scratch_bytes(1, HQ, D, 64));
+
+            // For dense regime (P <= 2048), construct exact linear-slot copy per branch by testing with explicit sparse_idx
+            // OR by copying ancestor slots to P..P+depth on a small separate buffer!
+            for (int node : check_nodes) {
+                const int valid_len = P + h_plan.depth[node] + 1;
+                const auto path = extract_root_to_node_path(h_plan, node);
+                CUDA_CHECK(cudaMemcpy(d_Q1.ptr, h_Q.data() + static_cast<size_t>(node) * HQ * D, HQ * D * sizeof(__half), cudaMemcpyHostToDevice));
+
+                // Reference: call standard `nope_mqa_decode` / `nope_mqa_decode_k4v4` with `pos_ids[0] = total_slots - 1`
+                // and `sparse_idx = h_topk[node, 0..TOPK-1]`!
+                // Wait: for `valid_len <= TOPK`, `nope_mqa_decode` uses dense if `causal_len <= topk`, so to force it to attend
+                // to the EXACT physical ancestor slots `{0..P-1} U {P+path}`, set `topk_ref = valid_len`? No, `causal_len > topk`
+                // only triggers when `pos_ids[0] + 1 > topk`. Instead, when `valid_len <= TOPK`, pass `pos_ids[0] = total_slots - 1`
+                // ONLY if `total_slots > TOPK`, otherwise directly verify on CPU against dequantized K8V8/K4V4 pages!
+                if (valid_len > TOPK) {
+                    std::vector<int32_t> h_pos1(1, total_slots - 1);
+                    d_pos1.h2d(h_pos1);
+                    CUDA_CHECK(cudaMemcpy(d_tk1.ptr, h_topk.data() + static_cast<size_t>(node) * TOPK, TOPK * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                    nope_mqa_decode<true, __half, __half>(
+                        d_Q1.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos1.ptr, d_tk1.ptr, TOPK, d_sc1.ptr, d_O1.ptr, 1, 64, attn_scale);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<__half> o_ref; d_O1.d2h(o_ref);
+                    std::vector<float> f_ref(HQ * D);
+                    std::vector<__half> o_got(h_O_k8.begin() + static_cast<size_t>(node) * HQ * D,
+                                              h_O_k8.begin() + static_cast<size_t>(node + 1) * HQ * D);
+                    for (int i = 0; i < HQ * D; ++i) {
+                        f_ref[i] = __half2float(o_ref[i]);
+                        max_k8_err = std::max(max_k8_err, std::fabs(__half2float(o_got[i]) - f_ref[i]));
+                    }
+                    int g8 = 0; (void)max_rel_or_abs_f16_f32(o_got, f_ref, &g8); gt1_k8 += g8;
+
+                    nope_mqa_decode_k4v4<__half, __half>(
+                        d_Q1.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos1.ptr, d_tk1.ptr, TOPK, d_sc1.ptr, d_O1.ptr, 1, HQ, 64, attn_scale);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    d_O1.d2h(o_ref);
+                    std::vector<__half> o_got4(h_O_k4.begin() + static_cast<size_t>(node) * HQ * D,
+                                               h_O_k4.begin() + static_cast<size_t>(node + 1) * HQ * D);
+                    for (int i = 0; i < HQ * D; ++i) {
+                        f_ref[i] = __half2float(o_ref[i]);
+                        max_k4_err = std::max(max_k4_err, std::fabs(__half2float(o_got4[i]) - f_ref[i]));
+                    }
+                    int g4 = 0; (void)max_rel_or_abs_f16_f32(o_got4, f_ref, &g4); gt1_k4 += g4;
+                } else {
+                    // Dense regime (valid_len <= TOPK): force linear `nope_mqa_decode` with `topk_ref = valid_len` and
+                    // `pos_ids[0] = valid_len` (so `causal_len = valid_len + 1 > topk_ref` -> uses sparse_idx[0..valid_len-1]
+                    // containing exact `0..P-1` + `P + ancestors`!). Wait: `pos >= causal_len` check in `nope_mqa_decode`
+                    // needs `pos_ids[0] >= total_slots - 1`, so pass `pos_ids[0] = total_slots` (> valid_len)!
+                    const int topk_ref = valid_len;
+                    std::vector<int32_t> h_pos1(1, std::max(total_slots, valid_len));
+                    d_pos1.h2d(h_pos1);
+                    DevBuf<int32_t> d_tk_dense(topk_ref);
+                    CUDA_CHECK(cudaMemcpy(d_tk_dense.ptr, h_topk.data() + static_cast<size_t>(node) * TOPK, topk_ref * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+                    nope_mqa_decode<true, __half, __half>(
+                        d_Q1.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos1.ptr, d_tk_dense.ptr, topk_ref, d_sc1.ptr, d_O1.ptr, 1, 64, attn_scale);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    std::vector<__half> o_ref; d_O1.d2h(o_ref);
+                    std::vector<float> f_ref(HQ * D);
+                    std::vector<__half> o_got(h_O_k8.begin() + static_cast<size_t>(node) * HQ * D,
+                                              h_O_k8.begin() + static_cast<size_t>(node + 1) * HQ * D);
+                    for (int i = 0; i < HQ * D; ++i) {
+                        f_ref[i] = __half2float(o_ref[i]);
+                        max_k8_err = std::max(max_k8_err, std::fabs(__half2float(o_got[i]) - f_ref[i]));
+                    }
+                    int g8 = 0; (void)max_rel_or_abs_f16_f32(o_got, f_ref, &g8); gt1_k8 += g8;
+
+                    nope_mqa_decode_k4v4<__half, __half>(
+                        d_Q1.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos1.ptr, d_tk_dense.ptr, topk_ref, d_sc1.ptr, d_O1.ptr, 1, HQ, 64, attn_scale);
+                    CUDA_CHECK(cudaDeviceSynchronize());
+                    d_O1.d2h(o_ref);
+                    std::vector<__half> o_got4(h_O_k4.begin() + static_cast<size_t>(node) * HQ * D,
+                                               h_O_k4.begin() + static_cast<size_t>(node + 1) * HQ * D);
+                    for (int i = 0; i < HQ * D; ++i) {
+                        f_ref[i] = __half2float(o_ref[i]);
+                        max_k4_err = std::max(max_k4_err, std::fabs(__half2float(o_got4[i]) - f_ref[i]));
+                    }
+                    int g4 = 0; (void)max_rel_or_abs_f16_f32(o_got4, f_ref, &g4); gt1_k4 += g4;
+                }
+            }
+            CHECK(max_k8_err < 1e-3f && gt1_k8 == 0, "%s K8V8 err=%.4e gt1=%d", rg.name, max_k8_err, gt1_k8);
+            CHECK(max_k4_err < 1e-3f && gt1_k4 == 0, "%s K4V4 err=%.4e gt1=%d", rg.name, max_k4_err, gt1_k4);
+            printf("[N4 QSA/DSA Tree %-16s] K8V8=%.2e K4V4=%.2e (>1ulp=0, 0 leakage) PASS\n", rg.name, max_k8_err, max_k4_err);
+
+            if (P == 4096) {
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    dsa_indexer_score_fp8_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __half>(
+                        d_qidx.ptr, d_widx.ptr, d_Kidx_fp8.ptr, d_Kidx_sc.ptr, d_pt.ptr,
+                        d_plan.ptr, d_scores.ptr, B, total_slots, score_stride, TOPK, idx_scale, st);
+                }, d_scores.ptr, d_scores.count * sizeof(float), "N4 dsa_score_fp8_tree P=4096");
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    dsa_topk_select_tree_plan<optc::kernels::DFlash2TreePlanDevice>(
+                        d_scores.ptr, d_plan.ptr, d_topk.ptr, B, score_stride, TOPK, true, st);
+                }, d_topk.ptr, d_topk.count * sizeof(int32_t), "N4 dsa_topk_tree P=4096");
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    nope_mqa_decode_tree_plan<optc::kernels::DFlash2TreePlanDevice, true, __half, __half>(
+                        d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_plan.ptr, d_topk.ptr, TOPK, d_mqa_sc.ptr, d_O_k8.ptr, B, 64, attn_scale, st);
+                }, d_O_k8.ptr, d_O_k8.count * sizeof(__half), "N4 nope_mqa_k8v8_tree P=4096");
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    nope_mqa_decode_k4v4_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __half>(
+                        d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_plan.ptr, d_topk.ptr, TOPK, d_mqa_sc.ptr, d_O_k4.ptr, B, HQ, 64, attn_scale, st);
+                }, d_O_k4.ptr, d_O_k4.count * sizeof(__half), "N4 nope_mqa_k4v4_tree P=4096");
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3) One-Shot Ascending In-Place KV & DSA Compaction (`nope_mqa_compact_tree_kv_all_layers`)
+    //    Tested across all 8 QSA layers, crossing 512-token page boundary (P=508) with scrambled page_table!
+    // -------------------------------------------------------------------------
+    {
+        constexpr int N_QSA = 8, NP = 3, P = 508;
+        constexpr size_t TOKS = static_cast<size_t>(NP) * 512;
+        const std::vector<int32_t> h_pt = {2, 0, 1}; // scrambled page table!
+        const std::vector<int32_t> win_path = {0, 3, 7, 12, 15}; // crosses page boundary 508 -> 512+!
+        const int nc = static_cast<int>(win_path.size());
+
+        DevBuf<int32_t> d_pt(NP), d_wp(32), d_nc(1), d_P(1);
+        d_pt.h2d(h_pt);
+        std::vector<int32_t> wp32(32, 0); for (int i = 0; i < nc; ++i) wp32[i] = win_path[i];
+        d_wp.h2d(wp32);
+        std::vector<int32_t> h_nc1(1, nc), h_P1(1, P);
+        d_nc.h2d(h_nc1); d_P.h2d(h_P1);
+
+        std::vector<DevBuf<__half>>  d_Kf16(N_QSA), d_Vf16(N_QSA), d_Kif16(N_QSA);
+        std::vector<DevBuf<int8_t>>  d_Ki8(N_QSA), d_Vi8(N_QSA);
+        std::vector<DevBuf<uint8_t>> d_Ku4(N_QSA), d_Vu4(N_QSA), d_Kif8(N_QSA), d_Kis8(N_QSA);
+        std::vector<DevBuf<float>>   d_Ks(N_QSA), d_Vs(N_QSA);
+
+        std::vector<__half*>  pKf16(N_QSA), pVf16(N_QSA), pKif16(N_QSA);
+        std::vector<int8_t*>  pKi8(N_QSA), pVi8(N_QSA);
+        std::vector<uint8_t*> pKu4(N_QSA), pVu4(N_QSA), pKif8(N_QSA), pKis8(N_QSA);
+        std::vector<float*>   pKs(N_QSA), pVs(N_QSA);
+
+        std::vector<std::vector<uint8_t>> orig_Ku4(N_QSA), orig_Kif8(N_QSA), orig_Kis8(N_QSA);
+        std::vector<std::vector<int8_t>>  orig_Ki8(N_QSA);
+        std::vector<std::vector<float>>   orig_Ks(N_QSA);
+
+        uint32_t rng = 0x51A09999u;
+        for (int q = 0; q < N_QSA; ++q) {
+            std::vector<__half>  hkf(TOKS * 256), hvf(TOKS * 256), hkif(TOKS * 128);
+            std::vector<int8_t>  hki8(TOKS * 256), hvi8(TOKS * 256);
+            std::vector<uint8_t> hku4(TOKS * 128), hvu4(TOKS * 128), hkif8(TOKS * 128), hkis8(TOKS);
+            std::vector<float>   hks(TOKS), hvs(TOKS);
+            for (size_t i = 0; i < TOKS * 128; ++i) {
+                hku4[i]  = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+                hvu4[i]  = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+                hkif8[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+                hkif[i]  = __float2half_rn(rand_sym(rng, 1.0f));
+            }
+            for (size_t i = 0; i < TOKS * 256; ++i) {
+                hki8[i] = static_cast<int8_t>((xorshift32(rng) % 251u) - 125);
+                hvi8[i] = static_cast<int8_t>((xorshift32(rng) % 251u) - 125);
+                hkf[i]  = __float2half_rn(rand_sym(rng, 1.0f));
+                hvf[i]  = __float2half_rn(rand_sym(rng, 1.0f));
+            }
+            for (size_t i = 0; i < TOKS; ++i) {
+                hks[i]   = 0.01f * static_cast<float>(1 + (i % 17));
+                hvs[i]   = 0.02f * static_cast<float>(1 + (i % 13));
+                hkis8[i] = static_cast<uint8_t>(120u + (i % 20u));
+            }
+            d_Kf16[q].h2d(hkf);   d_Vf16[q].h2d(hvf);   d_Kif16[q].h2d(hkif);
+            d_Ki8[q].h2d(hki8);   d_Vi8[q].h2d(hvi8);
+            d_Ku4[q].h2d(hku4);   d_Vu4[q].h2d(hvu4);
+            d_Kif8[q].h2d(hkif8); d_Kis8[q].h2d(hkis8);
+            d_Ks[q].h2d(hks);     d_Vs[q].h2d(hvs);
+
+            pKf16[q]  = d_Kf16[q].ptr;  pVf16[q]  = d_Vf16[q].ptr;  pKif16[q] = d_Kif16[q].ptr;
+            pKi8[q]   = d_Ki8[q].ptr;   pVi8[q]   = d_Vi8[q].ptr;
+            pKu4[q]   = d_Ku4[q].ptr;   pVu4[q]   = d_Vu4[q].ptr;
+            pKif8[q]  = d_Kif8[q].ptr;  pKis8[q]  = d_Kis8[q].ptr;
+            pKs[q]    = d_Ks[q].ptr;    pVs[q]    = d_Vs[q].ptr;
+
+            orig_Ku4[q] = std::move(hku4); orig_Ki8[q] = std::move(hki8);
+            orig_Kif8[q] = std::move(hkif8); orig_Kis8[q] = std::move(hkis8); orig_Ks[q] = std::move(hks);
+        }
+
+        DevBuf<__half*>  dpKf16(N_QSA), dpVf16(N_QSA), dpKif16(N_QSA);
+        DevBuf<int8_t*>  dpKi8(N_QSA), dpVi8(N_QSA);
+        DevBuf<uint8_t*> dpKu4(N_QSA), dpVu4(N_QSA), dpKif8(N_QSA), dpKis8(N_QSA);
+        DevBuf<float*>   dpKs(N_QSA), dpVs(N_QSA);
+        dpKf16.h2d(pKf16); dpVf16.h2d(pVf16); dpKif16.h2d(pKif16);
+        dpKi8.h2d(pKi8);   dpVi8.h2d(pVi8);
+        dpKu4.h2d(pKu4);   dpVu4.h2d(pVu4);
+        dpKif8.h2d(pKif8); dpKis8.h2d(pKis8);
+        dpKs.h2d(pKs);     dpVs.h2d(pVs);
+
+        nope_mqa_compact_tree_kv_all_layers(
+            dpKf16.ptr, dpVf16.ptr, dpKi8.ptr, dpVi8.ptr, dpKu4.ptr, dpVu4.ptr,
+            dpKs.ptr, dpVs.ptr, dpKif8.ptr, dpKis8.ptr, dpKif16.ptr,
+            d_pt.ptr, d_wp.ptr, d_nc.ptr, d_P.ptr, N_QSA);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        auto tok_slot = [&](int pos) -> size_t {
+            return static_cast<size_t>(h_pt[pos >> 9]) * 512 + (pos & 511);
+        };
+        for (int q = 0; q < N_QSA; ++q) {
+            std::vector<uint8_t> got_u4, got_if8, got_is8;
+            std::vector<int8_t>  got_i8;
+            std::vector<float>   got_ks;
+            d_Ku4[q].d2h(got_u4); d_Ki8[q].d2h(got_i8); d_Kif8[q].d2h(got_if8); d_Kis8[q].d2h(got_is8); d_Ks[q].d2h(got_ks);
+            for (int k = 0; k < nc; ++k) {
+                const size_t src_t = tok_slot(P + win_path[k]);
+                const size_t dst_t = tok_slot(P + k);
+                CHECK(std::memcmp(&got_u4[dst_t * 128], &orig_Ku4[q][src_t * 128], 128) == 0, "K4V4 compact mismatch q=%d k=%d", q, k);
+                CHECK(std::memcmp(&got_i8[dst_t * 256], &orig_Ki8[q][src_t * 256], 256) == 0, "K8V8 compact mismatch q=%d k=%d", q, k);
+                CHECK(std::memcmp(&got_if8[dst_t * 128], &orig_Kif8[q][src_t * 128], 128) == 0, "K_idx FP8 compact mismatch q=%d k=%d", q, k);
+                CHECK(got_is8[dst_t] == orig_Kis8[q][src_t], "K_idx UE8M0 compact mismatch q=%d k=%d", q, k);
+                CHECK(got_ks[dst_t] == orig_Ks[q][src_t], "K_scales compact mismatch q=%d k=%d", q, k);
+            }
+            // Verify prefix slot P-1 was untouched!
+            const size_t pre_t = tok_slot(P - 1);
+            CHECK(std::memcmp(&got_u4[pre_t * 128], &orig_Ku4[q][pre_t * 128], 128) == 0, "Prefix slot overwritten q=%d", q);
+        }
+        printf("[N4 QSA KV Compact 8L] cross-page P=508 (FP16+K8V8+K4V4+FP8_DSA+UE8M0) 0-ULP PASS\n");
+
+        // 10x Graph Determinism (restore layer 0 Ku4 before each compact inside graph!)
+        DevBuf<uint8_t> d_Ku4_backup(orig_Ku4[0].size()); d_Ku4_backup.h2d(orig_Ku4[0]);
+        verify_graph_10x_bytes([&](cudaStream_t st) {
+            CUDA_CHECK(cudaMemcpyAsync(d_Ku4[0].ptr, d_Ku4_backup.ptr, orig_Ku4[0].size(), cudaMemcpyDeviceToDevice, st));
+            nope_mqa_compact_tree_kv_all_layers(
+                nullptr, nullptr, nullptr, nullptr, dpKu4.ptr, dpVu4.ptr,
+                dpKs.ptr, dpVs.ptr, dpKif8.ptr, dpKis8.ptr, nullptr,
+                d_pt.ptr, d_wp.ptr, d_nc.ptr, d_P.ptr, N_QSA, 0, 0, st);
+        }, d_Ku4[0].ptr, d_Ku4[0].count, "N4 nope_mqa_compact_kv_8L");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4) Tree Epilogue / Verify Helper (`nemochonk_tree_verify_commit_kernel`)
+    //    Tests root-mismatch (n_commit=1), partial-branch match, full-leaf match, and 10x CUDA Graph!
+    // -------------------------------------------------------------------------
+    {
+        const std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 5, 6, 7, 10, 11, 14};
+        const int B = static_cast<int>(parents.size());
+        std::vector<int32_t> toks(B);
+        for (int i = 0; i < B; ++i) toks[i] = 2000 + i * 11;
+        auto h_plan = build_host_tree_plan(parents, toks, /*anchor_pos=*/1234);
+
+        DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+        CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+        DevBuf<int32_t> d_out_tok(B), d_win_path(32), d_emit(32), d_nc(1), d_next_tok(1), d_pos(1), d_pre_pos(1);
+
+        auto run_verify_case = [&](const char* cname, const std::vector<int32_t>& out_tok,
+                                   const std::vector<int32_t>& exp_wp, const std::vector<int32_t>& exp_emit) {
+            d_out_tok.h2d(out_tok);
+            std::vector<int32_t> h_pos0(1, 1234);
+            d_pos.h2d(h_pos0);
+            d_win_path.zero(); d_emit.zero();
+            nemochonk_tree_verify_commit_plan(
+                d_out_tok.ptr, d_plan.ptr,
+                d_win_path.ptr, d_emit.ptr, d_nc.ptr, d_next_tok.ptr, d_pos.ptr, d_pre_pos.ptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<int32_t> got_wp, got_emit, got_nc, got_nxt, got_pos, got_pre;
+            d_win_path.d2h(got_wp); d_emit.d2h(got_emit); d_nc.d2h(got_nc);
+            d_next_tok.d2h(got_nxt); d_pos.d2h(got_pos); d_pre_pos.d2h(got_pre);
+
+            const int exp_n = static_cast<int>(exp_wp.size());
+            CHECK(got_nc[0] == exp_n, "%s n_commit=%d != %d", cname, got_nc[0], exp_n);
+            CHECK(got_pre[0] == 1234, "%s pre_pos=%d != 1234", cname, got_pre[0]);
+            CHECK(got_pos[0] == 1234 + exp_n, "%s new_pos=%d != %d", cname, got_pos[0], 1234 + exp_n);
+            CHECK(got_nxt[0] == exp_emit.back(), "%s next_anchor_tok=%d != %d", cname, got_nxt[0], exp_emit.back());
+            for (int i = 0; i < exp_n; ++i) {
+                CHECK(got_wp[i] == exp_wp[i], "%s win_path[%d]=%d != %d", cname, i, got_wp[i], exp_wp[i]);
+                CHECK(got_emit[i] == exp_emit[i], "%s emit[%d]=%d != %d", cname, i, got_emit[i], exp_emit[i]);
+            }
+            printf("[N4 Tree Verify %-14s] n_commit=%d next_tok=%d pos=%d->%d PASS\n",
+                   cname, got_nc[0], got_nxt[0], got_pre[0], got_pos[0]);
+        };
+
+        // Case A: Root mismatch -> n_commit = 1
+        {
+            std::vector<int32_t> ot(B, 99999);
+            ot[0] = 77777; // matches neither child 1 nor child 2
+            run_verify_case("root-mismatch", ot, {0}, {77777});
+        }
+        // Case B: Partial branch match (0 -> 2 -> 5 -> 10, mismatch at 10)
+        {
+            std::vector<int32_t> ot(B, 99999);
+            ot[0]  = toks[2];
+            ot[2]  = toks[5];
+            ot[5]  = toks[10];
+            ot[10] = 88888; // does not match child 13
+            run_verify_case("partial-branch", ot, {0, 2, 5, 10}, {toks[2], toks[5], toks[10], 88888});
+        }
+        // Case C: Full deepest leaf match (0 -> 1 -> 3 -> 6 -> 11 -> 14 -> 15, bonus token at leaf 15!)
+        {
+            std::vector<int32_t> ot(B, 99999);
+            ot[0]  = toks[1];
+            ot[1]  = toks[3];
+            ot[3]  = toks[6];
+            ot[6]  = toks[11];
+            ot[11] = toks[14];
+            ot[14] = toks[15];
+            ot[15] = 55555; // bonus token after leaf
+            run_verify_case("full-leaf", ot, {0, 1, 3, 6, 11, 14, 15},
+                            {toks[1], toks[3], toks[6], toks[11], toks[14], toks[15], 55555});
+
+            // 10x CUDA Graph Determinism
+            DevBuf<int32_t> d_pos_init(1);
+            std::vector<int32_t> h_p0(1, 1234); d_pos_init.h2d(h_p0);
+            verify_graph_10x_bytes([&](cudaStream_t st) {
+                CUDA_CHECK(cudaMemcpyAsync(d_pos.ptr, d_pos_init.ptr, sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+                nemochonk_tree_verify_commit_plan(
+                    d_out_tok.ptr, d_plan.ptr,
+                    d_win_path.ptr, d_emit.ptr, d_nc.ptr, d_next_tok.ptr, d_pos.ptr, d_pre_pos.ptr, st);
+            }, d_emit.ptr, 7 * sizeof(int32_t), "N4 tree_verify_commit");
+        }
+    }
+
+    printf("=== ALL WAVE N4 TREE-DFLASH2 CHECKS PASSED ===\n");
+}
+
+void run_wave_n4_paired_microbench() {
+    printf("\n=== Wave N4 Paired Cold-L2 Microbench (32L Tree GDP vs Wave N3 Linear B=16 + S_snap, P0 Locked) ===\n");
+    constexpr size_t kFlushElems = (128ULL << 20) / sizeof(uint32_t);
+    DevBuf<uint32_t> d_flush(kFlushElems);
+    DevBuf<float> d_sink(1);
+    auto flush_l2 = [&](uint32_t s) {
+        l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256>>>(d_flush.ptr, kFlushElems, s);
+    };
+    auto burn_p0 = [&](int ms_target) {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t s = 1200u;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms_target) {
+            p0_warmup_kernel<<<512, 256>>>(d_sink.ptr, 80000);
+            flush_l2(s++);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    };
+    burn_p0(250);
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    auto time_cold_us = [&](int warmup, int iters, auto fn) -> double {
+        burn_p0(15);
+        for (int i = 0; i < warmup; ++i) { flush_l2(static_cast<uint32_t>(i)); fn(); }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<double> samples;
+        samples.reserve(iters);
+        for (int i = 0; i < iters; ++i) {
+            flush_l2(static_cast<uint32_t>(i + 200));
+            CUDA_CHECK(cudaEventRecord(ev0));
+            fn();
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            samples.push_back(static_cast<double>(ms) * 1000.0);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    // Full 32-layer NemoChonk Nano GDP geometry: H=24, Dk=128, Dv=64, P=3, B=16
+    constexpr int NL = 32, B = 16, H = 24, Dk = 128, Dv = 64, P_hh = 3;
+    constexpr int dq = H * Dk, dk = H * P_hh * Dk, dv = H * P_hh * Dv, dtot = dq + dk + dv;
+    constexpr size_t S_elems = static_cast<size_t>(H) * Dv * Dk;
+    constexpr size_t C_elems = static_cast<size_t>(3) * dtot;
+
+    // Realistic B=16 branching tree (depth 5, num_forks=4, n_commit=4 typical accepted path)
+    const std::vector<int32_t> parents = {-1, 0, 0, 1, 1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    std::vector<int32_t> toks(B);
+    for (int i = 0; i < B; ++i) toks[i] = 100 + i;
+    auto h_plan = build_host_tree_plan(parents, toks, /*anchor_pos=*/1024);
+    DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+    CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+    // Allocate 32L live states + linear S_snap/conv_snap + Wave N4 fork_stack & commit caches
+    DevBuf<float>         d_S_live_all(static_cast<size_t>(NL) * S_elems);
+    DevBuf<float>         d_S_snap_all(static_cast<size_t>(NL) * B * S_elems); // 384 MiB!
+    DevBuf<__nv_bfloat16> d_C_live_all(static_cast<size_t>(NL) * C_elems);
+    DevBuf<__nv_bfloat16> d_C_snap_all(static_cast<size_t>(NL) * B * C_elems); // 49.5 MiB!
+    d_S_live_all.zero(); d_S_snap_all.zero(); d_C_live_all.zero(); d_C_snap_all.zero();
+
+    std::vector<float*> h_S_ptrs(NL);
+    std::vector<__nv_bfloat16*> h_C_ptrs(NL);
+    for (int g = 0; g < NL; ++g) {
+        h_S_ptrs[g] = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+        h_C_ptrs[g] = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+    }
+    DevBuf<float*> d_S_ptrs(NL); d_S_ptrs.h2d(h_S_ptrs);
+    DevBuf<__nv_bfloat16*> d_C_ptrs(NL); d_C_ptrs.h2d(h_C_ptrs);
+
+    const size_t fork_bytes   = gdp_tree_fork_stack_bytes(B, H, Dv, Dk);
+    const size_t cc_f32_bytes = gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(NL, B, H, dtot);
+    const size_t cc_f16_bytes = gdp_tree_commit_cache_bytes<__half, __nv_bfloat16>(NL, B, H, dtot);
+    const size_t lin_snap_bytes = d_S_snap_all.count * sizeof(float) + d_C_snap_all.count * sizeof(__nv_bfloat16);
+
+    DevBuf<uint8_t> d_fork_stack(fork_bytes);
+    DevBuf<uint8_t> d_cc_f32_buf(cc_f32_bytes);
+    DevBuf<uint8_t> d_cc_f16_buf(cc_f16_bytes);
+    auto cc_f32 = gdp_tree_bind_commit_cache<float, __nv_bfloat16>(d_cc_f32_buf.ptr, NL, B, H, dtot);
+    auto cc_f16 = gdp_tree_bind_commit_cache<__half, __nv_bfloat16>(d_cc_f16_buf.ptr, NL, B, H, dtot);
+
+    DevBuf<__half>        d_qr(static_cast<size_t>(B) * dq), d_kr(static_cast<size_t>(B) * dk), d_vr(static_cast<size_t>(B) * dv);
+    DevBuf<__half>        d_z(static_cast<size_t>(B) * H * Dv), d_b(static_cast<size_t>(B) * H * P_hh), d_a(static_cast<size_t>(B) * H), d_o(static_cast<size_t>(B) * H * Dv);
+    DevBuf<float>         d_qc(static_cast<size_t>(B) * dq), d_kc(static_cast<size_t>(B) * dk), d_vc(static_cast<size_t>(B) * dv);
+    DevBuf<__nv_bfloat16> d_cw(static_cast<size_t>(dtot) * 4);
+    DevBuf<float>         d_al(H), d_dtb(H), d_on(H * Dv);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_qr.count + 255) / 256), 256>>>(d_qr.ptr, d_qr.count, 11u);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_kr.count + 255) / 256), 256>>>(d_kr.ptr, d_kr.count, 12u);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_vr.count + 255) / 256), 256>>>(d_vr.ptr, d_vr.count, 13u);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 14u);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 15u);
+    bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 16u);
+    d_cw.zero(); d_al.zero(); d_dtb.zero(); d_on.zero();
+
+    DevBuf<int32_t> d_wp(32), d_nc(1);
+    std::vector<int32_t> h_wp(32, 0), h_nc(1, 4);
+    h_wp[0] = 0; h_wp[1] = 1; h_wp[2] = 3; h_wp[3] = 6;
+    d_wp.h2d(h_wp); d_nc.h2d(h_nc);
+
+    printf("  [N4 VRAM 32L B=16] Linear S_snap+conv_snap=%.2f MiB | Tree-FP32=%.2f MiB (saved %.2f MiB) | Tree-FP16=%.2f MiB (saved %.2f MiB!)\n",
+           lin_snap_bytes / (1024.0 * 1024.0),
+           (fork_bytes + cc_f32_bytes) / (1024.0 * 1024.0),
+           (lin_snap_bytes - (fork_bytes + cc_f32_bytes)) / (1024.0 * 1024.0),
+           (fork_bytes + cc_f16_bytes) / (1024.0 * 1024.0),
+           (lin_snap_bytes - (fork_bytes + cc_f16_bytes)) / (1024.0 * 1024.0));
+
+    auto run_linear_32L = [&](cudaStream_t st = nullptr) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            float* Ss = d_S_snap_all.ptr + static_cast<size_t>(g) * B * S_elems;
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            __nv_bfloat16* Cs = d_C_snap_all.ptr + static_cast<size_t>(g) * B * C_elems;
+            gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr,
+                Cl, Cl, Cs, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+            gdp_decode_fused<float, __half, __half>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, Ss, d_o.ptr, B, H, 1e-5f, false, 0.0f, st);
+        }
+        // Wave N3 linear rollback copy: S_snap[acc] -> S_live (24 MiB) + conv_snap[acc] -> conv_live (3.09 MiB)
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            const float* Ss = d_S_snap_all.ptr + (static_cast<size_t>(g) * B + 3) * S_elems;
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            const __nv_bfloat16* Cs = d_C_snap_all.ptr + (static_cast<size_t>(g) * B + 3) * C_elems;
+            CUDA_CHECK(cudaMemcpyAsync(Sl, Ss, S_elems * sizeof(float), cudaMemcpyDeviceToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(Cl, Cs, C_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, st));
+        }
+    };
+
+    auto run_linear_fwd_only_32L = [&](cudaStream_t st = nullptr) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            float* Ss = d_S_snap_all.ptr + static_cast<size_t>(g) * B * S_elems;
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            __nv_bfloat16* Cs = d_C_snap_all.ptr + static_cast<size_t>(g) * B * C_elems;
+            gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr,
+                Cl, Cl, Cs, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+            gdp_decode_fused<float, __half, __half>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, Ss, d_o.ptr, B, H, 1e-5f, false, 0.0f, st);
+        }
+    };
+
+    auto run_tree_32L_f32 = [&](bool use_cluster, cudaStream_t st = nullptr) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr,
+                Cl, cc_f32.conv_layer(g), d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, reinterpret_cast<float*>(d_fork_stack.ptr),
+                cc_f32.k_layer(g), cc_f32.v_layer(g), cc_f32.bd_layer(g),
+                d_plan.ptr, d_o.ptr, B, H, 1e-5f, false, 0.0f, st, use_cluster);
+        }
+        gdp_commit_tree_path_all_layers<float, __nv_bfloat16>(d_S_ptrs.ptr, d_C_ptrs.ptr, cc_f32, d_wp.ptr, d_nc.ptr, 0, st);
+    };
+
+    auto run_tree_32L_f16 = [&](bool use_cluster, cudaStream_t st = nullptr) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr,
+                Cl, cc_f16.conv_layer(g), d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, __half>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, reinterpret_cast<float*>(d_fork_stack.ptr),
+                cc_f16.k_layer(g), cc_f16.v_layer(g), cc_f16.bd_layer(g),
+                d_plan.ptr, d_o.ptr, B, H, 1e-5f, false, 0.0f, st, use_cluster);
+        }
+        gdp_commit_tree_path_all_layers<__half, __nv_bfloat16>(d_S_ptrs.ptr, d_C_ptrs.ptr, cc_f16, d_wp.ptr, d_nc.ptr, 0, st);
+    };
+
+    // CUDA-Graph Cold-L2 Paired Runner (exact SPEC_WHILE execution mode!)
+    auto run_graph_cold_paired = [&](const char* lbl, auto fn_ctl, auto fn_cand) {
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        auto time_graph_cold = [&](auto fn) -> double {
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            fn(gs);
+            CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            burn_p0(15);
+            for (int w = 0; w < 3; ++w) {
+                l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256, 0, gs>>>(d_flush.ptr, kFlushElems, static_cast<uint32_t>(w));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            std::vector<double> samples;
+            for (int it = 0; it < 15; ++it) {
+                l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256, 0, gs>>>(d_flush.ptr, kFlushElems, static_cast<uint32_t>(it + 300));
+                CUDA_CHECK(cudaEventRecord(ev0, gs));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                CUDA_CHECK(cudaEventRecord(ev1, gs));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                samples.push_back(static_cast<double>(ms) * 1000.0);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        const double t1 = time_graph_cold(fn_ctl);
+        const double tc = time_graph_cold(fn_cand);
+        const double t2 = time_graph_cold(fn_ctl);
+        CUDA_CHECK(cudaStreamDestroy(gs));
+        const double ctl = 0.5 * (t1 + t2);
+        const double drift = std::fabs(t2 - t1) / std::max(ctl, 1e-9) * 100.0;
+        printf("[N4-Graph  %-34s] CTL1=%7.1f  CAND=%7.1f  CTL2=%7.1f us (drift=%.1f%%) -> %.2fx (delta=%+.1f us)\n",
+               lbl, t1, tc, t2, drift, ctl / std::max(tc, 1e-9), tc - ctl);
+    };
+
+    run_graph_cold_paired("32L B=16 Fwd+Commit vs Fwd+S_snap", run_linear_fwd_only_32L, [&](cudaStream_t st) { run_tree_32L_f32(true, st); });
+    run_graph_cold_paired("32L B=16 Tree-FP32 (Cluster)",      run_linear_32L,          [&](cudaStream_t st) { run_tree_32L_f32(true, st); });
+    run_graph_cold_paired("32L B=16 Tree-FP32 (No-Cluster)",   run_linear_32L,          [&](cudaStream_t st) { run_tree_32L_f32(false, st); });
+    run_graph_cold_paired("32L B=16 Tree-FP16 (Cluster)",      run_linear_32L,          [&](cudaStream_t st) { run_tree_32L_f16(true, st); });
+
+    // Component breakdown (32L Graph Cold-L2)
+    auto time_comp = [&](auto fn) -> double {
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+        fn(gs);
+        CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+        std::vector<double> samples;
+        for (int it = 0; it < 15; ++it) {
+            l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256, 0, gs>>>(d_flush.ptr, kFlushElems, static_cast<uint32_t>(it + 500));
+            CUDA_CHECK(cudaEventRecord(ev0, gs));
+            CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            CUDA_CHECK(cudaEventRecord(ev1, gs));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            samples.push_back(static_cast<double>(ms) * 1000.0);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaStreamDestroy(gs));
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    const double t_lin_conv = time_comp([&](cudaStream_t st) {
+        for (int g = 0; g < NL; ++g) {
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            __nv_bfloat16* Cs = d_C_snap_all.ptr + static_cast<size_t>(g) * B * C_elems;
+            gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr, Cl, Cl, Cs, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+        }
+    });
+    const double t_tree_conv = time_comp([&](cudaStream_t st) {
+        for (int g = 0; g < NL; ++g) {
+            __nv_bfloat16* Cl = d_C_live_all.ptr + static_cast<size_t>(g) * C_elems;
+            gdp_causal_conv1d_silu_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_qr.ptr, d_kr.ptr, d_vr.ptr, d_cw.ptr, nullptr, Cl, cc_f32.conv_layer(g), d_plan.ptr, d_qc.ptr, d_kc.ptr, d_vc.ptr, B, dq, dk, dv, st);
+        }
+    });
+    const double t_lin_gdp = time_comp([&](cudaStream_t st) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            float* Ss = d_S_snap_all.ptr + static_cast<size_t>(g) * B * S_elems;
+            gdp_decode_fused<float, __half, __half>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, Ss, d_o.ptr, B, H, 1e-5f, false, 0.0f, st);
+        }
+    });
+    const double t_tree_gdp = time_comp([&](cudaStream_t st) {
+        for (int g = 0; g < NL; ++g) {
+            float* Sl = d_S_live_all.ptr + static_cast<size_t>(g) * S_elems;
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, reinterpret_cast<float*>(d_fork_stack.ptr),
+                cc_f32.k_layer(g), cc_f32.v_layer(g), cc_f32.bd_layer(g),
+                d_plan.ptr, d_o.ptr, B, H, 1e-5f, false, 0.0f, st, true);
+        }
+    });
+    const double t_commit_f32 = time_cold_us(5, 21, [&]() {
+        gdp_commit_tree_path_all_layers<float, __nv_bfloat16>(d_S_ptrs.ptr, d_C_ptrs.ptr, cc_f32, d_wp.ptr, d_nc.ptr);
+    });
+    const double t_commit_f16 = time_cold_us(5, 21, [&]() {
+        gdp_commit_tree_path_all_layers<__half, __nv_bfloat16>(d_S_ptrs.ptr, d_C_ptrs.ptr, cc_f16, d_wp.ptr, d_nc.ptr);
+    });
+    printf("[N4-Breakdown 32L B=16] conv1d: lin=%.1f -> tree=%.1f us | gdp_step: lin(+S_snap)=%.1f -> tree(fork)=%.1f us | commit(nc=4): f32=%.1f f16=%.1f us\n",
+           t_lin_conv, t_tree_conv, t_lin_gdp, t_tree_gdp, t_commit_f32, t_commit_f16);
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3431,6 +4731,7 @@ int main(int argc, char** argv) {
     std::string oracle_path;
     bool run_bench = false;
     bool run_bench_n3 = false;
+    bool run_bench_n4 = false;
     bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--oracle" && i + 1 < argc) {
@@ -3438,18 +4739,23 @@ int main(int argc, char** argv) {
         } else if (std::string(argv[i]) == "--bench") {
             run_bench = true;
             run_bench_n3 = true;
+            run_bench_n4 = true;
         } else if (std::string(argv[i]) == "--bench-only") {
             run_bench = true;
             run_bench_n3 = true;
+            run_bench_n4 = true;
             bench_only = true;
         } else if (std::string(argv[i]) == "--bench-n3") {
             run_bench_n3 = true;
+            bench_only = true;
+        } else if (std::string(argv[i]) == "--bench-n4") {
+            run_bench_n4 = true;
             bench_only = true;
         }
     }
 
     if (!bench_only) {
-        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 NemoChonk Architectural Ops Unit Test ===\n");
+        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 + Wave N4 NemoChonk Architectural Ops Unit Test ===\n");
         test_wide_residual();
         test_gdp_p3();
         test_clamped_relu2_and_latent_norm();
@@ -3459,6 +4765,7 @@ int main(int argc, char** argv) {
         test_wave_n1_small_proj_and_gdp_long();
         test_wave_n2_levers();
         test_wave_n3_levers();
+        test_wave_n4_tree_dflash2();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
         }
@@ -3469,8 +4776,11 @@ int main(int argc, char** argv) {
     if (run_bench_n3) {
         run_wave_n3_paired_microbench();
     }
+    if (run_bench_n4) {
+        run_wave_n4_paired_microbench();
+    }
     if (!bench_only) {
-        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 + WAVE N3 NEMOCHONK OPS TESTS PASSED!\n");
+        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 + WAVE N3 + WAVE N4 NEMOCHONK OPS TESTS PASSED!\n");
     }
     return 0;
 }
