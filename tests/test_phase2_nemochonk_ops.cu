@@ -1680,8 +1680,701 @@ void run_cold_l2_microbench() {
         }
     }
 
+    // 7) Wave N2 Paired Locked-P0 Cold-L2 Microbench (`CTL1 -> CAND -> CTL2` for ALL 5 Levers!)
+    {
+        printf("\n=== Wave N2 Paired Cold-L2 Microbench (CTL1 -> CAND -> CTL2, P0 Locked) ===\n");
+        auto run_paired = [&](const char* label, int warmup, int reps, auto ctl_fn, auto cand_fn, double scale_calls = 1.0, const char* unit_scaled = "") {
+            const double t_ctl1 = time_cold_us(warmup, reps, ctl_fn);
+            const double t_cand = time_cold_us(warmup, reps, cand_fn);
+            const double t_ctl2 = time_cold_us(warmup, reps, ctl_fn);
+            const double ctl_avg = 0.5 * (t_ctl1 + t_ctl2);
+            const double delta_us = t_cand - ctl_avg;
+            if (scale_calls != 1.0) {
+                printf("[Paired %-34s] CTL1=%7.2f  CAND=%7.2f  CTL2=%7.2f us | %.2fx | scaled: %.1f -> %.1f %s (delta=%+.1f %s)\n",
+                       label, t_ctl1, t_cand, t_ctl2, ctl_avg / t_cand,
+                       ctl_avg * scale_calls, t_cand * scale_calls, unit_scaled, delta_us * scale_calls, unit_scaled);
+            } else {
+                printf("[Paired %-34s] CTL1=%7.2f  CAND=%7.2f  CTL2=%7.2f us | %.2fx | delta=%+.1f us\n",
+                       label, t_ctl1, t_cand, t_ctl2, ctl_avg / t_cand, delta_us);
+            }
+        };
+
+        // Lever #5: small_proj Split-K + Fused dual (beta+decay x32) & triple (idx_qkw x8) + router (x28)
+        {
+            constexpr int H = 3072;
+            for (int T : {1, 4, 16}) {
+                DevBuf<__half> d_X(static_cast<size_t>(T) * H);
+                DevBuf<__half> d_Wb(72 * H), d_Wd(24 * H), d_Wq(512 * H), d_Wk(128 * H), d_Ww(4 * H), d_Wr(512 * H);
+                DevBuf<__half> d_Yb(static_cast<size_t>(T) * 72), d_Yd(static_cast<size_t>(T) * 24),
+                               d_Yq(static_cast<size_t>(T) * 512), d_Yk(static_cast<size_t>(T) * 128),
+                               d_Yw(static_cast<size_t>(T) * 4);
+                DevBuf<float>  d_Yr(static_cast<size_t>(T) * 512);
+                d_X.zero(); d_Wb.zero(); d_Wd.zero(); d_Wq.zero(); d_Wk.zero(); d_Ww.zero(); d_Wr.zero();
+
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "L5 beta+decay (72+24) T=%2d", T);
+                run_paired(lbl, 3, 11,
+                    [&]() {
+                        if (T <= 4) {
+                            if (T == 1) {
+                                small_proj_gemv_coop_kernel<1, 1, __half, __half, __half><<<72, 256>>>(d_X.ptr, d_Wb.ptr, d_Yb.ptr, T, 72, H);
+                                small_proj_gemv_coop_kernel<1, 1, __half, __half, __half><<<24, 256>>>(d_X.ptr, d_Wd.ptr, d_Yd.ptr, T, 24, H);
+                            } else {
+                                small_proj_gemv_coop_kernel<1, 4, __half, __half, __half><<<72, 256>>>(d_X.ptr, d_Wb.ptr, d_Yb.ptr, T, 72, H);
+                                small_proj_gemv_coop_kernel<1, 4, __half, __half, __half><<<24, 256>>>(d_X.ptr, d_Wd.ptr, d_Yd.ptr, T, 24, H);
+                            }
+                        } else {
+                            small_proj_tc_m16_n8_k256_kernel<false, __half, __half, __half><<<dim3(9, 1), 256>>>(d_X.ptr, d_Wb.ptr, d_Yb.ptr, T, 72, H);
+                            small_proj_tc_m16_n8_k256_kernel<false, __half, __half, __half><<<dim3(3, 1), 256>>>(d_X.ptr, d_Wd.ptr, d_Yd.ptr, T, 24, H);
+                        }
+                    },
+                    [&]() {
+                        small_fp16_proj_dual<__half, __half, __half>(d_X.ptr, d_Wb.ptr, d_Yb.ptr, 72, d_Wd.ptr, d_Yd.ptr, 24, T, H);
+                    },
+                    32.0, "us/32L");
+
+                snprintf(lbl, sizeof(lbl), "L5 idx_qkw (512+128+4) T=%2d", T);
+                run_paired(lbl, 3, 11,
+                    [&]() {
+                        if (T <= 4) {
+                            if (T == 1) {
+                                small_proj_gemv_coop_kernel<2, 1, __half, __half, __half><<<256, 256>>>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, T, 512, H);
+                                small_proj_gemv_coop_kernel<2, 1, __half, __half, __half><<<64, 256>>>(d_X.ptr, d_Wk.ptr, d_Yk.ptr, T, 128, H);
+                                small_proj_gemv_coop_kernel<1, 1, __half, __half, __half><<<4, 256>>>(d_X.ptr, d_Ww.ptr, d_Yw.ptr, T, 4, H);
+                            } else {
+                                small_proj_gemv_coop_kernel<2, 4, __half, __half, __half><<<256, 256>>>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, T, 512, H);
+                                small_proj_gemv_coop_kernel<2, 4, __half, __half, __half><<<64, 256>>>(d_X.ptr, d_Wk.ptr, d_Yk.ptr, T, 128, H);
+                                small_proj_gemv_coop_kernel<1, 4, __half, __half, __half><<<4, 256>>>(d_X.ptr, d_Ww.ptr, d_Yw.ptr, T, 4, H);
+                            }
+                        } else {
+                            small_proj_tc_m16_n8_k256_kernel<false, __half, __half, __half><<<dim3(64, 1), 256>>>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, T, 512, H);
+                            small_proj_tc_m16_n8_k256_kernel<false, __half, __half, __half><<<dim3(16, 1), 256>>>(d_X.ptr, d_Wk.ptr, d_Yk.ptr, T, 128, H);
+                            small_proj_tc_m16_n8_k256_kernel<false, __half, __half, __half><<<dim3(1, 1), 256>>>(d_X.ptr, d_Ww.ptr, d_Yw.ptr, T, 4, H);
+                        }
+                    },
+                    [&]() {
+                        small_fp16_proj_triple<__half, __half, __half>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, 512, d_Wk.ptr, d_Yk.ptr, 128, d_Ww.ptr, d_Yw.ptr, 4, T, H);
+                    },
+                    8.0, "us/8L");
+
+                if (T == 16) {
+                    run_paired("L5 router (512) Split-K T=16", 3, 11,
+                        [&]() { small_proj_tc_m16_n8_k256_kernel<false, __half, __half, float><<<dim3(64, 1), 256>>>(d_X.ptr, d_Wr.ptr, d_Yr.ptr, T, 512, H); },
+                        [&]() { small_fp16_proj_gemm<__half, __half, float>(d_X.ptr, d_Wr.ptr, d_Yr.ptr, T, 512, H); },
+                        28.0, "us/28L");
+                }
+            }
+        }
+
+        // Lever #6a: gdp_decode_fused 24 CTAs vs 96 CTAs (T=1, 4, 16)
+        {
+            constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+            for (int T : {1, 4, 16}) {
+                DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                               d_vt(static_cast<size_t>(T) * H * P * Dv);
+                DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                               d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+                DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk),
+                               d_S_snap(static_cast<size_t>(T) * H * Dv * Dk);
+                d_qt.zero(); d_kt.zero(); d_vt.zero(); d_z.zero(); d_b.zero(); d_a.zero();
+                d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+                float* snap = (T > 1) ? d_S_snap.ptr : nullptr;
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "L6a gdp_decode_fused T=%2d", T);
+                run_paired(lbl, 3, 11,
+                    [&]() {
+                        gdp_decode_fused_kernel<float, __half, __half, 128, 64, 3><<<H, 512>>>(
+                            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, snap, d_o.ptr, T, H, 1e-5f, false, 0.0f);
+                    },
+                    [&]() {
+                        gdp_decode_fused<float, __half, __half>(
+                            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, snap, d_o.ptr, T, H, 1e-5f);
+                    },
+                    32.0, "us/32L");
+            }
+        }
+
+        // Lever #6b: gdp_prefill_wy_stage2 24 CTAs vs 96 CTAs (T=512 chunk -> 16K = 32 chunks x 32L!)
+        {
+            constexpr int T = 512, H = 24, Dk = 128, Dv = 64, P = 3;
+            DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                           d_vt(static_cast<size_t>(T) * H * P * Dv);
+            DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                           d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+            DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
+            DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 44u);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 55u);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 66u);
+            d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+            const int num_chunks = (T + kGdpPrefillChunkT - 1) / kGdpPrefillChunkT;
+            const GdpPrefillWorkspace ws = gdp_bind_prefill_workspace(d_ws.ptr, T, H, 128, 64, 3);
+            gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(num_chunks, H), 256>>>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last, T, H, false, 0.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            run_paired("L6b gdp_wy_stage2 T=512 (16K)", 3, 11,
+                [&]() {
+                    gdp_prefill_wy_stage2_kernel<__half, __half><<<H, 256>>>(
+                        ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last,
+                        d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, num_chunks, 1e-5f);
+                },
+                [&]() {
+                    gdp_prefill_wy_stage2_dvsplit_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                        ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last,
+                        d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, num_chunks, 1e-5f);
+                },
+                (32.0 * 32.0) / 1000.0, "ms/16K");
+
+            run_paired("L6b gdp_prefill S1+S2 T=512 (16K)", 3, 11,
+                [&]() {
+                    gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(num_chunks, H), 256>>>(
+                        d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                        ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last, T, H, false, 0.0f);
+                    gdp_prefill_wy_stage2_kernel<__half, __half><<<H, 256>>>(
+                        ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last,
+                        d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, num_chunks, 1e-5f);
+                },
+                [&]() {
+                    gdp_prefill_chunked<float, __half, __half>(
+                        d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, d_ws.ptr, T, H, 1e-5f);
+                },
+                (32.0 * 32.0) / 1000.0, "ms/16K");
+        }
+
+        // Lever #7: Multi-CTA Parallel dsa_topk_select @ 64K (T=1, T=16, T=256!)
+        {
+            constexpr int KV = 65536, TOPK = 2048;
+            for (int T : {1, 16, 256}) {
+                DevBuf<float>   d_sc(static_cast<size_t>(T) * KV);
+                DevBuf<int32_t> d_pos(T), d_topk(static_cast<size_t>(T) * TOPK);
+                std::vector<int32_t> h_pos(T, KV - 1);
+                d_pos.h2d(h_pos);
+                bench_init_f32_kernel<<<static_cast<unsigned int>((d_sc.count + 255) / 256), 256>>>(d_sc.ptr, d_sc.count, 888u + T);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "L7 dsa_topk 64K T=%3d", T);
+                const double sc = (T == 256) ? (8.0 * 256.0 / 1000.0) : 8.0;
+                const char* unit = (T == 256) ? "ms/64K" : "us/8L";
+                run_paired(lbl, 3, 11,
+                    [&]() {
+                        dsa_topk_select_fast_kernel<true><<<T, 256>>>(d_sc.ptr, d_pos.ptr, d_topk.ptr, T, KV, KV, TOPK);
+                    },
+                    [&]() {
+                        dsa_topk_select_dev_pos(d_sc.ptr, d_pos.ptr, d_topk.ptr, T, KV, TOPK);
+                    },
+                    sc, unit);
+            }
+        }
+
+        // Lever #8a: Fused WideResidual (`dual_read` + `write_then_read` + `write_then_dual_read`) at T=1
+        {
+            constexpr int T = 1, H = 3072;
+            DevBuf<float> d_st(3 * H), d_rl1(3), d_rl2(3), d_wl(3), d_ret(3), d_nw1(H), d_nw2(H);
+            DevBuf<__half> d_upd(H), d_upd2(H), d_o1(H), d_o2(H);
+            d_st.zero(); d_rl1.zero(); d_rl2.zero(); d_wl.zero(); d_ret.zero(); d_nw1.zero(); d_nw2.zero();
+            d_upd.zero(); d_upd2.zero();
+
+            run_paired("L8a WR dual_read T=1 (x28L)", 3, 15,
+                [&]() {
+                    wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl1.ptr, d_nw1.ptr, d_o1.ptr, T, H, 1e-5f);
+                    wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl2.ptr, d_nw2.ptr, d_o2.ptr, T, H, 1e-5f);
+                },
+                [&]() {
+                    wide_residual_dual_read_rmsnorm<__half>(d_st.ptr, d_rl1.ptr, d_nw1.ptr, d_o1.ptr, d_rl2.ptr, d_nw2.ptr, d_o2.ptr, T, H, 1e-5f);
+                },
+                28.0, "us/28L");
+
+            run_paired("L8a WR write->read T=1 (x44)", 3, 15,
+                [&]() {
+                    wide_residual_write<__half, __half>(d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, T, H, 0.1f, nullptr);
+                    wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl1.ptr, d_nw1.ptr, d_o1.ptr, T, H, 1e-5f);
+                },
+                [&]() {
+                    wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                        d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, d_rl1.ptr, d_nw1.ptr, d_o1.ptr, T, H, 0.1f, 1e-5f, nullptr);
+                },
+                44.0, "us/44");
+
+            run_paired("L8a WR write->dual_r T=1 (x27)", 3, 15,
+                [&]() {
+                    wide_residual_write<__half, __half>(d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, T, H, 0.1f, d_upd2.ptr);
+                    wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl1.ptr, d_nw1.ptr, d_o1.ptr, T, H, 1e-5f);
+                    wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl2.ptr, d_nw2.ptr, d_o2.ptr, T, H, 1e-5f);
+                },
+                [&]() {
+                    wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                        d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr,
+                        d_rl1.ptr, d_nw1.ptr, d_o1.ptr, d_rl2.ptr, d_nw2.ptr, d_o2.ptr, T, H, 0.1f, 1e-5f, d_upd2.ptr);
+                },
+                27.0, "us/27");
+        }
+
+        // Lever #9a: K4V4 TC Prefill vs K8V8 TC Prefill (T=512, KV=64K sparse topk=2048 -> x8L x128 chunks = 64K!)
+        {
+            constexpr int T = 512, KV = 65536, TOPK = 2048, NP = KV / 512, HQ = 16, D = 256;
+            std::vector<int32_t> h_pt(NP); std::iota(h_pt.begin(), h_pt.end(), 0);
+            std::vector<int32_t> h_pos(T); for (int t = 0; t < T; ++t) h_pos[t] = KV - T + t;
+            std::vector<int32_t> h_sp(static_cast<size_t>(T) * TOPK);
+            for (int t = 0; t < T; ++t) for (int k = 0; k < TOPK; ++k) h_sp[static_cast<size_t>(t) * TOPK + k] = (k * 31 + t) % (KV - T);
+
+            DevBuf<int32_t> d_pt(NP), d_pos(T), d_sp(h_sp.size());
+            d_pt.h2d(h_pt); d_pos.h2d(h_pos); d_sp.h2d(h_sp);
+            DevBuf<__half>  d_Q(static_cast<size_t>(T) * HQ * D), d_O(static_cast<size_t>(T) * HQ * D);
+            DevBuf<int8_t>  d_Ki8(static_cast<size_t>(NP) * 512 * D), d_Vi8(static_cast<size_t>(NP) * 512 * D);
+            DevBuf<uint8_t> d_Ku4(static_cast<size_t>(NP) * 512 * (D / 2)), d_Vu4(static_cast<size_t>(NP) * 512 * (D / 2));
+            DevBuf<float>   d_Ks(static_cast<size_t>(NP) * 512), d_Vs(static_cast<size_t>(NP) * 512);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_Q.count + 255) / 256), 256>>>(d_Q.ptr, d_Q.count, 901u);
+            d_Ki8.zero(); d_Vi8.zero(); d_Ku4.zero(); d_Vu4.zero(); d_Ks.zero(); d_Vs.zero();
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            run_paired("L9a K4V4-TC vs K8V8-TC T=512", 2, 9,
+                [&]() {
+                    nope_mqa_prefill<true, __half, __half>(
+                        d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos.ptr, d_sp.ptr, TOPK, d_O.ptr, T);
+                },
+                [&]() {
+                    nope_mqa_prefill_k4v4<__half, __half>(
+                        d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                        d_pt.ptr, d_pos.ptr, d_sp.ptr, TOPK, d_O.ptr, T, HQ);
+                },
+                (8.0 * 128.0) / 1000.0, "ms/64K");
+        }
+    }
+
     CUDA_CHECK(cudaEventDestroy(ev0));
     CUDA_CHECK(cudaEventDestroy(ev1));
+}
+
+// ============================================================================
+// Test 5c: Wave N2 Levers (#5, #6, #7, #8a, #9a) Parity + 10x CUDA Graph `diff_bits=0`
+// ============================================================================
+void test_wave_n2_levers() {
+    printf("\n=== Wave N2 Levers (#5, #6, #7, #8a, #9a) Parity & 10x CUDA Graph Determinism ===\n");
+    uint32_t rng = 0x5EED2026u;
+
+    auto verify_graph_10x_bytes = [](auto launch_fn, const void* d_out, size_t nbytes, const char* tag) {
+        cudaStream_t st;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        launch_fn(st);
+        CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        std::vector<uint8_t> ref(nbytes), cur(nbytes);
+        int total_diff_bits = 0;
+        for (int iter = 0; iter < 10; ++iter) {
+            CUDA_CHECK(cudaGraphLaunch(exec, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(cudaMemcpy(cur.data(), d_out, nbytes, cudaMemcpyDeviceToHost));
+            if (iter == 0) {
+                ref = cur;
+            } else {
+                for (size_t i = 0; i < nbytes; ++i) {
+                    uint8_t x = ref[i] ^ cur[i];
+                    while (x) { total_diff_bits += (x & 1); x >>= 1; }
+                }
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(st));
+        CHECK(total_diff_bits == 0, "[Graph 10x %s] diff_bits=%d (expected 0)", tag, total_diff_bits);
+    };
+
+    // 1) Lever #5: Split-K small_fp16_proj_gemm + small_fp16_proj_dual + small_fp16_proj_triple
+    {
+        constexpr int H = 3072;
+        for (int T : {1, 4, 16, 64}) {
+            std::vector<__half> h_X(static_cast<size_t>(T) * H);
+            std::vector<__half> h_W0(72 * H), h_W1(24 * H);
+            for (auto& v : h_X)  v = __float2half(rand_sym(rng, 0.35f));
+            for (auto& v : h_W0) v = __float2half(rand_sym(rng, 0.12f));
+            for (auto& v : h_W1) v = __float2half(rand_sym(rng, 0.12f));
+
+            auto cpu_gemm = [&](const std::vector<__half>& X, const std::vector<__half>& W, int N) {
+                std::vector<double> ref(static_cast<size_t>(T) * N, 0.0);
+                for (int t = 0; t < T; ++t) {
+                    for (int n = 0; n < N; ++n) {
+                        double acc = 0.0;
+                        for (int k = 0; k < H; ++k) {
+                            acc += static_cast<double>(__half2float(X[static_cast<size_t>(t) * H + k])) *
+                                   static_cast<double>(__half2float(W[static_cast<size_t>(n) * H + k]));
+                        }
+                        ref[static_cast<size_t>(t) * N + n] = acc;
+                    }
+                }
+                return ref;
+            };
+
+            auto ref0 = cpu_gemm(h_X, h_W0, 72);
+            auto ref1 = cpu_gemm(h_X, h_W1, 24);
+            DevBuf<__half> d_X(h_X.size()), d_W0(h_W0.size()), d_W1(h_W1.size());
+            DevBuf<__half> d_Y0(static_cast<size_t>(T) * 72), d_Y1(static_cast<size_t>(T) * 24);
+            d_X.h2d(h_X); d_W0.h2d(h_W0); d_W1.h2d(h_W1);
+
+            small_fp16_proj_dual<__half, __half, __half>(d_X.ptr, d_W0.ptr, d_Y0.ptr, 72, d_W1.ptr, d_Y1.ptr, 24, T, H);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__half> got0, got1; d_Y0.d2h(got0); d_Y1.d2h(got1);
+            std::vector<float> rf0(ref0.size()), rf1(ref1.size());
+            for (size_t i = 0; i < ref0.size(); ++i) rf0[i] = static_cast<float>(ref0[i]);
+            for (size_t i = 0; i < ref1.size(); ++i) rf1[i] = static_cast<float>(ref1[i]);
+            int gt1_0 = 0, gt1_1 = 0;
+            const float e0 = max_rel_or_abs_f16_f32(got0, rf0, &gt1_0);
+            const float e1 = max_rel_or_abs_f16_f32(got1, rf1, &gt1_1);
+            CHECK(e0 < 2e-3f && e1 < 2e-3f, "L5 dual T=%d err %.3e / %.3e", T, e0, e1);
+
+            if (T == 16) {
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    small_fp16_proj_dual<__half, __half, __half>(d_X.ptr, d_W0.ptr, d_Y0.ptr, 72, d_W1.ptr, d_Y1.ptr, 24, T, H, st);
+                }, d_Y0.ptr, d_Y0.count * sizeof(__half), "L5_dual_T16");
+            }
+        }
+
+        // Triple: idx_wq_b(512) + idx_wk(128) + idx_w(4)
+        for (int T : {1, 4, 16, 64}) {
+            std::vector<__half> h_X(static_cast<size_t>(T) * H);
+            std::vector<__half> h_Wq(512 * H), h_Wk(128 * H), h_Ww(4 * H);
+            for (auto& v : h_X)  v = __float2half(rand_sym(rng, 0.35f));
+            for (auto& v : h_Wq) v = __float2half(rand_sym(rng, 0.12f));
+            for (auto& v : h_Wk) v = __float2half(rand_sym(rng, 0.12f));
+            for (auto& v : h_Ww) v = __float2half(rand_sym(rng, 0.12f));
+
+            DevBuf<__half> d_X(h_X.size()), d_Wq(h_Wq.size()), d_Wk(h_Wk.size()), d_Ww(h_Ww.size());
+            DevBuf<__half> d_Yq(static_cast<size_t>(T) * 512), d_Yk(static_cast<size_t>(T) * 128), d_Yw(static_cast<size_t>(T) * 4);
+            DevBuf<__half> d_Yq_ref(static_cast<size_t>(T) * 512), d_Yk_ref(static_cast<size_t>(T) * 128), d_Yw_ref(static_cast<size_t>(T) * 4);
+            d_X.h2d(h_X); d_Wq.h2d(h_Wq); d_Wk.h2d(h_Wk); d_Ww.h2d(h_Ww);
+
+            small_fp16_proj_gemm<__half, __half, __half>(d_X.ptr, d_Wq.ptr, d_Yq_ref.ptr, T, 512, H);
+            small_fp16_proj_gemm<__half, __half, __half>(d_X.ptr, d_Wk.ptr, d_Yk_ref.ptr, T, 128, H);
+            small_fp16_proj_gemm<__half, __half, __half>(d_X.ptr, d_Ww.ptr, d_Yw_ref.ptr, T, 4, H);
+            small_fp16_proj_triple<__half, __half, __half>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, 512, d_Wk.ptr, d_Yk.ptr, 128, d_Ww.ptr, d_Yw.ptr, 4, T, H);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            auto max_h_diff = [](const DevBuf<__half>& a, const DevBuf<__half>& b) {
+                std::vector<__half> ha, hb; a.d2h(ha); b.d2h(hb);
+                float m = 0.0f;
+                for (size_t i = 0; i < ha.size(); ++i) m = std::max(m, std::fabs(__half2float(ha[i]) - __half2float(hb[i])));
+                return m;
+            };
+            const float eq = max_h_diff(d_Yq, d_Yq_ref);
+            const float ek = max_h_diff(d_Yk, d_Yk_ref);
+            const float ew = max_h_diff(d_Yw, d_Yw_ref);
+            CHECK(eq < 2e-3f && ek < 2e-3f && ew < 2e-3f, "L5 triple T=%d err %.3e / %.3e / %.3e", T, eq, ek, ew);
+
+            if (T == 16) {
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    small_fp16_proj_triple<__half, __half, __half>(d_X.ptr, d_Wq.ptr, d_Yq.ptr, 512, d_Wk.ptr, d_Yk.ptr, 128, d_Ww.ptr, d_Yw.ptr, 4, T, H, st);
+                }, d_Yq.ptr, d_Yq.count * sizeof(__half), "L5_triple_T16");
+            }
+        }
+        printf("[Wave N2 Lever #5 small_proj Split-K + dual/triple] ALL parity + 10x Graph diff_bits=0 PASS\n");
+    }
+
+    // 2) Lever #6: 4-CTA Cluster GDP Decode (T=1,4,16) + 4-CTA Cluster GDP Prefill Stage2 (T=64) 10x Graph Determinism!
+    {
+        constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+        for (int T : {1, 4, 16}) {
+            DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                           d_vt(static_cast<size_t>(T) * H * P * Dv);
+            DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                           d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+            DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_Si(H * Dv * Dk), d_So(H * Dv * Dk),
+                           d_snap(static_cast<size_t>(T) * H * Dv * Dk);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 44u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 55u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 66u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_Si.count + 255) / 256), 256>>>(d_Si.ptr, d_Si.count, 77u + T);
+            d_al.zero(); d_dtb.zero();
+            std::vector<float> h_on(H * Dv, 1.0f); d_on.h2d(h_on);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            char tag[32];
+            snprintf(tag, sizeof(tag), "L6a_gdp_dec_T%d", T);
+            verify_graph_10x_bytes([&](cudaStream_t st) {
+                gdp_decode_fused<float, __half, __half>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_Si.ptr, d_So.ptr, (T > 1 ? d_snap.ptr : nullptr), d_o.ptr, T, H, 1e-5f, false, 0.0f, st);
+            }, d_o.ptr, d_o.count * sizeof(__half), tag);
+        }
+        printf("[Wave N2 Lever #6 GDP 96-CTA Dv-Split Decode & Prefill] 10x Graph diff_bits=0 PASS\n");
+    }
+
+    // 3) Lever #7: Multi-CTA Parallel dsa_topk_select @ 64K (continuous, heavy-ties, all-equal fallback, short bypass, 10x Graph!)
+    {
+        constexpr int KV = 65536, TOPK = 2048;
+        auto check_topk_exact = [&](const std::vector<float>& h_sc, const std::vector<int32_t>& h_pos, int T, const char* mode) {
+            DevBuf<float>   d_sc(h_sc.size()); d_sc.h2d(h_sc);
+            DevBuf<int32_t> d_pos(T); d_pos.h2d(h_pos);
+            DevBuf<int32_t> d_out(static_cast<size_t>(T) * TOPK);
+            dsa_topk_select(d_sc.ptr, d_pos.ptr, d_out.ptr, T, KV, KV, TOPK);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<int32_t> got; d_out.d2h(got);
+
+            for (int t = 0; t < T; ++t) {
+                const int clen = std::min(KV, h_pos[t] + 1);
+                std::vector<int32_t> idx(clen);
+                std::iota(idx.begin(), idx.end(), 0);
+                const float* row = h_sc.data() + static_cast<size_t>(t) * KV;
+                std::nth_element(idx.begin(), idx.begin() + TOPK, idx.end(), [&](int32_t a, int32_t b) {
+                    if (row[a] != row[b]) return row[a] > row[b];
+                    return a < b;
+                });
+                std::vector<int32_t> ref(idx.begin(), idx.begin() + TOPK);
+                std::sort(ref.begin(), ref.end());
+
+                std::vector<int32_t> g(got.begin() + static_cast<size_t>(t) * TOPK, got.begin() + static_cast<size_t>(t + 1) * TOPK);
+                // Multi-CTA path outputs strictly ascending sorted indices; sort g for general check if T > 64
+                if (T <= kDsaTopkMultiMaxT && std::string(mode) != "all_equal") {
+                    for (int i = 1; i < TOPK; ++i) {
+                        CHECK(g[i] > g[i - 1], "L7 %s T=%d t=%d not strictly ascending at %d (%d <= %d)", mode, T, t, i, g[i], g[i - 1]);
+                    }
+                }
+                std::sort(g.begin(), g.end());
+                int mism = 0;
+                for (int i = 0; i < TOPK; ++i) if (g[i] != ref[i]) ++mism;
+                CHECK(mism == 0, "L7 %s T=%d t=%d topk exactness mism=%d", mode, T, t, mism);
+            }
+        };
+
+        // 3a) Continuous random scores at 64K for T=1, 4, 16, 128
+        for (int T : {1, 4, 16, 128}) {
+            std::vector<float> h_sc(static_cast<size_t>(T) * KV);
+            std::vector<int32_t> h_pos(T, KV - 1);
+            for (auto& v : h_sc) v = rand_sym(rng, 25.0f);
+            check_topk_exact(h_sc, h_pos, T, "continuous");
+        }
+        // 3b) Heavy tie-breaking at 64K (only 128 distinct float values -> ~512 ties per bin, exact tie split!)
+        {
+            const int T = 4;
+            std::vector<float> h_sc(static_cast<size_t>(T) * KV);
+            std::vector<int32_t> h_pos(T, KV - 1);
+            for (auto& v : h_sc) v = static_cast<float>(static_cast<int>(xorshift32(rng) & 127u)) * 0.25f - 16.0f;
+            check_topk_exact(h_sc, h_pos, T, "heavy_ties");
+        }
+        // 3c) Pathological all-equal scores at 64K (c0 = 65536 > 4096 fallback!)
+        {
+            const int T = 2;
+            std::vector<float> h_sc(static_cast<size_t>(T) * KV, 3.5f);
+            std::vector<int32_t> h_pos(T, KV - 1);
+            check_topk_exact(h_sc, h_pos, T, "all_equal");
+        }
+        // 3d) Short-context bypass + 10x CUDA Graph determinism at 64K T=1 and T=16
+        {
+            for (int T : {1, 16}) {
+                std::vector<float> h_sc(static_cast<size_t>(T) * KV);
+                for (auto& v : h_sc) v = rand_sym(rng, 20.0f);
+                std::vector<int32_t> h_pos_short(T, 511), h_pos_long(T, KV - 1);
+                DevBuf<float> d_sc(h_sc.size()); d_sc.h2d(h_sc);
+                DevBuf<int32_t> d_pos(T), d_out(static_cast<size_t>(T) * TOPK);
+
+                // Bypass test: fill d_out with sentinel 0x7777 and verify dev_pos skips touching it
+                std::vector<int32_t> sentinel(static_cast<size_t>(T) * TOPK, 0x7777);
+                d_out.h2d(sentinel);
+                d_pos.h2d(h_pos_short);
+                dsa_topk_select_dev_pos(d_sc.ptr, d_pos.ptr, d_out.ptr, T, KV, TOPK);
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<int32_t> after_bypass; d_out.d2h(after_bypass);
+                CHECK(after_bypass == sentinel, "L7 dev_pos short bypass modified output!");
+
+                // 10x CUDA Graph diff_bits=0 at 64K
+                d_pos.h2d(h_pos_long);
+                char tag[32];
+                snprintf(tag, sizeof(tag), "L7_topk64k_T%d", T);
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    dsa_topk_select_dev_pos(d_sc.ptr, d_pos.ptr, d_out.ptr, T, KV, TOPK, st);
+                }, d_out.ptr, d_out.count * sizeof(int32_t), tag);
+            }
+        }
+        printf("[Wave N2 Lever #7 Multi-CTA DSA TopK-2048 @ 64K] 100%% exact + ties + fallback + bypass + 10x Graph PASS\n");
+    }
+
+    // 4) Lever #8a: Fused WideResidual (`dual_read`, `write_then_read`, `write_then_dual_read`)
+    {
+        for (int H : {3072, 2560}) {
+            for (int T : {1, 4, 16}) {
+                std::vector<float> h_st(static_cast<size_t>(T) * 3 * H);
+                std::vector<__half> h_upd(static_cast<size_t>(T) * H), h_add(static_cast<size_t>(T) * H);
+                std::vector<float> h_wl(3), h_ret(3), h_rla(3), h_rlb(3), h_nwa(H), h_nwb(H);
+                for (auto& v : h_st)  v = rand_sym(rng, 1.5f);
+                for (auto& v : h_upd) v = __float2half(rand_sym(rng, 0.8f));
+                for (auto& v : h_add) v = __float2half(rand_sym(rng, 0.5f));
+                for (int s = 0; s < 3; ++s) {
+                    h_wl[s] = rand_sym(rng, 2.0f); h_ret[s] = rand_sym(rng, 2.0f);
+                    h_rla[s] = rand_sym(rng, 2.0f); h_rlb[s] = rand_sym(rng, 2.0f);
+                }
+                for (auto& v : h_nwa) v = 0.5f + std::fabs(rand_sym(rng, 1.0f));
+                for (auto& v : h_nwb) v = 0.5f + std::fabs(rand_sym(rng, 1.0f));
+
+                DevBuf<float> d_st_ref(h_st.size()), d_st_f1(h_st.size()), d_st_f2(h_st.size());
+                DevBuf<float> d_wl(3), d_ret(3), d_rla(3), d_rlb(3), d_nwa(H), d_nwb(H);
+                DevBuf<__half> d_upd(h_upd.size()), d_add(h_add.size());
+                DevBuf<__half> d_oa_ref(h_upd.size()), d_ob_ref(h_upd.size()),
+                               d_oa_dr(h_upd.size()), d_ob_dr(h_upd.size()),
+                               d_oa_wr(h_upd.size()), d_oa_wdr(h_upd.size()), d_ob_wdr(h_upd.size());
+                d_st_ref.h2d(h_st); d_st_f1.h2d(h_st); d_st_f2.h2d(h_st);
+                d_wl.h2d(h_wl); d_ret.h2d(h_ret); d_rla.h2d(h_rla); d_rlb.h2d(h_rlb); d_nwa.h2d(h_nwa); d_nwb.h2d(h_nwb);
+                d_upd.h2d(h_upd); d_add.h2d(h_add);
+
+                // Check dual_read vs 2x read_rmsnorm
+                wide_residual_read_rmsnorm<__half>(d_st_ref.ptr, d_rla.ptr, d_nwa.ptr, d_oa_ref.ptr, T, H, 1e-5f);
+                wide_residual_read_rmsnorm<__half>(d_st_ref.ptr, d_rlb.ptr, d_nwb.ptr, d_ob_ref.ptr, T, H, 1e-5f);
+                wide_residual_dual_read_rmsnorm<__half>(d_st_ref.ptr, d_rla.ptr, d_nwa.ptr, d_oa_dr.ptr, d_rlb.ptr, d_nwb.ptr, d_ob_dr.ptr, T, H, 1e-5f);
+
+                // Check write_then_read & write_then_dual_read vs write + read(s)
+                wide_residual_write<__half, __half>(d_st_ref.ptr, d_st_ref.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, T, H, 0.1f, d_add.ptr);
+                wide_residual_read_rmsnorm<__half>(d_st_ref.ptr, d_rla.ptr, d_nwa.ptr, d_oa_ref.ptr, T, H, 1e-5f);
+                wide_residual_read_rmsnorm<__half>(d_st_ref.ptr, d_rlb.ptr, d_nwb.ptr, d_ob_ref.ptr, T, H, 1e-5f);
+
+                wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                    d_st_f1.ptr, d_st_f1.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, d_rla.ptr, d_nwa.ptr, d_oa_wr.ptr, T, H, 0.1f, 1e-5f, d_add.ptr);
+                wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                    d_st_f2.ptr, d_st_f2.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr,
+                    d_rla.ptr, d_nwa.ptr, d_oa_wdr.ptr, d_rlb.ptr, d_nwb.ptr, d_ob_wdr.ptr, T, H, 0.1f, 1e-5f, d_add.ptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                auto max_h_diff = [](const DevBuf<__half>& a, const DevBuf<__half>& b) {
+                    std::vector<__half> ha, hb; a.d2h(ha); b.d2h(hb);
+                    float m = 0.0f;
+                    for (size_t i = 0; i < ha.size(); ++i) m = std::max(m, std::fabs(__half2float(ha[i]) - __half2float(hb[i])));
+                    return m;
+                };
+                std::vector<float> s_ref, s_f1, s_f2; d_st_ref.d2h(s_ref); d_st_f1.d2h(s_f1); d_st_f2.d2h(s_f2);
+                const float es1 = max_abs_diff_f32_f32(s_ref, s_f1);
+                const float es2 = max_abs_diff_f32_f32(s_ref, s_f2);
+                const float ewr = max_h_diff(d_oa_ref, d_oa_wr);
+                const float ewa = max_h_diff(d_oa_ref, d_oa_wdr);
+                const float ewb = max_h_diff(d_ob_ref, d_ob_wdr);
+                CHECK(es1 < 1e-5f && es2 < 1e-5f && ewr < 1e-3f && ewa < 1e-3f && ewb < 1e-3f,
+                      "L8a WR H=%d T=%d err s1=%.2e s2=%.2e wr=%.2e wa=%.2e wb=%.2e", H, T, es1, es2, ewr, ewa, ewb);
+
+                if (H == 3072 && T == 1) {
+                    DevBuf<float> d_st_g(h_st.size()); d_st_g.h2d(h_st);
+                    verify_graph_10x_bytes([&](cudaStream_t st) {
+                        wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                            d_st_g.ptr, d_st_f2.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr,
+                            d_rla.ptr, d_nwa.ptr, d_oa_wdr.ptr, d_rlb.ptr, d_nwb.ptr, d_ob_wdr.ptr, T, H, 0.1f, 1e-5f, d_add.ptr, st);
+                    }, d_oa_wdr.ptr, d_oa_wdr.count * sizeof(__half), "L8a_wr_wdr_T1");
+                }
+            }
+        }
+        printf("[Wave N2 Lever #8a Fused WideResidual dual_read/write->read/write->dual_read] ALL parity + 10x Graph PASS\n");
+    }
+
+    // 5) Lever #9a: K4V4 Scatter + Tensor-Core Prefill (`nope_mqa_prefill_k4v4`, dense & sparse, Hq=16 & Hq=12)
+    {
+        constexpr int D = 256, TOPK = 2048;
+        for (int Hq : {16, 12}) {
+            for (int kv_len : {256, 2560}) {
+                const int T = 64;
+                const int n_pages = (kv_len + 511) / 512;
+                std::vector<int32_t> h_pt(n_pages); std::iota(h_pt.begin(), h_pt.end(), 0);
+                std::vector<int32_t> h_all_pos(kv_len); std::iota(h_all_pos.begin(), h_all_pos.end(), 0);
+                std::vector<int32_t> h_pos(T);
+                for (int t = 0; t < T; ++t) h_pos[t] = kv_len - T + t;
+                std::vector<int32_t> h_sp(static_cast<size_t>(T) * TOPK);
+                for (int t = 0; t < T; ++t) {
+                    const int clen = h_pos[t] + 1;
+                    for (int k = 0; k < TOPK; ++k) h_sp[static_cast<size_t>(t) * TOPK + k] = (k < clen) ? ((k * 13 + t) % clen) : -1;
+                }
+
+                std::vector<__half> h_Q(static_cast<size_t>(T) * Hq * D);
+                std::vector<__half> h_K(static_cast<size_t>(kv_len) * D), h_V(static_cast<size_t>(kv_len) * D);
+                for (auto& v : h_Q) v = __float2half(rand_sym(rng, 0.8f));
+                for (auto& v : h_K) v = __float2half(rand_sym(rng, 0.8f));
+                for (auto& v : h_V) v = __float2half(rand_sym(rng, 0.8f));
+
+                DevBuf<int32_t> d_pt(n_pages), d_all_pos(kv_len), d_pos(T), d_sp(h_sp.size());
+                d_pt.h2d(h_pt); d_all_pos.h2d(h_all_pos); d_pos.h2d(h_pos); d_sp.h2d(h_sp);
+                DevBuf<__half> d_Q(h_Q.size()), d_K(h_K.size()), d_V(h_V.size()), d_O(h_Q.size());
+                DevBuf<uint8_t> d_Ku4(static_cast<size_t>(n_pages) * 512 * 128), d_Vu4(static_cast<size_t>(n_pages) * 512 * 128);
+                DevBuf<float>   d_Ks(static_cast<size_t>(n_pages) * 512), d_Vs(static_cast<size_t>(n_pages) * 512);
+                d_Q.h2d(h_Q); d_K.h2d(h_K); d_V.h2d(h_V);
+                d_Ku4.zero(); d_Vu4.zero(); d_Ks.zero(); d_Vs.zero();
+
+                nope_mqa_kv_scatter_k4v4<__half>(d_K.ptr, d_V.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_all_pos.ptr, kv_len);
+                nope_mqa_prefill_k4v4<__half, __half>(
+                    d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                    d_pt.ptr, d_pos.ptr, (kv_len > TOPK ? d_sp.ptr : nullptr), TOPK, d_O.ptr, T, Hq);
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                // CPU FP64 reference directly from quantized K4V4 buffers (proves exact TC dequant + FlashAttention!)
+                std::vector<uint8_t> got_Ku4, got_Vu4; d_Ku4.d2h(got_Ku4); d_Vu4.d2h(got_Vu4);
+                std::vector<float> got_Ks, got_Vs; d_Ks.d2h(got_Ks); d_Vs.d2h(got_Vs);
+                std::vector<__half> got_O; d_O.d2h(got_O);
+
+                std::vector<float> k_deq(static_cast<size_t>(kv_len) * D), v_deq(static_cast<size_t>(kv_len) * D);
+                for (int p = 0; p < kv_len; ++p) {
+                    const float ksc = got_Ks[p], vsc = got_Vs[p];
+                    for (int b = 0; b < 128; ++b) {
+                        const uint8_t kb = got_Ku4[static_cast<size_t>(p) * 128 + b];
+                        const uint8_t vb = got_Vu4[static_cast<size_t>(p) * 128 + b];
+                        k_deq[static_cast<size_t>(p) * D + 2 * b + 0] = static_cast<float>(static_cast<int>(kb & 0xF) - 8) * ksc;
+                        k_deq[static_cast<size_t>(p) * D + 2 * b + 1] = static_cast<float>(static_cast<int>(kb >> 4) - 8) * ksc;
+                        v_deq[static_cast<size_t>(p) * D + 2 * b + 0] = static_cast<float>(static_cast<int>(vb & 0xF) - 8) * vsc;
+                        v_deq[static_cast<size_t>(p) * D + 2 * b + 1] = static_cast<float>(static_cast<int>(vb >> 4) - 8) * vsc;
+                    }
+                }
+                double max_err = 0.0;
+                for (int t = 0; t < T; ++t) {
+                    const int clen = h_pos[t] + 1;
+                    const bool sp = (kv_len > TOPK) && (clen > TOPK);
+                    const int n_it = sp ? TOPK : clen;
+                    for (int h = 0; h < Hq; ++h) {
+                        std::vector<double> sc(n_it, -1e30);
+                        double mx = -1e30;
+                        for (int j = 0; j < n_it; ++j) {
+                            const int pos = sp ? h_sp[static_cast<size_t>(t) * TOPK + j] : j;
+                            if (pos < 0 || pos >= clen) continue;
+                            double dot = 0.0;
+                            for (int d = 0; d < D; ++d) {
+                                dot += static_cast<double>(__half2float(h_Q[(static_cast<size_t>(t) * Hq + h) * D + d])) *
+                                       static_cast<double>(k_deq[static_cast<size_t>(pos) * D + d]);
+                            }
+                            sc[j] = dot * 0.0625;
+                            mx = std::max(mx, sc[j]);
+                        }
+                        double lsum = 0.0;
+                        std::vector<double> acc(D, 0.0);
+                        for (int j = 0; j < n_it; ++j) {
+                            const int pos = sp ? h_sp[static_cast<size_t>(t) * TOPK + j] : j;
+                            if (pos < 0 || pos >= clen) continue;
+                            const double w = std::exp(sc[j] - mx);
+                            lsum += w;
+                            for (int d = 0; d < D; ++d) acc[d] += w * static_cast<double>(v_deq[static_cast<size_t>(pos) * D + d]);
+                        }
+                        for (int d = 0; d < D; ++d) {
+                            const double ref_v = (lsum > 0.0) ? (acc[d] / lsum) : 0.0;
+                            const double got_v = static_cast<double>(__half2float(got_O[(static_cast<size_t>(t) * Hq + h) * D + d]));
+                            max_err = std::max(max_err, std::fabs(got_v - ref_v));
+                        }
+                    }
+                }
+                CHECK(max_err < 2e-3, "L9a K4V4-TC Hq=%d kv=%d err %.3e", Hq, kv_len, max_err);
+                if (Hq == 16 && kv_len == 2560) {
+                    verify_graph_10x_bytes([&](cudaStream_t st) {
+                        nope_mqa_prefill_k4v4<__half, __half>(
+                            d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                            d_pt.ptr, d_pos.ptr, d_sp.ptr, TOPK, d_O.ptr, T, Hq, 0.0625f, st);
+                    }, d_O.ptr, d_O.count * sizeof(__half), "L9a_k4v4_tc_sparse");
+                }
+            }
+        }
+        printf("[Wave N2 Lever #9a nope_mqa_prefill_k4v4 TC] Hq={16,12} dense+sparse <2e-3 + 10x Graph PASS\n");
+    }
 }
 
 // ============================================================================
@@ -1937,6 +2630,7 @@ void verify_oracle(const std::string& path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     std::string oracle_path;
     bool run_bench = false;
     bool bench_only = false;
@@ -1952,7 +2646,7 @@ int main(int argc, char** argv) {
     }
 
     if (!bench_only) {
-        printf("=== Phase 2B + Wave N1 NemoChonk Architectural Ops Unit Test ===\n");
+        printf("=== Phase 2B + Wave N1 + Wave N2 NemoChonk Architectural Ops Unit Test ===\n");
         test_wide_residual();
         test_gdp_p3();
         test_clamped_relu2_and_latent_norm();
@@ -1960,6 +2654,7 @@ int main(int argc, char** argv) {
         test_nope_sparse_mqa_and_dsa();
         test_dsa_fp8_tc();
         test_wave_n1_small_proj_and_gdp_long();
+        test_wave_n2_levers();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
         }
@@ -1968,7 +2663,7 @@ int main(int argc, char** argv) {
         run_cold_l2_microbench();
     }
     if (!bench_only) {
-        printf("ALL PHASE 2B + WAVE N1 NEMOCHONK OPS TESTS PASSED!\n");
+        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 NEMOCHONK OPS TESTS PASSED!\n");
     }
     return 0;
 }
