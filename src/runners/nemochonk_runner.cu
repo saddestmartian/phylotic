@@ -21,6 +21,7 @@
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/model_shape.hpp"
+#include "optc/nemochonk_fast_loader.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/tokenizer.hpp"
 
@@ -1791,7 +1792,67 @@ public:
             : optc_nemo_prefill_chunk_default();
         if (prefill_chunk_ > max_ctx_) prefill_chunk_ = max_ctx_;
 
-        // CUDA device info & streams
+        // ====================================================================
+        // Wave N3 Fast Overlapped Boot Pipeline:
+        //   0) Pure CPU: open target (+ optional drafter) headers & verify
+        //      contiguous 1:1 file-to-VRAM layout, then IMMEDIATELY launch
+        //      async Windows Direct IOCP pre-read BEFORE CUDA init / cudaMalloc!
+        //   1) Main thread (100% overlapped with NVMe pre-read!): initialize
+        //      CUDA context, streams/events, allocate weight + drafter + runtime
+        //      VRAM arenas & mapped host I/O, bind 1:1 file-offset tensor pointers.
+        //   2) Seamlessly transition the SAME open IOCP handle into a unified
+        //      pinned staging ring + async H2D copy stream (draining pre-read
+        //      prefix concurrently on a second copy stream) across target+drafter.
+        //   Fallback: automatically uses legacy OptcCudaBulkUploader on
+        //   non-Windows, small mock files (<4 MiB), checksum verification, or
+        //   non-contiguous layouts.
+        // ====================================================================
+        auto ms_since = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+
+        auto t_open0 = std::chrono::steady_clock::now();
+        OptcReader target_rd(cfg_.model_path);
+        std::unique_ptr<OptcReader> draft_rd;
+        if (!cfg_.drafter_path.empty()) {
+            draft_rd = std::make_unique<OptcReader>(cfg_.drafter_path);
+        }
+
+        uint64_t tgt_fstart = 0, tgt_fend = 0;
+        uint64_t drf_fstart = 0, drf_fend = 0;
+        const bool tgt_contig = fast_boot::can_map_contiguous(target_rd, tgt_fstart, tgt_fend);
+        const bool drf_contig = (!draft_rd) || fast_boot::can_map_contiguous(*draft_rd, drf_fstart, drf_fend);
+        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+        const uint64_t drf_payload = (draft_rd && drf_contig) ? (drf_fend - drf_fstart) : 0ULL;
+
+#if defined(_WIN32)
+        const bool use_fast_boot =
+            fast_boot::fast_boot_enabled() &&
+            !optc_nemo_verify_checksum() &&
+            fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
+            tgt_contig && drf_contig &&
+            (tgt_payload >= (4ULL << 20));
+        fast_boot::OverlappedJaneBootLoader fast_loader;
+#else
+        const bool use_fast_boot = false;
+#endif
+        auto t_open1 = std::chrono::steady_clock::now();
+
+        auto t_pre0 = std::chrono::steady_clock::now();
+#if defined(_WIN32)
+        if (use_fast_boot) {
+            std::vector<fast_boot::FastLoadSegment> segs;
+            segs.push_back(fast_boot::FastLoadSegment{cfg_.model_path, tgt_fstart, tgt_fend, nullptr});
+            if (draft_rd) {
+                segs.push_back(fast_boot::FastLoadSegment{cfg_.drafter_path, drf_fstart, drf_fend, nullptr});
+            }
+            fast_loader.start_preread(std::move(segs));
+        }
+#endif
+        auto t_pre1 = std::chrono::steady_clock::now();
+
+        // CUDA device info & streams (overlapped with NVMe pre-read when use_fast_boot!)
+        auto t_cu0 = std::chrono::steady_clock::now();
         cudaDeviceProp prop{};
         OPTC_CK(cudaGetDeviceProperties(&prop, 0));
         gpu_name_ = prop.name;
@@ -1804,18 +1865,63 @@ public:
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_start_,    cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_gdp_done_, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_all_done_, cudaEventDisableTiming));
+        auto t_cu1 = std::chrono::steady_clock::now();
 
-        // 1) Open & bulk-load target EXL3 .jane weights
-        OptcReader target_rd(cfg_.model_path);
-        load_target_weights(target_rd);
+        double vram_alloc_ms   = 0.0;
+        double runtime_init_ms = 0.0;
+        double weight_io_ms    = 0.0;
+        fast_boot::FastBootStats fb_stats{};
 
-        // 2) Optional DFlash-2 drafter (.jane via --drafter)
-        if (!cfg_.drafter_path.empty()) {
-            OptcReader draft_rd(cfg_.drafter_path);
-            load_drafter_weights(draft_rd);
+#if defined(_WIN32)
+        if (use_fast_boot) {
+            // Allocate weight (+ drafter) VRAM arenas and bind 1:1 file-offset tensor pointers
+            auto t_va0 = std::chrono::steady_clock::now();
+            weight_arena_ = std::make_unique<StaticVramArena>(static_cast<size_t>(tgt_payload) + 4096ULL);
+            uint8_t* d_tgt_base = weight_arena_->alloc_typed<uint8_t>(static_cast<size_t>(tgt_payload));
+            load_target_weights(target_rd, d_tgt_base, tgt_fstart);
+
+            std::vector<uint8_t*> d_dsts;
+            d_dsts.push_back(d_tgt_base);
+            if (draft_rd) {
+                drafter_weight_arena_ = std::make_unique<StaticVramArena>(static_cast<size_t>(drf_payload) + 4096ULL);
+                uint8_t* d_drf_base = drafter_weight_arena_->alloc_typed<uint8_t>(static_cast<size_t>(drf_payload));
+                load_drafter_weights(*draft_rd, d_drf_base, drf_fstart);
+                d_dsts.push_back(d_drf_base);
+            }
+            auto t_va1 = std::chrono::steady_clock::now();
+            vram_alloc_ms = ms_since(t_va0, t_va1);
+
+            // Immediately start async H2D consumer on `copy_stream_` so `allocate_runtime_arena()`
+            // (`cudaMalloc`, `cuLibraryLoadData`, `cudaMemsetAsync`) + `allocate_mapped_io()` +
+            // tokenizer join ALL execute 100% IN PARALLEL with the 28 GB weight upload!
+            fast_loader.start_streaming_async(d_dsts);
+
+            auto t_rt0 = std::chrono::steady_clock::now();
+            allocate_runtime_arena();
+            allocate_mapped_io();
+            auto t_rt1 = std::chrono::steady_clock::now();
+            runtime_init_ms = ms_since(t_rt0, t_rt1);
+        } else
+#endif
+        {
+            // Legacy fallback path (non-Windows, small mock files <4 MiB, verify_checksum, or LEGACY override)
+            auto t_io0 = std::chrono::steady_clock::now();
+            load_target_weights(target_rd, nullptr, 0ULL);
+            if (draft_rd) {
+                load_drafter_weights(*draft_rd, nullptr, 0ULL);
+            }
+            auto t_io1 = std::chrono::steady_clock::now();
+            weight_io_ms = ms_since(t_io0, t_io1);
+
+            auto t_rt0 = std::chrono::steady_clock::now();
+            allocate_runtime_arena();
+            allocate_mapped_io();
+            auto t_rt1 = std::chrono::steady_clock::now();
+            runtime_init_ms = ms_since(t_rt0, t_rt1);
         }
 
-        // 3) Finish tokenizer loading (may run concurrently with GPU load if overlapped)
+        // 3) Finish tokenizer loading (already overlapped on background CPU thread!)
+        auto t_tok0 = std::chrono::steady_clock::now();
         if (finish_tok_load) finish_tok_load();
         if (!tok_) throw std::runtime_error("NemoChonkRunner requires a valid ITokenizer");
         if (!chat_tmpl_) {
@@ -1844,12 +1950,16 @@ public:
             think_wrap_str_     = tags.answer_room_wrap_phrase;
             think_wrap_raw_ids_ = tok_->encode(think_wrap_str_);
         }
+        auto t_tok1 = std::chrono::steady_clock::now();
 
-        // 5) Allocate runtime VRAM arena (KV, GDP states, DFlash-2 rings, scratch)
-        allocate_runtime_arena();
-
-        // 6) Allocate pinned / zero-copy mapped host I/O structures
-        allocate_mapped_io();
+#if defined(_WIN32)
+        if (use_fast_boot) {
+            auto t_io0 = std::chrono::steady_clock::now();
+            fb_stats = fast_loader.wait_streaming();
+            auto t_io1 = std::chrono::steady_clock::now();
+            weight_io_ms = ms_since(t_io0, t_io1);
+        }
+#endif
 
         // 7) Populate RunnerInfo
         info_.model_id      = cfg_.model_id_override.empty() ? shape_.name : cfg_.model_id_override;
@@ -1876,6 +1986,27 @@ public:
 
         auto t_boot1 = std::chrono::steady_clock::now();
         boot_ms_ = std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
+
+        if (fast_boot::boot_profile_enabled()) {
+            const double tot_gb = static_cast<double>(tgt_payload + drf_payload) / 1e9;
+            const double eff_gbps = (boot_ms_ > 0.0) ? (tot_gb / (boot_ms_ * 1e-3)) : 0.0;
+            std::fprintf(stderr,
+                "[nemochonk-boot] fast=%d mode=%s va=%d chunk=%zuMiB qd=%zu slots=%zu | "
+                "open=%.1fms pre=%.1fms(probe=%.2fms) cuda_init=%.1fms vram_alloc=%.1fms "
+                "runtime_init=%.1fms tok_wait=%.1fms io_wait=%.1fms | "
+                "iocp=%.1fms preread=%.1fMiB pin_alloc=%.1fms h2d_tail=%.1fms cleanup=%.1fms dma=%zu | "
+                "total=%.1fms (%.2f GB/s)\n",
+                use_fast_boot ? 1 : 0,
+                use_fast_boot ? fast_boot::boot_io_mode_name(fb_stats.chosen_mode) : "LEGACY",
+                fb_stats.stage_va ? 1 : 0,
+                fb_stats.chunk_bytes >> 20, fb_stats.qd, fb_stats.n_slots,
+                ms_since(t_open0, t_open1), ms_since(t_pre0, t_pre1), fb_stats.probe_ms,
+                ms_since(t_cu0, t_cu1), vram_alloc_ms, runtime_init_ms,
+                ms_since(t_tok0, t_tok1), weight_io_ms,
+                fb_stats.iocp_ms, static_cast<double>(fb_stats.preread_bytes) / 1048576.0,
+                fb_stats.pin_alloc_ms, fb_stats.h2d_tail_ms, fb_stats.cleanup_ms, fb_stats.dma_copies,
+                boot_ms_, eff_gbps);
+        }
 
         size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
@@ -1990,13 +2121,17 @@ private:
     T* queue_tensor(
         const OptcReader& rd, StaticVramArena& arena,
         std::vector<OptcTensorUploadJob>& jobs,
-        const std::string& name, bool optional = false
+        const std::string& name, bool optional = false,
+        uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
         if (!rd.has(name)) {
             if (optional) return nullptr;
             throw std::runtime_error("NemoChonkRunner: missing required tensor: " + name);
         }
         const OptcTensorEntry& e = rd.entry(name);
+        if (contiguous_base != nullptr) {
+            return reinterpret_cast<T*>(contiguous_base + (e.data_offset - contiguous_fstart));
+        }
         void* dst = arena.alloc(static_cast<size_t>(e.nbytes));
         jobs.push_back(OptcTensorUploadJob{e.data_offset, e.nbytes, dst, e.fnv1a_64, name});
         return static_cast<T*>(dst);
@@ -2005,7 +2140,8 @@ private:
     Exl3LinearW queue_exl3_linear(
         const OptcReader& rd, StaticVramArena& arena,
         std::vector<OptcTensorUploadJob>& jobs,
-        const std::string& prefix, int K, int N
+        const std::string& prefix, int K, int N,
+        uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
         Exl3LinearW w{};
         w.K = K;
@@ -2013,16 +2149,17 @@ private:
         const std::string t_name = prefix + ".trellis";
         const OptcTensorEntry& te = rd.entry(t_name);
         w.bits_x2 = infer_exl3_bits_x2(te);
-        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name);
-        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true);
-        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true);
+        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
+        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
+        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
         return w;
     }
 
     Exl3ExpertBankW queue_exl3_bank(
         const OptcReader& rd, StaticVramArena& arena,
         std::vector<OptcTensorUploadJob>& jobs,
-        const std::string& prefix, int E, int K, int N
+        const std::string& prefix, int E, int K, int N,
+        uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
         Exl3ExpertBankW w{};
         w.E = E;
@@ -2031,9 +2168,9 @@ private:
         const std::string t_name = prefix + ".trellis";
         const OptcTensorEntry& te = rd.entry(t_name);
         w.bits_x2 = infer_exl3_bits_x2(te);
-        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name);
-        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true);
-        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true);
+        w.trellis = queue_tensor<uint16_t>(rd, arena, jobs, t_name, false, contiguous_base, contiguous_fstart);
+        w.suh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".suh", /*optional=*/true, contiguous_base, contiguous_fstart);
+        w.svh     = queue_tensor<__half>(rd, arena, jobs, prefix + ".svh", /*optional=*/true, contiguous_base, contiguous_fstart);
         w.trellis_expert_stride_u16 =
             static_cast<size_t>(K >> 4) * static_cast<size_t>(N >> 4) * static_cast<size_t>(8 * w.bits_x2);
         return w;
@@ -2042,39 +2179,52 @@ private:
     DFlash2LinearW queue_dflash2_linear(
         const OptcReader& drd, StaticVramArena& arena,
         std::vector<OptcTensorUploadJob>& jobs,
-        const std::string& prefix, int N, int K
+        const std::string& prefix, int N, int K,
+        uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
         DFlash2LinearW w{};
         w.N = N;
         w.K = K;
         if (drd.has(prefix + ".q4")) {
             w.is_nvfp4 = true;
-            w.q4 = queue_tensor<uint8_t>(drd, arena, jobs, prefix + ".q4");
-            w.s1 = queue_tensor<uint8_t>(drd, arena, jobs, prefix + ".s1");
-            w.s2 = queue_tensor<float>(drd, arena, jobs, prefix + ".s2");
+            w.q4 = queue_tensor<uint8_t>(drd, arena, jobs, prefix + ".q4", false, contiguous_base, contiguous_fstart);
+            w.s1 = queue_tensor<uint8_t>(drd, arena, jobs, prefix + ".s1", false, contiguous_base, contiguous_fstart);
+            w.s2 = queue_tensor<float>(drd, arena, jobs, prefix + ".s2", false, contiguous_base, contiguous_fstart);
         } else {
             w.is_nvfp4 = false;
-            w.bf16_w = queue_tensor<__nv_bfloat16>(drd, arena, jobs, prefix + ".weight");
+            w.bf16_w = queue_tensor<__nv_bfloat16>(drd, arena, jobs, prefix + ".weight", false, contiguous_base, contiguous_fstart);
         }
         return w;
     }
 
-    void load_target_weights(const OptcReader& rd) {
-        // Compute exact aligned VRAM requirement for all target tensors
-        size_t total_vram = 0;
-        for (const auto& e : rd.entries()) {
-            total_vram += align256(static_cast<size_t>(e.nbytes));
+    void load_target_weights(const OptcReader& rd, uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL) {
+        if (contiguous_base == nullptr) {
+            // Compute exact aligned VRAM requirement for all target tensors
+            size_t total_vram = 0;
+            for (const auto& e : rd.entries()) {
+                total_vram += align256(static_cast<size_t>(e.nbytes));
+            }
+            total_vram += (2ULL << 20);
+            weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
         }
-        total_vram += (2ULL << 20);
-        weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
 
         std::vector<OptcTensorUploadJob> jobs;
-        jobs.reserve(rd.entries().size());
+        if (contiguous_base == nullptr) jobs.reserve(rd.entries().size());
 
-        d_embed_w_       = queue_tensor<__nv_bfloat16>(rd, *weight_arena_, jobs, "embed_tokens.weight");
-        d_readout_logit_ = queue_tensor<float>(rd, *weight_arena_, jobs, "wide_residual_readout.read_logit");
-        d_final_norm_w_  = queue_tensor<float>(rd, *weight_arena_, jobs, "final_norm.weight");
-        lm_head_         = queue_exl3_linear(rd, *weight_arena_, jobs, "lm_head", H_, V_);
+        auto qt = [&]<typename T>(const std::string& name, bool opt = false) -> T* {
+            return queue_tensor<T>(rd, *weight_arena_, jobs, name, opt, contiguous_base, contiguous_fstart);
+        };
+        auto ql = [&](const std::string& pfx, int K, int N) -> Exl3LinearW {
+            return queue_exl3_linear(rd, *weight_arena_, jobs, pfx, K, N, contiguous_base, contiguous_fstart);
+        };
+        auto qb = [&](const std::string& pfx, int E, int K, int N) -> Exl3ExpertBankW {
+            return queue_exl3_bank(rd, *weight_arena_, jobs, pfx, E, K, N, contiguous_base, contiguous_fstart);
+        };
+
+        d_embed_w_       = qt.template operator()<__nv_bfloat16>("embed_tokens.weight");
+        d_readout_logit_ = qt.template operator()<float>("wide_residual_readout.read_logit");
+        d_final_norm_w_  = qt.template operator()<float>("final_norm.weight");
+        lm_head_         = ql("lm_head", H_, V_);
 
         layers_.resize(static_cast<size_t>(n_layers_));
         n_gdp_layers_ = 0;
@@ -2104,66 +2254,68 @@ private:
                 L.ffn = FfnKind::NONE;
             }
 
-            L.attn_read_logit      = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "attention_connection.reader.read_logit");
-            L.attn_write_logit     = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "attention_connection.writer.write_logit");
-            L.attn_retention_logit = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "attention_connection.writer.retention_logit");
-            L.attn_norm_w          = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "attention_norm.weight");
+            L.attn_read_logit      = qt.template operator()<float>(pfx + "attention_connection.reader.read_logit");
+            L.attn_write_logit     = qt.template operator()<float>(pfx + "attention_connection.writer.write_logit");
+            L.attn_retention_logit = qt.template operator()<float>(pfx + "attention_connection.writer.retention_logit");
+            L.attn_norm_w          = qt.template operator()<float>(pfx + "attention_norm.weight");
 
             if (L.mixer == MixerKind::GDP) {
-                L.q_proj      = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.q_proj", H_, gdp_dq_);
-                L.k_proj      = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.k_proj", H_, gdp_dk_tot_);
-                L.v_proj      = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.v_proj", H_, gdp_dv_tot_);
-                L.o_gate_proj = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.o_gate_proj", H_, gdp_h_ * gdp_dv_);
-                L.o_proj      = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.o_proj", gdp_h_ * gdp_dv_, H_);
-                L.beta_proj   = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "mixer.beta_proj.weight");
-                L.decay_proj  = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "mixer.decay_proj.weight");
-                L.conv1d_w    = queue_tensor<__nv_bfloat16>(rd, *weight_arena_, jobs, pfx + "mixer.conv1d.weight");
-                L.A_log       = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.A_log");
-                L.dt_bias     = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.dt_bias");
-                L.o_norm_w    = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.o_norm.weight");
+                L.q_proj      = ql(pfx + "mixer.q_proj", H_, gdp_dq_);
+                L.k_proj      = ql(pfx + "mixer.k_proj", H_, gdp_dk_tot_);
+                L.v_proj      = ql(pfx + "mixer.v_proj", H_, gdp_dv_tot_);
+                L.o_gate_proj = ql(pfx + "mixer.o_gate_proj", H_, gdp_h_ * gdp_dv_);
+                L.o_proj      = ql(pfx + "mixer.o_proj", gdp_h_ * gdp_dv_, H_);
+                L.beta_proj   = qt.template operator()<__half>(pfx + "mixer.beta_proj.weight");
+                L.decay_proj  = qt.template operator()<__half>(pfx + "mixer.decay_proj.weight");
+                L.conv1d_w    = qt.template operator()<__nv_bfloat16>(pfx + "mixer.conv1d.weight");
+                L.A_log       = qt.template operator()<float>(pfx + "mixer.A_log");
+                L.dt_bias     = qt.template operator()<float>(pfx + "mixer.dt_bias");
+                L.o_norm_w    = qt.template operator()<float>(pfx + "mixer.o_norm.weight");
             } else {
-                L.q_proj          = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.q_proj", H_, qsa_hq_ * qsa_d_);
-                L.k_proj          = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.k_proj", H_, qsa_hkv_ * qsa_d_);
-                L.v_proj          = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.v_proj", H_, qsa_hkv_ * qsa_d_);
-                L.o_proj          = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "mixer.o_proj", qsa_hq_ * qsa_d_, H_);
-                L.idx_wq_b        = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_wq_b.weight");
-                L.idx_wk          = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_wk.weight");
-                L.idx_weights_w   = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_weights_proj.weight");
-                L.idx_q_in_norm_w = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_q_input_norm.weight");
-                L.idx_q_in_norm_b = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_q_input_norm.bias");
-                L.idx_k_norm_w    = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_k_norm.weight");
-                L.idx_k_norm_b    = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "mixer.indexer_k_norm.bias");
+                L.q_proj          = ql(pfx + "mixer.q_proj", H_, qsa_hq_ * qsa_d_);
+                L.k_proj          = ql(pfx + "mixer.k_proj", H_, qsa_hkv_ * qsa_d_);
+                L.v_proj          = ql(pfx + "mixer.v_proj", H_, qsa_hkv_ * qsa_d_);
+                L.o_proj          = ql(pfx + "mixer.o_proj", qsa_hq_ * qsa_d_, H_);
+                L.idx_wq_b        = qt.template operator()<__half>(pfx + "mixer.indexer_wq_b.weight");
+                L.idx_wk          = qt.template operator()<__half>(pfx + "mixer.indexer_wk.weight");
+                L.idx_weights_w   = qt.template operator()<__half>(pfx + "mixer.indexer_weights_proj.weight");
+                L.idx_q_in_norm_w = qt.template operator()<float>(pfx + "mixer.indexer_q_input_norm.weight");
+                L.idx_q_in_norm_b = qt.template operator()<float>(pfx + "mixer.indexer_q_input_norm.bias");
+                L.idx_k_norm_w    = qt.template operator()<float>(pfx + "mixer.indexer_k_norm.weight");
+                L.idx_k_norm_b    = qt.template operator()<float>(pfx + "mixer.indexer_k_norm.bias");
             }
 
             if (L.ffn != FfnKind::NONE) {
-                L.ffn_read_logit      = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn_connection.reader.read_logit");
-                L.ffn_write_logit     = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn_connection.writer.write_logit");
-                L.ffn_retention_logit = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn_connection.writer.retention_logit");
-                L.ffn_norm_w          = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn_norm.weight");
+                L.ffn_read_logit      = qt.template operator()<float>(pfx + "ffn_connection.reader.read_logit");
+                L.ffn_write_logit     = qt.template operator()<float>(pfx + "ffn_connection.writer.write_logit");
+                L.ffn_retention_logit = qt.template operator()<float>(pfx + "ffn_connection.writer.retention_logit");
+                L.ffn_norm_w          = qt.template operator()<float>(pfx + "ffn_norm.weight");
             }
 
             if (L.ffn == FfnKind::DENSE) {
-                L.ffn_w1 = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.w1", H_, dense_inter_);
-                L.ffn_w2 = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.w2", dense_inter_, H_);
+                L.ffn_w1 = ql(pfx + "ffn.w1", H_, dense_inter_);
+                L.ffn_w2 = ql(pfx + "ffn.w2", dense_inter_, H_);
             } else if (L.ffn == FfnKind::MOE) {
-                L.shortcut_moe_read_logit = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn.shortcut_moe_reader.read_logit");
-                L.shortcut_moe_pre_norm_w = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn.shortcut_moe_pre_norm.weight");
-                L.routed_expert_norm_w    = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn.routed_expert_norm.weight");
-                L.router_biases           = queue_tensor<float>(rd, *weight_arena_, jobs, pfx + "ffn.router_biases");
-                L.router_gate             = queue_tensor<__half>(rd, *weight_arena_, jobs, pfx + "ffn.gate.weight");
-                L.shared_w1               = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.shared_w1", H_, shared_inter_);
-                L.shared_w2               = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.shared_w2", shared_inter_, H_);
-                L.latent_down             = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.routed_expert_down_proj", H_, latent_dim_);
-                L.latent_up               = queue_exl3_linear(rd, *weight_arena_, jobs, pfx + "ffn.routed_expert_up_proj", latent_dim_, H_);
-                L.experts_w1              = queue_exl3_bank(rd, *weight_arena_, jobs, pfx + "ffn.experts_w1", E_, latent_dim_, moe_inter_);
-                L.experts_w2              = queue_exl3_bank(rd, *weight_arena_, jobs, pfx + "ffn.experts_w2", E_, moe_inter_, latent_dim_);
+                L.shortcut_moe_read_logit = qt.template operator()<float>(pfx + "ffn.shortcut_moe_reader.read_logit");
+                L.shortcut_moe_pre_norm_w = qt.template operator()<float>(pfx + "ffn.shortcut_moe_pre_norm.weight");
+                L.routed_expert_norm_w    = qt.template operator()<float>(pfx + "ffn.routed_expert_norm.weight");
+                L.router_biases           = qt.template operator()<float>(pfx + "ffn.router_biases");
+                L.router_gate             = qt.template operator()<__half>(pfx + "ffn.gate.weight");
+                L.shared_w1               = ql(pfx + "ffn.shared_w1", H_, shared_inter_);
+                L.shared_w2               = ql(pfx + "ffn.shared_w2", shared_inter_, H_);
+                L.latent_down             = ql(pfx + "ffn.routed_expert_down_proj", H_, latent_dim_);
+                L.latent_up               = ql(pfx + "ffn.routed_expert_up_proj", latent_dim_, H_);
+                L.experts_w1              = qb(pfx + "ffn.experts_w1", E_, latent_dim_, moe_inter_);
+                L.experts_w2              = qb(pfx + "ffn.experts_w2", E_, moe_inter_, latent_dim_);
             }
         }
 
-        OptcCudaBulkUploader::upload_all(rd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+        if (contiguous_base == nullptr) {
+            OptcCudaBulkUploader::upload_all(rd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+        }
     }
 
-    void load_drafter_weights(const OptcReader& drd) {
+    void load_drafter_weights(const OptcReader& drd, uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL) {
         JsonVal root;
         if (!parse_json_root_public(drd.metadata_json(), root) || root.kind != JsonVal::JObj) {
             throw std::runtime_error("NemoChonkRunner: invalid DFlash-2 drafter metadata JSON");
@@ -2253,24 +2405,33 @@ private:
             }
         }
 
-        // Allocate drafter weight arena & bulk-upload
-        size_t total_vram = 0;
-        for (const auto& e : drd.entries()) {
-            total_vram += align256(static_cast<size_t>(e.nbytes));
+        // Allocate drafter weight arena & bulk-upload (or bind directly into contiguous_base!)
+        if (contiguous_base == nullptr) {
+            size_t total_vram = 0;
+            for (const auto& e : drd.entries()) {
+                total_vram += align256(static_cast<size_t>(e.nbytes));
+            }
+            total_vram += (2ULL << 20);
+            drafter_weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
         }
-        total_vram += (2ULL << 20);
-        drafter_weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
 
         std::vector<OptcTensorUploadJob> jobs;
-        jobs.reserve(drd.entries().size());
+        if (contiguous_base == nullptr) jobs.reserve(drd.entries().size());
+
+        auto dqt = [&]<typename T>(const std::string& name, bool opt = false) -> T* {
+            return queue_tensor<T>(drd, *drafter_weight_arena_, jobs, name, opt, contiguous_base, contiguous_fstart);
+        };
+        auto dql = [&](const std::string& pfx, int N, int K) -> DFlash2LinearW {
+            return queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, pfx, N, K, contiguous_base, contiguous_fstart);
+        };
 
         const int n_taps = static_cast<int>(dflash_cfg_.target_layer_ids.size());
         const int c_qkv = (dflash_cfg_.Hq + 2 * dflash_cfg_.Hkv) * dflash_cfg_.D;
         const int c_q   = dflash_cfg_.Hq * dflash_cfg_.D;
 
-        dflash_fc_          = queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, "fc", H_, n_taps * H_);
-        dflash_hidden_norm_ = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, "hidden_norm.weight");
-        dflash_final_norm_  = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, "final_norm.weight");
+        dflash_fc_          = dql("fc", H_, n_taps * H_);
+        dflash_hidden_norm_ = dqt.template operator()<float>("hidden_norm.weight");
+        dflash_final_norm_  = dqt.template operator()<float>("final_norm.weight");
 
         dflash_layers_.resize(static_cast<size_t>(dflash_cfg_.n_layers));
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -2281,23 +2442,23 @@ private:
             DL.window           = DL.is_full_attn ? max_ctx_ : dflash_cfg_.swa_window;
             DL.ring_cap         = DL.window + dflash_cfg_.block_size;
 
-            DL.input_norm_w     = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, pfx + "input_layernorm.weight");
-            DL.post_attn_norm_w = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, pfx + "post_attention_layernorm.weight");
-            DL.q_norm_w         = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, pfx + "self_attn.q_norm.weight");
-            DL.k_norm_w         = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, pfx + "self_attn.k_norm.weight");
-            DL.qkv              = queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, pfx + "self_attn.qkv", c_qkv, H_);
-            DL.o_proj           = queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, pfx + "self_attn.o_proj", H_, c_q);
-            DL.gate_up          = queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, pfx + "mlp.gate_up", 2 * dflash_cfg_.I, H_);
-            DL.down_proj        = queue_dflash2_linear(drd, *drafter_weight_arena_, jobs, pfx + "mlp.down_proj", H_, dflash_cfg_.I);
-            DL.attn_conv_base   = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, pfx + "attention_conv.base_kernel");
-            DL.attn_conv_proj   = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, pfx + "attention_conv.kernel_projection");
-            DL.mlp_conv_base    = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, pfx + "mlp_conv.base_kernel");
-            DL.mlp_conv_proj    = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, pfx + "mlp_conv.kernel_projection");
+            DL.input_norm_w     = dqt.template operator()<float>(pfx + "input_layernorm.weight");
+            DL.post_attn_norm_w = dqt.template operator()<float>(pfx + "post_attention_layernorm.weight");
+            DL.q_norm_w         = dqt.template operator()<float>(pfx + "self_attn.q_norm.weight");
+            DL.k_norm_w         = dqt.template operator()<float>(pfx + "self_attn.k_norm.weight");
+            DL.qkv              = dql(pfx + "self_attn.qkv", c_qkv, H_);
+            DL.o_proj           = dql(pfx + "self_attn.o_proj", H_, c_q);
+            DL.gate_up          = dql(pfx + "mlp.gate_up", 2 * dflash_cfg_.I, H_);
+            DL.down_proj        = dql(pfx + "mlp.down_proj", H_, dflash_cfg_.I);
+            DL.attn_conv_base   = dqt.template operator()<__nv_bfloat16>(pfx + "attention_conv.base_kernel");
+            DL.attn_conv_proj   = dqt.template operator()<__nv_bfloat16>(pfx + "attention_conv.kernel_projection");
+            DL.mlp_conv_base    = dqt.template operator()<__nv_bfloat16>(pfx + "mlp_conv.base_kernel");
+            DL.mlp_conv_proj    = dqt.template operator()<__nv_bfloat16>(pfx + "mlp_conv.kernel_projection");
         }
 
-        dflash_sel_hidden_proj_ = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, "candidate_selector.hidden_projection");
-        dflash_sel_pred_cb_     = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, "candidate_selector.predecessor_codebook");
-        dflash_sel_succ_cb_     = queue_tensor<__nv_bfloat16>(drd, *drafter_weight_arena_, jobs, "candidate_selector.successor_codebook");
+        dflash_sel_hidden_proj_ = dqt.template operator()<__nv_bfloat16>("candidate_selector.hidden_projection");
+        dflash_sel_pred_cb_     = dqt.template operator()<__nv_bfloat16>("candidate_selector.predecessor_codebook");
+        dflash_sel_succ_cb_     = dqt.template operator()<__nv_bfloat16>("candidate_selector.successor_codebook");
 
         // Optional Top-48K NVFP4 Draft Head (`draft_head.{q4,s1,s2,vocab_ids}`)
         dflash_cfg_.has_draft_head        = false;
@@ -2310,16 +2471,18 @@ private:
                 ? static_cast<int>(ve.shape[0])
                 : get_int("draft_head_vocab_size", 0);
             if (v_dh > 0 && v_dh <= V_) {
-                dflash_draft_head_q4_        = queue_tensor<uint64_t>(drd, *drafter_weight_arena_, jobs, "draft_head.q4");
-                dflash_draft_head_s1_        = queue_tensor<uint8_t>(drd, *drafter_weight_arena_, jobs, "draft_head.s1");
-                dflash_draft_head_s2_        = queue_tensor<float>(drd, *drafter_weight_arena_, jobs, "draft_head.s2");
-                dflash_draft_head_vocab_ids_ = queue_tensor<int32_t>(drd, *drafter_weight_arena_, jobs, "draft_head.vocab_ids");
+                dflash_draft_head_q4_        = dqt.template operator()<uint64_t>("draft_head.q4");
+                dflash_draft_head_s1_        = dqt.template operator()<uint8_t>("draft_head.s1");
+                dflash_draft_head_s2_        = dqt.template operator()<float>("draft_head.s2");
+                dflash_draft_head_vocab_ids_ = dqt.template operator()<int32_t>("draft_head.vocab_ids");
                 dflash_cfg_.has_draft_head        = true;
                 dflash_cfg_.draft_head_vocab_size = v_dh;
             }
         }
 
-        OptcCudaBulkUploader::upload_all(drd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+        if (contiguous_base == nullptr) {
+            OptcCudaBulkUploader::upload_all(drd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+        }
         drafter_enabled_ = true;
     }
 
@@ -2545,10 +2708,11 @@ private:
                 hc_live[g] = gdp_state_[g].conv_live;
                 hc_snap[g] = gdp_state_[g].conv_snap;
             }
-            OPTC_CK(cudaMemcpy(d_gdp_S_live_ptrs_, hs_live.data(), hs_live.size() * sizeof(float*), cudaMemcpyHostToDevice));
-            OPTC_CK(cudaMemcpy(d_gdp_S_snap_ptrs_, hs_snap.data(), hs_snap.size() * sizeof(float*), cudaMemcpyHostToDevice));
-            OPTC_CK(cudaMemcpy(d_gdp_conv_live_ptrs_, hc_live.data(), hc_live.size() * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
-            OPTC_CK(cudaMemcpy(d_gdp_conv_snap_ptrs_, hc_snap.data(), hc_snap.size() * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice));
+            OPTC_CK(cudaMemcpyAsync(d_gdp_S_live_ptrs_, hs_live.data(), hs_live.size() * sizeof(float*), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_gdp_S_snap_ptrs_, hs_snap.data(), hs_snap.size() * sizeof(float*), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_gdp_conv_live_ptrs_, hc_live.data(), hc_live.size() * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_gdp_conv_snap_ptrs_, hc_snap.data(), hc_snap.size() * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
         }
 
         qsa_kv_.resize(static_cast<size_t>(n_qsa_layers_));
@@ -2583,7 +2747,8 @@ private:
         {
             std::vector<int32_t> pt(static_cast<size_t>(num_kv_pages_));
             for (int i = 0; i < num_kv_pages_; ++i) pt[static_cast<size_t>(i)] = i;
-            OPTC_CK(cudaMemcpy(d_page_table_, pt.data(), pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+            OPTC_CK(cudaMemcpyAsync(d_page_table_, pt.data(), pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
         }
 
         d_tok_in_     = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(T_max));
