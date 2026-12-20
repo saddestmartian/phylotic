@@ -1759,6 +1759,8 @@ struct LiveSwaCheckpoint {
     size_t    draft_swa_elems     = 0; // total u16 elements across n_draft_l * 2 * draft_swa_ring_elems
     size_t    logits_elems        = 0; // vocab_size
     int       seq_len             = 0;
+    int       swa_max_written     = 0; // max target SWA position written at capture time (preserves rejected-spec headroom!)
+    int       draft_max_written   = 0; // max draft SWA position written at capture time
     uint64_t  lru_tick            = 0;
     bool      enabled             = false;
     bool      valid               = false;
@@ -1776,6 +1778,8 @@ struct LiveSwaCheckpoint {
           draft_swa_elems(o.draft_swa_elems),
           logits_elems(o.logits_elems),
           seq_len(o.seq_len),
+          swa_max_written(o.swa_max_written),
+          draft_max_written(o.draft_max_written),
           lru_tick(o.lru_tick),
           enabled(o.enabled),
           valid(o.valid),
@@ -1793,12 +1797,14 @@ struct LiveSwaCheckpoint {
         if (pinned_swa_kv)       { cudaFreeHost(pinned_swa_kv);       pinned_swa_kv       = nullptr; }
         if (pinned_draft_swa_kv) { cudaFreeHost(pinned_draft_swa_kv); pinned_draft_swa_kv = nullptr; }
         if (pinned_last_logits)  { cudaFreeHost(pinned_last_logits);  pinned_last_logits  = nullptr; }
-        enabled       = false;
-        valid         = false;
-        has_logits    = false;
-        has_draft_ctx = false;
-        seq_len       = 0;
-        lru_tick      = 0;
+        enabled           = false;
+        valid             = false;
+        has_logits        = false;
+        has_draft_ctx     = false;
+        seq_len           = 0;
+        swa_max_written   = 0;
+        draft_max_written = 0;
+        lru_tick          = 0;
     }
     ~LiveSwaCheckpoint() { release(); }
 };
@@ -2924,6 +2930,30 @@ public:
                 begin_async_live_swa_ckpt_capture(L1 + D1, /*capture_logits=*/true, /*has_draft_ctx=*/true);
                 sync_swa_ckpt_if_pending();
 
+                // Verify checkpoint preserves `swa_max_written` headroom metadata when captured with rejected-spec overhang!
+                if (swa_ring_cap_ > W_swa) {
+                    const int overhang = swa_ring_cap_ - W_swa;
+                    live_swa_max_written_ = (L1 + D1) + overhang;
+                    begin_async_live_swa_ckpt_capture(L1 + D1, /*capture_logits=*/true, /*has_draft_ctx=*/true);
+                    sync_swa_ckpt_if_pending();
+                    int ov_slot = -1;
+                    for (int s = 0; s < static_cast<int>(live_swa_ckpts_.size()); ++s) {
+                        if (live_swa_ckpts_[static_cast<size_t>(s)].valid &&
+                            live_swa_ckpts_[static_cast<size_t>(s)].seq_len == L1 + D1) {
+                            ov_slot = s;
+                            break;
+                        }
+                    }
+                    if (ov_slot < 0 || live_swa_ckpts_[static_cast<size_t>(ov_slot)].swa_max_written != (L1 + D1) + overhang) {
+                        err_out = "Check 12 Partial-Prefix: LiveSwaCheckpoint failed to preserve swa_max_written headroom metadata";
+                        return false;
+                    }
+                    // Restore normal prefill-clean watermark before proceeding to Scenario A
+                    live_swa_max_written_ = L1 + D1;
+                    begin_async_live_swa_ckpt_capture(L1 + D1, /*capture_logits=*/true, /*has_draft_ctx=*/true);
+                    sync_swa_ckpt_if_pending();
+                }
+
                 prefill_tokens(u2.data(), U2, L1 + D1);
                 live_tokens_.insert(live_tokens_.end(), u2.begin(), u2.end());
                 live_swa_max_written_ = tot_t2;
@@ -3249,10 +3279,15 @@ public:
         const bool prefer_tier2_exact =
             tier2_has_exact_logits && !tier1_has_exact_logits && (tier2_reuse_n >= best_snap_lcp);
 
+        const int draft_extra_headroom = has_drafter_
+            ? std::max(0, draft_swa_ring_cap_ - std::max(1, dflash2_cfg_.swa_window))
+            : 0;
+
         if (!prefer_tier2_exact && tier1_reuse_n > 0 &&
             tier1_reuse_n >= tier2_reuse_n && tier1_reuse_n >= best_snap_lcp) {
             // Tier 1: Pure Live VRAM hit (ZERO D2H/H2D copy!)
             cache_n = tier1_reuse_n;
+            const bool had_draft_at_cache = !has_drafter_ || (live_draft_ctx_len_ >= cache_n);
             invalidate_swa_ckpts_after(cache_n);
             live_tokens_.resize(static_cast<size_t>(cache_n));
             if (cache_n < prompt_n) {
@@ -3260,28 +3295,47 @@ public:
                 live_tokens_.insert(live_tokens_.end(), prompt_ids.begin() + cache_n, prompt_ids.end());
                 live_swa_max_written_ = std::max(live_swa_max_written_, prompt_n);
                 if (has_drafter_) {
-                    live_draft_ctx_len_     = prompt_n;
-                    live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n);
+                    live_draft_ctx_len_ = prompt_n;
+                    if (had_draft_at_cache && (prompt_n - cache_n) <= dflash2_cfg_.swa_window) {
+                        live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n);
+                    } else {
+                        // Prefill only populates trailing W_d slots; mark extra headroom stale so unsafe
+                        // Tier-1 trailing rollback is blocked while exact extensions stay Tier-1 eligible!
+                        live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n + draft_extra_headroom);
+                    }
                 }
             }
         } else if (tier2_best_slot >= 0 && tier2_reuse_n > 0 && tier2_reuse_n >= best_snap_lcp) {
             // Tier 2: Pinned SWA Checkpoint + Live VRAM Global KV (ZERO Global KV copy!)
             cache_n = tier2_reuse_n;
+            const auto& ck_sel      = live_swa_ckpts_[static_cast<size_t>(tier2_best_slot)];
+            const bool  ck_had_draft = ck_sel.has_draft_ctx;
+            const int   ck_swa_max   = ck_sel.swa_max_written;
+            const int   ck_draft_max = ck_sel.draft_max_written;
             invalidate_swa_ckpts_after(cache_n);
             restore_live_swa_ckpt(tier2_best_slot, /*restore_logits=*/(cache_n == prompt_n));
             live_tokens_.resize(static_cast<size_t>(cache_n));
-            live_swa_max_written_ = cache_n;
+            // Preserve exact swa_max_written / draft_max_written from capture time so any rejected-spec
+            // headroom overhang in the restored ring NEVER allows an unsafe subsequent Tier-1 trailing edit!
+            live_swa_max_written_ = std::max(cache_n, ck_swa_max);
             if (has_drafter_) {
-                live_draft_ctx_len_     = live_swa_ckpts_[static_cast<size_t>(tier2_best_slot)].has_draft_ctx ? cache_n : 0;
-                live_draft_max_written_ = live_draft_ctx_len_;
+                live_draft_ctx_len_     = ck_had_draft ? cache_n : 0;
+                live_draft_max_written_ = ck_had_draft ? std::max(cache_n, ck_draft_max) : 0;
             }
             if (cache_n < prompt_n) {
                 prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
                 live_tokens_.insert(live_tokens_.end(), prompt_ids.begin() + cache_n, prompt_ids.end());
-                live_swa_max_written_ = prompt_n;
+                live_swa_max_written_ = std::max(live_swa_max_written_, prompt_n);
                 if (has_drafter_) {
-                    live_draft_ctx_len_     = prompt_n;
-                    live_draft_max_written_ = prompt_n;
+                    live_draft_ctx_len_ = prompt_n;
+                    if (ck_had_draft && (prompt_n - cache_n) <= dflash2_cfg_.swa_window) {
+                        live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n);
+                    } else {
+                        // `!ck_had_draft` (or > W_d prefill): prefill only filled trailing W_d slots,
+                        // leaving the B headroom slots stale -> block unsafe trailing rollback while
+                        // keeping exact extensions Tier-1 eligible!
+                        live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n + draft_extra_headroom);
+                    }
                 }
             } else {
                 exact_ckpt_hit = true;
@@ -3295,15 +3349,17 @@ public:
             live_swa_max_written_ = cache_n;
             if (has_drafter_) {
                 live_draft_ctx_len_     = cache_n;
-                live_draft_max_written_ = cache_n;
+                live_draft_max_written_ = (cache_n > dflash2_cfg_.swa_window) ? (cache_n + draft_extra_headroom) : cache_n;
             }
             if (cache_n < prompt_n) {
                 prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
                 live_tokens_.insert(live_tokens_.end(), prompt_ids.begin() + cache_n, prompt_ids.end());
                 live_swa_max_written_ = prompt_n;
                 if (has_drafter_) {
-                    live_draft_ctx_len_     = prompt_n;
-                    live_draft_max_written_ = prompt_n;
+                    live_draft_ctx_len_ = prompt_n;
+                    live_draft_max_written_ = (prompt_n > dflash2_cfg_.swa_window && (prompt_n - cache_n) > dflash2_cfg_.swa_window)
+                        ? (prompt_n + draft_extra_headroom)
+                        : std::max(live_draft_max_written_, prompt_n);
                 }
             }
         } else {
@@ -3315,7 +3371,7 @@ public:
             live_swa_max_written_ = prompt_n;
             if (has_drafter_) {
                 live_draft_ctx_len_     = prompt_n;
-                live_draft_max_written_ = prompt_n;
+                live_draft_max_written_ = (prompt_n > dflash2_cfg_.swa_window) ? (prompt_n + draft_extra_headroom) : prompt_n;
             }
         }
 
@@ -5544,20 +5600,24 @@ private:
 
     void invalidate_all_swa_ckpts() noexcept {
         for (auto& ck : live_swa_ckpts_) {
-            ck.valid         = false;
-            ck.has_logits    = false;
-            ck.has_draft_ctx = false;
-            ck.seq_len       = 0;
+            ck.valid             = false;
+            ck.has_logits        = false;
+            ck.has_draft_ctx     = false;
+            ck.seq_len           = 0;
+            ck.swa_max_written   = 0;
+            ck.draft_max_written = 0;
         }
     }
 
     void invalidate_swa_ckpts_after(int max_valid_seq_len) noexcept {
         for (auto& ck : live_swa_ckpts_) {
             if (ck.valid && ck.seq_len > max_valid_seq_len) {
-                ck.valid         = false;
-                ck.has_logits    = false;
-                ck.has_draft_ctx = false;
-                ck.seq_len       = 0;
+                ck.valid             = false;
+                ck.has_logits        = false;
+                ck.has_draft_ctx     = false;
+                ck.seq_len           = 0;
+                ck.swa_max_written   = 0;
+                ck.draft_max_written = 0;
             }
         }
     }
@@ -5615,10 +5675,12 @@ private:
         if (!ck.enabled) return;
 
         // Mark invalid while queueing async D2H in case a CUDA error throws mid-setup
-        ck.valid         = false;
-        ck.has_logits    = false;
-        ck.has_draft_ctx = false;
-        ck.seq_len       = 0;
+        ck.valid             = false;
+        ck.has_logits        = false;
+        ck.has_draft_ctx     = false;
+        ck.seq_len           = 0;
+        ck.swa_max_written   = 0;
+        ck.draft_max_written = 0;
 
         OPTC_CK(cudaEventRecord(ev_prefill_done_, st_main_));
         OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_prefill_done_, 0));
@@ -5642,12 +5704,15 @@ private:
                                     cudaMemcpyDeviceToHost, st_aux_));
         }
         OPTC_CK(cudaEventRecord(ev_swa_ckpt_done_, st_aux_));
-        swa_ckpt_in_flight_ = true;
-        ck.seq_len          = seq_len;
-        ck.has_logits       = capture_logits && (ck.pinned_last_logits != nullptr);
-        ck.has_draft_ctx    = has_drafter_ ? (has_draft_ctx && (ck.pinned_draft_swa_kv != nullptr)) : true;
-        ck.lru_tick         = ++swa_ckpt_tick_;
-        ck.valid            = true;
+        swa_ckpt_in_flight_  = true;
+        ck.seq_len           = seq_len;
+        ck.swa_max_written   = std::max(seq_len, live_swa_max_written_);
+        ck.draft_max_written = (has_drafter_ && has_draft_ctx)
+            ? std::max(seq_len, live_draft_max_written_) : 0;
+        ck.has_logits        = capture_logits && (ck.pinned_last_logits != nullptr);
+        ck.has_draft_ctx     = has_drafter_ ? (has_draft_ctx && (ck.pinned_draft_swa_kv != nullptr)) : true;
+        ck.lru_tick          = ++swa_ckpt_tick_;
+        ck.valid             = true;
     }
 
     void restore_live_swa_ckpt(int slot, bool restore_logits) {
