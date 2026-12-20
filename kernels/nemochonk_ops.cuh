@@ -1531,6 +1531,14 @@ inline void wide_residual_write_then_read_rmsnorm(
 ) {
     if (T <= 0) return;
     const bool fuse_tap = (tap_out != nullptr);
+    if (!fuse_tap && T <= 4 && H == 3072 && nemo_pdl_supported()) {
+        nemo_launch_pdl(
+            dim3(4, T), dim3(192), 0, stream,
+            wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, false, 4, 192>,
+            streams_in, streams_out, update, update_add, write_logit, retention_logit,
+            read_logit, rmsnorm_weight, out, nullptr, nullptr, nullptr, T, max_forget, eps);
+        return;
+    }
     // Wave N5: Always use 1-CTA 256-thr float4 + PDL kernel for T=1 (avoids cluster-4 MoE contention stall)
     // and T>=256 (verified 137.2 us = 1,467 GB/s = 89% HBM floor vs 140.1 us with st.global.cs!).
     // Optional `tap_out != nullptr` fuses DFlash-2 tap_collapse in-register (-377 MiB/chunk!).
@@ -1572,6 +1580,14 @@ inline void wide_residual_write_then_dual_read_rmsnorm(
 ) {
     if (T <= 0) return;
     const bool fuse_tap = (tap_out != nullptr);
+    if (!fuse_tap && T <= 4 && H == 3072 && nemo_pdl_supported()) {
+        nemo_launch_pdl(
+            dim3(4, T), dim3(192), 0, stream,
+            wide_residual_write_then_read_rmsnorm_cluster_kernel<UpdT, AddT, OutT, true, 4, 192>,
+            streams_in, streams_out, update, update_add, write_logit, retention_logit,
+            read_logit_a, rmsnorm_w_a, out_a, read_logit_b, rmsnorm_w_b, out_b, T, max_forget, eps);
+        return;
+    }
     if (fuse_tap) {
         nemo_launch_pdl(
             dim3(T), dim3(256), 0, stream,
