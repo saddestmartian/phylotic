@@ -22,6 +22,7 @@ add_executable(phylotic-server
     src/runners/runner_factory.cpp
     src/runners/qwen4_runner.cu
     src/runners/dense_hybrid_runner.cu
+    src/runners/nemochonk_runner.cu
 )
 
 set_target_properties(phylotic-server PROPERTIES
@@ -118,6 +119,12 @@ if(PHYLOTIC_BUILD_TESTS)
 
     phylotic_add_cpu_test(test_openai_tools_sse tests/test_openai_tools_sse.cpp)
     target_link_libraries(test_openai_tools_sse PRIVATE
+        $<$<PLATFORM_ID:Windows>:ws2_32>
+        $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+    )
+
+    phylotic_add_cpu_test(test_phase2_tekken_meta tests/test_phase2_tekken_meta.cpp)
+    target_link_libraries(test_phase2_tekken_meta PRIVATE
         $<$<PLATFORM_ID:Windows>:ws2_32>
         $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
     )
@@ -248,6 +255,11 @@ if(PHYLOTIC_BUILD_TESTS)
             "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/dense_hybrid_runner.cu"
             "-o" "${CMAKE_BINARY_DIR}/phylotic_ptxas_dense_hybrid_probe.o"
         )
+        set(PHYLOTIC_PTXAS_NEMOCHONK_LOG "${CMAKE_BINARY_DIR}/ptxas_nemochonk.log")
+        set(_ptxas_nemochonk_args ${_ptxas_nvcc_common_args}
+            "-c" "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/nemochonk_runner.cu"
+            "-o" "${CMAKE_BINARY_DIR}/phylotic_ptxas_nemochonk_probe.o"
+        )
         add_custom_command(
             OUTPUT "${PHYLOTIC_PTXAS_LOG}"
             COMMAND ${Python3_EXECUTABLE} -c
@@ -274,9 +286,23 @@ if(PHYLOTIC_BUILD_TESTS)
             COMMENT "Capturing nvcc -Xptxas=-v report (dense_hybrid_runner) -> ${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
             VERBATIM
         )
+        add_custom_command(
+            OUTPUT "${PHYLOTIC_PTXAS_NEMOCHONK_LOG}"
+            COMMAND ${Python3_EXECUTABLE} -c
+                "import pathlib, subprocess, sys; log = pathlib.Path(sys.argv[1]); log.parent.mkdir(parents=True, exist_ok=True); r = subprocess.run(sys.argv[2:], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace'); log.write_text(r.stdout, encoding='utf-8'); (sys.stderr.write(r.stdout) if r.returncode != 0 else None); sys.exit(r.returncode)"
+                "${PHYLOTIC_PTXAS_NEMOCHONK_LOG}"
+                "${CMAKE_CUDA_COMPILER}"
+                ${_ptxas_nemochonk_args}
+            DEPENDS
+                "${CMAKE_CURRENT_SOURCE_DIR}/src/runners/nemochonk_runner.cu"
+                ${PHYLOTIC_PTXAS_HEADERS}
+            COMMENT "Capturing nvcc -Xptxas=-v report (nemochonk_runner) -> ${PHYLOTIC_PTXAS_NEMOCHONK_LOG}"
+            VERBATIM
+        )
         add_custom_target(phylotic_ptxas_report ALL DEPENDS
             "${PHYLOTIC_PTXAS_LOG}"
             "${PHYLOTIC_PTXAS_DENSE_HYBRID_LOG}"
+            "${PHYLOTIC_PTXAS_NEMOCHONK_LOG}"
         )
 
         add_test(NAME ptxas_spill_smem_gate
@@ -302,6 +328,18 @@ if(PHYLOTIC_BUILD_TESTS)
             LABELS "cpu;gpu"
             RUN_SERIAL TRUE
         )
+
+        add_test(NAME ptxas_nemochonk_spill_smem_gate
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
+                --check "${PHYLOTIC_PTXAS_NEMOCHONK_LOG}"
+                --budgets "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/ptxas_budgets.json"
+                --check-dynamic-smem-audit
+                --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(ptxas_nemochonk_spill_smem_gate PROPERTIES
+            LABELS "cpu;gpu"
+            RUN_SERIAL TRUE
+        )
     endif()
 
     phylotic_add_cuda_test(test_wave_z4a_plain_t1 tests/test_wave_z4a_plain_t1.cu)
@@ -319,6 +357,8 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_add_cuda_test(test_m2_t16_nvfp4 tests/test_m2_t16_nvfp4.cu)
     phylotic_add_cuda_test(test_m3_global_attn tests/test_m3_global_attn.cu)
     phylotic_add_cuda_test(test_m4_prefill_nvfp4 tests/test_m4_prefill_nvfp4.cu)
+    phylotic_add_cuda_test(test_phase2_exl3_mul1 tests/test_phase2_exl3_mul1.cu)
+    phylotic_add_cuda_test(test_phase2_nemochonk_ops tests/test_phase2_nemochonk_ops.cu)
 
     # =========================================================================
     # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Tests (Checks 1-11)
@@ -390,6 +430,43 @@ if(PHYLOTIC_BUILD_TESTS)
     )
     set_tests_properties(phylotic_smoke_muse_mini_dflash2_gpu PROPERTIES
         FIXTURES_REQUIRED "mini_muse_jane_fixture;mini_muse_dflash2_fixture"
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME gen_mini_nemochonk_jane_fixture
+        COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/gen_mini_nemochonk_jane.py"
+            --output "${CMAKE_BINARY_DIR}/test_tmp/nemochonk_mini.jane"
+            --dflash2-out "${CMAKE_BINARY_DIR}/test_tmp/nemochonk_mini_dflash2.jane"
+            --verify
+    )
+    set_tests_properties(gen_mini_nemochonk_jane_fixture PROPERTIES
+        FIXTURES_SETUP mini_nemochonk_jane_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME phylotic_smoke_nemochonk_mini_gpu
+        COMMAND $<TARGET_FILE:phylotic-server>
+            --smoke-self-test
+            --model "${CMAKE_BINARY_DIR}/test_tmp/nemochonk_mini.jane"
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_muse_tokenizer.json"
+    )
+    set_tests_properties(phylotic_smoke_nemochonk_mini_gpu PROPERTIES
+        FIXTURES_REQUIRED mini_nemochonk_jane_fixture
+        LABELS "gpu"
+        RUN_SERIAL TRUE
+    )
+
+    add_test(NAME phylotic_smoke_nemochonk_mini_dflash2_gpu
+        COMMAND $<TARGET_FILE:phylotic-server>
+            --smoke-self-test
+            --model "${CMAKE_BINARY_DIR}/test_tmp/nemochonk_mini.jane"
+            --drafter "${CMAKE_BINARY_DIR}/test_tmp/nemochonk_mini_dflash2.jane"
+            --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_muse_tokenizer.json"
+    )
+    set_tests_properties(phylotic_smoke_nemochonk_mini_dflash2_gpu PROPERTIES
+        FIXTURES_REQUIRED mini_nemochonk_jane_fixture
         LABELS "gpu"
         RUN_SERIAL TRUE
     )

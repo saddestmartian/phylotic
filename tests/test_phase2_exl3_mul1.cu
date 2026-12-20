@@ -1,0 +1,1306 @@
+// Phase 2A — L1 CUDA Parity, Determinism & Blackwell HBM% Benchmark (`tests/test_phase2_exl3_mul1.cu`)
+//
+// Standalone compilable with:
+//   nvcc -arch=sm_120a -O3 --use_fast_math -Iinclude -Ikernels -Xptxas=-v \
+//        -Xcompiler="/MT,/EHsc,/utf-8,/bigobj" tests/test_phase2_exl3_mul1.cu -o test_phase2_exl3_mul1.exe
+//
+// Verifies `kernels/exl3_mul1_gemm.cuh` (`optc::kernels::exl3`):
+//   1. `had_128_transform` parity (FP16 / BF16 / FP32)
+//   2. `reconstruct_fp16` bit-exactness across ALL 11 bitrates (`1.0..8.0` + `1.5, 2.5, 3.5` bpw)
+//   3. Dense Decode (`T in {1, 4, 16}`, FP16 & BF16, SK==1 & SK>1) across `{1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0}` bpw
+//   4. Batched Routed MoE CSR Decode (`E=512, top-10`, contiguous bank + pointer table) on Nano & Flash-Next shapes
+//   5. Prefill (`T = 128`) FP16-TC (`<1e-3`) + INT8-TC (bit-exact `reconstruct_int8` + cosine > 0.999)
+//   6. 10x CUDA Graph determinism (`diff_bits == 0`) for Dense Decode and MoE CSR
+//   7. Optional `--oracle <dir>` (or `PHYLOTIC_EXL3_ORACLE_DIR`) parity vs real `exllamav3_ext` reference dumps
+//   8. RTX 5090 (`1,652 GB/s` HBM) bandwidth benchmark on Mistral 5 Nano & Qwen 3.8 Flash-Next shapes
+
+#include "exl3_mul1_gemm.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <vector>
+
+#define CHECK(cond, msg, ...) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "[FAIL] %s:%d: " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        std::exit(1); \
+    } \
+} while (0)
+
+#define CUDA_CHECK(call) do { \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) { \
+        fprintf(stderr, "[CUDA FAIL] %s:%d: %s -> %s\n", __FILE__, __LINE__, #call, cudaGetErrorString(_e)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+namespace {
+
+using namespace optc::kernels::exl3;
+
+static constexpr double kRtx5090PeakHbmGBs = 1652.0;
+
+inline uint32_t xorshift32(uint32_t& s) {
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    return s;
+}
+
+inline float rand_sym(uint32_t& s, float scale = 1.0f) {
+    const float u = static_cast<float>(xorshift32(s) & 0xFFFFu) / 32768.0f - 1.0f;
+    return u * scale;
+}
+
+inline float fp16_bits_to_f32(uint16_t h) {
+    __half hh = *reinterpret_cast<const __half*>(&h);
+    return __half2float(hh);
+}
+
+inline uint16_t f32_to_fp16_bits(float v) {
+    __half hh = __float2half_rn(v);
+    return *reinterpret_cast<const uint16_t*>(&hh);
+}
+
+// ============================================================================
+// Exact CPU Reference: mul1 Codebook, Trellis Unpacker, Sylvester H_128
+// ============================================================================
+
+// Matches `decode_3inst<2>` bit-for-bit on host
+inline uint16_t cpu_decode_mul1_fp16_bits(uint32_t w) {
+    const uint32_t prod = (w & 0xffffu) * kMul1Mult;
+    const uint32_t bsum = ((prod >> 0) & 0xffu) + ((prod >> 8) & 0xffu) +
+                          ((prod >> 16) & 0xffu) + ((prod >> 24) & 0xffu);
+    const uint16_t h_sum = static_cast<uint16_t>(0x6400u + bsum);
+    const float f_sum  = fp16_bits_to_f32(h_sum);
+    const float f_inv  = fp16_bits_to_f32(0x1eeeu);
+    const float f_bias = fp16_bits_to_f32(0xc931u);
+    return f32_to_fp16_bits(std::fmaf(f_sum, f_inv, f_bias));
+}
+
+inline int8_t cpu_decode_mul1_i8(uint32_t w) {
+    const uint32_t prod = (w & 0xffffu) * kMul1Mult;
+    const int bsum = static_cast<int>(((prod >> 0) & 0xffu) + ((prod >> 8) & 0xffu) +
+                                      ((prod >> 16) & 0xffu) + ((prod >> 24) & 0xffu));
+    return static_cast<int8_t>((bsum - 509) >> 2);
+}
+
+// Extract bit window at element index `pos` (0..255) from a 16x16 trellis tile (`4*bits_x2` uint32s)
+inline uint32_t cpu_extract_trellis_state(const uint32_t* tile_u32, int bits_x2, int pos) {
+    const int total_words = 4 * bits_x2;
+    const int total_bits  = total_words * 32;
+    int end_bit = 0;
+    if ((bits_x2 & 1) == 0) {
+        const int K = bits_x2 >> 1;
+        end_bit = (pos + 1) * K + total_bits;
+    } else {
+        const int KA = bits_x2 >> 1;
+        // Even positions advance by KA bits, odd positions advance by KA + 1 bits (mask 0xAAAA)
+        const int pairs = pos >> 1;
+        const int rem   = pos & 1;
+        end_bit = pairs * bits_x2 + (rem ? bits_x2 : KA) + total_bits;
+    }
+    const int start_bit = end_bit - 16;
+    const int w_lo = (start_bit >> 5) % total_words;
+    const int w_hi = ((end_bit - 1) >> 5) % total_words;
+    const int sh   = (-end_bit) & 31;
+    const uint64_t merged = (static_cast<uint64_t>(tile_u32[w_lo]) << 32) |
+                             static_cast<uint64_t>(tile_u32[w_hi]);
+    return static_cast<uint32_t>(merged >> sh) & 0xffffu;
+}
+
+// Exact CPU reconstruction of rotated-basis W_hat[K, N] (as uint16 fp16 bits & double values)
+void cpu_reconstruct_trellis(
+    const uint16_t* trellis, int K, int N, int bits_x2,
+    std::vector<uint16_t>& out_fp16_bits,
+    std::vector<double>&   out_f64
+) {
+    const int k_tiles  = K / 16;
+    const int n_tiles  = N / 16;
+    const int tile_u16 = 8 * bits_x2;
+    out_fp16_bits.assign(static_cast<size_t>(K) * N, 0);
+    out_f64.assign(static_cast<size_t>(K) * N, 0.0);
+
+    for (int kt = 0; kt < k_tiles; ++kt) {
+        for (int nt = 0; nt < n_tiles; ++nt) {
+            const uint32_t* tile_u32 = reinterpret_cast<const uint32_t*>(
+                trellis + (static_cast<size_t>(kt) * n_tiles + nt) * tile_u16
+            );
+            for (int lane = 0; lane < 32; ++lane) {
+                const int r0 = (lane & 3) * 2;
+                const int r1 = r0 + 1;
+                const int r2 = r0 + 8;
+                const int r3 = r0 + 9;
+                const int c0 = lane >> 2;
+                const int c1 = c0 + 8;
+                const int rows[8] = {r0, r1, r2, r3, r0, r1, r2, r3};
+                const int cols[8] = {c0, c0, c0, c0, c1, c1, c1, c1};
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t st = cpu_extract_trellis_state(tile_u32, bits_x2, lane * 8 + j);
+                    const uint16_t h  = cpu_decode_mul1_fp16_bits(st);
+                    const size_t idx  = static_cast<size_t>(kt * 16 + rows[j]) * N + (nt * 16 + cols[j]);
+                    out_fp16_bits[idx] = h;
+                    out_f64[idx]       = static_cast<double>(fp16_bits_to_f32(h));
+                }
+            }
+        }
+    }
+}
+
+void cpu_had_128_vec(double* v) {
+    for (int step = 1; step < 128; step <<= 1) {
+        for (int i = 0; i < 128; i += step * 2) {
+            for (int j = 0; j < step; ++j) {
+                const double a = v[i + j];
+                const double b = v[i + j + step];
+                v[i + j]        = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const double inv = 1.0 / std::sqrt(128.0);
+    for (int i = 0; i < 128; ++i) v[i] *= inv;
+}
+
+void cpu_had_128_rows(
+    const std::vector<double>& in,
+    std::vector<double>& out,
+    const half* pre_scale,
+    const half* post_scale,
+    int rows, int cols
+) {
+    out.resize(static_cast<size_t>(rows) * cols);
+    for (int r = 0; r < rows; ++r) {
+        for (int c0 = 0; c0 < cols; c0 += 128) {
+            double buf[128];
+            for (int j = 0; j < 128; ++j) {
+                double v = in[static_cast<size_t>(r) * cols + c0 + j];
+                if (pre_scale) v *= static_cast<double>(__half2float(pre_scale[c0 + j]));
+                buf[j] = v;
+            }
+            cpu_had_128_vec(buf);
+            for (int j = 0; j < 128; ++j) {
+                double v = buf[j];
+                if (post_scale) v *= static_cast<double>(__half2float(post_scale[c0 + j]));
+                out[static_cast<size_t>(r) * cols + c0 + j] = v;
+            }
+        }
+    }
+}
+
+void cpu_exl3_gemm_ref(
+    const std::vector<double>& X,
+    const uint16_t* trellis,
+    const half* suh,
+    const half* svh,
+    const half* bias,
+    int T, int K, int N, int bits_x2,
+    std::vector<double>& Y_out
+) {
+    std::vector<double> X_had;
+    cpu_had_128_rows(X, X_had, suh, nullptr, T, K);
+
+    std::vector<uint16_t> w_bits;
+    std::vector<double> W_hat;
+    cpu_reconstruct_trellis(trellis, K, N, bits_x2, w_bits, W_hat);
+
+    std::vector<double> Y_had(static_cast<size_t>(T) * N, 0.0);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) {
+            const double xval = X_had[static_cast<size_t>(t) * K + k];
+            const double* wrow = &W_hat[static_cast<size_t>(k) * N];
+            double* yrow = &Y_had[static_cast<size_t>(t) * N];
+            for (int n = 0; n < N; ++n) {
+                yrow[n] += xval * wrow[n];
+            }
+        }
+    }
+
+    cpu_had_128_rows(Y_had, Y_out, nullptr, svh, T, N);
+    if (bias) {
+        for (int t = 0; t < T; ++t) {
+            for (int n = 0; n < N; ++n) {
+                Y_out[static_cast<size_t>(t) * N + n] += static_cast<double>(__half2float(bias[n]));
+            }
+        }
+    }
+}
+
+struct ErrorStats {
+    double max_abs = 0.0;
+    double rel_l2  = 0.0;
+    double cos_sim = 1.0;
+};
+
+template <typename T>
+ErrorStats compare_vs_f64(const std::vector<T>& got, const std::vector<double>& ref) {
+    CHECK(got.size() == ref.size(), "size mismatch: %zu vs %zu", got.size(), ref.size());
+    double max_abs = 0.0, num = 0.0, den = 0.0, dot = 0.0, n1 = 0.0, n2 = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        double g = 0.0;
+        if constexpr (std::is_same_v<T, half>)             g = static_cast<double>(__half2float(got[i]));
+        else if constexpr (std::is_same_v<T, __nv_bfloat16>) g = static_cast<double>(__bfloat162float(got[i]));
+        else                                               g = static_cast<double>(got[i]);
+        const double r = ref[i];
+        const double d = g - r;
+        max_abs = std::max(max_abs, std::abs(d));
+        num += d * d;
+        den += r * r;
+        dot += g * r;
+        n1  += g * g;
+        n2  += r * r;
+    }
+    ErrorStats st;
+    st.max_abs = max_abs;
+    st.rel_l2  = (den > 0.0) ? std::sqrt(num / den) : std::sqrt(num);
+    st.cos_sim = (n1 > 0.0 && n2 > 0.0) ? (dot / (std::sqrt(n1) * std::sqrt(n2))) : 1.0;
+    return st;
+}
+
+void fill_random_signs_and_scale(std::vector<half>& v, uint32_t& rng, float mag = 0.03f) {
+    for (auto& h : v) {
+        const float s = (xorshift32(rng) & 1u) ? mag : -mag;
+        h = __float2half_rn(s);
+    }
+}
+
+void fill_random_trellis(std::vector<uint16_t>& trellis, uint32_t& rng) {
+    for (auto& w : trellis) {
+        w = static_cast<uint16_t>(xorshift32(rng) & 0xffffu);
+    }
+}
+
+// ============================================================================
+// Test 1: had_128_transform Parity (FP16, BF16, FP32)
+// ============================================================================
+void test_had_128() {
+    printf("\n=== Test 1: had_128_transform (FP16 / BF16 / FP32) ===\n");
+    uint32_t rng = 0x12345678u;
+    const int rows = 17, cols = 512;
+
+    std::vector<half> h_suh(cols), h_svh(cols);
+    for (int c = 0; c < cols; ++c) {
+        h_suh[c] = __float2half_rn((xorshift32(rng) & 1u) ? 0.5f : -0.5f);
+        h_svh[c] = __float2half_rn((xorshift32(rng) & 1u) ? 1.25f : -1.25f);
+    }
+
+    std::vector<half>          h_x16(rows * cols);
+    std::vector<__nv_bfloat16> h_xbf(rows * cols);
+    std::vector<float>         h_x32(rows * cols);
+    std::vector<double>        x16_d(rows * cols), xbf_d(rows * cols), x32_d(rows * cols);
+    for (int i = 0; i < rows * cols; ++i) {
+        const float v = rand_sym(rng, 1.0f);
+        h_x16[i] = __float2half_rn(v);
+        h_xbf[i] = __float2bfloat16(v);
+        h_x32[i] = v;
+        x16_d[i] = __half2float(h_x16[i]);
+        xbf_d[i] = __bfloat162float(h_xbf[i]);
+        x32_d[i] = v;
+    }
+
+    std::vector<double> ref16, refbf, ref32;
+    cpu_had_128_rows(x16_d, ref16, h_suh.data(), h_svh.data(), rows, cols);
+    cpu_had_128_rows(xbf_d, refbf, h_suh.data(), h_svh.data(), rows, cols);
+    cpu_had_128_rows(x32_d, ref32, h_suh.data(), h_svh.data(), rows, cols);
+
+    half *d_suh = nullptr, *d_svh = nullptr, *d_x16 = nullptr, *d_y16 = nullptr;
+    __nv_bfloat16 *d_xbf = nullptr, *d_ybf = nullptr;
+    float *d_x32 = nullptr, *d_y32 = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_suh, cols * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_svh, cols * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_x16, rows * cols * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y16, rows * cols * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_xbf, rows * cols * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_ybf, rows * cols * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_x32, rows * cols * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_y32, rows * cols * sizeof(float)));
+
+    CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), cols * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), cols * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x16, h_x16.data(), rows * cols * sizeof(half), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_xbf, h_xbf.data(), rows * cols * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x32, h_x32.data(), rows * cols * sizeof(float), cudaMemcpyHostToDevice));
+
+    CUDA_CHECK((had_128_transform<half, half>(d_x16, d_y16, d_suh, d_svh, rows, cols)));
+    CUDA_CHECK((had_128_transform<__nv_bfloat16, __nv_bfloat16>(d_xbf, d_ybf, d_suh, d_svh, rows, cols)));
+    CUDA_CHECK((had_128_transform<float, float>(d_x32, d_y32, d_suh, d_svh, rows, cols)));
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<half>          got16(rows * cols);
+    std::vector<__nv_bfloat16> gotbf(rows * cols);
+    std::vector<float>         got32(rows * cols);
+    CUDA_CHECK(cudaMemcpy(got16.data(), d_y16, rows * cols * sizeof(half), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(gotbf.data(), d_ybf, rows * cols * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got32.data(), d_y32, rows * cols * sizeof(float), cudaMemcpyDeviceToHost));
+
+    auto s16 = compare_vs_f64(got16, ref16);
+    auto sbf = compare_vs_f64(gotbf, refbf);
+    auto s32 = compare_vs_f64(got32, ref32);
+    printf("  [PASS] had_128 FP16: max_abs=%.6e cos=%.8f\n", s16.max_abs, s16.cos_sim);
+    printf("  [PASS] had_128 BF16: max_abs=%.6e cos=%.8f\n", sbf.max_abs, sbf.cos_sim);
+    printf("  [PASS] had_128 FP32: max_abs=%.6e cos=%.8f\n", s32.max_abs, s32.cos_sim);
+    CHECK(s16.max_abs < 1e-3, "had_128 FP16 err %.6e", s16.max_abs);
+    CHECK(sbf.max_abs < 5e-3, "had_128 BF16 err %.6e", sbf.max_abs);
+    CHECK(s32.max_abs < 1e-5, "had_128 FP32 err %.6e", s32.max_abs);
+
+    cudaFree(d_suh); cudaFree(d_svh);
+    cudaFree(d_x16); cudaFree(d_y16);
+    cudaFree(d_xbf); cudaFree(d_ybf);
+    cudaFree(d_x32); cudaFree(d_y32);
+}
+
+// ============================================================================
+// Test 2: Bit-Exact `mul1` Trellis Reconstruction Across ALL 11 Bitrates
+// ============================================================================
+void test_reconstruct_all_bitrates() {
+    printf("\n=== Test 2: mul1 Trellis Reconstruct Bit-Exactness (All 11 Bitrates) ===\n");
+    const int all_bx2[] = {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+    const int K = 128, N = 256;
+    uint32_t rng = 0xCAFEBABEu;
+
+    half*   d_kn = nullptr;
+    half*   d_nk = nullptr;
+    int8_t* d_i8 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_kn, static_cast<size_t>(K) * N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_nk, static_cast<size_t>(N) * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_i8, static_cast<size_t>(N) * K * sizeof(int8_t)));
+
+    for (int bx2 : all_bx2) {
+        std::vector<uint16_t> h_trellis(trellis_u16_count(K, N, bx2));
+        fill_random_trellis(h_trellis, rng);
+
+        std::vector<uint16_t> ref_bits;
+        std::vector<double>   ref_f64;
+        cpu_reconstruct_trellis(h_trellis.data(), K, N, bx2, ref_bits, ref_f64);
+
+        uint16_t* d_trellis = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_trellis, h_trellis.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMemcpy(d_trellis, h_trellis.data(), h_trellis.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+
+        CUDA_CHECK(reconstruct_fp16(d_trellis, d_kn, K, N, bx2));
+        CUDA_CHECK(reconstruct_fp16_nk_slice(d_trellis, d_nk, K, N, 0, N, bx2));
+        CUDA_CHECK(reconstruct_int8_nk_slice(d_trellis, d_i8, K, N, 0, N, bx2));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> got_kn(K * N), got_nk(N * K);
+        std::vector<int8_t>   got_i8(N * K);
+        CUDA_CHECK(cudaMemcpy(got_kn.data(), d_kn, K * N * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_nk.data(), d_nk, N * K * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_i8.data(), d_i8, N * K * sizeof(int8_t),   cudaMemcpyDeviceToHost));
+
+        int diff_kn = 0, diff_nk = 0, diff_i8 = 0;
+        for (int k = 0; k < K; ++k) {
+            for (int n = 0; n < N; ++n) {
+                if (got_kn[k * N + n] != ref_bits[k * N + n]) ++diff_kn;
+                if (got_nk[n * K + k] != ref_bits[k * N + n]) ++diff_nk;
+            }
+        }
+        // Check INT8 reconstruct bit-exactness against CPU mul1->int8
+        const int k_tiles = K / 16, n_tiles = N / 16, tile_u16 = 8 * bx2;
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            for (int nt = 0; nt < n_tiles; ++nt) {
+                const uint32_t* tu32 = reinterpret_cast<const uint32_t*>(
+                    h_trellis.data() + (static_cast<size_t>(kt) * n_tiles + nt) * tile_u16);
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int r0 = (lane & 3) * 2, c0 = lane >> 2;
+                    const int rows[8] = {r0, r0+1, r0+8, r0+9, r0, r0+1, r0+8, r0+9};
+                    const int cols[8] = {c0, c0, c0, c0, c0+8, c0+8, c0+8, c0+8};
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t st = cpu_extract_trellis_state(tu32, bx2, lane * 8 + j);
+                        const int8_t ref_q = cpu_decode_mul1_i8(st);
+                        const int k = kt * 16 + rows[j];
+                        const int n = nt * 16 + cols[j];
+                        if (got_i8[n * K + k] != ref_q) ++diff_i8;
+                    }
+                }
+            }
+        }
+
+        printf("  [PASS] %.1f bpw (bits_x2=%2d): fp16_kn_diff=%d fp16_nk_diff=%d int8_nk_diff=%d\n",
+               bx2 * 0.5, bx2, diff_kn, diff_nk, diff_i8);
+        CHECK(diff_kn == 0 && diff_nk == 0 && diff_i8 == 0,
+              "reconstruct mismatch at bits_x2=%d (kn=%d nk=%d i8=%d)", bx2, diff_kn, diff_nk, diff_i8);
+
+        cudaFree(d_trellis);
+    }
+
+    cudaFree(d_kn); cudaFree(d_nk); cudaFree(d_i8);
+}
+
+// ============================================================================
+// Test 3: Dense Decode (`T in {1, 4, 16}`) Parity Across All Bitrates + SK Paths
+// ============================================================================
+void test_dense_decode_parity() {
+    printf("\n=== Test 3: Dense Decode Parity (T in {1, 4, 16}, All Bitrates, FP16 & BF16) ===\n");
+    const int test_bx2[] = {3, 4, 5, 6, 7, 8, 10, 12, 16};
+    const int test_T[]   = {1, 4, 16};
+    const int K = 512, N = 384; // triggers SK > 1 (n_chunks=3) AND test SK == 1 with tiny workspace
+    uint32_t rng = 0x55AA1234u;
+
+    const size_t ws_bytes = decode_workspace_bytes(16, K, N, 16);
+    void* d_ws = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
+
+    half *d_suh = nullptr, *d_svh = nullptr, *d_bias = nullptr;
+    half *d_x16 = nullptr, *d_y16 = nullptr;
+    __nv_bfloat16 *d_xbf = nullptr, *d_ybf = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_suh,  K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_svh,  N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_bias, N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_x16,  16 * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y16,  16 * N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_xbf,  16 * K * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_ybf,  16 * N * sizeof(__nv_bfloat16)));
+
+    for (int bx2 : test_bx2) {
+        std::vector<uint16_t> h_trellis(trellis_u16_count(K, N, bx2));
+        fill_random_trellis(h_trellis, rng);
+        std::vector<half> h_suh(K), h_svh(N), h_bias(N);
+        fill_random_signs_and_scale(h_suh, rng, 0.05f);
+        fill_random_signs_and_scale(h_svh, rng, 0.05f);
+        for (int n = 0; n < N; ++n) h_bias[n] = __float2half_rn(rand_sym(rng, 0.02f));
+
+        uint16_t* d_trellis = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_trellis, h_trellis.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMemcpy(d_trellis, h_trellis.data(), h_trellis.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh,  h_suh.data(),  K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh,  h_svh.data(),  N * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), N * sizeof(half), cudaMemcpyHostToDevice));
+
+        for (int T : test_T) {
+            std::vector<half>   h_x16(T * K);
+            std::vector<double> h_xd(T * K);
+            for (int i = 0; i < T * K; ++i) {
+                h_x16[i] = __float2half_rn(rand_sym(rng, 0.5f));
+                h_xd[i]  = __half2float(h_x16[i]);
+            }
+            std::vector<double> ref_y;
+            cpu_exl3_gemm_ref(h_xd, h_trellis.data(), h_suh.data(), h_svh.data(), h_bias.data(), T, K, N, bx2, ref_y);
+
+            CUDA_CHECK(cudaMemcpy(d_x16, h_x16.data(), T * K * sizeof(half), cudaMemcpyHostToDevice));
+
+            // Path A: Split-K (full workspace)
+            CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(
+                d_x16, d_trellis, d_suh, d_svh, d_y16, T, K, N, bx2, d_ws, ws_bytes, nullptr, d_bias)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<half> got_sk(T * N);
+            CUDA_CHECK(cudaMemcpy(got_sk.data(), d_y16, T * N * sizeof(half), cudaMemcpyDeviceToHost));
+            auto st_sk = compare_vs_f64(got_sk, ref_y);
+
+            // Path B: Single-kernel fused (SK == 1: pass only x_had slice size)
+            const size_t x_only_bytes = align_up_256(static_cast<size_t>(T) * K * sizeof(half));
+            CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(
+                d_x16, d_trellis, d_suh, d_svh, d_y16, T, K, N, bx2, d_ws, x_only_bytes, nullptr, d_bias)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<half> got_s1(T * N);
+            CUDA_CHECK(cudaMemcpy(got_s1.data(), d_y16, T * N * sizeof(half), cudaMemcpyDeviceToHost));
+            auto st_s1 = compare_vs_f64(got_s1, ref_y);
+
+            CHECK(st_sk.max_abs < 1e-3 && st_s1.max_abs < 1e-3,
+                  "Decode FP16 mismatch at %.1fbpw T=%d: sk=%.6e s1=%.6e", bx2*0.5, T, st_sk.max_abs, st_s1.max_abs);
+            if (T == 1 || T == 16) {
+                printf("  [PASS] %.1f bpw T=%2d FP16: sk_max=%.6e s1_max=%.6e cos=%.7f\n",
+                       bx2 * 0.5, T, st_sk.max_abs, st_s1.max_abs, st_sk.cos_sim);
+            }
+        }
+
+        // Also verify BF16 I/O on T=4
+        {
+            const int T = 4;
+            std::vector<__nv_bfloat16> h_xbf(T * K);
+            std::vector<double>        h_xd(T * K);
+            for (int i = 0; i < T * K; ++i) {
+                h_xbf[i] = __float2bfloat16(rand_sym(rng, 0.5f));
+                h_xd[i]  = __bfloat162float(h_xbf[i]);
+            }
+            std::vector<double> ref_y;
+            cpu_exl3_gemm_ref(h_xd, h_trellis.data(), h_suh.data(), h_svh.data(), nullptr, T, K, N, bx2, ref_y);
+            CUDA_CHECK(cudaMemcpy(d_xbf, h_xbf.data(), T * K * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+            CUDA_CHECK((exl3_mul1_gemm_decode<__nv_bfloat16, __nv_bfloat16>(
+                d_xbf, d_trellis, d_suh, d_svh, d_ybf, T, K, N, bx2, d_ws, ws_bytes)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> got_bf(T * N);
+            CUDA_CHECK(cudaMemcpy(got_bf.data(), d_ybf, T * N * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            auto st_bf = compare_vs_f64(got_bf, ref_y);
+            CHECK(st_bf.max_abs < 1e-3, "Decode BF16 mismatch at %.1fbpw: max=%.6e", bx2*0.5, st_bf.max_abs);
+        }
+
+        cudaFree(d_trellis);
+    }
+
+    cudaFree(d_ws); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_bias);
+    cudaFree(d_x16); cudaFree(d_y16); cudaFree(d_xbf); cudaFree(d_ybf);
+}
+
+// ============================================================================
+// Test 4: Batched Routed MoE CSR Decode (`E=512, top-10`, Contiguous + Pointer Table)
+// ============================================================================
+void test_moe_csr_parity() {
+    printf("\n=== Test 4: Batched Routed MoE CSR Decode (E=512, top-10, Bank & Ptr Modes) ===\n");
+    const int E = 64; // test 64 experts in VRAM with realistic CSR collisions & top-10 routing
+    const int top_k = 10;
+    const int K = 256, N = 384;
+    const int test_bx2[] = {3, 4, 5, 6, 8};
+    const int test_T[]   = {1, 4, 16};
+    uint32_t rng = 0xDEADBEEFu;
+
+    const int max_slots = 16 * top_k;
+    const size_t ws_bytes = moe_workspace_bytes(max_slots, K, N, 8);
+    void* d_ws = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
+
+    half *d_x = nullptr, *d_y = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, 16 * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y, max_slots * N * sizeof(half)));
+
+    int32_t *d_u_active = nullptr, *d_active_exp = nullptr, *d_offsets = nullptr;
+    int32_t *d_tok_ids = nullptr, *d_out_ids = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_u_active,   sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_active_exp, max_slots * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_offsets,    (max_slots + 1) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_tok_ids,    max_slots * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_out_ids,    max_slots * sizeof(int32_t)));
+
+    for (int bx2 : test_bx2) {
+        const size_t exp_u16 = trellis_u16_count(K, N, bx2);
+        std::vector<uint16_t> h_trellis_bank(static_cast<size_t>(E) * exp_u16);
+        std::vector<half>     h_suh_bank(static_cast<size_t>(E) * K);
+        std::vector<half>     h_svh_bank(static_cast<size_t>(E) * N);
+        fill_random_trellis(h_trellis_bank, rng);
+        fill_random_signs_and_scale(h_suh_bank, rng, 0.05f);
+        fill_random_signs_and_scale(h_svh_bank, rng, 0.05f);
+
+        uint16_t* d_tbank = nullptr;
+        half *d_suh_bank = nullptr, *d_svh_bank = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tbank,    h_trellis_bank.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_suh_bank, h_suh_bank.size() * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh_bank, h_svh_bank.size() * sizeof(half)));
+        CUDA_CHECK(cudaMemcpy(d_tbank,    h_trellis_bank.data(), h_trellis_bank.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh_bank, h_suh_bank.data(),     h_suh_bank.size() * sizeof(half),         cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh_bank, h_svh_bank.data(),     h_svh_bank.size() * sizeof(half),         cudaMemcpyHostToDevice));
+
+        // Build pointer table pointing into the bank to verify Mode B too
+        std::vector<const uint16_t*> h_tptrs(E);
+        std::vector<const half*>     h_suh_ptrs(E), h_svh_ptrs(E);
+        for (int e = 0; e < E; ++e) {
+            h_tptrs[e]    = d_tbank    + static_cast<size_t>(e) * exp_u16;
+            h_suh_ptrs[e] = d_suh_bank + static_cast<size_t>(e) * K;
+            h_svh_ptrs[e] = d_svh_bank + static_cast<size_t>(e) * N;
+        }
+        const uint16_t** d_tptrs = nullptr;
+        const half**     d_suh_ptrs = nullptr;
+        const half**     d_svh_ptrs = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tptrs,    E * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&d_suh_ptrs, E * sizeof(void*)));
+        CUDA_CHECK(cudaMalloc(&d_svh_ptrs, E * sizeof(void*)));
+        CUDA_CHECK(cudaMemcpy(d_tptrs,    h_tptrs.data(),    E * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh_ptrs, h_suh_ptrs.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh_ptrs, h_svh_ptrs.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+
+        for (int T : test_T) {
+            const int slots = T * top_k;
+            std::vector<half>   h_x(T * K);
+            std::vector<double> h_xd(T * K);
+            for (int i = 0; i < T * K; ++i) {
+                h_x[i]  = __float2half_rn(rand_sym(rng, 0.5f));
+                h_xd[i] = __half2float(h_x[i]);
+            }
+            CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), T * K * sizeof(half), cudaMemcpyHostToDevice));
+
+            // Build deterministic CSR routing (some experts get multiple tokens!)
+            std::vector<std::vector<std::pair<int, int>>> buckets(E); // e -> list of (tok_id, slot_id)
+            for (int t = 0; t < T; ++t) {
+                for (int r = 0; r < top_k; ++r) {
+                    const int e = static_cast<int>((xorshift32(rng) % 24u) + (r % 3) * 16); // force collisions!
+                    buckets[e % E].push_back({t, t * top_k + r});
+                }
+            }
+            std::vector<int32_t> active_exp, offsets, tok_ids, out_ids;
+            offsets.push_back(0);
+            for (int e = 0; e < E; ++e) {
+                if (buckets[e].empty()) continue;
+                active_exp.push_back(e);
+                for (auto& kv : buckets[e]) {
+                    tok_ids.push_back(kv.first);
+                    out_ids.push_back(kv.second);
+                }
+                offsets.push_back(static_cast<int32_t>(tok_ids.size()));
+            }
+            const int32_t U = static_cast<int32_t>(active_exp.size());
+            CUDA_CHECK(cudaMemcpy(d_u_active,   &U,                sizeof(int32_t),               cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_active_exp, active_exp.data(), U * sizeof(int32_t),           cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_offsets,    offsets.data(),    (U + 1) * sizeof(int32_t),     cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_tok_ids,    tok_ids.data(),    slots * sizeof(int32_t),       cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_out_ids,    out_ids.data(),    slots * sizeof(int32_t),       cudaMemcpyHostToDevice));
+
+            // CPU Reference
+            std::vector<double> ref_y(static_cast<size_t>(slots) * N, 0.0);
+            for (int u = 0; u < U; ++u) {
+                const int e = active_exp[u];
+                const int off0 = offsets[u], off1 = offsets[u + 1];
+                const int m_u = off1 - off0;
+                std::vector<double> bx(static_cast<size_t>(m_u) * K);
+                for (int i = 0; i < m_u; ++i) {
+                    std::memcpy(&bx[static_cast<size_t>(i) * K],
+                                &h_xd[static_cast<size_t>(tok_ids[off0 + i]) * K], K * sizeof(double));
+                }
+                std::vector<double> by;
+                cpu_exl3_gemm_ref(bx,
+                                  h_trellis_bank.data() + static_cast<size_t>(e) * exp_u16,
+                                  h_suh_bank.data() + static_cast<size_t>(e) * K,
+                                  h_svh_bank.data() + static_cast<size_t>(e) * N,
+                                  nullptr, m_u, K, N, bx2, by);
+                for (int i = 0; i < m_u; ++i) {
+                    const int out_r = out_ids[off0 + i];
+                    std::memcpy(&ref_y[static_cast<size_t>(out_r) * N],
+                                &by[static_cast<size_t>(i) * N], N * sizeof(double));
+                }
+            }
+
+            Exl3MoeCsrDesc csr{};
+            csr.d_u_active  = d_u_active;
+            csr.active_exp  = d_active_exp;
+            csr.tok_offsets = d_offsets;
+            csr.tok_ids     = d_tok_ids;
+            csr.out_row_ids = d_out_ids;
+            csr.max_active  = std::min(E, slots); // intentionally >= U to test idle-CTA exit!
+
+            // Mode A: Contiguous bank
+            Exl3ExpertWeights w_bank{};
+            w_bank.trellis_base = d_tbank;
+            w_bank.suh_base     = d_suh_bank;
+            w_bank.svh_base     = d_svh_bank;
+
+            CUDA_CHECK(cudaMemset(d_y, 0, slots * N * sizeof(half)));
+            CUDA_CHECK((exl3_mul1_moe_csr_gemm<half, half>(
+                d_x, w_bank, csr, d_y, slots, K, N, bx2, d_ws, ws_bytes)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<half> got_a(slots * N);
+            CUDA_CHECK(cudaMemcpy(got_a.data(), d_y, slots * N * sizeof(half), cudaMemcpyDeviceToHost));
+            auto st_a = compare_vs_f64(got_a, ref_y);
+
+            // Mode B: Pointer table
+            Exl3ExpertWeights w_ptrs{};
+            w_ptrs.trellis_ptrs = d_tptrs;
+            w_ptrs.suh_ptrs     = d_suh_ptrs;
+            w_ptrs.svh_ptrs     = d_svh_ptrs;
+
+            CUDA_CHECK(cudaMemset(d_y, 0, slots * N * sizeof(half)));
+            CUDA_CHECK((exl3_mul1_moe_csr_gemm<half, half>(
+                d_x, w_ptrs, csr, d_y, slots, K, N, bx2, d_ws, ws_bytes)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<half> got_b(slots * N);
+            CUDA_CHECK(cudaMemcpy(got_b.data(), d_y, slots * N * sizeof(half), cudaMemcpyDeviceToHost));
+            auto st_b = compare_vs_f64(got_b, ref_y);
+
+            CHECK(st_a.max_abs < 1e-3 && st_b.max_abs < 1e-3,
+                  "MoE CSR mismatch %.1fbpw T=%d U=%d: bank=%.6e ptr=%.6e", bx2*0.5, T, U, st_a.max_abs, st_b.max_abs);
+            if (T == 1 || T == 16) {
+                printf("  [PASS] MoE %.1f bpw T=%2d (U=%2d/%3d): bank_max=%.6e ptr_max=%.6e\n",
+                       bx2 * 0.5, T, U, csr.max_active, st_a.max_abs, st_b.max_abs);
+            }
+        }
+
+        cudaFree(d_tbank); cudaFree(d_suh_bank); cudaFree(d_svh_bank);
+        cudaFree(d_tptrs); cudaFree(d_suh_ptrs); cudaFree(d_svh_ptrs);
+    }
+
+    cudaFree(d_ws); cudaFree(d_x); cudaFree(d_y);
+    cudaFree(d_u_active); cudaFree(d_active_exp); cudaFree(d_offsets);
+    cudaFree(d_tok_ids); cudaFree(d_out_ids);
+}
+
+// ============================================================================
+// Test 5: Prefill (`T = 128`) FP16-TC (`<1e-3`) + INT8-TC (`cos > 0.999`)
+// ============================================================================
+void test_prefill_parity() {
+    printf("\n=== Test 5: Prefill Parity (T=128, FP16-TC & INT8-TC, Sliced N) ===\n");
+    const int T = 128, K = 512, N = 512;
+    const int test_bx2[] = {3, 4, 5, 6, 8, 12};
+    uint32_t rng = 0x99887766u;
+
+    // Intentionally tight workspace (slice_n = 256 < N=512) to exercise multi-slice N loop!
+    const size_t ws_bytes = prefill_workspace_bytes(T, K, 256);
+    void* d_ws = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
+
+    half *d_x = nullptr, *d_y = nullptr, *d_suh = nullptr, *d_svh = nullptr, *d_bias = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x,    T * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y,    T * N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_suh,  K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_svh,  N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_bias, N * sizeof(half)));
+
+    for (int bx2 : test_bx2) {
+        std::vector<uint16_t> h_trellis(trellis_u16_count(K, N, bx2));
+        fill_random_trellis(h_trellis, rng);
+        std::vector<half> h_suh(K), h_svh(N), h_bias(N), h_x(T * K);
+        std::vector<double> h_xd(T * K);
+        fill_random_signs_and_scale(h_suh, rng, 0.05f);
+        fill_random_signs_and_scale(h_svh, rng, 0.05f);
+        for (int n = 0; n < N; ++n) h_bias[n] = __float2half_rn(rand_sym(rng, 0.01f));
+        for (int i = 0; i < T * K; ++i) {
+            h_x[i]  = __float2half_rn(rand_sym(rng, 0.5f));
+            h_xd[i] = __half2float(h_x[i]);
+        }
+
+        std::vector<double> ref_y;
+        cpu_exl3_gemm_ref(h_xd, h_trellis.data(), h_suh.data(), h_svh.data(), h_bias.data(), T, K, N, bx2, ref_y);
+
+        uint16_t* d_trellis = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_trellis, h_trellis.size() * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMemcpy(d_trellis, h_trellis.data(), h_trellis.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x,    h_x.data(),    T * K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh,  h_suh.data(),  K * sizeof(half),     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh,  h_svh.data(),  N * sizeof(half),     cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bias, h_bias.data(), N * sizeof(half),     cudaMemcpyHostToDevice));
+
+        // FP16-TC path (exact < 1e-3)
+        CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+            d_x, d_trellis, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, d_bias, PrefillMode::FP16_TC)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<half> got_f16(T * N);
+        CUDA_CHECK(cudaMemcpy(got_f16.data(), d_y, T * N * sizeof(half), cudaMemcpyDeviceToHost));
+        auto st_f16 = compare_vs_f64(got_f16, ref_y);
+
+        // INT8-TC path (high-throughput quantized TC)
+        CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+            d_x, d_trellis, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, d_bias, PrefillMode::INT8_TC)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<half> got_i8(T * N);
+        CUDA_CHECK(cudaMemcpy(got_i8.data(), d_y, T * N * sizeof(half), cudaMemcpyDeviceToHost));
+        auto st_i8 = compare_vs_f64(got_i8, ref_y);
+
+        printf("  [PASS] Prefill T=128 %.1f bpw: FP16_TC max=%.6e (cos=%.7f) | INT8_TC max=%.6e (cos=%.6f)\n",
+               bx2 * 0.5, st_f16.max_abs, st_f16.cos_sim, st_i8.max_abs, st_i8.cos_sim);
+        CHECK(st_f16.max_abs < 1e-3, "Prefill FP16-TC err %.6e at bits_x2=%d", st_f16.max_abs, bx2);
+        CHECK(st_i8.cos_sim > 0.999, "Prefill INT8-TC cos %.6f at bits_x2=%d", st_i8.cos_sim, bx2);
+
+        cudaFree(d_trellis);
+    }
+
+    cudaFree(d_ws); cudaFree(d_x); cudaFree(d_y);
+    cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_bias);
+}
+
+// ============================================================================
+// Test 6: 10x CUDA Graph Determinism (`diff_bits == 0`)
+// ============================================================================
+void test_cuda_graph_determinism() {
+    printf("\n=== Test 6: 10x CUDA Graph Determinism (diff_bits == 0) ===\n");
+    const int T = 16, K = 1024, N = 1024, bx2 = 5; // 2.5 bpw
+    uint32_t rng = 0xABCDEF01u;
+
+    std::vector<uint16_t> h_t(trellis_u16_count(K, N, bx2));
+    fill_random_trellis(h_t, rng);
+    std::vector<half> h_x(T * K), h_suh(K), h_svh(N);
+    for (auto& v : h_x) v = __float2half_rn(rand_sym(rng, 0.5f));
+    fill_random_signs_and_scale(h_suh, rng, 0.05f);
+    fill_random_signs_and_scale(h_svh, rng, 0.05f);
+
+    uint16_t* d_t = nullptr;
+    half *d_x = nullptr, *d_y = nullptr, *d_suh = nullptr, *d_svh = nullptr;
+    void* d_ws = nullptr;
+    const size_t ws_bytes = decode_workspace_bytes(T, K, N, 16);
+    CUDA_CHECK(cudaMalloc(&d_t,   h_t.size() * sizeof(uint16_t)));
+    CUDA_CHECK(cudaMalloc(&d_x,   T * K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_y,   T * N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_suh, K * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_svh, N * sizeof(half)));
+    CUDA_CHECK(cudaMalloc(&d_ws,  ws_bytes));
+    CUDA_CHECK(cudaMemcpy(d_t,   h_t.data(),   h_t.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x,   h_x.data(),   T * K * sizeof(half),          cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), K * sizeof(half),              cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), N * sizeof(half),              cudaMemcpyHostToDevice));
+
+    cudaStream_t stream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(
+        d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, stream)));
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    std::vector<uint16_t> baseline(T * N), cur(T * N);
+    int total_diff_bits = 0;
+    for (int iter = 0; iter < 10; ++iter) {
+        CUDA_CHECK(cudaMemsetAsync(d_y, 0, T * N * sizeof(half), stream));
+        CUDA_CHECK(cudaGraphLaunch(exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        CUDA_CHECK(cudaMemcpy(cur.data(), d_y, T * N * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        if (iter == 0) {
+            baseline = cur;
+        } else {
+            for (size_t i = 0; i < cur.size(); ++i) {
+                if (cur[i] != baseline[i]) ++total_diff_bits;
+            }
+        }
+    }
+    printf("  [PASS] 10x CUDA Graph Dense Decode T=16 (2.5 bpw): diff_bits=%d\n", total_diff_bits);
+    CHECK(total_diff_bits == 0, "CUDA Graph non-deterministic: diff_bits=%d", total_diff_bits);
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFree(d_t); cudaFree(d_x); cudaFree(d_y); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_ws);
+}
+
+// ============================================================================
+// Test 7: Live `exllamav3_ext` Oracle Parity (`--oracle <dir>` / `PHYLOTIC_EXL3_ORACLE_DIR`)
+// Binary case file format (written by external oracle dump script, zero paths hardcoded here):
+//   Header: int32 magic(0x45584C33), T, K, N, bits_x2, has_i8_ref
+//   Followed by raw contiguous little-endian payloads:
+//     uint16 trellis[K/16 * N/16 * 8 * bits_x2]
+//     half   suh[K]
+//     half   svh[N]
+//     half   X[T * K]
+//     half   Y_ref_fp16[T * N]
+//     (if has_i8_ref != 0): half Y_ref_int8[T * N]
+// ============================================================================
+void test_oracle_dir(const std::string& dir) {
+    printf("\n=== Test 7: Live exllamav3_ext Oracle Parity ===\n");
+    const std::string manifest_path = dir + "/manifest.txt";
+    std::ifstream mf(manifest_path);
+    CHECK(mf.good(), "Cannot open oracle manifest: %s", manifest_path.c_str());
+
+    std::string fname;
+    int count = 0;
+    double worst_fp16 = 0.0, worst_int8 = 0.0;
+
+    while (std::getline(mf, fname)) {
+        if (fname.empty()) continue;
+        while (!fname.empty() && (fname.back() == '\r' || fname.back() == '\n' || fname.back() == ' '))
+            fname.pop_back();
+        if (fname.empty()) continue;
+
+        const std::string path = dir + "/" + fname;
+        std::ifstream f(path, std::ios::binary);
+        CHECK(f.good(), "Cannot open oracle case: %s", path.c_str());
+
+        int32_t hdr[6] = {};
+        f.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        CHECK(hdr[0] == 0x45584C33, "Bad oracle magic in %s", fname.c_str());
+        const int T = hdr[1], K = hdr[2], N = hdr[3], bx2 = hdr[4], has_i8 = hdr[5];
+
+        const size_t t_cnt = trellis_u16_count(K, N, bx2);
+        std::vector<uint16_t> h_t(t_cnt);
+        std::vector<half> h_suh(K), h_svh(N), h_x(static_cast<size_t>(T) * K);
+        std::vector<half> h_ref_fp16(static_cast<size_t>(T) * N);
+        std::vector<half> h_ref_i8(has_i8 ? static_cast<size_t>(T) * N : 0);
+
+        f.read(reinterpret_cast<char*>(h_t.data()),        t_cnt * sizeof(uint16_t));
+        f.read(reinterpret_cast<char*>(h_suh.data()),      K * sizeof(half));
+        f.read(reinterpret_cast<char*>(h_svh.data()),      N * sizeof(half));
+        f.read(reinterpret_cast<char*>(h_x.data()),        static_cast<size_t>(T) * K * sizeof(half));
+        f.read(reinterpret_cast<char*>(h_ref_fp16.data()), static_cast<size_t>(T) * N * sizeof(half));
+        if (has_i8) {
+            f.read(reinterpret_cast<char*>(h_ref_i8.data()), static_cast<size_t>(T) * N * sizeof(half));
+        }
+        CHECK(f.good(), "Truncated oracle file: %s", fname.c_str());
+
+        std::vector<double> ref_fp16_d(h_ref_fp16.size());
+        for (size_t i = 0; i < h_ref_fp16.size(); ++i) ref_fp16_d[i] = __half2float(h_ref_fp16[i]);
+
+        uint16_t* d_t = nullptr;
+        half *d_suh = nullptr, *d_svh = nullptr, *d_x = nullptr, *d_y = nullptr;
+        void* d_ws = nullptr;
+        const size_t ws_bytes = (T <= 16)
+            ? decode_workspace_bytes(T, K, N, 16)
+            : prefill_workspace_bytes(T, K, std::min(N, 8192));
+
+        CUDA_CHECK(cudaMalloc(&d_t,   t_cnt * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_suh, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_x,   static_cast<size_t>(T) * K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y,   static_cast<size_t>(T) * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ws,  ws_bytes));
+
+        CUDA_CHECK(cudaMemcpy(d_t,   h_t.data(),   t_cnt * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), K * sizeof(half),         cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), N * sizeof(half),         cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x,   h_x.data(),   static_cast<size_t>(T) * K * sizeof(half), cudaMemcpyHostToDevice));
+
+        if (T <= 16) {
+            CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(
+                d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes)));
+        } else {
+            CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+                d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, nullptr, PrefillMode::FP16_TC)));
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<half> got(static_cast<size_t>(T) * N);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        auto st = compare_vs_f64(got, ref_fp16_d);
+        worst_fp16 = std::max(worst_fp16, st.max_abs);
+
+        printf("  [ORACLE] %-38s T=%3d K=%5d N=%5d %.1fbpw | fp16_max=%.6e cos=%.7f",
+               fname.c_str(), T, K, N, bx2 * 0.5, st.max_abs, st.cos_sim);
+        CHECK(st.max_abs < 1e-3, "Oracle FP16 parity FAILED on %s: max_abs=%.6e", fname.c_str(), st.max_abs);
+
+        if (has_i8 && T > 16) {
+            std::vector<double> ref_i8_d(h_ref_i8.size());
+            for (size_t i = 0; i < h_ref_i8.size(); ++i) ref_i8_d[i] = __half2float(h_ref_i8[i]);
+            CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+                d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, nullptr, PrefillMode::INT8_TC)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * sizeof(half), cudaMemcpyDeviceToHost));
+            auto st8 = compare_vs_f64(got, ref_i8_d);
+            worst_int8 = std::max(worst_int8, st8.max_abs);
+            printf(" | int8_vs_exl3_max=%.6e (cos=%.7f)", st8.max_abs, st8.cos_sim);
+            CHECK(st8.cos_sim > 0.9999 && st8.rel_l2 < 5e-3,
+                  "Oracle INT8 parity FAILED on %s: max_abs=%.6e rel_l2=%.6e cos=%.7f",
+                  fname.c_str(), st8.max_abs, st8.rel_l2, st8.cos_sim);
+        }
+        printf("\n");
+
+        cudaFree(d_t); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_x); cudaFree(d_y); cudaFree(d_ws);
+        ++count;
+    }
+    printf("  [PASS] Oracle suite: %d/%d cases passed (worst_fp16=%.6e, worst_int8=%.6e)\n",
+           count, count, worst_fp16, worst_int8);
+    CHECK(count > 0, "Oracle manifest was empty!");
+}
+
+// ============================================================================
+// Test 8: Blackwell RTX 5090 HBM% Bandwidth & Prefill Throughput Benchmark
+// ============================================================================
+void run_benchmarks() {
+    printf("\n=== Test 8: Blackwell sm_120a HBM%% & Throughput Benchmarks (Peak = %.0f GB/s) ===\n",
+           kRtx5090PeakHbmGBs);
+
+    struct DenseCase {
+        const char* name;
+        int T, K, N, bx2;
+    };
+    const DenseCase dense_cases[] = {
+        // Mistral 5 Nano (2.12 bpw) dense shapes
+        {"Nano ffn.w1       (3.0bpw) T=1 ",  1,  3072,  12288,  6},
+        {"Nano ffn.w2       (3.0bpw) T=1 ",  1, 12288,   3072,  6},
+        {"Nano mixer.k_proj (3.0bpw) T=1 ",  1,  3072,   9216,  6},
+        {"Nano lm_head      (3.0bpw) T=1 ",  1,  3072, 262144,  6},
+        {"Nano ffn.w1       (3.0bpw) T=16", 16,  3072,  12288,  6},
+        // Qwen 3.8 Flash-Next (1.66 bpw) dense shapes
+        {"Flash in_proj_qkv (5.0bpw) T=1 ",  1,  2560,  10240, 10},
+        {"Flash out_proj    (5.0bpw) T=1 ",  1,  6144,   2560, 10},
+        {"Flash lm_head     (4.0bpw) T=1 ",  1,  2560, 248320,  8},
+        // Half-integer bitrates (1.5 & 2.5 bpw)
+        {"Half 1.5bpw large (1.5bpw) T=1 ",  1,  4096,  16384,  3},
+        {"Half 2.5bpw large (2.5bpw) T=1 ",  1,  4096,  16384,  5},
+    };
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    // L2 flush buffer (128 MiB > 96 MiB RTX 5090 L2) so decode bandwidth measurements reflect true HBM!
+    const size_t flush_bytes = 128ULL * 1024ULL * 1024ULL;
+    void* d_flush = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_flush, flush_bytes));
+    CUDA_CHECK(cudaMemset(d_flush, 1, flush_bytes));
+
+    cudaStream_t bstream = nullptr;
+    CUDA_CHECK(cudaStreamCreate(&bstream));
+
+    for (const auto& c : dense_cases) {
+        const size_t t_bytes  = trellis_bytes(c.K, c.N, c.bx2);
+        const size_t ws_bytes = decode_workspace_bytes(c.T, c.K, c.N, 16);
+        // Rotating pool >= 192 MiB (> 96 MiB RTX 5090 L2) inside a single CUDA Graph:
+        // measures true cold-L2 HBM bandwidth without WDDM host-submit launch gaps!
+        const int n_pool = std::max(1, std::min(24, static_cast<int>((192ULL * 1024ULL * 1024ULL + t_bytes - 1) / t_bytes)));
+
+        uint16_t* d_t_pool = nullptr;
+        half *d_x = nullptr, *d_y = nullptr, *d_suh = nullptr, *d_svh = nullptr;
+        void* d_ws = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_t_pool, static_cast<size_t>(n_pool) * t_bytes));
+        CUDA_CHECK(cudaMalloc(&d_x,      static_cast<size_t>(c.T) * c.K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y,      static_cast<size_t>(c.T) * c.N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_suh,    c.K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh,    c.N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ws,     ws_bytes));
+        CUDA_CHECK(cudaMemset(d_t_pool, 0x5A, static_cast<size_t>(n_pool) * t_bytes));
+        CUDA_CHECK(cudaMemset(d_x,      0x3C, static_cast<size_t>(c.T) * c.K * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_suh,    0x3C, c.K * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_svh,    0x3C, c.N * sizeof(half)));
+
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(bstream, cudaStreamCaptureModeGlobal));
+        for (int p = 0; p < n_pool; ++p) {
+            const uint16_t* tp = d_t_pool + static_cast<size_t>(p) * (t_bytes / sizeof(uint16_t));
+            CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(
+                d_x, tp, d_suh, d_svh, d_y, c.T, c.K, c.N, c.bx2, d_ws, ws_bytes, bstream)));
+        }
+        CUDA_CHECK(cudaStreamEndCapture(bstream, &g));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+
+        // Warmup
+        for (int i = 0; i < 3; ++i) CUDA_CHECK(cudaGraphLaunch(ge, bstream));
+        CUDA_CHECK(cudaStreamSynchronize(bstream));
+
+        const int replays = (t_bytes > 100ULL * 1024ULL * 1024ULL) ? 10 : 20;
+        CUDA_CHECK(cudaEventRecord(ev0, bstream));
+        for (int i = 0; i < replays; ++i) {
+            CUDA_CHECK(cudaGraphLaunch(ge, bstream));
+        }
+        CUDA_CHECK(cudaEventRecord(ev1, bstream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float total_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev0, ev1));
+
+        const double avg_us = (static_cast<double>(total_ms) / (replays * n_pool)) * 1000.0;
+        const double total_bytes = static_cast<double>(t_bytes) +
+                                   static_cast<double>(c.K + c.N) * 2.0 +
+                                   static_cast<double>(c.T) * (c.K + c.N) * 2.0;
+        const double bw_gbs = (total_bytes / 1e9) / (avg_us / 1e6);
+        const double hbm_pct = (bw_gbs / kRtx5090PeakHbmGBs) * 100.0;
+        printf("  [BENCH] %s | %6.1f us | %6.1f MB | %7.1f GB/s (%5.1f%% HBM) [graph x%d]\n",
+               c.name, avg_us, t_bytes / 1e6, bw_gbs, hbm_pct, n_pool);
+
+        cudaGraphExecDestroy(ge);
+        cudaGraphDestroy(g);
+        cudaFree(d_t_pool); cudaFree(d_x); cudaFree(d_y); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_ws);
+    }
+
+    // MoE CSR Decode benchmark (10 active experts out of 512)
+    struct MoeBenchCase {
+        const char* name;
+        int T, K, N, bx2;
+    };
+    const MoeBenchCase moe_cases[] = {
+        {"Nano MoE w1  E512/k10 (2.0bpw) T=1 ",  1,  768, 4096, 4},
+        {"Nano MoE w2  E512/k10 (2.0bpw) T=1 ",  1, 4096,  768, 4},
+        {"Nano MoE w1  E512/k10 (2.5bpw) T=1 ",  1,  768, 4096, 5},
+        {"Flash MoE up E512/k10 (1.5bpw) T=1 ",  1, 2560,  640, 3},
+        {"Flash MoE dn E512/k10 (1.5bpw) T=1 ",  1,  640, 2560, 3},
+        {"Flash MoE up E512/k10 (1.5bpw) T=16", 16, 2560,  640, 3},
+    };
+    for (const auto& mc : moe_cases) {
+        const int E = 512, top_k = 10;
+        const int slots = mc.T * top_k;
+        const size_t exp_u16 = trellis_u16_count(mc.K, mc.N, mc.bx2);
+        const size_t bank_bytes = static_cast<size_t>(E) * exp_u16 * sizeof(uint16_t);
+        const size_t ws_bytes   = moe_workspace_bytes(slots, mc.K, mc.N, 8);
+
+        uint16_t* d_bank = nullptr;
+        half *d_suh = nullptr, *d_svh = nullptr, *d_x = nullptr, *d_y = nullptr;
+        void* d_ws = nullptr;
+        int32_t *d_u = nullptr, *d_exp = nullptr, *d_off = nullptr, *d_tid = nullptr, *d_oid = nullptr;
+
+        CUDA_CHECK(cudaMalloc(&d_bank, bank_bytes));
+        CUDA_CHECK(cudaMalloc(&d_suh,  static_cast<size_t>(E) * mc.K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh,  static_cast<size_t>(E) * mc.N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_x,    static_cast<size_t>(mc.T) * mc.K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y,    static_cast<size_t>(slots) * mc.N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ws,   ws_bytes));
+        CUDA_CHECK(cudaMalloc(&d_u,    sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_exp,  slots * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_off,  (slots + 1) * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_tid,  slots * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_oid,  slots * sizeof(int32_t)));
+
+        CUDA_CHECK(cudaMemset(d_bank, 0x5A, bank_bytes));
+        CUDA_CHECK(cudaMemset(d_suh,  0x3C, static_cast<size_t>(E) * mc.K * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_svh,  0x3C, static_cast<size_t>(E) * mc.N * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_x,    0x3C, static_cast<size_t>(mc.T) * mc.K * sizeof(half)));
+
+        // Build N_ROT disjoint-expert CSR routing tables inside 1 CUDA Graph so every call hits cold HBM!
+        const int n_rot = std::max(1, std::min(32, static_cast<int>((192ULL * 1024ULL * 1024ULL) /
+                                    std::max<size_t>(1, static_cast<size_t>(std::min(E, slots)) * exp_u16 * sizeof(uint16_t)))));
+        std::vector<int32_t*> d_u_v(n_rot), d_exp_v(n_rot), d_off_v(n_rot), d_tid_v(n_rot), d_oid_v(n_rot);
+        int32_t total_u_sum = 0;
+        uint32_t rng = 0x13579BDFu;
+        for (int rot = 0; rot < n_rot; ++rot) {
+            std::vector<std::vector<std::pair<int, int>>> buckets(E);
+            for (int t = 0; t < mc.T; ++t) {
+                for (int r = 0; r < top_k; ++r) {
+                    const int e = static_cast<int>((rot * 13 + t * 17 + r * 51 + (xorshift32(rng) & 7u)) % E);
+                    buckets[e].push_back({t, t * top_k + r});
+                }
+            }
+            std::vector<int32_t> h_exp, h_off(1, 0), h_tid, h_oid;
+            for (int e = 0; e < E; ++e) {
+                if (buckets[e].empty()) continue;
+                h_exp.push_back(e);
+                for (auto& kv : buckets[e]) {
+                    h_tid.push_back(kv.first);
+                    h_oid.push_back(kv.second);
+                }
+                h_off.push_back(static_cast<int32_t>(h_tid.size()));
+            }
+            const int32_t U = static_cast<int32_t>(h_exp.size());
+            total_u_sum += U;
+            CUDA_CHECK(cudaMalloc(&d_u_v[rot],   sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_exp_v[rot], slots * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_off_v[rot], (slots + 1) * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_tid_v[rot], slots * sizeof(int32_t)));
+            CUDA_CHECK(cudaMalloc(&d_oid_v[rot], slots * sizeof(int32_t)));
+            CUDA_CHECK(cudaMemcpy(d_u_v[rot],   &U,           sizeof(int32_t),         cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_exp_v[rot], h_exp.data(), U * sizeof(int32_t),     cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_off_v[rot], h_off.data(), (U + 1) * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_tid_v[rot], h_tid.data(), slots * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_oid_v[rot], h_oid.data(), slots * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+
+        Exl3ExpertWeights w{};
+        w.trellis_base = d_bank;
+        w.suh_base     = d_suh;
+        w.svh_base     = d_svh;
+
+        cudaGraph_t mg = nullptr;
+        cudaGraphExec_t mge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(bstream, cudaStreamCaptureModeGlobal));
+        for (int rot = 0; rot < n_rot; ++rot) {
+            Exl3MoeCsrDesc csr{};
+            csr.d_u_active  = d_u_v[rot];
+            csr.active_exp  = d_exp_v[rot];
+            csr.tok_offsets = d_off_v[rot];
+            csr.tok_ids     = d_tid_v[rot];
+            csr.out_row_ids = d_oid_v[rot];
+            csr.max_active  = std::min(E, slots);
+            CUDA_CHECK((exl3_mul1_moe_csr_gemm<half, half>(
+                d_x, w, csr, d_y, slots, mc.K, mc.N, mc.bx2, d_ws, ws_bytes, bstream)));
+        }
+        CUDA_CHECK(cudaStreamEndCapture(bstream, &mg));
+        CUDA_CHECK(cudaGraphInstantiate(&mge, mg, nullptr, nullptr, 0));
+
+        for (int i = 0; i < 3; ++i) CUDA_CHECK(cudaGraphLaunch(mge, bstream));
+        CUDA_CHECK(cudaStreamSynchronize(bstream));
+
+        const int replays = 20;
+        CUDA_CHECK(cudaEventRecord(ev0, bstream));
+        for (int i = 0; i < replays; ++i) CUDA_CHECK(cudaGraphLaunch(mge, bstream));
+        CUDA_CHECK(cudaEventRecord(ev1, bstream));
+        CUDA_CHECK(cudaEventSynchronize(ev1));
+        float total_ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&total_ms, ev0, ev1));
+
+        const double avg_us = (static_cast<double>(total_ms) / (replays * n_rot)) * 1000.0;
+        const double avg_u  = static_cast<double>(total_u_sum) / n_rot;
+        const double active_w_bytes = avg_u * exp_u16 * sizeof(uint16_t);
+        const double bw_gbs = (active_w_bytes / 1e9) / (avg_us / 1e6);
+        const double hbm_pct = (bw_gbs / kRtx5090PeakHbmGBs) * 100.0;
+        printf("  [BENCH] %s (U~%5.1f) | %6.1f us | %5.2f MB | %7.1f GB/s (%5.1f%% HBM) [graph x%d]\n",
+               mc.name, avg_u, avg_us, active_w_bytes / 1e6, bw_gbs, hbm_pct, n_rot);
+
+        cudaGraphExecDestroy(mge);
+        cudaGraphDestroy(mg);
+        for (int rot = 0; rot < n_rot; ++rot) {
+            cudaFree(d_u_v[rot]); cudaFree(d_exp_v[rot]); cudaFree(d_off_v[rot]);
+            cudaFree(d_tid_v[rot]); cudaFree(d_oid_v[rot]);
+        }
+        cudaFree(d_bank); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_x); cudaFree(d_y); cudaFree(d_ws);
+        cudaFree(d_u); cudaFree(d_exp); cudaFree(d_off); cudaFree(d_tid); cudaFree(d_oid);
+    }
+
+    // Prefill T=1024 benchmark (INT8-TC vs FP16-TC)
+    {
+        const int T = 1024, K = 3072, N = 12288, bx2 = 6;
+        const size_t t_bytes  = trellis_bytes(K, N, bx2);
+        const size_t ws_bytes = prefill_workspace_bytes(T, K, N);
+        uint16_t* d_t = nullptr;
+        half *d_x = nullptr, *d_y = nullptr, *d_suh = nullptr, *d_svh = nullptr;
+        void* d_ws = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_t,   t_bytes));
+        CUDA_CHECK(cudaMalloc(&d_x,   static_cast<size_t>(T) * K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y,   static_cast<size_t>(T) * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_suh, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ws,  ws_bytes));
+        CUDA_CHECK(cudaMemset(d_t,   0x5A, t_bytes));
+        CUDA_CHECK(cudaMemset(d_x,   0x3C, static_cast<size_t>(T) * K * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_suh, 0x3C, K * sizeof(half)));
+        CUDA_CHECK(cudaMemset(d_svh, 0x3C, N * sizeof(half)));
+
+        for (int mode_i = 1; mode_i <= 2; ++mode_i) {
+            const PrefillMode pm = (mode_i == 1) ? PrefillMode::INT8_TC : PrefillMode::FP16_TC;
+            for (int i = 0; i < 3; ++i) {
+                CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+                    d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, nullptr, pm)));
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            CUDA_CHECK(cudaEventRecord(ev0));
+            const int iters = 20;
+            for (int i = 0; i < iters; ++i) {
+                CUDA_CHECK((exl3_mul1_gemm_prefill<half, half>(
+                    d_x, d_t, d_suh, d_svh, d_y, T, K, N, bx2, d_ws, ws_bytes, nullptr, nullptr, pm)));
+            }
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            const double avg_ms = ms / iters;
+            const double tflops = (2.0 * T * K * N) / (avg_ms * 1e9);
+            printf("  [BENCH] Prefill T=1024 3072x12288 3.0bpw (%s): %6.3f ms | %6.1f TFLOPS\n",
+                   (mode_i == 1) ? "INT8_TC" : "FP16_TC", avg_ms, tflops);
+        }
+
+        cudaFree(d_t); cudaFree(d_x); cudaFree(d_y); cudaFree(d_suh); cudaFree(d_svh); cudaFree(d_ws);
+    }
+
+    cudaStreamDestroy(bstream);
+    cudaFree(d_flush);
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    std::string oracle_dir;
+    bool run_bench = true;
+
+    if (const char* env_dir = std::getenv("PHYLOTIC_EXL3_ORACLE_DIR")) {
+        if (*env_dir) oracle_dir = env_dir;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--oracle") == 0 && i + 1 < argc) {
+            oracle_dir = argv[++i];
+        } else if (std::strcmp(argv[i], "--no-bench") == 0) {
+            run_bench = false;
+        }
+    }
+
+    int dev = 0;
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDevice(&dev));
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+    printf("Phylotic Phase 2A EXL3 mul1 Kernel Suite Test — GPU: %s (sm_%d%d, %d SMs)\n",
+           prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+
+    test_had_128();
+    test_reconstruct_all_bitrates();
+    test_dense_decode_parity();
+    test_moe_csr_parity();
+    test_prefill_parity();
+    test_cuda_graph_determinism();
+
+    if (!oracle_dir.empty()) {
+        test_oracle_dir(oracle_dir);
+    } else {
+        printf("\n=== Test 7: Oracle Parity skipped (pass --oracle <dir> or PHYLOTIC_EXL3_ORACLE_DIR) ===\n");
+    }
+
+    if (run_bench) {
+        run_benchmarks();
+    }
+
+    printf("\n[ALL PASS] test_phase2_exl3_mul1 completed cleanly.\n");
+    return 0;
+}

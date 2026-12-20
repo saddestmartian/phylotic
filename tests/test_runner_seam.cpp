@@ -36,6 +36,7 @@ namespace {
 
 int g_mock_qwen4_calls = 0;
 int g_mock_dense_hybrid_calls = 0;
+int g_mock_nemochonk_calls = 0;
 
 class MockRunner final : public IModelRunner {
 public:
@@ -106,6 +107,19 @@ std::unique_ptr<IModelRunner> create_dense_hybrid_runner(
     if (finish_tok_load) finish_tok_load();
     const std::string id = cfg.model_id_override.empty() ? parsed_meta.shape.name : cfg.model_id_override;
     return std::make_unique<MockRunner>(id, "dense_hybrid");
+}
+
+std::unique_ptr<IModelRunner> create_nemochonk_runner(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> /*tok*/,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> /*chat_tmpl*/,
+    const ParsedModelMeta& parsed_meta)
+{
+    ++g_mock_nemochonk_calls;
+    if (finish_tok_load) finish_tok_load();
+    const std::string id = cfg.model_id_override.empty() ? parsed_meta.shape.name : cfg.model_id_override;
+    return std::make_unique<MockRunner>(id, "nemochonk_latent_moe");
 }
 } // namespace optc
 
@@ -283,25 +297,23 @@ static void test_arch_family_dispatch(const std::string& tok_path) {
         CHECK(runner->info().arch_family == "dense_hybrid");
     }
 
-    // 3. NEMOCHONK_LATENT_MOE -> clear diagnostic error naming nemochonk_latent_moe
+    // 3. NEMOCHONK_LATENT_MOE -> dispatches to create_nemochonk_runner and invokes finish_tok_load
     {
         ServerConfig cfg;
         cfg.model_path = "dummy_nc.jane";
         ParsedModelMeta pm;
-        pm.shape.name = "NemoChonk-Test";
-        pm.shape.arch_family = ArchFamily::NEMOCHONK_LATENT_MOE;
+        pm.shape = ModelShape::nemochonk_nano_95b();
+        pm.default_arena_bytes = 30ULL << 30;
+        pm.default_max_ctx = 65536;
         pm.schema_version = 2;
 
-        bool threw = false;
-        std::string msg;
-        try {
-            (void)create_model_runner(cfg, tok, nullptr, tmpl, &pm);
-        } catch (const std::runtime_error& e) {
-            threw = true;
-            msg = e.what();
-        }
-        CHECK(threw);
-        CHECK(msg.find("nemochonk_latent_moe") != std::string::npos);
+        int joined = 0;
+        const int before = g_mock_nemochonk_calls;
+        auto runner = create_model_runner(cfg, tok, [&]() { ++joined; }, tmpl, &pm);
+        CHECK(runner != nullptr);
+        CHECK(g_mock_nemochonk_calls == before + 1);
+        CHECK(joined == 1);
+        CHECK(runner->info().arch_family == "nemochonk_latent_moe");
     }
 
     // 4. model_path set without parsed_meta -> throws std::invalid_argument

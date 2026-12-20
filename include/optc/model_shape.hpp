@@ -20,7 +20,14 @@ enum class LayerType : uint8_t {
     QSA = 1,         // Sparse Query-Key-Value full attention + indexer
     SWA = 2,         // Sliding Window Attention
     GLOBAL_NOPE = 3, // Global NoPE full attention (no RoPE)
-    GDP = 4,         // Gated Delta / sparse-indexed attention
+    GDP = 4,         // Gated DeltaProduct (Householder) linear attention
+};
+
+enum class LayerFfnType : uint8_t {
+    DEFAULT = 0, // Legacy / arch default (MoE if n_experts > 0 && layer_top_k[i] > 0 else Dense)
+    NONE = 1,    // Mixer-only layer with no FFN sublayer (e.g. NemoChonk 'M' before '*')
+    DENSE = 2,   // Dense FFN sublayer (e.g. NemoChonk '-')
+    MOE = 3,     // MoE FFN sublayer (e.g. NemoChonk 'E')
 };
 
 enum class ArchFamily : uint8_t {
@@ -70,6 +77,8 @@ enum class QuantFormat : uint8_t {
     H64_INT8_G64 = 7,    // Frozen 35B Option 2: H64-rotated INT8 g64 dense projections (8.25 bpw)
     INT8_ROW = 8,        // North Star Rocket #4: Per-row symmetric INT8 (HC W_down/W_up: 2x less HBM, -340 MiB VRAM!)
     FP8_E4M3 = 9,        // Wave F1: Native Blackwell per-row FP8-E4M3 ([N, K] uint8 + [N] FP32 scale, 8.0 bpw, zero H64!)
+    EXL3_MUL1 = 10,      // Phase 2: ExLlamaV3 mul1 (0x83DCD12D) trellis [K/16, N/16, 8*bits_x2] + suh/svh (1.0..8.0 bpw)
+    FP16 = 11,           // Phase 2: IEEE-754 FP16 (EXL3 suh/svh scales, NemoChonk router/beta/decay/indexer weights)
 };
 
 struct ModelShape {
@@ -91,19 +100,26 @@ struct ModelShape {
 
     // Axis 3: MoE / Dense MLP geometry + per-layer adaptive top_k (Stage 2a locked: L0..15:6 / L16..39:4!)
     int n_experts = 256;
-    int moe_intermediate = 512;    // 512 (35B) | 640 (Flash-Next 125B) | 0 (dense)
-    int shared_intermediate = 512; // 512 (35B) | 640 (Flash-Next 125B) | 0 (dense)
-    int dense_intermediate = 0;    // 0 (MoE) | 19968 (Muse-Glimmer 30B)
+    int moe_intermediate = 512;    // 512 (35B) | 640 (Flash-Next 125B) | 4096 (NemoChonk) | 0 (dense)
+    int shared_intermediate = 512; // 512 (35B) | 640 (Flash-Next 125B) | 4096 (NemoChonk) | 0 (dense)
+    int dense_intermediate = 0;    // 0 (MoE-only) | 19968 (Muse-Glimmer 30B) | 12288 (NemoChonk dense layers)
+    int moe_latent_dim = 0;        // 0 (non-latent MoE) | 768 (NemoChonk Latent-MoE)
+    float moe_routed_scale = 1.0f; // 1.0 (Qwen4) | 3.16 (NemoChonk routed expert scale)
     std::array<uint8_t, kMaxLayers> layer_top_k{};
     std::array<LayerType, kMaxLayers> layer_types{};
+    std::array<LayerFfnType, kMaxLayers> layer_ffn_types{};
+    std::array<uint8_t, kMaxLayers> layer_ffn_is_moe{};
+    std::string hybrid_layer_pattern;
 
-    // Axis 4-6: GDN + QSA/SWA/Global + Indexer geometry
-    int gdn_k_heads = 16;          // 16 (35B / Flash-Next)
-    int gdn_v_heads = 32;          // 32 (35B) | 48 (Flash-Next)
-    int gdn_head_dim = 128;
-    int qsa_q_heads = 16;          // 16 (35B) | 24 (Flash-Next) | 32 (Muse-Glimmer)
-    int qsa_kv_heads = 2;
-    int qsa_head_dim = 256;        // 256 (35B / Flash-Next) | 128 (Muse-Glimmer)
+    // Axis 4-6: GDN / GDP + QSA/SWA/Global + Indexer geometry
+    int gdn_k_heads = 16;          // 16 (35B / Flash-Next) | 24 (NemoChonk GDP QK heads)
+    int gdn_v_heads = 32;          // 32 (35B) | 48 (Flash-Next) | 24 (NemoChonk GDP V heads)
+    int gdn_head_dim = 128;        // 128 (Qwen4 / Flash-Next GDN, NemoChonk GDP QK head_dim)
+    int gdp_num_householder = 0;   // 0 (non-GDP) | 3 (NemoChonk GDP Householder rank-1 steps/tok)
+    int gdp_v_head_dim = 0;        // 0 (same as gdn_head_dim / non-GDP) | 64 (NemoChonk GDP V head_dim)
+    int qsa_q_heads = 16;          // 16 (35B / NemoChonk) | 24 (Flash-Next) | 32 (Muse-Glimmer)
+    int qsa_kv_heads = 2;          // 2 (Qwen4 / Flash-Next / Muse) | 1 (NemoChonk Sparse MQA)
+    int qsa_head_dim = 256;        // 256 (35B / Flash-Next / NemoChonk) | 128 (Muse-Glimmer)
     int swa_window = 0;            // 0 (no SWA) | 2048 (Muse-Glimmer)
     bool qk_norm_scaleless = false;
     bool attn_output_gate = false;
@@ -124,6 +140,8 @@ struct ModelShape {
     float qk_scale_factor = 1.0f;          // 3.87f (Muse-Glimmer: Q *= qk_scale_factor -> attn_scale = qk_scale_factor / sqrt(D))
     float output_multiplier = 1.0f;        // 0.19611613513818404f (Muse-Glimmer: 1 / sqrt(26))
     float final_logit_softcapping = 0.0f;  // 20.0f (Muse-Glimmer: 20 * tanh((logits * output_multiplier) / 20); 0 = disabled)
+    float wide_residual_max_forget = 0.0f; // 0.1f (NemoChonk 3-stream WideResidual max forget gate; 0 = disabled)
+    float relu2_clamp_scale = 0.0f;        // 16.0f (NemoChonk clamped ReLU^2 tanh clamp scale; 0 = disabled)
     int ple_layer_idx = 1;         // Layer 1 PLE (-1 = disabled)
     int ple_embed_dim = 1024;
     int ple_conv_dilation = 4;     // 3 for real Qwen4-35B; 4 default for legacy M8 mini test
@@ -135,8 +153,10 @@ struct ModelShape {
     int drafter_hidden = 2048;
     int drafter_n_experts = 0;     // 0 = dense T1/M1 drafter
     std::vector<int> tap_layers;   // Optional drafter tap layer indices (empty = use engine/drafter default)
-    int32_t bos_token_id = -1;     // -1 (Qwen4) | 200000 (Muse-Glimmer <|begin_of_text|>)
-    int32_t pad_token_id = -1;     // -1 (Qwen4) | 200018 (Muse-Glimmer <|finetune_right_pad|>)
+    int32_t drafter_mask_token_id = -1; // -1 (unused/default) | 999 (NemoChonk DFlash-2 mask token)
+    std::vector<int> drafter_no_rope_layers; // Optional drafter layer indices using NoPE (e.g. {4} for NemoChonk DFlash-2)
+    int32_t bos_token_id = -1;     // -1 (Qwen4) | 200000 (Muse-Glimmer) | 1 (NemoChonk <s>)
+    int32_t pad_token_id = -1;     // -1 (Qwen4) | 200018 (Muse-Glimmer) | 11 (NemoChonk <pad>)
     std::vector<int32_t> eos_token_ids; // Explicit EOS token IDs (empty = legacy Qwen4 fallback when QWEN4_EXP)
 
     // Axis 10-11: Dual-Mode Expert Tier & PLE Store + Quantization Contract
@@ -205,12 +225,75 @@ struct ModelShape {
 
         if (n_experts < 0)
             throw std::invalid_argument("n_experts must be >= 0");
+        if (moe_latent_dim < 0 || (moe_latent_dim > 0 && (moe_latent_dim % 64) != 0))
+            throw std::invalid_argument("moe_latent_dim must be 0 or multiple of 64");
+        if (!std::isfinite(moe_routed_scale) || moe_routed_scale <= 0.0f)
+            throw std::invalid_argument("moe_routed_scale must be finite and > 0");
+        if (gdp_num_householder < 0)
+            throw std::invalid_argument("gdp_num_householder must be >= 0");
+        if (gdp_v_head_dim < 0 || (gdp_v_head_dim > 0 && (gdp_v_head_dim % 64) != 0))
+            throw std::invalid_argument("gdp_v_head_dim must be 0 or multiple of 64");
+        if (!std::isfinite(wide_residual_max_forget) || wide_residual_max_forget < 0.0f || wide_residual_max_forget > 1.0f)
+            throw std::invalid_argument("wide_residual_max_forget must be finite and in [0, 1]");
+        if (!std::isfinite(relu2_clamp_scale) || relu2_clamp_scale < 0.0f)
+            throw std::invalid_argument("relu2_clamp_scale must be finite and >= 0");
+
+        if (!hybrid_layer_pattern.empty()) {
+            int parsed_blocks = 0;
+            std::array<LayerType, kMaxLayers> pat_mixers{};
+            std::array<LayerFfnType, kMaxLayers> pat_ffns{};
+            for (size_t idx = 0; idx < hybrid_layer_pattern.size(); ++idx) {
+                const char ch = hybrid_layer_pattern[idx];
+                if (ch == 'M' || ch == '*') {
+                    if (parsed_blocks >= kMaxLayers)
+                        throw std::invalid_argument("hybrid_layer_pattern exceeds kMaxLayers");
+                    pat_mixers[parsed_blocks] = (ch == 'M') ? LayerType::GDP : LayerType::QSA;
+                    pat_ffns[parsed_blocks] = LayerFfnType::NONE;
+                    ++parsed_blocks;
+                } else if (ch == '-' || ch == 'E') {
+                    if (parsed_blocks == 0)
+                        throw std::invalid_argument("hybrid_layer_pattern FFN has no preceding mixer");
+                    if (pat_ffns[parsed_blocks - 1] != LayerFfnType::NONE)
+                        throw std::invalid_argument("hybrid_layer_pattern has back-to-back FFNs");
+                    pat_ffns[parsed_blocks - 1] = (ch == '-') ? LayerFfnType::DENSE : LayerFfnType::MOE;
+                } else {
+                    throw std::invalid_argument("unknown character in hybrid_layer_pattern");
+                }
+            }
+            if (parsed_blocks != n_layers) {
+                throw std::invalid_argument("hybrid_layer_pattern block count does not match n_layers");
+            }
+            for (int i = 0; i < n_layers; ++i) {
+                if (layer_types[i] != pat_mixers[i]) {
+                    throw std::invalid_argument("layer_types disagrees with hybrid_layer_pattern at layer " + std::to_string(i));
+                }
+                if (layer_ffn_types[i] != LayerFfnType::DEFAULT && layer_ffn_types[i] != pat_ffns[i]) {
+                    throw std::invalid_argument("layer_ffn_types disagrees with hybrid_layer_pattern at layer " + std::to_string(i));
+                }
+            }
+        }
+
         if (n_experts > 0) {
             check_m64(moe_intermediate, "moe_intermediate");
             check_m64(shared_intermediate, "shared_intermediate");
+            bool has_dense_ffn = false;
             for (int i = 0; i < n_layers; ++i) {
-                if (layer_top_k[i] == 0 || layer_top_k[i] > n_experts)
-                    throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
+                const LayerFfnType ft = layer_ffn_types[i];
+                if (arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
+                    if (layer_top_k[i] > n_experts)
+                        throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
+                    if (ft == LayerFfnType::MOE && layer_top_k[i] == 0)
+                        throw std::invalid_argument("MOE layer requires layer_top_k > 0 at layer " + std::to_string(i));
+                    if ((ft == LayerFfnType::DENSE || ft == LayerFfnType::NONE) && layer_top_k[i] != 0)
+                        throw std::invalid_argument("non-MOE layer requires layer_top_k == 0 at layer " + std::to_string(i));
+                    if (ft == LayerFfnType::DENSE) has_dense_ffn = true;
+                } else {
+                    if (layer_top_k[i] == 0 || layer_top_k[i] > n_experts)
+                        throw std::invalid_argument("invalid layer_top_k at layer " + std::to_string(i));
+                }
+            }
+            if (has_dense_ffn) {
+                check_m64(dense_intermediate, "dense_intermediate");
             }
         } else {
             check_m64(dense_intermediate, "dense_intermediate");
@@ -236,6 +319,11 @@ struct ModelShape {
         for (int tl : tap_layers) {
             if (tl < 0 || tl >= n_layers) {
                 throw std::invalid_argument("tap_layer out of range: " + std::to_string(tl));
+            }
+        }
+        for (int nl : drafter_no_rope_layers) {
+            if (nl < 0 || (drafter_layers > 0 && nl >= drafter_layers)) {
+                throw std::invalid_argument("drafter_no_rope_layer out of range: " + std::to_string(nl));
             }
         }
         if (!std::isfinite(rms_norm_eps) || rms_norm_eps <= 0.0f) {
@@ -277,6 +365,83 @@ struct ModelShape {
         int c = 0;
         for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GLOBAL_NOPE) ++c;
         return c;
+    }
+
+    int num_gdp_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GDP) ++c;
+        return c;
+    }
+
+    LayerFfnType effective_ffn_type(int layer) const {
+        if (layer < 0 || layer >= n_layers) return LayerFfnType::NONE;
+        if (layer_ffn_types[layer] != LayerFfnType::DEFAULT) return layer_ffn_types[layer];
+        if (n_experts > 0 && layer_top_k[layer] > 0) return LayerFfnType::MOE;
+        return LayerFfnType::DENSE;
+    }
+
+    int num_moe_ffn_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (effective_ffn_type(i) == LayerFfnType::MOE) ++c;
+        return c;
+    }
+
+    int num_dense_ffn_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (effective_ffn_type(i) == LayerFfnType::DENSE) ++c;
+        return c;
+    }
+
+    int num_none_ffn_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (effective_ffn_type(i) == LayerFfnType::NONE) ++c;
+        return c;
+    }
+
+    // Populates n_layers, layer_types, layer_ffn_types, layer_ffn_is_moe, and layer_top_k
+    // from a NemoChonk hybrid_layer_pattern ('M'=GDP, '*'=QSA/Sparse MQA, '-'=Dense FFN, 'E'=MoE FFN).
+    void apply_hybrid_layer_pattern(const std::string& pattern, uint8_t moe_top_k) {
+        if (pattern.empty()) {
+            throw std::invalid_argument("hybrid_layer_pattern must not be empty");
+        }
+        int blk = 0;
+        layer_types.fill(LayerType::GDN);
+        layer_ffn_types.fill(LayerFfnType::DEFAULT);
+        layer_ffn_is_moe.fill(0);
+        layer_top_k.fill(0);
+        for (size_t idx = 0; idx < pattern.size(); ++idx) {
+            const char ch = pattern[idx];
+            if (ch == 'M' || ch == '*') {
+                if (blk >= kMaxLayers) {
+                    throw std::invalid_argument("hybrid_layer_pattern exceeds kMaxLayers");
+                }
+                layer_types[blk] = (ch == 'M') ? LayerType::GDP : LayerType::QSA;
+                layer_ffn_types[blk] = LayerFfnType::NONE;
+                layer_ffn_is_moe[blk] = 0;
+                layer_top_k[blk] = 0;
+                ++blk;
+            } else if (ch == '-' || ch == 'E') {
+                if (blk == 0) {
+                    throw std::invalid_argument("hybrid_layer_pattern FFN has no preceding mixer");
+                }
+                if (layer_ffn_types[blk - 1] != LayerFfnType::NONE) {
+                    throw std::invalid_argument("hybrid_layer_pattern has back-to-back FFNs");
+                }
+                if (ch == '-') {
+                    layer_ffn_types[blk - 1] = LayerFfnType::DENSE;
+                    layer_ffn_is_moe[blk - 1] = 0;
+                    layer_top_k[blk - 1] = 0;
+                } else {
+                    layer_ffn_types[blk - 1] = LayerFfnType::MOE;
+                    layer_ffn_is_moe[blk - 1] = 1;
+                    layer_top_k[blk - 1] = moe_top_k;
+                }
+            } else {
+                throw std::invalid_argument("unknown character in hybrid_layer_pattern");
+            }
+        }
+        n_layers = blk;
+        hybrid_layer_pattern = pattern;
     }
 
     static ModelShape qwen4_35b_a3b(bool adaptive_l0_15_k6 = true) {
@@ -349,8 +514,11 @@ struct ModelShape {
         s.idx_budget = 2048;
         s.rope_theta = 10000000.0f;
         s.output_gate = OutputGateType::SIGMOID;
+        s.ple_layer_idx = 2;
         s.ple_embed_dim = 2560;
         s.ple_conv_dilation = 3;
+        s.ple_ngram_size = 3;
+        s.ple_heads_per_ngram = 8;
         s.eos_token_ids = {248046, 248044};
         s.expert_tier = ExpertTierMode::PINNED_RAM_ROTATION;
         s.ple_store = PleStoreMode::DIRECT_NVME_CACHE;
@@ -415,6 +583,67 @@ struct ModelShape {
             s.layer_types[i] = ((i + 1) % 4 == 0) ? LayerType::GLOBAL_NOPE : LayerType::SWA;
             s.layer_top_k[i] = 0;
         }
+        s.validate();
+        return s;
+    }
+
+    // Verified preset for Mistral 5 Nano (NemoChonk-Nano-95B-A7B EXL3 2.12bpw + DFlash-2)
+    static ModelShape nemochonk_nano_95b() {
+        ModelShape s;
+        s.name = "NemoChonk-Nano-95B-A7B";
+        s.arch_family = ArchFamily::NEMOCHONK_LATENT_MOE;
+        s.tokenizer_type = "tekken";
+        s.chat_template = "mistral_tekken";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::CLAMPED_RELU2;
+        s.n_layers = 40;
+        s.hidden_size = 3072; // 48 * 64
+        s.vocab_size = 262144;
+        s.hc_count = 3;       // 3-stream WideResidual
+        s.hc_lowrank = 0;
+        s.n_experts = 512;
+        s.moe_intermediate = 4096;
+        s.shared_intermediate = 4096;
+        s.dense_intermediate = 12288;
+        s.moe_latent_dim = 768;
+        s.moe_routed_scale = 3.16f;
+        s.gdn_k_heads = 24;   // gdp_n_qk_heads
+        s.gdn_v_heads = 24;   // gdp_n_v_heads
+        s.gdn_head_dim = 128; // gdp_qk_head_dim
+        s.gdp_num_householder = 3;
+        s.gdp_v_head_dim = 64;
+        s.qsa_q_heads = 16;   // Sparse MQA Q heads
+        s.qsa_kv_heads = 1;   // Sparse MQA KV heads
+        s.qsa_head_dim = 256;
+        s.idx_n_heads = 4;    // DSA Lightning Indexer
+        s.idx_head_dim = 128;
+        s.idx_compress_ratio = 1;
+        s.idx_budget = 2048;
+        s.rope_rot_dim = 0;   // NoPE Sparse MQA
+        s.rope_theta = 10000.0f;
+        s.rms_norm_eps = 1e-5f;
+        s.post_norm_eps = 1e-6f; // dsa_norm_eps
+        s.wide_residual_max_forget = 0.1f;
+        s.relu2_clamp_scale = 16.0f;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.drafter_layers = 5;
+        s.drafter_hidden = 3072;
+        s.drafter_n_experts = 0;
+        s.tap_layers = {0, 10, 19, 29, 39};
+        s.drafter_mask_token_id = 999;
+        s.drafter_no_rope_layers = {4};
+        s.bos_token_id = 1;
+        s.pad_token_id = 11;
+        s.eos_token_ids = {2};
+        s.expert_tier = ExpertTierMode::VRAM_RESIDENT;
+        s.expert_quant = QuantFormat::EXL3_MUL1;
+        s.dense_quant = QuantFormat::EXL3_MUL1;
+        s.lm_head_quant = QuantFormat::EXL3_MUL1;
+        s.max_context_tokens = 1048576;
+        s.apply_hybrid_layer_pattern(
+            "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-",
+            /*moe_top_k=*/10);
         s.validate();
         return s;
     }

@@ -1416,12 +1416,358 @@ private:
     ChatTemplateTags tags_;
 };
 
+inline std::string format_mistral_tool_call(const ToolCallSpec& tc) {
+    std::string out;
+    const std::string& args = tc.arguments_json.empty() ? std::string("{}") : tc.arguments_json;
+    out.reserve(18 + tc.name.size() + args.size());
+    out.append("[TOOL_CALLS]");
+    out.append(tc.name);
+    out.append("[ARGS]");
+    out.append(args);
+    return out;
+}
+
+inline bool parse_mistral_tool_calls(
+    const std::string& text,
+    std::string& clean_text,
+    std::vector<ToolCallSpec>& out_calls)
+{
+    out_calls.clear();
+    clean_text.clear();
+
+    constexpr const char* kTcTag = "[TOOL_CALLS]";
+    constexpr size_t kTcLen = 12;
+    constexpr const char* kArgsTag = "[ARGS]";
+    constexpr size_t kArgsLen = 6;
+    constexpr const char* kCallIdTag = "[CALL_ID]";
+    constexpr size_t kCallIdLen = 9;
+
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t tc_pos = text.find(kTcTag, pos);
+        if (tc_pos == std::string::npos) {
+            clean_text.append(text, pos, text.size() - pos);
+            break;
+        }
+        clean_text.append(text, pos, tc_pos - pos);
+
+        const size_t after_tc = tc_pos + kTcLen;
+        const size_t args_pos = text.find(kArgsTag, after_tc);
+        const size_t next_tc_before_args = text.find(kTcTag, after_tc);
+        if (args_pos == std::string::npos ||
+            (next_tc_before_args != std::string::npos && next_tc_before_args < args_pos)) {
+            const size_t stop = (next_tc_before_args == std::string::npos) ? text.size() : next_tc_before_args;
+            clean_text.append(text, tc_pos, stop - tc_pos);
+            pos = stop;
+            continue;
+        }
+
+        std::string name_seg = text.substr(after_tc, args_pos - after_tc);
+        ToolCallSpec tc;
+        const size_t cid_pos = name_seg.find(kCallIdTag);
+        if (cid_pos != std::string::npos) {
+            tc.name = trim_ascii(name_seg.substr(0, cid_pos));
+            tc.id = trim_ascii(name_seg.substr(cid_pos + kCallIdLen));
+        } else {
+            tc.name = trim_ascii(name_seg);
+        }
+
+        size_t j = args_pos + kArgsLen;
+        skip_ws(text, j);
+        size_t j_end = j;
+        JsonVal parsed_args;
+        if (j < text.size() && parse_json_value(text, j_end, parsed_args, 0)) {
+            tc.arguments_json = trim_ascii(text.substr(j, j_end - j));
+            pos = j_end;
+        } else {
+            const size_t next_tc = text.find(kTcTag, j);
+            const size_t end_raw = (next_tc == std::string::npos) ? text.size() : next_tc;
+            tc.arguments_json = trim_ascii(text.substr(j, end_raw - j));
+            if (tc.arguments_json.empty()) tc.arguments_json = "{}";
+            pos = end_raw;
+        }
+
+        if (!tc.name.empty()) {
+            out_calls.push_back(std::move(tc));
+        } else {
+            clean_text.append(text, tc_pos, pos - tc_pos);
+        }
+    }
+
+    clean_text = trim_ascii(clean_text);
+    return !out_calls.empty();
+}
+
+// Byte-identical to Mistral 5 Nano / Tekken official `chat_template.jinja`.
+inline std::string format_mistral_chat_prompt(
+    const std::vector<ChatMessage>& msgs,
+    bool enable_thinking = true,
+    const std::vector<std::string>& tools_json = {})
+{
+    std::string system_prompt;
+    size_t est = 256;
+    for (const auto& tj : tools_json) est += tj.size() + 16;
+    for (const auto& m : msgs) {
+        if (m.role == "system" || m.role == "developer") {
+            system_prompt = m.content;
+        }
+        est += m.content.size() + m.reasoning_content.size() + 48;
+        for (const auto& tc : m.tool_calls) {
+            est += tc.name.size() + tc.arguments_json.size() + 24;
+        }
+    }
+
+    std::string out;
+    out.reserve(est);
+    out.append("<s>");
+
+    if (!system_prompt.empty()) {
+        out.append("[SYSTEM_PROMPT]");
+        out.append(system_prompt);
+        out.append("[/SYSTEM_PROMPT]");
+    }
+
+    if (!tools_json.empty()) {
+        out.append("[AVAILABLE_TOOLS][");
+        for (size_t i = 0; i < tools_json.size(); ++i) {
+            if (i > 0) out.append(", ");
+            JsonVal tv;
+            if (parse_json_root_public(tools_json[i], tv)) {
+                out.append(muse_detail::json_val_to_jinja_string(tv));
+            } else {
+                out.append(tools_json[i]);
+            }
+        }
+        out.append("][/AVAILABLE_TOOLS]");
+    }
+
+    out.append("[MODEL_SETTINGS]{\"reasoning_effort\": \"");
+    out.append(enable_thinking ? "high" : "none");
+    out.append("\"}[/MODEL_SETTINGS]");
+
+    for (const auto& m : msgs) {
+        if (m.role == "system" || m.role == "developer") {
+            continue;
+        } else if (m.role == "user") {
+            out.append("[INST]");
+            out.append(m.content);
+            out.append("[/INST]");
+        } else if (m.role == "assistant") {
+            if (!m.reasoning_content.empty()) {
+                out.append("[THINK]");
+                out.append(m.reasoning_content);
+                out.append("[/THINK]");
+            }
+            out.append(m.content);
+            for (const auto& tc : m.tool_calls) {
+                out.append("[TOOL_CALLS]");
+                out.append(tc.name);
+                out.append("[ARGS]");
+                out.append(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+            }
+            out.append("</s>");
+        } else if (m.role == "tool") {
+            out.append("[TOOL_RESULTS]");
+            out.append(m.content);
+            out.append("[/TOOL_RESULTS]");
+        }
+    }
+
+    return out;
+}
+
+class MistralResponseStreamSplitter final : public IResponseStreamSplitter {
+public:
+    explicit MistralResponseStreamSplitter(bool req_enable_thinking)
+        : state_(req_enable_thinking ? State::SEEK_START : State::IN_CONTENT) {}
+
+    bool push(
+        const std::string& piece,
+        const TextCb& on_thinking,
+        const EndThinkCb& on_think_end,
+        const TextCb& on_content) override
+    {
+        if (state_ == State::IN_TOOL) {
+            tool_buf_ += piece;
+            return true;
+        }
+        buf_ += piece;
+        return drain(on_thinking, on_think_end, on_content);
+    }
+
+    bool finish(
+        const TextCb& on_thinking,
+        const TextCb& on_content,
+        std::vector<ToolCallSpec>& out_calls) override
+    {
+        out_calls.clear();
+        if (!buf_.empty()) {
+            if (state_ == State::IN_THINKING) {
+                (void)on_thinking(buf_);
+            } else {
+                (void)on_content(buf_);
+            }
+            buf_.clear();
+        }
+        if (!tool_buf_.empty()) {
+            std::string clean;
+            std::vector<ToolCallSpec> parsed;
+            if (parse_mistral_tool_calls(tool_buf_, clean, parsed) && !parsed.empty()) {
+                if (!clean.empty()) (void)on_content(clean);
+                out_calls = std::move(parsed);
+            } else {
+                (void)on_content(tool_buf_);
+            }
+            tool_buf_.clear();
+        }
+        return !out_calls.empty();
+    }
+
+private:
+    enum class State {
+        SEEK_START,
+        IN_THINKING,
+        IN_CONTENT,
+        IN_TOOL,
+    };
+
+    static constexpr const char* kThinkOpen = "[THINK]";
+    static constexpr size_t kThinkOpenLen = 7;
+    static constexpr const char* kThinkClose = "[/THINK]";
+    static constexpr size_t kThinkCloseLen = 8;
+    static constexpr const char* kToolOpen = "[TOOL_CALLS]";
+
+    State state_ = State::IN_CONTENT;
+    std::string buf_;
+    std::string tool_buf_;
+
+    bool drain(const TextCb& on_thinking, const EndThinkCb& on_think_end, const TextCb& on_content) {
+        while (!buf_.empty()) {
+            if (state_ == State::SEEK_START) {
+                if (buf_.size() >= kThinkOpenLen) {
+                    if (buf_.compare(0, kThinkOpenLen, kThinkOpen) == 0) {
+                        buf_.erase(0, kThinkOpenLen);
+                        state_ = State::IN_THINKING;
+                    } else {
+                        state_ = State::IN_CONTENT;
+                    }
+                    continue;
+                }
+                if (muse_detail::is_prefix_of_tag(buf_, kThinkOpen)) {
+                    return true; // wait for more bytes to decide whether [THINK] opens
+                }
+                state_ = State::IN_CONTENT;
+                continue;
+            }
+
+            if (state_ == State::IN_THINKING) {
+                const size_t close_pos = buf_.find(kThinkClose);
+                if (close_pos != std::string::npos) {
+                    if (close_pos > 0 && !on_thinking(buf_.substr(0, close_pos))) return false;
+                    if (!on_think_end()) return false;
+                    buf_.erase(0, close_pos + kThinkCloseLen);
+                    while (!buf_.empty() && (buf_[0] == '\r' || buf_[0] == '\n')) buf_.erase(0, 1);
+                    state_ = State::IN_CONTENT;
+                    continue;
+                }
+                const size_t keep = muse_detail::tail_prefix_len_local(buf_, kThinkClose);
+                if (buf_.size() > keep) {
+                    if (!on_thinking(buf_.substr(0, buf_.size() - keep))) return false;
+                    buf_.erase(0, buf_.size() - keep);
+                }
+                return true;
+            }
+
+            // State::IN_CONTENT
+            {
+                const size_t tc_pos = buf_.find(kToolOpen);
+                if (tc_pos != std::string::npos) {
+                    if (tc_pos > 0 && !on_content(buf_.substr(0, tc_pos))) return false;
+                    tool_buf_ = buf_.substr(tc_pos);
+                    buf_.clear();
+                    state_ = State::IN_TOOL;
+                    return true;
+                }
+                const size_t keep = muse_detail::tail_prefix_len_local(buf_, kToolOpen);
+                if (buf_.size() > keep) {
+                    if (!on_content(buf_.substr(0, buf_.size() - keep))) return false;
+                    buf_.erase(0, buf_.size() - keep);
+                }
+                return true;
+            }
+        }
+        return true;
+    }
+};
+
+class MistralChatTemplate final : public IChatTemplate {
+public:
+    MistralChatTemplate() {
+        tags_.think_open = "[THINK]";
+        tags_.think_close = "[/THINK]";
+        tags_.tool_open = "[TOOL_CALLS]";
+        tags_.tool_close = "";
+        tags_.supports_thinking = true;
+        tags_.answer_room_wrap_phrase =
+            "\n\nI have thought about this long enough; time to give my answer.[/THINK]";
+    }
+
+    const char* name() const noexcept override { return "mistral_tekken"; }
+    const ChatTemplateTags& tags() const noexcept override { return tags_; }
+
+    std::string format_prompt(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking = true,
+        const std::vector<std::string>& tools_json = {}) const override
+    {
+        return format_mistral_chat_prompt(msgs, enable_thinking, tools_json);
+    }
+
+    bool parse_tool_calls(
+        const std::string& text,
+        std::string& clean_text,
+        std::vector<ToolCallSpec>& out_calls) const override
+    {
+        return parse_mistral_tool_calls(text, clean_text, out_calls);
+    }
+
+    std::string format_tool_call(const ToolCallSpec& tc) const override {
+        return format_mistral_tool_call(tc);
+    }
+
+    bool split_response(
+        bool req_enable_thinking,
+        const std::string& full,
+        const std::string& /*finish_reason*/,
+        SplitResponseResult& out) const override
+    {
+        out = SplitResponseResult{};
+        MistralResponseStreamSplitter splitter(req_enable_thinking);
+        auto on_think = [&](const std::string& s) -> bool { out.reasoning += s; return true; };
+        auto on_end   = []() -> bool { return true; };
+        auto on_cont  = [&](const std::string& s) -> bool { out.content += s; return true; };
+        (void)splitter.push(full, on_think, on_end, on_cont);
+        (void)splitter.finish(on_think, on_cont, out.tool_calls);
+        return true;
+    }
+
+    std::unique_ptr<IResponseStreamSplitter> create_stream_splitter(bool req_enable_thinking) const override {
+        return std::make_unique<MistralResponseStreamSplitter>(req_enable_thinking);
+    }
+
+private:
+    ChatTemplateTags tags_;
+};
+
 inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::string& name) {
     if (name.empty() || name == "qwen4") {
         return std::make_shared<Qwen4ChatTemplate>();
     }
     if (name == "muse") {
         return std::make_shared<MuseChatTemplate>();
+    }
+    if (name == "mistral_tekken" || name == "nemochonk") {
+        return std::make_shared<MistralChatTemplate>();
     }
     if (name == "plain") {
         return std::make_shared<PlainChatTemplate>();
