@@ -37,8 +37,8 @@ static constexpr int kSwaT16M3HeadDim    = 128;
 static constexpr int kSwaT16M3MaxT       = 16;
 static constexpr int kSwaT16M3MaxHq      = 32;
 static constexpr int kSwaT16M3MaxSplits  = 16;
-static constexpr int kSwaSuffixM4MaxT    = 128;
-static constexpr int kSwaSuffixM4MaxTS   = 1024; // supports T<=64 x S=16 and T<=128 x S=8
+static constexpr int kSwaSuffixM4MaxT    = 256;
+static constexpr int kSwaSuffixM4MaxTS   = 1024; // supports T<=64 x S=16, T<=128 x S=8, and T<=256 x S=4
 
 // Runtime switch (`OPTC_MUSE_SWA_T16_M3`, default ON; cached once per process, 100% CUDA-Graph safe)
 inline bool& optc_muse_swa_t16_m3_state() noexcept {
@@ -1790,10 +1790,11 @@ inline void launch_dense_swa_suffix_m4_attn(
     }
 
     // Wave-aligned split selector for RTX 5090 (340 CTA slots/wave at 2 CTAs/SM):
-    //   T=17..32 -> S=16 (160..256 CTAs in 1 wave, T*S <= 512)
-    //   T=33..48 -> S=12 (216..288 CTAs in 1 wave, T*S <= 576; T=46 -> 288 CTAs!)
-    //   T=49..128 -> S=8 (208..512 CTAs, T*S <= 1024)
-    const int want_s = (T <= 32) ? 16 : ((T <= 48) ? 12 : 8);
+    //   T=17..32   -> S=16 (160..256 CTAs in 1 wave, T*S <= 512)
+    //   T=33..48   -> S=12 (216..288 CTAs in 1 wave, T*S <= 576; T=46 -> 288 CTAs!)
+    //   T=49..128  -> S=8  (208..512 CTAs, T*S <= 1024)
+    //   T=129..256 -> S=4  (264..512 CTAs, T*S <= 1024; Step 5b Salvage #1!)
+    const int want_s = (T <= 32) ? 16 : ((T <= 48) ? 12 : ((T <= 128) ? 8 : 4));
     const bool has_ext = (part_m != nullptr && part_l != nullptr && part_o != nullptr && part_max_splits >= want_s);
     const bool has_int = (Hq <= kSwaT16M3MaxHq) && (T * want_s <= kSwaSuffixM4MaxTS);
 
@@ -1817,8 +1818,10 @@ inline void launch_dense_swa_suffix_m4_attn(
             launch_s(std::integral_constant<int, 16>{});
         } else if (want_s == 12) {
             launch_s(std::integral_constant<int, 12>{});
-        } else {
+        } else if (want_s == 8) {
             launch_s(std::integral_constant<int, 8>{});
+        } else {
+            launch_s(std::integral_constant<int, 4>{});
         }
         return;
     }

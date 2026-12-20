@@ -1978,7 +1978,8 @@ inline bool launch_nvfp4_prefill_m4_from_prequant(
             nvfp4_prefill_m4_detail::launch_splitk_reduce(sk, sl.splitk_partials, W_s2, Y_bf16, tot_elems, stream);
             return true;
         }
-        if (N >= 4096) {
+        // Step 5b Salvage #1: only use BN=256 when CTA grid fills RTX 5090 (>=150 CTAs); otherwise BN=128 gives 2x CTAs!
+        if (N >= 4096 && gx256 * gy64 >= 150) {
             nvfp4_prefill_m4_detail::nvfp4_prefill_m4_bm64_bn256_bk128_32b_kernel<<<dim3(gx256, gy64), 256, kSmem72, stream>>>(
                 sl.x_q4_t0, sl.x_s1_t0, sl.x_q4_t1, sl.x_s1_t1, w32, W_s1, W_s2, Y_bf16, T, N, K);
             return true;
