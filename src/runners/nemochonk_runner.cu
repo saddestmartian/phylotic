@@ -66,10 +66,10 @@ inline bool optc_nemo_env_flag(const char* key, bool def_val) noexcept {
 inline int optc_nemo_prefill_chunk_default() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_NEMOCHONK_PREFILL_CHUNK");
-        if (!v || !*v) return 1024;
+        if (!v || !*v) return 2048;
         const int parsed = std::atoi(v);
         if (parsed < 32) return 32;
-        if (parsed > 1024) return 1024;
+        if (parsed > 2048) return 2048;
         return parsed;
     }();
     return val;
@@ -115,21 +115,27 @@ inline int optc_nemo_moe_2stream_mask() noexcept {
 inline int optc_nemo_moe_fused_w2_had_t_min() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_NANO_MOE_FUSED_W2_HAD_T_MIN");
-        if (!v || !*v) return 32; // Prefill T >= 32 fuses W1 -> W2.suh Hadamard; T <= 16 keeps coop<GR=4>!
+        // Live 95B paired ablation (Wave N3): keeping T_MIN=32 (prefill fused W1->W2 Hadamard,
+        // B=4/B=16 L2-hot PDL input_had -> W2 H4/H2 Split-K) beats T_MIN=4 by -44 us/rd @ B=4
+        // (4.232 vs 4.276 ms/rd) and -46 us/rd @ B=16 (6.726 vs 6.772 ms/rd) for only +2 MiB VRAM.
+        if (!v || !*v) return 32;
         const int parsed = std::atoi(v);
         return (parsed <= 0) ? 1000000 : parsed;
     }();
     return val;
 }
 
-inline int optc_nemo_moe_prerot_t_min() noexcept {
-    static const int val = []() -> int {
-        const char* v = std::getenv("OPTC_NANO_MOE_PREROT_T_MIN");
-        if (!v || !*v) return 8;
+inline size_t optc_nemo_moe_ws_bytes(int H) noexcept {
+    static const int mb_ovr = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_MOE_WS_MB");
+        if (!v || !*v) return 0;
         const int parsed = std::atoi(v);
-        return (parsed < 1) ? 1 : parsed;
+        if (parsed < 8) return 8;
+        if (parsed > 256) return 256;
+        return parsed;
     }();
-    return val;
+    if (mb_ovr > 0) return static_cast<size_t>(mb_ovr) << 20;
+    return (H >= 2048) ? (24ULL << 20) : (8ULL << 20);
 }
 
 inline int optc_nemo_moe_prerot_w2_t_min() noexcept {
@@ -1316,144 +1322,6 @@ void nemo_unpad_o_from16_kernel(
         O_pad[(static_cast<size_t>(t) * 16 + h) * 256 + d];
 }
 
-// K4V4 Split-KV FlashAttention (T <= 16 decode/verify; prefill uses `nope_mqa_prefill_k4v4` TC!)
-static __global__ __launch_bounds__(512)
-void nemo_k4v4_attn_split_kernel(
-    const __half* __restrict__ Q,           // [T, Hq, 256]
-    const uint8_t* __restrict__ K_pages_u4, // [P, 512, 128]
-    const uint8_t* __restrict__ V_pages_u4, // [P, 512, 128]
-    const float* __restrict__ K_scales,     // [P, 512]
-    const float* __restrict__ V_scales,     // [P, 512]
-    const int32_t* __restrict__ page_table, // [max_pages]
-    const int32_t* __restrict__ pos_ids,    // [T]
-    const int32_t* __restrict__ sparse_idx, // optional [T, topk]
-    int topk, int n_splits,
-    float* __restrict__ part_m,             // [T, Hq, n_splits]
-    float* __restrict__ part_l,             // [T, Hq, n_splits]
-    float* __restrict__ part_o,             // [T, Hq, n_splits, 256]
-    int T, int Hq, float scale
-) {
-    constexpr int D = 256;
-    constexpr int BK = 8;
-
-    const int sp = static_cast<int>(blockIdx.x);
-    const int t  = static_cast<int>(blockIdx.y);
-    if (t >= T || sp >= n_splits) return;
-
-    const int tid  = static_cast<int>(threadIdx.x); // 0..511
-    const int hq   = tid >> 5;                      // 0..15
-    const int lane = tid & 31;                      // 0..31
-
-    const int causal_len = pos_ids[t] + 1;
-    const bool use_sparse = (sparse_idx != nullptr) && (causal_len > topk);
-    const int total_items = use_sparse ? topk : causal_len;
-
-    const int chunk = (total_items + n_splits - 1) / n_splits;
-    const int beg = sp * chunk;
-    const int end = min(beg + chunk, total_items);
-
-    float4 q_lo = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 q_hi = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (hq < Hq) {
-        const __half* qptr = Q + (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
-        q_lo = make_float4(__half2float(qptr[0]) * scale, __half2float(qptr[1]) * scale,
-                           __half2float(qptr[2]) * scale, __half2float(qptr[3]) * scale);
-        q_hi = make_float4(__half2float(qptr[4]) * scale, __half2float(qptr[5]) * scale,
-                           __half2float(qptr[6]) * scale, __half2float(qptr[7]) * scale);
-    }
-
-    float4 o_lo = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 o_hi = make_float4(0.f, 0.f, 0.f, 0.f);
-    float m_i = -1e30f;
-    float l_i = 0.0f;
-
-    __shared__ float sh_K[BK][D];
-    __shared__ float sh_V[BK][D];
-    __shared__ int32_t sh_valid[BK];
-
-    const int32_t* srow = use_sparse ? (sparse_idx + static_cast<size_t>(t) * topk) : nullptr;
-
-    for (int base = beg; base < end; base += BK) {
-        const int n_cur = min(BK, end - base);
-        if (tid < BK) {
-            int32_t pos = -1;
-            if (tid < n_cur) {
-                pos = use_sparse ? srow[base + tid] : (base + tid);
-                if (pos < 0 || pos >= causal_len) pos = -1;
-            }
-            sh_valid[tid] = pos;
-        }
-        __syncthreads();
-
-        // 512 threads load BK=8 x 128 packed bytes (2 bytes/thread -> 4 dims/thread!)
-        const int k_j = tid >> 6;       // 0..7
-        const int b0  = (tid & 63) * 2; // 0, 2, ..., 126
-        const int d0  = b0 * 2;         // 0, 4, ..., 252
-        const int pos = sh_valid[k_j];
-        if (pos >= 0) {
-            const int page_id = __ldg(page_table + (pos >> 9));
-            const int slot = pos & 511;
-            const size_t tok_idx = static_cast<size_t>(page_id) * 512 + slot;
-            const float ksc = __ldg(K_scales + tok_idx);
-            const float vsc = __ldg(V_scales + tok_idx);
-            const uint8_t kb0 = K_pages_u4[tok_idx * 128 + b0];
-            const uint8_t kb1 = K_pages_u4[tok_idx * 128 + b0 + 1];
-            const uint8_t vb0 = V_pages_u4[tok_idx * 128 + b0];
-            const uint8_t vb1 = V_pages_u4[tok_idx * 128 + b0 + 1];
-            *reinterpret_cast<float4*>(&sh_K[k_j][d0]) = make_float4(
-                static_cast<float>(static_cast<int>(kb0 & 0xF) - 8) * ksc,
-                static_cast<float>(static_cast<int>(kb0 >> 4)  - 8) * ksc,
-                static_cast<float>(static_cast<int>(kb1 & 0xF) - 8) * ksc,
-                static_cast<float>(static_cast<int>(kb1 >> 4)  - 8) * ksc);
-            *reinterpret_cast<float4*>(&sh_V[k_j][d0]) = make_float4(
-                static_cast<float>(static_cast<int>(vb0 & 0xF) - 8) * vsc,
-                static_cast<float>(static_cast<int>(vb0 >> 4)  - 8) * vsc,
-                static_cast<float>(static_cast<int>(vb1 & 0xF) - 8) * vsc,
-                static_cast<float>(static_cast<int>(vb1 >> 4)  - 8) * vsc);
-        }
-        __syncthreads();
-
-        if (hq < Hq) {
-            #pragma unroll
-            for (int j = 0; j < BK; ++j) {
-                if (sh_valid[j] < 0) continue;
-                const float4 k_lo = *reinterpret_cast<const float4*>(&sh_K[j][lane * 8 + 0]);
-                const float4 k_hi = *reinterpret_cast<const float4*>(&sh_K[j][lane * 8 + 4]);
-                float dot = fmaf(q_lo.x, k_lo.x, fmaf(q_lo.y, k_lo.y, fmaf(q_lo.z, k_lo.z, q_lo.w * k_lo.w)));
-                dot = fmaf(q_hi.x, k_hi.x, fmaf(q_hi.y, k_hi.y, fmaf(q_hi.z, k_hi.z, fmaf(q_hi.w, k_hi.w, dot))));
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-
-                const float m_new = fmaxf(m_i, dot);
-                const float alpha = expf(m_i - m_new);
-                const float w     = expf(dot - m_new);
-                l_i = fmaf(l_i, alpha, w);
-                m_i = m_new;
-
-                const float4 v_lo = *reinterpret_cast<const float4*>(&sh_V[j][lane * 8 + 0]);
-                const float4 v_hi = *reinterpret_cast<const float4*>(&sh_V[j][lane * 8 + 4]);
-                o_lo.x = fmaf(o_lo.x, alpha, w * v_lo.x);
-                o_lo.y = fmaf(o_lo.y, alpha, w * v_lo.y);
-                o_lo.z = fmaf(o_lo.z, alpha, w * v_lo.z);
-                o_lo.w = fmaf(o_lo.w, alpha, w * v_lo.w);
-                o_hi.x = fmaf(o_hi.x, alpha, w * v_hi.x);
-                o_hi.y = fmaf(o_hi.y, alpha, w * v_hi.y);
-                o_hi.z = fmaf(o_hi.z, alpha, w * v_hi.z);
-                o_hi.w = fmaf(o_hi.w, alpha, w * v_hi.w);
-            }
-        }
-        __syncthreads();
-    }
-
-    if (hq < Hq) {
-        const size_t sp_idx = (static_cast<size_t>(t) * Hq + hq) * n_splits + sp;
-        if (lane == 0) { part_m[sp_idx] = m_i; part_l[sp_idx] = l_i; }
-        float* op = part_o + sp_idx * D + lane * 8;
-        *reinterpret_cast<float4*>(op + 0) = o_lo;
-        *reinterpret_cast<float4*>(op + 4) = o_hi;
-    }
-}
-
 } // namespace nemo_local
 
 // ============================================================================
@@ -1788,7 +1656,7 @@ public:
         num_kv_pages_ = (max_ctx_ + kernels::nemochonk::kKvPageSize - 1) / kernels::nemochonk::kKvPageSize;
 
         prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
-            ? std::max(32, std::min(cfg_.prefill_chunk_override, 1024))
+            ? std::max(32, std::min(cfg_.prefill_chunk_override, 2048))
             : optc_nemo_prefill_chunk_default();
         if (prefill_chunk_ > max_ctx_) prefill_chunk_ = max_ctx_;
 
@@ -2569,8 +2437,15 @@ private:
             add_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
             add_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
         }
-        qsa_dec_scratch_bytes_ = kernels::nemochonk::nope_mqa_decode_scratch_bytes(
-            std::max(16, B_spec), 16, qsa_d_);
+        // Wave N3 Lever N3-G: 128 splits for T <= 4, capped to 64 splits for T > 4 inside nope_mqa_decode[_k4v4].
+        {
+            const int eff_splits_hi = std::min(64, kernels::nemochonk::kNopeMqaDecodeSplits);
+            qsa_dec_scratch_bytes_ = std::max(
+                kernels::nemochonk::nope_mqa_decode_scratch_bytes(
+                    4, 16, qsa_d_, kernels::nemochonk::kNopeMqaDecodeSplits),
+                kernels::nemochonk::nope_mqa_decode_scratch_bytes(
+                    std::max(16, B_spec), 16, qsa_d_, eff_splits_hi));
+        }
         add_sz(qsa_dec_scratch_bytes_);
         add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__half));           // d_idx_x_
         add_sz(static_cast<size_t>(T_max) * idx_h_ * idx_d_ * sizeof(__half));
@@ -2603,17 +2478,21 @@ private:
         add_sz(static_cast<size_t>(max_slots) * sizeof(int32_t)); // d_iota_slots_
         add_sz(static_cast<size_t>(T_max) * latent_dim_ * sizeof(__half));
         add_sz(static_cast<size_t>(T_max) * latent_dim_ * sizeof(__half));
-        add_sz(static_cast<size_t>(max_slots) * latent_dim_ * sizeof(__half)); // d_moe_w1_xhad_
-        moe_w2_xhad_slots_ = std::min(max_slots, 256);
-        add_sz(static_cast<size_t>(moe_w2_xhad_slots_) * moe_inter_ * sizeof(__half)); // d_moe_w2_xhad_
+        moe_w2_xhad_slots_ = (optc_nemo_moe_fused_w2_had_t_min() <= optc_nemo_moe_prerot_w2_t_min())
+            ? 0
+            : std::min(max_slots, 256);
+        if (moe_w2_xhad_slots_ > 0) {
+            add_sz(static_cast<size_t>(moe_w2_xhad_slots_) * moe_inter_ * sizeof(__half)); // d_moe_w2_xhad_
+        }
         add_sz(static_cast<size_t>(max_slots) * moe_inter_ * sizeof(__half));
         add_sz(static_cast<size_t>(max_slots) * latent_dim_ * sizeof(__half));
 
         // EXL3 workspaces: separate main (`st_main_`) and MoE (`st_moe_`) buffers for 2-stream overlap!
-        // Main (64 MiB for 95B): fits all trunk/dense/shared/lm_head GEMMs in 1 slice up to T=1024.
-        // MoE (24 MiB for 95B): fits latent_down/latent_up + decode partials (prefill W1 fuses W2.suh Had!).
+        // Main (64 MiB for 95B): fits all trunk/dense/shared/lm_head GEMMs in 1 slice up to T=2048.
+        // MoE (24 MiB default for 95B, ablatable via OPTC_NANO_MOE_WS_MB): fits fused W1 input_had_i8 (15 MiB @ T=2048)
+        // + W2 row_scale (160 KiB) or full W2 PREQUANT_A=true (80 MiB @ T=2048 when >= 88 MiB).
         exl3_ws_bytes_     = (H_ >= 2048) ? (64ULL << 20) : (16ULL << 20);
-        exl3_ws_moe_bytes_ = (H_ >= 2048) ? (24ULL << 20) : (8ULL << 20);
+        exl3_ws_moe_bytes_ = optc_nemo_moe_ws_bytes(H_);
         if (optc_nemo_moe_fused_w2_had_t_min() > T_max) {
             const size_t min_moe_w2_ws =
                 align256(static_cast<size_t>(max_slots) * moe_inter_ * sizeof(__half)) + (16ULL << 20);
@@ -2654,7 +2533,10 @@ private:
             }
             add_sz(static_cast<size_t>(T_max) * n_taps * H_ * sizeof(__nv_bfloat16)); // d_tap_buf_
             add_sz(static_cast<size_t>(T_max) * H_ * sizeof(__nv_bfloat16));          // d_ctx_proj_
-            add_sz(static_cast<size_t>(T_max) * c_kv * sizeof(__nv_bfloat16));        // d_ctx_kv_
+            const size_t ctx_kv_rows = std::max(
+                static_cast<size_t>(T_max),
+                static_cast<size_t>(dflash_cfg_.n_layers) * static_cast<size_t>(B));
+            add_sz(ctx_kv_rows * c_kv * sizeof(__nv_bfloat16));                       // d_ctx_kv_
             add_sz(static_cast<size_t>(B) * sizeof(int32_t));                         // d_draft_in_tok_
             add_sz(static_cast<size_t>(B) * sizeof(int32_t));                         // d_draft_pos_ids_
             add_sz(static_cast<size_t>(B) * sizeof(int32_t));                         // d_draft_out_tok_
@@ -2803,8 +2685,9 @@ private:
 
         d_moe_lat_in_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * latent_dim_);
         d_moe_lat_out_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * latent_dim_);
-        d_moe_w1_xhad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(max_slots) * latent_dim_);
-        d_moe_w2_xhad_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(moe_w2_xhad_slots_) * moe_inter_);
+        d_moe_w2_xhad_ = (moe_w2_xhad_slots_ > 0)
+            ? runtime_arena_->alloc_typed<__half>(static_cast<size_t>(moe_w2_xhad_slots_) * moe_inter_)
+            : nullptr;
         d_moe_w1_out_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(max_slots) * moe_inter_);
         d_moe_w2_out_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(max_slots) * latent_dim_);
 
@@ -2845,7 +2728,10 @@ private:
             }
             d_tap_buf_       = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * n_taps * H_);
             d_ctx_proj_      = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * H_);
-            d_ctx_kv_        = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(T_max) * c_kv);
+            const size_t ctx_kv_rows = std::max(
+                static_cast<size_t>(T_max),
+                static_cast<size_t>(dflash_cfg_.n_layers) * static_cast<size_t>(B));
+            d_ctx_kv_        = runtime_arena_->alloc_typed<__nv_bfloat16>(ctx_kv_rows * c_kv);
             d_draft_in_tok_  = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B));
             d_draft_pos_ids_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B));
             d_draft_out_tok_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B));
@@ -2975,34 +2861,24 @@ private:
         csr_w1.out_row_ids = nullptr;
         csr_w1.max_active  = max_active_cur;
 
-        // Wave N2 Lever #4: For prefill (`T >= 32`), fuse W2's input Hadamard directly into W1's
-        // epilogue (`next_suh_weights = &w2_desc`) and pass `x_is_pre_rotated = true` to W2!
-        // For `T <= 16` decode/verify, keep `next_suh_weights = nullptr` so `coop<GR=4>` stays fastest.
+        // Prefill (T >= 32) fuses W2's input Hadamard directly into W1's epilogue (`next_suh_weights = &w2_desc`);
+        // B=4/B=16 (T=4..16) keeps W1 POST_HAD=false + L2-hot PDL `input_had` -> W2 H4/H2 Split-K (-44..-46 us/rd!).
         const bool use_fused_w1_w2_had = (T >= optc_nemo_moe_fused_w2_had_t_min());
         const Exl3ExpertWeights* w1_next_suh = use_fused_w1_w2_had ? &w2_desc : nullptr;
 
+        // Wave N3 Lever N3-C: Pass `x_is_pre_rotated = false` to W1 so `exl3_mul1_moe_csr_gemm`:
+        //   - Prefill (`max_slots >= 2048`): runs fused `exl3_moe_csr_input_had_i8_kernel` -> `i8tc_bm64`
+        //     directly into `d_exl3_ws_moe_` (zero `d_moe_w1_xhad_` allocation or double-pass!).
+        //   - B=16 verify (`max_slots = 160, n_chunks >= 16`): auto-runs PDL `input_had` -> 3-CTA/SM `prerot<8>`!
+        //   - T=1 / B=4 (`max_slots <= 40`): runs cooperative CTA `coop<GR=4>`!
         {
-            const bool use_prerot_w1 = (T >= optc_nemo_moe_prerot_t_min());
-            if (use_prerot_w1) {
-                cudaError_t e0 = exl3_moe_csr_input_had<__half>(
-                    d_moe_lat_in_, w1_desc, csr_w1, d_moe_w1_xhad_, latent_dim_, moe_stream);
-                OPTC_CK(e0);
-                cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
-                    d_moe_w1_xhad_, w1_desc, csr_w1, d_moe_w1_out_,
-                    max_slots_cur, latent_dim_, moe_inter_, L.experts_w1.bits_x2,
-                    d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
-                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, /*x_is_pre_rotated=*/true,
-                    w1_next_suh);
-                OPTC_CK(err);
-            } else {
-                cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
-                    d_moe_lat_in_, w1_desc, csr_w1, d_moe_w1_out_,
-                    max_slots_cur, latent_dim_, moe_inter_, L.experts_w1.bits_x2,
-                    d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
-                    Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, /*x_is_pre_rotated=*/false,
-                    w1_next_suh);
-                OPTC_CK(err);
-            }
+            cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
+                d_moe_lat_in_, w1_desc, csr_w1, d_moe_w1_out_,
+                max_slots_cur, latent_dim_, moe_inter_, L.experts_w1.bits_x2,
+                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                Exl3Epilogue::CLAMPED_RELU2, relu2_clamp_scale_, /*x_is_pre_rotated=*/false,
+                w1_next_suh);
+            OPTC_CK(err);
         }
 
         Exl3MoeCsrDesc csr_w2 = csr_w1;
@@ -3051,9 +2927,14 @@ private:
 
     void run_dflash2_linear(const __nv_bfloat16* X, const DFlash2LinearW& W, __nv_bfloat16* Y, int T, cudaStream_t stream) {
         if (W.is_nvfp4) {
-            kernels::launch_nvfp4_dense_linear(
-                X, reinterpret_cast<const uint64_t*>(W.q4), W.s1, W.s2, Y, T, W.N, W.K, stream,
-                nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+            if (T <= kernels::kDFlash2MaxBlockSize) {
+                kernels::launch_dflash2_nvfp4_linear(
+                    X, reinterpret_cast<const uint64_t*>(W.q4), W.s1, W.s2, Y, T, W.N, W.K, stream);
+            } else {
+                kernels::launch_nvfp4_dense_linear(
+                    X, reinterpret_cast<const uint64_t*>(W.q4), W.s1, W.s2, Y, T, W.N, W.K, stream,
+                    nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+            }
         } else if (T <= kernels::kDFlash2MaxBlockSize) {
             kernels::launch_dflash2_bf16_linear_b16(X, W.bf16_w, Y, T, W.N, W.K, stream);
         } else {
@@ -3067,9 +2948,14 @@ private:
         if (qkv_W.is_nvfp4) {
             const uint8_t* q4_kv = qkv_W.q4 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K >> 1);
             const uint8_t* s1_kv = qkv_W.s1 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K >> 4);
-            kernels::launch_nvfp4_dense_linear(
-                X, reinterpret_cast<const uint64_t*>(q4_kv), s1_kv, qkv_W.s2, Y, T, c_kv, qkv_W.K, stream,
-                nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+            if (T <= kernels::kDFlash2MaxBlockSize) {
+                kernels::launch_dflash2_nvfp4_linear(
+                    X, reinterpret_cast<const uint64_t*>(q4_kv), s1_kv, qkv_W.s2, Y, T, c_kv, qkv_W.K, stream);
+            } else {
+                kernels::launch_nvfp4_dense_linear(
+                    X, reinterpret_cast<const uint64_t*>(q4_kv), s1_kv, qkv_W.s2, Y, T, c_kv, qkv_W.K, stream,
+                    nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+            }
         } else {
             const __nv_bfloat16* w_kv = qkv_W.bf16_w + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K);
             if (T <= kernels::kDFlash2MaxBlockSize) {
@@ -3314,15 +3200,12 @@ private:
                 const float attn_scale = 0.0625f;
                 if (kv_mode_ == KvMode::K4V4) {
                     if (T <= 16) {
-                        const int n_splits = kNopeMqaDecodeSplits;
-                        const NopeMqaDecodeScratch sc =
-                            nope_mqa_bind_decode_scratch(d_qsa_dec_scratch_, T, qsa_hq_, qsa_d_, n_splits);
-                        nemo_local::nemo_k4v4_attn_split_kernel<<<dim3(n_splits, T), 512, 0, stream>>>(
+                        // Wave N3 Lever N3-G: 128-split BK=16 K4V4 decode + SMEM combine + PDL!
+                        nope_mqa_decode_k4v4<__half, __half>(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_, n_splits,
-                            sc.part_m, sc.part_l, sc.part_o, T, qsa_hq_, attn_scale);
-                        nope_mqa_decode_combine_kernel<__half><<<dim3(qsa_hq_, T), 256, 0, stream>>>(
-                            sc.part_m, sc.part_l, sc.part_o, d_qsa_o_, T, qsa_hq_, n_splits);
+                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
+                            d_qsa_dec_scratch_, d_qsa_o_,
+                            T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream);
                     } else {
                         // Lever #9: Tensor-Core K4V4 prefill (supports arbitrary 1 <= Hq <= 16, zero scratch!)
                         nope_mqa_prefill_k4v4<__half, __half>(
@@ -3474,21 +3357,69 @@ private:
         if (!drafter_enabled_ || T <= 0) return;
         const int H_d   = dflash_cfg_.H;
         const int Hkv_d = dflash_cfg_.Hkv;
+        const int c_q   = dflash_cfg_.Hq * dflash_cfg_.D;
+        const int c_kv  = 2 * Hkv_d * dflash_cfg_.D;
 
         run_dflash2_linear(d_tap_buf_, dflash_fc_, d_ctx_proj_, T, stream);
-        kernels::launch_rmsnorm_bf16_f32w(
+        kernels::launch_dflash2_rmsnorm_bf16_f32w(
             d_ctx_proj_, dflash_hidden_norm_, d_ctx_proj_,
             T, H_d, dflash_cfg_.rms_norm_eps, stream);
 
-        for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
-            const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
-            run_dflash2_linear_kv_slice(d_ctx_proj_, DL.qkv, d_ctx_kv_, T, stream);
-            kernels::launch_dflash2_ctx_kv_prep_ring(
-                d_ctx_kv_, DL.k_norm_w, pos_ids_dev,
-                dflash_k_rings_[static_cast<size_t>(l)],
-                dflash_v_rings_[static_cast<size_t>(l)],
-                T, Hkv_d, DL.window, dflash_cfg_.rope_theta, dflash_cfg_.rms_norm_eps,
-                stream, DL.ring_cap, DL.apply_rope);
+        const bool can_batch = (T <= dflash_cfg_.block_size) &&
+                               (dflash_cfg_.n_layers > 0) &&
+                               (dflash_cfg_.n_layers <= kernels::kDFlash2MaxLayers);
+        if (can_batch) {
+            bool all_nvfp4 = true;
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                if (!dflash_layers_[static_cast<size_t>(l)].qkv.is_nvfp4) {
+                    all_nvfp4 = false;
+                    break;
+                }
+            }
+            if (all_nvfp4) {
+                kernels::DFlash2Nvfp4KvSliceBatchDesc kv_desc{};
+                kv_desc.n_layers = dflash_cfg_.n_layers;
+                for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                    const DFlash2LinearW& qkv = dflash_layers_[static_cast<size_t>(l)].qkv;
+                    kv_desc.W_q4[l] = reinterpret_cast<const uint64_t*>(
+                        qkv.q4 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv.K >> 1));
+                    kv_desc.W_s1[l] = qkv.s1 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv.K >> 4);
+                    kv_desc.W_s2[l] = qkv.s2;
+                }
+                kernels::launch_dflash2_nvfp4_batched_kv_slice(
+                    d_ctx_proj_, kv_desc, d_ctx_kv_, T, c_kv, H_d, stream);
+            } else {
+                for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                    const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                    __nv_bfloat16* y_l = d_ctx_kv_ + static_cast<size_t>(l) * static_cast<size_t>(T) * c_kv;
+                    run_dflash2_linear_kv_slice(d_ctx_proj_, DL.qkv, y_l, T, stream);
+                }
+            }
+
+            kernels::DFlash2CtxKvRingBatchDesc ring_desc{};
+            ring_desc.n_layers = dflash_cfg_.n_layers;
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                ring_desc.k_norm_w[l]   = DL.k_norm_w;
+                ring_desc.K_ring[l]     = dflash_k_rings_[static_cast<size_t>(l)];
+                ring_desc.V_ring[l]     = dflash_v_rings_[static_cast<size_t>(l)];
+                ring_desc.rcap[l]       = DL.ring_cap;
+                ring_desc.apply_rope[l] = DL.apply_rope ? 1u : 0u;
+            }
+            kernels::launch_dflash2_ctx_kv_prep_ring_batched(
+                d_ctx_kv_, ring_desc, pos_ids_dev,
+                T, Hkv_d, dflash_cfg_.rope_theta, dflash_cfg_.rms_norm_eps, stream);
+        } else {
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                run_dflash2_linear_kv_slice(d_ctx_proj_, DL.qkv, d_ctx_kv_, T, stream);
+                kernels::launch_dflash2_ctx_kv_prep_ring(
+                    d_ctx_kv_, DL.k_norm_w, pos_ids_dev,
+                    dflash_k_rings_[static_cast<size_t>(l)],
+                    dflash_v_rings_[static_cast<size_t>(l)],
+                    T, Hkv_d, DL.window, dflash_cfg_.rope_theta, dflash_cfg_.rms_norm_eps,
+                    stream, DL.ring_cap, DL.apply_rope);
+            }
         }
     }
 
@@ -3517,7 +3448,7 @@ private:
 
         // 2) 5L Draft Decoder (4x SWA W=4096 + 1x FULL NoPE, K_conv=4 grouped dynamic conv)
         if (dflash_cfg_.n_layers > 0) {
-            kernels::launch_rmsnorm_bf16_f32w(
+            kernels::launch_dflash2_rmsnorm_bf16_f32w(
                 d_draft_h_, dflash_layers_[0].input_norm_w, d_draft_norm_,
                 B, H_d, dflash_cfg_.rms_norm_eps, stream);
         }
@@ -3557,8 +3488,15 @@ private:
                 d_draft_norm_, DL.mlp_conv_base, d_draft_delta_, d_draft_conv_out_,
                 B, H_d, dflash_cfg_.conv_group_size, /*side=*/0, stream, K_conv);
 
-            run_dflash2_linear(d_draft_conv_out_, DL.gate_up, d_draft_gu_, B, stream);
-            kernels::launch_swiglu_packed_bf16(d_draft_gu_, d_draft_act_, B, I_d, stream);
+            if (DL.gate_up.is_nvfp4 && H_d >= 256 && ((H_d & 255) == 0)) {
+                kernels::launch_dflash2_nvfp4_gate_up_swiglu(
+                    d_draft_conv_out_,
+                    reinterpret_cast<const uint64_t*>(DL.gate_up.q4), DL.gate_up.s1, DL.gate_up.s2,
+                    d_draft_act_, B, I_d, H_d, stream);
+            } else {
+                run_dflash2_linear(d_draft_conv_out_, DL.gate_up, d_draft_gu_, B, stream);
+                kernels::launch_swiglu_packed_bf16(d_draft_gu_, d_draft_act_, B, I_d, stream);
+            }
             run_dflash2_linear(d_draft_act_, DL.down_proj, d_draft_sub_out_, B, stream);
 
             const bool is_last = (l + 1 == dflash_cfg_.n_layers);
@@ -3573,7 +3511,7 @@ private:
         }
 
         if (dflash_cfg_.n_layers == 0) {
-            kernels::launch_rmsnorm_bf16_f32w(
+            kernels::launch_dflash2_rmsnorm_bf16_f32w(
                 d_draft_h_ + H_d, dflash_final_norm_, d_draft_norm_,
                 S, H_d, dflash_cfg_.rms_norm_eps, stream);
         }
@@ -5125,7 +5063,6 @@ private:
     int32_t* d_iota_slots_ = nullptr;
     __half*  d_moe_lat_in_ = nullptr;
     __half*  d_moe_lat_out_ = nullptr;
-    __half*  d_moe_w1_xhad_ = nullptr;
     __half*  d_moe_w2_xhad_ = nullptr;
     int      moe_w2_xhad_slots_ = 0;
     __half*  d_moe_w1_out_ = nullptr;
