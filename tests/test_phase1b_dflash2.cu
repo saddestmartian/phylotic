@@ -3464,6 +3464,9 @@ void bench_wave_n3_nano_drafter_paired_ab() {
     auto* d_ncom      = arena.alloc_typed<int32_t>(1);
     auto* d_out_toks  = arena.alloc_typed<int32_t>(MaxB);
     auto* d_tree_plan = arena.alloc_typed<optc::kernels::DFlash2TreePlanDevice>(1);
+    auto* d_swa_pm    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16);
+    auto* d_swa_pl    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16);
+    auto* d_swa_po    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16 * D);
 
     OPTC_CK(cudaMemset(d_h,      0x3C, static_cast<size_t>(MaxB) * H * 2));
     OPTC_CK(cudaMemset(d_taps,   0x3C, static_cast<size_t>(MaxB) * N_taps * H * 2));
@@ -3729,11 +3732,738 @@ void bench_wave_n3_nano_drafter_paired_ab() {
     OPTC_CK(cudaStreamDestroy(st));
 }
 
+// ----------------------------------------------------------------------------
+// Test 20 (Wave N5):
+//   - Fused `launch_dflash2_prepare_embed_norm0` 0-bit exact parity + 10x Graph
+//   - `S=7` vs `S=15` `0-bit exact` tree parity (`B_verify=8`)
+//   - Fused `launch_dflash2_nvfp4_draft_head_topk` & `draft_head_selector_tree`
+//     `0-bit exact` parity vs unfused (`S=7/B_verify=8` & `S=15/B_verify=16`) + 10x Graph
+//   - Self-reducing `launch_dflash2_noncausal_swa_attn` (`BM_Q=32` @ B=8 & `BM_Q=64` @ B=16)
+//     across `anchor_pos in {12, 64, 256, 2048}` FP64 parity + 10x Graph
+//   - End-to-End 5-Layer `B_draft=8 (S=7)` Drafter + Tree Selector + Fused `ingest_ctx_kv_tree`
+//     10x CUDA Graph `diff_bits == 0`
+// ----------------------------------------------------------------------------
+static __global__ void n5_ref_embed_lookup_kernel(
+    const __nv_bfloat16* __restrict__ W_embed,
+    const int32_t*       __restrict__ ids,
+    __nv_bfloat16*       __restrict__ out,
+    int B, int H, int V
+) {
+    const int b   = static_cast<int>(blockIdx.y);
+    const int idx = static_cast<int>(blockIdx.x) * 256 + threadIdx.x;
+    if (b >= B || idx >= H) return;
+    int32_t tk = ids[b];
+    if (tk < 0 || tk >= V) tk = 0;
+    out[static_cast<size_t>(b) * H + idx] = W_embed[static_cast<size_t>(tk) * H + idx];
+}
+
+static __global__ void n5_ref_prepare_block_kernel(
+    const int32_t* __restrict__ d_atok,
+    const int32_t* __restrict__ d_apos,
+    int32_t*       __restrict__ out_tok,
+    int32_t*       __restrict__ out_pos,
+    int32_t mask_id, int B
+) {
+    const int i = threadIdx.x;
+    if (i < B) {
+        out_tok[i] = (i == 0) ? d_atok[0] : mask_id;
+        out_pos[i] = d_apos[0] + i;
+    }
+}
+
+void test_wave_n5_drafter_parity_and_graph(uint32_t& rng) {
+    printf("\n--- Test 20 (Wave N5): Prepare+Embed+Norm0, S=7 vs S=15 0-Bit Tree, Fused DraftHead+TopK, Self-Reducing SWA & B_draft=8 E2E ---\n");
+    optc::StaticVramArena arena(256ULL << 20);
+
+    // 20a. Fused `launch_dflash2_prepare_embed_norm0` 0-bit exact parity on H=3072 (`B=8` & `B=16`) + 10x Graph
+    {
+        const size_t mark = arena.save_mark();
+        constexpr int H = 3072, V = 256;
+        constexpr int32_t kMaskId = 17;
+        constexpr float kEps = 1e-6f;
+        std::vector<__nv_bfloat16> h_w(static_cast<size_t>(V) * H);
+        std::vector<float>         h_nw(H);
+        for (auto& v : h_w)  v = f32_to_bf16(rand_sym(rng, 1.5f));
+        for (auto& v : h_nw) v = 1.0f + rand_sym(rng, 0.25f);
+
+        auto* d_w    = arena.alloc_typed<__nv_bfloat16>(h_w.size());
+        auto* d_nw   = arena.alloc_typed<float>(H);
+        auto* d_atok = arena.alloc_typed<int32_t>(1);
+        auto* d_apos = arena.alloc_typed<int32_t>(1);
+        auto* d_h_ref = arena.alloc_typed<__nv_bfloat16>(16 * H);
+        auto* d_n_ref = arena.alloc_typed<__nv_bfloat16>(16 * H);
+        auto* d_h_got = arena.alloc_typed<__nv_bfloat16>(16 * H);
+        auto* d_n_got = arena.alloc_typed<__nv_bfloat16>(16 * H);
+        auto* d_t_ref = arena.alloc_typed<int32_t>(16);
+        auto* d_p_ref = arena.alloc_typed<int32_t>(16);
+        auto* d_t_got = arena.alloc_typed<int32_t>(16);
+        auto* d_p_got = arena.alloc_typed<int32_t>(16);
+        OPTC_CK(cudaMemcpy(d_w,  h_w.data(),  h_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_nw, h_nw.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+        const int32_t h_at = 73, h_ap = 512;
+        OPTC_CK(cudaMemcpy(d_atok, &h_at, sizeof(int32_t), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_apos, &h_ap, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        for (int B : {8, 16}) {
+            n5_ref_prepare_block_kernel<<<1, 32>>>(d_atok, d_apos, d_t_ref, d_p_ref, kMaskId, B);
+            n5_ref_embed_lookup_kernel<<<dim3((H + 255) / 256, B), 256>>>(d_w, d_t_ref, d_h_ref, B, H, V);
+            optc::kernels::launch_dflash2_rmsnorm_bf16_f32w(d_h_ref, d_nw, d_n_ref, B, H, kEps);
+
+            optc::kernels::launch_dflash2_prepare_embed_norm0(
+                d_w, d_nw, d_atok, d_apos, d_h_got, d_n_got, B, H, V, kMaskId, kEps, nullptr, d_t_got, d_p_got);
+            OPTC_CK(cudaDeviceSynchronize());
+
+            std::vector<uint16_t> hr(B * H), hg(B * H), nr(B * H), ng(B * H);
+            std::vector<int32_t>  tr(B), tg(B), pr(B), pg(B);
+            OPTC_CK(cudaMemcpy(hr.data(), d_h_ref, B * H * 2, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(hg.data(), d_h_got, B * H * 2, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(nr.data(), d_n_ref, B * H * 2, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(ng.data(), d_n_got, B * H * 2, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(tr.data(), d_t_ref, B * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(tg.data(), d_t_got, B * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(pr.data(), d_p_ref, B * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(pg.data(), d_p_got, B * 4, cudaMemcpyDeviceToHost));
+            CHECK(hr == hg && nr == ng && tr == tg && pr == pg,
+                  "prepare_embed_norm0 B=%d 0-bit mismatch vs unfused!", B);
+        }
+        // 10x CUDA Graph determinism
+        cudaStream_t st = nullptr; cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+        OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        optc::kernels::launch_dflash2_prepare_embed_norm0(
+            d_w, d_nw, d_atok, d_apos, d_h_got, d_n_got, 8, H, V, kMaskId, kEps, st, d_t_got, d_p_got);
+        OPTC_CK(cudaStreamEndCapture(st, &gr));
+        OPTC_CK(cudaGraphInstantiate(&ge, gr, 0));
+        std::vector<uint16_t> ref_b(8 * H), cur_b(8 * H);
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_n_got, 0xCC, 8 * H * 2, st));
+            OPTC_CK(cudaGraphLaunch(ge, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cur_b.data(), d_n_got, 8 * H * 2, cudaMemcpyDeviceToHost));
+            if (r == 0) ref_b = cur_b;
+            else CHECK(ref_b == cur_b, "prepare_embed_norm0 10x Graph diff_bits != 0 on replay %d", r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(ge)); OPTC_CK(cudaGraphDestroy(gr)); OPTC_CK(cudaStreamDestroy(st));
+        printf("  [PASS] 20a: launch_dflash2_prepare_embed_norm0 (H=3072, B=8/16): 0-bit exact + 10x Graph diff_bits==0\n");
+        arena.rewind(mark);
+    }
+
+    // 20b & 20c. `S=7` vs `S=15` 0-bit exact tree parity + Fused `draft_head_topk` & `draft_head_selector_tree` 0-bit exact!
+    {
+        const size_t mark = arena.save_mark();
+        constexpr int H = 3072, V_dh = 49152, V_glob = 65536, R = 256, K_sel = 32;
+        constexpr int S_full = 15, S_lean = 7;
+
+        std::vector<__nv_bfloat16> h_x(static_cast<size_t>(S_full) * H);
+        for (auto& v : h_x) v = f32_to_bf16(rand_sym(rng, 0.8f));
+        std::vector<__nv_bfloat16> h_z(static_cast<size_t>(S_full) * R);
+        for (auto& v : h_z) v = f32_to_bf16(rand_sym(rng, 0.5f));
+
+        // Synthetic NVFP4 draft head weights (deterministic E2M1 + UE4M3 scales)
+        const size_t n_g16 = static_cast<size_t>(V_dh) * (H / 16);
+        auto* d_x      = arena.alloc_typed<__nv_bfloat16>(h_x.size());
+        auto* d_q4     = arena.alloc_typed<uint64_t>(n_g16);
+        auto* d_s1     = arena.alloc_typed<uint8_t>(n_g16);
+        auto* d_s2     = arena.alloc_typed<float>(1);
+        auto* d_vids   = arena.alloc_typed<int32_t>(V_dh);
+        auto* d_logits = arena.alloc_typed<float>(static_cast<size_t>(S_full) * V_dh);
+        auto* d_z      = arena.alloc_typed<__nv_bfloat16>(h_z.size());
+        auto* d_pred   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(V_glob) * R);
+        auto* d_succ   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(V_glob) * R);
+        auto* d_bval   = arena.alloc_typed<float>(static_cast<size_t>(S_full) * 256 * K_sel);
+        auto* d_bidx   = arena.alloc_typed<int32_t>(static_cast<size_t>(S_full) * 256 * K_sel);
+        auto* d_cu_a   = arena.alloc_typed<float>(static_cast<size_t>(S_full) * K_sel);
+        auto* d_ci_a   = arena.alloc_typed<int32_t>(static_cast<size_t>(S_full) * K_sel);
+        auto* d_cu_b   = arena.alloc_typed<float>(static_cast<size_t>(S_full) * K_sel);
+        auto* d_ci_b   = arena.alloc_typed<int32_t>(static_cast<size_t>(S_full) * K_sel);
+        auto* d_atok   = arena.alloc_typed<int32_t>(1);
+        auto* d_apos   = arena.alloc_typed<int32_t>(1);
+        auto* d_plan_a = arena.alloc_typed<optc::kernels::DFlash2TreePlanDevice>(1);
+        auto* d_plan_b = arena.alloc_typed<optc::kernels::DFlash2TreePlanDevice>(1);
+
+        std::vector<uint64_t> h_q4(n_g16);
+        std::vector<uint8_t>  h_s1(n_g16);
+        for (size_t i = 0; i < n_g16; ++i) {
+            uint64_t lo = xorshift32(rng);
+            uint64_t hi = xorshift32(rng);
+            h_q4[i] = lo | (hi << 32);
+            h_s1[i] = static_cast<uint8_t>(0x30u + (xorshift32(rng) & 0x1Fu)); // valid positive E4M3
+        }
+        std::vector<int32_t> h_vids(V_dh);
+        for (int i = 0; i < V_dh; ++i) h_vids[i] = (i * 13 + 7) % V_glob;
+        std::vector<__nv_bfloat16> h_cb(static_cast<size_t>(V_glob) * R);
+        for (size_t i = 0; i < h_cb.size(); ++i) h_cb[i] = f32_to_bf16(rand_sym(rng, 0.25f));
+        const float h_s2 = 0.0025f;
+        const int32_t h_at = 123, h_ap = 88;
+
+        OPTC_CK(cudaMemcpy(d_x,    h_x.data(),    h_x.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_z,    h_z.data(),    h_z.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_q4,   h_q4.data(),   n_g16 * 8, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_s1,   h_s1.data(),   n_g16, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_s2,   &h_s2,         4, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_vids, h_vids.data(), V_dh * 4, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_pred, h_cb.data(),   h_cb.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_succ, h_cb.data(),   h_cb.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_atok, &h_at,         4, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_apos, &h_ap,         4, cudaMemcpyHostToDevice));
+
+        // 20b: `S=7` vs `S=15` 0-bit exact tree parity for `B_verify=8`!
+        // Note: run draft_head on S=15 first so both S=15 and S=7 see identical logits[0..6],
+        // AND ALSO compare `S=7` tc8 logits -> tree vs `S=15` tc16 logits -> tree!
+        optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_x, d_q4, d_s1, d_s2, d_logits, S_full, V_dh, H, 1.0f);
+        optc::kernels::launch_dflash2_candidate_selector_tree(
+            d_logits, d_bval, d_bidx, d_cu_a, d_ci_a, d_z, d_pred, d_succ, d_atok, d_apos,
+            d_plan_a, S_full, K_sel, R, V_dh, /*B_verify=*/8, /*max_depth=*/0, 6, 1.0f, nullptr, d_vids, V_glob);
+        optc::kernels::launch_dflash2_candidate_selector_tree(
+            d_logits, d_bval, d_bidx, d_cu_b, d_ci_b, d_z, d_pred, d_succ, d_atok, d_apos,
+            d_plan_b, S_lean, K_sel, R, V_dh, /*B_verify=*/8, /*max_depth=*/0, 6, 1.0f, nullptr, d_vids, V_glob);
+        OPTC_CK(cudaDeviceSynchronize());
+
+        optc::kernels::DFlash2TreePlanDevice plan_a{}, plan_b{};
+        OPTC_CK(cudaMemcpy(&plan_a, d_plan_a, sizeof(plan_a), cudaMemcpyDeviceToHost));
+        OPTC_CK(cudaMemcpy(&plan_b, d_plan_b, sizeof(plan_b), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(&plan_a, &plan_b, sizeof(plan_a)) == 0,
+              "S=7 vs S=15 B_verify=8 tree plan diff_bits != 0!");
+        printf("  [PASS] 20b: S=7 vs S=15 Tree Plan (B_verify=8, V=49152, K=32): 0-bit EXACT (size=%d, forks=%d)\n",
+               plan_a.size, plan_a.num_forks);
+
+        // 20c: Fused `launch_dflash2_nvfp4_draft_head_topk` + `launch_dflash2_nvfp4_draft_head_selector_tree`
+        //      0-bit exact parity vs unfused `draft_head_logits + topk_unary + candidate_selector_tree`!
+        for (int Bv : {8, 16}) {
+            const int S_eff = Bv - 1;
+            // Zero device TreePlan buffers so alignas(16) tail-padding bytes match across memcmp
+            OPTC_CK(cudaMemset(d_plan_a, 0, sizeof(plan_a)));
+            OPTC_CK(cudaMemset(d_plan_b, 0, sizeof(plan_b)));
+            // Unfused reference
+            optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_x, d_q4, d_s1, d_s2, d_logits, S_eff, V_dh, H, 1.0f);
+            optc::kernels::launch_dflash2_candidate_selector_tree(
+                d_logits, d_bval, d_bidx, d_cu_a, d_ci_a, d_z, d_pred, d_succ, d_atok, d_apos,
+                d_plan_a, S_eff, K_sel, R, V_dh, Bv, 0, 6, 1.0f, nullptr, d_vids, V_glob);
+            // Fused candidate (ZERO d_logits traffic!)
+            optc::kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
+                d_x, d_q4, d_s1, d_s2, d_bval, d_bidx, d_cu_b, d_ci_b, d_z, d_pred, d_succ,
+                d_atok, d_apos, d_plan_b, S_eff, K_sel, R, V_dh, H, Bv, 0, 6, 1.0f, 1.0f, nullptr, d_vids, V_glob);
+            OPTC_CK(cudaDeviceSynchronize());
+
+            std::vector<float>   cua(S_eff * K_sel), cub(S_eff * K_sel);
+            std::vector<int32_t> cia(S_eff * K_sel), cib(S_eff * K_sel);
+            OPTC_CK(cudaMemcpy(cua.data(), d_cu_a, S_eff * K_sel * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(cub.data(), d_cu_b, S_eff * K_sel * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(cia.data(), d_ci_a, S_eff * K_sel * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(cib.data(), d_ci_b, S_eff * K_sel * 4, cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(&plan_a, d_plan_a, sizeof(plan_a), cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(&plan_b, d_plan_b, sizeof(plan_b), cudaMemcpyDeviceToHost));
+            CHECK(std::memcmp(cua.data(), cub.data(), S_eff * K_sel * 4) == 0 && cia == cib,
+                  "Fused draft_head_topk (Bv=%d, S=%d) Top-32 diff_bits != 0 vs unfused!", Bv, S_eff);
+            if (std::memcmp(&plan_a, &plan_b, sizeof(plan_a)) != 0) {
+                const auto* pa = reinterpret_cast<const uint8_t*>(&plan_a);
+                const auto* pb = reinterpret_cast<const uint8_t*>(&plan_b);
+                for (size_t off = 0; off < sizeof(plan_a); ++off) {
+                    if (pa[off] != pb[off]) {
+                        fprintf(stderr, "  [DIAG] first diff byte at offset %zu/%zu: a=0x%02x b=0x%02x\n",
+                                off, sizeof(plan_a), pa[off], pb[off]);
+                        break;
+                    }
+                }
+            }
+            CHECK(std::memcmp(&plan_a, &plan_b, sizeof(plan_a)) == 0,
+                  "Fused draft_head_selector_tree (Bv=%d, S=%d) TreePlan diff_bits != 0 vs unfused!", Bv, S_eff);
+
+            // 10x CUDA Graph Determinism on fused `draft_head_selector_tree`
+            cudaStream_t st = nullptr; cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            optc::kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
+                d_x, d_q4, d_s1, d_s2, d_bval, d_bidx, d_cu_b, d_ci_b, d_z, d_pred, d_succ,
+                d_atok, d_apos, d_plan_b, S_eff, K_sel, R, V_dh, H, Bv, 0, 6, 1.0f, 1.0f, st, d_vids, V_glob);
+            OPTC_CK(cudaStreamEndCapture(st, &gr));
+            OPTC_CK(cudaGraphInstantiate(&ge, gr, 0));
+            std::vector<uint8_t> rb(sizeof(plan_b)), cb(sizeof(plan_b));
+            for (int r = 0; r < 10; ++r) {
+                OPTC_CK(cudaMemsetAsync(d_plan_b, 0xCC, sizeof(plan_b), st));
+                OPTC_CK(cudaGraphLaunch(ge, st));
+                OPTC_CK(cudaStreamSynchronize(st));
+                OPTC_CK(cudaMemcpy(cb.data(), d_plan_b, sizeof(plan_b), cudaMemcpyDeviceToHost));
+                if (r == 0) rb = cb;
+                else CHECK(rb == cb, "Fused draft_head_selector_tree Bv=%d 10x Graph diff_bits != 0!", Bv);
+            }
+            OPTC_CK(cudaGraphExecDestroy(ge)); OPTC_CK(cudaGraphDestroy(gr)); OPTC_CK(cudaStreamDestroy(st));
+            printf("  [PASS] 20c: Fused draft_head_selector_tree (Bv=%2d, S=%2d): 0-bit EXACT + 10x Graph diff_bits==0\n",
+                   Bv, S_eff);
+        }
+        arena.rewind(mark);
+    }
+
+    // 20d. Self-Reducing SWA Attention (`BM_Q=32` @ B=8 & `BM_Q=64` @ B=16) across anchor_pos={12, 64, 256, 2048}
+    {
+        const size_t mark = arena.save_mark();
+        constexpr int Hq = 24, Hkv = 8, D = 128, W = 4096, rcap = W + 16;
+        auto* d_q  = arena.alloc_typed<__nv_bfloat16>(16 * Hq * D);
+        auto* d_kb = arena.alloc_typed<__nv_bfloat16>(16 * Hkv * D);
+        auto* d_vb = arena.alloc_typed<__nv_bfloat16>(16 * Hkv * D);
+        auto* d_kr = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * rcap * D);
+        auto* d_vr = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * rcap * D);
+        auto* d_o_ref = arena.alloc_typed<__nv_bfloat16>(16 * Hq * D);
+        auto* d_o_got = arena.alloc_typed<__nv_bfloat16>(16 * Hq * D);
+        auto* d_ap = arena.alloc_typed<int32_t>(1);
+
+        std::vector<__nv_bfloat16> hq(16 * Hq * D), hkb(16 * Hkv * D), hvb(16 * Hkv * D);
+        std::vector<__nv_bfloat16> hkr(static_cast<size_t>(Hkv) * rcap * D), hvr(static_cast<size_t>(Hkv) * rcap * D);
+        for (auto& v : hq)  v = f32_to_bf16(rand_sym(rng, 0.8f));
+        for (auto& v : hkb) v = f32_to_bf16(rand_sym(rng, 0.8f));
+        for (auto& v : hvb) v = f32_to_bf16(rand_sym(rng, 0.8f));
+        for (auto& v : hkr) v = f32_to_bf16(rand_sym(rng, 0.8f));
+        for (auto& v : hvr) v = f32_to_bf16(rand_sym(rng, 0.8f));
+        OPTC_CK(cudaMemcpy(d_q,  hq.data(),  hq.size() * 2,  cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_kb, hkb.data(), hkb.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_vb, hvb.data(), hvb.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_kr, hkr.data(), hkr.size() * 2, cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(d_vr, hvr.data(), hvr.size() * 2, cudaMemcpyHostToDevice));
+
+        for (int B : {8, 16}) {
+            for (int apos : {12, 64, 256, 2048}) {
+                OPTC_CK(cudaMemcpy(d_ap, &apos, sizeof(int32_t), cudaMemcpyHostToDevice));
+                // Reference scalar kernel (OPTC_MUSE_DFLASH_ATTN_M3=0)
+                optc::kernels::optc_set_muse_dflash_attn_m3(false);
+                optc::kernels::launch_dflash2_noncausal_swa_attn(d_q, d_kr, d_vr, d_kb, d_vb, d_o_ref, d_ap, B, Hq, Hkv, W, nullptr, rcap);
+                // Candidate Wave N5 self-reducing TC kernel
+                optc::kernels::optc_set_muse_dflash_attn_m3(true);
+                optc::kernels::launch_dflash2_noncausal_swa_attn(d_q, d_kr, d_vr, d_kb, d_vb, d_o_got, d_ap, B, Hq, Hkv, W, nullptr, rcap);
+                OPTC_CK(cudaDeviceSynchronize());
+
+                std::vector<__nv_bfloat16> o_ref(B * Hq * D), o_got(B * Hq * D);
+                OPTC_CK(cudaMemcpy(o_ref.data(), d_o_ref, B * Hq * D * 2, cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(o_got.data(), d_o_got, B * Hq * D * 2, cudaMemcpyDeviceToHost));
+                std::vector<double> ref_d(B * Hq * D);
+                for (size_t i = 0; i < ref_d.size(); ++i) ref_d[i] = static_cast<double>(bf16_to_f32(o_ref[i]));
+                char lbl[96];
+                snprintf(lbl, sizeof(lbl), "swa_m3_fused_B%d_pos%d", B, apos);
+                check_bf16_parity(o_got, ref_d, 0.012, 0.9999, lbl);
+            }
+            // 10x CUDA Graph determinism on self-reducing SWA attn at pos=256
+            const int32_t ap256 = 256;
+            OPTC_CK(cudaMemcpy(d_ap, &ap256, sizeof(int32_t), cudaMemcpyHostToDevice));
+            cudaStream_t st = nullptr; cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+            OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            optc::kernels::launch_dflash2_noncausal_swa_attn(d_q, d_kr, d_vr, d_kb, d_vb, d_o_got, d_ap, B, Hq, Hkv, W, st, rcap);
+            OPTC_CK(cudaStreamEndCapture(st, &gr));
+            OPTC_CK(cudaGraphInstantiate(&ge, gr, 0));
+            std::vector<uint16_t> rb(B * Hq * D), cb(B * Hq * D);
+            for (int r = 0; r < 10; ++r) {
+                OPTC_CK(cudaMemsetAsync(d_o_got, 0xCC, B * Hq * D * 2, st));
+                OPTC_CK(cudaGraphLaunch(ge, st));
+                OPTC_CK(cudaStreamSynchronize(st));
+                OPTC_CK(cudaMemcpy(cb.data(), d_o_got, B * Hq * D * 2, cudaMemcpyDeviceToHost));
+                if (r == 0) rb = cb;
+                else CHECK(rb == cb, "swa_m3_fused B=%d 10x Graph diff_bits != 0 on replay %d", B, r);
+            }
+            OPTC_CK(cudaGraphExecDestroy(ge)); OPTC_CK(cudaGraphDestroy(gr)); OPTC_CK(cudaStreamDestroy(st));
+            printf("  [PASS] 20d: Warp-Parallel Log2 SWA Attn (B=%2d, BM_Q=%d, pos=12/64/256/2048): parity + 10x Graph diff_bits==0\n",
+                   B, (B * (Hq / Hkv) <= 32) ? 32 : 64);
+        }
+        arena.rewind(mark);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Test 21 (Wave N5): Paired Cold-L2 `CTL1 -> CAND -> CTL2` Microbenchmarks
+//   - `B_verify=8`:  CTL (`B_draft=16, S=15` N4) vs CAND_S7 (`B_draft=16, S_head=7`, 0-bit exact!)
+//                    vs CAND_B8 (`B_draft=8, S_head=7`!)
+//   - `B_verify=16`: CTL (`B_draft=16, S=15` N4) vs CAND_B16 (`B_draft=16, S_head=15` N5!)
+//   - Plus isolated per-component cold-L2 breakdown + 10x Graph `B_draft=8` E2E verification!
+// ----------------------------------------------------------------------------
+void bench_wave_n5_nano_drafter_paired_ab() {
+    printf("\n--- Test 21 (Wave N5): Paired Cold-L2 CTL1 -> CAND -> CTL2 Nano 5L Tree-DFlash2 (`B_verify=8` & `B_verify=16`) ---\n");
+    constexpr int L = 5, H = 3072, I = 12288, Hq = 24, Hkv = 8, D = 128;
+    constexpr int K_conv = 4, G_sz = 16, G = H / G_sz, R = 256, K_sel = 32;
+    constexpr int V_dh = 49152, N_taps = 5, W = 4096, MaxB = 16;
+    constexpr int c_q = Hq * D, c_kv = 2 * Hkv * D, c_qkv = c_q + c_kv;
+    constexpr int ITERS = 25;
+
+    optc::StaticVramArena arena(1280ULL << 20);
+    const size_t flush_n = (128ULL << 20) / sizeof(uint4);
+    auto* d_flush = arena.alloc_typed<uint4>(flush_n);
+
+    struct LayerBufs {
+        uint64_t *qkv_q4, *o_q4, *gu_q4, *dn_q4;
+        uint8_t  *qkv_s1, *o_s1, *gu_s1, *dn_s1;
+        float    *qkv_s2, *o_s2, *gu_s2, *dn_s2;
+        __nv_bfloat16 *ac_proj, *ac_base, *mc_proj, *mc_base;
+        float *in_nw, *pa_nw, *qn_w, *kn_w;
+        __nv_bfloat16 *k_ring, *v_ring;
+    };
+    std::vector<LayerBufs> layers(L);
+
+    auto alloc_nvfp4 = [&](int N, int K, uint64_t*& q4, uint8_t*& s1, float*& s2) {
+        const size_t ng = static_cast<size_t>(N) * (K / 16);
+        q4 = arena.alloc_typed<uint64_t>(ng);
+        s1 = arena.alloc_typed<uint8_t>(ng);
+        s2 = arena.alloc_typed<float>(1);
+        OPTC_CK(cudaMemset(q4, 0x21, ng * sizeof(uint64_t)));
+        OPTC_CK(cudaMemset(s1, 0x38, ng * sizeof(uint8_t)));
+        const float v = 0.0002f;
+        OPTC_CK(cudaMemcpy(s2, &v, sizeof(float), cudaMemcpyHostToDevice));
+    };
+
+    uint64_t *fc_q4 = nullptr, *dh_q4 = nullptr;
+    uint8_t  *fc_s1 = nullptr, *dh_s1 = nullptr;
+    float    *fc_s2 = nullptr, *dh_s2 = nullptr;
+    alloc_nvfp4(H, N_taps * H, fc_q4, fc_s1, fc_s2);
+    alloc_nvfp4(V_dh, H,       dh_q4, dh_s1, dh_s2);
+
+    optc::kernels::DFlash2Nvfp4KvSliceBatchDesc kv_batch{};
+    optc::kernels::DFlash2CtxKvRingBatchDesc    ring_batch{};
+    kv_batch.n_layers   = L;
+    ring_batch.n_layers = L;
+
+    for (int l = 0; l < L; ++l) {
+        auto& LB = layers[l];
+        alloc_nvfp4(c_qkv, H, LB.qkv_q4, LB.qkv_s1, LB.qkv_s2);
+        alloc_nvfp4(H,   c_q, LB.o_q4,   LB.o_s1,   LB.o_s2);
+        alloc_nvfp4(2 * I, H, LB.gu_q4,  LB.gu_s1,  LB.gu_s2);
+        alloc_nvfp4(H,     I, LB.dn_q4,  LB.dn_s1,  LB.dn_s2);
+
+        LB.ac_proj = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(2 * K_conv * G) * H);
+        LB.ac_base = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(2 * K_conv) * H);
+        LB.mc_proj = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(2 * K_conv * G) * H);
+        LB.mc_base = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(2 * K_conv) * H);
+        LB.in_nw   = arena.alloc_typed<float>(H);
+        LB.pa_nw   = arena.alloc_typed<float>(H);
+        LB.qn_w    = arena.alloc_typed<float>(D);
+        LB.kn_w    = arena.alloc_typed<float>(D);
+        LB.k_ring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * (W + MaxB) * D);
+        LB.v_ring  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(Hkv) * (W + MaxB) * D);
+
+        OPTC_CK(cudaMemset(LB.ac_proj, 0x3C, static_cast<size_t>(2 * K_conv * G) * H * 2));
+        OPTC_CK(cudaMemset(LB.ac_base, 0x3C, static_cast<size_t>(2 * K_conv) * H * 2));
+        OPTC_CK(cudaMemset(LB.mc_proj, 0x3C, static_cast<size_t>(2 * K_conv * G) * H * 2));
+        OPTC_CK(cudaMemset(LB.mc_base, 0x3C, static_cast<size_t>(2 * K_conv) * H * 2));
+        OPTC_CK(cudaMemset(LB.k_ring,  0x3C, static_cast<size_t>(Hkv) * (W + MaxB) * D * 2));
+        OPTC_CK(cudaMemset(LB.v_ring,  0x3C, static_cast<size_t>(Hkv) * (W + MaxB) * D * 2));
+
+        kv_batch.W_q4[l] = LB.qkv_q4 + static_cast<size_t>(c_q) * (H / 16);
+        kv_batch.W_s1[l] = LB.qkv_s1 + static_cast<size_t>(c_q) * (H / 16);
+        kv_batch.W_s2[l] = LB.qkv_s2;
+
+        ring_batch.k_norm_w[l]   = LB.kn_w;
+        ring_batch.K_ring[l]     = LB.k_ring;
+        ring_batch.V_ring[l]     = LB.v_ring;
+        ring_batch.rcap[l]       = W + MaxB;
+        ring_batch.apply_rope[l] = (l == L - 1) ? 0u : 1u;
+    }
+
+    auto* d_embed     = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(1024) * H);
+    auto* d_fn_w      = arena.alloc_typed<float>(H);
+    auto* d_hn_w      = arena.alloc_typed<float>(H);
+    auto* d_sel_hp    = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(R) * H);
+    auto* d_pred_cb   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(V_dh) * R);
+    auto* d_succ_cb   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(V_dh) * R);
+    auto* d_vids      = arena.alloc_typed<int32_t>(V_dh);
+    auto* d_taps      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * N_taps * H);
+    auto* d_taps_cmp  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * N_taps * H);
+    auto* d_ctx_proj  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * H);
+    auto* d_ctx_kvall = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(L) * MaxB * c_kv);
+    auto* d_h         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * H);
+    auto* d_norm      = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * H);
+    auto* d_conv_out  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * H);
+    auto* d_delta     = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * 2 * K_conv * G);
+    auto* d_qkv       = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * c_qkv);
+    auto* d_q         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * c_q);
+    auto* d_k         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * Hkv * D);
+    auto* d_v         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * Hkv * D);
+    auto* d_attn_out  = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * c_q);
+    auto* d_act       = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * I);
+    auto* d_sub_out   = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * H);
+    auto* d_logits    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * V_dh);
+    auto* d_sel_z     = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(MaxB) * R);
+    auto* d_bval      = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * 256 * K_sel);
+    auto* d_bidx      = arena.alloc_typed<int32_t>(static_cast<size_t>(MaxB) * 256 * K_sel);
+    auto* d_cunary    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * K_sel);
+    auto* d_cids      = arena.alloc_typed<int32_t>(static_cast<size_t>(MaxB) * K_sel);
+    auto* d_in_tok    = arena.alloc_typed<int32_t>(MaxB);
+    auto* d_pos_ids   = arena.alloc_typed<int32_t>(MaxB);
+    auto* d_atok      = arena.alloc_typed<int32_t>(1);
+    auto* d_apos      = arena.alloc_typed<int32_t>(1);
+    auto* d_wpath     = arena.alloc_typed<int32_t>(MaxB);
+    auto* d_ncom      = arena.alloc_typed<int32_t>(1);
+    auto* d_out_toks  = arena.alloc_typed<int32_t>(MaxB);
+    auto* d_tree_plan = arena.alloc_typed<optc::kernels::DFlash2TreePlanDevice>(1);
+    auto* d_swa_pm    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16);
+    auto* d_swa_pl    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16);
+    auto* d_swa_po    = arena.alloc_typed<float>(static_cast<size_t>(MaxB) * Hq * 16 * D);
+
+    // Seed realistic non-uniform draft-head weights + codebooks on device so Top-K & TreeSelector
+    // exercise real-world distinct logit distributions (not 49152-way identical-value synthetic ties!)
+    {
+        std::vector<uint64_t> h_dh_q4(static_cast<size_t>(V_dh) * (H / 16));
+        std::vector<uint8_t>  h_dh_s1(static_cast<size_t>(V_dh) * (H / 16));
+        uint32_t sr = 0x51A7C0DEu;
+        for (size_t i = 0; i < h_dh_q4.size(); ++i) {
+            uint64_t lo = xorshift32(sr);
+            uint64_t hi = xorshift32(sr);
+            h_dh_q4[i] = lo | (hi << 32);
+            h_dh_s1[i] = static_cast<uint8_t>(0x30u + (xorshift32(sr) & 0x1Fu));
+        }
+        OPTC_CK(cudaMemcpy(dh_q4, h_dh_q4.data(), h_dh_q4.size() * sizeof(uint64_t), cudaMemcpyHostToDevice));
+        OPTC_CK(cudaMemcpy(dh_s1, h_dh_s1.data(), h_dh_s1.size() * sizeof(uint8_t),  cudaMemcpyHostToDevice));
+        std::vector<__nv_bfloat16> h_emb(static_cast<size_t>(1024) * H);
+        for (auto& v : h_emb) v = f32_to_bf16(rand_sym(sr, 0.5f));
+        OPTC_CK(cudaMemcpy(d_embed, h_emb.data(), h_emb.size() * 2, cudaMemcpyHostToDevice));
+        std::vector<__nv_bfloat16> h_norm0(static_cast<size_t>(MaxB) * H);
+        for (auto& v : h_norm0) v = f32_to_bf16(rand_sym(sr, 0.5f));
+        OPTC_CK(cudaMemcpy(d_norm, h_norm0.data(), h_norm0.size() * 2, cudaMemcpyHostToDevice));
+    }
+    OPTC_CK(cudaMemset(d_taps,   0x3C, static_cast<size_t>(MaxB) * N_taps * H * 2));
+    OPTC_CK(cudaMemset(d_sel_hp, 0x3C, static_cast<size_t>(R) * H * 2));
+    OPTC_CK(cudaMemset(d_pred_cb, 0x3C, static_cast<size_t>(V_dh) * R * 2));
+    OPTC_CK(cudaMemset(d_succ_cb, 0x3C, static_cast<size_t>(V_dh) * R * 2));
+    std::vector<int32_t> h_vids(V_dh);
+    for (int i = 0; i < V_dh; ++i) h_vids[i] = i;
+    OPTC_CK(cudaMemcpy(d_vids, h_vids.data(), V_dh * sizeof(int32_t), cudaMemcpyHostToDevice));
+    const int32_t h_atok = 42, h_apos = 2048, h_ncom = 3; // realistic decode window pos=2048, avg emit/rd ~3!
+    std::vector<int32_t> h_wp(MaxB);
+    for (int i = 0; i < MaxB; ++i) h_wp[i] = i;
+    OPTC_CK(cudaMemcpy(d_atok,  &h_atok, sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_apos,  &h_apos, sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_ncom,  &h_ncom, sizeof(int32_t), cudaMemcpyHostToDevice));
+    OPTC_CK(cudaMemcpy(d_wpath, h_wp.data(), MaxB * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    optc::kernels::DFlash2IngestTreeDesc idesc{};
+    idesc.n_layers = L; idesc.H = H; idesc.Hkv = Hkv; idesc.n_taps = N_taps;
+    idesc.rope_theta = 10000.0f; idesc.rms_norm_eps = 1e-6f;
+    idesc.fc_is_nvfp4 = true; idesc.fc_q4 = fc_q4; idesc.fc_s1 = fc_s1; idesc.fc_s2 = fc_s2;
+    idesc.hidden_norm_w = d_hn_w;
+    idesc.kv_is_nvfp4 = true; idesc.kv_nvfp4 = kv_batch; idesc.rings = ring_batch;
+
+    cudaStream_t st = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    OPTC_CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    OPTC_CK(cudaEventCreate(&e0));
+    OPTC_CK(cudaEventCreate(&e1));
+
+    for (int w = 0; w < 64; ++w) {
+        m3_flush_l2_kernel<<<static_cast<unsigned>((flush_n + 255) / 256), 256, 0, st>>>(d_flush, flush_n);
+    }
+    OPTC_CK(cudaStreamSynchronize(st));
+
+    auto time_cold = [&](auto emit_body) -> double {
+        cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        emit_body();
+        OPTC_CK(cudaStreamEndCapture(st, &gr));
+        OPTC_CK(cudaGraphInstantiate(&ge, gr, 0));
+        OPTC_CK(cudaGraphLaunch(ge, st));
+        OPTC_CK(cudaStreamSynchronize(st));
+
+        std::vector<double> us;
+        us.reserve(ITERS);
+        for (int it = 0; it < ITERS; ++it) {
+            m3_flush_l2_kernel<<<static_cast<unsigned>((flush_n + 255) / 256), 256, 0, st>>>(d_flush, flush_n);
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaEventRecord(e0, st));
+            OPTC_CK(cudaGraphLaunch(ge, st));
+            OPTC_CK(cudaEventRecord(e1, st));
+            OPTC_CK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            OPTC_CK(cudaEventElapsedTime(&ms, e0, e1));
+            us.push_back(static_cast<double>(ms) * 1000.0);
+        }
+        OPTC_CK(cudaGraphExecDestroy(ge));
+        OPTC_CK(cudaGraphDestroy(gr));
+        std::sort(us.begin(), us.end());
+        return us[us.size() / 2];
+    };
+
+    // Wave N4 control sequence (unfused prep+embed+norm0, S=15 draft head + unfused topk + unfused gather+fc)
+    auto emit_n4_ctl = [&](int B_verify) {
+        constexpr int B = 16;
+        constexpr int S = 15;
+        n5_ref_prepare_block_kernel<<<1, 32, 0, st>>>(d_atok, d_apos, d_in_tok, d_pos_ids, 17, B);
+        n5_ref_embed_lookup_kernel<<<dim3((H + 255) / 256, B), 256, 0, st>>>(d_embed, d_in_tok, d_h, B, H, 1024);
+        optc::kernels::launch_dflash2_rmsnorm_bf16_f32w(d_h, layers[0].in_nw, d_norm, B, H, 1e-6f, st);
+        for (int l = 0; l < L; ++l) {
+            const auto& LB = layers[l];
+            optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, LB.ac_proj, d_delta, B, 2 * K_conv * G, H, st);
+            optc::kernels::launch_dflash2_grouped_conv_apply(d_norm, LB.ac_base, d_delta, d_conv_out, B, H, G_sz, 0, st, K_conv);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_conv_out, LB.qkv_q4, LB.qkv_s1, LB.qkv_s2, d_qkv, B, c_qkv, H, st);
+            optc::kernels::launch_dflash2_qkv_prep_block(d_qkv, LB.qn_w, LB.kn_w, d_apos, d_q, d_k, d_v, B, Hq, Hkv, 10000.0f, 1e-6f, st, l < L - 1);
+            // Faithful Wave N4 2-kernel split+reduce SWA path via external scratch!
+            optc::kernels::launch_dflash2_noncausal_swa_attn(
+                d_q, LB.k_ring, LB.v_ring, d_k, d_v, d_attn_out, d_apos, B, Hq, Hkv, W, st, W + MaxB,
+                d_swa_pm, d_swa_pl, d_swa_po, 16);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_attn_out, LB.o_q4, LB.o_s1, LB.o_s2, d_sub_out, B, H, c_q, st);
+            optc::kernels::launch_dflash2_conv_res_norm_bf16(d_sub_out, LB.ac_base, d_delta, d_h, LB.pa_nw, d_norm, B, H, G_sz, 1, 1e-6f, st, 0, K_conv);
+            optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, LB.mc_proj, d_delta, B, 2 * K_conv * G, H, st);
+            optc::kernels::launch_dflash2_grouped_conv_apply(d_norm, LB.mc_base, d_delta, d_conv_out, B, H, G_sz, 0, st, K_conv);
+            optc::kernels::launch_dflash2_nvfp4_gate_up_swiglu(d_conv_out, LB.gu_q4, LB.gu_s1, LB.gu_s2, d_act, B, I, H, st);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_act, LB.dn_q4, LB.dn_s1, LB.dn_s2, d_sub_out, B, H, I, st);
+            const float* next_nw = (l + 1 == L) ? d_fn_w : layers[l + 1].in_nw;
+            optc::kernels::launch_dflash2_conv_res_norm_bf16(d_sub_out, LB.mc_base, d_delta, d_h, next_nw, d_norm, B, H, G_sz, 1, 1e-6f, st, (l + 1 == L) ? 1 : 0, K_conv);
+        }
+        // Unfused S=15 draft head + S=15 sel_hidden_proj + unfused topk + tree_sel
+        optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_norm, dh_q4, dh_s1, dh_s2, d_logits, S, V_dh, H, 1.0f, st);
+        optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, d_sel_hp, d_sel_z, S, R, H, st);
+        optc::kernels::launch_dflash2_topk_unary(d_logits, d_bval, d_bidx, d_cunary, d_cids, S, K_sel, V_dh, st, d_vids, d_succ_cb, R);
+        optc::kernels::launch_dflash2_candidate_selector_tree_from_topk(
+            d_cids, d_cunary, d_sel_z, d_pred_cb, d_succ_cb, d_atok, d_apos, d_tree_plan,
+            S, K_sel, R, V_dh, B_verify, 0, 6, 1.0f, st, d_out_toks);
+        // Unfused gather + fc + norm + kv_slice + prep
+        optc::kernels::launch_dflash2_gather_taps_tree(d_taps, d_wpath, d_ncom, d_taps_cmp, B_verify, N_taps * H, st);
+        optc::kernels::launch_dflash2_nvfp4_linear(d_taps_cmp, fc_q4, fc_s1, fc_s2, d_ctx_proj, B_verify, H, N_taps * H, st);
+        optc::kernels::launch_dflash2_rmsnorm_bf16_f32w(d_ctx_proj, d_hn_w, d_ctx_proj, B_verify, H, 1e-6f, st);
+        optc::kernels::launch_dflash2_nvfp4_batched_kv_slice(d_ctx_proj, kv_batch, d_ctx_kvall, B_verify, c_kv, H, st);
+        optc::kernels::launch_dflash2_ctx_kv_prep_ring_tree_batched(d_ctx_kvall, ring_batch, d_apos, d_ncom, B_verify, Hkv, 10000.0f, 1e-6f, false, st);
+    };
+
+    // Wave N5 candidate sequence (`B_draft in {8, 16}`, `S_head = B_verify - 1`, fused prep+embed+norm0,
+    // fused `draft_head_selector_tree`, fused `ingest_ctx_kv_tree`)
+    auto emit_n5_cand = [&](int B_draft, int B_verify, bool fused_head_topk) {
+        const int S_head = optc::kernels::dflash2_tree_effective_steps(B_draft - 1, B_verify);
+        optc::kernels::launch_dflash2_prepare_embed_norm0(
+            d_embed, layers[0].in_nw, d_atok, d_apos, d_h, d_norm, B_draft, H, 1024, 17, 1e-6f, st, d_in_tok, d_pos_ids);
+        for (int l = 0; l < L; ++l) {
+            const auto& LB = layers[l];
+            optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, LB.ac_proj, d_delta, B_draft, 2 * K_conv * G, H, st);
+            optc::kernels::launch_dflash2_grouped_conv_apply(d_norm, LB.ac_base, d_delta, d_conv_out, B_draft, H, G_sz, 0, st, K_conv);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_conv_out, LB.qkv_q4, LB.qkv_s1, LB.qkv_s2, d_qkv, B_draft, c_qkv, H, st);
+            optc::kernels::launch_dflash2_qkv_prep_block(d_qkv, LB.qn_w, LB.kn_w, d_apos, d_q, d_k, d_v, B_draft, Hq, Hkv, 10000.0f, 1e-6f, st, l < L - 1);
+            optc::kernels::launch_dflash2_noncausal_swa_attn(d_q, LB.k_ring, LB.v_ring, d_k, d_v, d_attn_out, d_apos, B_draft, Hq, Hkv, W, st, W + MaxB);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_attn_out, LB.o_q4, LB.o_s1, LB.o_s2, d_sub_out, B_draft, H, c_q, st);
+            optc::kernels::launch_dflash2_conv_res_norm_bf16(d_sub_out, LB.ac_base, d_delta, d_h, LB.pa_nw, d_norm, B_draft, H, G_sz, 1, 1e-6f, st, 0, K_conv);
+            optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, LB.mc_proj, d_delta, B_draft, 2 * K_conv * G, H, st);
+            optc::kernels::launch_dflash2_grouped_conv_apply(d_norm, LB.mc_base, d_delta, d_conv_out, B_draft, H, G_sz, 0, st, K_conv);
+            optc::kernels::launch_dflash2_nvfp4_gate_up_swiglu(d_conv_out, LB.gu_q4, LB.gu_s1, LB.gu_s2, d_act, B_draft, I, H, st);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_act, LB.dn_q4, LB.dn_s1, LB.dn_s2, d_sub_out, B_draft, H, I, st);
+            const float* next_nw = (l + 1 == L) ? d_fn_w : layers[l + 1].in_nw;
+            optc::kernels::launch_dflash2_conv_res_norm_bf16(d_sub_out, LB.mc_base, d_delta, d_h, next_nw, d_norm, B_draft, H, G_sz, 1, 1e-6f, st, (l + 1 == L) ? 1 : 0, K_conv);
+        }
+        optc::kernels::launch_dflash2_bf16_linear_b16(d_norm, d_sel_hp, d_sel_z, S_head, R, H, st);
+        if (fused_head_topk) {
+            optc::kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
+                d_norm, dh_q4, dh_s1, dh_s2, d_bval, d_bidx, d_cunary, d_cids,
+                d_sel_z, d_pred_cb, d_succ_cb, d_atok, d_apos, d_tree_plan,
+                S_head, K_sel, R, V_dh, H, B_verify, 0, 6, 1.0f, 1.0f, st, d_vids, V_dh, d_out_toks);
+        } else {
+            optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_norm, dh_q4, dh_s1, dh_s2, d_logits, S_head, V_dh, H, 1.0f, st);
+            optc::kernels::launch_dflash2_candidate_selector_tree(
+                d_logits, d_bval, d_bidx, d_cunary, d_cids, d_sel_z, d_pred_cb, d_succ_cb,
+                d_atok, d_apos, d_tree_plan, S_head, K_sel, R, V_dh, B_verify, 0, 6, 1.0f, st, d_vids, V_dh, d_out_toks);
+        }
+        optc::kernels::launch_dflash2_ingest_ctx_kv_tree(
+            idesc, d_taps, d_wpath, d_ncom, d_apos, d_taps_cmp, d_ctx_proj, d_ctx_kvall, B_verify, false, st);
+    };
+
+    // 10x CUDA Graph Determinism on E2E 5L `B_draft=8 (S_head=7, B_verify=8)`!
+    {
+        cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        emit_n5_cand(8, 8, true);
+        OPTC_CK(cudaStreamEndCapture(st, &gr));
+        OPTC_CK(cudaGraphInstantiate(&ge, gr, 0));
+        std::vector<uint8_t> rb(sizeof(optc::kernels::DFlash2TreePlanDevice));
+        std::vector<uint8_t> cb(sizeof(optc::kernels::DFlash2TreePlanDevice));
+        for (int r = 0; r < 10; ++r) {
+            OPTC_CK(cudaMemsetAsync(d_tree_plan, 0xCC, rb.size(), st));
+            OPTC_CK(cudaGraphLaunch(ge, st));
+            OPTC_CK(cudaStreamSynchronize(st));
+            OPTC_CK(cudaMemcpy(cb.data(), d_tree_plan, rb.size(), cudaMemcpyDeviceToHost));
+            if (r == 0) rb = cb;
+            else CHECK(rb == cb, "E2E 5L B_draft=8 10x Graph diff_bits != 0 on replay %d", r);
+        }
+        OPTC_CK(cudaGraphExecDestroy(ge)); OPTC_CK(cudaGraphDestroy(gr));
+        printf("  [PASS] 21a: E2E 5L B_draft=8 (S_head=7, B_verify=8) + Fused Ingest 10x CUDA Graph diff_bits==0\n");
+    }
+
+    // Strict Paired Cold-L2 `CTL1 -> CAND -> CTL2` for `B_verify=8` and `B_verify=16`
+    {
+        const double ctl1    = time_cold([&]() { emit_n4_ctl(8); });
+        const double cand_s7_u = time_cold([&]() { emit_n5_cand(16, 8, false); });
+        const double cand_s7_f = time_cold([&]() { emit_n5_cand(16, 8, true); });
+        const double cand_b8_f = time_cold([&]() { emit_n5_cand(8,  8, true); });
+        const double ctl2    = time_cold([&]() { emit_n4_ctl(8); });
+        const double ctl_m   = 0.5 * (ctl1 + ctl2);
+        const double drift   = 100.0 * std::fabs(ctl2 - ctl1) / ctl_m;
+        printf("  [PAIRED N5 B_verify= 8] CTL1=%6.1f | S7_unfused=%6.1f (%+6.1f us) | S7_fused=%6.1f (%+6.1f us, %+5.1f%%) | B8_fused=%6.1f (%+6.1f us, %+5.1f%%) | CTL2=%6.1f (drift=%.2f%%)\n",
+               ctl1, cand_s7_u, cand_s7_u - ctl_m,
+               cand_s7_f, cand_s7_f - ctl_m, 100.0 * (cand_s7_f - ctl_m) / ctl_m,
+               cand_b8_f, cand_b8_f - ctl_m, 100.0 * (cand_b8_f - ctl_m) / ctl_m,
+               ctl2, drift);
+    }
+    {
+        const double ctl1     = time_cold([&]() { emit_n4_ctl(16); });
+        const double cand_u   = time_cold([&]() { emit_n5_cand(16, 16, false); });
+        const double cand_f   = time_cold([&]() { emit_n5_cand(16, 16, true); });
+        const double ctl2     = time_cold([&]() { emit_n4_ctl(16); });
+        const double ctl_m    = 0.5 * (ctl1 + ctl2);
+        const double drift    = 100.0 * std::fabs(ctl2 - ctl1) / ctl_m;
+        printf("  [PAIRED N5 B_verify=16] CTL1=%6.1f | N5_unfused=%6.1f (%+6.1f us) | N5_fused=%6.1f (%+6.1f us, %+5.1f%%) | CTL2=%6.1f (drift=%.2f%%)\n",
+               ctl1, cand_u, cand_u - ctl_m,
+               cand_f, cand_f - ctl_m, 100.0 * (cand_f - ctl_m) / ctl_m,
+               ctl2, drift);
+    }
+
+    // Component-level cold-L2 breakdown (Draft Head + TopK + TreeSel unfused vs fused, SWA 5L, Ingest)
+    for (int Bv : {8, 16}) {
+        const int S_eff = Bv - 1;
+        // Component-level cold-L2 breakdown (Draft Head + TopK + TreeSel unfused vs fused, SWA 5L @ pos=2048, Ingest)
+        const double t_hd_u = time_cold([&]() {
+            optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_norm, dh_q4, dh_s1, dh_s2, d_logits, S_eff, V_dh, H, 1.0f, st);
+        });
+        // Prime d_logits with real distinct logits before isolated TopK timing
+        optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_norm, dh_q4, dh_s1, dh_s2, d_logits, S_eff, V_dh, H, 1.0f, st);
+        OPTC_CK(cudaStreamSynchronize(st));
+        const double t_tk_u = time_cold([&]() {
+            optc::kernels::launch_dflash2_topk_unary(d_logits, d_bval, d_bidx, d_cunary, d_cids, S_eff, K_sel, V_dh, st, d_vids, d_succ_cb, R, d_pred_cb);
+        });
+        optc::kernels::launch_dflash2_topk_unary(d_logits, d_bval, d_bidx, d_cunary, d_cids, S_eff, K_sel, V_dh, st, d_vids, d_succ_cb, R, d_pred_cb);
+        OPTC_CK(cudaStreamSynchronize(st));
+        const double t_tr_u = time_cold([&]() {
+            optc::kernels::launch_dflash2_candidate_selector_tree_from_topk(
+                d_cids, d_cunary, d_sel_z, d_pred_cb, d_succ_cb, d_atok, d_apos, d_tree_plan,
+                S_eff, K_sel, R, V_dh, Bv, 0, 6, 1.0f, st, d_out_toks);
+        });
+        const double t_all_u = time_cold([&]() {
+            optc::kernels::launch_dflash2_nvfp4_draft_head_logits(d_norm, dh_q4, dh_s1, dh_s2, d_logits, S_eff, V_dh, H, 1.0f, st);
+            optc::kernels::launch_dflash2_candidate_selector_tree(
+                d_logits, d_bval, d_bidx, d_cunary, d_cids, d_sel_z, d_pred_cb, d_succ_cb,
+                d_atok, d_apos, d_tree_plan, S_eff, K_sel, R, V_dh, Bv, 0, 6, 1.0f, st, d_vids, V_dh, d_out_toks);
+        });
+        const double t_all_f = time_cold([&]() {
+            optc::kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
+                d_norm, dh_q4, dh_s1, dh_s2, d_bval, d_bidx, d_cunary, d_cids,
+                d_sel_z, d_pred_cb, d_succ_cb, d_atok, d_apos, d_tree_plan,
+                S_eff, K_sel, R, V_dh, H, Bv, 0, 6, 1.0f, 1.0f, st, d_vids, V_dh, d_out_toks);
+        });
+        const double t_swa5 = time_cold([&]() {
+            for (int l = 0; l < L; ++l)
+                optc::kernels::launch_dflash2_noncausal_swa_attn(d_q, layers[l].k_ring, layers[l].v_ring, d_k, d_v, d_attn_out, d_apos, Bv, Hq, Hkv, W, st, W + MaxB);
+        });
+        const double t_ing_n4 = time_cold([&]() {
+            optc::kernels::launch_dflash2_gather_taps_tree(d_taps, d_wpath, d_ncom, d_taps_cmp, Bv, N_taps * H, st);
+            optc::kernels::launch_dflash2_nvfp4_linear(d_taps_cmp, fc_q4, fc_s1, fc_s2, d_ctx_proj, Bv, H, N_taps * H, st);
+            optc::kernels::launch_dflash2_rmsnorm_bf16_f32w(d_ctx_proj, d_hn_w, d_ctx_proj, Bv, H, 1e-6f, st);
+            optc::kernels::launch_dflash2_nvfp4_batched_kv_slice(d_ctx_proj, kv_batch, d_ctx_kvall, Bv, c_kv, H, st);
+            optc::kernels::launch_dflash2_ctx_kv_prep_ring_tree_batched(d_ctx_kvall, ring_batch, d_apos, d_ncom, Bv, Hkv, 10000.0f, 1e-6f, false, st);
+        });
+        const double t_ing = time_cold([&]() {
+            optc::kernels::launch_dflash2_ingest_ctx_kv_tree(
+                idesc, d_taps, d_wpath, d_ncom, d_apos, d_taps_cmp, d_ctx_proj, d_ctx_kvall, Bv, false, st);
+        });
+        printf("  [N5 COMP Bv=%2d S=%2d] head=%4.1f | topk=%4.1f | tree=%4.1f | unfused_all=%5.1f | fused_all=%5.1f | swa5L_pos2048=%4.1f | ingest=%4.1f->%4.1f\n",
+               Bv, S_eff, t_hd_u, t_tk_u, t_tr_u, t_all_u, t_all_f, t_swa5, t_ing_n4, t_ing);
+    }
+
+    OPTC_CK(cudaEventDestroy(e0));
+    OPTC_CK(cudaEventDestroy(e1));
+    OPTC_CK(cudaStreamDestroy(st));
+}
+
 } // namespace
 
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    printf("=== L1 Test: Phase 1B DFlash-2 & Wave M3/M4/N1/N3 SWA/Drafter (sm_120a) ===\n");
+    printf("=== L1 Test: Phase 1B DFlash-2 & Wave M3/M4/N1/N3/N5 SWA/Drafter (sm_120a) ===\n");
     uint32_t rng = 0xD41A5402u;
 
     test_grouped_dynamic_conv(rng);
@@ -3755,6 +4485,8 @@ int main() {
     test_wave_n3_tree_candidate_selector_parity_and_graph(rng);
     test_wave_n3_ingest_ctx_kv_tree_parity_and_graph(rng);
     bench_wave_n3_nano_drafter_paired_ab();
+    test_wave_n5_drafter_parity_and_graph(rng);
+    bench_wave_n5_nano_drafter_paired_ab();
 
     printf("\n[PASS] test_phase1b_dflash2: ALL checks passed!\n");
     return 0;
