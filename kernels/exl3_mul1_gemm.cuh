@@ -21,6 +21,9 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #if defined(__CUDACC__)
+#if defined(_MSC_VER) && !defined(CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING)
+#define CCCL_IGNORE_MSVC_TRADITIONAL_PREPROCESSOR_WARNING
+#endif
 #include <cooperative_groups.h>
 #endif
 #include <cstddef>
