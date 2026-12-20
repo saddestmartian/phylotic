@@ -211,10 +211,29 @@ inline PleStoreMode parse_ple_store(const JsonVal& v) {
     throw std::invalid_argument("metadata field 'ple_store' must be string or int");
 }
 
+inline LayerFfnType parse_layer_ffn_type(const JsonVal& v) {
+    if (v.kind == JsonVal::JNum) {
+        const int iv = parse_meta_int(v, "layer_ffn_types[]");
+        if (iv >= 0 && iv <= static_cast<int>(LayerFfnType::MOE)) {
+            return static_cast<LayerFfnType>(iv);
+        }
+        throw std::invalid_argument("unknown layer_ffn_type enum value: " + std::to_string(iv));
+    }
+    if (v.kind == JsonVal::JStr) {
+        const std::string s = ascii_lower(v.str);
+        if (s == "default") return LayerFfnType::DEFAULT;
+        if (s == "none") return LayerFfnType::NONE;
+        if (s == "dense") return LayerFfnType::DENSE;
+        if (s == "moe") return LayerFfnType::MOE;
+        throw std::invalid_argument("unknown layer_ffn_type: " + v.str);
+    }
+    throw std::invalid_argument("layer_ffn_types elements must be string or int");
+}
+
 inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
     if (v.kind == JsonVal::JNum) {
         const int iv = parse_meta_int(v, field);
-        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::FP8_E4M3)) {
+        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::FP16)) {
             return static_cast<QuantFormat>(iv);
         }
         throw std::invalid_argument(std::string("unknown ") + field + " enum value: " + std::to_string(iv));
@@ -231,6 +250,8 @@ inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
         if (s == "h64_int8" || s == "h64_int8_g64") return QuantFormat::H64_INT8_G64;
         if (s == "int8_row") return QuantFormat::INT8_ROW;
         if (s == "fp8_e4m3") return QuantFormat::FP8_E4M3;
+        if (s == "exl3_mul1") return QuantFormat::EXL3_MUL1;
+        if (s == "fp16") return QuantFormat::FP16;
         throw std::invalid_argument(std::string("unknown ") + field + ": " + v.str);
     }
     throw std::invalid_argument(std::string("metadata field '") + field + "' must be string or int");
@@ -322,6 +343,34 @@ inline const char* act_type_name(ActType at) {
     return "swiglu";
 }
 
+inline const char* layer_ffn_type_name(LayerFfnType ft) {
+    switch (ft) {
+        case LayerFfnType::DEFAULT: return "default";
+        case LayerFfnType::NONE:    return "none";
+        case LayerFfnType::DENSE:   return "dense";
+        case LayerFfnType::MOE:     return "moe";
+    }
+    return "default";
+}
+
+inline const char* quant_format_name(QuantFormat qf) {
+    switch (qf) {
+        case QuantFormat::BF16:            return "bf16";
+        case QuantFormat::FP32:            return "fp32";
+        case QuantFormat::NVFP4_UE4M3_G16: return "nvfp4_ue4m3_g16";
+        case QuantFormat::H64_INT6_G64:    return "h64_int6_g64";
+        case QuantFormat::INT6_G32:        return "int6_g32";
+        case QuantFormat::INT8_SCALED:     return "int8_scaled";
+        case QuantFormat::INT4_PLE:        return "int4_ple";
+        case QuantFormat::H64_INT8_G64:    return "h64_int8_g64";
+        case QuantFormat::INT8_ROW:        return "int8_row";
+        case QuantFormat::FP8_E4M3:        return "fp8_e4m3";
+        case QuantFormat::EXL3_MUL1:       return "exl3_mul1";
+        case QuantFormat::FP16:            return "fp16";
+    }
+    return "bf16";
+}
+
 inline const char* output_gate_name(OutputGateType og) {
     switch (og) {
         case OutputGateType::SIGMOID: return "sigmoid";
@@ -401,8 +450,27 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         s.dense_quant = QuantFormat::NVFP4_UE4M3_G16;
         s.lm_head_quant = QuantFormat::NVFP4_UE4M3_G16;
     } else if (s.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
+        s.tokenizer_type = "tekken";
+        s.chat_template = "mistral_tekken";
+        s.norm_type = NormType::STANDARD_W;
+        s.act_type = ActType::CLAMPED_RELU2;
         s.hc_count = 3;
         s.hc_lowrank = 0;
+        s.rms_norm_eps = 1e-5f;
+        s.post_norm_eps = 1e-6f;
+        s.rope_rot_dim = 0;
+        s.rope_theta = 10000.0f;
+        s.ple_layer_idx = -1;
+        s.ple_embed_dim = 0;
+        s.idx_compress_ratio = 1;
+        s.moe_routed_scale = 3.16f;
+        s.gdp_num_householder = 3;
+        s.gdp_v_head_dim = 64;
+        s.wide_residual_max_forget = 0.1f;
+        s.relu2_clamp_scale = 16.0f;
+        s.expert_quant = QuantFormat::EXL3_MUL1;
+        s.dense_quant = QuantFormat::EXL3_MUL1;
+        s.lm_head_quant = QuantFormat::EXL3_MUL1;
     }
 
     if (const JsonVal* v = get_field("name")) s.name = detail::parse_meta_string(*v, "name");
@@ -422,10 +490,14 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("moe_intermediate"))    s.moe_intermediate    = detail::parse_meta_int(*v, "moe_intermediate");
     if (const JsonVal* v = get_field("shared_intermediate")) s.shared_intermediate = detail::parse_meta_int(*v, "shared_intermediate");
     if (const JsonVal* v = get_field("dense_intermediate"))  s.dense_intermediate  = detail::parse_meta_int(*v, "dense_intermediate");
+    if (const JsonVal* v = get_field("moe_latent_dim"))      s.moe_latent_dim      = detail::parse_meta_int(*v, "moe_latent_dim");
+    if (const JsonVal* v = get_field("moe_routed_scale"))    s.moe_routed_scale    = detail::parse_meta_float(*v, "moe_routed_scale");
 
     if (const JsonVal* v = get_field("gdn_k_heads"))         s.gdn_k_heads         = detail::parse_meta_int(*v, "gdn_k_heads");
     if (const JsonVal* v = get_field("gdn_v_heads"))         s.gdn_v_heads         = detail::parse_meta_int(*v, "gdn_v_heads");
     if (const JsonVal* v = get_field("gdn_head_dim"))        s.gdn_head_dim        = detail::parse_meta_int(*v, "gdn_head_dim");
+    if (const JsonVal* v = get_field("gdp_num_householder")) s.gdp_num_householder = detail::parse_meta_int(*v, "gdp_num_householder");
+    if (const JsonVal* v = get_field("gdp_v_head_dim"))      s.gdp_v_head_dim      = detail::parse_meta_int(*v, "gdp_v_head_dim");
     if (const JsonVal* v = get_field("qsa_q_heads"))         s.qsa_q_heads         = detail::parse_meta_int(*v, "qsa_q_heads");
     if (const JsonVal* v = get_field("qsa_kv_heads"))        s.qsa_kv_heads        = detail::parse_meta_int(*v, "qsa_kv_heads");
     if (const JsonVal* v = get_field("qsa_head_dim"))        s.qsa_head_dim        = detail::parse_meta_int(*v, "qsa_head_dim");
@@ -454,6 +526,8 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("qk_scale_factor"))     s.qk_scale_factor     = detail::parse_meta_float(*v, "qk_scale_factor");
     if (const JsonVal* v = get_field("output_multiplier"))   s.output_multiplier   = detail::parse_meta_float(*v, "output_multiplier");
     if (const JsonVal* v = get_field("final_logit_softcapping")) s.final_logit_softcapping = detail::parse_meta_float(*v, "final_logit_softcapping");
+    if (const JsonVal* v = get_field("wide_residual_max_forget")) s.wide_residual_max_forget = detail::parse_meta_float(*v, "wide_residual_max_forget");
+    if (const JsonVal* v = get_field("relu2_clamp_scale"))       s.relu2_clamp_scale       = detail::parse_meta_float(*v, "relu2_clamp_scale");
     if (const JsonVal* v = get_field("ple_layer_idx"))       s.ple_layer_idx       = detail::parse_meta_int(*v, "ple_layer_idx");
     if (const JsonVal* v = get_field("ple_embed_dim"))       s.ple_embed_dim       = detail::parse_meta_int(*v, "ple_embed_dim");
     if (const JsonVal* v = get_field("ple_conv_dilation"))   s.ple_conv_dilation   = detail::parse_meta_int(*v, "ple_conv_dilation");
@@ -463,6 +537,17 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("drafter_layers"))      s.drafter_layers      = detail::parse_meta_int(*v, "drafter_layers");
     if (const JsonVal* v = get_field("drafter_hidden"))      s.drafter_hidden      = detail::parse_meta_int(*v, "drafter_hidden");
     if (const JsonVal* v = get_field("drafter_n_experts"))   s.drafter_n_experts   = detail::parse_meta_int(*v, "drafter_n_experts");
+    if (const JsonVal* v = get_field("drafter_mask_token_id")) s.drafter_mask_token_id = static_cast<int32_t>(detail::parse_meta_int(*v, "drafter_mask_token_id"));
+    if (const JsonVal* nr_arr = get_field("drafter_no_rope_layers")) {
+        if (nr_arr->kind != JsonVal::JArr) {
+            throw std::invalid_argument("model_shape.drafter_no_rope_layers must be an array");
+        }
+        s.drafter_no_rope_layers.clear();
+        s.drafter_no_rope_layers.reserve(nr_arr->arr.size());
+        for (const auto& item : nr_arr->arr) {
+            s.drafter_no_rope_layers.push_back(detail::parse_meta_int(item, "drafter_no_rope_layers[]"));
+        }
+    }
 
     if (const JsonVal* v = get_field("expert_tier"))         s.expert_tier         = detail::parse_expert_tier(*v);
     if (const JsonVal* v = get_field("ple_store"))           s.ple_store           = detail::parse_ple_store(*v);
@@ -474,19 +559,78 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("kv_page_tokens"))      s.kv_page_tokens      = detail::parse_meta_int(*v, "kv_page_tokens");
     if (const JsonVal* v = get_field("max_context_tokens"))  s.max_context_tokens  = detail::parse_meta_int(*v, "max_context_tokens");
 
+    const JsonVal* hlp_v = get_field("hybrid_layer_pattern");
+    const bool has_explicit_n_layers = (get_field("n_layers") != nullptr);
+    const int explicit_n_layers = s.n_layers;
+    if (hlp_v) {
+        const std::string pat = detail::parse_meta_string(*hlp_v, "hybrid_layer_pattern");
+        if (!pat.empty()) {
+            s.apply_hybrid_layer_pattern(pat, /*moe_top_k=*/0);
+            if (has_explicit_n_layers && s.n_layers != explicit_n_layers) {
+                throw std::invalid_argument("hybrid_layer_pattern block count does not match n_layers");
+            }
+        }
+    }
+
     if (s.n_layers <= 0 || s.n_layers > kMaxLayers) {
         throw std::invalid_argument("n_layers out of range: " + std::to_string(s.n_layers));
     }
 
     const JsonVal* lt_arr = get_field("layer_types");
-    if (!lt_arr || lt_arr->kind != JsonVal::JArr) {
+    if (lt_arr) {
+        if (lt_arr->kind != JsonVal::JArr) {
+            throw std::invalid_argument("model_shape.layer_types must be an array");
+        }
+        if (lt_arr->arr.size() != static_cast<size_t>(s.n_layers)) {
+            throw std::invalid_argument("model_shape.layer_types length must match n_layers");
+        }
+        for (int i = 0; i < s.n_layers; ++i) {
+            s.layer_types[i] = detail::parse_layer_type(lt_arr->arr[static_cast<size_t>(i)]);
+        }
+    } else if (s.hybrid_layer_pattern.empty()) {
         throw std::invalid_argument("schema_version=2 metadata requires 'model_shape.layer_types' array");
     }
-    if (lt_arr->arr.size() != static_cast<size_t>(s.n_layers)) {
-        throw std::invalid_argument("model_shape.layer_types length must match n_layers");
+
+    if (const JsonVal* ft_arr = get_field("layer_ffn_types")) {
+        if (ft_arr->kind != JsonVal::JArr) {
+            throw std::invalid_argument("model_shape.layer_ffn_types must be an array");
+        }
+        if (!ft_arr->arr.empty()) {
+            if (ft_arr->arr.size() != static_cast<size_t>(s.n_layers)) {
+                throw std::invalid_argument("model_shape.layer_ffn_types length must match n_layers");
+            }
+            for (int i = 0; i < s.n_layers; ++i) {
+                s.layer_ffn_types[i] = detail::parse_layer_ffn_type(ft_arr->arr[static_cast<size_t>(i)]);
+                if (s.layer_ffn_types[i] != LayerFfnType::DEFAULT) {
+                    s.layer_ffn_is_moe[i] = (s.layer_ffn_types[i] == LayerFfnType::MOE) ? 1 : 0;
+                }
+            }
+        }
     }
-    for (int i = 0; i < s.n_layers; ++i) {
-        s.layer_types[i] = detail::parse_layer_type(lt_arr->arr[static_cast<size_t>(i)]);
+
+    if (const JsonVal* fm_arr = get_field("layer_ffn_is_moe")) {
+        if (fm_arr->kind != JsonVal::JArr) {
+            throw std::invalid_argument("model_shape.layer_ffn_is_moe must be an array");
+        }
+        if (!fm_arr->arr.empty()) {
+            if (fm_arr->arr.size() != static_cast<size_t>(s.n_layers)) {
+                throw std::invalid_argument("model_shape.layer_ffn_is_moe length must match n_layers");
+            }
+            for (int i = 0; i < s.n_layers; ++i) {
+                const auto& elem = fm_arr->arr[static_cast<size_t>(i)];
+                uint8_t flag = 0;
+                if (elem.kind == JsonVal::JBool) {
+                    flag = elem.b ? 1 : 0;
+                } else {
+                    const int iv = detail::parse_meta_int(elem, "layer_ffn_is_moe[]");
+                    if (iv != 0 && iv != 1) {
+                        throw std::invalid_argument("layer_ffn_is_moe[] must be bool or 0/1");
+                    }
+                    flag = static_cast<uint8_t>(iv);
+                }
+                s.layer_ffn_is_moe[i] = flag;
+            }
+        }
     }
 
     const JsonVal* tk_arr = get_field_or_root("layer_top_k");
@@ -567,6 +711,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     } else if (s.arch_family == ArchFamily::DENSE_HYBRID) {
         out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 65536;
+    } else if (s.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE) {
+        out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
+        out.default_max_ctx = 32768;
     } else {
         out.default_arena_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 16384;
@@ -619,9 +766,13 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"moe_intermediate\":" << s.moe_intermediate
         << ",\"shared_intermediate\":" << s.shared_intermediate
         << ",\"dense_intermediate\":" << s.dense_intermediate
+        << ",\"moe_latent_dim\":" << s.moe_latent_dim
+        << ",\"moe_routed_scale\":" << std::setprecision(9) << s.moe_routed_scale
         << ",\"gdn_k_heads\":" << s.gdn_k_heads
         << ",\"gdn_v_heads\":" << s.gdn_v_heads
         << ",\"gdn_head_dim\":" << s.gdn_head_dim
+        << ",\"gdp_num_householder\":" << s.gdp_num_householder
+        << ",\"gdp_v_head_dim\":" << s.gdp_v_head_dim
         << ",\"qsa_q_heads\":" << s.qsa_q_heads
         << ",\"qsa_kv_heads\":" << s.qsa_kv_heads
         << ",\"qsa_head_dim\":" << s.qsa_head_dim
@@ -644,6 +795,8 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"qk_scale_factor\":" << s.qk_scale_factor
         << ",\"output_multiplier\":" << s.output_multiplier
         << ",\"final_logit_softcapping\":" << s.final_logit_softcapping
+        << ",\"wide_residual_max_forget\":" << s.wide_residual_max_forget
+        << ",\"relu2_clamp_scale\":" << s.relu2_clamp_scale
         << ",\"ple_layer_idx\":" << s.ple_layer_idx
         << ",\"ple_embed_dim\":" << s.ple_embed_dim
         << ",\"ple_conv_dilation\":" << s.ple_conv_dilation
@@ -652,18 +805,36 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"drafter_layers\":" << s.drafter_layers
         << ",\"drafter_hidden\":" << s.drafter_hidden
         << ",\"drafter_n_experts\":" << s.drafter_n_experts
+        << ",\"drafter_mask_token_id\":" << s.drafter_mask_token_id
+        << ",\"drafter_no_rope_layers\":[";
+    for (size_t i = 0; i < s.drafter_no_rope_layers.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << s.drafter_no_rope_layers[i];
+    }
+    oss << "]"
         << ",\"expert_tier\":" << static_cast<int>(s.expert_tier)
         << ",\"ple_store\":" << static_cast<int>(s.ple_store)
-        << ",\"expert_quant\":" << static_cast<int>(s.expert_quant)
-        << ",\"dense_quant\":" << static_cast<int>(s.dense_quant)
-        << ",\"lm_head_quant\":" << static_cast<int>(s.lm_head_quant)
-        << ",\"residual_x_dtype\":" << static_cast<int>(s.residual_x_dtype)
+        << ",\"expert_quant\":\"" << quant_format_name(s.expert_quant) << "\""
+        << ",\"dense_quant\":\"" << quant_format_name(s.dense_quant) << "\""
+        << ",\"lm_head_quant\":\"" << quant_format_name(s.lm_head_quant) << "\""
+        << ",\"residual_x_dtype\":\"" << quant_format_name(s.residual_x_dtype) << "\""
         << ",\"kv_page_tokens\":" << s.kv_page_tokens
         << ",\"max_context_tokens\":" << s.max_context_tokens
+        << ",\"hybrid_layer_pattern\":\"" << json_escape(s.hybrid_layer_pattern) << "\""
         << ",\"layer_types\":[";
     for (int i = 0; i < s.n_layers; ++i) {
         if (i > 0) oss << ",";
         oss << "\"" << layer_type_name(s.layer_types[i]) << "\"";
+    }
+    oss << "],\"layer_ffn_types\":[";
+    for (int i = 0; i < s.n_layers; ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << layer_ffn_type_name(s.layer_ffn_types[i]) << "\"";
+    }
+    oss << "],\"layer_ffn_is_moe\":[";
+    for (int i = 0; i < s.n_layers; ++i) {
+        if (i > 0) oss << ",";
+        oss << static_cast<int>(s.layer_ffn_is_moe[i]);
     }
     oss << "],\"layer_top_k\":[";
     for (int i = 0; i < s.n_layers; ++i) {

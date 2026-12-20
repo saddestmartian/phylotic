@@ -1,25 +1,27 @@
 #pragma once
 // Blackwell sm_120a DFlash-2 Speculative Drafter Kernels (`kernels/dflash2_drafter.cuh`)
-// Implements the exact Muse-Glimmer-1.5-30B-assistant (DFlash-2, B=16) block-diffusion drafter:
+// Unified block-diffusion drafter serving Muse-Glimmer (H=6656, 32Q/8KV, K_conv=2, Top-16),
+// Mistral 5 Nano (H=3072, 24Q/8KV, K_conv=4, Top-32, V=262144, no_rope_layers), and
+// Qwen 3.8 Flash-Next (H=2560):
 //   1. `launch_dflash2_copy_tap_slot`: packs target post-layer residuals into contiguous `[T, N_taps * H]`.
-//   2. `launch_dflash2_ctx_kv_prep_ring`: vectorized warp-per-head weighted standard-`w` K-Norm (`eps=1e-5`)
-//      + CTA-shared NeoX half-split RoPE (FP64 phase reduction, `theta=500000`) -> draft SWA ring buffer
+//   2. `launch_dflash2_ctx_kv_prep_ring`: vectorized warp-per-head weighted standard-`w` K-Norm
+//      + optional CTA-shared NeoX half-split RoPE (`apply_rope=false` for `no_rope_layers`) -> draft SWA ring buffer
 //      with backward-compatible `ring_cap = 0` (`W` or `W + B` zero-rollback ring) + Blackwell PDL.
-//   3. `launch_dflash2_bf16_linear_b16`: Blackwell `m16n8k16` BF16 TC linear for `B <= 16`
+//   3. `launch_dflash2_bf16_linear_b16`: Blackwell `m16n8k16` BF16 TC linear for `B <= 32`
 //      (`kernel_projection` & `hidden_projection`), reading W once across the draft block + PDL.
 //   4. `launch_dflash2_grouped_conv_apply` & fused `launch_dflash2_conv_res_norm_bf16`:
-//      exact 2-tap grouped dynamic causal conv (`prepare` side=0, `finish` side=1) + register-cached
-//      single-pass fused `conv(side=1) + residual_add + rmsnorm_bf16_f32w` with Blackwell PDL.
-//   5. `launch_dflash2_qkv_prep_block`: vectorized warp-per-head weighted standard-`w` QK-Norm (`eps=1e-5`)
-//      + CTA-shared NeoX half-split RoPE for draft block positions `[anchor_pos .. anchor_pos + B - 1]` + PDL.
+//      exact K_conv-tap (`conv_kernel_size in {2, 4}` + generic) grouped dynamic causal conv (`prepare` side=0,
+//      `finish` side=1) + register-cached single-pass fused `conv(side=1) + residual_add + rmsnorm_bf16_f32w` + PDL.
+//   5. `launch_dflash2_qkv_prep_block`: vectorized warp-per-head weighted standard-`w` QK-Norm
+//      + optional CTA-shared NeoX half-split RoPE (`apply_rope=false` for `no_rope_layers`) for draft block + PDL.
 //   6. `launch_dflash2_noncausal_swa_attn` (P0-2b `OPTC_MUSE_DFLASH_ATTN_M3=1`, default ON):
-//      KV-shared Split-KV `m16n8k16` BF16 TC non-causal (`is_causal=false`) SWA-W attention over
+//      KV-shared Split-KV `m16n8k16` BF16 TC non-causal (`is_causal=false`) SWA-W / full attention over
 //      `[cached_ctx_KV (pos < anchor_pos), draft_block_KV (0..B-1)]` with `scale = 1/sqrt(128)` (NO 3.87, NO gate),
-//      `BM=64` (all 4 Q-heads x 16 block tokens share ONE `BKV=32` 2-stage `cp.async` KV load -> 64x KV traffic win!),
+//      `BM=64` (up to 64 queries per KV head share ONE `BKV=32` 2-stage `cp.async` KV load),
 //      `S_SPLITS=16` (`128` CTAs on RTX 5090) + deterministic ascending PDL reduce + `ring_cap` support.
 //   7. `launch_dflash2_add_residual_bf16`: fused `H += X` in BF16 (FP32 accumulation) + PDL.
-//   8. `launch_dflash2_candidate_selector` / `_dev`: 0B-stack exact top-K (`K <= 16`) unary extraction +
-//      vectorized `uint4` & SMEM-cached `pv * zv` single-launch bilinear path walk + PDL.
+//   8. `launch_dflash2_candidate_selector` / `_dev`: 0B-stack exact top-K (`K <= 16` or `K <= 32`, `V <= 262144`)
+//      unary extraction + vectorized `uint4` & SMEM-cached `pv * zv` single-launch bilinear path walk + PDL.
 //   9. `launch_dflash2_swa_ring_backup*` / `_restore_tail*`: `ring_cap`-aware lossless SWA ring save/restore.
 //
 // Invariants:
@@ -43,6 +45,7 @@ static constexpr int kDFlash2HeadDim         = 128;
 static constexpr int kDFlash2DefaultBlockSize = 16;
 static constexpr int kDFlash2MaxBlockSize    = 32;
 static constexpr int kDFlash2MaxTopK         = 16;
+static constexpr int kDFlash2MaxTopK32       = 32; // Nano DFlash-2 (`selector_top_k=32`); callers pass scratch sized for 32
 static constexpr int kDFlash2TopKBlocks      = 256;
 static constexpr int kDFlash2FastTopKBlocks  = 64;
 static constexpr int kDFlash2AttnM3MaxHq     = 32;
@@ -380,16 +383,78 @@ __device__ __forceinline__ void warp_topk16_update_wave(
     thresh_i = __shfl_sync(0xffffffffu, top_i, k_last);
 }
 
+// Exact streaming merge of 32 candidates `(cv, ci)` into warp-distributed sorted Top-32 `(top_v, top_i)`
+// (lanes 0..31 ALWAYS maintained sorted descending under `better_pair`).
+__device__ __forceinline__ void warp_topk32_update_wave(
+    float& top_v, int32_t& top_i, float& thresh_v, int32_t& thresh_i,
+    float cv, int32_t ci, int lane, int k_last
+) {
+    const bool qual = better_pair(cv, ci, thresh_v, thresh_i);
+    uint32_t mask = __ballot_sync(0xffffffffu, qual);
+    if (mask == 0u) return;
+
+    if (__popc(mask) <= 4) {
+        while (mask != 0u) {
+            const int src = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            const float   sv = __shfl_sync(0xffffffffu, cv, src);
+            const int32_t si = __shfl_sync(0xffffffffu, ci, src);
+            const bool beat  = better_pair(sv, si, top_v, top_i);
+            const uint32_t bmask = __ballot_sync(0xffffffffu, beat);
+            if (bmask != 0u) {
+                const int ins = __ffs(bmask) - 1;
+                const float   pv = __shfl_up_sync(0xffffffffu, top_v, 1);
+                const int32_t pi = __shfl_up_sync(0xffffffffu, top_i, 1);
+                if (lane == ins) {
+                    top_v = sv;
+                    top_i = si;
+                } else if (lane > ins) {
+                    top_v = pv;
+                    top_i = pi;
+                }
+            }
+        }
+    } else {
+        float   sv = qual ? cv : -1e30f;
+        int32_t si = qual ? ci : 0x7fffffff;
+        warp_bitonic_sort_desc_32(sv, si, lane);
+        const float   rev_sv = __shfl_sync(0xffffffffu, sv, 31 - lane);
+        const int32_t rev_si = __shfl_sync(0xffffffffu, si, 31 - lane);
+        if (better_pair(rev_sv, rev_si, top_v, top_i)) {
+            top_v = rev_sv;
+            top_i = rev_si;
+        }
+        warp_bitonic_merge_desc_32(top_v, top_i, lane);
+    }
+    thresh_v = __shfl_sync(0xffffffffu, top_v, k_last);
+    thresh_i = __shfl_sync(0xffffffffu, top_i, k_last);
+}
+
+// Merge two 32-element descending sorted lists (A in av/ai, B in bv/bi) -> top-32 descending in av/ai.
+__device__ __forceinline__ void warp_merge_top32_desc(
+    float& av, int32_t& ai, float bv, int32_t bi, int lane
+) {
+    const float   rev_bv = __shfl_sync(0xffffffffu, bv, 31 - lane);
+    const int32_t rev_bi = __shfl_sync(0xffffffffu, bi, 31 - lane);
+    if (better_pair(rev_bv, rev_bi, av, ai)) {
+        av = rev_bv;
+        ai = rev_bi;
+    }
+    warp_bitonic_merge_desc_32(av, ai, lane);
+}
+
 __device__ __forceinline__ void neox_rope_cos_sin_128(
     int pos, int half_d, float rope_theta, float& out_c, float& out_s
 ) {
     // Exact FP64 phase reduction via floor() + __sincosf() -> sub-ULP RoPE accuracy out to 1M context,
-    // fast-path constant -ln(500000)/64 avoids per-thread log(), 0B stack frame!
+    // fast-path constants for 500000 (Muse) & 10000 (Nano) avoid per-thread log(), 0B stack frame!
     constexpr double kTwoPi    = 6.283185307179586476925286766559;
     constexpr double kInvTwoPi = 0.15915494309189533576888376337251;
     const double neg_log_step = (rope_theta == 500000.0f)
         ? -0.20503692777194263
-        : (-log(static_cast<double>(rope_theta)) * (1.0 / 64.0));
+        : ((rope_theta == 10000.0f)
+            ? -0.14391156831212787
+            : (-log(static_cast<double>(rope_theta)) * (1.0 / 64.0)));
     const double inv_freq = exp(neg_log_step * static_cast<double>(half_d));
     const double cycles   = static_cast<double>(pos) * inv_freq * kInvTwoPi;
     const float  ang      = static_cast<float>((cycles - floor(cycles)) * kTwoPi);
@@ -446,6 +511,7 @@ inline void launch_dflash2_copy_tap_slot(
 //    -> Draft SWA Ring Buffer (`[Hkv, rcap, 128]`, supports `W` or `W + B` zero-rollback ring!)
 //    Input `KV_ctx`: [T_ctx, 2 * Hkv * 128] BF16 (contiguous `[K, V]` from `qkv` K/V rows)
 // ============================================================================
+template <bool APPLY_ROPE = true>
 static __global__ __launch_bounds__(128, 6)
 void dflash2_ctx_kv_prep_ring_kernel(
     const __nv_bfloat16* __restrict__ KV_ctx,    // [T_ctx, 2 * Hkv * 128]
@@ -470,11 +536,13 @@ void dflash2_ctx_kv_prep_ring_kernel(
     // Pre-PDL: stage immutable `k_norm_w` & compute CTA-shared NeoX RoPE cos/sin ONCE for 4 heads!
     sh_kn[tid] = __ldg(k_norm_w + tid);
     const int pos = __ldg(pos_ids + t);
-    if (tid < 64) {
-        float c, s;
-        dflash2_detail::neox_rope_cos_sin_128(pos, tid, rope_theta, c, s);
-        sh_cos[tid] = c;
-        sh_sin[tid] = s;
+    if constexpr (APPLY_ROPE) {
+        if (tid < 64) {
+            float c, s;
+            dflash2_detail::neox_rope_cos_sin_128(pos, tid, rope_theta, c, s);
+            sh_cos[tid] = c;
+            sh_sin[tid] = s;
+        }
     }
 
     dflash2_detail::pdl_wait();
@@ -505,10 +573,16 @@ void dflash2_ctx_kv_prep_ring_kernel(
         const float y0 = hi_f.x * inv * sh_kn[64 + p0];
         const float y1 = hi_f.y * inv * sh_kn[64 + p1];
 
-        const float c0 = sh_cos[p0], s0 = sh_sin[p0];
-        const float c1 = sh_cos[p1], s1 = sh_sin[p1];
-        const __nv_bfloat162 rot_lo = __floats2bfloat162_rn(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1);
-        const __nv_bfloat162 rot_hi = __floats2bfloat162_rn(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1);
+        __nv_bfloat162 rot_lo, rot_hi;
+        if constexpr (APPLY_ROPE) {
+            const float c0 = sh_cos[p0], s0 = sh_sin[p0];
+            const float c1 = sh_cos[p1], s1 = sh_sin[p1];
+            rot_lo = __floats2bfloat162_rn(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1);
+            rot_hi = __floats2bfloat162_rn(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1);
+        } else {
+            rot_lo = __floats2bfloat162_rn(x0, x1);
+            rot_hi = __floats2bfloat162_rn(y0, y1);
+        }
 
         const size_t ring_base = (static_cast<size_t>(hkv) * rcap + slot) * D;
         *reinterpret_cast<__nv_bfloat162*>(K_ring + ring_base + p0)      = rot_lo;
@@ -529,7 +603,8 @@ inline void launch_dflash2_ctx_kv_prep_ring(
     __nv_bfloat16*       V_ring,
     int T_ctx, int Hkv, int swa_window, float rope_theta, float eps,
     cudaStream_t stream = nullptr,
-    int ring_cap = 0
+    int ring_cap = 0,
+    bool apply_rope = true
 ) {
     if (T_ctx <= 0 || Hkv <= 0 || swa_window <= 0) return;
     const int rcap   = (ring_cap > 0) ? ring_cap : swa_window;
@@ -537,14 +612,25 @@ inline void launch_dflash2_ctx_kv_prep_ring(
     const int n_eff  = (T_ctx > swa_window) ? swa_window : T_ctx;
     const int t_skip = T_ctx - n_eff;
     const size_t kv_row_elems = 2ULL * static_cast<size_t>(Hkv) * kDFlash2HeadDim;
-    dflash2_detail::launch_pdl(
-        optc_muse_dflash_pdl(),
-        dim3((Hkv + 3) / 4, n_eff), dim3(128), 0, stream,
-        dflash2_ctx_kv_prep_ring_kernel,
-        KV_ctx + static_cast<size_t>(t_skip) * kv_row_elems,
-        k_norm_w,
-        pos_ids + t_skip,
-        K_ring, V_ring, n_eff, Hkv, rcap, rope_theta, eps);
+    if (apply_rope) {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(),
+            dim3((Hkv + 3) / 4, n_eff), dim3(128), 0, stream,
+            dflash2_ctx_kv_prep_ring_kernel<true>,
+            KV_ctx + static_cast<size_t>(t_skip) * kv_row_elems,
+            k_norm_w,
+            pos_ids + t_skip,
+            K_ring, V_ring, n_eff, Hkv, rcap, rope_theta, eps);
+    } else {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(),
+            dim3((Hkv + 3) / 4, n_eff), dim3(128), 0, stream,
+            dflash2_ctx_kv_prep_ring_kernel<false>,
+            KV_ctx + static_cast<size_t>(t_skip) * kv_row_elems,
+            k_norm_w,
+            pos_ids + t_skip,
+            K_ring, V_ring, n_eff, Hkv, rcap, rope_theta, eps);
+    }
 }
 
 // ============================================================================
@@ -822,22 +908,24 @@ inline void launch_dflash2_bf16_linear_b16(
 }
 
 // ============================================================================
-// 4. Exact 2-Tap Grouped Dynamic Causal Convolution (`attention_conv` & `mlp_conv`)
-//    - `base_kernel`: [2 (side), 2 (tap), H] BF16
-//    - `delta`:       [B, 2 (side), 2 (tap), G] BF16 (output of `kernel_projection(x_pre)`)
+// 4. Exact K_conv-Tap Grouped Dynamic Causal Convolution (`attention_conv` & `mlp_conv`)
+//    - Supports `conv_kernel_size = 2` (Muse, default, 100% bit-identical!) & `4` (Nano) + generic `K_conv >= 1`.
+//    - `base_kernel`: [2 (side), K_conv (tap), H] BF16
+//    - `delta`:       [B, 2 (side), K_conv (tap), G] BF16 (output of `kernel_projection(x_pre)`)
 //    - `side = 0` (`prepare`), `side = 1` (`finish`)
-//    - Verified tap order: `tap = 0` -> current `b`, `tap = 1` -> previous `b - 1` (0 at `b == 0`):
-//      `out[b, c] = (base[side,0,c] + delta[b,side,0,c/G_sz]) * x[b,c]`
-//                 `+ (b >= 1 ? (base[side,1,c] + delta[b,side,1,c/G_sz]) * x[b-1,c] : 0)`
+//    - Verified tap order (Muse K=2 & Nano K=4): `tap = t` -> `b - t` (0 when `b < t`):
+//      `out[b, c] = sum_{t=0..min(b, K_conv-1)} (base[side,t,c] + delta[b,side,t,c/G_sz]) * x[b-t,c]`
 // ============================================================================
+template <int CONV_K = 2>
 static __global__ __launch_bounds__(128, 6)
 void dflash2_grouped_conv_apply_vec_kernel(
     const __nv_bfloat16* __restrict__ X,           // [B, H] (16B aligned)
-    const __nv_bfloat16* __restrict__ base_kernel, // [2, 2, H] (16B aligned)
-    const __nv_bfloat16* __restrict__ delta,       // [B, 2, 2, G]
+    const __nv_bfloat16* __restrict__ base_kernel, // [2, CONV_K, H] (16B aligned)
+    const __nv_bfloat16* __restrict__ delta,       // [B, 2, CONV_K, G]
     __nv_bfloat16*       __restrict__ Y,           // [B, H] (16B aligned, must NOT alias X!)
     int B, int H, int conv_group_size, int side
 ) {
+    static_assert(CONV_K == 2 || CONV_K == 4, "CONV_K must be 2 or 4");
     const int c_off = (static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
     const int b     = static_cast<int>(blockIdx.y);
     if (b >= B || c_off >= H) return;
@@ -845,42 +933,70 @@ void dflash2_grouped_conv_apply_vec_kernel(
     const int G = H / conv_group_size;
     const int g = c_off / conv_group_size; // identical for all 8 channels when (conv_group_size & 7) == 0
 
-    // Pre-PDL: prefetch immutable `base_kernel` uint4 chunks (8 BF16) before waiting on dynamic `X`/`delta`!
-    const uint4 b0_u4 = __ldg(reinterpret_cast<const uint4*>(base_kernel + (side * 2 + 0) * H + c_off));
-    const uint4 b1_u4 = (b >= 1)
-        ? __ldg(reinterpret_cast<const uint4*>(base_kernel + (side * 2 + 1) * H + c_off))
-        : make_uint4(0u, 0u, 0u, 0u);
+    // Pre-PDL: prefetch immutable `base_kernel` tap 0 (and tap 1 for CONV_K==2) before waiting on dynamic `X`/`delta`!
+    const uint4 b0_u4 = __ldg(reinterpret_cast<const uint4*>(base_kernel + (side * CONV_K + 0) * H + c_off));
+    uint4 b1_u4 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (CONV_K == 2) {
+        if (b >= 1) b1_u4 = __ldg(reinterpret_cast<const uint4*>(base_kernel + (side * CONV_K + 1) * H + c_off));
+    }
 
     dflash2_detail::pdl_wait();
 
-    const float d0 = __bfloat162float(__ldg(delta + ((b * 2 + side) * 2 + 0) * G + g));
-    const float d1 = (b >= 1) ? __bfloat162float(__ldg(delta + ((b * 2 + side) * 2 + 1) * G + g)) : 0.0f;
-
+    const float d0 = __bfloat162float(__ldg(delta + ((b * 2 + side) * CONV_K + 0) * G + g));
     const uint4 x0_u4 = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(b) * H + c_off));
-    const uint4 x1_u4 = (b >= 1)
-        ? __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(b - 1) * H + c_off))
-        : make_uint4(0u, 0u, 0u, 0u);
 
-    const auto* b0v = reinterpret_cast<const __nv_bfloat162*>(&b0_u4);
-    const auto* b1v = reinterpret_cast<const __nv_bfloat162*>(&b1_u4);
-    const auto* x0v = reinterpret_cast<const __nv_bfloat162*>(&x0_u4);
-    const auto* x1v = reinterpret_cast<const __nv_bfloat162*>(&x1_u4);
+    float y_acc[8];
+    {
+        const auto* b0v = reinterpret_cast<const __nv_bfloat162*>(&b0_u4);
+        const auto* x0v = reinterpret_cast<const __nv_bfloat162*>(&x0_u4);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const float2 b0f = __bfloat1622float2(b0v[p]);
+            const float2 x0f = __bfloat1622float2(x0v[p]);
+            y_acc[p * 2 + 0] = (b0f.x + d0) * x0f.x;
+            y_acc[p * 2 + 1] = (b0f.y + d0) * x0f.y;
+        }
+    }
+
+    if constexpr (CONV_K == 2) {
+        if (b >= 1) {
+            const float d1 = __bfloat162float(__ldg(delta + ((b * 2 + side) * 2 + 1) * G + g));
+            const uint4 x1_u4 = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(b - 1) * H + c_off));
+            const auto* b1v = reinterpret_cast<const __nv_bfloat162*>(&b1_u4);
+            const auto* x1v = reinterpret_cast<const __nv_bfloat162*>(&x1_u4);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 b1f = __bfloat1622float2(b1v[p]);
+                const float2 x1f = __bfloat1622float2(x1v[p]);
+                y_acc[p * 2 + 0] = fmaf(b1f.x + d1, x1f.x, y_acc[p * 2 + 0]);
+                y_acc[p * 2 + 1] = fmaf(b1f.y + d1, x1f.y, y_acc[p * 2 + 1]);
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int tap = 1; tap < CONV_K; ++tap) {
+            if (b >= tap) {
+                const uint4 bt_u4 = __ldg(reinterpret_cast<const uint4*>(base_kernel + (side * CONV_K + tap) * H + c_off));
+                const float dt    = __bfloat162float(__ldg(delta + ((b * 2 + side) * CONV_K + tap) * G + g));
+                const uint4 xt_u4 = __ldg(reinterpret_cast<const uint4*>(X + static_cast<size_t>(b - tap) * H + c_off));
+                const auto* btv = reinterpret_cast<const __nv_bfloat162*>(&bt_u4);
+                const auto* xtv = reinterpret_cast<const __nv_bfloat162*>(&xt_u4);
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 btf = __bfloat1622float2(btv[p]);
+                    const float2 xtf = __bfloat1622float2(xtv[p]);
+                    y_acc[p * 2 + 0] = fmaf(btf.x + dt, xtf.x, y_acc[p * 2 + 0]);
+                    y_acc[p * 2 + 1] = fmaf(btf.y + dt, xtf.y, y_acc[p * 2 + 1]);
+                }
+            }
+        }
+    }
+
     uint4 out_u4;
     auto* ov = reinterpret_cast<__nv_bfloat162*>(&out_u4);
-
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
-        const float2 b0f = __bfloat1622float2(b0v[p]);
-        const float2 x0f = __bfloat1622float2(x0v[p]);
-        float yx = (b0f.x + d0) * x0f.x;
-        float yy = (b0f.y + d0) * x0f.y;
-        if (b >= 1) {
-            const float2 b1f = __bfloat1622float2(b1v[p]);
-            const float2 x1f = __bfloat1622float2(x1v[p]);
-            yx = fmaf(b1f.x + d1, x1f.x, yx);
-            yy = fmaf(b1f.y + d1, x1f.y, yy);
-        }
-        ov[p] = __floats2bfloat162_rn(yx, yy);
+        ov[p] = __floats2bfloat162_rn(y_acc[p * 2 + 0], y_acc[p * 2 + 1]);
     }
 
     dflash2_detail::pdl_trigger();
@@ -890,10 +1006,10 @@ void dflash2_grouped_conv_apply_vec_kernel(
 static __global__ __launch_bounds__(256, 4)
 void dflash2_grouped_conv_apply_kernel(
     const __nv_bfloat16* __restrict__ X,           // [B, H]
-    const __nv_bfloat16* __restrict__ base_kernel, // [2, 2, H]
-    const __nv_bfloat16* __restrict__ delta,       // [B, 2, 2, G]
+    const __nv_bfloat16* __restrict__ base_kernel, // [2, K_conv, H]
+    const __nv_bfloat16* __restrict__ delta,       // [B, 2, K_conv, G]
     __nv_bfloat16*       __restrict__ Y,           // [B, H] (must NOT alias X!)
-    int B, int H, int conv_group_size, int side
+    int B, int H, int conv_group_size, int side, int conv_kernel_size = 2
 ) {
     const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int b = static_cast<int>(blockIdx.y);
@@ -902,20 +1018,19 @@ void dflash2_grouped_conv_apply_kernel(
     const int G = H / conv_group_size;
     const int g = c / conv_group_size;
 
-    // Pre-PDL: prefetch immutable `base_kernel` before waiting on dynamic `X` / `delta`!
-    const float base0 = __bfloat162float(__ldg(base_kernel + (side * 2 + 0) * H + c));
-    const float base1 = (b >= 1) ? __bfloat162float(__ldg(base_kernel + (side * 2 + 1) * H + c)) : 0.0f;
+    // Pre-PDL: prefetch immutable `base_kernel` tap 0 before waiting on dynamic `X` / `delta`!
+    const float base0 = __bfloat162float(__ldg(base_kernel + (side * conv_kernel_size + 0) * H + c));
 
     dflash2_detail::pdl_wait();
 
-    const float delta0 = __bfloat162float(delta[((b * 2 + side) * 2 + 0) * G + g]);
-    const float k0     = base0 + delta0;
-    float acc          = k0 * __bfloat162float(X[static_cast<size_t>(b) * H + c]);
+    const float delta0 = __bfloat162float(delta[((b * 2 + side) * conv_kernel_size + 0) * G + g]);
+    float acc          = (base0 + delta0) * __bfloat162float(X[static_cast<size_t>(b) * H + c]);
 
-    if (b >= 1) {
-        const float delta1 = __bfloat162float(delta[((b * 2 + side) * 2 + 1) * G + g]);
-        const float k1     = base1 + delta1;
-        acc = fmaf(k1, __bfloat162float(X[static_cast<size_t>(b - 1) * H + c]), acc);
+    const int max_tap = (b + 1 < conv_kernel_size) ? (b + 1) : conv_kernel_size;
+    for (int tap = 1; tap < max_tap; ++tap) {
+        const float bt = __bfloat162float(__ldg(base_kernel + (side * conv_kernel_size + tap) * H + c));
+        const float dt = __bfloat162float(delta[((b * 2 + side) * conv_kernel_size + tap) * G + g]);
+        acc = fmaf(bt + dt, __bfloat162float(X[static_cast<size_t>(b - tap) * H + c]), acc);
     }
     dflash2_detail::pdl_trigger();
     Y[static_cast<size_t>(b) * H + c] = __float2bfloat16(acc);
@@ -927,51 +1042,62 @@ inline void launch_dflash2_grouped_conv_apply(
     const __nv_bfloat16* delta,
     __nv_bfloat16*       Y,
     int B, int H, int conv_group_size, int side,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    int conv_kernel_size = 2
 ) {
-    if (B <= 0 || H <= 0 || conv_group_size <= 0) return;
-    const bool vec_ok = ((H & 7) == 0) && ((conv_group_size & 7) == 0)
+    if (B <= 0 || H <= 0 || conv_group_size <= 0 || conv_kernel_size <= 0) return;
+    const bool vec_ok = (conv_kernel_size == 2 || conv_kernel_size == 4)
+                     && ((H & 7) == 0) && ((conv_group_size & 7) == 0)
                      && ((reinterpret_cast<uintptr_t>(X)           & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(base_kernel) & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(Y)           & 15u) == 0u);
     if (vec_ok) {
         const int h8 = H >> 3;
-        dflash2_detail::launch_pdl(
-            optc_muse_dflash_pdl(),
-            dim3((h8 + 127) / 128, B), dim3(128), 0, stream,
-            dflash2_grouped_conv_apply_vec_kernel,
-            X, base_kernel, delta, Y, B, H, conv_group_size, side);
+        if (conv_kernel_size == 2) {
+            dflash2_detail::launch_pdl(
+                optc_muse_dflash_pdl(),
+                dim3((h8 + 127) / 128, B), dim3(128), 0, stream,
+                dflash2_grouped_conv_apply_vec_kernel<2>,
+                X, base_kernel, delta, Y, B, H, conv_group_size, side);
+        } else {
+            dflash2_detail::launch_pdl(
+                optc_muse_dflash_pdl(),
+                dim3((h8 + 127) / 128, B), dim3(128), 0, stream,
+                dflash2_grouped_conv_apply_vec_kernel<4>,
+                X, base_kernel, delta, Y, B, H, conv_group_size, side);
+        }
         return;
     }
     dflash2_detail::launch_pdl(
         optc_muse_dflash_pdl(),
         dim3((H + 255) / 256, B), dim3(256), 0, stream,
         dflash2_grouped_conv_apply_kernel,
-        X, base_kernel, delta, Y, B, H, conv_group_size, side);
+        X, base_kernel, delta, Y, B, H, conv_group_size, side, conv_kernel_size);
 }
 
 // ============================================================================
 // 4b. P1-2 Fused `grouped_conv_apply(side) + residual_add(H_res += conv) + rmsnorm_bf16_f32w`
 //     Eliminates 2 kernel launches + intermediate conv_out & H_res HBM/L2 round-trips per sub-layer!
-//     - Fast register-cached 1-pass vectorized `uint4` kernel for `H <= 8192, (H&7)==0, (G_sz&7)==0`:
-//       * `THREADS=256` (`H <= 4096`, e.g. `muse_mini` `H=512`)
+//     - Fast register-cached 1-pass vectorized `uint4` kernel for `H <= 8192, (H&7)==0, (G_sz&7)==0, K_conv in {2,4}`:
+//       * `THREADS=256` (`H <= 4096`, e.g. `muse_mini` `H=512`, Flash-Next `H=2560`, Nano `H=3072`)
 //       * `THREADS=512` (`4096 < H <= 8192`, e.g. Muse-Glimmer-30B `H=6656`, `G_sz=16`)
 //       Each thread holds 2 x `uint4` (16 BF16) in registers -> ZERO re-reads of `X_in`/`H_res`, 0B spills!
-//     - General fallback kernel handles arbitrary `H > 8192` or unaligned pointers/group sizes.
-//     - NOTE: `X_norm_out` must NOT alias `X_in` when `B > 1` (CTA `b` reads `X_in[b-1]`).
+//     - General fallback kernel handles arbitrary `H > 8192`, any `conv_kernel_size`, or unaligned pointers.
+//     - NOTE: `X_norm_out` must NOT alias `X_in` when `B > 1` (CTA `b` reads `X_in[b-1..b-K+1]`).
 //     - `norm_row_offset`: `0` for normal layers; `1` for final layer (`b=1..B-1 -> X_norm_out[0..B-2]`).
 // ============================================================================
-template <int THREADS>
+template <int THREADS, int CONV_K = 2>
 static __global__ __launch_bounds__(THREADS, (THREADS <= 256) ? 4 : 2)
 void dflash2_conv_res_norm_vec_bf16_kernel(
     const __nv_bfloat16* __restrict__ X_in,        // [B, H] (16B aligned)
-    const __nv_bfloat16* __restrict__ base_kernel, // [2, 2, H] (16B aligned)
-    const __nv_bfloat16* __restrict__ delta,       // [B, 2, 2, G]
+    const __nv_bfloat16* __restrict__ base_kernel, // [2, CONV_K, H] (16B aligned)
+    const __nv_bfloat16* __restrict__ delta,       // [B, 2, CONV_K, G]
     __nv_bfloat16*       __restrict__ H_res,       // [B, H] in-place residual (16B aligned)
     const float*         __restrict__ norm_w,      // optional [H] FP32 (16B aligned)
     __nv_bfloat16*       __restrict__ X_norm_out,  // optional [B - norm_row_offset, H] (16B aligned, != X_in)
     int B, int H, int conv_group_size, int side, float eps, int norm_row_offset
 ) {
+    static_assert(CONV_K == 2 || CONV_K == 4, "CONV_K must be 2 or 4");
     constexpr int kWarps = THREADS / 32;
     const int b   = static_cast<int>(blockIdx.x);
     const int tid = threadIdx.x; // 0..THREADS-1
@@ -980,10 +1106,10 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
     if (b >= B) return;
 
     const int G = H / conv_group_size;
-    const __nv_bfloat16* base0_ptr = base_kernel + static_cast<size_t>(side * 2 + 0) * H;
-    const __nv_bfloat16* base1_ptr = base_kernel + static_cast<size_t>(side * 2 + 1) * H;
-    const __nv_bfloat16* del0_ptr  = delta + static_cast<size_t>((b * 2 + side) * 2 + 0) * G;
-    const __nv_bfloat16* del1_ptr  = delta + static_cast<size_t>((b * 2 + side) * 2 + 1) * G;
+    const __nv_bfloat16* base0_ptr = base_kernel + static_cast<size_t>(side * CONV_K + 0) * H;
+    const __nv_bfloat16* base1_ptr = base_kernel + static_cast<size_t>(side * CONV_K + 1) * H;
+    const __nv_bfloat16* del0_ptr  = delta + static_cast<size_t>((b * 2 + side) * CONV_K + 0) * G;
+    const __nv_bfloat16* del1_ptr  = delta + static_cast<size_t>((b * 2 + side) * CONV_K + 1) * G;
 
     // Pre-PDL: prefetch immutable `base_kernel` & `norm_w` chunks (2 x 8 = 16 channels/thread -> H <= THREADS * 16)
     const int c_off0 = tid * 8;
@@ -993,9 +1119,13 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
     const bool do_norm = (norm_w != nullptr && X_norm_out != nullptr && b >= norm_row_offset);
 
     uint4 b0_0 = has0 ? __ldg(reinterpret_cast<const uint4*>(base0_ptr + c_off0)) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 b1_0 = (has0 && b >= 1) ? __ldg(reinterpret_cast<const uint4*>(base1_ptr + c_off0)) : make_uint4(0u, 0u, 0u, 0u);
     uint4 b0_1 = has1 ? __ldg(reinterpret_cast<const uint4*>(base0_ptr + c_off1)) : make_uint4(0u, 0u, 0u, 0u);
-    uint4 b1_1 = (has1 && b >= 1) ? __ldg(reinterpret_cast<const uint4*>(base1_ptr + c_off1)) : make_uint4(0u, 0u, 0u, 0u);
+    uint4 b1_0 = make_uint4(0u, 0u, 0u, 0u);
+    uint4 b1_1 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (CONV_K == 2) {
+        if (has0 && b >= 1) b1_0 = __ldg(reinterpret_cast<const uint4*>(base1_ptr + c_off0));
+        if (has1 && b >= 1) b1_1 = __ldg(reinterpret_cast<const uint4*>(base1_ptr + c_off1));
+    }
 
     float4 w0a = make_float4(0.f, 0.f, 0.f, 0.f), w0b = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 w1a = make_float4(0.f, 0.f, 0.f, 0.f), w1b = make_float4(0.f, 0.f, 0.f, 0.f);
@@ -1020,33 +1150,66 @@ void dflash2_conv_res_norm_vec_bf16_kernel(
                               uint4& out_h_u4, float& ss_acc) {
         const int g = c_off / conv_group_size; // exact for all 8 lanes when (conv_group_size & 7) == 0!
         const float d0 = __bfloat162float(__ldg(del0_ptr + g));
-        const float d1 = (b >= 1) ? __bfloat162float(__ldg(del1_ptr + g)) : 0.0f;
-
         const uint4 x0_u4 = __ldg(reinterpret_cast<const uint4*>(x_cur + c_off));
-        const uint4 x1_u4 = (b >= 1) ? __ldg(reinterpret_cast<const uint4*>(x_prev + c_off)) : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 hr_u4 = *reinterpret_cast<const uint4*>(h_cur + c_off);
 
-        const auto* b0v = reinterpret_cast<const __nv_bfloat162*>(&b0_u4);
-        const auto* b1v = reinterpret_cast<const __nv_bfloat162*>(&b1_u4);
-        const auto* x0v = reinterpret_cast<const __nv_bfloat162*>(&x0_u4);
-        const auto* x1v = reinterpret_cast<const __nv_bfloat162*>(&x1_u4);
-        const auto* hrv = reinterpret_cast<const __nv_bfloat162*>(&hr_u4);
-        auto*       nhv = reinterpret_cast<__nv_bfloat162*>(&out_h_u4);
+        float y_acc[8];
+        {
+            const auto* b0v = reinterpret_cast<const __nv_bfloat162*>(&b0_u4);
+            const auto* x0v = reinterpret_cast<const __nv_bfloat162*>(&x0_u4);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 b0f = __bfloat1622float2(b0v[p]);
+                const float2 x0f = __bfloat1622float2(x0v[p]);
+                y_acc[p * 2 + 0] = (b0f.x + d0) * x0f.x;
+                y_acc[p * 2 + 1] = (b0f.y + d0) * x0f.y;
+            }
+        }
+
+        if constexpr (CONV_K == 2) {
+            if (b >= 1) {
+                const float d1    = __bfloat162float(__ldg(del1_ptr + g));
+                const uint4 x1_u4 = __ldg(reinterpret_cast<const uint4*>(x_prev + c_off));
+                const auto* b1v = reinterpret_cast<const __nv_bfloat162*>(&b1_u4);
+                const auto* x1v = reinterpret_cast<const __nv_bfloat162*>(&x1_u4);
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const float2 b1f = __bfloat1622float2(b1v[p]);
+                    const float2 x1f = __bfloat1622float2(x1v[p]);
+                    y_acc[p * 2 + 0] = fmaf(b1f.x + d1, x1f.x, y_acc[p * 2 + 0]);
+                    y_acc[p * 2 + 1] = fmaf(b1f.y + d1, x1f.y, y_acc[p * 2 + 1]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int tap = 1; tap < CONV_K; ++tap) {
+                if (b >= tap) {
+                    const uint4 bt_u4 = __ldg(reinterpret_cast<const uint4*>(
+                        base_kernel + static_cast<size_t>(side * CONV_K + tap) * H + c_off));
+                    const float dt = __bfloat162float(__ldg(
+                        delta + static_cast<size_t>((b * 2 + side) * CONV_K + tap) * G + g));
+                    const uint4 xt_u4 = __ldg(reinterpret_cast<const uint4*>(
+                        X_in + static_cast<size_t>(b - tap) * H + c_off));
+                    const auto* btv = reinterpret_cast<const __nv_bfloat162*>(&bt_u4);
+                    const auto* xtv = reinterpret_cast<const __nv_bfloat162*>(&xt_u4);
+                    #pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const float2 btf = __bfloat1622float2(btv[p]);
+                        const float2 xtf = __bfloat1622float2(xtv[p]);
+                        y_acc[p * 2 + 0] = fmaf(btf.x + dt, xtf.x, y_acc[p * 2 + 0]);
+                        y_acc[p * 2 + 1] = fmaf(btf.y + dt, xtf.y, y_acc[p * 2 + 1]);
+                    }
+                }
+            }
+        }
+
+        const uint4 hr_u4 = *reinterpret_cast<const uint4*>(h_cur + c_off);
+        const auto* hrv   = reinterpret_cast<const __nv_bfloat162*>(&hr_u4);
+        auto*       nhv   = reinterpret_cast<__nv_bfloat162*>(&out_h_u4);
 
         #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            const float2 b0f = __bfloat1622float2(b0v[p]);
-            const float2 x0f = __bfloat1622float2(x0v[p]);
-            float yx = (b0f.x + d0) * x0f.x;
-            float yy = (b0f.y + d0) * x0f.y;
-            if (b >= 1) {
-                const float2 b1f = __bfloat1622float2(b1v[p]);
-                const float2 x1f = __bfloat1622float2(x1v[p]);
-                yx = fmaf(b1f.x + d1, x1f.x, yx);
-                yy = fmaf(b1f.y + d1, x1f.y, yy);
-            }
             // Match unfused BF16 rounding between conv -> residual_add -> rmsnorm
-            const __nv_bfloat162 y_b2 = __floats2bfloat162_rn(yx, yy);
+            const __nv_bfloat162 y_b2 = __floats2bfloat162_rn(y_acc[p * 2 + 0], y_acc[p * 2 + 1]);
             const float2 yf = __bfloat1622float2(y_b2);
             const float2 hf = __bfloat1622float2(hrv[p]);
             const __nv_bfloat162 nh = __floats2bfloat162_rn(hf.x + yf.x, hf.y + yf.y);
@@ -1113,7 +1276,7 @@ void dflash2_conv_res_norm_generic_bf16_kernel(
     __nv_bfloat16*       __restrict__ H_res,
     const float*         __restrict__ norm_w,
     __nv_bfloat16*       __restrict__ X_norm_out,
-    int B, int H, int conv_group_size, int side, float eps, int norm_row_offset
+    int B, int H, int conv_group_size, int side, float eps, int norm_row_offset, int conv_kernel_size = 2
 ) {
     constexpr int kWarps = 8;
     const int b   = static_cast<int>(blockIdx.x);
@@ -1125,19 +1288,20 @@ void dflash2_conv_res_norm_generic_bf16_kernel(
     dflash2_detail::pdl_wait();
 
     const int G = H / conv_group_size;
+    const int max_tap = (b + 1 < conv_kernel_size) ? (b + 1) : conv_kernel_size;
     const bool do_norm = (norm_w != nullptr && X_norm_out != nullptr && b >= norm_row_offset);
     __nv_bfloat16* h_cur = H_res + static_cast<size_t>(b) * H;
     float ss = 0.0f;
 
     for (int c = tid; c < H; c += 256) {
         const int g = c / conv_group_size;
-        const float k0 = __bfloat162float(base_kernel[(side * 2 + 0) * H + c])
-                       + __bfloat162float(delta[((b * 2 + side) * 2 + 0) * G + g]);
+        const float k0 = __bfloat162float(base_kernel[(side * conv_kernel_size + 0) * H + c])
+                       + __bfloat162float(delta[((b * 2 + side) * conv_kernel_size + 0) * G + g]);
         float acc = k0 * __bfloat162float(X_in[static_cast<size_t>(b) * H + c]);
-        if (b >= 1) {
-            const float k1 = __bfloat162float(base_kernel[(side * 2 + 1) * H + c])
-                           + __bfloat162float(delta[((b * 2 + side) * 2 + 1) * G + g]);
-            acc = fmaf(k1, __bfloat162float(X_in[static_cast<size_t>(b - 1) * H + c]), acc);
+        for (int tap = 1; tap < max_tap; ++tap) {
+            const float kt = __bfloat162float(base_kernel[(side * conv_kernel_size + tap) * H + c])
+                           + __bfloat162float(delta[((b * 2 + side) * conv_kernel_size + tap) * G + g]);
+            acc = fmaf(kt, __bfloat162float(X_in[static_cast<size_t>(b - tap) * H + c]), acc);
         }
         const float y_bf16 = __bfloat162float(__float2bfloat16(acc));
         const __nv_bfloat16 nh = __float2bfloat16(__bfloat162float(h_cur[c]) + y_bf16);
@@ -1176,17 +1340,19 @@ void dflash2_conv_res_norm_generic_bf16_kernel(
 
 inline void launch_dflash2_conv_res_norm_bf16(
     const __nv_bfloat16* X_in,        // [B, H] sub-layer output (must NOT alias X_norm_out if B > 1)
-    const __nv_bfloat16* base_kernel, // [2, 2, H]
-    const __nv_bfloat16* delta,       // [B, 2, 2, G]
+    const __nv_bfloat16* base_kernel, // [2, K_conv, H]
+    const __nv_bfloat16* delta,       // [B, 2, K_conv, G]
     __nv_bfloat16*       H_res,       // [B, H] in-place residual: H_res += conv(X_in)
     const float*         norm_w,      // optional [H] FP32 (nullptr -> skip RMSNorm)
     __nv_bfloat16*       X_norm_out,  // optional [B - norm_row_offset, H]
     int B, int H, int conv_group_size, int side, float eps,
     cudaStream_t stream = nullptr,
-    int norm_row_offset = 0
+    int norm_row_offset = 0,
+    int conv_kernel_size = 2
 ) {
-    if (B <= 0 || H <= 0 || conv_group_size <= 0) return;
-    const bool vec_ok = (H <= 8192) && ((H & 7) == 0) && ((conv_group_size & 7) == 0)
+    if (B <= 0 || H <= 0 || conv_group_size <= 0 || conv_kernel_size <= 0) return;
+    const bool vec_ok = (conv_kernel_size == 2 || conv_kernel_size == 4)
+                     && (H <= 8192) && ((H & 7) == 0) && ((conv_group_size & 7) == 0)
                      && ((reinterpret_cast<uintptr_t>(X_in)        & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(base_kernel) & 15u) == 0u)
                      && ((reinterpret_cast<uintptr_t>(H_res)       & 15u) == 0u)
@@ -1194,32 +1360,49 @@ inline void launch_dflash2_conv_res_norm_bf16(
                      && ((reinterpret_cast<uintptr_t>(X_norm_out)  & 15u) == 0u);
     if (vec_ok) {
         if (H <= 4096) {
-            dflash2_detail::launch_pdl(
-                optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
-                dflash2_conv_res_norm_vec_bf16_kernel<256>,
-                X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
-                B, H, conv_group_size, side, eps, norm_row_offset);
+            if (conv_kernel_size == 2) {
+                dflash2_detail::launch_pdl(
+                    optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
+                    dflash2_conv_res_norm_vec_bf16_kernel<256, 2>,
+                    X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                    B, H, conv_group_size, side, eps, norm_row_offset);
+            } else {
+                dflash2_detail::launch_pdl(
+                    optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
+                    dflash2_conv_res_norm_vec_bf16_kernel<256, 4>,
+                    X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                    B, H, conv_group_size, side, eps, norm_row_offset);
+            }
         } else {
-            dflash2_detail::launch_pdl(
-                optc_muse_dflash_pdl(), dim3(B), dim3(512), 0, stream,
-                dflash2_conv_res_norm_vec_bf16_kernel<512>,
-                X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
-                B, H, conv_group_size, side, eps, norm_row_offset);
+            if (conv_kernel_size == 2) {
+                dflash2_detail::launch_pdl(
+                    optc_muse_dflash_pdl(), dim3(B), dim3(512), 0, stream,
+                    dflash2_conv_res_norm_vec_bf16_kernel<512, 2>,
+                    X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                    B, H, conv_group_size, side, eps, norm_row_offset);
+            } else {
+                dflash2_detail::launch_pdl(
+                    optc_muse_dflash_pdl(), dim3(B), dim3(512), 0, stream,
+                    dflash2_conv_res_norm_vec_bf16_kernel<512, 4>,
+                    X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+                    B, H, conv_group_size, side, eps, norm_row_offset);
+            }
         }
     } else {
         dflash2_detail::launch_pdl(
             optc_muse_dflash_pdl(), dim3(B), dim3(256), 0, stream,
             dflash2_conv_res_norm_generic_bf16_kernel,
             X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
-            B, H, conv_group_size, side, eps, norm_row_offset);
+            B, H, conv_group_size, side, eps, norm_row_offset, conv_kernel_size);
     }
 }
 
 // ============================================================================
-// 5. Draft Block QKV Prep -> Vectorized Warp-Per-Head Weighted QK-Norm + CTA-Shared NeoX RoPE
+// 5. Draft Block QKV Prep -> Vectorized Warp-Per-Head Weighted QK-Norm + Optional CTA-Shared NeoX RoPE
 //    Input `QKV_block`: [B, (Hq + 2 * Hkv) * 128] BF16 (contiguous `[Q, K, V]`)
-//    Computes `cos/sin[64]` ONCE per CTA (20x fewer FP64 trig ops!) + coalesced 128B I/O + PDL!
+//    Computes `cos/sin[64]` ONCE per CTA (or skips RoPE when `apply_rope=false` for `no_rope_layers`) + PDL!
 // ============================================================================
+template <bool APPLY_ROPE = true>
 static __global__ __launch_bounds__(128, 6)
 void dflash2_qkv_prep_block_kernel(
     const __nv_bfloat16* __restrict__ QKV_block,    // [B, (Hq + 2*Hkv) * 128]
@@ -1248,12 +1431,14 @@ void dflash2_qkv_prep_block_kernel(
     // Pre-PDL: stage immutable norm weights & compute CTA-shared NeoX RoPE ONCE per CTA!
     sh_qn[tid] = __ldg(q_norm_w + tid);
     sh_kn[tid] = __ldg(k_norm_w + tid);
-    const int pos = __ldg(d_anchor_pos) + b;
-    if (tid < 64) {
-        float c, s;
-        dflash2_detail::neox_rope_cos_sin_128(pos, tid, rope_theta, c, s);
-        sh_cos[tid] = c;
-        sh_sin[tid] = s;
+    if constexpr (APPLY_ROPE) {
+        const int pos = __ldg(d_anchor_pos) + b;
+        if (tid < 64) {
+            float c, s;
+            dflash2_detail::neox_rope_cos_sin_128(pos, tid, rope_theta, c, s);
+            sh_cos[tid] = c;
+            sh_sin[tid] = s;
+        }
     }
 
     dflash2_detail::pdl_wait();
@@ -1266,8 +1451,10 @@ void dflash2_qkv_prep_block_kernel(
 
     const int p0 = lane * 2;
     const int p1 = p0 + 1;
-    const float c0 = sh_cos[p0], s0 = sh_sin[p0];
-    const float c1 = sh_cos[p1], s1 = sh_sin[p1];
+    const float c0 = APPLY_ROPE ? sh_cos[p0] : 1.0f;
+    const float s0 = APPLY_ROPE ? sh_sin[p0] : 0.0f;
+    const float c1 = APPLY_ROPE ? sh_cos[p1] : 1.0f;
+    const float s1 = APPLY_ROPE ? sh_sin[p1] : 0.0f;
 
     const int warp_gid = h_cta * 4 + wp;
     const int warp_str = n_h_ctas * 4;
@@ -1295,8 +1482,14 @@ void dflash2_qkv_prep_block_kernel(
         const float y0 = hi_f.x * inv * sw[64 + p0];
         const float y1 = hi_f.y * inv * sw[64 + p1];
 
-        const __nv_bfloat162 rot_lo = __floats2bfloat162_rn(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1);
-        const __nv_bfloat162 rot_hi = __floats2bfloat162_rn(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1);
+        __nv_bfloat162 rot_lo, rot_hi;
+        if constexpr (APPLY_ROPE) {
+            rot_lo = __floats2bfloat162_rn(x0 * c0 - y0 * s0, x1 * c1 - y1 * s1);
+            rot_hi = __floats2bfloat162_rn(y0 * c0 + x0 * s0, y1 * c1 + x1 * s1);
+        } else {
+            rot_lo = __floats2bfloat162_rn(x0, x1);
+            rot_hi = __floats2bfloat162_rn(y0, y1);
+        }
 
         if (is_q) {
             __nv_bfloat16* qd = Q_out + (static_cast<size_t>(b) * Hq + h_idx) * D;
@@ -1323,18 +1516,27 @@ inline void launch_dflash2_qkv_prep_block(
     __nv_bfloat16*       K_out,
     __nv_bfloat16*       V_out,
     int B, int Hq, int Hkv, float rope_theta, float eps,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool apply_rope = true
 ) {
     if (B <= 0 || Hq <= 0 || Hkv <= 0) return;
     const int total_h = Hq + Hkv;
     const int max_h_ctas = (total_h + 3) / 4;
     const int target_h_ctas = (B <= 16) ? max_h_ctas : ((max_h_ctas + 1) / 2);
     const int h_ctas = (target_h_ctas > 0) ? target_h_ctas : 1;
-    dflash2_detail::launch_pdl(
-        optc_muse_dflash_pdl(),
-        dim3(h_ctas, B), dim3(128), 0, stream,
-        dflash2_qkv_prep_block_kernel,
-        QKV_block, q_norm_w, k_norm_w, d_anchor_pos, Q_out, K_out, V_out, B, Hq, Hkv, rope_theta, eps);
+    if (apply_rope) {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(),
+            dim3(h_ctas, B), dim3(128), 0, stream,
+            dflash2_qkv_prep_block_kernel<true>,
+            QKV_block, q_norm_w, k_norm_w, d_anchor_pos, Q_out, K_out, V_out, B, Hq, Hkv, rope_theta, eps);
+    } else {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(),
+            dim3(h_ctas, B), dim3(128), 0, stream,
+            dflash2_qkv_prep_block_kernel<false>,
+            QKV_block, q_norm_w, k_norm_w, d_anchor_pos, Q_out, K_out, V_out, B, Hq, Hkv, rope_theta, eps);
+    }
 }
 
 // ============================================================================
@@ -2093,11 +2295,12 @@ inline void launch_dflash2_add_residual_bf16(
 //      Caching `pv * zv` ONCE in SMEM (`alignas(16) float sh_pz[1024]`) eliminates 16x redundant
 //      reloads of `pred_cb`/`Z_proj`, while vectorized `uint4` loads on `succ_cb` cut walk latency!
 // ============================================================================
+template <int MAX_K = kDFlash2MaxTopK>
 static __global__ __launch_bounds__(256, 4)
 void dflash2_topk_unary_stage1_kernel(
     const float* __restrict__ Logits,  // [S, V] raw unary FP32 logits
-    float*       __restrict__ blk_val, // [S, 256, kDFlash2MaxTopK]
-    int32_t*     __restrict__ blk_idx, // [S, 256, kDFlash2MaxTopK]
+    float*       __restrict__ blk_val, // [S, 256, MAX_K]
+    int32_t*     __restrict__ blk_idx, // [S, 256, MAX_K]
     int V, int K_sel
 ) {
     const int s   = static_cast<int>(blockIdx.y);
@@ -2109,7 +2312,7 @@ void dflash2_topk_unary_stage1_kernel(
     dflash2_detail::pdl_wait();
 
     const float* row = Logits + static_cast<size_t>(s) * V;
-    const size_t out_base = (static_cast<size_t>(s) * kDFlash2TopKBlocks + b) * kDFlash2MaxTopK;
+    const size_t out_base = (static_cast<size_t>(s) * kDFlash2TopKBlocks + b) * MAX_K;
 
     int32_t i0 = b * 256 + tid;
     int32_t i1 = i0 + 65536;
@@ -2168,10 +2371,11 @@ void dflash2_topk_unary_stage1_kernel(
     dflash2_detail::pdl_trigger();
 }
 
+template <int MAX_K = kDFlash2MaxTopK>
 static __global__ __launch_bounds__(256, 4)
 void dflash2_topk_unary_stage2_kernel(
-    const float*   __restrict__ blk_val,    // [S, 256, kDFlash2MaxTopK]
-    const int32_t* __restrict__ blk_idx,    // [S, 256, kDFlash2MaxTopK]
+    const float*   __restrict__ blk_val,    // [S, 256, MAX_K]
+    const int32_t* __restrict__ blk_idx,    // [S, 256, MAX_K]
     float*         __restrict__ cand_unary, // [S, K_sel]
     int32_t*       __restrict__ cand_ids,   // [S, K_sel]
     int K_sel
@@ -2183,7 +2387,7 @@ void dflash2_topk_unary_stage2_kernel(
 
     dflash2_detail::pdl_wait();
 
-    const size_t base = (static_cast<size_t>(s) * kDFlash2TopKBlocks + tid) * kDFlash2MaxTopK;
+    const size_t base = (static_cast<size_t>(s) * kDFlash2TopKBlocks + tid) * MAX_K;
     int     cur_k = 0;
     float   cur_v = blk_val[base];
     int32_t cur_i = blk_idx[base];
@@ -2506,6 +2710,236 @@ void dflash2_topk_fast_stage2_kernel(
     }
 }
 
+// Fast Register Top-3 Seed + Warp-Bitonic Top-32 (`16 < K_sel <= 32`, e.g. Nano `selector_top_k=32`).
+// Static SMEM = 2,048 B, 2 barriers per stage, 0B register spills, 100% bit-exact vs legacy Stage 1/2!
+template <int N_BLK, bool VEC4>
+static __global__ __launch_bounds__(256, 4)
+void dflash2_topk_fast_stage1_k32_kernel(
+    const float* __restrict__ Logits,  // [S, V] raw unary FP32 logits
+    float*       __restrict__ blk_val, // [S, N_BLK, kDFlash2MaxTopK32]
+    int32_t*     __restrict__ blk_idx, // [S, N_BLK, kDFlash2MaxTopK32]
+    int V, int K_sel
+) {
+    const int s      = static_cast<int>(blockIdx.y);
+    const int b      = static_cast<int>(blockIdx.x); // 0..N_BLK-1
+    const int tid    = threadIdx.x; // 0..255
+    const int wp     = tid >> 5;    // 0..7
+    const int ln     = tid & 31;    // 0..31
+    const int k_last = K_sel - 1;
+
+    dflash2_detail::pdl_wait();
+
+    const float* row = Logits + static_cast<size_t>(s) * V;
+
+    float   top_v    = -1e30f;
+    int32_t top_i    = 0x7fffffff;
+    float   thresh_v = -1e30f;
+    int32_t thresh_i = 0x7fffffff;
+
+    if constexpr (VEC4) {
+        const int V4     = V >> 2;
+        const int v4_beg = static_cast<int>((static_cast<int64_t>(b) * V4) / N_BLK);
+        const int v4_end = static_cast<int>((static_cast<int64_t>(b + 1) * V4) / N_BLK);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+
+        for (int chunk_base = v4_beg; chunk_base < v4_end; chunk_base += 4 * 256) {
+            float4 fv[4];
+            float   m1_v = -1e30f, m2_v = -1e30f, m3_v = -1e30f, m4_max = -1e30f;
+            int32_t m1_i = 0x7fffffff, m2_i = 0x7fffffff, m3_i = 0x7fffffff;
+
+            auto push_top3 = [&](float val, int32_t idx) {
+                if (dflash2_detail::better_pair(val, idx, m1_v, m1_i)) {
+                    m4_max = fmaxf(m4_max, m3_v);
+                    m3_v = m2_v; m3_i = m2_i;
+                    m2_v = m1_v; m2_i = m1_i;
+                    m1_v = val;  m1_i = idx;
+                } else if (dflash2_detail::better_pair(val, idx, m2_v, m2_i)) {
+                    m4_max = fmaxf(m4_max, m3_v);
+                    m3_v = m2_v; m3_i = m2_i;
+                    m2_v = val;  m2_i = idx;
+                } else if (dflash2_detail::better_pair(val, idx, m3_v, m3_i)) {
+                    m4_max = fmaxf(m4_max, m3_v);
+                    m3_v = val;  m3_i = idx;
+                } else {
+                    m4_max = fmaxf(m4_max, val);
+                }
+            };
+
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int vec_idx = chunk_base + p * 256 + tid;
+                if (vec_idx < v4_end) {
+                    const float4 f = __ldg(row4 + vec_idx);
+                    fv[p] = f;
+                    const int32_t bi = vec_idx << 2;
+                    push_top3(f.x, bi);
+                    push_top3(f.y, bi + 1);
+                    push_top3(f.z, bi + 2);
+                    push_top3(f.w, bi + 3);
+                } else {
+                    fv[p] = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
+                }
+            }
+
+            if (chunk_base == v4_beg) {
+                top_v = m1_v;
+                top_i = m1_i;
+                dflash2_detail::warp_bitonic_sort_desc_32(top_v, top_i, ln);
+                thresh_v = __shfl_sync(0xffffffffu, top_v, k_last);
+                thresh_i = __shfl_sync(0xffffffffu, top_i, k_last);
+            } else {
+                dflash2_detail::warp_topk32_update_wave(top_v, top_i, thresh_v, thresh_i, m1_v, m1_i, ln, k_last);
+            }
+
+            dflash2_detail::warp_topk32_update_wave(top_v, top_i, thresh_v, thresh_i, m2_v, m2_i, ln, k_last);
+            dflash2_detail::warp_topk32_update_wave(top_v, top_i, thresh_v, thresh_i, m3_v, m3_i, ln, k_last);
+
+            const bool need_rest = !(m4_max < thresh_v);
+            if (__any_sync(0xffffffffu, need_rest)) {
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int vec_idx = chunk_base + p * 256 + tid;
+                    const bool ok = need_rest && (vec_idx < v4_end);
+                    const int32_t bi  = ok ? (vec_idx << 2) : 0x7fffffff;
+                    const int32_t inc = ok ? 1 : 0;
+                    const float4 f = fv[p];
+                    auto emit = [&](float v, int32_t idx) {
+                        const bool valid = ok && (idx != m1_i) && (idx != m2_i) && (idx != m3_i);
+                        dflash2_detail::warp_topk32_update_wave(
+                            top_v, top_i, thresh_v, thresh_i,
+                            valid ? v : -1e30f, valid ? idx : 0x7fffffff, ln, k_last);
+                    };
+                    emit(f.x, bi);
+                    emit(f.y, bi + inc);
+                    emit(f.z, bi + 2 * inc);
+                    emit(f.w, bi + 3 * inc);
+                }
+            }
+        }
+    } else {
+        const int beg = static_cast<int>((static_cast<int64_t>(b) * V) / N_BLK);
+        const int end = static_cast<int>((static_cast<int64_t>(b + 1) * V) / N_BLK);
+        for (int base = beg + wp * 32; base < end; base += 8 * 32) {
+            const int idx = base + ln;
+            const float   v = (idx < end) ? __ldg(row + idx) : -1e30f;
+            const int32_t i = (idx < end) ? idx : 0x7fffffff;
+            if (__any_sync(0xffffffffu, !(v < thresh_v))) {
+                dflash2_detail::warp_topk32_update_wave(top_v, top_i, thresh_v, thresh_i, v, i, ln, k_last);
+            }
+        }
+    }
+
+    __shared__ alignas(16) float   sh_v[8 * 32]; // 1,024 B
+    __shared__ alignas(16) int32_t sh_i[8 * 32]; // 1,024 B
+
+    sh_v[wp * 32 + ln] = top_v;
+    sh_i[wp * 32 + ln] = top_i;
+    __syncthreads(); // Barrier #1
+
+    if (wp < 4) {
+        const int la = wp * 2;
+        const int lb = la + 1;
+        float   av = sh_v[la * 32 + ln];
+        int32_t ai = sh_i[la * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[lb * 32 + ln], sh_i[lb * 32 + ln], ln);
+        sh_v[wp * 32 + ln] = av;
+        sh_i[wp * 32 + ln] = ai;
+    }
+    __syncthreads(); // Barrier #2
+
+    if (wp == 0) {
+        float   av = sh_v[0 * 32 + ln];
+        int32_t ai = sh_i[0 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[1 * 32 + ln], sh_i[1 * 32 + ln], ln);
+
+        float   bv = sh_v[2 * 32 + ln];
+        int32_t bi = sh_i[2 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[3 * 32 + ln], sh_i[3 * 32 + ln], ln);
+
+        dflash2_detail::warp_merge_top32_desc(av, ai, bv, bi, ln);
+
+        dflash2_detail::pdl_trigger();
+        if (ln < K_sel) {
+            const size_t out_base = (static_cast<size_t>(s) * N_BLK + b) * kDFlash2MaxTopK32;
+            blk_val[out_base + ln] = av;
+            blk_idx[out_base + ln] = ai;
+        }
+    } else {
+        dflash2_detail::pdl_trigger();
+    }
+}
+
+template <int N_BLK>
+static __global__ __launch_bounds__(256, 4)
+void dflash2_topk_fast_stage2_k32_kernel(
+    const float*   __restrict__ blk_val,    // [S, N_BLK, kDFlash2MaxTopK32]
+    const int32_t* __restrict__ blk_idx,    // [S, N_BLK, kDFlash2MaxTopK32]
+    float*         __restrict__ cand_unary, // [S, K_sel]
+    int32_t*       __restrict__ cand_ids,   // [S, K_sel]
+    int K_sel
+) {
+    static_assert((N_BLK % 8) == 0 && N_BLK >= 8, "N_BLK must be a positive multiple of 8");
+    constexpr int kPerWarp = N_BLK / 8;
+
+    const int s   = static_cast<int>(blockIdx.x);
+    const int tid = threadIdx.x; // 0..255
+    const int wp  = tid >> 5;    // 0..7
+    const int ln  = tid & 31;    // 0..31
+
+    dflash2_detail::pdl_wait();
+
+    const int b0 = wp * kPerWarp;
+    const size_t base0 = (static_cast<size_t>(s) * N_BLK + b0) * kDFlash2MaxTopK32;
+    float   top_v = (ln < K_sel) ? __ldg(blk_val + base0 + ln) : -1e30f;
+    int32_t top_i = (ln < K_sel) ? __ldg(blk_idx + base0 + ln) : 0x7fffffff;
+
+    #pragma unroll
+    for (int j = 1; j < kPerWarp; ++j) {
+        const size_t bj = (static_cast<size_t>(s) * N_BLK + (b0 + j)) * kDFlash2MaxTopK32;
+        const float   bv = (ln < K_sel) ? __ldg(blk_val + bj + ln) : -1e30f;
+        const int32_t bi = (ln < K_sel) ? __ldg(blk_idx + bj + ln) : 0x7fffffff;
+        dflash2_detail::warp_merge_top32_desc(top_v, top_i, bv, bi, ln);
+    }
+
+    __shared__ alignas(16) float   sh_v[8 * 32]; // 1,024 B
+    __shared__ alignas(16) int32_t sh_i[8 * 32]; // 1,024 B
+
+    sh_v[wp * 32 + ln] = top_v;
+    sh_i[wp * 32 + ln] = top_i;
+    __syncthreads(); // Barrier #1
+
+    if (wp < 4) {
+        const int la = wp * 2;
+        const int lb = la + 1;
+        float   av = sh_v[la * 32 + ln];
+        int32_t ai = sh_i[la * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[lb * 32 + ln], sh_i[lb * 32 + ln], ln);
+        sh_v[wp * 32 + ln] = av;
+        sh_i[wp * 32 + ln] = ai;
+    }
+    __syncthreads(); // Barrier #2
+
+    if (wp == 0) {
+        float   av = sh_v[0 * 32 + ln];
+        int32_t ai = sh_i[0 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[1 * 32 + ln], sh_i[1 * 32 + ln], ln);
+
+        float   bv = sh_v[2 * 32 + ln];
+        int32_t bi = sh_i[2 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[3 * 32 + ln], sh_i[3 * 32 + ln], ln);
+
+        dflash2_detail::warp_merge_top32_desc(av, ai, bv, bi, ln);
+
+        dflash2_detail::pdl_trigger();
+        if (ln < K_sel) {
+            cand_unary[static_cast<size_t>(s) * K_sel + ln] = av;
+            cand_ids[static_cast<size_t>(s) * K_sel + ln]   = (ai == 0x7fffffff) ? 0 : ai;
+        }
+    } else {
+        dflash2_detail::pdl_trigger();
+    }
+}
+
 inline void launch_dflash2_topk_unary(
     const float* U_logits,
     float*       blk_val_scratch,
@@ -2516,36 +2950,70 @@ inline void launch_dflash2_topk_unary(
     cudaStream_t stream = nullptr
 ) {
     if (S <= 0 || K_sel <= 0 || V <= 0) return;
-    const int k_clamped = (K_sel > kDFlash2MaxTopK) ? kDFlash2MaxTopK : K_sel;
+    const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
     const bool use_pdl  = optc_muse_dflash_pdl();
+    if (k_clamped <= kDFlash2MaxTopK) {
+        if (optc_muse_dflash_fast_topk()) {
+            const bool vec4_ok = ((V & 3) == 0) && ((reinterpret_cast<uintptr_t>(U_logits) & 15u) == 0u);
+            if (vec4_ok) {
+                dflash2_detail::launch_pdl(
+                    use_pdl, dim3(kDFlash2FastTopKBlocks, S), dim3(256), 0, stream,
+                    dflash2_topk_fast_stage1_kernel<kDFlash2FastTopKBlocks, true>,
+                    U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
+            } else {
+                dflash2_detail::launch_pdl(
+                    use_pdl, dim3(kDFlash2FastTopKBlocks, S), dim3(256), 0, stream,
+                    dflash2_topk_fast_stage1_kernel<kDFlash2FastTopKBlocks, false>,
+                    U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
+            }
+            dflash2_detail::launch_pdl(
+                use_pdl, dim3(S), dim3(256), 0, stream,
+                dflash2_topk_fast_stage2_kernel<kDFlash2FastTopKBlocks>,
+                blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, k_clamped);
+            return;
+        }
+        dflash2_detail::launch_pdl(
+            use_pdl, dim3(kDFlash2TopKBlocks, S), dim3(256), 0, stream,
+            dflash2_topk_unary_stage1_kernel<kDFlash2MaxTopK>,
+            U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
+        dflash2_detail::launch_pdl(
+            use_pdl, dim3(S), dim3(256), 0, stream,
+            dflash2_topk_unary_stage2_kernel<kDFlash2MaxTopK>,
+            blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, k_clamped);
+        return;
+    }
+
+    // K_sel in (16..32]: caller must allocate blk_*_scratch for kDFlash2MaxTopK32 stride!
     if (optc_muse_dflash_fast_topk()) {
         const bool vec4_ok = ((V & 3) == 0) && ((reinterpret_cast<uintptr_t>(U_logits) & 15u) == 0u);
         if (vec4_ok) {
             dflash2_detail::launch_pdl(
                 use_pdl, dim3(kDFlash2FastTopKBlocks, S), dim3(256), 0, stream,
-                dflash2_topk_fast_stage1_kernel<kDFlash2FastTopKBlocks, true>,
+                dflash2_topk_fast_stage1_k32_kernel<kDFlash2FastTopKBlocks, true>,
                 U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
         } else {
             dflash2_detail::launch_pdl(
                 use_pdl, dim3(kDFlash2FastTopKBlocks, S), dim3(256), 0, stream,
-                dflash2_topk_fast_stage1_kernel<kDFlash2FastTopKBlocks, false>,
+                dflash2_topk_fast_stage1_k32_kernel<kDFlash2FastTopKBlocks, false>,
                 U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
         }
         dflash2_detail::launch_pdl(
             use_pdl, dim3(S), dim3(256), 0, stream,
-            dflash2_topk_fast_stage2_kernel<kDFlash2FastTopKBlocks>,
+            dflash2_topk_fast_stage2_k32_kernel<kDFlash2FastTopKBlocks>,
             blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, k_clamped);
         return;
     }
     dflash2_detail::launch_pdl(
         use_pdl, dim3(kDFlash2TopKBlocks, S), dim3(256), 0, stream,
-        dflash2_topk_unary_stage1_kernel, U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
+        dflash2_topk_unary_stage1_kernel<kDFlash2MaxTopK32>,
+        U_logits, blk_val_scratch, blk_idx_scratch, V, k_clamped);
     dflash2_detail::launch_pdl(
         use_pdl, dim3(S), dim3(256), 0, stream,
-        dflash2_topk_unary_stage2_kernel, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, k_clamped);
+        dflash2_topk_unary_stage2_kernel<kDFlash2MaxTopK32>,
+        blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, k_clamped);
 }
 
-template <bool DEV_PARAMS>
+template <bool DEV_PARAMS, int MAX_K = kDFlash2MaxTopK>
 static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
     const int32_t*       __restrict__ d_anchor_tok,
     const int32_t*       __restrict__ d_anchor_pos,
@@ -2560,13 +3028,16 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
     int S, int K_sel, int R, int V,
     float host_temperature, uint64_t host_seed
 ) {
-    constexpr int kMaxCachedR = 1024;
+    static_assert(MAX_K == 16 || MAX_K == 32, "MAX_K must be 16 or 32");
+    constexpr int kMaxCachedR   = 1024;
+    constexpr int kLanesPerCand = 256 / MAX_K; // 16 (MAX_K=16) or 8 (MAX_K=32)
+    constexpr int kCandShift    = (MAX_K == 16) ? 4 : 3;
     const int tid    = threadIdx.x; // 0..255
-    const int c      = tid >> 4;    // 0..15 candidate index
-    const int lane16 = tid & 15;    // 0..15 reduction lane per candidate
+    const int c      = tid >> kCandShift;           // 0..MAX_K-1 candidate index
+    const int lane_c = tid & (kLanesPerCand - 1);   // 0..kLanesPerCand-1 reduction lane per candidate
 
-    __shared__ alignas(16) float   sh_scores[kDFlash2MaxTopK];
-    __shared__ alignas(16) int32_t sh_cids[kDFlash2MaxTopK];
+    __shared__ alignas(16) float   sh_scores[MAX_K];
+    __shared__ alignas(16) int32_t sh_cids[MAX_K];
     __shared__ alignas(16) float   sh_pz[kMaxCachedR]; // 4,096 B: caches `pred_cb[prev] * Z_proj[step]` ONCE!
     __shared__ alignas(16) int32_t sh_prev_tok;
 
@@ -2629,7 +3100,7 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
             const __nv_bfloat16* s_row = succ_cb + static_cast<size_t>(cid) * R;
             if (use_vec8) {
                 const uint4* s4 = reinterpret_cast<const uint4*>(s_row);
-                for (int blk = lane16; blk < r8_cnt; blk += 16) {
+                for (int blk = lane_c; blk < r8_cnt; blk += kLanesPerCand) {
                     const uint4 sr  = __ldg(s4 + blk);
                     const auto* sb  = reinterpret_cast<const __nv_bfloat162*>(&sr);
                     const float4 pz0 = *reinterpret_cast<const float4*>(&sh_pz[blk * 8 + 0]);
@@ -2642,11 +3113,11 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
                     dot = fmaf(pz1.x, s2.x, fmaf(pz1.y, s2.y, fmaf(pz1.z, s3.x, fmaf(pz1.w, s3.y, dot))));
                 }
             } else if (use_smem_pz) {
-                for (int r = lane16; r < R; r += 16) {
+                for (int r = lane_c; r < R; r += kLanesPerCand) {
                     dot = fmaf(sh_pz[r], __bfloat162float(__ldg(s_row + r)), dot);
                 }
             } else {
-                for (int r = lane16; r < R; r += 16) {
+                for (int r = lane_c; r < R; r += kLanesPerCand) {
                     const float pv = __bfloat162float(__ldg(p_row + r));
                     const float zv = __bfloat162float(__ldg(z_row + r));
                     const float sv = __bfloat162float(__ldg(s_row + r));
@@ -2655,10 +3126,10 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
             }
         }
         #pragma unroll
-        for (int off = 8; off > 0; off >>= 1) {
+        for (int off = (kLanesPerCand >> 1); off > 0; off >>= 1) {
             dot += __shfl_down_sync(0xffffffffu, dot, off);
         }
-        if (c < K_sel && lane16 == 0) {
+        if (c < K_sel && lane_c == 0) {
             float sc = cand_unary[static_cast<size_t>(step) * K_sel + c] + dot;
             if (temperature > 0.0f) {
                 sc = sc / temperature + dflash2_detail::philox4x32_10_gumbel(
@@ -2669,12 +3140,12 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
         }
         __syncthreads();
 
-        // 3. Fast 4-step warp-shuffle argmax on Warp 0 (zero serial global loads!)
+        // 3. Fast warp-shuffle argmax on Warp 0 (4 steps for MAX_K=16, 5 steps for MAX_K=32; zero serial global loads!)
         if (tid < 32) {
             float   bv = (tid < K_sel) ? sh_scores[tid] : -1e30f;
             int32_t bi = (tid < K_sel) ? sh_cids[tid]   : 0x7fffffff;
             #pragma unroll
-            for (int off = 8; off > 0; off >>= 1) {
+            for (int off = (MAX_K >> 1); off > 0; off >>= 1) {
                 const float   ov = __shfl_down_sync(0xffffffffu, bv, off);
                 const int32_t oi = __shfl_down_sync(0xffffffffu, bi, off);
                 if (dflash2_detail::better_pair(ov, oi, bv, bi)) { bv = ov; bi = oi; }
@@ -2697,6 +3168,7 @@ static __device__ __forceinline__ void dflash2_candidate_selector_walk_body(
     }
 }
 
+template <int MAX_K = kDFlash2MaxTopK>
 static __global__ __launch_bounds__(256, 2)
 void dflash2_candidate_selector_walk_kernel(
     const int32_t*       __restrict__ d_anchor_tok,
@@ -2710,7 +3182,7 @@ void dflash2_candidate_selector_walk_kernel(
     int S, int K_sel, int R, int V,
     float temperature, uint64_t seed
 ) {
-    dflash2_candidate_selector_walk_body<false>(
+    dflash2_candidate_selector_walk_body<false, MAX_K>(
         d_anchor_tok, d_anchor_pos, nullptr, nullptr,
         cand_ids, cand_unary, Z_proj, pred_cb, succ_cb, out_block_toks,
         S, K_sel, R, V, temperature, seed);
@@ -2733,17 +3205,26 @@ inline void launch_dflash2_candidate_selector(
     cudaStream_t stream = nullptr
 ) {
     if (S <= 0 || K_sel <= 0 || R <= 0 || V <= 0) return;
-    const int k_clamped = (K_sel > kDFlash2MaxTopK) ? kDFlash2MaxTopK : K_sel;
+    const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
     launch_dflash2_topk_unary(
         U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, S, k_clamped, V, stream);
-    dflash2_detail::launch_pdl(
-        optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
-        dflash2_candidate_selector_walk_kernel,
-        d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
-        out_block_toks, S, k_clamped, R, V, temperature, seed);
+    if (k_clamped <= kDFlash2MaxTopK) {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
+            dflash2_candidate_selector_walk_kernel<kDFlash2MaxTopK>,
+            d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+            out_block_toks, S, k_clamped, R, V, temperature, seed);
+    } else {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
+            dflash2_candidate_selector_walk_kernel<kDFlash2MaxTopK32>,
+            d_anchor_tok, d_anchor_pos, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+            out_block_toks, S, k_clamped, R, V, temperature, seed);
+    }
 }
 
 // Device-parameterized variant for CUDA-Graph capture (reads temperature/seed from device memory!)
+template <int MAX_K = kDFlash2MaxTopK>
 static __global__ __launch_bounds__(256, 2)
 void dflash2_candidate_selector_walk_dev_kernel(
     const int32_t*       __restrict__ d_anchor_tok,
@@ -2758,7 +3239,7 @@ void dflash2_candidate_selector_walk_dev_kernel(
     int32_t*             __restrict__ out_block_toks,
     int S, int K_sel, int R, int V
 ) {
-    dflash2_candidate_selector_walk_body<true>(
+    dflash2_candidate_selector_walk_body<true, MAX_K>(
         d_anchor_tok, d_anchor_pos, d_temperature, d_seed,
         cand_ids, cand_unary, Z_proj, pred_cb, succ_cb, out_block_toks,
         S, K_sel, R, V, 0.0f, 0ULL);
@@ -2782,14 +3263,22 @@ inline void launch_dflash2_candidate_selector_dev(
     cudaStream_t stream = nullptr
 ) {
     if (S <= 0 || K_sel <= 0 || R <= 0 || V <= 0) return;
-    const int k_clamped = (K_sel > kDFlash2MaxTopK) ? kDFlash2MaxTopK : K_sel;
+    const int k_clamped = (K_sel > kDFlash2MaxTopK32) ? kDFlash2MaxTopK32 : K_sel;
     launch_dflash2_topk_unary(
         U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids, S, k_clamped, V, stream);
-    dflash2_detail::launch_pdl(
-        optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
-        dflash2_candidate_selector_walk_dev_kernel,
-        d_anchor_tok, d_anchor_pos, d_temperature, d_seed, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
-        out_block_toks, S, k_clamped, R, V);
+    if (k_clamped <= kDFlash2MaxTopK) {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
+            dflash2_candidate_selector_walk_dev_kernel<kDFlash2MaxTopK>,
+            d_anchor_tok, d_anchor_pos, d_temperature, d_seed, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+            out_block_toks, S, k_clamped, R, V);
+    } else {
+        dflash2_detail::launch_pdl(
+            optc_muse_dflash_pdl(), dim3(1), dim3(256), 0, stream,
+            dflash2_candidate_selector_walk_dev_kernel<kDFlash2MaxTopK32>,
+            d_anchor_tok, d_anchor_pos, d_temperature, d_seed, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+            out_block_toks, S, k_clamped, R, V);
+    }
 }
 
 // ============================================================================

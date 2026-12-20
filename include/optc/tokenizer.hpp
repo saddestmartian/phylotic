@@ -166,6 +166,7 @@ public:
         id_to_token_.clear();
         id_to_bytes_.clear();
         is_special_vec_.clear();
+        is_added_vec_.clear();
         special_tokens_.clear();
         non_special_added_tokens_.clear();
         all_added_tokens_.clear();
@@ -196,6 +197,12 @@ public:
         for (const auto& [sid, flag] : is_special_id_) {
             if (flag && sid >= 0 && static_cast<size_t>(sid) < vsz) {
                 is_special_vec_[static_cast<size_t>(sid)] = 1;
+            }
+        }
+        is_added_vec_.assign(vsz, 0);
+        for (const auto& [aid, flag] : is_added_id_) {
+            if (flag && aid >= 0 && static_cast<size_t>(aid) < vsz) {
+                is_added_vec_[static_cast<size_t>(aid)] = 1;
             }
         }
         id_to_bytes_.resize(vsz);
@@ -423,6 +430,9 @@ protected:
         // O(1) fast path for standard `<|...|>` added tokens (2,048 tokens in Muse-Glimmer!)
         StringIntMap pipe_map;
         size_t max_pipe_len = 0;
+        // O(1) fast path for simple `<...>` added tokens (e.g. Tekken's 976 `<SPECIAL_N>` / `<s>` / `</s>`)
+        StringIntMap angle_map;
+        size_t max_angle_len = 0;
         size_t max_bucket_len = 0;
         size_t max_added_len = 0;
         // All other added tokens bucketed by lead byte, sorted longest-first
@@ -500,6 +510,7 @@ protected:
     std::vector<std::string> id_to_token_;
     std::vector<std::string> id_to_bytes_;
     std::vector<uint8_t> is_special_vec_;
+    std::vector<uint8_t> is_added_vec_;
     std::vector<std::pair<std::string, int32_t>> special_tokens_;
     std::vector<std::pair<std::string, int32_t>> non_special_added_tokens_;
     std::vector<std::pair<std::string, int32_t>> all_added_tokens_;
@@ -561,6 +572,14 @@ protected:
         return tok.find("|>", 2) == tok.size() - 2;
     }
 
+    static bool is_simple_angle_token(const std::string& tok) {
+        if (tok.size() < 3) return false;
+        if (tok[0] != '<' || tok.back() != '>') return false;
+        if (tok[1] == '|') return false;
+        // Ensure no inner `>` so scanning for first `>` is exact
+        return tok.find('>', 1) == tok.size() - 1;
+    }
+
     static void build_added_lookup(const std::vector<std::pair<std::string, int32_t>>& sorted_desc, AddedLookup& dst) {
         dst = AddedLookup{};
         dst.empty = sorted_desc.empty();
@@ -574,6 +593,11 @@ protected:
                 if (dst.pipe_map.find(tok) == dst.pipe_map.end()) {
                     dst.pipe_map.emplace(tok, id);
                     if (tok.size() > dst.max_pipe_len) dst.max_pipe_len = tok.size();
+                }
+            } else if (is_simple_angle_token(tok)) {
+                if (dst.angle_map.find(tok) == dst.angle_map.end()) {
+                    dst.angle_map.emplace(tok, id);
+                    if (tok.size() > dst.max_angle_len) dst.max_angle_len = tok.size();
                 }
             } else {
                 dst.buckets[lead].emplace_back(tok, id);
@@ -610,6 +634,25 @@ protected:
                     best_id = it->second;
                     best_len = cand_len;
                     best_is_pipe = true;
+                }
+            }
+        }
+
+        // 1b. Check O(1) `<...>` hash table (e.g. Tekken `<SPECIAL_20>..<SPECIAL_999>`, `<s>`, `</s>`, `<pad>`)
+        if (lead == static_cast<uint8_t>('<') && !lookup.angle_map.empty() &&
+            pos + 2 < text.size() && text[pos + 1] != '|') {
+            const size_t search_lim = (std::min)(text.size(), pos + lookup.max_angle_len);
+            const std::string_view window = text.substr(pos + 1, search_lim - (pos + 1));
+            const size_t rel_close = window.find('>');
+            if (rel_close != std::string_view::npos) {
+                const size_t cand_len = rel_close + 2;
+                if (cand_len > best_len) {
+                    auto it = lookup.angle_map.find(text.substr(pos, cand_len));
+                    if (it != lookup.angle_map.end()) {
+                        best_id = it->second;
+                        best_len = cand_len;
+                        best_is_pipe = false;
+                    }
                 }
             }
         }
@@ -821,7 +864,10 @@ protected:
             fast_it = vocab_.find(std::string_view(mapped));
         }
 
-        if (fast_it != vocab_.end()) {
+        if (fast_it != vocab_.end() &&
+            (fast_it->second < 0 ||
+             static_cast<size_t>(fast_it->second) >= is_added_vec_.size() ||
+             is_added_vec_[static_cast<size_t>(fast_it->second)] == 0)) {
             const int32_t tid = fast_it->second;
             out.push_back(tid);
             if (use_cache) {
@@ -1462,12 +1508,243 @@ protected:
     }
 };
 
+class TekkenTokenizer final : public ByteLevelBpeTokenizer {
+public:
+    const char* tokenizer_kind() const noexcept override { return "tekken"; }
+
+protected:
+    void configure_special_ids() override {
+        auto bos_it = vocab_.find("<s>");
+        bos_id_ = (bos_it != vocab_.end()) ? bos_it->second : -1;
+        auto eos_it = vocab_.find("</s>");
+        if (eos_it != vocab_.end()) {
+            eos_ids_.push_back(eos_it->second);
+        }
+    }
+
+    static inline bool is_tekken_number(uint32_t cp) noexcept {
+        if (cp < 0x80u) return cp >= '0' && cp <= '9';
+        if (cp == 0x00B2u || cp == 0x00B3u || cp == 0x00B9u) return true; // Superscript 2, 3, 1 (\p{No})
+        if (cp >= 0x00BCu && cp <= 0x00BEu) return true;                  // Vulgar fractions (\p{No})
+        return is_unicode_number(cp);
+    }
+    static inline bool is_tekken_other_letter(uint32_t cp) noexcept {
+        if (cp < 0x80u) return false;
+        return is_unicode_letter(cp) && !is_unicode_upper_or_title(cp) && !is_unicode_lower(cp);
+    }
+    static inline bool is_tekken_U(uint32_t cp) noexcept {
+        // [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
+        if (cp < 0x80u) return cp >= 'A' && cp <= 'Z';
+        return is_unicode_upper_or_title(cp) || is_tekken_other_letter(cp) || is_unicode_mark(cp);
+    }
+    static inline bool is_tekken_L(uint32_t cp) noexcept {
+        // [\p{Ll}\p{Lm}\p{Lo}\p{M}]
+        if (cp < 0x80u) return cp >= 'a' && cp <= 'z';
+        return is_unicode_lower(cp) || is_tekken_other_letter(cp) || is_unicode_mark(cp);
+    }
+    static inline bool is_tekken_prefix(uint32_t cp) noexcept {
+        // [^\r\n\p{L}\p{N}]
+        if (cp < 0x80u) {
+            return cp != '\r' && cp != '\n' &&
+                   !((cp | 32u) >= 'a' && (cp | 32u) <= 'z') &&
+                   !(cp >= '0' && cp <= '9');
+        }
+        return cp != '\r' && cp != '\n' && !is_unicode_letter(cp) && !is_tekken_number(cp);
+    }
+    static inline bool is_tekken_punct(uint32_t cp) noexcept {
+        // [^\s\p{L}\p{N}]
+        if (cp < 0x80u) {
+            return cp != ' ' && !(cp >= '\t' && cp <= '\r') &&
+                   !((cp | 32u) >= 'a' && (cp | 32u) <= 'z') &&
+                   !(cp >= '0' && cp <= '9');
+        }
+        return !is_unicode_space(cp) && !is_unicode_letter(cp) && !is_tekken_number(cp);
+    }
+
+    // Exact Mistral Tekken pre-tokenizer regex (zero-allocation single-pass streaming):
+    //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    // | \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+    // | \p{N}{1,2}
+    // |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    // | \s*[\r\n]+
+    // | \s+(?!\S)
+    // | \s+
+    void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const override {
+        BpeScratch scratch;
+        scratch.init_cache(seg.size());
+        encode_normal_segment_fast(seg, out, scratch);
+    }
+
+    void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        const size_t n = seg.size();
+        size_t pos = 0;
+
+        auto try_branch1_at = [&](size_t k, size_t& end_out) noexcept -> bool {
+            if (k >= n) return false;
+            size_t j = k;
+            size_t last_L_end = k;
+            while (j < n) {
+                size_t nxt = j;
+                const uint32_t cp = peek_utf8(seg, j, nxt);
+                if (!is_tekken_U(cp)) break;
+                if (is_tekken_L(cp)) last_L_end = nxt;
+                j = nxt;
+            }
+            if (j < n) {
+                size_t nxt = j;
+                const uint32_t cp = peek_utf8(seg, j, nxt);
+                if (is_tekken_L(cp)) {
+                    j = nxt;
+                    while (j < n) {
+                        size_t nxt2 = j;
+                        if (!is_tekken_L(peek_utf8(seg, j, nxt2))) break;
+                        j = nxt2;
+                    }
+                } else {
+                    if (last_L_end == k) return false;
+                    j = last_L_end;
+                }
+            } else {
+                if (last_L_end == k) return false;
+                j = last_L_end;
+            }
+            end_out = j;
+            return true;
+        };
+
+        auto try_branch2_at = [&](size_t k, size_t& end_out) noexcept -> bool {
+            if (k >= n) return false;
+            size_t j = k;
+            const uint32_t first_cp = peek_utf8(seg, k, j);
+            if (!is_tekken_U(first_cp)) return false;
+            while (j < n) {
+                size_t nxt = j;
+                if (!is_tekken_U(peek_utf8(seg, j, nxt))) break;
+                j = nxt;
+            }
+            while (j < n) {
+                size_t nxt = j;
+                if (!is_tekken_L(peek_utf8(seg, j, nxt))) break;
+                j = nxt;
+            }
+            end_out = j;
+            return true;
+        };
+
+        while (pos < n) {
+            const size_t start = pos;
+            size_t p1 = pos;
+            const uint32_t cp0 = peek_utf8(seg, pos, p1);
+            size_t end = pos;
+
+            const bool pref = is_tekken_prefix(cp0);
+            // Branch 1: [^\r\n\p{L}\p{N}]? U* L+
+            if (pref && try_branch1_at(p1, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+            if (try_branch1_at(pos, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+
+            // Branch 2: [^\r\n\p{L}\p{N}]? U+ L*
+            if (pref && try_branch2_at(p1, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+            if (try_branch2_at(pos, end)) {
+                pos = end;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+
+            // Branch 3/4: \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) | \p{N}{1,2}
+            // Right-to-left 3-digit grouping in O(D): e.g. "1234567" -> "1", "234", "567".
+            if (is_tekken_number(cp0)) {
+                size_t scan = pos;
+                size_t total_digits = 0;
+                while (scan < n) {
+                    size_t nxt = scan;
+                    if (!is_tekken_number(peek_utf8(seg, scan, nxt))) break;
+                    scan = nxt;
+                    ++total_digits;
+                }
+                size_t rem = total_digits;
+                size_t take = ((rem - 1) % 3) + 1;
+                while (rem > 0) {
+                    const size_t chunk_start = pos;
+                    for (size_t k = 0; k < take; ++k) {
+                        size_t nxt = pos;
+                        (void)peek_utf8(seg, pos, nxt);
+                        pos = nxt;
+                    }
+                    bpe_encode_chunk(seg.substr(chunk_start, pos - chunk_start), out, scratch);
+                    rem -= take;
+                    take = 3;
+                }
+                continue;
+            }
+
+            // Branch 5:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+            if (is_tekken_punct(cp0) || (cp0 == ' ' && p1 < n && [&]() { size_t tmp; return is_tekken_punct(peek_utf8(seg, p1, tmp)); }())) {
+                pos = (cp0 == ' ') ? p1 : pos;
+                while (pos < n) {
+                    size_t nxt = pos;
+                    if (!is_tekken_punct(peek_utf8(seg, pos, nxt))) break;
+                    pos = nxt;
+                }
+                while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n' || seg[pos] == '/')) ++pos;
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+
+            // Branch 6/7/8: \s*[\r\n]+ | \s+(?!\S) | \s+
+            if (is_unicode_space(cp0)) {
+                size_t j = pos;
+                size_t prev_pos = pos;
+                size_t last_nl_end = std::string::npos;
+                size_t cnt = 0;
+                while (j < n) {
+                    size_t nxt = j;
+                    const uint32_t cj = peek_utf8(seg, j, nxt);
+                    if (!is_unicode_space(cj)) break;
+                    prev_pos = j;
+                    ++cnt;
+                    j = nxt;
+                    if (cj == '\r' || cj == '\n') last_nl_end = j;
+                }
+                if (last_nl_end != std::string::npos) {
+                    pos = last_nl_end; // \s*[\r\n]+
+                } else if (j < n && cnt > 1) {
+                    pos = prev_pos; // \s+(?!\S)
+                } else {
+                    pos = j; // \s+
+                }
+                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                continue;
+            }
+
+            // Fallback single codepoint
+            pos = p1;
+            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+        }
+    }
+};
+
 inline std::unique_ptr<ITokenizer> create_tokenizer(const std::string& tokenizer_type) {
     if (tokenizer_type.empty() || tokenizer_type == "qwen4_bpe") {
         return std::make_unique<Qwen4Tokenizer>();
     }
     if (tokenizer_type == "muse_bpe") {
         return std::make_unique<MuseTokenizer>();
+    }
+    if (tokenizer_type == "tekken") {
+        return std::make_unique<TekkenTokenizer>();
     }
     throw std::invalid_argument("Unknown tokenizer_type: " + tokenizer_type);
 }

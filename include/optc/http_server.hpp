@@ -489,9 +489,14 @@ public:
             if (const auto* et = ctk->get("enable_thinking"); et && et->kind == JsonVal::JBool) {
                 req.enable_thinking = et->b;
             }
+            if (const auto* re = ctk->get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
+                if (re->str == "off" || re->str == "none") req.enable_thinking = false;
+                else if (re->str == "high" || re->str == "medium" || re->str == "low") req.enable_thinking = true;
+            }
         }
-        if (const auto* re = root.get("reasoning_effort"); re && re->kind == JsonVal::JStr && (re->str == "off" || re->str == "none")) {
-            req.enable_thinking = false;
+        if (const auto* re = root.get("reasoning_effort"); re && re->kind == JsonVal::JStr) {
+            if (re->str == "off" || re->str == "none") req.enable_thinking = false;
+            else if (re->str == "high" || re->str == "medium" || re->str == "low") req.enable_thinking = true;
         }
         if (const auto* th = root.get("thinking"); th && th->kind == JsonVal::JObj) {
             if (const auto* tp = th->get("type"); tp && tp->kind == JsonVal::JStr) {
