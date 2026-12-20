@@ -20,6 +20,9 @@ Canonical Nano DFlash-2 `.jane` v2 Contract (`schema_version=2`, `arch_family="n
     `layers.{l}.{attention_conv,mlp_conv}.kernel_projection` (`[2 * K_conv * (H / conv_group_size), H]`).
   - Bilinear `CandidateSelector` (BF16 exact): `candidate_selector.hidden_projection` (`[R, H]`),
     `candidate_selector.predecessor_codebook` (`[V, R]`), `candidate_selector.successor_codebook` (`[V, R]`).
+  - Optional Top-K Truncated NVFP4 Draft Head (`--draft-head-48k` or `--target-lm-head` + `--draft-vocab-ids`):
+    `draft_head.q4` (`FMT_NVFP4`, `[V_draft, H/16]`), `draft_head.s1` (`FMT_NVFP4`, `[V_draft, H/16]`),
+    `draft_head.s2` (`FMT_FP32`, `[1]`), `draft_head.vocab_ids` (`FMT_FP32` raw int32 bytes, `[V_draft]`).
 """
 from __future__ import annotations
 
@@ -131,6 +134,161 @@ def _parse_nemochonk_dflash2_config(
     }
 
 
+_VOCAB_ID_KEYS = (
+    "draft_head.index",
+    "draft_head.vocab_ids",
+    "vocab_ids",
+    "hids",
+    "index",
+)
+
+
+def _validate_vocab_ids(arr: np.ndarray, vocab_size: int, src_desc: str) -> np.ndarray:
+    ids = np.ascontiguousarray(arr, dtype=np.int64).reshape(-1)
+    if ids.size == 0:
+        raise ValueError(f"{src_desc}: empty vocab_ids")
+    lo, hi = int(ids.min()), int(ids.max())
+    if lo < 0 or hi >= vocab_size:
+        raise ValueError(f"{src_desc}: vocab_ids out of range [{lo}, {hi}] for vocab_size={vocab_size}")
+    if int(np.unique(ids).size) != int(ids.size):
+        raise ValueError(f"{src_desc}: vocab_ids contains duplicate token IDs")
+    return np.ascontiguousarray(ids, dtype=np.int32)
+
+
+def _load_vocab_ids_from_path(path: Path, vocab_size: int) -> np.ndarray:
+    if not path.exists():
+        raise FileNotFoundError(f"Draft vocab_ids file not found: {path}")
+    suf = path.suffix.lower()
+    if suf == ".safetensors":
+        sh = pm.RawSafetensorsShard(path)
+        try:
+            key = next((k for k in _VOCAB_ID_KEYS if k in sh.meta), None)
+            if key is None:
+                raise ValueError(f"{path}: missing vocab_ids key (tried {_VOCAB_ID_KEYS}; found {sh.keys()})")
+            dtype, shape, raw = sh.read_raw(key)
+            if dtype == "I32":
+                arr = np.frombuffer(raw, dtype=np.int32).reshape(shape).copy()
+            elif dtype == "I64":
+                arr = np.frombuffer(raw, dtype=np.int64).reshape(shape).copy()
+            elif dtype == "U32":
+                arr = np.frombuffer(raw, dtype=np.uint32).reshape(shape).astype(np.int64)
+            else:
+                raise ValueError(f"{path}: unsupported vocab_ids dtype '{dtype}' on key '{key}'")
+            return _validate_vocab_ids(arr, vocab_size, f"{path}:{key}")
+        finally:
+            sh.close()
+    if suf == ".npy":
+        return _validate_vocab_ids(np.load(path), vocab_size, str(path))
+    if suf == ".json":
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(obj, dict):
+            for k in ("vocab_ids", "index", "hids", "ids"):
+                if k in obj and isinstance(obj[k], list):
+                    obj = obj[k]
+                    break
+        if not isinstance(obj, list):
+            raise ValueError(f"{path}: expected JSON list of token IDs")
+        return _validate_vocab_ids(np.asarray(obj, dtype=np.int64), vocab_size, str(path))
+    raise ValueError(f"Unsupported vocab_ids file extension '{suf}' on {path} (expected .safetensors, .npy, or .json)")
+
+
+def _load_draft_head_nvfp4_safetensors(
+    path: Path, h_dim: int, vocab_size: int
+) -> tuple[bytes, bytes, bytes, np.ndarray]:
+    """Zero-repack loader for pre-quantized NVFP4 truncated draft head `.safetensors`."""
+    if not path.exists():
+        raise FileNotFoundError(f"Draft head file not found: {path}")
+    sh = pm.RawSafetensorsShard(path)
+    try:
+        w_key = next((k for k in ("draft_head.weight", "weight") if k in sh.meta), None)
+        s1_key = next((k for k in ("draft_head.weight_scale", "weight_scale") if k in sh.meta), None)
+        s2_key = next((k for k in ("draft_head.weight_scale_2", "weight_scale_2") if k in sh.meta), None)
+        idx_key = next((k for k in _VOCAB_ID_KEYS if k in sh.meta), None)
+        if not (w_key and s1_key and s2_key and idx_key):
+            raise ValueError(
+                f"{path}: missing required NVFP4 draft head keys (found {sh.keys()}; need weight, weight_scale, "
+                f"weight_scale_2, and index/vocab_ids)"
+            )
+
+        _, w_sh, w_u8 = sh.read_u8(w_key)
+        _, s1_sh, s1_u8 = sh.read_u8(s1_key)
+        s2_f32 = sh.read_f32(s2_key).reshape(1)
+        idx_dt, idx_sh, idx_raw = sh.read_raw(idx_key)
+        if idx_dt == "I32":
+            ids_raw = np.frombuffer(idx_raw, dtype=np.int32).reshape(idx_sh).copy()
+        elif idx_dt == "I64":
+            ids_raw = np.frombuffer(idx_raw, dtype=np.int64).reshape(idx_sh).copy()
+        else:
+            raise ValueError(f"{path}: unsupported index dtype '{idx_dt}'")
+        vocab_ids = _validate_vocab_ids(ids_raw, vocab_size, f"{path}:{idx_key}")
+
+        v_draft = int(vocab_ids.size)
+        if w_sh != [v_draft, h_dim // 2]:
+            raise ValueError(f"{path}: {w_key} shape {w_sh} != expected [{v_draft}, {h_dim // 2}]")
+        if s1_sh != [v_draft, h_dim // 16]:
+            raise ValueError(f"{path}: {s1_key} shape {s1_sh} != expected [{v_draft}, {h_dim // 16}]")
+        if int(np.sum((s1_u8 & 0x7F) == 0x7F)) != 0:
+            raise ValueError(f"{path}: {s1_key} contains FP8_E4M3FN NaN scales")
+        if int(np.sum((s1_u8 & 0x80) != 0)) != 0:
+            raise ValueError(f"{path}: {s1_key} contains negative UE4M3 scales")
+        s2_val = float(s2_f32[0])
+        if not np.isfinite(s2_val) or s2_val <= 0.0:
+            raise ValueError(f"{path}: invalid {s2_key}={s2_val}")
+
+        return (
+            np.ascontiguousarray(w_u8).tobytes(),
+            np.ascontiguousarray(s1_u8).tobytes(),
+            np.ascontiguousarray(s2_f32, dtype=np.float32).tobytes(),
+            vocab_ids,
+        )
+    finally:
+        sh.close()
+
+
+def _quantize_draft_head_from_target_lm_head(
+    lm_head_path: Path,
+    vocab_ids_path: Path,
+    h_dim: int,
+    vocab_size: int,
+    device_str: str,
+) -> tuple[bytes, bytes, bytes, np.ndarray]:
+    """Slices exact `vocab_ids` rows from a target `lm_head.weight` checkpoint and quantizes to NVFP4."""
+    vocab_ids = _load_vocab_ids_from_path(vocab_ids_path, vocab_size)
+    if not lm_head_path.exists():
+        raise FileNotFoundError(f"Target lm_head path not found: {lm_head_path}")
+
+    lm_keys = ("lm_head.weight", "model.lm_head.weight", "output.weight")
+    if lm_head_path.is_dir():
+        trd = pm.CheckpointReader(lm_head_path)
+        try:
+            key = next((k for k in lm_keys if trd.has(k)), None)
+            if key is None:
+                raise ValueError(f"{lm_head_path}: could not find any of {lm_keys}")
+            w_full = trd.read_f32(key)
+        finally:
+            trd.close()
+    elif lm_head_path.suffix.lower() == ".safetensors":
+        sh = pm.RawSafetensorsShard(lm_head_path)
+        try:
+            key = next((k for k in lm_keys if k in sh.meta), None)
+            if key is None:
+                raise ValueError(f"{lm_head_path}: could not find any of {lm_keys} (found {sh.keys()[:10]})")
+            w_full = sh.read_f32(key)
+        finally:
+            sh.close()
+    else:
+        raise ValueError(f"Unsupported --target-lm-head path: {lm_head_path} (expected HF dir or .safetensors)")
+
+    if w_full.ndim != 2 or int(w_full.shape[1]) != h_dim or int(w_full.shape[0]) < int(vocab_ids.max()) + 1:
+        raise ValueError(
+            f"Target lm_head shape {list(w_full.shape)} incompatible with H={h_dim}, "
+            f"max(vocab_ids)={int(vocab_ids.max())}"
+        )
+    w_sub = np.ascontiguousarray(w_full[vocab_ids], dtype=np.float32)
+    q4_b, s1_b, s2_b = pm.pack_nvfp4_2d(w_sub, device_str=device_str)
+    return q4_b, s1_b, s2_b, vocab_ids
+
+
 def pack_nemochonk_dflash2_checkpoint(
     ckpt_dir: Path,
     out_path: Path,
@@ -139,10 +297,17 @@ def pack_nemochonk_dflash2_checkpoint(
     quant: str = "nvfp4",
     device_str: str = "cpu",
     magic: bytes = po.JANE_MAGIC,
+    draft_head_48k: Path | None = None,
+    target_lm_head: Path | None = None,
+    draft_vocab_ids: Path | None = None,
 ) -> dict[str, Any]:
     """Converts `NemoChonk-Nano-95B-A7B-DFlash2` (BF16 or ModelOpt NVFP4) to `.jane` v2."""
     assert quant in ("nvfp4", "bf16"), f"Unsupported quant mode: {quant}"
     assert magic in po.VALID_MAGICS
+    if draft_head_48k is not None and (target_lm_head is not None or draft_vocab_ids is not None):
+        raise ValueError("Specify either --draft-head-48k OR (--target-lm-head + --draft-vocab-ids), not both")
+    if (target_lm_head is None) != (draft_vocab_ids is None):
+        raise ValueError("--target-lm-head and --draft-vocab-ids must be specified together")
 
     t0 = time.perf_counter()
     rd = pm.CheckpointReader(ckpt_dir)
@@ -383,6 +548,28 @@ def pack_nemochonk_dflash2_checkpoint(
         add_bf16_exact("candidate_selector.predecessor_codebook", f"{pfx}candidate_selector.predecessor_codebook")
         add_bf16_exact("candidate_selector.successor_codebook", f"{pfx}candidate_selector.successor_codebook")
 
+        # 4) Optional Top-K Truncated NVFP4 Draft Head (`draft_head.{q4,s1,s2,vocab_ids}`)
+        has_draft_head = False
+        draft_head_vocab_size = 0
+        if draft_head_48k is not None:
+            q4_b, s1_b, s2_b, vocab_ids = _load_draft_head_nvfp4_safetensors(
+                draft_head_48k, h_dim=h_dim, vocab_size=cfg["vocab_size"]
+            )
+            draft_head_vocab_size = int(vocab_ids.size)
+            add_nvfp4_raw("draft_head", q4_b, s1_b, s2_b, draft_head_vocab_size, h_dim, passthrough=True)
+            wr.add("draft_head.vocab_ids", po.FMT_FP32, [draft_head_vocab_size], vocab_ids.tobytes())
+            has_draft_head = True
+            counts["draft_head_vocab"] = draft_head_vocab_size
+        elif target_lm_head is not None and draft_vocab_ids is not None:
+            q4_b, s1_b, s2_b, vocab_ids = _quantize_draft_head_from_target_lm_head(
+                target_lm_head, draft_vocab_ids, h_dim=h_dim, vocab_size=cfg["vocab_size"], device_str=device_str
+            )
+            draft_head_vocab_size = int(vocab_ids.size)
+            add_nvfp4_raw("draft_head", q4_b, s1_b, s2_b, draft_head_vocab_size, h_dim, passthrough=False)
+            wr.add("draft_head.vocab_ids", po.FMT_FP32, [draft_head_vocab_size], vocab_ids.tobytes())
+            has_draft_head = True
+            counts["draft_head_vocab"] = draft_head_vocab_size
+
         # Audit unconsumed keys
         unexpected: list[str] = []
         for k in rd.weight_map:
@@ -424,8 +611,13 @@ def pack_nemochonk_dflash2_checkpoint(
             "selector_top_k": cfg["selector_top_k"],
             "layer_types": cfg["layer_types"],
             "no_rope_layers": cfg["no_rope_layers"],
+            "has_draft_head": has_draft_head,
+            "draft_head_vocab_size": draft_head_vocab_size,
             "counts": counts,
         }
+        if has_draft_head:
+            meta["draft_head_format"] = "nvfp4"
+            meta["draft_head_vocab_ids_dtype"] = "int32"
         wr.write(out_path, meta, magic=magic)
         elapsed = time.perf_counter() - t0
         size_mb = out_path.stat().st_size / (1024.0 * 1024.0)
@@ -541,18 +733,65 @@ def run_self_test() -> None:
         cos = float(np.dot(fc_deq.ravel(), fc_w.ravel()) / (np.linalg.norm(fc_deq) * np.linalg.norm(fc_w) + 1e-12))
         assert cos > 0.99, f"NVFP4 fc cosine too low: {cos}"
 
-        # 2) BF16 lossless pack
+        # 2) BF16 lossless pack (no draft head -> 100% backward-compatible)
         out_bf = td_p / "nano_dflash2_bf16.jane"
         pack_nemochonk_dflash2_checkpoint(ck, out_bf, quant="bf16")
         meta_bf, tens_bf = pne._read_jane_container(out_bf)
         assert meta_bf["dense_fmt"] == "bf16" and meta_bf["dense_quant"] == po.FMT_BF16
+        assert meta_bf["has_draft_head"] is False and meta_bf["draft_head_vocab_size"] == 0
         assert len(tens_bf) == 6 + 12 * L
         assert tens_bf["fc.weight"][2] == st["fc.weight"][2]
         assert tens_bf["layers.0.attention_conv.base_kernel"][1] == [2, 4, H]
 
+        # 3) Optional Top-K NVFP4 draft head passthrough (`--draft-head-48k`)
+        v_draft = 128
+        draft_ids = np.sort(rng.choice(V, size=v_draft, replace=False).astype(np.int32))
+        lm_w = rng.standard_normal((V, H)).astype(np.float32) * 0.04
+        dh_w_sub = np.ascontiguousarray(lm_w[draft_ids], dtype=np.float32)
+        dh_q4, dh_s1, dh_s2 = pm.pack_nvfp4_2d_numpy(dh_w_sub)
+        dh_st_path = td_p / "mock_draft_head.safetensors"
+        pm.write_raw_safetensors(
+            dh_st_path,
+            {
+                "draft_head.weight": ("U8", [v_draft, H // 2], dh_q4),
+                "draft_head.weight_scale": ("F8_E4M3", [v_draft, H // 16], dh_s1),
+                "draft_head.weight_scale_2": ("F32", [], dh_s2),
+                "draft_head.index": ("I32", [v_draft], draft_ids.tobytes()),
+            },
+        )
+        out_dh = td_p / "nano_dflash2_with_dh.jane"
+        pack_nemochonk_dflash2_checkpoint(ck, out_dh, quant="nvfp4", draft_head_48k=dh_st_path)
+        meta_dh, tens_dh = pne._read_jane_container(out_dh)
+        assert meta_dh["has_draft_head"] is True and meta_dh["draft_head_vocab_size"] == v_draft
+        assert meta_dh["draft_head_format"] == "nvfp4" and meta_dh["draft_head_vocab_ids_dtype"] == "int32"
+        assert len(tens_dh) == 8 + 20 * L + 4
+        assert tens_dh["draft_head.q4"][2] == dh_q4
+        assert tens_dh["draft_head.s1"][2] == dh_s1
+        assert tens_dh["draft_head.s2"][2] == dh_s2
+        got_ids = np.frombuffer(tens_dh["draft_head.vocab_ids"][2], dtype=np.int32)
+        assert np.array_equal(got_ids, draft_ids)
+
+        # 4) Quantize draft head directly from target `lm_head.weight` + `--draft-vocab-ids`
+        tgt_lm_path = td_p / "mock_target_lm_head.safetensors"
+        pm.write_raw_safetensors(tgt_lm_path, {"lm_head.weight": ("BF16", [V, H], pm._f32_to_bf16_bytes(lm_w))})
+        out_dh_q = td_p / "nano_dflash2_with_dh_quant.jane"
+        pack_nemochonk_dflash2_checkpoint(
+            ck, out_dh_q, quant="nvfp4", target_lm_head=tgt_lm_path, draft_vocab_ids=dh_st_path
+        )
+        meta_dhq, tens_dhq = pne._read_jane_container(out_dh_q)
+        assert meta_dhq["has_draft_head"] is True and meta_dhq["draft_head_vocab_size"] == v_draft
+        dh_deq = pm.dequant_nvfp4_2d_numpy(
+            tens_dhq["draft_head.q4"][2], tens_dhq["draft_head.s1"][2], tens_dhq["draft_head.s2"][2], v_draft, H
+        )
+        dh_cos = float(
+            np.dot(dh_deq.ravel(), dh_w_sub.ravel()) / (np.linalg.norm(dh_deq) * np.linalg.norm(dh_w_sub) + 1e-12)
+        )
+        assert dh_cos > 0.99, f"Quantized draft_head cosine too low: {dh_cos}"
+        assert np.array_equal(np.frombuffer(tens_dhq["draft_head.vocab_ids"][2], dtype=np.int32), draft_ids)
+
     print(
         f"[PASS] pack_nemochonk_dflash2.py self-test OK in {time.perf_counter() - t0:.2f}s "
-        f"(K_conv=4, top_k=32, no_rope=[1], NVFP4 cos={cos:.5f}, BF16 bit-exact)",
+        f"(K_conv=4, top_k=32, no_rope=[1], NVFP4 cos={cos:.5f}, draft_head cos={dh_cos:.5f}, BF16 bit-exact)",
         flush=True,
     )
 
@@ -566,6 +805,24 @@ def main() -> int:
     ap.add_argument("--quant", choices=["nvfp4", "bf16"], default="nvfp4", help="Output linear quant format")
     ap.add_argument("--device", default="cpu", help="Quantization device (cpu or cuda)")
     ap.add_argument("--magic", choices=["JANEv001", "OPTCv001"], default="JANEv001", help="Container magic header")
+    ap.add_argument(
+        "--draft-head-48k",
+        type=Path,
+        default=None,
+        help="Optional pre-quantized NVFP4 truncated draft head .safetensors (passthrough)",
+    )
+    ap.add_argument(
+        "--target-lm-head",
+        type=Path,
+        default=None,
+        help="Optional target HF checkpoint dir or .safetensors containing lm_head.weight to quantize",
+    )
+    ap.add_argument(
+        "--draft-vocab-ids",
+        type=Path,
+        default=None,
+        help="Vocab ID table (.safetensors/.npy/.json) for slicing --target-lm-head",
+    )
     args = ap.parse_args()
 
     if args.self_test:
@@ -581,6 +838,9 @@ def main() -> int:
         quant=args.quant,
         device_str=args.device,
         magic=args.magic.encode("ascii"),
+        draft_head_48k=args.draft_head_48k,
+        target_lm_head=args.target_lm_head,
+        draft_vocab_ids=args.draft_vocab_ids,
     )
     return 0
 
