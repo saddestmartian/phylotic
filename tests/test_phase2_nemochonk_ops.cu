@@ -4724,6 +4724,1117 @@ void run_wave_n4_paired_microbench() {
     CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
+// ============================================================================
+// Wave N5: Prefill T=2048 + Tree-WY B=8/16 + T=1 Short/64K Parity, 10x Graph
+//          Determinism (`diff_bits=0`) & Paired Locked-P0 Cold-L2 Microbench
+// ============================================================================
+
+// Synthetic high-register MoE SM-contention kernel (0B spills, ~1 CTA/SM pressure)
+// used strictly inside Wave N5 T=1 GDP overlap microbench to replicate real MoE SM contention!
+static __global__ __launch_bounds__(512, 1)
+void n5_synthetic_moe_contention_kernel(float* __restrict__ sink, int n_iters) {
+    const int tid = static_cast<int>(blockIdx.x) * 512 + static_cast<int>(threadIdx.x);
+    float v0 = static_cast<float>(tid & 63) * 0.01f;
+    float v1 = v0 + 0.1f, v2 = v0 + 0.2f, v3 = v0 + 0.3f;
+    float v4 = v0 + 0.4f, v5 = v0 + 0.5f, v6 = v0 + 0.6f, v7 = v0 + 0.7f;
+    #pragma unroll 1
+    for (int i = 0; i < n_iters; ++i) {
+        v0 = fmaf(v0, 0.9999f, v1 * 0.0001f);
+        v1 = fmaf(v1, 0.9999f, v2 * 0.0001f);
+        v2 = fmaf(v2, 0.9999f, v3 * 0.0001f);
+        v3 = fmaf(v3, 0.9999f, v4 * 0.0001f);
+        v4 = fmaf(v4, 0.9999f, v5 * 0.0001f);
+        v5 = fmaf(v5, 0.9999f, v6 * 0.0001f);
+        v6 = fmaf(v6, 0.9999f, v7 * 0.0001f);
+        v7 = fmaf(v7, 0.9999f, v0 * 0.0001f);
+    }
+    if (tid == 0) sink[0] = v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7;
+}
+
+void test_wave_n5_levers() {
+    printf("\n=== Wave N5 Levers Parity & 10x CUDA Graph Determinism (diff_bits=0) ===\n");
+    uint32_t rng = 0x5090E505u;
+
+    auto verify_graph_10x = [](auto launch_fn, const void* d_out, size_t nbytes, const char* tag) {
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t ge = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+        launch_fn(gs);
+        CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+        CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(gr));
+
+        std::vector<uint8_t> ref_b(nbytes), cur_b(nbytes);
+        int total_diff_bits = 0;
+        for (int rep = 0; rep < 10; ++rep) {
+            CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            CUDA_CHECK(cudaMemcpy(cur_b.data(), d_out, nbytes, cudaMemcpyDeviceToHost));
+            if (rep == 0) {
+                ref_b = cur_b;
+            } else {
+                for (size_t i = 0; i < nbytes; ++i) {
+                    uint8_t x = ref_b[i] ^ cur_b[i];
+                    while (x) { total_diff_bits += (x & 1u); x >>= 1; }
+                }
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(ge));
+        CUDA_CHECK(cudaStreamDestroy(gs));
+        CHECK(total_diff_bits == 0, "[N5 Graph 10x %s] diff_bits=%d (expected 0)", tag, total_diff_bits);
+        printf("  [PASS] Graph 10x %-42s diff_bits=0\n", tag);
+    };
+
+    // ------------------------------------------------------------------------
+    // 1A) T-Tiled gdp_causal_conv1d_silu (T=1, 32, 137, 2048; aliased state!) -> 0-ULP!
+    // ------------------------------------------------------------------------
+    {
+        const int dq = 3072, dk = 9216, dv = 4608, dtot = dq + dk + dv;
+        std::vector<__nv_bfloat16> h_w(static_cast<size_t>(dtot) * 4);
+        std::vector<float> h_b(dtot);
+        std::vector<__nv_bfloat16> h_st0(static_cast<size_t>(3) * dtot);
+        for (auto& v : h_w)   v = __float2bfloat16_rn(rand_sym(rng, 0.4f));
+        for (auto& v : h_b)   v = rand_sym(rng, 0.1f);
+        for (auto& v : h_st0) v = __float2bfloat16_rn(rand_sym(rng, 0.5f));
+        DevBuf<__nv_bfloat16> d_w(h_w.size()), d_st_ref(h_st0.size()), d_st_cand(h_st0.size());
+        DevBuf<float> d_b(dtot);
+        d_w.h2d(h_w); d_b.h2d(h_b);
+
+        for (int T : {1, 32, 137, 2048}) {
+            std::vector<__half> h_q(static_cast<size_t>(T) * dq), h_k(static_cast<size_t>(T) * dk), h_v(static_cast<size_t>(T) * dv);
+            for (auto& x : h_q) x = __float2half_rn(rand_sym(rng, 0.7f));
+            for (auto& x : h_k) x = __float2half_rn(rand_sym(rng, 0.7f));
+            for (auto& x : h_v) x = __float2half_rn(rand_sym(rng, 0.7f));
+            DevBuf<__half> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size());
+            d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v);
+            DevBuf<float> d_qo_ref(h_q.size()), d_ko_ref(h_k.size()), d_vo_ref(h_v.size());
+            DevBuf<float> d_qo(h_q.size()),     d_ko(h_k.size()),     d_vo(h_v.size());
+
+            // Aliased conv_state_in == conv_state_out test!
+            d_st_ref.h2d(h_st0);
+            d_st_cand.h2d(h_st0);
+            const int g_seq = (dtot + 255) / 256;
+            gdp_causal_conv1d_silu_k4_kernel<__half, __nv_bfloat16, __nv_bfloat16, float, 256><<<g_seq, 256>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_w.ptr, d_b.ptr,
+                d_st_ref.ptr, d_st_ref.ptr, static_cast<__nv_bfloat16*>(nullptr),
+                d_qo_ref.ptr, d_ko_ref.ptr, d_vo_ref.ptr, T, dq, dk, dv);
+            gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_w.ptr, d_b.ptr,
+                d_st_cand.ptr, d_st_cand.ptr, static_cast<__nv_bfloat16*>(nullptr),
+                d_qo.ptr, d_ko.ptr, d_vo.ptr, T, dq, dk, dv);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<uint32_t> q_ref_u(h_q.size()), q_got_u(h_q.size());
+            std::vector<uint32_t> k_ref_u(h_k.size()), k_got_u(h_k.size());
+            std::vector<uint32_t> v_ref_u(h_v.size()), v_got_u(h_v.size());
+            std::vector<uint16_t> st_ref_u(h_st0.size()), st_got_u(h_st0.size());
+            CUDA_CHECK(cudaMemcpy(q_ref_u.data(), d_qo_ref.ptr, q_ref_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(q_got_u.data(), d_qo.ptr,     q_got_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(k_ref_u.data(), d_ko_ref.ptr, k_ref_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(k_got_u.data(), d_ko.ptr,     k_got_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(v_ref_u.data(), d_vo_ref.ptr, v_ref_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(v_got_u.data(), d_vo.ptr,     v_got_u.size() * 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(st_ref_u.data(), d_st_ref.ptr,  st_ref_u.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(st_got_u.data(), d_st_cand.ptr, st_got_u.size() * 2, cudaMemcpyDeviceToHost));
+
+            int diff_q = 0, diff_k = 0, diff_v = 0, diff_st = 0;
+            for (size_t i = 0; i < q_ref_u.size(); ++i) diff_q += (q_ref_u[i] != q_got_u[i]);
+            for (size_t i = 0; i < k_ref_u.size(); ++i) diff_k += (k_ref_u[i] != k_got_u[i]);
+            for (size_t i = 0; i < v_ref_u.size(); ++i) diff_v += (v_ref_u[i] != v_got_u[i]);
+            for (size_t i = 0; i < st_ref_u.size(); ++i) diff_st += (st_ref_u[i] != st_got_u[i]);
+            CHECK(diff_q == 0 && diff_k == 0 && diff_v == 0 && diff_st == 0,
+                  "N5 conv1d tiled T=%d 0-ULP mismatch: q=%d k=%d v=%d st=%d", T, diff_q, diff_k, diff_v, diff_st);
+            if (T == 2048) {
+                DevBuf<__nv_bfloat16> d_st_in_ro(h_st0.size());
+                d_st_in_ro.h2d(h_st0);
+                verify_graph_10x([&](cudaStream_t st) {
+                    gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_w.ptr, d_b.ptr,
+                        d_st_in_ro.ptr, d_st_cand.ptr, static_cast<__nv_bfloat16*>(nullptr),
+                        d_qo.ptr, d_ko.ptr, d_vo.ptr, T, dq, dk, dv, st);
+                }, d_qo.ptr, d_qo.count * sizeof(float), "N5 conv1d_tiled T=2048");
+            }
+        }
+        printf("  [PASS] 1A T-Tiled gdp_causal_conv1d_silu (T=1,32,137,2048, aliased state): 0-ULP exact!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 1B & 3B) WideResidual T=1 (768-thr) + T=2048 (STREAM_S_OUT) + Optional Fused tap_collapse
+    // ------------------------------------------------------------------------
+    {
+        const int H = 3072, S = 3, n_taps = 5, tap_slot = 2;
+        const float max_forget = 0.1f, eps = 1e-5f;
+        std::vector<float> h_wl(S), h_rl(S), h_ra(S), h_rb(S), h_tl(S), h_wa(H), h_wb(H);
+        for (int s = 0; s < S; ++s) {
+            h_wl[s] = rand_sym(rng, 1.f); h_rl[s] = rand_sym(rng, 1.f);
+            h_ra[s] = rand_sym(rng, 1.f); h_rb[s] = rand_sym(rng, 1.f);
+            h_tl[s] = rand_sym(rng, 1.f);
+        }
+        for (int d = 0; d < H; ++d) {
+            h_wa[d] = 0.8f + rand_sym(rng, 0.2f);
+            h_wb[d] = 0.8f + rand_sym(rng, 0.2f);
+        }
+        DevBuf<float> d_wl(S), d_rl(S), d_ra(S), d_rb(S), d_tl(S), d_wa(H), d_wb(H);
+        d_wl.h2d(h_wl); d_rl.h2d(h_rl); d_ra.h2d(h_ra); d_rb.h2d(h_rb); d_tl.h2d(h_tl);
+        d_wa.h2d(h_wa); d_wb.h2d(h_wb);
+
+        for (int T : {1, 8, 2048}) {
+            std::vector<float> h_s0(static_cast<size_t>(T) * S * H);
+            std::vector<__half> h_u(static_cast<size_t>(T) * H), h_ua(static_cast<size_t>(T) * H);
+            for (auto& x : h_s0) x = rand_sym(rng, 1.0f);
+            for (auto& x : h_u)  x = __float2half_rn(rand_sym(rng, 0.5f));
+            for (auto& x : h_ua) x = __float2half_rn(rand_sym(rng, 0.5f));
+            DevBuf<float> d_s_in(h_s0.size()), d_s_ref(h_s0.size()), d_s_got(h_s0.size());
+            DevBuf<__half> d_u(h_u.size()), d_ua(h_ua.size());
+            DevBuf<__half> d_oa_ref(h_u.size()), d_ob_ref(h_u.size()), d_oa_got(h_u.size()), d_ob_got(h_u.size());
+            DevBuf<__nv_bfloat16> d_tap(static_cast<size_t>(T) * n_taps * H);
+            d_s_in.h2d(h_s0); d_u.h2d(h_u); d_ua.h2d(h_ua); d_tap.zero();
+
+            wide_residual_write_then_read_rmsnorm_kernel<__half, __half, __half, true, 3, false, false><<<T, 256>>>(
+                d_s_in.ptr, d_s_ref.ptr, d_u.ptr, d_ua.ptr, d_wl.ptr, d_rl.ptr,
+                d_ra.ptr, d_wa.ptr, d_oa_ref.ptr, d_rb.ptr, d_wb.ptr, d_ob_ref.ptr,
+                T, H, max_forget, eps);
+            wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                d_s_in.ptr, d_s_got.ptr, d_u.ptr, d_wl.ptr, d_rl.ptr,
+                d_ra.ptr, d_wa.ptr, d_oa_got.ptr, d_rb.ptr, d_wb.ptr, d_ob_got.ptr,
+                T, H, max_forget, eps, d_ua.ptr, nullptr, d_tap.ptr, d_tl.ptr, tap_slot, n_taps);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> s_ref, s_got;
+            std::vector<__half> oa_ref, oa_got, ob_ref, ob_got;
+            std::vector<__nv_bfloat16> tap_got;
+            d_s_ref.d2h(s_ref); d_s_got.d2h(s_got);
+            d_oa_ref.d2h(oa_ref); d_oa_got.d2h(oa_got);
+            d_ob_ref.d2h(ob_ref); d_ob_got.d2h(ob_got);
+            d_tap.d2h(tap_got);
+
+            const float diff_s = max_abs_diff_f32_f32(s_got, s_ref);
+            float diff_oa = 0.f, diff_ob = 0.f, diff_tap = 0.f;
+            for (size_t i = 0; i < oa_ref.size(); ++i) {
+                diff_oa = std::max(diff_oa, std::fabs(__half2float(oa_ref[i]) - __half2float(oa_got[i])));
+                diff_ob = std::max(diff_ob, std::fabs(__half2float(ob_ref[i]) - __half2float(ob_got[i])));
+            }
+            const float a0 = static_cast<float>(sigmoid_f64(h_tl[0]));
+            const float a1 = static_cast<float>(sigmoid_f64(h_tl[1]));
+            const float a2 = static_cast<float>(sigmoid_f64(h_tl[2]));
+            for (int t = 0; t < T; ++t) {
+                for (int d = 0; d < H; ++d) {
+                    const size_t base = static_cast<size_t>(t) * 3 * H;
+                    const float y_ref = a0 * s_ref[base + d] + a1 * s_ref[base + H + d] + a2 * s_ref[base + 2 * H + d];
+                    const float y_got = __bfloat162float(tap_got[(static_cast<size_t>(t) * n_taps + tap_slot) * H + d]);
+                    const float y_bf  = __bfloat162float(__float2bfloat16_rn(y_ref));
+                    diff_tap = std::max(diff_tap, std::fabs(y_got - y_bf));
+                }
+            }
+            CHECK(diff_s < 1e-6f && diff_oa < 2e-3f && diff_ob < 2e-3f && diff_tap < 1e-2f,
+                  "N5 wide_res T=%d mismatch: s=%.3e oa=%.3e ob=%.3e tap=%.3e", T, diff_s, diff_oa, diff_ob, diff_tap);
+
+            if (T == 1 || T == 2048) {
+                char tag[64];
+                snprintf(tag, sizeof(tag), "N5 wide_res_dual+tap T=%d", T);
+                verify_graph_10x([&](cudaStream_t st) {
+                    wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                        d_s_in.ptr, d_s_got.ptr, d_u.ptr, d_wl.ptr, d_rl.ptr,
+                        d_ra.ptr, d_wa.ptr, d_oa_got.ptr, d_rb.ptr, d_wb.ptr, d_ob_got.ptr,
+                        T, H, max_forget, eps, d_ua.ptr, st, d_tap.ptr, d_tl.ptr, tap_slot, n_taps);
+                }, d_oa_got.ptr, d_oa_got.count * sizeof(__half), tag);
+            }
+        }
+        printf("  [PASS] 1B/3B WideResidual (T=1 768-thr, T=8, T=2048 STREAM_S_OUT + FUSE_TAP): exact!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 2A) Read-Only Tree-WY (Cluster & Non-Cluster, B=8 & B=16, incl. decay=0 edge)
+    // ------------------------------------------------------------------------
+    {
+        const int H = 24, DK = 128, DV = 64, P = 3;
+        const std::vector<std::vector<int32_t>> trees = {
+            {-1, 0, 1, 2, 0, 4, 1, 5},                                                 // B=8 branching
+            {-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 2, 10, 5, 12, 0, 14}                       // B=16 deep+wide
+        };
+        for (const auto& parents : trees) {
+            const int B = static_cast<int>(parents.size());
+            std::vector<int32_t> toks(B);
+            for (int i = 0; i < B; ++i) toks[i] = 1000 + i;
+            auto h_plan = build_host_tree_plan(parents, toks, 42);
+            DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+            std::vector<float> h_q(B * H * DK), h_k(B * H * P * DK), h_v(B * H * P * DV);
+            std::vector<__half> h_z(B * H * DV), h_b(B * H * P), h_a(B * H);
+            std::vector<float> h_al(H), h_dtb(H), h_on(H * DV), h_S(H * DV * DK);
+            for (auto& x : h_q) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_k) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_v) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_z) x = __float2half_rn(rand_sym(rng, 1.0f));
+            for (auto& x : h_b) x = __float2half_rn(rand_sym(rng, 1.5f));
+            for (auto& x : h_a) x = __float2half_rn(rand_sym(rng, 1.0f));
+            for (int h = 0; h < H; ++h) {
+                h_al[h]  = -1.5f + rand_sym(rng, 0.5f);
+                h_dtb[h] = rand_sym(rng, 0.5f);
+            }
+            // Test extreme decay=0 edge on head 0!
+            h_al[0] = 6.0f;
+            for (auto& x : h_on) x = 0.8f + rand_sym(rng, 0.2f);
+            for (auto& x : h_S)  x = rand_sym(rng, 0.3f);
+
+            DevBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_al(H), d_dtb(H), d_on(h_on.size()), d_S(h_S.size());
+            DevBuf<__half> d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size());
+            DevBuf<float> d_fork(static_cast<size_t>(std::max(1, h_plan.num_forks)) * H * DV * DK);
+            DevBuf<float> d_o_dfs(B * H * DV), d_o_wy_cl(B * H * DV), d_o_wy_nc(B * H * DV);
+            DevBuf<float> d_kc_ref(B * H * P * DK), d_vc_ref(B * H * P * DV), d_bd_ref(B * H * 4);
+            DevBuf<float> d_kc_wy(B * H * P * DK),  d_vc_wy(B * H * P * DV),  d_bd_wy(B * H * 4);
+            d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v); d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+            d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on); d_S.h2d(h_S);
+
+            // Reference: Wave N4 2-launch DFS kernel (nocluster + epilogue)
+            nemo_launch_pdl(
+                dim3(4, H), dim3(256), 0, nullptr,
+                gdp_decode_fused_tree_dvsplit_nocluster_kernel<float, __half, float, 4, 128, 64, 3>,
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_S.ptr, d_fork.ptr,
+                d_kc_ref.ptr, d_vc_ref.ptr, d_bd_ref.ptr,
+                reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                B, H, false, 0.0f);
+            nemo_launch_pdl(
+                dim3((B * H + 7) / 8), dim3(256), 0, nullptr,
+                gdp_tree_rmsnorm_epilogue_kernel<float, 64>,
+                d_on.ptr,
+                reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                d_o_dfs.ptr, B, H, 1e-5f);
+
+            // Candidate A: Default 1-launch fused 4-slice DFS (via gdp_decode_fused_tree_plan with S_fork_stack != nullptr!)
+            DevBuf<float> d_o_dfs4(B * H * DV);
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                d_plan.ptr, d_o_dfs4.ptr, B, H, 1e-5f, false, 0.0f, nullptr, false);
+
+            // Candidate B: Cluster & Non-Cluster 2-Term BF16-TC Read-Only Tree-WY (S_fork_stack == nullptr!)
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, nullptr,
+                d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                d_plan.ptr, d_o_wy_cl.ptr, B, H, 1e-5f, false, 0.0f, nullptr, true);
+            gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, nullptr,
+                d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                d_plan.ptr, d_o_wy_nc.ptr, B, H, 1e-5f, false, 0.0f, nullptr, false);
+
+            // Candidate C: Fused 8-Slice Non-Cluster DFS (192 CTAs x 128 thr, 1-launch, 0-ULP FP32!)
+            DevBuf<float> d_o_dfs8(B * H * DV);
+            nemo_launch_pdl(
+                dim3(8, H), dim3(128), 0, nullptr,
+                gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, float, float, 8, 4, 128, 64, 3>,
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                d_o_dfs8.ptr, B, H, 1e-5f, false, 0.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<float> o_dfs, o_dfs4, o_cl, o_nc, o_dfs8, kc_r, kc_w, vc_r, vc_w, bd_r, bd_w;
+            d_o_dfs.d2h(o_dfs); d_o_dfs4.d2h(o_dfs4); d_o_wy_cl.d2h(o_cl); d_o_wy_nc.d2h(o_nc); d_o_dfs8.d2h(o_dfs8);
+            d_kc_ref.d2h(kc_r); d_kc_wy.d2h(kc_w);
+            d_vc_ref.d2h(vc_r); d_vc_wy.d2h(vc_w);
+            d_bd_ref.d2h(bd_r); d_bd_wy.d2h(bd_w);
+
+            const float d_dfs4 = max_abs_diff_f32_f32(o_dfs4, o_dfs);
+            const float d_cl   = max_abs_diff_f32_f32(o_cl, o_dfs);
+            const float d_nc   = max_abs_diff_f32_f32(o_nc, o_dfs);
+            const float d_dfs8 = max_abs_diff_f32_f32(o_dfs8, o_dfs);
+            const float d_kc   = max_abs_diff_f32_f32(kc_w, kc_r);
+            const float d_vc   = max_abs_diff_f32_f32(vc_w, vc_r);
+            const float d_bd   = max_abs_diff_f32_f32(bd_w, bd_r);
+            CHECK(d_dfs4 < 1e-6f && d_cl < 2e-4f && d_nc < 2e-4f && d_dfs8 < 1e-6f && d_kc < 1e-6f && d_vc < 1e-6f && d_bd < 1e-6f,
+                  "N5 Tree DFS4/WY/DFS8 B=%d mismatch: dfs4=%.3e cl=%.3e nc=%.3e dfs8=%.3e kc=%.3e vc=%.3e bd=%.3e",
+                  B, d_dfs4, d_cl, d_nc, d_dfs8, d_kc, d_vc, d_bd);
+            printf("  [PASS] 2A Tree DFS-4sl-Fused + BF16-TC WY + DFS-8sl B=%2d: dfs4=%.2e wy_cl=%.2e wy_nc=%.2e dfs8=%.2e (caches exact)\n",
+                   B, d_dfs4, d_cl, d_nc, d_dfs8);
+
+            char tag_d4[64], tag_cl[64], tag_nc[64];
+            snprintf(tag_d4, sizeof(tag_d4), "N5 Tree DFS-4sl-Fused B=%d", B);
+            snprintf(tag_cl, sizeof(tag_cl), "N5 BF16-TC Tree-WY Cluster B=%d", B);
+            snprintf(tag_nc, sizeof(tag_nc), "N5 BF16-TC Tree-WY NoCluster B=%d", B);
+            verify_graph_10x([&](cudaStream_t st) {
+                gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                    d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                    d_plan.ptr, d_o_dfs4.ptr, B, H, 1e-5f, false, 0.0f, st, false);
+            }, d_o_dfs4.ptr, d_o_dfs4.count * sizeof(float), tag_d4);
+            verify_graph_10x([&](cudaStream_t st) {
+                gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, nullptr,
+                    d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                    d_plan.ptr, d_o_wy_cl.ptr, B, H, 1e-5f, false, 0.0f, st, true);
+            }, d_o_wy_cl.ptr, d_o_wy_cl.count * sizeof(float), tag_cl);
+            verify_graph_10x([&](cudaStream_t st) {
+                gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, float, float>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, nullptr,
+                    d_kc_wy.ptr, d_vc_wy.ptr, d_bd_wy.ptr,
+                    d_plan.ptr, d_o_wy_nc.ptr, B, H, 1e-5f, false, 0.0f, st, false);
+            }, d_o_wy_nc.ptr, d_o_wy_nc.count * sizeof(float), tag_nc);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // 2B) Self-zeroing nemochonk_router_topk_csr (poisoned workspace + varying T)
+    //     + nemochonk_tree_verify_commit_and_clamp_plan!
+    // ------------------------------------------------------------------------
+    {
+        const int H = 3072, E = 512, K = 10;
+        std::vector<__half> h_W(static_cast<size_t>(E) * H);
+        std::vector<float>  h_bias(E);
+        for (auto& x : h_W)    x = __float2half_rn(rand_sym(rng, 0.1f));
+        for (auto& x : h_bias) x = rand_sym(rng, 0.05f);
+        DevBuf<__half> d_W(h_W.size()); d_W.h2d(h_W);
+        DevBuf<float>  d_bias(E);       d_bias.h2d(h_bias);
+
+        const size_t ws_bytes = nemochonk_router_workspace_bytes(2048, E);
+        DevBuf<uint8_t> d_ws(ws_bytes);
+        // Poison entire workspace with non-zero bytes to prove ZERO cudaMemsetAsync dependence!
+        CUDA_CHECK(cudaMemset(d_ws.ptr, 0x5A, ws_bytes));
+
+        for (int T : {2048, 513}) {
+            std::vector<__half> h_X(static_cast<size_t>(T) * H);
+            for (auto& x : h_X) x = __float2half_rn(rand_sym(rng, 0.5f));
+            DevBuf<__half>  d_X(h_X.size()); d_X.h2d(h_X);
+            DevBuf<int32_t> d_raw_e(T * K), d_U(1), d_act(E), d_off(E + 1), d_tids(T * K), d_smap(T * K);
+            DevBuf<float>   d_raw_w(T * K), d_tw(T * K);
+
+            nemochonk_router_topk_csr<__half, __half>(
+                d_X.ptr, d_W.ptr, d_bias.ptr, d_ws.ptr,
+                d_raw_e.ptr, d_raw_w.ptr, d_U.ptr, d_act.ptr, d_off.ptr,
+                d_tids.ptr, d_tw.ptr, d_smap.ptr, T, H, E, K,
+                RouterMode::DS3_SIGMOID_SCORE_BIAS, 3.16f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<int32_t> raw_e, Uv, act, off, tids, smap;
+            d_raw_e.d2h(raw_e); d_U.d2h(Uv); d_act.d2h(act); d_off.d2h(off); d_tids.d2h(tids); d_smap.d2h(smap);
+            const int U = Uv[0];
+            CHECK(U > 0 && U <= E && off[U] == T * K, "N5 router T=%d invalid CSR: U=%d off[U]=%d", T, U, off[U]);
+            std::vector<int> exp_cnt(E, 0);
+            for (int e : raw_e) { CHECK(e >= 0 && e < E, "bad expert %d", e); exp_cnt[e]++; }
+            int u_chk = 0, off_chk = 0;
+            for (int e = 0; e < E; ++e) {
+                if (exp_cnt[e] > 0) {
+                    CHECK(act[u_chk] == e && off[u_chk] == off_chk, "N5 router CSR mismatch at e=%d", e);
+                    off_chk += exp_cnt[e];
+                    ++u_chk;
+                }
+            }
+            CHECK(u_chk == U && off_chk == T * K, "N5 router active count mismatch");
+            for (int i = 0; i < T * K; ++i) {
+                const int dst = smap[i];
+                CHECK(dst >= 0 && dst < T * K && tids[dst] == i / K, "N5 router slot map mismatch");
+            }
+            if (T == 2048) {
+                verify_graph_10x([&](cudaStream_t st) {
+                    nemochonk_router_topk_csr<__half, __half>(
+                        d_X.ptr, d_W.ptr, d_bias.ptr, d_ws.ptr,
+                        d_raw_e.ptr, d_raw_w.ptr, d_U.ptr, d_act.ptr, d_off.ptr,
+                        d_tids.ptr, d_tw.ptr, d_smap.ptr, T, H, E, K,
+                        RouterMode::DS3_SIGMOID_SCORE_BIAS, 3.16f, st);
+                }, d_off.ptr, (E + 1) * sizeof(int32_t), "N5 router_topk_csr T=2048");
+            }
+        }
+
+        // Verify optional nemochonk_tree_verify_commit_and_clamp_plan (normal + EOS + emit budget + ctx clamp)
+        auto plan8 = build_host_tree_plan({-1, 0, 1, 2, 0, 4, 1, 5}, {10, 20, 30, 40, 21, 50, 31, 60}, 100);
+        DevBuf<optc::kernels::DFlash2TreePlanDevice> d_p8(1);
+        CUDA_CHECK(cudaMemcpy(d_p8.ptr, &plan8, sizeof(plan8), cudaMemcpyHostToDevice));
+        std::vector<int32_t> h_out_tok = {20, 30, 40, 99, 0, 0, 0, 0}; // path 0->1->2->3 (raw nc=4: emits 20,30,40,99)
+        DevBuf<int32_t> d_ot(8), d_wp(32), d_em(32), d_nc(1), d_na(1), d_pos(1), d_pre(1), d_eos_hit(1), d_em_so_far(1), d_eos_ids(1);
+        d_ot.h2d(h_out_tok);
+        d_eos_ids.h2d({30});
+        d_em_so_far.h2d({0});
+        d_pos.h2d({100});
+        nemochonk_tree_verify_commit_and_clamp_plan(
+            d_ot.ptr, d_p8.ptr, d_wp.ptr, d_em.ptr, d_nc.ptr, d_na.ptr, d_pos.ptr, d_pre.ptr,
+            d_eos_hit.ptr, d_em_so_far.ptr, d_eos_ids.ptr, 1, 10, 200, 1000);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> nc_v, na_v, pos_v, pre_v, eh_v;
+        d_nc.d2h(nc_v); d_na.d2h(na_v); d_pos.d2h(pos_v); d_pre.d2h(pre_v); d_eos_hit.d2h(eh_v);
+        CHECK(nc_v[0] == 2 && na_v[0] == 30 && pos_v[0] == 102 && pre_v[0] == 100 && eh_v[0] == 1,
+              "N5 verify_commit_and_clamp EOS failed: nc=%d na=%d pos=%d eh=%d", nc_v[0], na_v[0], pos_v[0], eh_v[0]);
+        printf("  [PASS] 2B Self-zeroing router_topk_csr (T=2048/513) + verify_commit_and_clamp!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 3A) Lean T=1 GDP Decode (2pass, dvsplit-2, dvsplit-4) vs bx=512 Reference
+    // ------------------------------------------------------------------------
+    {
+        const int H = 24, DK = 128, DV = 64, P = 3;
+        std::vector<float> h_q(H * DK), h_k(H * P * DK), h_v(H * P * DV), h_al(H), h_dtb(H), h_on(H * DV), h_S(H * DV * DK);
+        std::vector<__half> h_z(H * DV), h_b(H * P), h_a(H);
+        for (auto& x : h_q) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_k) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_v) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_z) x = __float2half_rn(rand_sym(rng, 1.0f));
+        for (auto& x : h_b) x = __float2half_rn(rand_sym(rng, 1.2f));
+        for (auto& x : h_a) x = __float2half_rn(rand_sym(rng, 1.0f));
+        for (int h = 0; h < H; ++h) { h_al[h] = -1.2f + rand_sym(rng, 0.4f); h_dtb[h] = rand_sym(rng, 0.4f); }
+        for (auto& x : h_on) x = 0.9f + rand_sym(rng, 0.2f);
+        for (auto& x : h_S)  x = rand_sym(rng, 0.4f);
+
+        DevBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_al(H), d_dtb(H), d_on(h_on.size());
+        DevBuf<float> d_S_in(h_S.size()), d_S_ref(h_S.size()), d_S_2p(h_S.size()), d_S_d2(h_S.size()), d_S_d4(h_S.size()), d_S_d8(h_S.size());
+        DevBuf<__half> d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size());
+        DevBuf<float> d_o_ref(H * DV), d_o_2p(H * DV), d_o_d2(H * DV), d_o_d4(H * DV), d_o_d8(H * DV);
+        d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v); d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+        d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on); d_S_in.h2d(h_S);
+
+        gdp_decode_fused_kernel<float, __half, float, 128, 64, 3><<<H, 512>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_ref.ptr, nullptr, d_o_ref.ptr,
+            1, H, 1e-5f, false, 0.0f);
+        gdp_decode_fused_t1_2pass_kernel<float, __half, float, 128, 64, 3><<<H, 256>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_2p.ptr, nullptr, d_o_2p.ptr,
+            H, 1e-5f, false, 0.0f);
+        gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, float, 2, 128, 64, 3><<<dim3(2, H), 256>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_d2.ptr, nullptr, d_o_d2.ptr,
+            H, 1e-5f, false, 0.0f);
+        gdp_decode_fused<float, __half, float>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_d4.ptr, nullptr, d_o_d4.ptr,
+            1, H, 1e-5f, false, 0.0f);
+        gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, float, 8, 128, 64, 3><<<dim3(8, H), 128>>>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_d8.ptr, nullptr, d_o_d8.ptr,
+            H, 1e-5f, false, 0.0f);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> o_ref, o_2p, o_d2, o_d4, o_d8, s_ref, s_2p, s_d2, s_d4, s_d8;
+        d_o_ref.d2h(o_ref); d_o_2p.d2h(o_2p); d_o_d2.d2h(o_d2); d_o_d4.d2h(o_d4); d_o_d8.d2h(o_d8);
+        d_S_ref.d2h(s_ref); d_S_2p.d2h(s_2p); d_S_d2.d2h(s_d2); d_S_d4.d2h(s_d4); d_S_d8.d2h(s_d8);
+        CHECK(max_abs_diff_f32_f32(o_2p, o_ref) < 1e-5f && max_abs_diff_f32_f32(s_2p, s_ref) < 1e-5f, "N5 T=1 2pass mismatch");
+        CHECK(max_abs_diff_f32_f32(o_d2, o_ref) < 1e-5f && max_abs_diff_f32_f32(s_d2, s_ref) < 1e-5f, "N5 T=1 dvsplit2 mismatch");
+        CHECK(max_abs_diff_f32_f32(o_d4, o_ref) < 1e-5f && max_abs_diff_f32_f32(s_d4, s_ref) < 1e-5f, "N5 T=1 dvsplit4 mismatch");
+        CHECK(max_abs_diff_f32_f32(o_d8, o_ref) < 1e-5f && max_abs_diff_f32_f32(s_d8, s_ref) < 1e-5f, "N5 T=1 dvsplit8 mismatch");
+        verify_graph_10x([&](cudaStream_t st) {
+            gdp_decode_fused<float, __half, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_d4.ptr, nullptr, d_o_d4.ptr,
+                1, H, 1e-5f, false, 0.0f, st);
+        }, d_o_d4.ptr, d_o_d4.count * sizeof(float), "N5 gdp_decode_fused T=1 dvsplit4");
+        verify_graph_10x([&](cudaStream_t st) {
+            nemo_launch_pdl(dim3(8, H), dim3(128), 0, st,
+                gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, float, 8, 128, 64, 3>,
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_in.ptr, d_S_d8.ptr, static_cast<float*>(nullptr), d_o_d8.ptr,
+                H, 1e-5f, false, 0.0f);
+        }, d_o_d8.ptr, d_o_d8.count * sizeof(float), "N5 gdp_decode_fused T=1 dvsplit8");
+        printf("  [PASS] 3A Lean T=1 GDP Decode (2pass, dvsplit-2, dvsplit-4, dvsplit-8): <1e-5 exact!\n");
+    }
+
+    // ------------------------------------------------------------------------
+    // 3C & 3D) Adaptive-Split NoPE MQA (pos=61 & 64K, K8V8 & K4V4) +
+    //          DSA Score (<=170 CTAs, 2-tile) + DSA Top-K (normal + ReLU fallback @ 64K)!
+    // ------------------------------------------------------------------------
+    {
+        const int max_ctx = 65536;
+        const int num_pages = max_ctx / 512;
+        const int topk = 2048;
+        const int Hq = 16, D = 256;
+        std::vector<int32_t> h_pt(num_pages);
+        for (int p = 0; p < num_pages; ++p) h_pt[p] = (p * 37 + 13) % num_pages;
+        DevBuf<int32_t> d_pt(num_pages); d_pt.h2d(h_pt);
+
+        // DSA FP8 score & Top-K at 64K (pos=65531) + short (pos=61) + fallback (ReLU-zeroed 64K!)
+        std::vector<__half> h_qi(4 * 128), h_wi(4);
+        for (auto& x : h_qi) x = __float2half_rn(rand_sym(rng, 0.6f));
+        for (auto& x : h_wi) x = __float2half_rn(0.5f + rand_sym(rng, 0.2f));
+        std::vector<uint8_t> h_kfp8(static_cast<size_t>(num_pages) * 512 * 128);
+        std::vector<uint8_t> h_ksc(static_cast<size_t>(num_pages) * 512);
+        for (size_t i = 0; i < h_kfp8.size(); ++i) h_kfp8[i] = static_cast<uint8_t>((xorshift32(rng) & 0x3Fu) | 0x20u);
+        for (size_t i = 0; i < h_ksc.size(); ++i)  h_ksc[i]  = static_cast<uint8_t>(125 + (xorshift32(rng) & 3u));
+        DevBuf<__half>  d_qi(h_qi.size()), d_wi(h_wi.size()); d_qi.h2d(h_qi); d_wi.h2d(h_wi);
+        DevBuf<uint8_t> d_kfp8(h_kfp8.size()), d_ksc(h_ksc.size()); d_kfp8.h2d(h_kfp8); d_ksc.h2d(h_ksc);
+        DevBuf<float>   d_sc_ref(max_ctx), d_sc_got(max_ctx);
+        DevBuf<int32_t> d_pos(1), d_tk_ref(topk), d_tk_got(topk);
+
+        d_pos.h2d({65531});
+        // Reference: dsa_indexer_score_fp8_tc_kernel<4,128> (independent kernel) vs dsa_indexer_score_fp8_dev_pos (t1 <=170 CTAs)
+        dsa_indexer_score_fp8_tc_kernel<4, 128, true, __half, __half><<<dim3(170, 1), 256>>>(
+            d_qi.ptr, d_wi.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+            d_sc_ref.ptr, 1, max_ctx, max_ctx, topk, 0.04419417382415922f);
+        dsa_indexer_score_fp8_dev_pos<__half, __half>(
+            d_qi.ptr, d_wi.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+            d_sc_got.ptr, 1, max_ctx, max_ctx, topk);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> sc_ref, sc_got;
+        d_sc_ref.d2h(sc_ref); d_sc_got.d2h(sc_got);
+        float max_sc_err = 0.f;
+        for (int s = 0; s <= 65531; ++s) max_sc_err = std::max(max_sc_err, std::fabs(sc_ref[s] - sc_got[s]));
+        CHECK(max_sc_err < 1e-4f, "N5 dsa_indexer_score_fp8_t1 64K mismatch: %.3e", max_sc_err);
+
+        // Top-K normal 64K vs fast_vec single-CTA reference (fast_vec is unsorted; multi_pass2 is ascending-sorted!)
+        dsa_topk_select_fast_vec_kernel<true><<<1, 256>>>(d_sc_got.ptr, d_pos.ptr, d_tk_ref.ptr, 1, max_ctx, max_ctx, topk);
+        dsa_topk_select_dev_pos(d_sc_got.ptr, d_pos.ptr, d_tk_got.ptr, 1, max_ctx, topk);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> tk_ref, tk_got;
+        d_tk_ref.d2h(tk_ref); d_tk_got.d2h(tk_got);
+        CHECK(std::is_sorted(tk_got.begin(), tk_got.end()), "N5 dsa_topk_select_dev_pos 64K normal not sorted!");
+        std::sort(tk_ref.begin(), tk_ref.end());
+        CHECK(tk_ref == tk_got, "N5 dsa_topk_select_dev_pos 64K normal mismatch!");
+
+        // Top-K fallback 64K (55K exact 0.0f scores -> triggers c0 > 16384 fallback!)
+        std::vector<float> h_sc_fb(max_ctx, 0.0f);
+        for (int s = 0; s < 1500; ++s) h_sc_fb[(s * 41 + 7) % 65532] = 0.5f + static_cast<float>(s) * 1e-3f;
+        d_sc_got.h2d(h_sc_fb);
+        dsa_topk_select_fast_vec_kernel<true><<<1, 256>>>(d_sc_got.ptr, d_pos.ptr, d_tk_ref.ptr, 1, max_ctx, max_ctx, topk);
+        dsa_topk_select_dev_pos(d_sc_got.ptr, d_pos.ptr, d_tk_got.ptr, 1, max_ctx, topk);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        d_tk_ref.d2h(tk_ref); d_tk_got.d2h(tk_got);
+        CHECK(std::is_sorted(tk_got.begin(), tk_got.end()), "N5 dsa_topk_select_dev_pos 64K fallback not sorted!");
+        std::sort(tk_ref.begin(), tk_ref.end());
+        CHECK(tk_ref == tk_got, "N5 dsa_topk_select_dev_pos 64K fallback mismatch!");
+
+        verify_graph_10x([&](cudaStream_t st) {
+            dsa_indexer_score_fp8_dev_pos<__half, __half>(
+                d_qi.ptr, d_wi.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+                d_sc_got.ptr, 1, max_ctx, max_ctx, topk, 0.04419417382415922f, st);
+            dsa_topk_select_dev_pos(d_sc_got.ptr, d_pos.ptr, d_tk_got.ptr, 1, max_ctx, topk, st);
+        }, d_tk_got.ptr, topk * sizeof(int32_t), "N5 DSA score+topk 64K");
+
+        // Adaptive-Split NoPE MQA (K8V8 & K4V4) at pos=61 (4 splits!) and pos=65531 (128 splits!)
+        std::vector<__half> h_Q(Hq * D);
+        for (auto& x : h_Q) x = __float2half_rn(rand_sym(rng, 0.5f));
+        std::vector<int8_t>  h_Ki8(static_cast<size_t>(num_pages) * 512 * D), h_Vi8(static_cast<size_t>(num_pages) * 512 * D);
+        std::vector<uint8_t> h_Ku4(static_cast<size_t>(num_pages) * 512 * 128), h_Vu4(static_cast<size_t>(num_pages) * 512 * 128);
+        std::vector<float>   h_Ks(static_cast<size_t>(num_pages) * 512), h_Vs(static_cast<size_t>(num_pages) * 512);
+        for (size_t i = 0; i < h_Ki8.size(); ++i) {
+            h_Ki8[i] = static_cast<int8_t>((static_cast<int>(xorshift32(rng) % 251)) - 125);
+            h_Vi8[i] = static_cast<int8_t>((static_cast<int>(xorshift32(rng) % 251)) - 125);
+        }
+        for (size_t i = 0; i < h_Ku4.size(); ++i) {
+            h_Ku4[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+            h_Vu4[i] = static_cast<uint8_t>(xorshift32(rng) & 0xFFu);
+        }
+        for (size_t i = 0; i < h_Ks.size(); ++i) { h_Ks[i] = 0.01f; h_Vs[i] = 0.01f; }
+        DevBuf<__half>  d_Q(h_Q.size()), d_o_k8_ref(Hq * D), d_o_k8_got(Hq * D), d_o_k4_ref(Hq * D), d_o_k4_got(Hq * D);
+        DevBuf<int8_t>  d_Ki8(h_Ki8.size()), d_Vi8(h_Vi8.size());
+        DevBuf<uint8_t> d_Ku4(h_Ku4.size()), d_Vu4(h_Vu4.size());
+        DevBuf<float>   d_Ks(h_Ks.size()), d_Vs(h_Vs.size());
+        d_Q.h2d(h_Q); d_Ki8.h2d(h_Ki8); d_Vi8.h2d(h_Vi8); d_Ku4.h2d(h_Ku4); d_Vu4.h2d(h_Vu4); d_Ks.h2d(h_Ks); d_Vs.h2d(h_Vs);
+        DevBuf<uint8_t> d_mqa_ws(nope_mqa_decode_scratch_bytes(1, Hq, D, kNopeMqaDecodeSplits));
+
+        for (int pos_val : {61, 2047, 65531}) {
+            d_pos.h2d({pos_val});
+            // Compare adaptive 128-split vs 1-split exact reference!
+            nope_mqa_decode<true, __half, __half>(
+                d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k8_ref.ptr, 1, 1);
+            nope_mqa_decode<true, __half, __half>(
+                d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k8_got.ptr, 1, kNopeMqaDecodeSplits);
+
+            nope_mqa_decode_k4v4<__half, __half>(
+                d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k4_ref.ptr, 1, Hq, 1);
+            nope_mqa_decode_k4v4<__half, __half>(
+                d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k4_got.ptr, 1, Hq, kNopeMqaDecodeSplits);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half> r8, g8, r4, g4;
+            d_o_k8_ref.d2h(r8); d_o_k8_got.d2h(g8); d_o_k4_ref.d2h(r4); d_o_k4_got.d2h(g4);
+            float e8 = 0.f, e4 = 0.f;
+            for (size_t i = 0; i < r8.size(); ++i) {
+                e8 = std::max(e8, std::fabs(__half2float(r8[i]) - __half2float(g8[i])));
+                e4 = std::max(e4, std::fabs(__half2float(r4[i]) - __half2float(g4[i])));
+            }
+            CHECK(e8 < 2e-3f && e4 < 2e-3f, "N5 adaptive NoPE MQA pos=%d mismatch: k8=%.3e k4=%.3e", pos_val, e8, e4);
+        }
+        d_pos.h2d({61});
+        verify_graph_10x([&](cudaStream_t st) {
+            nope_mqa_decode<true, __half, __half>(
+                d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k8_got.ptr, 1, kNopeMqaDecodeSplits, 0.0625f, st);
+        }, d_o_k8_got.ptr, d_o_k8_got.count * sizeof(__half), "N5 nope_mqa_k8v8 pos=61");
+        d_pos.h2d({65531});
+        verify_graph_10x([&](cudaStream_t st) {
+            nope_mqa_decode_k4v4<__half, __half>(
+                d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_got.ptr, topk, d_mqa_ws.ptr, d_o_k4_got.ptr, 1, Hq, kNopeMqaDecodeSplits, 0.0625f, st);
+        }, d_o_k4_got.ptr, d_o_k4_got.count * sizeof(__half), "N5 nope_mqa_k4v4 64K");
+        printf("  [PASS] 3C/3D Adaptive NoPE MQA (pos=61,2047,65531 K8V8+K4V4) + DSA 64K (normal+fallback)!\n");
+    }
+
+    printf("=== ALL WAVE N5 PARITY & 10X GRAPH DETERMINISM CHECKS PASSED ===\n");
+}
+
+void run_wave_n5_paired_microbench() {
+    printf("\n=== Wave N5 Paired Locked-P0 Cold-L2 Microbench (CTL1 -> CAND -> CTL2) ===\n");
+    constexpr size_t kFlushElems = 32ULL * 1024 * 1024; // 128 MiB L2 flush
+    DevBuf<uint32_t> d_flush(kFlushElems);
+    d_flush.zero();
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    auto run_graph_paired = [&](const char* label, auto ctl_fn, auto cand_fn,
+                                double scale_factor = 1.0, const char* unit = "us", int iters = 21) {
+        auto meas = [&](auto fn) -> double {
+            cudaStream_t gs = nullptr;
+            CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            fn(gs);
+            CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            for (int w = 0; w < 5; ++w) {
+                l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256, 0, gs>>>(d_flush.ptr, kFlushElems, static_cast<uint32_t>(w));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            std::vector<double> samples;
+            samples.reserve(iters);
+            for (int it = 0; it < iters; ++it) {
+                l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256, 0, gs>>>(d_flush.ptr, kFlushElems, static_cast<uint32_t>(it + 100));
+                CUDA_CHECK(cudaEventRecord(ev0, gs));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                CUDA_CHECK(cudaEventRecord(ev1, gs));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                samples.push_back(static_cast<double>(ms) * 1000.0);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaStreamDestroy(gs));
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        const double c1 = meas(ctl_fn);
+        const double ca = meas(cand_fn);
+        const double c2 = meas(ctl_fn);
+        const double cavg = 0.5 * (c1 + c2);
+        const double drift = (cavg > 0.0) ? (std::fabs(c1 - c2) / cavg * 100.0) : 0.0;
+        const double sp = (ca > 0.0) ? (cavg / ca) : 0.0;
+        if (scale_factor != 1.0) {
+            printf("[N5-Paired %-38s] CTL1=%7.1f CAND=%7.1f CTL2=%7.1f us (drift=%.1f%%) | %.2fx | scaled: %.2f -> %.2f %s (delta=%+.2f)\n",
+                   label, c1, ca, c2, drift, sp, cavg * scale_factor, ca * scale_factor, unit, (ca - cavg) * scale_factor);
+        } else {
+            printf("[N5-Paired %-38s] CTL1=%7.1f CAND=%7.1f CTL2=%7.1f us (drift=%.1f%%) | %.2fx | delta=%+.1f us\n",
+                   label, c1, ca, c2, drift, sp, ca - cavg);
+        }
+    };
+
+    uint32_t rng = 0xBEEF0505u;
+
+    // ------------------------------------------------------------------------
+    // GROUP 1: Prefill T=2048 (conv1d, wide_residual + tap_collapse, router)
+    // ------------------------------------------------------------------------
+    {
+        const int T = 2048, dq = 3072, dk = 9216, dv = 4608, dtot = dq + dk + dv;
+        DevBuf<__half> d_q(static_cast<size_t>(T) * dq), d_k(static_cast<size_t>(T) * dk), d_v(static_cast<size_t>(T) * dv);
+        DevBuf<float>  d_qo(static_cast<size_t>(T) * dq), d_ko(static_cast<size_t>(T) * dk), d_vo(static_cast<size_t>(T) * dv);
+        DevBuf<__nv_bfloat16> d_w(static_cast<size_t>(dtot) * 4), d_st(static_cast<size_t>(3) * dtot);
+        d_q.zero(); d_k.zero(); d_v.zero(); d_w.zero(); d_st.zero();
+        const int g_seq = (dtot + 255) / 256;
+        run_graph_paired(
+            "G1 conv1d T=2048 (g=66 vs vec4 tiled)",
+            [&](cudaStream_t st) {
+                nemo_launch_pdl(dim3(g_seq), dim3(256), 0, st,
+                    gdp_causal_conv1d_silu_k4_kernel<__half, __nv_bfloat16, __nv_bfloat16, float, 256>,
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_w.ptr, static_cast<const float*>(nullptr),
+                    d_st.ptr, d_st.ptr, static_cast<__nv_bfloat16*>(nullptr),
+                    d_qo.ptr, d_ko.ptr, d_vo.ptr, T, dq, dk, dv);
+            },
+            [&](cudaStream_t st) {
+                gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_w.ptr, nullptr, d_st.ptr, d_st.ptr, nullptr,
+                    d_qo.ptr, d_ko.ptr, d_vo.ptr, T, dq, dk, dv, st);
+            },
+            1024.0 / 1000.0, "ms@64K");
+
+        // WideResidual T=2048 (baseline vs fused tap_collapse)
+        const int H = 3072;
+        DevBuf<float> d_s(static_cast<size_t>(T) * 3 * H), d_wl(3), d_rl(3), d_ra(3), d_rb(3), d_wa(H), d_wb(H);
+        DevBuf<__half> d_u(static_cast<size_t>(T) * H), d_ua(static_cast<size_t>(T) * H), d_oa(static_cast<size_t>(T) * H), d_ob(static_cast<size_t>(T) * H);
+        DevBuf<__nv_bfloat16> d_tap(static_cast<size_t>(T) * 5 * H);
+        d_s.zero(); d_wl.zero(); d_rl.zero(); d_ra.zero(); d_rb.zero(); d_wa.zero(); d_wb.zero(); d_u.zero(); d_ua.zero(); d_tap.zero();
+        run_graph_paired(
+            "G1 wide_res_dual T=2048 (plain vs +tap)",
+            [&](cudaStream_t st) {
+                wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                    d_s.ptr, d_s.ptr, d_u.ptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, d_rb.ptr, d_wb.ptr, d_ob.ptr,
+                    T, H, 0.1f, 1e-5f, d_ua.ptr, st);
+            },
+            [&](cudaStream_t st) {
+                wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                    d_s.ptr, d_s.ptr, d_u.ptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, d_rb.ptr, d_wb.ptr, d_ob.ptr,
+                    T, H, 0.1f, 1e-5f, d_ua.ptr, st, d_tap.ptr, d_ra.ptr, 2, 5);
+            },
+            160.0 / 1000.0, "ms@64K(5tap)");
+    }
+
+    // ------------------------------------------------------------------------
+    // GROUP 2: Tree-DFlash2 B=8 & B=16 GDP (32L Graph Cold-L2)
+    //   CTL (N4 nocluster+epil) vs Cluster DFS vs Cluster Tree-WY vs NoCluster Tree-WY!
+    // ------------------------------------------------------------------------
+    {
+        const int NL = 32, H = 24, DK = 128, DV = 64, P = 3;
+        const size_t S_elems = static_cast<size_t>(H) * DV * DK;
+        DevBuf<float> d_S_all(static_cast<size_t>(NL) * S_elems);
+        DevBuf<float> d_fork(static_cast<size_t>(7) * S_elems);
+        d_S_all.zero(); d_fork.zero();
+        DevBuf<float> d_al(H), d_dtb(H), d_on(H * DV);
+        d_al.zero(); d_dtb.zero(); d_on.zero();
+
+        const std::vector<std::vector<int32_t>> trees = {
+            {-1, 0, 1, 2, 0, 4, 1, 5},
+            {-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 2, 10, 5, 12, 0, 14}
+        };
+        for (const auto& parents : trees) {
+            const int B = static_cast<int>(parents.size());
+            std::vector<int32_t> toks(B);
+            for (int i = 0; i < B; ++i) toks[i] = 100 + i;
+            auto h_plan = build_host_tree_plan(parents, toks, 64);
+            DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+            DevBuf<float>  d_q(B * H * DK), d_k(B * H * P * DK), d_v(B * H * P * DV);
+            DevBuf<__half> d_z(B * H * DV), d_b(B * H * P), d_a(B * H), d_o(B * H * DV);
+            d_q.zero(); d_k.zero(); d_v.zero(); d_z.zero(); d_b.zero(); d_a.zero();
+            DevBuf<uint8_t> d_cc(gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(NL, B, H, 16896));
+            auto cc = gdp_tree_bind_commit_cache<float, __nv_bfloat16>(d_cc.ptr, NL, B, H, 16896);
+
+            auto run_n4_ctl = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    nemo_launch_pdl(
+                        dim3(4, H), dim3(256), 0, st,
+                        gdp_decode_fused_tree_dvsplit_nocluster_kernel<float, __half, float, 4, 128, 64, 3>,
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, d_fork.ptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                        B, H, false, 0.0f);
+                    nemo_launch_pdl(
+                        dim3((B * H + 7) / 8), dim3(256), 0, st,
+                        gdp_tree_rmsnorm_epilogue_kernel<__half, 64>,
+                        d_on.ptr,
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                        d_o.ptr, B, H, 1e-5f);
+                }
+            };
+            auto run_cl_dfs = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    gdp_decode_fused_tree<float, __half, __half, float>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, d_fork.ptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                        d_o.ptr, B, H, 1e-5f, false, 0.0f, st, true);
+                }
+            };
+            auto run_dfs4_fused = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    nemo_launch_pdl(
+                        dim3(4, H), dim3(256), 0, st,
+                        gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, __half, float, 4, 4, 128, 64, 3>,
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, d_fork.ptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                        d_o.ptr, B, H, 1e-5f, false, 0.0f);
+                }
+            };
+            auto run_dfs8_fused = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    nemo_launch_pdl(
+                        dim3(8, H), dim3(128), 0, st,
+                        gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, __half, float, 8, 4, 128, 64, 3>,
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, d_fork.ptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot)),
+                        reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot)),
+                        reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size)),
+                        d_o.ptr, B, H, 1e-5f, false, 0.0f);
+                }
+            };
+            auto run_wy_cl = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, nullptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        d_plan.ptr, d_o.ptr, B, H, 1e-5f, false, 0.0f, st, true);
+                }
+            };
+            auto run_wy_nc = [&](cudaStream_t st) {
+                for (int g = 0; g < NL; ++g) {
+                    gdp_decode_fused_tree_plan<optc::kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S_all.ptr + static_cast<size_t>(g) * S_elems, nullptr,
+                        cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                        d_plan.ptr, d_o.ptr, B, H, 1e-5f, false, 0.0f, st, false);
+                }
+            };
+            char l1[64], l2[64], l3[64], l4[64], l5[64];
+            snprintf(l1, sizeof(l1), "G2 32L B=%d DFS-Cluster+PDL", B);
+            snprintf(l2, sizeof(l2), "G2 32L B=%d DFS-4sl-Fused+PDL", B);
+            snprintf(l3, sizeof(l3), "G2 32L B=%d DFS-8sl-Fused+PDL", B);
+            snprintf(l4, sizeof(l4), "G2 32L B=%d BF16TC-WY-Cluster", B);
+            snprintf(l5, sizeof(l5), "G2 32L B=%d BF16TC-WY-NoCluster", B);
+            run_graph_paired(l1, run_n4_ctl, run_cl_dfs);
+            run_graph_paired(l2, run_n4_ctl, run_dfs4_fused);
+            run_graph_paired(l3, run_n4_ctl, run_dfs8_fused);
+            run_graph_paired(l4, run_n4_ctl, run_wy_cl);
+            run_graph_paired(l5, run_n4_ctl, run_wy_nc);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // GROUP 3: T=1 Short & 64K (GDP solo & MoE-contended, WideRes 72x, NoPE MQA, DSA)
+    // ------------------------------------------------------------------------
+    {
+        const int NL = 32, H = 24, DK = 128, DV = 64, P = 3;
+        const size_t S_elems = static_cast<size_t>(H) * DV * DK;
+        DevBuf<float> d_S_all(static_cast<size_t>(NL) * S_elems);
+        DevBuf<float> d_q(H * DK), d_k(H * P * DK), d_v(H * P * DV), d_al(H), d_dtb(H), d_on(H * DV), d_sink(1);
+        DevBuf<__half> d_z(H * DV), d_b(H * P), d_a(H), d_o(H * DV);
+        d_S_all.zero(); d_q.zero(); d_k.zero(); d_v.zero(); d_al.zero(); d_dtb.zero(); d_on.zero();
+        d_z.zero(); d_b.zero(); d_a.zero();
+
+        auto gdp_ctl = [&](cudaStream_t st) {
+            for (int g = 0; g < NL; ++g) {
+                float* Sl = d_S_all.ptr + static_cast<size_t>(g) * S_elems;
+                nemo_launch_pdl(dim3(H), dim3(512), 0, st,
+                    gdp_decode_fused_kernel<float, __half, __half, 128, 64, 3>,
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, static_cast<float*>(nullptr), d_o.ptr,
+                    1, H, 1e-5f, false, 0.0f);
+            }
+        };
+        auto gdp_d4 = [&](cudaStream_t st) {
+            for (int g = 0; g < NL; ++g) {
+                float* Sl = d_S_all.ptr + static_cast<size_t>(g) * S_elems;
+                gdp_decode_fused<float, __half, __half>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, nullptr, d_o.ptr,
+                    1, H, 1e-5f, false, 0.0f, st);
+            }
+        };
+        auto gdp_d8 = [&](cudaStream_t st) {
+            for (int g = 0; g < NL; ++g) {
+                float* Sl = d_S_all.ptr + static_cast<size_t>(g) * S_elems;
+                nemo_launch_pdl(dim3(8, H), dim3(128), 0, st,
+                    gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, __half, 8, 128, 64, 3>,
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, Sl, Sl, static_cast<float*>(nullptr), d_o.ptr,
+                    H, 1e-5f, false, 0.0f);
+            }
+        };
+        run_graph_paired("G3 32L T=1 GDP Solo (bx512 vs dv4)",     gdp_ctl, gdp_d4);
+        run_graph_paired("G3 32L T=1 GDP Solo (bx512 vs dv8)",     gdp_ctl, gdp_d8);
+
+        // Concurrent SM-contention test (simulating st_moe_ occupying 160 SMs in parallel!)
+        cudaStream_t st_moe = nullptr;
+        cudaEvent_t ev_fork = nullptr, ev_join = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st_moe, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming));
+        auto wrap_contended = [&](auto inner_fn, int moe_ctas = 170) {
+            return [&, inner_fn, moe_ctas](cudaStream_t st) {
+                CUDA_CHECK(cudaEventRecord(ev_fork, st));
+                CUDA_CHECK(cudaStreamWaitEvent(st_moe, ev_fork, 0));
+                n5_synthetic_moe_contention_kernel<<<moe_ctas, 512, 0, st_moe>>>(d_sink.ptr, 400);
+                inner_fn(st);
+                CUDA_CHECK(cudaEventRecord(ev_join, st_moe));
+                CUDA_CHECK(cudaStreamWaitEvent(st, ev_join, 0));
+            };
+        };
+        run_graph_paired("G3 32L T=1 GDP+MoE (bx512 vs dv4)",   wrap_contended(gdp_ctl), wrap_contended(gdp_d4));
+        run_graph_paired("G3 32L T=1 GDP+MoE (bx512 vs dv8)",   wrap_contended(gdp_ctl), wrap_contended(gdp_d8));
+
+        // WideResidual T=1 (72 calls Graph: cluster 4x192 vs 1-CTA 256, BOTH solo AND +MoE contention!)
+        const int Hw = 3072;
+        DevBuf<float> d_s(3 * Hw), d_wl(3), d_rl(3), d_ra(3), d_rb(3), d_wa(Hw), d_wb(Hw);
+        DevBuf<__half> d_u(Hw), d_ua(Hw), d_oa(Hw), d_ob(Hw);
+        d_s.zero(); d_wl.zero(); d_rl.zero(); d_ra.zero(); d_rb.zero(); d_wa.zero(); d_wb.zero(); d_u.zero(); d_ua.zero();
+        auto wr_cl = [&](cudaStream_t st) {
+            for (int i = 0; i < 72; ++i) {
+                nemo_launch_pdl(dim3(4, 1), dim3(192), 0, st,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<__half, __half, __half, true, 4, 192>,
+                    d_s.ptr, d_s.ptr, d_u.ptr, d_ua.ptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, d_rb.ptr, d_wb.ptr, d_ob.ptr, 1, 0.1f, 1e-5f);
+            }
+        };
+        auto wr_256 = [&](cudaStream_t st) {
+            for (int i = 0; i < 72; ++i) {
+                wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                    d_s.ptr, d_s.ptr, d_u.ptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, d_rb.ptr, d_wb.ptr, d_ob.ptr,
+                    1, Hw, 0.1f, 1e-5f, d_ua.ptr, st);
+            }
+        };
+        run_graph_paired("G3 72x T=1 wide_res Solo (cl4 vs 1CTA)", wr_cl, wr_256);
+        run_graph_paired("G3 72x T=1 wide_res+MoE (cl4 vs 1CTA)", wrap_contended(wr_cl), wrap_contended(wr_256));
+        CUDA_CHECK(cudaEventDestroy(ev_fork));
+        CUDA_CHECK(cudaEventDestroy(ev_join));
+        CUDA_CHECK(cudaStreamDestroy(st_moe));
+
+        // NoPE MQA (8L Graph) at pos=61 and pos=65531 (old 16-CTA combine vs new adaptive 64-CTA float4 combine)
+        const int max_ctx = 65536, num_pages = max_ctx / 512, topk = 2048, Hq = 16, D = 256;
+        std::vector<int32_t> h_pt(num_pages);
+        for (int p = 0; p < num_pages; ++p) h_pt[p] = p;
+        DevBuf<int32_t> d_pt(num_pages); d_pt.h2d(h_pt);
+        DevBuf<__half>  d_Q(Hq * D), d_o_mqa(Hq * D); d_Q.zero();
+        DevBuf<int8_t>  d_Ki8(static_cast<size_t>(num_pages) * 512 * D), d_Vi8(static_cast<size_t>(num_pages) * 512 * D);
+        DevBuf<uint8_t> d_Ku4(static_cast<size_t>(num_pages) * 512 * 128), d_Vu4(static_cast<size_t>(num_pages) * 512 * 128);
+        DevBuf<float>   d_Ks(static_cast<size_t>(num_pages) * 512), d_Vs(static_cast<size_t>(num_pages) * 512);
+        d_Ki8.zero(); d_Vi8.zero(); d_Ku4.zero(); d_Vu4.zero(); d_Ks.zero(); d_Vs.zero();
+        DevBuf<int32_t> d_pos(1), d_tk(topk);
+        std::vector<int32_t> h_tk(topk);
+        for (int i = 0; i < topk; ++i) h_tk[i] = i * 31;
+        d_tk.h2d(h_tk);
+        DevBuf<uint8_t> d_mqa_ws(nope_mqa_decode_scratch_bytes(1, Hq, D, kNopeMqaDecodeSplits));
+        const NopeMqaDecodeScratch sc = nope_mqa_bind_decode_scratch(d_mqa_ws.ptr, 1, Hq, D, kNopeMqaDecodeSplits);
+
+        for (int pos_val : {61, 65531}) {
+            d_pos.h2d({pos_val});
+            char lbl_k8[64], lbl_k4[64];
+            snprintf(lbl_k8, sizeof(lbl_k8), "G3 8L NoPE K8V8 pos=%d (16 vs 64cb)", pos_val);
+            snprintf(lbl_k4, sizeof(lbl_k4), "G3 8L NoPE K4V4 pos=%d (16 vs 64cb)", pos_val);
+            run_graph_paired(
+                lbl_k8,
+                [&](cudaStream_t st) {
+                    for (int l = 0; l < 8; ++l) {
+                        nemo_launch_pdl(dim3(kNopeMqaDecodeSplits, 1), dim3(512), 0, st,
+                            nope_mqa_decode_split_kernel<true, __half>,
+                            d_Q.ptr, static_cast<const __half*>(nullptr), static_cast<const __half*>(nullptr),
+                            d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                            d_pt.ptr, d_pos.ptr, d_tk.ptr, topk, kNopeMqaDecodeSplits,
+                            sc.part_m, sc.part_l, sc.part_o, 1, 0.0625f);
+                        nemo_launch_pdl(dim3(16, 1), dim3(256), 0, st,
+                            nope_mqa_decode_combine_kernel<__half>,
+                            sc.part_m, sc.part_l, sc.part_o, d_o_mqa.ptr, 1, 16, kNopeMqaDecodeSplits);
+                    }
+                },
+                [&](cudaStream_t st) {
+                    for (int l = 0; l < 8; ++l) {
+                        nope_mqa_decode<true, __half, __half>(
+                            d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                            d_pt.ptr, d_pos.ptr, d_tk.ptr, topk, d_mqa_ws.ptr, d_o_mqa.ptr, 1, kNopeMqaDecodeSplits, 0.0625f, st);
+                    }
+                });
+            run_graph_paired(
+                lbl_k4,
+                [&](cudaStream_t st) {
+                    for (int l = 0; l < 8; ++l) {
+                        nemo_launch_pdl(dim3(kNopeMqaDecodeSplits, 1), dim3(512), 0, st,
+                            nope_mqa_decode_k4v4_split_kernel<__half>,
+                            d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                            d_pt.ptr, d_pos.ptr, d_tk.ptr, topk, kNopeMqaDecodeSplits,
+                            sc.part_m, sc.part_l, sc.part_o, 1, Hq, 0.0625f);
+                        nemo_launch_pdl(dim3(Hq, 1), dim3(256), 0, st,
+                            nope_mqa_decode_combine_kernel<__half>,
+                            sc.part_m, sc.part_l, sc.part_o, d_o_mqa.ptr, 1, Hq, kNopeMqaDecodeSplits);
+                    }
+                },
+                [&](cudaStream_t st) {
+                    for (int l = 0; l < 8; ++l) {
+                        nope_mqa_decode_k4v4<__half, __half>(
+                            d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                            d_pt.ptr, d_pos.ptr, d_tk.ptr, topk, d_mqa_ws.ptr, d_o_mqa.ptr, 1, Hq, kNopeMqaDecodeSplits, 0.0625f, st);
+                    }
+                });
+        }
+
+        // DSA 64K Score (532 vs 170 CTAs) & Top-K (G=128 vs G=64) across 8L!
+        DevBuf<__half>  d_qi(4 * 128), d_wi(4); d_qi.zero(); d_wi.zero();
+        DevBuf<uint8_t> d_kfp8(static_cast<size_t>(num_pages) * 512 * 128), d_ksc(static_cast<size_t>(num_pages) * 512);
+        d_kfp8.zero(); d_ksc.zero();
+        std::vector<float> h_sc(max_ctx);
+        for (int s = 0; s < max_ctx; ++s) h_sc[s] = std::max(0.0f, rand_sym(rng, 2.0f));
+        DevBuf<float> d_sc(max_ctx); d_sc.h2d(h_sc);
+        d_pos.h2d({65531});
+        run_graph_paired(
+            "G3 8L DSA Score 64K (tc256 vs 170x768)",
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    dsa_indexer_score_fp8_tc_kernel<4, 128, true, __half, __half><<<dim3(170, 1), 256, 0, st>>>(
+                        d_qi.ptr, d_wi.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+                        d_sc.ptr, 1, max_ctx, max_ctx, topk, 0.04419417382415922f);
+                }
+            },
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    dsa_indexer_score_fp8_dev_pos<__half, __half>(
+                        d_qi.ptr, d_wi.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+                        d_sc.ptr, 1, max_ctx, max_ctx, topk, 0.04419417382415922f, st);
+                }
+            });
+        d_sc.h2d(h_sc);
+        run_graph_paired(
+            "G3 8L DSA TopK 64K (G=128 vs G=64)",
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    nemo_launch_pdl(dim3(128, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass1_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 128);
+                    nemo_launch_pdl(dim3(128, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass2_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 128);
+                }
+            },
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    dsa_topk_select_dev_pos(d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, topk, st);
+                }
+            });
+        run_graph_paired(
+            "G3 8L DSA TopK 64K (G=128 vs G=32)",
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    nemo_launch_pdl(dim3(128, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass1_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 128);
+                    nemo_launch_pdl(dim3(128, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass2_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 128);
+                }
+            },
+            [&](cudaStream_t st) {
+                for (int l = 0; l < 8; ++l) {
+                    nemo_launch_pdl(dim3(32, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass1_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 32);
+                    nemo_launch_pdl(dim3(32, 1), dim3(256), 0, st,
+                        dsa_topk_multi_pass2_kernel<true>, d_sc.ptr, d_pos.ptr, d_tk.ptr, 1, max_ctx, max_ctx, topk, 32);
+                }
+            });
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -4732,6 +5843,7 @@ int main(int argc, char** argv) {
     bool run_bench = false;
     bool run_bench_n3 = false;
     bool run_bench_n4 = false;
+    bool run_bench_n5 = false;
     bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--oracle" && i + 1 < argc) {
@@ -4740,10 +5852,12 @@ int main(int argc, char** argv) {
             run_bench = true;
             run_bench_n3 = true;
             run_bench_n4 = true;
+            run_bench_n5 = true;
         } else if (std::string(argv[i]) == "--bench-only") {
             run_bench = true;
             run_bench_n3 = true;
             run_bench_n4 = true;
+            run_bench_n5 = true;
             bench_only = true;
         } else if (std::string(argv[i]) == "--bench-n3") {
             run_bench_n3 = true;
@@ -4751,11 +5865,14 @@ int main(int argc, char** argv) {
         } else if (std::string(argv[i]) == "--bench-n4") {
             run_bench_n4 = true;
             bench_only = true;
+        } else if (std::string(argv[i]) == "--bench-n5") {
+            run_bench_n5 = true;
+            bench_only = true;
         }
     }
 
     if (!bench_only) {
-        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 + Wave N4 NemoChonk Architectural Ops Unit Test ===\n");
+        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 + Wave N4 + Wave N5 NemoChonk Ops Unit Test ===\n");
         test_wide_residual();
         test_gdp_p3();
         test_clamped_relu2_and_latent_norm();
@@ -4766,6 +5883,7 @@ int main(int argc, char** argv) {
         test_wave_n2_levers();
         test_wave_n3_levers();
         test_wave_n4_tree_dflash2();
+        test_wave_n5_levers();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
         }
@@ -4779,8 +5897,11 @@ int main(int argc, char** argv) {
     if (run_bench_n4) {
         run_wave_n4_paired_microbench();
     }
+    if (run_bench_n5) {
+        run_wave_n5_paired_microbench();
+    }
     if (!bench_only) {
-        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 + WAVE N3 + WAVE N4 NEMOCHONK OPS TESTS PASSED!\n");
+        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 + WAVE N3 + WAVE N4 + WAVE N5 NEMOCHONK OPS TESTS PASSED!\n");
     }
     return 0;
 }
