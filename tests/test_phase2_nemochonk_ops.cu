@@ -1518,7 +1518,7 @@ void run_cold_l2_microbench() {
         DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
                        d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
         DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
-        DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+        DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes_ct16_fp32(T, H, Dk, Dv, P));
         bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u);
         bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u);
         bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u);
@@ -1804,7 +1804,7 @@ void run_cold_l2_microbench() {
             DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
                            d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
             DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
-            DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+            DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes_ct16_fp32(T, H, Dk, Dv, P));
             bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u);
             bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u);
             bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u);
@@ -1948,6 +1948,441 @@ void run_cold_l2_microbench() {
                 },
                 (8.0 * 128.0) / 1000.0, "ms/64K");
         }
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+}
+
+// ============================================================================
+// Wave N3 Paired Locked-P0 Cold-L2 Microbench (`CTL1 -> CAND -> CTL2`)
+// Covers ALL 4 Wave N3 Levers (N3-D, N3-E, N3-F, N3-G) + A/B Kernel Ablations!
+// ============================================================================
+__global__ void bench_init_relu_skew_scores_kernel(float* buf, size_t n, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        uint32_t x = static_cast<uint32_t>(i) * 747796405u + seed * 2891336453u;
+        x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+        x = (x >> 22u) ^ x;
+        const float u = static_cast<float>(x & 0xFFFFu) / 65536.0f;
+        buf[i] = ((x >> 16) & 3u) == 0u ? (1.5f + 2.5f * u) : (0.5f + u);
+    }
+}
+
+void run_wave_n3_paired_microbench() {
+    printf("\n=== Wave N3 Paired Cold-L2 Microbench (CTL1 -> CAND -> CTL2, P0 Locked) ===\n");
+    constexpr size_t kFlushElems = (128ULL << 20) / sizeof(uint32_t);
+    DevBuf<uint32_t> d_flush(kFlushElems);
+    DevBuf<float> d_sink(1);
+    auto flush_l2 = [&](uint32_t s) {
+        l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256>>>(d_flush.ptr, kFlushElems, s);
+    };
+    auto burn_p0 = [&](int ms_target) {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t s = 900u;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms_target) {
+            p0_warmup_kernel<<<512, 256>>>(d_sink.ptr, 80000);
+            flush_l2(s++);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    };
+    burn_p0(250);
+
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+
+    auto time_cold_us = [&](int warmup, int iters, auto fn) -> double {
+        burn_p0(15);
+        for (int i = 0; i < warmup; ++i) { flush_l2(static_cast<uint32_t>(i)); fn(); }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<double> samples;
+        samples.reserve(iters);
+        for (int i = 0; i < iters; ++i) {
+            flush_l2(static_cast<uint32_t>(i + 100));
+            CUDA_CHECK(cudaEventRecord(ev0));
+            fn();
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            samples.push_back(static_cast<double>(ms) * 1000.0);
+        }
+        std::sort(samples.begin(), samples.end());
+        return samples[samples.size() / 2];
+    };
+
+    auto run_paired = [&](const char* label, int warmup, int iters, auto fn_ctl, auto fn_cand, double scale, const char* unit) {
+        const double t_ctl1 = time_cold_us(warmup, iters, fn_ctl);
+        const double t_cand = time_cold_us(warmup, iters, fn_cand);
+        const double t_ctl2 = time_cold_us(warmup, iters, fn_ctl);
+        const double t_ctl  = 0.5 * (t_ctl1 + t_ctl2);
+        const double drift  = std::fabs(t_ctl2 - t_ctl1) / std::max(t_ctl, 1e-9) * 100.0;
+        const double speedup = t_ctl / std::max(t_cand, 1e-9);
+        printf("[N3-Paired %-38s] CTL1=%7.2f  CAND=%7.2f  CTL2=%7.2f us (drift=%.1f%%) -> %.2fx  (%.2f -> %.2f %s, delta=%+.2f)\n",
+               label, t_ctl1, t_cand, t_ctl2, drift, speedup, t_ctl * scale, t_cand * scale, unit, (t_cand - t_ctl) * scale);
+    };
+
+    auto run_graph_paired = [&](const char* label, int reps, auto fn_ctl, auto fn_cand, const char* unit) {
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking));
+        auto capture_and_time = [&](auto fn) -> double {
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            for (int r = 0; r < reps; ++r) fn(gs);
+            CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            for (int w = 0; w < 5; ++w) CUDA_CHECK(cudaGraphLaunch(ge, gs));
+            CUDA_CHECK(cudaStreamSynchronize(gs));
+            std::vector<double> samples;
+            for (int it = 0; it < 15; ++it) {
+                CUDA_CHECK(cudaEventRecord(ev0, gs));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                CUDA_CHECK(cudaEventRecord(ev1, gs));
+                CUDA_CHECK(cudaEventSynchronize(ev1));
+                float ms = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+                samples.push_back(static_cast<double>(ms) * 1000.0);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2];
+        };
+        const double t_ctl1 = capture_and_time(fn_ctl);
+        const double t_cand = capture_and_time(fn_cand);
+        const double t_ctl2 = capture_and_time(fn_ctl);
+        CUDA_CHECK(cudaStreamDestroy(gs));
+        const double t_ctl  = 0.5 * (t_ctl1 + t_ctl2);
+        const double drift  = std::fabs(t_ctl2 - t_ctl1) / std::max(t_ctl, 1e-9) * 100.0;
+        const double speedup = t_ctl / std::max(t_cand, 1e-9);
+        printf("[N3-Graph  %-38s] CTL1=%7.2f  CAND=%7.2f  CTL2=%7.2f %s (drift=%.1f%%) -> %.2fx  (delta=%+.2f %s, %.2f us/call)\n",
+               label, t_ctl1, t_cand, t_ctl2, unit, drift, speedup, t_cand - t_ctl, unit, t_cand / static_cast<double>(reps));
+    };
+
+    // 1) Lever N3-D: GDP Prefill CT=16 dvsplit_cluster (Wave N2) vs CT=32 FP16 (24-CTA vs 48-CTA dv2_cluster)!
+    for (int T : {512, 1024, 2048}) {
+        constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+        DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                       d_vt(static_cast<size_t>(T) * H * P * Dv);
+        DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                       d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+        DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
+        const size_t ws16_b = gdp_prefill_workspace_bytes_ct16_fp32(T, H, Dk, Dv, P);
+        const size_t ws32_b = gdp_prefill_workspace_bytes(T, H, Dk, Dv, P);
+        DevBuf<uint8_t> d_ws16(ws16_b), d_ws32(ws32_b);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 44u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 55u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 66u);
+        d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+
+        const int nc16 = (T + kGdpPrefillChunkT - 1) / kGdpPrefillChunkT;
+        const int nc32 = (T + kGdpPrefillChunkT32 - 1) / kGdpPrefillChunkT32;
+        const GdpPrefillWorkspace    ws16 = gdp_bind_prefill_workspace(d_ws16.ptr, T, H, 128, 64, 3);
+        const GdpPrefillWorkspaceF16 ws32 = gdp_bind_prefill_workspace_ct32_f16(d_ws32.ptr, T, H, 128, 64, 3);
+
+        gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(nc16, H), 256>>>(
+            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+            ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last, T, H, false, 0.0f);
+        gdp_prefill_wy_ct32_stage1_kernel<float, __half><<<dim3(nc32, H), 256>>>(
+            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+            ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last, T, H, false, 0.0f);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const double scale_64k = (65536.0 / static_cast<double>(T)) * 32.0 / 1000.0;
+        printf("  [N3-D VRAM T=%4d] CT16-FP32=%.2f MiB -> CT32-Compact=%.2f MiB (saved %.2f MiB!)\n",
+               T, ws16_b / (1024.0 * 1024.0), ws32_b / (1024.0 * 1024.0), (ws16_b - ws32_b) / (1024.0 * 1024.0));
+
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl), "N3-D S2 CT16-c4 vs CT32-24CTA T=%d", T);
+        run_paired(lbl, 3, 9,
+            [&]() {
+                gdp_prefill_wy_stage2_dvsplit_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                    ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last,
+                    d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, nc16, 1e-5f);
+            },
+            [&]() {
+                gdp_prefill_wy_ct32_stage2_kernel<__half, __half><<<H, 256>>>(
+                    ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                    d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, nc32, 1e-5f);
+            },
+            scale_64k, "ms/64K");
+
+        snprintf(lbl, sizeof(lbl), "N3-D S2 CT16-c4 vs CT32-96c4 T=%d", T);
+        run_paired(lbl, 3, 9,
+            [&]() {
+                gdp_prefill_wy_stage2_dvsplit_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                    ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last,
+                    d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, nc16, 1e-5f);
+            },
+            [&]() {
+                gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                    ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                    d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, nc32, 1e-5f);
+            },
+            scale_64k, "ms/64K");
+
+        snprintf(lbl, sizeof(lbl), "N3-D S1+S2 CT16-c4 vs CT32 T=%d", T);
+        run_paired(lbl, 3, 9,
+            [&]() {
+                gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(nc16, H), 256>>>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                    ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last, T, H, false, 0.0f);
+                gdp_prefill_wy_stage2_dvsplit_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                    ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last,
+                    d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, nc16, 1e-5f);
+            },
+            [&]() {
+                gdp_prefill_chunked<float, __half, __half>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, d_ws32.ptr, T, H, 1e-5f);
+            },
+            scale_64k, "ms/64K");
+    }
+
+    // 2) Lever N3-E: Router TopK+CSR Decode (1-CTA legacy vs 4/8-CTA Cluster, B=4 & B=16, + T=1)!
+    for (int T : {1, 4, 16}) {
+        constexpr int E = 512, K = 10;
+        DevBuf<float>   d_logits(static_cast<size_t>(T) * E), d_bias(E), d_rw(T * K), d_tw(T * K);
+        DevBuf<int32_t> d_re(T * K), d_U(1), d_ae(E), d_off(E + 1), d_tid(T * K), d_sm(T * K);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_logits.count + 255) / 256), 256>>>(d_logits.ptr, d_logits.count, 501u + T);
+        bench_init_f32_kernel<<<2, 256>>>(d_bias.ptr, E, 601u);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        char lbl[96];
+        snprintf(lbl, sizeof(lbl), "N3-E router_topk_csr T=%d (28L)", T);
+        run_paired(lbl, 5, 19,
+            [&]() {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512>>>(
+                    d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                    d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+            },
+            [&]() {
+                if (T == 1) {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(512), 0, nullptr,
+                        nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, E, K, 3.16f);
+                } else if (T <= 4) {
+                    nemo_launch_pdl(
+                        dim3(4), dim3(512), 0, nullptr,
+                        nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+                } else {
+                    nemo_launch_pdl(
+                        dim3(8), dim3(512), 0, nullptr,
+                        nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+                }
+            },
+            28.0, "us/28L");
+
+        snprintf(lbl, sizeof(lbl), "N3-E router_topk_csr T=%d (28L Graph)", T);
+        run_graph_paired(lbl, 28,
+            [&](cudaStream_t gs) {
+                nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512, 0, gs>>>(
+                    d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                    d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+            },
+            [&](cudaStream_t gs) {
+                if (T == 1) {
+                    nemo_launch_pdl(
+                        dim3(1), dim3(512), 0, gs,
+                        nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, E, K, 3.16f);
+                } else if (T <= 4) {
+                    nemo_launch_pdl(
+                        dim3(4), dim3(512), 0, gs,
+                        nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+                } else {
+                    nemo_launch_pdl(
+                        dim3(8), dim3(512), 0, gs,
+                        nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8>,
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_tid.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+                }
+            },
+            "us/28L");
+    }
+
+    // 3) Lever N3-F: T=1 GDP Decode (cluster-4 vs non-cluster PDL) & WideResidual (1-CTA vs 4-CTA/3-CTA cluster PDL)!
+    {
+        constexpr int T = 1, H = 24, Dk = 128, Dv = 64, P = 3;
+        DevBuf<float>  d_qt(H * Dk), d_kt(H * P * Dk), d_vt(H * P * Dv), d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
+        DevBuf<__half> d_z(H * Dv), d_b(H * P), d_a(H), d_o(H * Dv);
+        d_qt.zero(); d_kt.zero(); d_vt.zero(); d_z.zero(); d_b.zero(); d_a.zero(); d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        run_paired("N3-F gdp_decode T=1 c4 vs 1CTA-PDL", 5, 19,
+            [&]() {
+                gdp_decode_fused_dvsplit_cluster_kernel<float, __half, __half, 1, 128, 64, 3><<<dim3(4, H), 256>>>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, nullptr, d_o.ptr, T, H, 1e-5f, false, 0.0f);
+            },
+            [&]() {
+                gdp_decode_fused<float, __half, __half>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, nullptr, d_o.ptr, T, H, 1e-5f);
+            },
+            32.0, "us/32L");
+
+        run_graph_paired("N3-F gdp_decode T=1 c4 vs 1CTA-PDL", 32,
+            [&](cudaStream_t gs) {
+                gdp_decode_fused_dvsplit_cluster_kernel<float, __half, __half, 1, 128, 64, 3><<<dim3(4, H), 256, 0, gs>>>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, nullptr, d_o.ptr, T, H, 1e-5f, false, 0.0f);
+            },
+            [&](cudaStream_t gs) {
+                gdp_decode_fused<float, __half, __half>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, nullptr, d_o.ptr, T, H, 1e-5f, false, 0.0f, gs);
+            },
+            "us/32L");
+    }
+    {
+        constexpr int T = 1, H = 3072;
+        DevBuf<float>  d_st(3 * H), d_wl(3), d_rl(3), d_ra(3), d_rb(3), d_wa(H), d_wb(H);
+        DevBuf<__half> d_upd(H), d_add(H), d_oa(H), d_ob(H);
+        d_st.zero(); d_wl.zero(); d_rl.zero(); d_ra.zero(); d_rb.zero(); d_wa.zero(); d_wb.zero(); d_upd.zero(); d_add.zero();
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        run_paired("N3-F wide_res_wr_rd T=1 1CTA vs c4", 5, 19,
+            [&]() {
+                wide_residual_write_then_read_rmsnorm_kernel<__half, __half, __half, false, 3><<<1, 256>>>(
+                    d_st.ptr, d_st.ptr, d_upd.ptr, nullptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, nullptr, nullptr, nullptr, T, H, 0.1f, 1e-5f);
+            },
+            [&]() {
+                wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                    d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_rl.ptr, d_ra.ptr, d_wa.ptr, d_oa.ptr, T, H);
+            },
+            72.0, "us/72calls");
+
+        run_graph_paired("N3-F wide_res_wr_rd T=1 1CTA vs c4", 72,
+            [&](cudaStream_t gs) {
+                wide_residual_write_then_read_rmsnorm_kernel<__half, __half, __half, false, 3><<<1, 256, 0, gs>>>(
+                    d_st.ptr, d_st.ptr, d_upd.ptr, nullptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, nullptr, nullptr, nullptr, T, H, 0.1f, 1e-5f);
+            },
+            [&](cudaStream_t gs) {
+                wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                    d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_rl.ptr, d_ra.ptr, d_wa.ptr, d_oa.ptr, T, H, 0.1f, 1e-5f, static_cast<const __half*>(nullptr), gs);
+            },
+            "us/72calls");
+
+        run_graph_paired("N3-F wide_res_wr_rd T=1 1CTA vs c3", 72,
+            [&](cudaStream_t gs) {
+                wide_residual_write_then_read_rmsnorm_kernel<__half, __half, __half, false, 3><<<1, 256, 0, gs>>>(
+                    d_st.ptr, d_st.ptr, d_upd.ptr, nullptr, d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, nullptr, nullptr, nullptr, T, H, 0.1f, 1e-5f);
+            },
+            [&](cudaStream_t gs) {
+                nemo_launch_pdl(
+                    dim3(3, 1), dim3(256), 0, gs,
+                    wide_residual_write_then_read_rmsnorm_cluster_kernel<__half, __half, __half, false, 3, 256>,
+                    d_st.ptr, d_st.ptr, d_upd.ptr, static_cast<const __half*>(nullptr), d_wl.ptr, d_rl.ptr,
+                    d_ra.ptr, d_wa.ptr, d_oa.ptr, static_cast<const float*>(nullptr),
+                    static_cast<const float*>(nullptr), static_cast<__half*>(nullptr), T, 0.1f, 1e-5f);
+            },
+            "us/72calls");
+    }
+
+    // 4) Lever N3-G: 64K QSA/DSA Fast-Path (dsa_indexer_fp8 T=1, dsa_topk 64K unif+skew, nope_mqa_decode K8V8 & K4V4)!
+    {
+        constexpr int KV = 65536, TOPK = 2048, NP = KV / 512, HI = 4, DI = 128, HQ = 16, D = 256;
+        std::vector<int32_t> h_pt(NP); std::iota(h_pt.begin(), h_pt.end(), 0);
+        std::vector<int32_t> h_pos64(1, KV - 1), h_pos61(1, 60);
+        std::vector<int32_t> h_sp(TOPK);
+        for (int k = 0; k < TOPK; ++k) h_sp[k] = k * 31;
+
+        DevBuf<int32_t> d_pt(NP), d_pos64(1), d_pos61(1), d_sp(TOPK), d_topk(TOPK);
+        d_pt.h2d(h_pt); d_pos64.h2d(h_pos64); d_pos61.h2d(h_pos61); d_sp.h2d(h_sp);
+
+        DevBuf<__half>  d_qi(HI * DI), d_wi(HI), d_Q(HQ * D), d_O(HQ * D);
+        DevBuf<uint8_t> d_K_fp8(static_cast<size_t>(NP) * 512 * DI), d_K_ue8(static_cast<size_t>(NP) * 512);
+        DevBuf<float>   d_sc_idx(KV), d_sc(KV), d_sc_skew(KV);
+        bench_init_f16_kernel<<<4, 256>>>(d_qi.ptr, d_qi.count, 71u);
+        bench_init_f16_kernel<<<1, 256>>>(d_wi.ptr, d_wi.count, 72u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_K_fp8.count + 255) / 256), 256>>>(d_K_fp8.ptr, d_K_fp8.count, 73u);
+        d_K_ue8.zero();
+        bench_init_f32_kernel<<<256, 256>>>(d_sc.ptr, KV, 888u);
+        bench_init_relu_skew_scores_kernel<<<256, 256>>>(d_sc_skew.ptr, KV, 999u);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        run_paired("N3-G dsa_indexer_fp8 T=1 64K (tc vs t1)", 5, 19,
+            [&]() {
+                dsa_indexer_score_fp8_tc_kernel<4, 128, false, __half, __half><<<dim3(170, 1), 256>>>(
+                    d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos64.ptr, d_sc_idx.ptr, 1, KV, KV, 0, 0.04419417382415922f);
+            },
+            [&]() {
+                dsa_indexer_score_fp8<__half, __half>(
+                    d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos64.ptr, d_sc_idx.ptr, 1, KV, KV);
+            },
+            8.0, "us/8L");
+
+        const double us_idx_fp8 = time_cold_us(5, 19, [&]() {
+            dsa_indexer_score_fp8<__half, __half>(
+                d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos64.ptr, d_sc_idx.ptr, 1, KV, KV);
+        });
+        const double bw_idx = (static_cast<double>(KV) * DI) / (us_idx_fp8 * 1e-6) / 1e9;
+        printf("[N3-G dsa_indexer_score_fp8 T=1 64K ] %.2f us/L  (%.1f us/8L, eff=%.1f GB/s!)\n",
+               us_idx_fp8, us_idx_fp8 * 8.0, bw_idx);
+
+        run_paired("N3-G dsa_topk 64K T=1 (unif vs 1CTA)", 5, 15,
+            [&]() {
+                dsa_topk_select_fast_vec_kernel<false><<<1, 256>>>(d_sc.ptr, d_pos64.ptr, d_topk.ptr, 1, KV, KV, TOPK);
+            },
+            [&]() {
+                dsa_topk_select(d_sc.ptr, d_pos64.ptr, d_topk.ptr, 1, KV, KV, TOPK);
+            },
+            8.0, "us/8L");
+
+        run_paired("N3-G dsa_topk 64K T=1 (SKEW c0>4K!)", 5, 15,
+            [&]() {
+                dsa_topk_select_fast_vec_kernel<false><<<1, 256>>>(d_sc_skew.ptr, d_pos64.ptr, d_topk.ptr, 1, KV, KV, TOPK);
+            },
+            [&]() {
+                dsa_topk_select(d_sc_skew.ptr, d_pos64.ptr, d_topk.ptr, 1, KV, KV, TOPK);
+            },
+            8.0, "us/8L");
+
+        DevBuf<int8_t>  d_Ki8(static_cast<size_t>(NP) * 512 * D), d_Vi8(static_cast<size_t>(NP) * 512 * D);
+        DevBuf<uint8_t> d_Ku4(static_cast<size_t>(NP) * 512 * (D / 2)), d_Vu4(static_cast<size_t>(NP) * 512 * (D / 2));
+        DevBuf<float>   d_Ks(static_cast<size_t>(NP) * 512), d_Vs(static_cast<size_t>(NP) * 512);
+        DevBuf<uint8_t> d_scratch(nope_mqa_decode_scratch_bytes(1, HQ, D, 128));
+        bench_init_f16_kernel<<<16, 256>>>(d_Q.ptr, d_Q.count, 74u);
+        d_Ki8.zero(); d_Vi8.zero(); d_Ku4.zero(); d_Vu4.zero(); d_Ks.zero(); d_Vs.zero();
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        run_paired("N3-G nope_mqa K8V8 64K (32 vs 64)", 5, 15,
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 32); },
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 64); },
+            8.0, "us/8L");
+
+        run_paired("N3-G nope_mqa K8V8 64K (32 vs 128)", 5, 15,
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 32); },
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 128); },
+            8.0, "us/8L");
+
+        run_paired("N3-G nope_mqa K8V8 short61 (32v128)", 5, 15,
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos61.ptr, nullptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 32); },
+            [&]() { nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos61.ptr, nullptr, TOPK, d_scratch.ptr, d_O.ptr, 1, 128); },
+            8.0, "us/8L");
+
+        run_paired("N3-G nope_mqa K4V4 64K (32 vs 128)", 5, 15,
+            [&]() { nope_mqa_decode_k4v4<__half, __half>(d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, HQ, 32); },
+            [&]() { nope_mqa_decode_k4v4<__half, __half>(d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, d_pos64.ptr, d_sp.ptr, TOPK, d_scratch.ptr, d_O.ptr, 1, HQ, 128); },
+            8.0, "us/8L");
     }
 
     CUDA_CHECK(cudaEventDestroy(ev0));
@@ -2627,26 +3062,394 @@ void verify_oracle(const std::string& path) {
     printf("=== ALL ORACLE CHECKS PASSED (< 1e-3) ===\n");
 }
 
+// ============================================================================
+// Test 5d: Wave N3 Levers (N3-D, N3-E, N3-F, N3-G) Parity + 10x CUDA Graph `diff_bits=0`
+// ============================================================================
+void test_wave_n3_levers() {
+    printf("\n=== Wave N3 Levers (N3-D/E/F/G) Parity & 10x CUDA Graph Determinism ===\n");
+    uint32_t rng = 0x93A32026u;
+
+    auto verify_graph_10x_bytes = [](auto launch_fn, const void* d_out, size_t nbytes, const char* tag) {
+        cudaStream_t st;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        launch_fn(st);
+        CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        std::vector<uint8_t> ref(nbytes), cur(nbytes);
+        int total_diff_bits = 0;
+        for (int iter = 0; iter < 10; ++iter) {
+            CUDA_CHECK(cudaGraphLaunch(exec, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(cudaMemcpy(cur.data(), d_out, nbytes, cudaMemcpyDeviceToHost));
+            if (iter == 0) {
+                ref = cur;
+            } else {
+                for (size_t i = 0; i < nbytes; ++i) {
+                    uint8_t diff = ref[i] ^ cur[i];
+                    while (diff) { total_diff_bits += (diff & 1u); diff >>= 1; }
+                }
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        CUDA_CHECK(cudaStreamDestroy(st));
+        printf("[WaveN3 10x Graph %-34s] diff_bits=%d\n", tag, total_diff_bits);
+        CHECK(total_diff_bits == 0, "WaveN3 10x Graph %s non-deterministic diff_bits=%d", tag, total_diff_bits);
+    };
+
+    // Lever N3-D: CT=32 Compact GDP Prefill (24-CTA & 96-CTA dv4_cluster) at T=33, 512, 1024, 2048!
+    {
+        constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+        const size_t ws16_2048 = gdp_prefill_workspace_bytes_ct16_fp32(2048, H, Dk, Dv, P);
+        const size_t ws32_2048 = gdp_prefill_workspace_bytes(2048, H, Dk, Dv, P);
+        printf("[N3-D VRAM Check T=2048] CT16-FP32=%.2f MiB -> CT32-Compact=%.2f MiB (saved %.2f MiB)\n",
+               ws16_2048 / (1024.0 * 1024.0), ws32_2048 / (1024.0 * 1024.0),
+               (ws16_2048 - ws32_2048) / (1024.0 * 1024.0));
+        CHECK(ws32_2048 < ws16_2048 * 65 / 100, "CT32 compact workspace did not shrink >35%%!");
+
+        for (int T : {33, 512, 1024, 2048}) {
+            DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                           d_vt(static_cast<size_t>(T) * H * P * Dv);
+            DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                           d_a(static_cast<size_t>(T) * H);
+            DevBuf<__half> d_o_ref(static_cast<size_t>(T) * H * Dv), d_o_24(static_cast<size_t>(T) * H * Dv),
+                           d_o_48(static_cast<size_t>(T) * H * Dv);
+            DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_Si(H * Dv * Dk);
+            DevBuf<float>  d_S_ref(H * Dv * Dk), d_S_24(H * Dv * Dk), d_S_48(H * Dv * Dk);
+            DevBuf<uint8_t> d_ws16(gdp_prefill_workspace_bytes_ct16_fp32(T, H, Dk, Dv, P));
+            DevBuf<uint8_t> d_ws32(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 1001u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 2001u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 3001u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 4001u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 5001u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 6001u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_Si.count + 255) / 256), 256>>>(d_Si.ptr, d_Si.count, 7001u + T);
+            std::vector<float> h_al(H), h_dtb(H), h_on(H * Dv);
+            for (int i = 0; i < H; ++i) { h_al[i] = -1.5f + 0.1f * (i % 5); h_dtb[i] = -0.3f + 0.05f * (i % 7); }
+            for (int i = 0; i < H * Dv; ++i) h_on[i] = 0.7f + 0.01f * (i % 31);
+            d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on);
+
+            const int nc16 = (T + kGdpPrefillChunkT - 1) / kGdpPrefillChunkT;
+            const GdpPrefillWorkspace ws16 = gdp_bind_prefill_workspace(d_ws16.ptr, T, H, Dk, Dv, P);
+            gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(nc16, H), 256>>>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last, T, H, false, 0.0f);
+            gdp_prefill_wy_stage2_kernel<__half, __half><<<H, 256>>>(
+                ws16.U, ws16.W, ws16.Ks, ws16.Qs, ws16.QK, ws16.G_last,
+                d_z.ptr, d_on.ptr, d_Si.ptr, d_S_ref.ptr, d_o_ref.ptr, T, H, nc16, 1e-5f);
+
+            const int nc32 = (T + kGdpPrefillChunkT32 - 1) / kGdpPrefillChunkT32;
+            const GdpPrefillWorkspaceF16 ws32 = gdp_bind_prefill_workspace_ct32_f16(d_ws32.ptr, T, H, Dk, Dv, P);
+            gdp_prefill_wy_ct32_stage1_kernel<float, __half><<<dim3(nc32, H), 256>>>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last, T, H, false, 0.0f);
+            gdp_prefill_wy_ct32_stage2_kernel<__half, __half><<<H, 256>>>(
+                ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                d_z.ptr, d_on.ptr, d_Si.ptr, d_S_24.ptr, d_o_24.ptr, T, H, nc32, 1e-5f);
+
+            gdp_prefill_chunked<float, __half, __half>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_Si.ptr, d_S_48.ptr, d_o_48.ptr,
+                d_ws32.ptr, T, H, 1e-5f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half> ho_ref, ho_24, ho_48;
+            std::vector<float>  hS_ref, hS_24, hS_48;
+            d_o_ref.d2h(ho_ref); d_o_24.d2h(ho_24); d_o_48.d2h(ho_48);
+            d_S_ref.d2h(hS_ref); d_S_24.d2h(hS_24); d_S_48.d2h(hS_48);
+            std::vector<float> ho_ref_f32(ho_ref.size());
+            std::vector<double> hS_ref_f64(hS_ref.size());
+            for (size_t i = 0; i < ho_ref.size(); ++i) ho_ref_f32[i] = __half2float(ho_ref[i]);
+            for (size_t i = 0; i < hS_ref.size(); ++i) hS_ref_f64[i] = static_cast<double>(hS_ref[i]);
+
+            int gt1_24 = 0, gt1_48 = 0;
+            const float eo_24 = max_rel_or_abs_f16_f32(ho_24, ho_ref_f32, &gt1_24);
+            const float eo_48 = max_rel_or_abs_f16_f32(ho_48, ho_ref_f32, &gt1_48);
+            const float eS_24 = max_abs_diff_f32(hS_24, hS_ref_f64);
+            const float eS_48 = max_abs_diff_f32(hS_48, hS_ref_f64);
+            printf("[N3-D GDP CT32 T=%4d] 24CTA: out=%.3e (>1ulp=%d) S=%.3e | 96c4: out=%.3e (>1ulp=%d) S=%.3e\n",
+                   T, eo_24, gt1_24, eS_24, eo_48, gt1_48, eS_48);
+            CHECK(eo_24 < 1e-3f && gt1_24 == 0, "N3-D 24CTA T=%d out fail %.4e (>1ulp=%d)", T, eo_24, gt1_24);
+            CHECK(eo_48 < 1e-3f && gt1_48 == 0, "N3-D 96c4  T=%d out fail %.4e (>1ulp=%d)", T, eo_48, gt1_48);
+            CHECK(eS_24 < 5e-4f && eS_48 < 5e-4f, "N3-D T=%d S fail %.4e / %.4e", T, eS_24, eS_48);
+
+            if (T == 512) {
+                verify_graph_10x_bytes([&](cudaStream_t st) {
+                    gdp_prefill_chunked<float, __half, __half>(
+                        d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_Si.ptr, d_S_48.ptr, d_o_48.ptr,
+                        d_ws32.ptr, T, H, 1e-5f, false, 0.0f, st);
+                }, d_o_48.ptr, d_o_48.count * sizeof(__half), "N3-D gdp_prefill CT32 T=512");
+            }
+        }
+    }
+
+    // Lever N3-E: Multi-CTA Cluster Router Top-K + CSR Parity (T=1,2,4,5,8,13,16, DS3 & Softmax + ties!)
+    {
+        constexpr int E = 512, K = 10;
+        for (int m = 0; m < 2; ++m) {
+            const RouterMode mode = (m == 0) ? RouterMode::DS3_SIGMOID_SCORE_BIAS : RouterMode::SOFTMAX_TOPK;
+            for (int T : {1, 2, 4, 5, 8, 13, 16}) {
+                std::vector<float> h_logits(static_cast<size_t>(T) * E), h_bias(E);
+                for (int t = 0; t < T; ++t) {
+                    for (int e = 0; e < E; ++e) {
+                        h_logits[static_cast<size_t>(t) * E + e] = rand_sym(rng, 2.5f);
+                    }
+                    h_logits[static_cast<size_t>(t) * E + 7]   = 2.25f;
+                    h_logits[static_cast<size_t>(t) * E + 71]  = 2.25f;
+                    h_logits[static_cast<size_t>(t) * E + 303] = 2.25f;
+                }
+                for (int e = 0; e < E; ++e) h_bias[e] = (m == 0) ? rand_sym(rng, 0.2f) : 0.0f;
+                h_bias[7] = h_bias[71] = h_bias[303] = 0.125f;
+
+                DevBuf<float> d_logits(h_logits.size()), d_bias(E);
+                d_logits.h2d(h_logits); d_bias.h2d(h_bias);
+                DevBuf<int32_t> d_re_ref(T * K), d_U_ref(1), d_ae_ref(E), d_off_ref(E + 1), d_tid_ref(T * K), d_sm_ref(T * K);
+                DevBuf<float>   d_rw_ref(T * K), d_tw_ref(T * K);
+                DevBuf<int32_t> d_re_new(T * K), d_U_new(1), d_ae_new(E), d_off_new(E + 1), d_tid_new(T * K), d_sm_new(T * K);
+                DevBuf<float>   d_rw_new(T * K), d_tw_new(T * K);
+
+                if (mode == RouterMode::DS3_SIGMOID_SCORE_BIAS) {
+                    nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512>>>(
+                        d_logits.ptr, d_bias.ptr, d_re_ref.ptr, d_rw_ref.ptr, d_U_ref.ptr, d_ae_ref.ptr,
+                        d_off_ref.ptr, d_tid_ref.ptr, d_tw_ref.ptr, d_sm_ref.ptr, T, E, K, 3.16f);
+                    if (T == 1) {
+                        nemo_launch_pdl(dim3(1), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS>,
+                            d_logits.ptr, d_bias.ptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, E, K, 3.16f);
+                    } else if (T <= 4) {
+                        nemo_launch_pdl(dim3(4), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4>,
+                            d_logits.ptr, d_bias.ptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 3.16f);
+                    } else {
+                        nemo_launch_pdl(dim3(8), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8>,
+                            d_logits.ptr, d_bias.ptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 3.16f);
+                    }
+                } else {
+                    nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK><<<1, 512>>>(
+                        d_logits.ptr, nullptr, d_re_ref.ptr, d_rw_ref.ptr, d_U_ref.ptr, d_ae_ref.ptr,
+                        d_off_ref.ptr, d_tid_ref.ptr, d_tw_ref.ptr, d_sm_ref.ptr, T, E, K, 1.0f);
+                    if (T == 1) {
+                        nemo_launch_pdl(dim3(1), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
+                            d_logits.ptr, nullptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, E, K, 1.0f);
+                    } else if (T <= 4) {
+                        nemo_launch_pdl(dim3(4), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4>,
+                            d_logits.ptr, nullptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 1.0f);
+                    } else {
+                        nemo_launch_pdl(dim3(8), dim3(512), 0, nullptr,
+                            nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8>,
+                            d_logits.ptr, nullptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                            d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 1.0f);
+                    }
+                }
+                CUDA_CHECK(cudaDeviceSynchronize());
+
+                std::vector<int32_t> hU0, hU1, hae0, hae1, hoff0, hoff1, htid0, htid1, hsm0, hsm1, hre0, hre1;
+                std::vector<float> htw0, htw1;
+                d_U_ref.d2h(hU0); d_U_new.d2h(hU1);
+                d_ae_ref.d2h(hae0); d_ae_new.d2h(hae1);
+                d_off_ref.d2h(hoff0); d_off_new.d2h(hoff1);
+                d_tid_ref.d2h(htid0); d_tid_new.d2h(htid1);
+                d_sm_ref.d2h(hsm0); d_sm_new.d2h(hsm1);
+                d_re_ref.d2h(hre0); d_re_new.d2h(hre1);
+                d_tw_ref.d2h(htw0); d_tw_new.d2h(htw1);
+                CHECK(hU0[0] == hU1[0], "N3-E router U mismatch T=%d mode=%d: %d vs %d", T, m, hU0[0], hU1[0]);
+                const int U = hU0[0];
+                for (int i = 0; i < U; ++i) CHECK(hae0[i] == hae1[i], "N3-E active_exp mismatch T=%d i=%d", T, i);
+                for (int i = 0; i <= U; ++i) CHECK(hoff0[i] == hoff1[i], "N3-E tok_offsets mismatch T=%d i=%d", T, i);
+                for (int i = 0; i < T * K; ++i) {
+                    CHECK(hre0[i] == hre1[i], "N3-E raw_exp mismatch T=%d i=%d (%d vs %d)", T, i, hre0[i], hre1[i]);
+                    CHECK(htid0[i] == htid1[i], "N3-E tok_ids mismatch T=%d i=%d", T, i);
+                    CHECK(hsm0[i] == hsm1[i], "N3-E tok_slot_map mismatch T=%d i=%d", T, i);
+                    CHECK(std::fabs(htw0[i] - htw1[i]) < 1e-5f, "N3-E tok_weights mismatch T=%d i=%d", T, i);
+                }
+
+                if (m == 0 && (T == 4 || T == 16)) {
+                    char tag[64];
+                    snprintf(tag, sizeof(tag), "N3-E router_cluster T=%d", T);
+                    verify_graph_10x_bytes([&](cudaStream_t st) {
+                        if (T <= 4) {
+                            nemo_launch_pdl(dim3(4), dim3(512), 0, st,
+                                nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 4>,
+                                d_logits.ptr, d_bias.ptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                                d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 3.16f);
+                        } else {
+                            nemo_launch_pdl(dim3(8), dim3(512), 0, st,
+                                nemochonk_router_topk_csr_cluster_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS, 8>,
+                                d_logits.ptr, d_bias.ptr, d_re_new.ptr, d_rw_new.ptr, d_U_new.ptr, d_ae_new.ptr,
+                                d_off_new.ptr, d_tid_new.ptr, d_tw_new.ptr, d_sm_new.ptr, T, E, K, 3.16f);
+                        }
+                    }, d_tid_new.ptr, d_tid_new.count * sizeof(int32_t), tag);
+                }
+            }
+        }
+        printf("[N3-E Router Multi-CTA Cluster] Exact parity PASS (T=1,2,4,5,8,13,16, DS3+Softmax+ties)\n");
+    }
+
+    // Lever N3-F: T=1 GDP Decode PDL + Cluster WideResidual Write+Read/DualRead Parity & 10x Graph!
+    {
+        constexpr int T = 1, H = 3072;
+        std::vector<float> h_st(3 * H), h_wl(3), h_rl(3), h_ra(3), h_rb(3), h_wa(H), h_wb(H);
+        std::vector<__half> h_upd(H), h_add(H);
+        for (auto& v : h_st)  v = rand_sym(rng, 1.5f);
+        for (auto& v : h_wl)  v = rand_sym(rng, 1.0f);
+        for (auto& v : h_rl)  v = rand_sym(rng, 1.0f);
+        for (auto& v : h_ra)  v = rand_sym(rng, 1.0f);
+        for (auto& v : h_rb)  v = rand_sym(rng, 1.0f);
+        for (auto& v : h_wa)  v = 0.5f + std::fabs(rand_sym(rng, 1.0f));
+        for (auto& v : h_wb)  v = 0.5f + std::fabs(rand_sym(rng, 1.0f));
+        for (auto& v : h_upd) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_add) v = __float2half(rand_sym(rng, 1.0f));
+
+        DevBuf<float>  d_st_in(3 * H), d_st_ref(3 * H), d_st_c4(3 * H), d_wl(3), d_rl(3), d_ra(3), d_rb(3), d_wa(H), d_wb(H);
+        DevBuf<__half> d_upd(H), d_add(H), d_oa_ref(H), d_ob_ref(H), d_oa_c4(H), d_ob_c4(H);
+        d_st_in.h2d(h_st); d_wl.h2d(h_wl); d_rl.h2d(h_rl); d_ra.h2d(h_ra); d_rb.h2d(h_rb); d_wa.h2d(h_wa); d_wb.h2d(h_wb);
+        d_upd.h2d(h_upd); d_add.h2d(h_add);
+
+        wide_residual_write_then_read_rmsnorm_kernel<__half, __half, __half, true, 3><<<1, 256>>>(
+            d_st_in.ptr, d_st_ref.ptr, d_upd.ptr, d_add.ptr, d_wl.ptr, d_rl.ptr,
+            d_ra.ptr, d_wa.ptr, d_oa_ref.ptr, d_rb.ptr, d_wb.ptr, d_ob_ref.ptr, T, H, 0.1f, 1e-5f);
+        wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+            d_st_in.ptr, d_st_c4.ptr, d_upd.ptr, d_wl.ptr, d_rl.ptr,
+            d_ra.ptr, d_wa.ptr, d_oa_c4.ptr, d_rb.ptr, d_wb.ptr, d_ob_c4.ptr, T, H, 0.1f, 1e-5f, d_add.ptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> hoa0, hoa1, hob0, hob1;
+        std::vector<float>  hst0, hst1;
+        d_oa_ref.d2h(hoa0); d_oa_c4.d2h(hoa1); d_ob_ref.d2h(hob0); d_ob_c4.d2h(hob1);
+        d_st_ref.d2h(hst0); d_st_c4.d2h(hst1);
+        std::vector<float> foa0(H), fob0(H);
+        std::vector<double> dst0(3 * H);
+        for (int i = 0; i < H; ++i) { foa0[i] = __half2float(hoa0[i]); fob0[i] = __half2float(hob0[i]); }
+        for (int i = 0; i < 3 * H; ++i) dst0[i] = hst0[i];
+        int gt1_a = 0, gt1_b = 0;
+        const float ea = max_rel_or_abs_f16_f32(hoa1, foa0, &gt1_a);
+        const float eb = max_rel_or_abs_f16_f32(hob1, fob0, &gt1_b);
+        const float es = max_abs_diff_f32(hst1, dst0);
+        printf("[N3-F WideRes c4-PDL T=1] out_a=%.3e (>1ulp=%d) out_b=%.3e (>1ulp=%d) streams=%.3e\n",
+               ea, gt1_a, eb, gt1_b, es);
+        CHECK(ea < 1e-3f && gt1_a == 0 && eb < 1e-3f && gt1_b == 0 && es < 1e-6f, "N3-F WideRes c4 mismatch");
+
+        verify_graph_10x_bytes([&](cudaStream_t st) {
+            wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                d_st_in.ptr, d_st_c4.ptr, d_upd.ptr, d_wl.ptr, d_rl.ptr,
+                d_ra.ptr, d_wa.ptr, d_oa_c4.ptr, d_rb.ptr, d_wb.ptr, d_ob_c4.ptr, T, H, 0.1f, 1e-5f, d_add.ptr, st);
+        }, d_oa_c4.ptr, H * sizeof(__half), "N3-F wide_res_dual_c4 T=1");
+    }
+
+    // Lever N3-G: 64K QSA/DSA (FP8-TC T=1 Scorer + Lean 20KB Radix TopK Skew + 128-Split K8V8 & K4V4)!
+    {
+        constexpr int KV = 65536, TOPK = 2048, NP = KV / 512, HQ = 16, D = 256;
+        DevBuf<float>   d_sc_skew(KV);
+        DevBuf<int32_t> d_pos(1), d_tk_ref(TOPK), d_tk_new(TOPK);
+        std::vector<int32_t> h_pos(1, KV - 1);
+        d_pos.h2d(h_pos);
+        bench_init_relu_skew_scores_kernel<<<256, 256>>>(d_sc_skew.ptr, KV, 12345u);
+        dsa_topk_select_fast_vec_kernel<false><<<1, 256>>>(d_sc_skew.ptr, d_pos.ptr, d_tk_ref.ptr, 1, KV, KV, TOPK);
+        dsa_topk_select(d_sc_skew.ptr, d_pos.ptr, d_tk_new.ptr, 1, KV, KV, TOPK);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> htk0, htk1;
+        d_tk_ref.d2h(htk0); d_tk_new.d2h(htk1);
+        std::sort(htk0.begin(), htk0.end());
+        for (int i = 0; i < TOPK; ++i) {
+            CHECK(htk0[i] == htk1[i], "N3-G 64K SKEW TopK mismatch at i=%d: %d vs %d", i, htk0[i], htk1[i]);
+        }
+        printf("[N3-G DSA TopK 64K SKEW (c0>4K)] 100%% exact sorted parity PASS!\n");
+        verify_graph_10x_bytes([&](cudaStream_t st) {
+            dsa_topk_select_dev_pos(d_sc_skew.ptr, d_pos.ptr, d_tk_new.ptr, 1, KV, TOPK, st);
+        }, d_tk_new.ptr, TOPK * sizeof(int32_t), "N3-G dsa_topk_64k_skew");
+
+        std::vector<int32_t> h_pt(NP); std::iota(h_pt.begin(), h_pt.end(), 0);
+        DevBuf<int32_t> d_pt(NP), d_pos61(1);
+        std::vector<int32_t> h_pos61(1, 60);
+        d_pt.h2d(h_pt); d_pos61.h2d(h_pos61);
+
+        DevBuf<__half>  d_Q(HQ * D), d_O32(HQ * D), d_O128(HQ * D);
+        DevBuf<int8_t>  d_Ki8(static_cast<size_t>(NP) * 512 * D), d_Vi8(static_cast<size_t>(NP) * 512 * D);
+        DevBuf<uint8_t> d_Ku4(static_cast<size_t>(NP) * 512 * (D / 2)), d_Vu4(static_cast<size_t>(NP) * 512 * (D / 2));
+        DevBuf<float>   d_Ks(static_cast<size_t>(NP) * 512), d_Vs(static_cast<size_t>(NP) * 512);
+        DevBuf<uint8_t> d_scratch(nope_mqa_decode_scratch_bytes(1, HQ, D, 128));
+        bench_init_f16_kernel<<<16, 256>>>(d_Q.ptr, d_Q.count, 311u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Ki8.count + 255) / 256), 256>>>(reinterpret_cast<uint8_t*>(d_Ki8.ptr), d_Ki8.count, 312u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Vi8.count + 255) / 256), 256>>>(reinterpret_cast<uint8_t*>(d_Vi8.ptr), d_Vi8.count, 313u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Ku4.count + 255) / 256), 256>>>(d_Ku4.ptr, d_Ku4.count, 314u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_Vu4.count + 255) / 256), 256>>>(d_Vu4.ptr, d_Vu4.count, 315u);
+        std::vector<float> h_sc(static_cast<size_t>(NP) * 512, 0.01f);
+        d_Ks.h2d(h_sc); d_Vs.h2d(h_sc);
+
+        for (int is_short = 0; is_short < 2; ++is_short) {
+            const int32_t* pos_p = is_short ? d_pos61.ptr : d_pos.ptr;
+            const int32_t* sp_p  = is_short ? nullptr : d_tk_new.ptr;
+            nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, pos_p, sp_p, TOPK, d_scratch.ptr, d_O32.ptr, 1, 32);
+            nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, pos_p, sp_p, TOPK, d_scratch.ptr, d_O128.ptr, 1, 128);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__half> ho32, ho128; d_O32.d2h(ho32); d_O128.d2h(ho128);
+            std::vector<float> fo32(ho32.size()); for (size_t i = 0; i < ho32.size(); ++i) fo32[i] = __half2float(ho32[i]);
+            int gt1 = 0; const float e8 = max_rel_or_abs_f16_f32(ho128, fo32, &gt1);
+            CHECK(e8 < 1e-3f && gt1 == 0, "N3-G K8V8 128v32 mismatch short=%d e=%.4e gt1=%d", is_short, e8, gt1);
+
+            nope_mqa_decode_k4v4<__half, __half>(d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, pos_p, sp_p, TOPK, d_scratch.ptr, d_O32.ptr, 1, HQ, 32);
+            nope_mqa_decode_k4v4<__half, __half>(d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr, d_pt.ptr, pos_p, sp_p, TOPK, d_scratch.ptr, d_O128.ptr, 1, HQ, 128);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            d_O32.d2h(ho32); d_O128.d2h(ho128);
+            for (size_t i = 0; i < ho32.size(); ++i) fo32[i] = __half2float(ho32[i]);
+            gt1 = 0; const float e4 = max_rel_or_abs_f16_f32(ho128, fo32, &gt1);
+            CHECK(e4 < 1e-3f && gt1 == 0, "N3-G K4V4 128v32 mismatch short=%d e=%.4e gt1=%d", is_short, e4, gt1);
+            printf("[N3-G NoPE MQA 128-split %-7s] K8V8=%.3e K4V4=%.3e (>1ulp=0) PASS\n",
+                   is_short ? "short61" : "64K-sp", e8, e4);
+        }
+        verify_graph_10x_bytes([&](cudaStream_t st) {
+            nope_mqa_decode<true, __half, __half>(d_Q.ptr, nullptr, nullptr, d_Ki8.ptr, d_Vi8.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_new.ptr, TOPK, d_scratch.ptr, d_O128.ptr, 1, 128, 0.0625f, st);
+        }, d_O128.ptr, d_O128.count * sizeof(__half), "N3-G nope_mqa_k8v8_128sp");
+        verify_graph_10x_bytes([&](cudaStream_t st) {
+            nope_mqa_decode_k4v4<__half, __half>(d_Q.ptr, d_Ku4.ptr, d_Vu4.ptr, d_Ks.ptr, d_Vs.ptr,
+                d_pt.ptr, d_pos.ptr, d_tk_new.ptr, TOPK, d_scratch.ptr, d_O128.ptr, 1, HQ, 128, 0.0625f, st);
+        }, d_O128.ptr, d_O128.count * sizeof(__half), "N3-G nope_mqa_k4v4_128sp");
+    }
+    printf("=== ALL WAVE N3 LEVER CHECKS PASSED ===\n");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::string oracle_path;
     bool run_bench = false;
+    bool run_bench_n3 = false;
     bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--oracle" && i + 1 < argc) {
             oracle_path = argv[++i];
         } else if (std::string(argv[i]) == "--bench") {
             run_bench = true;
+            run_bench_n3 = true;
         } else if (std::string(argv[i]) == "--bench-only") {
             run_bench = true;
+            run_bench_n3 = true;
+            bench_only = true;
+        } else if (std::string(argv[i]) == "--bench-n3") {
+            run_bench_n3 = true;
             bench_only = true;
         }
     }
 
     if (!bench_only) {
-        printf("=== Phase 2B + Wave N1 + Wave N2 NemoChonk Architectural Ops Unit Test ===\n");
+        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 NemoChonk Architectural Ops Unit Test ===\n");
         test_wide_residual();
         test_gdp_p3();
         test_clamped_relu2_and_latent_norm();
@@ -2655,6 +3458,7 @@ int main(int argc, char** argv) {
         test_dsa_fp8_tc();
         test_wave_n1_small_proj_and_gdp_long();
         test_wave_n2_levers();
+        test_wave_n3_levers();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
         }
@@ -2662,8 +3466,11 @@ int main(int argc, char** argv) {
     if (run_bench) {
         run_cold_l2_microbench();
     }
+    if (run_bench_n3) {
+        run_wave_n3_paired_microbench();
+    }
     if (!bench_only) {
-        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 NEMOCHONK OPS TESTS PASSED!\n");
+        printf("ALL PHASE 2B + WAVE N1 + WAVE N2 + WAVE N3 NEMOCHONK OPS TESTS PASSED!\n");
     }
     return 0;
 }
