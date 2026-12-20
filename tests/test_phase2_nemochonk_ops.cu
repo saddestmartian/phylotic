@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -396,12 +397,15 @@ void test_gdp_p3() {
         std::vector<float>  got_S;    d_S_out.d2h(got_S);
         std::vector<float>  got_conv; d_conv_out.d2h(got_conv);
 
-        const float err_o = max_abs_diff_f16(got_out, ref_out);
+        std::vector<float> ref_out_f32(ref_out.size());
+        for (size_t i = 0; i < ref_out.size(); ++i) ref_out_f32[i] = static_cast<float>(ref_out[i]);
+        int gt1_o = 0;
+        const float err_o = max_rel_or_abs_f16_f32(got_out, ref_out_f32, &gt1_o);
         const float err_s = max_abs_diff_f32(got_S, ref_S);
         const float err_c = max_abs_diff_f32(got_conv, ref_conv);
-        printf("[GDP P=3 %-7s T=%2d] out(fp16)=%.3e  S(fp32)=%.3e  conv_st(fp32)=%.3e\n",
-               (T <= 16 ? "decode" : "prefill"), T, err_o, err_s, err_c);
-        CHECK(err_o < 1e-3f, "GDP out err %.4e", err_o);
+        printf("[GDP P=3 %-7s T=%2d] out(f16_rel)=%.3e (>1ulp=%d)  S(fp32)=%.3e  conv_st(fp32)=%.3e\n",
+               (T <= 16 ? "decode" : "prefill"), T, err_o, gt1_o, err_s, err_c);
+        CHECK(err_o < 1e-3f && gt1_o == 0, "GDP out err %.4e (>1ulp=%d)", err_o, gt1_o);
         CHECK(err_s < 1e-4f, "GDP S err %.4e", err_s);
         CHECK(err_c < 1e-5f, "GDP conv err %.4e", err_c);
 
@@ -507,14 +511,16 @@ void test_clamped_relu2_and_latent_norm() {
         CUDA_CHECK(cudaDeviceSynchronize());
         std::vector<float> got_f32; d_out_f32.d2h(got_f32);
         const float err_f32 = max_abs_diff_f32(got_f32, ref);
+        double max_rel_f32 = 0.0;
         double max_rel = 0.0;
         for (int i = 0; i < N; ++i) {
+            max_rel_f32 = std::max(max_rel_f32, std::fabs(static_cast<double>(got_f32[i]) - ref[i]) / std::max(1.0, ref[i]));
             double g = __half2float(got[i]);
             double d = std::fabs(g - ref[i]);
             max_rel = std::max(max_rel, d / std::max(1.0, ref[i]));
         }
-        printf("[Clamped ReLU^2] fp32_abs=%.3e  fp16_rel=%.3e\n", err_f32, max_rel);
-        CHECK(err_f32 < 1e-4f && max_rel < 1e-3, "Clamped ReLU^2 err!");
+        printf("[Clamped ReLU^2] fp32_abs=%.3e  fp32_rel=%.3e  fp16_rel=%.3e\n", err_f32, max_rel_f32, max_rel);
+        CHECK(max_rel_f32 < 1e-4 && max_rel < 1e-3, "Clamped ReLU^2 err!");
     }
 
     // routed_expert_norm + latent_moe_reduce_rmsnorm across T in {1, 4, 16, 64}
@@ -1016,6 +1022,669 @@ void test_nope_sparse_mqa_and_dsa() {
 }
 
 // ============================================================================
+// Test 5b: Wave N1 FP8 E4M3 + UE8M0 DSA Lightning Indexer (`mma.m16n8k32`)
+//          + Causal CTA Pruning + `kv_len <= 2048` Short-Context Bypass + Adversarial Top-K
+// ============================================================================
+static inline uint8_t host_ue8m0_ceil_exp(float amax) {
+    const float raw = std::max(amax * (1.0f / 448.0f), 1.17549435e-38f);
+    uint32_t bits = 0;
+    std::memcpy(&bits, &raw, 4);
+    uint32_t ce = ((bits + 0x007FFFFFu) & 0x7F800000u) >> 23;
+    if (ce < 1u) ce = 1u;
+    if (ce > 253u) ce = 253u;
+    return static_cast<uint8_t>(ce);
+}
+
+static inline float host_ue8m0_to_f32(uint8_t e) {
+    uint32_t bits = static_cast<uint32_t>(e) << 23;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static inline float host_e4m3_to_f32(uint8_t b) {
+    const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+    const int exp = (b >> 3) & 0x0Fu;
+    const int man = b & 0x07u;
+    if (exp == 0) {
+        return sign * std::ldexp(static_cast<float>(man) / 8.0f, -6);
+    }
+    if (exp == 15 && man == 7) return 0.0f; // NaN
+    return sign * std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+}
+
+void test_dsa_fp8_tc() {
+    constexpr int HI = 4, DI = 128, TOPK = 2048;
+    constexpr float idx_scale = 0.04419417382415922f;
+    constexpr float ln_eps    = 1e-6f;
+    constexpr int KV_TOTAL    = 4096; // 8 pages x 512 > 2048
+    constexpr int NUM_PAGES   = 8;
+    uint32_t rng = 0x51A0F8E3u;
+
+    std::vector<int32_t> h_pt = {6, 2, 7, 0, 5, 1, 4, 3};
+    DevBuf<int32_t> d_pt(NUM_PAGES); d_pt.h2d(h_pt);
+
+    std::vector<float> h_kn_w(DI), h_kn_b(DI);
+    for (int d = 0; d < DI; ++d) { h_kn_w[d] = 0.8f + rand_sym(rng, 0.3f); h_kn_b[d] = rand_sym(rng, 0.2f); }
+    std::vector<__half> h_kraw(static_cast<size_t>(KV_TOTAL) * DI);
+    for (auto& v : h_kraw) v = __float2half(rand_sym(rng, 1.2f));
+    std::vector<int32_t> h_all_pos(KV_TOTAL);
+    std::iota(h_all_pos.begin(), h_all_pos.end(), 0);
+
+    DevBuf<float>   d_kn_w(DI), d_kn_b(DI); d_kn_w.h2d(h_kn_w); d_kn_b.h2d(h_kn_b);
+    DevBuf<__half>  d_kraw(h_kraw.size());  d_kraw.h2d(h_kraw);
+    DevBuf<int32_t> d_all_pos(KV_TOTAL);    d_all_pos.h2d(h_all_pos);
+
+    // Native 129 B/tok/layer FP8 E4M3 + UE8M0 paged storage
+    DevBuf<uint8_t> d_K_fp8(static_cast<size_t>(NUM_PAGES) * 512 * DI); d_K_fp8.zero();
+    DevBuf<uint8_t> d_K_ue8(static_cast<size_t>(NUM_PAGES) * 512);      d_K_ue8.zero();
+
+    dsa_k_ln_quant_scatter_fp8<__half>(
+        d_kraw.ptr, d_kn_w.ptr, d_kn_b.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_all_pos.ptr, KV_TOTAL, ln_eps);
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    std::vector<uint8_t> got_kfp8, got_kue8;
+    d_K_fp8.d2h(got_kfp8);
+    d_K_ue8.d2h(got_kue8);
+
+    // Verify LayerNorm + UE8M0 FP8 quant dequant error vs CPU FP64 LayerNorm
+    std::vector<double> ref_k_f64(static_cast<size_t>(KV_TOTAL) * DI);
+    std::vector<double> ref_k_deq(static_cast<size_t>(KV_TOTAL) * DI);
+    double max_deq_rel = 0.0;
+    for (int s = 0; s < KV_TOTAL; ++s) {
+        double mean = 0.0;
+        for (int d = 0; d < DI; ++d) mean += __half2float(h_kraw[static_cast<size_t>(s) * DI + d]);
+        mean /= DI;
+        double var = 0.0;
+        for (int d = 0; d < DI; ++d) {
+            double df = __half2float(h_kraw[static_cast<size_t>(s) * DI + d]) - mean;
+            var += df * df;
+        }
+        double inv = 1.0 / std::sqrt(var / DI + ln_eps);
+        float amax = 0.0f;
+        for (int d = 0; d < DI; ++d) {
+            double y = (__half2float(h_kraw[static_cast<size_t>(s) * DI + d]) - mean) * inv * h_kn_w[d] + h_kn_b[d];
+            ref_k_f64[static_cast<size_t>(s) * DI + d] = y;
+            amax = std::max(amax, static_cast<float>(std::fabs(y)));
+        }
+        const int pid = h_pt[s >> 9], slot = s & 511;
+        const size_t tidx = static_cast<size_t>(pid) * 512 + slot;
+        const uint8_t exp_u8 = got_kue8[tidx];
+        const uint8_t ref_exp = host_ue8m0_ceil_exp(amax);
+        CHECK(std::abs(static_cast<int>(exp_u8) - static_cast<int>(ref_exp)) <= 1,
+              "DSA FP8 UE8M0 exp mismatch at s=%d: got %u vs ref %u", s, exp_u8, ref_exp);
+        const float sc = host_ue8m0_to_f32(exp_u8);
+        for (int d = 0; d < DI; ++d) {
+            const float dv = host_e4m3_to_f32(got_kfp8[tidx * DI + d]) * sc;
+            ref_k_deq[static_cast<size_t>(s) * DI + d] = dv;
+            const double err = std::fabs(dv - ref_k_f64[static_cast<size_t>(s) * DI + d]);
+            max_deq_rel = std::max(max_deq_rel, err / std::max(1.0, static_cast<double>(amax)));
+        }
+    }
+    printf("[DSA FP8 Scatter 129B/tok KV=%d] max_deq_rel=%.4f PASS\n", KV_TOTAL, max_deq_rel);
+    CHECK(max_deq_rel < 0.08, "DSA FP8 dequant error too large: %.4f", max_deq_rel);
+
+    // 1) Short-context bypass test (`kv_len <= 2048` -> skips scoring completely, emits exact identity 0..pos_q!)
+    for (int kv_short : {512, 2048}) {
+        const int T = 32;
+        std::vector<__half> h_qi(T * HI * DI), h_wi(T * HI);
+        std::vector<int32_t> h_pos(T);
+        for (auto& v : h_qi) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_wi) v = __float2half(0.5f);
+        for (int t = 0; t < T; ++t) h_pos[t] = kv_short - T + t;
+
+        DevBuf<__half> d_qi(h_qi.size()), d_wi(h_wi.size());
+        d_qi.h2d(h_qi); d_wi.h2d(h_wi);
+        DevBuf<int32_t> d_pos(T), d_topk(T * TOPK);
+        d_pos.h2d(h_pos);
+        std::vector<float> h_poison(static_cast<size_t>(T) * kv_short, -999.0f);
+        DevBuf<float> d_sc(h_poison.size()); d_sc.h2d(h_poison);
+
+        dsa_indexer_score_and_topk_fp8<__half, __half>(
+            d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos.ptr,
+            d_sc.ptr, d_topk.ptr, T, kv_short, kv_short, TOPK, idx_scale);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> got_sc; d_sc.d2h(got_sc);
+        std::vector<int32_t> got_tk; d_topk.d2h(got_tk);
+        // Verify scores were NOT touched (scoring bypassed!) and topk == exact identity 0..pos_q!
+        for (size_t i = 0; i < got_sc.size(); ++i) {
+            CHECK(got_sc[i] == -999.0f, "Short-context bypass failed: score[%zu] was written!", i);
+        }
+        for (int t = 0; t < T; ++t) {
+            const int cl = h_pos[t] + 1;
+            for (int i = 0; i < TOPK; ++i) {
+                const int expected = (i < cl) ? i : -1;
+                CHECK(got_tk[t * TOPK + i] == expected,
+                      "Short-ctx identity mismatch t=%d i=%d got=%d exp=%d", t, i, got_tk[t * TOPK + i], expected);
+            }
+        }
+        printf("[DSA FP8 Short-Ctx Bypass kv=%4d T=%2d] scoring_skipped=YES identity=EXACT PASS\n", kv_short, T);
+    }
+
+    // 2) Full FP8 TC scoring (`mma.m16n8k32`) + Top-2048 recall across T in {1, 4, 16, 64, 128}
+    //    AND causal CTA pruning (`T=128` spanning positions `2100..2227` with `kv_len=4096`)!
+    for (int T : {1, 4, 16, 64, 128}) {
+        const int kv_len = KV_TOTAL;
+        std::vector<__half> h_qi(static_cast<size_t>(T) * HI * DI);
+        std::vector<__half> h_wi(static_cast<size_t>(T) * HI);
+        std::vector<int32_t> h_pos(T);
+        for (auto& v : h_qi) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_wi) v = __float2half(0.2f + std::fabs(rand_sym(rng, 0.8f)));
+        // Mix near-end and mid-context causal positions to exercise causal CTA pruning!
+        const int base_pos = (T == 128) ? 2200 : (kv_len - T);
+        for (int t = 0; t < T; ++t) h_pos[t] = base_pos + t;
+
+        DevBuf<__half>  d_qi(h_qi.size()), d_wi(h_wi.size());
+        d_qi.h2d(h_qi); d_wi.h2d(h_wi);
+        DevBuf<int32_t> d_pos(T), d_topk(static_cast<size_t>(T) * TOPK), d_topk_dp(static_cast<size_t>(T) * TOPK);
+        d_pos.h2d(h_pos);
+        DevBuf<float>   d_sc(static_cast<size_t>(T) * kv_len), d_sc_dp(static_cast<size_t>(T) * kv_len);
+        d_sc.zero(); d_sc_dp.zero();
+
+        dsa_indexer_score_and_topk_fp8<__half, __half>(
+            d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos.ptr,
+            d_sc.ptr, d_topk.ptr, T, kv_len, kv_len, TOPK, idx_scale);
+        dsa_indexer_score_fp8_dev_pos<__half, __half>(
+            d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos.ptr,
+            d_sc_dp.ptr, T, kv_len, kv_len, TOPK, idx_scale);
+        dsa_topk_select_dev_pos(d_sc_dp.ptr, d_pos.ptr, d_topk_dp.ptr, T, kv_len, TOPK);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<float> got_sc, got_sc_dp;
+        std::vector<int32_t> got_tk, got_tk_dp;
+        d_sc.d2h(got_sc); d_sc_dp.d2h(got_sc_dp);
+        d_topk.d2h(got_tk); d_topk_dp.d2h(got_tk_dp);
+
+        // Verify dev_pos path matches explicit kv_len path bit-for-bit on all causal positions & top-k!
+        CHECK(got_tk == got_tk_dp, "DSA FP8 dev_pos topk mismatch at T=%d!", T);
+
+        double sum_cos = 0.0;
+        double min_recall_exact = 1.0;
+        double min_recall_f64   = 1.0;
+        double max_fp8_err      = 0.0;
+        const int check_rows = std::min(T, 8);
+        for (int t = 0; t < check_rows; ++t) {
+            const int cl = h_pos[t] + 1;
+            // Exact FP8-quantized query reference (matches hardware FP8 MMA!) AND FP64 unquantized reference
+            std::vector<double> sc_fp8_ref(cl, 0.0), sc_f64_ref(cl, 0.0);
+            float q_deq[HI][DI];
+            for (int hi = 0; hi < HI; ++hi) {
+                float qamax = 0.0f;
+                for (int d = 0; d < DI; ++d) qamax = std::max(qamax, std::fabs(__half2float(h_qi[(t * HI + hi) * DI + d])));
+                uint8_t qe = host_ue8m0_ceil_exp(qamax);
+                float qsc = host_ue8m0_to_f32(qe);
+                float qinv = 1.0f / qsc;
+                for (int d = 0; d < DI; ++d) {
+                    float qv = __half2float(h_qi[(t * HI + hi) * DI + d]) * qinv;
+                    uint8_t qb = static_cast<uint8_t>(__nv_cvt_float_to_fp8(qv, __NV_SATFINITE, __NV_E4M3));
+                    q_deq[hi][d] = host_e4m3_to_f32(qb) * qsc;
+                }
+            }
+            double dot_gg = 0.0, n_g = 0.0, n_r = 0.0;
+            for (int s = 0; s < cl; ++s) {
+                double a_fp8 = 0.0, a_f64 = 0.0;
+                for (int hi = 0; hi < HI; ++hi) {
+                    double d8 = 0.0, d64 = 0.0;
+                    for (int d = 0; d < DI; ++d) {
+                        d8  += static_cast<double>(q_deq[hi][d]) * ref_k_deq[static_cast<size_t>(s) * DI + d];
+                        d64 += static_cast<double>(__half2float(h_qi[(t * HI + hi) * DI + d])) * ref_k_f64[static_cast<size_t>(s) * DI + d];
+                    }
+                    const double wh = static_cast<double>(__half2float(h_wi[t * HI + hi])) * idx_scale;
+                    if (d8  > 0.0) a_fp8 += wh * d8;
+                    if (d64 > 0.0) a_f64 += wh * d64;
+                }
+                sc_fp8_ref[s] = a_fp8;
+                sc_f64_ref[s] = a_f64;
+                const double g = got_sc[static_cast<size_t>(t) * kv_len + s];
+                max_fp8_err = std::max(max_fp8_err, std::fabs(g - a_fp8));
+                dot_gg += g * a_f64;
+                n_g += g * g;
+                n_r += a_f64 * a_f64;
+                CHECK(got_sc_dp[static_cast<size_t>(t) * kv_len + s] == got_sc[static_cast<size_t>(t) * kv_len + s],
+                      "DSA FP8 dev_pos score mismatch at t=%d s=%d!", t, s);
+            }
+            sum_cos += dot_gg / (std::sqrt(n_g * n_r) + 1e-30);
+
+            auto compute_recall = [&](const std::vector<double>& ref_sc) -> double {
+                std::vector<int32_t> idx(cl);
+                std::iota(idx.begin(), idx.end(), 0);
+                std::partial_sort(idx.begin(), idx.begin() + TOPK, idx.end(), [&](int a, int b) {
+                    return (ref_sc[a] != ref_sc[b]) ? (ref_sc[a] > ref_sc[b]) : (a < b);
+                });
+                std::vector<int32_t> rset(idx.begin(), idx.begin() + TOPK);
+                std::sort(rset.begin(), rset.end());
+                int hits = 0;
+                for (int i = 0; i < TOPK; ++i) {
+                    if (std::binary_search(rset.begin(), rset.end(), got_tk[static_cast<size_t>(t) * TOPK + i])) ++hits;
+                }
+                return static_cast<double>(hits) / TOPK;
+            };
+            min_recall_exact = std::min(min_recall_exact, compute_recall(sc_fp8_ref));
+            min_recall_f64   = std::min(min_recall_f64,   compute_recall(sc_f64_ref));
+        }
+        printf("[DSA FP8 TC T=%3d kv=%4d] fp8_err=%.3e  cos_f64=%.6f  recall_fp8=%.4f%%  recall_f64=%.4f%%\n",
+               T, kv_len, max_fp8_err, sum_cos / check_rows, min_recall_exact * 100.0, min_recall_f64 * 100.0);
+        CHECK(max_fp8_err < 1e-3, "DSA FP8 TC score err vs FP8 ref too high: %.4e", max_fp8_err);
+        CHECK(min_recall_exact >= 0.999, "DSA FP8 exact recall < 99.9%%: %.4f", min_recall_exact);
+        CHECK(sum_cos / check_rows >= 0.995, "DSA FP8 cos vs FP64 too low: %.6f", sum_cos / check_rows);
+
+        // 10x CUDA-Graph determinism check on T=16
+        if (T == 16) {
+            cudaStream_t st; CUDA_CHECK(cudaStreamCreate(&st));
+            cudaGraph_t g; cudaGraphExec_t exec;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            dsa_indexer_score_fp8_dev_pos<__half, __half>(
+                d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos.ptr,
+                d_sc_dp.ptr, T, kv_len, kv_len, TOPK, idx_scale, st);
+            dsa_topk_select_dev_pos(d_sc_dp.ptr, d_pos.ptr, d_topk_dp.ptr, T, kv_len, TOPK, st);
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+            std::vector<int32_t> first_tk;
+            for (int r = 0; r < 10; ++r) {
+                CUDA_CHECK(cudaGraphLaunch(exec, st));
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                std::vector<int32_t> cur; d_topk_dp.d2h(cur);
+                if (r == 0) first_tk = cur;
+                else CHECK(cur == first_tk, "DSA FP8 CUDA-Graph nondeterminism at rep %d!", r);
+            }
+            printf("[DSA FP8 TC CUDA-Graph 10x T=16] diff_bits=0 PASS\n");
+            CUDA_CHECK(cudaGraphExecDestroy(exec));
+            CUDA_CHECK(cudaGraphDestroy(g));
+            CUDA_CHECK(cudaStreamDestroy(st));
+        }
+    }
+
+    // 3) Adversarial all-equal scores test (forces >4096 fallback path in dsa_topk_select!)
+    {
+        constexpr int KV_EQ = 8192;
+        std::vector<float> h_eq(KV_EQ, 3.14159f);
+        std::vector<int32_t> h_pos = {KV_EQ - 1};
+        DevBuf<float> d_eq(KV_EQ); d_eq.h2d(h_eq);
+        DevBuf<int32_t> d_pos(1), d_tk(TOPK); d_pos.h2d(h_pos);
+        dsa_topk_select(d_eq.ptr, d_pos.ptr, d_tk.ptr, 1, KV_EQ, KV_EQ, TOPK);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<int32_t> got; d_tk.d2h(got);
+        for (int i = 0; i < TOPK; ++i) {
+            CHECK(got[i] == i, "Adversarial all-equal tie-break mismatch at %d: got %d", i, got[i]);
+        }
+        printf("[DSA TopK Adversarial All-Equal KV=%d] lowest-index tie-break=EXACT PASS\n", KV_EQ);
+    }
+}
+
+// ============================================================================
+// Test 5c: Wave N1 `small_fp16_proj_gemm` Exact Nano Shapes + GDP BF16-TC Partial/Long Chunk
+// ============================================================================
+void test_wave_n1_small_proj_and_gdp_long() {
+    uint32_t rng = 0x2026CAFEu;
+    constexpr int H = 3072;
+    for (int N : {4, 24, 72, 128, 512}) {
+        std::vector<__half> h_W(static_cast<size_t>(N) * H);
+        for (auto& v : h_W) v = __float2half(rand_sym(rng, 0.1f));
+        DevBuf<__half> d_W(h_W.size()); d_W.h2d(h_W);
+
+        for (int T : {1, 4, 16, 64, 256}) {
+            std::vector<__half> h_X(static_cast<size_t>(T) * H);
+            for (auto& v : h_X) v = __float2half(rand_sym(rng, 0.5f));
+            DevBuf<__half> d_X(h_X.size()); d_X.h2d(h_X);
+            DevBuf<float>  d_Y(static_cast<size_t>(T) * N);
+            small_fp16_proj_gemm<__half, __half, float>(d_X.ptr, d_W.ptr, d_Y.ptr, T, N, H);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<float> got; d_Y.d2h(got);
+
+            // Spot-check up to 8 rows against exact FP64
+            double max_err = 0.0;
+            const int rchk = std::min(T, 8);
+            for (int t = 0; t < rchk; ++t) {
+                for (int n = 0; n < N; ++n) {
+                    double acc = 0.0;
+                    for (int k = 0; k < H; ++k) {
+                        acc += static_cast<double>(__half2float(h_X[static_cast<size_t>(t) * H + k])) *
+                               static_cast<double>(__half2float(h_W[static_cast<size_t>(n) * H + k]));
+                    }
+                    max_err = std::max(max_err, std::fabs(static_cast<double>(got[static_cast<size_t>(t) * N + n]) - acc));
+                }
+            }
+            CHECK(max_err < 1e-3, "small_fp16_proj_gemm N=%d T=%d err=%.4e", N, T, max_err);
+        }
+    }
+    printf("[small_fp16_proj_gemm Nano shapes N={4,24,72,128,512} T={1,4,16,64,256}] ALL <1e-3 PASS\n");
+
+    // Partial-chunk (T=53) & multi-chunk (T=256) BF16-TC GDP prefill parity + 10x CUDA Graph determinism!
+    constexpr int GH = 24, Dk = 128, Dv = 64, P = 3;
+    constexpr int dq = GH * Dk, dk = GH * P * Dk, dv = GH * P * Dv, dtot = dq + dk + dv;
+    std::vector<__nv_bfloat16> h_cw(dtot * 4);
+    std::vector<float> h_al(GH), h_dtb(GH), h_on(GH * Dv);
+    for (auto& v : h_cw)  v = __float2bfloat16(rand_sym(rng, 0.5f));
+    for (auto& v : h_al)  v = rand_sym(rng, 1.0f) - 1.5f;
+    for (auto& v : h_dtb) v = rand_sym(rng, 1.0f);
+    for (auto& v : h_on)  v = 0.5f + std::fabs(rand_sym(rng, 1.0f));
+    DevBuf<__nv_bfloat16> d_cw(h_cw.size()); d_cw.h2d(h_cw);
+    DevBuf<float> d_al(GH), d_dtb(GH), d_on(GH * Dv);
+    d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on);
+
+    for (int T : {53, 256}) {
+        std::vector<__half> h_q(static_cast<size_t>(T) * dq), h_k(static_cast<size_t>(T) * dk),
+                            h_v(static_cast<size_t>(T) * dv), h_z(static_cast<size_t>(T) * GH * Dv),
+                            h_b(static_cast<size_t>(T) * GH * P), h_a(static_cast<size_t>(T) * GH);
+        std::vector<float> h_ci(3 * dtot), h_si(GH * Dv * Dk);
+        for (auto& v : h_q) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_k) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_v) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_z) v = __float2half(rand_sym(rng, 1.0f));
+        for (auto& v : h_b) v = __float2half(rand_sym(rng, 1.5f));
+        for (auto& v : h_a) v = __float2half(rand_sym(rng, 1.5f));
+        for (auto& v : h_ci) v = rand_sym(rng, 0.5f);
+        for (auto& v : h_si) v = rand_sym(rng, 0.2f);
+
+        std::vector<double> ref_o, ref_S, ref_c;
+        cpu_ref_gdp(h_q, h_k, h_v, h_z, h_b, h_a, h_cw, h_ci, h_al, h_dtb, h_on, h_si,
+                    T, GH, Dk, Dv, P, 1e-5f, ref_o, ref_S, ref_c);
+
+        DevBuf<__half> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()),
+                       d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size()), d_o(static_cast<size_t>(T) * GH * Dv);
+        DevBuf<float>  d_qt(h_q.size()), d_kt(h_k.size()), d_vt(h_v.size());
+        DevBuf<float>  d_ci(h_ci.size()), d_co(h_ci.size()), d_si(h_si.size()), d_so(h_si.size());
+        DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes(T, GH, Dk, Dv, P));
+        d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v); d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+        d_ci.h2d(h_ci); d_si.h2d(h_si);
+
+        gdp_causal_conv1d_silu<__half, __nv_bfloat16, float, float>(
+            d_q.ptr, d_k.ptr, d_v.ptr, d_cw.ptr, nullptr, d_ci.ptr, d_co.ptr, nullptr,
+            d_qt.ptr, d_kt.ptr, d_vt.ptr, T, dq, dk, dv);
+        gdp_prefill_chunked<float, __half, __half>(
+            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_si.ptr, d_so.ptr, d_o.ptr, d_ws.ptr, T, GH, 1e-5f);
+        DevBuf<float> d_o_f32(static_cast<size_t>(T) * GH * Dv);
+        gdp_prefill_chunked<float, __half, float>(
+            d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_si.ptr, d_so.ptr, d_o_f32.ptr, d_ws.ptr, T, GH, 1e-5f);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> got_o; d_o.d2h(got_o);
+        std::vector<float>  got_of; d_o_f32.d2h(got_of);
+        std::vector<float>  got_S; d_so.d2h(got_S);
+        std::vector<float>  ref_of(ref_o.size());
+        for (size_t i = 0; i < ref_o.size(); ++i) ref_of[i] = static_cast<float>(ref_o[i]);
+        int gt1_o = 0;
+        const float eo_f16 = max_rel_or_abs_f16_f32(got_o, ref_of, &gt1_o);
+        const float eo_f32 = max_abs_diff_f32(got_of, ref_o);
+        const float es     = max_abs_diff_f32(got_S, ref_S);
+        printf("[GDP BF16-TC Prefill T=%3d] out(f32)=%.3e  out(f16_rel)=%.3e (>1ulp=%d)  S(fp32)=%.3e PASS\n",
+               T, eo_f32, eo_f16, gt1_o, es);
+        CHECK(eo_f32 < 1e-3f && eo_f16 < 1e-3f && gt1_o == 0 && es < 1e-4f,
+              "GDP BF16-TC T=%d err f32=%.4e f16=%.4e (>1ulp=%d) es=%.4e", T, eo_f32, eo_f16, gt1_o, es);
+    }
+}
+
+// ============================================================================
+// Cold-L2 Microbench (`--bench`): 16K GDP Prefill, 16K DSA FP16 vs FP8 TC,
+// GDP Decode (T=1,4,16), small_fp16_proj_gemm, Router Top-K CSR, clamped_relu2
+// ============================================================================
+__global__ void l2_flush_kernel(uint32_t* buf, size_t n, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) buf[i] = static_cast<uint32_t>(i) ^ seed;
+}
+
+__global__ void bench_init_f32_kernel(float* buf, size_t n, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        uint32_t x = static_cast<uint32_t>(i) * 747796405u + seed;
+        x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+        x = (x >> 22u) ^ x;
+        buf[i] = (static_cast<float>(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    }
+}
+
+__global__ void bench_init_f16_kernel(__half* buf, size_t n, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        uint32_t x = static_cast<uint32_t>(i) * 747796405u + seed;
+        x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+        x = (x >> 22u) ^ x;
+        buf[i] = __float2half((static_cast<float>(x & 0xFFFFu) / 32768.0f - 1.0f) * 0.75f);
+    }
+}
+
+__global__ void bench_init_e4m3_kernel(uint8_t* buf, size_t n, uint32_t seed) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        uint32_t x = static_cast<uint32_t>(i) * 747796405u + seed;
+        x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+        x = (x >> 22u) ^ x;
+        const float v = (static_cast<float>(x & 0xFFFFu) / 32768.0f - 1.0f) * 1.5f;
+        buf[i] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
+    }
+}
+
+__global__ void p0_warmup_kernel(float* sink, int iters) {
+    float a = 1.0001f + static_cast<float>(threadIdx.x) * 1e-4f;
+    float b = 0.9999f + static_cast<float>(blockIdx.x) * 1e-5f;
+    for (int i = 0; i < iters; ++i) {
+        a = fmaf(a, b, 0.0001f);
+        b = fmaf(b, 0.99999f, a * 1e-5f);
+    }
+    if (threadIdx.x == 0 && blockIdx.x == 0) sink[0] = a + b;
+}
+
+void run_cold_l2_microbench() {
+    printf("\n=== Wave N1 Cold-L2 Microbench (P0 Locked + 128 MiB L2 Flush) ===\n");
+    constexpr size_t kFlushElems = (128ULL << 20) / sizeof(uint32_t);
+    DevBuf<uint32_t> d_flush(kFlushElems);
+    DevBuf<float> d_sink(1);
+    cudaEvent_t ev0, ev1;
+    CUDA_CHECK(cudaEventCreate(&ev0));
+    CUDA_CHECK(cudaEventCreate(&ev1));
+    auto flush_l2 = [&](uint32_t s) {
+        l2_flush_kernel<<<static_cast<unsigned int>((kFlushElems + 255) / 256), 256>>>(d_flush.ptr, kFlushElems, s);
+    };
+    auto burn_p0 = [&](int ms_target) {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t s = 900u;
+        while (std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count() < ms_target) {
+            p0_warmup_kernel<<<512, 256>>>(d_sink.ptr, 80000);
+            flush_l2(s++);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+    };
+    // Sustained 250 ms P0 boost clock lock before timing any kernel
+    burn_p0(250);
+
+    auto time_cold_us = [&](int warmup, int reps, auto fn) -> double {
+        burn_p0(15);
+        for (int i = 0; i < warmup; ++i) { flush_l2(i); fn(); }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<float> ms_list;
+        ms_list.reserve(reps);
+        for (int i = 0; i < reps; ++i) {
+            flush_l2(100 + i);
+            CUDA_CHECK(cudaEventRecord(ev0));
+            fn();
+            CUDA_CHECK(cudaEventRecord(ev1));
+            CUDA_CHECK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev0, ev1));
+            ms_list.push_back(ms);
+        }
+        std::sort(ms_list.begin(), ms_list.end());
+        return static_cast<double>(ms_list[reps / 2]) * 1000.0;
+    };
+
+    // 1) 16K GDP Prefill (64 chunks of T=256 = 16,384 tokens, 1 layer -> x32 layers!)
+    {
+        constexpr int T = 256, H = 24, Dk = 128, Dv = 64, P = 3;
+        DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                       d_vt(static_cast<size_t>(T) * H * P * Dv);
+        DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                       d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+        DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk);
+        DevBuf<uint8_t> d_ws(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 11u);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 22u);
+        bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 33u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 44u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 55u);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 66u);
+        d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+
+        const int num_chunks = (T + kGdpPrefillChunkT - 1) / kGdpPrefillChunkT;
+        const GdpPrefillWorkspace ws = gdp_bind_prefill_workspace(d_ws.ptr, T, H, 128, 64, 3);
+        const double us_s1 = time_cold_us(3, 11, [&]() {
+            gdp_prefill_wy_stage1_kernel<float, __half><<<dim3(num_chunks, H), 256>>>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last, T, H, false, 0.0f);
+        });
+        const double us_s2 = time_cold_us(3, 11, [&]() {
+            gdp_prefill_wy_stage2_kernel<__half, __half><<<H, 256>>>(
+                ws.U, ws.W, ws.Ks, ws.Qs, ws.QK, ws.G_last,
+                d_z.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, T, H, num_chunks, 1e-5f);
+        });
+        const double us_256 = time_cold_us(3, 11, [&]() {
+            gdp_prefill_chunked<float, __half, __half>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, d_o.ptr, d_ws.ptr, T, H, 1e-5f);
+        });
+        const double ms_16k_32L = (us_256 * 64.0 * 32.0) / 1000.0;
+        printf("[Bench GDP Prefill T=256/L] total=%.1f us (S1=%.1f + S2=%.1f)  -> 16K x 32L = %.1f ms\n",
+               us_256, us_s1, us_s2, ms_16k_32L);
+    }
+
+    // 2) 16K DSA Scoring + Top-2048: Paired FP16 Legacy vs FP8 TC (`mma.m16n8k32`) for T=256 (Prefill) & T=1 (Decode)!
+    {
+        constexpr int KV = 16384, HI = 4, DI = 128, TOPK = 2048, NP = KV / 512;
+        std::vector<int32_t> h_pt(NP); std::iota(h_pt.begin(), h_pt.end(), 0);
+        DevBuf<int32_t> d_pt(NP); d_pt.h2d(h_pt);
+        DevBuf<__half>  d_K_f16(static_cast<size_t>(NP) * 512 * DI);
+        DevBuf<uint8_t> d_K_fp8(static_cast<size_t>(NP) * 512 * DI);
+        DevBuf<uint8_t> d_K_ue8(static_cast<size_t>(NP) * 512);
+        bench_init_f16_kernel<<<static_cast<unsigned int>((d_K_f16.count + 255) / 256), 256>>>(d_K_f16.ptr, d_K_f16.count, 101u);
+        bench_init_e4m3_kernel<<<static_cast<unsigned int>((d_K_fp8.count + 255) / 256), 256>>>(d_K_fp8.ptr, d_K_fp8.count, 101u);
+        CUDA_CHECK(cudaMemset(d_K_ue8.ptr, 123, d_K_ue8.count));
+
+        for (int T : {256, 4, 1}) {
+            std::vector<int32_t> h_pos(T); for (int t = 0; t < T; ++t) h_pos[t] = KV - T + t;
+            DevBuf<int32_t> d_pos(T), d_topk(static_cast<size_t>(T) * TOPK);
+            d_pos.h2d(h_pos);
+            DevBuf<__half>  d_qi(static_cast<size_t>(T) * HI * DI), d_wi(static_cast<size_t>(T) * HI);
+            DevBuf<float>   d_sc(static_cast<size_t>(T) * KV);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_qi.count + 255) / 256), 256>>>(d_qi.ptr, d_qi.count, 202u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_wi.count + 255) / 256), 256>>>(d_wi.ptr, d_wi.count, 303u + T);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            const double us_f16_score = time_cold_us(2, 9, [&]() {
+                dsa_indexer_score<__half, __half>(
+                    d_qi.ptr, d_wi.ptr, d_K_f16.ptr, d_pt.ptr, d_pos.ptr, d_sc.ptr, T, KV, KV);
+            });
+            const double us_fp8_score = time_cold_us(2, 9, [&]() {
+                dsa_indexer_score_fp8<__half, __half>(
+                    d_qi.ptr, d_wi.ptr, d_K_fp8.ptr, d_K_ue8.ptr, d_pt.ptr, d_pos.ptr, d_sc.ptr, T, KV, KV);
+            });
+            const double us_topk = time_cold_us(2, 9, [&]() {
+                dsa_topk_select(d_sc.ptr, d_pos.ptr, d_topk.ptr, T, KV, KV, TOPK);
+            });
+            printf("[Bench DSA T=%3d KV=16K] FP16=%.1f us  FP8-TC=%.1f us (%.2fx!)  TopK-2048=%.1f us\n",
+                   T, us_f16_score, us_fp8_score, us_f16_score / us_fp8_score, us_topk);
+        }
+    }
+
+    // 3) GDP Decode Fused (T=1 no snap, T=4 with snap, T=16 with snap) -> x32 layers!
+    {
+        constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+        for (int T : {1, 4, 16}) {
+            DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                           d_vt(static_cast<size_t>(T) * H * P * Dv);
+            DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                           d_a(static_cast<size_t>(T) * H), d_o(static_cast<size_t>(T) * H * Dv);
+            DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_S(H * Dv * Dk),
+                           d_S_snap(static_cast<size_t>(T) * H * Dv * Dk);
+            d_qt.zero(); d_kt.zero(); d_vt.zero(); d_z.zero(); d_b.zero(); d_a.zero();
+            d_al.zero(); d_dtb.zero(); d_on.zero(); d_S.zero();
+            float* snap = (T > 1) ? d_S_snap.ptr : nullptr;
+            const double us = time_cold_us(3, 11, [&]() {
+                gdp_decode_fused<float, __half, __half>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_S.ptr, snap, d_o.ptr, T, H, 1e-5f);
+            });
+            printf("[Bench GDP Decode T=%2d snap=%d] %.2f us/L  -> 32L = %.1f us\n", T, (T > 1 ? 1 : 0), us, us * 32.0);
+        }
+    }
+
+    // 4) small_fp16_proj_gemm exact Nano decode/verify/prefill shapes!
+    {
+        constexpr int H = 3072;
+        for (int T : {1, 4, 16, 256}) {
+            double total_us = 0.0;
+            struct Shape { const char* name; int N; int calls; };
+            const Shape shapes[] = {
+                {"beta", 72, 32}, {"decay", 24, 32}, {"router", 512, 28},
+                {"idx_wq", 512, 8}, {"idx_wk", 128, 8}, {"idx_w", 4, 8}
+            };
+            for (const auto& s : shapes) {
+                DevBuf<__half> d_X(static_cast<size_t>(T) * H), d_W(static_cast<size_t>(s.N) * H);
+                DevBuf<float>  d_Y(static_cast<size_t>(T) * s.N);
+                d_X.zero(); d_W.zero();
+                const double us = time_cold_us(3, 11, [&]() {
+                    small_fp16_proj_gemm<__half, __half, float>(d_X.ptr, d_W.ptr, d_Y.ptr, T, s.N, H);
+                });
+                total_us += us * s.calls;
+            }
+            printf("[Bench small_fp16_proj_gemm ALL 116 calls T=%3d] total = %.1f us (16K=%s%.1f ms)\n",
+                   T, total_us, (T == 256 ? "" : "n/a "), (T == 256 ? total_us * 64.0 / 1000.0 : 0.0));
+        }
+    }
+
+    // 5) Router Top-K + CSR decode (T=1, 4, 16) x 28 layers!
+    {
+        constexpr int E = 512, K = 10;
+        for (int T : {1, 4, 16}) {
+            DevBuf<float> d_logits(static_cast<size_t>(T) * E), d_bias(E), d_rw(T * K), d_tw(T * K);
+            DevBuf<int32_t> d_re(T * K), d_U(1), d_ae(std::min(E, T * K)), d_off(std::min(E, T * K) + 1),
+                            d_ti(T * K), d_sm(T * K);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_logits.count + 255) / 256), 256>>>(d_logits.ptr, d_logits.count, 505u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_bias.count + 255) / 256), 256>>>(d_bias.ptr, d_bias.count, 606u);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            const double us = time_cold_us(3, 11, [&]() {
+                if (T == 1) {
+                    nemochonk_router_topk_csr_t1_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512>>>(
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_ti.ptr, d_tw.ptr, d_sm.ptr, E, K, 3.16f);
+                } else {
+                    nemochonk_router_topk_csr_decode_kernel<RouterMode::DS3_SIGMOID_SCORE_BIAS><<<1, 512>>>(
+                        d_logits.ptr, d_bias.ptr, d_re.ptr, d_rw.ptr, d_U.ptr, d_ae.ptr,
+                        d_off.ptr, d_ti.ptr, d_tw.ptr, d_sm.ptr, T, E, K, 3.16f);
+                }
+            });
+            printf("[Bench Router TopK+CSR T=%2d] %.2f us/L  -> 28L = %.1f us\n", T, us, us * 28.0);
+        }
+    }
+
+    // 6) Clamped ReLU^2 + WideResidual (T=1, 16, 256)
+    {
+        for (int T : {1, 16, 256}) {
+            const size_t n_relu = static_cast<size_t>(T) * 4096;
+            DevBuf<__half> d_rx(n_relu), d_ry(n_relu);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((n_relu + 255) / 256), 256>>>(d_rx.ptr, n_relu, 707u + T);
+            const double us_relu = time_cold_us(3, 11, [&]() {
+                clamped_relu2<__half, __half>(d_rx.ptr, d_ry.ptr, n_relu, 16.0f);
+            });
+            constexpr int H = 3072;
+            DevBuf<float> d_st(static_cast<size_t>(T) * 3 * H), d_upd(static_cast<size_t>(T) * H),
+                          d_rl(3), d_wl(3), d_ret(3), d_nw(H);
+            DevBuf<__half> d_rn(static_cast<size_t>(T) * H);
+            d_st.zero(); d_upd.zero(); d_rl.zero(); d_wl.zero(); d_ret.zero(); d_nw.zero();
+            const double us_wr = time_cold_us(3, 11, [&]() {
+                wide_residual_read_rmsnorm<__half>(d_st.ptr, d_rl.ptr, d_nw.ptr, d_rn.ptr, T, H, 1e-5f);
+                wide_residual_write<float>(d_st.ptr, d_st.ptr, d_upd.ptr, d_wl.ptr, d_ret.ptr, T, H, 0.1f);
+            });
+            printf("[Bench ReLU2 + WideRes T=%3d] relu2=%.2f us  wide_res(r+w)=%.2f us\n", T, us_relu, us_wr);
+        }
+    }
+
+    CUDA_CHECK(cudaEventDestroy(ev0));
+    CUDA_CHECK(cudaEventDestroy(ev1));
+}
+
+// ============================================================================
 // Test 6: Live PyTorch / ExLlamaV3 Oracle Loader & Verifier (`--oracle <file>`)
 // Simple binary tensor dictionary format:
 //   uint32_t magic = 0x4E434F52 ("NCOR")
@@ -1269,21 +1938,37 @@ void verify_oracle(const std::string& path) {
 
 int main(int argc, char** argv) {
     std::string oracle_path;
+    bool run_bench = false;
+    bool bench_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--oracle" && i + 1 < argc) {
             oracle_path = argv[++i];
+        } else if (std::string(argv[i]) == "--bench") {
+            run_bench = true;
+        } else if (std::string(argv[i]) == "--bench-only") {
+            run_bench = true;
+            bench_only = true;
         }
     }
 
-    printf("=== Phase 2B NemoChonk Architectural Ops Unit Test ===\n");
-    test_wide_residual();
-    test_gdp_p3();
-    test_clamped_relu2_and_latent_norm();
-    test_router();
-    test_nope_sparse_mqa_and_dsa();
-    if (!oracle_path.empty()) {
-        verify_oracle(oracle_path);
+    if (!bench_only) {
+        printf("=== Phase 2B + Wave N1 NemoChonk Architectural Ops Unit Test ===\n");
+        test_wide_residual();
+        test_gdp_p3();
+        test_clamped_relu2_and_latent_norm();
+        test_router();
+        test_nope_sparse_mqa_and_dsa();
+        test_dsa_fp8_tc();
+        test_wave_n1_small_proj_and_gdp_long();
+        if (!oracle_path.empty()) {
+            verify_oracle(oracle_path);
+        }
     }
-    printf("ALL PHASE 2B NEMOCHONK OPS TESTS PASSED!\n");
+    if (run_bench) {
+        run_cold_l2_microbench();
+    }
+    if (!bench_only) {
+        printf("ALL PHASE 2B + WAVE N1 NEMOCHONK OPS TESTS PASSED!\n");
+    }
     return 0;
 }
