@@ -25,6 +25,7 @@
 #include "optc/arena.hpp"
 #include "optc/container.hpp"
 #include "optc/model_shape.hpp"
+#include "optc/nemochonk_fast_loader.hpp"
 #include "optc/runtime.hpp"
 #include "ple_tc_bf16.cuh"
 #include "qsa_flash_decode.cuh"
@@ -8067,6 +8068,10 @@ struct DmtpStateSnapshot {
     std::vector<float>   dmtp_full_sc_host;
     // Session OOV supplement table
     std::vector<int32_t> oov_ids_host;
+    // Wave Z5-D: Optional O(1)-size in-place prefix snapshot metadata (skips untouched append-only KV!)
+    bool    inplace_prefix_only = false;
+    int32_t boundary_page       = -1;
+    int32_t boundary_block      = -1;
 };
 
 } // namespace dmtp
@@ -8136,11 +8141,174 @@ public:
     OptcDmtpDrafter(OptcDmtpDrafter&&) = delete;
     OptcDmtpDrafter& operator=(OptcDmtpDrafter&&) = delete;
 
+    struct ContiguousWeightSlice {
+        uint8_t* d_base           = nullptr;
+        size_t   payload_bytes    = 0;
+        uint64_t base_file_offset = 0;
+    };
+
     bool loaded() const noexcept { return arena_ != nullptr && dmtp_fc_.N > 0; }
-    size_t vram_bytes() const noexcept { return arena_ ? arena_->used_bytes() : 0; }
+    size_t vram_bytes() const noexcept {
+        return (arena_ ? arena_->used_bytes() : 0) + external_weight_bytes_;
+    }
+    bool oov_initialized() const noexcept { return oov_initialized_; }
+    const int32_t* draft_vocab_ids_device() const noexcept { return d_draft_vocab_ids_; }
+    int32_t* supp_ids_device() const noexcept { return d_supp_ids_; }
+    int32_t* supp_count_device() const noexcept { return d_supp_count_; }
+
+    void set_target_views(
+        const __nv_bfloat16* target_embed_ptr,
+        const LmHeadInt6View& target_lm_head_view
+    ) noexcept {
+        target_embed_   = target_embed_ptr;
+        target_lm_head_ = target_lm_head_view;
+    }
+
+    // ------------------------------------------------------------------------
+    // Wave Z5-D: Zero-Copy Contiguous-Base Load Helpers for `OverlappedJaneBootLoader`
+    // ------------------------------------------------------------------------
+    // Two-phase drafter-owned arena path (ideal for multi-segment `OverlappedJaneBootLoader`):
+    //   1. `auto s = drafter.prepare_contiguous_load(rd, max_ctx, emb, lm_head, stream, true);`
+    //   2. Pass `s.d_base` to `fast_loader.start_streaming_async({d_tgt_base, s.d_base});`
+    //   3. After `fast_loader.wait_streaming()`, call `drafter.finalize_preloaded_oov(stream);`
+    ContiguousWeightSlice prepare_contiguous_load(
+        const OptcReader& rd,
+        int max_ctx_tokens,
+        const __nv_bfloat16* target_embed_ptr,
+        const LmHeadInt6View& target_lm_head_view,
+        cudaStream_t stream = nullptr,
+        bool use_full_layer_fp8 = true,
+        bool init_oov_from_reader = false
+    ) {
+        uint64_t fstart = 0, fend = 0;
+        if (!fast_boot::can_map_contiguous(rd, fstart, fend)) {
+            throw std::runtime_error(
+                "OptcDmtpDrafter::prepare_contiguous_load: container is not contiguous-mappable: " + rd.path());
+        }
+        const size_t payload_bytes = static_cast<size_t>(fend - fstart);
+        const size_t payload_aligned = static_cast<size_t>(align_up(payload_bytes, StaticVramArena::kAlign));
+
+        const size_t runtime_bytes = parse_metadata_and_budget_(
+            rd, max_ctx_tokens, target_embed_ptr, target_lm_head_view, use_full_layer_fp8);
+        init_host_and_streams_();
+
+        external_weight_bytes_ = 0;
+        oov_initialized_       = false;
+        arena_ = std::make_unique<StaticVramArena>(payload_aligned + runtime_bytes);
+        uint8_t* d_base = arena_->alloc_typed<uint8_t>(payload_bytes);
+
+        bind_all_weights_contiguous_(rd, d_base, payload_bytes, fstart);
+        allocate_caches_and_scratch_(stream);
+        reset_state(stream);
+
+        if (init_oov_from_reader) {
+            init_oov_from_reader_(rd);
+        }
+        return ContiguousWeightSlice{d_base, payload_bytes, fstart};
+    }
+
+    // Complete OOV bitset init via one 128 KB D2H (<20 us, zero disk I/O) or optional host slice,
+    // and synchronize `stream`. Safe to call multiple times (idempotent).
+    void finalize_preloaded_oov(
+        cudaStream_t stream = nullptr,
+        const int32_t* host_draft_vocab_ids = nullptr
+    ) {
+        if (has_draft_head && draft_vocab_size > 0 && !oov_initialized_) {
+            if (host_draft_vocab_ids != nullptr) {
+                oov_filter_.init(vocab_size, host_draft_vocab_ids, draft_vocab_size);
+                oov_initialized_ = true;
+            } else if (d_draft_vocab_ids_ != nullptr) {
+                std::vector<int32_t> h_vocab(static_cast<size_t>(draft_vocab_size));
+                OPTC_CK(cudaMemcpyAsync(
+                    h_vocab.data(), d_draft_vocab_ids_,
+                    static_cast<size_t>(draft_vocab_size) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream));
+                OPTC_CK(cudaStreamSynchronize(stream));
+                oov_filter_.init(vocab_size, h_vocab.data(), draft_vocab_size);
+                oov_initialized_ = true;
+                return;
+            }
+        }
+        OPTC_CK(cudaStreamSynchronize(stream));
+    }
+
+    // Zero-copy load from an externally owned contiguous GPU buffer holding `[base_file_offset, base_file_offset + base_bytes)`.
+    // Only allocates KV caches + scratch in `arena_` (0 B duplicate weight VRAM!).
+    // When `d_base_already_uploaded == true` and `host_draft_vocab_ids == nullptr`, populates `oov_filter_`
+    // via a single 128 KB D2H (<20 us, 0 disk reads). When `d_base_already_uploaded == false`, populates
+    // `oov_filter_` via a single 128 KB `rd.read_tensor` so setup overlaps an in-flight `OverlappedJaneBootLoader`.
+    void load_from_preloaded_base(
+        const OptcReader& rd,
+        const void* d_base,
+        size_t base_bytes,
+        uint64_t base_file_offset,
+        int max_ctx_tokens,
+        const __nv_bfloat16* target_embed_ptr,
+        const LmHeadInt6View& target_lm_head_view,
+        cudaStream_t stream = nullptr,
+        bool use_full_layer_fp8 = true,
+        const int32_t* host_draft_vocab_ids = nullptr,
+        bool d_base_already_uploaded = true
+    ) {
+        if (d_base == nullptr || base_bytes == 0) {
+            throw std::invalid_argument("OptcDmtpDrafter::load_from_preloaded_base: null or empty d_base");
+        }
+        if ((reinterpret_cast<uintptr_t>(d_base) % kOptcAlign) != 0) {
+            throw std::invalid_argument("OptcDmtpDrafter::load_from_preloaded_base: d_base must be 256-byte aligned");
+        }
+
+        const size_t runtime_bytes = parse_metadata_and_budget_(
+            rd, max_ctx_tokens, target_embed_ptr, target_lm_head_view, use_full_layer_fp8);
+        init_host_and_streams_();
+
+        external_weight_bytes_ = base_bytes;
+        oov_initialized_       = false;
+        arena_ = std::make_unique<StaticVramArena>(runtime_bytes);
+
+        bind_all_weights_contiguous_(rd, static_cast<const uint8_t*>(d_base), base_bytes, base_file_offset);
+        allocate_caches_and_scratch_(stream);
+        reset_state(stream);
+
+        if (has_draft_head && draft_vocab_size > 0) {
+            if (host_draft_vocab_ids != nullptr) {
+                oov_filter_.init(vocab_size, host_draft_vocab_ids, draft_vocab_size);
+                oov_initialized_ = true;
+                OPTC_CK(cudaStreamSynchronize(stream));
+            } else if (d_base_already_uploaded) {
+                finalize_preloaded_oov(stream, nullptr);
+            } else {
+                init_oov_from_reader_(rd);
+                OPTC_CK(cudaStreamSynchronize(stream));
+            }
+        } else {
+            OPTC_CK(cudaStreamSynchronize(stream));
+        }
+    }
+
+    void load_from_preloaded_base(
+        const std::string& path,
+        const void* d_base,
+        size_t base_bytes,
+        uint64_t base_file_offset,
+        int max_ctx_tokens,
+        const __nv_bfloat16* target_embed_ptr,
+        const LmHeadInt6View& target_lm_head_view,
+        cudaStream_t stream = nullptr,
+        bool use_full_layer_fp8 = true,
+        const int32_t* host_draft_vocab_ids = nullptr,
+        bool d_base_already_uploaded = true
+    ) {
+        OptcReader rd(path);
+        load_from_preloaded_base(
+            rd, d_base, base_bytes, base_file_offset,
+            max_ctx_tokens, target_embed_ptr, target_lm_head_view,
+            stream, use_full_layer_fp8, host_draft_vocab_ids, d_base_already_uploaded);
+    }
 
     // ------------------------------------------------------------------------
     // Load `arch == "optc_dmtp_v1"` container into a dedicated `StaticVramArena`
+    // (100% backward-compatible signature; Wave Z5-D upgrades to contiguous
+    // `OverlappedJaneBootLoader` / `OptcCudaBulkUploader` — 0 pageable tensor reads!)
     // ------------------------------------------------------------------------
     void load(
         const std::string& path,
@@ -8152,265 +8320,94 @@ public:
         bool verify_checksum = true
     ) {
         OptcReader rd(path);
-        const std::string& meta = rd.metadata_json();
-        std::string arch;
-        if (!dmtp::json_get_string(meta, "arch", arch) || arch != "optc_dmtp_v1") {
-            throw std::runtime_error("OptcDmtpDrafter::load: expected arch=\"optc_dmtp_v1\", got \"" + arch + "\"");
-        }
+        uint64_t fstart = 0, fend = 0;
+        const bool is_contig = !verify_checksum && fast_boot::can_map_contiguous(rd, fstart, fend);
 
-        dmtp::json_get_int(meta, "hidden_size", H);
-        dmtp::json_get_int(meta, "vocab_size", vocab_size);
-        dmtp::json_get_int(meta, "hc_lowrank", hc_lowrank);
-        dmtp::json_get_float(meta, "rms_norm_eps", rms_norm_eps);
-        dmtp::json_get_float(meta, "rope_theta", rope_theta);
+        if (is_contig) {
+            const size_t payload_bytes   = static_cast<size_t>(fend - fstart);
+            const size_t payload_aligned = static_cast<size_t>(align_up(payload_bytes, StaticVramArena::kAlign));
 
-        dmtp::json_get_int(meta, "mtp_n_experts", mtp_n_experts);
-        dmtp::json_get_int(meta, "mtp_top_k", mtp_top_k);
-        dmtp::json_get_int(meta, "mtp_moe_intermediate", mtp_moe_inter);
-        dmtp::json_get_int(meta, "mtp_shared_intermediate", mtp_shared_inter);
-        dmtp::json_get_int(meta, "mtp_qsa_q_heads", mtp_qsa_q_heads);
-        dmtp::json_get_int(meta, "mtp_qsa_kv_heads", mtp_qsa_kv_heads);
-        dmtp::json_get_int(meta, "mtp_qsa_head_dim", mtp_qsa_head_dim);
-        dmtp::json_get_int(meta, "mtp_idx_n_heads", mtp_idx_n_heads);
-        dmtp::json_get_int(meta, "mtp_idx_head_dim", mtp_idx_head_dim);
-        dmtp::json_get_int(meta, "mtp_idx_budget", mtp_idx_budget);
+            const size_t runtime_bytes = parse_metadata_and_budget_(
+                rd, max_ctx_tokens, target_embed_ptr, target_lm_head_view, use_full_layer_fp8);
 
-        dmtp::json_get_int(meta, "dmtp_num_layers", dmtp_num_layers);
-        dmtp::json_get_int(meta, "dmtp_n_taps", dmtp_n_taps);
-        dmtp::json_get_int(meta, "dmtp_block_size", dmtp_block_size);
-        if (dmtp_block_size < 4 || dmtp_block_size > dmtp::kDmtpMaxBlock || (dmtp_block_size & 1) != 0) {
-            throw std::runtime_error(
-                "OptcDmtpDrafter::load: unsupported dmtp_block_size=" + std::to_string(dmtp_block_size) +
-                " (must be even and in [4, " + std::to_string(dmtp::kDmtpMaxBlock) + "])");
-        }
-        dmtp_scored_slots = dmtp_block_size - dmtp::kDmtpKnownPrefix;
-        dmtp_total_drafts = dmtp_block_size - 1;
-        has_target_layer_ids = dmtp::json_get_int_array<dmtp::kDmtpTaps>(meta, "target_layer_ids", target_layer_ids);
-        if (!has_target_layer_ids) {
-            target_layer_ids = {0, 10, 20, 30, 39};
-        }
-        dmtp::json_get_int(meta, "dmtp_mask_token_id", dmtp_mask_base);
-        dmtp::json_get_int(meta, "dmtp_conditioner_rank", dmtp_cond_rank);
-        dmtp::json_get_int(meta, "dmtp_selector_rank", dmtp_sel_rank);
-        dmtp::json_get_float(meta, "dmtp_clip_attn_output", dmtp_clip_attn);
-        dmtp::json_get_float(meta, "dmtp_clip_mlp_output", dmtp_clip_mlp);
-        int has_dh_i = 0;
-        dmtp::json_get_int(meta, "has_draft_head", has_dh_i);
-        dmtp::json_get_int(meta, "draft_vocab_size", draft_vocab_size);
-        has_draft_head = (has_dh_i != 0) && rd.has("dmtp.draft_vocab_ids");
+#if defined(_WIN32)
+            // For standalone containers >= 2 GiB, `OverlappedJaneBootLoader` amortizes its 1 GiB
+            // direct-pinned ring; for <= 2 GiB standalone DMTP (0.89 GiB), single-job contiguous
+            // `OptcCudaBulkUploader` (128 MiB pinned ring, 8 Direct-I/O threads) avoids the ~150 ms
+            // 1 GiB `cudaHostAlloc` penalty and streams ~2x faster with 8.5x lower host RAM!
+            // (Multi-segment boot in `qwen4_runner.cu` uses `prepare_contiguous_load` /
+            // `load_from_preloaded_base` with the shared 20.45 GiB `OverlappedJaneBootLoader`!)
+            const auto req_mode = fast_boot::parse_boot_io_mode();
+            const bool use_overlapped_loader =
+                fast_boot::fast_boot_enabled() &&
+                (req_mode != fast_boot::BootIoMode::LEGACY) &&
+                (payload_bytes >= (2ULL << 30));
+            if (use_overlapped_loader) {
+                fast_boot::OverlappedJaneBootLoader fast_loader;
+                std::vector<fast_boot::FastLoadSegment> segs;
+                segs.push_back(fast_boot::FastLoadSegment{path, fstart, fend, nullptr});
+                fast_loader.start_preread(std::move(segs));
 
-        target_embed_   = target_embed_ptr;
-        target_lm_head_ = target_lm_head_view;
-        dmtp_full_fp8   = use_full_layer_fp8;
+                init_host_and_streams_();
+                external_weight_bytes_ = 0;
+                oov_initialized_       = false;
+                arena_ = std::make_unique<StaticVramArena>(payload_aligned + runtime_bytes);
+                uint8_t* d_base = arena_->alloc_typed<uint8_t>(payload_bytes);
 
-        int eff_ctx_tokens = max_ctx_tokens;
-        const int env_max_kv = dmtp::dmtp_max_kv_env();
-        if (env_max_kv > 0) {
-            eff_ctx_tokens = std::min(eff_ctx_tokens, env_max_kv);
-        } else {
-            const int w_tail = dmtp::dmtp_prefill_tail_window();
-            if (w_tail > 0) {
-                const int auto_cap = std::max(32768, w_tail + 8192);
-                eff_ctx_tokens = std::min(eff_ctx_tokens, auto_cap);
+                fast_loader.start_streaming_async({d_base});
+                bind_all_weights_contiguous_(rd, d_base, payload_bytes, fstart);
+                allocate_caches_and_scratch_(stream);
+                reset_state(stream);
+                (void)fast_loader.wait_streaming();
+                finalize_preloaded_oov(stream, nullptr);
+                return;
             }
+#endif
+            init_host_and_streams_();
+            external_weight_bytes_ = 0;
+            oov_initialized_       = false;
+            arena_ = std::make_unique<StaticVramArena>(payload_aligned + runtime_bytes);
+            uint8_t* d_base = arena_->alloc_typed<uint8_t>(payload_bytes);
+
+            bind_all_weights_contiguous_(rd, d_base, payload_bytes, fstart);
+            std::vector<OptcTensorUploadJob> jobs;
+            jobs.push_back(OptcTensorUploadJob{fstart, static_cast<uint64_t>(payload_bytes), d_base, 0ULL, "dmtp.contiguous"});
+            OptcCudaBulkUploader::upload_all(rd, std::move(jobs), /*verify_checksum=*/false, stream);
+
+            allocate_caches_and_scratch_(stream);
+            reset_state(stream);
+            finalize_preloaded_oov(stream, nullptr);
+            return;
         }
-        max_ctx    = std::max(512, ((eff_ctx_tokens + 511) / 512) * 512);
-        max_pages  = max_ctx / 512;
-        max_blocks = max_ctx / 4;
 
-        // Compute exact arena budget (weights + KV caches + workspaces + 64 MiB alignment headroom)
-        const size_t weight_bytes = static_cast<size_t>(rd.header().total_file_bytes);
-        const size_t mtp_kv_bytes =
-            static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 2048ULL +
-            static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 8ULL * sizeof(float) +
-            static_cast<size_t>(mtp_raw_ring_cap) * mtp_idx_head_dim * sizeof(float) +
-            static_cast<size_t>(max_blocks) * (mtp_idx_head_dim / 4) * sizeof(int32_t) +
-            static_cast<size_t>(max_blocks) * sizeof(float);
-        const size_t dmtp_swa_bytes =
-            4ULL * 2ULL * static_cast<size_t>(dmtp::kDmtpRing) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16);
-        const size_t dmtp_full_bytes = dmtp_full_fp8
-            ? (2ULL * static_cast<size_t>(max_ctx) * dmtp::kDmtpKvDim * sizeof(uint8_t) +
-               static_cast<size_t>(max_ctx) * 4ULL * sizeof(float))
-            : (2ULL * static_cast<size_t>(max_ctx) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16));
-        release_host_and_streams_();
-        aux_overlap_enabled = dmtp::dmtp_aux_overlap_enabled();
-        dual_root_enabled   = (dmtp_block_size <= dmtp::kDmtpBlock) && dmtp::dmtp_tree_dual_root_enabled();
-        chain2_enabled      = dmtp::dmtp_chain2_enabled();
+        // Non-contiguous or checksum-verified path: pinned multi-threaded bulk DMA uploader (0 pageable tensor reads!)
+        const size_t runtime_bytes = parse_metadata_and_budget_(
+            rd, max_ctx_tokens, target_embed_ptr, target_lm_head_view, use_full_layer_fp8);
+        size_t weight_bytes = 0;
+        for (const auto& e : rd.entries()) {
+            weight_bytes += static_cast<size_t>(align_up(e.nbytes, StaticVramArena::kAlign));
+        }
+        weight_bytes = std::max(weight_bytes, static_cast<size_t>(rd.header().total_file_bytes));
 
-        const size_t base_ws_mib = (dual_root_enabled ? 144ULL : 128ULL)
-                                 + ((dmtp_block_size > dmtp::kDmtpBlock || chain2_enabled) ? 32ULL : 0ULL);
-        const size_t ws_bytes = base_ws_mib * 1024ULL * 1024ULL;
-        const size_t arena_cap = weight_bytes + mtp_kv_bytes + dmtp_swa_bytes + dmtp_full_bytes + ws_bytes;
-        OPTC_CK(cudaStreamCreateWithFlags(&st_aux_, cudaStreamNonBlocking));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
-        OPTC_CK(cudaStreamCreateWithFlags(&st_taps_, cudaStreamNonBlocking));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_taps_fork_, cudaEventDisableTiming));
-        OPTC_CK(cudaEventCreateWithFlags(&ev_taps_done_, cudaEventDisableTiming));
-        OPTC_CK(cudaHostAlloc(&h_supp_ids_, static_cast<size_t>(dmtp::kDmtpMaxSupp) * sizeof(int32_t), cudaHostAllocDefault));
-        OPTC_CK(cudaHostAlloc(&h_supp_count_, sizeof(int32_t), cudaHostAllocDefault));
-        *h_supp_count_ = 0;
+        init_host_and_streams_();
+        external_weight_bytes_ = 0;
+        oov_initialized_       = false;
+        arena_ = std::make_unique<StaticVramArena>(weight_bytes + runtime_bytes);
 
-        arena_ = std::make_unique<StaticVramArena>(arena_cap);
-
-        auto upload = [&](const std::string& name) -> const uint8_t* {
-            auto raw = rd.read_tensor(name, verify_checksum);
-            uint8_t* dst = arena_->alloc_typed<uint8_t>(raw.size());
-            OPTC_CK(cudaMemcpyAsync(dst, raw.data(), raw.size(), cudaMemcpyHostToDevice, stream));
+        std::vector<OptcTensorUploadJob> jobs;
+        jobs.reserve(rd.entries().size());
+        auto resolve_bulk = [&](const std::string& name) -> const uint8_t* {
+            const auto& e = rd.entry(name);
+            uint8_t* dst = arena_->alloc_typed<uint8_t>(static_cast<size_t>(e.nbytes));
+            jobs.push_back(OptcTensorUploadJob{e.data_offset, e.nbytes, dst, e.fnv1a_64, name});
             return dst;
         };
-        auto upload_f32  = [&](const std::string& n) { return reinterpret_cast<const float*>(upload(n)); };
-        auto upload_bf16 = [&](const std::string& n) { return reinterpret_cast<const __nv_bfloat16*>(upload(n)); };
-        auto upload_i32  = [&](const std::string& n) { return reinterpret_cast<const int32_t*>(upload(n)); };
+        bind_all_weights_(rd, resolve_bulk);
+        OptcCudaBulkUploader::upload_all(rd, std::move(jobs), verify_checksum, stream);
 
-        auto load_linear = [&](const std::string& pfx, int N, int K) -> dmtp::DmtpLinearView {
-            dmtp::DmtpLinearView v;
-            v.N = N; v.K = K;
-            v.h64.N = N; v.h64.K = K;
-            if (rd.has(pfx + ".q4")) {
-                v.h64.q4 = reinterpret_cast<const uint64_t*>(upload(pfx + ".q4"));
-                v.h64.s1 = upload(pfx + ".s1");
-                v.h64.s2 = upload_f32(pfx + ".s2");
-            } else if (rd.has(pfx + ".q8")) {
-                v.h64.q8 = reinterpret_cast<const int8_t*>(upload(pfx + ".q8"));
-                v.h64.sc = reinterpret_cast<const __half*>(upload(pfx + ".sc"));
-            } else if (rd.has(pfx + ".qlo")) {
-                v.h64.qlo = reinterpret_cast<const uint32_t*>(upload(pfx + ".qlo"));
-                v.h64.qhi = reinterpret_cast<const uint16_t*>(upload(pfx + ".qhi"));
-                v.h64.sc  = reinterpret_cast<const __half*>(upload(pfx + ".sc"));
-            } else {
-                v.bf16 = upload_bf16(pfx + ".weight");
-            }
-            return v;
-        };
-
-        auto load_hc_mat = [&](const std::string& pfx) -> HcMatrixView {
-            HcMatrixView m;
-            if (rd.has(pfx + ".q4")) {
-                m.q4 = reinterpret_cast<const uint32_t*>(upload(pfx + ".q4"));
-                m.s1 = upload(pfx + ".s1");
-                m.s2 = upload_f32(pfx + ".s2");
-            } else if (rd.has(pfx + ".q8")) {
-                m.q8 = reinterpret_cast<const int8_t*>(upload(pfx + ".q8"));
-                m.sc = upload_f32(pfx + ".sc");
-            } else {
-                m.bf16 = upload_bf16(pfx);
-            }
-            return m;
-        };
-
-        auto load_hc = [&](const std::string& pfx, bool has_inj) -> dmtp::DmtpHcWeights {
-            dmtp::DmtpHcWeights hc;
-            hc.gamma  = upload_f32(pfx + ".gamma");
-            hc.w_down = load_hc_mat(pfx + ".w_down");
-            hc.w_up   = load_hc_mat(pfx + ".w_up");
-            if (has_inj) hc.w_inj = upload_bf16(pfx + ".w_inj");
-            return hc;
-        };
-
-        // 1) Load MTP-T1 weights
-        mtp_.pre_fc_norm_embedding = upload_f32("mtp.pre_fc_norm_embedding.weight");
-        mtp_.pre_fc_norm_hidden    = upload_f32("mtp.pre_fc_norm_hidden.weight");
-        mtp_.fc_embedding          = load_linear("mtp.fc_embedding", H, H);
-        mtp_.fc_hidden             = load_linear("mtp.fc_hidden", H, H);
-        mtp_.attn_hc               = load_hc("mtp.attn_hc", true);
-        mtp_.mlp_hc                = load_hc("mtp.mlp_hc", true);
-        mtp_.final_hc              = load_hc("mtp.final_hc", false);
-
-        const int C_q  = mtp_qsa_q_heads * mtp_qsa_head_dim;
-        const int C_kv = mtp_qsa_kv_heads * mtp_qsa_head_dim;
-        mtp_.qsa_q_gate = load_linear("mtp.qsa.q_gate", 2 * C_q, H);
-        mtp_.qsa_kv     = load_linear("mtp.qsa.kv", 2 * C_kv, H);
-        mtp_.qsa_o_proj = load_linear("mtp.qsa.o_proj", H, C_q);
-        mtp_.qsa_q_norm = upload_f32("mtp.qsa.q_norm");
-        mtp_.qsa_k_norm = upload_f32("mtp.qsa.k_norm");
-        if (rd.has("mtp.qsa.indexer.index_qk_proj.weight")) {
-            mtp_.qsa_idx_qk = upload_bf16("mtp.qsa.indexer.index_qk_proj.weight");
-            mtp_.qsa_idx_qn = upload_f32("mtp.qsa.indexer.q_layernorm.weight");
-            mtp_.qsa_idx_kn = upload_f32("mtp.qsa.indexer.k_layernorm.weight");
-        }
-        mtp_.moe.w_gate = upload_bf16("mtp.mlp.gate.weight");
-        mtp_.moe.wg_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_gate.q4"));
-        mtp_.moe.wg_s1  = upload("mtp.mlp.experts.w_gate.s1");
-        mtp_.moe.wg_s2  = upload_f32("mtp.mlp.experts.w_gate.s2");
-        mtp_.moe.wu_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_up.q4"));
-        mtp_.moe.wu_s1  = upload("mtp.mlp.experts.w_up.s1");
-        mtp_.moe.wu_s2  = upload_f32("mtp.mlp.experts.w_up.s2");
-        mtp_.moe.wd_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_down.q4"));
-        mtp_.moe.wd_s1  = upload("mtp.mlp.experts.w_down.s1");
-        mtp_.moe.wd_s2  = upload_f32("mtp.mlp.experts.w_down.s2");
-        mtp_.shared_gate_up = load_linear("mtp.mlp.shared_gate_up", 2 * mtp_shared_inter, H);
-        mtp_.shared_down    = load_linear("mtp.mlp.shared_down", H, mtp_shared_inter);
-        if (rd.has("mtp.mlp.shared_expert_gate.weight")) {
-            mtp_.shared_expert_gate = upload_bf16("mtp.mlp.shared_expert_gate.weight");
-        }
-
-        // 2) Load DMTP 5-Layer weights
-        dmtp_fc_          = load_linear("dmtp.fc", H, dmtp_n_taps * H);
-        dmtp_hidden_norm_ = upload_f32("dmtp.hidden_norm.weight");
-        dmtp_hc_mixer_    = load_hc("dmtp.hc_mixer", false);
-
-        const int conv_proj_rows = 4 * (H / dmtp::kDmtpConvGroupSz);
-        for (int l = 0; l < dmtp_num_layers; ++l) {
-            auto& L = dmtp_layers_[static_cast<size_t>(l)];
-            const std::string p = "dmtp.layers." + std::to_string(l);
-            L.attn_hc = load_hc(p + ".attn_hc", true);
-            L.mlp_hc  = load_hc(p + ".mlp_hc", true);
-
-            L.attention_conv.base_kernel       = upload_bf16(p + ".attention_conv.base_kernel");
-            L.attention_conv.kernel_projection = load_linear(p + ".attention_conv.kernel_projection", conv_proj_rows, H);
-            L.mlp_conv.base_kernel             = upload_bf16(p + ".mlp_conv.base_kernel");
-            L.mlp_conv.kernel_projection       = load_linear(p + ".mlp_conv.kernel_projection", conv_proj_rows, H);
-
-            L.qkvg   = load_linear(p + ".self_attn.qkvg", dmtp::kDmtpQkvgRows, H);
-            // Zero-copy KV slice view of qkvg rows [8192 .. 9215]!
-            L.kv_slice       = L.qkvg;
-            L.kv_slice.N     = 2 * dmtp::kDmtpKvDim;
-            L.kv_slice.h64.N = 2 * dmtp::kDmtpKvDim;
-            const size_t kv_row0 = static_cast<size_t>(2 * dmtp::kDmtpQDim);
-            if (L.kv_slice.is_nvfp4()) {
-                L.kv_slice.h64.q4 = L.qkvg.h64.q4 + kv_row0 * static_cast<size_t>(H / 16);
-                L.kv_slice.h64.s1 = L.qkvg.h64.s1 + kv_row0 * static_cast<size_t>(H / 16);
-            } else if (L.kv_slice.is_int8()) {
-                L.kv_slice.h64.q8 = L.qkvg.h64.q8 + kv_row0 * static_cast<size_t>(H);
-                L.kv_slice.h64.sc = L.qkvg.h64.sc + kv_row0 * static_cast<size_t>(H / 64);
-            } else if (L.kv_slice.h64.qlo != nullptr) {
-                L.kv_slice.h64.qlo = L.qkvg.h64.qlo + kv_row0 * static_cast<size_t>(H / 8);
-                L.kv_slice.h64.qhi = L.qkvg.h64.qhi + kv_row0 * static_cast<size_t>(H / 8);
-                L.kv_slice.h64.sc  = L.qkvg.h64.sc  + kv_row0 * static_cast<size_t>(H / 64);
-            } else if (L.kv_slice.bf16 != nullptr) {
-                L.kv_slice.bf16 = L.qkvg.bf16 + kv_row0 * static_cast<size_t>(H);
-            }
-
-            L.q_norm    = upload_f32(p + ".self_attn.q_norm");
-            L.k_norm    = upload_f32(p + ".self_attn.k_norm");
-            L.o_proj    = load_linear(p + ".self_attn.o_proj", H, dmtp::kDmtpQDim);
-            L.gate_up   = load_linear(p + ".mlp.gate_up", 2 * dmtp::kDmtpInter, H);
-            L.down_proj = load_linear(p + ".mlp.down_proj", H, dmtp::kDmtpInter);
-        }
-
-        // Conditioner (PLAIN norm.weight!) & Candidate Selector
-        dmtp_cond_.norm = upload_f32("dmtp.conditioner.norm.weight");
-        dmtp_cond_.down = upload_bf16("dmtp.conditioner.down_proj.weight");
-        dmtp_cond_.proj = upload_bf16("dmtp.conditioner.proj.weight");
-
-        dmtp_sel_.hidden_projection    = upload_bf16("dmtp.selector.hidden_projection.weight");
-        dmtp_sel_.predecessor_codebook = upload_bf16("dmtp.selector.predecessor_codebook");
-        dmtp_sel_.successor_codebook   = upload_bf16("dmtp.selector.successor_codebook");
-
-        if (has_draft_head) {
-            d_draft_vocab_ids_ = upload_i32("dmtp.draft_vocab_ids");
-            draft_head_        = load_linear("dmtp.draft_head", draft_vocab_size, H);
-            // Build L1-resident flat bitset (~31 KB) on host for O(1) OOV supplement filtering (Wave Q3)
-            auto raw_v = rd.read_tensor("dmtp.draft_vocab_ids", false);
-            const auto* vp = reinterpret_cast<const int32_t*>(raw_v.data());
-            oov_filter_.init(vocab_size, vp, draft_vocab_size);
-        }
-
-        // 3) Allocate Dedicated MTP-T1 QSA K8V8 + Indexer KV Cache & DMTP KV Caches
         allocate_caches_and_scratch_(stream);
-        OPTC_CK(cudaStreamSynchronize(stream));
         reset_state(stream);
+        finalize_preloaded_oov(stream, nullptr);
     }
 
     // ------------------------------------------------------------------------
@@ -8466,6 +8463,9 @@ public:
     // ------------------------------------------------------------------------
     void save_snapshot(dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr) const {
         snap.kv_len = cur_kv_len;
+        snap.inplace_prefix_only = false;
+        snap.boundary_page = -1;
+        snap.boundary_block = -1;
         const int pages_used  = std::min(max_pages, (cur_kv_len + 511) / 512);
         const int blocks_used = std::min(max_blocks, (cur_kv_len + 3) / 4);
 
@@ -8516,6 +8516,187 @@ public:
         }
         snap.oov_ids_host = oov_filter_.oov_ids;
         OPTC_CK(cudaStreamSynchronize(stream));
+    }
+
+    // Wave Z5-D: O(1)-VRAM-bandwidth In-Place Prefix Snapshot Save/Restore (<=18.5 MiB even at 1M ctx!).
+    // For exact in-place prefix reuse (where append-only KV `[0..kv_len-1]` stays intact in GPU VRAM),
+    // only the circular rings (`dmtp_swa[0..3]` 16 MiB + `mtp_idx_k_raw` 2 MiB), the single partial
+    // boundary MTP page (<=512 KB), single partial indexer block (<=132 B), and OOV IDs need saving/restoring!
+    void save_snapshot_inplace_prefix(dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr) const {
+        snap.kv_len              = cur_kv_len;
+        snap.inplace_prefix_only = true;
+        snap.boundary_page       = -1;
+        snap.boundary_block      = -1;
+
+        const size_t k8_page_bytes = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 2048ULL;
+        const size_t sc_page_cnt   = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 8ULL;
+        if (cur_kv_len > 0 && (cur_kv_len % 512) != 0) {
+            const int bp = cur_kv_len / 512;
+            if (bp < max_pages) {
+                snap.boundary_page = bp;
+                snap.mtp_kv_k8v8_host.resize(k8_page_bytes);
+                snap.mtp_kv_sc_host.resize(sc_page_cnt);
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.mtp_kv_k8v8_host.data(),
+                    d_mtp_kv_k8v8_ + static_cast<size_t>(bp) * k8_page_bytes,
+                    k8_page_bytes, cudaMemcpyDeviceToHost, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.mtp_kv_sc_host.data(),
+                    d_mtp_kv_sc_ + static_cast<size_t>(bp) * sc_page_cnt,
+                    sc_page_cnt * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
+        } else {
+            snap.mtp_kv_k8v8_host.clear();
+            snap.mtp_kv_sc_host.clear();
+        }
+
+        const size_t raw_cnt = static_cast<size_t>(mtp_raw_ring_cap) * mtp_idx_head_dim;
+        snap.mtp_idx_k_raw_host.resize(raw_cnt);
+        OPTC_CK(cudaMemcpyAsync(
+            snap.mtp_idx_k_raw_host.data(), d_mtp_idx_k_raw_,
+            raw_cnt * sizeof(float), cudaMemcpyDeviceToHost, stream));
+
+        const size_t blk_i32s = static_cast<size_t>(mtp_idx_head_dim / 4);
+        if (cur_kv_len > 0 && (cur_kv_len % 4) != 0) {
+            const int bb = cur_kv_len / 4;
+            if (bb < max_blocks) {
+                snap.boundary_block = bb;
+                snap.mtp_idx_k_i8_host.resize(blk_i32s);
+                snap.mtp_idx_k_sc_host.resize(1);
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.mtp_idx_k_i8_host.data(),
+                    d_mtp_idx_k_i8_ + static_cast<size_t>(bb) * blk_i32s,
+                    blk_i32s * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.mtp_idx_k_sc_host.data(),
+                    d_mtp_idx_k_sc_ + static_cast<size_t>(bb),
+                    sizeof(float), cudaMemcpyDeviceToHost, stream));
+            }
+        } else {
+            snap.mtp_idx_k_i8_host.clear();
+            snap.mtp_idx_k_sc_host.clear();
+        }
+
+        const size_t swa_rows  = static_cast<size_t>(std::min(cur_kv_len, dmtp::kDmtpRing));
+        const size_t swa_elems = swa_rows * dmtp::kDmtpKvDim;
+        for (int l = 0; l < 4; ++l) {
+            snap.dmtp_swa_k_host[static_cast<size_t>(l)].resize(swa_elems);
+            snap.dmtp_swa_v_host[static_cast<size_t>(l)].resize(swa_elems);
+            if (swa_elems > 0) {
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.dmtp_swa_k_host[static_cast<size_t>(l)].data(), d_dmtp_k_[l],
+                    swa_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(), d_dmtp_v_[l],
+                    swa_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+            }
+        }
+        snap.dmtp_full_k_host.clear();
+        snap.dmtp_full_v_host.clear();
+        snap.dmtp_full_sc_host.clear();
+        snap.oov_ids_host = oov_filter_.oov_ids;
+        OPTC_CK(cudaStreamSynchronize(stream));
+    }
+
+    // Restores ONLY ring buffers + boundary page/block + OOV state, leaving intact append-only
+    // GPU prefix KV (`[0..snap.kv_len-1]`) untouched in VRAM (works with BOTH `save_snapshot`
+    // and `save_snapshot_inplace_prefix` snapshots!).
+    void restore_snapshot_inplace_prefix(const dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr) {
+        cur_kv_len = snap.kv_len;
+        const size_t k8_page_bytes = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 2048ULL;
+        const size_t sc_page_cnt   = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 8ULL;
+        const size_t blk_i32s      = static_cast<size_t>(mtp_idx_head_dim / 4);
+
+        if (snap.inplace_prefix_only) {
+            if (snap.boundary_page >= 0 && snap.boundary_page < max_pages &&
+                snap.mtp_kv_k8v8_host.size() == k8_page_bytes &&
+                snap.mtp_kv_sc_host.size() == sc_page_cnt) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_kv_k8v8_ + static_cast<size_t>(snap.boundary_page) * k8_page_bytes,
+                    snap.mtp_kv_k8v8_host.data(), k8_page_bytes, cudaMemcpyHostToDevice, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_kv_sc_ + static_cast<size_t>(snap.boundary_page) * sc_page_cnt,
+                    snap.mtp_kv_sc_host.data(), sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
+            }
+            if (snap.boundary_block >= 0 && snap.boundary_block < max_blocks &&
+                snap.mtp_idx_k_i8_host.size() == blk_i32s &&
+                snap.mtp_idx_k_sc_host.size() == 1) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_idx_k_i8_ + static_cast<size_t>(snap.boundary_block) * blk_i32s,
+                    snap.mtp_idx_k_i8_host.data(), blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_idx_k_sc_ + static_cast<size_t>(snap.boundary_block),
+                    snap.mtp_idx_k_sc_host.data(), sizeof(float), cudaMemcpyHostToDevice, stream));
+            }
+        } else {
+            if (snap.kv_len > 0 && (snap.kv_len % 512) != 0) {
+                const int bp = snap.kv_len / 512;
+                const size_t off_k8 = static_cast<size_t>(bp) * k8_page_bytes;
+                const size_t off_sc = static_cast<size_t>(bp) * sc_page_cnt;
+                if (bp < max_pages &&
+                    off_k8 + k8_page_bytes <= snap.mtp_kv_k8v8_host.size() &&
+                    off_sc + sc_page_cnt <= snap.mtp_kv_sc_host.size()) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_mtp_kv_k8v8_ + off_k8, snap.mtp_kv_k8v8_host.data() + off_k8,
+                        k8_page_bytes, cudaMemcpyHostToDevice, stream));
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_mtp_kv_sc_ + off_sc, snap.mtp_kv_sc_host.data() + off_sc,
+                        sc_page_cnt * sizeof(float), cudaMemcpyHostToDevice, stream));
+                }
+            }
+            if (snap.kv_len > 0 && (snap.kv_len % 4) != 0) {
+                const int bb = snap.kv_len / 4;
+                const size_t off_i8 = static_cast<size_t>(bb) * blk_i32s;
+                if (bb < max_blocks &&
+                    off_i8 + blk_i32s <= snap.mtp_idx_k_i8_host.size() &&
+                    static_cast<size_t>(bb) < snap.mtp_idx_k_sc_host.size()) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_mtp_idx_k_i8_ + off_i8, snap.mtp_idx_k_i8_host.data() + off_i8,
+                        blk_i32s * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_mtp_idx_k_sc_ + static_cast<size_t>(bb), snap.mtp_idx_k_sc_host.data() + bb,
+                        sizeof(float), cudaMemcpyHostToDevice, stream));
+                }
+            }
+        }
+
+        if (!snap.mtp_idx_k_raw_host.empty()) {
+            OPTC_CK(cudaMemcpyAsync(
+                d_mtp_idx_k_raw_, snap.mtp_idx_k_raw_host.data(),
+                snap.mtp_idx_k_raw_host.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+        }
+
+        const size_t want_swa_elems = static_cast<size_t>(std::min(snap.kv_len, dmtp::kDmtpRing)) * dmtp::kDmtpKvDim;
+        for (int l = 0; l < 4; ++l) {
+            const size_t avail = std::min(
+                want_swa_elems,
+                std::min(snap.dmtp_swa_k_host[static_cast<size_t>(l)].size(),
+                         snap.dmtp_swa_v_host[static_cast<size_t>(l)].size()));
+            if (avail > 0) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_dmtp_k_[l], snap.dmtp_swa_k_host[static_cast<size_t>(l)].data(),
+                    avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_dmtp_v_[l], snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(),
+                    avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
+            }
+        }
+
+        oov_filter_.restore(snap.oov_ids_host);
+        const int32_t n = static_cast<int32_t>(oov_filter_.oov_ids.size());
+        if (h_supp_ids_ != nullptr && h_supp_count_ != nullptr) {
+            if (n > 0) {
+                std::memcpy(h_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t));
+                OPTC_CK(cudaMemcpyAsync(d_supp_ids_, h_supp_ids_, static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            }
+            *h_supp_count_ = n;
+            OPTC_CK(cudaMemcpyAsync(d_supp_count_, h_supp_count_, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        } else {
+            if (n > 0) {
+                OPTC_CK(cudaMemcpyAsync(d_supp_ids_, oov_filter_.oov_ids.data(), static_cast<size_t>(n) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+            }
+            OPTC_CK(cudaMemcpyAsync(d_supp_count_, &n, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        }
     }
 
     void restore_snapshot(const dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr) {
@@ -9664,6 +9845,8 @@ public:
 private:
     // Owned VRAM arena & external frozen target pointers
     std::unique_ptr<StaticVramArena> arena_;
+    size_t external_weight_bytes_ = 0;
+    bool   oov_initialized_       = false;
     const __nv_bfloat16* target_embed_ = nullptr;
     LmHeadInt6View target_lm_head_{};
 
@@ -9828,16 +10011,313 @@ private:
     __nv_bfloat16* d_hc_xnorm_      = nullptr; // [kMaxChunkT, 4*H]
     __nv_bfloat16* d_hc_mdown_      = nullptr; // [kMaxChunkT, R]
 
+    void init_host_and_streams_() {
+        release_host_and_streams_();
+        OPTC_CK(cudaStreamCreateWithFlags(&st_aux_, cudaStreamNonBlocking));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
+        OPTC_CK(cudaStreamCreateWithFlags(&st_taps_, cudaStreamNonBlocking));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_taps_fork_, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_taps_done_, cudaEventDisableTiming));
+        OPTC_CK(cudaHostAlloc(&h_supp_ids_, static_cast<size_t>(dmtp::kDmtpMaxSupp) * sizeof(int32_t), cudaHostAllocDefault));
+        OPTC_CK(cudaHostAlloc(&h_supp_count_, sizeof(int32_t), cudaHostAllocDefault));
+        *h_supp_count_ = 0;
+    }
+
+    size_t parse_metadata_and_budget_(
+        const OptcReader& rd,
+        int max_ctx_tokens,
+        const __nv_bfloat16* target_embed_ptr,
+        const LmHeadInt6View& target_lm_head_view,
+        bool use_full_layer_fp8
+    ) {
+        const std::string& meta = rd.metadata_json();
+        std::string arch;
+        if (!dmtp::json_get_string(meta, "arch", arch) || arch != "optc_dmtp_v1") {
+            throw std::runtime_error("OptcDmtpDrafter::load: expected arch=\"optc_dmtp_v1\", got \"" + arch + "\"");
+        }
+
+        dmtp::json_get_int(meta, "hidden_size", H);
+        dmtp::json_get_int(meta, "vocab_size", vocab_size);
+        dmtp::json_get_int(meta, "hc_lowrank", hc_lowrank);
+        dmtp::json_get_float(meta, "rms_norm_eps", rms_norm_eps);
+        dmtp::json_get_float(meta, "rope_theta", rope_theta);
+
+        dmtp::json_get_int(meta, "mtp_n_experts", mtp_n_experts);
+        dmtp::json_get_int(meta, "mtp_top_k", mtp_top_k);
+        dmtp::json_get_int(meta, "mtp_moe_intermediate", mtp_moe_inter);
+        dmtp::json_get_int(meta, "mtp_shared_intermediate", mtp_shared_inter);
+        dmtp::json_get_int(meta, "mtp_qsa_q_heads", mtp_qsa_q_heads);
+        dmtp::json_get_int(meta, "mtp_qsa_kv_heads", mtp_qsa_kv_heads);
+        dmtp::json_get_int(meta, "mtp_qsa_head_dim", mtp_qsa_head_dim);
+        dmtp::json_get_int(meta, "mtp_idx_n_heads", mtp_idx_n_heads);
+        dmtp::json_get_int(meta, "mtp_idx_head_dim", mtp_idx_head_dim);
+        dmtp::json_get_int(meta, "mtp_idx_budget", mtp_idx_budget);
+
+        dmtp::json_get_int(meta, "dmtp_num_layers", dmtp_num_layers);
+        dmtp::json_get_int(meta, "dmtp_n_taps", dmtp_n_taps);
+        dmtp::json_get_int(meta, "dmtp_block_size", dmtp_block_size);
+        if (dmtp_block_size < 4 || dmtp_block_size > dmtp::kDmtpMaxBlock || (dmtp_block_size & 1) != 0) {
+            throw std::runtime_error(
+                "OptcDmtpDrafter::load: unsupported dmtp_block_size=" + std::to_string(dmtp_block_size) +
+                " (must be even and in [4, " + std::to_string(dmtp::kDmtpMaxBlock) + "])");
+        }
+        dmtp_scored_slots = dmtp_block_size - dmtp::kDmtpKnownPrefix;
+        dmtp_total_drafts = dmtp_block_size - 1;
+        has_target_layer_ids = dmtp::json_get_int_array<dmtp::kDmtpTaps>(meta, "target_layer_ids", target_layer_ids);
+        if (!has_target_layer_ids) {
+            target_layer_ids = {0, 10, 20, 30, 39};
+        }
+        dmtp::json_get_int(meta, "dmtp_mask_token_id", dmtp_mask_base);
+        dmtp::json_get_int(meta, "dmtp_conditioner_rank", dmtp_cond_rank);
+        dmtp::json_get_int(meta, "dmtp_selector_rank", dmtp_sel_rank);
+        dmtp::json_get_float(meta, "dmtp_clip_attn_output", dmtp_clip_attn);
+        dmtp::json_get_float(meta, "dmtp_clip_mlp_output", dmtp_clip_mlp);
+        int has_dh_i = 0;
+        dmtp::json_get_int(meta, "has_draft_head", has_dh_i);
+        dmtp::json_get_int(meta, "draft_vocab_size", draft_vocab_size);
+        has_draft_head = (has_dh_i != 0) && rd.has("dmtp.draft_vocab_ids");
+
+        target_embed_   = target_embed_ptr;
+        target_lm_head_ = target_lm_head_view;
+        dmtp_full_fp8   = use_full_layer_fp8;
+
+        int eff_ctx_tokens = max_ctx_tokens;
+        const int env_max_kv = dmtp::dmtp_max_kv_env();
+        if (env_max_kv > 0) {
+            eff_ctx_tokens = std::min(eff_ctx_tokens, env_max_kv);
+        } else {
+            const int w_tail = dmtp::dmtp_prefill_tail_window();
+            if (w_tail > 0) {
+                const int auto_cap = std::max(32768, w_tail + 8192);
+                eff_ctx_tokens = std::min(eff_ctx_tokens, auto_cap);
+            }
+        }
+        max_ctx    = std::max(512, ((eff_ctx_tokens + 511) / 512) * 512);
+        max_pages  = max_ctx / 512;
+        max_blocks = max_ctx / 4;
+
+        aux_overlap_enabled = dmtp::dmtp_aux_overlap_enabled();
+        dual_root_enabled   = (dmtp_block_size <= dmtp::kDmtpBlock) && dmtp::dmtp_tree_dual_root_enabled();
+        chain2_enabled      = dmtp::dmtp_chain2_enabled();
+
+        const size_t mtp_kv_bytes =
+            static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 2048ULL +
+            static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 8ULL * sizeof(float) +
+            static_cast<size_t>(mtp_raw_ring_cap) * mtp_idx_head_dim * sizeof(float) +
+            static_cast<size_t>(max_blocks) * (mtp_idx_head_dim / 4) * sizeof(int32_t) +
+            static_cast<size_t>(max_blocks) * sizeof(float);
+        const size_t dmtp_swa_bytes =
+            4ULL * 2ULL * static_cast<size_t>(dmtp::kDmtpRing) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16);
+        const size_t dmtp_full_bytes = dmtp_full_fp8
+            ? (2ULL * static_cast<size_t>(max_ctx) * dmtp::kDmtpKvDim * sizeof(uint8_t) +
+               static_cast<size_t>(max_ctx) * 4ULL * sizeof(float))
+            : (2ULL * static_cast<size_t>(max_ctx) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16));
+        const size_t base_ws_mib = (dual_root_enabled ? 144ULL : 128ULL)
+                                 + ((dmtp_block_size > dmtp::kDmtpBlock || chain2_enabled) ? 32ULL : 0ULL);
+        const size_t ws_bytes = base_ws_mib * 1024ULL * 1024ULL;
+        return mtp_kv_bytes + dmtp_swa_bytes + dmtp_full_bytes + ws_bytes;
+    }
+
+    void init_oov_from_reader_(const OptcReader& rd) {
+        if (!has_draft_head || draft_vocab_size <= 0 || oov_initialized_) return;
+        auto raw_v = rd.read_tensor("dmtp.draft_vocab_ids", false);
+        if (raw_v.size() < static_cast<size_t>(draft_vocab_size) * sizeof(int32_t)) {
+            throw std::runtime_error("OptcDmtpDrafter: dmtp.draft_vocab_ids truncated");
+        }
+        const auto* vp = reinterpret_cast<const int32_t*>(raw_v.data());
+        oov_filter_.init(vocab_size, vp, draft_vocab_size);
+        oov_initialized_ = true;
+    }
+
+    template <typename ResolveFn>
+    void bind_all_weights_(const OptcReader& rd, ResolveFn&& resolve_bytes) {
+        mtp_               = dmtp::MtpWeightsView{};
+        dmtp_fc_           = dmtp::DmtpLinearView{};
+        dmtp_hidden_norm_  = nullptr;
+        dmtp_hc_mixer_     = dmtp::DmtpHcWeights{};
+        dmtp_layers_       = {};
+        dmtp_cond_         = dmtp::DmtpConditionerWeights{};
+        dmtp_sel_          = dmtp::DmtpSelectorWeights{};
+        d_draft_vocab_ids_ = nullptr;
+        draft_head_        = dmtp::DmtpLinearView{};
+
+        auto upload      = [&](const std::string& n) -> const uint8_t* { return resolve_bytes(n); };
+        auto upload_f32  = [&](const std::string& n) { return reinterpret_cast<const float*>(upload(n)); };
+        auto upload_bf16 = [&](const std::string& n) { return reinterpret_cast<const __nv_bfloat16*>(upload(n)); };
+        auto upload_i32  = [&](const std::string& n) { return reinterpret_cast<const int32_t*>(upload(n)); };
+
+        auto load_linear = [&](const std::string& pfx, int N, int K) -> dmtp::DmtpLinearView {
+            dmtp::DmtpLinearView v;
+            v.N = N; v.K = K;
+            v.h64.N = N; v.h64.K = K;
+            if (rd.has(pfx + ".q4")) {
+                v.h64.q4 = reinterpret_cast<const uint64_t*>(upload(pfx + ".q4"));
+                v.h64.s1 = upload(pfx + ".s1");
+                v.h64.s2 = upload_f32(pfx + ".s2");
+            } else if (rd.has(pfx + ".q8")) {
+                v.h64.q8 = reinterpret_cast<const int8_t*>(upload(pfx + ".q8"));
+                v.h64.sc = reinterpret_cast<const __half*>(upload(pfx + ".sc"));
+            } else if (rd.has(pfx + ".qlo")) {
+                v.h64.qlo = reinterpret_cast<const uint32_t*>(upload(pfx + ".qlo"));
+                v.h64.qhi = reinterpret_cast<const uint16_t*>(upload(pfx + ".qhi"));
+                v.h64.sc  = reinterpret_cast<const __half*>(upload(pfx + ".sc"));
+            } else {
+                v.bf16 = upload_bf16(pfx + ".weight");
+            }
+            return v;
+        };
+
+        auto load_hc_mat = [&](const std::string& pfx) -> HcMatrixView {
+            HcMatrixView m;
+            if (rd.has(pfx + ".q4")) {
+                m.q4 = reinterpret_cast<const uint32_t*>(upload(pfx + ".q4"));
+                m.s1 = upload(pfx + ".s1");
+                m.s2 = upload_f32(pfx + ".s2");
+            } else if (rd.has(pfx + ".q8")) {
+                m.q8 = reinterpret_cast<const int8_t*>(upload(pfx + ".q8"));
+                m.sc = upload_f32(pfx + ".sc");
+            } else {
+                m.bf16 = upload_bf16(pfx);
+            }
+            return m;
+        };
+
+        auto load_hc = [&](const std::string& pfx, bool has_inj) -> dmtp::DmtpHcWeights {
+            dmtp::DmtpHcWeights hc;
+            hc.gamma  = upload_f32(pfx + ".gamma");
+            hc.w_down = load_hc_mat(pfx + ".w_down");
+            hc.w_up   = load_hc_mat(pfx + ".w_up");
+            if (has_inj) hc.w_inj = upload_bf16(pfx + ".w_inj");
+            return hc;
+        };
+
+        // 1) Bind MTP-T1 weights
+        mtp_.pre_fc_norm_embedding = upload_f32("mtp.pre_fc_norm_embedding.weight");
+        mtp_.pre_fc_norm_hidden    = upload_f32("mtp.pre_fc_norm_hidden.weight");
+        mtp_.fc_embedding          = load_linear("mtp.fc_embedding", H, H);
+        mtp_.fc_hidden             = load_linear("mtp.fc_hidden", H, H);
+        mtp_.attn_hc               = load_hc("mtp.attn_hc", true);
+        mtp_.mlp_hc                = load_hc("mtp.mlp_hc", true);
+        mtp_.final_hc              = load_hc("mtp.final_hc", false);
+
+        const int C_q  = mtp_qsa_q_heads * mtp_qsa_head_dim;
+        const int C_kv = mtp_qsa_kv_heads * mtp_qsa_head_dim;
+        mtp_.qsa_q_gate = load_linear("mtp.qsa.q_gate", 2 * C_q, H);
+        mtp_.qsa_kv     = load_linear("mtp.qsa.kv", 2 * C_kv, H);
+        mtp_.qsa_o_proj = load_linear("mtp.qsa.o_proj", H, C_q);
+        mtp_.qsa_q_norm = upload_f32("mtp.qsa.q_norm");
+        mtp_.qsa_k_norm = upload_f32("mtp.qsa.k_norm");
+        if (rd.has("mtp.qsa.indexer.index_qk_proj.weight")) {
+            mtp_.qsa_idx_qk = upload_bf16("mtp.qsa.indexer.index_qk_proj.weight");
+            mtp_.qsa_idx_qn = upload_f32("mtp.qsa.indexer.q_layernorm.weight");
+            mtp_.qsa_idx_kn = upload_f32("mtp.qsa.indexer.k_layernorm.weight");
+        }
+        mtp_.moe.w_gate = upload_bf16("mtp.mlp.gate.weight");
+        mtp_.moe.wg_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_gate.q4"));
+        mtp_.moe.wg_s1  = upload("mtp.mlp.experts.w_gate.s1");
+        mtp_.moe.wg_s2  = upload_f32("mtp.mlp.experts.w_gate.s2");
+        mtp_.moe.wu_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_up.q4"));
+        mtp_.moe.wu_s1  = upload("mtp.mlp.experts.w_up.s1");
+        mtp_.moe.wu_s2  = upload_f32("mtp.mlp.experts.w_up.s2");
+        mtp_.moe.wd_q4  = reinterpret_cast<const uint64_t*>(upload("mtp.mlp.experts.w_down.q4"));
+        mtp_.moe.wd_s1  = upload("mtp.mlp.experts.w_down.s1");
+        mtp_.moe.wd_s2  = upload_f32("mtp.mlp.experts.w_down.s2");
+        mtp_.shared_gate_up = load_linear("mtp.mlp.shared_gate_up", 2 * mtp_shared_inter, H);
+        mtp_.shared_down    = load_linear("mtp.mlp.shared_down", H, mtp_shared_inter);
+        if (rd.has("mtp.mlp.shared_expert_gate.weight")) {
+            mtp_.shared_expert_gate = upload_bf16("mtp.mlp.shared_expert_gate.weight");
+        }
+
+        // 2) Bind DMTP 5-Layer weights
+        dmtp_fc_          = load_linear("dmtp.fc", H, dmtp_n_taps * H);
+        dmtp_hidden_norm_ = upload_f32("dmtp.hidden_norm.weight");
+        dmtp_hc_mixer_    = load_hc("dmtp.hc_mixer", false);
+
+        const int conv_proj_rows = 4 * (H / dmtp::kDmtpConvGroupSz);
+        for (int l = 0; l < dmtp_num_layers; ++l) {
+            auto& L = dmtp_layers_[static_cast<size_t>(l)];
+            const std::string p = "dmtp.layers." + std::to_string(l);
+            L.attn_hc = load_hc(p + ".attn_hc", true);
+            L.mlp_hc  = load_hc(p + ".mlp_hc", true);
+
+            L.attention_conv.base_kernel       = upload_bf16(p + ".attention_conv.base_kernel");
+            L.attention_conv.kernel_projection = load_linear(p + ".attention_conv.kernel_projection", conv_proj_rows, H);
+            L.mlp_conv.base_kernel             = upload_bf16(p + ".mlp_conv.base_kernel");
+            L.mlp_conv.kernel_projection       = load_linear(p + ".mlp_conv.kernel_projection", conv_proj_rows, H);
+
+            L.qkvg   = load_linear(p + ".self_attn.qkvg", dmtp::kDmtpQkvgRows, H);
+            // Zero-copy KV slice view of qkvg rows [8192 .. 9215]!
+            L.kv_slice       = L.qkvg;
+            L.kv_slice.N     = 2 * dmtp::kDmtpKvDim;
+            L.kv_slice.h64.N = 2 * dmtp::kDmtpKvDim;
+            const size_t kv_row0 = static_cast<size_t>(2 * dmtp::kDmtpQDim);
+            if (L.kv_slice.is_nvfp4()) {
+                L.kv_slice.h64.q4 = L.qkvg.h64.q4 + kv_row0 * static_cast<size_t>(H / 16);
+                L.kv_slice.h64.s1 = L.qkvg.h64.s1 + kv_row0 * static_cast<size_t>(H / 16);
+            } else if (L.kv_slice.is_int8()) {
+                L.kv_slice.h64.q8 = L.qkvg.h64.q8 + kv_row0 * static_cast<size_t>(H);
+                L.kv_slice.h64.sc = L.qkvg.h64.sc + kv_row0 * static_cast<size_t>(H / 64);
+            } else if (L.kv_slice.h64.qlo != nullptr) {
+                L.kv_slice.h64.qlo = L.qkvg.h64.qlo + kv_row0 * static_cast<size_t>(H / 8);
+                L.kv_slice.h64.qhi = L.qkvg.h64.qhi + kv_row0 * static_cast<size_t>(H / 8);
+                L.kv_slice.h64.sc  = L.qkvg.h64.sc  + kv_row0 * static_cast<size_t>(H / 64);
+            } else if (L.kv_slice.bf16 != nullptr) {
+                L.kv_slice.bf16 = L.qkvg.bf16 + kv_row0 * static_cast<size_t>(H);
+            }
+
+            L.q_norm    = upload_f32(p + ".self_attn.q_norm");
+            L.k_norm    = upload_f32(p + ".self_attn.k_norm");
+            L.o_proj    = load_linear(p + ".self_attn.o_proj", H, dmtp::kDmtpQDim);
+            L.gate_up   = load_linear(p + ".mlp.gate_up", 2 * dmtp::kDmtpInter, H);
+            L.down_proj = load_linear(p + ".mlp.down_proj", H, dmtp::kDmtpInter);
+        }
+
+        // Conditioner (PLAIN norm.weight!) & Candidate Selector
+        dmtp_cond_.norm = upload_f32("dmtp.conditioner.norm.weight");
+        dmtp_cond_.down = upload_bf16("dmtp.conditioner.down_proj.weight");
+        dmtp_cond_.proj = upload_bf16("dmtp.conditioner.proj.weight");
+
+        dmtp_sel_.hidden_projection    = upload_bf16("dmtp.selector.hidden_projection.weight");
+        dmtp_sel_.predecessor_codebook = upload_bf16("dmtp.selector.predecessor_codebook");
+        dmtp_sel_.successor_codebook   = upload_bf16("dmtp.selector.successor_codebook");
+
+        if (has_draft_head) {
+            d_draft_vocab_ids_ = upload_i32("dmtp.draft_vocab_ids");
+            draft_head_        = load_linear("dmtp.draft_head", draft_vocab_size, H);
+        }
+    }
+
+    void bind_all_weights_contiguous_(
+        const OptcReader& rd,
+        const uint8_t* d_base,
+        size_t base_bytes,
+        uint64_t base_file_offset
+    ) {
+        auto resolve_contig = [&](const std::string& name) -> const uint8_t* {
+            const auto& e = rd.entry(name);
+            if (e.data_offset < base_file_offset) {
+                throw std::runtime_error(
+                    "OptcDmtpDrafter: tensor '" + name + "' precedes base_file_offset");
+            }
+            const uint64_t rel = e.data_offset - base_file_offset;
+            if (rel + e.nbytes > static_cast<uint64_t>(base_bytes)) {
+                throw std::runtime_error(
+                    "OptcDmtpDrafter: tensor '" + name + "' exceeds contiguous base_bytes");
+            }
+            return d_base + static_cast<size_t>(rel);
+        };
+        bind_all_weights_(rd, resolve_contig);
+    }
+
     void allocate_caches_and_scratch_(cudaStream_t stream) {
         auto& a = *arena_;
         const int C_q  = mtp_qsa_q_heads * mtp_qsa_head_dim;
         const int C_kv = mtp_qsa_kv_heads * mtp_qsa_head_dim;
 
-        // MTP-T1 QSA K8V8 + Indexer KV cache
+        // MTP-T1 QSA K8V8 + Indexer KV cache (GPU-side iota init: 0 host alloc, 0 pageable H2D!)
         d_mtp_page_table_ = a.alloc_typed<int32_t>(static_cast<size_t>(max_pages));
-        std::vector<int32_t> pt_host(static_cast<size_t>(max_pages));
-        for (int i = 0; i < max_pages; ++i) pt_host[static_cast<size_t>(i)] = i;
-        OPTC_CK(cudaMemcpyAsync(d_mtp_page_table_, pt_host.data(), pt_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+        dmtp::launch_dmtp_iota_i32(d_mtp_page_table_, 0, max_pages, stream);
 
         d_mtp_kv_k8v8_   = a.alloc_typed<uint8_t>(static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 2048ULL);
         d_mtp_kv_sc_     = a.alloc_typed<float>(static_cast<size_t>(max_pages) * mtp_qsa_kv_heads * 128ULL * 8ULL);

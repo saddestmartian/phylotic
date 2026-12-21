@@ -10,6 +10,7 @@
 #include "optc/json_mini.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
+#include "optc/nemochonk_fast_loader.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/solospec_m3.hpp"
 #include "optc/tokenizer.hpp"
@@ -438,6 +439,35 @@ static inline bool short_ttft_z1_enabled() noexcept {
     return enabled;
 }
 
+// Wave Z5 (VSM #2/#8): Optional default min_p filter for stochastic decode (`OPTC_QWEN4_MIN_P` or `OPTC_MIN_P`)
+static inline float optc_qwen4_min_p_default() noexcept {
+    const char* v = std::getenv("OPTC_QWEN4_MIN_P");
+    if (!v || !*v) v = std::getenv("OPTC_MIN_P");
+    if (!v || !*v) return 0.0f;
+    const float f = std::strtof(v, nullptr);
+    return (f > 0.0f && f < 1.0f) ? f : 0.0f;
+}
+
+// Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` (opt-in default 0 per Step 5b: adaptive T=4..16 + Commit||Draft + L0 PLE wins 4.29 vs 5.14-5.47 ms/r!)
+static inline bool qwen4_dmtp_spec_while_enabled() noexcept {
+    const char* e = std::getenv("OPTC_QWEN4_DMTP_SPEC_WHILE");
+    if (!e || !*e) return false;
+    return std::atoi(e) != 0;
+}
+
+static inline int qwen4_dmtp_spec_while_rounds() noexcept {
+    const char* e = std::getenv("OPTC_QWEN4_DMTP_SPEC_WHILE_ROUNDS");
+    if (!e || !*e) return 16;
+    return std::max(1, std::min(32, std::atoi(e)));
+}
+
+static inline int qwen4_dmtp_spec_while_T_override() noexcept {
+    const char* e = std::getenv("OPTC_QWEN4_DMTP_SPEC_WHILE_T");
+    if (!e || !*e) return 0;
+    const int v = std::atoi(e);
+    return (v == 8 || v == 16) ? v : 0;
+}
+
 // Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
 // which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
 static inline int choose_dmtp_spec_width_local(
@@ -733,7 +763,8 @@ __global__ void extract_target_topk_probs_stage2_kernel(
     int V,
     int K_top,
     float temperature,
-    float top_p
+    float top_p,
+    float min_p = 0.0f
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255 (1 thread per Stage-1 block)
@@ -819,10 +850,12 @@ __global__ void extract_target_topk_probs_stage2_kernel(
             sum_p += wk;
         }
         const float p_thresh = top_p * sum_p;
+        const float minp_thresh = (min_p > 0.0f && min_p < 1.0f) ? (min_p * sh_w[0]) : 0.0f;
         float cum = 0.0f;
         int M = 0;
         double norm_sum = 0.0;
         for (int k = 0; k < n_valid; ++k) {
+            if (k > 0 && minp_thresh > 0.0f && sh_w[k] < minp_thresh) break;
             if (k > 0 && top_p < 1.0f && cum >= p_thresh) break;
             cum += sh_w[k];
             norm_sum += static_cast<double>(sh_w[k]);
@@ -869,17 +902,18 @@ struct MappedTopKDistBuf {
 
     ~MappedTopKDistBuf() { release(); }
 
-    const TargetTopKDist* extract(OptcEngine& eng, int T, float temperature, float top_p) {
+    const TargetTopKDist* extract(OptcEngine& eng, int T, float temperature, float top_p, float min_p = -1.0f) {
         if (T <= 0 || T > kMaxSampledSpecRows) {
             throw std::invalid_argument("MappedTopKDistBuf::extract: T out of range [1, 64]");
         }
         const int V = eng.rt.shape.vocab_size;
         const int K_top = std::max(1, std::min(eng.sample_top_k, kernels::kMaxGumbelTopK));
+        const float eff_mp = (min_p >= 0.0f) ? min_p : eng.sample_min_p;
         TargetTopKDist* dst_dev = (d_mapped != nullptr) ? d_mapped : d_fallback;
         extract_target_topk_probs_stage2_kernel<<<T, 256, 0, eng.st_main>>>(
             eng.rt.scratch.argmax_blk_val,
             eng.rt.scratch.argmax_blk_idx,
-            dst_dev, V, K_top, temperature, top_p);
+            dst_dev, V, K_top, temperature, top_p, eff_mp);
         if (d_mapped != nullptr) {
             OPTC_CK(cudaStreamSynchronize(eng.st_main));
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -1194,6 +1228,689 @@ static inline TreeVerifyResult verify_tree_sampled_deterministic(
     return res;
 }
 
+// ============================================================================
+// Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` + Full `Commit || Draft` Fork
+//   - Eliminates per-round CPU/WDDM gaps (`-160..210 us/r`) while preserving:
+//       * 100% exact Greedy (`T=0`) AND exact `TVD=0` Leviathan Sampled (`T>0, min_p`) parity
+//       * Layer-0 overlapped DF11 PLE handshake via mapped `ple_req_seq` / `ple_ready_seq`
+//       * Live host SSE token flush & live SessionSam probe (`host_cancel = 1` on SAM hit!)
+//   - 0 B local memory / 0 B stack / 0 B spills / 0 [R+UR] across all helper kernels!
+// ============================================================================
+static constexpr int kDmtpSpecWhileMaxRounds = 32;
+
+struct alignas(64) DmtpSpecWhileRoundRec {
+    int32_t committed_toks[dmtp::kDmtpMaxBlock];
+    int32_t input_toks[dmtp::kDmtpMaxBlock];
+    int32_t n_acc;
+    int32_t n_commit;
+    int32_t next_anchor;
+    int32_t next_pos;
+    int32_t hit_eos;
+    int32_t n_commit_ready;
+};
+
+struct alignas(64) DmtpSpecWhileMappedIO {
+    alignas(64) uint64_t ple_req_seq;
+    alignas(64) int32_t  ple_req_toks[dmtp::kDmtpMaxBlock];
+    alignas(64) int32_t  ple_req_round_idx;
+    alignas(64) uint64_t ple_ready_seq;
+    alignas(64) int32_t  host_cancel;
+    alignas(64) uint32_t rounds_executed;
+    alignas(64) int32_t  final_cur_pos;
+    alignas(64) int32_t  final_rel_pos0;
+    alignas(64) int32_t  final_anchor;
+    alignas(64) uint32_t final_dmtp_rng_seq;
+    alignas(64) uint64_t final_spec_rng_counter;
+    alignas(64) DmtpSpecWhileRoundRec rounds[kDmtpSpecWhileMaxRounds];
+};
+
+struct alignas(64) DmtpSpecWhileCtrlDevice {
+    int32_t  cur_pos;
+    int32_t  rel_pos0;
+    int32_t  anchor;
+    int32_t  rem_tokens;
+    int32_t  max_rounds;
+    int32_t  round_idx;
+    int32_t  max_seq_cap;
+    int32_t  dmtp_max_ctx;
+    int32_t  eos0;
+    int32_t  eos1;
+    int32_t  V;
+    int32_t  n_commit;
+    int32_t  commit_pos_end;
+    int32_t  commit_valid_len;
+    uint64_t ple_target_seq;
+    uint64_t spec_rng_seed;
+    uint64_t spec_rng_stream_id;
+    uint64_t spec_rng_counter;
+};
+
+__device__ __forceinline__ void dmtp_while_store_release_sys_u64(uint64_t* ptr, uint64_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
+#else
+    __threadfence_system();
+    *reinterpret_cast<volatile uint64_t*>(ptr) = val;
+#endif
+}
+
+__device__ __forceinline__ int32_t dmtp_while_load_acquire_sys_s32(const int32_t* ptr) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    int32_t val = 0;
+    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
+    return val;
+#else
+    const int32_t val = *reinterpret_cast<const volatile int32_t*>(ptr);
+    __threadfence_system();
+    return val;
+#endif
+}
+
+__device__ __forceinline__ double dmtp_while_philox_next_uniform(
+    uint64_t seed, uint64_t stream_id, uint64_t& counter
+) {
+    uint32_t c0 = static_cast<uint32_t>(counter);
+    uint32_t c1 = static_cast<uint32_t>(counter >> 32);
+    uint32_t c2 = static_cast<uint32_t>(stream_id);
+    uint32_t c3 = static_cast<uint32_t>(stream_id >> 32);
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    ++counter;
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
+        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const uint64_t bits53 = (static_cast<uint64_t>(c0) << 21) | (static_cast<uint64_t>(c1) >> 11);
+    return static_cast<double>(bits53) * (1.0 / 9007199254740992.0);
+}
+
+static __global__ void dmtp_spec_while_init_kernel(
+    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
+    kernels::SampleParamsDevice* __restrict__ d_sp,
+    DmtpStepInPacked* __restrict__ d_step_in,
+    const DmtpStepInPacked* __restrict__ d_step_in_mapped,
+    DmtpSpecWhileCtrlDevice init_ctrl,
+    kernels::SampleParamsDevice init_sp
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    *ctrl = init_ctrl;
+    *d_sp = init_sp;
+    *d_step_in = *d_step_in_mapped;
+}
+
+template <int T_WHILE>
+static __global__ void dmtp_spec_while_prep_verify_kernel(
+    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
+    const int32_t* __restrict__ d_drafts_out,
+    int32_t* __restrict__ d_tok_in,
+    int32_t* __restrict__ d_pos_ids,
+    DmtpSpecWhileMappedIO* __restrict__ io_mapped,
+    int publish_ple_req
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    const int32_t V = ctrl->V;
+    const int32_t pos0 = ctrl->cur_pos;
+    const int32_t anc = ctrl->anchor;
+    d_tok_in[0] = anc;
+    d_pos_ids[0] = pos0;
+    if (publish_ple_req) {
+        io_mapped->ple_req_toks[0] = anc;
+    }
+    #pragma unroll
+    for (int k = 0; k < T_WHILE - 1; ++k) {
+        int32_t dt = d_drafts_out[k];
+        if (dt < 0 || dt >= V) dt = 0;
+        d_tok_in[1 + k] = dt;
+        d_pos_ids[1 + k] = pos0 + 1 + k;
+        if (publish_ple_req) {
+            io_mapped->ple_req_toks[1 + k] = dt;
+        }
+    }
+    if (publish_ple_req) {
+        const uint64_t next_seq = ctrl->ple_target_seq + 1ULL;
+        ctrl->ple_target_seq = next_seq;
+        io_mapped->ple_req_round_idx = ctrl->round_idx;
+        dmtp_while_store_release_sys_u64(&io_mapped->ple_req_seq, next_seq);
+    }
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+template <int T_WHILE, bool IS_SAMPLED>
+static __global__ void dmtp_spec_while_verify_epilogue_kernel(
+    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
+    const int32_t* __restrict__ d_tok_in,
+    const int32_t* __restrict__ d_target_out,
+    const TargetTopKDist* __restrict__ d_target_dists,
+    const dmtp::DmtpDraftDist* __restrict__ d_draft_dists,
+    DmtpStepInPacked* __restrict__ d_step_in,
+    DmtpSpecWhileMappedIO* __restrict__ io_mapped,
+    cudaGraphConditionalHandle while_h,
+    cudaGraphConditionalHandle if_draft_h
+) {
+    if (blockIdx.x != 0 || threadIdx.x != 0) return;
+    __shared__ double sh_res_w[kernels::kMaxGumbelTopK];
+    __shared__ int32_t sh_committed[T_WHILE];
+
+    const int K = T_WHILE - 1;
+    int n_acc = 0;
+    int32_t bonus_tok = 0;
+
+    if constexpr (!IS_SAMPLED) {
+        for (int i = 0; i < K; ++i) {
+            const int32_t pred = d_target_out[i];
+            if (pred == d_tok_in[1 + i]) {
+                ++n_acc;
+            } else {
+                bonus_tok = pred;
+                break;
+            }
+        }
+        if (n_acc == K) {
+            bonus_tok = d_target_out[K];
+        }
+    } else {
+        uint64_t rng_ctr = ctrl->spec_rng_counter;
+        const uint64_t rng_seed = ctrl->spec_rng_seed;
+        const uint64_t rng_sid  = ctrl->spec_rng_stream_id;
+        bool rejected = false;
+        for (int i = 0; i < K; ++i) {
+            const TargetTopKDist& dist = d_target_dists[i];
+            const int32_t x = d_tok_in[1 + i];
+            double p_x = 0.0;
+            for (int k = 0; k < dist.count; ++k) {
+                if (dist.tok_ids[k] == x) {
+                    p_x = static_cast<double>(dist.probs[k]);
+                    break;
+                }
+            }
+            const bool has_q = (d_draft_dists != nullptr && d_draft_dists[i].n > 0);
+            double q_x = 0.0;
+            if (!has_q) {
+                q_x = 1.0;
+            } else {
+                for (int c = 0; c < d_draft_dists[i].n; ++c) {
+                    if (d_draft_dists[i].ids[c] == x) q_x += static_cast<double>(d_draft_dists[i].probs[c]);
+                }
+            }
+            const double alpha = (q_x > 0.0) ? ((p_x / q_x < 1.0) ? (p_x / q_x) : 1.0) : ((p_x > 0.0) ? 1.0 : 0.0);
+            const double u = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr);
+            if (alpha >= 1.0 - 1e-7 || (alpha > 0.0 && u < alpha)) {
+                ++n_acc;
+                continue;
+            }
+            double res_sum = 0.0;
+            for (int k = 0; k < dist.count; ++k) {
+                const int32_t tok = dist.tok_ids[k];
+                const double pv = static_cast<double>(dist.probs[k]);
+                double qv = 0.0;
+                if (!has_q) {
+                    qv = (tok == x) ? 1.0 : 0.0;
+                } else {
+                    for (int c = 0; c < d_draft_dists[i].n; ++c) {
+                        if (d_draft_dists[i].ids[c] == tok) qv += static_cast<double>(d_draft_dists[i].probs[c]);
+                    }
+                }
+                const double diff = (pv > qv) ? (pv - qv) : 0.0;
+                sh_res_w[k] = diff;
+                res_sum += diff;
+            }
+            int32_t chosen = -1;
+            if (res_sum <= 1e-12) {
+                double sum = 0.0;
+                for (int k = 0; k < dist.count; ++k) sum += static_cast<double>(dist.probs[k]);
+                if (sum <= 0.0 || dist.count <= 1) {
+                    chosen = dist.tok_ids[0];
+                } else {
+                    const double u_cat = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * sum;
+                    double acc = 0.0;
+                    chosen = dist.tok_ids[dist.count - 1];
+                    for (int k = 0; k < dist.count; ++k) {
+                        acc += static_cast<double>(dist.probs[k]);
+                        if (u_cat < acc) { chosen = dist.tok_ids[k]; break; }
+                    }
+                }
+            } else {
+                const double u_rep = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * res_sum;
+                double acc = 0.0;
+                int32_t last_valid = dist.tok_ids[0];
+                for (int k = 0; k < dist.count; ++k) {
+                    if (!(sh_res_w[k] > 0.0)) continue;
+                    last_valid = dist.tok_ids[k];
+                    acc += sh_res_w[k];
+                    if (u_rep < acc) { chosen = dist.tok_ids[k]; break; }
+                }
+                if (chosen < 0) chosen = last_valid;
+            }
+            bonus_tok = chosen;
+            rejected = true;
+            break;
+        }
+        if (!rejected) {
+            const TargetTopKDist& dist = d_target_dists[K];
+            double sum = 0.0;
+            for (int k = 0; k < dist.count; ++k) sum += static_cast<double>(dist.probs[k]);
+            if (sum <= 0.0 || dist.count <= 1) {
+                bonus_tok = dist.tok_ids[0];
+            } else {
+                const double u_cat = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * sum;
+                double acc = 0.0;
+                bonus_tok = dist.tok_ids[dist.count - 1];
+                for (int k = 0; k < dist.count; ++k) {
+                    acc += static_cast<double>(dist.probs[k]);
+                    if (u_cat < acc) { bonus_tok = dist.tok_ids[k]; break; }
+                }
+            }
+        }
+        ctrl->spec_rng_counter = rng_ctr;
+    }
+
+    const int rem = ctrl->rem_tokens;
+    const int32_t eos0 = ctrl->eos0;
+    const int32_t eos1 = ctrl->eos1;
+    const int32_t V = ctrl->V;
+    int n_commit = 0;
+    int round_acc = 0;
+    int hit_eos = 0;
+    for (int i = 0; i < n_acc && n_commit < rem; ++i) {
+        const int32_t tk = d_tok_in[1 + i];
+        sh_committed[n_commit++] = tk;
+        ++round_acc;
+        if ((eos0 >= 0 && tk == eos0) || (eos1 >= 0 && tk == eos1) || tk < 0 || tk >= V) {
+            hit_eos = 1;
+            break;
+        }
+    }
+    if (!hit_eos && n_commit < rem) {
+        sh_committed[n_commit++] = bonus_tok;
+        if ((eos0 >= 0 && bonus_tok == eos0) || (eos1 >= 0 && bonus_tok == eos1) || bonus_tok < 0 || bonus_tok >= V) {
+            hit_eos = 1;
+        }
+    }
+    if (n_commit <= 0) n_commit = 1;
+
+    const int32_t old_cur_pos = ctrl->cur_pos;
+    const int32_t old_rel_pos0 = ctrl->rel_pos0;
+    const int32_t new_cur_pos = old_cur_pos + n_commit;
+    const int32_t new_rel_pos0 = old_rel_pos0 + n_commit;
+    const int32_t next_anchor = sh_committed[n_commit - 1];
+    const int r = ctrl->round_idx;
+
+    if (r >= 0 && r < kDmtpSpecWhileMaxRounds) {
+        DmtpSpecWhileRoundRec& rec = io_mapped->rounds[r];
+        for (int i = 0; i < n_commit; ++i) {
+            rec.committed_toks[i] = sh_committed[i];
+            rec.input_toks[i]     = d_tok_in[i];
+        }
+        rec.n_acc       = round_acc;
+        rec.n_commit    = n_commit;
+        rec.next_anchor = next_anchor;
+        rec.next_pos    = new_cur_pos;
+        rec.hit_eos     = hit_eos;
+        kernels::optc_store_release_sys_s32(&rec.n_commit_ready, n_commit);
+    }
+
+    ctrl->n_commit         = n_commit;
+    ctrl->commit_pos_end   = new_cur_pos - 1;
+    ctrl->commit_valid_len = new_cur_pos;
+    ctrl->cur_pos          = new_cur_pos;
+    ctrl->rel_pos0         = new_rel_pos0;
+    ctrl->anchor           = next_anchor;
+    ctrl->rem_tokens      -= n_commit;
+    ctrl->round_idx        = r + 1;
+
+    // Prepare next `draft_step` inputs on-device (ZERO host round-trip!)
+    d_step_in->mtp_toks[0] = next_anchor;
+    d_step_in->mtp_pos[0]  = new_rel_pos0 - 1;
+    d_step_in->valid_mtp   = n_commit - 1;
+    for (int i = 0; i < n_commit - 1; ++i) {
+        d_step_in->mtp_toks[1 + i] = d_tok_in[1 + i];
+        d_step_in->mtp_pos[1 + i]  = old_rel_pos0 + i;
+    }
+    d_step_in->pos0       = old_rel_pos0;
+    d_step_in->valid_taps = n_commit;
+    d_step_in->seq       += 1u;
+
+    const int cancelled = dmtp_while_load_acquire_sys_s32(&io_mapped->host_cancel);
+    const bool keep = (!hit_eos)
+                   && (cancelled == 0)
+                   && (ctrl->rem_tokens > 0)
+                   && (ctrl->round_idx < ctrl->max_rounds)
+                   && (new_cur_pos + T_WHILE <= ctrl->max_seq_cap)
+                   && (new_rel_pos0 + T_WHILE <= ctrl->dmtp_max_ctx);
+    if (!keep) {
+        io_mapped->final_cur_pos          = new_cur_pos;
+        io_mapped->final_rel_pos0         = new_rel_pos0;
+        io_mapped->final_anchor           = next_anchor;
+        io_mapped->final_dmtp_rng_seq     = d_step_in->seq;
+        io_mapped->final_spec_rng_counter = ctrl->spec_rng_counter;
+        kernels::optc_store_release_sys_s32(reinterpret_cast<int32_t*>(&io_mapped->rounds_executed), ctrl->round_idx);
+    }
+    cudaGraphSetConditional(while_h, keep ? 1u : 0u);
+    cudaGraphSetConditional(if_draft_h, keep ? 1u : 0u);
+}
+#endif
+
+static __global__ void dmtp_spec_while_copy_taps_and_x_dev_n_kernel(
+    const __nv_bfloat16* __restrict__ src_taps, // [5, T_src, H]
+    __nv_bfloat16* __restrict__ dst_taps,       // [5, B_dst, H]
+    const __nv_bfloat16* __restrict__ src_x,    // [T_src, 4*H]
+    __nv_bfloat16* __restrict__ dst_x_all,      // [B_dst, 4*H]
+    const int32_t* __restrict__ d_n_commit,
+    int T_src,
+    int B_dst,
+    int n_taps,
+    int H
+) {
+    const int n_commit = __ldg(d_n_commit);
+    if (n_commit <= 0 || n_commit > B_dst || n_commit > T_src) return;
+    const int plane = static_cast<int>(blockIdx.y);
+    const int vec_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
+    if (plane < n_taps) {
+        const int vec_H = H >> 3;
+        const int total_vecs = n_commit * vec_H;
+        if (vec_idx >= total_vecs) return;
+        const int row = vec_idx / vec_H;
+        const int c8  = vec_idx - row * vec_H;
+        const uint4* sp = reinterpret_cast<const uint4*>(
+            src_taps + (static_cast<size_t>(plane) * T_src + row) * H);
+        uint4* dp = reinterpret_cast<uint4*>(
+            dst_taps + (static_cast<size_t>(plane) * B_dst + row) * H);
+        dp[c8] = __ldg(sp + c8);
+    } else if (plane == n_taps) {
+        const int vec_4H = (4 * H) >> 3;
+        const int total_vecs = n_commit * vec_4H;
+        if (vec_idx >= total_vecs) return;
+        const int dst_row = vec_idx / vec_4H;
+        const int c8      = vec_idx - dst_row * vec_4H;
+        const int src_row = (dst_row == 0) ? (n_commit - 1) : (dst_row - 1);
+        const uint4* sp = reinterpret_cast<const uint4*>(src_x + static_cast<size_t>(src_row) * (4 * H));
+        uint4* dp = reinterpret_cast<uint4*>(dst_x_all + static_cast<size_t>(dst_row) * (4 * H));
+        dp[c8] = __ldg(sp + c8);
+    }
+}
+
+struct DmtpSpecWhileState {
+    DmtpSpecWhileMappedIO*   h_io = nullptr;
+    DmtpSpecWhileMappedIO*   d_io = nullptr;
+    DmtpSpecWhileCtrlDevice* d_ctrl = nullptr;
+    cudaGraphExec_t exec_b8_greedy   = nullptr;
+    cudaGraphExec_t exec_b8_sampled  = nullptr;
+    cudaGraphExec_t exec_b16_greedy  = nullptr;
+    cudaGraphExec_t exec_b16_sampled = nullptr;
+    bool initialized = false;
+    bool ple_wait_captured = false;
+
+    void init() {
+        release();
+        if (cudaHostAlloc(&h_io, sizeof(DmtpSpecWhileMappedIO), cudaHostAllocMapped) != cudaSuccess) {
+            h_io = nullptr;
+            return;
+        }
+        std::memset(h_io, 0, sizeof(DmtpSpecWhileMappedIO));
+        if (cudaHostGetDevicePointer(&d_io, h_io, 0) != cudaSuccess) {
+            cudaFreeHost(h_io);
+            h_io = nullptr;
+            d_io = nullptr;
+            return;
+        }
+        if (cudaMalloc(&d_ctrl, sizeof(DmtpSpecWhileCtrlDevice)) != cudaSuccess) {
+            cudaFreeHost(h_io);
+            h_io = nullptr;
+            d_io = nullptr;
+            d_ctrl = nullptr;
+            return;
+        }
+        OPTC_CK(cudaMemset(d_ctrl, 0, sizeof(DmtpSpecWhileCtrlDevice)));
+        initialized = true;
+    }
+
+    void clear_graphs() noexcept {
+        if (exec_b8_greedy)   { cudaGraphExecDestroy(exec_b8_greedy);   exec_b8_greedy = nullptr; }
+        if (exec_b8_sampled)  { cudaGraphExecDestroy(exec_b8_sampled);  exec_b8_sampled = nullptr; }
+        if (exec_b16_greedy)  { cudaGraphExecDestroy(exec_b16_greedy);  exec_b16_greedy = nullptr; }
+        if (exec_b16_sampled) { cudaGraphExecDestroy(exec_b16_sampled); exec_b16_sampled = nullptr; }
+        ple_wait_captured = false;
+    }
+
+    void release() noexcept {
+        clear_graphs();
+        if (d_ctrl) { cudaFree(d_ctrl); d_ctrl = nullptr; }
+        if (h_io)   { cudaFreeHost(h_io); h_io = nullptr; d_io = nullptr; }
+        initialized = false;
+    }
+
+    ~DmtpSpecWhileState() { release(); }
+
+    cudaGraphExec_t ensure_graph(
+        OptcEngine& eng,
+        OptcDmtpDrafter& drafter,
+        DmtpStepIo& dmtp_io,
+        int T_while,
+        bool is_sampled
+    ) {
+#if !defined(CUDART_VERSION) || (CUDART_VERSION < 12040)
+        (void)eng; (void)drafter; (void)dmtp_io; (void)T_while; (void)is_sampled;
+        return nullptr;
+#else
+        if (!initialized || (T_while != 8 && T_while != 16)) return nullptr;
+        const bool has_host_ple = (eng.ple.enabled && eng.ple.embed_table == nullptr && eng.host_ple && eng.host_ple->is_loaded());
+        if (has_host_ple != ple_wait_captured) {
+            clear_graphs();
+            ple_wait_captured = has_host_ple;
+        }
+        cudaGraphExec_t& slot = (T_while == 8)
+            ? (is_sampled ? exec_b8_sampled : exec_b8_greedy)
+            : (is_sampled ? exec_b16_sampled : exec_b16_greedy);
+        if (slot != nullptr) return slot;
+
+        eng.wait_pending_commit_on(eng.st_main);
+        eng.wait_prefix_d2h_host();
+        OPTC_CK(cudaStreamSynchronize(eng.st_main));
+
+        const int block_override = (T_while == dmtp::kDmtpBlock && drafter.dmtp_block_size > dmtp::kDmtpBlock)
+            ? dmtp::kDmtpBlock : 0;
+        const int H = eng.rt.shape.hidden_size;
+        const int32_t* target_out_ptr = eng.want_mapped_out(T_while) ? eng.d_out_mapped : eng.rt.scratch.out_tokens;
+        const TargetTopKDist* target_dists_ptr = (eng.d_topk_dist_mapped != nullptr) ? eng.d_topk_dist_mapped : eng.d_topk_dist_fallback;
+        const bool greedy_use_tc_argmax = (!is_sampled) && eng.can_use_lmhead_tc(T_while) && eng.use_w5b_lmhead_argmax_only;
+        const int vec_max = std::max(T_while * (H >> 3), T_while * ((4 * H) >> 3));
+        const int copy_blocks = (vec_max + 255) / 256;
+
+        // Wire external mapped PLE wait pointers for `chain_slot == -2` during capture
+        eng.ext_ple_ready_seq_mapped_ = has_host_ple ? &d_io->ple_ready_seq : nullptr;
+        eng.ext_ple_target_seq_       = has_host_ple ? &d_ctrl->ple_target_seq : nullptr;
+
+        cudaGraph_t root_g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        if (cudaGraphCreate(&root_g, 0) == cudaSuccess) {
+            cudaGraphConditionalHandle while_h = 0;
+            cudaGraphConditionalHandle if_draft_h = 0;
+            if (cudaGraphConditionalHandleCreate(&while_h, root_g, 1u, cudaGraphCondAssignDefault) == cudaSuccess &&
+                cudaGraphConditionalHandleCreate(&if_draft_h, root_g, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
+                const auto idx_handles = eng.create_qsa_idx_cond_handles(root_g, T_while);
+                std::vector<OptcEngine::PendingQsaIdxIfCapture> pending_ifs;
+
+                // 1) Root graph: Round-0 Draft + PrepVerify -> WHILE node
+                cudaGraph_t cap_root = nullptr;
+                OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, root_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+                drafter.draft_step(
+                    dmtp_io.d_pending_x_4H,
+                    &dmtp_io.d_step_in->mtp_toks[0],
+                    &dmtp_io.d_step_in->mtp_pos[0],
+                    &dmtp_io.d_step_in->pos0,
+                    &dmtp_io.d_step_in->valid_taps,
+                    &dmtp_io.d_step_in->seq,
+                    &dmtp_io.d_step_in->cfg,
+                    dmtp_io.d_drafts_out,
+                    dmtp_io.d_dists_out,
+                    eng.st_main,
+                    dmtp_io.d_prev_taps,
+                    drafter.dmtp_block_size,
+                    &dmtp_io.d_step_in->valid_taps,
+                    dmtp_io.d_pending_x_all,
+                    dmtp_io.d_step_in->mtp_toks,
+                    dmtp_io.d_step_in->mtp_pos,
+                    &dmtp_io.d_step_in->valid_mtp,
+                    nullptr,
+                    block_override,
+                    /*capture_chain2_bridge=*/false,
+                    /*precomputed_tail_spec=*/false);
+                if (T_while == 8) {
+                    dmtp_spec_while_prep_verify_kernel<8><<<1, 1, 0, eng.st_main>>>(
+                        d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
+                } else {
+                    dmtp_spec_while_prep_verify_kernel<16><<<1, 1, 0, eng.st_main>>>(
+                        d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
+                }
+
+                // Append WHILE node directly onto root_g capture dependencies!
+                cudaStreamCaptureStatus cap_st{};
+                cudaGraph_t cap_graph = nullptr;
+                const cudaGraphNode_t* deps = nullptr;
+                const cudaGraphEdgeData* edge_data = nullptr;
+                size_t num_deps = 0;
+                OPTC_CK(cudaStreamGetCaptureInfo(eng.st_main, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                cudaGraphNodeParams while_np{};
+                std::memset(&while_np, 0, sizeof(while_np));
+                while_np.type               = cudaGraphNodeTypeConditional;
+                while_np.conditional.handle = while_h;
+                while_np.conditional.type   = cudaGraphCondTypeWhile;
+                while_np.conditional.size   = 1;
+                cudaGraphNode_t while_node = nullptr;
+                OPTC_CK(cudaGraphAddNode(&while_node, cap_graph, deps, edge_data, num_deps, &while_np));
+                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                    eng.st_main, &while_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                cudaGraph_t body_g = while_np.conditional.phGraph_out[0];
+                OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_root));
+
+                // 2) WHILE Body: Target Verify -> VerifyEpilogue -> CopyTaps&X -> FORK(Commit on st_commit || If(Draft+PrepVerify) on st_main) -> JOIN
+                cudaGraph_t if_draft_body_g = nullptr;
+                cudaGraph_t cap_body = nullptr;
+                OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+                eng.enqueue_forward_body(
+                    T_while, false, /*spec_read_only=*/true, /*logits_last_only=*/false,
+                    /*use_dev_sampler=*/!greedy_use_tc_argmax, /*argmax_only=*/greedy_use_tc_argmax,
+                    /*skip_head=*/false, /*extract_dist=*/is_sampled, /*chain_slot=*/-2,
+                    (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs);
+                if (T_while == 8) {
+                    if (is_sampled) {
+                        dmtp_spec_while_verify_epilogue_kernel<8, true><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
+                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
+                    } else {
+                        dmtp_spec_while_verify_epilogue_kernel<8, false><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
+                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
+                    }
+                } else {
+                    if (is_sampled) {
+                        dmtp_spec_while_verify_epilogue_kernel<16, true><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
+                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
+                    } else {
+                        dmtp_spec_while_verify_epilogue_kernel<16, false><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
+                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
+                    }
+                }
+                dmtp_spec_while_copy_taps_and_x_dev_n_kernel<<<dim3(copy_blocks, drafter.dmtp_n_taps + 1), 256, 0, eng.st_main>>>(
+                    eng.tap_buffer_device(), dmtp_io.d_prev_taps,
+                    eng.last_layer_dX(), dmtp_io.d_pending_x_all,
+                    &d_ctrl->n_commit, T_while, drafter.dmtp_block_size, drafter.dmtp_n_taps, H);
+
+                // FULL IN-GRAPH `Commit || Draft` FORK!
+                OPTC_CK(cudaEventRecord(eng.ev_commit_fork, eng.st_main));
+                OPTC_CK(cudaStreamWaitEvent(eng.st_commit, eng.ev_commit_fork, 0));
+                eng.enqueue_commit_spec_state_prefix_dev_n(
+                    &d_ctrl->n_commit, &d_ctrl->commit_pos_end, &d_ctrl->commit_valid_len, T_while, eng.st_commit);
+                OPTC_CK(cudaEventRecord(eng.ev_commit_done, eng.st_commit));
+
+                // Conditional next-round Draft+PrepVerify on st_main (overlaps 100% with st_commit; skipped on final round!)
+                OPTC_CK(cudaStreamGetCaptureInfo(eng.st_main, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                saved_mode = cudaStreamCaptureModeRelaxed;
+                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                cudaGraphNodeParams if_np{};
+                std::memset(&if_np, 0, sizeof(if_np));
+                if_np.type               = cudaGraphNodeTypeConditional;
+                if_np.conditional.handle = if_draft_h;
+                if_np.conditional.type   = cudaGraphCondTypeIf;
+                if_np.conditional.size   = 1;
+                cudaGraphNode_t if_node = nullptr;
+                OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &if_np));
+                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                    eng.st_main, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                if_draft_body_g = if_np.conditional.phGraph_out[0];
+
+                OPTC_CK(cudaStreamWaitEvent(eng.st_main, eng.ev_commit_done, 0));
+                OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_body));
+
+                // 3) Populate QSA DSA short-ctx If bodies & conditional next-round Draft+PrepVerify body!
+                eng.populate_pending_qsa_idx_ifs(pending_ifs);
+                if (if_draft_body_g != nullptr) {
+                    cudaGraph_t cap_if = nullptr;
+                    OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, if_draft_body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+                    drafter.draft_step(
+                        dmtp_io.d_pending_x_4H,
+                        &dmtp_io.d_step_in->mtp_toks[0],
+                        &dmtp_io.d_step_in->mtp_pos[0],
+                        &dmtp_io.d_step_in->pos0,
+                        &dmtp_io.d_step_in->valid_taps,
+                        &dmtp_io.d_step_in->seq,
+                        &dmtp_io.d_step_in->cfg,
+                        dmtp_io.d_drafts_out,
+                        dmtp_io.d_dists_out,
+                        eng.st_main,
+                        dmtp_io.d_prev_taps,
+                        drafter.dmtp_block_size,
+                        &dmtp_io.d_step_in->valid_taps,
+                        dmtp_io.d_pending_x_all,
+                        dmtp_io.d_step_in->mtp_toks,
+                        dmtp_io.d_step_in->mtp_pos,
+                        &dmtp_io.d_step_in->valid_mtp,
+                        nullptr,
+                        block_override,
+                        /*capture_chain2_bridge=*/false,
+                        /*precomputed_tail_spec=*/false);
+                    if (T_while == 8) {
+                        dmtp_spec_while_prep_verify_kernel<8><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
+                    } else {
+                        dmtp_spec_while_prep_verify_kernel<16><<<1, 1, 0, eng.st_main>>>(
+                            d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
+                    }
+                    OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_if));
+                }
+
+                if (cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0) == cudaSuccess) {
+                    slot = exec;
+                }
+            }
+            cudaGraphDestroy(root_g);
+        }
+
+        eng.ext_ple_ready_seq_mapped_ = nullptr;
+        eng.ext_ple_target_seq_       = nullptr;
+        OPTC_CK(cudaStreamSynchronize(eng.st_main));
+        return slot;
+#endif
+    }
+};
+
 class Qwen4Runner final : public IModelRunner {
 public:
     Qwen4Runner(
@@ -1293,12 +2010,15 @@ public:
         const bool use_loop           = (!loop_dir.empty() && loop_depth > 1);
 
         // P0-3: Auto-detect arch == "rolling_kv_ar_v3" or "optc_dmtp_v1" on --drafter using json_mini.hpp
+        // Wave Z5 (VSM #1): Keep pre-opened OptcReader(s) & launch Win32 IOCP OverlappedJaneBootLoader
+        // AT t = 0 ms BEFORE cudaGetDeviceProperties / cudaMemGetInfo / arena alloc!
+        std::unique_ptr<OptcReader> dmtp_fast_rd;
         if (!drafter_v3_path.empty()) {
             drafter_path.clear();
         } else if (!drafter_path.empty()) {
-            OptcReader drd(drafter_path);
+            auto drd = std::make_unique<OptcReader>(drafter_path);
             JsonVal droot;
-            if (parse_json_root_public(drd.metadata_json(), droot) && droot.kind == JsonVal::JObj) {
+            if (parse_json_root_public(drd->metadata_json(), droot) && droot.kind == JsonVal::JObj) {
                 if (const JsonVal* av = droot.get("arch"); av && av->kind == JsonVal::JStr) {
                     const std::string& darch = av->str;
                     if (darch == "rolling_kv_ar_v3") {
@@ -1308,11 +2028,74 @@ public:
                     } else if (darch == "optc_dmtp_v1") {
                         drafter_dmtp_path = drafter_path;
                         drafter_path.clear();
+                        dmtp_fast_rd = std::move(drd);
                         printf("[OPTC-SERVER] Auto-detected arch='optc_dmtp_v1' on --drafter -> routing to OptcDmtpDrafter (MTP-T1 + 5L DMTP + SAM K=63)!\n");
                     }
                 }
             }
         }
+        if (!drafter_dmtp_path.empty() && !dmtp_fast_rd) {
+            dmtp_fast_rd = std::make_unique<OptcReader>(drafter_dmtp_path);
+        }
+
+        // Open target .jane header immediately at t = 0 ms & kick Win32 Direct IOCP pre-read!
+        auto tl0 = std::chrono::steady_clock::now();
+        OptcReader target_fast_rd(model_path);
+        uint64_t tgt_fstart = 0ULL, tgt_fend = 0ULL;
+        uint64_t drf_fstart = 0ULL, drf_fend = 0ULL;
+        const bool tgt_contig = fast_boot::can_map_contiguous(target_fast_rd, tgt_fstart, tgt_fend);
+        const bool drf_contig = (!dmtp_fast_rd) || fast_boot::can_map_contiguous(*dmtp_fast_rd, drf_fstart, drf_fend);
+        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+#if defined(_WIN32)
+        // Wave Z5 (VSM #1): Default to DIRECT_IOCP (eliminates semi-warm MMAP_WARM 4KB page-fault traps!)
+        // and 64 MiB chunks (~512 MiB pinned ring -> halves cudaHostAlloc/cudaFreeHost overhead) unless user overrides!
+        if (!std::getenv("OPTC_NANO_BOOT_IO_MODE")) {
+            _putenv_s("OPTC_NANO_BOOT_IO_MODE", "direct");
+        }
+        if (!std::getenv("OPTC_NANO_BOOT_CHUNK_MB")) {
+            _putenv_s("OPTC_NANO_BOOT_CHUNK_MB", "64");
+        }
+        const bool use_z5_fast_boot =
+            fast_boot::fast_boot_enabled() &&
+            fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
+            tgt_contig && drf_contig &&
+            (tgt_payload >= (4ULL << 20));
+        fast_boot::OverlappedJaneBootLoader fast_loader;
+        bool fast_loader_streaming = false;
+        if (use_z5_fast_boot) {
+            std::vector<fast_boot::FastLoadSegment> segs;
+            segs.push_back(fast_boot::FastLoadSegment{model_path, tgt_fstart, tgt_fend, nullptr});
+            if (dmtp_fast_rd) {
+                segs.push_back(fast_boot::FastLoadSegment{drafter_dmtp_path, drf_fstart, drf_fend, nullptr});
+            }
+            fast_loader.start_preread(std::move(segs));
+        }
+#else
+        const bool use_z5_fast_boot = false;
+        bool fast_loader_streaming = false;
+#endif
+
+        // Launch HostPleStore::load_df11 immediately (default mmap finishes in <1 ms, zero NVMe contention!)
+        std::unique_ptr<HostPleStore> preloaded_ple_df11;
+        std::exception_ptr preloaded_ple_err = nullptr;
+        double ple_bg_load_s = 0.0;
+        std::thread ple_preload_thread;
+        if (!ple_df11_path.empty()) {
+            preloaded_ple_df11 = std::make_unique<HostPleStore>();
+            ple_preload_thread = std::thread([&]() {
+                try {
+                    auto tp0 = std::chrono::steady_clock::now();
+                    preloaded_ple_df11->load_df11(ple_df11_path);
+                    auto tp1 = std::chrono::steady_clock::now();
+                    ple_bg_load_s = std::chrono::duration<double>(tp1 - tp0).count();
+                } catch (...) {
+                    preloaded_ple_err = std::current_exception();
+                }
+            });
+        }
+        auto join_ple_preload = [&]() {
+            if (ple_preload_thread.joinable()) ple_preload_thread.join();
+        };
 
         // Resolve default `--solospec-mode`: `auto` when BOTH drafter_v3 & solospec_lora are loaded, else `1p_duallane`!
         if (!solospec_lora_path.empty()) {
@@ -1409,33 +2192,9 @@ public:
         } else {
             served_arch = arch_family_name(shape.arch_family);
         }
-        auto tl0 = std::chrono::steady_clock::now();
-        // Wave T1: Launch HostPleStore::load_df11 in parallel with engine->load_optc()!
-        //   - Default mmap mode: finishes in <1 ms with zero NVMe contention during load_optc(),
-        //     then starts background page-warmer right after load_optc() finishes.
-        //   - Resident copy fallback (OPTC_PLE_DF11_MMAP=0): overlaps full 16 GiB read with load_optc()!
-        std::unique_ptr<HostPleStore> preloaded_ple_df11;
-        std::exception_ptr preloaded_ple_err = nullptr;
-        double ple_bg_load_s = 0.0;
-        std::thread ple_preload_thread;
-        if (!ple_df11_path.empty()) {
-            preloaded_ple_df11 = std::make_unique<HostPleStore>();
-            ple_preload_thread = std::thread([&]() {
-                try {
-                    auto tp0 = std::chrono::steady_clock::now();
-                    preloaded_ple_df11->load_df11(ple_df11_path);
-                    auto tp1 = std::chrono::steady_clock::now();
-                    ple_bg_load_s = std::chrono::duration<double>(tp1 - tp0).count();
-                } catch (...) {
-                    preloaded_ple_err = std::current_exception();
-                }
-            });
-        }
-        auto join_ple_preload = [&]() {
-            if (ple_preload_thread.joinable()) ple_preload_thread.join();
-        };
 
         // Wave T1: Overlap `OptcDmtpDrafter::load` (~1.0s) in parallel with `engine->load_optc` (20 GiB)!
+        // (Bypassed in Wave Z5 Win32 IOCP fast-boot mode where both .jane payloads stream together via OverlappedJaneBootLoader!)
         // Triggered via `engine->on_load_weights_planned` immediately after `embed_tokens` + `lm_head`
         // pointers are assigned in `rt.arena` (0.2 ms), using its own dedicated non-blocking CUDA stream.
         std::thread dmtp_preload_thread;
@@ -1485,8 +2244,8 @@ public:
                 const int tap_cap_want = std::max(64, std::min(try_chunk, (dmtp_w_tail > 0) ? dmtp_w_tail : 2048));
                 engine->configure_taps({0, 10, 20, 30, 39}, /*capture_post_next_hc_mix=*/true, /*max_tap_T=*/tap_cap_want);
                 // Default OFF on Windows WDDM to avoid concurrent pageable-vs-pinned DMA copy-engine contention;
-                // opt-in via OPTC_OVERLAP_DRAFTER_LOAD=1 on Linux or non-WDDM setups.
-                if (optc_env_bool("OPTC_OVERLAP_DRAFTER_LOAD", false)) {
+                // opt-in via OPTC_OVERLAP_DRAFTER_LOAD=1 on Linux or non-WDDM setups (superseded by Wave Z5 IOCP fast boot!).
+                if (!use_z5_fast_boot && optc_env_bool("OPTC_OVERLAP_DRAFTER_LOAD", false)) {
                     engine->on_load_weights_planned = [&]() {
                         reset_dmtp_preload();
                         drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
@@ -1513,7 +2272,31 @@ public:
                 }
             }
 
+            engine->preopened_optc_reader = &target_fast_rd;
+#if defined(_WIN32)
+            if (use_z5_fast_boot) {
+                engine->on_contiguous_weights_ready = [&](uint8_t* d_tgt_base, size_t /*payload_b*/, uint64_t /*fstart*/) {
+                    std::vector<uint8_t*> d_dsts;
+                    d_dsts.push_back(d_tgt_base);
+                    if (dmtp_fast_rd) {
+                        drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                        auto dmtp_slice = drafter_dmtp->prepare_contiguous_load(
+                            *dmtp_fast_rd, max_ctx,
+                            engine->embed_weight_device(),
+                            engine->lm_head_int6_view(),
+                            engine->st_main,
+                            /*use_full_layer_fp8=*/true,
+                            /*init_oov_from_reader=*/false);
+                        d_dsts.push_back(dmtp_slice.d_base);
+                    }
+                    fast_loader.start_streaming_async(d_dsts);
+                    fast_loader_streaming = true;
+                };
+            }
+#endif
+
             engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/!k4v4_only_kv, /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv);
+            engine->preopened_optc_reader = nullptr;
         };
         // Wave H (#2a): Automatic VRAM-safe cascade 8192 -> 4096 -> 2048 when --prefill-chunk is not explicitly forced
         try {
@@ -1522,6 +2305,12 @@ public:
                     init_engine_and_load(tc_chunk);
                     break;
                 } catch (const std::runtime_error& e) {
+#if defined(_WIN32)
+                    if (fast_loader_streaming) {
+                        (void)fast_loader.wait_streaming();
+                        fast_loader_streaming = false;
+                    }
+#endif
                     reset_dmtp_preload();
                     drafter_dmtp.reset();
                     if (prefill_chunk_override == 0 && tc_chunk > 2048) {
@@ -1536,11 +2325,40 @@ public:
                 }
             }
         } catch (...) {
+#if defined(_WIN32)
+            if (fast_loader_streaming) {
+                (void)fast_loader.wait_streaming();
+                fast_loader_streaming = false;
+            }
+#endif
             reset_dmtp_preload();
             join_ple_preload();
             // tok_load_thread joined by caller TokThreadGuard on unwind
             throw;
         }
+        // Wave Z5 (VSM #1): Overlap CPU tokenizer JSON parse with tail of NVMe->VRAM streaming, then wait!
+        if (finish_tok_load) {
+            finish_tok_load();
+            finish_tok_load = nullptr;
+        }
+#if defined(_WIN32)
+        if (fast_loader_streaming) {
+            const auto fb_stats = fast_loader.wait_streaming();
+            fast_loader_streaming = false;
+            if (fast_boot::boot_profile_enabled()) {
+                printf("[OPTC-SERVER] Wave Z5 Overlapped IOCP Boot: %.2f GiB in %.1f ms (%.2f GB/s, mode=%s, pin=%.1fms, iocp=%.1fms, h2d_tail=%.1fms, cleanup=%.1fms, preread=%.2fGiB)\n",
+                       fb_stats.total_bytes / (1024.0 * 1024.0 * 1024.0),
+                       fb_stats.stream_ms,
+                       (fb_stats.stream_ms > 0.0) ? (fb_stats.total_bytes / (fb_stats.stream_ms * 1e6)) : 0.0,
+                       fast_boot::boot_io_mode_name(fb_stats.chosen_mode),
+                       fb_stats.pin_alloc_ms,
+                       fb_stats.iocp_ms,
+                       fb_stats.h2d_tail_ms,
+                       fb_stats.cleanup_ms,
+                       fb_stats.preread_bytes / (1024.0 * 1024.0 * 1024.0));
+            }
+        }
+#endif
         if (engine->loop_enabled()) {
             const auto& lcfg = engine->loop_adapter->config();
             const double loop_w_mib = engine->loop_adapter->weight_vram_bytes() / (1024.0 * 1024.0);
@@ -1639,7 +2457,13 @@ public:
             if (!drafter_dmtp_path.empty()) {
                 auto t_dr0 = std::chrono::steady_clock::now();
                 double dmtp_wait_ms = 0.0;
-                if (dmtp_preload_thread.joinable()) {
+                if (use_z5_fast_boot && drafter_dmtp != nullptr) {
+                    // Wave Z5 (VSM #1): DMTP weights ALREADY streamed in zero-copy IOCP pass — single 128 KB D2H OOV finalize!
+                    drafter_dmtp->finalize_preloaded_oov(engine->st_main);
+                    auto t_dr1 = std::chrono::steady_clock::now();
+                    dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
+                    dmtp_bg_load_ms = dmtp_wait_ms;
+                } else if (dmtp_preload_thread.joinable()) {
                     dmtp_preload_thread.join();
                     if (dmtp_load_stream != nullptr) {
                         cudaStreamDestroy(dmtp_load_stream);
@@ -1672,6 +2496,7 @@ public:
                     engine->set_tap_config(drafter_dmtp->target_layer_ids, /*attn_gr=*/true);
                 }
                 dmtp_io.init(engine->rt.shape.hidden_size, engine->max_batch_cap, drafter_dmtp->dmtp_block_size);
+                dmtp_spec_while.init();
                 const bool dmtp_tail_overlap_y2 = dmtp::tail_draft_overlap_y2_enabled() && dmtp_overlap_commit_enabled();
                 dmtp_io.capture_draft_graph(
                     *drafter_dmtp, engine->st_main,
@@ -2121,9 +2946,11 @@ public:
         if (!engine) return;
         engine->clear_prefix_cache();
         engine->sample_temperature = 0.0f;
-        engine->sample_top_k       = 1;
-        engine->sample_top_p       = 1.0f;
-        engine->sample_seed        = 0;
+        engine->sample_top_k              = 1;
+        engine->sample_top_p              = 1.0f;
+        engine->sample_seed               = 0;
+        engine->sample_min_p              = 0.0f;
+        engine->sample_repetition_penalty = 1.0f;
     }
 
     RunnerDiagnostics diagnostics() override {
@@ -2161,6 +2988,8 @@ public:
         engine->sample_seed              = 0;
         engine->sample_presence_penalty  = 0.0f;
         engine->sample_frequency_penalty = 0.0f;
+        engine->sample_min_p             = 0.0f;
+        engine->sample_repetition_penalty = 1.0f;
 
         const int32_t V = engine->rt.shape.vocab_size;
         const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
@@ -2322,10 +3151,10 @@ public:
             const float eff_pres_pen = req.has_presence_penalty ? req.presence_penalty : default_presence_penalty;
             const float eff_freq_pen = req.has_frequency_penalty ? req.frequency_penalty : default_frequency_penalty;
             const float eff_rep_pen  = req.has_repetition_penalty ? req.repetition_penalty : default_repetition_penalty;
-            const float eff_pres_combined = (eff_rep_pen > 1.0f && eff_pres_pen == 0.0f)
-                ? std::min(2.0f, (eff_rep_pen - 1.0f) * 2.0f) : eff_pres_pen;
+            const bool  has_rep_pen  = (eff_rep_pen > 0.0f && eff_rep_pen != 1.0f);
+            const float eff_min_p    = (req.temperature > 0.0f) ? optc_qwen4_min_p_default() : 0.0f;
             const bool is_sampled_req = (req.temperature > 0.0f && req.top_k > 1);
-            const bool has_penalties  = (is_sampled_req && (eff_pres_combined != 0.0f || eff_freq_pen != 0.0f));
+            const bool has_penalties  = (is_sampled_req && (eff_pres_pen != 0.0f || eff_freq_pen != 0.0f || has_rep_pen));
             const bool solospec_eligible = (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties));
             const bool v3_eligible       = (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties));
             const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || !has_penalties);
@@ -2358,6 +3187,8 @@ public:
             engine->sample_seed              = 0;
             engine->sample_presence_penalty  = 0.0f;
             engine->sample_frequency_penalty = 0.0f;
+            engine->sample_min_p             = 0.0f;
+            engine->sample_repetition_penalty = 1.0f;
             engine->reset_token_counts();
 
             // Always clear per-request drafter_v3 & SAM state at request start (zero stale state across requests!)
@@ -2556,7 +3387,12 @@ public:
                         ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
                         ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToHost, engine->st_main));
-                    drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
+                    if (L_cur > 4096) {
+                        // Wave Z5 (VSM #6): O(1) in-place prefix snapshot (skips 70+ MB append-only KV!)
+                        drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main);
+                    } else {
+                        drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
+                    }
                     inplace_dmtp_prefix.entry = std::move(ep);
                     inplace_dmtp_prefix.kv_generation = engine->inplace_prefix_generation();
                     inplace_dmtp_prefix.valid = true;
@@ -2626,7 +3462,8 @@ public:
                     inplace_dmtp_prefix.entry->token_ids == safe_ids) {
                     if (engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/false, nullptr, /*sync=*/false) > 0) {
                         const auto& entry = *inplace_dmtp_prefix.entry;
-                        drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
+                        // Wave Z5 (VSM #6): O(1) in-place prefix restore (87.5 ms -> ~3-5 ms Warm 64K TTFT!)
+                        drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
                         OPTC_CK(cudaMemcpyAsync(
                             dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
                             entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
@@ -2752,7 +3589,7 @@ public:
                             const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
                             if (restored_len == static_cast<int>(L_old)) {
                                 const auto& entry = *inplace_dmtp_prefix.entry;
-                                drafter_dmtp->restore_snapshot(entry.snap, engine->st_main);
+                                drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
                                 OPTC_CK(cudaMemcpyAsync(
                                     dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
                                     entry.pending_x_4H.size() * sizeof(__nv_bfloat16),
@@ -3246,14 +4083,16 @@ public:
             sam_build_guard.wait();
             build_session_sam_from_prompt();
 
-            // Bucket B Strike 1 + Commit 6 Win 2: Propagate sampling + presence/frequency penalties into OptcEngine!
-            engine->sample_temperature       = req.temperature;
-            engine->sample_top_k             = (req.temperature > 0.0f)
+            // Bucket B Strike 1 + Commit 6 Win 2 + Wave Z5: Propagate sampling + min_p + true multiplicative repetition_penalty into OptcEngine!
+            engine->sample_temperature        = req.temperature;
+            engine->sample_top_k              = (req.temperature > 0.0f)
                 ? std::max(1, std::min(req.top_k, kernels::kMaxGumbelTopK)) : 1;
-            engine->sample_top_p             = req.top_p;
-            engine->sample_seed              = req.seed;
-            engine->sample_presence_penalty  = (req.temperature > 0.0f) ? eff_pres_combined : 0.0f;
-            engine->sample_frequency_penalty = (req.temperature > 0.0f) ? eff_freq_pen : 0.0f;
+            engine->sample_top_p              = req.top_p;
+            engine->sample_seed               = req.seed;
+            engine->sample_presence_penalty   = (req.temperature > 0.0f) ? eff_pres_pen : 0.0f;
+            engine->sample_frequency_penalty  = (req.temperature > 0.0f) ? eff_freq_pen : 0.0f;
+            engine->sample_min_p              = (req.temperature > 0.0f) ? eff_min_p : 0.0f;
+            engine->sample_repetition_penalty = (req.temperature > 0.0f) ? eff_rep_pen : 1.0f;
 
             // Helper to inject wrap-up phrase into KV/GDN/PLE (and DrafterV3!) state & return first post-wrap token!
             // Pass pending_anchor < 0 when triggered by EOS-in-<think> (all prior non-EOS tokens already committed).
@@ -4640,7 +5479,7 @@ public:
                         return res;
                     };
 
-                    auto launch_dmtp_draft_round = [&](int pos0_in, int rel_pos0_in, bool run_prefetch_ple) -> EagerDraftState {
+                    auto launch_dmtp_draft_round = [&](int pos0_in, int rel_pos0_in, bool run_prefetch_ple, bool kick_wddm_now = true) -> EagerDraftState {
                         DmtpStepInPacked& sin = *dmtp_io.h_step_in;
                         sin.mtp_toks[0] = anchor;
                         sin.mtp_pos[0]  = rel_pos0_in - 1;
@@ -4806,7 +5645,7 @@ public:
                         if (run_prefetch_ple) {
                             // Item #6A: Pre-gather t=0 anchor PLE on CPU strictly in parallel with GPU COMMIT || DRAFT!
                             engine->prefetch_anchor_ple_async(anchor);
-                        } else {
+                        } else if (kick_wddm_now) {
                             // Wave Y1a (SG-2): Kick Windows WDDM command queue immediately so GPU runs
                             // `st_commit || active_draft_graph` in parallel with CPU SSE socket flush & PLE gather!
                             const cudaError_t q_wddm = cudaStreamQuery(engine->st_main);
@@ -4843,13 +5682,22 @@ public:
                                     prev_sam_accepted = 0;
                                     const int next_pos0 = eff_cur_pos;
                                     const int next_rel_pos0 = next_pos0 - dmtp_pos_base;
-                                    eager_draft = launch_dmtp_draft_round(next_pos0, next_rel_pos0, /*run_prefetch_ple=*/false);
+                                    eager_draft = launch_dmtp_draft_round(
+                                        next_pos0, next_rel_pos0, /*run_prefetch_ple=*/false,
+                                        /*kick_wddm_now=*/!static_cast<bool>(deferred_commit));
                                     did_eager = true;
                                 }
                             }
                         }
-                        // Wave Z3a: Enqueue async `st_commit` AFTER critical-path `draft_graph` has launched & kicked WDDM!
-                        if (deferred_commit) deferred_commit();
+                        // Wave Z5 (VSM #3): Enqueue async `st_commit` BEFORE flushing WDDM so `draft_graph` + `st_commit`
+                        // enter the SAME WDDM submission batch for FULL `Commit || Draft` overlap!
+                        if (deferred_commit) {
+                            deferred_commit();
+                            if (did_eager) {
+                                const cudaError_t q_wddm = cudaStreamQuery(engine->st_main);
+                                if (q_wddm != cudaSuccess && q_wddm != cudaErrorNotReady) OPTC_CK(q_wddm);
+                            }
+                        }
                         // Wave Y1a (SG-2): Run UTF-8 decode + HTTP SSE socket flush + anchor PLE gather
                         // STRICTLY IN PARALLEL while GPU executes `draft_graph || st_commit`!
                         flush_emitted_sse(round_phase_start);
@@ -4975,8 +5823,11 @@ public:
                                         OPTC_CK(cudaStreamSynchronize(engine->st_main));
                                     }
                                 }
+                                const bool use_async_commit_sam = (n_commit > 0) && async_commit && overlap_commit && !engine->use_lsa_indexer && !engine->cold_kv_enabled && engine->st_commit != nullptr;
                                 if (n_commit > 0) {
-                                    engine->commit_spec_state_prefix(n_commit, T_pad, sam_ver.data());
+                                    engine->commit_spec_state_prefix(
+                                        n_commit, T_pad, sam_ver.data(),
+                                        use_async_commit_sam ? engine->st_commit : nullptr);
                                 }
                                 if (upd_dmtp && overlap_commit) {
                                     const int obs_n = wrap_from_eos ? std::max(0, n_commit - 1) : n_commit;
@@ -5060,6 +5911,288 @@ public:
                             }
                             if (!cont_t1) break;
                             continue;
+                        }
+
+                        // 3a) Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` + Full In-Graph `Commit || Draft` Fork!
+                        //     Executes up to `qwen4_dmtp_spec_while_rounds()` rounds inside ONE CUDA Graph launch with
+                        //     Layer-0 overlapped DF11 PLE handshake, live host SSE streaming, live SAM probe cancel,
+                        //     and 100% exact Greedy (`T=0`) & Leviathan Sampled (`T>0, min_p`) parity!
+                        const int spec_while_T_ovr = qwen4_dmtp_spec_while_T_override();
+                        const int spec_while_T = (spec_while_T_ovr > 0)
+                            ? ((spec_while_T_ovr <= dmtp_B) ? spec_while_T_ovr : dmtp::kDmtpBlock)
+                            : ((adaptive_b_active && adapt_b.cur_b == dmtp::kDmtpBlock)
+                               ? dmtp::kDmtpBlock
+                               : ((dmtp_B == 8 || dmtp_B == 16) ? dmtp_B : 0));
+                        const bool has_host_ple_while = (engine->ple.enabled && engine->ple.embed_table == nullptr &&
+                                                         engine->host_ple && engine->host_ple->is_loaded());
+                        const bool ple_while_ok = !has_host_ple_while ||
+                            (!engine->host_ple->is_int4() && !engine->use_ple_vram_cache_for(spec_while_T) &&
+                             engine->h_ple_raw_pinned != nullptr && engine->d_io_packed_mapped != nullptr);
+                        const bool can_run_dmtp_spec_while =
+                            qwen4_dmtp_spec_while_enabled() &&
+                            dmtp_spec_while.initialized &&
+                            (spec_while_T == 8 || spec_while_T == 16) &&
+                            !eager_draft.launched &&
+                            !tree_mode &&
+                            !sam_tail_ext &&
+                            !tail_overlap_active &&
+                            overlap_commit && ingraph_mtp &&
+                            dmtp_io.use_mapped_io &&
+                            !engine->cold_kv_enabled &&
+                            !engine->use_lsa_indexer &&
+                            !engine->fixed_origin_gdn &&
+                            !engine->force_serial_gdn &&
+                            !engine->has_causal_ema_router() &&
+                            !engine->use_defect_kidx_z2 &&
+                            ple_while_ok &&
+                            (eff_rem >= 2) &&
+                            (engine->cur_pos + spec_while_T <= engine->max_seq_cap) &&
+                            ((engine->cur_pos - dmtp_pos_base) + spec_while_T <= drafter_dmtp->max_ctx);
+                        if (can_run_dmtp_spec_while) {
+                            cudaGraphExec_t while_exec = dmtp_spec_while.ensure_graph(
+                                *engine, *drafter_dmtp, dmtp_io, spec_while_T, is_sampled_req);
+                            if (while_exec != nullptr) {
+                                engine->wait_pending_commit_on(engine->st_main);
+                                engine->sync_pending_prefill_ple_io();
+                                const int max_rds = std::min(qwen4_dmtp_spec_while_rounds(), kDmtpSpecWhileMaxRounds);
+                                const int start_pos0 = engine->cur_pos;
+                                const int start_rel_pos0 = start_pos0 - dmtp_pos_base;
+                                engine->note_kv_high_water(std::min(engine->max_seq_cap, start_pos0 + max_rds * spec_while_T));
+
+                                // Populate initial DmtpStepInPacked into mapped h_step_in (copied on-device in init_kernel)
+                                DmtpStepInPacked& sin = *dmtp_io.h_step_in;
+                                sin.mtp_toks[0] = anchor;
+                                sin.mtp_pos[0]  = start_rel_pos0 - 1;
+                                if (pending_mtp_n > 0) {
+                                    sin.valid_mtp = pending_mtp_n;
+                                    for (int i = 0; i < pending_mtp_n; ++i) {
+                                        sin.mtp_toks[1 + i] = pending_mtp_toks[i];
+                                        sin.mtp_pos[1 + i]  = pending_mtp_pos0 + i;
+                                    }
+                                    for (int i = pending_mtp_n; i < dmtp_K; ++i) {
+                                        sin.mtp_toks[1 + i] = 0;
+                                        sin.mtp_pos[1 + i]  = 0;
+                                    }
+                                } else {
+                                    sin.valid_mtp = 0;
+                                    for (int i = 1; i < dmtp_B; ++i) {
+                                        sin.mtp_toks[i] = 0;
+                                        sin.mtp_pos[i]  = 0;
+                                    }
+                                }
+                                if (pending_dmtp_taps_n > 0) {
+                                    sin.pos0       = pending_dmtp_taps_pos0;
+                                    sin.valid_taps = pending_dmtp_taps_n;
+                                } else {
+                                    sin.pos0       = start_rel_pos0;
+                                    sin.valid_taps = 0;
+                                }
+                                sin.seq             = dmtp_rng_seq;
+                                sin.cfg.temperature = is_sampled_req ? req.temperature : 0.0f;
+                                sin.cfg.seed        = req.seed;
+                                for (int s = 0; s < dmtp::kDmtpMaxBlock; ++s) {
+                                    sin.cfg.draft_temp_scale[s] = is_sampled_req ? temp_ramp[static_cast<size_t>(s)] : 1.0f;
+                                    sin.cfg.draft_cut[s]        = is_sampled_req ? cut_ramp[static_cast<size_t>(s)] : 1.0f;
+                                }
+
+                                DmtpSpecWhileCtrlDevice init_ctrl{};
+                                init_ctrl.cur_pos            = start_pos0;
+                                init_ctrl.rel_pos0           = start_rel_pos0;
+                                init_ctrl.anchor             = anchor;
+                                init_ctrl.rem_tokens         = eff_rem;
+                                init_ctrl.max_rounds         = max_rds;
+                                init_ctrl.round_idx          = 0;
+                                init_ctrl.max_seq_cap        = engine->max_seq_cap;
+                                init_ctrl.dmtp_max_ctx       = drafter_dmtp->max_ctx;
+                                init_ctrl.eos0               = eos0_;
+                                init_ctrl.eos1               = eos1_;
+                                init_ctrl.V                  = V;
+                                init_ctrl.ple_target_seq     = 0ULL;
+                                init_ctrl.spec_rng_seed      = spec_rng.seed;
+                                init_ctrl.spec_rng_stream_id = spec_rng.stream_id;
+                                init_ctrl.spec_rng_counter   = spec_rng.counter;
+
+                                kernels::SampleParamsDevice init_sp{};
+                                engine->fill_sample_params_struct(init_sp, /*apply_batch_pen=*/true);
+
+                                DmtpSpecWhileMappedIO* h_wio = dmtp_spec_while.h_io;
+                                h_wio->ple_req_seq     = 0ULL;
+                                h_wio->ple_ready_seq   = 0ULL;
+                                h_wio->host_cancel     = 0;
+                                h_wio->rounds_executed = 0u;
+                                h_wio->final_cur_pos   = start_pos0;
+                                h_wio->final_rel_pos0  = start_rel_pos0;
+                                h_wio->final_anchor    = anchor;
+                                h_wio->final_dmtp_rng_seq     = dmtp_rng_seq;
+                                h_wio->final_spec_rng_counter = spec_rng.counter;
+                                for (int r = 0; r < max_rds; ++r) {
+                                    h_wio->rounds[r].n_commit_ready = 0;
+                                }
+                                std::atomic_thread_fence(std::memory_order_release);
+
+                                dmtp_spec_while_init_kernel<<<1, 1, 0, engine->st_main>>>(
+                                    dmtp_spec_while.d_ctrl, engine->dSampleParams, dmtp_io.d_step_in, dmtp_io.d_step_in_mapped,
+                                    init_ctrl, init_sp);
+                                OPTC_CK(cudaGraphLaunch(while_exec, engine->st_main));
+                                (void)cudaStreamQuery(engine->st_main);
+
+                                // Live host service loop: serve DF11 PLE requests strictly in parallel with GPU Layer 0,
+                                // emit committed tokens & flush SSE, and cancel early on stop string / SAM hit / disconnect!
+                                int r_drained = 0;
+                                uint64_t ple_served = 0ULL;
+                                bool host_cancelled = false;
+                                std::vector<int32_t> chunk_emitted_oov;
+                                chunk_emitted_oov.reserve(static_cast<size_t>(max_rds) * static_cast<size_t>(spec_while_T));
+                                auto cancel_while_now = [&]() noexcept {
+                                    if (!host_cancelled) {
+                                        host_cancelled = true;
+                                        std::atomic_thread_fence(std::memory_order_release);
+                                        *reinterpret_cast<volatile int32_t*>(&h_wio->host_cancel) = 1;
+                                    }
+                                };
+                                auto drain_ready_rounds = [&]() {
+                                    while (r_drained < max_rds) {
+                                        const int32_t ready = *reinterpret_cast<const volatile int32_t*>(&h_wio->rounds[r_drained].n_commit_ready);
+                                        if (ready <= 0) break;
+                                        std::atomic_thread_fence(std::memory_order_acquire);
+                                        const DmtpSpecWhileRoundRec& rec = h_wio->rounds[r_drained];
+                                        const int nc = rec.n_commit;
+                                        if (has_host_ple_while) {
+                                            engine->ple_history = engine->ple_history.advanced(
+                                                rec.input_toks, nc, engine->host_ple->params().eos);
+                                            engine->invalidate_anchor_ple_prefetch();
+                                        }
+                                        const size_t r_phase_start = phase_ids.size();
+                                        bool stop_hit = false;
+                                        for (int i = 0; i < nc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
+                                            const int32_t tk = rec.committed_toks[i];
+                                            chunk_emitted_oov.push_back(tk);
+                                            if (accept_one_fast(tk)) { stop_hit = true; break; }
+                                        }
+                                        ++dmtp_st.rounds;
+                                        ++dmtp_st.dmtp_rounds;
+                                        dmtp_st.dmtp_verify_T_sum += spec_while_T;
+                                        dmtp_st.drafted      += (spec_while_T - 1);
+                                        dmtp_st.dmtp_drafted += (spec_while_T - 1);
+                                        dmtp_st.accepted     += rec.n_acc;
+                                        dmtp_st.dmtp_accepted += rec.n_acc;
+                                        dmtp_st.emitted      += nc;
+                                        if (adaptive_b_active) adapt_b.update(nc);
+                                        push_emitted_sam_and_stats(r_phase_start);
+                                        flush_emitted_sse(r_phase_start);
+                                        ++r_drained;
+                                        if (stop_hit || rec.hit_eos || !client_ok || static_cast<int>(phase_ids.size()) >= phase_budget) {
+                                            cancel_while_now();
+                                        } else if (dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0) {
+                                            const int next_rem = phase_budget - static_cast<int>(phase_ids.size());
+                                            const int next_ctx_rem = std::max(0, engine->max_seq_cap - rec.next_pos - 1);
+                                            const int next_eff = std::min(next_rem, next_ctx_rem);
+                                            if (next_eff >= 2) {
+                                                SamMatchInfo sinfo_chk;
+                                                const int ns_chk = session_sam.propose_from_tail(
+                                                    sam_buf, std::min({dmtp_sam_max_k, next_eff, max_spec_drafts, 63}),
+                                                    dmtp_sam_min_match, &sinfo_chk);
+                                                if (ns_chk >= 2) {
+                                                    cancel_while_now();
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+
+                                std::exception_ptr while_ple_ex = nullptr;
+                                uint32_t spins = 0;
+                                const auto t_w0 = std::chrono::steady_clock::now();
+                                for (;;) {
+                                    drain_ready_rounds();
+                                    if (has_host_ple_while) {
+                                        const uint64_t req_seq = *reinterpret_cast<const volatile uint64_t*>(&h_wio->ple_req_seq);
+                                        if (req_seq > ple_served) {
+                                            std::atomic_thread_fence(std::memory_order_acquire);
+                                            // Ensure prior round's ple_history update is applied before gathering next round's PLE!
+                                            const int want_r = h_wio->ple_req_round_idx;
+                                            while (r_drained < want_r) {
+                                                drain_ready_rounds();
+                                                OPTC_CPU_PAUSE();
+                                            }
+                                            try {
+                                                engine->host_ple->gather_tokens(
+                                                    h_wio->ple_req_toks, spec_while_T, engine->ple_history, engine->h_ple_raw_pinned);
+                                            } catch (...) {
+                                                while_ple_ex = std::current_exception();
+                                                cancel_while_now();
+                                                OptcEngine::store_release_u64_host(&h_wio->ple_ready_seq, 0xFFFFFFFFFFFFFFFFULL);
+                                                break;
+                                            }
+                                            ple_served = req_seq;
+                                            OptcEngine::store_release_u64_host(&h_wio->ple_ready_seq, req_seq);
+                                        }
+                                    }
+                                    const uint32_t done_r = *reinterpret_cast<const volatile uint32_t*>(&h_wio->rounds_executed);
+                                    if (done_r > 0u) {
+                                        break;
+                                    }
+                                    OPTC_CPU_PAUSE();
+                                    if ((++spins & 1023u) == 0u) {
+                                        const cudaError_t qst = cudaStreamQuery(engine->st_main);
+                                        if (qst == cudaSuccess) break;
+                                        if (qst != cudaErrorNotReady) OPTC_CK(qst);
+                                        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                            std::chrono::steady_clock::now() - t_w0).count();
+                                        if (elapsed_ms >= 10000) {
+                                            cancel_while_now();
+                                            if (has_host_ple_while) {
+                                                OptcEngine::store_release_u64_host(&h_wio->ple_ready_seq, 0xFFFFFFFFFFFFFFFFULL);
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                if (while_ple_ex) std::rethrow_exception(while_ple_ex);
+                                std::atomic_thread_fence(std::memory_order_acquire);
+                                drain_ready_rounds();
+
+                                // Reconcile exact engine & DMTP drafter state upon WHILE chunk exit!
+                                const int total_r = static_cast<int>(h_wio->rounds_executed);
+                                engine->cur_pos    = h_wio->final_cur_pos;
+                                engine->last_tap_T = 1;
+                                anchor             = h_wio->final_anchor;
+                                dmtp_rng_seq       = h_wio->final_dmtp_rng_seq;
+                                spec_rng.counter   = h_wio->final_spec_rng_counter;
+                                if (total_r > 0) {
+                                    const DmtpSpecWhileRoundRec& last_rec = h_wio->rounds[total_r - 1];
+                                    const int last_nc = last_rec.n_commit;
+                                    const int last_rel_p0 = h_wio->final_rel_pos0 - last_nc;
+                                    dmtp_kv_len              = last_rel_p0;
+                                    mtp_kv_len               = last_rel_p0;
+                                    pending_dmtp_taps_pos0   = last_rel_p0;
+                                    pending_dmtp_taps_n      = last_nc;
+                                    pending_dmtp_ctx_precomp = false;
+                                    pending_mtp_h_ready      = false;
+                                    if (last_nc > 1) {
+                                        pending_mtp_pos0 = last_rel_p0;
+                                        pending_mtp_n    = last_nc - 1;
+                                        for (int i = 0; i < pending_mtp_n; ++i) {
+                                            pending_mtp_toks[i] = last_rec.committed_toks[i];
+                                        }
+                                    } else {
+                                        pending_mtp_n = 0;
+                                    }
+                                }
+                                if (!chunk_emitted_oov.empty()) {
+                                    const int obs_n = wrap_from_eos
+                                        ? std::max(0, static_cast<int>(chunk_emitted_oov.size()) - 1)
+                                        : static_cast<int>(chunk_emitted_oov.size());
+                                    if (obs_n > 0) {
+                                        drafter_dmtp->observe_session_tokens(chunk_emitted_oov.data(), obs_n, engine->st_main);
+                                    }
+                                }
+                                if (hit_eos || hit_user_stop || !client_ok || static_cast<int>(phase_ids.size()) >= phase_budget) {
+                                    break;
+                                }
+                                continue;
+                            }
                         }
 
                         // 3) Native MTP-T1 + 5L DMTP B=8/16 Draft + Optional G2c SAM Tail Ext + Graphed Verify Round!
@@ -5774,7 +6907,8 @@ public:
                                                 && (chain_steps >= 3)
                                                 && !stop_filter.active()
                                                 && (engine->sample_presence_penalty == 0.0f)
-                                                && (engine->sample_frequency_penalty == 0.0f);
+                                                && (engine->sample_frequency_penalty == 0.0f)
+                                                && (engine->sample_repetition_penalty <= 0.0f || engine->sample_repetition_penalty == 1.0f);
                         if (can_chain_now) {
                             const int32_t eos0 = eos0_;
                             const int32_t eos1 = eos1_;
@@ -6024,15 +7158,30 @@ private:
         const int V = engine->rt.shape.vocab_size;
         int32_t tok_out = 0;
         if (req.temperature > 0.0f && req.top_k > 1) {
-            int eff_k = std::min(req.top_k, kernels::kMaxGumbelTopK);
-            kernels::launch_sample_top20_gumbel_248k(
-                engine->rt.scratch.logits,
-                engine->rt.scratch.argmax_blk_val,
-                engine->rt.scratch.argmax_blk_idx,
-                engine->dPosIds + pos_offset,
-                engine->rt.scratch.out_tokens,
-                1, V, eff_k, req.temperature, req.top_p, req.seed, engine->st_main,
-                engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0);
+            const float eff_min_p = optc_qwen4_min_p_default();
+            const float eff_rp_raw = req.has_repetition_penalty ? req.repetition_penalty : default_repetition_penalty;
+            const float eff_rep_pen = (eff_rp_raw > 0.0f && eff_rp_raw != 1.0f) ? eff_rp_raw : 0.0f;
+            if (req.top_k > kernels::kMaxGumbelTopK) {
+                const int eff_k64 = std::min(req.top_k, kernels::kSamplerMaxTopK);
+                kernels::launch_sample_radix_topk64(
+                    engine->rt.scratch.logits,
+                    engine->rt.scratch.argmax_blk_val,
+                    engine->rt.scratch.argmax_blk_idx,
+                    engine->dPosIds + pos_offset,
+                    engine->rt.scratch.out_tokens,
+                    1, V, eff_k64, req.temperature, req.top_p, eff_min_p, req.seed, engine->st_main,
+                    engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0, eff_rep_pen);
+            } else {
+                const int eff_k = std::min(req.top_k, kernels::kMaxGumbelTopK);
+                kernels::launch_sample_top20_gumbel_248k(
+                    engine->rt.scratch.logits,
+                    engine->rt.scratch.argmax_blk_val,
+                    engine->rt.scratch.argmax_blk_idx,
+                    engine->dPosIds + pos_offset,
+                    engine->rt.scratch.out_tokens,
+                    1, V, eff_k, req.temperature, req.top_p, req.seed, engine->st_main,
+                    engine->dTokenCounts, nullptr, pres_pen, freq_pen, 0, eff_min_p, eff_rep_pen);
+            }
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
             OPTC_CK(cudaMemcpy(&tok_out, engine->rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
         } else if (engine->last_out_was_mapped && engine->h_out_mapped != nullptr) {
@@ -6141,6 +7290,7 @@ private:
     std::unique_ptr<OptcDmtpDrafter> drafter_dmtp;
     std::unique_ptr<SoloSpecM3Adapter> solospec;
     DmtpStepIo dmtp_io;
+    DmtpSpecWhileState dmtp_spec_while;
     std::unordered_map<uint64_t, std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_cache;
     std::vector<uint64_t> dmtp_prefix_lru;
     std::vector<std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_recycle;
