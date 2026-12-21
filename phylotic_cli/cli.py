@@ -97,14 +97,14 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         aliases=("muse-glimmer", "muse", "muse-glimmer-30b", "muse-glimmer-1.5-30b"),
         variants={
             "default": ModelVariantSpec(
-                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-Phylotic",
+                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL",
                 model_file="muse-glimmer-1.5-30b-nvfp4.jane",
                 drafter_file="muse-glimmer-1.5-30b-nvfp4-dflash2.jane",
                 tokenizer_file="tokenizer.json",
             ),
             "uncensored": ModelVariantSpec(
-                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-Uncensored-Phylotic",
-                model_file="muse-glimmer-1.5-30b-uncensored-nvfp4.jane",
+                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored",
+                model_file="muse-glimmer-1.5-30b-nvfp4-uncensored.jane",
                 drafter_file="muse-glimmer-1.5-30b-nvfp4-dflash2.jane",
                 tokenizer_file="tokenizer.json",
             ),
@@ -115,7 +115,7 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         supports_sam=True,
         sam_max_k=63,
         drafter_label="Tree-DFlash2",
-        extra_notes="SWA-BF16 + Global-K8V8 (32GB) / 1M Global-K4V4 / 24GB laptop preset",
+        extra_notes="SWA-BF16 + Global-K8V8 (32GB) / 1M NVFP4-g16 (23.67 GiB, fits 24GB)",
     ),
     "mistral5-nano": ModelPresetSpec(
         key="mistral5-nano",
@@ -125,22 +125,22 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         aliases=("mistral5-nano", "mistral5", "nemochonk", "nemochonk-nano", "nano"),
         variants={
             "default": ModelVariantSpec(
-                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-Phylotic",
+                repo_id="saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER",
                 model_file="mistral5-nano-95b-exl3.jane",
                 drafter_file="mistral5-nano-95b-dflash2.jane",
-                tokenizer_file="tekken.json",
+                tokenizer_file="tokenizer.json",
             ),
             "uncensored": ModelVariantSpec(
-                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-Uncensored-Phylotic",
-                model_file="mistral5-nano-95b-uncensored-exl3.jane",
-                drafter_file="mistral5-nano-95b-dflash2.jane",
-                tokenizer_file="tekken.json",
-            ),
-            "h2-uncensored": ModelVariantSpec(
-                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-H2-Uncensored-Phylotic",
+                repo_id="saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored",
                 model_file="mistral5-nano-95b-h2-uncensored-exl3.jane",
                 drafter_file="mistral5-nano-95b-dflash2.jane",
-                tokenizer_file="tekken.json",
+                tokenizer_file="tokenizer.json",
+            ),
+            "h2-uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored",
+                model_file="mistral5-nano-95b-h2-uncensored-exl3.jane",
+                drafter_file="mistral5-nano-95b-dflash2.jane",
+                tokenizer_file="tokenizer.json",
             ),
         },
         ctx_32gb=65536,
@@ -149,7 +149,7 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         supports_sam=True,
         sam_max_k=63,
         drafter_label="Tree-DFlash2",
-        extra_notes="95B-A7B EXL3 Latent-MoE + Tekken tokenizer + Tree-DFlash2",
+        extra_notes="95B-A7B EXL3 Latent-MoE + Tree-DFlash2 + SAM K=63",
     ),
     "flash-next": ModelPresetSpec(
         key="flash-next",
@@ -159,24 +159,8 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         aliases=("flash-next", "flash_next", "flash-next-125b", "qwen3.8-flash-next"),
         variants={
             "default": ModelVariantSpec(
-                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-Phylotic",
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN",
                 model_file="flash-next-125b-exl3.jane",
-                drafter_file="flash-next-125b-dflash2.jane",
-                ple_file="flash-next-125b-ng3.ple",
-                ple_kind="ng3",
-                tokenizer_file="tokenizer.json",
-            ),
-            "uncensored": ModelVariantSpec(
-                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-Uncensored-Phylotic",
-                model_file="flash-next-125b-uncensored-exl3.jane",
-                drafter_file="flash-next-125b-dflash2.jane",
-                ple_file="flash-next-125b-ng3.ple",
-                ple_kind="ng3",
-                tokenizer_file="tokenizer.json",
-            ),
-            "h2-uncensored": ModelVariantSpec(
-                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-H2-Uncensored-Phylotic",
-                model_file="flash-next-125b-h2-uncensored-exl3.jane",
                 drafter_file="flash-next-125b-dflash2.jane",
                 ple_file="flash-next-125b-ng3.ple",
                 ple_kind="ng3",

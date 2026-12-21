@@ -27,18 +27,29 @@ class TestPhaseECliPresets(unittest.TestCase):
         # Verify variants & aliases
         spec_m, var_m, _ = cli.resolve_model_preset("muse", "uncensored")
         self.assertEqual(spec_m.key, "muse-glimmer")
-        self.assertIn("Uncensored", var_m.repo_id)
+        self.assertEqual(var_m.repo_id, "saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored")
+        self.assertEqual(var_m.model_file, "muse-glimmer-1.5-30b-nvfp4-uncensored.jane")
 
         spec_n, var_n, _ = cli.resolve_model_preset("nemochonk", "h2-uncensored")
         self.assertEqual(spec_n.key, "mistral5-nano")
-        self.assertIn("H2-Uncensored", var_n.repo_id)
-        self.assertEqual(var_n.tokenizer_file, "tekken.json")
+        self.assertEqual(var_n.repo_id, "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored")
+        self.assertEqual(var_n.model_file, "mistral5-nano-95b-h2-uncensored-exl3.jane")
+        self.assertEqual(var_n.tokenizer_file, "tokenizer.json")
 
-        spec_f, var_f, _ = cli.resolve_model_preset("flash-next", "h2-uncensored")
+        spec_nu, var_nu, _ = cli.resolve_model_preset("mistral5-nano", "uncensored")
+        self.assertEqual(spec_nu.key, "mistral5-nano")
+        self.assertEqual(var_nu.repo_id, "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored")
+
+        spec_f, var_f, _ = cli.resolve_model_preset("flash-next", "default")
         self.assertEqual(spec_f.key, "flash-next")
+        self.assertEqual(var_f.repo_id, "saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN")
         self.assertEqual(var_f.ple_kind, "ng3")
         self.assertTrue(var_f.ple_file.endswith(".ple"))
 
+        with self.assertRaises(ValueError):
+            cli.resolve_model_preset("flash-next", "uncensored")
+        with self.assertRaises(ValueError):
+            cli.resolve_model_preset("flash-next", "h2-uncensored")
         with self.assertRaises(ValueError):
             cli.resolve_model_preset("nonexistent-model")
         with self.assertRaises(ValueError):
@@ -63,8 +74,8 @@ class TestPhaseECliPresets(unittest.TestCase):
             p1 = cli.build_pull_plan(a1)
             self.assertEqual(p1["preset"], "mistral5-nano")
             self.assertEqual(p1["variant"], "h2-uncensored")
-            self.assertIn("H2-Uncensored", p1["downloads"][0]["repo_id"])
-            self.assertIn("tekken.json", p1["downloads"][0]["allow_patterns"])
+            self.assertEqual(p1["downloads"][0]["repo_id"], "saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored")
+            self.assertIn("tokenizer.json", p1["downloads"][0]["allow_patterns"])
             self.assertIn("mistral5-nano-95b-dflash2.jane", p1["downloads"][0]["allow_patterns"])
 
             # `phylotic pull flash-next --no-drafter --no-ple`

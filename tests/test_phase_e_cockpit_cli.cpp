@@ -196,7 +196,7 @@ static void test_cockpit_and_http_routes() {
             m2.model_family = "muse-glimmer";
             m2.arch = "dense_hybrid";
             m2.quant_recipe = "NVFP4-UE4M3-G16 + Tree-DFlash2";
-            m2.hf_repo_url = "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-Phylotic";
+            m2.hf_repo_url = "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL";
             m2.repo_url = kPhyloticRepoUrl;
             m2.kv_mode = "SWA-BF16+Global-K8V8";
             m2.drafter_mode = "Tree-DFlash2-B16+SAM-K63";

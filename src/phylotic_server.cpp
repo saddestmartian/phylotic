@@ -131,18 +131,15 @@ std::string hf_repo_for_family(const std::string& family, const std::string& fil
     }
     if (family == "muse-glimmer") {
         return is_unc
-            ? "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-Uncensored-Phylotic"
-            : "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-Phylotic";
+            ? "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored"
+            : "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL";
     }
     if (family == "mistral5-nano") {
-        if (is_h2) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-H2-Uncensored-Phylotic";
-        if (is_unc) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-Uncensored-Phylotic";
-        return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-Phylotic";
+        if (is_h2 || is_unc) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored";
+        return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER";
     }
     if (family == "flash-next") {
-        if (is_h2) return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-H2-Uncensored-Phylotic";
-        if (is_unc) return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-Uncensored-Phylotic";
-        return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-Phylotic";
+        return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN";
     }
     return "";
 }
