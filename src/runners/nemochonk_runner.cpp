@@ -2637,7 +2637,7 @@ private:
         bayesian_spec_.reset();
     }
 
-    // Side-effect-free read-only check matching `BayesianSpecController::select_action` criteria
+    // Side-effect-free read-only check delegating directly to `BayesianSpecController::would_prefer_sam_const`
     // so mid-chunk SPEC_WHILE / WHILE polling NEVER mutates `decision_steps_` or interrupts prose!
     bool bayesian_would_prefer_sam_const(
         bool is_sampled,
@@ -2646,69 +2646,16 @@ private:
         int sam_match_len,
         int budget
     ) const noexcept {
-        const auto& bcfg = bayesian_spec_.config();
-        if (!bcfg.bayesian_enabled || budget <= 0) return false;
-
-        double baseline_score = 1.0 / bayesian_spec_.estimated_latency_ms(SpecActionKind::PLAIN, 0);
-        double best_drafter_score = 0.0;
-        int best_drafter_k = 0;
-        if (drafter_avail) {
-            for (int raw_b : bcfg.drafter_widths) {
-                const int k = std::min(raw_b, budget);
-                if (k <= 0) continue;
-                const double etok = bayesian_spec_.expected_tokens(
-                    SpecSource::DRAFTER, k, is_sampled, 0, nullptr, 0, nullptr, false);
-                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::DRAFTER, k);
-                const double sc = etok / lat;
-                if (sc > best_drafter_score) {
-                    best_drafter_score = sc;
-                    best_drafter_k = k;
-                }
-            }
-        }
-        if (best_drafter_k > 0 && best_drafter_score > baseline_score) {
-            baseline_score = best_drafter_score;
-        }
-
-        if (bcfg.sam_short_hit_enabled &&
-            sam_avail_k >= bcfg.sam_short_min_k &&
-            sam_match_len >= bcfg.sam_short_min_match_len &&
-            budget >= bcfg.sam_short_min_k) {
-            const int k_hi = std::min({bcfg.sam_short_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
-            const double slot0_mean = bayesian_spec_.slot_posterior_mean(
-                SpecSource::SAM_SHORT, 0, is_sampled, sam_match_len);
-            double best_ss = 0.0;
-            for (int k = bcfg.sam_short_min_k; k <= k_hi; ++k) {
-                const double etok = bayesian_spec_.expected_tokens(
-                    SpecSource::SAM_SHORT, k, is_sampled, sam_match_len, nullptr, 0, nullptr, true);
-                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::SAM_SHORT, k);
-                best_ss = std::max(best_ss, etok / lat);
-            }
-            const double req_floor = (best_drafter_k > 0)
-                ? best_drafter_score * (1.0 + bcfg.sam_short_hysteresis_margin)
-                : baseline_score * (1.0 + bcfg.sam_short_hysteresis_margin);
-            if (slot0_mean >= bcfg.sam_short_min_post_mean &&
-                best_ss > req_floor && best_ss > baseline_score) {
-                return true;
-            }
-        }
-
-        if (sam_avail_k >= bcfg.sam_burst_min_k &&
-            sam_match_len >= bcfg.sam_burst_min_match_len &&
-            budget >= bcfg.sam_burst_min_k) {
-            const int k_hi = std::min({bcfg.sam_burst_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
-            double best_sb = 0.0;
-            for (int k = bcfg.sam_burst_min_k; k <= k_hi; ++k) {
-                const double etok = bayesian_spec_.expected_tokens(
-                    SpecSource::SAM_BURST, k, is_sampled, sam_match_len, nullptr, 0, nullptr, false);
-                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::SAM_BURST, k);
-                best_sb = std::max(best_sb, etok / lat);
-            }
-            if (best_sb > baseline_score) {
-                return true;
-            }
-        }
-        return false;
+        if (!bayesian_spec_.config().bayesian_enabled || budget <= 0) return false;
+        SpecStepQuery q{};
+        q.is_sampled           = is_sampled;
+        q.drafter_available    = drafter_avail;
+        q.drafter_is_tree      = use_tree_dflash_;
+        q.sam_available        = (sam_avail_k > 0);
+        q.sam_available_k      = sam_avail_k;
+        q.sam_match_len        = sam_match_len;
+        q.max_tokens_remaining = budget;
+        return bayesian_spec_.would_prefer_sam_const(q);
     }
 
     void allocate_mapped_io() {

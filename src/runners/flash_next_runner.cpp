@@ -2184,6 +2184,9 @@ private:
         if (cfg_.sam_min_match_explicit) {
             bcfg.sam_burst_min_match_len = (std::max)(1, cfg_.sam_min_match);
             bcfg.sam_short_min_match_len = (std::max)(1, (std::min)(cfg_.sam_min_match, 4));
+        } else if (drafter_enabled_) {
+            // Keep prose-safe strong match floor (>= 10) on SAM_SHORT when DFlash-2 is active
+            bcfg.sam_short_min_match_len = bcfg.sam_strong_match_len;
         }
         // Flash-Next Blackwell initial latency priors (continuously refined online via EWMA!)
         bcfg.base_verify_ms     = 3.50;
@@ -5382,10 +5385,12 @@ public:
                                     mid_q.sam_match_len          = mid_sinfo.match_len;
                                     mid_q.max_tokens_remaining   = rem_cap;
                                     mid_q.pre_step_feature.valid = false;
-                                    const SpecDecision mid_dec = bayesian_spec_.select_action(mid_q);
-                                    if (mid_dec.action == SpecActionKind::SAM_BURST ||
-                                        mid_dec.action == SpecActionKind::SAM_SHORT ||
-                                        mid_dec.action == SpecActionKind::PLAIN) {
+                                    const bool want_sam = (n_mid_sam >= sam_min_k_check) &&
+                                                          bayesian_spec_.would_prefer_sam_const(mid_q);
+                                    const bool want_plain = !want_sam &&
+                                        (bayesian_spec_.slot_posterior_mean(SpecSource::DRAFTER, 0, !greedy) < 0.20) &&
+                                        (bayesian_spec_.peek_action_const(mid_q).action == SpecActionKind::PLAIN);
+                                    if (want_sam || want_plain) {
                                         stop_now = true;
                                         bayesian_hijack_cancel = true;
                                         ++bayesian_spec_while_hijacks_;
@@ -5530,9 +5535,7 @@ public:
                                     mid_q.sam_available_k        = n_mid;
                                     mid_q.sam_match_len          = mid_sinfo.match_len;
                                     mid_q.max_tokens_remaining   = rem_cap;
-                                    const SpecDecision mid_dec = bayesian_spec_.select_action(mid_q);
-                                    if (mid_dec.action == SpecActionKind::SAM_BURST ||
-                                        mid_dec.action == SpecActionKind::SAM_SHORT) {
+                                    if (bayesian_spec_.would_prefer_sam_const(mid_q)) {
                                         stop_w = true;
                                         while_sam_hijack = true;
                                         ++bayesian_spec_while_hijacks_;

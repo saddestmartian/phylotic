@@ -231,8 +231,27 @@ static void test_coding_burst_sam_short_and_burst() {
         ctrl.observe_outcome(out);
     }
 
-    // Now simulate coding burst with strong exact suffix match (`match_len=10`, `avail_k=12`)
-    // First observe a couple of coding SAM_SHORT hits (or let strong-match prior win!)
+    // Confirm coding regime with 2 SAM_BURST hits (which warm conservative strong-match SAM_SHORT Beta(2,2)!)
+    for (int b = 0; b < 2; ++b) {
+        SpecStepQuery qb;
+        qb.drafter_available = true;
+        qb.sam_available = true;
+        qb.sam_available_k = 63;
+        qb.sam_match_len = 12;
+        qb.max_tokens_remaining = 64;
+        const SpecDecision db = ctrl.select_action(qb);
+        CHECK(db.action == SpecActionKind::SAM_BURST);
+        CHECK(db.width_k == 63); // Full-horizon K=63 (never trapped at K=16!)
+        SpecStepOutcome out{};
+        out.action = SpecActionKind::SAM_BURST;
+        out.width_k = db.width_k;
+        out.sam_match_len = qb.sam_match_len;
+        out.n_accepted = 48;
+        ctrl.observe_outcome(out);
+    }
+
+    // Now simulate coding burst with strong exact suffix match (`match_len=10`, `avail_k=12`):
+    // SAM_SHORT K=4..15 drafter-skip is now cleanly unlocked!
     int sam_short_selected = 0;
     for (int i = 0; i < 30; ++i) {
         SpecStepQuery q;
@@ -269,7 +288,7 @@ static void test_coding_burst_sam_short_and_burst() {
     CHECK(d_code.width_k >= 8 && d_code.width_k <= 12);
     CHECK(d_code.best_sam_short_score > d_code.best_drafter_score * (1.0 + cfg.sam_short_hysteresis_margin));
 
-    // Verify SAM_BURST (K=16..63) triggers cleanly when long suffix match has K >= 16
+    // Verify SAM_BURST (K=16..63) selects full available width (K=32 here) cleanly when K >= 16
     SpecStepQuery q_burst;
     q_burst.drafter_available = true;
     q_burst.sam_available = true;
@@ -277,9 +296,9 @@ static void test_coding_burst_sam_short_and_burst() {
     q_burst.sam_match_len = 12;
     const SpecDecision d_burst = ctrl.select_action(q_burst);
     CHECK(d_burst.action == SpecActionKind::SAM_BURST);
-    CHECK(d_burst.width_k >= 16 && d_burst.width_k <= 32);
+    CHECK(d_burst.width_k == 32);
 
-    std::printf("[PASS] 3/6 Coding-burst SAM_SHORT (K=%d, score=%.3f vs drafter=%.3f) & SAM_BURST (K=%d) selection (early=%d/30)\n",
+    std::printf("[PASS] 3/7 Coding-burst SAM_SHORT (K=%d, score=%.3f vs drafter=%.3f) & SAM_BURST (K=%d) selection (early=%d/30)\n",
                 d_code.width_k, d_code.best_sam_short_score, d_code.best_drafter_score,
                 d_burst.width_k, sam_short_selected);
 }
@@ -472,7 +491,106 @@ static void test_env_overrides() {
     CHECK(c2.bayesian_enabled);
     CHECK(c2.sam_short_hit_enabled);
 
-    std::printf("[PASS] 6/6 Env overrides (OPTC_SPEC_BAYESIAN=0/1, OPTC_SAM_SHORT_HIT=0/1)\n");
+    std::printf("[PASS] 6/7 Env overrides (OPTC_SPEC_BAYESIAN=0/1, OPTC_SAM_SHORT_HIT=0/1)\n");
+}
+
+static void test_step5b_salvage_regressions() {
+    // Regression suite for Wave M6 Step 5b Adversarial Salvage:
+    //   (a) LOSS-1A: SAM_BURST selects FULL available K=63 (NOT trapped at K=16..20!) & ZERO ±1 probe jitter!
+    //   (b) LOSS-1B: Warm high-acceptance DFlash-2 CANNOT starve unobserved SAM_BURST on a coding burst!
+    //   (c) LOSS-3:  Uncached prose has ZERO false SAM_SHORT triggers at match_len=8..9 (and cold match_len=10)!
+    //   (d) Non-mutating `would_prefer_sam_const` leaves `decision_count()` / `probe_count()` untouched!
+    //   (e) SAM_BURST backs off cleanly ONLY after `obs_steps >= 3` genuine empirical misses!
+
+    BayesianSpecConfig cfg;
+    cfg.probe_interval_steps = 1; // Stress probe jitter: every step would probe if SAM_BURST weren't exempt!
+    cfg.drafter_widths = {15};    // Muse/Nano/Flash-Next locked Tree-DFlash2 B=16
+    cfg.base_verify_ms = 9.50;
+    cfg.verify_per_tok_ms = 0.08;
+    cfg.drafter_fixed_ms = 1.80;
+    cfg.drafter_per_tok_ms = 0.00;
+    cfg.sam_fixed_ms = 0.00;
+    cfg.sam_per_tok_ms = 0.00;
+
+    BayesianSpecController ctrl(cfg);
+
+    // (b) Warm DFlash-2 with 20 high-acceptance rounds (15/15 accepted -> very hot drafter score!)
+    for (int i = 0; i < 20; ++i) {
+        SpecStepOutcome out{};
+        out.action = SpecActionKind::DRAFTER;
+        out.width_k = 15;
+        out.n_accepted = 15;
+        out.is_sampled = false;
+        ctrl.observe_outcome(out);
+    }
+
+    // (c) Uncached prose: 100 steps with accidental match_len = 8..9 (and cold match_len = 10) -> ZERO false SAM_SHORT!
+    const uint64_t dec_before_const = ctrl.decision_count();
+    const uint64_t prb_before_const = ctrl.probe_count();
+    for (int i = 0; i < 100; ++i) {
+        SpecStepQuery q_prose{};
+        q_prose.is_sampled = false;
+        q_prose.drafter_available = true;
+        q_prose.drafter_is_tree = true;
+        q_prose.sam_available = true;
+        q_prose.sam_available_k = 8 + (i % 8); // 8..15
+        q_prose.sam_match_len = (i % 3 == 0) ? 8 : ((i % 3 == 1) ? 9 : 10);
+        q_prose.max_tokens_remaining = 64;
+        // Const mid-chunk check must also return false and NOT mutate counts!
+        CHECK(!ctrl.would_prefer_sam_const(q_prose));
+    }
+    CHECK(ctrl.decision_count() == dec_before_const);
+    CHECK(ctrl.probe_count() == prb_before_const);
+
+    for (int i = 0; i < 60; ++i) {
+        SpecStepQuery q_prose{};
+        q_prose.drafter_available = true;
+        q_prose.sam_available = true;
+        q_prose.sam_available_k = 12;
+        q_prose.sam_match_len = (i % 2 == 0) ? 8 : 9;
+        q_prose.max_tokens_remaining = 64;
+        const SpecDecision d = ctrl.select_action(q_prose);
+        CHECK(d.action != SpecActionKind::SAM_SHORT);
+    }
+
+    // (a) + (b) + (d): Unobserved SAM_BURST with avail_k=63 MUST beat hot DFlash-2 AND select FULL K=63 (NOT 16!)
+    //                  with ZERO ±1 probe jitter even though `probe_interval_steps == 1`!
+    SpecStepQuery q_burst{};
+    q_burst.drafter_available = true;
+    q_burst.drafter_is_tree = true;
+    q_burst.sam_available = true;
+    q_burst.sam_available_k = 63;
+    q_burst.sam_match_len = 12;
+    q_burst.max_tokens_remaining = 64;
+
+    const uint64_t dec_pre = ctrl.decision_count();
+    const uint64_t prb_pre = ctrl.probe_count();
+    CHECK(ctrl.would_prefer_sam_const(q_burst));
+    CHECK(ctrl.decision_count() == dec_pre);
+    CHECK(ctrl.probe_count() == prb_pre);
+
+    for (int step = 0; step < 5; ++step) {
+        const SpecDecision d = ctrl.select_action(q_burst);
+        CHECK(d.action == SpecActionKind::SAM_BURST);
+        CHECK(d.width_k == 63);
+        CHECK(!d.is_calibration_probe);
+        CHECK(d.probe_delta == 0);
+    }
+
+    // (e) Backoff guard: 1..2 misses do NOT prematurely kill SAM_BURST, while >=3 consecutive misses DO back off!
+    for (int m = 0; m < 2; ++m) {
+        SpecStepOutcome miss{SpecActionKind::SAM_BURST, 63, 0, false, 12, 0.0, nullptr, 0};
+        ctrl.observe_outcome(miss);
+        const SpecDecision d_still = ctrl.select_action(q_burst);
+        CHECK(d_still.action == SpecActionKind::SAM_BURST);
+        CHECK(d_still.width_k == 63);
+    }
+    // 3rd consecutive empirical miss -> obs_steps == 3 -> cleanly backs off to DRAFTER!
+    ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::SAM_BURST, 63, 0, false, 12, 0.0, nullptr, 0});
+    const SpecDecision d_after3 = ctrl.select_action(q_burst);
+    CHECK(d_after3.action == SpecActionKind::DRAFTER);
+
+    std::printf("[PASS] 7/7 Step 5b salvage regressions (full K=63 SAM_BURST, 0 starvation vs hot DFlash-2, 0 prose false triggers at match_len=8..9, const mid-chunk, obs>=3 backoff)\n");
 }
 
 int main() {
@@ -482,6 +600,7 @@ int main() {
     test_prose_zero_false_trigger_guard();
     test_calibration_probe_and_regime_shift_recovery();
     test_env_overrides();
-    std::printf("[PASS] test_bayesian_spec_controller: ALL 6 suites verified!\n");
+    test_step5b_salvage_regressions();
+    std::printf("[PASS] test_bayesian_spec_controller: ALL 7 suites verified!\n");
     return 0;
 }

@@ -39,6 +39,19 @@
 #include <unistd.h>
 #endif
 
+#if defined(_M_X64) || defined(__x86_64__)
+#  define OPTC_DISK_KV_X86_64 1
+#  if defined(_MSC_VER)
+#    include <intrin.h>
+#    include <immintrin.h>
+#  else
+#    include <cpuid.h>
+#    include <immintrin.h>
+#  endif
+#else
+#  define OPTC_DISK_KV_X86_64 0
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -137,10 +150,15 @@ private:
     }
 };
 
-// Pure C++20 FIPS 180-4 SHA-256 (zero external libraries!)
+// Pure C++20 FIPS 180-4 SHA-256 with runtime-CPUID x86-64 SHA-NI acceleration (zero external DLLs!)
 class Sha256 {
 public:
     Sha256() noexcept { reset(); }
+
+    static bool sha_ni_supported() noexcept {
+        static const bool s_supported = detect_sha_ni();
+        return s_supported;
+    }
 
     void reset() noexcept {
         state_ = {
@@ -152,59 +170,31 @@ public:
     }
 
     void update(const void* data, size_t len) noexcept {
-        if (!data || len == 0) return;
-        const auto* p = static_cast<const uint8_t*>(data);
-        total_bytes_ += static_cast<uint64_t>(len);
-        if (buf_len_ > 0) {
-            const size_t take = (std::min)(len, 64 - buf_len_);
-            std::memcpy(buf_.data() + buf_len_, p, take);
-            buf_len_ += take;
-            p += take;
-            len -= take;
-            if (buf_len_ == 64) {
-                compress(buf_.data());
-                buf_len_ = 0;
-            }
-        }
-        while (len >= 64) {
-            compress(p);
-            p += 64;
-            len -= 64;
-        }
-        if (len > 0) {
-            std::memcpy(buf_.data(), p, len);
-            buf_len_ = len;
-        }
+        update_impl(data, len, sha_ni_supported());
+    }
+
+    void update_scalar(const void* data, size_t len) noexcept {
+        update_impl(data, len, /*use_shani=*/false);
     }
 
     std::array<uint8_t, 32> final_bytes() noexcept {
-        const uint64_t total_bits = total_bytes_ * 8ULL;
-        buf_[buf_len_++] = 0x80u;
-        if (buf_len_ > 56) {
-            std::memset(buf_.data() + buf_len_, 0, 64 - buf_len_);
-            compress(buf_.data());
-            buf_len_ = 0;
-        }
-        std::memset(buf_.data() + buf_len_, 0, 56 - buf_len_);
-        for (int i = 0; i < 8; ++i) {
-            buf_[56 + i] = static_cast<uint8_t>((total_bits >> (56 - 8 * i)) & 0xFFu);
-        }
-        compress(buf_.data());
+        return final_bytes_impl(sha_ni_supported());
+    }
 
-        std::array<uint8_t, 32> digest{};
-        for (int i = 0; i < 8; ++i) {
-            digest[i * 4 + 0] = static_cast<uint8_t>((state_[i] >> 24) & 0xFFu);
-            digest[i * 4 + 1] = static_cast<uint8_t>((state_[i] >> 16) & 0xFFu);
-            digest[i * 4 + 2] = static_cast<uint8_t>((state_[i] >> 8) & 0xFFu);
-            digest[i * 4 + 3] = static_cast<uint8_t>(state_[i] & 0xFFu);
-        }
-        return digest;
+    std::array<uint8_t, 32> final_bytes_scalar() noexcept {
+        return final_bytes_impl(/*use_shani=*/false);
     }
 
     static std::array<uint8_t, 32> digest(const void* data, size_t len) noexcept {
         Sha256 h;
         h.update(data, len);
         return h.final_bytes();
+    }
+
+    static std::array<uint8_t, 32> digest_scalar(const void* data, size_t len) noexcept {
+        Sha256 h;
+        h.update_scalar(data, len);
+        return h.final_bytes_scalar();
     }
 
     static std::string to_hex(const std::array<uint8_t, 32>& d) {
@@ -218,11 +208,289 @@ public:
     }
 
 private:
+    static bool detect_sha_ni() noexcept {
+#if OPTC_DISK_KV_X86_64
+#  if defined(_MSC_VER)
+        int info0[4] = {0, 0, 0, 0};
+        __cpuid(info0, 0);
+        if (info0[0] < 7) return false;
+        int info1[4] = {0, 0, 0, 0};
+        __cpuid(info1, 1);
+        const bool has_ssse3  = (info1[2] & (1 << 9)) != 0;
+        const bool has_sse4_1 = (info1[2] & (1 << 19)) != 0;
+        if (!has_ssse3 || !has_sse4_1) return false;
+        int info7[4] = {0, 0, 0, 0};
+        __cpuidex(info7, 7, 0);
+        return (info7[1] & (1 << 29)) != 0;
+#  else
+        if (__get_cpuid_max(0, nullptr) < 7u) return false;
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        __cpuid(1, a, b, c, d);
+        const bool has_ssse3  = (c & (1u << 9)) != 0u;
+        const bool has_sse4_1 = (c & (1u << 19)) != 0u;
+        if (!has_ssse3 || !has_sse4_1) return false;
+        __cpuid_count(7, 0, a, b, c, d);
+        return (b & (1u << 29)) != 0u;
+#  endif
+#else
+        return false;
+#endif
+    }
+
+    void update_impl(const void* data, size_t len, bool use_shani) noexcept {
+        if (!data || len == 0) return;
+        const auto* p = static_cast<const uint8_t*>(data);
+        total_bytes_ += static_cast<uint64_t>(len);
+        if (buf_len_ > 0) {
+            const size_t take = (std::min)(len, 64 - buf_len_);
+            std::memcpy(buf_.data() + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64) {
+                compress_blocks(buf_.data(), 1, use_shani);
+                buf_len_ = 0;
+            }
+        }
+        const size_t full_blocks = len / 64;
+        if (full_blocks > 0) {
+            compress_blocks(p, full_blocks, use_shani);
+            p += full_blocks * 64;
+            len -= full_blocks * 64;
+        }
+        if (len > 0) {
+            std::memcpy(buf_.data(), p, len);
+            buf_len_ = len;
+        }
+    }
+
+    std::array<uint8_t, 32> final_bytes_impl(bool use_shani) noexcept {
+        const uint64_t total_bits = total_bytes_ * 8ULL;
+        buf_[buf_len_++] = 0x80u;
+        if (buf_len_ > 56) {
+            std::memset(buf_.data() + buf_len_, 0, 64 - buf_len_);
+            compress_blocks(buf_.data(), 1, use_shani);
+            buf_len_ = 0;
+        }
+        std::memset(buf_.data() + buf_len_, 0, 56 - buf_len_);
+        for (int i = 0; i < 8; ++i) {
+            buf_[56 + i] = static_cast<uint8_t>((total_bits >> (56 - 8 * i)) & 0xFFu);
+        }
+        compress_blocks(buf_.data(), 1, use_shani);
+
+        std::array<uint8_t, 32> digest{};
+        for (int i = 0; i < 8; ++i) {
+            digest[i * 4 + 0] = static_cast<uint8_t>((state_[i] >> 24) & 0xFFu);
+            digest[i * 4 + 1] = static_cast<uint8_t>((state_[i] >> 16) & 0xFFu);
+            digest[i * 4 + 2] = static_cast<uint8_t>((state_[i] >> 8) & 0xFFu);
+            digest[i * 4 + 3] = static_cast<uint8_t>(state_[i] & 0xFFu);
+        }
+        return digest;
+    }
+
     static inline uint32_t rotr(uint32_t x, uint32_t n) noexcept {
         return (x >> n) | (x << (32u - n));
     }
 
-    void compress(const uint8_t block[64]) noexcept {
+    void compress_blocks(const uint8_t* p, size_t n_blocks, bool use_shani) noexcept {
+#if OPTC_DISK_KV_X86_64
+        if (use_shani) {
+            compress_blocks_shani(p, n_blocks);
+            return;
+        }
+#else
+        (void)use_shani;
+#endif
+        for (size_t i = 0; i < n_blocks; ++i) {
+            compress_scalar(p + i * 64);
+        }
+    }
+
+#if OPTC_DISK_KV_X86_64
+#if !defined(_MSC_VER)
+    __attribute__((target("sha,sse4.1,ssse3")))
+#endif
+    void compress_blocks_shani(const uint8_t* p, size_t n_blocks) noexcept {
+        const __m128i shuf_mask = _mm_set_epi8(
+            12, 13, 14, 15,  8,  9, 10, 11,
+             4,  5,  6,  7,  0,  1,  2,  3);
+
+        // Load state_[0..7] = {a,b,c,d, e,f,g,h} -> state0 = [a,b,e,f], state1 = [c,d,g,h]
+        const __m128i abcd_rev = _mm_shuffle_epi32(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(state_.data())), 0x1B);
+        const __m128i efgh_rev = _mm_shuffle_epi32(
+            _mm_loadu_si128(reinterpret_cast<const __m128i*>(state_.data() + 4)), 0x1B);
+        __m128i state0 = _mm_unpackhi_epi64(efgh_rev, abcd_rev); // [a, b, e, f]
+        __m128i state1 = _mm_unpacklo_epi64(efgh_rev, abcd_rev); // [c, d, g, h]
+
+        for (size_t blk = 0; blk < n_blocks; ++blk, p += 64) {
+            const __m128i abef_save = state0;
+            const __m128i cdgh_save = state1;
+
+            __m128i msg0 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p +  0)), shuf_mask);
+            __m128i msg1 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 16)), shuf_mask);
+            __m128i msg2 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 32)), shuf_mask);
+            __m128i msg3 = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 48)), shuf_mask);
+
+            __m128i msg, tmp;
+
+            // Rounds 0..3
+            msg    = _mm_add_epi32(msg0, _mm_set_epi32(0xe9b5dba5u, 0xb5c0fbcfu, 0x71374491u, 0x428a2f98u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+            // Rounds 4..7
+            msg    = _mm_add_epi32(msg1, _mm_set_epi32(0xab1c5ed5u, 0x923f82a4u, 0x59f111f1u, 0x3956c25bu));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg0   = _mm_sha256msg1_epu32(msg0, msg1);
+
+            // Rounds 8..11
+            msg    = _mm_add_epi32(msg2, _mm_set_epi32(0x550c7dc3u, 0x243185beu, 0x12835b01u, 0xd807aa98u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg1   = _mm_sha256msg1_epu32(msg1, msg2);
+
+            // Rounds 12..15
+            msg    = _mm_add_epi32(msg3, _mm_set_epi32(0xc19bf174u, 0x9bdc06a7u, 0x80deb1feu, 0x72be5d74u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg3, msg2, 4);
+            msg0   = _mm_add_epi32(msg0, tmp);
+            msg0   = _mm_sha256msg2_epu32(msg0, msg3);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg2   = _mm_sha256msg1_epu32(msg2, msg3);
+
+            // Rounds 16..19
+            msg    = _mm_add_epi32(msg0, _mm_set_epi32(0x240ca1ccu, 0x0fc19dc6u, 0xefbe4786u, 0xe49b69c1u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg0, msg3, 4);
+            msg1   = _mm_add_epi32(msg1, tmp);
+            msg1   = _mm_sha256msg2_epu32(msg1, msg0);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg3   = _mm_sha256msg1_epu32(msg3, msg0);
+
+            // Rounds 20..23
+            msg    = _mm_add_epi32(msg1, _mm_set_epi32(0x76f988dau, 0x5cb0a9dcu, 0x4a7484aau, 0x2de92c6fu));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg1, msg0, 4);
+            msg2   = _mm_add_epi32(msg2, tmp);
+            msg2   = _mm_sha256msg2_epu32(msg2, msg1);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg0   = _mm_sha256msg1_epu32(msg0, msg1);
+
+            // Rounds 24..27
+            msg    = _mm_add_epi32(msg2, _mm_set_epi32(0xbf597fc7u, 0xb00327c8u, 0xa831c66du, 0x983e5152u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg2, msg1, 4);
+            msg3   = _mm_add_epi32(msg3, tmp);
+            msg3   = _mm_sha256msg2_epu32(msg3, msg2);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg1   = _mm_sha256msg1_epu32(msg1, msg2);
+
+            // Rounds 28..31
+            msg    = _mm_add_epi32(msg3, _mm_set_epi32(0x14292967u, 0x06ca6351u, 0xd5a79147u, 0xc6e00bf3u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg3, msg2, 4);
+            msg0   = _mm_add_epi32(msg0, tmp);
+            msg0   = _mm_sha256msg2_epu32(msg0, msg3);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg2   = _mm_sha256msg1_epu32(msg2, msg3);
+
+            // Rounds 32..35
+            msg    = _mm_add_epi32(msg0, _mm_set_epi32(0x53380d13u, 0x4d2c6dfcu, 0x2e1b2138u, 0x27b70a85u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg0, msg3, 4);
+            msg1   = _mm_add_epi32(msg1, tmp);
+            msg1   = _mm_sha256msg2_epu32(msg1, msg0);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg3   = _mm_sha256msg1_epu32(msg3, msg0);
+
+            // Rounds 36..39
+            msg    = _mm_add_epi32(msg1, _mm_set_epi32(0x92722c85u, 0x81c2c92eu, 0x766a0abbu, 0x650a7354u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg1, msg0, 4);
+            msg2   = _mm_add_epi32(msg2, tmp);
+            msg2   = _mm_sha256msg2_epu32(msg2, msg1);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg0   = _mm_sha256msg1_epu32(msg0, msg1);
+
+            // Rounds 40..43
+            msg    = _mm_add_epi32(msg2, _mm_set_epi32(0xc76c51a3u, 0xc24b8b70u, 0xa81a664bu, 0xa2bfe8a1u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg2, msg1, 4);
+            msg3   = _mm_add_epi32(msg3, tmp);
+            msg3   = _mm_sha256msg2_epu32(msg3, msg2);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg1   = _mm_sha256msg1_epu32(msg1, msg2);
+
+            // Rounds 44..47
+            msg    = _mm_add_epi32(msg3, _mm_set_epi32(0x106aa070u, 0xf40e3585u, 0xd6990624u, 0xd192e819u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg3, msg2, 4);
+            msg0   = _mm_add_epi32(msg0, tmp);
+            msg0   = _mm_sha256msg2_epu32(msg0, msg3);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg2   = _mm_sha256msg1_epu32(msg2, msg3);
+
+            // Rounds 48..51
+            msg    = _mm_add_epi32(msg0, _mm_set_epi32(0x34b0bcb5u, 0x2748774cu, 0x1e376c08u, 0x19a4c116u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg0, msg3, 4);
+            msg1   = _mm_add_epi32(msg1, tmp);
+            msg1   = _mm_sha256msg2_epu32(msg1, msg0);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            msg3   = _mm_sha256msg1_epu32(msg3, msg0);
+
+            // Rounds 52..55
+            msg    = _mm_add_epi32(msg1, _mm_set_epi32(0x682e6ff3u, 0x5b9cca4fu, 0x4ed8aa4au, 0x391c0cb3u));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg1, msg0, 4);
+            msg2   = _mm_add_epi32(msg2, tmp);
+            msg2   = _mm_sha256msg2_epu32(msg2, msg1);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+            // Rounds 56..59
+            msg    = _mm_add_epi32(msg2, _mm_set_epi32(0x8cc70208u, 0x84c87814u, 0x78a5636fu, 0x748f82eeu));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            tmp    = _mm_alignr_epi8(msg2, msg1, 4);
+            msg3   = _mm_add_epi32(msg3, tmp);
+            msg3   = _mm_sha256msg2_epu32(msg3, msg2);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+            // Rounds 60..63
+            msg    = _mm_add_epi32(msg3, _mm_set_epi32(0xc67178f2u, 0xbef9a3f7u, 0xa4506cebu, 0x90befffau));
+            state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+            msg    = _mm_shuffle_epi32(msg, 0x0E);
+            state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+
+            state0 = _mm_add_epi32(state0, abef_save);
+            state1 = _mm_add_epi32(state1, cdgh_save);
+        }
+
+        // Unpack [a,b,e,f] & [c,d,g,h] back to state_[0..7] = {a,b,c,d, e,f,g,h}
+        const __m128i out_abcd = _mm_shuffle_epi32(_mm_unpackhi_epi64(state1, state0), 0x1B);
+        const __m128i out_efgh = _mm_shuffle_epi32(_mm_unpacklo_epi64(state1, state0), 0x1B);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state_.data()),     out_abcd);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(state_.data() + 4), out_efgh);
+    }
+#endif
+
+    void compress_scalar(const uint8_t block[64]) noexcept {
         static constexpr uint32_t kK[64] = {
             0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
             0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
@@ -419,27 +687,9 @@ public:
         const std::filesystem::path tmp = dst.parent_path() /
             (dst.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
 
-        {
-            std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-            if (!ofs.is_open()) {
-                return DiskKvStatus::kErrIo;
-            }
-            ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-            if (!model_fingerprint.empty()) {
-                ofs.write(model_fingerprint.data(), static_cast<std::streamsize>(model_fingerprint.size()));
-            }
-            if (!kv_mode.empty()) {
-                ofs.write(kv_mode.data(), static_cast<std::streamsize>(kv_mode.size()));
-            }
-            if (payload_bytes > 0) {
-                ofs.write(static_cast<const char*>(payload), static_cast<std::streamsize>(payload_bytes));
-            }
-            ofs.flush();
-            if (!ofs.good()) {
-                ofs.close();
-                std::filesystem::remove(tmp, ec);
-                return DiskKvStatus::kErrIo;
-            }
+        if (!write_entry_file(tmp, hdr, model_fingerprint, kv_mode, payload, payload_bytes)) {
+            std::filesystem::remove(tmp, ec);
+            return DiskKvStatus::kErrIo;
         }
 
         if (!atomic_replace_file(tmp, dst)) {
@@ -455,6 +705,7 @@ public:
     }
 
     // Read & validate a cached prefix snapshot. Rejects missing, corrupt, or mismatched entries.
+    // Uses sequential large-chunk OS I/O pipelined with L3-hot SHA-NI verification!
     // Touches entry mtime on hit for true LRU recency.
     DiskKvStatus get(
         const std::string& expected_model_fingerprint,
@@ -473,97 +724,13 @@ public:
         }
 
         const std::filesystem::path src = entry_path(expected_model_fingerprint, prefix_hash_hex);
-        std::error_code ec;
-        if (!std::filesystem::exists(src, ec) || !std::filesystem::is_regular_file(src, ec)) {
-            return DiskKvStatus::kNotFound;
-        }
-        const uint64_t actual_file_size = std::filesystem::file_size(src, ec);
-        if (ec) {
-            return DiskKvStatus::kErrIo;
-        }
-        if (actual_file_size < kHeaderBytes) {
-            return DiskKvStatus::kErrCorruptHeader;
-        }
-
-        std::ifstream ifs(src, std::ios::binary);
-        if (!ifs.is_open()) {
-            return DiskKvStatus::kErrIo;
-        }
-
-        std::array<uint8_t, kHeaderBytes> hdr{};
-        ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
-        if (ifs.gcount() != static_cast<std::streamsize>(kHeaderBytes)) {
-            return DiskKvStatus::kErrIo;
-        }
-
-        if (std::memcmp(hdr.data(), kMagic, 8) != 0) {
-            return DiskKvStatus::kErrBadMagic;
-        }
-        const uint32_t ver = detail::get_u32_le(hdr.data() + 8);
-        if (ver != kFormatVersion) {
-            return DiskKvStatus::kErrBadVersion;
-        }
-        const uint32_t hdr_bytes = detail::get_u32_le(hdr.data() + 12);
-        if (hdr_bytes != kHeaderBytes) {
-            return DiskKvStatus::kErrCorruptHeader;
-        }
-
-        const uint64_t token_count   = detail::get_u64_le(hdr.data() + 16);
-        const uint64_t payload_bytes = detail::get_u64_le(hdr.data() + 24);
-        const uint32_t fp_len        = detail::get_u32_le(hdr.data() + 40);
-        const uint32_t kv_len        = detail::get_u32_le(hdr.data() + 44);
-        const uint32_t flags         = detail::get_u32_le(hdr.data() + 48);
-        const uint32_t stored_hcrc   = detail::get_u32_le(hdr.data() + 52);
-
-        if (fp_len > kMaxMetaStrLen || kv_len > kMaxMetaStrLen) {
-            return DiskKvStatus::kErrCorruptHeader;
-        }
-        const uint64_t expected_total = static_cast<uint64_t>(kHeaderBytes) +
-                                        static_cast<uint64_t>(fp_len) +
-                                        static_cast<uint64_t>(kv_len) +
-                                        payload_bytes;
-        if (expected_total != actual_file_size) {
-            return DiskKvStatus::kErrCorruptHeader;
-        }
-
-        std::string stored_fp(fp_len, '\0');
-        std::string stored_kv(kv_len, '\0');
-        if (fp_len > 0) {
-            ifs.read(stored_fp.data(), static_cast<std::streamsize>(fp_len));
-            if (ifs.gcount() != static_cast<std::streamsize>(fp_len)) return DiskKvStatus::kErrIo;
-        }
-        if (kv_len > 0) {
-            ifs.read(stored_kv.data(), static_cast<std::streamsize>(kv_len));
-            if (ifs.gcount() != static_cast<std::streamsize>(kv_len)) return DiskKvStatus::kErrIo;
-        }
-
-        uint32_t calc_hcrc = detail::Crc32c::update(0u, hdr.data(), 52);
-        calc_hcrc = detail::Crc32c::update(calc_hcrc, hdr.data() + 56, 40);
-        calc_hcrc = detail::Crc32c::update(calc_hcrc, stored_fp.data(), stored_fp.size());
-        calc_hcrc = detail::Crc32c::update(calc_hcrc, stored_kv.data(), stored_kv.size());
-        if (calc_hcrc != stored_hcrc) {
-            return DiskKvStatus::kErrCorruptHeader;
-        }
-
-        if (stored_fp != expected_model_fingerprint) {
-            return DiskKvStatus::kErrModelMismatch;
-        }
-        if (stored_kv != expected_kv_mode) {
-            return DiskKvStatus::kErrKvModeMismatch;
-        }
-
-        std::vector<uint8_t> buf(static_cast<size_t>(payload_bytes));
-        if (payload_bytes > 0) {
-            ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(payload_bytes));
-            if (ifs.gcount() != static_cast<std::streamsize>(payload_bytes)) {
-                return DiskKvStatus::kErrIo;
-            }
-        }
-        ifs.close();
-
-        const auto calc_sha = detail::Sha256::digest(buf.data(), buf.size());
-        if (std::memcmp(calc_sha.data(), hdr.data() + 56, 32) != 0) {
-            return DiskKvStatus::kErrCorruptPayload;
+        std::vector<uint8_t> buf;
+        uint64_t token_count = 0;
+        uint32_t flags = 0;
+        const DiskKvStatus st = read_and_verify_entry_file(
+            src, expected_model_fingerprint, expected_kv_mode, buf, token_count, flags);
+        if (st != DiskKvStatus::kOk) {
+            return st;
         }
 
         touch_monotonic_mtime(src);
@@ -731,6 +898,252 @@ public:
     }
 
 private:
+    static bool write_entry_file(
+        const std::filesystem::path& tmp,
+        const std::array<uint8_t, kHeaderBytes>& hdr,
+        const std::string& model_fingerprint,
+        const std::string& kv_mode,
+        const void* payload,
+        size_t payload_bytes
+    ) noexcept {
+#ifdef _WIN32
+        const std::wstring wtmp = tmp.wstring();
+        HANDLE h = CreateFileW(
+            wtmp.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        auto write_all = [&](const void* src, size_t nbytes) -> bool {
+            const auto* p = static_cast<const uint8_t*>(src);
+            size_t rem = nbytes;
+            constexpr size_t kMaxWriteChunk = 64ULL * 1024ULL * 1024ULL;
+            while (rem > 0) {
+                const DWORD to_write = static_cast<DWORD>((std::min)(rem, kMaxWriteChunk));
+                DWORD written = 0;
+                if (!WriteFile(h, p, to_write, &written, nullptr) || written == 0) {
+                    return false;
+                }
+                p += written;
+                rem -= written;
+            }
+            return true;
+        };
+        const bool ok =
+            write_all(hdr.data(), hdr.size()) &&
+            (model_fingerprint.empty() || write_all(model_fingerprint.data(), model_fingerprint.size())) &&
+            (kv_mode.empty() || write_all(kv_mode.data(), kv_mode.size())) &&
+            (payload_bytes == 0 || write_all(payload, payload_bytes));
+        const BOOL closed = CloseHandle(h);
+        return ok && (closed != 0);
+#else
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (!ofs.is_open()) {
+            return false;
+        }
+        ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        if (!model_fingerprint.empty()) {
+            ofs.write(model_fingerprint.data(), static_cast<std::streamsize>(model_fingerprint.size()));
+        }
+        if (!kv_mode.empty()) {
+            ofs.write(kv_mode.data(), static_cast<std::streamsize>(kv_mode.size()));
+        }
+        if (payload_bytes > 0) {
+            ofs.write(static_cast<const char*>(payload), static_cast<std::streamsize>(payload_bytes));
+        }
+        ofs.flush();
+        return ofs.good();
+#endif
+    }
+
+    static DiskKvStatus read_and_verify_entry_file(
+        const std::filesystem::path& src,
+        const std::string& expected_model_fingerprint,
+        const std::string& expected_kv_mode,
+        std::vector<uint8_t>& out_buf,
+        uint64_t& out_token_count,
+        uint32_t& out_flags
+    ) {
+        std::array<uint8_t, kHeaderBytes> hdr{};
+        uint64_t actual_file_size = 0;
+
+#ifdef _WIN32
+        const std::wstring wsrc = src.wstring();
+        HANDLE h = CreateFileW(
+            wsrc.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+            nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            const DWORD err = GetLastError();
+            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+                return DiskKvStatus::kNotFound;
+            }
+            return DiskKvStatus::kErrIo;
+        }
+        struct HandleGuard {
+            HANDLE h;
+            ~HandleGuard() { if (h != INVALID_HANDLE_VALUE) CloseHandle(h); }
+        } guard{h};
+
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (!GetFileInformationByHandle(h, &fi)) {
+            return DiskKvStatus::kErrIo;
+        }
+        if ((fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            return DiskKvStatus::kNotFound;
+        }
+        actual_file_size = (static_cast<uint64_t>(fi.nFileSizeHigh) << 32) |
+                           static_cast<uint64_t>(fi.nFileSizeLow);
+        if (actual_file_size < kHeaderBytes) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+
+        auto read_exact = [&](void* dst, size_t nbytes) -> bool {
+            auto* p = static_cast<uint8_t*>(dst);
+            size_t rem = nbytes;
+            constexpr size_t kMaxReadChunk = 64ULL * 1024ULL * 1024ULL;
+            while (rem > 0) {
+                const DWORD to_read = static_cast<DWORD>((std::min)(rem, kMaxReadChunk));
+                DWORD got = 0;
+                if (!ReadFile(h, p, to_read, &got, nullptr) || got == 0) {
+                    return false;
+                }
+                p += got;
+                rem -= got;
+            }
+            return true;
+        };
+
+        if (!read_exact(hdr.data(), hdr.size())) {
+            return DiskKvStatus::kErrIo;
+        }
+#else
+        std::error_code ec;
+        if (!std::filesystem::exists(src, ec) || !std::filesystem::is_regular_file(src, ec)) {
+            return DiskKvStatus::kNotFound;
+        }
+        actual_file_size = std::filesystem::file_size(src, ec);
+        if (ec) {
+            return DiskKvStatus::kErrIo;
+        }
+        if (actual_file_size < kHeaderBytes) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+        std::ifstream ifs(src, std::ios::binary);
+        if (!ifs.is_open()) {
+            return DiskKvStatus::kErrIo;
+        }
+        ifs.read(reinterpret_cast<char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+        if (ifs.gcount() != static_cast<std::streamsize>(kHeaderBytes)) {
+            return DiskKvStatus::kErrIo;
+        }
+#endif
+
+        if (std::memcmp(hdr.data(), kMagic, 8) != 0) {
+            return DiskKvStatus::kErrBadMagic;
+        }
+        const uint32_t ver = detail::get_u32_le(hdr.data() + 8);
+        if (ver != kFormatVersion) {
+            return DiskKvStatus::kErrBadVersion;
+        }
+        const uint32_t hdr_bytes = detail::get_u32_le(hdr.data() + 12);
+        if (hdr_bytes != kHeaderBytes) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+
+        const uint64_t token_count   = detail::get_u64_le(hdr.data() + 16);
+        const uint64_t payload_bytes = detail::get_u64_le(hdr.data() + 24);
+        const uint32_t fp_len        = detail::get_u32_le(hdr.data() + 40);
+        const uint32_t kv_len        = detail::get_u32_le(hdr.data() + 44);
+        const uint32_t flags         = detail::get_u32_le(hdr.data() + 48);
+        const uint32_t stored_hcrc   = detail::get_u32_le(hdr.data() + 52);
+
+        if (fp_len > kMaxMetaStrLen || kv_len > kMaxMetaStrLen) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+        const uint64_t expected_total = static_cast<uint64_t>(kHeaderBytes) +
+                                        static_cast<uint64_t>(fp_len) +
+                                        static_cast<uint64_t>(kv_len) +
+                                        payload_bytes;
+        if (expected_total != actual_file_size) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+
+        std::string stored_fp(fp_len, '\0');
+        std::string stored_kv(kv_len, '\0');
+#ifdef _WIN32
+        if (fp_len > 0 && !read_exact(stored_fp.data(), fp_len)) return DiskKvStatus::kErrIo;
+        if (kv_len > 0 && !read_exact(stored_kv.data(), kv_len)) return DiskKvStatus::kErrIo;
+#else
+        if (fp_len > 0) {
+            ifs.read(stored_fp.data(), static_cast<std::streamsize>(fp_len));
+            if (ifs.gcount() != static_cast<std::streamsize>(fp_len)) return DiskKvStatus::kErrIo;
+        }
+        if (kv_len > 0) {
+            ifs.read(stored_kv.data(), static_cast<std::streamsize>(kv_len));
+            if (ifs.gcount() != static_cast<std::streamsize>(kv_len)) return DiskKvStatus::kErrIo;
+        }
+#endif
+
+        uint32_t calc_hcrc = detail::Crc32c::update(0u, hdr.data(), 52);
+        calc_hcrc = detail::Crc32c::update(calc_hcrc, hdr.data() + 56, 40);
+        calc_hcrc = detail::Crc32c::update(calc_hcrc, stored_fp.data(), stored_fp.size());
+        calc_hcrc = detail::Crc32c::update(calc_hcrc, stored_kv.data(), stored_kv.size());
+        if (calc_hcrc != stored_hcrc) {
+            return DiskKvStatus::kErrCorruptHeader;
+        }
+
+        if (stored_fp != expected_model_fingerprint) {
+            return DiskKvStatus::kErrModelMismatch;
+        }
+        if (stored_kv != expected_kv_mode) {
+            return DiskKvStatus::kErrKvModeMismatch;
+        }
+
+        std::vector<uint8_t> buf(static_cast<size_t>(payload_bytes));
+        detail::Sha256 sha;
+        if (payload_bytes > 0) {
+            // Pipelined 4 MiB sequential reads + L3-hot SHA-256 verification (avoids 2x DRAM pass!)
+            constexpr size_t kHashChunkBytes = 4ULL * 1024ULL * 1024ULL;
+            size_t off = 0;
+            const size_t total = static_cast<size_t>(payload_bytes);
+            while (off < total) {
+                const size_t chunk = (std::min)(kHashChunkBytes, total - off);
+#ifdef _WIN32
+                if (!read_exact(buf.data() + off, chunk)) {
+                    return DiskKvStatus::kErrIo;
+                }
+#else
+                ifs.read(reinterpret_cast<char*>(buf.data() + off), static_cast<std::streamsize>(chunk));
+                if (ifs.gcount() != static_cast<std::streamsize>(chunk)) {
+                    return DiskKvStatus::kErrIo;
+                }
+#endif
+                sha.update(buf.data() + off, chunk);
+                off += chunk;
+            }
+        }
+
+        const auto calc_sha = sha.final_bytes();
+        if (std::memcmp(calc_sha.data(), hdr.data() + 56, 32) != 0) {
+            return DiskKvStatus::kErrCorruptPayload;
+        }
+
+        out_buf = std::move(buf);
+        out_token_count = token_count;
+        out_flags = flags;
+        return DiskKvStatus::kOk;
+    }
+
     static uint64_t current_process_id() noexcept {
 #ifdef _WIN32
         return static_cast<uint64_t>(GetCurrentProcessId());

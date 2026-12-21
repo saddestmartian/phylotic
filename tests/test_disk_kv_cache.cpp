@@ -257,7 +257,50 @@ static void test_lru_eviction_under_byte_cap(const std::filesystem::path& root) 
 static void test_from_gb_factory(const std::filesystem::path& root) {
     DiskKvCache c = DiskKvCache::from_gb(root / "gb_check", 32);
     CHECK(c.max_bytes() == 32ULL * 1024ULL * 1024ULL * 1024ULL);
-    std::printf("[PASS] 6/6 DiskKvCache::from_gb(32) default quota verified\n");
+    std::printf("[PASS] 6/7 DiskKvCache::from_gb(32) default quota verified\n");
+}
+
+static void test_shani_vs_scalar_exactness_and_throughput() {
+    // Verify 100% FIPS 180-4 bit-exactness across block boundaries, unaligned lengths, and streaming chunked updates!
+    const size_t test_sizes[] = {0, 1, 3, 55, 56, 57, 63, 64, 65, 127, 128, 129, 1000, 4096, 65537, 1024 * 1024};
+    for (size_t sz : test_sizes) {
+        const std::vector<uint8_t> data = make_pattern(sz, static_cast<uint8_t>(sz & 0xFFu));
+        const auto d_fast   = detail::Sha256::digest(data.data(), data.size());
+        const auto d_scalar = detail::Sha256::digest_scalar(data.data(), data.size());
+        CHECK(d_fast == d_scalar);
+
+        // Also verify streaming chunked update (odd chunk size 37 bytes) matches single-shot bit-for-bit!
+        detail::Sha256 streamed;
+        size_t off = 0;
+        while (off < data.size()) {
+            const size_t n = (std::min)(static_cast<size_t>(37), data.size() - off);
+            streamed.update(data.data() + off, n);
+            off += n;
+        }
+        CHECK(streamed.final_bytes() == d_scalar);
+    }
+
+    // Throughput benchmark on 32 MiB buffer: scalar vs active (SHA-NI on supported x86-64 CPUs)
+    constexpr size_t kBenchBytes = 32ULL * 1024ULL * 1024ULL;
+    const std::vector<uint8_t> big = make_pattern(kBenchBytes, 0x5Au);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto d_sc = detail::Sha256::digest_scalar(big.data(), big.size());
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto d_hw = detail::Sha256::digest(big.data(), big.size());
+    const auto t2 = std::chrono::steady_clock::now();
+    CHECK(d_hw == d_sc);
+
+    const double sc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double hw_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+    const double mb    = static_cast<double>(kBenchBytes) / (1024.0 * 1024.0);
+    const double sc_mbs = mb / (sc_ms / 1000.0);
+    const double hw_mbs = mb / (hw_ms / 1000.0);
+    const double speedup = hw_mbs / (sc_mbs > 1e-6 ? sc_mbs : 1e-6);
+
+    std::printf("[PASS] 7/7 SHA-256 bit-exactness (16 sizes + chunked) & throughput: sha_ni=%s | scalar=%.1f MB/s (%.2f ms) | active=%.1f MB/s (%.2f ms) | speedup=%.2fx\n",
+                detail::Sha256::sha_ni_supported() ? "ON" : "OFF(scalar)",
+                sc_mbs, sc_ms, hw_mbs, hw_ms, speedup);
 }
 
 int main() {
@@ -268,6 +311,7 @@ int main() {
     test_atomic_replace(tmp.dir);
     test_lru_eviction_under_byte_cap(tmp.dir);
     test_from_gb_factory(tmp.dir);
-    std::printf("[PASS] test_disk_kv_cache: ALL 6 suites verified!\n");
+    test_shani_vs_scalar_exactness_and_throughput();
+    std::printf("[PASS] test_disk_kv_cache: ALL 7 suites verified!\n");
     return 0;
 }

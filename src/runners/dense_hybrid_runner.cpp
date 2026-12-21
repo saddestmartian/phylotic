@@ -1119,6 +1119,11 @@ public:
             disk_kv_cache_ = std::make_unique<DiskKvCache>(cfg_.kv_cache_dir, max_bytes);
         }
 
+        // Lever #3: Initialize persistent cross-request Online Bayesian Speculation Controller
+        // (persists across requests; reset ONLY on explicit `clear_caches_and_reset_sampling()`!).
+        spec_ctrl_.set_config(make_bayesian_spec_cfg());
+        spec_ctrl_.reset();
+
         const double arena_used_mb = arena_->used_bytes() / (1024.0 * 1024.0);
         const double arena_cap_mb  = arena_->capacity_bytes() / (1024.0 * 1024.0);
         const double vmm_comm_mb   = vmm_kv_committed_bytes() / (1024.0 * 1024.0);
@@ -1296,6 +1301,7 @@ public:
         prefix_cache_bytes_ = 0;
         invalidate_live_vram_state();
         if (session_sam_) session_sam_->reset();
+        spec_ctrl_.reset();
         if (token_counts_dirty_) {
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
             OPTC_CK(cudaStreamSynchronize(st_main_));
@@ -2927,20 +2933,15 @@ public:
             begin_async_live_swa_ckpt_capture(prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true);
         }
 
-        // Only push small prompts into full RAM-capped host `prefix_cache_` (never stalls 4K..1M prefill or OOMs 1M!),
-        // and write-through long prefix snapshots (>= 512 tokens) to persistent NVMe Disk KV Cache when enabled.
+        // Only push small prompts into full RAM-capped host `prefix_cache_` (never stalls 4K..1M prefill or OOMs 1M!).
+        // Persistent NVMe Disk KV write-through is STRICTLY deferred until AFTER `t_dec1` / client streaming
+        // (0 ms TTFT stall!) and skipped when `(prompt_n - cache_n) < disk_kv_min_tokens_`!
         const bool want_ram_snap  = (best_snap_idx < 0 || cache_n < prompt_n) && should_store_full_host_snapshot(prompt_n);
         const bool want_disk_snap = (disk_kv_cache_ != nullptr) && (prompt_n >= disk_kv_min_tokens_) &&
-                                    (!exact_disk_hit) && (cache_n < prompt_n);
-        if (want_ram_snap || want_disk_snap) {
+                                    (!exact_disk_hit) && ((prompt_n - cache_n) >= disk_kv_min_tokens_);
+        if (want_ram_snap) {
             DensePrefixSnapshot snap = capture_snapshot(prompt_ids, prompt_n);
-            if (want_disk_snap) {
-                const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
-                (void)persist_snapshot_to_disk_locked(snap, ph);
-            }
-            if (want_ram_snap) {
-                store_snapshot(std::move(snap));
-            }
+            store_snapshot(std::move(snap));
         }
 
         // 4. Upload per-request sampling params & sample first generated token (no redundant stream sync!)
@@ -2953,6 +2954,14 @@ public:
         st.cache_n    = cache_n;
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
         hooks_.emit_prefill(prompt_n, cache_n);
+
+        // Rare fallback: if pinned SWA checkpoints are disabled AND a large prompt needs Disk KV persistence,
+        // capture before decode mutates SWA rings (still AFTER `t_pre1` so TTFT sees 0 ms stall, and NVMe write
+        // still runs AFTER `t_dec1`!). When pinned SWA checkpoints are active (default), zero capture runs here!
+        DensePrefixSnapshot deferred_fallback_disk_snap;
+        if (want_disk_snap && !want_ram_snap && !has_any_swa_ckpt_enabled()) {
+            deferred_fallback_disk_snap = capture_snapshot(prompt_ids, prompt_n);
+        }
 
         // Wave M5 Pillar 2: Incremental SessionSam update AFTER `t_pre1` -> 0.00 ms Warm TTFT overhead!
         const bool sam_active = sam_enabled_ && !use_pen && (session_sam_ != nullptr) &&
@@ -3014,9 +3023,8 @@ public:
                 wait_swa_ckpt_on_main();
                 const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
                 if (cfg_.sam_enabled && sam_active && max_steps > 0) {
-                    // Lever #3: Online Bayesian Speculation Controller for SAM-only (no drafter) mode
-                    BayesianSpecController spec_ctrl(make_bayesian_spec_cfg());
-                    const bool use_bayesian = spec_ctrl.config().bayesian_enabled;
+                    // Lever #3: Persistent cross-request Online Bayesian Speculation Controller for SAM-only mode
+                    const bool use_bayesian = spec_ctrl_.config().bayesian_enabled;
                     int32_t cur_tok = next_tok;
                     while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
                         const int rem = max_gen - emitted;
@@ -3025,9 +3033,9 @@ public:
                         SamMatchInfo minfo{};
                         int k_prop = 0;
                         if (max_k >= 2) {
-                            const int probe_min_match = (use_bayesian && spec_ctrl.config().sam_short_hit_enabled &&
+                            const int probe_min_match = (use_bayesian && spec_ctrl_.config().sam_short_hit_enabled &&
                                                          !cfg_.sam_min_match_explicit)
-                                ? std::min(sam_min_match_, spec_ctrl.config().sam_short_min_match_len)
+                                ? std::min(sam_min_match_, spec_ctrl_.config().sam_short_min_match_len)
                                 : sam_min_match_;
                             k_prop = session_sam_->propose_from_tail(sam_draft, max_k, probe_min_match, &minfo);
                         }
@@ -3041,7 +3049,7 @@ public:
                             q.sam_available_k      = k_prop;
                             q.sam_match_len        = minfo.match_len;
                             q.max_tokens_remaining = std::min(rem - 1, (max_ctx_ - 1) - cur_pos);
-                            dec = spec_ctrl.select_action(q);
+                            dec = spec_ctrl_.select_action(q);
                             ++bayesian_decisions_total_;
                             if (dec.is_calibration_probe) ++bayesian_probes_total_;
                         } else if (k_prop >= 2) {
@@ -3070,7 +3078,7 @@ public:
                                 out.is_sampled          = !greedy_req;
                                 out.sam_match_len       = minfo.match_len;
                                 out.observed_latency_ms = step_ms;
-                                spec_ctrl.observe_outcome(out);
+                                spec_ctrl_.observe_outcome(out);
                             }
                             if (dec.action == SpecActionKind::SAM_SHORT) ++sam_short_rounds_total_;
                             else ++sam_burst_rounds_total_;
@@ -3106,7 +3114,7 @@ public:
                             out.n_accepted          = 0;
                             out.is_sampled          = !greedy_req;
                             out.observed_latency_ms = step_ms;
-                            spec_ctrl.observe_outcome(out);
+                            spec_ctrl_.observe_outcome(out);
                         }
                         live_tokens_.push_back(fed_tok);
                         live_swa_max_written_ = std::max(live_swa_max_written_, static_cast<int>(live_tokens_.size()));
@@ -3188,14 +3196,15 @@ public:
                 }
             }
         } else {
-            // Wave M5/M6: Online Bayesian Speculation Controller (Lever #3) + Short-Hit SAM K=4..15 & Burst K=16..63
-            //             + Adaptive Tree-DFlash2 (B=4/8/16) Phase-Rotated Async #1 SPEC_WHILE + Linear SPEC_WHILE fallback!
+            // Wave M5/M6: Persistent Cross-Request Online Bayesian Speculation Controller (Lever #3)
+            //             + Short-Hit SAM K=4..15 & Full-Horizon Burst K=16..63
+            //             + Locked Tree-DFlash2 (`B = dflash_tree_verify_size_ = 16`, single Blackwell M=16 TC tile!)
+            //             Phase-Rotated Async #1 SPEC_WHILE + Linear SPEC_WHILE fallback!
             //             (OPTC_SPEC_BAYESIAN=0 cleanly reverts to Wave M5 behavior!)
-            BayesianSpecController spec_ctrl(make_bayesian_spec_cfg());
-            const bool use_bayesian = spec_ctrl.config().bayesian_enabled;
+            const bool use_bayesian = spec_ctrl_.config().bayesian_enabled;
             const int sam_probe_min_match =
-                (use_bayesian && spec_ctrl.config().sam_short_hit_enabled && !cfg_.sam_min_match_explicit)
-                    ? std::min(sam_min_match_, spec_ctrl.config().sam_short_min_match_len)
+                (use_bayesian && spec_ctrl_.config().sam_short_hit_enabled && !cfg_.sam_min_match_explicit)
+                    ? std::min(sam_min_match_, spec_ctrl_.config().sam_short_min_match_len)
                     : sam_min_match_;
 
             int32_t anchor = next_tok;
@@ -3223,7 +3232,6 @@ public:
                     bool run_sam_step     = false;
                     int  sam_k_run        = 0;
                     bool force_plain_step = false;
-                    int  adaptive_tree_b  = dflash_tree_verify_size_;
 
                     if (use_bayesian) {
                         SpecStepQuery q;
@@ -3234,7 +3242,7 @@ public:
                         q.sam_available_k      = k_prop;
                         q.sam_match_len        = minfo.match_len;
                         q.max_tokens_remaining = std::max(0, budget_rem);
-                        bay_dec = spec_ctrl.select_action(q);
+                        bay_dec = spec_ctrl_.select_action(q);
                         ++bayesian_decisions_total_;
                         if (bay_dec.is_calibration_probe) ++bayesian_probes_total_;
 
@@ -3243,10 +3251,9 @@ public:
                             bay_dec.width_k >= 2 && k_prop >= 2) {
                             run_sam_step = true;
                             sam_k_run    = std::min(bay_dec.width_k, k_prop);
-                        } else if (bay_dec.action == SpecActionKind::PLAIN) {
+                        } else if (bay_dec.action == SpecActionKind::PLAIN &&
+                                   spec_ctrl_.source_obs_steps(SpecSource::DRAFTER, !greedy_req) >= 8) {
                             force_plain_step = true;
-                        } else if (bay_dec.action == SpecActionKind::DRAFTER) {
-                            adaptive_tree_b = select_adaptive_tree_budget(bay_dec, cur_pos);
                         }
                     } else if (sam_active && rem >= 2 && k_prop >= 2) {
                         // Wave M5 baseline (`OPTC_SPEC_BAYESIAN=0`)
@@ -3275,7 +3282,7 @@ public:
                             out.is_sampled          = !greedy_req;
                             out.sam_match_len       = minfo.match_len;
                             out.observed_latency_ms = step_ms;
-                            spec_ctrl.observe_outcome(out);
+                            spec_ctrl_.observe_outcome(out);
                             if (bay_dec.action == SpecActionKind::SAM_SHORT) ++sam_short_rounds_total_;
                             else ++sam_burst_rounds_total_;
                         } else {
@@ -3325,7 +3332,7 @@ public:
                             out.n_accepted          = 0;
                             out.is_sampled          = !greedy_req;
                             out.observed_latency_ms = step_ms;
-                            spec_ctrl.observe_outcome(out);
+                            spec_ctrl_.observe_outcome(out);
                         }
                         st.t1_tail_rounds += 1;
                         live_tokens_.push_back(fed_tok);
@@ -3339,15 +3346,14 @@ public:
                         continue;
                     }
 
-                    // Path A: Wave M5/M6 — Adaptive Tree-DFlash2 (`B=4/8/16`) Phase-Rotated Async #1 `SPEC_WHILE`!
-                    const int B_tree = use_bayesian ? adaptive_tree_b : dflash_tree_verify_size_;
+                    // Path A: Wave M5/M6 — Locked Tree-DFlash2 (`B = dflash_tree_verify_size_ = 16`, single M=16 TC tile!)
+                    // Phase-Rotated Async #1 `SPEC_WHILE` (never shrinks B_tree -> preserves EXACT parity & full emit/r!).
+                    const int B_tree = dflash_tree_verify_size_;
                     if (use_tree_dflash_ && !use_pen && can_use_spec_while() &&
                         rem >= 2 && B_tree >= 2 && (cur_pos + B_tree <= max_ctx_)) {
                         ensure_tree_spec_while_graph_captured(greedy_req, B_tree);
                         if (get_tree_spec_while_exec(greedy_req, B_tree) != nullptr) {
-                            const int chunk_rounds = (sam_hot || (use_bayesian && bay_dec.is_calibration_probe))
-                                ? 1
-                                : effective_spec_while_chunk_rounds(cur_pos);
+                            const int chunk_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos);
                             sam_hot = false;
 
                             const auto t_chunk0 = std::chrono::steady_clock::now();
@@ -3386,7 +3392,7 @@ public:
                                     out.is_sampled          = !greedy_req;
                                     // Skip round-0 (may include async SWA ckpt wait) and sub-0.5ms mini-model timer noise
                                     out.observed_latency_ms = (r > 0 && round_ms >= 0.5) ? round_ms : 0.0;
-                                    spec_ctrl.observe_outcome(out);
+                                    spec_ctrl_.observe_outcome(out);
                                 }
 
                                 st.spec_rounds   += 1;
@@ -3449,7 +3455,7 @@ public:
                                         const int pk = session_sam_->propose_from_tail(
                                             probe_buf, probe_max_k, sam_probe_min_match, &pinfo);
                                         const bool do_wakeup = use_bayesian
-                                            ? should_wakeup_sam_mid_chunk(spec_ctrl, !greedy_req, pk, pinfo.match_len, probe_max_k, B_tree)
+                                            ? should_wakeup_sam_mid_chunk(spec_ctrl_, !greedy_req, pk, pinfo.match_len, probe_max_k, B_tree)
                                             : (pk >= 2);
                                         if (do_wakeup) {
                                             signal_spec_while_host_cancel();
@@ -3556,7 +3562,7 @@ public:
                                 out.n_accepted          = acc;
                                 out.is_sampled          = !greedy_req;
                                 out.observed_latency_ms = round_ms;
-                                spec_ctrl.observe_outcome(out);
+                                spec_ctrl_.observe_outcome(out);
                             }
 
                             st.spec_rounds   += 1;
@@ -3655,7 +3661,7 @@ public:
                         out.n_accepted          = accepted_draft;
                         out.is_sampled          = !greedy_req;
                         out.observed_latency_ms = sp_ms;
-                        spec_ctrl.observe_outcome(out);
+                        spec_ctrl_.observe_outcome(out);
                     }
 
                     const int n_commit = accepted_draft + 1;
@@ -3723,6 +3729,32 @@ public:
         auto t_dec1 = std::chrono::steady_clock::now();
         st.completion_tokens = emitted;
         st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+
+        // Lever #5: Deferred NVMe Disk KV write-through AFTER `t_dec1` & client streaming (0 ms TTFT & decode stall!).
+        // Runs BEFORE end-of-decode SWA ckpt capture so the prompt-boundary Pinned SWA Checkpoint is guaranteed intact!
+        if (want_disk_snap) {
+            const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
+            if (disk_persisted_hashes_.find(ph) == disk_persisted_hashes_.end()) {
+                bool persisted = false;
+                for (auto it = prefix_cache_.rbegin(); it != prefix_cache_.rend(); ++it) {
+                    if (it->seq_len == prompt_n && it->tokens == prompt_ids) {
+                        (void)persist_snapshot_to_disk_locked(*it, ph);
+                        persisted = true;
+                        break;
+                    }
+                }
+                if (!persisted) {
+                    DensePrefixSnapshot disk_snap_out;
+                    if (capture_snapshot_from_swa_ckpt_and_gpu(prompt_ids, prompt_n, disk_snap_out)) {
+                        (void)persist_snapshot_to_disk_locked(disk_snap_out, ph);
+                        persisted = true;
+                    } else if (deferred_fallback_disk_snap.seq_len == prompt_n) {
+                        (void)persist_snapshot_to_disk_locked(deferred_fallback_disk_snap, ph);
+                        persisted = true;
+                    }
+                }
+            }
+        }
 
         // Wave M4-4a: Capture async end-of-decode SWA checkpoint (turn boundary!) on st_aux_
         // AFTER user response & decode_ms are complete -> 0 ms decode latency overhead, enables
@@ -6348,12 +6380,8 @@ private:
         const int max_b = use_tree_dflash_ ? dflash_tree_verify_size_
                         : (has_drafter_ ? dflash2_cfg_.block_size : 0);
         cfg.drafter_widths.clear();
-        if (max_b >= 4)  cfg.drafter_widths.push_back(3);   // B = 4 (3 draft slots)
-        if (max_b >= 8)  cfg.drafter_widths.push_back(7);   // B = 8 (7 draft slots)
-        if (max_b >= 16) cfg.drafter_widths.push_back(15);  // B = 16 (15 draft slots)
-        if (max_b >= 2 && cfg.drafter_widths.empty()) {
-            cfg.drafter_widths.push_back(max_b - 1);
-        } else if (max_b >= 2 && (max_b - 1) > cfg.drafter_widths.back()) {
+        if (max_b >= 2) {
+            // Lock Tree-DFlash2 to full `B = dflash_tree_verify_size_` (`16`, single Blackwell M=16 TC tile!)
             cfg.drafter_widths.push_back(max_b - 1);
         }
         cfg.default_static_drafter_width = (max_b >= 2) ? (max_b - 1) : 0;
@@ -6363,7 +6391,6 @@ private:
         // Physically calibrated Blackwell TC + parallel DFlash-2 priors (EWMA refines online on real 30B):
         //   - DFlash-2 block diffusion drafts all slots in parallel -> drafter_per_tok_ms = 0.0
         //   - Target T<=16 fits in one M=16 TC tile -> low marginal verify_per_tok_ms
-        //   - Weakly-informative p0=0.70 prior starts at B=16 and adapts smoothly to B=8 -> B=4 -> PLAIN
         const bool is_full_30b     = (shape_.n_layers >= 32);
         cfg.drafter_prior_alpha    = 2.8;
         cfg.drafter_prior_beta     = 1.2;
@@ -6376,29 +6403,7 @@ private:
         return cfg;
     }
 
-    int select_adaptive_tree_budget(const SpecDecision& dec, int cur_pos) const noexcept {
-        const int b_max = std::min(dflash_tree_verify_size_,
-                                   std::min(dense_sampler::kTreeMaxNodes,
-                                            std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos)));
-        if (b_max < 2) return b_max;
-        int b_sel = dflash_tree_verify_size_;
-        if (dec.width_k <= 4)       b_sel = 4;
-        else if (dec.width_k <= 10) b_sel = 8;
-        else                        b_sel = 16;
-        // Let ±1 calibration probes actually exercise adjacent {4, 8, 16} verify buckets!
-        if (dec.is_calibration_probe) {
-            if (dec.probe_delta > 0) {
-                if (b_sel == 4 && b_max >= 8) b_sel = 8;
-                else if (b_sel == 8 && b_max >= 16) b_sel = 16;
-            } else if (dec.probe_delta < 0) {
-                if (b_sel == 16) b_sel = 8;
-                else if (b_sel == 8) b_sel = 4;
-            }
-        }
-        return std::max(2, std::min(b_sel, b_max));
-    }
-
-    // Const non-mutating check for mid-chunk SPEC_WHILE SAM wakeup (preserves prose zero-false-trigger LCB + hysteresis!).
+    // Const non-mutating check for mid-chunk SPEC_WHILE SAM wakeup (delegates to shared BayesianSpecController helper!).
     static bool should_wakeup_sam_mid_chunk(
         const BayesianSpecController& ctrl,
         bool is_sampled,
@@ -6407,41 +6412,16 @@ private:
         int budget,
         int active_tree_b
     ) noexcept {
-        const auto& cfg = ctrl.config();
         if (sam_avail_k < 2 || budget < 2) return false;
-        const int draft_k = std::max(1, active_tree_b - 1);
-        const double draft_score =
-            ctrl.expected_tokens(SpecSource::DRAFTER, draft_k, is_sampled) /
-            ctrl.estimated_latency_ms(SpecActionKind::DRAFTER, draft_k);
-
-        // 1. Long exact suffix match -> SAM_BURST (K=16..63)
-        if (sam_avail_k >= cfg.sam_burst_min_k &&
-            sam_match_len >= cfg.sam_burst_min_match_len &&
-            budget >= cfg.sam_burst_min_k) {
-            const int k_hi = std::min({cfg.sam_burst_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
-            for (int k = cfg.sam_burst_min_k; k <= k_hi; ++k) {
-                const double sc = ctrl.expected_tokens(SpecSource::SAM_BURST, k, is_sampled, sam_match_len) /
-                                  ctrl.estimated_latency_ms(SpecActionKind::SAM_BURST, k);
-                if (sc > draft_score) return true;
-            }
-        }
-        // 2. Short-hit SAM_SHORT (K=4..15) ONLY when LCB + hysteresis strictly beats active drafter!
-        if (cfg.sam_short_hit_enabled &&
-            sam_avail_k >= cfg.sam_short_min_k &&
-            sam_match_len >= cfg.sam_short_min_match_len &&
-            budget >= cfg.sam_short_min_k) {
-            const double slot0_mean = ctrl.slot_posterior_mean(SpecSource::SAM_SHORT, 0, is_sampled, sam_match_len);
-            if (slot0_mean < cfg.sam_short_min_post_mean) return false;
-            const double req_floor = draft_score * (1.0 + cfg.sam_short_hysteresis_margin);
-            const int k_hi = std::min({cfg.sam_short_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
-            for (int k = cfg.sam_short_min_k; k <= k_hi; ++k) {
-                const double sc = ctrl.expected_tokens(SpecSource::SAM_SHORT, k, is_sampled, sam_match_len,
-                                                       nullptr, 0, nullptr, /*conservative_lcb=*/true) /
-                                  ctrl.estimated_latency_ms(SpecActionKind::SAM_SHORT, k);
-                if (sc > req_floor) return true;
-            }
-        }
-        return false;
+        SpecStepQuery q{};
+        q.is_sampled           = is_sampled;
+        q.drafter_available    = (active_tree_b >= 2);
+        q.drafter_is_tree      = true;
+        q.sam_available        = true;
+        q.sam_available_k      = sam_avail_k;
+        q.sam_match_len        = sam_match_len;
+        q.max_tokens_remaining = budget;
+        return ctrl.would_prefer_sam_const(q);
     }
 
     // =========================================================================
@@ -6800,6 +6780,87 @@ private:
             snap.global_kv_sc.size() * sizeof(float) +
             snap.last_logits.size() * sizeof(float);
         return snap;
+    }
+
+    // Assemble a full prompt-boundary `DensePrefixSnapshot` AFTER decode finishes:
+    // reuses the already-captured async Pinned SWA Checkpoint (SWA rings + draft SWA + last logits at `seq_len`)
+    // plus the immutable Global NoPE KV prefix pages `[0 .. (seq_len+511)/512 - 1]` from VRAM -> 0 ms TTFT stall!
+    bool capture_snapshot_from_swa_ckpt_and_gpu(
+        const std::vector<int32_t>& tokens,
+        int seq_len,
+        DensePrefixSnapshot& snap
+    ) {
+        sync_swa_ckpt_if_pending();
+        const LiveSwaCheckpoint* ck_ptr = nullptr;
+        for (const auto& ck : live_swa_ckpts_) {
+            if (ck.enabled && ck.valid && ck.seq_len == seq_len && ck.has_logits &&
+                (!has_drafter_ || ck.has_draft_ctx)) {
+                ck_ptr = &ck;
+                break;
+            }
+        }
+        if (!ck_ptr) return false;
+        const auto& ck = *ck_ptr;
+
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        snap = DensePrefixSnapshot{};
+        snap.tokens  = tokens;
+        snap.seq_len = seq_len;
+
+        // SWA rings + draft SWA rings + last logits directly from pinned checkpoint
+        snap.swa_kv_bf16.resize(ck.swa_elems);
+        if (ck.swa_elems > 0) {
+            std::memcpy(snap.swa_kv_bf16.data(), ck.pinned_swa_kv, ck.swa_elems * sizeof(uint16_t));
+        }
+        if (has_drafter_ && ck.draft_swa_elems > 0 && ck.pinned_draft_swa_kv != nullptr) {
+            snap.draft_swa_kv_bf16.resize(ck.draft_swa_elems);
+            std::memcpy(snap.draft_swa_kv_bf16.data(), ck.pinned_draft_swa_kv, ck.draft_swa_elems * sizeof(uint16_t));
+        }
+        snap.last_logits.resize(ck.logits_elems);
+        if (ck.logits_elems > 0 && ck.pinned_last_logits != nullptr) {
+            std::memcpy(snap.last_logits.data(), ck.pinned_last_logits, ck.logits_elems * sizeof(float));
+        }
+
+        // Global NoPE active pages `[0 .. n_pages - 1]` (immutable across decode tokens >= seq_len)
+        const int n_pages = (seq_len + 511) / 512;
+        ensure_global_kv_pages_committed(n_pages);
+        snap.n_global_pages = n_pages;
+        const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
+        const size_t D   = dense_launch::kDenseAttnHeadDim;
+        if (n_global_ > 0 && n_pages > 0) {
+            if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                const size_t per_l = static_cast<size_t>(n_pages) * Hkv * 512ULL * D;
+                snap.global_kv_bf16.resize(static_cast<size_t>(n_global_) * 2ULL * per_l);
+                for (int g = 0; g < n_global_; ++g) {
+                    OPTC_CK(cudaMemcpy(snap.global_kv_bf16.data() + static_cast<size_t>(2 * g) * per_l,
+                                       d_glob_k_bf16_[g], per_l * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    OPTC_CK(cudaMemcpy(snap.global_kv_bf16.data() + static_cast<size_t>(2 * g + 1) * per_l,
+                                       d_glob_v_bf16_[g], per_l * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                }
+            } else {
+                const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
+                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
+                const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
+                snap.global_kv_q.resize(static_cast<size_t>(n_global_) * q_per_l);
+                snap.global_kv_sc.resize(static_cast<size_t>(n_global_) * sc_per_l);
+                for (int g = 0; g < n_global_; ++g) {
+                    OPTC_CK(cudaMemcpy(snap.global_kv_q.data() + static_cast<size_t>(g) * q_per_l,
+                                       d_glob_kv_q_[g], q_per_l * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                    OPTC_CK(cudaMemcpy(snap.global_kv_sc.data() + static_cast<size_t>(g) * sc_per_l,
+                                       d_glob_kv_sc_[g], sc_per_l * sizeof(float), cudaMemcpyDeviceToHost));
+                }
+            }
+        }
+        snap.host_bytes =
+            snap.tokens.size() * sizeof(int32_t) +
+            snap.swa_kv_bf16.size() * sizeof(uint16_t) +
+            snap.draft_swa_kv_bf16.size() * sizeof(uint16_t) +
+            snap.global_kv_bf16.size() * sizeof(uint16_t) +
+            snap.global_kv_q.size() * sizeof(uint32_t) +
+            snap.global_kv_sc.size() * sizeof(float) +
+            snap.last_logits.size() * sizeof(float);
+        return true;
     }
 
     size_t estimate_full_snapshot_bytes(int seq_len) const noexcept {
@@ -7295,6 +7356,7 @@ private:
     uint64_t                        disk_kv_hits_              = 0;
     uint64_t                        disk_kv_writes_            = 0;
     std::unordered_set<std::string> disk_persisted_hashes_;
+    BayesianSpecController          spec_ctrl_;
     uint64_t                        bayesian_decisions_total_  = 0;
     uint64_t                        bayesian_probes_total_     = 0;
     uint64_t                        sam_short_rounds_total_    = 0;

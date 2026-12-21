@@ -491,7 +491,7 @@ static inline BayesianSpecConfig make_qwen4_bayesian_cfg() {
     cfg.drafter_per_tok_ms           = 0.03;
     cfg.sam_short_min_match_len      = 4;
     cfg.sam_burst_min_match_len      = 6;
-    cfg.sam_strong_match_len         = 8;
+    cfg.sam_strong_match_len         = 10;
     return cfg;
 }
 
@@ -4826,7 +4826,7 @@ public:
                     PreDrawSlotFeature last_dmtp_pre_feat{};
                     PreDrawSlotFeature dmtp_slot_feats[dmtp::kDmtpMaxTotalDrafts]{};
 
-                    auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1) -> PrefetchedSamState {
+                    auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1, bool const_probe = false) -> PrefetchedSamState {
                         PrefetchedSamState res{};
                         res.valid = true;
                         if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
@@ -4855,7 +4855,9 @@ public:
                                 sq.sam_match_len        = sinfo.match_len;
                                 sq.max_tokens_remaining = ask_k;
                                 sq.pre_step_feature     = last_dmtp_pre_feat;
-                                const SpecDecision dec = spec_ctrl_.select_action(sq);
+                                const SpecDecision dec = const_probe
+                                    ? spec_ctrl_.peek_action_const(sq)
+                                    : spec_ctrl_.select_action(sq);
                                 if (dec.action == SpecActionKind::SAM_SHORT || dec.action == SpecActionKind::SAM_BURST) {
                                     ns_use = std::min(ns, dec.width_k);
                                     chosen_act = dec.action;
@@ -5519,7 +5521,7 @@ public:
                                             const int next_eff = std::min(next_rem, next_ctx_rem);
                                             if (next_eff >= 2) {
                                                 if (bayesian_on) {
-                                                    const auto chk_sam = probe_sam_fast_path(next_eff, rec.next_pos);
+                                                    const auto chk_sam = probe_sam_fast_path(next_eff, rec.next_pos, /*const_probe=*/true);
                                                     if (chk_sam.hit) {
                                                         cancel_while_now();
                                                     }
