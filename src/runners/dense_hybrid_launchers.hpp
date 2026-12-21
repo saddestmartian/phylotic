@@ -69,9 +69,10 @@ static constexpr int kRunnerMaxSpecBlock     =
     (kDFlash2MaxBlockSize > 32) ? kDFlash2MaxBlockSize : 32;
 
 enum DenseKvMode : int {
-    DENSE_KV_BF16 = 0,
-    DENSE_KV_K8V8 = 1,
-    DENSE_KV_K4V4 = 2,
+    DENSE_KV_BF16  = 0,
+    DENSE_KV_K8V8  = 1,
+    DENSE_KV_K4V4  = 2,
+    DENSE_KV_NVFP4 = 3,
 };
 
 struct DFlash2Nvfp4KvSliceBatchDesc {

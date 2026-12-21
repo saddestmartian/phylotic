@@ -13,6 +13,7 @@ static_assert(kDenseAttnGlobalSplits == kernels::kDenseAttnGlobalSplits);
 static_assert(static_cast<int>(DENSE_KV_BF16) == static_cast<int>(kernels::DENSE_KV_BF16));
 static_assert(static_cast<int>(DENSE_KV_K8V8) == static_cast<int>(kernels::DENSE_KV_K8V8));
 static_assert(static_cast<int>(DENSE_KV_K4V4) == static_cast<int>(kernels::DENSE_KV_K4V4));
+static_assert(static_cast<int>(DENSE_KV_NVFP4) == static_cast<int>(kernels::DENSE_KV_NVFP4));
 
 namespace {
 
@@ -130,6 +131,33 @@ void dense_global_kv_only_scatter_kernel(
         if (lane == 0) {
             KV_pages_sc[blk_idx * 8 + tok_in_blk]     = ksc;
             KV_pages_sc[blk_idx * 8 + 4 + tok_in_blk] = vsc;
+        }
+    } else if constexpr (KV_MODE == kernels::DENSE_KV_NVFP4) {
+        const auto* vb = reinterpret_cast<const __nv_bfloat162*>(&v_bf_raw);
+        const float2 vf0 = __bfloat1622float2(vb[0]);
+        const float2 vf1 = __bfloat1622float2(vb[1]);
+
+        const float kf[4] = {v[0], v[1], v[2], v[3]};
+        const float vf[4] = {vf0.x, vf0.y, vf1.x, vf1.y};
+        float ksc_deq = 0.0f, vsc_deq = 0.0f;
+        const uint8_t ksc_u8 = kernels::dense_attn_detail::compute_nvfp4_block16_scale_u8(kf, ksc_deq);
+        const uint8_t vsc_u8 = kernels::dense_attn_detail::compute_nvfp4_block16_scale_u8(vf, vsc_deq);
+        const uint16_t kq16  = kernels::dense_attn_detail::pack4_e2m1_u16(kf, ksc_deq);
+        const uint16_t vq16  = kernels::dense_attn_detail::pack4_e2m1_u16(vf, vsc_deq);
+
+        const int blk_in_page = slot >> 2;
+        const int tok_in_blk  = slot & 3;
+        const size_t blk_idx  = (static_cast<size_t>(page_id) * Hkv + h_idx) * 128 + blk_in_page;
+        uint16_t* blk_u16     = reinterpret_cast<uint16_t*>(KV_pages_q + blk_idx * 128);
+        blk_u16[tok_in_blk * 32 + lane]       = kq16;
+        blk_u16[128 + tok_in_blk * 32 + lane] = vq16;
+
+        const uint32_t ksc_g = __shfl_sync(0xffffffffu, static_cast<uint32_t>(ksc_u8), (lane & 7) * 4);
+        const uint32_t vsc_g = __shfl_sync(0xffffffffu, static_cast<uint32_t>(vsc_u8), (lane & 7) * 4);
+        if (lane < 8) {
+            uint8_t* sc_bytes = reinterpret_cast<uint8_t*>(KV_pages_sc + blk_idx * 16);
+            sc_bytes[tok_in_blk * 8 + lane]      = static_cast<uint8_t>(ksc_g);
+            sc_bytes[32 + tok_in_blk * 8 + lane] = static_cast<uint8_t>(vsc_g);
         }
     }
 }
@@ -307,12 +335,21 @@ bool launch_dense_global_prep_and_decode_tree_m3(
             Q_scratch, Gate, KV_pages_q, KV_pages_sc,
             page_table, d_anchor_pos, d_ancestor_mask, Attn_out,
             T, Hq, Hkv, scale_g, max_splits, m3_scratch, m3_scratch_bytes, stream, row_stride);
-    } else {
+    } else if (kv_mode == DENSE_KV_K4V4) {
         kernels::dense_attn_prep_global_nope_kernel<kernels::DENSE_KV_K4V4><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
             QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
             page_table, d_kv_slot, nullptr, nullptr,
             T, Hq, Hkv, row_stride, eps);
         return kernels::launch_dense_global_decode_tree_m3_k4v4(
+            Q_scratch, Gate, KV_pages_q, KV_pages_sc,
+            page_table, d_anchor_pos, d_ancestor_mask, Attn_out,
+            T, Hq, Hkv, scale_g, max_splits, m3_scratch, m3_scratch_bytes, stream, row_stride);
+    } else {
+        kernels::dense_attn_prep_global_nope_kernel<kernels::DENSE_KV_NVFP4><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
+            QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+            page_table, d_kv_slot, nullptr, nullptr,
+            T, Hq, Hkv, row_stride, eps);
+        return kernels::launch_dense_global_decode_tree_m3_nvfp4(
             Q_scratch, Gate, KV_pages_q, KV_pages_sc,
             page_table, d_anchor_pos, d_ancestor_mask, Attn_out,
             T, Hq, Hkv, scale_g, max_splits, m3_scratch, m3_scratch_bytes, stream, row_stride);
@@ -353,8 +390,11 @@ void launch_dense_global_kv_only_scatter(
     } else if (kv_mode == DENSE_KV_K8V8) {
         dense_global_kv_only_scatter_kernel<kernels::DENSE_KV_K8V8><<<grid, 128, 0, stream>>>(
             KV_only, nullptr, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids, T, Hkv, eps);
-    } else {
+    } else if (kv_mode == DENSE_KV_K4V4) {
         dense_global_kv_only_scatter_kernel<kernels::DENSE_KV_K4V4><<<grid, 128, 0, stream>>>(
+            KV_only, nullptr, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids, T, Hkv, eps);
+    } else {
+        dense_global_kv_only_scatter_kernel<kernels::DENSE_KV_NVFP4><<<grid, 128, 0, stream>>>(
             KV_only, nullptr, nullptr, KV_pages_q, KV_pages_sc, page_table, pos_ids, T, Hkv, eps);
     }
 }

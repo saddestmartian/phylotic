@@ -863,8 +863,25 @@ public:
             throw std::runtime_error("DenseHybridRunner supports SWA and GLOBAL_NOPE layers only");
         }
 
-        // Choose Global NoPE KV storage mode
-        if (cfg_.k4v4_only_kv) {
+        // Choose Global NoPE KV storage mode (env OPTC_MUSE_KV_MODE=nvfp4|k4v4|k8v8|bf16 overrides CLI defaults)
+        const char* env_kv_raw = std::getenv("OPTC_MUSE_KV_MODE");
+        std::string env_kv;
+        if (env_kv_raw && *env_kv_raw) {
+            for (const char* p = env_kv_raw; *p; ++p) {
+                char c = *p;
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                env_kv.push_back(c);
+            }
+        }
+        if (env_kv == "nvfp4" || env_kv == "nvfp4-g16" || env_kv == "nvfp4_g16") {
+            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
+        } else if (env_kv == "k4v4") {
+            kv_mode_ = dense_launch::DENSE_KV_K4V4;
+        } else if (env_kv == "k8v8") {
+            kv_mode_ = dense_launch::DENSE_KV_K8V8;
+        } else if (env_kv == "bf16") {
+            kv_mode_ = dense_launch::DENSE_KV_BF16;
+        } else if (cfg_.k4v4_only_kv) {
             kv_mode_ = dense_launch::DENSE_KV_K4V4;
         } else if (cfg_.k8v8_only_kv) {
             kv_mode_ = dense_launch::DENSE_KV_K8V8;
@@ -1037,9 +1054,10 @@ public:
         info_.vocab_size  = shape_.vocab_size;
         info_.is_gpu_engine = true;
         info_.gpu_label   = prop_.name;
-        info_.kv_label    = (kv_mode_ == dense_launch::DENSE_KV_K4V4) ? "SWA-BF16+Global-K4V4"
-                          : (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? "SWA-BF16+Global-K8V8"
-                                                                 : "SWA-BF16+Global-BF16";
+        info_.kv_label    = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? "NVFP4-g16"
+                          : (kv_mode_ == dense_launch::DENSE_KV_K4V4)  ? "SWA-BF16+Global-K4V4"
+                          : (kv_mode_ == dense_launch::DENSE_KV_K8V8)  ? "SWA-BF16+Global-K8V8"
+                                                                       : "SWA-BF16+Global-BF16";
         if (has_drafter_) {
             info_.drafter_label = use_tree_dflash_
                 ? ("Tree-DFlash2-B" + std::to_string(dflash_tree_verify_size_) +
@@ -3283,6 +3301,10 @@ private:
             const size_t q_bytes  = hkv * 128ULL * 256ULL * sizeof(uint32_t); // 1024 B/blk
             const size_t sc_bytes = hkv * 128ULL * 8ULL * sizeof(float);
             per_layer = ((q_bytes + 255ULL) & ~255ULL) + ((sc_bytes + 255ULL) & ~255ULL);
+        } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
+            const size_t q_bytes  = hkv * 128ULL * 128ULL * sizeof(uint32_t); // 512 B/blk (64 B/head K + 64 B/head V)
+            const size_t sc_bytes = hkv * 128ULL * 16ULL * sizeof(float);     // 64 B/blk (8 B/head K_sc + 8 B/head V_sc)
+            per_layer = ((q_bytes + 255ULL) & ~255ULL) + ((sc_bytes + 255ULL) & ~255ULL);
         } else {
             const size_t q_bytes  = hkv * 128ULL * 128ULL * sizeof(uint32_t); // 512 B/blk
             const size_t sc_bytes = hkv * 128ULL * 8ULL * sizeof(float);
@@ -3703,6 +3725,9 @@ private:
             } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
                 d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 256ULL);
                 d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
+            } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
+                d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
+                d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 16ULL);
             } else {
                 d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
                 d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
@@ -5788,8 +5813,9 @@ private:
                 }
             } else {
                 const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
+                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
                 const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
-                const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * 8ULL;
+                const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
                 snap.global_kv_q.resize(static_cast<size_t>(n_global_) * q_per_l);
                 snap.global_kv_sc.resize(static_cast<size_t>(n_global_) * sc_per_l);
                 for (int g = 0; g < n_global_; ++g) {
@@ -6022,8 +6048,9 @@ private:
                 }
             } else {
                 const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
+                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
                 const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
-                const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * 8ULL;
+                const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
                 for (int g = 0; g < n_global_; ++g) {
                     OPTC_CK(cudaMemcpyAsync(d_glob_kv_q_[g], snap.global_kv_q.data() + static_cast<size_t>(g) * q_per_l,
                                             q_per_l * sizeof(uint32_t), cudaMemcpyHostToDevice, st_main_));

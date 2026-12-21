@@ -25,6 +25,8 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp4.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -85,9 +87,10 @@ inline bool optc_muse_swa_t1_pdl() noexcept {
 
 // KV storage modes for Global NoPE layers
 enum DenseKvMode : int {
-    DENSE_KV_BF16 = 0,
-    DENSE_KV_K8V8 = 1,
-    DENSE_KV_K4V4 = 2,
+    DENSE_KV_BF16  = 0,
+    DENSE_KV_K8V8  = 1,
+    DENSE_KV_K4V4  = 2,
+    DENSE_KV_NVFP4 = 3,
 };
 
 namespace dense_attn_detail {
@@ -167,6 +170,115 @@ __device__ __forceinline__ int32_t pack4_s8_i32(float a, float b, float c, float
     const int i2 = max(-127, min(127, __float2int_rn(c * inv_sc)));
     const int i3 = max(-127, min(127, __float2int_rn(d * inv_sc)));
     return static_cast<int32_t>((i0 & 0xFF) | ((i1 & 0xFF) << 8) | ((i2 & 0xFF) << 16) | ((i3 & 0xFF) << 24));
+}
+
+// QAT-Exact Unit-Scale Block-16 NVFP4 (`fp4_e2m1` + `fp8_e4m3fn`, global_scale = 1.0 fixed, ZERO WHT128)
+static constexpr float kNvfp4ScaleMin = 0.001953125f; // 2^-9 (exact E4M3FN min positive subnormal 0x01)
+static constexpr float kNvfp4ScaleMax = 448.0f;       // exact E4M3FN max finite normal 0x7E
+
+__device__ __forceinline__ uint8_t f32_to_e4m3fn_rn(float x) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint16_t raw2;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %1;\n" : "=h"(raw2) : "f"(x));
+    return static_cast<uint8_t>(raw2 & 0xFFu);
+#else
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(x, __NV_SATFINITE, __NV_E4M3));
+#endif
+}
+
+__device__ __forceinline__ float e4m3fn_to_f32(uint8_t bits) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    const uint16_t pair = static_cast<uint16_t>(bits);
+    uint32_t h2_u32;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2_u32) : "h"(pair));
+    const __half2 h2 = *reinterpret_cast<const __half2*>(&h2_u32);
+    return __low2float(h2);
+#else
+    const __half_raw hr = __nv_cvt_fp8_to_halfraw(bits, __NV_E4M3);
+    return __half2float(__half(hr));
+#endif
+}
+
+// 4-lane sub-warp reduction for block_size=16 (4 dims/lane x 4 lanes = 16 dims, 8 blocks/head)
+__device__ __forceinline__ uint8_t compute_nvfp4_block16_scale_u8(const float (&v)[4], float& out_sc_deq) {
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+    const float raw_sc = fminf(fmaxf(__fdiv_rn(amax, 6.0f), kNvfp4ScaleMin), kNvfp4ScaleMax);
+    const uint8_t sc_u8 = f32_to_e4m3fn_rn(raw_sc);
+    out_sc_deq = e4m3fn_to_f32(sc_u8);
+    return sc_u8;
+}
+
+__device__ __forceinline__ uint32_t quant_e2m1_nib_rtne_sw(float v) {
+    const uint32_t sign = (v < 0.0f) ? 8u : 0u;
+    const float a = fabsf(v);
+    uint32_t mag;
+    // Exact RTNE ties-to-even boundaries for E2M1 {0, 0.5, 1, 1.5, 2, 3, 4, 6}:
+    // ties: 0.25->0(even), 0.75->1(even), 1.25->1(even), 1.75->2(even), 2.5->2(even), 3.5->4(even), 5.0->4(even)
+    if      (a <= 0.25f) mag = 0u;
+    else if (a <  0.75f) mag = 1u;
+    else if (a <= 1.25f) mag = 2u;
+    else if (a <  1.75f) mag = 3u;
+    else if (a <= 2.50f) mag = 4u;
+    else if (a <  3.50f) mag = 5u;
+    else if (a <= 5.00f) mag = 6u;
+    else                 mag = 7u;
+    return sign | mag;
+}
+
+// RTNE pack 4 elements (x / dequant(scale)) into 16 bits (4 E2M1 nibbles: d0 low, d1 high, d2 low, d3 high)
+__device__ __forceinline__ uint16_t pack4_e2m1_u16(const float (&v)[4], float sc_deq) {
+    const float q0 = __fdiv_rn(v[0], sc_deq);
+    const float q1 = __fdiv_rn(v[1], sc_deq);
+    const float q2 = __fdiv_rn(v[2], sc_deq);
+    const float q3 = __fdiv_rn(v[3], sc_deq);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    uint16_t out;
+    asm("{ .reg .b8 __b0, __b1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 __b0, %2, %1;\n"
+        "  cvt.rn.satfinite.e2m1x2.f32 __b1, %4, %3;\n"
+        "  mov.b16 %0, {__b0, __b1}; }\n"
+        : "=h"(out)
+        : "f"(q0), "f"(q1), "f"(q2), "f"(q3));
+    return out;
+#else
+    const uint32_t n0 = quant_e2m1_nib_rtne_sw(q0);
+    const uint32_t n1 = quant_e2m1_nib_rtne_sw(q1);
+    const uint32_t n2 = quant_e2m1_nib_rtne_sw(q2);
+    const uint32_t n3 = quant_e2m1_nib_rtne_sw(q3);
+    return static_cast<uint16_t>(n0 | (n1 << 4) | (n2 << 8) | (n3 << 12));
+#endif
+}
+
+// Unpack 4 E2M1 nibbles in uint16_t and multiply by FP32 block scale sc_deq
+__device__ __forceinline__ void unpack4_e2m1_u16_scaled_f32(uint16_t u16, float sc_deq, float (&out)[4]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
+    uint32_t h0, h1;
+    asm("{ .reg .b8 __b0, __b1;\n"
+        "  mov.b16 {__b0, __b1}, %2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, __b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, __b1; }\n"
+        : "=r"(h0), "=r"(h1)
+        : "h"(u16));
+    const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&h0));
+    const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&h1));
+    out[0] = f0.x * sc_deq;
+    out[1] = f0.y * sc_deq;
+    out[2] = f1.x * sc_deq;
+    out[3] = f1.y * sc_deq;
+#else
+    const __half2 h0 = __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(u16 & 0xFFu), __NV_E2M1));
+    const __half2 h1 = __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(u16 >> 8), __NV_E2M1));
+    const float2 f0 = __half22float2(h0);
+    const float2 f1 = __half22float2(h1);
+    out[0] = f0.x * sc_deq;
+    out[1] = f0.y * sc_deq;
+    out[2] = f1.x * sc_deq;
+    out[3] = f1.y * sc_deq;
+#endif
 }
 
 __device__ __forceinline__ void rope_neox_sincos_fp64(int pos, int pair_i, float rope_theta, float& out_s, float& out_c) {
@@ -764,6 +876,36 @@ void dense_attn_prep_global_nope_kernel(
         if (lane == 0) {
             KV_pages_sc[blk_idx * 8 + tok_in_blk]     = ksc;
             KV_pages_sc[blk_idx * 8 + 4 + tok_in_blk] = vsc;
+        }
+    } else if constexpr (KV_MODE == DENSE_KV_NVFP4) {
+        const auto* vb = reinterpret_cast<const __nv_bfloat162*>(&v_bf_raw);
+        const float2 vf0 = __bfloat1622float2(vb[0]);
+        const float2 vf1 = __bfloat1622float2(vb[1]);
+
+        // Exact QAT Unit-Scale Block-16 NVFP4 (post-QK-Norm K, post-v_proj V, ZERO Hadamard!)
+        const float kf[4] = {v[0], v[1], v[2], v[3]};
+        const float vf[4] = {vf0.x, vf0.y, vf1.x, vf1.y};
+        float ksc_deq = 0.0f, vsc_deq = 0.0f;
+        const uint8_t ksc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8(kf, ksc_deq);
+        const uint8_t vsc_u8 = dense_attn_detail::compute_nvfp4_block16_scale_u8(vf, vsc_deq);
+        const uint16_t kq16  = dense_attn_detail::pack4_e2m1_u16(kf, ksc_deq);
+        const uint16_t vq16  = dense_attn_detail::pack4_e2m1_u16(vf, vsc_deq);
+
+        const int blk_in_page = slot >> 2;
+        const int tok_in_blk  = slot & 3;
+        const size_t blk_idx  = (static_cast<size_t>(page_id) * Hkv + h_idx) * 128 + blk_in_page;
+        uint16_t* blk_u16     = reinterpret_cast<uint16_t*>(KV_pages_q + blk_idx * 128);
+        // K_e2m1[tok_in_blk][32_u16] at u16[0..127] (256B); V_e2m1[tok_in_blk][32_u16] at u16[128..255] (256B)
+        blk_u16[tok_in_blk * 32 + lane]       = kq16;
+        blk_u16[128 + tok_in_blk * 32 + lane] = vq16;
+
+        // K_sc[4][8] (32B) + V_sc[4][8] (32B) = 64B = 16 float-sized slots in KV_pages_sc
+        const uint32_t ksc_g = __shfl_sync(0xffffffffu, static_cast<uint32_t>(ksc_u8), (lane & 7) * 4);
+        const uint32_t vsc_g = __shfl_sync(0xffffffffu, static_cast<uint32_t>(vsc_u8), (lane & 7) * 4);
+        if (lane < 8) {
+            uint8_t* sc_bytes = reinterpret_cast<uint8_t*>(KV_pages_sc + blk_idx * 16);
+            sc_bytes[tok_in_blk * 8 + lane]      = static_cast<uint8_t>(ksc_g);
+            sc_bytes[32 + tok_in_blk * 8 + lane] = static_cast<uint8_t>(vsc_g);
         }
     }
 }
@@ -1460,8 +1602,122 @@ void dense_global_decode_split_k4v4_kernel(
     *reinterpret_cast<float4*>(part_o + sp_idx * D + lane * 4) = make_float4(o[0], o[1], o[2], o[3]);
 }
 
+// QAT-Exact Unit-Scale Block-16 NVFP4 Split-KV Global NoPE FlashDecode Fallback (72 B/head, ZERO WHT128!)
+static __global__ __launch_bounds__(256, 4)
+void dense_global_decode_split_nvfp4_kernel(
+    const __nv_bfloat16* __restrict__ Q,              // [T, Hq, 128]
+    const uint32_t*      __restrict__ KV_pages_nvfp4, // [P, Hkv, 128, 128] u32 (512 B/4-tok blk)
+    const float*         __restrict__ KV_pages_sc,    // [P, Hkv, 128, 16] E4M3FN (64 B/4-tok blk)
+    const int32_t*       __restrict__ page_table,     // [max_pages]
+    const int32_t*       __restrict__ pos_ids,        // [T]
+    float*               __restrict__ part_m,         // [T, Hq, S_SPLITS]
+    float*               __restrict__ part_l,         // [T, Hq, S_SPLITS]
+    float*               __restrict__ part_o,         // [T, Hq, S_SPLITS, 128]
+    int T, int Hq, int Hkv, int S_SPLITS, float scale,
+    int adaptive_splits = 1
+) {
+    constexpr int D = kDenseAttnHeadDim;
+    const int sp      = static_cast<int>(blockIdx.x);
+    const int gqa     = Hq / Hkv;
+    const int q_grps  = (gqa + 7) >> 3;
+    const int hkv     = static_cast<int>(blockIdx.y) / q_grps;
+    const int q_grp   = static_cast<int>(blockIdx.y) - hkv * q_grps;
+    const int t       = static_cast<int>(blockIdx.z);
+    const int warp    = threadIdx.x >> 5;
+    const int lane    = threadIdx.x & 31;
+    const int local_q = q_grp * 8 + warp;
+    if (local_q >= gqa || hkv >= Hkv || t >= T) return;
+    const int hq = hkv * gqa + local_q;
+
+    const int causal_len = pos_ids[t] + 1;
+    const int total_blks = (causal_len + 3) >> 2;
+    const int eff_sp     = adaptive_splits ? min(S_SPLITS, max(1, (total_blks + 15) >> 4)) : S_SPLITS;
+    const size_t sp_idx  = (static_cast<size_t>(t) * Hq + hq) * S_SPLITS + sp;
+    if (sp >= eff_sp) {
+        if (lane == 0) part_l[sp_idx] = 0.0f;
+        return;
+    }
+    const int b_chunk    = (total_blks + eff_sp - 1) / eff_sp;
+    const int blk_beg    = sp * b_chunk;
+    const int blk_end    = min(blk_beg + b_chunk, total_blks);
+    if (blk_beg >= blk_end) {
+        if (lane == 0) part_l[sp_idx] = 0.0f;
+        return;
+    }
+
+    const uint2 qraw = *reinterpret_cast<const uint2*>(Q + (static_cast<size_t>(t) * Hq + hq) * D + lane * 4);
+    const auto* qv   = reinterpret_cast<const __nv_bfloat162*>(&qraw);
+    const float2 qf0 = __bfloat1622float2(qv[0]);
+    const float2 qf1 = __bfloat1622float2(qv[1]);
+    const float qs[4] = {qf0.x * scale, qf0.y * scale, qf1.x * scale, qf1.y * scale};
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int blk_g = lane >> 2; // 0..7 (16-elem block index)
+
+    for (int bi = blk_beg; bi < blk_end; ++bi) {
+        const int kv_base     = bi << 2;
+        const int page_id     = __ldg(page_table + (bi >> 7));
+        const int blk_in_page = bi & 127;
+        const size_t blk_idx  = (static_cast<size_t>(page_id) * Hkv + hkv) * 128 + blk_in_page;
+        const uint16_t* blk_u16 = reinterpret_cast<const uint16_t*>(KV_pages_nvfp4 + blk_idx * 128);
+        const uint8_t*  sc_ptr  = reinterpret_cast<const uint8_t*>(KV_pages_sc + blk_idx * 16);
+
+        float d4[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (kv_base + j < causal_len) {
+                const float ksc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + j * 8 + blk_g));
+                float kf[4];
+                dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + j * 32 + lane), ksc, kf);
+                float dot = fmaf(qs[0], kf[0], fmaf(qs[1], kf[1], fmaf(qs[2], kf[2], qs[3] * kf[3])));
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+                d4[j] = dot;
+            } else {
+                d4[j] = -1e30f;
+            }
+        }
+
+        const float m_blk   = fmaxf(fmaxf(d4[0], d4[1]), fmaxf(d4[2], d4[3]));
+        const float m_new   = fmaxf(m_i, m_blk);
+        const float exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
+        const float w0      = (kv_base + 0 < causal_len) ? __expf(d4[0] - m_new) : 0.0f;
+        const float w1      = (kv_base + 1 < causal_len) ? __expf(d4[1] - m_new) : 0.0f;
+        const float w2      = (kv_base + 2 < causal_len) ? __expf(d4[2] - m_new) : 0.0f;
+        const float w3      = (kv_base + 3 < causal_len) ? __expf(d4[3] - m_new) : 0.0f;
+
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] *= exp_old;
+
+        const float ws[4] = {w0, w1, w2, w3};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (kv_base + j < causal_len) {
+                const float vsc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + 32 + j * 8 + blk_g));
+                float vf[4];
+                dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + 128 + j * 32 + lane), vsc, vf);
+                const float w = ws[j];
+                o[0] = fmaf(w, vf[0], o[0]);
+                o[1] = fmaf(w, vf[1], o[1]);
+                o[2] = fmaf(w, vf[2], o[2]);
+                o[3] = fmaf(w, vf[3], o[3]);
+            }
+        }
+        l_i = l_i * exp_old + (w0 + w1 + w2 + w3);
+        m_i = m_new;
+    }
+
+    if (lane == 0) {
+        part_m[sp_idx] = m_i;
+        part_l[sp_idx] = l_i;
+    }
+    *reinterpret_cast<float4*>(part_o + sp_idx * D + lane * 4) = make_float4(o[0], o[1], o[2], o[3]);
+}
+
 // ============================================================================
-// 6. Global NoPE Paged Causal Prefill (`BF16`, `K8V8`, `K4V4`)
+// 6. Global NoPE Paged Causal Prefill (`BF16`, `K8V8`, `K4V4`, `NVFP4`)
 //    - Tiled `BKV = 32` SMEM-KV (`16 KiB`), shared across 8 Q-heads -> 8x KV reuse!
 //    - Cooperatively dequantizes K8V8 / K4V4 into BF16 SMEM once per tile -> exact parity
 //      with Decode + fused `* sigmoid(Gate)` + H128 inverse for K4V4!
@@ -1583,6 +1839,28 @@ void dense_global_prefill_tiled_kernel(
                     kbh[1] = __floats2bfloat162_rn(kf[2] * ksc, kf[3] * ksc);
                     vbh[0] = __floats2bfloat162_rn(vf[0] * vsc, vf[1] * vsc);
                     vbh[1] = __floats2bfloat162_rn(vf[2] * vsc, vf[3] * vsc);
+                    *reinterpret_cast<uint2*>(&sh_k[tk][lane * 4]) = kb;
+                    *reinterpret_cast<uint2*>(&sh_v[tk][lane * 4]) = vb;
+                } else if constexpr (KV_MODE == DENSE_KV_NVFP4) {
+                    const int blk_in_page = slot >> 2;
+                    const int tok_in_blk  = slot & 3;
+                    const int blk_g       = lane >> 2;
+                    const size_t blk_idx  = (static_cast<size_t>(page_id) * Hkv + hkv) * 128 + blk_in_page;
+                    const uint16_t* blk_u16 = reinterpret_cast<const uint16_t*>(KV_pages_q + blk_idx * 128);
+                    const uint8_t*  sc_ptr  = reinterpret_cast<const uint8_t*>(KV_pages_sc + blk_idx * 16);
+                    const float ksc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + tok_in_blk * 8 + blk_g));
+                    const float vsc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + 32 + tok_in_blk * 8 + blk_g));
+
+                    float kf[4], vf[4];
+                    dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + tok_in_blk * 32 + lane), ksc, kf);
+                    dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + 128 + tok_in_blk * 32 + lane), vsc, vf);
+                    uint2 kb, vb;
+                    auto* kbh = reinterpret_cast<__nv_bfloat162*>(&kb);
+                    auto* vbh = reinterpret_cast<__nv_bfloat162*>(&vb);
+                    kbh[0] = __floats2bfloat162_rn(kf[0], kf[1]);
+                    kbh[1] = __floats2bfloat162_rn(kf[2], kf[3]);
+                    vbh[0] = __floats2bfloat162_rn(vf[0], vf[1]);
+                    vbh[1] = __floats2bfloat162_rn(vf[2], vf[3]);
                     *reinterpret_cast<uint2*>(&sh_k[tk][lane * 4]) = kb;
                     *reinterpret_cast<uint2*>(&sh_v[tk][lane * 4]) = vb;
                 }
@@ -2399,7 +2677,7 @@ void dense_global_prefill_tc_kernel(
                     }
                 }
             }
-        } else {
+        } else if constexpr (KV_MODE == DENSE_KV_K4V4) {
             // DENSE_KV_K4V4 (512B/4-tok-blk, H128-rotated space)
             #pragma unroll
             for (int pass = 0; pass < 2; ++pass) {
@@ -2431,6 +2709,53 @@ void dense_global_prefill_tc_kernel(
                             kbh[1] = __floats2bfloat162_rn(kf[2] * ksc[j], kf[3] * ksc[j]);
                             vbh[0] = __floats2bfloat162_rn(vf[0] * vsc[j], vf[1] * vsc[j]);
                             vbh[1] = __floats2bfloat162_rn(vf[2] * vsc[j], vf[3] * vsc[j]);
+                        }
+                        const int swz4 = dense_attn_detail::swz128_col4(tk, d0);
+                        *reinterpret_cast<uint2*>(&sh.kv.k[tk][swz4]) = kb;
+                        *reinterpret_cast<uint2*>(&sh.kv.v[tk][swz4]) = vb;
+                    }
+                } else {
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int tk = tk0 + j;
+                        const int swz4 = dense_attn_detail::swz128_col4(tk, d0);
+                        *reinterpret_cast<uint2*>(&sh.kv.k[tk][swz4]) = make_uint2(0u, 0u);
+                        *reinterpret_cast<uint2*>(&sh.kv.v[tk][swz4]) = make_uint2(0u, 0u);
+                    }
+                }
+            }
+        } else {
+            // DENSE_KV_NVFP4 (512B E2M1 + 64B E4M3FN per 4-tok-blk, unit global scale, ZERO WHT128)
+            const int blk_g = lane >> 2;
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                const int blk4 = pass * 4 + wp;
+                const int tk0  = blk4 * 4;
+                if (tk0 < tile_n) {
+                    const int kv_pos0     = tile_kv0 + tk0;
+                    const int page_id     = __ldg(page_table + (kv_pos0 >> 9));
+                    const int blk_in_page = (kv_pos0 & 511) >> 2;
+                    const size_t blk_idx  = (static_cast<size_t>(page_id) * Hkv + hkv) * 128 + blk_in_page;
+                    const uint16_t* blk_u16 = reinterpret_cast<const uint16_t*>(KV_pages_q + blk_idx * 128);
+                    const uint8_t*  sc_ptr  = reinterpret_cast<const uint8_t*>(KV_pages_sc + blk_idx * 16);
+
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const int tk = tk0 + j;
+                        uint2 kb = make_uint2(0u, 0u);
+                        uint2 vb = make_uint2(0u, 0u);
+                        if (tk < tile_n) {
+                            const float ksc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + j * 8 + blk_g));
+                            const float vsc = dense_attn_detail::e4m3fn_to_f32(__ldg(sc_ptr + 32 + j * 8 + blk_g));
+                            float kf[4], vf[4];
+                            dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + j * 32 + lane), ksc, kf);
+                            dense_attn_detail::unpack4_e2m1_u16_scaled_f32(__ldg(blk_u16 + 128 + j * 32 + lane), vsc, vf);
+                            auto* kbh = reinterpret_cast<__nv_bfloat162*>(&kb);
+                            auto* vbh = reinterpret_cast<__nv_bfloat162*>(&vb);
+                            kbh[0] = __floats2bfloat162_rn(kf[0], kf[1]);
+                            kbh[1] = __floats2bfloat162_rn(kf[2], kf[3]);
+                            vbh[0] = __floats2bfloat162_rn(vf[0], vf[1]);
+                            vbh[1] = __floats2bfloat162_rn(vf[2], vf[3]);
                         }
                         const int swz4 = dense_attn_detail::swz128_col4(tk, d0);
                         *reinterpret_cast<uint2*>(&sh.kv.k[tk][swz4]) = kb;
@@ -3460,7 +3785,7 @@ inline void launch_dense_global_nope_attn(
                     gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
             }
         }
-    } else {
+    } else if (kv_mode == DENSE_KV_K4V4) {
         dense_attn_prep_global_nope_kernel<DENSE_KV_K4V4><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
             QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
             page_table, pos_ids, q_gamma, k_gamma, T, Hq, Hkv, row_stride, eps);
@@ -3490,6 +3815,41 @@ inline void launch_dense_global_nope_attn(
                     gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
             } else {
                 dense_global_prefill_tiled_kernel<DENSE_KV_K4V4><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            }
+        }
+    } else {
+        // DENSE_KV_NVFP4 (QAT-Exact Unit-Scale Block-16 E2M1 + E4M3FN, ZERO WHT128!)
+        dense_attn_prep_global_nope_kernel<DENSE_KV_NVFP4><<<dim3(T, prep_h_blks), 128, 0, stream>>>(
+            QKV_G, Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+            page_table, pos_ids, q_gamma, k_gamma, T, Hq, Hkv, row_stride, eps);
+        if (T <= 16) {
+            if (launch_dense_global_decode_m3_nvfp4(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
+            dense_global_decode_split_nvfp4_kernel<<<dim3(kDenseAttnGlobalSplits, Hkv * q_grps, T), 256, 0, stream>>>(
+                Q_scratch, KV_pages_q, KV_pages_sc, page_table, pos_ids,
+                part_m, part_l, part_o, T, Hq, Hkv, kDenseAttnGlobalSplits, scale, /*adaptive_splits=*/0);
+            dense_attn_reduce_gate_kernel<false><<<dim3((Hq + 3) / 4, T), 128, 0, stream>>>(
+                part_m, part_l, part_o, gate_ptr, Attn_out,
+                T, Hq, kDenseAttnGlobalSplits, row_stride, gate_off);
+        } else {
+            if (launch_dense_global_prefill_m3_nvfp4(
+                    Q_scratch, gate_m3, KV_pages_q, KV_pages_sc, page_table, pos_ids, Attn_out,
+                    T, Hq, Hkv, scale, global_m3_max_splits, global_m3_scratch, global_m3_scratch_bytes,
+                    stream, row_stride)) {
+                return;
+            }
+            if (use_tc) {
+                dense_global_prefill_tc_kernel<DENSE_KV_NVFP4><<<dim3(q_blks, Hkv), 128, 0, stream>>>(
+                    Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
+                    gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
+            } else {
+                dense_global_prefill_tiled_kernel<DENSE_KV_NVFP4><<<dim3(T, Hkv * q_grps), 256, 0, stream>>>(
                     Q_scratch, nullptr, nullptr, KV_pages_q, KV_pages_sc,
                     gate_ptr, Attn_out, page_table, pos_ids, T, Hq, Hkv, row_stride, gate_off, scale);
             }
