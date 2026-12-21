@@ -206,10 +206,16 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg) {
         else if (std::strcmp(argv[i], "--v3-overlap-ingest") == 0 && i + 1 < argc) cfg.v3_overlap_ingest = (std::atoi(argv[++i]) != 0);
         else if (std::strcmp(argv[i], "--v3-gpu-tree") == 0 && i + 1 < argc) cfg.v3_gpu_tree = (std::atoi(argv[++i]) != 0);
         else if (std::strcmp(argv[i], "--v3-greedy-only") == 0 && i + 1 < argc) cfg.v3_greedy_only = (std::atoi(argv[++i]) != 0);
-        else if (std::strcmp(argv[i], "--ple-file") == 0 && i + 1 < argc) cfg.ple_path = argv[++i];
+        else if ((std::strcmp(argv[i], "--ple-file") == 0 || std::strcmp(argv[i], "--ple-path") == 0) && i + 1 < argc) cfg.ple_path = argv[++i];
         else if (std::strcmp(argv[i], "--ple-df11") == 0 && i + 1 < argc) cfg.ple_df11_path = argv[++i];
         else if (std::strcmp(argv[i], "--ple-vram-cache-mb") == 0 && i + 1 < argc) {
             cfg.ple_vram_cache_mb = static_cast<size_t>((std::max)(0, std::atoi(argv[++i])));
+        }
+        else if (std::strcmp(argv[i], "--ple-cache-mb") == 0 && i + 1 < argc) {
+            cfg.ple_cache_mb = static_cast<size_t>((std::max)(16, std::atoi(argv[++i])));
+        }
+        else if (std::strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) {
+            cfg.reasoning_effort = argv[++i];
         }
         else if (std::strcmp(argv[i], "--ple-int4") == 0) cfg.ple_int4 = true;
         else if (std::strcmp(argv[i], "--ple-mmap") == 0) cfg.ple_int4 = false;
@@ -567,7 +573,11 @@ int main(int argc, char** argv) {
         cfg.tok_path = auto_discover_tokenizer_path(cfg, tokenizer_type);
 
         std::shared_ptr<ITokenizer> tok = create_tokenizer(tokenizer_type);
-        std::shared_ptr<const IChatTemplate> chat_tmpl = create_chat_template(chat_template_name);
+        std::shared_ptr<const IChatTemplate> chat_tmpl =
+            (!cfg.reasoning_effort.empty() && chat_template_name == "qwen4")
+                ? std::static_pointer_cast<const IChatTemplate>(
+                      std::make_shared<Qwen4ChatTemplate>(cfg.reasoning_effort))
+                : create_chat_template(chat_template_name);
 
         // Wave T1: Overlap pure-CPU tokenizer load (~150 ms) with GPU init + .optc/.jane load!
         auto t_tok0 = std::chrono::steady_clock::now();

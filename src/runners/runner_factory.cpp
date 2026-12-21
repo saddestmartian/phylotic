@@ -122,7 +122,17 @@ private:
     LiveTelemetryHooks hooks_;
 };
 
+RunnerCreateFn g_flash_next_runner_factory = nullptr;
+
 } // namespace
+
+void register_flash_next_runner_factory(RunnerCreateFn fn) noexcept {
+    g_flash_next_runner_factory = fn;
+}
+
+RunnerCreateFn get_flash_next_runner_factory() noexcept {
+    return g_flash_next_runner_factory;
+}
 
 std::unique_ptr<IModelRunner> create_model_runner(
     const ServerConfig& cfg,
@@ -149,6 +159,14 @@ std::unique_ptr<IModelRunner> create_model_runner(
         case ArchFamily::NEMOCHONK_LATENT_MOE:
             return create_nemochonk_runner(
                 cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
+        case ArchFamily::FLASH_NEXT_EXL3:
+            if (g_flash_next_runner_factory != nullptr) {
+                return g_flash_next_runner_factory(
+                    cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
+            }
+            throw std::runtime_error(
+                "ArchFamily::FLASH_NEXT_EXL3 runner is not linked or registered "
+                "(link src/runners/flash_next_runner.cu or call register_flash_next_runner_factory)");
         default:
             throw std::runtime_error(
                 "Unsupported ArchFamily enum value: " +

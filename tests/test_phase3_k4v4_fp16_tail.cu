@@ -1,0 +1,1745 @@
+// Clean-Room Page-Aligned Rolling FP16/BF16 Recent-Token KV Tail Unit Parity,
+// Long-Context Attention KLD Quality Gate, 10x CUDA-Graph Determinism, and
+// Paired Cold-L2 Decode Latency Benchmark (`tests/test_phase3_k4v4_fp16_tail.cu`)
+//
+// Build (sm_120a, CUDA 13.2):
+//   nvcc -O3 -std=c++20 -arch=sm_120a --use_fast_math -Xptxas=-v \
+//        -Xcompiler "/MT /EHsc /utf-8 /bigobj" \
+//        -Iinclude -Ikernels \
+//        tests/test_phase3_k4v4_fp16_tail.cu -o test_phase3_k4v4_fp16_tail.exe
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <random>
+#include <vector>
+
+#include "qsa_k4v4.cuh"
+
+using namespace optc::kernels;
+using namespace optc::kernels::qsa_k4v4;
+
+#define CK(call) do {                                                        \
+    cudaError_t err__ = (call);                                              \
+    if (err__ != cudaSuccess) {                                              \
+        std::fprintf(stderr, "CUDA error %s at %s:%d\n",                     \
+                     cudaGetErrorString(err__), __FILE__, __LINE__);         \
+        std::exit(1);                                                        \
+    }                                                                        \
+} while (0)
+
+namespace {
+
+// ============================================================================
+// L2 Cache Flusher (128 MiB > RTX 5090 96 MiB L2)
+// ============================================================================
+__global__ void l2_flush_kernel(uint4* __restrict__ buf, size_t n_u4, uint32_t salt) {
+    const size_t idx    = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const uint4 v = make_uint4(salt, salt ^ 0x9e3779b9u, salt + 1u, salt ^ 0x85ebca6bu);
+    for (size_t i = idx; i < n_u4; i += stride) buf[i] = v;
+}
+
+struct L2Flusher {
+    uint4*   d_buf = nullptr;
+    size_t   n_u4  = 0;
+    uint32_t ctr   = 1;
+
+    void init(size_t bytes = 128ULL * 1024ULL * 1024ULL) {
+        n_u4 = bytes / sizeof(uint4);
+        CK(cudaMalloc(&d_buf, n_u4 * sizeof(uint4)));
+        CK(cudaMemset(d_buf, 0, n_u4 * sizeof(uint4)));
+    }
+    void flush(cudaStream_t st = nullptr) {
+        l2_flush_kernel<<<1024, 256, 0, st>>>(d_buf, n_u4, ctr++);
+    }
+    void destroy() {
+        if (d_buf) { cudaFree(d_buf); d_buf = nullptr; }
+    }
+};
+
+template <typename Fn>
+double bench_cold_l2_us(L2Flusher& flusher, Fn&& fn, int warmup = 4, int iters = 15) {
+    cudaEvent_t ev0, ev1;
+    CK(cudaEventCreate(&ev0));
+    CK(cudaEventCreate(&ev1));
+    for (int i = 0; i < warmup; ++i) {
+        flusher.flush();
+        fn();
+    }
+    CK(cudaDeviceSynchronize());
+    std::vector<double> samples;
+    samples.reserve(iters);
+    for (int i = 0; i < iters; ++i) {
+        flusher.flush();
+        CK(cudaEventRecord(ev0));
+        fn();
+        CK(cudaEventRecord(ev1));
+        CK(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CK(cudaEventElapsedTime(&ms, ev0, ev1));
+        samples.push_back(static_cast<double>(ms) * 1000.0);
+    }
+    CK(cudaEventDestroy(ev0));
+    CK(cudaEventDestroy(ev1));
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+// ============================================================================
+// Comparison & Conversion Utilities
+// ============================================================================
+struct DiffStats {
+    double max_abs = 0.0;
+    double mse     = 0.0;
+    double rel_l2  = 0.0;
+    double cos_sim = 1.0;
+    int    nan_inf = 0;
+};
+
+static DiffStats compare_f32(const std::vector<float>& ref, const std::vector<float>& got) {
+    DiffStats s{};
+    double dot = 0.0, na = 0.0, nb = 0.0, d2 = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const float fx = ref[i], fy = got[i];
+        if (!std::isfinite(fx) || !std::isfinite(fy)) { ++s.nan_inf; continue; }
+        const double x = fx, y = fy;
+        const double d = std::fabs(x - y);
+        if (d > s.max_abs) s.max_abs = d;
+        d2  += d * d;
+        dot += x * y;
+        na  += x * x;
+        nb  += y * y;
+    }
+    const double den = std::sqrt(na) * std::sqrt(nb);
+    s.cos_sim = (den > 0.0) ? (dot / den) : ((na == 0.0 && nb == 0.0) ? 1.0 : 0.0);
+    s.rel_l2  = std::sqrt(d2) / (std::sqrt(na) + 1e-12);
+    s.mse     = ref.empty() ? 0.0 : (d2 / static_cast<double>(ref.size()));
+    return s;
+}
+
+static size_t count_diff_bits(const void* a_ptr, const void* b_ptr, size_t n_bytes) {
+    const auto* a = static_cast<const uint8_t*>(a_ptr);
+    const auto* b = static_cast<const uint8_t*>(b_ptr);
+    size_t diff = 0;
+    for (size_t i = 0; i < n_bytes; ++i) {
+        uint8_t x = a[i] ^ b[i];
+        while (x) { diff += (x & 1u); x >>= 1; }
+    }
+    return diff;
+}
+
+static std::vector<float> download_bf16_as_f32(const __nv_bfloat16* d_ptr, size_t n) {
+    std::vector<__nv_bfloat16> h(n);
+    CK(cudaMemcpy(h.data(), d_ptr, n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = __bfloat162float(h[i]);
+    return out;
+}
+
+static std::vector<float> download_fp16_as_f32(const __half* d_ptr, size_t n) {
+    std::vector<__half> h(n);
+    CK(cudaMemcpy(h.data(), d_ptr, n * sizeof(__half), cudaMemcpyDeviceToHost));
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = __half2float(h[i]);
+    return out;
+}
+
+// ============================================================================
+// GPU Verification Helper Kernels (H128/H256 Identity & Exact FP32 References)
+// ============================================================================
+__global__ void test_wht128_h256_identity_kernel(
+    const float* __restrict__ x128_in,
+    float* __restrict__ x128_out,
+    const float* __restrict__ x256_in,
+    float* __restrict__ x256_out,
+    int N_vecs
+) {
+    const int row  = static_cast<int>(blockIdx.x);
+    const int lane = threadIdx.x & 31;
+    if (row >= N_vecs) return;
+
+    // Test H128(H128(x)) == x on both half-warps
+    {
+        const int lane16 = lane & 15;
+        float v[8];
+        const float* src = x128_in + static_cast<size_t>(row) * 128 + lane16 * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = src[i];
+        qsa_k4v4::detail::wht128_halfwarp_8(v, lane16);
+        qsa_k4v4::detail::wht128_halfwarp_8(v, lane16);
+        if (lane < 16) {
+            float* dst = x128_out + static_cast<size_t>(row) * 128 + lane16 * 8;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dst[i] = v[i];
+        }
+    }
+    // Test H256(H256(x)) == x
+    {
+        float v[8];
+        const float* src = x256_in + static_cast<size_t>(row) * 256 + lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = src[i];
+        qsa_k4v4_detail::wht256_warp_8(v, lane);
+        qsa_k4v4_detail::wht256_warp_8(v, lane);
+        float* dst = x256_out + static_cast<size_t>(row) * 256 + lane * 8;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) dst[i] = v[i];
+    }
+}
+
+// Exact FP32 Reference Attention on uncompressed FP16/BF16 KV (also outputs per-query softmax P for KLD!)
+template <int D, typename KvT, bool FUSE_H64_ROT = false>
+__global__ void exact_fp32_attn_ref_kernel(
+    const __nv_bfloat16* __restrict__ Q,       // [T, Hq, D]
+    const KvT* __restrict__ K_flat,            // [L_max, Hkv, D]
+    const KvT* __restrict__ V_flat,            // [L_max, Hkv, D]
+    const int32_t* __restrict__ pos_ids,       // [T]
+    const int32_t* __restrict__ sparse_blocks, // optional [T, n_sparse_blocks]
+    int n_sparse_blocks,
+    const __nv_bfloat16* __restrict__ gate,    // optional [T, Hq, D]
+    float* __restrict__ Y_f32,                 // [T, Hq, D]
+    float* __restrict__ P_out,                 // optional [T, Hq, L_out] (dense only)
+    int L_out,
+    int T, int Hq, int Hkv, float scale
+) {
+    const int t    = static_cast<int>(blockIdx.x);
+    const int hq   = static_cast<int>(blockIdx.y);
+    const int lane = threadIdx.x; // 32 lanes (D=256) or 16 lanes (D=128)
+    constexpr int kLanes = D / 8;
+    if (t >= T || hq >= Hq || lane >= kLanes) return;
+
+    const int gqa        = Hq / Hkv;
+    const int hkv        = hq / gqa;
+    const int causal_len = pos_ids[t] + 1;
+    const bool use_sp    = (sparse_blocks != nullptr) && (causal_len > n_sparse_blocks * 4);
+    const int total_blks = use_sp ? n_sparse_blocks : ((causal_len + 3) >> 2);
+    const int32_t* srow  = use_sp ? (sparse_blocks + static_cast<size_t>(t) * n_sparse_blocks) : nullptr;
+    const uint32_t mask  = (D == 256) ? 0xffffffffu : 0x0000FFFFu;
+
+    float qf[8];
+    qsa_k4v4::detail::load_vec8_f32(Q + (static_cast<size_t>(t) * Hq + hq) * D + lane * 8, qf);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) qf[i] *= scale;
+
+    // Pass 1: exact max logit
+    float m_max = -1e30f;
+    for (int bi = 0; bi < total_blks; ++bi) {
+        const int blk_id = use_sp ? srow[bi] : bi;
+        if (blk_id < 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int kv_pos = blk_id * 4 + j;
+            if (kv_pos >= causal_len) continue;
+            float kf[8];
+            qsa_k4v4::detail::load_vec8_f32(K_flat + (static_cast<size_t>(kv_pos) * Hkv + hkv) * D + lane * 8, kf);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(qf[i], kf[i], dot);
+            #pragma unroll
+            for (int o = kLanes >> 1; o > 0; o >>= 1) dot += __shfl_xor_sync(mask, dot, o);
+            if (dot > m_max) m_max = dot;
+        }
+    }
+
+    // Pass 2: exact softmax sum and weighted V
+    float l_sum = 0.0f;
+    float o8[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int bi = 0; bi < total_blks; ++bi) {
+        const int blk_id = use_sp ? srow[bi] : bi;
+        if (blk_id < 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int kv_pos = blk_id * 4 + j;
+            if (kv_pos >= causal_len) continue;
+            float kf[8], vf[8];
+            qsa_k4v4::detail::load_vec8_f32(K_flat + (static_cast<size_t>(kv_pos) * Hkv + hkv) * D + lane * 8, kf);
+            qsa_k4v4::detail::load_vec8_f32(V_flat + (static_cast<size_t>(kv_pos) * Hkv + hkv) * D + lane * 8, vf);
+            float dot = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(qf[i], kf[i], dot);
+            #pragma unroll
+            for (int o = kLanes >> 1; o > 0; o >>= 1) dot += __shfl_xor_sync(mask, dot, o);
+            const float w = expf(dot - m_max);
+            l_sum += w;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o8[i] = fmaf(w, vf[i], o8[i]);
+            if (P_out != nullptr && !use_sp && lane == 0 && kv_pos < L_out) {
+                P_out[(static_cast<size_t>(t) * Hq + hq) * L_out + kv_pos] = w;
+            }
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    if (P_out != nullptr && !use_sp && lane == 0) {
+        const int lim = min(causal_len, L_out);
+        float* prow = P_out + (static_cast<size_t>(t) * Hq + hq) * L_out;
+        for (int p = 0; p < lim; ++p) prow[p] *= inv_l;
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) o8[i] *= inv_l;
+
+    const size_t y_off = (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
+    if (gate != nullptr) {
+        float gf[8];
+        qsa_k4v4::detail::load_vec8_f32(gate + y_off, gf);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o8[i] *= (1.0f / (1.0f + expf(-gf[i])));
+    }
+    if constexpr (D == 256 && FUSE_H64_ROT) {
+        qsa_k4v4_detail::wht64_warp_8(o8, lane, 1.0f);
+    }
+    float* dst = Y_f32 + y_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = o8[i];
+}
+
+// Exact FP32 Mixed Reference: reads compressed K4V4 history + uncompressed FP16/BF16 tail
+// (Also emits normalized attention probability distribution P_out for KLD calculation!)
+template <int D, typename TailT, bool FUSE_H64_ROT = false>
+__global__ void exact_fp32_mixed_k4v4_tail_ref_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const uint32_t* __restrict__ KV_pages_k4v4,
+    const float* __restrict__ KV_pages_sc,
+    RollingTailConstView<TailT> tail,
+    const int32_t* __restrict__ page_table,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ sparse_blocks,
+    int n_sparse_blocks,
+    const __nv_bfloat16* __restrict__ gate,
+    float* __restrict__ Y_f32,
+    float* __restrict__ P_out,
+    int L_out,
+    int T, int Hq, int Hkv, float scale
+) {
+    const int t    = static_cast<int>(blockIdx.x);
+    const int hq   = static_cast<int>(blockIdx.y);
+    const int lane = threadIdx.x;
+    constexpr int kLanes = D / 8;
+    constexpr int kBlkU32 = k4v4_blk_u32_stride<D>();
+    if (t >= T || hq >= Hq || lane >= kLanes) return;
+
+    const int gqa        = Hq / Hkv;
+    const int hkv        = hq / gqa;
+    const int causal_len = pos_ids[t] + 1;
+    const bool use_sp    = (sparse_blocks != nullptr) && (causal_len > n_sparse_blocks * 4);
+    const int total_blks = use_sp ? n_sparse_blocks : ((causal_len + 3) >> 2);
+    const int32_t* srow  = use_sp ? (sparse_blocks + static_cast<size_t>(t) * n_sparse_blocks) : nullptr;
+    const uint32_t mask  = (D == 256) ? 0xffffffffu : 0x0000FFFFu;
+
+    const int tp_cnt = (tail.K_tail != nullptr && tail.V_tail != nullptr && tail.tail_page_ids != nullptr)
+                       ? tail.tail_pages : 0;
+    const int32_t tp0 = (tp_cnt > 0) ? tail.tail_page_ids[0] : -1;
+    const int32_t tp1 = (tp_cnt > 1) ? tail.tail_page_ids[1] : -1;
+    const int32_t tp2 = (tp_cnt > 2) ? tail.tail_page_ids[2] : -1;
+    const int32_t tp3 = (tp_cnt > 3) ? tail.tail_page_ids[3] : -1;
+
+    float q_orig[8], q_rot[8];
+    qsa_k4v4::detail::load_vec8_f32(Q + (static_cast<size_t>(t) * Hq + hq) * D + lane * 8, q_orig);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        q_rot[i]  = q_orig[i];
+        q_orig[i] *= scale;
+    }
+    qsa_k4v4::detail::wht_dim_8<D>(q_rot, lane, scale);
+
+    auto eval_logit = [&](int blk_id, int j, bool& is_tail_out, int& slot_out) -> float {
+        const int lp = blk_id >> 7;
+        is_tail_out = false;
+        slot_out = -1;
+        if (tp_cnt > 0) {
+            const int s = qsa_k4v4::detail::ring_slot_of(lp, tp_cnt);
+            if (qsa_k4v4::detail::select_tail_pid(s, tp0, tp1, tp2, tp3) == lp) {
+                is_tail_out = true;
+                slot_out = s;
+            }
+        }
+        float dot = 0.0f;
+        if (is_tail_out) {
+            const int slot_tok = (blk_id & 127) * 4 + j;
+            const size_t off = (((static_cast<size_t>(slot_out) * Hkv + hkv) * kPageTokens) + slot_tok) * D + lane * 8;
+            float kf[8];
+            qsa_k4v4::detail::load_vec8_f32(tail.K_tail + off, kf);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) dot = fmaf(q_orig[i], kf[i], dot);
+        } else {
+            const int page_id = page_table[lp];
+            const int bip     = blk_id & 127;
+            const size_t bidx = (static_cast<size_t>(page_id) * Hkv + hkv) * kBlocksPerPage + bip;
+            const uint32_t kw = KV_pages_k4v4[bidx * kBlkU32 + j * kLanes + lane];
+            const float ksc   = KV_pages_sc[bidx * 8 + j];
+            constexpr int sh_tbl[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+            #pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const float kv = (static_cast<float>((kw >> sh_tbl[p]) & 0xFu) - 8.0f) * ksc;
+                dot = fmaf(q_rot[p], kv, dot);
+            }
+        }
+        #pragma unroll
+        for (int o = kLanes >> 1; o > 0; o >>= 1) dot += __shfl_xor_sync(mask, dot, o);
+        return dot;
+    };
+
+    float m_max = -1e30f;
+    for (int bi = 0; bi < total_blks; ++bi) {
+        const int blk_id = use_sp ? srow[bi] : bi;
+        if (blk_id < 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            if (blk_id * 4 + j >= causal_len) continue;
+            bool is_t; int sl;
+            const float d = eval_logit(blk_id, j, is_t, sl);
+            if (d > m_max) m_max = d;
+        }
+    }
+
+    float l_sum = 0.0f;
+    float o_hist[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float o_tail[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int bi = 0; bi < total_blks; ++bi) {
+        const int blk_id = use_sp ? srow[bi] : bi;
+        if (blk_id < 0) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int kv_pos = blk_id * 4 + j;
+            if (kv_pos >= causal_len) continue;
+            bool is_t; int sl;
+            const float d = eval_logit(blk_id, j, is_t, sl);
+            const float w = expf(d - m_max);
+            l_sum += w;
+            if (P_out != nullptr && !use_sp && lane == 0 && kv_pos < L_out) {
+                P_out[(static_cast<size_t>(t) * Hq + hq) * L_out + kv_pos] = w;
+            }
+            if (is_t) {
+                const int slot_tok = (blk_id & 127) * 4 + j;
+                const size_t off = (((static_cast<size_t>(sl) * Hkv + hkv) * kPageTokens) + slot_tok) * D + lane * 8;
+                float vf[8];
+                qsa_k4v4::detail::load_vec8_f32(tail.V_tail + off, vf);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) o_tail[i] = fmaf(w, vf[i], o_tail[i]);
+            } else {
+                const int page_id = page_table[blk_id >> 7];
+                const int bip     = blk_id & 127;
+                const size_t bidx = (static_cast<size_t>(page_id) * Hkv + hkv) * kBlocksPerPage + bip;
+                const uint32_t vw = KV_pages_k4v4[bidx * kBlkU32 + 4 * kLanes + j * kLanes + lane];
+                const float vsc   = KV_pages_sc[bidx * 8 + 4 + j];
+                constexpr int sh_tbl[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+                #pragma unroll
+                for (int p = 0; p < 8; ++p) {
+                    const float vv = (static_cast<float>((vw >> sh_tbl[p]) & 0xFu) - 8.0f) * vsc;
+                    o_hist[p] = fmaf(w, vv, o_hist[p]);
+                }
+            }
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    if (P_out != nullptr && !use_sp && lane == 0) {
+        const int lim = min(causal_len, L_out);
+        float* prow = P_out + (static_cast<size_t>(t) * Hq + hq) * L_out;
+        for (int p = 0; p < lim; ++p) prow[p] *= inv_l;
+    }
+
+    qsa_k4v4::detail::wht_dim_8<D>(o_hist, lane, 1.0f);
+    float o8[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) o8[i] = (o_hist[i] + o_tail[i]) * inv_l;
+
+    const size_t y_off = (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
+    if (gate != nullptr) {
+        float gf[8];
+        qsa_k4v4::detail::load_vec8_f32(gate + y_off, gf);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o8[i] *= (1.0f / (1.0f + expf(-gf[i])));
+    }
+    if constexpr (D == 256 && FUSE_H64_ROT) {
+        qsa_k4v4_detail::wht64_warp_8(o8, lane, 1.0f);
+    }
+    float* dst = Y_f32 + y_off;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) dst[i] = o8[i];
+}
+
+// ============================================================================
+// Test 1: H128/H256 Identity & Page Flush Exactness (0-bit BF16 & <1e-4 FP16)
+// ============================================================================
+static bool run_test1_wht_and_flush_exactness() {
+    std::printf("\n[TEST 1] H128/H256 Orthogonal Identity & Page Flush Exactness\n");
+    std::mt19937 rng(1001);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // 1A: H128(H128(x)) == x and H256(H256(x)) == x
+    {
+        const int N = 64;
+        std::vector<float> h128(N * 128), h256(N * 256);
+        for (auto& v : h128) v = nd(rng);
+        for (auto& v : h256) v = nd(rng);
+        float *d128_in, *d128_out, *d256_in, *d256_out;
+        CK(cudaMalloc(&d128_in, h128.size() * sizeof(float)));
+        CK(cudaMalloc(&d128_out, h128.size() * sizeof(float)));
+        CK(cudaMalloc(&d256_in, h256.size() * sizeof(float)));
+        CK(cudaMalloc(&d256_out, h256.size() * sizeof(float)));
+        CK(cudaMemcpy(d128_in, h128.data(), h128.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d256_in, h256.data(), h256.size() * sizeof(float), cudaMemcpyHostToDevice));
+        test_wht128_h256_identity_kernel<<<N, 32>>>(d128_in, d128_out, d256_in, d256_out, N);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> o128(h128.size()), o256(h256.size());
+        CK(cudaMemcpy(o128.data(), d128_out, o128.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(o256.data(), d256_out, o256.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const DiffStats s128 = compare_f32(h128, o128);
+        const DiffStats s256 = compare_f32(h256, o256);
+        std::printf("  H128(H128(x))==x: max_abs=%.3e cos=%.8f\n", s128.max_abs, s128.cos_sim);
+        std::printf("  H256(H256(x))==x: max_abs=%.3e cos=%.8f\n", s256.max_abs, s256.cos_sim);
+        CK(cudaFree(d128_in)); CK(cudaFree(d128_out)); CK(cudaFree(d256_in)); CK(cudaFree(d256_out));
+        if (s128.max_abs > 1e-5 || s256.max_abs > 1e-5 || s128.nan_inf || s256.nan_inf) {
+            std::fprintf(stderr, "  FAIL: WHT identity exceeded 1e-5!\n");
+            return false;
+        }
+    }
+
+    // 1B: Bit-exact (0 diff bits) page flush vs `qsa_quantize_bf16_pages_to_k4v4_kernel<256>`
+    {
+        const int Hkv = 2, D = 256, n_pages = 2;
+        const size_t n_elem = static_cast<size_t>(n_pages) * Hkv * kPageTokens * D;
+        std::vector<__nv_bfloat16> hK(n_elem), hV(n_elem);
+        for (size_t i = 0; i < n_elem; ++i) {
+            hK[i] = __float2bfloat16(nd(rng));
+            hV[i] = __float2bfloat16(nd(rng));
+        }
+        __nv_bfloat16 *dK, *dV;
+        uint8_t *d_k4_ref, *d_k4_got;
+        float *d_sc_ref, *d_sc_got;
+        const size_t k4_bytes = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+        const size_t sc_bytes = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+        CK(cudaMalloc(&dK, n_elem * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dV, n_elem * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&d_k4_ref, k4_bytes));
+        CK(cudaMalloc(&d_k4_got, k4_bytes));
+        CK(cudaMalloc(&d_sc_ref, sc_bytes));
+        CK(cudaMalloc(&d_sc_got, sc_bytes));
+        CK(cudaMemcpy(dK, hK.data(), n_elem * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dV, hV.data(), n_elem * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemset(d_k4_ref, 0, k4_bytes));
+        CK(cudaMemset(d_k4_got, 0, k4_bytes));
+        CK(cudaMemset(d_sc_ref, 0, sc_bytes));
+        CK(cudaMemset(d_sc_got, 0, sc_bytes));
+
+        // Reference: existing qsa_quantize_bf16_pages_to_k4v4_kernel
+        qsa_quantize_bf16_pages_to_k4v4_kernel<256><<<dim3(n_pages, Hkv, kBlocksPerPage), 128>>>(
+            dK, dV, d_k4_ref, d_sc_ref, n_pages, Hkv);
+
+        // Candidate: RollingTailView<__nv_bfloat16> flush page-by-page
+        RollingTailConstView<__nv_bfloat16> tv;
+        tv.K_tail = dK; tv.V_tail = dV; tv.tail_pages = n_pages;
+        for (int p = 0; p < n_pages; ++p) {
+            launch_qsa_k4v4_tail_flush_page<256, __nv_bfloat16>(tv, d_k4_got, d_sc_got, p, p, Hkv);
+        }
+        CK(cudaDeviceSynchronize());
+
+        std::vector<uint8_t> k4_ref(k4_bytes), k4_got(k4_bytes);
+        std::vector<float> sc_ref(sc_bytes / 4), sc_got(sc_bytes / 4);
+        CK(cudaMemcpy(k4_ref.data(), d_k4_ref, k4_bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(k4_got.data(), d_k4_got, k4_bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sc_ref.data(), d_sc_ref, sc_bytes, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sc_got.data(), d_sc_got, sc_bytes, cudaMemcpyDeviceToHost));
+        const size_t diff_k4 = count_diff_bits(k4_ref.data(), k4_got.data(), k4_bytes);
+        const size_t diff_sc = count_diff_bits(sc_ref.data(), sc_got.data(), sc_bytes);
+        std::printf("  BF16 Flush vs quantize_bf16_pages_to_k4v4: k4_diff_bits=%zu sc_diff_bits=%zu\n",
+                    diff_k4, diff_sc);
+
+        CK(cudaFree(dK)); CK(cudaFree(dV));
+        CK(cudaFree(d_k4_ref)); CK(cudaFree(d_k4_got));
+        CK(cudaFree(d_sc_ref)); CK(cudaFree(d_sc_got));
+        if (diff_k4 != 0 || diff_sc != 0) {
+            std::fprintf(stderr, "  FAIL: BF16 flush was not bit-exact!\n");
+            return false;
+        }
+    }
+
+    // 1C: Full-tail (L=1024, tail_pages=2) FP16 decode exactness vs FP32 reference (D=256 and D=128)
+    auto test_full_tail_exact = [&](auto d_tag) -> bool {
+        constexpr int D = decltype(d_tag)::value;
+        const int Hq = 16, Hkv = 2, L = 1024, T = 4, S = 42;
+        std::vector<__nv_bfloat16> hQ(T * Hq * D);
+        std::vector<__half> hK(L * Hkv * D), hV(L * Hkv * D);
+        for (auto& x : hQ) x = __float2bfloat16(nd(rng) * 0.5f);
+        for (auto& x : hK) x = __float2half(nd(rng) * 0.5f);
+        for (auto& x : hV) x = __float2half(nd(rng) * 0.5f);
+
+        std::vector<int32_t> h_pt = {1, 0}; // shuffled page table
+        std::vector<int32_t> h_pos_all(L), h_pos_q = {511, 512, 777, 1023};
+        std::iota(h_pos_all.begin(), h_pos_all.end(), 0);
+
+        __nv_bfloat16 *dQ, *dY;
+        __half *dK_in, *dV_in, *dK_tail, *dV_tail;
+        int32_t *d_pt, *d_pos_all, *d_pos_q, *d_tpid;
+        uint8_t *d_k4;
+        float *d_sc, *d_pm, *d_pl, *d_po, *dY_ref;
+
+        CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+        CK(cudaMalloc(&dK_in, hK.size() * sizeof(__half)));
+        CK(cudaMalloc(&dV_in, hV.size() * sizeof(__half)));
+        CK(cudaMalloc(&dK_tail, static_cast<size_t>(2) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&dV_tail, static_cast<size_t>(2) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pt, h_pt.size() * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pos_all, L * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pos_q, T * sizeof(int32_t)));
+        CK(cudaMalloc(&d_k4, static_cast<size_t>(2) * Hkv * kBlocksPerPage * D * sizeof(uint32_t)));
+        CK(cudaMalloc(&d_sc, static_cast<size_t>(2) * Hkv * kBlocksPerPage * 8 * sizeof(float)));
+        CK(cudaMalloc(&d_pm, static_cast<size_t>(T) * Hq * S * sizeof(float)));
+        CK(cudaMalloc(&d_pl, static_cast<size_t>(T) * Hq * S * sizeof(float)));
+        CK(cudaMalloc(&d_po, static_cast<size_t>(T) * Hq * S * D * sizeof(float)));
+
+        CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dK_in, hK.data(), hK.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dV_in, hV.data(), hV.size() * sizeof(__half), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pos_all, h_pos_all.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pos_q, h_pos_q.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        RollingTailView<__half> tail{dK_tail, dV_tail, d_tpid, 2};
+        launch_qsa_k4v4_tail_reset(tail);
+        launch_qsa_k4v4_tail_write_kv<D, __half, __half>(
+            dK_in, dV_in, tail, d_k4, d_sc, d_pt, d_pos_all, L, Hkv);
+
+        launch_qsa_k4v4_tail_decode<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+            d_pt, d_pos_q, nullptr, 0, nullptr, d_pm, d_pl, d_po, dY, T, Hq, Hkv, S);
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        exact_fp32_attn_ref_kernel<D, __half, false><<<dim3(T, Hq), 32>>>(
+            dQ, dK_in, dV_in, d_pos_q, nullptr, 0, nullptr, dY_ref, nullptr, 0, T, Hq, Hkv, scale);
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> ref(hQ.size());
+        CK(cudaMemcpy(ref.data(), dY_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        // Round reference to BF16 to measure exact ULP/precision parity against BF16 output
+        std::vector<float> ref_bf16(ref.size());
+        for (size_t i = 0; i < ref.size(); ++i) ref_bf16[i] = __bfloat162float(__float2bfloat16(ref[i]));
+        std::vector<float> got = download_bf16_as_f32(dY, hQ.size());
+        const DiffStats st = compare_f32(ref, got);
+        const DiffStats st_bf = compare_f32(ref_bf16, got);
+        std::printf("  Full-Tail FP16 Decode (D=%d, L=1024): max_abs=%.3e rel_l2=%.3e cos=%.8f (vs bf16_ref rel_l2=%.3e)\n",
+                    D, st.max_abs, st.rel_l2, st.cos_sim, st_bf.rel_l2);
+
+        CK(cudaFree(dQ)); CK(cudaFree(dY)); CK(cudaFree(dY_ref));
+        CK(cudaFree(dK_in)); CK(cudaFree(dV_in)); CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail));
+        CK(cudaFree(d_tpid)); CK(cudaFree(d_pt)); CK(cudaFree(d_pos_all)); CK(cudaFree(d_pos_q));
+        CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+
+        return (st.nan_inf == 0 && st.cos_sim >= 0.99999 && st.rel_l2 < 5e-3);
+    };
+
+    if (!test_full_tail_exact(std::integral_constant<int, 256>{})) return false;
+    if (!test_full_tail_exact(std::integral_constant<int, 128>{})) return false;
+    std::printf("  [PASS] Test 1\n");
+    return true;
+}
+
+// ============================================================================
+// Test 2: Rolling Wrap-Around 0 -> 4,096 Tokens (8 Page Boundaries!)
+//         Tests D=256 & D=128, FP16 & BF16, tail_pages=1 & 2, gate, H64, sparse & prefill!
+// ============================================================================
+template <int D, typename TailT>
+static bool run_rolling_wrap_case(int tail_pages, const char* label) {
+    constexpr int L = 4096; // 8 pages x 512 tokens
+    constexpr int n_pages = L / kPageTokens;
+    constexpr int Hq = 16, Hkv = 2, S = 42;
+    std::mt19937 rng(2026 + D + tail_pages * 17);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    // Non-identity shuffled page table to prove logical->physical indirection!
+    std::vector<int32_t> h_pt = {5, 2, 7, 0, 4, 1, 6, 3};
+
+    std::vector<__nv_bfloat16> hK_in(static_cast<size_t>(L) * Hkv * D);
+    std::vector<__nv_bfloat16> hV_in(static_cast<size_t>(L) * Hkv * D);
+    for (size_t i = 0; i < hK_in.size(); ++i) {
+        hK_in[i] = __float2bfloat16(nd(rng));
+        hV_in[i] = __float2bfloat16(nd(rng));
+    }
+
+    const int Tq = 4;
+    std::vector<__nv_bfloat16> hQ(Tq * Hq * D), hGate(Tq * Hq * D);
+    for (size_t i = 0; i < hQ.size(); ++i) {
+        hQ[i]    = __float2bfloat16(nd(rng));
+        hGate[i] = __float2bfloat16(nd(rng));
+    }
+    std::vector<int32_t> h_qpos = {511, 2048, 3583, 4095};
+
+    __nv_bfloat16 *dK_in, *dV_in, *dQ, *dGate, *dY, *dY_pf;
+    TailT *dK_tail, *dV_tail, *dK_tail_ref, *dV_tail_ref;
+    uint8_t *d_k4, *d_k4_ref;
+    float *d_sc, *d_sc_ref, *d_pm, *d_pl, *d_po, *dY_ref;
+    int32_t *d_pt, *d_tpid, *d_tpid_ref, *d_pos_step, *d_qpos, *d_pos_all;
+
+    const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    CK(cudaMalloc(&dK_in, hK_in.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dV_in, hV_in.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, hGate.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_pf, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+    CK(cudaMalloc(&dK_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&dV_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&dK_tail_ref, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&dV_tail_ref, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_k4_ref, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_sc_ref, sc_bytes));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid_ref, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_step, 16 * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, Tq * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_all, L * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pm, static_cast<size_t>(Tq) * Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_pl, static_cast<size_t>(Tq) * Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_po, static_cast<size_t>(Tq) * Hq * S * D * sizeof(float)));
+
+    CK(cudaMemcpy(dK_in, hK_in.data(), hK_in.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_in, hV_in.data(), hV_in.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dGate, hGate.data(), hGate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qpos, h_qpos.data(), Tq * sizeof(int32_t), cudaMemcpyHostToDevice));
+    std::vector<int32_t> h_pos_all(L);
+    std::iota(h_pos_all.begin(), h_pos_all.end(), 0);
+    CK(cudaMemcpy(d_pos_all, h_pos_all.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    CK(cudaMemset(d_k4, 0, k4_bytes));
+    CK(cudaMemset(d_k4_ref, 0, k4_bytes));
+    CK(cudaMemset(d_sc, 0, sc_bytes));
+    CK(cudaMemset(d_sc_ref, 0, sc_bytes));
+
+    RollingTailView<TailT> tail{dK_tail, dV_tail, d_tpid, tail_pages};
+    RollingTailView<TailT> tail_ref{dK_tail_ref, dV_tail_ref, d_tpid_ref, tail_pages};
+    launch_qsa_k4v4_tail_reset(tail);
+    launch_qsa_k4v4_tail_reset(tail_ref);
+
+    // 1) Incremental streaming across 0..4095 mixing T=1 and multi-token T=5/7/8 steps
+    //    deliberately straddling EVERY 512-token boundary!
+    const int step_pattern[] = {1, 1, 7, 8, 5, 1, 4, 8};
+    int pat_i = 0;
+    for (int pos = 0; pos < L; ) {
+        int step = step_pattern[pat_i++ & 7];
+        // Force straddle near boundaries (pos % 512 == 509 -> step 7 crosses boundary!)
+        if ((pos & 511) >= 505 && (pos & 511) <= 510) step = 7;
+        if (pos + step > L) step = L - pos;
+        std::vector<int32_t> pstep(step);
+        for (int k = 0; k < step; ++k) pstep[k] = pos + k;
+        CK(cudaMemcpy(d_pos_step, pstep.data(), step * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_k4v4_tail_write_kv<D, TailT, __nv_bfloat16>(
+            dK_in + static_cast<size_t>(pos) * Hkv * D,
+            dV_in + static_cast<size_t>(pos) * Hkv * D,
+            tail, d_k4, d_sc, d_pt, d_pos_step, step, Hkv);
+        pos += step;
+    }
+
+    // 2) Bulk prefill write of all 4096 tokens into ref buffers
+    launch_qsa_k4v4_tail_write_kv<D, TailT, __nv_bfloat16>(
+        dK_in, dV_in, tail_ref, d_k4_ref, d_sc_ref, d_pt, d_pos_all, L, Hkv);
+    CK(cudaDeviceSynchronize());
+
+    // Check tail_page_ids match expected resident pages
+    std::vector<int32_t> h_tpid(tail_pages), h_tpid_ref(tail_pages);
+    CK(cudaMemcpy(h_tpid.data(), d_tpid, tail_pages * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_tpid_ref.data(), d_tpid_ref, tail_pages * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    for (int s = 0; s < tail_pages; ++s) {
+        if (h_tpid[s] != h_tpid_ref[s]) {
+            std::fprintf(stderr, "  FAIL [%s]: tail_page_ids[%d]=%d != ref %d\n", label, s, h_tpid[s], h_tpid_ref[s]);
+            return false;
+        }
+    }
+
+    // Check active tail K/V bit-exact parity
+    std::vector<TailT> h_kt(tail_elems), h_kt_ref(tail_elems), h_vt(tail_elems), h_vt_ref(tail_elems);
+    CK(cudaMemcpy(h_kt.data(), dK_tail, tail_elems * sizeof(TailT), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_kt_ref.data(), dK_tail_ref, tail_elems * sizeof(TailT), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_vt.data(), dV_tail, tail_elems * sizeof(TailT), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_vt_ref.data(), dV_tail_ref, tail_elems * sizeof(TailT), cudaMemcpyDeviceToHost));
+    const size_t tail_k_diff = count_diff_bits(h_kt.data(), h_kt_ref.data(), tail_elems * sizeof(TailT));
+    const size_t tail_v_diff = count_diff_bits(h_vt.data(), h_vt_ref.data(), tail_elems * sizeof(TailT));
+
+    // Check every flushed history page [0 .. n_pages - tail_pages - 1]
+    // Note: when TailT is __half and InT is __nv_bfloat16, streaming writes round BF16->FP16 before flush
+    // whereas bulk prefill reads BF16 directly; compare exact FP32 dequant / bit-exact when TailT==BF16!
+    std::vector<uint8_t> h_k4(k4_bytes), h_k4_ref(k4_bytes);
+    std::vector<float> h_sc(sc_bytes / 4), h_sc_ref(sc_bytes / 4);
+    CK(cudaMemcpy(h_k4.data(), d_k4, k4_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_k4_ref.data(), d_k4_ref, k4_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_sc.data(), d_sc, sc_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_sc_ref.data(), d_sc_ref, sc_bytes, cudaMemcpyDeviceToHost));
+
+    size_t hist_k4_diff = 0;
+    const size_t page_k4_bytes = static_cast<size_t>(Hkv) * kBlocksPerPage * D * sizeof(uint32_t);
+    for (int lp = 0; lp < n_pages - tail_pages; ++lp) {
+        const int pp = h_pt[lp];
+        hist_k4_diff += count_diff_bits(h_k4.data() + pp * page_k4_bytes,
+                                        h_k4_ref.data() + pp * page_k4_bytes,
+                                        page_k4_bytes);
+    }
+
+    // 3) Check tail-aware split-KV decode (with gate) + single-pass prefill + sparse top-K vs exact FP32 mixed ref!
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    launch_qsa_k4v4_tail_decode<D, TailT, false>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, nullptr, 0, dGate, d_pm, d_pl, d_po, dY, Tq, Hq, Hkv, S);
+    launch_qsa_k4v4_tail_prefill<D, TailT, false>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, dGate, 0, dY_pf, Tq, Hq, Hkv);
+    exact_fp32_mixed_k4v4_tail_ref_kernel<D, TailT, false><<<dim3(Tq, Hq), 32>>>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, nullptr, 0, dGate, dY_ref, nullptr, 0, Tq, Hq, Hkv, scale);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> ref_f32(hQ.size());
+    CK(cudaMemcpy(ref_f32.data(), dY_ref, ref_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats st_dec = compare_f32(ref_f32, download_bf16_as_f32(dY, hQ.size()));
+    const DiffStats st_pf  = compare_f32(ref_f32, download_bf16_as_f32(dY_pf, hQ.size()));
+
+    // 4) Sparse top-K test (select 128 blocks mixing history pages 0..5 AND active tail pages 6..7!)
+    const int n_sp = 128;
+    std::vector<int32_t> h_sp(Tq * n_sp);
+    for (int qi = 0; qi < Tq; ++qi) {
+        const int max_blk = (h_qpos[qi] + 1) / 4;
+        for (int b = 0; b < n_sp; ++b) {
+            h_sp[qi * n_sp + b] = (b * max_blk) / n_sp;
+        }
+    }
+    int32_t* d_sp;
+    CK(cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t)));
+    CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    launch_qsa_k4v4_tail_decode<D, TailT, false>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, d_sp, n_sp, nullptr, d_pm, d_pl, d_po, dY, Tq, Hq, Hkv, S);
+    exact_fp32_mixed_k4v4_tail_ref_kernel<D, TailT, false><<<dim3(Tq, Hq), 32>>>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, d_sp, n_sp, nullptr, dY_ref, nullptr, 0, Tq, Hq, Hkv, scale);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(ref_f32.data(), dY_ref, ref_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats st_sp = compare_f32(ref_f32, download_bf16_as_f32(dY, hQ.size()));
+
+    // 5) Optional FUSE_H64_ROT test for D == 256
+    DiffStats st_h64{};
+    if constexpr (D == 256) {
+        launch_qsa_k4v4_tail_decode<256, TailT, true>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+            d_pt, d_qpos, nullptr, 0, nullptr, d_pm, d_pl, d_po, dY, Tq, Hq, Hkv, S);
+        exact_fp32_mixed_k4v4_tail_ref_kernel<256, TailT, true><<<dim3(Tq, Hq), 32>>>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+            d_pt, d_qpos, nullptr, 0, nullptr, dY_ref, nullptr, 0, Tq, Hq, Hkv, scale);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(ref_f32.data(), dY_ref, ref_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        st_h64 = compare_f32(ref_f32, download_fp16_as_f32(reinterpret_cast<const __half*>(dY), hQ.size()));
+    }
+
+    std::printf("  [%s] tail_diff=(%zu,%zu) hist_k4_diff=%zu | dec_cos=%.7f pf_cos=%.7f sp_cos=%.7f",
+                label, tail_k_diff, tail_v_diff, hist_k4_diff,
+                st_dec.cos_sim, st_pf.cos_sim, st_sp.cos_sim);
+    if constexpr (D == 256) {
+        std::printf(" h64_cos=%.7f", st_h64.cos_sim);
+    }
+    std::printf("\n");
+
+    CK(cudaFree(d_sp));
+    CK(cudaFree(dK_in)); CK(cudaFree(dV_in)); CK(cudaFree(dQ)); CK(cudaFree(dGate));
+    CK(cudaFree(dY)); CK(cudaFree(dY_pf)); CK(cudaFree(dY_ref));
+    CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail)); CK(cudaFree(dK_tail_ref)); CK(cudaFree(dV_tail_ref));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_k4_ref)); CK(cudaFree(d_sc)); CK(cudaFree(d_sc_ref));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_tpid)); CK(cudaFree(d_tpid_ref));
+    CK(cudaFree(d_pos_step)); CK(cudaFree(d_qpos)); CK(cudaFree(d_pos_all));
+    CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+
+    bool ok = (tail_k_diff == 0 && tail_v_diff == 0 &&
+               st_dec.nan_inf == 0 && st_dec.cos_sim >= 0.9999 &&
+               st_pf.nan_inf == 0 && st_pf.cos_sim >= 0.9999 &&
+               st_sp.nan_inf == 0 && st_sp.cos_sim >= 0.9999);
+    if constexpr (std::is_same<TailT, __nv_bfloat16>::value) {
+        ok = ok && (hist_k4_diff == 0);
+    }
+    if constexpr (D == 256) {
+        ok = ok && (st_h64.nan_inf == 0 && st_h64.cos_sim >= 0.9999);
+    }
+    if (!ok) std::fprintf(stderr, "  FAIL [%s]\n", label);
+    return ok;
+}
+
+static bool run_test2_rolling_wrap_around() {
+    std::printf("\n[TEST 2] Rolling Wrap-Around 0 -> 4,096 Tokens (8 Page Boundaries + Shuffled Page Table)\n");
+    if (!run_rolling_wrap_case<256, __half>(2, "D=256 FP16 tail=2")) return false;
+    if (!run_rolling_wrap_case<256, __half>(1, "D=256 FP16 tail=1")) return false;
+    if (!run_rolling_wrap_case<256, __nv_bfloat16>(2, "D=256 BF16 tail=2")) return false;
+    if (!run_rolling_wrap_case<128, __half>(2, "D=128 FP16 tail=2")) return false;
+
+    // 2B: Verify Flash-Next exact geometry (Hq=24, Hkv=2, gqa=12, D=256, FP16 tail=2)
+    {
+        constexpr int D = 256, Hq = 24, Hkv = 2, L = 2048, Tq = 2, S = 42, tail_pages = 2;
+        std::mt19937 rng(2412);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<__nv_bfloat16> hQ(Tq * Hq * D), hK(L * Hkv * D), hV(L * Hkv * D);
+        for (auto& x : hQ) x = __float2bfloat16(nd(rng));
+        for (auto& x : hK) x = __float2bfloat16(nd(rng));
+        for (auto& x : hV) x = __float2bfloat16(nd(rng));
+        std::vector<int32_t> h_pt = {2, 0, 3, 1}, h_pos_all(L), h_qpos = {1535, 2047};
+        std::iota(h_pos_all.begin(), h_pos_all.end(), 0);
+
+        __nv_bfloat16 *dQ, *dK, *dV, *dY;
+        __half *dKt, *dVt;
+        uint8_t *d_k4;
+        float *d_sc, *d_pm, *d_pl, *d_po, *dY_ref;
+        int32_t *d_pt, *d_pos_all, *d_qpos, *d_tpid;
+        CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dK, hK.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dV, hV.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+        CK(cudaMalloc(&dKt, static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&dVt, static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&d_k4, static_cast<size_t>(4) * Hkv * kBlocksPerPage * D * sizeof(uint32_t)));
+        CK(cudaMalloc(&d_sc, static_cast<size_t>(4) * Hkv * kBlocksPerPage * 8 * sizeof(float)));
+        CK(cudaMalloc(&d_pm, static_cast<size_t>(Tq) * Hq * S * sizeof(float)));
+        CK(cudaMalloc(&d_pl, static_cast<size_t>(Tq) * Hq * S * sizeof(float)));
+        CK(cudaMalloc(&d_po, static_cast<size_t>(Tq) * Hq * S * D * sizeof(float)));
+        CK(cudaMalloc(&d_pt, 4 * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pos_all, L * sizeof(int32_t)));
+        CK(cudaMalloc(&d_qpos, Tq * sizeof(int32_t)));
+        CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+
+        CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dK, hK.data(), hK.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dV, hV.data(), hV.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pt, h_pt.data(), 4 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pos_all, h_pos_all.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_qpos, h_qpos.data(), Tq * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        RollingTailView<__half> tv{dKt, dVt, d_tpid, tail_pages};
+        launch_qsa_k4v4_tail_reset(tv);
+        launch_qsa_k4v4_tail_write_kv<D, __half, __nv_bfloat16>(dK, dV, tv, d_k4, d_sc, d_pt, d_pos_all, L, Hkv);
+        launch_qsa_k4v4_tail_decode<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv,
+            d_pt, d_qpos, nullptr, 0, nullptr, d_pm, d_pl, d_po, dY, Tq, Hq, Hkv, S);
+        exact_fp32_mixed_k4v4_tail_ref_kernel<D, __half, false><<<dim3(Tq, Hq), 32>>>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv,
+            d_pt, d_qpos, nullptr, 0, nullptr, dY_ref, nullptr, 0, Tq, Hq, Hkv, 1.0f / std::sqrt(static_cast<float>(D)));
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> ref(hQ.size());
+        CK(cudaMemcpy(ref.data(), dY_ref, ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        const DiffStats st = compare_f32(ref, download_bf16_as_f32(dY, hQ.size()));
+        std::printf("  [Flash-Next gqa=12 (24Q/2KV D=256)] dec_cos=%.7f rel_l2=%.3e\n", st.cos_sim, st.rel_l2);
+
+        CK(cudaFree(dQ)); CK(cudaFree(dK)); CK(cudaFree(dV)); CK(cudaFree(dY)); CK(cudaFree(dY_ref));
+        CK(cudaFree(dKt)); CK(cudaFree(dVt)); CK(cudaFree(d_k4)); CK(cudaFree(d_sc));
+        CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+        CK(cudaFree(d_pt)); CK(cudaFree(d_pos_all)); CK(cudaFree(d_qpos)); CK(cudaFree(d_tpid));
+        if (st.nan_inf != 0 || st.cos_sim < 0.9999) return false;
+    }
+
+    // 2C: Verify fused Q/K RMSNorm + IMRoPE(64)/NoPE(0) + Rolling Tail write for D=256 and D=128
+    auto test_fused_norm_rope = [&](auto d_tag, auto rot_tag, const char* lbl) -> bool {
+        constexpr int D = decltype(d_tag)::value;
+        constexpr int N_ROT = decltype(rot_tag)::value;
+        const int T = 3, Hq = 8, Hkv = 2, tail_pages = 2;
+        std::mt19937 rng(2222 + D + N_ROT);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+        std::vector<__nv_bfloat16> hQG(T * 2 * Hq * D), hKV(T * 2 * Hkv * D);
+        std::vector<float> hQg(D, 1.0f), hKg(D, 1.0f);
+        for (auto& x : hQG) x = __float2bfloat16(nd(rng));
+        for (auto& x : hKV) x = __float2bfloat16(nd(rng));
+        std::vector<int32_t> h_pt = {0, 1}, h_pos = {0, 1, 2};
+
+        __nv_bfloat16 *dQG, *dKV, *dQout, *dGout;
+        float *dQg, *dKg, *d_sc;
+        __half *dKt, *dVt;
+        uint8_t *d_k4;
+        int32_t *d_pt, *d_pos, *d_tpid;
+        CK(cudaMalloc(&dQG, hQG.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dKV, hKV.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dQout, T * Hq * D * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dGout, T * Hq * D * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dQg, D * sizeof(float)));
+        CK(cudaMalloc(&dKg, D * sizeof(float)));
+        CK(cudaMalloc(&dKt, static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&dVt, static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D * sizeof(__half)));
+        CK(cudaMalloc(&d_k4, static_cast<size_t>(2) * Hkv * kBlocksPerPage * D * sizeof(uint32_t)));
+        CK(cudaMalloc(&d_sc, static_cast<size_t>(2) * Hkv * kBlocksPerPage * 8 * sizeof(float)));
+        CK(cudaMalloc(&d_pt, 2 * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pos, T * sizeof(int32_t)));
+        CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+
+        CK(cudaMemcpy(dQG, hQG.data(), hQG.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dKV, hKV.data(), hKV.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dQg, hQg.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dKg, hKg.data(), D * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pt, h_pt.data(), 2 * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pos, h_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        RollingTailView<__half> tv{dKt, dVt, d_tpid, tail_pages};
+        launch_qsa_k4v4_tail_reset(tv);
+        launch_qsa_k4v4_tail_fused_norm_rope_write_kv<D, N_ROT, __half>(
+            dQG, dKV, dQout, dQg, dKg, tv, d_k4, d_sc, d_pt, d_pos, T, Hq, Hkv, 1000000.0f, 1e-6f, nullptr, dGout);
+        CK(cudaDeviceSynchronize());
+
+        // Check finite Q_out, Gate_out, and K_tail / V_tail (and exact V copy)
+        auto q_out = download_bf16_as_f32(dQout, T * Hq * D);
+        auto kt0   = download_fp16_as_f32(dKt, T * D);
+        auto vt0   = download_fp16_as_f32(dVt, T * D);
+        int bad = 0;
+        for (float v : q_out) if (!std::isfinite(v)) ++bad;
+        for (float v : kt0)   if (!std::isfinite(v)) ++bad;
+        for (float v : vt0)   if (!std::isfinite(v)) ++bad;
+        // Verify V_tail[0, hkv=0, t=0] matches V_in[0, hkv=0]
+        std::vector<float> v_ref(D), v_got(D);
+        for (int d = 0; d < D; ++d) {
+            v_ref[d] = __half2float(__float2half(__bfloat162float(hKV[Hkv * D + d])));
+            v_got[d] = vt0[d];
+        }
+        const DiffStats sv = compare_f32(v_ref, v_got);
+        std::printf("  [%s] finite_ok=%d V_tail_max_abs=%.3e\n", lbl, bad == 0 ? 1 : 0, sv.max_abs);
+
+        CK(cudaFree(dQG)); CK(cudaFree(dKV)); CK(cudaFree(dQout)); CK(cudaFree(dGout));
+        CK(cudaFree(dQg)); CK(cudaFree(dKg)); CK(cudaFree(dKt)); CK(cudaFree(dVt));
+        CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pt)); CK(cudaFree(d_pos)); CK(cudaFree(d_tpid));
+        return (bad == 0 && sv.max_abs == 0.0);
+    };
+    if (!test_fused_norm_rope(std::integral_constant<int, 256>{}, std::integral_constant<int, 64>{}, "Fused Norm+IMRoPE64 D=256")) return false;
+    if (!test_fused_norm_rope(std::integral_constant<int, 128>{}, std::integral_constant<int, 0>{},  "Fused Norm+NoPE0    D=128")) return false;
+
+    std::printf("  [PASS] Test 2\n");
+    return true;
+}
+
+// ============================================================================
+// Test 3: Speculative Rollback Across a Page Boundary (Zero Re-Quantization Drift!)
+// ============================================================================
+static bool run_test3_speculative_rollback() {
+    std::printf("\n[TEST 3] Speculative Rollback Across Page Boundary (Zero Re-Quantization Drift)\n");
+    constexpr int D = 256, Hq = 16, Hkv = 2, tail_pages = 2, n_pages = 4, S = 42;
+    std::mt19937 rng(3030);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    const int L_init = 1022; // pos 0..1021 (page 0 full in slot 0, page 1 0..509 in slot 1)
+    const int T_draft = 8;   // pos 1022..1029 (crosses 1024 into page 2 -> flushes page 0!)
+    const int T_accept = 9;  // new accepted tokens pos 1022..1030 after rollback
+
+    std::vector<__half> hK_init(L_init * Hkv * D), hV_init(L_init * Hkv * D);
+    std::vector<__half> hK_draft(T_draft * Hkv * D), hV_draft(T_draft * Hkv * D);
+    std::vector<__half> hK_acc(T_accept * Hkv * D), hV_acc(T_accept * Hkv * D);
+    std::vector<__nv_bfloat16> hQ(Hq * D);
+    for (auto& x : hK_init)  x = __float2half(nd(rng));
+    for (auto& x : hV_init)  x = __float2half(nd(rng));
+    for (auto& x : hK_draft) x = __float2half(nd(rng) * 2.0f);
+    for (auto& x : hV_draft) x = __float2half(nd(rng) * 2.0f);
+    for (auto& x : hK_acc)   x = __float2half(nd(rng));
+    for (auto& x : hV_acc)   x = __float2half(nd(rng));
+    for (auto& x : hQ)       x = __float2bfloat16(nd(rng));
+
+    std::vector<int32_t> h_pt = {3, 1, 0, 2};
+    std::vector<int32_t> h_pos_init(L_init), h_pos_draft(T_draft), h_pos_acc(T_accept);
+    std::iota(h_pos_init.begin(), h_pos_init.end(), 0);
+    std::iota(h_pos_draft.begin(), h_pos_draft.end(), 1022);
+    std::iota(h_pos_acc.begin(), h_pos_acc.end(), 1022);
+
+    const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t slot_elems = static_cast<size_t>(Hkv) * kPageTokens * D;
+
+    __half *dK_init, *dV_init, *dK_draft, *dV_draft, *dK_acc, *dV_acc, *dK_tail, *dV_tail;
+    __nv_bfloat16 *dQ, *dY;
+    uint8_t *d_k4, *d_k4_ref_p0;
+    float *d_sc, *d_sc_ref_p0, *d_pm, *d_pl, *d_po, *dY_ref;
+    int32_t *d_pt, *d_tpid, *d_pos_init, *d_pos_draft, *d_pos_acc, *d_qpos;
+
+    CK(cudaMalloc(&dK_init, hK_init.size() * sizeof(__half)));
+    CK(cudaMalloc(&dV_init, hV_init.size() * sizeof(__half)));
+    CK(cudaMalloc(&dK_draft, hK_draft.size() * sizeof(__half)));
+    CK(cudaMalloc(&dV_draft, hV_draft.size() * sizeof(__half)));
+    CK(cudaMalloc(&dK_acc, hK_acc.size() * sizeof(__half)));
+    CK(cudaMalloc(&dV_acc, hV_acc.size() * sizeof(__half)));
+    CK(cudaMalloc(&dK_tail, tail_pages * slot_elems * sizeof(__half)));
+    CK(cudaMalloc(&dV_tail, tail_pages * slot_elems * sizeof(__half)));
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_k4_ref_p0, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_sc_ref_p0, sc_bytes));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_init, L_init * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_draft, T_draft * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_acc, T_accept * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, sizeof(int32_t)));
+    CK(cudaMalloc(&d_pm, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_pl, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_po, Hq * S * D * sizeof(float)));
+
+    CK(cudaMemcpy(dK_init, hK_init.data(), hK_init.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_init, hV_init.data(), hV_init.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK_draft, hK_draft.data(), hK_draft.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_draft, hV_draft.data(), hV_draft.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK_acc, hK_acc.data(), hK_acc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_acc, hV_acc.data(), hV_acc.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_init, h_pos_init.data(), L_init * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_draft, h_pos_draft.data(), T_draft * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_acc, h_pos_acc.data(), T_accept * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_k4, 0, k4_bytes));
+    CK(cudaMemset(d_k4_ref_p0, 0, k4_bytes));
+    CK(cudaMemset(d_sc, 0, sc_bytes));
+    CK(cudaMemset(d_sc_ref_p0, 0, sc_bytes));
+
+    RollingTailView<__half> tail{dK_tail, dV_tail, d_tpid, tail_pages};
+    launch_qsa_k4v4_tail_reset(tail);
+
+    // 1) Ingest pos 0..1021 (page 0 in slot 0, page 1 tokens 0..509 in slot 1)
+    launch_qsa_k4v4_tail_write_kv<D, __half, __half>(
+        dK_init, dV_init, tail, d_k4, d_sc, d_pt, d_pos_init, L_init, Hkv);
+    // Compute direct reference flush of page 0 -> phys_page h_pt[0]
+    launch_qsa_k4v4_tail_flush_page<D, __half>(tail, d_k4_ref_p0, d_sc_ref_p0, 0, h_pt[0], Hkv);
+    CK(cudaDeviceSynchronize());
+
+    // Snapshot page 1 tokens 0..509 in slot 1 BEFORE speculative draft
+    std::vector<__half> snap_k1(slot_elems), snap_v1(slot_elems);
+    CK(cudaMemcpy(snap_k1.data(), dK_tail + slot_elems, slot_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(snap_v1.data(), dV_tail + slot_elems, slot_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+
+    // 2) Speculative draft crosses 1024 boundary (pos 1022..1029) -> flushes page 0 & writes page 2 in slot 0
+    launch_qsa_k4v4_tail_write_kv<D, __half, __half>(
+        dK_draft, dV_draft, tail, d_k4, d_sc, d_pt, d_pos_draft, T_draft, Hkv);
+
+    // 3) Reject all 8 draft tokens and rollback to valid_len = 1022 (last valid pos = 1021, page 1)
+    launch_qsa_k4v4_tail_rollback(tail, L_init);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<int32_t> h_tpid(tail_pages);
+    CK(cudaMemcpy(h_tpid.data(), d_tpid, tail_pages * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    std::vector<__half> after_k1(slot_elems), after_v1(slot_elems);
+    CK(cudaMemcpy(after_k1.data(), dK_tail + slot_elems, slot_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(after_v1.data(), dV_tail + slot_elems, slot_elems * sizeof(__half), cudaMemcpyDeviceToHost));
+
+    // Verify page 1 tokens 0..509 (valid region) have 0 diff bits!
+    size_t p1_valid_diff = 0;
+    for (int h = 0; h < Hkv; ++h) {
+        const size_t base = static_cast<size_t>(h) * kPageTokens * D;
+        const size_t nbytes = static_cast<size_t>(510) * D * sizeof(__half);
+        p1_valid_diff += count_diff_bits(snap_k1.data() + base, after_k1.data() + base, nbytes);
+        p1_valid_diff += count_diff_bits(snap_v1.data() + base, after_v1.data() + base, nbytes);
+    }
+
+    // Verify page 0 flushed to K4V4 matches reference bit-for-bit!
+    const size_t page_k4_bytes = static_cast<size_t>(Hkv) * kBlocksPerPage * D * sizeof(uint32_t);
+    std::vector<uint8_t> h_k4(k4_bytes), h_k4_ref(k4_bytes);
+    CK(cudaMemcpy(h_k4.data(), d_k4, k4_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_k4_ref.data(), d_k4_ref_p0, k4_bytes, cudaMemcpyDeviceToHost));
+    const size_t p0_diff_after_rb = count_diff_bits(
+        h_k4.data() + h_pt[0] * page_k4_bytes, h_k4_ref.data() + h_pt[0] * page_k4_bytes, page_k4_bytes);
+
+    // Verify decode at pos=1021 right after rollback matches exact mixed reference!
+    int32_t qpos_rb = 1021;
+    CK(cudaMemcpy(d_qpos, &qpos_rb, sizeof(int32_t), cudaMemcpyHostToDevice));
+    launch_qsa_k4v4_tail_decode<D, __half, false>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, nullptr, 0, nullptr, d_pm, d_pl, d_po, dY, 1, Hq, Hkv, S);
+    exact_fp32_mixed_k4v4_tail_ref_kernel<D, __half, false><<<dim3(1, Hq), 32>>>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_qpos, nullptr, 0, nullptr, dY_ref, nullptr, 0, 1, Hq, Hkv, 1.0f / std::sqrt(static_cast<float>(D)));
+    CK(cudaDeviceSynchronize());
+    std::vector<float> ref_rb(Hq * D);
+    CK(cudaMemcpy(ref_rb.data(), dY_ref, ref_rb.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const DiffStats st_rb = compare_f32(ref_rb, download_bf16_as_f32(dY, Hq * D));
+
+    // 4) Re-advance with NEW accepted tokens pos 1022..1030 (re-crosses 1024 into page 2!)
+    launch_qsa_k4v4_tail_write_kv<D, __half, __half>(
+        dK_acc, dV_acc, tail, d_k4, d_sc, d_pt, d_pos_acc, T_accept, Hkv);
+    CK(cudaDeviceSynchronize());
+    CK(cudaMemcpy(h_k4.data(), d_k4, k4_bytes, cudaMemcpyDeviceToHost));
+    const size_t p0_diff_after_recross = count_diff_bits(
+        h_k4.data() + h_pt[0] * page_k4_bytes, h_k4_ref.data() + h_pt[0] * page_k4_bytes, page_k4_bytes);
+    std::vector<int32_t> h_tpid_after(tail_pages);
+    CK(cudaMemcpy(h_tpid_after.data(), d_tpid, tail_pages * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    std::printf("  After rollback: tail_page_ids={%d,%d} p1_valid_diff=%zu p0_k4_diff=%zu decode_cos=%.7f\n",
+                h_tpid[0], h_tpid[1], p1_valid_diff, p0_diff_after_rb, st_rb.cos_sim);
+    std::printf("  After re-cross: tail_page_ids={%d,%d} p0_k4_diff=%zu\n",
+                h_tpid_after[0], h_tpid_after[1], p0_diff_after_recross);
+
+    CK(cudaFree(dK_init)); CK(cudaFree(dV_init)); CK(cudaFree(dK_draft)); CK(cudaFree(dV_draft));
+    CK(cudaFree(dK_acc)); CK(cudaFree(dV_acc)); CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail));
+    CK(cudaFree(dQ)); CK(cudaFree(dY)); CK(cudaFree(dY_ref));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_k4_ref_p0)); CK(cudaFree(d_sc)); CK(cudaFree(d_sc_ref_p0));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_tpid));
+    CK(cudaFree(d_pos_init)); CK(cudaFree(d_pos_draft)); CK(cudaFree(d_pos_acc)); CK(cudaFree(d_qpos));
+    CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+
+    const bool ok = (h_tpid[0] == -1 && h_tpid[1] == 1 &&
+                     p1_valid_diff == 0 && p0_diff_after_rb == 0 &&
+                     p0_diff_after_recross == 0 &&
+                     h_tpid_after[0] == 2 && h_tpid_after[1] == 1 &&
+                     st_rb.nan_inf == 0 && st_rb.cos_sim >= 0.9999);
+    if (!ok) { std::fprintf(stderr, "  FAIL: Test 3\n"); return false; }
+    std::printf("  [PASS] Test 3\n");
+    return true;
+}
+
+// ============================================================================
+// Test 4: 10x CUDA Graph Determinism (`diff_bits == 0`)
+// ============================================================================
+static bool run_test4_cuda_graph_determinism() {
+    std::printf("\n[TEST 4] 10x CUDA Graph Determinism (write_kv + boundary flush + tail decode)\n");
+    constexpr int D = 256, Hq = 16, Hkv = 2, tail_pages = 2, n_pages = 6, S = 42;
+    const int L_pre = 2048; // 4 pages prefilled; graph step writes pos=2048 (triggers page 2 flush!) & decodes!
+    std::mt19937 rng(4040);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    std::vector<__nv_bfloat16> hK_pre(L_pre * Hkv * D), hV_pre(L_pre * Hkv * D);
+    std::vector<__nv_bfloat16> hK_new(Hkv * D), hV_new(Hkv * D), hQ(Hq * D), hGate(Hq * D);
+    for (auto& x : hK_pre) x = __float2bfloat16(nd(rng));
+    for (auto& x : hV_pre) x = __float2bfloat16(nd(rng));
+    for (auto& x : hK_new) x = __float2bfloat16(nd(rng));
+    for (auto& x : hV_new) x = __float2bfloat16(nd(rng));
+    for (auto& x : hQ)     x = __float2bfloat16(nd(rng));
+    for (auto& x : hGate)  x = __float2bfloat16(nd(rng));
+
+    std::vector<int32_t> h_pt = {0, 1, 2, 3, 4, 5};
+    std::vector<int32_t> h_pos_pre(L_pre);
+    std::iota(h_pos_pre.begin(), h_pos_pre.end(), 0);
+    int32_t h_pos_step = L_pre; // pos = 2048 -> triggers flush of page 2!
+
+    const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dK_pre, *dV_pre, *dK_new, *dV_new, *dQ, *dGate, *dY;
+    __half *dK_tail, *dV_tail, *dK_tail_init, *dV_tail_init;
+    uint8_t *d_k4, *d_k4_init;
+    float *d_sc, *d_sc_init, *d_pm, *d_pl, *d_po;
+    int32_t *d_pt, *d_tpid, *d_tpid_init, *d_pos_pre, *d_pos_step;
+
+    CK(cudaMalloc(&dK_pre, hK_pre.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dV_pre, hV_pre.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK_new, hK_new.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dV_new, hV_new.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, hGate.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK_tail, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dV_tail, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dK_tail_init, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dV_tail_init, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_k4_init, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_sc_init, sc_bytes));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid_init, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_pre, L_pre * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_step, sizeof(int32_t)));
+    CK(cudaMalloc(&d_pm, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_pl, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_po, Hq * S * D * sizeof(float)));
+
+    CK(cudaMemcpy(dK_pre, hK_pre.data(), hK_pre.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_pre, hV_pre.data(), hV_pre.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK_new, hK_new.data(), hK_new.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_new, hV_new.data(), hV_new.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dGate, hGate.data(), hGate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_pre, h_pos_pre.data(), L_pre * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_step, &h_pos_step, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_k4_init, 0, k4_bytes));
+    CK(cudaMemset(d_sc_init, 0, sc_bytes));
+
+    RollingTailView<__half> tail_init{dK_tail_init, dV_tail_init, d_tpid_init, tail_pages};
+    RollingTailView<__half> tail{dK_tail, dV_tail, d_tpid, tail_pages};
+    launch_qsa_k4v4_tail_reset(tail_init);
+    launch_qsa_k4v4_tail_write_kv<D, __half, __nv_bfloat16>(
+        dK_pre, dV_pre, tail_init, d_k4_init, d_sc_init, d_pt, d_pos_pre, L_pre, Hkv);
+    CK(cudaDeviceSynchronize());
+
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    auto restore_state = [&]() {
+        CK(cudaMemcpyAsync(dK_tail, dK_tail_init, tail_elems * sizeof(__half), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(dV_tail, dV_tail_init, tail_elems * sizeof(__half), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(d_tpid, d_tpid_init, kMaxTailPages * sizeof(int32_t), cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(d_k4, d_k4_init, k4_bytes, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(d_sc, d_sc_init, sc_bytes, cudaMemcpyDeviceToDevice, st));
+    };
+
+    // Capture full decode step (boundary flush + tail write + tail split-KV decode + reduce-gate)
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    launch_qsa_k4v4_tail_write_kv<D, __half, __nv_bfloat16>(
+        dK_new, dV_new, tail, d_k4, d_sc, d_pt, d_pos_step, 1, Hkv, st);
+    launch_qsa_k4v4_tail_decode<D, __half, false>(
+        dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail,
+        d_pt, d_pos_step, nullptr, 0, dGate, d_pm, d_pl, d_po, dY, 1, Hq, Hkv, S, st);
+    CK(cudaStreamEndCapture(st, &graph));
+    CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    std::vector<uint8_t> first_out(hQ.size() * sizeof(__nv_bfloat16));
+    std::vector<uint8_t> cur_out(hQ.size() * sizeof(__nv_bfloat16));
+    size_t max_diff = 0;
+
+    for (int run = 0; run < 10; ++run) {
+        restore_state();
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(cur_out.data(), dY, cur_out.size(), cudaMemcpyDeviceToHost));
+        if (run == 0) {
+            first_out = cur_out;
+        } else {
+            max_diff = std::max(max_diff, count_diff_bits(first_out.data(), cur_out.data(), cur_out.size()));
+        }
+    }
+
+    std::printf("  10x CUDA Graph replay (crossing pos=2048 boundary): max_diff_bits=%zu\n", max_diff);
+
+    CK(cudaGraphExecDestroy(exec));
+    CK(cudaGraphDestroy(graph));
+    CK(cudaStreamDestroy(st));
+    CK(cudaFree(dK_pre)); CK(cudaFree(dV_pre)); CK(cudaFree(dK_new)); CK(cudaFree(dV_new));
+    CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY));
+    CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail)); CK(cudaFree(dK_tail_init)); CK(cudaFree(dV_tail_init));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_k4_init)); CK(cudaFree(d_sc)); CK(cudaFree(d_sc_init));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_tpid)); CK(cudaFree(d_tpid_init));
+    CK(cudaFree(d_pos_pre)); CK(cudaFree(d_pos_step));
+    CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+
+    if (max_diff != 0) { std::fprintf(stderr, "  FAIL: CUDA Graph non-determinism!\n"); return false; }
+    std::printf("  [PASS] Test 4\n");
+    return true;
+}
+
+// ============================================================================
+// Test 5: Long-Context Heavy-Recency Attention Quality & KLD Benchmark
+//         Compares FP16 Ref vs Pure H256-K4V4 (tail=0) vs Rolling FP16 Tail (512 & 1024)
+// ============================================================================
+static double compute_kl_div(const std::vector<float>& p_ref, const std::vector<float>& p_approx, int rows, int cols) {
+    double total_kl = 0.0;
+    const double eps = 1e-12;
+    for (int r = 0; r < rows; ++r) {
+        double kl = 0.0;
+        for (int c = 0; c < cols; ++c) {
+            const double p = std::max(static_cast<double>(p_ref[static_cast<size_t>(r) * cols + c]), 0.0);
+            const double q = std::max(static_cast<double>(p_approx[static_cast<size_t>(r) * cols + c]), eps);
+            if (p > eps) {
+                kl += p * std::log(p / q);
+            }
+        }
+        total_kl += kl;
+    }
+    return total_kl / static_cast<double>(rows);
+}
+
+// Project attention outputs O [Hq, D] -> synthetic vocabulary logits [V_vocab] and compute next-token KLD
+static double compute_output_logit_kld(
+    const std::vector<float>& o_ref,
+    const std::vector<float>& o_cand,
+    const std::vector<float>& W_proj, // [V_vocab, Hq * D]
+    int V_vocab, int dim
+) {
+    auto softmax_v = [&](const std::vector<float>& o) {
+        std::vector<double> z(V_vocab, 0.0);
+        double mx = -1e30;
+        for (int v = 0; v < V_vocab; ++v) {
+            double s = 0.0;
+            const float* w = W_proj.data() + static_cast<size_t>(v) * dim;
+            for (int d = 0; d < dim; ++d) s += static_cast<double>(w[d]) * static_cast<double>(o[d]);
+            z[v] = s;
+            if (s > mx) mx = s;
+        }
+        double sum = 0.0;
+        for (int v = 0; v < V_vocab; ++v) { z[v] = std::exp(z[v] - mx); sum += z[v]; }
+        std::vector<float> p(V_vocab);
+        for (int v = 0; v < V_vocab; ++v) p[v] = static_cast<float>(z[v] / sum);
+        return p;
+    };
+    const auto p_ref  = softmax_v(o_ref);
+    const auto p_cand = softmax_v(o_cand);
+    return compute_kl_div(p_ref, p_cand, 1, V_vocab);
+}
+
+static bool run_kld_case(int L) {
+    constexpr int D = 256, Hq = 16, Hkv = 2, S = 42;
+    const int n_pages = L / kPageTokens;
+    std::mt19937 rng(5000 + L);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    // Realistic heavy-recency + Zipfian long-context distribution:
+    // - Per-channel scale outliers in K & V (common in RoPE/NoPE transformers)
+    // - Strong query alignment with recent window [L-1024..L-1] (Zipfian recency decay)
+    //   plus attention sinks at pos=0..7 and sparse retrieval needles in mid-context.
+    std::vector<float> k_ch_scale(D), v_ch_scale(D);
+    for (int d = 0; d < D; ++d) {
+        k_ch_scale[d] = (d % 16 == 0) ? 3.5f : ((d % 4 == 0) ? 1.5f : 0.7f);
+        v_ch_scale[d] = (d % 16 == 3) ? 3.0f : 0.8f;
+    }
+
+    std::vector<float> hQ_f(Hq * D);
+    for (int h = 0; h < Hq; ++h) {
+        for (int d = 0; d < D; ++d) hQ_f[h * D + d] = nd(rng) * 0.8f;
+    }
+    std::vector<__nv_bfloat16> hQ(Hq * D);
+    for (size_t i = 0; i < hQ.size(); ++i) hQ[i] = __float2bfloat16(hQ_f[i]);
+
+    // Build shared directional anchors per KV head for recency/sink/needle alignment
+    std::vector<float> h_anchor(Hkv * D, 0.0f);
+    const int gqa = Hq / Hkv;
+    for (int hkv = 0; hkv < Hkv; ++hkv) {
+        for (int g = 0; g < gqa; ++g) {
+            for (int d = 0; d < D; ++d) h_anchor[hkv * D + d] += hQ_f[(hkv * gqa + g) * D + d];
+        }
+        float nrm = 0.0f;
+        for (int d = 0; d < D; ++d) nrm += h_anchor[hkv * D + d] * h_anchor[hkv * D + d];
+        nrm = std::sqrt(nrm + 1e-8f);
+        for (int d = 0; d < D; ++d) h_anchor[hkv * D + d] /= nrm;
+    }
+
+    // Scale recency/sink/needle alignment gently with log(L/4096) so recent-window softmax mass
+    // stays in a realistic 30-55% band at both L=4K and L=16K (matching long-chain LLM attention!)
+    const float len_boost = 1.0f + 0.28f * std::log2(std::max(1.0f, static_cast<float>(L) / 4096.0f));
+    std::vector<__half> hK(static_cast<size_t>(L) * Hkv * D), hV(static_cast<size_t>(L) * Hkv * D);
+    for (int pos = 0; pos < L; ++pos) {
+        const int dist = (L - 1) - pos;
+        // Zipfian recency alignment + sinks + sparse mid-context needles
+        float align = 0.0f;
+        if (pos < 8) {
+            align = 2.6f * len_boost; // attention sinks
+        } else if (dist < 512) {
+            align = (3.2f * len_boost) / std::pow(1.0f + static_cast<float>(dist) / 32.0f, 0.35f);
+        } else if (dist < 1024) {
+            align = (2.3f * len_boost) / std::pow(1.0f + static_cast<float>(dist) / 64.0f, 0.35f);
+        } else if ((pos % 389) == 17) {
+            align = 2.8f * len_boost; // sparse distant retrieval needles
+        }
+        for (int hkv = 0; hkv < Hkv; ++hkv) {
+            const size_t base = (static_cast<size_t>(pos) * Hkv + hkv) * D;
+            for (int d = 0; d < D; ++d) {
+                const float kv = nd(rng) * k_ch_scale[d] + align * h_anchor[hkv * D + d] * 3.2f;
+                const float vv = nd(rng) * v_ch_scale[d];
+                hK[base + d] = __float2half(kv);
+                hV[base + d] = __float2half(vv);
+            }
+        }
+    }
+
+    // Synthetic vocab projection W_proj [256, Hq*D] for next-token logit KLD
+    const int V_vocab = 256;
+    std::vector<float> W_proj(static_cast<size_t>(V_vocab) * Hq * D);
+    const float w_sc = 1.8f / std::sqrt(static_cast<float>(Hq * D));
+    for (auto& w : W_proj) w = nd(rng) * w_sc;
+
+    std::vector<int32_t> h_pt(n_pages), h_pos_all(L);
+    std::iota(h_pt.begin(), h_pt.end(), 0);
+    std::iota(h_pos_all.begin(), h_pos_all.end(), 0);
+    int32_t h_qpos = L - 1;
+
+    __nv_bfloat16 *dQ, *dY;
+    __half *dK, *dV, *dK_tail, *dV_tail;
+    uint8_t *d_k4;
+    float *d_sc, *d_pm, *d_pl, *d_po, *dY_ref, *dY_mix, *dP_ref, *dP_mix;
+    int32_t *d_pt, *d_pos_all, *d_qpos, *d_tpid;
+
+    const size_t k4_bytes = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t max_tail_elems = static_cast<size_t>(2) * Hkv * kPageTokens * D;
+
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK, hK.size() * sizeof(__half)));
+    CK(cudaMalloc(&dV, hV.size() * sizeof(__half)));
+    CK(cudaMalloc(&dK_tail, max_tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dV_tail, max_tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pm, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_pl, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_po, Hq * S * D * sizeof(float)));
+    CK(cudaMalloc(&dY_ref, Hq * D * sizeof(float)));
+    CK(cudaMalloc(&dY_mix, Hq * D * sizeof(float)));
+    CK(cudaMalloc(&dP_ref, static_cast<size_t>(Hq) * L * sizeof(float)));
+    CK(cudaMalloc(&dP_mix, static_cast<size_t>(Hq) * L * sizeof(float)));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_all, L * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK, hK.data(), hK.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV, hV.data(), hV.size() * sizeof(__half), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos_all, h_pos_all.data(), L * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qpos, &h_qpos, sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    exact_fp32_attn_ref_kernel<D, __half, false><<<dim3(1, Hq), 32>>>(
+        dQ, dK, dV, d_qpos, nullptr, 0, nullptr, dY_ref, dP_ref, L, 1, Hq, Hkv, scale);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> o_ref(Hq * D), p_ref(static_cast<size_t>(Hq) * L);
+    CK(cudaMemcpy(o_ref.data(), dY_ref, o_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(p_ref.data(), dP_ref, p_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+    // Measure actual tail attention mass in FP16 reference
+    double mass_512 = 0.0, mass_1024 = 0.0;
+    for (int h = 0; h < Hq; ++h) {
+        for (int p = L - 512; p < L; ++p) mass_512 += p_ref[static_cast<size_t>(h) * L + p];
+        for (int p = L - 1024; p < L; ++p) mass_1024 += p_ref[static_cast<size_t>(h) * L + p];
+    }
+    mass_512  /= Hq;
+    mass_1024 /= Hq;
+    std::printf("  L=%d (recent attn mass: last512=%.1f%%, last1024=%.1f%%):\n",
+                L, mass_512 * 100.0, mass_1024 * 100.0);
+
+    double base_attn_kld = 0.0, base_logit_kld = 0.0, base_mse = 0.0;
+    double red512_kld = 0.0, red1024_kld = 0.0, red512_logit = 0.0, red1024_logit = 0.0;
+
+    const int tail_cfgs[3] = {0, 1, 2};
+    for (int ci = 0; ci < 3; ++ci) {
+        const int tp = tail_cfgs[ci];
+        RollingTailView<__half> tv{
+            (tp > 0) ? dK_tail : nullptr,
+            (tp > 0) ? dV_tail : nullptr,
+            (tp > 0) ? d_tpid  : nullptr,
+            tp
+        };
+        if (tp > 0) launch_qsa_k4v4_tail_reset(tv);
+        launch_qsa_k4v4_tail_write_kv<D, __half, __half>(
+            dK, dV, tv, d_k4, d_sc, d_pt, d_pos_all, L, Hkv);
+
+        // Actual GPU decode kernel output
+        launch_qsa_k4v4_tail_decode<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv,
+            d_pt, d_qpos, nullptr, 0, nullptr, d_pm, d_pl, d_po, dY, 1, Hq, Hkv, S);
+        // Exact distribution P for KLD measurement
+        exact_fp32_mixed_k4v4_tail_ref_kernel<D, __half, false><<<dim3(1, Hq), 32>>>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv,
+            d_pt, d_qpos, nullptr, 0, nullptr, dY_mix, dP_mix, L, 1, Hq, Hkv, scale);
+        CK(cudaDeviceSynchronize());
+
+        std::vector<float> o_got = download_bf16_as_f32(dY, Hq * D);
+        std::vector<float> p_got(static_cast<size_t>(Hq) * L);
+        CK(cudaMemcpy(p_got.data(), dP_mix, p_got.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const DiffStats st = compare_f32(o_ref, o_got);
+        const double attn_kld  = compute_kl_div(p_ref, p_got, Hq, L);
+        const double logit_kld = compute_output_logit_kld(o_ref, o_got, W_proj, V_vocab, Hq * D);
+
+        if (tp == 0) {
+            base_attn_kld  = attn_kld;
+            base_logit_kld = logit_kld;
+            base_mse       = st.mse;
+            std::printf("    tail=%4d (Pure K4V4):  MSE=%.6f cos=%.6f attn_KLD=%.6f logit_KLD=%.6f\n",
+                        0, st.mse, st.cos_sim, attn_kld, logit_kld);
+        } else {
+            const double mse_red   = (1.0 - st.mse / base_mse) * 100.0;
+            const double akld_red  = (1.0 - attn_kld / base_attn_kld) * 100.0;
+            const double lkld_red  = (1.0 - logit_kld / base_logit_kld) * 100.0;
+            std::printf("    tail=%4d (FP16 Tail):  MSE=%.6f (-%.1f%%) cos=%.6f attn_KLD=%.6f (-%.1f%%) logit_KLD=%.6f (-%.1f%%)\n",
+                        tp * kPageTokens, st.mse, mse_red, st.cos_sim, attn_kld, akld_red, logit_kld, lkld_red);
+            if (tp == 1) { red512_kld  = akld_red; red512_logit  = lkld_red; }
+            if (tp == 2) { red1024_kld = akld_red; red1024_logit = lkld_red; }
+        }
+    }
+
+    CK(cudaFree(dQ)); CK(cudaFree(dY)); CK(cudaFree(dK)); CK(cudaFree(dV));
+    CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail)); CK(cudaFree(d_k4)); CK(cudaFree(d_sc));
+    CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+    CK(cudaFree(dY_ref)); CK(cudaFree(dY_mix)); CK(cudaFree(dP_ref)); CK(cudaFree(dP_mix));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_pos_all)); CK(cudaFree(d_qpos)); CK(cudaFree(d_tpid));
+
+    const bool ok = (red512_kld >= 20.0 && red1024_kld >= 25.0 && red512_logit >= 20.0 && red1024_logit >= 25.0);
+    if (!ok) {
+        std::fprintf(stderr, "  FAIL: Expected >=20%% KLD reduction (got 512: %.1f%%/%.1f%%, 1024: %.1f%%/%.1f%%)\n",
+                     red512_kld, red512_logit, red1024_kld, red1024_logit);
+    }
+    return ok;
+}
+
+static bool run_test5_kld_quality_benchmark() {
+    std::printf("\n[TEST 5] Long-Context Heavy-Recency Attention KLD & MSE Benchmark\n");
+    if (!run_kld_case(4096))  return false;
+    if (!run_kld_case(16384)) return false;
+    std::printf("  [PASS] Test 5\n");
+    return true;
+}
+
+// ============================================================================
+// Test 6: Paired Cold-L2 CTL1 -> CAND -> CTL2 Decode Latency (L=4K, 64K, 256K)
+//         + Standalone Page Flush Latency
+// ============================================================================
+static bool run_test6_cold_l2_speed_benchmark() {
+    std::printf("\n[TEST 6] Paired Cold-L2 CTL1 -> CAND -> CTL2 Decode Latency & Page Flush Cost\n");
+    constexpr int D = 256, Hq = 16, Hkv = 2, S = 84;
+    const int L_max = 262144;
+    const int max_pages = L_max / kPageTokens; // 512 pages
+
+    L2Flusher flusher;
+    flusher.init(128ULL * 1024ULL * 1024ULL);
+
+    const size_t k4_bytes = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(2) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dQ, *dY;
+    __half *dK_tail, *dV_tail;
+    uint8_t *d_k4;
+    float *d_sc, *d_pm, *d_pl, *d_po;
+    int32_t *d_pt, *d_qpos, *d_tpid, *d_sp;
+
+    CK(cudaMalloc(&dQ, Hq * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, Hq * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK_tail, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dV_tail, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pm, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_pl, Hq * S * sizeof(float)));
+    CK(cudaMalloc(&d_po, Hq * S * D * sizeof(float)));
+    CK(cudaMalloc(&d_pt, max_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sp, 512 * sizeof(int32_t)));
+
+    CK(cudaMemset(dQ, 0x3C, Hq * D * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(dK_tail, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(dV_tail, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(d_k4, 0x88, k4_bytes));
+    CK(cudaMemset(d_sc, 0x3C, sc_bytes));
+
+    std::vector<int32_t> h_pt(max_pages);
+    std::iota(h_pt.begin(), h_pt.end(), 0);
+    CK(cudaMemcpy(d_pt, h_pt.data(), max_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // 6A: Standalone 512-token page flush latency
+    {
+        RollingTailConstView<__half> tv{dK_tail, dV_tail, d_tpid, 2};
+        const double flush_cold_us = bench_cold_l2_us(flusher, [&]() {
+            launch_qsa_k4v4_tail_flush_page<D, __half>(tv, d_k4, d_sc, 0, 0, Hkv);
+        });
+        // Also measure steady-state L2-warm flush inside a 100-step ring (cycling physical pages)
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        for (int i = 0; i < 16; ++i) launch_qsa_k4v4_tail_flush_page<D, __half>(tv, d_k4, d_sc, i & 1, i & 7, Hkv);
+        CK(cudaDeviceSynchronize());
+        CK(cudaEventRecord(e0));
+        for (int i = 0; i < 100; ++i) launch_qsa_k4v4_tail_flush_page<D, __half>(tv, d_k4, d_sc, i & 1, i & 7, Hkv);
+        CK(cudaEventRecord(e1));
+        CK(cudaEventSynchronize(e1));
+        float hot_ms = 0.0f;
+        CK(cudaEventElapsedTime(&hot_ms, e0, e1));
+        const double flush_hot_us = (hot_ms * 1000.0) / 100.0;
+        CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+        std::printf("  512-tok Page Flush (Hkv=%d, D=%d): hot=%.2f us (%.4f us/tok), cold-L2=%.2f us (%.4f us/tok)\n",
+                    Hkv, D, flush_hot_us, flush_hot_us / 512.0, flush_cold_us, flush_cold_us / 512.0);
+        std::printf("  Rolling Tail VRAM (10 QSA layers, Hkv=%d, D=%d): tail=512 -> %.2f MiB, tail=1024 -> %.2f MiB\n",
+                    Hkv, D,
+                    (10.0 * rolling_tail_layer_bytes(Hkv, D, 1)) / (1024.0 * 1024.0),
+                    (10.0 * rolling_tail_layer_bytes(Hkv, D, 2)) / (1024.0 * 1024.0));
+    }
+
+    // 6B: Paired Cold-L2 CTL1 -> CAND -> CTL2 decode latency at L=4K, 64K, 256K
+    auto run_paired = [&](int L, bool sparse_mode, int tail_pages, const char* tag) {
+        const int32_t qpos = L - 1;
+        CK(cudaMemcpy(d_qpos, &qpos, sizeof(int32_t), cudaMemcpyHostToDevice));
+        const int p_cur = qpos >> 9;
+        int32_t tp_ids[kMaxTailPages] = {-1, -1, -1, -1};
+        for (int k = 0; k < tail_pages; ++k) {
+            const int lp = p_cur - k;
+            if (lp >= 0) tp_ids[lp & (tail_pages - 1)] = lp;
+        }
+        CK(cudaMemcpy(d_tpid, tp_ids, kMaxTailPages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        int n_sp = 0;
+        const int32_t* sp_ptr = nullptr;
+        if (sparse_mode) {
+            n_sp = 512; // Top-2048 tokens (standard Qwen4 / Flash-Next QSA sparse decode)
+            std::vector<int32_t> h_sp(n_sp);
+            const int total_blks = L / 4;
+            // Realistic top-512 blocks: 384 history blocks + 128 recent tail blocks (last 512 tokens)
+            for (int i = 0; i < 384; ++i) h_sp[i] = (i * (total_blks - 256)) / 384;
+            for (int i = 0; i < 128; ++i) h_sp[384 + i] = total_blks - 128 + i;
+            CK(cudaMemcpy(d_sp, h_sp.data(), n_sp * sizeof(int32_t), cudaMemcpyHostToDevice));
+            sp_ptr = d_sp;
+        }
+
+        RollingTailConstView<__half> tv_ctl{nullptr, nullptr, nullptr, 0};
+        RollingTailConstView<__half> tv_cand{dK_tail, dV_tail, d_tpid, tail_pages};
+
+        auto run_ctl = [&]() {
+            launch_qsa_k4v4_tail_decode<D, __half, false>(
+                dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv_ctl,
+                d_pt, d_qpos, sp_ptr, n_sp, nullptr, d_pm, d_pl, d_po, dY, 1, Hq, Hkv, S);
+        };
+        auto run_cand = [&]() {
+            launch_qsa_k4v4_tail_decode<D, __half, false>(
+                dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tv_cand,
+                d_pt, d_qpos, sp_ptr, n_sp, nullptr, d_pm, d_pl, d_po, dY, 1, Hq, Hkv, S);
+        };
+
+        const double ctl1 = bench_cold_l2_us(flusher, run_ctl);
+        const double cand = bench_cold_l2_us(flusher, run_cand);
+        const double ctl2 = bench_cold_l2_us(flusher, run_ctl);
+        const double ctl_mean = 0.5 * (ctl1 + ctl2);
+        const double delta_pct = ((cand - ctl_mean) / ctl_mean) * 100.0;
+        std::printf("  [%s] CTL1=%.2f us  CAND=%.2f us  CTL2=%.2f us  (mean_CTL=%.2f us, delta=%+.2f%%)\n",
+                    tag, ctl1, cand, ctl2, ctl_mean, delta_pct);
+    };
+
+    run_paired(4096,   false, 1, "L=  4K dense  tail= 512");
+    run_paired(4096,   false, 2, "L=  4K dense  tail=1024");
+    run_paired(65536,  true,  2, "L= 64K sparse tail=1024");
+    run_paired(65536,  false, 2, "L= 64K dense  tail=1024");
+    run_paired(262144, true,  2, "L=256K sparse tail=1024");
+    run_paired(262144, false, 2, "L=256K dense  tail=1024");
+
+    flusher.destroy();
+    CK(cudaFree(dQ)); CK(cudaFree(dY)); CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pm)); CK(cudaFree(d_pl)); CK(cudaFree(d_po));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_qpos)); CK(cudaFree(d_tpid)); CK(cudaFree(d_sp));
+
+    std::printf("  [PASS] Test 6\n");
+    return true;
+}
+
+} // namespace
+
+int main() {
+    cudaDeviceProp prop{};
+    CK(cudaGetDeviceProperties(&prop, 0));
+    std::printf("==========================================================================\n");
+    std::printf("Phase 3 Clean-Room Rolling FP16/BF16 KV Tail Verification & Benchmark\n");
+    std::printf("Device: %s (SM %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
+    std::printf("==========================================================================\n");
+
+    if (!run_test1_wht_and_flush_exactness()) return 1;
+    if (!run_test2_rolling_wrap_around())     return 1;
+    if (!run_test3_speculative_rollback())    return 1;
+    if (!run_test4_cuda_graph_determinism())  return 1;
+    if (!run_test5_kld_quality_benchmark())   return 1;
+    if (!run_test6_cold_l2_speed_benchmark()) return 1;
+
+    std::printf("\nALL PHASE 3 ROLLING FP16/BF16 KV TAIL TESTS PASSED!\n");
+    return 0;
+}

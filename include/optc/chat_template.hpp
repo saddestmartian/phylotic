@@ -169,11 +169,36 @@ inline bool parse_qwen4_tool_calls(const std::string& text, std::string& clean_t
     return !out_calls.empty();
 }
 
+inline std::string_view qwen4_reasoning_effort_instructions(
+    bool enable_thinking,
+    std::string_view reasoning_effort)
+{
+    if (!enable_thinking || reasoning_effort.empty()) {
+        return {};
+    }
+    if (reasoning_effort == "xhigh") {
+        return "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer.";
+    }
+    if (reasoning_effort == "low") {
+        return "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.";
+    }
+    if (reasoning_effort == "medium") {
+        return {};
+    }
+    throw std::invalid_argument(
+        "Unexpected reasoning_effort '" + std::string(reasoning_effort) +
+        "'. Supported types are xhigh, medium, and low.");
+}
+
 inline std::string format_qwen4_chat_prompt(
     const std::vector<ChatMessage>& msgs,
     bool enable_thinking = true,
-    const std::vector<std::string>& tools_json = {})
+    const std::vector<std::string>& tools_json = {},
+    std::string_view reasoning_effort = {})
 {
+    const std::string_view reasoning_instructions =
+        qwen4_reasoning_effort_instructions(enable_thinking, reasoning_effort);
+
     std::string merged_sys;
     size_t start_idx = 0;
     while (start_idx < msgs.size() && (msgs[start_idx].role == "system" || msgs[start_idx].role == "developer")) {
@@ -186,7 +211,7 @@ inline std::string format_qwen4_chat_prompt(
 
     std::string p;
     {
-        size_t est = merged_sys.size() + 1024;
+        size_t est = merged_sys.size() + reasoning_instructions.size() + 1024;
         for (const auto& tj : tools_json) est += tj.size() + 2;
         for (size_t i = start_idx; i < msgs.size(); ++i) {
             est += msgs[i].content.size() + msgs[i].reasoning_content.size() + 64;
@@ -194,7 +219,12 @@ inline std::string format_qwen4_chat_prompt(
         p.reserve(est);
     }
     if (!tools_json.empty()) {
-        p += "<|im_start|>system\n# Tools\n\nYou have access to the following functions:\n\n<tools>";
+        p += "<|im_start|>system\n";
+        if (!reasoning_instructions.empty()) {
+            p.append(reasoning_instructions.data(), reasoning_instructions.size());
+            p += "\n\n";
+        }
+        p += "# Tools\n\nYou have access to the following functions:\n\n<tools>";
         for (const auto& tj : tools_json) {
             p += "\n";
             p += tj;
@@ -214,7 +244,17 @@ inline std::string format_qwen4_chat_prompt(
         }
         p += "<|im_end|>\n";
     } else if (!merged_sys.empty()) {
-        p += "<|im_start|>system\n" + merged_sys + "<|im_end|>\n";
+        p += "<|im_start|>system\n";
+        if (!reasoning_instructions.empty()) {
+            p.append(reasoning_instructions.data(), reasoning_instructions.size());
+            p += "\n\n";
+        }
+        p += merged_sys;
+        p += "<|im_end|>\n";
+    } else if (!reasoning_instructions.empty()) {
+        p += "<|im_start|>system\n";
+        p.append(reasoning_instructions.data(), reasoning_instructions.size());
+        p += "<|im_end|>\n";
     }
 
     for (size_t i = start_idx; i < msgs.size(); ++i) {
@@ -296,6 +336,17 @@ public:
         bool enable_thinking = true,
         const std::vector<std::string>& tools_json = {}) const = 0;
 
+    // Optional per-request reasoning_effort hook (e.g. Flash-Next "xhigh" / "medium" / "low").
+    // Default delegates directly to format_prompt() so all existing templates stay 100% unchanged.
+    virtual std::string format_prompt_with_effort(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking,
+        const std::vector<std::string>& tools_json,
+        std::string_view /*reasoning_effort*/) const
+    {
+        return format_prompt(msgs, enable_thinking, tools_json);
+    }
+
     virtual bool parse_tool_calls(
         const std::string& text,
         std::string& clean_text,
@@ -323,7 +374,12 @@ public:
 
 class Qwen4ChatTemplate final : public IChatTemplate {
 public:
-    Qwen4ChatTemplate() {
+    explicit Qwen4ChatTemplate(std::string default_reasoning_effort = "")
+        : default_reasoning_effort_(std::move(default_reasoning_effort))
+    {
+        if (!default_reasoning_effort_.empty()) {
+            (void)qwen4_reasoning_effort_instructions(true, default_reasoning_effort_);
+        }
         tags_.think_open = "<think>";
         tags_.think_close = "</think>";
         tags_.tool_open = "<tool_call>";
@@ -335,13 +391,35 @@ public:
 
     const char* name() const noexcept override { return "qwen4"; }
     const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    const std::string& default_reasoning_effort() const noexcept { return default_reasoning_effort_; }
 
     std::string format_prompt(
         const std::vector<ChatMessage>& msgs,
         bool enable_thinking = true,
         const std::vector<std::string>& tools_json = {}) const override
     {
-        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json);
+        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json, default_reasoning_effort_);
+    }
+
+    std::string format_prompt(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking,
+        const std::vector<std::string>& tools_json,
+        std::string_view reasoning_effort) const
+    {
+        return format_prompt_with_effort(msgs, enable_thinking, tools_json, reasoning_effort);
+    }
+
+    std::string format_prompt_with_effort(
+        const std::vector<ChatMessage>& msgs,
+        bool enable_thinking,
+        const std::vector<std::string>& tools_json,
+        std::string_view reasoning_effort) const override
+    {
+        const std::string_view eff = reasoning_effort.empty()
+            ? std::string_view(default_reasoning_effort_)
+            : reasoning_effort;
+        return format_qwen4_chat_prompt(msgs, enable_thinking, tools_json, eff);
     }
 
     bool parse_tool_calls(
@@ -358,6 +436,7 @@ public:
 
 private:
     ChatTemplateTags tags_;
+    std::string default_reasoning_effort_;
 };
 
 class PlainChatTemplate final : public IChatTemplate {
@@ -1762,6 +1841,9 @@ private:
 inline std::shared_ptr<const IChatTemplate> create_chat_template(const std::string& name) {
     if (name.empty() || name == "qwen4") {
         return std::make_shared<Qwen4ChatTemplate>();
+    }
+    if (name == "qwen4_flash_next") {
+        return std::make_shared<Qwen4ChatTemplate>("xhigh");
     }
     if (name == "muse") {
         return std::make_shared<MuseChatTemplate>();

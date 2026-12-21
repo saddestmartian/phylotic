@@ -4314,7 +4314,7 @@ void exl3_moe_csr_input_had_i8_kernel(
 }
 
 // Per-row INT8 quantizer for pre-rotated FP16 X_had[p, K] -> X_q[local_p, K] + row_scales[local_p] (0 B SMEM, PDL-safe).
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void exl3_moe_csr_quant_xhad_int8_kernel(
     const half*    __restrict__ X_had,
     Exl3MoeCsrDesc              csr,
@@ -4370,7 +4370,7 @@ void exl3_moe_csr_quant_xhad_int8_kernel(
 }
 
 // 1-pass per-row INT8 quantizer for pre-rotated FP16 X_had when W1 emitted exact `in_row_amax` (halves HBM reads!).
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void exl3_moe_csr_quant_xhad_int8_1pass_kernel(
     const half*    __restrict__ X_had,
     Exl3MoeCsrDesc              csr,
@@ -4415,7 +4415,7 @@ void exl3_moe_csr_quant_xhad_int8_1pass_kernel(
 // L2-hot tile-windowed quantizer for W2 PREQUANT_A=true inside 24 MiB workspace (0 B extra VRAM!).
 // Quantizes tiles [tile_beg .. tile_beg + win_tiles) into compact `X_q_win[win_tiles * 64, K]` (16-20 MiB <= L2!).
 // Uses 1-pass streaming when `in_row_amax != nullptr`, or 2-pass amax+quant when `nullptr`.
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void exl3_moe_csr_quant_tile_win_kernel(
     const half*        __restrict__ X_had,
     Exl3MoeCsrDesc                  csr,
@@ -4487,7 +4487,7 @@ void exl3_moe_csr_quant_tile_win_kernel(
 
 // Per-row scale-only prepass for pre-rotated FP16 X_had when X_q exceeds workspace (only 160 KiB @ T=2048!).
 // Unlocks pure int32_t acc (0 I2F/fmaf, 2 CTAs/SM) inside i8tc_bm64<PREQUANT_A=false> in 24 MiB workspace!
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void exl3_moe_csr_row_scale_kernel(
     const half*    __restrict__ X_had,
     Exl3MoeCsrDesc              csr,

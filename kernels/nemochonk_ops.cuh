@@ -7755,7 +7755,7 @@ void nemochonk_router_topk_prefill_kernel(
 }
 
 // Wave N5: Self-contained 1-CTA SMEM-histogram + CSR prefix scan from L2-hot `raw_exp` (ZERO cudaMemsetAsync!).
-__global__ __launch_bounds__(512)
+static __global__ __launch_bounds__(512)
 void nemochonk_router_csr_hist_scan_kernel(
     const int32_t* __restrict__ raw_exp,       // [total] L2-hot from topk_prefill
     int32_t* __restrict__ d_U_active,          // [1]
@@ -7841,7 +7841,7 @@ void nemochonk_router_csr_hist_scan_kernel(
     nemo_pdl_trigger();
 }
 
-__global__ __launch_bounds__(512)
+static __global__ __launch_bounds__(512)
 void nemochonk_router_csr_scan_kernel(
     const int32_t* __restrict__ expert_counts, // [E]
     int32_t* __restrict__ d_U_active,          // [1]
@@ -7906,7 +7906,7 @@ void nemochonk_router_csr_scan_kernel(
     }
 }
 
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void nemochonk_router_csr_scatter_kernel(
     const int32_t* __restrict__ raw_exp,    // [T * K]
     const float* __restrict__ raw_w,        // [T * K]
@@ -8268,7 +8268,7 @@ inline void dsa_k_ln_quant_scatter_fp8(
 }
 
 // Fast short-context bypass identity index emitter (`kv_len <= topk` -> emit `0..pos_q` + `-1` padding, zero scoring!)
-__global__ __launch_bounds__(256)
+static __global__ __launch_bounds__(256)
 void dsa_identity_topk_kernel(
     const int32_t* __restrict__ pos_ids, // [T]
     int32_t* __restrict__ topk_indices,  // [T, topk]

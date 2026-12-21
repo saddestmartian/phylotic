@@ -83,6 +83,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (iv == 0) return ArchFamily::QWEN4_EXP;
         if (iv == 1) return ArchFamily::DENSE_HYBRID;
         if (iv == 2) return ArchFamily::NEMOCHONK_LATENT_MOE;
+        if (iv == 3) return ArchFamily::FLASH_NEXT_EXL3;
         throw std::invalid_argument("unknown arch_family enum value: " + std::to_string(iv));
     }
     if (v.kind == JsonVal::JStr) {
@@ -90,6 +91,7 @@ inline ArchFamily parse_arch_family(const JsonVal& v) {
         if (s == "qwen4_exp") return ArchFamily::QWEN4_EXP;
         if (s == "dense_hybrid") return ArchFamily::DENSE_HYBRID;
         if (s == "nemochonk_latent_moe") return ArchFamily::NEMOCHONK_LATENT_MOE;
+        if (s == "flash_next_exl3") return ArchFamily::FLASH_NEXT_EXL3;
         throw std::invalid_argument("unknown arch_family: " + v.str);
     }
     throw std::invalid_argument("metadata field 'arch_family' must be string or int");
@@ -312,6 +314,7 @@ inline const char* arch_family_name(ArchFamily af) {
         case ArchFamily::QWEN4_EXP:            return "qwen4_exp";
         case ArchFamily::DENSE_HYBRID:         return "dense_hybrid";
         case ArchFamily::NEMOCHONK_LATENT_MOE: return "nemochonk_latent_moe";
+        case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
     }
     return "qwen4_exp";
 }
@@ -471,6 +474,53 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         s.expert_quant = QuantFormat::EXL3_MUL1;
         s.dense_quant = QuantFormat::EXL3_MUL1;
         s.lm_head_quant = QuantFormat::EXL3_MUL1;
+    } else if (s.arch_family == ArchFamily::FLASH_NEXT_EXL3) {
+        s.tokenizer_type = "qwen4_bpe";
+        s.chat_template = "qwen4";
+        s.norm_type = NormType::ONE_PLUS_W;
+        s.act_type = ActType::SWIGLU;
+        s.n_layers = 48;
+        s.hidden_size = 2560;
+        s.vocab_size = 248320;
+        s.hc_count = 4;
+        s.hc_lowrank = 320;
+        s.n_experts = 512;
+        s.moe_intermediate = 640;
+        s.shared_intermediate = 640;
+        s.gdn_k_heads = 16;
+        s.gdn_v_heads = 48;
+        s.gdn_head_dim = 128;
+        s.qsa_q_heads = 24;
+        s.qsa_kv_heads = 2;
+        s.qsa_head_dim = 256;
+        s.idx_n_heads = 4;
+        s.idx_head_dim = 128;
+        s.idx_compress_ratio = 4;
+        s.idx_budget = 2048;
+        s.rope_rot_dim = 64;
+        s.rope_theta = 10000000.0f;
+        s.output_gate = OutputGateType::SIGMOID;
+        s.hnorm_scope = HNormScope::PER_STREAM;
+        s.rms_norm_eps = 1e-6f;
+        s.ple_layer_idx = 1;
+        s.ple_embed_dim = 2560;
+        s.ple_conv_dilation = 3;
+        s.ple_ngram_size = 3;
+        s.ple_heads_per_ngram = 8;
+        s.ple_ng3_heads = 16;
+        s.ple_ng3_head_dim = 160;
+        s.ple_ng3_row_bytes = 62;
+        s.drafter_layers = 5;
+        s.drafter_hidden = 2560;
+        s.drafter_n_experts = 0;
+        s.drafter_mask_token_id = 248077;
+        s.eos_token_ids = {248046, 248044};
+        s.expert_tier = ExpertTierMode::VRAM_RESIDENT;
+        s.ple_store = PleStoreMode::DIRECT_NVME_CACHE;
+        s.expert_quant = QuantFormat::EXL3_MUL1;
+        s.dense_quant = QuantFormat::EXL3_MUL1;
+        s.lm_head_quant = QuantFormat::EXL3_MUL1;
+        s.max_context_tokens = 262144;
     }
 
     if (const JsonVal* v = get_field("name")) s.name = detail::parse_meta_string(*v, "name");
@@ -485,7 +535,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("hidden_size"))         s.hidden_size         = detail::parse_meta_int(*v, "hidden_size");
     if (const JsonVal* v = get_field("vocab_size"))          s.vocab_size          = detail::parse_meta_int(*v, "vocab_size");
     if (const JsonVal* v = get_field("hc_count"))            s.hc_count            = detail::parse_meta_int(*v, "hc_count");
+    else if (const JsonVal* v2 = get_field("hc_streams"))    s.hc_count            = detail::parse_meta_int(*v2, "hc_streams");
     if (const JsonVal* v = get_field("hc_lowrank"))          s.hc_lowrank          = detail::parse_meta_int(*v, "hc_lowrank");
+    else if (const JsonVal* v2 = get_field("hc_rank"))       s.hc_lowrank          = detail::parse_meta_int(*v2, "hc_rank");
     if (const JsonVal* v = get_field("n_experts"))           s.n_experts           = detail::parse_meta_int(*v, "n_experts");
     if (const JsonVal* v = get_field("moe_intermediate"))    s.moe_intermediate    = detail::parse_meta_int(*v, "moe_intermediate");
     if (const JsonVal* v = get_field("shared_intermediate")) s.shared_intermediate = detail::parse_meta_int(*v, "shared_intermediate");
@@ -533,6 +585,28 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (const JsonVal* v = get_field("ple_conv_dilation"))   s.ple_conv_dilation   = detail::parse_meta_int(*v, "ple_conv_dilation");
     if (const JsonVal* v = get_field("ple_ngram_size"))      s.ple_ngram_size      = detail::parse_meta_int(*v, "ple_ngram_size");
     if (const JsonVal* v = get_field("ple_heads_per_ngram")) s.ple_heads_per_ngram = detail::parse_meta_int(*v, "ple_heads_per_ngram");
+    const bool has_ple_ng3_heads = (get_field("ple_ng3_heads") != nullptr);
+    const bool has_ple_ng3_head_dim = (get_field("ple_ng3_head_dim") != nullptr);
+    const bool has_ple_ng3_row_bytes = (get_field("ple_ng3_row_bytes") != nullptr);
+    if (const JsonVal* v = get_field("ple_ng3_heads"))       s.ple_ng3_heads       = detail::parse_meta_int(*v, "ple_ng3_heads");
+    if (const JsonVal* v = get_field("ple_ng3_head_dim"))    s.ple_ng3_head_dim    = detail::parse_meta_int(*v, "ple_ng3_head_dim");
+    if (const JsonVal* v = get_field("ple_ng3_row_bytes"))   s.ple_ng3_row_bytes   = detail::parse_meta_int(*v, "ple_ng3_row_bytes");
+    if (s.arch_family == ArchFamily::FLASH_NEXT_EXL3) {
+        if ((s.ple_layer_idx < 0 || s.ple_embed_dim <= 0) &&
+            !has_ple_ng3_heads && !has_ple_ng3_head_dim && !has_ple_ng3_row_bytes) {
+            s.ple_ng3_heads = 0;
+            s.ple_ng3_head_dim = 0;
+            s.ple_ng3_row_bytes = 0;
+        } else if (!has_ple_ng3_head_dim && s.ple_embed_dim > 0 && s.ple_ng3_heads > 0 &&
+                   s.ple_ng3_heads * s.ple_ng3_head_dim != s.ple_embed_dim) {
+            if ((s.ple_embed_dim % s.ple_ng3_heads) == 0) {
+                s.ple_ng3_head_dim = s.ple_embed_dim / s.ple_ng3_heads;
+            } else if (!has_ple_ng3_heads) {
+                s.ple_ng3_heads = 0;
+                s.ple_ng3_head_dim = 0;
+            }
+        }
+    }
 
     if (const JsonVal* v = get_field("drafter_layers"))      s.drafter_layers      = detail::parse_meta_int(*v, "drafter_layers");
     if (const JsonVal* v = get_field("drafter_hidden"))      s.drafter_hidden      = detail::parse_meta_int(*v, "drafter_hidden");
@@ -666,7 +740,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         }
     }
 
-    if (const JsonVal* tl_arr = get_field("tap_layers")) {
+    const JsonVal* tl_arr = get_field("tap_layers");
+    if (!tl_arr) tl_arr = get_field("dflash2_taps");
+    if (tl_arr) {
         if (tl_arr->kind != JsonVal::JArr) {
             throw std::invalid_argument("model_shape.tap_layers must be an array");
         }
@@ -675,6 +751,8 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
         for (const auto& item : tl_arr->arr) {
             s.tap_layers.push_back(detail::parse_meta_int(item, "tap_layers[]"));
         }
+    } else if (s.arch_family == ArchFamily::FLASH_NEXT_EXL3 && s.n_layers == 48) {
+        s.tap_layers = {5, 15, 25, 35, 45};
     }
 
     if (const JsonVal* v = get_field_or_root("bos_token_id")) {
@@ -705,6 +783,9 @@ inline ParsedModelMeta parse_jane_metadata(const std::string& meta_json) {
     if (s.n_layers <= 4 && s.hidden_size <= 512) {
         out.default_arena_bytes = 128ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 512;
+    } else if (s.arch_family == ArchFamily::FLASH_NEXT_EXL3) {
+        out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
+        out.default_max_ctx = 65536;
     } else if (s.arch_family == ArchFamily::QWEN4_EXP && s.n_layers >= 48) {
         out.default_arena_bytes = 28ULL * 1024ULL * 1024ULL * 1024ULL;
         out.default_max_ctx = 4096;
@@ -802,6 +883,9 @@ inline std::string serialize_model_shape_v2_json(
         << ",\"ple_conv_dilation\":" << s.ple_conv_dilation
         << ",\"ple_ngram_size\":" << s.ple_ngram_size
         << ",\"ple_heads_per_ngram\":" << s.ple_heads_per_ngram
+        << ",\"ple_ng3_heads\":" << s.ple_ng3_heads
+        << ",\"ple_ng3_head_dim\":" << s.ple_ng3_head_dim
+        << ",\"ple_ng3_row_bytes\":" << s.ple_ng3_row_bytes
         << ",\"drafter_layers\":" << s.drafter_layers
         << ",\"drafter_hidden\":" << s.drafter_hidden
         << ",\"drafter_n_experts\":" << s.drafter_n_experts

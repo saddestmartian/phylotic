@@ -37,6 +37,8 @@ struct ServerConfig {
     std::string ple_df11_path;
     bool ple_int4 = true;
     size_t ple_vram_cache_mb = 0;
+    size_t ple_cache_mb = 0;       // Direct NVMe CLOCK cache budget in MiB (0 = default 2048 MiB)
+    std::string reasoning_effort;  // Optional Qwen4/Flash-Next reasoning effort ("xhigh" | "medium" | "low")
     bool sam_enabled = false;
     bool no_sam = false;
     bool sam_tail_only = false;

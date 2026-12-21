@@ -71,7 +71,7 @@ inline GdnCk16PrefillWorkspace bind_gdn_ck16_workspace(void* base, int T, int Hv
     return ws;
 }
 
-__global__ void gdn_ck16_stage1_wy_kernel(
+static __global__ void gdn_ck16_stage1_wy_kernel(
     const __nv_bfloat16* __restrict__ Q,
     const __nv_bfloat16* __restrict__ K,
     const __nv_bfloat16* __restrict__ V,
@@ -226,7 +226,7 @@ __global__ void gdn_ck16_stage1_wy_kernel(
     }
 }
 
-__global__ void gdn_ck16_stage2_scan_kernel(
+static __global__ void gdn_ck16_stage2_scan_kernel(
     float* __restrict__ S,               // [Hv, 128, 128] updated in-place!
     const __nv_bfloat16* __restrict__ Q, // [T, Hk, 128]
     const GdnCk16PrefillWorkspace ws,
@@ -490,7 +490,7 @@ inline GdnCk64PrefillWorkspace bind_gdn_ck64_workspace(void* ptr, int T, int Hv)
     return ws;
 }
 
-__global__ void gdn_ck64_stage1_wy_kernel(
+static __global__ void gdn_ck64_stage1_wy_kernel(
     const __nv_bfloat16* __restrict__ Q,     // [T, Hk, 128]
     const __nv_bfloat16* __restrict__ K,     // [T, Hk, 128]
     const __nv_bfloat16* __restrict__ V,     // [T, Hv, 128]
@@ -777,7 +777,7 @@ __global__ void gdn_ck64_stage1_wy_kernel(
 // Wave B3: Register-Resident S (s_reg[8], deletes 8 KB sh_S!) + 2-Stage cp.async Pipelined sh_A[2][64][136]!
 // ONLY 44.75 KB static SMEM (<48 KB!) -> strictly 2 CTAs/SM = 1.00 SINGLE WAVE for all 256 CTAs on 170 RTX 5090 SMs!
 // Overlaps ALL 4 DRAM loads (Q, W, P, Kdec) 100% behind BF16 Tensor Core MMAs!
-__global__ __launch_bounds__(256, 2)
+static __global__ __launch_bounds__(256, 2)
 void gdn_ck64_stage2_scan_kernel(
     float* __restrict__ S,               // [Hv, 128, 128] updated in-place!
     const __nv_bfloat16* __restrict__ Q, // [T, Hk, 128]
