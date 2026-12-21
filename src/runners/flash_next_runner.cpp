@@ -5272,9 +5272,13 @@ public:
 
                 // Wave 2B Lever #3: Unlock multi-round SPEC_WHILE even when SAM is enabled (mid-chunk
                 // Bayesian/SAM hijack signals `host_cancel = 1` cleanly without violating TVD=0!).
+                // Once a request has entered an active SAM_BURST code-edit session (`obs_steps > 0`),
+                // tighten to 1-round chunks so edit boundaries re-enter `SAM K=63` with zero overshoot.
                 // Reverts to `sam_enabled_ ? 1 : ...` when `OPTC_SPEC_BAYESIAN=0`.
+                const bool sam_burst_warm =
+                    (sam_enabled_ && bayesian_spec_.source_obs_steps(SpecSource::SAM_BURST) > 0);
                 const int max_rounds = (std::min)(
-                    (bayesian_active || !sam_enabled_) ? fn_spec_while_chunk_rounds() : 1,
+                    ((bayesian_active && !sam_burst_warm) || !sam_enabled_) ? fn_spec_while_chunk_rounds() : 1,
                     fn_launch::kSpecWhileMaxRnd);
                 const int max_launch_end_pos = (std::min)(
                     max_ctx_, cur_pos_ + (std::min)(chunk_cap, max_rounds * B_spec) + B_spec);
