@@ -21,10 +21,13 @@
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/model_shape.hpp"
+#include "optc/bayesian_spec_controller.hpp"
+#include "optc/disk_kv_cache.hpp"
 #include "optc/nemochonk_fast_loader.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
+#include "optc/vmm_kv_arena.hpp"
 
 #include "nemochonk_launchers.hpp"
 
@@ -37,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -650,6 +654,25 @@ struct QsaKvLayerState {
     uint8_t* K_idx_scales_ue8m0 = nullptr; // [P, 512] UE8M0 (default OPTC_NANO_FP8_DSA=1)
 };
 
+// Wave 2B Lever #4: Per-layer CUDA VMM lazy physical backing for QSA KV & DSA pools
+struct QsaVmmLayerArenas {
+    VmmLazyKvArena k_data;
+    VmmLazyKvArena v_data;
+    VmmLazyKvArena k_scales;
+    VmmLazyKvArena v_scales;
+    VmmLazyKvArena k_idx;
+    VmmLazyKvArena k_idx_scales;
+
+    void reset() noexcept {
+        k_data.reset();
+        v_data.reset();
+        k_scales.reset();
+        v_scales.reset();
+        k_idx.reset();
+        k_idx_scales.reset();
+    }
+};
+
 // DFlash-2 Drafter Weight & Config Structures (supports NVFP4 AND BF16!)
 struct DFlash2LinearW {
     bool is_nvfp4 = false;
@@ -760,6 +783,8 @@ struct PrefixSnapshot {
     bool                 fp8_dsa = true;
     KvMode               kv_mode = KvMode::K8V8;
     size_t               host_bytes = 0;
+    size_t               used_bytes = 0;
+    bool                 disk_persisted = false;
 
     // Single contiguous pinned host buffer for full PCIe Gen5 async DMA D2H/H2D!
     PinnedHostBuf        buf;
@@ -812,6 +837,7 @@ public:
             kv_mode_ = KvMode::K8V8;
         }
         use_fp8_dsa_ = optc_nemo_fp8_dsa();
+        use_vmm_kv_  = optc_nemo_env_flag("OPTC_VMM_KV", true);
 
         // Extract exact NemoChonk dimensions from ParsedModelMeta
         n_layers_          = shape_.n_layers;
@@ -1096,6 +1122,27 @@ public:
                (sam_enabled_ ? (" + SAM K=" + std::to_string(sam_max_k_)) : "") + ")")
             : (sam_enabled_ ? ("SessionSam K=" + std::to_string(sam_max_k_)) : "OFF");
 
+        // Wave 2B Lever #3: Online Bayesian Speculation Controller + Short-Hit SAM K=4..15
+        init_bayesian_spec_controller();
+
+        // Wave 2B Lever #5: Persistent NVMe Disk KV Prefix Cache
+        {
+            uint64_t model_file_size = 0;
+            std::error_code ec;
+            const auto sz = std::filesystem::file_size(cfg_.model_path, ec);
+            if (!ec) model_file_size = static_cast<uint64_t>(sz);
+            disk_model_fp_ = DiskKvCache::make_model_fingerprint(
+                info_.model_id, info_.arch_family, model_file_size);
+            disk_kv_mode_ = std::string(kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16"))
+                          + (use_fp8_dsa_ ? "_fp8dsa" : "_fp16dsa")
+                          + (drafter_enabled_ ? ("_df2_" + std::to_string(dflash_cfg_.n_layers) + "l") : "_nodf2");
+            if (!cfg_.kv_cache_dir.empty()) {
+                const uint64_t eff_gb = static_cast<uint64_t>(std::max<size_t>(1, cfg_.kv_cache_max_gb));
+                disk_kv_cache_ = std::make_unique<DiskKvCache>(
+                    std::filesystem::path(cfg_.kv_cache_dir), eff_gb * 1024ULL * 1024ULL * 1024ULL);
+            }
+        }
+
         auto t_boot1 = std::chrono::steady_clock::now();
         boot_ms_ = std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
 
@@ -1122,13 +1169,23 @@ public:
 
         size_t free_b = 0, tot_b = 0;
         cudaMemGetInfo(&free_b, &tot_b);
+        size_t vmm_res_b = 0, vmm_com_b = 0;
+        vmm_kv_stats_bytes(vmm_res_b, vmm_com_b);
         std::fprintf(stderr,
             "[nemochonk] Loaded %s (%dL: %d GDP + %d SparseMQA, %d MoE %dE top-%d, H=%d, V=%d) in %.1f ms | "
-            "KV=%s/%s max_ctx=%d pf_chunk=%d | Drafter=%s | VRAM %.2f / %.2f GiB\n",
+            "KV=%s/%s max_ctx=%d pf_chunk=%d | VMM=%s(res=%.0fMiB,com=%.0fMiB) BaySpec=%d(short=%d) DiskKV=%s | "
+            "Drafter=%s | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(), n_layers_, n_gdp_layers_, n_qsa_layers_,
             n_moe_layers_, E_, top_k_, H_, V_, boot_ms_,
             (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16")),
-            dsa_tag, max_ctx_, prefill_chunk_, info_.drafter_label.c_str(),
+            dsa_tag, max_ctx_, prefill_chunk_,
+            vmm_kv_active_ ? "ON" : (use_vmm_kv_ ? "FALLBACK" : "OFF"),
+            static_cast<double>(vmm_res_b) / 1048576.0,
+            static_cast<double>(vmm_com_b) / 1048576.0,
+            bayesian_spec_.config().bayesian_enabled ? 1 : 0,
+            bayesian_spec_.config().sam_short_hit_enabled ? 1 : 0,
+            disk_kv_cache_ ? "ON" : "OFF",
+            info_.drafter_label.c_str(),
             static_cast<double>(tot_b - free_b) / 1073741824.0,
             static_cast<double>(tot_b) / 1073741824.0);
     }
@@ -1141,6 +1198,8 @@ public:
         snap_pool_buf_.reset();
         snap_small_pool_buf_.reset();
         destroy_graphs();
+        if (st_main_) (void)cudaStreamSynchronize(st_main_);
+        qsa_vmm_.clear();
         if (h_mapped_io_) cudaFreeHost(h_mapped_io_);
         if (h_while_io_) cudaFreeHost(h_while_io_);
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
@@ -1171,19 +1230,24 @@ public:
     }
 
     std::string health_extra_json() const override {
-        char buf[512];
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "\"solospec_lora\":false,\"solospec_mode\":\"off\",\"solospec_attn_mode\":0,"
             "\"solospec_attn_mode_name\":\"row0_only\",\"solospec_litetree\":false,\"solospec_min_ctx\":2048,"
             "\"solospec_supertree\":false,\"solospec_supertree_depth\":3,"
             "\"drafter_v3\":false,\"drafter_dmtp\":false,\"drafter_dflash2\":%s,\"drafter_arch\":\"%s\","
             "\"spec_tree_size\":%d,\"sam_max_k\":%d,\"prefill_skip_head\":true,\"prefill_idx_group\":1,"
-            "\"hc_nvfp4_2t_mask\":\"0x0\",\"loop_depth\":1,\"boot_ms\":%.1f",
+            "\"hc_nvfp4_2t_mask\":\"0x0\",\"loop_depth\":1,\"boot_ms\":%.1f,"
+            "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s",
             drafter_enabled_ ? "true" : "false",
             drafter_enabled_ ? "nemochonk_dflash2" : "none",
             drafter_enabled_ ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1,
             sam_enabled_ ? sam_max_k_ : 0,
-            boot_ms_);
+            boot_ms_,
+            vmm_kv_active_ ? "true" : "false",
+            bayesian_spec_.config().bayesian_enabled ? "true" : "false",
+            bayesian_spec_.config().sam_short_hit_enabled ? "true" : "false",
+            disk_kv_cache_ ? "true" : "false");
         return std::string(buf);
     }
 
@@ -1192,14 +1256,28 @@ public:
         cudaMemGetInfo(&free_b, &tot_b);
         const double used_mib = static_cast<double>(tot_b - free_b) / 1048576.0;
         const double tot_mib  = static_cast<double>(tot_b) / 1048576.0;
-        char buf[512];
+        size_t vmm_res_b = 0, vmm_com_b = 0;
+        vmm_kv_stats_bytes(vmm_res_b, vmm_com_b);
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
-            "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"boot_ms\":%.1f",
+            "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"boot_ms\":%.1f,"
+            "\"vmm_kv_active\":%s,\"vmm_kv_reserved_mib\":%.1f,\"vmm_kv_committed_mib\":%.1f,"
+            "\"bayesian_spec_decisions\":%llu,\"bayesian_sam_short_rounds\":%llu,\"bayesian_sam_burst_rounds\":%llu,"
+            "\"disk_kv_enabled\":%s,\"disk_kv_hits\":%llu,\"disk_kv_writes\":%llu",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
             json_escape(info_.drafter_label).c_str(),
-            max_ctx_, used_mib, tot_mib, boot_ms_);
+            max_ctx_, used_mib, tot_mib, boot_ms_,
+            vmm_kv_active_ ? "true" : "false",
+            static_cast<double>(vmm_res_b) / 1048576.0,
+            static_cast<double>(vmm_com_b) / 1048576.0,
+            static_cast<unsigned long long>(bayesian_spec_.decision_count()),
+            static_cast<unsigned long long>(bayesian_sam_short_rounds_),
+            static_cast<unsigned long long>(bayesian_sam_burst_rounds_),
+            disk_kv_cache_ ? "true" : "false",
+            static_cast<unsigned long long>(disk_kv_hits_),
+            static_cast<unsigned long long>(disk_kv_writes_));
         return std::string(buf);
     }
 
@@ -1213,8 +1291,10 @@ public:
         live_has_logits_ = false;
         live_has_next_tok_ = false;
         if (session_sam_) session_sam_->reset();
+        bayesian_spec_.reset();
         reset_live_state_locked();
         OPTC_CK(cudaStreamSynchronize(st_main_));
+        trim_qsa_kv_vmm_locked(nemo_launch::kKvPageSize);
     }
 
     RunnerDiagnostics diagnostics() override {
@@ -1250,6 +1330,70 @@ public:
         if (bg_warmup_thread_.joinable()) {
             bg_warmup_thread_.join();
         }
+    }
+
+    size_t flush_prefix_cache_to_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        sync_pending_snapshot_locked();
+        size_t flushed = 0;
+        for (auto& snap : prefix_snaps_) {
+            if (snap.prefix_len <= 0 || snap.tokens.empty() || !snap.buf.raw()) continue;
+            const std::string pfx_hash = DiskKvCache::hash_tokens_hex(snap.tokens);
+            std::error_code ec;
+            const bool on_disk = snap.disk_persisted &&
+                std::filesystem::exists(disk_kv_cache_->entry_path(disk_model_fp_, pfx_hash), ec);
+            if (on_disk) {
+                ++flushed;
+                continue;
+            }
+            if (persist_snapshot_to_disk_locked(snap)) {
+                ++flushed;
+            }
+        }
+        return flushed;
+    }
+
+    size_t warm_prefix_cache_from_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        sync_pending_snapshot_locked();
+        const size_t max_snap_ram = optc_nemo_prefix_snap_max_bytes();
+        if (max_snap_ram == 0) return 0;
+
+        const auto entries = disk_kv_cache_->list_entries(disk_model_fp_);
+        size_t warmed = 0;
+        std::vector<uint8_t> payload;
+        for (const auto& entry : entries) {
+            if (entry.kv_mode != disk_kv_mode_) continue;
+            if (entry.token_count == 0 || entry.token_count >= static_cast<uint64_t>(max_ctx_)) continue;
+            const int plen = static_cast<int>(entry.token_count);
+            const size_t est_bytes = compute_snapshot_layout(plen, nullptr);
+            if (est_bytes == 0 || est_bytes > max_snap_ram) continue;
+            if (prefix_snaps_bytes_ + est_bytes > max_snap_ram) break;
+
+            uint64_t tok_count = 0;
+            uint32_t flags = 0;
+            const DiskKvStatus st = disk_kv_cache_->get(
+                disk_model_fp_, entry.prefix_hash_hex, disk_kv_mode_, payload, &tok_count, &flags);
+            if (st != DiskKvStatus::kOk) continue;
+
+            PrefixSnapshot snap{};
+            if (!deserialize_prefix_snapshot_locked(payload, snap)) continue;
+            bool dup = false;
+            for (const auto& existing : prefix_snaps_) {
+                if (existing.tokens == snap.tokens && existing.has_drafter == snap.has_drafter &&
+                    existing.fp8_dsa == snap.fp8_dsa && existing.kv_mode == snap.kv_mode) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            prefix_snaps_bytes_ += snap.host_bytes;
+            prefix_snaps_.push_back(std::move(snap));
+            ++warmed;
+        }
+        return warmed;
     }
 
 private:
@@ -1768,26 +1912,30 @@ private:
             }
 
             // 2) Sparse MQA Paged KV + DSA K_idx_pages
+            // Wave 2B Lever #4: When OPTC_VMM_KV=1, back per-layer QSA KV & DSA pools with lazy
+            // VmmLazyKvArena (0 physical VRAM until committed on demand!); keep <2 MiB scale arrays
+            // in runtime_arena_ to avoid 2 MiB VMM chunk rounding bloat.
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
+            const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
+                                                       : (kv_slots * idx_d_ * sizeof(__half));
+            const size_t idx_sc_bytes   = use_fp8_dsa_ ? (kv_slots * sizeof(uint8_t)) : 0ULL;
+            const bool vmm_kv_scales  = use_vmm_kv_ && (kv_sc_bytes >= VmmLazyKvArena::kDefaultChunkBytes);
+            const bool vmm_idx_scales = use_vmm_kv_ && (idx_sc_bytes >= VmmLazyKvArena::kDefaultChunkBytes);
             for (int q = 0; q < n_qsa_layers_; ++q) {
-                if (kv_mode_ == KvMode::FP16) {
-                    add_sz(kv_slots * qsa_d_ * sizeof(__half));
-                    add_sz(kv_slots * qsa_d_ * sizeof(__half));
-                } else if (kv_mode_ == KvMode::K8V8) {
-                    add_sz(kv_slots * qsa_d_ * sizeof(int8_t));
-                    add_sz(kv_slots * qsa_d_ * sizeof(int8_t));
-                    add_sz(kv_slots * sizeof(float));
-                    add_sz(kv_slots * sizeof(float));
-                } else {
-                    add_sz(kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
-                    add_sz(kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
-                    add_sz(kv_slots * sizeof(float));
-                    add_sz(kv_slots * sizeof(float));
+                if (!use_vmm_kv_) {
+                    add_sz(kv_data_bytes);
+                    add_sz(kv_data_bytes);
+                    add_sz(idx_data_bytes);
                 }
-                if (use_fp8_dsa_) {
-                    add_sz(kv_slots * idx_d_ * sizeof(uint8_t));
-                    add_sz(kv_slots * sizeof(uint8_t));
-                } else {
-                    add_sz(kv_slots * idx_d_ * sizeof(__half));
+                if (kv_sc_bytes > 0 && !vmm_kv_scales) {
+                    add_sz(kv_sc_bytes);
+                    add_sz(kv_sc_bytes);
+                }
+                if (idx_sc_bytes > 0 && !vmm_idx_scales) {
+                    add_sz(idx_sc_bytes);
                 }
             }
             add_sz(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));
@@ -2033,30 +2181,97 @@ private:
         }
 
         qsa_kv_.resize(static_cast<size_t>(n_qsa_layers_));
-        for (int q = 0; q < n_qsa_layers_; ++q) {
-            QsaKvLayerState& kv = qsa_kv_[static_cast<size_t>(q)];
-            if (kv_mode_ == KvMode::FP16) {
-                kv.K_pages_f16 = runtime_arena_->alloc_typed<__half>(kv_slots * qsa_d_);
-                kv.V_pages_f16 = runtime_arena_->alloc_typed<__half>(kv_slots * qsa_d_);
-            } else if (kv_mode_ == KvMode::K8V8) {
-                kv.K_pages_i8 = runtime_arena_->alloc_typed<int8_t>(kv_slots * qsa_d_);
-                kv.V_pages_i8 = runtime_arena_->alloc_typed<int8_t>(kv_slots * qsa_d_);
-                kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
-                kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
-            } else {
-                kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
-                kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
-                kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
-                kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
+        qsa_vmm_.clear();
+        vmm_kv_active_ = false;
+        vmm_committed_slots_ = 0;
+        if (use_vmm_kv_ && n_qsa_layers_ > 0) {
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
+            const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
+                                                       : (kv_slots * idx_d_ * sizeof(__half));
+            const size_t idx_sc_bytes   = use_fp8_dsa_ ? (kv_slots * sizeof(uint8_t)) : 0ULL;
+            const bool vmm_kv_scales  = (kv_sc_bytes >= VmmLazyKvArena::kDefaultChunkBytes);
+            const bool vmm_idx_scales = (idx_sc_bytes >= VmmLazyKvArena::kDefaultChunkBytes);
+
+            qsa_vmm_.resize(static_cast<size_t>(n_qsa_layers_));
+            auto reserve_vmm = [&](VmmLazyKvArena& a, size_t bytes, const char* tag) {
+                if (!a.reserve(bytes, /*device=*/0)) {
+                    throw std::runtime_error(
+                        std::string("NemoChonkRunner VMM reserve failed (") + tag + "): " + a.last_error());
+                }
+                if (a.is_vmm_active()) vmm_kv_active_ = true;
+            };
+
+            for (int q = 0; q < n_qsa_layers_; ++q) {
+                QsaKvLayerState& kv   = qsa_kv_[static_cast<size_t>(q)];
+                QsaVmmLayerArenas& va = qsa_vmm_[static_cast<size_t>(q)];
+                reserve_vmm(va.k_data, kv_data_bytes, "K_pages");
+                reserve_vmm(va.v_data, kv_data_bytes, "V_pages");
+                if (kv_mode_ == KvMode::FP16) {
+                    kv.K_pages_f16 = va.k_data.data_as<__half>();
+                    kv.V_pages_f16 = va.v_data.data_as<__half>();
+                } else if (kv_mode_ == KvMode::K8V8) {
+                    kv.K_pages_i8 = va.k_data.data_as<int8_t>();
+                    kv.V_pages_i8 = va.v_data.data_as<int8_t>();
+                } else {
+                    kv.K_pages_u4 = va.k_data.data_as<uint8_t>();
+                    kv.V_pages_u4 = va.v_data.data_as<uint8_t>();
+                }
+                if (kv_sc_bytes > 0) {
+                    if (vmm_kv_scales) {
+                        reserve_vmm(va.k_scales, kv_sc_bytes, "K_scales");
+                        reserve_vmm(va.v_scales, kv_sc_bytes, "V_scales");
+                        kv.K_scales = va.k_scales.data_as<float>();
+                        kv.V_scales = va.v_scales.data_as<float>();
+                    } else {
+                        kv.K_scales = runtime_arena_->alloc_typed<float>(kv_slots);
+                        kv.V_scales = runtime_arena_->alloc_typed<float>(kv_slots);
+                    }
+                }
+                reserve_vmm(va.k_idx, idx_data_bytes, "K_idx");
+                if (use_fp8_dsa_) {
+                    kv.K_idx_pages_fp8 = va.k_idx.data_as<uint8_t>();
+                    if (vmm_idx_scales) {
+                        reserve_vmm(va.k_idx_scales, idx_sc_bytes, "K_idx_scales");
+                        kv.K_idx_scales_ue8m0 = va.k_idx_scales.data_as<uint8_t>();
+                    } else {
+                        kv.K_idx_scales_ue8m0 = runtime_arena_->alloc_typed<uint8_t>(kv_slots);
+                    }
+                    kv.K_idx_pages = nullptr;
+                } else {
+                    kv.K_idx_pages        = va.k_idx.data_as<__half>();
+                    kv.K_idx_pages_fp8    = nullptr;
+                    kv.K_idx_scales_ue8m0 = nullptr;
+                }
             }
-            if (use_fp8_dsa_) {
-                kv.K_idx_pages_fp8    = runtime_arena_->alloc_typed<uint8_t>(kv_slots * idx_d_);
-                kv.K_idx_scales_ue8m0 = runtime_arena_->alloc_typed<uint8_t>(kv_slots);
-                kv.K_idx_pages        = nullptr;
-            } else {
-                kv.K_idx_pages        = runtime_arena_->alloc_typed<__half>(kv_slots * idx_d_);
-                kv.K_idx_pages_fp8    = nullptr;
-                kv.K_idx_scales_ue8m0 = nullptr;
+        } else {
+            for (int q = 0; q < n_qsa_layers_; ++q) {
+                QsaKvLayerState& kv = qsa_kv_[static_cast<size_t>(q)];
+                if (kv_mode_ == KvMode::FP16) {
+                    kv.K_pages_f16 = runtime_arena_->alloc_typed<__half>(kv_slots * qsa_d_);
+                    kv.V_pages_f16 = runtime_arena_->alloc_typed<__half>(kv_slots * qsa_d_);
+                } else if (kv_mode_ == KvMode::K8V8) {
+                    kv.K_pages_i8 = runtime_arena_->alloc_typed<int8_t>(kv_slots * qsa_d_);
+                    kv.V_pages_i8 = runtime_arena_->alloc_typed<int8_t>(kv_slots * qsa_d_);
+                    kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
+                    kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
+                } else {
+                    kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
+                    kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
+                    kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
+                    kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
+                }
+                if (use_fp8_dsa_) {
+                    kv.K_idx_pages_fp8    = runtime_arena_->alloc_typed<uint8_t>(kv_slots * idx_d_);
+                    kv.K_idx_scales_ue8m0 = runtime_arena_->alloc_typed<uint8_t>(kv_slots);
+                    kv.K_idx_pages        = nullptr;
+                } else {
+                    kv.K_idx_pages        = runtime_arena_->alloc_typed<__half>(kv_slots * idx_d_);
+                    kv.K_idx_pages_fp8    = nullptr;
+                    kv.K_idx_scales_ue8m0 = nullptr;
+                }
             }
         }
 
@@ -2301,6 +2516,199 @@ private:
 
         reset_live_state_locked();
         OPTC_CK(cudaStreamSynchronize(st_main_));
+    }
+
+    // Wave 2B Lever #4: Lazily commit 2 MiB-aligned physical VRAM for QSA KV pages [0..needed_slots)
+    // Fast-path O(1) no-op once committed >= needed_pages * kKvPageSize.
+    void ensure_qsa_kv_committed_locked(int needed_slots) {
+        if (!use_vmm_kv_ || qsa_vmm_.empty() || n_qsa_layers_ <= 0) return;
+        const int clamped_slots = std::max(1, std::min(needed_slots, max_ctx_));
+        const int needed_pages  = std::min(
+            num_kv_pages_,
+            (clamped_slots + nemo_launch::kKvPageSize - 1) / nemo_launch::kKvPageSize);
+        const int aligned_slots = needed_pages * nemo_launch::kKvPageSize;
+        if (aligned_slots <= vmm_committed_slots_) return;
+
+        const size_t n = static_cast<size_t>(aligned_slots);
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
+                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
+        const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
+                                              : (n * idx_d_ * sizeof(__half));
+        const size_t idx_sc_bytes = use_fp8_dsa_ ? (n * sizeof(uint8_t)) : 0ULL;
+
+        auto commit_one = [](VmmLazyKvArena& a, size_t bytes, const char* tag) {
+            if (!a.is_valid() || bytes == 0) return;
+            if (!a.ensure_committed(bytes)) {
+                throw std::runtime_error(
+                    std::string("NemoChonkRunner VMM commit failed (") + tag + "): " + a.last_error());
+            }
+        };
+
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            QsaVmmLayerArenas& va = qsa_vmm_[static_cast<size_t>(q)];
+            commit_one(va.k_data,       kv_bytes,     "K_pages");
+            commit_one(va.v_data,       kv_bytes,     "V_pages");
+            commit_one(va.k_scales,     sc_bytes,     "K_scales");
+            commit_one(va.v_scales,     sc_bytes,     "V_scales");
+            commit_one(va.k_idx,        idx_bytes,    "K_idx");
+            commit_one(va.k_idx_scales, idx_sc_bytes, "K_idx_scales");
+        }
+        vmm_committed_slots_ = aligned_slots;
+    }
+
+    // Release trailing physical VMM segments above `keep_slots` (caller must sync streams first!).
+    void trim_qsa_kv_vmm_locked(int keep_slots) {
+        if (!use_vmm_kv_ || qsa_vmm_.empty() || n_qsa_layers_ <= 0) return;
+        const int clamped = std::max(nemo_launch::kKvPageSize, std::min(keep_slots, max_ctx_));
+        const int pages   = std::min(
+            num_kv_pages_,
+            (clamped + nemo_launch::kKvPageSize - 1) / nemo_launch::kKvPageSize);
+        const size_t n = static_cast<size_t>(pages) * nemo_launch::kKvPageSize;
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
+                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
+        const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
+                                              : (n * idx_d_ * sizeof(__half));
+        const size_t idx_sc_bytes = use_fp8_dsa_ ? (n * sizeof(uint8_t)) : 0ULL;
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            QsaVmmLayerArenas& va = qsa_vmm_[static_cast<size_t>(q)];
+            if (va.k_data.is_valid())       (void)va.k_data.trim_to(kv_bytes);
+            if (va.v_data.is_valid())       (void)va.v_data.trim_to(kv_bytes);
+            if (va.k_scales.is_valid())     (void)va.k_scales.trim_to(sc_bytes);
+            if (va.v_scales.is_valid())     (void)va.v_scales.trim_to(sc_bytes);
+            if (va.k_idx.is_valid())        (void)va.k_idx.trim_to(idx_bytes);
+            if (va.k_idx_scales.is_valid()) (void)va.k_idx_scales.trim_to(idx_sc_bytes);
+        }
+        vmm_committed_slots_ = 0;
+    }
+
+    void vmm_kv_stats_bytes(size_t& reserved_out, size_t& committed_out) const noexcept {
+        reserved_out = 0;
+        committed_out = 0;
+        auto acc = [&](const VmmLazyKvArena& a) {
+            if (!a.is_valid()) return;
+            reserved_out  += a.reserved_bytes();
+            committed_out += a.committed_bytes();
+        };
+        for (const auto& va : qsa_vmm_) {
+            acc(va.k_data);
+            acc(va.v_data);
+            acc(va.k_scales);
+            acc(va.v_scales);
+            acc(va.k_idx);
+            acc(va.k_idx_scales);
+        }
+    }
+
+    // Wave 2B Lever #3: Configure Online Bayesian Speculation Controller for NemoChonk geometry
+    void init_bayesian_spec_controller() {
+        BayesianSpecConfig bcfg = BayesianSpecConfig::from_env();
+        const int dflash_k = drafter_enabled_
+            ? std::max(1, (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) - 1)
+            : 0;
+        if (dflash_k > 0) {
+            bcfg.drafter_widths = {dflash_k};
+            bcfg.default_static_drafter_width = dflash_k;
+        } else {
+            bcfg.drafter_widths.clear();
+            bcfg.default_static_drafter_width = 0;
+        }
+        bcfg.sam_short_min_k         = drafter_enabled_ ? 4 : 2;
+        bcfg.sam_short_max_k         = std::min(15, std::max(bcfg.sam_short_min_k, sam_max_k_));
+        bcfg.sam_burst_min_k         = 16;
+        bcfg.sam_burst_max_k         = std::min(63, std::max(16, sam_max_k_));
+        bcfg.sam_short_min_match_len = (drafter_enabled_ && !cfg_.sam_min_match_explicit)
+            ? bcfg.sam_strong_match_len
+            : sam_min_match_;
+        bcfg.sam_burst_min_match_len = (drafter_enabled_ && !cfg_.sam_min_match_explicit)
+            ? std::max(sam_min_match_, 10)
+            : sam_min_match_;
+        // Calibrated NemoChonk-95B initial latency priors (adapted online via EWMA!)
+        bcfg.base_verify_ms     = 10.50;
+        bcfg.verify_per_tok_ms  = 0.25;
+        bcfg.drafter_fixed_ms   = 1.80;
+        bcfg.drafter_per_tok_ms = 0.05;
+        bcfg.sam_fixed_ms       = 0.00;
+        bcfg.sam_per_tok_ms     = 0.00;
+        bayesian_spec_.set_config(bcfg);
+        bayesian_spec_.reset();
+    }
+
+    // Side-effect-free read-only check matching `BayesianSpecController::select_action` criteria
+    // so mid-chunk SPEC_WHILE / WHILE polling NEVER mutates `decision_steps_` or interrupts prose!
+    bool bayesian_would_prefer_sam_const(
+        bool is_sampled,
+        bool drafter_avail,
+        int sam_avail_k,
+        int sam_match_len,
+        int budget
+    ) const noexcept {
+        const auto& bcfg = bayesian_spec_.config();
+        if (!bcfg.bayesian_enabled || budget <= 0) return false;
+
+        double baseline_score = 1.0 / bayesian_spec_.estimated_latency_ms(SpecActionKind::PLAIN, 0);
+        double best_drafter_score = 0.0;
+        int best_drafter_k = 0;
+        if (drafter_avail) {
+            for (int raw_b : bcfg.drafter_widths) {
+                const int k = std::min(raw_b, budget);
+                if (k <= 0) continue;
+                const double etok = bayesian_spec_.expected_tokens(
+                    SpecSource::DRAFTER, k, is_sampled, 0, nullptr, 0, nullptr, false);
+                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::DRAFTER, k);
+                const double sc = etok / lat;
+                if (sc > best_drafter_score) {
+                    best_drafter_score = sc;
+                    best_drafter_k = k;
+                }
+            }
+        }
+        if (best_drafter_k > 0 && best_drafter_score > baseline_score) {
+            baseline_score = best_drafter_score;
+        }
+
+        if (bcfg.sam_short_hit_enabled &&
+            sam_avail_k >= bcfg.sam_short_min_k &&
+            sam_match_len >= bcfg.sam_short_min_match_len &&
+            budget >= bcfg.sam_short_min_k) {
+            const int k_hi = std::min({bcfg.sam_short_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
+            const double slot0_mean = bayesian_spec_.slot_posterior_mean(
+                SpecSource::SAM_SHORT, 0, is_sampled, sam_match_len);
+            double best_ss = 0.0;
+            for (int k = bcfg.sam_short_min_k; k <= k_hi; ++k) {
+                const double etok = bayesian_spec_.expected_tokens(
+                    SpecSource::SAM_SHORT, k, is_sampled, sam_match_len, nullptr, 0, nullptr, true);
+                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::SAM_SHORT, k);
+                best_ss = std::max(best_ss, etok / lat);
+            }
+            const double req_floor = (best_drafter_k > 0)
+                ? best_drafter_score * (1.0 + bcfg.sam_short_hysteresis_margin)
+                : baseline_score * (1.0 + bcfg.sam_short_hysteresis_margin);
+            if (slot0_mean >= bcfg.sam_short_min_post_mean &&
+                best_ss > req_floor && best_ss > baseline_score) {
+                return true;
+            }
+        }
+
+        if (sam_avail_k >= bcfg.sam_burst_min_k &&
+            sam_match_len >= bcfg.sam_burst_min_match_len &&
+            budget >= bcfg.sam_burst_min_k) {
+            const int k_hi = std::min({bcfg.sam_burst_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
+            double best_sb = 0.0;
+            for (int k = bcfg.sam_burst_min_k; k <= k_hi; ++k) {
+                const double etok = bayesian_spec_.expected_tokens(
+                    SpecSource::SAM_BURST, k, is_sampled, sam_match_len, nullptr, 0, nullptr, false);
+                const double lat = bayesian_spec_.estimated_latency_ms(SpecActionKind::SAM_BURST, k);
+                best_sb = std::max(best_sb, etok / lat);
+            }
+            if (best_sb > baseline_score) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void allocate_mapped_io() {
@@ -3384,6 +3792,7 @@ private:
         cudaGraphExec_t& exec = greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_;
         cudaGraph_t&     gr   = greedy ? g_dec_greedy_      : g_dec_sample_;
         if (exec != nullptr) return;
+        ensure_qsa_kv_committed_locked(std::max(cur_pos_ + 1, nemo_launch::kKvPageSize));
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
@@ -3426,6 +3835,7 @@ private:
         cudaGraphExec_t& exec = greedy ? g_while_greedy_exec_ : g_while_sample_exec_;
         cudaGraph_t&     gr   = greedy ? g_while_greedy_      : g_while_sample_;
         if (exec != nullptr) return;
+        ensure_qsa_kv_committed_locked(std::max(cur_pos_ + 1, nemo_launch::kKvPageSize));
 
         OPTC_CK(cudaGraphCreate(&gr, 0));
         cudaGraphConditionalHandle handle{};
@@ -3519,6 +3929,7 @@ private:
         const int B_draft  = dflash_cfg_.block_size;
         const int B_verify = use_tree_dflash_ ? dflash_tree_verify_size_ : B_draft;
         const bool use_async_commit = use_tree_dflash_ && optc_nemo_async_tree_commit();
+        ensure_qsa_kv_committed_locked(std::max(cur_pos_ + B_verify, nemo_launch::kKvPageSize));
 
         OPTC_CK(cudaGraphCreate(&gr, 0));
         cudaGraphConditionalHandle handle{};
@@ -3688,6 +4099,7 @@ private:
 
         const int B_draft  = dflash_cfg_.block_size;
         const int B_verify = use_tree_dflash_ ? dflash_tree_verify_size_ : B_draft;
+        ensure_qsa_kv_committed_locked(std::max(cur_pos_ + B_verify, nemo_launch::kKvPageSize));
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
         const auto dsa_handles = create_dsa_cond_handles(gr);
@@ -3822,6 +4234,7 @@ private:
         }
 
         const int T = sam_bucket_size(bucket);
+        ensure_qsa_kv_committed_locked(std::max(cur_pos_ + T, nemo_launch::kKvPageSize));
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
         const auto dsa_handles = create_dsa_cond_handles(gr);
@@ -3881,6 +4294,10 @@ private:
 
         bool ran_graphed = false;
         const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(n_verify) : -1;
+        const int sam_commit_slots = cur_pos_ + std::max(
+            n_verify,
+            (bucket >= 0 && cur_pos_ + sam_bucket_size(bucket) <= max_ctx_) ? sam_bucket_size(bucket) : n_verify);
+        ensure_qsa_kv_committed_locked(sam_commit_slots);
         if (bucket >= 0) {
             const int T_b = sam_bucket_size(bucket);
             if (cur_pos_ + T_b <= max_ctx_) {
@@ -4169,6 +4586,7 @@ private:
                 if (has_greedy_tok && !s.has_greedy_next_tok) {
                     s.greedy_next_tok = first_tok;
                     s.has_greedy_next_tok = true;
+                    s.disk_persisted = false;
                 }
                 return;
             }
@@ -4205,6 +4623,8 @@ private:
         snap.fp8_dsa             = use_fp8_dsa_;
         snap.kv_mode             = kv_mode_;
         snap.host_bytes          = snap.buf.bytes;
+        snap.used_bytes          = total_bytes;
+        snap.disk_persisted      = false;
 
         uint8_t* base = snap.buf.raw();
         const size_t s_bytes = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
@@ -4281,6 +4701,7 @@ private:
     void restore_prefix_snapshot_locked(const PrefixSnapshot& snap, bool restore_logits) {
         const uint8_t* base = snap.buf.raw();
         const int plen = snap.prefix_len;
+        ensure_qsa_kv_committed_locked(plen);
         const size_t s_bytes = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
         const size_t c_bytes = static_cast<size_t>(3) * gdp_d_tot_ * sizeof(__nv_bfloat16);
 
@@ -4344,6 +4765,295 @@ private:
         cur_pos_ = plen;
     }
 
+    // ========================================================================
+    // Wave 2B Lever #5: Versioned Binary Disk KV Snapshot Serialization
+    // ========================================================================
+    static constexpr uint32_t kDiskSnapMagic    = 0x4E434B56u; // "NCKV"
+    static constexpr uint32_t kDiskSnapVersion  = 1u;
+    static constexpr size_t   kDiskSnapHdrBytes = 92u; // 21 x u32 + 1 x u64
+
+    bool serialize_prefix_snapshot_locked(const PrefixSnapshot& snap, std::vector<uint8_t>& out_payload) const {
+        out_payload.clear();
+        if (snap.prefix_len <= 0 ||
+            snap.tokens.size() != static_cast<size_t>(snap.prefix_len) ||
+            snap.buf.raw() == nullptr) {
+            return false;
+        }
+        const size_t data_bytes = (snap.used_bytes > 0)
+            ? snap.used_bytes
+            : compute_snapshot_layout(snap.prefix_len, nullptr);
+        if (data_bytes == 0 || data_bytes > snap.buf.bytes) {
+            return false;
+        }
+
+        const int32_t df_nl  = snap.has_drafter ? static_cast<int32_t>(dflash_cfg_.n_layers) : 0;
+        const int32_t df_hkv = snap.has_drafter ? static_cast<int32_t>(dflash_cfg_.Hkv) : 0;
+        const int32_t df_d   = snap.has_drafter ? static_cast<int32_t>(dflash_cfg_.D) : 0;
+        if (df_nl > 0 &&
+            (static_cast<int32_t>(snap.dflash_saved_slots.size()) != df_nl ||
+             static_cast<int32_t>(dflash_layers_.size()) < df_nl)) {
+            return false;
+        }
+
+        const size_t df_meta_bytes = static_cast<size_t>(df_nl) * 2ULL * sizeof(int32_t);
+        const size_t tok_bytes     = static_cast<size_t>(snap.prefix_len) * sizeof(int32_t);
+        const size_t total_size    = kDiskSnapHdrBytes + df_meta_bytes + tok_bytes + data_bytes;
+        out_payload.resize(total_size);
+
+        size_t pos = 0;
+        auto write_u32 = [&](uint32_t v) {
+            optc::detail::put_u32_le(out_payload.data() + pos, v);
+            pos += 4;
+        };
+        auto write_i32 = [&](int32_t v) { write_u32(static_cast<uint32_t>(v)); };
+        auto write_u64 = [&](uint64_t v) {
+            optc::detail::put_u64_le(out_payload.data() + pos, v);
+            pos += 8;
+        };
+
+        const uint32_t flags = (snap.fp8_dsa ? 1u : 0u)
+                             | (snap.has_drafter ? 2u : 0u)
+                             | (snap.has_greedy_next_tok ? 4u : 0u);
+
+        write_u32(kDiskSnapMagic);
+        write_u32(kDiskSnapVersion);
+        write_i32(n_layers_);
+        write_i32(n_gdp_layers_);
+        write_i32(n_qsa_layers_);
+        write_i32(H_);
+        write_i32(V_);
+        write_i32(gdp_h_);
+        write_i32(gdp_dk_);
+        write_i32(gdp_dv_);
+        write_i32(gdp_p_);
+        write_i32(gdp_d_tot_);
+        write_i32(qsa_d_);
+        write_i32(idx_d_);
+        write_i32(static_cast<int32_t>(snap.kv_mode));
+        write_u32(flags);
+        write_i32(df_nl);
+        write_i32(df_hkv);
+        write_i32(df_d);
+        write_i32(snap.prefix_len);
+        write_i32(snap.greedy_next_tok);
+        write_u64(static_cast<uint64_t>(data_bytes));
+
+        for (int32_t l = 0; l < df_nl; ++l) {
+            write_i32(snap.dflash_saved_slots[static_cast<size_t>(l)]);
+            write_i32(dflash_layers_[static_cast<size_t>(l)].ring_cap);
+        }
+        for (int32_t tid : snap.tokens) {
+            write_i32(tid);
+        }
+        std::memcpy(out_payload.data() + pos, snap.buf.raw(), data_bytes);
+        return true;
+    }
+
+    bool deserialize_prefix_snapshot_locked(const std::vector<uint8_t>& payload, PrefixSnapshot& out_snap) const {
+        out_snap = PrefixSnapshot{};
+        if (payload.size() < kDiskSnapHdrBytes) return false;
+
+        size_t pos = 0;
+        auto read_u32 = [&]() -> uint32_t {
+            const uint32_t v = optc::detail::get_u32_le(payload.data() + pos);
+            pos += 4;
+            return v;
+        };
+        auto read_i32 = [&]() -> int32_t { return static_cast<int32_t>(read_u32()); };
+        auto read_u64 = [&]() -> uint64_t {
+            const uint64_t v = optc::detail::get_u64_le(payload.data() + pos);
+            pos += 8;
+            return v;
+        };
+
+        const uint32_t magic   = read_u32();
+        const uint32_t version = read_u32();
+        if (magic != kDiskSnapMagic || version != kDiskSnapVersion) return false;
+
+        const int32_t f_n_layers     = read_i32();
+        const int32_t f_n_gdp_layers = read_i32();
+        const int32_t f_n_qsa_layers = read_i32();
+        const int32_t f_H            = read_i32();
+        const int32_t f_V            = read_i32();
+        const int32_t f_gdp_h        = read_i32();
+        const int32_t f_gdp_dk       = read_i32();
+        const int32_t f_gdp_dv       = read_i32();
+        const int32_t f_gdp_p        = read_i32();
+        const int32_t f_gdp_d_tot    = read_i32();
+        const int32_t f_qsa_d        = read_i32();
+        const int32_t f_idx_d        = read_i32();
+        const int32_t f_kv_mode      = read_i32();
+        const uint32_t f_flags       = read_u32();
+        const int32_t f_df_nl        = read_i32();
+        const int32_t f_df_hkv       = read_i32();
+        const int32_t f_df_d         = read_i32();
+        const int32_t f_plen         = read_i32();
+        const int32_t f_greedy_tok   = read_i32();
+        const uint64_t f_data_bytes  = read_u64();
+
+        const bool f_fp8_dsa         = (f_flags & 1u) != 0u;
+        const bool f_has_drafter     = (f_flags & 2u) != 0u;
+        const bool f_has_greedy_tok  = (f_flags & 4u) != 0u;
+
+        // Strict shape/config validation against active runner
+        if (f_n_layers != n_layers_ || f_n_gdp_layers != n_gdp_layers_ || f_n_qsa_layers != n_qsa_layers_ ||
+            f_H != H_ || f_V != V_ ||
+            f_gdp_h != gdp_h_ || f_gdp_dk != gdp_dk_ || f_gdp_dv != gdp_dv_ ||
+            f_gdp_p != gdp_p_ || f_gdp_d_tot != gdp_d_tot_ ||
+            f_qsa_d != qsa_d_ || f_idx_d != idx_d_ ||
+            f_kv_mode != static_cast<int32_t>(kv_mode_) ||
+            f_fp8_dsa != use_fp8_dsa_ || f_has_drafter != drafter_enabled_) {
+            return false;
+        }
+        if (drafter_enabled_) {
+            if (f_df_nl != dflash_cfg_.n_layers || f_df_hkv != dflash_cfg_.Hkv || f_df_d != dflash_cfg_.D ||
+                f_df_nl < 0 || static_cast<size_t>(f_df_nl) != dflash_layers_.size()) {
+                return false;
+            }
+        } else {
+            if (f_df_nl != 0) return false;
+        }
+        if (f_plen <= 0 || f_plen >= max_ctx_) return false;
+        if (f_has_greedy_tok && (f_greedy_tok < 0 || f_greedy_tok >= V_)) return false;
+
+        const size_t expected_data_bytes = compute_snapshot_layout(f_plen, &out_snap);
+        if (expected_data_bytes == 0 || f_data_bytes != static_cast<uint64_t>(expected_data_bytes)) {
+            return false;
+        }
+
+        const uint64_t df_meta_bytes = static_cast<uint64_t>(f_df_nl) * 2ULL * sizeof(int32_t);
+        const uint64_t tok_bytes     = static_cast<uint64_t>(f_plen) * sizeof(int32_t);
+        const uint64_t expected_total = static_cast<uint64_t>(kDiskSnapHdrBytes) + df_meta_bytes + tok_bytes + f_data_bytes;
+        if (expected_total != static_cast<uint64_t>(payload.size())) {
+            return false;
+        }
+
+        // Validate DFlash-2 ring slot counts and ring capacities match exactly
+        for (int32_t l = 0; l < f_df_nl; ++l) {
+            const int32_t saved_slots = read_i32();
+            const int32_t ring_cap    = read_i32();
+            if (saved_slots != out_snap.dflash_saved_slots[static_cast<size_t>(l)] ||
+                ring_cap != dflash_layers_[static_cast<size_t>(l)].ring_cap) {
+                return false;
+            }
+        }
+
+        out_snap.tokens.resize(static_cast<size_t>(f_plen));
+        for (int32_t i = 0; i < f_plen; ++i) {
+            const int32_t tid = read_i32();
+            if (tid < 0 || tid >= V_) return false;
+            out_snap.tokens[static_cast<size_t>(i)] = tid;
+        }
+
+        if (!out_snap.buf.alloc(expected_data_bytes)) return false;
+        std::memcpy(out_snap.buf.raw(), payload.data() + pos, expected_data_bytes);
+
+        out_snap.prefix_len          = f_plen;
+        out_snap.greedy_next_tok     = f_greedy_tok;
+        out_snap.has_greedy_next_tok = f_has_greedy_tok;
+        out_snap.has_drafter         = f_has_drafter;
+        out_snap.fp8_dsa             = f_fp8_dsa;
+        out_snap.kv_mode             = kv_mode_;
+        out_snap.host_bytes          = out_snap.buf.bytes;
+        out_snap.used_bytes          = expected_data_bytes;
+        out_snap.disk_persisted      = true;
+        return true;
+    }
+
+    bool persist_snapshot_to_disk_locked(PrefixSnapshot& snap) {
+        if (!disk_kv_cache_) return false;
+        std::vector<uint8_t> payload;
+        if (!serialize_prefix_snapshot_locked(snap, payload)) return false;
+        const std::string pfx_hash = DiskKvCache::hash_tokens_hex(snap.tokens);
+        const DiskKvStatus st = disk_kv_cache_->put(
+            disk_model_fp_, pfx_hash, disk_kv_mode_,
+            static_cast<uint64_t>(snap.prefix_len),
+            payload.data(), payload.size(), kDiskSnapVersion);
+        if (st == DiskKvStatus::kOk) {
+            snap.disk_persisted = true;
+            ++disk_kv_writes_;
+            return true;
+        }
+        return false;
+    }
+
+    const PrefixSnapshot* try_load_prefix_snapshot_from_disk_locked(
+        const std::vector<int32_t>& prompt_ids,
+        int min_len_exclusive,
+        std::unique_ptr<PrefixSnapshot>& transient_out
+    ) {
+        transient_out.reset();
+        if (!disk_kv_cache_ || prompt_ids.empty()) return nullptr;
+        const int prompt_n = static_cast<int>(prompt_ids.size());
+        if (min_len_exclusive >= prompt_n) return nullptr;
+
+        auto insert_or_return = [&](PrefixSnapshot&& snap) -> const PrefixSnapshot* {
+            const size_t max_snap_ram = optc_nemo_prefix_snap_max_bytes();
+            if (max_snap_ram > 0 && snap.host_bytes <= max_snap_ram) {
+                while (!prefix_snaps_.empty() && prefix_snaps_bytes_ + snap.host_bytes > max_snap_ram) {
+                    prefix_snaps_bytes_ -= prefix_snaps_.front().host_bytes;
+                    prefix_snaps_.pop_front();
+                }
+                prefix_snaps_bytes_ += snap.host_bytes;
+                prefix_snaps_.push_back(std::move(snap));
+                return &prefix_snaps_.back();
+            }
+            transient_out = std::make_unique<PrefixSnapshot>(std::move(snap));
+            return transient_out.get();
+        };
+
+        // 1) Fast O(1) exact prompt match lookup on NVMe
+        std::vector<uint8_t> payload;
+        uint64_t tok_count = 0;
+        uint32_t flags = 0;
+        const std::string exact_hash = DiskKvCache::hash_tokens_hex(prompt_ids);
+        if (disk_kv_cache_->get(disk_model_fp_, exact_hash, disk_kv_mode_, payload, &tok_count, &flags) == DiskKvStatus::kOk) {
+            PrefixSnapshot snap{};
+            if (deserialize_prefix_snapshot_locked(payload, snap) && snap.tokens == prompt_ids) {
+                ++disk_kv_hits_;
+                return insert_or_return(std::move(snap));
+            }
+        }
+
+        // 2) Longest-Common-Prefix (LCP) metadata scan for multi-turn / shared-system-prompt misses
+        auto entries = disk_kv_cache_->list_entries(disk_model_fp_);
+        std::vector<DiskKvEntryMeta> cands;
+        cands.reserve(entries.size());
+        for (auto& e : entries) {
+            if (e.kv_mode != disk_kv_mode_) continue;
+            if (e.token_count <= static_cast<uint64_t>(min_len_exclusive) ||
+                e.token_count >= static_cast<uint64_t>(prompt_n)) {
+                continue;
+            }
+            cands.push_back(std::move(e));
+        }
+        std::sort(cands.begin(), cands.end(), [](const DiskKvEntryMeta& a, const DiskKvEntryMeta& b) {
+            return a.token_count > b.token_count; // longest prefix first
+        });
+
+        uint64_t last_len = 0;
+        std::string last_hash;
+        for (const auto& c : cands) {
+            if (c.token_count != last_len) {
+                last_len  = c.token_count;
+                last_hash = DiskKvCache::hash_tokens_hex(prompt_ids.data(), static_cast<size_t>(last_len));
+            }
+            if (c.prefix_hash_hex != last_hash) continue;
+            payload.clear();
+            if (disk_kv_cache_->get(disk_model_fp_, c.prefix_hash_hex, disk_kv_mode_, payload, &tok_count, &flags) != DiskKvStatus::kOk) {
+                continue;
+            }
+            PrefixSnapshot snap{};
+            if (deserialize_prefix_snapshot_locked(payload, snap) &&
+                snap.prefix_len == static_cast<int>(last_len) &&
+                std::equal(snap.tokens.begin(), snap.tokens.end(), prompt_ids.begin())) {
+                ++disk_kv_hits_;
+                return insert_or_return(std::move(snap));
+            }
+        }
+        return nullptr;
+    }
+
     int32_t sample_existing_logits_locked(
         int32_t pos,
         const nemo_launch::SampleParamsDevice& sp,
@@ -4373,6 +5083,18 @@ private:
     ) {
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
+
+        // Wave 2B Lever #4: Ensure QSA KV VMM pages are committed for entire prefill (+ short-prefill bucket)
+        {
+            int commit_slots = cur_pos_ + total;
+            if (total > 1 && total <= 32 && use_pen == 0 && sam_enabled_ && optc_nemo_sam_graphs_enabled()) {
+                const int b_pf = choose_sam_bucket(total);
+                if (b_pf >= 0 && cur_pos_ + sam_bucket_size(b_pf) <= max_ctx_) {
+                    commit_slots = std::max(commit_slots, cur_pos_ + sam_bucket_size(b_pf));
+                }
+            }
+            ensure_qsa_kv_committed_locked(commit_slots);
+        }
 
         // Phase D: Bucketed Short-Prefill Graph Replay for `1 < total <= 32` (`use_pen == 0`)
         // Reuses pre-warmed `{8, 16, 32}` SAM graphs (read-only GDP + linear commit) to eliminate eager WDDM gaps!
@@ -4475,6 +5197,7 @@ private:
         bool greedy,
         int32_t use_pen
     ) {
+        ensure_qsa_kv_committed_locked(cur_pos_ + 1);
         ensure_decode_graph(greedy);
         const int32_t pos = cur_pos_;
         OPTC_CK(cudaMemcpyAsync(d_tok_in_, &in_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -4563,7 +5286,18 @@ public:
             (live_is_prefix && (live_len < prompt_n || live_exact_usable)) ? live_len : 0;
 
         const PrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids);
-        const int best_snap_len = best_snap ? best_snap->prefix_len : 0;
+        int best_snap_len = best_snap ? best_snap->prefix_len : 0;
+
+        // Wave 2B Lever #5: On RAM prefix miss (or shorter RAM/VRAM prefix), restore exact or LCP snapshot from NVMe!
+        std::unique_ptr<PrefixSnapshot> transient_disk_snap;
+        if (disk_kv_cache_ != nullptr && std::max(eff_live_len, best_snap_len) < prompt_n) {
+            const PrefixSnapshot* disk_snap = try_load_prefix_snapshot_from_disk_locked(
+                prompt_ids, std::max(eff_live_len, best_snap_len), transient_disk_snap);
+            if (disk_snap != nullptr && disk_snap->prefix_len > best_snap_len) {
+                best_snap = disk_snap;
+                best_snap_len = disk_snap->prefix_len;
+            }
+        }
 
         if (eff_live_len > 0 && eff_live_len >= best_snap_len) {
             // Live VRAM Prefix Hit (ZERO H2D copy!)
@@ -4830,16 +5564,24 @@ public:
                 : rem_total;
             const int chunk_token_cap = std::min({rem_total, rem_before_wrap, max_ctx_ - cur_pos_ - 2});
 
-            // Path 0: Phase D Exact Lossless `SAM K=63` Code-Edit Burst Verification!
-            // Under Tree-DFlash2 B=8 (~466 t/s), require a high-confidence match (`match_len >= 10` & `k_prop >= 12`)
-            // and probe `K<=15` before opening full `K=63` so prose NEVER suffers false `host_cancel` interrupts!
-            const int eff_sam_min_match = (can_use_dflash && !cfg_.sam_min_match_explicit)
-                ? std::max(sam_min_match_, 10) : sam_min_match_;
-            const int sam_min_k_prop = can_use_dflash ? 12 : 2;
+            // Path 0: Wave 2B Lever #3 (Online Bayesian Speculation Controller + Short-Hit SAM K=4..15)
+            // & Phase D Exact Lossless `SAM K=63` Code-Edit Burst Verification!
+            // When OPTC_SPEC_BAYESIAN=0, reverts 100% cleanly to Wave N5 thresholds (`match_len>=10, k>=12`).
+            // When OPTC_SPEC_BAYESIAN=1, preserves Phase D's zero-regression prose guarantee (`0 us/r` idle tax
+            // & `sam=[0,0,0,0]` on uncached prose) while unlocking calibrated `SAM_SHORT K=4..15` drafter-skip
+            // on coding/repetitive spans whenever conservative LCB E[tok]/ms beats DFlash-2!
+            const auto& bcfg = bayesian_spec_.config();
+            const bool bayesian_on = bcfg.bayesian_enabled;
+            const int eff_sam_min_match = bayesian_on
+                ? (bcfg.sam_short_hit_enabled ? bcfg.sam_short_min_match_len : bcfg.sam_burst_min_match_len)
+                : ((can_use_dflash && !cfg_.sam_min_match_explicit) ? std::max(sam_min_match_, 10) : sam_min_match_);
+            const int sam_min_k_prop = bayesian_on
+                ? (bcfg.sam_short_hit_enabled ? bcfg.sam_short_min_k : bcfg.sam_burst_min_k)
+                : (can_use_dflash ? 12 : 2);
             if (sam_active && chunk_token_cap >= sam_min_k_prop + 1) {
                 int max_k = std::min(sam_max_k_, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
-                if (can_use_dflash && !sam_hot) {
-                    max_k = std::min(max_k, 15); // Fast T=16 probe on first hit; full K=63 once confirmed!
+                if (!bayesian_on && can_use_dflash && !sam_hot) {
+                    max_k = std::min(max_k, 15); // Wave N5 fallback: fast T=16 probe on first hit
                 }
                 if (max_k >= sam_min_k_prop) {
                     int32_t sam_draft[nemo_launch::kMaxSamTokens];
@@ -4847,33 +5589,74 @@ public:
                     const int k_prop = sam_propose_bounded(
                         sam_draft, max_k, eff_sam_min_match, &sinfo);
                     if (k_prop >= sam_min_k_prop) {
-                        int32_t sam_emitted[nemo_launch::kMaxSamTokens];
-                        int sam_acc = 0;
-                        const int n_commit = sam_verify_burst_locked(
-                            next_tok, sam_draft, k_prop, sp, greedy, sam_emitted, sam_acc);
-
-                        st.sam_rounds    += 1;
-                        st.spec_rounds   += 1;
-                        st.spec_drafted  += k_prop;
-                        st.spec_accepted += sam_acc;
-                        st.spec_emitted  += n_commit;
-
-                        for (int k = 0; k < n_commit; ++k) {
-                            next_tok = sam_emitted[k];
-                            if (!emit_token(next_tok)) break;
-                            if (st.completion_tokens >= max_gen) break;
-                        }
-                        sam_hot = (n_commit >= (can_use_dflash ? 10 : 4));
-
-                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
-                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
-                            hit_eos = false;
-                            next_tok = inject_think_wrap(/*pending_anchor=*/-1);
-                            if (client_ok && st.completion_tokens < max_gen) {
-                                (void)emit_token(next_tok);
+                        int k_run = k_prop;
+                        SpecActionKind sam_act = (k_prop < 16)
+                            ? SpecActionKind::SAM_SHORT : SpecActionKind::SAM_BURST;
+                        bool run_sam = true;
+                        if (bayesian_on) {
+                            SpecStepQuery sq{};
+                            sq.is_sampled           = !greedy;
+                            sq.drafter_available    = can_use_dflash;
+                            sq.drafter_is_tree      = use_tree_dflash_;
+                            sq.sam_available        = true;
+                            sq.sam_available_k      = k_prop;
+                            sq.sam_match_len        = sinfo.match_len;
+                            sq.max_tokens_remaining = std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3);
+                            sq.pre_step_feature     = PreDrawSlotFeature{}; // valid=false (causal; no realized tokens)
+                            const SpecDecision dec = bayesian_spec_.select_action(sq);
+                            if (dec.action == SpecActionKind::SAM_SHORT || dec.action == SpecActionKind::SAM_BURST) {
+                                sam_act = dec.action;
+                                k_run   = std::max(1, std::min(dec.width_k, k_prop));
+                            } else {
+                                run_sam = false;
                             }
                         }
-                        continue;
+
+                        if (run_sam) {
+                            int32_t sam_emitted[nemo_launch::kMaxSamTokens];
+                            int sam_acc = 0;
+                            const auto t_sam0 = std::chrono::steady_clock::now();
+                            const int n_commit = sam_verify_burst_locked(
+                                next_tok, sam_draft, k_run, sp, greedy, sam_emitted, sam_acc);
+                            const auto t_sam1 = std::chrono::steady_clock::now();
+
+                            if (bayesian_on) {
+                                const double sam_ms = std::chrono::duration<double, std::milli>(t_sam1 - t_sam0).count();
+                                SpecStepOutcome sout{};
+                                sout.action              = sam_act;
+                                sout.width_k             = k_run;
+                                sout.n_accepted          = sam_acc;
+                                sout.is_sampled          = !greedy;
+                                sout.sam_match_len       = sinfo.match_len;
+                                sout.observed_latency_ms = (sam_ms >= 0.05 && sam_ms <= 5000.0) ? sam_ms : 0.0;
+                                bayesian_spec_.observe_outcome(sout);
+                                if (sam_act == SpecActionKind::SAM_SHORT) ++bayesian_sam_short_rounds_;
+                                else ++bayesian_sam_burst_rounds_;
+                            }
+
+                            st.sam_rounds    += 1;
+                            st.spec_rounds   += 1;
+                            st.spec_drafted  += k_run;
+                            st.spec_accepted += sam_acc;
+                            st.spec_emitted  += n_commit;
+
+                            for (int k = 0; k < n_commit; ++k) {
+                                next_tok = sam_emitted[k];
+                                if (!emit_token(next_tok)) break;
+                                if (st.completion_tokens >= max_gen) break;
+                            }
+                            sam_hot = (n_commit >= (can_use_dflash ? (sam_act == SpecActionKind::SAM_SHORT ? 5 : 10) : 4));
+
+                            if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                                st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
+                                hit_eos = false;
+                                next_tok = inject_think_wrap(/*pending_anchor=*/-1);
+                                if (client_ok && st.completion_tokens < max_gen) {
+                                    (void)emit_token(next_tok);
+                                }
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -4882,9 +5665,10 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             if (can_use_dflash && optc_nemo_spec_while() &&
                 chunk_token_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_) {
-                ensure_spec_while_graph(greedy);
-
                 const int max_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos_);
+                const int max_launch_tokens = std::min(chunk_token_cap, max_rounds * B_spec);
+                ensure_qsa_kv_committed_locked(cur_pos_ + max_launch_tokens + B_spec);
+                ensure_spec_while_graph(greedy);
                 sam_hot = false;
                 nemo_launch::SpecWhileControlDevice ctrl{};
                 ctrl.rounds_executed = 0;
@@ -4919,6 +5703,7 @@ public:
                 int r_idx = 0;
                 bool sam_wakeup = false;
                 auto t_poll0 = std::chrono::steady_clock::now();
+                auto t_round_prev = t_poll0;
                 while (r_idx < max_rounds) {
                     const volatile int32_t ready = h_spec_while_io_->rounds[r_idx].n_commit_ready;
                     if (ready > 0) {
@@ -4927,6 +5712,19 @@ public:
                         st.spec_drafted  += (B_spec - 1);
                         st.spec_accepted += rec.accepted_draft;
                         st.spec_emitted  += ready;
+
+                        if (bayesian_on) {
+                            const auto t_rnow = std::chrono::steady_clock::now();
+                            const double r_ms = std::chrono::duration<double, std::milli>(t_rnow - t_round_prev).count();
+                            t_round_prev = t_rnow;
+                            SpecStepOutcome dout{};
+                            dout.action              = SpecActionKind::DRAFTER;
+                            dout.width_k             = B_spec - 1;
+                            dout.n_accepted          = rec.accepted_draft;
+                            dout.is_sampled          = !greedy;
+                            dout.observed_latency_ms = (r_ms >= 0.05 && r_ms <= 5000.0) ? r_ms : 0.0;
+                            bayesian_spec_.observe_outcome(dout);
+                        }
 
                         bool stop_now = false;
                         for (int k = 0; k < ready; ++k) {
@@ -4945,8 +5743,18 @@ public:
                             h_spec_while_io_->host_cancel = 1;
                         } else if (sam_active && !sam_wakeup && (r_idx + 1 < max_rounds) &&
                                    (max_gen - st.completion_tokens >= sam_min_k_prop + 1)) {
-                            int32_t probe_buf[16];
-                            if (sam_propose_bounded(probe_buf, sam_min_k_prop, eff_sam_min_match, nullptr) >= sam_min_k_prop) {
+                            int32_t probe_buf[nemo_launch::kMaxSamTokens];
+                            SamMatchInfo pinfo{};
+                            const int probe_rem = std::max(0, max_gen - st.completion_tokens - 1);
+                            const int probe_req = bayesian_on
+                                ? std::min(sam_max_k_, std::max(sam_min_k_prop, probe_rem))
+                                : sam_min_k_prop;
+                            const int kp = (probe_req >= sam_min_k_prop)
+                                ? sam_propose_bounded(probe_buf, probe_req, eff_sam_min_match, &pinfo)
+                                : 0;
+                            if (kp >= sam_min_k_prop &&
+                                (!bayesian_on || bayesian_would_prefer_sam_const(
+                                    !greedy, can_use_dflash, kp, pinfo.match_len, probe_rem))) {
                                 h_spec_while_io_->host_cancel = 1;
                                 sam_wakeup = true;
                             }
@@ -4962,6 +5770,15 @@ public:
                             st.spec_drafted  += (B_spec - 1);
                             st.spec_accepted += rec.accepted_draft;
                             st.spec_emitted  += rec.n_commit_ready;
+                            if (bayesian_on) {
+                                SpecStepOutcome dout{};
+                                dout.action              = SpecActionKind::DRAFTER;
+                                dout.width_k             = B_spec - 1;
+                                dout.n_accepted          = rec.accepted_draft;
+                                dout.is_sampled          = !greedy;
+                                dout.observed_latency_ms = 0.0;
+                                bayesian_spec_.observe_outcome(dout);
+                            }
                             for (int k = 0; k < rec.n_commit_ready; ++k) {
                                 const int32_t tk = rec.pred_tok[k];
                                 next_tok = tk;
@@ -5015,7 +5832,9 @@ public:
             // Path B: Single-round DFlash-2 Spec Graph fallback (when SPEC_WHILE is disabled)
             if (can_use_dflash && optc_nemo_spec_graph() &&
                 chunk_token_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_) {
+                ensure_qsa_kv_committed_locked(cur_pos_ + B_spec);
                 ensure_spec_graph(greedy);
+                const auto t_sg0 = std::chrono::steady_clock::now();
                 if (use_tree_dflash_) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
                     nemo_launch::SpecWhileControlDevice ctrl{};
@@ -5054,6 +5873,17 @@ public:
                     st.spec_drafted  += (B_spec - 1);
                     st.spec_accepted += accepted;
                     st.spec_emitted  += n_commit;
+                    if (bayesian_on) {
+                        const double sg_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_sg0).count();
+                        SpecStepOutcome dout{};
+                        dout.action              = SpecActionKind::DRAFTER;
+                        dout.width_k             = B_spec - 1;
+                        dout.n_accepted          = accepted;
+                        dout.is_sampled          = !greedy;
+                        dout.observed_latency_ms = (sg_ms >= 0.05 && sg_ms <= 5000.0) ? sg_ms : 0.0;
+                        bayesian_spec_.observe_outcome(dout);
+                    }
 
                     for (int k = 0; k < n_commit; ++k) {
                         next_tok = rec.pred_tok[k];
@@ -5099,6 +5929,17 @@ public:
                     st.spec_drafted  += (B_spec - 1);
                     st.spec_accepted += accepted;
                     st.spec_emitted  += n_commit;
+                    if (bayesian_on) {
+                        const double sg_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_sg0).count();
+                        SpecStepOutcome dout{};
+                        dout.action              = SpecActionKind::DRAFTER;
+                        dout.width_k             = B_spec - 1;
+                        dout.n_accepted          = accepted;
+                        dout.is_sampled          = !greedy;
+                        dout.observed_latency_ms = (sg_ms >= 0.05 && sg_ms <= 5000.0) ? sg_ms : 0.0;
+                        bayesian_spec_.observe_outcome(dout);
+                    }
 
                     for (int k = 0; k < n_commit; ++k) {
                         next_tok = h_mapped_io_->out_tok[k];
@@ -5120,8 +5961,9 @@ public:
             // Path C: Plain T=1 WHILE CUDA Graph (when drafter is OFF and WHILE is enabled)
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             if (!drafter_enabled_ && optc_nemo_while_decode() && chunk_token_cap >= 2) {
-                ensure_while_graph(greedy);
                 const int steps = std::min(chunk_token_cap, sam_hot ? 1 : effective_while_chunk_steps(cur_pos_));
+                ensure_qsa_kv_committed_locked(cur_pos_ + steps);
+                ensure_while_graph(greedy);
                 sam_hot = false;
 
                 nemo_launch::WhileControlDevice ctrl{};
@@ -5147,17 +5989,40 @@ public:
                 int s_idx = 0;
                 bool sam_wakeup = false;
                 auto t_poll0 = std::chrono::steady_clock::now();
+                auto t_step_prev = t_poll0;
                 while (s_idx < steps) {
                     const volatile int32_t tk = h_while_io_->out_ring[s_idx];
                     if (tk >= 0) {
                         next_tok = tk;
                         st.t1_tail_rounds += 1;
+                        if (bayesian_on) {
+                            const auto t_snow = std::chrono::steady_clock::now();
+                            const double s_ms = std::chrono::duration<double, std::milli>(t_snow - t_step_prev).count();
+                            t_step_prev = t_snow;
+                            SpecStepOutcome pout{};
+                            pout.action              = SpecActionKind::PLAIN;
+                            pout.width_k             = 0;
+                            pout.n_accepted          = 0;
+                            pout.is_sampled          = !greedy;
+                            pout.observed_latency_ms = (s_ms >= 0.05 && s_ms <= 5000.0) ? s_ms : 0.0;
+                            bayesian_spec_.observe_outcome(pout);
+                        }
                         if (!emit_token(tk) || st.completion_tokens >= max_gen) {
                             h_while_io_->host_cancel = 1;
                         } else if (sam_active && !sam_wakeup && (s_idx + 1 < steps) &&
-                                   (max_gen - st.completion_tokens >= 2)) {
-                            int32_t probe_buf[2];
-                            if (sam_propose_bounded(probe_buf, 2, sam_min_match_, nullptr) >= 2) {
+                                   (max_gen - st.completion_tokens >= sam_min_k_prop + 1)) {
+                            int32_t probe_buf[nemo_launch::kMaxSamTokens];
+                            SamMatchInfo pinfo{};
+                            const int probe_rem = std::max(0, max_gen - st.completion_tokens - 1);
+                            const int probe_req = bayesian_on
+                                ? std::min(sam_max_k_, std::max(sam_min_k_prop, probe_rem))
+                                : 2;
+                            const int kp = (probe_req >= sam_min_k_prop)
+                                ? sam_propose_bounded(probe_buf, probe_req, eff_sam_min_match, &pinfo)
+                                : 0;
+                            if (kp >= sam_min_k_prop &&
+                                (!bayesian_on || bayesian_would_prefer_sam_const(
+                                    !greedy, /*drafter_avail=*/false, kp, pinfo.match_len, probe_rem))) {
                                 h_while_io_->host_cancel = 1;
                                 sam_wakeup = true;
                             }
@@ -5212,7 +6077,19 @@ public:
 
             // Path D: Single-step T=1 CUDA Graph (tail / single remaining token / penalties fallback)
             const int32_t fed_tok = next_tok;
+            const auto t_t1_0 = std::chrono::steady_clock::now();
             next_tok = decode_step_t1_graphed_locked(fed_tok, sp, greedy, use_pen);
+            if (bayesian_on) {
+                const double t1_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_t1_0).count();
+                SpecStepOutcome pout{};
+                pout.action              = SpecActionKind::PLAIN;
+                pout.width_k             = 0;
+                pout.n_accepted          = 0;
+                pout.is_sampled          = !greedy;
+                pout.observed_latency_ms = (t1_ms >= 0.05 && t1_ms <= 5000.0) ? t1_ms : 0.0;
+                bayesian_spec_.observe_outcome(pout);
+            }
             if (live_valid_) {
                 live_tokens_.push_back(fed_tok);
                 if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
@@ -5256,6 +6133,23 @@ public:
 
         // Enqueue deferred append-only Phase 2 KV-snapshot D2H asynchronously on `st_snap_` after decode!
         enqueue_deferred_snapshot_phase2_locked();
+
+        // Wave 2B Lever #5: Write-through newly saved PrefixSnapshot(s) to NVMe Disk KV Cache
+        // (runs AFTER `t_dec1` and client streaming so TTFT & decode throughput see 0 ms disk stall!)
+        if (disk_kv_cache_ != nullptr) {
+            bool any_unpersisted = false;
+            for (const auto& s : prefix_snaps_) {
+                if (!s.disk_persisted) { any_unpersisted = true; break; }
+            }
+            if (any_unpersisted) {
+                sync_pending_snapshot_locked();
+                for (auto& s : prefix_snaps_) {
+                    if (!s.disk_persisted) {
+                        (void)persist_snapshot_to_disk_locked(s);
+                    }
+                }
+            }
+        }
         return st;
     }
 
@@ -5362,6 +6256,7 @@ public:
                     OPTC_CK(cudaMemcpyAsync(d_draft_seed_, &sp.seed, sizeof(uint64_t), cudaMemcpyHostToDevice, st_main_));
                 }
 
+                ensure_qsa_kv_committed_locked(cur_pos_ + B);
                 OPTC_CK(cudaGraphLaunch(g_spec_greedy_exec_, st_main_));
                 OPTC_CK(cudaEventRecord(ev_done_, st_main_));
                 wddm_safe_wait_event(ev_done_);
@@ -5429,6 +6324,7 @@ public:
                         d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                         d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
                         sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature), st_main_);
+                    ensure_qsa_kv_committed_locked(cur_pos_ + B);
                     OPTC_CK(cudaGraphLaunch(g_spec_greedy_exec_, st_main_));
                     OPTC_CK(cudaEventRecord(ev_done_, st_main_));
                     wddm_safe_wait_event(ev_done_);
@@ -5450,6 +6346,7 @@ public:
                     OPTC_CK(cudaMemcpyAsync(d_draft_temp_, &zero_t, sizeof(float), cudaMemcpyHostToDevice, st_main_));
                     OPTC_CK(cudaMemcpyAsync(d_draft_seed_, &sp.seed, sizeof(uint64_t), cudaMemcpyHostToDevice, st_main_));
 
+                    ensure_qsa_kv_committed_locked(cur_pos_ + B);
                     OPTC_CK(cudaGraphLaunch(g_spec_greedy_exec_, st_main_));
                     OPTC_CK(cudaEventRecord(ev_done_, st_main_));
                     wddm_safe_wait_event(ev_done_);
@@ -5522,6 +6419,7 @@ public:
                             d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                             d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
                             sp_chk, ctrl, /*draft_temp=*/0.0f, sp_chk.seed, effective_tree_tau(sp_chk.temperature), st_main_);
+                        ensure_qsa_kv_committed_locked(cur_pos_ + rem + B);
                         OPTC_CK(cudaGraphLaunch(
                             is_greedy_chk ? g_spec_while_greedy_exec_ : g_spec_while_sample_exec_, st_main_));
                         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
@@ -5654,6 +6552,7 @@ public:
         live_has_logits_ = false;
         live_has_next_tok_ = false;
         if (session_sam_) session_sam_->reset();
+        bayesian_spec_.reset();
         reset_live_state_locked();
         OPTC_CK(cudaStreamSynchronize(st_main_));
         return true;
@@ -5945,6 +6844,24 @@ private:
     bool                       live_has_next_tok_ = false;
     std::deque<PrefixSnapshot> prefix_snaps_;
     size_t                     prefix_snaps_bytes_ = 0;
+
+    // Wave 2B Lever #3: Online Bayesian Speculation Controller + Short-Hit SAM K=4..15
+    BayesianSpecController     bayesian_spec_;
+    uint64_t                   bayesian_sam_short_rounds_ = 0;
+    uint64_t                   bayesian_sam_burst_rounds_ = 0;
+
+    // Wave 2B Lever #4: CUDA VMM Lazy KV Backing
+    bool                           use_vmm_kv_ = true;
+    bool                           vmm_kv_active_ = false;
+    int                            vmm_committed_slots_ = 0;
+    std::vector<QsaVmmLayerArenas> qsa_vmm_;
+
+    // Wave 2B Lever #5: Persistent NVMe Disk KV Prefix Cache
+    std::unique_ptr<DiskKvCache> disk_kv_cache_;
+    std::string                  disk_model_fp_;
+    std::string                  disk_kv_mode_;
+    uint64_t                     disk_kv_hits_ = 0;
+    uint64_t                     disk_kv_writes_ = 0;
 };
 
 } // namespace
