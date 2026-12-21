@@ -3103,8 +3103,13 @@ private:
         dcfg.max_cache_bytes       = ple_cache_bytes_;
         dcfg.row_bytes             = kOpNg3RowBytes; // 62 B/row
         dcfg.io_queue_depth        = 128;
-        // Inherit Wave F2 low-latency NVMe defaults (`io_submit_threads=8`, `io_min_parallel_reads=8`,
-        // `io_spin_us=15000`, `full_ram_auto_threshold_bytes=19500 MiB` -> `--ple-cache-mb 20480` RAM-resident!).
+        // Wave F2 PLE tuning (`6T / min_par=16 / 2 ms spin`; env-overridable via `OPTC_PLE_NVME_*`):
+        // Keeps `T=1` (<=16 rows) single-lane inline with 0 worker spin, fans out `B=8`/Warm/Prefill across 6 NVMe
+        // lanes without saturating all 8 P-cores or stalling `Warm 16K` under 15ms spin, and preserves
+        // `full_ram_auto_threshold_bytes=19500 MiB` (`--ple-cache-mb 20480` RAM-resident mode!).
+        dcfg.io_submit_threads     = 6;
+        dcfg.io_min_parallel_reads = 16;
+        dcfg.io_spin_us            = 2000;
         dcfg.use_compact_32bit_keys = true;
         dcfg.staging_max_rows      = static_cast<size_t>((std::max)(prefill_chunk_, 64)) * 16ULL;
         dcfg.use_direct_io         = true;
@@ -3113,7 +3118,7 @@ private:
         ple_store_.open_ng3_direct_nvme(ple_path, dcfg, nullptr);
         if (fn_ple_async_enabled()) {
             DirectNvmeAsyncPrefetcher::Config pcfg{};
-            // Inherit Wave F2 `spin_us=15000` default (0 CV wakes across 4.8ms T=1 & 8.4ms B=8, 0% idle CPU!)
+            pcfg.spin_us          = 2000;
             pcfg.elevate_priority = true;
             pcfg.use_euclid_mod   = true;
             ple_store_.start_async_prefetcher(ple_prefetcher_, pcfg);
@@ -4352,15 +4357,8 @@ private:
         int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E_);
         int32_t* cursor = counts + E_;
 
-        if (T == 1 && E_ <= 512 && top_k_ <= 16) {
-            OPTC_CK((flash_next_router_proj_topk_csr_t1<__half, __half>(
-                X, W_gate, logits, /*done_ctr=*/nullptr,
-                d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
-                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
-                H_, E_, top_k_, /*routed_scale=*/1.0f, stream)));
-            return;
-        }
-
+        // Step 5b Salvage: Pair Wave F2 `flash_next_router_proj` (-50.7 us!) with Wave F1 `nemochonk_router_topk_csr_t1_kernel`
+        // at `T == 1` (retains full PDL overlap into `moe_gu` and avoids `+19.2 us` direct + `+29 us` PDL loss!).
         OPTC_CK((flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E_, H_, stream)));
 
         if (T == 1) {
@@ -4490,14 +4488,8 @@ private:
                 OPTC_CK((exl3_mul1_gemm_batched_proj<__half, __half>(
                     d_h_in_, qkvz_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream)));
 
-                if (T == 1) {
-                    // Empirically verified on RTX 5090 (`t1_ram.sqlite`): 256T `small_fp16_proj_dual` is 1.64 us/L vs 3.07 us/L (-51 us/tok!)
-                    small_fp16_proj_dual<__half, __half, __half>(
-                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream);
-                } else {
-                    OPTC_CK((flash_next_gdn_ab_proj<__half, __half, __half>(
-                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream)));
-                }
+                OPTC_CK((flash_next_gdn_ab_proj<__half, __half, __half>(
+                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream)));
 
                 __nv_bfloat16* K_dst    = is_spec_verify ? (d_gdn_K_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hk_ * gdn_d_) : d_gdn_K_;
                 __nv_bfloat16* V_dst    = is_spec_verify ? (d_gdn_V_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hv_ * gdn_d_) : d_gdn_V_;

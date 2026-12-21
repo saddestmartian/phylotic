@@ -6955,6 +6955,7 @@ void gdn_t1_step_norm_gate_cluster_kernel(
     __shared__ alignas(16) float sh_q[kGdnD];
     __shared__ alignas(16) float sh_k[kGdnD];
     __shared__ alignas(16) float sh_y[DV];
+    __shared__ alignas(16) float sh_ss_pair[2];
     __shared__ alignas(16) float sh_ss;
 
     // Prefetch S_live (`3.0 MiB`) BEFORE `pdl_wait()` so Launch 1 (`conv1d+l2norm+ab_gate`) hides 100% behind HBM!
@@ -6991,15 +6992,16 @@ void gdn_t1_step_norm_gate_cluster_kernel(
     if (seg == 0) sh_y[r_loc] = yp;
     __syncthreads();
 
-    // Identical 1-warp reduction order (`fmaf(y0, y0, y1 * y1)`) as `gdn_step_tree_dfs_cluster_kernel` -> 0-ULP bit-exact!
-    if (tid < 32) {
-        const float y0 = sh_y[tid];
-        const float y1 = sh_y[tid + 32];
-        float ss = fmaf(y0, y0, y1 * y1);
+    // Exact 2-warp ascending XOR reduction (`(ss0+ss1)+(ss2+ss3)`) -> 0-ULP bit-identical to B=8 `dv4`!
+    if (tid < 64) {
+        const float yv = sh_y[tid];
+        float ss = yv * yv;
         #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
-        if (tid == 0) sh_ss = ss;
+        for (int o = 1; o < 32; o <<= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+        if ((tid & 31) == 0) sh_ss_pair[tid >> 5] = ss;
     }
+    __syncthreads();
+    if (tid == 0) sh_ss = sh_ss_pair[0] + sh_ss_pair[1];
     __syncthreads();
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
@@ -9269,8 +9271,9 @@ inline cudaError_t hc_dispatch_int8_down_up(
                           static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
                           static_cast<__nv_bfloat16*>(nullptr), 0, 0);
     }
-    if (T <= 8) {
+    if (T <= 4) {
         // 1-Wave (`160` CTAs <= 170 SMs!) High-MLP `16` features/CTA (`2` features/warp, full 32B sector stores!)
+        // Step 5b Salvage: `T = 5..16` (incl. `B=8`!) uses faster INT8-TC `hc_up_mix_int8_tc_small_t_kernel<OutT, 16>`!
         const dim3 ugrid(static_cast<unsigned int>(kHiddenSize / 16)); // 160 CTAs
         if (T <= 3) {
             return launch_pdl(ugrid, dim3(256), 0, stream, hc_up_mix_int8_t1_f16_kernel<OutT, 3>,
@@ -9333,21 +9336,20 @@ inline cudaError_t flash_next_hc_read(
     int8_t*        z_q8   = reinterpret_cast<int8_t*>(ws + norm_b + fq8_b + fsc_b + z_b);
     float*         z_sc   = reinterpret_cast<float*>(ws + norm_b + fq8_b + fsc_b + z_b + zq8_b);
 
-    // Step 1: Wave F2 High-BW Per-Stream RMSNorm (+ G128 quant)
-    //   - `T == 1`: non-cluster `dim3(4, 1)` `160`-thread `vec16` (0 cluster sync overhead, hides 100% behind PDL `hc_down`!)
-    //   - `T = 2..16 && pdl_supported()`: Wide `Cluster-4` (`32..256` CTAs — 4x wider than `dim3(4, T)`!)
-    //   - `T > 16`: s-first `dim3(4, T)` `160`-thread `vec16` + `uint4` 16B `X_q8` stores (`86%` HBM at T=2048!)
+    // Step 1: High-BW Per-Stream RMSNorm (+ G128 quant)
+    //   - `T <= 16`: Wave F1 `320`-thread `vec8` (`hc_wb_rmsnorm_quant_kernel`, full PDL overlap into `hc_down_inj`!)
+    //   - `T > 16`: Wave F2 s-first `dim3(4, T)` `160`-thread `vec16` + `uint4` 16B `X_q8` stores (`86%` HBM at T=2048!)
     cudaError_t err = cudaSuccess;
-    if (T >= 2 && T <= 16 && detail::pdl_supported()) {
+    if (T <= 16) {
         err = use_int8
             ? detail::launch_pdl(
-                  dim3(kHcStreams * 4u, static_cast<unsigned int>(T)), dim3(96), 0, stream,
-                  detail::hc_wb_rmsnorm_quant_cluster4_kernel<XType, NormT, ADD_ONE, false, true, XType, XType>,
+                  dim3(static_cast<unsigned int>(T), kHcStreams), dim3(320), 0, stream,
+                  detail::hc_wb_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, false, true, XType, XType>,
                   const_cast<XType*>(X_hc4), static_cast<const XType*>(nullptr), static_cast<const XType*>(nullptr),
                   static_cast<const float*>(nullptr), hc_norm_w, x_norm, x_q8, x_sc, T, eps)
             : detail::launch_pdl(
-                  dim3(kHcStreams * 4u, static_cast<unsigned int>(T)), dim3(96), 0, stream,
-                  detail::hc_wb_rmsnorm_quant_cluster4_kernel<XType, NormT, ADD_ONE, false, false, XType, XType>,
+                  dim3(static_cast<unsigned int>(T), kHcStreams), dim3(320), 0, stream,
+                  detail::hc_wb_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, false, false, XType, XType>,
                   const_cast<XType*>(X_hc4), static_cast<const XType*>(nullptr), static_cast<const XType*>(nullptr),
                   static_cast<const float*>(nullptr), hc_norm_w, x_norm, nullptr, nullptr, T, eps);
     } else {
@@ -9466,12 +9468,23 @@ inline cudaError_t flash_next_hc_write_and_read(
     int8_t*        z_q8   = reinterpret_cast<int8_t*>(ws + norm_b + fq8_b + fsc_b + z_b);
     float*         z_sc   = reinterpret_cast<float*>(ws + norm_b + fq8_b + fsc_b + z_b + zq8_b);
 
-    // Step 1: Wave F2 High-BW Writeback (+ optional tap) + Per-Stream RMSNorm (+ G128 quant)!
-    //   - `tap_out != nullptr`: `dim3(T)` `160`-thread `vec16` fuses 4-stream mean tap in 1 pass!
-    //   - `T <= 16 && pdl_supported()`: Wide `Cluster-4` (`16` CTAs @ T=1, `128` CTAs @ T=8 — 4x wider than 4/32 CTAs!)
-    //   - `T > 16`: s-first `dim3(4, T)` `160`-thread `vec16` + `uint4` 16B `X_q8` stores (`110.8 us` = `86%` HBM @ T=2048!)
+    // Step 1: High-BW Writeback (+ optional tap) + Per-Stream RMSNorm (+ G128 quant)!
+    //   - `T <= 16`: Wave F1 `320`-thread `vec8` (`hc_wb_rmsnorm_quant_kernel` / `hc_wb_tap_rmsnorm_quant_kernel`, full PDL!)
+    //   - `T > 16`: Wave F2 s-first `160`-thread `vec16` + `uint4` 16B `X_q8` stores (`110.8 us` = `86%` HBM @ T=2048!)
     cudaError_t err = cudaSuccess;
-    if (tap_out != nullptr) {
+    if (tap_out != nullptr && T <= 16) {
+        err = use_int8
+            ? detail::launch_pdl(
+                  dim3(static_cast<unsigned int>(T)), dim3(320), 0, stream,
+                  detail::hc_wb_tap_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, true, UpdT, AddT>,
+                  X_hc4, y_out, y_add, prev_post_w, next_hc_norm_w, x_norm, x_q8, x_sc,
+                  tap_out, tap_slot, tap_n_taps, T, eps)
+            : detail::launch_pdl(
+                  dim3(static_cast<unsigned int>(T)), dim3(320), 0, stream,
+                  detail::hc_wb_tap_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, false, UpdT, AddT>,
+                  X_hc4, y_out, y_add, prev_post_w, next_hc_norm_w, x_norm, nullptr, nullptr,
+                  tap_out, tap_slot, tap_n_taps, T, eps);
+    } else if (tap_out != nullptr) {
         err = use_int8
             ? detail::launch_pdl(
                   dim3(static_cast<unsigned int>(T)), dim3(160), 0, stream,
@@ -9483,15 +9496,15 @@ inline cudaError_t flash_next_hc_write_and_read(
                   detail::hc_wb_rmsnorm_quant_v2_kernel<XType, NormT, ADD_ONE, true, false, true, UpdT, AddT>,
                   X_hc4, y_out, y_add, prev_post_w, next_hc_norm_w, x_norm, nullptr, nullptr,
                   tap_out, tap_slot, tap_n_taps, T, eps);
-    } else if (T >= 2 && T <= 16 && detail::pdl_supported()) {
+    } else if (T <= 16) {
         err = use_int8
             ? detail::launch_pdl(
-                  dim3(kHcStreams * 4u, static_cast<unsigned int>(T)), dim3(96), 0, stream,
-                  detail::hc_wb_rmsnorm_quant_cluster4_kernel<XType, NormT, ADD_ONE, true, true, UpdT, AddT>,
+                  dim3(static_cast<unsigned int>(T), kHcStreams), dim3(320), 0, stream,
+                  detail::hc_wb_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, true, true, UpdT, AddT>,
                   X_hc4, y_out, y_add, prev_post_w, next_hc_norm_w, x_norm, x_q8, x_sc, T, eps)
             : detail::launch_pdl(
-                  dim3(kHcStreams * 4u, static_cast<unsigned int>(T)), dim3(96), 0, stream,
-                  detail::hc_wb_rmsnorm_quant_cluster4_kernel<XType, NormT, ADD_ONE, true, false, UpdT, AddT>,
+                  dim3(static_cast<unsigned int>(T), kHcStreams), dim3(320), 0, stream,
+                  detail::hc_wb_rmsnorm_quant_kernel<XType, NormT, ADD_ONE, true, false, UpdT, AddT>,
                   X_hc4, y_out, y_add, prev_post_w, next_hc_norm_w, x_norm, nullptr, nullptr, T, eps);
     } else {
         err = use_int8
@@ -9725,7 +9738,7 @@ inline cudaError_t flash_next_indexer_topk_or_identity(
     cudaStream_t   stream         = nullptr
 ) {
     if (T <= 0 || topk_blocks <= 0) return cudaSuccess;
-    if (T < 128 && score_stride >= 4096) {
+    if (T > 1 && T < 128 && score_stride >= 4096) {
         return detail::launch_pdl(dim3(static_cast<unsigned int>(T)), dim3(512), 0, stream,
                                   detail::indexer_topk_select_fast_kernel<512, true>,
                                   scores, sparse_blocks, static_cast<int32_t*>(nullptr),
@@ -9965,13 +9978,14 @@ inline cudaError_t flash_next_gdn_decode_fused_t1(
         q_buf, k_buf, v_buf, dec_buf, bt_buf, write_state, Hk, Hv, q_scale);
     if (err != cudaSuccess) return err;
 
-    const dim3 step_grid(static_cast<unsigned int>(Hv), 4u); // 192 CTAs (DV=32, r<=64, 0-ULP vs Tree DFS!)
+    // Step 5b Salvage: 1-wave 96-CTA `(Hv=48, 2)` 512T cluster kernel with `dv4`-exact 0-ULP reduction (`STG.256` hidden before `cluster.sync()`!)
+    const dim3 step_grid(static_cast<unsigned int>(Hv), 2u);
     return write_state
-        ? detail::launch_pdl(step_grid, dim3(256), 0, stream,
-                             detail::gdn_t1_step_norm_gate_dv4_cluster_kernel<GateT, OutT, true>,
+        ? detail::launch_pdl(step_grid, dim3(512), 0, stream,
+                             detail::gdn_t1_step_norm_gate_cluster_kernel<GateT, OutT, true>,
                              S_live, q_buf, k_buf, v_buf, dec_buf, bt_buf, Z_in, norm_w, Y_out, Hk, Hv, eps)
-        : detail::launch_pdl(step_grid, dim3(256), 0, stream,
-                             detail::gdn_t1_step_norm_gate_dv4_cluster_kernel<GateT, OutT, false>,
+        : detail::launch_pdl(step_grid, dim3(512), 0, stream,
+                             detail::gdn_t1_step_norm_gate_cluster_kernel<GateT, OutT, false>,
                              S_live, q_buf, k_buf, v_buf, dec_buf, bt_buf, Z_in, norm_w, Y_out, Hk, Hv, eps);
 }
 

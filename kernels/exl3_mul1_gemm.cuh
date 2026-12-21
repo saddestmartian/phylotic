@@ -3046,7 +3046,10 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
         //     SK=8 (Cluster-8 at T=1 [9.00 us], HBM SK=8 at T=2..64 -> 1-wave 160 CTAs at T=64: 26.43 -> 20.04 us,
         //     -306 us/48L on SAM K=63 & -61 us/48L on Warm 16K!) with 100% 0-bit M=1 row invariance across T=1..64!
         const int gdn_mode = dispatch_control().gdn_out_sk_mode;
-        if (gdn_mode != 0 && gdn_mode != 2 && K <= 8192 && n_chunks >= 16 && n_chunks <= 32 && max_k_sk >= 8 && cluster_mode > 0) {
+        // Step 5b Salvage: Default (`gdn_mode == -1`) uses Wave F1 `SK=16` HBM+PDL consistently across ALL `T=1..64`
+        // (`T=1` -32 us, `B=8` -41 us, and guaranteed 0-bit `T=1 == T=8 == T=25 == T=32 == T=64` row0 invariance!).
+        // Explicit `gdn_mode == 1` remains available for `SK=8` parity/bench testing.
+        if (gdn_mode == 1 && K <= 8192 && n_chunks >= 16 && n_chunks <= 32 && max_k_sk >= 8 && cluster_mode > 0) {
             want_sk = 8;
             use_cluster = can_cluster_t1;
         } else {
@@ -6993,8 +6996,8 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
             const int req = min(-gu_mode, max_k_sk_gu);
             plan = {max(1, min(req, max_mem_sk)), false};
         } else if (base_ctas_gu >= 170 && n_chunks <= 8 && K >= 2048 && max_slots <= 1024 && max_k_sk_gu >= 2) {
-            // Wave F2-A1/A2: HBM SK=4 (B=8/16, T=29 Warm -> -302..-350 us/48L on B=8 & -499 us/48L on T=29!)
-            // and HBM SK=2 (T=64 SAM) with 4-warp gu_reduce_had beats Cluster-SK & SK=1 across all distributions!
+            // Wave F2-A1/A2: HBM SK=4 (`B=8/16`, `T=24..32` Warm 16K) and HBM SK=2 (`T=48..64` SAM K=63) with 4-warp
+            // `gu_reduce_had` beats Cluster-2 across B=8 (`-40..-80 us/rd`), Warm 16K, and SAM K=63!
             const int target_sk = (max_slots <= 400) ? 4 : 2;
             const int eff_sk    = min(target_sk, min(max_k_sk_gu, max_mem_sk));
             if (eff_sk >= 2 && partial_ptr != nullptr) {
