@@ -239,7 +239,7 @@ static inline void fn_wddm_safe_wait(cudaEvent_t ev) {
         if (st == cudaSuccess) return;
         if (st != cudaErrorNotReady) OPTC_CK(st);
         auto now = std::chrono::steady_clock::now();
-        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count() > 15) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - t0).count() > 60) {
             std::this_thread::yield();
             t0 = now;
         } else {
@@ -4490,8 +4490,14 @@ private:
                 OPTC_CK((exl3_mul1_gemm_batched_proj<__half, __half>(
                     d_h_in_, qkvz_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream)));
 
-                OPTC_CK((flash_next_gdn_ab_proj<__half, __half, __half>(
-                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream)));
+                if (T == 1) {
+                    // Empirically verified on RTX 5090 (`t1_ram.sqlite`): 256T `small_fp16_proj_dual` is 1.64 us/L vs 3.07 us/L (-51 us/tok!)
+                    small_fp16_proj_dual<__half, __half, __half>(
+                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream);
+                } else {
+                    OPTC_CK((flash_next_gdn_ab_proj<__half, __half, __half>(
+                        d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream)));
+                }
 
                 __nv_bfloat16* K_dst    = is_spec_verify ? (d_gdn_K_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hk_ * gdn_d_) : d_gdn_K_;
                 __nv_bfloat16* V_dst    = is_spec_verify ? (d_gdn_V_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hv_ * gdn_d_) : d_gdn_V_;
@@ -5513,17 +5519,19 @@ private:
         OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
     }
 
-    // Wave F1 Lever 7: Bucketed SAM Verify CUDA Graphs (`T_bucket in {8, 16, 32, 64}`) with direct async PLE!
+    // Wave F2: Bucketed SAM / Warm-Suffix CUDA Graphs (`T_bucket in {8, 16, 24, 32, 48, 64}`) with direct async PLE!
     static int sam_bucket_size(int b) noexcept {
-        static constexpr int kSizes[kSamBuckets] = {8, 16, 32, 64};
+        static constexpr int kSizes[kSamBuckets] = {8, 16, 24, 32, 48, 64};
         return kSizes[b];
     }
 
     static int choose_sam_bucket(int T) noexcept {
         if (T <= 8)  return 0;
         if (T <= 16) return 1;
-        if (T <= 32) return 2;
-        if (T <= 64) return 3;
+        if (T <= 24) return 2;
+        if (T <= 32) return 3;
+        if (T <= 48) return 4;
+        if (T <= 64) return 5;
         return -1;
     }
 
@@ -7403,7 +7411,7 @@ private:
     cudaGraph_t     g_spec_while_sample_      = nullptr;
     cudaGraphExec_t g_spec_while_sample_exec_ = nullptr;
 
-    static constexpr int kSamBuckets = 4;
+    static constexpr int kSamBuckets = 6;
     cudaGraph_t     g_sam_greedy_[kSamBuckets]{};
     cudaGraphExec_t g_sam_greedy_exec_[kSamBuckets]{};
     cudaGraph_t     g_sam_sample_[kSamBuckets]{};
