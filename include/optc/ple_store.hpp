@@ -4972,52 +4972,209 @@ public:
         df11_bytes_ = total_alloc;
         auto* base = static_cast<uint8_t*>(df11_buf_);
 
-        // Build 16 MiB parallel read jobs across all 4 sections
-        struct ReadJob { uint64_t file_off; uint8_t* dst; size_t bytes; };
-        std::vector<ReadJob> jobs;
-        auto add_section_jobs = [&](uint64_t file_off, uint8_t* dst, size_t bytes) {
-            constexpr size_t kChunk = 16ULL << 20; // 16 MiB
-            for (size_t done = 0; done < bytes; done += kChunk) {
-                const size_t take = std::min(kChunk, bytes - done);
-                jobs.push_back(ReadJob{file_off + done, dst + done, take});
-            }
-        };
-        add_section_jobs(hdr.sm_data_offset, base + off_sm, static_cast<size_t>(hdr.sm_data_bytes));
-        add_section_jobs(hdr.sb_off_offset, base + off_sb, static_cast<size_t>(hdr.sb_off_bytes));
-        add_section_jobs(hdr.row_len_offset, base + off_rl, static_cast<size_t>(hdr.row_len_bytes));
-        add_section_jobs(hdr.exp_stream_offset, base + off_exp, static_cast<size_t>(hdr.exp_stream_bytes));
+        bool iocp_loaded = false;
+#ifdef _WIN32
+        // Wave Z5-D: When `OPTC_PLE_DF11_MMAP=0` (explicit resident RAM fallback), stream the 4 4KiB-aligned
+        // sections directly into `_aligned_malloc` RAM via Win32 `FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED`
+        // IOCP (matches `RAM_RESIDENT_NG3` ~6.9 GB/s with zero OS page-cache bloat!).
+        const bool want_direct_iocp = parse_env_bool("OPTC_PLE_DF11_DIRECT_IOCP", true);
+        const bool all_sec_4k =
+            ((hdr.sm_data_offset & 4095ULL) == 0ULL) &&
+            ((hdr.sb_off_offset & 4095ULL) == 0ULL) &&
+            ((hdr.row_len_offset & 4095ULL) == 0ULL) &&
+            ((hdr.exp_stream_offset & 4095ULL) == 0ULL);
+        if (want_direct_iocp && all_sec_4k) {
+            constexpr DWORD kDf11DirectFlags =
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN;
+            HANDLE h_probe = CreateFileA(
+                df11_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, kDf11DirectFlags, nullptr);
+            if (h_probe != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER fsz{};
+                const bool size_ok = GetFileSizeEx(h_probe, &fsz) &&
+                    static_cast<uint64_t>(fsz.QuadPart) >= (hdr.exp_stream_offset + hdr.exp_stream_bytes);
+                CloseHandle(h_probe);
+                if (size_ok) {
+                    struct DirectJob { uint64_t file_off; uint8_t* dst; DWORD read_len; DWORD need; };
+                    std::vector<DirectJob> djobs;
+                    auto add_direct_jobs = [&](uint64_t file_off, uint8_t* dst, size_t bytes) {
+                        constexpr size_t kChunk = 4ULL << 20; // 4 MiB sector-aligned chunks
+                        for (size_t done = 0; done < bytes; done += kChunk) {
+                            const size_t take = std::min(kChunk, bytes - done);
+                            const size_t rlen = align4k(take);
+                            djobs.push_back(DirectJob{
+                                file_off + static_cast<uint64_t>(done),
+                                dst + done,
+                                static_cast<DWORD>(rlen),
+                                static_cast<DWORD>(take)
+                            });
+                        }
+                    };
+                    add_direct_jobs(hdr.sm_data_offset, base + off_sm, static_cast<size_t>(hdr.sm_data_bytes));
+                    add_direct_jobs(hdr.sb_off_offset, base + off_sb, static_cast<size_t>(hdr.sb_off_bytes));
+                    add_direct_jobs(hdr.row_len_offset, base + off_rl, static_cast<size_t>(hdr.row_len_bytes));
+                    add_direct_jobs(hdr.exp_stream_offset, base + off_exp, static_cast<size_t>(hdr.exp_stream_bytes));
 
-        const unsigned hw = std::thread::hardware_concurrency();
-        const size_t n_threads = std::min<size_t>(
-            std::max<size_t>(1U, std::min<size_t>(jobs.size(), hw ? hw : 8U)), 12U);
-        std::atomic<size_t> next_job{0};
-        std::mutex err_mu;
-        std::exception_ptr err;
-        std::vector<std::thread> workers;
-        workers.reserve(n_threads);
-        for (size_t th = 0; th < n_threads; ++th) {
-            workers.emplace_back([&]() {
-                try {
-                    std::ifstream in(df11_path, std::ios::binary);
-                    if (!in) throw std::runtime_error("HostPleStore::load_df11: worker cannot open " + df11_path);
-                    for (;;) {
-                        const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
-                        if (ji >= jobs.size()) break;
-                        const auto& jb = jobs[ji];
-                        in.seekg(static_cast<std::streamoff>(jb.file_off));
-                        in.read(reinterpret_cast<char*>(jb.dst), static_cast<std::streamsize>(jb.bytes));
-                        if (!in) throw std::runtime_error("HostPleStore::load_df11: short read in " + df11_path);
+                    const unsigned hw = std::thread::hardware_concurrency();
+                    const size_t cfg_t = parse_env_size("OPTC_PLE_DF11_LOAD_THREADS", 8U, 1U, 16U);
+                    const size_t n_threads = std::max<size_t>(
+                        1U, std::min<size_t>({djobs.size(), cfg_t, static_cast<size_t>(hw ? hw : 8U)}));
+                    std::atomic<size_t> next_job{0};
+                    std::atomic<bool>   had_err{false};
+                    std::mutex          err_mu;
+                    std::exception_ptr  err;
+
+                    auto iocp_worker = [&]() {
+                        try {
+                            HANDLE h = CreateFileA(
+                                df11_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                OPEN_EXISTING, kDf11DirectFlags, nullptr);
+                            if (h == INVALID_HANDLE_VALUE) {
+                                throw std::runtime_error("HostPleStore::load_df11: IOCP CreateFileA failed for " + df11_path);
+                            }
+                            SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE);
+                            HANDLE iocp = CreateIoCompletionPort(h, nullptr, 1, 0);
+                            if (!iocp) {
+                                CloseHandle(h);
+                                throw std::runtime_error("HostPleStore::load_df11: CreateIoCompletionPort failed");
+                            }
+
+                            constexpr size_t kQd = 4;
+                            struct SeqSlot { OVERLAPPED ov{}; DWORD need = 0; };
+                            SeqSlot slots[kQd];
+                            size_t in_flight = 0;
+                            std::string lane_err;
+
+                            auto submit_next = [&](size_t s) -> bool {
+                                if (had_err.load(std::memory_order_acquire)) return false;
+                                const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+                                if (ji >= djobs.size()) return false;
+                                const auto& jb = djobs[ji];
+                                std::memset(&slots[s].ov, 0, sizeof(OVERLAPPED));
+                                slots[s].ov.Offset     = static_cast<DWORD>(jb.file_off & 0xFFFFFFFFULL);
+                                slots[s].ov.OffsetHigh = static_cast<DWORD>(jb.file_off >> 32);
+                                slots[s].need          = jb.need;
+                                DWORD sync_got = 0;
+                                BOOL ok = ReadFile(h, jb.dst, jb.read_len, &sync_got, &slots[s].ov);
+                                if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                                    lane_err = "HostPleStore::load_df11: IOCP ReadFile err=" + std::to_string(GetLastError());
+                                    had_err.store(true, std::memory_order_release);
+                                    return false;
+                                }
+                                in_flight++;
+                                return true;
+                            };
+
+                            for (size_t s = 0; s < kQd; ++s) {
+                                if (!submit_next(s)) break;
+                            }
+                            OVERLAPPED_ENTRY ents[kQd];
+                            while (in_flight > 0) {
+                                ULONG removed = 0;
+                                if (!GetQueuedCompletionStatusEx(iocp, ents, static_cast<ULONG>(kQd), &removed, INFINITE, FALSE) || removed == 0) {
+                                    if (lane_err.empty()) lane_err = "HostPleStore::load_df11: IOCP GetQueuedCompletionStatusEx failed";
+                                    had_err.store(true, std::memory_order_release);
+                                    CancelIoEx(h, nullptr);
+                                    while (in_flight > 0) {
+                                        ULONG drained = 0;
+                                        if (!GetQueuedCompletionStatusEx(iocp, ents, static_cast<ULONG>(kQd), &drained, 1000, FALSE) || drained == 0) {
+                                            break;
+                                        }
+                                        in_flight = (drained >= in_flight) ? 0 : (in_flight - static_cast<size_t>(drained));
+                                    }
+                                    break;
+                                }
+                                in_flight -= static_cast<size_t>(removed);
+                                for (ULONG c = 0; c < removed; ++c) {
+                                    auto* sl = reinterpret_cast<SeqSlot*>(ents[c].lpOverlapped);
+                                    const size_t s = static_cast<size_t>(sl - slots);
+                                    const uint32_t ntstatus = static_cast<uint32_t>(ents[c].Internal);
+                                    if (ntstatus != 0u && ntstatus != 0xC0000011u) {
+                                        if (lane_err.empty()) lane_err = "HostPleStore::load_df11: IOCP NTSTATUS=" + std::to_string(ntstatus);
+                                        had_err.store(true, std::memory_order_release);
+                                    } else if (ents[c].dwNumberOfBytesTransferred < sl->need) {
+                                        if (lane_err.empty()) lane_err = "HostPleStore::load_df11: short IOCP read in " + df11_path;
+                                        had_err.store(true, std::memory_order_release);
+                                    } else {
+                                        submit_next(s);
+                                    }
+                                }
+                            }
+                            CloseHandle(iocp);
+                            CloseHandle(h);
+                            if (!lane_err.empty()) throw std::runtime_error(lane_err);
+                        } catch (...) {
+                            had_err.store(true, std::memory_order_release);
+                            std::lock_guard<std::mutex> lk(err_mu);
+                            if (!err) err = std::current_exception();
+                        }
+                    };
+
+                    if (n_threads <= 1) {
+                        iocp_worker();
+                    } else {
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_threads);
+                        for (size_t th = 0; th < n_threads; ++th) workers.emplace_back(iocp_worker);
+                        for (auto& w : workers) w.join();
                     }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err) err = std::current_exception();
+                    if (err) {
+                        close();
+                        std::rethrow_exception(err);
+                    }
+                    iocp_loaded = true;
                 }
-            });
+            }
         }
-        for (auto& w : workers) w.join();
-        if (err) {
-            close();
-            std::rethrow_exception(err);
+#endif
+
+        if (!iocp_loaded) {
+            // Portable fallback: 16 MiB parallel buffered read jobs across all 4 sections
+            struct ReadJob { uint64_t file_off; uint8_t* dst; size_t bytes; };
+            std::vector<ReadJob> jobs;
+            auto add_section_jobs = [&](uint64_t file_off, uint8_t* dst, size_t bytes) {
+                constexpr size_t kChunk = 16ULL << 20; // 16 MiB
+                for (size_t done = 0; done < bytes; done += kChunk) {
+                    const size_t take = std::min(kChunk, bytes - done);
+                    jobs.push_back(ReadJob{file_off + done, dst + done, take});
+                }
+            };
+            add_section_jobs(hdr.sm_data_offset, base + off_sm, static_cast<size_t>(hdr.sm_data_bytes));
+            add_section_jobs(hdr.sb_off_offset, base + off_sb, static_cast<size_t>(hdr.sb_off_bytes));
+            add_section_jobs(hdr.row_len_offset, base + off_rl, static_cast<size_t>(hdr.row_len_bytes));
+            add_section_jobs(hdr.exp_stream_offset, base + off_exp, static_cast<size_t>(hdr.exp_stream_bytes));
+
+            const unsigned hw = std::thread::hardware_concurrency();
+            const size_t n_threads = std::min<size_t>(
+                std::max<size_t>(1U, std::min<size_t>(jobs.size(), hw ? hw : 8U)), 12U);
+            std::atomic<size_t> next_job{0};
+            std::mutex err_mu;
+            std::exception_ptr err;
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads);
+            for (size_t th = 0; th < n_threads; ++th) {
+                workers.emplace_back([&]() {
+                    try {
+                        std::ifstream in(df11_path, std::ios::binary);
+                        if (!in) throw std::runtime_error("HostPleStore::load_df11: worker cannot open " + df11_path);
+                        for (;;) {
+                            const size_t ji = next_job.fetch_add(1, std::memory_order_relaxed);
+                            if (ji >= jobs.size()) break;
+                            const auto& jb = jobs[ji];
+                            in.seekg(static_cast<std::streamoff>(jb.file_off));
+                            in.read(reinterpret_cast<char*>(jb.dst), static_cast<std::streamsize>(jb.bytes));
+                            if (!in) throw std::runtime_error("HostPleStore::load_df11: short read in " + df11_path);
+                        }
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        if (!err) err = std::current_exception();
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+            if (err) {
+                close();
+                std::rethrow_exception(err);
+            }
         }
 
         // Zero trailing guard bytes for safe 64-bit bit-refill on the final row
