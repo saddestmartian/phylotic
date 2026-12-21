@@ -1,9 +1,8 @@
-"""Phylotic simplified CLI: pull `.jane` models from HF, launch presets + live dashboard, or convert HF checkpoints."""
+"""Phylotic simplified CLI: pull `.jane` models from HF, launch multi-model presets + live cockpit, bench, or convert."""
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import statistics
 import subprocess
@@ -11,11 +10,322 @@ import sys
 import time
 import urllib.request
 import webbrowser
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 DEFAULT_MODEL_REPO = "saddestmartian/Qwen4-35B-A3B-MDD"
 DEFAULT_DRAFTER_REPO = "saddestmartian/Qwen4-35B-A3B-MDD-DMTP"
 DEFAULT_CACHE = Path.home() / ".cache" / "phylotic" / "models"
+
+
+@dataclass(frozen=True)
+class ModelVariantSpec:
+    repo_id: str
+    model_file: str
+    drafter_repo: str = ""
+    drafter_file: str = ""
+    drafter_file_1m: str = ""
+    ple_file: str = ""
+    ple_kind: str = ""  # "df11" (--ple-df11) or "ng3" (--ple-file) or ""
+    tokenizer_file: str = "tokenizer.json"
+
+
+@dataclass(frozen=True)
+class ModelPresetSpec:
+    key: str
+    display_name: str
+    arch_family: str
+    quant_recipe: str
+    aliases: tuple[str, ...]
+    variants: dict[str, ModelVariantSpec]
+    ctx_32gb: int
+    ctx_1m: int
+    ctx_24gb: int
+    supports_sam: bool = True
+    sam_max_k: int = 63
+    drafter_label: str = "Tree-DFlash2"
+    kv_32gb: str = "k8v8"
+    kv_1m: str = "k4v4"
+    kv_24gb: str = "k4v4"
+    prefill_chunk_24gb: int = 4096
+    extra_notes: str = ""
+
+
+MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
+    "qwen4": ModelPresetSpec(
+        key="qwen4",
+        display_name="Qwen4-35B-A3B-MDD",
+        arch_family="qwen4_exp",
+        quant_recipe="NVFP4 + FP8 + DF11 PLE",
+        aliases=("qwen4", "qwen4-35b", "qwen4-35b-a3b", "qwen4-35b-a3b-mdd"),
+        variants={
+            "default": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen4-35B-A3B-MDD",
+                model_file="qwen4-35b-a3b-mdd.jane",
+                drafter_repo="saddestmartian/Qwen4-35B-A3B-MDD-DMTP",
+                drafter_file="qwen4-35b-a3b-mdd-dmtp-b16-joint-longctx.jane",
+                drafter_file_1m="qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane",
+                ple_file="qwen4-35b-a3b-mdd-ple-df11.bin",
+                ple_kind="df11",
+                tokenizer_file="tokenizer.json",
+            ),
+            "uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen4-35B-A3B-MDD",
+                model_file="qwen4-35b-a3b-mdd.jane",
+                drafter_repo="saddestmartian/Qwen4-35B-A3B-MDD-DMTP",
+                drafter_file="qwen4-35b-a3b-mdd-dmtp-b16-joint-longctx.jane",
+                drafter_file_1m="qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane",
+                ple_file="qwen4-35b-a3b-mdd-ple-df11.bin",
+                ple_kind="df11",
+                tokenizer_file="tokenizer.json",
+            ),
+        },
+        ctx_32gb=524288,
+        ctx_1m=1064960,
+        ctx_24gb=262144,
+        supports_sam=True,
+        sam_max_k=63,
+        drafter_label="5L DMTP B=16",
+        extra_notes="512K K8V8 (32GB) / 1M K4V4 (--preset 1m) / 256K K4V4 (--24gb)",
+    ),
+    "muse-glimmer": ModelPresetSpec(
+        key="muse-glimmer",
+        display_name="Muse-Glimmer-1.5-30B",
+        arch_family="dense_hybrid",
+        quant_recipe="NVFP4-UE4M3-G16 + Tree-DFlash2",
+        aliases=("muse-glimmer", "muse", "muse-glimmer-30b", "muse-glimmer-1.5-30b"),
+        variants={
+            "default": ModelVariantSpec(
+                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-Phylotic",
+                model_file="muse-glimmer-1.5-30b-nvfp4.jane",
+                drafter_file="muse-glimmer-1.5-30b-nvfp4-dflash2.jane",
+                tokenizer_file="tokenizer.json",
+            ),
+            "uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Muse-Glimmer-1.5-30B-Uncensored-Phylotic",
+                model_file="muse-glimmer-1.5-30b-uncensored-nvfp4.jane",
+                drafter_file="muse-glimmer-1.5-30b-nvfp4-dflash2.jane",
+                tokenizer_file="tokenizer.json",
+            ),
+        },
+        ctx_32gb=524288,
+        ctx_1m=1048576,
+        ctx_24gb=262144,
+        supports_sam=True,
+        sam_max_k=63,
+        drafter_label="Tree-DFlash2",
+        extra_notes="SWA-BF16 + Global-K8V8 (32GB) / 1M Global-K4V4 / 24GB laptop preset",
+    ),
+    "mistral5-nano": ModelPresetSpec(
+        key="mistral5-nano",
+        display_name="Mistral-5-Nano-95B-A7B",
+        arch_family="nemochonk_latent_moe",
+        quant_recipe="EXL3 mul1 + Tree-DFlash2",
+        aliases=("mistral5-nano", "mistral5", "nemochonk", "nemochonk-nano", "nano"),
+        variants={
+            "default": ModelVariantSpec(
+                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-Phylotic",
+                model_file="mistral5-nano-95b-exl3.jane",
+                drafter_file="mistral5-nano-95b-dflash2.jane",
+                tokenizer_file="tekken.json",
+            ),
+            "uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-Uncensored-Phylotic",
+                model_file="mistral5-nano-95b-uncensored-exl3.jane",
+                drafter_file="mistral5-nano-95b-dflash2.jane",
+                tokenizer_file="tekken.json",
+            ),
+            "h2-uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Mistral-5-Nano-95B-A7B-H2-Uncensored-Phylotic",
+                model_file="mistral5-nano-95b-h2-uncensored-exl3.jane",
+                drafter_file="mistral5-nano-95b-dflash2.jane",
+                tokenizer_file="tekken.json",
+            ),
+        },
+        ctx_32gb=65536,
+        ctx_1m=1048576,
+        ctx_24gb=65536,
+        supports_sam=True,
+        sam_max_k=63,
+        drafter_label="Tree-DFlash2",
+        extra_notes="95B-A7B EXL3 Latent-MoE + Tekken tokenizer + Tree-DFlash2",
+    ),
+    "flash-next": ModelPresetSpec(
+        key="flash-next",
+        display_name="Qwen3.8-Flash-Next-125B-EXL3",
+        arch_family="flash_next_exl3",
+        quant_recipe="EXL3 mul1 + ng3 NVMe PLE + Tree-DFlash2",
+        aliases=("flash-next", "flash_next", "flash-next-125b", "qwen3.8-flash-next"),
+        variants={
+            "default": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-Phylotic",
+                model_file="flash-next-125b-exl3.jane",
+                drafter_file="flash-next-125b-dflash2.jane",
+                ple_file="flash-next-125b-ng3.ple",
+                ple_kind="ng3",
+                tokenizer_file="tokenizer.json",
+            ),
+            "uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-Uncensored-Phylotic",
+                model_file="flash-next-125b-uncensored-exl3.jane",
+                drafter_file="flash-next-125b-dflash2.jane",
+                ple_file="flash-next-125b-ng3.ple",
+                ple_kind="ng3",
+                tokenizer_file="tokenizer.json",
+            ),
+            "h2-uncensored": ModelVariantSpec(
+                repo_id="saddestmartian/Qwen3.8-Flash-Next-125B-H2-Uncensored-Phylotic",
+                model_file="flash-next-125b-h2-uncensored-exl3.jane",
+                drafter_file="flash-next-125b-dflash2.jane",
+                ple_file="flash-next-125b-ng3.ple",
+                ple_kind="ng3",
+                tokenizer_file="tokenizer.json",
+            ),
+        },
+        ctx_32gb=131072,
+        ctx_1m=262144,
+        ctx_24gb=32768,
+        supports_sam=True,
+        sam_max_k=63,
+        drafter_label="Tree-DFlash2",
+        extra_notes="125B EXL3 + Direct NVMe ng3 PLE + Tree-DFlash2 + SAM K=63",
+    ),
+}
+
+_ALIAS_TO_KEY: dict[str, str] = {}
+for _k, _spec in MODEL_REGISTRY.items():
+    for _a in _spec.aliases:
+        _ALIAS_TO_KEY[_a.lower()] = _k
+
+
+def resolve_model_preset(name: str, variant: str = "default") -> tuple[ModelPresetSpec, ModelVariantSpec, str]:
+    norm = (name or "qwen4").strip().lower()
+    if norm not in _ALIAS_TO_KEY:
+        valid = ", ".join(MODEL_REGISTRY.keys())
+        raise ValueError(f"Unknown model preset '{name}'. Supported presets: {valid}")
+    spec = MODEL_REGISTRY[_ALIAS_TO_KEY[norm]]
+    var_norm = (variant or "default").strip().lower()
+    if var_norm not in spec.variants:
+        valid_v = ", ".join(spec.variants.keys())
+        raise ValueError(f"Unknown variant '{variant}' for preset '{spec.key}'. Available variants: {valid_v}")
+    return spec, spec.variants[var_norm], var_norm
+
+
+def _is_drafter_name(name: str) -> bool:
+    low = name.lower()
+    return any(tok in low for tok in ("dflash2", "dmtp", "drafter", "assistant", "solospec"))
+
+
+def _search_dirs_for_preset(base_dir: Path, preset_key: str) -> list[Path]:
+    dirs: list[Path] = []
+    sub = base_dir / preset_key
+    if sub.exists() and sub.is_dir():
+        dirs.append(sub)
+    if base_dir.exists() and base_dir.is_dir():
+        dirs.append(base_dir)
+        for child in sorted(base_dir.iterdir()):
+            if child.is_dir() and child not in dirs:
+                low = child.name.lower()
+                if preset_key.replace("-", "") in low.replace("-", "").replace("_", "") or (
+                    preset_key == "mistral5-nano" and ("nemo" in low or "mistral" in low)
+                ) or (preset_key == "qwen4" and "qwen4" in low):
+                    dirs.append(child)
+    return dirs or [sub, base_dir]
+
+
+def resolve_local_artifacts(
+    base_dir: Path,
+    spec: ModelPresetSpec,
+    var: ModelVariantSpec,
+    tier: str = "32gb",
+) -> dict[str, str]:
+    """Auto-resolve local .jane, drafter, PLE, and tokenizer paths in base_dir or base_dir/<preset>."""
+    search_dirs = _search_dirs_for_preset(base_dir, spec.key)
+    preferred_dir = base_dir / spec.key if (base_dir / spec.key).is_dir() else base_dir
+
+    def find_exact(filename: str) -> Path | None:
+        if not filename:
+            return None
+        for d in search_dirs:
+            cand = d / filename
+            if cand.exists() and cand.is_file():
+                return cand
+        return None
+
+    # 1. Target .jane
+    model_p = find_exact(var.model_file)
+    if model_p is None:
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for cand in sorted(d.glob("*.jane")):
+                if _is_drafter_name(cand.name):
+                    continue
+                low = cand.name.lower()
+                if spec.key == "qwen4" and "qwen4" in low:
+                    model_p = cand; break
+                if spec.key == "muse-glimmer" and "muse" in low:
+                    model_p = cand; break
+                if spec.key == "mistral5-nano" and ("mistral" in low or "nemo" in low):
+                    model_p = cand; break
+                if spec.key == "flash-next" and "flash" in low:
+                    model_p = cand; break
+            if model_p is not None:
+                break
+
+    model_str = str(model_p) if model_p is not None else str(preferred_dir / var.model_file)
+    model_parent = model_p.parent if model_p is not None else preferred_dir
+    if model_parent not in search_dirs:
+        search_dirs = [model_parent] + search_dirs
+
+    # 2. Drafter .jane
+    drafter_fname = var.drafter_file_1m if (tier == "1m" and var.drafter_file_1m) else var.drafter_file
+    drafter_p = find_exact(drafter_fname)
+    if drafter_p is None and var.drafter_file and drafter_fname != var.drafter_file:
+        drafter_p = find_exact(var.drafter_file)
+    if drafter_p is None:
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            for cand in sorted(d.glob("*.jane")):
+                low = cand.name.lower()
+                if spec.key == "qwen4" and "dmtp" in low:
+                    drafter_p = cand; break
+                if spec.key != "qwen4" and ("dflash2" in low or "assistant" in low):
+                    drafter_p = cand; break
+            if drafter_p is not None:
+                break
+    drafter_str = str(drafter_p) if drafter_p is not None else (str(model_parent / drafter_fname) if drafter_fname else "")
+
+    # 3. PLE artifact (.bin DF11 or .ple ng3)
+    ple_p = find_exact(var.ple_file)
+    if ple_p is None and var.ple_kind:
+        pat = "*-ple-df11.bin" if var.ple_kind == "df11" else "*.ple"
+        for d in search_dirs:
+            if not d.is_dir():
+                continue
+            matches = sorted(d.glob(pat))
+            if matches:
+                ple_p = matches[0]
+                break
+    ple_str = str(ple_p) if ple_p is not None else (str(model_parent / var.ple_file) if var.ple_file else "")
+
+    # 4. Tokenizer (tekken.json preferred for mistral5-nano, else tokenizer.json)
+    tok_p = find_exact(var.tokenizer_file)
+    if tok_p is None and var.tokenizer_file != "tokenizer.json":
+        tok_p = find_exact("tokenizer.json")
+    tok_str = str(tok_p) if tok_p is not None else ""
+
+    return {
+        "model": model_str,
+        "drafter": drafter_str,
+        "drafter_exists": "1" if (drafter_p is not None) else "",
+        "ple": ple_str,
+        "ple_kind": var.ple_kind,
+        "ple_exists": "1" if (ple_p is not None) else "",
+        "tokenizer": tok_str,
+    }
 
 
 def find_binary(explicit: str = "") -> Path:
@@ -27,6 +337,8 @@ def find_binary(explicit: str = "") -> Path:
     for cand in (
         repo_root / "build" / "phylotic-server.exe",
         repo_root / "build" / "phylotic-server",
+        repo_root / "build_e" / "Release" / "phylotic-server.exe",
+        repo_root / "build_e" / "phylotic-server.exe",
     ):
         if cand.exists():
             return cand
@@ -39,36 +351,105 @@ def find_binary(explicit: str = "") -> Path:
     )
 
 
+def build_pull_plan(args: argparse.Namespace) -> dict[str, Any]:
+    spec, var, var_name = resolve_model_preset(getattr(args, "model", "qwen4"), getattr(args, "variant", "default"))
+    base_dir = Path(args.dir).expanduser().resolve()
+    # Keep default qwen4 backward-compatible with flat cache dir; isolate other presets into <dir>/<preset>
+    target_dir = base_dir if (spec.key == "qwen4" and var_name == "default" and not getattr(args, "model_explicit", False)) else (base_dir / spec.key)
+
+    model_repo = args.model_repo or var.repo_id
+    drafter_repo = args.drafter_repo or var.drafter_repo
+    allow_patterns: list[str] = [var.model_file, var.tokenizer_file, "tokenizer.json", "tekken.json", "config.json"]
+    if not args.no_drafter and var.drafter_file and not drafter_repo:
+        allow_patterns.append(var.drafter_file)
+    if not getattr(args, "no_ple", False) and var.ple_file:
+        allow_patterns.append(var.ple_file)
+
+    downloads: list[dict[str, Any]] = [
+        {
+            "role": "model",
+            "repo_id": model_repo,
+            "local_dir": str(target_dir),
+            "allow_patterns": sorted(set(p for p in allow_patterns if p)),
+        }
+    ]
+    if not args.no_drafter and drafter_repo:
+        downloads.append(
+            {
+                "role": "drafter",
+                "repo_id": drafter_repo,
+                "local_dir": str(target_dir),
+                "allow_patterns": None,
+            }
+        )
+    return {
+        "preset": spec.key,
+        "display_name": spec.display_name,
+        "variant": var_name,
+        "target_dir": str(target_dir),
+        "models_root": str(base_dir),
+        "downloads": downloads,
+    }
+
+
 def cmd_pull(args: argparse.Namespace) -> int:
+    if getattr(args, "list_models", False):
+        print("Available Phylotic model presets:")
+        for key, spec in MODEL_REGISTRY.items():
+            vars_str = ", ".join(spec.variants.keys())
+            print(f"  {key:15s}  {spec.display_name:28s}  [{spec.quant_recipe}]  variants: {vars_str}")
+            print(f"                   default repo: {spec.variants['default'].repo_id}")
+        return 0
+
+    try:
+        plan = build_pull_plan(args)
+    except ValueError as e:
+        print(f"[phylotic pull] Error: {e}", file=sys.stderr)
+        return 2
+
+    if getattr(args, "dry_run", False):
+        print(json.dumps(plan, indent=2))
+        return 0
+
     try:
         from huggingface_hub import snapshot_download
     except ImportError:
         print("Install huggingface_hub first: pip install 'phylotic[hf]' (or pip install huggingface_hub)", file=sys.stderr)
         return 1
 
-    out_dir = Path(args.dir).expanduser().resolve()
+    out_dir = Path(plan["target_dir"])
     out_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[phylotic] Downloading model from {args.model_repo} -> {out_dir} ...")
-    snapshot_download(repo_id=args.model_repo, local_dir=str(out_dir))
-    if not args.no_drafter:
-        print(f"[phylotic] Downloading 5L DMTP B=16 drafters from {args.drafter_repo} -> {out_dir} ...")
-        snapshot_download(repo_id=args.drafter_repo, local_dir=str(out_dir))
-    print(f"[phylotic] Ready! Start server + live dashboard with:\n  phylotic run --dir \"{out_dir}\" --preset 32gb --loop 1 --open-ui")
+    for dl in plan["downloads"]:
+        print(f"[phylotic] Downloading {dl['role']} ({plan['preset']}/{plan['variant']}) from {dl['repo_id']} -> {dl['local_dir']} ...")
+        kwargs: dict[str, Any] = {"repo_id": dl["repo_id"], "local_dir": dl["local_dir"]}
+        if dl.get("allow_patterns") and plan["preset"] != "qwen4":
+            kwargs["allow_patterns"] = dl["allow_patterns"]
+        snapshot_download(**kwargs)
+
+    print(
+        f"[phylotic] Ready! Start server + live cockpit with:\n"
+        f"  phylotic run --model-preset {plan['preset']} --dir \"{plan['models_root']}\" --open-ui"
+    )
     return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    exe = find_binary(args.bin)
+def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], ModelPresetSpec, str]:
+    tier = "24gb" if getattr(args, "preset_24gb", False) else args.preset
+    spec, var, _ = resolve_model_preset(getattr(args, "model_preset", "qwen4"), getattr(args, "variant", "default"))
     mdir = Path(args.dir).expanduser().resolve()
+    resolved = resolve_local_artifacts(mdir, spec, var, tier=tier)
 
-    model = args.model or str(mdir / "qwen4-35b-a3b-mdd.jane")
-    ple = args.ple_df11 or str(mdir / "qwen4-35b-a3b-mdd-ple-df11.bin")
-    drafter_name = (
-        "qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane"
-        if args.preset == "1m"
-        else "qwen4-35b-a3b-mdd-dmtp-b16-joint-longctx.jane"
-    )
-    drafter = args.drafter or ("" if args.no_drafter else str(mdir / drafter_name))
+    model = args.model or resolved["model"]
+    drafter = args.drafter or ("" if args.no_drafter else resolved["drafter"])
+    drafter_should_pass = bool(args.drafter) or (not args.no_drafter and bool(drafter) and Path(drafter).exists())
+
+    ple_df11 = args.ple_df11
+    ple_file = getattr(args, "ple_file", "")
+    if not ple_df11 and not ple_file and resolved["ple"]:
+        if resolved["ple_kind"] == "df11" and (Path(resolved["ple"]).exists() or spec.key == "qwen4"):
+            ple_df11 = resolved["ple"]
+        elif resolved["ple_kind"] == "ng3" and Path(resolved["ple"]).exists():
+            ple_file = resolved["ple"]
 
     loop_depth = 1 if args.loop_depth == 0 else args.loop_depth
     if loop_depth > 1 and not args.loop_dir:
@@ -78,9 +459,17 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         loop_depth = 1
 
-    cmd = [str(exe), "--model", model, "--ple-df11", ple, "--port", str(args.port), "--loop-depth", str(loop_depth)]
+    models_dir = getattr(args, "models_dir", "") or str(mdir)
+    cmd = [str(exe), "--model", model, "--models-dir", models_dir, "--port", str(args.port)]
+    if ple_df11:
+        cmd += ["--ple-df11", ple_df11]
+    elif ple_file:
+        cmd += ["--ple-file", ple_file]
+    if spec.key == "qwen4" or args.loop_dir:
+        cmd += ["--loop-depth", str(loop_depth)]
     if args.loop_dir:
         cmd += ["--loop-dir", args.loop_dir]
+
     if args.temperature is not None:
         cmd += ["--temperature", str(args.temperature)]
     if args.top_p is not None:
@@ -93,22 +482,45 @@ def cmd_run(args: argparse.Namespace) -> int:
         cmd += ["--frequency-penalty", str(args.frequency_penalty)]
     if args.repetition_penalty is not None:
         cmd += ["--repetition-penalty", str(args.repetition_penalty)]
-    if drafter and Path(drafter).exists():
+
+    if drafter_should_pass:
         cmd += ["--drafter", drafter]
 
-    if args.preset == "32gb":
-        cmd += ["--max-ctx", str(args.max_ctx or 524288)]
-    elif args.preset == "1m":
-        cmd += ["--k4v4-only-kv", "--max-ctx", str(args.max_ctx or 1064960)]
-    elif args.preset == "24gb":
-        cmd += ["--k4v4-only-kv", "--prefill-chunk", "4096", "--max-ctx", str(args.max_ctx or 262144)]
+    if getattr(args, "no_sam", False):
+        cmd += ["--no-sam"]
+    elif spec.supports_sam:
+        sam_k = getattr(args, "sam_max_k", 0) or spec.sam_max_k
+        cmd += ["--sam-max-k", str(sam_k)]
 
-    if args.tokenizer:
-        cmd += ["--tokenizer", args.tokenizer]
+    if tier == "32gb":
+        cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_32gb)]
+    elif tier == "1m":
+        cmd += ["--k4v4-only-kv", "--max-ctx", str(args.max_ctx or spec.ctx_1m)]
+    elif tier == "24gb":
+        cmd += ["--k4v4-only-kv", "--prefill-chunk", str(spec.prefill_chunk_24gb), "--max-ctx", str(args.max_ctx or spec.ctx_24gb)]
+
+    tok = args.tokenizer or resolved["tokenizer"]
+    if tok:
+        cmd += ["--tokenizer", tok]
+
+    return cmd, spec, tier
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    try:
+        exe = Path(args.bin) if (getattr(args, "dry_run", False) and args.bin) else (
+            Path("phylotic-server") if getattr(args, "dry_run", False) else find_binary(args.bin)
+        )
+        cmd, spec, tier = build_run_command(args, exe)
+    except (ValueError, FileNotFoundError) as e:
+        print(f"[phylotic run] Error: {e}", file=sys.stderr)
+        return 1
 
     url = f"http://127.0.0.1:{args.port}/"
-    print(f"[phylotic] Launching preset={args.preset} -> Dashboard: {url}")
+    print(f"[phylotic] Launching model={spec.key} ({spec.display_name}) tier={tier} -> Cockpit: {url}")
     print("[phylotic] Command:", " ".join(cmd))
+    if getattr(args, "dry_run", False):
+        return 0
 
     proc = subprocess.Popen(cmd)
     if args.open_ui:
@@ -179,12 +591,9 @@ def cmd_bench(args: argparse.Namespace) -> int:
         "Explain how CUDA warp-level matrix multiply-accumulate (WMMA / MMA PTX) maps fragments to lanes and how shared-memory bank conflicts are avoided with swizzling.",
     ]
 
-    # Warmup (DF11 PLE pages + CUDA Graphs)
     _http_post_chat(url, prompts[0], 64, 0.0, 42, think=True)
+    results: dict[str, Any] = {"url": url, "tier": args.tier, "health": health}
 
-    results: dict = {"url": url, "tier": args.tier, "health": health}
-
-    # 1) Short 1K Decode (T=0.0 + T=1.0)
     for label, temp in [("1K T=0.0 (Det)", 0.0), ("1K T=1.0 (Stoch)", 1.0)]:
         tps, emits, msrs = [], [], []
         for i, p in enumerate(prompts):
@@ -206,7 +615,6 @@ def cmd_bench(args: argparse.Namespace) -> int:
             flush=True,
         )
 
-    # 2) Cold -> Warm Prefix Reuse TTFT Check
     warm_prompt = _build_code_haystack(
         18000, [(0.50, "PHYLOTIC-WARM-4201")],
         "Reply with ONLY the exact IMPORTANT_SECRET_PASSCODE_50 above."
@@ -227,7 +635,6 @@ def cmd_bench(args: argparse.Namespace) -> int:
         flush=True,
     )
 
-    # 3) Optional Long-Context Tiers (64K / 256K / 512K / 1M)
     tier_specs = []
     if args.tier in ("64k", "full"):
         tier_specs.append(("64K", 185000, [(0.52, "PHYLOTIC-64K-7913")]))
@@ -289,27 +696,48 @@ def cmd_convert(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="phylotic", description="Phylotic Blackwell CUDA Inference CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_pull = sub.add_parser("pull", help="Download .jane flagship weights & DMTP drafters from Hugging Face")
-    p_pull.add_argument("--model-repo", default=DEFAULT_MODEL_REPO)
-    p_pull.add_argument("--drafter-repo", default=DEFAULT_DRAFTER_REPO)
-    p_pull.add_argument("--dir", default=str(DEFAULT_CACHE))
-    p_pull.add_argument("--no-drafter", action="store_true")
+    p_pull = sub.add_parser("pull", help="Download .jane model packs, drafters & PLE artifacts from Hugging Face")
+    p_pull.add_argument(
+        "model",
+        nargs="?",
+        default=None,
+        help="Model preset to pull: qwen4 | muse-glimmer | mistral5-nano | flash-next (default: qwen4)",
+    )
+    p_pull.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, h2-uncensored)")
+    p_pull.add_argument("--model-repo", default="", help="Optional override Hugging Face repo ID for target weights")
+    p_pull.add_argument("--drafter-repo", default="", help="Optional override Hugging Face repo ID for drafter weights")
+    p_pull.add_argument("--dir", default=str(DEFAULT_CACHE), help="Target models root directory")
+    p_pull.add_argument("--no-drafter", action="store_true", help="Skip downloading companion speculative drafter")
+    p_pull.add_argument("--no-ple", action="store_true", help="Skip downloading companion PLE artifact")
+    p_pull.add_argument("--list", dest="list_models", action="store_true", help="List supported model presets and variants")
+    p_pull.add_argument("--dry-run", action="store_true", help="Print resolved download plan JSON without downloading")
     p_pull.set_defaults(func=cmd_pull)
 
     p_run = sub.add_parser("run", help="Launch Phylotic server + live localhost telemetry cockpit")
-    p_run.add_argument("--preset", choices=["32gb", "1m", "24gb"], default="32gb")
-    p_run.add_argument("--dir", default=str(DEFAULT_CACHE))
+    p_run.add_argument(
+        "--model-preset",
+        default="qwen4",
+        help="Model preset: qwen4 | muse-glimmer | mistral5-nano | flash-next (auto-resolves .jane, drafter, PLE, tokenizer)",
+    )
+    p_run.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, h2-uncensored)")
+    p_run.add_argument("--preset", choices=["32gb", "1m", "24gb"], default="32gb", help="Memory/context tier preset")
+    p_run.add_argument("--24gb", dest="preset_24gb", action="store_true", help="24 GB laptop preset (K4V4 KV + 4096 prefill chunk + 256K ctx for Muse/Qwen4)")
+    p_run.add_argument("--dir", default=str(DEFAULT_CACHE), help="Models root directory (also passed as --models-dir for cockpit switcher)")
+    p_run.add_argument("--models-dir", default="", help="Explicit --models-dir override for Web Cockpit model catalog")
     p_run.add_argument("--model", default="")
     p_run.add_argument("--ple-df11", default="")
+    p_run.add_argument("--ple-file", default="")
     p_run.add_argument("--drafter", default="")
     p_run.add_argument("--no-drafter", action="store_true")
+    p_run.add_argument("--sam-max-k", type=int, default=0, help="SAM K-limit override (default: 63 for supported presets)")
+    p_run.add_argument("--no-sam", action="store_true", help="Disable SAM code-edit speculation")
     p_run.add_argument("--tokenizer", default="")
     p_run.add_argument("--port", type=int, default=8099)
-    p_run.add_argument("--loop", "--loop-depth", dest="loop_depth", type=int, choices=[0, 1, 2, 3], default=1, help="Forward passes: 1 (default single-pass; 0 alias), 2 (Loop-2 w/ --loop-dir), 3 (Loop-3 w/ --loop-dir)")
+    p_run.add_argument("--loop", "--loop-depth", dest="loop_depth", type=int, choices=[0, 1, 2, 3], default=1, help="Forward passes: 1 (default single-pass; 0 alias), 2/3 w/ --loop-dir")
     p_run.add_argument("--loop-dir", default="", help="Optional path to LoopAdapter checkpoint directory (required for --loop-depth 2 or 3)")
     p_run.add_argument("--temperature", type=float, default=None, help="Provider default sampling temperature (default: 0.70)")
     p_run.add_argument("--top-p", type=float, default=None, help="Provider default top_p (default: 0.95)")
@@ -319,6 +747,7 @@ def main() -> int:
     p_run.add_argument("--repetition-penalty", type=float, default=None, help="Provider default repetition_penalty (default: 1.0 = off)")
     p_run.add_argument("--max-ctx", type=int, default=0)
     p_run.add_argument("--bin", default="")
+    p_run.add_argument("--dry-run", action="store_true", help="Print resolved phylotic-server command without launching")
     p_run.add_argument("--open-ui", action="store_true", help="Open http://127.0.0.1:<port>/ in browser")
     p_run.set_defaults(func=cmd_run)
 
@@ -338,8 +767,16 @@ def main() -> int:
     p_conv.add_argument("--top-k", type=int, default=8)
     p_conv.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     p_conv.set_defaults(func=cmd_convert)
+    return ap
 
-    args = ap.parse_args()
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.cmd == "pull":
+        args.model_explicit = args.model is not None
+        if args.model is None:
+            args.model = "qwen4"
     return int(args.func(args))
 
 

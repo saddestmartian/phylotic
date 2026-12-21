@@ -1,10 +1,13 @@
 #pragma once
 // Embedded Zero-Dependency Real-Time Telemetry Cockpit for Phylotic (`GET /`)
 // Served directly by the single phylotic binary at http://127.0.0.1:<port>/
+// Split into constexpr parts to stay well below MSVC's 64 KiB single-string-literal limit (C2026).
+
+#include <cstddef>
 
 namespace optc {
 
-static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE html>
+static constexpr const char* kPhyloticDashboardHtmlPart0 = R"PHYLOTIC_P0(<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
@@ -13,6 +16,7 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
 <style>
   :root {
     --bg: #070a10;
+    --navy: #080d1a;
     --panel: #0e1420;
     --panel2: #121a2a;
     --border: #1e2a42;
@@ -30,19 +34,52 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     background: radial-gradient(circle at 20% 0%, #0f1b33 0%, var(--bg) 55%);
     color: var(--text);
     min-height: 100vh;
-    padding: 20px 24px 40px;
+    padding: 18px 24px 40px;
   }
-  .wrap { max-width: 1360px; margin: 0 auto; }
+  .wrap { max-width: 1380px; margin: 0 auto; }
   header {
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 14px; padding-bottom: 18px; border-bottom: 1px solid var(--border); margin-bottom: 20px;
+    display: flex; flex-direction: column; gap: 12px;
+    padding-bottom: 16px; border-bottom: 1px solid var(--border); margin-bottom: 18px;
   }
+  .hdr-top {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px;
+  }
+  .hdr-actions {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    background: rgba(14, 20, 32, 0.85); border: 1px solid var(--border); border-radius: 12px;
+    padding: 9px 12px;
+  }
+  .model-ctrl { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1 1 380px; }
+  .ctrl-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .07em; color: var(--muted); font-weight: 600; }
+  select.model-select {
+    background: #080d1a; color: var(--text); border: 1px solid #2b3f63; border-radius: 8px;
+    padding: 7px 10px; font-size: 12px; font-weight: 600; min-width: 240px; max-width: 420px;
+    cursor: pointer; outline: none;
+  }
+  select.model-select:focus { border-color: var(--accent); }
+  .cta-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .switch-prog-wrap, .bench-prog-wrap {
+    display: none; align-items: center; gap: 10px; width: 100%;
+    padding-top: 6px; border-top: 1px solid rgba(30, 42, 66, 0.7);
+    font-size: 11.5px; color: var(--accent); font-variant-numeric: tabular-nums;
+  }
+  .switch-prog-wrap.visible, .bench-prog-wrap.visible { display: flex; }
+  .prog-track {
+    flex: 1 1 180px; height: 6px; background: #1a2438; border-radius: 99px; overflow: hidden;
+  }
+  .prog-fill {
+    height: 100%; width: 0%; transition: width .22s ease;
+    background: linear-gradient(90deg, var(--accent), var(--green));
+  }
+  .prog-fill.err { background: var(--rose); }
+
   .brand { display: flex; align-items: center; gap: 12px; }
   .dot {
     width: 12px; height: 12px; border-radius: 50%; background: var(--green);
     box-shadow: 0 0 12px var(--green);
   }
   .dot.busy { background: var(--accent); box-shadow: 0 0 16px var(--accent); animation: pulse 0.8s infinite alternate; }
+  .dot.switching { background: var(--amber); box-shadow: 0 0 16px var(--amber); animation: pulse 0.55s infinite alternate; }
   @keyframes pulse { from { opacity: .55; transform: scale(.9); } to { opacity: 1; transform: scale(1.2); } }
   @keyframes livePing {
     0% { transform: translate(-50%, -50%) scale(0.75); opacity: 0.9; }
@@ -53,7 +90,7 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
   .pills { display: flex; flex-wrap: wrap; gap: 8px; }
   .pill {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 999px;
-    padding: 5px 12px; font-size: 12px; color: var(--muted);
+    padding: 5px 11px; font-size: 12px; color: var(--muted);
     display: inline-flex; align-items: center; gap: 5px;
   }
   .pill strong { color: var(--text); font-weight: 600; }
@@ -102,7 +139,6 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     border-color: rgba(138, 155, 184, 0.18);
   }
 
-  /* Speculative Mix Ribbon */
   .spec-ribbon {
     display: flex; gap: 2px; height: 6px; background: #1a2438;
     border-radius: 99px; overflow: hidden; margin-top: 9px;
@@ -141,7 +177,6 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; gap: 8px;
   }
 
-  /* Interactive Sparkline Wrapper */
   .spark-wrap {
     position: relative; width: 100%; height: 128px; cursor: crosshair; user-select: none;
   }
@@ -184,10 +219,9 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     border-radius: 10px; padding: 10px 12px;
   }
   .claim .c-name { font-size: 11px; color: var(--muted); }
-  .claim .c-ref { font-size: 16px; font-weight: 700; color: var(--green); margin-top: 3px; }
+  .claim .c-ref { font-size: 15px; font-weight: 700; color: var(--green); margin-top: 3px; }
   .claim .c-live { font-size: 11px; color: var(--accent); margin-top: 2px; font-variant-numeric: tabular-nums; }
 
-  /* Preset Pill Bar */
   .preset-bar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 8px;
   }
@@ -197,7 +231,7 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     border-radius: 999px; padding: 4px 10px; font-size: 11px; font-weight: 600;
     cursor: pointer; transition: all .15s ease;
   }
-  .preset-pill:hover { color: var(--text); border-color: var(--accent); background: #1a2944; }
+  .preset-pill:hover:not(:disabled) { color: var(--text); border-color: var(--accent); background: #1a2944; }
   .preset-pill.active {
     color: #fff; border-color: var(--accent);
     background: linear-gradient(90deg, rgba(56, 189, 248, 0.24), rgba(167, 139, 250, 0.22));
@@ -210,13 +244,19 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
   .console-controls { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
   button {
     background: #17233a; color: var(--text); border: 1px solid #2b3f63;
-    border-radius: 8px; padding: 8px 13px; font-size: 12px; font-weight: 600;
+    border-radius: 8px; padding: 7px 12px; font-size: 12px; font-weight: 600;
     cursor: pointer; transition: all .15s ease;
   }
-  button:hover { background: #1f3152; border-color: var(--accent); }
+  button:hover:not(:disabled) { background: #1f3152; border-color: var(--accent); }
   button.primary { background: linear-gradient(90deg, #0284c7, #6366f1); border-color: transparent; }
-  button.primary:hover { filter: brightness(1.12); }
-  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.primary:hover:not(:disabled) { filter: brightness(1.12); }
+  button.emerald {
+    background: linear-gradient(90deg, #059669, #0284c7); border-color: transparent; color: #fff;
+  }
+  button.emerald:hover:not(:disabled) { filter: brightness(1.12); }
+  button.ghost { background: transparent; border-color: #2b3f63; color: var(--muted); }
+  button.ghost:hover:not(:disabled) { color: var(--text); border-color: var(--rose); background: rgba(251, 113, 133, 0.08); }
+  button:disabled { opacity: .42; cursor: not-allowed; }
   textarea {
     width: 100%; background: #080d16; color: var(--text); border: 1px solid var(--border);
     border-radius: 10px; padding: 10px 12px; font-size: 13px; font-family: inherit;
@@ -246,22 +286,77 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
     background: linear-gradient(90deg, rgba(52, 211, 153, 0.22), rgba(251, 191, 36, 0.24));
     color: #fde68a; border: 1px solid rgba(251, 191, 36, 0.55); vertical-align: middle;
   }
+
+  /* Share Perf Modal */
+  .modal-backdrop {
+    position: fixed; inset: 0; z-index: 100; display: none;
+    align-items: center; justify-content: center; padding: 20px;
+    background: rgba(3, 6, 14, 0.82); backdrop-filter: blur(8px);
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 100%; max-width: 960px; background: #0c1220; border: 1px solid #2b3f63;
+    border-radius: 16px; padding: 18px 20px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+  }
+  .modal-hdr {
+    display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;
+  }
+  .modal-title { font-size: 15px; font-weight: 700; color: var(--text); }
+  .canvas-frame {
+    width: 100%; border-radius: 12px; overflow: hidden; border: 1px solid #243554;
+    background: #080d1a; margin-bottom: 12px;
+  }
+  .canvas-frame canvas { width: 100%; height: auto; display: block; }
+  .share-text-preview {
+    width: 100%; background: #06090f; color: #b9d3fa; border: 1px solid var(--border);
+    border-radius: 8px; padding: 9px 11px; font-size: 11.5px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    resize: none; min-height: 74px; margin-bottom: 12px;
+  }
+  .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 </style>
 </head>
-<body>
+)PHYLOTIC_P0";
+
+static constexpr const char* kPhyloticDashboardHtmlPart1 = R"PHYLOTIC_P1(<body>
 <div class="wrap">
   <header>
-    <div class="brand">
-      <div id="statusDot" class="dot"></div>
-      <h1>PHYLOTIC <span>Live Blackwell sm_120a Telemetry Cockpit</span></h1>
+    <div class="hdr-top">
+      <div class="brand">
+        <div id="statusDot" class="dot"></div>
+        <h1>PHYLOTIC <span>Live Blackwell sm_120a Telemetry Cockpit</span></h1>
+      </div>
+      <div class="pills">
+        <div class="pill">GPU <strong id="pGpu">RTX 5090</strong></div>
+        <div class="pill">Model <strong id="pModel">Qwen4-35B-A3B-MDD</strong><span class="jane-badge">.jane</span></div>
+        <div class="pill">Drafter <strong id="pDrafter">—</strong></div>
+        <div class="pill">KV <strong id="pKv">K8V8</strong></div>
+        <div class="pill">Loop <strong id="pLoop">L1</strong></div>
+        <div class="pill">Max Ctx <strong id="pMaxCtx">—</strong></div>
+      </div>
     </div>
-    <div class="pills">
-      <div class="pill">GPU <strong id="pGpu">RTX 5090</strong></div>
-      <div class="pill">Model <strong id="pModel">Qwen4-35B-A3B-MDD</strong><span class="jane-badge">.jane</span></div>
-      <div class="pill">Drafter <strong id="pDrafter">—</strong></div>
-      <div class="pill">KV <strong id="pKv">K8V8</strong></div>
-      <div class="pill">Loop <strong id="pLoop">L1</strong></div>
-      <div class="pill">Max Ctx <strong id="pMaxCtx">—</strong></div>
+
+    <div class="hdr-actions">
+      <div class="model-ctrl">
+        <span class="ctrl-lbl">Model</span>
+        <select id="modelSelect" class="model-select" onchange="onModelSelectChange()" title="Select a local .jane model from --models-dir"></select>
+        <button id="btnSwitchModel" onclick="triggerModelSwitch()" disabled>Switch Model</button>
+      </div>
+      <div class="cta-group">
+        <button id="btnFastBench" class="emerald" onclick="runFastBenchmark()" title="Run standardized ~10-15s benchmark (Cold PP, Warm TTFT, T=0/T=1 Decode, SAM)">Run Fast Benchmark</button>
+        <button id="btnSharePerf" class="primary" onclick="openShareModal()" disabled title="Run Fast Benchmark first">Share Perf</button>
+        <button id="btnClearMetrics" class="ghost" onclick="resetTelemetryMetrics()" title="Clear rolling telemetry medians, sparklines, counters, and history (keeps GPU weights)">Clear</button>
+      </div>
+      <div id="switchProgWrap" class="switch-prog-wrap">
+        <span id="switchProgLabel">Switching model...</span>
+        <div class="prog-track"><div id="switchProgFill" class="prog-fill"></div></div>
+        <span id="switchProgPct">0%</span>
+      </div>
+      <div id="benchProgWrap" class="bench-prog-wrap">
+        <span id="benchProgLabel">Fast Benchmark...</span>
+        <div class="prog-track"><div id="benchProgFill" class="prog-fill"></div></div>
+        <span id="benchProgPct">0/5</span>
+      </div>
     </div>
   </header>
 
@@ -280,7 +375,7 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
       <div class="kpi-label">Round Time / Spec Mix</div>
       <div id="kMsr" class="kpi-val amber">—</div>
       <div id="kMsrSub" class="kpi-sub">emit/r: — · rounds: 0</div>
-      <div class="spec-ribbon" title="Speculative round breakdown (5L DMTP vs SAM K=63 vs T1 tail)">
+      <div class="spec-ribbon" title="Speculative round breakdown (Drafter vs SAM K=63 vs T1 tail)">
         <div id="segDmtp" class="spec-seg dmtp"></div>
         <div id="segSam" class="spec-seg sam"></div>
         <div id="segT1" class="spec-seg t1"></div>
@@ -348,28 +443,28 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
 
     <div class="card">
       <div class="section-title">
-        <span>Verified RTX 5090 Claims vs Live Session</span>
+        <span id="claimsTitle">Verified RTX 5090 Claims vs Live Session</span>
         <span class="tag">EXACT SPEC TVD=0</span>
       </div>
       <div class="claims">
         <div class="claim">
-          <div class="c-name">Uncached DMTP Decode (1K)</div>
-          <div class="c-ref">1,053 mean · 1,439 peak</div>
+          <div id="clNameDecode" class="c-name">Uncached Spec Decode (1K)</div>
+          <div id="clRefDecode" class="c-ref">1,058–1,213 · 1,464 peak</div>
           <div id="clDecode" class="c-live">Live peak: —</div>
         </div>
         <div class="claim">
-          <div class="c-name">Cold Prefill (64K / 1M)</div>
-          <div class="c-ref">61.2K / 47.2K pp/s</div>
+          <div id="clNamePrefill" class="c-name">Cold Prefill (64K / 1M)</div>
+          <div id="clRefPrefill" class="c-ref">63.6K / 53.5K pp/s</div>
           <div id="clPrefill" class="c-live">Live peak: —</div>
         </div>
         <div class="claim">
-          <div class="c-name">Round Time (1K / 64K / 512K)</div>
-          <div class="c-ref">4.64 / 4.87 / 5.39 ms/r</div>
+          <div id="clNameMsr" class="c-name">Round Time (1K / 64K / 1M)</div>
+          <div id="clRefMsr" class="c-ref">4.38 / 4.75 / 4.76 ms/r</div>
           <div id="clMsr" class="c-live">Last round: —</div>
         </div>
         <div class="claim">
-          <div class="c-name">Warm Prefix TTFT (1K→1M)</div>
-          <div class="c-ref">5.2 – 7.8 ms</div>
+          <div id="clNameTtft" class="c-name">Warm Prefix TTFT</div>
+          <div id="clRefTtft" class="c-ref">4.3 – 7.3 ms</div>
           <div id="clTtft" class="c-live">Best warm: —</div>
         </div>
       </div>
@@ -386,7 +481,7 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
         <span class="preset-lbl">Presets:</span>
         <button type="button" class="preset-pill active" data-preset="math" onclick="applyPreset('math')">Math Recurrence</button>
         <button type="button" class="preset-pill" data-preset="gpqa" onclick="applyPreset('gpqa')">GPQA Physics</button>
-        <button type="button" class="preset-pill" data-preset="sam" onclick="applyPreset('sam')">Code Refactor (SAM)</button>
+        <button type="button" id="pillSam" class="preset-pill" data-preset="sam" onclick="applyPreset('sam')">Code Refactor (SAM)</button>
         <button type="button" class="preset-pill" data-preset="needle" onclick="applyPreset('needle')">Needle Haystack</button>
         <span id="promptMeta" class="preset-meta"></span>
       </div>
@@ -403,9 +498,9 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
         <button id="btnSendDef" onclick="runPrompt(0.7)">Stream (T=0.7)</button>
         <button id="btnSendStoch" onclick="runPrompt(1.0)">Stream (T=1.0)</button>
         <button id="btnWarm" onclick="runWarmTest()">Verify Warm TTFT (2x)</button>
-        <button onclick="document.getElementById('outBox').textContent=''">Clear</button>
+        <button onclick="document.getElementById('outBox').textContent=''">Clear Output</button>
       </div>
-      <div id="outBox" class="out-box">Click "Stream Prompt" or send any OpenAI / Anthropic API request to watch live telemetry update in real time.</div>
+      <div id="outBox" class="out-box">Click "Stream Prompt" or "Run Fast Benchmark" to verify live telemetry in real time.</div>
     </div>
 
     <div class="card">
@@ -427,14 +522,76 @@ static constexpr const char* kPhyloticDashboardHtml = R"PHYLOTIC_HTML(<!DOCTYPE 
   </div>
 </div>
 
-<script>
+<!-- Branded Share Perf Modal -->
+<div id="shareModal" class="modal-backdrop" onclick="if(event.target===this) closeShareModal()">
+  <div class="modal-card">
+    <div class="modal-hdr">
+      <div class="modal-title">Phylotic Verified Performance Card (1200×630)</div>
+      <button class="ghost" onclick="closeShareModal()">Close</button>
+    </div>
+    <div class="canvas-frame">
+      <canvas id="shareCanvas" width="1200" height="630"></canvas>
+    </div>
+    <textarea id="shareTextPreview" class="share-text-preview" readonly></textarea>
+    <div class="modal-actions">
+      <button id="btnCopyShare" onclick="copyShareText()">Copy Share Text</button>
+      <button id="btnDownloadPng" class="emerald" onclick="downloadSharePng()">Download PNG</button>
+    </div>
+  </div>
+</div>
+)PHYLOTIC_P1";
+
+static constexpr const char* kPhyloticDashboardHtmlPart2 = R"PHYLOTIC_P2(<script>
 const $ = id => document.getElementById(id);
 let busy = false;
+let switchingModel = false;
+let benchRunning = false;
 let currentModelId = 'Qwen4-35B-A3B-MDD';
+let currentModelFamily = 'qwen4';
+let currentCaps = { supports_sam: true, supports_drafter: true, supports_k4v4: true, supports_thinking: true, max_ctx: 524288 };
+let lastTelemetry = null;
+let catalogModels = [];
+let activeCatalogKey = '';
+let verifiedBench = null;
 let activePreset = 'math';
 let activeTargetCtxK = 1;
 let sparkPts = [];
 let lastMouseX = null;
+
+const FAMILY_CLAIMS = {
+  qwen4: {
+    title: 'Qwen4-35B-A3B-MDD · RTX 5090 Claims vs Live',
+    decodeName: 'Uncached DMTP Decode (1K)', decodeRef: '1,058–1,213 · 1,464 peak',
+    ppName: 'Cold Prefill (64K / 1M)', ppRef: '63.6K / 53.5K pp/s',
+    msrName: 'Round Time (1K / 64K / 1M)', msrRef: '4.38 / 4.75 / 4.76 ms/r',
+    ttftName: 'Warm Prefix TTFT (1K→1M)', ttftRef: '4.3 – 7.3 ms',
+    draftLabel: '5L DMTP'
+  },
+  'muse-glimmer': {
+    title: 'Muse-Glimmer-1.5-30B · RTX 5090 Claims vs Live',
+    decodeName: 'Tree-DFlash2 Decode (1K)', decodeRef: '460–540 · 2.5K SAM',
+    ppName: 'Cold Prefill (NVFP4 TC)', ppRef: '36K–45K pp/s',
+    msrName: 'Round Time (Tree-DFlash2)', msrRef: '6.8 – 8.2 ms/r',
+    ttftName: 'Warm Prefix TTFT (SWA+Glob)', ttftRef: '5.5 – 12.0 ms',
+    draftLabel: 'Tree-DFlash2'
+  },
+  'mistral5-nano': {
+    title: 'Mistral-5-Nano-95B-A7B · RTX 5090 Claims vs Live',
+    decodeName: 'EXL3 + Tree-DFlash2 Decode', decodeRef: '220–320 tok/s',
+    ppName: 'Cold Prefill (EXL3 mul1)', ppRef: '12K–18K pp/s',
+    msrName: 'Round Time (95B EXL3)', msrRef: '12.5 – 16.0 ms/r',
+    ttftName: 'Warm Prefix TTFT', ttftRef: '8.0 – 18.0 ms',
+    draftLabel: 'Tree-DFlash2'
+  },
+  'flash-next': {
+    title: 'Qwen3.8-Flash-Next-125B · RTX 5090 Claims vs Live',
+    decodeName: 'EXL3 + Tree-DFlash2 / SAM', decodeRef: '150–240 · 2.0K SAM',
+    ppName: 'Cold Prefill (125B EXL3)', ppRef: '12.8K+ pp/s',
+    msrName: 'Round Time (125B + PLE)', msrRef: '16.5 – 21.0 ms/r',
+    ttftName: 'Warm Prefix TTFT', ttftRef: '10.0 – 22.0 ms',
+    draftLabel: 'Tree-DFlash2'
+  }
+};
 
 function medianOf(arr) {
   const vals = (arr || []).filter(v => isFinite(v) && v > 0).sort((a, b) => a - b);
@@ -454,6 +611,66 @@ function fmtK(n) {
   if (v >= 200000) return Math.round(v / 1000) + 'K';
   if (v >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
   return String(Math.round(v));
+}
+
+function invalidateVerifiedBench() {
+  verifiedBench = null;
+  updateShareButtonState();
+}
+
+function updateShareButtonState() {
+  const btn = $('btnSharePerf');
+  const ready = !!(verifiedBench && verifiedBench.model_id === currentModelId && !switchingModel && !benchRunning);
+  btn.disabled = !ready;
+  btn.title = ready
+    ? 'Open branded 1200x630 Phylotic Performance Card (PNG + Share Text)'
+    : 'Run Fast Benchmark first';
+}
+
+function updateActionLockState() {
+  const locked = busy || switchingModel || benchRunning;
+  $('btnSend').disabled = $('btnSendDef').disabled = $('btnSendStoch').disabled = $('btnWarm').disabled = locked;
+  $('btnFastBench').disabled = locked;
+  $('btnClearMetrics').disabled = switchingModel || benchRunning;
+  $('modelSelect').disabled = locked || catalogModels.length === 0;
+  onModelSelectChange();
+  updateShareButtonState();
+}
+
+function applyModelCapabilities(family, caps) {
+  currentModelFamily = family || 'qwen4';
+  if (caps) currentCaps = Object.assign({}, currentCaps, caps);
+  const fc = FAMILY_CLAIMS[currentModelFamily] || FAMILY_CLAIMS.qwen4;
+  $('claimsTitle').textContent = fc.title;
+  $('clNameDecode').textContent = fc.decodeName;
+  $('clRefDecode').textContent = fc.decodeRef;
+  $('clNamePrefill').textContent = fc.ppName;
+  $('clRefPrefill').textContent = fc.ppRef;
+  $('clNameMsr').textContent = fc.msrName;
+  $('clRefMsr').textContent = fc.msrRef;
+  $('clNameTtft').textContent = fc.ttftName;
+  $('clRefTtft').textContent = fc.ttftRef;
+
+  const pillSam = $('pillSam');
+  if (currentCaps.supports_sam === false) {
+    pillSam.textContent = 'Code Refactor';
+    pillSam.title = 'SAM K=63 not active on this model; runs standard code refactor';
+  } else {
+    pillSam.textContent = 'Code Refactor (SAM)';
+    pillSam.title = 'Exercises SAM K=63 verbatim code-edit speculation';
+  }
+
+  const maxCtx = Number(currentCaps.max_ctx || 0);
+  document.querySelectorAll('.ctx-pill[data-ctx]').forEach(btn => {
+    const k = Number(btn.dataset.ctx);
+    const fits = (maxCtx <= 0) || (k * 1024 <= maxCtx);
+    btn.disabled = !fits;
+    btn.title = fits ? `Target ~${k}K context` : `Exceeds active max_ctx (${maxCtx.toLocaleString()})`;
+  });
+  if (maxCtx > 0 && activeTargetCtxK * 1024 > maxCtx) {
+    activeTargetCtxK = 1;
+    renderPromptSelection();
+  }
 }
 
 const PRESETS = {
@@ -533,12 +750,12 @@ const PRESETS = {
   needle: () => ''
 };
 
-function buildSyntheticCodeContext(targetToks, embedNeedle = false) {
-  // ~340 tokens per synthetic CUDA module (~1070 chars); calibrated to hit 1K / 8K / 32K / 64K cleanly
+function buildSyntheticCodeContext(targetToks, embedNeedle = false, runNonce = '') {
   const totalMods = Math.max(1, Math.round(targetToks / 340));
   const needleMod = Math.floor(totalMods * 0.62);
   const ops = ['rmsnorm_q8', 'rope_interleaved', 'gdn_state_scan', 'qsa_flash_tile', 'moe_nvfp4_gemv', 'kv_quant_pack'];
   const chunks = [];
+  if (runNonce) chunks.push(`// bench_session_nonce: ${runNonce}\n`);
   for (let i = 0; i < totalMods; i++) {
     const id = String(i).padStart(3, '0');
     const op = ops[i % ops.length];
@@ -623,7 +840,10 @@ function renderPromptSelection() {
 function applyPreset(name) {
   if (!PRESETS[name]) return;
   activePreset = name;
-  if (name === 'needle' && activeTargetCtxK < 8) activeTargetCtxK = 64;
+  if (name === 'needle' && activeTargetCtxK < 8) {
+    const maxCtx = Number(currentCaps.max_ctx || 65536);
+    activeTargetCtxK = maxCtx >= 65536 ? 64 : (maxCtx >= 32768 ? 32 : 8);
+  }
   renderPromptSelection();
 }
 
@@ -656,17 +876,13 @@ function renderSparkHover(mouseX) {
     dotDec.style.left = `${xPct.toFixed(2)}%`;
     dotDec.style.top = `${((best.yDec / h) * 100).toFixed(2)}%`;
     dotDec.style.display = 'block';
-  } else {
-    dotDec.style.display = 'none';
-  }
+  } else dotDec.style.display = 'none';
 
   if (best.yPp != null) {
     dotPp.style.left = `${xPct.toFixed(2)}%`;
     dotPp.style.top = `${((best.yPp / h) * 100).toFixed(2)}%`;
     dotPp.style.display = 'block';
-  } else {
-    dotPp.style.display = 'none';
-  }
+  } else dotPp.style.display = 'none';
 
   if (best.isLive) {
     const pN = best.prompt_n || 0;
@@ -712,6 +928,8 @@ function drawSpark(hist, d) {
     $('sparkPpArea').setAttribute('d', '');
     $('sparkLiveTail').setAttribute('d', '');
     $('sparkLiveNode').style.display = 'none';
+    $('sparkMeta').textContent = 'Waiting for requests...';
+    $('sparkAxis').textContent = '';
     renderSparkHover(null);
     return;
   }
@@ -719,7 +937,7 @@ function drawSpark(hist, d) {
   const decVals = rows.map(r => r.predicted_per_second || 0);
   const ppVals  = rows.map(r => r.prompt_per_second || 0);
   const liveTps = hasLive ? Number(d.live_tps || 0) : 0;
-  const maxDec = Math.max(400, ...decVals, liveTps) * 1.12;
+  const maxDec = Math.max(200, ...decVals, liveTps) * 1.12;
   const posPp  = ppVals.filter(v => v > 0);
   const maxPp  = Math.max(1000, ...posPp);
   const logMin = Math.log10(100);
@@ -736,10 +954,7 @@ function drawSpark(hist, d) {
     return padT + ph - norm * ph;
   };
 
-  const decPts = [];
-  const ppPts = [];
-  const pts = [];
-
+  const decPts = [], ppPts = [], pts = [];
   rows.forEach((r, i) => {
     const x = xAt(i);
     const yDec = yDecAt(r.predicted_per_second || 0);
@@ -789,10 +1004,8 @@ function drawSpark(hist, d) {
     liveNode.style.display = 'block';
     pts.push({
       x: lx, yDec: ly, yPp: null, isLive: true,
-      live_tps: liveTps,
-      live_tokens: d.live_tokens || 0,
-      prompt_n: d.live_prompt_n || 0,
-      cache_n: d.live_cache_n || 0
+      live_tps: liveTps, live_tokens: d.live_tokens || 0,
+      prompt_n: d.live_prompt_n || 0, cache_n: d.live_cache_n || 0
     });
   } else {
     $('sparkLiveTail').setAttribute('d', '');
@@ -805,15 +1018,15 @@ function drawSpark(hist, d) {
   const posDec = decVals.filter(v => v > 0);
   const avgDec = posDec.length ? posDec.reduce((a, b) => a + b, 0) / posDec.length : 0;
   const peakDec = Math.max(0, ...decVals, liveTps);
-  if (hasLive) {
-    $('sparkMeta').textContent = `LIVE ${fmtNum(liveTps, 1)} t/s · ${rows.length} reqs · Peak ${fmtNum(peakDec, 1)}`;
-  } else {
-    $('sparkMeta').textContent = `Last ${rows.length} reqs · Dec ${fmtNum(avgDec, 1)} avg / ${fmtNum(peakDec, 1)} peak`;
-  }
+  $('sparkMeta').textContent = hasLive
+    ? `LIVE ${fmtNum(liveTps, 1)} t/s · ${rows.length} reqs · Peak ${fmtNum(peakDec, 1)}`
+    : `Last ${rows.length} reqs · Dec ${fmtNum(avgDec, 1)} avg / ${fmtNum(peakDec, 1)} peak`;
   $('sparkAxis').textContent = posPp.length ? `Peak Cold PP: ${fmtNum(Math.max(...posPp), 0)} pp/s` : 'Peak Cold PP: —';
 }
 
 function updateSpecRibbon(lt) {
+  const fc = FAMILY_CLAIMS[currentModelFamily] || FAMILY_CLAIMS.qwen4;
+  const draftLbl = fc.draftLabel || 'Drafter';
   const dmtpR = Math.max(0, Number(lt?.dmtp_rounds || 0));
   const samR  = Math.max(0, Number(lt?.sam_rounds || 0));
   const t1R   = Math.max(0, Number(lt?.t1_tail_rounds || 0));
@@ -826,19 +1039,18 @@ function updateSpecRibbon(lt) {
     $('segDmtp').style.width = `${dmtpR > 0 ? Math.max(4, pDmtp).toFixed(1) : 0}%`;
     $('segSam').style.width  = `${samR > 0 ? Math.max(6, pSam).toFixed(1) : 0}%`;
     $('segT1').style.width   = `${t1R > 0 ? Math.max(4, pT1).toFixed(1) : 0}%`;
-    $('chipDmtp').textContent = `5L DMTP ${Math.round(pDmtp)}% (${dmtpR})`;
+    $('chipDmtp').textContent = `${draftLbl} ${Math.round(pDmtp)}% (${dmtpR})`;
     $('chipSam').textContent  = samR > 0 ? `SAM K=63 ${Math.round(pSam)}% (${samR})` : 'SAM K=63 0';
   } else {
-    $('segDmtp').style.width = '0%';
-    $('segSam').style.width  = '0%';
-    $('segT1').style.width   = '0%';
-    $('chipDmtp').textContent = '5L DMTP 0';
+    $('segDmtp').style.width = $('segSam').style.width = $('segT1').style.width = '0%';
+    $('chipDmtp').textContent = `${draftLbl} 0`;
     $('chipSam').textContent  = 'SAM K=63 0';
   }
 
   const chipSam = $('chipSam');
   chipSam.classList.toggle('sam-hot', samR > 0);
   chipSam.classList.toggle('sam-idle', samR <= 0);
+  chipSam.style.opacity = (currentCaps.supports_sam === false) ? '0.45' : '1';
 
   const chipT1 = $('chipT1');
   if (t1R > 0) {
@@ -848,16 +1060,147 @@ function updateSpecRibbon(lt) {
     chipT1.style.display = 'none';
   }
 }
+)PHYLOTIC_P2";
+
+static constexpr const char* kPhyloticDashboardHtmlPart3 = R"PHYLOTIC_P3(
+async function loadModelCatalog() {
+  try {
+    const r = await fetch('/v1/models/catalog');
+    if (!r.ok) return;
+    const data = await r.json();
+    catalogModels = data.models || [];
+    const sel = $('modelSelect');
+    const prevVal = sel.value;
+    sel.innerHTML = '';
+    activeCatalogKey = '';
+    for (const m of catalogModels) {
+      const opt = document.createElement('option');
+      opt.value = m.catalog_key || m.id;
+      const sz = (m.file_size_gib || 0) > 0 ? ` · ${Number(m.file_size_gib).toFixed(1)} GiB` : '';
+      const extras = [];
+      if (m.drafter_paired) extras.push('Drafter');
+      if (m.ple_paired) extras.push('PLE');
+      const exStr = extras.length ? ` [${extras.join('+')}]` : '';
+      const actTag = m.active ? ' ★' : '';
+      opt.textContent = `${m.id} (${m.family})${sz}${exStr}${actTag}`;
+      if (m.active) activeCatalogKey = opt.value;
+      sel.appendChild(opt);
+    }
+    if (activeCatalogKey) sel.value = activeCatalogKey;
+    else if (prevVal) sel.value = prevVal;
+    onModelSelectChange();
+  } catch (_) {}
+}
+
+function onModelSelectChange() {
+  const sel = $('modelSelect');
+  const chosen = sel.value || '';
+  const canSwitch = !busy && !switchingModel && !benchRunning && catalogModels.length > 0 && chosen !== '' && chosen !== activeCatalogKey;
+  $('btnSwitchModel').disabled = !canSwitch;
+}
+
+async function triggerModelSwitch() {
+  const chosen = $('modelSelect').value;
+  if (!chosen || chosen === activeCatalogKey || busy || switchingModel || benchRunning) return;
+  switchingModel = true;
+  invalidateVerifiedBench();
+  updateActionLockState();
+
+  const wrap = $('switchProgWrap');
+  const fill = $('switchProgFill');
+  const lbl = $('switchProgLabel');
+  const pctEl = $('switchProgPct');
+  fill.classList.remove('err');
+  wrap.classList.add('visible');
+  lbl.textContent = 'Requesting model switch...';
+  fill.style.width = '8%';
+  pctEl.textContent = '8%';
+
+  try {
+    const resp = await fetch('/v1/admin/switch-model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ catalog_key: chosen })
+    });
+    const j = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(j.error || `HTTP ${resp.status}`);
+    }
+    while (true) {
+      await new Promise(res => setTimeout(res, 150));
+      const sr = await fetch('/v1/admin/switch-status');
+      if (!sr.ok) continue;
+      const st = await sr.json();
+      const prog = Math.max(0, Math.min(100, Number(st.progress || 0)));
+      const sec = ((Number(st.elapsed_ms || 0)) / 1000).toFixed(1);
+      fill.style.width = `${prog}%`;
+      pctEl.textContent = `${prog}% · ${sec}s`;
+      lbl.textContent = `${(st.state || 'switching').toUpperCase()}: ${st.message || st.target_model_id || ''}`;
+      if (st.state === 'ready') {
+        lbl.textContent = `READY: ${st.active_model_id || chosen} (${sec}s)`;
+        await loadModelCatalog();
+        await pollTelemetry();
+        setTimeout(() => { if (!switchingModel) wrap.classList.remove('visible'); }, 2400);
+        break;
+      }
+      if (st.state === 'error') {
+        fill.classList.add('err');
+        lbl.textContent = `SWITCH ERROR: ${st.error || 'Unknown error'}`;
+        break;
+      }
+    }
+  } catch (e) {
+    fill.classList.add('err');
+    fill.style.width = '100%';
+    lbl.textContent = `SWITCH ERROR: ${e.message || e}`;
+    pctEl.textContent = 'ERR';
+  } finally {
+    switchingModel = false;
+    updateActionLockState();
+  }
+}
+
+async function resetTelemetryMetrics() {
+  if (switchingModel || benchRunning) return;
+  try {
+    await fetch('/v1/telemetry/reset', { method: 'POST' });
+  } catch (_) {}
+  invalidateVerifiedBench();
+  $('kTps').textContent = '0.0';
+  $('kTpsSub').textContent = 'Last: 0.0 t/s · Idle';
+  $('kPp').textContent = '0';
+  $('kPpSub').textContent = 'Last: — · Warm: —';
+  $('kMsr').textContent = '—';
+  $('kMsrSub').textContent = 'emit/r: — · rounds: 0';
+  $('clDecode').textContent = 'Live peak: —';
+  $('clPrefill').textContent = 'Live peak: —';
+  $('clMsr').textContent = 'Last: —';
+  $('clTtft').textContent = 'Best warm: —';
+  $('reqCount').textContent = '0 total';
+  $('histBody').innerHTML = '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:18px;">No requests yet</td></tr>';
+  updateSpecRibbon({});
+  drawSpark([], null);
+  pollTelemetry();
+}
 
 async function pollTelemetry() {
   try {
     const r = await fetch('/v1/telemetry');
     if (!r.ok) return;
     const d = await r.json();
+    lastTelemetry = d;
     const modelName = d.model_id || 'Qwen4-35B-A3B-MDD';
-    currentModelId = modelName;
+    if (modelName !== currentModelId) {
+      currentModelId = modelName;
+      invalidateVerifiedBench();
+      loadModelCatalog();
+    }
+    applyModelCapabilities(d.model_family || currentModelFamily, d.capabilities || { max_ctx: d.max_ctx });
 
-    $('pGpu').textContent = d.gpu_name || 'RTX 5090 sm_120a';
+    const gpuStr = d.gpu_name
+      ? (d.vram_gib > 0 ? `${d.gpu_name} (${Number(d.vram_gib).toFixed(0)}G)` : d.gpu_name)
+      : 'RTX 5090 sm_120a';
+    $('pGpu').textContent = gpuStr;
     $('pModel').textContent = modelName;
     $('pDrafter').textContent = d.drafter_mode || (d.drafter_b ? `DMTP B=${d.drafter_b}` : 'Plain T=1');
     $('pKv').textContent = d.kv_mode || 'K8V8';
@@ -865,12 +1208,12 @@ async function pollTelemetry() {
     $('pMaxCtx').textContent = d.max_ctx ? Number(d.max_ctx).toLocaleString() : '—';
 
     const dot = $('statusDot');
-    if (d.active_generation) dot.classList.add('busy'); else dot.classList.remove('busy');
+    dot.classList.toggle('switching', !!d.switching);
+    dot.classList.toggle('busy', !d.switching && !!d.active_generation);
 
     const lt = d.last_timings || {};
     const hist = d.history || [];
 
-    // Decode KPI: Median as primary idle display (or live streaming tok/s while active), Last in subtitle (Peak lives in Claims card)
     const medDec = (d.median_decode_tps || 0) > 0
       ? Number(d.median_decode_tps)
       : medianOf(hist.map(h => h.predicted_per_second || 0));
@@ -885,7 +1228,6 @@ async function pollTelemetry() {
       $('kTpsSub').textContent = `Last: ${fmtNum(lastDec, 1)} t/s · Idle`;
     }
 
-    // Prefill KPI: Median Prefill (pp/s) as primary display + Last turn pp/s (even when cached!) + Warm TTFT
     const lastPp = lt.prompt_per_second || 0;
     const lastCache = lt.cache_n || 0;
     const lastPromptN = lt.prompt_n || 0;
@@ -904,10 +1246,7 @@ async function pollTelemetry() {
     }
     const bestCachePct = Math.max(Number(d.best_agentic_cache_pct || 0), maxHistCachePct);
 
-    const kPpEl = $('kPp');
-    kPpEl.classList.remove('compact');
-    kPpEl.textContent = fmtNum(medPp > 0 ? medPp : lastPp, 0);
-
+    $('kPp').textContent = fmtNum(medPp > 0 ? medPp : lastPp, 0);
     const bestWarm = (d.best_warm_ttft_ms || 0) > 0 ? `${fmtNum(d.best_warm_ttft_ms, 1)} ms` : '—';
     let lastPpNote = '—';
     if (lastCache > 0 && lastCache >= lastPromptN && lastPromptMs > 0) {
@@ -919,7 +1258,6 @@ async function pollTelemetry() {
     }
     $('kPpSub').textContent = `Last: ${lastPpNote} · Warm: ${bestWarm}`;
 
-    // Round Time & Speculative Mix Ribbon
     const sr = lt.spec_rounds || ((lt.dmtp_rounds || 0) + (lt.sam_rounds || 0) + (lt.t1_tail_rounds || 0));
     const msr = (lt.ms_per_round || 0) > 0 ? lt.ms_per_round : (sr > 0 ? ((lt.decode_ms || 0) / sr) : 0);
     const emit = lt.spec_emit_per_round || 0;
@@ -927,7 +1265,6 @@ async function pollTelemetry() {
     $('kMsrSub').textContent = `emit/r: ${emit > 0 ? fmtNum(emit, 2) : '—'} · rounds: ${sr}`;
     updateSpecRibbon(lt);
 
-    // VRAM & Live Active Context Gauge
     if ((d.vram_total_mib || 0) > 0) {
       const usedG = d.vram_used_mib / 1024;
       const totG = d.vram_total_mib / 1024;
@@ -967,13 +1304,11 @@ async function pollTelemetry() {
     }
     $('kVramSub').textContent = `Session tokens: ${(d.total_tokens_generated || 0).toLocaleString()} · Reqs: ${d.total_requests || 0}`;
 
-    // Claims comparison card
     $('clDecode').textContent = `Live peak: ${fmtNum(d.peak_decode_tps, 1)} t/s`;
     $('clPrefill').textContent = `Live peak: ${fmtNum(d.peak_prefill_tps, 0)} pp/s`;
     $('clMsr').textContent = msr > 0 ? `Last: ${fmtNum(msr, 2)} ms/r (${fmtNum(emit, 2)} emit/r)` : 'Last: —';
     $('clTtft').textContent = `Best warm: ${bestWarm}${bestCachePct > 0 ? ` · Cache ${Math.round(bestCachePct)}%` : ''}`;
 
-    // Sparkline & History Table
     $('reqCount').textContent = `${d.total_requests || 0} total`;
     drawSpark(hist, d);
     if (hist.length) {
@@ -988,14 +1323,11 @@ async function pollTelemetry() {
           : (isPartialHit
             ? `${fmtNum(h.prompt_per_second, 0)} <span class="pp-partial">${cPct}%·${fmtNum(h.prompt_ms, 0)}ms</span>`
             : fmtNum(h.prompt_per_second, 0));
-        const cacheCell = cN > 0
-          ? `${cN.toLocaleString()} <span class="muted-pct">(${cPct}%)</span>`
-          : '0';
+        const cacheCell = cN > 0 ? `${cN.toLocaleString()} <span class="muted-pct">(${cPct}%)</span>` : '0';
         const samBadge = (h.sam_rounds || 0) > 0
-          ? `<span class="sam-mini" title="SAM K=63: ${h.sam_rounds}r · DMTP: ${h.dmtp_rounds || 0}r">SAM</span>`
+          ? `<span class="sam-mini" title="SAM K=63: ${h.sam_rounds}r · Draft: ${h.dmtp_rounds || 0}r">SAM</span>`
           : '';
-        return `
-        <tr>
+        return `<tr>
           <td>#${h.id}</td>
           <td>${pN.toLocaleString()}</td>
           <td>${cacheCell}</td>
@@ -1005,14 +1337,412 @@ async function pollTelemetry() {
           <td>${(h.spec_emit_per_round || 0) > 0 ? fmtNum(h.spec_emit_per_round, 2) : '—'}${samBadge}</td>
         </tr>`;
       }).join('');
+    } else {
+      $('histBody').innerHTML = '<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:18px;">No requests yet</td></tr>';
     }
   } catch (_) {}
 }
 
+async function postChatJson(prompt, opts = {}) {
+  const resp = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: currentModelId || 'phylotic',
+      messages: [{ role: 'user', content: prompt }],
+      temperature: opts.temperature ?? 0.0,
+      top_p: opts.top_p ?? 0.95,
+      top_k: opts.top_k ?? 20,
+      seed: opts.seed ?? 42,
+      max_tokens: opts.max_tokens ?? 256,
+      enable_thinking: opts.enable_thinking ?? false,
+      stream: false
+    })
+  });
+  const data = await resp.json();
+  if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+  return data;
+}
+
+async function runFastBenchmark() {
+  if (busy || switchingModel || benchRunning) return;
+  benchRunning = true;
+  invalidateVerifiedBench();
+  updateActionLockState();
+
+  const wrap = $('benchProgWrap');
+  const fill = $('benchProgFill');
+  const lbl = $('benchProgLabel');
+  const pct = $('benchProgPct');
+  const box = $('outBox');
+  fill.classList.remove('err');
+  wrap.classList.add('visible');
+
+  const runSam = currentCaps.supports_sam !== false;
+  const totalSteps = runSam ? 5 : 4;
+  const setStep = (idx, text) => {
+    const p = Math.round((idx / totalSteps) * 100);
+    fill.style.width = `${Math.max(8, p)}%`;
+    pct.textContent = `${idx}/${totalSteps}`;
+    lbl.textContent = text;
+    $('runState').textContent = text;
+  };
+
+  const t0 = performance.now();
+  const maxCtx = Number(currentCaps.max_ctx || lastTelemetry?.max_ctx || 32768);
+  const ppTargetTok = maxCtx >= 16384 ? 8192 : Math.max(1024, Math.min(4096, Math.floor(maxCtx / 2)));
+  const nonce = String(Date.now());
+  const ppPrompt =
+    `Analyze the Blackwell CUDA kernel module library below and summarize its architecture in 2 short sentences.\n\n` +
+    buildSyntheticCodeContext(ppTargetTok, false, nonce) +
+    `\nGive a 2-sentence technical summary.`;
+
+  box.textContent = `=== Phylotic Standardized Fast Benchmark (${currentModelId}) ===\n`;
+  try {
+    setStep(1, `Step 1/${totalSteps}: Cold Prefill (~${fmtK(ppTargetTok)} tok)...`);
+    const rCold = await postChatJson(ppPrompt, { max_tokens: 24, temperature: 0.0, seed: 42, enable_thinking: false });
+    const tCold = rCold.timings || {};
+    box.textContent += `[1/${totalSteps}] Cold Prefill (${tCold.prompt_n || ppTargetTok}t): ${fmtNum(tCold.prompt_per_second, 0)} pp/s (${fmtNum(tCold.prompt_ms, 1)} ms)\n`;
+
+    setStep(2, `Step 2/${totalSteps}: Warm Prefix Cache TTFT...`);
+    const rWarm = await postChatJson(ppPrompt, { max_tokens: 24, temperature: 0.0, seed: 42, enable_thinking: false });
+    const tWarm = rWarm.timings || {};
+    box.textContent += `[2/${totalSteps}] Warm Prefix TTFT: ${fmtNum(tWarm.prompt_ms, 2)} ms (cached ${tWarm.cache_n || 0}/${tWarm.prompt_n || 0} tok)\n`;
+
+    setStep(3, `Step 3/${totalSteps}: Spec Decode Greedy (T=0.0)...`);
+    const rT0 = await postChatJson(PRESETS.math(), { max_tokens: 256, temperature: 0.0, seed: 42, enable_thinking: true });
+    const tT0 = rT0.timings || {};
+    box.textContent += `[3/${totalSteps}] Spec Decode T=0.0: ${fmtNum(tT0.predicted_per_second, 1)} tok/s (${fmtNum(tT0.ms_per_round, 2)} ms/r · ${fmtNum(tT0.spec_emit_per_round, 2)} emit/r)\n`;
+
+    setStep(4, `Step 4/${totalSteps}: Spec Decode Stoch (T=1.0)...`);
+    const rT1 = await postChatJson(PRESETS.gpqa(), { max_tokens: 256, temperature: 1.0, seed: 101, enable_thinking: true });
+    const tT1 = rT1.timings || {};
+    box.textContent += `[4/${totalSteps}] Spec Decode T=1.0: ${fmtNum(tT1.predicted_per_second, 1)} tok/s (${fmtNum(tT1.ms_per_round, 2)} ms/r · ${fmtNum(tT1.spec_emit_per_round, 2)} emit/r)\n`;
+
+    let tSam = null;
+    if (runSam) {
+      setStep(5, `Step 5/${totalSteps}: SAM Code-Edit Speculation...`);
+      const rSam = await postChatJson(PRESETS.sam(), { max_tokens: 320, temperature: 0.0, seed: 42, enable_thinking: false });
+      tSam = rSam.timings || {};
+      box.textContent += `[5/${totalSteps}] SAM Code-Edit: ${fmtNum(tSam.predicted_per_second, 1)} tok/s (SAM ${tSam.sam_rounds || 0}r · ${fmtNum(tSam.spec_emit_per_round, 2)} emit/r)\n`;
+    }
+
+    const wallS = (performance.now() - t0) / 1000;
+    await pollTelemetry();
+    const hw = lastTelemetry || {};
+    verifiedBench = {
+      model_id: currentModelId,
+      model_family: hw.model_family || currentModelFamily,
+      quant_recipe: hw.quant_recipe || '',
+      kv_mode: hw.kv_mode || '',
+      drafter_mode: hw.drafter_mode || '',
+      max_ctx: hw.max_ctx || maxCtx,
+      gpu_name: hw.gpu_name || 'NVIDIA GPU',
+      vram_gib: Number(hw.vram_gib || 0),
+      cpu_name: hw.cpu_name || '',
+      ram_gib: Number(hw.ram_gib || 0),
+      cuda_version: hw.cuda_version || '',
+      driver_version: hw.driver_version || '',
+      hf_repo_url: hw.hf_repo_url || '',
+      repo_url: hw.repo_url || 'https://github.com/saddestmartian/phylotic',
+      cold_pp_tps: Number(tCold.prompt_per_second || 0),
+      cold_prompt_n: Number(tCold.prompt_n || ppTargetTok),
+      cold_ttft_ms: Number(tCold.prompt_ms || 0),
+      warm_ttft_ms: Number(tWarm.prompt_ms || 0),
+      warm_cache_n: Number(tWarm.cache_n || 0),
+      decode_t0_tps: Number(tT0.predicted_per_second || 0),
+      decode_t0_msr: Number(tT0.ms_per_round || 0),
+      decode_t0_emit: Number(tT0.spec_emit_per_round || 0),
+      decode_t1_tps: Number(tT1.predicted_per_second || 0),
+      decode_t1_msr: Number(tT1.ms_per_round || 0),
+      sam_tps: tSam ? Number(tSam.predicted_per_second || 0) : 0,
+      sam_rounds: tSam ? Number(tSam.sam_rounds || 0) : 0,
+      has_sam: !!tSam,
+      wall_s: wallS,
+      timestamp: new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC'
+    };
+
+    fill.style.width = '100%';
+    pct.textContent = `DONE · ${wallS.toFixed(1)}s`;
+    lbl.textContent = `Fast Benchmark complete (${wallS.toFixed(1)}s) — Share Perf unlocked!`;
+    box.textContent += `\nDone in ${wallS.toFixed(1)}s! Click "Share Perf" in the header to export your branded 1200x630 PNG card.`;
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    fill.classList.add('err');
+    fill.style.width = '100%';
+    lbl.textContent = `Benchmark error: ${e.message || e}`;
+    box.textContent += `\nBenchmark error: ${e.message || e}`;
+  } finally {
+    benchRunning = false;
+    $('runState').textContent = 'Ready';
+    updateActionLockState();
+    pollTelemetry();
+  }
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function buildShareSummaryText(b) {
+  const parts = [
+    `Phylotic Benchmark — ${b.model_id}${b.quant_recipe ? ' (' + b.quant_recipe + ')' : ''}`,
+    `Hardware: ${b.gpu_name}${b.vram_gib > 0 ? ' (' + b.vram_gib.toFixed(1) + ' GiB VRAM)' : ''}` +
+      `${b.cpu_name ? ' | ' + b.cpu_name : ''}` +
+      `${b.ram_gib > 0 ? ' | ' + Math.round(b.ram_gib) + ' GiB RAM' : ''}` +
+      `${b.cuda_version ? ' | CUDA ' + b.cuda_version : ''}`,
+    `Perf: Decode ${fmtNum(b.decode_t0_tps, 1)} t/s (T=0) / ${fmtNum(b.decode_t1_tps, 1)} t/s (T=1.0)` +
+      ` | Prefill ${fmtNum(b.cold_pp_tps, 0)} pp/s | Warm TTFT ${fmtNum(b.warm_ttft_ms, 1)} ms` +
+      (b.has_sam && b.sam_tps > 0 ? ` | SAM Code-Edit ${fmtNum(b.sam_tps, 1)} t/s` : ''),
+    `Engine: ${b.repo_url || 'https://github.com/saddestmartian/phylotic'}`
+  ];
+  if (b.hf_repo_url) parts.push(`Weights: ${b.hf_repo_url}`);
+  return parts.join('\n');
+}
+
+function renderShareCardCanvas(b) {
+  const canvas = $('shareCanvas');
+  const ctx = canvas.getContext('2d');
+  const W = 1200, H = 630;
+
+  // Base dark navy background (#080d1a)
+  ctx.fillStyle = '#080d1a';
+  ctx.fillRect(0, 0, W, H);
+
+  // Cyan & emerald ambient radial glows
+  const g1 = ctx.createRadialGradient(180, 90, 20, 180, 90, 560);
+  g1.addColorStop(0, 'rgba(56, 189, 248, 0.24)');
+  g1.addColorStop(1, 'rgba(8, 13, 26, 0)');
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, W, H);
+
+  const g2 = ctx.createRadialGradient(1040, 540, 20, 1040, 540, 540);
+  g2.addColorStop(0, 'rgba(52, 211, 153, 0.22)');
+  g2.addColorStop(1, 'rgba(8, 13, 26, 0)');
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle precision grid
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.05)';
+  ctx.lineWidth = 1;
+  for (let gx = 40; gx < W; gx += 40) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+  for (let gy = 40; gy < H; gy += 40) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+
+  // Top cyan-to-emerald accent stripe
+  const topGrad = ctx.createLinearGradient(0, 0, W, 0);
+  topGrad.addColorStop(0, '#38bdf8');
+  topGrad.addColorStop(0.55, '#34d399');
+  topGrad.addColorStop(1, '#a78bfa');
+  ctx.fillStyle = topGrad;
+  ctx.fillRect(0, 0, W, 6);
+
+  // Brand header
+  ctx.fillStyle = '#ffffff';
+  ctx.font = '800 34px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+  ctx.fillText('PHYLOTIC', 48, 66);
+
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '600 15px ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+  ctx.fillText('BLACKWELL sm_120a · EXACT SPEC TVD=0 · VERIFIED FAST BENCHMARK', 240, 62);
+
+  // Top-right verified pill
+  drawRoundedRect(ctx, W - 266, 36, 218, 34, 17);
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.14)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(52, 211, 153, 0.55)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.fillStyle = '#34d399';
+  ctx.font = '700 13px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText(`VERIFIED IN ${b.wall_s.toFixed(1)}s`, W - 242, 58);
+
+  // Model hero panel
+  drawRoundedRect(ctx, 48, 94, W - 96, 108, 16);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = '#8a9bb8';
+  ctx.font = '700 12px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText('ACTIVE MODEL & QUANTIZATION RECIPE', 72, 122);
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.font = '800 32px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText(b.model_id, 72, 162);
+
+  const subMeta = [
+    b.quant_recipe || b.model_family,
+    b.drafter_mode ? `Drafter: ${b.drafter_mode}` : '',
+    b.kv_mode ? `KV: ${b.kv_mode}` : '',
+    b.max_ctx > 0 ? `Max Ctx: ${fmtK(b.max_ctx)}` : ''
+  ].filter(Boolean).join('  ·  ');
+  ctx.fillStyle = '#93c5fd';
+  ctx.font = '600 15px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText(subMeta, 72, 188);
+
+  // 4 KPI Metric Cards
+  const kpis = [
+    {
+      label: 'SPEC DECODE (T=0 / T=1)',
+      val: `${fmtNum(b.decode_t0_tps, 1)} t/s`,
+      sub: `T=1.0: ${fmtNum(b.decode_t1_tps, 1)} t/s · ${b.decode_t0_msr > 0 ? fmtNum(b.decode_t0_msr, 2) + ' ms/r' : '—'}`,
+      color: '#38bdf8'
+    },
+    {
+      label: `COLD PREFILL (${fmtK(b.cold_prompt_n)})`,
+      val: `${fmtNum(b.cold_pp_tps, 0)} pp/s`,
+      sub: `Cold TTFT: ${fmtNum(b.cold_ttft_ms, 1)} ms`,
+      color: '#34d399'
+    },
+    {
+      label: 'WARM PREFIX TTFT',
+      val: `${fmtNum(b.warm_ttft_ms, 1)} ms`,
+      sub: b.warm_cache_n > 0 ? `KV Cache Hit: ${fmtK(b.warm_cache_n)} tok` : 'Prefix Cache Reuse',
+      color: '#fbbf24'
+    },
+    b.has_sam && b.sam_tps > 0
+      ? {
+          label: 'CODE-EDIT SAM K=63',
+          val: `${fmtNum(b.sam_tps, 1)} t/s`,
+          sub: b.sam_rounds > 0 ? `SAM rounds: ${b.sam_rounds} (TVD=0)` : 'Code-Edit Speculation',
+          color: '#a78bfa'
+        }
+      : {
+          label: 'ROUND TIME / EMIT',
+          val: b.decode_t0_msr > 0 ? `${fmtNum(b.decode_t0_msr, 2)} ms/r` : '—',
+          sub: b.decode_t0_emit > 0 ? `${fmtNum(b.decode_t0_emit, 2)} tok/round` : 'Exact Speculative',
+          color: '#a78bfa'
+        }
+  ];
+
+  const cardW = 262, cardH = 166, gap = 18.6, startX = 48, startY = 228;
+  kpis.forEach((k, i) => {
+    const cx = startX + i * (cardW + gap);
+    drawRoundedRect(ctx, cx, startY, cardW, cardH, 16);
+    ctx.fillStyle = 'rgba(14, 21, 37, 0.92)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(30, 42, 66, 0.95)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Accent bar inside top of tile
+    drawRoundedRect(ctx, cx + 18, startY + 18, 38, 4, 2);
+    ctx.fillStyle = k.color;
+    ctx.fill();
+
+    ctx.fillStyle = '#8a9bb8';
+    ctx.font = '700 11.5px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillText(k.label, cx + 18, startY + 46);
+
+    ctx.fillStyle = k.color;
+    ctx.font = '800 34px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillText(k.val, cx + 18, startY + 102);
+
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '500 13px ui-sans-serif, system-ui, sans-serif';
+    ctx.fillText(k.sub, cx + 18, startY + 142);
+  });
+
+  // Host Hardware Spec Strip
+  drawRoundedRect(ctx, 48, 424, W - 96, 118, 16);
+  ctx.fillStyle = 'rgba(12, 18, 32, 0.9)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(52, 211, 153, 0.25)';
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  ctx.fillStyle = '#8a9bb8';
+  ctx.font = '700 12px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText('HOST HARDWARE SPECIFICATIONS', 72, 452);
+
+  const gpuSpec = `${b.gpu_name}${b.vram_gib > 0 ? ' · ' + b.vram_gib.toFixed(1) + ' GiB VRAM' : ''}`;
+  const ramSpec = b.ram_gib > 0 ? `${Math.round(b.ram_gib)} GiB System RAM` : 'System RAM';
+  const cudaSpec = b.cuda_version ? `CUDA ${b.cuda_version}${b.driver_version ? ' (Driver ' + b.driver_version + ')' : ''}` : 'CUDA sm_120a';
+  const cpuSpec = b.cpu_name || 'Host CPU';
+
+  ctx.fillStyle = '#e6eefc';
+  ctx.font = '700 18px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText(`GPU:  ${gpuSpec}`, 72, 486);
+  ctx.fillText(`CUDA: ${cudaSpec}`, 680, 486);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.font = '600 16px ui-sans-serif, system-ui, sans-serif';
+  ctx.fillText(`CPU:  ${cpuSpec.slice(0, 52)}`, 72, 520);
+  ctx.fillText(`RAM:  ${ramSpec}`, 680, 520);
+
+  // Footer
+  ctx.fillStyle = '#38bdf8';
+  ctx.font = '700 15px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+  ctx.fillText(b.repo_url || 'https://github.com/saddestmartian/phylotic', 48, 592);
+
+  if (b.hf_repo_url) {
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 13.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+    ctx.fillText(b.hf_repo_url.replace('https://', ''), 48, 613);
+  }
+
+  ctx.fillStyle = '#64748b';
+  ctx.font = '600 13px ui-sans-serif, system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText(b.timestamp, W - 48, 594);
+  ctx.textAlign = 'left';
+}
+
+function openShareModal() {
+  if (!verifiedBench || verifiedBench.model_id !== currentModelId) return;
+  renderShareCardCanvas(verifiedBench);
+  $('shareTextPreview').value = buildShareSummaryText(verifiedBench);
+  $('btnCopyShare').textContent = 'Copy Share Text';
+  $('shareModal').classList.add('open');
+}
+
+function closeShareModal() {
+  $('shareModal').classList.remove('open');
+}
+
+function downloadSharePng() {
+  if (!verifiedBench) return;
+  const canvas = $('shareCanvas');
+  const link = document.createElement('a');
+  const slug = (verifiedBench.model_family || 'phylotic').replace(/[^a-z0-9_-]/gi, '-').toLowerCase();
+  link.download = `phylotic-perf-${slug}.png`;
+  link.href = canvas.toDataURL('image/png');
+  link.click();
+}
+
+async function copyShareText() {
+  const txt = $('shareTextPreview').value;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+    } else {
+      $('shareTextPreview').select();
+      document.execCommand('copy');
+    }
+    $('btnCopyShare').textContent = 'Copied!';
+    setTimeout(() => { $('btnCopyShare').textContent = 'Copy Share Text'; }, 1800);
+  } catch (_) {
+    $('shareTextPreview').select();
+    document.execCommand('copy');
+    $('btnCopyShare').textContent = 'Copied!';
+  }
+}
+
 async function runPrompt(temp = 0.0) {
-  if (busy) return;
+  if (busy || switchingModel || benchRunning) return;
   busy = true;
-  $('btnSend').disabled = $('btnSendDef').disabled = $('btnSendStoch').disabled = $('btnWarm').disabled = true;
+  updateActionLockState();
   $('runState').textContent = `Running (T=${temp})...`;
   const box = $('outBox');
   box.textContent = '';
@@ -1027,6 +1757,11 @@ async function runPrompt(temp = 0.0) {
         temperature: temp, top_p: 0.95, top_k: 20, max_tokens: maxTok, stream: true
       })
     });
+    if (!resp.ok) {
+      const errTxt = await resp.text();
+      box.textContent = `HTTP ${resp.status}: ${errTxt}`;
+      return;
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
@@ -1053,14 +1788,14 @@ async function runPrompt(temp = 0.0) {
     box.textContent = 'Error: ' + e;
   } finally {
     busy = false;
-    $('btnSend').disabled = $('btnSendDef').disabled = $('btnSendStoch').disabled = $('btnWarm').disabled = false;
+    updateActionLockState();
     $('runState').textContent = 'Ready';
     pollTelemetry();
   }
 }
 
 async function runWarmTest() {
-  if (busy) return;
+  if (busy || switchingModel || benchRunning) return;
   $('runState').textContent = 'Pass 1/2 (Cold Prefill)...';
   await runPrompt(0.0);
   $('runState').textContent = 'Pass 2/2 (Warm Prefix Hit)...';
@@ -1078,13 +1813,25 @@ $('sparkWrap').addEventListener('mouseleave', () => {
   renderSparkHover(null);
 });
 $('promptBox').addEventListener('input', updatePromptMeta);
+document.addEventListener('keydown', e => { if (e.key === 'Escape') closeShareModal(); });
 
 updatePromptMeta();
+updateActionLockState();
+loadModelCatalog();
 pollTelemetry();
 setInterval(pollTelemetry, 350);
 </script>
 </body>
 </html>
-)PHYLOTIC_HTML";
+)PHYLOTIC_P3";
+
+static constexpr const char* kPhyloticDashboardHtmlParts[] = {
+    kPhyloticDashboardHtmlPart0,
+    kPhyloticDashboardHtmlPart1,
+    kPhyloticDashboardHtmlPart2,
+    kPhyloticDashboardHtmlPart3
+};
+static constexpr std::size_t kPhyloticDashboardHtmlPartsCount =
+    sizeof(kPhyloticDashboardHtmlParts) / sizeof(kPhyloticDashboardHtmlParts[0]);
 
 } // namespace optc

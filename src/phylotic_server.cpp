@@ -1,13 +1,14 @@
 // Phylotic Unified Inference Server Entry Point (`phylotic_server.cpp`)
-// Pure C++20 Host TU — ZERO CUDA headers or GPU runtime calls!
 // Connects `ITokenizer` + `IChatTemplate` + `IModelRunner` + `OptcHttpServer` with full
-// startup overlap (`.jane` header/v2 metadata probe -> overlapped CPU tokenizer load -> GPU load).
+// startup overlap (`.jane` header/v2 metadata probe -> overlapped CPU tokenizer load -> GPU load),
+// multi-model CLI presets (`--model-preset`, `--models-dir`, `--24gb`), hardware metadata probing
+// (zero ADVAPI32.dll: `__cpuid` + `GlobalMemoryStatusEx` + CUDA runtime), `/v1/models/catalog`,
+// `/v1/telemetry/reset`, and live request-draining GPU model switching (`/v1/admin/switch-model`).
 //
 // Usage:
-//   phylotic-server --model <path.jane> [--drafter <drafter.jane>] [--solospec-lora <adapter.optc-lora>]
-//                   [--solospec-mode <1p_duallane|2p_tree32|auto>] [--solospec-min-ctx 2048]
-//                   [--solospec-attn-mode 0] [--spec-tree-size 32] [--sam-max-k 63]
-//                   --tokenizer <tokenizer.json> --host 127.0.0.1 --port 8099
+//   phylotic-server --model <path.jane> [--drafter <drafter.jane>] [--models-dir <dir>]
+//                   [--model-preset <qwen4|muse-glimmer|mistral5-nano|flash-next>] [--24gb]
+//                   [--tokenizer <tokenizer.json>] --host 127.0.0.1 --port 8099
 //   phylotic-server --smoke-self-test [--model <mini_m8.jane>] [--drafter <drafter.jane>] [--sam] --tokenizer <tokenizer.json>
 
 #include "optc/chat_template.hpp"
@@ -18,7 +19,25 @@
 #include "optc/runner_factory.hpp"
 #include "optc/tokenizer.hpp"
 
+#if defined(__has_include)
+#if __has_include(<cuda_runtime.h>)
+#define PHYLOTIC_HAS_CUDA_RUNTIME_H 1
+#include <cuda_runtime.h>
+#endif
+#endif
+
+#ifndef PHYLOTIC_HAS_CUDA_RUNTIME_H
+// Minimal ABI-stable CUDART runtime prototypes for standalone cl.exe /Iinclude builds (linked with -lcudart).
+extern "C" {
+int cudaRuntimeGetVersion(int* runtimeVersion);
+int cudaDriverGetVersion(int* driverVersion);
+int cudaMemGetInfo(size_t* free, size_t* total);
+int cudaDeviceSynchronize(void);
+}
+#endif
+
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -26,11 +45,501 @@
 #include <exception>
 #include <filesystem>
 #include <memory>
+#include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 using namespace optc;
+
+namespace {
+
+std::string ascii_lower_str(std::string s) {
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return s;
+}
+
+std::string normalize_preset_name(const std::string& raw) {
+    const std::string s = ascii_lower_str(raw);
+    if (s == "qwen4" || s == "qwen4-35b" || s == "qwen4-35b-a3b" || s == "qwen4-35b-a3b-mdd") return "qwen4";
+    if (s == "muse-glimmer" || s == "muse" || s == "muse-glimmer-30b" || s == "muse-glimmer-1.5-30b") return "muse-glimmer";
+    if (s == "mistral5-nano" || s == "mistral5" || s == "nemochonk" || s == "nemochonk-nano" || s == "nano") return "mistral5-nano";
+    if (s == "flash-next" || s == "flash_next" || s == "flash-next-125b" || s == "qwen3.8-flash-next") return "flash-next";
+    return s;
+}
+
+std::string family_from_arch(ArchFamily af) {
+    switch (af) {
+        case ArchFamily::QWEN4_EXP:            return "qwen4";
+        case ArchFamily::DENSE_HYBRID:         return "muse-glimmer";
+        case ArchFamily::NEMOCHONK_LATENT_MOE: return "mistral5-nano";
+        case ArchFamily::FLASH_NEXT_EXL3:      return "flash-next";
+    }
+    return "qwen4";
+}
+
+std::string family_from_arch_str(const std::string& arch) {
+    const std::string a = ascii_lower_str(arch);
+    if (a.find("dense_hybrid") != std::string::npos || a.find("muse") != std::string::npos) return "muse-glimmer";
+    if (a.find("nemochonk") != std::string::npos || a.find("mistral") != std::string::npos) return "mistral5-nano";
+    if (a.find("flash_next") != std::string::npos || a.find("flash-next") != std::string::npos) return "flash-next";
+    return "qwen4";
+}
+
+std::string hf_repo_for_family(const std::string& family, const std::string& filename_hint) {
+    const std::string fn = ascii_lower_str(filename_hint);
+    const bool is_h2 = (fn.find("h2-uncensored") != std::string::npos || fn.find("h2_uncensored") != std::string::npos);
+    const bool is_unc = (fn.find("uncensored") != std::string::npos || fn.find("abliterated") != std::string::npos);
+    if (family == "qwen4") {
+        return "https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD";
+    }
+    if (family == "muse-glimmer") {
+        return is_unc
+            ? "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-Uncensored-Phylotic"
+            : "https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-Phylotic";
+    }
+    if (family == "mistral5-nano") {
+        if (is_h2) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-H2-Uncensored-Phylotic";
+        if (is_unc) return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-Uncensored-Phylotic";
+        return "https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-A7B-Phylotic";
+    }
+    if (family == "flash-next") {
+        if (is_h2) return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-H2-Uncensored-Phylotic";
+        if (is_unc) return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-Uncensored-Phylotic";
+        return "https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-Phylotic";
+    }
+    return "";
+}
+
+std::string quant_recipe_for_model(const std::string& family, bool has_ple, bool has_drafter) {
+    std::string base;
+    if (family == "qwen4") {
+        base = has_ple ? "NVFP4 + FP8 + DF11 PLE" : "NVFP4 + FP8";
+        if (has_drafter) base += " + 5L DMTP";
+    } else if (family == "muse-glimmer") {
+        base = "NVFP4-UE4M3-G16";
+        if (has_drafter) base += " + Tree-DFlash2";
+    } else if (family == "mistral5-nano") {
+        base = "EXL3 mul1";
+        if (has_drafter) base += " + Tree-DFlash2";
+    } else if (family == "flash-next") {
+        base = has_ple ? "EXL3 mul1 + ng3 NVMe PLE" : "EXL3 mul1";
+        if (has_drafter) base += " + Tree-DFlash2";
+    } else {
+        base = ".jane";
+    }
+    return base;
+}
+
+bool is_drafter_filename(const std::string& filename) {
+    const std::string s = ascii_lower_str(filename);
+    return (s.find("dflash2") != std::string::npos ||
+            s.find("dmtp") != std::string::npos ||
+            s.find("drafter") != std::string::npos ||
+            s.find("assistant") != std::string::npos ||
+            s.find("solospec") != std::string::npos);
+}
+
+bool is_drafter_metadata(const std::string& meta_json) {
+    const std::string s = ascii_lower_str(meta_json);
+    if (s.find("\"arch_family\":\"muse_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\": \"muse_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\":\"nemochonk_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\": \"nemochonk_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\":\"flash_next_dflash2\"") != std::string::npos ||
+        s.find("\"arch_family\": \"flash_next_dflash2\"") != std::string::npos ||
+        s.find("dmtp_v1") != std::string::npos ||
+        s.find("qwen4_dmtp") != std::string::npos ||
+        s.find("dflash2\"") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+
+struct ServerCliOptions {
+    std::string model_preset;
+    std::string models_dir;
+    std::string mem_preset = "32gb"; // "32gb" | "1m" | "24gb"
+    bool explicit_max_ctx = false;
+    bool explicit_prefill_chunk = false;
+    bool explicit_kv_mode = false;
+    bool explicit_sam = false;
+};
+
+struct CatalogEntry {
+    std::string id;
+    std::string catalog_key;
+    std::string family;
+    std::string arch_family;
+    std::string full_path;
+    std::string filename;
+    uint64_t file_size_bytes = 0;
+    std::string drafter_path;
+    std::string drafter_file;
+    std::string ple_path;
+    std::string ple_file;
+    bool ple_is_df11 = false;
+    std::string tokenizer_path;
+    std::string tokenizer_file;
+    std::string tokenizer_type;
+    std::string chat_template;
+    std::string quant_recipe;
+    std::string hf_repo_url;
+    int n_layers = 0;
+    int default_max_ctx = 0;
+    bool active = false;
+    ActiveModelCapabilities capabilities;
+};
+
+HostHardwareInfo probe_full_host_hardware(const std::string& fallback_gpu_name = "") {
+    HostHardwareInfo hw = probe_host_hardware_cpu();
+    int rt_ver = 0;
+    int drv_ver = 0;
+    if (cudaRuntimeGetVersion(&rt_ver) == 0 && rt_ver > 0) {
+        hw.cuda_version = format_cuda_version_int(rt_ver);
+    }
+    if (cudaDriverGetVersion(&drv_ver) == 0 && drv_ver > 0) {
+        hw.driver_version = format_cuda_version_int(drv_ver);
+    }
+#ifdef PHYLOTIC_HAS_CUDA_RUNTIME_H
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess) {
+        hw.gpu_name = prop.name;
+        hw.vram_gib = static_cast<double>(prop.totalGlobalMem) / (1024.0 * 1024.0 * 1024.0);
+    }
+#endif
+    if (hw.vram_gib <= 0.0) {
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) == 0 && tot_b > 0) {
+            hw.vram_gib = static_cast<double>(tot_b) / (1024.0 * 1024.0 * 1024.0);
+        }
+    }
+    if (hw.gpu_name.empty()) {
+        hw.gpu_name = fallback_gpu_name.empty() ? "CPU" : fallback_gpu_name;
+    }
+    return hw;
+}
+
+std::pair<double, double> query_live_vram_mib() {
+    size_t free_b = 0, tot_b = 0;
+    if (cudaMemGetInfo(&free_b, &tot_b) == 0 && tot_b > 0) {
+        const double used_mib = static_cast<double>(tot_b - free_b) / (1024.0 * 1024.0);
+        const double tot_mib = static_cast<double>(tot_b) / (1024.0 * 1024.0);
+        return {used_mib, tot_mib};
+    }
+    return {0.0, 0.0};
+}
+
+std::string canonical_path_key(const std::filesystem::path& p) {
+    std::error_code ec;
+    auto cp = std::filesystem::weakly_canonical(p, ec);
+    std::string s = (ec ? p : cp).generic_string();
+#ifdef _WIN32
+    s = ascii_lower_str(s);
+#endif
+    return s;
+}
+
+int recommended_max_ctx(const std::string& family, const std::string& mem_preset, int n_layers, int fallback_ctx) {
+    if (n_layers > 0 && n_layers < 16) {
+        return (fallback_ctx > 0) ? fallback_ctx : 512;
+    }
+    if (mem_preset == "24gb") {
+        if (family == "qwen4" || family == "muse-glimmer") return 262144;
+        if (family == "mistral5-nano") return 65536;
+        if (family == "flash-next") return 32768;
+        return 65536;
+    }
+    if (mem_preset == "1m") {
+        if (family == "qwen4") return 1064960;
+        if (family == "muse-glimmer" || family == "mistral5-nano") return 1048576;
+        if (family == "flash-next") return 262144;
+        return 1048576;
+    }
+    // Default 32gb
+    if (family == "qwen4" || family == "muse-glimmer") return 524288;
+    if (family == "mistral5-nano") return 65536;
+    if (family == "flash-next") return 131072;
+    return (fallback_ctx > 0) ? fallback_ctx : 65536;
+}
+
+std::vector<CatalogEntry> scan_models_catalog(
+    const std::string& models_dir,
+    const std::string& active_model_path,
+    const std::string& mem_preset = "32gb")
+{
+    namespace fs = std::filesystem;
+    std::vector<fs::path> candidate_janes;
+    std::unordered_set<std::string> seen_paths;
+    std::error_code ec;
+
+    auto collect_dir = [&](const fs::path& dir) {
+        if (dir.empty() || !fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
+            if (entry.is_regular_file(ec)) {
+                if (ascii_lower_str(entry.path().extension().string()) == ".jane") {
+                    if (seen_paths.insert(canonical_path_key(entry.path())).second) {
+                        candidate_janes.push_back(entry.path());
+                    }
+                }
+            }
+        }
+    };
+
+    fs::path root_dir;
+    if (!models_dir.empty()) {
+        root_dir = fs::path(models_dir);
+        collect_dir(root_dir);
+        if (fs::exists(root_dir, ec) && fs::is_directory(root_dir, ec)) {
+            for (const auto& sub : fs::directory_iterator(root_dir, ec)) {
+                if (ec) break;
+                if (sub.is_directory(ec)) {
+                    collect_dir(sub.path());
+                }
+            }
+        }
+    }
+    if (!active_model_path.empty()) {
+        fs::path ap(active_model_path);
+        if (fs::exists(ap, ec) && fs::is_regular_file(ap, ec)) {
+            if (seen_paths.insert(canonical_path_key(ap)).second) {
+                candidate_janes.push_back(ap);
+            }
+            if (root_dir.empty()) {
+                root_dir = ap.parent_path();
+                collect_dir(root_dir);
+            }
+        }
+    }
+
+    std::sort(candidate_janes.begin(), candidate_janes.end());
+    const std::string active_canon = active_model_path.empty() ? "" : canonical_path_key(fs::path(active_model_path));
+
+    // Separate drafter-only .jane files from main model .jane files
+    std::vector<fs::path> drafter_janes;
+    std::vector<CatalogEntry> models;
+
+    for (const auto& jp : candidate_janes) {
+        const std::string fname = jp.filename().string();
+        if (is_drafter_filename(fname)) {
+            drafter_janes.push_back(jp);
+            continue;
+        }
+        try {
+            OptcReader rd(jp.string());
+            const std::string meta = rd.metadata_json();
+            if (is_drafter_metadata(meta)) {
+                drafter_janes.push_back(jp);
+                continue;
+            }
+            ParsedModelMeta pm = parse_jane_metadata(meta);
+            CatalogEntry ce;
+            ce.full_path = jp.string();
+            ce.filename = fname;
+            ce.file_size_bytes = fs::file_size(jp, ec);
+            if (!root_dir.empty()) {
+                fs::path rel = fs::relative(jp, root_dir, ec);
+                std::string rel_s = (!ec && !rel.empty() && rel.generic_string().rfind("..", 0) != 0)
+                    ? rel.generic_string() : fname;
+                ce.catalog_key = rel_s;
+            } else {
+                ce.catalog_key = fname;
+            }
+            ce.arch_family = arch_family_name(pm.shape.arch_family);
+            ce.family = family_from_arch(pm.shape.arch_family);
+            ce.n_layers = pm.shape.n_layers;
+            ce.tokenizer_type = pm.shape.tokenizer_type;
+            ce.chat_template = pm.shape.chat_template;
+            ce.default_max_ctx = recommended_max_ctx(ce.family, mem_preset, pm.shape.n_layers, pm.default_max_ctx);
+            if (pm.shape.arch_family == ArchFamily::QWEN4_EXP && pm.shape.n_layers == 40) {
+                ce.id = "Qwen4-35B-A3B-MDD";
+            } else if (!pm.shape.name.empty()) {
+                ce.id = pm.shape.name;
+            } else {
+                ce.id = jp.stem().string();
+            }
+            ce.active = (!active_canon.empty() && canonical_path_key(jp) == active_canon);
+            ce.hf_repo_url = hf_repo_for_family(ce.family, fname);
+            ce.capabilities.supports_sam = true;
+            ce.capabilities.supports_drafter = true;
+            ce.capabilities.supports_k4v4 = true;
+            ce.capabilities.supports_thinking = (pm.shape.arch_family != ArchFamily::DENSE_HYBRID);
+            ce.capabilities.max_ctx = ce.default_max_ctx;
+            models.push_back(std::move(ce));
+        } catch (...) {
+            // Skip unreadable or non-target .jane files cleanly
+        }
+    }
+
+    // Auto-pair sibling drafters, PLE tables, and tokenizers for each model
+    for (auto& ce : models) {
+        const fs::path mp(ce.full_path);
+        const fs::path mdir = mp.parent_path();
+        const std::string stem_low = ascii_lower_str(mp.stem().string());
+
+        // 1. Pair drafter
+        fs::path best_drafter;
+        int best_score = -1;
+        auto consider_drafter = [&](const fs::path& dp) {
+            const std::string dn = ascii_lower_str(dp.filename().string());
+            const bool same_dir = (canonical_path_key(dp.parent_path()) == canonical_path_key(mdir));
+            int score = same_dir ? 50 : 10;
+            if (ce.family == "qwen4") {
+                if (dn.find("dmtp") == std::string::npos) return;
+                if (mem_preset == "1m" && dn.find("v1prefix") != std::string::npos) score += 30;
+                else if (mem_preset != "1m" && dn.find("joint") != std::string::npos) score += 30;
+                else score += 15;
+            } else {
+                if (dn.find("dflash2") == std::string::npos && dn.find("assistant") == std::string::npos) return;
+                if (dn.rfind(stem_low, 0) == 0) score += 40;
+                else if (ce.family == "muse-glimmer" && dn.find("muse") != std::string::npos) score += 25;
+                else if (ce.family == "mistral5-nano" && (dn.find("nemo") != std::string::npos || dn.find("mistral") != std::string::npos)) score += 25;
+                else if (ce.family == "flash-next" && dn.find("flash") != std::string::npos) score += 25;
+                else if (!same_dir) return;
+            }
+            if (score > best_score) {
+                best_score = score;
+                best_drafter = dp;
+            }
+        };
+        for (const auto& dp : drafter_janes) consider_drafter(dp);
+        // Also scan mdir directly in case active model was outside models_dir
+        if (fs::exists(mdir, ec) && fs::is_directory(mdir, ec)) {
+            for (const auto& entry : fs::directory_iterator(mdir, ec)) {
+                if (ec) break;
+                if (entry.is_regular_file(ec) && ascii_lower_str(entry.path().extension().string()) == ".jane" &&
+                    is_drafter_filename(entry.path().filename().string())) {
+                    consider_drafter(entry.path());
+                }
+            }
+        }
+        if (!best_drafter.empty()) {
+            ce.drafter_path = best_drafter.string();
+            ce.drafter_file = best_drafter.filename().string();
+        }
+
+        // 2. Pair PLE (DF11 .bin for qwen4; .ple for flash-next)
+        if (fs::exists(mdir, ec) && fs::is_directory(mdir, ec)) {
+            for (const auto& entry : fs::directory_iterator(mdir, ec)) {
+                if (ec) break;
+                if (!entry.is_regular_file(ec)) continue;
+                const std::string fn = ascii_lower_str(entry.path().filename().string());
+                if (ce.family == "qwen4" && fn.find("ple-df11") != std::string::npos &&
+                    ascii_lower_str(entry.path().extension().string()) == ".bin") {
+                    ce.ple_path = entry.path().string();
+                    ce.ple_file = entry.path().filename().string();
+                    ce.ple_is_df11 = true;
+                    break;
+                }
+                if (ce.family == "flash-next" && ascii_lower_str(entry.path().extension().string()) == ".ple") {
+                    if (ce.ple_path.empty() || fn.rfind(stem_low, 0) == 0 || fn.find("ng3") != std::string::npos) {
+                        ce.ple_path = entry.path().string();
+                        ce.ple_file = entry.path().filename().string();
+                        ce.ple_is_df11 = false;
+                    }
+                }
+            }
+        }
+
+        // 3. Pair Tokenizer
+        const bool prefer_tekken = (ce.tokenizer_type.find("tekken") != std::string::npos);
+        std::vector<fs::path> tok_cands;
+        if (prefer_tekken) {
+            tok_cands.push_back(mdir / "tekken.json");
+            if (!root_dir.empty()) tok_cands.push_back(root_dir / "tekken.json");
+        }
+        tok_cands.push_back(mdir / "tokenizer.json");
+        if (!root_dir.empty()) tok_cands.push_back(root_dir / "tokenizer.json");
+        for (const auto& tc : tok_cands) {
+            if (fs::exists(tc, ec) && fs::is_regular_file(tc, ec)) {
+                ce.tokenizer_path = tc.string();
+                ce.tokenizer_file = tc.filename().string();
+                break;
+            }
+        }
+
+        ce.quant_recipe = quant_recipe_for_model(ce.family, !ce.ple_path.empty(), !ce.drafter_path.empty());
+    }
+
+    return models;
+}
+
+std::string serialize_catalog_json(const std::vector<CatalogEntry>& models) {
+    std::ostringstream oss;
+    oss << "{\"object\":\"list\",\"models\":[";
+    for (size_t i = 0; i < models.size(); ++i) {
+        const auto& m = models[i];
+        if (i > 0) oss << ",";
+        char sz_buf[32];
+        const double gib = static_cast<double>(m.file_size_bytes) / (1024.0 * 1024.0 * 1024.0);
+        std::snprintf(sz_buf, sizeof(sz_buf), "%.2f", gib);
+        oss << "{\"id\":\"" << json_escape(m.id)
+            << "\",\"catalog_key\":\"" << json_escape(m.catalog_key)
+            << "\",\"filename\":\"" << json_escape(m.filename)
+            << "\",\"family\":\"" << json_escape(m.family)
+            << "\",\"arch_family\":\"" << json_escape(m.arch_family)
+            << "\",\"file_size_bytes\":" << m.file_size_bytes
+            << ",\"file_size_gib\":" << sz_buf
+            << ",\"drafter_paired\":" << (!m.drafter_path.empty() ? "true" : "false")
+            << ",\"drafter_file\":\"" << json_escape(m.drafter_file)
+            << "\",\"ple_paired\":" << (!m.ple_path.empty() ? "true" : "false")
+            << ",\"ple_file\":\"" << json_escape(m.ple_file)
+            << "\",\"tokenizer_paired\":" << (!m.tokenizer_path.empty() ? "true" : "false")
+            << ",\"tokenizer_file\":\"" << json_escape(m.tokenizer_file)
+            << "\",\"quant_recipe\":\"" << json_escape(m.quant_recipe)
+            << "\",\"hf_repo_url\":\"" << json_escape(m.hf_repo_url)
+            << "\",\"active\":" << (m.active ? "true" : "false")
+            << ",\"capabilities\":{"
+            << "\"supports_sam\":" << (m.capabilities.supports_sam ? "true" : "false")
+            << ",\"supports_drafter\":" << (m.capabilities.supports_drafter ? "true" : "false")
+            << ",\"supports_k4v4\":" << (m.capabilities.supports_k4v4 ? "true" : "false")
+            << ",\"supports_thinking\":" << (m.capabilities.supports_thinking ? "true" : "false")
+            << ",\"max_ctx\":" << m.capabilities.max_ctx
+            << "}}";
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+ActiveModelMeta build_active_model_meta(
+    const RunnerInfo& rinfo,
+    const ServerConfig& cfg,
+    const IChatTemplate& chat_tmpl,
+    const std::string& health_extra)
+{
+    ActiveModelMeta am;
+    am.model_id = rinfo.model_id;
+    am.arch = rinfo.arch_family;
+    am.model_family = family_from_arch_str(rinfo.arch_family);
+    am.kv_mode = rinfo.kv_label;
+    am.drafter_mode = rinfo.drafter_label;
+    am.repo_url = kPhyloticRepoUrl;
+    const std::string fn = cfg.model_path.empty() ? rinfo.model_id
+        : std::filesystem::path(cfg.model_path).filename().string();
+    am.hf_repo_url = hf_repo_for_family(am.model_family, fn);
+    const bool has_ple = !cfg.ple_path.empty() || !cfg.ple_df11_path.empty();
+    const bool has_drafter = !cfg.drafter_path.empty() || !cfg.drafter_v3_path.empty() || !cfg.drafter_dmtp_path.empty();
+    am.quant_recipe = quant_recipe_for_model(am.model_family, has_ple, has_drafter);
+
+    bool sam_ok = !cfg.no_sam;
+    if (health_extra.find("\"sam_max_k\":0") != std::string::npos) {
+        sam_ok = false;
+    }
+    am.capabilities.supports_sam = sam_ok;
+    am.capabilities.supports_drafter = (rinfo.arch_family != "tokenizer_only");
+    am.capabilities.supports_k4v4 = (rinfo.arch_family != "tokenizer_only");
+    am.capabilities.supports_thinking = chat_tmpl.tags().supports_thinking;
+    am.capabilities.max_ctx = rinfo.max_context;
+    return am;
+}
+
+} // namespace
 
 static std::string http_exchange(int port, const std::string& raw_req, bool half_close_tx = false) {
     optc_sock_t s = socket(AF_INET, SOCK_STREAM, 0);
@@ -115,11 +624,15 @@ static void init_env_defaults(ServerConfig& cfg) {
     }
 }
 
-static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg) {
+static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
     init_env_defaults(cfg);
 
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
+        else if (std::strcmp(argv[i], "--model-preset") == 0 && i + 1 < argc) opts.model_preset = normalize_preset_name(argv[++i]);
+        else if (std::strcmp(argv[i], "--models-dir") == 0 && i + 1 < argc) opts.models_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) opts.mem_preset = ascii_lower_str(argv[++i]);
+        else if (std::strcmp(argv[i], "--24gb") == 0) opts.mem_preset = "24gb";
         else if (std::strcmp(argv[i], "--drafter") == 0 && i + 1 < argc) cfg.drafter_path = argv[++i];
         else if (std::strcmp(argv[i], "--drafter-v3") == 0 && i + 1 < argc) cfg.drafter_v3_path = argv[++i];
         else if (std::strcmp(argv[i], "--solospec-lora") == 0 && i + 1 < argc) cfg.solospec_lora_path = argv[++i];
@@ -175,15 +688,17 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg) {
             }
         }
         else if (std::strcmp(argv[i], "--k-draft") == 0 && i + 1 < argc) cfg.k_draft_override = (std::max)(1, (std::min)(15, std::atoi(argv[++i])));
-        else if (std::strcmp(argv[i], "--sam") == 0) { cfg.sam_enabled = true; cfg.no_sam = false; }
-        else if (std::strcmp(argv[i], "--no-sam") == 0) { cfg.no_sam = true; cfg.sam_enabled = false; }
+        else if (std::strcmp(argv[i], "--sam") == 0) { cfg.sam_enabled = true; cfg.no_sam = false; opts.explicit_sam = true; }
+        else if (std::strcmp(argv[i], "--no-sam") == 0) { cfg.no_sam = true; cfg.sam_enabled = false; opts.explicit_sam = true; }
         else if (std::strcmp(argv[i], "--sam-tail-only") == 0) cfg.sam_tail_only = true;
         else if (std::strcmp(argv[i], "--sam-k") == 0 && i + 1 < argc) {
             cfg.sam_k = (std::max)(1, (std::min)(63, std::atoi(argv[++i])));
             cfg.sam_k_explicit = true;
+            opts.explicit_sam = true;
         }
         else if (std::strcmp(argv[i], "--sam-max-k") == 0 && i + 1 < argc) {
             int v = std::atoi(argv[++i]);
+            opts.explicit_sam = true;
             if (v <= 0) { cfg.no_sam = true; cfg.sam_enabled = false; cfg.sam_max_k = 0; cfg.sam_max_k_explicit = true; }
             else {
                 cfg.sam_max_k = (std::max)(1, (std::min)(63, v));
@@ -222,9 +737,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg) {
         else if (std::strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) { cfg.tok_path = argv[++i]; cfg.tok_path_explicit = true; }
         else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) cfg.host = argv[++i];
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) cfg.port = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) cfg.max_ctx_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) { cfg.max_ctx_override = std::atoi(argv[++i]); opts.explicit_max_ctx = true; }
         else if (std::strcmp(argv[i], "--vram-mb") == 0 && i + 1 < argc) cfg.vram_mb_override = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) cfg.prefill_chunk_override = std::atoi(argv[++i]);
+        else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) { cfg.prefill_chunk_override = std::atoi(argv[++i]); opts.explicit_prefill_chunk = true; }
         else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
             float v = static_cast<float>(std::atof(argv[++i]));
             cfg.default_temperature = (std::max)(0.0f, (std::min)(2.0f, v));
@@ -255,14 +770,84 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg) {
             cfg.loop_depth = (std::max)(1, (std::min)(3, std::atoi(argv[++i])));
             cfg.loop_depth_explicit = true;
         }
-        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { cfg.k8v8_only_kv = true; cfg.k8v8_only_explicit_off = false; }
-        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; }
-        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; }
+        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { cfg.k8v8_only_kv = true; cfg.k8v8_only_explicit_off = false; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--lsa-indexer") == 0) cfg.lsa_indexer_enabled = true;
         else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id_override = argv[++i];
         else if (std::strcmp(argv[i], "--smoke-self-test") == 0) cfg.smoke_test = true;
+    }
+
+    // Apply --model-preset auto-discovery & optimal defaults when requested
+    if (!opts.model_preset.empty()) {
+        if (opts.model_preset != "qwen4" && opts.model_preset != "muse-glimmer" &&
+            opts.model_preset != "mistral5-nano" && opts.model_preset != "flash-next") {
+            fprintf(stderr, "[OPTC-SERVER] Invalid --model-preset '%s' (expected qwen4|muse-glimmer|mistral5-nano|flash-next)\n",
+                    opts.model_preset.c_str());
+            return false;
+        }
+        if (opts.models_dir.empty()) {
+            const std::string home = get_env_str("USERPROFILE").empty() ? get_env_str("HOME") : get_env_str("USERPROFILE");
+            if (!home.empty()) {
+                auto def_cache = std::filesystem::path(home) / ".cache" / "phylotic" / "models";
+                std::error_code ec;
+                if (std::filesystem::exists(def_cache, ec)) {
+                    opts.models_dir = def_cache.string();
+                }
+            }
+            if (opts.models_dir.empty()) opts.models_dir = ".";
+        }
+        const auto catalog = scan_models_catalog(opts.models_dir, cfg.model_path, opts.mem_preset);
+        if (cfg.model_path.empty()) {
+            for (const auto& m : catalog) {
+                if (m.family == opts.model_preset) {
+                    cfg.model_path = m.full_path;
+                    if (cfg.drafter_path.empty() && !m.drafter_path.empty()) cfg.drafter_path = m.drafter_path;
+                    if (cfg.ple_path.empty() && cfg.ple_df11_path.empty() && !m.ple_path.empty()) {
+                        if (m.ple_is_df11) cfg.ple_df11_path = m.ple_path;
+                        else cfg.ple_path = m.ple_path;
+                    }
+                    if (!cfg.tok_path_explicit && !m.tokenizer_path.empty()) {
+                        cfg.tok_path = m.tokenizer_path;
+                    }
+                    if (!opts.explicit_max_ctx && m.default_max_ctx > 0) {
+                        cfg.max_ctx_override = m.default_max_ctx;
+                    }
+                    printf("[OPTC-SERVER] Preset '%s' resolved -> %s (drafter=%s, ple=%s, max_ctx=%d)\n",
+                           opts.model_preset.c_str(), m.filename.c_str(),
+                           m.drafter_file.empty() ? "none" : m.drafter_file.c_str(),
+                           m.ple_file.empty() ? "none" : m.ple_file.c_str(),
+                           cfg.max_ctx_override);
+                    break;
+                }
+            }
+            if (cfg.model_path.empty()) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --model-preset '%s' found no matching .jane pack in '%s'\n",
+                        opts.model_preset.c_str(), opts.models_dir.c_str());
+                return false;
+            }
+        }
+        if (!opts.explicit_sam) {
+            cfg.sam_enabled = true;
+            cfg.no_sam = false;
+            cfg.sam_max_k = 63;
+            cfg.sam_max_k_explicit = true;
+        }
+    }
+
+    if (opts.mem_preset == "24gb") {
+        if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
+        if (!opts.explicit_prefill_chunk) cfg.prefill_chunk_override = 4096;
+        if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144);
+        }
+    } else if (opts.mem_preset == "1m") {
+        if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
+        if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960);
+        }
     }
 
     if (!cfg.ple_path.empty() && !cfg.ple_df11_path.empty()) {
@@ -312,12 +897,395 @@ static std::string auto_discover_tokenizer_path(
         if (std::filesystem::exists(cand_tekken, ec)) return cand_tekken.string();
         if (std::filesystem::exists("tekken.json", ec)) return "tekken.json";
     }
-    if (!std::filesystem::exists(cfg.tok_path, ec)) {
-        auto cand_tok = model_dir / "tokenizer.json";
-        if (std::filesystem::exists(cand_tok, ec)) return cand_tok.string();
-    }
+    auto cand_tok = model_dir / "tokenizer.json";
+    if (std::filesystem::exists(cand_tok, ec)) return cand_tok.string();
+    if (std::filesystem::exists(cfg.tok_path, ec)) return cfg.tok_path;
     return cfg.tok_path;
 }
+
+struct LoadedModelBundle {
+    std::unique_ptr<IModelRunner> runner;
+    std::shared_ptr<ITokenizer> tok;
+    std::shared_ptr<const IChatTemplate> chat_tmpl;
+    RunnerInfo rinfo;
+    ServerConfig cfg;
+};
+
+static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
+    ServerConfig cfg = in_cfg;
+    bool has_parsed_meta = false;
+    ParsedModelMeta parsed_meta;
+    std::string tokenizer_type = "qwen4_bpe";
+    std::string chat_template_name = "qwen4";
+
+    if (!cfg.model_path.empty()) {
+        OptcReader rd(cfg.model_path);
+        const std::string meta = rd.metadata_json();
+        printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
+               cfg.model_path.c_str(), rd.header().tensor_count,
+               rd.header().total_file_bytes / (1024.0 * 1024.0));
+        parsed_meta = parse_jane_metadata(meta);
+        has_parsed_meta = true;
+        if (!parsed_meta.shape.tokenizer_type.empty()) tokenizer_type = parsed_meta.shape.tokenizer_type;
+        if (!parsed_meta.shape.chat_template.empty())  chat_template_name = parsed_meta.shape.chat_template;
+    }
+
+    cfg.tok_path = auto_discover_tokenizer_path(cfg, tokenizer_type);
+
+    std::shared_ptr<ITokenizer> tok = create_tokenizer(tokenizer_type);
+    std::shared_ptr<const IChatTemplate> chat_tmpl =
+        (!cfg.reasoning_effort.empty() && chat_template_name == "qwen4")
+            ? std::static_pointer_cast<const IChatTemplate>(
+                  std::make_shared<Qwen4ChatTemplate>(cfg.reasoning_effort))
+            : create_chat_template(chat_template_name);
+
+    auto t_tok0 = std::chrono::steady_clock::now();
+    double tok_load_ms = 0.0;
+    std::exception_ptr tok_load_err = nullptr;
+    std::thread tok_load_thread([&]() {
+        try {
+            tok->load_from_file(cfg.tok_path);
+            auto t_tok1 = std::chrono::steady_clock::now();
+            tok_load_ms = std::chrono::duration<double, std::milli>(t_tok1 - t_tok0).count();
+        } catch (...) {
+            tok_load_err = std::current_exception();
+        }
+    });
+    struct TokThreadGuard {
+        std::thread& t;
+        ~TokThreadGuard() { if (t.joinable()) t.join(); }
+    } tok_guard{tok_load_thread};
+
+    auto finish_tok_load = [&]() {
+        if (tok_load_thread.joinable()) {
+            tok_load_thread.join();
+            if (tok_load_err) std::rethrow_exception(tok_load_err);
+            printf("[OPTC-SERVER] Loaded pure C++20 %s tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
+                   tok->tokenizer_kind(), tok->vocab_size(), tok_load_ms);
+        }
+    };
+
+    std::unique_ptr<IModelRunner> runner = create_model_runner(
+        cfg, tok, finish_tok_load, chat_tmpl, has_parsed_meta ? &parsed_meta : nullptr);
+    finish_tok_load();
+
+    LoadedModelBundle b;
+    b.rinfo = runner->info();
+    b.runner = std::move(runner);
+    b.tok = std::move(tok);
+    b.chat_tmpl = std::move(chat_tmpl);
+    b.cfg = std::move(cfg);
+    return b;
+}
+
+class LiveModelManager {
+public:
+    LiveModelManager(LoadedModelBundle initial, ServerCliOptions opts)
+        : bundle_(std::move(initial)), opts_(std::move(opts))
+    {
+        if (opts_.models_dir.empty() && !bundle_.cfg.model_path.empty()) {
+            opts_.models_dir = std::filesystem::path(bundle_.cfg.model_path).parent_path().string();
+        }
+        status_.active_model_id = bundle_.rinfo.model_id;
+    }
+
+    ~LiveModelManager() {
+        if (switch_thread_.joinable()) {
+            switch_thread_.join();
+        }
+        if (bundle_.runner) {
+            bundle_.runner->stop_background_warmup();
+        }
+    }
+
+    void bind_server(OptcHttpServer* srv) {
+        srv_ = srv;
+        if (!srv_) return;
+        hook_active_runner_to_server();
+        srv_->set_catalog_cb([this]() -> std::string {
+            return build_catalog_json();
+        });
+        srv_->set_switch_model_cb([this](const std::string& body) -> std::pair<int, std::string> {
+            return start_switch_request(body);
+        });
+        srv_->set_switch_status_cb([this]() -> std::string {
+            return build_switch_status_json();
+        });
+    }
+
+    GenerateStats generate(const GenerateRequest& req, TokenCallback cb) {
+        // Called under OptcHttpServer::gen_mu_, so bundle_.runner cannot be mutated concurrently!
+        if (!bundle_.runner) {
+            throw std::runtime_error("No active model loaded (previous switch failed); switch to a valid model");
+        }
+        return bundle_.runner->generate(req, std::move(cb));
+    }
+
+    IModelRunner* active_runner() noexcept { return bundle_.runner.get(); }
+    const RunnerInfo& active_info() const noexcept { return bundle_.rinfo; }
+    const IChatTemplate& active_chat_template() const noexcept { return *bundle_.chat_tmpl; }
+
+    void start_warmup() {
+        if (bundle_.runner) bundle_.runner->start_background_warmup();
+    }
+
+    void stop_warmup() {
+        if (bundle_.runner) bundle_.runner->stop_background_warmup();
+    }
+
+private:
+    struct SwitchStatus {
+        std::string state = "idle"; // idle | draining | unloading | loading | warming | ready | error
+        int progress = 0;
+        std::string target_model_id;
+        std::string target_family;
+        std::string active_model_id;
+        std::string message;
+        std::string error;
+        double elapsed_ms = 0.0;
+        uint64_t switch_seq = 0;
+        std::chrono::steady_clock::time_point t0{};
+        bool active_timer = false;
+    };
+
+    LoadedModelBundle bundle_;
+    ServerCliOptions opts_;
+    OptcHttpServer* srv_ = nullptr;
+    mutable std::mutex state_mu_;
+    SwitchStatus status_;
+    std::atomic<bool> in_progress_{false};
+    std::thread switch_thread_;
+
+    void hook_active_runner_to_server() {
+        if (!srv_ || !bundle_.runner) return;
+        IModelRunner* raw = bundle_.runner.get();
+        raw->set_live_telemetry_hooks(LiveTelemetryHooks{
+            srv_,
+            [](void* ctx, int prompt_n, int cache_n) {
+                static_cast<OptcHttpServer*>(ctx)->note_live_prefill(prompt_n, cache_n);
+            },
+            [](void* ctx, int n_tokens) {
+                static_cast<OptcHttpServer*>(ctx)->add_live_tokens(n_tokens);
+            }
+        });
+        const std::string health_extra = raw->health_extra_json();
+        ActiveModelMeta am = build_active_model_meta(bundle_.rinfo, bundle_.cfg, *bundle_.chat_tmpl, health_extra);
+        srv_->update_active_model(
+            bundle_.rinfo.model_id,
+            bundle_.rinfo.arch_family,
+            bundle_.chat_tmpl,
+            std::move(am),
+            health_extra,
+            [raw]() -> std::string { return raw->telemetry_extra_json(); });
+    }
+
+    std::string active_model_path_copy() const {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        return bundle_.cfg.model_path;
+    }
+
+    std::string build_catalog_json() const {
+        const auto models = scan_models_catalog(opts_.models_dir, active_model_path_copy(), opts_.mem_preset);
+        return serialize_catalog_json(models);
+    }
+
+    void set_status(const std::string& state, int progress, const std::string& message, const std::string& err = "") {
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            status_.state = state;
+            status_.progress = progress;
+            status_.message = message;
+            status_.error = err;
+            if (status_.active_timer) {
+                status_.elapsed_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - status_.t0).count();
+            }
+            if (state == "ready" || state == "error") {
+                status_.active_timer = false;
+            }
+            if (bundle_.runner) {
+                status_.active_model_id = bundle_.rinfo.model_id;
+            }
+        }
+        if (srv_) {
+            const bool is_sw = (state == "draining" || state == "unloading" || state == "loading" || state == "warming");
+            srv_->set_switching(is_sw, state, progress);
+        }
+    }
+
+    std::string build_switch_status_json() const {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        double elapsed = status_.elapsed_ms;
+        if (status_.active_timer) {
+            elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - status_.t0).count();
+        }
+        char eb[32];
+        std::snprintf(eb, sizeof(eb), "%.1f", elapsed);
+        std::ostringstream oss;
+        oss << "{\"state\":\"" << json_escape(status_.state)
+            << "\",\"progress\":" << status_.progress
+            << ",\"target_model_id\":\"" << json_escape(status_.target_model_id)
+            << "\",\"target_family\":\"" << json_escape(status_.target_family)
+            << "\",\"active_model_id\":\"" << json_escape(status_.active_model_id)
+            << "\",\"message\":\"" << json_escape(status_.message)
+            << "\",\"error\":\"" << json_escape(status_.error)
+            << "\",\"elapsed_ms\":" << eb
+            << ",\"switch_seq\":" << status_.switch_seq << "}";
+        return oss.str();
+    }
+
+    std::pair<int, std::string> start_switch_request(const std::string& body) {
+        JsonVal root;
+        if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+            return {400, "{\"error\":\"Invalid JSON body\"}"};
+        }
+        std::string req_key, req_id, req_family;
+        if (const auto* v = root.get("catalog_key"); v && v->kind == JsonVal::JStr) req_key = v->str;
+        if (const auto* v = root.get("model_id"); v && v->kind == JsonVal::JStr) req_id = v->str;
+        if (const auto* v = root.get("model"); v && v->kind == JsonVal::JStr && req_id.empty()) req_id = v->str;
+        if (const auto* v = root.get("family"); v && v->kind == JsonVal::JStr) req_family = normalize_preset_name(v->str);
+
+        if (req_key.empty() && req_id.empty() && req_family.empty()) {
+            return {400, "{\"error\":\"Missing 'catalog_key', 'model_id', or 'family'\"}"};
+        }
+
+        const auto catalog = scan_models_catalog(opts_.models_dir, active_model_path_copy(), opts_.mem_preset);
+        CatalogEntry target;
+        bool found = false;
+        for (const auto& m : catalog) {
+            if (!req_key.empty() && (m.catalog_key == req_key || m.filename == req_key)) {
+                target = m; found = true; break;
+            }
+            if (!req_id.empty() && (m.id == req_id || m.catalog_key == req_id || m.filename == req_id)) {
+                target = m; found = true; break;
+            }
+            if (!req_family.empty() && m.family == req_family) {
+                target = m; found = true; break;
+            }
+        }
+        if (!found) {
+            return {404, "{\"error\":\"Requested model not found in catalog\"}"};
+        }
+
+        bool expected = false;
+        if (!in_progress_.compare_exchange_strong(expected, true)) {
+            return {409, "{\"error\":\"Model switch already in progress\"}"};
+        }
+
+        if (switch_thread_.joinable()) {
+            switch_thread_.join();
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            ++status_.switch_seq;
+            status_.state = "draining";
+            status_.progress = 10;
+            status_.target_model_id = target.id;
+            status_.target_family = target.family;
+            status_.message = "Draining in-flight requests...";
+            status_.error.clear();
+            status_.elapsed_ms = 0.0;
+            status_.t0 = std::chrono::steady_clock::now();
+            status_.active_timer = true;
+        }
+        if (srv_) srv_->set_switching(true, "draining", 10);
+
+        // Optional per-switch overrides (e.g. k4v4_only_kv / max_ctx)
+        bool override_k4v4 = false;
+        bool has_override_k4v4 = false;
+        int override_max_ctx = 0;
+        if (const auto* v = root.get("k4v4_only_kv"); v && v->kind == JsonVal::JBool) {
+            override_k4v4 = v->b;
+            has_override_k4v4 = true;
+        }
+        if (const auto* v = root.get("max_ctx"); v && v->kind == JsonVal::JNum && v->num > 0) {
+            override_max_ctx = static_cast<int>(v->num);
+        }
+
+        switch_thread_ = std::thread([this, target, has_override_k4v4, override_k4v4, override_max_ctx]() {
+            execute_switch(target, has_override_k4v4, override_k4v4, override_max_ctx);
+        });
+
+        return {202, build_switch_status_json()};
+    }
+
+    void execute_switch(const CatalogEntry& target, bool has_override_k4v4, bool override_k4v4, int override_max_ctx) {
+        try {
+            // 1. Drain in-flight requests cleanly via OptcHttpServer::gen_mu_
+            set_status("draining", 10, "Draining in-flight requests...");
+            std::unique_lock<std::mutex> gen_lk = srv_->acquire_gen_lock();
+
+            // 2. Stop old warmup, detach server callbacks, destroy old IModelRunner -> 100% GPU VRAM released!
+            set_status("unloading", 30, "Stopping warmup & releasing GPU VRAM...");
+            srv_->detach_runner_callbacks();
+            if (bundle_.runner) {
+                bundle_.runner->stop_background_warmup();
+                bundle_.runner.reset();
+            }
+            bundle_.tok.reset();
+            bundle_.chat_tmpl.reset();
+            (void)cudaDeviceSynchronize();
+
+            // 3. Build clean ServerConfig for the newly selected model
+            set_status("loading", 55, "Loading " + target.id + " (" + target.family + ")...");
+            ServerConfig next_cfg;
+            next_cfg.host = bundle_.cfg.host;
+            next_cfg.port = bundle_.cfg.port;
+            next_cfg.model_path = target.full_path;
+            next_cfg.drafter_path = target.drafter_path;
+            if (!target.ple_path.empty()) {
+                if (target.ple_is_df11) next_cfg.ple_df11_path = target.ple_path;
+                else next_cfg.ple_path = target.ple_path;
+            }
+            if (!target.tokenizer_path.empty()) {
+                next_cfg.tok_path = target.tokenizer_path;
+                next_cfg.tok_path_explicit = true;
+            }
+            next_cfg.sam_enabled = true;
+            next_cfg.sam_max_k = 63;
+            next_cfg.sam_max_k_explicit = true;
+            if (has_override_k4v4) {
+                next_cfg.k4v4_only_kv = override_k4v4;
+            } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
+                next_cfg.k4v4_only_kv = true;
+            }
+            if (opts_.mem_preset == "24gb") {
+                next_cfg.prefill_chunk_override = 4096;
+            }
+            if (override_max_ctx > 0) {
+                next_cfg.max_ctx_override = override_max_ctx;
+            } else if (target.default_max_ctx > 0) {
+                next_cfg.max_ctx_override = target.default_max_ctx;
+            }
+
+            LoadedModelBundle next_bundle = load_model_bundle(next_cfg);
+
+            // 4. Warmup & atomic server state update
+            set_status("warming", 85, "Binding runtime & starting background graph warmup...");
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                bundle_ = std::move(next_bundle);
+            }
+            hook_active_runner_to_server();
+            srv_->reset_telemetry();
+            bundle_.runner->start_background_warmup();
+
+            gen_lk.unlock();
+            set_status("ready", 100, "Loaded " + bundle_.rinfo.model_id);
+            printf("[PHYLOTIC] Live model switch READY -> %s (%s, max_ctx=%d)\n",
+                   bundle_.rinfo.model_id.c_str(), bundle_.rinfo.arch_family.c_str(), bundle_.rinfo.max_context);
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[PHYLOTIC] Live model switch FAILED: %s\n", e.what());
+            set_status("error", 0, "Model switch failed", e.what());
+        } catch (...) {
+            fprintf(stderr, "[PHYLOTIC] Live model switch FAILED (unknown exception)\n");
+            set_status("error", 0, "Model switch failed", "Unknown exception");
+        }
+        in_progress_.store(false, std::memory_order_release);
+    }
+};
 
 static int run_smoke_self_test(
     OptcHttpServer& srv,
@@ -374,7 +1342,6 @@ static int run_smoke_self_test(
     }
     printf("  [PASS 4/5] POST /v1/messages (Anthropic SSE stream) -> 200 OK\n");
 
-    // P0 Regression Gate: Cold vs Warm Prefix-Cache-Hit exact token-for-token parity (non-streaming JSON)!
     std::string b5 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cache exactness check alpha beta gamma\"}]}";
     auto r5_cold = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
     auto r5_warm = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b5.size()) + "\r\n\r\n" + b5);
@@ -387,7 +1354,6 @@ static int run_smoke_self_test(
     }
     printf("  [PASS 5/8] Prefix-Cache Cold vs Warm Hit -> 100%% IDENTICAL output (+timings present)\n");
 
-    // Bucket B Strike 4B: Recursive-descent JSON parser unit + live HTTP checks
     {
         const std::string tricky_json =
             "{\"model\":\"m\",\"max_tokens\":12,\"temperature\":0.7,\"top_p\":0.9,\"top_k\":20,\"seed\":42,"
@@ -399,10 +1365,7 @@ static int run_smoke_self_test(
             parsed.messages[1].role != "user" ||
             parsed.messages[1].content != "Code: {\"role\":\"assistant\",\"content\":\"FAKE\"} + end" ||
             parsed.seed != 42 || parsed.top_k != 20) {
-            fprintf(stderr, "FAIL JSON parser unit test (msgs=%zu, sys='%s', usr='%s')\n",
-                    parsed.messages.size(),
-                    parsed.messages.size() > 0 ? parsed.messages[0].content.c_str() : "",
-                    parsed.messages.size() > 1 ? parsed.messages[1].content.c_str() : "");
+            fprintf(stderr, "FAIL JSON parser unit test\n");
             return 1;
         }
         auto r6 = http_exchange(p, "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(tricky_json.size()) + "\r\n\r\n" + tricky_json);
@@ -413,8 +1376,6 @@ static int run_smoke_self_test(
         printf("  [PASS 6/8] Anthropic content-block array + embedded role/content JSON -> 200 OK\n");
     }
 
-    // HTTP hardening: chunked -> 501, >32MiB Content-Length -> 413, malformed Content-Length -> 400,
-    // invalid JSON -> 400, truncated EOF body -> 400, X-Content-Length must NOT collide!
     {
         auto r_chunked = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
         auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n");
@@ -425,15 +1386,13 @@ static int run_smoke_self_test(
         if (r_chunked.find("501") == std::string::npos || r_big.find("413") == std::string::npos ||
             r_bad_cl.find("400") == std::string::npos  || r_bad_js.find("400") == std::string::npos ||
             r_trunc.find("400") == std::string::npos   || r_xhdr.find("200 OK") == std::string::npos) {
-            fprintf(stderr, "FAIL HTTP hardening!\n  chunked='%s'\n  big='%s'\n  bad_cl='%s'\n  bad_js='%s'\n  trunc='%s'\n  xhdr='%s'\n",
-                    r_chunked.c_str(), r_big.c_str(), r_bad_cl.c_str(), r_bad_js.c_str(), r_trunc.c_str(), r_xhdr.c_str());
+            fprintf(stderr, "FAIL HTTP hardening!\n");
             return 1;
         }
         printf("  [PASS 7/9] HTTP Hardening (chunked->501, >32MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
     }
 
     if (rinfo.is_gpu_engine) {
-        // Bucket B Strike 1: Sampled speculative decode check (verifies temp/seed propagation under --drafter / --sam!)
         std::string bs1 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":101,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
         std::string bs2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":909,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Sampled spec check\"}]}";
         auto rs1a = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs1.size()) + "\r\n\r\n" + bs1);
@@ -441,17 +1400,16 @@ static int run_smoke_self_test(
         auto rs2  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bs2.size()) + "\r\n\r\n" + bs2);
         if (rs1a.find("200 OK") == std::string::npos || rs1b.find("200 OK") == std::string::npos ||
             strip_timings_from_http_body(rs1a) != strip_timings_from_http_body(rs1b)) {
-            fprintf(stderr, "FAIL Sampled determinism (same seed mismatch)!\n  A: %s\n  B: %s\n", rs1a.c_str(), rs1b.c_str());
+            fprintf(stderr, "FAIL Sampled determinism!\n");
             return 1;
         }
         if (strip_timings_from_http_body(rs1a) == strip_timings_from_http_body(rs2)) {
-            fprintf(stderr, "FAIL Sampled seed sensitivity (seed=101 and seed=909 returned identical output -> sampling ignored)!\n");
+            fprintf(stderr, "FAIL Sampled seed sensitivity!\n");
             return 1;
         }
         printf("  [PASS 8/9] Sampled Decode (seed=101 deterministic + seed=909 distinct, drafter=%s)\n",
                rinfo.drafter_label.c_str());
 
-        // P0 Regression Check 9: Cross-request / Cross-temperature isolation!
         std::string p_cached_hi   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":1.2,\"top_k\":20,\"top_p\":0.95,\"seed\":777,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
         std::string p_cached_gr   = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp cached isolation zeta\"}]}";
         std::string p_uncached_gr = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":16,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Cross temp uncached isolation omega\"}]}";
@@ -467,21 +1425,18 @@ static int run_smoke_self_test(
         if (r_seed_cache.find("200 OK") == std::string::npos ||
             strip_timings_from_http_body(r_b1_hit) != strip_timings_from_http_body(r_b1_clean) ||
             strip_timings_from_http_body(r_b2_miss) != strip_timings_from_http_body(r_b2_clean)) {
-            fprintf(stderr, "FAIL P0 Cross-Temp Isolation!\n  B1_HIT:   %s\n  B1_CLEAN: %s\n  B2_MISS:  %s\n  B2_CLEAN: %s\n",
-                    r_b1_hit.c_str(), r_b1_clean.c_str(), r_b2_miss.c_str(), r_b2_clean.c_str());
+            fprintf(stderr, "FAIL P0 Cross-Temp Isolation!\n");
             return 1;
         }
-        // Oversized prompt (> max_context) -> HTTP 400 (no crash!)
         std::string huge_txt;
         huge_txt.reserve(static_cast<size_t>(rinfo.max_context) * 8);
         for (int i = 0; i < rinfo.max_context + 64; ++i) huge_txt += " word";
         std::string b_over = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":4,\"temperature\":0.0,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"" + huge_txt + "\"}]}";
         auto r_over = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(b_over.size()) + "\r\n\r\n" + b_over);
         if (r_over.find("400") == std::string::npos) {
-            fprintf(stderr, "FAIL Oversized prompt exception guard: expected 400, got '%s'\n", r_over.c_str());
+            fprintf(stderr, "FAIL Oversized prompt exception guard: expected 400\n");
             return 1;
         }
-        // Verify K8V8-only / K4V4-only snapshot allocated 0 BF16 host bytes when enabled!
         const RunnerDiagnostics diag = runner.diagnostics();
         if (diag.k8v8_or_k4v4_only && diag.leaked_bf16_snapshot_bytes != 0) {
             fprintf(stderr, "FAIL K8V8-only PrefixSnapshot leaked BF16 host capacity (%zu bytes)!\n",
@@ -490,7 +1445,6 @@ static int run_smoke_self_test(
         }
         printf("  [PASS 9/10] Cross-Temp Isolation (cached+uncached greedy exact) + Oversized->400 + K8V8-Snap-0-Leak\n");
 
-        // Commit 6 Win 2 Regression Check 10: presence_penalty sensitivity + Basalt `<think>` answer_room wrap-up!
         {
             std::string bp0 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":48,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":0.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
             std::string bp2 = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":48,\"temperature\":0.9,\"top_k\":20,\"top_p\":0.95,\"seed\":555,\"presence_penalty\":2.0,\"frequency_penalty\":1.0,\"stream\":false,\"enable_thinking\":false,\"messages\":[{\"role\":\"user\",\"content\":\"Penalty test alpha\"}]}";
@@ -498,11 +1452,10 @@ static int run_smoke_self_test(
             auto rp2 = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bp2.size()) + "\r\n\r\n" + bp2);
             if (rp0.find("200 OK") == std::string::npos || rp2.find("200 OK") == std::string::npos ||
                 strip_timings_from_http_body(rp0) == strip_timings_from_http_body(rp2)) {
-                fprintf(stderr, "FAIL presence/frequency penalty check!\n  P0: %s\n  P2: %s\n", rp0.c_str(), rp2.c_str());
+                fprintf(stderr, "FAIL presence/frequency penalty check!\n");
                 return 1;
             }
             if (!chat_tmpl.tags().answer_room_wrap_phrase.empty()) {
-                // Answer-room wrap-up test: max_tokens=64 with enable_thinking=true MUST inject wrap phrase & emit non-empty `content`!
                 std::string bar = "{\"model\":\"" + served_model_id + "\",\"max_tokens\":64,\"temperature\":0.0,\"stream\":false,\"enable_thinking\":true,\"messages\":[{\"role\":\"user\",\"content\":\"Answer room wrap test\"}]}";
                 auto rar = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(bar.size()) + "\r\n\r\n" + bar);
                 if (rar.find("200 OK") == std::string::npos ||
@@ -518,7 +1471,6 @@ static int run_smoke_self_test(
             }
         }
 
-        // Phase 0 Check 11: 10x `decode_graph_while` determinism (`diff_bits == 0` on identical KV state)!
         {
             std::string det_err;
             if (!runner.verify_graph_determinism(/*steps=*/12, /*replays=*/10, det_err)) {
@@ -545,95 +1497,26 @@ int main(int argc, char** argv) {
     setvbuf(stderr, nullptr, _IONBF, 0);
 
     ServerConfig cfg;
-    if (!parse_cli_args(argc, argv, cfg)) {
+    ServerCliOptions opts;
+    if (!parse_cli_args(argc, argv, cfg, opts)) {
         return 1;
     }
 
     try {
-        // P1-5 Startup Overlap: Probe container header/metadata (<1 ms, pure CPU) FIRST so we
-        // know `tokenizer_type` and `chat_template`, auto-discover `tekken.json` vs `tokenizer.json`,
-        // spawn `tok_load_thread`, and overlap ~150 ms CPU tokenizer parse with 20 GiB GPU `load_optc()`!
-        bool has_parsed_meta = false;
-        ParsedModelMeta parsed_meta;
-        std::string tokenizer_type = "qwen4_bpe";
-        std::string chat_template_name = "qwen4";
+        LoadedModelBundle initial = load_model_bundle(cfg);
+        const RunnerInfo rinfo_copy = initial.rinfo;
+        LiveModelManager mgr(std::move(initial), opts);
 
-        if (!cfg.model_path.empty()) {
-            OptcReader rd(cfg.model_path);
-            const std::string meta = rd.metadata_json();
-            printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
-                   cfg.model_path.c_str(), rd.header().tensor_count,
-                   rd.header().total_file_bytes / (1024.0 * 1024.0));
-            parsed_meta = parse_jane_metadata(meta);
-            has_parsed_meta = true;
-            if (!parsed_meta.shape.tokenizer_type.empty()) tokenizer_type = parsed_meta.shape.tokenizer_type;
-            if (!parsed_meta.shape.chat_template.empty())  chat_template_name = parsed_meta.shape.chat_template;
-        }
-
-        cfg.tok_path = auto_discover_tokenizer_path(cfg, tokenizer_type);
-
-        std::shared_ptr<ITokenizer> tok = create_tokenizer(tokenizer_type);
-        std::shared_ptr<const IChatTemplate> chat_tmpl =
-            (!cfg.reasoning_effort.empty() && chat_template_name == "qwen4")
-                ? std::static_pointer_cast<const IChatTemplate>(
-                      std::make_shared<Qwen4ChatTemplate>(cfg.reasoning_effort))
-                : create_chat_template(chat_template_name);
-
-        // Wave T1: Overlap pure-CPU tokenizer load (~150 ms) with GPU init + .optc/.jane load!
-        auto t_tok0 = std::chrono::steady_clock::now();
-        double tok_load_ms = 0.0;
-        std::exception_ptr tok_load_err = nullptr;
-        std::thread tok_load_thread([&]() {
-            try {
-                tok->load_from_file(cfg.tok_path);
-                auto t_tok1 = std::chrono::steady_clock::now();
-                tok_load_ms = std::chrono::duration<double, std::milli>(t_tok1 - t_tok0).count();
-            } catch (...) {
-                tok_load_err = std::current_exception();
-            }
-        });
-        struct TokThreadGuard {
-            std::thread& t;
-            ~TokThreadGuard() { if (t.joinable()) t.join(); }
-        } tok_guard{tok_load_thread};
-
-        auto finish_tok_load = [&]() {
-            if (tok_load_thread.joinable()) {
-                tok_load_thread.join();
-                if (tok_load_err) std::rethrow_exception(tok_load_err);
-                printf("[OPTC-SERVER] Loaded pure C++20 %s tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
-                       tok->tokenizer_kind(), tok->vocab_size(), tok_load_ms);
-            }
+        GenerateFn gen_fn = [&mgr](const GenerateRequest& req, TokenCallback cb) -> GenerateStats {
+            return mgr.generate(req, std::move(cb));
         };
 
-        std::unique_ptr<IModelRunner> runner = create_model_runner(
-            cfg, tok, finish_tok_load, chat_tmpl, has_parsed_meta ? &parsed_meta : nullptr);
-        finish_tok_load();
-
-        const RunnerInfo rinfo = runner->info();
-
-        GenerateFn gen_fn = [&](const GenerateRequest& req, TokenCallback cb) -> GenerateStats {
-            return runner->generate(req, std::move(cb));
-        };
-
-        OptcHttpServer srv(rinfo.model_id, gen_fn, rinfo.arch_family, chat_tmpl);
-        runner->set_live_telemetry_hooks(LiveTelemetryHooks{
-            &srv,
-            [](void* ctx, int prompt_n, int cache_n) {
-                static_cast<OptcHttpServer*>(ctx)->note_live_prefill(prompt_n, cache_n);
-            },
-            [](void* ctx, int n_tokens) {
-                static_cast<OptcHttpServer*>(ctx)->add_live_tokens(n_tokens);
-            }
+        OptcHttpServer srv(mgr.active_info().model_id, gen_fn, mgr.active_info().arch_family, nullptr);
+        srv.set_host_hardware(probe_full_host_hardware(mgr.active_info().gpu_label));
+        srv.set_live_vram_cb([]() -> std::pair<double, double> {
+            return query_live_vram_mib();
         });
-
-        const std::string health_extra = runner->health_extra_json();
-        if (!health_extra.empty()) {
-            srv.set_health_extra_json(health_extra);
-        }
-        srv.set_telemetry_extra_cb([&runner]() -> std::string {
-            return runner->telemetry_extra_json();
-        });
+        mgr.bind_server(&srv);
 
         if (!srv.bind_and_listen(cfg.host, cfg.smoke_test ? 0 : cfg.port)) {
             fprintf(stderr, "[OPTC-SERVER] Failed to bind %s:%d\n", cfg.host.c_str(), cfg.port);
@@ -641,15 +1524,19 @@ int main(int argc, char** argv) {
         }
 
         if (cfg.smoke_test) {
-            return run_smoke_self_test(srv, *runner, rinfo, *chat_tmpl);
+            return run_smoke_self_test(srv, *mgr.active_runner(), rinfo_copy, mgr.active_chat_template());
         }
 
-        // P2-3: RAII guard ensures deferred background graph warmup thread is always cleanly stopped
-        RunnerWarmupGuard warmup_guard(runner.get());
+        struct WarmupStopGuard {
+            LiveModelManager& m;
+            ~WarmupStopGuard() { m.stop_warmup(); }
+        } warmup_guard{mgr};
+        mgr.start_warmup();
 
         printf("[PHYLOTIC] Listening on http://%s:%d\n"
                "           Live Telemetry Dashboard : http://%s:%d/\n"
-               "           OpenAI / Anthropic APIs  : /v1/chat/completions | /v1/messages | /v1/telemetry\n",
+               "           OpenAI / Anthropic APIs  : /v1/chat/completions | /v1/messages | /v1/telemetry\n"
+               "           Model Catalog / Admin    : /v1/models/catalog | /v1/admin/switch-model | /v1/telemetry/reset\n",
                cfg.host.c_str(), srv.bound_port(), cfg.host.c_str(), srv.bound_port());
         srv.serve_forever();
         return 0;
