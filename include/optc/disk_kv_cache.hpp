@@ -35,6 +35,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -412,9 +414,10 @@ public:
         hcrc = detail::Crc32c::update(hcrc, kv_mode.data(), kv_mode.size());
         detail::put_u32_le(hdr.data() + 52, hcrc);
 
+        const uint64_t pid = current_process_id();
         const uint64_t seq = temp_seq_.fetch_add(1, std::memory_order_relaxed);
         const std::filesystem::path tmp = dst.parent_path() /
-            (dst.filename().string() + ".tmp." + std::to_string(seq));
+            (dst.filename().string() + ".tmp." + std::to_string(pid) + "." + std::to_string(seq));
 
         {
             std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
@@ -728,6 +731,14 @@ public:
     }
 
 private:
+    static uint64_t current_process_id() noexcept {
+#ifdef _WIN32
+        return static_cast<uint64_t>(GetCurrentProcessId());
+#else
+        return static_cast<uint64_t>(getpid());
+#endif
+    }
+
     static bool atomic_replace_file(const std::filesystem::path& tmp, const std::filesystem::path& dst) noexcept {
 #ifdef _WIN32
         const std::wstring wtmp = tmp.wstring();

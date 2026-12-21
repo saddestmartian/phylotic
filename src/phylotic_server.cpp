@@ -1071,28 +1071,49 @@ public:
         if (bundle_.runner) bundle_.runner->stop_background_warmup();
     }
 
-    size_t warm_from_disk() {
+    size_t warm_from_disk() noexcept {
         if (!bundle_.runner || bundle_.cfg.kv_cache_dir.empty()) return 0;
-        const size_t warmed = bundle_.runner->warm_prefix_cache_from_disk();
-        if (warmed > 0) {
-            printf("[PHYLOTIC] Warmed %zu prefix snapshot(s) from disk KV cache (%s)\n",
-                   warmed, bundle_.cfg.kv_cache_dir.c_str());
+        try {
+            const size_t warmed = bundle_.runner->warm_prefix_cache_from_disk();
+            if (warmed > 0) {
+                printf("[PHYLOTIC] Warmed %zu prefix snapshot(s) from disk KV cache (%s)\n",
+                       warmed, bundle_.cfg.kv_cache_dir.c_str());
+            }
+            return warmed;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[PHYLOTIC] Warning: disk KV cache warm failed (%s): %s\n",
+                    bundle_.cfg.kv_cache_dir.c_str(), e.what());
+        } catch (...) {
+            fprintf(stderr, "[PHYLOTIC] Warning: disk KV cache warm failed (%s): unknown error\n",
+                    bundle_.cfg.kv_cache_dir.c_str());
         }
-        return warmed;
+        return 0;
     }
 
-    size_t flush_to_disk() {
+    size_t flush_to_disk() noexcept {
         if (!bundle_.runner || bundle_.cfg.kv_cache_dir.empty()) return 0;
-        const size_t flushed = bundle_.runner->flush_prefix_cache_to_disk();
-        if (flushed > 0) {
-            printf("[PHYLOTIC] Flushed %zu prefix snapshot(s) to disk KV cache (%s)\n",
-                   flushed, bundle_.cfg.kv_cache_dir.c_str());
+        try {
+            const size_t flushed = bundle_.runner->flush_prefix_cache_to_disk();
+            if (flushed > 0) {
+                printf("[PHYLOTIC] Flushed %zu prefix snapshot(s) to disk KV cache (%s)\n",
+                       flushed, bundle_.cfg.kv_cache_dir.c_str());
+            }
+            return flushed;
+        } catch (const std::exception& e) {
+            fprintf(stderr, "[PHYLOTIC] Warning: disk KV cache flush failed (%s): %s\n",
+                    bundle_.cfg.kv_cache_dir.c_str(), e.what());
+        } catch (...) {
+            fprintf(stderr, "[PHYLOTIC] Warning: disk KV cache flush failed (%s): unknown error\n",
+                    bundle_.cfg.kv_cache_dir.c_str());
         }
-        return flushed;
+        return 0;
     }
 
-    void shutdown() {
-        stop_warmup();
+    void shutdown() noexcept {
+        try {
+            stop_warmup();
+        } catch (...) {
+        }
         if (!shutdown_flushed_.exchange(true)) {
             (void)flush_to_disk();
         }
