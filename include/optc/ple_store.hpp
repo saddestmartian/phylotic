@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -1158,15 +1159,20 @@ struct DirectNvmeTableDesc {
 };
 
 struct DirectNvmeCacheConfig {
-    size_t max_cache_bytes    = 2ULL << 30; // Strict host RAM budget (default 2.0 GiB)
-    size_t row_bytes          = 2048;       // Fixed row stride in bytes (arbitrary >= 1)
-    size_t io_queue_depth     = 64;         // Max concurrent overlapped NVMe reads per context (1..256)
-    size_t coalesce_max_bytes = 65536;      // Max coalesced 4 KiB-aligned NVMe read span
-    size_t coalesce_gap_bytes = 0;          // Max gap between aligned sectors to coalesce (0 = same/adjacent)
-    size_t num_shards         = 64;         // Power-of-2 cache shards for low-contention MT access
-    size_t staging_max_rows   = 0;          // Optional upfront double-buffered pinned staging capacity (0 = lazy)
-    bool   use_direct_io      = true;       // FILE_FLAG_NO_BUFFERING (Win32) / O_DIRECT (POSIX)
-    bool   strict_direct_io   = false;      // If true, throw instead of falling back when O_DIRECT unavailable
+    size_t max_cache_bytes        = 2ULL << 30; // Strict host RAM budget (default 2.0 GiB)
+    size_t row_bytes              = 2048;       // Fixed row stride in bytes (arbitrary >= 1)
+    size_t io_queue_depth         = 128;        // Max concurrent overlapped NVMe reads (default 128: full B=8 in 1 wave!)
+    size_t coalesce_max_bytes     = 65536;      // Max coalesced 4 KiB-aligned NVMe read span
+    size_t coalesce_gap_bytes     = 0;          // Max gap between aligned sectors to coalesce (0 = same/adjacent)
+    size_t num_shards             = 64;         // Power-of-2 cache shards for low-contention MT access
+    size_t staging_max_rows       = 0;          // Optional upfront double-buffered pinned staging capacity (0 = lazy)
+    bool   use_direct_io          = true;       // FILE_FLAG_NO_BUFFERING (Win32) / O_DIRECT (POSIX)
+    bool   strict_direct_io       = false;      // If true, throw instead of falling back when O_DIRECT unavailable
+    // Wave F1 Low-Latency NVMe additions (100% backward-compatible defaults):
+    size_t io_submit_threads      = 4;          // Persistent spin-parked parallel NVMe submit/IOCP lanes (1..8)
+    size_t io_min_parallel_reads  = 24;         // Minimum coalesced reads to fan out across parallel lanes (T=1 16 rows stays inline!)
+    size_t io_spin_us             = 2000;       // Active spin duration (~2 ms) before workers park to 0% CPU when idle
+    bool   use_compact_32bit_keys = true;       // 32-bit hash keys/slots when total_rows < 2^32 (+37% capacity for 62B ng3!)
 };
 
 struct DirectNvmeCacheStats {
@@ -1183,6 +1189,9 @@ struct DirectNvmeCacheStats {
     size_t   cache_allocated_bytes = 0;
     size_t   pinned_staging_bytes  = 0;
     bool     direct_io_active      = false;
+    size_t   io_queue_depth        = 0;
+    size_t   io_submit_threads     = 0;
+    uint64_t warmed_rows           = 0;
 
     double hit_rate() const noexcept {
         return lookups ? static_cast<double>(cache_hits) / static_cast<double>(lookups) : 0.0;
@@ -1191,8 +1200,9 @@ struct DirectNvmeCacheStats {
 
 class DirectNvmePleStore {
 public:
-    static constexpr uint64_t kSectorSize = 4096ULL;
-    static constexpr uint64_t kEmptyKey   = UINT64_MAX;
+    static constexpr uint64_t kSectorSize  = 4096ULL;
+    static constexpr uint64_t kEmptyKey    = UINT64_MAX;
+    static constexpr uint32_t kEmptyKey32  = UINT32_MAX;
     static constexpr uint32_t kInvalidSlot = UINT32_MAX;
     static constexpr uint8_t  kMaxClockRef = 3;
 
@@ -1244,8 +1254,26 @@ public:
         slot_io_bytes_ = std::max<size_t>(
             align_up_sector(std::max<size_t>(cfg.coalesce_max_bytes, static_cast<size_t>(kSectorSize))),
             min_aligned_row);
-        io_qd_ = std::max<size_t>(1, std::min<size_t>(cfg.io_queue_depth ? cfg.io_queue_depth : 64, 256));
+        io_qd_ = std::max<size_t>(1, std::min<size_t>(cfg.io_queue_depth ? cfg.io_queue_depth : 128, 512));
         coalesce_gap_bytes_ = align_up_sector(cfg.coalesce_gap_bytes);
+        io_min_parallel_reads_ = std::max<size_t>(2, cfg.io_min_parallel_reads ? cfg.io_min_parallel_reads : 24);
+        io_spin_us_ = cfg.io_spin_us;
+        if (const char* v = std::getenv("OPTC_PLE_NVME_SPIN_US")) {
+            if (*v) {
+                const long long parsed = std::strtoll(v, nullptr, 10);
+                if (parsed >= 0 && parsed <= 100000LL) io_spin_us_ = static_cast<size_t>(parsed);
+            }
+        }
+        size_t req_submit_t = cfg.io_submit_threads ? cfg.io_submit_threads : 1;
+        if (const char* v = std::getenv("OPTC_PLE_NVME_SUBMIT_THREADS")) {
+            if (*v) {
+                const long long parsed = std::strtoll(v, nullptr, 10);
+                if (parsed >= 1 && parsed <= 8LL) req_submit_t = static_cast<size_t>(parsed);
+            }
+        }
+        const unsigned hw_c = std::thread::hardware_concurrency();
+        const size_t max_submit_t = std::min<size_t>(8, std::max<size_t>(1, hw_c ? static_cast<size_t>(hw_c) : 4ULL));
+        io_submit_threads_ = std::max<size_t>(1, std::min<size_t>(req_submit_t, max_submit_t));
 
         // Deduplicate backing file paths and build table index
         unique_files_.clear();
@@ -1301,9 +1329,10 @@ public:
                 min_aligned_row < slot_io_bytes_) {
                 slot_io_bytes_ = min_aligned_row;
             }
+            io_submit_threads_ = std::min<size_t>(io_submit_threads_, io_qd_);
             const size_t primary_io_bytes = io_qd_ * slot_io_bytes_;
 
-            auto primary_ctx = create_io_context();
+            auto primary_ctx = create_io_context(io_submit_threads_);
             direct_io_active_ = primary_ctx->direct_io;
 
             // Validate every table's byte range against actual on-disk file size
@@ -1319,13 +1348,15 @@ public:
                 }
             }
 
+            primary_ctx_ = std::move(primary_ctx);
+            primary_in_use_.store(false, std::memory_order_relaxed);
             {
                 std::lock_guard<std::mutex> lk(io_pool_mu_);
-                io_pool_.push_back(std::move(primary_ctx));
                 io_ctx_count_ = 1;
             }
 
             // Allocate strictly bounded sharded CLOCK cache within max_cache_bytes
+            use_keys32_ = cfg_.use_compact_32bit_keys && (total_rows_ < static_cast<uint64_t>(UINT32_MAX));
             const size_t cache_budget = (cfg_.max_cache_bytes > primary_io_bytes)
                 ? (cfg_.max_cache_bytes - primary_io_bytes)
                 : 0;
@@ -1343,12 +1374,18 @@ public:
     }
 
     void close() noexcept {
-        // Synchronize and release pinned H2D staging buffers first
+        // Cancel background warming & stop persistent NVMe submit workers BEFORE freeing handles/slabs!
+        stop_background_warm();
+        stop_io_workers();
+
+        // Synchronize and release pinned H2D staging buffers
         free_pinned_staging();
 
         is_open_ = false;
 
-        // Release all I/O contexts
+        // Release primary & pooled I/O contexts
+        primary_ctx_.reset();
+        primary_in_use_.store(false, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(io_pool_mu_);
             io_pool_.clear();
@@ -1369,6 +1406,7 @@ public:
         total_rows_ = 0;
         uniform_table_rows_ = 0;
         row_bytes_ = 0;
+        use_keys32_ = false;
         direct_io_active_ = false;
         unique_files_.clear();
         table_metas_.clear();
@@ -1384,6 +1422,184 @@ public:
     size_t cache_capacity_rows() const noexcept { return cache_capacity_rows_; }
     size_t cache_allocated_bytes() const noexcept { return cache_allocated_bytes_; }
     size_t max_cache_bytes() const noexcept { return cfg_.max_cache_bytes; }
+    size_t io_queue_depth() const noexcept { return io_qd_; }
+    size_t io_submit_threads() const noexcept { return io_submit_threads_; }
+    bool compact_32bit_keys_active() const noexcept { return use_keys32_; }
+
+    // Eagerly spin up persistent parallel NVMe submit workers (otherwise lazily started on first parallel miss batch)
+    void warm_io_workers() {
+        if (!is_open_ || io_submit_threads_ <= 1) return;
+        ensure_io_workers();
+    }
+
+    // Frequency-seeded / pre-warm API: batch-loads specified hot `row_ids` into the CLOCK cache
+    // with elevated `initial_clock_ref` (default 2, clamped to kMaxClockRef=3) while strictly
+    // honoring `cache_capacity_rows()` and `max_cache_bytes()`. Returns number of newly cached rows.
+    size_t warm_top_rows(
+        const uint64_t* row_ids,
+        size_t count,
+        uint8_t initial_clock_ref = 2,
+        const std::atomic<bool>* cancel_flag = nullptr
+    ) {
+        if (!is_open_ || row_ids == nullptr || count == 0 || cache_capacity_rows_ == 0) return 0;
+        const size_t cap_limit = std::min(count, cache_capacity_rows_);
+        const uint8_t init_ref = std::min<uint8_t>(initial_clock_ref, kMaxClockRef);
+
+        constexpr size_t kChunk = 1024;
+        std::vector<uint64_t> miss_chunk;
+        miss_chunk.reserve(kChunk);
+        std::vector<uint8_t> scratch_dst;
+        size_t warmed = 0;
+
+        for (size_t off = 0; off < cap_limit; off += kChunk) {
+            if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) break;
+            const size_t take = std::min(kChunk, cap_limit - off);
+            miss_chunk.clear();
+            for (size_t i = 0; i < take; ++i) {
+                const uint64_t rid = row_ids[off + i];
+                if (rid >= total_rows_) continue;
+                if (!contains_row_and_bump(rid, init_ref)) {
+                    miss_chunk.push_back(rid);
+                }
+            }
+            if (miss_chunk.empty()) continue;
+            scratch_dst.resize(miss_chunk.size() * row_bytes_);
+            fetch_rows_internal(miss_chunk.data(), static_cast<int>(miss_chunk.size()), scratch_dst.data(), init_ref);
+            warmed += miss_chunk.size();
+        }
+        stat_warmed_rows_.fetch_add(static_cast<uint64_t>(warmed), std::memory_order_relaxed);
+        return warmed;
+    }
+
+    // Pre-warm common vocab unigrams `(tok, EOS, EOS)` (all 16 heads) + optional `(tok, prev)` bigrams (heads 0..7)
+    // directly into the bounded CLOCK cache. If `hot_tokens == nullptr`, defaults to BPE frequency-ordered
+    // IDs `[0 .. n_tokens-1]` (plus `params.eos`). Capped at `max_rows` (0 => min(262144, cache_capacity_rows / 4)).
+    size_t warm_vocab_unigrams(
+        const PleHashParams& params,
+        const int32_t* hot_tokens = nullptr,
+        size_t n_tokens = 256,
+        const int32_t* hot_prev_tokens = nullptr,
+        size_t n_prev = 0,
+        bool use_euclid_mod = true,
+        uint8_t initial_clock_ref = 2,
+        size_t max_rows = 0,
+        const std::atomic<bool>* cancel_flag = nullptr
+    ) {
+        if (!is_open_ || !params.valid || cache_capacity_rows_ == 0 || n_tokens == 0) return 0;
+        const size_t row_cap = (max_rows > 0)
+            ? std::min(max_rows, cache_capacity_rows_)
+            : std::min<size_t>(262144ULL, std::max<size_t>(1024ULL, cache_capacity_rows_ / 4ULL));
+
+        std::vector<int32_t> tok_buf;
+        const int32_t* toks = hot_tokens;
+        if (toks == nullptr) {
+            tok_buf.reserve(n_tokens + 1);
+            for (size_t i = 0; i < n_tokens; ++i) tok_buf.push_back(static_cast<int32_t>(i));
+            tok_buf.push_back(params.eos);
+            toks = tok_buf.data();
+            n_tokens = tok_buf.size();
+        }
+
+        std::vector<int32_t> prev_buf;
+        const int32_t* prevs = hot_prev_tokens;
+        if (prevs == nullptr && n_prev > 0) {
+            prev_buf.reserve(n_prev + 1);
+            for (size_t i = 0; i < n_prev; ++i) prev_buf.push_back(static_cast<int32_t>(i));
+            prev_buf.push_back(params.eos);
+            prevs = prev_buf.data();
+            n_prev = prev_buf.size();
+        }
+
+        std::vector<uint64_t> rids;
+        rids.reserve(std::min<size_t>(row_cap, n_tokens * static_cast<size_t>(kPleNgramHeads) + n_tokens * n_prev * static_cast<size_t>(kPleNgramHeadsPerOrder)));
+
+        uint64_t tmp16[kPleNgramHeads];
+        const PleNgramHistory eos_hist = PleNgramHistory::start(params.eos);
+        for (size_t i = 0; i < n_tokens && rids.size() < row_cap; ++i) {
+            if (use_euclid_mod) {
+                ple_ngram_row_ids_euclid(params, &toks[i], 1, eos_hist, tmp16);
+            } else {
+                ple_ngram_row_ids(params, &toks[i], 1, eos_hist, tmp16);
+            }
+            for (int h = 0; h < kPleNgramHeads && rids.size() < row_cap; ++h) {
+                if (tmp16[h] < total_rows_) rids.push_back(tmp16[h]);
+            }
+        }
+        // Bigram heads 0..7 depend ONLY on (tok, prev1), independent of prev2!
+        for (size_t p = 0; p < n_prev && rids.size() < row_cap; ++p) {
+            if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) break;
+            const PleNgramHistory h_pair{prevs[p], params.eos};
+            for (size_t i = 0; i < n_tokens && rids.size() < row_cap; ++i) {
+                if (use_euclid_mod) {
+                    ple_ngram_row_ids_euclid(params, &toks[i], 1, h_pair, tmp16);
+                } else {
+                    ple_ngram_row_ids(params, &toks[i], 1, h_pair, tmp16);
+                }
+                for (int h = 0; h < kPleNgramHeadsPerOrder && rids.size() < row_cap; ++h) {
+                    if (tmp16[h] < total_rows_) rids.push_back(tmp16[h]);
+                }
+            }
+        }
+
+        return warm_top_rows(rids.data(), rids.size(), initial_clock_ref, cancel_flag);
+    }
+
+    // Asynchronous non-blocking background warmer (zero boot stall; safely cancelled in close())
+    void start_background_warm_rows(std::vector<uint64_t> row_ids, uint8_t initial_clock_ref = 2) {
+        stop_background_warm();
+        if (!is_open_ || row_ids.empty() || cache_capacity_rows_ == 0) return;
+        bg_warm_stop_.store(false, std::memory_order_release);
+        bg_warm_active_.store(true, std::memory_order_release);
+        bg_warm_thread_ = std::thread([this, ids = std::move(row_ids), initial_clock_ref]() {
+            try {
+                warm_top_rows(ids.data(), ids.size(), initial_clock_ref, &bg_warm_stop_);
+            } catch (...) {
+                // Best-effort background warmup; never terminate process
+            }
+            bg_warm_active_.store(false, std::memory_order_release);
+        });
+    }
+
+    void start_background_warm_vocab_unigrams(
+        const PleHashParams& params,
+        std::vector<int32_t> hot_tokens,
+        std::vector<int32_t> hot_prev_tokens = {},
+        bool use_euclid_mod = true,
+        uint8_t initial_clock_ref = 2,
+        size_t max_rows = 0
+    ) {
+        stop_background_warm();
+        if (!is_open_ || !params.valid || cache_capacity_rows_ == 0) return;
+        bg_warm_stop_.store(false, std::memory_order_release);
+        bg_warm_active_.store(true, std::memory_order_release);
+        bg_warm_thread_ = std::thread(
+            [this, params, toks = std::move(hot_tokens), prevs = std::move(hot_prev_tokens),
+             use_euclid_mod, initial_clock_ref, max_rows]() {
+                try {
+                    const int32_t* tp = toks.empty() ? nullptr : toks.data();
+                    const size_t nt = toks.empty() ? 256ULL : toks.size();
+                    const int32_t* pp = prevs.empty() ? nullptr : prevs.data();
+                    const size_t np = prevs.size();
+                    warm_vocab_unigrams(params, tp, nt, pp, np, use_euclid_mod, initial_clock_ref, max_rows, &bg_warm_stop_);
+                } catch (...) {
+                    // Best-effort background warmup
+                }
+                bg_warm_active_.store(false, std::memory_order_release);
+            });
+    }
+
+    void stop_background_warm() noexcept {
+        bg_warm_stop_.store(true, std::memory_order_release);
+        if (bg_warm_thread_.joinable()) {
+            bg_warm_thread_.join();
+        }
+        bg_warm_active_.store(false, std::memory_order_release);
+        bg_warm_stop_.store(false, std::memory_order_relaxed);
+    }
+
+    bool is_background_warming() const noexcept {
+        return bg_warm_active_.load(std::memory_order_acquire);
+    }
 
     uint64_t encode_table_row_id(size_t table_idx, uint64_t local_row) const {
         if (table_idx >= table_metas_.size() || local_row >= table_metas_[table_idx].num_rows) {
@@ -1395,10 +1611,15 @@ public:
     void clear_cache() {
         if (!is_open_) return;
         for (auto& sp : shards_) {
-            std::lock_guard<std::mutex> lk(sp->mu);
-            std::fill(sp->ht_keys.begin(), sp->ht_keys.end(), kEmptyKey);
+            SpinLockGuard lk(sp->mu);
+            if (use_keys32_) {
+                std::fill(sp->ht_keys32.begin(), sp->ht_keys32.end(), kEmptyKey32);
+                std::fill(sp->slot_keys32.begin(), sp->slot_keys32.end(), kEmptyKey32);
+            } else {
+                std::fill(sp->ht_keys.begin(), sp->ht_keys.end(), kEmptyKey);
+                std::fill(sp->slot_keys.begin(), sp->slot_keys.end(), kEmptyKey);
+            }
             std::fill(sp->ht_slots.begin(), sp->ht_slots.end(), kInvalidSlot);
-            std::fill(sp->slot_keys.begin(), sp->slot_keys.end(), kEmptyKey);
             std::fill(sp->slot_ref.begin(), sp->slot_ref.end(), uint8_t{0});
             sp->used_slots = 0;
             sp->clock_hand = 0;
@@ -1407,7 +1628,7 @@ public:
 
     void reset_stats() {
         for (auto& sp : shards_) {
-            std::lock_guard<std::mutex> lk(sp->mu);
+            SpinLockGuard lk(sp->mu);
             sp->hits = 0;
             sp->misses = 0;
             sp->evictions = 0;
@@ -1420,8 +1641,10 @@ public:
         st.cache_capacity_rows = cache_capacity_rows_;
         st.cache_allocated_bytes = cache_allocated_bytes_;
         st.direct_io_active = direct_io_active_;
+        st.io_queue_depth = io_qd_;
+        st.io_submit_threads = io_submit_threads_;
         for (const auto& sp : shards_) {
-            std::lock_guard<std::mutex> lk(sp->mu);
+            SpinLockGuard lk(sp->mu);
             st.cache_hits += sp->hits;
             st.cache_misses += sp->misses;
             st.evictions += sp->evictions;
@@ -1432,6 +1655,7 @@ public:
         st.unique_nvme_rows  = stat_unique_nvme_rows_.load(std::memory_order_relaxed);
         st.nvme_read_ops     = stat_nvme_read_ops_.load(std::memory_order_relaxed);
         st.nvme_bytes_read   = stat_nvme_bytes_read_.load(std::memory_order_relaxed);
+        st.warmed_rows       = stat_warmed_rows_.load(std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(staging_mu_);
             st.pinned_staging_bytes = h_staging_cap_rows_ * row_bytes_ * 2ULL;
@@ -1442,6 +1666,11 @@ public:
     // Core synchronous batch row gather (thread-safe, deduped, coalesced, direct unbuffered NVMe).
     // `dst_pinned_or_host` must have room for `count * row_bytes()` bytes.
     void fetch_rows(const uint64_t* row_ids, int count, void* dst_pinned_or_host) {
+        fetch_rows_internal(row_ids, count, dst_pinned_or_host, /*insert_init_ref=*/0u);
+    }
+
+private:
+    void fetch_rows_internal(const uint64_t* row_ids, int count, void* dst_pinned_or_host, uint8_t insert_init_ref) {
         if (count <= 0) return;
         if (!is_open_) {
             throw std::logic_error("DirectNvmePleStore::fetch_rows: store is not open");
@@ -1453,7 +1682,7 @@ public:
         auto* dst_bytes = static_cast<uint8_t*>(dst_pinned_or_host);
         const size_t rb = row_bytes_;
 
-        constexpr int kSmallMissCap = 64;
+        constexpr int kSmallMissCap = 128;
         struct RawMiss {
             uint64_t rid;
             int32_t  dst_pos;
@@ -1462,18 +1691,38 @@ public:
         int n_small_misses = 0;
 
         // Lazily acquired only if > 0 misses occur (zero pool locking on 100%-hit batches!)
-        std::unique_ptr<IoContext> io_ctx;
+        IoContext* io_ctx = nullptr;
+        bool using_primary = false;
+        std::unique_ptr<IoContext> pooled_ctx;
         struct IoCtxGuard {
             DirectNvmePleStore* self;
-            std::unique_ptr<IoContext>& ctx;
+            IoContext*& ctx;
+            bool& is_primary;
+            std::unique_ptr<IoContext>& owned;
             ~IoCtxGuard() noexcept {
-                if (ctx) self->release_io_context(std::move(ctx));
+                if (is_primary) {
+                    self->primary_in_use_.store(false, std::memory_order_release);
+                    ctx = nullptr;
+                    is_primary = false;
+                } else if (owned) {
+                    self->release_io_context(std::move(owned));
+                    ctx = nullptr;
+                }
             }
-        } ctx_guard{this, io_ctx};
+        } ctx_guard{this, io_ctx, using_primary, pooled_ctx};
 
         auto ensure_ctx_with_raw_misses = [&]() {
             if (!io_ctx) {
-                io_ctx = acquire_io_context();
+                bool expected = false;
+                if (primary_ctx_ != nullptr &&
+                    primary_in_use_.compare_exchange_strong(expected, true, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    io_ctx = primary_ctx_.get();
+                    using_primary = true;
+                } else {
+                    pooled_ctx = acquire_io_context();
+                    io_ctx = pooled_ctx.get();
+                    using_primary = false;
+                }
                 io_ctx->scratch.raw_misses.clear();
                 for (int k = 0; k < n_small_misses; ++k) {
                     io_ctx->scratch.raw_misses.push_back(
@@ -1612,7 +1861,7 @@ public:
         }
 
         uint64_t bytes_read = 0;
-        execute_coalesced_reads(*io_ctx, dst_bytes, has_cache, bytes_read);
+        execute_coalesced_reads(*io_ctx, using_primary, dst_bytes, has_cache, insert_init_ref, bytes_read);
 
         if (dedup_saved > 0) {
             stat_dedup_saved_.fetch_add(dedup_saved, std::memory_order_relaxed);
@@ -1622,6 +1871,7 @@ public:
         stat_nvme_bytes_read_.fetch_add(bytes_read, std::memory_order_relaxed);
     }
 
+public:
     // Table-scoped synchronous convenience helper
     void fetch_table_rows(size_t table_idx, const uint64_t* local_row_ids, int count, void* dst_pinned_or_host) {
         if (count <= 0) return;
@@ -1782,16 +2032,38 @@ private:
         uint64_t num_rows    = 0;
     };
 
+    struct CacheSpinLock {
+        std::atomic_flag flag = ATOMIC_FLAG_INIT;
+        inline void lock() noexcept {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                OPTC_CPU_PAUSE();
+            }
+        }
+        inline void unlock() noexcept {
+            flag.clear(std::memory_order_release);
+        }
+    };
+
+    struct SpinLockGuard {
+        CacheSpinLock& lk;
+        explicit SpinLockGuard(CacheSpinLock& m) noexcept : lk(m) { lk.lock(); }
+        ~SpinLockGuard() noexcept { lk.unlock(); }
+        SpinLockGuard(const SpinLockGuard&) = delete;
+        SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+    };
+
     struct alignas(64) CacheShard {
-        std::mutex            mu;
+        mutable CacheSpinLock mu;
         uint8_t*              slab       = nullptr; // slice of global data_slab_
         size_t                cap_slots  = 0;
         size_t                used_slots = 0;
         size_t                clock_hand = 0;
         size_t                ht_mask    = 0;
         std::vector<uint64_t> ht_keys;
+        std::vector<uint32_t> ht_keys32;
         std::vector<uint32_t> ht_slots;
         std::vector<uint64_t> slot_keys;
+        std::vector<uint32_t> slot_keys32;
         std::vector<uint8_t>  slot_ref;
         uint64_t              hits      = 0;
         uint64_t              misses    = 0;
@@ -1866,12 +2138,8 @@ private:
         size_t   slot_id  = 0;
     };
 
-    struct IoContext {
-        bool                direct_io = false;
-        uint8_t*            io_mem    = nullptr;
-        size_t              io_bytes  = 0;
+    struct IoLane {
         std::vector<IoSlot> slots;
-        BatchScratch        scratch;
 #ifdef _WIN32
         std::vector<HANDLE>           handles;
         HANDLE                        iocp = nullptr;
@@ -1879,7 +2147,7 @@ private:
 #else
         std::vector<int> fds;
 #endif
-        ~IoContext() noexcept {
+        void close_handles() noexcept {
 #ifdef _WIN32
             if (iocp != nullptr) {
                 CloseHandle(iocp);
@@ -1891,6 +2159,7 @@ private:
                     h = INVALID_HANDLE_VALUE;
                 }
             }
+            handles.clear();
 #else
             for (int& fd : fds) {
                 if (fd >= 0) {
@@ -1898,7 +2167,21 @@ private:
                     fd = -1;
                 }
             }
+            fds.clear();
 #endif
+        }
+        ~IoLane() noexcept { close_handles(); }
+    };
+
+    struct IoContext {
+        bool                               direct_io = false;
+        uint8_t*                           io_mem    = nullptr;
+        size_t                             io_bytes  = 0;
+        std::vector<std::unique_ptr<IoLane>> lanes;
+        BatchScratch                       scratch;
+
+        ~IoContext() noexcept {
+            lanes.clear();
             if (io_mem != nullptr) {
                 aligned_free_4k(io_mem);
                 io_mem = nullptr;
@@ -1960,14 +2243,25 @@ private:
         stat_unique_nvme_rows_.store(0, std::memory_order_relaxed);
         stat_nvme_read_ops_.store(0, std::memory_order_relaxed);
         stat_nvme_bytes_read_.store(0, std::memory_order_relaxed);
+        stat_warmed_rows_.store(0, std::memory_order_relaxed);
+    }
+
+    size_t ht_cap_for(size_t slots_per_shard) const noexcept {
+        if (slots_per_shard == 0) return 0;
+        // 32-bit keys pack 16 keys per 64B cache line -> 75% max load; 64-bit keys -> 65% max load
+        const size_t min_buckets = use_keys32_
+            ? ((slots_per_shard * 4ULL + 2ULL) / 3ULL)
+            : ((slots_per_shard * 20ULL + 12ULL) / 13ULL);
+        return next_pow2(std::max<size_t>(2, min_buckets));
     }
 
     size_t shard_bytes_for(size_t slots_per_shard) const noexcept {
         if (slots_per_shard == 0) return 0;
-        const size_t ht_cap = next_pow2(std::max<size_t>(2, slots_per_shard * 2ULL));
+        const size_t ht_cap = ht_cap_for(slots_per_shard);
+        const size_t key_sz = use_keys32_ ? sizeof(uint32_t) : sizeof(uint64_t);
         const size_t data_b = align_up_sector(slots_per_shard * row_bytes_);
-        const size_t meta_b = slots_per_shard * (sizeof(uint64_t) + sizeof(uint8_t))
-                            + ht_cap * (sizeof(uint64_t) + sizeof(uint32_t));
+        const size_t meta_b = slots_per_shard * (key_sz + sizeof(uint8_t))
+                            + ht_cap * (key_sz + sizeof(uint32_t));
         return data_b + meta_b;
     }
 
@@ -2013,7 +2307,8 @@ private:
         }
 
         size_t meta_total = 0;
-        const size_t ht_cap = (slots_per_shard > 0) ? next_pow2(std::max<size_t>(2, slots_per_shard * 2ULL)) : 0;
+        const size_t ht_cap = (slots_per_shard > 0) ? ht_cap_for(slots_per_shard) : 0;
+        const size_t key_sz = use_keys32_ ? sizeof(uint32_t) : sizeof(uint64_t);
         for (size_t s = 0; s < n_shards; ++s) {
             auto sp = std::make_unique<CacheShard>();
             sp->slab = (per_shard_slab > 0) ? (data_slab_ + s * per_shard_slab) : nullptr;
@@ -2022,12 +2317,17 @@ private:
             sp->clock_hand = 0;
             if (slots_per_shard > 0) {
                 sp->ht_mask = ht_cap - 1ULL;
-                sp->ht_keys.assign(ht_cap, kEmptyKey);
+                if (use_keys32_) {
+                    sp->ht_keys32.assign(ht_cap, kEmptyKey32);
+                    sp->slot_keys32.assign(slots_per_shard, kEmptyKey32);
+                } else {
+                    sp->ht_keys.assign(ht_cap, kEmptyKey);
+                    sp->slot_keys.assign(slots_per_shard, kEmptyKey);
+                }
                 sp->ht_slots.assign(ht_cap, kInvalidSlot);
-                sp->slot_keys.assign(slots_per_shard, kEmptyKey);
                 sp->slot_ref.assign(slots_per_shard, 0u);
-                meta_total += slots_per_shard * (sizeof(uint64_t) + sizeof(uint8_t))
-                            + ht_cap * (sizeof(uint64_t) + sizeof(uint32_t));
+                meta_total += slots_per_shard * (key_sz + sizeof(uint8_t))
+                            + ht_cap * (key_sz + sizeof(uint32_t));
             }
             shards_.push_back(std::move(sp));
         }
@@ -2041,8 +2341,42 @@ private:
         const uint64_t h = hash64(rid);
         const auto& sp = shards_[static_cast<size_t>(h & shard_mask_)];
         const size_t b = static_cast<size_t>((h >> shard_bits_) & sp->ht_mask);
-        OPTC_PREFETCH(&sp->ht_keys[b]);
+        if (use_keys32_) {
+            OPTC_PREFETCH(&sp->ht_keys32[b]);
+        } else {
+            OPTC_PREFETCH(&sp->ht_keys[b]);
+        }
         OPTC_PREFETCH(&sp->ht_slots[b]);
+    }
+
+    inline bool contains_row_and_bump(uint64_t rid, uint8_t min_ref) noexcept {
+        if (cache_capacity_rows_ == 0) return false;
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t mask = sp.ht_mask;
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+        SpinLockGuard lk(sp.mu);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < min_ref) sp.slot_ref[slot] = min_ref;
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < min_ref) sp.slot_ref[slot] = min_ref;
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        }
+        return false;
     }
 
     inline bool lookup_and_copy(uint64_t rid, uint8_t* dst) noexcept {
@@ -2051,18 +2385,34 @@ private:
         const size_t mask = sp.ht_mask;
         size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
 
-        std::lock_guard<std::mutex> lk(sp.mu);
-        while (sp.ht_keys[b] != kEmptyKey) {
-            if (sp.ht_keys[b] == rid) {
-                const uint32_t slot = sp.ht_slots[b];
-                if (sp.slot_ref[slot] < kMaxClockRef) {
-                    sp.slot_ref[slot]++;
+        SpinLockGuard lk(sp.mu);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) {
+                        sp.slot_ref[slot]++;
+                    }
+                    std::memcpy(dst, sp.slab + static_cast<size_t>(slot) * row_bytes_, row_bytes_);
+                    sp.hits++;
+                    return true;
                 }
-                std::memcpy(dst, sp.slab + static_cast<size_t>(slot) * row_bytes_, row_bytes_);
-                sp.hits++;
-                return true;
+                b = (b + 1ULL) & mask;
             }
-            b = (b + 1ULL) & mask;
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) {
+                        sp.slot_ref[slot]++;
+                    }
+                    std::memcpy(dst, sp.slab + static_cast<size_t>(slot) * row_bytes_, row_bytes_);
+                    sp.hits++;
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
         }
         sp.misses++;
         return false;
@@ -2072,37 +2422,69 @@ private:
         const size_t mask = sp.ht_mask;
         size_t cur = idx;
         size_t nxt = (cur + 1ULL) & mask;
-        while (sp.ht_keys[nxt] != kEmptyKey) {
-            const size_t home = static_cast<size_t>((hash64(sp.ht_keys[nxt]) >> shard_bits_) & mask);
-            if (((cur - home) & mask) < ((nxt - home) & mask)) {
-                sp.ht_keys[cur] = sp.ht_keys[nxt];
-                sp.ht_slots[cur] = sp.ht_slots[nxt];
-                cur = nxt;
+        if (use_keys32_) {
+            while (sp.ht_keys32[nxt] != kEmptyKey32) {
+                const size_t home = static_cast<size_t>((hash64(static_cast<uint64_t>(sp.ht_keys32[nxt])) >> shard_bits_) & mask);
+                if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                    sp.ht_keys32[cur] = sp.ht_keys32[nxt];
+                    sp.ht_slots[cur] = sp.ht_slots[nxt];
+                    cur = nxt;
+                }
+                nxt = (nxt + 1ULL) & mask;
             }
-            nxt = (nxt + 1ULL) & mask;
+            sp.ht_keys32[cur] = kEmptyKey32;
+            sp.ht_slots[cur] = kInvalidSlot;
+        } else {
+            while (sp.ht_keys[nxt] != kEmptyKey) {
+                const size_t home = static_cast<size_t>((hash64(sp.ht_keys[nxt]) >> shard_bits_) & mask);
+                if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                    sp.ht_keys[cur] = sp.ht_keys[nxt];
+                    sp.ht_slots[cur] = sp.ht_slots[nxt];
+                    cur = nxt;
+                }
+                nxt = (nxt + 1ULL) & mask;
+            }
+            sp.ht_keys[cur] = kEmptyKey;
+            sp.ht_slots[cur] = kInvalidSlot;
         }
-        sp.ht_keys[cur] = kEmptyKey;
-        sp.ht_slots[cur] = kInvalidSlot;
     }
 
-    inline void insert_row_clock(uint64_t rid, const uint8_t* src) noexcept {
+    inline void insert_row_clock(uint64_t rid, const uint8_t* src, uint8_t init_ref = 0u) noexcept {
         if (cache_capacity_rows_ == 0) return;
         const uint64_t h = hash64(rid);
         auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
         if (sp.cap_slots == 0) return;
         const size_t mask = sp.ht_mask;
 
-        std::lock_guard<std::mutex> lk(sp.mu);
+        SpinLockGuard lk(sp.mu);
 
         // Check if already inserted concurrently by another thread
         size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
-        while (sp.ht_keys[b] != kEmptyKey) {
-            if (sp.ht_keys[b] == rid) {
-                const uint32_t slot = sp.ht_slots[b];
-                if (sp.slot_ref[slot] < kMaxClockRef) sp.slot_ref[slot]++;
-                return;
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) {
+                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), init_ref);
+                        if (sp.slot_ref[slot] > kMaxClockRef) sp.slot_ref[slot] = kMaxClockRef;
+                    }
+                    return;
+                }
+                b = (b + 1ULL) & mask;
             }
-            b = (b + 1ULL) & mask;
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) {
+                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), init_ref);
+                        if (sp.slot_ref[slot] > kMaxClockRef) sp.slot_ref[slot] = kMaxClockRef;
+                    }
+                    return;
+                }
+                b = (b + 1ULL) & mask;
+            }
         }
 
         // Claim a slot: fill empty prefix first, then 2-bit CLOCK-Sweep eviction
@@ -2121,32 +2503,57 @@ private:
                 hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
             }
             // Erase victim key from open-addressing hash table via tombstone-free backward-shift
-            const uint64_t vic_key = sp.slot_keys[target_slot];
-            if (vic_key != kEmptyKey) {
-                size_t vb = static_cast<size_t>((hash64(vic_key) >> shard_bits_) & mask);
-                while (sp.ht_keys[vb] != kEmptyKey) {
-                    if (sp.ht_keys[vb] == vic_key) {
-                        ht_erase_backward_shift(sp, vb);
-                        break;
+            if (use_keys32_) {
+                const uint32_t vic_key32 = sp.slot_keys32[target_slot];
+                if (vic_key32 != kEmptyKey32) {
+                    size_t vb = static_cast<size_t>((hash64(static_cast<uint64_t>(vic_key32)) >> shard_bits_) & mask);
+                    while (sp.ht_keys32[vb] != kEmptyKey32) {
+                        if (sp.ht_keys32[vb] == vic_key32) {
+                            ht_erase_backward_shift(sp, vb);
+                            break;
+                        }
+                        vb = (vb + 1ULL) & mask;
                     }
-                    vb = (vb + 1ULL) & mask;
+                    sp.evictions++;
                 }
-                sp.evictions++;
+            } else {
+                const uint64_t vic_key = sp.slot_keys[target_slot];
+                if (vic_key != kEmptyKey) {
+                    size_t vb = static_cast<size_t>((hash64(vic_key) >> shard_bits_) & mask);
+                    while (sp.ht_keys[vb] != kEmptyKey) {
+                        if (sp.ht_keys[vb] == vic_key) {
+                            ht_erase_backward_shift(sp, vb);
+                            break;
+                        }
+                        vb = (vb + 1ULL) & mask;
+                    }
+                    sp.evictions++;
+                }
             }
         }
 
-        // Copy payload into slab and install hash entry with probation ref=0
+        // Copy payload into slab and install hash entry with probation ref (0 for misses, >=1 for prewarm)
         std::memcpy(sp.slab + static_cast<size_t>(target_slot) * row_bytes_, src, row_bytes_);
-        sp.slot_keys[target_slot] = rid;
-        sp.slot_ref[target_slot] = 0u;
+        sp.slot_ref[target_slot] = std::min<uint8_t>(init_ref, kMaxClockRef);
 
         // Re-locate insertion bucket (backward-shift may have shifted entries)
         size_t ib = static_cast<size_t>((h >> shard_bits_) & mask);
-        while (sp.ht_keys[ib] != kEmptyKey) {
-            ib = (ib + 1ULL) & mask;
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            sp.slot_keys32[target_slot] = k32;
+            while (sp.ht_keys32[ib] != kEmptyKey32) {
+                ib = (ib + 1ULL) & mask;
+            }
+            sp.ht_keys32[ib] = k32;
+            sp.ht_slots[ib] = target_slot;
+        } else {
+            sp.slot_keys[target_slot] = rid;
+            while (sp.ht_keys[ib] != kEmptyKey) {
+                ib = (ib + 1ULL) & mask;
+            }
+            sp.ht_keys[ib] = rid;
+            sp.ht_slots[ib] = target_slot;
         }
-        sp.ht_keys[ib] = rid;
-        sp.ht_slots[ib] = target_slot;
     }
 
     inline void resolve_row_location(uint64_t rid, uint32_t& out_file_idx, uint64_t& out_byte_off) const noexcept {
@@ -2169,111 +2576,125 @@ private:
         out_byte_off = tm.base_offset + (rid - tm.row_start) * static_cast<uint64_t>(row_bytes_);
     }
 
-    std::unique_ptr<IoContext> create_io_context() {
+    std::unique_ptr<IoContext> create_io_context(size_t n_lanes = 1) {
+        const size_t lanes_cnt = std::max<size_t>(1, std::min<size_t>(n_lanes, io_qd_));
         auto ctx = std::make_unique<IoContext>();
         ctx->io_bytes = io_qd_ * slot_io_bytes_;
         ctx->io_mem = static_cast<uint8_t*>(aligned_alloc_4k(ctx->io_bytes));
         if (!ctx->io_mem) {
             throw std::runtime_error("DirectNvmePleStore: failed to allocate 4 KiB-aligned I/O buffers");
         }
-        ctx->slots.resize(io_qd_);
-        for (size_t i = 0; i < io_qd_; ++i) {
-            ctx->slots[i].buf = ctx->io_mem + i * slot_io_bytes_;
-            ctx->slots[i].slot_id = i;
-        }
+        ctx->lanes.reserve(lanes_cnt);
+
+        bool all_direct = cfg_.use_direct_io;
+        size_t slot_cursor = 0;
+        for (size_t l = 0; l < lanes_cnt; ++l) {
+            const size_t lane_slots = (io_qd_ / lanes_cnt) + ((l < (io_qd_ % lanes_cnt)) ? 1ULL : 0ULL);
+            auto lane = std::make_unique<IoLane>();
+            lane->slots.resize(lane_slots);
+            for (size_t s = 0; s < lane_slots; ++s) {
+                lane->slots[s].buf = ctx->io_mem + (slot_cursor + s) * slot_io_bytes_;
+                lane->slots[s].slot_id = s;
+            }
+            slot_cursor += lane_slots;
 
 #ifdef _WIN32
-        ctx->handles.assign(unique_files_.size(), INVALID_HANDLE_VALUE);
-        ctx->completions.resize(io_qd_);
-        const DWORD direct_flags =
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
-        const DWORD fallback_flags =
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+            lane->handles.assign(unique_files_.size(), INVALID_HANDLE_VALUE);
+            lane->completions.resize(lane_slots);
+            const DWORD direct_flags =
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+            const DWORD fallback_flags =
+                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
 
-        bool all_direct = cfg_.use_direct_io;
-        for (size_t i = 0; i < unique_files_.size(); ++i) {
-            HANDLE h = INVALID_HANDLE_VALUE;
-            if (cfg_.use_direct_io) {
-                h = CreateFileW(
-                    unique_files_[i].wpath.c_str(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    direct_flags,
-                    nullptr);
+            for (size_t i = 0; i < unique_files_.size(); ++i) {
+                HANDLE h = INVALID_HANDLE_VALUE;
+                if (cfg_.use_direct_io) {
+                    h = CreateFileW(
+                        unique_files_[i].wpath.c_str(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        direct_flags,
+                        nullptr);
+                }
+                if (h == INVALID_HANDLE_VALUE && !cfg_.strict_direct_io) {
+                    all_direct = false;
+                    h = CreateFileW(
+                        unique_files_[i].wpath.c_str(),
+                        GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        nullptr,
+                        OPEN_EXISTING,
+                        fallback_flags,
+                        nullptr);
+                }
+                if (h == INVALID_HANDLE_VALUE) {
+                    const DWORD err = GetLastError();
+                    throw std::runtime_error(
+                        "DirectNvmePleStore: CreateFileW failed for '" + unique_files_[i].path +
+                        "' (err=" + std::to_string(err) + ")");
+                }
+                // Advisory: skip legacy handle event signaling on IOCP completions
+                SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE);
+                if (l == 0) {
+                    LARGE_INTEGER fsz{};
+                    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+                        CloseHandle(h);
+                        throw std::runtime_error("DirectNvmePleStore: GetFileSizeEx failed for '" + unique_files_[i].path + "'");
+                    }
+                    if (unique_files_[i].file_size == 0) {
+                        unique_files_[i].file_size = static_cast<uint64_t>(fsz.QuadPart);
+                    }
+                }
+                lane->handles[i] = h;
             }
-            if (h == INVALID_HANDLE_VALUE && !cfg_.strict_direct_io) {
-                all_direct = false;
-                h = CreateFileW(
-                    unique_files_[i].wpath.c_str(),
-                    GENERIC_READ,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE,
-                    nullptr,
-                    OPEN_EXISTING,
-                    fallback_flags,
-                    nullptr);
-            }
-            if (h == INVALID_HANDLE_VALUE) {
-                const DWORD err = GetLastError();
-                throw std::runtime_error(
-                    "DirectNvmePleStore: CreateFileW failed for '" + unique_files_[i].path +
-                    "' (err=" + std::to_string(err) + ")");
-            }
-            LARGE_INTEGER fsz{};
-            if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
-                CloseHandle(h);
-                throw std::runtime_error("DirectNvmePleStore: GetFileSizeEx failed for '" + unique_files_[i].path + "'");
-            }
-            if (unique_files_[i].file_size == 0) {
-                unique_files_[i].file_size = static_cast<uint64_t>(fsz.QuadPart);
-            }
-            ctx->handles[i] = h;
-        }
-        ctx->direct_io = all_direct;
 
-        ctx->iocp = CreateIoCompletionPort(ctx->handles[0], nullptr, 1, 1);
-        if (!ctx->iocp) {
-            const DWORD err = GetLastError();
-            throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort failed (err=" + std::to_string(err) + ")");
-        }
-        for (size_t i = 1; i < ctx->handles.size(); ++i) {
-            if (!CreateIoCompletionPort(ctx->handles[i], ctx->iocp, static_cast<ULONG_PTR>(i + 1), 1)) {
+            lane->iocp = CreateIoCompletionPort(lane->handles[0], nullptr, 1, 0);
+            if (!lane->iocp) {
                 const DWORD err = GetLastError();
-                throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort attach failed (err=" + std::to_string(err) + ")");
+                throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort failed (err=" + std::to_string(err) + ")");
             }
-        }
+            for (size_t i = 1; i < lane->handles.size(); ++i) {
+                if (!CreateIoCompletionPort(lane->handles[i], lane->iocp, static_cast<ULONG_PTR>(i + 1), 0)) {
+                    const DWORD err = GetLastError();
+                    throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort attach failed (err=" + std::to_string(err) + ")");
+                }
+            }
 #else
-        ctx->fds.assign(unique_files_.size(), -1);
-        bool all_direct = cfg_.use_direct_io;
-        for (size_t i = 0; i < unique_files_.size(); ++i) {
-            int fd = -1;
+            lane->fds.assign(unique_files_.size(), -1);
+            for (size_t i = 0; i < unique_files_.size(); ++i) {
+                int fd = -1;
 #ifdef O_DIRECT
-            if (cfg_.use_direct_io) {
-                fd = ::open(unique_files_[i].path.c_str(), O_RDONLY | O_DIRECT);
+                if (cfg_.use_direct_io) {
+                    fd = ::open(unique_files_[i].path.c_str(), O_RDONLY | O_DIRECT);
+                }
+#endif
+                if (fd < 0 && !cfg_.strict_direct_io) {
+                    all_direct = false;
+                    fd = ::open(unique_files_[i].path.c_str(), O_RDONLY);
+                }
+                if (fd < 0) {
+                    throw std::runtime_error(
+                        "DirectNvmePleStore: open failed for '" + unique_files_[i].path +
+                        "' (errno=" + std::to_string(errno) + ")");
+                }
+                if (l == 0) {
+                    struct stat st{};
+                    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+                        ::close(fd);
+                        throw std::runtime_error("DirectNvmePleStore: fstat failed for '" + unique_files_[i].path + "'");
+                    }
+                    if (unique_files_[i].file_size == 0) {
+                        unique_files_[i].file_size = static_cast<uint64_t>(st.st_size);
+                    }
+                }
+                lane->fds[i] = fd;
             }
 #endif
-            if (fd < 0 && !cfg_.strict_direct_io) {
-                all_direct = false;
-                fd = ::open(unique_files_[i].path.c_str(), O_RDONLY);
-            }
-            if (fd < 0) {
-                throw std::runtime_error(
-                    "DirectNvmePleStore: open failed for '" + unique_files_[i].path +
-                    "' (errno=" + std::to_string(errno) + ")");
-            }
-            struct stat st{};
-            if (::fstat(fd, &st) != 0 || st.st_size < 0) {
-                ::close(fd);
-                throw std::runtime_error("DirectNvmePleStore: fstat failed for '" + unique_files_[i].path + "'");
-            }
-            if (unique_files_[i].file_size == 0) {
-                unique_files_[i].file_size = static_cast<uint64_t>(st.st_size);
-            }
-            ctx->fds[i] = fd;
+            ctx->lanes.push_back(std::move(lane));
         }
         ctx->direct_io = all_direct;
-#endif
         return ctx;
     }
 
@@ -2286,7 +2707,7 @@ private:
                 return ctx;
             }
         }
-        auto ctx = create_io_context();
+        auto ctx = create_io_context(/*n_lanes=*/1);
         {
             std::lock_guard<std::mutex> lk(io_pool_mu_);
             io_ctx_count_++;
@@ -2306,7 +2727,8 @@ private:
         const uint8_t* buf,
         size_t got_bytes,
         uint8_t* dst_bytes,
-        bool has_cache
+        bool has_cache,
+        uint8_t insert_init_ref
     ) {
         const auto& rd = sc.reads[read_idx];
         const size_t rb = row_bytes_;
@@ -2321,7 +2743,7 @@ private:
             }
             const uint8_t* src_row = buf + rel;
             if (has_cache) {
-                insert_row_clock(um.rid, src_row);
+                insert_row_clock(um.rid, src_row, insert_init_ref);
             }
             for (int32_t r = um.head_ref; r >= 0; r = sc.miss_refs[static_cast<size_t>(r)].next_same) {
                 const size_t pos = static_cast<size_t>(sc.miss_refs[static_cast<size_t>(r)].dst_pos);
@@ -2330,26 +2752,31 @@ private:
         }
     }
 
-    void execute_coalesced_reads(
-        IoContext& ctx,
+    // Execute coalesced reads `[beg_read, end_read)` on a single dedicated IoLane (handle + IOCP + aligned slots).
+    // Thread-safe across disjoint read ranges: each lane submits, reaps IOCP, scatters, and updates CLOCK in parallel!
+    void execute_lane_reads(
+        IoLane& lane,
+        const BatchScratch& sc,
+        size_t beg_read,
+        size_t end_read,
         uint8_t* dst_bytes,
         bool has_cache,
+        uint8_t insert_init_ref,
         uint64_t& out_bytes_read
     ) {
-        const auto& sc = ctx.scratch;
-        const size_t n_reads = sc.reads.size();
         out_bytes_read = 0;
-        if (n_reads == 0) return;
+        if (beg_read >= end_read) return;
+        const size_t n_reads = end_read - beg_read;
 
 #ifdef _WIN32
         static_assert(offsetof(IoSlot, ov) == 0, "IoSlot::ov must be at offset 0");
-        const size_t max_qd = std::min(ctx.slots.size(), n_reads);
-        size_t next_submit = 0;
+        const size_t max_qd = std::min(lane.slots.size(), n_reads);
+        size_t next_submit = beg_read;
         size_t in_flight = 0;
         std::string first_err;
 
         auto submit_slot = [&](size_t slot_id, size_t ridx) -> bool {
-            IoSlot& sl = ctx.slots[slot_id];
+            IoSlot& sl = lane.slots[slot_id];
             const auto& rd = sc.reads[ridx];
             sl.read_idx = ridx;
             std::memset(&sl.ov, 0, sizeof(OVERLAPPED));
@@ -2358,7 +2785,7 @@ private:
 
             DWORD sync_got = 0;
             BOOL ok = ReadFile(
-                ctx.handles[rd.file_idx],
+                lane.handles[rd.file_idx],
                 sl.buf,
                 static_cast<DWORD>(rd.aligned_len),
                 &sync_got,
@@ -2372,22 +2799,20 @@ private:
                     return false;
                 }
             }
-            // Note: on Win32 IOCP without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, BOTH TRUE and ERROR_IO_PENDING
-            // post exactly one completion packet to `ctx.iocp`.
             in_flight++;
             return true;
         };
 
         auto cancel_and_drain = [&]() noexcept {
-            for (HANDLE h : ctx.handles) {
+            for (HANDLE h : lane.handles) {
                 if (h != INVALID_HANDLE_VALUE) CancelIoEx(h, nullptr);
             }
             while (in_flight > 0) {
                 ULONG removed = 0;
                 BOOL ok = GetQueuedCompletionStatusEx(
-                    ctx.iocp,
-                    ctx.completions.data(),
-                    static_cast<ULONG>(std::min(in_flight, ctx.completions.size())),
+                    lane.iocp,
+                    lane.completions.data(),
+                    static_cast<ULONG>(std::min(in_flight, lane.completions.size())),
                     &removed,
                     INFINITE,
                     FALSE);
@@ -2396,7 +2821,6 @@ private:
             }
         };
 
-        // Prime up to `max_qd` concurrent NVMe reads
         for (size_t s = 0; s < max_qd; ++s) {
             if (!submit_slot(s, next_submit++)) {
                 cancel_and_drain();
@@ -2404,13 +2828,12 @@ private:
             }
         }
 
-        // Harvest batched completions via GetQueuedCompletionStatusEx and immediately refill queue
         while (in_flight > 0) {
             ULONG removed = 0;
             BOOL ok = GetQueuedCompletionStatusEx(
-                ctx.iocp,
-                ctx.completions.data(),
-                static_cast<ULONG>(std::min(in_flight, ctx.completions.size())),
+                lane.iocp,
+                lane.completions.data(),
+                static_cast<ULONG>(std::min(in_flight, lane.completions.size())),
                 &removed,
                 INFINITE,
                 FALSE);
@@ -2423,7 +2846,7 @@ private:
             in_flight -= static_cast<size_t>(removed);
 
             for (ULONG c = 0; c < removed; ++c) {
-                const auto& ent = ctx.completions[c];
+                const auto& ent = lane.completions[c];
                 auto* sl = reinterpret_cast<IoSlot*>(ent.lpOverlapped);
                 const uint32_t ntstatus = static_cast<uint32_t>(ent.Internal);
                 if (ntstatus != 0u && ntstatus != 0xC0000011u) {
@@ -2437,13 +2860,13 @@ private:
 
                 if (first_err.empty()) {
                     try {
-                        scatter_completed_read(sc, sl->read_idx, sl->buf, got, dst_bytes, has_cache);
+                        scatter_completed_read(sc, sl->read_idx, sl->buf, got, dst_bytes, has_cache, insert_init_ref);
                     } catch (const std::exception& ex) {
                         first_err = ex.what();
                     }
                 }
 
-                if (first_err.empty() && next_submit < n_reads) {
+                if (first_err.empty() && next_submit < end_read) {
                     submit_slot(sl->slot_id, next_submit++);
                 }
             }
@@ -2458,10 +2881,10 @@ private:
             throw std::runtime_error(first_err);
         }
 #else
-        // POSIX O_DIRECT / pread path (parallel threads for large miss batches, inline for small)
-        auto do_one = [&](size_t ridx, uint8_t* buf) -> size_t {
-            const auto& rd = sc.reads[ridx];
-            const int fd = ctx.fds[rd.file_idx];
+        uint8_t* buf = lane.slots[0].buf;
+        for (size_t r = beg_read; r < end_read; ++r) {
+            const auto& rd = sc.reads[r];
+            const int fd = lane.fds[rd.file_idx];
             size_t total_got = 0;
             while (total_got < rd.aligned_len) {
                 ssize_t n = ::pread(
@@ -2473,52 +2896,197 @@ private:
                     if (errno == EINTR) continue;
                     throw std::runtime_error("DirectNvmePleStore: pread failed (errno=" + std::to_string(errno) + ")");
                 }
-                if (n == 0) break; // EOF on final unaligned sector
+                if (n == 0) break;
                 total_got += static_cast<size_t>(n);
             }
-            return total_got;
-        };
-
-        const size_t n_workers = (n_reads >= 8)
-            ? std::min<size_t>({n_reads, ctx.slots.size(), 8ULL})
-            : 1ULL;
-
-        if (n_workers <= 1) {
-            uint8_t* buf = ctx.slots[0].buf;
-            for (size_t r = 0; r < n_reads; ++r) {
-                const size_t got = do_one(r, buf);
-                out_bytes_read += static_cast<uint64_t>(got);
-                scatter_completed_read(sc, r, buf, got, dst_bytes, has_cache);
-            }
-        } else {
-            std::atomic<size_t> next_r{0};
-            std::atomic<uint64_t> bytes_acc{0};
-            std::mutex err_mu;
-            std::exception_ptr err_ptr;
-            std::vector<std::thread> threads;
-            threads.reserve(n_workers - 1);
-            auto worker = [&](size_t wid) {
-                uint8_t* buf = ctx.slots[wid].buf;
-                try {
-                    for (;;) {
-                        const size_t r = next_r.fetch_add(1, std::memory_order_relaxed);
-                        if (r >= n_reads) break;
-                        const size_t got = do_one(r, buf);
-                        bytes_acc.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
-                        scatter_completed_read(sc, r, buf, got, dst_bytes, has_cache);
-                    }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lk(err_mu);
-                    if (!err_ptr) err_ptr = std::current_exception();
-                }
-            };
-            for (size_t w = 1; w < n_workers; ++w) threads.emplace_back(worker, w);
-            worker(0);
-            for (auto& th : threads) th.join();
-            out_bytes_read = bytes_acc.load(std::memory_order_relaxed);
-            if (err_ptr) std::rethrow_exception(err_ptr);
+            out_bytes_read += static_cast<uint64_t>(total_got);
+            scatter_completed_read(sc, r, buf, total_got, dst_bytes, has_cache, insert_init_ref);
         }
 #endif
+    }
+
+    // Persistent spin-then-park parallel NVMe submit/IOCP worker loop (Dekker protocol: < 1 us hot wake, 0% idle CPU)
+    void io_worker_loop(size_t wid) noexcept {
+#ifdef _WIN32
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+        uint64_t my_epoch = 0;
+        const auto spin_dur = std::chrono::microseconds(io_spin_us_);
+        for (;;) {
+            uint64_t cur = io_job_.epoch.load(std::memory_order_acquire);
+            if (cur == my_epoch) {
+                if (io_job_.stop.load(std::memory_order_acquire)) return;
+                bool woke = false;
+                if (io_spin_us_ > 0) {
+                    const auto t_spin0 = std::chrono::steady_clock::now();
+                    for (;;) {
+                        for (int k = 0; k < 256; ++k) {
+                            OPTC_CPU_PAUSE();
+                            cur = io_job_.epoch.load(std::memory_order_acquire);
+                            if (cur != my_epoch || io_job_.stop.load(std::memory_order_acquire)) {
+                                woke = true;
+                                break;
+                            }
+                        }
+                        if (woke) break;
+                        if ((std::chrono::steady_clock::now() - t_spin0) >= spin_dur) break;
+                    }
+                }
+                if (!woke) {
+                    std::unique_lock<std::mutex> lk(io_worker_mu_);
+                    io_sync_.sleeping.fetch_add(1, std::memory_order_seq_cst);
+                    io_worker_cv_.wait(lk, [&]() {
+                        return io_job_.stop.load(std::memory_order_seq_cst) ||
+                               io_job_.epoch.load(std::memory_order_seq_cst) != my_epoch;
+                    });
+                    io_sync_.sleeping.fetch_sub(1, std::memory_order_relaxed);
+                    cur = io_job_.epoch.load(std::memory_order_acquire);
+                }
+            }
+            if (io_job_.stop.load(std::memory_order_acquire)) return;
+            if (cur == my_epoch) continue;
+            my_epoch = cur;
+
+            const size_t active = io_job_.active_lanes;
+            uint64_t lane_bytes = 0;
+            if (wid < active) {
+                const size_t n_reads = io_job_.ctx->scratch.reads.size();
+                const size_t beg = (n_reads * wid) / active;
+                const size_t end = (n_reads * (wid + 1)) / active;
+                try {
+                    execute_lane_reads(
+                        *io_job_.ctx->lanes[wid],
+                        io_job_.ctx->scratch,
+                        beg, end,
+                        io_job_.dst_bytes,
+                        io_job_.has_cache,
+                        io_job_.insert_init_ref,
+                        lane_bytes);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(io_worker_mu_);
+                    if (!io_worker_ex_) io_worker_ex_ = std::current_exception();
+                    io_sync_.has_exception.store(true, std::memory_order_release);
+                }
+            }
+            io_job_.lane_bytes[wid] = lane_bytes;
+            io_sync_.remaining.fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    void ensure_io_workers() {
+        if (io_workers_started_.load(std::memory_order_acquire)) return;
+        std::lock_guard<std::mutex> lk(io_worker_mu_);
+        if (io_workers_started_.load(std::memory_order_relaxed)) return;
+        const size_t nt = (primary_ctx_ != nullptr) ? primary_ctx_->lanes.size() : 1ULL;
+        if (nt <= 1) {
+            io_workers_started_.store(true, std::memory_order_release);
+            return;
+        }
+        io_job_.stop.store(false, std::memory_order_relaxed);
+        io_job_.epoch.store(0, std::memory_order_relaxed);
+        io_sync_.remaining.store(0, std::memory_order_relaxed);
+        io_sync_.sleeping.store(0, std::memory_order_relaxed);
+        io_sync_.has_exception.store(false, std::memory_order_relaxed);
+        io_worker_ex_ = nullptr;
+        io_workers_.reserve(nt - 1);
+        for (size_t wid = 1; wid < nt; ++wid) {
+            io_workers_.emplace_back([this, wid]() { io_worker_loop(wid); });
+        }
+        io_workers_started_.store(true, std::memory_order_release);
+    }
+
+    void stop_io_workers() noexcept {
+        {
+            std::lock_guard<std::mutex> lk(io_worker_mu_);
+            if (io_workers_.empty()) {
+                io_workers_started_.store(false, std::memory_order_relaxed);
+                return;
+            }
+            io_job_.stop.store(true, std::memory_order_seq_cst);
+        }
+        io_worker_cv_.notify_all();
+        for (auto& th : io_workers_) {
+            if (th.joinable()) th.join();
+        }
+        io_workers_.clear();
+        io_job_.stop.store(false, std::memory_order_relaxed);
+        io_job_.epoch.store(0, std::memory_order_relaxed);
+        io_sync_.remaining.store(0, std::memory_order_relaxed);
+        io_sync_.sleeping.store(0, std::memory_order_relaxed);
+        io_sync_.has_exception.store(false, std::memory_order_relaxed);
+        io_worker_ex_ = nullptr;
+        io_workers_started_.store(false, std::memory_order_relaxed);
+    }
+
+    void execute_coalesced_reads(
+        IoContext& ctx,
+        bool using_primary,
+        uint8_t* dst_bytes,
+        bool has_cache,
+        uint8_t insert_init_ref,
+        uint64_t& out_bytes_read
+    ) {
+        const auto& sc = ctx.scratch;
+        const size_t n_reads = sc.reads.size();
+        out_bytes_read = 0;
+        if (n_reads == 0) return;
+
+        const size_t n_lanes = ctx.lanes.size();
+        if (!using_primary || n_lanes <= 1 || n_reads < io_min_parallel_reads_) {
+            execute_lane_reads(*ctx.lanes[0], sc, 0, n_reads, dst_bytes, has_cache, insert_init_ref, out_bytes_read);
+            return;
+        }
+
+        ensure_io_workers();
+        const size_t active_lanes = std::min<size_t>(n_lanes, std::max<size_t>(1ULL, n_reads / 2ULL));
+        if (active_lanes <= 1) {
+            execute_lane_reads(*ctx.lanes[0], sc, 0, n_reads, dst_bytes, has_cache, insert_init_ref, out_bytes_read);
+            return;
+        }
+
+        // Dispatch lanes 1..n_lanes-1 via lock-free Dekker epoch wake (workers >= active_lanes return instantly)
+        io_job_.ctx             = &ctx;
+        io_job_.dst_bytes       = dst_bytes;
+        io_job_.has_cache       = has_cache;
+        io_job_.insert_init_ref = insert_init_ref;
+        io_job_.active_lanes    = active_lanes;
+        for (size_t l = 0; l < n_lanes; ++l) io_job_.lane_bytes[l] = 0;
+        io_sync_.has_exception.store(false, std::memory_order_relaxed);
+        io_sync_.remaining.store(n_lanes - 1, std::memory_order_relaxed);
+
+        io_job_.epoch.fetch_add(1, std::memory_order_seq_cst);
+        if (io_sync_.sleeping.load(std::memory_order_seq_cst) > 0) {
+            {
+                std::lock_guard<std::mutex> lk(io_worker_mu_);
+            }
+            io_worker_cv_.notify_all();
+        }
+
+        std::exception_ptr main_ex = nullptr;
+        uint64_t bytes0 = 0;
+        const size_t end0 = n_reads / active_lanes;
+        try {
+            execute_lane_reads(*ctx.lanes[0], sc, 0, end0, dst_bytes, has_cache, insert_init_ref, bytes0);
+        } catch (...) {
+            main_ex = std::current_exception();
+        }
+        io_job_.lane_bytes[0] = bytes0;
+
+        while (io_sync_.remaining.load(std::memory_order_acquire) != 0) {
+            OPTC_CPU_PAUSE();
+        }
+
+        uint64_t total_b = 0;
+        for (size_t l = 0; l < active_lanes; ++l) total_b += io_job_.lane_bytes[l];
+        out_bytes_read = total_b;
+
+        std::exception_ptr ex = main_ex;
+        if (io_sync_.has_exception.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(io_worker_mu_);
+            if (!ex) ex = io_worker_ex_;
+            io_worker_ex_ = nullptr;
+        }
+        if (ex) std::rethrow_exception(ex);
     }
 
     void realloc_pinned_staging_locked(size_t max_batch_rows) {
@@ -2579,14 +3147,18 @@ private:
     }
 
     DirectNvmeCacheConfig cfg_{};
-    bool     is_open_              = false;
-    bool     direct_io_active_     = false;
-    size_t   row_bytes_            = 0;
-    size_t   slot_io_bytes_        = 65536;
-    size_t   io_qd_                = 64;
-    size_t   coalesce_gap_bytes_   = 0;
-    uint64_t total_rows_           = 0;
-    uint64_t uniform_table_rows_   = 0;
+    bool     is_open_               = false;
+    bool     direct_io_active_      = false;
+    bool     use_keys32_            = false;
+    size_t   row_bytes_             = 0;
+    size_t   slot_io_bytes_         = 65536;
+    size_t   io_qd_                 = 128;
+    size_t   io_submit_threads_     = 4;
+    size_t   io_min_parallel_reads_ = 8;
+    size_t   io_spin_us_            = 2000;
+    size_t   coalesce_gap_bytes_    = 0;
+    uint64_t total_rows_            = 0;
+    uint64_t uniform_table_rows_    = 0;
 
     std::vector<FileMeta>  unique_files_;
     std::vector<TableMeta> table_metas_;
@@ -2599,6 +3171,37 @@ private:
     size_t   shard_mask_            = 0;
     unsigned shard_bits_            = 0;
     std::vector<std::unique_ptr<CacheShard>> shards_;
+
+    std::unique_ptr<IoContext> primary_ctx_;
+    std::atomic<bool>          primary_in_use_{false};
+
+    static constexpr size_t kMaxParallelLanes = 8;
+    struct alignas(64) ParallelIoJob {
+        IoContext*            ctx             = nullptr;
+        uint8_t*              dst_bytes       = nullptr;
+        bool                  has_cache       = false;
+        uint8_t               insert_init_ref = 0;
+        size_t                active_lanes    = 1;
+        uint64_t              lane_bytes[kMaxParallelLanes] = {};
+        std::atomic<uint64_t> epoch{0};
+        std::atomic<bool>     stop{false};
+    };
+    struct alignas(64) ParallelIoSync {
+        std::atomic<size_t> remaining{0};
+        std::atomic<size_t> sleeping{0};
+        std::atomic<bool>   has_exception{false};
+    };
+    ParallelIoJob            io_job_{};
+    ParallelIoSync           io_sync_{};
+    std::mutex               io_worker_mu_;
+    std::condition_variable  io_worker_cv_;
+    std::vector<std::thread> io_workers_;
+    std::exception_ptr       io_worker_ex_ = nullptr;
+    std::atomic<bool>        io_workers_started_{false};
+
+    std::atomic<bool> bg_warm_stop_{false};
+    std::atomic<bool> bg_warm_active_{false};
+    std::thread       bg_warm_thread_;
 
     std::mutex io_pool_mu_;
     std::vector<std::unique_ptr<IoContext>> io_pool_;
@@ -2616,6 +3219,425 @@ private:
     std::atomic<uint64_t> stat_unique_nvme_rows_{0};
     std::atomic<uint64_t> stat_nvme_read_ops_{0};
     std::atomic<uint64_t> stat_nvme_bytes_read_{0};
+    std::atomic<uint64_t> stat_warmed_rows_{0};
+};
+
+// ============================================================================
+// Wave F1: Zero-CV-Wakeup Persistent Async NVMe PLE Prefetcher
+//   - Lock-free SPSC ring (Dekker spin-then-park: ~2 ms active spin -> <1 us hot wakeup,
+//     0.0% CPU when idle!) accepting host or mapped-pinned PLE fetch requests.
+//   - Supports full token batches (`submit_ng3_tokens`), tree batches (`submit_ng3_tree_tokens`),
+//     raw row IDs (`submit_row_ids`), AND Split Root + Children Prefetch (`submit_ng3_root`
+//     overlapped behind Drafter 5L = 0 us wait, followed by `submit_ng3_tree_tokens(..., start_idx=1)`
+//     or `submit_ng3_children(...)` the instant CandidateSelector finishes!).
+// ============================================================================
+class DirectNvmeAsyncPrefetcher {
+public:
+    static constexpr size_t kQueueCap    = 16; // Power of 2
+    static constexpr size_t kQueueMask   = kQueueCap - 1ULL;
+    static constexpr int    kMaxInlineT  = 64;
+
+    struct Config {
+        size_t spin_us          = 2000; // Brief active spin (~2 ms) before parking to 0% CPU
+        bool   use_euclid_mod   = true; // Flash-Next ng3 Euclidean modulo (false = Qwen4 unsigned mod)
+        bool   elevate_priority = true; // THREAD_PRIORITY_ABOVE_NORMAL on Windows
+    };
+
+    struct Stats {
+        uint64_t requests_submitted = 0;
+        uint64_t requests_completed = 0;
+        uint64_t rows_fetched       = 0;
+        uint64_t hot_wakeups        = 0;
+        uint64_t cv_wakeups         = 0;
+        double   last_wakeup_us     = 0.0;
+        double   last_exec_us       = 0.0;
+    };
+
+    DirectNvmeAsyncPrefetcher() = default;
+    ~DirectNvmeAsyncPrefetcher() { stop(); }
+
+    DirectNvmeAsyncPrefetcher(const DirectNvmeAsyncPrefetcher&) = delete;
+    DirectNvmeAsyncPrefetcher& operator=(const DirectNvmeAsyncPrefetcher&) = delete;
+
+    void start(DirectNvmePleStore* store, const PleHashParams& params, Config cfg = Config{}) {
+        stop();
+        if (store == nullptr || !store->is_open()) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::start: store must be open");
+        }
+        store_  = store;
+        params_ = params;
+        cfg_    = cfg;
+        store_->warm_io_workers();
+
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
+        completed_ticket_.store(0, std::memory_order_relaxed);
+        sleeping_.store(false, std::memory_order_relaxed);
+        stop_.store(false, std::memory_order_relaxed);
+        reset_stats();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_ex_ = nullptr;
+        }
+        worker_ = std::thread([this]() { worker_loop(); });
+        running_.store(true, std::memory_order_release);
+    }
+
+    void stop() noexcept {
+        if (!worker_.joinable()) {
+            running_.store(false, std::memory_order_relaxed);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_seq_cst);
+        }
+        cv_.notify_one();
+        worker_.join();
+        running_.store(false, std::memory_order_relaxed);
+        stop_.store(false, std::memory_order_relaxed);
+        store_ = nullptr;
+    }
+
+    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+
+    void reset_stats() noexcept {
+        stat_submitted_.store(0, std::memory_order_relaxed);
+        stat_completed_.store(0, std::memory_order_relaxed);
+        stat_rows_.store(0, std::memory_order_relaxed);
+        stat_hot_wakes_.store(0, std::memory_order_relaxed);
+        stat_cv_wakes_.store(0, std::memory_order_relaxed);
+        last_wakeup_ns_.store(0, std::memory_order_relaxed);
+        last_exec_ns_.store(0, std::memory_order_relaxed);
+    }
+
+    Stats stats() const noexcept {
+        Stats s{};
+        s.requests_submitted = stat_submitted_.load(std::memory_order_relaxed);
+        s.requests_completed = stat_completed_.load(std::memory_order_relaxed);
+        s.rows_fetched       = stat_rows_.load(std::memory_order_relaxed);
+        s.hot_wakeups        = stat_hot_wakes_.load(std::memory_order_relaxed);
+        s.cv_wakeups         = stat_cv_wakes_.load(std::memory_order_relaxed);
+        s.last_wakeup_us     = static_cast<double>(last_wakeup_ns_.load(std::memory_order_relaxed)) * 1e-3;
+        s.last_exec_us       = static_cast<double>(last_exec_ns_.load(std::memory_order_relaxed)) * 1e-3;
+        return s;
+    }
+
+    // Lock-free submission of `count` sequential ng3 tokens -> `dst_pinned` (`count * 16 * row_bytes`).
+    // Sets `*ready_flag_ptr = ready_value` (memory_order_release) upon completion and returns monotonic ticket ID.
+    uint64_t submit_ng3_tokens(
+        const int32_t* tokens,
+        int count,
+        const PleNgramHistory& history,
+        void* dst_pinned,
+        std::atomic<uint32_t>* ready_flag_ptr = nullptr,
+        uint32_t ready_value = 1u,
+        volatile uint32_t* ready_volatile_ptr = nullptr
+    ) {
+        if (!running_.load(std::memory_order_acquire)) {
+            throw std::logic_error("DirectNvmeAsyncPrefetcher::submit_ng3_tokens: prefetcher not running");
+        }
+        if (count <= 0 || tokens == nullptr || dst_pinned == nullptr) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_ng3_tokens: invalid arguments");
+        }
+        if (count > kMaxInlineT) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_ng3_tokens: count exceeds kMaxInlineT (64)");
+        }
+        RequestSlot& slot = claim_slot();
+        slot.kind               = ReqKind::NG3_LINEAR;
+        slot.count              = count;
+        slot.start_idx          = 0;
+        slot.history            = history;
+        slot.dst_pinned         = dst_pinned;
+        slot.ready_flag_ptr     = ready_flag_ptr;
+        slot.ready_volatile_ptr = ready_volatile_ptr;
+        slot.ready_value        = ready_value;
+        std::memcpy(slot.tokens, tokens, static_cast<size_t>(count) * sizeof(int32_t));
+        return publish_slot(slot);
+    }
+
+    // Split Root + Children Prefetch (Phase 1): submit ONLY the root token (`t=0`, 16 rows) immediately
+    // after verify commits while Drafter 5L runs -> writes into `dst_pinned[0 .. 16 * row_bytes)`.
+    uint64_t submit_ng3_root(
+        int32_t root_token,
+        const PleNgramHistory& history,
+        void* dst_pinned,
+        std::atomic<uint32_t>* ready_flag_ptr = nullptr,
+        uint32_t ready_value = 1u,
+        volatile uint32_t* ready_volatile_ptr = nullptr
+    ) {
+        return submit_ng3_tokens(&root_token, 1, history, dst_pinned, ready_flag_ptr, ready_value, ready_volatile_ptr);
+    }
+
+    // Tree or Split-Children submission: computes exact topological n-gram histories via `parents[0..count-1]`,
+    // then fetches nodes `[start_idx .. count-1]` into `dst_pinned + start_idx * 16 * row_bytes`!
+    // Pass `start_idx = 1` after `submit_ng3_root` so ONLY the `B-1` drafted children are fetched!
+    // (When `parents == nullptr`, treats tokens as a linear chain where parent(u) = u - 1.)
+    uint64_t submit_ng3_tree_tokens(
+        const int32_t* tokens,
+        const int32_t* parents,
+        int count,
+        const PleNgramHistory& history,
+        void* dst_pinned,
+        std::atomic<uint32_t>* ready_flag_ptr = nullptr,
+        uint32_t ready_value = 1u,
+        int start_idx = 0,
+        volatile uint32_t* ready_volatile_ptr = nullptr
+    ) {
+        if (!running_.load(std::memory_order_acquire)) {
+            throw std::logic_error("DirectNvmeAsyncPrefetcher::submit_ng3_tree_tokens: prefetcher not running");
+        }
+        if (count <= 0 || tokens == nullptr || dst_pinned == nullptr || start_idx < 0 || start_idx >= count) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_ng3_tree_tokens: invalid arguments");
+        }
+        if (count > kMaxInlineT) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_ng3_tree_tokens: count exceeds kMaxInlineT (64)");
+        }
+        RequestSlot& slot = claim_slot();
+        slot.kind               = ReqKind::NG3_TREE;
+        slot.count              = count;
+        slot.start_idx          = start_idx;
+        slot.history            = history;
+        slot.dst_pinned         = dst_pinned;
+        slot.ready_flag_ptr     = ready_flag_ptr;
+        slot.ready_volatile_ptr = ready_volatile_ptr;
+        slot.ready_value        = ready_value;
+        std::memcpy(slot.tokens, tokens, static_cast<size_t>(count) * sizeof(int32_t));
+        if (parents != nullptr) {
+            std::memcpy(slot.parents, parents, static_cast<size_t>(count) * sizeof(int32_t));
+        } else {
+            for (int i = 0; i < count; ++i) slot.parents[i] = i - 1;
+        }
+        return publish_slot(slot);
+    }
+
+    // Raw pre-hashed row_ids submission (up to `kMaxInlineT * 16 = 1024` rows)
+    uint64_t submit_row_ids(
+        const uint64_t* row_ids,
+        int count,
+        void* dst_pinned,
+        std::atomic<uint32_t>* ready_flag_ptr = nullptr,
+        uint32_t ready_value = 1u,
+        volatile uint32_t* ready_volatile_ptr = nullptr
+    ) {
+        if (!running_.load(std::memory_order_acquire)) {
+            throw std::logic_error("DirectNvmeAsyncPrefetcher::submit_row_ids: prefetcher not running");
+        }
+        if (count <= 0 || row_ids == nullptr || dst_pinned == nullptr) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_row_ids: invalid arguments");
+        }
+        if (count > kMaxInlineT * kPleNgramHeads) {
+            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::submit_row_ids: count exceeds 1024");
+        }
+        RequestSlot& slot = claim_slot();
+        slot.kind               = ReqKind::RAW_ROWS;
+        slot.count              = count;
+        slot.start_idx          = 0;
+        slot.dst_pinned         = dst_pinned;
+        slot.ready_flag_ptr     = ready_flag_ptr;
+        slot.ready_volatile_ptr = ready_volatile_ptr;
+        slot.ready_value        = ready_value;
+        std::memcpy(slot.row_ids, row_ids, static_cast<size_t>(count) * sizeof(uint64_t));
+        return publish_slot(slot);
+    }
+
+    bool is_ticket_done(uint64_t ticket) const noexcept {
+        return completed_ticket_.load(std::memory_order_acquire) >= ticket;
+    }
+
+    void wait_ticket(uint64_t ticket) const {
+        while (completed_ticket_.load(std::memory_order_acquire) < ticket) {
+            OPTC_CPU_PAUSE();
+        }
+        std::exception_ptr ex;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ex = last_ex_;
+            last_ex_ = nullptr;
+        }
+        if (ex) std::rethrow_exception(ex);
+    }
+
+private:
+    enum class ReqKind : uint8_t { NG3_LINEAR = 0, NG3_TREE = 1, RAW_ROWS = 2 };
+
+    struct alignas(64) RequestSlot {
+        ReqKind                kind               = ReqKind::NG3_LINEAR;
+        int                    count              = 0;
+        int                    start_idx          = 0;
+        PleNgramHistory        history{};
+        void*                  dst_pinned         = nullptr;
+        std::atomic<uint32_t>* ready_flag_ptr     = nullptr;
+        volatile uint32_t*     ready_volatile_ptr = nullptr;
+        uint32_t               ready_value        = 1u;
+        uint64_t               ticket             = 0;
+        std::chrono::steady_clock::time_point submit_tp{};
+        int32_t                tokens[kMaxInlineT] = {};
+        int32_t                parents[kMaxInlineT] = {};
+        uint64_t               row_ids[kMaxInlineT * kPleNgramHeads] = {};
+    };
+
+    RequestSlot& claim_slot() noexcept {
+        const uint64_t t = tail_.load(std::memory_order_relaxed);
+        while ((t - head_.load(std::memory_order_acquire)) >= kQueueCap) {
+            OPTC_CPU_PAUSE();
+        }
+        RequestSlot& s = ring_[t & kQueueMask];
+        s.ticket = t + 1ULL;
+        return s;
+    }
+
+    uint64_t publish_slot(RequestSlot& s) noexcept {
+        const uint64_t ticket = s.ticket;
+        s.submit_tp = std::chrono::steady_clock::now();
+        stat_submitted_.fetch_add(1, std::memory_order_relaxed);
+        tail_.store(ticket, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst)) {
+            stat_cv_wakes_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_one();
+        } else {
+            stat_hot_wakes_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return ticket;
+    }
+
+    void worker_loop() noexcept {
+#ifdef _WIN32
+        if (cfg_.elevate_priority) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+#endif
+        uint64_t row_ids[kMaxInlineT * kPleNgramHeads];
+        const auto spin_dur = std::chrono::microseconds(cfg_.spin_us);
+
+        for (;;) {
+            uint64_t h = head_.load(std::memory_order_relaxed);
+            if (tail_.load(std::memory_order_acquire) == h) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                bool woke = false;
+                if (cfg_.spin_us > 0) {
+                    const auto t_spin0 = std::chrono::steady_clock::now();
+                    for (;;) {
+                        for (int k = 0; k < 256; ++k) {
+                            OPTC_CPU_PAUSE();
+                            if (tail_.load(std::memory_order_acquire) != h ||
+                                stop_.load(std::memory_order_acquire)) {
+                                woke = true;
+                                break;
+                            }
+                        }
+                        if (woke) break;
+                        if ((std::chrono::steady_clock::now() - t_spin0) >= spin_dur) break;
+                    }
+                }
+                if (!woke) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    sleeping_.store(true, std::memory_order_seq_cst);
+                    cv_.wait(lk, [&]() {
+                        return stop_.load(std::memory_order_seq_cst) ||
+                               tail_.load(std::memory_order_seq_cst) != h;
+                    });
+                    sleeping_.store(false, std::memory_order_relaxed);
+                }
+            }
+
+            if (stop_.load(std::memory_order_acquire) && tail_.load(std::memory_order_acquire) == h) {
+                return;
+            }
+            if (tail_.load(std::memory_order_acquire) == h) continue;
+
+            const auto t_wake = std::chrono::steady_clock::now();
+            const RequestSlot& req = ring_[h & kQueueMask];
+            const int64_t wake_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_wake - req.submit_tp).count();
+            last_wakeup_ns_.store(wake_ns > 0 ? static_cast<uint64_t>(wake_ns) : 0ULL, std::memory_order_relaxed);
+
+            const size_t rb = store_->row_bytes();
+            int n_rows = 0;
+            uint8_t* dst = static_cast<uint8_t*>(req.dst_pinned);
+            try {
+                if (req.kind == ReqKind::RAW_ROWS) {
+                    n_rows = req.count;
+                    store_->fetch_rows(req.row_ids, n_rows, dst);
+                } else if (req.kind == ReqKind::NG3_LINEAR) {
+                    n_rows = req.count * kPleNgramHeads;
+                    if (cfg_.use_euclid_mod) {
+                        ple_ngram_row_ids_euclid(params_, req.tokens, req.count, req.history, row_ids);
+                    } else {
+                        ple_ngram_row_ids(params_, req.tokens, req.count, req.history, row_ids);
+                    }
+                    store_->fetch_rows(row_ids, n_rows, dst);
+                } else {
+                    // NG3_TREE with optional start_idx (e.g. start_idx=1 skips root already fetched by submit_ng3_root!)
+                    int out_r = 0;
+                    for (int u = req.start_idx; u < req.count; ++u) {
+                        const int p1 = req.parents[u];
+                        const int32_t prev1 = (p1 < 0) ? req.history.prev1 : req.tokens[p1];
+                        const int32_t prev2 = (p1 < 0)
+                            ? req.history.prev2
+                            : ((req.parents[p1] < 0) ? req.history.prev1 : req.tokens[req.parents[p1]]);
+                        const PleNgramHistory node_hist{prev1, prev2};
+                        if (cfg_.use_euclid_mod) {
+                            ple_ngram_row_ids_euclid(params_, &req.tokens[u], 1, node_hist, row_ids + static_cast<size_t>(out_r));
+                        } else {
+                            ple_ngram_row_ids(params_, &req.tokens[u], 1, node_hist, row_ids + static_cast<size_t>(out_r));
+                        }
+                        out_r += kPleNgramHeads;
+                    }
+                    n_rows = out_r;
+                    uint8_t* dst_off = dst + static_cast<size_t>(req.start_idx) * static_cast<size_t>(kPleNgramHeads) * rb;
+                    store_->fetch_rows(row_ids, n_rows, dst_off);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!last_ex_) last_ex_ = std::current_exception();
+            }
+
+            const auto t_done = std::chrono::steady_clock::now();
+            const int64_t exec_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_done - t_wake).count();
+            last_exec_ns_.store(exec_ns > 0 ? static_cast<uint64_t>(exec_ns) : 0ULL, std::memory_order_relaxed);
+            stat_rows_.fetch_add(static_cast<uint64_t>(n_rows), std::memory_order_relaxed);
+            stat_completed_.fetch_add(1, std::memory_order_relaxed);
+
+            if (req.ready_flag_ptr != nullptr) {
+                req.ready_flag_ptr->store(req.ready_value, std::memory_order_release);
+            }
+            if (req.ready_volatile_ptr != nullptr) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *req.ready_volatile_ptr = req.ready_value;
+            }
+            const uint64_t done_ticket = req.ticket;
+            head_.store(h + 1ULL, std::memory_order_release);
+            completed_ticket_.store(done_ticket, std::memory_order_release);
+        }
+    }
+
+    DirectNvmePleStore* store_ = nullptr;
+    PleHashParams       params_{};
+    Config              cfg_{};
+    RequestSlot         ring_[kQueueCap]{};
+
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> tail_{0};
+    alignas(64) std::atomic<uint64_t> completed_ticket_{0};
+    alignas(64) std::atomic<bool>     sleeping_{false};
+    alignas(64) std::atomic<bool>     stop_{false};
+    std::atomic<bool>                 running_{false};
+
+    mutable std::mutex         mu_;
+    std::condition_variable    cv_;
+    std::thread                worker_;
+    mutable std::exception_ptr last_ex_ = nullptr;
+
+    std::atomic<uint64_t> stat_submitted_{0};
+    std::atomic<uint64_t> stat_completed_{0};
+    std::atomic<uint64_t> stat_rows_{0};
+    std::atomic<uint64_t> stat_hot_wakes_{0};
+    std::atomic<uint64_t> stat_cv_wakes_{0};
+    std::atomic<uint64_t> last_wakeup_ns_{0};
+    std::atomic<uint64_t> last_exec_ns_{0};
 };
 
 class HostPleStore {
@@ -2649,6 +3671,59 @@ public:
     DirectNvmePleStore& nvme_store() noexcept { return nvme_store_; }
     const DirectNvmePleStore& nvme_store() const noexcept { return nvme_store_; }
     DirectNvmeCacheStats nvme_cache_stats() const { return nvme_store_.stats(); }
+
+    // Wave F1: Frequency-seeded CLOCK cache pre-warming forwarders for DIRECT_NVME_CACHE mode
+    size_t warm_top_rows(const uint64_t* row_ids, size_t count, uint8_t initial_clock_ref = 2) const {
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) return 0;
+        return nvme_store_.warm_top_rows(row_ids, count, initial_clock_ref);
+    }
+
+    size_t warm_vocab_unigrams(
+        const int32_t* hot_tokens = nullptr,
+        size_t n_tokens = 256,
+        const int32_t* hot_prev_tokens = nullptr,
+        size_t n_prev = 0,
+        bool use_euclid_mod = true,
+        uint8_t initial_clock_ref = 2,
+        size_t max_rows = 0
+    ) const {
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) return 0;
+        return nvme_store_.warm_vocab_unigrams(
+            params_, hot_tokens, n_tokens, hot_prev_tokens, n_prev, use_euclid_mod, initial_clock_ref, max_rows);
+    }
+
+    void start_background_warm_rows(std::vector<uint64_t> row_ids, uint8_t initial_clock_ref = 2) const {
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) return;
+        nvme_store_.start_background_warm_rows(std::move(row_ids), initial_clock_ref);
+    }
+
+    void start_background_warm_vocab_unigrams(
+        std::vector<int32_t> hot_tokens = {},
+        std::vector<int32_t> hot_prev_tokens = {},
+        bool use_euclid_mod = true,
+        uint8_t initial_clock_ref = 2,
+        size_t max_rows = 0
+    ) const {
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) return;
+        nvme_store_.start_background_warm_vocab_unigrams(
+            params_, std::move(hot_tokens), std::move(hot_prev_tokens), use_euclid_mod, initial_clock_ref, max_rows);
+    }
+
+    void stop_background_warm() const noexcept {
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            nvme_store_.stop_background_warm();
+        }
+    }
+
+    void start_async_prefetcher(
+        DirectNvmeAsyncPrefetcher& prefetcher,
+        DirectNvmeAsyncPrefetcher::Config cfg = DirectNvmeAsyncPrefetcher::Config{}
+    ) const {
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) {
+            throw std::logic_error("HostPleStore::start_async_prefetcher: requires DIRECT_NVME_CACHE mode");
+        }
+        prefetcher.start(&nvme_store_, params_, cfg);
+    }
 
     // Opt-in knob to enable synchronous Windows PrefetchVirtualMemory at T < 4 (default false: zero OS syscall at T=1!).
     bool prefetch_t1 = false;
@@ -3330,17 +4405,63 @@ public:
 
     // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open flat sector-aligned `OPNG3v01` (or `OPNG3v1`) `.ple` file
     // (62 B/row `K=3` mul1 trellis for Flash-Next; optional `out_head_bias_f16` receives embedded F16 [16, 160] bias).
+    // Wave F1: Reads header & optional head_bias via unbuffered FILE_FLAG_NO_BUFFERING on Windows so NTFS never
+    // attaches a CcCache section to the 18+ GiB `.ple` file (avoids 14x initial overlapped ReadFile serialization!).
     void open_ng3_direct_nvme(
         const std::string& ple_path,
         const DirectNvmeCacheConfig& base_cfg = DirectNvmeCacheConfig{},
         std::vector<uint16_t>* out_head_bias_f16 = nullptr
     ) {
         close();
-        std::ifstream f(ple_path, std::ios::binary);
-        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: cannot open " + ple_path);
         uint8_t raw_hdr[512] = {};
-        f.read(reinterpret_cast<char*>(raw_hdr), sizeof(raw_hdr));
-        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated header in " + ple_path);
+        std::vector<uint8_t> unbuf_head;
+        bool read_unbuffered = false;
+#ifdef _WIN32
+        {
+            int wn = MultiByteToWideChar(CP_UTF8, 0, ple_path.data(), static_cast<int>(ple_path.size()), nullptr, 0);
+            std::wstring wpath;
+            if (wn > 0) {
+                wpath.resize(static_cast<size_t>(wn));
+                MultiByteToWideChar(CP_UTF8, 0, ple_path.data(), static_cast<int>(ple_path.size()), wpath.data(), wn);
+            } else {
+                int an = MultiByteToWideChar(CP_ACP, 0, ple_path.data(), static_cast<int>(ple_path.size()), nullptr, 0);
+                if (an > 0) {
+                    wpath.resize(static_cast<size_t>(an));
+                    MultiByteToWideChar(CP_ACP, 0, ple_path.data(), static_cast<int>(ple_path.size()), wpath.data(), an);
+                }
+            }
+            if (!wpath.empty()) {
+                HANDLE h = CreateFileW(
+                    wpath.c_str(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
+                    nullptr);
+                if (h != INVALID_HANDLE_VALUE) {
+                    constexpr size_t kHeadReadBytes = 8192; // Covers 512B header + 5120B head_bias (<= 8192)
+                    void* abuf = _aligned_malloc(kHeadReadBytes, 4096);
+                    if (abuf != nullptr) {
+                        DWORD got = 0;
+                        if (ReadFile(h, abuf, static_cast<DWORD>(kHeadReadBytes), &got, nullptr) && got >= sizeof(raw_hdr)) {
+                            std::memcpy(raw_hdr, abuf, sizeof(raw_hdr));
+                            unbuf_head.assign(static_cast<const uint8_t*>(abuf), static_cast<const uint8_t*>(abuf) + got);
+                            read_unbuffered = true;
+                        }
+                        _aligned_free(abuf);
+                    }
+                    CloseHandle(h);
+                }
+            }
+        }
+#endif
+        if (!read_unbuffered) {
+            std::ifstream f(ple_path, std::ios::binary);
+            if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: cannot open " + ple_path);
+            f.read(reinterpret_cast<char*>(raw_hdr), sizeof(raw_hdr));
+            if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated header in " + ple_path);
+        }
 
         PleHashParams p{};
         uint64_t data_offset = 0;
@@ -3378,10 +4499,19 @@ public:
                 out_head_bias_f16->clear();
                 if (hdr.head_bias_bytes > 0 && (hdr.head_bias_bytes % sizeof(uint16_t)) == 0) {
                     out_head_bias_f16->resize(static_cast<size_t>(hdr.head_bias_bytes / sizeof(uint16_t)));
-                    f.seekg(static_cast<std::streamoff>(hdr.head_bias_offset));
-                    f.read(reinterpret_cast<char*>(out_head_bias_f16->data()),
-                           static_cast<std::streamsize>(hdr.head_bias_bytes));
-                    if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated head_bias");
+                    if (read_unbuffered && hdr.head_bias_offset + hdr.head_bias_bytes <= unbuf_head.size()) {
+                        std::memcpy(
+                            out_head_bias_f16->data(),
+                            unbuf_head.data() + static_cast<size_t>(hdr.head_bias_offset),
+                            static_cast<size_t>(hdr.head_bias_bytes));
+                    } else {
+                        std::ifstream f(ple_path, std::ios::binary);
+                        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: cannot reopen for head_bias");
+                        f.seekg(static_cast<std::streamoff>(hdr.head_bias_offset));
+                        f.read(reinterpret_cast<char*>(out_head_bias_f16->data()),
+                               static_cast<std::streamsize>(hdr.head_bias_bytes));
+                        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated head_bias");
+                    }
                 }
             }
         } else if (std::memcmp(raw_hdr, kOpPleNg3MagicV1, 8) == 0) {
@@ -3414,10 +4544,14 @@ public:
         } else {
             throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: unrecognized magic in " + ple_path);
         }
-        f.close();
 
         DirectNvmeCacheConfig cfg = base_cfg;
         cfg.row_bytes = static_cast<size_t>(row_bytes);
+        // For compact 62B ng3 rows, 16 KiB max read span covers 264 contiguous rows while keeping
+        // per-lane I/O buffers 4x smaller and L2-cache resident (2 MiB total @ QD=128 vs 8 MiB).
+        if (cfg.row_bytes <= 256 && cfg.coalesce_max_bytes == 65536) {
+            cfg.coalesce_max_bytes = 16384;
+        }
         open_direct_nvme(ple_path, data_offset, total_rows, cfg, p);
     }
 

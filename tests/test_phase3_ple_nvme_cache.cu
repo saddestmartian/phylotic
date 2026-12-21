@@ -1104,13 +1104,348 @@ static void run_suite6_microbench_and_ram_bound(
     REQUIRE(rss_delta_mb < 128.0, "Process RSS delta exceeded 2x cache cap (possible page-cache or leak bloat!)");
 }
 
+// ============================================================================
+// Suite 7: Wave F1 DirectNvmeAsyncPrefetcher (Zero-CV Spin-Park + Split Root/Children)
+//          & Frequency-Seeded CLOCK Pre-Warm (`warm_top_rows` / `warm_vocab_unigrams`)
+// ============================================================================
+static void run_suite7_async_prefetcher_and_prewarm(
+    const std::string& main_path,
+    uint64_t main_bytes,
+    uint64_t main_seed
+) {
+    std::printf("\n[Suite 7] Wave F1 DirectNvmeAsyncPrefetcher (Split Root+Children, <1us Wake) & CLOCK Pre-Warm\n");
+    constexpr size_t kNg3Rb = optc::kOpNg3RowBytes; // 62 B
+    const uint64_t base_off = 8192;
+    const uint64_t total_rows = (main_bytes - base_off) / kNg3Rb;
+
+    optc::PleHashParams hp{};
+    hp.multipliers[0] = 23703573157769LL;
+    hp.multipliers[1] = 20109073645365LL;
+    hp.multipliers[2] = 8052911324071LL;
+    hp.eos = optc::kQwen4EosToken;
+    hp.total_rows = total_rows;
+    hp.shard_rows = total_rows / optc::kPleShards;
+    const uint64_t per_head = total_rows / optc::kPleNgramHeads;
+    for (int h = 0; h < optc::kPleNgramHeads; ++h) {
+        hp.head_sizes[h] = static_cast<int64_t>(per_head);
+        hp.head_offsets[h] = static_cast<int64_t>(h) * hp.head_sizes[h];
+    }
+    hp.valid = true;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes   = 32ULL << 20;
+    cfg.row_bytes         = kNg3Rb;
+    cfg.io_queue_depth    = 128;
+    cfg.io_submit_threads = 4;
+    cfg.io_spin_us        = 2000;
+
+    optc::HostPleStore host_store;
+    host_store.open_direct_nvme(main_path, base_off, total_rows, cfg, hp);
+    REQUIRE(host_store.nvme_store().compact_32bit_keys_active(), "Expected 32-bit compact keys active");
+    REQUIRE(host_store.nvme_store().cache_allocated_bytes() <= cfg.max_cache_bytes, "Cache alloc exceeded 32 MiB");
+
+    // 7A) Pre-warm top unigrams + common bigrams and verify 100% cache hit & sub-us latency
+    const int32_t hot_toks[16] = {11, 13, 198, 220, 256, 257, 260, 279, 300, 311, 323, 374, 419, 458, 512, 640};
+    const size_t warmed = host_store.warm_vocab_unigrams(hot_toks, 16, hot_toks, 16, /*use_euclid=*/true, /*ref=*/2);
+    REQUIRE(warmed > 0, "Expected warm_vocab_unigrams to warm > 0 rows");
+    REQUIRE(host_store.nvme_store().cache_allocated_bytes() <= cfg.max_cache_bytes, "Prewarm exceeded cache cap");
+
+    // Verify warmed unigram `(hot_toks[0], EOS, EOS)` hits 100% with 0 NVMe reads and is bit-exact!
+    {
+        uint64_t rids[16];
+        optc::ple_ngram_row_ids_euclid(hp, &hot_toks[0], 1, optc::PleNgramHistory::start(hp.eos), rids);
+        const uint64_t reads_before = host_store.nvme_cache_stats().nvme_read_ops;
+        std::vector<uint8_t> dst(16 * kNg3Rb);
+        host_store.fetch_rows(rids, 16, dst.data());
+        REQUIRE(host_store.nvme_cache_stats().nvme_read_ops == reads_before, "Warmed unigram unexpectedly missed NVMe");
+        for (int h = 0; h < 16; ++h) {
+            REQUIRE(verify_row_cpu(dst.data() + static_cast<size_t>(h) * kNg3Rb, base_off + rids[h] * kNg3Rb, kNg3Rb, main_seed),
+                    "Warmed unigram bit mismatch");
+        }
+    }
+
+    // Background warmer smoke + clean cancel
+    {
+        std::vector<uint64_t> bg_ids(2048);
+        for (size_t i = 0; i < bg_ids.size(); ++i) bg_ids[i] = (i * 97ULL + 5ULL) % total_rows;
+        host_store.start_background_warm_rows(std::move(bg_ids), 2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        host_store.stop_background_warm();
+        REQUIRE(!host_store.nvme_store().is_background_warming(), "Background warmer did not stop cleanly");
+    }
+
+    // 7B) DirectNvmeAsyncPrefetcher: linear T=8, Split Root + Children Tree B=8, hot wake (< 20 us), idle park + CV wake
+    optc::DirectNvmeAsyncPrefetcher prefetcher;
+    optc::DirectNvmeAsyncPrefetcher::Config pcfg{};
+    pcfg.spin_us = 2000; // 2 ms active spin then 0% CPU park
+    pcfg.use_euclid_mod = true;
+    host_store.start_async_prefetcher(prefetcher, pcfg);
+    REQUIRE(prefetcher.is_running(), "DirectNvmeAsyncPrefetcher failed to start");
+
+    // Linear T=8 bit-exactness
+    {
+        const int32_t toks[8] = {101, 202, 303, 404, 505, 606, 707, 808};
+        const optc::PleNgramHistory hist{999, 888};
+        std::vector<uint8_t> ref_buf(8 * 16 * kNg3Rb, 0);
+        std::vector<uint8_t> async_buf(8 * 16 * kNg3Rb, 0xCC);
+        uint64_t ref_ids[8 * 16];
+        optc::ple_ngram_row_ids_euclid(hp, toks, 8, hist, ref_ids);
+        host_store.fetch_rows(ref_ids, 8 * 16, ref_buf.data());
+
+        std::atomic<uint32_t> ready{0};
+        const uint64_t tk = prefetcher.submit_ng3_tokens(toks, 8, hist, async_buf.data(), &ready, 42u);
+        prefetcher.wait_ticket(tk);
+        REQUIRE(ready.load(std::memory_order_acquire) == 42u, "ready_flag_ptr not updated to expected value");
+        REQUIRE(std::memcmp(ref_buf.data(), async_buf.data(), ref_buf.size()) == 0,
+                "DirectNvmeAsyncPrefetcher linear T=8 bit mismatch");
+    }
+
+    // Split Root + Children Tree B=8 bit-exactness (Branching tree!)
+    {
+        // Tree topology: 0=root, 1->0, 2->0, 3->1, 4->1, 5->2, 6->3, 7->5
+        const int32_t tree_toks[8]    = {1201, 2302, 3403, 4504, 5605, 6706, 7807, 8908};
+        const int32_t tree_parents[8] = {-1, 0, 0, 1, 1, 2, 3, 5};
+        const optc::PleNgramHistory hist{7777, 6666};
+
+        // Compute ground-truth tree rows synchronously
+        std::vector<uint8_t> ref_buf(8 * 16 * kNg3Rb, 0);
+        uint64_t ref_ids[8 * 16];
+        for (int u = 0; u < 8; ++u) {
+            const int p1 = tree_parents[u];
+            const int32_t prev1 = (p1 < 0) ? hist.prev1 : tree_toks[p1];
+            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((tree_parents[p1] < 0) ? hist.prev1 : tree_toks[tree_parents[p1]]);
+            optc::ple_ngram_row_ids_euclid(hp, &tree_toks[u], 1, optc::PleNgramHistory{prev1, prev2}, ref_ids + u * 16);
+        }
+        host_store.fetch_rows(ref_ids, 8 * 16, ref_buf.data());
+
+        // Clear cache so both root & children exercise real Direct NVMe reads!
+        host_store.nvme_store().clear_cache();
+        std::vector<uint8_t> split_buf(8 * 16 * kNg3Rb, 0xEE);
+        std::atomic<uint32_t> root_flag{0};
+        std::atomic<uint32_t> child_flag{0};
+        volatile uint32_t mapped_ack = 0;
+
+        // Phase 1: submit root immediately (while Drafter 5L would run)
+        const uint64_t tk_root = prefetcher.submit_ng3_root(tree_toks[0], hist, split_buf.data(), &root_flag, 1u);
+        prefetcher.wait_ticket(tk_root);
+        REQUIRE(root_flag.load(std::memory_order_acquire) == 1u, "Root ready flag not set");
+
+        // Phase 2: submit ONLY the B-1 = 7 drafted children (`start_idx = 1`)
+        const uint64_t tk_child = prefetcher.submit_ng3_tree_tokens(
+            tree_toks, tree_parents, 8, hist, split_buf.data(), &child_flag, 7u, /*start_idx=*/1, &mapped_ack);
+        prefetcher.wait_ticket(tk_child);
+        REQUIRE(child_flag.load(std::memory_order_acquire) == 7u, "Children ready flag not set");
+        REQUIRE(mapped_ack == 7u, "Volatile mapped ack_seq not updated");
+        REQUIRE(std::memcmp(ref_buf.data(), split_buf.data(), ref_buf.size()) == 0,
+                "Split Root + Children Tree B=8 bit mismatch vs synchronous reference");
+    }
+
+    // Measure hot lock-free wakeup latency (warm 1-row hits back-to-back within 2 ms spin window)
+    std::vector<double> wake_us;
+    wake_us.reserve(64);
+    {
+        std::vector<uint8_t> tmp(16 * kNg3Rb);
+        std::atomic<uint32_t> flag{0};
+        for (int it = 0; it < 64; ++it) {
+            flag.store(0, std::memory_order_relaxed);
+            const uint64_t tk = prefetcher.submit_ng3_root(hot_toks[0], optc::PleNgramHistory::start(hp.eos), tmp.data(), &flag, 1u);
+            prefetcher.wait_ticket(tk);
+            if (it >= 4) wake_us.push_back(prefetcher.stats().last_wakeup_us);
+        }
+    }
+    const double wake_p50 = percentile_us(wake_us, 0.50);
+    const auto st_hot = prefetcher.stats();
+    REQUIRE(st_hot.hot_wakeups >= 50, "Expected lock-free hot wakeups during active spin");
+    REQUIRE(wake_p50 < 20.0, "Hot async prefetcher wakeup exceeded 20 us!");
+
+    // Park test: sleep > 2 ms spin_us so worker enters 0% CPU CV sleep, then verify clean CV wakeup!
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::vector<uint8_t> tmp(16 * kNg3Rb);
+        std::atomic<uint32_t> flag{0};
+        const uint64_t tk = prefetcher.submit_ng3_root(hot_toks[0], optc::PleNgramHistory::start(hp.eos), tmp.data(), &flag, 99u);
+        prefetcher.wait_ticket(tk);
+        REQUIRE(flag.load(std::memory_order_acquire) == 99u, "Post-park CV wakeup failed");
+    }
+    const auto st_after_park = prefetcher.stats();
+    prefetcher.stop();
+    REQUIRE(!prefetcher.is_running(), "Prefetcher did not stop cleanly");
+
+    std::printf("  [PASS] AsyncPrefetcher + Split Root/Children + Pre-Warm (warmed=%zu rows): "
+                "100%% bit-exact | hot_wake_p50=%.2f us (hot_wakes=%llu, cv_wakes=%llu)\n",
+                warmed, wake_p50,
+                static_cast<unsigned long long>(st_after_park.hot_wakeups),
+                static_cast<unsigned long long>(st_after_park.cv_wakeups));
+}
+
+// ============================================================================
+// Suite 8: Wave F1 Paired CTL1 -> CAND -> CTL2 Cold-Miss Latency Microbench
+//          16-row (T=1), 128-row (B=8), 112-row (Split B-1=7), Warm Hit (<1 us)
+//          Runs on a real OPNG3v01 .ple file if `--ng3-ple <path>` or `OPTC_NG3_PLE_PATH`
+//          is provided (default: self-contained synthetic NVMe file).
+// ============================================================================
+static void run_suite8_paired_lowlat_nvme_bench(
+    const std::string& fallback_path,
+    uint64_t fallback_bytes,
+    const std::string& ng3_ple_path
+) {
+    std::printf("\n[Suite 8] Wave F1 Paired CTL1 -> CAND -> CTL2 Low-Latency NVMe PLE Microbench\n");
+
+    std::string real_ple = ng3_ple_path;
+    if (real_ple.empty()) {
+        if (const char* env_p = std::getenv("OPTC_NG3_PLE_PATH")) {
+            if (*env_p) real_ple = env_p;
+        }
+    }
+    bool using_real_ple = false;
+    if (!real_ple.empty()) {
+        std::ifstream chk(real_ple, std::ios::binary);
+        using_real_ple = static_cast<bool>(chk);
+    }
+
+    auto open_ng3_bench_store = [&](optc::HostPleStore& hs, size_t max_mb, size_t qd, size_t threads, bool compact32) {
+        optc::DirectNvmeCacheConfig cfg{};
+        cfg.max_cache_bytes        = max_mb << 20;
+        cfg.row_bytes              = optc::kOpNg3RowBytes;
+        cfg.io_queue_depth         = qd;
+        cfg.io_submit_threads      = threads;
+        cfg.io_min_parallel_reads  = 24;
+        cfg.io_spin_us             = 2000;
+        cfg.use_compact_32bit_keys = compact32;
+        cfg.use_direct_io          = true;
+        if (using_real_ple) {
+            hs.open_ng3_direct_nvme(real_ple, cfg, nullptr);
+        } else {
+            const uint64_t total_rows = (fallback_bytes - 8192ULL) / optc::kOpNg3RowBytes;
+            hs.open_direct_nvme(fallback_path, 8192ULL, total_rows, cfg);
+        }
+        hs.nvme_store().warm_io_workers();
+    };
+
+    // 8A) Verify 2.0 GiB default ng3 budget + compact 32-bit capacity gain
+    {
+        optc::HostPleStore ctl_big, cand_big;
+        open_ng3_bench_store(ctl_big,  2048,  64, 1, false);
+        open_ng3_bench_store(cand_big, 2048, 128, 4, true);
+        const size_t ctl_cap   = ctl_big.nvme_store().cache_capacity_rows();
+        const size_t cand_cap  = cand_big.nvme_store().cache_capacity_rows();
+        const size_t cand_al   = cand_big.nvme_store().cache_allocated_bytes();
+        REQUIRE(cand_al <= (2ULL << 30), "Wave F1 2.0 GiB ng3 store exceeded 2.000 GiB strict ceiling!");
+        REQUIRE(cand_cap > ctl_cap, "Expected compact 32-bit keys to expand 62B ng3 row capacity");
+        std::printf("  [PASS] 2.0 GiB ng3 Budget (%s): CTL=%zu rows (%.2fM) -> CAND=%zu rows (%.2fM, +%.1f%%), alloc=%.3f GiB (<=2.000 GiB)\n",
+                    using_real_ple ? "REAL OPNG3v01 .ple" : "synthetic NVMe",
+                    ctl_cap, static_cast<double>(ctl_cap) / 1e6,
+                    cand_cap, static_cast<double>(cand_cap) / 1e6,
+                    100.0 * static_cast<double>(cand_cap - ctl_cap) / static_cast<double>(ctl_cap),
+                    static_cast<double>(cand_al) / static_cast<double>(1ULL << 30));
+    }
+
+    // 8B) Paired CTL1 -> CAND -> CTL2 cold-miss & warm-hit latency on 64 MiB bounded cache
+    optc::HostPleStore ctl_store, cand_store;
+    open_ng3_bench_store(ctl_store,  64,  64, 1, false);
+    open_ng3_bench_store(cand_store, 64, 128, 4, true);
+    const uint64_t total_rows = cand_store.nvme_store().total_rows();
+
+    struct BenchResult { double p50; double p90; double warm_p50; };
+    auto run_cold_bench = [&](optc::HostPleStore& hs, int n_rows, int n_iters, uint64_t seed) -> BenchResult {
+        std::mt19937_64 rng(seed);
+        std::uniform_int_distribution<uint64_t> dist(0, total_rows - 1);
+        std::vector<std::vector<uint64_t>> batches(static_cast<size_t>(n_iters), std::vector<uint64_t>(static_cast<size_t>(n_rows)));
+        for (int it = 0; it < n_iters; ++it) {
+            for (int i = 0; i < n_rows; ++i) batches[static_cast<size_t>(it)][static_cast<size_t>(i)] = dist(rng);
+        }
+        std::vector<uint8_t> dst(static_cast<size_t>(n_rows) * optc::kOpNg3RowBytes);
+
+        // Warmup NVMe queue / workers (5 batches)
+        for (int w = 0; w < 5; ++w) {
+            hs.nvme_store().clear_cache();
+            hs.fetch_rows(batches[static_cast<size_t>(w)].data(), n_rows, dst.data());
+        }
+
+        // Cold misses (fresh unique rows per iteration; clear cache once before loop so zero overhead inside timed region!)
+        hs.nvme_store().clear_cache();
+        std::vector<double> cold_us;
+        cold_us.reserve(static_cast<size_t>(n_iters));
+        for (int it = 0; it < n_iters; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            hs.fetch_rows(batches[static_cast<size_t>(it)].data(), n_rows, dst.data());
+            auto t1 = std::chrono::steady_clock::now();
+            cold_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+
+        // Warm hits (100% cache hit on batches[0])
+        hs.fetch_rows(batches[0].data(), n_rows, dst.data());
+        std::vector<double> warm_us;
+        warm_us.reserve(200);
+        for (int it = 0; it < 200; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            hs.fetch_rows(batches[0].data(), n_rows, dst.data());
+            auto t1 = std::chrono::steady_clock::now();
+            warm_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        return BenchResult{percentile_us(cold_us, 0.50), percentile_us(cold_us, 0.90), percentile_us(warm_us, 0.50)};
+    };
+
+    const int row_counts[] = {16, 64, 112, 128};
+    const char* labels[]   = {
+        "T=1 cold  (16 rows)       ",
+        "B=8 50%hit(64 cold rows)  ",
+        "B-1=7 split(112 cold rows)",
+        "B=8 cold  (128 rows)      "
+    };
+    for (int c = 0; c < 4; ++c) {
+        const int nr = row_counts[c];
+        const int iters = 80;
+        const auto ctl1 = run_cold_bench(ctl_store,  nr, iters, 10001ULL + static_cast<uint64_t>(c) * 17ULL);
+        const auto cand = run_cold_bench(cand_store, nr, iters, 20001ULL + static_cast<uint64_t>(c) * 17ULL);
+        const auto ctl2 = run_cold_bench(ctl_store,  nr, iters, 30001ULL + static_cast<uint64_t>(c) * 17ULL);
+        const double ctl_p50 = 0.5 * (ctl1.p50 + ctl2.p50);
+        const double ctl_p90 = 0.5 * (ctl1.p90 + ctl2.p90);
+        const double speedup = ctl_p50 / std::max(1e-6, cand.p50);
+        std::printf("  %s | CTL1=%6.1f -> CAND=%6.1f -> CTL2=%6.1f us p50 (p90: %6.1f -> %6.1f us, %.2fx) | warm=%5.2f us\n",
+                    labels[c], ctl1.p50, cand.p50, ctl2.p50, ctl_p90, cand.p90, speedup, cand.warm_p50);
+
+        if (nr == 128) {
+            REQUIRE(cand.p50 < ctl_p50 * 0.70, "Expected CAND 128-row p50 to beat CTL by >= 30%!");
+            REQUIRE(cand.warm_p50 < 15.0, "Expected warm 128-row cache hit < 15 us!");
+        }
+        if (nr == 16) {
+            REQUIRE(cand.warm_p50 < 5.0, "Expected warm 16-row cache hit < 5 us!");
+        }
+    }
+
+    // Verify 100% bit-exact parity between CTL and CAND on 128 random rows
+    {
+        std::mt19937_64 rng(20261221ULL);
+        std::uniform_int_distribution<uint64_t> dist(0, total_rows - 1);
+        std::vector<uint64_t> ids(128);
+        for (int i = 0; i < 128; ++i) ids[i] = dist(rng);
+        std::vector<uint8_t> d_ctl(128 * optc::kOpNg3RowBytes);
+        std::vector<uint8_t> d_cand(128 * optc::kOpNg3RowBytes);
+        ctl_store.nvme_store().clear_cache();
+        cand_store.nvme_store().clear_cache();
+        ctl_store.fetch_rows(ids.data(), 128, d_ctl.data());
+        cand_store.fetch_rows(ids.data(), 128, d_cand.data());
+        REQUIRE(std::memcmp(d_ctl.data(), d_cand.data(), d_ctl.size()) == 0,
+                "CTL vs CAND bit-exact mismatch on 128-row ng3 fetch!");
+        std::printf("  [PASS] CTL vs CAND 128-row ng3 fetch: 100%% bit-exact!\n");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     uint64_t size_mb = 256;
+    bool cpu_only = false;
+    std::string ng3_ple_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--size-mb") == 0 && i + 1 < argc) {
             size_mb = std::max<uint64_t>(64, static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10)));
+        } else if (std::strcmp(argv[i], "--cpu-only") == 0) {
+            cpu_only = true;
+        } else if (std::strcmp(argv[i], "--ng3-ple") == 0 && i + 1 < argc) {
+            ng3_ple_path = argv[++i];
         }
     }
 
@@ -1122,7 +1457,7 @@ int main(int argc, char** argv) {
     TempFileGuard main_guard(make_temp_nvme_path("main"));
     TempFileGuard eof_guard(make_temp_nvme_path("unaligned_eof"));
 
-    std::printf("=== Phase 3 Direct NVMe PLE Cache Unit Test & Microbench ===\n");
+    std::printf("=== Phase 3 + Wave F1 Direct NVMe PLE Cache Unit Test & Microbench ===\n");
     std::printf("Creating synthetic unbuffered file (%llu MiB) on C: NVMe: %s\n",
                 static_cast<unsigned long long>(size_mb), main_guard.path.c_str());
     const double write_ms = write_synthetic_nvme_file(main_guard.path, main_bytes, main_seed);
@@ -1134,9 +1469,16 @@ int main(int argc, char** argv) {
     run_suite2_batch_dedup(main_guard.path, main_bytes, main_seed);
     run_suite3_clock_eviction(main_guard.path, main_bytes, main_seed);
     run_suite4_multithread(main_guard.path, main_bytes, main_seed);
-    run_suite5_async_h2d_gpu(main_guard.path, main_bytes, main_seed);
+    if (!cpu_only) {
+        run_suite5_async_h2d_gpu(main_guard.path, main_bytes, main_seed);
+    } else {
+        std::printf("\n[Suite 5] Skipped (--cpu-only)\n");
+    }
     run_suite6_microbench_and_ram_bound(main_guard.path, main_bytes, main_seed);
+    run_suite7_async_prefetcher_and_prewarm(main_guard.path, main_bytes, main_seed);
+    run_suite8_paired_lowlat_nvme_bench(main_guard.path, main_bytes, ng3_ple_path);
 
-    std::printf("\n[ALL PASS] Phase 3 Direct NVMe PLE Cache: all 6 suites passed!\n");
+    std::printf("\n[ALL PASS] Phase 3 + Wave F1 Direct NVMe PLE Cache: all %s suites passed!\n",
+                cpu_only ? "7 CPU" : "8");
     return 0;
 }
