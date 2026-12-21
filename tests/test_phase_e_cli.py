@@ -1,0 +1,126 @@
+"""Pure-CPU unit tests for Phase E multi-model CLI (`phylotic_cli/cli.py`)."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from phylotic_cli import cli
+
+
+class TestPhaseECliPresets(unittest.TestCase):
+    def test_registry_covers_all_four_models_and_variants(self) -> None:
+        for key in ("qwen4", "muse-glimmer", "mistral5-nano", "flash-next"):
+            self.assertIn(key, cli.MODEL_REGISTRY)
+            spec, var, vname = cli.resolve_model_preset(key)
+            self.assertEqual(spec.key, key)
+            self.assertEqual(vname, "default")
+            self.assertTrue(var.repo_id.startswith("saddestmartian/"))
+            self.assertTrue(var.model_file.endswith(".jane"))
+
+        # Verify variants & aliases
+        spec_m, var_m, _ = cli.resolve_model_preset("muse", "uncensored")
+        self.assertEqual(spec_m.key, "muse-glimmer")
+        self.assertIn("Uncensored", var_m.repo_id)
+
+        spec_n, var_n, _ = cli.resolve_model_preset("nemochonk", "h2-uncensored")
+        self.assertEqual(spec_n.key, "mistral5-nano")
+        self.assertIn("H2-Uncensored", var_n.repo_id)
+        self.assertEqual(var_n.tokenizer_file, "tekken.json")
+
+        spec_f, var_f, _ = cli.resolve_model_preset("flash-next", "h2-uncensored")
+        self.assertEqual(spec_f.key, "flash-next")
+        self.assertEqual(var_f.ple_kind, "ng3")
+        self.assertTrue(var_f.ple_file.endswith(".ple"))
+
+        with self.assertRaises(ValueError):
+            cli.resolve_model_preset("nonexistent-model")
+        with self.assertRaises(ValueError):
+            cli.resolve_model_preset("muse-glimmer", "nonexistent-variant")
+
+    def test_pull_plan_all_presets_and_variants(self) -> None:
+        ap = cli.build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            # Default backward-compatible `phylotic pull`
+            a0 = ap.parse_args(["pull", "--dir", td, "--dry-run"])
+            a0.model_explicit = a0.model is not None
+            a0.model = a0.model or "qwen4"
+            p0 = cli.build_pull_plan(a0)
+            self.assertEqual(p0["preset"], "qwen4")
+            self.assertEqual(len(p0["downloads"]), 2)
+            self.assertEqual(p0["downloads"][0]["repo_id"], "saddestmartian/Qwen4-35B-A3B-MDD")
+            self.assertEqual(p0["downloads"][1]["repo_id"], "saddestmartian/Qwen4-35B-A3B-MDD-DMTP")
+
+            # `phylotic pull mistral5-nano --variant h2-uncensored --dir <td`
+            a1 = ap.parse_args(["pull", "mistral5-nano", "--variant", "h2-uncensored", "--dir", td])
+            a1.model_explicit = True
+            p1 = cli.build_pull_plan(a1)
+            self.assertEqual(p1["preset"], "mistral5-nano")
+            self.assertEqual(p1["variant"], "h2-uncensored")
+            self.assertIn("H2-Uncensored", p1["downloads"][0]["repo_id"])
+            self.assertIn("tekken.json", p1["downloads"][0]["allow_patterns"])
+            self.assertIn("mistral5-nano-95b-dflash2.jane", p1["downloads"][0]["allow_patterns"])
+
+            # `phylotic pull flash-next --no-drafter --no-ple`
+            a2 = ap.parse_args(["pull", "flash-next", "--dir", td, "--no-drafter", "--no-ple"])
+            a2.model_explicit = True
+            p2 = cli.build_pull_plan(a2)
+            pats = p2["downloads"][0]["allow_patterns"]
+            self.assertNotIn("flash-next-125b-dflash2.jane", pats)
+            self.assertNotIn("flash-next-125b-ng3.ple", pats)
+
+    def test_run_command_auto_pairs_and_24gb_preset(self) -> None:
+        ap = cli.build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # Create mock Muse-Glimmer directory with model + dflash2 + tokenizer
+            muse_dir = root / "muse-glimmer"
+            muse_dir.mkdir()
+            (muse_dir / "muse-glimmer-1.5-30b-nvfp4.jane").write_bytes(b"JANE")
+            (muse_dir / "muse-glimmer-1.5-30b-nvfp4-dflash2.jane").write_bytes(b"JANE")
+            (muse_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+            a_muse = ap.parse_args(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--24gb", "--dry-run"])
+            cmd, spec, tier = cli.build_run_command(a_muse, Path("phylotic-server"))
+            self.assertEqual(spec.key, "muse-glimmer")
+            self.assertEqual(tier, "24gb")
+            self.assertIn("--k4v4-only-kv", cmd)
+            self.assertIn("--prefill-chunk", cmd)
+            self.assertIn("4096", cmd)
+            self.assertIn("--max-ctx", cmd)
+            self.assertIn("262144", cmd)
+            self.assertIn("--sam-max-k", cmd)
+            self.assertIn("63", cmd)
+            self.assertIn("--drafter", cmd)
+            self.assertIn("--models-dir", cmd)
+            self.assertIn("--tokenizer", cmd)
+
+            # Create mock Flash-Next directory with .jane + ng3 .ple + dflash2 + tokenizer
+            fn_dir = root / "flash-next"
+            fn_dir.mkdir()
+            (fn_dir / "flash-next-125b-exl3.jane").write_bytes(b"JANE")
+            (fn_dir / "flash-next-125b-ng3.ple").write_bytes(b"PLE")
+            (fn_dir / "flash-next-125b-dflash2.jane").write_bytes(b"JANE")
+            (fn_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+            a_fn = ap.parse_args(["run", "--model-preset", "flash-next", "--dir", str(root), "--dry-run"])
+            cmd_fn, spec_fn, _ = cli.build_run_command(a_fn, Path("phylotic-server"))
+            self.assertEqual(spec_fn.key, "flash-next")
+            self.assertIn("--ple-file", cmd_fn)
+            self.assertIn("--drafter", cmd_fn)
+            self.assertIn("131072", cmd_fn)
+
+            # Verify --dry-run CLI entrypoint returns 0 cleanly
+            self.assertEqual(cli.main(["pull", "--list"]), 0)
+            self.assertEqual(cli.main(["pull", "muse-glimmer", "--dir", str(root), "--dry-run"]), 0)
+            self.assertEqual(cli.main(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--24gb", "--dry-run"]), 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

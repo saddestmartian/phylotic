@@ -130,6 +130,18 @@ if(PHYLOTIC_BUILD_TESTS)
         $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
     )
 
+    phylotic_add_cpu_test(test_phase_e_cockpit_cli tests/test_phase_e_cockpit_cli.cpp)
+    target_link_libraries(test_phase_e_cockpit_cli PRIVATE
+        $<$<PLATFORM_ID:Windows>:ws2_32>
+        $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+    )
+
+    add_test(NAME py_phase_e_cli_selftest
+        COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    set_tests_properties(py_phase_e_cli_selftest PROPERTIES LABELS "cpu")
+
     add_executable(test_runner_seam
         tests/test_runner_seam.cpp
         src/runners/runner_factory.cpp

@@ -16,6 +16,9 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <intrin.h>
+#endif
 #pragma comment(lib, "ws2_32.lib")
 using optc_sock_t = SOCKET;
 static inline void optc_close_sock(optc_sock_t s) { closesocket(s); }
@@ -24,7 +27,9 @@ static inline void optc_close_sock(optc_sock_t s) { closesocket(s); }
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/sysinfo.h>
 #include <unistd.h>
+#include <fstream>
 using optc_sock_t = int;
 static constexpr optc_sock_t INVALID_SOCKET = -1;
 static inline void optc_close_sock(optc_sock_t s) { close(s); }
@@ -33,6 +38,7 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -42,6 +48,8 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 #include "chat_template.hpp"
 #include "dashboard_html.hpp"
@@ -90,6 +98,122 @@ struct GenerateStats {
 
 using TokenCallback = std::function<bool(const std::string& text_piece)>;
 using GenerateFn = std::function<GenerateStats(const GenerateRequest&, TokenCallback)>;
+
+inline constexpr const char* kPhyloticRepoUrl = "https://github.com/saddestmartian/phylotic";
+
+struct HostHardwareInfo {
+    std::string gpu_name;
+    double vram_gib = 0.0;
+    std::string cpu_name;
+    double ram_gib = 0.0;
+    std::string cuda_version;
+    std::string driver_version;
+};
+
+struct ActiveModelCapabilities {
+    bool supports_sam = true;
+    bool supports_drafter = true;
+    bool supports_k4v4 = true;
+    bool supports_thinking = true;
+    int max_ctx = 0;
+};
+
+struct ActiveModelMeta {
+    std::string model_id;
+    std::string model_family = "qwen4";
+    std::string arch = "qwen4_exp";
+    std::string quant_recipe;
+    std::string hf_repo_url;
+    std::string repo_url = kPhyloticRepoUrl;
+    std::string kv_mode;
+    std::string drafter_mode;
+    ActiveModelCapabilities capabilities;
+};
+
+// Pure-CPU host hardware probe:
+// - Windows x86_64: uses compiler intrinsic __cpuid(0x80000002..0x80000004) (ZERO extra DLLs; NEVER ADVAPI32!)
+//   and GlobalMemoryStatusEx (KERNEL32.dll ONLY!).
+// - Linux: reads /proc/cpuinfo + sysinfo().
+inline std::string probe_host_cpu_name() {
+    std::string raw;
+#if defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, static_cast<int>(0x80000000u));
+    const unsigned int max_ext = static_cast<unsigned int>(regs[0]);
+    if (max_ext >= 0x80000004u) {
+        char brand[49];
+        std::memset(brand, 0, sizeof(brand));
+        for (unsigned int leaf = 0; leaf < 3u; ++leaf) {
+            __cpuid(regs, static_cast<int>(0x80000002u + leaf));
+            std::memcpy(brand + leaf * 16u, regs, 16u);
+        }
+        brand[48] = '\0';
+        raw = brand;
+    }
+#elif !defined(_WIN32)
+    std::ifstream f("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("model name", 0) == 0 || line.rfind("Hardware", 0) == 0) {
+            const size_t colon = line.find(':');
+            if (colon != std::string::npos) {
+                raw = line.substr(colon + 1);
+                break;
+            }
+        }
+    }
+#endif
+    // Trim leading/trailing whitespace and collapse consecutive spaces
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_space = true;
+    for (unsigned char ch : raw) {
+        if (ch < 32 || ch > 126) continue;
+        if (ch == ' ' || ch == '\t') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(ch));
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out.empty() ? "Unknown CPU" : out;
+}
+
+inline double probe_host_ram_gib() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return static_cast<double>(ms.ullTotalPhys) / (1024.0 * 1024.0 * 1024.0);
+    }
+    return 0.0;
+#else
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0) {
+        const double total_bytes = static_cast<double>(si.totalram) * static_cast<double>(si.mem_unit);
+        return total_bytes / (1024.0 * 1024.0 * 1024.0);
+    }
+    return 0.0;
+#endif
+}
+
+inline HostHardwareInfo probe_host_hardware_cpu() {
+    HostHardwareInfo hw;
+    hw.cpu_name = probe_host_cpu_name();
+    hw.ram_gib = probe_host_ram_gib();
+    return hw;
+}
+
+inline std::string format_cuda_version_int(int v) {
+    if (v <= 0) return "";
+    const int major = v / 1000;
+    const int minor = (v % 1000) / 10;
+    return std::to_string(major) + "." + std::to_string(minor);
+}
 
 namespace detail {
 
@@ -297,22 +421,129 @@ public:
           gen_fn_(std::move(gen_fn)),
           arch_(std::move(arch)),
           escaped_arch_(json_escape(arch_)),
-          chat_template_(chat_template ? std::move(chat_template) : create_chat_template("qwen4")) {}
+          chat_template_(chat_template ? std::move(chat_template) : create_chat_template("qwen4"))
+    {
+        hw_info_ = probe_host_hardware_cpu();
+        active_meta_.model_id = model_id_;
+        active_meta_.arch = arch_;
+        active_meta_.repo_url = kPhyloticRepoUrl;
+    }
 
     void set_chat_template(std::shared_ptr<const IChatTemplate> tmpl) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
         chat_template_ = tmpl ? std::move(tmpl) : create_chat_template("qwen4");
     }
 
-    const std::shared_ptr<const IChatTemplate>& chat_template() const noexcept {
+    std::shared_ptr<const IChatTemplate> chat_template() const {
+        std::lock_guard<std::mutex> lk(meta_mu_);
         return chat_template_;
     }
 
     void set_health_extra_json(std::string extra_fields) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
         health_extra_json_ = std::move(extra_fields);
     }
 
     void set_telemetry_extra_cb(std::function<std::string()> cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
         telemetry_extra_cb_ = std::move(cb);
+    }
+
+    void set_host_hardware(const HostHardwareInfo& hw) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        hw_info_ = hw;
+    }
+
+    void set_active_model_meta(const ActiveModelMeta& meta) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        active_meta_ = meta;
+        if (active_meta_.model_id.empty()) active_meta_.model_id = model_id_;
+        if (active_meta_.arch.empty()) active_meta_.arch = arch_;
+        if (active_meta_.repo_url.empty()) active_meta_.repo_url = kPhyloticRepoUrl;
+    }
+
+    void set_live_vram_cb(std::function<std::pair<double, double>()> cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        live_vram_cb_ = std::move(cb);
+    }
+
+    void set_catalog_cb(std::function<std::string()> cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        catalog_cb_ = std::move(cb);
+    }
+
+    void set_switch_model_cb(std::function<std::pair<int, std::string>(const std::string&)> cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        switch_model_cb_ = std::move(cb);
+    }
+
+    void set_switch_status_cb(std::function<std::string()> cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        switch_status_cb_ = std::move(cb);
+    }
+
+    // Drain barrier: acquire gen_mu_ to wait for any in-flight generation request to complete.
+    std::unique_lock<std::mutex> acquire_gen_lock() {
+        return std::unique_lock<std::mutex>(gen_mu_);
+    }
+
+    void set_switching(bool active, std::string state = "idle", int progress = 0) {
+        switching_.store(active, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        switch_state_ = std::move(state);
+        switch_progress_ = progress;
+    }
+
+    // Safely detach runner-owned telemetry callback before destroying the active IModelRunner!
+    void detach_runner_callbacks() {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        telemetry_extra_cb_ = nullptr;
+        health_extra_json_.clear();
+    }
+
+    // Atomically swap active model identity, chat template, metadata, and callbacks.
+    void update_active_model(
+        std::string model_id,
+        std::string arch,
+        std::shared_ptr<const IChatTemplate> chat_tmpl,
+        ActiveModelMeta meta,
+        std::string health_extra,
+        std::function<std::string()> telemetry_cb)
+    {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        model_id_ = std::move(model_id);
+        escaped_model_id_ = json_escape(model_id_);
+        arch_ = std::move(arch);
+        escaped_arch_ = json_escape(arch_);
+        chat_template_ = chat_tmpl ? std::move(chat_tmpl) : create_chat_template("qwen4");
+        active_meta_ = std::move(meta);
+        if (active_meta_.model_id.empty()) active_meta_.model_id = model_id_;
+        if (active_meta_.arch.empty()) active_meta_.arch = arch_;
+        if (active_meta_.repo_url.empty()) active_meta_.repo_url = kPhyloticRepoUrl;
+        health_extra_json_ = std::move(health_extra);
+        telemetry_extra_cb_ = std::move(telemetry_cb);
+    }
+
+    // Reset rolling telemetry medians, sparklines, round/token counters, and history without touching GPU weights.
+    void reset_telemetry() {
+        std::lock_guard<std::mutex> lk(status_mu_);
+        history_.clear();
+        session_dec_tps_.clear();
+        session_pp_tps_.clear();
+        total_requests_ = 0;
+        total_tokens_generated_ = 0;
+        peak_decode_tps_ = 0.0;
+        peak_prefill_tps_ = 0.0;
+        best_warm_ttft_ms_ = 0.0;
+        best_agentic_cache_pct_ = 0.0;
+        last_timings_json_ = "{}";
+        if (!active_gen_.load(std::memory_order_relaxed)) {
+            live_exact_tokens_.store(false, std::memory_order_relaxed);
+            live_tokens_.store(0, std::memory_order_relaxed);
+            live_start_us_.store(0, std::memory_order_relaxed);
+            live_prompt_n_.store(0, std::memory_order_relaxed);
+            live_cache_n_.store(0, std::memory_order_relaxed);
+        }
     }
 
     // Lock-free live telemetry hooks called by the inference engine during generation.
@@ -644,12 +875,18 @@ public:
     }
 
 private:
+    mutable std::mutex meta_mu_;
     std::string model_id_;
     std::string escaped_model_id_;
     GenerateFn gen_fn_;
     std::string arch_ = "qwen4_35b_a3b";
     std::string escaped_arch_;
     std::shared_ptr<const IChatTemplate> chat_template_;
+    HostHardwareInfo hw_info_;
+    ActiveModelMeta active_meta_;
+    std::string switch_state_ = "idle";
+    int switch_progress_ = 0;
+    std::atomic<bool> switching_{false};
     optc_sock_t listen_sock_ = INVALID_SOCKET;
     int bound_port_ = 0;
     std::atomic<bool> running_{false};
@@ -658,6 +895,10 @@ private:
     std::string last_timings_json_ = "{}";
     std::string health_extra_json_;
     std::function<std::string()> telemetry_extra_cb_;
+    std::function<std::pair<double, double>()> live_vram_cb_;
+    std::function<std::string()> catalog_cb_;
+    std::function<std::pair<int, std::string>(const std::string&)> switch_model_cb_;
+    std::function<std::string()> switch_status_cb_;
 
     // Live mid-generation & rolling session telemetry (zero GPU sync overhead)
     std::atomic<bool> active_gen_{false};
@@ -784,8 +1025,16 @@ private:
         if (history_.size() > 40) history_.pop_front();
     }
 
+    static std::string fmt_fixed(double v, int prec) {
+        char buf[64];
+        if (!std::isfinite(v)) v = 0.0;
+        std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
+        return std::string(buf);
+    }
+
     std::string build_telemetry_json() {
         const bool is_active = active_gen_.load(std::memory_order_relaxed);
+        const bool is_switching = switching_.load(std::memory_order_acquire);
         const int64_t ltok = live_tokens_.load(std::memory_order_relaxed);
         const int64_t lstart = live_start_us_.load(std::memory_order_relaxed);
         const int lprompt = live_prompt_n_.load(std::memory_order_relaxed);
@@ -795,13 +1044,153 @@ private:
             const double dt_s = static_cast<double>(now_us() - lstart) * 1e-6;
             if (dt_s > 1e-4) live_tps = static_cast<double>(ltok) / dt_s;
         }
+
+        std::string esc_model, esc_arch, health_extra, sw_state;
+        int sw_prog = 0;
+        HostHardwareInfo hw;
+        ActiveModelMeta am;
+        std::function<std::string()> tel_cb;
+        std::function<std::pair<double, double>()> vram_cb;
+        {
+            std::lock_guard<std::mutex> mlk(meta_mu_);
+            esc_model = escaped_model_id_;
+            esc_arch = escaped_arch_;
+            health_extra = health_extra_json_;
+            sw_state = switch_state_;
+            sw_prog = switch_progress_;
+            hw = hw_info_;
+            am = active_meta_;
+            tel_cb = telemetry_extra_cb_;
+            vram_cb = live_vram_cb_;
+        }
+
+        std::string runner_tel_extra;
+        if (tel_cb) {
+            runner_tel_extra = tel_cb();
+        }
+
+        // Parse runner fragments so duplicate keys (e.g. dense_hybrid emitting arch/kv_mode twice)
+        // are cleanly deduplicated and authoritative hardware/model metadata is always present.
+        std::vector<std::pair<std::string, std::string>> merged_kv;
+        std::unordered_set<std::string> seen_keys;
+        auto add_raw = [&](const std::string& k, const std::string& raw_val) {
+            if (seen_keys.insert(k).second) {
+                merged_kv.emplace_back(k, raw_val);
+            }
+        };
+        auto add_str = [&](const std::string& k, const std::string& s) {
+            add_raw(k, "\"" + json_escape(s) + "\"");
+        };
+
+        auto parse_fragment_map = [](const std::string& frag) -> std::vector<std::pair<std::string, std::string>> {
+            std::vector<std::pair<std::string, std::string>> out;
+            if (frag.empty()) return out;
+            JsonVal root;
+            if (parse_json_root_public("{" + frag + "}", root) && root.kind == JsonVal::JObj) {
+                out.reserve(root.obj.size());
+                for (const auto& kv : root.obj) {
+                    out.emplace_back(kv.first, json_val_to_string(kv.second));
+                }
+            }
+            return out;
+        };
+        const auto tel_pairs = parse_fragment_map(runner_tel_extra);
+        const auto health_pairs = parse_fragment_map(health_extra);
+
+        auto find_pair_str = [&](const std::vector<std::pair<std::string, std::string>>& pairs, const char* key) -> std::string {
+            for (const auto& kv : pairs) {
+                if (kv.first == key) {
+                    JsonVal jv;
+                    if (parse_json_root_public(kv.second, jv) && jv.kind == JsonVal::JStr) return jv.str;
+                }
+            }
+            return "";
+        };
+
+        // Prefer live runner values where non-empty, else authoritative host/model metadata.
+        std::string eff_gpu = !hw.gpu_name.empty() ? hw.gpu_name : find_pair_str(tel_pairs, "gpu_name");
+        if (eff_gpu.empty()) eff_gpu = "CPU";
+        std::string eff_kv = find_pair_str(tel_pairs, "kv_mode");
+        if (eff_kv.empty()) eff_kv = find_pair_str(health_pairs, "kv_mode");
+        if (eff_kv.empty()) eff_kv = am.kv_mode;
+        std::string eff_drafter = find_pair_str(tel_pairs, "drafter_mode");
+        if (eff_drafter.empty()) eff_drafter = am.drafter_mode;
+
+        double live_used_mib = 0.0;
+        double live_tot_mib = 0.0;
+        bool has_vram_mib = false;
+        for (const auto& kv : tel_pairs) {
+            if (kv.first == "vram_total_mib") {
+                JsonVal jv;
+                if (parse_json_root_public(kv.second, jv) && jv.kind == JsonVal::JNum && jv.num > 0.0) {
+                    live_tot_mib = jv.num;
+                    has_vram_mib = true;
+                }
+            } else if (kv.first == "vram_used_mib") {
+                JsonVal jv;
+                if (parse_json_root_public(kv.second, jv) && jv.kind == JsonVal::JNum) {
+                    live_used_mib = jv.num;
+                }
+            }
+        }
+        if ((!has_vram_mib || live_tot_mib <= 0.0) && vram_cb) {
+            auto vm = vram_cb();
+            if (vm.second > 0.0) {
+                live_used_mib = vm.first;
+                live_tot_mib = vm.second;
+                has_vram_mib = true;
+            }
+        }
+        const double eff_vram_gib = (hw.vram_gib > 0.0)
+            ? hw.vram_gib
+            : (live_tot_mib > 0.0 ? (live_tot_mib / 1024.0) : 0.0);
+
+        add_raw("status", "\"ok\"");
+        add_raw("engine", "\"phylotic\"");
+        add_raw("model_id", "\"" + esc_model + "\"");
+        add_str("model_family", am.model_family);
+        add_raw("arch", "\"" + esc_arch + "\"");
+        add_raw("sm", "\"sm_120a\"");
+        add_str("quant_recipe", am.quant_recipe);
+        add_str("hf_repo_url", am.hf_repo_url);
+        add_str("repo_url", am.repo_url.empty() ? std::string(kPhyloticRepoUrl) : am.repo_url);
+        add_str("gpu_name", eff_gpu);
+        add_raw("vram_gib", fmt_fixed(eff_vram_gib, 2));
+        add_str("cpu_name", hw.cpu_name);
+        add_raw("ram_gib", fmt_fixed(hw.ram_gib, 1));
+        add_str("cuda_version", hw.cuda_version);
+        add_str("driver_version", hw.driver_version);
+        if (!eff_kv.empty()) add_str("kv_mode", eff_kv);
+        if (!eff_drafter.empty()) add_str("drafter_mode", eff_drafter);
+        if (has_vram_mib) {
+            add_raw("vram_used_mib", fmt_fixed(live_used_mib, 1));
+            add_raw("vram_total_mib", fmt_fixed(live_tot_mib, 1));
+        }
+
+        // Merge extra runner fields (telemetry_extra first so live fields take precedence, then health_extra)
+        for (const auto& kv : tel_pairs) add_raw(kv.first, kv.second);
+        for (const auto& kv : health_pairs) add_raw(kv.first, kv.second);
+        if (am.capabilities.max_ctx > 0) {
+            add_raw("max_ctx", std::to_string(am.capabilities.max_ctx));
+        }
+        {
+            std::ostringstream cap;
+            cap << "{\"supports_sam\":" << (am.capabilities.supports_sam ? "true" : "false")
+                << ",\"supports_drafter\":" << (am.capabilities.supports_drafter ? "true" : "false")
+                << ",\"supports_k4v4\":" << (am.capabilities.supports_k4v4 ? "true" : "false")
+                << ",\"supports_thinking\":" << (am.capabilities.supports_thinking ? "true" : "false")
+                << ",\"max_ctx\":" << am.capabilities.max_ctx << "}";
+            add_raw("capabilities", cap.str());
+        }
+        add_raw("switching", is_switching ? "true" : "false");
+        add_str("switch_state", sw_state);
+        add_raw("switch_progress", std::to_string(sw_prog));
+
         std::ostringstream oss;
-        oss << "{\"status\":\"ok\",\"engine\":\"phylotic\",\"model_id\":\"" << escaped_model_id_
-            << "\",\"arch\":\"" << escaped_arch_ << "\",\"sm\":\"sm_120a\"";
-        if (!health_extra_json_.empty()) oss << "," << health_extra_json_;
-        if (telemetry_extra_cb_) {
-            std::string ex = telemetry_extra_cb_();
-            if (!ex.empty()) oss << "," << ex;
+        oss << "{";
+        for (size_t i = 0; i < merged_kv.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "\"" << json_escape(merged_kv[i].first) << "\":" << merged_kv[i].second;
         }
         std::lock_guard<std::mutex> lk(status_mu_);
         oss << ",\"active_generation\":" << (is_active ? "true" : "false")
@@ -894,6 +1283,35 @@ private:
             << "Connection: close\r\n\r\n";
         send_all(s, oss.str());
         send_all(s, std::string(body, len));
+    }
+
+    static void send_html_parts(optc_sock_t s, int code, const std::string& status,
+                                const char* const* parts, size_t count) {
+        size_t total_len = 0;
+        for (size_t i = 0; i < count; ++i) total_len += std::strlen(parts[i]);
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+            << "Content-Type: text/html; charset=utf-8\r\n"
+            << "Cache-Control: no-cache\r\n"
+            << "Content-Length: " << total_len << "\r\n"
+            << "Connection: close\r\n\r\n";
+        if (!send_all(s, oss.str())) return;
+        for (size_t i = 0; i < count; ++i) {
+            if (!send_all(s, std::string(parts[i]))) return;
+        }
+    }
+
+    static const char* http_status_text(int code) {
+        switch (code) {
+            case 200: return "OK";
+            case 202: return "Accepted";
+            case 400: return "Bad Request";
+            case 404: return "Not Found";
+            case 409: return "Conflict";
+            case 501: return "Not Implemented";
+            case 503: return "Service Unavailable";
+            default:  return "Internal Server Error";
+        }
     }
 
     static bool send_sse_headers(optc_sock_t s) {
@@ -1013,18 +1431,94 @@ private:
         std::string body = raw.substr(header_end + 4, content_len);
 
         if (req_line.rfind("GET / ", 0) == 0 || req_line.rfind("GET /dashboard", 0) == 0) {
-            send_html(s, 200, "OK", kPhyloticDashboardHtml);
+            send_html_parts(s, 200, "OK", kPhyloticDashboardHtmlParts, kPhyloticDashboardHtmlPartsCount);
+            return;
+        }
+        if (req_line.rfind("POST /v1/telemetry/reset", 0) == 0) {
+            reset_telemetry();
+            send_json(s, 200, "OK", "{\"status\":\"ok\",\"reset\":true}");
             return;
         }
         if (req_line.rfind("GET /v1/telemetry", 0) == 0) {
             send_json(s, 200, "OK", build_telemetry_json());
             return;
         }
+        if (req_line.rfind("GET /v1/models/catalog", 0) == 0) {
+            std::function<std::string()> cb;
+            std::string esc_mid, fam, arch;
+            ActiveModelCapabilities caps;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cb = catalog_cb_;
+                esc_mid = escaped_model_id_;
+                fam = active_meta_.model_family;
+                arch = escaped_arch_;
+                caps = active_meta_.capabilities;
+            }
+            if (cb) {
+                send_json(s, 200, "OK", cb());
+            } else {
+                std::ostringstream def_cat;
+                def_cat << "{\"object\":\"list\",\"models\":[{\"id\":\"" << esc_mid
+                        << "\",\"catalog_key\":\"" << esc_mid << "\",\"family\":\"" << json_escape(fam)
+                        << "\",\"arch_family\":\"" << arch << "\",\"file_size_bytes\":0,\"file_size_gib\":0.0,"
+                        << "\"drafter_paired\":false,\"drafter_file\":\"\",\"ple_paired\":false,\"ple_file\":\"\","
+                        << "\"tokenizer_paired\":true,\"tokenizer_file\":\"\",\"active\":true,"
+                        << "\"capabilities\":{\"supports_sam\":" << (caps.supports_sam ? "true" : "false")
+                        << ",\"supports_drafter\":" << (caps.supports_drafter ? "true" : "false")
+                        << ",\"supports_k4v4\":" << (caps.supports_k4v4 ? "true" : "false")
+                        << ",\"supports_thinking\":" << (caps.supports_thinking ? "true" : "false")
+                        << ",\"max_ctx\":" << caps.max_ctx << "}}]}";
+                send_json(s, 200, "OK", def_cat.str());
+            }
+            return;
+        }
+        if (req_line.rfind("POST /v1/admin/switch-model", 0) == 0) {
+            std::function<std::pair<int, std::string>(const std::string&)> cb;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cb = switch_model_cb_;
+            }
+            if (!cb) {
+                send_json(s, 501, "Not Implemented", "{\"error\":\"Live model switching is not enabled\"}");
+                return;
+            }
+            auto res = cb(body);
+            send_json(s, res.first, http_status_text(res.first), res.second);
+            return;
+        }
+        if (req_line.rfind("GET /v1/admin/switch-status", 0) == 0) {
+            std::function<std::string()> cb;
+            std::string sw_state;
+            int sw_prog = 0;
+            std::string esc_mid;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cb = switch_status_cb_;
+                sw_state = switch_state_;
+                sw_prog = switch_progress_;
+                esc_mid = escaped_model_id_;
+            }
+            if (cb) {
+                send_json(s, 200, "OK", cb());
+            } else {
+                send_json(s, 200, "OK",
+                    "{\"state\":\"" + json_escape(sw_state) + "\",\"progress\":" + std::to_string(sw_prog) +
+                    ",\"active_model_id\":\"" + esc_mid + "\",\"error\":\"\"}");
+            }
+            return;
+        }
         if (req_line.rfind("GET /health", 0) == 0) {
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + escaped_arch_ + "\",\"sm\":\"sm_120a\"";
-            if (!health_extra_json_.empty()) {
+            std::string esc_arch, h_extra;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                esc_arch = escaped_arch_;
+                h_extra = health_extra_json_;
+            }
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            if (!h_extra.empty()) {
                 payload += ",";
-                payload += health_extra_json_;
+                payload += h_extra;
             }
             payload += "}";
             send_json(s, 200, "OK", payload);
@@ -1036,35 +1530,57 @@ private:
                 std::lock_guard<std::mutex> lk(status_mu_);
                 lt = last_timings_json_;
             }
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + escaped_arch_ + "\",\"sm\":\"sm_120a\"";
-            if (!health_extra_json_.empty()) {
+            std::string esc_arch, h_extra;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                esc_arch = escaped_arch_;
+                h_extra = health_extra_json_;
+            }
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            if (!h_extra.empty()) {
                 payload += ",";
-                payload += health_extra_json_;
+                payload += h_extra;
             }
             payload += ",\"last_timings\":" + lt + "}";
             send_json(s, 200, "OK", payload);
             return;
         }
         if (req_line.rfind("GET /v1/models", 0) == 0) {
+            std::string esc_mid;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                esc_mid = escaped_model_id_;
+            }
             send_json(s, 200, "OK",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"" + escaped_model_id_ + "\",\"object\":\"model\",\"owned_by\":\"phylotic\"}]}");
+                "{\"object\":\"list\",\"data\":[{\"id\":\"" + esc_mid + "\",\"object\":\"model\",\"owned_by\":\"phylotic\"}]}");
             return;
         }
         if (req_line.rfind("POST /v1/chat/completions", 0) == 0) {
+            if (switching_.load(std::memory_order_acquire)) {
+                send_json(s, 503, "Service Unavailable", "{\"error\":\"Model switch in progress; retry once ready\"}");
+                return;
+            }
+            std::string cur_model_id, cur_esc_model_id;
+            std::shared_ptr<const IChatTemplate> tmpl;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cur_model_id = model_id_;
+                cur_esc_model_id = escaped_model_id_;
+                tmpl = chat_template_;
+            }
             GenerateRequest req;
-            if (!parse_request_json_checked(body, model_id_, req)) {
+            if (!parse_request_json_checked(body, cur_model_id, req)) {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
                 return;
             }
             bool sse_started = false;
             try {
-                const auto tmpl = chat_template_;
                 if (req.stream) {
                     if (!send_sse_headers(s)) return;
                     sse_started = true;
                     const std::string sse_chunk_prefix =
                         "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
-                        escaped_model_id_ + "\",\"choices\":[{\"index\":0,\"delta\":{\"";
+                        cur_esc_model_id + "\",\"choices\":[{\"index\":0,\"delta\":{\"";
                     std::string sse_buf;
                     sse_buf.reserve(sse_chunk_prefix.size() + 128);
                     auto emit_delta_field = [&](const char* field, const std::string& txt) -> bool {
@@ -1101,7 +1617,7 @@ private:
                             std::string cid = tc.id.empty() ? ("call_phylotic_" + std::to_string(ci)) : tc.id;
                             std::ostringstream tco;
                             tco << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                                << escaped_model_id_ << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
+                                << cur_esc_model_id << "\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":"
                                 << ci << ",\"id\":\"" << json_escape(cid) << "\",\"type\":\"function\",\"function\":{\"name\":\""
                                 << json_escape(tc.name) << "\",\"arguments\":\"" << json_escape(tc.arguments_json)
                                 << "\"}}]},\"finish_reason\":null}]}\n\n";
@@ -1111,7 +1627,7 @@ private:
                     }
                     std::ostringstream fin;
                     fin << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                        << escaped_model_id_ << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+                        << cur_esc_model_id << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
                         << json_escape(final_finish) << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
                         << ",\"completion_tokens\":" << st.completion_tokens
                         << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)
@@ -1126,7 +1642,7 @@ private:
                     std::string final_finish = split.tool_calls.empty() ? st.finish_reason : "tool_calls";
                     const bool include_reasoning_field = tmpl->tags().supports_thinking || !split.reasoning.empty();
                     std::ostringstream oss;
-                    oss << "{\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion\",\"model\":\"" << escaped_model_id_
+                    oss << "{\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion\",\"model\":\"" << cur_esc_model_id
                         << "\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"" << json_escape(split.content) << "\"";
                     if (include_reasoning_field) {
                         oss << ",\"reasoning_content\":\"" << json_escape(split.reasoning) << "\"";
@@ -1163,15 +1679,26 @@ private:
             return;
         }
         if (req_line.rfind("POST /v1/messages", 0) == 0) {
+            if (switching_.load(std::memory_order_acquire)) {
+                send_json(s, 503, "Service Unavailable", "{\"error\":\"Model switch in progress; retry once ready\"}");
+                return;
+            }
             // Native Anthropic Messages API (Claude Code compatible: thinking + text + tool_use SSE & JSON!)
+            std::string cur_model_id, cur_esc_model_id;
+            std::shared_ptr<const IChatTemplate> tmpl;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cur_model_id = model_id_;
+                cur_esc_model_id = escaped_model_id_;
+                tmpl = chat_template_;
+            }
             GenerateRequest req;
-            if (!parse_request_json_checked(body, model_id_, req)) {
+            if (!parse_request_json_checked(body, cur_model_id, req)) {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
                 return;
             }
             bool sse_started = false;
             try {
-                const auto tmpl = chat_template_;
                 if (req.stream) {
                     if (!send_sse_headers(s)) return;
                     sse_started = true;
@@ -1186,7 +1713,7 @@ private:
                         const int uncached_in = (std::max)(0, prompt_n - cache_n);
                         std::ostringstream ms;
                         ms << "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_phylotic\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
-                           << escaped_model_id_
+                           << cur_esc_model_id
                            << "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":"
                            << uncached_in << ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":"
                            << cache_n << ",\"output_tokens\":0}}}\n\n";
@@ -1299,7 +1826,7 @@ private:
                     const int uncached_in = (std::max)(0, st.prompt_tokens - st.cache_n);
                     std::ostringstream oss;
                     oss << "{\"id\":\"msg_phylotic\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""
-                        << escaped_model_id_ << "\",\"content\":[";
+                        << cur_esc_model_id << "\",\"content\":[";
                     bool first_blk = true;
                     if (!split.reasoning.empty()) {
                         oss << "{\"type\":\"thinking\",\"thinking\":\"" << json_escape(split.reasoning) << "\"}";
