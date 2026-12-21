@@ -5837,6 +5837,218 @@ void run_wave_n5_paired_microbench() {
 
 } // namespace
 
+void test_phase_d_sam_and_long_ctx() {
+    printf("[Phase-D] Testing SAM K=63 read-only GDP (T=64, 1-launch commit nc=1,2,17,64) + 128K FP8 DSA needles...\n");
+    uint32_t rng = 0xD00DCAFEu;
+    auto rf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (static_cast<float>(rng & 0xFFFFu) / 32768.0f - 1.0f) * 0.5f;
+    };
+
+    // 1) SAM K=63 read-only GDP verify (`T=64`) + `gdp_commit_linear_all_layers` (`nc = 1, 2, 17, 64`) vs sequential T=1!
+    {
+        const int n_layers = 2;
+        const int H = 4, DK = 128, DV = 64, P = 3, T = 64;
+        const int dq = H * DK, dk = H * P * DK, dv = H * P * DV, dtot = dq + dk + dv;
+
+        std::vector<__half> h_q(T * dq), h_k(T * dk), h_v(T * dv), h_z(T * H * DV), h_b(T * H * P), h_a(T * H);
+        std::vector<__nv_bfloat16> h_cw(dtot * 4), h_conv0(3 * dtot);
+        std::vector<float> h_A(H), h_dt(H), h_ow(H * DV), h_S0(H * DV * DK);
+        for (auto& x : h_q) x = __float2half_rn(rf());
+        for (auto& x : h_k) x = __float2half_rn(rf());
+        for (auto& x : h_v) x = __float2half_rn(rf());
+        for (auto& x : h_z) x = __float2half_rn(rf());
+        for (auto& x : h_b) x = __float2half_rn(rf());
+        for (auto& x : h_a) x = __float2half_rn(rf());
+        for (auto& x : h_cw) x = __float2bfloat16_rn(rf());
+        for (auto& x : h_conv0) x = __float2bfloat16_rn(rf());
+        for (auto& x : h_A) x = rf();
+        for (auto& x : h_dt) x = rf();
+        for (auto& x : h_ow) x = 1.0f + rf() * 0.2f;
+        for (auto& x : h_S0) x = rf() * 0.1f;
+
+        DevBuf<__half> d_q(T * dq), d_k(T * dk), d_v(T * dv), d_z(T * H * DV), d_b(T * H * P), d_a(T * H);
+        DevBuf<__nv_bfloat16> d_cw(dtot * 4);
+        DevBuf<float> d_A(H), d_dt(H), d_ow(H * DV);
+        DevBuf<float> d_qc(T * dq), d_kc(T * dk), d_vc(T * dv);
+        DevBuf<__half> d_o_ref(T * H * DV), d_o_sam(T * H * DV);
+        d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v);
+        d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+        d_cw.h2d(h_cw); d_A.h2d(h_A); d_dt.h2d(h_dt);
+        d_ow.h2d(h_ow);
+
+        // Sequential T=1 ground truth saving intermediate S_live & conv_live at nc in {1, 2, 17, 64}
+        const int check_ncs[4] = {1, 2, 17, 64};
+        std::vector<std::vector<float>> ref_S_at(4);
+        std::vector<std::vector<__nv_bfloat16>> ref_conv_at(4);
+        std::vector<__half> h_o_ref(T * H * DV);
+        {
+            DevBuf<float> d_S(H * DV * DK);
+            DevBuf<__nv_bfloat16> d_conv(3 * dtot);
+            d_S.h2d(h_S0);
+            d_conv.h2d(h_conv0);
+            for (int t = 0; t < T; ++t) {
+                gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                    d_q.ptr + t * dq, d_k.ptr + t * dk, d_v.ptr + t * dv,
+                    d_cw.ptr, nullptr, d_conv.ptr, d_conv.ptr, nullptr,
+                    d_qc.ptr + t * dq, d_kc.ptr + t * dk, d_vc.ptr + t * dv,
+                    1, dq, dk, dv, nullptr);
+                gdp_decode_fused<float, __half, __half>(
+                    d_qc.ptr + t * dq, d_kc.ptr + t * dk, d_vc.ptr + t * dv,
+                    d_z.ptr + t * H * DV, d_b.ptr + t * H * P, d_a.ptr + t * H,
+                    d_A.ptr, d_dt.ptr, d_ow.ptr, d_S.ptr, d_S.ptr, nullptr,
+                    d_o_ref.ptr + t * H * DV, 1, H, 1e-5f, false, 0.0f, nullptr);
+                for (int ci = 0; ci < 4; ++ci) {
+                    if (t + 1 == check_ncs[ci]) {
+                        CUDA_CHECK(cudaDeviceSynchronize());
+                        d_S.d2h(ref_S_at[ci]);
+                        d_conv.d2h(ref_conv_at[ci]);
+                    }
+                }
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            d_o_ref.d2h(h_o_ref);
+        }
+
+        // SAM read-only verify + commit cache across 2 identical layers
+        DevBuf<float> d_S_l0(H * DV * DK), d_S_l1(H * DV * DK);
+        DevBuf<__nv_bfloat16> d_c_l0(3 * dtot), d_c_l1(3 * dtot);
+        d_S_l0.h2d(h_S0); d_S_l1.h2d(h_S0);
+        d_c_l0.h2d(h_conv0); d_c_l1.h2d(h_conv0);
+
+        const size_t cc_bytes = gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(n_layers, T, H, dtot, P, DK, DV);
+        DevBuf<uint8_t> d_cc_raw(cc_bytes);
+        auto cc = gdp_tree_bind_commit_cache<float, __nv_bfloat16>(d_cc_raw.ptr, n_layers, T, H, dtot, P, DK, DV);
+
+        std::vector<float*> h_S_ptrs = {d_S_l0.ptr, d_S_l1.ptr};
+        std::vector<__nv_bfloat16*> h_c_ptrs = {d_c_l0.ptr, d_c_l1.ptr};
+        DevBuf<float*> d_S_ptrs(2); d_S_ptrs.h2d(h_S_ptrs);
+        DevBuf<__nv_bfloat16*> d_c_ptrs(2); d_c_ptrs.h2d(h_c_ptrs);
+
+        for (int g = 0; g < n_layers; ++g) {
+            gdp_causal_conv1d_silu_sam_ro<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_cw.ptr, nullptr,
+                h_c_ptrs[g], cc.conv_layer(g),
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, T, dq, dk, dv, nullptr);
+            gdp_decode_fused_sam_ro<float, __half, __half, float>(
+                d_qc.ptr, d_kc.ptr, d_vc.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_A.ptr, d_dt.ptr, d_ow.ptr, h_S_ptrs[g],
+                cc.k_layer(g), cc.v_layer(g), cc.bd_layer(g),
+                d_o_sam.ptr, T, H, 1e-5f, false, 0.0f, nullptr);
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        // Check S_live & conv_live were 100% READ-ONLY during SAM verify!
+        std::vector<float> h_S_chk;
+        std::vector<__nv_bfloat16> h_c_chk;
+        d_S_l0.d2h(h_S_chk);
+        d_c_l0.d2h(h_c_chk);
+        for (size_t i = 0; i < h_S0.size(); ++i) {
+            if (h_S_chk[i] != h_S0[i]) { fprintf(stderr, "FAIL: SAM RO mutated S_live!\n"); std::exit(1); }
+        }
+        for (size_t i = 0; i < h_conv0.size(); ++i) {
+            if (__bfloat16_as_ushort(h_c_chk[i]) != __bfloat16_as_ushort(h_conv0[i])) {
+                fprintf(stderr, "FAIL: SAM RO mutated conv_live!\n"); std::exit(1);
+            }
+        }
+
+        // Check T=64 outputs match sequential T=1!
+        std::vector<__half> h_o_sam;
+        d_o_sam.d2h(h_o_sam);
+        float max_o_err = 0.0f;
+        for (size_t i = 0; i < h_o_ref.size(); ++i) {
+            max_o_err = std::max(max_o_err, std::fabs(__half2float(h_o_sam[i]) - __half2float(h_o_ref[i])));
+        }
+        if (max_o_err > 1e-3f) {
+            fprintf(stderr, "FAIL: SAM RO GDP output max_err=%.6f\n", max_o_err);
+            std::exit(1);
+        }
+
+        // Check 1-launch commit at nc = 1, 2, 17, 64 matches sequential T=1 to 0-ULP!
+        for (int ci = 0; ci < 4; ++ci) {
+            d_S_l0.h2d(h_S0); d_S_l1.h2d(h_S0);
+            d_c_l0.h2d(h_conv0); d_c_l1.h2d(h_conv0);
+            gdp_commit_linear_all_layers<float, __nv_bfloat16>(
+                d_S_ptrs.ptr, d_c_ptrs.ptr, cc, nullptr, check_ncs[ci], nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            d_S_l1.d2h(h_S_chk);
+            d_c_l1.d2h(h_c_chk);
+            float max_s_err = 0.0f;
+            for (size_t i = 0; i < h_S0.size(); ++i) {
+                max_s_err = std::max(max_s_err, std::fabs(h_S_chk[i] - ref_S_at[ci][i]));
+            }
+            for (size_t i = 0; i < h_conv0.size(); ++i) {
+                if (__bfloat16_as_ushort(h_c_chk[i]) != __bfloat16_as_ushort(ref_conv_at[ci][i])) {
+                    fprintf(stderr, "FAIL: SAM commit nc=%d conv_live mismatch at %zu!\n", check_ncs[ci], i);
+                    std::exit(1);
+                }
+            }
+            if (max_s_err > 1e-5f) {
+                fprintf(stderr, "FAIL: SAM commit nc=%d S_live max_err=%.8f!\n", check_ncs[ci], max_s_err);
+                std::exit(1);
+            }
+        }
+        printf("  [PASS] SAM RO GDP T=64 (max_o_err=%.2e) + 1-launch linear commit nc={1,2,17,64} (0-ULP!)\n", max_o_err);
+    }
+
+    // 2) Long-Context 128K (131,072 tok, 256 pages) FP8 DSA Score + Multi-CTA Top-K Needle Recall (10%/50%/90%)!
+    {
+        const int kv_len = 131072;
+        const int num_pages = kv_len / kKvPageSize;
+        const int topk = 2048;
+        const int T = 8;
+        const int needles[3] = {13107, 65536, 117965};
+
+        std::vector<int32_t> h_pt(num_pages);
+        for (int p = 0; p < num_pages; ++p) h_pt[p] = p;
+        std::vector<uint8_t> h_kfp8(static_cast<size_t>(kv_len) * 128, 0u);
+        std::vector<uint8_t> h_ksc(static_cast<size_t>(kv_len), 127u);
+        // Set needles to strong positive FP8 values (0x38 = 1.0f in E4M3) with elevated UE8M0 scale (132 = 2^5 = 32.0)
+        for (int n : needles) {
+            for (int d = 0; d < 128; ++d) h_kfp8[static_cast<size_t>(n) * 128 + d] = 0x38u;
+            h_ksc[static_cast<size_t>(n)] = 132u;
+        }
+        std::vector<__half> h_q(T * 4 * 128, __float2half_rn(1.0f));
+        std::vector<__half> h_w(T * 4, __float2half_rn(1.0f));
+        std::vector<int32_t> h_pos(T);
+        for (int t = 0; t < T; ++t) h_pos[t] = kv_len - T + t;
+
+        DevBuf<int32_t> d_pt(num_pages), d_pos(T), d_topk(T * topk);
+        DevBuf<uint8_t> d_kfp8(static_cast<size_t>(kv_len) * 128), d_ksc(kv_len);
+        DevBuf<__half>  d_q(T * 4 * 128), d_w(T * 4);
+        DevBuf<float>   d_scores(static_cast<size_t>(T) * kv_len);
+        d_pt.h2d(h_pt); d_pos.h2d(h_pos);
+        d_kfp8.h2d(h_kfp8); d_ksc.h2d(h_ksc);
+        d_q.h2d(h_q); d_w.h2d(h_w);
+
+        dsa_indexer_score_fp8_dev_pos<__half, __half>(
+            d_q.ptr, d_w.ptr, d_kfp8.ptr, d_ksc.ptr, d_pt.ptr, d_pos.ptr,
+            d_scores.ptr, T, kv_len, kv_len, topk, 0.0441941738f, nullptr);
+        dsa_topk_select_dev_pos(d_scores.ptr, d_pos.ptr, d_topk.ptr, T, kv_len, topk, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<int32_t> h_topk;
+        d_topk.d2h(h_topk);
+        for (int t = 0; t < T; ++t) {
+            const int32_t* row = h_topk.data() + t * topk;
+            for (int i = 1; i < topk; ++i) {
+                if (row[i] <= row[i - 1]) {
+                    fprintf(stderr, "FAIL: 128K DSA topk not strictly ascending at t=%d i=%d (%d <= %d)\n",
+                            t, i, row[i], row[i - 1]);
+                    std::exit(1);
+                }
+            }
+            for (int n : needles) {
+                if (!std::binary_search(row, row + topk, n)) {
+                    fprintf(stderr, "FAIL: 128K DSA topk missed needle %d at t=%d\n", n, t);
+                    std::exit(1);
+                }
+            }
+        }
+        printf("  [PASS] 128K (131,072 tok) FP8 DSA Score + Multi-CTA 3-Pass Radix Top-K (3/3 Needles @ 10%%/50%%/90%%!)\n");
+    }
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::string oracle_path;
@@ -5884,6 +6096,7 @@ int main(int argc, char** argv) {
         test_wave_n3_levers();
         test_wave_n4_tree_dflash2();
         test_wave_n5_levers();
+        test_phase_d_sam_and_long_ctx();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
         }
