@@ -390,8 +390,7 @@ __device__ __forceinline__ float2 e4m3fnx2_to_f32x2(uint16_t raw_e4m3x2) {
 }
 
 __device__ __forceinline__ __half2 e4m3fn_to_fp16x2_broadcast(uint8_t raw_e4m3) {
-    const uint16_t dup = static_cast<uint16_t>(raw_e4m3) | (static_cast<uint16_t>(raw_e4m3) << 8);
-    return e4m3fnx2_to_fp16x2(dup);
+    return __half2half2(__low2half(e4m3fnx2_to_fp16x2(static_cast<uint16_t>(raw_e4m3))));
 }
 
 __device__ __forceinline__ float e4m3fn_to_f32(uint8_t raw_e4m3) {
