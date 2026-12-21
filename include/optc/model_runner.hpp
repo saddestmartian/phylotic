@@ -81,6 +81,7 @@ struct ServerConfig {
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
+    bool nvfp4_kv = false;
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
