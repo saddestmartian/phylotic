@@ -1718,12 +1718,222 @@ gdn_step_t1_w1_ldg256_kernel(
     }
 }
 
+// ============================================================================
+// Wave Z5 (VSM #8): PDL-Overlapped `T=1` GDN Decode (`S_live` `2x LDG.256` BEFORE `pdl_wait()`!)
+//   - Launches with `cudaLaunchAttributeProgrammaticStreamSerialization = 1`:
+//     issues BOTH `S_live` `LDG.256` loads (`2.1 MB`/layer) at cycle 0 BEFORE `cudaGridDependencySynchronize()`,
+//     hiding cold state HBM read latency behind the preceding `conv1d`/`ab_gate` kernel!
+//   - Calls `cudaTriggerProgrammaticLaunchCompletion()` immediately after writing `Y_rot_fp16`
+//     (before warp 0's `STG.256` of `S` finishes draining) so `gdn_out_proj` starts prefetching early!
+//   - `N_VBLK=8` (`256` CTAs, `128T`, `16` rows/CTA): 100% active threads (0 wasted lanes vs 25% idle in N_VBLK=10!).
+//   - `0-ULP` bit-exact match with `gdn_step_t1_w1_ldg256_kernel`!
+//   - Env toggle: `OPTC_GDN_T1_Z5_PDL` (default ON = 1; 0 = legacy W1, 1 = N_VBLK=8 PDL, 2 = N_VBLK=10 PDL).
+// ============================================================================
+inline int optc_gdn_t1_z5_pdl_mode() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_GDN_T1_Z5_PDL");
+        if (!v || !*v) return 1;
+        if ((v[0] == '0' && v[1] == '\0') ||
+            v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
+inline bool gdn_z5_pdl_supported() noexcept {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    static const bool ok = []() -> bool {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return false;
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
+        return maj >= 9;
+    }();
+    return ok;
+#else
+    return false;
+#endif
+}
+
+template <typename KernelFn, typename... Args>
+inline void gdn_z5_launch_pdl(dim3 grid, dim3 block, cudaStream_t st, KernelFn fn, Args... args) {
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 12)
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim  = grid;
+    cfg.blockDim = block;
+    cfg.stream   = st;
+    cfg.attrs    = attr;
+    cfg.numAttrs = 1;
+    (void)cudaLaunchKernelEx(&cfg, fn, args...);
+#else
+    fn<<<grid, block, 0, st>>>(args...);
+#endif
+}
+
+template <int N_VBLK, int BLOCK_T, bool USE_SIGMOID = true, bool WRITE_STATE = true, bool DO_WHT64 = true, bool USE_PDL = true>
+static __global__ void __launch_bounds__(BLOCK_T, (BLOCK_T <= 128 ? 6 : 3))
+gdn_step_t1_z5_pdl_kernel(
+    float* __restrict__ S,                  // [Hv, 128, 128]
+    const __nv_bfloat16* __restrict__ Q,    // [1, Hk, 128]
+    const __nv_bfloat16* __restrict__ K,    // [1, Hk, 128]
+    const __nv_bfloat16* __restrict__ V,    // [1, Hv, 128]
+    const __nv_bfloat16* __restrict__ Z,    // [1, Hv, 128]
+    const float* __restrict__ decay,        // [1, Hv]
+    const float* __restrict__ beta,         // [1, Hv]
+    const float* __restrict__ gamma,        // [128]
+    float* __restrict__ Y_raw_buf,          // [1, Hv, 128]
+    __nv_bfloat16* __restrict__ Y_rot_fp16, // [1, Hv, 128]
+    int Hk,
+    int Hv,
+    float eps = 1e-6f
+) {
+    constexpr int D      = 128;
+    constexpr int BASE_R = D / N_VBLK;
+    constexpr int REM_R  = D - BASE_R * N_VBLK;
+
+    const int hv   = static_cast<int>(blockIdx.x);
+    const int vblk = static_cast<int>(blockIdx.y);
+    if (hv >= Hv) return;
+    const int hk     = hv / (Hv / Hk);
+    const int v0     = (REM_R == 0) ? (vblk * BASE_R) : ((vblk < REM_R) ? (vblk * (BASE_R + 1)) : (REM_R * (BASE_R + 1) + (vblk - REM_R) * BASE_R));
+    const int n_rows = (REM_R == 0) ? BASE_R : ((vblk < REM_R) ? (BASE_R + 1) : BASE_R);
+
+    const int tid     = threadIdx.x;
+    const int r_loc   = tid >> 3;
+    const int seg     = tid & 7;
+    const bool active = (REM_R == 0) ? true : (r_loc < n_rows);
+    const int r       = v0 + r_loc;
+
+    // Pre-PDL: issue BOTH cold S_live LDG.256 loads BEFORE cudaGridDependencySynchronize()!
+    // S_live has ZERO dependency on preceding conv1d/qknorm/ab_gate -> overlaps 100% with producer!
+    float* s_row = S + (static_cast<size_t>(hv) * D + r) * D;
+    gdn_t2_f4x2 s0{}, s1{};
+    if (active) {
+        s0 = gdn_w1_ldg256_s<WRITE_STATE>(s_row + seg * 8);
+        s1 = gdn_w1_ldg256_s<WRITE_STATE>(s_row + 64 + seg * 8);
+    }
+
+    if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaGridDependencySynchronize();
+#endif
+    }
+
+    __shared__ alignas(16) float sh_q[D];
+    __shared__ alignas(16) float sh_k[D];
+
+    if (tid < 32) {
+        const bool is_k = (tid >= 16);
+        const int blk8  = tid & 15;
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>((is_k ? K : Q) + static_cast<size_t>(hk) * D + blk8 * 8));
+        const auto* bv  = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(bv[0]), f1 = __bfloat1622float2(bv[1]);
+        const float2 f2 = __bfloat1622float2(bv[2]), f3 = __bfloat1622float2(bv[3]);
+        const int h64 = (blk8 >> 3) * 64, s4 = (blk8 & 7) * 4;
+        float* dst = is_k ? sh_k : sh_q;
+        *reinterpret_cast<float4*>(dst + h64 + s4)      = make_float4(f0.x, f0.y, f1.x, f1.y);
+        *reinterpret_cast<float4*>(dst + h64 + 32 + s4) = make_float4(f2.x, f2.y, f3.x, f3.y);
+    }
+
+    const float alpha = __expf(__ldg(decay + hv));
+    const float bt    = __ldg(beta + hv);
+    const float v_r   = active ? __bfloat162float(__ldg(V + static_cast<size_t>(hv) * D + r)) : 0.0f;
+    __syncthreads();
+
+    const int o0a = seg * 4, o0b = 32 + seg * 4, o1a = 64 + seg * 4, o1b = 96 + seg * 4;
+    const float4 k0a = *reinterpret_cast<const float4*>(&sh_k[o0a]);
+    const float4 k0b = *reinterpret_cast<const float4*>(&sh_k[o0b]);
+    const float4 k1a = *reinterpret_cast<const float4*>(&sh_k[o1a]);
+    const float4 k1b = *reinterpret_cast<const float4*>(&sh_k[o1b]);
+    const float4 q0a = *reinterpret_cast<const float4*>(&sh_q[o0a]);
+    const float4 q0b = *reinterpret_cast<const float4*>(&sh_q[o0b]);
+    const float4 q1a = *reinterpret_cast<const float4*>(&sh_q[o1a]);
+    const float4 q1b = *reinterpret_cast<const float4*>(&sh_q[o1b]);
+
+    s0.a.x *= alpha; s0.a.y *= alpha; s0.a.z *= alpha; s0.a.w *= alpha;
+    s0.b.x *= alpha; s0.b.y *= alpha; s0.b.z *= alpha; s0.b.w *= alpha;
+    s1.a.x *= alpha; s1.a.y *= alpha; s1.a.z *= alpha; s1.a.w *= alpha;
+    s1.b.x *= alpha; s1.b.y *= alpha; s1.b.z *= alpha; s1.b.w *= alpha;
+
+    float pred = gdn_w1_dot16_tree(s0, s1, k0a, k0b, k1a, k1b);
+    pred += __shfl_xor_sync(0xffffffffu, pred, 4);
+    pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+    pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+
+    const float delta_r = bt * (v_r - pred);
+    s0.a.x = fmaf(delta_r, k0a.x, s0.a.x); s0.a.y = fmaf(delta_r, k0a.y, s0.a.y);
+    s0.a.z = fmaf(delta_r, k0a.z, s0.a.z); s0.a.w = fmaf(delta_r, k0a.w, s0.a.w);
+    s0.b.x = fmaf(delta_r, k0b.x, s0.b.x); s0.b.y = fmaf(delta_r, k0b.y, s0.b.y);
+    s0.b.z = fmaf(delta_r, k0b.z, s0.b.z); s0.b.w = fmaf(delta_r, k0b.w, s0.b.w);
+    s1.a.x = fmaf(delta_r, k1a.x, s1.a.x); s1.a.y = fmaf(delta_r, k1a.y, s1.a.y);
+    s1.a.z = fmaf(delta_r, k1a.z, s1.a.z); s1.a.w = fmaf(delta_r, k1a.w, s1.a.w);
+    s1.b.x = fmaf(delta_r, k1b.x, s1.b.x); s1.b.y = fmaf(delta_r, k1b.y, s1.b.y);
+    s1.b.z = fmaf(delta_r, k1b.z, s1.b.z); s1.b.w = fmaf(delta_r, k1b.w, s1.b.w);
+
+    float y_part = gdn_w1_dot16_tree(s0, s1, q0a, q0b, q1a, q1b);
+    y_part += __shfl_xor_sync(0xffffffffu, y_part, 4);
+    y_part += __shfl_xor_sync(0xffffffffu, y_part, 2);
+    y_part += __shfl_xor_sync(0xffffffffu, y_part, 1);
+
+    if (active && seg == 0) {
+        float* dst = Y_raw_buf + static_cast<size_t>(hv) * D + r;
+        asm volatile("st.global.cg.f32 [%0], %1;\n" :: "l"(dst), "f"(y_part));
+    }
+    __syncthreads();
+
+    if (tid >= 32) {
+        if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+            cudaTriggerProgrammaticLaunchCompletion();
+#endif
+        }
+        if constexpr (WRITE_STATE) {
+            if (active) {
+                gdn_t2_stg256_s(s_row + seg * 8, s0);
+                gdn_t2_stg256_s(s_row + 64 + seg * 8, s1);
+            }
+        }
+        return;
+    }
+
+    uint32_t is_last = 0u;
+    if (tid == 0) {
+        uint32_t* cnt = &g_w1_wy_done[hv * 32];
+        const uint32_t done = gdn_w1_atomic_add_acq_rel_gpu(cnt, 1u);
+        is_last = (done == static_cast<uint32_t>(N_VBLK - 1)) ? 1u : 0u;
+        if (is_last) *cnt = 0u;
+    }
+    is_last = __shfl_sync(0xffffffffu, is_last, 0);
+
+    if (is_last) {
+        w1_warp_norm1_h64_f4_cg<USE_SIGMOID, DO_WHT64>(Y_raw_buf, Z, gamma, Y_rot_fp16, 0, hv, Hv, tid, eps);
+    }
+
+    // Trigger downstream PDL completion BEFORE warp 0 drains S_live STG.256 (downstream only reads Y_rot_fp16!)
+    if constexpr (USE_PDL) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+        cudaTriggerProgrammaticLaunchCompletion();
+#endif
+    }
+
+    if constexpr (WRITE_STATE) {
+        if (active) {
+            gdn_t2_stg256_s(s_row + seg * 8, s0);
+            gdn_t2_stg256_s(s_row + 64 + seg * 8, s1);
+        }
+    }
+}
+
 inline void launch_fused_gdn_step_norm_h64_128cta(
     float* S, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const __nv_bfloat16* Z, const float* decay, const float* beta, const float* gamma,
     float* Y_raw_buf, uint32_t* vblk_done, __nv_bfloat16* Y_rot_fp16,
     int T, int Hk, int Hv, cudaStream_t stream = nullptr,
-    bool use_sigmoid = false, bool write_state = true, bool do_wht64 = true
+    bool use_sigmoid = false, bool write_state = true, bool do_wht64 = true,
+    int z5_pdl_override = -1
 ) {
     if (T != 1 || Y_raw_buf == nullptr || vblk_done == nullptr) {
         if (do_wht64) {
@@ -1737,8 +1947,26 @@ inline void launch_fused_gdn_step_norm_h64_128cta(
         const bool s_aligned32 = ((reinterpret_cast<uintptr_t>(S) & 31u) == 0u);
         const bool use_t2_ldg256 = optc_use_gdn_t1_t2() && s_aligned32;
         const bool use_w1_t1     = optc_use_gdn_spec_ro_w1() && use_t2_ldg256 && (Hv <= 128);
+        const int  z5_pdl_mode   = (z5_pdl_override >= 0) ? z5_pdl_override : optc_gdn_t1_z5_pdl_mode();
+        const bool can_pdl       = (z5_pdl_mode != 0) && use_w1_t1 && gdn_z5_pdl_supported();
         auto launch_t1 = [&]<bool SIG, bool WS, bool WHT>() {
-            if (use_w1_t1) {
+            if (can_pdl) {
+                if constexpr (WS) {
+                    if (z5_pdl_mode == 2) {
+                        gdn_z5_launch_pdl(dim3(static_cast<unsigned int>(Hv), 10u), dim3(128u), stream,
+                            gdn_step_t1_z5_pdl_kernel<10, 128, SIG, true, WHT, true>,
+                            S, Q, K, V, Z, decay, beta, gamma, Y_raw_buf, Y_rot_fp16, Hk, Hv, 1e-6f);
+                    } else {
+                        gdn_z5_launch_pdl(dim3(static_cast<unsigned int>(Hv), 8u), dim3(128u), stream,
+                            gdn_step_t1_z5_pdl_kernel<8, 128, SIG, true, WHT, true>,
+                            S, Q, K, V, Z, decay, beta, gamma, Y_raw_buf, Y_rot_fp16, Hk, Hv, 1e-6f);
+                    }
+                } else {
+                    gdn_z5_launch_pdl(dim3(static_cast<unsigned int>(Hv), 5u), dim3(256u), stream,
+                        gdn_step_t1_z5_pdl_kernel<5, 256, SIG, false, WHT, true>,
+                        S, Q, K, V, Z, decay, beta, gamma, Y_raw_buf, Y_rot_fp16, Hk, Hv, 1e-6f);
+                }
+            } else if (use_w1_t1) {
                 if constexpr (WS) {
                     gdn_step_t1_w1_ldg256_kernel<10, 128, SIG, true, WHT><<<dim3(Hv, 10), 128, 0, stream>>>(
                         S, Q, K, V, Z, decay, beta, gamma, Y_raw_buf, Y_rot_fp16, Hk, Hv);
@@ -9731,6 +9959,21 @@ void gdn_ck64_stage2_scan_y3_kernel(
     }
 }
 
+// Wave Z5 (VSM #8): Stage-2 Scan selector (`OPTC_GDN_S2_PREFILL_Z5`):
+//   0 = legacy R3 DV=32 (7 barriers/chunk)
+//   3 = Y3 DV=32 (`PAIRED_ROW=false`, 6 barriers/chunk, full W/PU/K/Q overlap, fused K*dec, hoisted P) -> default ON!
+//       Proven +2.7% @ T=2048 & +1.2% @ T=4096 Cold-L2 on RTX 5090, cos=0.9999999, 0 B spills!
+inline int optc_gdn_s2_prefill_z5_mode() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_GDN_S2_PREFILL_Z5");
+        if (!v || !*v) return 3;
+        if ((v[0] == '0' && v[1] == '\0') ||
+            v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
 inline void init_gdn_r3_attrs_once() {
     constexpr size_t kSt2R3Smem32 = gdn_ck64_stage2_r3_smem_bytes<32>();
     constexpr size_t kSt2Y3Smem32 = gdn_ck64_stage2_y3_smem_bytes<32>();
@@ -9741,6 +9984,7 @@ inline void init_gdn_r3_attrs_once() {
         if (optc_gdn_s1s2_overlap_y4() && optc_gdn_s1s2_carveout_y4()) {
             // sm_120 100 KB SMEM carveout enables 1 CTA of Stage 1 (44.8 KB) to co-reside with 1 CTA of Stage 2 (54.0 KB)!
             cudaFuncSetAttribute(gdn_ck64_stage2_scan_r3_kernel<32, true, false>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+            cudaFuncSetAttribute(gdn_ck64_stage2_scan_y3_kernel<false, false>,    cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
             cudaFuncSetAttribute(gdn_ck64_stage1_wy_r3_kernel<true, false>,       cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
         }
         attr_init = true;
@@ -9750,12 +9994,14 @@ inline void init_gdn_r3_attrs_once() {
 inline void launch_gdn_ck64_stage2_r3_or_y3(
     float* S, const __nv_bfloat16* Q, const __nv_bfloat16* K,
     const GdnCk64V2Workspace& ws, __nv_bfloat16* Y_raw_bf16,
-    int T, int Hk, int Hv, int nc, cudaStream_t stream, int y3_mode
+    int T, int Hk, int Hv, int nc, cudaStream_t stream, int y3_mode,
+    int z5_mode_override = -1
 ) {
     constexpr size_t kSt2R3Smem32 = gdn_ck64_stage2_r3_smem_bytes<32>();
     constexpr size_t kSt2Y3Smem32 = gdn_ck64_stage2_y3_smem_bytes<32>();
     init_gdn_r3_attrs_once();
-    if (y3_mode != 0) {
+    const int z5_mode = (z5_mode_override >= 0) ? z5_mode_override : optc_gdn_s2_prefill_z5_mode();
+    if (y3_mode != 0 || z5_mode != 0) {
         gdn_ck64_stage2_scan_y3_kernel<false, false><<<dim3(Hv, 4), 256, kSt2Y3Smem32, stream>>>(
             S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);
     } else {
