@@ -669,6 +669,7 @@ void dense_global_m3_t1_i8_kernel(
 
     const int n_blks_sp = blk_end - blk_beg;
     const int n_chunks  = (n_blks_sp + 7) >> 3; // 8-block (32-token) chunks in this split
+    const int kv_end_sp = min(blk_end << 2, causal_len);
 
     auto issue_k_k8v8 = [&](int chunk_blk0) {
         #pragma unroll
@@ -797,7 +798,7 @@ void dense_global_m3_t1_i8_kernel(
     for (int ci = wp; ci < n_chunks; ci += NW) {
         const int chunk_blk0 = blk_beg + ci * 8;
         const int tile_kv0   = chunk_blk0 << 2;
-        const int tile_n     = min(32, causal_len - tile_kv0);
+        const int tile_n     = min(32, kv_end_sp - tile_kv0);
 
         if constexpr (KV_MODE == kKvModeK8V8) {
             // Overlap V[cur] load with Q@K^T + Softmax!
@@ -1391,7 +1392,7 @@ void dense_global_m3_t1_bf16_kernel(
 //   - `Q_i8` kept permanently in 16 registers (`qa[4][4]`) -> ZERO `sh_q` SMEM in main loop!
 //   - `m16n8k32` INT8-TC (`838 TOPS`) for BOTH `Q@K^T` and `P@V`, unmasked interior fast-path!
 // ============================================================================
-template <int KV_MODE, int NW, bool WRITE_PARTIAL>
+template <int KV_MODE, int NW, bool WRITE_PARTIAL, bool IS_TREE = false>
 static __global__ __launch_bounds__(NW * 32, (NW == 8 ? 1 : 2))
 void dense_global_m3_i8_kernel(
     const __nv_bfloat16* __restrict__ Q,             // [T, Hq, 128]
@@ -1399,13 +1400,15 @@ void dense_global_m3_i8_kernel(
     const uint32_t*      __restrict__ KV_pages_q,    // K8V8: [P,Hkv,128,256] | K4V4: [P,Hkv,128,128]
     const float*         __restrict__ KV_pages_sc,   // [P, Hkv, 128, 8]
     const int32_t*       __restrict__ page_table,    // [max_pages]
-    const int32_t*       __restrict__ pos_ids,       // [T]
+    const int32_t*       __restrict__ pos_ids,       // [T] (used when !IS_TREE)
     __nv_bfloat16*       __restrict__ Out,           // [T, Hq, 128] (when !WRITE_PARTIAL)
     float*               __restrict__ part_m,        // [T, Hq, S_SPLITS] (when WRITE_PARTIAL)
     float*               __restrict__ part_l,        // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,        // [T, Hq, S_SPLITS, 128]
     int T, int Hq, int Hkv, int S_SPLITS, int min_blks_per_split,
-    int gate_row_stride, float scale
+    int gate_row_stride, float scale,
+    const int32_t*       __restrict__ d_anchor_pos = nullptr,    // [1] when IS_TREE
+    const uint32_t*      __restrict__ d_ancestor_mask = nullptr  // [T] when IS_TREE
 ) {
     constexpr int D   = kHeadDim;
     constexpr int BQ  = NW * 16;
@@ -1426,16 +1429,17 @@ void dense_global_m3_i8_kernel(
     const int g    = lane >> 2;
     const int t4   = lane & 3;
 
+    const int anchor_pos = IS_TREE ? __ldg(d_anchor_pos) : 0;
     const int q_last     = min(total_q - 1, q_base + BQ - 1);
     const int t_last     = q_last / gqa;
-    const int kv_end_cta = __ldg(pos_ids + t_last) + 1;
+    const int kv_end_cta = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + t_last) + 1);
     const int cta_blks   = (kv_end_cta + 3) >> 2;
 
     int blk_beg = 0;
     int blk_end = cta_blks;
 
     if constexpr (WRITE_PARTIAL) {
-        const int max_causal_len = __ldg(pos_ids + T - 1) + 1;
+        const int max_causal_len = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + T - 1) + 1);
         const int total_blks_all = (max_causal_len + 3) >> 2;
         const int eff_sp = compute_eff_splits(max_causal_len, S_SPLITS, min_blks_per_split);
         if (sp >= eff_sp || cta_blks <= 0) {
@@ -1598,11 +1602,13 @@ void dense_global_m3_i8_kernel(
     __syncthreads(); // Free sh.q_i8 before main loop uses sh.kv!
 
     const int q_idx_min = q_base + wp * 16;
-    const int q_pos_min_warp = (q_idx_min < total_q) ? __ldg(pos_ids + (q_idx_min / gqa)) : -1;
+    const int q_pos_min_warp = (!IS_TREE && q_idx_min < total_q) ? __ldg(pos_ids + (q_idx_min / gqa)) : -1;
     const int q_idx_lo = q_idx_min + g;
     const int q_idx_hi = q_idx_lo + 8;
-    const int q_pos_lo = (q_idx_lo < total_q) ? __ldg(pos_ids + (q_idx_lo / gqa)) : -1;
-    const int q_pos_hi = (q_idx_hi < total_q) ? __ldg(pos_ids + (q_idx_hi / gqa)) : -1;
+    const int q_pos_lo = (!IS_TREE && q_idx_lo < total_q) ? __ldg(pos_ids + (q_idx_lo / gqa)) : -1;
+    const int q_pos_hi = (!IS_TREE && q_idx_hi < total_q) ? __ldg(pos_ids + (q_idx_hi / gqa)) : -1;
+    const uint32_t q_anc_lo = (IS_TREE && q_idx_lo < total_q) ? __ldg(d_ancestor_mask + (q_idx_lo / gqa)) : 0u;
+    const uint32_t q_anc_hi = (IS_TREE && q_idx_hi < total_q) ? __ldg(d_ancestor_mask + (q_idx_hi / gqa)) : 0u;
 
     float m_lo = -1e30f, l_lo = 0.0f;
     float m_hi = -1e30f, l_hi = 0.0f;
@@ -1819,9 +1825,10 @@ void dense_global_m3_i8_kernel(
     }
 
     // 2. Main BKV=64 K/V-Overlapped Loop (100% cp.async overlap for BOTH K8V8 and K4V4!)
+    const int kv_end_sp = min(blk_end << 2, kv_end_cta);
     for (int tile_blk0 = blk_beg; tile_blk0 < blk_end; tile_blk0 += 16) {
         const int tile_kv0 = tile_blk0 << 2;
-        const int tile_n   = min(BKV, kv_end_cta - tile_kv0);
+        const int tile_n   = min(BKV, kv_end_sp - tile_kv0);
 
         // Start V[cur] async load BEFORE Q@K^T (overlaps HBM latency with Q@K^T + Softmax!)
         if constexpr (KV_MODE == kKvModeK8V8) {
@@ -1835,7 +1842,9 @@ void dense_global_m3_i8_kernel(
         float s0[4][4], s1[4][4];
         float mt_lo = -1e30f;
         float mt_hi = -1e30f;
-        const bool all_unmasked = (tile_n == BKV) && (tile_kv0 + BKV - 1 <= q_pos_min_warp);
+        const bool all_unmasked = IS_TREE
+            ? ((tile_n == BKV) && (tile_kv0 + BKV - 1 < anchor_pos))
+            : ((tile_n == BKV) && (tile_kv0 + BKV - 1 <= q_pos_min_warp));
 
         auto compute_qk_half = [&](float (&s_out)[4][4], int nt_base) {
             const float   qsc_hi_0   = sh_qsc_hi[wp][g];
@@ -1889,10 +1898,26 @@ void dense_global_m3_i8_kernel(
                     const int tk1 = tk0 + 1;
                     const int p0  = tile_kv0 + tk0;
                     const int p1  = tile_kv0 + tk1;
-                    const bool v0_lo = (tk0 < tile_n) && (p0 <= q_pos_lo);
-                    const bool v1_lo = (tk1 < tile_n) && (p1 <= q_pos_lo);
-                    const bool v0_hi = (tk0 < tile_n) && (p0 <= q_pos_hi);
-                    const bool v1_hi = (tk1 < tile_n) && (p1 <= q_pos_hi);
+                    bool v0_lo, v1_lo, v0_hi, v1_hi;
+                    if constexpr (IS_TREE) {
+                        const bool in0   = (tk0 < tile_n);
+                        const bool in1   = (tk1 < tile_n);
+                        const bool hist0 = (p0 < anchor_pos);
+                        const bool hist1 = (p1 < anchor_pos);
+                        const uint32_t j0 = static_cast<uint32_t>(p0 - anchor_pos);
+                        const uint32_t j1 = static_cast<uint32_t>(p1 - anchor_pos);
+                        const uint32_t bit0 = (in0 && !hist0 && j0 < 32u) ? (1u << j0) : 0u;
+                        const uint32_t bit1 = (in1 && !hist1 && j1 < 32u) ? (1u << j1) : 0u;
+                        v0_lo = in0 && (hist0 || ((q_anc_lo & bit0) != 0u));
+                        v1_lo = in1 && (hist1 || ((q_anc_lo & bit1) != 0u));
+                        v0_hi = in0 && (hist0 || ((q_anc_hi & bit0) != 0u));
+                        v1_hi = in1 && (hist1 || ((q_anc_hi & bit1) != 0u));
+                    } else {
+                        v0_lo = (tk0 < tile_n) && (p0 <= q_pos_lo);
+                        v1_lo = (tk1 < tile_n) && (p1 <= q_pos_lo);
+                        v0_hi = (tk0 < tile_n) && (p0 <= q_pos_hi);
+                        v1_hi = (tk1 < tile_n) && (p1 <= q_pos_hi);
+                    }
                     if constexpr (KV_MODE == kKvModeK8V8) {
                         s_out[m][0] = v0_lo ? (fmaf(static_cast<float>(id_lo[0]), qsc_lo_0, static_cast<float>(id_hi[0]) * qsc_hi_0) * ksc0) : -1e30f;
                         s_out[m][1] = v1_lo ? (fmaf(static_cast<float>(id_lo[1]), qsc_lo_0, static_cast<float>(id_hi[1]) * qsc_hi_0) * ksc1) : -1e30f;
@@ -2119,7 +2144,7 @@ void dense_global_m3_i8_kernel(
 //   - `NW = 4` (`BQ = 64`, 128T): `sh_q` (16 KiB) + `sh_k[32]` (8 KiB) + `sh_v[32]` (8 KiB) = 32 KiB
 //     -> GUARANTEED 2-3 CTAs/SM (8-12 warps/SM) on RTX 5090 with 100% K/V overlapped `cp.async.cg`!
 // ============================================================================
-template <int NW, bool WRITE_PARTIAL>
+template <int NW, bool WRITE_PARTIAL, bool IS_TREE = false>
 static __global__ __launch_bounds__(NW * 32, 2)
 void dense_global_m3_bf16_kernel(
     const __nv_bfloat16* __restrict__ Q,            // [T, Hq, 128]
@@ -2127,13 +2152,15 @@ void dense_global_m3_bf16_kernel(
     const __nv_bfloat16* __restrict__ K_pages_bf16, // [P, Hkv, 512, 128]
     const __nv_bfloat16* __restrict__ V_pages_bf16, // [P, Hkv, 512, 128]
     const int32_t*       __restrict__ page_table,   // [max_pages]
-    const int32_t*       __restrict__ pos_ids,      // [T]
+    const int32_t*       __restrict__ pos_ids,      // [T] (used when !IS_TREE)
     __nv_bfloat16*       __restrict__ Out,          // [T, Hq, 128]
     float*               __restrict__ part_m,       // [T, Hq, S_SPLITS]
     float*               __restrict__ part_l,       // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,       // [T, Hq, S_SPLITS, 128]
     int T, int Hq, int Hkv, int S_SPLITS, int min_blks_per_split,
-    int gate_row_stride, float scale
+    int gate_row_stride, float scale,
+    const int32_t*       __restrict__ d_anchor_pos = nullptr,    // [1] when IS_TREE
+    const uint32_t*      __restrict__ d_ancestor_mask = nullptr  // [T] when IS_TREE
 ) {
     constexpr int D   = kHeadDim;
     constexpr int BQ  = NW * 16;
@@ -2154,16 +2181,17 @@ void dense_global_m3_bf16_kernel(
     const int g    = lane >> 2;
     const int t4   = lane & 3;
 
+    const int anchor_pos = IS_TREE ? __ldg(d_anchor_pos) : 0;
     const int q_last     = min(total_q - 1, q_base + BQ - 1);
     const int t_last     = q_last / gqa;
-    const int kv_end_cta = __ldg(pos_ids + t_last) + 1;
+    const int kv_end_cta = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + t_last) + 1);
     const int cta_blks   = (kv_end_cta + 3) >> 2;
 
     int blk_beg = 0;
     int blk_end = cta_blks;
 
     if constexpr (WRITE_PARTIAL) {
-        const int max_causal_len = __ldg(pos_ids + T - 1) + 1;
+        const int max_causal_len = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + T - 1) + 1);
         const int total_blks_all = (max_causal_len + 3) >> 2;
         const int eff_sp = compute_eff_splits(max_causal_len, S_SPLITS, min_blks_per_split);
         if (sp >= eff_sp || cta_blks <= 0) {
@@ -2229,11 +2257,13 @@ void dense_global_m3_bf16_kernel(
     }
 
     const int q_idx_min = q_base + wp * 16;
-    const int q_pos_min_warp = (q_idx_min < total_q) ? __ldg(pos_ids + (q_idx_min / gqa)) : -1;
+    const int q_pos_min_warp = (!IS_TREE && q_idx_min < total_q) ? __ldg(pos_ids + (q_idx_min / gqa)) : -1;
     const int q_idx_lo = q_idx_min + g;
     const int q_idx_hi = q_idx_lo + 8;
-    const int q_pos_lo = (q_idx_lo < total_q) ? __ldg(pos_ids + (q_idx_lo / gqa)) : -1;
-    const int q_pos_hi = (q_idx_hi < total_q) ? __ldg(pos_ids + (q_idx_hi / gqa)) : -1;
+    const int q_pos_lo = (!IS_TREE && q_idx_lo < total_q) ? __ldg(pos_ids + (q_idx_lo / gqa)) : -1;
+    const int q_pos_hi = (!IS_TREE && q_idx_hi < total_q) ? __ldg(pos_ids + (q_idx_hi / gqa)) : -1;
+    const uint32_t q_anc_lo = (IS_TREE && q_idx_lo < total_q) ? __ldg(d_ancestor_mask + (q_idx_lo / gqa)) : 0u;
+    const uint32_t q_anc_hi = (IS_TREE && q_idx_hi < total_q) ? __ldg(d_ancestor_mask + (q_idx_hi / gqa)) : 0u;
 
     float m_lo = -1e30f, l_lo = 0.0f;
     float m_hi = -1e30f, l_hi = 0.0f;
@@ -2305,7 +2335,9 @@ void dense_global_m3_bf16_kernel(
         }
 
         float mt_lo = -1e30f, mt_hi = -1e30f;
-        const bool all_unmasked = (tile_n == BKV) && (tile_kv0 + BKV - 1 <= q_pos_min_warp);
+        const bool all_unmasked = IS_TREE
+            ? ((tile_n == BKV) && (tile_kv0 + BKV - 1 < anchor_pos))
+            : ((tile_n == BKV) && (tile_kv0 + BKV - 1 <= q_pos_min_warp));
         if (all_unmasked) {
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
@@ -2323,10 +2355,26 @@ void dense_global_m3_bf16_kernel(
                 const int tk1 = tk0 + 1;
                 const int p0  = tile_kv0 + tk0;
                 const int p1  = tile_kv0 + tk1;
-                const bool v0_lo = (tk0 < tile_n) && (p0 <= q_pos_lo);
-                const bool v1_lo = (tk1 < tile_n) && (p1 <= q_pos_lo);
-                const bool v0_hi = (tk0 < tile_n) && (p0 <= q_pos_hi);
-                const bool v1_hi = (tk1 < tile_n) && (p1 <= q_pos_hi);
+                bool v0_lo, v1_lo, v0_hi, v1_hi;
+                if constexpr (IS_TREE) {
+                    const bool in0   = (tk0 < tile_n);
+                    const bool in1   = (tk1 < tile_n);
+                    const bool hist0 = (p0 < anchor_pos);
+                    const bool hist1 = (p1 < anchor_pos);
+                    const uint32_t j0 = static_cast<uint32_t>(p0 - anchor_pos);
+                    const uint32_t j1 = static_cast<uint32_t>(p1 - anchor_pos);
+                    const uint32_t bit0 = (in0 && !hist0 && j0 < 32u) ? (1u << j0) : 0u;
+                    const uint32_t bit1 = (in1 && !hist1 && j1 < 32u) ? (1u << j1) : 0u;
+                    v0_lo = in0 && (hist0 || ((q_anc_lo & bit0) != 0u));
+                    v1_lo = in1 && (hist1 || ((q_anc_lo & bit1) != 0u));
+                    v0_hi = in0 && (hist0 || ((q_anc_hi & bit0) != 0u));
+                    v1_hi = in1 && (hist1 || ((q_anc_hi & bit1) != 0u));
+                } else {
+                    v0_lo = (tk0 < tile_n) && (p0 <= q_pos_lo);
+                    v1_lo = (tk1 < tile_n) && (p1 <= q_pos_lo);
+                    v0_hi = (tk0 < tile_n) && (p0 <= q_pos_hi);
+                    v1_hi = (tk1 < tile_n) && (p1 <= q_pos_hi);
+                }
                 s[nt][0] = v0_lo ? (s[nt][0] * scale_log2e) : -1e30f;
                 s[nt][1] = v1_lo ? (s[nt][1] * scale_log2e) : -1e30f;
                 s[nt][2] = v0_hi ? (s[nt][2] * scale_log2e) : -1e30f;
@@ -3730,13 +3778,13 @@ void dense_global_prefill_m4_bf16_kernel(
 //   - Both read `part_m` in log2 units, use `ex2_approx_f32`, `compute_eff_splits` early stop,
 //     optional `wht128_warp_4` (`INVERSE_H128`), and optional `* sigmoid(Gate)`.
 // ============================================================================
-template <bool INVERSE_H128>
+template <bool INVERSE_H128, bool IS_TREE = false>
 static __global__ __launch_bounds__(128, 6)
 void dense_global_m3_reduce_gate_fast_kernel(
     const float*         __restrict__ part_m,   // [T, Hq, S_SPLITS] (log2!)
     const float*         __restrict__ part_l,   // [T, Hq, S_SPLITS]
     const float*         __restrict__ part_o,   // [T, Hq, S_SPLITS, 128]
-    const int32_t*       __restrict__ pos_ids,  // [T]
+    const int32_t*       __restrict__ pos_ids,  // [T] (or [1] d_anchor_pos when IS_TREE)
     const __nv_bfloat16* __restrict__ Gate,     // nullable; [T, gate_row_stride]
     __nv_bfloat16*       __restrict__ Out,      // [T, Hq, 128]
     int T, int Hq, int S_SPLITS, int min_blks_per_split, int gate_row_stride
@@ -3757,7 +3805,7 @@ void dense_global_m3_reduce_gate_fast_kernel(
 
     pdl_wait();
 
-    const int max_causal_len = __ldg(pos_ids + T - 1) + 1;
+    const int max_causal_len = IS_TREE ? (__ldg(pos_ids) + T) : (__ldg(pos_ids + T - 1) + 1);
     const int eff_sp = compute_eff_splits(max_causal_len, S_SPLITS, min_blks_per_split);
 
     const size_t base_ml = (static_cast<size_t>(t) * Hq + hq) * S_SPLITS;
@@ -3840,13 +3888,13 @@ void dense_global_m3_reduce_gate_fast_kernel(
     }
 }
 
-template <bool INVERSE_H128>
+template <bool INVERSE_H128, bool IS_TREE = false>
 static __global__ __launch_bounds__(128, 6)
 void dense_global_m3_reduce_gate_multi_kernel(
     const float*         __restrict__ part_m,   // [T, Hq, S_SPLITS] (log2!)
     const float*         __restrict__ part_l,   // [T, Hq, S_SPLITS]
     const float*         __restrict__ part_o,   // [T, Hq, S_SPLITS, 128]
-    const int32_t*       __restrict__ pos_ids,  // [T]
+    const int32_t*       __restrict__ pos_ids,  // [T] (or [1] d_anchor_pos when IS_TREE)
     const __nv_bfloat16* __restrict__ Gate,     // nullable; [T, gate_row_stride]
     __nv_bfloat16*       __restrict__ Out,      // [T, Hq, 128]
     int T, int Hq, int S_SPLITS, int min_blks_per_split, int gate_row_stride
@@ -3860,7 +3908,7 @@ void dense_global_m3_reduce_gate_multi_kernel(
 
     pdl_wait();
 
-    const int max_causal_len = __ldg(pos_ids + T - 1) + 1;
+    const int max_causal_len = IS_TREE ? (__ldg(pos_ids) + T) : (__ldg(pos_ids + T - 1) + 1);
     const int eff_sp = compute_eff_splits(max_causal_len, S_SPLITS, min_blks_per_split);
 
     const size_t base_ml = (static_cast<size_t>(t) * Hq + hq) * S_SPLITS;
@@ -3911,7 +3959,7 @@ void dense_global_m3_reduce_gate_multi_kernel(
     *reinterpret_cast<uint2*>(Out + (static_cast<size_t>(t) * Hq + hq) * D + lane * 4) = out_raw;
 }
 
-template <bool INVERSE_H128>
+template <bool INVERSE_H128, bool IS_TREE = false>
 inline void launch_reduce_gate(
     const ScratchViews& sv, const int32_t* pos_ids, const __nv_bfloat16* Gate, __nv_bfloat16* Out,
     int T, int Hq, int S_SPLITS, int min_blks_per_split, int gate_row_stride,
@@ -3920,16 +3968,275 @@ inline void launch_reduce_gate(
     if (T <= 4 && S_SPLITS >= 16) {
         launch_with_optional_pdl(
             use_pdl, dim3(Hq, T), dim3(128), 0, stream,
-            dense_global_m3_reduce_gate_fast_kernel<INVERSE_H128>,
+            dense_global_m3_reduce_gate_fast_kernel<INVERSE_H128, IS_TREE>,
             sv.part_m, sv.part_l, sv.part_o, pos_ids, Gate, Out,
             T, Hq, S_SPLITS, min_blks_per_split, gate_row_stride);
     } else {
         launch_with_optional_pdl(
             use_pdl, dim3((Hq + 3) / 4, T), dim3(128), 0, stream,
-            dense_global_m3_reduce_gate_multi_kernel<INVERSE_H128>,
+            dense_global_m3_reduce_gate_multi_kernel<INVERSE_H128, IS_TREE>,
             sv.part_m, sv.part_l, sv.part_o, pos_ids, Gate, Out,
             T, Hq, S_SPLITS, min_blks_per_split, gate_row_stride);
     }
+}
+
+// ============================================================================
+// KERNEL 6 (Wave M5): 1-Launch 13-Layer PDL Ascending Global KV Compaction
+//   - grid = (n_global_layers, Hkv), block = (256) (8 warps per (layer, hkv), 136 B SMEM!)
+//   - 2-Pass Register-Staged Parallel Compaction:
+//       Pass 1: all active warps read `slot(P + win_path[k])` into registers in parallel
+//               (skipping `win_path[k] <= k`, hoisted page_table lookup!).
+//       `__syncthreads()` — guarantees ALL source slots are read before ANY destination is written.
+//       Pass 2: all active warps write `slot(P + k)` in parallel.
+//   - 100% race-free in-place across ALL 3 exact 4-tok block layouts (`BF16`, `K8V8`,
+//     `K4V4`), even when `src_slot` and `dst_slot` share the same 4-token block or
+//     cross a 512-token page boundary, with 64-bit `size_t` addressing up to >= 1M ctx.
+// ============================================================================
+template <int KV_MODE>
+static __global__ __launch_bounds__(256, 2)
+void dense_global_compact_tree_all_layers_kernel(
+    __nv_bfloat16* const* __restrict__ K_pages_bf16_ptrs, // [n_global_layers] (KV_MODE == 0)
+    __nv_bfloat16* const* __restrict__ V_pages_bf16_ptrs, // [n_global_layers] (KV_MODE == 0)
+    uint32_t* const*      __restrict__ KV_pages_q_ptrs,   // [n_global_layers] (KV_MODE == 1 or 2)
+    float* const*         __restrict__ KV_pages_sc_ptrs,  // [n_global_layers] (KV_MODE == 1 or 2)
+    const int32_t*        __restrict__ page_table,        // [max_pages]
+    const int32_t*        __restrict__ d_anchor_pos,      // optional [1] pre-commit anchor_pos P
+    const int32_t*        __restrict__ d_n_commit,        // optional [1] n_commit in [0..32]
+    const int32_t*        __restrict__ d_win_path,        // [n_commit] win_path[k] >= k
+    int n_global_layers, int Hkv,
+    int host_anchor_pos, int host_n_commit
+) {
+    constexpr int D = kHeadDim;
+    const int layer = static_cast<int>(blockIdx.x);
+    const int hkv   = static_cast<int>(blockIdx.y);
+    const int tid   = static_cast<int>(threadIdx.x); // 0..255
+    const int wp    = tid >> 5;                      // 0..7
+    const int lane  = tid & 31;                      // 0..31
+    if (layer >= n_global_layers || hkv >= Hkv) return;
+
+    pdl_wait();
+
+    int nc = (d_n_commit != nullptr) ? __ldg(d_n_commit) : host_n_commit;
+    if (nc > 32) nc = 32;
+    const int P = (d_anchor_pos != nullptr) ? __ldg(d_anchor_pos) : host_anchor_pos;
+    if (nc <= 0 || P < 0) {
+        pdl_trigger();
+        return;
+    }
+
+    __shared__ alignas(16) int32_t sh_win[32];
+    __shared__ int32_t sh_pg[2];
+    const int base_pg_idx = P >> 9;
+
+    if (tid < 32) {
+        const int32_t w = (tid < nc) ? __ldg(d_win_path + tid) : 0;
+        if (tid < nc) sh_win[tid] = w;
+        int32_t max_w = w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            max_w = max(max_w, __shfl_xor_sync(0xffffffffu, max_w, off));
+        }
+        if (tid == 0) {
+            const int pg0 = __ldg(page_table + base_pg_idx);
+            const int pg1 = (((P & 511) + max_w) >= 512) ? __ldg(page_table + base_pg_idx + 1) : pg0;
+            sh_pg[0] = pg0;
+            sh_pg[1] = pg1;
+        }
+    }
+    __syncthreads();
+
+    const int pg0 = sh_pg[0];
+    const int pg1 = sh_pg[1];
+    auto lookup_pg = [&](int pos) -> int {
+        const int pi = pos >> 9;
+        if (pi == base_pg_idx) return pg0;
+        if (pi == base_pg_idx + 1) return pg1;
+        return __ldg(page_table + pi);
+    };
+
+    const int n_passes = (nc + 7) >> 3; // 1 for nc<=8, 2 for nc<=16, <=4 for nc<=32
+
+    if constexpr (KV_MODE == kKvModeBf16) {
+        __nv_bfloat16* K_base = K_pages_bf16_ptrs[layer];
+        __nv_bfloat16* V_base = V_pages_bf16_ptrs[layer];
+        if (!K_base || !V_base) {
+            pdl_trigger();
+            return;
+        }
+        const bool is_v = (lane >= 16);
+        const int  c16  = lane & 15; // 16 x uint4 = 256 B = 128 BF16
+        __nv_bfloat16* kv_base = is_v ? V_base : K_base;
+
+        uint4 buf[4];
+        size_t dst_offs[4];
+        bool active[4];
+
+        // Pass 1: parallel read of all winning source slots
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            active[r] = false;
+            if (r >= n_passes) continue;
+            const int k = wp + r * 8;
+            if (k >= nc) continue;
+            const int wk = sh_win[k];
+            if (wk <= k) continue;
+            const int src_pos = P + wk;
+            const int dst_pos = P + k;
+            const int src_pg  = lookup_pg(src_pos);
+            const int dst_pg  = lookup_pg(dst_pos);
+            const size_t src_off = (((static_cast<size_t>(src_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 512ULL) + static_cast<size_t>(src_pos & 511)) * static_cast<size_t>(D);
+            dst_offs[r]          = (((static_cast<size_t>(dst_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 512ULL) + static_cast<size_t>(dst_pos & 511)) * static_cast<size_t>(D);
+            buf[r] = reinterpret_cast<const uint4*>(kv_base + src_off)[c16];
+            active[r] = true;
+        }
+        __syncthreads();
+
+        // Pass 2: parallel write to compacted destination slots
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (!active[r]) continue;
+            reinterpret_cast<uint4*>(kv_base + dst_offs[r])[c16] = buf[r];
+        }
+    } else if constexpr (KV_MODE == kKvModeK8V8) {
+        uint32_t* KV_q  = KV_pages_q_ptrs[layer];
+        float*    KV_sc = KV_pages_sc_ptrs[layer];
+        if (!KV_q || !KV_sc) {
+            pdl_trigger();
+            return;
+        }
+
+        uint32_t k_buf[4];
+        uint32_t v_pack[4];
+        float    ksc_buf[4];
+        float    vsc_buf[4];
+        size_t   dst_blks[4];
+        int      dst_lanes[4];
+        bool     active[4];
+
+        // Pass 1: parallel read of all winning source slots (K + 4 strided V bytes + scales)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            active[r] = false;
+            if (r >= n_passes) continue;
+            const int k = wp + r * 8;
+            if (k >= nc) continue;
+            const int wk = sh_win[k];
+            if (wk <= k) continue;
+            const int src_pos  = P + wk;
+            const int dst_pos  = P + k;
+            const int src_pg   = lookup_pg(src_pos);
+            const int dst_pg   = lookup_pg(dst_pos);
+            const int src_slot = src_pos & 511;
+            const int dst_slot = dst_pos & 511;
+            const int src_lane = src_slot & 3;
+            const size_t src_blk_idx = (static_cast<size_t>(src_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 128ULL + static_cast<size_t>(src_slot >> 2);
+            dst_blks[r]  = (static_cast<size_t>(dst_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 128ULL + static_cast<size_t>(dst_slot >> 2);
+            dst_lanes[r] = dst_slot & 3;
+
+            const uint32_t* src_u32 = KV_q + src_blk_idx * 256ULL;
+            k_buf[r] = src_u32[src_lane * 32 + lane];
+            const uint8_t* src_v = reinterpret_cast<const uint8_t*>(src_u32 + 128);
+            const uint32_t v0 = src_v[(lane +  0) * 4 + src_lane];
+            const uint32_t v1 = src_v[(lane + 32) * 4 + src_lane];
+            const uint32_t v2 = src_v[(lane + 64) * 4 + src_lane];
+            const uint32_t v3 = src_v[(lane + 96) * 4 + src_lane];
+            v_pack[r] = v0 | (v1 << 8) | (v2 << 16) | (v3 << 24);
+            if (lane == 0) {
+                ksc_buf[r] = KV_sc[src_blk_idx * 8ULL + src_lane];
+                vsc_buf[r] = KV_sc[src_blk_idx * 8ULL + 4ULL + src_lane];
+            }
+            active[r] = true;
+        }
+        __syncthreads();
+
+        // Pass 2: parallel write to compacted destination slots (every thread writes distinct byte offsets!)
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (!active[r]) continue;
+            const size_t dst_blk_idx = dst_blks[r];
+            const int    dst_lane    = dst_lanes[r];
+            uint32_t* dst_u32 = KV_q + dst_blk_idx * 256ULL;
+            dst_u32[dst_lane * 32 + lane] = k_buf[r];
+            uint8_t* dst_v = reinterpret_cast<uint8_t*>(dst_u32 + 128);
+            const uint32_t vp = v_pack[r];
+            dst_v[(lane +  0) * 4 + dst_lane] = static_cast<uint8_t>(vp & 0xFFu);
+            dst_v[(lane + 32) * 4 + dst_lane] = static_cast<uint8_t>((vp >> 8) & 0xFFu);
+            dst_v[(lane + 64) * 4 + dst_lane] = static_cast<uint8_t>((vp >> 16) & 0xFFu);
+            dst_v[(lane + 96) * 4 + dst_lane] = static_cast<uint8_t>((vp >> 24) & 0xFFu);
+            if (lane == 0) {
+                KV_sc[dst_blk_idx * 8ULL + dst_lane]        = ksc_buf[r];
+                KV_sc[dst_blk_idx * 8ULL + 4ULL + dst_lane] = vsc_buf[r];
+            }
+        }
+    } else {
+        // KV_MODE == kKvModeK4V4 (64B K = 4 x uint4, 64B V = 4 x uint4, 2 x FP32 scales — all 10 lanes parallel!)
+        uint32_t* KV_q  = KV_pages_q_ptrs[layer];
+        float*    KV_sc = KV_pages_sc_ptrs[layer];
+        if (!KV_q || !KV_sc) {
+            pdl_trigger();
+            return;
+        }
+
+        uint4  kv_u4[4];
+        float  sc_val[4];
+        size_t dst_blks[4];
+        int    dst_lanes[4];
+        bool   active[4];
+
+        // Pass 1: lanes 0..3 read K (uint4), lanes 4..7 read V (uint4), lane 8 reads K_sc, lane 9 reads V_sc!
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            active[r] = false;
+            if (r >= n_passes) continue;
+            const int k = wp + r * 8;
+            if (k >= nc) continue;
+            const int wk = sh_win[k];
+            if (wk <= k) continue;
+            const int src_pos  = P + wk;
+            const int dst_pos  = P + k;
+            const int src_pg   = lookup_pg(src_pos);
+            const int dst_pg   = lookup_pg(dst_pos);
+            const int src_slot = src_pos & 511;
+            const int dst_slot = dst_pos & 511;
+            const int src_lane = src_slot & 3;
+            const size_t src_blk_idx = (static_cast<size_t>(src_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 128ULL + static_cast<size_t>(src_slot >> 2);
+            dst_blks[r]  = (static_cast<size_t>(dst_pg) * static_cast<size_t>(Hkv) + static_cast<size_t>(hkv)) * 128ULL + static_cast<size_t>(dst_slot >> 2);
+            dst_lanes[r] = dst_slot & 3;
+
+            const uint4* src_u4 = reinterpret_cast<const uint4*>(KV_q + src_blk_idx * 128ULL);
+            if (lane < 4) {
+                kv_u4[r] = src_u4[src_lane * 4 + lane];
+            } else if (lane < 8) {
+                kv_u4[r] = src_u4[16 + src_lane * 4 + (lane - 4)];
+            } else if (lane == 8) {
+                sc_val[r] = KV_sc[src_blk_idx * 8ULL + src_lane];
+            } else if (lane == 9) {
+                sc_val[r] = KV_sc[src_blk_idx * 8ULL + 4ULL + src_lane];
+            }
+            active[r] = true;
+        }
+        __syncthreads();
+
+        // Pass 2: parallel write of K, V, K_sc, V_sc!
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (!active[r]) continue;
+            const size_t dst_blk_idx = dst_blks[r];
+            const int    dst_lane    = dst_lanes[r];
+            uint4* dst_u4 = reinterpret_cast<uint4*>(KV_q + dst_blk_idx * 128ULL);
+            if (lane < 4) {
+                dst_u4[dst_lane * 4 + lane] = kv_u4[r];
+            } else if (lane < 8) {
+                dst_u4[16 + dst_lane * 4 + (lane - 4)] = kv_u4[r];
+            } else if (lane == 8) {
+                KV_sc[dst_blk_idx * 8ULL + dst_lane] = sc_val[r];
+            } else if (lane == 9) {
+                KV_sc[dst_blk_idx * 8ULL + 4ULL + dst_lane] = sc_val[r];
+            }
+        }
+    }
+
+    pdl_trigger();
 }
 
 // Wave-aligned split selector on RTX 5090 (170 SMs):
@@ -4045,6 +4352,75 @@ inline bool launch_decode_impl(
             nullptr, sv.part_m, sv.part_l, sv.part_o,
             T, Hq, Hkv, S, min_blks, g_stride, scale);
         launch_reduce_gate<kInvH128>(sv, pos_ids, Gate, Out, T, Hq, S, min_blks, g_stride, use_pdl, stream);
+    }
+    return true;
+}
+
+template <int KV_MODE>
+inline bool launch_decode_tree_impl(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* Gate,
+    const __nv_bfloat16* K_pages_bf16,
+    const __nv_bfloat16* V_pages_bf16,
+    const uint32_t*      KV_pages_q,
+    const float*         KV_pages_sc,
+    const int32_t*       page_table,
+    const int32_t*       d_anchor_pos,
+    const uint32_t*      d_ancestor_mask,
+    __nv_bfloat16*       Out,
+    int T, int Hq, int Hkv, float scale,
+    int max_splits,
+    void* m3_scratch, size_t m3_scratch_bytes,
+    cudaStream_t stream,
+    int gate_row_stride
+) noexcept {
+    if (!optc_use_muse_global_m3()) return false;
+    if (T <= 0 || T > 32 || Hq <= 0 || Hkv <= 0 || (Hq % Hkv) != 0) return false;
+    if (!Q || !page_table || !d_anchor_pos || !d_ancestor_mask || !Out) return false;
+    if constexpr (KV_MODE == kKvModeBf16) {
+        if (!K_pages_bf16 || !V_pages_bf16) return false;
+    } else {
+        if (!KV_pages_q || !KV_pages_sc) return false;
+    }
+    if (!m3_scratch || max_splits <= 0) return false;
+
+    const int s_fit = max_splits_fitting_scratch(T, Hq, m3_scratch_bytes);
+    if (s_fit < 1) return false;
+
+    const int gqa = Hq / Hkv;
+    const int total_q = T * gqa;
+    const int g_stride = (gate_row_stride > 0) ? gate_row_stride : (Hq * kHeadDim);
+    const bool use_pdl = optc_muse_global_m3_pdl();
+    constexpr bool kInvH128 = (KV_MODE == kKvModeK4V4);
+    const int min_blks = 16; // 1 BKV=64 tile per split minimum
+
+    if constexpr (KV_MODE == kKvModeBf16) {
+        const int q_blks = (total_q + 63) / 64;
+        const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 340);
+        const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
+        dense_global_m3_bf16_kernel<4, true, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
+            Q, nullptr, K_pages_bf16, V_pages_bf16, page_table, nullptr,
+            nullptr, sv.part_m, sv.part_l, sv.part_o,
+            T, Hq, Hkv, S, min_blks, g_stride, scale, d_anchor_pos, d_ancestor_mask);
+        launch_reduce_gate<false, true>(sv, d_anchor_pos, Gate, Out, T, Hq, S, min_blks, g_stride, use_pdl, stream);
+    } else if (total_q <= 64) {
+        const int q_blks = (total_q + 63) / 64;
+        const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 340);
+        const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
+        dense_global_m3_i8_kernel<KV_MODE, 4, true, true><<<dim3(q_blks, S, Hkv), dim3(128), 0, stream>>>(
+            Q, nullptr, KV_pages_q, KV_pages_sc, page_table, nullptr,
+            nullptr, sv.part_m, sv.part_l, sv.part_o,
+            T, Hq, Hkv, S, min_blks, g_stride, scale, d_anchor_pos, d_ancestor_mask);
+        launch_reduce_gate<kInvH128, true>(sv, d_anchor_pos, Gate, Out, T, Hq, S, min_blks, g_stride, use_pdl, stream);
+    } else {
+        const int q_blks = (total_q + 127) / 128;
+        const int S = choose_split_count(q_blks * Hkv, max_splits, s_fit, 170);
+        const ScratchViews sv = bind_scratch(m3_scratch, T, Hq, S);
+        dense_global_m3_i8_kernel<KV_MODE, 8, true, true><<<dim3(q_blks, S, Hkv), dim3(256), 0, stream>>>(
+            Q, nullptr, KV_pages_q, KV_pages_sc, page_table, nullptr,
+            nullptr, sv.part_m, sv.part_l, sv.part_o,
+            T, Hq, Hkv, S, min_blks, g_stride, scale, d_anchor_pos, d_ancestor_mask);
+        launch_reduce_gate<kInvH128, true>(sv, d_anchor_pos, Gate, Out, T, Hq, S, min_blks, g_stride, use_pdl, stream);
     }
     return true;
 }
@@ -4312,7 +4688,7 @@ inline size_t dense_global_m3_scratch_bytes(int max_T, int Hq, int max_splits) n
     const size_t eff_t   = static_cast<size_t>((max_T > 256) ? 256 : max_T);
     const size_t eff_sp  = static_cast<size_t>((max_splits > 256) ? 256 : max_splits);
     const size_t prod    = eff_t * eff_sp;
-    const size_t min_ts  = (eff_t * 4ULL > 1536ULL) ? (eff_t * 4ULL) : 1536ULL;
+    const size_t min_ts  = (eff_t * 4ULL > 2048ULL) ? (eff_t * 4ULL) : 2048ULL;
     const size_t cap_ts  = (eff_sp > min_ts) ? eff_sp : min_ts;
     const size_t max_ts  = (prod < cap_ts) ? prod : cap_ts;
     return dense_global_m3_detail::scratch_bytes_for_ts(max_ts, Hq);
@@ -4436,6 +4812,119 @@ inline bool launch_dense_global_prefill_m3_bf16(
         Q, Gate, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
         page_table, pos_ids, Out, T, Hq, Hkv, scale,
         max_splits, m3_scratch, m3_scratch_bytes, stream, gate_row_stride);
+}
+
+// ============================================================================
+// Public Wave M5 Global Tree-Decode Attention & 1-Launch 13L Compaction API
+// ============================================================================
+inline bool launch_dense_global_decode_tree_m3_k8v8(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* Gate,
+    const uint32_t*      KV_pages_k8v8,
+    const float*         KV_pages_sc,
+    const int32_t*       page_table,
+    const int32_t*       d_anchor_pos,
+    const uint32_t*      d_ancestor_mask,
+    __nv_bfloat16*       Out,
+    int T, int Hq, int Hkv, float scale,
+    int max_splits,
+    void* m3_scratch, size_t m3_scratch_bytes,
+    cudaStream_t stream = nullptr,
+    int gate_row_stride = 0
+) noexcept {
+    return dense_global_m3_detail::launch_decode_tree_impl<dense_global_m3_detail::kKvModeK8V8>(
+        Q, Gate, nullptr, nullptr, KV_pages_k8v8, KV_pages_sc,
+        page_table, d_anchor_pos, d_ancestor_mask, Out, T, Hq, Hkv, scale,
+        max_splits, m3_scratch, m3_scratch_bytes, stream, gate_row_stride);
+}
+
+inline bool launch_dense_global_decode_tree_m3_k4v4(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* Gate,
+    const uint32_t*      KV_pages_k4v4,
+    const float*         KV_pages_sc,
+    const int32_t*       page_table,
+    const int32_t*       d_anchor_pos,
+    const uint32_t*      d_ancestor_mask,
+    __nv_bfloat16*       Out,
+    int T, int Hq, int Hkv, float scale,
+    int max_splits,
+    void* m3_scratch, size_t m3_scratch_bytes,
+    cudaStream_t stream = nullptr,
+    int gate_row_stride = 0
+) noexcept {
+    return dense_global_m3_detail::launch_decode_tree_impl<dense_global_m3_detail::kKvModeK4V4>(
+        Q, Gate, nullptr, nullptr, KV_pages_k4v4, KV_pages_sc,
+        page_table, d_anchor_pos, d_ancestor_mask, Out, T, Hq, Hkv, scale,
+        max_splits, m3_scratch, m3_scratch_bytes, stream, gate_row_stride);
+}
+
+inline bool launch_dense_global_decode_tree_m3_bf16(
+    const __nv_bfloat16* Q,
+    const __nv_bfloat16* Gate,
+    const __nv_bfloat16* K_pages_bf16,
+    const __nv_bfloat16* V_pages_bf16,
+    const int32_t*       page_table,
+    const int32_t*       d_anchor_pos,
+    const uint32_t*      d_ancestor_mask,
+    __nv_bfloat16*       Out,
+    int T, int Hq, int Hkv, float scale,
+    int max_splits,
+    void* m3_scratch, size_t m3_scratch_bytes,
+    cudaStream_t stream = nullptr,
+    int gate_row_stride = 0
+) noexcept {
+    return dense_global_m3_detail::launch_decode_tree_impl<dense_global_m3_detail::kKvModeBf16>(
+        Q, Gate, K_pages_bf16, V_pages_bf16, nullptr, nullptr,
+        page_table, d_anchor_pos, d_ancestor_mask, Out, T, Hq, Hkv, scale,
+        max_splits, m3_scratch, m3_scratch_bytes, stream, gate_row_stride);
+}
+
+inline void launch_dense_global_compact_tree_all_layers(
+    __nv_bfloat16* const* K_pages_bf16_ptrs, // [n_global_layers] device ptrs (kv_mode == 0)
+    __nv_bfloat16* const* V_pages_bf16_ptrs, // [n_global_layers] device ptrs (kv_mode == 0)
+    uint32_t* const*      KV_pages_q_ptrs,   // [n_global_layers] device ptrs (kv_mode == 1 or 2)
+    float* const*         KV_pages_sc_ptrs,  // [n_global_layers] device ptrs (kv_mode == 1 or 2)
+    const int32_t*        page_table,        // [max_pages] device logical->physical page map
+    const int32_t*        d_anchor_pos,      // optional [1] device pre-commit anchor_pos P
+    const int32_t*        d_n_commit,        // optional [1] device n_commit in [0..32]
+    const int32_t*        d_win_path,        // [n_commit] device win_path[k] >= k
+    int n_global_layers,
+    int Hkv,
+    int kv_mode,                             // 0 = BF16, 1 = K8V8, 2 = K4V4
+    cudaStream_t stream = nullptr,
+    int host_anchor_pos = 0,
+    int host_n_commit = 0
+) noexcept {
+    if (n_global_layers <= 0 || Hkv <= 0 || !page_table || !d_win_path) return;
+    const bool use_pdl = optc_muse_global_m3_pdl();
+    const dim3 grid(static_cast<unsigned int>(n_global_layers), static_cast<unsigned int>(Hkv), 1u);
+    const dim3 block(256u, 1u, 1u);
+    if (kv_mode == dense_global_m3_detail::kKvModeBf16) {
+        if (!K_pages_bf16_ptrs || !V_pages_bf16_ptrs) return;
+        dense_global_m3_detail::launch_with_optional_pdl(
+            use_pdl, grid, block, 0, stream,
+            dense_global_m3_detail::dense_global_compact_tree_all_layers_kernel<dense_global_m3_detail::kKvModeBf16>,
+            K_pages_bf16_ptrs, V_pages_bf16_ptrs, nullptr, nullptr,
+            page_table, d_anchor_pos, d_n_commit, d_win_path,
+            n_global_layers, Hkv, host_anchor_pos, host_n_commit);
+    } else if (kv_mode == dense_global_m3_detail::kKvModeK8V8) {
+        if (!KV_pages_q_ptrs || !KV_pages_sc_ptrs) return;
+        dense_global_m3_detail::launch_with_optional_pdl(
+            use_pdl, grid, block, 0, stream,
+            dense_global_m3_detail::dense_global_compact_tree_all_layers_kernel<dense_global_m3_detail::kKvModeK8V8>,
+            nullptr, nullptr, KV_pages_q_ptrs, KV_pages_sc_ptrs,
+            page_table, d_anchor_pos, d_n_commit, d_win_path,
+            n_global_layers, Hkv, host_anchor_pos, host_n_commit);
+    } else if (kv_mode == dense_global_m3_detail::kKvModeK4V4) {
+        if (!KV_pages_q_ptrs || !KV_pages_sc_ptrs) return;
+        dense_global_m3_detail::launch_with_optional_pdl(
+            use_pdl, grid, block, 0, stream,
+            dense_global_m3_detail::dense_global_compact_tree_all_layers_kernel<dense_global_m3_detail::kKvModeK4V4>,
+            nullptr, nullptr, KV_pages_q_ptrs, KV_pages_sc_ptrs,
+            page_table, d_anchor_pos, d_n_commit, d_win_path,
+            n_global_layers, Hkv, host_anchor_pos, host_n_commit);
+    }
 }
 
 } // namespace optc::kernels
