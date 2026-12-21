@@ -3393,11 +3393,8 @@ private:
             ? std::max(dflash_cfg_.block_size, B_verify_cfg)
             : 16;
         const int sam_cap = sam_enabled_ ? (sam_max_k_ + 1) : 0;
-        const bool need_gdp_commit = (n_gdp_layers_ > 0) &&
-            ((drafter_enabled_ && use_tree_dflash_) || sam_enabled_);
-        const int gdp_commit_cap = need_gdp_commit
-            ? std::max((drafter_enabled_ && use_tree_dflash_) ? B_verify_cfg : 0, sam_cap)
-            : 0;
+        const bool need_tree_gdp_commit = (n_gdp_layers_ > 0) && drafter_enabled_ && use_tree_dflash_;
+        const bool need_sam_gdp_commit  = (n_gdp_layers_ > 0) && sam_enabled_;
         const size_t kv_slots = static_cast<size_t>(num_kv_pages_) * kernels::nemochonk::kKvPageSize;
 
         // Compute exact runtime VRAM budget for a given `pf_chunk`, auto-shrinking `prefill_chunk_`
@@ -3428,9 +3425,13 @@ private:
                 if (drafter_enabled_ && use_tree_dflash_) {
                     add_sz(kernels::nemochonk::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_));
                 }
-                if (need_gdp_commit) {
+                if (need_tree_gdp_commit) {
                     add_sz(kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
-                        n_gdp_layers_, gdp_commit_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_));
+                        n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_));
+                }
+                if (need_sam_gdp_commit) {
+                    add_sz(kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+                        n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_));
                 }
                 if (drafter_enabled_ && !use_tree_dflash_) {
                     add_sz(static_cast<size_t>(n_gdp_layers_) * sizeof(float*));
@@ -3681,12 +3682,12 @@ private:
                 const size_t fork_bytes = kernels::nemochonk::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_);
                 d_gdp_fork_stack_ = reinterpret_cast<float*>(runtime_arena_->alloc(fork_bytes));
             }
-            if (need_gdp_commit) {
+            if (need_tree_gdp_commit) {
                 const size_t cc_bytes = kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
-                    n_gdp_layers_, gdp_commit_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
+                    n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
                 d_gdp_commit_cache_raw_ = runtime_arena_->alloc(cc_bytes);
                 gdp_commit_cache_ = kernels::nemochonk::gdp_tree_bind_commit_cache<float, __nv_bfloat16>(
-                    d_gdp_commit_cache_raw_, n_gdp_layers_, gdp_commit_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
+                    d_gdp_commit_cache_raw_, n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
             }
             if (drafter_enabled_ && !use_tree_dflash_) {
                 d_gdp_S_snap_ptrs_    = runtime_arena_->alloc_typed<float*>(static_cast<size_t>(n_gdp_layers_));
@@ -3958,6 +3959,16 @@ private:
                     dflash_ingest_tree_desc_.rings.apply_rope[l] = DL.apply_rope ? 1u : 0u;
                 }
             }
+        }
+
+        // Place SAM 64-slot GDP commit cache at the VERY END of runtime_arena_ so Tree-DFlash2 B=8's
+        // 9.6 MiB `gdp_commit_cache_` stays 100% L2-hot and bit-identical to `--no-sam`!
+        if (need_sam_gdp_commit) {
+            const size_t sam_cc_bytes = kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+                n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
+            d_gdp_sam_commit_cache_raw_ = runtime_arena_->alloc(sam_cc_bytes);
+            gdp_sam_commit_cache_ = kernels::nemochonk::gdp_tree_bind_commit_cache<float, __nv_bfloat16>(
+                d_gdp_sam_commit_cache_raw_, n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
         }
 
         reset_live_state_locked();
@@ -4364,7 +4375,7 @@ private:
                     gdp_causal_conv1d_silu_sam_ro<__half, __nv_bfloat16, __nv_bfloat16, float>(
                         d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
                         L.conv1d_w, nullptr,
-                        gs.conv_live, gdp_commit_cache_.conv_layer(L.gdp_idx),
+                        gs.conv_live, gdp_sam_commit_cache_.conv_layer(L.gdp_idx),
                         d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                         T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
 
@@ -4373,9 +4384,9 @@ private:
                         d_gdp_z_, d_gdp_b_, d_gdp_a_,
                         L.A_log, L.dt_bias, L.o_norm_w,
                         gs.S_live,
-                        gdp_commit_cache_.k_layer(L.gdp_idx),
-                        gdp_commit_cache_.v_layer(L.gdp_idx),
-                        gdp_commit_cache_.bd_layer(L.gdp_idx),
+                        gdp_sam_commit_cache_.k_layer(L.gdp_idx),
+                        gdp_sam_commit_cache_.v_layer(L.gdp_idx),
+                        gdp_sam_commit_cache_.bd_layer(L.gdp_idx),
                         d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
                 } else {
                     __nv_bfloat16* conv_snap = is_spec_verify ? gs.conv_snap : nullptr;
@@ -5605,7 +5616,7 @@ private:
         if (n_gdp_layers_ > 0) {
             kernels::nemochonk::gdp_commit_linear_all_layers<float, __nv_bfloat16>(
                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
-                gdp_commit_cache_, nullptr, n_commit, st_main_);
+                gdp_sam_commit_cache_, nullptr, n_commit, st_main_);
         }
         // Sync DFlash-2 5L context KV rings with ONLY `n_commit` accepted taps (`d_pos_ids_[0..n_commit-1]` is intact!)
         if (drafter_enabled_) {
@@ -6070,7 +6081,7 @@ private:
                         if (n_gdp_layers_ > 0) {
                             kernels::nemochonk::gdp_commit_linear_all_layers<float, __nv_bfloat16>(
                                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
-                                gdp_commit_cache_, nullptr, total, st_main_);
+                                gdp_sam_commit_cache_, nullptr, total, st_main_);
                         }
                         if (drafter_enabled_) {
                             dflash2_ingest_ctx_kv(total, d_pos_ids_, st_main_);
@@ -6466,6 +6477,19 @@ public:
             : 1;
         bool sam_hot = false;
 
+        // Clamp SAM proposals so a prompt-question echo inside `[THINK]` never crosses the
+        // `prompt_n` boundary to propose `[/INST] [THINK] ...` tokens!
+        auto sam_propose_bounded = [&](int32_t* out_buf, int req_max_k, int min_m, SamMatchInfo* info_out) -> int {
+            SamMatchInfo info{};
+            int kp = session_sam_->propose_from_tail(out_buf, req_max_k, min_m, &info);
+            if (kp > 0 && info.match_end_pos >= 0 && info.match_end_pos < prompt_n) {
+                const int prompt_avail = std::max(0, (prompt_n - 2) - info.match_end_pos);
+                kp = std::min(kp, prompt_avail);
+            }
+            if (info_out) *info_out = info;
+            return kp;
+        };
+
         while (client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen && cur_pos_ + 2 < max_ctx_) {
             // Check answer_room wrap trigger before decoding more tokens
             if (in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
@@ -6486,15 +6510,21 @@ public:
             const int chunk_token_cap = std::min({rem_total, rem_before_wrap, max_ctx_ - cur_pos_ - 2});
 
             // Path 0: Phase D Exact Lossless `SAM K=63` Code-Edit Burst Verification!
-            // Under Tree-DFlash2 B=8 (~550 t/s), require `k_prop >= 8` so tiny 2-7 token prose echoes never interrupt SPEC_WHILE!
-            const int sam_min_k_prop = can_use_dflash ? 8 : 2;
+            // Under Tree-DFlash2 B=8 (~466 t/s), require a high-confidence match (`match_len >= 10` & `k_prop >= 12`)
+            // and probe `K<=15` before opening full `K=63` so prose NEVER suffers false `host_cancel` interrupts!
+            const int eff_sam_min_match = (can_use_dflash && !cfg_.sam_min_match_explicit)
+                ? std::max(sam_min_match_, 10) : sam_min_match_;
+            const int sam_min_k_prop = can_use_dflash ? 12 : 2;
             if (sam_active && chunk_token_cap >= sam_min_k_prop + 1) {
-                const int max_k = std::min(sam_max_k_, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
+                int max_k = std::min(sam_max_k_, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
+                if (can_use_dflash && !sam_hot) {
+                    max_k = std::min(max_k, 15); // Fast T=16 probe on first hit; full K=63 once confirmed!
+                }
                 if (max_k >= sam_min_k_prop) {
                     int32_t sam_draft[nemo_sampler::kMaxSamTokens];
                     SamMatchInfo sinfo{};
-                    const int k_prop = session_sam_->propose_from_tail(
-                        sam_draft, max_k, sam_min_match_, &sinfo);
+                    const int k_prop = sam_propose_bounded(
+                        sam_draft, max_k, eff_sam_min_match, &sinfo);
                     if (k_prop >= sam_min_k_prop) {
                         int32_t sam_emitted[nemo_sampler::kMaxSamTokens];
                         int sam_acc = 0;
@@ -6512,7 +6542,7 @@ public:
                             if (!emit_token(next_tok)) break;
                             if (st.completion_tokens >= max_gen) break;
                         }
-                        sam_hot = (n_commit >= (can_use_dflash ? 8 : 4));
+                        sam_hot = (n_commit >= (can_use_dflash ? 10 : 4));
 
                         if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
                             st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
@@ -6594,11 +6624,10 @@ public:
                             h_spec_while_io_->host_cancel = 1;
                         } else if (sam_active && !sam_wakeup && (r_idx + 1 < max_rounds) &&
                                    (max_gen - st.completion_tokens >= sam_min_k_prop + 1)) {
-                            int32_t probe_buf[8];
-                            if (session_sam_->propose_from_tail(probe_buf, sam_min_k_prop, sam_min_match_) >= sam_min_k_prop) {
+                            int32_t probe_buf[16];
+                            if (sam_propose_bounded(probe_buf, sam_min_k_prop, eff_sam_min_match, nullptr) >= sam_min_k_prop) {
                                 h_spec_while_io_->host_cancel = 1;
                                 sam_wakeup = true;
-                                sam_hot    = true;
                             }
                         }
                         r_idx += 1;
@@ -6807,10 +6836,9 @@ public:
                         } else if (sam_active && !sam_wakeup && (s_idx + 1 < steps) &&
                                    (max_gen - st.completion_tokens >= 2)) {
                             int32_t probe_buf[2];
-                            if (session_sam_->propose_from_tail(probe_buf, 2, sam_min_match_) >= 2) {
+                            if (sam_propose_bounded(probe_buf, 2, sam_min_match_, nullptr) >= 2) {
                                 h_while_io_->host_cancel = 1;
                                 sam_wakeup = true;
-                                sam_hot    = true;
                             }
                         }
                         s_idx += 1;
@@ -7534,6 +7562,8 @@ private:
     float*                                                     d_gdp_fork_stack_ = nullptr;
     void*                                                      d_gdp_commit_cache_raw_ = nullptr;
     kernels::nemochonk::GdpTreeCommitCache<float, __nv_bfloat16> gdp_commit_cache_{};
+    void*                                                      d_gdp_sam_commit_cache_raw_ = nullptr;
+    kernels::nemochonk::GdpTreeCommitCache<float, __nv_bfloat16> gdp_sam_commit_cache_{};
     __half**                                                   d_qsa_K_f16_ptrs_ = nullptr;
     __half**                                                   d_qsa_V_f16_ptrs_ = nullptr;
     int8_t**                                                   d_qsa_K_i8_ptrs_ = nullptr;
