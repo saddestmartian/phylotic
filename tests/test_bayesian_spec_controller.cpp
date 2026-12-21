@@ -590,7 +590,106 @@ static void test_step5b_salvage_regressions() {
     const SpecDecision d_after3 = ctrl.select_action(q_burst);
     CHECK(d_after3.action == SpecActionKind::DRAFTER);
 
-    std::printf("[PASS] 7/7 Step 5b salvage regressions (full K=63 SAM_BURST, 0 starvation vs hot DFlash-2, 0 prose false triggers at match_len=8..9, const mid-chunk, obs>=3 backoff)\n");
+    std::printf("[PASS] 7/8 Step 5b salvage regressions (full K=63 SAM_BURST, 0 starvation vs hot DFlash-2, 0 prose false triggers at match_len=8..9, const mid-chunk, obs>=3 backoff)\n");
+}
+
+static void test_cross_request_isolation_and_burst_non_cannibalization() {
+    // Regression suite for Salvage-2:
+    //   (a) Fix A: 5 failed SAM_BURST probes in Request 1 followed by `begin_new_request()` MUST
+    //       preserve learned hardware latency EWMAs while resetting SAM posteriors so Request 2
+    //       immediately selects full `SAM_BURST K=63` without cross-request poisoning!
+    //   (b) Fix B: Warmed `SAM_SHORT` (K<=15) MUST NEVER cannibalize an eligible full `SAM_BURST K=63`
+    //       even under high marginal per-token verify latency (Flash-Next 125B / Qwen4), while
+    //       bounded `avail_k=4..15` continuations still route cleanly to `SAM_SHORT`!
+
+    BayesianSpecConfig cfg;
+    cfg.probe_interval_steps    = 0;
+    cfg.drafter_widths          = {7};
+    cfg.base_verify_ms          = 6.80;
+    cfg.verify_per_tok_ms       = 0.25;
+    cfg.drafter_fixed_ms        = 1.20;
+    cfg.drafter_per_tok_ms      = 0.05;
+    cfg.sam_burst_min_match_len = 6;
+    cfg.sam_strong_match_len    = 6;
+    cfg.sam_short_min_match_len = 6;
+
+    BayesianSpecController ctrl(cfg);
+
+    // Warm DRAFTER + hardware latency EWMAs across Request 1
+    for (int i = 0; i < 20; ++i) {
+        SpecStepOutcome plain_out{SpecActionKind::PLAIN, 0, 0, false, 0, 7.40, nullptr, 0};
+        ctrl.observe_outcome(plain_out);
+        SpecStepOutcome draft_out{SpecActionKind::DRAFTER, 7, 3, false, 0, 8.90, nullptr, 0};
+        ctrl.observe_outcome(draft_out);
+    }
+
+    // (a) Request 1: 5 failed SAM_BURST probes (`acc = 0` / `2/60`) poison SAM_BURST within Request 1
+    SpecStepQuery q_burst{};
+    q_burst.drafter_available    = true;
+    q_burst.drafter_is_tree      = true;
+    q_burst.sam_available        = true;
+    q_burst.sam_available_k      = 63;
+    q_burst.sam_match_len        = 8;
+    q_burst.max_tokens_remaining = 64;
+
+    for (int m = 0; m < 5; ++m) {
+        SpecStepOutcome fail{SpecActionKind::SAM_BURST, 60, (m % 2 == 0) ? 0 : 2, false, 8, 22.0, nullptr, 0};
+        ctrl.observe_outcome(fail);
+    }
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST) == 5);
+    const SpecDecision d_req1_poisoned = ctrl.select_action(q_burst);
+    CHECK(d_req1_poisoned.action == SpecActionKind::DRAFTER);
+
+    // Snapshot learned hardware latency EWMAs BEFORE `begin_new_request()`
+    const double base_ms_before   = ctrl.est_base_verify_ms();
+    const double pertok_ms_before = ctrl.est_verify_per_tok_ms();
+    const double dfix_ms_before   = ctrl.est_drafter_fixed_ms();
+    const double dtok_ms_before   = ctrl.est_drafter_per_tok_ms();
+    CHECK(std::fabs(base_ms_before - cfg.base_verify_ms) > 0.1);
+
+    // Start Request 2!
+    ctrl.begin_new_request();
+
+    // Hardware latency EWMAs MUST be preserved across requests!
+    CHECK(std::fabs(ctrl.est_base_verify_ms()     - base_ms_before)   < 1e-12);
+    CHECK(std::fabs(ctrl.est_verify_per_tok_ms()  - pertok_ms_before) < 1e-12);
+    CHECK(std::fabs(ctrl.est_drafter_fixed_ms()   - dfix_ms_before)   < 1e-12);
+    CHECK(std::fabs(ctrl.est_drafter_per_tok_ms() - dtok_ms_before)   < 1e-12);
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST) == 0);
+
+    // Request 2 MUST immediately select full `SAM_BURST K=63` (zero cross-request poisoning!)
+    const SpecDecision d_req2_clean = ctrl.select_action(q_burst);
+    CHECK(d_req2_clean.action == SpecActionKind::SAM_BURST);
+    CHECK(d_req2_clean.width_k == 63);
+
+    // (b) Run 6 real code-edit SAM_BURST rounds (40/63 accepted, 24 ms each -> high per-tok verify cost + warm SAM_SHORT!)
+    for (int r = 0; r < 6; ++r) {
+        const SpecDecision dr = ctrl.select_action(q_burst);
+        CHECK(dr.action == SpecActionKind::SAM_BURST);
+        CHECK(dr.width_k == 63);
+        SpecStepOutcome ok{SpecActionKind::SAM_BURST, 63, 40, false, 8, 24.0, nullptr, 0};
+        ctrl.observe_outcome(ok);
+    }
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST) == 6);
+
+    // Even after obs_steps >= 3 and warmed SAM_SHORT, `avail_k=63, match_len=8` MUST STILL select FULL `SAM_BURST K=63`!
+    for (int ml : {6, 8, 9, 12, 24}) {
+        SpecStepQuery qb = q_burst;
+        qb.sam_match_len = ml;
+        const SpecDecision d = ctrl.select_action(qb);
+        CHECK(d.action == SpecActionKind::SAM_BURST);
+        CHECK(d.width_k == 63);
+    }
+
+    // Meanwhile, bounded short continuation (`avail_k=12, match_len=8`) routes cleanly to `SAM_SHORT`!
+    SpecStepQuery q_short = q_burst;
+    q_short.sam_available_k = 12;
+    q_short.sam_match_len   = 8;
+    const SpecDecision d_short = ctrl.select_action(q_short);
+    CHECK(d_short.action == SpecActionKind::SAM_SHORT);
+    CHECK(d_short.width_k >= 4 && d_short.width_k <= 12);
+
+    std::printf("[PASS] 8/8 Cross-request begin_new_request() isolation (EWMAs kept, SAM reset) & SAM_BURST K=63 non-cannibalization\n");
 }
 
 int main() {
@@ -601,6 +700,7 @@ int main() {
     test_calibration_probe_and_regime_shift_recovery();
     test_env_overrides();
     test_step5b_salvage_regressions();
-    std::printf("[PASS] test_bayesian_spec_controller: ALL 7 suites verified!\n");
+    test_cross_request_isolation_and_burst_non_cannibalization();
+    std::printf("[PASS] test_bayesian_spec_controller: ALL 8 suites verified!\n");
     return 0;
 }

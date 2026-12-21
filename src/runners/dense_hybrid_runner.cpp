@@ -2611,6 +2611,7 @@ public:
 
     GenerateStats generate(const GenerateRequest& req, TokenCallback cb) override {
         std::lock_guard<std::mutex> lk(mu_);
+        spec_ctrl_.begin_new_request();
         GenerateStats st;
 
         // 1. Format chat prompt and tokenize (no double-BOS: chat template emits BOS if needed)

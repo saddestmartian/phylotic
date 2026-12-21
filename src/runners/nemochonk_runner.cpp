@@ -5167,6 +5167,7 @@ private:
 public:
     GenerateStats generate(const GenerateRequest& raw_req, TokenCallback cb) override {
         std::lock_guard<std::mutex> lk(mu_);
+        bayesian_spec_.begin_new_request();
 
         GenerateRequest req = raw_req;
         if (!req.has_temperature)        req.temperature        = cfg_.default_temperature;

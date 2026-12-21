@@ -481,7 +481,10 @@ static inline float optc_qwen4_min_p_default() noexcept {
 }
 
 // Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` (opt-in default 0 per Step 5b: adaptive T=4..16 + Commit||Draft + L0 PLE wins 4.29 vs 5.14-5.47 ms/r!)
-static inline BayesianSpecConfig make_qwen4_bayesian_cfg() {
+static inline BayesianSpecConfig make_qwen4_bayesian_cfg(
+    int dmtp_sam_min_match = 8,
+    bool sam_min_match_explicit = false
+) {
     BayesianSpecConfig cfg = BayesianSpecConfig::from_env();
     cfg.drafter_widths               = {4, 7, 15};
     cfg.default_static_drafter_width = 7;
@@ -489,9 +492,13 @@ static inline BayesianSpecConfig make_qwen4_bayesian_cfg() {
     cfg.verify_per_tok_ms            = 0.06;
     cfg.drafter_fixed_ms             = 1.00;
     cfg.drafter_per_tok_ms           = 0.03;
-    cfg.sam_short_min_match_len      = 4;
-    cfg.sam_burst_min_match_len      = 6;
     cfg.sam_strong_match_len         = 10;
+    cfg.sam_burst_min_match_len      = sam_min_match_explicit
+        ? std::max(1, dmtp_sam_min_match)
+        : std::max(dmtp_sam_min_match, 8);
+    cfg.sam_short_min_match_len      = sam_min_match_explicit
+        ? std::max(1, std::min(dmtp_sam_min_match, 4))
+        : cfg.sam_strong_match_len;
     return cfg;
 }
 
@@ -1895,6 +1902,8 @@ public:
                 dmtp_sam_min_match = sam_min_match_explicit
                     ? sam_min_match
                     : (sam_prefix_min_match_explicit ? sam_prefix_min_match : 8);
+                spec_ctrl_.set_config(make_qwen4_bayesian_cfg(dmtp_sam_min_match, sam_min_match_explicit));
+                spec_ctrl_.reset();
             }
             if (!drafter_v3_path.empty()) {
                 drafter_v3 = RollingKvArDrafterV3::create();
@@ -2499,6 +2508,7 @@ public:
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
 
         std::lock_guard<std::mutex> lk(eng_mu);
+            spec_ctrl_.begin_new_request();
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
             auto normalize_tok_id = [&](int32_t id) -> int32_t {
@@ -4832,9 +4842,16 @@ public:
                         if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
                         const int ask_k = std::min({dmtp_sam_max_k, cur_eff_rem, max_spec_drafts, 63});
                         if (ask_k < 2) return res;
-                        const int query_min_match = (sam_short_on && !sam_min_match_explicit)
+                        const int base_min_match = (sam_short_on && !sam_min_match_explicit)
                             ? std::min(dmtp_sam_min_match, spec_ctrl_.config().sam_short_min_match_len)
                             : dmtp_sam_min_match;
+                        // Prevent spurious prose echoes from wasting SAM_BURST probes before a
+                        // strong exact suffix match (`>= max(dmtp_sam_min_match, 10)`) confirms a copy regime.
+                        const bool burst_unconfirmed = (bayesian_on && !sam_min_match_explicit &&
+                                                        spec_ctrl_.source_obs_steps(SpecSource::SAM_BURST) == 0);
+                        const int query_min_match = burst_unconfirmed
+                            ? std::max(base_min_match, spec_ctrl_.config().sam_strong_match_len)
+                            : base_min_match;
                         auto tq0 = std::chrono::steady_clock::now();
                         SamMatchInfo sinfo;
                         const int ns = session_sam.propose_from_tail(sam_buf, ask_k, query_min_match, &sinfo);

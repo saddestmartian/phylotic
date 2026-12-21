@@ -2181,18 +2181,18 @@ private:
         }
         bcfg.sam_short_max_k = (std::min)(15, sam_max_k_);
         bcfg.sam_burst_max_k = (std::min)(63, sam_max_k_);
+        bcfg.sam_burst_min_match_len = (std::max)(1, sam_min_match_);
+        bcfg.sam_strong_match_len    = (std::min)(bcfg.sam_strong_match_len, (std::max)(4, sam_min_match_));
         if (cfg_.sam_min_match_explicit) {
-            bcfg.sam_burst_min_match_len = (std::max)(1, cfg_.sam_min_match);
             bcfg.sam_short_min_match_len = (std::max)(1, (std::min)(cfg_.sam_min_match, 4));
         } else if (drafter_enabled_) {
-            // Keep prose-safe strong match floor (>= 10) on SAM_SHORT when DFlash-2 is active
             bcfg.sam_short_min_match_len = bcfg.sam_strong_match_len;
         }
-        // Flash-Next Blackwell initial latency priors (continuously refined online via EWMA!)
-        bcfg.base_verify_ms     = 3.50;
-        bcfg.verify_per_tok_ms  = 0.04;
-        bcfg.drafter_fixed_ms   = 0.65;
-        bcfg.drafter_per_tok_ms = 0.03;
+        // Flash-Next 125B Blackwell initial latency priors (continuously refined online via EWMA!)
+        bcfg.base_verify_ms     = 6.80;
+        bcfg.verify_per_tok_ms  = 0.25;
+        bcfg.drafter_fixed_ms   = 1.20;
+        bcfg.drafter_per_tok_ms = 0.05;
         bayesian_spec_.set_config(bcfg);
         bayesian_spec_.reset();
     }
@@ -4876,6 +4876,7 @@ public:
     // ========================================================================
     GenerateStats generate(const GenerateRequest& raw_req, TokenCallback cb) override {
         std::lock_guard<std::mutex> lk(mu_);
+        bayesian_spec_.begin_new_request();
 
         GenerateRequest req = raw_req;
         if (!req.has_temperature)        req.temperature        = cfg_.default_temperature;

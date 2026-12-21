@@ -211,34 +211,13 @@ public:
     }
 
     void reset() {
-        auto init_bank = [&](SlotPosteriorBank& bank, double a0, double b0, double decay) {
-            const double n0 = (std::max)(cfg_.min_effective_n, a0 + b0);
-            const double p0 = clamp_prob(a0 / (a0 + b0));
-            bank.prior_a0 = p0 * n0;
-            bank.prior_b0 = (1.0 - p0) * n0;
-            bank.pool_a = bank.prior_a0;
-            bank.pool_b = bank.prior_b0;
-            bank.depth_decay = decay;
-            bank.obs_steps = 0;
-            bank.slot_a.fill(0.0);
-            bank.slot_b.fill(0.0);
-        };
-
         init_bank(source_banks_[static_cast<int>(SpecSource::DRAFTER)],
                   cfg_.drafter_prior_alpha, cfg_.drafter_prior_beta, 0.992);
-        init_bank(source_banks_[static_cast<int>(SpecSource::SAM_SHORT)],
-                  cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
-        init_bank(source_banks_[static_cast<int>(SpecSource::SAM_BURST)],
-                  cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta,
-                  clamp_d(cfg_.sam_burst_depth_decay, 0.999, 1.0));
-
         // Mode-split drafter posteriors: [0] = greedy, [1] = sampled
         init_bank(drafter_mode_banks_[0], cfg_.drafter_prior_alpha, cfg_.drafter_prior_beta, 0.992);
         init_bank(drafter_mode_banks_[1], cfg_.drafter_prior_alpha, cfg_.drafter_prior_beta, 0.992);
 
-        // Specificity-split SAM_SHORT posteriors: [0] = short match (< strong), [1] = strong match (>= strong)
-        init_bank(sam_short_bucket_banks_[0], cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
-        init_bank(sam_short_bucket_banks_[1], cfg_.sam_short_strong_prior_alpha, cfg_.sam_short_strong_prior_beta, 0.995);
+        reset_sam_posteriors();
 
         ema_greedy_top1_   = 0.70;
         ema_sampled_ratio_ = 1.00;
@@ -253,6 +232,14 @@ public:
         decision_steps_  = 0;
         probe_count_     = 0;
         next_probe_sign_ = +1;
+    }
+
+    // Call at the start of every new request: keeps learned hardware step-latency EWMAs
+    // (`est_*_ms_`) and drafter calibration across requests while resetting per-request
+    // `SAM_BURST` / `SAM_SHORT` acceptance posteriors back to clean initial priors so
+    // failed SAM probes on a prose request can NEVER poison a later code-edit request.
+    void begin_new_request() {
+        reset_sam_posteriors();
     }
 
     const BayesianSpecConfig& config() const noexcept { return cfg_; }
@@ -580,7 +567,9 @@ public:
     double   ema_greedy_top1() const noexcept { return ema_greedy_top1_; }
     double   ema_sampled_ratio() const noexcept { return ema_sampled_ratio_; }
     double   est_base_verify_ms() const noexcept { return est_base_verify_ms_; }
+    double   est_verify_per_tok_ms() const noexcept { return est_verify_per_tok_ms_; }
     double   est_drafter_fixed_ms() const noexcept { return est_drafter_fixed_ms_; }
+    double   est_drafter_per_tok_ms() const noexcept { return est_drafter_per_tok_ms_; }
 
 private:
     static inline int clamp_slot(int slot) noexcept {
@@ -789,8 +778,44 @@ private:
             best.est_latency_ms   = best_drafter_lat;
             best.score_tok_per_ms = best_drafter_score;
         }
+        const double non_sam_best_score = best.score_tok_per_ms;
 
-        // 2. Evaluate SAM_SHORT (K = 4..15, 0 ms drafter-skip) with prose-safety LCB + hysteresis guard
+        // 2. Evaluate SAM_BURST (K = 16..63, 0 ms drafter-skip) at FULL available horizon FIRST
+        //    whenever burst criteria are met (`avail_k >= sam_burst_min_k` & `match_len >= sam_burst_min_match_len`).
+        //    Competes directly against non-SAM baseline (`DRAFTER` / `PLAIN`) so `SAM_SHORT (K<=15)` can
+        //    NEVER cannibalize/chop a full `K=63` burst into multiple short rounds!
+        const bool sam_burst_eligible =
+            q.sam_available &&
+            q.sam_available_k >= cfg_.sam_burst_min_k &&
+            q.sam_match_len >= cfg_.sam_burst_min_match_len &&
+            budget >= cfg_.sam_burst_min_k;
+
+        if (sam_burst_eligible) {
+            const int k_burst = (std::min)({cfg_.sam_burst_max_k, q.sam_available_k, budget, kMaxSlots});
+            const double etok = expected_tokens(
+                SpecSource::SAM_BURST, k_burst, q.is_sampled, q.sam_match_len,
+                nullptr, 0, nullptr, /*conservative_lcb=*/false);
+            const double lat = estimated_latency_ms(SpecActionKind::SAM_BURST, k_burst);
+            const double score = etok / lat;
+
+            best.best_sam_burst_score = score;
+            best.best_sam_burst_k     = k_burst;
+
+            const uint64_t burst_obs = source_banks_[static_cast<int>(SpecSource::SAM_BURST)].obs_steps;
+            const bool uncalibrated_burst =
+                (burst_obs < static_cast<uint64_t>((std::max)(0, cfg_.sam_burst_backoff_min_obs)));
+            if (k_burst > 0 && (uncalibrated_burst || score > non_sam_best_score)) {
+                best.action           = SpecActionKind::SAM_BURST;
+                best.width_k          = k_burst;
+                best.expected_tokens  = etok;
+                best.est_latency_ms   = lat;
+                best.score_tok_per_ms = score;
+            }
+            return best;
+        }
+
+        // 3. Evaluate SAM_SHORT (K = 4..15, 0 ms drafter-skip) with prose-safety LCB + hysteresis guard
+        //    for bounded short continuations where `SAM_BURST` is not eligible.
         double best_sam_short_score = 0.0;
         double best_sam_short_etok  = 1.0;
         double best_sam_short_lat   = plain_lat;
@@ -822,46 +847,17 @@ private:
             // strictly beat active drafter E[tok]/ms by the configured hysteresis margin!
             const double required_floor = (best_drafter_k > 0)
                 ? best_drafter_score * (1.0 + cfg_.sam_short_hysteresis_margin)
-                : best.score_tok_per_ms * (1.0 + cfg_.sam_short_hysteresis_margin);
+                : non_sam_best_score * (1.0 + cfg_.sam_short_hysteresis_margin);
 
             if (best_sam_short_k > 0 &&
                 slot0_mean >= cfg_.sam_short_min_post_mean &&
                 best_sam_short_score > required_floor &&
-                best_sam_short_score > best.score_tok_per_ms) {
+                best_sam_short_score > non_sam_best_score) {
                 best.action           = SpecActionKind::SAM_SHORT;
                 best.width_k          = best_sam_short_k;
                 best.expected_tokens  = best_sam_short_etok;
                 best.est_latency_ms   = best_sam_short_lat;
                 best.score_tok_per_ms = best_sam_short_score;
-            }
-        }
-
-        // 3. Evaluate SAM_BURST (K = 16..63, 0 ms drafter-skip) at FULL available horizon
-        //    (sticky heavy-tailed verbatim run: never truncates K=63 -> 16 and never starved by warm drafter
-        //     before observing `sam_burst_backoff_min_obs` empirical SAM_BURST outcomes!).
-        if (q.sam_available &&
-            q.sam_available_k >= cfg_.sam_burst_min_k &&
-            q.sam_match_len >= cfg_.sam_burst_min_match_len &&
-            budget >= cfg_.sam_burst_min_k) {
-            const int k_burst = (std::min)({cfg_.sam_burst_max_k, q.sam_available_k, budget, kMaxSlots});
-            const double etok = expected_tokens(
-                SpecSource::SAM_BURST, k_burst, q.is_sampled, q.sam_match_len,
-                nullptr, 0, nullptr, /*conservative_lcb=*/false);
-            const double lat = estimated_latency_ms(SpecActionKind::SAM_BURST, k_burst);
-            const double score = etok / lat;
-
-            best.best_sam_burst_score = score;
-            best.best_sam_burst_k     = k_burst;
-
-            const uint64_t burst_obs = source_banks_[static_cast<int>(SpecSource::SAM_BURST)].obs_steps;
-            const bool uncalibrated_burst =
-                (burst_obs < static_cast<uint64_t>((std::max)(0, cfg_.sam_burst_backoff_min_obs)));
-            if (k_burst > 0 && (uncalibrated_burst || score > best.score_tok_per_ms)) {
-                best.action           = SpecActionKind::SAM_BURST;
-                best.width_k          = k_burst;
-                best.expected_tokens  = etok;
-                best.est_latency_ms   = lat;
-                best.score_tok_per_ms = score;
             }
         }
 
@@ -878,6 +874,30 @@ private:
         std::array<double, kMaxSlots> slot_a{};
         std::array<double, kMaxSlots> slot_b{};
     };
+
+    void init_bank(SlotPosteriorBank& bank, double a0, double b0, double decay) noexcept {
+        const double n0 = (std::max)(cfg_.min_effective_n, a0 + b0);
+        const double p0 = clamp_prob(a0 / (a0 + b0));
+        bank.prior_a0 = p0 * n0;
+        bank.prior_b0 = (1.0 - p0) * n0;
+        bank.pool_a = bank.prior_a0;
+        bank.pool_b = bank.prior_b0;
+        bank.depth_decay = decay;
+        bank.obs_steps = 0;
+        bank.slot_a.fill(0.0);
+        bank.slot_b.fill(0.0);
+    }
+
+    void reset_sam_posteriors() noexcept {
+        init_bank(source_banks_[static_cast<int>(SpecSource::SAM_SHORT)],
+                  cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
+        init_bank(source_banks_[static_cast<int>(SpecSource::SAM_BURST)],
+                  cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta,
+                  clamp_d(cfg_.sam_burst_depth_decay, 0.999, 1.0));
+        // Specificity-split SAM_SHORT posteriors: [0] = short match (< strong), [1] = strong match (>= strong)
+        init_bank(sam_short_bucket_banks_[0], cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
+        init_bank(sam_short_bucket_banks_[1], cfg_.sam_short_strong_prior_alpha, cfg_.sam_short_strong_prior_beta, 0.995);
+    }
 
     const SlotPosteriorBank& select_bank(SpecSource src, bool is_sampled, int sam_match_len) const noexcept {
         if (src == SpecSource::DRAFTER) {
