@@ -34,6 +34,7 @@ enum class ArchFamily : uint8_t {
     QWEN4_EXP = 0,
     DENSE_HYBRID = 1,
     NEMOCHONK_LATENT_MOE = 2,
+    FLASH_NEXT_EXL3 = 3,
 };
 
 enum class NormType : uint8_t {
@@ -144,9 +145,12 @@ struct ModelShape {
     float relu2_clamp_scale = 0.0f;        // 16.0f (NemoChonk clamped ReLU^2 tanh clamp scale; 0 = disabled)
     int ple_layer_idx = 1;         // Layer 1 PLE (-1 = disabled)
     int ple_embed_dim = 1024;
-    int ple_conv_dilation = 4;     // 3 for real Qwen4-35B; 4 default for legacy M8 mini test
+    int ple_conv_dilation = 4;     // 3 for real Qwen4-35B / Flash-Next; 4 default for legacy M8 mini test
     int ple_ngram_size = 4;
     int ple_heads_per_ngram = 8;
+    int ple_ng3_heads = 0;         // 0 (legacy INT4 PLE / unused) | 16 (Flash-Next ng3 trellis PLE)
+    int ple_ng3_head_dim = 0;      // 0 (legacy / unused) | 160 (Flash-Next: 16 * 160 = 2560)
+    int ple_ng3_row_bytes = 0;     // 0 (legacy / unused) | 62 (Flash-Next: 31 int16 words/row, K=3 mul1)
 
     // Axis 9: Independent MTP / Drafter config (Stage 3: ~80M dense T1 + 4L NVFP4-QAT M1)
     int drafter_layers = 4;
@@ -187,6 +191,11 @@ struct ModelShape {
             case ArchFamily::QWEN4_EXP:
                 if (hc_count != 4)
                     throw std::invalid_argument("hc_count must be 4 for QWEN4_EXP");
+                check_m64(hc_lowrank, "hc_lowrank");
+                break;
+            case ArchFamily::FLASH_NEXT_EXL3:
+                if (hc_count != 4)
+                    throw std::invalid_argument("hc_count must be 4 for FLASH_NEXT_EXL3");
                 check_m64(hc_lowrank, "hc_lowrank");
                 break;
             case ArchFamily::DENSE_HYBRID:
@@ -341,12 +350,25 @@ struct ModelShape {
         if (!std::isfinite(final_logit_softcapping) || final_logit_softcapping < 0.0f) {
             throw std::invalid_argument("final_logit_softcapping must be finite and >= 0");
         }
+        if (ple_ng3_heads < 0 || ple_ng3_head_dim < 0 || ple_ng3_row_bytes < 0) {
+            throw std::invalid_argument("ple_ng3_* fields must be >= 0");
+        }
+        if (ple_ng3_heads > 0 && ple_ng3_head_dim > 0 && ple_embed_dim > 0 &&
+            ple_ng3_heads * ple_ng3_head_dim != ple_embed_dim) {
+            throw std::invalid_argument("ple_ng3_heads * ple_ng3_head_dim must equal ple_embed_dim");
+        }
     }
 
     double avg_top_k() const {
         double s = 0.0;
         for (int i = 0; i < n_layers; ++i) s += layer_top_k[i];
         return s / double(n_layers);
+    }
+
+    int num_gdn_layers() const {
+        int c = 0;
+        for (int i = 0; i < n_layers; ++i) if (layer_types[i] == LayerType::GDN) ++c;
+        return c;
     }
 
     int num_qsa_layers() const {
@@ -485,17 +507,17 @@ struct ModelShape {
         return s;
     }
 
-    // Schema-validated preset for Qwen4-Flash-Next-125B (execution caps in engine/runtime updated in Phase 2a).
+    // Verified preset for Qwen 3.8 Flash-Next (125B 512E EXL3 + ng3 PLE + DFlash-2).
     static ModelShape flash_next_125b() {
         ModelShape s;
-        s.name = "Qwen4-Flash-Next-125B-FutureProof";
-        s.arch_family = ArchFamily::QWEN4_EXP;
+        s.name = "Qwen3.8-Flash-Next-125B-EXL3";
+        s.arch_family = ArchFamily::FLASH_NEXT_EXL3;
         s.tokenizer_type = "qwen4_bpe";
         s.chat_template = "qwen4";
         s.norm_type = NormType::ONE_PLUS_W;
         s.act_type = ActType::SWIGLU;
         s.n_layers = 48;
-        s.hidden_size = 2560; // Non-pow2! Multiple of 64!
+        s.hidden_size = 2560; // Non-pow2! Multiple of 64 (and 128)!
         s.vocab_size = 248320;
         s.hc_count = 4;
         s.hc_lowrank = 320;   // Non-pow2! Multiple of 64!
@@ -512,16 +534,31 @@ struct ModelShape {
         s.idx_head_dim = 128;
         s.idx_compress_ratio = 4;
         s.idx_budget = 2048;
+        s.rope_rot_dim = 64;
         s.rope_theta = 10000000.0f;
         s.output_gate = OutputGateType::SIGMOID;
-        s.ple_layer_idx = 2;
+        s.hnorm_scope = HNormScope::PER_STREAM;
+        s.rms_norm_eps = 1e-6f;
+        s.ple_layer_idx = 1; // HF ple_layer_ids=[2] is 1-based -> 0-based Layer 1
         s.ple_embed_dim = 2560;
         s.ple_conv_dilation = 3;
         s.ple_ngram_size = 3;
         s.ple_heads_per_ngram = 8;
+        s.ple_ng3_heads = 16;
+        s.ple_ng3_head_dim = 160;
+        s.ple_ng3_row_bytes = 62;
+        s.drafter_layers = 5;
+        s.drafter_hidden = 2560;
+        s.drafter_n_experts = 0;
+        s.tap_layers = {5, 15, 25, 35, 45};
+        s.drafter_mask_token_id = 248077;
         s.eos_token_ids = {248046, 248044};
-        s.expert_tier = ExpertTierMode::PINNED_RAM_ROTATION;
+        s.expert_tier = ExpertTierMode::VRAM_RESIDENT;
         s.ple_store = PleStoreMode::DIRECT_NVME_CACHE;
+        s.expert_quant = QuantFormat::EXL3_MUL1;
+        s.dense_quant = QuantFormat::EXL3_MUL1;
+        s.lm_head_quant = QuantFormat::EXL3_MUL1;
+        s.max_context_tokens = 262144;
         for (int i = 0; i < s.n_layers; ++i) {
             s.layer_types[i] = ((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN;
             s.layer_top_k[i] = 10;

@@ -88,6 +88,9 @@ static bool shapes_equal(const ModelShape& a, const ModelShape& b) {
     if (a.ple_conv_dilation != b.ple_conv_dilation) return false;
     if (a.ple_ngram_size != b.ple_ngram_size) return false;
     if (a.ple_heads_per_ngram != b.ple_heads_per_ngram) return false;
+    if (a.ple_ng3_heads != b.ple_ng3_heads) return false;
+    if (a.ple_ng3_head_dim != b.ple_ng3_head_dim) return false;
+    if (a.ple_ng3_row_bytes != b.ple_ng3_row_bytes) return false;
     if (a.drafter_layers != b.drafter_layers) return false;
     if (a.drafter_hidden != b.drafter_hidden) return false;
     if (a.drafter_n_experts != b.drafter_n_experts) return false;
@@ -136,28 +139,34 @@ static void test_presets() {
         CHECK(std::fabs(s4.avg_top_k() - 4.0) < 1e-9);
     }
 
-    // 2. Flash-Next-125B — verify all 5 fixed fields
+    // 2. Flash-Next-125B — verify ArchFamily::FLASH_NEXT_EXL3, ple_layer_idx=1 & all fixed fields
     {
         ModelShape fn = ModelShape::flash_next_125b();
-        CHECK(fn.arch_family == ArchFamily::QWEN4_EXP);
+        CHECK(fn.arch_family == ArchFamily::FLASH_NEXT_EXL3);
         CHECK(fn.n_layers == 48);
         CHECK(fn.hidden_size == 2560);
         CHECK(fn.hc_count == 4);
         CHECK(fn.hc_lowrank == 320);
         CHECK(fn.moe_intermediate == 640);
         CHECK(fn.shared_intermediate == 640);
-        // All 5 fixed fields:
         CHECK(fn.n_experts == 512);
         CHECK(fn.gdn_k_heads == 16);
         CHECK(fn.gdn_v_heads == 48);
         CHECK(fn.qsa_q_heads == 24);
         CHECK(fn.qsa_kv_heads == 2);
+        CHECK(fn.ple_layer_idx == 1);
         CHECK(fn.ple_embed_dim == 2560);
+        CHECK(fn.ple_ng3_heads == 16);
+        CHECK(fn.ple_ng3_head_dim == 160);
+        CHECK(fn.ple_ng3_row_bytes == 62);
+        CHECK((fn.tap_layers == std::vector<int>{5, 15, 25, 35, 45}));
+        CHECK(fn.max_context_tokens == 262144);
         for (int i = 0; i < 48; ++i) {
             CHECK(fn.layer_top_k[i] == 10);
             CHECK(fn.layer_types[i] == (((i + 1) % 4 == 0) ? LayerType::QSA : LayerType::GDN));
         }
         CHECK(std::fabs(fn.avg_top_k() - 10.0) < 1e-9);
+        CHECK(fn.num_gdn_layers() == 36);
         CHECK(fn.num_qsa_layers() == 12);
     }
 

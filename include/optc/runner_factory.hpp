@@ -44,4 +44,30 @@ std::unique_ptr<IModelRunner> create_nemochonk_runner(
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta& parsed_meta);
 
+// Flash-Next 125B EXL3 CUDA runner entry point (`src/runners/flash_next_runner.cu`, sm_120a -rdc=false).
+std::unique_ptr<IModelRunner> create_flash_next_runner(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> tok,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> chat_tmpl,
+    const ParsedModelMeta& parsed_meta);
+
+using RunnerCreateFn = std::unique_ptr<IModelRunner>(*)(
+    const ServerConfig& cfg,
+    std::shared_ptr<ITokenizer> tok,
+    std::function<void()> finish_tok_load,
+    std::shared_ptr<const IChatTemplate> chat_tmpl,
+    const ParsedModelMeta& parsed_meta);
+
+// Registration hook for `ArchFamily::FLASH_NEXT_EXL3` so `src/runners/flash_next_runner.cu`
+// can plug into `create_model_runner` without breaking builds where it is not yet linked.
+void register_flash_next_runner_factory(RunnerCreateFn fn) noexcept;
+RunnerCreateFn get_flash_next_runner_factory() noexcept;
+
+struct FlashNextRunnerRegistrar {
+    explicit FlashNextRunnerRegistrar(RunnerCreateFn fn) noexcept {
+        register_flash_next_runner_factory(fn);
+    }
+};
+
 } // namespace optc
