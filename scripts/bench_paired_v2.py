@@ -399,37 +399,41 @@ class ServerProcess:
             popen_kwargs["start_new_session"] = True
 
         t0 = time.perf_counter()
-        self._proc = subprocess.Popen(self.cmd, **popen_kwargs)
+        try:
+            self._proc = subprocess.Popen(self.cmd, **popen_kwargs)
 
-        deadline = time.monotonic() + self.boot_timeout_s
-        health_url = f"{self.base_url}/health"
-        while time.monotonic() < deadline:
-            rc = self._proc.poll()
-            if rc is not None:
-                self._cleanup()
-                raise RuntimeError(
-                    f"Server exited early (exit_code={rc}) before /health became ready.\n"
-                    f"Command: {' '.join(self.cmd)}\n"
-                    f"--- Last log lines ({self.log_path}) ---\n{self.tail_log()}"
-                )
-            remaining = max(0.2, min(2.0, deadline - time.monotonic()))
-            try:
-                health = http_get_json(health_url, timeout_s=remaining)
-                if health.get("status") == "ok":
-                    self.health_info = health
-                    self.boot_ms = (time.perf_counter() - t0) * 1000.0
-                    return self
-            except Exception:
-                pass
-            sleep_s = min(self.health_poll_interval_s, max(0.0, deadline - time.monotonic()))
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+            deadline = time.monotonic() + self.boot_timeout_s
+            health_url = f"{self.base_url}/health"
+            while time.monotonic() < deadline:
+                rc = self._proc.poll()
+                if rc is not None:
+                    self._cleanup()
+                    raise RuntimeError(
+                        f"Server exited early (exit_code={rc}) before /health became ready.\n"
+                        f"Command: {' '.join(self.cmd)}\n"
+                        f"--- Last log lines ({self.log_path}) ---\n{self.tail_log()}"
+                    )
+                remaining = max(0.2, min(2.0, deadline - time.monotonic()))
+                try:
+                    health = http_get_json(health_url, timeout_s=remaining)
+                    if health.get("status") == "ok":
+                        self.health_info = health
+                        self.boot_ms = (time.perf_counter() - t0) * 1000.0
+                        return self
+                except Exception:
+                    pass
+                sleep_s = min(self.health_poll_interval_s, max(0.0, deadline - time.monotonic()))
+                if sleep_s > 0:
+                    time.sleep(sleep_s)
 
-        self._cleanup()
-        raise TimeoutError(
-            f"Server did not pass /health on {self.base_url} within {self.boot_timeout_s:.1f}s.\n"
-            f"--- Last log lines ({self.log_path}) ---\n{self.tail_log()}"
-        )
+            self._cleanup()
+            raise TimeoutError(
+                f"Server did not pass /health on {self.base_url} within {self.boot_timeout_s:.1f}s.\n"
+                f"--- Last log lines ({self.log_path}) ---\n{self.tail_log()}"
+            )
+        except BaseException:
+            self._cleanup()
+            raise
 
     def _cleanup(self) -> None:
         if self._proc is not None:

@@ -409,6 +409,42 @@ class TestFileRedirectedSubprocessAndTimeouts(unittest.TestCase):
             cmd_arg = m_run.call_args.args[0]
             self.assertEqual(cmd_arg, ["taskkill", "/PID", "424242", "/T", "/F"])
 
+    def test_keyboard_interrupt_during_boot_reaps_child(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            port = _free_port()
+            log_path = td_p / "boot_interrupt.log"
+            sleeper = td_p / "sleeper.py"
+            sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+            spawned_procs: list[subprocess.Popen[bytes]] = []
+            orig_popen = subprocess.Popen
+
+            def capture_popen(*args, **kwargs):
+                p = orig_popen(*args, **kwargs)
+                if args and isinstance(args[0], (list, tuple)) and str(sleeper) in args[0]:
+                    spawned_procs.append(p)
+                return p
+
+            srv_obj = bp2.ServerProcess(
+                cmd=[sys.executable, str(sleeper)],
+                host="127.0.0.1",
+                port=port,
+                log_path=log_path,
+                boot_timeout_s=10.0,
+            )
+            with mock.patch("bench_paired_v2.subprocess.Popen", side_effect=capture_popen), mock.patch(
+                "bench_paired_v2.http_get_json", side_effect=KeyboardInterrupt
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    with srv_obj:
+                        pass
+
+            self.assertEqual(len(spawned_procs), 1)
+            self.assertIsNotNone(spawned_procs[0].poll())
+            self.assertIsNone(srv_obj._proc)
+            self.assertIsNone(srv_obj._log_fh)
+
 
 class TestGpuPreflightGuard(unittest.TestCase):
     def test_swap_guard_idle_busy_and_unreachable(self) -> None:
