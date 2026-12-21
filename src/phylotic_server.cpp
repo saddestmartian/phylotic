@@ -55,6 +55,36 @@ int cudaDeviceSynchronize(void);
 
 using namespace optc;
 
+// Scoped inner-loop build stubs (`-DPHYLOTIC_BUILD_ONLY=<runner>`).
+// When `PHYLOTIC_BUILD_ONLY=all` (default) or in standalone builds where `PHYLOTIC_ENABLE_*`
+// is undefined, none of these stubs are compiled and all runners link normally.
+namespace optc {
+#if defined(PHYLOTIC_ENABLE_QWEN4) && !PHYLOTIC_ENABLE_QWEN4
+std::unique_ptr<IModelRunner> create_qwen4_runner(
+    const ServerConfig&, std::shared_ptr<ITokenizer>, std::function<void()>,
+    std::shared_ptr<const IChatTemplate>, const ParsedModelMeta&) {
+    throw std::runtime_error(
+        "Qwen4 runner is disabled in this scoped build (reconfigure with -DPHYLOTIC_BUILD_ONLY=all or qwen4).");
+}
+#endif
+#if defined(PHYLOTIC_ENABLE_MUSE) && !PHYLOTIC_ENABLE_MUSE
+std::unique_ptr<IModelRunner> create_dense_hybrid_runner(
+    const ServerConfig&, std::shared_ptr<ITokenizer>, std::function<void()>,
+    std::shared_ptr<const IChatTemplate>, const ParsedModelMeta&) {
+    throw std::runtime_error(
+        "Muse-Glimmer (dense_hybrid) runner is disabled in this scoped build (reconfigure with -DPHYLOTIC_BUILD_ONLY=all or muse).");
+}
+#endif
+#if defined(PHYLOTIC_ENABLE_NANO) && !PHYLOTIC_ENABLE_NANO
+std::unique_ptr<IModelRunner> create_nemochonk_runner(
+    const ServerConfig&, std::shared_ptr<ITokenizer>, std::function<void()>,
+    std::shared_ptr<const IChatTemplate>, const ParsedModelMeta&) {
+    throw std::runtime_error(
+        "Mistral-5-Nano (nemochonk) runner is disabled in this scoped build (reconfigure with -DPHYLOTIC_BUILD_ONLY=all or nano).");
+}
+#endif
+} // namespace optc
+
 namespace {
 
 std::string ascii_lower_str(std::string s) {
