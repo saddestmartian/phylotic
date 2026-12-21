@@ -1,0 +1,810 @@
+#pragma once
+// Pure C++20 internal launcher interface for NemoChonk-Nano-95B-A7B runner TU split.
+// ZERO `kernels/*.cuh` includes — safe for pure host C++20 compilation with `cl.exe`.
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+
+#include <cstddef>
+#include <cstdint>
+
+namespace optc {
+class OptcReader;
+namespace fast_boot {
+struct FastLoadSegment;
+struct FastBootStats;
+} // namespace fast_boot
+} // namespace optc
+
+namespace optc::nemo_launch {
+
+// ============================================================================
+// Compile-time constants (static_assert-verified against kernels/*.cuh in .cu TUs)
+// ============================================================================
+static constexpr int kDFlash2MaxBlockSize = 32;
+static constexpr int kDFlash2MaxLayers    = 8;
+static constexpr int kDFlash2MaxTopK32    = 32;
+static constexpr int kDFlash2TopKBlocks   = 256;
+
+static constexpr int kKvPageSize          = 512;
+static constexpr int kNopeMqaDecodeSplits = 128;
+static constexpr int kTreeDFlashMaxNodes  = 32;
+
+static constexpr int kMaxTopK             = 64;
+static constexpr int kStage1Blocks        = 256;
+static constexpr int kTopkStage1Blocks    = 64;
+static constexpr int kWhileRingCap        = 128;
+static constexpr int kMaxWhileEos         = 8;
+static constexpr int kSpecWhileMaxRounds  = 128;
+static constexpr int kMaxDsaCondHandles   = 16;
+static constexpr int kSamBuckets          = 4;
+static constexpr int kMaxSamTokens        = 64;
+static constexpr int kRunnerMaxSpecBlock  =
+    (kDFlash2MaxBlockSize > 32) ? kDFlash2MaxBlockSize : 32;
+
+// ============================================================================
+// Enums (mirrors of kernels::exl3 / kernels::nemochonk enums)
+// ============================================================================
+enum class Exl3Epilogue : int {
+    NONE          = 0,
+    CLAMPED_RELU2 = 1,
+};
+
+enum class PrefillMode : int {
+    AUTO    = 0,
+    INT8_TC = 1,
+    FP16_TC = 2,
+};
+
+enum class RouterMode : int {
+    DS3_SIGMOID_SCORE_BIAS = 0,
+    SOFTMAX_TOPK           = 1,
+};
+
+// ============================================================================
+// Sampler & CUDA-Graph Control POD Device Structs
+// ============================================================================
+struct SampleParamsDevice {
+    int32_t  top_k;
+    float    temperature;
+    float    top_p;
+    float    min_p;
+    uint64_t seed;
+    float    presence_penalty;
+    float    frequency_penalty;
+};
+
+struct alignas(64) WhileControlDevice {
+    uint32_t steps_executed;
+    uint32_t max_steps;
+    int32_t  vocab_size;
+    int32_t  use_pen;
+    int32_t  num_eos;
+    int32_t  pad0;
+    int32_t  eos_ids[kMaxWhileEos];
+};
+
+struct alignas(64) WhileIoMapped {
+    alignas(64) int32_t host_cancel;
+    alignas(64) int32_t out_ring[kWhileRingCap];
+};
+
+struct alignas(64) SpecWhileControlDevice {
+    uint32_t rounds_executed;
+    uint32_t max_rounds;
+    int32_t  emitted_tokens;
+    int32_t  max_emit_tokens;
+    int32_t  max_ctx;
+    int32_t  B;
+    int32_t  vocab_size;
+    int32_t  use_pen;
+    int32_t  num_eos;
+    int32_t  last_n_commit;
+    int32_t  last_accepted;
+    int32_t  hit_eos_or_stop;
+    int32_t  next_anchor_tok;
+    int32_t  next_anchor_pos;
+    int32_t  eos_ids[kMaxWhileEos];
+};
+
+struct alignas(64) SpecWhileRoundRecord {
+    int32_t draft_tok[kRunnerMaxSpecBlock];
+    int32_t pred_tok[kRunnerMaxSpecBlock];
+    int32_t start_pos;
+    int32_t accepted_draft;
+    alignas(64) int32_t n_commit_ready; // 0 = pending, >0 = n_commit ready (st.release.sys LAST!)
+};
+
+struct alignas(64) SpecWhileIoMapped {
+    alignas(64) int32_t host_cancel;
+    alignas(64) uint32_t rounds_executed;
+    int32_t next_anchor_tok;
+    int32_t next_anchor_pos;
+    int32_t pad_summary;
+    alignas(64) SpecWhileRoundRecord rounds[kSpecWhileMaxRounds];
+};
+
+struct alignas(64) MappedIoBlock {
+    int32_t  tok_in[kRunnerMaxSpecBlock];
+    int32_t  pos_ids[kRunnerMaxSpecBlock];
+    int32_t  anchor_tok;
+    int32_t  anchor_pos;
+    int32_t  use_pen;
+    int32_t  pad0;
+    float    draft_temperature;
+    uint32_t pad1;
+    uint64_t draft_seed;
+    SampleParamsDevice sample_params;
+    alignas(64) int32_t draft_tok[kRunnerMaxSpecBlock];
+    alignas(64) int32_t out_tok[kMaxSamTokens];
+};
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+struct DsaCondHandleArray {
+    cudaGraphConditionalHandle h[kMaxDsaCondHandles];
+    int count = 0;
+};
+#endif
+
+// ============================================================================
+// POD Mirrors of EXL3, DFlash-2, and Nemochonk-Ops Descriptor Structs
+// (Verified via static_assert sizeof/alignof/offsetof in the .cu TUs!)
+// ============================================================================
+struct Exl3ExpertWeights {
+    const uint16_t*        trellis_base              = nullptr;
+    size_t                 trellis_expert_stride_u16 = 0;
+    const __half*          suh_base                  = nullptr;
+    const __half*          svh_base                  = nullptr;
+    const uint16_t* const* trellis_ptrs              = nullptr;
+    const __half* const*   suh_ptrs                  = nullptr;
+    const __half* const*   svh_ptrs                  = nullptr;
+};
+
+struct Exl3MoeCsrDesc {
+    const int32_t* d_u_active  = nullptr;
+    const int32_t* active_exp  = nullptr;
+    const int32_t* tok_offsets = nullptr;
+    const int32_t* tok_ids     = nullptr;
+    const int32_t* out_row_ids = nullptr;
+    int            max_active  = 0;
+};
+
+struct Exl3BatchedProjItemHalf {
+    const uint16_t* trellis        = nullptr;
+    const __half*   suh            = nullptr;
+    const __half*   svh            = nullptr;
+    const __half*   bias           = nullptr;
+    __half*         Y              = nullptr;
+    int             N              = 0;
+    int             bits_x2        = 0;
+    Exl3Epilogue    epilogue       = Exl3Epilogue::NONE;
+    float           epilogue_param = 16.0f;
+};
+
+struct alignas(16) DFlash2TreePlanDevice {
+    int32_t  size;
+    int32_t  num_forks;
+    int32_t  token_ids[32];
+    int32_t  parent_idx[32];
+    int32_t  depth[32];
+    int32_t  abs_pos[32];
+    int32_t  kv_slot[32];
+    uint32_t ancestor_mask[32];
+    int32_t  conv_tap[32][3];
+    int32_t  child_offsets[33];
+    int32_t  children[32];
+    int32_t  dfs_order[32];
+    int8_t   dfs_load_slot[32];
+    int8_t   dfs_save_slot[32];
+};
+
+struct DFlash2Nvfp4KvSliceBatchDesc {
+    int n_layers;
+    const uint64_t* W_q4[kDFlash2MaxLayers];
+    const uint8_t*  W_s1[kDFlash2MaxLayers];
+    const float*    W_s2[kDFlash2MaxLayers];
+};
+
+struct DFlash2CtxKvRingBatchDesc {
+    int n_layers;
+    const float*   k_norm_w[kDFlash2MaxLayers];
+    __nv_bfloat16* K_ring[kDFlash2MaxLayers];
+    __nv_bfloat16* V_ring[kDFlash2MaxLayers];
+    int32_t        rcap[kDFlash2MaxLayers];
+    uint8_t        apply_rope[kDFlash2MaxLayers];
+};
+
+struct DFlash2IngestTreeDesc {
+    int n_layers;
+    int H;
+    int Hkv;
+    int n_taps;
+    float rope_theta;
+    float rms_norm_eps;
+    bool fc_is_nvfp4;
+    const uint64_t*              fc_q4;
+    const uint8_t*               fc_s1;
+    const float*                 fc_s2;
+    const __nv_bfloat16*         fc_bf16;
+    const float*                 hidden_norm_w;
+    bool kv_is_nvfp4;
+    DFlash2Nvfp4KvSliceBatchDesc kv_nvfp4;
+    const __nv_bfloat16*         kv_bf16[kDFlash2MaxLayers];
+    DFlash2CtxKvRingBatchDesc    rings;
+};
+
+struct GdpTreeCommitCache {
+    float*         k_norm_all        = nullptr;
+    float*         v_tilde_all       = nullptr;
+    float*         beta_decay_all    = nullptr;
+    __nv_bfloat16* conv_in_all       = nullptr;
+    size_t         k_layer_stride    = 0;
+    size_t         v_layer_stride    = 0;
+    size_t         bd_layer_stride   = 0;
+    size_t         conv_layer_stride = 0;
+    int            n_layers          = 0;
+    int            T_cap             = 0;
+    int            H                 = 24;
+    int            d_tot             = 16896;
+
+    float* k_layer(int g) const noexcept {
+        return (k_norm_all != nullptr) ? (k_norm_all + static_cast<size_t>(g) * k_layer_stride) : nullptr;
+    }
+    float* v_layer(int g) const noexcept {
+        return (v_tilde_all != nullptr) ? (v_tilde_all + static_cast<size_t>(g) * v_layer_stride) : nullptr;
+    }
+    float* bd_layer(int g) const noexcept {
+        return (beta_decay_all != nullptr) ? (beta_decay_all + static_cast<size_t>(g) * bd_layer_stride) : nullptr;
+    }
+    __nv_bfloat16* conv_layer(int g) const noexcept {
+        return (conv_in_all != nullptr) ? (conv_in_all + static_cast<size_t>(g) * conv_layer_stride) : nullptr;
+    }
+};
+
+// ============================================================================
+// Group A: EXL3 GEMM + DFlash-2 Drafter + NVFP4 Dense Launchers
+// Implemented in `src/runners/nemochonk_gemm_kernels.cu`
+// ============================================================================
+extern cudaError_t exl3_mul1_gemm_f16_f16(
+    const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
+    __half* Y, int T, int K, int N, int bits_x2,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64);
+
+extern cudaError_t exl3_mul1_gemm_decode_f16_f32(
+    const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
+    float* Y, int T, int K, int N, int bits_x2,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t exl3_mul1_gemm_decode_bf16_f32(
+    const __nv_bfloat16* X, const uint16_t* trellis, const __half* suh, const __half* svh,
+    float* Y, int T, int K, int N, int bits_x2,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream);
+
+extern cudaError_t exl3_mul1_gemm_batched_proj_f16(
+    const __half* X, const Exl3BatchedProjItemHalf* projs, int num_projs,
+    int T, int K, void* workspace, size_t workspace_bytes,
+    cudaStream_t stream, PrefillMode prefill_mode);
+
+extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
+    const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
+    __half* Y, int max_slots, int K, int N, int bits_x2,
+    void* workspace, size_t workspace_bytes, cudaStream_t stream,
+    Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
+    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax);
+
+extern cudaError_t exl3_moe_csr_input_had_f16(
+    const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
+    __half* X_had, int K, cudaStream_t stream);
+
+extern void launch_dflash2_nvfp4_linear(
+    const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    __nv_bfloat16* Y_bf16, int T, int N, int K, cudaStream_t stream);
+
+extern void launch_nvfp4_dense_linear(
+    const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    __nv_bfloat16* Y_bf16, int T, int N, int K, cudaStream_t stream, bool bf16_act_prefill);
+
+extern void launch_dflash2_bf16_linear_b16(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
+    int T, int N, int K, cudaStream_t stream);
+
+extern void launch_bf16_dense_linear(
+    const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
+    int T, int N, int K, cudaStream_t stream);
+
+extern void launch_dflash2_rmsnorm_bf16_f32w(
+    const __nv_bfloat16* X, const float* W_f32, __nv_bfloat16* Y,
+    int T, int H, float eps, cudaStream_t stream);
+
+extern void launch_dflash2_nvfp4_batched_kv_slice(
+    const __nv_bfloat16* X_bf16, const DFlash2Nvfp4KvSliceBatchDesc& desc,
+    __nv_bfloat16* Y_all, int T, int N_kv, int K, cudaStream_t stream);
+
+extern void launch_dflash2_ctx_kv_prep_ring_batched(
+    const __nv_bfloat16* KV_ctx_all, const DFlash2CtxKvRingBatchDesc& desc,
+    const int32_t* pos_ids, int T_ctx, int Hkv, float rope_theta, float eps,
+    cudaStream_t stream);
+
+extern void launch_dflash2_ctx_kv_prep_ring(
+    const __nv_bfloat16* KV_ctx, const float* k_norm_w, const int32_t* pos_ids,
+    __nv_bfloat16* K_ring, __nv_bfloat16* V_ring,
+    int T_ctx, int Hkv, int swa_window, float rope_theta, float eps,
+    cudaStream_t stream, int ring_cap, bool apply_rope);
+
+extern void launch_dflash2_prepare_embed_norm0(
+    const __nv_bfloat16* W_embed, const float* norm0_w,
+    const int32_t* d_anchor_tok, const int32_t* d_anchor_pos,
+    __nv_bfloat16* H_out, __nv_bfloat16* X_norm_out,
+    int B, int H, int V, int32_t mask_token_id, float eps,
+    cudaStream_t stream, int32_t* out_block_tok, int32_t* out_block_pos);
+
+extern void launch_dflash2_grouped_conv_apply(
+    const __nv_bfloat16* X, const __nv_bfloat16* base_kernel, const __nv_bfloat16* delta,
+    __nv_bfloat16* Y, int B, int H, int conv_group_size, int side,
+    cudaStream_t stream, int conv_kernel_size);
+
+extern void launch_dflash2_qkv_prep_block(
+    const __nv_bfloat16* QKV_block, const float* q_norm_w, const float* k_norm_w,
+    const int32_t* d_anchor_pos,
+    __nv_bfloat16* Q_out, __nv_bfloat16* K_out, __nv_bfloat16* V_out,
+    int B, int Hq, int Hkv, float rope_theta, float eps,
+    cudaStream_t stream, bool apply_rope);
+
+extern void launch_dflash2_noncausal_swa_attn(
+    const __nv_bfloat16* Q_block, const __nv_bfloat16* K_ctx_ring, const __nv_bfloat16* V_ctx_ring,
+    const __nv_bfloat16* K_block, const __nv_bfloat16* V_block, __nv_bfloat16* Out,
+    const int32_t* d_anchor_pos, int B, int Hq, int Hkv, int swa_window,
+    cudaStream_t stream, int ring_cap);
+
+extern void launch_dflash2_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in, const __nv_bfloat16* base_kernel, const __nv_bfloat16* delta,
+    __nv_bfloat16* H_res, const float* norm_w, __nv_bfloat16* X_norm_out,
+    int B, int H, int conv_group_size, int side, float eps,
+    cudaStream_t stream, int norm_row_offset, int conv_kernel_size);
+
+extern void launch_dflash2_nvfp4_gate_up_swiglu(
+    const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    __nv_bfloat16* Y_bf16, int T, int I, int K, cudaStream_t stream);
+
+extern void launch_swiglu_packed_bf16(
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I, cudaStream_t stream);
+
+extern int dflash2_tree_effective_steps(int S, int B_verify, int max_depth) noexcept;
+
+extern void launch_dflash2_nvfp4_draft_head_selector_tree(
+    const __nv_bfloat16* H_in, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    float* blk_val_scratch, int32_t* blk_idx_scratch, float* cand_unary, int32_t* cand_ids,
+    const __nv_bfloat16* Z_proj, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+    const int32_t* d_anchor_tok, const int32_t* d_anchor_pos, DFlash2TreePlanDevice* out_plan,
+    int S, int K_sel, int R, int V_draft, int H, int B_verify,
+    int max_depth, int max_fanout, float tau_tree, float output_multiplier,
+    cudaStream_t stream, const int32_t* vocab_ids, int V_global,
+    int32_t* out_block_toks, const float* d_tau_tree, float* logits_fallback);
+
+extern void launch_dflash2_candidate_selector_tree(
+    const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
+    float* cand_unary, int32_t* cand_ids,
+    const __nv_bfloat16* Z_proj, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+    const int32_t* d_anchor_tok, const int32_t* d_anchor_pos, DFlash2TreePlanDevice* out_plan,
+    int S, int K_sel, int R, int V_draft, int B_verify,
+    int max_depth, int max_fanout, float tau_tree,
+    cudaStream_t stream, const int32_t* vocab_ids, int V_global,
+    int32_t* out_block_toks, const float* d_tau_tree);
+
+extern void launch_dflash2_nvfp4_draft_head_logits(
+    const __nv_bfloat16* H_in, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    float* Logits, int T, int V_draft, int H, float output_multiplier, cudaStream_t stream);
+
+extern void launch_dflash2_candidate_selector_dev(
+    const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
+    float* cand_unary, int32_t* cand_ids,
+    const __nv_bfloat16* Z_proj, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+    const int32_t* d_anchor_tok, const int32_t* d_anchor_pos,
+    const float* d_temperature, const uint64_t* d_seed, int32_t* out_block_toks,
+    int S, int K_sel, int R, int V, cudaStream_t stream,
+    const int32_t* vocab_ids, int V_global);
+
+extern void launch_dflash2_candidate_selector(
+    const float* U_logits, float* blk_val_scratch, int32_t* blk_idx_scratch,
+    float* cand_unary, int32_t* cand_ids,
+    const __nv_bfloat16* Z_proj, const __nv_bfloat16* pred_cb, const __nv_bfloat16* succ_cb,
+    const int32_t* d_anchor_tok, const int32_t* d_anchor_pos, int32_t* out_block_toks,
+    int S, int K_sel, int R, int V, float temperature, uint64_t seed,
+    cudaStream_t stream, const int32_t* vocab_ids, int V_global);
+
+extern void launch_dflash2_ingest_ctx_kv_tree(
+    const DFlash2IngestTreeDesc& desc,
+    const __nv_bfloat16* d_tap_buf, const int32_t* d_win_path,
+    const int32_t* d_n_commit, const int32_t* d_pos_ref,
+    __nv_bfloat16* d_tap_compact, __nv_bfloat16* d_ctx_proj, __nv_bfloat16* d_ctx_kv_all,
+    int T_cap, bool pos_is_post_commit, cudaStream_t stream);
+
+// ============================================================================
+// Group B: Nemochonk-Ops + Local Sampler/While/DSA/GDP/Pad/Unpad Launchers
+// Implemented in `src/runners/nemochonk_ops_kernels.cu`
+// ============================================================================
+extern size_t gdp_tree_fork_stack_bytes(int B_max, int H, int Dv, int Dk) noexcept;
+extern size_t gdp_tree_commit_cache_bytes(
+    int n_layers, int T_cap, int H, int d_tot, int P_hh, int Dk, int Dv) noexcept;
+extern GdpTreeCommitCache gdp_tree_bind_commit_cache(
+    void* ptr, int n_layers, int T_cap, int H, int d_tot, int P_hh, int Dk, int Dv) noexcept;
+extern size_t gdp_prefill_workspace_bytes(int T, int H, int Dk, int Dv, int P) noexcept;
+extern size_t nope_mqa_decode_scratch_bytes(int T, int Hq, int D, int n_splits) noexcept;
+extern size_t nemochonk_router_workspace_bytes(int T, int E) noexcept;
+
+extern void nemochonk_router_topk_csr(
+    const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
+    int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
+    int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+
+extern void latent_moe_reduce_rmsnorm(
+    const __half* expert_out, const float* raw_w, const int32_t* tok_slot_map,
+    const float* norm_weight, __half* y_out,
+    int T, int K, int D, float eps, cudaStream_t stream);
+
+extern void wide_residual_read_rmsnorm(
+    const float* streams, const float* read_logit, const float* rmsnorm_weight,
+    __half* out, int T, int H, float eps, cudaStream_t stream);
+
+extern void wide_residual_dual_read_rmsnorm(
+    const float* streams,
+    const float* read_logit_a, const float* rmsnorm_w_a, __half* out_a,
+    const float* read_logit_b, const float* rmsnorm_w_b, __half* out_b,
+    int T, int H, float eps, cudaStream_t stream);
+
+extern void wide_residual_write_then_read_rmsnorm(
+    const float* streams_in, float* streams_out, const __half* update,
+    const float* write_logit, const float* retention_logit,
+    const float* read_logit, const float* rmsnorm_weight, __half* out,
+    int T, int H, float max_forget, float eps, const __half* update_add,
+    cudaStream_t stream,
+    __nv_bfloat16* tap_out = nullptr, const float* tap_read_logit = nullptr,
+    int tap_slot = 0, int tap_n_taps = 0);
+
+extern void wide_residual_write_then_dual_read_rmsnorm(
+    const float* streams_in, float* streams_out, const __half* update,
+    const float* write_logit, const float* retention_logit,
+    const float* read_logit_a, const float* rmsnorm_w_a, __half* out_a,
+    const float* read_logit_b, const float* rmsnorm_w_b, __half* out_b,
+    int T, int H, float max_forget, float eps, const __half* update_add,
+    cudaStream_t stream,
+    __nv_bfloat16* tap_out = nullptr, const float* tap_read_logit = nullptr,
+    int tap_slot = 0, int tap_n_taps = 0);
+
+extern void wide_residual_write(
+    const float* streams_in, float* streams_out, const __half* update,
+    const float* write_logit, const float* retention_logit,
+    int T, int H, float max_forget, const __half* update_add,
+    cudaStream_t stream,
+    __nv_bfloat16* tap_out = nullptr, const float* tap_read_logit = nullptr,
+    int tap_slot = 0, int tap_n_taps = 0);
+
+extern void small_fp16_proj_dual(
+    const __half* X,
+    const __half* W0, __half* Y0, int N0,
+    const __half* W1, __half* Y1, int N1,
+    int T, int H, cudaStream_t stream);
+
+extern void small_fp16_proj_triple(
+    const __half* X,
+    const __half* W0, __half* Y0, int N0,
+    const __half* W1, __half* Y1, int N1,
+    const __half* W2, __half* Y2, int N2,
+    int T, int H, cudaStream_t stream);
+
+extern void gdp_causal_conv1d_silu_tree_plan(
+    const __half* q_raw, const __half* k_raw, const __half* v_raw,
+    const __nv_bfloat16* conv_w, const float* conv_bias,
+    const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_in_cache,
+    const DFlash2TreePlanDevice* d_plan,
+    float* q_out, float* k_out, float* v_out,
+    int T_cap, int d_q, int d_k, int d_v, cudaStream_t stream);
+
+extern void gdp_decode_fused_tree_plan(
+    const float* q_tilde, const float* k_tilde, const float* v_tilde,
+    const __half* z_gate, const __half* b_raw, const __half* a_raw,
+    const float* A_log, const float* dt_bias, const float* o_norm_w,
+    const float* S_in, float* S_fork_stack,
+    float* k_norm_cache, float* v_tilde_cache, float* beta_decay_cache,
+    const DFlash2TreePlanDevice* d_plan,
+    __half* out, int T_cap, int H, float rms_norm_eps,
+    bool has_decay_lower_bound, float decay_lower_bound,
+    cudaStream_t stream, bool use_cluster);
+
+extern void gdp_causal_conv1d_silu_sam_ro(
+    const __half* q_raw, const __half* k_raw, const __half* v_raw,
+    const __nv_bfloat16* conv_w, const float* conv_bias,
+    const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_in_cache,
+    float* q_out, float* k_out, float* v_out,
+    int T, int d_q, int d_k, int d_v, cudaStream_t stream);
+
+extern void gdp_decode_fused_sam_ro(
+    const float* q_tilde, const float* k_tilde, const float* v_tilde,
+    const __half* z_gate, const __half* b_raw, const __half* a_raw,
+    const float* A_log, const float* dt_bias, const float* o_norm_w,
+    const float* S_in,
+    float* k_norm_cache, float* v_tilde_cache, float* beta_decay_cache,
+    __half* out, int T, int H, float rms_norm_eps,
+    bool has_decay_lower_bound, float decay_lower_bound, cudaStream_t stream);
+
+extern void gdp_causal_conv1d_silu(
+    const __half* q_raw, const __half* k_raw, const __half* v_raw,
+    const __nv_bfloat16* conv_w, const float* conv_bias,
+    const __nv_bfloat16* conv_state_in, __nv_bfloat16* conv_state_out, __nv_bfloat16* conv_state_snap,
+    float* q_out, float* k_out, float* v_out,
+    int T, int d_q, int d_k, int d_v, cudaStream_t stream);
+
+extern void gdp_decode_fused(
+    const float* q_tilde, const float* k_tilde, const float* v_tilde,
+    const __half* z_gate, const __half* b_raw, const __half* a_raw,
+    const float* A_log, const float* dt_bias, const float* o_norm_w,
+    const float* S_in, float* S_out, float* S_snap,
+    __half* out, int T, int H, float rms_norm_eps,
+    bool has_decay_lower_bound, float decay_lower_bound, cudaStream_t stream);
+
+extern void gdp_prefill_chunked(
+    const float* q_tilde, const float* k_tilde, const float* v_tilde,
+    const __half* z_gate, const __half* b_raw, const __half* a_raw,
+    const float* A_log, const float* dt_bias, const float* o_norm_w,
+    const float* S_in, float* S_out, __half* out, void* workspace,
+    int T, int H, float rms_norm_eps,
+    bool has_decay_lower_bound, float decay_lower_bound, cudaStream_t stream);
+
+extern void gdp_commit_tree_path_all_layers(
+    float* const* S_live_ptrs, __nv_bfloat16* const* conv_live_ptrs,
+    const GdpTreeCommitCache& cache,
+    const int32_t* d_win_path, const int32_t* d_n_commit,
+    int host_n_commit, cudaStream_t stream);
+
+extern void gdp_commit_linear_all_layers(
+    float* const* S_live_ptrs, __nv_bfloat16* const* conv_live_ptrs,
+    const GdpTreeCommitCache& cache,
+    const int32_t* d_n_commit, int host_n_commit, cudaStream_t stream);
+
+extern void dsa_layernorm(
+    const __half* x_in, const float* weight, const float* bias, __half* y_out,
+    int T, int D, float eps, cudaStream_t stream);
+
+extern void dsa_k_ln_quant_scatter_fp8(
+    const __half* k_raw, const float* weight, const float* bias,
+    uint8_t* K_idx_pages_fp8, uint8_t* K_idx_scales_ue8m0,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, float eps, cudaStream_t stream);
+
+extern void dsa_knorm_scatter(
+    const __half* k_raw, const float* weight, const float* bias,
+    __half* K_idx_pages, const int32_t* page_table, const int32_t* pos_ids,
+    int T, float eps, cudaStream_t stream);
+
+extern void dsa_indexer_score_and_topk_fp8(
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* K_idx_pages_fp8, const uint8_t* K_idx_scales_ue8m0,
+    const int32_t* page_table, const int32_t* pos_ids,
+    float* scores, int32_t* topk_indices,
+    int T, int kv_len, int score_stride, int topk, float weight_scale, cudaStream_t stream);
+
+extern void dsa_indexer_score_fp8_tree_plan(
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* K_idx_pages_fp8, const uint8_t* K_idx_scales_ue8m0,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    float* scores, int T_cap, int max_ctx, int score_stride,
+    int topk_bypass, float weight_scale, cudaStream_t stream);
+
+extern void dsa_topk_select_tree_plan(
+    const float* scores, const DFlash2TreePlanDevice* d_plan, int32_t* topk_indices,
+    int T_cap, int score_stride, int topk, bool emit_short_identity, cudaStream_t stream);
+
+extern void dsa_indexer_score_fp8_dev_pos(
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* K_idx_pages_fp8, const uint8_t* K_idx_scales_ue8m0,
+    const int32_t* page_table, const int32_t* pos_ids, float* scores,
+    int T, int max_ctx, int score_stride, int topk, float weight_scale, cudaStream_t stream);
+
+extern void dsa_topk_select_dev_pos(
+    const float* scores, const int32_t* pos_ids, int32_t* topk_indices,
+    int T, int score_stride, int topk, cudaStream_t stream);
+
+extern void nope_mqa_kv_scatter(
+    const __half* K_in, const __half* V_in,
+    __half* K_pages_f16, __half* V_pages_f16,
+    int8_t* K_pages_i8, int8_t* V_pages_i8,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream);
+
+extern void nope_mqa_kv_scatter_k4v4(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_u4, uint8_t* V_pages_u4,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream);
+
+extern void nope_mqa_decode_k4v4_tree_plan(
+    const __half* Q, const uint8_t* K_pages_u4, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode_k4v4(
+    const __half* Q, const uint8_t* K_pages_u4, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_prefill_k4v4(
+    const __half* Q, const uint8_t* K_pages_u4, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode_tree_plan(
+    bool use_k8v8,
+    const __half* Q,
+    const __half* K_pages_f16, const __half* V_pages_f16,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode(
+    bool use_k8v8,
+    const __half* Q,
+    const __half* K_pages_f16, const __half* V_pages_f16,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_prefill(
+    bool use_k8v8,
+    const __half* Q,
+    const __half* K_pages_f16, const __half* V_pages_f16,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, float scale, cudaStream_t stream);
+
+extern void nope_mqa_compact_tree_kv_all_layers(
+    __half* const* K_pages_f16_ptrs, __half* const* V_pages_f16_ptrs,
+    int8_t* const* K_pages_i8_ptrs, int8_t* const* V_pages_i8_ptrs,
+    uint8_t* const* K_pages_u4_ptrs, uint8_t* const* V_pages_u4_ptrs,
+    float* const* K_scales_ptrs, float* const* V_scales_ptrs,
+    uint8_t* const* K_idx_pages_fp8_ptrs, uint8_t* const* K_idx_scales_ue8_ptrs,
+    __half* const* K_idx_pages_f16_ptrs,
+    const int32_t* page_table,
+    const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
+    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream);
+
+extern void nemochonk_tree_verify_commit_and_clamp_plan(
+    const int32_t* d_out_tok, const DFlash2TreePlanDevice* d_plan,
+    int32_t* d_win_path, int32_t* d_emit_tokens, int32_t* d_n_commit,
+    int32_t* d_next_anchor_tok, int32_t* d_pos, int32_t* d_pre_anchor_pos,
+    int32_t* d_hit_eos, const int32_t* d_emitted_so_far, const int32_t* d_eos_ids,
+    int num_eos, int max_emit_tokens, int max_ctx, int vocab_size, cudaStream_t stream);
+
+// Local Sampler / While / Spec-While / DSA / GDP / Pad / Unpad Launchers
+extern void launch_sample_logits(
+    const float* logits, const int32_t* counts,
+    const SampleParamsDevice* d_sp, const int32_t* d_use_pen,
+    const int32_t* pos_ids,
+    float* blk_val, int32_t* blk_idx,
+    int32_t* out_tok, int32_t* out_tok_mapped,
+    int T, int V, bool greedy_only, cudaStream_t stream);
+
+extern void launch_while_init(
+    WhileControlDevice* d_ctrl, SampleParamsDevice* d_sp,
+    int32_t* d_tok_in, int32_t* d_pos_ids, int32_t* d_token_counts,
+    SampleParamsDevice sp_val, WhileControlDevice ctrl_init,
+    int32_t first_tok, int32_t first_pos, cudaStream_t stream);
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+extern void launch_while_epilogue(
+    const int32_t* d_out_tok, int32_t* d_tok_in, int32_t* d_pos_ids,
+    int32_t* d_token_counts, WhileControlDevice* d_ctrl,
+    int32_t* d_out_ring_mapped, const int32_t* d_host_cancel_mapped,
+    cudaGraphConditionalHandle while_handle, cudaStream_t stream);
+
+extern void launch_spec_while_init(
+    SpecWhileControlDevice* d_ctrl, SampleParamsDevice* d_sp,
+    int32_t* d_anchor_tok, int32_t* d_anchor_pos, int32_t* d_use_pen,
+    float* d_draft_temp, uint64_t* d_draft_seed, float* d_tree_tau,
+    int32_t* d_token_counts, SampleParamsDevice sp_val, SpecWhileControlDevice ctrl_init,
+    float draft_temp, uint64_t draft_seed, float tree_tau, cudaStream_t stream);
+
+extern void launch_set_dsa_cond_handles(
+    const int32_t* d_pos_ptr, const int32_t* d_tree_sz,
+    int T_cap, int idx_budget, DsaCondHandleArray handles, cudaStream_t stream);
+
+extern void launch_spec_while_epilogue(
+    const int32_t* d_draft_tok, const int32_t* d_pred_tok,
+    int32_t* d_anchor_tok, int32_t* d_anchor_pos, int32_t* d_token_counts,
+    SpecWhileControlDevice* d_ctrl, SpecWhileIoMapped* d_io_mapped,
+    cudaGraphConditionalHandle while_handle, cudaStream_t stream);
+
+extern void launch_tree_spec_while_verify_clamp_publish(
+    bool use_while_handle, bool use_if_draft_handle,
+    const int32_t* d_out_tok, const DFlash2TreePlanDevice* d_plan,
+    int32_t* d_win_path, int32_t* d_emit_tokens, int32_t* d_n_commit,
+    int32_t* d_pre_anchor_pos, int32_t* d_anchor_tok, int32_t* d_anchor_pos,
+    int32_t* d_token_counts, SpecWhileControlDevice* d_ctrl, SpecWhileIoMapped* d_io_mapped,
+    cudaGraphConditionalHandle while_handle, cudaGraphConditionalHandle if_draft_handle,
+    cudaStream_t stream);
+#endif
+
+extern void launch_set_verify_pos(
+    const int32_t* d_anchor_pos, int32_t* d_pos_ids, int B, cudaStream_t stream);
+
+extern void launch_record_tokens(
+    const int32_t* toks, int32_t* counts, int n, int V, cudaStream_t stream);
+
+extern void launch_gdp_rollback_all_layers(
+    float* const* S_live_ptrs, const float* const* S_snap_ptrs,
+    __nv_bfloat16* const* conv_live_ptrs, const __nv_bfloat16* const* conv_snap_ptrs,
+    const int32_t* d_acc_idx, size_t S_elems_per_layer, size_t conv_elems_per_layer,
+    int num_gdp_layers, int blocks_x, cudaStream_t stream);
+
+extern void launch_fill_iota(int32_t* dst, int n, cudaStream_t stream);
+
+extern void launch_embed_expand_3stream(
+    const __nv_bfloat16* embed_w, const int32_t* tok_ids, float* streams,
+    int T, int H, int V, cudaStream_t stream);
+
+extern void launch_dsa_score_dev_pos(
+    const __half* q_idx, const __half* w_idx, const __half* K_idx_pages,
+    const int32_t* page_table, const int32_t* pos_ids, float* scores,
+    int T, int score_stride, int topk, float weight_scale, int score_ctas,
+    cudaStream_t stream);
+
+extern void launch_dsa_topk_dev_pos(
+    const float* scores, const int32_t* pos_ids, int32_t* topk_indices,
+    int T, int score_stride, int topk, cudaStream_t stream);
+
+extern void launch_pad_q_to16(
+    const __half* Q_in, __half* Q_pad, int T, int Hq, cudaStream_t stream);
+
+extern void launch_unpad_o_from16(
+    const __half* O_pad, __half* O_out, int T, int Hq, cudaStream_t stream);
+
+// Bulk tensor upload & Windows overlapped boot wrappers (container.hpp / nemochonk_fast_loader.hpp
+// guard CUDA upload helpers behind __CUDACC__, so these live in nemochonk_ops_kernels.cu).
+struct TensorUploadJobPod {
+    uint64_t    file_offset;
+    uint64_t    nbytes;
+    void*       device_dst;
+    uint64_t    expected_fnv1a;
+    const char* name;
+};
+
+extern void bulk_upload_tensors(
+    const optc::OptcReader& rd,
+    const TensorUploadJobPod* jobs,
+    size_t num_jobs,
+    bool verify_checksum,
+    cudaStream_t stream);
+
+#if defined(_WIN32)
+struct OverlappedBootLoaderHandle;
+extern OverlappedBootLoaderHandle* create_overlapped_boot_loader();
+extern void destroy_overlapped_boot_loader(OverlappedBootLoaderHandle* handle) noexcept;
+extern void overlapped_boot_start_preread(
+    OverlappedBootLoaderHandle* handle,
+    const optc::fast_boot::FastLoadSegment* segments,
+    size_t num_segments);
+extern void overlapped_boot_start_streaming(
+    OverlappedBootLoaderHandle* handle,
+    uint8_t* const* d_dsts,
+    size_t num_dsts);
+extern optc::fast_boot::FastBootStats overlapped_boot_wait_streaming(
+    OverlappedBootLoaderHandle* handle);
+#endif
+
+} // namespace optc::nemo_launch

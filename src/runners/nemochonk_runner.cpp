@@ -1,4 +1,4 @@
-// NemoChonk-Nano-95B-A7B Blackwell CUDA Runner (`src/runners/nemochonk_runner.cu`, sm_120a, -rdc=false)
+// NemoChonk-Nano-95B-A7B Pure C++20 Host Orchestration TU (`src/runners/nemochonk_runner.cpp`)
 // Isolated TU implementing `IModelRunner` for `ArchFamily::NEMOCHONK_LATENT_MOE`:
 //   - 3-stream Wide Residual trunk (`ExpandStreams` broadcast -> 40L hybrid -> `wide_residual_readout` + `final_norm` -> EXL3 `lm_head`)
 //   - 32 Gated DeltaProduct (GDP P=3 Householder, K_conv=4, H=24, Dk=128, Dv=64) layers with O(1) rollback snapshots
@@ -26,10 +26,7 @@
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
 
-#include "dflash2_drafter.cuh"
-#include "exl3_mul1_gemm.cuh"
-#include "nemochonk_ops.cuh"
-#include "nvfp4_dense_gemm.cuh"
+#include "nemochonk_launchers.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -532,1699 +529,6 @@ inline size_t align256(size_t n) noexcept {
     return (n + 255ULL) & ~255ULL;
 }
 
-// ============================================================================
-// Section 2: Self-Contained 0B-Spill Sampler & CUDA-Graph Control Kernels
-// ============================================================================
-namespace nemo_sampler {
-
-static constexpr int kMaxTopK            = 64;
-static constexpr int kStage1Blocks       = 256;
-static constexpr int kTopkStage1Blocks   = 64;
-static constexpr int kWhileRingCap       = 128;
-static constexpr int kMaxWhileEos        = 8;
-static constexpr int kSpecWhileMaxRounds = 128;
-static constexpr int kMaxDsaCondHandles  = 16;
-static constexpr int kSamBuckets         = 4;
-static constexpr int kMaxSamTokens       = 64;
-static constexpr int kRunnerMaxSpecBlock =
-    (kernels::kDFlash2MaxBlockSize > 32) ? kernels::kDFlash2MaxBlockSize : 32;
-
-struct SampleParamsDevice {
-    int32_t  top_k;
-    float    temperature;
-    float    top_p;
-    float    min_p;
-    uint64_t seed;
-    float    presence_penalty;
-    float    frequency_penalty;
-};
-
-struct alignas(64) WhileControlDevice {
-    uint32_t steps_executed;
-    uint32_t max_steps;
-    int32_t  vocab_size;
-    int32_t  use_pen;
-    int32_t  num_eos;
-    int32_t  pad0;
-    int32_t  eos_ids[kMaxWhileEos];
-};
-
-struct alignas(64) WhileIoMapped {
-    alignas(64) int32_t host_cancel;
-    alignas(64) int32_t out_ring[kWhileRingCap];
-};
-
-struct alignas(64) SpecWhileControlDevice {
-    uint32_t rounds_executed;
-    uint32_t max_rounds;
-    int32_t  emitted_tokens;
-    int32_t  max_emit_tokens;
-    int32_t  max_ctx;
-    int32_t  B;
-    int32_t  vocab_size;
-    int32_t  use_pen;
-    int32_t  num_eos;
-    int32_t  last_n_commit;
-    int32_t  last_accepted;
-    int32_t  hit_eos_or_stop;
-    int32_t  next_anchor_tok;
-    int32_t  next_anchor_pos;
-    int32_t  eos_ids[kMaxWhileEos];
-};
-
-struct alignas(64) SpecWhileRoundRecord {
-    int32_t draft_tok[kRunnerMaxSpecBlock];
-    int32_t pred_tok[kRunnerMaxSpecBlock];
-    int32_t start_pos;
-    int32_t accepted_draft;
-    alignas(64) int32_t n_commit_ready; // 0 = pending, >0 = n_commit ready (st.release.sys LAST!)
-};
-
-struct alignas(64) SpecWhileIoMapped {
-    alignas(64) int32_t host_cancel;
-    alignas(64) uint32_t rounds_executed;
-    int32_t next_anchor_tok;
-    int32_t next_anchor_pos;
-    int32_t pad_summary;
-    alignas(64) SpecWhileRoundRecord rounds[kSpecWhileMaxRounds];
-};
-
-struct alignas(64) MappedIoBlock {
-    int32_t  tok_in[kRunnerMaxSpecBlock];
-    int32_t  pos_ids[kRunnerMaxSpecBlock];
-    int32_t  anchor_tok;
-    int32_t  anchor_pos;
-    int32_t  use_pen;
-    int32_t  pad0;
-    float    draft_temperature;
-    uint32_t pad1;
-    uint64_t draft_seed;
-    SampleParamsDevice sample_params;
-    alignas(64) int32_t draft_tok[kRunnerMaxSpecBlock];
-    alignas(64) int32_t out_tok[kMaxSamTokens];
-};
-
-__device__ __forceinline__ void store_release_sys_s32(int32_t* ptr, int32_t val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("st.release.sys.global.s32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
-#else
-    __threadfence_system();
-    *reinterpret_cast<volatile int32_t*>(ptr) = val;
-#endif
-}
-
-__device__ __forceinline__ int32_t load_acquire_sys_s32(const int32_t* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    int32_t v = 0;
-    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
-    return v;
-#else
-    int32_t v = *reinterpret_cast<const volatile int32_t*>(ptr);
-    __threadfence_system();
-    return v;
-#endif
-}
-
-__device__ __forceinline__ float philox4x32_10_u01(uint64_t seed, uint32_t pos, uint32_t salt) {
-    uint32_t c0 = pos;
-    uint32_t c1 = salt;
-    uint32_t c2 = 0x9E3779B9u;
-    uint32_t c3 = 0xBB67AE85u;
-    uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
-    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
-    constexpr uint32_t kM0 = 0xD2511F53u;
-    constexpr uint32_t kM1 = 0xCD9E8D57u;
-    constexpr uint32_t kW0 = 0x9E3779B9u;
-    constexpr uint32_t kW1 = 0xBB67AE85u;
-    #pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        const uint64_t p0 = static_cast<uint64_t>(kM0) * static_cast<uint64_t>(c0);
-        const uint64_t p1 = static_cast<uint64_t>(kM1) * static_cast<uint64_t>(c2);
-        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
-        const uint32_t lo0 = static_cast<uint32_t>(p0);
-        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
-        const uint32_t lo1 = static_cast<uint32_t>(p1);
-        c0 = hi1 ^ c1 ^ k0;
-        c1 = lo1;
-        c2 = hi0 ^ c3 ^ k1;
-        c3 = lo0;
-        k0 += kW0;
-        k1 += kW1;
-    }
-    const float u = static_cast<float>(c0 >> 8) * (1.0f / 16777216.0f);
-    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
-}
-
-__device__ __forceinline__ float penalized_logit(
-    float v, int32_t id,
-    const int32_t* __restrict__ token_counts,
-    int32_t use_pen, float pres_pen, float freq_pen
-) {
-    if (use_pen != 0 && token_counts != nullptr) {
-        const int32_t c = token_counts[id];
-        if (c > 0) {
-            v -= pres_pen + freq_pen * static_cast<float>(c);
-        }
-    }
-    return v;
-}
-
-__device__ __forceinline__ uint32_t samp_f32_to_sortable(float v) {
-    v += 0.0f; // canonicalize -0.0f -> +0.0f so sortable key matches float == tie-breaking
-    const uint32_t bits = __float_as_uint(v);
-    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-}
-
-// Warp-accelerated 256-element descending bitonic sort on shared arrays (key desc, idx asc tie-break).
-// Only 9 __syncthreads() across the entire 256-element sort (0B spills, 0B stack)!
-__device__ __forceinline__ void samp_bitonic_sort_256_desc(
-    uint32_t* sh_k, float* sh_v, int32_t* sh_i, int tid
-) {
-    uint32_t my_k = sh_k[tid];
-    float    my_v = sh_v[tid];
-    int32_t  my_i = sh_i[tid];
-
-    auto warp_bitonic = [&](int size, int start_step) {
-        const bool dir_desc = ((tid & size) == 0);
-        #pragma unroll
-        for (int step = 16; step >= 1; step >>= 1) {
-            if (step <= start_step) {
-                const uint32_t pk = __shfl_xor_sync(0xffffffffu, my_k, step);
-                const float    pv = __shfl_xor_sync(0xffffffffu, my_v, step);
-                const int32_t  pi = __shfl_xor_sync(0xffffffffu, my_i, step);
-                const int partner = tid ^ step;
-                const bool keep_better = (tid < partner) ? dir_desc : !dir_desc;
-                const bool my_better   = (my_k > pk) || (my_k == pk && my_i < pi);
-                if (my_better != keep_better) {
-                    my_k = pk;
-                    my_v = pv;
-                    my_i = pi;
-                }
-            }
-        }
-    };
-
-    // Stages size = 2, 4, 8, 16, 32: pure warp shuffle (0 __syncthreads()!)
-    warp_bitonic(2,  1);
-    warp_bitonic(4,  2);
-    warp_bitonic(8,  4);
-    warp_bitonic(16, 8);
-    warp_bitonic(32, 16);
-
-    // Stages size = 64, 128, 256: SMEM for step >= 32, then warp shuffle for step <= 16
-    #pragma unroll
-    for (int stage = 0; stage < 3; ++stage) {
-        const int size = 64 << stage;
-        const bool dir_desc = ((tid & size) == 0);
-        sh_k[tid] = my_k;
-        sh_v[tid] = my_v;
-        sh_i[tid] = my_i;
-        __syncthreads();
-        for (int step = size >> 1; step >= 32; step >>= 1) {
-            const int partner = tid ^ step;
-            if (partner > tid) {
-                const uint32_t ka = sh_k[tid], kb = sh_k[partner];
-                const int32_t  ia = sh_i[tid], ib = sh_i[partner];
-                const bool a_gt_b = (ka > kb) || (ka == kb && ia < ib);
-                if (dir_desc ? (!a_gt_b) : a_gt_b) {
-                    const float va = sh_v[tid], vb = sh_v[partner];
-                    sh_k[tid] = kb; sh_k[partner] = ka;
-                    sh_v[tid] = vb; sh_v[partner] = va;
-                    sh_i[tid] = ib; sh_i[partner] = ia;
-                }
-            }
-            __syncthreads();
-        }
-        my_k = sh_k[tid];
-        my_v = sh_v[tid];
-        my_i = sh_i[tid];
-        warp_bitonic(size, 16);
-    }
-
-    sh_k[tid] = my_k;
-    sh_v[tid] = my_v;
-    sh_i[tid] = my_i;
-    __syncthreads();
-}
-
-// Find exact cutoff bin in reverse over 2048-bin SMEM histogram where count(bin > cut) < target <= count(bin >= cut).
-__device__ __forceinline__ void samp_find_hist_cutoff(
-    const uint32_t* sh_hist, uint32_t* sh_warp_sum,
-    uint32_t& sh_cut_bin, uint32_t& sh_gt_cnt, uint32_t& sh_eq_cnt,
-    int n_bins, int target, int tid
-) {
-    const int wp = tid >> 5;
-    const int ln = tid & 31;
-    const int bins_per_warp = n_bins >> 3; // 256 for 2048, 128 for 1024
-    const int w_hi = n_bins - 1 - wp * bins_per_warp;
-    const int w_lo = w_hi - bins_per_warp + 1;
-
-    uint32_t s = 0u;
-    for (int b = w_lo + ln; b <= w_hi; b += 32) s += sh_hist[b];
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_down_sync(0xffffffffu, s, o);
-    if (ln == 0) sh_warp_sum[wp] = s;
-    __syncthreads();
-
-    if (tid == 0) {
-        uint32_t acc = 0u;
-        int hit_w = 7;
-        for (int w = 0; w < 8; ++w) {
-            if (acc + sh_warp_sum[w] >= static_cast<uint32_t>(target)) {
-                hit_w = w;
-                break;
-            }
-            acc += sh_warp_sum[w];
-        }
-        const int hi = n_bins - 1 - hit_w * bins_per_warp;
-        const int lo = hi - bins_per_warp + 1;
-        uint32_t cut = static_cast<uint32_t>(lo);
-        uint32_t eq  = 0u;
-        for (int b = hi; b >= lo; --b) {
-            const uint32_t c = sh_hist[b];
-            if (acc + c >= static_cast<uint32_t>(target)) {
-                cut = static_cast<uint32_t>(b);
-                eq  = c;
-                break;
-            }
-            acc += c;
-        }
-        sh_cut_bin = cut;
-        sh_gt_cnt  = acc;
-        sh_eq_cnt  = eq;
-    }
-    __syncthreads();
-}
-
-static __global__ __launch_bounds__(256, 4)
-void nemo_argmax_stage1_kernel(
-    const float* __restrict__ logits,     // [T, V]
-    const int32_t* __restrict__ counts,   // optional [V]
-    const SampleParamsDevice* __restrict__ d_sp,
-    const int32_t* __restrict__ d_use_pen,
-    float* __restrict__ blk_val,          // [T, 256]
-    int32_t* __restrict__ blk_idx,        // [T, 256]
-    int V
-) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int b = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wp = tid >> 5;
-    const int ln = tid & 31;
-
-    const int32_t use_pen = (d_use_pen != nullptr) ? *d_use_pen : 0;
-    const float pres_pen = (d_sp != nullptr) ? d_sp->presence_penalty : 0.0f;
-    const float freq_pen = (d_sp != nullptr) ? d_sp->frequency_penalty : 0.0f;
-
-    const float* row = logits + static_cast<size_t>(t) * V;
-    float bv = -1e30f;
-    int32_t bi = 0x7fffffff;
-
-    const bool vec4_ok = ((V & 3) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
-    if (vec4_ok) {
-        const int v4 = V >> 2;
-        const float4* row4 = reinterpret_cast<const float4*>(row);
-        auto check_one = [&](float v, int32_t idx) {
-            if (!isfinite(v)) v = -1e30f;
-            else v = penalized_logit(v, idx, counts, use_pen, pres_pen, freq_pen);
-            if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
-        };
-        for (int i4 = b * 256 + tid; i4 < v4; i4 += kStage1Blocks * 256) {
-            const float4 f = row4[i4];
-            const int32_t base = i4 << 2;
-            check_one(f.x, base + 0);
-            check_one(f.y, base + 1);
-            check_one(f.z, base + 2);
-            check_one(f.w, base + 3);
-        }
-    } else {
-        for (int i = b * 256 + tid; i < V; i += kStage1Blocks * 256) {
-            float v = row[i];
-            if (!isfinite(v)) v = -1e30f;
-            else v = penalized_logit(v, i, counts, use_pen, pres_pen, freq_pen);
-            if (v > bv || (v == bv && i < bi)) {
-                bv = v;
-                bi = i;
-            }
-        }
-    }
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-
-    __shared__ float sh_v[8];
-    __shared__ int32_t sh_i[8];
-    if (ln == 0) { sh_v[wp] = bv; sh_i[wp] = bi; }
-    __syncthreads();
-
-    if (tid < 32) {
-        float vv = (tid < 8) ? sh_v[tid] : -1e30f;
-        int32_t ii = (tid < 8) ? sh_i[tid] : 0x7fffffff;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, vv, o);
-            const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
-            if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
-        }
-        if (tid == 0) {
-            blk_val[static_cast<size_t>(t) * kStage1Blocks + b] = vv;
-            blk_idx[static_cast<size_t>(t) * kStage1Blocks + b] = (ii == 0x7fffffff) ? 0 : ii;
-        }
-    }
-}
-
-static __global__ __launch_bounds__(256, 4)
-void nemo_argmax_stage2_kernel(
-    const float* __restrict__ blk_val,
-    const int32_t* __restrict__ blk_idx,
-    int32_t* __restrict__ out_tok,
-    int32_t* __restrict__ out_tok_mapped
-) {
-    const int t = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wp = tid >> 5;
-    const int ln = tid & 31;
-
-    float bv = blk_val[static_cast<size_t>(t) * kStage1Blocks + tid];
-    int32_t bi = blk_idx[static_cast<size_t>(t) * kStage1Blocks + tid];
-
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-        const int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-    }
-
-    __shared__ float sh_v[8];
-    __shared__ int32_t sh_i[8];
-    if (ln == 0) { sh_v[wp] = bv; sh_i[wp] = bi; }
-    __syncthreads();
-
-    if (tid < 32) {
-        float vv = (tid < 8) ? sh_v[tid] : -1e30f;
-        int32_t ii = (tid < 8) ? sh_i[tid] : 0x7fffffff;
-        #pragma unroll
-        for (int o = 4; o > 0; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, vv, o);
-            const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
-            if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
-        }
-        if (tid == 0) {
-            const int32_t tok = (ii == 0x7fffffff) ? 0 : ii;
-            if (out_tok != nullptr) out_tok[t] = tok;
-            if (out_tok_mapped != nullptr) store_release_sys_s32(out_tok_mapped + t, tok);
-        }
-    }
-}
-
-// Wave N5 Vectorized `float4` + 11-bit SMEM Radix + 256-Elem Warp-Bitonic Top-K Sampler (0B spills, 0B stack!)
-// Replaces 128-barrier K=64 scalar loop (~121 us @ B=8) with ~12-16 us exact 1-pass float4 scan!
-static __global__ __launch_bounds__(256, 2)
-void nemo_sample_topk_stage1_kernel(
-    const float* __restrict__ logits,
-    const int32_t* __restrict__ counts,
-    const SampleParamsDevice* __restrict__ d_sp,
-    const int32_t* __restrict__ d_use_pen,
-    float* __restrict__ blk_val,          // [T, kTopkStage1Blocks, kMaxTopK]
-    int32_t* __restrict__ blk_idx,        // [T, kTopkStage1Blocks, kMaxTopK]
-    int V
-) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int b = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wp = tid >> 5;
-    const int ln = tid & 31;
-
-    const SampleParamsDevice sp = *d_sp;
-    const int K = (sp.temperature <= 0.0f) ? 1 : max(1, min(sp.top_k, kMaxTopK));
-    const int32_t use_pen = (d_use_pen != nullptr) ? *d_use_pen : 0;
-
-    const float* row = logits + static_cast<size_t>(t) * V;
-    const size_t out_base = (static_cast<size_t>(t) * kTopkStage1Blocks + b) * kMaxTopK;
-
-    // Partition [0, V) into kTopkStage1Blocks (64) contiguous 4-aligned slices (~4,096 elems @ V=262,144)
-    const int chunk = (((V + kTopkStage1Blocks - 1) / kTopkStage1Blocks) + 3) & ~3;
-    const int s_beg = b * chunk;
-    const int s_end = min(V, s_beg + chunk);
-    const int s_len = max(0, s_end - s_beg);
-
-    if (s_len == 0) {
-        if (tid < K) {
-            blk_val[out_base + tid] = -1e30f;
-            blk_idx[out_base + tid] = 0x7fffffff;
-        }
-        return;
-    }
-
-    __shared__ uint32_t sh_hist[2048];
-    __shared__ uint32_t sh_warp_sum[8];
-    __shared__ uint32_t sh_cand_k[256];
-    __shared__ float    sh_cand_v[256];
-    __shared__ int32_t  sh_cand_i[256];
-    __shared__ int32_t  sh_cand_cnt;
-    __shared__ uint32_t sh_cut_bin;
-    __shared__ uint32_t sh_gt_cnt;
-    __shared__ uint32_t sh_eq_cnt;
-
-    auto clean_val = [&](float v, int32_t idx) -> float {
-        if (!isfinite(v)) return -1e30f;
-        v = penalized_logit(v, idx, counts, use_pen, sp.presence_penalty, sp.frequency_penalty);
-        return (v < -1e30f) ? -1e30f : v;
-    };
-
-    const bool vec4_ok = ((V & 3) == 0) && ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
-    const int  eff_k   = min(K, s_len);
-
-    // Fast path for V <= 262,144 (chunk <= 4096): load all <= 4 float4s per thread into registers ONCE!
-    if (chunk <= 4096) {
-        float4 fv0 = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
-        float4 fv1 = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
-        float4 fv2 = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
-        float4 fv3 = make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
-        const int32_t i0 = s_beg + (tid << 2);
-        const int32_t i1 = i0 + 1024;
-        const int32_t i2 = i0 + 2048;
-        const int32_t i3 = i0 + 3072;
-
-        auto load4 = [&](int32_t base_i) -> float4 {
-            if (base_i >= s_end) return make_float4(-1e30f, -1e30f, -1e30f, -1e30f);
-            float4 f;
-            if (vec4_ok && base_i + 4 <= s_end) {
-                f = *reinterpret_cast<const float4*>(row + base_i);
-            } else {
-                f.x = (base_i + 0 < s_end) ? row[base_i + 0] : -1e30f;
-                f.y = (base_i + 1 < s_end) ? row[base_i + 1] : -1e30f;
-                f.z = (base_i + 2 < s_end) ? row[base_i + 2] : -1e30f;
-                f.w = (base_i + 3 < s_end) ? row[base_i + 3] : -1e30f;
-            }
-            if (base_i + 0 < s_end) f.x = clean_val(f.x, base_i + 0);
-            if (base_i + 1 < s_end) f.y = clean_val(f.y, base_i + 1);
-            if (base_i + 2 < s_end) f.z = clean_val(f.z, base_i + 2);
-            if (base_i + 3 < s_end) f.w = clean_val(f.w, base_i + 3);
-            return f;
-        };
-
-        fv0 = load4(i0);
-        fv1 = load4(i1);
-        fv2 = load4(i2);
-        fv3 = load4(i3);
-
-        if (K == 1) {
-            float bv = -1e30f;
-            int32_t bi = 0x7fffffff;
-            auto upd4 = [&](float4 f, int32_t base_i) {
-                if (base_i + 0 < s_end && (f.x > bv || (f.x == bv && base_i + 0 < bi))) { bv = f.x; bi = base_i + 0; }
-                if (base_i + 1 < s_end && (f.y > bv || (f.y == bv && base_i + 1 < bi))) { bv = f.y; bi = base_i + 1; }
-                if (base_i + 2 < s_end && (f.z > bv || (f.z == bv && base_i + 2 < bi))) { bv = f.z; bi = base_i + 2; }
-                if (base_i + 3 < s_end && (f.w > bv || (f.w == bv && base_i + 3 < bi))) { bv = f.w; bi = base_i + 3; }
-            };
-            upd4(fv0, i0); upd4(fv1, i1); upd4(fv2, i2); upd4(fv3, i3);
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-            }
-            if (ln == 0) { sh_cand_v[wp] = bv; sh_cand_i[wp] = bi; }
-            __syncthreads();
-            if (tid < 32) {
-                float vv = (tid < 8) ? sh_cand_v[tid] : -1e30f;
-                int32_t ii = (tid < 8) ? sh_cand_i[tid] : 0x7fffffff;
-                #pragma unroll
-                for (int o = 4; o > 0; o >>= 1) {
-                    const float ov = __shfl_down_sync(0xffffffffu, vv, o);
-                    const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
-                    if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
-                }
-                if (tid == 0) {
-                    blk_val[out_base] = vv;
-                    blk_idx[out_base] = (ii == 0x7fffffff) ? 0 : ii;
-                }
-            }
-            return;
-        }
-
-        // Pass 1: 11-bit top-of-sortable-float SMEM histogram (2048 bins)
-        for (int u = tid; u < 2048; u += 256) sh_hist[u] = 0u;
-        if (tid == 0) sh_cand_cnt = 0;
-        __syncthreads();
-
-        auto hist_one = [&](float v, int32_t idx) {
-            if (idx < s_end) atomicAdd(&sh_hist[samp_f32_to_sortable(v) >> 21], 1u);
-        };
-        auto hist4 = [&](float4 f, int32_t base_i) {
-            hist_one(f.x, base_i + 0); hist_one(f.y, base_i + 1);
-            hist_one(f.z, base_i + 2); hist_one(f.w, base_i + 3);
-        };
-        hist4(fv0, i0); hist4(fv1, i1); hist4(fv2, i2); hist4(fv3, i3);
-        __syncthreads();
-
-        samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 2048, eff_k, tid);
-        const uint32_t cut1 = sh_cut_bin;
-        const uint32_t tot1 = sh_gt_cnt + sh_eq_cnt;
-
-        auto push_cand = [&](float v, int32_t idx, uint32_t key) {
-            const int pos = atomicAdd(&sh_cand_cnt, 1);
-            if (pos < 256) {
-                sh_cand_k[pos] = key;
-                sh_cand_v[pos] = v;
-                sh_cand_i[pos] = idx;
-            }
-        };
-
-        if (tot1 <= 256u) {
-            // 99.999% fast path: compact all elements with (key >> 21) >= cut1 and bitonic-sort!
-            auto emit4 = [&](float4 f, int32_t base_i) {
-                if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 21) >= cut1) push_cand(f.x, base_i + 0, k); }
-                if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 21) >= cut1) push_cand(f.y, base_i + 1, k); }
-                if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 21) >= cut1) push_cand(f.z, base_i + 2, k); }
-                if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 21) >= cut1) push_cand(f.w, base_i + 3, k); }
-            };
-            emit4(fv0, i0); emit4(fv1, i1); emit4(fv2, i2); emit4(fv3, i3);
-            __syncthreads();
-        } else {
-            // Exact multi-pass refinement for heavy ties in cut1 (e.g. uniform/zero logits)
-            auto emit_gt1 = [&](float4 f, int32_t base_i) {
-                if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 21) > cut1) push_cand(f.x, base_i + 0, k); }
-                if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 21) > cut1) push_cand(f.y, base_i + 1, k); }
-                if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 21) > cut1) push_cand(f.z, base_i + 2, k); }
-                if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 21) > cut1) push_cand(f.w, base_i + 3, k); }
-            };
-            emit_gt1(fv0, i0); emit_gt1(fv1, i1); emit_gt1(fv2, i2); emit_gt1(fv3, i3);
-            for (int u = tid; u < 2048; u += 256) sh_hist[u] = 0u;
-            __syncthreads();
-
-            const int rem1 = eff_k - sh_cand_cnt;
-            auto hist2_4 = [&](float4 f, int32_t base_i) {
-                if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 21) == cut1) atomicAdd(&sh_hist[(k >> 10) & 0x7FFu], 1u); }
-                if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 21) == cut1) atomicAdd(&sh_hist[(k >> 10) & 0x7FFu], 1u); }
-                if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 21) == cut1) atomicAdd(&sh_hist[(k >> 10) & 0x7FFu], 1u); }
-                if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 21) == cut1) atomicAdd(&sh_hist[(k >> 10) & 0x7FFu], 1u); }
-            };
-            hist2_4(fv0, i0); hist2_4(fv1, i1); hist2_4(fv2, i2); hist2_4(fv3, i3);
-            __syncthreads();
-            samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 2048, rem1, tid);
-            const uint32_t pfx2 = (cut1 << 11) | sh_cut_bin;
-
-            if (static_cast<uint32_t>(sh_cand_cnt) + sh_gt_cnt + sh_eq_cnt <= 256u) {
-                auto emit_ge2 = [&](float4 f, int32_t base_i) {
-                    if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 21) == cut1 && (k >> 10) >= pfx2) push_cand(f.x, base_i + 0, k); }
-                    if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 21) == cut1 && (k >> 10) >= pfx2) push_cand(f.y, base_i + 1, k); }
-                    if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 21) == cut1 && (k >> 10) >= pfx2) push_cand(f.z, base_i + 2, k); }
-                    if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 21) == cut1 && (k >> 10) >= pfx2) push_cand(f.w, base_i + 3, k); }
-                };
-                emit_ge2(fv0, i0); emit_ge2(fv1, i1); emit_ge2(fv2, i2); emit_ge2(fv3, i3);
-                __syncthreads();
-            } else {
-                auto emit_gt2 = [&](float4 f, int32_t base_i) {
-                    if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 21) == cut1 && (k >> 10) > pfx2) push_cand(f.x, base_i + 0, k); }
-                    if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 21) == cut1 && (k >> 10) > pfx2) push_cand(f.y, base_i + 1, k); }
-                    if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 21) == cut1 && (k >> 10) > pfx2) push_cand(f.z, base_i + 2, k); }
-                    if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 21) == cut1 && (k >> 10) > pfx2) push_cand(f.w, base_i + 3, k); }
-                };
-                emit_gt2(fv0, i0); emit_gt2(fv1, i1); emit_gt2(fv2, i2); emit_gt2(fv3, i3);
-                for (int u = tid; u < 1024; u += 256) sh_hist[u] = 0u;
-                __syncthreads();
-
-                const int rem2 = eff_k - sh_cand_cnt;
-                auto hist3_4 = [&](float4 f, int32_t base_i) {
-                    if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 10) == pfx2) atomicAdd(&sh_hist[k & 0x3FFu], 1u); }
-                    if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 10) == pfx2) atomicAdd(&sh_hist[k & 0x3FFu], 1u); }
-                    if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 10) == pfx2) atomicAdd(&sh_hist[k & 0x3FFu], 1u); }
-                    if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 10) == pfx2) atomicAdd(&sh_hist[k & 0x3FFu], 1u); }
-                };
-                hist3_4(fv0, i0); hist3_4(fv1, i1); hist3_4(fv2, i2); hist3_4(fv3, i3);
-                __syncthreads();
-                samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 1024, rem2, tid);
-                const uint32_t cut_key = (pfx2 << 10) | sh_cut_bin;
-
-                auto emit_gt3 = [&](float4 f, int32_t base_i) {
-                    if (base_i + 0 < s_end) { uint32_t k = samp_f32_to_sortable(f.x); if ((k >> 10) == pfx2 && k > cut_key) push_cand(f.x, base_i + 0, k); }
-                    if (base_i + 1 < s_end) { uint32_t k = samp_f32_to_sortable(f.y); if ((k >> 10) == pfx2 && k > cut_key) push_cand(f.y, base_i + 1, k); }
-                    if (base_i + 2 < s_end) { uint32_t k = samp_f32_to_sortable(f.z); if ((k >> 10) == pfx2 && k > cut_key) push_cand(f.z, base_i + 2, k); }
-                    if (base_i + 3 < s_end) { uint32_t k = samp_f32_to_sortable(f.w); if ((k >> 10) == pfx2 && k > cut_key) push_cand(f.w, base_i + 3, k); }
-                };
-                emit_gt3(fv0, i0); emit_gt3(fv1, i1); emit_gt3(fv2, i2); emit_gt3(fv3, i3);
-                __syncthreads();
-
-                // Exact lowest-index tie break for `key == cut_key` in ascending index order!
-                auto emit_eq_slice = [&](float4 f, int32_t base_i) {
-                    const int need = eff_k - sh_cand_cnt;
-                    if (need <= 0) return;
-                    const bool m0 = (base_i + 0 < s_end) && (samp_f32_to_sortable(f.x) == cut_key);
-                    const bool m1 = (base_i + 1 < s_end) && (samp_f32_to_sortable(f.y) == cut_key);
-                    const bool m2 = (base_i + 2 < s_end) && (samp_f32_to_sortable(f.z) == cut_key);
-                    const bool m3 = (base_i + 3 < s_end) && (samp_f32_to_sortable(f.w) == cut_key);
-                    int tc = (m0 ? 1 : 0) + (m1 ? 1 : 0) + (m2 ? 1 : 0) + (m3 ? 1 : 0);
-                    int wp_exc = tc;
-                    #pragma unroll
-                    for (int o = 1; o < 32; o <<= 1) {
-                        const int up = __shfl_up_sync(0xffffffffu, wp_exc, o);
-                        if (ln >= o) wp_exc += up;
-                    }
-                    if (ln == 31) sh_warp_sum[wp] = static_cast<uint32_t>(wp_exc);
-                    wp_exc -= tc;
-                    __syncthreads();
-                    int blk_off = 0;
-                    for (int w = 0; w < wp; ++w) blk_off += static_cast<int>(sh_warp_sum[w]);
-                    int cur_base = sh_cand_cnt;
-                    int pos = cur_base + blk_off + wp_exc;
-                    if (m0 && pos < eff_k) { sh_cand_k[pos] = cut_key; sh_cand_v[pos] = f.x; sh_cand_i[pos] = base_i + 0; ++pos; }
-                    if (m1 && pos < eff_k) { sh_cand_k[pos] = cut_key; sh_cand_v[pos] = f.y; sh_cand_i[pos] = base_i + 1; ++pos; }
-                    if (m2 && pos < eff_k) { sh_cand_k[pos] = cut_key; sh_cand_v[pos] = f.z; sh_cand_i[pos] = base_i + 2; ++pos; }
-                    if (m3 && pos < eff_k) { sh_cand_k[pos] = cut_key; sh_cand_v[pos] = f.w; sh_cand_i[pos] = base_i + 3; ++pos; }
-                    __syncthreads();
-                    if (tid == 0) {
-                        int tot_eq = 0;
-                        for (int w = 0; w < 8; ++w) tot_eq += static_cast<int>(sh_warp_sum[w]);
-                        sh_cand_cnt = min(eff_k, cur_base + tot_eq);
-                    }
-                    __syncthreads();
-                };
-                emit_eq_slice(fv0, i0);
-                emit_eq_slice(fv1, i1);
-                emit_eq_slice(fv2, i2);
-                emit_eq_slice(fv3, i3);
-            }
-        }
-
-        const int cnt = min(sh_cand_cnt, 256);
-        if (tid >= cnt) {
-            sh_cand_k[tid] = 0u;
-            sh_cand_v[tid] = -1e30f;
-            sh_cand_i[tid] = 0x7fffffff;
-        }
-        __syncthreads();
-        samp_bitonic_sort_256_desc(sh_cand_k, sh_cand_v, sh_cand_i, tid);
-
-        if (tid < K) {
-            blk_val[out_base + tid] = sh_cand_v[tid];
-            blk_idx[out_base + tid] = (sh_cand_i[tid] == 0x7fffffff) ? 0x7fffffff : sh_cand_i[tid];
-        }
-        return;
-    }
-
-    // General fallback for V > 262,144
-    __shared__ int32_t sh_win[kMaxTopK];
-    for (int k = 0; k < K; ++k) {
-        float bv = -1e30f;
-        int32_t bi = 0x7fffffff;
-        for (int i = s_beg + tid; i < s_end; i += 256) {
-            bool taken = false;
-            for (int p = 0; p < k; ++p) {
-                if (sh_win[p] == i) { taken = true; break; }
-            }
-            if (taken) continue;
-            const float v = clean_val(row[i], i);
-            if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
-        }
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-            const int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (ln == 0) { sh_cand_v[wp] = bv; sh_cand_i[wp] = bi; }
-        __syncthreads();
-        if (tid < 32) {
-            float vv = (tid < 8) ? sh_cand_v[tid] : -1e30f;
-            int32_t ii = (tid < 8) ? sh_cand_i[tid] : 0x7fffffff;
-            #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, vv, o);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
-                if (ov > vv || (ov == vv && oi < ii)) { vv = ov; ii = oi; }
-            }
-            if (tid == 0) {
-                blk_val[out_base + k] = vv;
-                blk_idx[out_base + k] = ii;
-                sh_win[k] = ii;
-            }
-        }
-        __syncthreads();
-    }
-}
-
-static __global__ __launch_bounds__(256, 2)
-void nemo_sample_topk_stage2_kernel(
-    const float* __restrict__ blk_val,
-    const int32_t* __restrict__ blk_idx,
-    const SampleParamsDevice* __restrict__ d_sp,
-    const int32_t* __restrict__ pos_ids,
-    int32_t* __restrict__ out_tok,
-    int32_t* __restrict__ out_tok_mapped
-) {
-    const int t = static_cast<int>(blockIdx.x);
-    const int tid = static_cast<int>(threadIdx.x);
-    const int wp = tid >> 5;
-    const int ln = tid & 31;
-
-    const SampleParamsDevice sp = *d_sp;
-    const int K = (sp.temperature <= 0.0f) ? 1 : max(1, min(sp.top_k, kMaxTopK));
-
-    __shared__ uint32_t sh_hist[2048];
-    __shared__ uint32_t sh_warp_sum[8];
-    __shared__ uint32_t sh_cand_k[256];
-    __shared__ float    sh_cand_v[256];
-    __shared__ int32_t  sh_cand_i[256];
-    __shared__ int32_t  sh_cand_cnt;
-    __shared__ uint32_t sh_cut_bin;
-    __shared__ uint32_t sh_gt_cnt;
-    __shared__ uint32_t sh_eq_cnt;
-    __shared__ float    sh_probs[kMaxTopK];
-
-    // Fast path for K == 1: 64-element reduction
-    if (K == 1) {
-        float bv = -1e30f;
-        int32_t bi = 0x7fffffff;
-        if (tid < kTopkStage1Blocks) {
-            const size_t base = (static_cast<size_t>(t) * kTopkStage1Blocks + tid) * kMaxTopK;
-            bv = blk_val[base];
-            bi = blk_idx[base];
-        }
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
-            const int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-        }
-        if (ln == 0) { sh_cand_v[wp] = bv; sh_cand_i[wp] = bi; }
-        __syncthreads();
-        if (tid == 0) {
-            float vv = sh_cand_v[0];
-            int32_t ii = sh_cand_i[0];
-            for (int w = 1; w < 2; ++w) {
-                if (sh_cand_v[w] > vv || (sh_cand_v[w] == vv && sh_cand_i[w] < ii)) {
-                    vv = sh_cand_v[w];
-                    ii = sh_cand_i[w];
-                }
-            }
-            const int32_t chosen = (ii == 0x7fffffff) ? 0 : ii;
-            if (out_tok != nullptr) out_tok[t] = chosen;
-            if (out_tok_mapped != nullptr) store_release_sys_s32(out_tok_mapped + t, chosen);
-        }
-        return;
-    }
-
-    // Load up to 64 * K (<= 4096) stage-1 outputs into registers (16 slots/thread across 256 threads)
-    // Each thread `tid` owns block `blk = tid >> 2` (0..63), offsets `lane4 + 4*j` (`j=0..3`, <= 16 elems)
-    const int blk   = tid >> 2;
-    const int lane4 = tid & 3;
-    const size_t blk_base = (static_cast<size_t>(t) * kTopkStage1Blocks + blk) * kMaxTopK;
-
-    float   rv[16];
-    int32_t ri[16];
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int kk = (j << 2) + lane4;
-        if (kk < K) {
-            rv[j] = blk_val[blk_base + kk];
-            ri[j] = blk_idx[blk_base + kk];
-        } else {
-            rv[j] = -1e30f;
-            ri[j] = 0x7fffffff;
-        }
-    }
-
-    // 11-bit SMEM histogram across all 64 * K valid entries
-    for (int u = tid; u < 2048; u += 256) sh_hist[u] = 0u;
-    if (tid == 0) sh_cand_cnt = 0;
-    __syncthreads();
-
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        if (ri[j] != 0x7fffffff) {
-            atomicAdd(&sh_hist[samp_f32_to_sortable(rv[j]) >> 21], 1u);
-        }
-    }
-    __syncthreads();
-
-    samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 2048, K, tid);
-    const uint32_t cut1 = sh_cut_bin;
-    const uint32_t tot1 = sh_gt_cnt + sh_eq_cnt;
-
-    auto push_cand = [&](float v, int32_t idx, uint32_t key) {
-        const int pos = atomicAdd(&sh_cand_cnt, 1);
-        if (pos < 256) {
-            sh_cand_k[pos] = key;
-            sh_cand_v[pos] = v;
-            sh_cand_i[pos] = idx;
-        }
-    };
-
-    if (tot1 <= 256u) {
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (ri[j] != 0x7fffffff) {
-                const uint32_t k = samp_f32_to_sortable(rv[j]);
-                if ((k >> 21) >= cut1) push_cand(rv[j], ri[j], k);
-            }
-        }
-        __syncthreads();
-    } else {
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (ri[j] != 0x7fffffff) {
-                const uint32_t k = samp_f32_to_sortable(rv[j]);
-                if ((k >> 21) > cut1) push_cand(rv[j], ri[j], k);
-            }
-        }
-        for (int u = tid; u < 2048; u += 256) sh_hist[u] = 0u;
-        __syncthreads();
-        const int rem1 = K - sh_cand_cnt;
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            if (ri[j] != 0x7fffffff) {
-                const uint32_t k = samp_f32_to_sortable(rv[j]);
-                if ((k >> 21) == cut1) atomicAdd(&sh_hist[(k >> 10) & 0x7FFu], 1u);
-            }
-        }
-        __syncthreads();
-        samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 2048, rem1, tid);
-        const uint32_t pfx2 = (cut1 << 11) | sh_cut_bin;
-
-        if (static_cast<uint32_t>(sh_cand_cnt) + sh_gt_cnt + sh_eq_cnt <= 256u) {
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                if (ri[j] != 0x7fffffff) {
-                    const uint32_t k = samp_f32_to_sortable(rv[j]);
-                    if ((k >> 21) == cut1 && (k >> 10) >= pfx2) push_cand(rv[j], ri[j], k);
-                }
-            }
-            __syncthreads();
-        } else {
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                if (ri[j] != 0x7fffffff) {
-                    const uint32_t k = samp_f32_to_sortable(rv[j]);
-                    if ((k >> 21) == cut1 && (k >> 10) > pfx2) push_cand(rv[j], ri[j], k);
-                }
-            }
-            for (int u = tid; u < 1024; u += 256) sh_hist[u] = 0u;
-            __syncthreads();
-            const int rem2 = K - sh_cand_cnt;
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                if (ri[j] != 0x7fffffff) {
-                    const uint32_t k = samp_f32_to_sortable(rv[j]);
-                    if ((k >> 10) == pfx2) atomicAdd(&sh_hist[k & 0x3FFu], 1u);
-                }
-            }
-            __syncthreads();
-            samp_find_hist_cutoff(sh_hist, sh_warp_sum, sh_cut_bin, sh_gt_cnt, sh_eq_cnt, 1024, rem2, tid);
-            const uint32_t cut_key = (pfx2 << 10) | sh_cut_bin;
-
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                if (ri[j] != 0x7fffffff) {
-                    const uint32_t k = samp_f32_to_sortable(rv[j]);
-                    if ((k >> 10) == pfx2 && k > cut_key) push_cand(rv[j], ri[j], k);
-                }
-            }
-            __syncthreads();
-
-            // Exact lowest-index tie-break across blocks (blocks are monotonically ordered in token index!)
-            const int need_eq = K - sh_cand_cnt;
-            if (need_eq > 0) {
-                #pragma unroll
-                for (int j = 0; j < 16; ++j) {
-                    const bool m = (ri[j] != 0x7fffffff) && (samp_f32_to_sortable(rv[j]) == cut_key);
-                    const uint32_t mask = __ballot_sync(0xffffffffu, m);
-                    const int lc = __popc(mask & ((1u << ln) - 1u));
-                    if (ln == 0) sh_warp_sum[wp] = static_cast<uint32_t>(__popc(mask));
-                    __syncthreads();
-                    int boff = 0;
-                    for (int w = 0; w < wp; ++w) boff += static_cast<int>(sh_warp_sum[w]);
-                    const int cur_base = sh_cand_cnt;
-                    if (m) {
-                        const int pos = cur_base + boff + lc;
-                        if (pos < K) {
-                            sh_cand_k[pos] = cut_key;
-                            sh_cand_v[pos] = rv[j];
-                            sh_cand_i[pos] = ri[j];
-                        }
-                    }
-                    __syncthreads();
-                    if (tid == 0) {
-                        int tot_eq = 0;
-                        for (int w = 0; w < 8; ++w) tot_eq += static_cast<int>(sh_warp_sum[w]);
-                        sh_cand_cnt = min(K, cur_base + tot_eq);
-                    }
-                    __syncthreads();
-                }
-            }
-        }
-    }
-
-    const int cnt = min(sh_cand_cnt, 256);
-    if (tid >= cnt) {
-        sh_cand_k[tid] = 0u;
-        sh_cand_v[tid] = -1e30f;
-        sh_cand_i[tid] = 0x7fffffff;
-    }
-    __syncthreads();
-    samp_bitonic_sort_256_desc(sh_cand_k, sh_cand_v, sh_cand_i, tid);
-
-    if (tid == 0) {
-        int32_t chosen = (sh_cand_i[0] == 0x7fffffff) ? 0 : sh_cand_i[0];
-        if (sp.temperature > 0.0f && K > 1) {
-            const float inv_t = 1.0f / fmaxf(sp.temperature, 1e-5f);
-            const float m0 = sh_cand_v[0] * inv_t;
-            float sum_p = 0.0f;
-            for (int k = 0; k < K; ++k) {
-                const float p = expf(sh_cand_v[k] * inv_t - m0);
-                sh_probs[k] = p;
-                sum_p += p;
-            }
-            const float inv_sum = (sum_p > 0.0f) ? (1.0f / sum_p) : 1.0f;
-            int eff_k = K;
-            if (sp.min_p > 0.0f && sp.min_p < 1.0f) {
-                const float thresh = sp.min_p * sh_probs[0];
-                int mk = 1;
-                for (int k = 1; k < eff_k; ++k) {
-                    if (sh_probs[k] >= thresh) mk = k + 1;
-                    else break;
-                }
-                eff_k = mk;
-            }
-            if (sp.top_p > 0.0f && sp.top_p < 1.0f) {
-                float cum = 0.0f;
-                int pk = 1;
-                for (int k = 0; k < eff_k; ++k) {
-                    cum += sh_probs[k] * inv_sum;
-                    pk = k + 1;
-                    if (cum >= sp.top_p) break;
-                }
-                eff_k = pk;
-            }
-            const uint32_t pos_u = (pos_ids != nullptr) ? static_cast<uint32_t>(pos_ids[t]) : static_cast<uint32_t>(t);
-            float u = philox4x32_10_u01(sp.seed, pos_u, 0xA511E9B3u);
-            float norm_p = 0.0f;
-            for (int k = 0; k < eff_k; ++k) norm_p += sh_probs[k];
-            float target = u * norm_p;
-            float run = 0.0f;
-            chosen = (sh_cand_i[eff_k - 1] == 0x7fffffff) ? 0 : sh_cand_i[eff_k - 1];
-            for (int k = 0; k < eff_k; ++k) {
-                run += sh_probs[k];
-                if (run >= target) {
-                    chosen = (sh_cand_i[k] == 0x7fffffff) ? 0 : sh_cand_i[k];
-                    break;
-                }
-            }
-        }
-        if (out_tok != nullptr) out_tok[t] = chosen;
-        if (out_tok_mapped != nullptr) store_release_sys_s32(out_tok_mapped + t, chosen);
-    }
-}
-
-inline void launch_sample_logits(
-    const float* logits, const int32_t* counts,
-    const SampleParamsDevice* d_sp, const int32_t* d_use_pen,
-    const int32_t* pos_ids,
-    float* blk_val, int32_t* blk_idx,
-    int32_t* out_tok, int32_t* out_tok_mapped,
-    int T, int V, bool greedy_only, cudaStream_t stream
-) {
-    if (greedy_only) {
-        nemo_argmax_stage1_kernel<<<dim3(kStage1Blocks, T), 256, 0, stream>>>(
-            logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V);
-        nemo_argmax_stage2_kernel<<<T, 256, 0, stream>>>(
-            blk_val, blk_idx, out_tok, out_tok_mapped);
-    } else {
-        nemo_sample_topk_stage1_kernel<<<dim3(kTopkStage1Blocks, T), 256, 0, stream>>>(
-            logits, counts, d_sp, d_use_pen, blk_val, blk_idx, V);
-        nemo_sample_topk_stage2_kernel<<<T, 256, 0, stream>>>(
-            blk_val, blk_idx, d_sp, pos_ids, out_tok, out_tok_mapped);
-    }
-}
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_while_init_kernel(
-    WhileControlDevice* __restrict__ d_ctrl,
-    SampleParamsDevice* __restrict__ d_sp,
-    int32_t* __restrict__ d_tok_in,
-    int32_t* __restrict__ d_pos_ids,
-    int32_t* __restrict__ d_token_counts,
-    SampleParamsDevice sp_val,
-    WhileControlDevice ctrl_init,
-    int32_t first_tok,
-    int32_t first_pos
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    *d_ctrl = ctrl_init;
-    *d_sp = sp_val;
-    d_tok_in[0] = first_tok;
-    d_pos_ids[0] = first_pos;
-    if (ctrl_init.use_pen != 0 && d_token_counts != nullptr &&
-        first_tok >= 0 && first_tok < ctrl_init.vocab_size) {
-        d_token_counts[first_tok] += 1;
-    }
-}
-
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-static __global__ __launch_bounds__(32, 1)
-void nemo_while_epilogue_kernel(
-    const int32_t* __restrict__ d_out_tok,
-    int32_t* __restrict__ d_tok_in,
-    int32_t* __restrict__ d_pos_ids,
-    int32_t* __restrict__ d_token_counts,
-    WhileControlDevice* __restrict__ d_ctrl,
-    int32_t* __restrict__ d_out_ring_mapped,
-    const int32_t* __restrict__ d_host_cancel_mapped,
-    cudaGraphConditionalHandle while_handle
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    const int32_t tok = d_out_tok[0];
-    const uint32_t step = d_ctrl->steps_executed;
-    const uint32_t nexts = step + 1u;
-    const int32_t V = d_ctrl->vocab_size;
-    bool is_eos = (tok < 0 || tok >= V);
-    const int32_t n_eos = d_ctrl->num_eos;
-    for (int i = 0; i < n_eos; ++i) {
-        if (d_ctrl->eos_ids[i] == tok) is_eos = true;
-    }
-    if (d_ctrl->use_pen != 0 && d_token_counts != nullptr && tok >= 0 && tok < V) {
-        d_token_counts[tok] += 1;
-    }
-    d_tok_in[0] = tok;
-    d_pos_ids[0] += 1;
-    d_ctrl->steps_executed = nexts;
-
-    const int32_t cancel = (d_host_cancel_mapped != nullptr) ? load_acquire_sys_s32(d_host_cancel_mapped) : 0;
-    const uint32_t keep = (!is_eos && cancel == 0 && nexts < d_ctrl->max_steps) ? 1u : 0u;
-    cudaGraphSetConditional(while_handle, keep);
-    store_release_sys_s32(d_out_ring_mapped + step, tok);
-}
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_spec_while_init_kernel(
-    SpecWhileControlDevice* __restrict__ d_ctrl,
-    SampleParamsDevice* __restrict__ d_sp,
-    int32_t* __restrict__ d_anchor_tok,
-    int32_t* __restrict__ d_anchor_pos,
-    int32_t* __restrict__ d_use_pen,
-    float* __restrict__ d_draft_temp,
-    uint64_t* __restrict__ d_draft_seed,
-    float* __restrict__ d_tree_tau,
-    int32_t* __restrict__ d_token_counts,
-    SampleParamsDevice sp_val,
-    SpecWhileControlDevice ctrl_init,
-    float draft_temp,
-    uint64_t draft_seed,
-    float tree_tau
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    *d_ctrl = ctrl_init;
-    *d_sp = sp_val;
-    *d_anchor_tok = ctrl_init.next_anchor_tok;
-    *d_anchor_pos = ctrl_init.next_anchor_pos;
-    *d_use_pen = ctrl_init.use_pen;
-    *d_draft_temp = draft_temp;
-    *d_draft_seed = draft_seed;
-    if (d_tree_tau != nullptr) *d_tree_tau = tree_tau;
-    if (ctrl_init.use_pen != 0 && d_token_counts != nullptr &&
-        ctrl_init.next_anchor_tok >= 0 && ctrl_init.next_anchor_tok < ctrl_init.vocab_size) {
-        d_token_counts[ctrl_init.next_anchor_tok] += 1;
-    }
-}
-
-struct DsaCondHandleArray {
-    cudaGraphConditionalHandle h[kMaxDsaCondHandles];
-    int count = 0;
-};
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_set_dsa_cond_handles_kernel(
-    const int32_t* __restrict__ d_pos_ptr, // d_pos_ids_ or d_tree_plan_->abs_pos
-    const int32_t* __restrict__ d_tree_sz, // nullptr for non-tree
-    int T_cap,
-    int idx_budget,
-    DsaCondHandleArray handles
-) {
-    if (blockIdx.x != 0) return;
-    const int tid = static_cast<int>(threadIdx.x);
-    int n_eff = (d_tree_sz != nullptr) ? __ldg(d_tree_sz) : T_cap;
-    if (n_eff > T_cap) n_eff = T_cap;
-    bool over = false;
-    for (int i = tid; i < n_eff; i += 32) {
-        if (__ldg(d_pos_ptr + i) + 1 > idx_budget) over = true;
-    }
-    const uint32_t need = __any_sync(0xffffffffu, over) ? 1u : 0u;
-    if (tid < handles.count) {
-        cudaGraphSetConditional(handles.h[tid], need);
-    }
-}
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_spec_while_epilogue_kernel(
-    const int32_t* __restrict__ d_draft_tok,   // [B]
-    const int32_t* __restrict__ d_pred_tok,    // [B]
-    int32_t* __restrict__ d_anchor_tok,        // [1]
-    int32_t* __restrict__ d_anchor_pos,        // [1]
-    int32_t* __restrict__ d_token_counts,      // [V]
-    SpecWhileControlDevice* __restrict__ d_ctrl,
-    SpecWhileIoMapped* __restrict__ d_io_mapped,
-    cudaGraphConditionalHandle while_handle
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    const uint32_t r = d_ctrl->rounds_executed;
-    const int32_t B = d_ctrl->B;
-    const int32_t V = d_ctrl->vocab_size;
-    const int32_t start_pos = *d_anchor_pos;
-    const int32_t rem_emit = d_ctrl->max_emit_tokens - d_ctrl->emitted_tokens;
-    const int32_t rem_ctx  = d_ctrl->max_ctx - start_pos - 2;
-    int32_t max_take = B;
-    if (rem_emit < max_take) max_take = rem_emit;
-    if (rem_ctx  < max_take) max_take = rem_ctx;
-    if (max_take < 1) max_take = 1;
-
-    int32_t accepted = 0;
-    for (int k = 0; k < B - 1 && (k + 1) < max_take; ++k) {
-        const int32_t pt = d_pred_tok[k];
-        bool is_eos = (pt < 0 || pt >= V);
-        for (int e = 0; e < d_ctrl->num_eos; ++e) {
-            if (d_ctrl->eos_ids[e] == pt) is_eos = true;
-        }
-        if (is_eos) break;
-        if (pt == d_draft_tok[k + 1]) {
-            accepted += 1;
-        } else {
-            break;
-        }
-    }
-
-    const int32_t n_commit = accepted + 1;
-    const int32_t bonus_tok = d_pred_tok[accepted];
-    bool hit_eos = (bonus_tok < 0 || bonus_tok >= V);
-    for (int e = 0; e < d_ctrl->num_eos; ++e) {
-        if (d_ctrl->eos_ids[e] == bonus_tok) hit_eos = true;
-    }
-
-    if (d_ctrl->use_pen != 0 && d_token_counts != nullptr) {
-        for (int i = 0; i < n_commit; ++i) {
-            const int32_t tk = d_pred_tok[i];
-            if (tk >= 0 && tk < V) d_token_counts[tk] += 1;
-        }
-    }
-
-    d_ctrl->last_accepted = accepted;
-    d_ctrl->last_n_commit = n_commit;
-    d_ctrl->emitted_tokens += n_commit;
-    const int32_t next_pos = start_pos + n_commit;
-    d_ctrl->next_anchor_tok = bonus_tok;
-    d_ctrl->next_anchor_pos = next_pos;
-    *d_anchor_tok = bonus_tok;
-    *d_anchor_pos = next_pos;
-    if (hit_eos) d_ctrl->hit_eos_or_stop = 1;
-
-    const uint32_t next_r = r + 1u;
-    d_ctrl->rounds_executed = next_r;
-
-    if (d_io_mapped != nullptr && r < kSpecWhileMaxRounds) {
-        SpecWhileRoundRecord& rec = d_io_mapped->rounds[r];
-        for (int i = 0; i < B; ++i) {
-            rec.draft_tok[i] = d_draft_tok[i];
-            rec.pred_tok[i]  = d_pred_tok[i];
-        }
-        rec.start_pos = start_pos;
-        rec.accepted_draft = accepted;
-        d_io_mapped->rounds_executed = next_r;
-        d_io_mapped->next_anchor_tok = bonus_tok;
-        d_io_mapped->next_anchor_pos = next_pos;
-        store_release_sys_s32(&rec.n_commit_ready, n_commit);
-    }
-
-    const int32_t cancel = (d_io_mapped != nullptr) ? load_acquire_sys_s32(&d_io_mapped->host_cancel) : 0;
-    const bool keep = !hit_eos && (cancel == 0) &&
-                      (next_r < d_ctrl->max_rounds) &&
-                      (d_ctrl->emitted_tokens < d_ctrl->max_emit_tokens) &&
-                      (next_pos + B + 2 <= d_ctrl->max_ctx);
-    cudaGraphSetConditional(while_handle, keep ? 1u : 0u);
-}
-
-// Wave N5 Fused 1-Launch Tree Verify + EOS/Emit/Ctx Clamp + Mapped Publish + Conditional Gate (PDL, 0B spills!):
-// Combines `nemochonk_tree_verify_commit_and_clamp_plan` + `nemo_tree_spec_while_clamp_publish_kernel` into ONE
-// 1-CTA PDL kernel, and optionally drives `if_draft_handle` for Async #1 phase-rotated SPEC_WHILE!
-template <bool USE_WHILE_HANDLE, bool USE_IF_DRAFT_HANDLE = false>
-static __global__ __launch_bounds__(32, 1)
-void nemo_tree_spec_while_verify_clamp_publish_kernel(
-    const int32_t* __restrict__ d_out_tok,
-    const kernels::DFlash2TreePlanDevice* __restrict__ d_plan,
-    int32_t* __restrict__ d_win_path,
-    int32_t* __restrict__ d_emit_tokens,
-    int32_t* __restrict__ d_n_commit,
-    int32_t* __restrict__ d_pre_anchor_pos,
-    int32_t* __restrict__ d_anchor_tok,
-    int32_t* __restrict__ d_anchor_pos,
-    int32_t* __restrict__ d_token_counts,
-    SpecWhileControlDevice* __restrict__ d_ctrl,
-    SpecWhileIoMapped* __restrict__ d_io_mapped,
-    cudaGraphConditionalHandle while_handle,
-    cudaGraphConditionalHandle if_draft_handle
-) {
-    kernels::nemochonk::nemo_pdl_wait();
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        int sz = __ldg(&d_plan->size);
-        if (sz < 1) sz = 1;
-        if (sz > kernels::nemochonk::kTreeDFlashMaxNodes) sz = kernels::nemochonk::kTreeDFlashMaxNodes;
-
-        // 1) CSR tree walk matching `nemochonk_tree_verify_commit_and_clamp_kernel` bit-for-bit
-        int u = 0;
-        int raw_nc = 0;
-        for (int step = 0; step < kernels::nemochonk::kTreeDFlashMaxNodes; ++step) {
-            d_win_path[raw_nc] = u;
-            const int32_t sampled = d_out_tok[u];
-            if (d_emit_tokens != nullptr) d_emit_tokens[raw_nc] = sampled;
-            ++raw_nc;
-
-            const int cbeg = __ldg(&d_plan->child_offsets[u]);
-            const int cend = __ldg(&d_plan->child_offsets[u + 1]);
-            int next_u = -1;
-            for (int ci = cbeg; ci < cend; ++ci) {
-                const int c = __ldg(&d_plan->children[ci]);
-                if (c > u && c < sz && __ldg(&d_plan->token_ids[c]) == sampled) {
-                    next_u = c;
-                    break;
-                }
-            }
-            if (next_u < 0) break;
-            u = next_u;
-        }
-
-        const uint32_t r         = d_ctrl->rounds_executed;
-        const int32_t  B         = d_ctrl->B;
-        const int32_t  V         = d_ctrl->vocab_size;
-        const int32_t  start_pos = *d_anchor_pos;
-        if (d_pre_anchor_pos != nullptr) *d_pre_anchor_pos = start_pos;
-
-        const int32_t rem_emit = d_ctrl->max_emit_tokens - d_ctrl->emitted_tokens;
-        const int32_t rem_ctx  = d_ctrl->max_ctx - start_pos - 2;
-        int32_t max_take = raw_nc;
-        if (rem_emit < max_take) max_take = rem_emit;
-        if (rem_ctx  < max_take) max_take = rem_ctx;
-        if (max_take < 1) max_take = 1;
-
-        int32_t n_commit = max_take;
-        bool hit_eos = false;
-        for (int k = 0; k < max_take; ++k) {
-            const int32_t pt = d_emit_tokens[k];
-            bool is_eos = (pt < 0 || pt >= V);
-            for (int e = 0; e < d_ctrl->num_eos; ++e) {
-                if (d_ctrl->eos_ids[e] == pt) is_eos = true;
-            }
-            if (is_eos) {
-                n_commit = k + 1;
-                hit_eos = true;
-                break;
-            }
-        }
-
-        const int32_t accepted  = n_commit - 1;
-        const int32_t bonus_tok = d_emit_tokens[accepted];
-        const int32_t next_pos  = start_pos + n_commit;
-
-        *d_n_commit   = n_commit;
-        *d_anchor_tok = bonus_tok;
-        *d_anchor_pos = next_pos;
-
-        if (d_ctrl->use_pen != 0 && d_token_counts != nullptr) {
-            for (int i = 0; i < n_commit; ++i) {
-                const int32_t tk = d_emit_tokens[i];
-                if (tk >= 0 && tk < V) d_token_counts[tk] += 1;
-            }
-        }
-
-        d_ctrl->last_accepted   = accepted;
-        d_ctrl->last_n_commit   = n_commit;
-        d_ctrl->emitted_tokens += n_commit;
-        d_ctrl->next_anchor_tok = bonus_tok;
-        d_ctrl->next_anchor_pos = next_pos;
-        if (hit_eos) d_ctrl->hit_eos_or_stop = 1;
-
-        const uint32_t next_r   = r + 1u;
-        d_ctrl->rounds_executed = next_r;
-
-        if (d_io_mapped != nullptr && r < kSpecWhileMaxRounds) {
-            SpecWhileRoundRecord& rec = d_io_mapped->rounds[r];
-            for (int k = 0; k < n_commit; ++k) {
-                const int32_t node = d_win_path[k];
-                rec.draft_tok[k] = __ldg(&d_plan->token_ids[node]);
-                rec.pred_tok[k]  = d_emit_tokens[k];
-            }
-            rec.start_pos      = start_pos;
-            rec.accepted_draft = accepted;
-            d_io_mapped->rounds_executed = next_r;
-            d_io_mapped->next_anchor_tok = bonus_tok;
-            d_io_mapped->next_anchor_pos = next_pos;
-            store_release_sys_s32(&rec.n_commit_ready, n_commit);
-        }
-
-        if constexpr (USE_WHILE_HANDLE || USE_IF_DRAFT_HANDLE) {
-            const int32_t cancel = (d_io_mapped != nullptr) ? load_acquire_sys_s32(&d_io_mapped->host_cancel) : 0;
-            const bool keep = !hit_eos && (cancel == 0) &&
-                              (next_r < d_ctrl->max_rounds) &&
-                              (d_ctrl->emitted_tokens < d_ctrl->max_emit_tokens) &&
-                              (next_pos + B + 2 <= d_ctrl->max_ctx);
-            if constexpr (USE_WHILE_HANDLE) {
-                cudaGraphSetConditional(while_handle, keep ? 1u : 0u);
-            }
-            if constexpr (USE_IF_DRAFT_HANDLE) {
-                cudaGraphSetConditional(if_draft_handle, keep ? 1u : 0u);
-            }
-        }
-    }
-    kernels::nemochonk::nemo_pdl_trigger();
-}
-#endif
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_set_verify_pos_kernel(
-    const int32_t* __restrict__ d_anchor_pos,
-    int32_t* __restrict__ d_pos_ids,
-    int B
-) {
-    const int i = static_cast<int>(threadIdx.x);
-    if (i < B) {
-        d_pos_ids[i] = d_anchor_pos[0] + i;
-    }
-}
-
-static __global__ __launch_bounds__(32, 1)
-void nemo_record_tokens_kernel(
-    const int32_t* __restrict__ toks,
-    int32_t* __restrict__ counts,
-    int n, int V
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) {
-        const int32_t tk = toks[i];
-        if (tk >= 0 && tk < V) counts[tk] += 1;
-    }
-}
-
-// Single-launch O(1) GDP P=3 rollback across ALL GDP layers from post-token-`acc` snapshots!
-// Grid: (num_blocks_per_layer, num_gdp_layers), Block: 256. 0B spills, 0B SMEM!
-static __global__ __launch_bounds__(256, 4)
-void nemo_gdp_rollback_all_layers_kernel(
-    float* const* __restrict__ S_live_ptrs,
-    const float* const* __restrict__ S_snap_ptrs,
-    __nv_bfloat16* const* __restrict__ conv_live_ptrs,
-    const __nv_bfloat16* const* __restrict__ conv_snap_ptrs,
-    const int32_t* __restrict__ d_acc_idx, // index in [0..B-1]
-    size_t S_elems_per_layer,              // H * 64 * 128
-    size_t conv_elems_per_layer,           // 3 * d_tot
-    int num_gdp_layers
-) {
-    const int g = static_cast<int>(blockIdx.y);
-    if (g >= num_gdp_layers) return;
-    const int acc = *d_acc_idx;
-    if (acc < 0) return;
-
-    const size_t tid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
-    const size_t stride = static_cast<size_t>(gridDim.x) * 256;
-
-    // 1) Copy S_snap[acc] -> S_live (vectorized float4)
-    float* s_dst = S_live_ptrs[g];
-    const float* s_src = S_snap_ptrs[g] + static_cast<size_t>(acc) * S_elems_per_layer;
-    const size_t s_vec4 = S_elems_per_layer >> 2;
-    for (size_t i = tid; i < s_vec4; i += stride) {
-        reinterpret_cast<float4*>(s_dst)[i] = reinterpret_cast<const float4*>(s_src)[i];
-    }
-
-    // 2) Copy conv_snap[acc] -> conv_live (vectorized uint4 = 8 BF16)
-    __nv_bfloat16* c_dst = conv_live_ptrs[g];
-    const __nv_bfloat16* c_src = conv_snap_ptrs[g] + static_cast<size_t>(acc) * conv_elems_per_layer;
-    const size_t c_vec8 = conv_elems_per_layer >> 3;
-    for (size_t i = tid; i < c_vec8; i += stride) {
-        reinterpret_cast<uint4*>(c_dst)[i] = reinterpret_cast<const uint4*>(c_src)[i];
-    }
-    const size_t c_tail = c_vec8 << 3;
-    if (tid + c_tail < conv_elems_per_layer) {
-        c_dst[c_tail + tid] = c_src[c_tail + tid];
-    }
-}
-
-} // namespace nemo_sampler
-
-// ============================================================================
-// Section 3: Local NemoChonk Helper Kernels (0B Spills, <=16 KB SMEM)
-// ============================================================================
-namespace nemo_local {
-
-static __global__ __launch_bounds__(256, 4)
-void nemo_fill_iota_kernel(int32_t* __restrict__ dst, int n) {
-    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (i < n) dst[i] = i;
-}
-
-// Fused BF16 token embedding lookup + 3-stream Wide Residual FP32 broadcast (`[T, 3, H]`)
-static __global__ __launch_bounds__(256, 4)
-void nemo_embed_expand_3stream_kernel(
-    const __nv_bfloat16* __restrict__ embed_w, // [V, H] BF16
-    const int32_t* __restrict__ tok_ids,       // [T]
-    float* __restrict__ streams,               // [T, 3, H] FP32
-    int T, int H, int V
-) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int d = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (t >= T || d >= H) return;
-    int32_t tid = tok_ids[t];
-    if (tid < 0 || tid >= V) tid = 0;
-    const float v = __bfloat162float(embed_w[static_cast<size_t>(tid) * H + d]);
-    const size_t base = static_cast<size_t>(t) * 3ULL * H;
-    streams[base + static_cast<size_t>(0) * H + d] = v;
-    streams[base + static_cast<size_t>(1) * H + d] = v;
-    streams[base + static_cast<size_t>(2) * H + d] = v;
-}
-
-// Persistent Graph-Safe DSA Lightning Indexer Scorer reading `pos_ids[t]` directly on device!
-// Grid: (num_k_ctas, T), Block: 256. Immediately returns if `pos_ids[t] + 1 <= topk`!
-static __global__ __launch_bounds__(256, 4)
-void nemo_dsa_score_dev_pos_kernel(
-    const __half* __restrict__ q_idx,       // [T, 4, 128]
-    const __half* __restrict__ w_idx,       // [T, 4]
-    const __half* __restrict__ K_idx_pages, // [num_pages, 512, 128]
-    const int32_t* __restrict__ page_table, // [max_pages]
-    const int32_t* __restrict__ pos_ids,    // [T]
-    float* __restrict__ scores,             // [T, score_stride]
-    int T, int score_stride, int topk, float weight_scale
-) {
-    constexpr int HI = 4;
-    constexpr int DI = 128;
-
-    const int t = static_cast<int>(blockIdx.y);
-    if (t >= T) return;
-    const int pos_q = pos_ids[t];
-    const int causal_len = pos_q + 1;
-    if (causal_len <= topk) return;
-
-    const int tid = static_cast<int>(threadIdx.x); // 0..255
-    __shared__ float sh_q[HI][DI]; // 2,048 B
-    __shared__ float sh_w[HI];     // 16 B
-
-    const __half* qbase = q_idx + static_cast<size_t>(t) * HI * DI;
-    sh_q[tid >> 7][tid & 127]                 = __half2float(qbase[tid]);
-    sh_q[(tid + 256) >> 7][(tid + 256) & 127] = __half2float(qbase[tid + 256]);
-    if (tid < HI) {
-        sh_w[tid] = __half2float(w_idx[static_cast<size_t>(t) * HI + tid]) * weight_scale;
-    }
-    __syncthreads();
-
-    const int k_local = tid >> 2; // 0..63
-    const int grp     = tid & 3;  // 0..3 (32 dims/thread)
-    const int step_k  = static_cast<int>(gridDim.x) * 64;
-    float* srow = scores + static_cast<size_t>(t) * score_stride;
-
-    for (int k_beg = static_cast<int>(blockIdx.x) * 64; k_beg < causal_len; k_beg += step_k) {
-        const int s = k_beg + k_local;
-        if (s >= causal_len) continue;
-
-        const int page_id = __ldg(page_table + (s >> 9));
-        const int slot    = s & 511;
-        const __half* kptr = K_idx_pages + (static_cast<size_t>(page_id) * 512 + slot) * DI + grp * 32;
-
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 32; i += 8) {
-            const uint4 kraw = *reinterpret_cast<const uint4*>(kptr + i);
-            const __half2* kv = reinterpret_cast<const __half2*>(&kraw);
-            #pragma unroll
-            for (int u = 0; u < 4; ++u) {
-                const float2 kf = __half22float2(kv[u]);
-                const int c = grp * 32 + i + u * 2;
-                d0 = fmaf(kf.x, sh_q[0][c], fmaf(kf.y, sh_q[0][c + 1], d0));
-                d1 = fmaf(kf.x, sh_q[1][c], fmaf(kf.y, sh_q[1][c + 1], d1));
-                d2 = fmaf(kf.x, sh_q[2][c], fmaf(kf.y, sh_q[2][c + 1], d2));
-                d3 = fmaf(kf.x, sh_q[3][c], fmaf(kf.y, sh_q[3][c + 1], d3));
-            }
-        }
-
-        d0 += __shfl_xor_sync(0xffffffffu, d0, 2); d0 += __shfl_xor_sync(0xffffffffu, d0, 1);
-        d1 += __shfl_xor_sync(0xffffffffu, d1, 2); d1 += __shfl_xor_sync(0xffffffffu, d1, 1);
-        d2 += __shfl_xor_sync(0xffffffffu, d2, 2); d2 += __shfl_xor_sync(0xffffffffu, d2, 1);
-        d3 += __shfl_xor_sync(0xffffffffu, d3, 2); d3 += __shfl_xor_sync(0xffffffffu, d3, 1);
-
-        if (grp == 0) {
-            srow[s] = fmaf(sh_w[0], fmaxf(d0, 0.0f),
-                      fmaf(sh_w[1], fmaxf(d1, 0.0f),
-                      fmaf(sh_w[2], fmaxf(d2, 0.0f),
-                           sh_w[3] * fmaxf(d3, 0.0f))));
-        }
-    }
-}
-
-__device__ __forceinline__ uint32_t f32_to_sortable(float v) {
-    if (isnan(v)) return 0u;
-    const uint32_t bits = __float_as_uint(v);
-    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-}
-
-// Persistent Graph-Safe DSA Radix Top-K reading `pos_ids[t]` directly on device!
-static __global__ __launch_bounds__(256)
-void nemo_dsa_topk_dev_pos_kernel(
-    const float* __restrict__ scores,    // [T, score_stride]
-    const int32_t* __restrict__ pos_ids, // [T]
-    int32_t* __restrict__ topk_indices,  // [T, topk]
-    int T, int score_stride, int topk
-) {
-    const int t = static_cast<int>(blockIdx.x);
-    if (t >= T) return;
-
-    const int causal_len = pos_ids[t] + 1;
-    if (causal_len <= topk) return; // nope_mqa_decode/prefill takes exact dense causal path!
-
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    int32_t* out_row = topk_indices + static_cast<size_t>(t) * topk;
-    const float* srow = scores + static_cast<size_t>(t) * score_stride;
-
-    __shared__ uint32_t sh_hist[256];
-    __shared__ uint32_t sh_prefix;
-    __shared__ int32_t  sh_rem;
-    __shared__ int32_t  sh_gt_base;
-    __shared__ int32_t  sh_eq_base;
-    __shared__ int32_t  sh_warp_gt[8];
-    __shared__ int32_t  sh_warp_eq[8];
-
-    if (tid == 0) { sh_prefix = 0u; sh_rem = topk; }
-    __syncthreads();
-
-    #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - pass * 8;
-        sh_hist[tid] = 0u;
-        __syncthreads();
-        const uint32_t cur_prefix = sh_prefix;
-        for (int s = tid; s < causal_len; s += 256) {
-            const uint32_t key = f32_to_sortable(srow[s]);
-            if (pass == 0 || (key >> (shift + 8)) == cur_prefix) {
-                atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int32_t rem = sh_rem;
-            uint32_t chosen_bin = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const int32_t c = static_cast<int32_t>(sh_hist[b]);
-                if (c >= rem) { chosen_bin = static_cast<uint32_t>(b); break; }
-                rem -= c;
-            }
-            sh_prefix = (cur_prefix << 8) | chosen_bin;
-            sh_rem = rem;
-        }
-        __syncthreads();
-    }
-
-    const uint32_t thresh = sh_prefix;
-    const int32_t  rem_eq = sh_rem;
-    const int32_t  gt_cnt = topk - rem_eq;
-    if (tid == 0) { sh_gt_base = 0; sh_eq_base = 0; }
-    __syncthreads();
-
-    for (int s0 = 0; s0 < causal_len; s0 += 256) {
-        const int s = s0 + tid;
-        bool is_gt = false, is_eq = false;
-        if (s < causal_len) {
-            const uint32_t key = f32_to_sortable(srow[s]);
-            is_gt = (key > thresh);
-            is_eq = (key == thresh);
-        }
-        const uint32_t m_gt = __ballot_sync(0xffffffffu, is_gt);
-        const uint32_t m_eq = __ballot_sync(0xffffffffu, is_eq);
-        const int32_t l_gt  = __popc(m_gt & ((1u << lane) - 1u));
-        const int32_t l_eq  = __popc(m_eq & ((1u << lane) - 1u));
-        if (lane == 0) { sh_warp_gt[warp] = __popc(m_gt); sh_warp_eq[warp] = __popc(m_eq); }
-        __syncthreads();
-
-        if (warp == 0) {
-            const int32_t wg = (lane < 8) ? sh_warp_gt[lane] : 0;
-            const int32_t we = (lane < 8) ? sh_warp_eq[lane] : 0;
-            int32_t sg = wg, se = we;
-            #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) {
-                const int32_t ug = __shfl_up_sync(0xffffffffu, sg, o);
-                const int32_t ue = __shfl_up_sync(0xffffffffu, se, o);
-                if (lane >= o) { sg += ug; se += ue; }
-            }
-            if (lane < 8) { sh_warp_gt[lane] = sg - wg; sh_warp_eq[lane] = se - we; }
-        }
-        __syncthreads();
-
-        const int32_t base_gt = sh_gt_base;
-        const int32_t base_eq = sh_eq_base;
-        if (is_gt) {
-            const int32_t dst = base_gt + sh_warp_gt[warp] + l_gt;
-            if (dst < gt_cnt) out_row[dst] = s;
-        } else if (is_eq) {
-            const int32_t eq_pos = base_eq + sh_warp_eq[warp] + l_eq;
-            if (eq_pos < rem_eq) out_row[gt_cnt + eq_pos] = s;
-        }
-        __syncthreads();
-        if (tid == 255) {
-            sh_gt_base = base_gt + sh_warp_gt[7] + __popc(m_gt);
-            sh_eq_base = base_eq + sh_warp_eq[7] + __popc(m_eq);
-        }
-        __syncthreads();
-    }
-}
-
-// Adapter for mini models with `qsa_q_heads < 16` (e.g., `nemochonk_mini` has `Hq=2`).
-static __global__ __launch_bounds__(256, 4)
-void nemo_pad_q_to16_kernel(
-    const __half* __restrict__ Q_in, // [T, Hq, 256]
-    __half* __restrict__ Q_pad,      // [T, 16, 256]
-    int T, int Hq
-) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int h = static_cast<int>(blockIdx.x); // 0..15
-    const int d = static_cast<int>(threadIdx.x); // 0..255
-    if (t >= T || h >= 16) return;
-    Q_pad[(static_cast<size_t>(t) * 16 + h) * 256 + d] =
-        (h < Hq) ? Q_in[(static_cast<size_t>(t) * Hq + h) * 256 + d] : __float2half_rn(0.0f);
-}
-
-static __global__ __launch_bounds__(256, 4)
-void nemo_unpad_o_from16_kernel(
-    const __half* __restrict__ O_pad, // [T, 16, 256]
-    __half* __restrict__ O_out,       // [T, Hq, 256]
-    int T, int Hq
-) {
-    const int t = static_cast<int>(blockIdx.y);
-    const int h = static_cast<int>(blockIdx.x); // 0..Hq-1
-    const int d = static_cast<int>(threadIdx.x); // 0..255
-    if (t >= T || h >= Hq) return;
-    O_out[(static_cast<size_t>(t) * Hq + h) * 256 + d] =
-        O_pad[(static_cast<size_t>(t) * 16 + h) * 256 + d];
-}
-
-} // namespace nemo_local
 
 // ============================================================================
 // Section 4: Weight & State Structures
@@ -2555,7 +859,7 @@ public:
         int default_ctx = (meta_.default_max_ctx > 0) ? meta_.default_max_ctx : 65536;
         max_ctx_ = (cfg_.max_ctx_override > 0) ? cfg_.max_ctx_override : default_ctx;
         if (max_ctx_ < 128) max_ctx_ = 128;
-        num_kv_pages_ = (max_ctx_ + kernels::nemochonk::kKvPageSize - 1) / kernels::nemochonk::kKvPageSize;
+        num_kv_pages_ = (max_ctx_ + nemo_launch::kKvPageSize - 1) / nemo_launch::kKvPageSize;
 
         prefill_chunk_explicit_ = (cfg_.prefill_chunk_override > 0) || optc_nemo_prefill_chunk_explicit();
         prefill_chunk_ = (cfg_.prefill_chunk_override > 0)
@@ -2616,7 +920,9 @@ public:
             fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
             tgt_contig && drf_contig &&
             (tgt_payload >= (4ULL << 20));
-        fast_boot::OverlappedJaneBootLoader fast_loader;
+        std::unique_ptr<nemo_launch::OverlappedBootLoaderHandle, decltype(&nemo_launch::destroy_overlapped_boot_loader)>
+            fast_loader(use_fast_boot ? nemo_launch::create_overlapped_boot_loader() : nullptr,
+                        &nemo_launch::destroy_overlapped_boot_loader);
 #else
         const bool use_fast_boot = false;
 #endif
@@ -2630,7 +936,7 @@ public:
             if (draft_rd) {
                 segs.push_back(fast_boot::FastLoadSegment{cfg_.drafter_path, drf_fstart, drf_fend, nullptr});
             }
-            fast_loader.start_preread(std::move(segs));
+            nemo_launch::overlapped_boot_start_preread(fast_loader.get(), segs.data(), segs.size());
         }
 #endif
         auto t_pre1 = std::chrono::steady_clock::now();
@@ -2687,7 +993,7 @@ public:
             // Immediately start async H2D consumer on `copy_stream_` so `allocate_runtime_arena()`
             // (`cudaMalloc`, `cuLibraryLoadData`, `cudaMemsetAsync`) + `allocate_mapped_io()` +
             // tokenizer join ALL execute 100% IN PARALLEL with the 28 GB weight upload!
-            fast_loader.start_streaming_async(d_dsts);
+            nemo_launch::overlapped_boot_start_streaming(fast_loader.get(), d_dsts.data(), d_dsts.size());
 
             auto t_rt0 = std::chrono::steady_clock::now();
             allocate_runtime_arena();
@@ -2750,7 +1056,7 @@ public:
 #if defined(_WIN32)
         if (use_fast_boot) {
             auto t_io0 = std::chrono::steady_clock::now();
-            fb_stats = fast_loader.wait_streaming();
+            fb_stats = nemo_launch::overlapped_boot_wait_streaming(fast_loader.get());
             auto t_io1 = std::chrono::steady_clock::now();
             weight_io_ms = ms_since(t_io0, t_io1);
         }
@@ -2924,7 +1230,7 @@ public:
         bg_warmup_stop_.store(false, std::memory_order_relaxed);
         bg_warmup_thread_ = std::thread([this]() {
             if (cudaSetDevice(0) != cudaSuccess) return;
-            for (int b = 0; b < nemo_sampler::kSamBuckets; ++b) {
+            for (int b = 0; b < nemo_launch::kSamBuckets; ++b) {
                 if (bg_warmup_stop_.load(std::memory_order_acquire)) break;
                 std::lock_guard<std::mutex> lk(mu_);
                 if (bg_warmup_stop_.load(std::memory_order_acquire)) break;
@@ -2958,10 +1264,32 @@ private:
         throw std::runtime_error(std::string("Cannot infer EXL3 bits_x2 for tensor: ") + e.name);
     }
 
+    struct LocalUploadJob {
+        uint64_t    file_offset = 0;
+        uint64_t    nbytes      = 0;
+        void*       device_dst  = nullptr;
+        uint64_t    fnv1a_64    = 0;
+        std::string name;
+    };
+
+    static void submit_bulk_upload(
+        const OptcReader& rd, const std::vector<LocalUploadJob>& jobs,
+        bool verify_checksum, cudaStream_t stream
+    ) {
+        std::vector<nemo_launch::TensorUploadJobPod> pods;
+        pods.reserve(jobs.size());
+        for (const auto& j : jobs) {
+            pods.push_back(nemo_launch::TensorUploadJobPod{
+                j.file_offset, j.nbytes, j.device_dst, j.fnv1a_64, j.name.c_str()
+            });
+        }
+        nemo_launch::bulk_upload_tensors(rd, pods.data(), pods.size(), verify_checksum, stream);
+    }
+
     template <typename T>
     T* queue_tensor(
         const OptcReader& rd, StaticVramArena& arena,
-        std::vector<OptcTensorUploadJob>& jobs,
+        std::vector<LocalUploadJob>& jobs,
         const std::string& name, bool optional = false,
         uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
@@ -2974,13 +1302,13 @@ private:
             return reinterpret_cast<T*>(contiguous_base + (e.data_offset - contiguous_fstart));
         }
         void* dst = arena.alloc(static_cast<size_t>(e.nbytes));
-        jobs.push_back(OptcTensorUploadJob{e.data_offset, e.nbytes, dst, e.fnv1a_64, name});
+        jobs.push_back(LocalUploadJob{e.data_offset, e.nbytes, dst, e.fnv1a_64, name});
         return static_cast<T*>(dst);
     }
 
     Exl3LinearW queue_exl3_linear(
         const OptcReader& rd, StaticVramArena& arena,
-        std::vector<OptcTensorUploadJob>& jobs,
+        std::vector<LocalUploadJob>& jobs,
         const std::string& prefix, int K, int N,
         uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
@@ -2998,7 +1326,7 @@ private:
 
     Exl3ExpertBankW queue_exl3_bank(
         const OptcReader& rd, StaticVramArena& arena,
-        std::vector<OptcTensorUploadJob>& jobs,
+        std::vector<LocalUploadJob>& jobs,
         const std::string& prefix, int E, int K, int N,
         uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
@@ -3019,7 +1347,7 @@ private:
 
     DFlash2LinearW queue_dflash2_linear(
         const OptcReader& drd, StaticVramArena& arena,
-        std::vector<OptcTensorUploadJob>& jobs,
+        std::vector<LocalUploadJob>& jobs,
         const std::string& prefix, int N, int K,
         uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL
     ) {
@@ -3049,7 +1377,7 @@ private:
             weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
         }
 
-        std::vector<OptcTensorUploadJob> jobs;
+        std::vector<LocalUploadJob> jobs;
         if (contiguous_base == nullptr) jobs.reserve(rd.entries().size());
 
         auto qt = [&]<typename T>(const std::string& name, bool opt = false) -> T* {
@@ -3152,7 +1480,7 @@ private:
         }
 
         if (contiguous_base == nullptr) {
-            OptcCudaBulkUploader::upload_all(rd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+            submit_bulk_upload(rd, jobs, optc_nemo_verify_checksum(), st_main_);
         }
     }
 
@@ -3216,8 +1544,8 @@ private:
             sam_enabled_ ? (sam_max_k_ + 1) : 16);
 
         if (dflash_cfg_.H != H_ || dflash_cfg_.V != V_ || dflash_cfg_.D != 128 ||
-            dflash_cfg_.block_size < 2 || dflash_cfg_.block_size > kernels::kDFlash2MaxBlockSize ||
-            dflash_cfg_.selector_top_k < 1 || dflash_cfg_.selector_top_k > kernels::kDFlash2MaxTopK32) {
+            dflash_cfg_.block_size < 2 || dflash_cfg_.block_size > nemo_launch::kDFlash2MaxBlockSize ||
+            dflash_cfg_.selector_top_k < 1 || dflash_cfg_.selector_top_k > nemo_launch::kDFlash2MaxTopK32) {
             throw std::runtime_error("NemoChonkRunner: DFlash-2 drafter shape mismatch with target");
         }
 
@@ -3272,7 +1600,7 @@ private:
             drafter_weight_arena_ = std::make_unique<StaticVramArena>(total_vram);
         }
 
-        std::vector<OptcTensorUploadJob> jobs;
+        std::vector<LocalUploadJob> jobs;
         if (contiguous_base == nullptr) jobs.reserve(drd.entries().size());
 
         auto dqt = [&]<typename T>(const std::string& name, bool opt = false) -> T* {
@@ -3351,7 +1679,7 @@ private:
         }
 
         if (contiguous_base == nullptr) {
-            OptcCudaBulkUploader::upload_all(drd, std::move(jobs), optc_nemo_verify_checksum(), st_main_);
+            submit_bulk_upload(drd, jobs, optc_nemo_verify_checksum(), st_main_);
         }
         drafter_enabled_ = true;
 
@@ -3362,7 +1690,7 @@ private:
         const int tree_mode = optc_nemo_dflash_tree_mode();
         const bool tree_geom_ok = has_selector && use_fp8_dsa_ &&
                                   (dflash_tree_verify_size_ >= 2) &&
-                                  (dflash_tree_verify_size_ <= kernels::nemochonk::kTreeDFlashMaxNodes);
+                                  (dflash_tree_verify_size_ <= nemo_launch::kTreeDFlashMaxNodes);
         if (tree_mode == 1) {
             use_tree_dflash_ = tree_geom_ok;
         } else if (tree_mode < 0) {
@@ -3395,7 +1723,7 @@ private:
         const int sam_cap = sam_enabled_ ? (sam_max_k_ + 1) : 0;
         const bool need_tree_gdp_commit = (n_gdp_layers_ > 0) && drafter_enabled_ && use_tree_dflash_;
         const bool need_sam_gdp_commit  = (n_gdp_layers_ > 0) && sam_enabled_;
-        const size_t kv_slots = static_cast<size_t>(num_kv_pages_) * kernels::nemochonk::kKvPageSize;
+        const size_t kv_slots = static_cast<size_t>(num_kv_pages_) * nemo_launch::kKvPageSize;
 
         // Compute exact runtime VRAM budget for a given `pf_chunk`, auto-shrinking `prefill_chunk_`
         // (`2048 -> 1024 -> 512 -> 256`) at high context (`256K-1M`) to keep peak VRAM <= 30.8 GiB!
@@ -3423,14 +1751,14 @@ private:
                 add_sz(static_cast<size_t>(n_gdp_layers_) * sizeof(float*));
                 add_sz(static_cast<size_t>(n_gdp_layers_) * sizeof(__nv_bfloat16*));
                 if (drafter_enabled_ && use_tree_dflash_) {
-                    add_sz(kernels::nemochonk::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_));
+                    add_sz(nemo_launch::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_));
                 }
                 if (need_tree_gdp_commit) {
-                    add_sz(kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+                    add_sz(nemo_launch::gdp_tree_commit_cache_bytes(
                         n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_));
                 }
                 if (need_sam_gdp_commit) {
-                    add_sz(kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+                    add_sz(nemo_launch::gdp_tree_commit_cache_bytes(
                         n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_));
                 }
                 if (drafter_enabled_ && !use_tree_dflash_) {
@@ -3488,7 +1816,7 @@ private:
             add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_p_ * sizeof(__half));
             add_sz(static_cast<size_t>(T_max) * gdp_h_ * sizeof(__half));
             add_sz(static_cast<size_t>(T_max) * gdp_h_ * gdp_dv_ * sizeof(__half));
-            out_gdp_ws = kernels::nemochonk::gdp_prefill_workspace_bytes(T_max, gdp_h_, gdp_dk_, gdp_dv_, gdp_p_);
+            out_gdp_ws = nemo_launch::gdp_prefill_workspace_bytes(T_max, gdp_h_, gdp_dk_, gdp_dv_, gdp_p_);
             add_sz(out_gdp_ws);
 
             // Sparse MQA & DSA scratch
@@ -3501,11 +1829,11 @@ private:
                 add_sz(static_cast<size_t>(T_max) * 16 * qsa_d_ * sizeof(__half));
             }
             {
-                const int eff_splits_hi = std::min(64, kernels::nemochonk::kNopeMqaDecodeSplits);
+                const int eff_splits_hi = std::min(64, nemo_launch::kNopeMqaDecodeSplits);
                 out_qsa_dec = std::max(
-                    kernels::nemochonk::nope_mqa_decode_scratch_bytes(
-                        4, 16, qsa_d_, kernels::nemochonk::kNopeMqaDecodeSplits),
-                    kernels::nemochonk::nope_mqa_decode_scratch_bytes(
+                    nemo_launch::nope_mqa_decode_scratch_bytes(
+                        4, 16, qsa_d_, nemo_launch::kNopeMqaDecodeSplits),
+                    nemo_launch::nope_mqa_decode_scratch_bytes(
                         std::max(16, B_spec), 16, qsa_d_, eff_splits_hi));
             }
             add_sz(out_qsa_dec);
@@ -3528,7 +1856,7 @@ private:
             // Dense / MoE scratch
             const int max_slots = T_max * top_k_;
             add_sz(static_cast<size_t>(T_max) * std::max(dense_inter_, shared_inter_) * sizeof(__half));
-            out_rtr_ws = kernels::nemochonk::nemochonk_router_workspace_bytes(T_max, E_);
+            out_rtr_ws = nemo_launch::nemochonk_router_workspace_bytes(T_max, E_);
             add_sz(out_rtr_ws);
             add_sz(static_cast<size_t>(max_slots) * sizeof(int32_t));
             add_sz(static_cast<size_t>(max_slots) * sizeof(float));
@@ -3564,13 +1892,13 @@ private:
             // Logits & sampler scratch (covers SAM K=63 -> 64 rows!)
             out_logits_rows = std::max(std::max(16, B_spec), sam_cap);
             add_sz(static_cast<size_t>(out_logits_rows) * V_ * sizeof(float));
-            add_sz(static_cast<size_t>(out_logits_rows) * nemo_sampler::kStage1Blocks * nemo_sampler::kMaxTopK * sizeof(float));
-            add_sz(static_cast<size_t>(out_logits_rows) * nemo_sampler::kStage1Blocks * nemo_sampler::kMaxTopK * sizeof(int32_t));
+            add_sz(static_cast<size_t>(out_logits_rows) * nemo_launch::kStage1Blocks * nemo_launch::kMaxTopK * sizeof(float));
+            add_sz(static_cast<size_t>(out_logits_rows) * nemo_launch::kStage1Blocks * nemo_launch::kMaxTopK * sizeof(int32_t));
             add_sz(static_cast<size_t>(out_logits_rows) * sizeof(int32_t));
             add_sz(static_cast<size_t>(V_) * sizeof(int32_t));
-            add_sz(sizeof(nemo_sampler::SampleParamsDevice));
-            add_sz(sizeof(nemo_sampler::WhileControlDevice));
-            add_sz(sizeof(nemo_sampler::SpecWhileControlDevice));
+            add_sz(sizeof(nemo_launch::SampleParamsDevice));
+            add_sz(sizeof(nemo_launch::WhileControlDevice));
+            add_sz(sizeof(nemo_launch::SpecWhileControlDevice));
             add_sz(sizeof(int32_t) * 4);
             add_sz(sizeof(float));
             add_sz(sizeof(uint64_t));
@@ -3613,14 +1941,14 @@ private:
                 add_sz(static_cast<size_t>(B) * dflash_cfg_.I * sizeof(__nv_bfloat16));
                 add_sz(static_cast<size_t>(B) * H_ * sizeof(__nv_bfloat16));
                 add_sz(static_cast<size_t>(B) * dflash_cfg_.selector_rank * sizeof(__nv_bfloat16));
-                add_sz(static_cast<size_t>(B) * kernels::kDFlash2TopKBlocks * kernels::kDFlash2MaxTopK32 * sizeof(float));
-                add_sz(static_cast<size_t>(B) * kernels::kDFlash2TopKBlocks * kernels::kDFlash2MaxTopK32 * sizeof(int32_t));
-                add_sz(static_cast<size_t>(B) * kernels::kDFlash2MaxTopK32 * sizeof(float));
-                add_sz(static_cast<size_t>(B) * kernels::kDFlash2MaxTopK32 * sizeof(int32_t));
+                add_sz(static_cast<size_t>(B) * nemo_launch::kDFlash2TopKBlocks * nemo_launch::kDFlash2MaxTopK32 * sizeof(float));
+                add_sz(static_cast<size_t>(B) * nemo_launch::kDFlash2TopKBlocks * nemo_launch::kDFlash2MaxTopK32 * sizeof(int32_t));
+                add_sz(static_cast<size_t>(B) * nemo_launch::kDFlash2MaxTopK32 * sizeof(float));
+                add_sz(static_cast<size_t>(B) * nemo_launch::kDFlash2MaxTopK32 * sizeof(int32_t));
                 if (use_tree_dflash_) {
-                    add_sz(sizeof(kernels::DFlash2TreePlanDevice));
-                    add_sz(static_cast<size_t>(kernels::nemochonk::kTreeDFlashMaxNodes) * sizeof(int32_t));
-                    add_sz(static_cast<size_t>(kernels::nemochonk::kTreeDFlashMaxNodes) * sizeof(int32_t));
+                    add_sz(sizeof(nemo_launch::DFlash2TreePlanDevice));
+                    add_sz(static_cast<size_t>(nemo_launch::kTreeDFlashMaxNodes) * sizeof(int32_t));
+                    add_sz(static_cast<size_t>(nemo_launch::kTreeDFlashMaxNodes) * sizeof(int32_t));
                     add_sz(sizeof(int32_t) * 2);
                     add_sz(static_cast<size_t>(dflash_tree_ingest_cap_) * n_taps * H_ * sizeof(__nv_bfloat16));
                 }
@@ -3679,14 +2007,14 @@ private:
             OPTC_CK(cudaMemcpyAsync(d_gdp_S_live_ptrs_, hs_live.data(), hs_live.size() * sizeof(float*), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_gdp_conv_live_ptrs_, hc_live.data(), hc_live.size() * sizeof(__nv_bfloat16*), cudaMemcpyHostToDevice, st_main_));
             if (drafter_enabled_ && use_tree_dflash_) {
-                const size_t fork_bytes = kernels::nemochonk::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_);
+                const size_t fork_bytes = nemo_launch::gdp_tree_fork_stack_bytes(B_verify_cfg, gdp_h_, gdp_dv_, gdp_dk_);
                 d_gdp_fork_stack_ = reinterpret_cast<float*>(runtime_arena_->alloc(fork_bytes));
             }
             if (need_tree_gdp_commit) {
-                const size_t cc_bytes = kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+                const size_t cc_bytes = nemo_launch::gdp_tree_commit_cache_bytes(
                     n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
                 d_gdp_commit_cache_raw_ = runtime_arena_->alloc(cc_bytes);
-                gdp_commit_cache_ = kernels::nemochonk::gdp_tree_bind_commit_cache<float, __nv_bfloat16>(
+                gdp_commit_cache_ = nemo_launch::gdp_tree_bind_commit_cache(
                     d_gdp_commit_cache_raw_, n_gdp_layers_, B_verify_cfg, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
             }
             if (drafter_enabled_ && !use_tree_dflash_) {
@@ -3836,7 +2164,7 @@ private:
         d_moe_tok_w_       = runtime_arena_->alloc_typed<float>(static_cast<size_t>(max_slots));
         d_moe_tok_slot_map_= runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(max_slots));
         d_iota_slots_      = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(max_slots));
-        nemo_local::nemo_fill_iota_kernel<<<(max_slots + 255) / 256, 256, 0, st_main_>>>(d_iota_slots_, max_slots);
+        nemo_launch::launch_fill_iota(d_iota_slots_, max_slots, st_main_);
 
         d_moe_lat_in_  = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * latent_dim_);
         d_moe_lat_out_ = runtime_arena_->alloc_typed<__half>(static_cast<size_t>(T_max) * latent_dim_);
@@ -3851,13 +2179,13 @@ private:
         d_exl3_ws_moe_ = runtime_arena_->alloc(exl3_ws_moe_bytes_);
 
         d_logits_       = runtime_arena_->alloc_typed<float>(static_cast<size_t>(logits_rows) * V_);
-        d_samp_blk_val_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(logits_rows) * nemo_sampler::kStage1Blocks * nemo_sampler::kMaxTopK);
-        d_samp_blk_idx_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(logits_rows) * nemo_sampler::kStage1Blocks * nemo_sampler::kMaxTopK);
+        d_samp_blk_val_ = runtime_arena_->alloc_typed<float>(static_cast<size_t>(logits_rows) * nemo_launch::kStage1Blocks * nemo_launch::kMaxTopK);
+        d_samp_blk_idx_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(logits_rows) * nemo_launch::kStage1Blocks * nemo_launch::kMaxTopK);
         d_out_tok_      = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(logits_rows));
         d_token_counts_ = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(V_));
-        d_sp_           = runtime_arena_->alloc_typed<nemo_sampler::SampleParamsDevice>(1);
-        d_while_ctrl_   = runtime_arena_->alloc_typed<nemo_sampler::WhileControlDevice>(1);
-        d_spec_ctrl_    = runtime_arena_->alloc_typed<nemo_sampler::SpecWhileControlDevice>(1);
+        d_sp_           = runtime_arena_->alloc_typed<nemo_launch::SampleParamsDevice>(1);
+        d_while_ctrl_   = runtime_arena_->alloc_typed<nemo_launch::WhileControlDevice>(1);
+        d_spec_ctrl_    = runtime_arena_->alloc_typed<nemo_launch::SpecWhileControlDevice>(1);
         d_use_pen_      = runtime_arena_->alloc_typed<int32_t>(1);
         d_anchor_tok_   = runtime_arena_->alloc_typed<int32_t>(1);
         d_anchor_pos_   = runtime_arena_->alloc_typed<int32_t>(1);
@@ -3905,21 +2233,21 @@ private:
             d_draft_act_     = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(B) * dflash_cfg_.I);
             d_draft_sub_out_ = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(B) * H_);
             d_sel_z_         = runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(B) * dflash_cfg_.selector_rank);
-            d_sel_blk_val_   = runtime_arena_->alloc_typed<float>(static_cast<size_t>(B) * kernels::kDFlash2TopKBlocks * kernels::kDFlash2MaxTopK32);
-            d_sel_blk_idx_   = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B) * kernels::kDFlash2TopKBlocks * kernels::kDFlash2MaxTopK32);
-            d_sel_cand_unary_= runtime_arena_->alloc_typed<float>(static_cast<size_t>(B) * kernels::kDFlash2MaxTopK32);
-            d_sel_cand_ids_  = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B) * kernels::kDFlash2MaxTopK32);
+            d_sel_blk_val_   = runtime_arena_->alloc_typed<float>(static_cast<size_t>(B) * nemo_launch::kDFlash2TopKBlocks * nemo_launch::kDFlash2MaxTopK32);
+            d_sel_blk_idx_   = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B) * nemo_launch::kDFlash2TopKBlocks * nemo_launch::kDFlash2MaxTopK32);
+            d_sel_cand_unary_= runtime_arena_->alloc_typed<float>(static_cast<size_t>(B) * nemo_launch::kDFlash2MaxTopK32);
+            d_sel_cand_ids_  = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(B) * nemo_launch::kDFlash2MaxTopK32);
             if (use_tree_dflash_) {
-                d_tree_plan_           = runtime_arena_->alloc_typed<kernels::DFlash2TreePlanDevice>(1);
-                d_tree_win_path_       = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(kernels::nemochonk::kTreeDFlashMaxNodes));
-                d_tree_emit_tokens_    = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(kernels::nemochonk::kTreeDFlashMaxNodes));
+                d_tree_plan_           = runtime_arena_->alloc_typed<nemo_launch::DFlash2TreePlanDevice>(1);
+                d_tree_win_path_       = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(nemo_launch::kTreeDFlashMaxNodes));
+                d_tree_emit_tokens_    = runtime_arena_->alloc_typed<int32_t>(static_cast<size_t>(nemo_launch::kTreeDFlashMaxNodes));
                 d_tree_n_commit_       = runtime_arena_->alloc_typed<int32_t>(1);
                 d_tree_pre_anchor_pos_ = runtime_arena_->alloc_typed<int32_t>(1);
                 d_tap_compact_         = runtime_arena_->alloc_typed<__nv_bfloat16>(
                     static_cast<size_t>(dflash_tree_ingest_cap_) * n_taps * H_);
 
                 // Pre-bind descriptor for one-call post-epilogue `launch_dflash2_ingest_ctx_kv_tree`
-                dflash_ingest_tree_desc_ = kernels::DFlash2IngestTreeDesc{};
+                dflash_ingest_tree_desc_ = nemo_launch::DFlash2IngestTreeDesc{};
                 dflash_ingest_tree_desc_.n_layers      = dflash_cfg_.n_layers;
                 dflash_ingest_tree_desc_.H             = dflash_cfg_.H;
                 dflash_ingest_tree_desc_.Hkv           = dflash_cfg_.Hkv;
@@ -3964,10 +2292,10 @@ private:
         // Place SAM 64-slot GDP commit cache at the VERY END of runtime_arena_ so Tree-DFlash2 B=8's
         // 9.6 MiB `gdp_commit_cache_` stays 100% L2-hot and bit-identical to `--no-sam`!
         if (need_sam_gdp_commit) {
-            const size_t sam_cc_bytes = kernels::nemochonk::gdp_tree_commit_cache_bytes<float, __nv_bfloat16>(
+            const size_t sam_cc_bytes = nemo_launch::gdp_tree_commit_cache_bytes(
                 n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
             d_gdp_sam_commit_cache_raw_ = runtime_arena_->alloc(sam_cc_bytes);
-            gdp_sam_commit_cache_ = kernels::nemochonk::gdp_tree_bind_commit_cache<float, __nv_bfloat16>(
+            gdp_sam_commit_cache_ = nemo_launch::gdp_tree_bind_commit_cache(
                 d_gdp_sam_commit_cache_raw_, n_gdp_layers_, sam_cap, gdp_h_, gdp_d_tot_, gdp_p_, gdp_dk_, gdp_dv_);
         }
 
@@ -3976,17 +2304,17 @@ private:
     }
 
     void allocate_mapped_io() {
-        OPTC_CK(cudaHostAlloc(&h_mapped_io_, sizeof(nemo_sampler::MappedIoBlock), cudaHostAllocMapped));
+        OPTC_CK(cudaHostAlloc(&h_mapped_io_, sizeof(nemo_launch::MappedIoBlock), cudaHostAllocMapped));
         OPTC_CK(cudaHostGetDevicePointer(&d_mapped_io_, h_mapped_io_, 0));
-        std::memset(h_mapped_io_, 0, sizeof(nemo_sampler::MappedIoBlock));
+        std::memset(h_mapped_io_, 0, sizeof(nemo_launch::MappedIoBlock));
 
-        OPTC_CK(cudaHostAlloc(&h_while_io_, sizeof(nemo_sampler::WhileIoMapped), cudaHostAllocMapped));
+        OPTC_CK(cudaHostAlloc(&h_while_io_, sizeof(nemo_launch::WhileIoMapped), cudaHostAllocMapped));
         OPTC_CK(cudaHostGetDevicePointer(&d_while_io_, h_while_io_, 0));
-        std::memset(h_while_io_, 0, sizeof(nemo_sampler::WhileIoMapped));
+        std::memset(h_while_io_, 0, sizeof(nemo_launch::WhileIoMapped));
 
-        OPTC_CK(cudaHostAlloc(&h_spec_while_io_, sizeof(nemo_sampler::SpecWhileIoMapped), cudaHostAllocMapped));
+        OPTC_CK(cudaHostAlloc(&h_spec_while_io_, sizeof(nemo_launch::SpecWhileIoMapped), cudaHostAllocMapped));
         OPTC_CK(cudaHostGetDevicePointer(&d_spec_while_io_, h_spec_while_io_, 0));
-        std::memset(h_spec_while_io_, 0, sizeof(nemo_sampler::SpecWhileIoMapped));
+        std::memset(h_spec_while_io_, 0, sizeof(nemo_launch::SpecWhileIoMapped));
     }
 
     void reset_live_state_locked() {
@@ -4019,7 +2347,7 @@ private:
         free_g(g_spec_sample_exec_, g_spec_sample_);
         free_g(g_spec_while_greedy_exec_, g_spec_while_greedy_);
         free_g(g_spec_while_sample_exec_, g_spec_while_sample_);
-        for (int b = 0; b < nemo_sampler::kSamBuckets; ++b) {
+        for (int b = 0; b < nemo_launch::kSamBuckets; ++b) {
             free_g(g_sam_greedy_exec_[b], g_sam_greedy_[b]);
             free_g(g_sam_sample_exec_[b], g_sam_sample_[b]);
         }
@@ -4031,24 +2359,19 @@ private:
     void run_exl3_linear_ws(
         const __half* X, const Exl3LinearW& W, __half* Y, int T,
         void* ws, size_t ws_bytes, cudaStream_t stream,
-        kernels::exl3::Exl3Epilogue epilogue = kernels::exl3::Exl3Epilogue::NONE,
+        nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
         bool force_decode_t64 = false
     ) {
-        cudaError_t err = (force_decode_t64 && T <= 64)
-            ? kernels::exl3::exl3_mul1_gemm_decode<__half, __half>(
-                X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
-                ws, ws_bytes, stream, nullptr, false, epilogue, epilogue_param)
-            : kernels::exl3::exl3_mul1_gemm<__half, __half>(
-                X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
-                ws, ws_bytes, stream,
-                nullptr, kernels::exl3::PrefillMode::AUTO, epilogue, epilogue_param);
+        cudaError_t err = nemo_launch::exl3_mul1_gemm_f16_f16(
+            X, W.trellis, W.suh, W.svh, Y, T, W.K, W.N, W.bits_x2,
+            ws, ws_bytes, stream, epilogue, epilogue_param, force_decode_t64);
         OPTC_CK(err);
     }
 
     void run_exl3_linear(
         const __half* X, const Exl3LinearW& W, __half* Y, int T, cudaStream_t stream,
-        kernels::exl3::Exl3Epilogue epilogue = kernels::exl3::Exl3Epilogue::NONE,
+        nemo_launch::Exl3Epilogue epilogue = nemo_launch::Exl3Epilogue::NONE,
         float epilogue_param = 16.0f,
         bool force_decode_t64 = false
     ) {
@@ -4071,8 +2394,7 @@ private:
     // Disjoint Shortcut Routed-MoE Branch (reads ONLY `d_alt_resid_`, writes `d_ffn_out_`,
     // uses ONLY `d_exl3_ws_moe_` + MoE scratch -> 100% safe to overlap on `st_moe_` || Attention!)
     void run_routed_moe_branch(const NemoChonkLayerW& L, int T, cudaStream_t moe_stream) {
-        using namespace kernels::nemochonk;
-        using namespace kernels::exl3;
+        using namespace nemo_launch;
 
         const int  rtr_bit = (T == 1) ? 1 : (T <= 8 ? 2 : (T <= 16 ? 4 : 8));
         const bool use_async_router = ((optc_nemo_async_router_mask() & rtr_bit) != 0);
@@ -4082,7 +2404,7 @@ private:
             // Both read ONLY d_alt_resid_ with completely disjoint scratch!
             OPTC_CK(cudaEventRecord(ev_rtr_fork_, moe_stream));
             OPTC_CK(cudaStreamWaitEvent(st_rtr_, ev_rtr_fork_, 0));
-            nemochonk_router_topk_csr<__half, __half>(
+            nemochonk_router_topk_csr(
                 d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
                 d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                 d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
@@ -4094,7 +2416,7 @@ private:
                                d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
             OPTC_CK(cudaStreamWaitEvent(moe_stream, ev_rtr_join_, 0));
         } else {
-            nemochonk_router_topk_csr<__half, __half>(
+            nemochonk_router_topk_csr(
                 d_alt_resid_, L.router_gate, L.router_biases, d_router_ws_,
                 d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_,
                 d_moe_active_exp_, d_moe_tok_offsets_, d_moe_tok_ids_,
@@ -4142,7 +2464,7 @@ private:
         const float* const w2_in_amax = w1_emits_row_amax ? d_moe_w1_row_amax_ : nullptr;
 
         {
-            cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
+            cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
                 d_moe_lat_in_, w1_desc, csr_w1, d_moe_w1_out_,
                 max_slots_cur, latent_dim_, moe_inter_, L.experts_w1.bits_x2,
                 d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
@@ -4157,7 +2479,7 @@ private:
         {
             if (use_fused_w1_w2_had) {
                 // d_moe_w1_out_ is already post-rotated by W1 with w2_desc.suh!
-                cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
+                cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
                     d_moe_w1_out_, w2_desc, csr_w2, d_moe_w2_out_,
                     max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
                     d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
@@ -4168,26 +2490,29 @@ private:
                 const bool use_prerot_w2 =
                     (T >= optc_nemo_moe_prerot_w2_t_min()) && (max_slots_cur <= moe_w2_xhad_slots_);
                 if (use_prerot_w2) {
-                    cudaError_t e0 = exl3_moe_csr_input_had<__half>(
+                    cudaError_t e0 = exl3_moe_csr_input_had_f16(
                         d_moe_w1_out_, w2_desc, csr_w2, d_moe_w2_xhad_, moe_inter_, moe_stream);
                     OPTC_CK(e0);
-                    cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
+                    cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
                         d_moe_w2_xhad_, w2_desc, csr_w2, d_moe_w2_out_,
                         max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
                         d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
-                        Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/true);
+                        Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/true,
+                        nullptr, nullptr, nullptr);
                     OPTC_CK(err);
                 } else {
-                    cudaError_t err = exl3_mul1_moe_csr_gemm<__half, __half>(
+                    cudaError_t err = exl3_mul1_moe_csr_gemm_f16(
                         d_moe_w1_out_, w2_desc, csr_w2, d_moe_w2_out_,
                         max_slots_cur, moe_inter_, latent_dim_, L.experts_w2.bits_x2,
-                        d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream);
+                        d_exl3_ws_moe_, exl3_ws_moe_bytes_, moe_stream,
+                        Exl3Epilogue::NONE, 16.0f, /*x_is_pre_rotated=*/false,
+                        nullptr, nullptr, nullptr);
                     OPTC_CK(err);
                 }
             }
         }
 
-        latent_moe_reduce_rmsnorm<__half, __half>(
+        latent_moe_reduce_rmsnorm(
             d_moe_w2_out_, d_moe_raw_w_, d_moe_tok_slot_map_,
             L.routed_expert_norm_w, d_moe_lat_out_,
             T, top_k_, latent_dim_, rms_norm_eps_, moe_stream);
@@ -4198,18 +2523,18 @@ private:
 
     void run_dflash2_linear(const __nv_bfloat16* X, const DFlash2LinearW& W, __nv_bfloat16* Y, int T, cudaStream_t stream) {
         if (W.is_nvfp4) {
-            if (T <= kernels::kDFlash2MaxBlockSize) {
-                kernels::launch_dflash2_nvfp4_linear(
+            if (T <= nemo_launch::kDFlash2MaxBlockSize) {
+                nemo_launch::launch_dflash2_nvfp4_linear(
                     X, reinterpret_cast<const uint64_t*>(W.q4), W.s1, W.s2, Y, T, W.N, W.K, stream);
             } else {
-                kernels::launch_nvfp4_dense_linear(
+                nemo_launch::launch_nvfp4_dense_linear(
                     X, reinterpret_cast<const uint64_t*>(W.q4), W.s1, W.s2, Y, T, W.N, W.K, stream,
-                    nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+                    /*bf16_act_prefill=*/true);
             }
-        } else if (T <= kernels::kDFlash2MaxBlockSize) {
-            kernels::launch_dflash2_bf16_linear_b16(X, W.bf16_w, Y, T, W.N, W.K, stream);
+        } else if (T <= nemo_launch::kDFlash2MaxBlockSize) {
+            nemo_launch::launch_dflash2_bf16_linear_b16(X, W.bf16_w, Y, T, W.N, W.K, stream);
         } else {
-            kernels::launch_bf16_dense_linear(X, W.bf16_w, Y, T, W.N, W.K, stream);
+            nemo_launch::launch_bf16_dense_linear(X, W.bf16_w, Y, T, W.N, W.K, stream);
         }
     }
 
@@ -4219,20 +2544,20 @@ private:
         if (qkv_W.is_nvfp4) {
             const uint8_t* q4_kv = qkv_W.q4 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K >> 1);
             const uint8_t* s1_kv = qkv_W.s1 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K >> 4);
-            if (T <= kernels::kDFlash2MaxBlockSize) {
-                kernels::launch_dflash2_nvfp4_linear(
+            if (T <= nemo_launch::kDFlash2MaxBlockSize) {
+                nemo_launch::launch_dflash2_nvfp4_linear(
                     X, reinterpret_cast<const uint64_t*>(q4_kv), s1_kv, qkv_W.s2, Y, T, c_kv, qkv_W.K, stream);
             } else {
-                kernels::launch_nvfp4_dense_linear(
+                nemo_launch::launch_nvfp4_dense_linear(
                     X, reinterpret_cast<const uint64_t*>(q4_kv), s1_kv, qkv_W.s2, Y, T, c_kv, qkv_W.K, stream,
-                    nullptr, nullptr, nullptr, nullptr, /*bf16_act_prefill=*/true);
+                    /*bf16_act_prefill=*/true);
             }
         } else {
             const __nv_bfloat16* w_kv = qkv_W.bf16_w + static_cast<size_t>(c_q) * static_cast<size_t>(qkv_W.K);
-            if (T <= kernels::kDFlash2MaxBlockSize) {
-                kernels::launch_dflash2_bf16_linear_b16(X, w_kv, Y, T, c_kv, qkv_W.K, stream);
+            if (T <= nemo_launch::kDFlash2MaxBlockSize) {
+                nemo_launch::launch_dflash2_bf16_linear_b16(X, w_kv, Y, T, c_kv, qkv_W.K, stream);
             } else {
-                kernels::launch_bf16_dense_linear(X, w_kv, Y, T, c_kv, qkv_W.K, stream);
+                nemo_launch::launch_bf16_dense_linear(X, w_kv, Y, T, c_kv, qkv_W.K, stream);
             }
         }
     }
@@ -4242,10 +2567,10 @@ private:
         const size_t s_elems = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_;
         const size_t c_elems = static_cast<size_t>(3) * gdp_d_tot_;
         const int blocks_x = 16; // 16 * 32 = 512 CTAs across 170 SMs on RTX 5090
-        nemo_sampler::nemo_gdp_rollback_all_layers_kernel<<<dim3(blocks_x, n_gdp_layers_), 256, 0, stream>>>(
+        nemo_launch::launch_gdp_rollback_all_layers(
             d_gdp_S_live_ptrs_, d_gdp_S_snap_ptrs_,
             d_gdp_conv_live_ptrs_, d_gdp_conv_snap_ptrs_,
-            d_acc_idx, s_elems, c_elems, n_gdp_layers_);
+            d_acc_idx, s_elems, c_elems, n_gdp_layers_, blocks_x, stream);
     }
 
     // Unified Target Forward Pass (`T=1` decode, `T=B` spec verify, OR `T <= prefill_chunk_` prefill!)
@@ -4260,12 +2585,11 @@ private:
         int prefill_kv_len = 0,
         bool compute_logits = true,
         bool is_tree_verify = false,
-        const nemo_sampler::DsaCondHandleArray* dsa_cond_handles = nullptr,
+        const nemo_launch::DsaCondHandleArray* dsa_cond_handles = nullptr,
         std::vector<PendingDsaIfCapture>* pending_dsa_ifs = nullptr,
         bool is_sam_verify = false
     ) {
-        using namespace kernels::nemochonk;
-        using namespace kernels::exl3;
+        using namespace nemo_launch;
 
         const bool sam_exact_fp16 = is_sam_verify && (T <= 64);
         const PrefillMode proj_pf_mode = (sam_exact_fp16 && T > 32) ? PrefillMode::FP16_TC : PrefillMode::AUTO;
@@ -4281,16 +2605,16 @@ private:
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [T, 3, H] FP32
         const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
-        nemo_local::nemo_embed_expand_3stream_kernel<<<dim3((H_ + 255) / 256, T), 256, 0, stream>>>(
-            d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_);
+        nemo_launch::launch_embed_expand_3stream(
+            d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         // Wave N5 Async #2: Evaluate `pos + 1 > idx_budget_` ONCE per step to gate all 8 QSA DSA score+topk If-nodes!
         if (dsa_cond_handles != nullptr && dsa_cond_handles->count > 0 && use_fp8_dsa_ && prefill_kv_len == 0) {
-            nemo_sampler::nemo_set_dsa_cond_handles_kernel<<<1, 32, 0, stream>>>(
+            nemo_launch::launch_set_dsa_cond_handles(
                 is_tree_verify ? d_tree_plan_->abs_pos : d_pos_ids_,
                 is_tree_verify ? &d_tree_plan_->size : nullptr,
-                T, idx_budget_, *dsa_cond_handles);
+                T, idx_budget_, *dsa_cond_handles, stream);
         }
 #endif
 
@@ -4298,13 +2622,13 @@ private:
         if (n_layers_ > 0) {
             const NemoChonkLayerW& L0 = layers_[0];
             if (L0.ffn == FfnKind::MOE) {
-                wide_residual_dual_read_rmsnorm<__half>(
+                wide_residual_dual_read_rmsnorm(
                     d_streams_,
                     L0.attn_read_logit, L0.attn_norm_w, d_x_norm_,
                     L0.shortcut_moe_read_logit, L0.shortcut_moe_pre_norm_w, d_alt_resid_,
                     T, H_, rms_norm_eps_, stream);
             } else {
-                wide_residual_read_rmsnorm<__half>(
+                wide_residual_read_rmsnorm(
                     d_streams_, L0.attn_read_logit, L0.attn_norm_w, d_x_norm_, T, H_, rms_norm_eps_, stream);
             }
         }
@@ -4329,13 +2653,13 @@ private:
                 GdpLayerState& gs = gdp_state_[static_cast<size_t>(L.gdp_idx)];
 
                 if (use_batched_proj) {
-                    Exl3BatchedProjItem<__half> items[4] = {
+                    Exl3BatchedProjItemHalf items[4] = {
                         {L.q_proj.trellis,      L.q_proj.suh,      L.q_proj.svh,      nullptr, d_gdp_q_raw_, L.q_proj.N,      L.q_proj.bits_x2},
                         {L.k_proj.trellis,      L.k_proj.suh,      L.k_proj.svh,      nullptr, d_gdp_k_raw_, L.k_proj.N,      L.k_proj.bits_x2},
                         {L.v_proj.trellis,      L.v_proj.suh,      L.v_proj.svh,      nullptr, d_gdp_v_raw_, L.v_proj.N,      L.v_proj.bits_x2},
                         {L.o_gate_proj.trellis, L.o_gate_proj.suh, L.o_gate_proj.svh, nullptr, d_gdp_z_,     L.o_gate_proj.N, L.o_gate_proj.bits_x2},
                     };
-                    cudaError_t err = exl3_mul1_gemm_batched_proj<__half, __half>(
+                    cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
                         d_x_norm_, items, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
                     OPTC_CK(err);
                 } else {
@@ -4346,14 +2670,14 @@ private:
                 }
 
                 // Lever #5: Fused dual small_proj (`beta + decay` in 1 launch!)
-                small_fp16_proj_dual<__half, __half, __half>(
+                small_fp16_proj_dual(
                     d_x_norm_,
                     L.beta_proj,  d_gdp_b_, gdp_h_ * gdp_p_,
                     L.decay_proj, d_gdp_a_, gdp_h_,
                     T, H_, stream);
 
                 if (is_tree_verify) {
-                    gdp_causal_conv1d_silu_tree_plan<kernels::DFlash2TreePlanDevice, __half, __nv_bfloat16, __nv_bfloat16, float>(
+                    gdp_causal_conv1d_silu_tree_plan(
                         d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
                         L.conv1d_w, nullptr,
                         gs.conv_live, gdp_commit_cache_.conv_layer(L.gdp_idx),
@@ -4361,7 +2685,7 @@ private:
                         d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                         T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
 
-                    gdp_decode_fused_tree_plan<kernels::DFlash2TreePlanDevice, float, __half, __half, float>(
+                    gdp_decode_fused_tree_plan(
                         d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                         d_gdp_z_, d_gdp_b_, d_gdp_a_,
                         L.A_log, L.dt_bias, L.o_norm_w,
@@ -4372,14 +2696,14 @@ private:
                         d_tree_plan_,
                         d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream, /*use_cluster=*/false);
                 } else if (is_sam_verify) {
-                    gdp_causal_conv1d_silu_sam_ro<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                    gdp_causal_conv1d_silu_sam_ro(
                         d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
                         L.conv1d_w, nullptr,
                         gs.conv_live, gdp_sam_commit_cache_.conv_layer(L.gdp_idx),
                         d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                         T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
 
-                    gdp_decode_fused_sam_ro<float, __half, __half, float>(
+                    gdp_decode_fused_sam_ro(
                         d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                         d_gdp_z_, d_gdp_b_, d_gdp_a_,
                         L.A_log, L.dt_bias, L.o_norm_w,
@@ -4392,7 +2716,7 @@ private:
                     __nv_bfloat16* conv_snap = is_spec_verify ? gs.conv_snap : nullptr;
                     float*         S_snap    = is_spec_verify ? gs.S_snap    : nullptr;
 
-                    gdp_causal_conv1d_silu<__half, __nv_bfloat16, __nv_bfloat16, float>(
+                    gdp_causal_conv1d_silu(
                         d_gdp_q_raw_, d_gdp_k_raw_, d_gdp_v_raw_,
                         L.conv1d_w, nullptr,
                         gs.conv_live, gs.conv_live, conv_snap,
@@ -4400,14 +2724,14 @@ private:
                         T, gdp_dq_, gdp_dk_tot_, gdp_dv_tot_, stream);
 
                     if (T <= 16) {
-                        gdp_decode_fused<float, __half, __half>(
+                        gdp_decode_fused(
                             d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                             d_gdp_z_, d_gdp_b_, d_gdp_a_,
                             L.A_log, L.dt_bias, L.o_norm_w,
                             gs.S_live, gs.S_live, S_snap,
                             d_gdp_o_in_, T, gdp_h_, rms_norm_eps_, false, 0.0f, stream);
                     } else {
-                        gdp_prefill_chunked<float, __half, __half>(
+                        gdp_prefill_chunked(
                             d_gdp_q_conv_, d_gdp_k_conv_, d_gdp_v_conv_,
                             d_gdp_z_, d_gdp_b_, d_gdp_a_,
                             L.A_log, L.dt_bias, L.o_norm_w,
@@ -4428,21 +2752,21 @@ private:
                 }
 
                 // DSA Lightning Indexer: LayerNorm -> fused triple (`wq_b + wk + weights`) -> K_idx scatter (UNCONDITIONAL!)
-                dsa_layernorm<__half, __half>(
+                dsa_layernorm(
                     d_x_norm_, L.idx_q_in_norm_w, L.idx_q_in_norm_b, d_idx_x_, T, H_, dsa_norm_eps_, dsa_st);
-                small_fp16_proj_triple<__half, __half, __half>(
+                small_fp16_proj_triple(
                     d_idx_x_,
                     L.idx_wq_b,      d_idx_q_,     idx_h_ * idx_d_,
                     L.idx_wk,        d_idx_k_raw_, idx_d_,
                     L.idx_weights_w, d_idx_w_,     idx_h_,
                     T, H_, dsa_st);
                 if (use_fp8_dsa_) {
-                    dsa_k_ln_quant_scatter_fp8<__half>(
+                    dsa_k_ln_quant_scatter_fp8(
                         d_idx_k_raw_, L.idx_k_norm_w, L.idx_k_norm_b,
                         kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
                         d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st);
                 } else {
-                    dsa_knorm_scatter<__half>(
+                    dsa_knorm_scatter(
                         d_idx_k_raw_, L.idx_k_norm_w, L.idx_k_norm_b,
                         kv.K_idx_pages, d_page_table_, scatter_pos_ptr, T, dsa_norm_eps_, dsa_st);
                 }
@@ -4460,7 +2784,7 @@ private:
                             batch_pf = std::max(1, std::min(T, batch_pf));
                             for (int t0 = 0; t0 < T; t0 += batch_pf) {
                                 const int nt = std::min(batch_pf, T - t0);
-                                dsa_indexer_score_and_topk_fp8<__half, __half>(
+                                dsa_indexer_score_and_topk_fp8(
                                     d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
                                     d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
                                     kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
@@ -4499,17 +2823,17 @@ private:
                         pending_dsa_ifs->push_back(PendingDsaIfCapture{if_np.conditional.phGraph_out[0], l});
 #endif
                     } else if (is_tree_verify) {
-                        dsa_indexer_score_fp8_tree_plan<kernels::DFlash2TreePlanDevice, __half, __half>(
+                        dsa_indexer_score_fp8_tree_plan(
                             d_idx_q_, d_idx_w_, kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
                             d_page_table_, d_tree_plan_, d_dsa_scores_,
                             T, max_ctx_, max_ctx_, idx_budget_, idx_scale, dsa_st);
-                        dsa_topk_select_tree_plan<kernels::DFlash2TreePlanDevice>(
+                        dsa_topk_select_tree_plan(
                             d_dsa_scores_, d_tree_plan_, d_dsa_topk_,
                             T, max_ctx_, idx_budget_, /*emit_short_identity=*/false, dsa_st);
                     } else {
                         for (int t0 = 0; t0 < T; t0 += dsa_score_batch_) {
                             const int nt = std::min(dsa_score_batch_, T - t0);
-                            dsa_indexer_score_fp8_dev_pos<__half, __half>(
+                            dsa_indexer_score_fp8_dev_pos(
                                 d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
                                 d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
                                 kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
@@ -4525,15 +2849,15 @@ private:
                     const int score_ctas = std::min(170, std::max(1, (max_ctx_ + 63) / 64));
                     for (int t0 = 0; t0 < T; t0 += dsa_score_batch_) {
                         const int nt = std::min(dsa_score_batch_, T - t0);
-                        nemo_local::nemo_dsa_score_dev_pos_kernel<<<dim3(score_ctas, nt), 256, 0, dsa_st>>>(
+                        nemo_launch::launch_dsa_score_dev_pos(
                             d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
                             d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
                             kv.K_idx_pages, d_page_table_, d_pos_ids_ + t0,
-                            d_dsa_scores_, nt, max_ctx_, idx_budget_, idx_scale);
-                        nemo_local::nemo_dsa_topk_dev_pos_kernel<<<nt, 256, 0, dsa_st>>>(
+                            d_dsa_scores_, nt, max_ctx_, idx_budget_, idx_scale, score_ctas, dsa_st);
+                        nemo_launch::launch_dsa_topk_dev_pos(
                             d_dsa_scores_, d_pos_ids_ + t0,
                             d_dsa_topk_ + static_cast<size_t>(t0) * idx_budget_,
-                            nt, max_ctx_, idx_budget_);
+                            nt, max_ctx_, idx_budget_, dsa_st);
                     }
                 }
 
@@ -4543,12 +2867,12 @@ private:
 
                 // QSA QKV projection + Paged KV scatter on `stream` (100% overlapped with `st_dsa_`!)
                 if (use_batched_proj) {
-                    Exl3BatchedProjItem<__half> items[3] = {
+                    Exl3BatchedProjItemHalf items[3] = {
                         {L.q_proj.trellis, L.q_proj.suh, L.q_proj.svh, nullptr, d_qsa_q_, L.q_proj.N, L.q_proj.bits_x2},
                         {L.k_proj.trellis, L.k_proj.suh, L.k_proj.svh, nullptr, d_qsa_k_, L.k_proj.N, L.k_proj.bits_x2},
                         {L.v_proj.trellis, L.v_proj.suh, L.v_proj.svh, nullptr, d_qsa_v_, L.v_proj.N, L.v_proj.bits_x2},
                     };
-                    cudaError_t err = exl3_mul1_gemm_batched_proj<__half, __half>(
+                    cudaError_t err = exl3_mul1_gemm_batched_proj_f16(
                         d_x_norm_, items, 3, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream, proj_pf_mode);
                     OPTC_CK(err);
                 } else {
@@ -4558,17 +2882,17 @@ private:
                 }
 
                 if (kv_mode_ == KvMode::FP16) {
-                    nope_mqa_kv_scatter<__half>(
+                    nope_mqa_kv_scatter(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_f16, kv.V_pages_f16, nullptr, nullptr, nullptr, nullptr,
                         d_page_table_, scatter_pos_ptr, T, stream);
                 } else if (kv_mode_ == KvMode::K8V8) {
-                    nope_mqa_kv_scatter<__half>(
+                    nope_mqa_kv_scatter(
                         d_qsa_k_, d_qsa_v_,
                         nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8, kv.K_scales, kv.V_scales,
                         d_page_table_, scatter_pos_ptr, T, stream);
                 } else {
-                    nope_mqa_kv_scatter_k4v4<__half>(
+                    nope_mqa_kv_scatter_k4v4(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                         d_page_table_, scatter_pos_ptr, T, stream);
@@ -4586,21 +2910,21 @@ private:
                     : std::max(8, std::min(64, 1024 / T));
                 if (kv_mode_ == KvMode::K4V4) {
                     if (is_tree_verify) {
-                        nope_mqa_decode_k4v4_tree_plan<kernels::DFlash2TreePlanDevice, __half, __half>(
+                        nope_mqa_decode_k4v4_tree_plan(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_tree_plan_, d_dsa_topk_, idx_budget_,
                             d_qsa_dec_scratch_, d_qsa_o_,
                             T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream);
                     } else if (use_mqa_decode_path) {
                         // Wave N3 Lever N3-G: 128-split BK=16 K4V4 decode + SMEM combine + PDL (exact FP32 for SAM <=64!)
-                        nope_mqa_decode_k4v4<__half, __half>(
+                        nope_mqa_decode_k4v4(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
                             d_qsa_dec_scratch_, d_qsa_o_,
                             T, qsa_hq_, mqa_dec_splits, attn_scale, stream);
                     } else {
                         // Lever #9: Tensor-Core K4V4 prefill (supports arbitrary 1 <= Hq <= 16, zero scratch!)
-                        nope_mqa_prefill_k4v4<__half, __half>(
+                        nope_mqa_prefill_k4v4(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
                             d_qsa_o_, T, qsa_hq_, attn_scale, stream);
@@ -4609,20 +2933,20 @@ private:
                     const __half* q_use = d_qsa_q_;
                     __half*       o_use = d_qsa_o_;
                     if (qsa_hq_ != 16) {
-                        nemo_local::nemo_pad_q_to16_kernel<<<dim3(16, T), 256, 0, stream>>>(
-                            d_qsa_q_, d_qsa_q_pad_, T, qsa_hq_);
+                        nemo_launch::launch_pad_q_to16(
+                            d_qsa_q_, d_qsa_q_pad_, T, qsa_hq_, stream);
                         q_use = d_qsa_q_pad_;
                         o_use = d_qsa_o_pad_;
                     }
                     if (is_tree_verify) {
                         if (kv_mode_ == KvMode::K8V8) {
-                            nope_mqa_decode_tree_plan<kernels::DFlash2TreePlanDevice, true, __half, __half>(
+                            nope_mqa_decode_tree_plan(/*use_k8v8=*/true, 
                                 q_use, nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8,
                                 kv.K_scales, kv.V_scales, d_page_table_, d_tree_plan_,
                                 d_dsa_topk_, idx_budget_, d_qsa_dec_scratch_, o_use,
                                 T, kNopeMqaDecodeSplits, attn_scale, stream);
                         } else {
-                            nope_mqa_decode_tree_plan<kernels::DFlash2TreePlanDevice, false, __half, __half>(
+                            nope_mqa_decode_tree_plan(/*use_k8v8=*/false, 
                                 q_use, kv.K_pages_f16, kv.V_pages_f16, nullptr, nullptr,
                                 nullptr, nullptr, d_page_table_, d_tree_plan_,
                                 d_dsa_topk_, idx_budget_, d_qsa_dec_scratch_, o_use,
@@ -4630,13 +2954,13 @@ private:
                         }
                     } else if (use_mqa_decode_path) {
                         if (kv_mode_ == KvMode::K8V8) {
-                            nope_mqa_decode<true, __half, __half>(
+                            nope_mqa_decode(/*use_k8v8=*/true, 
                                 q_use, nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8,
                                 kv.K_scales, kv.V_scales, d_page_table_, d_pos_ids_,
                                 d_dsa_topk_, idx_budget_, d_qsa_dec_scratch_, o_use,
                                 T, mqa_dec_splits, attn_scale, stream);
                         } else {
-                            nope_mqa_decode<false, __half, __half>(
+                            nope_mqa_decode(/*use_k8v8=*/false, 
                                 q_use, kv.K_pages_f16, kv.V_pages_f16, nullptr, nullptr,
                                 nullptr, nullptr, d_page_table_, d_pos_ids_,
                                 d_dsa_topk_, idx_budget_, d_qsa_dec_scratch_, o_use,
@@ -4644,20 +2968,20 @@ private:
                         }
                     } else {
                         if (kv_mode_ == KvMode::K8V8) {
-                            nope_mqa_prefill<true, __half, __half>(
+                            nope_mqa_prefill(/*use_k8v8=*/true, 
                                 q_use, nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8,
                                 kv.K_scales, kv.V_scales, d_page_table_, d_pos_ids_,
                                 d_dsa_topk_, idx_budget_, o_use, T, attn_scale, stream);
                         } else {
-                            nope_mqa_prefill<false, __half, __half>(
+                            nope_mqa_prefill(/*use_k8v8=*/false, 
                                 q_use, kv.K_pages_f16, kv.V_pages_f16, nullptr, nullptr,
                                 nullptr, nullptr, d_page_table_, d_pos_ids_,
                                 d_dsa_topk_, idx_budget_, o_use, T, attn_scale, stream);
                         }
                     }
                     if (qsa_hq_ != 16) {
-                        nemo_local::nemo_unpad_o_from16_kernel<<<dim3(qsa_hq_, T), 256, 0, stream>>>(
-                            d_qsa_o_pad_, d_qsa_o_, T, qsa_hq_);
+                        nemo_launch::launch_unpad_o_from16(
+                            d_qsa_o_pad_, d_qsa_o_, T, qsa_hq_, stream);
                     }
                 }
 
@@ -4667,7 +2991,7 @@ private:
             // 1c) Post-Mixer WideResidual Write + FFN (`NONE`, `DENSE`, or `Shortcut Latent-MoE`)
             //     Lever #8a: Fuses Attn-Write -> FFN-Read, and Layer-End Write -> Next-Layer Read(s)!
             if (L.ffn != FfnKind::NONE) {
-                wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                wide_residual_write_then_read_rmsnorm(
                     d_streams_, d_streams_, d_attn_out_,
                     L.attn_write_logit, L.attn_retention_logit,
                     L.ffn_read_logit, L.ffn_norm_w, d_x_norm_,
@@ -4720,28 +3044,28 @@ private:
             if (l + 1 < n_layers_) {
                 const NemoChonkLayerW& NL = layers_[static_cast<size_t>(l + 1)];
                 if (NL.ffn == FfnKind::MOE) {
-                    wide_residual_write_then_dual_read_rmsnorm<__half, __half, __half>(
+                    wide_residual_write_then_dual_read_rmsnorm(
                         d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         NL.shortcut_moe_read_logit, NL.shortcut_moe_pre_norm_w, d_alt_resid_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
                         tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
                 } else {
-                    wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                    wide_residual_write_then_read_rmsnorm(
                         d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                         NL.attn_read_logit, NL.attn_norm_w, d_x_norm_,
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
                         tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
                 }
             } else if (compute_logits && compute_all_logits) {
-                wide_residual_write_then_read_rmsnorm<__half, __half, __half>(
+                wide_residual_write_then_read_rmsnorm(
                     d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                     d_readout_logit_, d_final_norm_w_, d_x_norm_,
                     T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
                     tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
                 final_norm_done = true;
             } else {
-                wide_residual_write<__half, __half>(
+                wide_residual_write(
                     d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                     T, H_, wide_max_forget_, end_upd_add, stream,
                     tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
@@ -4754,11 +3078,11 @@ private:
             const int row_off = compute_all_logits ? 0 : (T - 1);
             if (!final_norm_done) {
                 const float* streams_lm = d_streams_ + static_cast<size_t>(row_off) * 3ULL * H_;
-                wide_residual_read_rmsnorm<__half>(
+                wide_residual_read_rmsnorm(
                     streams_lm, d_readout_logit_, d_final_norm_w_, d_x_norm_, T_lm, H_, rms_norm_eps_, stream);
             }
 
-            cudaError_t err = exl3_mul1_gemm_decode<__half, float>(
+            cudaError_t err = exl3_mul1_gemm_decode_f16_f32(
                 d_x_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
                 T_lm, H_, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
             OPTC_CK(err);
@@ -4775,13 +3099,13 @@ private:
         const int c_kv  = 2 * Hkv_d * dflash_cfg_.D;
 
         run_dflash2_linear(d_tap_buf_, dflash_fc_, d_ctx_proj_, T, stream);
-        kernels::launch_dflash2_rmsnorm_bf16_f32w(
+        nemo_launch::launch_dflash2_rmsnorm_bf16_f32w(
             d_ctx_proj_, dflash_hidden_norm_, d_ctx_proj_,
             T, H_d, dflash_cfg_.rms_norm_eps, stream);
 
         const bool can_batch = (T <= dflash_cfg_.block_size) &&
                                (dflash_cfg_.n_layers > 0) &&
-                               (dflash_cfg_.n_layers <= kernels::kDFlash2MaxLayers);
+                               (dflash_cfg_.n_layers <= nemo_launch::kDFlash2MaxLayers);
         if (can_batch) {
             bool all_nvfp4 = true;
             for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -4791,7 +3115,7 @@ private:
                 }
             }
             if (all_nvfp4) {
-                kernels::DFlash2Nvfp4KvSliceBatchDesc kv_desc{};
+                nemo_launch::DFlash2Nvfp4KvSliceBatchDesc kv_desc{};
                 kv_desc.n_layers = dflash_cfg_.n_layers;
                 for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
                     const DFlash2LinearW& qkv = dflash_layers_[static_cast<size_t>(l)].qkv;
@@ -4800,7 +3124,7 @@ private:
                     kv_desc.W_s1[l] = qkv.s1 + static_cast<size_t>(c_q) * static_cast<size_t>(qkv.K >> 4);
                     kv_desc.W_s2[l] = qkv.s2;
                 }
-                kernels::launch_dflash2_nvfp4_batched_kv_slice(
+                nemo_launch::launch_dflash2_nvfp4_batched_kv_slice(
                     d_ctx_proj_, kv_desc, d_ctx_kv_, T, c_kv, H_d, stream);
             } else {
                 for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -4810,7 +3134,7 @@ private:
                 }
             }
 
-            kernels::DFlash2CtxKvRingBatchDesc ring_desc{};
+            nemo_launch::DFlash2CtxKvRingBatchDesc ring_desc{};
             ring_desc.n_layers = dflash_cfg_.n_layers;
             for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
                 const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
@@ -4820,14 +3144,14 @@ private:
                 ring_desc.rcap[l]       = DL.ring_cap;
                 ring_desc.apply_rope[l] = DL.apply_rope ? 1u : 0u;
             }
-            kernels::launch_dflash2_ctx_kv_prep_ring_batched(
+            nemo_launch::launch_dflash2_ctx_kv_prep_ring_batched(
                 d_ctx_kv_, ring_desc, pos_ids_dev,
                 T, Hkv_d, dflash_cfg_.rope_theta, dflash_cfg_.rms_norm_eps, stream);
         } else {
             for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
                 const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
                 run_dflash2_linear_kv_slice(d_ctx_proj_, DL.qkv, d_ctx_kv_, T, stream);
-                kernels::launch_dflash2_ctx_kv_prep_ring(
+                nemo_launch::launch_dflash2_ctx_kv_prep_ring(
                     d_ctx_kv_, DL.k_norm_w, pos_ids_dev,
                     dflash_k_rings_[static_cast<size_t>(l)],
                     dflash_v_rings_[static_cast<size_t>(l)],
@@ -4854,7 +3178,7 @@ private:
         // 1) Wave N5 1-Launch Fused Prepare [anchor_tok, mask x (B-1)] + Embed Lookup + Layer-0 RMSNorm!
         const float* norm0_w = (dflash_cfg_.n_layers > 0) ? dflash_layers_[0].input_norm_w : nullptr;
         __nv_bfloat16* x_norm0 = (dflash_cfg_.n_layers > 0) ? d_draft_norm_ : nullptr;
-        kernels::launch_dflash2_prepare_embed_norm0(
+        nemo_launch::launch_dflash2_prepare_embed_norm0(
             d_embed_w_, norm0_w, d_anchor_tok_, d_anchor_pos_,
             d_draft_h_, x_norm0, B, H_d, V_, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps,
             stream, /*out_block_tok=*/nullptr, /*out_block_pos=*/nullptr);
@@ -4862,19 +3186,19 @@ private:
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
             const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
 
-            kernels::launch_dflash2_bf16_linear_b16(
+            nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, DL.attn_conv_proj, d_draft_delta_, B, 2 * K_conv * G_d, H_d, stream);
-            kernels::launch_dflash2_grouped_conv_apply(
+            nemo_launch::launch_dflash2_grouped_conv_apply(
                 d_draft_norm_, DL.attn_conv_base, d_draft_delta_, d_draft_conv_out_,
                 B, H_d, dflash_cfg_.conv_group_size, /*side=*/0, stream, K_conv);
 
             run_dflash2_linear(d_draft_conv_out_, DL.qkv, d_draft_qkv_, B, stream);
-            kernels::launch_dflash2_qkv_prep_block(
+            nemo_launch::launch_dflash2_qkv_prep_block(
                 d_draft_qkv_, DL.q_norm_w, DL.k_norm_w, d_anchor_pos_,
                 d_draft_q_, d_draft_k_, d_draft_v_,
                 B, Hq_d, Hkv_d, dflash_cfg_.rope_theta, dflash_cfg_.rms_norm_eps,
                 stream, DL.apply_rope);
-            kernels::launch_dflash2_noncausal_swa_attn(
+            nemo_launch::launch_dflash2_noncausal_swa_attn(
                 d_draft_q_,
                 dflash_k_rings_[static_cast<size_t>(l)],
                 dflash_v_rings_[static_cast<size_t>(l)],
@@ -4882,26 +3206,26 @@ private:
                 d_anchor_pos_, B, Hq_d, Hkv_d, DL.window, stream, DL.ring_cap);
             run_dflash2_linear(d_draft_attn_out_, DL.o_proj, d_draft_sub_out_, B, stream);
 
-            kernels::launch_dflash2_conv_res_norm_bf16(
+            nemo_launch::launch_dflash2_conv_res_norm_bf16(
                 d_draft_sub_out_, DL.attn_conv_base, d_draft_delta_, d_draft_h_,
                 DL.post_attn_norm_w, d_draft_norm_,
                 B, H_d, dflash_cfg_.conv_group_size, /*side=*/1, dflash_cfg_.rms_norm_eps,
                 stream, /*norm_row_offset=*/0, K_conv);
 
-            kernels::launch_dflash2_bf16_linear_b16(
+            nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, DL.mlp_conv_proj, d_draft_delta_, B, 2 * K_conv * G_d, H_d, stream);
-            kernels::launch_dflash2_grouped_conv_apply(
+            nemo_launch::launch_dflash2_grouped_conv_apply(
                 d_draft_norm_, DL.mlp_conv_base, d_draft_delta_, d_draft_conv_out_,
                 B, H_d, dflash_cfg_.conv_group_size, /*side=*/0, stream, K_conv);
 
             if (DL.gate_up.is_nvfp4 && H_d >= 256 && ((H_d & 255) == 0)) {
-                kernels::launch_dflash2_nvfp4_gate_up_swiglu(
+                nemo_launch::launch_dflash2_nvfp4_gate_up_swiglu(
                     d_draft_conv_out_,
                     reinterpret_cast<const uint64_t*>(DL.gate_up.q4), DL.gate_up.s1, DL.gate_up.s2,
                     d_draft_act_, B, I_d, H_d, stream);
             } else {
                 run_dflash2_linear(d_draft_conv_out_, DL.gate_up, d_draft_gu_, B, stream);
-                kernels::launch_swiglu_packed_bf16(d_draft_gu_, d_draft_act_, B, I_d, stream);
+                nemo_launch::launch_swiglu_packed_bf16(d_draft_gu_, d_draft_act_, B, I_d, stream);
             }
             run_dflash2_linear(d_draft_act_, DL.down_proj, d_draft_sub_out_, B, stream);
 
@@ -4909,7 +3233,7 @@ private:
             const float* next_norm_w = is_last
                 ? dflash_final_norm_
                 : dflash_layers_[static_cast<size_t>(l + 1)].input_norm_w;
-            kernels::launch_dflash2_conv_res_norm_bf16(
+            nemo_launch::launch_dflash2_conv_res_norm_bf16(
                 d_draft_sub_out_, DL.mlp_conv_base, d_draft_delta_, d_draft_h_,
                 next_norm_w, d_draft_norm_,
                 B, H_d, dflash_cfg_.conv_group_size, /*side=*/1, dflash_cfg_.rms_norm_eps,
@@ -4917,7 +3241,7 @@ private:
         }
 
         if (dflash_cfg_.n_layers == 0) {
-            kernels::launch_dflash2_rmsnorm_bf16_f32w(
+            nemo_launch::launch_dflash2_rmsnorm_bf16_f32w(
                 d_draft_h_ + H_d, dflash_final_norm_, d_draft_norm_,
                 S, H_d, dflash_cfg_.rms_norm_eps, stream);
         }
@@ -4928,13 +3252,13 @@ private:
         const int32_t* draft_vocab_ids = use_dh48k ? dflash_draft_head_vocab_ids_ : nullptr;
 
         if (use_tree_dflash_) {
-            const int S_head = kernels::dflash2_tree_effective_steps(
+            const int S_head = nemo_launch::dflash2_tree_effective_steps(
                 S, dflash_tree_verify_size_, dflash_tree_max_depth_);
-            kernels::launch_dflash2_bf16_linear_b16(
+            nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S_head, dflash_cfg_.selector_rank, H_d, stream);
 
             if (use_dh48k) {
-                kernels::launch_dflash2_nvfp4_draft_head_selector_tree(
+                nemo_launch::launch_dflash2_nvfp4_draft_head_selector_tree(
                     d_draft_norm_, dflash_draft_head_q4_, dflash_draft_head_s1_, dflash_draft_head_s2_,
                     d_sel_blk_val_, d_sel_blk_idx_, d_sel_cand_unary_, d_sel_cand_ids_,
                     d_sel_z_, dflash_sel_pred_cb_, dflash_sel_succ_cb_,
@@ -4947,11 +3271,11 @@ private:
                     /*d_tau_tree=*/d_tree_tau_,
                     /*logits_fallback=*/d_logits_);
             } else {
-                cudaError_t err = kernels::exl3::exl3_mul1_gemm_decode<__nv_bfloat16, float>(
+                cudaError_t err = nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
                     d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
                     S_head, H_d, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
                 OPTC_CK(err);
-                kernels::launch_dflash2_candidate_selector_tree(
+                nemo_launch::launch_dflash2_candidate_selector_tree(
                     d_logits_, d_sel_blk_val_, d_sel_blk_idx_,
                     d_sel_cand_unary_, d_sel_cand_ids_,
                     d_sel_z_, dflash_sel_pred_cb_, dflash_sel_succ_cb_,
@@ -4966,21 +3290,21 @@ private:
             }
         } else {
             if (use_dh48k) {
-                kernels::launch_dflash2_nvfp4_draft_head_logits(
+                nemo_launch::launch_dflash2_nvfp4_draft_head_logits(
                     d_draft_norm_, dflash_draft_head_q4_, dflash_draft_head_s1_, dflash_draft_head_s2_,
                     d_logits_, S, V_draft_eff, H_d, /*output_multiplier=*/1.0f, stream);
             } else {
-                cudaError_t err = kernels::exl3::exl3_mul1_gemm_decode<__nv_bfloat16, float>(
+                cudaError_t err = nemo_launch::exl3_mul1_gemm_decode_bf16_f32(
                     d_draft_norm_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
                     S, H_d, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream);
                 OPTC_CK(err);
             }
 
-            kernels::launch_dflash2_bf16_linear_b16(
+            nemo_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_norm_, dflash_sel_hidden_proj_, d_sel_z_, S, dflash_cfg_.selector_rank, H_d, stream);
 
             if (d_temp_override != nullptr && d_seed_override != nullptr) {
-                kernels::launch_dflash2_candidate_selector_dev(
+                nemo_launch::launch_dflash2_candidate_selector_dev(
                     d_logits_, d_sel_blk_val_, d_sel_blk_idx_,
                     d_sel_cand_unary_, d_sel_cand_ids_,
                     d_sel_z_, dflash_sel_pred_cb_, dflash_sel_succ_cb_,
@@ -4988,7 +3312,7 @@ private:
                     d_draft_out_tok_, S, dflash_cfg_.selector_top_k, dflash_cfg_.selector_rank,
                     V_draft_eff, stream, draft_vocab_ids, V_);
             } else {
-                kernels::launch_dflash2_candidate_selector(
+                nemo_launch::launch_dflash2_candidate_selector(
                     d_logits_, d_sel_blk_val_, d_sel_blk_idx_,
                     d_sel_cand_unary_, d_sel_cand_ids_,
                     d_sel_z_, dflash_sel_pred_cb_, dflash_sel_succ_cb_,
@@ -5003,10 +3327,10 @@ private:
     // CUDA Graph Capture (T=1 Plain, T=1 WHILE, T=B Spec, T=B SPEC_WHILE)
     // ========================================================================
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-    nemo_sampler::DsaCondHandleArray create_dsa_cond_handles(cudaGraph_t root_gr) {
-        nemo_sampler::DsaCondHandleArray arr{};
+    nemo_launch::DsaCondHandleArray create_dsa_cond_handles(cudaGraph_t root_gr) {
+        nemo_launch::DsaCondHandleArray arr{};
         if (optc_nemo_dsa_graph_if() && use_fp8_dsa_ &&
-            n_qsa_layers_ > 0 && n_qsa_layers_ <= nemo_sampler::kMaxDsaCondHandles) {
+            n_qsa_layers_ > 0 && n_qsa_layers_ <= nemo_launch::kMaxDsaCondHandles) {
             arr.count = n_qsa_layers_;
             for (int q = 0; q < arr.count; ++q) {
                 OPTC_CK(cudaGraphConditionalHandleCreate(&arr.h[q], root_gr, 0u, cudaGraphCondAssignDefault));
@@ -5020,7 +3344,7 @@ private:
         int T,
         bool is_tree_verify
     ) {
-        using namespace kernels::nemochonk;
+        using namespace nemo_launch;
         const float idx_scale = 1.0f / std::sqrt(static_cast<float>(idx_h_ * idx_d_));
         for (const auto& item : pending) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(item.layer_idx)];
@@ -5029,17 +3353,17 @@ private:
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, item.body_graph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
             if (is_tree_verify) {
-                dsa_indexer_score_fp8_tree_plan<kernels::DFlash2TreePlanDevice, __half, __half>(
+                dsa_indexer_score_fp8_tree_plan(
                     d_idx_q_, d_idx_w_, kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
                     d_page_table_, d_tree_plan_, d_dsa_scores_,
                     T, max_ctx_, max_ctx_, idx_budget_, idx_scale, st_if_cap_);
-                dsa_topk_select_tree_plan<kernels::DFlash2TreePlanDevice>(
+                dsa_topk_select_tree_plan(
                     d_dsa_scores_, d_tree_plan_, d_dsa_topk_,
                     T, max_ctx_, idx_budget_, /*emit_short_identity=*/false, st_if_cap_);
             } else {
                 for (int t0 = 0; t0 < T; t0 += dsa_score_batch_) {
                     const int nt = std::min(dsa_score_batch_, T - t0);
-                    dsa_indexer_score_fp8_dev_pos<__half, __half>(
+                    dsa_indexer_score_fp8_dev_pos(
                         d_idx_q_ + static_cast<size_t>(t0) * idx_h_ * idx_d_,
                         d_idx_w_ + static_cast<size_t>(t0) * idx_h_,
                         kv.K_idx_pages_fp8, kv.K_idx_scales_ue8m0,
@@ -5074,7 +3398,7 @@ private:
         if (drafter_enabled_) {
             dflash2_ingest_ctx_kv(/*T=*/1, d_pos_ids_, st_main_);
         }
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
             /*T=*/1, V_, greedy, st_main_);
@@ -5088,7 +3412,7 @@ private:
         if (drafter_enabled_) {
             dflash2_ingest_ctx_kv(/*T=*/1, d_pos_ids_, st_main_);
         }
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
             /*T=*/1, V_, greedy, st_main_);
@@ -5127,13 +3451,13 @@ private:
                        /*capture_taps=*/false, cap_stream, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false,
                        (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
             /*T=*/1, V_, greedy, cap_stream);
-        nemo_sampler::nemo_while_epilogue_kernel<<<1, 32, 0, cap_stream>>>(
+        nemo_launch::launch_while_epilogue(
             d_out_tok_, d_tok_in_, d_pos_ids_, d_token_counts_,
-            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle);
+            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream);
         OPTC_CK(cudaStreamEndCapture(cap_stream, &captured_body));
         OPTC_CK(cudaStreamDestroy(cap_stream));
         populate_pending_dsa_ifs(pending_dsa_ifs, /*T=*/1, /*is_tree_verify=*/false);
@@ -5142,14 +3466,14 @@ private:
 
     void launch_tree_target_commits_only(cudaStream_t stream) {
         if (n_gdp_layers_ > 0) {
-            kernels::nemochonk::gdp_commit_tree_path_all_layers<float, __nv_bfloat16>(
+            nemo_launch::gdp_commit_tree_path_all_layers(
                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
                 gdp_commit_cache_,
                 d_tree_win_path_, d_tree_n_commit_,
                 /*host_n_commit=*/0, stream);
         }
         if (n_qsa_layers_ > 0) {
-            kernels::nemochonk::nope_mqa_compact_tree_kv_all_layers(
+            nemo_launch::nope_mqa_compact_tree_kv_all_layers(
                 d_qsa_K_f16_ptrs_, d_qsa_V_f16_ptrs_,
                 d_qsa_K_i8_ptrs_,  d_qsa_V_i8_ptrs_,
                 d_qsa_K_u4_ptrs_,  d_qsa_V_u4_ptrs_,
@@ -5167,7 +3491,7 @@ private:
             launch_tree_target_commits_only(st_moe_);
             OPTC_CK(cudaEventRecord(ev_commit_join_, st_moe_));
 
-            kernels::launch_dflash2_ingest_ctx_kv_tree(
+            nemo_launch::launch_dflash2_ingest_ctx_kv_tree(
                 dflash_ingest_tree_desc_,
                 d_tap_buf_, d_tree_win_path_, d_tree_n_commit_, d_tree_pre_anchor_pos_,
                 d_tap_compact_, d_ctx_proj_, d_ctx_kv_,
@@ -5177,7 +3501,7 @@ private:
             OPTC_CK(cudaStreamWaitEvent(stream, ev_commit_join_, 0));
         } else {
             launch_tree_target_commits_only(stream);
-            kernels::launch_dflash2_ingest_ctx_kv_tree(
+            nemo_launch::launch_dflash2_ingest_ctx_kv_tree(
                 dflash_ingest_tree_desc_,
                 d_tap_buf_, d_tree_win_path_, d_tree_n_commit_, d_tree_pre_anchor_pos_,
                 d_tap_compact_, d_ctx_proj_, d_ctx_kv_,
@@ -5251,19 +3575,18 @@ private:
                            (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
 
             // 3) Lossless per-node target sampling keyed by exact `abs_pos[u] = anchor_pos + depth[u]`!
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
                 B_verify, V_, greedy, cap_stream);
 
             // 4) Wave N5 1-Launch Fused CSR Tree Verify + EOS/Emit/Ctx Clamp + Mapped Publish (PDL!)
             if (use_async_commit) {
-                kernels::nemochonk::nemo_launch_pdl(
-                    dim3(1), dim3(32), 0, cap_stream,
-                    nemo_sampler::nemo_tree_spec_while_verify_clamp_publish_kernel<true, true>,
+                nemo_launch::launch_tree_spec_while_verify_clamp_publish(
+                    /*use_while_handle=*/true, /*use_if_draft_handle=*/true,
                     d_out_tok_, d_tree_plan_, d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
                     d_tree_pre_anchor_pos_, d_anchor_tok_, d_anchor_pos_,
-                    d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle, if_draft_handle);
+                    d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle, if_draft_handle, cap_stream);
 
                 // 5) Wave N5 Async #1: Overlap {gdp_commit, nope_compact} on st_moe_ ||
                 //    {ingest_ctx_kv_tree, If(keep): next_draft} on cap_stream, joining cleanly before next iter & exit!
@@ -5272,7 +3595,7 @@ private:
                 launch_tree_target_commits_only(st_moe_);
                 OPTC_CK(cudaEventRecord(ev_commit_join_, st_moe_));
 
-                kernels::launch_dflash2_ingest_ctx_kv_tree(
+                nemo_launch::launch_dflash2_ingest_ctx_kv_tree(
                     dflash_ingest_tree_desc_,
                     d_tap_buf_, d_tree_win_path_, d_tree_n_commit_, d_tree_pre_anchor_pos_,
                     d_tap_compact_, d_ctx_proj_, d_ctx_kv_,
@@ -5302,12 +3625,11 @@ private:
 
                 OPTC_CK(cudaStreamWaitEvent(cap_stream, ev_commit_join_, 0));
             } else {
-                kernels::nemochonk::nemo_launch_pdl(
-                    dim3(1), dim3(32), 0, cap_stream,
-                    nemo_sampler::nemo_tree_spec_while_verify_clamp_publish_kernel<true, false>,
+                nemo_launch::launch_tree_spec_while_verify_clamp_publish(
+                    /*use_while_handle=*/true, /*use_if_draft_handle=*/false,
                     d_out_tok_, d_tree_plan_, d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
                     d_tree_pre_anchor_pos_, d_anchor_tok_, d_anchor_pos_,
-                    d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle, cudaGraphConditionalHandle{});
+                    d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle, cudaGraphConditionalHandle{}, cap_stream);
 
                 launch_tree_post_commit(cap_stream, /*async_overlap=*/false);
             }
@@ -5315,7 +3637,7 @@ private:
             // 2) Copy draft tokens into d_tok_in_[0..B-1] and set d_pos_ids_[0..B-1] = anchor_pos + i
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, d_draft_out_tok_, static_cast<size_t>(B_draft) * sizeof(int32_t),
                                     cudaMemcpyDeviceToDevice, cap_stream));
-            nemo_sampler::nemo_set_verify_pos_kernel<<<1, 32, 0, cap_stream>>>(d_anchor_pos_, d_pos_ids_, B_draft);
+            nemo_launch::launch_set_verify_pos(d_anchor_pos_, d_pos_ids_, B_draft, cap_stream);
 
             // 3) Target T=B Verify (records GDP S_snap/conv_snap[0..B-1] & captures DFlash-2 taps!)
             forward_target(B_draft, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
@@ -5327,15 +3649,15 @@ private:
             dflash2_ingest_ctx_kv(B_draft, d_pos_ids_, cap_stream);
 
             // 5) Sample target logits[0..B-1] -> d_out_tok_[0..B-1]
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
                 B_draft, V_, greedy, cap_stream);
 
             // 6) On-device verify epilogue: computes `last_accepted`, advances anchor_tok/pos, publishes round
-            nemo_sampler::nemo_spec_while_epilogue_kernel<<<1, 32, 0, cap_stream>>>(
+            nemo_launch::launch_spec_while_epilogue(
                 d_draft_out_tok_, d_out_tok_, d_anchor_tok_, d_anchor_pos_,
-                d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle);
+                d_token_counts_, d_spec_ctrl_, d_spec_while_io_, handle, cap_stream);
 
             // 7) Single-launch O(1) GDP P=3 state + conv rollback from post-`last_accepted` snapshots!
             launch_gdp_rollback(&d_spec_ctrl_->last_accepted, cap_stream);
@@ -5381,17 +3703,16 @@ private:
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true,
                            (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
                 B_verify, V_, greedy, st_main_);
-            kernels::nemochonk::nemo_launch_pdl(
-                dim3(1), dim3(32), 0, st_main_,
-                nemo_sampler::nemo_tree_spec_while_verify_clamp_publish_kernel<false, false>,
+            nemo_launch::launch_tree_spec_while_verify_clamp_publish(
+                /*use_while_handle=*/false, /*use_if_draft_handle=*/false,
                 d_out_tok_, d_tree_plan_, d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
                 d_tree_pre_anchor_pos_, d_anchor_tok_, d_anchor_pos_,
                 d_token_counts_, d_spec_ctrl_, d_spec_while_io_,
-                cudaGraphConditionalHandle{}, cudaGraphConditionalHandle{});
+                cudaGraphConditionalHandle{}, cudaGraphConditionalHandle{}, st_main_);
             launch_tree_post_commit(st_main_, optc_nemo_async_tree_commit());
         } else {
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, d_draft_out_tok_, static_cast<size_t>(B_draft) * sizeof(int32_t),
@@ -5399,13 +3720,13 @@ private:
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_draft_out_tok_,
                                     static_cast<size_t>(B_draft) * sizeof(int32_t),
                                     cudaMemcpyDeviceToDevice, st_main_));
-            nemo_sampler::nemo_set_verify_pos_kernel<<<1, 32, 0, st_main_>>>(d_anchor_pos_, d_pos_ids_, B_draft);
+            nemo_launch::launch_set_verify_pos(d_anchor_pos_, d_pos_ids_, B_draft, st_main_);
             forward_target(B_draft, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/false,
                            (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs);
             dflash2_ingest_ctx_kv(B_draft, d_pos_ids_, st_main_);
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
                 B_draft, V_, greedy, st_main_);
@@ -5423,11 +3744,11 @@ private:
             forward_target(B_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true);
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_tree_plan_->abs_pos,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
                 B_verify, V_, greedy, st_main_);
-            kernels::nemochonk::nemochonk_tree_verify_commit_and_clamp_plan<kernels::DFlash2TreePlanDevice>(
+            nemo_launch::nemochonk_tree_verify_commit_and_clamp_plan(
                 d_out_tok_, d_tree_plan_,
                 d_tree_win_path_, d_tree_emit_tokens_, d_tree_n_commit_,
                 d_anchor_tok_, d_anchor_pos_, d_tree_pre_anchor_pos_,
@@ -5439,11 +3760,11 @@ private:
             OPTC_CK(cudaMemcpyAsync(&d_mapped_io_->draft_tok[0], d_draft_out_tok_,
                                     static_cast<size_t>(B_draft) * sizeof(int32_t),
                                     cudaMemcpyDeviceToDevice, st_main_));
-            nemo_sampler::nemo_set_verify_pos_kernel<<<1, 32, 0, st_main_>>>(d_anchor_pos_, d_pos_ids_, B_draft);
+            nemo_launch::launch_set_verify_pos(d_anchor_pos_, d_pos_ids_, B_draft, st_main_);
             forward_target(B_draft, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/true, st_main_);
             dflash2_ingest_ctx_kv(B_draft, d_pos_ids_, st_main_);
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
                 B_draft, V_, greedy, st_main_);
@@ -5457,7 +3778,7 @@ private:
     // Phase D: Bucketed `SAM K=63` Code-Edit Speculation (`T_b in {8, 16, 32, 64}`)
     // ========================================================================
     static int sam_bucket_size(int b) noexcept {
-        static constexpr int kSizes[nemo_sampler::kSamBuckets] = {8, 16, 32, 64};
+        static constexpr int kSizes[nemo_launch::kSamBuckets] = {8, 16, 32, 64};
         return kSizes[b];
     }
 
@@ -5471,7 +3792,7 @@ private:
 
     // Context-aware WDDM TDR-safe round chunking (100% untouched at <= 64K; <= 200 ms/launch at 128K-1M!)
     int effective_spec_while_chunk_rounds(int pos) const noexcept {
-        int cap = std::min(optc_nemo_spec_while_chunk_rounds(), nemo_sampler::kSpecWhileMaxRounds);
+        int cap = std::min(optc_nemo_spec_while_chunk_rounds(), nemo_launch::kSpecWhileMaxRounds);
         if (optc_nemo_spec_while_chunk_rounds_explicit()) return std::max(1, cap);
         if      (pos >= 524288) cap = std::min(cap, 4);
         else if (pos >= 262144) cap = std::min(cap, 8);
@@ -5481,7 +3802,7 @@ private:
     }
 
     int effective_while_chunk_steps(int pos) const noexcept {
-        int cap = std::min(optc_nemo_while_chunk_steps(), nemo_sampler::kWhileRingCap);
+        int cap = std::min(optc_nemo_while_chunk_steps(), nemo_launch::kWhileRingCap);
         if (optc_nemo_while_chunk_steps_explicit()) return std::max(1, cap);
         if      (pos >= 524288) cap = std::min(cap, 8);
         else if (pos >= 262144) cap = std::min(cap, 16);
@@ -5512,7 +3833,7 @@ private:
                        /*compute_logits=*/true, /*is_tree_verify=*/false,
                        (dsa_handles.count > 0) ? &dsa_handles : nullptr, &pending_dsa_ifs,
                        /*is_sam_verify=*/true);
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
             T, V_, greedy, st_main_);
@@ -5525,7 +3846,7 @@ private:
                        /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false,
                        nullptr, nullptr, /*is_sam_verify=*/true);
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
             T, V_, greedy, st_main_);
@@ -5542,14 +3863,14 @@ private:
         int32_t anchor,
         const int32_t* draft_cands,
         int K,
-        const nemo_sampler::SampleParamsDevice& sp,
+        const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
         int32_t* out_emitted, // [K + 1]
         int& out_accepted
     ) {
         const int n_verify = K + 1;
-        int32_t toks[nemo_sampler::kMaxSamTokens];
-        int32_t poss[nemo_sampler::kMaxSamTokens];
+        int32_t toks[nemo_launch::kMaxSamTokens];
+        int32_t poss[nemo_launch::kMaxSamTokens];
         toks[0] = anchor;
         for (int i = 0; i < K; ++i) toks[1 + i] = draft_cands[i];
         for (int i = 0; i < n_verify; ++i) poss[i] = cur_pos_ + i;
@@ -5587,7 +3908,7 @@ private:
                            /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/false,
                            nullptr, nullptr, /*is_sam_verify=*/true);
-            nemo_sampler::launch_sample_logits(
+            nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
                 n_verify, V_, greedy, st_main_);
@@ -5614,7 +3935,7 @@ private:
 
         // Commit ONLY the `n_commit` accepted tokens to all 32 GDP layers in 1 PDL launch (0-ULP FP32!)
         if (n_gdp_layers_ > 0) {
-            kernels::nemochonk::gdp_commit_linear_all_layers<float, __nv_bfloat16>(
+            nemo_launch::gdp_commit_linear_all_layers(
                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
                 gdp_sam_commit_cache_, nullptr, n_commit, st_main_);
         }
@@ -6025,14 +4346,14 @@ private:
 
     int32_t sample_existing_logits_locked(
         int32_t pos,
-        const nemo_sampler::SampleParamsDevice& sp,
+        const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
         int32_t use_pen
     ) {
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
-        nemo_sampler::launch_sample_logits(
+        nemo_launch::launch_sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
             /*T=*/1, V_, greedy, st_main_);
@@ -6046,7 +4367,7 @@ private:
     int32_t prefill_sequence_locked(
         const int32_t* ids_ptr,
         int total,
-        const nemo_sampler::SampleParamsDevice& sp,
+        const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
         int32_t use_pen
     ) {
@@ -6062,8 +4383,8 @@ private:
                 if (cur_pos_ + T_b <= max_ctx_) {
                     cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
                     if (exec != nullptr) {
-                        int32_t toks[nemo_sampler::kMaxSamTokens];
-                        int32_t poss[nemo_sampler::kMaxSamTokens];
+                        int32_t toks[nemo_launch::kMaxSamTokens];
+                        int32_t poss[nemo_launch::kMaxSamTokens];
                         for (int i = 0; i < total; ++i) {
                             toks[i] = ids_ptr[i];
                             poss[i] = cur_pos_ + i;
@@ -6079,7 +4400,7 @@ private:
                         h_mapped_io_->out_tok[total - 1] = -1;
                         OPTC_CK(cudaGraphLaunch(exec, st_main_));
                         if (n_gdp_layers_ > 0) {
-                            kernels::nemochonk::gdp_commit_linear_all_layers<float, __nv_bfloat16>(
+                            nemo_launch::gdp_commit_linear_all_layers(
                                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
                                 gdp_sam_commit_cache_, nullptr, total, st_main_);
                         }
@@ -6123,7 +4444,7 @@ private:
             cur_pos_ += len;
 
             if (is_last_chunk) {
-                nemo_sampler::launch_sample_logits(
+                nemo_launch::launch_sample_logits(
                     d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_ + (len - 1),
                     d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
                     /*T=*/1, V_, greedy, st_main_);
@@ -6140,7 +4461,7 @@ private:
 
     int32_t prefill_sequence_locked(
         const std::vector<int32_t>& ids,
-        const nemo_sampler::SampleParamsDevice& sp,
+        const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
         int32_t use_pen
     ) {
@@ -6150,7 +4471,7 @@ private:
     // Single T=1 graphed decode step (advances `cur_pos_` by 1 and returns next token)
     int32_t decode_step_t1_graphed_locked(
         int32_t in_tok,
-        const nemo_sampler::SampleParamsDevice& sp,
+        const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
         int32_t use_pen
     ) {
@@ -6161,7 +4482,7 @@ private:
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
         if (use_pen != 0) {
-            nemo_sampler::nemo_record_tokens_kernel<<<1, 32, 0, st_main_>>>(d_tok_in_, d_token_counts_, 1, V_);
+            nemo_launch::launch_record_tokens(d_tok_in_, d_token_counts_, 1, V_, st_main_);
         }
 
         volatile int32_t* out_slot = &h_mapped_io_->out_tok[0];
@@ -6211,9 +4532,9 @@ public:
         const int eff_top_k = greedy
             ? 1
             : ((!req.has_top_k && eff_min_p > 0.0f)
-                ? nemo_sampler::kMaxTopK
-                : std::max(1, std::min(req.top_k, nemo_sampler::kMaxTopK)));
-        nemo_sampler::SampleParamsDevice sp{};
+                ? nemo_launch::kMaxTopK
+                : std::max(1, std::min(req.top_k, nemo_launch::kMaxTopK)));
+        nemo_launch::SampleParamsDevice sp{};
         sp.top_k             = eff_top_k;
         sp.temperature       = req.temperature;
         sp.top_p             = req.top_p;
@@ -6521,12 +4842,12 @@ public:
                     max_k = std::min(max_k, 15); // Fast T=16 probe on first hit; full K=63 once confirmed!
                 }
                 if (max_k >= sam_min_k_prop) {
-                    int32_t sam_draft[nemo_sampler::kMaxSamTokens];
+                    int32_t sam_draft[nemo_launch::kMaxSamTokens];
                     SamMatchInfo sinfo{};
                     const int k_prop = sam_propose_bounded(
                         sam_draft, max_k, eff_sam_min_match, &sinfo);
                     if (k_prop >= sam_min_k_prop) {
-                        int32_t sam_emitted[nemo_sampler::kMaxSamTokens];
+                        int32_t sam_emitted[nemo_launch::kMaxSamTokens];
                         int sam_acc = 0;
                         const int n_commit = sam_verify_burst_locked(
                             next_tok, sam_draft, k_prop, sp, greedy, sam_emitted, sam_acc);
@@ -6565,7 +4886,7 @@ public:
 
                 const int max_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos_);
                 sam_hot = false;
-                nemo_sampler::SpecWhileControlDevice ctrl{};
+                nemo_launch::SpecWhileControlDevice ctrl{};
                 ctrl.rounds_executed = 0;
                 ctrl.max_rounds      = static_cast<uint32_t>(max_rounds);
                 ctrl.emitted_tokens  = 0;
@@ -6574,7 +4895,7 @@ public:
                 ctrl.B               = B_spec;
                 ctrl.vocab_size      = V_;
                 ctrl.use_pen         = 0;
-                ctrl.num_eos         = std::min(static_cast<int>(eos_ids_.size()), nemo_sampler::kMaxWhileEos);
+                ctrl.num_eos         = std::min(static_cast<int>(eos_ids_.size()), nemo_launch::kMaxWhileEos);
                 for (int e = 0; e < ctrl.num_eos; ++e) ctrl.eos_ids[e] = eos_ids_[static_cast<size_t>(e)];
                 ctrl.next_anchor_tok = next_tok;
                 ctrl.next_anchor_pos = cur_pos_;
@@ -6587,10 +4908,10 @@ public:
                     h_spec_while_io_->rounds[r].n_commit_ready = 0;
                 }
 
-                nemo_sampler::nemo_spec_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                nemo_launch::launch_spec_while_init(
                     d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                     d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
-                    sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature));
+                    sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature), st_main_);
 
                 OPTC_CK(cudaGraphLaunch(greedy ? g_spec_while_greedy_exec_ : g_spec_while_sample_exec_, st_main_));
                 OPTC_CK(cudaEventRecord(ev_done_, st_main_));
@@ -6664,7 +4985,7 @@ public:
                 const int32_t  out_pos_map = h_spec_while_io_->next_anchor_pos;
                 const int32_t  out_tok_map = h_spec_while_io_->next_anchor_tok;
                 if (live_valid_) {
-                    const uint32_t n_exec = std::min<uint32_t>(n_exec_raw, nemo_sampler::kSpecWhileMaxRounds);
+                    const uint32_t n_exec = std::min<uint32_t>(n_exec_raw, nemo_launch::kSpecWhileMaxRounds);
                     for (uint32_t r = 0; r < n_exec; ++r) {
                         const auto& rec = h_spec_while_io_->rounds[r];
                         const int n_comm = rec.accepted_draft + 1;
@@ -6697,7 +5018,7 @@ public:
                 ensure_spec_graph(greedy);
                 if (use_tree_dflash_) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-                    nemo_sampler::SpecWhileControlDevice ctrl{};
+                    nemo_launch::SpecWhileControlDevice ctrl{};
                     ctrl.rounds_executed = 0;
                     ctrl.max_rounds      = 1;
                     ctrl.emitted_tokens  = 0;
@@ -6706,17 +5027,17 @@ public:
                     ctrl.B               = B_spec;
                     ctrl.vocab_size      = V_;
                     ctrl.use_pen         = 0;
-                    ctrl.num_eos         = std::min(static_cast<int>(eos_ids_.size()), nemo_sampler::kMaxWhileEos);
+                    ctrl.num_eos         = std::min(static_cast<int>(eos_ids_.size()), nemo_launch::kMaxWhileEos);
                     for (int e = 0; e < ctrl.num_eos; ++e) ctrl.eos_ids[e] = eos_ids_[static_cast<size_t>(e)];
                     ctrl.next_anchor_tok = next_tok;
                     ctrl.next_anchor_pos = cur_pos_;
                     h_spec_while_io_->host_cancel = 0;
                     h_spec_while_io_->rounds[0].n_commit_ready = 0;
 
-                    nemo_sampler::nemo_spec_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                    nemo_launch::launch_spec_while_init(
                         d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                         d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
-                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature));
+                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature), st_main_);
                     OPTC_CK(cudaGraphLaunch(greedy ? g_spec_greedy_exec_ : g_spec_sample_exec_, st_main_));
                     OPTC_CK(cudaEventRecord(ev_done_, st_main_));
                     wddm_safe_wait_event(ev_done_);
@@ -6803,12 +5124,12 @@ public:
                 const int steps = std::min(chunk_token_cap, sam_hot ? 1 : effective_while_chunk_steps(cur_pos_));
                 sam_hot = false;
 
-                nemo_sampler::WhileControlDevice ctrl{};
+                nemo_launch::WhileControlDevice ctrl{};
                 ctrl.steps_executed = 0;
                 ctrl.max_steps      = static_cast<uint32_t>(steps);
                 ctrl.vocab_size     = V_;
                 ctrl.use_pen        = use_pen;
-                ctrl.num_eos        = std::min(static_cast<int>(eos_ids_.size()), nemo_sampler::kMaxWhileEos);
+                ctrl.num_eos        = std::min(static_cast<int>(eos_ids_.size()), nemo_launch::kMaxWhileEos);
                 for (int e = 0; e < ctrl.num_eos; ++e) ctrl.eos_ids[e] = eos_ids_[static_cast<size_t>(e)];
 
                 h_while_io_->host_cancel = 0;
@@ -6816,9 +5137,9 @@ public:
 
                 const int32_t while_init_tok = next_tok;
                 const int     while_start_pos = cur_pos_;
-                nemo_sampler::nemo_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                nemo_launch::launch_while_init(
                     d_while_ctrl_, d_sp_, d_tok_in_, d_pos_ids_, d_token_counts_,
-                    sp, ctrl, while_init_tok, while_start_pos);
+                    sp, ctrl, while_init_tok, while_start_pos, st_main_);
 
                 OPTC_CK(cudaGraphLaunch(greedy ? g_while_greedy_exec_ : g_while_sample_exec_, st_main_));
                 OPTC_CK(cudaEventRecord(ev_done_, st_main_));
@@ -6947,7 +5268,7 @@ public:
         if (steps < 1) steps = 4;
         if (replays < 2) replays = 10;
 
-        nemo_sampler::SampleParamsDevice sp{};
+        nemo_launch::SampleParamsDevice sp{};
         sp.top_k = 1;
         sp.temperature = 0.0f;
         sp.top_p = 1.0f;
@@ -7011,7 +5332,7 @@ public:
                 int32_t anchor = prefill_sequence_locked(prompt_ids, sp, /*greedy=*/true, /*use_pen=*/0);
                 if (use_tree_dflash_) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-                    nemo_sampler::SpecWhileControlDevice ctrl{};
+                    nemo_launch::SpecWhileControlDevice ctrl{};
                     ctrl.rounds_executed = 0;
                     ctrl.max_rounds      = 1;
                     ctrl.emitted_tokens  = 0;
@@ -7025,10 +5346,10 @@ public:
                     ctrl.next_anchor_pos = cur_pos_;
                     h_spec_while_io_->host_cancel = 0;
                     h_spec_while_io_->rounds[0].n_commit_ready = 0;
-                    nemo_sampler::nemo_spec_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                    nemo_launch::launch_spec_while_init(
                         d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                         d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
-                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature));
+                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature), st_main_);
 #endif
                 } else {
                     const float zero_t = 0.0f;
@@ -7090,7 +5411,7 @@ public:
                 const int rem = kParitySteps - static_cast<int>(spec_24.size());
                 if (use_tree_dflash_) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-                    nemo_sampler::SpecWhileControlDevice ctrl{};
+                    nemo_launch::SpecWhileControlDevice ctrl{};
                     ctrl.rounds_executed = 0;
                     ctrl.max_rounds      = 1;
                     ctrl.emitted_tokens  = 0;
@@ -7104,10 +5425,10 @@ public:
                     ctrl.next_anchor_pos = cur_pos_;
                     h_spec_while_io_->host_cancel = 0;
                     h_spec_while_io_->rounds[0].n_commit_ready = 0;
-                    nemo_sampler::nemo_spec_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                    nemo_launch::launch_spec_while_init(
                         d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                         d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
-                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature));
+                        sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature), st_main_);
                     OPTC_CK(cudaGraphLaunch(g_spec_greedy_exec_, st_main_));
                     OPTC_CK(cudaEventRecord(ev_done_, st_main_));
                     wddm_safe_wait_event(ev_done_);
@@ -7163,7 +5484,7 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             // Tree-DFlash2 SPEC_WHILE 24-step lossless parity for BOTH greedy (T=0) AND stochastic (T=1.0, min_p=0.005)!
             if (use_tree_dflash_) {
-                auto check_tree_while_parity = [&](const nemo_sampler::SampleParamsDevice& sp_chk,
+                auto check_tree_while_parity = [&](const nemo_launch::SampleParamsDevice& sp_chk,
                                                    bool is_greedy_chk, const char* tag) -> bool {
                     std::vector<int32_t> ref_24;
                     reset_live_state_locked();
@@ -7181,8 +5502,8 @@ public:
                     while_24.push_back(tw);
                     while (static_cast<int>(while_24.size()) < kParitySteps) {
                         const int rem = kParitySteps - static_cast<int>(while_24.size());
-                        const int max_rds = std::min(8, nemo_sampler::kSpecWhileMaxRounds);
-                        nemo_sampler::SpecWhileControlDevice ctrl{};
+                        const int max_rds = std::min(8, nemo_launch::kSpecWhileMaxRounds);
+                        nemo_launch::SpecWhileControlDevice ctrl{};
                         ctrl.rounds_executed = 0;
                         ctrl.max_rounds      = static_cast<uint32_t>(max_rds);
                         ctrl.emitted_tokens  = 0;
@@ -7197,10 +5518,10 @@ public:
                         h_spec_while_io_->host_cancel = 0;
                         for (int r = 0; r < max_rds; ++r) h_spec_while_io_->rounds[r].n_commit_ready = 0;
 
-                        nemo_sampler::nemo_spec_while_init_kernel<<<1, 32, 0, st_main_>>>(
+                        nemo_launch::launch_spec_while_init(
                             d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                             d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
-                            sp_chk, ctrl, /*draft_temp=*/0.0f, sp_chk.seed, effective_tree_tau(sp_chk.temperature));
+                            sp_chk, ctrl, /*draft_temp=*/0.0f, sp_chk.seed, effective_tree_tau(sp_chk.temperature), st_main_);
                         OPTC_CK(cudaGraphLaunch(
                             is_greedy_chk ? g_spec_while_greedy_exec_ : g_spec_while_sample_exec_, st_main_));
                         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
@@ -7233,8 +5554,8 @@ public:
 
                 if (!check_tree_while_parity(sp, /*is_greedy_chk=*/true, "greedy")) return false;
 
-                nemo_sampler::SampleParamsDevice sp_stoch{};
-                sp_stoch.top_k       = nemo_sampler::kMaxTopK;
+                nemo_launch::SampleParamsDevice sp_stoch{};
+                sp_stoch.top_k       = nemo_launch::kMaxTopK;
                 sp_stoch.temperature = 1.0f;
                 sp_stoch.top_p       = 1.0f;
                 sp_stoch.min_p       = 0.005f;
@@ -7246,7 +5567,7 @@ public:
 
         // 3) Phase D SAM K=63 Burst Lossless Parity Gate (T_b=8 & T_b=24, Greedy & Stochastic, exact vs Plain T=1!)
         if (sam_enabled_ && sam_max_k_ >= 7 && max_ctx_ >= 64) {
-            auto check_sam_parity = [&](const nemo_sampler::SampleParamsDevice& sp_chk,
+            auto check_sam_parity = [&](const nemo_launch::SampleParamsDevice& sp_chk,
                                         bool is_greedy_chk, int burst_k, const char* tag) -> bool {
                 const int total_steps = burst_k + 4;
                 std::vector<int32_t> ref_seq_sam;
@@ -7272,7 +5593,7 @@ public:
                 std::vector<int32_t> sam_seq;
                 sam_seq.push_back(anchor);
 
-                int32_t emitted[nemo_sampler::kMaxSamTokens];
+                int32_t emitted[nemo_launch::kMaxSamTokens];
                 int acc = 0;
                 const int nc = sam_verify_burst_locked(
                     anchor, cands.data(), burst_k, sp_chk, is_greedy_chk, emitted, acc);
@@ -7318,8 +5639,8 @@ public:
             if (sam_max_k_ >= 31 && max_ctx_ >= 64) {
                 if (!check_sam_parity(sp, /*is_greedy_chk=*/true, 31, "greedy-b32")) return false;
             }
-            nemo_sampler::SampleParamsDevice sp_sam_stoch{};
-            sp_sam_stoch.top_k       = nemo_sampler::kMaxTopK;
+            nemo_launch::SampleParamsDevice sp_sam_stoch{};
+            sp_sam_stoch.top_k       = nemo_launch::kMaxTopK;
             sp_sam_stoch.temperature = 1.0f;
             sp_sam_stoch.top_p       = 1.0f;
             sp_sam_stoch.min_p       = 0.005f;
@@ -7520,9 +5841,9 @@ private:
     int32_t*                              d_samp_blk_idx_ = nullptr;
     int32_t*                              d_out_tok_ = nullptr;
     int32_t*                              d_token_counts_ = nullptr;
-    nemo_sampler::SampleParamsDevice*     d_sp_ = nullptr;
-    nemo_sampler::WhileControlDevice*     d_while_ctrl_ = nullptr;
-    nemo_sampler::SpecWhileControlDevice* d_spec_ctrl_ = nullptr;
+    nemo_launch::SampleParamsDevice*     d_sp_ = nullptr;
+    nemo_launch::WhileControlDevice*     d_while_ctrl_ = nullptr;
+    nemo_launch::SpecWhileControlDevice* d_spec_ctrl_ = nullptr;
     int32_t*                              d_use_pen_ = nullptr;
     int32_t*                              d_anchor_tok_ = nullptr;
     int32_t*                              d_anchor_pos_ = nullptr;
@@ -7561,9 +5882,9 @@ private:
     // Wave N4 Tree-DFlash2 device state & commit caches
     float*                                                     d_gdp_fork_stack_ = nullptr;
     void*                                                      d_gdp_commit_cache_raw_ = nullptr;
-    kernels::nemochonk::GdpTreeCommitCache<float, __nv_bfloat16> gdp_commit_cache_{};
+    nemo_launch::GdpTreeCommitCache gdp_commit_cache_{};
     void*                                                      d_gdp_sam_commit_cache_raw_ = nullptr;
-    kernels::nemochonk::GdpTreeCommitCache<float, __nv_bfloat16> gdp_sam_commit_cache_{};
+    nemo_launch::GdpTreeCommitCache gdp_sam_commit_cache_{};
     __half**                                                   d_qsa_K_f16_ptrs_ = nullptr;
     __half**                                                   d_qsa_V_f16_ptrs_ = nullptr;
     int8_t**                                                   d_qsa_K_i8_ptrs_ = nullptr;
@@ -7575,21 +5896,21 @@ private:
     uint8_t**                                                  d_qsa_K_idx_fp8_ptrs_ = nullptr;
     uint8_t**                                                  d_qsa_K_idx_ue8_ptrs_ = nullptr;
     __half**                                                   d_qsa_K_idx_f16_ptrs_ = nullptr;
-    kernels::DFlash2TreePlanDevice*                            d_tree_plan_ = nullptr;
+    nemo_launch::DFlash2TreePlanDevice*                            d_tree_plan_ = nullptr;
     int32_t*                                                   d_tree_win_path_ = nullptr;
     int32_t*                                                   d_tree_emit_tokens_ = nullptr;
     int32_t*                                                   d_tree_n_commit_ = nullptr;
     int32_t*                                                   d_tree_pre_anchor_pos_ = nullptr;
     __nv_bfloat16*                                             d_tap_compact_ = nullptr;
-    kernels::DFlash2IngestTreeDesc                             dflash_ingest_tree_desc_{};
+    nemo_launch::DFlash2IngestTreeDesc                             dflash_ingest_tree_desc_{};
 
     // Zero-copy mapped host I/O
-    nemo_sampler::MappedIoBlock*     h_mapped_io_ = nullptr;
-    nemo_sampler::MappedIoBlock*     d_mapped_io_ = nullptr;
-    nemo_sampler::WhileIoMapped*     h_while_io_ = nullptr;
-    nemo_sampler::WhileIoMapped*     d_while_io_ = nullptr;
-    nemo_sampler::SpecWhileIoMapped* h_spec_while_io_ = nullptr;
-    nemo_sampler::SpecWhileIoMapped* d_spec_while_io_ = nullptr;
+    nemo_launch::MappedIoBlock*     h_mapped_io_ = nullptr;
+    nemo_launch::MappedIoBlock*     d_mapped_io_ = nullptr;
+    nemo_launch::WhileIoMapped*     h_while_io_ = nullptr;
+    nemo_launch::WhileIoMapped*     d_while_io_ = nullptr;
+    nemo_launch::SpecWhileIoMapped* h_spec_while_io_ = nullptr;
+    nemo_launch::SpecWhileIoMapped* d_spec_while_io_ = nullptr;
 
     // CUDA Graphs
     cudaGraph_t     g_dec_greedy_ = nullptr;
@@ -7608,10 +5929,10 @@ private:
     cudaGraphExec_t g_spec_while_greedy_exec_ = nullptr;
     cudaGraph_t     g_spec_while_sample_ = nullptr;
     cudaGraphExec_t g_spec_while_sample_exec_ = nullptr;
-    cudaGraph_t     g_sam_greedy_[nemo_sampler::kSamBuckets]{};
-    cudaGraphExec_t g_sam_greedy_exec_[nemo_sampler::kSamBuckets]{};
-    cudaGraph_t     g_sam_sample_[nemo_sampler::kSamBuckets]{};
-    cudaGraphExec_t g_sam_sample_exec_[nemo_sampler::kSamBuckets]{};
+    cudaGraph_t     g_sam_greedy_[nemo_launch::kSamBuckets]{};
+    cudaGraphExec_t g_sam_greedy_exec_[nemo_launch::kSamBuckets]{};
+    cudaGraph_t     g_sam_sample_[nemo_launch::kSamBuckets]{};
+    cudaGraphExec_t g_sam_sample_exec_[nemo_launch::kSamBuckets]{};
     std::unique_ptr<SessionSam> session_sam_;
     std::thread                 bg_warmup_thread_;
     std::atomic<bool>           bg_warmup_stop_{false};
