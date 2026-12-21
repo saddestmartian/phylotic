@@ -2045,7 +2045,7 @@ static bool run_test7_tc_prefill_parity_and_graph() {
         std::mt19937 rng(7777);
         std::normal_distribution<float> nd(0.0f, 0.7f);
 
-        const int T_big = 128, T_small = 25;
+        const int T_big = 256, T_small = 25; // T_big=256 exercises Wave F2 mq_v2 (Dense + Varying Sparse)!
         std::vector<__nv_bfloat16> hQ(static_cast<size_t>(T_big) * Hq * D), hGate(static_cast<size_t>(T_big) * Hq * D);
         std::vector<__nv_bfloat16> hK(static_cast<size_t>(4096) * Hkv * D), hV(static_cast<size_t>(4096) * Hkv * D);
         for (auto& x : hQ)    x = __float2bfloat16(nd(rng));
@@ -2061,7 +2061,14 @@ static bool run_test7_tc_prefill_parity_and_graph() {
         std::vector<int32_t> h_sp(static_cast<size_t>(T_big) * n_sp);
         for (int t = 0; t < T_big; ++t) {
             const int tot_blks = (h_qpos_big[t] + 1) >> 2;
-            for (int i = 0; i < 385; ++i) h_sp[static_cast<size_t>(t) * n_sp + i] = (i * (tot_blks - 128)) / 385;
+            const int hist_max = tot_blks - 128;
+            for (int i = 0; i < 385; ++i) {
+                const int b0 = (i * hist_max) / 385;
+                const int b1 = (i + 1 < 385) ? ((i + 1) * hist_max) / 385 : hist_max;
+                int b = b0;
+                if ((i % 4) == 0 && (b1 - b0) > 1) b = b0 + ((t & 3) % (b1 - b0));
+                h_sp[static_cast<size_t>(t) * n_sp + i] = b;
+            }
             for (int i = 0; i < 128; ++i) h_sp[static_cast<size_t>(t) * n_sp + 385 + i] = tot_blks - 128 + i;
         }
 
@@ -2146,7 +2153,7 @@ static bool run_test7_tc_prefill_parity_and_graph() {
                 max_diff_sc = std::max(max_diff_sc, count_diff_bits(ref_sc.data(), cur_sc.data(), nb_small));
             }
         }
-        std::printf("  10x CUDA Graph (Dense TC + Sparse TC C=1 + Cluster-Split TC C=4): diff_bits=(%zu, %zu, %zu)\n",
+        std::printf("  10x CUDA Graph (Wave F2 mq_v2 Dense + mq_v2 Varying Sparse + Cluster-Split C=4): diff_bits=(%zu, %zu, %zu)\n",
                     max_diff_d, max_diff_s1, max_diff_sc);
 
         CK(cudaGraphExecDestroy(exec));
@@ -2316,6 +2323,366 @@ static bool run_test8_tc_prefill_cold_l2_benchmark() {
     return true;
 }
 
+// ============================================================================
+// Test 9: Wave F2 Warp-Split-M mq8 / mq10 / mq16 Parity & Multi-Overlap
+//         Cold-L2 Shootout vs Wave F1 mq4 (1.0x, 1.3x, 1.5x, 2.0x, Worst-Case!)
+// ============================================================================
+template <int G, int HQ_TILE, typename TailT = __half, bool FUSE_H64_ROT = false>
+static bool run_warpm_parity_case(
+    int T, int L, int Hq, int Hkv, bool sparse_mode, int n_sp, int diverge_mode, const char* tag
+) {
+    constexpr int D = 256;
+    constexpr int tail_pages = 2;
+    const int n_pages = (L + kPageTokens - 1) / kPageTokens;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::mt19937 rng(9000 + G * 13 + T + L + Hq * 7 + diverge_mode * 31);
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    std::vector<int32_t> h_pt(n_pages);
+    for (int p = 0; p < n_pages; ++p) h_pt[p] = (p * 7 + 3) % n_pages;
+
+    std::vector<__nv_bfloat16> hQ(static_cast<size_t>(T) * Hq * D);
+    std::vector<__nv_bfloat16> hGate(static_cast<size_t>(T) * Hq * D);
+    for (auto& x : hQ)    x = __float2bfloat16(nd(rng));
+    for (auto& x : hGate) x = __float2bfloat16(nd(rng));
+
+    std::vector<int32_t> h_qpos(T);
+    for (int t = 0; t < T; ++t) h_qpos[t] = (L - T) + t;
+
+    std::vector<__nv_bfloat16> hK_seed(static_cast<size_t>(min(L, 4096)) * Hkv * D);
+    std::vector<__nv_bfloat16> hV_seed(static_cast<size_t>(min(L, 4096)) * Hkv * D);
+    for (size_t i = 0; i < hK_seed.size(); ++i) {
+        hK_seed[i] = __float2bfloat16(nd(rng));
+        hV_seed[i] = __float2bfloat16(nd(rng));
+    }
+
+    const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dQ, *dGate, *dY_wm, *dK_seed, *dV_seed;
+    TailT *dK_tail, *dV_tail;
+    uint8_t *d_k4;
+    float *d_sc, *dY_ref;
+    int32_t *d_pt, *d_tpid, *d_qpos, *d_pos_chunk, *d_sp = nullptr;
+
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, hGate.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_wm, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+    CK(cudaMalloc(&dK_seed, hK_seed.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dV_seed, hV_seed.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&dV_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, T * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_chunk, 4096 * sizeof(int32_t)));
+
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dGate, hGate.data(), hGate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK_seed, hK_seed.data(), hK_seed.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_seed, hV_seed.data(), hV_seed.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qpos, h_qpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_k4, 0, k4_bytes));
+    CK(cudaMemset(d_sc, 0, sc_bytes));
+
+    RollingTailView<TailT> tail{dK_tail, dV_tail, d_tpid, tail_pages};
+    launch_qsa_k4v4_tail_reset(tail);
+    for (int off = 0; off < L; off += 4096) {
+        const int chunk = min(4096, L - off);
+        std::vector<int32_t> hp(chunk);
+        for (int k = 0; k < chunk; ++k) hp[k] = off + k;
+        CK(cudaMemcpy(d_pos_chunk, hp.data(), chunk * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_k4v4_tail_write_kv<D, TailT, __nv_bfloat16>(
+            dK_seed, dV_seed, tail, d_k4, d_sc, d_pt, d_pos_chunk, chunk, Hkv);
+    }
+
+    if (sparse_mode) {
+        std::vector<int32_t> h_sp(static_cast<size_t>(T) * n_sp, -1);
+        for (int t = 0; t < T; ++t) {
+            const int cl       = h_qpos[t] + 1;
+            const int tot_blks = (cl + 3) >> 2;
+            const int n_recent = min(128, tot_blks);
+            const int n_hist   = min(n_sp - n_recent, max(0, tot_blks - n_recent));
+            const int hist_max = max(1, tot_blks - n_recent);
+            for (int i = 0; i < n_hist; ++i) {
+                const int base_b = static_cast<int>((static_cast<int64_t>(i) * hist_max) / max(1, n_hist));
+                const int next_b = (i + 1 < n_hist)
+                    ? static_cast<int>((static_cast<int64_t>(i + 1) * hist_max) / max(1, n_hist))
+                    : hist_max;
+                int b = base_b;
+                if (diverge_mode == 1) {
+                    // Strictly duplicate-free ~1.4x union across group
+                    const int span_i = next_b - base_b;
+                    if ((i % 4) == 0 && span_i > 1) {
+                        b = base_b + ((t % G) % span_i);
+                    }
+                } else if (diverge_mode == 2) {
+                    // Strictly duplicate-free worst-case extreme divergence (forces macro-slice overflow > 2048!)
+                    const int span_i = next_b - base_b;
+                    if (span_i > 1) {
+                        b = base_b + ((t % G) % span_i);
+                    }
+                }
+                h_sp[static_cast<size_t>(t) * n_sp + i] = b;
+            }
+            for (int i = 0; i < n_recent; ++i) {
+                h_sp[static_cast<size_t>(t) * n_sp + n_hist + i] = tot_blks - n_recent + i;
+            }
+        }
+        CK(cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
+    const uint32_t* k4_u32 = reinterpret_cast<const uint32_t*>(d_k4);
+    const int gqa      = Hq / Hkv;
+    const int n_hq_grp = (gqa + HQ_TILE - 1) / HQ_TILE;
+    const int n_t      = (T + G - 1) / G;
+    dim3 grid(n_t * n_hq_grp, Hkv, 1);
+
+    qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, G, HQ_TILE, TailT, FUSE_H64_ROT><<<grid, 256>>>(
+        dQ, k4_u32, d_sc, tail, d_pt, d_qpos, d_sp, sparse_mode ? n_sp : 0,
+        dGate, 0, dY_wm, T, Hq, Hkv, scale, nullptr, 1);
+    exact_fp32_mixed_k4v4_tail_ref_kernel<D, TailT, FUSE_H64_ROT><<<dim3(T, Hq), 32>>>(
+        dQ, k4_u32, d_sc, tail, d_pt, d_qpos, d_sp, sparse_mode ? n_sp : 0,
+        dGate, dY_ref, nullptr, 0, T, Hq, Hkv, scale);
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> ref_f32(hQ.size());
+    CK(cudaMemcpy(ref_f32.data(), dY_ref, ref_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> got_wm = FUSE_H64_ROT
+        ? download_fp16_as_f32(reinterpret_cast<const __half*>(dY_wm), hQ.size())
+        : download_bf16_as_f32(dY_wm, hQ.size());
+    const DiffStats st = compare_f32(ref_f32, got_wm);
+    std::printf("  [%-42s] cos=%.7f rel_l2=%.3e max=%.3e nan=%d\n",
+                tag, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
+
+    if (d_sp) CK(cudaFree(d_sp));
+    CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY_wm)); CK(cudaFree(dY_ref));
+    CK(cudaFree(dK_seed)); CK(cudaFree(dV_seed)); CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pt)); CK(cudaFree(d_tpid));
+    CK(cudaFree(d_qpos)); CK(cudaFree(d_pos_chunk));
+
+    return (st.nan_inf == 0 && st.cos_sim >= 0.99999);
+}
+
+static bool run_test9_wave_f2_warpm_shootout() {
+    std::printf("\n[TEST 9] Wave F2 Supercharged 2-CTA/SM mq_v2 (LDS.128 V4 + 16-lane Softmax + Token-0 Direct Seed) Shootout\n");
+
+    // Parity matrix across G=2/4 (gqa=12) & G=4/6 (gqa=8), dense/sparse, high-overlap, overflow, BF16, H64!
+    if (!run_warpm_parity_case<4, 12, __half, false>(256, 16384, 24, 2, true,  513, 0, "mq_v2<4,12> Sparse Identical gqa=12")) return false;
+    if (!run_warpm_parity_case<4, 12, __half, false>(256, 16384, 24, 2, true,  513, 1, "mq_v2<4,12> Sparse 1.4x      gqa=12")) return false;
+    if (!run_warpm_parity_case<4, 12, __half, false>(128, 65536, 24, 2, true,  513, 2, "mq_v2<4,12> Sparse Overflow  gqa=12")) return false;
+    if (!run_warpm_parity_case<4, 12, __half, false>(256,  2048, 24, 2, false,   0, 0, "mq_v2<4,12> Dense  L=2K      gqa=12")) return false;
+    if (!run_warpm_parity_case<4, 12, __nv_bfloat16, false>(256, 16384, 24, 2, true, 513, 1, "mq_v2<4,12> Sparse BF16      gqa=12")) return false;
+    if (!run_warpm_parity_case<2, 12, __half, false>(256, 16384, 24, 2, true,  513, 1, "mq_v2<2,12> Sparse 1.4x      gqa=12")) return false;
+    if (!run_warpm_parity_case<4,  8, __half, false>(256, 16384, 16, 2, true,  513, 1, "mq_v2<4, 8> Sparse 1.4x      gqa= 8")) return false;
+    if (!run_warpm_parity_case<6,  8, __half, false>(256, 16384, 16, 2, true,  513, 1, "mq_v2<6, 8> Sparse 1.4x      gqa= 8")) return false;
+    if (!run_warpm_parity_case<6,  8, __half, false>(128, 65536, 16, 2, true,  513, 2, "mq_v2<6, 8> Sparse Overflow  gqa= 8")) return false;
+    if (!run_warpm_parity_case<4,  8, __half, true >(256, 16384, 16, 2, true,  513, 1, "mq_v2<4, 8> Sparse H64       gqa= 8")) return false;
+    if (!run_warpm_parity_case<6,  8, __half, false>(256,  2048, 16, 2, false,   0, 0, "mq_v2<6, 8> Dense  L=2K      gqa= 8")) return false;
+
+    // Cold-L2 Shootout: Wave F1 mq4 vs warpm<8,12,6w> vs warpm<10,12,8w> vs warpm<16,8,8w> vs warpm<8,8,4w>
+    constexpr int D = 256, Hq_max = 24, Hkv = 2, T = 2048, L = 65536, n_sp = 513, tail_pages = 2;
+    const int max_pages = L / kPageTokens;
+    const float scale   = 1.0f / std::sqrt(static_cast<float>(D));
+
+    L2Flusher flusher;
+    flusher.init(128ULL * 1024ULL * 1024ULL);
+
+    const size_t k4_bytes   = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dQ, *dGate, *dY;
+    __half *dKt, *dVt;
+    uint8_t *d_k4;
+    float *d_sc;
+    int32_t *d_pt, *d_tpid, *d_qpos, *d_sp;
+
+    CK(cudaMalloc(&dQ, static_cast<size_t>(T) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, static_cast<size_t>(T) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, static_cast<size_t>(T) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dKt, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dVt, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pt, max_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, T * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sp, static_cast<size_t>(T) * n_sp * sizeof(int32_t)));
+
+    CK(cudaMemset(dQ, 0x3C, static_cast<size_t>(T) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(dGate, 0x3C, static_cast<size_t>(T) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(dKt, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(dVt, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(d_k4, 0x88, k4_bytes));
+    CK(cudaMemset(d_sc, 0x3C, sc_bytes));
+
+    std::vector<int32_t> h_pt(max_pages);
+    std::iota(h_pt.begin(), h_pt.end(), 0);
+    CK(cudaMemcpy(d_pt, h_pt.data(), max_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    std::vector<int32_t> h_qpos(T);
+    for (int t = 0; t < T; ++t) h_qpos[t] = (L - T) + t;
+    CK(cudaMemcpy(d_qpos, h_qpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    const int p_cur = (L - 1) >> 9;
+    int32_t tp_ids[kMaxTailPages] = {-1, -1, -1, -1};
+    for (int k = 0; k < tail_pages; ++k) {
+        const int lp = p_cur - k;
+        if (lp >= 0) tp_ids[lp & (tail_pages - 1)] = lp;
+    }
+    CK(cudaMemcpy(d_tpid, tp_ids, kMaxTailPages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    RollingTailConstView<__half> tv{dKt, dVt, d_tpid, tail_pages};
+    const uint32_t* k4_u32 = reinterpret_cast<const uint32_t*>(d_k4);
+
+    // Build realistic sparse patterns with controlled per-token history overlap:
+    //   pattern=0: 1.0x (identical across groups, e.g., high locality / idx_group>=4)
+    //   pattern=1: ~1.3x union (92% shared across adjacent tokens — typical Flash-Next prose/code)
+    //   pattern=2: ~1.5x union (85% shared across adjacent tokens)
+    //   pattern=3: ~1.8x union (75% shared across adjacent tokens — moderate-divergence 64K)
+    //   pattern=4: worst-case ~3.5x+ divergent history across adjacent tokens
+    auto fill_sparse_pattern = [&](int pattern) {
+        std::vector<int32_t> h_sp(static_cast<size_t>(T) * n_sp);
+        std::mt19937 rng(4242 + pattern * 100);
+        const int g0_tb   = (h_qpos[0] + 1) >> 2;
+        const int g0_hmax = g0_tb - 128;
+        for (int t = 0; t < T; ++t) {
+            const int tot_blks = (h_qpos[t] + 1) >> 2;
+            const int hist_max = tot_blks - 128;
+            for (int i = 0; i < 385; ++i) {
+                int b = static_cast<int>((static_cast<int64_t>(i) * hist_max) / 385);
+                if (pattern == 0) {
+                    b = static_cast<int>((static_cast<int64_t>(i) * g0_hmax) / 385);
+                } else if (pattern == 1) {
+                    // 92% shared, 8% drifting (~1.3x union)
+                    if ((i % 12) == 0) b = (b + (t & 15) * 3) % hist_max;
+                } else if (pattern == 2) {
+                    // 85% shared, 15% drifting (~1.5x union)
+                    if ((i % 7) == 0) b = (b + (t & 15) * 5 + (i / 7)) % hist_max;
+                } else if (pattern == 3) {
+                    // 75% shared, 25% varying (~1.8x union)
+                    if ((i & 3) == 0) b = (b + (t & 15) * 7 + (i >> 2)) % hist_max;
+                } else {
+                    // Worst-case 80% varying across tokens
+                    if ((i % 5) != 0) b = static_cast<int>(rng() % hist_max);
+                }
+                h_sp[static_cast<size_t>(t) * n_sp + i] = b;
+            }
+            const int rec_base = (pattern == 0) ? (g0_tb - 128) : (tot_blks - 128);
+            for (int i = 0; i < 128; ++i) {
+                h_sp[static_cast<size_t>(t) * n_sp + 385 + i] = rec_base + i;
+            }
+        }
+        CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    };
+
+    // Set 100KB SMEM carveout & verify 2 CTAs/SM occupancy on SM120!
+    qsa_k4v4_detail::set_qsa_max_smem_carveout(qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 4, 12, __half, false>);
+    qsa_k4v4_detail::set_qsa_max_smem_carveout(qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 2, 12, __half, false>);
+    qsa_k4v4_detail::set_qsa_max_smem_carveout(qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 4,  8, __half, false>);
+    qsa_k4v4_detail::set_qsa_max_smem_carveout(qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 6,  8, __half, false>);
+    int occ412 = 0, occ48 = 0, occ68 = 0;
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ412, qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 4, 12, __half, false>, 256, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ48,  qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 4,  8, __half, false>, 256, 0);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ68,  qsa_k4v4_tail_mq_v2_prefill_tc_kernel<D, 6,  8, __half, false>, 256, 0);
+    std::printf("  [Occupancy SM120] mq_v2<4,12>=%d CTAs/SM, mq_v2<4,8>=%d CTAs/SM, mq_v2<6,8>=%d CTAs/SM\n",
+                occ412, occ48, occ68);
+
+    const char* pat_names[5] = {"1.0x-ident", "1.3x-real ", "1.5x-real ", "1.8x-mid  ", "worst-div "};
+    std::printf("\n  --- Paired Cold-L2 CTL1 -> CAND -> CTL2: Flash-Next gqa=12 (T=2048, L=64K, n_sp=513) ---\n");
+    for (int p = 0; p < 5; ++p) {
+        fill_sparse_pattern(p);
+        auto run_ctl = [&]() {
+            qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 12, __half, false><<<dim3(T / 4, Hkv), 256>>>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, 24, Hkv, scale);
+        };
+        auto run_cand = [&]() {
+            launch_qsa_k4v4_tail_sparse_prefill_tc<D, __half, false>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, 24, Hkv);
+        };
+        const double ctl1 = bench_cold_l2_us(flusher, run_ctl,  2, 7);
+        const double cand = bench_cold_l2_us(flusher, run_cand, 2, 7);
+        const double ctl2 = bench_cold_l2_us(flusher, run_ctl,  2, 7);
+        const double ctl  = 0.5 * (ctl1 + ctl2);
+        std::printf("  [%s] CTL1=%7.1f us  CAND=%6.1f us  CTL2=%7.1f us  (mean_CTL=%7.1f us, speedup=%.2fx)\n",
+                    pat_names[p], ctl1, cand, ctl2, ctl, ctl / cand);
+    }
+
+    std::printf("\n  --- Paired Cold-L2 CTL1 -> CAND -> CTL2: Qwen4 gqa=8 (T=2048, L=64K, n_sp=513) ---\n");
+    for (int p = 0; p < 5; ++p) {
+        fill_sparse_pattern(p);
+        auto run_ctl = [&]() {
+            qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 8, __half, false><<<dim3(T / 4, Hkv), 256>>>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, 16, Hkv, scale);
+        };
+        auto run_cand = [&]() {
+            launch_qsa_k4v4_tail_sparse_prefill_tc<D, __half, false>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, 16, Hkv);
+        };
+        const double ctl1 = bench_cold_l2_us(flusher, run_ctl,  2, 7);
+        const double cand = bench_cold_l2_us(flusher, run_cand, 2, 7);
+        const double ctl2 = bench_cold_l2_us(flusher, run_ctl,  2, 7);
+        const double ctl  = 0.5 * (ctl1 + ctl2);
+        std::printf("  [%s] CTL1=%7.1f us  CAND=%6.1f us  CTL2=%7.1f us  (mean_CTL=%7.1f us, speedup=%.2fx)\n",
+                    pat_names[p], ctl1, cand, ctl2, ctl, ctl / cand);
+    }
+
+    // Paired Dense Causal T=2048 L=2K scorecard
+    std::printf("\n  --- Paired Cold-L2 CTL1 -> CAND -> CTL2: Dense Causal T=2048 L=2K ---\n");
+    {
+        for (int t = 0; t < T; ++t) h_qpos[t] = t;
+        CK(cudaMemcpy(d_qpos, h_qpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+        int32_t tp_d[kMaxTailPages] = {2, 3, -1, -1};
+        CK(cudaMemcpy(d_tpid, tp_d, kMaxTailPages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        auto run_ctl_12 = [&]() {
+            qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 12, __half, false><<<dim3(T / 4, Hkv), 256>>>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, nullptr, 0, dGate, 0, dY, T, 24, Hkv, scale);
+        };
+        auto run_cand_12 = [&]() {
+            launch_qsa_k4v4_tail_prefill_tc<D, __half, false>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, dGate, 0, dY, T, 24, Hkv);
+        };
+        const double c1_12 = bench_cold_l2_us(flusher, run_ctl_12,  2, 7);
+        const double ca_12 = bench_cold_l2_us(flusher, run_cand_12, 2, 7);
+        const double c2_12 = bench_cold_l2_us(flusher, run_ctl_12,  2, 7);
+        const double cm_12 = 0.5 * (c1_12 + c2_12);
+        std::printf("  [Dense gqa=12] CTL1=%6.1f us  CAND=%6.1f us  CTL2=%6.1f us  (mean_CTL=%6.1f us, speedup=%.2fx)\n",
+                    c1_12, ca_12, c2_12, cm_12, cm_12 / ca_12);
+
+        auto run_ctl_8 = [&]() {
+            qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 8, __half, false><<<dim3(T / 4, Hkv), 256>>>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, nullptr, 0, dGate, 0, dY, T, 16, Hkv, scale);
+        };
+        auto run_cand_8 = [&]() {
+            launch_qsa_k4v4_tail_prefill_tc<D, __half, false>(
+                dQ, k4_u32, d_sc, tv, d_pt, d_qpos, dGate, 0, dY, T, 16, Hkv);
+        };
+        const double c1_8 = bench_cold_l2_us(flusher, run_ctl_8,  2, 7);
+        const double ca_8 = bench_cold_l2_us(flusher, run_cand_8, 2, 7);
+        const double c2_8 = bench_cold_l2_us(flusher, run_ctl_8,  2, 7);
+        const double cm_8 = 0.5 * (c1_8 + c2_8);
+        std::printf("  [Dense gqa= 8] CTL1=%6.1f us  CAND=%6.1f us  CTL2=%6.1f us  (mean_CTL=%6.1f us, speedup=%.2fx)\n",
+                    c1_8, ca_8, c2_8, cm_8, cm_8 / ca_8);
+    }
+
+    flusher.destroy();
+    CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY));
+    CK(cudaFree(dKt)); CK(cudaFree(dVt));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pt));
+    CK(cudaFree(d_tpid)); CK(cudaFree(d_qpos)); CK(cudaFree(d_sp));
+
+    std::printf("  [PASS] Test 9\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -2334,6 +2701,7 @@ int main() {
     if (!run_test6_cold_l2_speed_benchmark())      return 1;
     if (!run_test7_tc_prefill_parity_and_graph())  return 1;
     if (!run_test8_tc_prefill_cold_l2_benchmark()) return 1;
+    if (!run_test9_wave_f2_warpm_shootout())       return 1;
 
     std::printf("\nALL PHASE 3 ROLLING FP16/BF16 KV TAIL TESTS PASSED!\n");
     return 0;

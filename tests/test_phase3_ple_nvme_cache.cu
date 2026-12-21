@@ -1268,10 +1268,70 @@ static void run_suite7_async_prefetcher_and_prewarm(
         REQUIRE(flag.load(std::memory_order_acquire) == 99u, "Post-park CV wakeup failed");
     }
     const auto st_after_park = prefetcher.stats();
+
+    // Wave F2: Verify zero-queue-hop inline fast-paths (fetch_ng3_tokens_inline, fetch_ng3_tree_tokens_inline,
+    // fetch_row_ids_inline, and HostPleStore::fetch_ng3_tokens_inline) are 100% bit-exact!
+    {
+        const int32_t tree_toks[8]    = {1201, 2302, 3403, 4504, 5605, 6706, 7807, 8908};
+        const int32_t tree_parents[8] = {-1, 0, 0, 1, 1, 2, 3, 5};
+        const optc::PleNgramHistory hist{7777, 6666};
+
+        std::vector<uint8_t> ref_lin(8 * 16 * kNg3Rb, 0);
+        uint64_t lin_ids[8 * 16];
+        optc::ple_ngram_row_ids_euclid(hp, tree_toks, 8, hist, lin_ids);
+        host_store.fetch_rows(lin_ids, 8 * 16, ref_lin.data());
+
+        std::vector<uint8_t> inl_lin(8 * 16 * kNg3Rb, 0xAA);
+        std::atomic<uint32_t> f1{0};
+        volatile uint32_t v1 = 0;
+        prefetcher.fetch_ng3_tokens_inline(tree_toks, 8, hist, inl_lin.data(), &f1, 11u, &v1);
+        REQUIRE(f1.load(std::memory_order_acquire) == 11u && v1 == 11u, "fetch_ng3_tokens_inline ready flags mismatch");
+        REQUIRE(std::memcmp(ref_lin.data(), inl_lin.data(), ref_lin.size()) == 0,
+                "fetch_ng3_tokens_inline bit mismatch");
+
+        std::vector<uint8_t> hs_inl(8 * 16 * kNg3Rb, 0xBB);
+        std::atomic<uint32_t> f2{0};
+        volatile uint32_t v2 = 0;
+        host_store.fetch_ng3_tokens_inline(tree_toks, 8, hist, hs_inl.data(), true, &f2, 22u, &v2);
+        REQUIRE(f2.load(std::memory_order_acquire) == 22u && v2 == 22u, "HostPleStore::fetch_ng3_tokens_inline flags mismatch");
+        REQUIRE(std::memcmp(ref_lin.data(), hs_inl.data(), ref_lin.size()) == 0,
+                "HostPleStore::fetch_ng3_tokens_inline bit mismatch");
+
+        std::vector<uint8_t> inl_raw(8 * 16 * kNg3Rb, 0xCC);
+        std::atomic<uint32_t> f3{0};
+        prefetcher.fetch_row_ids_inline(lin_ids, 8 * 16, inl_raw.data(), &f3, 33u);
+        REQUIRE(f3.load(std::memory_order_acquire) == 33u, "fetch_row_ids_inline ready flag mismatch");
+        REQUIRE(std::memcmp(ref_lin.data(), inl_raw.data(), ref_lin.size()) == 0,
+                "fetch_row_ids_inline bit mismatch");
+
+        // Split async root + inline children (`start_idx = 1`) tree bit-exactness
+        std::vector<uint8_t> ref_tree(8 * 16 * kNg3Rb, 0);
+        uint64_t tree_ids[8 * 16];
+        for (int u = 0; u < 8; ++u) {
+            const int p1 = tree_parents[u];
+            const int32_t prev1 = (p1 < 0) ? hist.prev1 : tree_toks[p1];
+            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((tree_parents[p1] < 0) ? hist.prev1 : tree_toks[tree_parents[p1]]);
+            optc::ple_ngram_row_ids_euclid(hp, &tree_toks[u], 1, optc::PleNgramHistory{prev1, prev2}, tree_ids + u * 16);
+        }
+        host_store.fetch_rows(tree_ids, 8 * 16, ref_tree.data());
+
+        host_store.nvme_store().clear_cache();
+        std::vector<uint8_t> inl_tree(8 * 16 * kNg3Rb, 0xDD);
+        std::atomic<uint32_t> fr{0}, fc{0};
+        volatile uint32_t vc = 0;
+        prefetcher.submit_ng3_root(tree_toks[0], hist, inl_tree.data(), &fr, 1u);
+        prefetcher.fetch_ng3_tree_tokens_inline(tree_toks, tree_parents, 8, hist, inl_tree.data(), &fc, 77u, 1, &vc);
+        REQUIRE(fr.load(std::memory_order_acquire) == 1u, "Inline tree did not drain pending async root");
+        REQUIRE(fc.load(std::memory_order_acquire) == 77u && vc == 77u, "Inline tree ready flags mismatch");
+        REQUIRE(std::memcmp(ref_tree.data(), inl_tree.data(), ref_tree.size()) == 0,
+                "Split async root + inline tree children bit mismatch");
+        REQUIRE(prefetcher.stats().inline_calls >= 3, "Expected inline_calls stat >= 3");
+    }
+
     prefetcher.stop();
     REQUIRE(!prefetcher.is_running(), "Prefetcher did not stop cleanly");
 
-    std::printf("  [PASS] AsyncPrefetcher + Split Root/Children + Pre-Warm (warmed=%zu rows): "
+    std::printf("  [PASS] AsyncPrefetcher + Split Root/Children + Inline Fast-Paths + Pre-Warm (warmed=%zu rows): "
                 "100%% bit-exact | hot_wake_p50=%.2f us (hot_wakes=%llu, cv_wakes=%llu)\n",
                 warmed, wake_p50,
                 static_cast<unsigned long long>(st_after_park.hot_wakeups),
@@ -1279,17 +1339,26 @@ static void run_suite7_async_prefetcher_and_prewarm(
 }
 
 // ============================================================================
-// Suite 8: Wave F1 Paired CTL1 -> CAND -> CTL2 Cold-Miss Latency Microbench
-//          16-row (T=1), 128-row (B=8), 112-row (Split B-1=7), Warm Hit (<1 us)
-//          Runs on a real OPNG3v01 .ple file if `--ng3-ple <path>` or `OPTC_NG3_PLE_PATH`
+// Suite 8: Wave F2 Paired CTL1 -> CAND -> CTL2 Cold-Miss Latency Microbench
+//          Compares Day-1 (1T/QD64), Wave F1 (4T/min_par=24/spin=2ms), and
+//          Wave F2 (8T/min_par=8/spin=15ms + zero-queue-hop inline T=1!)
+//          Runs on real OPNG3v01 .ple if `--ng3-ple <path>` or `OPTC_NG3_PLE_PATH`
 //          is provided (default: self-contained synthetic NVMe file).
 // ============================================================================
+static void busy_wait_us_local(int us) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto dur = std::chrono::microseconds(us);
+    while ((std::chrono::steady_clock::now() - t0) < dur) {
+        OPTC_CPU_PAUSE();
+    }
+}
+
 static void run_suite8_paired_lowlat_nvme_bench(
     const std::string& fallback_path,
     uint64_t fallback_bytes,
     const std::string& ng3_ple_path
 ) {
-    std::printf("\n[Suite 8] Wave F1 Paired CTL1 -> CAND -> CTL2 Low-Latency NVMe PLE Microbench\n");
+    std::printf("\n[Suite 8] Wave F2 Paired CTL1 -> CAND -> CTL2 Low-Latency NVMe PLE Microbench\n");
 
     std::string real_ple = ng3_ple_path;
     if (real_ple.empty()) {
@@ -1303,14 +1372,22 @@ static void run_suite8_paired_lowlat_nvme_bench(
         using_real_ple = static_cast<bool>(chk);
     }
 
-    auto open_ng3_bench_store = [&](optc::HostPleStore& hs, size_t max_mb, size_t qd, size_t threads, bool compact32) {
+    auto open_ng3_bench_store = [&](
+        optc::HostPleStore& hs,
+        size_t max_mb,
+        size_t qd,
+        size_t threads,
+        size_t min_par,
+        size_t spin_us,
+        bool compact32
+    ) {
         optc::DirectNvmeCacheConfig cfg{};
         cfg.max_cache_bytes        = max_mb << 20;
         cfg.row_bytes              = optc::kOpNg3RowBytes;
         cfg.io_queue_depth         = qd;
         cfg.io_submit_threads      = threads;
-        cfg.io_min_parallel_reads  = 24;
-        cfg.io_spin_us             = 2000;
+        cfg.io_min_parallel_reads  = min_par;
+        cfg.io_spin_us             = spin_us;
         cfg.use_compact_32bit_keys = compact32;
         cfg.use_direct_io          = true;
         if (using_real_ple) {
@@ -1322,28 +1399,32 @@ static void run_suite8_paired_lowlat_nvme_bench(
         hs.nvme_store().warm_io_workers();
     };
 
-    // 8A) Verify 2.0 GiB default ng3 budget + compact 32-bit capacity gain
+    // 8A) Verify default 2.0 GiB Wave F2 ng3 budget (strict <= 2.000 GiB, 8T, min_par=8, compact 32-bit, NOT RAM-resident!)
     {
         optc::HostPleStore ctl_big, cand_big;
-        open_ng3_bench_store(ctl_big,  2048,  64, 1, false);
-        open_ng3_bench_store(cand_big, 2048, 128, 4, true);
+        open_ng3_bench_store(ctl_big,  2048,  64, 1, 24,  2000, false);
+        open_ng3_bench_store(cand_big, 2048, 128, 8,  8, 15000, true);
         const size_t ctl_cap   = ctl_big.nvme_store().cache_capacity_rows();
         const size_t cand_cap  = cand_big.nvme_store().cache_capacity_rows();
         const size_t cand_al   = cand_big.nvme_store().cache_allocated_bytes();
-        REQUIRE(cand_al <= (2ULL << 30), "Wave F1 2.0 GiB ng3 store exceeded 2.000 GiB strict ceiling!");
+        REQUIRE(!cand_big.is_ram_resident(), "Default 2.0 GiB mode must NOT auto-enable full-RAM resident!");
+        REQUIRE(cand_big.nvme_store().io_min_parallel_reads() == 8, "Expected Wave F2 io_min_parallel_reads == 8");
+        REQUIRE(cand_al <= (2ULL << 30), "Wave F2 2.0 GiB ng3 store exceeded 2.000 GiB strict ceiling!");
         REQUIRE(cand_cap > ctl_cap, "Expected compact 32-bit keys to expand 62B ng3 row capacity");
-        std::printf("  [PASS] 2.0 GiB ng3 Budget (%s): CTL=%zu rows (%.2fM) -> CAND=%zu rows (%.2fM, +%.1f%%), alloc=%.3f GiB (<=2.000 GiB)\n",
+        std::printf("  [PASS] 2.0 GiB ng3 Budget (%s): CTL=%zu rows (%.2fM) -> CAND=%zu rows (%.2fM, +%.1f%%), alloc=%.3f GiB (<=2.000 GiB, lanes=%zu, min_par=%zu)\n",
                     using_real_ple ? "REAL OPNG3v01 .ple" : "synthetic NVMe",
                     ctl_cap, static_cast<double>(ctl_cap) / 1e6,
                     cand_cap, static_cast<double>(cand_cap) / 1e6,
                     100.0 * static_cast<double>(cand_cap - ctl_cap) / static_cast<double>(ctl_cap),
-                    static_cast<double>(cand_al) / static_cast<double>(1ULL << 30));
+                    static_cast<double>(cand_al) / static_cast<double>(1ULL << 30),
+                    cand_big.nvme_store().io_submit_threads(),
+                    cand_big.nvme_store().io_min_parallel_reads());
     }
 
-    // 8B) Paired CTL1 -> CAND -> CTL2 cold-miss & warm-hit latency on 64 MiB bounded cache
+    // 8B) Paired CTL1 (Day-1 1T/QD64) -> CAND (Wave F2 8T/min_par=8/QD128) -> CTL2 on 64 MiB bounded cache
     optc::HostPleStore ctl_store, cand_store;
-    open_ng3_bench_store(ctl_store,  64,  64, 1, false);
-    open_ng3_bench_store(cand_store, 64, 128, 4, true);
+    open_ng3_bench_store(ctl_store,  64,  64, 1, 24,  2000, false);
+    open_ng3_bench_store(cand_store, 64, 128, 8,  8, 15000, true);
     const uint64_t total_rows = cand_store.nvme_store().total_rows();
 
     struct BenchResult { double p50; double p90; double warm_p50; };
@@ -1356,13 +1437,11 @@ static void run_suite8_paired_lowlat_nvme_bench(
         }
         std::vector<uint8_t> dst(static_cast<size_t>(n_rows) * optc::kOpNg3RowBytes);
 
-        // Warmup NVMe queue / workers (5 batches)
         for (int w = 0; w < 5; ++w) {
             hs.nvme_store().clear_cache();
             hs.fetch_rows(batches[static_cast<size_t>(w)].data(), n_rows, dst.data());
         }
 
-        // Cold misses (fresh unique rows per iteration; clear cache once before loop so zero overhead inside timed region!)
         hs.nvme_store().clear_cache();
         std::vector<double> cold_us;
         cold_us.reserve(static_cast<size_t>(n_iters));
@@ -1373,7 +1452,6 @@ static void run_suite8_paired_lowlat_nvme_bench(
             cold_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
         }
 
-        // Warm hits (100% cache hit on batches[0])
         hs.fetch_rows(batches[0].data(), n_rows, dst.data());
         std::vector<double> warm_us;
         warm_us.reserve(200);
@@ -1406,12 +1484,87 @@ static void run_suite8_paired_lowlat_nvme_bench(
                     labels[c], ctl1.p50, cand.p50, ctl2.p50, ctl_p90, cand.p90, speedup, cand.warm_p50);
 
         if (nr == 128) {
-            REQUIRE(cand.p50 < ctl_p50 * 0.70, "Expected CAND 128-row p50 to beat CTL by >= 30%!");
+            REQUIRE(cand.p50 < ctl_p50 * 0.70, "Expected CAND 128-row p50 to beat 1T CTL by >= 30%!");
             REQUIRE(cand.warm_p50 < 15.0, "Expected warm 128-row cache hit < 15 us!");
         }
         if (nr == 16) {
             REQUIRE(cand.warm_p50 < 5.0, "Expected warm 16-row cache hit < 5 us!");
         }
+    }
+
+    // 8C) Realistic inference-paced paired CTL1 (Wave F1: 4T/min_par=24/spin=2ms async)
+    //     -> CAND (Wave F2: 8T/min_par=8/spin=15ms inline T=1 & hot async B-1=7) -> CTL2!
+    if (using_real_ple) {
+        optc::HostPleStore f1_store;
+        open_ng3_bench_store(f1_store, 64, 128, 4, 24, 2000, true);
+        optc::DirectNvmeAsyncPrefetcher pf_f1, pf_f2;
+        optc::DirectNvmeAsyncPrefetcher::Config pc_f1{}, pc_f2{};
+        pc_f1.spin_us = 2000;  pc_f1.use_euclid_mod = true;
+        pc_f2.spin_us = 15000; pc_f2.use_euclid_mod = true;
+        f1_store.start_async_prefetcher(pf_f1, pc_f1);
+        cand_store.start_async_prefetcher(pf_f2, pc_f2);
+
+        std::mt19937_64 rng(20261222ULL);
+        std::uniform_int_distribution<int32_t> td(100, 240000);
+        optc::PleNgramHistory hist{111, 222};
+        std::vector<uint8_t> dst(128 * optc::kOpNg3RowBytes);
+
+        auto run_paced_t1 = [&](optc::DirectNvmeAsyncPrefetcher& pf, bool use_inline, int iters) {
+            std::vector<double> us;
+            us.reserve(static_cast<size_t>(iters));
+            for (int it = 0; it < iters; ++it) {
+                busy_wait_us_local(4800);
+                int32_t tok = td(rng);
+                auto t0 = std::chrono::steady_clock::now();
+                if (use_inline) {
+                    pf.fetch_ng3_tokens_inline(&tok, 1, hist, dst.data());
+                } else {
+                    const uint64_t tk = pf.submit_ng3_tokens(&tok, 1, hist, dst.data());
+                    pf.wait_ticket(tk);
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                if (it >= 3) us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            return std::pair<double, double>{percentile_us(us, 0.50), percentile_us(us, 0.90)};
+        };
+
+        auto run_paced_b7 = [&](optc::DirectNvmeAsyncPrefetcher& pf, int iters) {
+            std::vector<double> us;
+            us.reserve(static_cast<size_t>(iters));
+            for (int it = 0; it < iters; ++it) {
+                busy_wait_us_local(8400);
+                int32_t toks[8];
+                for (int k = 0; k < 8; ++k) toks[k] = td(rng);
+                auto t0 = std::chrono::steady_clock::now();
+                const uint64_t tk = pf.submit_ng3_tree_tokens(toks, nullptr, 8, hist, dst.data(), nullptr, 1u, 1);
+                pf.wait_ticket(tk);
+                auto t1 = std::chrono::steady_clock::now();
+                if (it >= 3) us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+            return std::pair<double, double>{percentile_us(us, 0.50), percentile_us(us, 0.90)};
+        };
+
+        const auto t1_ctl1 = run_paced_t1(pf_f1, false, 25);
+        const auto t1_cand = run_paced_t1(pf_f2, true,  25);
+        const auto t1_ctl2 = run_paced_t1(pf_f1, false, 25);
+        const double t1_ctl_p50 = 0.5 * (t1_ctl1.first + t1_ctl2.first);
+
+        const auto b7_ctl1 = run_paced_b7(pf_f1, 20);
+        const auto b7_cand = run_paced_b7(pf_f2, 20);
+        const auto b7_ctl2 = run_paced_b7(pf_f1, 20);
+        const double b7_ctl_p50 = 0.5 * (b7_ctl1.first + b7_ctl2.first);
+
+        std::printf("  Paced 4.8ms T=1 (16r)     | F1_CTL1=%6.1f -> F2_INLINE=%6.1f -> F1_CTL2=%6.1f us p50 (p90: %6.1f -> %6.1f us, -%.1f us, %.2fx)\n",
+                    t1_ctl1.first, t1_cand.first, t1_ctl2.first,
+                    0.5 * (t1_ctl1.second + t1_ctl2.second), t1_cand.second,
+                    t1_ctl_p50 - t1_cand.first, t1_ctl_p50 / std::max(1e-6, t1_cand.first));
+        std::printf("  Paced 8.4ms B-1=7 (112r)  | F1_CTL1=%6.1f -> F2_8T_HOT=%6.1f -> F1_CTL2=%6.1f us p50 (p90: %6.1f -> %6.1f us, -%.1f us, %.2fx)\n",
+                    b7_ctl1.first, b7_cand.first, b7_ctl2.first,
+                    0.5 * (b7_ctl1.second + b7_ctl2.second), b7_cand.second,
+                    b7_ctl_p50 - b7_cand.first, b7_ctl_p50 / std::max(1e-6, b7_cand.first));
+
+        pf_f1.stop();
+        pf_f2.stop();
     }
 
     // Verify 100% bit-exact parity between CTL and CAND on 128 random rows
@@ -1432,12 +1585,256 @@ static void run_suite8_paired_lowlat_nvme_bench(
     }
 }
 
+// ============================================================================
+// Suite 9: Wave F2 Opt-In Full-RAM Resident Mode (`RAM_RESIDENT_NG3` / `--ple-cache-mb 20480`)
+//          Verifies bit-exact parity vs Direct-NVMe across flat unaligned offsets,
+//          unaligned EOF, multi-table, OPNG3v01 `.ple`, DirectNvmeAsyncPrefetcher
+//          ram_inline_mode, GPU H2D, and optional real 18.48 GiB `--ple-cache-mb 20480`!
+// ============================================================================
+static void run_suite9_ram_resident_mode(
+    const std::string& main_path,
+    uint64_t main_bytes,
+    uint64_t main_seed,
+    const std::string& unaligned_eof_path,
+    uint64_t unaligned_eof_bytes,
+    uint64_t unaligned_eof_seed,
+    const std::string& ng3_ple_path,
+    bool cpu_only,
+    bool bench_real_ram_resident
+) {
+    std::printf("\n[Suite 9] Wave F2 Opt-In Full-RAM Resident Mode (RAM_RESIDENT_NG3 / --ple-cache-mb >= 19500)\n");
+    constexpr size_t kNg3Rb = optc::kOpNg3RowBytes; // 62 B
+
+    // 9A) Flat unaligned offset (137 B) on synthetic file + auto-threshold check
+    {
+        const uint64_t base_off = 137ULL;
+        const uint64_t n_rows = 262144ULL; // ~15.5 MiB
+        optc::DirectNvmeCacheConfig nvme_cfg{};
+        nvme_cfg.max_cache_bytes = 4ULL << 20;
+        nvme_cfg.row_bytes = kNg3Rb;
+
+        optc::DirectNvmeCacheConfig ram_cfg{};
+        ram_cfg.max_cache_bytes = 32ULL << 20;
+        ram_cfg.row_bytes = kNg3Rb;
+        ram_cfg.allow_full_ram_resident = true;
+        ram_cfg.ram_preload_threads = 4;
+
+        optc::HostPleStore nvme_store, ram_store;
+        nvme_store.open_direct_nvme(main_path, base_off, n_rows, nvme_cfg);
+        ram_store.open_direct_nvme(main_path, base_off, n_rows, ram_cfg);
+
+        REQUIRE(nvme_store.is_direct_nvme() && !nvme_store.is_ram_resident(), "Bounded store must be DIRECT_NVME_CACHE");
+        REQUIRE(ram_store.is_ram_resident() && ram_store.mode() == optc::HostPleStorageMode::RAM_RESIDENT_NG3,
+                "Opt-in store must be RAM_RESIDENT_NG3");
+        REQUIRE(ram_store.nvme_cache_stats().ram_resident_active, "Stats must report ram_resident_active=true");
+
+        std::mt19937_64 rng(991122ULL);
+        std::uniform_int_distribution<uint64_t> dist(0, n_rows - 1);
+        std::vector<uint64_t> ids(2048);
+        ids[0] = 0;
+        ids[1] = 1;
+        ids[2] = 66; // straddles 4 KiB
+        ids[3] = n_rows - 1;
+        for (size_t i = 4; i < ids.size(); ++i) ids[i] = dist(rng);
+
+        std::vector<uint8_t> d_nvme(ids.size() * kNg3Rb), d_ram(ids.size() * kNg3Rb);
+        nvme_store.fetch_rows(ids.data(), static_cast<int>(ids.size()), d_nvme.data());
+        ram_store.fetch_rows(ids.data(), static_cast<int>(ids.size()), d_ram.data());
+        REQUIRE(std::memcmp(d_nvme.data(), d_ram.data(), d_nvme.size()) == 0,
+                "Flat unaligned RAM_RESIDENT_NG3 vs DIRECT_NVME_CACHE bit mismatch");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            REQUIRE(verify_row_cpu(d_ram.data() + i * kNg3Rb, base_off + ids[i] * kNg3Rb, kNg3Rb, main_seed),
+                    "Flat unaligned RAM_RESIDENT_NG3 vs generator bit mismatch");
+        }
+        const auto st = ram_store.nvme_cache_stats();
+        REQUIRE(st.cache_misses == 0 && st.cache_hits == ids.size() && st.hit_rate() == 1.0,
+                "Expected 100% RAM hit rate with 0 misses");
+
+        // Verify DirectNvmeAsyncPrefetcher works seamlessly in zero-thread ram_inline_mode!
+        optc::PleHashParams hp{};
+        hp.multipliers[0] = 23703573157769LL;
+        hp.multipliers[1] = 20109073645365LL;
+        hp.multipliers[2] = 8052911324071LL;
+        hp.eos = optc::kQwen4EosToken;
+        hp.total_rows = n_rows;
+        hp.shard_rows = n_rows / optc::kPleShards;
+        for (int h = 0; h < optc::kPleNgramHeads; ++h) {
+            hp.head_sizes[h] = static_cast<int64_t>(n_rows / optc::kPleNgramHeads);
+            hp.head_offsets[h] = static_cast<int64_t>(h) * hp.head_sizes[h];
+        }
+        hp.valid = true;
+
+        optc::HostPleStore ram_hp_store;
+        ram_hp_store.open_direct_nvme(main_path, base_off, n_rows, ram_cfg, hp);
+        optc::DirectNvmeAsyncPrefetcher rpf;
+        ram_hp_store.start_async_prefetcher(rpf);
+        REQUIRE(rpf.is_running() && rpf.is_ram_inline_mode(), "Expected RAM-resident prefetcher in ram_inline_mode");
+
+        const int32_t tree_toks[8] = {1201, 2302, 3403, 4504, 5605, 6706, 7807, 8908};
+        const int32_t tree_pars[8] = {-1, 0, 0, 1, 1, 2, 3, 5};
+        const optc::PleNgramHistory hist{7777, 6666};
+        std::vector<uint8_t> ref_tree(8 * 16 * kNg3Rb, 0), got_tree(8 * 16 * kNg3Rb, 0xEE);
+        uint64_t tids[8 * 16];
+        for (int u = 0; u < 8; ++u) {
+            const int p1 = tree_pars[u];
+            const int32_t prev1 = (p1 < 0) ? hist.prev1 : tree_toks[p1];
+            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((tree_pars[p1] < 0) ? hist.prev1 : tree_toks[tree_pars[p1]]);
+            optc::ple_ngram_row_ids_euclid(hp, &tree_toks[u], 1, optc::PleNgramHistory{prev1, prev2}, tids + u * 16);
+        }
+        nvme_store.fetch_rows(tids, 8 * 16, ref_tree.data());
+        std::atomic<uint32_t> rf{0}, cf{0};
+        volatile uint32_t vack = 0;
+        const uint64_t tk0 = rpf.submit_ng3_root(tree_toks[0], hist, got_tree.data(), &rf, 1u);
+        const uint64_t tk1 = rpf.submit_ng3_tree_tokens(tree_toks, tree_pars, 8, hist, got_tree.data(), &cf, 9u, 1, &vack);
+        REQUIRE(rpf.is_ticket_done(tk0) && rpf.is_ticket_done(tk1), "RAM inline tickets must complete immediately");
+        rpf.wait_ticket(tk1);
+        REQUIRE(rf.load() == 1u && cf.load() == 9u && vack == 9u, "RAM inline ready flags mismatch");
+        REQUIRE(std::memcmp(ref_tree.data(), got_tree.data(), ref_tree.size()) == 0,
+                "RAM-resident DirectNvmeAsyncPrefetcher split tree mismatch");
+        rpf.stop();
+
+        // Optional GPU H2D verification on RAM-resident store
+        if (!cpu_only) {
+            cudaStream_t st_gpu = nullptr;
+            NVME_CK(cudaStreamCreateWithFlags(&st_gpu, cudaStreamNonBlocking));
+            uint8_t* d_rows = nullptr;
+            uint64_t* d_ids = nullptr;
+            uint32_t* d_err = nullptr;
+            const int n_gpu = 256;
+            NVME_CK(cudaMalloc(&d_rows, static_cast<size_t>(n_gpu) * kNg3Rb));
+            NVME_CK(cudaMalloc(&d_ids, static_cast<size_t>(n_gpu) * sizeof(uint64_t)));
+            NVME_CK(cudaMalloc(&d_err, sizeof(uint32_t)));
+            NVME_CK(cudaMemset(d_err, 0, sizeof(uint32_t)));
+            ram_store.fetch_rows_async_h2d(ids.data(), n_gpu, d_rows, st_gpu);
+            NVME_CK(cudaMemcpyAsync(d_ids, ids.data(), static_cast<size_t>(n_gpu) * sizeof(uint64_t), cudaMemcpyHostToDevice, st_gpu));
+            verify_rows_gpu_kernel<<<n_gpu, 256, 0, st_gpu>>>(d_rows, d_ids, n_gpu, base_off, kNg3Rb, main_seed, d_err);
+            NVME_CK(cudaStreamSynchronize(st_gpu));
+            uint32_t h_err = 0;
+            NVME_CK(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            REQUIRE(h_err == 0, "GPU bit-exact check failed on RAM_RESIDENT_NG3 fetch_rows_async_h2d");
+            cudaFree(d_rows); cudaFree(d_ids); cudaFree(d_err); cudaStreamDestroy(st_gpu);
+        }
+
+        std::printf("  [PASS] Flat unaligned RAM_RESIDENT_NG3 (262K x 62B, preload=%.1f ms): 100%% bit-exact vs Direct-NVMe%s\n",
+                    ram_store.nvme_store().ram_preload_ms(), cpu_only ? "" : " + GPU H2D");
+    }
+
+    // 9B) Unaligned-EOF file + Multi-table RAM-resident bit-exactness
+    {
+        const size_t rb = 62;
+        const uint64_t eof_off = 19;
+        const uint64_t eof_rows = (unaligned_eof_bytes - eof_off) / rb;
+        optc::DirectNvmeCacheConfig eof_cfg{};
+        eof_cfg.max_cache_bytes = 4ULL << 20;
+        eof_cfg.row_bytes = rb;
+        eof_cfg.allow_full_ram_resident = true;
+
+        optc::DirectNvmePleStore eof_ram;
+        eof_ram.open_flat(unaligned_eof_path, eof_off, eof_rows, eof_cfg);
+        REQUIRE(eof_ram.is_ram_resident(), "Expected unaligned-EOF store to be RAM resident");
+        uint64_t eids[4] = {0, 1, eof_rows / 2, eof_rows - 1};
+        std::vector<uint8_t> edst(4 * rb);
+        eof_ram.fetch_rows(eids, 4, edst.data());
+        for (int k = 0; k < 4; ++k) {
+            REQUIRE(verify_row_cpu(edst.data() + k * rb, eof_off + eids[k] * rb, rb, unaligned_eof_seed),
+                    "RAM-resident unaligned-EOF bit mismatch");
+        }
+
+        // Multi-table RAM-resident across 2 files
+        std::vector<optc::DirectNvmeTableDesc> tbls = {
+            {main_path, 99ULL, 4096ULL},
+            {unaligned_eof_path, eof_off, eof_rows},
+        };
+        optc::DirectNvmePleStore mt_ram;
+        mt_ram.open_tables(tbls, eof_cfg);
+        REQUIRE(mt_ram.is_ram_resident(), "Expected multi-table store to be RAM resident");
+        uint64_t mids[4] = {
+            mt_ram.encode_table_row_id(0, 0),
+            mt_ram.encode_table_row_id(0, 4095),
+            mt_ram.encode_table_row_id(1, 0),
+            mt_ram.encode_table_row_id(1, eof_rows - 1)
+        };
+        std::vector<uint8_t> mdst(4 * rb);
+        mt_ram.fetch_rows(mids, 4, mdst.data());
+        REQUIRE(verify_row_cpu(mdst.data() + 0 * rb, 99ULL, rb, main_seed), "MT RAM t0[0] mismatch");
+        REQUIRE(verify_row_cpu(mdst.data() + 1 * rb, 99ULL + 4095ULL * rb, rb, main_seed), "MT RAM t0[last] mismatch");
+        REQUIRE(verify_row_cpu(mdst.data() + 2 * rb, eof_off, rb, unaligned_eof_seed), "MT RAM t1[0] mismatch");
+        REQUIRE(verify_row_cpu(mdst.data() + 3 * rb, eof_off + (eof_rows - 1) * rb, rb, unaligned_eof_seed), "MT RAM t1[last] mismatch");
+
+        std::printf("  [PASS] Unaligned-EOF (%llu B) + Multi-table RAM_RESIDENT_NG3: 100%% bit-exact\n",
+                    static_cast<unsigned long long>(unaligned_eof_bytes));
+    }
+
+    // 9C) Optional REAL 18.48 GiB `--ple-cache-mb 20480` auto-threshold benchmark & bit-exact parity!
+    if (bench_real_ram_resident && !ng3_ple_path.empty()) {
+        std::ifstream chk(ng3_ple_path, std::ios::binary);
+        if (chk) {
+            chk.close();
+            std::printf("  Testing REAL 18.48 GiB --ple-cache-mb 20480 auto-threshold preload on: %s\n", ng3_ple_path.c_str());
+            optc::HostPleStore ram_big;
+            optc::DirectNvmeCacheConfig cfg20g{};
+            cfg20g.max_cache_bytes = 20480ULL << 20; // Exact `--ple-cache-mb 20480` path (allow_full_ram_resident=false!)
+            cfg20g.row_bytes = kNg3Rb;
+            ram_big.open_ng3_direct_nvme(ng3_ple_path, cfg20g, nullptr);
+            REQUIRE(ram_big.is_ram_resident(), "Expected --ple-cache-mb 20480 to auto-enable RAM_RESIDENT_NG3!");
+            const double preload_ms = ram_big.nvme_store().ram_preload_ms();
+            const double data_gb = static_cast<double>(ram_big.nvme_store().total_rows() * kNg3Rb) / 1e9;
+            std::printf("    Preloaded %.2f GiB in %.1f ms (%.2f GB/s) | alloc=%.3f GiB\n",
+                        static_cast<double>(ram_big.nvme_store().total_rows() * kNg3Rb) / double(1ULL << 30),
+                        preload_ms, data_gb / std::max(1e-6, preload_ms * 1e-3),
+                        static_cast<double>(ram_big.nvme_store().cache_allocated_bytes()) / double(1ULL << 30));
+
+            // Compare 256 random rows + boundaries against strict 64 MiB Direct-NVMe
+            optc::HostPleStore nvme_ref;
+            optc::DirectNvmeCacheConfig ncfg{};
+            ncfg.max_cache_bytes = 64ULL << 20;
+            ncfg.row_bytes = kNg3Rb;
+            nvme_ref.open_ng3_direct_nvme(ng3_ple_path, ncfg, nullptr);
+
+            const uint64_t tr = ram_big.nvme_store().total_rows();
+            std::mt19937_64 rng(20261221ULL);
+            std::uniform_int_distribution<uint64_t> dist(0, tr - 1);
+            std::vector<uint64_t> ids(256);
+            ids[0] = 0; ids[1] = 1; ids[2] = tr - 2; ids[3] = tr - 1;
+            for (size_t i = 4; i < ids.size(); ++i) ids[i] = dist(rng);
+            std::vector<uint8_t> d_ram(ids.size() * kNg3Rb), d_nvme(ids.size() * kNg3Rb);
+            ram_big.fetch_rows(ids.data(), static_cast<int>(ids.size()), d_ram.data());
+            nvme_ref.fetch_rows(ids.data(), static_cast<int>(ids.size()), d_nvme.data());
+            REQUIRE(std::memcmp(d_ram.data(), d_nvme.data(), d_ram.size()) == 0,
+                    "REAL 18.48 GiB RAM_RESIDENT_NG3 vs Direct-NVMe bit mismatch!");
+
+            // Measure T=1 (16 rows) and B-1=7 (112 rows) uniform random RAM lookup latency across full 18.48 GiB
+            for (int nr : {16, 112, 128}) {
+                std::vector<std::vector<uint64_t>> batches(500, std::vector<uint64_t>(static_cast<size_t>(nr)));
+                for (int it = 0; it < 500; ++it)
+                    for (int i = 0; i < nr; ++i) batches[static_cast<size_t>(it)][static_cast<size_t>(i)] = dist(rng);
+                std::vector<uint8_t> dst(static_cast<size_t>(nr) * kNg3Rb);
+                std::vector<double> us;
+                us.reserve(450);
+                for (int it = 0; it < 500; ++it) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    ram_big.fetch_rows(batches[static_cast<size_t>(it)].data(), nr, dst.data());
+                    auto t1 = std::chrono::steady_clock::now();
+                    if (it >= 50) us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+                }
+                const double p50 = percentile_us(us, 0.50);
+                const double p90 = percentile_us(us, 0.90);
+                std::printf("    REAL 18.48 GiB RAM-Resident rows=%3d | p50=%5.2f us (%.1f ns/row) | p90=%5.2f us\n",
+                            nr, p50, p50 * 1000.0 / nr, p90);
+                REQUIRE(p50 < 25.0, "RAM-resident lookup unexpectedly exceeded 25 us!");
+            }
+            std::printf("  [PASS] REAL 18.48 GiB --ple-cache-mb 20480 RAM_RESIDENT_NG3: 100%% bit-exact!\n");
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     uint64_t size_mb = 256;
     bool cpu_only = false;
+    bool bench_ram_resident = false;
     std::string ng3_ple_path;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--size-mb") == 0 && i + 1 < argc) {
@@ -1446,6 +1843,8 @@ int main(int argc, char** argv) {
             cpu_only = true;
         } else if (std::strcmp(argv[i], "--ng3-ple") == 0 && i + 1 < argc) {
             ng3_ple_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--bench-ram-resident") == 0) {
+            bench_ram_resident = true;
         }
     }
 
@@ -1457,7 +1856,7 @@ int main(int argc, char** argv) {
     TempFileGuard main_guard(make_temp_nvme_path("main"));
     TempFileGuard eof_guard(make_temp_nvme_path("unaligned_eof"));
 
-    std::printf("=== Phase 3 + Wave F1 Direct NVMe PLE Cache Unit Test & Microbench ===\n");
+    std::printf("=== Phase 3 + Wave F2 Direct NVMe & RAM-Resident PLE Cache Unit Test & Microbench ===\n");
     std::printf("Creating synthetic unbuffered file (%llu MiB) on C: NVMe: %s\n",
                 static_cast<unsigned long long>(size_mb), main_guard.path.c_str());
     const double write_ms = write_synthetic_nvme_file(main_guard.path, main_bytes, main_seed);
@@ -1477,8 +1876,12 @@ int main(int argc, char** argv) {
     run_suite6_microbench_and_ram_bound(main_guard.path, main_bytes, main_seed);
     run_suite7_async_prefetcher_and_prewarm(main_guard.path, main_bytes, main_seed);
     run_suite8_paired_lowlat_nvme_bench(main_guard.path, main_bytes, ng3_ple_path);
+    run_suite9_ram_resident_mode(
+        main_guard.path, main_bytes, main_seed,
+        eof_guard.path, eof_bytes, eof_seed,
+        ng3_ple_path, cpu_only, bench_ram_resident);
 
-    std::printf("\n[ALL PASS] Phase 3 + Wave F1 Direct NVMe PLE Cache: all %s suites passed!\n",
-                cpu_only ? "7 CPU" : "8");
+    std::printf("\n[ALL PASS] Phase 3 + Wave F2 Direct NVMe & RAM-Resident PLE Cache: all %s suites passed!\n",
+                cpu_only ? "8 CPU" : "9");
     return 0;
 }
