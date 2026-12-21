@@ -99,6 +99,8 @@ struct ServerConfig {
     int loop_depth = 1;
     bool loop_depth_explicit = false;
     std::string model_id_override;
+    std::string kv_cache_dir;
+    size_t kv_cache_max_gb = 32;
 };
 
 struct RunnerInfo {
@@ -145,6 +147,8 @@ public:
     virtual bool verify_graph_determinism(int steps, int replays, std::string& err_out) = 0;
     virtual void start_background_warmup() = 0;
     virtual void stop_background_warmup() = 0;
+    virtual size_t flush_prefix_cache_to_disk() { return 0; }
+    virtual size_t warm_prefix_cache_from_disk() { return 0; }
 };
 
 // RAII guard ensuring any background warmup thread is always cleanly stopped on scope exit (P2-3).

@@ -652,6 +652,12 @@ static void init_env_defaults(ServerConfig& cfg) {
     if (const std::string env_ct = get_env_str("OPTC_V3_ARCHB_CONF_THRESH"); !env_ct.empty()) {
         cfg.v3_archb_conf_thresh = (std::max)(0.0f, static_cast<float>(std::atof(env_ct.c_str())));
     }
+    if (const std::string env_kvd = get_env_str("OPTC_KV_CACHE_DIR"); !env_kvd.empty()) {
+        cfg.kv_cache_dir = env_kvd;
+    }
+    if (const std::string env_kvg = get_env_str("OPTC_KV_CACHE_MAX_GB"); !env_kvg.empty()) {
+        cfg.kv_cache_max_gb = static_cast<size_t>((std::max)(1ULL, static_cast<unsigned long long>(std::strtoull(env_kvg.c_str(), nullptr, 10))));
+    }
 }
 
 static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
@@ -805,6 +811,10 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
+        else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) cfg.kv_cache_dir = argv[++i];
+        else if (std::strcmp(argv[i], "--kv-cache-max-gb") == 0 && i + 1 < argc) {
+            cfg.kv_cache_max_gb = static_cast<size_t>((std::max)(1ULL, static_cast<unsigned long long>(std::strtoull(argv[++i], nullptr, 10))));
+        }
         else if (std::strcmp(argv[i], "--lsa-indexer") == 0) cfg.lsa_indexer_enabled = true;
         else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id_override = argv[++i];
         else if (std::strcmp(argv[i], "--smoke-self-test") == 0) cfg.smoke_test = true;
@@ -1023,9 +1033,7 @@ public:
         if (switch_thread_.joinable()) {
             switch_thread_.join();
         }
-        if (bundle_.runner) {
-            bundle_.runner->stop_background_warmup();
-        }
+        shutdown();
     }
 
     void bind_server(OptcHttpServer* srv) {
@@ -1063,6 +1071,33 @@ public:
         if (bundle_.runner) bundle_.runner->stop_background_warmup();
     }
 
+    size_t warm_from_disk() {
+        if (!bundle_.runner || bundle_.cfg.kv_cache_dir.empty()) return 0;
+        const size_t warmed = bundle_.runner->warm_prefix_cache_from_disk();
+        if (warmed > 0) {
+            printf("[PHYLOTIC] Warmed %zu prefix snapshot(s) from disk KV cache (%s)\n",
+                   warmed, bundle_.cfg.kv_cache_dir.c_str());
+        }
+        return warmed;
+    }
+
+    size_t flush_to_disk() {
+        if (!bundle_.runner || bundle_.cfg.kv_cache_dir.empty()) return 0;
+        const size_t flushed = bundle_.runner->flush_prefix_cache_to_disk();
+        if (flushed > 0) {
+            printf("[PHYLOTIC] Flushed %zu prefix snapshot(s) to disk KV cache (%s)\n",
+                   flushed, bundle_.cfg.kv_cache_dir.c_str());
+        }
+        return flushed;
+    }
+
+    void shutdown() {
+        stop_warmup();
+        if (!shutdown_flushed_.exchange(true)) {
+            (void)flush_to_disk();
+        }
+    }
+
 private:
     struct SwitchStatus {
         std::string state = "idle"; // idle | draining | unloading | loading | warming | ready | error
@@ -1084,6 +1119,7 @@ private:
     mutable std::mutex state_mu_;
     SwitchStatus status_;
     std::atomic<bool> in_progress_{false};
+    std::atomic<bool> shutdown_flushed_{false};
     std::thread switch_thread_;
 
     void hook_active_runner_to_server() {
@@ -1247,11 +1283,12 @@ private:
             set_status("draining", 10, "Draining in-flight requests...");
             std::unique_lock<std::mutex> gen_lk = srv_->acquire_gen_lock();
 
-            // 2. Stop old warmup, detach server callbacks, destroy old IModelRunner -> 100% GPU VRAM released!
-            set_status("unloading", 30, "Stopping warmup & releasing GPU VRAM...");
+            // 2. Stop old warmup, flush persistent disk KV snapshots, detach callbacks, destroy old IModelRunner -> 100% GPU VRAM released!
+            set_status("unloading", 30, "Stopping warmup, flushing disk KV cache & releasing GPU VRAM...");
             srv_->detach_runner_callbacks();
             if (bundle_.runner) {
                 bundle_.runner->stop_background_warmup();
+                (void)flush_to_disk();
                 bundle_.runner.reset();
             }
             bundle_.tok.reset();
@@ -1263,6 +1300,8 @@ private:
             ServerConfig next_cfg;
             next_cfg.host = bundle_.cfg.host;
             next_cfg.port = bundle_.cfg.port;
+            next_cfg.kv_cache_dir = bundle_.cfg.kv_cache_dir;
+            next_cfg.kv_cache_max_gb = bundle_.cfg.kv_cache_max_gb;
             next_cfg.model_path = target.full_path;
             next_cfg.drafter_path = target.drafter_path;
             if (!target.ple_path.empty()) {
@@ -1300,6 +1339,7 @@ private:
             }
             hook_active_runner_to_server();
             srv_->reset_telemetry();
+            (void)warm_from_disk();
             bundle_.runner->start_background_warmup();
 
             gen_lk.unlock();
@@ -1536,6 +1576,7 @@ int main(int argc, char** argv) {
         LoadedModelBundle initial = load_model_bundle(cfg);
         const RunnerInfo rinfo_copy = initial.rinfo;
         LiveModelManager mgr(std::move(initial), opts);
+        (void)mgr.warm_from_disk();
 
         GenerateFn gen_fn = [&mgr](const GenerateRequest& req, TokenCallback cb) -> GenerateStats {
             return mgr.generate(req, std::move(cb));
@@ -1559,7 +1600,7 @@ int main(int argc, char** argv) {
 
         struct WarmupStopGuard {
             LiveModelManager& m;
-            ~WarmupStopGuard() { m.stop_warmup(); }
+            ~WarmupStopGuard() { m.shutdown(); }
         } warmup_guard{mgr};
         mgr.start_warmup();
 

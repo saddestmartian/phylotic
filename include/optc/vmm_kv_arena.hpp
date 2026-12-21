@@ -1,0 +1,442 @@
+#pragma once
+// Phylotic Cross-Model CUDA VMM Lazy KV Arena (`vmm_kv_arena.hpp`)
+//
+// Reserves contiguous virtual address space up front for max context (e.g. 1M KV)
+// and lazily commits 2 MiB-aligned physical VRAM chunks on demand via `ensure_committed(bytes)`.
+//
+// ZERO STATIC `nvcuda.dll` IMPORT CONTRACT:
+//   All CUDA Driver VMM functions (`cuMemGetAllocationGranularity`, `cuMemAddressReserve`,
+//   `cuMemCreate`, `cuMemMap`, `cuMemSetAccess`, `cuMemUnmap`, `cuMemRelease`, `cuMemAddressFree`)
+//   are resolved strictly dynamically via `cudaGetDriverEntryPointByVersion(...)`, with a dynamic
+//   `LoadLibraryA("nvcuda.dll")` / `dlopen("libcuda.so.1")` fallback ONLY if needed.
+//   Never links `cuda.lib` (`CUDA::cuda_driver`), keeping `dumpbin /dependents` strictly clean
+//   (`WS2_32.dll + KERNEL32.dll` ONLY!).
+//
+// Gracefully falls back to `cudaMalloc` when VMM is unsupported on a device/driver,
+// and releases 100% of physical handles + virtual address ranges on destruction (zero VRAM leak
+// across live Cockpit model hot-swaps).
+
+#include <cuda.h>
+#include <cuda_runtime.h>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace optc {
+
+namespace detail {
+
+struct VmmDriverApi {
+    using FnDevGetAttr     = CUresult(CUDAAPI*)(int*, CUdevice_attribute, CUdevice);
+    using FnGetGranularity = CUresult(CUDAAPI*)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    using FnAddressReserve = CUresult(CUDAAPI*)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+    using FnAddressFree    = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+    using FnMemCreate      = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
+    using FnMemRelease     = CUresult(CUDAAPI*)(CUmemGenericAllocationHandle);
+    using FnMemMap         = CUresult(CUDAAPI*)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+    using FnMemUnmap       = CUresult(CUDAAPI*)(CUdeviceptr, size_t);
+    using FnMemSetAccess   = CUresult(CUDAAPI*)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+
+    FnDevGetAttr     p_cuDeviceGetAttribute          = nullptr;
+    FnGetGranularity p_cuMemGetAllocationGranularity = nullptr;
+    FnAddressReserve p_cuMemAddressReserve           = nullptr;
+    FnAddressFree    p_cuMemAddressFree              = nullptr;
+    FnMemCreate      p_cuMemCreate                   = nullptr;
+    FnMemRelease     p_cuMemRelease                  = nullptr;
+    FnMemMap         p_cuMemMap                      = nullptr;
+    FnMemUnmap       p_cuMemUnmap                    = nullptr;
+    FnMemSetAccess   p_cuMemSetAccess                = nullptr;
+
+    bool loaded = false;
+    bool used_dynlib_fallback = false;
+
+    static const VmmDriverApi& instance() {
+        static VmmDriverApi api = load_once();
+        return api;
+    }
+
+private:
+    static void* resolve_via_cudart(const char* sym) noexcept {
+        void* fn = nullptr;
+        cudaDriverEntryPointQueryResult qres = cudaDriverEntryPointSymbolNotFound;
+        // Prefer CUDA 12.0+ ABI entry point; fall back to 11.0 (VMM introduced in CUDA 10.2)
+        cudaError_t err = cudaGetDriverEntryPointByVersion(sym, &fn, 12000u, cudaEnableDefault, &qres);
+        if (err == cudaSuccess && qres == cudaDriverEntryPointSuccess && fn != nullptr) {
+            return fn;
+        }
+        fn = nullptr;
+        qres = cudaDriverEntryPointSymbolNotFound;
+        err = cudaGetDriverEntryPointByVersion(sym, &fn, 11000u, cudaEnableDefault, &qres);
+        if (err == cudaSuccess && qres == cudaDriverEntryPointSuccess && fn != nullptr) {
+            return fn;
+        }
+        return nullptr;
+    }
+
+    static void* resolve_via_dynlib(const char* sym) noexcept {
+#ifdef _WIN32
+        static HMODULE mod = LoadLibraryA("nvcuda.dll");
+        if (!mod) return nullptr;
+        return reinterpret_cast<void*>(GetProcAddress(mod, sym));
+#else
+        static void* mod = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+        if (!mod) return nullptr;
+        return dlsym(mod, sym);
+#endif
+    }
+
+    template <typename FnT>
+    static bool bind_sym(const char* sym, FnT& out, bool& used_fallback) noexcept {
+        void* p = resolve_via_cudart(sym);
+        if (!p) {
+            p = resolve_via_dynlib(sym);
+            if (p) used_fallback = true;
+        }
+        out = reinterpret_cast<FnT>(p);
+        return (out != nullptr);
+    }
+
+    static VmmDriverApi load_once() noexcept {
+        VmmDriverApi api;
+        bool ok = true;
+        (void)bind_sym("cuDeviceGetAttribute",         api.p_cuDeviceGetAttribute,          api.used_dynlib_fallback);
+        ok = bind_sym("cuMemGetAllocationGranularity", api.p_cuMemGetAllocationGranularity, api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemAddressReserve",           api.p_cuMemAddressReserve,           api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemAddressFree",              api.p_cuMemAddressFree,              api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemCreate",                   api.p_cuMemCreate,                   api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemRelease",                  api.p_cuMemRelease,                  api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemMap",                      api.p_cuMemMap,                      api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemUnmap",                    api.p_cuMemUnmap,                    api.used_dynlib_fallback) && ok;
+        ok = bind_sym("cuMemSetAccess",                api.p_cuMemSetAccess,                api.used_dynlib_fallback) && ok;
+        api.loaded = ok;
+        return api;
+    }
+};
+
+} // namespace detail
+
+class VmmLazyKvArena {
+public:
+    static constexpr size_t kDefaultChunkBytes = 2ULL * 1024ULL * 1024ULL; // 2 MiB alignment
+
+    VmmLazyKvArena() = default;
+
+    ~VmmLazyKvArena() {
+        reset();
+    }
+
+    VmmLazyKvArena(const VmmLazyKvArena&) = delete;
+    VmmLazyKvArena& operator=(const VmmLazyKvArena&) = delete;
+
+    VmmLazyKvArena(VmmLazyKvArena&& other) noexcept {
+        move_from(std::move(other));
+    }
+
+    VmmLazyKvArena& operator=(VmmLazyKvArena&& other) noexcept {
+        if (this != &other) {
+            reset();
+            move_from(std::move(other));
+        }
+        return *this;
+    }
+
+    // Reserve `reserve_bytes` of contiguous device virtual address space.
+    // On VMM-capable devices, ZERO physical VRAM is committed until `ensure_committed(bytes)`.
+    // On unsupported devices/drivers (or when `force_cuda_malloc_fallback == true`), falls back
+    // gracefully to `cudaMalloc(reserve_bytes)`.
+    bool reserve(
+        size_t reserve_bytes,
+        int device = -1,
+        bool force_cuda_malloc_fallback = false,
+        size_t min_chunk_bytes = kDefaultChunkBytes
+    ) {
+        reset();
+        last_error_.clear();
+
+        if (reserve_bytes == 0) {
+            last_error_ = "reserve_bytes must be > 0";
+            return false;
+        }
+
+        int dev = device;
+        if (dev < 0) {
+            cudaError_t ce = cudaGetDevice(&dev);
+            if (ce != cudaSuccess) {
+                last_error_ = std::string("cudaGetDevice failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        } else {
+            cudaError_t ce = cudaSetDevice(dev);
+            if (ce != cudaSuccess) {
+                last_error_ = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        // Ensure CUDA primary context is initialized for `dev` before invoking Driver VMM APIs
+        if (cudaError_t ce = cudaFree(nullptr); ce != cudaSuccess) {
+            last_error_ = std::string("cudaFree(0) context init failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        device_ = dev;
+
+        const auto& api = detail::VmmDriverApi::instance();
+        bool can_vmm = !force_cuda_malloc_fallback && api.loaded;
+        if (can_vmm && api.p_cuDeviceGetAttribute) {
+            int vmm_supported = 0;
+            CUresult cr = api.p_cuDeviceGetAttribute(
+                &vmm_supported, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, static_cast<CUdevice>(dev));
+            if (cr != CUDA_SUCCESS || vmm_supported == 0) {
+                can_vmm = false;
+            }
+        }
+
+        if (can_vmm) {
+            CUmemAllocationProp prop{};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = dev;
+
+            size_t min_gran = 0;
+            CUresult cr = api.p_cuMemGetAllocationGranularity(&min_gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+            if (cr == CUDA_SUCCESS && min_gran > 0) {
+                const size_t wanted_chunk = (std::max)(min_chunk_bytes, min_gran);
+                const size_t chunk = align_up(wanted_chunk, min_gran);
+                const size_t aligned_reserve = align_up(reserve_bytes, chunk);
+
+                CUdeviceptr va = 0;
+                cr = api.p_cuMemAddressReserve(&va, aligned_reserve, chunk, 0, 0);
+                if (cr == CUDA_SUCCESS && va != 0) {
+                    va_base_        = va;
+                    reserved_bytes_ = aligned_reserve;
+                    committed_bytes_ = 0;
+                    granularity_    = chunk;
+                    hw_granularity_ = min_gran;
+                    using_vmm_      = true;
+                    return true;
+                }
+                last_error_ = "cuMemAddressReserve failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+            } else {
+                last_error_ = "cuMemGetAllocationGranularity failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+            }
+            // Fall through to cudaMalloc fallback if VMM reserve was rejected by driver
+        }
+
+        // Graceful cudaMalloc fallback
+        void* ptr = nullptr;
+        cudaError_t ce = cudaMalloc(&ptr, reserve_bytes);
+        if (ce != cudaSuccess || !ptr) {
+            last_error_ = std::string("cudaMalloc fallback failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        fallback_ptr_    = ptr;
+        reserved_bytes_  = reserve_bytes;
+        committed_bytes_ = reserve_bytes;
+        granularity_     = kDefaultChunkBytes;
+        hw_granularity_  = kDefaultChunkBytes;
+        using_vmm_       = false;
+        return true;
+    }
+
+    // Lazily commits 2 MiB-aligned physical VRAM so `[0, needed_bytes)` is mapped read/write on device.
+    // Fast-path O(1) no-op when `needed_bytes <= committed_bytes_`.
+    bool ensure_committed(size_t needed_bytes) {
+        if (!is_valid()) {
+            last_error_ = "VmmLazyKvArena not reserved";
+            return false;
+        }
+        if (needed_bytes <= committed_bytes_) {
+            return true;
+        }
+        if (needed_bytes > reserved_bytes_) {
+            last_error_ = "ensure_committed(" + std::to_string(needed_bytes) +
+                          ") exceeds reserved_bytes(" + std::to_string(reserved_bytes_) + ")";
+            return false;
+        }
+        if (!using_vmm_) {
+            // In cudaMalloc fallback, full reserved range is already backed
+            return true;
+        }
+
+        const auto& api = detail::VmmDriverApi::instance();
+        const size_t target = (std::min)(reserved_bytes_, align_up(needed_bytes, granularity_));
+        if (target <= committed_bytes_) {
+            return true;
+        }
+
+        const size_t delta = target - committed_bytes_;
+        const size_t seg_offset = committed_bytes_;
+
+        CUmemAllocationProp prop{};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device_;
+
+        CUmemGenericAllocationHandle handle = 0;
+        CUresult cr = api.p_cuMemCreate(&handle, delta, &prop, 0);
+        if (cr != CUDA_SUCCESS) {
+            last_error_ = "cuMemCreate(" + std::to_string(delta) + " B) failed (CUresult=" +
+                          std::to_string(static_cast<int>(cr)) + ")";
+            return false;
+        }
+
+        const CUdeviceptr map_va = va_base_ + static_cast<CUdeviceptr>(seg_offset);
+        cr = api.p_cuMemMap(map_va, delta, 0, handle, 0);
+        if (cr != CUDA_SUCCESS) {
+            (void)api.p_cuMemRelease(handle);
+            last_error_ = "cuMemMap failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+            return false;
+        }
+
+        CUmemAccessDesc access{};
+        access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        access.location.id   = device_;
+        access.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        cr = api.p_cuMemSetAccess(map_va, delta, &access, 1);
+        if (cr != CUDA_SUCCESS) {
+            (void)api.p_cuMemUnmap(map_va, delta);
+            (void)api.p_cuMemRelease(handle);
+            last_error_ = "cuMemSetAccess failed (CUresult=" + std::to_string(static_cast<int>(cr)) + ")";
+            return false;
+        }
+
+        segments_.push_back(Segment{seg_offset, delta, handle});
+        committed_bytes_ = target;
+        return true;
+    }
+
+    // Optional shrink helper: unmaps & releases whole trailing physical segments strictly above `keep_bytes`.
+    // Caller must synchronize GPU streams touching trimmed memory before calling `trim_to`.
+    bool trim_to(size_t keep_bytes) {
+        if (!is_valid() || !using_vmm_) return true;
+        const auto& api = detail::VmmDriverApi::instance();
+        const size_t aligned_keep = align_up(keep_bytes, granularity_);
+        while (!segments_.empty() && segments_.back().offset >= aligned_keep) {
+            const Segment seg = segments_.back();
+            segments_.pop_back();
+            (void)api.p_cuMemUnmap(va_base_ + static_cast<CUdeviceptr>(seg.offset), seg.size);
+            (void)api.p_cuMemRelease(seg.handle);
+            committed_bytes_ = seg.offset;
+        }
+        return true;
+    }
+
+    // Releases 100% of physical handles + virtual address space (or fallback cudaFree).
+    void reset() noexcept {
+        if (using_vmm_) {
+            const auto& api = detail::VmmDriverApi::instance();
+            if (api.loaded && va_base_ != 0) {
+                for (auto it = segments_.rbegin(); it != segments_.rend(); ++it) {
+                    (void)api.p_cuMemUnmap(va_base_ + static_cast<CUdeviceptr>(it->offset), it->size);
+                    (void)api.p_cuMemRelease(it->handle);
+                }
+                segments_.clear();
+                (void)api.p_cuMemAddressFree(va_base_, reserved_bytes_);
+            }
+            va_base_ = 0;
+        } else if (fallback_ptr_ != nullptr) {
+            (void)cudaFree(fallback_ptr_);
+            fallback_ptr_ = nullptr;
+        }
+        segments_.clear();
+        reserved_bytes_  = 0;
+        committed_bytes_ = 0;
+        granularity_     = 0;
+        hw_granularity_  = 0;
+        using_vmm_       = false;
+        device_          = -1;
+    }
+
+    void* data() const noexcept {
+        if (using_vmm_) return reinterpret_cast<void*>(static_cast<uintptr_t>(va_base_));
+        return fallback_ptr_;
+    }
+
+    template <typename T>
+    T* data_as() const noexcept {
+        return reinterpret_cast<T*>(data());
+    }
+
+    size_t committed_bytes() const noexcept   { return committed_bytes_; }
+    size_t reserved_bytes() const noexcept    { return reserved_bytes_; }
+    size_t granularity_bytes() const noexcept { return granularity_; }
+    size_t hw_granularity_bytes() const noexcept { return hw_granularity_; }
+    size_t segment_count() const noexcept     { return segments_.size(); }
+    int    device() const noexcept            { return device_; }
+    bool   is_vmm_active() const noexcept     { return using_vmm_; }
+    bool   is_valid() const noexcept          { return using_vmm_ ? (va_base_ != 0) : (fallback_ptr_ != nullptr); }
+    const std::string& last_error() const noexcept { return last_error_; }
+
+    static bool driver_vmm_symbols_loaded() noexcept {
+        return detail::VmmDriverApi::instance().loaded;
+    }
+
+    static bool used_dynlib_fallback() noexcept {
+        return detail::VmmDriverApi::instance().used_dynlib_fallback;
+    }
+
+private:
+    struct Segment {
+        size_t offset = 0;
+        size_t size   = 0;
+        CUmemGenericAllocationHandle handle = 0;
+    };
+
+    static inline size_t align_up(size_t value, size_t alignment) noexcept {
+        if (alignment <= 1) return value;
+        const size_t rem = value % alignment;
+        return rem == 0 ? value : (value + (alignment - rem));
+    }
+
+    void move_from(VmmLazyKvArena&& other) noexcept {
+        va_base_         = other.va_base_;
+        fallback_ptr_    = other.fallback_ptr_;
+        reserved_bytes_  = other.reserved_bytes_;
+        committed_bytes_ = other.committed_bytes_;
+        granularity_     = other.granularity_;
+        hw_granularity_  = other.hw_granularity_;
+        device_          = other.device_;
+        using_vmm_       = other.using_vmm_;
+        segments_        = std::move(other.segments_);
+        last_error_      = std::move(other.last_error_);
+
+        other.va_base_         = 0;
+        other.fallback_ptr_    = nullptr;
+        other.reserved_bytes_  = 0;
+        other.committed_bytes_ = 0;
+        other.granularity_     = 0;
+        other.hw_granularity_  = 0;
+        other.device_          = -1;
+        other.using_vmm_       = false;
+        other.segments_.clear();
+    }
+
+    CUdeviceptr va_base_         = 0;
+    void*       fallback_ptr_    = nullptr;
+    size_t      reserved_bytes_  = 0;
+    size_t      committed_bytes_ = 0;
+    size_t      granularity_     = 0;
+    size_t      hw_granularity_  = 0;
+    int         device_          = -1;
+    bool        using_vmm_       = false;
+    std::vector<Segment> segments_;
+    std::string last_error_;
+};
+
+} // namespace optc
