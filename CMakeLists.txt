@@ -441,6 +441,9 @@ if(PHYLOTIC_BUILD_TESTS)
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(py_check_ptxas_gate_selftest PROPERTIES LABELS "inner;core;cpu")
+
+        phylotic_add_cpu_test(test_bayesian_spec_controller tests/test_bayesian_spec_controller.cpp inner core)
+        phylotic_add_cpu_test(test_disk_kv_cache tests/test_disk_kv_cache.cpp inner core)
     endif()
 
     if(_scope_core OR _scope_nano)
@@ -602,6 +605,9 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_m4_prefill_nvfp4 tests/test_m4_prefill_nvfp4.cu outer muse)
         phylotic_add_cuda_test(test_muse_wave_m5_swa_tree tests/test_muse_wave_m5_swa_tree.cu outer muse)
         phylotic_add_cuda_test(test_muse_wave_m5_global_tree tests/test_muse_wave_m5_global_tree.cu outer muse)
+        phylotic_add_cuda_test(test_nvfp4_prmt_codec tests/test_nvfp4_prmt_codec.cu inner muse)
+        phylotic_add_cuda_test(test_nvfp4_tma_m6 tests/test_nvfp4_tma_m6.cu outer muse)
+        phylotic_add_cuda_test(test_muse_nvfp4_kv tests/test_muse_nvfp4_kv.cu outer muse)
     endif()
 
     if(_scope_nano)
@@ -617,6 +623,7 @@ if(PHYLOTIC_BUILD_TESTS)
 
     if(_scope_core)
         phylotic_add_cuda_test(test_sampler_minp_z5 tests/test_sampler_minp_z5.cu outer core)
+        phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)
     endif()
 
     # =========================================================================

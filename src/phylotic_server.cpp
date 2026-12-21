@@ -8,6 +8,7 @@
 // Usage:
 //   phylotic-server --model <path.jane> [--drafter <drafter.jane>] [--models-dir <dir>]
 //                   [--model-preset <qwen4|muse-glimmer|mistral5-nano|flash-next>] [--24gb]
+//                   [--kv-mode <bf16|k8v8|k4v4|nvfp4>] [--nvfp4-kv] [--kv-cache-dir <dir>]
 //                   [--tokenizer <tokenizer.json>] --host 127.0.0.1 --port 8099
 //   phylotic-server --smoke-self-test [--model <mini_m8.jane>] [--drafter <drafter.jane>] [--sam] --tokenizer <tokenizer.json>
 
@@ -199,6 +200,7 @@ struct ServerCliOptions {
     bool explicit_prefill_chunk = false;
     bool explicit_kv_mode = false;
     bool explicit_sam = false;
+    bool show_help = false;
 };
 
 struct CatalogEntry {
@@ -660,11 +662,57 @@ static void init_env_defaults(ServerConfig& cfg) {
     }
 }
 
+static void print_cli_usage(const char* prog) {
+    const char* exe = (prog && *prog) ? prog : "phylotic-server";
+    printf(
+        "Phylotic Unified Inference Server\n"
+        "Usage:\n"
+        "  %s --model <path.jane> [options]\n"
+        "  %s --model-preset <qwen4|muse-glimmer|mistral5-nano|flash-next> [--models-dir <dir>] [options]\n"
+        "  %s --smoke-self-test [--model <mini.jane>] [--drafter <drafter.jane>] --tokenizer <tokenizer.json>\n"
+        "\n"
+        "Core Options:\n"
+        "  --model <path.jane>            Path to packed .jane model container\n"
+        "  --model-preset <name>          Auto-discover preset (qwen4|muse-glimmer|mistral5-nano|flash-next)\n"
+        "  --models-dir <dir>             Directory scanned for model catalog & preset auto-discovery\n"
+        "  --preset <32gb|1m|24gb>        Memory/context preset tier (alias: --24gb)\n"
+        "  --drafter <path.jane>          Speculative drafter container (DMTP / Tree-DFlash2)\n"
+        "  --ple-file <path.ple>          Direct NVMe PLE table (Flash-Next)\n"
+        "  --ple-df11 <path.bin>          DF11 compressed PLE table (Qwen4)\n"
+        "  --tokenizer <path.json>        Tokenizer JSON (tokenizer.json / tekken.json)\n"
+        "  --host <addr>                  Bind address (default: 127.0.0.1)\n"
+        "  --port <port>                  Bind port (default: 8099)\n"
+        "  --max-ctx <tokens>             Override maximum context length\n"
+        "  --prefill-chunk <tokens>       Override prefill chunk size\n"
+        "\n"
+        "KV Cache Options:\n"
+        "  --kv-mode <bf16|k8v8|k4v4|nvfp4>\n"
+        "                                 Select KV cache storage mode (mutually exclusive)\n"
+        "  --nvfp4-kv                     Enable QAT-exact block-16 NVFP4 global KV cache (shorthand for --kv-mode nvfp4)\n"
+        "  --k8v8-only-kv                 Enable K8V8-only KV cache (no BF16 pages)\n"
+        "  --no-k8v8-only-kv              Disable automatic K8V8-only KV promotion\n"
+        "  --k4v4-only-kv                 Enable 100%% GPU-resident K4V4 KV cache\n"
+        "  --cold-kv                      Enable K8V8 Cold-KV paging (--cold-kv-blocks <N>)\n"
+        "  --kv-cache-dir <dir>           Persistent NVMe disk prefix KV cache directory (env: OPTC_KV_CACHE_DIR)\n"
+        "  --kv-cache-max-gb <GB>         Persistent disk KV cache byte cap in GiB (default: 32)\n"
+        "\n"
+        "Speculation & Self-Test:\n"
+        "  --sam / --no-sam               Enable or disable Suffix Automaton speculative drafting (--sam-max-k <K>)\n"
+        "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
+        "  -h, --help                     Show this usage message and exit\n",
+        exe, exe, exe);
+}
+
 static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOptions& opts) {
     init_env_defaults(cfg);
 
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
+        if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            print_cli_usage(argc > 0 ? argv[0] : "phylotic-server");
+            opts.show_help = true;
+            return true;
+        }
+        else if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) cfg.model_path = argv[++i];
         else if (std::strcmp(argv[i], "--model-preset") == 0 && i + 1 < argc) opts.model_preset = normalize_preset_name(argv[++i]);
         else if (std::strcmp(argv[i], "--models-dir") == 0 && i + 1 < argc) opts.models_dir = argv[++i];
         else if (std::strcmp(argv[i], "--preset") == 0 && i + 1 < argc) opts.mem_preset = ascii_lower_str(argv[++i]);
@@ -809,6 +857,43 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { cfg.k8v8_only_kv = true; cfg.k8v8_only_explicit_off = false; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--nvfp4-kv") == 0) { cfg.nvfp4_kv = true; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--kv-mode") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode requires a value (bf16|k8v8|k4v4|nvfp4)\n");
+                return false;
+            }
+            const std::string kv_mode = ascii_lower_str(argv[++i]);
+            if (kv_mode == "bf16") {
+                cfg.nvfp4_kv = false;
+                cfg.k4v4_only_kv = false;
+                cfg.k8v8_only_kv = false;
+                cfg.k8v8_only_explicit_off = true;
+                opts.explicit_kv_mode = true;
+            } else if (kv_mode == "k8v8") {
+                cfg.nvfp4_kv = false;
+                cfg.k4v4_only_kv = false;
+                cfg.k8v8_only_kv = true;
+                cfg.k8v8_only_explicit_off = false;
+                opts.explicit_kv_mode = true;
+            } else if (kv_mode == "k4v4") {
+                cfg.nvfp4_kv = false;
+                cfg.k4v4_only_kv = true;
+                cfg.k8v8_only_kv = false;
+                cfg.k8v8_only_explicit_off = true;
+                opts.explicit_kv_mode = true;
+            } else if (kv_mode == "nvfp4" || kv_mode == "nvfp4-g16" || kv_mode == "nvfp4_g16") {
+                cfg.nvfp4_kv = true;
+                cfg.k4v4_only_kv = false;
+                cfg.k8v8_only_kv = false;
+                cfg.k8v8_only_explicit_off = true;
+                opts.explicit_kv_mode = true;
+            } else {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --kv-mode '%s' (expected bf16|k8v8|k4v4|nvfp4)\n",
+                        kv_mode.c_str());
+                return false;
+            }
+        }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) cfg.kv_cache_dir = argv[++i];
@@ -892,6 +977,14 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
 
     if (!cfg.ple_path.empty() && !cfg.ple_df11_path.empty()) {
         fprintf(stderr, "[OPTC-SERVER] Error: --ple-file and --ple-df11 are mutually exclusive\n");
+        return false;
+    }
+    if (cfg.nvfp4_kv && cfg.cold_kv_enabled) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8)\n");
+        return false;
+    }
+    if (cfg.nvfp4_kv && (cfg.k4v4_only_kv || cfg.k8v8_only_kv)) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv is mutually exclusive with --k4v4-only-kv and --k8v8-only-kv (use --kv-mode <bf16|k8v8|k4v4|nvfp4>)\n");
         return false;
     }
     if (cfg.k4v4_only_kv && cfg.cold_kv_enabled) {
@@ -1134,6 +1227,15 @@ private:
         bool active_timer = false;
     };
 
+    struct SwitchOverrides {
+        bool has_k4v4 = false;
+        bool k4v4_only_kv = false;
+        bool has_nvfp4 = false;
+        bool nvfp4_kv = false;
+        std::string kv_mode; // optional: "bf16" | "k8v8" | "k4v4" | "nvfp4"
+        int max_ctx = 0;
+    };
+
     LoadedModelBundle bundle_;
     ServerCliOptions opts_;
     OptcHttpServer* srv_ = nullptr;
@@ -1255,6 +1357,33 @@ private:
             return {404, "{\"error\":\"Requested model not found in catalog\"}"};
         }
 
+        // Optional per-switch overrides (e.g. kv_mode / nvfp4_kv / k4v4_only_kv / max_ctx)
+        SwitchOverrides ov;
+        if (const auto* v = root.get("k4v4_only_kv"); v && v->kind == JsonVal::JBool) {
+            ov.k4v4_only_kv = v->b;
+            ov.has_k4v4 = true;
+        }
+        if (const auto* v = root.get("nvfp4_kv"); v && v->kind == JsonVal::JBool) {
+            ov.nvfp4_kv = v->b;
+            ov.has_nvfp4 = true;
+        }
+        if (const auto* v = root.get("kv_mode"); v && v->kind == JsonVal::JStr && !v->str.empty()) {
+            const std::string km = ascii_lower_str(v->str);
+            if (km == "bf16" || km == "k8v8" || km == "k4v4") {
+                ov.kv_mode = km;
+            } else if (km == "nvfp4" || km == "nvfp4-g16" || km == "nvfp4_g16") {
+                ov.kv_mode = "nvfp4";
+            } else {
+                return {400, "{\"error\":\"Invalid 'kv_mode' (expected bf16|k8v8|k4v4|nvfp4)\"}"};
+            }
+        }
+        if (ov.kv_mode.empty() && ov.has_nvfp4 && ov.nvfp4_kv && ov.has_k4v4 && ov.k4v4_only_kv) {
+            return {400, "{\"error\":\"'nvfp4_kv' and 'k4v4_only_kv' are mutually exclusive\"}"};
+        }
+        if (const auto* v = root.get("max_ctx"); v && v->kind == JsonVal::JNum && v->num > 0) {
+            ov.max_ctx = static_cast<int>(v->num);
+        }
+
         bool expected = false;
         if (!in_progress_.compare_exchange_strong(expected, true)) {
             return {409, "{\"error\":\"Model switch already in progress\"}"};
@@ -1279,26 +1408,14 @@ private:
         }
         if (srv_) srv_->set_switching(true, "draining", 10);
 
-        // Optional per-switch overrides (e.g. k4v4_only_kv / max_ctx)
-        bool override_k4v4 = false;
-        bool has_override_k4v4 = false;
-        int override_max_ctx = 0;
-        if (const auto* v = root.get("k4v4_only_kv"); v && v->kind == JsonVal::JBool) {
-            override_k4v4 = v->b;
-            has_override_k4v4 = true;
-        }
-        if (const auto* v = root.get("max_ctx"); v && v->kind == JsonVal::JNum && v->num > 0) {
-            override_max_ctx = static_cast<int>(v->num);
-        }
-
-        switch_thread_ = std::thread([this, target, has_override_k4v4, override_k4v4, override_max_ctx]() {
-            execute_switch(target, has_override_k4v4, override_k4v4, override_max_ctx);
+        switch_thread_ = std::thread([this, target, ov]() {
+            execute_switch(target, ov);
         });
 
         return {202, build_switch_status_json()};
     }
 
-    void execute_switch(const CatalogEntry& target, bool has_override_k4v4, bool override_k4v4, int override_max_ctx) {
+    void execute_switch(const CatalogEntry& target, const SwitchOverrides& ov) {
         try {
             // 1. Drain in-flight requests cleanly via OptcHttpServer::gen_mu_
             set_status("draining", 10, "Draining in-flight requests...");
@@ -1336,16 +1453,60 @@ private:
             next_cfg.sam_enabled = true;
             next_cfg.sam_max_k = 63;
             next_cfg.sam_max_k_explicit = true;
-            if (has_override_k4v4) {
-                next_cfg.k4v4_only_kv = override_k4v4;
+            if (!ov.kv_mode.empty()) {
+                if (ov.kv_mode == "bf16") {
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.k4v4_only_kv = false;
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                } else if (ov.kv_mode == "k8v8") {
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.k4v4_only_kv = false;
+                    next_cfg.k8v8_only_kv = true;
+                    next_cfg.k8v8_only_explicit_off = false;
+                } else if (ov.kv_mode == "k4v4") {
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.k4v4_only_kv = true;
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                } else if (ov.kv_mode == "nvfp4") {
+                    next_cfg.nvfp4_kv = true;
+                    next_cfg.k4v4_only_kv = false;
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                }
+            } else if (ov.has_nvfp4 || ov.has_k4v4) {
+                if (ov.has_nvfp4 && ov.nvfp4_kv) {
+                    next_cfg.nvfp4_kv = true;
+                    next_cfg.k4v4_only_kv = false;
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                } else if (ov.has_k4v4) {
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.k4v4_only_kv = ov.k4v4_only_kv;
+                    if (ov.k4v4_only_kv) {
+                        next_cfg.k8v8_only_kv = false;
+                        next_cfg.k8v8_only_explicit_off = true;
+                    }
+                } else {
+                    next_cfg.nvfp4_kv = false;
+                    if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
+                        next_cfg.k4v4_only_kv = true;
+                    }
+                }
+            } else if (bundle_.cfg.nvfp4_kv) {
+                next_cfg.nvfp4_kv = true;
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
             } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
                 next_cfg.k4v4_only_kv = true;
             }
             if (opts_.mem_preset == "24gb") {
                 next_cfg.prefill_chunk_override = 4096;
             }
-            if (override_max_ctx > 0) {
-                next_cfg.max_ctx_override = override_max_ctx;
+            if (ov.max_ctx > 0) {
+                next_cfg.max_ctx_override = ov.max_ctx;
             } else if (target.default_max_ctx > 0) {
                 next_cfg.max_ctx_override = target.default_max_ctx;
             }
@@ -1591,6 +1752,9 @@ int main(int argc, char** argv) {
     ServerCliOptions opts;
     if (!parse_cli_args(argc, argv, cfg, opts)) {
         return 1;
+    }
+    if (opts.show_help) {
+        return 0;
     }
 
     try {
