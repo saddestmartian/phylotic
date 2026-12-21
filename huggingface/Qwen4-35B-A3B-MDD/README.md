@@ -15,7 +15,7 @@ tags:
 
 # Qwen4-35B-A3B-MDD (`.jane` Package for Phylotic)
 
-**`Qwen4-35B-A3B-MDD`** (*Molecular Detachment Device* — a nod to the Enderverse M.D. Device, pairing with **[Phylotic](https://github.com/saddestmartian/phylotic)**'s ansible-web engine) is a Blackwell (`sm_120a`) single-GPU runtime bundle — combining mixed-precision **NVFP4 + FP8** weights, bit-exact lossless **DFloat11** per-layer embeddings, **`512K K8V8` (default lossless) / `768K–1M` & `24 GB` `K4V4`** KV management, and our custom on-policy **[`5L DMTP B=16`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP)** exact speculative drafter (`TVD=0`).
+**`Qwen4-35B-A3B-MDD`** (for **[Phylotic](https://github.com/saddestmartian/phylotic)**) is a Blackwell (`sm_120a`) single-GPU runtime bundle — combining mixed-precision **NVFP4 + FP8** weights, bit-exact lossless **DFloat11** per-layer embeddings, **`512K K8V8` (default lossless) / `768K–1M` & `24 GB` `K4V4 + Rolling FP16 Tail`** KV management, and our custom on-policy **[`5L DMTP B=16`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP)** exact speculative drafter (`TVD=0`).
 
 > **Base Model Provenance:** Target transformer weights are packed in `NVFP4 + FP8` from **`Qwen4-35B-A3B-Abliterated-v3`** (Apache-2.0, derived from `Qwen/Qwen4-35B-A3B`); the `.jane` zero-repack container, lossless `DF11` PLE table, and on-policy `5L DMTP B=16` speculative drafters are original Phylotic release artifacts.
 
