@@ -122,6 +122,11 @@ DEFAULT_DYNAMIC_SMEM_BUDGETS: dict[str, dict[str, Any]] = {
         "max_bytes": 55296,
         "notes": "Wave M4-1a 8B-scale fallback NVFP4 prefill TC BM64xBN256xBK128 2-stage (54.0 KiB)",
     },
+    "nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel": {
+        "file": "kernels/nvfp4_tma_prefill_m6.cuh",
+        "max_bytes": 98432,
+        "notes": "Wave M6-1 warp-specialized 2D TMA 1-term NVFP4 MLP prefill BM256xBN128xBK128 3-stage data + 2-stage 32B scale (96.125 KiB)",
+    },
     "qsa_flash_dense_k4v4_bm_kernel": {
         "file": "kernels/qsa_k4v4.cuh",
         "max_bytes": 73728,

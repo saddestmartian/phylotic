@@ -43,15 +43,15 @@
 namespace optc {
 namespace {
 
-// Salvage #2 (`OPTC_MUSE_PREFILL_CHUNK`, default 1024): fills full `kGroupM=8` L2 waves on
-// `BM64` NVFP4 TC prefill and cuts 4K weight-read passes from 17x -> 5x (bounded by `max_ctx_` & VRAM cap!).
+// Wave M6-1 (`OPTC_MUSE_PREFILL_CHUNK`, default 4096, auto-shrinks 4096->2048->1024->512->256 under tight VRAM):
+// fills full BM=256 2D TMA L2 waves and amortizes weight reads across 4096 tokens (bounded by `max_ctx_` & VRAM cap!).
 inline int optc_muse_prefill_chunk_default() noexcept {
     static const int val = []() -> int {
         const char* v = std::getenv("OPTC_MUSE_PREFILL_CHUNK");
-        if (!v || !*v) return 1024;
+        if (!v || !*v) return 4096;
         const int parsed = std::atoi(v);
         if (parsed < 32) return 32;
-        if (parsed > 1024) return 1024;
+        if (parsed > 4096) return 4096;
         return parsed;
     }();
     return val;
@@ -778,6 +778,7 @@ public:
 
         OPTC_CK(cudaGetDeviceProperties(&prop_, 0));
         dense_launch::ensure_m4_smem_configured();
+        dense_launch::ensure_m6_smem_configured();
         OPTC_CK(cudaStreamCreateWithFlags(&st_main_,   cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_aux_,    cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
@@ -886,7 +887,7 @@ public:
             ? cfg_.prefill_chunk_override
             : optc_muse_prefill_chunk_default();
         if (max_prefill_chunk_ < 32) max_prefill_chunk_ = 32;
-        if (max_prefill_chunk_ > 1024) max_prefill_chunk_ = 1024;
+        if (max_prefill_chunk_ > 4096) max_prefill_chunk_ = 4096;
         if (max_prefill_chunk_ > max_ctx_) max_prefill_chunk_ = max_ctx_;
 
         // Exact weights bytes (including possible BF16 -> FP32 norm promotion)
@@ -3313,7 +3314,8 @@ private:
         const size_t C_qkvg = shape_.attn_output_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
         const int max_sk_n = static_cast<int>(std::min<size_t>(8704ULL, std::max<size_t>(static_cast<size_t>(shape_.hidden_size), C_qkvg)));
         const size_t m4_bytes = dense_launch::nvfp4_prefill_m4_scratch_bytes(max_T, static_cast<int>(K_max), max_sk_n);
-        return std::max(m2_bytes, m4_bytes);
+        const size_t m6_bytes = dense_launch::nvfp4_tma_m6_scratch_bytes(max_T, static_cast<int>(K_max));
+        return std::max(m2_bytes, std::max(m4_bytes, m6_bytes));
     }
 
     size_t max_spec_batch_tokens() const noexcept {
@@ -4048,7 +4050,8 @@ private:
 
     void run_linear(
         const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T,
-        bool x_is_prequantized = false, cudaStream_t stream = nullptr
+        bool x_is_prequantized = false, cudaStream_t stream = nullptr,
+        bool is_mlp_1term = false
     ) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         if (W.is_nvfp4()) {
@@ -4060,7 +4063,7 @@ private:
                 use_m2_sk ? d_splitk_done_ctr_ : nullptr,
                 /*bf16_act_prefill=*/true,
                 prequant_scratch_, prequant_scratch_bytes_,
-                x_is_prequantized);
+                x_is_prequantized, is_mlp_1term);
         } else {
             dense_launch::launch_bf16_dense_linear(X, W.bf16, Y, T, W.N, W.K, st);
         }
@@ -4191,6 +4194,16 @@ private:
                    ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
                    (prequant_scratch_bytes_ >= dense_launch::nvfp4_prefill_m4_prequant_only_bytes(T, K_in));
         };
+        // Wave M6-1 QAT-native 1-term W4A4 TMA eligibility (ONLY MLP gate_up & down_proj; attn/lm_head stay 2-term!)
+        const bool m6_1t_base = (!is_tree_verify) && (T > 16) && (prequant_scratch_ != nullptr) &&
+                                dense_launch::optc_use_muse_prefill_m6_1t();
+        auto can_use_fused_pq_m6_1t = [&](const DenseLinearView& W, int K_in) -> bool {
+            return m6_1t_base && dense_launch::optc_use_muse_fused_prequant() &&
+                   W.is_nvfp4() && K_in >= 128 && ((K_in & 127) == 0) &&
+                   ((reinterpret_cast<uintptr_t>(W.q4) & 15u) == 0u) &&
+                   ((reinterpret_cast<uintptr_t>(W.s1) &  7u) == 0u) &&
+                   (prequant_scratch_bytes_ >= dense_launch::nvfp4_tma_m6_scratch_bytes(T, K_in));
+        };
         bool x_prequant_ready = false;
 
         // Precompute Global NoPE tree params once outside loop
@@ -4309,9 +4322,15 @@ private:
 
             run_linear(d_attn_out_, L.o_proj, d_sub_out_, T, false, st);
 
-            // Fused post_attention_layernorm + residual add + pre_feedforward_layernorm (+ M4-1b direct prequant)
+            // Fused post_attention_layernorm + residual add + pre_feedforward_layernorm (+ M6-1 1T or M4-1b 2T prequant)
             bool gu_pq = false;
-            if (can_use_fused_pq(L.gate_up, H)) {
+            const bool gu_is_1t = m6_1t_base && L.gate_up.is_nvfp4();
+            if (can_use_fused_pq_m6_1t(L.gate_up, H)) {
+                gu_pq = dense_launch::launch_post_norm_res_pre_norm_prequant_1t_m6(
+                    d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, /*X_next=*/nullptr,
+                    T, H, post_norm_eps_, rms_norm_eps_,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else if (!gu_is_1t && can_use_fused_pq(L.gate_up, H)) {
                 gu_pq = dense_launch::launch_post_norm_res_pre_norm_prequant_m4(
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, /*X_next=*/nullptr,
                     T, H, post_norm_eps_, rms_norm_eps_,
@@ -4322,18 +4341,23 @@ private:
                     T, H, post_norm_eps_, rms_norm_eps_, st);
             }
 
-            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st);
+            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st, /*is_mlp_1term=*/gu_is_1t);
 
-            // Fused SwiGLU (+ M4-1b direct prequant)
+            // Fused SwiGLU (+ M6-1 1T or M4-1b 2T prequant)
             bool down_pq = false;
-            if (can_use_fused_pq(L.down_proj, I)) {
+            const bool down_is_1t = m6_1t_base && L.down_proj.is_nvfp4();
+            if (can_use_fused_pq_m6_1t(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_1t_m6(
+                    d_gate_up_, /*out=*/nullptr, T, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else if (!down_is_1t && can_use_fused_pq(L.down_proj, I)) {
                 down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
                     d_gate_up_, /*out=*/nullptr, T, I,
                     prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
             } else {
                 dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st);
             }
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq, st);
+            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq, st, /*is_mlp_1term=*/down_is_1t);
 
             // Fused post_feedforward_layernorm + residual add + next input_norm (or final_norm!) + strided tap write
             const float* next_pre_w = (i + 1 < shape_.n_layers)

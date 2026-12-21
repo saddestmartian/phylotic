@@ -321,12 +321,15 @@ void launch_dense_global_kv_only_scatter(
 //          (`dense_hybrid_gemm_kernels.cu`)
 // ============================================================================
 void   ensure_m4_smem_configured();
+void   ensure_m6_smem_configured();
 bool   optc_use_muse_prefill_m4();
+bool   optc_use_muse_prefill_m6_1t();
 bool   optc_use_muse_fused_prequant();
 bool   optc_use_muse_t16_m2() noexcept;
 bool   optc_muse_dflash_pdl() noexcept;
 size_t nvfp4_prefill_m4_scratch_bytes(int max_T, int max_K, int max_splitk_N = 8704);
 size_t nvfp4_prefill_m4_prequant_only_bytes(int max_T, int max_K);
+size_t nvfp4_tma_m6_scratch_bytes(int max_T, int max_K);
 size_t nvfp4_t16_m2_splitk_y_part_bytes(int max_T, int max_N) noexcept;
 int    dflash2_tree_effective_steps(int S, int B_verify, int max_depth = 0) noexcept;
 
@@ -340,7 +343,8 @@ void launch_nvfp4_dense_linear(
     float* splitk_y_part = nullptr, uint32_t* splitk_done_ctr = nullptr,
     bool bf16_act_prefill = true,
     void* prequant_scratch = nullptr, size_t prequant_scratch_bytes = 0,
-    bool x_is_prequantized = false);
+    bool x_is_prequantized = false,
+    bool is_mlp_1term = false);
 
 void launch_bf16_dense_linear(
     const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
@@ -390,11 +394,24 @@ bool launch_post_norm_res_pre_norm_prequant_m4(
     bool emit_prequant = true, cudaStream_t stream = nullptr,
     __nv_bfloat16* tap_dst = nullptr, int tap_slot = -1, int n_taps = 0);
 
+bool launch_post_norm_res_pre_norm_prequant_1t_m6(
+    __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
+    const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
+    int T, int H, float post_eps, float pre_eps,
+    void* prequant_scratch, size_t prequant_bytes,
+    bool emit_prequant = true, cudaStream_t stream = nullptr,
+    __nv_bfloat16* tap_dst = nullptr, int tap_slot = -1, int n_taps = 0);
+
 void launch_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
     cudaStream_t stream = nullptr);
 
 bool launch_swiglu_packed_prequant_m4(
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
+    void* prequant_scratch, size_t prequant_bytes,
+    bool emit_prequant = true, cudaStream_t stream = nullptr);
+
+bool launch_swiglu_packed_prequant_1t_m6(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
     void* prequant_scratch, size_t prequant_bytes,
     bool emit_prequant = true, cudaStream_t stream = nullptr);

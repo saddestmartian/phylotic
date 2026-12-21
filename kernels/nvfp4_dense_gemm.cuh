@@ -43,6 +43,7 @@
 #include "mxf4_dense_decode_j3.cuh"
 #include "nvfp4_dense_prefill_m2.cuh"
 #include "nvfp4_dense_prefill_m4.cuh"
+#include "nvfp4_tma_prefill_m6.cuh"
 #include "nvfp4_dense_t16_m2.cuh"
 
 namespace optc::kernels {
@@ -1198,7 +1199,8 @@ inline void launch_nvfp4_dense_linear(
     bool /*bf16_act_prefill*/ = true,
     void*     prequant_scratch = nullptr,
     size_t    prequant_scratch_bytes = 0,
-    bool      x_is_prequantized = false
+    bool      x_is_prequantized = false,
+    bool      is_mlp_1term = false
 ) {
     if (T <= 0 || N <= 0 || K <= 0) return;
 
@@ -1239,6 +1241,24 @@ inline void launch_nvfp4_dense_linear(
         nvfp4_dense_gemm_fallback_kernel<<<dim3((N + 3) / 4, 1), 128, 0, stream>>>(
             X_bf16, W_q4, W_s1, W_s2, Y_bf16, 1, N, K);
         return;
+    }
+
+    // M6-1: Blackwell Warp-Specialized 2D TMA QAT-Native 1-Term W4A4 Prefill (MLP gate_up/down_proj ONLY!)
+    if (is_mlp_1term && T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0 &&
+        optc_use_muse_prefill_m6_1t()) {
+        if (x_is_prequantized) {
+            if (launch_nvfp4_tma_prefill_m6_from_prequant(
+                    W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        } else {
+            if (launch_nvfp4_tma_prefill_m6(
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        }
     }
 
     // M4-1a: Blackwell 32B-scale pre-quantized 2-Term `mxf4nvf4.m16n8k64` prefill TC + Split-K (`T > 16`, `K % 128 == 0`)
