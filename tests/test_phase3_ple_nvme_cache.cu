@@ -1,0 +1,1142 @@
+// Phase 3 Unit Test & Microbenchmark for `PleStoreMode::DIRECT_NVME_CACHE` (`DirectNvmePleStore` + `HostPleStore`)
+//
+// Suites:
+//   Suite 1: 100% bit-exactness across unaligned row strides (384 B, 1024 B, 2048 B), unaligned base offsets,
+//            multi-table addressing, unaligned EOF sector handling, and HostPleStore bridge parity.
+//   Suite 2: Intra-batch deduplication & 4 KiB sector coalescing on T=2048 batches.
+//   Suite 3: 2-bit CLOCK-Sweep eviction under 2.5x over-subscription + strict max_cache_bytes RAM cap.
+//   Suite 4: Concurrent multi-thread direct NVMe reads (8 threads, mixed hot/cold/eviction).
+//   Suite 5: Double-buffered async pinned H2D staging (`fetch_rows_async_h2d`) + GPU bit-exact kernel verification.
+//   Suite 6: Zipfian hot-hit latency (T=1, T=16, T=2048), cold NVMe random-miss throughput on C: NVMe,
+//            2.0 GiB default-budget geometry check (~1M rows), and empirical Process Working Set bound proof.
+//
+// Usage:
+//   test_phase3_ple_nvme_cache.exe [--size-mb <N>]   (default: 256 MiB; e.g. --size-mb 1024 for 1 GiB bench)
+
+#include "optc/ple_store.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <numeric>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
+
+#define NVME_CK(call) do { \
+    cudaError_t _e = (call); \
+    if (_e != cudaSuccess) { \
+        std::fprintf(stderr, "CUDA ERROR %s at %s:%d\n", cudaGetErrorString(_e), __FILE__, __LINE__); \
+        std::exit(1); \
+    } \
+} while (0)
+
+#define REQUIRE(cond, msg) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg)); \
+        std::exit(1); \
+    } \
+} while (0)
+
+namespace {
+
+// Deterministic SplitMix64 word generator used identically on CPU and GPU for zero-RAM reference verification!
+__host__ __device__ static inline uint64_t expected_u64(uint64_t word_idx, uint64_t file_seed) noexcept {
+    uint64_t x = word_idx ^ (file_seed * 0x9e3779b97f4a7c15ULL);
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+__host__ __device__ static inline uint8_t expected_byte(uint64_t byte_off, uint64_t file_seed) noexcept {
+    const uint64_t w = expected_u64(byte_off >> 3, file_seed);
+    return static_cast<uint8_t>((w >> ((byte_off & 7ULL) * 8ULL)) & 0xFFULL);
+}
+
+// Clean 0B-spill GPU verification kernel: validates every byte of `count` fetched rows against expected file bytes!
+__global__ void __launch_bounds__(256) verify_rows_gpu_kernel(
+    const uint8_t* __restrict__ d_rows,
+    const uint64_t* __restrict__ d_row_ids,
+    int count,
+    uint64_t base_offset,
+    uint64_t row_bytes,
+    uint64_t file_seed,
+    uint32_t* __restrict__ d_err_count
+) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= count) return;
+    const uint64_t rid = d_row_ids[r];
+    const uint64_t file_row_off = base_offset + rid * row_bytes;
+    const uint8_t* row_ptr = d_rows + static_cast<uint64_t>(r) * row_bytes;
+
+    uint32_t local_err = 0;
+    for (uint64_t b = static_cast<uint64_t>(threadIdx.x); b < row_bytes; b += static_cast<uint64_t>(blockDim.x)) {
+        if (row_ptr[b] != expected_byte(file_row_off + b, file_seed)) {
+            local_err++;
+        }
+    }
+    if (local_err > 0) {
+        atomicAdd(d_err_count, local_err);
+    }
+}
+
+static bool verify_row_cpu(
+    const uint8_t* row,
+    uint64_t file_byte_off,
+    size_t row_bytes,
+    uint64_t file_seed,
+    size_t* first_bad_byte = nullptr
+) noexcept {
+    // Fast 8-byte aligned path when file_byte_off is 8-byte aligned
+    size_t b = 0;
+    if ((file_byte_off & 7ULL) == 0) {
+        for (; b + 8 <= row_bytes; b += 8) {
+            uint64_t got = 0;
+            std::memcpy(&got, row + b, 8);
+            const uint64_t exp = expected_u64((file_byte_off + b) >> 3, file_seed);
+            if (got != exp) {
+                for (size_t k = 0; k < 8; ++k) {
+                    if (row[b + k] != expected_byte(file_byte_off + b + k, file_seed)) {
+                        if (first_bad_byte) *first_bad_byte = b + k;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for (; b < row_bytes; ++b) {
+        if (row[b] != expected_byte(file_byte_off + b, file_seed)) {
+            if (first_bad_byte) *first_bad_byte = b;
+            return false;
+        }
+    }
+    return true;
+}
+
+static double percentile_us(std::vector<double> v, double p) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t idx = std::min(v.size() - 1, static_cast<size_t>(std::floor(p * static_cast<double>(v.size() - 1))));
+    return v[idx];
+}
+
+// Query current process resident RAM (Working Set on Windows via KERNEL32 dynamic lookup -> zero extra DLL imports!)
+static size_t current_process_rss_bytes() noexcept {
+#ifdef _WIN32
+    struct ProcessMemoryCountersMin {
+        DWORD  cb;
+        DWORD  PageFaultCount;
+        SIZE_T PeakWorkingSetSize;
+        SIZE_T WorkingSetSize;
+        SIZE_T QuotaPeakPagedPoolUsage;
+        SIZE_T QuotaPagedPoolUsage;
+        SIZE_T QuotaPeakNonPagedPoolUsage;
+        SIZE_T QuotaNonPagedPoolUsage;
+        SIZE_T PagefileUsage;
+        SIZE_T PeakPagefileUsage;
+    };
+    using Fn = BOOL(WINAPI*)(HANDLE, ProcessMemoryCountersMin*, DWORD);
+    static Fn fn = reinterpret_cast<Fn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "K32GetProcessMemoryInfo"));
+    if (!fn) return 0;
+    ProcessMemoryCountersMin pmc{};
+    pmc.cb = sizeof(pmc);
+    if (!fn(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+    return static_cast<size_t>(pmc.WorkingSetSize);
+#else
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+    return static_cast<size_t>(ru.ru_maxrss) * 1024ULL;
+#endif
+}
+
+static std::string make_temp_nvme_path(const std::string& tag) {
+#ifdef _WIN32
+    char buf[MAX_PATH] = {};
+    DWORD n = GetTempPathA(MAX_PATH, buf);
+    std::string dir = (n > 0 && n < MAX_PATH) ? std::string(buf) : std::string("C:\\Windows\\Temp\\");
+    // Enforce C: NVMe storage rule
+    if (dir.size() < 2 || (dir[0] != 'C' && dir[0] != 'c') || dir[1] != ':') {
+        dir = "C:\\Windows\\Temp\\";
+    }
+    const DWORD pid = GetCurrentProcessId();
+    return dir + "phylotic_ple_nvme_" + tag + "_" + std::to_string(pid) + ".bin";
+#else
+    return "/tmp/phylotic_ple_nvme_" + tag + "_" + std::to_string(static_cast<long>(getpid())) + ".bin";
+#endif
+}
+
+struct TempFileGuard {
+    std::string path;
+    explicit TempFileGuard(std::string p) : path(std::move(p)) {}
+    ~TempFileGuard() noexcept {
+        if (!path.empty()) {
+            std::remove(path.c_str());
+        }
+    }
+    TempFileGuard(const TempFileGuard&) = delete;
+    TempFileGuard& operator=(const TempFileGuard&) = delete;
+};
+
+// Writes a deterministic synthetic file on C: NVMe using FILE_FLAG_NO_BUFFERING on Windows (zero page-cache pollution!)
+// when `file_bytes` is a multiple of 4096; otherwise writes via standard binary stream (for unaligned-EOF test).
+static double write_synthetic_nvme_file(const std::string& path, uint64_t file_bytes, uint64_t file_seed) {
+    auto t0 = std::chrono::steady_clock::now();
+    constexpr size_t kChunkBytes = 4ULL << 20; // 4 MiB aligned write chunks
+
+#ifdef _WIN32
+    if ((file_bytes & 4095ULL) == 0 && file_bytes > 0) {
+        std::wstring wpath;
+        int wn = MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), nullptr, 0);
+        wpath.resize(static_cast<size_t>(wn));
+        MultiByteToWideChar(CP_UTF8, 0, path.data(), static_cast<int>(path.size()), wpath.data(), wn);
+
+        HANDLE h = CreateFileW(
+            wpath.c_str(),
+            GENERIC_WRITE,
+            0,
+            nullptr,
+            CREATE_ALWAYS,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING,
+            nullptr);
+        REQUIRE(h != INVALID_HANDLE_VALUE, "CreateFileW for synthetic NVMe file failed");
+
+        void* raw = _aligned_malloc(kChunkBytes, 4096);
+        REQUIRE(raw != nullptr, "_aligned_malloc failed");
+        auto* words = static_cast<uint64_t*>(raw);
+
+        uint64_t written_total = 0;
+        while (written_total < file_bytes) {
+            const size_t take = static_cast<size_t>(std::min<uint64_t>(kChunkBytes, file_bytes - written_total));
+            const uint64_t base_word = written_total >> 3;
+            const size_t n_words = take >> 3;
+            for (size_t i = 0; i < n_words; ++i) {
+                words[i] = expected_u64(base_word + i, file_seed);
+            }
+            DWORD wrote = 0;
+            BOOL ok = WriteFile(h, raw, static_cast<DWORD>(take), &wrote, nullptr);
+            if (!ok || wrote != static_cast<DWORD>(take)) {
+                _aligned_free(raw);
+                CloseHandle(h);
+                REQUIRE(false, "WriteFile failed while creating synthetic NVMe file");
+            }
+            written_total += take;
+        }
+        _aligned_free(raw);
+        CloseHandle(h);
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count();
+    }
+#endif
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(static_cast<bool>(out), "Cannot create synthetic file");
+    std::vector<uint8_t> buf(std::min<uint64_t>(kChunkBytes, std::max<uint64_t>(4096, file_bytes)));
+    uint64_t written = 0;
+    while (written < file_bytes) {
+        const size_t take = static_cast<size_t>(std::min<uint64_t>(buf.size(), file_bytes - written));
+        size_t i = 0;
+        for (; i + 8 <= take && ((written + i) & 7ULL) == 0; i += 8) {
+            const uint64_t w = expected_u64((written + i) >> 3, file_seed);
+            std::memcpy(buf.data() + i, &w, 8);
+        }
+        for (; i < take; ++i) {
+            buf[i] = expected_byte(written + i, file_seed);
+        }
+        out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(take));
+        REQUIRE(static_cast<bool>(out), "Short write while creating synthetic file");
+        written += take;
+    }
+    out.flush();
+    out.close();
+    auto t1 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(t1 - t0).count();
+}
+
+// Fast discrete Zipf sampler over [0 .. N-1] using inverse CDF binary search
+class ZipfSampler {
+public:
+    ZipfSampler(uint64_t n, double alpha) : n_(n) {
+        // Exact CDF for top K=65536 hot ranks + uniform tail across remaining [K .. N-1]
+        const size_t k = static_cast<size_t>(std::min<uint64_t>(n, 65536ULL));
+        cdf_.resize(k);
+        double sum = 0.0;
+        for (size_t i = 0; i < k; ++i) {
+            sum += 1.0 / std::pow(static_cast<double>(i + 1), alpha);
+            cdf_[i] = sum;
+        }
+        // Approximate tail mass integral from k+1 to n
+        double tail = 0.0;
+        if (n > k) {
+            const double p = 1.0 - alpha;
+            if (std::abs(p) > 1e-6) {
+                tail = (std::pow(static_cast<double>(n), p) - std::pow(static_cast<double>(k), p)) / p;
+            } else {
+                tail = std::log(static_cast<double>(n) / static_cast<double>(k));
+            }
+            if (tail < 0.0) tail = 0.0;
+        }
+        const double total = sum + tail;
+        for (double& v : cdf_) v /= total;
+        hot_mass_ = sum / total;
+        k_ = k;
+    }
+
+    uint64_t sample(std::mt19937_64& rng) const noexcept {
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        const double u = u01(rng);
+        if (u < hot_mass_ || n_ <= k_) {
+            auto it = std::lower_bound(cdf_.begin(), cdf_.end(), u);
+            size_t rank = static_cast<size_t>(it - cdf_.begin());
+            if (rank >= k_) rank = k_ - 1;
+            return static_cast<uint64_t>(rank);
+        }
+        std::uniform_int_distribution<uint64_t> tail_dist(k_, n_ - 1);
+        return tail_dist(rng);
+    }
+
+private:
+    uint64_t n_ = 0;
+    size_t   k_ = 0;
+    double   hot_mass_ = 1.0;
+    std::vector<double> cdf_;
+};
+
+// ============================================================================
+// Suite 1: Bit-exactness across unaligned strides (384 B, 1024 B, 2048 B),
+//          unaligned offsets, multi-table addressing, unaligned EOF, & HostPleStore bridge
+// ============================================================================
+static void run_suite1_bit_exactness(
+    const std::string& main_path,
+    uint64_t main_bytes,
+    uint64_t main_seed,
+    const std::string& unaligned_eof_path,
+    uint64_t unaligned_eof_bytes,
+    uint64_t unaligned_eof_seed
+) {
+    std::printf("\n[Suite 1] Bit-Exactness (Unaligned Strides 384/1024/2048 B, Offsets, Multi-Table, EOF, HostPleStore)\n");
+    std::mt19937_64 rng(20260401ULL);
+
+    struct StrideCase {
+        size_t   row_bytes;
+        uint64_t base_offset;
+        const char* label;
+    };
+    const StrideCase cases[] = {
+        {62,   137,  "stride=62B   base_off=137  (ng3 unaligned straddle)"},
+        {62,   8192, "stride=62B   base_off=8192 (ng3 OPNG3v01 aligned)"},
+        {384,  137,  "stride=384B  base_off=137  (unaligned straddle)"},
+        {1024, 773,  "stride=1024B base_off=773  (unaligned straddle)"},
+        {2048, 4096, "stride=2048B base_off=4096 (sector-aligned)"},
+        {2048, 517,  "stride=2048B base_off=517  (unaligned straddle)"},
+    };
+
+    for (const auto& sc : cases) {
+        const uint64_t max_rows = (main_bytes - sc.base_offset) / sc.row_bytes;
+        optc::DirectNvmeCacheConfig cfg{};
+        cfg.max_cache_bytes = 16ULL << 20;
+        cfg.row_bytes = sc.row_bytes;
+        cfg.io_queue_depth = 64;
+        cfg.use_direct_io = true;
+
+        optc::DirectNvmePleStore store;
+        store.open_flat(main_path, sc.base_offset, max_rows, cfg);
+#ifdef _WIN32
+        REQUIRE(store.direct_io_active(), "Expected FILE_FLAG_NO_BUFFERING direct I/O active on C: NVMe");
+#endif
+        REQUIRE(store.cache_allocated_bytes() <= cfg.max_cache_bytes, "Cache allocation exceeded max_cache_bytes");
+
+        // Test boundary rows (0, 1, sector straddlers, last row) + 2000 random rows
+        std::vector<uint64_t> ids;
+        ids.reserve(2048);
+        ids.push_back(0);
+        ids.push_back(1);
+        ids.push_back(max_rows - 2);
+        ids.push_back(max_rows - 1);
+        std::uniform_int_distribution<uint64_t> dist(0, max_rows - 1);
+        while (ids.size() < 2048) ids.push_back(dist(rng));
+
+        std::vector<uint8_t> dst(ids.size() * sc.row_bytes);
+        // Cold pass
+        store.fetch_rows(ids.data(), static_cast<int>(ids.size()), dst.data());
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const uint64_t off = sc.base_offset + ids[i] * sc.row_bytes;
+            REQUIRE(verify_row_cpu(dst.data() + i * sc.row_bytes, off, sc.row_bytes, main_seed),
+                    "Bit mismatch on cold direct NVMe fetch");
+        }
+        // Warm pass (100% cache hit!)
+        const uint64_t reads_before = store.stats().nvme_read_ops;
+        std::fill(dst.begin(), dst.end(), uint8_t{0xAA});
+        store.fetch_rows(ids.data(), static_cast<int>(ids.size()), dst.data());
+        REQUIRE(store.stats().nvme_read_ops == reads_before, "Warm pass unexpectedly issued NVMe reads");
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const uint64_t off = sc.base_offset + ids[i] * sc.row_bytes;
+            REQUIRE(verify_row_cpu(dst.data() + i * sc.row_bytes, off, sc.row_bytes, main_seed),
+                    "Bit mismatch on warm cache-hit fetch");
+        }
+        std::printf("  [PASS] %s: 2048 cold + 2048 warm rows bit-exact (direct_io=%d, alloc=%.2f MiB)\n",
+                    sc.label, store.direct_io_active() ? 1 : 0,
+                    static_cast<double>(store.cache_allocated_bytes()) / (1024.0 * 1024.0));
+    }
+
+    // Multi-table addressing across 2 backing files & unaligned EOF sector
+    {
+        const size_t rb = 384;
+        const uint64_t t0_off = 99;
+        const uint64_t t0_rows = 4096;
+        const uint64_t t1_off = 32ULL << 20;
+        const uint64_t t1_rows = 4096;
+        const uint64_t t2_off = 19;
+        const uint64_t t2_rows = (unaligned_eof_bytes - t2_off) / rb; // reaches exact unaligned EOF!
+
+        std::vector<optc::DirectNvmeTableDesc> tables = {
+            {main_path,          t0_off, t0_rows},
+            {main_path,          t1_off, t1_rows},
+            {unaligned_eof_path, t2_off, t2_rows},
+        };
+        optc::DirectNvmeCacheConfig cfg{};
+        cfg.max_cache_bytes = 8ULL << 20;
+        cfg.row_bytes = rb;
+        cfg.io_queue_depth = 32;
+
+        optc::DirectNvmePleStore store;
+        store.open_tables(tables, cfg);
+        REQUIRE(store.num_tables() == 3, "Expected 3 tables");
+        REQUIRE(store.total_rows() == t0_rows + t1_rows + t2_rows, "Unexpected total_rows");
+
+        std::vector<uint64_t> ids = {
+            store.encode_table_row_id(0, 0),
+            store.encode_table_row_id(0, t0_rows - 1),
+            store.encode_table_row_id(1, 17),
+            store.encode_table_row_id(1, t1_rows - 1),
+            store.encode_table_row_id(2, 0),
+            store.encode_table_row_id(2, t2_rows - 2),
+            store.encode_table_row_id(2, t2_rows - 1), // very last row right at unaligned EOF!
+        };
+        std::vector<uint8_t> dst(ids.size() * rb);
+        store.fetch_rows(ids.data(), static_cast<int>(ids.size()), dst.data());
+
+        auto verify_tbl = [&](size_t out_i, size_t tidx, uint64_t local) {
+            const uint64_t off = tables[tidx].base_offset + local * rb;
+            const uint64_t seed = (tidx == 2) ? unaligned_eof_seed : main_seed;
+            REQUIRE(verify_row_cpu(dst.data() + out_i * rb, off, rb, seed),
+                    "Multi-table / unaligned-EOF bit mismatch");
+        };
+        verify_tbl(0, 0, 0);
+        verify_tbl(1, 0, t0_rows - 1);
+        verify_tbl(2, 1, 17);
+        verify_tbl(3, 1, t1_rows - 1);
+        verify_tbl(4, 2, 0);
+        verify_tbl(5, 2, t2_rows - 2);
+        verify_tbl(6, 2, t2_rows - 1);
+
+        // Also test fetch_table_rows helper on table 2
+        uint64_t local_ids[3] = {0, t2_rows / 2, t2_rows - 1};
+        std::vector<uint8_t> dst_tbl(3 * rb);
+        store.fetch_table_rows(2, local_ids, 3, dst_tbl.data());
+        for (int k = 0; k < 3; ++k) {
+            REQUIRE(verify_row_cpu(dst_tbl.data() + k * rb, t2_off + local_ids[k] * rb, rb, unaligned_eof_seed),
+                    "fetch_table_rows bit mismatch");
+        }
+        std::printf("  [PASS] Multi-table (2 files, 3 segments) + unaligned-EOF (%llu B) bit-exact\n",
+                    static_cast<unsigned long long>(unaligned_eof_bytes));
+    }
+
+    // HostPleStore DIRECT_NVME_CACHE bridge + gather_tokens parity
+    {
+        const uint64_t n_rows = 16384; // 16384 * 128 B = 2 MiB
+        optc::PleHashParams hp{};
+        hp.multipliers[0] = 1000003LL;
+        hp.multipliers[1] = 2000003LL;
+        hp.multipliers[2] = 3000017LL;
+        hp.eos = optc::kQwen4EosToken;
+        hp.weight_scale = 0.0125f;
+        hp.shard_rows = n_rows;
+        hp.total_rows = n_rows;
+        for (int h = 0; h < optc::kPleNgramHeads; ++h) {
+            hp.head_sizes[h] = static_cast<int64_t>(n_rows / optc::kPleNgramHeads);
+            hp.head_offsets[h] = static_cast<int64_t>(h) * hp.head_sizes[h];
+        }
+        hp.valid = true;
+
+        std::vector<uint8_t> ref_tbl(n_rows * optc::kPleFp8RowBytes);
+        for (size_t b = 0; b < ref_tbl.size(); ++b) {
+            ref_tbl[b] = expected_byte(4096ULL + b, main_seed);
+        }
+
+        optc::HostPleStore mem_store;
+        mem_store.open_from_memory_fp8(hp, ref_tbl.data(), 1, false);
+
+        optc::DirectNvmeCacheConfig cfg{};
+        cfg.max_cache_bytes = 4ULL << 20;
+        cfg.row_bytes = optc::kPleFp8RowBytes;
+        optc::HostPleStore nvme_host_store;
+        nvme_host_store.open_direct_nvme(main_path, 4096ULL, n_rows, cfg, hp);
+        REQUIRE(nvme_host_store.is_direct_nvme(), "HostPleStore::is_direct_nvme should be true");
+        REQUIRE(nvme_host_store.ple_store_mode() == optc::PleStoreMode::DIRECT_NVME_CACHE,
+                "HostPleStore::ple_store_mode should be DIRECT_NVME_CACHE");
+
+        const int32_t toks[8] = {101, 202, 303, 101, 404, 505, 606, 707};
+        auto hist = optc::PleNgramHistory::start(hp.eos);
+        std::vector<uint8_t> out_ref(8 * mem_store.token_bytes());
+        std::vector<uint8_t> out_nvme(8 * nvme_host_store.token_bytes());
+        mem_store.gather_tokens(toks, 8, hist, out_ref.data());
+        nvme_host_store.gather_tokens(toks, 8, hist, out_nvme.data());
+        REQUIRE(std::memcmp(out_ref.data(), out_nvme.data(), out_ref.size()) == 0,
+                "HostPleStore::gather_tokens mismatch between memory and DIRECT_NVME_CACHE");
+        std::printf("  [PASS] HostPleStore DIRECT_NVME_CACHE bridge + gather_tokens 100%% bit-exact\n");
+    }
+
+    // Flash-Next ng3: 128-shard 62 B/row multi-table + OPNG3v01 `.ple` round-trip + Euclidean-mod hash
+    {
+        constexpr size_t kNg3Rb = optc::kOpNg3RowBytes; // 62 B
+        constexpr uint64_t kShardRows = 2048;
+        std::vector<optc::DirectNvmeTableDesc> shards128(optc::kPleShards);
+        for (int s = 0; s < optc::kPleShards; ++s) {
+            // Deliberately non-4KiB-aligned per-shard offsets inside the single backing file!
+            const uint64_t off = 137ULL + static_cast<uint64_t>(s) * (kShardRows * kNg3Rb + 19ULL);
+            shards128[s] = optc::DirectNvmeTableDesc{main_path, off, kShardRows};
+        }
+        optc::DirectNvmeCacheConfig scfg{};
+        scfg.max_cache_bytes = 8ULL << 20;
+        scfg.row_bytes = kNg3Rb;
+        scfg.io_queue_depth = 64;
+        optc::DirectNvmePleStore shard_store;
+        shard_store.open_tables(shards128, scfg);
+        REQUIRE(shard_store.num_tables() == optc::kPleShards, "Expected 128 ng3 shards");
+        REQUIRE(shard_store.row_bytes() == kNg3Rb, "Expected row_bytes == 62");
+
+        std::vector<uint64_t> s_ids;
+        s_ids.reserve(optc::kPleShards * 4);
+        for (int s = 0; s < optc::kPleShards; ++s) {
+            s_ids.push_back(shard_store.encode_table_row_id(static_cast<size_t>(s), 0));
+            s_ids.push_back(shard_store.encode_table_row_id(static_cast<size_t>(s), 66)); // crosses 4096
+            s_ids.push_back(shard_store.encode_table_row_id(static_cast<size_t>(s), 1023));
+            s_ids.push_back(shard_store.encode_table_row_id(static_cast<size_t>(s), kShardRows - 1));
+        }
+        std::vector<uint8_t> s_dst(s_ids.size() * kNg3Rb);
+        shard_store.fetch_rows(s_ids.data(), static_cast<int>(s_ids.size()), s_dst.data());
+        for (size_t i = 0; i < s_ids.size(); ++i) {
+            const size_t sh = static_cast<size_t>(s_ids[i] / kShardRows);
+            const uint64_t lo = s_ids[i] - static_cast<uint64_t>(sh) * kShardRows;
+            const uint64_t off = shards128[sh].base_offset + lo * kNg3Rb;
+            REQUIRE(verify_row_cpu(s_dst.data() + i * kNg3Rb, off, kNg3Rb, main_seed),
+                    "128-shard ng3 62B/row bit mismatch");
+        }
+
+        // Write & open a real OPNG3v01 `.ple` container on C: NVMe (header + head_bias + 8192-aligned 62B rows)
+        TempFileGuard ng3_guard(make_temp_nvme_path("opng3v01"));
+        const uint64_t ng3_seed = 0x51A54E3712345678ULL;
+        const uint64_t ng3_rows = 4096;
+        const uint64_t data_off = 8192;
+        const uint64_t data_bytes = ng3_rows * kNg3Rb;
+        const uint64_t total_file_bytes = (data_off + data_bytes + 4095ULL) & ~4095ULL;
+
+        std::vector<uint8_t> ng3_file(static_cast<size_t>(total_file_bytes), 0u);
+        optc::OpNg3Header hdr{};
+        std::memcpy(hdr.magic, optc::kOpNg3Magic, 8);
+        hdr.version = optc::kOpNg3Version;
+        hdr.flags = 0;
+        hdr.trellis_k = 3;
+        hdr.head_dim = optc::kOpNg3HeadDim;
+        hdr.row_bytes = optc::kOpNg3RowBytes;
+        hdr.num_heads = optc::kPleNgramHeads;
+        hdr.n_shards = 128;
+        hdr.mul1_magic = optc::kOpNg3Mul1Magic;
+        hdr.eos_token_id = optc::kQwen4EosToken;
+        hdr.ngram_size = 3;
+        hdr.shard_rows = ng3_rows / 128;
+        hdr.total_rows = ng3_rows;
+        hdr.data_offset = data_off;
+        hdr.data_bytes = data_bytes;
+        hdr.head_bias_offset = 512;
+        hdr.head_bias_bytes = optc::kPleNgramHeads * optc::kOpNg3HeadDim * sizeof(uint16_t); // 5120 B
+        hdr.multipliers[0] = 23703573157769LL;
+        hdr.multipliers[1] = 20109073645365LL;
+        hdr.multipliers[2] = 8052911324071LL;
+        for (int h = 0; h < optc::kPleNgramHeads; ++h) {
+            hdr.head_sizes[h] = static_cast<int64_t>(ng3_rows / optc::kPleNgramHeads);
+            hdr.head_offsets[h] = static_cast<int64_t>(h) * hdr.head_sizes[h];
+        }
+        hdr.header_crc_fnv1a = optc::ple_fnv1a_64(&hdr, offsetof(optc::OpNg3Header, header_crc_fnv1a));
+        std::memcpy(ng3_file.data(), &hdr, sizeof(hdr));
+
+        std::vector<uint16_t> exp_bias(optc::kPleNgramHeads * optc::kOpNg3HeadDim);
+        for (size_t i = 0; i < exp_bias.size(); ++i) {
+            exp_bias[i] = static_cast<uint16_t>(0x3C00u ^ (i * 37u));
+        }
+        std::memcpy(ng3_file.data() + hdr.head_bias_offset, exp_bias.data(), static_cast<size_t>(hdr.head_bias_bytes));
+        for (uint64_t b = 0; b < data_bytes; ++b) {
+            ng3_file[static_cast<size_t>(data_off + b)] = expected_byte(data_off + b, ng3_seed);
+        }
+        {
+            std::ofstream out(ng3_guard.path, std::ios::binary | std::ios::trunc);
+            REQUIRE(static_cast<bool>(out), "Failed to create temp OPNG3v01 file");
+            out.write(reinterpret_cast<const char*>(ng3_file.data()), static_cast<std::streamsize>(ng3_file.size()));
+            REQUIRE(static_cast<bool>(out), "Failed to write temp OPNG3v01 file");
+        }
+
+        optc::HostPleStore ng3_store;
+        std::vector<uint16_t> got_bias;
+        optc::DirectNvmeCacheConfig ncfg{};
+        ncfg.max_cache_bytes = 4ULL << 20;
+        ng3_store.open_ng3_direct_nvme(ng3_guard.path, ncfg, &got_bias);
+        REQUIRE(ng3_store.is_direct_nvme() && ng3_store.row_bytes() == kNg3Rb, "OPNG3v01 store state mismatch");
+        REQUIRE(got_bias == exp_bias, "OPNG3v01 head_bias mismatch");
+
+        const int32_t toks[4] = {12345, 248044, 67890, 42};
+        uint64_t euclid_ids[4 * optc::kPleNgramHeads];
+        optc::ple_ngram_row_ids_euclid(ng3_store.params(), toks, 4, optc::PleNgramHistory::start(), euclid_ids);
+        std::vector<uint8_t> ng3_out(4 * optc::kPleNgramHeads * kNg3Rb);
+        ng3_store.fetch_rows(euclid_ids, 4 * optc::kPleNgramHeads, ng3_out.data());
+        for (int i = 0; i < 4 * optc::kPleNgramHeads; ++i) {
+            REQUIRE(euclid_ids[i] < ng3_rows, "Euclidean row_id out of bounds");
+            const uint64_t off = data_off + euclid_ids[i] * kNg3Rb;
+            REQUIRE(verify_row_cpu(ng3_out.data() + static_cast<size_t>(i) * kNg3Rb, off, kNg3Rb, ng3_seed),
+                    "OPNG3v01 62B/row fetch bit mismatch");
+        }
+        std::printf("  [PASS] Flash-Next ng3 (62 B/row, 128-shard multi-table + OPNG3v01 .ple + head_bias + euclid hash) 100%% bit-exact\n");
+    }
+}
+
+// ============================================================================
+// Suite 2: Batch Deduplication & 4 KiB Sector Coalescing
+// ============================================================================
+static void run_suite2_batch_dedup(const std::string& main_path, uint64_t main_bytes, uint64_t main_seed) {
+    std::printf("\n[Suite 2] Intra-Batch Deduplication & 4 KiB Sector Coalescing (T=2048)\n");
+    const size_t rb = 2048;
+    const uint64_t total_rows = main_bytes / rb;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes = 32ULL << 20;
+    cfg.row_bytes = rb;
+    cfg.io_queue_depth = 64;
+
+    optc::DirectNvmePleStore store;
+    store.open_flat(main_path, 0, total_rows, cfg);
+
+    // Build T=2048 batch with exactly 400 unique row IDs (5.12x duplication, realistic prefill burst)
+    std::mt19937_64 rng(777);
+    std::vector<uint64_t> unique_pool(400);
+    // Space them far apart (> 128 KiB) to isolate dedup first
+    for (size_t i = 0; i < 400; ++i) {
+        unique_pool[i] = (i * 197ULL + 13ULL) % total_rows;
+    }
+    std::vector<uint64_t> batch(2048);
+    for (size_t i = 0; i < 2048; ++i) {
+        batch[i] = unique_pool[i % 400];
+    }
+    std::shuffle(batch.begin(), batch.end(), rng);
+
+    std::vector<uint8_t> dst(batch.size() * rb);
+    store.fetch_rows(batch.data(), static_cast<int>(batch.size()), dst.data());
+    auto st = store.stats();
+    REQUIRE(st.cache_misses == 2048, "Expected 2048 cold misses");
+    REQUIRE(st.unique_nvme_rows == 400, "Expected exactly 400 unique NVMe rows");
+    REQUIRE(st.batch_dedup_saved == 1648, "Expected 1648 deduplicated reads");
+    REQUIRE(st.nvme_read_ops <= 400, "Expected <= 400 NVMe read ops");
+
+    for (size_t i = 0; i < batch.size(); ++i) {
+        REQUIRE(verify_row_cpu(dst.data() + i * rb, batch[i] * rb, rb, main_seed),
+                "Bit mismatch on deduplicated T=2048 batch");
+    }
+
+    // Re-run identical batch -> 100% cache hit, 0 new NVMe reads!
+    const uint64_t ops_before = st.nvme_read_ops;
+    store.fetch_rows(batch.data(), static_cast<int>(batch.size()), dst.data());
+    auto st2 = store.stats();
+    REQUIRE(st2.nvme_read_ops == ops_before, "Expected 0 NVMe reads on warm duplicate batch");
+    REQUIRE(st2.cache_hits == 2048, "Expected 2048 cache hits on second pass");
+
+    // Sector coalescing test: 64 contiguous 2048 B rows (= 128 KiB) should coalesce into <= 2 reads (64 KiB max span)!
+    store.clear_cache();
+    store.reset_stats();
+    std::vector<uint64_t> contig(64);
+    for (size_t i = 0; i < 64; ++i) contig[i] = 1000 + i;
+    std::vector<uint8_t> contig_dst(64 * rb);
+    store.fetch_rows(contig.data(), 64, contig_dst.data());
+    auto st3 = store.stats();
+    REQUIRE(st3.nvme_read_ops <= 2, "Expected 64 contiguous 2 KiB rows to coalesce into <= 2 NVMe reads");
+    for (size_t i = 0; i < 64; ++i) {
+        REQUIRE(verify_row_cpu(contig_dst.data() + i * rb, contig[i] * rb, rb, main_seed),
+                "Bit mismatch on coalesced contiguous batch");
+    }
+
+    std::printf("  [PASS] T=2048 dedup: 2048 reqs -> %llu unique NVMe rows (%llu saved, %llu ops); "
+                "64 contiguous rows coalesced into %llu NVMe ops\n",
+                static_cast<unsigned long long>(st.unique_nvme_rows),
+                static_cast<unsigned long long>(st.batch_dedup_saved),
+                static_cast<unsigned long long>(st.nvme_read_ops),
+                static_cast<unsigned long long>(st3.nvme_read_ops));
+}
+
+// ============================================================================
+// Suite 3: 2-Bit CLOCK-Sweep Eviction Under 2.5x Over-Subscription & Strict Cap
+// ============================================================================
+static void run_suite3_clock_eviction(const std::string& main_path, uint64_t main_bytes, uint64_t main_seed) {
+    std::printf("\n[Suite 3] 2-Bit CLOCK-Sweep Eviction (2.5x Over-Subscription + Scan Resistance + Tiny-Cache Edge)\n");
+    const size_t rb = 2048;
+    const uint64_t total_rows = main_bytes / rb;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes = 16ULL << 20; // 16 MiB strict budget (~7,500 rows)
+    cfg.row_bytes = rb;
+    cfg.io_queue_depth = 32;
+
+    optc::DirectNvmePleStore store;
+    store.open_flat(main_path, 0, total_rows, cfg);
+    const size_t cap = store.cache_capacity_rows();
+    REQUIRE(cap > 1000 && cap < 9000, "Unexpected cache capacity for 16 MiB / 2048 B");
+    REQUIRE(store.cache_allocated_bytes() <= cfg.max_cache_bytes, "Allocated bytes exceeded 16 MiB budget");
+
+    // 1) Pin a hot set of 1000 rows by accessing them 4 times each (elevates CLOCK ref -> 3!)
+    const size_t n_hot = 1000;
+    std::vector<uint64_t> hot_ids(n_hot);
+    for (size_t i = 0; i < n_hot; ++i) hot_ids[i] = i * 7ULL;
+    std::vector<uint8_t> buf(std::max<size_t>(n_hot, 2048) * rb);
+    for (int rep = 0; rep < 4; ++rep) {
+        store.fetch_rows(hot_ids.data(), static_cast<int>(n_hot), buf.data());
+    }
+
+    // 2) Stream 2.5x cache capacity of unique one-hit-wonder cold rows!
+    const size_t n_cold = (cap * 5) / 2;
+    for (size_t off = 0; off < n_cold; off += 512) {
+        const size_t cnt = std::min<size_t>(512, n_cold - off);
+        std::vector<uint64_t> cold_ids(cnt);
+        for (size_t i = 0; i < cnt; ++i) {
+            cold_ids[i] = 20000ULL + off + i;
+        }
+        store.fetch_rows(cold_ids.data(), static_cast<int>(cnt), buf.data());
+        for (size_t i = 0; i < cnt; ++i) {
+            REQUIRE(verify_row_cpu(buf.data() + i * rb, cold_ids[i] * rb, rb, main_seed),
+                    "Bit mismatch during 2.5x CLOCK eviction stream");
+        }
+    }
+
+    auto st_mid = store.stats();
+    REQUIRE(st_mid.evictions > cap, "Expected substantial CLOCK evictions under 2.5x over-subscription");
+    REQUIRE(st_mid.cache_used_rows <= cap, "Cache used rows exceeded capacity");
+
+    // 3) Re-probe hot set: 2-bit CLOCK probation should protect hot rows from 2.5x cold scan!
+    store.reset_stats();
+    store.fetch_rows(hot_ids.data(), static_cast<int>(n_hot), buf.data());
+    auto st_hot = store.stats();
+    const double hot_retained = st_hot.hit_rate();
+    for (size_t i = 0; i < n_hot; ++i) {
+        REQUIRE(verify_row_cpu(buf.data() + i * rb, hot_ids[i] * rb, rb, main_seed),
+                "Bit mismatch on hot set re-probe after eviction");
+    }
+    REQUIRE(hot_retained >= 0.90, "Expected >= 90% hot-set retention after 2.5x cold scan");
+
+    // 4) Extreme edge case: single batch count (512) > cache_capacity_rows (~180)
+    {
+        optc::DirectNvmeCacheConfig tiny{};
+        tiny.max_cache_bytes = 512ULL << 10; // 512 KiB
+        tiny.row_bytes = rb;
+        tiny.io_queue_depth = 16;
+        optc::DirectNvmePleStore tiny_store;
+        tiny_store.open_flat(main_path, 0, total_rows, tiny);
+        REQUIRE(tiny_store.cache_allocated_bytes() <= tiny.max_cache_bytes, "Tiny cache exceeded budget");
+        REQUIRE(tiny_store.cache_capacity_rows() < 512, "Expected tiny cache capacity < 512 rows");
+
+        std::vector<uint64_t> ids(512);
+        for (size_t i = 0; i < 512; ++i) ids[i] = 50000ULL + i * 3ULL;
+        std::vector<uint8_t> tiny_dst(512 * rb);
+        tiny_store.fetch_rows(ids.data(), 512, tiny_dst.data());
+        for (size_t i = 0; i < 512; ++i) {
+            REQUIRE(verify_row_cpu(tiny_dst.data() + i * rb, ids[i] * rb, rb, main_seed),
+                    "Bit mismatch when single batch exceeds cache capacity");
+        }
+    }
+
+    std::printf("  [PASS] 16 MiB cap (cap=%zu rows, alloc=%.2f MiB): %llu evictions under 2.5x cold scan, "
+                "hot retention=%.1f%%, batch>cap bit-exact\n",
+                cap,
+                static_cast<double>(store.cache_allocated_bytes()) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(st_mid.evictions),
+                hot_retained * 100.0);
+}
+
+// ============================================================================
+// Suite 4: Concurrent Multi-Thread Direct NVMe Reads (8 Threads)
+// ============================================================================
+static void run_suite4_multithread(const std::string& main_path, uint64_t main_bytes, uint64_t main_seed) {
+    std::printf("\n[Suite 4] Concurrent Multi-Thread Reads (8 threads x 200 batches)\n");
+    const size_t rb = 2048;
+    const uint64_t total_rows = main_bytes / rb;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes = 32ULL << 20;
+    cfg.row_bytes = rb;
+    cfg.io_queue_depth = 32;
+    cfg.num_shards = 64;
+
+    optc::DirectNvmePleStore store;
+    store.open_flat(main_path, 0, total_rows, cfg);
+
+    constexpr int kThreads = 8;
+    constexpr int kBatches = 200;
+    constexpr int kBatchRows = 64;
+    std::atomic<uint64_t> mismatch_count{0};
+    std::atomic<bool> threw{false};
+
+    std::vector<std::thread> workers;
+    workers.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        workers.emplace_back([&, t]() {
+            try {
+                std::mt19937_64 rng(9000ULL + static_cast<uint64_t>(t) * 1337ULL);
+                std::uniform_int_distribution<uint64_t> hot_dist(0, 1023);
+                std::uniform_int_distribution<uint64_t> cold_dist(0, total_rows - 1);
+                std::vector<uint64_t> ids(kBatchRows);
+                std::vector<uint8_t> dst(kBatchRows * rb);
+
+                for (int b = 0; b < kBatches; ++b) {
+                    for (int i = 0; i < kBatchRows; ++i) {
+                        ids[i] = ((rng() & 3ULL) != 0ULL) ? hot_dist(rng) : cold_dist(rng);
+                    }
+                    store.fetch_rows(ids.data(), kBatchRows, dst.data());
+                    for (int i = 0; i < kBatchRows; ++i) {
+                        if (!verify_row_cpu(dst.data() + static_cast<size_t>(i) * rb, ids[i] * rb, rb, main_seed)) {
+                            mismatch_count.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            } catch (const std::exception& ex) {
+                std::fprintf(stderr, "Thread %d exception: %s\n", t, ex.what());
+                threw.store(true, std::memory_order_release);
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+
+    REQUIRE(!threw.load(), "Exception thrown during multi-threaded fetch_rows");
+    REQUIRE(mismatch_count.load() == 0, "Bit mismatch during multi-threaded fetch_rows");
+    auto st = store.stats();
+    std::printf("  [PASS] 8 threads x %d rows = %llu lookups, 0 mismatches (hit_rate=%.1f%%, nvme_ops=%llu)\n",
+                kBatches * kBatchRows,
+                static_cast<unsigned long long>(st.lookups),
+                st.hit_rate() * 100.0,
+                static_cast<unsigned long long>(st.nvme_read_ops));
+}
+
+// ============================================================================
+// Suite 5: Double-Buffered Async Pinned H2D Staging & GPU Bit-Exact Verification
+// ============================================================================
+static void run_suite5_async_h2d_gpu(const std::string& main_path, uint64_t main_bytes, uint64_t main_seed) {
+    std::printf("\n[Suite 5] Double-Buffered Async Pinned H2D Staging + GPU Kernel Verification\n");
+    const size_t rb = 2048;
+    const uint64_t base_off = 517; // intentionally unaligned!
+    const uint64_t total_rows = (main_bytes - base_off) / rb;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes = 64ULL << 20;
+    cfg.row_bytes = rb;
+    cfg.io_queue_depth = 64;
+    cfg.staging_max_rows = 2048;
+
+    optc::HostPleStore host_store;
+    host_store.open_direct_nvme(main_path, base_off, total_rows, cfg);
+
+    cudaStream_t stream = nullptr;
+    NVME_CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+
+    constexpr int kMaxT = 2048;
+    uint8_t*  d_rows[2] = {nullptr, nullptr};
+    uint64_t* d_ids[2]  = {nullptr, nullptr};
+    uint32_t* d_err     = nullptr;
+    for (int s = 0; s < 2; ++s) {
+        NVME_CK(cudaMalloc(&d_rows[s], static_cast<size_t>(kMaxT) * rb));
+        NVME_CK(cudaMalloc(&d_ids[s], static_cast<size_t>(kMaxT) * sizeof(uint64_t)));
+    }
+    NVME_CK(cudaMalloc(&d_err, sizeof(uint32_t)));
+    NVME_CK(cudaMemset(d_err, 0, sizeof(uint32_t)));
+
+    std::mt19937_64 rng(424242ULL);
+    std::uniform_int_distribution<uint64_t> dist(0, total_rows - 1);
+
+    // Fire 16 back-to-back overlapping double-buffered batches across T={1, 16, 512, 2048} (cold + warm!)
+    const int sizes[] = {1, 16, 512, 2048, 2048, 16, 1, 512};
+    std::vector<uint64_t> h_ids[2];
+    for (int step = 0; step < 16; ++step) {
+        const int slot = step & 1;
+        const int T = sizes[step % 8];
+        h_ids[slot].resize(static_cast<size_t>(T));
+        for (int i = 0; i < T; ++i) {
+            // Mix hot and cold rows + duplicates
+            h_ids[slot][i] = (step >= 8 && (i & 1) == 0) ? static_cast<uint64_t>(i % 256) : dist(rng);
+        }
+
+        // Async pinned host gather + H2D DMA on stream
+        host_store.fetch_rows_async_h2d(h_ids[slot].data(), T, d_rows[slot], stream);
+        NVME_CK(cudaMemcpyAsync(
+            d_ids[slot], h_ids[slot].data(),
+            static_cast<size_t>(T) * sizeof(uint64_t), cudaMemcpyHostToDevice, stream));
+
+        verify_rows_gpu_kernel<<<T, 256, 0, stream>>>(
+            d_rows[slot], d_ids[slot], T, base_off, rb, main_seed, d_err);
+    }
+
+    NVME_CK(cudaStreamSynchronize(stream));
+    host_store.nvme_store().sync_pinned_staging();
+
+    uint32_t h_err = 0;
+    NVME_CK(cudaMemcpy(&h_err, d_err, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    REQUIRE(h_err == 0, "GPU bit-exact verification found mismatched bytes in fetch_rows_async_h2d");
+
+    for (int s = 0; s < 2; ++s) {
+        cudaFree(d_rows[s]);
+        cudaFree(d_ids[s]);
+    }
+    cudaFree(d_err);
+    cudaStreamDestroy(stream);
+
+    auto st = host_store.nvme_cache_stats();
+    std::printf("  [PASS] 16 overlapped double-buffered async H2D batches (T=1..2048): 0 GPU byte mismatches "
+                "(pinned_staging=%.1f MiB)\n",
+                static_cast<double>(st.pinned_staging_bytes) / (1024.0 * 1024.0));
+}
+
+// ============================================================================
+// Suite 6: Zipfian Latency (T=1, 16, 2048), Cold NVMe Throughput on C: SN850,
+//          Default 2.0 GiB Budget Check & Process Working Set Proof
+// ============================================================================
+static void run_suite6_microbench_and_ram_bound(
+    const std::string& main_path,
+    uint64_t main_bytes,
+    uint64_t main_seed
+) {
+    std::printf("\n[Suite 6] C: NVMe Microbenchmark (Zipf Latency T=1/16/2048, Cold NVMe BW, RAM Ceiling)\n");
+    const size_t rb = 2048;
+    const uint64_t total_rows = main_bytes / rb;
+
+    // 6A) Prove default 2.0 GiB config strictly stays <= 2.0 GiB and holds ~1M 2048B rows
+    {
+        optc::DirectNvmeCacheConfig def_cfg{}; // default: 2.0 GiB, 2048 B rows
+        optc::DirectNvmePleStore big_store;
+        big_store.open_flat(main_path, 0, total_rows, def_cfg);
+        const size_t alloc_b = big_store.cache_allocated_bytes();
+        const size_t cap_r   = big_store.cache_capacity_rows();
+        REQUIRE(alloc_b <= (2ULL << 30), "Default 2.0 GiB config exceeded 2.0 GiB ceiling!");
+        REQUIRE(cap_r >= 950000ULL, "Expected ~1M cached 2048B rows in 2.0 GiB budget");
+        std::printf("  [PASS] Default 2.0 GiB config: capacity=%zu rows (~%.2fM), allocated=%.3f GiB (<= 2.000 GiB STRICT)\n",
+                    cap_r,
+                    static_cast<double>(cap_r) / 1e6,
+                    static_cast<double>(alloc_b) / static_cast<double>(1ULL << 30));
+    }
+
+    // 6B) Bounded 64 MiB cache on 256 MiB..1 GiB unbuffered C: NVMe file:
+    //     Prove RSS stays bounded even after streaming 100% of the file cold!
+    const size_t rss_before = current_process_rss_bytes();
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes = 64ULL << 20; // 64 MiB strict cap (4x..16x smaller than file!)
+    cfg.row_bytes = rb;
+    cfg.io_queue_depth = 64;
+
+    optc::DirectNvmePleStore store;
+    store.open_flat(main_path, 0, total_rows, cfg);
+    REQUIRE(store.cache_allocated_bytes() <= cfg.max_cache_bytes, "64 MiB cache exceeded budget");
+
+    // Cold random-miss NVMe throughput (T=2048 batches of unique random rows, clearing cache each batch)
+    std::mt19937_64 rng(314159ULL);
+    std::uniform_int_distribution<uint64_t> full_dist(0, total_rows - 1);
+    std::vector<uint64_t> cold_ids(2048);
+    std::vector<uint8_t>  dst(2048 * rb);
+
+    constexpr int kColdBatches = 16;
+    double cold_total_ms = 0.0;
+    uint64_t cold_unique_rows = 0;
+    uint64_t cold_read_ops = 0;
+    uint64_t cold_bytes_disk = 0;
+
+    for (int b = 0; b < kColdBatches; ++b) {
+        store.clear_cache();
+        store.reset_stats();
+        for (int i = 0; i < 2048; ++i) cold_ids[i] = full_dist(rng);
+
+        auto t0 = std::chrono::steady_clock::now();
+        store.fetch_rows(cold_ids.data(), 2048, dst.data());
+        auto t1 = std::chrono::steady_clock::now();
+
+        cold_total_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        auto st = store.stats();
+        cold_unique_rows += st.unique_nvme_rows;
+        cold_read_ops    += st.nvme_read_ops;
+        cold_bytes_disk  += st.nvme_bytes_read;
+
+        // Spot-check bit-exactness
+        REQUIRE(verify_row_cpu(dst.data(), cold_ids[0] * rb, rb, main_seed), "Cold bench spot check failed");
+        REQUIRE(verify_row_cpu(dst.data() + 2047ULL * rb, cold_ids[2047] * rb, rb, main_seed), "Cold bench spot check failed");
+    }
+
+    const double cold_sec = cold_total_ms * 1e-3;
+    const double cold_rows_per_s = static_cast<double>(cold_unique_rows) / cold_sec;
+    const double cold_iops = static_cast<double>(cold_read_ops) / cold_sec;
+    const double cold_mb_s = (static_cast<double>(cold_bytes_disk) / (1024.0 * 1024.0)) / cold_sec;
+    const double cold_payload_mb_s = (static_cast<double>(cold_unique_rows * rb) / (1024.0 * 1024.0)) / cold_sec;
+
+    // Stream an additional full scan of the file through the 64 MiB cache to verify RSS never balloons
+    {
+        const uint64_t stride = std::max<uint64_t>(1, total_rows / 65536ULL);
+        std::vector<uint64_t> scan_ids(1024);
+        for (uint64_t r = 0; r < total_rows; r += stride * 1024ULL) {
+            int cnt = 0;
+            for (int i = 0; i < 1024 && (r + static_cast<uint64_t>(i) * stride) < total_rows; ++i) {
+                scan_ids[i] = r + static_cast<uint64_t>(i) * stride;
+                cnt++;
+            }
+            store.fetch_rows(scan_ids.data(), cnt, dst.data());
+        }
+    }
+    const size_t rss_after_scan = current_process_rss_bytes();
+    const double rss_delta_mb = (rss_after_scan > rss_before)
+        ? static_cast<double>(rss_after_scan - rss_before) / (1024.0 * 1024.0)
+        : 0.0;
+
+    // Zipfian (alpha=1.20, matching BPE token/n-gram skew) warmup + steady-state hot-hit latency for T=1, T=16, T=2048
+    store.clear_cache();
+    store.reset_stats();
+    ZipfSampler zipf(total_rows, 1.20);
+
+    // Warm up Zipfian working set (200k lookups)
+    std::vector<uint64_t> warm_ids(2048);
+    for (int iter = 0; iter < 100; ++iter) {
+        for (int i = 0; i < 2048; ++i) warm_ids[i] = zipf.sample(rng);
+        store.fetch_rows(warm_ids.data(), 2048, dst.data());
+    }
+
+    // Measure Zipfian hit rate & latency across T=1, T=16, T=2048
+    auto bench_zipf = [&](int T, int iters, double& out_p50_us, double& out_p99_us, double& out_hit_rate) {
+        store.reset_stats();
+        std::vector<double> lat_us;
+        lat_us.reserve(static_cast<size_t>(iters));
+        std::vector<uint64_t> ids(static_cast<size_t>(T));
+        for (int it = 0; it < iters; ++it) {
+            for (int i = 0; i < T; ++i) ids[i] = zipf.sample(rng);
+            auto t0 = std::chrono::steady_clock::now();
+            store.fetch_rows(ids.data(), T, dst.data());
+            auto t1 = std::chrono::steady_clock::now();
+            lat_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        auto st = store.stats();
+        out_p50_us = percentile_us(lat_us, 0.50);
+        out_p99_us = percentile_us(lat_us, 0.99);
+        out_hit_rate = st.hit_rate();
+    };
+
+    double t1_p50 = 0, t1_p99 = 0, t1_hr = 0;
+    double t16_p50 = 0, t16_p99 = 0, t16_hr = 0;
+    double t2048_p50 = 0, t2048_p99 = 0, t2048_hr = 0;
+    bench_zipf(1,    5000, t1_p50,    t1_p99,    t1_hr);
+    bench_zipf(16,   1000, t16_p50,   t16_p99,   t16_hr);
+    bench_zipf(2048, 50,   t2048_p50, t2048_p99, t2048_hr);
+
+    // Pure hot-row latency (100% cache hit, T=1, T=16, T=2048)
+    auto bench_pure_hot = [&](int T, int iters, double& out_p50_us) {
+        std::vector<uint64_t> ids(static_cast<size_t>(T));
+        for (int i = 0; i < T; ++i) ids[i] = static_cast<uint64_t>(i % 256);
+        store.fetch_rows(ids.data(), T, dst.data()); // ensure resident
+        const int inner = (T == 1) ? 100 : 1;
+        std::vector<double> lat_us;
+        lat_us.reserve(static_cast<size_t>(iters));
+        for (int it = 0; it < iters; ++it) {
+            auto t0 = std::chrono::steady_clock::now();
+            for (int r = 0; r < inner; ++r) {
+                store.fetch_rows(ids.data(), T, dst.data());
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            lat_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / static_cast<double>(inner));
+        }
+        out_p50_us = percentile_us(lat_us, 0.50);
+    };
+    double hot1_p50 = 0, hot16_p50 = 0, hot2048_p50 = 0;
+    bench_pure_hot(1,    500,   hot1_p50);
+    bench_pure_hot(16,   2000,  hot16_p50);
+    bench_pure_hot(2048, 100,   hot2048_p50);
+
+    std::printf("  Cold NVMe Random-Miss (QD=64, T=2048 x %d, file=%.0f MiB, direct_io=%d):\n"
+                "    %.0f rows/s | %.0f IOPS | %.1f MB/s raw NVMe (%.1f MB/s payload)\n",
+                kColdBatches,
+                static_cast<double>(main_bytes) / (1024.0 * 1024.0),
+                store.direct_io_active() ? 1 : 0,
+                cold_rows_per_s, cold_iops, cold_mb_s, cold_payload_mb_s);
+    std::printf("  Zipf(alpha=1.20, 64 MiB cache / %.0f MiB file):\n"
+                "    T=1   : hit=%.2f%% | p50=%.2f us | p99=%.2f us (pure-hot p50=%.3f us)\n"
+                "    T=16  : hit=%.2f%% | p50=%.2f us | p99=%.2f us (pure-hot p50=%.2f us)\n"
+                "    T=2048: hit=%.2f%% | p50=%.1f us | p99=%.1f us (pure-hot p50=%.1f us)\n",
+                static_cast<double>(main_bytes) / (1024.0 * 1024.0),
+                t1_hr * 100.0, t1_p50, t1_p99, hot1_p50,
+                t16_hr * 100.0, t16_p50, t16_p99, hot16_p50,
+                t2048_hr * 100.0, t2048_p50, t2048_p99, hot2048_p50);
+    std::printf("  Host RAM Bound Proof:\n"
+                "    cache_allocated=%.2f MiB (cap=64.00 MiB) | process_rss_delta=%.2f MiB (before=%.1f MiB -> after=%.1f MiB)\n",
+                static_cast<double>(store.cache_allocated_bytes()) / (1024.0 * 1024.0),
+                rss_delta_mb,
+                static_cast<double>(rss_before) / (1024.0 * 1024.0),
+                static_cast<double>(rss_after_scan) / (1024.0 * 1024.0));
+
+    REQUIRE(hot1_p50 < 50.0, "Hot-row T=1 latency exceeded 50 us target!");
+    REQUIRE(t1_p50 < 50.0, "Zipf T=1 median latency exceeded 50 us target!");
+    REQUIRE(t1_hr >= 0.90, "Expected Zipf hit rate >= 90%");
+    REQUIRE(rss_delta_mb < 128.0, "Process RSS delta exceeded 2x cache cap (possible page-cache or leak bloat!)");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    uint64_t size_mb = 256;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--size-mb") == 0 && i + 1 < argc) {
+            size_mb = std::max<uint64_t>(64, static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10)));
+        }
+    }
+
+    const uint64_t main_bytes = size_mb << 20;
+    const uint64_t main_seed  = 0x2026CAFEBABE1234ULL;
+    const uint64_t eof_bytes  = 1000003ULL; // intentionally NOT a multiple of 4096!
+    const uint64_t eof_seed   = 0xFEEDFACE98765432ULL;
+
+    TempFileGuard main_guard(make_temp_nvme_path("main"));
+    TempFileGuard eof_guard(make_temp_nvme_path("unaligned_eof"));
+
+    std::printf("=== Phase 3 Direct NVMe PLE Cache Unit Test & Microbench ===\n");
+    std::printf("Creating synthetic unbuffered file (%llu MiB) on C: NVMe: %s\n",
+                static_cast<unsigned long long>(size_mb), main_guard.path.c_str());
+    const double write_ms = write_synthetic_nvme_file(main_guard.path, main_bytes, main_seed);
+    write_synthetic_nvme_file(eof_guard.path, eof_bytes, eof_seed);
+    std::printf("Created in %.1f ms (%.1f MB/s unbuffered write)\n",
+                write_ms, (static_cast<double>(main_bytes) / (1024.0 * 1024.0)) / (write_ms * 1e-3));
+
+    run_suite1_bit_exactness(main_guard.path, main_bytes, main_seed, eof_guard.path, eof_bytes, eof_seed);
+    run_suite2_batch_dedup(main_guard.path, main_bytes, main_seed);
+    run_suite3_clock_eviction(main_guard.path, main_bytes, main_seed);
+    run_suite4_multithread(main_guard.path, main_bytes, main_seed);
+    run_suite5_async_h2d_gpu(main_guard.path, main_bytes, main_seed);
+    run_suite6_microbench_and_ram_bound(main_guard.path, main_bytes, main_seed);
+
+    std::printf("\n[ALL PASS] Phase 3 Direct NVMe PLE Cache: all 6 suites passed!\n");
+    return 0;
+}

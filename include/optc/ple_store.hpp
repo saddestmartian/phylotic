@@ -7,6 +7,8 @@
 //   - Pinned host staging buffer -> async H2D DMA -> GPU `ple_dequant_*_kernel` (100% CUDA-Graph safe!)
 //   - Cross-platform Windows (CreateFileMapping/MapViewOfFile/_aligned_malloc) + POSIX (mmap/pread).
 
+#include "model_shape.hpp"
+
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -24,7 +27,9 @@
 #include <exception>
 #include <fstream>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -75,10 +80,11 @@ static constexpr int kPleShards             = 128;
 static constexpr int32_t kQwen4EosToken     = 248044;
 
 enum class HostPleStorageMode : uint8_t {
-    NONE          = 0,
-    MMAP_FP8      = 1,
-    RESIDENT_INT4 = 2,
-    DF11_FP8      = 3,
+    NONE              = 0,
+    MMAP_FP8          = 1,
+    RESIDENT_INT4     = 2,
+    DF11_FP8          = 3,
+    DIRECT_NVME_CACHE = 4, // Direct unbuffered NVMe + bounded <=2 GiB CLOCK row cache
 };
 
 static constexpr char kOpDf11Magic[8] = {'O', 'P', 'D', 'F', '1', '1', 'v', '1'};
@@ -114,6 +120,72 @@ struct alignas(8) OpDf11Header {
 };
 static_assert(sizeof(OpDf11Header) == 512, "OpDf11Header must be exactly 512 bytes");
 static_assert(offsetof(OpDf11Header, header_crc_fnv1a) == 424, "OpDf11Header CRC offset mismatch");
+
+static constexpr char     kOpNg3Magic[8]      = {'O', 'P', 'N', 'G', '3', 'v', '0', '1'};
+static constexpr char     kOpPleNg3MagicV1[8] = {'O', 'P', 'N', 'G', '3', 'v', '1', '\0'};
+static constexpr uint32_t kOpNg3Version       = 1;
+static constexpr uint32_t kOpNg3Mul1Magic     = 0x83DCD12Du;
+static constexpr uint32_t kOpNg3RowBytes      = 62;  // 31 x int16 (1 fp16 scale + 30 uint16 K=3 trellis)
+static constexpr uint32_t kOpNg3HeadDim       = 160; // 16 heads x 160 = 2560
+
+// Exact 512-byte little-endian binary header for sector-aligned `ng3` PLE `.ple` files (`OPNG3v01`):
+//   Python struct: '<8s8I2i6Q3q16q16qQ128s'
+//   - Bytes [0..511]:                    OpNg3Header
+//   - Bytes [head_bias_offset .. +5120): F16 [16, 160] head_bias (optional; 0 if stored only in `.jane`)
+//   - Bytes [data_offset .. +data_bytes): contiguous flat [total_rows, row_bytes] (4 KiB-aligned start & EOF pad)
+struct alignas(8) OpNg3Header {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint32_t trellis_k;
+    uint32_t head_dim;
+    uint32_t row_bytes;
+    uint32_t num_heads;
+    uint32_t n_shards;
+    uint32_t mul1_magic;
+    int32_t  eos_token_id;
+    int32_t  ngram_size;
+    uint64_t shard_rows;
+    uint64_t total_rows;
+    uint64_t data_offset;
+    uint64_t data_bytes;
+    uint64_t head_bias_offset;
+    uint64_t head_bias_bytes;
+    int64_t  multipliers[3];
+    int64_t  head_sizes[kPleNgramHeads];
+    int64_t  head_offsets[kPleNgramHeads];
+    uint64_t header_crc_fnv1a;
+    uint8_t  reserved[128];
+};
+static_assert(sizeof(OpNg3Header) == 512, "OpNg3Header must be exactly 512 bytes");
+static_assert(offsetof(OpNg3Header, header_crc_fnv1a) == 376, "OpNg3Header CRC offset mismatch");
+
+// Alternate compact header layout (`OPNG3v1\0`, `<8sIIIIIIQQQQiIII3q16q16qQQ136s`)
+struct alignas(8) OpPleNg3HeaderV1 {
+    char     magic[8];
+    uint32_t version;
+    uint32_t flags;
+    uint32_t row_bytes;
+    uint32_t head_dim;
+    uint32_t n_heads;
+    uint32_t n_shards;
+    uint64_t shard_rows;
+    uint64_t total_rows;
+    uint64_t data_offset;
+    uint64_t data_bytes;
+    int32_t  eos_token_id;
+    uint32_t trellis_k;
+    uint32_t codebook_mul1;
+    uint32_t reserved0;
+    int64_t  multipliers[3];
+    int64_t  head_sizes[kPleNgramHeads];
+    int64_t  head_offsets[kPleNgramHeads];
+    uint64_t payload_fnv1a;
+    uint64_t header_crc_fnv1a;
+    uint8_t  reserved[136];
+};
+static_assert(sizeof(OpPleNg3HeaderV1) == 512, "OpPleNg3HeaderV1 must be exactly 512 bytes");
+static_assert(offsetof(OpPleNg3HeaderV1, header_crc_fnv1a) == 368, "OpPleNg3HeaderV1 CRC offset mismatch");
 
 inline uint64_t ple_fnv1a_64(const void* data, size_t n) noexcept {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -241,6 +313,42 @@ inline void ple_ngram_row_ids(
         }
         for (int h = kPleNgramHeadsPerOrder; h < kPleNgramHeads; ++h) {
             row[h] = (u3 % static_cast<uint64_t>(p.head_sizes[h])) + static_cast<uint64_t>(p.head_offsets[h]);
+        }
+        prev2 = prev1;
+        prev1 = x0;
+    }
+}
+
+// Exact Flash-Next `ng3` row-ID hash using signed Euclidean modulo (matches torch.remainder bit-for-bit!)
+inline void ple_ngram_row_ids_euclid(
+    const PleHashParams& p,
+    const int32_t* tokens,
+    int T,
+    const PleNgramHistory& history,
+    uint64_t* out
+) {
+    int32_t prev1 = history.prev1;
+    int32_t prev2 = history.prev2;
+    const int64_t m0 = p.multipliers[0];
+    const int64_t m1 = p.multipliers[1];
+    const int64_t m2 = p.multipliers[2];
+    auto euclid_mod = [](int64_t x, int64_t sz) noexcept -> uint64_t {
+        int64_t r = x % sz;
+        if (r < 0) r += sz;
+        return static_cast<uint64_t>(r);
+    };
+    for (int t = 0; t < T; ++t) {
+        const int32_t x0 = tokens[t];
+        const int32_t h1 = prev1;
+        const int32_t h2 = (prev1 == p.eos) ? p.eos : prev2;
+        const int64_t mixed2 = (static_cast<int64_t>(x0) * m0) ^ (static_cast<int64_t>(h1) * m1);
+        const int64_t mixed3 = mixed2 ^ (static_cast<int64_t>(h2) * m2);
+        uint64_t* row = out + static_cast<size_t>(t) * kPleNgramHeads;
+        for (int h = 0; h < kPleNgramHeadsPerOrder; ++h) {
+            row[h] = euclid_mod(mixed2, p.head_sizes[h]) + static_cast<uint64_t>(p.head_offsets[h]);
+        }
+        for (int h = kPleNgramHeadsPerOrder; h < kPleNgramHeads; ++h) {
+            row[h] = euclid_mod(mixed3, p.head_sizes[h]) + static_cast<uint64_t>(p.head_offsets[h]);
         }
         prev2 = prev1;
         prev1 = x0;
@@ -1029,6 +1137,1487 @@ private:
     std::vector<int32_t> scratch_mi_;
 };
 
+// ============================================================================
+// Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Direct Unbuffered NVMe PLE Store
+//   - Direct unbuffered NVMe I/O:
+//       * Windows: CreateFileW(FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS)
+//                  + 4 KiB sector-aligned pooled buffers + Win32 IOCP (GetQueuedCompletionStatusEx)
+//       * POSIX:   O_DIRECT + pread (graceful buffered pread fallback if FS rejects O_DIRECT)
+//   - Strictly bounded host RAM (`max_cache_bytes`, default 2.0 GiB):
+//       * Sharded power-of-2 open-addressing hash table (backward-shift deletion: zero tombstones)
+//       * 2-bit saturating CLOCK-Sweep eviction (cold probation at ref=0, hot rows up to ref=3)
+//       * Pre-allocated 4 KiB-aligned row slab + reusable per-context batch scratch (zero steady-state malloc)
+//   - Automatic intra-batch row_id deduplication + sorted 4 KiB sector coalescing
+//   - Double-buffered pinned host staging (`cudaHostAlloc`) + `fetch_rows_async_h2d`
+//   - Thread-safe concurrent reads across independent pooled IOCP contexts & sharded cache
+// ============================================================================
+struct DirectNvmeTableDesc {
+    std::string path;            // Backing NVMe file path (UTF-8)
+    uint64_t    base_offset = 0; // Arbitrary byte offset in file (need not be 4 KiB aligned)
+    uint64_t    num_rows    = 0; // Row count in this table segment
+};
+
+struct DirectNvmeCacheConfig {
+    size_t max_cache_bytes    = 2ULL << 30; // Strict host RAM budget (default 2.0 GiB)
+    size_t row_bytes          = 2048;       // Fixed row stride in bytes (arbitrary >= 1)
+    size_t io_queue_depth     = 64;         // Max concurrent overlapped NVMe reads per context (1..256)
+    size_t coalesce_max_bytes = 65536;      // Max coalesced 4 KiB-aligned NVMe read span
+    size_t coalesce_gap_bytes = 0;          // Max gap between aligned sectors to coalesce (0 = same/adjacent)
+    size_t num_shards         = 64;         // Power-of-2 cache shards for low-contention MT access
+    size_t staging_max_rows   = 0;          // Optional upfront double-buffered pinned staging capacity (0 = lazy)
+    bool   use_direct_io      = true;       // FILE_FLAG_NO_BUFFERING (Win32) / O_DIRECT (POSIX)
+    bool   strict_direct_io   = false;      // If true, throw instead of falling back when O_DIRECT unavailable
+};
+
+struct DirectNvmeCacheStats {
+    uint64_t lookups               = 0;
+    uint64_t cache_hits            = 0;
+    uint64_t cache_misses          = 0;
+    uint64_t batch_dedup_saved     = 0;
+    uint64_t unique_nvme_rows      = 0;
+    uint64_t nvme_read_ops         = 0;
+    uint64_t nvme_bytes_read       = 0;
+    uint64_t evictions             = 0;
+    size_t   cache_capacity_rows   = 0;
+    size_t   cache_used_rows       = 0;
+    size_t   cache_allocated_bytes = 0;
+    size_t   pinned_staging_bytes  = 0;
+    bool     direct_io_active      = false;
+
+    double hit_rate() const noexcept {
+        return lookups ? static_cast<double>(cache_hits) / static_cast<double>(lookups) : 0.0;
+    }
+};
+
+class DirectNvmePleStore {
+public:
+    static constexpr uint64_t kSectorSize = 4096ULL;
+    static constexpr uint64_t kEmptyKey   = UINT64_MAX;
+    static constexpr uint32_t kInvalidSlot = UINT32_MAX;
+    static constexpr uint8_t  kMaxClockRef = 3;
+
+    DirectNvmePleStore() = default;
+    ~DirectNvmePleStore() { close(); }
+
+    DirectNvmePleStore(const DirectNvmePleStore&) = delete;
+    DirectNvmePleStore& operator=(const DirectNvmePleStore&) = delete;
+
+    static inline uint64_t hash64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    void open_flat(
+        const std::string& path,
+        uint64_t base_offset,
+        uint64_t total_rows,
+        const DirectNvmeCacheConfig& cfg = DirectNvmeCacheConfig{}
+    ) {
+        std::vector<DirectNvmeTableDesc> tables(1);
+        tables[0].path = path;
+        tables[0].base_offset = base_offset;
+        tables[0].num_rows = total_rows;
+        open_tables(tables, cfg);
+    }
+
+    void open_tables(
+        const std::vector<DirectNvmeTableDesc>& tables,
+        const DirectNvmeCacheConfig& cfg = DirectNvmeCacheConfig{}
+    ) {
+        close();
+        if (tables.empty()) {
+            throw std::invalid_argument("DirectNvmePleStore::open_tables: empty table list");
+        }
+        if (cfg.row_bytes == 0) {
+            throw std::invalid_argument("DirectNvmePleStore::open_tables: row_bytes must be > 0");
+        }
+        if (cfg.max_cache_bytes == 0) {
+            throw std::invalid_argument("DirectNvmePleStore::open_tables: max_cache_bytes must be > 0");
+        }
+
+        cfg_ = cfg;
+        row_bytes_ = cfg.row_bytes;
+        const size_t min_aligned_row = static_cast<size_t>(
+            ((kSectorSize - 1ULL) + static_cast<uint64_t>(row_bytes_) + (kSectorSize - 1ULL)) & ~(kSectorSize - 1ULL));
+        slot_io_bytes_ = std::max<size_t>(
+            align_up_sector(std::max<size_t>(cfg.coalesce_max_bytes, static_cast<size_t>(kSectorSize))),
+            min_aligned_row);
+        io_qd_ = std::max<size_t>(1, std::min<size_t>(cfg.io_queue_depth ? cfg.io_queue_depth : 64, 256));
+        coalesce_gap_bytes_ = align_up_sector(cfg.coalesce_gap_bytes);
+
+        // Deduplicate backing file paths and build table index
+        unique_files_.clear();
+        table_metas_.clear();
+        table_row_ends_.clear();
+        table_metas_.reserve(tables.size());
+        table_row_ends_.reserve(tables.size());
+
+        uint64_t running_rows = 0;
+        bool all_equal = true;
+        const uint64_t first_rows = tables[0].num_rows;
+        for (size_t i = 0; i < tables.size(); ++i) {
+            const auto& td = tables[i];
+            if (td.path.empty() || td.num_rows == 0) {
+                throw std::invalid_argument("DirectNvmePleStore::open_tables: invalid table path or num_rows");
+            }
+            if (td.num_rows != first_rows) all_equal = false;
+            uint32_t fidx = UINT32_MAX;
+            for (uint32_t j = 0; j < unique_files_.size(); ++j) {
+                if (unique_files_[j].path == td.path) {
+                    fidx = j;
+                    break;
+                }
+            }
+            if (fidx == UINT32_MAX) {
+                fidx = static_cast<uint32_t>(unique_files_.size());
+                FileMeta fm{};
+                fm.path = td.path;
+#ifdef _WIN32
+                fm.wpath = utf8_to_wide(td.path);
+#endif
+                unique_files_.push_back(std::move(fm));
+            }
+            TableMeta tm{};
+            tm.file_idx = fidx;
+            tm.base_offset = td.base_offset;
+            tm.row_start = running_rows;
+            tm.num_rows = td.num_rows;
+            running_rows += td.num_rows;
+            table_metas_.push_back(tm);
+            table_row_ends_.push_back(running_rows);
+        }
+        total_rows_ = running_rows;
+        uniform_table_rows_ = (all_equal && first_rows > 0) ? first_rows : 0;
+
+        // Open and validate primary I/O context (verifies files exist, sizes cover all tables, and Direct I/O status)
+        try {
+            // Scale primary IO queue depth if max_cache_bytes is very small so IO buffers fit cleanly in budget
+            while (io_qd_ > 1 && io_qd_ * slot_io_bytes_ > cfg_.max_cache_bytes / 4ULL) {
+                io_qd_ >>= 1;
+            }
+            if (io_qd_ == 1 && slot_io_bytes_ > cfg_.max_cache_bytes / 4ULL &&
+                min_aligned_row < slot_io_bytes_) {
+                slot_io_bytes_ = min_aligned_row;
+            }
+            const size_t primary_io_bytes = io_qd_ * slot_io_bytes_;
+
+            auto primary_ctx = create_io_context();
+            direct_io_active_ = primary_ctx->direct_io;
+
+            // Validate every table's byte range against actual on-disk file size
+            for (size_t i = 0; i < table_metas_.size(); ++i) {
+                const auto& tm = table_metas_[i];
+                const uint64_t fsz = unique_files_[tm.file_idx].file_size;
+                const uint64_t need = tm.base_offset + tm.num_rows * static_cast<uint64_t>(row_bytes_);
+                if (need > fsz) {
+                    throw std::runtime_error(
+                        "DirectNvmePleStore::open_tables: table " + std::to_string(i) +
+                        " exceeds file size (need=" + std::to_string(need) +
+                        " file_size=" + std::to_string(fsz) + ")");
+                }
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(io_pool_mu_);
+                io_pool_.push_back(std::move(primary_ctx));
+                io_ctx_count_ = 1;
+            }
+
+            // Allocate strictly bounded sharded CLOCK cache within max_cache_bytes
+            const size_t cache_budget = (cfg_.max_cache_bytes > primary_io_bytes)
+                ? (cfg_.max_cache_bytes - primary_io_bytes)
+                : 0;
+            init_cache_shards(cache_budget, primary_io_bytes);
+
+            is_open_ = true;
+
+            if (cfg_.staging_max_rows > 0) {
+                init_pinned_staging(cfg_.staging_max_rows);
+            }
+        } catch (...) {
+            close();
+            throw;
+        }
+    }
+
+    void close() noexcept {
+        // Synchronize and release pinned H2D staging buffers first
+        free_pinned_staging();
+
+        is_open_ = false;
+
+        // Release all I/O contexts
+        {
+            std::lock_guard<std::mutex> lk(io_pool_mu_);
+            io_pool_.clear();
+            io_ctx_count_ = 0;
+        }
+
+        // Release cache slabs and shard metadata
+        shards_.clear();
+        if (data_slab_ != nullptr) {
+            aligned_free_4k(data_slab_);
+            data_slab_ = nullptr;
+        }
+        data_slab_bytes_ = 0;
+        cache_capacity_rows_ = 0;
+        cache_allocated_bytes_ = 0;
+        shard_mask_ = 0;
+        shard_bits_ = 0;
+        total_rows_ = 0;
+        uniform_table_rows_ = 0;
+        row_bytes_ = 0;
+        direct_io_active_ = false;
+        unique_files_.clear();
+        table_metas_.clear();
+        table_row_ends_.clear();
+        reset_global_stats();
+    }
+
+    bool is_open() const noexcept { return is_open_; }
+    bool direct_io_active() const noexcept { return direct_io_active_; }
+    size_t row_bytes() const noexcept { return row_bytes_; }
+    uint64_t total_rows() const noexcept { return total_rows_; }
+    size_t num_tables() const noexcept { return table_metas_.size(); }
+    size_t cache_capacity_rows() const noexcept { return cache_capacity_rows_; }
+    size_t cache_allocated_bytes() const noexcept { return cache_allocated_bytes_; }
+    size_t max_cache_bytes() const noexcept { return cfg_.max_cache_bytes; }
+
+    uint64_t encode_table_row_id(size_t table_idx, uint64_t local_row) const {
+        if (table_idx >= table_metas_.size() || local_row >= table_metas_[table_idx].num_rows) {
+            throw std::out_of_range("DirectNvmePleStore::encode_table_row_id: out of range");
+        }
+        return table_metas_[table_idx].row_start + local_row;
+    }
+
+    void clear_cache() {
+        if (!is_open_) return;
+        for (auto& sp : shards_) {
+            std::lock_guard<std::mutex> lk(sp->mu);
+            std::fill(sp->ht_keys.begin(), sp->ht_keys.end(), kEmptyKey);
+            std::fill(sp->ht_slots.begin(), sp->ht_slots.end(), kInvalidSlot);
+            std::fill(sp->slot_keys.begin(), sp->slot_keys.end(), kEmptyKey);
+            std::fill(sp->slot_ref.begin(), sp->slot_ref.end(), uint8_t{0});
+            sp->used_slots = 0;
+            sp->clock_hand = 0;
+        }
+    }
+
+    void reset_stats() {
+        for (auto& sp : shards_) {
+            std::lock_guard<std::mutex> lk(sp->mu);
+            sp->hits = 0;
+            sp->misses = 0;
+            sp->evictions = 0;
+        }
+        reset_global_stats();
+    }
+
+    DirectNvmeCacheStats stats() const {
+        DirectNvmeCacheStats st{};
+        st.cache_capacity_rows = cache_capacity_rows_;
+        st.cache_allocated_bytes = cache_allocated_bytes_;
+        st.direct_io_active = direct_io_active_;
+        for (const auto& sp : shards_) {
+            std::lock_guard<std::mutex> lk(sp->mu);
+            st.cache_hits += sp->hits;
+            st.cache_misses += sp->misses;
+            st.evictions += sp->evictions;
+            st.cache_used_rows += sp->used_slots;
+        }
+        st.lookups = st.cache_hits + st.cache_misses;
+        st.batch_dedup_saved = stat_dedup_saved_.load(std::memory_order_relaxed);
+        st.unique_nvme_rows  = stat_unique_nvme_rows_.load(std::memory_order_relaxed);
+        st.nvme_read_ops     = stat_nvme_read_ops_.load(std::memory_order_relaxed);
+        st.nvme_bytes_read   = stat_nvme_bytes_read_.load(std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(staging_mu_);
+            st.pinned_staging_bytes = h_staging_cap_rows_ * row_bytes_ * 2ULL;
+        }
+        return st;
+    }
+
+    // Core synchronous batch row gather (thread-safe, deduped, coalesced, direct unbuffered NVMe).
+    // `dst_pinned_or_host` must have room for `count * row_bytes()` bytes.
+    void fetch_rows(const uint64_t* row_ids, int count, void* dst_pinned_or_host) {
+        if (count <= 0) return;
+        if (!is_open_) {
+            throw std::logic_error("DirectNvmePleStore::fetch_rows: store is not open");
+        }
+        if (row_ids == nullptr || dst_pinned_or_host == nullptr) {
+            throw std::invalid_argument("DirectNvmePleStore::fetch_rows: null pointer");
+        }
+
+        auto* dst_bytes = static_cast<uint8_t*>(dst_pinned_or_host);
+        const size_t rb = row_bytes_;
+
+        constexpr int kSmallMissCap = 64;
+        struct RawMiss {
+            uint64_t rid;
+            int32_t  dst_pos;
+        };
+        RawMiss small_misses[kSmallMissCap];
+        int n_small_misses = 0;
+
+        // Lazily acquired only if > 0 misses occur (zero pool locking on 100%-hit batches!)
+        std::unique_ptr<IoContext> io_ctx;
+        struct IoCtxGuard {
+            DirectNvmePleStore* self;
+            std::unique_ptr<IoContext>& ctx;
+            ~IoCtxGuard() noexcept {
+                if (ctx) self->release_io_context(std::move(ctx));
+            }
+        } ctx_guard{this, io_ctx};
+
+        auto ensure_ctx_with_raw_misses = [&]() {
+            if (!io_ctx) {
+                io_ctx = acquire_io_context();
+                io_ctx->scratch.raw_misses.clear();
+                for (int k = 0; k < n_small_misses; ++k) {
+                    io_ctx->scratch.raw_misses.push_back(
+                        BatchScratch::RawMissItem{small_misses[k].rid, small_misses[k].dst_pos});
+                }
+            }
+        };
+
+        // Pass 1: Probe sharded CLOCK cache with 4-ahead bucket prefetch
+        constexpr int kPre = 4;
+        const int pe = std::min(count, kPre);
+        for (int i = 0; i < pe; ++i) {
+            prefetch_shard_bucket(row_ids[i]);
+        }
+
+        const bool has_cache = (cache_capacity_rows_ > 0);
+        for (int i = 0; i < count; ++i) {
+            if (i + kPre < count) {
+                prefetch_shard_bucket(row_ids[i + kPre]);
+            }
+            const uint64_t rid = row_ids[i];
+            if (rid >= total_rows_) {
+                throw std::out_of_range("DirectNvmePleStore::fetch_rows: row_id out of bounds");
+            }
+            bool hit = false;
+            if (has_cache) {
+                hit = lookup_and_copy(rid, dst_bytes + static_cast<size_t>(i) * rb);
+            }
+            if (!hit) {
+                if (io_ctx) {
+                    io_ctx->scratch.raw_misses.push_back(BatchScratch::RawMissItem{rid, static_cast<int32_t>(i)});
+                } else if (n_small_misses < kSmallMissCap) {
+                    small_misses[n_small_misses++] = RawMiss{rid, static_cast<int32_t>(i)};
+                } else {
+                    ensure_ctx_with_raw_misses();
+                    io_ctx->scratch.raw_misses.push_back(BatchScratch::RawMissItem{rid, static_cast<int32_t>(i)});
+                }
+            }
+        }
+
+        if (!io_ctx && n_small_misses == 0) {
+            return; // 100% cache hit fast path!
+        }
+
+        // Pass 2: Deduplicate misses, sort by (file_idx, aligned_off), coalesce sectors, issue Direct NVMe I/O
+        ensure_ctx_with_raw_misses();
+        auto& sc = io_ctx->scratch;
+        const size_t n_misses = sc.raw_misses.size();
+        if (n_misses == 0) return;
+
+        sc.prepare_dedup(n_misses * 2ULL);
+        const uint32_t epoch = sc.next_epoch();
+        const size_t dmask = sc.dedup_cap - 1ULL;
+
+        sc.unique_misses.clear();
+        sc.miss_refs.clear();
+        sc.unique_misses.reserve(n_misses);
+        sc.miss_refs.reserve(n_misses);
+
+        uint64_t dedup_saved = 0;
+        for (size_t m = 0; m < n_misses; ++m) {
+            const uint64_t rid = sc.raw_misses[m].rid;
+            const int32_t  pos = sc.raw_misses[m].dst_pos;
+
+            size_t b = static_cast<size_t>(hash64(rid)) & dmask;
+            int32_t uidx = -1;
+            while (sc.dedup_epochs[b] == epoch) {
+                if (sc.dedup_keys[b] == rid) {
+                    uidx = sc.dedup_uidx[b];
+                    break;
+                }
+                b = (b + 1ULL) & dmask;
+            }
+
+            if (uidx >= 0) {
+                const int32_t ref_id = static_cast<int32_t>(sc.miss_refs.size());
+                sc.miss_refs.push_back(BatchScratch::MissRef{pos, sc.unique_misses[static_cast<size_t>(uidx)].head_ref});
+                sc.unique_misses[static_cast<size_t>(uidx)].head_ref = ref_id;
+                dedup_saved++;
+            } else {
+                uint32_t fidx = 0;
+                uint64_t byte_off = 0;
+                resolve_row_location(rid, fidx, byte_off);
+                const uint64_t a_off = byte_off & ~(kSectorSize - 1ULL);
+                const uint64_t a_end = (byte_off + static_cast<uint64_t>(rb) + (kSectorSize - 1ULL)) & ~(kSectorSize - 1ULL);
+
+                const int32_t new_uidx = static_cast<int32_t>(sc.unique_misses.size());
+                const int32_t ref_id = static_cast<int32_t>(sc.miss_refs.size());
+                sc.miss_refs.push_back(BatchScratch::MissRef{pos, -1});
+                sc.unique_misses.push_back(BatchScratch::UniqueMiss{rid, fidx, byte_off, a_off, a_end, ref_id});
+
+                sc.dedup_epochs[b] = epoch;
+                sc.dedup_keys[b] = rid;
+                sc.dedup_uidx[b] = new_uidx;
+            }
+        }
+
+        const size_t n_unique = sc.unique_misses.size();
+        sc.sorted_order.resize(n_unique);
+        for (size_t i = 0; i < n_unique; ++i) sc.sorted_order[i] = static_cast<uint32_t>(i);
+        if (n_unique > 1) {
+            std::sort(sc.sorted_order.begin(), sc.sorted_order.end(), [&](uint32_t a, uint32_t b) {
+                const auto& ua = sc.unique_misses[a];
+                const auto& ub = sc.unique_misses[b];
+                if (ua.file_idx != ub.file_idx) return ua.file_idx < ub.file_idx;
+                return ua.aligned_off < ub.aligned_off;
+            });
+        }
+
+        // Coalesce sorted unique misses into aligned NVMe reads <= slot_io_bytes_
+        sc.reads.clear();
+        const uint64_t max_span = static_cast<uint64_t>(slot_io_bytes_);
+        const uint64_t max_gap  = static_cast<uint64_t>(coalesce_gap_bytes_);
+        {
+            size_t i = 0;
+            while (i < n_unique) {
+                const auto& first = sc.unique_misses[sc.sorted_order[i]];
+                uint32_t fidx = first.file_idx;
+                uint64_t r_beg = first.aligned_off;
+                uint64_t r_end = first.aligned_end;
+                size_t j = i + 1;
+                while (j < n_unique) {
+                    const auto& nxt = sc.unique_misses[sc.sorted_order[j]];
+                    if (nxt.file_idx != fidx) break;
+                    if (nxt.aligned_off > r_end + max_gap) break;
+                    const uint64_t cand_end = std::max(r_end, nxt.aligned_end);
+                    if (cand_end - r_beg > max_span) break;
+                    r_end = cand_end;
+                    ++j;
+                }
+                sc.reads.push_back(BatchScratch::CoalescedRead{
+                    fidx, r_beg, static_cast<size_t>(r_end - r_beg), i, j - i
+                });
+                i = j;
+            }
+        }
+
+        uint64_t bytes_read = 0;
+        execute_coalesced_reads(*io_ctx, dst_bytes, has_cache, bytes_read);
+
+        if (dedup_saved > 0) {
+            stat_dedup_saved_.fetch_add(dedup_saved, std::memory_order_relaxed);
+        }
+        stat_unique_nvme_rows_.fetch_add(static_cast<uint64_t>(n_unique), std::memory_order_relaxed);
+        stat_nvme_read_ops_.fetch_add(static_cast<uint64_t>(sc.reads.size()), std::memory_order_relaxed);
+        stat_nvme_bytes_read_.fetch_add(bytes_read, std::memory_order_relaxed);
+    }
+
+    // Table-scoped synchronous convenience helper
+    void fetch_table_rows(size_t table_idx, const uint64_t* local_row_ids, int count, void* dst_pinned_or_host) {
+        if (count <= 0) return;
+        if (table_idx >= table_metas_.size()) {
+            throw std::out_of_range("DirectNvmePleStore::fetch_table_rows: table_idx out of range");
+        }
+        const auto& tm = table_metas_[table_idx];
+        constexpr int kStackCap = 256;
+        uint64_t stack_ids[kStackCap];
+        std::vector<uint64_t> heap_ids;
+        uint64_t* gids = stack_ids;
+        if (count > kStackCap) {
+            heap_ids.resize(static_cast<size_t>(count));
+            gids = heap_ids.data();
+        }
+        for (int i = 0; i < count; ++i) {
+            if (local_row_ids[i] >= tm.num_rows) {
+                throw std::out_of_range("DirectNvmePleStore::fetch_table_rows: local_row_id out of range");
+            }
+            gids[i] = tm.row_start + local_row_ids[i];
+        }
+        fetch_rows(gids, count, dst_pinned_or_host);
+    }
+
+    // Pre-allocate or resize double-buffered pinned host staging buffers (`cudaHostAlloc`)
+    void init_pinned_staging(size_t max_batch_rows) {
+        if (!is_open_) {
+            throw std::logic_error("DirectNvmePleStore::init_pinned_staging: store is not open");
+        }
+        if (max_batch_rows == 0) return;
+        std::lock_guard<std::mutex> lk(staging_mu_);
+        std::lock_guard<std::mutex> lk0(staging_slot_mu_[0]);
+        std::lock_guard<std::mutex> lk1(staging_slot_mu_[1]);
+        realloc_pinned_staging_locked(max_batch_rows);
+    }
+
+    void sync_pinned_staging() {
+        std::lock_guard<std::mutex> lk(staging_mu_);
+        std::lock_guard<std::mutex> lk0(staging_slot_mu_[0]);
+        std::lock_guard<std::mutex> lk1(staging_slot_mu_[1]);
+        for (int s = 0; s < 2; ++s) {
+            if (h_staging_in_flight_[s] && h_staging_done_[s] != nullptr) {
+                cudaEventSynchronize(h_staging_done_[s]);
+                h_staging_in_flight_[s] = false;
+            }
+        }
+    }
+
+    size_t pinned_staging_capacity_rows() const {
+        std::lock_guard<std::mutex> lk(staging_mu_);
+        return h_staging_cap_rows_;
+    }
+
+    // Double-buffered async pinned H2D row fetch:
+    //   1) Alternates between 2 pinned staging buffers (syncing ONLY the chosen buffer's prior DMA event)
+    //   2) Gathers rows into pinned staging (cache hits + deduped Direct NVMe misses)
+    //   3) Launches `cudaMemcpyAsync(d_dst, pinned_buf, count * row_bytes, H2D, stream)` + records completion event!
+    void fetch_rows_async_h2d(
+        const uint64_t* row_ids,
+        int count,
+        void* d_dst,
+        cudaStream_t stream = nullptr
+    ) {
+        if (count <= 0) return;
+        if (!is_open_) {
+            throw std::logic_error("DirectNvmePleStore::fetch_rows_async_h2d: store is not open");
+        }
+        if (row_ids == nullptr || d_dst == nullptr) {
+            throw std::invalid_argument("DirectNvmePleStore::fetch_rows_async_h2d: null pointer");
+        }
+
+        int slot = 0;
+        std::unique_lock<std::mutex> slot_lk;
+        {
+            std::lock_guard<std::mutex> lk(staging_mu_);
+            if (static_cast<size_t>(count) > h_staging_cap_rows_) {
+                std::lock_guard<std::mutex> lk0(staging_slot_mu_[0]);
+                std::lock_guard<std::mutex> lk1(staging_slot_mu_[1]);
+                size_t next_cap = std::max<size_t>(256, h_staging_cap_rows_);
+                while (next_cap < static_cast<size_t>(count)) next_cap <<= 1;
+                realloc_pinned_staging_locked(next_cap);
+            }
+            slot = h_staging_cur_;
+            h_staging_cur_ ^= 1;
+            slot_lk = std::unique_lock<std::mutex>(staging_slot_mu_[slot]);
+        }
+
+        if (h_staging_in_flight_[slot]) {
+            cudaError_t se = cudaEventSynchronize(h_staging_done_[slot]);
+            h_staging_in_flight_[slot] = false;
+            if (se != cudaSuccess) {
+                throw std::runtime_error(
+                    std::string("DirectNvmePleStore::fetch_rows_async_h2d: cudaEventSynchronize failed: ") +
+                    cudaGetErrorString(se));
+            }
+        }
+
+        fetch_rows(row_ids, count, h_staging_[slot]);
+
+        const size_t bytes = static_cast<size_t>(count) * row_bytes_;
+        cudaError_t ce = cudaMemcpyAsync(d_dst, h_staging_[slot], bytes, cudaMemcpyHostToDevice, stream);
+        if (ce != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("DirectNvmePleStore::fetch_rows_async_h2d: cudaMemcpyAsync failed: ") +
+                cudaGetErrorString(ce));
+        }
+        cudaError_t ee = cudaEventRecord(h_staging_done_[slot], stream);
+        if (ee != cudaSuccess) {
+            throw std::runtime_error(
+                std::string("DirectNvmePleStore::fetch_rows_async_h2d: cudaEventRecord failed: ") +
+                cudaGetErrorString(ee));
+        }
+        h_staging_in_flight_[slot] = true;
+    }
+
+    void fetch_table_rows_async_h2d(
+        size_t table_idx,
+        const uint64_t* local_row_ids,
+        int count,
+        void* d_dst,
+        cudaStream_t stream = nullptr
+    ) {
+        if (count <= 0) return;
+        if (table_idx >= table_metas_.size()) {
+            throw std::out_of_range("DirectNvmePleStore::fetch_table_rows_async_h2d: table_idx out of range");
+        }
+        const auto& tm = table_metas_[table_idx];
+        constexpr int kStackCap = 256;
+        uint64_t stack_ids[kStackCap];
+        std::vector<uint64_t> heap_ids;
+        uint64_t* gids = stack_ids;
+        if (count > kStackCap) {
+            heap_ids.resize(static_cast<size_t>(count));
+            gids = heap_ids.data();
+        }
+        for (int i = 0; i < count; ++i) {
+            if (local_row_ids[i] >= tm.num_rows) {
+                throw std::out_of_range("DirectNvmePleStore::fetch_table_rows_async_h2d: local_row_id out of range");
+            }
+            gids[i] = tm.row_start + local_row_ids[i];
+        }
+        fetch_rows_async_h2d(gids, count, d_dst, stream);
+    }
+
+private:
+    struct FileMeta {
+        std::string path;
+#ifdef _WIN32
+        std::wstring wpath;
+#endif
+        uint64_t file_size = 0;
+    };
+
+    struct TableMeta {
+        uint32_t file_idx    = 0;
+        uint64_t base_offset = 0;
+        uint64_t row_start   = 0;
+        uint64_t num_rows    = 0;
+    };
+
+    struct alignas(64) CacheShard {
+        std::mutex            mu;
+        uint8_t*              slab       = nullptr; // slice of global data_slab_
+        size_t                cap_slots  = 0;
+        size_t                used_slots = 0;
+        size_t                clock_hand = 0;
+        size_t                ht_mask    = 0;
+        std::vector<uint64_t> ht_keys;
+        std::vector<uint32_t> ht_slots;
+        std::vector<uint64_t> slot_keys;
+        std::vector<uint8_t>  slot_ref;
+        uint64_t              hits      = 0;
+        uint64_t              misses    = 0;
+        uint64_t              evictions = 0;
+    };
+
+    struct BatchScratch {
+        struct RawMissItem {
+            uint64_t rid;
+            int32_t  dst_pos;
+        };
+        struct MissRef {
+            int32_t dst_pos;
+            int32_t next_same;
+        };
+        struct UniqueMiss {
+            uint64_t rid;
+            uint32_t file_idx;
+            uint64_t byte_off;
+            uint64_t aligned_off;
+            uint64_t aligned_end;
+            int32_t  head_ref;
+        };
+        struct CoalescedRead {
+            uint32_t file_idx;
+            uint64_t aligned_off;
+            size_t   aligned_len;
+            size_t   first_sorted;
+            size_t   num_rows;
+        };
+
+        std::vector<RawMissItem>   raw_misses;
+        std::vector<MissRef>       miss_refs;
+        std::vector<UniqueMiss>    unique_misses;
+        std::vector<uint32_t>      sorted_order;
+        std::vector<CoalescedRead> reads;
+
+        size_t                dedup_cap   = 0;
+        uint32_t              dedup_epoch = 0;
+        std::vector<uint32_t> dedup_epochs;
+        std::vector<uint64_t> dedup_keys;
+        std::vector<int32_t>  dedup_uidx;
+
+        void prepare_dedup(size_t min_cap) {
+            size_t cap = std::max<size_t>(256, dedup_cap);
+            while (cap < min_cap) cap <<= 1;
+            if (cap == dedup_cap && !dedup_epochs.empty()) return;
+            dedup_cap = cap;
+            dedup_epochs.assign(cap, 0u);
+            dedup_keys.assign(cap, 0ULL);
+            dedup_uidx.assign(cap, -1);
+            dedup_epoch = 1u;
+        }
+
+        uint32_t next_epoch() {
+            uint32_t e = ++dedup_epoch;
+            if (e == 0u) {
+                std::fill(dedup_epochs.begin(), dedup_epochs.end(), 0u);
+                dedup_epoch = 1u;
+                e = 1u;
+            }
+            return e;
+        }
+    };
+
+    struct IoSlot {
+#ifdef _WIN32
+        OVERLAPPED ov{}; // MUST be first member for IOCP pointer recovery!
+#endif
+        uint8_t* buf      = nullptr;
+        size_t   read_idx = 0;
+        size_t   slot_id  = 0;
+    };
+
+    struct IoContext {
+        bool                direct_io = false;
+        uint8_t*            io_mem    = nullptr;
+        size_t              io_bytes  = 0;
+        std::vector<IoSlot> slots;
+        BatchScratch        scratch;
+#ifdef _WIN32
+        std::vector<HANDLE>           handles;
+        HANDLE                        iocp = nullptr;
+        std::vector<OVERLAPPED_ENTRY> completions;
+#else
+        std::vector<int> fds;
+#endif
+        ~IoContext() noexcept {
+#ifdef _WIN32
+            if (iocp != nullptr) {
+                CloseHandle(iocp);
+                iocp = nullptr;
+            }
+            for (HANDLE& h : handles) {
+                if (h != INVALID_HANDLE_VALUE) {
+                    CloseHandle(h);
+                    h = INVALID_HANDLE_VALUE;
+                }
+            }
+#else
+            for (int& fd : fds) {
+                if (fd >= 0) {
+                    ::close(fd);
+                    fd = -1;
+                }
+            }
+#endif
+            if (io_mem != nullptr) {
+                aligned_free_4k(io_mem);
+                io_mem = nullptr;
+            }
+        }
+    };
+
+    static inline size_t align_up_sector(size_t v) noexcept {
+        return (v + static_cast<size_t>(kSectorSize) - 1ULL) & ~(static_cast<size_t>(kSectorSize) - 1ULL);
+    }
+
+    static inline size_t next_pow2(size_t v) noexcept {
+        size_t p = 1;
+        while (p < v) p <<= 1;
+        return p;
+    }
+
+    static inline void* aligned_alloc_4k(size_t bytes) noexcept {
+        if (bytes == 0) return nullptr;
+#ifdef _WIN32
+        return _aligned_malloc(bytes, static_cast<size_t>(kSectorSize));
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, static_cast<size_t>(kSectorSize), bytes) != 0) return nullptr;
+        return p;
+#endif
+    }
+
+    static inline void aligned_free_4k(void* p) noexcept {
+        if (!p) return;
+#ifdef _WIN32
+        _aligned_free(p);
+#else
+        std::free(p);
+#endif
+    }
+
+#ifdef _WIN32
+    static inline std::wstring utf8_to_wide(const std::string& s) {
+        if (s.empty()) return std::wstring();
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) {
+            n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+            if (n <= 0) {
+                throw std::runtime_error("DirectNvmePleStore: failed to convert path to wide string");
+            }
+            std::wstring ws(static_cast<size_t>(n), L'\0');
+            MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), ws.data(), n);
+            return ws;
+        }
+        std::wstring ws(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), ws.data(), n);
+        return ws;
+    }
+#endif
+
+    void reset_global_stats() noexcept {
+        stat_dedup_saved_.store(0, std::memory_order_relaxed);
+        stat_unique_nvme_rows_.store(0, std::memory_order_relaxed);
+        stat_nvme_read_ops_.store(0, std::memory_order_relaxed);
+        stat_nvme_bytes_read_.store(0, std::memory_order_relaxed);
+    }
+
+    size_t shard_bytes_for(size_t slots_per_shard) const noexcept {
+        if (slots_per_shard == 0) return 0;
+        const size_t ht_cap = next_pow2(std::max<size_t>(2, slots_per_shard * 2ULL));
+        const size_t data_b = align_up_sector(slots_per_shard * row_bytes_);
+        const size_t meta_b = slots_per_shard * (sizeof(uint64_t) + sizeof(uint8_t))
+                            + ht_cap * (sizeof(uint64_t) + sizeof(uint32_t));
+        return data_b + meta_b;
+    }
+
+    void init_cache_shards(size_t cache_budget, size_t primary_io_bytes) {
+        size_t req_shards = 1;
+        while ((req_shards << 1) <= std::max<size_t>(1, cfg_.num_shards)) req_shards <<= 1;
+
+        const size_t min_one_shard = shard_bytes_for(1);
+        size_t n_shards = req_shards;
+        while (n_shards > 1 && n_shards * min_one_shard > cache_budget) {
+            n_shards >>= 1;
+        }
+
+        size_t slots_per_shard = 0;
+        if (cache_budget >= min_one_shard) {
+            size_t lo = 1;
+            size_t hi = cache_budget / (n_shards * std::max<size_t>(1, row_bytes_));
+            if (hi < 1) hi = 1;
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo + 1ULL) >> 1);
+                if (n_shards * shard_bytes_for(mid) <= cache_budget) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            slots_per_shard = (n_shards * shard_bytes_for(lo) <= cache_budget) ? lo : 0;
+        }
+
+        shards_.clear();
+        shards_.reserve(n_shards);
+        shard_mask_ = n_shards - 1ULL;
+        shard_bits_ = 0;
+        for (size_t s = n_shards; s > 1; s >>= 1) shard_bits_++;
+
+        const size_t per_shard_slab = (slots_per_shard > 0) ? align_up_sector(slots_per_shard * row_bytes_) : 0;
+        data_slab_bytes_ = per_shard_slab * n_shards;
+        if (data_slab_bytes_ > 0) {
+            data_slab_ = static_cast<uint8_t*>(aligned_alloc_4k(data_slab_bytes_));
+            if (data_slab_ == nullptr) {
+                throw std::runtime_error("DirectNvmePleStore: failed to allocate aligned cache data slab");
+            }
+        }
+
+        size_t meta_total = 0;
+        const size_t ht_cap = (slots_per_shard > 0) ? next_pow2(std::max<size_t>(2, slots_per_shard * 2ULL)) : 0;
+        for (size_t s = 0; s < n_shards; ++s) {
+            auto sp = std::make_unique<CacheShard>();
+            sp->slab = (per_shard_slab > 0) ? (data_slab_ + s * per_shard_slab) : nullptr;
+            sp->cap_slots = slots_per_shard;
+            sp->used_slots = 0;
+            sp->clock_hand = 0;
+            if (slots_per_shard > 0) {
+                sp->ht_mask = ht_cap - 1ULL;
+                sp->ht_keys.assign(ht_cap, kEmptyKey);
+                sp->ht_slots.assign(ht_cap, kInvalidSlot);
+                sp->slot_keys.assign(slots_per_shard, kEmptyKey);
+                sp->slot_ref.assign(slots_per_shard, 0u);
+                meta_total += slots_per_shard * (sizeof(uint64_t) + sizeof(uint8_t))
+                            + ht_cap * (sizeof(uint64_t) + sizeof(uint32_t));
+            }
+            shards_.push_back(std::move(sp));
+        }
+
+        cache_capacity_rows_ = slots_per_shard * n_shards;
+        cache_allocated_bytes_ = data_slab_bytes_ + meta_total + primary_io_bytes;
+    }
+
+    inline void prefetch_shard_bucket(uint64_t rid) const noexcept {
+        if (shards_.empty() || cache_capacity_rows_ == 0) return;
+        const uint64_t h = hash64(rid);
+        const auto& sp = shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t b = static_cast<size_t>((h >> shard_bits_) & sp->ht_mask);
+        OPTC_PREFETCH(&sp->ht_keys[b]);
+        OPTC_PREFETCH(&sp->ht_slots[b]);
+    }
+
+    inline bool lookup_and_copy(uint64_t rid, uint8_t* dst) noexcept {
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t mask = sp.ht_mask;
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+
+        std::lock_guard<std::mutex> lk(sp.mu);
+        while (sp.ht_keys[b] != kEmptyKey) {
+            if (sp.ht_keys[b] == rid) {
+                const uint32_t slot = sp.ht_slots[b];
+                if (sp.slot_ref[slot] < kMaxClockRef) {
+                    sp.slot_ref[slot]++;
+                }
+                std::memcpy(dst, sp.slab + static_cast<size_t>(slot) * row_bytes_, row_bytes_);
+                sp.hits++;
+                return true;
+            }
+            b = (b + 1ULL) & mask;
+        }
+        sp.misses++;
+        return false;
+    }
+
+    inline void ht_erase_backward_shift(CacheShard& sp, size_t idx) const noexcept {
+        const size_t mask = sp.ht_mask;
+        size_t cur = idx;
+        size_t nxt = (cur + 1ULL) & mask;
+        while (sp.ht_keys[nxt] != kEmptyKey) {
+            const size_t home = static_cast<size_t>((hash64(sp.ht_keys[nxt]) >> shard_bits_) & mask);
+            if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                sp.ht_keys[cur] = sp.ht_keys[nxt];
+                sp.ht_slots[cur] = sp.ht_slots[nxt];
+                cur = nxt;
+            }
+            nxt = (nxt + 1ULL) & mask;
+        }
+        sp.ht_keys[cur] = kEmptyKey;
+        sp.ht_slots[cur] = kInvalidSlot;
+    }
+
+    inline void insert_row_clock(uint64_t rid, const uint8_t* src) noexcept {
+        if (cache_capacity_rows_ == 0) return;
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        if (sp.cap_slots == 0) return;
+        const size_t mask = sp.ht_mask;
+
+        std::lock_guard<std::mutex> lk(sp.mu);
+
+        // Check if already inserted concurrently by another thread
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+        while (sp.ht_keys[b] != kEmptyKey) {
+            if (sp.ht_keys[b] == rid) {
+                const uint32_t slot = sp.ht_slots[b];
+                if (sp.slot_ref[slot] < kMaxClockRef) sp.slot_ref[slot]++;
+                return;
+            }
+            b = (b + 1ULL) & mask;
+        }
+
+        // Claim a slot: fill empty prefix first, then 2-bit CLOCK-Sweep eviction
+        uint32_t target_slot = 0;
+        if (sp.used_slots < sp.cap_slots) {
+            target_slot = static_cast<uint32_t>(sp.used_slots++);
+        } else {
+            size_t hand = sp.clock_hand;
+            for (;;) {
+                if (sp.slot_ref[hand] == 0u) {
+                    target_slot = static_cast<uint32_t>(hand);
+                    sp.clock_hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
+                    break;
+                }
+                sp.slot_ref[hand]--;
+                hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
+            }
+            // Erase victim key from open-addressing hash table via tombstone-free backward-shift
+            const uint64_t vic_key = sp.slot_keys[target_slot];
+            if (vic_key != kEmptyKey) {
+                size_t vb = static_cast<size_t>((hash64(vic_key) >> shard_bits_) & mask);
+                while (sp.ht_keys[vb] != kEmptyKey) {
+                    if (sp.ht_keys[vb] == vic_key) {
+                        ht_erase_backward_shift(sp, vb);
+                        break;
+                    }
+                    vb = (vb + 1ULL) & mask;
+                }
+                sp.evictions++;
+            }
+        }
+
+        // Copy payload into slab and install hash entry with probation ref=0
+        std::memcpy(sp.slab + static_cast<size_t>(target_slot) * row_bytes_, src, row_bytes_);
+        sp.slot_keys[target_slot] = rid;
+        sp.slot_ref[target_slot] = 0u;
+
+        // Re-locate insertion bucket (backward-shift may have shifted entries)
+        size_t ib = static_cast<size_t>((h >> shard_bits_) & mask);
+        while (sp.ht_keys[ib] != kEmptyKey) {
+            ib = (ib + 1ULL) & mask;
+        }
+        sp.ht_keys[ib] = rid;
+        sp.ht_slots[ib] = target_slot;
+    }
+
+    inline void resolve_row_location(uint64_t rid, uint32_t& out_file_idx, uint64_t& out_byte_off) const noexcept {
+        if (table_metas_.size() == 1) {
+            out_file_idx = table_metas_[0].file_idx;
+            out_byte_off = table_metas_[0].base_offset + rid * static_cast<uint64_t>(row_bytes_);
+            return;
+        }
+        if (uniform_table_rows_ > 0) {
+            const size_t tidx = static_cast<size_t>(rid / uniform_table_rows_);
+            const uint64_t local = rid - static_cast<uint64_t>(tidx) * uniform_table_rows_;
+            out_file_idx = table_metas_[tidx].file_idx;
+            out_byte_off = table_metas_[tidx].base_offset + local * static_cast<uint64_t>(row_bytes_);
+            return;
+        }
+        auto it = std::upper_bound(table_row_ends_.begin(), table_row_ends_.end(), rid);
+        const size_t tidx = static_cast<size_t>(it - table_row_ends_.begin());
+        const auto& tm = table_metas_[tidx];
+        out_file_idx = tm.file_idx;
+        out_byte_off = tm.base_offset + (rid - tm.row_start) * static_cast<uint64_t>(row_bytes_);
+    }
+
+    std::unique_ptr<IoContext> create_io_context() {
+        auto ctx = std::make_unique<IoContext>();
+        ctx->io_bytes = io_qd_ * slot_io_bytes_;
+        ctx->io_mem = static_cast<uint8_t*>(aligned_alloc_4k(ctx->io_bytes));
+        if (!ctx->io_mem) {
+            throw std::runtime_error("DirectNvmePleStore: failed to allocate 4 KiB-aligned I/O buffers");
+        }
+        ctx->slots.resize(io_qd_);
+        for (size_t i = 0; i < io_qd_; ++i) {
+            ctx->slots[i].buf = ctx->io_mem + i * slot_io_bytes_;
+            ctx->slots[i].slot_id = i;
+        }
+
+#ifdef _WIN32
+        ctx->handles.assign(unique_files_.size(), INVALID_HANDLE_VALUE);
+        ctx->completions.resize(io_qd_);
+        const DWORD direct_flags =
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+        const DWORD fallback_flags =
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS;
+
+        bool all_direct = cfg_.use_direct_io;
+        for (size_t i = 0; i < unique_files_.size(); ++i) {
+            HANDLE h = INVALID_HANDLE_VALUE;
+            if (cfg_.use_direct_io) {
+                h = CreateFileW(
+                    unique_files_[i].wpath.c_str(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    direct_flags,
+                    nullptr);
+            }
+            if (h == INVALID_HANDLE_VALUE && !cfg_.strict_direct_io) {
+                all_direct = false;
+                h = CreateFileW(
+                    unique_files_[i].wpath.c_str(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    nullptr,
+                    OPEN_EXISTING,
+                    fallback_flags,
+                    nullptr);
+            }
+            if (h == INVALID_HANDLE_VALUE) {
+                const DWORD err = GetLastError();
+                throw std::runtime_error(
+                    "DirectNvmePleStore: CreateFileW failed for '" + unique_files_[i].path +
+                    "' (err=" + std::to_string(err) + ")");
+            }
+            LARGE_INTEGER fsz{};
+            if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+                CloseHandle(h);
+                throw std::runtime_error("DirectNvmePleStore: GetFileSizeEx failed for '" + unique_files_[i].path + "'");
+            }
+            if (unique_files_[i].file_size == 0) {
+                unique_files_[i].file_size = static_cast<uint64_t>(fsz.QuadPart);
+            }
+            ctx->handles[i] = h;
+        }
+        ctx->direct_io = all_direct;
+
+        ctx->iocp = CreateIoCompletionPort(ctx->handles[0], nullptr, 1, 1);
+        if (!ctx->iocp) {
+            const DWORD err = GetLastError();
+            throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort failed (err=" + std::to_string(err) + ")");
+        }
+        for (size_t i = 1; i < ctx->handles.size(); ++i) {
+            if (!CreateIoCompletionPort(ctx->handles[i], ctx->iocp, static_cast<ULONG_PTR>(i + 1), 1)) {
+                const DWORD err = GetLastError();
+                throw std::runtime_error("DirectNvmePleStore: CreateIoCompletionPort attach failed (err=" + std::to_string(err) + ")");
+            }
+        }
+#else
+        ctx->fds.assign(unique_files_.size(), -1);
+        bool all_direct = cfg_.use_direct_io;
+        for (size_t i = 0; i < unique_files_.size(); ++i) {
+            int fd = -1;
+#ifdef O_DIRECT
+            if (cfg_.use_direct_io) {
+                fd = ::open(unique_files_[i].path.c_str(), O_RDONLY | O_DIRECT);
+            }
+#endif
+            if (fd < 0 && !cfg_.strict_direct_io) {
+                all_direct = false;
+                fd = ::open(unique_files_[i].path.c_str(), O_RDONLY);
+            }
+            if (fd < 0) {
+                throw std::runtime_error(
+                    "DirectNvmePleStore: open failed for '" + unique_files_[i].path +
+                    "' (errno=" + std::to_string(errno) + ")");
+            }
+            struct stat st{};
+            if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+                ::close(fd);
+                throw std::runtime_error("DirectNvmePleStore: fstat failed for '" + unique_files_[i].path + "'");
+            }
+            if (unique_files_[i].file_size == 0) {
+                unique_files_[i].file_size = static_cast<uint64_t>(st.st_size);
+            }
+            ctx->fds[i] = fd;
+        }
+        ctx->direct_io = all_direct;
+#endif
+        return ctx;
+    }
+
+    std::unique_ptr<IoContext> acquire_io_context() {
+        {
+            std::lock_guard<std::mutex> lk(io_pool_mu_);
+            if (!io_pool_.empty()) {
+                auto ctx = std::move(io_pool_.back());
+                io_pool_.pop_back();
+                return ctx;
+            }
+        }
+        auto ctx = create_io_context();
+        {
+            std::lock_guard<std::mutex> lk(io_pool_mu_);
+            io_ctx_count_++;
+        }
+        return ctx;
+    }
+
+    void release_io_context(std::unique_ptr<IoContext> ctx) noexcept {
+        if (!ctx) return;
+        std::lock_guard<std::mutex> lk(io_pool_mu_);
+        io_pool_.push_back(std::move(ctx));
+    }
+
+    void scatter_completed_read(
+        const BatchScratch& sc,
+        size_t read_idx,
+        const uint8_t* buf,
+        size_t got_bytes,
+        uint8_t* dst_bytes,
+        bool has_cache
+    ) {
+        const auto& rd = sc.reads[read_idx];
+        const size_t rb = row_bytes_;
+        for (size_t k = 0; k < rd.num_rows; ++k) {
+            const auto& um = sc.unique_misses[sc.sorted_order[rd.first_sorted + k]];
+            const uint64_t rel = um.byte_off - rd.aligned_off;
+            if (rel + static_cast<uint64_t>(rb) > static_cast<uint64_t>(got_bytes)) {
+                throw std::runtime_error(
+                    "DirectNvmePleStore: short NVMe read for row " + std::to_string(um.rid) +
+                    " (got=" + std::to_string(got_bytes) +
+                    " need=" + std::to_string(rel + rb) + ")");
+            }
+            const uint8_t* src_row = buf + rel;
+            if (has_cache) {
+                insert_row_clock(um.rid, src_row);
+            }
+            for (int32_t r = um.head_ref; r >= 0; r = sc.miss_refs[static_cast<size_t>(r)].next_same) {
+                const size_t pos = static_cast<size_t>(sc.miss_refs[static_cast<size_t>(r)].dst_pos);
+                std::memcpy(dst_bytes + pos * rb, src_row, rb);
+            }
+        }
+    }
+
+    void execute_coalesced_reads(
+        IoContext& ctx,
+        uint8_t* dst_bytes,
+        bool has_cache,
+        uint64_t& out_bytes_read
+    ) {
+        const auto& sc = ctx.scratch;
+        const size_t n_reads = sc.reads.size();
+        out_bytes_read = 0;
+        if (n_reads == 0) return;
+
+#ifdef _WIN32
+        static_assert(offsetof(IoSlot, ov) == 0, "IoSlot::ov must be at offset 0");
+        const size_t max_qd = std::min(ctx.slots.size(), n_reads);
+        size_t next_submit = 0;
+        size_t in_flight = 0;
+        std::string first_err;
+
+        auto submit_slot = [&](size_t slot_id, size_t ridx) -> bool {
+            IoSlot& sl = ctx.slots[slot_id];
+            const auto& rd = sc.reads[ridx];
+            sl.read_idx = ridx;
+            std::memset(&sl.ov, 0, sizeof(OVERLAPPED));
+            sl.ov.Offset     = static_cast<DWORD>(rd.aligned_off & 0xFFFFFFFFULL);
+            sl.ov.OffsetHigh = static_cast<DWORD>(rd.aligned_off >> 32);
+
+            DWORD sync_got = 0;
+            BOOL ok = ReadFile(
+                ctx.handles[rd.file_idx],
+                sl.buf,
+                static_cast<DWORD>(rd.aligned_len),
+                &sync_got,
+                &sl.ov);
+            if (!ok) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_IO_PENDING) {
+                    if (first_err.empty()) {
+                        first_err = "DirectNvmePleStore: overlapped ReadFile failed (err=" + std::to_string(err) + ")";
+                    }
+                    return false;
+                }
+            }
+            // Note: on Win32 IOCP without FILE_SKIP_COMPLETION_PORT_ON_SUCCESS, BOTH TRUE and ERROR_IO_PENDING
+            // post exactly one completion packet to `ctx.iocp`.
+            in_flight++;
+            return true;
+        };
+
+        auto cancel_and_drain = [&]() noexcept {
+            for (HANDLE h : ctx.handles) {
+                if (h != INVALID_HANDLE_VALUE) CancelIoEx(h, nullptr);
+            }
+            while (in_flight > 0) {
+                ULONG removed = 0;
+                BOOL ok = GetQueuedCompletionStatusEx(
+                    ctx.iocp,
+                    ctx.completions.data(),
+                    static_cast<ULONG>(std::min(in_flight, ctx.completions.size())),
+                    &removed,
+                    INFINITE,
+                    FALSE);
+                if (!ok || removed == 0) break;
+                in_flight -= static_cast<size_t>(removed);
+            }
+        };
+
+        // Prime up to `max_qd` concurrent NVMe reads
+        for (size_t s = 0; s < max_qd; ++s) {
+            if (!submit_slot(s, next_submit++)) {
+                cancel_and_drain();
+                throw std::runtime_error(first_err);
+            }
+        }
+
+        // Harvest batched completions via GetQueuedCompletionStatusEx and immediately refill queue
+        while (in_flight > 0) {
+            ULONG removed = 0;
+            BOOL ok = GetQueuedCompletionStatusEx(
+                ctx.iocp,
+                ctx.completions.data(),
+                static_cast<ULONG>(std::min(in_flight, ctx.completions.size())),
+                &removed,
+                INFINITE,
+                FALSE);
+            if (!ok || removed == 0) {
+                const DWORD err = GetLastError();
+                cancel_and_drain();
+                throw std::runtime_error(
+                    "DirectNvmePleStore: GetQueuedCompletionStatusEx failed (err=" + std::to_string(err) + ")");
+            }
+            in_flight -= static_cast<size_t>(removed);
+
+            for (ULONG c = 0; c < removed; ++c) {
+                const auto& ent = ctx.completions[c];
+                auto* sl = reinterpret_cast<IoSlot*>(ent.lpOverlapped);
+                const uint32_t ntstatus = static_cast<uint32_t>(ent.Internal);
+                if (ntstatus != 0u && ntstatus != 0xC0000011u) {
+                    if (first_err.empty()) {
+                        first_err = "DirectNvmePleStore: IOCP read completion error (NTSTATUS=" + std::to_string(ntstatus) + ")";
+                    }
+                    continue;
+                }
+                const size_t got = static_cast<size_t>(ent.dwNumberOfBytesTransferred);
+                out_bytes_read += static_cast<uint64_t>(got);
+
+                if (first_err.empty()) {
+                    try {
+                        scatter_completed_read(sc, sl->read_idx, sl->buf, got, dst_bytes, has_cache);
+                    } catch (const std::exception& ex) {
+                        first_err = ex.what();
+                    }
+                }
+
+                if (first_err.empty() && next_submit < n_reads) {
+                    submit_slot(sl->slot_id, next_submit++);
+                }
+            }
+
+            if (!first_err.empty() && in_flight > 0) {
+                cancel_and_drain();
+                break;
+            }
+        }
+
+        if (!first_err.empty()) {
+            throw std::runtime_error(first_err);
+        }
+#else
+        // POSIX O_DIRECT / pread path (parallel threads for large miss batches, inline for small)
+        auto do_one = [&](size_t ridx, uint8_t* buf) -> size_t {
+            const auto& rd = sc.reads[ridx];
+            const int fd = ctx.fds[rd.file_idx];
+            size_t total_got = 0;
+            while (total_got < rd.aligned_len) {
+                ssize_t n = ::pread(
+                    fd,
+                    buf + total_got,
+                    rd.aligned_len - total_got,
+                    static_cast<off_t>(rd.aligned_off + total_got));
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    throw std::runtime_error("DirectNvmePleStore: pread failed (errno=" + std::to_string(errno) + ")");
+                }
+                if (n == 0) break; // EOF on final unaligned sector
+                total_got += static_cast<size_t>(n);
+            }
+            return total_got;
+        };
+
+        const size_t n_workers = (n_reads >= 8)
+            ? std::min<size_t>({n_reads, ctx.slots.size(), 8ULL})
+            : 1ULL;
+
+        if (n_workers <= 1) {
+            uint8_t* buf = ctx.slots[0].buf;
+            for (size_t r = 0; r < n_reads; ++r) {
+                const size_t got = do_one(r, buf);
+                out_bytes_read += static_cast<uint64_t>(got);
+                scatter_completed_read(sc, r, buf, got, dst_bytes, has_cache);
+            }
+        } else {
+            std::atomic<size_t> next_r{0};
+            std::atomic<uint64_t> bytes_acc{0};
+            std::mutex err_mu;
+            std::exception_ptr err_ptr;
+            std::vector<std::thread> threads;
+            threads.reserve(n_workers - 1);
+            auto worker = [&](size_t wid) {
+                uint8_t* buf = ctx.slots[wid].buf;
+                try {
+                    for (;;) {
+                        const size_t r = next_r.fetch_add(1, std::memory_order_relaxed);
+                        if (r >= n_reads) break;
+                        const size_t got = do_one(r, buf);
+                        bytes_acc.fetch_add(static_cast<uint64_t>(got), std::memory_order_relaxed);
+                        scatter_completed_read(sc, r, buf, got, dst_bytes, has_cache);
+                    }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    if (!err_ptr) err_ptr = std::current_exception();
+                }
+            };
+            for (size_t w = 1; w < n_workers; ++w) threads.emplace_back(worker, w);
+            worker(0);
+            for (auto& th : threads) th.join();
+            out_bytes_read = bytes_acc.load(std::memory_order_relaxed);
+            if (err_ptr) std::rethrow_exception(err_ptr);
+        }
+#endif
+    }
+
+    void realloc_pinned_staging_locked(size_t max_batch_rows) {
+        for (int s = 0; s < 2; ++s) {
+            if (h_staging_in_flight_[s] && h_staging_done_[s] != nullptr) {
+                cudaEventSynchronize(h_staging_done_[s]);
+                h_staging_in_flight_[s] = false;
+            }
+            if (h_staging_[s] != nullptr) {
+                cudaFreeHost(h_staging_[s]);
+                h_staging_[s] = nullptr;
+            }
+            if (h_staging_done_[s] == nullptr) {
+                cudaError_t ee = cudaEventCreateWithFlags(&h_staging_done_[s], cudaEventDisableTiming);
+                if (ee != cudaSuccess) {
+                    throw std::runtime_error(
+                        std::string("DirectNvmePleStore: cudaEventCreateWithFlags failed: ") +
+                        cudaGetErrorString(ee));
+                }
+            }
+        }
+        const size_t bytes = max_batch_rows * row_bytes_;
+        for (int s = 0; s < 2; ++s) {
+            cudaError_t ae = cudaHostAlloc(&h_staging_[s], bytes, cudaHostAllocDefault);
+            if (ae != cudaSuccess) {
+                for (int k = 0; k < s; ++k) {
+                    if (h_staging_[k]) { cudaFreeHost(h_staging_[k]); h_staging_[k] = nullptr; }
+                }
+                h_staging_cap_rows_ = 0;
+                throw std::runtime_error(
+                    std::string("DirectNvmePleStore: cudaHostAlloc failed: ") + cudaGetErrorString(ae));
+            }
+        }
+        h_staging_cap_rows_ = max_batch_rows;
+        h_staging_cur_ = 0;
+    }
+
+    void free_pinned_staging() noexcept {
+        std::lock_guard<std::mutex> lk(staging_mu_);
+        std::lock_guard<std::mutex> lk0(staging_slot_mu_[0]);
+        std::lock_guard<std::mutex> lk1(staging_slot_mu_[1]);
+        for (int s = 0; s < 2; ++s) {
+            if (h_staging_in_flight_[s] && h_staging_done_[s] != nullptr) {
+                cudaEventSynchronize(h_staging_done_[s]);
+                h_staging_in_flight_[s] = false;
+            }
+            if (h_staging_done_[s] != nullptr) {
+                cudaEventDestroy(h_staging_done_[s]);
+                h_staging_done_[s] = nullptr;
+            }
+            if (h_staging_[s] != nullptr) {
+                cudaFreeHost(h_staging_[s]);
+                h_staging_[s] = nullptr;
+            }
+        }
+        h_staging_cap_rows_ = 0;
+        h_staging_cur_ = 0;
+    }
+
+    DirectNvmeCacheConfig cfg_{};
+    bool     is_open_              = false;
+    bool     direct_io_active_     = false;
+    size_t   row_bytes_            = 0;
+    size_t   slot_io_bytes_        = 65536;
+    size_t   io_qd_                = 64;
+    size_t   coalesce_gap_bytes_   = 0;
+    uint64_t total_rows_           = 0;
+    uint64_t uniform_table_rows_   = 0;
+
+    std::vector<FileMeta>  unique_files_;
+    std::vector<TableMeta> table_metas_;
+    std::vector<uint64_t>  table_row_ends_;
+
+    uint8_t* data_slab_             = nullptr;
+    size_t   data_slab_bytes_       = 0;
+    size_t   cache_capacity_rows_   = 0;
+    size_t   cache_allocated_bytes_ = 0;
+    size_t   shard_mask_            = 0;
+    unsigned shard_bits_            = 0;
+    std::vector<std::unique_ptr<CacheShard>> shards_;
+
+    std::mutex io_pool_mu_;
+    std::vector<std::unique_ptr<IoContext>> io_pool_;
+    size_t io_ctx_count_ = 0;
+
+    mutable std::mutex staging_mu_;
+    std::mutex         staging_slot_mu_[2];
+    void*              h_staging_[2]           = {nullptr, nullptr};
+    cudaEvent_t        h_staging_done_[2]      = {nullptr, nullptr};
+    bool               h_staging_in_flight_[2] = {false, false};
+    size_t             h_staging_cap_rows_     = 0;
+    int                h_staging_cur_          = 0;
+
+    std::atomic<uint64_t> stat_dedup_saved_{0};
+    std::atomic<uint64_t> stat_unique_nvme_rows_{0};
+    std::atomic<uint64_t> stat_nvme_read_ops_{0};
+    std::atomic<uint64_t> stat_nvme_bytes_read_{0};
+};
+
 class HostPleStore {
 public:
     HostPleStore() = default;
@@ -1039,16 +2628,27 @@ public:
 
     const PleHashParams& params() const noexcept { return params_; }
     HostPleStorageMode mode() const noexcept { return mode_; }
+    PleStoreMode ple_store_mode() const noexcept {
+        return (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE)
+            ? PleStoreMode::DIRECT_NVME_CACHE
+            : PleStoreMode::RAM_INT4_RESIDENT;
+    }
     bool is_int4() const noexcept { return int4_; }
     bool is_df11() const noexcept { return mode_ == HostPleStorageMode::DF11_FP8; }
     bool is_df11_mmap() const noexcept { return mode_ == HostPleStorageMode::DF11_FP8 && df11_is_mmap_; }
+    bool is_direct_nvme() const noexcept { return mode_ == HostPleStorageMode::DIRECT_NVME_CACHE; }
     size_t row_bytes() const noexcept { return row_bytes_; }
     size_t token_bytes() const noexcept { return static_cast<size_t>(kPleNgramHeads) * row_bytes_; }
     size_t df11_resident_bytes() const noexcept { return df11_bytes_; }
     bool is_loaded() const noexcept {
         if (mode_ == HostPleStorageMode::DF11_FP8) return df11_sm_ != nullptr && df11_exp_ != nullptr;
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) return nvme_store_.is_open();
         return !shard_base_.empty() && shard_base_[0] != nullptr;
     }
+
+    DirectNvmePleStore& nvme_store() noexcept { return nvme_store_; }
+    const DirectNvmePleStore& nvme_store() const noexcept { return nvme_store_; }
+    DirectNvmeCacheStats nvme_cache_stats() const { return nvme_store_.stats(); }
 
     // Opt-in knob to enable synchronous Windows PrefetchVirtualMemory at T < 4 (default false: zero OS syscall at T=1!).
     bool prefetch_t1 = false;
@@ -1628,6 +3228,302 @@ public:
         load_df11(df11_path, base_params);
     }
 
+    // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open a flat table directly on NVMe with <=2 GiB CLOCK cache
+    void open_direct_nvme(
+        const std::string& path,
+        uint64_t base_offset,
+        uint64_t total_rows,
+        const DirectNvmeCacheConfig& cfg = DirectNvmeCacheConfig{},
+        const PleHashParams& base_params = PleHashParams{}
+    ) {
+        close();
+        nvme_store_.open_flat(path, base_offset, total_rows, cfg);
+        params_ = base_params;
+        if (params_.total_rows == 0) params_.total_rows = total_rows;
+        if (params_.shard_rows == 0) params_.shard_rows = total_rows;
+        params_.valid = true;
+        int4_ = false;
+        row_bytes_ = nvme_store_.row_bytes();
+        mode_ = HostPleStorageMode::DIRECT_NVME_CACHE;
+    }
+
+    // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open multi-table PLE segments directly on NVMe
+    void open_direct_nvme_tables(
+        const std::vector<DirectNvmeTableDesc>& tables,
+        const DirectNvmeCacheConfig& cfg = DirectNvmeCacheConfig{},
+        const PleHashParams& base_params = PleHashParams{}
+    ) {
+        close();
+        nvme_store_.open_tables(tables, cfg);
+        params_ = base_params;
+        if (params_.total_rows == 0) params_.total_rows = nvme_store_.total_rows();
+        if (params_.shard_rows == 0 && !tables.empty()) params_.shard_rows = tables[0].num_rows;
+        params_.valid = true;
+        int4_ = false;
+        row_bytes_ = nvme_store_.row_bytes();
+        mode_ = HostPleStorageMode::DIRECT_NVME_CACHE;
+    }
+
+    // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open a 128-shard FP8 PLE safetensors file via Direct NVMe
+    // without OS page-cache bloat (<= max_cache_bytes host RAM).
+    void open_safetensors_direct_nvme(
+        const std::string& ple_safetensors_path,
+        const PleHashParams& base_params,
+        const DirectNvmeCacheConfig& base_cfg = DirectNvmeCacheConfig{}
+    ) {
+        close();
+        PleHashParams p = base_params;
+
+        std::ifstream f(ple_safetensors_path, std::ios::binary);
+        if (!f) throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: cannot open " + ple_safetensors_path);
+        uint64_t hdr_len = 0;
+        f.read(reinterpret_cast<char*>(&hdr_len), 8);
+        if (!f || hdr_len == 0 || hdr_len > (64ULL << 20)) {
+            throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: invalid safetensors header length");
+        }
+        std::string hdr(static_cast<size_t>(hdr_len), '\0');
+        f.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
+        if (!f) throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: truncated safetensors header");
+        const uint64_t data_base = 8ULL + hdr_len;
+
+        const std::string kPrefix = "model.language_model.layers.1.ple.ple_embedding.";
+        detail::StTensorMeta ws_meta;
+        if (detail::find_safetensors_entry(hdr, kPrefix + "ngram_embedding.weight_scale", ws_meta)) {
+            f.seekg(static_cast<std::streamoff>(data_base + ws_meta.data_begin));
+            if (ws_meta.dtype == "F32") {
+                float v = 1.0f;
+                f.read(reinterpret_cast<char*>(&v), 4);
+                p.weight_scale = v;
+            } else if (ws_meta.dtype == "BF16") {
+                uint16_t bits = 0;
+                f.read(reinterpret_cast<char*>(&bits), 2);
+                uint32_t u = static_cast<uint32_t>(bits) << 16;
+                std::memcpy(&p.weight_scale, &u, 4);
+            }
+        }
+        f.close();
+
+        std::vector<DirectNvmeTableDesc> tables(kPleShards);
+        for (int s = 0; s < kPleShards; ++s) {
+            detail::StTensorMeta m;
+            std::string key = kPrefix + "ngram_embedding.shard_" + std::to_string(s) + ".weight";
+            if (!detail::find_safetensors_entry(hdr, key, m)) {
+                throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: missing shard " + key);
+            }
+            if (m.dtype != "F8_E4M3" || m.shape.size() != 2 || m.shape[1] != kPleFp8RowBytes) {
+                throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: unexpected shape/dtype for " + key);
+            }
+            uint64_t rows = static_cast<uint64_t>(m.shape[0]);
+            if (s == 0) p.shard_rows = rows;
+            else if (rows != p.shard_rows) {
+                throw std::runtime_error("HostPleStore::open_safetensors_direct_nvme: unequal shard rows in " + key);
+            }
+            tables[s] = DirectNvmeTableDesc{ple_safetensors_path, data_base + m.data_begin, rows};
+        }
+        p.total_rows = p.shard_rows * kPleShards;
+        p.valid = true;
+
+        DirectNvmeCacheConfig cfg = base_cfg;
+        cfg.row_bytes = kPleFp8RowBytes;
+        open_direct_nvme_tables(tables, cfg, p);
+    }
+
+    // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open flat sector-aligned `OPNG3v01` (or `OPNG3v1`) `.ple` file
+    // (62 B/row `K=3` mul1 trellis for Flash-Next; optional `out_head_bias_f16` receives embedded F16 [16, 160] bias).
+    void open_ng3_direct_nvme(
+        const std::string& ple_path,
+        const DirectNvmeCacheConfig& base_cfg = DirectNvmeCacheConfig{},
+        std::vector<uint16_t>* out_head_bias_f16 = nullptr
+    ) {
+        close();
+        std::ifstream f(ple_path, std::ios::binary);
+        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: cannot open " + ple_path);
+        uint8_t raw_hdr[512] = {};
+        f.read(reinterpret_cast<char*>(raw_hdr), sizeof(raw_hdr));
+        if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated header in " + ple_path);
+
+        PleHashParams p{};
+        uint64_t data_offset = 0;
+        uint64_t total_rows = 0;
+        uint32_t row_bytes = 0;
+
+        if (std::memcmp(raw_hdr, kOpNg3Magic, 8) == 0) {
+            OpNg3Header hdr{};
+            std::memcpy(&hdr, raw_hdr, sizeof(hdr));
+            if (hdr.version != kOpNg3Version) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: unsupported OPNG3v01 version");
+            }
+            const uint64_t crc = ple_fnv1a_64(&hdr, offsetof(OpNg3Header, header_crc_fnv1a));
+            if (hdr.header_crc_fnv1a != crc) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: OPNG3v01 header CRC mismatch");
+            }
+            if (hdr.row_bytes == 0 || hdr.total_rows == 0 ||
+                hdr.data_bytes != hdr.total_rows * static_cast<uint64_t>(hdr.row_bytes)) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: invalid OPNG3v01 geometry");
+            }
+            p.eos = hdr.eos_token_id;
+            p.shard_rows = hdr.shard_rows;
+            p.total_rows = hdr.total_rows;
+            for (int i = 0; i < 3; ++i) p.multipliers[i] = hdr.multipliers[i];
+            for (int h = 0; h < kPleNgramHeads; ++h) {
+                p.head_sizes[h] = hdr.head_sizes[h];
+                p.head_offsets[h] = hdr.head_offsets[h];
+            }
+            p.valid = true;
+            data_offset = hdr.data_offset;
+            total_rows = hdr.total_rows;
+            row_bytes = hdr.row_bytes;
+
+            if (out_head_bias_f16 != nullptr) {
+                out_head_bias_f16->clear();
+                if (hdr.head_bias_bytes > 0 && (hdr.head_bias_bytes % sizeof(uint16_t)) == 0) {
+                    out_head_bias_f16->resize(static_cast<size_t>(hdr.head_bias_bytes / sizeof(uint16_t)));
+                    f.seekg(static_cast<std::streamoff>(hdr.head_bias_offset));
+                    f.read(reinterpret_cast<char*>(out_head_bias_f16->data()),
+                           static_cast<std::streamsize>(hdr.head_bias_bytes));
+                    if (!f) throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: truncated head_bias");
+                }
+            }
+        } else if (std::memcmp(raw_hdr, kOpPleNg3MagicV1, 8) == 0) {
+            OpPleNg3HeaderV1 hdr{};
+            std::memcpy(&hdr, raw_hdr, sizeof(hdr));
+            if (hdr.version != kOpNg3Version) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: unsupported OPNG3v1 version");
+            }
+            const uint64_t crc = ple_fnv1a_64(&hdr, offsetof(OpPleNg3HeaderV1, header_crc_fnv1a));
+            if (hdr.header_crc_fnv1a != crc) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: OPNG3v1 header CRC mismatch");
+            }
+            if (hdr.row_bytes == 0 || hdr.total_rows == 0 ||
+                hdr.data_bytes != hdr.total_rows * static_cast<uint64_t>(hdr.row_bytes)) {
+                throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: invalid OPNG3v1 geometry");
+            }
+            p.eos = hdr.eos_token_id;
+            p.shard_rows = hdr.shard_rows;
+            p.total_rows = hdr.total_rows;
+            for (int i = 0; i < 3; ++i) p.multipliers[i] = hdr.multipliers[i];
+            for (int h = 0; h < kPleNgramHeads; ++h) {
+                p.head_sizes[h] = hdr.head_sizes[h];
+                p.head_offsets[h] = hdr.head_offsets[h];
+            }
+            p.valid = true;
+            data_offset = hdr.data_offset;
+            total_rows = hdr.total_rows;
+            row_bytes = hdr.row_bytes;
+            if (out_head_bias_f16 != nullptr) out_head_bias_f16->clear();
+        } else {
+            throw std::runtime_error("HostPleStore::open_ng3_direct_nvme: unrecognized magic in " + ple_path);
+        }
+        f.close();
+
+        DirectNvmeCacheConfig cfg = base_cfg;
+        cfg.row_bytes = static_cast<size_t>(row_bytes);
+        open_direct_nvme(ple_path, data_offset, total_rows, cfg, p);
+    }
+
+    // Phase 3 (`PleStoreMode::DIRECT_NVME_CACHE`): Open raw 128-shard `ngram_embedding.safetensors` (`I16 [R, 31]` = 62 B/row)
+    // directly off NVMe with zero repacking and zero OS page-cache bloat!
+    void open_safetensors_ng3_direct_nvme(
+        const std::string& ple_safetensors_path,
+        const PleHashParams& base_params = PleHashParams{},
+        const DirectNvmeCacheConfig& base_cfg = DirectNvmeCacheConfig{}
+    ) {
+        close();
+        PleHashParams p = base_params;
+
+        std::ifstream f(ple_safetensors_path, std::ios::binary);
+        if (!f) throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: cannot open " + ple_safetensors_path);
+        uint64_t hdr_len = 0;
+        f.read(reinterpret_cast<char*>(&hdr_len), 8);
+        if (!f || hdr_len == 0 || hdr_len > (64ULL << 20)) {
+            throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: invalid safetensors header length");
+        }
+        std::string hdr(static_cast<size_t>(hdr_len), '\0');
+        f.read(hdr.data(), static_cast<std::streamsize>(hdr_len));
+        if (!f) throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: truncated safetensors header");
+        f.close();
+        const uint64_t data_base = 8ULL + hdr_len;
+
+        const std::string kPrefix = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+        std::vector<DirectNvmeTableDesc> tables(kPleShards);
+        size_t detected_row_bytes = 0;
+        for (int s = 0; s < kPleShards; ++s) {
+            detail::StTensorMeta m;
+            std::string key = kPrefix + "shard_" + std::to_string(s) + ".weight";
+            if (!detail::find_safetensors_entry(hdr, key, m)) {
+                key = "ngram_embedding.shard_" + std::to_string(s) + ".weight";
+                if (!detail::find_safetensors_entry(hdr, key, m)) {
+                    key = "shard_" + std::to_string(s) + ".weight";
+                    if (!detail::find_safetensors_entry(hdr, key, m)) {
+                        throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: missing shard " + std::to_string(s));
+                    }
+                }
+            }
+            if (m.shape.size() != 2 || m.shape[0] <= 0 || m.shape[1] <= 0) {
+                throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: unexpected shape for " + key);
+            }
+            const uint64_t rows = static_cast<uint64_t>(m.shape[0]);
+            const uint64_t nbytes = m.data_end - m.data_begin;
+            if (rows == 0 || (nbytes % rows) != 0) {
+                throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: misaligned byte span for " + key);
+            }
+            const size_t rb = static_cast<size_t>(nbytes / rows);
+            if (s == 0) {
+                p.shard_rows = rows;
+                detected_row_bytes = rb;
+            } else if (rows != p.shard_rows || rb != detected_row_bytes) {
+                throw std::runtime_error("HostPleStore::open_safetensors_ng3_direct_nvme: unequal shard geometry in " + key);
+            }
+            tables[s] = DirectNvmeTableDesc{ple_safetensors_path, data_base + m.data_begin, rows};
+        }
+        p.total_rows = p.shard_rows * kPleShards;
+        p.valid = true;
+
+        DirectNvmeCacheConfig cfg = base_cfg;
+        cfg.row_bytes = detected_row_bytes;
+        open_direct_nvme_tables(tables, cfg, p);
+    }
+
+    // Batch arbitrary-stride row fetch (`DIRECT_NVME_CACHE` primary path; also supports resident/mmap/DF11!)
+    void fetch_rows(const uint64_t* row_ids, int count, void* dst_pinned_or_host) const {
+        if (count <= 0) return;
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            nvme_store_.fetch_rows(row_ids, count, dst_pinned_or_host);
+            return;
+        }
+        auto* dst = static_cast<uint8_t*>(dst_pinned_or_host);
+        if (mode_ == HostPleStorageMode::DF11_FP8) {
+            decode_df11_batch_pipelined(row_ids, static_cast<size_t>(count), dst);
+            return;
+        }
+        const uint64_t sr = params_.shard_rows;
+        const size_t rb = row_bytes_;
+        const size_t n_shards = shard_base_.size();
+        for (int i = 0; i < count; ++i) {
+            const uint64_t r = row_ids[i];
+            const uint64_t sh = r / sr;
+            const uint64_t lo = r - sh * sr;
+            if (sh >= n_shards || shard_base_[static_cast<size_t>(sh)] == nullptr || lo >= sr) {
+                throw std::out_of_range("HostPleStore::fetch_rows: row/shard out of bounds");
+            }
+            std::memcpy(dst + static_cast<size_t>(i) * rb, shard_base_[static_cast<size_t>(sh)] + lo * rb, rb);
+        }
+    }
+
+    // Double-buffered async pinned H2D row fetch (`DIRECT_NVME_CACHE` mode)
+    void fetch_rows_async_h2d(
+        const uint64_t* row_ids,
+        int count,
+        void* d_dst,
+        cudaStream_t stream = nullptr
+    ) const {
+        if (count <= 0) return;
+        if (mode_ != HostPleStorageMode::DIRECT_NVME_CACHE) {
+            throw std::logic_error("HostPleStore::fetch_rows_async_h2d: requires DIRECT_NVME_CACHE mode");
+        }
+        nvme_store_.fetch_rows_async_h2d(row_ids, count, d_dst, stream);
+    }
+
     // In-memory DF11 loader for self-contained unit tests
     void open_from_memory_df11(
         const PleHashParams& p,
@@ -1927,8 +3823,15 @@ public:
         if (ex) std::rethrow_exception(ex);
     }
 
-    // Unified single-row exact 128B FP8 fetch (works for both DF11_FP8 and MMAP_FP8 modes!)
+    // Unified single-row exact 128B FP8 fetch (works for DF11_FP8, MMAP_FP8, and DIRECT_NVME_CACHE!)
     inline void fetch_fp8_row(uint64_t row_id, uint8_t* dst_128) const {
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            if (row_bytes_ != static_cast<size_t>(kPleFp8RowBytes)) {
+                throw std::logic_error("HostPleStore::fetch_fp8_row: DIRECT_NVME_CACHE row_bytes != 128");
+            }
+            nvme_store_.fetch_rows(&row_id, 1, dst_128);
+            return;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             if (row_id >= params_.total_rows) {
                 throw std::out_of_range("HostPleStore::fetch_fp8_row: row_id out of bounds");
@@ -2010,6 +3913,19 @@ public:
             }
         }
         if (n_miss == 0) return 0;
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            if (row_bytes_ != static_cast<size_t>(kPleFp8RowBytes)) {
+                throw std::logic_error("HostPleStore::prefetch_single_token_misses_fp8: DIRECT_NVME_CACHE row_bytes != 128");
+            }
+            uint8_t tmp[kPleNgramHeads * kPleFp8RowBytes];
+            nvme_store_.fetch_rows(miss_rids, static_cast<int>(n_miss), tmp);
+            for (size_t k = 0; k < n_miss; ++k) {
+                std::memcpy(
+                    dst_16x128 + static_cast<size_t>(miss_heads[k]) * kPleFp8RowBytes,
+                    tmp + k * kPleFp8RowBytes, kPleFp8RowBytes);
+            }
+            return valid_mask;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             decode_df11_batch_pipelined(miss_rids, n_miss, dst_16x128, miss_heads);
         } else {
@@ -2103,7 +4019,19 @@ public:
             }
 
             if (n_dec > 0) {
-                if (mode_ == HostPleStorageMode::DF11_FP8) {
+                if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+                    if (row_bytes_ != static_cast<size_t>(kPleFp8RowBytes)) {
+                        throw std::logic_error("HostPleStore::gather_row_ids_with_vram_cache: DIRECT_NVME_CACHE row_bytes != 128");
+                    }
+                    std::vector<uint8_t> tmp_rows(n_dec * static_cast<size_t>(kPleFp8RowBytes));
+                    nvme_store_.fetch_rows(dec_rids, static_cast<int>(n_dec), tmp_rows.data());
+                    for (size_t k = 0; k < n_dec; ++k) {
+                        std::memcpy(
+                            h_miss_fp8_pinned + static_cast<size_t>(dec_mi[k]) * kPleFp8RowBytes,
+                            tmp_rows.data() + k * static_cast<size_t>(kPleFp8RowBytes),
+                            kPleFp8RowBytes);
+                    }
+                } else if (mode_ == HostPleStorageMode::DF11_FP8) {
                     decode_df11_batch_pipelined(dec_rids, n_dec, h_miss_fp8_pinned, dec_mi);
                 } else {
                     if (int4_) {
@@ -2279,6 +4207,10 @@ public:
             ids = heap_ids.data();
         }
         ple_ngram_row_ids(params_, tokens, T, history, ids);
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            nvme_store_.fetch_rows(ids, static_cast<int>(n), staging_dst);
+            return;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             if (force_serial) {
                 decode_df11_batch_pipelined_serial(ids, n, staging_dst);
@@ -2401,6 +4333,10 @@ public:
         if (n_start >= n) return;
         const size_t n_rem = n - n_start;
 
+        if (mode_ == HostPleStorageMode::DIRECT_NVME_CACHE) {
+            nvme_store_.fetch_rows(stack_ids + n_start, static_cast<int>(n_rem), staging_dst + n_start * row_bytes_);
+            return;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             if (T >= 16) {
                 run_parallel_pool(n_rem, [&](size_t beg, size_t end) {
@@ -2494,6 +4430,7 @@ public:
         stop_df11_pool();
         stop_pool();
         vram_cache_.free();
+        nvme_store_.close();
 #ifdef _WIN32
         if (mmap_ptr_) { UnmapViewOfFile(mmap_ptr_); mmap_ptr_ = nullptr; }
         if (hMap_)     { CloseHandle(hMap_); hMap_ = nullptr; }
@@ -2550,6 +4487,8 @@ private:
     uint8_t  df11_lut_len_[256]  = {};
     // Item #5 GPU-resident VRAM Zipf hot-row PLE cache
     PleVramZipfCache vram_cache_;
+    // Phase 3 Direct unbuffered NVMe + <=2 GiB bounded CLOCK row cache
+    mutable DirectNvmePleStore nvme_store_;
 #ifdef _WIN32
     HANDLE hFile_ = INVALID_HANDLE_VALUE;
     HANDLE hMap_  = nullptr;
