@@ -23,6 +23,7 @@
 //     re-reads of `sub_out`/`H_res`) + division-free 2D-grid `swiglu_packed_m2_bf16` with early PDL.
 
 #include "ptx_cache_hints.cuh"
+#include "nvfp4_codec.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -186,29 +187,11 @@ __device__ __forceinline__ void cp_async_wait_0() {
 }
 
 __device__ __forceinline__ __half2 e2m1x2_to_h2(uint8_t byte8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
-    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
-    uint32_t h2_u32;
-    const uint16_t b16 = static_cast<uint16_t>(byte8);
-    asm("{ .reg .b8 __m2_b0, __m2_b1;\n"
-        "  mov.b16 {__m2_b0, __m2_b1}, %1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, __m2_b0; }\n"
-        : "=r"(h2_u32) : "h"(b16));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    return __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8), __NV_E2M1));
-#endif
+    return optc::kernels::e2m1x2_to_fp16x2(byte8);
 }
 
 __device__ __forceinline__ __half2 ue4m3x2_to_h2(uint16_t raw_e4m3x2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2_u32;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2_u32) : "h"(raw_e4m3x2));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(raw_e4m3x2, __NV_E4M3);
-    return *reinterpret_cast<const __half2*>(&hr);
-#endif
+    return optc::kernels::e4m3fnx2_to_fp16x2(raw_e4m3x2);
 }
 
 __device__ __forceinline__ uint32_t bf16x2_to_f16x2_satf_u32(uint32_t b2_u32) {

@@ -28,6 +28,7 @@
 //          turnstile (ZERO `__threadfence()`, `uint2` 64-bit coalesced BF16 epilogue stores) on `gdn_out [2048,4096]`!
 
 #include "ptx_cache_hints.cuh"
+#include "nvfp4_codec.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp4.h>
@@ -221,32 +222,14 @@ __device__ __forceinline__ void mxf4_j3_cp_async_wait() {
 #endif
 }
 
-// 1-instruction Blackwell `cvt.rn.f16x2.e2m1x2` (`F2FP.F16.E2M1.UNPACK_B`)
+// 1-instruction Blackwell `cvt.rn.f16x2.e2m1x2` (`F2FP.F16.E2M1.UNPACK_B`) or bit-exact `PRMT` LUT on <sm_100
 __device__ __forceinline__ __half2 mxf4_j3_e2m1x2_to_h2(uint8_t byte8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
-    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
-    uint32_t h2_u32;
-    const uint16_t b16 = static_cast<uint16_t>(byte8);
-    asm("{ .reg .b8 __j3_b0, __j3_b1;\n"
-        "  mov.b16 {__j3_b0, __j3_b1}, %1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, __j3_b0; }\n"
-        : "=r"(h2_u32) : "h"(b16));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    return __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8), __NV_E2M1));
-#endif
+    return e2m1x2_to_fp16x2(byte8);
 }
 
-// 1-instruction Blackwell `cvt.rn.f16x2.e4m3x2` (`F2FP.F16.E4M3.UNPACK_B`) for 2 consecutive g16 UE4M3 scales
+// 1-instruction Ada/Blackwell `cvt.rn.f16x2.e4m3x2` (`F2FP.F16.E4M3.UNPACK_B`) or bit-exact `PRMT`+`HMUL2` on sm_86
 __device__ __forceinline__ __half2 mxf4_j3_ue4m3x2_to_h2(uint16_t raw_e4m3x2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2_u32;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2_u32) : "h"(raw_e4m3x2));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(raw_e4m3x2, __NV_E4M3);
-    return *reinterpret_cast<const __half2*>(&hr);
-#endif
+    return e4m3fnx2_to_fp16x2(raw_e4m3x2);
 }
 
 // Fast 5-instruction BF16x2 -> FP16x2 clamped to [-65504, +65504] (0 Inf/NaN in FP16-MMA; identical to Wave F4 FP8!)
