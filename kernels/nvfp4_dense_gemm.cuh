@@ -40,6 +40,7 @@
 #include <cmath>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
+#include "nvfp4_codec.cuh"
 #include "mxf4_dense_decode_j3.cuh"
 #include "nvfp4_dense_prefill_m2.cuh"
 #include "nvfp4_dense_prefill_m4.cuh"
@@ -437,31 +438,15 @@ __device__ __forceinline__ float decode_ue4m3(uint8_t bits) {
 }
 
 __device__ __forceinline__ float2 decode_ue4m3x2_f2(uint16_t raw2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(raw2));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    return make_float2(
-        decode_ue4m3(static_cast<uint8_t>(raw2 & 0xFFu)),
-        decode_ue4m3(static_cast<uint8_t>(raw2 >> 8)));
-#endif
+    return ::optc::kernels::e4m3fnx2_to_f32x2(raw2);
 }
 
 __device__ __forceinline__ __half2 decode_e2m1x2_h2(uint32_t byte8) {
-    return __half2(__nv_cvt_fp4x2_to_halfraw2(
-        static_cast<__nv_fp4x2_storage_t>(byte8 & 0xFFu), __NV_E2M1));
+    return ::optc::kernels::e2m1x2_to_fp16x2(static_cast<uint8_t>(byte8 & 0xFFu));
 }
 
 __device__ __forceinline__ void decode_e2m1x16_u32pair_to_h2(uint32_t lo, uint32_t hi, __half2 (&w)[8]) {
-    w[0] = decode_e2m1x2_h2(lo);
-    w[1] = decode_e2m1x2_h2(lo >> 8);
-    w[2] = decode_e2m1x2_h2(lo >> 16);
-    w[3] = decode_e2m1x2_h2(lo >> 24);
-    w[4] = decode_e2m1x2_h2(hi);
-    w[5] = decode_e2m1x2_h2(hi >> 8);
-    w[6] = decode_e2m1x2_h2(hi >> 16);
-    w[7] = decode_e2m1x2_h2(hi >> 24);
+    ::optc::kernels::e2m1x16_to_fp16x16(lo, hi, w);
 }
 
 __device__ __forceinline__ void decode_e2m1x16_to_h2(uint64_t q16, __half2 (&w)[8]) {

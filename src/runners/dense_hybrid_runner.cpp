@@ -5,8 +5,10 @@
 // Zero edits to `qwen4_runner.cu`, `engine.hpp`, or any existing Qwen4 kernel!
 
 #include "optc/arena.hpp"
+#include "optc/bayesian_spec_controller.hpp"
 #include "optc/chat_template.hpp"
 #include "optc/container.hpp"
+#include "optc/disk_kv_cache.hpp"
 #include "optc/http_server.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
@@ -14,6 +16,7 @@
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
+#include "optc/vmm_kv_arena.hpp"
 
 #include "dense_hybrid_launchers.hpp"
 
@@ -26,11 +29,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
@@ -345,6 +350,24 @@ inline bool optc_muse_sam_graphs_enabled() noexcept {
 inline bool optc_muse_warm_graphs_enabled() noexcept {
     static const bool enabled = optc_muse_env_flag("OPTC_MUSE_WARM_GRAPHS", true);
     return enabled;
+}
+
+// Wave M6 Runtime Env Switches (all cached once per process, 100% CUDA-Graph safe):
+//   - OPTC_VMM_KV            (default ON=1):  CUDA VMM lazy physical backing for Global NoPE KV pools (0 = static arena)
+//   - OPTC_DISK_KV_MIN_TOKENS(default 512):   Minimum prompt length for automatic write-through to --kv-cache-dir
+inline bool optc_muse_vmm_kv() noexcept {
+    static const bool enabled = optc_muse_env_flag("OPTC_VMM_KV", true);
+    return enabled;
+}
+
+inline int optc_muse_disk_kv_min_tokens() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_DISK_KV_MIN_TOKENS");
+        if (!v || !*v) return 512;
+        const int parsed = std::atoi(v);
+        return (parsed < 1) ? 1 : parsed;
+    }();
+    return val;
 }
 
 // Compile-time capability guard: m3-verifier sets OPTC_MUSE_SWA_RING_CAP_SUPPORTED=1 when
@@ -881,6 +904,8 @@ public:
             kv_mode_ = dense_launch::DENSE_KV_K8V8;
         } else if (env_kv == "bf16") {
             kv_mode_ = dense_launch::DENSE_KV_BF16;
+        } else if (cfg_.nvfp4_kv) {
+            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
         } else if (cfg_.k4v4_only_kv) {
             kv_mode_ = dense_launch::DENSE_KV_K4V4;
         } else if (cfg_.k8v8_only_kv) {
@@ -891,6 +916,8 @@ public:
         } else {
             kv_mode_ = dense_launch::DENSE_KV_BF16;
         }
+        use_vmm_kv_         = optc_muse_vmm_kv() && (n_global_ > 0);
+        disk_kv_min_tokens_ = optc_muse_disk_kv_min_tokens();
 
         // Determine max context & prefill chunk size
         const int default_ctx = (parsed_meta.default_max_ctx > 0)
@@ -1028,8 +1055,11 @@ public:
         // Pass `max_ctx_` to SessionSam so 512K/1M context is NOT capped at default 262144!
         session_sam_ = std::make_unique<SessionSam>(max_ctx_);
 
-        const size_t arena_bytes =
-            base_fixed + static_cast<size_t>(num_global_pages_) * global_per_page_bytes;
+        // Lever #4 (OPTC_VMM_KV=1): Global NoPE KV pool is reserved via CUDA VMM virtual address space
+        // and lazily committed on demand (excluding full Global KV from StaticVramArena!).
+        const size_t arena_bytes = use_vmm_kv_
+            ? base_fixed
+            : (base_fixed + static_cast<size_t>(num_global_pages_) * global_per_page_bytes);
         arena_ = std::make_unique<StaticVramArena>(arena_bytes);
 
         // Load all weights into StaticVramArena
@@ -1068,12 +1098,40 @@ public:
             info_.drafter_label = sam_enabled_ ? ("SAM-K" + std::to_string(sam_max_k_)) : "none";
         }
 
+        // Lever #5: Initialize Persistent NVMe Disk KV Cache when `--kv-cache-dir` is configured
+        if (!cfg_.kv_cache_dir.empty()) {
+            std::string fp_arch = "dense_hybrid_L" + std::to_string(shape_.n_layers) +
+                                  "_S" + std::to_string(n_swa_) + "_G" + std::to_string(n_global_) +
+                                  "_W" + std::to_string(swa_ring_cap_);
+            if (has_drafter_) {
+                std::error_code dec;
+                const uint64_t df_sz = std::filesystem::file_size(cfg_.drafter_path, dec);
+                fp_arch += "_DF" + std::to_string(dflash2_cfg_.n_layers) +
+                           "W" + std::to_string(draft_swa_ring_cap_) +
+                           "_" + std::to_string(dec ? 0ULL : df_sz);
+            }
+            std::error_code mec;
+            const uint64_t model_sz = std::filesystem::file_size(cfg_.model_path, mec);
+            disk_kv_model_fp_ = DiskKvCache::make_model_fingerprint(
+                info_.model_id, fp_arch, mec ? 0ULL : model_sz);
+            const uint64_t max_bytes =
+                static_cast<uint64_t>(std::max<size_t>(1, cfg_.kv_cache_max_gb)) * 1024ULL * 1024ULL * 1024ULL;
+            disk_kv_cache_ = std::make_unique<DiskKvCache>(cfg_.kv_cache_dir, max_bytes);
+        }
+
+        const double arena_used_mb = arena_->used_bytes() / (1024.0 * 1024.0);
+        const double arena_cap_mb  = arena_->capacity_bytes() / (1024.0 * 1024.0);
+        const double vmm_comm_mb   = vmm_kv_committed_bytes() / (1024.0 * 1024.0);
+        const double vmm_res_mb    = vmm_kv_reserved_bytes() / (1024.0 * 1024.0);
         printf("[DENSE-HYBRID] Loaded %s (%dL = %d SWA-%d(rcap=%d) + %d Global-NoPE, H=%d, I=%d, %dQ/%dKV D=128, V=%d) | "
-               "KV=%s Drafter=%s max_ctx=%d pf_chunk=%d | Arena=%.1f/%.1f MiB\n",
+               "KV=%s Drafter=%s max_ctx=%d pf_chunk=%d | Arena=%.1f/%.1f MiB | VMM-KV=%s(%.1f/%.1f MiB)%s\n",
                info_.model_id.c_str(), shape_.n_layers, n_swa_, shape_.swa_window, swa_ring_cap_, n_global_,
                shape_.hidden_size, shape_.dense_intermediate, shape_.qsa_q_heads, shape_.qsa_kv_heads,
                shape_.vocab_size, info_.kv_label.c_str(), info_.drafter_label.c_str(), max_ctx_, max_prefill_chunk_,
-               arena_->used_bytes() / (1024.0 * 1024.0), arena_->capacity_bytes() / (1024.0 * 1024.0));
+               arena_used_mb, arena_cap_mb,
+               vmm_kv_any_active() ? "on" : (use_vmm_kv_ ? "fallback" : "off"),
+               vmm_comm_mb, vmm_res_mb,
+               disk_kv_cache_ ? " | DiskKV=on" : "");
         fflush(stdout);
     }
 
@@ -1084,8 +1142,10 @@ public:
         for (auto& ck : live_swa_ckpts_) ck.release();
         live_swa_ckpts_.clear();
         for (int g = 0; g < 2; ++g) {
-            if (tree_spec_while_exec_[g]) cudaGraphExecDestroy(tree_spec_while_exec_[g]);
-            if (tree_spec_while_graph_[g]) cudaGraphDestroy(tree_spec_while_graph_[g]);
+            for (int s = 0; s < kTreeBudgetSlots; ++s) {
+                if (tree_spec_while_exec_[g][s]) cudaGraphExecDestroy(tree_spec_while_exec_[g][s]);
+                if (tree_spec_while_graph_[g][s]) cudaGraphDestroy(tree_spec_while_graph_[g][s]);
+            }
             if (tree_spec_round_exec_[g]) cudaGraphExecDestroy(tree_spec_round_exec_[g]);
             if (tree_spec_round_graph_[g]) cudaGraphDestroy(tree_spec_round_graph_[g]);
             if (spec_while_graph_exec_[g]) cudaGraphExecDestroy(spec_while_graph_exec_[g]);
@@ -1105,6 +1165,8 @@ public:
             if (warm_pf_graph_exec_[b]) cudaGraphExecDestroy(warm_pf_graph_exec_[b]);
             if (warm_pf_graph_[b]) cudaGraphDestroy(warm_pf_graph_[b]);
         }
+        vmm_glob_a_.clear();
+        vmm_glob_b_.clear();
         if (h_spec_while_io_mapped_) cudaFreeHost(h_spec_while_io_mapped_);
         if (h_while_io_mapped_) cudaFreeHost(h_while_io_mapped_);
         if (h_io_mapped_) cudaFreeHost(h_io_mapped_);
@@ -1125,22 +1187,102 @@ public:
     RunnerInfo info() const override { return info_; }
 
     std::string health_extra_json() const override {
-        char buf[256];
+        const double phys_used_mb =
+            ((arena_ ? arena_->used_bytes() : 0ULL) + vmm_kv_committed_bytes()) / (1024.0 * 1024.0);
+        char buf[384];
         std::snprintf(buf, sizeof(buf),
-                      "\"kv_mode\":\"%s\",\"max_context\":%d,\"vram_used_mb\":%.1f",
-                      info_.kv_label.c_str(), max_ctx_,
-                      arena_ ? (arena_->used_bytes() / (1024.0 * 1024.0)) : 0.0);
+                      "\"kv_mode\":\"%s\",\"max_context\":%d,\"vram_used_mb\":%.1f,"
+                      "\"vmm_kv_active\":%s,\"vmm_kv_committed_mb\":%.1f,\"vmm_kv_reserved_mb\":%.1f",
+                      info_.kv_label.c_str(), max_ctx_, phys_used_mb,
+                      vmm_kv_any_active() ? "true" : "false",
+                      vmm_kv_committed_bytes() / (1024.0 * 1024.0),
+                      vmm_kv_reserved_bytes() / (1024.0 * 1024.0));
         return std::string(buf);
     }
 
     std::string telemetry_extra_json() const override {
-        char buf[256];
+        const double phys_used_mb =
+            ((arena_ ? arena_->used_bytes() : 0ULL) + vmm_kv_committed_bytes()) / (1024.0 * 1024.0);
+        char buf[512];
         std::snprintf(buf, sizeof(buf),
-                      "\"arch\":\"dense_hybrid\",\"kv_mode\":\"%s\",\"vram_used_mb\":%.1f,\"prefix_cache_entries\":%zu",
-                      info_.kv_label.c_str(),
-                      arena_ ? (arena_->used_bytes() / (1024.0 * 1024.0)) : 0.0,
-                      prefix_cache_.size());
+                      "\"arch\":\"dense_hybrid\",\"kv_mode\":\"%s\",\"vram_used_mb\":%.1f,"
+                      "\"vmm_kv_active\":%s,\"vmm_kv_committed_mb\":%.1f,\"vmm_kv_reserved_mb\":%.1f,"
+                      "\"prefix_cache_entries\":%zu,\"disk_kv_hits\":%llu,\"disk_kv_writes\":%llu,"
+                      "\"bayesian_decisions\":%llu,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu",
+                      info_.kv_label.c_str(), phys_used_mb,
+                      vmm_kv_any_active() ? "true" : "false",
+                      vmm_kv_committed_bytes() / (1024.0 * 1024.0),
+                      vmm_kv_reserved_bytes() / (1024.0 * 1024.0),
+                      prefix_cache_.size(),
+                      static_cast<unsigned long long>(disk_kv_hits_),
+                      static_cast<unsigned long long>(disk_kv_writes_),
+                      static_cast<unsigned long long>(bayesian_decisions_total_),
+                      static_cast<unsigned long long>(sam_short_rounds_total_),
+                      static_cast<unsigned long long>(sam_burst_rounds_total_));
         return std::string(buf);
+    }
+
+    size_t flush_prefix_cache_to_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        sync_swa_ckpt_if_pending();
+        size_t flushed = 0;
+        std::unordered_set<std::string> flushed_hashes;
+        for (const auto& snap : prefix_cache_) {
+            if (snap.seq_len <= 0 || snap.tokens.empty()) continue;
+            const std::string ph = DiskKvCache::hash_tokens_hex(snap.tokens);
+            if (!flushed_hashes.insert(ph).second) continue;
+            if (persist_snapshot_to_disk_locked(snap, ph)) {
+                ++flushed;
+            }
+        }
+        // Also flush active live VRAM sequence if it holds exact final logits and wasn't already persisted
+        if (!live_tokens_.empty() && live_logits_valid_ &&
+            live_logits_pos_ == static_cast<int>(live_tokens_.size()) - 1) {
+            const std::string live_ph = DiskKvCache::hash_tokens_hex(live_tokens_);
+            if (flushed_hashes.find(live_ph) == flushed_hashes.end() &&
+                disk_persisted_hashes_.find(live_ph) == disk_persisted_hashes_.end()) {
+                DensePrefixSnapshot live_snap = capture_snapshot(
+                    live_tokens_, static_cast<int>(live_tokens_.size()));
+                if (persist_snapshot_to_disk_locked(live_snap, live_ph)) {
+                    ++flushed;
+                }
+            }
+        }
+        return flushed;
+    }
+
+    size_t warm_prefix_cache_from_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        const std::string mode_s = disk_kv_mode_str();
+        const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
+        size_t warmed = 0;
+        static constexpr size_t kMaxWarmEntries = 4;
+        for (const auto& meta : entries) {
+            if (warmed >= kMaxWarmEntries) break;
+            if (meta.kv_mode != mode_s) continue;
+            if (meta.token_count == 0 || meta.token_count > static_cast<uint64_t>(max_ctx_)) continue;
+            std::vector<uint8_t> payload;
+            uint64_t tok_cnt = 0;
+            const DiskKvStatus st = disk_kv_cache_->get(
+                disk_kv_model_fp_, meta.prefix_hash_hex, mode_s, payload, &tok_cnt);
+            if (st != DiskKvStatus::kOk) continue;
+            DensePrefixSnapshot snap;
+            if (!deserialize_snapshot(payload, snap)) continue;
+            if (static_cast<uint64_t>(snap.seq_len) != tok_cnt) continue;
+            disk_persisted_hashes_.insert(meta.prefix_hash_hex);
+            bool dup = false;
+            for (const auto& existing : prefix_cache_) {
+                if (existing.tokens == snap.tokens) { dup = true; break; }
+            }
+            if (dup) continue;
+            if (max_prefix_snap_bytes_ > 0 && snap.host_bytes <= max_prefix_snap_bytes_) {
+                store_snapshot(std::move(snap));
+                ++warmed;
+            }
+        }
+        return warmed;
     }
 
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override {
@@ -1875,7 +2017,7 @@ public:
                 (static_cast<int>(seed_prompt.size()) + dflash_tree_verify_size_ < max_ctx_)) {
                 ensure_tree_spec_while_graph_captured(/*greedy=*/true);
                 ensure_tree_spec_while_graph_captured(/*greedy=*/false);
-                if (tree_spec_while_exec_[1] == nullptr || tree_spec_while_exec_[0] == nullptr) {
+                if (get_tree_spec_while_exec(true) == nullptr || get_tree_spec_while_exec(false) == nullptr) {
                     err_out = "DenseHybridRunner Wave M5 Tree-SPEC-WHILE graph failed to capture";
                     return false;
                 }
@@ -2631,18 +2773,33 @@ public:
             }
         }
 
+        // Evaluate Tier 4 (Lever #5 Persistent NVMe Disk KV Cache on in-RAM prefix miss)
+        DensePrefixSnapshot disk_snap;
+        int disk_snap_lcp = 0;
+        const int best_in_ram_lcp = std::max(tier1_reuse_n, std::max(tier2_reuse_n, best_snap_lcp));
+        if (disk_kv_cache_ != nullptr &&
+            (best_in_ram_lcp < prompt_n || (!tier1_has_exact_logits && !tier2_has_exact_logits && best_snap_lcp < prompt_n))) {
+            if (lookup_disk_prefix_snapshot_locked(prompt_ids, best_in_ram_lcp, disk_snap)) {
+                disk_snap_lcp = disk_snap.seq_len;
+            }
+        }
+
         // Pick best tier (prefer exact logits when lcp == prompt_n so Check 5 & repeated prompts are 0-bit exact!)
         int cache_n = 0;
         bool exact_ckpt_hit = false;
+        bool exact_disk_hit = false;
         const bool prefer_tier2_exact =
-            tier2_has_exact_logits && !tier1_has_exact_logits && (tier2_reuse_n >= best_snap_lcp);
+            tier2_has_exact_logits && !tier1_has_exact_logits &&
+            (tier2_reuse_n >= best_snap_lcp) && (tier2_reuse_n >= disk_snap_lcp);
+        const bool prefer_disk_exact =
+            (disk_snap_lcp == prompt_n) && !tier1_has_exact_logits && !tier2_has_exact_logits && (best_snap_lcp < prompt_n);
 
         const int draft_extra_headroom = has_drafter_
             ? std::max(0, draft_swa_ring_cap_ - std::max(1, dflash2_cfg_.swa_window))
             : 0;
 
-        if (!prefer_tier2_exact && tier1_reuse_n > 0 &&
-            tier1_reuse_n >= tier2_reuse_n && tier1_reuse_n >= best_snap_lcp) {
+        if (!prefer_tier2_exact && !prefer_disk_exact && tier1_reuse_n > 0 &&
+            tier1_reuse_n >= tier2_reuse_n && tier1_reuse_n >= best_snap_lcp && tier1_reuse_n >= disk_snap_lcp) {
             // Tier 1: Pure Live VRAM hit (ZERO D2H/H2D copy!)
             cache_n = tier1_reuse_n;
             const bool had_draft_at_cache = !has_drafter_ || (live_draft_ctx_len_ >= cache_n);
@@ -2663,7 +2820,8 @@ public:
                     }
                 }
             }
-        } else if (tier2_best_slot >= 0 && tier2_reuse_n > 0 && tier2_reuse_n >= best_snap_lcp) {
+        } else if (!prefer_disk_exact && tier2_best_slot >= 0 && tier2_reuse_n > 0 &&
+                   tier2_reuse_n >= best_snap_lcp && tier2_reuse_n >= disk_snap_lcp) {
             // Tier 2: Pinned SWA Checkpoint + Live VRAM Global KV (ZERO Global KV copy!)
             cache_n = tier2_reuse_n;
             const auto& ck_sel      = live_swa_ckpts_[static_cast<size_t>(tier2_best_slot)];
@@ -2698,7 +2856,7 @@ public:
             } else {
                 exact_ckpt_hit = true;
             }
-        } else if (best_snap_idx >= 0) {
+        } else if (!prefer_disk_exact && best_snap_idx >= 0 && best_snap_lcp >= disk_snap_lcp) {
             // Tier 3: RAM-capped Host Prefix Snapshot restore
             restore_snapshot(prefix_cache_[best_snap_idx]);
             cache_n = prefix_cache_[best_snap_idx].seq_len;
@@ -2719,6 +2877,33 @@ public:
                         ? (prompt_n + draft_extra_headroom)
                         : std::max(live_draft_max_written_, prompt_n);
                 }
+            }
+        } else if (disk_snap_lcp > 0) {
+            // Tier 4: Persistent NVMe Disk KV Cache hit -> restore into VMM/VRAM!
+            restore_snapshot(disk_snap);
+            cache_n = disk_snap.seq_len;
+            ++disk_kv_hits_;
+            exact_disk_hit = (cache_n == prompt_n);
+            invalidate_all_swa_ckpts();
+            live_tokens_.assign(prompt_ids.begin(), prompt_ids.begin() + cache_n);
+            live_swa_max_written_ = cache_n;
+            if (has_drafter_) {
+                live_draft_ctx_len_     = cache_n;
+                live_draft_max_written_ = (cache_n > dflash2_cfg_.swa_window) ? (cache_n + draft_extra_headroom) : cache_n;
+            }
+            if (cache_n < prompt_n) {
+                prefill_tokens(prompt_ids.data() + cache_n, prompt_n - cache_n, cache_n);
+                live_tokens_.insert(live_tokens_.end(), prompt_ids.begin() + cache_n, prompt_ids.end());
+                live_swa_max_written_ = std::max(prompt_n, last_prefill_swa_max_written_);
+                if (has_drafter_) {
+                    live_draft_ctx_len_ = prompt_n;
+                    live_draft_max_written_ = (prompt_n > dflash2_cfg_.swa_window && (prompt_n - cache_n) > dflash2_cfg_.swa_window)
+                        ? (prompt_n + draft_extra_headroom)
+                        : std::max(live_draft_max_written_, prompt_n);
+                }
+            }
+            if (should_store_full_host_snapshot(disk_snap.seq_len)) {
+                store_snapshot(std::move(disk_snap));
             }
         } else {
             // Cold prefill from position 0
@@ -2742,9 +2927,20 @@ public:
             begin_async_live_swa_ckpt_capture(prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true);
         }
 
-        // Only push small prompts into full RAM-capped host `prefix_cache_` (never stalls 4K..1M prefill or OOMs 1M!)
-        if ((best_snap_idx < 0 || cache_n < prompt_n) && should_store_full_host_snapshot(prompt_n)) {
-            store_snapshot(capture_snapshot(prompt_ids, prompt_n));
+        // Only push small prompts into full RAM-capped host `prefix_cache_` (never stalls 4K..1M prefill or OOMs 1M!),
+        // and write-through long prefix snapshots (>= 512 tokens) to persistent NVMe Disk KV Cache when enabled.
+        const bool want_ram_snap  = (best_snap_idx < 0 || cache_n < prompt_n) && should_store_full_host_snapshot(prompt_n);
+        const bool want_disk_snap = (disk_kv_cache_ != nullptr) && (prompt_n >= disk_kv_min_tokens_) &&
+                                    (!exact_disk_hit) && (cache_n < prompt_n);
+        if (want_ram_snap || want_disk_snap) {
+            DensePrefixSnapshot snap = capture_snapshot(prompt_ids, prompt_n);
+            if (want_disk_snap) {
+                const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
+                (void)persist_snapshot_to_disk_locked(snap, ph);
+            }
+            if (want_ram_snap) {
+                store_snapshot(std::move(snap));
+            }
         }
 
         // 4. Upload per-request sampling params & sample first generated token (no redundant stream sync!)
@@ -2817,7 +3013,109 @@ public:
             if (emit_token(next_tok)) {
                 wait_swa_ckpt_on_main();
                 const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
-                if (max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
+                if (cfg_.sam_enabled && sam_active && max_steps > 0) {
+                    // Lever #3: Online Bayesian Speculation Controller for SAM-only (no drafter) mode
+                    BayesianSpecController spec_ctrl(make_bayesian_spec_cfg());
+                    const bool use_bayesian = spec_ctrl.config().bayesian_enabled;
+                    int32_t cur_tok = next_tok;
+                    while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
+                        const int rem = max_gen - emitted;
+                        const int max_k = std::min(sam_max_k_, std::min(rem - 1, (max_ctx_ - 1) - cur_pos));
+                        int32_t sam_draft[dense_sampler::kMaxSamTokens];
+                        SamMatchInfo minfo{};
+                        int k_prop = 0;
+                        if (max_k >= 2) {
+                            const int probe_min_match = (use_bayesian && spec_ctrl.config().sam_short_hit_enabled &&
+                                                         !cfg_.sam_min_match_explicit)
+                                ? std::min(sam_min_match_, spec_ctrl.config().sam_short_min_match_len)
+                                : sam_min_match_;
+                            k_prop = session_sam_->propose_from_tail(sam_draft, max_k, probe_min_match, &minfo);
+                        }
+                        SpecDecision dec{};
+                        if (use_bayesian) {
+                            SpecStepQuery q;
+                            q.is_sampled           = !greedy_req;
+                            q.drafter_available    = false;
+                            q.drafter_is_tree      = false;
+                            q.sam_available        = (k_prop > 0);
+                            q.sam_available_k      = k_prop;
+                            q.sam_match_len        = minfo.match_len;
+                            q.max_tokens_remaining = std::min(rem - 1, (max_ctx_ - 1) - cur_pos);
+                            dec = spec_ctrl.select_action(q);
+                            ++bayesian_decisions_total_;
+                            if (dec.is_calibration_probe) ++bayesian_probes_total_;
+                        } else if (k_prop >= 2) {
+                            dec.action  = (k_prop >= 16) ? SpecActionKind::SAM_BURST : SpecActionKind::SAM_SHORT;
+                            dec.width_k = k_prop;
+                        } else {
+                            dec.action  = SpecActionKind::PLAIN;
+                            dec.width_k = 0;
+                        }
+                        if ((dec.action == SpecActionKind::SAM_SHORT || dec.action == SpecActionKind::SAM_BURST) &&
+                            dec.width_k >= 2 && k_prop >= 2) {
+                            const int k_run = std::min(dec.width_k, k_prop);
+                            int32_t sam_pred[dense_sampler::kMaxSamTokens];
+                            int n_commit = 0, bucket_t = 0;
+                            const auto t_s0 = std::chrono::steady_clock::now();
+                            sam_verify_burst_locked(cur_tok, cur_pos, sam_draft, k_run, greedy_req,
+                                                    sam_pred, n_commit, bucket_t);
+                            const double step_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_s0).count();
+                            const int acc = n_commit - 1;
+                            if (use_bayesian) {
+                                SpecStepOutcome out;
+                                out.action              = dec.action;
+                                out.width_k             = k_run;
+                                out.n_accepted          = acc;
+                                out.is_sampled          = !greedy_req;
+                                out.sam_match_len       = minfo.match_len;
+                                out.observed_latency_ms = step_ms;
+                                spec_ctrl.observe_outcome(out);
+                            }
+                            if (dec.action == SpecActionKind::SAM_SHORT) ++sam_short_rounds_total_;
+                            else ++sam_burst_rounds_total_;
+                            st.sam_rounds    += 1;
+                            st.spec_rounds   += 1;
+                            st.spec_drafted  += k_run;
+                            st.spec_accepted += acc;
+                            live_tokens_.push_back(cur_tok);
+                            for (int j = 0; j < acc; ++j) live_tokens_.push_back(sam_draft[j]);
+                            live_swa_max_written_ = std::max(live_swa_max_written_, cur_pos + bucket_t);
+                            live_logits_valid_    = (n_commit == 1);
+                            live_logits_pos_      = (n_commit == 1) ? cur_pos : -1;
+                            bool keep_going = true;
+                            for (int j = 0; j < n_commit; ++j) {
+                                if (emitted >= max_gen) { keep_going = false; break; }
+                                st.spec_emitted += 1;
+                                if (!emit_token(sam_pred[j])) { keep_going = false; break; }
+                            }
+                            cur_pos += n_commit;
+                            cur_tok  = sam_pred[acc];
+                            if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
+                            continue;
+                        }
+                        const int32_t fed_tok = cur_tok;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        cur_tok = run_t1_graphed_step(fed_tok, cur_pos, use_pen);
+                        const double step_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_p0).count();
+                        if (use_bayesian) {
+                            SpecStepOutcome out;
+                            out.action              = SpecActionKind::PLAIN;
+                            out.width_k             = 0;
+                            out.n_accepted          = 0;
+                            out.is_sampled          = !greedy_req;
+                            out.observed_latency_ms = step_ms;
+                            spec_ctrl.observe_outcome(out);
+                        }
+                        live_tokens_.push_back(fed_tok);
+                        live_swa_max_written_ = std::max(live_swa_max_written_, static_cast<int>(live_tokens_.size()));
+                        live_logits_valid_    = true;
+                        live_logits_pos_      = cur_pos;
+                        ++cur_pos;
+                        if (!emit_token(cur_tok)) break;
+                    }
+                } else if (max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
                     int32_t cur_tok = next_tok;
                     int rem_steps   = max_steps;
                     bool stop_early = false;
@@ -2890,197 +3188,322 @@ public:
                 }
             }
         } else {
-            // Wave M5: SAM K=63 Code-Edit Speculation + Tree-DFlash2 Phase-Rotated Async #1 SPEC_WHILE
-            //          + Linear SPEC_WHILE fallback (exact lossless Greedy + Stochastic + Penalties!)
+            // Wave M5/M6: Online Bayesian Speculation Controller (Lever #3) + Short-Hit SAM K=4..15 & Burst K=16..63
+            //             + Adaptive Tree-DFlash2 (B=4/8/16) Phase-Rotated Async #1 SPEC_WHILE + Linear SPEC_WHILE fallback!
+            //             (OPTC_SPEC_BAYESIAN=0 cleanly reverts to Wave M5 behavior!)
+            BayesianSpecController spec_ctrl(make_bayesian_spec_cfg());
+            const bool use_bayesian = spec_ctrl.config().bayesian_enabled;
+            const int sam_probe_min_match =
+                (use_bayesian && spec_ctrl.config().sam_short_hit_enabled && !cfg_.sam_min_match_explicit)
+                    ? std::min(sam_min_match_, spec_ctrl.config().sam_short_min_match_len)
+                    : sam_min_match_;
+
             int32_t anchor = next_tok;
             bool sam_hot = false;
             if (emit_token(anchor)) {
                 wait_swa_ckpt_on_main();
                 while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
                     const int rem = max_gen - emitted;
+                    const int budget_rem = std::min(rem - 1, (max_ctx_ - 1) - cur_pos);
 
-                    // Path 0: Wave M5 Pillar 2 — Exact Lossless `SAM K=63` Code-Edit Burst Verification!
+                    // Probe SessionSam (strictly causal: reads only already-committed tokens!)
+                    int32_t sam_draft[dense_sampler::kMaxSamTokens];
+                    SamMatchInfo minfo{};
+                    int k_prop = 0;
                     if (sam_active && rem >= 2) {
-                        const int max_k = std::min(sam_max_k_, std::min(rem - 1, (max_ctx_ - 1) - cur_pos));
+                        const int max_k = std::min(sam_max_k_, budget_rem);
                         if (max_k >= 2) {
-                            int32_t sam_draft[dense_sampler::kMaxSamTokens];
-                            SamMatchInfo minfo{};
-                            const int k_prop = session_sam_->propose_from_tail(
-                                sam_draft, max_k, sam_min_match_, &minfo);
-                            if (k_prop >= 2) {
-                                int32_t sam_pred[dense_sampler::kMaxSamTokens];
-                                int n_commit = 0;
-                                int bucket_t = 0;
-                                sam_verify_burst_locked(
-                                    anchor, cur_pos, sam_draft, k_prop, greedy_req,
-                                    sam_pred, n_commit, bucket_t);
+                            k_prop = session_sam_->propose_from_tail(
+                                sam_draft, max_k, sam_probe_min_match, &minfo);
+                        }
+                    }
 
-                                const int acc = n_commit - 1;
-                                st.sam_rounds    += 1;
+                    // Consult BayesianSpecController when enabled (strictly causal: TVD = 0!)
+                    SpecDecision bay_dec{};
+                    bool run_sam_step     = false;
+                    int  sam_k_run        = 0;
+                    bool force_plain_step = false;
+                    int  adaptive_tree_b  = dflash_tree_verify_size_;
+
+                    if (use_bayesian) {
+                        SpecStepQuery q;
+                        q.is_sampled           = !greedy_req;
+                        q.drafter_available    = (rem >= 2) && (cur_pos + 2 <= max_ctx_);
+                        q.drafter_is_tree      = use_tree_dflash_ && !use_pen && can_use_spec_while();
+                        q.sam_available        = sam_active && (k_prop > 0);
+                        q.sam_available_k      = k_prop;
+                        q.sam_match_len        = minfo.match_len;
+                        q.max_tokens_remaining = std::max(0, budget_rem);
+                        bay_dec = spec_ctrl.select_action(q);
+                        ++bayesian_decisions_total_;
+                        if (bay_dec.is_calibration_probe) ++bayesian_probes_total_;
+
+                        if ((bay_dec.action == SpecActionKind::SAM_SHORT ||
+                             bay_dec.action == SpecActionKind::SAM_BURST) &&
+                            bay_dec.width_k >= 2 && k_prop >= 2) {
+                            run_sam_step = true;
+                            sam_k_run    = std::min(bay_dec.width_k, k_prop);
+                        } else if (bay_dec.action == SpecActionKind::PLAIN) {
+                            force_plain_step = true;
+                        } else if (bay_dec.action == SpecActionKind::DRAFTER) {
+                            adaptive_tree_b = select_adaptive_tree_budget(bay_dec, cur_pos);
+                        }
+                    } else if (sam_active && rem >= 2 && k_prop >= 2) {
+                        // Wave M5 baseline (`OPTC_SPEC_BAYESIAN=0`)
+                        run_sam_step = true;
+                        sam_k_run    = k_prop;
+                    }
+
+                    // Path 0: Exact Lossless `SAM_SHORT (K=4..15)` / `SAM_BURST (K=16..63)` 0 ms Drafter-Skip!
+                    if (run_sam_step && sam_k_run >= 2) {
+                        int32_t sam_pred[dense_sampler::kMaxSamTokens];
+                        int n_commit = 0;
+                        int bucket_t = 0;
+                        const auto t_s0 = std::chrono::steady_clock::now();
+                        sam_verify_burst_locked(
+                            anchor, cur_pos, sam_draft, sam_k_run, greedy_req,
+                            sam_pred, n_commit, bucket_t);
+                        const double step_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_s0).count();
+
+                        const int acc = n_commit - 1;
+                        if (use_bayesian) {
+                            SpecStepOutcome out;
+                            out.action              = bay_dec.action;
+                            out.width_k             = sam_k_run;
+                            out.n_accepted          = acc;
+                            out.is_sampled          = !greedy_req;
+                            out.sam_match_len       = minfo.match_len;
+                            out.observed_latency_ms = step_ms;
+                            spec_ctrl.observe_outcome(out);
+                            if (bay_dec.action == SpecActionKind::SAM_SHORT) ++sam_short_rounds_total_;
+                            else ++sam_burst_rounds_total_;
+                        } else {
+                            if (sam_k_run < 16) ++sam_short_rounds_total_;
+                            else ++sam_burst_rounds_total_;
+                        }
+
+                        st.sam_rounds    += 1;
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += sam_k_run;
+                        st.spec_accepted += acc;
+
+                        live_tokens_.push_back(anchor);
+                        for (int j = 0; j < acc; ++j) {
+                            live_tokens_.push_back(sam_draft[j]);
+                        }
+                        live_swa_max_written_   = std::max(live_swa_max_written_, cur_pos + bucket_t);
+                        live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
+                        live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
+                        live_logits_valid_      = (n_commit == 1);
+                        live_logits_pos_        = (n_commit == 1) ? cur_pos : -1;
+
+                        bool keep_going = true;
+                        for (int j = 0; j < n_commit; ++j) {
+                            if (emitted >= max_gen) { keep_going = false; break; }
+                            st.spec_emitted += 1;
+                            if (!emit_token(sam_pred[j])) { keep_going = false; break; }
+                        }
+                        cur_pos += n_commit;
+                        anchor   = sam_pred[acc];
+                        sam_hot  = (n_commit >= 4);
+                        if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
+                        continue;
+                    }
+
+                    // Path P: Bayesian-selected `PLAIN` (T=1 with draft tap sync so DFlash-2 & prefix reuse stay intact!)
+                    if (force_plain_step) {
+                        const int32_t fed_tok = anchor;
+                        const auto t_p0 = std::chrono::steady_clock::now();
+                        anchor = run_t1_with_taps_step(fed_tok, cur_pos, use_pen);
+                        const double step_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_p0).count();
+                        if (use_bayesian) {
+                            SpecStepOutcome out;
+                            out.action              = SpecActionKind::PLAIN;
+                            out.width_k             = 0;
+                            out.n_accepted          = 0;
+                            out.is_sampled          = !greedy_req;
+                            out.observed_latency_ms = step_ms;
+                            spec_ctrl.observe_outcome(out);
+                        }
+                        st.t1_tail_rounds += 1;
+                        live_tokens_.push_back(fed_tok);
+                        live_swa_max_written_   = std::max(live_swa_max_written_, static_cast<int>(live_tokens_.size()));
+                        live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
+                        live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
+                        live_logits_valid_      = true;
+                        live_logits_pos_        = cur_pos;
+                        ++cur_pos;
+                        if (!emit_token(anchor)) break;
+                        continue;
+                    }
+
+                    // Path A: Wave M5/M6 — Adaptive Tree-DFlash2 (`B=4/8/16`) Phase-Rotated Async #1 `SPEC_WHILE`!
+                    const int B_tree = use_bayesian ? adaptive_tree_b : dflash_tree_verify_size_;
+                    if (use_tree_dflash_ && !use_pen && can_use_spec_while() &&
+                        rem >= 2 && B_tree >= 2 && (cur_pos + B_tree <= max_ctx_)) {
+                        ensure_tree_spec_while_graph_captured(greedy_req, B_tree);
+                        if (get_tree_spec_while_exec(greedy_req, B_tree) != nullptr) {
+                            const int chunk_rounds = (sam_hot || (use_bayesian && bay_dec.is_calibration_probe))
+                                ? 1
+                                : effective_spec_while_chunk_rounds(cur_pos);
+                            sam_hot = false;
+
+                            const auto t_chunk0 = std::chrono::steady_clock::now();
+                            auto t_round_prev   = t_chunk0;
+                            launch_tree_spec_while_chunk(
+                                anchor, cur_pos, emitted, max_gen, chunk_rounds, sp,
+                                /*use_pen=*/false, /*enable_eos=*/true, greedy_req, -1, B_tree);
+
+                            bool stop_early = false;
+                            bool host_canceled = false;
+                            bool sam_wakeup = false;
+                            int rounds_seen = 0;
+
+                            auto process_tree_round = [&](int r, bool allow_sam_probe) -> bool {
+                                const auto t_r_now = std::chrono::steady_clock::now();
+                                const double round_ms = std::chrono::duration<double, std::milli>(t_r_now - t_round_prev).count();
+                                t_round_prev = t_r_now;
+
+                                const auto& rec = h_spec_while_io_mapped_->rounds[r];
+                                const int n_commit = *reinterpret_cast<const volatile int32_t*>(&rec.n_commit_ready);
+                                if (n_commit <= 0) return false;
+                                const int acc = *reinterpret_cast<const volatile int32_t*>(&rec.accepted_draft);
+                                const int r_start_pos = *reinterpret_cast<const volatile int32_t*>(&rec.start_pos);
+                                int32_t h_draft[dense_sampler::kRunnerMaxSpecBlock];
+                                int32_t h_pred[dense_sampler::kRunnerMaxSpecBlock];
+                                for (int j = 0; j < n_commit; ++j) {
+                                    h_draft[j] = *reinterpret_cast<const volatile int32_t*>(&rec.draft_tok[j]);
+                                    h_pred[j]  = *reinterpret_cast<const volatile int32_t*>(&rec.pred_tok[j]);
+                                }
+
+                                if (use_bayesian) {
+                                    SpecStepOutcome out;
+                                    out.action              = SpecActionKind::DRAFTER;
+                                    out.width_k             = std::max(1, B_tree - 1);
+                                    out.n_accepted          = acc;
+                                    out.is_sampled          = !greedy_req;
+                                    // Skip round-0 (may include async SWA ckpt wait) and sub-0.5ms mini-model timer noise
+                                    out.observed_latency_ms = (r > 0 && round_ms >= 0.5) ? round_ms : 0.0;
+                                    spec_ctrl.observe_outcome(out);
+                                }
+
                                 st.spec_rounds   += 1;
-                                st.spec_drafted  += k_prop;
+                                st.spec_drafted  += (B_tree - 1);
                                 st.spec_accepted += acc;
 
-                                live_tokens_.push_back(anchor);
-                                for (int j = 0; j < acc; ++j) {
-                                    live_tokens_.push_back(sam_draft[j]);
+                                for (int j = 0; j < n_commit; ++j) {
+                                    live_tokens_.push_back(h_draft[j]);
                                 }
-                                live_swa_max_written_   = std::max(live_swa_max_written_, cur_pos + bucket_t);
+                                // Tree verify writes ONLY winning `n_commit` tokens into SWA rings (ZERO rejected pollution!)
+                                live_swa_max_written_   = std::max(live_swa_max_written_, r_start_pos + n_commit);
                                 live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
                                 live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
                                 live_logits_valid_      = (n_commit == 1);
-                                live_logits_pos_        = (n_commit == 1) ? cur_pos : -1;
+                                live_logits_pos_        = (n_commit == 1) ? r_start_pos : -1;
 
+                                bool hit_eos = false;
                                 bool keep_going = true;
                                 for (int j = 0; j < n_commit; ++j) {
                                     if (emitted >= max_gen) { keep_going = false; break; }
                                     st.spec_emitted += 1;
-                                    if (!emit_token(sam_pred[j])) { keep_going = false; break; }
+                                    const int32_t tok = h_pred[j];
+                                    if (is_eos_token(tok) || tok < 0 || tok >= shape_.vocab_size) {
+                                        st.finish_reason = "stop";
+                                        hit_eos = true;
+                                        keep_going = false;
+                                        break;
+                                    }
+                                    bool emit_ok = false;
+                                    try {
+                                        emit_ok = emit_token(tok);
+                                    } catch (...) {
+                                        signal_spec_while_host_cancel();
+                                        (void)cudaStreamSynchronize(st_main_);
+                                        throw;
+                                    }
+                                    if (!emit_ok) {
+                                        signal_spec_while_host_cancel();
+                                        host_canceled = true;
+                                        keep_going = false;
+                                        break;
+                                    }
                                 }
-                                cur_pos += n_commit;
-                                anchor   = sam_pred[acc];
-                                sam_hot  = (n_commit >= 4);
-                                if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
-                                continue;
-                            }
-                        }
-                    }
 
-                    // Path A: Wave M5 Pillar 1 — Tree-DFlash2 Phase-Rotated Async #1 `SPEC_WHILE`!
-                    if (use_tree_dflash_ && !use_pen && can_use_spec_while() &&
-                        rem >= 2 && (cur_pos + dflash_tree_verify_size_ <= max_ctx_) &&
-                        tree_spec_while_exec_[gi_req] != nullptr) {
-                        const int B_tree = dflash_tree_verify_size_;
-                        const int chunk_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos);
-                        sam_hot = false;
+                                cur_pos = r_start_pos + n_commit;
+                                anchor  = h_pred[acc];
 
-                        launch_tree_spec_while_chunk(
-                            anchor, cur_pos, emitted, max_gen, chunk_rounds, sp,
-                            /*use_pen=*/false, /*enable_eos=*/true, greedy_req);
+                                const int rem_after = max_gen - emitted;
+                                const bool gpu_stops = hit_eos || !keep_going || (rem_after < 2) ||
+                                                       (cur_pos + B_tree > max_ctx_) || (cur_pos >= max_ctx_ - 1);
+                                if (!keep_going) stop_early = true;
 
-                        bool stop_early = false;
-                        bool host_canceled = false;
-                        bool sam_wakeup = false;
-                        int rounds_seen = 0;
-
-                        auto process_tree_round = [&](int r, bool allow_sam_probe) -> bool {
-                            const auto& rec = h_spec_while_io_mapped_->rounds[r];
-                            const int n_commit = *reinterpret_cast<const volatile int32_t*>(&rec.n_commit_ready);
-                            if (n_commit <= 0) return false;
-                            const int acc = *reinterpret_cast<const volatile int32_t*>(&rec.accepted_draft);
-                            const int r_start_pos = *reinterpret_cast<const volatile int32_t*>(&rec.start_pos);
-                            int32_t h_draft[dense_sampler::kRunnerMaxSpecBlock];
-                            int32_t h_pred[dense_sampler::kRunnerMaxSpecBlock];
-                            for (int j = 0; j < n_commit; ++j) {
-                                h_draft[j] = *reinterpret_cast<const volatile int32_t*>(&rec.draft_tok[j]);
-                                h_pred[j]  = *reinterpret_cast<const volatile int32_t*>(&rec.pred_tok[j]);
-                            }
-
-                            st.spec_rounds   += 1;
-                            st.spec_drafted  += (B_tree - 1);
-                            st.spec_accepted += acc;
-
-                            for (int j = 0; j < n_commit; ++j) {
-                                live_tokens_.push_back(h_draft[j]);
-                            }
-                            // Tree verify writes ONLY winning `n_commit` tokens into SWA rings (ZERO rejected pollution!)
-                            live_swa_max_written_   = std::max(live_swa_max_written_, r_start_pos + n_commit);
-                            live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
-                            live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
-                            live_logits_valid_      = (n_commit == 1);
-                            live_logits_pos_        = (n_commit == 1) ? r_start_pos : -1;
-
-                            bool hit_eos = false;
-                            bool keep_going = true;
-                            for (int j = 0; j < n_commit; ++j) {
-                                if (emitted >= max_gen) { keep_going = false; break; }
-                                st.spec_emitted += 1;
-                                const int32_t tok = h_pred[j];
-                                if (is_eos_token(tok) || tok < 0 || tok >= shape_.vocab_size) {
-                                    st.finish_reason = "stop";
-                                    hit_eos = true;
-                                    keep_going = false;
-                                    break;
-                                }
-                                bool emit_ok = false;
-                                try {
-                                    emit_ok = emit_token(tok);
-                                } catch (...) {
-                                    signal_spec_while_host_cancel();
-                                    (void)cudaStreamSynchronize(st_main_);
-                                    throw;
-                                }
-                                if (!emit_ok) {
-                                    signal_spec_while_host_cancel();
-                                    host_canceled = true;
-                                    keep_going = false;
-                                    break;
-                                }
-                            }
-
-                            cur_pos = r_start_pos + n_commit;
-                            anchor  = h_pred[acc];
-
-                            const int rem_after = max_gen - emitted;
-                            const bool gpu_stops = hit_eos || !keep_going || (rem_after < 2) ||
-                                                   (cur_pos + B_tree > max_ctx_) || (cur_pos >= max_ctx_ - 1);
-                            if (!keep_going) stop_early = true;
-
-                            // Mid-chunk SAM wakeup: if SAM suddenly hits on code-edit during prose chunk,
-                            // cancel remaining rounds cleanly so next loop iteration bursts SAM K=63!
-                            if (allow_sam_probe && !gpu_stops && sam_active && (r + 1 < chunk_rounds)) {
-                                int32_t probe_buf[2];
-                                if (session_sam_->propose_from_tail(probe_buf, 2, sam_min_match_) >= 2) {
-                                    signal_spec_while_host_cancel();
-                                    host_canceled = true;
-                                    sam_wakeup    = true;
-                                    sam_hot       = true;
-                                    return false;
-                                }
-                            }
-                            return !gpu_stops;
-                        };
-
-                        for (int r = 0; r < chunk_rounds; ++r) {
-                            const int nc = wait_spec_while_round(r);
-                            if (nc <= 0) break;
-                            ++rounds_seen;
-                            if (!process_tree_round(r, /*allow_sam_probe=*/true)) break;
-                        }
-
-                        OPTC_CK(cudaStreamSynchronize(st_main_));
-
-                        // Reconcile any extra round the GPU executed concurrently before observing `host_cancel`!
-                        if (host_canceled) {
-                            dense_sampler::SpecWhileControlDevice h_ctrl{};
-                            OPTC_CK(cudaMemcpy(&h_ctrl, d_spec_while_ctrl_, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
-                            const int gpu_rounds = std::min(chunk_rounds, static_cast<int>(h_ctrl.rounds_executed));
-                            std::atomic_thread_fence(std::memory_order_acquire);
-                            for (int r = rounds_seen; r < gpu_rounds; ++r) {
-                                if (sam_wakeup && !stop_early) {
-                                    // Emit any in-flight round cleanly so zero tokens are lost on SAM wakeup!
-                                    (void)process_tree_round(r, /*allow_sam_probe=*/false);
-                                } else {
-                                    const auto& rec = h_spec_while_io_mapped_->rounds[r];
-                                    const int nc = *reinterpret_cast<const volatile int32_t*>(&rec.n_commit_ready);
-                                    const int r_start_pos = *reinterpret_cast<const volatile int32_t*>(&rec.start_pos);
-                                    if (nc > 0) {
-                                        for (int j = 0; j < nc; ++j) {
-                                            const int32_t dt = *reinterpret_cast<const volatile int32_t*>(&rec.draft_tok[j]);
-                                            live_tokens_.push_back(dt);
+                                // Mid-chunk SAM wakeup: when Bayesian is enabled, cancel remaining SPEC_WHILE rounds
+                                // ONLY if SAM_BURST or prose-safe LCB-verified SAM_SHORT beats DRAFTER (0 prose false-triggers!)
+                                if (allow_sam_probe && !gpu_stops && sam_active && (r + 1 < chunk_rounds)) {
+                                    const int probe_max_k = std::min(sam_max_k_, std::min(rem_after - 1, (max_ctx_ - 1) - cur_pos));
+                                    if (probe_max_k >= 2) {
+                                        int32_t probe_buf[dense_sampler::kMaxSamTokens];
+                                        SamMatchInfo pinfo{};
+                                        const int pk = session_sam_->propose_from_tail(
+                                            probe_buf, probe_max_k, sam_probe_min_match, &pinfo);
+                                        const bool do_wakeup = use_bayesian
+                                            ? should_wakeup_sam_mid_chunk(spec_ctrl, !greedy_req, pk, pinfo.match_len, probe_max_k, B_tree)
+                                            : (pk >= 2);
+                                        if (do_wakeup) {
+                                            signal_spec_while_host_cancel();
+                                            host_canceled = true;
+                                            sam_wakeup    = true;
+                                            sam_hot       = true;
+                                            return false;
                                         }
-                                        live_swa_max_written_   = std::max(live_swa_max_written_, r_start_pos + nc);
-                                        live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
-                                        live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
-                                        live_logits_valid_      = (nc == 1);
-                                        live_logits_pos_        = (nc == 1) ? r_start_pos : -1;
+                                    }
+                                }
+                                return !gpu_stops;
+                            };
+
+                            for (int r = 0; r < chunk_rounds; ++r) {
+                                const int nc = wait_spec_while_round(r);
+                                if (nc <= 0) break;
+                                ++rounds_seen;
+                                if (!process_tree_round(r, /*allow_sam_probe=*/true)) break;
+                            }
+
+                            OPTC_CK(cudaStreamSynchronize(st_main_));
+
+                            // Reconcile any extra round the GPU executed concurrently before observing `host_cancel`!
+                            if (host_canceled) {
+                                dense_sampler::SpecWhileControlDevice h_ctrl{};
+                                OPTC_CK(cudaMemcpy(&h_ctrl, d_spec_while_ctrl_, sizeof(h_ctrl), cudaMemcpyDeviceToHost));
+                                const int gpu_rounds = std::min(chunk_rounds, static_cast<int>(h_ctrl.rounds_executed));
+                                std::atomic_thread_fence(std::memory_order_acquire);
+                                for (int r = rounds_seen; r < gpu_rounds; ++r) {
+                                    if (sam_wakeup && !stop_early) {
+                                        // Emit any in-flight round cleanly so zero tokens are lost on SAM wakeup!
+                                        (void)process_tree_round(r, /*allow_sam_probe=*/false);
+                                    } else {
+                                        const auto& rec = h_spec_while_io_mapped_->rounds[r];
+                                        const int nc = *reinterpret_cast<const volatile int32_t*>(&rec.n_commit_ready);
+                                        const int r_start_pos = *reinterpret_cast<const volatile int32_t*>(&rec.start_pos);
+                                        if (nc > 0) {
+                                            for (int j = 0; j < nc; ++j) {
+                                                const int32_t dt = *reinterpret_cast<const volatile int32_t*>(&rec.draft_tok[j]);
+                                                live_tokens_.push_back(dt);
+                                            }
+                                            live_swa_max_written_   = std::max(live_swa_max_written_, r_start_pos + nc);
+                                            live_draft_ctx_len_     = static_cast<int>(live_tokens_.size());
+                                            live_draft_max_written_ = std::max(live_draft_max_written_, live_draft_ctx_len_);
+                                            live_logits_valid_      = (nc == 1);
+                                            live_logits_pos_        = (nc == 1) ? r_start_pos : -1;
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        if (stop_early) break;
-                        continue;
+                            if (stop_early) break;
+                            continue;
+                        }
                     }
 
                     const int B_eff = std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos);
@@ -3101,6 +3524,7 @@ public:
                         spec_while_graph_exec_[gi_req] != nullptr) {
                         const int chunk_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos);
                         sam_hot = false;
+                        auto t_lin_prev = std::chrono::steady_clock::now();
                         launch_spec_while_chunk(
                             anchor, cur_pos, emitted, max_gen, chunk_rounds, sp, use_pen, /*enable_eos=*/true);
 
@@ -3111,6 +3535,9 @@ public:
                             const int n_commit = wait_spec_while_round(r);
                             if (n_commit <= 0) break;
                             ++rounds_seen;
+                            const auto t_lin_now = std::chrono::steady_clock::now();
+                            const double round_ms = std::chrono::duration<double, std::milli>(t_lin_now - t_lin_prev).count();
+                            t_lin_prev = t_lin_now;
 
                             const auto& rec = h_spec_while_io_mapped_->rounds[r];
                             const int acc = *reinterpret_cast<const volatile int32_t*>(&rec.accepted_draft);
@@ -3120,6 +3547,16 @@ public:
                             for (int j = 0; j < n_commit; ++j) {
                                 h_draft[j] = *reinterpret_cast<const volatile int32_t*>(&rec.draft_tok[j]);
                                 h_pred[j]  = *reinterpret_cast<const volatile int32_t*>(&rec.pred_tok[j]);
+                            }
+
+                            if (use_bayesian) {
+                                SpecStepOutcome out;
+                                out.action              = SpecActionKind::DRAFTER;
+                                out.width_k             = std::max(1, B_eff - 1);
+                                out.n_accepted          = acc;
+                                out.is_sampled          = !greedy_req;
+                                out.observed_latency_ms = round_ms;
+                                spec_ctrl.observe_outcome(out);
                             }
 
                             st.spec_rounds   += 1;
@@ -3205,9 +3642,21 @@ public:
                     int32_t h_draft[dense_sampler::kRunnerMaxSpecBlock];
                     int32_t h_pred[dense_sampler::kRunnerMaxSpecBlock];
                     int accepted_draft = 0;
+                    const auto t_sp0 = std::chrono::steady_clock::now();
                     run_dflash2_spec_round(
                         anchor, cur_pos, B_eff, sp.temperature, sp.seed, use_pen,
                         h_draft, h_pred, accepted_draft);
+                    const double sp_ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t_sp0).count();
+                    if (use_bayesian) {
+                        SpecStepOutcome out;
+                        out.action              = SpecActionKind::DRAFTER;
+                        out.width_k             = std::max(1, B_eff - 1);
+                        out.n_accepted          = accepted_draft;
+                        out.is_sampled          = !greedy_req;
+                        out.observed_latency_ms = sp_ms;
+                        spec_ctrl.observe_outcome(out);
+                    }
 
                     const int n_commit = accepted_draft + 1;
                     st.spec_rounds   += 1;
@@ -3712,25 +4161,66 @@ private:
             d_swa_v_[s] = arena_->alloc_typed<__nv_bfloat16>(swa_alloc_elems);
         }
 
-        // Global NoPE paged KV pools
+        // Global NoPE paged KV pools (Lever #4: VMM Lazy KV Backing when OPTC_VMM_KV=1, else static arena_)
         d_glob_k_bf16_.resize(static_cast<size_t>(n_global_), nullptr);
         d_glob_v_bf16_.resize(static_cast<size_t>(n_global_), nullptr);
         d_glob_kv_q_.resize(static_cast<size_t>(n_global_), nullptr);
         d_glob_kv_sc_.resize(static_cast<size_t>(n_global_), nullptr);
         const size_t P = static_cast<size_t>(num_global_pages_);
-        for (int g = 0; g < n_global_; ++g) {
-            if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
-                d_glob_k_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
-                d_glob_v_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
-            } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
-                d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 256ULL);
-                d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
-            } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
-                d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
-                d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 16ULL);
-            } else {
-                d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
-                d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
+        if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+            vmm_page_bytes_a_ = Hkv * 512ULL * D * sizeof(__nv_bfloat16);
+            vmm_page_bytes_b_ = Hkv * 512ULL * D * sizeof(__nv_bfloat16);
+        } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
+            vmm_page_bytes_a_ = Hkv * 128ULL * 256ULL * sizeof(uint32_t);
+            vmm_page_bytes_b_ = Hkv * 128ULL * 8ULL * sizeof(float);
+        } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
+            vmm_page_bytes_a_ = Hkv * 128ULL * 128ULL * sizeof(uint32_t);
+            vmm_page_bytes_b_ = Hkv * 128ULL * 16ULL * sizeof(float);
+        } else {
+            vmm_page_bytes_a_ = Hkv * 128ULL * 128ULL * sizeof(uint32_t);
+            vmm_page_bytes_b_ = Hkv * 128ULL * 8ULL * sizeof(float);
+        }
+        vmm_committed_pages_ = 0;
+
+        if (use_vmm_kv_ && n_global_ > 0) {
+            vmm_glob_a_.resize(static_cast<size_t>(n_global_));
+            vmm_glob_b_.resize(static_cast<size_t>(n_global_));
+            const size_t res_a = P * vmm_page_bytes_a_;
+            const size_t res_b = P * vmm_page_bytes_b_;
+            for (int g = 0; g < n_global_; ++g) {
+                if (!vmm_glob_a_[g].reserve(res_a, 0)) {
+                    throw std::runtime_error("DenseHybridRunner VMM KV reserve (A, layer " +
+                                             std::to_string(g) + ") failed: " + vmm_glob_a_[g].last_error());
+                }
+                if (!vmm_glob_b_[g].reserve(res_b, 0)) {
+                    throw std::runtime_error("DenseHybridRunner VMM KV reserve (B, layer " +
+                                             std::to_string(g) + ") failed: " + vmm_glob_b_[g].last_error());
+                }
+                if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                    d_glob_k_bf16_[g] = vmm_glob_a_[g].data_as<__nv_bfloat16>();
+                    d_glob_v_bf16_[g] = vmm_glob_b_[g].data_as<__nv_bfloat16>();
+                } else {
+                    d_glob_kv_q_[g]  = vmm_glob_a_[g].data_as<uint32_t>();
+                    d_glob_kv_sc_[g] = vmm_glob_b_[g].data_as<float>();
+                }
+            }
+            // Lazily commit ONLY initial page 0 at boot (2 MiB/arena); remaining 1M VA stays uncommitted until needed!
+            ensure_global_kv_pages_committed(1);
+        } else {
+            for (int g = 0; g < n_global_; ++g) {
+                if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                    d_glob_k_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
+                    d_glob_v_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
+                } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
+                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 256ULL);
+                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
+                } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
+                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
+                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 16ULL);
+                } else {
+                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
+                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
+                }
             }
         }
 
@@ -4505,6 +4995,7 @@ private:
             if (bucket >= 0) {
                 const int T_b = sam_bucket_size(bucket);
                 if (start_pos + T_b <= max_ctx_) {
+                    ensure_global_kv_tokens_committed(start_pos + T_b);
                     int32_t tok_pad[dense_sampler::kMaxSamTokens];
                     int32_t pos_pad[dense_sampler::kMaxSamTokens];
                     for (int k = 0; k < n_toks; ++k) {
@@ -4531,6 +5022,7 @@ private:
             }
         }
 
+        ensure_global_kv_tokens_committed(start_pos + n_toks);
         std::vector<int32_t> pos_buf(static_cast<size_t>(max_prefill_chunk_));
         const int total_end = start_pos + n_toks;
         int off = 0;
@@ -4655,7 +5147,7 @@ private:
     void run_dflash2_draft_block_device(
         int B, float temperature, uint64_t seed,
         const float* d_temp_override = nullptr, const uint64_t* d_seed_override = nullptr,
-        bool build_tree = false, cudaStream_t stream = nullptr
+        bool build_tree = false, cudaStream_t stream = nullptr, int tree_verify_b = 0
     ) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         const int H     = dflash2_cfg_.hidden_size;
@@ -4745,8 +5237,9 @@ private:
 
         // 3. Wave M5 Tree CandidateSelector (Fused NVFP4 Shared Target LM Head + Dead-Row S_eff Clamp!)
         if (build_tree) {
+            const int eff_tree_b = (tree_verify_b > 0) ? tree_verify_b : dflash_tree_verify_size_;
             const int S_head = dense_launch::dflash2_tree_effective_steps(
-                S, dflash_tree_verify_size_, dflash_tree_max_depth_);
+                S, eff_tree_b, dflash_tree_max_depth_);
             dense_launch::launch_dflash2_bf16_linear_b16(
                 d_draft_x_, dflash2_w_.sel_hidden_proj, d_draft_z_, S_head, dflash2_cfg_.selector_rank, H, st);
 
@@ -4757,7 +5250,7 @@ private:
                     d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
                     d_draft_anchor_tok_, d_draft_anchor_pos_, d_tree_plan_,
                     S_head, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank,
-                    dflash2_cfg_.vocab_size, H, dflash_tree_verify_size_,
+                    dflash2_cfg_.vocab_size, H, eff_tree_b,
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
                     /*output_multiplier=*/1.0f, st, /*vocab_ids=*/nullptr, dflash2_cfg_.vocab_size,
                     /*out_block_toks=*/d_draft_block_toks_,
@@ -4771,7 +5264,7 @@ private:
                     d_draft_z_, dflash2_w_.sel_pred_cb, dflash2_w_.sel_succ_cb,
                     d_draft_anchor_tok_, d_draft_anchor_pos_, d_tree_plan_,
                     S_head, dflash2_cfg_.selector_top_k, dflash2_cfg_.selector_rank,
-                    dflash2_cfg_.vocab_size, dflash_tree_verify_size_,
+                    dflash2_cfg_.vocab_size, eff_tree_b,
                     dflash_tree_max_depth_, dflash_tree_max_width_, dflash_tree_tau_,
                     st, /*vocab_ids=*/nullptr, dflash2_cfg_.vocab_size,
                     /*out_block_toks=*/d_draft_block_toks_,
@@ -4931,6 +5424,7 @@ private:
         int32_t anchor, int pos_0, int B_eff, float temperature, uint64_t seed, bool use_pen,
         int32_t* h_draft_out, int32_t* h_pred_out, int& accepted_draft_out
     ) {
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, pos_0 + B_eff));
         const bool greedy = is_greedy_params(cur_sample_params_);
         const int gi = greedy ? 1 : 0;
         if (use_spec_graph_ && mapped_io_ready_ && B_eff == dflash2_cfg_.block_size) {
@@ -5057,17 +5551,51 @@ private:
         }
     }
 
-    // Wave M5 Pillar 1: Phase-Rotated Async #1 Tree-DFlash2 `SPEC_WHILE` CUDA Graph!
+    int resolve_tree_verify_b(int req_b) const noexcept {
+        const int b_raw = (req_b > 0) ? req_b : dflash_tree_verify_size_;
+        const int b_max = std::min(dflash_tree_verify_size_,
+                                   std::min(dense_sampler::kTreeMaxNodes, dflash2_cfg_.block_size));
+        return std::max(2, std::min(b_raw, b_max));
+    }
+
+    int tree_budget_slot(int B_verify) const noexcept {
+        if (B_verify == 4)  return 0;
+        if (B_verify == 8)  return 1;
+        if (B_verify == 16) return 2;
+        return 3;
+    }
+
+    cudaGraphExec_t get_tree_spec_while_exec(bool greedy, int tree_verify_b = 0) const noexcept {
+        const int gi = greedy ? 1 : 0;
+        const int B_v = resolve_tree_verify_b(tree_verify_b);
+        const int slot = tree_budget_slot(B_v);
+        if (slot == 3 && tree_spec_while_custom_b_[gi] != B_v) return nullptr;
+        return tree_spec_while_exec_[gi][slot];
+    }
+
+    // Wave M5/M6 Pillar 1: Phase-Rotated Async #1 Tree-DFlash2 `SPEC_WHILE` CUDA Graph (supports adaptive B=4/8/16!)
     // Overlaps `{39L SWA commit + 13L Global compact}` on `st_aux_` ||
     // `{launch_dflash2_ingest_ctx_kv_tree + If(keep): next_draft}` on `cap_stream`,
     // with strict `ev_commit_join_` BEFORE the next iteration's Layer-0 reads!
-    void ensure_tree_spec_while_graph_captured(bool greedy) {
+    void ensure_tree_spec_while_graph_captured(bool greedy, int tree_verify_b = 0) {
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         const int gi = greedy ? 1 : 0;
-        if (tree_spec_while_exec_[gi] != nullptr || !use_tree_dflash_ || !can_use_spec_while()) return;
-
+        if (!use_tree_dflash_ || !can_use_spec_while()) return;
         const int B_draft  = dflash2_cfg_.block_size;
-        const int B_verify = dflash_tree_verify_size_;
+        const int B_verify = resolve_tree_verify_b(tree_verify_b);
+        const int slot     = tree_budget_slot(B_verify);
+        if (slot == 3 && tree_spec_while_exec_[gi][slot] != nullptr && tree_spec_while_custom_b_[gi] != B_verify) {
+            OPTC_CK(cudaStreamSynchronize(st_aux_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+            cudaGraphExecDestroy(tree_spec_while_exec_[gi][slot]);
+            tree_spec_while_exec_[gi][slot] = nullptr;
+            if (tree_spec_while_graph_[gi][slot]) {
+                cudaGraphDestroy(tree_spec_while_graph_[gi][slot]);
+                tree_spec_while_graph_[gi][slot] = nullptr;
+            }
+        }
+        if (tree_spec_while_exec_[gi][slot] != nullptr) return;
+
         const bool use_async_commit = use_async_tree_commit_;
         const bool use_pdl = dense_launch::optc_muse_dflash_pdl();
 
@@ -5090,7 +5618,7 @@ private:
         if (use_async_commit) {
             cudaGraph_t pre_draft_g = nullptr;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify);
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, root_g, nullptr, 0, pre_draft_g));
             OPTC_CK(cudaGraphDestroy(pre_draft_g));
@@ -5115,7 +5643,7 @@ private:
             cap_stream, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
 
         if (!use_async_commit) {
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, cap_stream, B_verify);
         }
 
         // 1. Target T=B_verify Tree Verify + Fused Taps (ZERO SWA ring pollution, collision-free Global scatter!)
@@ -5195,21 +5723,24 @@ private:
             cudaGraph_t cap_if_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, st_if_cap_);
+            run_dflash2_draft_block_device(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, /*build_tree=*/true, st_if_cap_, B_verify);
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &cap_if_out));
         }
 
         cudaGraphExec_t exec = nullptr;
         const cudaError_t inst_err = cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0);
         if (inst_err == cudaSuccess) {
-            tree_spec_while_graph_[gi] = root_g;
-            tree_spec_while_exec_[gi]  = exec;
+            tree_spec_while_graph_[gi][slot] = root_g;
+            tree_spec_while_exec_[gi][slot]  = exec;
+            if (slot == 3) tree_spec_while_custom_b_[gi] = B_verify;
         } else {
             std::fprintf(stderr,
-                "[DENSE-HYBRID] Tree-Spec-WHILE cudaGraphInstantiate failed: %s\n",
-                cudaGetErrorString(inst_err));
+                "[DENSE-HYBRID] Tree-Spec-WHILE(B=%d) cudaGraphInstantiate failed: %s\n",
+                B_verify, cudaGetErrorString(inst_err));
             cudaGraphDestroy(root_g);
         }
+#else
+        (void)greedy; (void)tree_verify_b;
 #endif
     }
 
@@ -5218,10 +5749,14 @@ private:
         int32_t emitted_so_far, int32_t max_emit_tokens,
         int chunk_rounds,
         const dense_sampler::SampleParamsDevice& sp,
-        bool use_pen, bool enable_eos, bool greedy, int32_t eos_override = -1
+        bool use_pen, bool enable_eos, bool greedy, int32_t eos_override = -1,
+        int tree_verify_b = 0
     ) {
-        const int gi = greedy ? 1 : 0;
-        ensure_tree_spec_while_graph_captured(greedy);
+        const int gi  = greedy ? 1 : 0;
+        const int B_v = resolve_tree_verify_b(tree_verify_b);
+        const int slot = tree_budget_slot(B_v);
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, first_pos + chunk_rounds * B_v));
+        ensure_tree_spec_while_graph_captured(greedy, B_v);
 
         dense_sampler::SpecWhileControlDevice ctrl{};
         ctrl.rounds_executed = 0u;
@@ -5229,7 +5764,7 @@ private:
         ctrl.emitted_tokens  = emitted_so_far;
         ctrl.max_emit_tokens = max_emit_tokens;
         ctrl.max_ctx         = max_ctx_;
-        ctrl.B               = dflash_tree_verify_size_;
+        ctrl.B               = B_v;
         ctrl.vocab_size      = shape_.vocab_size;
         ctrl.use_pen         = use_pen ? 1 : 0;
         ctrl.next_anchor_tok = first_anchor;
@@ -5257,7 +5792,7 @@ private:
             d_spec_while_ctrl_, d_sample_params_, d_use_pen_, d_draft_anchor_tok_, d_draft_anchor_pos_,
             d_draft_temp_, d_draft_seed_, d_tree_tau_, d_token_counts_,
             sp, ctrl, sp.temperature, sp.seed, tau, st_main_);
-        OPTC_CK(cudaGraphLaunch(tree_spec_while_exec_[gi], st_main_));
+        OPTC_CK(cudaGraphLaunch(tree_spec_while_exec_[gi][slot], st_main_));
         (void)cudaStreamQuery(st_main_);
     }
 
@@ -5280,6 +5815,7 @@ private:
             T_b = n_verify;
         }
         out_bucket_t = T_b;
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, pos_0 + T_b));
 
         int32_t tok_pad[dense_sampler::kMaxSamTokens];
         int32_t pos_pad[dense_sampler::kMaxSamTokens];
@@ -5457,6 +5993,7 @@ private:
         const dense_sampler::SampleParamsDevice& sp,
         bool use_pen, bool enable_eos, int32_t eos_override = -1
     ) {
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, first_pos + chunk_rounds * dflash2_cfg_.block_size));
         const bool greedy = is_greedy_params(sp);
         const int gi = greedy ? 1 : 0;
         ensure_spec_while_graph_captured(greedy);
@@ -5614,6 +6151,7 @@ private:
         const dense_sampler::SampleParamsDevice& sp,
         bool use_pen, bool enable_eos, int32_t eos_override = -1
     ) {
+        ensure_global_kv_tokens_committed(std::min(max_ctx_, first_pos + chunk_steps));
         const bool greedy = is_greedy_params(sp);
         const int gi = greedy ? 1 : 0;
         ensure_while_graph_captured(greedy);
@@ -5722,6 +6260,7 @@ private:
     }
 
     int32_t run_t1_graphed_step(int32_t tok_id, int32_t pos, bool use_pen = false) {
+        ensure_global_kv_tokens_committed(pos + 1);
         const bool greedy = is_greedy_params(cur_sample_params_);
         const int gi = greedy ? 1 : 0;
         if (use_spec_graph_ && mapped_io_ready_) {
@@ -5772,6 +6311,426 @@ private:
         return sample_current_logits_dev(abs_pos);
     }
 
+    // Single-token T=1 step that also syncs DFlash-2's 5L SWA context KV ring (used when
+    // BayesianSpecController selects `PLAIN` while a drafter is attached, preserving draft KV & prefix reuse).
+    int32_t run_t1_with_taps_step(int32_t tok_id, int32_t pos, bool use_pen = false) {
+        if (!has_drafter_) {
+            return run_t1_graphed_step(tok_id, pos, use_pen);
+        }
+        ensure_global_kv_tokens_committed(pos + 1);
+        const bool greedy = is_greedy_params(cur_sample_params_);
+        if (use_pen) {
+            OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            dense_launch::launch_dense_increment_token_counts(
+                d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size, st_main_);
+        }
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/true, /*async_stage_ctx_kv=*/false,
+                       /*is_tree_verify=*/false, st_main_);
+        dense_sampler::launch_sample_logits(
+            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_, nullptr,
+            1, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
+            greedy, st_main_);
+        update_dflash2_ctx_kv(1, st_main_);
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+        int32_t out_tok = 0;
+        OPTC_CK(cudaMemcpy(&out_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        return out_tok;
+    }
+
+    // =========================================================================
+    // Lever #3 Helpers: Online Bayesian Speculation Controller for Muse
+    // =========================================================================
+    BayesianSpecConfig make_bayesian_spec_cfg() const {
+        BayesianSpecConfig cfg = BayesianSpecConfig::from_env();
+        const int max_b = use_tree_dflash_ ? dflash_tree_verify_size_
+                        : (has_drafter_ ? dflash2_cfg_.block_size : 0);
+        cfg.drafter_widths.clear();
+        if (max_b >= 4)  cfg.drafter_widths.push_back(3);   // B = 4 (3 draft slots)
+        if (max_b >= 8)  cfg.drafter_widths.push_back(7);   // B = 8 (7 draft slots)
+        if (max_b >= 16) cfg.drafter_widths.push_back(15);  // B = 16 (15 draft slots)
+        if (max_b >= 2 && cfg.drafter_widths.empty()) {
+            cfg.drafter_widths.push_back(max_b - 1);
+        } else if (max_b >= 2 && (max_b - 1) > cfg.drafter_widths.back()) {
+            cfg.drafter_widths.push_back(max_b - 1);
+        }
+        cfg.default_static_drafter_width = (max_b >= 2) ? (max_b - 1) : 0;
+        cfg.sam_burst_max_k              = std::max(cfg.sam_burst_min_k, sam_max_k_);
+        cfg.sam_burst_min_match_len      = std::max(2, sam_min_match_);
+
+        // Physically calibrated Blackwell TC + parallel DFlash-2 priors (EWMA refines online on real 30B):
+        //   - DFlash-2 block diffusion drafts all slots in parallel -> drafter_per_tok_ms = 0.0
+        //   - Target T<=16 fits in one M=16 TC tile -> low marginal verify_per_tok_ms
+        //   - Weakly-informative p0=0.70 prior starts at B=16 and adapts smoothly to B=8 -> B=4 -> PLAIN
+        const bool is_full_30b     = (shape_.n_layers >= 32);
+        cfg.drafter_prior_alpha    = 2.8;
+        cfg.drafter_prior_beta     = 1.2;
+        cfg.base_verify_ms         = is_full_30b ? 9.50 : 1.00;
+        cfg.verify_per_tok_ms      = is_full_30b ? 0.08 : 0.015;
+        cfg.drafter_fixed_ms       = is_full_30b ? 1.80 : 0.30;
+        cfg.drafter_per_tok_ms     = 0.00;
+        cfg.sam_fixed_ms           = 0.00;
+        cfg.sam_per_tok_ms         = 0.00;
+        return cfg;
+    }
+
+    int select_adaptive_tree_budget(const SpecDecision& dec, int cur_pos) const noexcept {
+        const int b_max = std::min(dflash_tree_verify_size_,
+                                   std::min(dense_sampler::kTreeMaxNodes,
+                                            std::min(dflash2_cfg_.block_size, max_ctx_ - cur_pos)));
+        if (b_max < 2) return b_max;
+        int b_sel = dflash_tree_verify_size_;
+        if (dec.width_k <= 4)       b_sel = 4;
+        else if (dec.width_k <= 10) b_sel = 8;
+        else                        b_sel = 16;
+        // Let ±1 calibration probes actually exercise adjacent {4, 8, 16} verify buckets!
+        if (dec.is_calibration_probe) {
+            if (dec.probe_delta > 0) {
+                if (b_sel == 4 && b_max >= 8) b_sel = 8;
+                else if (b_sel == 8 && b_max >= 16) b_sel = 16;
+            } else if (dec.probe_delta < 0) {
+                if (b_sel == 16) b_sel = 8;
+                else if (b_sel == 8) b_sel = 4;
+            }
+        }
+        return std::max(2, std::min(b_sel, b_max));
+    }
+
+    // Const non-mutating check for mid-chunk SPEC_WHILE SAM wakeup (preserves prose zero-false-trigger LCB + hysteresis!).
+    static bool should_wakeup_sam_mid_chunk(
+        const BayesianSpecController& ctrl,
+        bool is_sampled,
+        int sam_avail_k,
+        int sam_match_len,
+        int budget,
+        int active_tree_b
+    ) noexcept {
+        const auto& cfg = ctrl.config();
+        if (sam_avail_k < 2 || budget < 2) return false;
+        const int draft_k = std::max(1, active_tree_b - 1);
+        const double draft_score =
+            ctrl.expected_tokens(SpecSource::DRAFTER, draft_k, is_sampled) /
+            ctrl.estimated_latency_ms(SpecActionKind::DRAFTER, draft_k);
+
+        // 1. Long exact suffix match -> SAM_BURST (K=16..63)
+        if (sam_avail_k >= cfg.sam_burst_min_k &&
+            sam_match_len >= cfg.sam_burst_min_match_len &&
+            budget >= cfg.sam_burst_min_k) {
+            const int k_hi = std::min({cfg.sam_burst_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
+            for (int k = cfg.sam_burst_min_k; k <= k_hi; ++k) {
+                const double sc = ctrl.expected_tokens(SpecSource::SAM_BURST, k, is_sampled, sam_match_len) /
+                                  ctrl.estimated_latency_ms(SpecActionKind::SAM_BURST, k);
+                if (sc > draft_score) return true;
+            }
+        }
+        // 2. Short-hit SAM_SHORT (K=4..15) ONLY when LCB + hysteresis strictly beats active drafter!
+        if (cfg.sam_short_hit_enabled &&
+            sam_avail_k >= cfg.sam_short_min_k &&
+            sam_match_len >= cfg.sam_short_min_match_len &&
+            budget >= cfg.sam_short_min_k) {
+            const double slot0_mean = ctrl.slot_posterior_mean(SpecSource::SAM_SHORT, 0, is_sampled, sam_match_len);
+            if (slot0_mean < cfg.sam_short_min_post_mean) return false;
+            const double req_floor = draft_score * (1.0 + cfg.sam_short_hysteresis_margin);
+            const int k_hi = std::min({cfg.sam_short_max_k, sam_avail_k, budget, BayesianSpecController::kMaxSlots});
+            for (int k = cfg.sam_short_min_k; k <= k_hi; ++k) {
+                const double sc = ctrl.expected_tokens(SpecSource::SAM_SHORT, k, is_sampled, sam_match_len,
+                                                       nullptr, 0, nullptr, /*conservative_lcb=*/true) /
+                                  ctrl.estimated_latency_ms(SpecActionKind::SAM_SHORT, k);
+                if (sc > req_floor) return true;
+            }
+        }
+        return false;
+    }
+
+    // =========================================================================
+    // Lever #4 Helpers: CUDA VMM Lazy Global NoPE KV Backing
+    // =========================================================================
+    void ensure_global_kv_pages_committed(int pages_needed) {
+        if (!use_vmm_kv_ || n_global_ <= 0 || pages_needed <= 0) return;
+        const int clamped = std::min(pages_needed, num_global_pages_);
+        if (clamped <= vmm_committed_pages_) return;
+        const size_t bytes_a = static_cast<size_t>(clamped) * vmm_page_bytes_a_;
+        const size_t bytes_b = static_cast<size_t>(clamped) * vmm_page_bytes_b_;
+        for (int g = 0; g < n_global_; ++g) {
+            if (!vmm_glob_a_[g].ensure_committed(bytes_a)) {
+                throw std::runtime_error("DenseHybridRunner VMM KV commit (A, layer " + std::to_string(g) +
+                                         ") failed: " + vmm_glob_a_[g].last_error());
+            }
+            if (!vmm_glob_b_[g].ensure_committed(bytes_b)) {
+                throw std::runtime_error("DenseHybridRunner VMM KV commit (B, layer " + std::to_string(g) +
+                                         ") failed: " + vmm_glob_b_[g].last_error());
+            }
+        }
+        vmm_committed_pages_ = clamped;
+    }
+
+    void ensure_global_kv_tokens_committed(int end_pos) {
+        if (end_pos <= 0) return;
+        ensure_global_kv_pages_committed((end_pos + 511) / 512);
+    }
+
+    size_t vmm_kv_committed_bytes() const noexcept {
+        size_t tot = 0;
+        for (const auto& a : vmm_glob_a_) tot += a.committed_bytes();
+        for (const auto& b : vmm_glob_b_) tot += b.committed_bytes();
+        return tot;
+    }
+
+    size_t vmm_kv_reserved_bytes() const noexcept {
+        size_t tot = 0;
+        for (const auto& a : vmm_glob_a_) tot += a.reserved_bytes();
+        for (const auto& b : vmm_glob_b_) tot += b.reserved_bytes();
+        return tot;
+    }
+
+    bool vmm_kv_any_active() const noexcept {
+        for (const auto& a : vmm_glob_a_) if (a.is_vmm_active()) return true;
+        return false;
+    }
+
+    // =========================================================================
+    // Lever #5 Helpers: Persistent NVMe Disk KV Cache Serialization & Lookup
+    // =========================================================================
+    std::string disk_kv_mode_str() const {
+        switch (kv_mode_) {
+            case dense_launch::DENSE_KV_NVFP4: return "NVFP4-g16";
+            case dense_launch::DENSE_KV_K4V4:  return "K4V4";
+            case dense_launch::DENSE_KV_K8V8:  return "K8V8";
+            case dense_launch::DENSE_KV_BF16:  return "BF16";
+        }
+        return "UNKNOWN";
+    }
+
+    struct DiskSnapPayloadHeader {
+        uint32_t magic;
+        uint32_t version;
+        int32_t  kv_mode;
+        int32_t  seq_len;
+        int32_t  n_global_pages;
+        int32_t  has_draft_swa;
+        int32_t  n_swa;
+        int32_t  n_global;
+        int32_t  swa_ring_cap;
+        int32_t  draft_ring_cap;
+        int32_t  vocab_size;
+        int32_t  reserved;
+        uint64_t tokens_count;
+        uint64_t swa_u16_count;
+        uint64_t dswa_u16_count;
+        uint64_t gbf16_u16_count;
+        uint64_t gq_u32_count;
+        uint64_t gsc_f32_count;
+        uint64_t logits_f32_count;
+    };
+
+    static constexpr uint32_t kDiskSnapMagic   = 0x4D555345u; // "MUSE"
+    static constexpr uint32_t kDiskSnapVersion = 1u;
+
+    bool serialize_snapshot(const DensePrefixSnapshot& snap, std::vector<uint8_t>& out_buf) const {
+        if (snap.seq_len <= 0 || snap.tokens.size() != static_cast<size_t>(snap.seq_len)) return false;
+        DiskSnapPayloadHeader hdr{};
+        hdr.magic            = kDiskSnapMagic;
+        hdr.version          = kDiskSnapVersion;
+        hdr.kv_mode          = static_cast<int32_t>(kv_mode_);
+        hdr.seq_len          = snap.seq_len;
+        hdr.n_global_pages   = snap.n_global_pages;
+        hdr.has_draft_swa    = snap.draft_swa_kv_bf16.empty() ? 0 : 1;
+        hdr.n_swa            = n_swa_;
+        hdr.n_global         = n_global_;
+        hdr.swa_ring_cap     = swa_ring_cap_;
+        hdr.draft_ring_cap   = draft_swa_ring_cap_;
+        hdr.vocab_size       = shape_.vocab_size;
+        hdr.reserved         = 0;
+        hdr.tokens_count     = snap.tokens.size();
+        hdr.swa_u16_count    = snap.swa_kv_bf16.size();
+        hdr.dswa_u16_count   = snap.draft_swa_kv_bf16.size();
+        hdr.gbf16_u16_count  = snap.global_kv_bf16.size();
+        hdr.gq_u32_count     = snap.global_kv_q.size();
+        hdr.gsc_f32_count    = snap.global_kv_sc.size();
+        hdr.logits_f32_count = snap.last_logits.size();
+
+        const size_t total_bytes =
+            sizeof(hdr) +
+            snap.tokens.size() * sizeof(int32_t) +
+            snap.swa_kv_bf16.size() * sizeof(uint16_t) +
+            snap.draft_swa_kv_bf16.size() * sizeof(uint16_t) +
+            snap.global_kv_bf16.size() * sizeof(uint16_t) +
+            snap.global_kv_q.size() * sizeof(uint32_t) +
+            snap.global_kv_sc.size() * sizeof(float) +
+            snap.last_logits.size() * sizeof(float);
+
+        out_buf.resize(total_bytes);
+        uint8_t* p = out_buf.data();
+        auto append_raw = [&](const void* src, size_t nbytes) {
+            if (nbytes > 0) {
+                std::memcpy(p, src, nbytes);
+                p += nbytes;
+            }
+        };
+        append_raw(&hdr, sizeof(hdr));
+        append_raw(snap.tokens.data(),            snap.tokens.size() * sizeof(int32_t));
+        append_raw(snap.swa_kv_bf16.data(),       snap.swa_kv_bf16.size() * sizeof(uint16_t));
+        append_raw(snap.draft_swa_kv_bf16.data(), snap.draft_swa_kv_bf16.size() * sizeof(uint16_t));
+        append_raw(snap.global_kv_bf16.data(),    snap.global_kv_bf16.size() * sizeof(uint16_t));
+        append_raw(snap.global_kv_q.data(),       snap.global_kv_q.size() * sizeof(uint32_t));
+        append_raw(snap.global_kv_sc.data(),      snap.global_kv_sc.size() * sizeof(float));
+        append_raw(snap.last_logits.data(),       snap.last_logits.size() * sizeof(float));
+        return true;
+    }
+
+    bool deserialize_snapshot(const std::vector<uint8_t>& buf, DensePrefixSnapshot& out) const {
+        out = DensePrefixSnapshot{};
+        if (buf.size() < sizeof(DiskSnapPayloadHeader)) return false;
+        DiskSnapPayloadHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        if (hdr.magic != kDiskSnapMagic || hdr.version != kDiskSnapVersion) return false;
+        if (hdr.kv_mode != static_cast<int32_t>(kv_mode_)) return false;
+        if (hdr.n_swa != n_swa_ || hdr.n_global != n_global_ ||
+            hdr.swa_ring_cap != swa_ring_cap_ || hdr.vocab_size != shape_.vocab_size) return false;
+        if (hdr.seq_len <= 0 || hdr.seq_len > max_ctx_) return false;
+        if (hdr.tokens_count != static_cast<uint64_t>(hdr.seq_len)) return false;
+
+        const int expect_pages = (hdr.seq_len + 511) / 512;
+        if (hdr.n_global_pages != expect_pages || hdr.n_global_pages > num_global_pages_) return false;
+
+        const uint64_t expect_swa = static_cast<uint64_t>(n_swa_) * 2ULL * swa_ring_elems_;
+        if (hdr.swa_u16_count != expect_swa) return false;
+
+        const uint64_t expect_dswa = has_drafter_
+            ? (static_cast<uint64_t>(dflash2_cfg_.n_layers) * 2ULL * draft_swa_ring_elems_)
+            : 0ULL;
+        if (has_drafter_) {
+            if (hdr.has_draft_swa != 1 || hdr.draft_ring_cap != draft_swa_ring_cap_ ||
+                hdr.dswa_u16_count != expect_dswa) return false;
+        } else {
+            if (hdr.dswa_u16_count != 0) return false;
+        }
+
+        const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
+        const size_t D   = dense_launch::kDenseAttnHeadDim;
+        uint64_t expect_gbf16 = 0, expect_gq = 0, expect_gsc = 0;
+        if (n_global_ > 0 && hdr.n_global_pages > 0) {
+            if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                expect_gbf16 = static_cast<uint64_t>(n_global_) * 2ULL *
+                               static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 512ULL * D;
+            } else {
+                const uint64_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
+                const uint64_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                expect_gq  = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 128ULL * u32_per_blk;
+                expect_gsc = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 128ULL * sc_per_blk;
+            }
+        }
+        if (hdr.gbf16_u16_count != expect_gbf16 || hdr.gq_u32_count != expect_gq || hdr.gsc_f32_count != expect_gsc) {
+            return false;
+        }
+        if (hdr.logits_f32_count != static_cast<uint64_t>(shape_.vocab_size)) return false;
+
+        const uint64_t expect_bytes =
+            static_cast<uint64_t>(sizeof(hdr)) +
+            hdr.tokens_count     * sizeof(int32_t) +
+            hdr.swa_u16_count    * sizeof(uint16_t) +
+            hdr.dswa_u16_count   * sizeof(uint16_t) +
+            hdr.gbf16_u16_count  * sizeof(uint16_t) +
+            hdr.gq_u32_count     * sizeof(uint32_t) +
+            hdr.gsc_f32_count    * sizeof(float) +
+            hdr.logits_f32_count * sizeof(float);
+        if (expect_bytes != static_cast<uint64_t>(buf.size())) return false;
+
+        const uint8_t* p = buf.data() + sizeof(hdr);
+        auto read_vec = [&](auto& vec, uint64_t count) {
+            if (count == 0) return; // Never allocate BF16 vector capacity when count == 0 (0-leak check!)
+            vec.resize(static_cast<size_t>(count));
+            const size_t nb = static_cast<size_t>(count) * sizeof(vec[0]);
+            std::memcpy(vec.data(), p, nb);
+            p += nb;
+        };
+        out.seq_len        = hdr.seq_len;
+        out.n_global_pages = hdr.n_global_pages;
+        read_vec(out.tokens,            hdr.tokens_count);
+        read_vec(out.swa_kv_bf16,       hdr.swa_u16_count);
+        read_vec(out.draft_swa_kv_bf16, hdr.dswa_u16_count);
+        read_vec(out.global_kv_bf16,    hdr.gbf16_u16_count);
+        read_vec(out.global_kv_q,       hdr.gq_u32_count);
+        read_vec(out.global_kv_sc,      hdr.gsc_f32_count);
+        read_vec(out.last_logits,       hdr.logits_f32_count);
+        out.host_bytes = static_cast<size_t>(expect_bytes - sizeof(hdr));
+        return true;
+    }
+
+    bool persist_snapshot_to_disk_locked(const DensePrefixSnapshot& snap, const std::string& prefix_hash_hex) {
+        if (!disk_kv_cache_ || snap.seq_len <= 0) return false;
+        std::vector<uint8_t> payload;
+        if (!serialize_snapshot(snap, payload)) return false;
+        const DiskKvStatus st = disk_kv_cache_->put(
+            disk_kv_model_fp_, prefix_hash_hex, disk_kv_mode_str(),
+            static_cast<uint64_t>(snap.seq_len), payload.data(), payload.size());
+        if (st == DiskKvStatus::kOk) {
+            disk_persisted_hashes_.insert(prefix_hash_hex);
+            ++disk_kv_writes_;
+            return true;
+        }
+        return false;
+    }
+
+    bool lookup_disk_prefix_snapshot_locked(
+        const std::vector<int32_t>& prompt_ids,
+        int min_beat_lcp,
+        DensePrefixSnapshot& out_snap
+    ) {
+        if (!disk_kv_cache_ || prompt_ids.empty()) return false;
+        const std::string mode_s = disk_kv_mode_str();
+        const int prompt_n = static_cast<int>(prompt_ids.size());
+
+        // 1. Fast O(1) exact prompt lookup
+        const std::string exact_hash = DiskKvCache::hash_tokens_hex(prompt_ids);
+        {
+            std::vector<uint8_t> payload;
+            uint64_t tok_cnt = 0;
+            if (disk_kv_cache_->get(disk_kv_model_fp_, exact_hash, mode_s, payload, &tok_cnt) == DiskKvStatus::kOk &&
+                tok_cnt == static_cast<uint64_t>(prompt_n)) {
+                DensePrefixSnapshot cand;
+                if (deserialize_snapshot(payload, cand) && cand.tokens == prompt_ids) {
+                    disk_persisted_hashes_.insert(exact_hash);
+                    out_snap = std::move(cand);
+                    return true;
+                }
+            }
+        }
+
+        // 2. Prefix lookup via lightweight 96-byte header scan (finds longest cached prefix > min_beat_lcp!)
+        const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
+        std::string best_hash;
+        int best_len = min_beat_lcp;
+        for (const auto& meta : entries) {
+            if (meta.kv_mode != mode_s) continue;
+            if (meta.token_count <= static_cast<uint64_t>(best_len) ||
+                meta.token_count >= static_cast<uint64_t>(prompt_n)) continue;
+            const std::string p_hash = DiskKvCache::hash_tokens_hex(
+                prompt_ids.data(), static_cast<size_t>(meta.token_count));
+            if (p_hash == meta.prefix_hash_hex) {
+                best_len  = static_cast<int>(meta.token_count);
+                best_hash = meta.prefix_hash_hex;
+            }
+        }
+        if (best_hash.empty()) return false;
+
+        std::vector<uint8_t> payload;
+        uint64_t tok_cnt = 0;
+        if (disk_kv_cache_->get(disk_kv_model_fp_, best_hash, mode_s, payload, &tok_cnt) != DiskKvStatus::kOk) {
+            return false;
+        }
+        DensePrefixSnapshot cand;
+        if (!deserialize_snapshot(payload, cand) || cand.seq_len != best_len) return false;
+        for (int k = 0; k < cand.seq_len; ++k) {
+            if (cand.tokens[k] != prompt_ids[k]) return false;
+        }
+        disk_persisted_hashes_.insert(best_hash);
+        out_snap = std::move(cand);
+        return true;
+    }
+
     DensePrefixSnapshot capture_snapshot(const std::vector<int32_t>& tokens, int seq_len) {
         OPTC_CK(cudaStreamSynchronize(st_main_));
         DensePrefixSnapshot snap;
@@ -5798,6 +6757,7 @@ private:
 
         // Global NoPE active pages (ZERO BF16 host bytes when kv_mode != DENSE_KV_BF16!)
         const int n_pages = (seq_len + 511) / 512;
+        ensure_global_kv_pages_committed(n_pages);
         snap.n_global_pages = n_pages;
         const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
         const size_t D   = dense_launch::kDenseAttnHeadDim;
@@ -6035,6 +6995,7 @@ private:
             }
         }
         const int n_pages = snap.n_global_pages;
+        ensure_global_kv_pages_committed(n_pages);
         const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
         const size_t D   = dense_launch::kDenseAttnHeadDim;
         if (n_global_ > 0 && n_pages > 0) {
@@ -6138,8 +7099,10 @@ private:
     cudaGraphExec_t spec_round_graph_exec_[2]       = {nullptr, nullptr};
     cudaGraphExec_t decode_graph_while_exec_[2]     = {nullptr, nullptr};
     cudaGraphExec_t spec_while_graph_exec_[2]       = {nullptr, nullptr};
-    cudaGraph_t     tree_spec_while_graph_[2]       = {nullptr, nullptr};
-    cudaGraphExec_t tree_spec_while_exec_[2]        = {nullptr, nullptr};
+    static constexpr int kTreeBudgetSlots = 4; // [0]=B4, [1]=B8, [2]=B16, [3]=custom
+    cudaGraph_t     tree_spec_while_graph_[2][kTreeBudgetSlots] = {};
+    cudaGraphExec_t tree_spec_while_exec_[2][kTreeBudgetSlots]  = {};
+    int             tree_spec_while_custom_b_[2]                = {0, 0};
     cudaGraph_t     tree_spec_round_graph_[2]       = {nullptr, nullptr};
     cudaGraphExec_t tree_spec_round_exec_[2]        = {nullptr, nullptr};
     cudaGraph_t     sam_graph_[2][dense_sampler::kSamBuckets]      = {};
@@ -6191,7 +7154,13 @@ private:
     std::vector<DenseLayerWeights> layers_;
     std::vector<int32_t> eos_ids_;
 
-    // SWA ring buffers & Global paged KV pools
+    // SWA ring buffers & Global paged KV pools (Lever #4: VMM Lazy KV Backing)
+    bool                        use_vmm_kv_          = true;
+    size_t                      vmm_page_bytes_a_    = 0;
+    size_t                      vmm_page_bytes_b_    = 0;
+    int                         vmm_committed_pages_ = 0;
+    std::vector<VmmLazyKvArena> vmm_glob_a_;
+    std::vector<VmmLazyKvArena> vmm_glob_b_;
     std::vector<__nv_bfloat16*> d_swa_k_;
     std::vector<__nv_bfloat16*> d_swa_v_;
     std::vector<__nv_bfloat16*> d_glob_k_bf16_;
@@ -6318,6 +7287,18 @@ private:
     size_t                          max_prefix_snap_bytes_  = 256ULL << 20;
     size_t                          prefix_cache_bytes_     = 0;
     std::deque<DensePrefixSnapshot> prefix_cache_;
+
+    // Lever #5 Persistent NVMe Disk KV Cache + Lever #3 Bayesian Speculation Telemetry
+    std::unique_ptr<DiskKvCache>    disk_kv_cache_;
+    std::string                     disk_kv_model_fp_;
+    int                             disk_kv_min_tokens_        = 512;
+    uint64_t                        disk_kv_hits_              = 0;
+    uint64_t                        disk_kv_writes_            = 0;
+    std::unordered_set<std::string> disk_persisted_hashes_;
+    uint64_t                        bayesian_decisions_total_  = 0;
+    uint64_t                        bayesian_probes_total_     = 0;
+    uint64_t                        sam_short_rounds_total_    = 0;
+    uint64_t                        sam_burst_rounds_total_    = 0;
 
     // Async background CUDA Graph warmup thread (non-blocking /health!)
     std::atomic<bool> warmup_stop_{false};
