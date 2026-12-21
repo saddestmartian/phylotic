@@ -447,7 +447,7 @@ inline void launch_dense_swa_ring_commit_m3(
 //      = EXACTLY 49,152 B (`48.0 KiB`) -> 2 CTAs/SM on sm_120a, 0B register spills, 0B stack/lmem!
 //    - `grid = dim3(q_tiles, S_SPLITS, Hkv)` -> `q_tile` varies fastest for 100% L2 sharing across Q-tiles!
 // ============================================================================
-template <int S_SPLITS>
+template <int S_SPLITS, bool IS_TREE = false>
 static __global__ __launch_bounds__(128, 2)
 void dense_swa_t16_m3_split_kernel(
     const __nv_bfloat16* __restrict__ Q,        // [T, Hq, 128]
@@ -460,9 +460,11 @@ void dense_swa_t16_m3_split_kernel(
     float*               __restrict__ part_m,   // [T, Hq, S_SPLITS] (nullptr -> internal L2 scratch)
     float*               __restrict__ part_l,   // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,   // [T, Hq, S_SPLITS, 128]
-    const int32_t*       __restrict__ pos_ids,  // [T]
+    const int32_t*       __restrict__ pos_ids,  // [T] (linear: pos_ids; tree: abs_pos = anchor_pos + depth[i])
     int T, int Hq, int Hkv, int swa_window, int rcap,
-    int gate_row_stride, int gate_col_offset, float scale_log2e
+    int gate_row_stride, int gate_col_offset, float scale_log2e,
+    const int32_t*       __restrict__ d_anchor_pos    = nullptr, // IS_TREE only: [1] (nullptr -> pos_ids[0])
+    const uint32_t*      __restrict__ d_ancestor_mask = nullptr  // IS_TREE only: [T] bitmask
 ) {
     constexpr int D      = kSwaT16M3HeadDim;
     constexpr int kWarps = 4;
@@ -498,12 +500,19 @@ void dense_swa_t16_m3_split_kernel(
     // Wait for upstream prep kernel (`Q`, `K_chunk`, `V_chunk`) before reading activations
     swa_t16_m3_detail::pdl_wait();
 
-    const int chunk_start_pos = __ldg(pos_ids);
+    const int chunk_start_pos = (IS_TREE && d_anchor_pos != nullptr) ? __ldg(d_anchor_pos) : __ldg(pos_ids);
     const int q_last          = min(total_q - 1, q_base + 63);
-    const int t_first         = q_base / gqa;
-    const int t_last          = q_last / gqa;
-    const int kv_beg_cta      = max(0, __ldg(pos_ids + t_first) - (swa_window - 1));
-    const int kv_end_cta      = __ldg(pos_ids + t_last) + 1;
+    int kv_beg_cta;
+    int kv_end_cta;
+    if constexpr (IS_TREE) {
+        kv_beg_cta = max(0, chunk_start_pos - (swa_window - 1));
+        kv_end_cta = chunk_start_pos + T;
+    } else {
+        const int t_first = q_base / gqa;
+        const int t_last  = q_last / gqa;
+        kv_beg_cta = max(0, __ldg(pos_ids + t_first) - (swa_window - 1));
+        kv_end_cta = __ldg(pos_ids + t_last) + 1;
+    }
     const int total_kv_cta    = max(0, kv_end_cta - kv_beg_cta);
     const int total_tiles     = (total_kv_cta + BKV - 1) / BKV;
 
@@ -612,10 +621,22 @@ void dense_swa_t16_m3_split_kernel(
     // Per-lane causal & SWA window bounds for `row_lo = g` and `row_hi = g + 8`
     const int q_idx_lo  = q_base + wp * 16 + g;
     const int q_idx_hi  = q_idx_lo + 8;
-    const int q_pos_lo  = (q_idx_lo < total_q) ? __ldg(pos_ids + (q_idx_lo / gqa)) : -1;
-    const int q_pos_hi  = (q_idx_hi < total_q) ? __ldg(pos_ids + (q_idx_hi / gqa)) : -1;
+    const int qt_lo     = q_idx_lo / gqa;
+    const int qt_hi     = q_idx_hi / gqa;
+    const int q_pos_lo  = (q_idx_lo < total_q) ? __ldg(pos_ids + qt_lo) : -1;
+    const int q_pos_hi  = (q_idx_hi < total_q) ? __ldg(pos_ids + qt_hi) : -1;
     const int kv_beg_lo = (q_pos_lo >= 0) ? max(0, q_pos_lo - (swa_window - 1)) : 0x3fffffff;
     const int kv_beg_hi = (q_pos_hi >= 0) ? max(0, q_pos_hi - (swa_window - 1)) : 0x3fffffff;
+    uint32_t anc_mask_lo = 0u;
+    uint32_t anc_mask_hi = 0u;
+    if constexpr (IS_TREE) {
+        anc_mask_lo = (q_idx_lo < total_q)
+            ? ((d_ancestor_mask != nullptr) ? __ldg(d_ancestor_mask + qt_lo) : ((2u << qt_lo) - 1u))
+            : 0u;
+        anc_mask_hi = (q_idx_hi < total_q)
+            ? ((d_ancestor_mask != nullptr) ? __ldg(d_ancestor_mask + qt_hi) : ((2u << qt_hi) - 1u))
+            : 0u;
+    }
 
     float m_lo = -1e30f, l_lo = 0.0f;
     float m_hi = -1e30f, l_hi = 0.0f;
@@ -676,25 +697,71 @@ void dense_swa_t16_m3_split_kernel(
             }
         }
 
-        // Exact causal + SWA window masking & pre-scaled log2e online softmax
+        // Exact causal/tree + SWA window masking & pre-scaled log2e online softmax
         float mt_lo = -1e30f;
         float mt_hi = -1e30f;
-        #pragma unroll
-        for (int nt = 0; nt < 4; ++nt) {
-            const int tk0 = nt * 8 + t4 * 2;
-            const int tk1 = tk0 + 1;
-            const int p0  = tile_kv0 + tk0;
-            const int p1  = tile_kv0 + tk1;
-            const bool v0_lo = (tk0 < tile_n) && (p0 >= kv_beg_lo) && (p0 <= q_pos_lo);
-            const bool v1_lo = (tk1 < tile_n) && (p1 >= kv_beg_lo) && (p1 <= q_pos_lo);
-            const bool v0_hi = (tk0 < tile_n) && (p0 >= kv_beg_hi) && (p0 <= q_pos_hi);
-            const bool v1_hi = (tk1 < tile_n) && (p1 >= kv_beg_hi) && (p1 <= q_pos_hi);
-            s[nt][0] = v0_lo ? (s[nt][0] * scale_log2e) : -1e30f;
-            s[nt][1] = v1_lo ? (s[nt][1] * scale_log2e) : -1e30f;
-            s[nt][2] = v0_hi ? (s[nt][2] * scale_log2e) : -1e30f;
-            s[nt][3] = v1_hi ? (s[nt][3] * scale_log2e) : -1e30f;
-            mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
-            mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+        if constexpr (IS_TREE) {
+            if (tile_kv0 + BKV <= chunk_start_pos && tile_n == BKV) {
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int tk0 = nt * 8 + t4 * 2;
+                    const int tk1 = tk0 + 1;
+                    const int p0  = tile_kv0 + tk0;
+                    const int p1  = tile_kv0 + tk1;
+                    const bool v0_lo = (p0 >= kv_beg_lo);
+                    const bool v1_lo = (p1 >= kv_beg_lo);
+                    const bool v0_hi = (p0 >= kv_beg_hi);
+                    const bool v1_hi = (p1 >= kv_beg_hi);
+                    s[nt][0] = v0_lo ? (s[nt][0] * scale_log2e) : -1e30f;
+                    s[nt][1] = v1_lo ? (s[nt][1] * scale_log2e) : -1e30f;
+                    s[nt][2] = v0_hi ? (s[nt][2] * scale_log2e) : -1e30f;
+                    s[nt][3] = v1_hi ? (s[nt][3] * scale_log2e) : -1e30f;
+                    mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                    mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+                }
+            } else {
+                #pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const int tk0 = nt * 8 + t4 * 2;
+                    const int tk1 = tk0 + 1;
+                    const int p0  = tile_kv0 + tk0;
+                    const int p1  = tile_kv0 + tk1;
+                    const bool in0 = (tk0 < tile_n);
+                    const bool in1 = (tk1 < tile_n);
+                    const bool t0  = in0 && (p0 >= chunk_start_pos);
+                    const bool t1  = in1 && (p1 >= chunk_start_pos);
+                    const uint32_t bit0 = t0 ? (1u << (p0 - chunk_start_pos)) : 0u;
+                    const uint32_t bit1 = t1 ? (1u << (p1 - chunk_start_pos)) : 0u;
+                    const bool v0_lo = in0 && (t0 ? ((anc_mask_lo & bit0) != 0u) : (p0 >= kv_beg_lo));
+                    const bool v1_lo = in1 && (t1 ? ((anc_mask_lo & bit1) != 0u) : (p1 >= kv_beg_lo));
+                    const bool v0_hi = in0 && (t0 ? ((anc_mask_hi & bit0) != 0u) : (p0 >= kv_beg_hi));
+                    const bool v1_hi = in1 && (t1 ? ((anc_mask_hi & bit1) != 0u) : (p1 >= kv_beg_hi));
+                    s[nt][0] = v0_lo ? (s[nt][0] * scale_log2e) : -1e30f;
+                    s[nt][1] = v1_lo ? (s[nt][1] * scale_log2e) : -1e30f;
+                    s[nt][2] = v0_hi ? (s[nt][2] * scale_log2e) : -1e30f;
+                    s[nt][3] = v1_hi ? (s[nt][3] * scale_log2e) : -1e30f;
+                    mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                    mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int tk0 = nt * 8 + t4 * 2;
+                const int tk1 = tk0 + 1;
+                const int p0  = tile_kv0 + tk0;
+                const int p1  = tile_kv0 + tk1;
+                const bool v0_lo = (tk0 < tile_n) && (p0 >= kv_beg_lo) && (p0 <= q_pos_lo);
+                const bool v1_lo = (tk1 < tile_n) && (p1 >= kv_beg_lo) && (p1 <= q_pos_lo);
+                const bool v0_hi = (tk0 < tile_n) && (p0 >= kv_beg_hi) && (p0 <= q_pos_hi);
+                const bool v1_hi = (tk1 < tile_n) && (p1 >= kv_beg_hi) && (p1 <= q_pos_hi);
+                s[nt][0] = v0_lo ? (s[nt][0] * scale_log2e) : -1e30f;
+                s[nt][1] = v1_lo ? (s[nt][1] * scale_log2e) : -1e30f;
+                s[nt][2] = v0_hi ? (s[nt][2] * scale_log2e) : -1e30f;
+                s[nt][3] = v1_hi ? (s[nt][3] * scale_log2e) : -1e30f;
+                mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+            }
         }
         mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xffffffffu, mt_lo, 1));
         mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xffffffffu, mt_lo, 2));
@@ -970,10 +1037,11 @@ inline void launch_dense_swa_t16_m3_attn(
         // Short window (`muse_mini` W=16, W=64, W=128): single-launch S=1, ZERO scratch traffic!
         swa_t16_m3_detail::launch_pdl(
             use_pdl, dim3(q_tiles, 1, Hkv), dim3(128), 0, stream,
-            dense_swa_t16_m3_split_kernel<1>,
+            dense_swa_t16_m3_split_kernel<1, false>,
             Q, K_ring, V_ring, K_chunk, V_chunk, Gate_src, Out,
-            nullptr, nullptr, nullptr, pos_ids,
-            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e);
+            static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr), pos_ids,
+            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            static_cast<const int32_t*>(nullptr), static_cast<const uint32_t*>(nullptr));
         return;
     }
 
@@ -983,10 +1051,12 @@ inline void launch_dense_swa_t16_m3_attn(
         float* po = has_ext_16 ? part_o : nullptr;
         swa_t16_m3_detail::launch_pdl(
             use_pdl, dim3(q_tiles, 16, Hkv), dim3(128), 0, stream,
-            dense_swa_t16_m3_split_kernel<16>,
-            Q, K_ring, V_ring, K_chunk, V_chunk, nullptr, nullptr,
+            dense_swa_t16_m3_split_kernel<16, false>,
+            Q, K_ring, V_ring, K_chunk, V_chunk,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
             pm, pl, po, pos_ids,
-            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e);
+            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            static_cast<const int32_t*>(nullptr), static_cast<const uint32_t*>(nullptr));
         swa_t16_m3_detail::launch_pdl(
             use_pdl, dim3((Hq + 3) / 4, T), dim3(128), 0, stream,
             dense_swa_t16_m3_reduce_gate_kernel<16>,
@@ -997,10 +1067,12 @@ inline void launch_dense_swa_t16_m3_attn(
     if (has_ext_8) {
         swa_t16_m3_detail::launch_pdl(
             use_pdl, dim3(q_tiles, 8, Hkv), dim3(128), 0, stream,
-            dense_swa_t16_m3_split_kernel<8>,
-            Q, K_ring, V_ring, K_chunk, V_chunk, nullptr, nullptr,
+            dense_swa_t16_m3_split_kernel<8, false>,
+            Q, K_ring, V_ring, K_chunk, V_chunk,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
             part_m, part_l, part_o, pos_ids,
-            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e);
+            T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            static_cast<const int32_t*>(nullptr), static_cast<const uint32_t*>(nullptr));
         swa_t16_m3_detail::launch_pdl(
             use_pdl, dim3((Hq + 3) / 4, T), dim3(128), 0, stream,
             dense_swa_t16_m3_reduce_gate_kernel<8>,
@@ -1011,10 +1083,11 @@ inline void launch_dense_swa_t16_m3_attn(
     // Fallback for arbitrary large T/Hq without external scratch: S=1 single-launch
     swa_t16_m3_detail::launch_pdl(
         use_pdl, dim3(q_tiles, 1, Hkv), dim3(128), 0, stream,
-        dense_swa_t16_m3_split_kernel<1>,
+        dense_swa_t16_m3_split_kernel<1, false>,
         Q, K_ring, V_ring, K_chunk, V_chunk, Gate_src, Out,
-        nullptr, nullptr, nullptr, pos_ids,
-        T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e);
+        static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr), pos_ids,
+        T, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+        static_cast<const int32_t*>(nullptr), static_cast<const uint32_t*>(nullptr));
 }
 
 // End-to-end M3 T=2..16 Target SWA launcher (shared-RoPE prep + KV-shared Split-KV TC + ring commit)
@@ -1881,6 +1954,252 @@ inline void launch_dense_swa_suffix_m4(
     launch_dense_swa_ring_commit_m3(
         K_chunk_scratch, V_chunk_scratch, K_ring, V_ring, pos_ids,
         T, Hkv, swa_window, stream, ring_cap);
+}
+
+// ============================================================================
+// 8. Wave M5 Stream A: Tree-Aware SWA Prep, Tree Split-KV TC Decode (`IS_TREE=true`)
+//    & 1-Launch 39-Layer PDL Tree Commit (`ring_cap` SAM-safe `W+64` & `W+16`)
+//    - Zero ring pollution during tree verify: K/V written into per-layer `K_tree/V_tree` (`[B, Hkv, 128]`).
+//    - `d_abs_pos` (`anchor_pos + depth[i]` from `DFlash2TreePlanDevice`) drives exact per-depth NeoX RoPE
+//      and per-node SWA history window `[max(0, abs_pos[qt] - (W - 1)), anchor_pos)`.
+//    - `d_ancestor_mask` (`DFlash2TreePlanDevice::ancestor_mask`) gates in-tree keys `j = p - anchor_pos`.
+//    - Single-launch 39-layer PDL commit (`grid=(n_swa_layers, Hkv)`, `block=256`, `< 2 us`) copies
+//      `win_path[0..n_commit-1]` from `K_tree_ptrs[l]/V_tree_ptrs[l]` into `K_ring_ptrs[l]/V_ring_ptrs[l]`
+//      reading `d_anchor_pos`, `d_n_commit`, `d_win_path` on device (100% CUDA Graph `SPEC_WHILE` safe!).
+// ============================================================================
+
+inline void launch_dense_swa_t16_prep_tree_m3(
+    const __nv_bfloat16* QKV_G,          // [B, row_stride] ([Q, K, V, (Gate)])
+    __nv_bfloat16*       Q_out,          // [B, Hq, 128]
+    __nv_bfloat16*       K_tree_dst,     // [B, Hkv, 128] (per-layer tree scratch; zero ring pollution)
+    __nv_bfloat16*       V_tree_dst,     // [B, Hkv, 128] (per-layer tree scratch; zero ring pollution)
+    const int32_t*       d_abs_pos,      // [B] = anchor_pos + depth[i] (DFlash2TreePlanDevice::abs_pos)
+    const float*         q_gamma,        // optional [128] FP32
+    const float*         k_gamma,        // optional [128] FP32
+    int B, int Hq, int Hkv, int row_stride, float rope_theta, float eps,
+    cudaStream_t stream = nullptr,
+    const float2* rope_cos_sin = nullptr // optional precomputed [B, 64] float2(cos, sin) for d_abs_pos
+) {
+    if (B <= 0 || Hq <= 0 || Hkv <= 0) return;
+    if (rope_cos_sin != nullptr && optc_muse_rope_cache()) {
+        launch_dense_attn_prep_swa_vec_cached(
+            QKV_G, Q_out, K_tree_dst, V_tree_dst, d_abs_pos, rope_cos_sin,
+            q_gamma, k_gamma, B, Hq, Hkv, row_stride, /*swa_window=*/1, /*direct_ring=*/0, eps, stream, 0);
+        return;
+    }
+    launch_dense_swa_t16_prep_m3(
+        QKV_G, Q_out, K_tree_dst, V_tree_dst, d_abs_pos,
+        q_gamma, k_gamma, B, Hq, Hkv, row_stride, rope_theta, eps, stream);
+}
+
+inline void launch_dense_swa_t16_m3_tree_attn(
+    const __nv_bfloat16* Q,               // [B, Hq, 128]
+    const __nv_bfloat16* K_ring,          // [Hkv, rcap, 128] (read-only during verify)
+    const __nv_bfloat16* V_ring,          // [Hkv, rcap, 128] (read-only during verify)
+    const __nv_bfloat16* K_tree,          // [B, Hkv, 128]
+    const __nv_bfloat16* V_tree,          // [B, Hkv, 128]
+    const __nv_bfloat16* Gate_src,        // optional [B, gate_row_stride]
+    __nv_bfloat16*       Out,             // [B, Hq, 128]
+    const int32_t*       d_abs_pos,       // [B] = anchor_pos + depth[i]
+    const int32_t*       d_anchor_pos,    // optional [1] (nullptr -> d_abs_pos[0])
+    const uint32_t*      d_ancestor_mask, // [B] bit j set iff j lies on root->i path
+    int B, int Hq, int Hkv, int swa_window,
+    int gate_row_stride, int gate_col_offset, float scale,
+    cudaStream_t stream = nullptr,
+    int ring_cap = 0,
+    float* part_m = nullptr,
+    float* part_l = nullptr,
+    float* part_o = nullptr,
+    int part_max_splits = 0
+) {
+    if (B <= 0 || Hq <= 0 || Hkv <= 0 || swa_window <= 0) return;
+    constexpr float kLog2E  = 1.44269504088896340736f;
+    const float scale_log2e = scale * kLog2E;
+    const int rcap     = (ring_cap > 0) ? ring_cap : swa_window;
+    const int gqa      = Hq / Hkv;
+    const int q_tiles  = (B * gqa + 63) / 64;
+    const bool use_pdl = swa_t16_m3_detail::pdl_enabled();
+
+    const bool has_ext_16 = (part_m != nullptr && part_l != nullptr && part_o != nullptr && part_max_splits >= 16);
+    const bool has_int_16 = (B <= 32 && Hq <= kSwaT16M3MaxHq);
+    const bool has_ext_8  = (part_m != nullptr && part_l != nullptr && part_o != nullptr && part_max_splits >= 8);
+
+    if (swa_window <= 128) {
+        swa_t16_m3_detail::launch_pdl(
+            use_pdl, dim3(q_tiles, 1, Hkv), dim3(128), 0, stream,
+            dense_swa_t16_m3_split_kernel<1, true>,
+            Q, K_ring, V_ring, K_tree, V_tree, Gate_src, Out,
+            static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr), d_abs_pos,
+            B, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            d_anchor_pos, d_ancestor_mask);
+        return;
+    }
+
+    if (has_ext_16 || has_int_16) {
+        float* pm = has_ext_16 ? part_m : nullptr;
+        float* pl = has_ext_16 ? part_l : nullptr;
+        float* po = has_ext_16 ? part_o : nullptr;
+        swa_t16_m3_detail::launch_pdl(
+            use_pdl, dim3(q_tiles, 16, Hkv), dim3(128), 0, stream,
+            dense_swa_t16_m3_split_kernel<16, true>,
+            Q, K_ring, V_ring, K_tree, V_tree,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
+            pm, pl, po, d_abs_pos,
+            B, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            d_anchor_pos, d_ancestor_mask);
+        swa_t16_m3_detail::launch_pdl(
+            use_pdl, dim3((Hq + 3) / 4, B), dim3(128), 0, stream,
+            dense_swa_t16_m3_reduce_gate_kernel<16>,
+            pm, pl, po, Gate_src, Out, B, Hq, gate_row_stride, gate_col_offset);
+        return;
+    }
+
+    if (has_ext_8) {
+        swa_t16_m3_detail::launch_pdl(
+            use_pdl, dim3(q_tiles, 8, Hkv), dim3(128), 0, stream,
+            dense_swa_t16_m3_split_kernel<8, true>,
+            Q, K_ring, V_ring, K_tree, V_tree,
+            static_cast<const __nv_bfloat16*>(nullptr), static_cast<__nv_bfloat16*>(nullptr),
+            part_m, part_l, part_o, d_abs_pos,
+            B, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+            d_anchor_pos, d_ancestor_mask);
+        swa_t16_m3_detail::launch_pdl(
+            use_pdl, dim3((Hq + 3) / 4, B), dim3(128), 0, stream,
+            dense_swa_t16_m3_reduce_gate_kernel<8>,
+            part_m, part_l, part_o, Gate_src, Out, B, Hq, gate_row_stride, gate_col_offset);
+        return;
+    }
+
+    swa_t16_m3_detail::launch_pdl(
+        use_pdl, dim3(q_tiles, 1, Hkv), dim3(128), 0, stream,
+        dense_swa_t16_m3_split_kernel<1, true>,
+        Q, K_ring, V_ring, K_tree, V_tree, Gate_src, Out,
+        static_cast<float*>(nullptr), static_cast<float*>(nullptr), static_cast<float*>(nullptr), d_abs_pos,
+        B, Hq, Hkv, swa_window, rcap, gate_row_stride, gate_col_offset, scale_log2e,
+        d_anchor_pos, d_ancestor_mask);
+}
+
+// End-to-end Wave M5 Tree SWA verify launcher (prep into K_tree/V_tree + IS_TREE Split-KV TC, ZERO ring commit!)
+inline void launch_dense_swa_t16_tree_m3(
+    const __nv_bfloat16* QKV_G,          // [B, row_stride]
+    __nv_bfloat16*       Q_scratch,      // [B, Hq, 128]
+    __nv_bfloat16*       K_tree_scratch, // [B, Hkv, 128] (per-layer tree scratch)
+    __nv_bfloat16*       V_tree_scratch, // [B, Hkv, 128] (per-layer tree scratch)
+    const __nv_bfloat16* K_ring,         // [Hkv, rcap, 128] (read-only during verify!)
+    const __nv_bfloat16* V_ring,         // [Hkv, rcap, 128] (read-only during verify!)
+    __nv_bfloat16*       Attn_out,       // [B, Hq, 128]
+    const int32_t*       d_abs_pos,      // [B] = anchor_pos + depth[i]
+    const int32_t*       d_anchor_pos,   // optional [1] (nullptr -> d_abs_pos[0])
+    const uint32_t*      d_ancestor_mask,// [B] bitmask
+    int B, int Hq, int Hkv, int swa_window,
+    bool has_gate, float rope_theta, float qk_scale_factor, float eps,
+    cudaStream_t stream = nullptr,
+    const float* q_gamma = nullptr,
+    const float* k_gamma = nullptr,
+    int ring_cap = 0,
+    const float2* rope_cos_sin = nullptr,
+    float* part_m = nullptr,
+    float* part_l = nullptr,
+    float* part_o = nullptr,
+    int part_max_splits = 0
+) {
+    if (B <= 0 || Hq <= 0 || Hkv <= 0 || swa_window <= 0) return;
+    constexpr int D      = kSwaT16M3HeadDim;
+    const int C_q        = Hq * D;
+    const int C_kv       = Hkv * D;
+    const int row_stride = has_gate ? (2 * C_q + 2 * C_kv) : (C_q + 2 * C_kv);
+    const int gate_off   = C_q + 2 * C_kv;
+    const __nv_bfloat16* gate_ptr = has_gate ? QKV_G : nullptr;
+    const float scale    = qk_scale_factor / sqrtf(static_cast<float>(D));
+
+    launch_dense_swa_t16_prep_tree_m3(
+        QKV_G, Q_scratch, K_tree_scratch, V_tree_scratch, d_abs_pos,
+        q_gamma, k_gamma, B, Hq, Hkv, row_stride, rope_theta, eps, stream, rope_cos_sin);
+    launch_dense_swa_t16_m3_tree_attn(
+        Q_scratch, K_ring, V_ring, K_tree_scratch, V_tree_scratch,
+        gate_ptr, Attn_out, d_abs_pos, d_anchor_pos, d_ancestor_mask,
+        B, Hq, Hkv, swa_window, row_stride, gate_off, scale, stream, ring_cap,
+        part_m, part_l, part_o, part_max_splits);
+}
+
+// 1-Launch 39-Layer PDL Tree Commit (`grid = (n_swa_layers, Hkv)`, `block = 256`)
+// Copies `win_path[0..n_commit-1]` from `K_tree_ptrs[layer]/V_tree_ptrs[layer]` (`[B, Hkv, 128]`)
+// into `K_ring_ptrs[layer]/V_ring_ptrs[layer]` (`[Hkv, rcap, 128]`) at slot `(anchor_pos + k) % rcap`.
+// Reads `d_anchor_pos`, `d_n_commit`, `d_win_path` strictly on device -> 100% CUDA Graph `SPEC_WHILE` safe!
+static __global__ __launch_bounds__(256, 4)
+void dense_swa_commit_tree_all_layers_kernel(
+    const __nv_bfloat16* const* __restrict__ K_tree_ptrs, // [n_swa_layers] each [B, Hkv, 128]
+    const __nv_bfloat16* const* __restrict__ V_tree_ptrs, // [n_swa_layers] each [B, Hkv, 128]
+    __nv_bfloat16* const*       __restrict__ K_ring_ptrs, // [n_swa_layers] each [Hkv, rcap, 128]
+    __nv_bfloat16* const*       __restrict__ V_ring_ptrs, // [n_swa_layers] each [Hkv, rcap, 128]
+    const int32_t*              __restrict__ d_anchor_pos,// [1]
+    const int32_t*              __restrict__ d_n_commit,  // [1]
+    const int32_t*              __restrict__ d_win_path,  // [n_commit] (nullptr -> identity 0..n_commit-1)
+    int n_swa_layers, int Hkv, int rcap
+) {
+    constexpr int D = kSwaT16M3HeadDim;
+    const int layer = static_cast<int>(blockIdx.x);
+    const int hkv   = static_cast<int>(blockIdx.y);
+    if (layer >= n_swa_layers || hkv >= Hkv || rcap <= 0) return;
+
+    // Pre-PDL: stage immutable per-layer pointer table entries while upstream verify kernel finishes!
+    const __nv_bfloat16* k_tree = K_tree_ptrs[layer];
+    const __nv_bfloat16* v_tree = V_tree_ptrs[layer];
+    __nv_bfloat16*       k_ring = K_ring_ptrs[layer];
+    __nv_bfloat16*       v_ring = V_ring_ptrs[layer];
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaGridDependencySynchronize();
+#endif
+
+    const int n_commit = __ldg(d_n_commit);
+    if (n_commit > 0) {
+        const int anchor_pos = __ldg(d_anchor_pos);
+        const int k_begin    = (n_commit > rcap) ? (n_commit - rcap) : 0;
+        const int eff_n      = n_commit - k_begin; // <= rcap -> zero duplicate-slot race
+        const int base_slot  = swa_t16_m3_detail::ring_slot_mod(anchor_pos + k_begin, rcap);
+        const int lane16     = static_cast<int>(threadIdx.x) & 15;
+        const int k_stride   = static_cast<int>(blockDim.x) >> 4; // 16 tokens in parallel
+
+        for (int j = (static_cast<int>(threadIdx.x) >> 4); j < eff_n; j += k_stride) {
+            const int k        = k_begin + j;
+            const int src_node = (d_win_path != nullptr) ? __ldg(d_win_path + k) : k;
+            int slot           = base_slot + j;
+            if (slot >= rcap) slot -= rcap;
+            const size_t src_off = (static_cast<size_t>(src_node) * Hkv + hkv) * D + lane16 * 8;
+            const size_t dst_off = (static_cast<size_t>(hkv) * rcap + slot) * D + lane16 * 8;
+            const uint4 kv = *reinterpret_cast<const uint4*>(k_tree + src_off);
+            const uint4 vv = *reinterpret_cast<const uint4*>(v_tree + src_off);
+            *reinterpret_cast<uint4*>(k_ring + dst_off) = kv;
+            *reinterpret_cast<uint4*>(v_ring + dst_off) = vv;
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+inline void launch_dense_swa_commit_tree_all_layers(
+    const __nv_bfloat16* const* K_tree_ptrs,  // device array [n_swa_layers] of [B, Hkv, 128]
+    const __nv_bfloat16* const* V_tree_ptrs,  // device array [n_swa_layers] of [B, Hkv, 128]
+    __nv_bfloat16* const*       K_ring_ptrs,  // device array [n_swa_layers] of [Hkv, rcap, 128]
+    __nv_bfloat16* const*       V_ring_ptrs,  // device array [n_swa_layers] of [Hkv, rcap, 128]
+    const int32_t*              d_anchor_pos, // [1] device anchor_pos
+    const int32_t*              d_n_commit,   // [1] device n_commit (0..B)
+    const int32_t*              d_win_path,   // [n_commit] device winning node indices (nullable -> identity)
+    int n_swa_layers, int Hkv, int ring_cap,
+    cudaStream_t stream = nullptr
+) {
+    if (n_swa_layers <= 0 || Hkv <= 0 || ring_cap <= 0) return;
+    if (!K_tree_ptrs || !V_tree_ptrs || !K_ring_ptrs || !V_ring_ptrs || !d_anchor_pos || !d_n_commit) return;
+    swa_t16_m3_detail::launch_pdl(
+        swa_t16_m3_detail::pdl_enabled(),
+        dim3(n_swa_layers, Hkv), dim3(256), 0, stream,
+        dense_swa_commit_tree_all_layers_kernel,
+        K_tree_ptrs, V_tree_ptrs, K_ring_ptrs, V_ring_ptrs,
+        d_anchor_pos, d_n_commit, d_win_path,
+        n_swa_layers, Hkv, ring_cap);
 }
 
 } // namespace optc::kernels
