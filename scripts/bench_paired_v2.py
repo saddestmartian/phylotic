@@ -44,6 +44,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -304,11 +305,119 @@ def kill_process_tree(proc: subprocess.Popen[Any], grace_timeout_s: float = 5.0)
         pass
 
 
+def _extract_response_socket(resp: Any) -> Any | None:
+    """Extracts the underlying socket from a urllib/http.client response wrapper if present."""
+    cur = resp
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if hasattr(cur, "settimeout") and callable(cur.settimeout):
+            return cur
+        sock = getattr(cur, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout") and callable(sock.settimeout):
+            return sock
+        nxt = getattr(cur, "raw", None)
+        if nxt is not None and id(nxt) not in seen:
+            cur = nxt
+            continue
+        nxt = getattr(cur, "fp", None)
+        if nxt is not None and id(nxt) not in seen:
+            cur = nxt
+            continue
+        break
+    return None
+
+
+def _read_response_bytes_with_deadline(
+    resp: Any,
+    deadline: float,
+    *,
+    context: str = "HTTP response",
+    chunk_size: int = 4096,
+) -> bytes:
+    """Reads a full HTTP response body in bounded chunks while enforcing a wall-clock deadline."""
+    sock = _extract_response_socket(resp)
+    read_fn = getattr(resp, "read1", None) or resp.read
+    chunks: list[bytes] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+        if sock is not None:
+            try:
+                sock.settimeout(max(1e-6, remaining))
+            except OSError:
+                pass
+        try:
+            chunk = read_fn(chunk_size)
+        except TimeoutError as exc:
+            raise TimeoutError(f"{context} timed out while reading response body.") from exc
+        if not chunk:
+            break
+        chunks.append(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+    return b"".join(chunks)
+
+
+def _iter_sse_lines_with_deadline(
+    resp: Any,
+    deadline: float,
+    *,
+    context: str = "SSE response",
+    chunk_size: int = 4096,
+) -> Iterator[str]:
+    """Yields decoded SSE lines using bounded chunk reads and dynamic wall-clock socket deadlines."""
+    sock = _extract_response_socket(resp)
+    read_fn = getattr(resp, "read1", None) or resp.read
+    buf = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+        if sock is not None:
+            try:
+                sock.settimeout(max(1e-6, remaining))
+            except OSError:
+                pass
+        try:
+            chunk = read_fn(chunk_size)
+        except TimeoutError as exc:
+            raise TimeoutError(f"{context} timed out while reading stream.") from exc
+        if not chunk:
+            if buf:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+                yield buf.decode("utf-8", errors="replace").strip()
+            break
+        buf.extend(chunk)
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+        while True:
+            nl = buf.find(b"\n")
+            if nl < 0:
+                break
+            raw_line = bytes(buf[:nl])
+            del buf[: nl + 1]
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{context} exceeded wall-clock deadline.")
+            yield raw_line.decode("utf-8", errors="replace").strip()
+
+
 def http_get_json(url: str, timeout_s: float = 5.0) -> dict[str, Any]:
     """Issues an HTTP GET request and decodes JSON response."""
+    deadline = time.monotonic() + float(timeout_s)
+    initial_timeout = deadline - time.monotonic()
+    if initial_timeout <= 0.0:
+        raise TimeoutError(f"GET {url} exceeded wall-clock deadline.")
     req = urllib.request.Request(url, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=max(1e-6, initial_timeout)) as resp:
+            raw = _read_response_bytes_with_deadline(resp, deadline, context=f"GET {url}").decode("utf-8")
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError(f"GET {url} timed out after {timeout_s:.1f}s") from exc
+        raise
     obj = json.loads(raw)
     if not isinstance(obj, dict):
         raise ValueError(f"Expected JSON object from {url}, got {type(obj).__name__}")
@@ -321,6 +430,10 @@ def http_post_json(
     timeout_s: float = 15.0,
 ) -> dict[str, Any]:
     """Issues an HTTP POST with JSON body and decodes JSON response."""
+    deadline = time.monotonic() + float(timeout_s)
+    initial_timeout = deadline - time.monotonic()
+    if initial_timeout <= 0.0:
+        raise TimeoutError(f"POST {url} exceeded wall-clock deadline.")
     body = json.dumps(payload if payload is not None else {}).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -328,8 +441,13 @@ def http_post_json(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        raw = resp.read().decode("utf-8")
+    try:
+        with urllib.request.urlopen(req, timeout=max(1e-6, initial_timeout)) as resp:
+            raw = _read_response_bytes_with_deadline(resp, deadline, context=f"POST {url}").decode("utf-8")
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError(f"POST {url} timed out after {timeout_s:.1f}s") from exc
+        raise
     obj = json.loads(raw) if raw.strip() else {}
     if not isinstance(obj, dict):
         raise ValueError(f"Expected JSON object from {url}, got {type(obj).__name__}")
@@ -467,6 +585,10 @@ class StageBudget:
         self.timeout_s = float(timeout_s)
         self._deadline = time.monotonic() + self.timeout_s
 
+    @property
+    def deadline(self) -> float:
+        return self._deadline
+
     def remaining_s(self) -> float:
         rem = self._deadline - time.monotonic()
         if rem <= 0.0:
@@ -589,6 +711,8 @@ def post_chat_completion(
     base_url: str,
     payload: dict[str, Any],
     timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
+    *,
+    stage_budget: StageBudget | None = None,
 ) -> ChatSample:
     """Sends `POST /v1/chat/completions` (non-streaming or SSE) with strict deadline enforcement."""
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
@@ -600,7 +724,11 @@ def post_chat_completion(
         method="POST",
     )
     t0 = time.perf_counter()
-    deadline = time.monotonic() + float(timeout_s)
+    req_deadline = time.monotonic() + float(timeout_s)
+    deadline = min(req_deadline, stage_budget.deadline) if stage_budget is not None else req_deadline
+    initial_timeout = deadline - time.monotonic()
+    if initial_timeout <= 0.0:
+        raise TimeoutError(f"Chat completion request to {url} exceeded deadline before sending.")
     is_stream = bool(payload.get("stream", False))
 
     if is_stream:
@@ -610,11 +738,12 @@ def post_chat_completion(
         usage: dict[str, Any] = {}
         first_tok_ms = 0.0
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                for raw_line in resp:
-                    if time.monotonic() > deadline:
-                        raise TimeoutError(f"SSE chat completion exceeded {timeout_s:.1f}s timeout.")
-                    line = raw_line.decode("utf-8", errors="replace").strip()
+            with urllib.request.urlopen(req, timeout=max(1e-6, initial_timeout)) as resp:
+                for line in _iter_sse_lines_with_deadline(
+                    resp,
+                    deadline,
+                    context=f"SSE chat completion ({url})",
+                ):
                     if not line.startswith("data:"):
                         continue
                     data_s = line[5:].strip()
@@ -624,6 +753,10 @@ def post_chat_completion(
                         ev = json.loads(data_s)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if ev.get("error"):
+                        raise RuntimeError(f"Server error event: {ev['error']}")
                     if isinstance(ev.get("timings"), dict):
                         timings = ev["timings"]
                     if isinstance(ev.get("usage"), dict):
@@ -646,8 +779,13 @@ def post_chat_completion(
                 raise TimeoutError(f"SSE request to {url} timed out after {timeout_s:.1f}s") from exc
             raise
         wall_ms = (time.perf_counter() - t0) * 1000.0
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"SSE chat completion exceeded {timeout_s:.1f}s timeout.")
         if not timings:
-            tel = fetch_server_telemetry(base_url, timeout_s=min(5.0, max(1.0, deadline - time.monotonic())))
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise TimeoutError(f"SSE chat completion exceeded {timeout_s:.1f}s timeout.")
+            tel = fetch_server_telemetry(base_url, timeout_s=min(5.0, rem))
             if isinstance(tel.get("last_timings"), dict):
                 timings = tel["last_timings"]
         reasoning = "".join(reasoning_parts)
@@ -666,8 +804,12 @@ def post_chat_completion(
         )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8")
+        with urllib.request.urlopen(req, timeout=max(1e-6, initial_timeout)) as resp:
+            raw = _read_response_bytes_with_deadline(
+                resp,
+                deadline,
+                context=f"HTTP chat completion ({url})",
+            ).decode("utf-8")
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
             raise TimeoutError(f"HTTP request to {url} timed out after {timeout_s:.1f}s") from exc
@@ -676,6 +818,10 @@ def post_chat_completion(
     if time.monotonic() > deadline:
         raise TimeoutError(f"Chat completion exceeded {timeout_s:.1f}s timeout.")
     obj = json.loads(raw)
+    if not isinstance(obj, dict):
+        raise ValueError(f"Expected JSON object from {url}, got {type(obj).__name__}")
+    if obj.get("error"):
+        raise RuntimeError(f"Server error response: {obj['error']}")
     choices = obj.get("choices") or []
     reasoning = ""
     content = ""
@@ -687,7 +833,10 @@ def post_chat_completion(
     timings = obj.get("timings") if isinstance(obj.get("timings"), dict) else {}
     usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
     if not timings:
-        tel = fetch_server_telemetry(base_url, timeout_s=5.0)
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            raise TimeoutError(f"Chat completion exceeded {timeout_s:.1f}s timeout.")
+        tel = fetch_server_telemetry(base_url, timeout_s=min(5.0, rem))
         if isinstance(tel.get("last_timings"), dict):
             timings = tel["last_timings"]
     norm = extract_metrics_from_timings(timings, usage)
@@ -1334,7 +1483,9 @@ def _run_paired_pass(
                 "enable_thinking": bool(args.enable_thinking),
                 "stream": bool(args.stream),
             }
-            sample = post_chat_completion(srv.base_url, payload, timeout_s=req_timeout)
+            sample = post_chat_completion(
+                srv.base_url, payload, timeout_s=req_timeout, stage_budget=budget
+            )
             if rep >= args.warmup_reps:
                 samples.append(sample)
 
@@ -1484,6 +1635,7 @@ def _execute_warm_ttft_against_url(
                     "stream": False,
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
     reset_server_telemetry(base_url, timeout_s=min(10.0, budget.remaining_s()))
 
@@ -1509,10 +1661,16 @@ def _execute_warm_ttft_against_url(
             "stream": bool(args.stream),
         }
         s_cold = post_chat_completion(
-            base_url, req_payload, timeout_s=budget.effective_request_timeout(args.request_timeout)
+            base_url,
+            req_payload,
+            timeout_s=budget.effective_request_timeout(args.request_timeout),
+            stage_budget=budget,
         )
         s_warm = post_chat_completion(
-            base_url, req_payload, timeout_s=budget.effective_request_timeout(args.request_timeout)
+            base_url,
+            req_payload,
+            timeout_s=budget.effective_request_timeout(args.request_timeout),
+            stage_budget=budget,
         )
         short_prompt_n = s_cold.prompt_n
         short_warm_cache_n = s_warm.cache_n
@@ -1566,6 +1724,7 @@ def _execute_warm_ttft_against_url(
                     "stream": bool(args.stream),
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
             delta_user = (
                 "Follow-up delta check: confirm the bus checksum status and state two "
@@ -1594,6 +1753,7 @@ def _execute_warm_ttft_against_url(
                     "stream": bool(args.stream),
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
             t1_pn = s1.prompt_n
             t2_pn = s2.prompt_n
@@ -1726,6 +1886,7 @@ def _execute_depth_panel_against_url(
                     "stream": False,
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
     reset_server_telemetry(base_url, timeout_s=min(10.0, budget.remaining_s()))
 
@@ -1749,7 +1910,10 @@ def _execute_depth_panel_against_url(
             "stream": bool(args.stream),
         }
         s_cold = post_chat_completion(
-            base_url, payload, timeout_s=budget.effective_request_timeout(args.request_timeout)
+            base_url,
+            payload,
+            timeout_s=budget.effective_request_timeout(args.request_timeout),
+            stage_budget=budget,
         )
         needles_passed = sum(1 for nd in needles if nd["expected"] in s_cold.text)
 
@@ -1771,6 +1935,7 @@ def _execute_depth_panel_against_url(
                     "max_tokens": min(64, int(args.max_tokens)),
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
             warm_ttft_ms = round(s_warm.prompt_ms if s_warm.prompt_ms > 0.0 else s_warm.client_ttft_ms, 3)
             warm_cache_n = s_warm.cache_n
@@ -1888,6 +2053,7 @@ def _run_sam_samples_against_url(
                     "stream": False,
                 },
                 timeout_s=budget.effective_request_timeout(args.request_timeout),
+                stage_budget=budget,
             )
     reset_server_telemetry(base_url, timeout_s=min(10.0, budget.remaining_s()))
     samples: list[ChatSample] = []
@@ -1906,6 +2072,7 @@ def _run_sam_samples_against_url(
                 "stream": bool(args.stream),
             },
             timeout_s=budget.effective_request_timeout(args.request_timeout),
+            stage_budget=budget,
         )
         samples.append(s)
     return samples

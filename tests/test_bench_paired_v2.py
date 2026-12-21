@@ -718,6 +718,303 @@ class TestEndToEndSubcommandsWithMockServer(unittest.TestCase):
             self.assertIsNotNone(rep2["results"]["exactness"]["divergence"])
 
 
+class TestErrorEventsAndStreamingDeadlines(unittest.TestCase):
+    def test_sse_and_json_error_events_rejected_without_stale_telemetry(self) -> None:
+        """200 OK SSE/JSON error payloads must raise RuntimeError and never record stale telemetry."""
+        stale_timings = {
+            "prompt_n": 32,
+            "prompt_ms": 12.0,
+            "prompt_per_second": 2666.7,
+            "cache_n": 0,
+            "predicted_n": 64,
+            "decode_ms": 64.0,
+            "predicted_per_second": 1000.0,
+            "ms_per_round": 4.0,
+            "spec_rounds": 16,
+            "spec_accepted": 48,
+            "spec_emit_per_round": 4.0,
+        }
+        state = {
+            "mode": "ok",
+            "telemetry_hits": 0,
+            "chat_hits": 0,
+            "last_timings": {},
+        }
+
+        class ErrorEventHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _send_json(self, code: int, obj: dict[str, object]) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                if self.path.startswith("/health"):
+                    self._send_json(200, {"status": "ok", "model_id": "mock-err"})
+                    return
+                if self.path.startswith("/v1/telemetry"):
+                    state["telemetry_hits"] = int(state["telemetry_hits"]) + 1
+                    self._send_json(200, {"status": "ok", "last_timings": state["last_timings"]})
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(cl) if cl > 0 else b"{}"
+                if self.path.startswith("/v1/telemetry/reset"):
+                    self._send_json(200, {"status": "ok", "reset": True})
+                    return
+                if self.path.startswith("/v1/chat/completions"):
+                    req = json.loads(raw.decode("utf-8"))
+                    state["chat_hits"] = int(state["chat_hits"]) + 1
+                    mode = state["mode"]
+                    if mode == "ok_then_sse_error":
+                        mode = "ok" if int(state["chat_hits"]) == 1 else "sse_error"
+                    if req.get("stream", False):
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                        self.end_headers()
+                        if mode == "sse_error":
+                            self.wfile.write(b'data: {"error": {"message": "oom"}}\n\n')
+                            self.wfile.write(b"data: [DONE]\n\n")
+                            self.wfile.flush()
+                            return
+                        state["last_timings"] = stale_timings
+                        chunk = {
+                            "id": "chatcmpl-ok",
+                            "choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": None}],
+                        }
+                        fin = {
+                            "id": "chatcmpl-ok",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "timings": stale_timings,
+                        }
+                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                        self.wfile.write(f"data: {json.dumps(fin)}\n\n".encode("utf-8"))
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        return
+                    if mode == "json_error":
+                        self._send_json(200, {"error": {"message": "oom"}})
+                        return
+                    state["last_timings"] = stale_timings
+                    self._send_json(
+                        200,
+                        {
+                            "id": "chatcmpl-ok",
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}}],
+                            "timings": stale_timings,
+                        },
+                    )
+                    return
+                self._send_json(404, {"error": "not_found"})
+
+        port = _free_port()
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), ErrorEventHandler)
+        thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thr.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            # 1) Populate /v1/telemetry with an earlier successful SSE request
+            ok_sample = bp2.post_chat_completion(
+                base_url,
+                {"model": "mock-err", "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                timeout_s=5.0,
+            )
+            self.assertAlmostEqual(ok_sample.predicted_per_second, 1000.0, places=2)
+            tel_before = bp2.fetch_server_telemetry(base_url, timeout_s=2.0)
+            self.assertEqual(tel_before["last_timings"]["predicted_per_second"], 1000.0)
+            hits_before = int(state["telemetry_hits"])
+
+            # 2) SSE 200 OK error event + [DONE] must raise and NEVER fall back to /v1/telemetry
+            state["mode"] = "sse_error"
+            with self.assertRaises(RuntimeError) as ctx:
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock-err", "messages": [{"role": "user", "content": "boom"}], "stream": True},
+                    timeout_s=5.0,
+                )
+            self.assertIn("oom", str(ctx.exception))
+            self.assertEqual(int(state["telemetry_hits"]), hits_before)
+
+            # 3) Non-streaming 200 OK JSON error payload must also raise without falling back to /v1/telemetry
+            state["mode"] = "json_error"
+            with self.assertRaises(RuntimeError) as ctx_json:
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock-err", "messages": [{"role": "user", "content": "boom"}], "stream": False},
+                    timeout_s=5.0,
+                )
+            self.assertIn("oom", str(ctx_json.exception))
+            self.assertEqual(int(state["telemetry_hits"]), hits_before)
+
+            # 4) End-to-end benchmark command must fail and NOT record a passing sample
+            state["chat_hits"] = 0
+            state["mode"] = "ok_then_sse_error"
+            with tempfile.TemporaryDirectory() as td:
+                out_json = Path(td) / "sam_err.json"
+                err_buf = io.StringIO()
+                out_buf = io.StringIO()
+                with redirect_stdout(out_buf), redirect_stderr(err_buf):
+                    rc = bp2.main([
+                        "sam",
+                        "--url", base_url,
+                        "--warmup-reps", "0",
+                        "--reps", "2",
+                        "--stream",
+                        "--out-json", str(out_json),
+                    ])
+                self.assertEqual(rc, 1)
+                self.assertIn("oom", err_buf.getvalue())
+                self.assertFalse(out_json.exists())
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thr.join(timeout=2.0)
+
+    def test_trickling_sse_enforces_wall_clock_and_stage_deadline(self) -> None:
+        """Trickling SSE (1 byte / 35 ms without newline) must trip TimeoutError in < 0.50 s."""
+        stop_evt = threading.Event()
+        payload = b'data: {"choices":[{"delta":{"content":"trickling_sse_body_without_newline"}}]}'
+
+        class TricklingSseHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                if cl > 0:
+                    self.rfile.read(cl)
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for i in range(len(payload)):
+                    if stop_evt.is_set():
+                        return
+                    try:
+                        self.wfile.write(payload[i : i + 1])
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    if stop_evt.wait(0.035):
+                        return
+
+        port = _free_port()
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), TricklingSseHandler)
+        thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thr.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock", "messages": [{"role": "user", "content": "trickle"}], "stream": True},
+                    timeout_s=0.20,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.50, msg=f"Trickling SSE took {elapsed:.3f}s (expected < 0.50s)")
+
+            # Also enforce tighter stage_budget.deadline identically during reads
+            t1 = time.monotonic()
+            budget = bp2.StageBudget("trickle-sse-stage", timeout_s=0.20)
+            with self.assertRaises(TimeoutError):
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock", "messages": [{"role": "user", "content": "trickle"}], "stream": True},
+                    timeout_s=5.0,
+                    stage_budget=budget,
+                )
+            elapsed_stage = time.monotonic() - t1
+            self.assertLess(elapsed_stage, 0.50, msg=f"Stage-budget SSE took {elapsed_stage:.3f}s (expected < 0.50s)")
+        finally:
+            stop_evt.set()
+            httpd.shutdown()
+            httpd.server_close()
+            thr.join(timeout=2.0)
+
+    def test_trickling_non_streaming_json_enforces_wall_clock_and_stage_deadline(self) -> None:
+        """Trickling non-streaming JSON (1 byte / 35 ms) must trip TimeoutError in < 0.50 s."""
+        stop_evt = threading.Event()
+        payload = json.dumps(
+            {
+                "id": "chatcmpl-trickle",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "trickling_json_response"}}],
+                "timings": {"predicted_per_second": 100.0},
+            }
+        ).encode("utf-8")
+
+        class TricklingJsonHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def do_POST(self) -> None:
+                cl = int(self.headers.get("Content-Length", "0"))
+                if cl > 0:
+                    self.rfile.read(cl)
+                try:
+                    self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                for i in range(len(payload)):
+                    if stop_evt.is_set():
+                        return
+                    try:
+                        self.wfile.write(payload[i : i + 1])
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                    if stop_evt.wait(0.035):
+                        return
+
+        port = _free_port()
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", port), TricklingJsonHandler)
+        thr = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thr.start()
+        try:
+            base_url = f"http://127.0.0.1:{port}"
+            t0 = time.monotonic()
+            with self.assertRaises(TimeoutError):
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock", "messages": [{"role": "user", "content": "trickle"}], "stream": False},
+                    timeout_s=0.20,
+                )
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 0.50, msg=f"Trickling JSON took {elapsed:.3f}s (expected < 0.50s)")
+
+            # Also enforce tighter stage_budget.deadline identically during reads
+            t1 = time.monotonic()
+            budget = bp2.StageBudget("trickle-json-stage", timeout_s=0.20)
+            with self.assertRaises(TimeoutError):
+                bp2.post_chat_completion(
+                    base_url,
+                    {"model": "mock", "messages": [{"role": "user", "content": "trickle"}], "stream": False},
+                    timeout_s=5.0,
+                    stage_budget=budget,
+                )
+            elapsed_stage = time.monotonic() - t1
+            self.assertLess(elapsed_stage, 0.50, msg=f"Stage-budget JSON took {elapsed_stage:.3f}s (expected < 0.50s)")
+        finally:
+            stop_evt.set()
+            httpd.shutdown()
+            httpd.server_close()
+            thr.join(timeout=2.0)
+
+
 class TestCliHelpAndDepthParsing(unittest.TestCase):
     def test_depth_parsing_and_formatting(self) -> None:
         self.assertEqual(bp2.parse_depth_token("1k"), 1024)
