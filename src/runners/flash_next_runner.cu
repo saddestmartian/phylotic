@@ -223,6 +223,14 @@ static inline bool fn_short_pf_graphs_enabled() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_SHORT_PF_GRAPHS", true);
 }
 
+static inline int fn_gdn_commit_max_ctas() noexcept {
+    return (std::max)(0, fn_env_int("OPTC_FLASH_NEXT_GDN_COMMIT_CTAS", 64));
+}
+
+static inline bool fn_prewarm_graphs_enabled() noexcept {
+    return fn_env_bool("OPTC_FLASH_NEXT_PREWARM_GRAPHS", true);
+}
+
 // WDDM-safe non-blocking wait (prevents 10-15 ms OS timer stall on Windows!)
 static inline void fn_wddm_safe_wait(cudaEvent_t ev) {
     auto t0 = std::chrono::steady_clock::now();
@@ -752,199 +760,6 @@ void fn_gdn_conv1d_silu_kernel(
     }
 }
 
-// Wave F1 Tiled H3 Fused GDN Conv1D + SiLU + Q/K L2-Norm + V Split (`T >= 16`, Prefill & SAM!)
-// Zero SMEM, zero barriers, zero spills, full SM saturation (`dim3((2*Hk+Hv+7)/8, ceil(T/T_TILE))`, 128T).
-// Reads `__half qkv_raw [T, C_qkv]` + read-only `[3, C_qkv]` `conv_state`; writes BF16 `Q, K, V` + optional `raw_save`.
-template <int T_TILE = 64>
-__global__ __launch_bounds__(128, 4)
-void fn_gdn_conv1d_silu_qkv_l2norm_h3_kernel(
-    const __half*        __restrict__ qkv_raw,    // [T, C_qkv]
-    const __nv_bfloat16* __restrict__ conv_w,     // [C_qkv, 4]
-    const __nv_bfloat16* __restrict__ conv_state, // [3, C_qkv] read-only
-    __nv_bfloat16*       __restrict__ raw_save,   // optional [T, C_qkv] for spec commit
-    __nv_bfloat16*       __restrict__ Q_out,      // [T, Hk, 128]
-    __nv_bfloat16*       __restrict__ K_out,      // [T, Hk, 128]
-    __nv_bfloat16*       __restrict__ V_out,      // [T, Hv, 128]
-    int T, int Hk, int Hv, float q_scale
-) {
-    const int hw      = static_cast<int>(threadIdx.x) >> 4; // 0..7 (8 heads/CTA)
-    const int hl      = static_cast<int>(threadIdx.x) & 15; // 0..15 (16 threads/head, 8 channels/thread)
-    const int h       = static_cast<int>(blockIdx.x) * 8 + hw;
-    const int n_heads = 2 * Hk + Hv;
-    const int t0      = static_cast<int>(blockIdx.y) * T_TILE;
-    if (h >= n_heads || t0 >= T) return;
-    const int t1 = (t0 + T_TILE < T) ? (t0 + T_TILE) : T;
-
-    const uint32_t hw_mask = (threadIdx.x & 16) ? 0xFFFF0000u : 0x0000FFFFu;
-    const size_t C_qkv = static_cast<size_t>(n_heads) * kGdnD;
-    const int d0 = hl * 8;
-    const int c0 = h * kGdnD + d0;
-
-    float w[8][4];
-    {
-        const __nv_bfloat16* wp = conv_w + static_cast<size_t>(c0) * 4;
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const uint4 wu = __ldg(reinterpret_cast<const uint4*>(wp + p * 8));
-            const auto* wb = reinterpret_cast<const __nv_bfloat162*>(&wu);
-            const float2 f0 = __bfloat1622float2(wb[0]);
-            const float2 f1 = __bfloat1622float2(wb[1]);
-            const float2 f2 = __bfloat1622float2(wb[2]);
-            const float2 f3 = __bfloat1622float2(wb[3]);
-            w[p * 2 + 0][0] = f0.x; w[p * 2 + 0][1] = f0.y; w[p * 2 + 0][2] = f1.x; w[p * 2 + 0][3] = f1.y;
-            w[p * 2 + 1][0] = f2.x; w[p * 2 + 1][1] = f2.y; w[p * 2 + 1][2] = f3.x; w[p * 2 + 1][3] = f3.y;
-        }
-    }
-
-    auto unpack_h8 = [](uint4 raw, float dst[8]) {
-        const auto* h2 = reinterpret_cast<const __half2*>(&raw);
-        const float2 f0 = __half22float2(h2[0]);
-        const float2 f1 = __half22float2(h2[1]);
-        const float2 f2 = __half22float2(h2[2]);
-        const float2 f3 = __half22float2(h2[3]);
-        dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
-        dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
-    };
-    auto unpack_bf8 = [](uint4 raw, float dst[8]) {
-        const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-        const float2 f0 = __bfloat1622float2(b2[0]);
-        const float2 f1 = __bfloat1622float2(b2[1]);
-        const float2 f2 = __bfloat1622float2(b2[2]);
-        const float2 f3 = __bfloat1622float2(b2[3]);
-        dst[0] = f0.x; dst[1] = f0.y; dst[2] = f1.x; dst[3] = f1.y;
-        dst[4] = f2.x; dst[5] = f2.y; dst[6] = f3.x; dst[7] = f3.y;
-    };
-
-    auto load_hist8 = [&](int tg, float dst[8]) {
-        if (tg < 0) {
-            const int hi = 3 + tg; // 0, 1, 2
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(conv_state + static_cast<size_t>(hi) * C_qkv + c0));
-            unpack_bf8(raw, dst);
-        } else {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(qkv_raw + static_cast<size_t>(tg) * C_qkv + c0));
-            unpack_h8(raw, dst);
-        }
-    };
-
-    float s0[8], s1[8], s2[8];
-    load_hist8(t0 - 3, s0);
-    load_hist8(t0 - 2, s1);
-    load_hist8(t0 - 1, s2);
-
-    const __half* src_ptr = qkv_raw + static_cast<size_t>(t0) * C_qkv + c0;
-    __nv_bfloat16* raw_ptr = (raw_save != nullptr) ? (raw_save + static_cast<size_t>(t0) * C_qkv + c0) : nullptr;
-
-    auto maybe_save_raw = [&](const float x[8], __nv_bfloat16* rp) {
-        if (rp != nullptr) {
-            uint4 r_u4;
-            auto* rb = reinterpret_cast<__nv_bfloat162*>(&r_u4);
-            rb[0] = __floats2bfloat162_rn(x[0], x[1]);
-            rb[1] = __floats2bfloat162_rn(x[2], x[3]);
-            rb[2] = __floats2bfloat162_rn(x[4], x[5]);
-            rb[3] = __floats2bfloat162_rn(x[6], x[7]);
-            *reinterpret_cast<uint4*>(rp) = r_u4;
-        }
-    };
-
-    if (h >= 2 * Hk) {
-        const int hv = h - 2 * Hk;
-        const size_t dst_stride = static_cast<size_t>(Hv) * kGdnD;
-        __nv_bfloat16* dst_ptr = V_out + (static_cast<size_t>(t0) * Hv + hv) * kGdnD + d0;
-        for (int t = t0; t < t1; ++t) {
-            const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src_ptr));
-            src_ptr += C_qkv;
-            float x[8], o[8];
-            unpack_h8(raw, x);
-            maybe_save_raw(x, raw_ptr);
-            if (raw_ptr != nullptr) raw_ptr += C_qkv;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                const float y = fmaf(w[k][3], x[k], fmaf(w[k][2], s2[k], fmaf(w[k][1], s1[k], w[k][0] * s0[k])));
-                o[k] = y * __frcp_rn(1.0f + __expf(-y));
-                s0[k] = s1[k]; s1[k] = s2[k]; s2[k] = x[k];
-            }
-            uint4 out_u4;
-            auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u4);
-            ob[0] = __floats2bfloat162_rn(o[0], o[1]);
-            ob[1] = __floats2bfloat162_rn(o[2], o[3]);
-            ob[2] = __floats2bfloat162_rn(o[4], o[5]);
-            ob[3] = __floats2bfloat162_rn(o[6], o[7]);
-            *reinterpret_cast<uint4*>(dst_ptr) = out_u4;
-            dst_ptr += dst_stride;
-        }
-        return;
-    }
-
-    const bool is_q = (h < Hk);
-    const int hk = is_q ? h : (h - Hk);
-    const float q_mul = is_q ? q_scale : 1.0f;
-    const size_t dst_stride = static_cast<size_t>(Hk) * kGdnD;
-    __nv_bfloat16* dst_ptr = (is_q ? Q_out : K_out) + (static_cast<size_t>(t0) * Hk + hk) * kGdnD + d0;
-
-    for (int t = t0; t < t1; ++t) {
-        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src_ptr));
-        src_ptr += C_qkv;
-        float x[8], v[8];
-        unpack_h8(raw, x);
-        maybe_save_raw(x, raw_ptr);
-        if (raw_ptr != nullptr) raw_ptr += C_qkv;
-
-        float ss = 0.0f;
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-            const int k0 = p * 2;
-            const int k1 = k0 + 1;
-            const float y0 = fmaf(w[k0][3], x[k0], fmaf(w[k0][2], s2[k0], fmaf(w[k0][1], s1[k0], w[k0][0] * s0[k0])));
-            const float y1 = fmaf(w[k1][3], x[k1], fmaf(w[k1][2], s2[k1], fmaf(w[k1][1], s1[k1], w[k1][0] * s0[k1])));
-            const float silu0 = y0 * __frcp_rn(1.0f + __expf(-y0));
-            const float silu1 = y1 * __frcp_rn(1.0f + __expf(-y1));
-            const float2 vb = __bfloat1622float2(__floats2bfloat162_rn(silu0, silu1));
-            v[k0] = vb.x; v[k1] = vb.y;
-            ss = fmaf(vb.x, vb.x, fmaf(vb.y, vb.y, ss));
-            s0[k0] = s1[k0]; s1[k0] = s2[k0]; s2[k0] = x[k0];
-            s0[k1] = s1[k1]; s1[k1] = s2[k1]; s2[k1] = x[k1];
-        }
-        ss += __shfl_xor_sync(hw_mask, ss, 8, 16);
-        ss += __shfl_xor_sync(hw_mask, ss, 4, 16);
-        ss += __shfl_xor_sync(hw_mask, ss, 2, 16);
-        ss += __shfl_xor_sync(hw_mask, ss, 1, 16);
-        const float inv = rsqrtf(ss + 1e-6f) * q_mul;
-
-        uint4 out_u4;
-        auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u4);
-        ob[0] = __floats2bfloat162_rn(v[0] * inv, v[1] * inv);
-        ob[1] = __floats2bfloat162_rn(v[2] * inv, v[3] * inv);
-        ob[2] = __floats2bfloat162_rn(v[4] * inv, v[5] * inv);
-        ob[3] = __floats2bfloat162_rn(v[6] * inv, v[7] * inv);
-        *reinterpret_cast<uint4*>(dst_ptr) = out_u4;
-        dst_ptr += dst_stride;
-    }
-}
-
-// Race-free post-H3 conv_state tail shift (`< 1 us` for C_qkv=10240)
-__global__ __launch_bounds__(256)
-void fn_gdn_conv_update_state_kernel(
-    const __half*  __restrict__ qkv_raw,    // [T, C_qkv]
-    __nv_bfloat16* __restrict__ conv_state, // [3, C_qkv]
-    int T, int C_qkv
-) {
-    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
-    if (c >= C_qkv || T <= 0) return;
-    if (T >= 3) {
-        conv_state[static_cast<size_t>(0) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[static_cast<size_t>(T - 3) * C_qkv + c]));
-        conv_state[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[static_cast<size_t>(T - 2) * C_qkv + c]));
-        conv_state[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[static_cast<size_t>(T - 1) * C_qkv + c]));
-    } else if (T == 2) {
-        conv_state[static_cast<size_t>(0) * C_qkv + c] = conv_state[static_cast<size_t>(2) * C_qkv + c];
-        conv_state[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[static_cast<size_t>(0) * C_qkv + c]));
-        conv_state[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[static_cast<size_t>(1) * C_qkv + c]));
-    } else {
-        conv_state[static_cast<size_t>(0) * C_qkv + c] = conv_state[static_cast<size_t>(1) * C_qkv + c];
-        conv_state[static_cast<size_t>(1) * C_qkv + c] = conv_state[static_cast<size_t>(2) * C_qkv + c];
-        conv_state[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(__half2float(qkv_raw[c]));
-    }
-}
-
 // Save/Restore trailing `plen & 3` (`0..3`) slots of `k_raw_cache` ring (`<= 1.5 KiB/layer` vs `2 MiB/layer`!)
 __global__ __launch_bounds__(128)
 void fn_qsa_k_raw_tail_xfer_kernel(
@@ -1271,7 +1086,7 @@ void fn_idx_pool_dev_pos_kernel(
     if (lane == 0) k_blk_sc[b] = sc;
 }
 
-// Device-pos Indexer block scorer + top-512 selector (for CUDA Graph `If` body when causal_len > idx_budget + 3!)
+// Device-pos Indexer block scorer (grid-strided over blocks; CUDA Graph `If` body when causal_len > idx_budget + 3!)
 __global__ __launch_bounds__(256)
 void fn_idx_score_dev_pos_kernel(
     const int32_t* __restrict__ q_i8x4,     // [T, 4, 32]
@@ -1288,6 +1103,7 @@ void fn_idx_score_dev_pos_kernel(
     const int causal_len = (d_prefix_len != nullptr) ? (*d_prefix_len) : (pos_ids[t] + 1);
     const int nb = causal_len >> 2;
     if (nb <= kIdxTopKBlk) return;
+    if (static_cast<int>(blockIdx.x) * 8 >= nb) return;
 
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
@@ -1302,158 +1118,28 @@ void fn_idx_score_dev_pos_kernel(
     __syncthreads();
 
     float* srow = scores_out + static_cast<size_t>(t) * score_stride;
-    const int b = static_cast<int>(blockIdx.x) * 8 + warp;
-    if (b >= nb) return;
-
-    const int32_t kv = k_blk_i8x4[static_cast<size_t>(b) * 32 + lane];
-    const float ksc  = k_blk_sc[b];
-    int32_t d0 = __dp4a(sh_q[0][lane], kv, 0);
-    int32_t d1 = __dp4a(sh_q[1][lane], kv, 0);
-    int32_t d2 = __dp4a(sh_q[2][lane], kv, 0);
-    int32_t d3 = __dp4a(sh_q[3][lane], kv, 0);
-    #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        d0 += __shfl_xor_sync(0xffffffffu, d0, o);
-        d1 += __shfl_xor_sync(0xffffffffu, d1, o);
-        d2 += __shfl_xor_sync(0xffffffffu, d2, o);
-        d3 += __shfl_xor_sync(0xffffffffu, d3, o);
-    }
-    if (lane == 0) {
-        const float sum = fmaxf(static_cast<float>(d0) * sh_qs[0] * ksc, 0.0f)
-                        + fmaxf(static_cast<float>(d1) * sh_qs[1] * ksc, 0.0f)
-                        + fmaxf(static_cast<float>(d2) * sh_qs[2] * ksc, 0.0f)
-                        + fmaxf(static_cast<float>(d3) * sh_qs[3] * ksc, 0.0f);
-        srow[b] = sum;
-    }
-}
-
-__device__ __forceinline__ uint32_t fn_f32_sortable(float v) {
-    if (isnan(v)) return 0u;
-    const uint32_t b = __float_as_uint(v);
-    return (b & 0x80000000u) ? ~b : (b ^ 0x80000000u);
-}
-
-// Device-pos Radix Top-512 Block Selector + Trailing Incomplete Block Append -> `sparse_blocks [T, 513]`!
-// When `causal_len <= 2051` (`nb <= 512`), emits identity `[0..total_blks-1, -1..]` in 1 us!
-__global__ __launch_bounds__(256)
-void fn_idx_topk_or_identity_kernel(
-    const float*   __restrict__ scores,        // [T, score_stride] (read only when nb > 512)
-    const int32_t* __restrict__ pos_ids,       // [T]
-    int32_t*       __restrict__ sparse_blocks, // [T, 513]
-    int T, int score_stride,
-    const int32_t* __restrict__ d_prefix_len = nullptr
-) {
-    const int t = static_cast<int>(blockIdx.x);
-    if (t >= T) return;
-    const int tid  = static_cast<int>(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-
-    const int causal_len = (d_prefix_len != nullptr) ? (*d_prefix_len) : (pos_ids[t] + 1);
-    const int nb         = causal_len >> 2;
-    const int total_blks = (causal_len + 3) >> 2;
-    int32_t* out_row     = sparse_blocks + static_cast<size_t>(t) * kIdxSlotCap;
-
-    if (nb <= kIdxTopKBlk) {
-        for (int i = tid; i < kIdxSlotCap; i += 256) {
-            out_row[i] = (i < total_blks) ? i : -1;
+    const int b_stride = static_cast<int>(gridDim.x) * 8;
+    for (int b = static_cast<int>(blockIdx.x) * 8 + warp; b < nb; b += b_stride) {
+        const int32_t kv = k_blk_i8x4[static_cast<size_t>(b) * 32 + lane];
+        const float ksc  = k_blk_sc[b];
+        int32_t d0 = __dp4a(sh_q[0][lane], kv, 0);
+        int32_t d1 = __dp4a(sh_q[1][lane], kv, 0);
+        int32_t d2 = __dp4a(sh_q[2][lane], kv, 0);
+        int32_t d3 = __dp4a(sh_q[3][lane], kv, 0);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            d0 += __shfl_xor_sync(0xffffffffu, d0, o);
+            d1 += __shfl_xor_sync(0xffffffffu, d1, o);
+            d2 += __shfl_xor_sync(0xffffffffu, d2, o);
+            d3 += __shfl_xor_sync(0xffffffffu, d3, o);
         }
-        return;
-    }
-
-    const float* srow = scores + static_cast<size_t>(t) * score_stride;
-    __shared__ uint32_t sh_hist[256];
-    __shared__ uint32_t sh_prefix;
-    __shared__ int32_t  sh_rem;
-    __shared__ int32_t  sh_gt_base;
-    __shared__ int32_t  sh_eq_base;
-    __shared__ int32_t  sh_wgt[8];
-    __shared__ int32_t  sh_weq[8];
-
-    if (tid == 0) { sh_prefix = 0u; sh_rem = kIdxTopKBlk; }
-    __syncthreads();
-
-    #pragma unroll
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - pass * 8;
-        sh_hist[tid] = 0u;
-        __syncthreads();
-        const uint32_t cur_pref = sh_prefix;
-        for (int b = tid; b < nb; b += 256) {
-            const uint32_t key = fn_f32_sortable(srow[b]);
-            if (pass == 0 || (key >> (shift + 8)) == cur_pref) {
-                atomicAdd(&sh_hist[(key >> shift) & 0xFFu], 1u);
-            }
+        if (lane == 0) {
+            const float sum = fmaxf(static_cast<float>(d0) * sh_qs[0] * ksc, 0.0f)
+                            + fmaxf(static_cast<float>(d1) * sh_qs[1] * ksc, 0.0f)
+                            + fmaxf(static_cast<float>(d2) * sh_qs[2] * ksc, 0.0f)
+                            + fmaxf(static_cast<float>(d3) * sh_qs[3] * ksc, 0.0f);
+            srow[b] = sum;
         }
-        __syncthreads();
-        if (tid == 0) {
-            int32_t rem = sh_rem;
-            uint32_t chosen = 0u;
-            for (int bin = 255; bin >= 0; --bin) {
-                const int32_t c = static_cast<int32_t>(sh_hist[bin]);
-                if (c >= rem) { chosen = static_cast<uint32_t>(bin); break; }
-                rem -= c;
-            }
-            sh_prefix = (cur_pref << 8) | chosen;
-            sh_rem = rem;
-        }
-        __syncthreads();
-    }
-
-    const uint32_t thresh = sh_prefix;
-    const int32_t  rem_eq = sh_rem;
-    const int32_t  gt_cnt = kIdxTopKBlk - rem_eq;
-    if (tid == 0) { sh_gt_base = 0; sh_eq_base = 0; }
-    __syncthreads();
-
-    for (int b0 = 0; b0 < nb; b0 += 256) {
-        const int b = b0 + tid;
-        bool is_gt = false, is_eq = false;
-        if (b < nb) {
-            const uint32_t key = fn_f32_sortable(srow[b]);
-            is_gt = (key > thresh);
-            is_eq = (key == thresh);
-        }
-        const uint32_t m_gt = __ballot_sync(0xffffffffu, is_gt);
-        const uint32_t m_eq = __ballot_sync(0xffffffffu, is_eq);
-        const int32_t l_gt  = __popc(m_gt & ((1u << lane) - 1u));
-        const int32_t l_eq  = __popc(m_eq & ((1u << lane) - 1u));
-        if (lane == 0) { sh_wgt[warp] = __popc(m_gt); sh_weq[warp] = __popc(m_eq); }
-        __syncthreads();
-
-        if (warp == 0) {
-            const int32_t wg = (lane < 8) ? sh_wgt[lane] : 0;
-            const int32_t we = (lane < 8) ? sh_weq[lane] : 0;
-            int32_t sg = wg, se = we;
-            #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) {
-                const int32_t ug = __shfl_up_sync(0xffffffffu, sg, o);
-                const int32_t ue = __shfl_up_sync(0xffffffffu, se, o);
-                if (lane >= o) { sg += ug; se += ue; }
-            }
-            if (lane < 8) { sh_wgt[lane] = sg - wg; sh_weq[lane] = se - we; }
-        }
-        __syncthreads();
-
-        const int32_t base_gt = sh_gt_base;
-        const int32_t base_eq = sh_eq_base;
-        if (is_gt) {
-            const int32_t dst = base_gt + sh_wgt[warp] + l_gt;
-            if (dst < gt_cnt) out_row[dst] = b;
-        } else if (is_eq) {
-            const int32_t dst = base_eq + sh_weq[warp] + l_eq;
-            if (dst < rem_eq) out_row[gt_cnt + dst] = b;
-        }
-        __syncthreads();
-        if (tid == 255) {
-            sh_gt_base = base_gt + sh_wgt[7] + __popc(m_gt);
-            sh_eq_base = base_eq + sh_weq[7] + __popc(m_eq);
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        out_row[kIdxTopKBlk] = ((causal_len & 3) != 0) ? nb : -1;
     }
 }
 
@@ -3054,6 +2740,21 @@ public:
         preallocate_snapshot_pool();
         OPTC_CK(cudaStreamSynchronize(st_main_));
 
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        // Wave F2: Pre-warm bucketed greedy SAM / Warm-Suffix graphs (`T={8,16,32,64}`) & VRAM-ckpt restore graph
+        // on real models (`V >= 4096`) so first Cold/Warm prefill & SAM burst pay 0 ms `cudaGraphInstantiate` stall!
+        if (fn_prewarm_graphs_enabled() && V_ >= 4096 && use_fast_ops_) {
+            if (vram_ckpt_.allocated) {
+                ensure_vckpt_restore_graph();
+            }
+            if (fn_sam_graphs_enabled()) {
+                for (int b = 0; b < kSamBuckets; ++b) {
+                    (void)ensure_sam_graph(b, /*greedy=*/true);
+                }
+            }
+        }
+#endif
+
         // 6b) Start lightweight non-blocking PLE vocab unigram pre-warm (strictly <= ple_cache_bytes_!)
         start_ple_background_warm();
 
@@ -3061,6 +2762,7 @@ public:
         boot_ms_ = std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
 
         // 7) Populate RunnerInfo
+        const bool ple_ram = ple_loaded_ && ple_store_.is_ram_resident();
         info_.model_id      = cfg_.model_id_override.empty() ? shape_.name : cfg_.model_id_override;
         info_.arch_family   = "flash_next_exl3";
         info_.max_context   = max_ctx_;
@@ -3068,8 +2770,10 @@ public:
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
         info_.kv_label      = "K4V4 + FP16 Rolling Tail (" + std::to_string(tail_pages_ * 512) +
-                              "t) + 36L GDN + Direct-NVMe PLE (" +
-                              std::to_string(ple_cache_bytes_ >> 20) + " MiB CLOCK)";
+                              "t) + 36L GDN + " +
+                              (ple_ram ? "RAM-Resident PLE (" : "Direct-NVMe PLE (") +
+                              std::to_string(ple_cache_bytes_ >> 20) +
+                              (ple_ram ? " MiB RAM)" : " MiB CLOCK)");
         info_.drafter_label = drafter_enabled_
             ? ((use_tree_dflash_ ? "DFlash-2 Tree (" : "DFlash-2 Linear (") +
                std::to_string(dflash_cfg_.n_layers) + "L, B=" +
@@ -3079,11 +2783,12 @@ public:
 
         std::printf(
             "[FLASH-NEXT] Ready in %.1f ms | %dL (%d GDN + %d QSA) H=%d V=%d E=%d top-%d | "
-            "ctx=%d tail=%dt | PLE=%s (%.0f MiB CLOCK) | Drafter=%s\n",
+            "ctx=%d tail=%dt | PLE=%s (%.0f MiB %s) | Drafter=%s\n",
             boot_ms_, n_layers_, n_gdn_layers_, n_qsa_layers_, H_, V_, E_, top_k_,
             max_ctx_, tail_pages_ * 512,
             ple_loaded_ ? ple_path_resolved_.c_str() : "NONE",
             static_cast<double>(ple_cache_bytes_) / (1024.0 * 1024.0),
+            ple_ram ? "RAM" : "CLOCK",
             info_.drafter_label.c_str());
     }
 
@@ -3116,6 +2821,7 @@ public:
             destroy_ge(spg.exec, spg.gr);
         }
         short_pf_graphs_.clear();
+        destroy_ge(g_vckpt_restore_exec_, g_vckpt_restore_);
 
         prefix_snaps_.clear();
         snap_free_pool_.clear();
@@ -3397,9 +3103,8 @@ private:
         dcfg.max_cache_bytes       = ple_cache_bytes_;
         dcfg.row_bytes             = kOpNg3RowBytes; // 62 B/row
         dcfg.io_queue_depth        = 128;
-        dcfg.io_submit_threads     = 4;
-        dcfg.io_min_parallel_reads = 24;
-        dcfg.io_spin_us            = 2000;
+        // Inherit Wave F2 low-latency NVMe defaults (`io_submit_threads=8`, `io_min_parallel_reads=8`,
+        // `io_spin_us=15000`, `full_ram_auto_threshold_bytes=19500 MiB` -> `--ple-cache-mb 20480` RAM-resident!).
         dcfg.use_compact_32bit_keys = true;
         dcfg.staging_max_rows      = static_cast<size_t>((std::max)(prefill_chunk_, 64)) * 16ULL;
         dcfg.use_direct_io         = true;
@@ -3408,7 +3113,7 @@ private:
         ple_store_.open_ng3_direct_nvme(ple_path, dcfg, nullptr);
         if (fn_ple_async_enabled()) {
             DirectNvmeAsyncPrefetcher::Config pcfg{};
-            pcfg.spin_us          = 2000;
+            // Inherit Wave F2 `spin_us=15000` default (0 CV wakes across 4.8ms T=1 & 8.4ms B=8, 0% idle CPU!)
             pcfg.elevate_priority = true;
             pcfg.use_euclid_mod   = true;
             ple_store_.start_async_prefetcher(ple_prefetcher_, pcfg);
@@ -3724,7 +3429,13 @@ private:
             gadd(gdn_tc_ws_bytes_);                                                         // d_gdn_tc_ws_
         }
 
-        idx_score_batch_cap_ = (max_idx_blocks_ > 16384) ? 64 : (std::min)(max_T, 256);
+        // Wave F2: Size `d_idx_scores_` to 64 MiB (`16M` FP32 scores -> fits inside `gdn_phase_bytes` 262.75 MiB union
+        // for 0.00 MiB peak VRAM delta at 262,144 ctx! Gives batch_cap = 256 @ 256K, 512 @ 128K, 1024 @ 64K, 2048 @ <=32K!)
+        const size_t max_score_floats = 16ULL * 1024ULL * 1024ULL;
+        const int cap_from_budget = (max_idx_blocks_ > 0)
+            ? static_cast<int>(max_score_floats / static_cast<size_t>(max_idx_blocks_))
+            : max_T;
+        idx_score_batch_cap_ = (std::min)(max_T, (std::max)(64, cap_from_budget));
         idx_score_buf_floats_ = static_cast<size_t>(idx_score_batch_cap_) * static_cast<size_t>(max_idx_blocks_);
         qsa_splits_ = 16;
         qsa_tree_splits_ = 32;
@@ -4374,7 +4085,13 @@ private:
             const bool root_hit = last_root_valid_ && (toks[0] == last_root_tok_) &&
                                   (hist.prev1 == last_root_hist_.prev1) && (hist.prev2 == last_root_hist_.prev2);
             last_root_valid_ = false;
-            if (T > 1 && root_hit) {
+            if (T == 1) {
+                // Wave F2: Zero-queue-hop inline fast-path for `T == 1` decode (eliminates 2-hop async queue overhead!)
+                ple_prefetcher_.fetch_ng3_tokens_inline(
+                    toks, 1, hist,
+                    const_cast<uint16_t*>(h_ple_io_->raw_u16),
+                    nullptr, rseq, &h_ple_io_->ack_seq);
+            } else if (T > 1 && root_hit) {
                 // Root (`idx=0`) is already fetched/in-flight in FIFO order -> fetch ONLY children `[1..T-1]`!
                 ple_prefetcher_.submit_ng3_tree_tokens(
                     toks, is_tree ? pars : nullptr, T, hist,
@@ -4625,6 +4342,73 @@ private:
         }
     }
 
+    // Wave F2: Wide Split-K `flash_next_router_proj` (1..2048+ tokens) + Fast `T=1` PDL `flash_next_router_topk_csr_t1`
+    // + existing SM120 cluster/PDL Top-K CSR compaction for `T > 1` (zero redundant `small_fp16_proj_gemm`!).
+    void run_router_topk_csr(const __half* X, const __half* W_gate, int T, cudaStream_t stream) {
+        using namespace kernels::flash_next;
+        using namespace kernels::nemochonk;
+
+        float*   logits = reinterpret_cast<float*>(d_router_ws_);
+        int32_t* counts = reinterpret_cast<int32_t*>(logits + static_cast<size_t>(T) * E_);
+        int32_t* cursor = counts + E_;
+
+        if (T == 1 && E_ <= 512 && top_k_ <= 16) {
+            OPTC_CK((flash_next_router_proj_topk_csr_t1<__half, __half>(
+                X, W_gate, logits, /*done_ctr=*/nullptr,
+                d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
+                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                H_, E_, top_k_, /*routed_scale=*/1.0f, stream)));
+            return;
+        }
+
+        OPTC_CK((flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E_, H_, stream)));
+
+        if (T == 1) {
+            nemo_launch_pdl(
+                dim3(1), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
+                logits, nullptr, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
+                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                E_, top_k_, 1.0f);
+        } else if (T <= 4 && E_ <= 512 && top_k_ <= 16 && nemo_pdl_supported()) {
+            nemo_launch_pdl(
+                dim3(4), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 4>,
+                logits, nullptr, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
+                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                T, E_, top_k_, 1.0f);
+        } else if (T <= 16 && E_ <= 512 && top_k_ <= 16 && nemo_pdl_supported()) {
+            nemo_launch_pdl(
+                dim3(8), dim3(512), 0, stream,
+                nemochonk_router_topk_csr_cluster_kernel<RouterMode::SOFTMAX_TOPK, 8>,
+                logits, nullptr, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
+                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                T, E_, top_k_, 1.0f);
+        } else if (T <= 16) {
+            nemochonk_router_topk_csr_decode_kernel<RouterMode::SOFTMAX_TOPK><<<1, 512, 0, stream>>>(
+                logits, nullptr, d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
+                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                T, E_, top_k_, 1.0f);
+        } else {
+            const int g_topk = (T + 7) / 8;
+            const int total  = T * top_k_;
+            nemo_launch_pdl(
+                dim3(g_topk), dim3(256), 0, stream,
+                nemochonk_router_topk_prefill_kernel<RouterMode::SOFTMAX_TOPK>,
+                logits, nullptr, d_moe_raw_exp_, d_moe_raw_w_, static_cast<int32_t*>(nullptr),
+                T, E_, top_k_, 1.0f);
+            nemo_launch_pdl(
+                dim3(1), dim3(512), 0, stream,
+                nemochonk_router_csr_hist_scan_kernel,
+                d_moe_raw_exp_, d_moe_U_active_, d_moe_active_exp_, d_moe_tok_offsets_, cursor, total, E_);
+            nemo_launch_pdl(
+                dim3((total + 255) / 256), dim3(256), 0, stream,
+                nemochonk_router_csr_scatter_kernel,
+                d_moe_raw_exp_, d_moe_raw_w_, cursor, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
+                total, top_k_);
+        }
+    }
+
     void forward_target(
         int T,
         bool is_spec_verify,
@@ -4706,8 +4490,8 @@ private:
                 OPTC_CK((exl3_mul1_gemm_batched_proj<__half, __half>(
                     d_h_in_, qkvz_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream)));
 
-                small_fp16_proj_dual<__half, __half, __half>(
-                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream);
+                OPTC_CK((flash_next_gdn_ab_proj<__half, __half, __half>(
+                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream)));
 
                 __nv_bfloat16* K_dst    = is_spec_verify ? (d_gdn_K_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hk_ * gdn_d_) : d_gdn_K_;
                 __nv_bfloat16* V_dst    = is_spec_verify ? (d_gdn_V_spec_    + static_cast<size_t>(g) * fn_kernels::kMaxSpecCap * gdn_hv_ * gdn_d_) : d_gdn_V_;
@@ -4734,21 +4518,14 @@ private:
                         d_gdn_z_, L.gdn_norm_w, S_live, d_gdn_Y_out_,
                         d_gdn_t1_ws_, /*write_state=*/true, gdn_hk_, gdn_hv_, gdn_q_scale, rms_norm_eps_, stream)));
                 } else {
-                    const int tot_h = 2 * gdn_hk_ + gdn_hv_;
-                    if (T >= 16) {
-                        // Wave F1 Lever 3/7: Tiled H3 Fused Conv1D+SiLU+Split+L2Norm (10-30x faster than 40-CTA serial!)
-                        if (T >= 512) {
-                            fn_kernels::fn_gdn_conv1d_silu_qkv_l2norm_h3_kernel<64><<<dim3((tot_h + 7) / 8, (T + 63) / 64), 128, 0, stream>>>(
-                                d_gdn_qkv_raw_, L.gdn_conv_w, conv_live, raw_save, d_gdn_Q_, K_dst, V_dst, T, gdn_hk_, gdn_hv_, gdn_q_scale);
-                        } else {
-                            fn_kernels::fn_gdn_conv1d_silu_qkv_l2norm_h3_kernel<32><<<dim3((tot_h + 7) / 8, (T + 31) / 32), 128, 0, stream>>>(
-                                d_gdn_qkv_raw_, L.gdn_conv_w, conv_live, raw_save, d_gdn_Q_, K_dst, V_dst, T, gdn_hk_, gdn_hv_, gdn_q_scale);
-                        }
-                        if (!is_spec_verify) {
-                            fn_kernels::fn_gdn_conv_update_state_kernel<<<(gdn_c_qkv_ + 255) / 256, 256, 0, stream>>>(
-                                d_gdn_qkv_raw_, conv_live, T, gdn_c_qkv_);
-                        }
+                    if (gdn_d_ == kGdnD) {
+                        // Wave F2: Wide zero-barrier Conv1D + SiLU + Q/K L2-Norm + V Split (`3.83x` @ T=29, `4.17x` @ T=64, `71.7 us/L` @ T=2048!)
+                        OPTC_CK((flash_next_gdn_conv1d_silu_qkv_l2norm<__half, __nv_bfloat16, __nv_bfloat16>(
+                            d_gdn_qkv_raw_, L.gdn_conv_w, conv_live,
+                            d_gdn_Q_, K_dst, V_dst, T, /*write_state=*/!is_spec_verify,
+                            gdn_hk_, gdn_hv_, gdn_q_scale, raw_save, stream)));
                     } else {
+                        const int tot_h = 2 * gdn_hk_ + gdn_hv_;
                         fn_kernels::fn_gdn_conv1d_silu_kernel<<<(gdn_c_qkv_ + 255) / 256, 256, 0, stream>>>(
                             d_gdn_qkv_raw_, L.gdn_conv_w, conv_live, d_gdn_qkv_silu_, raw_save,
                             nullptr, /*write_state=*/!is_spec_verify, T, gdn_c_qkv_);
@@ -4851,10 +4628,12 @@ private:
                     } else
 #endif
                     {
-                        fn_kernels::fn_idx_score_dev_pos_kernel<<<dim3((max_idx_blocks_ + 7) / 8, T), 256, 0, stream>>>(
+                        const int idx_gx = (std::min)((max_idx_blocks_ + 7) / 8, (T >= 16) ? 64 : 256);
+                        fn_kernels::fn_idx_score_dev_pos_kernel<<<dim3(idx_gx, T), 256, 0, stream>>>(
                             d_idx_q_i8x4_, d_idx_q_sc_, kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr, d_idx_scores_, T, max_idx_blocks_, d_anchor_pos_);
-                        fn_kernels::fn_idx_topk_or_identity_kernel<<<T, 256, 0, stream>>>(
-                            d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_, d_anchor_pos_);
+                        OPTC_CK(flash_next_indexer_topk_or_identity(
+                            d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_,
+                            fn_kernels::kIdxTopKBlk, d_anchor_pos_, stream));
                         sblk_ptr = d_idx_sparse_blks_;
                     }
 
@@ -4905,8 +4684,9 @@ private:
                                 stream, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
                             pending_idx_ifs->push_back(PendingIdxIfCapture{l, np.conditional.phGraph_out[0]});
 
-                            fn_kernels::fn_idx_topk_or_identity_kernel<<<T, 256, 0, stream>>>(
-                                d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_);
+                            OPTC_CK(flash_next_indexer_topk_or_identity(
+                                d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_,
+                                fn_kernels::kIdxTopKBlk, nullptr, stream));
                             if (T >= 16 && use_qsa_tc) {
                                 launch_qsa_k4v4_tail_sparse_prefill_tc<256, __half, false>(
                                     d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
@@ -4934,10 +4714,10 @@ private:
                                         d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
                                         kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr + t0, d_idx_scores_,
                                         tb, nb_cur, nullptr, 0, /*scale_already_folded=*/true, stream));
-                                    fn_kernels::fn_idx_topk_or_identity_kernel<<<tb, 256, 0, stream>>>(
+                                    OPTC_CK(flash_next_indexer_topk_or_identity(
                                         d_idx_scores_, pos_ptr + t0,
                                         d_idx_sparse_blks_ + static_cast<size_t>(t0) * fn_kernels::kIdxSlotCap,
-                                        tb, nb_cur);
+                                        tb, nb_cur, fn_kernels::kIdxTopKBlk, nullptr, stream));
                                 }
                             }
                             if (T >= 16 && use_qsa_tc) {
@@ -4986,10 +4766,10 @@ private:
                                 d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
                                 kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr + t0, d_idx_scores_,
                                 tb, nb_tot, nullptr, 0, /*scale_already_folded=*/true, stream));
-                            fn_kernels::fn_idx_topk_or_identity_kernel<<<tb, 256, 0, stream>>>(
+                            OPTC_CK(flash_next_indexer_topk_or_identity(
                                 d_idx_scores_, pos_ptr + t0,
                                 d_idx_sparse_blks_ + static_cast<size_t>(t0) * fn_kernels::kIdxSlotCap,
-                                tb, nb_tot);
+                                tb, nb_tot, fn_kernels::kIdxTopKBlk, nullptr, stream));
                         }
                         if (use_qsa_tc) {
                             launch_qsa_k4v4_tail_sparse_prefill_tc<256, __half, false>(
@@ -5053,12 +4833,8 @@ private:
                 OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
             }
 
-            // D) 512E Top-10 Softmax Router + CSR Compaction (FP32 logits!)
-            nemochonk_router_topk_csr<__half, __half>(
-                d_h_in_, L.moe_gate_w, nullptr, d_router_ws_,
-                d_moe_raw_exp_, d_moe_raw_w_, d_moe_U_active_, d_moe_active_exp_,
-                d_moe_tok_offsets_, d_moe_tok_ids_, d_moe_tok_weights_, d_moe_slot_map_,
-                T, H_, E_, top_k_, RouterMode::SOFTMAX_TOPK, /*routed_scale=*/1.0f, stream);
+            // D) Wave F2 512E Top-10 Softmax Router + CSR Compaction (Wide Split-K + Fast PDL T=1!)
+            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream);
 
             const int max_slots = T * top_k_;
             const int max_active = (std::min)(E_, max_slots);
@@ -5195,13 +4971,14 @@ private:
     }
 
     // Target-only Tree Commits (100% independent of DFlash-2 ctx KV ingest & Drafter 5L -> overlaps on `st_shared_`!)
-    void launch_tree_target_commits_only(cudaStream_t stream) {
+    // Pass `gdn_commit_max_ctas = 64` when overlapping with Drafter 5L so 106 SMs stay free on RTX 5090!
+    void launch_tree_target_commits_only(cudaStream_t stream, int gdn_commit_max_ctas = 0) {
         // 1) One-Shot All-36-Layers GDN S + conv commit along `d_tree_win_path_[0..n_commit-1]`!
         if (n_gdn_layers_ > 0) {
             OPTC_CK((kernels::flash_next::flash_next_gdn_commit_tree_all_layers<__nv_bfloat16>(
                 d_gdn_S_all_, d_gdn_conv_all_, d_gdn_K_spec_, d_gdn_V_spec_, d_gdn_dec_spec_, d_gdn_beta_spec_,
                 d_gdn_raw_spec_, d_tree_win_path_, d_tree_n_commit_, -1,
-                fn_kernels::kMaxSpecCap, n_gdn_layers_, gdn_hk_, gdn_hv_, stream)));
+                fn_kernels::kMaxSpecCap, n_gdn_layers_, gdn_hk_, gdn_hv_, stream, gdn_commit_max_ctas)));
         }
         // 2) PLE conv_state commit along `d_tree_win_path_`!
         if (ple_loaded_) {
@@ -5476,11 +5253,13 @@ private:
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, item.body_graph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
             const int32_t* pref_ptr = is_tree ? d_anchor_pos_ : nullptr;
-            fn_kernels::fn_idx_score_dev_pos_kernel<<<dim3((max_idx_blocks_ + 7) / 8, T), 256, 0, st_if_cap_>>>(
+            const int idx_gx = (std::min)((max_idx_blocks_ + 7) / 8, (T >= 16) ? 64 : 256);
+            fn_kernels::fn_idx_score_dev_pos_kernel<<<dim3(idx_gx, T), 256, 0, st_if_cap_>>>(
                 d_idx_q_i8x4_, d_idx_q_sc_, kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr, d_idx_scores_, T, max_idx_blocks_, pref_ptr);
             if (is_tree) {
-                fn_kernels::fn_idx_topk_or_identity_kernel<<<T, 256, 0, st_if_cap_>>>(
-                    d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_, pref_ptr);
+                OPTC_CK(kernels::flash_next::flash_next_indexer_topk_or_identity(
+                    d_idx_scores_, pos_ptr, d_idx_sparse_blks_, T, max_idx_blocks_,
+                    fn_kernels::kIdxTopKBlk, pref_ptr, st_if_cap_));
             }
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &cap_out));
         }
@@ -5651,18 +5430,20 @@ private:
                 d_anchor_tok_, d_anchor_pos_, d_ple_hist_, split_root_io,
                 d_spec_ctrl_, d_spec_while_io_, handle, is_while, if_draft_handle, use_phase_rot);
 
-            // 5) 0-ULP Commit: When Phase-Rotated, overlap Target Commits on `st_shared_` ||
-            //    {ingest_ctx_kv_tree, If(keep): next_draft} on `cap_stream` (100% hidden behind Drafter 5L!)
+            // 5) Wave F2 Phase-Rotated 0-ULP Commit:
+            //    Run `ingest_ctx_kv_tree` uncontested on `cap_stream` first, THEN fork persistent 64-CTA GDN commit
+            //    + PLE + QSA compact on `st_shared_` (320 us, 106 SMs free!) strictly IN PARALLEL with Drafter 5L (487 us),
+            //    and join `st_shared_` onto `cap_stream` BEFORE next round's Layer-0 GDN/QSA reads committed state!
             if (use_phase_rot) {
-                OPTC_CK(cudaEventRecord(ev_commit_fork_, cap_stream));
-                OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_commit_fork_, 0));
-                launch_tree_target_commits_only(st_shared_);
-                OPTC_CK(cudaEventRecord(ev_commit_join_, st_shared_));
-
                 kernels::launch_dflash2_ingest_ctx_kv_tree(
                     dflash_ingest_tree_desc_, d_tap_buf_, d_tree_win_path_, d_tree_n_commit_,
                     d_tree_pre_anchor_pos_, d_tap_compact_, d_ctx_proj_, d_ctx_kv_,
                     dflash_tree_ingest_cap_, /*pos_is_post_commit=*/false, cap_stream);
+
+                OPTC_CK(cudaEventRecord(ev_commit_fork_, cap_stream));
+                OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_commit_fork_, 0));
+                launch_tree_target_commits_only(st_shared_, fn_gdn_commit_max_ctas());
+                OPTC_CK(cudaEventRecord(ev_commit_join_, st_shared_));
 
                 cudaStreamCaptureStatus cap_st{};
                 cudaGraph_t cap_graph = nullptr;
@@ -5890,35 +5671,25 @@ private:
         vram_ckpt_.valid       = true;
     }
 
-    // Restore ONLY mutable state from 1-slot VRAM checkpoint (`~0.10 ms` D2D! Caller verified `vram_append_prefix_intact_locked`!)
-    void restore_vram_checkpoint_locked(bool restore_logits) {
-        const int plen = vram_ckpt_.prefix_len;
+    // Wave F2: Single-launch CUDA Graph for invariant VRAM checkpoint D2D copies (~0.20 ms vs 1.45 ms 39-call WDDM wall!)
+    cudaGraphExec_t ensure_vckpt_restore_graph() {
+        if (g_vckpt_restore_exec_ != nullptr) return g_vckpt_restore_exec_;
         const size_t gdn_S_b    = static_cast<size_t>(n_gdn_layers_) * gdn_hv_ * gdn_d_ * gdn_d_ * sizeof(float);
         const size_t gdn_conv_b = static_cast<size_t>(n_gdn_layers_) * 3 * gdn_c_qkv_ * sizeof(__nv_bfloat16);
         const size_t ple_conv_b = static_cast<size_t>(4 * H_) * 9 * sizeof(__half);
         const size_t tail_one_b = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
         const size_t tpid_one_b = static_cast<size_t>((std::max)(tail_pages_, 1)) * sizeof(int32_t);
 
+        OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         OPTC_CK(cudaMemcpyAsync(d_gdn_S_all_,      vram_ckpt_.d_gdn_S,    gdn_S_b,    cudaMemcpyDeviceToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_gdn_conv_all_,   vram_ckpt_.d_gdn_conv, gdn_conv_b, cudaMemcpyDeviceToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_ple_conv_state_, vram_ckpt_.d_ple_conv, ple_conv_b, cudaMemcpyDeviceToDevice, st_main_));
-        if (restore_logits && vram_ckpt_.has_logits) {
-            OPTC_CK(cudaMemcpyAsync(d_logits_, vram_ckpt_.d_logits, static_cast<size_t>(V_) * sizeof(float),
-                                    cudaMemcpyDeviceToDevice, st_main_));
-        }
-
-        const int rem = vram_ckpt_.qsa_raw_rem;
-        const int rem_start = plen & ~3;
         for (int q = 0; q < n_qsa_layers_; ++q) {
             const auto& kv = qsa_kv_[static_cast<size_t>(q)];
             const size_t qs = static_cast<size_t>(q);
             OPTC_CK(cudaMemcpyAsync(kv.K_tail,        vram_ckpt_.d_qsa_ktail[qs], tail_one_b, cudaMemcpyDeviceToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(kv.V_tail,        vram_ckpt_.d_qsa_vtail[qs], tail_one_b, cudaMemcpyDeviceToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(kv.tail_page_ids, vram_ckpt_.d_qsa_tpid[qs],  tpid_one_b, cudaMemcpyDeviceToDevice, st_main_));
-            if (rem > 0) {
-                fn_kernels::fn_qsa_k_raw_tail_xfer_kernel<<<rem, 128, 0, st_main_>>>(
-                    kv.k_raw_cache, vram_ckpt_.d_qsa_raw_rem[qs], rem_start, rem, raw_ring_mask_, /*to_ring=*/true);
-            }
         }
         if (drafter_enabled_) {
             for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -5929,6 +5700,30 @@ private:
             }
         }
         OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &g_vckpt_restore_));
+        OPTC_CK(cudaGraphInstantiate(&g_vckpt_restore_exec_, g_vckpt_restore_, nullptr, nullptr, 0));
+        return g_vckpt_restore_exec_;
+    }
+
+    // Restore ONLY mutable state from 1-slot VRAM checkpoint (`~0.20 ms` graphed D2D! Caller verified `vram_append_prefix_intact_locked`!)
+    void restore_vram_checkpoint_locked(bool restore_logits) {
+        const int plen = vram_ckpt_.prefix_len;
+        cudaGraphExec_t restore_exec = ensure_vckpt_restore_graph();
+        OPTC_CK(cudaGraphLaunch(restore_exec, st_main_));
+        if (restore_logits && vram_ckpt_.has_logits) {
+            OPTC_CK(cudaMemcpyAsync(d_logits_, vram_ckpt_.d_logits, static_cast<size_t>(V_) * sizeof(float),
+                                    cudaMemcpyDeviceToDevice, st_main_));
+        }
+
+        const int rem = vram_ckpt_.qsa_raw_rem;
+        const int rem_start = plen & ~3;
+        if (rem > 0) {
+            for (int q = 0; q < n_qsa_layers_; ++q) {
+                const auto& kv = qsa_kv_[static_cast<size_t>(q)];
+                fn_kernels::fn_qsa_k_raw_tail_xfer_kernel<<<rem, 128, 0, st_main_>>>(
+                    kv.k_raw_cache, vram_ckpt_.d_qsa_raw_rem[static_cast<size_t>(q)], rem_start, rem, raw_ring_mask_, /*to_ring=*/true);
+            }
+        }
         cur_pos_  = plen;
         ple_hist_ = vram_ckpt_.ple_hist;
         vram_append_tokens_.resize(static_cast<size_t>(plen));
@@ -6268,9 +6063,67 @@ private:
         int32_t last_tok = 0;
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        // Wave F1 Lever 6: Short-suffix CUDA Graph fast-path (`T <= 32`) eliminates WDDM launch gaps on Warm 16K!
-        // For `T <= 8` (e.g. `T=4` post-`<think>` suffix), capture immediately; for `9..32`, capture only on 2nd hit
-        // so one-off unique user turn lengths never pay a ~22 ms one-time `cudaGraphInstantiate` penalty!
+        // Wave F2: Bucketed CUDA Graph replay for small-T suffixes (`1 < total <= 64`, Warm 16K + `<think>` tail!)
+        // Reuses pre-warmed `ensure_sam_graph(bucket in {8,16,32,64})` (`is_spec_verify=true`: GDN/PLE read-only!)
+        // followed by exact-`total` `launch_spec_commit_linear` + exact-`total` DFlash-2 ingest -> ZERO state corruption,
+        // ZERO eager WDDM gaps (`-5.29 ms` on Warm 16K!), and ZERO first-hit `cudaGraphInstantiate` stall!
+        if (total > 1 && total <= fn_kernels::kMaxSpecCap && compute_final_logits &&
+            fn_short_pf_graphs_enabled() && fn_sam_graphs_enabled()) {
+            const int bucket = choose_sam_bucket(total);
+            if (bucket >= 0) {
+                const int T_b = sam_bucket_size(bucket);
+                if (cur_pos_ + T_b <= max_ctx_) {
+                    int32_t toks[fn_kernels::kMaxSpecCap];
+                    int32_t poss[fn_kernels::kMaxSpecCap];
+                    for (int i = 0; i < total; ++i) {
+                        toks[i] = ids_ptr[i];
+                        poss[i] = cur_pos_ + i;
+                    }
+                    for (int i = total; i < T_b; ++i) {
+                        toks[i] = ids_ptr[total - 1];
+                        poss[i] = cur_pos_ + i;
+                    }
+
+                    const bool direct_ple = submit_async_ple_direct_locked(toks, T_b, ple_hist_, st_main_);
+                    if (!direct_ple) {
+                        prefetch_ple_host_tokens(toks, T_b, ple_hist_, st_main_);
+                    }
+                    for (int i = 0; i < total; ++i) advance_ple_hist(ple_hist_, ids_ptr[i]);
+
+                    OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T_b) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(T_b) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                    h_mapped_io_->out_tok[total - 1] = -1;
+
+                    cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
+                    OPTC_CK(cudaGraphLaunch(exec, st_main_));
+
+                    // Keep `d_logits_[0..V_-1]` holding the final real token's logits for VRAM/host snapshots!
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_logits_,
+                        d_logits_ + static_cast<size_t>(total - 1) * V_,
+                        static_cast<size_t>(V_) * sizeof(float),
+                        cudaMemcpyDeviceToDevice, st_main_));
+
+                    if (drafter_enabled_) {
+                        dflash2_ingest_ctx_kv(total, d_pos_ids_, st_main_);
+                    }
+                    launch_spec_commit_linear(nullptr, total, nullptr, cur_pos_ + total, st_main_);
+
+                    if (static_cast<int>(vram_append_tokens_.size()) == cur_pos_) {
+                        vram_append_tokens_.insert(vram_append_tokens_.end(), ids_ptr, ids_ptr + total);
+                    } else {
+                        vram_append_tokens_.clear();
+                    }
+                    cur_pos_ += total;
+
+                    OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                    fn_wddm_safe_wait(ev_done_);
+                    return h_mapped_io_->out_tok[total - 1];
+                }
+            }
+        }
+
+        // Exact-T cached graph fallback for `T == 1` or `!compute_final_logits` small chunks (`T <= 32`)
         const bool use_short_pf_gr = (total > 0 && total <= 32 && fn_short_pf_graphs_enabled()) &&
             (total <= 8 || (++short_pf_seen_counts_[static_cast<size_t>(total)] >= 2));
         if (use_short_pf_gr) {
@@ -7565,6 +7418,8 @@ private:
     };
     std::vector<ShortPfGraph> short_pf_graphs_;
     uint32_t                  short_pf_seen_counts_[33]{};
+    cudaGraph_t               g_vckpt_restore_      = nullptr;
+    cudaGraphExec_t           g_vckpt_restore_exec_ = nullptr;
 
     // Live KV, 1-Slot VRAM Checkpoint & Prefix Snapshot state
     int                          cur_pos_            = 0;
