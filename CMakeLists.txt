@@ -394,6 +394,8 @@ if(PHYLOTIC_BUILD_TESTS)
     phylotic_add_cuda_test(test_phase3_ple_nvme_cache tests/test_phase3_ple_nvme_cache.cu)
     phylotic_add_cuda_test(test_phase3_k4v4_fp16_tail tests/test_phase3_k4v4_fp16_tail.cu)
     phylotic_add_cuda_test(test_phase3_flash_next_ops tests/test_phase3_flash_next_ops.cu)
+    phylotic_add_cuda_test(test_muse_wave_m5_swa_tree tests/test_muse_wave_m5_swa_tree.cu)
+    phylotic_add_cuda_test(test_muse_wave_m5_global_tree tests/test_muse_wave_m5_global_tree.cu)
 
     # =========================================================================
     # L2 — Synthetic 4L Mini-Model Real-GPU Smoke Tests (Checks 1-11)
