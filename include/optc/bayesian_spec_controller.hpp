@@ -534,8 +534,13 @@ public:
         } else if (out.action == SpecActionKind::SAM_BURST) {
             auto& burst_bank = source_banks_[static_cast<int>(SpecSource::SAM_BURST)];
             update_bank(burst_bank);
+            if (acc < 4) {
+                ++sam_burst_consec_fails_;
+            } else {
+                sam_burst_consec_fails_ = 0;
+            }
             // Fast backoff on consecutive complete SAM_BURST misses (`acc == 0`) so genuine empirical
-            // failures drop below DRAFTER once `obs_steps >= sam_burst_backoff_min_obs`.
+            // failures drop below DRAFTER once `sam_burst_consec_fails_ >= sam_burst_backoff_min_obs`.
             if (acc == 0) {
                 burst_bank.pool_a *= 0.60;
                 burst_bank.pool_b += 2.0;
@@ -801,10 +806,9 @@ private:
             best.best_sam_burst_score = score;
             best.best_sam_burst_k     = k_burst;
 
-            const uint64_t burst_obs = source_banks_[static_cast<int>(SpecSource::SAM_BURST)].obs_steps;
-            const bool uncalibrated_burst =
-                (burst_obs < static_cast<uint64_t>((std::max)(0, cfg_.sam_burst_backoff_min_obs)));
-            if (k_burst > 0 && (uncalibrated_burst || score > non_sam_best_score)) {
+            const bool burst_not_failed_out =
+                (sam_burst_consec_fails_ < static_cast<uint64_t>((std::max)(1, cfg_.sam_burst_backoff_min_obs)));
+            if (k_burst > 0 && (burst_not_failed_out || score > non_sam_best_score)) {
                 best.action           = SpecActionKind::SAM_BURST;
                 best.width_k          = k_burst;
                 best.expected_tokens  = etok;
@@ -889,6 +893,7 @@ private:
     }
 
     void reset_sam_posteriors() noexcept {
+        sam_burst_consec_fails_ = 0;
         init_bank(source_banks_[static_cast<int>(SpecSource::SAM_SHORT)],
                   cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
         init_bank(source_banks_[static_cast<int>(SpecSource::SAM_BURST)],
@@ -943,6 +948,7 @@ private:
 
     uint64_t decision_steps_ = 0;
     uint64_t probe_count_    = 0;
+    uint64_t sam_burst_consec_fails_ = 0;
     int      next_probe_sign_ = +1;
 };
 
