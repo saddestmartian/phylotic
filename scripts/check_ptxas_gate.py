@@ -1020,9 +1020,16 @@ ptxas info    : Used 96 registers, used 1 barriers, 8 bytes cumulative stack siz
     n_fn_empty, _ = parse_sass_r_plus_ur("no functions here\n")
     assert n_fn_empty == 0, "Empty SASS must report 0 functions"
 
+    # 10) Verify --check-sass-list fails closed on an existing 0-line (or whitespace-only) file
+    with tempfile.TemporaryDirectory() as td_sass:
+        empty_sass_list = Path(td_sass) / "empty.objs.txt"
+        empty_sass_list.write_text("\n   \n", encoding="utf-8")
+        rc_empty = main(["--check-sass-list", str(empty_sass_list)])
+        assert rc_empty != 0, "Empty --check-sass-list file must fail closed!"
+
     print(
         f"[PASS] check_ptxas_gate.py --self-test OK "
-        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites / {len(expected_exact)} exact byte assertions + SASS [R+UR] checks)",
+        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites / {len(expected_exact)} exact byte assertions + SASS [R+UR] & empty-list checks)",
         flush=True,
     )
 
@@ -1093,15 +1100,25 @@ def main(argv: list[str] | None = None) -> int:
 
     sass_targets: list[Path] = list(args.check_sass)
     for list_path in args.check_sass_list:
+        did_action = True
         if not list_path.exists():
             print(f"[FAIL] SASS target list not found: {list_path}", file=sys.stderr, flush=True)
             failed = True
-            did_action = True
             continue
-        for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            p = line.strip()
-            if p:
-                sass_targets.append(Path(p))
+        entries = [
+            Path(line.strip())
+            for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if not entries:
+            print(
+                f"[FAIL] SASS target list is empty (0 targets; refusing silent skip): {list_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+            failed = True
+            continue
+        sass_targets.extend(entries)
 
     if sass_targets:
         ok, viols, stats = run_sass_r_plus_ur_check(sass_targets, cuobjdump=args.cuobjdump)
