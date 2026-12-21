@@ -4392,6 +4392,57 @@ __device__ __forceinline__ int ring_slot_of(int lp, int tail_pages) {
     return ((tail_pages & (tail_pages - 1)) == 0) ? (lp & (tail_pages - 1)) : (lp % tail_pages);
 }
 
+// Shared Q/K RMSNorm + optional Partial IMRoPE(N_ROT=64) across D/8 lanes (D in {128, 256})
+template <int D, int N_ROT>
+__device__ __forceinline__ void apply_qsa_rmsnorm_rope_vec8(
+    float (&v)[8],
+    const float* __restrict__ gamma,
+    int tid, int lane_d, int d0, int pos,
+    float rope_theta, float eps
+) {
+    constexpr int kLanesPerTok = D / 8;
+    const uint32_t lane_mask = (D == 256) ? 0xffffffffu
+                                          : (((tid & 31) < 16) ? 0x0000FFFFu : 0xFFFF0000u);
+    float ss = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
+    #pragma unroll
+    for (int o = kLanesPerTok >> 1; o > 0; o >>= 1) {
+        ss += __shfl_xor_sync(lane_mask, ss, o);
+    }
+    const float inv_rms = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
+    const float4 g0 = *reinterpret_cast<const float4*>(gamma + d0);
+    const float4 g1 = *reinterpret_cast<const float4*>(gamma + d0 + 4);
+    v[0] *= inv_rms * g0.x; v[1] *= inv_rms * g0.y;
+    v[2] *= inv_rms * g0.z; v[3] *= inv_rms * g0.w;
+    v[4] *= inv_rms * g1.x; v[5] *= inv_rms * g1.y;
+    v[6] *= inv_rms * g1.z; v[7] *= inv_rms * g1.w;
+
+    if constexpr (N_ROT == 64) {
+        // Note: half-warps for D=128 keep lane_d < 8 in each half-warp; mask handles both
+        const int lane_in_warp = tid & 31;
+        const uint32_t rot_mask = (D == 256) ? 0x000000FFu
+                                             : ((lane_in_warp < 16) ? 0x000000FFu : 0x00FF0000u);
+        if (lane_d < 8) {
+            const bool  is_lo          = (lane_d < 4);
+            const int   pair_base      = (lane_d & 3) * 8;
+            const float neg_log2_theta = -log2f(rope_theta);
+            const float inv_nrot       = 2.0f / static_cast<float>(N_ROT);
+            const float pos_f          = static_cast<float>(pos);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float partner = __shfl_xor_sync(rot_mask, v[k], 4);
+                const float freq    = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
+                float s, c;
+                __sincosf(pos_f * freq, &s, &c);
+                const float x0 = is_lo ? v[k]    : partner;
+                const float x1 = is_lo ? partner : v[k];
+                v[k] = is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);
+            }
+        }
+    }
+}
+
 // Quantize a single token (held as float kf[8], vf[8] across D/8 lanes) into compressed K4V4 block
 template <int D>
 __device__ __forceinline__ void quantize_store_k4v4_token(
@@ -4577,6 +4628,121 @@ inline void launch_qsa_k4v4_tail_rollback(
     if (tail.tail_pages <= 0 || tail.tail_page_ids == nullptr) return;
     qsa_k4v4_tail_rollback_kernel<<<1, 32, 0, stream>>>(
         tail.tail_page_ids, tail.tail_pages, d_valid_len, valid_len);
+}
+
+// 1-launch CUDA-Graph-capturable batched reset across all `n_layers` QSA layers
+static __global__ void __launch_bounds__(128, 1) qsa_k4v4_tail_reset_batched_kernel(
+    int32_t* __restrict__ all_tail_page_ids, // [n_layers, layer_stride]
+    int n_layers,
+    int tail_pages,
+    int layer_stride
+) {
+    const int total = n_layers * tail_pages;
+    const int idx   = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int layer = idx / tail_pages;
+    const int slot  = idx - layer * tail_pages;
+    all_tail_page_ids[static_cast<size_t>(layer) * layer_stride + slot] = -1;
+}
+
+inline void launch_qsa_k4v4_tail_reset_batched(
+    int32_t* all_tail_page_ids,
+    int n_layers,
+    int tail_pages,
+    cudaStream_t stream = nullptr,
+    int layer_stride = kMaxTailPages
+) {
+    if (all_tail_page_ids == nullptr || n_layers <= 0 || tail_pages <= 0) return;
+    if (layer_stride < tail_pages) layer_stride = tail_pages;
+    const int total = n_layers * tail_pages;
+    const int grid  = (total + 127) / 128;
+    qsa_k4v4_tail_reset_batched_kernel<<<grid, 128, 0, stream>>>(
+        all_tail_page_ids, n_layers, tail_pages, layer_stride);
+}
+
+// 1-launch CUDA-Graph-capturable batched speculative rollback across all `n_layers` QSA layers.
+// Contiguous strided layout: layer `l` occupies `all_tail_page_ids[l * layer_stride + 0..tail_pages-1]`.
+// When `d_valid_len != nullptr`, effective valid length is `*d_valid_len + valid_len_bias`;
+// otherwise uses `valid_len_host`. Invalidates any slot with `cur_lp > (valid_len - 1) >> 9`.
+static __global__ void __launch_bounds__(128, 1) qsa_k4v4_tail_rollback_batched_kernel(
+    int32_t* __restrict__ all_tail_page_ids,
+    int n_layers,
+    int tail_pages,
+    int layer_stride,
+    const int32_t* __restrict__ d_valid_len,
+    int valid_len_host,
+    int valid_len_bias
+) {
+    const int total = n_layers * tail_pages;
+    const int idx   = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int layer = idx / tail_pages;
+    const int slot  = idx - layer * tail_pages;
+    const int valid_len    = (d_valid_len != nullptr) ? (__ldg(d_valid_len) + valid_len_bias) : valid_len_host;
+    const int max_valid_lp = (valid_len > 0) ? ((valid_len - 1) >> 9) : -1;
+    int32_t* pids          = all_tail_page_ids + static_cast<size_t>(layer) * layer_stride;
+    const int cur_lp       = pids[slot];
+    if (cur_lp > max_valid_lp) {
+        pids[slot] = -1;
+    }
+}
+
+inline void launch_qsa_k4v4_tail_rollback_batched(
+    int32_t* all_tail_page_ids,
+    int n_layers,
+    int tail_pages,
+    int valid_len,
+    cudaStream_t stream = nullptr,
+    const int32_t* d_valid_len = nullptr,
+    int layer_stride = kMaxTailPages,
+    int valid_len_bias = 0
+) {
+    if (all_tail_page_ids == nullptr || n_layers <= 0 || tail_pages <= 0) return;
+    if (layer_stride < tail_pages) layer_stride = tail_pages;
+    const int total = n_layers * tail_pages;
+    const int grid  = (total + 127) / 128;
+    qsa_k4v4_tail_rollback_batched_kernel<<<grid, 128, 0, stream>>>(
+        all_tail_page_ids, n_layers, tail_pages, layer_stride, d_valid_len, valid_len, valid_len_bias);
+}
+
+// Pointer-table overload for non-contiguous per-layer `tail_page_ids` device pointers.
+static __global__ void __launch_bounds__(128, 1) qsa_k4v4_tail_rollback_batched_ptrs_kernel(
+    int32_t* const* __restrict__ tail_page_ids_ptrs,
+    int n_layers,
+    int tail_pages,
+    const int32_t* __restrict__ d_valid_len,
+    int valid_len_host,
+    int valid_len_bias
+) {
+    const int total = n_layers * tail_pages;
+    const int idx   = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int layer = idx / tail_pages;
+    const int slot  = idx - layer * tail_pages;
+    int32_t* pids   = tail_page_ids_ptrs[layer];
+    if (pids == nullptr) return;
+    const int valid_len    = (d_valid_len != nullptr) ? (__ldg(d_valid_len) + valid_len_bias) : valid_len_host;
+    const int max_valid_lp = (valid_len > 0) ? ((valid_len - 1) >> 9) : -1;
+    const int cur_lp       = pids[slot];
+    if (cur_lp > max_valid_lp) {
+        pids[slot] = -1;
+    }
+}
+
+inline void launch_qsa_k4v4_tail_rollback_batched(
+    int32_t* const* d_tail_page_ids_ptrs,
+    int n_layers,
+    int tail_pages,
+    int valid_len,
+    cudaStream_t stream = nullptr,
+    const int32_t* d_valid_len = nullptr,
+    int valid_len_bias = 0
+) {
+    if (d_tail_page_ids_ptrs == nullptr || n_layers <= 0 || tail_pages <= 0) return;
+    const int total = n_layers * tail_pages;
+    const int grid  = (total + 127) / 128;
+    qsa_k4v4_tail_rollback_batched_ptrs_kernel<<<grid, 128, 0, stream>>>(
+        d_tail_page_ids_ptrs, n_layers, tail_pages, d_valid_len, valid_len, valid_len_bias);
 }
 
 // ============================================================================
@@ -4953,8 +5119,12 @@ inline void launch_qsa_k4v4_tail_write_kv(
 
 // Fused Q/K RMSNorm + optional Partial IMRoPE(N_ROT=64 or 0 for NoPE) + Rolling Tail Scatter
 // Drop-in tail-aware counterpart of `launch_qsa_fused_norm_rope_scatter_k4v4<256, 64>`!
-template <int D = 256, int N_ROT = 64, typename TailT = __half>
-__global__ void __launch_bounds__((D == 256) ? 128 : 64, 6)
+// Mode filter for tail_pages == 1 multi-token boundary crossing (T <= 512):
+//   FILTER_MODE = 0 : emit all Q/Gate + write all KV tokens to tail (normal path)
+//   FILTER_MODE = 1 : KV-only (grid.y = Hkv), write ONLY tokens with (pos >> 9) < max_lp before flush
+//   FILTER_MODE = 2 : emit all Q/Gate + write ONLY KV tokens with (pos >> 9) >= max_lp after flush
+template <int D = 256, int N_ROT = 64, typename TailT = __half, int FILTER_MODE = 0>
+static __global__ void __launch_bounds__((D == 256) ? 128 : 64, 6)
 qsa_k4v4_tail_fused_norm_rope_scatter_kernel(
     const __nv_bfloat16* __restrict__ QG_in,   // [T, 2*Hq*D] (Q in [0..C_q), Gate in [C_q..2*C_q))
     const __nv_bfloat16* __restrict__ KV_in,   // [T, 2*Hkv*D] (K in [0..C_kv), V in [C_kv..2*C_kv))
@@ -4979,76 +5149,51 @@ qsa_k4v4_tail_fused_norm_rope_scatter_kernel(
     const int t          = static_cast<int>(blockIdx.x) * 4 + tok_in_cta;
     if (t >= T) return;
 
-    const int h      = static_cast<int>(blockIdx.y);
-    const bool is_q  = (h < Hq);
-    const int  h_idx = is_q ? h : (h - Hq);
+    const int  h     = static_cast<int>(blockIdx.y);
+    const bool is_q  = (FILTER_MODE == 1) ? false : (h < Hq);
+    const int  h_idx = is_q ? h : ((FILTER_MODE == 1) ? h : (h - Hq));
     const int  C_q   = Hq * D;
     const int  C_kv  = Hkv * D;
     const int  d0    = lane_d * 8;
     const int  pos   = __ldg(pos_ids + t);
 
-    auto apply_rmsnorm_rope = [&](float (&v)[8], const float* gamma) {
-        const uint32_t lane_mask = (D == 256) ? 0xffffffffu
-                                              : (((tid & 31) < 16) ? 0x0000FFFFu : 0xFFFF0000u);
-        float ss = 0.0f;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) ss = fmaf(v[i], v[i], ss);
-        #pragma unroll
-        for (int o = kLanesPerTok >> 1; o > 0; o >>= 1) {
-            ss += __shfl_xor_sync(lane_mask, ss, o);
-        }
-        const float inv_rms = rsqrtf(ss * (1.0f / static_cast<float>(D)) + eps);
-        const float4 g0 = *reinterpret_cast<const float4*>(gamma + d0);
-        const float4 g1 = *reinterpret_cast<const float4*>(gamma + d0 + 4);
-        v[0] *= inv_rms * g0.x; v[1] *= inv_rms * g0.y;
-        v[2] *= inv_rms * g0.z; v[3] *= inv_rms * g0.w;
-        v[4] *= inv_rms * g1.x; v[5] *= inv_rms * g1.y;
-        v[6] *= inv_rms * g1.z; v[7] *= inv_rms * g1.w;
-
-        if constexpr (N_ROT == 64) {
-            // Note: half-warps for D=128 keep lane_d < 8 in each half-warp; mask handles both
-            const int lane_in_warp = tid & 31;
-            const uint32_t rot_mask = (D == 256) ? 0x000000FFu
-                                                 : ((lane_in_warp < 16) ? 0x000000FFu : 0x00FF0000u);
-            if (lane_d < 8) {
-                const bool  is_lo          = (lane_d < 4);
-                const int   pair_base      = (lane_d & 3) * 8;
-                const float neg_log2_theta = -log2f(rope_theta);
-                const float inv_nrot       = 2.0f / static_cast<float>(N_ROT);
-                const float pos_f          = static_cast<float>(pos);
-                #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    const float partner = __shfl_xor_sync(rot_mask, v[k], 4);
-                    const float freq    = exp2f(neg_log2_theta * (static_cast<float>(pair_base + k) * inv_nrot));
-                    float s, c;
-                    __sincosf(pos_f * freq, &s, &c);
-                    const float x0 = is_lo ? v[k]    : partner;
-                    const float x1 = is_lo ? partner : v[k];
-                    v[k] = is_lo ? fmaf(x0, c, -x1 * s) : fmaf(x1, c, x0 * s);
-                }
+    if constexpr (FILTER_MODE != 1) {
+        if (is_q) {
+            const __nv_bfloat16* q_src = QG_in + static_cast<size_t>(t) * (2 * C_q) + h_idx * D + d0;
+            if (Gate_out != nullptr) {
+                const uint4 g_raw = *reinterpret_cast<const uint4*>(q_src + C_q);
+                *reinterpret_cast<uint4*>(Gate_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0) = g_raw;
             }
+            float qv[8];
+            detail::load_vec8_f32(q_src, qv);
+            detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(qv, q_gamma, tid, lane_d, d0, pos, rope_theta, eps);
+            detail::store_vec8_f32(Q_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0, qv);
+            return;
         }
-    };
+    }
 
-    if (is_q) {
-        const __nv_bfloat16* q_src = QG_in + static_cast<size_t>(t) * (2 * C_q) + h_idx * D + d0;
-        if (Gate_out != nullptr) {
-            const uint4 g_raw = *reinterpret_cast<const uint4*>(q_src + C_q);
-            *reinterpret_cast<uint4*>(Gate_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0) = g_raw;
+    if (pos < 0 || h_idx >= Hkv) return;
+    const int lp = pos >> 9;
+
+    if constexpr (FILTER_MODE != 0) {
+        int max_pos = __ldg(pos_ids + (T - 1));
+        for (int i = 0; i < T - 1; ++i) {
+            const int pi = __ldg(pos_ids + i);
+            if (pi > max_pos) max_pos = pi;
         }
-        float qv[8];
-        detail::load_vec8_f32(q_src, qv);
-        apply_rmsnorm_rope(qv, q_gamma);
-        detail::store_vec8_f32(Q_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0, qv);
-        return;
+        const int max_lp = max_pos >> 9;
+        if constexpr (FILTER_MODE == 1) {
+            if (lp >= max_lp) return;
+        } else {
+            if (lp < max_lp) return;
+        }
     }
 
     const size_t kv_in_off = static_cast<size_t>(t) * (2 * C_kv) + h_idx * D + d0;
     float kf[8];
     detail::load_vec8_f32(KV_in + kv_in_off, kf);
-    apply_rmsnorm_rope(kf, k_gamma);
+    detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(kf, k_gamma, tid, lane_d, d0, pos, rope_theta, eps);
 
-    const int lp        = pos >> 9;
     const int ring_slot = detail::ring_slot_of(lp, tail_pages);
     const int slot_tok  = pos & 511;
     const size_t tail_off =
@@ -5059,6 +5204,91 @@ qsa_k4v4_tail_fused_norm_rope_scatter_kernel(
 
     if (h_idx == 0 && lane_d == 0) {
         tail_page_ids[ring_slot] = lp;
+    }
+}
+
+// Bulk / prefill fused Q/K RMSNorm + IMRoPE(64)/NoPE(0) + split History-to-K4V4 / Tail-to-FP16|BF16 scatter.
+// History pages (< tail_start_page) go directly to H256/H128-K4V4; final `tail_pages` pages go directly to tail ring.
+template <int D = 256, int N_ROT = 64, typename TailT = __half>
+static __global__ void __launch_bounds__((D == 256) ? 128 : 64, 6)
+qsa_k4v4_tail_fused_norm_rope_prefill_scatter_kernel(
+    const __nv_bfloat16* __restrict__ QG_in,   // [T, 2*Hq*D] (Q in [0..C_q), Gate in [C_q..2*C_q))
+    const __nv_bfloat16* __restrict__ KV_in,   // [T, 2*Hkv*D] (K in [0..C_kv), V in [C_kv..2*C_kv))
+    __nv_bfloat16* __restrict__ Q_out,         // [T, Hq, D]
+    const float* __restrict__ q_gamma,         // [D]
+    const float* __restrict__ k_gamma,         // [D]
+    TailT* __restrict__ K_tail,                // [tail_pages, Hkv, 512, D] (nullable if tail_pages == 0)
+    TailT* __restrict__ V_tail,                // [tail_pages, Hkv, 512, D] (nullable if tail_pages == 0)
+    int32_t* __restrict__ tail_page_ids,       // [tail_pages] (nullable if tail_pages == 0)
+    uint8_t* __restrict__ KV_pages_k4v4,       // [P, Hkv, 128, D * 4] uint8_t
+    float* __restrict__ KV_pages_sc,           // [P, Hkv, 128, 8] FP32
+    const int32_t* __restrict__ page_table,    // [max_pages]
+    const int32_t* __restrict__ pos_ids,       // [T]
+    int T, int Hq, int Hkv, int tail_pages,
+    float rope_theta = 1000000.0f,
+    float eps = 1e-6f,
+    __nv_bfloat16* __restrict__ Gate_out = nullptr
+) {
+    static_assert(D == 128 || D == 256, "qsa_k4v4_tail_fused_norm_rope_prefill_scatter_kernel requires D == 128 or 256");
+    static_assert(N_ROT == 0 || N_ROT == 64, "N_ROT must be 0 (NoPE) or 64 (Partial IMRoPE)");
+    constexpr int kLanesPerTok = D / 8;
+    const int tid        = threadIdx.x;
+    const int tok_in_cta = tid / kLanesPerTok; // 0..3
+    const int lane_d     = tid % kLanesPerTok; // 0..31 or 0..15
+    const int t          = static_cast<int>(blockIdx.x) * 4 + tok_in_cta;
+    if (t >= T) return;
+
+    const int  h     = static_cast<int>(blockIdx.y);
+    const bool is_q  = (h < Hq);
+    const int  h_idx = is_q ? h : (h - Hq);
+    const int  C_q   = Hq * D;
+    const int  C_kv  = Hkv * D;
+    const int  d0    = lane_d * 8;
+    const int  pos   = __ldg(pos_ids + t);
+
+    if (is_q) {
+        const __nv_bfloat16* q_src = QG_in + static_cast<size_t>(t) * (2 * C_q) + h_idx * D + d0;
+        if (Gate_out != nullptr) {
+            const uint4 g_raw = *reinterpret_cast<const uint4*>(q_src + C_q);
+            *reinterpret_cast<uint4*>(Gate_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0) = g_raw;
+        }
+        float qv[8];
+        detail::load_vec8_f32(q_src, qv);
+        detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(qv, q_gamma, tid, lane_d, d0, pos, rope_theta, eps);
+        detail::store_vec8_f32(Q_out + (static_cast<size_t>(t) * Hq + h_idx) * D + d0, qv);
+        return;
+    }
+
+    if (pos < 0 || h_idx >= Hkv) return;
+
+    const int max_pos         = max(__ldg(pos_ids), __ldg(pos_ids + (T - 1)));
+    const int max_lp          = max_pos >> 9;
+    const int tail_start_page = (tail_pages > 0) ? max(0, max_lp - tail_pages + 1) : (max_lp + 1);
+    const int lp              = pos >> 9;
+
+    const size_t kv_in_off = static_cast<size_t>(t) * (2 * C_kv) + h_idx * D + d0;
+    float kf[8];
+    detail::load_vec8_f32(KV_in + kv_in_off, kf);
+    detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(kf, k_gamma, tid, lane_d, d0, pos, rope_theta, eps);
+
+    if (lp >= tail_start_page && tail_pages > 0) {
+        const int ring_slot = detail::ring_slot_of(lp, tail_pages);
+        const int slot_tok  = pos & 511;
+        const size_t tail_off =
+            (((static_cast<size_t>(ring_slot) * Hkv + h_idx) * kPageTokens) + slot_tok) * D + d0;
+        detail::store_vec8_f32(K_tail + tail_off, kf);
+        detail::copy_vec8(V_tail + tail_off, KV_in + kv_in_off + C_kv);
+        if (h_idx == 0 && lane_d == 0) {
+            tail_page_ids[ring_slot] = lp;
+        }
+    } else {
+        float vf[8];
+        detail::load_vec8_f32(KV_in + kv_in_off + C_kv, vf);
+        const int phys_page   = __ldg(page_table + lp);
+        const int blk_in_page = (pos & 511) >> 2;
+        const int tok_in_blk  = pos & 3;
+        detail::quantize_store_k4v4_token<D>(
+            kf, vf, lane_d, KV_pages_k4v4, KV_pages_sc, phys_page, h_idx, Hkv, blk_in_page, tok_in_blk);
     }
 }
 
@@ -5080,13 +5310,58 @@ inline void launch_qsa_k4v4_tail_fused_norm_rope_write_kv(
     cudaStream_t stream = nullptr,
     __nv_bfloat16* Gate_out = nullptr
 ) {
-    if (T <= 0 || (Hq + Hkv) <= 0 || tail.tail_pages <= 0) return;
+    if (T <= 0 || (Hq + Hkv) <= 0) return;
     constexpr int kThreads      = (D == 256) ? 128 : 64;
     constexpr int kFlushThreads = (D == 256) ? 256 : 128;
-    qsa_k4v4_flush_tail_page_if_needed_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
-        tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
-        page_table, pos_ids, T, Hkv, tail.tail_pages);
-    qsa_k4v4_tail_fused_norm_rope_scatter_kernel<D, N_ROT, TailT><<<dim3((T + 3) / 4, Hq + Hkv), kThreads, 0, stream>>>(
+    const dim3 grid_all((T + 3) / 4, Hq + Hkv);
+
+    if (tail.tail_pages <= 0) {
+        // Pure K4V4 fallback (tail disabled)
+        qsa_k4v4_tail_fused_norm_rope_prefill_scatter_kernel<D, N_ROT, TailT><<<grid_all, kThreads, 0, stream>>>(
+            QG_in, KV_in, Q_out, q_gamma, k_gamma,
+            nullptr, nullptr, nullptr, KV_pages_k4v4, KV_pages_sc,
+            page_table, pos_ids, T, Hq, Hkv, 0, rope_theta, eps, Gate_out);
+        return;
+    }
+
+    if (T > kPageTokens) {
+        // Bulk / prefill path: flush any pre-existing aged tail pages, then split-write directly
+        if (Hkv > 0) {
+            qsa_k4v4_flush_aged_tail_slots_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv, tail.tail_pages), kFlushThreads, 0, stream>>>(
+                tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
+                page_table, pos_ids, T, Hkv, tail.tail_pages);
+        }
+        qsa_k4v4_tail_fused_norm_rope_prefill_scatter_kernel<D, N_ROT, TailT><<<grid_all, kThreads, 0, stream>>>(
+            QG_in, KV_in, Q_out, q_gamma, k_gamma,
+            tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
+            page_table, pos_ids, T, Hq, Hkv, tail.tail_pages, rope_theta, eps, Gate_out);
+        return;
+    }
+
+    if (tail.tail_pages == 1 && T > 1) {
+        // Single-page tail with multi-token batch that may straddle a 512-token boundary:
+        // (1) finish old-page KV tokens -> (2) flush old page if needed -> (3) emit Q/Gate + new-page KV tokens
+        if (Hkv > 0) {
+            qsa_k4v4_tail_fused_norm_rope_scatter_kernel<D, N_ROT, TailT, 1><<<dim3((T + 3) / 4, Hkv), kThreads, 0, stream>>>(
+                QG_in, KV_in, Q_out, q_gamma, k_gamma, tail.K_tail, tail.V_tail, tail.tail_page_ids,
+                pos_ids, T, Hq, Hkv, tail.tail_pages, rope_theta, eps, Gate_out);
+            qsa_k4v4_flush_tail_page_if_needed_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
+                tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
+                page_table, pos_ids, T, Hkv, tail.tail_pages);
+        }
+        qsa_k4v4_tail_fused_norm_rope_scatter_kernel<D, N_ROT, TailT, 2><<<grid_all, kThreads, 0, stream>>>(
+            QG_in, KV_in, Q_out, q_gamma, k_gamma, tail.K_tail, tail.V_tail, tail.tail_page_ids,
+            pos_ids, T, Hq, Hkv, tail.tail_pages, rope_theta, eps, Gate_out);
+        return;
+    }
+
+    // Fast decode / speculative-verify path (tail_pages >= 2 with T <= 512, or tail_pages == 1 with T == 1):
+    if (Hkv > 0) {
+        qsa_k4v4_flush_tail_page_if_needed_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
+            tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
+            page_table, pos_ids, T, Hkv, tail.tail_pages);
+    }
+    qsa_k4v4_tail_fused_norm_rope_scatter_kernel<D, N_ROT, TailT, 0><<<grid_all, kThreads, 0, stream>>>(
         QG_in, KV_in, Q_out, q_gamma, k_gamma, tail.K_tail, tail.V_tail, tail.tail_page_ids,
         pos_ids, T, Hq, Hkv, tail.tail_pages, rope_theta, eps, Gate_out);
 }
