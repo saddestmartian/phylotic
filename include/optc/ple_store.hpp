@@ -418,7 +418,7 @@ inline void quantize_ple_row_fp8_to_int4(const uint8_t* src_fp8, uint8_t* dst_in
 namespace kernels {
 
 // GPU FP8 E4M3 -> BF16 PLE dequantizer: 1 CTA per token, 256 threads x 8 elems = 2048 BF16 outputs!
-__global__ void ple_dequant_fp8_e4m3_kernel(
+static __global__ void ple_dequant_fp8_e4m3_kernel(
     const uint8_t* __restrict__ raw_rows, // [T, 16, 128] = T * 2048 B
     float weight_scale,
     __nv_bfloat16* __restrict__ out_bf16, // [T, 2048]
@@ -440,7 +440,7 @@ __global__ void ple_dequant_fp8_e4m3_kernel(
 }
 
 // GPU INT4-mid g16 -> BF16 PLE dequantizer: 1 CTA per token, 256 threads = 16 heads x 16 threads/head (8 elems/thread)!
-__global__ void ple_dequant_int4_mid_kernel(
+static __global__ void ple_dequant_int4_mid_kernel(
     const uint8_t* __restrict__ raw_rows, // [T, 16, 72] = T * 1152 B
     float scale_div_7_5,
     __nv_bfloat16* __restrict__ out_bf16, // [T, 2048]
@@ -484,7 +484,7 @@ inline void launch_ple_dequant(
 }
 
 // Fast batched prewarm scatter for Item #5 VRAM Zipf PLE cache (0B spills, coalesced 128B copy)
-__global__ void __launch_bounds__(128) ple_vram_cache_scatter_kernel(
+static __global__ void __launch_bounds__(128) ple_vram_cache_scatter_kernel(
     uint8_t* __restrict__ d_cache_fp8,       // [total_slots, 128]
     const uint8_t* __restrict__ d_src_fp8,   // [n_rows, 128]
     const int32_t* __restrict__ d_dst_slots, // [n_rows]

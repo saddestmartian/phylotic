@@ -4383,7 +4383,7 @@ __device__ __forceinline__ void dot_tail_pair_d128(
 // ============================================================================
 // 5a) Reset & Speculative Rollback Kernels (100% CUDA-Graph Safe)
 // ============================================================================
-__global__ void __launch_bounds__(32, 1) qsa_k4v4_tail_reset_kernel(
+static __global__ void __launch_bounds__(32, 1) qsa_k4v4_tail_reset_kernel(
     int32_t* __restrict__ tail_page_ids,
     int tail_pages
 ) {
@@ -4405,7 +4405,7 @@ inline void launch_qsa_k4v4_tail_reset(
 // Invalidates any tail ring slot whose logical page exceeds `(valid_len - 1) / 512`.
 // Pages <= max_valid_lp remain live in FP16/BF16 with ZERO re-quantization drift!
 // Older pages already flushed to K4V4 remain intact in compressed KV_pages_k4v4.
-__global__ void __launch_bounds__(32, 1) qsa_k4v4_tail_rollback_kernel(
+static __global__ void __launch_bounds__(32, 1) qsa_k4v4_tail_rollback_kernel(
     int32_t* __restrict__ tail_page_ids,
     int tail_pages,
     const int32_t* __restrict__ d_valid_len,
