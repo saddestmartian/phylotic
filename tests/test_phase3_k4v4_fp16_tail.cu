@@ -1723,6 +1723,599 @@ static bool run_test6_cold_l2_speed_benchmark() {
     return true;
 }
 
+// ============================================================================
+// Exact Legacy Scalar Sparse Rolling-Tail Prefill Kernel (from flash_next_runner.cu)
+// Used for Wave F1 exact parity & paired Cold-L2 CTL1 -> CAND -> CTL2 benchmark!
+// ============================================================================
+template <typename TailT = __half>
+__global__ void __launch_bounds__(256, 2)
+legacy_scalar_qsa_k4v4_tail_sparse_prefill_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const uint32_t*      __restrict__ KV_pages_k4v4,
+    const float*         __restrict__ KV_pages_sc,
+    RollingTailConstView<TailT> tail,
+    const int32_t*       __restrict__ page_table,
+    const int32_t*       __restrict__ pos_ids,
+    const int32_t*       __restrict__ sparse_blocks,
+    int n_sparse_blocks,
+    const __nv_bfloat16* __restrict__ gate,
+    __nv_bfloat16*       __restrict__ Y,
+    int T, int Hq, int Hkv, float scale
+) {
+    namespace qd = optc::kernels::qsa_k4v4::detail;
+    constexpr int D = 256;
+    constexpr float kLog2e = 1.44269504088896340736f;
+
+    const int gqa      = Hq / Hkv;
+    const int n_hq_grp = (gqa + 7) >> 3;
+    const int lin_x    = static_cast<int>(blockIdx.x);
+    const int t        = (n_hq_grp == 1) ? lin_x : (lin_x / n_hq_grp);
+    const int hq_grp   = (n_hq_grp == 1) ? 0     : (lin_x - t * n_hq_grp);
+    const int hkv      = static_cast<int>(blockIdx.y);
+    const int warp     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane     = static_cast<int>(threadIdx.x) & 31;
+    const int hq_sub0  = hq_grp * 8;
+    const int hq_cnt   = min(8, gqa - hq_sub0);
+    if (t >= T || hkv >= Hkv || warp >= hq_cnt) return;
+
+    const int hq         = hkv * gqa + hq_sub0 + warp;
+    const int causal_len = __ldg(pos_ids + t) + 1;
+    if (causal_len <= 0) return;
+
+    const int tp_cnt  = (tail.K_tail != nullptr && tail.V_tail != nullptr && tail.tail_page_ids != nullptr)
+                        ? tail.tail_pages : 0;
+    const int32_t tp0 = (tp_cnt > 0) ? __ldg(tail.tail_page_ids + 0) : -1;
+    const int32_t tp1 = (tp_cnt > 1) ? __ldg(tail.tail_page_ids + 1) : -1;
+    const int32_t tp2 = (tp_cnt > 2) ? __ldg(tail.tail_page_ids + 2) : -1;
+    const int32_t tp3 = (tp_cnt > 3) ? __ldg(tail.tail_page_ids + 3) : -1;
+
+    const int32_t* sblk = sparse_blocks + static_cast<size_t>(t) * n_sparse_blocks;
+    const __nv_bfloat16* q_ptr = Q + (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
+    const float scale_log2e = scale * kLog2e;
+
+    float o_h[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m_h = -1e30f, l_h = 0.0f;
+
+    {
+        int32_t q8_a, q8_b, q_bias;
+        float q_sc_scaled2;
+        qd::prepare_q_k4v4<D>(q_ptr, lane, scale_log2e, q8_a, q8_b, q_bias, q_sc_scaled2);
+
+        for (int bi = 0; bi < n_sparse_blocks; ++bi) {
+            const int blk_id = __ldg(sblk + bi);
+            if (blk_id < 0 || (blk_id << 2) >= causal_len) continue;
+            if (tp_cnt > 0) {
+                const int lp   = blk_id >> 7;
+                const int slot = qd::ring_slot_of(lp, tp_cnt);
+                if (qd::select_tail_pid(slot, tp0, tp1, tp2, tp3) == lp) continue;
+            }
+            const int page_id = __ldg(page_table + (blk_id >> 7));
+            qd::k4v4_block_step_d256(
+                KV_pages_k4v4, KV_pages_sc, page_id, blk_id & 127, hkv, Hkv,
+                blk_id << 2, causal_len, lane, q8_a, q8_b, q_bias, q_sc_scaled2, o_h, m_h, l_h);
+        }
+        if (l_h > 0.0f) {
+            qd::wht_dim_8<D>(o_h, lane);
+        }
+    }
+
+    if (tp_cnt > 0) {
+        const qd::PackedTailQ4<TailT> pq = qd::load_packed_tail_q4<TailT>(q_ptr, scale_log2e);
+        for (int bi = 0; bi < n_sparse_blocks; ++bi) {
+            const int blk_id = __ldg(sblk + bi);
+            if (blk_id < 0 || (blk_id << 2) >= causal_len) continue;
+            const int lp   = blk_id >> 7;
+            const int slot = qd::ring_slot_of(lp, tp_cnt);
+            if (qd::select_tail_pid(slot, tp0, tp1, tp2, tp3) != lp) continue;
+            qd::tail_block_step_d256(
+                tail.K_tail, tail.V_tail, slot, blk_id & 127, hkv, Hkv,
+                blk_id << 2, causal_len, lane, pq, o_h, m_h, l_h);
+        }
+    }
+
+    const float inv_l = (l_h > 0.0f) ? (1.0f / l_h) : 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) o_h[i] *= inv_l;
+
+    const size_t y_off = (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
+    if (gate != nullptr) {
+        float gf[8];
+        qd::load_vec8_f32(gate + y_off, gf);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o_h[i] *= (1.0f / (1.0f + __expf(-gf[i])));
+    }
+    qd::store_vec8_f32(Y + y_off, o_h);
+}
+
+// ============================================================================
+// Test 7: Wave F1 Tensor-Core Rolling-Tail Dense & Sparse Prefill Parity Matrix
+//         + 10x CUDA Graph Determinism (`diff_bits == 0`)
+// ============================================================================
+template <typename TailT, bool FUSE_H64_ROT>
+static bool run_tc_prefill_parity_case(
+    int T, int L, int Hq, int Hkv, bool sparse_mode, int n_sp, bool use_gate, const char* tag
+) {
+    constexpr int D = 256;
+    constexpr int tail_pages = 2;
+    const int n_pages = (L + kPageTokens - 1) / kPageTokens;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::mt19937 rng(7000 + T * 3 + L + Hq * 11 + (sparse_mode ? 1 : 0) + (FUSE_H64_ROT ? 13 : 0));
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+
+    // Build realistic KV cache up to L tokens (for L >= 16K, fill a compact 2048-tok source pattern repeated
+    // across distinct physical pages with unique salts so GPU build is < 5 ms while testing full L=64K!)
+    std::vector<int32_t> h_pt(n_pages);
+    for (int p = 0; p < n_pages; ++p) h_pt[p] = (p * 7 + 3) % n_pages; // non-identity permutation (gcd(7, 2^k)=1)
+
+    std::vector<__nv_bfloat16> hQ(static_cast<size_t>(T) * Hq * D);
+    std::vector<__nv_bfloat16> hGate(static_cast<size_t>(T) * Hq * D);
+    for (auto& x : hQ)    x = __float2bfloat16(nd(rng));
+    for (auto& x : hGate) x = __float2bfloat16(nd(rng));
+
+    // Query positions span suffix [L - T .. L - 1]
+    std::vector<int32_t> h_qpos(T);
+    for (int t = 0; t < T; ++t) h_qpos[t] = (L - T) + t;
+
+    const int kv_build_len = L;
+    std::vector<__nv_bfloat16> hK_seed(static_cast<size_t>(min(L, 4096)) * Hkv * D);
+    std::vector<__nv_bfloat16> hV_seed(static_cast<size_t>(min(L, 4096)) * Hkv * D);
+    for (size_t i = 0; i < hK_seed.size(); ++i) {
+        hK_seed[i] = __float2bfloat16(nd(rng));
+        hV_seed[i] = __float2bfloat16(nd(rng));
+    }
+
+    const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dQ, *dGate, *dY_tc, *dY_sc, *dK_seed, *dV_seed;
+    TailT *dK_tail, *dV_tail;
+    uint8_t *d_k4;
+    float *d_sc, *dY_ref;
+    int32_t *d_pt, *d_tpid, *d_qpos, *d_pos_chunk, *d_sp = nullptr;
+
+    CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, hGate.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_tc, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_sc, hQ.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY_ref, hQ.size() * sizeof(float)));
+    CK(cudaMalloc(&dK_seed, hK_seed.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dV_seed, hV_seed.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dK_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&dV_tail, tail_elems * sizeof(TailT)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, T * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos_chunk, 4096 * sizeof(int32_t)));
+
+    CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dGate, hGate.data(), hGate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dK_seed, hK_seed.data(), hK_seed.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dV_seed, hV_seed.data(), hV_seed.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_qpos, h_qpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemset(d_k4, 0, k4_bytes));
+    CK(cudaMemset(d_sc, 0, sc_bytes));
+
+    RollingTailView<TailT> tail{dK_tail, dV_tail, d_tpid, tail_pages};
+    launch_qsa_k4v4_tail_reset(tail);
+    for (int off = 0; off < kv_build_len; off += 4096) {
+        const int chunk = min(4096, kv_build_len - off);
+        std::vector<int32_t> hp(chunk);
+        for (int k = 0; k < chunk; ++k) hp[k] = off + k;
+        CK(cudaMemcpy(d_pos_chunk, hp.data(), chunk * sizeof(int32_t), cudaMemcpyHostToDevice));
+        launch_qsa_k4v4_tail_write_kv<D, TailT, __nv_bfloat16>(
+            dK_seed, dV_seed, tail, d_k4, d_sc, d_pt, d_pos_chunk, chunk, Hkv);
+    }
+
+    if (sparse_mode) {
+        std::vector<int32_t> h_sp(static_cast<size_t>(T) * n_sp, -1);
+        for (int t = 0; t < T; ++t) {
+            const int cl       = h_qpos[t] + 1;
+            const int tot_blks = (cl + 3) >> 2;
+            if (tot_blks <= n_sp) {
+                for (int b = 0; b < tot_blks; ++b) h_sp[static_cast<size_t>(t) * n_sp + b] = b;
+            } else {
+                // Realistic top-K selection: ~75% history blocks + ~25% recent tail blocks!
+                // Vary ~20% of history blocks per query `t` to exercise per-query union+mask exactness!
+                const int n_recent = min(n_sp / 4, tot_blks);
+                const int n_hist   = n_sp - n_recent;
+                const int hist_max = tot_blks - n_recent;
+                for (int i = 0; i < n_hist; ++i) {
+                    int b = static_cast<int>((static_cast<int64_t>(i) * hist_max) / max(1, n_hist));
+                    if ((i % 5) == 0 && hist_max > 8) {
+                        const int alt = b + ((t * 3 + i) % 4);
+                        if (alt < hist_max && (i + 1 >= n_hist || alt < static_cast<int>((static_cast<int64_t>(i + 1) * hist_max) / max(1, n_hist)))) {
+                            b = alt;
+                        }
+                    }
+                    h_sp[static_cast<size_t>(t) * n_sp + i] = b;
+                }
+                for (int i = 0; i < n_recent; ++i) {
+                    h_sp[static_cast<size_t>(t) * n_sp + n_hist + i] = tot_blks - n_recent + i;
+                }
+                // Interleave a few tail & history slots to stress SMEM compaction!
+                if (n_sp >= 16) {
+                    std::swap(h_sp[static_cast<size_t>(t) * n_sp + 3], h_sp[static_cast<size_t>(t) * n_sp + n_sp - 2]);
+                    std::swap(h_sp[static_cast<size_t>(t) * n_sp + 7], h_sp[static_cast<size_t>(t) * n_sp + n_sp - 5]);
+                }
+            }
+        }
+        CK(cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+
+    const __nv_bfloat16* gate_ptr = use_gate ? dGate : nullptr;
+    const uint32_t* k4_u32 = reinterpret_cast<const uint32_t*>(d_k4);
+
+    if (sparse_mode) {
+        launch_qsa_k4v4_tail_sparse_prefill_tc<D, TailT, FUSE_H64_ROT>(
+            dQ, k4_u32, d_sc, tail, d_pt, d_qpos, d_sp, n_sp, gate_ptr, 0, dY_tc, T, Hq, Hkv);
+        if constexpr (!FUSE_H64_ROT) {
+            const int gqa      = Hq / Hkv;
+            const int n_hq_grp = (gqa + 7) >> 3;
+            const int threads  = min(gqa, 8) * 32;
+            legacy_scalar_qsa_k4v4_tail_sparse_prefill_kernel<TailT><<<dim3(T * n_hq_grp, Hkv), threads>>>(
+                dQ, k4_u32, d_sc, tail, d_pt, d_qpos, d_sp, n_sp, gate_ptr, dY_sc, T, Hq, Hkv, scale);
+        }
+        exact_fp32_mixed_k4v4_tail_ref_kernel<D, TailT, FUSE_H64_ROT><<<dim3(T, Hq), 32>>>(
+            dQ, k4_u32, d_sc, tail, d_pt, d_qpos, d_sp, n_sp, gate_ptr, dY_ref, nullptr, 0, T, Hq, Hkv, scale);
+    } else {
+        launch_qsa_k4v4_tail_prefill_tc<D, TailT, FUSE_H64_ROT>(
+            dQ, k4_u32, d_sc, tail, d_pt, d_qpos, gate_ptr, 0, dY_tc, T, Hq, Hkv);
+        launch_qsa_k4v4_tail_prefill<D, TailT, FUSE_H64_ROT>(
+            dQ, k4_u32, d_sc, tail, d_pt, d_qpos, gate_ptr, 0, dY_sc, T, Hq, Hkv);
+        exact_fp32_mixed_k4v4_tail_ref_kernel<D, TailT, FUSE_H64_ROT><<<dim3(T, Hq), 32>>>(
+            dQ, k4_u32, d_sc, tail, d_pt, d_qpos, nullptr, 0, gate_ptr, dY_ref, nullptr, 0, T, Hq, Hkv, scale);
+    }
+    CK(cudaDeviceSynchronize());
+
+    std::vector<float> ref_f32(hQ.size());
+    CK(cudaMemcpy(ref_f32.data(), dY_ref, ref_f32.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    std::vector<float> got_tc = FUSE_H64_ROT
+        ? download_fp16_as_f32(reinterpret_cast<const __half*>(dY_tc), hQ.size())
+        : download_bf16_as_f32(dY_tc, hQ.size());
+    const DiffStats st_ref = compare_f32(ref_f32, got_tc);
+
+    DiffStats st_sc{};
+    bool has_sc = (!sparse_mode) || (!FUSE_H64_ROT);
+    if (has_sc) {
+        std::vector<float> got_sc = FUSE_H64_ROT
+            ? download_fp16_as_f32(reinterpret_cast<const __half*>(dY_sc), hQ.size())
+            : download_bf16_as_f32(dY_sc, hQ.size());
+        st_sc = compare_f32(got_sc, got_tc);
+    }
+
+    std::printf("  [%-38s] vs_fp32_ref: cos=%.7f rel_l2=%.3e max=%.3e",
+                tag, st_ref.cos_sim, st_ref.rel_l2, st_ref.max_abs);
+    if (has_sc) {
+        std::printf(" | vs_scalar: cos=%.7f rel_l2=%.3e", st_sc.cos_sim, st_sc.rel_l2);
+    }
+    std::printf("\n");
+
+    if (d_sp) CK(cudaFree(d_sp));
+    CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY_tc)); CK(cudaFree(dY_sc)); CK(cudaFree(dY_ref));
+    CK(cudaFree(dK_seed)); CK(cudaFree(dV_seed)); CK(cudaFree(dK_tail)); CK(cudaFree(dV_tail));
+    CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pt)); CK(cudaFree(d_tpid));
+    CK(cudaFree(d_qpos)); CK(cudaFree(d_pos_chunk));
+
+    const bool ok = (st_ref.nan_inf == 0 && st_ref.cos_sim >= 0.99999 &&
+                     (!has_sc || (st_sc.nan_inf == 0 && st_sc.cos_sim >= 0.99999)));
+    if (!ok) {
+        std::fprintf(stderr, "  FAIL [%s]: cos_ref=%.7f cos_sc=%.7f nan=%d\n",
+                     tag, st_ref.cos_sim, st_sc.cos_sim, st_ref.nan_inf);
+    }
+    return ok;
+}
+
+static bool run_test7_tc_prefill_parity_and_graph() {
+    std::printf("\n[TEST 7] Wave F1 TC Rolling-Tail Dense & Sparse Prefill Parity + 10x CUDA Graph Determinism\n");
+
+    // Dense TC parity across T={4, 25, 64, 512, 2048}, L={512, 2048, 16384}, gqa={8, 12}, TailT={FP16, BF16}, H64={0,1}
+    if (!run_tc_prefill_parity_case<__half, false>(   4,   512, 24, 2, false,   0, true,  "Dense  T=   4 L=  512 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(  25,  2048, 24, 2, false,   0, true,  "Dense  T=  25 L= 2048 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(  64,  2048, 24, 2, false,   0, true,  "Dense  T=  64 L= 2048 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>( 512,  2048, 24, 2, false,   0, true,  "Dense  T= 512 L= 2048 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(2048,  2048, 24, 2, false,   0, true,  "Dense  T=2048 L= 2048 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>( 512,  2048, 16, 2, false,   0, true,  "Dense  T= 512 L= 2048 gqa= 8 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__nv_bfloat16, false>(512, 2048, 24, 2, false, 0, true, "Dense  T= 512 L= 2048 gqa=12 BF16")) return false;
+    if (!run_tc_prefill_parity_case<__nv_bfloat16, false>(64,  2048, 16, 2, false, 0, false,"Dense  T=  64 L= 2048 gqa= 8 BF16")) return false;
+    if (!run_tc_prefill_parity_case<__half, true>(  512,  2048, 16, 2, false,   0, true,  "Dense  T= 512 L= 2048 gqa= 8 H64 ")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(  25, 16384, 24, 2, false,   0, true,  "Dense  T=  25 L=16384 gqa=12 FP16")) return false;
+
+    // Sparse TC parity across T={4, 25, 64, 512, 2048}, L={2048, 16384, 65536}, gqa={8, 12}, TailT={FP16, BF16}, H64={0,1}
+    if (!run_tc_prefill_parity_case<__half, false>(   4, 16384, 24, 2, true,  513, true,  "Sparse T=   4 L=16384 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(  25, 16384, 24, 2, true,  513, true,  "Sparse T=  25 L=16384 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(  64, 16384, 24, 2, true,  513, true,  "Sparse T=  64 L=16384 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>( 512, 16384, 24, 2, true,  513, true,  "Sparse T= 512 L=16384 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>(2048, 65536, 24, 2, true,  513, true,  "Sparse T=2048 L=65536 gqa=12 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>( 512, 65536, 16, 2, true,  513, true,  "Sparse T= 512 L=65536 gqa= 8 FP16")) return false;
+    if (!run_tc_prefill_parity_case<__nv_bfloat16, false>(512, 16384, 24, 2, true, 513, true, "Sparse T= 512 L=16384 gqa=12 BF16")) return false;
+    if (!run_tc_prefill_parity_case<__nv_bfloat16, false>( 25, 16384, 16, 2, true, 513, false,"Sparse T=  25 L=16384 gqa= 8 BF16")) return false;
+    if (!run_tc_prefill_parity_case<__half, true>(  256, 16384, 16, 2, true,  513, true,  "Sparse T= 256 L=16384 gqa= 8 H64 ")) return false;
+    if (!run_tc_prefill_parity_case<__half, false>( 512,  2048, 24, 2, true,  128, true,  "Sparse T= 512 L= 2048 gqa=12 n128")) return false;
+
+    // 10x CUDA Graph Determinism (`diff_bits == 0`) for BOTH Dense TC, Sparse TC (C=1), AND Cluster-Split Sparse TC (T=25, C=4)!
+    {
+        constexpr int D = 256, Hq = 24, Hkv = 2, L = 16384, n_sp = 513, tail_pages = 2;
+        const int n_pages = L / kPageTokens;
+        std::mt19937 rng(7777);
+        std::normal_distribution<float> nd(0.0f, 0.7f);
+
+        const int T_big = 128, T_small = 25;
+        std::vector<__nv_bfloat16> hQ(static_cast<size_t>(T_big) * Hq * D), hGate(static_cast<size_t>(T_big) * Hq * D);
+        std::vector<__nv_bfloat16> hK(static_cast<size_t>(4096) * Hkv * D), hV(static_cast<size_t>(4096) * Hkv * D);
+        for (auto& x : hQ)    x = __float2bfloat16(nd(rng));
+        for (auto& x : hGate) x = __float2bfloat16(nd(rng));
+        for (auto& x : hK)    x = __float2bfloat16(nd(rng));
+        for (auto& x : hV)    x = __float2bfloat16(nd(rng));
+
+        std::vector<int32_t> h_pt(n_pages);
+        std::iota(h_pt.begin(), h_pt.end(), 0);
+        std::vector<int32_t> h_qpos_big(T_big), h_qpos_small(T_small);
+        for (int t = 0; t < T_big; ++t)   h_qpos_big[t]   = L - T_big + t;
+        for (int t = 0; t < T_small; ++t) h_qpos_small[t] = L - T_small + t;
+        std::vector<int32_t> h_sp(static_cast<size_t>(T_big) * n_sp);
+        for (int t = 0; t < T_big; ++t) {
+            const int tot_blks = (h_qpos_big[t] + 1) >> 2;
+            for (int i = 0; i < 385; ++i) h_sp[static_cast<size_t>(t) * n_sp + i] = (i * (tot_blks - 128)) / 385;
+            for (int i = 0; i < 128; ++i) h_sp[static_cast<size_t>(t) * n_sp + 385 + i] = tot_blks - 128 + i;
+        }
+
+        __nv_bfloat16 *dQ, *dGate, *dY_d, *dY_s1, *dY_sc, *dK, *dV;
+        __half *dKt, *dVt;
+        uint8_t *d_k4;
+        float *d_sc;
+        int32_t *d_pt, *d_tpid, *d_pos_ch, *d_qpos_big, *d_qpos_small, *d_sp;
+        const size_t k4_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+        const size_t sc_bytes   = static_cast<size_t>(n_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+        const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+        CK(cudaMalloc(&dQ, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dGate, hGate.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY_d, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY_s1, hQ.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dY_sc, static_cast<size_t>(T_small) * Hq * D * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dK, hK.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dV, hV.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMalloc(&dKt, tail_elems * sizeof(__half)));
+        CK(cudaMalloc(&dVt, tail_elems * sizeof(__half)));
+        CK(cudaMalloc(&d_k4, k4_bytes));
+        CK(cudaMalloc(&d_sc, sc_bytes));
+        CK(cudaMalloc(&d_pt, n_pages * sizeof(int32_t)));
+        CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+        CK(cudaMalloc(&d_pos_ch, 4096 * sizeof(int32_t)));
+        CK(cudaMalloc(&d_qpos_big, T_big * sizeof(int32_t)));
+        CK(cudaMalloc(&d_qpos_small, T_small * sizeof(int32_t)));
+        CK(cudaMalloc(&d_sp, h_sp.size() * sizeof(int32_t)));
+
+        CK(cudaMemcpy(dQ, hQ.data(), hQ.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dGate, hGate.data(), hGate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dK, hK.data(), hK.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(dV, hV.data(), hV.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_pt, h_pt.data(), n_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_qpos_big, h_qpos_big.data(), T_big * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_qpos_small, h_qpos_small.data(), T_small * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        RollingTailView<__half> tail{dKt, dVt, d_tpid, tail_pages};
+        launch_qsa_k4v4_tail_reset(tail);
+        for (int off = 0; off < L; off += 4096) {
+            std::vector<int32_t> hp(4096);
+            std::iota(hp.begin(), hp.end(), off);
+            CK(cudaMemcpy(d_pos_ch, hp.data(), 4096 * sizeof(int32_t), cudaMemcpyHostToDevice));
+            launch_qsa_k4v4_tail_write_kv<D, __half, __nv_bfloat16>(dK, dV, tail, d_k4, d_sc, d_pt, d_pos_ch, 4096, Hkv);
+        }
+        CK(cudaDeviceSynchronize());
+
+        cudaStream_t st;
+        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        launch_qsa_k4v4_tail_prefill_tc<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail, d_pt, d_qpos_big, dGate, 0, dY_d, T_big, Hq, Hkv, st);
+        launch_qsa_k4v4_tail_sparse_prefill_tc<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail, d_pt, d_qpos_big, d_sp, n_sp, dGate, 0, dY_s1, T_big, Hq, Hkv, st);
+        launch_qsa_k4v4_tail_sparse_prefill_tc<D, __half, false>(
+            dQ, reinterpret_cast<const uint32_t*>(d_k4), d_sc, tail, d_pt, d_qpos_small, d_sp, n_sp, dGate, 0, dY_sc, T_small, Hq, Hkv, st);
+        CK(cudaStreamEndCapture(st, &graph));
+        CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+        const size_t nb_big   = hQ.size() * sizeof(__nv_bfloat16);
+        const size_t nb_small = static_cast<size_t>(T_small) * Hq * D * sizeof(__nv_bfloat16);
+        std::vector<uint8_t> ref_d(nb_big), cur_d(nb_big);
+        std::vector<uint8_t> ref_s1(nb_big), cur_s1(nb_big);
+        std::vector<uint8_t> ref_sc(nb_small), cur_sc(nb_small);
+        size_t max_diff_d = 0, max_diff_s1 = 0, max_diff_sc = 0;
+
+        for (int run = 0; run < 10; ++run) {
+            CK(cudaGraphLaunch(exec, st));
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(cur_d.data(),  dY_d,  nb_big,   cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(cur_s1.data(), dY_s1, nb_big,   cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(cur_sc.data(), dY_sc, nb_small, cudaMemcpyDeviceToHost));
+            if (run == 0) {
+                ref_d = cur_d; ref_s1 = cur_s1; ref_sc = cur_sc;
+            } else {
+                max_diff_d  = std::max(max_diff_d,  count_diff_bits(ref_d.data(),  cur_d.data(),  nb_big));
+                max_diff_s1 = std::max(max_diff_s1, count_diff_bits(ref_s1.data(), cur_s1.data(), nb_big));
+                max_diff_sc = std::max(max_diff_sc, count_diff_bits(ref_sc.data(), cur_sc.data(), nb_small));
+            }
+        }
+        std::printf("  10x CUDA Graph (Dense TC + Sparse TC C=1 + Cluster-Split TC C=4): diff_bits=(%zu, %zu, %zu)\n",
+                    max_diff_d, max_diff_s1, max_diff_sc);
+
+        CK(cudaGraphExecDestroy(exec));
+        CK(cudaGraphDestroy(graph));
+        CK(cudaStreamDestroy(st));
+        CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY_d)); CK(cudaFree(dY_s1)); CK(cudaFree(dY_sc));
+        CK(cudaFree(dK)); CK(cudaFree(dV)); CK(cudaFree(dKt)); CK(cudaFree(dVt));
+        CK(cudaFree(d_k4)); CK(cudaFree(d_sc)); CK(cudaFree(d_pt)); CK(cudaFree(d_tpid));
+        CK(cudaFree(d_pos_ch)); CK(cudaFree(d_qpos_big)); CK(cudaFree(d_qpos_small)); CK(cudaFree(d_sp));
+
+        if (max_diff_d != 0 || max_diff_s1 != 0 || max_diff_sc != 0) {
+            std::fprintf(stderr, "  FAIL: TC Prefill CUDA Graph non-determinism!\n");
+            return false;
+        }
+    }
+
+    std::printf("  [PASS] Test 7\n");
+    return true;
+}
+
+// ============================================================================
+// Test 8: Wave F1 Paired Cold-L2 CTL1 -> CAND -> CTL2 Benchmark
+//         Legacy Scalar (`fn_qsa_k4v4_tail_sparse_prefill` / `tail_prefill`)
+//         vs Blackwell TC (`launch_qsa_k4v4_tail_{sparse_,}prefill_tc`)
+// ============================================================================
+static bool run_test8_tc_prefill_cold_l2_benchmark() {
+    std::printf("\n[TEST 8] Wave F1 Paired Cold-L2 CTL1 -> CAND -> CTL2 Prefill Benchmark (gqa=12 & gqa=8)\n");
+    constexpr int D = 256, Hq_max = 24, Hkv = 2, T_max = 2048, L_max = 65536, n_sp = 513, tail_pages = 2;
+    const int max_pages = L_max / kPageTokens;
+    const float scale   = 1.0f / std::sqrt(static_cast<float>(D));
+
+    L2Flusher flusher;
+    flusher.init(128ULL * 1024ULL * 1024ULL);
+
+    const size_t k4_bytes   = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * D * sizeof(uint32_t);
+    const size_t sc_bytes   = static_cast<size_t>(max_pages) * Hkv * kBlocksPerPage * 8 * sizeof(float);
+    const size_t tail_elems = static_cast<size_t>(tail_pages) * Hkv * kPageTokens * D;
+
+    __nv_bfloat16 *dQ, *dGate, *dY;
+    __half *dKt, *dVt;
+    uint8_t *d_k4;
+    float *d_sc;
+    int32_t *d_pt, *d_tpid, *d_qpos, *d_sp;
+
+    CK(cudaMalloc(&dQ, static_cast<size_t>(T_max) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dGate, static_cast<size_t>(T_max) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dY, static_cast<size_t>(T_max) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&dKt, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&dVt, tail_elems * sizeof(__half)));
+    CK(cudaMalloc(&d_k4, k4_bytes));
+    CK(cudaMalloc(&d_sc, sc_bytes));
+    CK(cudaMalloc(&d_pt, max_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tpid, kMaxTailPages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_qpos, T_max * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sp, static_cast<size_t>(T_max) * n_sp * sizeof(int32_t)));
+
+    CK(cudaMemset(dQ, 0x3C, static_cast<size_t>(T_max) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(dGate, 0x3C, static_cast<size_t>(T_max) * Hq_max * D * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(dKt, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(dVt, 0x38, tail_elems * sizeof(__half)));
+    CK(cudaMemset(d_k4, 0x88, k4_bytes));
+    CK(cudaMemset(d_sc, 0x3C, sc_bytes));
+
+    std::vector<int32_t> h_pt(max_pages);
+    std::iota(h_pt.begin(), h_pt.end(), 0);
+    CK(cudaMemcpy(d_pt, h_pt.data(), max_pages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    {
+        int occ_mq4 = 0, occ_sp1 = 0;
+        cudaFuncSetAttribute(qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 12, __half, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(qsa_k4v4_tail_sparse_prefill_tc_kernel<D, 1, 16, __half, false, false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_mq4, qsa_k4v4_tail_mq4_prefill_tc_kernel<D, 4, 12, __half, false>, 256, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ_sp1, qsa_k4v4_tail_sparse_prefill_tc_kernel<D, 1, 16, __half, false, false>, 128, 0);
+        std::printf("  [Occupancy SM120] mq4<4,12>=%d CTAs/SM, sparse_tc<1,16>=%d CTAs/SM\n", occ_mq4, occ_sp1);
+    }
+
+    auto run_paired_prefill = [&](int T, int L, int Hq, bool sparse_mode, const char* tag, bool grp4_aligned = false, bool force_g1 = false) {
+        std::vector<int32_t> h_qpos(T);
+        for (int t = 0; t < T; ++t) h_qpos[t] = (L - T) + t;
+        CK(cudaMemcpy(d_qpos, h_qpos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        const int p_cur = (L - 1) >> 9;
+        int32_t tp_ids[kMaxTailPages] = {-1, -1, -1, -1};
+        for (int k = 0; k < tail_pages; ++k) {
+            const int lp = p_cur - k;
+            if (lp >= 0) tp_ids[lp & (tail_pages - 1)] = lp;
+        }
+        CK(cudaMemcpy(d_tpid, tp_ids, kMaxTailPages * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        if (sparse_mode) {
+            std::vector<int32_t> h_sp(static_cast<size_t>(T) * n_sp);
+            for (int t = 0; t < T; ++t) {
+                const int t_ref    = grp4_aligned ? (t & ~3) : t;
+                const int tot_blks = (h_qpos[t_ref] + 1) >> 2;
+                // Realistic 385 history blocks + 128 tail blocks (513 total = 2,052 tokens)
+                for (int i = 0; i < 385; ++i) {
+                    h_sp[static_cast<size_t>(t) * n_sp + i] = static_cast<int>((static_cast<int64_t>(i) * (tot_blks - 128)) / 385);
+                }
+                for (int i = 0; i < 128; ++i) {
+                    h_sp[static_cast<size_t>(t) * n_sp + 385 + i] = tot_blks - 128 + i;
+                }
+            }
+            CK(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        }
+
+        RollingTailConstView<__half> tv{dKt, dVt, d_tpid, tail_pages};
+        const uint32_t* k4_u32 = reinterpret_cast<const uint32_t*>(d_k4);
+        const int gqa      = Hq / Hkv;
+        const int n_hq_grp = (gqa + 7) >> 3;
+        const int threads  = min(gqa, 8) * 32;
+
+        auto run_ctl = [&]() {
+            if (sparse_mode) {
+                legacy_scalar_qsa_k4v4_tail_sparse_prefill_kernel<__half><<<dim3(T * n_hq_grp, Hkv), threads>>>(
+                    dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, dY, T, Hq, Hkv, scale);
+            } else {
+                launch_qsa_k4v4_tail_prefill<D, __half, false>(
+                    dQ, k4_u32, d_sc, tv, d_pt, d_qpos, dGate, 0, dY, T, Hq, Hkv);
+            }
+        };
+        auto run_cand = [&]() {
+            if (sparse_mode) {
+                if (force_g1) {
+                    qsa_k4v4_tail_sparse_prefill_tc_kernel<D, 1, 16, __half, false, false><<<dim3(T, Hkv), 128>>>(
+                        dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, Hq, Hkv, scale);
+                } else {
+                    launch_qsa_k4v4_tail_sparse_prefill_tc<D, __half, false>(
+                        dQ, k4_u32, d_sc, tv, d_pt, d_qpos, d_sp, n_sp, dGate, 0, dY, T, Hq, Hkv);
+                }
+            } else {
+                launch_qsa_k4v4_tail_prefill_tc<D, __half, false>(
+                    dQ, k4_u32, d_sc, tv, d_pt, d_qpos, dGate, 0, dY, T, Hq, Hkv);
+            }
+        };
+
+        const int iters = (T >= 2048) ? 7 : 15;
+        const double ctl1 = bench_cold_l2_us(flusher, run_ctl,  3, iters);
+        const double cand = bench_cold_l2_us(flusher, run_cand, 3, iters);
+        const double ctl2 = bench_cold_l2_us(flusher, run_ctl,  3, iters);
+        const double ctl_mean = 0.5 * (ctl1 + ctl2);
+        const double speedup  = ctl_mean / cand;
+        std::printf("  [%-34s] CTL1=%7.1f us  CAND=%6.1f us  CTL2=%7.1f us  (mean_CTL=%7.1f us, speedup=%.2fx)\n",
+                    tag, ctl1, cand, ctl2, ctl_mean, speedup);
+    };
+
+    run_paired_prefill(   4, 16384, 24, true,  "Sparse T=   4 L=16K gqa=12 (Warm)");
+    run_paired_prefill(  25, 16384, 24, true,  "Sparse T=  25 L=16K gqa=12 (Warm)");
+    run_paired_prefill(  64, 16384, 24, true,  "Sparse T=  64 L=16K gqa=12");
+    run_paired_prefill( 512, 65536, 24, true,  "Sparse T= 512 L=64K gqa=12");
+    run_paired_prefill(2048, 16384, 24, true,  "Sparse T=2048 L=16K gqa=12");
+    run_paired_prefill(2048, 65536, 24, true,  "Sparse T=2048 L=64K gqa=12");
+    run_paired_prefill(2048, 65536, 24, true,  "Sparse T=2048 L=64K gqa=12 (grp4)", true,  false);
+    run_paired_prefill(2048, 65536, 24, true,  "Sparse T=2048 L=64K gqa=12 (G=1)",  false, true);
+    run_paired_prefill(2048, 65536, 16, true,  "Sparse T=2048 L=64K gqa= 8");
+    run_paired_prefill( 512,  2048, 24, false, "Dense  T= 512 L= 2K gqa=12");
+    run_paired_prefill(2048,  2048, 24, false, "Dense  T=2048 L= 2K gqa=12");
+    run_paired_prefill(2048,  2048, 16, false, "Dense  T=2048 L= 2K gqa= 8");
+
+    flusher.destroy();
+    CK(cudaFree(dQ)); CK(cudaFree(dGate)); CK(cudaFree(dY));
+    CK(cudaFree(dKt)); CK(cudaFree(dVt)); CK(cudaFree(d_k4)); CK(cudaFree(d_sc));
+    CK(cudaFree(d_pt)); CK(cudaFree(d_tpid)); CK(cudaFree(d_qpos)); CK(cudaFree(d_sp));
+
+    std::printf("  [PASS] Test 8\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -1733,12 +2326,14 @@ int main() {
     std::printf("Device: %s (SM %d.%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     std::printf("==========================================================================\n");
 
-    if (!run_test1_wht_and_flush_exactness()) return 1;
-    if (!run_test2_rolling_wrap_around())     return 1;
-    if (!run_test3_speculative_rollback())    return 1;
-    if (!run_test4_cuda_graph_determinism())  return 1;
-    if (!run_test5_kld_quality_benchmark())   return 1;
-    if (!run_test6_cold_l2_speed_benchmark()) return 1;
+    if (!run_test1_wht_and_flush_exactness())      return 1;
+    if (!run_test2_rolling_wrap_around())          return 1;
+    if (!run_test3_speculative_rollback())         return 1;
+    if (!run_test4_cuda_graph_determinism())       return 1;
+    if (!run_test5_kld_quality_benchmark())        return 1;
+    if (!run_test6_cold_l2_speed_benchmark())      return 1;
+    if (!run_test7_tc_prefill_parity_and_graph())  return 1;
+    if (!run_test8_tc_prefill_cold_l2_benchmark()) return 1;
 
     std::printf("\nALL PHASE 3 ROLLING FP16/BF16 KV TAIL TESTS PASSED!\n");
     return 0;
