@@ -3251,7 +3251,7 @@ public:
                             bay_dec.width_k >= 2 && k_prop >= 2) {
                             run_sam_step = true;
                             sam_k_run    = std::min(bay_dec.width_k, k_prop);
-                        } else if (bay_dec.action == SpecActionKind::PLAIN &&
+                        } else if (bay_dec.action == SpecActionKind::PLAIN && !greedy_req &&
                                    spec_ctrl_.source_obs_steps(SpecSource::DRAFTER, !greedy_req) >= 8) {
                             force_plain_step = true;
                         }
