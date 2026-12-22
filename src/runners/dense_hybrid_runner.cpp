@@ -329,7 +329,8 @@ inline size_t optc_muse_cow_swa_max_bytes() noexcept {
     static const size_t val = []() -> size_t {
         const size_t avail_ram = probe_host_avail_ram_bytes();
         const size_t ram_cap   = (avail_ram > 0ULL) ? (avail_ram / 4ULL) : (2ULL << 30);
-        const char* v = std::getenv("OPTC_MUSE_COW_SWA_MB");
+        const char* v = std::getenv("OPTC_MUSE_COW_SWA_MAX_MB");
+        if (!v || !*v) v = std::getenv("OPTC_MUSE_COW_SWA_MB");
         if (v && *v) {
             const long long mb = std::strtoll(v, nullptr, 10);
             if (mb <= 0) return 0ULL;
@@ -4482,9 +4483,21 @@ public:
             populate_batch_pool_stats(res);
             return res;
         }
+        const int64_t max_row_cap = static_cast<int64_t>(
+            std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_));
+        int64_t decode_rows = 0;
+        int64_t varlen_rows = 0;
+        for (const auto& op : plan.seq_ops) {
+            if (op.slot_id < 0) continue;
+            if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
+                ++decode_rows;
+            } else if (op.n_tokens > 0) {
+                varlen_rows += static_cast<int64_t>(op.n_tokens);
+            }
+        }
         if (n_ops > dense_launch::kDenseBatchMaxSlots ||
-            plan.total_rows > dense_launch::kDenseBatchMaxTokBudget ||
-            plan.total_rows > max_prefill_chunk_) {
+            decode_rows > max_row_cap ||
+            varlen_rows > max_row_cap) {
             res.ok = false;
             populate_batch_pool_stats(res);
             return res;
@@ -9151,11 +9164,12 @@ private:
         batch_caps_.fixed_state_bytes_per_slot   = target_swa_slot_bytes_;
         batch_caps_.vram_budget_bytes            = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch     = arena_ ? arena_->used_bytes() : 0ULL;
-        batch_caps_.recommended_b_tok            = std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_);
-        batch_caps_.max_spec_slots               = 16;
-        batch_caps_.uses_heavy_drafter           = has_drafter_;
-        batch_caps_.max_context_per_slot         = max_ctx_;
-        batch_caps_.supports_batch_speculation   = false;
+        batch_caps_.recommended_b_tok              = std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_);
+        batch_caps_.max_spec_slots                 = 16;
+        batch_caps_.uses_heavy_drafter             = has_drafter_;
+        batch_caps_.max_context_per_slot           = max_ctx_;
+        batch_caps_.supports_batch_speculation     = false;
+        batch_caps_.separate_decode_prefill_budget = true;
 
         batch_ready_ = batch_enabled;
     }

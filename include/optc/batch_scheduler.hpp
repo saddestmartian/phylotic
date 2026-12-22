@@ -790,20 +790,26 @@ public:
 
         std::string utf8_carry = ticket->initial_utf8_carry;
         std::string piece;
-        bool client_cancelled     = false;
-        bool stop_matched         = false;
-        bool saw_terminal         = false;
-        bool saw_error            = false;
-        bool saw_cancel           = false;
-        bool rechecked_after_done = false;
+        int  worker_consumed_tokens = ticket->promoted_emitted_tokens;
+        bool client_cancelled       = false;
+        bool stop_matched           = false;
+        bool saw_terminal           = false;
+        bool saw_error              = false;
+        bool saw_cancel             = false;
+        bool rechecked_after_done   = false;
+
+        auto mark_stop_matched = [&]() noexcept {
+            stop_matched = true;
+            ticket->stop_matched_tokens.store(worker_consumed_tokens, std::memory_order_release);
+            ticket->stop_matched_finish.store(true, std::memory_order_release);
+        };
 
         // Deliver any stop-filter bytes held back by SOLO before popping the first batch token.
         if (!ticket->promoted_pending_stop_text.empty()) {
             if (ticket->force_cancelled.load(std::memory_order_acquire)) {
                 saw_cancel = true;
             } else if (progress.stop_matched.load(std::memory_order_acquire)) {
-                stop_matched = true;
-                ticket->stop_matched_finish.store(true, std::memory_order_release);
+                mark_stop_matched();
                 sched_cv_.notify_one();
             } else if (progress.cancelled.load(std::memory_order_acquire) ||
                        ticket->ticket_cancelled.load(std::memory_order_acquire)) {
@@ -811,8 +817,7 @@ public:
                 sched_cv_.notify_one();
             } else if (ticket->on_piece && !ticket->on_piece(ticket->promoted_pending_stop_text)) {
                 if (progress.stop_matched.load(std::memory_order_acquire)) {
-                    stop_matched = true;
-                    ticket->stop_matched_finish.store(true, std::memory_order_release);
+                    mark_stop_matched();
                 } else {
                     progress.cancelled.store(true, std::memory_order_release);
                     client_cancelled = true;
@@ -829,8 +834,7 @@ public:
                 break;
             }
             if (progress.stop_matched.load(std::memory_order_acquire)) {
-                stop_matched = true;
-                ticket->stop_matched_finish.store(true, std::memory_order_release);
+                mark_stop_matched();
                 sched_cv_.notify_one();
                 break;
             }
@@ -876,12 +880,12 @@ public:
                         break;
                     }
                     if (e.token_id >= 0) {
+                        ++worker_consumed_tokens;
                         piece.clear();
                         if (runner->decode_token_piece(e.token_id, utf8_carry, piece) && !piece.empty()) {
                             if (ticket->on_piece && !ticket->on_piece(piece)) {
                                 if (progress.stop_matched.load(std::memory_order_acquire)) {
-                                    stop_matched = true;
-                                    ticket->stop_matched_finish.store(true, std::memory_order_release);
+                                    mark_stop_matched();
                                 } else {
                                     progress.cancelled.store(true, std::memory_order_release);
                                     client_cancelled = true;
@@ -938,10 +942,12 @@ public:
             if (ticket->on_piece) {
                 if (!ticket->on_piece(utf8_carry)) {
                     if (progress.stop_matched.load(std::memory_order_acquire)) {
-                        stop_matched = true;
+                        mark_stop_matched();
+                        sched_cv_.notify_one();
                     } else {
                         progress.cancelled.store(true, std::memory_order_release);
                         client_cancelled = true;
+                        sched_cv_.notify_one();
                     }
                 }
             }
@@ -967,12 +973,13 @@ public:
         }
         sched_cv_.notify_one();
 
-        if (stop_matched) {
-            out.reject              = IngressRejectKind::kNone;
-            out.http_status         = 200;
+        if (stop_matched || progress.stop_matched.load(std::memory_order_acquire)) {
+            out.reject                  = IngressRejectKind::kNone;
+            out.http_status             = 200;
             out.error_code.clear();
             out.error_message.clear();
-            out.stats.finish_reason = "stop";
+            out.stats.completion_tokens = worker_consumed_tokens;
+            out.stats.finish_reason     = "stop";
         } else if (client_cancelled || saw_cancel) {
             if (out.reject == IngressRejectKind::kNone) {
                 out.reject        = IngressRejectKind::kCancelled499;
@@ -1064,6 +1071,7 @@ private:
         std::vector<int32_t>     prompt_tokens;
         std::string              initial_utf8_carry;
         std::string              promoted_pending_stop_text;
+        int                      promoted_emitted_tokens = 0;
         bool                     tokenized      = false;
         int                      required_pages = 0;
         int64_t                  enqueued_us    = 0;
@@ -1079,6 +1087,7 @@ private:
         bool                     worker_done    = false;
         std::atomic<bool>        ticket_cancelled{false};
         std::atomic<bool>        stop_matched_finish{false};
+        std::atomic<int>         stop_matched_tokens{-1};
         std::atomic<bool>        force_cancelled{false};
         IngressSubmitOutcome     outcome;
     };
@@ -1149,6 +1158,22 @@ private:
         if (t->ticket_cancelled.load(std::memory_order_acquire)) return true;
         if (t->progress && t->progress->cancelled.load(std::memory_order_acquire)) return true;
         return false;
+    }
+
+    static bool is_ticket_stop_matched(const std::shared_ptr<RequestTicket>& t) noexcept {
+        if (!t) return false;
+        if (t->stop_matched_finish.load(std::memory_order_acquire)) return true;
+        if (t->progress && t->progress->stop_matched.load(std::memory_order_acquire)) return true;
+        return false;
+    }
+
+    static int resolve_stop_matched_tokens(const std::shared_ptr<RequestTicket>& t, int32_t sl_gen_n) noexcept {
+        if (!t) return static_cast<int>(sl_gen_n);
+        const int matched_toks = t->stop_matched_tokens.load(std::memory_order_acquire);
+        if (matched_toks >= 0) {
+            return (std::min)(matched_toks, static_cast<int>(sl_gen_n));
+        }
+        return static_cast<int>(sl_gen_n);
     }
 
     static int64_t now_us() noexcept {
@@ -1358,11 +1383,15 @@ private:
 
         release_runner_slot_if_admitted(runner, slot_id);
         if (st_ticket) {
+            const bool stop_hit = is_ticket_stop_matched(st_ticket);
+            const int eff_comp_toks = stop_hit
+                ? resolve_stop_matched_tokens(st_ticket, sl.gen_n)
+                : static_cast<int>(sl.gen_n);
             std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
             st_ticket->outcome.reject                  = IngressRejectKind::kNone;
             st_ticket->outcome.http_status             = 200;
             st_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
-            st_ticket->outcome.stats.completion_tokens = sl.gen_n;
+            st_ticket->outcome.stats.completion_tokens = eff_comp_toks;
             st_ticket->outcome.stats.cache_n           = sl.cache_n;
             st_ticket->outcome.stats.prefill_ms        =
                 (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
@@ -1371,7 +1400,7 @@ private:
                     ? static_cast<double>(end_ts - sl.first_tok_us) / 1000.0
                     : 0.0;
             st_ticket->outcome.stats.decode_ms         = rt.solo_decode_ms + batch_dec_ms;
-            st_ticket->outcome.stats.finish_reason     = finish_reason;
+            st_ticket->outcome.stats.finish_reason     = stop_hit ? "stop" : finish_reason;
         }
         push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, end_ts);
         sl.pages_leased = 0;
@@ -1594,6 +1623,7 @@ private:
 
                     ticket->initial_utf8_carry         = handoff.utf8_carry;
                     ticket->promoted_pending_stop_text = handoff.pending_stop_text;
+                    ticket->promoted_emitted_tokens    = handoff.emitted_tokens;
 
                     sched_slot_tickets_[static_cast<size_t>(sid)] = ticket;
                     rt.gpu_active           = true;
@@ -1706,11 +1736,10 @@ private:
 
             // 1b. Handle stop-string clean finish (`progress->stop_matched`) or client-side cancel.
             auto& cur_ticket = sched_slot_tickets_[static_cast<size_t>(sid)];
-            if (cur_ticket &&
-                (cur_ticket->stop_matched_finish.load(std::memory_order_acquire) ||
-                 (cur_ticket->progress && cur_ticket->progress->stop_matched.load(std::memory_order_acquire)))) {
+            if (cur_ticket && is_ticket_stop_matched(cur_ticket)) {
                 release_runner_slot_if_admitted(runner, sid);
                 auto done_ticket = cur_ticket;
+                const int eff_comp_toks = resolve_stop_matched_tokens(done_ticket, sl.gen_n);
                 clear_slot_live_ticket(sid);
                 {
                     std::lock_guard<std::mutex> tlk(done_ticket->ticket_mu);
@@ -1719,7 +1748,7 @@ private:
                     done_ticket->outcome.error_code.clear();
                     done_ticket->outcome.error_message.clear();
                     done_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
-                    done_ticket->outcome.stats.completion_tokens = sl.gen_n;
+                    done_ticket->outcome.stats.completion_tokens = eff_comp_toks;
                     done_ticket->outcome.stats.cache_n           = sl.cache_n;
                     done_ticket->outcome.stats.prefill_ms        =
                         (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
@@ -2100,15 +2129,20 @@ private:
             budget_rem      -= op.n_tokens;
         }
 
-        // Pass 2: Chunked prefill packing with remaining budget `budget_rem`.
+        // Pass 2: Chunked prefill packing with `prefill_budget_rem`.
+        // When `caps.separate_decode_prefill_budget` is true, prefill runs in its own runner sub-step
+        // with an independent `b_tok` budget (eliminating extra 1-token boundary steps while decoding).
         // Snap prefill chunks cleanly onto exact `page_tokens` (512-token) CoW prefix boundaries
-        // even while 1..63 sibling slots are actively decoding.
+        // whenever a chunk would cross a full prefix block boundary.
+        int prefill_budget_rem = caps.separate_decode_prefill_budget
+            ? (std::max)(1, b_tok)
+            : budget_rem;
         for (int sid = 0; sid < eff_max; ++sid) {
             auto& sl = slots_->slots[static_cast<size_t>(sid)];
             auto& rt = slot_rt_[static_cast<size_t>(sid)];
             if (!sl.occupied || !rt.gpu_active || !sl.is_prefilling) continue;
             if (!rt.overflow_queue.empty() || sl.token_ring.full()) continue;
-            if (budget_rem <= 0) break;
+            if (prefill_budget_rem <= 0) break;
 
             const int rem_prompt = sl.prompt_n - sl.prefill_cursor;
             if (rem_prompt <= 0) {
@@ -2117,7 +2151,7 @@ private:
             }
             const int next_boundary    = ((sl.prefill_cursor / page_tokens) + 1) * page_tokens;
             const int dist_to_boundary = next_boundary - sl.prefill_cursor;
-            int chunk = (std::min)(rem_prompt, budget_rem);
+            int chunk = (std::min)(rem_prompt, prefill_budget_rem);
             if (next_boundary < sl.prompt_n && chunk > dist_to_boundary) {
                 const int target_end = ((sl.prefill_cursor + chunk) / page_tokens) * page_tokens;
                 if (target_end > sl.prefill_cursor) {
@@ -2136,9 +2170,9 @@ private:
                     sl.prompt_tokens[static_cast<size_t>(sl.prefill_cursor + k)]);
             }
             plan.seq_ops.push_back(op);
-            plan.total_rows += chunk;
-            budget_rem      -= chunk;
-            any_prefill      = true;
+            plan.total_rows    += chunk;
+            prefill_budget_rem -= chunk;
+            any_prefill         = true;
         }
 
         if (plan.seq_ops.empty()) {
@@ -2370,11 +2404,15 @@ private:
             if (finished_slot) {
                 release_runner_slot_if_admitted(runner, out.slot_id);
                 if (st_ticket) {
+                    const bool stop_hit = is_ticket_stop_matched(st_ticket);
+                    const int eff_comp_toks = stop_hit
+                        ? resolve_stop_matched_tokens(st_ticket, sl.gen_n)
+                        : static_cast<int>(sl.gen_n);
                     std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
                     st_ticket->outcome.reject                  = IngressRejectKind::kNone;
                     st_ticket->outcome.http_status             = 200;
                     st_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
-                    st_ticket->outcome.stats.completion_tokens = sl.gen_n;
+                    st_ticket->outcome.stats.completion_tokens = eff_comp_toks;
                     st_ticket->outcome.stats.cache_n           = sl.cache_n;
                     st_ticket->outcome.stats.prefill_ms        =
                         (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
@@ -2383,7 +2421,7 @@ private:
                             ? static_cast<double>(step_end_us - sl.first_tok_us) / 1000.0
                             : 0.0;
                     st_ticket->outcome.stats.decode_ms         = rt.solo_decode_ms + batch_dec_ms;
-                    st_ticket->outcome.stats.finish_reason     = finished_eos ? "stop" : "length";
+                    st_ticket->outcome.stats.finish_reason     = (stop_hit || finished_eos) ? "stop" : "length";
                 }
                 sl.pages_leased = 0;
                 rt.gpu_active   = false;

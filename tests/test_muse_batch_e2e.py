@@ -22,8 +22,10 @@ Verifies end-to-end through real `OptcHttpServer` + `BatchScheduler` + `DenseHyb
   4. CoW `>512`-tok shared-prefix concurrent parity (`3/3` strict with `--model`; `3/3` HTTP 200
      + non-empty + clean idle `kv_pages_used == 0` on `muse_mini`) + mid-flight client TCP abort
      cancel returning cleanly with `active_slots == 0`, `kv_pages_used == 0` (0 leaks).
-  5. Batch `stop` string exact parity (`c=4` streaming & non-streaming mid-token/cross-token stops:
-     zero leaked stop/partial prefix, preserved pre-stop text, `finish_reason == "stop"`).
+  5. Batch `stop` string exact parity (`c=4` streaming & non-streaming mid-token/cross-token stops +
+     `c=6` stop-match metadata parity at `max_tokens in {stop_tok, stop_tok+2, 40}`: zero leaked
+     stop/partial prefix, preserved pre-stop text, `finish_reason == "stop"`, exact
+     `usage.completion_tokens == solo_completion_tokens`).
   6. Lossless `c=1 -> c=2` promotion with 16-char non-matching `stop` (`pending_stop_text` handoff:
      zero missing 15-byte gap in streamed Req1 output).
   7. Context limit clamp in batch mode (`max_tokens=8192` near `max_ctx` across 3 concurrent slots:
@@ -784,7 +786,7 @@ def run_e2e_tests(
             )
 
             # -----------------------------------------------------------------
-            # Check 5: Batch `stop` String Exact Parity (Finding #1)
+            # Check 5: Batch `stop` String & Metadata Exact Parity (Finding #1 + Addition #1)
             # -----------------------------------------------------------------
             never_stop = "__NEVER_MATCH_16"
             stop_prompt = promo_p1
@@ -795,19 +797,21 @@ def run_e2e_tests(
                 wait_for_idle_telemetry(port)
                 base_c4 = run_concurrent_batch(port, [cand_prompt] * 4, max_tokens=24, temperature=0.0)
                 wait_for_idle_telemetry(port)
-                lcp = longest_common_prefix([base_c1, *base_c4])
+                base_c6 = run_concurrent_batch(port, [cand_prompt] * 6, max_tokens=24, temperature=0.0)
+                wait_for_idle_telemetry(port)
+                lcp = longest_common_prefix([base_c1, *base_c4, *base_c6])
                 if len(lcp) >= 14:
                     stop_prompt = cand_prompt
                     common_stop_base = lcp
                     break
             assert len(common_stop_base) >= 14, (
-                f"Could not find >=14-char shared c=1/c=4 baseline for stop parity test"
+                f"Could not find >=14-char shared c=1/c=4/c=6 baseline for stop parity test"
             )
 
             stop_mid, expected_mid = pick_stop_substring(common_stop_base, 4, 3)
             stop_cross, expected_cross = pick_stop_substring(common_stop_base, 7, 5)
 
-            # Solo c=1 stop references
+            # Solo c=1 stop references (text, finish_reason, and exact completion_tokens)
             st_sm, solo_mid, data_sm = chat_completion_sync(
                 port, stop_prompt, max_tokens=24, temperature=0.0, stop=[stop_mid, never_stop]
             )
@@ -818,6 +822,8 @@ def run_e2e_tests(
             assert solo_mid == expected_mid, (
                 f"Solo stop_mid mismatch: got={solo_mid!r} expected={expected_mid!r}"
             )
+            _, solo_mid_ctoks, _ = extract_usage_tokens(data_sm)
+            assert solo_mid_ctoks > 0, f"Solo stop_mid expected completion_tokens > 0, got: {data_sm}"
 
             st_sc, solo_cross, data_sc = chat_completion_sync(
                 port, stop_prompt, max_tokens=24, temperature=0.0, stop=[stop_cross, never_stop]
@@ -829,75 +835,150 @@ def run_e2e_tests(
             assert solo_cross == expected_cross, (
                 f"Solo stop_cross mismatch: got={solo_cross!r} expected={expected_cross!r}"
             )
+            _, solo_cross_ctoks, _ = extract_usage_tokens(data_sc)
+            assert solo_cross_ctoks > 0, f"Solo stop_cross expected completion_tokens > 0, got: {data_sc}"
+
+            # Also verify solo at exact max_tokens == solo_mid_ctoks returns finish_reason='stop'
+            st_sm_eq, solo_mid_eq, data_sm_eq = chat_completion_sync(
+                port,
+                stop_prompt,
+                max_tokens=solo_mid_ctoks,
+                temperature=0.0,
+                stop=[stop_mid, never_stop],
+            )
+            assert st_sm_eq == 200, f"Solo stop_mid@exact failed HTTP {st_sm_eq}"
+            assert (data_sm_eq.get("choices") or [{}])[0].get("finish_reason") == "stop", (
+                f"Solo stop_mid@exact expected finish_reason='stop', got: {data_sm_eq}"
+            )
+            assert solo_mid_eq == expected_mid, (
+                f"Solo stop_mid@exact mismatch: got={solo_mid_eq!r} expected={expected_mid!r}"
+            )
+            _, solo_mid_eq_ctoks, _ = extract_usage_tokens(data_sm_eq)
+            assert solo_mid_eq_ctoks == solo_mid_ctoks, (
+                f"Solo stop_mid@exact completion_tokens={solo_mid_eq_ctoks} != {solo_mid_ctoks}"
+            )
             wait_for_idle_telemetry(port)
 
-            # Concurrent c=4 batch: 2 non-streaming + 2 streaming across stop_mid & stop_cross
+            # 5a. Concurrent c=4 batch: 2 non-streaming + 2 streaming across stop_mid & stop_cross
             bar_stop = threading.Barrier(4)
-            stop_specs: list[tuple[str, str, str, bool]] = [
-                ("mid_sync", stop_mid, expected_mid, False),
-                ("mid_sse", stop_mid, expected_mid, True),
-                ("cross_sync", stop_cross, expected_cross, False),
-                ("cross_sse", stop_cross, expected_cross, True),
+            stop_specs: list[tuple[str, str, str, int, bool]] = [
+                ("mid_sync", stop_mid, expected_mid, solo_mid_ctoks, False),
+                ("mid_sse", stop_mid, expected_mid, solo_mid_ctoks, True),
+                ("cross_sync", stop_cross, expected_cross, solo_cross_ctoks, False),
+                ("cross_sse", stop_cross, expected_cross, solo_cross_ctoks, True),
             ]
-            stop_results: dict[str, tuple[int, str, str | None]] = {}
+            stop_results: dict[str, tuple[int, str, str | None, int]] = {}
 
-            def _stop_worker(name: str, stop_tok: str, is_sse: bool) -> None:
+            def _stop_worker(name: str, stop_tok: str, max_toks: int, is_sse: bool, bar: threading.Barrier, out_map: dict[str, tuple[int, str, str | None, int]]) -> None:
                 stops = [stop_tok, never_stop]
                 if is_sse:
                     meta: dict[str, Any] = {}
                     st_w, txt_w, _ = chat_completion_sse(
                         port,
                         stop_prompt,
-                        max_tokens=24,
+                        max_tokens=max_toks,
                         temperature=0.0,
                         stop=stops,
-                        ready_barrier=bar_stop,
+                        ready_barrier=bar,
                         meta_out=meta,
                     )
-                    stop_results[name] = (st_w, txt_w, meta.get("finish_reason"))
+                    _, ct_w, _ = extract_usage_tokens({"usage": meta.get("usage") or {}})
+                    out_map[name] = (st_w, txt_w, meta.get("finish_reason"), ct_w)
                 else:
                     st_w, txt_w, data_w = chat_completion_sync(
                         port,
                         stop_prompt,
-                        max_tokens=24,
+                        max_tokens=max_toks,
                         temperature=0.0,
                         stop=stops,
-                        ready_barrier=bar_stop,
+                        ready_barrier=bar,
                     )
                     fr_w = (data_w.get("choices") or [{}])[0].get("finish_reason")
-                    stop_results[name] = (st_w, txt_w, fr_w)
+                    _, ct_w, _ = extract_usage_tokens(data_w)
+                    out_map[name] = (st_w, txt_w, fr_w, ct_w)
 
             stop_threads = [
-                threading.Thread(target=_stop_worker, args=(name, stp, is_sse))
-                for name, stp, _, is_sse in stop_specs
+                threading.Thread(
+                    target=_stop_worker,
+                    args=(name, stp, 24, is_sse, bar_stop, stop_results),
+                )
+                for name, stp, _, _, is_sse in stop_specs
             ]
             for t in stop_threads:
                 t.start()
             for t in stop_threads:
                 t.join(timeout=120.0)
-                assert not t.is_alive(), "Check 5 stop worker timed out"
+                assert not t.is_alive(), "Check 5a stop worker timed out"
 
-            for name, stop_tok, exp_txt, _ in stop_specs:
-                st_w, txt_w, fr_w = stop_results[name]
-                assert st_w == 200, f"Check 5 worker {name} failed HTTP {st_w}"
+            for name, stop_tok, exp_txt, exp_ctoks, _ in stop_specs:
+                st_w, txt_w, fr_w, ct_w = stop_results[name]
+                assert st_w == 200, f"Check 5a worker {name} failed HTTP {st_w}"
                 assert fr_w == "stop", (
-                    f"Check 5 worker {name} expected finish_reason='stop', got {fr_w!r} (txt={txt_w!r})"
+                    f"Check 5a worker {name} expected finish_reason='stop', got {fr_w!r} (txt={txt_w!r})"
+                )
+                assert ct_w == exp_ctoks, (
+                    f"Check 5a worker {name} completion_tokens={ct_w} != solo {exp_ctoks} (txt={txt_w!r})"
                 )
                 assert stop_tok not in txt_w, (
-                    f"Check 5 worker {name} leaked stop string {stop_tok!r} in {txt_w!r}"
+                    f"Check 5a worker {name} leaked stop string {stop_tok!r} in {txt_w!r}"
                 )
                 assert txt_w == exp_txt, (
-                    f"Check 5 worker {name} pre-stop text corrupted/mismatched!\n"
+                    f"Check 5a worker {name} pre-stop text corrupted/mismatched!\n"
                     f"  stop    : {stop_tok!r}\n"
                     f"  expected: {exp_txt!r}\n"
                     f"  got     : {txt_w!r}"
                 )
             wait_for_idle_telemetry(port)
+
+            # 5b. Concurrent c=6 batch: stop-match metadata parity across exact max_tokens
+            # boundaries (max_tokens == stop_tok, stop_tok + 2, and 40) in both sync & SSE!
+            stop_tok_n = solo_mid_ctoks
+            bar_stop_meta = threading.Barrier(6)
+            stop_meta_specs: list[tuple[str, int, bool]] = [
+                ("eq_sync", stop_tok_n, False),
+                ("eq_sse", stop_tok_n, True),
+                ("p2_sync", stop_tok_n + 2, False),
+                ("p2_sse", stop_tok_n + 2, True),
+                ("m40_sync", 40, False),
+                ("m40_sse", 40, True),
+            ]
+            stop_meta_results: dict[str, tuple[int, str, str | None, int]] = {}
+            stop_meta_threads = [
+                threading.Thread(
+                    target=_stop_worker,
+                    args=(name, stop_mid, mt, is_sse, bar_stop_meta, stop_meta_results),
+                )
+                for name, mt, is_sse in stop_meta_specs
+            ]
+            for t in stop_meta_threads:
+                t.start()
+            for t in stop_meta_threads:
+                t.join(timeout=120.0)
+                assert not t.is_alive(), "Check 5b stop-metadata worker timed out"
+
+            for name, mt, _ in stop_meta_specs:
+                st_w, txt_w, fr_w, ct_w = stop_meta_results[name]
+                assert st_w == 200, f"Check 5b worker {name} (max_tokens={mt}) failed HTTP {st_w}"
+                assert fr_w == "stop", (
+                    f"Check 5b worker {name} (max_tokens={mt}) expected finish_reason='stop', "
+                    f"got {fr_w!r} (ct={ct_w}, txt={txt_w!r})"
+                )
+                assert ct_w == stop_tok_n, (
+                    f"Check 5b worker {name} (max_tokens={mt}) expected completion_tokens={stop_tok_n}, "
+                    f"got {ct_w} (txt={txt_w!r})"
+                )
+                assert stop_mid not in txt_w, (
+                    f"Check 5b worker {name} (max_tokens={mt}) leaked stop {stop_mid!r} in {txt_w!r}"
+                )
+                assert txt_w == expected_mid, (
+                    f"Check 5b worker {name} (max_tokens={mt}) text mismatch: "
+                    f"got={txt_w!r} expected={expected_mid!r}"
+                )
+            wait_for_idle_telemetry(port)
             print(
-                f"  [PASS 5/8] Batch stop string exact parity (c=4 sync+SSE, "
-                f"stop_mid={stop_mid!r} -> {len(expected_mid)}B, "
-                f"stop_cross={stop_cross!r} -> {len(expected_cross)}B, "
-                f"4/4 finish_reason='stop', 0 dropped/leaked bytes)",
+                f"  [PASS 5/8] Batch stop string & metadata exact parity (c=4 mid/cross + "
+                f"c=6 max_tokens={{stop_tok={stop_tok_n}, {stop_tok_n + 2}, 40}} sync+SSE: "
+                f"10/10 finish_reason='stop', exact completion_tokens==solo, 0 dropped/leaked bytes)",
                 flush=True,
             )
 

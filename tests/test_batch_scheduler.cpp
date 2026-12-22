@@ -31,7 +31,8 @@
 //  25. sl.cur_pos regression (decode step 1 == P, step 2 == P+1, exact 0 -> 512 -> P 2-chunk prefill)
 //  26. BatchCapabilities::max_context_per_slot clamp (max_tokens=8192, max_context_per_slot=64, prompt=50 -> 200 "length", 14 toks, 0 OOB)
 //  27. SoloPromoteHandoff::pending_stop_text lossless handoff + cross-boundary stop match through live OptcHttpServer
-//  28. 512-boundary prefill alignment under active decode (n_dec=1, B_tok=512, P=1271 -> exact 512 & 1024 boundaries)
+//  28. 512-boundary prefill alignment under active decode (shared vs separate_decode_prefill_budget: 5 steps vs 3 steps)
+//  29. Batch stop-match metadata (exact completion_tokens == stop_tok & finish_reason == "stop" under overshoot & max_tokens edge cases)
 
 #include "optc/batch_scheduler.hpp"
 
@@ -231,6 +232,10 @@ public:
     std::string       handoff_pending_stop_text;
     bool              record_ops                 = false;
     std::vector<RecordedOp> recorded_ops;
+    uint32_t          watch_tag                  = 0;
+    std::atomic<int>  watch_tag_emitted{0};
+    std::atomic<bool> watch_tag_released{false};
+    bool              disable_mock_eos           = false;
     bool              last_init_has_temperature  = false;
     bool              last_init_has_top_p        = false;
 
@@ -457,6 +462,9 @@ public:
         if (slot_id < 0 || slot_id >= kMaxBatchSlots) return;
         auto& sd = slots_[static_cast<size_t>(slot_id)];
         if (sd.occupied) {
+            if (watch_tag != 0 && sd.tag == watch_tag) {
+                watch_tag_released.store(true, std::memory_order_release);
+            }
             sd.occupied = false;
             released_count.fetch_add(1, std::memory_order_relaxed);
             active_runner_slots.fetch_sub(1, std::memory_order_relaxed);
@@ -561,18 +569,21 @@ public:
                     ? 1
                     : (std::max)(1, (std::min)(emit_per_step, (std::min)(plan.spec_policy_b, 16)));
                 for (int k = 0; k < k_want; ++k) {
-                    if (sd.next_emit_idx >= sd.target_tokens) {
+                    if (!disable_mock_eos && sd.next_emit_idx >= sd.target_tokens) {
                         out.hit_eos = true;
                         break;
                     }
                     out.emitted_tokens[out.n_emitted++] =
                         make_mock_token(sd.tag, static_cast<uint32_t>(sd.next_emit_idx));
                     sd.next_emit_idx += 1;
+                    if (watch_tag != 0 && sd.tag == watch_tag) {
+                        watch_tag_emitted.fetch_add(1, std::memory_order_release);
+                    }
                     if (!op.is_prefill) {
                         sd.cur_pos += 1;
                     }
                     res.decode_tokens_emitted += 1;
-                    if (sd.next_emit_idx >= sd.target_tokens) {
+                    if (!disable_mock_eos && sd.next_emit_idx >= sd.target_tokens) {
                         out.hit_eos = true;
                         break;
                     }
@@ -3382,81 +3393,272 @@ static void test_solo_promote_pending_stop_text() {
 }
 
 // ============================================================================
-// Test 28: 512-Boundary Prefill Alignment Under Active Decode (`n_dec=1`, `B_tok=512`, `P=1271`)
+// Test 28: 512-Boundary Prefill Alignment Under Active Decode (Shared vs Separate Budget)
 // ============================================================================
 static void test_512_boundary_prefill_alignment_under_active_decode() {
-    BatchCapabilities caps;
-    caps.supports_continuous_batching = true;
-    caps.supports_solo_promotion      = true;
-    caps.max_slots_hardware           = 8;
-    caps.max_slots_configured         = 8;
-    caps.context_pool_tokens          = 65536;
-    caps.kv_page_tokens               = 512;
-    caps.total_kv_pages               = 128;
-    caps.recommended_b_tok            = 512;
+    // 28a. separate_decode_prefill_budget=false (shared budget_rem=511): 5 steps landing cleanly on 512 & 1024
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = true;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.kv_page_tokens                 = 512;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.separate_decode_prefill_budget = false;
 
-    MockBatchRunner runner(caps);
-    runner.record_ops    = true;
-    runner.solo_step_ms  = 12;
-    runner.batch_step_ms = 2;
+        MockBatchRunner runner(caps);
+        runner.record_ops    = true;
+        runner.solo_step_ms  = 12;
+        runner.batch_step_ms = 2;
 
-    BatchSchedulerConfig cfg;
-    cfg.max_slots = 8;
-    BatchScheduler sched(&runner, cfg);
-    runner.prefill_hook_target = &sched;
-    sched.start();
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
 
-    std::string out_dec, out_pf;
-    IngressSubmitOutcome res_dec, res_pf;
+        std::string out_dec, out_pf;
+        IngressSubmitOutcome res_dec, res_pf;
 
-    // Req 1: active decoding slot (`n_dec = 1`), promoted from SOLO so it decodes on every prefill step of Req 2
-    std::thread t_dec([&]() {
-        RequestProgress p;
-        GenerateRequest req = make_req(981, 40, "PROMPT_LEN=16");
-        res_dec = sched.execute_request(
-            req, p, [&](const std::string& s) { out_dec += s; return true; }, nullptr);
-    });
-    for (int i = 0; i < 1000 && runner.solo_tokens_emitted.load(std::memory_order_acquire) < 2; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    CHECK(runner.solo_tokens_emitted.load(std::memory_order_acquire) >= 2);
-
-    // Req 2: 1,271-token prefill arriving while Req 1 is actively decoding (`budget_rem = 512 - 1 = 511`)
-    std::thread t_pf([&]() {
-        RequestProgress p;
-        GenerateRequest req = make_req(982, 4, "PROMPT_LEN=1271");
-        res_pf = sched.execute_request(
-            req, p, [&](const std::string& s) { out_pf += s; return true; }, nullptr);
-    });
-
-    t_dec.join();
-    t_pf.join();
-
-    CHECK(res_dec.http_status == 200 && out_dec == expected_sequence(981, 40));
-    CHECK(res_pf.http_status == 200 && out_pf == expected_sequence(982, 4));
-    CHECK(runner.promote_handoffs.load() == 1);
-
-    const auto ops = runner.snapshot_recorded_ops();
-    std::vector<MockBatchRunner::RecordedOp> pf_ops;
-    for (const auto& op : ops) {
-        if (op.tag == 982 && op.is_prefill) {
-            pf_ops.push_back(op);
+        // Req 1: active decoding slot (`n_dec = 1`), promoted from SOLO so it decodes on every prefill step of Req 2
+        std::thread t_dec([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(981, 40, "PROMPT_LEN=16");
+            res_dec = sched.execute_request(
+                req, p, [&](const std::string& s) { out_dec += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 1000 && runner.solo_tokens_emitted.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
+        CHECK(runner.solo_tokens_emitted.load(std::memory_order_acquire) >= 2);
+
+        // Req 2: 1,271-token prefill arriving while Req 1 is actively decoding (`budget_rem = 512 - 1 = 511`)
+        std::thread t_pf([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(982, 4, "PROMPT_LEN=1271");
+            res_pf = sched.execute_request(
+                req, p, [&](const std::string& s) { out_pf += s; return true; }, nullptr);
+        });
+
+        t_dec.join();
+        t_pf.join();
+
+        CHECK(res_dec.http_status == 200 && out_dec == expected_sequence(981, 40));
+        CHECK(res_pf.http_status == 200 && out_pf == expected_sequence(982, 4));
+        CHECK(runner.promote_handoffs.load() == 1);
+
+        const auto ops = runner.snapshot_recorded_ops();
+        std::vector<MockBatchRunner::RecordedOp> pf_ops;
+        for (const auto& op : ops) {
+            if (op.tag == 982 && op.is_prefill) {
+                pf_ops.push_back(op);
+            }
+        }
+
+        // Exact aligned prefill progression under n_dec=1 (shared budget_rem=511):
+        //   [0..510] -> [511..511] (new_pos==512!) -> [512..1022] -> [1023..1023] (new_pos==1024!) -> [1024..1270] (emit!)
+        CHECK(pf_ops.size() == 5);
+        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 511 && pf_ops[0].new_pos == 511  && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
+        CHECK(pf_ops[1].start_pos == 511  && pf_ops[1].n_tokens == 1   && pf_ops[1].new_pos == 512  && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
+        CHECK(pf_ops[2].start_pos == 512  && pf_ops[2].n_tokens == 511 && pf_ops[2].new_pos == 1023 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
+        CHECK(pf_ops[3].start_pos == 1023 && pf_ops[3].n_tokens == 1   && pf_ops[3].new_pos == 1024 && !pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 1);
+        CHECK(pf_ops[4].start_pos == 1024 && pf_ops[4].n_tokens == 247 && pf_ops[4].new_pos == 1271 &&  pf_ops[4].emit_logits && pf_ops[4].plan_dec_ops == 1);
+
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
     }
 
-    // Exact aligned prefill progression under n_dec=1 (budget_rem=511):
-    //   [0..510] -> [511..511] (new_pos==512!) -> [512..1022] -> [1023..1023] (new_pos==1024!) -> [1024..1270] (emit!)
-    CHECK(pf_ops.size() == 5);
-    CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 511 && pf_ops[0].new_pos == 511  && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
-    CHECK(pf_ops[1].start_pos == 511  && pf_ops[1].n_tokens == 1   && pf_ops[1].new_pos == 512  && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
-    CHECK(pf_ops[2].start_pos == 512  && pf_ops[2].n_tokens == 511 && pf_ops[2].new_pos == 1023 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
-    CHECK(pf_ops[3].start_pos == 1023 && pf_ops[3].n_tokens == 1   && pf_ops[3].new_pos == 1024 && !pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 1);
-    CHECK(pf_ops[4].start_pos == 1024 && pf_ops[4].n_tokens == 247 && pf_ops[4].new_pos == 1271 &&  pf_ops[4].emit_logits && pf_ops[4].plan_dec_ops == 1);
+    // 28b. separate_decode_prefill_budget=true (independent b_tok=512): exact 3 steps (512, 512, 247) while sibling decodes!
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = true;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.kv_page_tokens                 = 512;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.separate_decode_prefill_budget = true;
 
-    CHECK(runner.admitted_count.load() == runner.released_count.load());
-    CHECK(runner.active_runner_slots.load() == 0);
-    sched.stop();
+        MockBatchRunner runner(caps);
+        runner.record_ops    = true;
+        runner.solo_step_ms  = 12;
+        runner.batch_step_ms = 2;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        std::string out_dec, out_pf;
+        IngressSubmitOutcome res_dec, res_pf;
+
+        std::thread t_dec([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(983, 40, "PROMPT_LEN=16");
+            res_dec = sched.execute_request(
+                req, p, [&](const std::string& s) { out_dec += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 1000 && runner.solo_tokens_emitted.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.solo_tokens_emitted.load(std::memory_order_acquire) >= 2);
+
+        std::thread t_pf([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(984, 4, "PROMPT_LEN=1271");
+            res_pf = sched.execute_request(
+                req, p, [&](const std::string& s) { out_pf += s; return true; }, nullptr);
+        });
+
+        t_dec.join();
+        t_pf.join();
+
+        CHECK(res_dec.http_status == 200 && out_dec == expected_sequence(983, 40));
+        CHECK(res_pf.http_status == 200 && out_pf == expected_sequence(984, 4));
+        CHECK(runner.promote_handoffs.load() == 1);
+
+        const auto ops = runner.snapshot_recorded_ops();
+        std::vector<MockBatchRunner::RecordedOp> pf_ops;
+        for (const auto& op : ops) {
+            if (op.tag == 984 && op.is_prefill) {
+                pf_ops.push_back(op);
+            }
+        }
+
+        // Exact 3-step prefill progression under n_dec=1 (independent prefill_budget_rem=512):
+        //   [0..511] (new_pos==512!) -> [512..1023] (new_pos==1024!) -> [1024..1270] (emit!)
+        CHECK(pf_ops.size() == 3);
+        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 512 && pf_ops[0].new_pos == 512  && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
+        CHECK(pf_ops[1].start_pos == 512  && pf_ops[1].n_tokens == 512 && pf_ops[1].new_pos == 1024 && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
+        CHECK(pf_ops[2].start_pos == 1024 && pf_ops[2].n_tokens == 247 && pf_ops[2].new_pos == 1271 &&  pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
+
+        CHECK(runner.bucket_violations.load() == 0);
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    }
     std::printf("  [PASS] test_512_boundary_prefill_alignment_under_active_decode\n");
+}
+
+// ============================================================================
+// Test 29: Batch Stop-Match Metadata (`completion_tokens == stop_tok`, `finish_reason == "stop"`)
+// ============================================================================
+static void test_batch_stop_match_metadata() {
+    auto run_batch_stop_case = [](uint64_t gate_tag, uint64_t target_tag, uint64_t sib_tag,
+                                  int target_max_tokens, int stop_tok,
+                                  int wait_emitted_on_first, bool wait_released_on_first) {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.supports_solo_promotion      = false;
+        caps.max_slots_hardware           = 8;
+        caps.max_slots_configured         = 8;
+        caps.context_pool_tokens          = 65536;
+        caps.total_kv_pages               = 128;
+
+        MockBatchRunner runner(caps);
+        runner.watch_tag        = static_cast<uint32_t>(target_tag);
+        runner.disable_mock_eos = true; // Ensure GPU hits max_gen ("length"), not synthetic EOS!
+        runner.gate_solo.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        IngressSubmitOutcome res_gate;
+        std::thread t_gate([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(gate_tag, 1, "PROMPT_LEN=8");
+            res_gate = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        while (!runner.solo_entered.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        IngressSubmitOutcome res_target, res_sib;
+        std::string out_sib;
+        const int sib_len = (std::max)(target_max_tokens + 4, 12);
+        std::thread t_target([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(target_tag, target_max_tokens, "PROMPT_LEN=8");
+            int seen = 0;
+            res_target = sched.execute_request(
+                req, p,
+                [&](const std::string&) {
+                    ++seen;
+                    if (seen == 1) {
+                        for (int i = 0; i < 2000; ++i) {
+                            const bool emitted_ok = (wait_emitted_on_first <= 0) ||
+                                (runner.watch_tag_emitted.load(std::memory_order_acquire) >= wait_emitted_on_first);
+                            const bool released_ok = !wait_released_on_first ||
+                                runner.watch_tag_released.load(std::memory_order_acquire);
+                            if (emitted_ok && released_ok) break;
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    }
+                    if (seen == stop_tok) {
+                        p.stop_matched.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    return true;
+                },
+                nullptr);
+        });
+        std::thread t_sib([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(sib_tag, sib_len, "PROMPT_LEN=8");
+            res_sib = sched.execute_request(
+                req, p, [&](const std::string& s) { out_sib += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 400 && sched.telemetry_snapshot().queued_requests < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(sched.telemetry_snapshot().queued_requests == 2);
+
+        runner.gate_solo.store(false, std::memory_order_release);
+        t_gate.join();
+        t_target.join();
+        t_sib.join();
+
+        CHECK(res_gate.http_status == 200);
+        if (wait_emitted_on_first > 0) {
+            CHECK(runner.watch_tag_emitted.load(std::memory_order_acquire) >= wait_emitted_on_first);
+        }
+        if (wait_released_on_first) {
+            CHECK(runner.watch_tag_released.load(std::memory_order_acquire));
+        }
+        CHECK(res_target.reject == IngressRejectKind::kNone);
+        CHECK(res_target.http_status == 200);
+        CHECK(res_target.stats.finish_reason == "stop");
+        CHECK(res_target.stats.completion_tokens == stop_tok);
+        CHECK(res_sib.reject == IngressRejectKind::kNone && res_sib.http_status == 200);
+        CHECK(out_sib == expected_sequence(static_cast<uint32_t>(sib_tag), sib_len));
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    };
+
+    // 29a. GPU overshoots 5 tokens past stop_tok (stop_tok=3, GPU emits >=8 before worker pops token 3)
+    run_batch_stop_case(990, 991, 992, /*target_max_tokens=*/20, /*stop_tok=*/3,
+                        /*wait_emitted_on_first=*/8, /*wait_released_on_first=*/false);
+
+    // 29b. max_tokens == stop_tok (stop_tok=3, max_tokens=3 -> must report "stop", not "length")
+    run_batch_stop_case(993, 994, 995, /*target_max_tokens=*/3, /*stop_tok=*/3,
+                        /*wait_emitted_on_first=*/0, /*wait_released_on_first=*/false);
+
+    // 29c. max_tokens == stop_tok + 2 (GPU hits max_gen=5, writes "length" & releases slot before worker drains ring!)
+    run_batch_stop_case(996, 997, 998, /*target_max_tokens=*/5, /*stop_tok=*/3,
+                        /*wait_emitted_on_first=*/5, /*wait_released_on_first=*/true);
+
+    std::printf("  [PASS] test_batch_stop_match_metadata\n");
 }
 
 } // namespace
@@ -3491,6 +3693,7 @@ int main() {
     test_max_context_per_slot_clamp();
     test_solo_promote_pending_stop_text();
     test_512_boundary_prefill_alignment_under_active_decode();
-    std::printf("ALL 28 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_batch_stop_match_metadata();
+    std::printf("ALL 29 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }
