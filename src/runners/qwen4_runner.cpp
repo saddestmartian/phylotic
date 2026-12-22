@@ -215,6 +215,18 @@ struct Qwen4BatchSlotState {
     std::vector<int32_t>                  prompt_tokens;
     std::map<int32_t, int32_t>            pen_counts;
 
+    // Per-slot `<think>` answer-room reserve & thinking-loop wrap state (parity with solo `generate()`)
+    bool                                  use_think_wrap     = false;
+    bool                                  in_think           = false;
+    bool                                  wrap_triggered     = false;
+    int32_t                               max_gen            = 0;
+    int32_t                               gen_n              = 0;
+    int32_t                               think_budget       = 0;
+    std::string                           think_tail_text;
+    std::vector<int32_t>                  think_gen_ids;
+    std::vector<int32_t>                  pending_wrap_ids;
+    size_t                                pending_wrap_pos   = 0;
+
     void reset() {
         active             = false;
         slot_id            = -1;
@@ -232,6 +244,16 @@ struct Qwen4BatchSlotState {
         use_pen            = false;
         prompt_tokens.clear();
         pen_counts.clear();
+        use_think_wrap     = false;
+        in_think           = false;
+        wrap_triggered     = false;
+        max_gen            = 0;
+        gen_n              = 0;
+        think_budget       = 0;
+        think_tail_text.clear();
+        think_gen_ids.clear();
+        pending_wrap_ids.clear();
+        pending_wrap_pos   = 0;
     }
 };
 
@@ -1660,11 +1682,24 @@ public:
         }();
         auto compute_arena_bytes_for_chunk = [&](int try_chunk) -> size_t {
             size_t ab = arena_bytes;
+            if (want_vmm_kv && !use_loop && drafter_v3_path.empty() && !cold_kv_enabled &&
+                shape.n_layers >= 40 && tgt_payload > 0 && max_ctx <= 65536) {
+                const size_t ctx_extra   = (max_ctx > 16384)
+                    ? (static_cast<size_t>(max_ctx / 16384) * (128ULL << 20))
+                    : 0ULL;
+                const size_t chunk_extra = (try_chunk > 8192) ? (512ULL << 20) : 0ULL;
+                const size_t tight_vmm_arena = static_cast<size_t>(tgt_payload) +
+                                               (2048ULL << 20) + ctx_extra + chunk_extra;
+                if (ab > tight_vmm_arena) ab = tight_vmm_arena;
+            }
             if (vram_mb_override > 0) {
-                ab = static_cast<size_t>(vram_mb_override) << 20;
+                // Treat `--vram-mb` as a VRAM ceiling (never inflate a smaller model's arena to eat the entire cap,
+                // which would leave 0 dynamic VRAM for the batch KV pool!).
+                const size_t vram_cap = static_cast<size_t>(vram_mb_override) << 20;
                 const size_t min_free = (!drafter_dmtp_path.empty() ? (2048ULL << 20) : (512ULL << 20)) + ple_cache_extra;
                 const size_t hard_cap = (free_vram > min_free) ? (free_vram - min_free) : free_vram;
-                if (ab > hard_cap) ab = hard_cap;
+                const size_t eff_cap  = std::min(vram_cap, hard_cap);
+                if (ab > eff_cap) ab = eff_cap;
             } else {
                 if (shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
                     size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
@@ -1679,19 +1714,6 @@ public:
                 if (use_loop) {
                     // Extra arena headroom (~1.3 GiB per extra core pass for +12 GDN + 4 QSA KV/indexer slots!)
                     ab += static_cast<size_t>(loop_depth - 1) * (1344ULL << 20);
-                }
-                // Phase 3: When VMM Lazy KV is active (`want_vmm_kv`), QSA KV lives outside `rt.arena`,
-                // so cap dead arena over-reservation on 35B+ models to `tgt_payload + scratch_margin`
-                // (~21.6 GiB vs 28 GiB legacy default) so continuous batching gets full RTX 5090 headroom!
-                if (want_vmm_kv && !use_loop && drafter_v3_path.empty() && !cold_kv_enabled &&
-                    shape.n_layers >= 40 && tgt_payload > 0 && max_ctx <= 65536) {
-                    const size_t ctx_extra   = (max_ctx > 16384)
-                        ? (static_cast<size_t>(max_ctx / 16384) * (128ULL << 20))
-                        : 0ULL;
-                    const size_t chunk_extra = (try_chunk > 8192) ? (512ULL << 20) : 0ULL;
-                    const size_t tight_vmm_arena = static_cast<size_t>(tgt_payload) +
-                                                   (2048ULL << 20) + ctx_extra + chunk_extra;
-                    if (ab > tight_vmm_arena) ab = tight_vmm_arena;
                 }
                 // Keep WDDM headroom on Windows (+ ~320 MiB SoloSpec, LoopAdapter weights+scratch, ~1350-1600 MiB OptcDmtpDrafter outside rt.arena)!
                 const size_t solospec_extra = !solospec_lora_path.empty() ? (320ULL << 20) : 0ULL;
@@ -2774,9 +2796,12 @@ public:
                 : 0.0f;
             const bool is_sampled_req = (req.temperature > 0.0f && req.top_k > 1);
             const bool has_penalties  = (is_sampled_req && (eff_pres_pen != 0.0f || eff_freq_pen != 0.0f || has_rep_pen));
-            const bool solospec_eligible = (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties));
-            const bool v3_eligible       = (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties));
-            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || !has_penalties);
+            // Speculative TargetTopKDist holds at most kMaxGumbelTopK (20) entries; bypass spec when top_k > 20
+            // so solo uses launch_sample_radix_topk64 (exact parity with batch top_k <= 64).
+            const bool needs_topk64   = (is_sampled_req && req.top_k > kernels::kMaxGumbelTopK);
+            const bool solospec_eligible = (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
+            const bool v3_eligible       = (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
+            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
             const bool want_solospec_by_mode = (solospec != nullptr) && (
                 (solospec_mode == "1p_duallane") ||
                 (solospec_mode == "2p_tree32") ||
@@ -3762,8 +3787,10 @@ public:
 
             // Bucket B Strike 1 + Commit 6 Win 2 + Wave Z5: Propagate sampling + min_p + true multiplicative repetition_penalty into OptcEngine!
             engine->sample_temperature        = req.temperature;
+            // Match batch sampler `kQwen4BatchSamplerMaxTopK == kernels::kSamplerMaxTopK == 64` so solo
+            // and batch sample identically across `top_k in [1..64]` (including across promotion!).
             engine->sample_top_k              = (req.temperature > 0.0f)
-                ? std::max(1, std::min(req.top_k, kernels::kMaxGumbelTopK)) : 1;
+                ? std::max(1, std::min(req.top_k, kernels::kSamplerMaxTopK)) : 1;
             engine->sample_top_p              = req.top_p;
             engine->sample_seed               = req.seed;
             engine->sample_presence_penalty   = (req.temperature > 0.0f) ? eff_pres_pen : 0.0f;
@@ -6940,18 +6967,21 @@ public:
 
                 q4_batch::Qwen4BatchSampleParamsDevice bsp{};
                 const float btemp = (req.temperature < 0.0f) ? 0.0f : req.temperature;
-                bsp.temperature        = btemp;
-                bsp.top_k              = (btemp <= 0.0f) ? 1 : std::max(1, std::min(req.top_k, q4_batch::kQwen4BatchSamplerMaxTopK));
+                const int   btopk = (btemp <= 0.0f)
+                    ? 1 : std::max(1, std::min(req.top_k, q4_batch::kQwen4BatchSamplerMaxTopK));
+                const bool  bgreedy = (btemp <= 0.0f || btopk <= 1);
+                bsp.temperature        = bgreedy ? 0.0f : btemp;
+                bsp.top_k              = bgreedy ? 1 : btopk;
                 bsp.top_p              = std::max(0.01f, std::min(1.0f, req.top_p));
-                bsp.min_p              = (btemp <= 0.0f) ? 0.0f : eff_min_p;
-                bsp.presence_penalty   = (btemp <= 0.0f) ? 0.0f : eff_pres_pen;
-                bsp.frequency_penalty  = (btemp <= 0.0f) ? 0.0f : eff_freq_pen;
-                bsp.repetition_penalty = (btemp <= 0.0f) ? 1.0f : (has_rep_pen ? eff_rep_pen : 1.0f);
+                bsp.min_p              = bgreedy ? 0.0f : eff_min_p;
+                bsp.presence_penalty   = bgreedy ? 0.0f : eff_pres_pen;
+                bsp.frequency_penalty  = bgreedy ? 0.0f : eff_freq_pen;
+                bsp.repetition_penalty = bgreedy ? 1.0f : (has_rep_pen ? eff_rep_pen : 1.0f);
                 bsp.pos                = engine->cur_pos;
                 bsp.seed               = req.seed;
 
                 pending_solo_sp_        = bsp;
-                pending_solo_use_pen_   = (btemp > 0.0f) && (bsp.presence_penalty != 0.0f || bsp.frequency_penalty != 0.0f || bsp.repetition_penalty != 1.0f);
+                pending_solo_use_pen_   = (!bgreedy) && (bsp.presence_penalty != 0.0f || bsp.frequency_penalty != 0.0f || bsp.repetition_penalty != 1.0f);
                 pending_solo_pen_counts_.clear();
                 if (pending_solo_use_pen_) {
                     for (int32_t tk : solo_emitted_ids) {
@@ -6959,6 +6989,21 @@ public:
                             pending_solo_pen_counts_[tk] += 1;
                         }
                     }
+                }
+                // Preserve `<think>` answer-room reserve & loop-detection state across c=1 -> c=2 promotion!
+                pending_solo_think_.reset();
+                pending_solo_think_.use_think_wrap  = use_think_wrap;
+                pending_solo_think_.in_think        = in_think;
+                pending_solo_think_.wrap_triggered  = wrap_triggered;
+                pending_solo_think_.max_gen         = max_gen;
+                pending_solo_think_.gen_n           = st.completion_tokens;
+                pending_solo_think_.think_budget    = think_budget;
+                pending_solo_think_.think_tail_text = think_tail_text;
+                if (in_think && !solo_emitted_ids.empty()) {
+                    const size_t keep = std::min<size_t>(solo_emitted_ids.size(), 1024ULL);
+                    pending_solo_think_.think_gen_ids.assign(
+                        solo_emitted_ids.end() - static_cast<ptrdiff_t>(keep),
+                        solo_emitted_ids.end());
                 }
                 solo_promoted_pending_ = true;
                 st.finish_reason       = "promoted";
@@ -7338,13 +7383,16 @@ public:
         const float eff_rep     = (eff_rep_raw > 0.0f && eff_rep_raw != 1.0f) ? eff_rep_raw : 1.0f;
 
         q4_batch::Qwen4BatchSampleParamsDevice sp{};
-        sp.temperature        = eff_temp;
-        sp.top_k              = (eff_temp <= 0.0f) ? 1 : std::max(1, std::min(eff_top_k, q4_batch::kQwen4BatchSamplerMaxTopK));
+        const int clamped_topk = (eff_temp <= 0.0f)
+            ? 1 : std::max(1, std::min(eff_top_k, q4_batch::kQwen4BatchSamplerMaxTopK));
+        const bool is_greedy = (eff_temp <= 0.0f || clamped_topk <= 1);
+        sp.temperature        = is_greedy ? 0.0f : eff_temp;
+        sp.top_k              = is_greedy ? 1 : clamped_topk;
         sp.top_p              = std::max(0.01f, std::min(1.0f, eff_top_p));
-        sp.min_p              = (eff_temp <= 0.0f) ? 0.0f : eff_min_p;
-        sp.presence_penalty   = (eff_temp <= 0.0f) ? 0.0f : eff_pres;
-        sp.frequency_penalty  = (eff_temp <= 0.0f) ? 0.0f : eff_freq;
-        sp.repetition_penalty = (eff_temp <= 0.0f) ? 1.0f : eff_rep;
+        sp.min_p              = is_greedy ? 0.0f : eff_min_p;
+        sp.presence_penalty   = is_greedy ? 0.0f : eff_pres;
+        sp.frequency_penalty  = is_greedy ? 0.0f : eff_freq;
+        sp.repetition_penalty = is_greedy ? 1.0f : eff_rep;
         sp.pos                = cow_blocks_hit * kKvPageTokens;
         sp.seed               = eff_seed;
 
@@ -7363,9 +7411,26 @@ public:
         sl.registered_blocks  = cow_blocks_hit;
         sl.last_block_hash    = last_hit_hash;
         sl.sample_params      = sp;
-        sl.use_pen            = (eff_temp > 0.0f) &&
+        sl.use_pen            = (!is_greedy) &&
                                 (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         sl.prompt_tokens      = init.prompt_tokens;
+
+        // Initialize per-slot `<think>` answer-room reserve & loop-detection state (matches solo `generate()`)
+        int slot_max_gen = (init.max_tokens > 0) ? init.max_tokens : 64;
+        const int slot_avail_ctx = std::max(1, engine->max_seq_cap - prompt_n - 2);
+        if (slot_max_gen > slot_avail_ctx) slot_max_gen = slot_avail_ctx;
+        const bool slot_think_wrap = init.enable_thinking && supports_think_ &&
+                                     !think_wrap_str.empty() && !think_wrap_raw_ids.empty();
+        const int slot_reserve = slot_think_wrap ? compute_answer_room_reserve(slot_max_gen) : 0;
+        const int wrap_len     = static_cast<int>(think_wrap_raw_ids.size());
+        sl.use_think_wrap      = slot_think_wrap;
+        sl.in_think            = slot_think_wrap;
+        sl.wrap_triggered      = false;
+        sl.max_gen             = slot_max_gen;
+        sl.gen_n               = 0;
+        sl.think_budget        = (slot_reserve > 0 && slot_max_gen > slot_reserve + wrap_len + 1)
+            ? (slot_max_gen - slot_reserve - wrap_len)
+            : slot_max_gen;
 
         out_cache_n = cow_blocks_hit * kKvPageTokens;
         return true;
@@ -7765,18 +7830,118 @@ public:
             }
 
             if (op.emit_logits && op_has_sampled_tok[static_cast<size_t>(i)]) {
-                const int32_t tok = op_sampled_tok[static_cast<size_t>(i)];
-                const bool is_eos = (tok < 0 || tok >= V || is_eos_token(tok, V));
-                if (is_eos) {
-                    out.n_emitted = 0;
-                    out.hit_eos   = true;
-                } else {
+                const bool is_synthetic_mini_b = (engine->rt.shape.n_layers == 4 && V <= 1024);
+                auto arm_slot_think_wrap = [&]() {
+                    sl.pending_wrap_ids.resize(think_wrap_raw_ids.size());
+                    for (size_t wi = 0; wi < think_wrap_raw_ids.size(); ++wi) {
+                        int32_t wtid = think_wrap_raw_ids[wi];
+                        if (wtid < 0 || wtid >= V) {
+                            wtid = is_synthetic_mini_b ? (((wtid % V) + V) % V) : 0;
+                        }
+                        sl.pending_wrap_ids[wi] = wtid;
+                    }
+                    sl.pending_wrap_pos = 0;
+                    sl.wrap_triggered   = true;
+                    sl.in_think         = false;
+                    sl.think_tail_text.clear();
+                    sl.think_gen_ids.clear();
+                };
+                auto update_slot_think_closed = [&](int32_t tid_chk) {
+                    if (!sl.in_think) return;
+                    if (think_end_tok >= 0) {
+                        if (tid_chk == think_end_tok) {
+                            sl.in_think = false;
+                            sl.think_tail_text.clear();
+                            sl.think_gen_ids.clear();
+                        }
+                        return;
+                    }
+                    const std::string piece = tok_->decode_token(tid_chk);
+                    if (!piece.empty()) {
+                        sl.think_tail_text += piece;
+                        if (!think_close_tag_.empty() &&
+                            sl.think_tail_text.find(think_close_tag_) != std::string::npos) {
+                            sl.in_think = false;
+                            sl.think_tail_text.clear();
+                            sl.think_gen_ids.clear();
+                        } else if (sl.think_tail_text.size() > 64) {
+                            sl.think_tail_text.erase(0, sl.think_tail_text.size() - 32);
+                        }
+                    }
+                };
+
+                if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
+                    // Drain forced `<think>` wrap-up tokens one per decode step so each token is ingested
+                    // through QSA KV, GDN S/conv, and PLE history before resuming real answer sampling!
+                    const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                    if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                        sl.pending_wrap_ids.clear();
+                        sl.pending_wrap_pos = 0;
+                    }
                     out.n_emitted         = 1;
-                    out.emitted_tokens[0] = tok;
+                    out.emitted_tokens[0] = wtok;
                     out.hit_eos           = false;
+                    sl.gen_n             += 1;
                     res.decode_tokens_emitted += 1;
                     if (sl.use_pen) {
-                        sl.pen_counts[tok] += 1;
+                        sl.pen_counts[wtok] += 1;
+                    }
+                } else {
+                    const int32_t tok = op_sampled_tok[static_cast<size_t>(i)];
+                    const bool is_eos = (tok < 0 || tok >= V || is_eos_token(tok, V));
+                    const int wrap_sz = static_cast<int>(think_wrap_raw_ids.size());
+                    const bool can_wrap = sl.use_think_wrap && sl.in_think && !sl.wrap_triggered &&
+                                          (wrap_sz > 0) &&
+                                          (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                          (new_pos + wrap_sz + 2 < engine->max_seq_cap);
+                    if (is_eos && can_wrap) {
+                        // Match solo `wrap_from_eos`: force `</think>` wrap instead of returning an empty answer!
+                        arm_slot_think_wrap();
+                        const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                        if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                            sl.pending_wrap_ids.clear();
+                            sl.pending_wrap_pos = 0;
+                        }
+                        out.n_emitted         = 1;
+                        out.emitted_tokens[0] = wtok;
+                        out.hit_eos           = false;
+                        sl.gen_n             += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.use_pen) {
+                            sl.pen_counts[wtok] += 1;
+                        }
+                    } else if (is_eos) {
+                        out.n_emitted = 0;
+                        out.hit_eos   = true;
+                    } else {
+                        out.n_emitted         = 1;
+                        out.emitted_tokens[0] = tok;
+                        out.hit_eos           = false;
+                        sl.gen_n             += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.use_pen) {
+                            sl.pen_counts[tok] += 1;
+                        }
+                        if (sl.in_think) {
+                            update_slot_think_closed(tok);
+                            if (sl.in_think) {
+                                sl.think_gen_ids.push_back(tok);
+                                if (sl.think_gen_ids.size() > 1024ULL) {
+                                    sl.think_gen_ids.erase(
+                                        sl.think_gen_ids.begin(),
+                                        sl.think_gen_ids.begin() + static_cast<ptrdiff_t>(sl.think_gen_ids.size() - 512ULL));
+                                }
+                                const bool can_wrap_after = sl.use_think_wrap && !sl.wrap_triggered &&
+                                                            (wrap_sz > 0) &&
+                                                            (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                                            (new_pos + wrap_sz + 2 < engine->max_seq_cap);
+                                if (can_wrap_after &&
+                                    (sl.gen_n >= sl.think_budget ||
+                                     detect_thinking_loop(sl.think_gen_ids, thinking_loop_tokens))) {
+                                    arm_slot_think_wrap();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -7869,6 +8034,8 @@ public:
         }
 
         // Migrate solo QSA KV + Indexer K + K4V4 tail + partial idx_k_raw -> Slot[0], then trim solo VMM KV to 0!
+        // Note: BF16 and K8V8 migration are lossless; K4V4 migration quantizes solo's rolling FP16 tail pages
+        // directly into paged INT4 K4V4 matching batched K4V4 storage.
         if (slab_info_.n_qsa_layers > 0 && committed_pos > 0 && qsa_kv_pool_.is_valid()) {
             const auto kv_desc = to_qwen4_kv_desc(qsa_kv_pool_.device_view());
             engine->migrate_solo_qsa_kv_to_slot0(kv_desc, slab_desc_, batch_kv_mode_, committed_pos);
@@ -7893,6 +8060,15 @@ public:
         sl.sample_params      = pending_solo_sp_;
         sl.use_pen            = pending_solo_use_pen_;
         sl.pen_counts         = std::move(pending_solo_pen_counts_);
+        sl.use_think_wrap     = pending_solo_think_.use_think_wrap;
+        sl.in_think           = pending_solo_think_.in_think;
+        sl.wrap_triggered     = pending_solo_think_.wrap_triggered;
+        sl.max_gen            = pending_solo_think_.max_gen;
+        sl.gen_n              = pending_solo_think_.gen_n;
+        sl.think_budget       = pending_solo_think_.think_budget;
+        sl.think_tail_text    = std::move(pending_solo_think_.think_tail_text);
+        sl.think_gen_ids      = std::move(pending_solo_think_.think_gen_ids);
+        pending_solo_think_.reset();
         slot_ple_histories_[0] = pending_solo_ple_history_;
 
         out_handoff            = std::move(pending_solo_handoff_);
@@ -8381,8 +8557,33 @@ private:
         }
 
         // 3. Register solo VMM growth guard so solo long-context evicts/trims batch CoW caches before growing!
+        // When NO batch slots are active, reclaiming batch VMM to 0 B lets solo reach full `max_ctx` (512K / 1M)
+        // identically to solo-only mode; only cap by `batch_vram_budget_bytes_` while batch slots are active!
         engine->set_vmm_growth_guard([this](size_t delta_bytes) -> bool {
             if (!batch_ready_ || batch_vram_budget_bytes_ == 0ULL || delta_bytes == 0ULL) return true;
+            bool any_batch_active = false;
+            for (int s = 0; s < batch_max_slots_configured_; ++s) {
+                if (batch_slots_[static_cast<size_t>(s)].active) {
+                    any_batch_active = true;
+                    break;
+                }
+            }
+            if (!any_batch_active) {
+                if (batch_vmm_committed_bytes() > 0 || !batch_cow_gdn_cache_.empty()) {
+                    if (engine && engine->st_main) {
+                        (void)cudaStreamSynchronize(engine->st_main);
+                    }
+                    if (state_slab_.is_valid()) {
+                        (void)state_slab_.trim_unused_tail();
+                    }
+                    if (qsa_kv_pool_.is_valid()) {
+                        qsa_kv_pool_.evict_all_prefix_cache();
+                        (void)qsa_kv_pool_.trim_unused_vmm_tail();
+                    }
+                    recycle_all_cow_gdn_cache_locked();
+                }
+                return true;
+            }
             if (check_unified_vram_headroom_locked(delta_bytes)) return true;
             if (engine && engine->st_main) {
                 (void)cudaStreamSynchronize(engine->st_main);
@@ -8710,6 +8911,27 @@ private:
     PleNgramHistory                                             pending_solo_ple_history_{};
     q4_batch::Qwen4BatchSampleParamsDevice                      pending_solo_sp_{};
     bool                                                        pending_solo_use_pen_       = false;
+    struct PendingSoloThinkState {
+        bool                 use_think_wrap = false;
+        bool                 in_think       = false;
+        bool                 wrap_triggered = false;
+        int32_t              max_gen        = 0;
+        int32_t              gen_n          = 0;
+        int32_t              think_budget   = 0;
+        std::string          think_tail_text;
+        std::vector<int32_t> think_gen_ids;
+        void reset() {
+            use_think_wrap = false;
+            in_think       = false;
+            wrap_triggered = false;
+            max_gen        = 0;
+            gen_n          = 0;
+            think_budget   = 0;
+            think_tail_text.clear();
+            think_gen_ids.clear();
+        }
+    };
+    PendingSoloThinkState                                       pending_solo_think_{};
     std::map<int32_t, int32_t>                                  pending_solo_pen_counts_;
 };
 

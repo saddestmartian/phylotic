@@ -2197,6 +2197,8 @@ inline void launch_qwen4_batch_qsa_idx_k_pack_decode(
 }
 
 // Kernel 9b: Batched QSA Indexer K Pack — Varlen Prefill (`T <= 512`, `n_seqs <= 64`, 528 B SMEM, 0 spills)
+// When `save_trailing_raw == false`, preserves pre-step `slab.idx_k_raw` so Kernel 10c can compute exact
+// causal self-block scores across chunk splits; call `launch_qwen4_batch_qsa_idx_k_save_tail_varlen` after scoring!
 static __global__ __launch_bounds__(128, 6)
 void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
     const __nv_bfloat16* __restrict__ QK_raw,
@@ -2208,7 +2210,8 @@ void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
     const int32_t*       __restrict__ d_seq_row_start,
     const int32_t*       __restrict__ d_row_pos,
     int n_seqs, int H_idx,
-    float rope_theta, float eps
+    float rope_theta, float eps,
+    int save_trailing_raw
 ) {
     constexpr int D_IDX = 128;
     const int q = static_cast<int>(blockIdx.x);
@@ -2252,9 +2255,52 @@ void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
         __syncthreads();
     }
 
-    // Save final trailing partial block [blk_end*4 .. pos_end] into slot's `idx_k_raw`
-    const int p0_end  = blk_end << 2;
+    if (save_trailing_raw) {
+        // Save final trailing partial block [blk_end*4 .. pos_end] into slot's `idx_k_raw`
+        const int p0_end  = blk_end << 2;
+        const int cnt_end = pos_end - p0_end + 1;
+        for (int j = 0; j < cnt_end; ++j) {
+            const int abs_p = p0_end + j;
+            if (abs_p >= pos_beg) {
+                const int r = t_beg + (abs_p - pos_beg);
+                raw_ptr[static_cast<size_t>(j) * D_IDX + d] =
+                    __bfloat162float(__ldg(QK_raw + static_cast<size_t>(r) * stride + k_off));
+            }
+        }
+    }
+}
+
+// Kernel 9c: Save trailing partial block into `slab.idx_k_raw` after varlen self-block scoring (0 SMEM, 0 spills!)
+static __global__ __launch_bounds__(128, 6)
+void qwen4_batch_qsa_idx_k_save_tail_varlen_kernel(
+    const __nv_bfloat16* __restrict__ QK_raw,
+    Qwen4BatchStateSlabDesc           slab,
+    int                               qsa_layer_idx,
+    const int32_t*       __restrict__ d_seq_slot_id,
+    const int32_t*       __restrict__ d_seq_row_start,
+    const int32_t*       __restrict__ d_row_pos,
+    int n_seqs, int H_idx
+) {
+    constexpr int D_IDX = 128;
+    const int q = static_cast<int>(blockIdx.x);
+    const int d = static_cast<int>(threadIdx.x);
+    if (q >= n_seqs) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = __ldg(d_seq_row_start + q + 1);
+    if (t_beg >= t_end) return;
+
+    const int pos_beg = __ldg(d_row_pos + t_beg);
+    const int pos_end = __ldg(d_row_pos + t_end - 1);
+    const int p0_end  = (pos_end >> 2) << 2;
     const int cnt_end = pos_end - p0_end + 1;
+    const int stride  = (H_idx + 1) * D_IDX;
+    const int k_off   = H_idx * D_IDX + d;
+
+    float* raw_ptr = slab.idx_k_raw_ptr(slot, qsa_layer_idx);
     for (int j = 0; j < cnt_end; ++j) {
         const int abs_p = p0_end + j;
         if (abs_p >= pos_beg) {
@@ -2277,13 +2323,178 @@ inline void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     int n_seqs, int H_idx = 4, int D_idx = 128,
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool save_trailing_raw = true
 ) {
     (void)D_idx;
     if (n_seqs <= 0 || kv_desc.num_sub_tensors < 4) return;
     qwen4_batch_qsa_idx_k_pack_varlen_kernel<<<static_cast<unsigned>(n_seqs), 128, 0, stream>>>(
         QK_raw, k_norm_w, slab, kv_desc, qsa_layer_idx, d_seq_slot_id, d_seq_row_start, d_row_pos,
-        n_seqs, H_idx, rope_theta, eps);
+        n_seqs, H_idx, rope_theta, eps, save_trailing_raw ? 1 : 0);
+}
+
+inline void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+    const __nv_bfloat16*           QK_raw,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_row_pos,
+    int n_seqs, int H_idx = 4, int D_idx = 128,
+    cudaStream_t stream = nullptr
+) {
+    (void)D_idx;
+    if (n_seqs <= 0) return;
+    qwen4_batch_qsa_idx_k_save_tail_varlen_kernel<<<static_cast<unsigned>(n_seqs), 128, 0, stream>>>(
+        QK_raw, slab, qsa_layer_idx, d_seq_slot_id, d_seq_row_start, d_row_pos, n_seqs, H_idx);
+}
+
+// Kernel 10c: Batched Varlen Prefill Self-Block Causal Score Fixup (matches solo `qsa_indexer_fix_self_block_score_fp16_kernel`)
+// Replaces row `r`'s self-block score `d_scores_fp16[r_local, pos>>2]` using strictly causal mean over [p0 .. pos]
+// (excluding future tokens in the same 4-token block!). Uses `QK_raw` for in-batch keys and pre-step `slab.idx_k_raw`
+// for leading keys from a prior chunk. 528 B SMEM, 0 B spills, 0 `[R+UR]`.
+static __global__ __launch_bounds__(128, 6)
+void qwen4_batch_qsa_idx_fix_self_block_score_fp16_kernel(
+    const __nv_bfloat16* __restrict__ QK_raw_full,     // [T_full, (H_idx + 1) * 128]
+    const float*         __restrict__ k_norm_w,        // [128]
+    Qwen4BatchStateSlabDesc           slab,
+    int                               qsa_layer_idx,
+    const int32_t*       __restrict__ d_row_to_slot_full, // [T_full]
+    const int32_t*       __restrict__ d_row_pos_full,     // [T_full]
+    const int32_t*       __restrict__ Q_i8x4_tile,        // [tile_rows, H_idx, 32]
+    const float*         __restrict__ Q_sc_tile,          // [tile_rows, H_idx]
+    __half*              __restrict__ d_scores_fp16,      // [tile_rows, scores_stride]
+    int row_offset, int tile_rows, int scores_stride, int idx_budget, int H_idx,
+    float rope_theta, float eps
+) {
+    constexpr int D_IDX = 128;
+    constexpr int N_ROT = detail::kQsaNRot;
+
+    const int r_loc = static_cast<int>(blockIdx.x);
+    const int d     = static_cast<int>(threadIdx.x);
+    if (r_loc >= tile_rows) return;
+
+    const int r_glob = row_offset + r_loc;
+    const int32_t slot = __ldg(d_row_to_slot_full + r_glob);
+    if (slot < 0) return;
+
+    const int pos = __ldg(d_row_pos_full + r_glob);
+    if (pos + 1 <= idx_budget) return; // Dense causal bypass; indexer scores not used!
+    const int blk = pos >> 2;
+    if (blk >= scores_stride) return;
+
+    const int p0         = blk << 2;
+    const int tok_in_blk = pos & 3;
+    const int cnt        = tok_in_blk + 1;
+    const int stride     = (H_idx + 1) * D_IDX;
+    const int k_off      = H_idx * D_IDX + d;
+    const float* raw_ptr = slab.idx_k_raw_ptr(slot, qsa_layer_idx);
+
+    float sum_v = 0.0f;
+    for (int j = 0; j < cnt; ++j) {
+        const int abs_p = p0 + j;
+        const int r_src = r_glob - (pos - abs_p);
+        if (r_src >= 0 &&
+            __ldg(d_row_to_slot_full + r_src) == slot &&
+            __ldg(d_row_pos_full + r_src) == abs_p) {
+            sum_v += __bfloat162float(__ldg(QK_raw_full + static_cast<size_t>(r_src) * stride + k_off));
+        } else {
+            sum_v += raw_ptr[static_cast<size_t>(j) * D_IDX + d];
+        }
+    }
+    const float mean_v = sum_v / static_cast<float>(cnt);
+
+    __shared__ float sh_v[D_IDX];
+    __shared__ float sh_r[4];
+
+    float ss = mean_v * mean_v;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if ((d & 31) == 0) sh_r[d >> 5] = ss;
+    __syncthreads();
+    if (d < 32) {
+        float v = (d < 4) ? sh_r[d] : 0.0f;
+        #pragma unroll
+        for (int o = 2; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (d == 0) sh_r[0] = rsqrtf(v / static_cast<float>(D_IDX) + eps);
+    }
+    __syncthreads();
+    sh_v[d] = mean_v * sh_r[0] * __ldg(k_norm_w + d);
+    __syncthreads();
+
+    float out_v = sh_v[d];
+    if (d < N_ROT) {
+        constexpr int half = N_ROT >> 1;
+        const int pi = (d < half) ? d : (d - half);
+        const float ang = static_cast<float>(p0) * powf(rope_theta, -static_cast<float>(2 * pi) / static_cast<float>(N_ROT));
+        float s, c;
+        __sincosf(ang, &s, &c);
+        const float x0 = sh_v[pi], x1 = sh_v[pi + half];
+        out_v = (d < half) ? (x0 * c - x1 * s) : (x1 * c + x0 * s);
+    }
+    __syncthreads();
+    sh_v[d] = out_v;
+
+    float amax = fabsf(out_v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+    if ((d & 31) == 0) sh_r[d >> 5] = amax;
+    __syncthreads();
+    if (d < 32) {
+        float v = (d < 4) ? sh_r[d] : 0.0f;
+        #pragma unroll
+        for (int o = 2; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+        if (d == 0) sh_r[0] = fmaxf(v / 127.0f, 1e-8f);
+    }
+    __syncthreads();
+
+    if (d < 32) {
+        const float ks     = sh_r[0];
+        const float inv_ks = 1.0f / ks;
+        int32_t kv = 0;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int q = __float2int_rn(fminf(fmaxf(sh_v[d * 4 + c] * inv_ks, -127.0f), 127.0f));
+            kv |= (q & 0xFF) << (c * 8);
+        }
+        float total = 0.0f;
+        for (int h = 0; h < H_idx; ++h) {
+            const int32_t qv = __ldg(Q_i8x4_tile + (static_cast<size_t>(r_loc) * H_idx + h) * 32 + d);
+            int dot = __dp4a(qv, kv, 0);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, o);
+            if (d == 0) {
+                total += fmaxf(static_cast<float>(dot) * __ldg(Q_sc_tile + static_cast<size_t>(r_loc) * H_idx + h) * ks, 0.0f);
+            }
+        }
+        if (d == 0) {
+            d_scores_fp16[static_cast<size_t>(r_loc) * scores_stride + blk] = __float2half(fminf(total, 65504.0f));
+        }
+    }
+}
+
+inline void launch_qwen4_batch_qsa_idx_fix_self_block_score(
+    const __nv_bfloat16*           QK_raw_full,
+    const float*                   k_norm_w,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_row_to_slot_full,
+    const int32_t*                 d_row_pos_full,
+    const int32_t*                 Q_i8x4_tile,
+    const float*                   Q_sc_tile,
+    __half*                        d_scores_fp16,
+    int row_offset, int tile_rows, int scores_stride,
+    int idx_budget = 2048, int H_idx = 4, int D_idx = 128,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr
+) {
+    (void)D_idx;
+    if (tile_rows <= 0 || scores_stride <= 0) return;
+    qwen4_batch_qsa_idx_fix_self_block_score_fp16_kernel<<<static_cast<unsigned>(tile_rows), 128, 0, stream>>>(
+        QK_raw_full, k_norm_w, slab, qsa_layer_idx, d_row_to_slot_full, d_row_pos_full,
+        Q_i8x4_tile, Q_sc_tile, d_scores_fp16, row_offset, tile_rows, scores_stride,
+        idx_budget, H_idx, rope_theta, eps);
 }
 
 // Kernel 10a: Batched QSA Paged Indexer Scorer (CUDA-Graph safe, per-row dense bypass, 0 B SMEM, 0 spills!)
@@ -3495,6 +3706,7 @@ void qwen4_batch_apply_sparse_penalties_kernel(
     if (penalties.use_pen != nullptr && __ldg(penalties.use_pen + e) == 0) return;
 
     const Qwen4BatchSampleParamsDevice p = d_params[e];
+    if (p.temperature <= 0.0f || p.top_k <= 1) return; // Match solo: greedy/top_k<=1 skips penalties!
     const bool has_rep = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
     if (!has_rep && p.presence_penalty == 0.0f && p.frequency_penalty == 0.0f) return;
 

@@ -1903,6 +1903,220 @@ static void run_suite3_qsa_paged_parity() {
         std::printf("  [PASS] gather_emit_hc4 (n_emit=8, 2 dummy -1 rows): 0-ULP copy & exact dummy zero\n");
     }
 
+    // --- 3C. Varlen Indexer Self-Block Causal Fixup & Mid-Block Chunk-Split Invariance (>2048 tok) ---
+    {
+        constexpr int kHistLen  = 2048; // == idx_budget: pos >= 2048 enters sparse Top-512 scoring!
+        constexpr int kTestLen  = 36;   // 9 full 4-token blocks (pos 2048..2083)
+        constexpr int kSplitA   = 10;   // ends mid-block at pos=2057 ((pos & 3) == 1)
+        constexpr int kSplitB   = kTestLen - kSplitA; // starts mid-block at pos=2058 ((pos & 3) == 2)
+        constexpr int kStride3C = 640;  // > (2083 >> 2) + 1 = 521
+        const uint32_t seed3c   = 0x3C3C4D4Du;
+
+        optc::VmmPagedBlockPool pool;
+        optc::PagedKvPoolConfig pcfg{};
+        pcfg.max_slots          = 4;
+        pcfg.max_pages_per_slot = 6;
+        pcfg.total_pages        = 24;
+        pcfg.page_tokens        = kPageTokens;
+        pcfg.num_layers         = kNumQsaLayers;
+        pcfg.num_sub_tensors    = 4;
+        pcfg.sub_tensor_bytes   = qsa_page_sub_bytes(qb::QWEN4_KV_K8V8, kQsaHkv, true);
+        CHECK(pool.init(pcfg), "3C pool init failed");
+
+        const size_t idx_k_raw_layer_bytes = 4ULL * kIdxD * sizeof(float);
+        const size_t slab_slot_bytes = optc::paged_kv_align_up(static_cast<size_t>(kNumQsaLayers) * idx_k_raw_layer_bytes);
+        optc::LazySlotStateSlab slab;
+        optc::SlotStateSlabConfig scfg{};
+        scfg.max_slots  = 4;
+        scfg.slot_bytes = slab_slot_bytes;
+        CHECK(slab.init(scfg), "3C slab init failed");
+        for (int s = 0; s < 4; ++s) {
+            void* p = nullptr;
+            CHECK(slab.acquire_slot(s, p, true), "3C acquire_slot(%d) failed", s);
+        }
+        CHECK(slab.sync_slot_ptrs_to_device(), "3C sync_slot_ptrs failed");
+
+        for (int s = 0; s < 3; ++s) {
+            std::vector<int32_t> pgs;
+            CHECK(pool.alloc_pages_for_slot(s, 5, pgs), "3C alloc_pages slot %d failed", s);
+        }
+        CHECK(pool.sync_all_block_tables_to_device(), "3C sync block tables failed");
+
+        const qb::Qwen4BatchQsaKvDesc kv_desc = to_qsa_kv_desc(pool.device_view());
+        qb::Qwen4BatchStateSlabDesc sdesc{};
+        sdesc.d_slot_ptrs           = slab.d_slot_ptrs();
+        sdesc.off_idx_k_raw         = 0;
+        sdesc.idx_k_raw_layer_bytes = idx_k_raw_layer_bytes;
+        sdesc.n_qsa_layers          = kNumQsaLayers;
+        sdesc.max_slots             = 4;
+
+        // Populate identical 2048-token prefix into slots 0, 1, 2
+        for (int p0 = 0; p0 < kHistLen; p0 += kChunk) {
+            const int n = std::min(kChunk, kHistLen - p0);
+            std::vector<int32_t> h_tag(static_cast<size_t>(n), 0), h_pt(static_cast<size_t>(n));
+            for (int i = 0; i < n; ++i) h_pt[i] = p0 + i;
+            CHECK_CUDA(cudaMemcpy(d_slot_tags, h_tag.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pos_tags, h_pt.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_rpos, h_pt.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice));
+            fill_qsa_inputs_kernel<<<n, 256>>>(d_QG, d_KV, d_IdxQK, d_slot_tags, d_pos_tags, n, kQsaHq, kQsaHkv, seed3c);
+            for (int s = 0; s < 3; ++s) {
+                int32_t h_ss1[1] = {s};
+                int32_t h_rs1[2] = {0, n};
+                CHECK_CUDA(cudaMemcpy(d_ss, h_ss1, sizeof(h_ss1), cudaMemcpyHostToDevice));
+                CHECK_CUDA(cudaMemcpy(d_rs, h_rs1, sizeof(h_rs1), cudaMemcpyHostToDevice));
+                qb::launch_qwen4_batch_qsa_idx_k_pack_varlen(
+                    d_IdxQK, d_idx_kn, sdesc, kv_desc, kTestQi,
+                    d_ss, d_rs, d_rpos, 1, kIdxH, kIdxD, kRopeTheta, kEps, nullptr, /*save_trailing_raw=*/true);
+            }
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        // Generate the exact 36-token test slice (pos 2048..2083) once in d_IdxQK_test
+        __nv_bfloat16* d_IdxQK_test = nullptr;
+        int32_t *d_Qi8_t = nullptr, *d_sblks_t = nullptr;
+        float   *d_Qsc_t = nullptr;
+        __half  *d_scores_t = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_IdxQK_test, static_cast<size_t>(kTestLen) * C_ix * sizeof(__nv_bfloat16)));
+        CHECK_CUDA(cudaMalloc(&d_Qi8_t, static_cast<size_t>(kTestLen) * kIdxH * (kIdxD / 4) * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_Qsc_t, static_cast<size_t>(kTestLen) * kIdxH * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_scores_t, static_cast<size_t>(kTestLen) * kStride3C * sizeof(__half)));
+        CHECK_CUDA(cudaMalloc(&d_sblks_t, static_cast<size_t>(kTestLen) * kIdxBlocks * sizeof(int32_t)));
+
+        {
+            std::vector<int32_t> h_tag(kTestLen, 0), h_pt(kTestLen);
+            for (int t = 0; t < kTestLen; ++t) h_pt[t] = kHistLen + t;
+            CHECK_CUDA(cudaMemcpy(d_slot_tags, h_tag.data(), kTestLen * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_pos_tags, h_pt.data(), kTestLen * sizeof(int32_t), cudaMemcpyHostToDevice));
+            fill_qsa_inputs_kernel<<<kTestLen, 256>>>(d_QG, d_KV, d_IdxQK_test, d_slot_tags, d_pos_tags, kTestLen, kQsaHq, kQsaHkv, seed3c);
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+
+        // Reference (Slot 0): 36 sequential T=1 decode steps (strictly causal by construction!)
+        std::vector<uint16_t> ref_self_sc(kTestLen, 0);
+        std::vector<std::vector<int32_t>> ref_top(kTestLen, std::vector<int32_t>(kIdxBlocks));
+        for (int t = 0; t < kTestLen; ++t) {
+            const int32_t s0 = 0;
+            const int32_t p0 = kHistLen + t;
+            CHECK_CUDA(cudaMemcpy(d_r2s, &s0, sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_rpos, &p0, sizeof(int32_t), cudaMemcpyHostToDevice));
+            const __nv_bfloat16* row_ix = d_IdxQK_test + static_cast<size_t>(t) * C_ix;
+            qb::launch_qwen4_batch_qsa_idx_q_norm_rope(
+                row_ix, d_idx_qn, d_r2s, d_rpos, d_Qi8_t, d_Qsc_t, 1, kIdxH, kIdxD, kRopeTheta, kEps);
+            qb::launch_qwen4_batch_qsa_idx_k_pack_decode(
+                row_ix, d_idx_kn, sdesc, kv_desc, kTestQi, d_r2s, d_rpos, 1, kIdxH, kIdxD, kRopeTheta, kEps);
+            qb::launch_qwen4_batch_qsa_idx_score_paged(
+                d_Qi8_t, d_Qsc_t, kv_desc, kTestQi, d_r2s, d_rpos, d_scores_t,
+                1, kStride3C, kIdxBudget, kIdxH, kIdxD);
+            qb::launch_qwen4_batch_qsa_idx_topk(
+                d_scores_t, d_r2s, d_rpos, d_sblks_t, 1, kStride3C, kIdxBlocks, kIdxBudget);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            __half h_sc{};
+            CHECK_CUDA(cudaMemcpy(&h_sc, d_scores_t + (p0 >> 2), sizeof(__half), cudaMemcpyDeviceToHost));
+            ref_self_sc[t] = fp16_bits(h_sc);
+            CHECK_CUDA(cudaMemcpy(ref_top[t].data(), d_sblks_t, kIdxBlocks * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            std::sort(ref_top[t].begin(), ref_top[t].end());
+        }
+
+        // Helper to run varlen prefill range [off .. off + len - 1] on `slot` and record unfixed vs fixed self-scores + topk
+        auto run_varlen_slice = [&](int slot, int off, int len,
+                                    std::vector<uint16_t>& out_unfixed,
+                                    std::vector<uint16_t>& out_fixed,
+                                    std::vector<std::vector<int32_t>>& out_top) {
+            std::vector<int32_t> h_r2s_v(static_cast<size_t>(len), slot);
+            std::vector<int32_t> h_rpos_v(static_cast<size_t>(len));
+            for (int i = 0; i < len; ++i) h_rpos_v[i] = kHistLen + off + i;
+            int32_t h_ss1[1] = {slot};
+            int32_t h_rs1[2] = {0, len};
+            CHECK_CUDA(cudaMemcpy(d_r2s, h_r2s_v.data(), len * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_rpos, h_rpos_v.data(), len * sizeof(int32_t), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_ss, h_ss1, sizeof(h_ss1), cudaMemcpyHostToDevice));
+            CHECK_CUDA(cudaMemcpy(d_rs, h_rs1, sizeof(h_rs1), cudaMemcpyHostToDevice));
+            const __nv_bfloat16* sub_ix = d_IdxQK_test + static_cast<size_t>(off) * C_ix;
+
+            qb::launch_qwen4_batch_qsa_idx_q_norm_rope(
+                sub_ix, d_idx_qn, d_r2s, d_rpos, d_Qi8_t, d_Qsc_t, len, kIdxH, kIdxD, kRopeTheta, kEps);
+            qb::launch_qwen4_batch_qsa_idx_k_pack_varlen(
+                sub_ix, d_idx_kn, sdesc, kv_desc, kTestQi,
+                d_ss, d_rs, d_rpos, 1, kIdxH, kIdxD, kRopeTheta, kEps, nullptr, /*save_trailing_raw=*/false);
+            qb::launch_qwen4_batch_qsa_idx_score_paged(
+                d_Qi8_t, d_Qsc_t, kv_desc, kTestQi, d_r2s, d_rpos, d_scores_t,
+                len, kStride3C, kIdxBudget, kIdxH, kIdxD);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__half> h_sc_unfixed(static_cast<size_t>(len) * kStride3C);
+            CHECK_CUDA(cudaMemcpy(h_sc_unfixed.data(), d_scores_t, h_sc_unfixed.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < len; ++i) {
+                const int p = kHistLen + off + i;
+                out_unfixed[off + i] = fp16_bits(h_sc_unfixed[static_cast<size_t>(i) * kStride3C + (p >> 2)]);
+            }
+
+            qb::launch_qwen4_batch_qsa_idx_fix_self_block_score(
+                sub_ix, d_idx_kn, sdesc, kTestQi,
+                d_r2s, d_rpos, d_Qi8_t, d_Qsc_t, d_scores_t,
+                /*row_offset=*/0, len, kStride3C, kIdxBudget, kIdxH, kIdxD, kRopeTheta, kEps);
+            qb::launch_qwen4_batch_qsa_idx_topk(
+                d_scores_t, d_r2s, d_rpos, d_sblks_t, len, kStride3C, kIdxBlocks, kIdxBudget);
+            qb::launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+                sub_ix, sdesc, kTestQi, d_ss, d_rs, d_rpos, 1, kIdxH, kIdxD);
+            CHECK_CUDA(cudaDeviceSynchronize());
+
+            std::vector<__half> h_sc_fixed(static_cast<size_t>(len) * kStride3C);
+            std::vector<int32_t> h_blks(static_cast<size_t>(len) * kIdxBlocks);
+            CHECK_CUDA(cudaMemcpy(h_sc_fixed.data(), d_scores_t, h_sc_fixed.size() * sizeof(__half), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_blks.data(), d_sblks_t, h_blks.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < len; ++i) {
+                const int p = kHistLen + off + i;
+                out_fixed[off + i] = fp16_bits(h_sc_fixed[static_cast<size_t>(i) * kStride3C + (p >> 2)]);
+                out_top[off + i].assign(h_blks.begin() + static_cast<size_t>(i) * kIdxBlocks,
+                                        h_blks.begin() + static_cast<size_t>(i + 1) * kIdxBlocks);
+                std::sort(out_top[off + i].begin(), out_top[off + i].end());
+            }
+        };
+
+        // Slot 1: Single varlen prefill step (T=36)
+        std::vector<uint16_t> s1_unfixed(kTestLen), s1_fixed(kTestLen);
+        std::vector<std::vector<int32_t>> s1_top(kTestLen);
+        run_varlen_slice(1, 0, kTestLen, s1_unfixed, s1_fixed, s1_top);
+
+        // Slot 2: Split varlen prefill (T=10 ending at pos&3==1, then T=26 starting at pos&3==2!)
+        std::vector<uint16_t> s2_unfixed(kTestLen), s2_fixed(kTestLen);
+        std::vector<std::vector<int32_t>> s2_top(kTestLen);
+        run_varlen_slice(2, 0, kSplitA, s2_unfixed, s2_fixed, s2_top);
+        run_varlen_slice(2, kSplitA, kSplitB, s2_unfixed, s2_fixed, s2_top);
+
+        int unfixed_leaks = 0;
+        for (int t = 0; t < kTestLen; ++t) {
+            if (((kHistLen + t) & 3) < 3 && s1_unfixed[t] != ref_self_sc[t]) {
+                ++unfixed_leaks;
+            }
+            CHECK(s1_fixed[t] == ref_self_sc[t],
+                  "3C single-step varlen self-block score mismatch @ pos=%d: got=0x%04x ref=0x%04x",
+                  kHistLen + t, s1_fixed[t], ref_self_sc[t]);
+            CHECK(s1_top[t] == ref_top[t],
+                  "3C single-step varlen Top-512 mismatch @ pos=%d", kHistLen + t);
+            CHECK(s2_fixed[t] == ref_self_sc[t],
+                  "3C mid-block-split varlen self-block score mismatch @ pos=%d: got=0x%04x ref=0x%04x",
+                  kHistLen + t, s2_fixed[t], ref_self_sc[t]);
+            CHECK(s2_top[t] == ref_top[t],
+                  "3C mid-block-split varlen Top-512 mismatch @ pos=%d", kHistLen + t);
+        }
+        CHECK(unfixed_leaks > 0, "3C sanity check failed: expected unfixed varlen self-block scores to leak on rem<3 rows");
+
+        CHECK_CUDA(cudaFree(d_IdxQK_test));
+        CHECK_CUDA(cudaFree(d_Qi8_t));
+        CHECK_CUDA(cudaFree(d_Qsc_t));
+        CHECK_CUDA(cudaFree(d_scores_t));
+        CHECK_CUDA(cudaFree(d_sblks_t));
+        for (int s = 0; s < 4; ++s) {
+            pool.release_slot_pages(s, 0, false);
+            slab.release_slot(s);
+        }
+        pool.evict_all_prefix_cache();
+        CHECK(pool.trim_unused_vmm_tail() && slab.trim_unused_tail(), "3C trim failed");
+        std::printf("  [PASS] Varlen Indexer Self-Block Causal Fixup (>2048 tok, T=36 single & mid-block split 10+26): "
+                    "36/36 0-bit score + 512/512 Top-512 exact (caught %d/27 unfixed leaks)\n",
+                    unfixed_leaks);
+    }
+
     CHECK_CUDA(cudaFree(d_qgam));
     CHECK_CUDA(cudaFree(d_kgam));
     CHECK_CUDA(cudaFree(d_idx_qn));
@@ -2392,7 +2606,8 @@ static int32_t cpu_exact_sample_row(
     bool use_pen
 ) {
     std::vector<float> row(logits_in, logits_in + V);
-    if (use_pen && pen_entries != nullptr) {
+    const bool greedy = (p.temperature <= 0.0f || p.top_k <= 1);
+    if (use_pen && !greedy && pen_entries != nullptr) {
         const bool has_rep = (p.repetition_penalty > 0.0f && p.repetition_penalty != 1.0f);
         for (int i = 0; i < n_pen; ++i) {
             const int tok = pen_entries[i].token_id;
@@ -2407,7 +2622,6 @@ static int32_t cpu_exact_sample_row(
         }
     }
 
-    const bool greedy = (p.temperature <= 0.0f || p.top_k <= 1);
     const int K = greedy ? 1 : std::min(std::max(p.top_k, 1), std::min(qb::kQwen4BatchSamplerMaxTopK, V));
     std::vector<std::pair<float, int32_t>> items(static_cast<size_t>(V));
     for (int i = 0; i < V; ++i) {
@@ -2691,8 +2905,12 @@ static void run_suite5_penalties_and_sampler() {
 
         for (int e = 0; e < n_emit; ++e) {
             h_es[e] = e;
-            h_sp[e].temperature        = 0.0f; // greedy after heavy penalty flips argmax!
-            h_sp[e].top_k              = 1;
+            // Stochastic low-temperature top_k=2 so penalties are active (greedy temperature<=0 or top_k<=1 skips penalties!)
+            h_sp[e].temperature        = 0.01f;
+            h_sp[e].top_k              = 2;
+            h_sp[e].top_p              = 1.0f;
+            h_sp[e].min_p              = 0.0f;
+            h_sp[e].seed               = 12345ULL + static_cast<uint64_t>(e);
             h_sp[e].repetition_penalty = 2.0f;
             h_sp[e].presence_penalty   = 5.0f;
             h_sp[e].frequency_penalty  = 1.0f;
@@ -2757,6 +2975,83 @@ static void run_suite5_penalties_and_sampler() {
         CHECK_CUDA(cudaFree(d_up));
         CHECK_CUDA(cudaFree(d_ent));
         std::printf("  [PASS] Sparse Penalty Overflow (70,000 > 65,536 entries): 8/8 rows exact, 0 truncation\n");
+    }
+
+    // --- 5D. Greedy Parity: `temperature <= 0` OR (`temperature > 0 && top_k <= 1`) MUST skip penalties! ---
+    {
+        const int V = 10003;
+        const int n_emit = 3;
+        std::vector<float> h_logits(static_cast<size_t>(n_emit) * V, -2.0f);
+        std::vector<qb::Qwen4BatchSampleParamsDevice> h_sp(n_emit);
+        std::vector<int32_t> h_es = {0, 1, 2};
+        std::vector<int32_t> h_up = {1, 1, 1};
+        std::vector<int32_t> h_off = {0, 1, 2, 3};
+        std::vector<qb::Qwen4SparsePenaltyEntry> h_ent = {{42, 5}, {42, 5}, {42, 5}};
+
+        for (int e = 0; e < n_emit; ++e) {
+            h_logits[static_cast<size_t>(e) * V + 42] = 10.0f;
+            h_logits[static_cast<size_t>(e) * V + 99] = 4.0f;
+            h_sp[e].repetition_penalty = 2.5f;
+            h_sp[e].presence_penalty   = 6.0f;
+            h_sp[e].frequency_penalty  = 2.0f;
+            h_sp[e].top_p              = 1.0f;
+            h_sp[e].min_p              = 0.0f;
+            h_sp[e].seed               = 777ULL;
+        }
+        // Row 0: temp == 0.0, top_k == 40 -> greedy -> skip penalties -> pick 42
+        h_sp[0].temperature = 0.0f; h_sp[0].top_k = 40;
+        // Row 1: temp == 0.8, top_k == 1  -> greedy -> skip penalties -> pick 42 (Finding #8!)
+        h_sp[1].temperature = 0.8f; h_sp[1].top_k = 1;
+        // Row 2: temp == 0.01, top_k == 2 -> non-greedy -> apply penalties -> 10/2.5 - 6 - 10 = -12 < 4 -> pick 99
+        h_sp[2].temperature = 0.01f; h_sp[2].top_k = 2;
+
+        float *d_logits = nullptr, *d_bv = nullptr;
+        int32_t *d_bi = nullptr, *d_es = nullptr, *d_out = nullptr, *d_off = nullptr, *d_up = nullptr;
+        qb::Qwen4BatchSampleParamsDevice* d_sp = nullptr;
+        qb::Qwen4SparsePenaltyEntry* d_ent = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_logits, h_logits.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_bv, static_cast<size_t>(n_emit) * 64ULL * 64ULL * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_bi, static_cast<size_t>(n_emit) * 64ULL * 64ULL * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_sp, h_sp.size() * sizeof(qb::Qwen4BatchSampleParamsDevice)));
+        CHECK_CUDA(cudaMalloc(&d_es, h_es.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_out, h_es.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_off, h_off.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_up, h_up.size() * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&d_ent, h_ent.size() * sizeof(qb::Qwen4SparsePenaltyEntry)));
+
+        CHECK_CUDA(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_sp, h_sp.data(), h_sp.size() * sizeof(qb::Qwen4BatchSampleParamsDevice), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_es, h_es.data(), h_es.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_off, h_off.data(), h_off.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_up, h_up.data(), h_up.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_ent, h_ent.data(), h_ent.size() * sizeof(qb::Qwen4SparsePenaltyEntry), cudaMemcpyHostToDevice));
+
+        qb::Qwen4BatchSparsePenalties pen{d_ent, d_off, d_up};
+        qb::launch_qwen4_batch_apply_sparse_penalties(d_logits, d_sp, d_es, pen, n_emit, V);
+        qb::launch_qwen4_batch_sample(d_logits, d_bv, d_bi, d_sp, nullptr, d_es, d_out, nullptr, n_emit, V);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<int32_t> got_tok(n_emit);
+        std::vector<float> got_logits(h_logits.size());
+        CHECK_CUDA(cudaMemcpy(got_tok.data(), d_out, n_emit * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(got_logits.data(), d_logits, got_logits.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK(got_tok[0] == 42 && got_logits[42] == 10.0f,
+              "5D temp=0 must skip penalties: tok=%d logit=%.3f", got_tok[0], got_logits[42]);
+        CHECK(got_tok[1] == 42 && got_logits[V + 42] == 10.0f,
+              "5D temp>0 top_k=1 must skip penalties: tok=%d logit=%.3f", got_tok[1], got_logits[V + 42]);
+        CHECK(got_tok[2] == 99 && got_logits[2 * V + 42] < 0.0f,
+              "5D temp>0 top_k=2 must apply penalties: tok=%d logit=%.3f", got_tok[2], got_logits[2 * V + 42]);
+
+        CHECK_CUDA(cudaFree(d_logits));
+        CHECK_CUDA(cudaFree(d_bv));
+        CHECK_CUDA(cudaFree(d_bi));
+        CHECK_CUDA(cudaFree(d_sp));
+        CHECK_CUDA(cudaFree(d_es));
+        CHECK_CUDA(cudaFree(d_out));
+        CHECK_CUDA(cudaFree(d_off));
+        CHECK_CUDA(cudaFree(d_up));
+        CHECK_CUDA(cudaFree(d_ent));
+        std::printf("  [PASS] Greedy Penalty Skip Parity (temp=0 & temp>0 top_k=1 untouched; top_k=2 penalized): 3/3 EXACT\n");
     }
 }
 

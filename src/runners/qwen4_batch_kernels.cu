@@ -372,12 +372,51 @@ void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     int n_seqs, int H_idx, int D_idx,
     float rope_theta,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool save_trailing_raw
 ) {
     kb::launch_qwen4_batch_qsa_idx_k_pack_varlen(
         QK_raw, k_norm_w, to_kb(slab), to_kb(kv_desc), qsa_layer_idx,
         d_seq_slot_id, d_seq_row_start, d_row_pos, n_seqs, H_idx, D_idx,
-        rope_theta, eps, stream);
+        rope_theta, eps, stream, save_trailing_raw);
+}
+
+void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+    const __nv_bfloat16*           QK_raw,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_row_pos,
+    int n_seqs, int H_idx, int D_idx,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+        QK_raw, to_kb(slab), qsa_layer_idx, d_seq_slot_id, d_seq_row_start,
+        d_row_pos, n_seqs, H_idx, D_idx, stream);
+}
+
+void launch_qwen4_batch_qsa_idx_fix_self_block_score(
+    const __nv_bfloat16*           QK_raw_full,
+    const float*                   k_norm_w,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_row_to_slot_full,
+    const int32_t*                 d_row_pos_full,
+    const int32_t*                 Q_i8x4_tile,
+    const float*                   Q_sc_tile,
+    __half*                        d_scores_fp16,
+    int row_offset, int tile_rows, int scores_stride,
+    int idx_budget, int H_idx, int D_idx,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_fix_self_block_score(
+        QK_raw_full, k_norm_w, to_kb(slab), qsa_layer_idx,
+        d_row_to_slot_full, d_row_pos_full, Q_i8x4_tile, Q_sc_tile,
+        d_scores_fp16, row_offset, tile_rows, scores_stride,
+        idx_budget, H_idx, D_idx, rope_theta, eps, stream);
 }
 
 void launch_qwen4_batch_qsa_idx_score_paged(

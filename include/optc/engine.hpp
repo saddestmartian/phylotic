@@ -3652,6 +3652,8 @@ public:
 
     inline bool can_run_decode_chain_t1() const noexcept {
         if (!decode_graph_chain_ready || !can_use_z4b_chain_decode()) return false;
+        // Captured decode chain uses `dev_sampler` (Top-20); route `top_k > 20` through radix Top-64.
+        if (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK) return false;
         const bool has_host_ple = (ple.enabled && ple.embed_table == nullptr && host_ple && host_ple->is_loaded());
         return (decode_graph_chain_uses_ple_wait == has_host_ple);
     }
@@ -15222,7 +15224,8 @@ public:
         const size_t captured_map_b = (mit_z4a != decode_graph_mapped_in_bytes.end()) ? mit_z4a->second : 0;
         const bool l0_overlap_valid = graph_l0_overlap_ple && (T == 1) && can_use_z4s_l0_overlap_ple(1, false)
                                    && (captured_map_b == (io_off_pos + sizeof(int32_t) - io_off_sp));
-        const bool use_graph = (!force_eager && !cold_kv_enabled && git != decode_graphs.end()
+        const bool need_topk64 = (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK);
+        const bool use_graph = (!force_eager && !cold_kv_enabled && !need_topk64 && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool packed_mapped = use_graph && captured_map_b > 0 && use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
         const bool use_l0_overlap = use_graph && packed_mapped && l0_overlap_valid;
@@ -15545,7 +15548,8 @@ public:
         const size_t captured_map_b = (mit_z4a != decode_graph_mapped_in_bytes.end()) ? mit_z4a->second : 0;
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && (T == 1) && can_use_z4s_l0_overlap_ple(1, false)
                                    && (captured_map_b == (io_off_pos + sizeof(int32_t) - io_off_sp));
-        const bool use_graph = (!cold_kv_enabled && git != decode_graphs.end()
+        const bool need_topk64 = (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK);
+        const bool use_graph = (!cold_kv_enabled && !need_topk64 && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool use_l0_overlap = use_graph && l0_overlap_valid;
         const bool out_mapped_graph = use_graph && decode_graph_mapped[T];
@@ -16310,13 +16314,15 @@ public:
                             d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
                             T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
                     } else {
+                        // Preserve pre-step `slab.idx_k_raw` until after causal self-block score fixup!
                         q4_batch::launch_qwen4_batch_qsa_idx_k_pack_varlen(
                             dIdxQK, lw.qsa_idx_kn, slab, kv_desc, qi,
                             d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start, d_batch_meta_->row_pos,
-                            n_seqs, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                            n_seqs, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st,
+                            /*save_trailing_raw=*/false);
                     }
 
-                    // Bounded tiled FP16 indexer scoring + Top-K (reuses dIdxScores as __half*, 0 extra VRAM!)
+                    // Bounded tiled FP16 indexer scoring + causal self-block fixup + Top-K (reuses dIdxScores as __half*)
                     const int scores_stride = (!is_decode && max_pos_in_step >= 0)
                         ? std::min(max_idx_blocks, std::max(16, (((max_pos_in_step + 4) / 4) + 15) & ~15))
                         : max_idx_blocks;
@@ -16335,11 +16341,26 @@ public:
                             d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
                             d_scores_h, tc, scores_stride,
                             s.idx_budget, s.idx_n_heads, s.idx_head_dim, aux_st);
+                        if (!is_decode && max_pos_in_step >= s.idx_budget) {
+                            q4_batch::launch_qwen4_batch_qsa_idx_fix_self_block_score(
+                                dIdxQK, lw.qsa_idx_kn, slab, qi,
+                                d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                                dIdxQi8 + static_cast<size_t>(t0) * qi8_stride,
+                                dIdxQsc + static_cast<size_t>(t0) * s.idx_n_heads,
+                                d_scores_h, t0, tc, scores_stride,
+                                s.idx_budget, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                        }
                         q4_batch::launch_qwen4_batch_qsa_idx_topk(
                             d_scores_h,
                             d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
                             dSparseBlocks + static_cast<size_t>(t0) * B_budget,
                             tc, scores_stride, B_budget, s.idx_budget, aux_st);
+                    }
+                    if (!is_decode) {
+                        q4_batch::launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+                            dIdxQK, slab, qi,
+                            d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start, d_batch_meta_->row_pos,
+                            n_seqs, s.idx_n_heads, s.idx_head_dim, aux_st);
                     }
                     sparse_ptr = dSparseBlocks;
                     if (use_dual) OPTC_CK(cudaEventRecord(ev_join, st_aux));

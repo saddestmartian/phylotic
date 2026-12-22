@@ -283,7 +283,7 @@ void launch_qwen4_batch_qsa_idx_k_pack_decode(
     cudaStream_t stream = nullptr);
 
 // 9b. Batched QSA Indexer K Pack — Varlen Prefill (`T <= 512`, `n_seqs <= 64`):
-//     Packs every touched 4-token block into paged `sub[2..3]` and updates `slab.idx_k_raw` with trailing partial block.
+//     Packs every touched 4-token block into paged `sub[2..3]` and optionally updates `slab.idx_k_raw`.
 void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     const __nv_bfloat16*           QK_raw,          // [n_rows, (H_idx + 1) * D_idx]
     const float*                   k_norm_w,        // [D_idx]
@@ -294,6 +294,35 @@ void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     const int32_t*                 d_seq_row_start, // [n_seqs + 1]
     const int32_t*                 d_row_pos,       // [n_rows]
     int n_seqs, int H_idx = 4, int D_idx = 128,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr,
+    bool save_trailing_raw = true);
+
+// 9c. Save trailing partial block into `slab.idx_k_raw` after varlen self-block scoring.
+void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
+    const __nv_bfloat16*           QK_raw,          // [n_rows, (H_idx + 1) * D_idx]
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_seq_slot_id,   // [n_seqs]
+    const int32_t*                 d_seq_row_start, // [n_seqs + 1]
+    const int32_t*                 d_row_pos,       // [n_rows]
+    int n_seqs, int H_idx = 4, int D_idx = 128,
+    cudaStream_t stream = nullptr);
+
+// 10c. Varlen Prefill Self-Block Causal Score Fixup (matches solo `qsa_indexer_fix_self_block_score_fp16_kernel`).
+void launch_qwen4_batch_qsa_idx_fix_self_block_score(
+    const __nv_bfloat16*           QK_raw_full,
+    const float*                   k_norm_w,
+    const Qwen4BatchStateSlabDesc& slab,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_row_to_slot_full,
+    const int32_t*                 d_row_pos_full,
+    const int32_t*                 Q_i8x4_tile,
+    const float*                   Q_sc_tile,
+    __half*                        d_scores_fp16,
+    int row_offset, int tile_rows, int scores_stride,
+    int idx_budget = 2048, int H_idx = 4, int D_idx = 128,
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr);

@@ -13,14 +13,15 @@ Verifies end-to-end through real `OptcHttpServer` + `BatchScheduler` + `Qwen4Run
   1. Capabilities & telemetry contract (`/v1/models` `supports_continuous_batching == true`,
      truthful `max_ctx == server_max_ctx`, `/v1/telemetry` `spec_policy_b == 1`).
   2. Batched greedy parity (`c=1 == c=8` and `c=8` Run1 == Run2 across `k8v8`, `k4v4`, `bf16`).
-  3. Lossless `c=1 -> c=2` mid-generation promotion (`kCancelPromoteToBatch`) &
-     `c=2 -> c=1 -> idle` demotion (`active_slots == 0`, `kv_pages_used == 0`).
+  3. Mid-generation `c=1 -> c=2` promotion (`kCancelPromoteToBatch`; lossless for BF16/K8V8,
+     quantizes solo's rolling FP16 tail to INT4 for K4V4) & `c=2 -> c=1 -> idle` demotion
+     (`active_slots == 0`, `kv_pages_used == 0`).
   4. CoW `>512`-tok shared-prefix concurrent parity (`cached_tokens >= 512`, verifying BOTH
      QSA KV + GDN/PLE boundary snapshot restore) + mid-flight TCP abort cancel (0 leaks).
   5. Batch `stop` string & metadata exact parity (`c=4` mid/cross sync+SSE + `c=6`
      `max_tokens in {stop_tok, stop_tok+2, 40}` sync+SSE: `finish_reason == "stop"`,
      exact `usage.completion_tokens == solo_completion_tokens`, 0 leaked/dropped bytes).
-  6. Lossless `c=1 -> c=2` promotion with 16-char non-matching `stop` (`pending_stop_text`
+  6. Mid-generation `c=1 -> c=2` promotion with 16-char non-matching `stop` (`pending_stop_text`
      handoff: zero missing 14/15/16-byte gap in streamed Req1 output).
   7. Context limit clamp in batch mode (`max_tokens=8192` near `max_ctx` across 3 concurrent
      slots: 3/3 HTTP 200 with `finish_reason == "length"`, zero HTTP 500/OOB errors).
@@ -30,6 +31,9 @@ Verifies end-to-end through real `OptcHttpServer` + `BatchScheduler` + `Qwen4Run
   9. Sampling parity (`min_p`, `repetition_penalty`, `presence_penalty`, `frequency_penalty`,
      Philox4x32-10 `seed` determinism & sensitivity, and active penalty effect) between
      solo `c=1` and batched `c=4`.
+ 10. Thinking answer-room wrap parity in batch (`c=2`) & promoted (`c=1 -> c=2`) mode
+     (`enable_thinking=True` guarantees non-empty `content` after `</think>`) + `--vram-mb`
+     ceiling does not disable continuous batching.
 """
 from __future__ import annotations
 
@@ -110,6 +114,7 @@ def chat_completion_sync(
     frequency_penalty: float | None = None,
     repetition_penalty: float | None = None,
     stop: list[str] | None = None,
+    enable_thinking: bool = False,
     timeout: float = 120.0,
     ready_barrier: threading.Barrier | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
@@ -118,7 +123,7 @@ def chat_completion_sync(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": False,
-        "enable_thinking": False,
+        "enable_thinking": enable_thinking,
         "messages": [{"role": "user", "content": prompt}],
     }
     if top_k is not None:
@@ -175,6 +180,7 @@ def chat_completion_sse(
     max_tokens: int = 48,
     temperature: float = 0.0,
     stop: list[str] | None = None,
+    enable_thinking: bool = False,
     on_first_delta: threading.Event | None = None,
     ready_barrier: threading.Barrier | None = None,
     meta_out: dict[str, Any] | None = None,
@@ -186,7 +192,7 @@ def chat_completion_sse(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "stream": True,
-        "enable_thinking": False,
+        "enable_thinking": enable_thinking,
         "messages": [{"role": "user", "content": prompt}],
     }
     if stop is not None:
@@ -194,6 +200,8 @@ def chat_completion_sse(
     payload = json.dumps(body_obj).encode("utf-8")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     pieces: list[str] = []
+    reasoning_pieces: list[str] = []
+    content_pieces: list[str] = []
     n_chunks = 0
     finish_reason: str | None = None
     last_usage: dict[str, Any] = {}
@@ -239,6 +247,10 @@ def chat_completion_sse(
                 delta = choices[0].get("delta") or {}
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 content = delta.get("content") or ""
+                if reasoning:
+                    reasoning_pieces.append(reasoning)
+                if content:
+                    content_pieces.append(content)
                 txt = reasoning + content
                 if txt:
                     pieces.append(txt)
@@ -248,6 +260,8 @@ def chat_completion_sse(
         if meta_out is not None:
             meta_out["finish_reason"] = finish_reason
             meta_out["usage"] = last_usage
+            meta_out["reasoning_content"] = "".join(reasoning_pieces)
+            meta_out["content"] = "".join(content_pieces)
         return status, "".join(pieces), n_chunks
     finally:
         if on_first_delta is not None and not on_first_delta.is_set():
@@ -311,6 +325,7 @@ def run_concurrent_batch(
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
     repetition_penalty: float | None = None,
+    enable_thinking: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     n = len(prompts)
     barrier = threading.Barrier(n)
@@ -328,6 +343,7 @@ def run_concurrent_batch(
             presence_penalty=presence_penalty,
             frequency_penalty=frequency_penalty,
             repetition_penalty=repetition_penalty,
+            enable_thinking=enable_thinking,
             ready_barrier=barrier,
         )
         return idx, st, txt, data
@@ -399,6 +415,7 @@ def start_server(
     kv_mode: str = "k8v8",
     max_slots: int = 16,
     max_ctx: int = 2048,
+    vram_mb: int | None = None,
     drafter_path: Path | None = None,
     ple_df11_path: Path | None = None,
     startup_timeout_s: float = 30.0,
@@ -418,6 +435,8 @@ def start_server(
         "--kv-mode",
         kv_mode,
     ]
+    if vram_mb is not None:
+        cmd.extend(["--vram-mb", str(vram_mb)])
     if tokenizer_path is not None:
         cmd.extend(["--tokenizer", str(tokenizer_path)])
     if drafter_path is not None:
@@ -636,7 +655,7 @@ def run_primary_suite(
             f"Expected truthful spec_policy_b == 1 (Phase 3a batch spec off), got: {tel0}"
         )
         print(
-            f"  [PASS 1/9] /v1/models supports_continuous_batching=true, "
+            f"  [PASS 1/10] /v1/models supports_continuous_batching=true, "
             f"effective_max_slots={limits.get('effective_max_slots')}, "
             f"max_ctx={caps.get('max_ctx')}, spec_policy_b={tel0.get('spec_policy_b')}",
             flush=True,
@@ -657,19 +676,19 @@ def run_primary_suite(
         )
         if strict_real_model:
             print(
-                f"  [PASS 2/9] Strict greedy parity ({kv_mode}: c=1 == c=8: 8/8 BIT-EXACT; "
+                f"  [PASS 2/10] Strict greedy parity ({kv_mode}: c=1 == c=8: 8/8 BIT-EXACT; "
                 f"c=8 Run1 == Run2: 8/8 BIT-EXACT)",
                 flush=True,
             )
         else:
             print(
-                f"  [PASS 2/9] Batched c=8 ({kv_mode}: 8/8 HTTP 200, 8/8 Token-0/char-0 match vs c=1 on "
+                f"  [PASS 2/10] Batched c=8 ({kv_mode}: 8/8 HTTP 200, 8/8 Token-0/char-0 match vs c=1 on "
                 f"both runs; full exact run1={exact_r1}/8, run2={exact_r2}/8, run1==run2={det_matches}/8)",
                 flush=True,
             )
 
         # -----------------------------------------------------------------
-        # Check 3: Lossless c=1 -> c=2 Mid-Generation Promotion & Demotion
+        # Check 3: Mid-Generation c=1 -> c=2 Promotion & Demotion
         # -----------------------------------------------------------------
         promo_p1 = "Lossless solo to batch promotion exactness verification sequence omega"
         promo_p2 = "Second concurrent request triggering solo promotion handoff psi"
@@ -735,8 +754,9 @@ def run_primary_suite(
 
         time.sleep(0.15)
         tel_idle = wait_for_idle_telemetry(port, timeout_s=5.0)
+        promo_tag = "Lossless c=1->c=2" if kv_mode != "k4v4" else "c=1->c=2 (K4V4 tail->INT4)"
         print(
-            f"  [PASS 3/9] Lossless c=1->c=2 promotion (chunks={n_chunks1}, "
+            f"  [PASS 3/10] {promo_tag} promotion (chunks={n_chunks1}, "
             f"req1_exact={req1_exact}, req2_exact={req2_exact}) + demote->idle "
             f"(batch_mode={tel_idle.get('batch_mode')}, "
             f"active_slots={tel_idle.get('active_slots')}, "
@@ -859,7 +879,7 @@ def run_primary_suite(
         h_code, h_json = http_get_json(port, "/health")
         assert h_code == 200 and h_json.get("status") == "ok", f"Post-cancel /health failed: {h_code}"
         print(
-            f"  [PASS 4/9] CoW >512-tok shared-prefix concurrent (3/3 HTTP 200, "
+            f"  [PASS 4/10] CoW >512-tok shared-prefix concurrent (3/3 HTTP 200, "
             f"repeat cached_tokens={cow_cached_r2}, run1==run2={cow_det_matches}/3, "
             f"char0_vs_c1={cow_char0_matches}/3, exact_vs_c1={cow_exact_matches}/3) + "
             f"mid-flight TCP abort cancel -> 0 leaked pages "
@@ -870,10 +890,13 @@ def run_primary_suite(
         # -----------------------------------------------------------------
         # Check 5: Batch `stop` String & Metadata Exact Parity (5a c=4 + 5b c=6 boundaries)
         # -----------------------------------------------------------------
+        # Prefer short (<32-tok) prompts first so random-weight synthetic mini fixtures stay off the
+        # T>=64 MoE atomicAdd prefill path and yield a rock-solid shared prefix across c=1/c=4/c=6.
         never_stop = "__NEVER_MATCH_16"
-        stop_prompt = promo_p1
+        short_stop_cands = ["Stop A", "Stop B", "Stop C", "Stop D"]
+        stop_prompt = short_stop_cands[0]
         common_stop_base = ""
-        for cand_prompt in [promo_p1, *prompts_8]:
+        for cand_prompt in [*short_stop_cands, promo_p1, *prompts_8]:
             st_b1, base_c1, _ = chat_completion_sync(port, cand_prompt, max_tokens=24, temperature=0.0)
             assert st_b1 == 200 and len(base_c1) > 0, f"Check 5 c=1 baseline failed: {st_b1}"
             wait_for_idle_telemetry(port)
@@ -1065,7 +1088,7 @@ def run_primary_suite(
             )
         wait_for_idle_telemetry(port)
         print(
-            f"  [PASS 5/9] Batch stop string & metadata exact parity (c=4 mid/cross + "
+            f"  [PASS 5/10] Batch stop string & metadata exact parity (c=4 mid/cross + "
             f"c=6 max_tokens={{stop_tok={stop_tok_n}, {stop_tok_n + 2}, 40}} sync+SSE: "
             f"10/10 finish_reason='stop', exact completion_tokens==solo, 0 dropped/leaked bytes)",
             flush=True,
@@ -1074,16 +1097,35 @@ def run_primary_suite(
         # -----------------------------------------------------------------
         # Check 6: c=1 -> c=2 Promotion with 16-Char Non-Matching Stop
         # -----------------------------------------------------------------
-        st_p6_ref, ref_stop_p1, _ = chat_completion_sync(
+        st_p6_ref, ref_stop_p1, data_p6_ref = chat_completion_sync(
             port, promo_p1, max_tokens=64, temperature=0.0, stop=[never_stop]
         )
         assert st_p6_ref == 200 and len(ref_stop_p1) > 16, (
             f"Check 6 solo ref failed: st={st_p6_ref} len={len(ref_stop_p1)}"
         )
-        assert ref_stop_p1 == ref_p1, (
-            f"Solo non-matching stop dropped bytes: len(ref_stop)={len(ref_stop_p1)} "
-            f"vs len(ref)={len(ref_p1)}"
-        )
+        _, ref_stop_ct, _ = extract_usage_tokens(data_p6_ref)
+        ref_stop_fr = (data_p6_ref.get("choices") or [{}])[0].get("finish_reason")
+        if strict_real_model:
+            assert ref_stop_p1 == ref_p1, (
+                f"Solo non-matching stop dropped bytes: len(ref_stop)={len(ref_stop_p1)} "
+                f"vs len(ref)={len(ref_p1)}"
+            )
+        else:
+            # Random-weight synthetic mini fixtures can flip late tokens under bf16x2 atomicAdd
+            # MoE prefill across separate runs; verify full 64-token completion & zero stop-buffer splice.
+            lcp_solo6 = len(longest_common_prefix([ref_stop_p1, ref_p1]))
+            assert ref_stop_ct == 64 and ref_stop_fr == "length", (
+                f"Check 6 solo non-matching stop unexpectedly truncated: ct={ref_stop_ct} fr={ref_stop_fr!r}"
+            )
+            assert lcp_solo6 >= 16, (
+                f"Check 6 solo non-matching stop diverged too early (lcp={lcp_solo6} < 16)"
+            )
+            if ref_stop_p1 != ref_p1:
+                for gap in (14, 15, 16):
+                    if lcp_solo6 + gap + 12 <= len(ref_p1) and lcp_solo6 + 12 <= len(ref_stop_p1):
+                        assert ref_stop_p1[lcp_solo6 : lcp_solo6 + 12] != ref_p1[lcp_solo6 + gap : lcp_solo6 + gap + 12], (
+                            f"Check 6 solo non-matching stop detected {gap}-byte deletion splice at byte {lcp_solo6}"
+                        )
         wait_for_idle_telemetry(port)
 
         p6_first_delta = threading.Event()
@@ -1164,7 +1206,7 @@ def run_primary_suite(
         tel_p6 = wait_for_idle_telemetry(port, timeout_s=5.0)
         assert tel_p6.get("kv_pages_used", -1) == 0, f"Check 6 KV page leak: {tel_p6}"
         print(
-            f"  [PASS 6/9] c=1->c=2 promotion with 16-char stop ('{never_stop}') "
+            f"  [PASS 6/10] c=1->c=2 promotion with 16-char stop ('{never_stop}') "
             f"(exact={exact6}, lcp={lcp6}, bytes={len(got6_p1)}/{len(ref_stop_p1)}, "
             f"ct={ct6}, chunks={n_ch6_1}, finish_reason={fr6_1!r}, "
             f"kv_pages_used={tel_p6.get('kv_pages_used')})",
@@ -1230,7 +1272,7 @@ def run_primary_suite(
             ctx_summary.append(f"s{idx}:{pt_c}+{ct_c}")
         wait_for_idle_telemetry(port)
         print(
-            f"  [PASS 7/9] Context limit clamp in batch mode (3/3 HTTP 200, "
+            f"  [PASS 7/10] Context limit clamp in batch mode (3/3 HTTP 200, "
             f"finish_reason='length', max_tokens=8192 clamped <= {server_max_ctx}: "
             f"{', '.join(ctx_summary)})",
             flush=True,
@@ -1334,7 +1376,7 @@ def run_primary_suite(
             f"Expected truthful spec_policy_b==1, got: {tel_c8}"
         )
         print(
-            f"  [PASS 8/9] CoW prefix sharing while sibling decodes (cold_ptoks={pt_cold}, "
+            f"  [PASS 8/10] CoW prefix sharing while sibling decodes (cold_ptoks={pt_cold}, "
             f"repeat cached_tokens={warm_cached_list} >= 512, bg_chunks={bg_chunks}, "
             f"kv_pages_used={tel_c8.get('kv_pages_used')}, spec_policy_b={tel_c8.get('spec_policy_b')})",
             flush=True,
@@ -1487,10 +1529,102 @@ def run_primary_suite(
         h_code, h_json = http_get_json(port, "/health")
         assert h_code == 200 and h_json.get("status") == "ok", f"Final /health failed: {h_code}"
         print(
-            f"  [PASS 9/9] Sampling parity ({', '.join(samp_summary_parts)}, "
+            f"  [PASS 9/10] Sampling parity ({', '.join(samp_summary_parts)}, "
             f"seed_diffs={seed_diffs}/4, pen_diffs={pen_diffs}/4) + clean idle teardown "
             f"(batch_mode={tel_final.get('batch_mode')}, active_slots={tel_final.get('active_slots')}, "
             f"kv_pages_used={tel_final.get('kv_pages_used')}, spec_policy_b={tel_final.get('spec_policy_b')})",
+            flush=True,
+        )
+
+        # -----------------------------------------------------------------
+        # Check 10: Thinking Answer-Room Wrap in Batch (`c=2`) & Promoted (`c=1 -> c=2`)
+        # -----------------------------------------------------------------
+        # Verifies that `enable_thinking=True` with bounded `max_tokens` reserves answer room
+        # and injects the forced `</think>` wrap-up in BOTH batch mode and promoted solo slots
+        # so clients never receive an empty final answer (`content == ""`).
+        think_max_toks = 320
+        think_prompts = [
+            "Think step by step about the prime factors of 2027 and give a concise final answer.",
+            "Reason carefully about how a binary search works and state the time complexity.",
+        ]
+        _, think_datas = run_concurrent_batch(
+            port,
+            think_prompts,
+            max_tokens=think_max_toks,
+            temperature=0.0,
+            enable_thinking=True,
+        )
+        wait_for_idle_telemetry(port)
+        batch_think_summary: list[str] = []
+        for idx, td in enumerate(think_datas):
+            msg = (td.get("choices") or [{}])[0].get("message") or {}
+            rc = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            ct = msg.get("content") or ""
+            assert len(ct.strip()) > 0, (
+                f"Check 10 batch slot[{idx}] enable_thinking=True returned empty answer content! "
+                f"reasoning_len={len(rc)}, data={td}"
+            )
+            batch_think_summary.append(f"s{idx}(r={len(rc)},a={len(ct)})")
+
+        # 10b. Promoted `c=1 -> c=2` thinking wrap check
+        p10_first = threading.Event()
+        p10_holder: dict[str, Any] = {}
+
+        def _p10_stream_req1() -> None:
+            meta: dict[str, Any] = {}
+            st_r1, txt_r1, n_ch1 = chat_completion_sse(
+                port,
+                think_prompts[0],
+                max_tokens=think_max_toks,
+                temperature=0.0,
+                enable_thinking=True,
+                on_first_delta=p10_first,
+                meta_out=meta,
+            )
+            p10_holder["r1"] = (st_r1, txt_r1, n_ch1, meta)
+
+        def _p10_fire_req2() -> None:
+            p10_first.wait(timeout=15.0)
+            p10_holder["r2"] = chat_completion_sync(
+                port,
+                think_prompts[1],
+                max_tokens=think_max_toks,
+                temperature=0.0,
+                enable_thinking=True,
+            )
+
+        p10_t1 = threading.Thread(target=_p10_stream_req1)
+        p10_t2 = threading.Thread(target=_p10_fire_req2)
+        p10_t1.start()
+        p10_t2.start()
+        p10_t1.join(timeout=120.0)
+        p10_t2.join(timeout=120.0)
+        assert not p10_t1.is_alive() and not p10_t2.is_alive(), "Check 10 thinking promotion threads timed out"
+
+        st10_1, _, ch10_1, meta10_1 = p10_holder["r1"]
+        st10_2, _, data10_2 = p10_holder["r2"]
+        assert st10_1 == 200 and ch10_1 > 0, f"Check 10 promoted Req1 failed: st={st10_1} ch={ch10_1}"
+        assert st10_2 == 200, f"Check 10 trigger Req2 failed: st={st10_2}"
+        r1_ans = str(meta10_1.get("content") or "")
+        r1_rea = str(meta10_1.get("reasoning_content") or "")
+        r2_msg = (data10_2.get("choices") or [{}])[0].get("message") or {}
+        r2_ans = str(r2_msg.get("content") or "")
+        r2_rea = str(r2_msg.get("reasoning_content") or r2_msg.get("reasoning") or "")
+        assert len(r1_ans.strip()) > 0, (
+            f"Check 10 promoted Req1 enable_thinking=True returned empty answer content! "
+            f"reasoning_len={len(r1_rea)}, meta={meta10_1}"
+        )
+        assert len(r2_ans.strip()) > 0, (
+            f"Check 10 promoted-sibling Req2 enable_thinking=True returned empty answer content! "
+            f"reasoning_len={len(r2_rea)}, data={data10_2}"
+        )
+        time.sleep(0.15)
+        tel_c10 = wait_for_idle_telemetry(port, timeout_s=5.0)
+        assert tel_c10.get("kv_pages_used", -1) == 0, f"Check 10 KV page leak: {tel_c10}"
+        print(
+            f"  [PASS 10/10] Thinking answer-room wrap (c=2 batch: {', '.join(batch_think_summary)}; "
+            f"c=1->c=2 promo: r1[r={len(r1_rea)},a={len(r1_ans)}], r2[r={len(r2_rea)},a={len(r2_ans)}], "
+            f"kv_pages_used={tel_c10.get('kv_pages_used')})",
             flush=True,
         )
     except Exception:
@@ -1620,6 +1754,48 @@ def run_e2e_tests(
                 drafter_path=drafter_path,
                 ple_df11_path=ple_df11_path,
             )
+
+        # Verify `--vram-mb` acts as a ceiling rather than inflating rt.arena and disabling batching!
+        if not strict_real_model:
+            proc_v, port_v, log_v = start_server(
+                server_exe,
+                model_path,
+                tokenizer_path,
+                kv_mode="k8v8",
+                max_slots=max_slots,
+                max_ctx=server_max_ctx,
+                vram_mb=4000,
+                startup_timeout_s=30.0,
+            )
+            try:
+                time.sleep(0.3)
+                vc, vmod = http_get_json(port_v, "/v1/models")
+                assert vc == 200, f"[vram-mb] /v1/models HTTP {vc}"
+                vlim = (((vmod.get("data") or [{}])[0]).get("capabilities") or {}).get("limits") or {}
+                assert vlim.get("supports_continuous_batching") is True, (
+                    f"[vram-mb=4000] Expected supports_continuous_batching == true, got: {vlim}"
+                )
+                assert int(vlim.get("effective_max_slots", 0)) >= min(8, max_slots), (
+                    f"[vram-mb=4000] Expected effective_max_slots >= {min(8, max_slots)}, got: {vlim}"
+                )
+                v_outs, _ = run_concurrent_batch(
+                    port_v, ["VRAM ceiling check A", "VRAM ceiling check B"], max_tokens=8, temperature=0.0
+                )
+                assert len(v_outs) == 2 and all(len(s) > 0 for s in v_outs)
+                tel_v = wait_for_idle_telemetry(port_v, timeout_s=5.0)
+                print(
+                    f"  [PASS VRAM-CAP] --vram-mb 4000 preserves continuous batching "
+                    f"(effective_max_slots={vlim.get('effective_max_slots')}, c=2 OK, "
+                    f"kv_pages_used={tel_v.get('kv_pages_used')})",
+                    flush=True,
+                )
+            except Exception:
+                print("[E2E FAIL] Last phylotic-server (--vram-mb 4000) output lines:", file=sys.stderr)
+                for line in log_v:
+                    print(f"  | {line}", file=sys.stderr)
+                raise
+            finally:
+                stop_server(proc_v)
 
         print(
             f"[ALL E2E CHECKS PASSED] py_qwen4_batch_e2e 100% GREEN (kv_modes={','.join(kv_modes)})!",

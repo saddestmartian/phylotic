@@ -3661,6 +3661,157 @@ static void test_batch_stop_match_metadata() {
     std::printf("  [PASS] test_batch_stop_match_metadata\n");
 }
 
+// ============================================================================
+// Test 30: Long-Context Solo-Only Fallback (`pool_tokens < p_tok < max_context_per_slot`)
+// ============================================================================
+static void test_solo_only_long_context_fallback() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_context_per_slot         = 524288;
+    caps.context_pool_tokens          = 16384;
+    caps.kv_page_tokens               = 512;
+    caps.total_kv_pages               = 32;
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    CHECK(KvFloorPolicy::parse("1024", cfg.kv_floor));
+
+    // 30a. Direct `evaluate_admission` checks
+    {
+        auto rep_batch = BatchScheduler::evaluate_admission(caps, cfg, 4096, 2048, 1);
+        CHECK(rep_batch.admitted && !rep_batch.solo_only);
+        CHECK(rep_batch.http_status == 200);
+
+        // Prompt exceeds shared batch pool (20000 > 16384) but fits max_context_per_slot (524288) -> solo_only!
+        auto rep_solo = BatchScheduler::evaluate_admission(caps, cfg, 20000, 1024, 1);
+        CHECK(rep_solo.admitted && rep_solo.solo_only);
+        CHECK(rep_solo.http_status == 200);
+        CHECK(rep_solo.to_json().find("\"solo_only\":true") != std::string::npos);
+
+        // Prompt >= max_context_per_slot -> still rejected with 400!
+        auto rep_oob = BatchScheduler::evaluate_admission(caps, cfg, 524288, 64, 1);
+        CHECK(!rep_oob.admitted && !rep_oob.solo_only);
+        CHECK(rep_oob.http_status == 400);
+        CHECK(rep_oob.error_code == "context_kv_room");
+    }
+
+    // 30b. Long `solo_only` request runs in SOLO without promoting when a sibling arrives!
+    {
+        MockBatchRunner runner(caps);
+        runner.gate_solo.store(true, std::memory_order_release);
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        IngressSubmitOutcome res_long, res_sib;
+        std::string out_long, out_sib;
+        std::thread t_long([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3001, 6, "PROMPT_LEN=20000");
+            res_long = sched.execute_request(
+                req, p, [&](const std::string& s) { out_long += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 400 && !runner.solo_entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.solo_entered.load(std::memory_order_acquire));
+
+        std::thread t_sib([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3002, 4, "PROMPT_LEN=64");
+            res_sib = sched.execute_request(
+                req, p, [&](const std::string& s) { out_sib += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 400 && sched.telemetry_snapshot().queued_requests < 1; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(sched.telemetry_snapshot().queued_requests == 1);
+        // Critical: solo_only long request MUST NOT be signaled to promote to batch!
+        CHECK(runner.promote_signals.load(std::memory_order_acquire) == 0);
+
+        runner.gate_solo.store(false, std::memory_order_release);
+        t_long.join();
+        t_sib.join();
+
+        CHECK(res_long.reject == IngressRejectKind::kNone && res_long.http_status == 200);
+        CHECK(res_sib.reject == IngressRejectKind::kNone && res_sib.http_status == 200);
+        CHECK(out_long == expected_sequence(3001, 6));
+        CHECK(out_sib == expected_sequence(3002, 4));
+        CHECK(runner.solo_generate_calls.load() == 2);
+        CHECK(runner.admitted_count.load() == 0);
+        sched.stop();
+    }
+
+    // 30c. Long `solo_only` arriving during active BATCH drains batch first, then runs SOLO!
+    {
+        MockBatchRunner runner(caps);
+        runner.gate_solo.store(true, std::memory_order_release);
+        runner.batch_step_ms = 5;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        IngressSubmitOutcome res_b1, res_b2, res_long;
+        std::string out_b1, out_b2, out_long;
+        std::atomic<bool> b1_started{false};
+
+        std::thread t_b1([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3011, 10, "PROMPT_LEN=64");
+            res_b1 = sched.execute_request(
+                req, p,
+                [&](const std::string& s) {
+                    out_b1 += s;
+                    b1_started.store(true, std::memory_order_release);
+                    return true;
+                },
+                nullptr);
+        });
+        for (int i = 0; i < 400 && !runner.solo_entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread t_b2([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3012, 10, "PROMPT_LEN=64");
+            res_b2 = sched.execute_request(
+                req, p, [&](const std::string& s) { out_b2 += s; return true; }, nullptr);
+        });
+        // Wait for promotion signal & release solo gate so b1+b2 enter BATCH mode
+        for (int i = 0; i < 400 && runner.promote_signals.load(std::memory_order_acquire) == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        runner.gate_solo.store(false, std::memory_order_release);
+        for (int i = 0; i < 400 && runner.admitted_count.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.admitted_count.load(std::memory_order_acquire) >= 2);
+
+        // Now submit the long `solo_only` request while BATCH is actively running!
+        std::thread t_long([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3013, 6, "PROMPT_LEN=20000");
+            res_long = sched.execute_request(
+                req, p, [&](const std::string& s) { out_long += s; return true; }, nullptr);
+        });
+
+        t_b1.join();
+        t_b2.join();
+        t_long.join();
+
+        CHECK(res_b1.http_status == 200 && out_b1 == expected_sequence(3011, 10));
+        CHECK(res_b2.http_status == 200 && out_b2 == expected_sequence(3012, 10));
+        CHECK(res_long.http_status == 200 && out_long == expected_sequence(3013, 6));
+        // Long request ran SOLO (not admitted as a 3rd batch slot) and all batch slots released cleanly!
+        CHECK(runner.admitted_count.load() == 2);
+        CHECK(runner.released_count.load() == 2);
+        CHECK(runner.active_runner_slots.load() == 0);
+        CHECK(runner.solo_generate_calls.load() >= 2); // b1 (promoted) + long (solo_only)
+        sched.stop();
+    }
+
+    std::printf("  [PASS] test_solo_only_long_context_fallback\n");
+}
+
 } // namespace
 
 int main() {
@@ -3694,6 +3845,7 @@ int main() {
     test_solo_promote_pending_stop_text();
     test_512_boundary_prefill_alignment_under_active_decode();
     test_batch_stop_match_metadata();
-    std::printf("ALL 29 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_solo_only_long_context_fallback();
+    std::printf("ALL 30 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }
