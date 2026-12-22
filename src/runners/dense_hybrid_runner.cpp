@@ -1503,11 +1503,18 @@ public:
         invalidate_live_vram_state();
         if (session_sam_) session_sam_->reset();
         spec_ctrl_.reset();
-        if (global_kv_pool_.is_valid()) {
-            global_kv_pool_.evict_all_prefix_cache();
-        }
         if (st_main_) {
             OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+        if (global_kv_pool_.is_valid()) {
+            global_kv_pool_.evict_all_prefix_cache();
+            (void)global_kv_pool_.trim_unused_vmm_tail();
+        }
+        if (n_swa_ > 0 && target_swa_slab_.is_valid()) {
+            (void)target_swa_slab_.trim_unused_tail();
+        }
+        if (has_drafter_ && draft_swa_slab_.is_valid()) {
+            (void)draft_swa_slab_.trim_unused_tail();
         }
         batch_cow_swa_cache_.clear();
         batch_cow_pinned_pool_.clear();
@@ -4264,6 +4271,19 @@ public:
                 if (st_swa.using_vmm && dyn_active >= st_swa.committed_slabs) {
                     const size_t est_extra = paged_kv_align_up_any(
                         st_swa.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                    if (!check_unified_vram_headroom_locked(est_extra) ||
+                        (batch_caps_.dynamic_vram_budget_bytes > 0ULL &&
+                         (batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes)) {
+                        if (st_main_) (void)cudaStreamSynchronize(st_main_);
+                        if (n_swa_ > 0 && target_swa_slab_.is_valid()) {
+                            (void)target_swa_slab_.trim_unused_tail();
+                        }
+                        if (global_kv_pool_.is_valid()) {
+                            global_kv_pool_.evict_all_prefix_cache();
+                            (void)global_kv_pool_.trim_unused_vmm_tail();
+                        }
+                        recycle_all_cow_swa_cache_locked();
+                    }
                     if (!check_unified_vram_headroom_locked(est_extra)) {
                         err_out = "batch_admit_slot: unified VRAM budget ceiling reached before SWA slab commit";
                         return false;
@@ -4550,17 +4570,10 @@ public:
                 const int32_t pages_needed = (end_pos + kKvPageTokens - 1) / kKvPageTokens;
                 if (pages_needed > sl.num_global_pages) {
                     const int32_t delta = pages_needed - sl.num_global_pages;
-                    const auto st_p = global_kv_pool_.stats();
-                    const int new_commit_pages = std::max(0, (st_p.active_pages + delta) - st_p.committed_pages);
-                    if (st_p.using_vmm && new_commit_pages > 0) {
-                        const size_t est_extra = paged_kv_align_up_any(
-                            static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
-                            VmmLazyKvArena::kDefaultChunkBytes);
-                        if (!check_unified_vram_headroom_locked(est_extra)) {
-                            op_failed[static_cast<size_t>(i)] = true;
-                            op_err[static_cast<size_t>(i)]    = "Global KV page commit exceeds unified VRAM budget ceiling";
-                            continue;
-                        }
+                    if (!ensure_kv_commit_headroom_locked(delta)) {
+                        op_failed[static_cast<size_t>(i)] = true;
+                        op_err[static_cast<size_t>(i)]    = "Global KV page commit exceeds unified VRAM budget ceiling";
+                        continue;
                     }
                     if (sl.lease_id != 0ULL) {
                         const int32_t need_mat = sl.lease_materialized + delta;
@@ -4597,6 +4610,13 @@ public:
                     for (int32_t lp = first_lp; lp <= cow_lim; ++lp) {
                         const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
                             ? bt_before[static_cast<size_t>(lp)] : -1;
+                        if (old_pid >= 0 && global_kv_pool_.page_refcount(old_pid) > 1 &&
+                            !ensure_kv_commit_headroom_locked(1)) {
+                            op_failed[static_cast<size_t>(i)] = true;
+                            op_err[static_cast<size_t>(i)]    = "Global KV CoW page commit exceeds unified VRAM budget ceiling";
+                            cow_ok = false;
+                            break;
+                        }
                         const int32_t wp = global_kv_pool_.ensure_writable_page(op.slot_id, lp, st_main_, sl.lease_id);
                         if (wp < 0) {
                             op_failed[static_cast<size_t>(i)] = true;
@@ -4986,6 +5006,14 @@ public:
         // Reserve & allocate `n_pages` in `global_kv_pool_` for Slot[0] and migrate solo Global KV (~8.4 us @ 4K!).
         uint64_t lease_id = 0ULL;
         if (n_global_ > 0 && n_pages > 0) {
+            if (!ensure_kv_commit_headroom_locked(n_pages)) {
+                if (n_swa_ > 0) {
+                    target_swa_slab_.release_slot(0);
+                    swa_slab_ptrs_dirty_ = true;
+                }
+                solo_promoted_pending_ = false;
+                return false;
+            }
             if (!global_kv_pool_.try_reserve_lease(0, n_pages, lease_id)) {
                 if (n_swa_ > 0) {
                     target_swa_slab_.release_slot(0);
@@ -5067,6 +5095,19 @@ public:
             (void)draft_swa_slab_.trim_unused_tail();
         }
         return true;
+    }
+
+    size_t batch_committed_slab_bytes() const noexcept override {
+        size_t tot = 0ULL;
+        if (target_swa_slab_.is_valid()) tot += target_swa_slab_.committed_bytes();
+        if (draft_swa_slab_.is_valid())  tot += draft_swa_slab_.committed_bytes();
+        return tot;
+    }
+
+    size_t batch_pinned_kv_bytes() const noexcept override {
+        return (n_global_ > 0 && global_kv_pool_.is_valid())
+            ? global_kv_pool_.pinned_active_vmm_bytes()
+            : 0ULL;
     }
 
 private:
@@ -7930,6 +7971,9 @@ private:
                     (void)global_kv_pool_.trim_unused_vmm_tail();
                 }
                 recycle_all_cow_swa_cache_locked();
+                if (any_batch_slot_active_locked() && !check_unified_vram_headroom_locked(est_extra)) {
+                    throw std::runtime_error("DenseHybridRunner VMM KV commit exceeds unified VRAM budget while batch slots are active");
+                }
             }
         }
         for (int g = 0; g < n_global_; ++g) {
@@ -8650,6 +8694,13 @@ private:
         return s;
     }
 
+    bool any_batch_slot_active_locked() const noexcept {
+        for (int s = 0; s < batch_max_slots_configured_; ++s) {
+            if (batch_slots_[static_cast<size_t>(s)].active) return true;
+        }
+        return false;
+    }
+
     size_t batch_vmm_committed_bytes() const noexcept {
         size_t tot = 0;
         if (global_kv_pool_.is_valid())  tot += global_kv_pool_.stats().committed_bytes;
@@ -8659,7 +8710,7 @@ private:
     }
 
     size_t unified_vram_committed_bytes() const noexcept {
-        return (arena_ ? arena_->capacity_bytes() : 0ULL) +
+        return static_vram_base_bytes_ +
                vmm_kv_committed_bytes() +
                batch_vmm_committed_bytes();
     }
@@ -8669,6 +8720,47 @@ private:
         const size_t cur = unified_vram_committed_bytes();
         return (cur <= batch_vram_budget_bytes_) &&
                (est_extra_bytes <= (batch_vram_budget_bytes_ - cur));
+    }
+
+    bool ensure_kv_commit_headroom_locked(int delta_pages) {
+        if (delta_pages <= 0 || !global_kv_pool_.is_valid()) return true;
+        auto compute_est_extra = [&](int& out_new_commit) noexcept -> size_t {
+            const auto st_p = global_kv_pool_.stats();
+            if (!st_p.using_vmm) {
+                out_new_commit = 0;
+                return 0ULL;
+            }
+            const int occupied = st_p.active_pages + st_p.cached_evictable_pages;
+            out_new_commit = std::max(0, (occupied + delta_pages) - st_p.committed_pages);
+            if (out_new_commit <= 0) return 0ULL;
+            return paged_kv_align_up_any(
+                static_cast<size_t>(out_new_commit) * st_p.page_stride_bytes,
+                VmmLazyKvArena::kDefaultChunkBytes);
+        };
+
+        int new_commit_pages = 0;
+        size_t est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+
+        const bool over_elastic = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                  ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
+        if (!over_elastic && check_unified_vram_headroom_locked(est_extra)) {
+            return true;
+        }
+
+        if (st_main_) {
+            (void)cudaStreamSynchronize(st_main_);
+        }
+        if (n_swa_ > 0 && target_swa_slab_.is_valid()) {
+            (void)target_swa_slab_.trim_unused_tail();
+        }
+        global_kv_pool_.evict_all_prefix_cache();
+        (void)global_kv_pool_.trim_unused_vmm_tail();
+        recycle_all_cow_swa_cache_locked();
+
+        est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+        return check_unified_vram_headroom_locked(est_extra);
     }
 
     void populate_batch_pool_stats(BatchStepResult& res) const {
@@ -8831,6 +8923,16 @@ private:
             if (n_global_ > 0 && global_kv_pool_.is_valid()) {
                 (void)global_kv_pool_.trim_unused_vmm_tail();
             }
+        } else {
+            const bool trim_slab = (n_swa_ > 0 && target_swa_slab_.is_valid() && target_swa_slab_.has_trimmable_tail());
+            const bool trim_kv   = (n_global_ > 0 && global_kv_pool_.is_valid() && global_kv_pool_.has_trimmable_vmm_tail());
+            if (trim_slab || trim_kv) {
+                if (st_main_) {
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                }
+                if (trim_slab) (void)target_swa_slab_.trim_unused_tail();
+                if (trim_kv)   (void)global_kv_pool_.trim_unused_vmm_tail();
+            }
         }
     }
 
@@ -8983,15 +9085,18 @@ private:
             draft_swa_slot_bytes_ = static_cast<size_t>(dflash2_cfg_.n_layers) * 2ULL * draft_swa_ring_stride_bytes_;
         }
 
-        // Exact 32 GB RTX 5090 safe VRAM ceiling (`<= 30.60 GiB` hard WDDM cap) from contract §4.2:
-        //   safe_total = min(total_vram * 0.96, total_vram - 1.24 GiB)
+        // Exact 32 GB RTX 5090 safe VRAM ceiling (`<= 30.34 GiB` hard WDDM cap), aligned with Nano/Flash-Next/Qwen4:
+        //   safe_total = min(total_vram * 0.95, total_vram - 1.50 GiB)
+        size_t free_vram = 0, total_vram = 0;
+        OPTC_CK(cudaMemGetInfo(&free_vram, &total_vram));
+        if (total_vram > 0ULL) total_vram_bytes_ = total_vram;
         const double vram_gib = static_cast<double>(total_vram_bytes_) / (1024.0 * 1024.0 * 1024.0);
-        const size_t pct96    = static_cast<size_t>(static_cast<double>(total_vram_bytes_) * 0.96);
-        const size_t gib124   = static_cast<size_t>(1.24 * 1024.0 * 1024.0 * 1024.0);
-        const size_t minus124 = (total_vram_bytes_ > gib124)
-            ? (total_vram_bytes_ - gib124)
+        const size_t pct95    = static_cast<size_t>(static_cast<double>(total_vram_bytes_) * 0.95);
+        const size_t gib150   = static_cast<size_t>(1.50 * 1024.0 * 1024.0 * 1024.0);
+        const size_t minus150 = (total_vram_bytes_ > gib150)
+            ? (total_vram_bytes_ - gib150)
             : (total_vram_bytes_ * 85ULL / 100ULL);
-        size_t safe_total = std::min(pct96, minus124);
+        size_t safe_total = std::min(pct95, minus150);
         if (cfg_.vram_mb_override > 0) {
             safe_total = std::min(safe_total, static_cast<size_t>(cfg_.vram_mb_override) << 20);
         }
@@ -9010,10 +9115,14 @@ private:
             max_slots_cfg = std::max(1, std::min(cfg_.max_slots, max_slots_hw));
         }
 
-        // Static VRAM already allocated (weights + solo SWA + scratch inside arena_ + solo VMM page 0 + graph metadata headroom)
-        const size_t static_used = (arena_ ? arena_->capacity_bytes() : 0ULL) +
-                                   vmm_kv_committed_bytes() +
-                                   (64ULL << 20);
+        // Static VRAM already allocated (weights + solo SWA + scratch + CUDA/WDDM runtime floor)
+        const size_t measured_used = (total_vram_bytes_ > free_vram) ? (total_vram_bytes_ - free_vram) : 0ULL;
+        const size_t solo_vmm_now  = vmm_kv_committed_bytes();
+        const size_t static_floor  = arena_ ? arena_->capacity_bytes() : 0ULL;
+        static_vram_base_bytes_ = std::max(
+            static_floor,
+            (measured_used > solo_vmm_now) ? (measured_used - solo_vmm_now) : 0ULL);
+        const size_t static_used   = static_vram_base_bytes_ + solo_vmm_now + (64ULL << 20);
         const size_t avail_dynamic = (safe_total > static_used) ? (safe_total - static_used) : 0ULL;
 
         // Compute packed per-page Global KV stride across all `n_global_` layers
@@ -9057,10 +9166,27 @@ private:
             const size_t raw = static_cast<size_t>(slots_n - 1) * target_swa_slot_bytes_;
             return force_malloc_fallback ? raw : std::max(chunk, paged_kv_align_up_any(raw, chunk));
         };
-        while (max_slots_cfg > 1 &&
-               (compute_target_swa_budget(max_slots_cfg) + min_global_budget) > avail_dynamic) {
-            --max_slots_cfg;
+        auto compute_min_global_for_slots = [&](int slots_n, int pages_per_slot) noexcept -> size_t {
+            if (n_global_ <= 0 || global_page_stride == 0ULL) return 0ULL;
+            const size_t raw = static_cast<size_t>(std::max(1, slots_n * pages_per_slot)) * global_page_stride;
+            return force_malloc_fallback ? raw : std::max(chunk, paged_kv_align_up_any(raw, chunk));
+        };
+        // Guarantee every configured slot has usable Global KV pages (prefer >=2 pages/slot = 1024 tok when
+        // max_ctx > 512, falling back to >=1 page/slot on tight headroom) matching Qwen4/Nano/Flash-Next!
+        const int want_min_pages_per_slot = (max_ctx_ > kKvPageTokens) ? 2 : 1;
+        int chosen_slots = max_slots_cfg;
+        while (chosen_slots > 1 &&
+               (compute_target_swa_budget(chosen_slots) + compute_min_global_for_slots(chosen_slots, want_min_pages_per_slot)) > avail_dynamic) {
+            --chosen_slots;
         }
+        if (chosen_slots < 2 && want_min_pages_per_slot > 1) {
+            chosen_slots = max_slots_cfg;
+            while (chosen_slots > 1 &&
+                   (compute_target_swa_budget(chosen_slots) + compute_min_global_for_slots(chosen_slots, 1)) > avail_dynamic) {
+                --chosen_slots;
+            }
+        }
+        max_slots_cfg = chosen_slots;
         if (max_slots_cfg < 2) {
             batch_max_slots_hw_                      = max_slots_hw;
             batch_max_slots_configured_              = 1;
@@ -9077,7 +9203,13 @@ private:
         }
         const size_t target_swa_budget = compute_target_swa_budget(max_slots_cfg);
         const size_t dyn_swa_total     = target_swa_budget;
-        const size_t global_kv_budget  = (avail_dynamic > dyn_swa_total) ? (avail_dynamic - dyn_swa_total) : 0ULL;
+        // Elastic VMM pooling: reserve `global_kv_pool_` VA up to `avail_dynamic - swa(2)` (0 B physical commit idle)
+        // so low concurrency (`c=2..8`) can share the full elastic pool while `BatchScheduler` + unified VRAM guards
+        // smoothly tighten KV headroom as more concurrent SWA slabs commit up to `max_slots_cfg`.
+        const size_t min_dyn_swa       = compute_target_swa_budget(2);
+        const size_t global_kv_budget  = (!force_malloc_fallback && avail_dynamic > min_dyn_swa)
+            ? (avail_dynamic - min_dyn_swa)
+            : ((avail_dynamic > dyn_swa_total) ? (avail_dynamic - dyn_swa_total) : 0ULL);
 
         batch_max_slots_hw_         = max_slots_hw;
         batch_max_slots_configured_ = max_slots_cfg;
@@ -9164,6 +9296,7 @@ private:
         batch_caps_.fixed_state_bytes_per_slot   = target_swa_slot_bytes_;
         batch_caps_.vram_budget_bytes            = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch     = arena_ ? arena_->used_bytes() : 0ULL;
+        batch_caps_.dynamic_vram_budget_bytes    = force_malloc_fallback ? 0ULL : avail_dynamic;
         batch_caps_.recommended_b_tok              = std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_);
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = has_drafter_;
@@ -9172,6 +9305,13 @@ private:
         batch_caps_.separate_decode_prefill_budget = true;
 
         batch_ready_ = batch_enabled;
+        printf("[OPTC-SERVER] Muse Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
+               "swa_slab=%.1f MiB/slot, glob_page=%.2f MiB, cow_swa_cap=%zu MiB, 0 MiB idle)\n",
+               batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
+               batch_caps_.context_pool_tokens,
+               static_cast<double>(target_swa_slot_bytes_) / (1024.0 * 1024.0),
+               static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
+               max_cow_swa_bytes_ >> 20);
     }
 
     // Unified batched decode-only spine (`B in {1,2,4,8,16,24,32,40,48,56,64}`, 100% CUDA-Graph safe!).
@@ -9814,6 +9954,7 @@ private:
 
     // Phase 2 Continuous Batching (`c=2..64`) VMM Pools, Lazy SWA Slabs, Bucketed Graphs & Promotion State
     size_t                                     total_vram_bytes_           = 0;
+    size_t                                     static_vram_base_bytes_     = 0;
     size_t                                     batch_vram_budget_bytes_    = 0;
     size_t                                     swa_ring_stride_bytes_      = 0;
     size_t                                     target_swa_slot_bytes_      = 0;
