@@ -926,6 +926,7 @@ struct BatchCowGdpEntry {
     uint64_t      block_hash = 0;
     int32_t       seq_len    = 0;
     uint64_t      lru_tick   = 0;
+    uint32_t      hit_count  = 0;
     PinnedCowSlab slab;
 };
 
@@ -7505,6 +7506,7 @@ public:
                 if (matched_gdp_ent->slab.ev != nullptr) {
                     OPTC_CK(cudaEventRecord(matched_gdp_ent->slab.ev, st_main_));
                 }
+                note_cow_gdp_hit_locked(last_hit_hash);
             } else {
                 const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, solo_gdp_slab_bytes_, st_main_);
                 if (ce != cudaSuccess) {
@@ -7981,10 +7983,12 @@ public:
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                // Capture exact GDP boundary snapshot whenever `new_pos == blk_end`,
-                                // AND always register intermediate 512-tok QSA KV blocks so multi-block
-                                // chunks (`> 512` tok) still form complete CoW prefix chains up to `blk_end`!
-                                if (n_gdp_layers_ > 0 && new_pos == blk_end &&
+                                // Capture GDP snapshots every 512 tok up to 4096, then every 2048 tok
+                                // (matching Nano's `max_prefill_b_tok == 2048`) while still registering
+                                // all intermediate 512-tok QSA KV prefix blocks so long suffixes never
+                                // trigger redundant D2H copies or self-evict shared system prompts.
+                                const bool want_gdp = (blk_end <= 4096) || ((blk_end % 2048) == 0);
+                                if (n_gdp_layers_ > 0 && want_gdp && new_pos == blk_end &&
                                     lookup_cow_gdp_entry_locked(h, blk_end) == nullptr) {
                                     (void)capture_cow_gdp_entry_locked(op.slot_id, h, blk_end);
                                 }
@@ -8486,6 +8490,13 @@ private:
         return &it->second;
     }
 
+    void note_cow_gdp_hit_locked(uint64_t block_hash) noexcept {
+        auto it = batch_cow_gdp_cache_.find(block_hash);
+        if (it == batch_cow_gdp_cache_.end()) return;
+        ++it->second.hit_count;
+        it->second.lru_tick = ++batch_cow_gdp_tick_;
+    }
+
     void recycle_all_cow_gdp_cache_locked() noexcept {
         for (auto& kv : batch_cow_gdp_cache_) {
             kv.second.slab.sync_event();
@@ -8537,7 +8548,13 @@ private:
                (batch_cow_gdp_bytes_ + solo_gdp_slab_bytes_) > max_cow_gdp_bytes_) {
             auto lru_it = batch_cow_gdp_cache_.begin();
             for (auto it = batch_cow_gdp_cache_.begin(); it != batch_cow_gdp_cache_.end(); ++it) {
-                if (it->second.lru_tick < lru_it->second.lru_tick) lru_it = it;
+                const bool it_unhit  = (it->second.hit_count == 0u);
+                const bool lru_unhit = (lru_it->second.hit_count == 0u);
+                if (it_unhit != lru_unhit) {
+                    if (it_unhit) lru_it = it;
+                } else if (it->second.lru_tick < lru_it->second.lru_tick) {
+                    lru_it = it;
+                }
             }
             lru_it->second.slab.sync_event();
             batch_cow_gdp_bytes_ -= std::min(batch_cow_gdp_bytes_, lru_it->second.slab.buf.bytes);

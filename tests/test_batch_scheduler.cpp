@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -4111,8 +4112,10 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         return ops;
     };
 
-    // 33a. Pure prefill (`active_decode_slots == 0`) scales all the way to `max_prefill_b_tok = 4096`
-    //      with fair CoW-aligned multi-slot packing (2x5000 -> 2048+2048 = 4096 in step 1!).
+    // 33a. Pure prefill (`active_decode_slots == 0`) ramps progressively through CoW boundaries
+    //      (`512 -> 1024 -> 2048 -> 4096`, packing multiple ramping slots together up to `max_prefill_b_tok`)
+    //      and once `cursor >= 4096` schedules ONE contiguous slot per step up to `max_prefill_b_tok = 4096`,
+    //      rotating fairly across slots via `prefill_rr_cursor_`!
     {
         BatchCapabilities caps;
         caps.supports_continuous_batching   = true;
@@ -4128,34 +4131,74 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         BatchSchedulerConfig cfg;
         cfg.max_slots = 8;
 
-        const auto ops = run_queued_batch_burst(caps, cfg, {{3301, 5000}, {3302, 5000}}, 4);
-        int max_step_pf_rows = 0;
-        uint64_t cur_step = 0;
-        int cur_rows = 0;
-        bool saw_2048_chunk = false;
+        const auto ops = run_queued_batch_burst(caps, cfg, {{3301, 10000}, {3302, 10000}}, 4);
+        auto collect_pf = [&](uint32_t tag) {
+            std::vector<MockBatchRunner::RecordedOp> v;
+            for (const auto& op : ops) {
+                if (op.tag == tag && op.is_prefill) v.push_back(op);
+            }
+            return v;
+        };
+
+        // Verify exact progressive ramp + post-4K contiguous progression on BOTH 10,000-tok prompts:
+        // [0..512), [512..1024), [1024..2048), [2048..4096), [4096..8192), [8192..9728), [9728..10000)
+        for (uint32_t tag : {3301u, 3302u}) {
+            const auto pf = collect_pf(tag);
+            CHECK(pf.size() == 7);
+            CHECK(pf[0].start_pos == 0    && pf[0].n_tokens == 512  && pf[0].new_pos == 512   && !pf[0].emit_logits && pf[0].plan_dec_ops == 0);
+            CHECK(pf[1].start_pos == 512  && pf[1].n_tokens == 512  && pf[1].new_pos == 1024  && !pf[1].emit_logits && pf[1].plan_dec_ops == 0);
+            CHECK(pf[2].start_pos == 1024 && pf[2].n_tokens == 1024 && pf[2].new_pos == 2048  && !pf[2].emit_logits && pf[2].plan_dec_ops == 0);
+            CHECK(pf[3].start_pos == 2048 && pf[3].n_tokens == 2048 && pf[3].new_pos == 4096  && !pf[3].emit_logits && pf[3].plan_dec_ops == 0);
+            CHECK(pf[4].start_pos == 4096 && pf[4].n_tokens == 4096 && pf[4].new_pos == 8192  && !pf[4].emit_logits && pf[4].plan_dec_ops == 0);
+            CHECK(pf[5].start_pos == 8192 && pf[5].n_tokens == 1536 && pf[5].new_pos == 9728  && !pf[5].emit_logits && pf[5].plan_dec_ops == 0);
+            CHECK(pf[6].start_pos == 9728 && pf[6].n_tokens == 272  && pf[6].new_pos == 10000 &&  pf[6].emit_logits);
+        }
+
+        // Verify step-level invariants:
+        //  - Ramping steps pack both slots together (up to 2048+2048 == 4096 rows in step 4).
+        //  - Every pure-prefill step with `start_pos >= 4096` schedules EXACTLY 1 contiguous slot.
+        //  - Post-4K contiguous steps strictly alternate tags via `prefill_rr_cursor_`.
+        std::map<uint64_t, std::vector<MockBatchRunner::RecordedOp>> step_pf_ops;
         for (const auto& op : ops) {
             if (!op.is_prefill) continue;
-            if (op.step_id != cur_step) {
-                if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
-                cur_step = op.step_id;
-                cur_rows = 0;
+            if (!op.emit_logits) CHECK((op.new_pos % 512) == 0);
+            step_pf_ops[op.step_id].push_back(op);
+        }
+        int max_step_pf_rows = 0;
+        int packed_ramp_steps = 0;
+        std::vector<uint32_t> post4k_rr_tags;
+        for (const auto& kv : step_pf_ops) {
+            const auto& v = kv.second;
+            int step_rows = 0;
+            bool any_post4k = false;
+            bool pure_pf    = true;
+            for (const auto& op : v) {
+                step_rows += op.n_tokens;
+                if (op.start_pos >= 4096) any_post4k = true;
+                if (op.plan_dec_ops != 0) pure_pf = false;
             }
-            cur_rows += op.n_tokens;
-            if (op.n_tokens == 2048 && op.plan_dec_ops == 0) saw_2048_chunk = true;
-            // Every non-final prefill op must land on an exact 512-tok CoW boundary!
-            if (!op.emit_logits) {
-                CHECK((op.new_pos % 512) == 0);
+            if (step_rows > max_step_pf_rows) max_step_pf_rows = step_rows;
+            if (pure_pf && !any_post4k && v.size() == 2) ++packed_ramp_steps;
+            if (pure_pf && any_post4k) {
+                CHECK(v.size() == 1);
+                if (!v[0].emit_logits) {
+                    post4k_rr_tags.push_back(v[0].tag);
+                }
             }
         }
-        if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
         CHECK(max_step_pf_rows == 4096);
-        CHECK(saw_2048_chunk);
+        CHECK(packed_ramp_steps == 4); // 512+512, 512+512, 1024+1024, 2048+2048
+        CHECK(post4k_rr_tags.size() == 4); // [4096..8192) x2, [8192..9728) x2
+        CHECK(post4k_rr_tags[0] != post4k_rr_tags[1]);
+        CHECK(post4k_rr_tags[1] != post4k_rr_tags[2]);
+        CHECK(post4k_rr_tags[2] != post4k_rr_tags[3]);
     }
 
-    // 33b. Light decode (`active_decode_slots == 1`) scales prefill to `1024`,
-    //      while heavy decode (`active_decode_slots >= 3`) drops back to `recommended_b_tok = 512`!
+    // 33b. Active decode (`active_decode_slots >= 1`, both n_dec == 1 and n_dec >= 3) ALWAYS holds
+    //      `effective_prefill_b_tok = recommended_b_tok` (512) so decoders never see ITL regressions!
     {
-        // Light decode (n_dec == 1): 3000-tok prompt splits 1024 -> 1024 -> 512 -> 440!
+        // Single active decoder (`n_dec == 1`): 3000-tok prompt splits strictly at 512-tok chunks:
+        // 512 -> 512 -> 512 -> 512 -> 512 -> 440!
         BatchCapabilities caps;
         caps.supports_continuous_batching   = true;
         caps.supports_solo_promotion        = true;
@@ -4205,15 +4248,17 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         for (const auto& op : ops) {
             if (op.tag == 3311 && op.is_prefill) pf_ops.push_back(op);
         }
-        CHECK(pf_ops.size() == 4);
-        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 1024 && pf_ops[0].new_pos == 1024 && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
-        CHECK(pf_ops[1].start_pos == 1024 && pf_ops[1].n_tokens == 1024 && pf_ops[1].new_pos == 2048 && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
-        CHECK(pf_ops[2].start_pos == 2048 && pf_ops[2].n_tokens == 512  && pf_ops[2].new_pos == 2560 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
-        CHECK(pf_ops[3].start_pos == 2560 && pf_ops[3].n_tokens == 440  && pf_ops[3].new_pos == 3000 &&  pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 1);
+        CHECK(pf_ops.size() == 6);
+        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 512 && pf_ops[0].new_pos == 512  && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
+        CHECK(pf_ops[1].start_pos == 512  && pf_ops[1].n_tokens == 512 && pf_ops[1].new_pos == 1024 && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
+        CHECK(pf_ops[2].start_pos == 1024 && pf_ops[2].n_tokens == 512 && pf_ops[2].new_pos == 1536 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
+        CHECK(pf_ops[3].start_pos == 1536 && pf_ops[3].n_tokens == 512 && pf_ops[3].new_pos == 2048 && !pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 1);
+        CHECK(pf_ops[4].start_pos == 2048 && pf_ops[4].n_tokens == 512 && pf_ops[4].new_pos == 2560 && !pf_ops[4].emit_logits && pf_ops[4].plan_dec_ops == 1);
+        CHECK(pf_ops[5].start_pos == 2560 && pf_ops[5].n_tokens == 440 && pf_ops[5].new_pos == 3000 &&  pf_ops[5].emit_logits && pf_ops[5].plan_dec_ops == 1);
         sched.stop();
     }
     {
-        // Heavy decode (n_dec >= 3): 3 active decoding slots force prefill back down to `recommended_b_tok = 512`!
+        // Heavy decode (n_dec >= 3): 3 active decoding slots also hold `recommended_b_tok = 512`!
         BatchCapabilities caps;
         caps.supports_continuous_batching   = true;
         caps.supports_solo_promotion        = false;
@@ -4333,8 +4378,9 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         CHECK(max_step_pf_rows == 1536);
     }
 
-    // 33d. CoW 512-token boundary alignment splits cleanly on non-multiple prompt lengths
-    //      even when `max_prefill_b_tok = 4096 >> prompt_n` (1100 -> 1024+76, 513 -> 512+1, 512 -> 512).
+    // 33d. CoW 512-token boundary alignment & non-multiple ending splits pass cleanly under
+    //      progressive ramp (`1100 -> 512+512+76`, `513 -> 512+1`, `512 -> 512`, and pure-prefill
+    //      `3100 -> 512+512+1024+1024+28` snapping 1052 -> 1024+28 inside the 2048..4096 stage!).
     {
         BatchCapabilities caps;
         caps.supports_continuous_batching   = true;
@@ -4362,10 +4408,11 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         const auto pf513  = collect_pf(3342);
         const auto pf512  = collect_pf(3343);
 
-        // 1100 -> [0..1023] (new_pos==1024 CoW boundary!) + [1024..1099] (76 tok, emit!)
-        CHECK(pf1100.size() == 2);
-        CHECK(pf1100[0].start_pos == 0    && pf1100[0].n_tokens == 1024 && pf1100[0].new_pos == 1024 && !pf1100[0].emit_logits);
-        CHECK(pf1100[1].start_pos == 1024 && pf1100[1].n_tokens == 76   && pf1100[1].new_pos == 1100 &&  pf1100[1].emit_logits);
+        // 1100 -> [0..511] (512 CoW!) + [512..1023] (1024 CoW!) + [1024..1099] (76 tok, emit!)
+        CHECK(pf1100.size() == 3);
+        CHECK(pf1100[0].start_pos == 0    && pf1100[0].n_tokens == 512 && pf1100[0].new_pos == 512  && !pf1100[0].emit_logits);
+        CHECK(pf1100[1].start_pos == 512  && pf1100[1].n_tokens == 512 && pf1100[1].new_pos == 1024 && !pf1100[1].emit_logits);
+        CHECK(pf1100[2].start_pos == 1024 && pf1100[2].n_tokens == 76  && pf1100[2].new_pos == 1100 &&  pf1100[2].emit_logits);
 
         // 513 -> [0..511] (new_pos==512 CoW boundary!) + [512] (1 tok, emit!)
         CHECK(pf513.size() == 2);
@@ -4375,9 +4422,24 @@ static void test_dynamic_prefill_btok_and_cow_alignment() {
         // 512 -> single step [0..511] (no prefix block strictly < 512)
         CHECK(pf512.size() == 1);
         CHECK(pf512[0].start_pos == 0 && pf512[0].n_tokens == 512 && pf512[0].new_pos == 512 && pf512[0].emit_logits);
+
+        // Pure-prefill non-multiple ending inside ramp stage 2048..4096 (3100 -> 512+512+1024+1024+28)
+        const auto ops3100 = run_queued_batch_burst(caps, cfg, {{3345, 3100}, {3346, 3100}}, 3);
+        for (uint32_t tag : {3345u, 3346u}) {
+            std::vector<MockBatchRunner::RecordedOp> pf;
+            for (const auto& op : ops3100) {
+                if (op.tag == tag && op.is_prefill) pf.push_back(op);
+            }
+            CHECK(pf.size() == 5);
+            CHECK(pf[0].start_pos == 0    && pf[0].n_tokens == 512  && pf[0].new_pos == 512  && !pf[0].emit_logits && pf[0].plan_dec_ops == 0);
+            CHECK(pf[1].start_pos == 512  && pf[1].n_tokens == 512  && pf[1].new_pos == 1024 && !pf[1].emit_logits && pf[1].plan_dec_ops == 0);
+            CHECK(pf[2].start_pos == 1024 && pf[2].n_tokens == 1024 && pf[2].new_pos == 2048 && !pf[2].emit_logits && pf[2].plan_dec_ops == 0);
+            CHECK(pf[3].start_pos == 2048 && pf[3].n_tokens == 1024 && pf[3].new_pos == 3072 && !pf[3].emit_logits && pf[3].plan_dec_ops == 0);
+            CHECK(pf[4].start_pos == 3072 && pf[4].n_tokens == 28   && pf[4].new_pos == 3100 &&  pf[4].emit_logits && pf[4].plan_dec_ops == 0);
+        }
     }
 
-    std::printf("  [PASS] test_dynamic_prefill_btok_and_cow_alignment (pure=4096, dec1=1024, dec3=512, override=1536, CoW 1100->1024+76)\n");
+    std::printf("  [PASS] test_dynamic_prefill_btok_and_cow_alignment (ramp 512->1024->2048->4096->solo4096 RR, dec1=512, dec3=512, override=1536, CoW splits OK)\n");
 }
 
 } // namespace

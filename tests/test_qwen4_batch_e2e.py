@@ -1383,6 +1383,54 @@ def run_primary_suite(
         )
 
         # -----------------------------------------------------------------
+        # Check 8b: Pure-Prefill (NO Decoder Active) CoW Opening Ramp Prefix Sharing
+        # -----------------------------------------------------------------
+        # Sends 2 concurrent prompts sharing a ~620-tok prefix + ~650-tok unique endings
+        # (total >1250 tok, <server_max_ctx) with NO decoder active (`active_decode_slots == 0`),
+        # followed by a 2nd concurrent pair with the same shared prefix and fresh unique endings.
+        # Without the 512->1024->2048->4096 progressive CoW opening ramp, Pair 1 would jump 0->1024
+        # and miss the 512-tok shared-prefix boundary, causing Pair 2 to get cached_tokens == 0!
+        ramp_unit = "Pure prefill opening ramp shared prefix verification stream zeta eta iota. "
+        ramp_tpu, ramp_ovh = calibrate_prompt_unit(port, ramp_unit)
+        ramp_prefix_reps = max(1, int((620.0 - ramp_ovh) / ramp_tpu) + 1)
+        ramp_suffix_reps = max(1, int(650.0 / ramp_tpu) + 1)
+        ramp_prefix = ramp_unit * ramp_prefix_reps
+        ramp_pair1 = [
+            ramp_prefix + ("Unique branch alpha canyon quartz lantern river timber falcon prism crest. " * ramp_suffix_reps),
+            ramp_prefix + ("Unique branch bravo harbor cedar compass valley marble osprey beacon ridge. " * ramp_suffix_reps),
+        ]
+        ramp_pair2 = [
+            ramp_prefix + ("Unique branch charlie summit velvet prism canyon copper heron anvil slope. " * ramp_suffix_reps),
+            ramp_prefix + ("Unique branch delta meadow cobalt anchor forest silver badger ember trail. " * ramp_suffix_reps),
+        ]
+        wait_for_idle_telemetry(port)
+        _, ramp_d1 = run_concurrent_batch(port, ramp_pair1, max_tokens=8, temperature=0.0)
+        wait_for_idle_telemetry(port)
+        _, ramp_d2 = run_concurrent_batch(port, ramp_pair2, max_tokens=8, temperature=0.0)
+        tel_c8b = wait_for_idle_telemetry(port)
+        assert tel_c8b.get("kv_pages_used", -1) == 0, f"Check 8b KV page leak: {tel_c8b}"
+
+        ramp_p1_ptoks = [extract_usage_tokens(d)[0] for d in ramp_d1]
+        ramp_p1_cached = [extract_usage_tokens(d)[2] for d in ramp_d1]
+        ramp_p2_cached = [extract_usage_tokens(d)[2] for d in ramp_d2]
+        assert min(ramp_p1_ptoks) >= 1024, (
+            f"Check 8b Pair 1 prompts too short to test ramp vs >1024 jump: {ramp_p1_ptoks}"
+        )
+        assert max(ramp_p1_cached) == 0, (
+            f"Check 8b Pair 1 expected cold cached_tokens == 0, got: {ramp_p1_cached}"
+        )
+        assert min(ramp_p2_cached) > 0 and min(ramp_p2_cached) >= 512, (
+            f"Check 8b Pair 2 expected pure-prefill CoW ramp cached_tokens >= 512, "
+            f"got: {ramp_p2_cached} (pair1_ptoks={ramp_p1_ptoks})"
+        )
+        print(
+            f"  [PASS 8b] Pure-prefill CoW opening ramp (no active decoder: "
+            f"pair1_ptoks={ramp_p1_ptoks}, pair1_cached={ramp_p1_cached}, "
+            f"pair2_cached={ramp_p2_cached} >= 512, kv_pages_used={tel_c8b.get('kv_pages_used')})",
+            flush=True,
+        )
+
+        # -----------------------------------------------------------------
         # Check 9: Solo vs Batch Sampling Parity (`min_p`, `repetition_penalty`,
         #          `presence_penalty`, `frequency_penalty`, `seed` determinism)
         # -----------------------------------------------------------------
