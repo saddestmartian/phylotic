@@ -614,6 +614,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_nvfp4_prmt_codec tests/test_nvfp4_prmt_codec.cu inner muse)
         phylotic_add_cuda_test(test_nvfp4_tma_m6 tests/test_nvfp4_tma_m6.cu outer muse)
         phylotic_add_cuda_test(test_muse_nvfp4_kv tests/test_muse_nvfp4_kv.cu outer muse)
+        phylotic_add_cuda_test(test_muse_batch_parity tests/test_muse_batch_parity.cu inner muse)
     endif()
 
     if(_scope_nano)
@@ -683,6 +684,16 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(phylotic_smoke_muse_mini_gpu PROPERTIES
             FIXTURES_REQUIRED mini_muse_jane_fixture
+            LABELS "inner;muse;gpu"
+            RUN_SERIAL TRUE
+        )
+
+        add_test(NAME py_muse_batch_e2e
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_muse_batch_e2e.py"
+                --server $<TARGET_FILE:phylotic-server>
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_muse_batch_e2e PROPERTIES
             LABELS "inner;muse;gpu"
             RUN_SERIAL TRUE
         )

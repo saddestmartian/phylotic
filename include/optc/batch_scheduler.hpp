@@ -2237,8 +2237,11 @@ private:
             // Track decode KV lease growth across page boundaries (`page_tokens`, e.g. 512).
             // Never silently overcommit `caps.total_kv_pages`; if full, finish the newest decoding
             // slot gracefully with `finish_reason = "length"` to free headroom.
-            if (sl.prompt_n + sl.gen_n > sl.cur_pos) {
-                sl.cur_pos = sl.prompt_n + sl.gen_n;
+            if (!sl.is_prefilling && sl.gen_n > 0) {
+                const int32_t min_committed = sl.prompt_n + sl.gen_n - 1;
+                if (min_committed > sl.cur_pos) {
+                    sl.cur_pos = min_committed;
+                }
             }
             if (!finished_slot) {
                 const int page_tokens  = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;

@@ -18,6 +18,7 @@ set(PHYLOTIC_MUSE_SOURCES
     src/runners/dense_hybrid_runner.cpp
     src/runners/dense_hybrid_attn_kernels.cu
     src/runners/dense_hybrid_gemm_kernels.cu
+    src/runners/dense_hybrid_batch_kernels.cu
 )
 
 set(PHYLOTIC_NANO_SOURCES
