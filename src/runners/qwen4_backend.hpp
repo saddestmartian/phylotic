@@ -10,12 +10,14 @@
 #include "optc/nemochonk_fast_loader.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/tree_verify_plan.hpp"
+#include "qwen4_batch_launchers.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -179,8 +181,9 @@ inline const char* v3_linear_fmt_name(V3LinearFmt f) noexcept {
 enum class InplacePrefixMatch { NONE = 0, EXACT = 1, PREFIX_EXT = 2 };
 
 enum class ChainStepAction : uint8_t {
-    CONTINUE = 0,
-    STOP_NOW = 1,
+    CONTINUE    = 0,
+    STOP_NOW    = 1,
+    PROMOTE_NOW = 2,
 };
 
 struct DecodeChainResult {
@@ -188,6 +191,22 @@ struct DecodeChainResult {
     bool    hit_eos           = false;
     bool    stopped_by_cb     = false;
     bool    cb_ingested_extra = false;
+    bool    promoted          = false;
+};
+
+struct SoloRecurrentSlabInfo {
+    uint8_t* base_ptr              = nullptr;
+    size_t   total_bytes           = 0;
+    size_t   off_gdn_S             = 0;
+    size_t   gdn_s_layer_bytes     = 0;
+    size_t   off_gdn_conv          = 0;
+    size_t   gdn_conv_layer_bytes  = 0;
+    size_t   off_ple_conv          = 0;
+    size_t   off_idx_k_raw         = 0;
+    size_t   idx_k_raw_layer_bytes = 0;
+    int32_t  n_gdn_layers          = 0;
+    int32_t  n_qsa_layers          = 0;
+    bool     any_qsa_idx           = false;
 };
 
 struct SpeculativeStats {
@@ -500,6 +519,7 @@ struct EngineProxy {
     struct ArenaView {
         OptcEngine* eng_raw = nullptr;
         size_t used_bytes() const noexcept;
+        size_t capacity_bytes() const noexcept;
     };
     struct ScratchView {
         float*&   logits;
@@ -671,7 +691,53 @@ struct EngineProxy {
         bool force_write_logits = true, int in_graph_tree16_mode = 0);
     int32_t prefill_tokens(const std::vector<int32_t>& tokens, bool skip_head = false, const int32_t* next_tokens = nullptr, int next_T = 0, bool defer_sync = false);
     std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens);
-    DecodeChainResult run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token);
+    DecodeChainResult run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag = nullptr);
+
+    // Phase 3: Continuous Batching & c=1 -> c=2 Promotion Seam
+    SoloRecurrentSlabInfo solo_recurrent_slab_info() const noexcept;
+    q4_batch::Qwen4BatchKvMode kv_mode_for_batch() const noexcept;
+    void init_batch_engine_scratch();
+    void destroy_batch_graphs() noexcept;
+    size_t trim_solo_vmm_kv_to_zero() noexcept;
+    void set_vmm_growth_guard(std::function<bool(size_t)> guard);
+    void signal_chain_promote_cancel() noexcept;
+    void clear_chain_promote_cancel() noexcept;
+    void run_batched_decode_step(
+        int B,
+        const int32_t* flat_toks,
+        const q4_batch::Qwen4BatchStepMetaDevice& meta,
+        const q4_batch::Qwen4BatchSampleParamsDevice* sp_rows,
+        const q4_batch::Qwen4SparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        const q4_batch::Qwen4BatchStateSlabDesc& slab,
+        q4_batch::Qwen4BatchKvMode kv_mode,
+        PleNgramHistory* slot_ple_histories,
+        int32_t* out_tokens);
+    void run_batched_varlen_step(
+        int n_rows,
+        int n_seqs,
+        int n_emit,
+        int max_pos_in_step,
+        const int32_t* flat_toks,
+        const q4_batch::Qwen4BatchStepMetaDevice& meta,
+        const q4_batch::Qwen4BatchSampleParamsDevice* sp_rows,
+        const q4_batch::Qwen4SparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        const q4_batch::Qwen4BatchStateSlabDesc& slab,
+        q4_batch::Qwen4BatchKvMode kv_mode,
+        PleNgramHistory* slot_ple_histories,
+        int32_t* out_tokens);
+    void migrate_solo_qsa_kv_to_slot0(
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        const q4_batch::Qwen4BatchStateSlabDesc& slab,
+        q4_batch::Qwen4BatchKvMode kv_mode,
+        int32_t committed_pos);
 
 private:
     explicit EngineProxy(OptcEngine* raw_);
