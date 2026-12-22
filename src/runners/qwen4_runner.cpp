@@ -261,6 +261,7 @@ struct BatchCowGdnEntry {
     uint64_t         block_hash = 0;
     int32_t          seq_len    = 0;
     uint64_t         lru_tick   = 0;
+    uint32_t         hit_count  = 0;
     PleNgramHistory  ple_history{};
     PinnedHostBuffer slab_buf;
 };
@@ -7385,6 +7386,7 @@ public:
                     return false;
                 }
                 slot_ple_histories_[static_cast<size_t>(sid)] = matched_gdn_ent->ple_history;
+                note_cow_gdn_hit_locked(last_hit_hash);
             } else {
                 const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, slab_info_.total_bytes, engine->st_main);
                 if (ce != cudaSuccess) {
@@ -7496,8 +7498,7 @@ public:
         }
 
         // PR #33 Day-0 Invariant #2: Independent decode_rows & varlen_rows validation (`separate_decode_prefill_budget = true`)!
-        const int64_t max_row_cap = static_cast<int64_t>(
-            std::min(q4_batch::kQwen4BatchMaxTokBudget, engine->max_batch_cap));
+        const int64_t max_row_cap = static_cast<int64_t>(engine->batch_varlen_max_T());
         int64_t decode_rows = 0;
         int64_t varlen_rows = 0;
         for (const auto& op : plan.seq_ops) {
@@ -7779,6 +7780,13 @@ public:
                 pack_sparse_penalties_to_host(meta.emit_slot_id, emit_cursor, pen_entries, pen_row_offsets, pen_use_pen);
             }
 
+            void* single_seq_slot_ptr =
+                (seq_cursor == 1 && meta.seq_slot_id[0] >= 0 &&
+                 meta.seq_row_start[0] == 0 && meta.seq_row_start[1] == row_cursor &&
+                 state_slab_.is_valid())
+                    ? state_slab_.slot_ptr(meta.seq_slot_id[0])
+                    : nullptr;
+
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> varlen_out{};
             engine->run_batched_varlen_step(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
@@ -7786,7 +7794,8 @@ public:
                 pen_entries.data(), pen_entries.size(),
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, batch_kv_mode_,
-                slot_ple_histories_.data(), varlen_out.data());
+                slot_ple_histories_.data(), varlen_out.data(),
+                single_seq_slot_ptr);
 
             for (int e = 0; e < emit_cursor; ++e) {
                 const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
@@ -7834,24 +7843,22 @@ public:
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                bool gdn_ready = (lookup_cow_gdn_entry_locked(h, blk_end) != nullptr);
-                                if (!gdn_ready && new_pos == blk_end) {
-                                    gdn_ready = capture_cow_gdn_entry_locked(
+                                // Capture GDN+PLE snapshots every 512 tok up to 4096, then every 4096 tok
+                                // while still registering all intermediate 512-tok KV prefix blocks so long
+                                // suffixes never stall on redundant D2H copies or self-evict shared prompts.
+                                const bool want_gdn = (blk_end <= 4096) || ((blk_end % 4096) == 0);
+                                if (want_gdn && new_pos == blk_end &&
+                                    lookup_cow_gdn_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_gdn_entry_locked(
                                         op.slot_id, h, blk_end,
                                         slot_ple_histories_[static_cast<size_t>(op.slot_id)]);
                                 }
-                                if (gdn_ready) {
-                                    if (qsa_kv_pool_.register_prefix_block(
-                                            bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
-                                        sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
-                                    }
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
-                                } else if (new_pos >= blk_end) {
-                                    // Unaligned chunk already crossed `blk_end`; block `b` cannot be captured retroactively.
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
+                                if (qsa_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
                                 }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
                             }
                         }
                         sl.hashed_blocks   = new_hashed_blocks;
@@ -8273,6 +8280,13 @@ private:
         return &it->second;
     }
 
+    void note_cow_gdn_hit_locked(uint64_t block_hash) noexcept {
+        auto it = batch_cow_gdn_cache_.find(block_hash);
+        if (it == batch_cow_gdn_cache_.end()) return;
+        ++it->second.hit_count;
+        it->second.lru_tick = ++batch_cow_gdn_tick_;
+    }
+
     void recycle_all_cow_gdn_cache_locked() noexcept {
         for (auto& kv : batch_cow_gdn_cache_) {
             if (kv.second.slab_buf.ptr != nullptr &&
@@ -8320,7 +8334,13 @@ private:
                    (batch_cow_gdn_bytes_ + slab_info_.total_bytes) > max_cow_gdn_bytes_) {
                 auto lru_it = batch_cow_gdn_cache_.begin();
                 for (auto it = batch_cow_gdn_cache_.begin(); it != batch_cow_gdn_cache_.end(); ++it) {
-                    if (it->second.lru_tick < lru_it->second.lru_tick) lru_it = it;
+                    const bool it_unhit  = (it->second.hit_count == 0u);
+                    const bool lru_unhit = (lru_it->second.hit_count == 0u);
+                    if (it_unhit != lru_unhit) {
+                        if (it_unhit) lru_it = it;
+                    } else if (it->second.lru_tick < lru_it->second.lru_tick) {
+                        lru_it = it;
+                    }
                 }
                 batch_cow_gdn_bytes_ -= std::min(batch_cow_gdn_bytes_, lru_it->second.slab_buf.bytes);
                 if (lru_it->second.slab_buf.ptr != nullptr &&
@@ -8680,7 +8700,8 @@ private:
                 }
             }
             if (!any_batch_active) {
-                if (batch_vmm_committed_bytes() > 0 || !batch_cow_gdn_cache_.empty()) {
+                if (!check_unified_vram_headroom_locked(delta_bytes) &&
+                    (batch_vmm_committed_bytes() > 0 || !batch_cow_gdn_cache_.empty())) {
                     if (engine && engine->st_main) {
                         (void)cudaStreamSynchronize(engine->st_main);
                     }
@@ -8728,19 +8749,22 @@ private:
         batch_caps_.vram_budget_bytes              = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch       = engine->rt.arena.used_bytes();
         batch_caps_.dynamic_vram_budget_bytes      = force_malloc_fallback ? 0ULL : avail_dynamic;
-        batch_caps_.recommended_b_tok              = std::min(q4_batch::kQwen4BatchMaxTokBudget, engine->max_batch_cap);
+        const int batch_varlen_cap                 = engine->batch_varlen_max_T();
+        batch_caps_.recommended_b_tok              = std::min(512, batch_varlen_cap);
+        batch_caps_.max_prefill_b_tok              = batch_varlen_cap;
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = (drafter_dmtp != nullptr || drafter_v3 != nullptr || solospec != nullptr);
         batch_caps_.max_context_per_slot           = engine->max_seq_cap;
         batch_ready_                               = true;
 
         printf("[OPTC-SERVER] Qwen4 Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, cow_gdn_cap=%zu MiB, 0 MiB idle)\n",
+               "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdn_cap=%zu MiB, 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                static_cast<int>(batch_kv_mode_), num_sub,
+               batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                max_cow_gdn_bytes_ >> 20);
     }
 

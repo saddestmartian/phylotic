@@ -446,6 +446,7 @@ public:
         }
         demote_eligible_since_us_ = 0;
         step_counter_             = 0;
+        prefill_rr_cursor_        = 0;
 
         telemetry_cache_                    = BatchTelemetrySnapshot{};
         telemetry_cache_.batch_mode         = scheduler_mode_name(mode_);
@@ -2160,10 +2161,12 @@ private:
             demote_eligible_since_us_ = 0;
         }
 
-        // 4. Build Sarathi decode-first `BatchStepPlan` up to `B_tok`.
-        const int b_tok = (cfg.b_tok_override > 0)
-            ? cfg.b_tok_override
-            : ((caps.recommended_b_tok > 0) ? caps.recommended_b_tok : 512);
+        // 4. Build Sarathi decode-first `BatchStepPlan` with dynamic prefill budget (`b_tok`).
+        const int rec_b_tok = (caps.recommended_b_tok > 0) ? caps.recommended_b_tok : 512;
+        const int max_pf_b_tok = (std::max)(
+            rec_b_tok,
+            (caps.max_prefill_b_tok > 0) ? caps.max_prefill_b_tok : rec_b_tok);
+        const int decode_b_tok = (cfg.b_tok_override > 0) ? cfg.b_tok_override : rec_b_tok;
         const int spec_b = caps.supports_batch_speculation
             ? compute_batch_spec_cap(gpu_active_slots, caps.uses_heavy_drafter)
             : 1;
@@ -2174,7 +2177,7 @@ private:
         plan.spec_policy_b   = spec_b;
         plan.theta_ref_slots = theta_ref;
 
-        int budget_rem            = (std::max)(1, b_tok);
+        int budget_rem            = (std::max)(1, decode_b_tok);
         bool any_prefill          = false;
         const int slot_ctx_limit  = effective_slot_ctx_limit(caps);
         const int page_tokens     = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
@@ -2206,50 +2209,169 @@ private:
             budget_rem      -= op.n_tokens;
         }
 
-        // Pass 2: Chunked prefill packing with `prefill_budget_rem`.
+        // Pass 2: Dynamic chunked prefill packing.
+        //   - `cfg.b_tok_override > 0`: respect explicit override.
+        //   - `active_decode_slots == 0`: pure prefill step -> full `max_prefill_b_tok` (up to 2048-4096)
+        //     for Tensor Core + GDN/GDP CTA saturation without hurting any decoding slot's ITL:
+        //       * For `prefill_cursor < 4096` (`8 * page_tokens`, with `prompt_n > page_tokens`),
+        //         cap chunks onto progressive CoW boundaries (`512 -> 1024 -> 2048 -> 4096`) while
+        //         packing multiple ramping slots together up to `effective_prefill_b_tok`.
+        //       * Once `prefill_cursor >= 4096`, schedule ONE contiguous slot per step with full
+        //         `effective_prefill_b_tok` (snapped down to a `page_tokens` boundary if `< prompt_n`),
+        //         rotating fairly via `prefill_rr_cursor_` so Qwen4 dispatches Tensor Core WY
+        //         `gdn_tc_prefill_v2` (`n_seqs == 1`) and Muse avoids multi-slot D2H fragmentation.
+        //   - `active_decode_slots >= 1`: ALWAYS hold `effective_prefill_b_tok = recommended_b_tok` (512)
+        //     so active decoders never suffer prefill-induced ITL spikes.
         // When `caps.separate_decode_prefill_budget` is true, prefill runs in its own runner sub-step
-        // with an independent `b_tok` budget (eliminating extra 1-token boundary steps while decoding).
-        // Snap prefill chunks cleanly onto exact `page_tokens` (512-token) CoW prefix boundaries
-        // whenever a chunk would cross a full prefix block boundary.
+        // with an independent `effective_prefill_b_tok` budget.
+        const int active_decode_slots = static_cast<int>(plan.seq_ops.size());
+        int effective_prefill_b_tok = rec_b_tok;
+        if (cfg.b_tok_override > 0) {
+            effective_prefill_b_tok = cfg.b_tok_override;
+        } else if (active_decode_slots == 0) {
+            effective_prefill_b_tok = max_pf_b_tok;
+        } else {
+            effective_prefill_b_tok = rec_b_tok;
+        }
+
         int prefill_budget_rem = caps.separate_decode_prefill_budget
-            ? (std::max)(1, b_tok)
-            : budget_rem;
+            ? (std::max)(1, effective_prefill_b_tok)
+            : (std::max)(0, effective_prefill_b_tok - plan.total_rows);
+
+        const int cow_ramp_limit   = 8 * page_tokens; // 4096 tokens when page_tokens == 512
+        int eligible_pf_slots      = 0;
+        int eligible_ramp_pf_slots = 0;
         for (int sid = 0; sid < eff_max; ++sid) {
             auto& sl = slots_->slots[static_cast<size_t>(sid)];
             auto& rt = slot_rt_[static_cast<size_t>(sid)];
             if (!sl.occupied || !rt.gpu_active || !sl.is_prefilling) continue;
             if (!rt.overflow_queue.empty() || sl.token_ring.full()) continue;
-            if (prefill_budget_rem <= 0) break;
-
-            const int rem_prompt = sl.prompt_n - sl.prefill_cursor;
-            if (rem_prompt <= 0) {
+            if (sl.prompt_n - sl.prefill_cursor <= 0) {
                 sl.is_prefilling = false;
                 continue;
             }
-            const int next_boundary    = ((sl.prefill_cursor / page_tokens) + 1) * page_tokens;
-            const int dist_to_boundary = next_boundary - sl.prefill_cursor;
-            int chunk = (std::min)(rem_prompt, prefill_budget_rem);
-            if (next_boundary < sl.prompt_n && chunk > dist_to_boundary) {
-                const int target_end = ((sl.prefill_cursor + chunk) / page_tokens) * page_tokens;
-                if (target_end > sl.prefill_cursor) {
-                    chunk = target_end - sl.prefill_cursor;
+            ++eligible_pf_slots;
+            if (sl.prefill_cursor < cow_ramp_limit) {
+                ++eligible_ramp_pf_slots;
+            }
+        }
+
+        if (eligible_pf_slots > 0 && prefill_budget_rem > 0 && eff_max > 0) {
+            const bool pure_prefill = (active_decode_slots == 0);
+            const int start_sid     = (prefill_rr_cursor_ >= 0) ? (prefill_rr_cursor_ % eff_max) : 0;
+            int rem_pf_slots        = eligible_pf_slots;
+            int rem_ramp_slots      = eligible_ramp_pf_slots;
+            int first_scheduled_sid = -1;
+            int last_scheduled_sid  = -1;
+            int first_skipped_sid   = -1;
+
+            auto cow_ramp_target = [page_tokens](int cursor) noexcept -> int {
+                if (cursor < page_tokens)     return page_tokens;
+                if (cursor < 2 * page_tokens) return 2 * page_tokens;
+                if (cursor < 4 * page_tokens) return 4 * page_tokens;
+                return 8 * page_tokens;
+            };
+
+            for (int off = 0; off < eff_max && prefill_budget_rem > 0; ++off) {
+                const int sid = (start_sid + off) % eff_max;
+                auto& sl = slots_->slots[static_cast<size_t>(sid)];
+                auto& rt = slot_rt_[static_cast<size_t>(sid)];
+                if (!sl.occupied || !rt.gpu_active || !sl.is_prefilling) continue;
+                if (!rt.overflow_queue.empty() || sl.token_ring.full()) continue;
+
+                const int rem_prompt = sl.prompt_n - sl.prefill_cursor;
+                if (rem_prompt <= 0) {
+                    sl.is_prefilling = false;
+                    continue;
+                }
+
+                const bool is_post_4k_solo = (pure_prefill && sl.prefill_cursor >= cow_ramp_limit);
+                if (is_post_4k_solo && any_prefill) {
+                    // Keep post-4K slots on dedicated n_seqs==1 contiguous steps; mark first skipped
+                    // so `prefill_rr_cursor_` visits it immediately on the next step without starvation.
+                    if (first_skipped_sid < 0) first_skipped_sid = sid;
+                    continue;
+                }
+
+                // Fair per-slot cap aligned to `page_tokens` when multiple slots pack into one step.
+                // Post-4K pure-prefill slots receive the full contiguous `prefill_budget_rem` solo.
+                int slot_cap = prefill_budget_rem;
+                const int rem_pack_slots = pure_prefill ? rem_ramp_slots : rem_pf_slots;
+                if (!is_post_4k_solo && rem_pack_slots > 1) {
+                    const int fair = prefill_budget_rem / rem_pack_slots;
+                    if (prefill_budget_rem >= page_tokens) {
+                        slot_cap = (fair >= page_tokens)
+                            ? ((fair / page_tokens) * page_tokens)
+                            : page_tokens;
+                    } else {
+                        slot_cap = prefill_budget_rem;
+                    }
+                }
+
+                // Progressive CoW opening ramp (`512 -> 1024 -> 2048 -> 4096`) during pure prefill
+                // so concurrent prompts capture shared-prefix CoW snapshots at early boundaries.
+                if (pure_prefill && sl.prefill_cursor < cow_ramp_limit && sl.prompt_n > page_tokens) {
+                    const int ramp_cap = cow_ramp_target(sl.prefill_cursor) - sl.prefill_cursor;
+                    if (ramp_cap > 0 && ramp_cap < slot_cap) {
+                        slot_cap = ramp_cap;
+                    }
+                }
+
+                // Snap prefill chunks cleanly onto exact `page_tokens` (512-token) CoW prefix boundaries
+                // whenever a chunk would cross a full prefix block boundary strictly before `prompt_n`
+                // (including non-multiple prompt endings like `1100` -> `1024 + 76` so `new_pos == blk_end`
+                // still fires and captures the CoW GDN/GDP/SWA prefix snapshot!).
+                const int next_boundary    = ((sl.prefill_cursor / page_tokens) + 1) * page_tokens;
+                const int dist_to_boundary = next_boundary - sl.prefill_cursor;
+                if (any_prefill && next_boundary < sl.prompt_n && prefill_budget_rem < dist_to_boundary) {
+                    // Avoid fragmenting a second slot into an unaligned partial block (e.g. 511+1)
+                    // after an earlier slot's short tail consumed part of the 512-tok budget;
+                    // schedule this slot first on the next step for a clean full boundary chunk.
+                    if (first_skipped_sid < 0) first_skipped_sid = sid;
+                    continue;
+                }
+                int chunk = (std::min)(rem_prompt, (std::min)(prefill_budget_rem, slot_cap));
+                if (next_boundary < sl.prompt_n && chunk > dist_to_boundary) {
+                    const int target_end = ((sl.prefill_cursor + chunk) / page_tokens) * page_tokens;
+                    if (target_end > sl.prefill_cursor) {
+                        chunk = target_end - sl.prefill_cursor;
+                    }
+                }
+
+                BatchStepSeqOp op;
+                op.slot_id      = sl.id;
+                op.start_pos    = sl.prefill_cursor;
+                op.n_tokens     = chunk;
+                op.token_offset = static_cast<int32_t>(plan.flat_token_ids.size());
+                op.is_prefill   = true;
+                op.emit_logits  = (sl.prefill_cursor + chunk == sl.prompt_n);
+                for (int k = 0; k < chunk; ++k) {
+                    plan.flat_token_ids.push_back(
+                        sl.prompt_tokens[static_cast<size_t>(sl.prefill_cursor + k)]);
+                }
+                plan.seq_ops.push_back(op);
+                plan.total_rows    += chunk;
+                prefill_budget_rem -= chunk;
+                --rem_pf_slots;
+                if (sl.prefill_cursor < cow_ramp_limit) --rem_ramp_slots;
+                any_prefill = true;
+                if (first_scheduled_sid < 0) first_scheduled_sid = sid;
+                last_scheduled_sid = sid;
+
+                if (is_post_4k_solo) {
+                    break;
                 }
             }
-            BatchStepSeqOp op;
-            op.slot_id      = sl.id;
-            op.start_pos    = sl.prefill_cursor;
-            op.n_tokens     = chunk;
-            op.token_offset = static_cast<int32_t>(plan.flat_token_ids.size());
-            op.is_prefill   = true;
-            op.emit_logits  = (sl.prefill_cursor + chunk == sl.prompt_n);
-            for (int k = 0; k < chunk; ++k) {
-                plan.flat_token_ids.push_back(
-                    sl.prompt_tokens[static_cast<size_t>(sl.prefill_cursor + k)]);
+
+            if (first_scheduled_sid >= 0) {
+                if (first_skipped_sid >= 0) {
+                    prefill_rr_cursor_ = first_skipped_sid;
+                } else {
+                    prefill_rr_cursor_ = (rem_pf_slots == 0)
+                        ? ((first_scheduled_sid + 1) % eff_max)
+                        : ((last_scheduled_sid + 1) % eff_max);
+                }
             }
-            plan.seq_ops.push_back(op);
-            plan.total_rows    += chunk;
-            prefill_budget_rem -= chunk;
-            any_prefill         = true;
         }
 
         if (plan.seq_ops.empty()) {
@@ -2684,6 +2806,7 @@ private:
     std::atomic<int>                                solo_live_cache_n_{0};
 
     uint64_t                                        step_counter_              = 0;
+    int                                             prefill_rr_cursor_         = 0;
     int64_t                                         demote_eligible_since_us_  = 0;
     BatchTelemetrySnapshot                          telemetry_cache_{};
 };

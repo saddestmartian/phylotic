@@ -763,7 +763,7 @@ void moe_nvfp4_tc_down_kernel(
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             const int c0 = n_block + wn * 64 + ni * 8 + t * 2;
-            if (c0 < H) {
+            if (c0 + 1 < H) {
                 if (r0 < mc) {
                     float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
                     float v1 = (TWO_TERM ? fmaf(dd_lo[ni][1], kInvRes, dd_hi[ni][1]) : dd_hi[ni][1]) * tw0;
@@ -1118,7 +1118,7 @@ void moe_nvfp4_tc_gu_swiglu_bm64_fused_nvfp4_kernel(
     }
 }
 
-template <bool TWO_TERM = true>
+template <bool TWO_TERM = true, bool WRITE_OUT_SLOTS = false>
 __global__ __launch_bounds__(256, 2)
 void moe_nvfp4_tc_down_bm64_scatter_bf16_kernel(
     const uint32_t* __restrict__ M_q4_hi,
@@ -1263,26 +1263,41 @@ void moe_nvfp4_tc_down_bm64_scatter_bf16_kernel(
     const float s2d = Wd_s2[e];
     constexpr float kInvRes = 0.0625f;
     const int r0 = wm * 16 + g, r1 = r0 + 8;
-    const int tok0 = (r0 < mc) ? tok_ids[beg + r0] : -1;
-    const int tok1 = (r1 < mc) ? tok_ids[beg + r1] : -1;
+    const int tok0 = (!WRITE_OUT_SLOTS && r0 < mc) ? tok_ids[beg + r0] : -1;
+    const int tok1 = (!WRITE_OUT_SLOTS && r1 < mc) ? tok_ids[beg + r1] : -1;
     const float tw0 = (r0 < mc) ? (tok_weights[beg + r0] * s2d) : 0.0f;
     const float tw1 = (r1 < mc) ? (tok_weights[beg + r1] * s2d) : 0.0f;
 
     #pragma unroll
     for (int ni = 0; ni < 8; ++ni) {
         const int c0 = n_block + wn * 64 + ni * 8 + t * 2;
-        if (c0 < H) {
-            if (tok0 >= 0) {
-                float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
-                float v1 = (TWO_TERM ? fmaf(dd_lo[ni][1], kInvRes, dd_hi[ni][1]) : dd_hi[ni][1]) * tw0;
-                atomicAdd(reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(tok0) * H + c0),
-                          __floats2bfloat162_rn(v0, v1));
-            }
-            if (tok1 >= 0) {
-                float v2 = (TWO_TERM ? fmaf(dd_lo[ni][2], kInvRes, dd_hi[ni][2]) : dd_hi[ni][2]) * tw1;
-                float v3 = (TWO_TERM ? fmaf(dd_lo[ni][3], kInvRes, dd_hi[ni][3]) : dd_hi[ni][3]) * tw1;
-                atomicAdd(reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(tok1) * H + c0),
-                          __floats2bfloat162_rn(v2, v3));
+        if (c0 + 1 < H) {
+            if constexpr (WRITE_OUT_SLOTS) {
+                if (r0 < mc) {
+                    float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
+                    float v1 = (TWO_TERM ? fmaf(dd_lo[ni][1], kInvRes, dd_hi[ni][1]) : dd_hi[ni][1]) * tw0;
+                    *reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(beg + r0) * H + c0) =
+                        __floats2bfloat162_rn(v0, v1);
+                }
+                if (r1 < mc) {
+                    float v2 = (TWO_TERM ? fmaf(dd_lo[ni][2], kInvRes, dd_hi[ni][2]) : dd_hi[ni][2]) * tw1;
+                    float v3 = (TWO_TERM ? fmaf(dd_lo[ni][3], kInvRes, dd_hi[ni][3]) : dd_hi[ni][3]) * tw1;
+                    *reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(beg + r1) * H + c0) =
+                        __floats2bfloat162_rn(v2, v3);
+                }
+            } else {
+                if (tok0 >= 0) {
+                    float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
+                    float v1 = (TWO_TERM ? fmaf(dd_lo[ni][1], kInvRes, dd_hi[ni][1]) : dd_hi[ni][1]) * tw0;
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(tok0) * H + c0),
+                              __floats2bfloat162_rn(v0, v1));
+                }
+                if (tok1 >= 0) {
+                    float v2 = (TWO_TERM ? fmaf(dd_lo[ni][2], kInvRes, dd_hi[ni][2]) : dd_hi[ni][2]) * tw1;
+                    float v3 = (TWO_TERM ? fmaf(dd_lo[ni][3], kInvRes, dd_hi[ni][3]) : dd_hi[ni][3]) * tw1;
+                    atomicAdd(reinterpret_cast<__nv_bfloat162*>(Y_moe_bf16 + static_cast<size_t>(tok1) * H + c0),
+                              __floats2bfloat162_rn(v2, v3));
+                }
             }
         }
     }
@@ -1301,7 +1316,8 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16(
     int T, int M_total, int U_grid, int H, int I,
     cudaStream_t stream = nullptr,
     const int32_t* d_U_active = nullptr,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    bool write_out_slots = false
 ) {
     const int x_g16 = T * (H >> 4);
     quant_bf16_to_nvfp4_vec2_kernel<TWO_TERM><<<(x_g16 + 31) / 32, 256, 0, stream>>>(
@@ -1317,13 +1333,19 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16(
         active_exp, tok_offsets, tok_ids, ws.tiles, ws.d_n_tiles,
         ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo, H, I, swizzle_l2);
 
-    cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
-
     dim3 g_dn((H + 127) / 128, max_tiles);
-    moe_nvfp4_tc_down_bm64_scatter_bf16_kernel<TWO_TERM><<<g_dn, 256, 0, stream>>>(
-        ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights, ws.tiles, ws.d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    if (write_out_slots) {
+        moe_nvfp4_tc_down_bm64_scatter_bf16_kernel<TWO_TERM, true><<<g_dn, 256, 0, stream>>>(
+            ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights, ws.tiles, ws.d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    } else {
+        cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
+        moe_nvfp4_tc_down_bm64_scatter_bf16_kernel<TWO_TERM, false><<<g_dn, 256, 0, stream>>>(
+            ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights, ws.tiles, ws.d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    }
 }
 
 // ============================================================================
@@ -2211,6 +2233,7 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_1t(
 //     stride=68 uint32 -> 0 bank conflicts): 1 warp writes 128B (32x bf16x2) coalesced
 //     per tok_id via atomicAdd(__nv_bfloat162*), cutting L2 sector amp up to 8x!
 // ----------------------------------------------------------------------------
+template <bool WRITE_OUT_SLOTS = false>
 __global__ __launch_bounds__(256, 2)
 void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
     const uint32_t* __restrict__ M_q4_hi,
@@ -2226,13 +2249,15 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
     const int32_t*  __restrict__ d_n_tiles,
     __nv_bfloat16*  __restrict__ Y_moe_bf16,
     int H, int I,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
     int n_idx, tile_id;
     moe_l2_swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, swizzle_l2, n_idx, tile_id);
     if (tile_id >= *d_n_tiles) return;
 
-    const int n_block = n_idx * 128;
+    const int n_block = h_beg + n_idx * 128;
     if (n_block >= H) return;
 
     const MoeTcTile tl = tiles[tile_id];
@@ -2403,8 +2428,10 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
 
         // Phase 1 of Coalesced Epilogue: stage 128x128 BF16 into dead K-loop SMEM (0 bank conflicts!)
         const float s2d = Wd_s2[e];
-        if (tid < 128) {
-            smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+        if constexpr (!WRITE_OUT_SLOTS) {
+            if (tid < 128) {
+                smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+            }
         }
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
@@ -2423,18 +2450,47 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
         }
         __syncthreads();
 
-        // Phase 2 of Coalesced Epilogue: 1 warp writes 128B (32x bf16x2) contiguous per tok_id!
-        const int c0 = n_block + lane * 2;
-        const int c1 = c0 + 64;
-        const bool ok_c0 = (c0 < H);
-        const bool ok_c1 = (c1 < H);
-        for (int row = warp; row < mc; row += 8) {
-            const int tok = smem.epi.tids[row];
-            const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
-            const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
-            __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
-            if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
-            if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+        // Phase 2 of Coalesced Epilogue:
+        if constexpr (WRITE_OUT_SLOTS) {
+            const int o_stride = (out_stride > 0) ? out_stride : H;
+            const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
+                const int hl   = lane & 15;
+                const int half = lane >> 4;
+                const int c_u4 = o_nblock + hl * 8;
+                for (int row = warp * 2 + half; row < mc; row += 16) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&smem.epi.buf[row][hl * 4]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    *reinterpret_cast<uint4*>(dst_row + c_u4) = v;
+                }
+            } else {
+                const int c0 = n_block + lane * 2;
+                const int c1 = c0 + 64;
+                const int oc0 = o_nblock + lane * 2;
+                const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
+                for (int row = warp; row < mc; row += 8) {
+                    const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                    const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    if (ok_c0) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc0) = v0;
+                    if (ok_c1) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc1) = v1;
+                }
+            }
+        } else {
+            const int c0 = n_block + lane * 2;
+            const int c1 = c0 + 64;
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
+            for (int row = warp; row < mc; row += 8) {
+                const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                const int tok = smem.epi.tids[row];
+                __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
+                if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
+                if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+            }
         }
 
         if (m_off + 128 < tot_mc) __syncthreads();
@@ -2451,14 +2507,26 @@ inline void launch_moe_nvfp4_tc_down_bm128_1t_coal(
     __nv_bfloat16* Y_moe_bf16,
     int max_tiles, int H, int I,
     cudaStream_t stream = nullptr,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    bool write_out_slots = false,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
-    dim3 g_dn((H + 127) / 128, max_tiles);
-    moe_nvfp4_tc_down_bm128_1t_coal_kernel<<<g_dn, 256, 0, stream>>>(
-        M_q4_hi, M_s1_hi,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights,
-        tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    const int n_cols = (out_stride > 0) ? out_stride : H;
+    dim3 g_dn((n_cols + 127) / 128, max_tiles);
+    if (write_out_slots) {
+        moe_nvfp4_tc_down_bm128_1t_coal_kernel<true><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    } else {
+        moe_nvfp4_tc_down_bm128_1t_coal_kernel<false><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    }
 }
 
 // ============================================================================
@@ -2919,6 +2987,7 @@ void moe_nvfp4_tc_gu_swiglu_bm128_1t_h2_kernel(
 //   - 1-barrier unrolled 2-stage K-loop (8 -> 5 barriers including epilogue union sync!)
 //   - Dynamic L2 policy: evict_normal for multi-tile experts (exp_cnt > 128), evict_first for 1-tile experts
 //   - Hoisted per-thread pointers outside K-loop!
+template <bool WRITE_OUT_SLOTS = false>
 __global__ __launch_bounds__(256, 2)
 void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
     const uint32_t* __restrict__ M_q4_hi,
@@ -2934,13 +3003,15 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
     const int32_t*  __restrict__ d_n_tiles,
     __nv_bfloat16*  __restrict__ Y_moe_bf16,
     int H, int I,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
     int n_idx, tile_id;
     moe_l2_swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, swizzle_l2, n_idx, tile_id);
     if (tile_id >= *d_n_tiles) return;
 
-    const int n_block = n_idx * 128;
+    const int n_block = h_beg + n_idx * 128;
     if (n_block >= H) return;
 
     const MoeTcTile tl = tiles[tile_id];
@@ -3108,8 +3179,10 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
 
         // Phase 1 of Coalesced Epilogue: stage 128x128 BF16 into dead K-loop SMEM (0 bank conflicts!)
         const float s2d = Wd_s2[e];
-        if (tid < 128) {
-            smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+        if constexpr (!WRITE_OUT_SLOTS) {
+            if (tid < 128) {
+                smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+            }
         }
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
@@ -3128,18 +3201,47 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
         }
         __syncthreads();
 
-        // Phase 2 of Coalesced Epilogue: 1 warp writes 128B (32x bf16x2) contiguous per tok_id!
-        const int c0 = n_block + lane * 2;
-        const int c1 = c0 + 64;
-        const bool ok_c0 = (c0 < H);
-        const bool ok_c1 = (c1 < H);
-        for (int row = warp; row < mc; row += 8) {
-            const int tok = smem.epi.tids[row];
-            const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
-            const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
-            __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
-            if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
-            if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+        // Phase 2 of Coalesced Epilogue:
+        if constexpr (WRITE_OUT_SLOTS) {
+            const int o_stride = (out_stride > 0) ? out_stride : H;
+            const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
+                const int hl   = lane & 15;
+                const int half = lane >> 4;
+                const int c_u4 = o_nblock + hl * 8;
+                for (int row = warp * 2 + half; row < mc; row += 16) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&smem.epi.buf[row][hl * 4]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    *reinterpret_cast<uint4*>(dst_row + c_u4) = v;
+                }
+            } else {
+                const int c0 = n_block + lane * 2;
+                const int c1 = c0 + 64;
+                const int oc0 = o_nblock + lane * 2;
+                const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
+                for (int row = warp; row < mc; row += 8) {
+                    const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                    const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    if (ok_c0) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc0) = v0;
+                    if (ok_c1) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc1) = v1;
+                }
+            }
+        } else {
+            const int c0 = n_block + lane * 2;
+            const int c1 = c0 + 64;
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
+            for (int row = warp; row < mc; row += 8) {
+                const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                const int tok = smem.epi.tids[row];
+                __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
+                if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
+                if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+            }
         }
 
         if (m_off + 128 < tot_mc) __syncthreads();
@@ -3176,14 +3278,26 @@ inline void launch_moe_nvfp4_tc_down_bm128_1t_coal_h2(
     __nv_bfloat16* Y_moe_bf16,
     int max_tiles, int H, int I,
     cudaStream_t stream = nullptr,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    bool write_out_slots = false,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
-    dim3 g_dn((H + 127) / 128, max_tiles);
-    moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel<<<g_dn, 256, 0, stream>>>(
-        M_q4_hi, M_s1_hi,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights,
-        tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    const int n_cols = (out_stride > 0) ? out_stride : H;
+    dim3 g_dn((n_cols + 127) / 128, max_tiles);
+    if (write_out_slots) {
+        moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel<true><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    } else {
+        moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel<false><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    }
 }
 
 // ============================================================================
@@ -3690,6 +3804,7 @@ void moe_nvfp4_tc_gu_swiglu_bm128_1t_l1_kernel(
 //   - Double-buffered B `ldmatrix.x4` + zero-stall `kh=0->1` A/B overwrite overlap
 //   - Exact coalesced 128B warp-wide BF16x2 atomicAdd epilogue (0 bank conflicts!)
 // ----------------------------------------------------------------------------
+template <bool WRITE_OUT_SLOTS = false>
 __global__ __launch_bounds__(128, 2)
 void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
     const uint32_t* __restrict__ M_q4_hi,
@@ -3705,13 +3820,15 @@ void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
     const int32_t*  __restrict__ d_n_tiles,
     __nv_bfloat16*  __restrict__ Y_moe_bf16,
     int H, int I,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
     int n_idx, tile_id;
     moe_l2_swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, swizzle_l2, n_idx, tile_id);
     if (tile_id >= *d_n_tiles) return;
 
-    const int n_block = n_idx * 128;
+    const int n_block = h_beg + n_idx * 128;
     if (n_block >= H) return;
 
     const MoeTcTile tl = tiles[tile_id];
@@ -3944,7 +4061,9 @@ void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
 
         // Phase 1 of Coalesced Epilogue: stage 128x128 BF16 into dead K-loop SMEM (0 bank conflicts!)
         const float s2d = Wd_s2[e];
-        smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+        if constexpr (!WRITE_OUT_SLOTS) {
+            smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+        }
         #pragma unroll
         for (int mi = 0; mi < 4; ++mi) {
             const int r0 = m_wbase + mi * 16 + g;
@@ -3962,18 +4081,47 @@ void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
         }
         __syncthreads();
 
-        // Phase 2 of Coalesced Epilogue: 1 warp writes 128B (32x bf16x2) contiguous per tok_id!
-        const int c0 = n_block + lane * 2;
-        const int c1 = c0 + 64;
-        const bool ok_c0 = (c0 + 1 < H);
-        const bool ok_c1 = (c1 + 1 < H);
-        for (int row = warp; row < mc; row += 4) {
-            const int tok = smem.epi.tids[row];
-            const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
-            const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
-            __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
-            if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
-            if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+        // Phase 2 of Coalesced Epilogue:
+        if constexpr (WRITE_OUT_SLOTS) {
+            const int o_stride = (out_stride > 0) ? out_stride : H;
+            const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
+                const int hl   = lane & 15;
+                const int half = lane >> 4;
+                const int c_u4 = o_nblock + hl * 8;
+                for (int row = warp * 2 + half; row < mc; row += 8) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&smem.epi.buf[row][hl * 4]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    *reinterpret_cast<uint4*>(dst_row + c_u4) = v;
+                }
+            } else {
+                const int c0 = n_block + lane * 2;
+                const int c1 = c0 + 64;
+                const int oc0 = o_nblock + lane * 2;
+                const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
+                for (int row = warp; row < mc; row += 4) {
+                    const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                    const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    if (ok_c0) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc0) = v0;
+                    if (ok_c1) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc1) = v1;
+                }
+            }
+        } else {
+            const int c0 = n_block + lane * 2;
+            const int c1 = c0 + 64;
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
+            for (int row = warp; row < mc; row += 4) {
+                const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                const int tok = smem.epi.tids[row];
+                __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
+                if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
+                if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+            }
         }
 
         if (m_off + 128 < tot_mc) __syncthreads();
@@ -4010,14 +4158,26 @@ inline void launch_moe_nvfp4_tc_down_bm128_1t_l1(
     __nv_bfloat16* Y_moe_bf16,
     int max_tiles, int H, int I,
     cudaStream_t stream = nullptr,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    bool write_out_slots = false,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
-    dim3 g_dn((H + 127) / 128, max_tiles);
-    moe_nvfp4_tc_down_bm128_1t_l1_kernel<<<g_dn, 128, 0, stream>>>(
-        M_q4_hi, M_s1_hi,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights,
-        tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    const int n_cols = (out_stride > 0) ? out_stride : H;
+    dim3 g_dn((n_cols + 127) / 128, max_tiles);
+    if (write_out_slots) {
+        moe_nvfp4_tc_down_bm128_1t_l1_kernel<true><<<g_dn, 128, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    } else {
+        moe_nvfp4_tc_down_bm128_1t_l1_kernel<false><<<g_dn, 128, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -4031,6 +4191,7 @@ inline void launch_moe_nvfp4_tc_down_bm128_1t_l1(
 //     - `cp.async.cg.L2::256B` on `M_q4_hi` + dynamic `cp.async.cg.L2::cache_hint` on `Wd_q4`
 //     - Exact 8-warp coalesced `buf[128][68]` 128B warp-wide BF16x2 `atomicAdd` scatter epilogue!
 // ----------------------------------------------------------------------------
+template <bool WRITE_OUT_SLOTS = false>
 __global__ __launch_bounds__(256, 2)
 void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
     const uint32_t* __restrict__ M_q4_hi,
@@ -4046,13 +4207,15 @@ void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
     const int32_t*  __restrict__ d_n_tiles,
     __nv_bfloat16*  __restrict__ Y_moe_bf16,
     int H, int I,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
     int n_idx, tile_id;
     moe_l2_swizzle(blockIdx.x, blockIdx.y, gridDim.x, gridDim.y, swizzle_l2, n_idx, tile_id);
     if (tile_id >= *d_n_tiles) return;
 
-    const int n_block = n_idx * 128;
+    const int n_block = h_beg + n_idx * 128;
     if (n_block >= H) return;
 
     const MoeTcTile tl = tiles[tile_id];
@@ -4256,8 +4419,10 @@ void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
 
         // Phase 1 of Coalesced Epilogue: stage 128x128 BF16 into dead K-loop SMEM (0 bank conflicts!)
         const float s2d = Wd_s2[e];
-        if (tid < 128) {
-            smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+        if constexpr (!WRITE_OUT_SLOTS) {
+            if (tid < 128) {
+                smem.epi.tids[tid] = (tid < mc) ? tok_ids[beg + tid] : -1;
+            }
         }
         #pragma unroll
         for (int mi = 0; mi < 2; ++mi) {
@@ -4276,18 +4441,47 @@ void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
         }
         __syncthreads();
 
-        // Phase 2 of Coalesced Epilogue: 8 warps write 128B (32x bf16x2) contiguous per tok_id!
-        const int c0 = n_block + lane * 2;
-        const int c1 = c0 + 64;
-        const bool ok_c0 = (c0 + 1 < H);
-        const bool ok_c1 = (c1 + 1 < H);
-        for (int row = warp; row < mc; row += 8) {
-            const int tok = smem.epi.tids[row];
-            const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
-            const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
-            __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
-            if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
-            if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+        // Phase 2 of Coalesced Epilogue:
+        if constexpr (WRITE_OUT_SLOTS) {
+            const int o_stride = (out_stride > 0) ? out_stride : H;
+            const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
+                const int hl   = lane & 15;
+                const int half = lane >> 4;
+                const int c_u4 = o_nblock + hl * 8;
+                for (int row = warp * 2 + half; row < mc; row += 16) {
+                    const uint4 v = *reinterpret_cast<const uint4*>(&smem.epi.buf[row][hl * 4]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    *reinterpret_cast<uint4*>(dst_row + c_u4) = v;
+                }
+            } else {
+                const int c0 = n_block + lane * 2;
+                const int c1 = c0 + 64;
+                const int oc0 = o_nblock + lane * 2;
+                const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
+                for (int row = warp; row < mc; row += 8) {
+                    const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                    const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                    __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(beg + row) * o_stride;
+                    if (ok_c0) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc0) = v0;
+                    if (ok_c1) *reinterpret_cast<__nv_bfloat162*>(dst_row + oc1) = v1;
+                }
+            }
+        } else {
+            const int c0 = n_block + lane * 2;
+            const int c1 = c0 + 64;
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
+            for (int row = warp; row < mc; row += 8) {
+                const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
+                const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
+                const int tok = smem.epi.tids[row];
+                __nv_bfloat16* dst_row = Y_moe_bf16 + static_cast<size_t>(tok) * H;
+                if (ok_c0) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c0), v0);
+                if (ok_c1) atomicAdd(reinterpret_cast<__nv_bfloat162*>(dst_row + c1), v1);
+            }
         }
 
         if (m_off + 128 < tot_mc) __syncthreads();
@@ -4304,14 +4498,26 @@ inline void launch_moe_nvfp4_tc_down_bm128_1t_m3(
     __nv_bfloat16* Y_moe_bf16,
     int max_tiles, int H, int I,
     cudaStream_t stream = nullptr,
-    bool swizzle_l2 = true
+    bool swizzle_l2 = true,
+    bool write_out_slots = false,
+    int h_beg = 0,
+    int out_stride = 0
 ) {
-    dim3 g_dn((H + 127) / 128, max_tiles);
-    moe_nvfp4_tc_down_bm128_1t_m3_kernel<<<g_dn, 256, 0, stream>>>(
-        M_q4_hi, M_s1_hi,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights,
-        tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2);
+    const int n_cols = (out_stride > 0) ? out_stride : H;
+    dim3 g_dn((n_cols + 127) / 128, max_tiles);
+    if (write_out_slots) {
+        moe_nvfp4_tc_down_bm128_1t_m3_kernel<true><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    } else {
+        moe_nvfp4_tc_down_bm128_1t_m3_kernel<false><<<g_dn, 256, 0, stream>>>(
+            M_q4_hi, M_s1_hi,
+            Wd_q4, Wd_s1, Wd_s2,
+            active_exp, tok_offsets, tok_ids, tok_weights,
+            tiles, d_n_tiles, Y_moe_bf16, H, I, swizzle_l2, h_beg, out_stride);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -4692,6 +4898,202 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
         M_q4_hi, M_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 }
 
+inline int optc_moe_det_h_stripe() noexcept {
+    static const int env_h_stripe = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
+        if (!v || !*v) return 256; // 32 MiB OutSlots @ T=8192 -> 100% L2-resident on RTX 5090!
+        return std::atoi(v);
+    }();
+    return env_h_stripe;
+}
+
+// L2-Resident H-Striped Deterministic Rank-Ordered Reduce (1 <= K <= 8, H_stripe multiple of 256)
+//   - 1 warp (32T) per token, 8 warps/CTA -> 0 __syncthreads(), 0 B SMEM, 0 B spills!
+//   - Specialized K=4/6/8 (Qwen4-35B adaptive K=6/4 + standard K=8) + generic 1<=K<=8 warp-shfl loop
+//   - Keeps OutSlots <= 32 MiB (H_stripe=256 @ T=8192) inside RTX 5090 96 MiB L2 (zero DRAM round-trip!)
+template <int K_FIXED = 0>
+__global__ __launch_bounds__(256, 4)
+void moe_deterministic_reduce_stripe_bf16_kernel(
+    const __nv_bfloat16* __restrict__ OutSlots,      // [T*K, H_stripe]
+    const int32_t*       __restrict__ tok_slot_map,  // [T * K]
+    __nv_bfloat16*       __restrict__ Y_bf16,        // [T, H]
+    int T, int K, int H, int h_beg, int H_stripe
+) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int t    = static_cast<int>(blockIdx.x) * 8 + warp;
+    if (t >= T) return;
+
+    const int K_eff = (K_FIXED > 0) ? K_FIXED : K;
+    const int sl_lane = (lane < K_eff) ? __ldg(tok_slot_map + static_cast<size_t>(t) * K_eff + lane) : 0;
+    const uint64_t l2_pol = optc_l2_evict_first_policy();
+    __nv_bfloat16* dst_row = Y_bf16 + static_cast<size_t>(t) * H + h_beg;
+
+    auto store_u4 = [&](int i, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) {
+        uint4 out_u4;
+        auto* bv = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+        bv[0] = __floats2bfloat162_rn(a0, a1);
+        bv[1] = __floats2bfloat162_rn(a2, a3);
+        bv[2] = __floats2bfloat162_rn(a4, a5);
+        bv[3] = __floats2bfloat162_rn(a6, a7);
+        *reinterpret_cast<uint4*>(dst_row + i) = out_u4;
+    };
+
+    if constexpr (K_FIXED == 8) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        const size_t o4 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 4)) * H_stripe;
+        const size_t o5 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 5)) * H_stripe;
+        const size_t o6 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 6)) * H_stripe;
+        const size_t o7 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 7)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
+            float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
+            float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
+            float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
+            float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
+            float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
+            float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
+            float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
+
+            const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
+            const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
+
+            auto add_u4 = [&](const uint4& raw) {
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            };
+            add_u4(r2);
+            add_u4(r3);
+
+            const uint4 r6 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o6 + i), l2_pol);
+            const uint4 r7 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o7 + i), l2_pol);
+
+            add_u4(r4);
+            add_u4(r5);
+            add_u4(r6);
+            add_u4(r7);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else if constexpr (K_FIXED == 6) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        const size_t o4 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 4)) * H_stripe;
+        const size_t o5 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 5)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
+            float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
+            float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
+            float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
+            float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
+            float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
+            float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
+            float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
+
+            const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
+            const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
+
+            auto add_u4 = [&](const uint4& raw) {
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            };
+            add_u4(r2);
+            add_u4(r3);
+            add_u4(r4);
+            add_u4(r5);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else if constexpr (K_FIXED == 4) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = ((__uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16))         + __uint_as_float(r2.x << 16))         + __uint_as_float(r3.x << 16);
+            float a1 = ((__uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u)) + __uint_as_float(r2.x & 0xFFFF0000u)) + __uint_as_float(r3.x & 0xFFFF0000u);
+            float a2 = ((__uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16))         + __uint_as_float(r2.y << 16))         + __uint_as_float(r3.y << 16);
+            float a3 = ((__uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u)) + __uint_as_float(r2.y & 0xFFFF0000u)) + __uint_as_float(r3.y & 0xFFFF0000u);
+            float a4 = ((__uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16))         + __uint_as_float(r2.z << 16))         + __uint_as_float(r3.z << 16);
+            float a5 = ((__uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u)) + __uint_as_float(r2.z & 0xFFFF0000u)) + __uint_as_float(r3.z & 0xFFFF0000u);
+            float a6 = ((__uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16))         + __uint_as_float(r2.w << 16))         + __uint_as_float(r3.w << 16);
+            float a7 = ((__uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u)) + __uint_as_float(r2.w & 0xFFFF0000u)) + __uint_as_float(r3.w & 0xFFFF0000u);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else {
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (int k = 0; k < K_eff; ++k) {
+                const size_t ok = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, k)) * H_stripe;
+                const uint4 raw = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + ok + i), l2_pol);
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            }
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    }
+}
+
+inline void launch_moe_deterministic_reduce_stripe_bf16(
+    const __nv_bfloat16* OutSlots,
+    const int32_t* tok_slot_map,
+    __nv_bfloat16* Y_bf16,
+    int T, int K, int H, int h_beg, int H_stripe,
+    cudaStream_t stream = nullptr
+) {
+    const int red_ctas = (T + 7) >> 3;
+    if (K == 8) {
+        moe_deterministic_reduce_stripe_bf16_kernel<8><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 8, H, h_beg, H_stripe);
+    } else if (K == 6) {
+        moe_deterministic_reduce_stripe_bf16_kernel<6><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 6, H, h_beg, H_stripe);
+    } else if (K == 4) {
+        moe_deterministic_reduce_stripe_bf16_kernel<4><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 4, H, h_beg, H_stripe);
+    } else {
+        moe_deterministic_reduce_stripe_bf16_kernel<0><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, K, H, h_beg, H_stripe);
+    }
+}
+
 inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const __nv_bfloat16* X,
     const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
@@ -4710,15 +5112,54 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     int down_l1_override = -1,
     int down_m3_override = -1,
     int gu_y2_override = -1,
-    int tile_level_override = -1
+    int tile_level_override = -1,
+    bool write_out_slots = false,
+    const int32_t* tok_slot_map_reduce = nullptr,
+    __nv_bfloat16* Y_reduced_bf16 = nullptr,
+    int K_reduce = 8,
+    bool* out_did_stripe_reduce = nullptr
 ) {
+    if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
+    const int env_h_stripe = optc_moe_det_h_stripe();
+    const bool can_stripe = write_out_slots && (Y_reduced_bf16 != nullptr) && (tok_slot_map_reduce != nullptr)
+                         && (K_reduce >= 1 && K_reduce <= 8) && (T > 1024) && (env_h_stripe >= 256)
+                         && ((env_h_stripe & 255) == 0) && ((H % env_h_stripe) == 0);
+
     const bool use_h2 = ((h2_override >= 0) ? (h2_override != 0) : optc_moe_prefill_h2())
                      && ((H & 127) == 0) && ((I & 127) == 0);
     const int x_g16 = T * (H >> 4);
     const int max_tiles = U_grid + (M_total + 127) / 128;
 
+    auto run_down = [&](bool use_down_l1, bool use_down_m3, bool use_down_h2, int h_beg, int out_stride) {
+        if (use_down_l1) {
+            launch_moe_nvfp4_tc_down_bm128_1t_l1(
+                ws.m_q4_hi, ws.m_s1_hi,
+                Wd_q4, Wd_s1, Wd_s2,
+                active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+        } else if (use_down_m3) {
+            launch_moe_nvfp4_tc_down_bm128_1t_m3(
+                ws.m_q4_hi, ws.m_s1_hi,
+                Wd_q4, Wd_s1, Wd_s2,
+                active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+        } else if (use_down_h2) {
+            launch_moe_nvfp4_tc_down_bm128_1t_coal_h2(
+                ws.m_q4_hi, ws.m_s1_hi,
+                Wd_q4, Wd_s1, Wd_s2,
+                active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+        } else {
+            launch_moe_nvfp4_tc_down_bm128_1t_coal(
+                ws.m_q4_hi, ws.m_s1_hi,
+                Wd_q4, Wd_s1, Wd_s2,
+                active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+        }
+    };
+
     if (use_h2) {
-        const bool fuse_zero = (Y_moe_bf16 != X);
+        const bool fuse_zero = (!write_out_slots) && (Y_moe_bf16 != X);
         quant_bf16_to_nvfp4_vec2_zero_kernel<<<(x_g16 + 31) / 32, 256, 0, stream>>>(
             X, ws.x_q4_hi, ws.x_s1_hi, fuse_zero ? Y_moe_bf16 : nullptr, T, H);
 
@@ -4749,7 +5190,7 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
                 ws.m_q4_hi, ws.m_s1_hi, max_tiles, H, I, stream, swizzle_l2);
         }
 
-        if (!fuse_zero) {
+        if (!write_out_slots && !fuse_zero) {
             cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
         }
 
@@ -4761,30 +5202,15 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
             return !(v[0] == '0' && v[1] == '\0') &&
                    !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
         }();
-        if (use_down_l1) {
-            launch_moe_nvfp4_tc_down_bm128_1t_l1(
-                ws.m_q4_hi, ws.m_s1_hi,
-                Wd_q4, Wd_s1, Wd_s2,
-                active_exp, tok_offsets, tok_ids, tok_weights,
-                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2);
-        } else if (use_down_m3) {
-            launch_moe_nvfp4_tc_down_bm128_1t_m3(
-                ws.m_q4_hi, ws.m_s1_hi,
-                Wd_q4, Wd_s1, Wd_s2,
-                active_exp, tok_offsets, tok_ids, tok_weights,
-                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2);
-        } else if (use_down_h2) {
-            launch_moe_nvfp4_tc_down_bm128_1t_coal_h2(
-                ws.m_q4_hi, ws.m_s1_hi,
-                Wd_q4, Wd_s1, Wd_s2,
-                active_exp, tok_offsets, tok_ids, tok_weights,
-                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2);
+        if (can_stripe) {
+            for (int h_beg = 0; h_beg < H; h_beg += env_h_stripe) {
+                run_down(use_down_l1, use_down_m3, use_down_h2, h_beg, env_h_stripe);
+                launch_moe_deterministic_reduce_stripe_bf16(
+                    Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, K_reduce, H, h_beg, env_h_stripe, stream);
+            }
+            if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = true;
         } else {
-            launch_moe_nvfp4_tc_down_bm128_1t_coal(
-                ws.m_q4_hi, ws.m_s1_hi,
-                Wd_q4, Wd_s1, Wd_s2,
-                active_exp, tok_offsets, tok_ids, tok_weights,
-                ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2);
+            run_down(use_down_l1, use_down_m3, use_down_h2, 0, 0);
         }
         return;
     }
@@ -4801,13 +5227,20 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
         active_exp, tok_offsets, tok_ids, ws.tiles, ws.d_n_tiles,
         ws.m_q4_hi, ws.m_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 
-    cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
+    if (!write_out_slots) {
+        cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
+    }
 
-    launch_moe_nvfp4_tc_down_bm128_1t_coal(
-        ws.m_q4_hi, ws.m_s1_hi,
-        Wd_q4, Wd_s1, Wd_s2,
-        active_exp, tok_offsets, tok_ids, tok_weights,
-        ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2);
+    if (can_stripe) {
+        for (int h_beg = 0; h_beg < H; h_beg += env_h_stripe) {
+            run_down(false, false, false, h_beg, env_h_stripe);
+            launch_moe_deterministic_reduce_stripe_bf16(
+                Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, K_reduce, H, h_beg, env_h_stripe, stream);
+        }
+        if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = true;
+    } else {
+        run_down(false, false, false, 0, 0);
+    }
 }
 
 } // namespace optc::kernels

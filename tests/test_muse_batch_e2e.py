@@ -1272,7 +1272,87 @@ def run_e2e_tests(
                 f"spec_policy_b={tel_final.get('spec_policy_b')})",
                 flush=True,
             )
-            print("[ALL 8 E2E CHECKS PASSED] py_muse_batch_e2e 100% GREEN!", flush=True)
+
+            # -----------------------------------------------------------------
+            # Check 8b: Pure-Prefill (NO Decoder Active) CoW Opening Ramp Prefix Sharing
+            # -----------------------------------------------------------------
+            # Sends 3 concurrent prompts sharing a ~620-tok prefix + ~650-tok unique endings
+            # (total >1250 tok, <server_max_ctx) with NO decoder active (`active_decode_slots == 0`),
+            # followed by a 2nd concurrent wave of 3 with the same shared prefix and fresh unique endings.
+            # Using 3 prompts per wave guarantees >=2 enter batch mode even if 1 races into solo on the
+            # fast synthetic mini model.
+            ramp_unit = "Pure prefill opening ramp shared prefix verification stream zeta eta iota. "
+            ramp_tpu, ramp_ovh = calibrate_prompt_unit(port, ramp_unit)
+            ramp_prefix_reps = max(1, int((620.0 - ramp_ovh) / ramp_tpu) + 1)
+            ramp_suffix_reps = max(1, int(650.0 / ramp_tpu) + 1)
+            ramp_prefix = ramp_unit * ramp_prefix_reps
+            ramp_pair1 = [
+                ramp_prefix + ("Unique branch alpha canyon quartz lantern river timber falcon prism crest. " * ramp_suffix_reps),
+                ramp_prefix + ("Unique branch bravo harbor cedar compass valley marble osprey beacon ridge. " * ramp_suffix_reps),
+                ramp_prefix + ("Unique branch echo glacier basalt beacon orchard copper kestrel summit vale. " * ramp_suffix_reps),
+            ]
+            ramp_pair2 = [
+                ramp_prefix + ("Unique branch charlie summit velvet prism canyon copper heron anvil slope. " * ramp_suffix_reps),
+                ramp_prefix + ("Unique branch delta meadow cobalt anchor forest silver badger ember trail. " * ramp_suffix_reps),
+                ramp_prefix + ("Unique branch foxtrot tundra jasper compass willow bronze osprey ridge cove. " * ramp_suffix_reps),
+            ]
+
+            def _run_pair_with_usage(pair_prompts: list[str]) -> list[dict[str, Any]]:
+                bar = threading.Barrier(len(pair_prompts))
+                out_map: dict[int, tuple[int, str, dict[str, Any]]] = {}
+
+                def _w(idx: int) -> None:
+                    out_map[idx] = chat_completion_sync(
+                        port,
+                        pair_prompts[idx],
+                        max_tokens=8,
+                        temperature=0.0,
+                        ready_barrier=bar,
+                    )
+
+                ths = [threading.Thread(target=_w, args=(i,)) for i in range(len(pair_prompts))]
+                for t in ths:
+                    t.start()
+                for t in ths:
+                    t.join(timeout=120.0)
+                    assert not t.is_alive(), "Check 8b pure-prefill CoW worker timed out"
+                datas: list[dict[str, Any]] = []
+                for i in range(len(pair_prompts)):
+                    st_i, txt_i, d_i = out_map[i]
+                    assert st_i == 200 and len(txt_i) > 0, (
+                        f"Check 8b prompt[{i}] failed HTTP {st_i}: {d_i}"
+                    )
+                    datas.append(d_i)
+                return datas
+
+            wait_for_idle_telemetry(port)
+            ramp_d1 = _run_pair_with_usage(ramp_pair1)
+            wait_for_idle_telemetry(port)
+            ramp_d2 = _run_pair_with_usage(ramp_pair2)
+            tel_c8b = wait_for_idle_telemetry(port)
+            assert tel_c8b.get("kv_pages_used", -1) == 0, f"Check 8b KV page leak: {tel_c8b}"
+
+            ramp_p1_ptoks = [extract_usage_tokens(d)[0] for d in ramp_d1]
+            ramp_p1_cached = [extract_usage_tokens(d)[2] for d in ramp_d1]
+            ramp_p2_cached = [extract_usage_tokens(d)[2] for d in ramp_d2]
+            assert min(ramp_p1_ptoks) >= 1024, (
+                f"Check 8b Wave 1 prompts too short to test ramp vs >1024 jump: {ramp_p1_ptoks}"
+            )
+            assert max(ramp_p1_cached) == 0, (
+                f"Check 8b Wave 1 expected cold cached_tokens == 0, got: {ramp_p1_cached}"
+            )
+            ramp_p2_hits = sum(1 for c in ramp_p2_cached if c >= 512)
+            assert ramp_p2_hits >= 2, (
+                f"Check 8b Wave 2 expected >=2 pure-prefill CoW ramp hits (cached_tokens >= 512), "
+                f"got: {ramp_p2_cached} (wave1_ptoks={ramp_p1_ptoks})"
+            )
+            print(
+                f"  [PASS 8b] Pure-prefill CoW opening ramp (no active decoder: "
+                f"wave1_ptoks={ramp_p1_ptoks}, wave1_cached={ramp_p1_cached}, "
+                f"wave2_cached={ramp_p2_cached} ({ramp_p2_hits}/3 >= 512), kv_pages_used={tel_c8b.get('kv_pages_used')})",
+                flush=True,
+            )
+            print("[ALL 8+8b E2E CHECKS PASSED] py_muse_batch_e2e 100% GREEN!", flush=True)
         except Exception:
             print("[E2E FAIL] Last phylotic-server output lines:", file=sys.stderr)
             for line in log_tail:

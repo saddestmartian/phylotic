@@ -33,7 +33,7 @@ namespace optc::kernels::nemo_batch {
 // ============================================================================
 static constexpr int      kNemoBatchMaxSlots                 = 64;
 static constexpr int      kNemoBatchMaxSubTensors            = 4;
-static constexpr int      kNemoBatchMaxTokBudget             = 512;
+static constexpr int      kNemoBatchMaxTokBudget             = 2048;
 static constexpr int      kNemoBatchKvPageTokens             = 512;
 static constexpr int      kNemoBatchGdpDk                    = 128;
 static constexpr int      kNemoBatchGdpDv                    = 64;

@@ -177,6 +177,7 @@ struct BatchCowSwaEntry {
     uint64_t         block_hash = 0;
     int32_t          seq_len    = 0;
     uint64_t         lru_tick   = 0;
+    uint32_t         hit_count  = 0;
     PinnedHostBuffer swa_bytes;
 };
 
@@ -4435,6 +4436,7 @@ public:
                 err_out = std::string("batch_admit_slot: pinned SWA H2D restore failed: ") + cudaGetErrorString(ce);
                 return false;
             }
+            note_cow_swa_hit_locked(last_hit_hash);
         }
 
         // Resolve per-slot sampling params honoring `init.has_*` flags (falling back to exact `cfg_.default_*`
@@ -4891,35 +4893,40 @@ public:
 
             if (op.is_prefill) {
                 res.prefill_tokens_processed += op.n_tokens;
-                // Register newly completed full 512-token prompt blocks (< prompt_n) into CoW prefix cache
-                // ONLY when an exact SWA boundary snapshot exists/is captured (zero orphan Global CoW blocks!).
+                // Register newly completed full 512-token prompt blocks (< prompt_n) into CoW prefix cache,
+                // capturing SWA boundary snapshots every 512 tok up to 4096 and every 4096 tok thereafter.
                 if (n_global_ > 0 && global_kv_pool_.is_valid() && !sl.prompt_tokens.empty()) {
                     const int32_t max_reg_blocks = (sl.prompt_n > 1) ? ((sl.prompt_n - 1) / kKvPageTokens) : 0;
                     const int32_t done_blocks    = std::min(max_reg_blocks, new_pos / kKvPageTokens);
                     if (done_blocks > sl.hashed_blocks) {
                         const auto bt = global_kv_pool_.slot_block_table_copy(op.slot_id);
                         uint64_t h    = sl.last_block_hash;
+                        int32_t  new_hashed_blocks = sl.hashed_blocks;
+                        uint64_t new_last_hash     = sl.last_block_hash;
                         for (int32_t b = sl.hashed_blocks; b < done_blocks; ++b) {
                             const int32_t* blk_toks =
                                 sl.prompt_tokens.data() + static_cast<size_t>(b) * static_cast<size_t>(kKvPageTokens);
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                bool swa_ready = (n_swa_ <= 0);
-                                if (!swa_ready && new_pos == blk_end) {
-                                    swa_ready = (lookup_cow_swa_entry_locked(h, blk_end) != nullptr) ||
-                                                capture_cow_swa_entry_locked(op.slot_id, h, blk_end);
+                                // Capture SWA snapshots every 512 tok up to 4096, then every 4096 tok
+                                // while still registering all intermediate 512-tok Global KV prefix blocks
+                                // so long suffixes never stall on redundant D2H copies or self-evict shared prompts.
+                                const bool want_swa = (blk_end <= 4096) || ((blk_end % 4096) == 0);
+                                if (n_swa_ > 0 && want_swa && new_pos == blk_end &&
+                                    lookup_cow_swa_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_swa_entry_locked(op.slot_id, h, blk_end);
                                 }
-                                if (swa_ready) {
-                                    if (global_kv_pool_.register_prefix_block(
-                                            bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
-                                        sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
-                                    }
+                                if (global_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
                                 }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
                             }
                         }
-                        sl.hashed_blocks   = done_blocks;
-                        sl.last_block_hash = h;
+                        sl.hashed_blocks   = new_hashed_blocks;
+                        sl.last_block_hash = new_last_hash;
                         if (sl.hashed_blocks >= max_reg_blocks) {
                             sl.prompt_tokens.clear();
                             sl.prompt_tokens.shrink_to_fit();
@@ -8804,6 +8811,13 @@ private:
         return &it->second;
     }
 
+    void note_cow_swa_hit_locked(uint64_t block_hash) noexcept {
+        auto it = batch_cow_swa_cache_.find(block_hash);
+        if (it == batch_cow_swa_cache_.end()) return;
+        ++it->second.hit_count;
+        it->second.lru_tick = ++batch_cow_swa_tick_;
+    }
+
     void recycle_all_cow_swa_cache_locked() noexcept {
         for (auto& kv : batch_cow_swa_cache_) {
             if (kv.second.swa_bytes.ptr != nullptr &&
@@ -8849,7 +8863,13 @@ private:
                    (batch_cow_swa_bytes_ + target_swa_slot_bytes_) > max_cow_swa_bytes_) {
                 auto lru_it = batch_cow_swa_cache_.begin();
                 for (auto it = batch_cow_swa_cache_.begin(); it != batch_cow_swa_cache_.end(); ++it) {
-                    if (it->second.lru_tick < lru_it->second.lru_tick) lru_it = it;
+                    const bool it_unhit  = (it->second.hit_count == 0u);
+                    const bool lru_unhit = (lru_it->second.hit_count == 0u);
+                    if (it_unhit != lru_unhit) {
+                        if (it_unhit) lru_it = it;
+                    } else if (it->second.lru_tick < lru_it->second.lru_tick) {
+                        lru_it = it;
+                    }
                 }
                 batch_cow_swa_bytes_ -= std::min(batch_cow_swa_bytes_, lru_it->second.swa_bytes.bytes);
                 if (lru_it->second.swa_bytes.ptr != nullptr &&
@@ -9297,7 +9317,9 @@ private:
         batch_caps_.vram_budget_bytes            = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch     = arena_ ? arena_->used_bytes() : 0ULL;
         batch_caps_.dynamic_vram_budget_bytes    = force_malloc_fallback ? 0ULL : avail_dynamic;
-        batch_caps_.recommended_b_tok              = std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_);
+        const int batch_pf_cap                     = std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_);
+        batch_caps_.recommended_b_tok              = std::min(512, batch_pf_cap);
+        batch_caps_.max_prefill_b_tok              = batch_pf_cap;
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = has_drafter_;
         batch_caps_.max_context_per_slot           = max_ctx_;
@@ -9306,11 +9328,12 @@ private:
 
         batch_ready_ = batch_enabled;
         printf("[OPTC-SERVER] Muse Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "swa_slab=%.1f MiB/slot, glob_page=%.2f MiB, cow_swa_cap=%zu MiB, 0 MiB idle)\n",
+               "swa_slab=%.1f MiB/slot, glob_page=%.2f MiB, b_tok=%d/%d, cow_swa_cap=%zu MiB, 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(target_swa_slot_bytes_) / (1024.0 * 1024.0),
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
+               batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                max_cow_swa_bytes_ >> 20);
     }
 
