@@ -26,6 +26,7 @@ set(PHYLOTIC_NANO_SOURCES
     src/runners/nemochonk_runner.cpp
     src/runners/nemochonk_ops_kernels.cu
     src/runners/nemochonk_gemm_kernels.cu
+    src/runners/nemochonk_batch_kernels.cu
 )
 
 set(PHYLOTIC_FLASH_NEXT_SOURCES

@@ -822,6 +822,44 @@ public:
         }
     }
 
+    // Minimum VMM bytes currently pinned by active (non-evictable) pages (0 when VMM is inactive or idle).
+    size_t pinned_active_vmm_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active()) {
+            return 0ULL;
+        }
+        int32_t highest_active = -1;
+        for (int32_t p = static_cast<int32_t>(total_pages_) - 1; p >= 0; --p) {
+            if (pages_[static_cast<size_t>(p)].state == PageState::kActive) {
+                highest_active = p;
+                break;
+            }
+        }
+        if (highest_active < 0) return 0ULL;
+        const size_t raw_bytes = (static_cast<size_t>(highest_active) + 1ULL) * page_stride_bytes_;
+        const size_t gran = arena_.granularity_bytes();
+        return (gran > 0ULL) ? paged_kv_align_up_any(raw_bytes, gran) : raw_bytes;
+    }
+
+    // Returns true if trimming unused trailing VMM segments would reclaim at least one VMM segment.
+    bool has_trimmable_vmm_tail() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active()) {
+            return false;
+        }
+        int32_t highest_used = -1;
+        for (int32_t p = static_cast<int32_t>(total_pages_) - 1; p >= 0; --p) {
+            if (pages_[static_cast<size_t>(p)].state != PageState::kFree) {
+                highest_used = p;
+                break;
+            }
+        }
+        const size_t keep_bytes = (highest_used < 0)
+            ? 0ULL
+            : (static_cast<size_t>(highest_used) + 1ULL) * page_stride_bytes_;
+        return arena_.has_trimmable_segments(keep_bytes);
+    }
+
     // Optional shrink: trims trailing uncommitted/unused VMM segments above highest active/cached page.
     // Caller MUST synchronize all GPU streams touching this pool before calling!
     bool trim_unused_vmm_tail() {
@@ -1428,6 +1466,32 @@ public:
             slab_in_use_[static_cast<size_t>(slab_idx)] = false;
             free_slabs_.push(slab_idx);
         }
+    }
+
+    // Live physically committed dynamic slab bytes (noexcept, thread-safe).
+    size_t committed_bytes() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire)) return 0ULL;
+        return arena_.committed_bytes();
+    }
+
+    // Returns true if trimming trailing unused dynamic slabs would reclaim at least one VMM segment.
+    bool has_trimmable_tail() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!valid_.load(std::memory_order_acquire) || !arena_.is_vmm_active() || dynamic_slab_count_ == 0) {
+            return false;
+        }
+        int highest_used = -1;
+        for (int i = dynamic_slab_count_ - 1; i >= 0; --i) {
+            if (slab_in_use_[static_cast<size_t>(i)]) {
+                highest_used = i;
+                break;
+            }
+        }
+        const size_t keep_bytes = (highest_used < 0)
+            ? 0ULL
+            : (static_cast<size_t>(highest_used) + 1ULL) * slot_stride_bytes_;
+        return arena_.has_trimmable_segments(keep_bytes);
     }
 
     // Releases trailing unused physical VMM segments (caller MUST synchronize GPU streams first!).

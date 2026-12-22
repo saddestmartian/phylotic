@@ -196,6 +196,11 @@ struct BatchCapabilities {
     size_t fixed_state_bytes_per_slot   = 0;
     size_t vram_budget_bytes            = 0;
     size_t vram_weights_and_scratch     = 0;
+    // Elastic shared dynamic VRAM budget (0 = legacy fixed `total_kv_pages`).
+    // When > 0, `LazySlotStateSlab` (`max(0, active_slots - 1)` dynamic slabs; Slot[0] aliases solo)
+    // and `VmmPagedBlockPool` dynamically share this budget so low concurrency gets maximum KV pages
+    // while high concurrency smoothly scales up to `max_slots_configured` without OOM or HTTP 500!
+    size_t dynamic_vram_budget_bytes    = 0;
     int    recommended_b_tok            = 512;
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;
@@ -357,6 +362,12 @@ public:
         (void)surviving_slot;
         return false;
     }
+    // Live physical VMM bytes currently committed in dynamic per-slot state slabs (incl. pinned holes).
+    // Used by BatchScheduler to size elastic KV ceilings against real committed slab memory.
+    virtual size_t batch_committed_slab_bytes() const noexcept { return 0; }
+    // Minimum physical VMM bytes currently pinned by active (non-evictable) KV pages.
+    // Prevents new dynamic slab commits from colliding with pinned high-index KV pages.
+    virtual size_t batch_pinned_kv_bytes() const noexcept { return 0; }
 };
 
 // RAII guard ensuring any background warmup thread is always cleanly stopped on scope exit (P2-3).
