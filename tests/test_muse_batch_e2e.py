@@ -3,15 +3,15 @@
 
 Launches `phylotic-server` on an ephemeral localhost port (`--max-slots 16`) using either:
   - A user-supplied trained `.jane` checkpoint via `--model <path>` (strict parity mode:
-    enforces 8/8 `c=1 == c=8` bit-exact parity, strict `Req1_exact`/`Req2_exact` promotion,
-    and strict CoW `c=1 == concurrent` parity), OR
+    enforces 8/8 `c=1 == c=8` and `c=8` Run1 == Run2 bit-exact parity, strict
+    `Req1_exact`/`Req2_exact` promotion, and strict CoW `c=1 == concurrent` parity), OR
   - A temporary deterministic 4-layer `muse_mini.jane` fixture generated via
     `tools/gen_mini_muse_jane.py` (default CI mode: enforces 8/8 HTTP 200, 8/8 non-empty,
     8/8 Token-0/first-char prefix parity vs `c=1` across repeated `c=8` runs, >=1 full
     exact match vs `c=1` under synthetic random-weight near-tie policy matching
     `phylotic_smoke_muse_mini_dflash2_gpu`, lossless `c=1 -> c=2` promotion & demotion to
     idle, CoW >512-tok shared-prefix 3/3 clean concurrent completion + idle `kv_pages_used == 0`,
-    and mid-flight TCP abort cancel with 0 leaked KV pages).
+    mid-flight TCP abort cancel with 0 leaked KV pages, plus regression Checks 5-8).
 
 Verifies end-to-end through real `OptcHttpServer` + `BatchScheduler` + `DenseHybridRunner`:
   1. Capabilities contract (`/v1/models` `capabilities.limits.supports_continuous_batching == true`).
@@ -22,6 +22,15 @@ Verifies end-to-end through real `OptcHttpServer` + `BatchScheduler` + `DenseHyb
   4. CoW `>512`-tok shared-prefix concurrent parity (`3/3` strict with `--model`; `3/3` HTTP 200
      + non-empty + clean idle `kv_pages_used == 0` on `muse_mini`) + mid-flight client TCP abort
      cancel returning cleanly with `active_slots == 0`, `kv_pages_used == 0` (0 leaks).
+  5. Batch `stop` string exact parity (`c=4` streaming & non-streaming mid-token/cross-token stops:
+     zero leaked stop/partial prefix, preserved pre-stop text, `finish_reason == "stop"`).
+  6. Lossless `c=1 -> c=2` promotion with 16-char non-matching `stop` (`pending_stop_text` handoff:
+     zero missing 15-byte gap in streamed Req1 output).
+  7. Context limit clamp in batch mode (`max_tokens=8192` near `max_ctx` across 3 concurrent slots:
+     all 3 return HTTP 200 with `finish_reason == "length"`, zero HTTP 500/OOB errors).
+  8. CoW prefix sharing (`cached_tokens >= 512`) while another slot is actively decoding (512-boundary
+     chunked prefill alignment) + post-idle telemetry (`batch_mode == "idle"`, `active_slots == 0`,
+     `kv_pages_used == 0`, `spec_policy_b == 1`).
 """
 from __future__ import annotations
 
@@ -56,6 +65,27 @@ def first_diff_index(a: str, b: str) -> int:
     return lim if len(a) != len(b) else -1
 
 
+def longest_common_prefix(strings: list[str]) -> str:
+    if not strings:
+        return ""
+    prefix = strings[0]
+    for s in strings[1:]:
+        d = first_diff_index(prefix, s)
+        if d >= 0:
+            prefix = prefix[:d]
+    return prefix
+
+
+def extract_usage_tokens(data: dict[str, Any]) -> tuple[int, int, int]:
+    """Returns `(prompt_tokens, completion_tokens, cached_tokens)` from OpenAI JSON `usage`."""
+    usage = data.get("usage") or {}
+    ptoks = int(usage.get("prompt_tokens") or 0)
+    ctoks = int(usage.get("completion_tokens") or 0)
+    details = usage.get("prompt_tokens_details") or {}
+    cached = int(details.get("cached_tokens") or 0)
+    return ptoks, ctoks, cached
+
+
 def http_get_json(port: int, path: str, timeout: float = 10.0) -> tuple[int, dict[str, Any]]:
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
@@ -73,19 +103,21 @@ def chat_completion_sync(
     *,
     max_tokens: int = 16,
     temperature: float = 0.0,
+    stop: list[str] | None = None,
     timeout: float = 120.0,
     ready_barrier: threading.Barrier | None = None,
 ) -> tuple[int, str, dict[str, Any]]:
-    payload = json.dumps(
-        {
-            "model": "muse",
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": False,
-            "enable_thinking": False,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-    ).encode("utf-8")
+    body_obj: dict[str, Any] = {
+        "model": "muse",
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": False,
+        "enable_thinking": False,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if stop is not None:
+        body_obj["stop"] = stop
+    payload = json.dumps(body_obj).encode("utf-8")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         if ready_barrier is not None:
@@ -122,24 +154,33 @@ def chat_completion_sse(
     *,
     max_tokens: int = 48,
     temperature: float = 0.0,
+    stop: list[str] | None = None,
     on_first_delta: threading.Event | None = None,
+    ready_barrier: threading.Barrier | None = None,
+    meta_out: dict[str, Any] | None = None,
     timeout: float = 120.0,
 ) -> tuple[int, str, int]:
     """Streams OpenAI SSE chunks, setting `on_first_delta` on the very first content token."""
-    payload = json.dumps(
-        {
-            "model": "muse",
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "stream": True,
-            "enable_thinking": False,
-            "messages": [{"role": "user", "content": prompt}],
-        }
-    ).encode("utf-8")
+    body_obj: dict[str, Any] = {
+        "model": "muse",
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "stream": True,
+        "enable_thinking": False,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if stop is not None:
+        body_obj["stop"] = stop
+    payload = json.dumps(body_obj).encode("utf-8")
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     pieces: list[str] = []
     n_chunks = 0
+    finish_reason: str | None = None
+    last_usage: dict[str, Any] = {}
     try:
+        if ready_barrier is not None:
+            conn.connect()
+            ready_barrier.wait(timeout=15.0)
         conn.request(
             "POST",
             "/v1/chat/completions",
@@ -168,8 +209,13 @@ def chat_completion_sse(
             if data_str == "[DONE]":
                 break
             obj = json.loads(data_str)
+            if isinstance(obj.get("usage"), dict):
+                last_usage = obj["usage"]
             choices = obj.get("choices") or []
             if choices:
+                fr = choices[0].get("finish_reason")
+                if fr is not None:
+                    finish_reason = fr
                 delta = choices[0].get("delta") or {}
                 reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
                 content = delta.get("content") or ""
@@ -179,6 +225,9 @@ def chat_completion_sse(
                     n_chunks += 1
                     if on_first_delta is not None and not on_first_delta.is_set():
                         on_first_delta.set()
+        if meta_out is not None:
+            meta_out["finish_reason"] = finish_reason
+            meta_out["usage"] = last_usage
         return status, "".join(pieces), n_chunks
     finally:
         if on_first_delta is not None and not on_first_delta.is_set():
@@ -260,6 +309,34 @@ def run_concurrent_batch(
             assert len(txt) > 0, f"Concurrent batch prompt[{idx}] returned empty output"
             outputs[idx] = txt
     return outputs
+
+
+def calibrate_prompt_unit(port: int, unit: str) -> tuple[float, float]:
+    """Measures `(toks_per_unit, overhead_tokens)` on the live server tokenizer."""
+    st10, _, d10 = chat_completion_sync(port, unit * 10, max_tokens=1, temperature=0.0)
+    assert st10 == 200, f"Calibration probe 10x failed HTTP {st10}"
+    st20, _, d20 = chat_completion_sync(port, unit * 20, max_tokens=1, temperature=0.0)
+    assert st20 == 200, f"Calibration probe 20x failed HTTP {st20}"
+    p10, _, _ = extract_usage_tokens(d10)
+    p20, _, _ = extract_usage_tokens(d20)
+    assert p20 > p10 > 0, f"Unexpected tokenizer calibration counts: p10={p10}, p20={p20}"
+    toks_per_unit = (p20 - p10) / 10.0
+    overhead = p10 - 10.0 * toks_per_unit
+    wait_for_idle_telemetry(port)
+    return toks_per_unit, overhead
+
+
+def pick_stop_substring(common: str, start_idx: int, length: int) -> tuple[str, str]:
+    """Picks a real substring of `common` whose first occurrence leaves >=3 chars of pre-stop text."""
+    for pos in range(start_idx, len(common) - length + 1):
+        cand = common[pos : pos + length]
+        first_pos = common.find(cand)
+        if first_pos >= 3:
+            return cand, common[:first_pos]
+    cand = common[3 : 3 + length]
+    first_pos = common.find(cand)
+    assert first_pos >= 1, f"Could not select non-trivial stop substring from {common!r}"
+    return cand, common[:first_pos]
 
 
 def wait_for_idle_telemetry(port: int, timeout_s: float = 5.0) -> dict[str, Any]:
@@ -365,6 +442,7 @@ def run_e2e_tests(
 ) -> None:
     strict_real_model = model_override is not None
     mode_label = "strict-real-model" if strict_real_model else "synthetic-muse-mini"
+    server_max_ctx = 4096 if strict_real_model else 2048
 
     with tempfile.TemporaryDirectory(prefix="phylotic_muse_batch_e2e_") as td:
         tmp_dir = Path(td)
@@ -381,12 +459,13 @@ def run_e2e_tests(
             model_path,
             tokenizer_path,
             max_slots=16,
-            max_ctx=4096 if strict_real_model else 2048,
+            max_ctx=server_max_ctx,
             startup_timeout_s=120.0 if strict_real_model else 30.0,
         )
         try:
             print(
-                f"[E2E] phylotic-server listening on 127.0.0.1:{port} (mode={mode_label})",
+                f"[E2E] phylotic-server listening on 127.0.0.1:{port} "
+                f"(mode={mode_label}, max_ctx={server_max_ctx})",
                 flush=True,
             )
 
@@ -408,7 +487,7 @@ def run_e2e_tests(
                 f"Expected effective_max_slots >= 8, got: {limits}"
             )
             print(
-                f"  [PASS 1/4] /v1/models capabilities.limits.supports_continuous_batching=true "
+                f"  [PASS 1/8] /v1/models capabilities.limits.supports_continuous_batching=true "
                 f"(effective_max_slots={limits.get('effective_max_slots')})",
                 flush=True,
             )
@@ -487,7 +566,7 @@ def run_e2e_tests(
                     + "\n".join(diag_lines)
                 )
                 print(
-                    "  [PASS 2/4] Strict greedy parity (c=1 == c=8: 8/8 BIT-EXACT; "
+                    "  [PASS 2/8] Strict greedy parity (c=1 == c=8: 8/8 BIT-EXACT; "
                     "c=8 Run1 == Run2: 8/8 BIT-EXACT)",
                     flush=True,
                 )
@@ -498,7 +577,7 @@ def run_e2e_tests(
                     + "\n".join(diag_lines)
                 )
                 print(
-                    f"  [PASS 2/4] Batched c=8 (8/8 HTTP 200, 8/8 Token-0/char-0 match vs c=1 on "
+                    f"  [PASS 2/8] Batched c=8 (8/8 HTTP 200, 8/8 Token-0/char-0 match vs c=1 on "
                     f"both runs; full exact run1={exact_matches_r1}/8, run2={exact_matches_r2}/8, "
                     f"run1==run2={det_matches}/8; synthetic random-weight muse_mini near-tie policy "
                     f"matching phylotic_smoke_muse_mini_dflash2_gpu)",
@@ -576,7 +655,7 @@ def run_e2e_tests(
             time.sleep(0.15)
             tel_idle = wait_for_idle_telemetry(port, timeout_s=5.0)
             print(
-                f"  [PASS 3/4] Lossless c=1->c=2 promotion (chunks={n_chunks1}, "
+                f"  [PASS 3/8] Lossless c=1->c=2 promotion (chunks={n_chunks1}, "
                 f"req1_exact={req1_exact}, req2_exact={req2_exact}) + demote->idle "
                 f"(batch_mode={tel_idle.get('batch_mode')}, "
                 f"active_slots={tel_idle.get('active_slots')}, "
@@ -691,19 +770,428 @@ def run_e2e_tests(
                         f"got={txt_s!r} ref={cow_refs[idx]!r}"
                     )
 
-            tel_final = wait_for_idle_telemetry(port, timeout_s=5.0)
+            tel_c4 = wait_for_idle_telemetry(port, timeout_s=5.0)
             h_code, h_json = http_get_json(port, "/health")
             assert h_code == 200 and h_json.get("status") == "ok", f"Post-cancel /health failed: {h_code}"
             print(
-                f"  [PASS 4/4] CoW >512-tok shared-prefix concurrent (3/3 HTTP 200, non-empty, "
+                f"  [PASS 4/8] CoW >512-tok shared-prefix concurrent (3/3 HTTP 200, non-empty, "
                 f"run1==run2={cow_det_matches}/3, char0_vs_c1={cow_char0_matches}/3, "
                 f"exact_vs_c1={cow_exact_matches}/3) + mid-flight TCP abort cancel -> 0 leaked pages "
-                f"(batch_mode={tel_final.get('batch_mode')}, "
-                f"active_slots={tel_final.get('active_slots')}, "
-                f"kv_pages_used={tel_final.get('kv_pages_used')})",
+                f"(batch_mode={tel_c4.get('batch_mode')}, "
+                f"active_slots={tel_c4.get('active_slots')}, "
+                f"kv_pages_used={tel_c4.get('kv_pages_used')})",
                 flush=True,
             )
-            print("[ALL 4 E2E CHECKS PASSED] py_muse_batch_e2e 100% GREEN!", flush=True)
+
+            # -----------------------------------------------------------------
+            # Check 5: Batch `stop` String Exact Parity (Finding #1)
+            # -----------------------------------------------------------------
+            never_stop = "__NEVER_MATCH_16"
+            stop_prompt = promo_p1
+            common_stop_base = ""
+            for cand_prompt in [promo_p1, *prompts_8]:
+                st_b1, base_c1, _ = chat_completion_sync(port, cand_prompt, max_tokens=24, temperature=0.0)
+                assert st_b1 == 200 and len(base_c1) > 0, f"Check 5 c=1 baseline failed: {st_b1}"
+                wait_for_idle_telemetry(port)
+                base_c4 = run_concurrent_batch(port, [cand_prompt] * 4, max_tokens=24, temperature=0.0)
+                wait_for_idle_telemetry(port)
+                lcp = longest_common_prefix([base_c1, *base_c4])
+                if len(lcp) >= 14:
+                    stop_prompt = cand_prompt
+                    common_stop_base = lcp
+                    break
+            assert len(common_stop_base) >= 14, (
+                f"Could not find >=14-char shared c=1/c=4 baseline for stop parity test"
+            )
+
+            stop_mid, expected_mid = pick_stop_substring(common_stop_base, 4, 3)
+            stop_cross, expected_cross = pick_stop_substring(common_stop_base, 7, 5)
+
+            # Solo c=1 stop references
+            st_sm, solo_mid, data_sm = chat_completion_sync(
+                port, stop_prompt, max_tokens=24, temperature=0.0, stop=[stop_mid, never_stop]
+            )
+            assert st_sm == 200, f"Solo stop_mid failed HTTP {st_sm}"
+            assert (data_sm.get("choices") or [{}])[0].get("finish_reason") == "stop", (
+                f"Solo stop_mid expected finish_reason='stop', got: {data_sm}"
+            )
+            assert solo_mid == expected_mid, (
+                f"Solo stop_mid mismatch: got={solo_mid!r} expected={expected_mid!r}"
+            )
+
+            st_sc, solo_cross, data_sc = chat_completion_sync(
+                port, stop_prompt, max_tokens=24, temperature=0.0, stop=[stop_cross, never_stop]
+            )
+            assert st_sc == 200, f"Solo stop_cross failed HTTP {st_sc}"
+            assert (data_sc.get("choices") or [{}])[0].get("finish_reason") == "stop", (
+                f"Solo stop_cross expected finish_reason='stop', got: {data_sc}"
+            )
+            assert solo_cross == expected_cross, (
+                f"Solo stop_cross mismatch: got={solo_cross!r} expected={expected_cross!r}"
+            )
+            wait_for_idle_telemetry(port)
+
+            # Concurrent c=4 batch: 2 non-streaming + 2 streaming across stop_mid & stop_cross
+            bar_stop = threading.Barrier(4)
+            stop_specs: list[tuple[str, str, str, bool]] = [
+                ("mid_sync", stop_mid, expected_mid, False),
+                ("mid_sse", stop_mid, expected_mid, True),
+                ("cross_sync", stop_cross, expected_cross, False),
+                ("cross_sse", stop_cross, expected_cross, True),
+            ]
+            stop_results: dict[str, tuple[int, str, str | None]] = {}
+
+            def _stop_worker(name: str, stop_tok: str, is_sse: bool) -> None:
+                stops = [stop_tok, never_stop]
+                if is_sse:
+                    meta: dict[str, Any] = {}
+                    st_w, txt_w, _ = chat_completion_sse(
+                        port,
+                        stop_prompt,
+                        max_tokens=24,
+                        temperature=0.0,
+                        stop=stops,
+                        ready_barrier=bar_stop,
+                        meta_out=meta,
+                    )
+                    stop_results[name] = (st_w, txt_w, meta.get("finish_reason"))
+                else:
+                    st_w, txt_w, data_w = chat_completion_sync(
+                        port,
+                        stop_prompt,
+                        max_tokens=24,
+                        temperature=0.0,
+                        stop=stops,
+                        ready_barrier=bar_stop,
+                    )
+                    fr_w = (data_w.get("choices") or [{}])[0].get("finish_reason")
+                    stop_results[name] = (st_w, txt_w, fr_w)
+
+            stop_threads = [
+                threading.Thread(target=_stop_worker, args=(name, stp, is_sse))
+                for name, stp, _, is_sse in stop_specs
+            ]
+            for t in stop_threads:
+                t.start()
+            for t in stop_threads:
+                t.join(timeout=120.0)
+                assert not t.is_alive(), "Check 5 stop worker timed out"
+
+            for name, stop_tok, exp_txt, _ in stop_specs:
+                st_w, txt_w, fr_w = stop_results[name]
+                assert st_w == 200, f"Check 5 worker {name} failed HTTP {st_w}"
+                assert fr_w == "stop", (
+                    f"Check 5 worker {name} expected finish_reason='stop', got {fr_w!r} (txt={txt_w!r})"
+                )
+                assert stop_tok not in txt_w, (
+                    f"Check 5 worker {name} leaked stop string {stop_tok!r} in {txt_w!r}"
+                )
+                assert txt_w == exp_txt, (
+                    f"Check 5 worker {name} pre-stop text corrupted/mismatched!\n"
+                    f"  stop    : {stop_tok!r}\n"
+                    f"  expected: {exp_txt!r}\n"
+                    f"  got     : {txt_w!r}"
+                )
+            wait_for_idle_telemetry(port)
+            print(
+                f"  [PASS 5/8] Batch stop string exact parity (c=4 sync+SSE, "
+                f"stop_mid={stop_mid!r} -> {len(expected_mid)}B, "
+                f"stop_cross={stop_cross!r} -> {len(expected_cross)}B, "
+                f"4/4 finish_reason='stop', 0 dropped/leaked bytes)",
+                flush=True,
+            )
+
+            # -----------------------------------------------------------------
+            # Check 6: c=1 -> c=2 Promotion with 16-Char Non-Matching Stop (Finding #2)
+            # -----------------------------------------------------------------
+            st_p6_ref, ref_stop_p1, data_p6_ref = chat_completion_sync(
+                port, promo_p1, max_tokens=64, temperature=0.0, stop=[never_stop]
+            )
+            assert st_p6_ref == 200 and len(ref_stop_p1) > 16, (
+                f"Check 6 solo ref failed: st={st_p6_ref} len={len(ref_stop_p1)}"
+            )
+            assert ref_stop_p1 == ref_p1, (
+                f"Solo non-matching stop dropped bytes: len(ref_stop)={len(ref_stop_p1)} "
+                f"vs len(ref)={len(ref_p1)}"
+            )
+            wait_for_idle_telemetry(port)
+
+            p6_first_delta = threading.Event()
+            p6_holder: dict[str, Any] = {}
+
+            def _p6_stream_req1() -> None:
+                meta: dict[str, Any] = {}
+                st_r1, txt_r1, n_ch1 = chat_completion_sse(
+                    port,
+                    promo_p1,
+                    max_tokens=64,
+                    temperature=0.0,
+                    stop=[never_stop],
+                    on_first_delta=p6_first_delta,
+                    meta_out=meta,
+                )
+                p6_holder["r1"] = (
+                    st_r1,
+                    txt_r1,
+                    n_ch1,
+                    meta.get("finish_reason"),
+                    meta.get("usage") or {},
+                )
+
+            def _p6_fire_req2() -> None:
+                # First delta only fires once solo's StopStringFilter has >15 bytes buffered,
+                # so solo is guaranteed holding 15 bytes in `stop_filter.pending` at promotion!
+                p6_first_delta.wait(timeout=10.0)
+                p6_holder["r2"] = chat_completion_sync(
+                    port, promo_p2, max_tokens=16, temperature=0.0
+                )
+
+            p6_t1 = threading.Thread(target=_p6_stream_req1)
+            p6_t2 = threading.Thread(target=_p6_fire_req2)
+            p6_t1.start()
+            p6_t2.start()
+            p6_t1.join(timeout=120.0)
+            p6_t2.join(timeout=120.0)
+            assert not p6_t1.is_alive() and not p6_t2.is_alive(), "Check 6 promotion threads timed out"
+
+            st6_1, got6_p1, n_ch6_1, fr6_1, usage6_1 = p6_holder["r1"]
+            st6_2, got6_p2, _ = p6_holder["r2"]
+            assert st6_1 == 200 and n_ch6_1 > 0, f"Check 6 promoted Req1 failed: st={st6_1} ch={n_ch6_1}"
+            assert st6_2 == 200 and len(got6_p2) > 0, f"Check 6 trigger Req2 failed: st={st6_2}"
+
+            exact6 = got6_p1 == ref_stop_p1
+            lcp6 = len(longest_common_prefix([got6_p1, ref_stop_p1]))
+            ct6 = int(usage6_1.get("completion_tokens") or 0)
+            if strict_real_model:
+                assert exact6, (
+                    f"Strict real-model Check 6 c=1->c=2 promotion with 16-char stop diverged "
+                    f"(len got={len(got6_p1)} vs expected={len(ref_stop_p1)}, diff@{lcp6}):\n"
+                    f"  expected: {ref_stop_p1!r}\n"
+                    f"  got     : {got6_p1!r}"
+                )
+            else:
+                assert lcp6 >= 16, (
+                    f"Check 6 promoted Req1 prefix diverged too early (lcp={lcp6} < 16):\n"
+                    f"  expected: {ref_stop_p1!r}\n"
+                    f"  got     : {got6_p1!r}"
+                )
+                if not exact6:
+                    # Exact Finding #2 failure signature: solo dropped 15 bytes held in stop_filter.pending
+                    for gap in (14, 15, 16):
+                        if lcp6 + gap + 12 <= len(ref_stop_p1) and lcp6 + 12 <= len(got6_p1):
+                            assert got6_p1[lcp6 : lcp6 + 12] != ref_stop_p1[lcp6 + gap : lcp6 + gap + 12], (
+                                f"Check 6 detected {gap}-byte deletion splice at byte {lcp6} "
+                                f"(dropped solo stop_filter.pending!):\n"
+                                f"  expected: {ref_stop_p1[lcp6 : lcp6 + gap + 16]!r}\n"
+                                f"  got     : {got6_p1[lcp6 : lcp6 + 16]!r}"
+                            )
+                assert ct6 >= 60 or len(got6_p1) >= len(ref_stop_p1) - 32, (
+                    f"Check 6 promoted Req1 truncated unexpectedly "
+                    f"(ct={ct6}, len got={len(got6_p1)} vs ref={len(ref_stop_p1)})"
+                )
+                assert fr6_1 == "length", (
+                    f"Check 6 promoted Req1 expected finish_reason='length', got {fr6_1!r}"
+                )
+
+            time.sleep(0.15)
+            tel_p6 = wait_for_idle_telemetry(port, timeout_s=5.0)
+            assert tel_p6.get("kv_pages_used", -1) == 0, f"Check 6 KV page leak: {tel_p6}"
+            print(
+                f"  [PASS 6/8] c=1->c=2 promotion with 16-char stop ('{never_stop}') "
+                f"(exact={exact6}, lcp={lcp6}, bytes={len(got6_p1)}/{len(ref_stop_p1)}, "
+                f"ct={ct6}, chunks={n_ch6_1}, finish_reason={fr6_1!r}, "
+                f"kv_pages_used={tel_p6.get('kv_pages_used')})",
+                flush=True,
+            )
+
+            # -----------------------------------------------------------------
+            # Check 7: Context Limit Clamp in Batch Mode (Finding #3)
+            # -----------------------------------------------------------------
+            cal_unit = "Context limit clamp test sentence alpha beta gamma delta epsilon. "
+            toks_per_unit, overhead_toks = calibrate_prompt_unit(port, cal_unit)
+
+            # Target ~16 tokens below server_max_ctx so all 3 slots clamp cleanly at max_ctx
+            # in ~16 decode steps without risking prompt > max_ctx or random synthetic EOS.
+            ctx_reps = max(1, int((server_max_ctx - 24 - overhead_toks) / toks_per_unit))
+            st_probe, _, d_probe = chat_completion_sync(
+                port, (cal_unit * ctx_reps) + " S0.", max_tokens=1, temperature=0.0
+            )
+            assert st_probe == 200, f"Check 7 calibration probe failed HTTP {st_probe}: {d_probe}"
+            pt_probe, _, _ = extract_usage_tokens(d_probe)
+            if pt_probe > server_max_ctx - 8 and ctx_reps > 1:
+                ctx_reps -= 1
+            elif pt_probe < server_max_ctx - 28:
+                ctx_reps += max(0, int((server_max_ctx - 18 - pt_probe) / toks_per_unit))
+            wait_for_idle_telemetry(port)
+
+            ctx_prompts = [
+                (cal_unit * ctx_reps) + f" S{i}."
+                for i in range(3)
+            ]
+
+            bar_ctx = threading.Barrier(3)
+            ctx_results: dict[int, tuple[int, str, dict[str, Any]]] = {}
+
+            def _ctx_worker(idx: int) -> None:
+                ctx_results[idx] = chat_completion_sync(
+                    port,
+                    ctx_prompts[idx],
+                    max_tokens=8192,
+                    temperature=0.0,
+                    ready_barrier=bar_ctx,
+                )
+
+            ctx_threads = [threading.Thread(target=_ctx_worker, args=(i,)) for i in range(3)]
+            for t in ctx_threads:
+                t.start()
+            for t in ctx_threads:
+                t.join(timeout=120.0)
+                assert not t.is_alive(), "Check 7 context-clamp worker timed out"
+
+            ctx_summary: list[str] = []
+            for idx in range(3):
+                st_c, txt_c, data_c = ctx_results[idx]
+                assert st_c == 200, (
+                    f"Check 7 slot[{idx}] expected HTTP 200 clamp, got HTTP {st_c}: {data_c}"
+                )
+                fr_c = (data_c.get("choices") or [{}])[0].get("finish_reason")
+                pt_c, ct_c, _ = extract_usage_tokens(data_c)
+                assert fr_c == "length", (
+                    f"Check 7 slot[{idx}] expected finish_reason='length', got {fr_c!r} "
+                    f"(prompt={pt_c}, comp={ct_c}, max_ctx={server_max_ctx})"
+                )
+                assert len(txt_c) > 0 and ct_c > 0, (
+                    f"Check 7 slot[{idx}] generated 0 tokens (prompt={pt_c}, comp={ct_c})"
+                )
+                assert pt_c + ct_c <= server_max_ctx, (
+                    f"Check 7 slot[{idx}] exceeded max_ctx: {pt_c}+{ct_c} > {server_max_ctx}"
+                )
+                ctx_summary.append(f"s{idx}:{pt_c}+{ct_c}")
+            wait_for_idle_telemetry(port)
+            print(
+                f"  [PASS 7/8] Context limit clamp in batch mode (3/3 HTTP 200, "
+                f"finish_reason='length', max_tokens=8192 clamped <= {server_max_ctx}: "
+                f"{', '.join(ctx_summary)})",
+                flush=True,
+            )
+
+            # -----------------------------------------------------------------
+            # Check 8: CoW Prefix Sharing (cached_tokens >= 512) While Actively Decoding
+            #          (Finding #4) + Post-Idle Telemetry Check (Finding #5 & Smaller #1)
+            # -----------------------------------------------------------------
+            # Build a >1,024-token shared prefix (distinct from Check 7 so cold pass has cached==0).
+            cow8_unit = "Aligned prefix block verification record alpha beta gamma delta omega. "
+            cow8_tpu, cow8_ovh = calibrate_prompt_unit(port, cow8_unit)
+            cow8_reps = max(1, int((1180.0 - cow8_ovh) / cow8_tpu) + 1)
+            cow8_prefix = cow8_unit * cow8_reps
+            cow8_cold_prompt = cow8_prefix + " Cold pass query alpha."
+            cow8_warm_prompts = [
+                cow8_prefix + " Repeat pass query beta.",
+                cow8_prefix + " Repeat pass query gamma.",
+            ]
+
+            bg_started = threading.Event()
+            bg_holder: dict[str, Any] = {}
+            bg_max_toks = 96 if strict_real_model else 384
+
+            def _bg_decode_worker() -> None:
+                bg_holder["res"] = chat_completion_sse(
+                    port,
+                    promo_p1,
+                    max_tokens=bg_max_toks,
+                    temperature=0.0,
+                    on_first_delta=bg_started,
+                )
+
+            bg_thr = threading.Thread(target=_bg_decode_worker)
+            bg_thr.start()
+            assert bg_started.wait(timeout=15.0), "Check 8 background decode stream failed to start"
+
+            # Send cold >1,024-tok prompt WHILE bg_thr is actively decoding (n_dec >= 1),
+            # then immediately send repeat prompts sharing the exact >1,024-tok prefix.
+            st_c8_cold, txt_c8_cold, d_c8_cold = chat_completion_sync(
+                port, cow8_cold_prompt, max_tokens=8, temperature=0.0
+            )
+            assert st_c8_cold == 200 and len(txt_c8_cold) > 0, (
+                f"Check 8 cold >1024-tok prompt failed HTTP {st_c8_cold}: {d_c8_cold}"
+            )
+            pt_cold, _, cached_cold = extract_usage_tokens(d_c8_cold)
+            assert pt_cold >= 1024, (
+                f"Check 8 cold prompt unexpectedly short: prompt_tokens={pt_cold} < 1024"
+            )
+            assert cached_cold == 0, (
+                f"Check 8 cold prompt unexpectedly hit pre-existing cache: cached={cached_cold}"
+            )
+
+            bg_alive_for_warm = bg_thr.is_alive()
+            bar_c8 = threading.Barrier(2)
+            c8_warm_res: dict[int, tuple[int, str, dict[str, Any]]] = {}
+
+            def _c8_warm_worker(idx: int) -> None:
+                c8_warm_res[idx] = chat_completion_sync(
+                    port,
+                    cow8_warm_prompts[idx],
+                    max_tokens=8,
+                    temperature=0.0,
+                    ready_barrier=bar_c8,
+                )
+
+            c8_threads = [threading.Thread(target=_c8_warm_worker, args=(i,)) for i in range(2)]
+            for t in c8_threads:
+                t.start()
+            for t in c8_threads:
+                t.join(timeout=120.0)
+                assert not t.is_alive(), "Check 8 repeat worker timed out"
+
+            warm_cached_list: list[int] = []
+            for idx in range(2):
+                st_w, txt_w, d_w = c8_warm_res[idx]
+                assert st_w == 200 and len(txt_w) > 0, (
+                    f"Check 8 repeat[{idx}] >1024-tok prompt failed HTTP {st_w}: {d_w}"
+                )
+                _, _, cw = extract_usage_tokens(d_w)
+                warm_cached_list.append(cw)
+
+            cached_warm = max(warm_cached_list)
+            if bg_alive_for_warm:
+                assert min(warm_cached_list) >= 512, (
+                    f"Check 8 expected both repeat prompts cached_tokens >= 512 while decoding "
+                    f"concurrently, got cached_tokens={warm_cached_list} "
+                    f"(cold prompt_tokens={pt_cold})"
+                )
+            else:
+                assert cached_warm >= 512, (
+                    f"Check 8 expected repeat prompt cached_tokens >= 512, got "
+                    f"cached_tokens={warm_cached_list} (cold prompt_tokens={pt_cold})"
+                )
+
+            bg_thr.join(timeout=120.0)
+            assert not bg_thr.is_alive(), "Check 8 background decode thread timed out"
+            bg_st, bg_txt, bg_chunks = bg_holder["res"]
+            assert bg_st == 200 and bg_chunks > 0 and len(bg_txt) > 0, (
+                f"Check 8 background decode failed: st={bg_st} chunks={bg_chunks}"
+            )
+
+            time.sleep(0.15)
+            tel_final = wait_for_idle_telemetry(port, timeout_s=5.0)
+            assert tel_final.get("batch_mode") == "idle", f"Expected idle batch_mode: {tel_final}"
+            assert tel_final.get("active_slots") == 0, f"Expected active_slots==0: {tel_final}"
+            assert tel_final.get("kv_pages_used") == 0, f"Expected kv_pages_used==0: {tel_final}"
+            assert tel_final.get("spec_policy_b") == 1, (
+                f"Expected truthful spec_policy_b==1 (batch speculation off), got: {tel_final}"
+            )
+            h_code, h_json = http_get_json(port, "/health")
+            assert h_code == 200 and h_json.get("status") == "ok", f"Final /health failed: {h_code}"
+            print(
+                f"  [PASS 8/8] CoW prefix sharing while decoding (cold_ptoks={pt_cold}, "
+                f"repeat cached_tokens={warm_cached_list} >= 512, bg_chunks={bg_chunks}) + "
+                f"post-idle telemetry (batch_mode={tel_final.get('batch_mode')}, "
+                f"active_slots={tel_final.get('active_slots')}, "
+                f"kv_pages_used={tel_final.get('kv_pages_used')}, "
+                f"spec_policy_b={tel_final.get('spec_policy_b')})",
+                flush=True,
+            )
+            print("[ALL 8 E2E CHECKS PASSED] py_muse_batch_e2e 100% GREEN!", flush=True)
         except Exception:
             print("[E2E FAIL] Last phylotic-server output lines:", file=sys.stderr)
             for line in log_tail:
