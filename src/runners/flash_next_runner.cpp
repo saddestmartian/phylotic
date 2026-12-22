@@ -8707,17 +8707,19 @@ private:
         batch_caps_.vram_weights_and_scratch       = static_vram_base_bytes_;
         batch_caps_.dynamic_vram_budget_bytes      = force_malloc_fallback ? 0ULL : avail_dynamic;
         batch_caps_.recommended_b_tok              = (std::min)(512, max_batch_cap_);
+        batch_caps_.max_prefill_b_tok              = (std::min)(fn_batch::kFnBatchMaxTokBudget, max_batch_cap_);
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = drafter_enabled_;
         batch_caps_.max_context_per_slot           = max_ctx_;
         batch_ready_                               = true;
 
         std::printf("[FLASH-NEXT] Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-                    "slab=%.2f MiB/slot, qsa_page=%.2f MiB, cow_gdn_cap=%zu MiB, vram_cap=%.2f GiB, 0 MiB idle)\n",
+                    "slab=%.2f MiB/slot, qsa_page=%.2f MiB, b_tok=%d/%d, cow_gdn_cap=%zu MiB, vram_cap=%.2f GiB, 0 MiB idle)\n",
                     batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                     batch_caps_.context_pool_tokens,
                     static_cast<double>(slab_stride) / (1024.0 * 1024.0),
                     static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
+                    batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                     max_cow_gdn_bytes_ >> 20,
                     static_cast<double>(batch_vram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0));
     }

@@ -674,7 +674,7 @@ void launch_dense_increment_token_counts(
 // ============================================================================
 static constexpr int kDenseBatchMaxSlots        = 64;
 static constexpr int kDenseBatchMaxSubTensors   = 4;
-static constexpr int kDenseBatchMaxTokBudget    = 512;  // Max Sarathi B_tok
+static constexpr int kDenseBatchMaxTokBudget    = 4096;  // Max Sarathi B_tok (pure prefill up to 4096)
 static constexpr int kDenseBatchNumGraphBuckets = 11;   // {1,2,4,8,16,24,32,40,48,56,64}
 static constexpr int kDenseBatchMaxPenaltyToks  = 64;   // Sparse per-slot penalty cap (or overflow map)
 

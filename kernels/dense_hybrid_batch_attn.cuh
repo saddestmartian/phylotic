@@ -33,7 +33,7 @@ namespace optc::kernels::dense_batch {
 static constexpr int kDenseBatchHeadDim         = 128;
 static constexpr int kDenseBatchMaxSlots        = 64;
 static constexpr int kDenseBatchMaxSubTensors   = 4;
-static constexpr int kDenseBatchMaxTokBudget    = 512;
+static constexpr int kDenseBatchMaxTokBudget    = 4096;
 static constexpr int kDenseBatchNumGraphBuckets = 11;
 static constexpr int kDenseBatchMaxPenaltyToks  = 64;
 static constexpr int kMaxTopK                   = 64;

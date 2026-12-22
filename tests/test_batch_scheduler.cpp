@@ -223,6 +223,7 @@ public:
         bool     emit_logits  = false;
         int32_t  new_pos      = 0;
         int      plan_dec_ops = 0;
+        uint64_t step_id      = 0;
     };
 
     bool              simulate_full_prefix_cache = false;
@@ -608,7 +609,7 @@ public:
             if (record_ops) {
                 recorded_ops.push_back(RecordedOp{
                     sd.tag, op.slot_id, op.start_pos, op.n_tokens,
-                    op.is_prefill, op.emit_logits, sd.cur_pos, plan_dec_ops});
+                    op.is_prefill, op.emit_logits, sd.cur_pos, plan_dec_ops, plan.step_id});
             }
         }
         return res;
@@ -4044,6 +4045,341 @@ static void test_elastic_burst_retained_slabs_and_pinned_kv() {
                 p_clean, p_pinned);
 }
 
+// ============================================================================
+// Test 33: Dynamic Batched Prefill Budget (`max_prefill_b_tok`) & CoW Alignment
+// ============================================================================
+static void test_dynamic_prefill_btok_and_cow_alignment() {
+    auto run_queued_batch_burst = [](
+        const BatchCapabilities& caps,
+        const BatchSchedulerConfig& cfg,
+        const std::vector<std::pair<uint64_t, int>>& prompt_specs, // (tag, prompt_len)
+        int max_gen_tokens
+    ) -> std::vector<MockBatchRunner::RecordedOp> {
+        MockBatchRunner runner(caps);
+        runner.record_ops = true;
+        runner.gate_solo.store(true, std::memory_order_release);
+
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        // Gate request holds SOLO while all burst prompts enqueue, ensuring they enter BATCH simultaneously!
+        IngressSubmitOutcome res_gate;
+        std::thread t_gate([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3300, 1, "PROMPT_LEN=8");
+            res_gate = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        for (int i = 0; i < 400 && !runner.solo_entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.solo_entered.load(std::memory_order_acquire));
+
+        const size_t n = prompt_specs.size();
+        std::vector<IngressSubmitOutcome> res(n);
+        std::vector<std::string> outs(n);
+        std::vector<std::thread> ths;
+        for (size_t i = 0; i < n; ++i) {
+            ths.emplace_back([&, i]() {
+                RequestProgress p;
+                GenerateRequest req = make_req(
+                    prompt_specs[i].first, max_gen_tokens,
+                    "PROMPT_LEN=" + std::to_string(prompt_specs[i].second));
+                res[i] = sched.execute_request(
+                    req, p, [&](const std::string& s) { outs[i] += s; return true; }, nullptr);
+            });
+        }
+        for (int i = 0; i < 400 && sched.telemetry_snapshot().queued_requests < static_cast<int>(n); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(sched.telemetry_snapshot().queued_requests == static_cast<int>(n));
+
+        runner.gate_solo.store(false, std::memory_order_release);
+        t_gate.join();
+        for (auto& t : ths) t.join();
+
+        CHECK(res_gate.http_status == 200);
+        for (size_t i = 0; i < n; ++i) {
+            CHECK(res[i].reject == IngressRejectKind::kNone && res[i].http_status == 200);
+            CHECK(outs[i] == expected_sequence(static_cast<uint32_t>(prompt_specs[i].first), max_gen_tokens));
+        }
+        CHECK(runner.bucket_violations.load() == 0);
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        auto ops = runner.snapshot_recorded_ops();
+        sched.stop();
+        return ops;
+    };
+
+    // 33a. Pure prefill (`active_decode_slots == 0`) scales all the way to `max_prefill_b_tok = 4096`
+    //      with fair CoW-aligned multi-slot packing (2x5000 -> 2048+2048 = 4096 in step 1!).
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = false;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.max_prefill_b_tok              = 4096;
+        caps.separate_decode_prefill_budget = true;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+
+        const auto ops = run_queued_batch_burst(caps, cfg, {{3301, 5000}, {3302, 5000}}, 4);
+        int max_step_pf_rows = 0;
+        uint64_t cur_step = 0;
+        int cur_rows = 0;
+        bool saw_2048_chunk = false;
+        for (const auto& op : ops) {
+            if (!op.is_prefill) continue;
+            if (op.step_id != cur_step) {
+                if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
+                cur_step = op.step_id;
+                cur_rows = 0;
+            }
+            cur_rows += op.n_tokens;
+            if (op.n_tokens == 2048 && op.plan_dec_ops == 0) saw_2048_chunk = true;
+            // Every non-final prefill op must land on an exact 512-tok CoW boundary!
+            if (!op.emit_logits) {
+                CHECK((op.new_pos % 512) == 0);
+            }
+        }
+        if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
+        CHECK(max_step_pf_rows == 4096);
+        CHECK(saw_2048_chunk);
+    }
+
+    // 33b. Light decode (`active_decode_slots == 1`) scales prefill to `1024`,
+    //      while heavy decode (`active_decode_slots >= 3`) drops back to `recommended_b_tok = 512`!
+    {
+        // Light decode (n_dec == 1): 3000-tok prompt splits 1024 -> 1024 -> 512 -> 440!
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = true;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.max_prefill_b_tok              = 4096;
+        caps.separate_decode_prefill_budget = true;
+
+        MockBatchRunner runner(caps);
+        runner.record_ops    = true;
+        runner.solo_step_ms  = 10;
+        runner.batch_step_ms = 2;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        IngressSubmitOutcome res_d1, res_pf;
+        std::string out_d1, out_pf;
+        std::thread t_d1([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3310, 30, "PROMPT_LEN=16");
+            res_d1 = sched.execute_request(req, p, [&](const std::string& s) { out_d1 += s; return true; }, nullptr);
+        });
+        for (int i = 0; i < 1000 && runner.solo_tokens_emitted.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.solo_tokens_emitted.load(std::memory_order_acquire) >= 2);
+
+        std::thread t_pf([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3311, 4, "PROMPT_LEN=3000");
+            res_pf = sched.execute_request(req, p, [&](const std::string& s) { out_pf += s; return true; }, nullptr);
+        });
+        t_d1.join();
+        t_pf.join();
+
+        CHECK(res_d1.http_status == 200 && out_d1 == expected_sequence(3310, 30));
+        CHECK(res_pf.http_status == 200 && out_pf == expected_sequence(3311, 4));
+        const auto ops = runner.snapshot_recorded_ops();
+        std::vector<MockBatchRunner::RecordedOp> pf_ops;
+        for (const auto& op : ops) {
+            if (op.tag == 3311 && op.is_prefill) pf_ops.push_back(op);
+        }
+        CHECK(pf_ops.size() == 4);
+        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 1024 && pf_ops[0].new_pos == 1024 && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 1);
+        CHECK(pf_ops[1].start_pos == 1024 && pf_ops[1].n_tokens == 1024 && pf_ops[1].new_pos == 2048 && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 1);
+        CHECK(pf_ops[2].start_pos == 2048 && pf_ops[2].n_tokens == 512  && pf_ops[2].new_pos == 2560 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 1);
+        CHECK(pf_ops[3].start_pos == 2560 && pf_ops[3].n_tokens == 440  && pf_ops[3].new_pos == 3000 &&  pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 1);
+        sched.stop();
+    }
+    {
+        // Heavy decode (n_dec >= 3): 3 active decoding slots force prefill back down to `recommended_b_tok = 512`!
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = false;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.max_prefill_b_tok              = 4096;
+        caps.separate_decode_prefill_budget = true;
+
+        MockBatchRunner runner(caps);
+        runner.record_ops    = true;
+        runner.batch_step_ms = 4;
+        runner.watch_tag     = 3320;
+        runner.gate_solo.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        IngressSubmitOutcome res_gate;
+        std::thread t_gate([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3319, 1, "PROMPT_LEN=8");
+            res_gate = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        for (int i = 0; i < 400 && !runner.solo_entered.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        // Enqueue 3 decoding requests together so all 3 enter BATCH and begin decoding concurrently.
+        std::vector<IngressSubmitOutcome> res_dec(3);
+        std::vector<std::thread> th_dec;
+        for (int i = 0; i < 3; ++i) {
+            th_dec.emplace_back([&, i]() {
+                RequestProgress p;
+                GenerateRequest req = make_req(static_cast<uint64_t>(3320 + i), 30, "PROMPT_LEN=16");
+                res_dec[i] = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+            });
+        }
+        for (int i = 0; i < 400 && sched.telemetry_snapshot().queued_requests < 3; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(sched.telemetry_snapshot().queued_requests == 3);
+        runner.gate_solo.store(false, std::memory_order_release);
+        t_gate.join();
+
+        // Wait until all 3 decoding slots have finished their 16-tok prefill and emitted >= 3 tokens!
+        for (int i = 0; i < 1000 && runner.watch_tag_emitted.load(std::memory_order_acquire) < 3; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.watch_tag_emitted.load(std::memory_order_acquire) >= 3);
+
+        // Now submit a 1600-tok prompt while all 3 decoding slots are actively decoding!
+        IngressSubmitOutcome res_pf;
+        std::string out_pf;
+        std::thread t_pf([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(3325, 4, "PROMPT_LEN=1600");
+            res_pf = sched.execute_request(req, p, [&](const std::string& s) { out_pf += s; return true; }, nullptr);
+        });
+
+        t_pf.join();
+        for (auto& t : th_dec) t.join();
+        CHECK(res_gate.http_status == 200);
+        for (int i = 0; i < 3; ++i) CHECK(res_dec[i].http_status == 200);
+        CHECK(res_pf.http_status == 200 && out_pf == expected_sequence(3325, 4));
+
+        const auto ops = runner.snapshot_recorded_ops();
+        std::vector<MockBatchRunner::RecordedOp> pf_ops;
+        for (const auto& op : ops) {
+            if (op.tag == 3325 && op.is_prefill) pf_ops.push_back(op);
+        }
+        // Under n_dec == 3: exact 4-step ITL-safe 512-tok progression: 512 -> 512 -> 512 -> 64!
+        CHECK(pf_ops.size() == 4);
+        CHECK(pf_ops[0].start_pos == 0    && pf_ops[0].n_tokens == 512 && pf_ops[0].new_pos == 512  && !pf_ops[0].emit_logits && pf_ops[0].plan_dec_ops == 3);
+        CHECK(pf_ops[1].start_pos == 512  && pf_ops[1].n_tokens == 512 && pf_ops[1].new_pos == 1024 && !pf_ops[1].emit_logits && pf_ops[1].plan_dec_ops == 3);
+        CHECK(pf_ops[2].start_pos == 1024 && pf_ops[2].n_tokens == 512 && pf_ops[2].new_pos == 1536 && !pf_ops[2].emit_logits && pf_ops[2].plan_dec_ops == 3);
+        CHECK(pf_ops[3].start_pos == 1536 && pf_ops[3].n_tokens == 64  && pf_ops[3].new_pos == 1600 &&  pf_ops[3].emit_logits && pf_ops[3].plan_dec_ops == 3);
+        sched.stop();
+    }
+
+    // 33c. `cfg.b_tok_override` overrides cleanly (caps pure prefill to override instead of max_prefill_b_tok).
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = false;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.max_prefill_b_tok              = 4096;
+        caps.separate_decode_prefill_budget = true;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots      = 8;
+        cfg.b_tok_override = 1536;
+
+        const auto ops = run_queued_batch_burst(caps, cfg, {{3331, 3500}, {3332, 3500}}, 3);
+        int max_step_pf_rows = 0;
+        uint64_t cur_step = 0;
+        int cur_rows = 0;
+        for (const auto& op : ops) {
+            if (!op.is_prefill) continue;
+            if (op.step_id != cur_step) {
+                if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
+                cur_step = op.step_id;
+                cur_rows = 0;
+            }
+            cur_rows += op.n_tokens;
+        }
+        if (cur_rows > max_step_pf_rows) max_step_pf_rows = cur_rows;
+        CHECK(max_step_pf_rows == 1536);
+    }
+
+    // 33d. CoW 512-token boundary alignment splits cleanly on non-multiple prompt lengths
+    //      even when `max_prefill_b_tok = 4096 >> prompt_n` (1100 -> 1024+76, 513 -> 512+1, 512 -> 512).
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching   = true;
+        caps.supports_solo_promotion        = false;
+        caps.max_slots_hardware             = 8;
+        caps.max_slots_configured           = 8;
+        caps.context_pool_tokens            = 65536;
+        caps.total_kv_pages                 = 128;
+        caps.recommended_b_tok              = 512;
+        caps.max_prefill_b_tok              = 4096;
+        caps.separate_decode_prefill_budget = true;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+
+        const auto ops = run_queued_batch_burst(caps, cfg, {{3341, 1100}, {3342, 513}, {3343, 512}}, 3);
+        auto collect_pf = [&](uint32_t tag) {
+            std::vector<MockBatchRunner::RecordedOp> v;
+            for (const auto& op : ops) {
+                if (op.tag == tag && op.is_prefill) v.push_back(op);
+            }
+            return v;
+        };
+        const auto pf1100 = collect_pf(3341);
+        const auto pf513  = collect_pf(3342);
+        const auto pf512  = collect_pf(3343);
+
+        // 1100 -> [0..1023] (new_pos==1024 CoW boundary!) + [1024..1099] (76 tok, emit!)
+        CHECK(pf1100.size() == 2);
+        CHECK(pf1100[0].start_pos == 0    && pf1100[0].n_tokens == 1024 && pf1100[0].new_pos == 1024 && !pf1100[0].emit_logits);
+        CHECK(pf1100[1].start_pos == 1024 && pf1100[1].n_tokens == 76   && pf1100[1].new_pos == 1100 &&  pf1100[1].emit_logits);
+
+        // 513 -> [0..511] (new_pos==512 CoW boundary!) + [512] (1 tok, emit!)
+        CHECK(pf513.size() == 2);
+        CHECK(pf513[0].start_pos == 0   && pf513[0].n_tokens == 512 && pf513[0].new_pos == 512 && !pf513[0].emit_logits);
+        CHECK(pf513[1].start_pos == 512 && pf513[1].n_tokens == 1   && pf513[1].new_pos == 513 &&  pf513[1].emit_logits);
+
+        // 512 -> single step [0..511] (no prefix block strictly < 512)
+        CHECK(pf512.size() == 1);
+        CHECK(pf512[0].start_pos == 0 && pf512[0].n_tokens == 512 && pf512[0].new_pos == 512 && pf512[0].emit_logits);
+    }
+
+    std::printf("  [PASS] test_dynamic_prefill_btok_and_cow_alignment (pure=4096, dec1=1024, dec3=512, override=1536, CoW 1100->1024+76)\n");
+}
+
 } // namespace
 
 int main() {
@@ -4080,6 +4416,7 @@ int main() {
     test_solo_only_long_context_fallback();
     test_elastic_vram_pool_sharing();
     test_elastic_burst_retained_slabs_and_pinned_kv();
-    std::printf("ALL 32 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_dynamic_prefill_btok_and_cow_alignment();
+    std::printf("ALL 33 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }

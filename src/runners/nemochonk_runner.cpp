@@ -7622,7 +7622,8 @@ public:
         }
 
         // Independent `decode_rows` & `varlen_rows` validation (`separate_decode_prefill_budget = true`)
-        const int64_t max_row_cap = static_cast<int64_t>(batch_caps_.recommended_b_tok);
+        const int64_t max_row_cap = static_cast<int64_t>(
+            std::min(nemo_batch::kNemoBatchMaxTokBudget, T_max_));
         int64_t decode_rows = 0;
         int64_t varlen_rows = 0;
         for (const auto& op : plan.seq_ops) {
@@ -7980,23 +7981,19 @@ public:
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                bool gdp_ready = (n_gdp_layers_ == 0) ||
-                                                 (lookup_cow_gdp_entry_locked(h, blk_end) != nullptr);
-                                if (!gdp_ready && new_pos == blk_end) {
-                                    gdp_ready = capture_cow_gdp_entry_locked(op.slot_id, h, blk_end);
+                                // Capture exact GDP boundary snapshot whenever `new_pos == blk_end`,
+                                // AND always register intermediate 512-tok QSA KV blocks so multi-block
+                                // chunks (`> 512` tok) still form complete CoW prefix chains up to `blk_end`!
+                                if (n_gdp_layers_ > 0 && new_pos == blk_end &&
+                                    lookup_cow_gdp_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_gdp_entry_locked(op.slot_id, h, blk_end);
                                 }
-                                if (gdp_ready) {
-                                    if (qsa_kv_pool_.register_prefix_block(
-                                            bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
-                                        sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
-                                    }
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
-                                } else if (new_pos >= blk_end) {
-                                    // Unaligned chunk already crossed `blk_end`; block `b` cannot be captured retroactively.
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
+                                if (qsa_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
                                 }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
                             }
                         }
                         sl.hashed_blocks   = new_hashed_blocks;
@@ -9620,19 +9617,22 @@ private:
         batch_caps_.vram_budget_bytes              = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch       = static_arena_used;
         batch_caps_.dynamic_vram_budget_bytes      = force_malloc_fallback ? 0ULL : avail_dynamic;
-        batch_caps_.recommended_b_tok              = std::min(nemo_batch::kNemoBatchMaxTokBudget, T_max_);
+        const int batch_pf_cap                     = std::min(nemo_batch::kNemoBatchMaxTokBudget, T_max_);
+        batch_caps_.recommended_b_tok              = std::min(512, batch_pf_cap);
+        batch_caps_.max_prefill_b_tok              = batch_pf_cap;
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = drafter_enabled_;
         batch_caps_.max_context_per_slot           = max_ctx_;
         batch_ready_                               = true;
 
         printf("[OPTC-SERVER] NemoChonk Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "gdp_slab=%.2f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, cow_gdp_cap=%zu MiB, 0 MiB idle)\n",
+               "gdp_slab=%.2f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdp_cap=%zu MiB, 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                static_cast<int>(batch_kv_mode_), num_sub,
+               batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                max_cow_gdp_bytes_ >> 20);
     }
 

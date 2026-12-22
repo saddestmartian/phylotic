@@ -202,6 +202,7 @@ struct BatchCapabilities {
     // while high concurrency smoothly scales up to `max_slots_configured` without OOM or HTTP 500!
     size_t dynamic_vram_budget_bytes    = 0;
     int    recommended_b_tok            = 512;
+    int    max_prefill_b_tok            = 512;
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;
     int    max_context_per_slot           = 0;     // 0 = fall back to context_pool_tokens

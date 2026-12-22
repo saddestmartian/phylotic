@@ -7496,8 +7496,7 @@ public:
         }
 
         // PR #33 Day-0 Invariant #2: Independent decode_rows & varlen_rows validation (`separate_decode_prefill_budget = true`)!
-        const int64_t max_row_cap = static_cast<int64_t>(
-            std::min(q4_batch::kQwen4BatchMaxTokBudget, engine->max_batch_cap));
+        const int64_t max_row_cap = static_cast<int64_t>(engine->batch_varlen_max_T());
         int64_t decode_rows = 0;
         int64_t varlen_rows = 0;
         for (const auto& op : plan.seq_ops) {
@@ -7834,24 +7833,21 @@ public:
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                bool gdn_ready = (lookup_cow_gdn_entry_locked(h, blk_end) != nullptr);
-                                if (!gdn_ready && new_pos == blk_end) {
-                                    gdn_ready = capture_cow_gdn_entry_locked(
+                                // Capture exact GDN+PLE boundary snapshot whenever `new_pos == blk_end`,
+                                // AND always register intermediate 512-tok KV blocks so multi-block chunks
+                                // (`> 512` tok) still form complete CoW prefix chains up to `blk_end`!
+                                if (new_pos == blk_end &&
+                                    lookup_cow_gdn_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_gdn_entry_locked(
                                         op.slot_id, h, blk_end,
                                         slot_ple_histories_[static_cast<size_t>(op.slot_id)]);
                                 }
-                                if (gdn_ready) {
-                                    if (qsa_kv_pool_.register_prefix_block(
-                                            bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
-                                        sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
-                                    }
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
-                                } else if (new_pos >= blk_end) {
-                                    // Unaligned chunk already crossed `blk_end`; block `b` cannot be captured retroactively.
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
+                                if (qsa_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = std::max(sl.registered_blocks, b + 1);
                                 }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
                             }
                         }
                         sl.hashed_blocks   = new_hashed_blocks;
@@ -8728,19 +8724,22 @@ private:
         batch_caps_.vram_budget_bytes              = batch_vram_budget_bytes_;
         batch_caps_.vram_weights_and_scratch       = engine->rt.arena.used_bytes();
         batch_caps_.dynamic_vram_budget_bytes      = force_malloc_fallback ? 0ULL : avail_dynamic;
-        batch_caps_.recommended_b_tok              = std::min(q4_batch::kQwen4BatchMaxTokBudget, engine->max_batch_cap);
+        const int batch_varlen_cap                 = engine->batch_varlen_max_T();
+        batch_caps_.recommended_b_tok              = std::min(512, batch_varlen_cap);
+        batch_caps_.max_prefill_b_tok              = batch_varlen_cap;
         batch_caps_.max_spec_slots                 = 16;
         batch_caps_.uses_heavy_drafter             = (drafter_dmtp != nullptr || drafter_v3 != nullptr || solospec != nullptr);
         batch_caps_.max_context_per_slot           = engine->max_seq_cap;
         batch_ready_                               = true;
 
         printf("[OPTC-SERVER] Qwen4 Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
-               "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, cow_gdn_cap=%zu MiB, 0 MiB idle)\n",
+               "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdn_cap=%zu MiB, 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
                static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
                static_cast<int>(batch_kv_mode_), num_sub,
+               batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                max_cow_gdn_bytes_ >> 20);
     }
 

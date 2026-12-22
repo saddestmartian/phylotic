@@ -2433,6 +2433,8 @@ public:
     float*   solo_idx_k_raw_boundary_          = nullptr; // [n_qsa, 4, D_idx] inside solo_recurrent_slab_base_
     uint8_t* pool_phase_ptr_                   = nullptr;
     size_t   pool_phase_bytes_                 = 0;
+    size_t   d_tmp2_bf16_cap_                  = 0;
+    size_t   d_qsa_buf_bf16_cap_               = 0;
     bool     any_qsa_idx_                      = false;
 
     // Phase 3 Continuous Batching: Fixed device/pinned staging & lazy bucketed decode CUDA graphs
@@ -4934,6 +4936,8 @@ public:
             dTmp     = static_cast<__nv_bfloat16*>(carve_ptr(cur_attn, b_tmp));
             dTmp2    = static_cast<__nv_bfloat16*>(carve_ptr(cur_attn, b_tmp2));
             dQsaBuf  = static_cast<__nv_bfloat16*>(carve_ptr(cur_attn, b_qsa_buf));
+            d_tmp2_bf16_cap_    = b_tmp2 / sizeof(__nv_bfloat16);
+            d_qsa_buf_bf16_cap_ = qsa_buf_elems;
         }
         dHcNvfp4PrefillWs = nullptr;
         if (has_nvfp4_hc && s.hc_lowrank > 0 && alloc_T > 64) {
@@ -16129,6 +16133,27 @@ public:
         batch_scratch_initialized_ = true;
     }
 
+    // Exact safe upper bound on `n_rows` for batched varlen prefill (0 extra arena VRAM).
+    // Accounts for GDN `(dZ, dQ, dK, dV)` aliasing into `(dTmp2, dQsaBuf)` or `pool_phase_ptr_`.
+    int batch_varlen_max_T() const noexcept {
+        const auto& s = rt.shape;
+        const size_t c_k   = static_cast<size_t>(s.gdn_k_heads) * static_cast<size_t>(s.gdn_head_dim);
+        const size_t c_v   = static_cast<size_t>(s.gdn_v_heads) * static_cast<size_t>(s.gdn_head_dim);
+        const size_t c_qkv = 2ULL * c_k + c_v;
+        const size_t c_all = c_qkv + c_v;
+        int gdn_cap = max_batch_cap;
+        if (!gdn_S.empty() && c_v > 0ULL && c_qkv > 0ULL) {
+            const size_t cap_split = std::min(d_tmp2_bf16_cap_ / c_v, d_qsa_buf_bf16_cap_ / c_qkv);
+            const size_t cap_phase = (pool_phase_ptr_ != nullptr)
+                ? (pool_phase_bytes_ / (c_all * sizeof(__nv_bfloat16)))
+                : 0ULL;
+            const size_t cap_qsa   = d_qsa_buf_bf16_cap_ / c_all;
+            const size_t best_cap  = std::max({cap_split, cap_phase, cap_qsa});
+            gdn_cap = static_cast<int>(std::min<size_t>(best_cap, static_cast<size_t>(max_batch_cap)));
+        }
+        return std::max(1, std::min({q4_batch::kQwen4BatchMaxTokBudget, max_batch_cap, gdn_cap}));
+    }
+
     int batch_qsa_max_splits(int n_rows, int Hq) const noexcept {
         if (pool_phase_ptr_ == nullptr || pool_phase_bytes_ == 0 || n_rows <= 0 || Hq <= 0) return 0;
         for (int s = 8; s >= 2; --s) {
@@ -16256,10 +16281,31 @@ public:
                 const bool attn_x_preq_nvfp4 = attn_in_nvfp4 && attn_x_is_mxf4;
                 launch_dense_main_prerot(dAttnRot, lw.gdn_qkvz, dTmp, T, st_main, pq8_main, psc_main, attn_x_preq_fp8, dY_in, attn_x_preq_nvfp4);
 
-                auto* dZ = dQsaBuf;
-                auto* dQ = dZ + static_cast<size_t>(T) * C_v;
-                auto* dK = dQ + static_cast<size_t>(T) * C_k;
-                auto* dV = dK + static_cast<size_t>(T) * C_k;
+                const size_t need_z_elems   = static_cast<size_t>(T) * C_v;
+                const size_t need_qkv_elems = static_cast<size_t>(T) * (2 * C_k + C_v);
+                const size_t need_all_bytes = (need_z_elems + need_qkv_elems) * sizeof(__nv_bfloat16);
+                __nv_bfloat16* dZ = nullptr;
+                __nv_bfloat16* dQ = nullptr;
+                __nv_bfloat16* dK = nullptr;
+                __nv_bfloat16* dV = nullptr;
+                if (need_z_elems <= d_tmp2_bf16_cap_ && need_qkv_elems <= d_qsa_buf_bf16_cap_) {
+                    // Disjoint during GDN: dTmp2 holds Z, dQsaBuf holds Q/K/V (0 B extra VRAM up to gdn_ws_T).
+                    dZ = dTmp2;
+                    dQ = dQsaBuf;
+                    dK = dQ + static_cast<size_t>(T) * C_k;
+                    dV = dK + static_cast<size_t>(T) * C_k;
+                } else if (pool_phase_ptr_ != nullptr && need_all_bytes <= pool_phase_bytes_) {
+                    // Disjoint during batched GDN (moe_tc_ws / qsa_split_ws idle): supports up to T=4096 with 0 B extra VRAM!
+                    dZ = reinterpret_cast<__nv_bfloat16*>(pool_phase_ptr_);
+                    dQ = dZ + need_z_elems;
+                    dK = dQ + static_cast<size_t>(T) * C_k;
+                    dV = dK + static_cast<size_t>(T) * C_k;
+                } else {
+                    dZ = dQsaBuf;
+                    dQ = dZ + need_z_elems;
+                    dK = dQ + static_cast<size_t>(T) * C_k;
+                    dV = dK + static_cast<size_t>(T) * C_k;
+                }
 
                 if (is_decode) {
                     q4_batch::launch_qwen4_batch_gdn_conv_silu_l2norm_decode(
@@ -16747,7 +16793,8 @@ public:
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens
     ) {
-        if (n_rows <= 0 || n_rows > max_batch_cap || n_rows > q4_batch::kQwen4BatchMaxTokBudget ||
+        const int varlen_cap = batch_varlen_max_T();
+        if (n_rows <= 0 || n_rows > varlen_cap || n_rows > q4_batch::kQwen4BatchMaxTokBudget ||
             n_seqs <= 0 || n_seqs > q4_batch::kQwen4BatchMaxSlots ||
             n_emit < 0  || n_emit > q4_batch::kQwen4BatchMaxSlots) {
             throw std::invalid_argument(

@@ -33,7 +33,7 @@ namespace optc::kernels::q4_batch {
 // ============================================================================
 static constexpr int kQwen4BatchMaxSlots           = 64;
 static constexpr int kQwen4BatchMaxSubTensors      = 4;
-static constexpr int kQwen4BatchMaxTokBudget       = 512;
+static constexpr int kQwen4BatchMaxTokBudget       = 4096;
 static constexpr int kQwen4BatchKvPageTokens       = 512;
 static constexpr int kQwen4BatchIdxBlockTokens     = 4;
 static constexpr int kQwen4BatchIdxBlocksPerPage   = 128;

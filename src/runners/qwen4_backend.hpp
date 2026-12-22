@@ -716,6 +716,7 @@ struct EngineProxy {
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens);
+    int batch_varlen_max_T() const noexcept;
     void run_batched_varlen_step(
         int n_rows,
         int n_seqs,

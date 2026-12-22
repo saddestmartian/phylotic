@@ -972,6 +972,10 @@ void EngineProxy::run_batched_decode_step(
         kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens);
 }
 
+int EngineProxy::batch_varlen_max_T() const noexcept {
+    return raw->batch_varlen_max_T();
+}
+
 void EngineProxy::run_batched_varlen_step(
     int n_rows,
     int n_seqs,
