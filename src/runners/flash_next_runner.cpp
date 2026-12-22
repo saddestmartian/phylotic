@@ -18,17 +18,21 @@
 #include "optc/session_sam.hpp"
 #include "optc/bayesian_spec_controller.hpp"
 #include "optc/vmm_kv_arena.hpp"
+#include "optc/paged_kv_pool.hpp"
 #include "optc/disk_kv_cache.hpp"
 
 #include "flash_next_launchers.hpp"
+#include "flash_next_batch_launchers.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,18 +40,26 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 #include <emmintrin.h>
 #define FN_CPU_PAUSE() _mm_pause()
 #else
+#include <sys/sysinfo.h>
 #if defined(__x86_64__) || defined(__i386__)
 #include <emmintrin.h>
 #define FN_CPU_PAUSE() _mm_pause()
@@ -231,6 +243,128 @@ static inline bool fn_prewarm_graphs_enabled() noexcept {
 static inline bool fn_vmm_kv_enabled() noexcept {
     return fn_env_bool("OPTC_VMM_KV", true);
 }
+
+static_assert(kNumBatchGraphBuckets == fn_batch::kFnBatchNumBuckets,
+              "kNumBatchGraphBuckets must match kFnBatchNumBuckets");
+static_assert(kMaxBatchSlots == fn_batch::kFnBatchMaxSlots,
+              "kMaxBatchSlots must match kFnBatchMaxSlots");
+static_assert(kKvPageTokens == fn_batch::kFnBatchKvPageTokens,
+              "kKvPageTokens must match kFnBatchKvPageTokens");
+
+static inline size_t fn_probe_host_avail_ram_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        const uint64_t avail = (ms.ullAvailPhys > 0ULL) ? ms.ullAvailPhys : ms.ullTotalPhys;
+        return static_cast<size_t>(avail);
+    }
+    return 0ULL;
+#else
+    struct sysinfo si{};
+    if (sysinfo(&si) == 0) {
+        const uint64_t avail_units = (si.freeram > 0UL) ? static_cast<uint64_t>(si.freeram)
+                                                        : static_cast<uint64_t>(si.totalram);
+        return static_cast<size_t>(avail_units * static_cast<uint64_t>(si.mem_unit));
+    }
+    return 0ULL;
+#endif
+}
+
+static inline size_t fn_cow_gdn_max_bytes() noexcept {
+    static const size_t val = []() -> size_t {
+        const size_t avail_ram = fn_probe_host_avail_ram_bytes();
+        const size_t ram_cap   = (avail_ram > 0ULL) ? (avail_ram / 4ULL) : (2ULL << 30);
+        const char* v = std::getenv("OPTC_FLASH_NEXT_COW_GDN_MAX_MB");
+        if (v && *v) {
+            const long long mb = std::strtoll(v, nullptr, 10);
+            if (mb <= 0) return 0ULL;
+            const size_t req_bytes = static_cast<size_t>((std::min)(mb, 65536LL)) << 20;
+            return (std::min)(req_bytes, ram_cap);
+        }
+        constexpr size_t kDefaultBytes = 2048ULL << 20; // 2048 MiB default, clamped <= 25% avail RAM
+        return (std::min)(kDefaultBytes, ram_cap);
+    }();
+    return val;
+}
+
+static inline bool fn_batch_no_graph() noexcept {
+    return fn_env_bool("OPTC_FLASH_NEXT_BATCH_NO_GRAPH", false);
+}
+
+struct FnSoloRecurrentSlabInfo {
+    uint8_t* base_ptr              = nullptr;
+    size_t   total_bytes           = 0;
+    size_t   off_gdn_S             = 0;
+    size_t   gdn_s_layer_bytes     = 0;
+    size_t   off_gdn_conv          = 0;
+    size_t   gdn_conv_layer_bytes  = 0;
+    size_t   off_ple_conv          = 0;
+    size_t   off_idx_k_raw         = 0;
+    size_t   idx_k_raw_layer_bytes = 0;
+    int32_t  n_gdn_layers          = 0;
+    int32_t  n_qsa_layers          = 0;
+};
+
+struct FnBatchSlotState {
+    bool                                      active             = false;
+    int32_t                                   slot_id            = -1;
+    uint64_t                                  req_id             = 0;
+    int32_t                                   prompt_n           = 0;
+    int32_t                                   cur_pos            = 0;
+    int32_t                                   num_qsa_pages      = 0;
+    uint64_t                                  lease_id           = 0;
+    int32_t                                   lease_reserved     = 0;
+    int32_t                                   lease_materialized = 0;
+    int32_t                                   hashed_blocks      = 0;
+    int32_t                                   registered_blocks  = 0;
+    uint64_t                                  last_block_hash    = 0;
+    fn_batch::FlashNextBatchSampleParamsDevice sample_params{};
+    bool                                      use_pen            = false;
+    std::map<int32_t, int32_t>                pen_counts;
+    std::vector<int32_t>                      prompt_tokens;
+
+    // Per-slot `<think>` answer-room wrap & loop detection (matches solo `generate()`)
+    bool                                      use_think_wrap     = false;
+    bool                                      in_think           = false;
+    bool                                      wrap_triggered     = false;
+    int32_t                                   max_gen            = 0;
+    int32_t                                   gen_n              = 0;
+    int32_t                                   think_budget       = 0;
+    std::string                               think_tail_text;
+    std::vector<int32_t>                      think_gen_ids;
+    std::vector<int32_t>                      pending_wrap_ids;
+    size_t                                    pending_wrap_pos   = 0;
+
+    void reset() {
+        active             = false;
+        slot_id            = -1;
+        req_id             = 0;
+        prompt_n           = 0;
+        cur_pos            = 0;
+        num_qsa_pages      = 0;
+        lease_id           = 0;
+        lease_reserved     = 0;
+        lease_materialized = 0;
+        hashed_blocks      = 0;
+        registered_blocks  = 0;
+        last_block_hash    = 0;
+        sample_params      = fn_batch::FlashNextBatchSampleParamsDevice{};
+        use_pen            = false;
+        pen_counts.clear();
+        prompt_tokens.clear();
+        use_think_wrap     = false;
+        in_think           = false;
+        wrap_triggered     = false;
+        max_gen            = 0;
+        gen_n              = 0;
+        think_budget       = 0;
+        think_tail_text.clear();
+        think_gen_ids.clear();
+        pending_wrap_ids.clear();
+        pending_wrap_pos   = 0;
+    }
+};
 
 // WDDM-safe non-blocking wait (prevents 10-15 ms OS timer stall on Windows!)
 static inline void fn_wddm_safe_wait(cudaEvent_t ev) {
@@ -457,6 +591,15 @@ struct FnPinnedBuf {
         bytes = 0;
     }
     uint8_t* raw() const noexcept { return static_cast<uint8_t*>(ptr); }
+};
+
+struct FnBatchCowGdnEntry {
+    uint64_t                      block_hash = 0;
+    int32_t                       seq_len    = 0;
+    uint64_t                      lru_tick   = 0;
+    uint32_t                      hit_count  = 0;
+    fn_launch::PleNgramHistoryPod ple_history{};
+    FnPinnedBuf                   slab_buf;
 };
 
 struct FnPrefixSnapshot {
@@ -815,6 +958,7 @@ public:
         allocate_vram_checkpoint();
         preallocate_snapshot_pool();
         OPTC_CK(cudaStreamSynchronize(st_main_));
+        init_batch_resources();
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         // Wave F2: Pre-warm bucketed greedy SAM / Warm-Suffix graphs (`T={8,16,32,64}`) & VRAM-ckpt restore graph
@@ -908,6 +1052,12 @@ public:
         short_pf_graphs_.clear();
         destroy_ge(g_vckpt_restore_exec_, g_vckpt_restore_);
 
+        free_batch_engine_scratch();
+        batch_cow_gdn_cache_.clear();
+        batch_cow_pinned_pool_.clear();
+        qsa_kv_pool_.reset();
+        state_slab_.reset();
+
         prefix_snaps_.clear();
         snap_free_pool_.clear();
         vram_ckpt_.arena.reset();
@@ -945,12 +1095,19 @@ public:
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override { hooks_ = hooks; }
 
     std::string health_extra_json() const override {
-        char buf[768];
+        const double vmm_solo_mb = static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0;
+        const double vmm_bkv_mb  = qsa_kv_pool_.is_valid()
+            ? (static_cast<double>(qsa_kv_pool_.stats().committed_bytes) / 1048576.0) : 0.0;
+        const double vmm_bslb_mb = state_slab_.is_valid()
+            ? (static_cast<double>(state_slab_.stats().committed_bytes) / 1048576.0) : 0.0;
+        char buf[1024];
         std::snprintf(buf, sizeof(buf),
             "\"solospec_lora\":false,\"solospec_mode\":\"off\",\"drafter_v3\":false,\"drafter_dmtp\":false,"
             "\"drafter_dflash2\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
             "\"tail_pages\":%d,\"ple_cache_mb\":%zu,\"boot_ms\":%.1f,"
-            "\"vmm_kv\":%s,\"spec_bayesian\":%s,\"sam_short_hit\":%s,\"disk_kv_cache\":%s",
+            "\"vmm_kv\":%s,\"vmm_kv_committed_mb\":%.2f,\"vmm_batch_kv_mb\":%.2f,\"vmm_batch_slab_mb\":%.2f,"
+            "\"batch_max_slots\":%d,\"batch_kv_pages\":%d,"
+            "\"spec_bayesian\":%s,\"sam_short_hit\":%s,\"disk_kv_cache\":%s",
             drafter_enabled_ ? "true" : "false",
             drafter_enabled_ ? "flash_next_dflash2" : "none",
             drafter_enabled_ ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1,
@@ -959,6 +1116,11 @@ public:
             ple_cache_bytes_ >> 20,
             boot_ms_,
             vmm_kv_active_any() ? "true" : "false",
+            vmm_solo_mb,
+            vmm_bkv_mb,
+            vmm_bslb_mb,
+            batch_max_slots_configured_,
+            batch_caps_.total_kv_pages,
             bayesian_spec_.config().bayesian_enabled ? "true" : "false",
             bayesian_spec_.config().sam_short_hit_enabled ? "true" : "false",
             disk_kv_cache_ ? "true" : "false");
@@ -971,12 +1133,17 @@ public:
         const double used_mib = static_cast<double>(tot_b - free_b) / 1048576.0;
         const double tot_mib  = static_cast<double>(tot_b) / 1048576.0;
         const auto pstats = ple_loaded_ ? fn_launch::ple_store_stats(ple_store_.get()) : fn_launch::PleCacheStatsPod{};
-        char buf[1280];
+        const double vmm_bkv_mib  = qsa_kv_pool_.is_valid()
+            ? (static_cast<double>(qsa_kv_pool_.stats().committed_bytes) / 1048576.0) : 0.0;
+        const double vmm_bslb_mib = state_slab_.is_valid()
+            ? (static_cast<double>(state_slab_.stats().committed_bytes) / 1048576.0) : 0.0;
+        char buf[1536];
         std::snprintf(buf, sizeof(buf),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
             "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"boot_ms\":%.1f,"
             "\"ple_hit_rate\":%.4f,\"ple_cache_mib\":%.1f,"
             "\"vmm_kv\":%s,\"vmm_kv_committed_mib\":%.1f,\"vmm_kv_reserved_mib\":%.1f,"
+            "\"vmm_batch_kv_mb\":%.2f,\"vmm_batch_slab_mb\":%.2f,\"batch_max_slots\":%d,\"batch_kv_pages\":%d,"
             "\"spec_bayesian\":%s,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu,\"spec_while_hijacks\":%llu,"
             "\"disk_kv_enabled\":%s,\"disk_kv_writes\":%llu,\"disk_kv_hits\":%llu,\"disk_kv_warm_loads\":%llu",
             json_escape(info_.gpu_label).c_str(),
@@ -988,6 +1155,10 @@ public:
             vmm_kv_active_any() ? "true" : "false",
             static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0,
             static_cast<double>(vmm_kv_reserved_bytes()) / 1048576.0,
+            vmm_bkv_mib,
+            vmm_bslb_mib,
+            batch_max_slots_configured_,
+            batch_caps_.total_kv_pages,
             bayesian_spec_.config().bayesian_enabled ? "true" : "false",
             static_cast<unsigned long long>(bayesian_sam_short_rounds_),
             static_cast<unsigned long long>(bayesian_sam_burst_rounds_),
@@ -1019,6 +1190,16 @@ public:
         reset_live_state_locked();
         OPTC_CK(cudaStreamSynchronize(st_main_));
         trim_vmm_kv_to_initial_locked();
+        if (batch_ready_ && !any_batch_slot_active_locked()) {
+            if (state_slab_.is_valid()) {
+                (void)state_slab_.trim_unused_tail();
+            }
+            if (qsa_kv_pool_.is_valid()) {
+                qsa_kv_pool_.evict_all_prefix_cache();
+                (void)qsa_kv_pool_.trim_unused_vmm_tail();
+            }
+            recycle_all_cow_gdn_cache_locked();
+        }
     }
 
     size_t flush_prefix_cache_to_disk() override {
@@ -1286,7 +1467,8 @@ private:
             : ((env_mb > 0) ? static_cast<size_t>(env_mb) : 2048ULL);
         ple_cache_bytes_ = cache_mb << 20;
 
-        const size_t staging_max_rows = static_cast<size_t>((std::max)(prefill_chunk_, 64)) * 16ULL;
+        const size_t staging_max_rows =
+            (std::max)(static_cast<size_t>(8192ULL), static_cast<size_t>((std::max)(prefill_chunk_, 64)) * 16ULL);
         ple_store_.reset(fn_launch::ple_store_create());
         ple_prefetcher_running_ = fn_launch::ple_store_open_ng3(
             ple_store_.get(), ple_path.c_str(), ple_cache_bytes_, staging_max_rows, fn_ple_async_enabled());
@@ -1655,7 +1837,18 @@ private:
             madd(static_cast<size_t>(max_T) * shared_inter_ * sizeof(__half));              // d_sh_up_
             madd(static_cast<size_t>(max_T) * shared_inter_ * sizeof(__half));              // d_sh_act_
         }
-        phase_scratch_bytes_ = (std::max)({ple_ws_bytes_, gdn_phase_bytes, qsa_phase_bytes, moe_phase_bytes});
+        size_t post_layer_phase_bytes = 0;
+        {
+            auto padd = [&](size_t nb) { post_layer_phase_bytes += fn_align256(nb); };
+            const size_t samp_elems = static_cast<size_t>(fn_batch::kFnBatchMaxSlots) *
+                                      static_cast<size_t>(fn_batch::kFnBatchSamplerStage1Blks) *
+                                      static_cast<size_t>(fn_batch::kFnBatchSamplerMaxTopK);
+            padd(static_cast<size_t>(fn_batch::kFnBatchMaxSlots) * 4ULL * static_cast<size_t>(H_) * sizeof(__nv_bfloat16)); // d_batch_x_emit_hc4_
+            padd(samp_elems * sizeof(float));   // d_batch_samp_blk_val_
+            padd(samp_elems * sizeof(int32_t)); // d_batch_samp_blk_idx_
+        }
+        phase_scratch_bytes_ = (std::max)({ple_ws_bytes_, gdn_phase_bytes, qsa_phase_bytes, moe_phase_bytes, post_layer_phase_bytes});
+        max_batch_cap_ = (std::min)(fn_batch::kFnBatchMaxTokBudget, max_T);
 
         // Compute exact persistent + union arena size
         size_t total = 0;
@@ -1670,9 +1863,8 @@ private:
         add(static_cast<size_t>(max_T) * H_ * sizeof(__half));                              // d_sub_out_
         add(static_cast<size_t>(max_T) * H_ * sizeof(__half));                              // d_shared_out_
 
-        // PLE persistent state
+        // PLE persistent scratch (NOTE: `d_ple_conv_state_` lives inside contiguous SoloRecurrentSlab below!)
         add(static_cast<size_t>(max_T) * 16 * 31 * sizeof(uint16_t));                       // d_ple_raw_u16_
-        add(static_cast<size_t>(4 * H_) * 9 * sizeof(__half));                              // d_ple_conv_state_
         add(static_cast<size_t>(4 * H_) * 9 * sizeof(__half));                              // d_ple_conv_snap_
         add(static_cast<size_t>(fn_launch::kMaxSpecCap) * 4 * H_ * sizeof(__half));        // d_ple_normed_spec_
         add(sizeof(uint32_t));                                                              // d_ple_wait_seq_
@@ -1696,10 +1888,19 @@ private:
         // Persistent MoE identity slots (`[0..max_slots-1]`, initialized once at boot)
         add(static_cast<size_t>(max_slots) * sizeof(int32_t));                              // d_moe_identity_slots_
 
-        // GDN persistent states + spec commit caches + L2-hot DFS fork-stack / SAM S_tmp scratch
-        const size_t gdn_S_one = static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_;
-        add(static_cast<size_t>(n_gdn_layers_) * gdn_S_one * sizeof(float));                // d_gdn_S_all_
-        add(static_cast<size_t>(n_gdn_layers_) * 3 * gdn_c_qkv_ * sizeof(__nv_bfloat16));   // d_gdn_conv_all_
+        // Contiguous SoloRecurrentSlab (`Slot[0]` zero-copy alias for `LazySlotStateSlab` = exact 110.30 MiB on 125B!):
+        //   [d_gdn_S_all_, d_gdn_conv_all_, d_ple_conv_state_, d_solo_idx_k_raw_rem_] (each 256B-aligned!)
+        const size_t gdn_S_one        = static_cast<size_t>(gdn_hv_) * gdn_d_ * gdn_d_;
+        const size_t gdn_s_layer_b    = gdn_S_one * sizeof(float);
+        const size_t gdn_conv_layer_b = 3ULL * static_cast<size_t>(gdn_c_qkv_) * sizeof(__nv_bfloat16);
+        const size_t ple_conv_b       = static_cast<size_t>(4 * H_) * fn_batch::kFnBatchPleConvStateLen * sizeof(__half);
+        const size_t idx_k_raw_layer_b = static_cast<size_t>(fn_batch::kFnBatchIdxKRawRows) * static_cast<size_t>(idx_d_) * sizeof(float);
+        const size_t slab_off_gdn_S     = 0ULL;
+        const size_t slab_off_gdn_conv  = fn_align256(slab_off_gdn_S + static_cast<size_t>(n_gdn_layers_) * gdn_s_layer_b);
+        const size_t slab_off_ple_conv  = fn_align256(slab_off_gdn_conv + static_cast<size_t>(n_gdn_layers_) * gdn_conv_layer_b);
+        const size_t slab_off_idx_k_raw = fn_align256(slab_off_ple_conv + ple_conv_b);
+        const size_t slab_total_b       = fn_align256(slab_off_idx_k_raw + static_cast<size_t>(n_qsa_layers_) * idx_k_raw_layer_b);
+        add(slab_total_b);                                                                  // solo_recurrent_slab_base_
         add(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hk_ * gdn_d_ * sizeof(__nv_bfloat16)); // d_gdn_K_spec_
         add(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hv_ * gdn_d_ * sizeof(__nv_bfloat16)); // d_gdn_V_spec_
         add(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hv_ * sizeof(float));                  // d_gdn_dec_spec_
@@ -1831,7 +2032,6 @@ private:
         d_shared_out_  = A.alloc_typed<__half>(static_cast<size_t>(max_T) * H_);
 
         d_ple_raw_u16_     = A.alloc_typed<uint16_t>(static_cast<size_t>(max_T) * 16 * 31);
-        d_ple_conv_state_  = A.alloc_typed<__half>(static_cast<size_t>(4 * H_) * 9);
         d_ple_conv_snap_   = A.alloc_typed<__half>(static_cast<size_t>(4 * H_) * 9);
         d_ple_normed_spec_ = A.alloc_typed<__half>(static_cast<size_t>(fn_launch::kMaxSpecCap) * 4 * H_);
         d_ple_wait_seq_    = A.alloc_typed<uint32_t>(1);
@@ -1888,6 +2088,10 @@ private:
             d_qsa_part_l_      = slice.template operator()<float>(static_cast<size_t>(fn_launch::kMaxSpecCap) * qsa_hq_ * qsa_splits_);
             d_qsa_part_o_      = slice.template operator()<float>(static_cast<size_t>(fn_launch::kMaxSpecCap) * qsa_hq_ * qsa_splits_ * qsa_d_);
             d_qsa_tree_ws_     = static_cast<void*>(pbase + off);
+            // Zero-byte alias for batched QSA Split-KV scratch (disjoint from solo `d_qsa_part_*`/`d_qsa_tree_ws_`)
+            d_batch_qsa_split_ws_     = static_cast<void*>(d_qsa_part_m_);
+            batch_qsa_split_ws_bytes_ = phase_scratch_bytes_ -
+                static_cast<size_t>(reinterpret_cast<uint8_t*>(d_qsa_part_m_) - pbase);
         }
         {
             size_t off = 0;
@@ -1915,6 +2119,22 @@ private:
             d_sh_up_           = slice.template operator()<__half>(static_cast<size_t>(max_T) * shared_inter_);
             d_sh_act_          = slice.template operator()<__half>(static_cast<size_t>(max_T) * shared_inter_);
         }
+        {
+            // Zero-byte alias for post-Layer-47 batch emit gather & 2-stage sampler scratch (disjoint from layer phases!)
+            size_t off = 0;
+            auto slice = [&]<typename T>(size_t count) -> T* {
+                T* p = reinterpret_cast<T*>(pbase + off);
+                off += fn_align256(count * sizeof(T));
+                return p;
+            };
+            const size_t samp_elems = static_cast<size_t>(fn_batch::kFnBatchMaxSlots) *
+                                      static_cast<size_t>(fn_batch::kFnBatchSamplerStage1Blks) *
+                                      static_cast<size_t>(fn_batch::kFnBatchSamplerMaxTopK);
+            d_batch_x_emit_hc4_   = slice.template operator()<__nv_bfloat16>(
+                static_cast<size_t>(fn_batch::kFnBatchMaxSlots) * 4ULL * static_cast<size_t>(H_));
+            d_batch_samp_blk_val_ = slice.template operator()<float>(samp_elems);
+            d_batch_samp_blk_idx_ = slice.template operator()<int32_t>(samp_elems);
+        }
 
         d_moe_identity_slots_ = A.alloc_typed<int32_t>(static_cast<size_t>(max_slots));
         {
@@ -1924,8 +2144,24 @@ private:
                                     h_id.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         }
 
-        d_gdn_S_all_        = A.alloc_typed<float>(static_cast<size_t>(n_gdn_layers_) * gdn_S_one);
-        d_gdn_conv_all_     = A.alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_gdn_layers_) * 3 * gdn_c_qkv_);
+        // Allocate contiguous SoloRecurrentSlab for zero-copy `Slot[0]` aliasing!
+        solo_recurrent_slab_base_ = static_cast<uint8_t*>(A.alloc(slab_total_b));
+        d_gdn_S_all_              = reinterpret_cast<float*>(solo_recurrent_slab_base_ + slab_off_gdn_S);
+        d_gdn_conv_all_           = reinterpret_cast<__nv_bfloat16*>(solo_recurrent_slab_base_ + slab_off_gdn_conv);
+        d_ple_conv_state_         = reinterpret_cast<__half*>(solo_recurrent_slab_base_ + slab_off_ple_conv);
+        d_solo_idx_k_raw_rem_     = reinterpret_cast<float*>(solo_recurrent_slab_base_ + slab_off_idx_k_raw);
+
+        solo_slab_info_.base_ptr              = solo_recurrent_slab_base_;
+        solo_slab_info_.total_bytes           = slab_total_b;
+        solo_slab_info_.off_gdn_S             = slab_off_gdn_S;
+        solo_slab_info_.gdn_s_layer_bytes     = gdn_s_layer_b;
+        solo_slab_info_.off_gdn_conv          = slab_off_gdn_conv;
+        solo_slab_info_.gdn_conv_layer_bytes  = gdn_conv_layer_b;
+        solo_slab_info_.off_ple_conv          = slab_off_ple_conv;
+        solo_slab_info_.off_idx_k_raw         = slab_off_idx_k_raw;
+        solo_slab_info_.idx_k_raw_layer_bytes = idx_k_raw_layer_b;
+        solo_slab_info_.n_gdn_layers          = n_gdn_layers_;
+        solo_slab_info_.n_qsa_layers          = n_qsa_layers_;
         d_gdn_K_spec_       = A.alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hk_ * gdn_d_);
         d_gdn_V_spec_       = A.alloc_typed<__nv_bfloat16>(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hv_ * gdn_d_);
         d_gdn_dec_spec_     = A.alloc_typed<float>(static_cast<size_t>(n_gdn_layers_) * fn_launch::kMaxSpecCap * gdn_hv_);
@@ -2105,6 +2341,42 @@ private:
         const size_t need_bi8   = used_blks * 32ULL * sizeof(int32_t);
         const size_t need_bsc   = used_blks * sizeof(float);
 
+        // Solo VMM growth guard: when idle (0 active batch slots), evict batch CoW caches & trim batch VMM
+        // to 0 B so `solo_only` long-context reaches full `max_ctx_` (256K); when batch slots are active,
+        // enforce the unified VRAM ceiling.
+        if (batch_ready_) {
+            size_t delta_bytes = 0ULL;
+            auto add_delta = [&](const std::vector<VmmLazyKvArena>& vec, size_t need_b) {
+                for (const auto& a : vec) {
+                    if (!a.is_valid()) continue;
+                    const size_t cur_c = a.committed_bytes();
+                    if (need_b > cur_c) {
+                        const size_t gran = (a.granularity_bytes() > 0ULL)
+                            ? a.granularity_bytes() : VmmLazyKvArena::kDefaultChunkBytes;
+                        const size_t target = (std::min)(a.reserved_bytes(), paged_kv_align_up_any(need_b, gran));
+                        if (target > cur_c) delta_bytes += (target - cur_c);
+                    }
+                }
+            };
+            add_delta(vmm_qsa_k4v4_,   need_k4v4);
+            add_delta(vmm_qsa_sc_,     need_sc);
+            add_delta(vmm_qsa_blk_i8_, need_bi8);
+            add_delta(vmm_qsa_blk_sc_, need_bsc);
+
+            if (delta_bytes > 0ULL && !check_unified_vram_headroom_locked(delta_bytes)) {
+                if (st_main_) (void)cudaStreamSynchronize(st_main_);
+                if (state_slab_.is_valid()) (void)state_slab_.trim_unused_tail();
+                if (qsa_kv_pool_.is_valid()) {
+                    qsa_kv_pool_.evict_all_prefix_cache();
+                    (void)qsa_kv_pool_.trim_unused_vmm_tail();
+                }
+                recycle_all_cow_gdn_cache_locked();
+                if (any_batch_slot_active_locked() && !check_unified_vram_headroom_locked(delta_bytes)) {
+                    throw std::runtime_error("FlashNextRunner solo VMM commit exceeds unified VRAM budget ceiling");
+                }
+            }
+        }
+
         for (int q = 0; q < n_qsa_layers_; ++q) {
             const size_t qs = static_cast<size_t>(q);
             if (qs < vmm_qsa_k4v4_.size() && vmm_qsa_k4v4_[qs].is_valid()) {
@@ -2138,6 +2410,16 @@ private:
         for (auto& a : vmm_qsa_sc_)     { if (a.is_valid()) (void)a.trim_to(keep); }
         for (auto& a : vmm_qsa_blk_i8_) { if (a.is_valid()) (void)a.trim_to(keep); }
         for (auto& a : vmm_qsa_blk_sc_) { if (a.is_valid()) (void)a.trim_to(keep); }
+    }
+
+    // Phase 4b: Trim all solo VMM QSA KV backing to 0 B (called on batch admit & after Slot[0] promote migration!).
+    // Caller must synchronize all GPU streams touching solo QSA KV first.
+    void trim_vmm_kv_to_zero_locked() noexcept {
+        if (!vmm_kv_enabled_) return;
+        for (auto& a : vmm_qsa_k4v4_)   { if (a.is_valid()) (void)a.trim_to(0); }
+        for (auto& a : vmm_qsa_sc_)     { if (a.is_valid()) (void)a.trim_to(0); }
+        for (auto& a : vmm_qsa_blk_i8_) { if (a.is_valid()) (void)a.trim_to(0); }
+        for (auto& a : vmm_qsa_blk_sc_) { if (a.is_valid()) (void)a.trim_to(0); }
     }
 
     bool vmm_kv_active_any() const noexcept {
@@ -2252,8 +2534,13 @@ private:
 
         size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return;
-        // Keep >= 384 MiB safety headroom for CUDA Graphs + WDDM
+        // Keep >= 384 MiB safety headroom for CUDA Graphs + WDDM (and honor `--vram-mb` downward ceiling!)
         if (free_b < need + (384ULL << 20)) return;
+        if (cfg_.vram_mb_override > 0) {
+            const size_t cap_b  = static_cast<size_t>(cfg_.vram_mb_override) << 20;
+            const size_t used_b = (tot_b > free_b) ? (tot_b - free_b) : 0ULL;
+            if (used_b + need + (384ULL << 20) > cap_b) return;
+        }
 
         try {
             vram_ckpt_.arena = std::make_unique<StaticVramArena>(need);
@@ -2479,11 +2766,15 @@ private:
     }
 
     void reset_live_state_locked() {
-        const size_t gdn_S_all_b    = static_cast<size_t>(n_gdn_layers_) * gdn_hv_ * gdn_d_ * gdn_d_ * sizeof(float);
-        const size_t gdn_conv_all_b = static_cast<size_t>(n_gdn_layers_) * 3 * gdn_c_qkv_ * sizeof(__nv_bfloat16);
-        OPTC_CK(cudaMemsetAsync(d_gdn_S_all_, 0, gdn_S_all_b, st_main_));
-        OPTC_CK(cudaMemsetAsync(d_gdn_conv_all_, 0, gdn_conv_all_b, st_main_));
-        OPTC_CK(cudaMemsetAsync(d_ple_conv_state_, 0, static_cast<size_t>(4 * H_) * 9 * sizeof(__half), st_main_));
+        if (solo_recurrent_slab_base_ != nullptr && solo_slab_info_.total_bytes > 0ULL) {
+            OPTC_CK(cudaMemsetAsync(solo_recurrent_slab_base_, 0, solo_slab_info_.total_bytes, st_main_));
+        } else {
+            const size_t gdn_S_all_b    = static_cast<size_t>(n_gdn_layers_) * gdn_hv_ * gdn_d_ * gdn_d_ * sizeof(float);
+            const size_t gdn_conv_all_b = static_cast<size_t>(n_gdn_layers_) * 3 * gdn_c_qkv_ * sizeof(__nv_bfloat16);
+            OPTC_CK(cudaMemsetAsync(d_gdn_S_all_, 0, gdn_S_all_b, st_main_));
+            OPTC_CK(cudaMemsetAsync(d_gdn_conv_all_, 0, gdn_conv_all_b, st_main_));
+            OPTC_CK(cudaMemsetAsync(d_ple_conv_state_, 0, static_cast<size_t>(4 * H_) * 9 * sizeof(__half), st_main_));
+        }
         OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
         for (int q = 0; q < n_qsa_layers_; ++q) {
             auto& kv = qsa_kv_[static_cast<size_t>(q)];
@@ -4902,20 +5193,29 @@ public:
 
         const int prompt_n = static_cast<int>(prompt_ids.size());
         st.prompt_tokens = prompt_n;
+        solo_promoted_pending_ = false;
 
-        const bool greedy = (req.temperature <= 0.0f);
+        const float raw_temp = (req.temperature < 0.0f) ? 0.0f : req.temperature;
+        const int clamped_topk = (raw_temp <= 0.0f)
+            ? 1 : (std::max)(1, (std::min)(req.top_k, fn_launch::kMaxTopK));
+        const bool greedy = (raw_temp <= 0.0f || clamped_topk <= 1);
+        const float eff_min_p = (!greedy && req.has_min_p)
+            ? (std::max)(0.0f, (std::min)(0.9999f, req.min_p)) : 0.0f;
         const float eff_pres = (!greedy) ? req.presence_penalty : 0.0f;
         const float eff_freq = (!greedy) ? req.frequency_penalty : 0.0f;
-        const int32_t use_pen = (eff_pres != 0.0f || eff_freq != 0.0f) ? 1 : 0;
+        const float eff_rep  = (!greedy && req.repetition_penalty > 0.0f && req.repetition_penalty != 1.0f)
+            ? req.repetition_penalty : 1.0f;
+        const int32_t use_pen = (!greedy && (eff_pres != 0.0f || eff_freq != 0.0f || eff_rep != 1.0f)) ? 1 : 0;
 
         fn_launch::SampleParamsDevice sp{};
-        sp.top_k             = greedy ? 1 : (std::max)(1, (std::min)(req.top_k, fn_launch::kMaxTopK));
-        sp.temperature       = req.temperature;
-        sp.top_p             = req.top_p;
-        sp.min_p             = greedy ? 0.0f : 0.0f;
-        sp.seed              = (req.seed != 0) ? req.seed : 0x517CC1B727220A95ULL;
-        sp.presence_penalty  = eff_pres;
-        sp.frequency_penalty = eff_freq;
+        sp.top_k              = greedy ? 1 : clamped_topk;
+        sp.temperature        = greedy ? 0.0f : raw_temp;
+        sp.top_p              = (std::max)(0.01f, (std::min)(1.0f, req.top_p));
+        sp.min_p              = eff_min_p;
+        sp.seed               = (req.seed != 0) ? req.seed : 0x517CC1B727220A95ULL;
+        sp.presence_penalty   = eff_pres;
+        sp.frequency_penalty  = eff_freq;
+        sp.repetition_penalty = eff_rep;
 
         // 1) Live-VRAM + 1-Slot VRAM Mutable Checkpoint + Pinned Host Snapshot LCP Warm Prefix Reuse
         sync_pending_snapshot_locked();
@@ -5098,11 +5398,25 @@ public:
         FnStopStringFilter stop_filter;
         stop_filter.init(req.stop);
         std::string utf8_carry;
+        std::vector<int32_t> solo_emitted_ids;
+        solo_emitted_ids.reserve(256);
         bool client_ok = true, hit_eos = false, hit_user_stop = false;
+        bool promoted_out = false;
+        int32_t promote_anchor_tok = -1;
+
+        auto can_promote_now = [&](bool need_wrap_now, bool client_ok_now) -> bool {
+            return solo_promote_requested_.load(std::memory_order_acquire) &&
+                   !need_wrap_now &&
+                   client_ok_now && !hit_eos && !hit_user_stop &&
+                   st.completion_tokens < max_gen &&
+                   (cur_pos_ + 2 < max_ctx_) &&
+                   can_solo_promote_fit(cur_pos_);
+        };
 
         auto emit_token = [&](int32_t tid) -> bool {
             if (is_eos_token(tid)) { hit_eos = true; return false; }
             st.completion_tokens += 1;
+            solo_emitted_ids.push_back(tid);
             hooks_.emit_tokens(1);
             check_think_closed(tid);
             if (sam_enabled_) session_sam_.push_token(tid);
@@ -5125,7 +5439,10 @@ public:
             live_has_logits_ = false; live_has_next_tok_ = false;
             std::vector<int32_t> inject_seq;
             if (pending_anchor >= 0) inject_seq.push_back(pending_anchor);
-            for (int32_t wtid : wrap_safe_ids) inject_seq.push_back(wtid);
+            for (int32_t wtid : wrap_safe_ids) {
+                inject_seq.push_back(wtid);
+                solo_emitted_ids.push_back(wtid);
+            }
             if (!cb(think_wrap_str_)) client_ok = false;
             const int counted_wrap = (std::min)(static_cast<int>(wrap_safe_ids.size()), (std::max)(1, wrap_cost));
             st.completion_tokens += counted_wrap;
@@ -5150,6 +5467,10 @@ public:
         if (client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen) {
             live_has_logits_ = false; live_has_next_tok_ = false;
         }
+        if (can_promote_now(/*need_wrap_now=*/false, client_ok)) {
+            promoted_out = true;
+            promote_anchor_tok = next_tok;
+        }
 
         const bool can_use_dflash   = drafter_enabled_ && (use_pen == 0);
         const int  B_spec           = drafter_enabled_
@@ -5164,13 +5485,21 @@ public:
             : bayesian_spec_.config().sam_burst_min_k;
         (void)sam_min_k_check;
 
-        while (client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen && cur_pos_ + 2 < max_ctx_) {
-            if (in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
-                st.completion_tokens >= think_budget && st.completion_tokens + wrap_cost + 1 < max_gen) {
+        while (!promoted_out && client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen && cur_pos_ + 2 < max_ctx_) {
+            const bool need_wrap_now = in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                (st.completion_tokens >= think_budget ||
+                 detect_thinking_loop(solo_emitted_ids, cfg_.thinking_loop_tokens)) &&
+                st.completion_tokens + wrap_cost + 1 < max_gen;
+            if (need_wrap_now) {
                 next_tok = inject_think_wrap(next_tok);
                 if (!client_ok) break;
                 if (st.completion_tokens < max_gen && !emit_token(next_tok)) break;
                 continue;
+            }
+            if (can_promote_now(/*need_wrap_now=*/false, client_ok)) {
+                promoted_out = true;
+                promote_anchor_tok = next_tok;
+                break;
             }
 
             const int rem_total = max_gen - st.completion_tokens;
@@ -5299,6 +5628,12 @@ public:
                 ctrl.next_anchor_pos = cur_pos_;
 
                 h_spec_while_io_->host_cancel     = 0;
+                if (solo_promote_requested_.load(std::memory_order_seq_cst)) {
+                    int32_t expected = kCancelNone;
+                    std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                        .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                 std::memory_order_acq_rel, std::memory_order_relaxed);
+                }
                 h_spec_while_io_->rounds_executed = 0;
                 h_spec_while_io_->next_anchor_tok = next_tok;
                 h_spec_while_io_->next_anchor_pos = cur_pos_;
@@ -5406,12 +5741,31 @@ public:
 
                         if (stop_now) {
                             std::atomic_thread_fence(std::memory_order_release);
-                            h_spec_while_io_->host_cancel = 1;
+                            int32_t expected = kCancelNone;
+                            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                                .compare_exchange_strong(expected, kCancelClientAbort,
+                                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+                            if (!client_ok || hit_eos || hit_user_stop || st.completion_tokens >= max_gen) {
+                                r_idx += 1;
+                                break;
+                            }
+                        } else if (solo_promote_requested_.load(std::memory_order_acquire)) {
+                            int32_t expected = kCancelNone;
+                            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                                .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                         std::memory_order_acq_rel, std::memory_order_relaxed);
                         }
                         r_idx += 1;
                         continue;
                     }
+                    if (solo_promote_requested_.load(std::memory_order_acquire)) {
+                        int32_t expected = kCancelNone;
+                        std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                            .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                     std::memory_order_acq_rel, std::memory_order_relaxed);
+                    }
                     if (cudaEventQuery(ev_done_) == cudaSuccess) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
                         while (r_idx < max_rounds && h_spec_while_io_->rounds[r_idx].n_commit_ready > 0) {
                             const auto& rec = h_spec_while_io_->rounds[r_idx];
                             const int ready2 = rec.n_commit_ready;
@@ -5460,6 +5814,17 @@ public:
                 next_tok = h_spec_while_io_->next_anchor_tok;
                 if (live_valid_ && static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
                 if (static_cast<int>(vram_append_tokens_.size()) != cur_pos_) vram_append_tokens_.clear();
+                if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                    st.completion_tokens + wrap_cost + 1 < max_gen) {
+                    hit_eos = false;
+                    next_tok = inject_think_wrap(-1);
+                    if (client_ok && st.completion_tokens < max_gen) (void)emit_token(next_tok);
+                }
+                if (can_promote_now(/*need_wrap_now=*/false, client_ok)) {
+                    promoted_out = true;
+                    promote_anchor_tok = next_tok;
+                    break;
+                }
                 continue;
             }
 
@@ -5481,6 +5846,12 @@ public:
                 for (int e = 0; e < ctrl.num_eos; ++e) ctrl.eos_ids[e] = eos_ids_[static_cast<size_t>(e)];
 
                 h_while_io_->host_cancel = 0;
+                if (solo_promote_requested_.load(std::memory_order_seq_cst)) {
+                    int32_t expected = kCancelNone;
+                    std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                        .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                 std::memory_order_acq_rel, std::memory_order_relaxed);
+                }
                 for (int s = 0; s < steps; ++s) h_while_io_->out_ring[s] = -1;
 
                 h_ple_io_->req_seq     = ple_seq_counter_;
@@ -5550,16 +5921,36 @@ public:
                         }
                         if (stop_w) {
                             std::atomic_thread_fence(std::memory_order_release);
-                            h_while_io_->host_cancel = 1;
+                            int32_t expected = kCancelNone;
+                            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                                .compare_exchange_strong(expected, kCancelClientAbort,
+                                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+                            if (!client_ok || hit_eos || hit_user_stop || st.completion_tokens >= max_gen) {
+                                s_idx += 1;
+                                break;
+                            }
+                        } else if (solo_promote_requested_.load(std::memory_order_acquire)) {
+                            int32_t expected = kCancelNone;
+                            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                                .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                         std::memory_order_acq_rel, std::memory_order_relaxed);
                         }
                         s_idx += 1;
                         continue;
                     }
+                    if (solo_promote_requested_.load(std::memory_order_acquire)) {
+                        int32_t expected = kCancelNone;
+                        std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                            .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                                     std::memory_order_acq_rel, std::memory_order_relaxed);
+                    }
                     if (cudaEventQuery(ev_done_) == cudaSuccess) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
                         while (s_idx < steps && h_while_io_->out_ring[s_idx] >= 0) {
                             const int32_t tk2 = h_while_io_->out_ring[s_idx];
                             next_tok = tk2;
                             st.t1_tail_rounds += 1;
+                            if (!client_ok || hit_eos || hit_user_stop || st.completion_tokens >= max_gen) break;
                             if (!emit_token(tk2) || st.completion_tokens >= max_gen) break;
                             s_idx += 1;
                         }
@@ -5588,6 +5979,17 @@ public:
                     }
                     if (live_valid_ && static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
                     if (static_cast<int>(vram_append_tokens_.size()) != cur_pos_) vram_append_tokens_.clear();
+                }
+                if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                    st.completion_tokens + wrap_cost + 1 < max_gen) {
+                    hit_eos = false;
+                    next_tok = inject_think_wrap(-1);
+                    if (client_ok && st.completion_tokens < max_gen) (void)emit_token(next_tok);
+                }
+                if (can_promote_now(/*need_wrap_now=*/false, client_ok)) {
+                    promoted_out = true;
+                    promote_anchor_tok = next_tok;
+                    break;
                 }
                 continue;
             }
@@ -5623,7 +6025,7 @@ public:
             }
         }
 
-        if (client_ok) {
+        if (!promoted_out && client_ok) {
             if (!utf8_carry.empty()) {
                 std::string emit_str;
                 if (!stop_filter.feed(utf8_carry, emit_str)) {
@@ -5643,6 +6045,81 @@ public:
 
         auto t_dec1 = std::chrono::steady_clock::now();
         st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+
+        if (promoted_out) {
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+            sync_pending_snapshot_locked();
+
+            pending_solo_handoff_                   = SoloPromoteHandoff{};
+            pending_solo_handoff_.slot_id           = 0;
+            pending_solo_handoff_.committed_pos     = cur_pos_;
+            pending_solo_handoff_.prompt_tokens     = st.prompt_tokens;
+            pending_solo_handoff_.cache_n           = st.cache_n;
+            pending_solo_handoff_.emitted_tokens    = st.completion_tokens;
+            pending_solo_handoff_.next_anchor_tok   = promote_anchor_tok;
+            if (live_valid_ && static_cast<int>(live_tokens_.size()) == cur_pos_) {
+                pending_solo_handoff_.live_tokens = live_tokens_;
+            } else {
+                pending_solo_handoff_.live_tokens = prompt_ids;
+                if (cur_pos_ > prompt_n && solo_emitted_ids.size() > 1) {
+                    const size_t need_extra  = static_cast<size_t>(cur_pos_ - prompt_n);
+                    const size_t avail_extra = (std::min)(need_extra, solo_emitted_ids.size() - 1ULL);
+                    pending_solo_handoff_.live_tokens.insert(
+                        pending_solo_handoff_.live_tokens.end(),
+                        solo_emitted_ids.begin(),
+                        solo_emitted_ids.begin() + static_cast<std::ptrdiff_t>(avail_extra));
+                }
+            }
+            pending_solo_handoff_.solo_prefill_ms   = st.prefill_ms;
+            pending_solo_handoff_.solo_decode_ms    = st.decode_ms;
+            pending_solo_handoff_.utf8_carry        = std::move(utf8_carry);
+            pending_solo_handoff_.pending_stop_text = std::move(stop_filter.buf);
+            pending_solo_ple_history_               = ple_hist_;
+
+            fn_batch::FlashNextBatchSampleParamsDevice bsp{};
+            bsp.temperature        = sp.temperature;
+            bsp.top_k              = sp.top_k;
+            bsp.top_p              = sp.top_p;
+            bsp.min_p              = sp.min_p;
+            bsp.presence_penalty   = sp.presence_penalty;
+            bsp.frequency_penalty  = sp.frequency_penalty;
+            bsp.repetition_penalty = sp.repetition_penalty;
+            bsp.pos                = cur_pos_;
+            bsp.seed               = sp.seed;
+
+            pending_solo_sp_        = bsp;
+            pending_solo_use_pen_   = (use_pen != 0);
+            pending_solo_pen_counts_.clear();
+            if (pending_solo_use_pen_) {
+                for (int32_t tk : solo_emitted_ids) {
+                    if (tk >= 0 && tk < V_) {
+                        pending_solo_pen_counts_[tk] += 1;
+                    }
+                }
+            }
+
+            // Preserve `<think>` answer-room reserve & loop-detection state across c=1 -> c=2 promotion!
+            pending_solo_think_.reset();
+            pending_solo_think_.use_think_wrap  = use_think_wrap;
+            pending_solo_think_.in_think        = in_think;
+            pending_solo_think_.wrap_triggered  = wrap_triggered;
+            pending_solo_think_.max_gen         = max_gen;
+            pending_solo_think_.gen_n           = st.completion_tokens;
+            pending_solo_think_.think_budget    = think_budget;
+            pending_solo_think_.think_tail_text = think_tail_text;
+            if (in_think && !solo_emitted_ids.empty()) {
+                const size_t keep = (std::min)(solo_emitted_ids.size(), static_cast<size_t>(1024ULL));
+                pending_solo_think_.think_gen_ids.assign(
+                    solo_emitted_ids.end() - static_cast<std::ptrdiff_t>(keep),
+                    solo_emitted_ids.end());
+            }
+
+            solo_promoted_pending_ = true;
+            st.finish_reason       = "promoted";
+            return st;
+        }
+
+        clear_solo_promote_cancel();
 
         // Wave 2B Lever #5: Complete any in-flight async host snapshot & write through durably to NVMe!
         if (disk_kv_cache_ && snap_in_flight_) {
@@ -5813,6 +6290,2492 @@ public:
         OPTC_CK(cudaStreamSynchronize(st_main_));
         std::printf("  [PASS 11/11] Flash-Next %dx CUDA Graph Determinism (diff_bits=0) + Lossless Spec/SAM Parity!\n", replays);
         return true;
+    }
+
+    // =========================================================================
+    // Section 4j: Phase 4b Continuous Batching (`c=2..64`) — All 11 `IModelRunner` Overrides
+    // =========================================================================
+    bool supports_continuous_batching() const noexcept override {
+        return batch_ready_;
+    }
+
+    BatchCapabilities batch_capabilities() const override {
+        return batch_caps_;
+    }
+
+    bool tokenize_for_batch(
+        const GenerateRequest& req,
+        std::vector<int32_t>& out_tokens,
+        std::string& err_out) const override
+    {
+        if (!tok_ || !chat_tmpl_) {
+            err_out = "FlashNextRunner tokenizer or chat template not initialized";
+            return false;
+        }
+        try {
+            const std::string prompt = cfg_.reasoning_effort.empty()
+                ? chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json)
+                : chat_tmpl_->format_prompt_with_effort(
+                      req.messages, req.enable_thinking, req.tools_json, cfg_.reasoning_effort);
+            std::vector<int32_t> ids = tok_->encode(prompt);
+            if (ids.empty()) ids.push_back(normalize_tok_id(shape_.bos_token_id));
+            for (int32_t& id : ids) id = normalize_tok_id(id);
+            out_tokens = std::move(ids);
+            return true;
+        } catch (const std::exception& e) {
+            err_out = e.what();
+            out_tokens.clear();
+            return false;
+        }
+    }
+
+    bool decode_token_piece(
+        int32_t token_id,
+        std::string& utf8_carry,
+        std::string& out_piece) const override
+    {
+        if (!tok_ || token_id < 0 || token_id >= V_) {
+            out_piece.clear();
+            return false;
+        }
+        out_piece = tok_->decode_stream_piece(token_id, utf8_carry);
+        return true;
+    }
+
+    bool is_eos_token_id(int32_t token_id) const noexcept override {
+        return is_eos_token(token_id);
+    }
+
+    bool batch_admit_slot(const BatchSlotInit& init, int32_t& out_cache_n, std::string& err_out) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        out_cache_n = 0;
+        if (!batch_ready_) {
+            err_out = "FlashNextRunner continuous batching resources not initialized";
+            return false;
+        }
+        if (init.slot_id < 0 || init.slot_id >= batch_max_slots_configured_) {
+            err_out = "batch_admit_slot: slot_id out of configured range";
+            return false;
+        }
+        const int32_t prompt_n = static_cast<int32_t>(init.prompt_tokens.size());
+        if (prompt_n <= 0) {
+            err_out = "batch_admit_slot: prompt_tokens must be non-empty";
+            return false;
+        }
+        if (prompt_n >= max_ctx_) {
+            err_out = "batch_admit_slot: prompt length (" + std::to_string(prompt_n) +
+                      ") exceeds max_context (" + std::to_string(max_ctx_) + ")";
+            return false;
+        }
+
+        init_batch_engine_scratch();
+        if (solo_promoted_pending_) {
+            err_out = "batch_admit_slot: solo promotion handoff is pending";
+            return false;
+        }
+        const int sid = init.slot_id;
+        if (batch_slots_[static_cast<size_t>(sid)].active) {
+            release_batch_slot_locked(sid);
+        }
+
+        // Reclaim solo VMM KV pages before batch growth so solo + batch never stay doubly committed!
+        if (sid == 0 || vmm_kv_committed_bytes() > 0ULL) {
+            sync_pending_snapshot_locked();
+            if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+            invalidate_solo_live_state_locked();
+            trim_vmm_kv_to_zero_locked();
+        }
+
+        // Acquire per-slot contiguous GDN+PLE+idx_k_raw recurrent slab (`Slot[0]` aliases solo slab with 0 VMM!)
+        void* slot_ptr = nullptr;
+        if (state_slab_.is_valid()) {
+            if (sid > 0) {
+                const auto st_slab = state_slab_.stats();
+                const int dyn_active = st_slab.active_slots -
+                    ((st_slab.slot0_aliased && batch_slots_[0].active) ? 1 : 0);
+                if (st_slab.using_vmm && dyn_active >= st_slab.committed_slabs) {
+                    const size_t est_extra = paged_kv_align_up_any(
+                        st_slab.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
+                    if (!check_unified_vram_headroom_locked(est_extra) ||
+                        (batch_caps_.dynamic_vram_budget_bytes > 0ULL &&
+                         (batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes)) {
+                        if (st_main_) (void)cudaStreamSynchronize(st_main_);
+                        if (state_slab_.is_valid()) {
+                            (void)state_slab_.trim_unused_tail();
+                        }
+                        if (qsa_kv_pool_.is_valid()) {
+                            qsa_kv_pool_.evict_all_prefix_cache();
+                            (void)qsa_kv_pool_.trim_unused_vmm_tail();
+                        }
+                        recycle_all_cow_gdn_cache_locked();
+                    }
+                    if (!check_unified_vram_headroom_locked(est_extra)) {
+                        err_out = "batch_admit_slot: unified VRAM budget ceiling reached before state slab commit";
+                        return false;
+                    }
+                }
+            }
+            if (!state_slab_.acquire_slot(sid, slot_ptr, /*zero_on_acquire=*/false)) {
+                err_out = "batch_admit_slot: failed to acquire state slab: " + state_slab_.last_error();
+                return false;
+            }
+            state_slab_ptrs_dirty_ = true;
+        }
+
+        // CoW prefix block reuse on full 512-token boundaries strictly < prompt_n:
+        // Requires BOTH QSA KV pages in `qsa_kv_pool_` AND matching GDN+PLE+idx_k_raw boundary slab + `PleNgramHistory`!
+        int32_t                   cow_blocks_hit  = 0;
+        uint64_t                  last_hit_hash   = 0ULL;
+        const FnBatchCowGdnEntry* matched_gdn_ent = nullptr;
+        const int32_t max_cow_blocks = (prompt_n > 1) ? ((prompt_n - 1) / kKvPageTokens) : 0;
+        std::vector<uint64_t> block_hashes;
+        if (n_qsa_layers_ > 0 && max_cow_blocks > 0 && qsa_kv_pool_.is_valid()) {
+            block_hashes.resize(static_cast<size_t>(max_cow_blocks));
+            uint64_t h = 0ULL;
+            for (int32_t b = 0; b < max_cow_blocks; ++b) {
+                h = hash_kv_prefix_block(
+                    h,
+                    init.prompt_tokens.data() + static_cast<size_t>(b) * static_cast<size_t>(kKvPageTokens),
+                    kKvPageTokens);
+                block_hashes[static_cast<size_t>(b)] = h;
+            }
+
+            int32_t max_gdn_supported_blocks = 0;
+            std::vector<const FnBatchCowGdnEntry*> gdn_entries(static_cast<size_t>(max_cow_blocks), nullptr);
+            for (int32_t b = 1; b <= max_cow_blocks; ++b) {
+                const auto* gdn_ent = lookup_cow_gdn_entry_locked(
+                    block_hashes[static_cast<size_t>(b - 1)], b * kKvPageTokens);
+                if (gdn_ent != nullptr && gdn_ent->slab_buf.ptr != nullptr &&
+                    gdn_ent->slab_buf.bytes == solo_slab_info_.total_bytes) {
+                    gdn_entries[static_cast<size_t>(b - 1)] = gdn_ent;
+                    max_gdn_supported_blocks = b;
+                }
+            }
+
+            if (max_gdn_supported_blocks > 0) {
+                int32_t acquired_blocks = 0;
+                for (int32_t b = 0; b < max_gdn_supported_blocks; ++b) {
+                    int32_t pid = -1;
+                    const int32_t* blk_toks =
+                        init.prompt_tokens.data() + static_cast<size_t>(b) * static_cast<size_t>(kKvPageTokens);
+                    if (!qsa_kv_pool_.try_acquire_prefix_block(
+                            sid, block_hashes[static_cast<size_t>(b)], pid, blk_toks, kKvPageTokens)) {
+                        break;
+                    }
+                    ++acquired_blocks;
+                }
+                if (acquired_blocks > 0) {
+                    int32_t best_b = 0;
+                    const FnBatchCowGdnEntry* best_ent = nullptr;
+                    for (int32_t b = acquired_blocks; b >= 1; --b) {
+                        const auto* gdn_ent = gdn_entries[static_cast<size_t>(b - 1)];
+                        if (gdn_ent != nullptr) {
+                            best_b   = b;
+                            best_ent = gdn_ent;
+                            break;
+                        }
+                    }
+                    if (best_b == acquired_blocks && best_ent != nullptr) {
+                        cow_blocks_hit  = best_b;
+                        last_hit_hash   = block_hashes[static_cast<size_t>(cow_blocks_hit - 1)];
+                        matched_gdn_ent = best_ent;
+                    } else if (best_b > 0 && best_ent != nullptr) {
+                        qsa_kv_pool_.release_slot_pages(sid, 0ULL, /*keep_cow_prefix=*/true);
+                        int32_t re_acq = 0;
+                        for (int32_t b = 0; b < best_b; ++b) {
+                            int32_t pid = -1;
+                            const int32_t* blk_toks =
+                                init.prompt_tokens.data() + static_cast<size_t>(b) * static_cast<size_t>(kKvPageTokens);
+                            if (!qsa_kv_pool_.try_acquire_prefix_block(
+                                    sid, block_hashes[static_cast<size_t>(b)], pid, blk_toks, kKvPageTokens)) {
+                                break;
+                            }
+                            ++re_acq;
+                        }
+                        if (re_acq == best_b) {
+                            cow_blocks_hit  = best_b;
+                            last_hit_hash   = block_hashes[static_cast<size_t>(cow_blocks_hit - 1)];
+                            matched_gdn_ent = best_ent;
+                        } else {
+                            qsa_kv_pool_.release_slot_pages(sid, 0ULL, /*keep_cow_prefix=*/true);
+                            (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                        }
+                    } else {
+                        qsa_kv_pool_.release_slot_pages(sid, 0ULL, /*keep_cow_prefix=*/true);
+                        (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                    }
+                }
+            }
+        }
+
+        // Reserve QSA KV lease for remaining uncached prompt pages BEFORE issuing any slab H2D/memset!
+        uint64_t lease_id    = 0ULL;
+        int32_t  lease_pages = 0;
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            const int32_t prompt_pages = (prompt_n + kKvPageTokens - 1) / kKvPageTokens;
+            lease_pages = (std::max)(int32_t{0}, static_cast<int32_t>(prompt_pages - cow_blocks_hit));
+            if (!qsa_kv_pool_.try_reserve_lease(sid, lease_pages, lease_id)) {
+                if (cow_blocks_hit > 0) {
+                    qsa_kv_pool_.release_slot_pages(sid, 0ULL, /*keep_cow_prefix=*/true);
+                    (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                }
+                if (state_slab_.is_valid()) {
+                    state_slab_.release_slot(sid);
+                    state_slab_ptrs_dirty_ = true;
+                }
+                err_out = "batch_admit_slot: failed to reserve QSA KV lease: " + qsa_kv_pool_.last_error();
+                return false;
+            }
+            if (cow_blocks_hit > 0) {
+                (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+            }
+        }
+
+        // Restore CoW GDN+PLE+idx_k_raw slab OR zero fresh slot slab cleanly on st_main_!
+        const int32_t ple_eos = batch_ple_eos_id();
+        if (slot_ptr != nullptr && solo_slab_info_.total_bytes > 0ULL) {
+            if (cow_blocks_hit > 0 && matched_gdn_ent != nullptr) {
+                const cudaError_t ce = cudaMemcpyAsync(
+                    slot_ptr, matched_gdn_ent->slab_buf.ptr, solo_slab_info_.total_bytes,
+                    cudaMemcpyHostToDevice, st_main_);
+                if (ce != cudaSuccess) {
+                    if (st_main_) (void)cudaStreamSynchronize(st_main_);
+                    if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+                        qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
+                        (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                    }
+                    state_slab_.release_slot(sid);
+                    state_slab_ptrs_dirty_ = true;
+                    err_out = std::string("batch_admit_slot: pinned GDN/PLE H2D restore failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                slot_ple_histories_[static_cast<size_t>(sid)] = matched_gdn_ent->ple_history;
+                note_cow_gdn_hit_locked(last_hit_hash);
+            } else {
+                const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, solo_slab_info_.total_bytes, st_main_);
+                if (ce != cudaSuccess) {
+                    if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+                        qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
+                        (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                    }
+                    state_slab_.release_slot(sid);
+                    state_slab_ptrs_dirty_ = true;
+                    err_out = std::string("batch_admit_slot: slab cudaMemsetAsync failed: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                slot_ple_histories_[static_cast<size_t>(sid)] = fn_launch::PleNgramHistoryPod{ple_eos, ple_eos};
+            }
+        } else {
+            slot_ple_histories_[static_cast<size_t>(sid)] = fn_launch::PleNgramHistoryPod{ple_eos, ple_eos};
+        }
+
+        // Resolve per-slot sampling parameters identically to solo `generate()`
+        const float raw_temp    = init.has_temperature        ? init.temperature        : cfg_.default_temperature;
+        const float eff_temp    = (raw_temp < 0.0f) ? 0.0f : raw_temp;
+        const float eff_top_p   = init.has_top_p              ? init.top_p              : cfg_.default_top_p;
+        const int   eff_top_k   = init.has_top_k              ? init.top_k              : cfg_.default_top_k;
+        const float eff_min_p   = init.has_min_p
+            ? (std::max)(0.0f, (std::min)(0.9999f, init.min_p)) : 0.0f;
+        const uint64_t eff_seed = (init.has_seed && init.seed != 0) ? init.seed : 0x517CC1B727220A95ULL;
+        const float eff_pres    = init.has_presence_penalty   ? init.presence_penalty   : cfg_.default_presence_penalty;
+        const float eff_freq    = init.has_frequency_penalty  ? init.frequency_penalty  : cfg_.default_frequency_penalty;
+        const float eff_rep_raw = init.has_repetition_penalty ? init.repetition_penalty : cfg_.default_repetition_penalty;
+        const float eff_rep     = (eff_rep_raw > 0.0f && eff_rep_raw != 1.0f) ? eff_rep_raw : 1.0f;
+
+        fn_batch::FlashNextBatchSampleParamsDevice sp{};
+        const int clamped_topk = (eff_temp <= 0.0f)
+            ? 1 : (std::max)(1, (std::min)(eff_top_k, fn_batch::kFnBatchSamplerMaxTopK));
+        const bool is_greedy = (eff_temp <= 0.0f || clamped_topk <= 1);
+        sp.temperature        = is_greedy ? 0.0f : eff_temp;
+        sp.top_k              = is_greedy ? 1 : clamped_topk;
+        sp.top_p              = (std::max)(0.01f, (std::min)(1.0f, eff_top_p));
+        sp.min_p              = is_greedy ? 0.0f : eff_min_p;
+        sp.presence_penalty   = is_greedy ? 0.0f : eff_pres;
+        sp.frequency_penalty  = is_greedy ? 0.0f : eff_freq;
+        sp.repetition_penalty = is_greedy ? 1.0f : eff_rep;
+        sp.pos                = cow_blocks_hit * kKvPageTokens;
+        sp.seed               = eff_seed;
+
+        auto& sl = batch_slots_[static_cast<size_t>(sid)];
+        sl.reset();
+        sl.active             = true;
+        sl.slot_id            = sid;
+        sl.req_id             = init.req_id;
+        sl.prompt_n           = prompt_n;
+        sl.cur_pos            = cow_blocks_hit * kKvPageTokens;
+        sl.num_qsa_pages      = cow_blocks_hit;
+        sl.lease_id           = lease_id;
+        sl.lease_reserved     = lease_pages;
+        sl.lease_materialized = 0;
+        sl.hashed_blocks      = cow_blocks_hit;
+        sl.registered_blocks  = cow_blocks_hit;
+        sl.last_block_hash    = last_hit_hash;
+        sl.sample_params      = sp;
+        sl.use_pen            = (!is_greedy) &&
+                                (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || sp.repetition_penalty != 1.0f);
+        sl.prompt_tokens      = init.prompt_tokens;
+
+        // Initialize per-slot `<think>` answer-room reserve & loop-detection state (matches solo `generate()`)
+        int slot_max_gen = (init.max_tokens > 0) ? init.max_tokens : 64;
+        const int slot_avail_ctx = (std::max)(1, max_ctx_ - prompt_n - 2);
+        if (slot_max_gen > slot_avail_ctx) slot_max_gen = slot_avail_ctx;
+        const bool slot_think_wrap = init.enable_thinking && supports_think_ &&
+                                     !think_wrap_str_.empty() && !think_wrap_raw_ids_.empty();
+        const int slot_reserve = slot_think_wrap ? compute_answer_room_reserve(slot_max_gen) : 0;
+        const int wrap_cost    = slot_think_wrap
+            ? (std::min)(static_cast<int>(think_wrap_raw_ids_.size()), (std::max)(1, slot_max_gen / 4)) : 0;
+        sl.use_think_wrap      = slot_think_wrap;
+        sl.in_think            = slot_think_wrap;
+        sl.wrap_triggered      = false;
+        sl.max_gen             = slot_max_gen;
+        sl.gen_n               = 0;
+        sl.think_budget        = (slot_reserve > 0 && slot_max_gen > slot_reserve + wrap_cost + 1)
+            ? (slot_max_gen - slot_reserve - wrap_cost)
+            : ((slot_reserve > 0 && slot_max_gen >= 32) ? (std::max)(1, slot_max_gen / 4) : slot_max_gen);
+
+        out_cache_n = cow_blocks_hit * kKvPageTokens;
+        return true;
+    }
+
+    void batch_release_slot(int32_t slot_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!batch_ready_ || slot_id < 0 || slot_id >= batch_max_slots_configured_) {
+            return;
+        }
+        release_batch_slot_locked(slot_id);
+    }
+
+    BatchStepResult submit_batch_step(const BatchStepPlan& plan) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        const auto t_step0 = std::chrono::steady_clock::now();
+        BatchStepResult res{};
+        if (!batch_ready_) {
+            res.ok = false;
+            return res;
+        }
+
+        const int n_ops = static_cast<int>(plan.seq_ops.size());
+        if (n_ops == 0 || plan.total_rows <= 0) {
+            res.ok = true;
+            populate_batch_pool_stats(res);
+            return res;
+        }
+
+        // Independent decode_rows & varlen_rows validation (`separate_decode_prefill_budget = true`)
+        const int64_t max_row_cap = static_cast<int64_t>(
+            (std::min)(fn_batch::kFnBatchMaxTokBudget, max_batch_cap_));
+        int64_t decode_rows = 0;
+        int64_t varlen_rows = 0;
+        for (const auto& op : plan.seq_ops) {
+            if (op.slot_id < 0) continue;
+            if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
+                ++decode_rows;
+            } else if (op.n_tokens > 0) {
+                varlen_rows += static_cast<int64_t>(op.n_tokens);
+            }
+        }
+        if (n_ops > fn_batch::kFnBatchMaxSlots ||
+            decode_rows > max_row_cap ||
+            varlen_rows > max_row_cap) {
+            res.ok = false;
+            populate_batch_pool_stats(res);
+            return res;
+        }
+
+        // Step 1: Validate ops and allocate/CoW-guard QSA KV pages.
+        std::array<bool, fn_batch::kFnBatchMaxSlots>        op_failed{};
+        std::array<std::string, fn_batch::kFnBatchMaxSlots> op_err{};
+        std::array<bool, fn_batch::kFnBatchMaxSlots>        slot_bt_dirty{};
+        int valid_ops = 0;
+
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0) continue;
+            if (op.slot_id >= batch_max_slots_configured_ ||
+                !batch_slots_[static_cast<size_t>(op.slot_id)].active) {
+                op_failed[static_cast<size_t>(i)] = true;
+                op_err[static_cast<size_t>(i)]    = "Batch slot is not admitted/active";
+                continue;
+            }
+            if (op.n_tokens <= 0 || op.start_pos < 0 ||
+                (static_cast<int64_t>(op.start_pos) + static_cast<int64_t>(op.n_tokens)) > static_cast<int64_t>(max_ctx_) ||
+                op.token_offset < 0 ||
+                (static_cast<int64_t>(op.token_offset) + static_cast<int64_t>(op.n_tokens)) > static_cast<int64_t>(plan.flat_token_ids.size())) {
+                op_failed[static_cast<size_t>(i)] = true;
+                op_err[static_cast<size_t>(i)]    = "Batch step op position or token slice out of bounds";
+                continue;
+            }
+
+            auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+                const int32_t end_pos      = op.start_pos + op.n_tokens;
+                const int32_t pages_needed = (end_pos + kKvPageTokens - 1) / kKvPageTokens;
+                if (pages_needed > sl.num_qsa_pages) {
+                    const int32_t delta = pages_needed - sl.num_qsa_pages;
+                    if (!ensure_kv_commit_headroom_locked(delta)) {
+                        op_failed[static_cast<size_t>(i)] = true;
+                        op_err[static_cast<size_t>(i)]    = "QSA KV page commit exceeds unified VRAM budget ceiling";
+                        continue;
+                    }
+                    if (sl.lease_id != 0ULL) {
+                        const int32_t need_mat = sl.lease_materialized + delta;
+                        if (need_mat > sl.lease_reserved) {
+                            const int32_t ext = need_mat - sl.lease_reserved;
+                            if (!qsa_kv_pool_.try_extend_lease(sl.lease_id, ext)) {
+                                op_failed[static_cast<size_t>(i)] = true;
+                                op_err[static_cast<size_t>(i)]    = "QSA KV pool lease extension failed: " + qsa_kv_pool_.last_error();
+                                continue;
+                            }
+                            sl.lease_reserved += ext;
+                        }
+                    }
+                    std::vector<int32_t> new_pages;
+                    if (!qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
+                        op_failed[static_cast<size_t>(i)] = true;
+                        op_err[static_cast<size_t>(i)]    = "QSA KV page allocation failed: " + qsa_kv_pool_.last_error();
+                        continue;
+                    }
+                    sl.num_qsa_pages += delta;
+                    if (sl.lease_id != 0ULL) {
+                        sl.lease_materialized += delta;
+                    }
+                    slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                }
+                const int32_t first_lp = op.start_pos / kKvPageTokens;
+                const int32_t last_lp  = (op.start_pos + op.n_tokens - 1) / kKvPageTokens;
+                const int32_t cow_lim  = (std::min)(last_lp, sl.registered_blocks - 1);
+                if (first_lp <= cow_lim) {
+                    const auto bt_before = qsa_kv_pool_.slot_block_table_copy(op.slot_id);
+                    bool cow_ok = true;
+                    for (int32_t lp = first_lp; lp <= cow_lim; ++lp) {
+                        const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
+                            ? bt_before[static_cast<size_t>(lp)] : -1;
+                        if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                            !ensure_kv_commit_headroom_locked(1)) {
+                            op_failed[static_cast<size_t>(i)] = true;
+                            op_err[static_cast<size_t>(i)]    = "QSA KV CoW writable page commit exceeds unified VRAM budget ceiling";
+                            cow_ok = false;
+                            break;
+                        }
+                        const int32_t wp = qsa_kv_pool_.ensure_writable_page(op.slot_id, lp, st_main_, sl.lease_id);
+                        if (wp < 0) {
+                            op_failed[static_cast<size_t>(i)] = true;
+                            op_err[static_cast<size_t>(i)]    = "QSA KV CoW writable guard failed: " + qsa_kv_pool_.last_error();
+                            cow_ok = false;
+                            break;
+                        }
+                        if (wp != old_pid) {
+                            slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                        }
+                    }
+                    if (!cow_ok) continue;
+                }
+            }
+            ++valid_ops;
+        }
+
+        if (valid_ops == 0) {
+            res.ok = true;
+            res.slot_outputs.reserve(static_cast<size_t>(n_ops));
+            for (int i = 0; i < n_ops; ++i) {
+                const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+                if (op.slot_id < 0) continue;
+                BatchStepSlotOutput out{};
+                out.slot_id   = op.slot_id;
+                out.failed    = op_failed[static_cast<size_t>(i)];
+                out.error_msg = op_err[static_cast<size_t>(i)];
+                res.slot_outputs.push_back(std::move(out));
+            }
+            populate_batch_pool_stats(res);
+            res.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+            return res;
+        }
+
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
+                if (slot_bt_dirty[static_cast<size_t>(sid)]) {
+                    OPTC_CK(qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_) ? cudaSuccess : cudaErrorUnknown);
+                }
+            }
+        }
+        if (state_slab_ptrs_dirty_ && state_slab_.is_valid()) {
+            OPTC_CK(state_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
+            state_slab_ptrs_dirty_ = false;
+        }
+
+        const fn_batch::FlashNextBatchQsaKvDesc kv_desc =
+            (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid())
+                ? fn_batch::to_fn_batch_qsa_kv_desc(qsa_kv_pool_.device_view())
+                : fn_batch::FlashNextBatchQsaKvDesc{};
+
+        // Step 2: Partition valid ops into pure 1-token decode ops vs varlen prefill ops.
+        std::array<int32_t, fn_batch::kFnBatchMaxSlots> decode_op_indices{};
+        std::array<int32_t, fn_batch::kFnBatchMaxSlots> varlen_op_indices{};
+        int n_decode_ops = 0;
+        int n_varlen_ops = 0;
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0 || op_failed[static_cast<size_t>(i)]) continue;
+            if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
+                decode_op_indices[static_cast<size_t>(n_decode_ops++)] = i;
+            } else {
+                varlen_op_indices[static_cast<size_t>(n_varlen_ops++)] = i;
+            }
+        }
+
+        std::array<int32_t, fn_batch::kFnBatchMaxSlots> op_sampled_tok{};
+        std::array<bool, fn_batch::kFnBatchMaxSlots>    op_has_sampled_tok{};
+
+        // Sub-step 2A: Pure batched decode ops (2-segment CUDA-Graphed buckets {1,2,4,8,16,24,32,40,48,56,64} + overlapped PLE!)
+        if (n_decode_ops > 0) {
+            const int bucket_b = select_batch_graph_bucket(n_decode_ops);
+            const int B = (bucket_b <= static_cast<int>(max_row_cap)) ? bucket_b : n_decode_ops;
+
+            fn_batch::FlashNextBatchStepMetaDevice meta{};
+            std::memset(&meta, 0, sizeof(meta));
+            for (int r = 0; r < fn_batch::kFnBatchMaxTokBudget; ++r) meta.row_to_slot[r] = -1;
+            for (int s = 0; s < fn_batch::kFnBatchMaxSlots; ++s) {
+                meta.seq_slot_id[s]  = -1;
+                meta.emit_slot_id[s] = -1;
+            }
+            meta.n_rows = B;
+            meta.n_seqs = 0;
+            meta.n_emit = B;
+
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> flat_toks{};
+            std::array<fn_batch::FlashNextBatchSampleParamsDevice, fn_batch::kFnBatchMaxSlots> sp_rows{};
+            for (int r = 0; r < n_decode_ops; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const int32_t tk = normalize_tok_id(plan.flat_token_ids[static_cast<size_t>(op.token_offset)]);
+                flat_toks[static_cast<size_t>(r)] = tk;
+                meta.row_to_slot[r]  = op.slot_id;
+                meta.row_pos[r]      = op.start_pos;
+                meta.emit_row_idx[r] = r;
+                meta.emit_slot_id[r] = op.slot_id;
+                meta.emit_pos[r]     = op.start_pos;
+                sp_rows[static_cast<size_t>(r)]     = sl.sample_params;
+                sp_rows[static_cast<size_t>(r)].pos = op.start_pos;
+            }
+            for (int r = n_decode_ops; r < B; ++r) {
+                flat_toks[static_cast<size_t>(r)] = 0;
+                sp_rows[static_cast<size_t>(r)]   = fn_batch::FlashNextBatchSampleParamsDevice{};
+            }
+
+            std::vector<fn_batch::FlashNextSparsePenaltyEntry> pen_entries;
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots + 1> pen_row_offsets{};
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> pen_use_pen{};
+            pack_sparse_penalties_to_host(meta.emit_slot_id, B, pen_entries, pen_row_offsets, pen_use_pen);
+
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> dec_out{};
+            run_batched_decode_step_locked(
+                B, flat_toks.data(), meta, sp_rows.data(),
+                pen_entries.data(), pen_entries.size(),
+                pen_row_offsets.data(), pen_use_pen.data(),
+                kv_desc, slab_desc_, dec_out.data());
+
+            for (int r = 0; r < n_decode_ops; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                op_sampled_tok[static_cast<size_t>(op_i)]     = dec_out[static_cast<size_t>(r)];
+                op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+            }
+        }
+
+        // Sub-step 2B: Varlen prefill ops (`n_rows <= max_row_cap`, overlapped coalesced NVMe PLE!)
+        if (n_varlen_ops > 0) {
+            fn_batch::FlashNextBatchStepMetaDevice meta{};
+            std::memset(&meta, 0, sizeof(meta));
+            for (int r = 0; r < fn_batch::kFnBatchMaxTokBudget; ++r) meta.row_to_slot[r] = -1;
+            for (int s = 0; s < fn_batch::kFnBatchMaxSlots; ++s) {
+                meta.seq_slot_id[s]  = -1;
+                meta.emit_slot_id[s] = -1;
+            }
+
+            std::vector<int32_t> flat_toks;
+            flat_toks.reserve(static_cast<size_t>((std::max)(int64_t{1}, varlen_rows)));
+            std::array<fn_batch::FlashNextBatchSampleParamsDevice, fn_batch::kFnBatchMaxSlots> sp_rows{};
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> varlen_emit_op_i{};
+            int row_cursor      = 0;
+            int seq_cursor      = 0;
+            int emit_cursor     = 0;
+            int max_pos_in_step = 0;
+
+            for (int vi = 0; vi < n_varlen_ops; ++vi) {
+                const int op_i = varlen_op_indices[static_cast<size_t>(vi)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                meta.seq_slot_id[seq_cursor]   = op.slot_id;
+                meta.seq_row_start[seq_cursor] = row_cursor;
+
+                for (int k = 0; k < op.n_tokens; ++k) {
+                    const int32_t tk = normalize_tok_id(plan.flat_token_ids[static_cast<size_t>(op.token_offset + k)]);
+                    flat_toks.push_back(tk);
+                    const int32_t p = op.start_pos + k;
+                    meta.row_to_slot[row_cursor] = op.slot_id;
+                    meta.row_pos[row_cursor]     = p;
+                    if (p > max_pos_in_step) max_pos_in_step = p;
+                    ++row_cursor;
+                }
+
+                if (op.emit_logits) {
+                    const int last_row = row_cursor - 1;
+                    meta.emit_row_idx[emit_cursor] = last_row;
+                    meta.emit_slot_id[emit_cursor] = op.slot_id;
+                    meta.emit_pos[emit_cursor]     = meta.row_pos[last_row];
+                    sp_rows[static_cast<size_t>(emit_cursor)]     = sl.sample_params;
+                    sp_rows[static_cast<size_t>(emit_cursor)].pos = meta.row_pos[last_row];
+                    varlen_emit_op_i[static_cast<size_t>(emit_cursor)] = op_i;
+                    ++emit_cursor;
+                }
+                ++seq_cursor;
+            }
+            meta.seq_row_start[seq_cursor] = row_cursor;
+            meta.n_rows = row_cursor;
+            meta.n_seqs = seq_cursor;
+            meta.n_emit = emit_cursor;
+
+            std::vector<fn_batch::FlashNextSparsePenaltyEntry> pen_entries;
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots + 1> pen_row_offsets{};
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> pen_use_pen{};
+            if (emit_cursor > 0) {
+                pack_sparse_penalties_to_host(meta.emit_slot_id, emit_cursor, pen_entries, pen_row_offsets, pen_use_pen);
+            }
+
+            std::array<int32_t, fn_batch::kFnBatchMaxSlots> varlen_out{};
+            run_batched_varlen_step_locked(
+                row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
+                flat_toks.data(), meta, sp_rows.data(),
+                pen_entries.data(), pen_entries.size(),
+                pen_row_offsets.data(), pen_use_pen.data(),
+                kv_desc, slab_desc_, varlen_out.data());
+
+            for (int e = 0; e < emit_cursor; ++e) {
+                const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
+                op_sampled_tok[static_cast<size_t>(op_i)]     = varlen_out[static_cast<size_t>(e)];
+                op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+            }
+        }
+
+        // Step 3: Update per-slot state, register completed 512-token CoW prefix blocks + GDN/PLE snapshots,
+        // apply per-slot `<think>` answer-room wrap, and emit raw tokens.
+        res.ok = true;
+        res.slot_outputs.reserve(static_cast<size_t>(n_ops));
+
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0) continue;
+
+            BatchStepSlotOutput out{};
+            out.slot_id = op.slot_id;
+            if (op_failed[static_cast<size_t>(i)]) {
+                out.failed    = true;
+                out.error_msg = op_err[static_cast<size_t>(i)];
+                res.slot_outputs.push_back(std::move(out));
+                continue;
+            }
+
+            auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int32_t new_pos = op.start_pos + op.n_tokens;
+            sl.cur_pos            = new_pos;
+            out.new_pos           = new_pos;
+
+            if (op.is_prefill) {
+                res.prefill_tokens_processed += op.n_tokens;
+                if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid() && !sl.prompt_tokens.empty()) {
+                    const int32_t max_reg_blocks = (sl.prompt_n > 1) ? ((sl.prompt_n - 1) / kKvPageTokens) : 0;
+                    const int32_t done_blocks    = (std::min)(max_reg_blocks, new_pos / kKvPageTokens);
+                    if (done_blocks > sl.hashed_blocks) {
+                        const auto bt = qsa_kv_pool_.slot_block_table_copy(op.slot_id);
+                        uint64_t h    = sl.last_block_hash;
+                        int32_t  new_hashed_blocks = sl.hashed_blocks;
+                        uint64_t new_last_hash     = sl.last_block_hash;
+                        for (int32_t b = sl.hashed_blocks; b < done_blocks; ++b) {
+                            const int32_t* blk_toks =
+                                sl.prompt_tokens.data() + static_cast<size_t>(b) * static_cast<size_t>(kKvPageTokens);
+                            h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
+                            const int32_t blk_end = (b + 1) * kKvPageTokens;
+                            if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
+                                // Capture GDN+PLE snapshots every 512 tok up to 4096, then every 2048 tok
+                                // so a long unique suffix never self-evicts a shorter shared system prompt.
+                                const bool want_gdn = (blk_end <= 4096) || ((blk_end % 2048) == 0);
+                                if (want_gdn && new_pos == blk_end &&
+                                    lookup_cow_gdn_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_gdn_entry_locked(
+                                        op.slot_id, h, blk_end,
+                                        slot_ple_histories_[static_cast<size_t>(op.slot_id)]);
+                                }
+                                if (qsa_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = (std::max)(sl.registered_blocks, b + 1);
+                                }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
+                            }
+                        }
+                        sl.hashed_blocks   = new_hashed_blocks;
+                        sl.last_block_hash = new_last_hash;
+                        if (sl.hashed_blocks >= max_reg_blocks) {
+                            sl.prompt_tokens.clear();
+                            sl.prompt_tokens.shrink_to_fit();
+                        }
+                    }
+                }
+            }
+
+            if (op.emit_logits && op_has_sampled_tok[static_cast<size_t>(i)]) {
+                auto arm_slot_think_wrap = [&]() {
+                    sl.pending_wrap_ids.resize(think_wrap_raw_ids_.size());
+                    for (size_t wi = 0; wi < think_wrap_raw_ids_.size(); ++wi) {
+                        sl.pending_wrap_ids[wi] = normalize_tok_id(think_wrap_raw_ids_[wi]);
+                    }
+                    sl.pending_wrap_pos = 0;
+                    sl.wrap_triggered   = true;
+                    sl.in_think         = false;
+                    sl.think_tail_text.clear();
+                    sl.think_gen_ids.clear();
+                };
+                auto update_slot_think_closed = [&](int32_t tid_chk) {
+                    if (!sl.in_think) return;
+                    if (think_end_tok_ >= 0) {
+                        if (tid_chk == think_end_tok_) {
+                            sl.in_think = false;
+                            sl.think_tail_text.clear();
+                            sl.think_gen_ids.clear();
+                        }
+                        return;
+                    }
+                    const std::string piece = tok_->decode_token(tid_chk);
+                    if (!piece.empty()) {
+                        sl.think_tail_text += piece;
+                        if (!think_close_tag_.empty() &&
+                            sl.think_tail_text.find(think_close_tag_) != std::string::npos) {
+                            sl.in_think = false;
+                            sl.think_tail_text.clear();
+                            sl.think_gen_ids.clear();
+                        } else if (sl.think_tail_text.size() > 64) {
+                            sl.think_tail_text.erase(0, sl.think_tail_text.size() - 32);
+                        }
+                    }
+                };
+
+                if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
+                    // Drain forced `<think>` wrap-up tokens one per decode step so each token is ingested
+                    // through QSA KV, GDN S/conv, and PLE history before resuming real answer sampling!
+                    const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                    if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                        sl.pending_wrap_ids.clear();
+                        sl.pending_wrap_pos = 0;
+                    }
+                    out.n_emitted         = 1;
+                    out.emitted_tokens[0] = wtok;
+                    out.hit_eos           = false;
+                    sl.gen_n             += 1;
+                    res.decode_tokens_emitted += 1;
+                    if (sl.use_pen) {
+                        sl.pen_counts[wtok] += 1;
+                    }
+                } else {
+                    const int32_t tok = op_sampled_tok[static_cast<size_t>(i)];
+                    const bool is_eos = (tok < 0 || tok >= V_ || is_eos_token(tok));
+                    const int wrap_sz = static_cast<int>(think_wrap_raw_ids_.size());
+                    const bool can_wrap = sl.use_think_wrap && sl.in_think && !sl.wrap_triggered &&
+                                          (wrap_sz > 0) &&
+                                          (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                          (new_pos + wrap_sz + 2 < max_ctx_);
+                    if (is_eos && can_wrap) {
+                        arm_slot_think_wrap();
+                        const int32_t wtok = sl.pending_wrap_ids[sl.pending_wrap_pos++];
+                        if (sl.pending_wrap_pos >= sl.pending_wrap_ids.size()) {
+                            sl.pending_wrap_ids.clear();
+                            sl.pending_wrap_pos = 0;
+                        }
+                        out.n_emitted         = 1;
+                        out.emitted_tokens[0] = wtok;
+                        out.hit_eos           = false;
+                        sl.gen_n             += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.use_pen) {
+                            sl.pen_counts[wtok] += 1;
+                        }
+                    } else if (is_eos) {
+                        out.n_emitted = 0;
+                        out.hit_eos   = true;
+                    } else {
+                        out.n_emitted         = 1;
+                        out.emitted_tokens[0] = tok;
+                        out.hit_eos           = false;
+                        sl.gen_n             += 1;
+                        res.decode_tokens_emitted += 1;
+                        if (sl.use_pen) {
+                            sl.pen_counts[tok] += 1;
+                        }
+                        if (sl.in_think) {
+                            update_slot_think_closed(tok);
+                            if (sl.in_think) {
+                                sl.think_gen_ids.push_back(tok);
+                                if (sl.think_gen_ids.size() > 1024ULL) {
+                                    sl.think_gen_ids.erase(
+                                        sl.think_gen_ids.begin(),
+                                        sl.think_gen_ids.begin() + static_cast<std::ptrdiff_t>(sl.think_gen_ids.size() - 512ULL));
+                                }
+                                const bool can_wrap_after = sl.use_think_wrap && !sl.wrap_triggered &&
+                                                            (wrap_sz > 0) &&
+                                                            (sl.gen_n + wrap_sz < sl.max_gen) &&
+                                                            (new_pos + wrap_sz + 2 < max_ctx_);
+                                if (can_wrap_after &&
+                                    (sl.gen_n >= sl.think_budget ||
+                                     detect_thinking_loop(sl.think_gen_ids, cfg_.thinking_loop_tokens))) {
+                                    arm_slot_think_wrap();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            res.slot_outputs.push_back(std::move(out));
+        }
+
+        populate_batch_pool_stats(res);
+        res.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+        return res;
+    }
+
+    void signal_solo_promote() noexcept override {
+        solo_promote_requested_.store(true, std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        // PLE Deadlock Guard: ONLY CAS 0 -> kCancelPromoteToBatch (2) on `host_cancel`;
+        // NEVER touch `h_ple_io_->req_seq` or `ack_seq` so `poll_service_ple_request()` drains cleanly!
+        if (h_while_io_ != nullptr) {
+            int32_t expected = kCancelNone;
+            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+        if (h_spec_while_io_ != nullptr) {
+            int32_t expected = kCancelNone;
+            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                .compare_exchange_strong(expected, kCancelPromoteToBatch,
+                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+    }
+
+    bool try_promote_solo(SoloPromoteHandoff& out_handoff) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        clear_solo_promote_cancel();
+        if (!batch_ready_ || !solo_promoted_pending_) {
+            return false;
+        }
+
+        sync_pending_snapshot_locked();
+        if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        const int32_t committed_pos = pending_solo_handoff_.committed_pos;
+        const int32_t n_pages = (n_qsa_layers_ > 0 && committed_pos > 0)
+            ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens)
+            : 0;
+
+        if (!can_solo_promote_fit(committed_pos)) {
+            solo_promoted_pending_ = false;
+            return false;
+        }
+        if (n_qsa_layers_ > 0 && n_pages > ((max_ctx_ + kKvPageTokens - 1) / kKvPageTokens)) {
+            solo_promoted_pending_ = false;
+            return false;
+        }
+
+        init_batch_engine_scratch();
+
+        // Acquire Slot[0] in `state_slab_` (zero-copy aliased to `solo_recurrent_slab_base_` -> 0 B GDN/PLE copied!)
+        if (state_slab_.is_valid()) {
+            void* slot0_ptr = nullptr;
+            if (!state_slab_.acquire_slot(0, slot0_ptr, /*zero_on_acquire=*/false)) {
+                solo_promoted_pending_ = false;
+                return false;
+            }
+            state_slab_ptrs_dirty_ = true;
+        }
+
+        uint64_t lease_id = 0ULL;
+        if (n_qsa_layers_ > 0 && n_pages > 0) {
+            if (!ensure_kv_commit_headroom_locked(n_pages)) {
+                if (state_slab_.is_valid()) {
+                    state_slab_.release_slot(0);
+                    state_slab_ptrs_dirty_ = true;
+                }
+                solo_promoted_pending_ = false;
+                return false;
+            }
+            if (!qsa_kv_pool_.try_reserve_lease(0, n_pages, lease_id)) {
+                if (state_slab_.is_valid()) {
+                    state_slab_.release_slot(0);
+                    state_slab_ptrs_dirty_ = true;
+                }
+                solo_promoted_pending_ = false;
+                return false;
+            }
+            std::vector<int32_t> alloc_pages;
+            if (!qsa_kv_pool_.alloc_pages_for_slot(0, n_pages, alloc_pages, lease_id)) {
+                qsa_kv_pool_.release_lease(lease_id);
+                if (state_slab_.is_valid()) {
+                    state_slab_.release_slot(0);
+                    state_slab_ptrs_dirty_ = true;
+                }
+                solo_promoted_pending_ = false;
+                return false;
+            }
+            OPTC_CK(qsa_kv_pool_.sync_slot_block_table_to_device(0, st_main_) ? cudaSuccess : cudaErrorUnknown);
+        }
+        if (state_slab_ptrs_dirty_ && state_slab_.is_valid()) {
+            OPTC_CK(state_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
+            state_slab_ptrs_dirty_ = false;
+        }
+
+        // Migrate solo QSA K4V4 pages + Indexer K + partial `k_raw_cache` remainder -> Slot[0].
+        // Note: Any live rolling FP16 `K_tail`/`V_tail` pages are quantized inline via WHT-256 + INT4 K4V4
+        // into paged K4V4 storage (matching batched K4V4; not lossless relative to FP16 tail pages).
+        if (n_qsa_layers_ > 0 && committed_pos > 0 && qsa_kv_pool_.is_valid()) {
+            const auto kv_desc = fn_batch::to_fn_batch_qsa_kv_desc(qsa_kv_pool_.device_view());
+            migrate_solo_qsa_kv_to_slot0_locked(kv_desc, slab_desc_, committed_pos);
+        } else if (st_main_) {
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+
+        invalidate_solo_live_state_locked();
+        trim_vmm_kv_to_zero_locked();
+
+        auto& sl = batch_slots_[0];
+        sl.reset();
+        sl.active             = true;
+        sl.slot_id            = 0;
+        sl.prompt_n           = pending_solo_handoff_.prompt_tokens;
+        sl.cur_pos            = committed_pos;
+        sl.num_qsa_pages      = n_pages;
+        sl.lease_id           = lease_id;
+        sl.lease_reserved     = n_pages;
+        sl.lease_materialized = n_pages;
+        sl.hashed_blocks      = 0;
+        sl.registered_blocks  = 0;
+        sl.sample_params      = pending_solo_sp_;
+        sl.use_pen            = pending_solo_use_pen_;
+        sl.pen_counts         = std::move(pending_solo_pen_counts_);
+        sl.use_think_wrap     = pending_solo_think_.use_think_wrap;
+        sl.in_think           = pending_solo_think_.in_think;
+        sl.wrap_triggered     = pending_solo_think_.wrap_triggered;
+        sl.max_gen            = pending_solo_think_.max_gen;
+        sl.gen_n              = pending_solo_think_.gen_n;
+        sl.think_budget       = pending_solo_think_.think_budget;
+        sl.think_tail_text    = std::move(pending_solo_think_.think_tail_text);
+        sl.think_gen_ids      = std::move(pending_solo_think_.think_gen_ids);
+        pending_solo_think_.reset();
+        slot_ple_histories_[0] = pending_solo_ple_history_;
+
+        out_handoff            = std::move(pending_solo_handoff_);
+        solo_promoted_pending_ = false;
+        return true;
+    }
+
+    bool try_demote_to_solo(int32_t surviving_slot) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!batch_ready_ || surviving_slot < 0 || surviving_slot >= batch_max_slots_configured_) {
+            return false;
+        }
+        if (!batch_slots_[static_cast<size_t>(surviving_slot)].active) {
+            return false;
+        }
+        // Keep `surviving_slot` live for subsequent `submit_batch_step()` while trimming unused VMM tails.
+        if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+        if (qsa_kv_pool_.is_valid()) {
+            (void)qsa_kv_pool_.trim_unused_vmm_tail();
+        }
+        if (state_slab_.is_valid()) {
+            (void)state_slab_.trim_unused_tail();
+        }
+        return true;
+    }
+
+    size_t batch_committed_slab_bytes() const noexcept override {
+        return state_slab_.is_valid() ? state_slab_.committed_bytes() : 0ULL;
+    }
+
+    size_t batch_pinned_kv_bytes() const noexcept override {
+        return (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid())
+            ? qsa_kv_pool_.pinned_active_vmm_bytes()
+            : 0ULL;
+    }
+
+private:
+    // =========================================================================
+    // Section 4k: Phase 4b Continuous Batching Helpers, 2-Segment Decode Graphs & CoW Cache
+    // =========================================================================
+    int32_t batch_ple_eos_id() const noexcept {
+        if (ple_loaded_ && ple_store_) {
+            return fn_launch::ple_store_eos(ple_store_.get());
+        }
+        return !eos_ids_.empty() ? eos_ids_.front() : 0;
+    }
+
+    void invalidate_solo_live_state_locked() noexcept {
+        live_valid_        = false;
+        live_has_logits_   = false;
+        live_has_next_tok_ = false;
+        vram_ckpt_.valid   = false;
+        vram_append_tokens_.clear();
+    }
+
+    bool any_batch_slot_active_locked() const noexcept {
+        for (int s = 0; s < batch_max_slots_configured_; ++s) {
+            if (batch_slots_[static_cast<size_t>(s)].active) return true;
+        }
+        return false;
+    }
+
+    void clear_solo_promote_cancel() noexcept {
+        solo_promote_requested_.store(false, std::memory_order_release);
+        if (h_while_io_ != nullptr) {
+            int32_t expected = kCancelPromoteToBatch;
+            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_while_io_->host_cancel))
+                .compare_exchange_strong(expected, kCancelNone,
+                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+        if (h_spec_while_io_ != nullptr) {
+            int32_t expected = kCancelPromoteToBatch;
+            std::atomic_ref<int32_t>(*const_cast<int32_t*>(&h_spec_while_io_->host_cancel))
+                .compare_exchange_strong(expected, kCancelNone,
+                                         std::memory_order_acq_rel, std::memory_order_relaxed);
+        }
+    }
+
+    size_t batch_vmm_committed_bytes() const noexcept {
+        size_t tot = 0ULL;
+        if (qsa_kv_pool_.is_valid()) tot += qsa_kv_pool_.stats().committed_bytes;
+        if (state_slab_.is_valid())  tot += state_slab_.stats().committed_bytes;
+        return tot;
+    }
+
+    size_t unified_vram_committed_bytes() const noexcept {
+        return static_vram_base_bytes_ + vmm_kv_committed_bytes() + batch_vmm_committed_bytes();
+    }
+
+    bool check_unified_vram_headroom_locked(size_t est_extra_bytes) const noexcept {
+        if (batch_vram_budget_bytes_ == 0ULL) return true;
+        const size_t cur = unified_vram_committed_bytes();
+        return (cur <= batch_vram_budget_bytes_) &&
+               (est_extra_bytes <= (batch_vram_budget_bytes_ - cur));
+    }
+
+    bool ensure_kv_commit_headroom_locked(int delta_pages) {
+        if (delta_pages <= 0 || !qsa_kv_pool_.is_valid()) return true;
+        auto compute_est_extra = [&](int& out_new_commit) noexcept -> size_t {
+            const auto st_p = qsa_kv_pool_.stats();
+            if (!st_p.using_vmm) {
+                out_new_commit = 0;
+                return 0ULL;
+            }
+            const int occupied = st_p.active_pages + st_p.cached_evictable_pages;
+            out_new_commit = (std::max)(0, (occupied + delta_pages) - st_p.committed_pages);
+            if (out_new_commit <= 0) return 0ULL;
+            return paged_kv_align_up_any(
+                static_cast<size_t>(out_new_commit) * st_p.page_stride_bytes,
+                VmmLazyKvArena::kDefaultChunkBytes);
+        };
+
+        int new_commit_pages = 0;
+        size_t est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+
+        const bool over_elastic = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                  ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
+        if (!over_elastic && check_unified_vram_headroom_locked(est_extra)) {
+            return true;
+        }
+
+        if (st_main_) (void)cudaStreamSynchronize(st_main_);
+        if (state_slab_.is_valid()) {
+            (void)state_slab_.trim_unused_tail();
+        }
+        qsa_kv_pool_.evict_all_prefix_cache();
+        (void)qsa_kv_pool_.trim_unused_vmm_tail();
+        recycle_all_cow_gdn_cache_locked();
+
+        est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+        return check_unified_vram_headroom_locked(est_extra);
+    }
+
+    void populate_batch_pool_stats(BatchStepResult& res) const {
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            const auto st_p        = qsa_kv_pool_.stats();
+            res.kv_pages_used      = st_p.active_pages;
+            res.kv_pages_total     = st_p.total_pages;
+            res.kv_pages_committed = st_p.committed_pages;
+        } else {
+            res.kv_pages_used      = 0;
+            res.kv_pages_total     = batch_caps_.total_kv_pages;
+            res.kv_pages_committed = 0;
+        }
+    }
+
+    bool can_solo_promote_fit(int32_t committed_pos) const noexcept {
+        if (!batch_ready_ || batch_max_slots_configured_ < 2) return false;
+        if (batch_slots_[0].active) return false;
+        if (n_qsa_layers_ <= 0) return true;
+        if (!qsa_kv_pool_.is_valid()) return false;
+        const int32_t n_pages = (committed_pos > 0) ? ((committed_pos + kKvPageTokens - 1) / kKvPageTokens) : 0;
+        const auto st_p = qsa_kv_pool_.stats();
+        const int avail_phys  = st_p.free_pages + st_p.cached_evictable_pages;
+        const int avail_lease = st_p.total_pages - st_p.leased_pages;
+        if (n_pages > avail_phys || n_pages > avail_lease) return false;
+        const int new_commit_pages = (std::max)(0, (st_p.active_pages + n_pages) - st_p.committed_pages);
+        if (st_p.using_vmm && new_commit_pages > 0) {
+            const size_t est_extra = paged_kv_align_up_any(
+                static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
+                VmmLazyKvArena::kDefaultChunkBytes);
+            if (!check_unified_vram_headroom_locked(est_extra)) return false;
+        }
+        return true;
+    }
+
+    const FnBatchCowGdnEntry* lookup_cow_gdn_entry_locked(uint64_t block_hash, int32_t seq_len) {
+        auto it = batch_cow_gdn_cache_.find(block_hash);
+        if (it == batch_cow_gdn_cache_.end()) return nullptr;
+        if (it->second.seq_len != seq_len) return nullptr;
+        it->second.lru_tick = ++batch_cow_gdn_tick_;
+        return &it->second;
+    }
+
+    void note_cow_gdn_hit_locked(uint64_t block_hash) noexcept {
+        auto it = batch_cow_gdn_cache_.find(block_hash);
+        if (it == batch_cow_gdn_cache_.end()) return;
+        ++it->second.hit_count;
+        it->second.lru_tick = ++batch_cow_gdn_tick_;
+    }
+
+    void recycle_all_cow_gdn_cache_locked() noexcept {
+        for (auto& kv : batch_cow_gdn_cache_) {
+            if (kv.second.slab_buf.ptr != nullptr &&
+                kv.second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                batch_cow_pinned_pool_.push_back(std::move(kv.second.slab_buf));
+            }
+        }
+        batch_cow_gdn_cache_.clear();
+        batch_cow_gdn_bytes_ = 0;
+    }
+
+    bool capture_cow_gdn_entry_locked(
+        int32_t slot_id, uint64_t block_hash, int32_t seq_len, const fn_launch::PleNgramHistoryPod& ple_hist
+    ) {
+        if (solo_slab_info_.total_bytes == 0ULL || max_cow_gdn_bytes_ == 0ULL) return false;
+        if (solo_slab_info_.total_bytes > max_cow_gdn_bytes_) return false;
+        void* src_ptr = state_slab_.slot_ptr(slot_id);
+        if (src_ptr == nullptr) return false;
+
+        if (auto existing = batch_cow_gdn_cache_.find(block_hash); existing != batch_cow_gdn_cache_.end()) {
+            if (existing->second.seq_len == seq_len &&
+                existing->second.slab_buf.ptr != nullptr &&
+                existing->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                existing->second.lru_tick = ++batch_cow_gdn_tick_;
+                return true;
+            }
+            if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+            batch_cow_gdn_bytes_ -= (std::min)(batch_cow_gdn_bytes_, existing->second.slab_buf.bytes);
+            if (existing->second.slab_buf.ptr != nullptr &&
+                existing->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                batch_cow_pinned_pool_.push_back(std::move(existing->second.slab_buf));
+            }
+            batch_cow_gdn_cache_.erase(existing);
+        }
+
+        // Synchronize st_main_ BEFORE recycling any evicted pinned host buffer (zero in-flight H2D UAF!).
+        if (!batch_cow_gdn_cache_.empty() &&
+            (batch_cow_gdn_bytes_ + solo_slab_info_.total_bytes) > max_cow_gdn_bytes_) {
+            if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+            while (!batch_cow_gdn_cache_.empty() &&
+                   (batch_cow_gdn_bytes_ + solo_slab_info_.total_bytes) > max_cow_gdn_bytes_) {
+                auto lru_it = batch_cow_gdn_cache_.begin();
+                for (auto it = batch_cow_gdn_cache_.begin(); it != batch_cow_gdn_cache_.end(); ++it) {
+                    const bool it_unhit  = (it->second.hit_count == 0u);
+                    const bool lru_unhit = (lru_it->second.hit_count == 0u);
+                    if (it_unhit != lru_unhit) {
+                        if (it_unhit) lru_it = it;
+                    } else if (it->second.lru_tick < lru_it->second.lru_tick) {
+                        lru_it = it;
+                    }
+                }
+                batch_cow_gdn_bytes_ -= (std::min)(batch_cow_gdn_bytes_, lru_it->second.slab_buf.bytes);
+                if (lru_it->second.slab_buf.ptr != nullptr &&
+                    lru_it->second.slab_buf.bytes == solo_slab_info_.total_bytes) {
+                    batch_cow_pinned_pool_.push_back(std::move(lru_it->second.slab_buf));
+                }
+                batch_cow_gdn_cache_.erase(lru_it);
+            }
+        }
+
+        FnBatchCowGdnEntry ent;
+        ent.block_hash  = block_hash;
+        ent.seq_len     = seq_len;
+        ent.lru_tick    = ++batch_cow_gdn_tick_;
+        ent.ple_history = ple_hist;
+        while (!batch_cow_pinned_pool_.empty()) {
+            FnPinnedBuf cand = std::move(batch_cow_pinned_pool_.back());
+            batch_cow_pinned_pool_.pop_back();
+            if (cand.ptr != nullptr && cand.bytes == solo_slab_info_.total_bytes) {
+                ent.slab_buf = std::move(cand);
+                break;
+            }
+        }
+        if (ent.slab_buf.ptr == nullptr) {
+            if (!ent.slab_buf.alloc(solo_slab_info_.total_bytes)) {
+                return false;
+            }
+        }
+        const cudaError_t ce = cudaMemcpyAsync(
+            ent.slab_buf.ptr, src_ptr, solo_slab_info_.total_bytes, cudaMemcpyDeviceToHost, st_main_);
+        if (ce != cudaSuccess) {
+            batch_cow_pinned_pool_.push_back(std::move(ent.slab_buf));
+            (void)cudaGetLastError();
+            return false;
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        batch_cow_gdn_bytes_ += ent.slab_buf.bytes;
+        batch_cow_gdn_cache_[block_hash] = std::move(ent);
+        return true;
+    }
+
+    void release_batch_slot_locked(int32_t slot_id) {
+        auto& sl = batch_slots_[static_cast<size_t>(slot_id)];
+        if (!sl.active) return;
+        if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+            qsa_kv_pool_.release_slot_pages(slot_id, sl.lease_id, /*keep_cow_prefix=*/true);
+            (void)qsa_kv_pool_.sync_slot_block_table_to_device(slot_id, st_main_);
+        }
+        if (state_slab_.is_valid()) {
+            state_slab_.release_slot(slot_id);
+            state_slab_ptrs_dirty_ = true;
+        }
+        sl.reset();
+        if (slot_id == 0) {
+            invalidate_solo_live_state_locked();
+        }
+        // Idle VRAM trim when last batch slot releases (0 B idle VMM invariant!)
+        // + eager tail reclaim when trailing dynamic slabs or KV pages become unused!
+        if (!any_batch_slot_active_locked()) {
+            if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+            if (state_slab_.is_valid()) {
+                (void)state_slab_.trim_unused_tail();
+            }
+            if (qsa_kv_pool_.is_valid()) {
+                (void)qsa_kv_pool_.trim_unused_vmm_tail();
+            }
+        } else {
+            const bool trim_slab = state_slab_.is_valid() && state_slab_.has_trimmable_tail();
+            const bool trim_kv   = qsa_kv_pool_.is_valid() && qsa_kv_pool_.has_trimmable_vmm_tail();
+            if (trim_slab || trim_kv) {
+                if (st_main_) OPTC_CK(cudaStreamSynchronize(st_main_));
+                if (trim_slab) (void)state_slab_.trim_unused_tail();
+                if (trim_kv)   (void)qsa_kv_pool_.trim_unused_vmm_tail();
+            }
+        }
+    }
+
+    void pack_sparse_penalties_to_host(
+        const int32_t* emit_slot_ids,
+        int n_emit,
+        std::vector<fn_batch::FlashNextSparsePenaltyEntry>& out_entries,
+        std::array<int32_t, fn_batch::kFnBatchMaxSlots + 1>& out_offsets,
+        std::array<int32_t, fn_batch::kFnBatchMaxSlots>& out_use_pen
+    ) const {
+        out_entries.clear();
+        out_offsets.fill(0);
+        out_use_pen.fill(0);
+        for (int e = 0; e < n_emit; ++e) {
+            out_offsets[static_cast<size_t>(e)] = static_cast<int32_t>(out_entries.size());
+            const int32_t sid = emit_slot_ids[e];
+            if (sid < 0 || sid >= batch_max_slots_configured_) continue;
+            const auto& sl = batch_slots_[static_cast<size_t>(sid)];
+            if (!sl.active || !sl.use_pen || sl.pen_counts.empty()) continue;
+            size_t added = 0;
+            for (const auto& kv : sl.pen_counts) {
+                if (kv.second <= 0) continue;
+                fn_batch::FlashNextSparsePenaltyEntry ent{};
+                ent.token_id = kv.first;
+                ent.count    = kv.second;
+                out_entries.push_back(ent);
+                ++added;
+            }
+            out_use_pen[static_cast<size_t>(e)] = (added > 0) ? 1 : 0;
+        }
+        out_offsets[static_cast<size_t>(n_emit)] = static_cast<int32_t>(out_entries.size());
+    }
+
+    void destroy_batch_graphs() noexcept {
+        for (int b = 0; b < fn_batch::kFnBatchNumBuckets; ++b) {
+            if (g_batch_dec_pre_ple_[b] != nullptr) {
+                cudaGraphExecDestroy(g_batch_dec_pre_ple_[b]);
+                g_batch_dec_pre_ple_[b] = nullptr;
+            }
+            if (g_batch_dec_post_ple_[b] != nullptr) {
+                cudaGraphExecDestroy(g_batch_dec_post_ple_[b]);
+                g_batch_dec_post_ple_[b] = nullptr;
+            }
+        }
+        batch_graph_kv_pool_base_ = nullptr;
+        batch_graph_block_tables_ = nullptr;
+        batch_graph_max_slots_    = 0;
+        batch_graph_bt_stride_    = 0;
+        batch_graph_slab_ptrs_    = nullptr;
+    }
+
+    void free_batch_engine_scratch() noexcept {
+        destroy_batch_graphs();
+        if (d_batch_meta_)                    { cudaFree(d_batch_meta_);                    d_batch_meta_ = nullptr; }
+        if (h_batch_meta_pinned_)             { cudaFreeHost(h_batch_meta_pinned_);         h_batch_meta_pinned_ = nullptr; }
+        if (d_batch_sp_)                      { cudaFree(d_batch_sp_);                      d_batch_sp_ = nullptr; }
+        if (h_batch_sp_pinned_)               { cudaFreeHost(h_batch_sp_pinned_);           h_batch_sp_pinned_ = nullptr; }
+        if (h_batch_tok_in_pinned_)           { cudaFreeHost(h_batch_tok_in_pinned_);       h_batch_tok_in_pinned_ = nullptr; }
+        if (h_batch_out_tok_mapped_)          { cudaFreeHost(h_batch_out_tok_mapped_);      h_batch_out_tok_mapped_ = nullptr; d_batch_out_tok_mapped_ = nullptr; }
+        if (d_batch_pen_entries_)             { cudaFree(d_batch_pen_entries_);             d_batch_pen_entries_ = nullptr; }
+        if (h_batch_pen_entries_pinned_)      { cudaFreeHost(h_batch_pen_entries_pinned_);  h_batch_pen_entries_pinned_ = nullptr; }
+        if (d_batch_pen_overflow_)            { cudaFree(d_batch_pen_overflow_);            d_batch_pen_overflow_ = nullptr; d_batch_pen_overflow_cap_ = 0; }
+        if (d_batch_pen_row_offsets_)         { cudaFree(d_batch_pen_row_offsets_);         d_batch_pen_row_offsets_ = nullptr; }
+        if (h_batch_pen_row_offsets_pinned_)  { cudaFreeHost(h_batch_pen_row_offsets_pinned_); h_batch_pen_row_offsets_pinned_ = nullptr; }
+        if (d_batch_pen_use_pen_)             { cudaFree(d_batch_pen_use_pen_);             d_batch_pen_use_pen_ = nullptr; }
+        if (h_batch_pen_use_pen_pinned_)      { cudaFreeHost(h_batch_pen_use_pen_pinned_);  h_batch_pen_use_pen_pinned_ = nullptr; }
+        if (d_batch_solo_qsa_srcs_)           { cudaFree(d_batch_solo_qsa_srcs_);           d_batch_solo_qsa_srcs_ = nullptr; d_batch_solo_qsa_srcs_cap_ = 0; }
+        h_batch_ple_row_ids_.clear();
+        batch_scratch_initialized_ = false;
+        batch_pen_device_zeroed_   = true;
+    }
+
+    // Slimmed lazy batch-only scratch (`< 600 KiB` total new device VRAM; all large buffers alias solo scratch!)
+    void init_batch_engine_scratch() {
+        if (batch_scratch_initialized_) return;
+        constexpr size_t kMaxS   = static_cast<size_t>(fn_batch::kFnBatchMaxSlots);
+        constexpr size_t kMaxTok = static_cast<size_t>(fn_batch::kFnBatchMaxTokBudget);
+        constexpr size_t kPenCap = static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap);
+
+        OPTC_CK(cudaMalloc(&d_batch_meta_, sizeof(fn_batch::FlashNextBatchStepMetaDevice)));
+        OPTC_CK(cudaMemset(d_batch_meta_, 0, sizeof(fn_batch::FlashNextBatchStepMetaDevice)));
+        OPTC_CK(cudaHostAlloc(&h_batch_meta_pinned_, sizeof(fn_batch::FlashNextBatchStepMetaDevice), cudaHostAllocDefault));
+        std::memset(h_batch_meta_pinned_, 0, sizeof(fn_batch::FlashNextBatchStepMetaDevice));
+
+        OPTC_CK(cudaMalloc(&d_batch_sp_, kMaxS * sizeof(fn_batch::FlashNextBatchSampleParamsDevice)));
+        OPTC_CK(cudaMemset(d_batch_sp_, 0, kMaxS * sizeof(fn_batch::FlashNextBatchSampleParamsDevice)));
+        OPTC_CK(cudaHostAlloc(&h_batch_sp_pinned_, kMaxS * sizeof(fn_batch::FlashNextBatchSampleParamsDevice), cudaHostAllocDefault));
+        std::memset(h_batch_sp_pinned_, 0, kMaxS * sizeof(fn_batch::FlashNextBatchSampleParamsDevice));
+
+        OPTC_CK(cudaHostAlloc(&h_batch_tok_in_pinned_, kMaxTok * sizeof(int32_t), cudaHostAllocDefault));
+        std::memset(h_batch_tok_in_pinned_, 0, kMaxTok * sizeof(int32_t));
+
+        if (cudaHostAlloc(&h_batch_out_tok_mapped_, kMaxS * sizeof(int32_t), cudaHostAllocMapped) == cudaSuccess) {
+            std::memset(h_batch_out_tok_mapped_, 0xFF, kMaxS * sizeof(int32_t));
+            if (cudaHostGetDevicePointer(&d_batch_out_tok_mapped_, h_batch_out_tok_mapped_, 0) != cudaSuccess) {
+                cudaFreeHost(h_batch_out_tok_mapped_);
+                h_batch_out_tok_mapped_ = nullptr;
+                d_batch_out_tok_mapped_ = nullptr;
+            }
+        }
+
+        OPTC_CK(cudaMalloc(&d_batch_pen_entries_, kPenCap * sizeof(fn_batch::FlashNextSparsePenaltyEntry)));
+        OPTC_CK(cudaHostAlloc(&h_batch_pen_entries_pinned_, kPenCap * sizeof(fn_batch::FlashNextSparsePenaltyEntry), cudaHostAllocDefault));
+        OPTC_CK(cudaMalloc(&d_batch_pen_row_offsets_, (kMaxS + 1) * sizeof(int32_t)));
+        OPTC_CK(cudaHostAlloc(&h_batch_pen_row_offsets_pinned_, (kMaxS + 1) * sizeof(int32_t), cudaHostAllocDefault));
+        OPTC_CK(cudaMalloc(&d_batch_pen_use_pen_, kMaxS * sizeof(int32_t)));
+        OPTC_CK(cudaHostAlloc(&h_batch_pen_use_pen_pinned_, kMaxS * sizeof(int32_t), cudaHostAllocDefault));
+        OPTC_CK(cudaMemset(d_batch_pen_row_offsets_, 0, (kMaxS + 1) * sizeof(int32_t)));
+        OPTC_CK(cudaMemset(d_batch_pen_use_pen_, 0, kMaxS * sizeof(int32_t)));
+        std::memset(h_batch_pen_row_offsets_pinned_, 0, (kMaxS + 1) * sizeof(int32_t));
+        std::memset(h_batch_pen_use_pen_pinned_, 0, kMaxS * sizeof(int32_t));
+
+        h_batch_ple_row_ids_.reserve(kMaxTok * 16ULL);
+        batch_pen_device_zeroed_   = true;
+        batch_scratch_initialized_ = true;
+    }
+
+    int batch_qsa_max_splits(int n_rows, int Hq) const noexcept {
+        if (d_batch_qsa_split_ws_ == nullptr || batch_qsa_split_ws_bytes_ == 0ULL || n_rows <= 0 || Hq <= 0) {
+            return 0;
+        }
+        for (int s = 16; s >= 2; --s) {
+            if (fn_batch::fn_batch_qsa_split_scratch_bytes(n_rows, Hq, s) <= batch_qsa_split_ws_bytes_) {
+                return s;
+            }
+        }
+        return 0;
+    }
+
+    bool upload_batch_sparse_penalties_locked(
+        int n_emit,
+        const fn_batch::FlashNextSparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        fn_batch::FlashNextBatchSparsePenalties& out_pen
+    ) {
+        out_pen.row_offsets = d_batch_pen_row_offsets_;
+        out_pen.use_pen     = d_batch_pen_use_pen_;
+        out_pen.entries     = d_batch_pen_entries_;
+        if (n_emit <= 0 || pen_use_pen == nullptr || pen_row_offsets == nullptr || n_pen_entries == 0) {
+            if (!batch_pen_device_zeroed_) {
+                OPTC_CK(cudaMemsetAsync(d_batch_pen_row_offsets_, 0,
+                                        static_cast<size_t>(fn_batch::kFnBatchMaxSlots + 1) * sizeof(int32_t), st_main_));
+                OPTC_CK(cudaMemsetAsync(d_batch_pen_use_pen_, 0,
+                                        static_cast<size_t>(fn_batch::kFnBatchMaxSlots) * sizeof(int32_t), st_main_));
+                batch_pen_device_zeroed_ = true;
+            }
+            return false;
+        }
+
+        batch_pen_device_zeroed_ = false;
+        std::memcpy(h_batch_pen_row_offsets_pinned_, pen_row_offsets, static_cast<size_t>(n_emit + 1) * sizeof(int32_t));
+        std::memcpy(h_batch_pen_use_pen_pinned_,     pen_use_pen,     static_cast<size_t>(n_emit) * sizeof(int32_t));
+        OPTC_CK(cudaMemcpyAsync(d_batch_pen_row_offsets_, h_batch_pen_row_offsets_pinned_,
+                                static_cast<size_t>(n_emit + 1) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_pen_use_pen_, h_batch_pen_use_pen_pinned_,
+                                static_cast<size_t>(n_emit) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+
+        if (n_pen_entries <= static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap)) {
+            std::memcpy(h_batch_pen_entries_pinned_, pen_entries, n_pen_entries * sizeof(fn_batch::FlashNextSparsePenaltyEntry));
+            OPTC_CK(cudaMemcpyAsync(d_batch_pen_entries_, h_batch_pen_entries_pinned_,
+                                    n_pen_entries * sizeof(fn_batch::FlashNextSparsePenaltyEntry), cudaMemcpyHostToDevice, st_main_));
+            out_pen.entries = d_batch_pen_entries_;
+            return false;
+        }
+
+        if (n_pen_entries > d_batch_pen_overflow_cap_) {
+            if (d_batch_pen_overflow_ != nullptr) {
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                cudaFree(d_batch_pen_overflow_);
+                d_batch_pen_overflow_     = nullptr;
+                d_batch_pen_overflow_cap_ = 0;
+            }
+            const size_t new_cap = (std::max)(n_pen_entries, static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap) * 2ULL);
+            OPTC_CK(cudaMalloc(&d_batch_pen_overflow_, new_cap * sizeof(fn_batch::FlashNextSparsePenaltyEntry)));
+            d_batch_pen_overflow_cap_ = new_cap;
+        }
+        OPTC_CK(cudaMemcpyAsync(d_batch_pen_overflow_, pen_entries,
+                                n_pen_entries * sizeof(fn_batch::FlashNextSparsePenaltyEntry), cudaMemcpyHostToDevice, st_main_));
+        out_pen.entries = d_batch_pen_overflow_;
+        return true; // overflow -> bypass CUDA graph!
+    }
+
+    // Core batched forward range (supports 2-segment split at `ple_layer_idx_` so NVMe PLE overlaps Layer 0!)
+    void enqueue_batched_layers_range(
+        int l_begin,
+        int l_end,
+        bool run_embed,
+        bool run_head,
+        int T,
+        bool is_decode,
+        int n_seqs,
+        int n_emit,
+        int max_pos_in_step,
+        const fn_batch::FlashNextBatchQsaKvDesc& kv_desc,
+        const fn_batch::FlashNextBatchStateSlabDesc& slab,
+        const fn_batch::FlashNextBatchSparsePenalties& penalties,
+        cudaStream_t stream
+    ) {
+        if (run_embed) {
+            OPTC_CK(fn_launch::embed_exl3_k4_bf16(
+                d_tok_in_, embed_trellis_, embed_signs_, d_x_hc4_, T, V_, H_, /*expand_hc4=*/true, stream));
+        }
+
+        const bool  use_fused_hc   = fn_fused_hc_enabled() && use_fast_ops_;
+        const bool  use_fused_moe  = fn_fused_moe_enabled();
+        const int   regime_bit     = (T == 1) ? 1 : ((T <= 16) ? 2 : ((T <= 64) ? 4 : 8));
+        const bool  overlap_shared = (fn_shared_overlap_mask() & regime_bit) != 0;
+        const float gdn_q_scale    = use_fast_ops_ ? fn_launch::kGdnQScale : 1.0f;
+
+        const int B_budget       = (std::max)(1, (std::min)(idx_budget_ / 4, fn_batch::kFnBatchIdxBudgetBlocksMax));
+        const int eff_idx_budget = B_budget * 4;
+        const int sblk_stride    = B_budget + 1;
+        const int max_qsa_splits = batch_qsa_max_splits(T, qsa_hq_);
+        void*     qsa_split_ws   = (max_qsa_splits >= 2) ? d_batch_qsa_split_ws_ : nullptr;
+        size_t    qsa_split_ws_b = (max_qsa_splits >= 2) ? batch_qsa_split_ws_bytes_ : 0ULL;
+
+        bool need_attn_hc_read    = true;
+        bool fused_final_collapse = false;
+
+        for (int l = l_begin; l < l_end; ++l) {
+            const FlashNextLayerW& L = layers_[static_cast<size_t>(l)];
+
+            // Layer-1 Batched PLE Injection (pre-conv token-independent prefix + per-slot dilated conv1d!)
+            if (ple_loaded_ && l == ple_layer_idx_) {
+                float*  d_ple_gated  = nullptr;
+                __half* d_ple_normed = nullptr;
+                OPTC_CK(fn_launch::ple_ng3_pre_conv(
+                    d_ple_raw_u16_, ple_w_.head_bias, ple_w_.key_proj, ple_w_.value_proj,
+                    ple_w_.norm_key, ple_w_.norm_query, ple_w_.norm_conv,
+                    d_x_hc4_, d_ple_ws_, &d_ple_gated, &d_ple_normed, T, H_, rms_norm_eps_, stream));
+                if (is_decode) {
+                    fn_batch::launch_fn_batch_ple_dilated_conv_decode(
+                        d_ple_gated, d_ple_normed, slab, ple_w_.conv_w, d_x_hc4_,
+                        d_batch_meta_->row_to_slot, T, 4 * H_, stream);
+                } else {
+                    fn_batch::launch_fn_batch_ple_dilated_conv_varlen(
+                        d_ple_gated, d_ple_normed, slab, ple_w_.conv_w, d_x_hc4_,
+                        d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start,
+                        n_seqs, 4 * H_, stream);
+                }
+            }
+
+            if (need_attn_hc_read) {
+                run_hc_read(L.attn_hc, d_h_in_, d_post_w_, T, stream);
+                need_attn_hc_read = false;
+            }
+
+            if (!L.is_qsa) {
+                // Batched GDN Layer (time-major [3, C_qkv] BF16 conv state, sigmoid gate, no WHT-64!)
+                const int g = L.gdn_idx;
+                fn_launch::Exl3BatchedProjItemPod qkvz_items[2] = {
+                    {L.gdn_in_qkv.trellis, L.gdn_in_qkv.suh, L.gdn_in_qkv.svh, nullptr, d_gdn_qkv_raw_, gdn_c_qkv_, L.gdn_in_qkv.bits_x2},
+                    {L.gdn_in_z.trellis,   L.gdn_in_z.suh,   L.gdn_in_z.svh,   nullptr, d_gdn_z_,       gdn_c_z_,   L.gdn_in_z.bits_x2}
+                };
+                OPTC_CK(fn_launch::exl3_gemm_batched_f16_f16(
+                    d_h_in_, qkvz_items, 2, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream));
+                OPTC_CK(fn_launch::gdn_ab_proj(
+                    d_h_in_, L.gdn_in_a, d_gdn_a_raw_, gdn_hv_, L.gdn_in_b, d_gdn_b_raw_, gdn_hv_, T, H_, stream));
+                fn_launch::gdn_ab_gate(
+                    d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, d_gdn_decay_, d_gdn_beta_, T, gdn_hv_, stream);
+
+                if (is_decode) {
+                    fn_batch::launch_fn_batch_gdn_conv_silu_l2norm_decode(
+                        d_gdn_qkv_raw_, slab, g, L.gdn_conv_w, d_gdn_Q_, d_gdn_K_, d_gdn_V_,
+                        d_batch_meta_->row_to_slot, T, gdn_hk_, gdn_hv_, gdn_q_scale, rms_norm_eps_, stream);
+                    fn_batch::launch_fn_batch_gdn_decode_step(
+                        slab, g, d_gdn_Q_, d_gdn_K_, d_gdn_V_, d_gdn_z_, d_gdn_decay_, d_gdn_beta_,
+                        L.gdn_norm_w, d_gdn_Y_out_, d_batch_meta_->row_to_slot,
+                        T, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
+                } else {
+                    fn_batch::launch_fn_batch_gdn_conv_silu_l2norm_varlen(
+                        d_gdn_qkv_raw_, slab, g, L.gdn_conv_w, d_gdn_Q_, d_gdn_K_, d_gdn_V_,
+                        d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start,
+                        n_seqs, gdn_hk_, gdn_hv_, gdn_q_scale, rms_norm_eps_, stream);
+                    fn_batch::launch_fn_batch_gdn_varlen_prefill(
+                        slab, g, d_gdn_Q_, d_gdn_K_, d_gdn_V_, d_gdn_z_, d_gdn_decay_, d_gdn_beta_,
+                        L.gdn_norm_w, d_gdn_Y_out_, d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start,
+                        n_seqs, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
+                }
+
+                OPTC_CK(fn_launch::exl3_gemm_f16_f16(
+                    d_gdn_Y_out_, L.gdn_out_proj.trellis, L.gdn_out_proj.suh, L.gdn_out_proj.svh,
+                    d_sub_out_, T, gdn_c_z_, H_, L.gdn_out_proj.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+            } else {
+                // Batched QSA K4V4 Paged Layer + 4-Token Mean Indexer + Varlen Causal Fixup!
+                const int q = L.qsa_idx;
+                fn_launch::Exl3BatchedProjItemPod qsa_projs[4] = {
+                    {L.qsa_q_proj.trellis,  L.qsa_q_proj.suh,  L.qsa_q_proj.svh,  nullptr, d_qsa_qg_raw_, qsa_hq_ * 2 * qsa_d_,  L.qsa_q_proj.bits_x2},
+                    {L.qsa_k_proj.trellis,  L.qsa_k_proj.suh,  L.qsa_k_proj.svh,  nullptr, d_qsa_k_raw_,  qsa_hkv_ * qsa_d_,     L.qsa_k_proj.bits_x2},
+                    {L.qsa_v_proj.trellis,  L.qsa_v_proj.suh,  L.qsa_v_proj.svh,  nullptr, d_qsa_v_raw_,  qsa_hkv_ * qsa_d_,     L.qsa_v_proj.bits_x2},
+                    {L.idx_qk_proj.trellis, L.idx_qk_proj.suh, L.idx_qk_proj.svh, nullptr, d_idx_qk_raw_, (idx_h_ + 1) * idx_d_, L.idx_qk_proj.bits_x2}
+                };
+                OPTC_CK(fn_launch::exl3_gemm_batched_f16_f16(
+                    d_h_in_, qsa_projs, 4, T, H_, d_exl3_ws_, exl3_ws_bytes_, stream));
+
+                // Pass `gate_out = nullptr` — QSA reduce reads interleaved FP16 `d_qsa_qg_raw_` directly!
+                fn_batch::launch_fn_batch_qsa_norm_rope_scatter_k4v4(
+                    d_qsa_qg_raw_, d_qsa_k_raw_, d_qsa_v_raw_, d_qsa_Q_, nullptr,
+                    L.qsa_q_norm, L.qsa_k_norm, kv_desc, q,
+                    d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                    T, qsa_hq_, qsa_hkv_, qsa_rope_theta_, rms_norm_eps_, stream);
+
+                fn_batch::launch_fn_batch_qsa_idx_q_norm_rope(
+                    d_idx_qk_raw_, L.idx_q_norm, d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                    d_idx_q_i8x4_, d_idx_q_sc_, T, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream);
+
+                if (is_decode) {
+                    fn_batch::launch_fn_batch_qsa_idx_k_pack_decode(
+                        d_idx_qk_raw_, L.idx_k_norm, slab, kv_desc, q,
+                        d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                        T, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream);
+                } else {
+                    // Preserve pre-step `slab.idx_k_raw` until after causal self-block score fixup!
+                    fn_batch::launch_fn_batch_qsa_idx_k_pack_varlen(
+                        d_idx_qk_raw_, L.idx_k_norm, slab, kv_desc, q,
+                        d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start, d_batch_meta_->row_pos,
+                        n_seqs, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream,
+                        /*save_trailing_raw=*/false);
+                }
+
+                // Bounded tiled FP16 indexer scoring (aliases `d_idx_scores_` as `__half*`) + varlen causal fixup + Top-K
+                const int scores_stride = (!is_decode && max_pos_in_step >= 0)
+                    ? (std::min)(max_idx_blocks_, (std::max)(16, (((max_pos_in_step + 4) / 4) + 15) & ~15))
+                    : max_idx_blocks_;
+                const size_t scores_cap_h = idx_score_buf_floats_ * 2ULL;
+                const int tile_rows = (std::max)(1, (std::min)(
+                    fn_batch::kFnBatchIdxScoreTileRows,
+                    static_cast<int>(scores_cap_h / static_cast<size_t>((std::max)(1, scores_stride)))));
+                const size_t qi8_stride = static_cast<size_t>(idx_h_) * static_cast<size_t>(idx_d_ >> 2);
+                __half* d_scores_h = reinterpret_cast<__half*>(d_idx_scores_);
+
+                for (int t0 = 0; t0 < T; t0 += tile_rows) {
+                    const int tc = (std::min)(tile_rows, T - t0);
+                    fn_batch::launch_fn_batch_qsa_idx_score_paged(
+                        d_idx_q_i8x4_ + static_cast<size_t>(t0) * qi8_stride,
+                        d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
+                        kv_desc, q,
+                        d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                        d_scores_h, tc, scores_stride,
+                        eff_idx_budget, idx_h_, idx_d_, stream);
+                    if (!is_decode && max_pos_in_step >= eff_idx_budget) {
+                        fn_batch::launch_fn_batch_qsa_idx_fix_self_block_score(
+                            d_idx_qk_raw_, L.idx_k_norm, slab, q,
+                            d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                            d_idx_q_i8x4_ + static_cast<size_t>(t0) * qi8_stride,
+                            d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
+                            d_scores_h, t0, tc, scores_stride,
+                            eff_idx_budget, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream);
+                    }
+                    fn_batch::launch_fn_batch_qsa_idx_topk(
+                        d_scores_h,
+                        d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                        d_idx_sparse_blks_ + static_cast<size_t>(t0) * sblk_stride,
+                        tc, scores_stride, B_budget, eff_idx_budget, stream);
+                }
+                if (!is_decode) {
+                    fn_batch::launch_fn_batch_qsa_idx_k_save_tail_varlen(
+                        d_idx_qk_raw_, slab, q,
+                        d_batch_meta_->seq_slot_id, d_batch_meta_->seq_row_start, d_batch_meta_->row_pos,
+                        n_seqs, idx_h_, idx_d_, stream);
+                }
+
+                if (is_decode) {
+                    fn_batch::launch_fn_batch_qsa_k4v4_decode(
+                        d_qsa_Q_, nullptr, d_qsa_qg_raw_, kv_desc, q,
+                        d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                        d_idx_sparse_blks_, B_budget,
+                        qsa_split_ws, qsa_split_ws_b, max_qsa_splits,
+                        d_qsa_Y_, T, qsa_hq_, qsa_hkv_, stream);
+                } else {
+                    fn_batch::launch_fn_batch_qsa_k4v4_varlen_prefill(
+                        d_qsa_Q_, nullptr, d_qsa_qg_raw_, kv_desc, q,
+                        d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                        d_idx_sparse_blks_, B_budget,
+                        qsa_split_ws, qsa_split_ws_b, max_qsa_splits,
+                        d_qsa_Y_, T, qsa_hq_, qsa_hkv_, stream);
+                }
+
+                OPTC_CK(fn_launch::exl3_gemm_bf16_f16(
+                    d_qsa_Y_, L.qsa_o_proj.trellis, L.qsa_o_proj.suh, L.qsa_o_proj.svh,
+                    d_sub_out_, T, qsa_hq_ * qsa_d_, H_, L.qsa_o_proj.bits_x2,
+                    d_exl3_ws_, exl3_ws_bytes_, stream));
+            }
+
+            // Attention/GDN HC Writeback + MoE HC Read (100% reused!)
+            if (use_fused_hc) {
+                run_hc_write_and_read(d_sub_out_, nullptr, L.mlp_hc, d_h_in_, d_post_w_, T, nullptr, 0, 0, stream);
+            } else {
+                run_hc_write(d_sub_out_, nullptr, T, nullptr, 0, 0, stream);
+                run_hc_read(L.mlp_hc, d_h_in_, d_post_w_, T, stream);
+            }
+
+            // Dual-Stream Shared Expert || Routed MoE (100% reused!)
+            auto run_shared_expert = [&](cudaStream_t sh_st, void* sh_ws, size_t sh_ws_b) {
+                fn_launch::Exl3BatchedProjItemPod sh_projs[2] = {
+                    {L.shared_gate_proj.trellis, L.shared_gate_proj.suh, L.shared_gate_proj.svh, nullptr, d_sh_gate_, shared_inter_, L.shared_gate_proj.bits_x2},
+                    {L.shared_up_proj.trellis,   L.shared_up_proj.suh,   L.shared_up_proj.svh,   nullptr, d_sh_up_,   shared_inter_, L.shared_up_proj.bits_x2}
+                };
+                OPTC_CK(fn_launch::exl3_gemm_batched_f16_f16(
+                    d_h_in_, sh_projs, 2, T, H_, sh_ws, sh_ws_b, sh_st));
+                fn_launch::swiglu_half(d_sh_gate_, d_sh_up_, d_sh_act_, T * shared_inter_, sh_st);
+                OPTC_CK(fn_launch::exl3_gemm_f16_f16(
+                    d_sh_act_, L.shared_down_proj.trellis, L.shared_down_proj.suh, L.shared_down_proj.svh,
+                    d_shared_out_, T, shared_inter_, H_, L.shared_down_proj.bits_x2,
+                    sh_ws, sh_ws_b, sh_st));
+                fn_launch::shared_expert_gate_scale(d_h_in_, L.shared_gate_w, d_shared_out_, T, H_, sh_st);
+            };
+
+            if (overlap_shared) {
+                OPTC_CK(cudaEventRecord(ev_mlp_fork_, stream));
+                OPTC_CK(cudaStreamWaitEvent(st_shared_, ev_mlp_fork_, 0));
+                run_shared_expert(st_shared_, d_exl3_ws_shared_, exl3_ws_shared_bytes_);
+                OPTC_CK(cudaEventRecord(ev_shared_done_, st_shared_));
+            }
+
+            run_router_topk_csr(d_h_in_, L.moe_gate_w, T, stream);
+
+            const int max_slots_moe  = T * top_k_;
+            const int max_active_moe = (std::min)(E_, max_slots_moe);
+            fn_launch::Exl3MoeCsrDescPod csr{};
+            csr.d_u_active  = d_moe_U_active_;
+            csr.active_exp  = d_moe_active_exp_;
+            csr.tok_offsets = d_moe_tok_offsets_;
+            csr.tok_ids     = d_moe_tok_ids_;
+            csr.max_active  = max_active_moe;
+
+            auto make_ew = [](const Exl3ExpertBankW& b) -> fn_launch::Exl3ExpertWeightsPod {
+                fn_launch::Exl3ExpertWeightsPod ew{};
+                ew.trellis_base              = b.trellis;
+                ew.suh_base                  = b.suh;
+                ew.svh_base                  = b.svh;
+                ew.trellis_expert_stride_u16 = b.trellis_expert_stride_u16;
+                return ew;
+            };
+            const fn_launch::Exl3ExpertWeightsPod ew_gate = make_ew(L.experts_gate);
+            const fn_launch::Exl3ExpertWeightsPod ew_up   = make_ew(L.experts_up);
+            const fn_launch::Exl3ExpertWeightsPod ew_down = make_ew(L.experts_down);
+
+            fn_launch::Exl3MoeCsrDescPod csr_down = csr;
+            csr_down.tok_ids = d_moe_identity_slots_;
+
+            if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
+                const bool use_amax_chain = (max_slots_moe >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
+                float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
+                OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
+                    d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots_moe, H_, moe_inter_,
+                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                    &ew_down, amax_ptr));
+                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
+                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
+                    /*x_is_pre_rotated=*/true, /*in_row_amax=*/amax_ptr));
+            } else {
+                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                    d_h_in_, ew_gate, csr, d_moe_gate_, max_slots_moe, H_, moe_inter_,
+                    L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                    d_h_in_, ew_up, csr, d_moe_up_, max_slots_moe, H_, moe_inter_,
+                    L.experts_up.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+                fn_launch::swiglu_half(d_moe_gate_, d_moe_up_, d_moe_act_, max_slots_moe * moe_inter_, stream);
+                OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
+                    d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
+                    L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream, false, nullptr));
+            }
+
+            fn_launch::moe_csr_reduce(d_moe_down_, d_moe_slot_map_, d_moe_raw_w_, d_sub_out_, T, H_, top_k_, stream);
+
+            if (overlap_shared) {
+                OPTC_CK(cudaStreamWaitEvent(stream, ev_shared_done_, 0));
+            } else {
+                run_shared_expert(stream, d_exl3_ws_, exl3_ws_bytes_);
+            }
+
+            const bool is_last_in_range = (l + 1 == l_end);
+            const bool is_last_layer    = (l + 1 == n_layers_);
+            const bool next_is_ple      = (!is_last_layer) && (l + 1 == ple_layer_idx_) && ple_loaded_;
+            if (use_fused_hc && !is_last_in_range && !next_is_ple) {
+                run_hc_write_and_read(d_sub_out_, d_shared_out_, layers_[static_cast<size_t>(l + 1)].attn_hc,
+                                      d_h_in_, d_post_w_, T, nullptr, 0, 0, stream);
+                need_attn_hc_read = false;
+            } else if (use_fused_hc && is_last_layer && run_head && is_decode && n_emit == T) {
+                run_hc_write_and_read(d_sub_out_, d_shared_out_, final_hc_,
+                                      d_h_in_, nullptr, T, nullptr, 0, 0, stream);
+                fused_final_collapse = true;
+            } else {
+                run_hc_write(d_sub_out_, d_shared_out_, T, nullptr, 0, 0, stream);
+                need_attn_hc_read = true;
+            }
+        }
+
+        if (!run_head || n_emit <= 0) return;
+
+        if (!fused_final_collapse) {
+            const __nv_bfloat16* x_lm = d_x_hc4_;
+            if (!is_decode) {
+                fn_batch::launch_fn_batch_gather_emit_hc4(
+                    d_x_hc4_, d_batch_meta_->emit_row_idx, d_batch_meta_->emit_slot_id,
+                    d_batch_x_emit_hc4_, n_emit, H_, stream);
+                x_lm = d_batch_x_emit_hc4_;
+            }
+            run_hc_final_collapse(x_lm, d_h_in_, n_emit, stream);
+        }
+
+        OPTC_CK(fn_launch::exl3_gemm_decode_f16_f32(
+            d_h_in_, lm_head_.trellis, lm_head_.suh, lm_head_.svh, d_logits_,
+            n_emit, H_, V_, lm_head_.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream));
+
+        const int32_t* d_emit_slots = is_decode ? d_batch_meta_->row_to_slot : d_batch_meta_->emit_slot_id;
+        const int32_t* d_emit_pos   = is_decode ? d_batch_meta_->row_pos     : d_batch_meta_->emit_pos;
+        fn_batch::launch_fn_batch_apply_sparse_penalties(
+            d_logits_, d_batch_sp_, d_emit_slots, penalties, n_emit, V_, stream);
+        fn_batch::launch_fn_batch_sample(
+            d_logits_, d_batch_samp_blk_val_, d_batch_samp_blk_idx_,
+            d_batch_sp_, d_emit_pos, d_emit_slots,
+            d_out_tok_, d_batch_out_tok_mapped_,
+            n_emit, V_, stream);
+    }
+
+    // 2-Segment Bucketed Decode CUDA Graph Capture:
+    //   Segment 1 (`g_batch_dec_pre_ple_[b]`): Embed + Layer 0 (0 .. ple_layer_idx_ - 1)
+    //   Segment 2 (`g_batch_dec_post_ple_[b]`): Layers 1..47 + Final HC + LM Head + Penalties + Sampler
+    // Allows 100% of coalesced multi-slot DirectNvmePleStore::fetch_rows_async_h2d() to overlap behind Layer 0!
+    void ensure_batch_decode_graph_locked(
+        int bucket_idx,
+        const fn_batch::FlashNextBatchQsaKvDesc& kv_desc,
+        const fn_batch::FlashNextBatchStateSlabDesc& slab
+    ) {
+        if (bucket_idx < 0 || bucket_idx >= fn_batch::kFnBatchNumBuckets) return;
+        init_batch_engine_scratch();
+        if (batch_graph_kv_pool_base_ != kv_desc.pool_base ||
+            batch_graph_block_tables_ != kv_desc.d_block_tables ||
+            batch_graph_max_slots_    != kv_desc.max_slots ||
+            batch_graph_bt_stride_    != kv_desc.bt_stride ||
+            batch_graph_slab_ptrs_    != slab.d_slot_ptrs) {
+            destroy_batch_graphs();
+            batch_graph_kv_pool_base_ = kv_desc.pool_base;
+            batch_graph_block_tables_ = kv_desc.d_block_tables;
+            batch_graph_max_slots_    = kv_desc.max_slots;
+            batch_graph_bt_stride_    = kv_desc.bt_stride;
+            batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
+        }
+        if (g_batch_dec_post_ple_[bucket_idx] != nullptr) return;
+
+        const int B       = fn_batch::kFnBatchBuckets[bucket_idx];
+        const int split_l = (ple_loaded_ && ple_layer_idx_ > 0 && ple_layer_idx_ < n_layers_)
+            ? ple_layer_idx_ : 0;
+
+        sync_pending_snapshot_locked();
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        // Capture safely with ALL dummy rows (`slot = -1`): zero slot state mutation, zero VMM page dereference!
+        std::memset(h_batch_meta_pinned_, 0, sizeof(fn_batch::FlashNextBatchStepMetaDevice));
+        for (int r = 0; r < fn_batch::kFnBatchMaxTokBudget; ++r) h_batch_meta_pinned_->row_to_slot[r] = -1;
+        for (int s = 0; s < fn_batch::kFnBatchMaxSlots; ++s) {
+            h_batch_meta_pinned_->seq_slot_id[s]  = -1;
+            h_batch_meta_pinned_->emit_slot_id[s] = -1;
+        }
+        h_batch_meta_pinned_->n_rows = B;
+        h_batch_meta_pinned_->n_seqs = 0;
+        h_batch_meta_pinned_->n_emit = B;
+        OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(fn_batch::FlashNextBatchStepMetaDevice),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemsetAsync(d_tok_in_, 0, static_cast<size_t>(B) * sizeof(int32_t), st_main_));
+        if (ple_loaded_) {
+            OPTC_CK(cudaMemsetAsync(d_ple_raw_u16_, 0, static_cast<size_t>(B) * 16ULL * 31ULL * sizeof(uint16_t), st_main_));
+        }
+        OPTC_CK(cudaMemsetAsync(d_batch_sp_, 0, static_cast<size_t>(B) * sizeof(fn_batch::FlashNextBatchSampleParamsDevice), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_pen_row_offsets_, 0, static_cast<size_t>(B + 1) * sizeof(int32_t), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_pen_use_pen_, 0, static_cast<size_t>(B) * sizeof(int32_t), st_main_));
+        batch_pen_device_zeroed_ = true;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        fn_batch::FlashNextBatchSparsePenalties fixed_pen{};
+        fixed_pen.entries     = d_batch_pen_entries_;
+        fixed_pen.row_offsets = d_batch_pen_row_offsets_;
+        fixed_pen.use_pen     = d_batch_pen_use_pen_;
+
+        if (split_l > 0) {
+            cudaGraph_t gr_pre = nullptr;
+            cudaGraphExec_t ex_pre = nullptr;
+            OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+            enqueue_batched_layers_range(
+                0, split_l, /*run_embed=*/true, /*run_head=*/false,
+                B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                kv_desc, slab, fixed_pen, st_main_);
+            OPTC_CK(cudaStreamEndCapture(st_main_, &gr_pre));
+            OPTC_CK(cudaGraphInstantiate(&ex_pre, gr_pre, nullptr, nullptr, 0));
+            OPTC_CK(cudaGraphDestroy(gr_pre));
+            g_batch_dec_pre_ple_[bucket_idx] = ex_pre;
+        }
+
+        cudaGraph_t gr_post = nullptr;
+        cudaGraphExec_t ex_post = nullptr;
+        OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+        enqueue_batched_layers_range(
+            split_l, n_layers_, /*run_embed=*/(split_l == 0), /*run_head=*/true,
+            B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+            kv_desc, slab, fixed_pen, st_main_);
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr_post));
+        OPTC_CK(cudaGraphInstantiate(&ex_post, gr_post, nullptr, nullptr, 0));
+        OPTC_CK(cudaGraphDestroy(gr_post));
+        g_batch_dec_post_ple_[bucket_idx] = ex_post;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+    }
+
+    void run_batched_decode_step_locked(
+        int B,
+        const int32_t* flat_toks,
+        const fn_batch::FlashNextBatchStepMetaDevice& meta,
+        const fn_batch::FlashNextBatchSampleParamsDevice* sp_rows,
+        const fn_batch::FlashNextSparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        const fn_batch::FlashNextBatchQsaKvDesc& kv_desc,
+        const fn_batch::FlashNextBatchStateSlabDesc& slab,
+        int32_t* out_tokens
+    ) {
+        if (B <= 0 || B > fn_batch::kFnBatchMaxSlots) {
+            throw std::invalid_argument("FlashNextRunner::run_batched_decode_step: invalid B=" + std::to_string(B));
+        }
+        init_batch_engine_scratch();
+        sync_pending_snapshot_locked();
+        invalidate_solo_live_state_locked();
+
+        int bucket_idx = -1;
+        for (int bi = 0; bi < fn_batch::kFnBatchNumBuckets; ++bi) {
+            if (fn_batch::kFnBatchBuckets[bi] == B) { bucket_idx = bi; break; }
+        }
+        const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap));
+        const bool use_graph = (bucket_idx >= 0) && !pen_will_overflow && !fn_batch_no_graph();
+        if (use_graph) {
+            // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
+            ensure_batch_decode_graph_locked(bucket_idx, kv_desc, slab);
+        }
+
+        // Assemble flat coalesced PLE `row_ids[B * 16]` on host (signed Euclidean mod; dummy rows copy row 0!)
+        if (ple_loaded_) {
+            h_batch_ple_row_ids_.resize(static_cast<size_t>(B) * 16ULL);
+            int first_real = -1;
+            for (int r = 0; r < B; ++r) {
+                const int32_t sid = meta.row_to_slot[r];
+                if (sid >= 0 && sid < batch_max_slots_configured_) {
+                    if (first_real < 0) first_real = r;
+                    fn_launch::ple_store_compute_euclid_row_ids(
+                        ple_store_.get(), &flat_toks[r], 1,
+                        slot_ple_histories_[static_cast<size_t>(sid)],
+                        &h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL]);
+                    advance_ple_hist(slot_ple_histories_[static_cast<size_t>(sid)], flat_toks[r]);
+                }
+            }
+            for (int r = 0; r < B; ++r) {
+                if (meta.row_to_slot[r] < 0) {
+                    if (first_real >= 0) {
+                        std::memcpy(&h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL],
+                                    &h_batch_ple_row_ids_[static_cast<size_t>(first_real) * 16ULL],
+                                    16ULL * sizeof(uint64_t));
+                    } else {
+                        std::memset(&h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL], 0, 16ULL * sizeof(uint64_t));
+                    }
+                }
+            }
+        }
+
+        // Upload tokens, metadata, sampling params, and sparse penalties
+        std::memcpy(h_batch_tok_in_pinned_, flat_toks, static_cast<size_t>(B) * sizeof(int32_t));
+        std::memcpy(h_batch_meta_pinned_, &meta, sizeof(fn_batch::FlashNextBatchStepMetaDevice));
+        std::memcpy(h_batch_sp_pinned_, sp_rows, static_cast<size_t>(B) * sizeof(fn_batch::FlashNextBatchSampleParamsDevice));
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, h_batch_tok_in_pinned_, static_cast<size_t>(B) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(fn_batch::FlashNextBatchStepMetaDevice),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_sp_, h_batch_sp_pinned_,
+                                static_cast<size_t>(B) * sizeof(fn_batch::FlashNextBatchSampleParamsDevice),
+                                cudaMemcpyHostToDevice, st_main_));
+
+        fn_batch::FlashNextBatchSparsePenalties penalties{};
+        const bool pen_overflow = upload_batch_sparse_penalties_locked(
+            B, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen, penalties);
+
+        const int split_l = (ple_loaded_ && ple_layer_idx_ > 0 && ple_layer_idx_ < n_layers_)
+            ? ple_layer_idx_ : 0;
+        const bool launch_graphed = use_graph && !pen_overflow && (g_batch_dec_post_ple_[bucket_idx] != nullptr);
+
+        if (split_l > 0) {
+            // Segment 1: Embed + Layer 0 (async on GPU — immediately hides coalesced multi-slot NVMe PLE I/O!)
+            if (launch_graphed && g_batch_dec_pre_ple_[bucket_idx] != nullptr) {
+                OPTC_CK(cudaGraphLaunch(g_batch_dec_pre_ple_[bucket_idx], st_main_));
+            } else {
+                enqueue_batched_layers_range(
+                    0, split_l, /*run_embed=*/true, /*run_head=*/false,
+                    B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                    kv_desc, slab, penalties, st_main_);
+            }
+            // ONE coalesced DirectNvmePleStore CLOCK/IOCP fetch + ONE async H2D DMA on `st_ple_`!
+            fn_launch::ple_store_fetch_row_ids_async_h2d(
+                ple_store_.get(), h_batch_ple_row_ids_.data(), B * 16, d_ple_raw_u16_, st_ple_);
+            OPTC_CK(cudaEventRecord(ev_ple_ready_, st_ple_));
+            OPTC_CK(cudaStreamWaitEvent(st_main_, ev_ple_ready_, 0));
+
+            // Segment 2: Layers 1..47 + Final HC + LM Head + Penalties + Sampler
+            if (launch_graphed) {
+                OPTC_CK(cudaGraphLaunch(g_batch_dec_post_ple_[bucket_idx], st_main_));
+            } else {
+                enqueue_batched_layers_range(
+                    split_l, n_layers_, /*run_embed=*/false, /*run_head=*/true,
+                    B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                    kv_desc, slab, penalties, st_main_);
+            }
+        } else {
+            if (ple_loaded_) {
+                fn_launch::ple_store_fetch_row_ids_async_h2d(
+                    ple_store_.get(), h_batch_ple_row_ids_.data(), B * 16, d_ple_raw_u16_, st_ple_);
+                OPTC_CK(cudaEventRecord(ev_ple_ready_, st_ple_));
+                OPTC_CK(cudaStreamWaitEvent(st_main_, ev_ple_ready_, 0));
+            }
+            if (launch_graphed) {
+                OPTC_CK(cudaGraphLaunch(g_batch_dec_post_ple_[bucket_idx], st_main_));
+            } else {
+                enqueue_batched_layers_range(
+                    0, n_layers_, /*run_embed=*/true, /*run_head=*/true,
+                    B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                    kv_desc, slab, penalties, st_main_);
+            }
+        }
+
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        fn_wddm_safe_wait(ev_done_);
+        if (h_batch_out_tok_mapped_ != nullptr && d_batch_out_tok_mapped_ != nullptr) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            std::memcpy(out_tokens, h_batch_out_tok_mapped_, static_cast<size_t>(B) * sizeof(int32_t));
+        } else {
+            OPTC_CK(cudaMemcpy(out_tokens, d_out_tok_, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+    }
+
+    void run_batched_varlen_step_locked(
+        int n_rows,
+        int n_seqs,
+        int n_emit,
+        int max_pos_in_step,
+        const int32_t* flat_toks,
+        const fn_batch::FlashNextBatchStepMetaDevice& meta,
+        const fn_batch::FlashNextBatchSampleParamsDevice* sp_rows,
+        const fn_batch::FlashNextSparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        const fn_batch::FlashNextBatchQsaKvDesc& kv_desc,
+        const fn_batch::FlashNextBatchStateSlabDesc& slab,
+        int32_t* out_tokens
+    ) {
+        if (n_rows <= 0 || n_rows > max_batch_cap_ || n_rows > fn_batch::kFnBatchMaxTokBudget ||
+            n_seqs <= 0 || n_seqs > fn_batch::kFnBatchMaxSlots ||
+            n_emit < 0  || n_emit > fn_batch::kFnBatchMaxSlots) {
+            throw std::invalid_argument(
+                "FlashNextRunner::run_batched_varlen_step: invalid shape (n_rows=" + std::to_string(n_rows) +
+                ", n_seqs=" + std::to_string(n_seqs) + ", n_emit=" + std::to_string(n_emit) + ")");
+        }
+        init_batch_engine_scratch();
+        sync_pending_snapshot_locked();
+        invalidate_solo_live_state_locked();
+
+        // Assemble flat coalesced PLE `row_ids[n_rows * 16]` across all varlen sequences on host
+        if (ple_loaded_) {
+            h_batch_ple_row_ids_.resize(static_cast<size_t>(n_rows) * 16ULL);
+            int first_real_row = -1;
+            for (int s = 0; s < n_seqs; ++s) {
+                const int32_t sid = meta.seq_slot_id[s];
+                const int32_t r0  = meta.seq_row_start[s];
+                const int32_t r1  = meta.seq_row_start[s + 1];
+                const int32_t len = r1 - r0;
+                if (len <= 0) continue;
+                if (sid >= 0 && sid < batch_max_slots_configured_) {
+                    if (first_real_row < 0) first_real_row = r0;
+                    fn_launch::ple_store_compute_euclid_row_ids(
+                        ple_store_.get(), flat_toks + r0, len,
+                        slot_ple_histories_[static_cast<size_t>(sid)],
+                        &h_batch_ple_row_ids_[static_cast<size_t>(r0) * 16ULL]);
+                    for (int k = 0; k < len; ++k) {
+                        advance_ple_hist(slot_ple_histories_[static_cast<size_t>(sid)], flat_toks[r0 + k]);
+                    }
+                }
+            }
+            for (int s = 0; s < n_seqs; ++s) {
+                if (meta.seq_slot_id[s] >= 0) continue;
+                const int32_t r0 = meta.seq_row_start[s];
+                const int32_t r1 = meta.seq_row_start[s + 1];
+                for (int r = r0; r < r1; ++r) {
+                    if (first_real_row >= 0) {
+                        std::memcpy(&h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL],
+                                    &h_batch_ple_row_ids_[static_cast<size_t>(first_real_row) * 16ULL],
+                                    16ULL * sizeof(uint64_t));
+                    } else {
+                        std::memset(&h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL], 0, 16ULL * sizeof(uint64_t));
+                    }
+                }
+            }
+        }
+
+        std::memcpy(h_batch_tok_in_pinned_, flat_toks, static_cast<size_t>(n_rows) * sizeof(int32_t));
+        std::memcpy(h_batch_meta_pinned_, &meta, sizeof(fn_batch::FlashNextBatchStepMetaDevice));
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, h_batch_tok_in_pinned_, static_cast<size_t>(n_rows) * sizeof(int32_t),
+                                cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(fn_batch::FlashNextBatchStepMetaDevice),
+                                cudaMemcpyHostToDevice, st_main_));
+
+        fn_batch::FlashNextBatchSparsePenalties penalties{};
+        if (n_emit > 0) {
+            std::memcpy(h_batch_sp_pinned_, sp_rows, static_cast<size_t>(n_emit) * sizeof(fn_batch::FlashNextBatchSampleParamsDevice));
+            OPTC_CK(cudaMemcpyAsync(d_batch_sp_, h_batch_sp_pinned_,
+                                    static_cast<size_t>(n_emit) * sizeof(fn_batch::FlashNextBatchSampleParamsDevice),
+                                    cudaMemcpyHostToDevice, st_main_));
+            (void)upload_batch_sparse_penalties_locked(
+                n_emit, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen, penalties);
+        }
+
+        const int split_l = (ple_loaded_ && ple_layer_idx_ > 0 && ple_layer_idx_ < n_layers_)
+            ? ple_layer_idx_ : 0;
+
+        if (split_l > 0) {
+            enqueue_batched_layers_range(
+                0, split_l, /*run_embed=*/true, /*run_head=*/false,
+                n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
+                kv_desc, slab, penalties, st_main_);
+            fn_launch::ple_store_fetch_row_ids_async_h2d(
+                ple_store_.get(), h_batch_ple_row_ids_.data(), n_rows * 16, d_ple_raw_u16_, st_ple_);
+            OPTC_CK(cudaEventRecord(ev_ple_ready_, st_ple_));
+            OPTC_CK(cudaStreamWaitEvent(st_main_, ev_ple_ready_, 0));
+            enqueue_batched_layers_range(
+                split_l, n_layers_, /*run_embed=*/false, /*run_head=*/(n_emit > 0),
+                n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
+                kv_desc, slab, penalties, st_main_);
+        } else {
+            if (ple_loaded_) {
+                fn_launch::ple_store_fetch_row_ids_async_h2d(
+                    ple_store_.get(), h_batch_ple_row_ids_.data(), n_rows * 16, d_ple_raw_u16_, st_ple_);
+                OPTC_CK(cudaEventRecord(ev_ple_ready_, st_ple_));
+                OPTC_CK(cudaStreamWaitEvent(st_main_, ev_ple_ready_, 0));
+            }
+            enqueue_batched_layers_range(
+                0, n_layers_, /*run_embed=*/true, /*run_head=*/(n_emit > 0),
+                n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
+                kv_desc, slab, penalties, st_main_);
+        }
+
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        fn_wddm_safe_wait(ev_done_);
+        if (n_emit > 0 && out_tokens != nullptr) {
+            if (h_batch_out_tok_mapped_ != nullptr && d_batch_out_tok_mapped_ != nullptr) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                std::memcpy(out_tokens, h_batch_out_tok_mapped_, static_cast<size_t>(n_emit) * sizeof(int32_t));
+            } else {
+                OPTC_CK(cudaMemcpy(out_tokens, d_out_tok_, static_cast<size_t>(n_emit) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+        }
+    }
+
+    void migrate_solo_qsa_kv_to_slot0_locked(
+        const fn_batch::FlashNextBatchQsaKvDesc& kv_desc,
+        const fn_batch::FlashNextBatchStateSlabDesc& slab,
+        int32_t committed_pos
+    ) {
+        if (committed_pos <= 0 || n_qsa_layers_ <= 0) return;
+
+        if (static_cast<size_t>(n_qsa_layers_) > d_batch_solo_qsa_srcs_cap_) {
+            if (d_batch_solo_qsa_srcs_ != nullptr) {
+                cudaFree(d_batch_solo_qsa_srcs_);
+                d_batch_solo_qsa_srcs_     = nullptr;
+                d_batch_solo_qsa_srcs_cap_ = 0;
+            }
+            OPTC_CK(cudaMalloc(&d_batch_solo_qsa_srcs_,
+                               static_cast<size_t>(n_qsa_layers_) * sizeof(fn_batch::FlashNextSoloQsaLayerSrc)));
+            d_batch_solo_qsa_srcs_cap_ = static_cast<size_t>(n_qsa_layers_);
+        }
+
+        std::vector<fn_batch::FlashNextSoloQsaLayerSrc> h_srcs(static_cast<size_t>(n_qsa_layers_));
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            const auto& kv = qsa_kv_[static_cast<size_t>(q)];
+            auto& src = h_srcs[static_cast<size_t>(q)];
+            src.kv_k4v4      = kv.KV_pages_k4v4;
+            src.kv_sc        = kv.KV_pages_sc;
+            src.idx_k_i8     = kv.k_blk_i8x4;
+            src.idx_k_sc     = kv.k_blk_sc;
+            src.idx_k_raw    = kv.k_raw_cache;
+            src.k4_k_tail    = (tail_pages_ > 0) ? kv.K_tail : nullptr;
+            src.k4_v_tail    = (tail_pages_ > 0) ? kv.V_tail : nullptr;
+            src.k4_tail_pids = (tail_pages_ > 0) ? kv.tail_page_ids : nullptr;
+        }
+        OPTC_CK(cudaMemcpyAsync(d_batch_solo_qsa_srcs_, h_srcs.data(),
+                                h_srcs.size() * sizeof(fn_batch::FlashNextSoloQsaLayerSrc),
+                                cudaMemcpyHostToDevice, st_main_));
+        fn_batch::launch_fn_migrate_solo_qsa_kv_to_paged(
+            d_batch_solo_qsa_srcs_, kv_desc, slab, /*slot_id=*/0, committed_pos,
+            qsa_hkv_, idx_d_, raw_ring_mask_, tail_pages_, st_main_);
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+    }
+
+    void init_batch_resources() {
+        batch_ready_ = false;
+        batch_caps_  = BatchCapabilities{};
+        max_cow_gdn_bytes_ = fn_cow_gdn_max_bytes();
+        for (auto& sl : batch_slots_) sl.reset();
+        const int32_t ple_eos = batch_ple_eos_id();
+        for (auto& h : slot_ple_histories_) h = fn_launch::PleNgramHistoryPod{ple_eos, ple_eos};
+
+        auto disable_batching = [&](const char* reason) {
+            batch_max_slots_hw_                        = 1;
+            batch_max_slots_configured_                = 1;
+            batch_caps_.supports_continuous_batching   = false;
+            batch_caps_.supports_solo_promotion        = false;
+            batch_caps_.supports_batch_speculation     = false;
+            batch_caps_.separate_decode_prefill_budget = true;
+            batch_caps_.max_slots_hardware             = 1;
+            batch_caps_.max_slots_configured           = 1;
+            batch_caps_.max_context_per_slot           = max_ctx_;
+            batch_caps_.context_pool_tokens            = max_ctx_;
+            batch_caps_.kv_page_tokens                 = kKvPageTokens;
+            batch_caps_.total_kv_pages                 = (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens;
+            batch_caps_.vram_weights_and_scratch       = static_vram_base_bytes_;
+            batch_ready_                               = false;
+            std::printf("[FLASH-NEXT] Continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
+        };
+
+        if (solo_slab_info_.base_ptr == nullptr || solo_slab_info_.total_bytes == 0ULL) {
+            disable_batching("solo_recurrent_slab_unavailable");
+            return;
+        }
+        if (max_batch_cap_ < 2) {
+            disable_batching("max_batch_cap < 2");
+            return;
+        }
+
+        size_t free_vram = 0, total_vram = 0;
+        OPTC_CK(cudaMemGetInfo(&free_vram, &total_vram));
+        total_vram_bytes_ = total_vram;
+        const double vram_gib = static_cast<double>(total_vram) / (1024.0 * 1024.0 * 1024.0);
+
+        // Strict <= 30.40 GiB hardware WDDM safety ceiling on 32 GB RTX 5090 (`min(95%, total - 1.40 GiB)`);
+        // `--vram-mb` is strictly a downward-only ceiling (NEVER raises above hardware safety ceiling!).
+        const size_t pct95    = static_cast<size_t>(static_cast<double>(total_vram) * 0.95);
+        const size_t gib140   = static_cast<size_t>(1.40 * 1024.0 * 1024.0 * 1024.0);
+        const size_t minus140 = (total_vram > gib140)
+            ? (total_vram - gib140)
+            : (total_vram * 85ULL / 100ULL);
+        size_t safe_total = (std::min)(pct95, minus140);
+        if (cfg_.vram_mb_override > 0) {
+            safe_total = (std::min)(safe_total, static_cast<size_t>(cfg_.vram_mb_override) << 20);
+        }
+        batch_vram_budget_bytes_ = safe_total;
+
+        const size_t measured_used = (total_vram > free_vram) ? (total_vram - free_vram) : 0ULL;
+        const size_t solo_vmm_now  = vmm_kv_committed_bytes();
+        const size_t static_floor  =
+            (weight_arena_ ? weight_arena_->capacity_bytes() : 0ULL) +
+            (drafter_weight_arena_ ? drafter_weight_arena_->capacity_bytes() : 0ULL) +
+            (runtime_arena_ ? runtime_arena_->capacity_bytes() : 0ULL) +
+            (vram_ckpt_.arena ? vram_ckpt_.arena->capacity_bytes() : 0ULL);
+        static_vram_base_bytes_ = (std::max)(
+            static_floor,
+            (measured_used > solo_vmm_now) ? (measured_used - solo_vmm_now) : 0ULL);
+
+        // Solo VMM KV is trimmed to 0 B on batch admit/promote; reserve 64 MiB safety margin!
+        const size_t static_used   = static_vram_base_bytes_ + (64ULL << 20);
+        const size_t avail_dynamic = (safe_total > static_used) ? (safe_total - static_used) : 0ULL;
+
+        const int max_slots_hw   = (std::max)(1, (std::min)(fn_batch::kFnBatchMaxSlots, max_batch_cap_));
+        const int max_slots_auto = (std::max)(1, (std::min)(default_auto_max_slots("flash_next_exl3", vram_gib), max_slots_hw));
+        int max_slots_cfg = (cfg_.max_slots > 0)
+            ? (std::max)(1, (std::min)(cfg_.max_slots, max_slots_hw))
+            : max_slots_auto;
+
+        // Exact K4V4 + Indexer 4-sub-tensor byte sizes per QSA layer per 512-token page (287,232 B/L on 125B)
+        const size_t hkv = static_cast<size_t>(qsa_hkv_);
+        std::array<size_t, kPagedKvMaxSubTensors> sub_bytes{};
+        sub_bytes[0] = hkv * 128ULL * 1024ULL;
+        sub_bytes[1] = hkv * 128ULL * 8ULL * sizeof(float);
+        sub_bytes[2] = 128ULL * static_cast<size_t>(idx_d_ / 4) * sizeof(int32_t);
+        sub_bytes[3] = 128ULL * sizeof(float);
+        constexpr int num_sub = 4;
+
+        size_t qsa_page_stride = 0ULL;
+        if (n_qsa_layers_ > 0) {
+            size_t lc = 0ULL;
+            for (int s = 0; s < num_sub; ++s) {
+                lc += paged_kv_align_up(sub_bytes[static_cast<size_t>(s)], kPagedKvAlignBytes);
+            }
+            const size_t layer_stride = paged_kv_align_up(lc, kPagedKvAlignBytes);
+            qsa_page_stride = static_cast<size_t>(n_qsa_layers_) * layer_stride;
+        }
+
+        const size_t chunk = VmmLazyKvArena::kDefaultChunkBytes;
+        const bool force_malloc_fallback = !vmm_kv_enabled_;
+        const size_t min_qsa_budget = (n_qsa_layers_ > 0)
+            ? (std::max)(chunk, paged_kv_align_up_any(qsa_page_stride, chunk))
+            : 0ULL;
+
+        if (n_qsa_layers_ > 0 && avail_dynamic < min_qsa_budget) {
+            disable_batching("insufficient dynamic VRAM for QSA KV pool");
+            return;
+        }
+
+        const size_t slab_stride = paged_kv_align_up(solo_slab_info_.total_bytes, kPagedKvAlignBytes);
+        auto compute_slab_budget = [&](int slots_n) noexcept -> size_t {
+            if (slots_n <= 1 || slab_stride == 0ULL) return 0ULL;
+            const size_t raw = static_cast<size_t>(slots_n - 1) * slab_stride;
+            return force_malloc_fallback ? raw : (std::max)(chunk, paged_kv_align_up_any(raw, chunk));
+        };
+        auto compute_min_qsa_for_slots = [&](int slots_n, int pages_per_slot) noexcept -> size_t {
+            if (n_qsa_layers_ <= 0 || qsa_page_stride == 0ULL) return 0ULL;
+            const size_t raw = static_cast<size_t>((std::max)(1, slots_n * pages_per_slot)) * qsa_page_stride;
+            return force_malloc_fallback ? raw : (std::max)(chunk, paged_kv_align_up_any(raw, chunk));
+        };
+
+        // Preserve >= 2 K4V4 pages/slot (1024 tok/slot) when max_ctx > 512, falling back to >= 1 page/slot if tight!
+        const int want_min_pages_per_slot = (max_ctx_ > kKvPageTokens) ? 2 : 1;
+        int chosen_slots = max_slots_cfg;
+        while (chosen_slots > 1 &&
+               (compute_slab_budget(chosen_slots) + compute_min_qsa_for_slots(chosen_slots, want_min_pages_per_slot)) > avail_dynamic) {
+            --chosen_slots;
+        }
+        if (chosen_slots < 2 && want_min_pages_per_slot > 1) {
+            chosen_slots = max_slots_cfg;
+            while (chosen_slots > 1 &&
+                   (compute_slab_budget(chosen_slots) + compute_min_qsa_for_slots(chosen_slots, 1)) > avail_dynamic) {
+                --chosen_slots;
+            }
+        }
+        max_slots_cfg = chosen_slots;
+        if (max_slots_cfg < 2) {
+            disable_batching("VRAM headroom allows < 2 slots");
+            return;
+        }
+
+        const size_t slab_budget   = compute_slab_budget(max_slots_cfg);
+        // Elastic VMM pooling: reserve `qsa_kv_pool_` VA up to `avail_dynamic - slab(2)` (0 B idle)
+        // so low concurrency shares the full elastic pool while BatchScheduler + runner headroom
+        // smoothly trade KV pages for 110.30 MiB recurrent slabs up to `max_slots_cfg`!
+        const size_t min_dyn_slab  = compute_slab_budget(2);
+        const size_t qsa_kv_budget = (!force_malloc_fallback && avail_dynamic > min_dyn_slab)
+            ? (avail_dynamic - min_dyn_slab)
+            : ((avail_dynamic > slab_budget) ? (avail_dynamic - slab_budget) : 0ULL);
+
+        batch_max_slots_hw_         = max_slots_hw;
+        batch_max_slots_configured_ = max_slots_cfg;
+
+        // 1. Initialize LazySlotStateSlab (Slot[0] zero-copy aliases `solo_recurrent_slab_base_`!)
+        {
+            SlotStateSlabConfig scfg{};
+            scfg.max_slots                  = batch_max_slots_configured_;
+            scfg.slot_bytes                 = solo_slab_info_.total_bytes;
+            scfg.solo_slot0_alias           = static_cast<void*>(solo_slab_info_.base_ptr);
+            scfg.vram_budget_bytes          = (slab_budget > 0ULL) ? slab_budget : (std::max)(chunk, slab_stride);
+            scfg.vmm_chunk_bytes            = chunk;
+            scfg.device                     = 0;
+            scfg.force_cuda_malloc_fallback = force_malloc_fallback;
+            if (!state_slab_.init(scfg)) {
+                disable_batching(("state_slab_.init failed: " + state_slab_.last_error()).c_str());
+                return;
+            }
+            slab_desc_.d_slot_ptrs           = state_slab_.d_slot_ptrs();
+            slab_desc_.off_gdn_S             = solo_slab_info_.off_gdn_S;
+            slab_desc_.gdn_s_layer_bytes     = solo_slab_info_.gdn_s_layer_bytes;
+            slab_desc_.off_gdn_conv          = solo_slab_info_.off_gdn_conv;
+            slab_desc_.gdn_conv_layer_bytes  = solo_slab_info_.gdn_conv_layer_bytes;
+            slab_desc_.off_ple_conv          = solo_slab_info_.off_ple_conv;
+            slab_desc_.off_idx_k_raw         = solo_slab_info_.off_idx_k_raw;
+            slab_desc_.idx_k_raw_layer_bytes = solo_slab_info_.idx_k_raw_layer_bytes;
+            slab_desc_.n_gdn_layers          = solo_slab_info_.n_gdn_layers;
+            slab_desc_.n_qsa_layers          = solo_slab_info_.n_qsa_layers;
+            slab_desc_.max_slots             = batch_max_slots_configured_;
+            state_slab_ptrs_dirty_           = false;
+        }
+
+        // 2. Initialize single-arena packed 4-sub-tensor K4V4 + Indexer `VmmPagedBlockPool`
+        int total_pool_pages = 0;
+        if (n_qsa_layers_ > 0 && qsa_page_stride > 0ULL) {
+            const int max_pages_per_slot = (std::max)(1, (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens);
+            const size_t aligned_budget  = (!force_malloc_fallback && qsa_kv_budget >= chunk)
+                ? ((qsa_kv_budget / chunk) * chunk)
+                : qsa_kv_budget;
+            const size_t budget_pages_u     = (std::max)(static_cast<size_t>(1ULL), aligned_budget / qsa_page_stride);
+            const size_t max_useful_pages_u = static_cast<size_t>(batch_max_slots_configured_) * static_cast<size_t>(max_pages_per_slot);
+            const size_t chosen_pages_u     = (std::min)(budget_pages_u, max_useful_pages_u);
+            const int chosen_pages          = static_cast<int>(
+                (std::min)(chosen_pages_u, static_cast<size_t>((std::numeric_limits<int>::max)())));
+
+            PagedKvPoolConfig pcfg{};
+            pcfg.max_slots                  = batch_max_slots_configured_;
+            pcfg.max_pages_per_slot         = max_pages_per_slot;
+            pcfg.total_pages                = chosen_pages;
+            pcfg.page_tokens                = kKvPageTokens;
+            pcfg.num_layers                 = n_qsa_layers_;
+            pcfg.num_sub_tensors            = num_sub;
+            pcfg.sub_tensor_bytes           = sub_bytes;
+            pcfg.vram_budget_bytes          = aligned_budget;
+            pcfg.vmm_chunk_bytes            = chunk;
+            pcfg.device                     = 0;
+            pcfg.force_cuda_malloc_fallback = force_malloc_fallback;
+            pcfg.enable_cow_prefix_cache    = true;
+
+            if (!qsa_kv_pool_.init(pcfg)) {
+                state_slab_.reset();
+                disable_batching(("qsa_kv_pool_.init failed: " + qsa_kv_pool_.last_error()).c_str());
+                return;
+            }
+            total_pool_pages = qsa_kv_pool_.stats().total_pages;
+        } else {
+            total_pool_pages = (std::max)(1, (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens);
+        }
+
+        // 3. Populate BatchCapabilities
+        batch_caps_.supports_continuous_batching   = true;
+        batch_caps_.supports_solo_promotion        = true;
+        batch_caps_.supports_batch_speculation     = false;
+        batch_caps_.separate_decode_prefill_budget = true;
+        batch_caps_.max_slots_hardware             = batch_max_slots_configured_;
+        batch_caps_.max_slots_configured           = batch_max_slots_configured_;
+        batch_caps_.kv_page_tokens                 = kKvPageTokens;
+        batch_caps_.total_kv_pages                 = total_pool_pages;
+        const int64_t pool_tok_64                  = static_cast<int64_t>(total_pool_pages) * static_cast<int64_t>(kKvPageTokens);
+        batch_caps_.context_pool_tokens            = (pool_tok_64 > static_cast<int64_t>(INT_MAX))
+            ? INT_MAX : static_cast<int>(pool_tok_64);
+        batch_caps_.kv_bytes_per_page              = (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid())
+            ? qsa_kv_pool_.stats().page_stride_bytes : 0ULL;
+        batch_caps_.fixed_state_bytes_per_slot     = slab_stride;
+        batch_caps_.vram_budget_bytes              = batch_vram_budget_bytes_;
+        batch_caps_.vram_weights_and_scratch       = static_vram_base_bytes_;
+        batch_caps_.dynamic_vram_budget_bytes      = force_malloc_fallback ? 0ULL : avail_dynamic;
+        batch_caps_.recommended_b_tok              = (std::min)(512, max_batch_cap_);
+        batch_caps_.max_spec_slots                 = 16;
+        batch_caps_.uses_heavy_drafter             = drafter_enabled_;
+        batch_caps_.max_context_per_slot           = max_ctx_;
+        batch_ready_                               = true;
+
+        std::printf("[FLASH-NEXT] Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
+                    "slab=%.2f MiB/slot, qsa_page=%.2f MiB, cow_gdn_cap=%zu MiB, vram_cap=%.2f GiB, 0 MiB idle)\n",
+                    batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
+                    batch_caps_.context_pool_tokens,
+                    static_cast<double>(slab_stride) / (1024.0 * 1024.0),
+                    static_cast<double>(batch_caps_.kv_bytes_per_page) / (1024.0 * 1024.0),
+                    max_cow_gdn_bytes_ >> 20,
+                    static_cast<double>(batch_vram_budget_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    static bool detect_thinking_loop(const std::vector<int32_t>& ids, int win_toks) noexcept {
+        if (win_toks <= 0 || static_cast<int>(ids.size()) < win_toks) return false;
+        const int n = static_cast<int>(ids.size());
+        const int w = (std::min)(win_toks, 512);
+        const int max_p = (std::min)(128, w / 3);
+        for (int p = 1; p <= max_p; ++p) {
+            const int need = (std::min)(w, (std::max)(48, p * 4));
+            if (n < need + p) continue;
+            bool match = true;
+            for (int k = 1; k <= need; ++k) {
+                if (ids[static_cast<size_t>(n - k)] != ids[static_cast<size_t>(n - k - p)]) { match = false; break; }
+            }
+            if (match) return true;
+        }
+        if (w >= 72) {
+            constexpr int P = 24;
+            int hits = 1;
+            const int start = n - w;
+            for (int pos = n - 2 * P; pos >= start; --pos) {
+                if (ids[static_cast<size_t>(pos)] != ids[static_cast<size_t>(n - P)] ||
+                    ids[static_cast<size_t>(pos + P - 1)] != ids[static_cast<size_t>(n - 1)]) continue;
+                bool eq = true;
+                for (int k = 1; k < P - 1; ++k) {
+                    if (ids[static_cast<size_t>(pos + k)] != ids[static_cast<size_t>(n - P + k)]) { eq = false; break; }
+                }
+                if (eq) {
+                    ++hits;
+                    pos -= (P - 1);
+                    if (hits >= 3) return true;
+                }
+            }
+        }
+        {
+            constexpr int P16 = 16;
+            const int w16 = (std::min)(n, (std::max)(w, 512));
+            if (w16 >= 4 * P16) {
+                int hits = 1;
+                const int start = n - w16;
+                for (int pos = n - 2 * P16; pos >= start; --pos) {
+                    if (ids[static_cast<size_t>(pos)] != ids[static_cast<size_t>(n - P16)] ||
+                        ids[static_cast<size_t>(pos + P16 - 1)] != ids[static_cast<size_t>(n - 1)]) continue;
+                    bool eq = true;
+                    for (int k = 1; k < P16 - 1; ++k) {
+                        if (ids[static_cast<size_t>(pos + k)] != ids[static_cast<size_t>(n - P16 + k)]) { eq = false; break; }
+                    }
+                    if (eq) {
+                        ++hits;
+                        pos -= (P16 - 1);
+                        if (hits >= 4) return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
 private:
@@ -6179,6 +9142,102 @@ private:
     bool                         snap_in_flight_     = false;
     std::vector<int32_t>         deferred_snap_tokens_;
     bool                         has_deferred_snap_  = false;
+
+    // Phase 4b Continuous Batching (`c=2..64`) — Contiguous Solo Slab, VMM Pools, 2-Segment Graphs & Promotion
+    int                          max_batch_cap_            = 2048;
+    uint8_t*                     solo_recurrent_slab_base_ = nullptr;
+    float*                       d_solo_idx_k_raw_rem_     = nullptr;
+    FnSoloRecurrentSlabInfo      solo_slab_info_{};
+
+    // Zero-byte aliases inside `d_phase_scratch_` (0 B extra VRAM!)
+    void*                        d_batch_qsa_split_ws_     = nullptr;
+    size_t                       batch_qsa_split_ws_bytes_ = 0;
+    __nv_bfloat16*               d_batch_x_emit_hc4_       = nullptr;
+    float*                       d_batch_samp_blk_val_     = nullptr;
+    int32_t*                     d_batch_samp_blk_idx_     = nullptr;
+
+    // Slimmed lazy batch-only scratch (`< 600 KiB` device VRAM)
+    bool                                         batch_scratch_initialized_      = false;
+    bool                                         batch_pen_device_zeroed_        = true;
+    fn_batch::FlashNextBatchStepMetaDevice*      d_batch_meta_                   = nullptr;
+    fn_batch::FlashNextBatchStepMetaDevice*      h_batch_meta_pinned_            = nullptr;
+    fn_batch::FlashNextBatchSampleParamsDevice*  d_batch_sp_                     = nullptr;
+    fn_batch::FlashNextBatchSampleParamsDevice*  h_batch_sp_pinned_              = nullptr;
+    int32_t*                                     h_batch_tok_in_pinned_          = nullptr;
+    int32_t*                                     h_batch_out_tok_mapped_         = nullptr;
+    int32_t*                                     d_batch_out_tok_mapped_         = nullptr;
+    fn_batch::FlashNextSparsePenaltyEntry*       d_batch_pen_entries_            = nullptr;
+    fn_batch::FlashNextSparsePenaltyEntry*       h_batch_pen_entries_pinned_     = nullptr;
+    fn_batch::FlashNextSparsePenaltyEntry*       d_batch_pen_overflow_           = nullptr;
+    size_t                                       d_batch_pen_overflow_cap_       = 0;
+    int32_t*                                     d_batch_pen_row_offsets_        = nullptr;
+    int32_t*                                     h_batch_pen_row_offsets_pinned_ = nullptr;
+    int32_t*                                     d_batch_pen_use_pen_            = nullptr;
+    int32_t*                                     h_batch_pen_use_pen_pinned_     = nullptr;
+    fn_batch::FlashNextSoloQsaLayerSrc*          d_batch_solo_qsa_srcs_          = nullptr;
+    size_t                                       d_batch_solo_qsa_srcs_cap_      = 0;
+    std::vector<uint64_t>                        h_batch_ple_row_ids_;
+
+    // 2-Segment Bucketed Decode CUDA Graphs (`pre_ple` = Embed+L0, `post_ple` = L1..47+Head)
+    std::array<cudaGraphExec_t, fn_batch::kFnBatchNumBuckets> g_batch_dec_pre_ple_{};
+    std::array<cudaGraphExec_t, fn_batch::kFnBatchNumBuckets> g_batch_dec_post_ple_{};
+    uint8_t*     batch_graph_kv_pool_base_ = nullptr;
+    int32_t*     batch_graph_block_tables_ = nullptr;
+    int32_t      batch_graph_max_slots_    = 0;
+    int32_t      batch_graph_bt_stride_    = 0;
+    void* const* batch_graph_slab_ptrs_    = nullptr;
+
+    // VMM Paged K4V4 Pool, Lazy Slot State Slab & Per-Slot Batch State
+    size_t                                                              total_vram_bytes_           = 0;
+    size_t                                                              static_vram_base_bytes_     = 0;
+    size_t                                                              batch_vram_budget_bytes_    = 0;
+    int                                                                 batch_max_slots_hw_         = 1;
+    int                                                                 batch_max_slots_configured_ = 1;
+    bool                                                                batch_ready_                = false;
+    bool                                                                state_slab_ptrs_dirty_      = false;
+    fn_batch::FlashNextBatchStateSlabDesc                               slab_desc_{};
+    BatchCapabilities                                                   batch_caps_{};
+    VmmPagedBlockPool                                                   qsa_kv_pool_{};
+    LazySlotStateSlab                                                   state_slab_{};
+    std::array<FnBatchSlotState, fn_batch::kFnBatchMaxSlots>            batch_slots_{};
+    std::array<fn_launch::PleNgramHistoryPod, fn_batch::kFnBatchMaxSlots> slot_ple_histories_{};
+
+    // Host-pinned GDN+PLE+idx_k_raw CoW prefix cache (reusable pinned pool, synced before recycling!)
+    size_t                                            max_cow_gdn_bytes_   = 0;
+    size_t                                            batch_cow_gdn_bytes_ = 0;
+    uint64_t                                          batch_cow_gdn_tick_  = 0;
+    std::unordered_map<uint64_t, FnBatchCowGdnEntry>  batch_cow_gdn_cache_;
+    std::vector<FnPinnedBuf>                          batch_cow_pinned_pool_;
+
+    // Solo -> Batch Mid-Generation Promotion Handoff State
+    std::atomic<bool>                          solo_promote_requested_{false};
+    bool                                       solo_promoted_pending_ = false;
+    SoloPromoteHandoff                         pending_solo_handoff_{};
+    fn_launch::PleNgramHistoryPod              pending_solo_ple_history_{};
+    fn_batch::FlashNextBatchSampleParamsDevice pending_solo_sp_{};
+    bool                                       pending_solo_use_pen_ = false;
+    struct PendingSoloThinkState {
+        bool                 use_think_wrap = false;
+        bool                 in_think       = false;
+        bool                 wrap_triggered = false;
+        int32_t              max_gen        = 0;
+        int32_t              gen_n          = 0;
+        int32_t              think_budget   = 0;
+        std::string          think_tail_text;
+        std::vector<int32_t> think_gen_ids;
+        void reset() {
+            use_think_wrap = false;
+            in_think       = false;
+            wrap_triggered = false;
+            max_gen        = 0;
+            gen_n          = 0;
+            think_budget   = 0;
+            think_tail_text.clear();
+            think_gen_ids.clear();
+        }
+    };
+    PendingSoloThinkState                      pending_solo_think_{};
+    std::map<int32_t, int32_t>                 pending_solo_pen_counts_;
 };
 
 } // namespace

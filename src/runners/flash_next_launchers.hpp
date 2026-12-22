@@ -32,13 +32,14 @@ inline constexpr int   kDFlash2MaxLayers    = 8;
 // Device / Mapped-Host POD Structs
 // ============================================================================
 struct SampleParamsDevice {
-    int      top_k             = 1;
-    float    temperature       = 0.0f;
-    float    top_p             = 1.0f;
-    float    min_p             = 0.0f;
-    uint64_t seed              = 0x517CC1B727220A95ULL;
-    float    presence_penalty  = 0.0f;
-    float    frequency_penalty = 0.0f;
+    int      top_k              = 1;
+    float    temperature        = 0.0f;
+    float    top_p              = 1.0f;
+    float    min_p              = 0.0f;
+    uint64_t seed               = 0x517CC1B727220A95ULL;
+    float    presence_penalty   = 0.0f;
+    float    frequency_penalty  = 0.0f;
+    float    repetition_penalty = 1.0f;
 };
 
 struct alignas(64) MappedStepIO {
@@ -481,6 +482,12 @@ extern cudaError_t ple_ng3_generic(
     __half* conv_state, __nv_bfloat16* X_hc4, void* ws, int T, int H, float eps,
     bool write_state, __half* conv_snap, const int32_t* parent_idx, cudaStream_t stream);
 
+extern cudaError_t ple_ng3_pre_conv(
+    const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
+    const float* norm_key, const float* norm_query, const float* norm_conv,
+    const __nv_bfloat16* X_hc4, void* ws, float** out_gated_ptr, __half** out_normed_ptr,
+    int T, int H, float eps, cudaStream_t stream);
+
 extern void ple_conv_commit(
     __half* conv_state, const __half* conv_state_snap, const __half* normed_spec,
     const int32_t* win_path, const int32_t* d_n_commit, int host_n_commit, int C, cudaStream_t stream);
@@ -783,6 +790,12 @@ extern void ple_store_fetch_sync_batch(
     bool is_tree, PleNgramHistoryPod hist, uint16_t* dst_u16);
 extern void ple_store_prefetch_host_async_h2d(
     PleStoreHandle* h, const int32_t* toks, int T, PleNgramHistoryPod hist,
+    uint16_t* d_dst_u16, cudaStream_t stream);
+extern void ple_store_compute_euclid_row_ids(
+    const PleStoreHandle* h, const int32_t* tok_ids, int n_toks,
+    PleNgramHistoryPod hist, uint64_t* out_row_ids_16x);
+extern void ple_store_fetch_row_ids_async_h2d(
+    PleStoreHandle* h, const uint64_t* row_ids, int n_rows,
     uint16_t* d_dst_u16, cudaStream_t stream);
 
 } // namespace optc::fn_launch

@@ -33,4 +33,5 @@ set(PHYLOTIC_FLASH_NEXT_SOURCES
     src/runners/flash_next_runner.cpp
     src/runners/flash_next_ops_kernels.cu
     src/runners/flash_next_gemm_kernels.cu
+    src/runners/flash_next_batch_kernels.cu
 )

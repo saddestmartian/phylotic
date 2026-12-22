@@ -630,6 +630,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_phase3_ple_nvme_cache tests/test_phase3_ple_nvme_cache.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_k4v4_fp16_tail tests/test_phase3_k4v4_fp16_tail.cu outer flash_next)
         phylotic_add_cuda_test(test_phase3_flash_next_ops tests/test_phase3_flash_next_ops.cu outer flash_next)
+        phylotic_add_cuda_test(test_flash_next_batch_parity tests/test_flash_next_batch_parity.cu inner flash_next)
+        target_sources(test_flash_next_batch_parity PRIVATE
+            src/runners/flash_next_batch_kernels.cu
+            src/runners/flash_next_ops_kernels.cu
+        )
     endif()
 
     if(_scope_core)
@@ -810,6 +815,16 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(phylotic_smoke_flash_next_mini_gpu PROPERTIES
             FIXTURES_REQUIRED mini_flash_next_fixture
+            LABELS "inner;flash_next;gpu"
+            RUN_SERIAL TRUE
+        )
+
+        add_test(NAME py_flash_next_batch_e2e
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_flash_next_batch_e2e.py"
+                --server $<TARGET_FILE:phylotic-server>
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_flash_next_batch_e2e PROPERTIES
             LABELS "inner;flash_next;gpu"
             RUN_SERIAL TRUE
         )
