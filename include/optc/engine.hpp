@@ -2948,11 +2948,24 @@ public:
         const size_t sc_bpp   = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL * sizeof(float);
 
         if (vmm_growth_guard_) {
-            const size_t delta_pages = static_cast<size_t>(need_pages - vmm_committed_pages_);
+            auto est_vec_extra = [&](const std::vector<VmmLazyKvArena>& vec, size_t bpp) noexcept -> size_t {
+                if (vec.empty() || bpp == 0ULL) return 0ULL;
+                const size_t need_bytes = static_cast<size_t>(need_pages) * bpp;
+                size_t tot = 0ULL;
+                for (const auto& arena : vec) {
+                    const size_t gran = arena.granularity_bytes();
+                    const size_t want = (gran > 0ULL)
+                        ? std::min(arena.reserved_bytes(), ((need_bytes + gran - 1ULL) / gran) * gran)
+                        : need_bytes;
+                    if (want > arena.committed_bytes()) tot += (want - arena.committed_bytes());
+                }
+                return tot;
+            };
             const size_t delta_bytes =
-                (vmm_qsa_k_bf16_.size() + vmm_qsa_v_bf16_.size()) * delta_pages * bf16_bpp +
-                vmm_qsa_kv_.size() * delta_pages * kv_bpp +
-                vmm_qsa_sc_.size() * delta_pages * sc_bpp;
+                est_vec_extra(vmm_qsa_k_bf16_, bf16_bpp) +
+                est_vec_extra(vmm_qsa_v_bf16_, bf16_bpp) +
+                est_vec_extra(vmm_qsa_kv_,     kv_bpp) +
+                est_vec_extra(vmm_qsa_sc_,     sc_bpp);
             if (delta_bytes > 0 && !vmm_growth_guard_(delta_bytes)) {
                 return false;
             }
