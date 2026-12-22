@@ -599,6 +599,8 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_wave_z3_outgraph_gdn_pack tests/test_wave_z3_outgraph_gdn_pack.cu outer qwen4)
         phylotic_add_cuda_test(test_qsa_k4v4 tests/test_qsa_k4v4.cu outer qwen4)
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
+        phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)
+        target_sources(test_qwen4_batch_parity PRIVATE src/runners/qwen4_batch_kernels.cu)
     endif()
 
     if(_scope_muse)
@@ -658,6 +660,17 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(phylotic_smoke_mini_gpu PROPERTIES
             FIXTURES_REQUIRED mini_jane_fixture
+            LABELS "inner;qwen4;gpu"
+            RUN_SERIAL TRUE
+            ENVIRONMENT_MODIFICATION "OPTC_USE_GDN_AB_T1_Y1=unset:"
+        )
+
+        add_test(NAME py_qwen4_batch_e2e
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_qwen4_batch_e2e.py"
+                --server $<TARGET_FILE:phylotic-server>
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_qwen4_batch_e2e PROPERTIES
             LABELS "inner;qwen4;gpu"
             RUN_SERIAL TRUE
             ENVIRONMENT_MODIFICATION "OPTC_USE_GDN_AB_T1_Y1=unset:"

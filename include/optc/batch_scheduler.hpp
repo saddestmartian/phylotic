@@ -264,6 +264,7 @@ struct AdmissionCheckReport {
     int         total_pages_required  = 0;
     int         total_pages_available = 0;
     bool        will_queue            = false;
+    bool        solo_only             = false;
 
     std::string to_json() const {
         std::ostringstream oss;
@@ -281,6 +282,7 @@ struct AdmissionCheckReport {
             << ",\"total_pages_required\":" << total_pages_required
             << ",\"total_pages_available\":" << total_pages_available
             << ",\"will_queue\":" << (will_queue ? "true" : "false")
+            << ",\"solo_only\":" << (solo_only ? "true" : "false")
             << "}";
         return oss.str();
     }
@@ -511,7 +513,12 @@ public:
             (p_tok >= pool_tokens || req_tok > static_cast<int64_t>(pool_tokens));
         const bool exceeds_pool_pages  = (total_pages > 0 && pages_slot > total_pages);
         const bool exceeds_slot_ctx    = (slot_ctx_limit > 0 && p_tok >= slot_ctx_limit);
-        if (exceeds_pool_tokens || exceeds_pool_pages || exceeds_slot_ctx) {
+        const bool can_solo_fallback   = (!exceeds_slot_ctx) &&
+                                         (caps.max_context_per_slot > 0) &&
+                                         (pool_tokens > 0) &&
+                                         (caps.max_context_per_slot > pool_tokens) &&
+                                         (p_tok < caps.max_context_per_slot);
+        if ((exceeds_pool_tokens || exceeds_pool_pages || exceeds_slot_ctx) && !can_solo_fallback) {
             rep.admitted    = false;
             rep.http_status = 400;
             rep.error_code  = "context_kv_room";
@@ -529,6 +536,15 @@ public:
             }
             rep.message    = msg.str();
             rep.will_queue = false;
+            return rep;
+        }
+        if (exceeds_pool_tokens || exceeds_pool_pages) {
+            rep.admitted    = true;
+            rep.http_status = 200;
+            rep.error_code.clear();
+            rep.solo_only   = true;
+            rep.will_queue  = (sim_slots > 1);
+            rep.message     = "Admitted for solo-only long-context execution (fits max_ctx; exceeds shared batch KV pool)";
             return rep;
         }
 
@@ -618,6 +634,7 @@ public:
         // Pre-queue tokenization & context/KV room fail-fast (when runner supports tokenize_for_batch).
         std::vector<int32_t> prompt_tokens;
         bool tokenized = false;
+        bool solo_only = false;
         int required_pages = 0;
         {
             std::string tok_err;
@@ -642,6 +659,7 @@ public:
                         chk.message, 0);
                 }
                 required_pages = chk.pages_per_slot;
+                solo_only      = chk.solo_only;
             } else if (caps.supports_continuous_batching) {
                 return make_reject(
                     IngressRejectKind::kContextKvRoom400, 400, "invalid_request_error",
@@ -656,6 +674,7 @@ public:
         ticket->on_piece       = std::move(on_piece);
         ticket->prompt_tokens  = std::move(prompt_tokens);
         ticket->tokenized      = tokenized;
+        ticket->solo_only      = solo_only;
         ticket->required_pages = required_pages;
         ticket->enqueued_us    = now_us();
 
@@ -672,7 +691,9 @@ public:
                     "Admission queue is full; retry shortly", 1);
             }
             queue_.push_back(ticket);
+            const bool active_solo_is_solo_only = (solo_ticket_ != nullptr && solo_ticket_->solo_only);
             if (mode_ == SchedulerMode::SOLO && solo_running_ &&
+                !active_solo_is_solo_only && !ticket->solo_only &&
                 caps.supports_solo_promotion &&
                 resolve_effective_max_slots(caps, cfg_) > 1) {
                 solo_promote_signaled_ = true;
@@ -1073,6 +1094,7 @@ private:
         std::string              promoted_pending_stop_text;
         int                      promoted_emitted_tokens = 0;
         bool                     tokenized      = false;
+        bool                     solo_only      = false;
         int                      required_pages = 0;
         int64_t                  enqueued_us    = 0;
         int64_t                  admitted_us    = 0;
@@ -1542,6 +1564,7 @@ private:
             (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
         const bool should_try_promote =
             !had_error &&
+            !ticket->solo_only &&
             caps.supports_solo_promotion &&
             (st.finish_reason == "promoted" || was_signaled ||
              (has_waiting && eff_max > 1 && !solo_stop_matched_early && !is_ticket_cancelled(ticket)));
@@ -1885,6 +1908,11 @@ private:
                         queue_.pop_front();
                         dropped->ticket_cv.notify_all();
                         continue;
+                    }
+                    if (front->solo_only) {
+                        // Long-context solo-only request exceeds shared batch KV pool: wait for batch
+                        // to drain cleanly to idle, then scheduler_loop runs it in SOLO mode!
+                        break;
                     }
                     if (total_kv_pages > 0 && gpu_active_n > 0 &&
                         (used_pages + front->required_pages) > total_kv_pages) {
@@ -2478,8 +2506,9 @@ private:
                 cfg    = cfg_;
                 const int eff_max = resolve_effective_max_slots(caps, cfg);
 
-                // Choose SOLO fast path vs BATCH mode.
-                if (queue_.size() == 1 || eff_max == 1 || !caps.supports_continuous_batching) {
+                // Choose SOLO fast path vs BATCH mode (solo_only long-context requests always run SOLO!).
+                const bool front_solo_only = (!queue_.empty() && queue_.front() != nullptr && queue_.front()->solo_only);
+                if (queue_.size() == 1 || front_solo_only || eff_max == 1 || !caps.supports_continuous_batching) {
                     solo_ticket = pop_live_queued_locked();
                     if (!solo_ticket) {
                         set_mode_locked(SchedulerMode::IDLE);

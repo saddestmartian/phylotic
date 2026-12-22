@@ -55,6 +55,7 @@ static_assert(sizeof(SoloSpecGpuGreedyVerifyOut) == sizeof(optc::SoloSpecGpuGree
 static_assert(sizeof(PleNgramHistory) == sizeof(optc::PleNgramHistory));
 static_assert(sizeof(SpeculativeStats) == sizeof(optc::SpeculativeStats));
 static_assert(sizeof(FastChainVerifyResult) == sizeof(optc::FastChainVerifyResult));
+static_assert(sizeof(SoloRecurrentSlabInfo) == sizeof(OptcEngine::SoloRecurrentSlabInfo));
 
 namespace {
 
@@ -582,6 +583,10 @@ size_t EngineProxy::ArenaView::used_bytes() const noexcept {
     return eng_raw ? eng_raw->rt.arena.used_bytes() : 0;
 }
 
+size_t EngineProxy::ArenaView::capacity_bytes() const noexcept {
+    return eng_raw ? eng_raw->rt.arena.capacity_bytes() : 0;
+}
+
 DmtpStateSnapshotBox::DmtpStateSnapshotBox() : ptr(new dmtp::DmtpStateSnapshot()) {}
 DmtpStateSnapshotBox::~DmtpStateSnapshotBox() { delete ptr; }
 DmtpStateSnapshotBox::DmtpStateSnapshotBox(const DmtpStateSnapshotBox& o)
@@ -891,11 +896,113 @@ int32_t EngineProxy::prefill_tokens(const std::vector<int32_t>& tokens, bool ski
 std::vector<int32_t> EngineProxy::forward_tokens_all_argmax(const std::vector<int32_t>& tokens) {
     return raw->forward_tokens_all_argmax(tokens);
 }
-DecodeChainResult EngineProxy::run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token) {
+DecodeChainResult EngineProxy::run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag) {
     const auto r = raw->run_decode_chain_t1(first_anchor_tok, max_steps, eos0, eos1, [&](int32_t tok) -> OptcEngine::ChainStepAction {
-        return (on_token(tok) == ChainStepAction::STOP_NOW) ? OptcEngine::ChainStepAction::STOP_NOW : OptcEngine::ChainStepAction::CONTINUE;
-    });
-    return DecodeChainResult{r.next_tok, r.hit_eos, r.stopped_by_cb, r.cb_ingested_extra};
+        const ChainStepAction a = on_token(tok);
+        if (a == ChainStepAction::STOP_NOW) return OptcEngine::ChainStepAction::STOP_NOW;
+        if (a == ChainStepAction::PROMOTE_NOW) return OptcEngine::ChainStepAction::PROMOTE_NOW;
+        return OptcEngine::ChainStepAction::CONTINUE;
+    }, promote_flag);
+    return DecodeChainResult{r.next_tok, r.hit_eos, r.stopped_by_cb, r.cb_ingested_extra, r.promoted};
+}
+
+SoloRecurrentSlabInfo EngineProxy::solo_recurrent_slab_info() const noexcept {
+    const auto s = raw->solo_recurrent_slab_info();
+    SoloRecurrentSlabInfo out{};
+    out.base_ptr              = s.base_ptr;
+    out.total_bytes           = s.total_bytes;
+    out.off_gdn_S             = s.off_gdn_S;
+    out.gdn_s_layer_bytes     = s.gdn_s_layer_bytes;
+    out.off_gdn_conv          = s.off_gdn_conv;
+    out.gdn_conv_layer_bytes  = s.gdn_conv_layer_bytes;
+    out.off_ple_conv          = s.off_ple_conv;
+    out.off_idx_k_raw         = s.off_idx_k_raw;
+    out.idx_k_raw_layer_bytes = s.idx_k_raw_layer_bytes;
+    out.n_gdn_layers          = s.n_gdn_layers;
+    out.n_qsa_layers          = s.n_qsa_layers;
+    out.any_qsa_idx           = s.any_qsa_idx;
+    return out;
+}
+
+q4_batch::Qwen4BatchKvMode EngineProxy::kv_mode_for_batch() const noexcept {
+    return raw->kv_mode_for_batch();
+}
+
+void EngineProxy::init_batch_engine_scratch() {
+    raw->init_batch_engine_scratch();
+}
+
+void EngineProxy::destroy_batch_graphs() noexcept {
+    raw->destroy_batch_graphs();
+}
+
+size_t EngineProxy::trim_solo_vmm_kv_to_zero() noexcept {
+    return raw->trim_solo_vmm_kv_to_zero();
+}
+
+void EngineProxy::set_vmm_growth_guard(std::function<bool(size_t)> guard) {
+    raw->set_vmm_growth_guard(std::move(guard));
+}
+
+void EngineProxy::signal_chain_promote_cancel() noexcept {
+    raw->signal_chain_promote_cancel();
+}
+
+void EngineProxy::clear_chain_promote_cancel() noexcept {
+    raw->clear_chain_promote_cancel();
+}
+
+void EngineProxy::run_batched_decode_step(
+    int B,
+    const int32_t* flat_toks,
+    const q4_batch::Qwen4BatchStepMetaDevice& meta,
+    const q4_batch::Qwen4BatchSampleParamsDevice* sp_rows,
+    const q4_batch::Qwen4SparsePenaltyEntry* pen_entries,
+    size_t n_pen_entries,
+    const int32_t* pen_row_offsets,
+    const int32_t* pen_use_pen,
+    const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+    const q4_batch::Qwen4BatchStateSlabDesc& slab,
+    q4_batch::Qwen4BatchKvMode kv_mode,
+    PleNgramHistory* slot_ple_histories,
+    int32_t* out_tokens)
+{
+    raw->run_batched_decode_step(
+        B, flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
+        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens);
+}
+
+void EngineProxy::run_batched_varlen_step(
+    int n_rows,
+    int n_seqs,
+    int n_emit,
+    int max_pos_in_step,
+    const int32_t* flat_toks,
+    const q4_batch::Qwen4BatchStepMetaDevice& meta,
+    const q4_batch::Qwen4BatchSampleParamsDevice* sp_rows,
+    const q4_batch::Qwen4SparsePenaltyEntry* pen_entries,
+    size_t n_pen_entries,
+    const int32_t* pen_row_offsets,
+    const int32_t* pen_use_pen,
+    const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+    const q4_batch::Qwen4BatchStateSlabDesc& slab,
+    q4_batch::Qwen4BatchKvMode kv_mode,
+    PleNgramHistory* slot_ple_histories,
+    int32_t* out_tokens)
+{
+    raw->run_batched_varlen_step(
+        n_rows, n_seqs, n_emit, max_pos_in_step,
+        flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
+        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens);
+}
+
+void EngineProxy::migrate_solo_qsa_kv_to_slot0(
+    const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+    const q4_batch::Qwen4BatchStateSlabDesc& slab,
+    q4_batch::Qwen4BatchKvMode kv_mode,
+    int32_t committed_pos)
+{
+    raw->migrate_solo_qsa_kv_to_slot0(kv_desc, slab, kv_mode, committed_pos);
 }
 
 // ============================================================================
