@@ -321,6 +321,13 @@ public:
         return true;
     }
 
+    // Returns true iff `trim_to(keep_bytes)` would unmap at least one trailing physical segment.
+    bool has_trimmable_segments(size_t keep_bytes) const noexcept {
+        if (!is_valid() || !using_vmm_ || segments_.empty()) return false;
+        const size_t aligned_keep = align_up(keep_bytes, granularity_);
+        return segments_.back().offset >= aligned_keep;
+    }
+
     // Optional shrink helper: unmaps & releases whole trailing physical segments strictly above `keep_bytes`.
     // Caller must synchronize GPU streams touching trimmed memory before calling `trim_to`.
     bool trim_to(size_t keep_bytes) {

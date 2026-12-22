@@ -362,6 +362,12 @@ public:
         (void)surviving_slot;
         return false;
     }
+    // Live physical VMM bytes currently committed in dynamic per-slot state slabs (incl. pinned holes).
+    // Used by BatchScheduler to size elastic KV ceilings against real committed slab memory.
+    virtual size_t batch_committed_slab_bytes() const noexcept { return 0; }
+    // Minimum physical VMM bytes currently pinned by active (non-evictable) KV pages.
+    // Prevents new dynamic slab commits from colliding with pinned high-index KV pages.
+    virtual size_t batch_pinned_kv_bytes() const noexcept { return 0; }
 };
 
 // RAII guard ensuring any background warmup thread is always cleanly stopped on scope exit (P2-3).

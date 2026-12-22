@@ -7338,8 +7338,13 @@ public:
                 if (st_slab.using_vmm && dyn_active >= st_slab.committed_slabs) {
                     const size_t est_extra = paged_kv_align_up_any(
                         st_slab.slot_stride_bytes, VmmLazyKvArena::kDefaultChunkBytes);
-                    if (!check_unified_vram_headroom_locked(est_extra)) {
+                    if (!check_unified_vram_headroom_locked(est_extra) ||
+                        (batch_caps_.dynamic_vram_budget_bytes > 0ULL &&
+                         (batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes)) {
                         if (st_main_) (void)cudaStreamSynchronize(st_main_);
+                        if (state_slab_.is_valid()) {
+                            (void)state_slab_.trim_unused_tail();
+                        }
                         if (qsa_kv_pool_.is_valid()) {
                             qsa_kv_pool_.evict_all_prefix_cache();
                             (void)qsa_kv_pool_.trim_unused_vmm_tail();
@@ -7668,17 +7673,10 @@ public:
                 const int32_t pages_needed = (end_pos + kKvPageTokens - 1) / kKvPageTokens;
                 if (pages_needed > sl.num_qsa_pages) {
                     const int32_t delta = pages_needed - sl.num_qsa_pages;
-                    const auto st_p = qsa_kv_pool_.stats();
-                    const int new_commit_pages = std::max(0, (st_p.active_pages + delta) - st_p.committed_pages);
-                    if (st_p.using_vmm && new_commit_pages > 0) {
-                        const size_t est_extra = paged_kv_align_up_any(
-                            static_cast<size_t>(new_commit_pages) * st_p.page_stride_bytes,
-                            VmmLazyKvArena::kDefaultChunkBytes);
-                        if (!check_unified_vram_headroom_locked(est_extra)) {
-                            op_failed[static_cast<size_t>(i)] = true;
-                            op_err[static_cast<size_t>(i)]    = "QSA KV page commit exceeds unified VRAM budget ceiling";
-                            continue;
-                        }
+                    if (!ensure_kv_commit_headroom_locked(delta)) {
+                        op_failed[static_cast<size_t>(i)] = true;
+                        op_err[static_cast<size_t>(i)]    = "QSA KV page commit exceeds unified VRAM budget ceiling";
+                        continue;
                     }
                     if (sl.lease_id != 0ULL) {
                         const int32_t need_mat = sl.lease_materialized + delta;
@@ -7714,6 +7712,13 @@ public:
                     for (int32_t lp = first_lp; lp <= cow_lim; ++lp) {
                         const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
                             ? bt_before[static_cast<size_t>(lp)] : -1;
+                        if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                            !ensure_kv_commit_headroom_locked(1)) {
+                            op_failed[static_cast<size_t>(i)] = true;
+                            op_err[static_cast<size_t>(i)]    = "QSA KV CoW writable page commit exceeds unified VRAM budget ceiling";
+                            cow_ok = false;
+                            break;
+                        }
                         const int32_t wp = qsa_kv_pool_.ensure_writable_page(op.slot_id, lp, st_main_, sl.lease_id);
                         if (wp < 0) {
                             op_failed[static_cast<size_t>(i)] = true;
@@ -8208,6 +8213,14 @@ public:
 
         uint64_t lease_id = 0ULL;
         if (n_qsa_layers_ > 0 && n_pages > 0) {
+            if (!ensure_kv_commit_headroom_locked(n_pages)) {
+                if (state_slab_.is_valid()) {
+                    state_slab_.release_slot(0);
+                    state_slab_ptrs_dirty_ = true;
+                }
+                solo_promoted_pending_ = false;
+                return false;
+            }
             if (!qsa_kv_pool_.try_reserve_lease(0, n_pages, lease_id)) {
                 if (state_slab_.is_valid()) {
                     state_slab_.release_slot(0);
@@ -8300,6 +8313,16 @@ public:
         return true;
     }
 
+    size_t batch_committed_slab_bytes() const noexcept override {
+        return state_slab_.is_valid() ? state_slab_.committed_bytes() : 0ULL;
+    }
+
+    size_t batch_pinned_kv_bytes() const noexcept override {
+        return (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid())
+            ? qsa_kv_pool_.pinned_active_vmm_bytes()
+            : 0ULL;
+    }
+
 private:
     // ========================================================================
     // Phase 4a Continuous Batching Helpers, Forward Pass, 11-Bucket CUDA Graphs
@@ -8343,6 +8366,52 @@ private:
         const size_t cur = unified_vram_committed_bytes();
         return (cur <= batch_vram_budget_bytes_) &&
                (est_extra_bytes <= (batch_vram_budget_bytes_ - cur));
+    }
+
+    // Ensures `delta_pages` of QSA KV growth fits within the unified VRAM budget.
+    // Counts BOTH active and cached prefix pages so CoW cache never hides physical VMM growth;
+    // when growth would exceed the elastic dynamic budget, trims unused trailing slabs/KV and
+    // evicts CoW prefix pages first so already-committed pages are reused before failing.
+    bool ensure_kv_commit_headroom_locked(int delta_pages) {
+        if (delta_pages <= 0 || !qsa_kv_pool_.is_valid()) return true;
+        auto compute_est_extra = [&](int& out_new_commit) noexcept -> size_t {
+            const auto st_p = qsa_kv_pool_.stats();
+            if (!st_p.using_vmm) {
+                out_new_commit = 0;
+                return 0ULL;
+            }
+            const int occupied = st_p.active_pages + st_p.cached_evictable_pages;
+            out_new_commit = std::max(0, (occupied + delta_pages) - st_p.committed_pages);
+            if (out_new_commit <= 0) return 0ULL;
+            return paged_kv_align_up_any(
+                static_cast<size_t>(out_new_commit) * st_p.page_stride_bytes,
+                VmmLazyKvArena::kDefaultChunkBytes);
+        };
+
+        int new_commit_pages = 0;
+        size_t est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+
+        const bool over_elastic = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                  ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
+        if (!over_elastic && check_unified_vram_headroom_locked(est_extra)) {
+            return true;
+        }
+
+        // Reclaim unused trailing dynamic slabs and evict CoW prefix cache before committing new VMM pages.
+        if (st_main_) {
+            (void)cudaStreamSynchronize(st_main_);
+        }
+        if (state_slab_.is_valid()) {
+            (void)state_slab_.trim_unused_tail();
+        }
+        qsa_kv_pool_.evict_all_prefix_cache();
+        (void)qsa_kv_pool_.trim_unused_vmm_tail();
+        recycle_all_cow_gdp_cache_locked();
+
+        est_extra = compute_est_extra(new_commit_pages);
+        if (new_commit_pages <= 0) return true;
+        return check_unified_vram_headroom_locked(est_extra);
     }
 
     bool solo_vmm_growth_guard_locked(size_t delta_bytes) {
@@ -8541,6 +8610,16 @@ private:
             }
             if (qsa_kv_pool_.is_valid()) {
                 (void)qsa_kv_pool_.trim_unused_vmm_tail();
+            }
+        } else {
+            const bool trim_slab = state_slab_.is_valid() && state_slab_.has_trimmable_tail();
+            const bool trim_kv   = qsa_kv_pool_.is_valid() && qsa_kv_pool_.has_trimmable_vmm_tail();
+            if (trim_slab || trim_kv) {
+                if (st_main_) {
+                    OPTC_CK(cudaStreamSynchronize(st_main_));
+                }
+                if (trim_slab) (void)state_slab_.trim_unused_tail();
+                if (trim_kv)   (void)qsa_kv_pool_.trim_unused_vmm_tail();
             }
         }
     }

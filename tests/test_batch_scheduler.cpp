@@ -256,6 +256,16 @@ public:
     std::atomic<int> promote_handoffs{0};
     std::atomic<int> demote_calls{0};
     std::atomic<int> last_spec_policy_b{0};
+    std::atomic<size_t> mock_committed_slab_bytes{0};
+    std::atomic<size_t> mock_pinned_kv_bytes{0};
+
+    size_t batch_committed_slab_bytes() const noexcept override {
+        return mock_committed_slab_bytes.load(std::memory_order_acquire);
+    }
+
+    size_t batch_pinned_kv_bytes() const noexcept override {
+        return mock_pinned_kv_bytes.load(std::memory_order_acquire);
+    }
 
     std::vector<RecordedOp> snapshot_recorded_ops() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -3894,6 +3904,146 @@ static void test_elastic_vram_pool_sharing() {
                 p_c2, p_c32, p_c64, runner.peak_active_slots.load());
 }
 
+// ============================================================================
+// Test 32: Elastic Burst -> Retained Committed Slabs & Pinned KV -> Zero 500s
+// ============================================================================
+static void test_elastic_burst_retained_slabs_and_pinned_kv() {
+    // Models the exact PR #35 finding:
+    //   Shared dynamic VRAM budget = 526 MiB, slab = 28 MiB/slot, kv = 2.54 MiB/page, total_kv_pages = 173.
+    //   After a 14-request burst leaves 2 survivors with a high-index survivor pinning 354 MiB of slabs,
+    //   only ~172 MiB (~67 pages) remain for KV — NOT 498 MiB!
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 16;
+    caps.max_context_per_slot         = 65536;
+    caps.kv_page_tokens               = 512;
+    caps.dynamic_vram_budget_bytes    = 526ULL << 20;
+    caps.fixed_state_bytes_per_slot   = 28ULL << 20;
+    caps.kv_bytes_per_page            = 2663383ULL; // ~2.54 MiB
+    caps.total_kv_pages               = 173;
+    caps.context_pool_tokens          = 173 * 512;
+
+    const size_t retained_354m = 354ULL << 20;
+    const int p_clean  = BatchScheduler::effective_kv_pages_for_slots(caps, 3, 0ULL);
+    const int p_pinned = BatchScheduler::effective_kv_pages_for_slots(caps, 3, retained_354m);
+    CHECK(p_clean >= 170);
+    CHECK(p_pinned > 0 && p_pinned <= 68);
+
+    // 32a. Burst -> 2 long-running survivors pinning 354 MiB slabs -> 3 concurrent 16K prompts (32 pages each).
+    // Survivor 0 promotes from SOLO (1 page for 64 prompt tokens) and Survivor 1 admits from queue (2 pages
+    // incl. 512 floor) -> 3 pages total. With 354 MiB slabs pinned (eff_kv_pages = 67):
+    // 3 + 2*32 = 67 <= 67 (at most 2 long prompts fit alongside the 2 survivors -> peak_active_slots <= 4),
+    // while the 3rd long prompt (67 + 32 = 99 > 67) MUST queue cleanly (0 HTTP 500s)!
+    {
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 16;
+        CHECK(KvFloorPolicy::parse("512", cfg.kv_floor));
+
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 5;
+        // Start with 354 MiB slabs retained by a high-index survivor.
+        runner.mock_committed_slab_bytes.store(retained_354m, std::memory_order_release);
+
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        // Launch 2 long-running survivors (short prompts = 1 page + 1 floor = 2 pages each)
+        std::vector<IngressSubmitOutcome> surv_res(2);
+        std::vector<std::thread> surv_ths;
+        for (int i = 0; i < 2; ++i) {
+            surv_ths.emplace_back([&, i]() {
+                RequestProgress p;
+                GenerateRequest req = make_req(static_cast<uint64_t>(3200 + i), 18, "PROMPT_LEN=64");
+                surv_res[i] = sched.execute_request(
+                    req, p, [](const std::string&) { return true; }, nullptr);
+            });
+        }
+        // Wait until both survivors are actively running in BATCH
+        for (int i = 0; i < 400 && runner.active_runner_slots.load(std::memory_order_acquire) < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(runner.active_runner_slots.load(std::memory_order_acquire) >= 2);
+
+        // Submit 3 concurrent 16K prompts (PROMPT_LEN=15872 + 512 floor = 32 pages each)
+        std::vector<IngressSubmitOutcome> long_res(3);
+        std::vector<std::string> long_outs(3);
+        std::vector<std::thread> long_ths;
+        for (int i = 0; i < 3; ++i) {
+            long_ths.emplace_back([&, i]() {
+                RequestProgress p;
+                GenerateRequest req = make_req(static_cast<uint64_t>(3210 + i), 6, "PROMPT_LEN=15872");
+                long_res[i] = sched.execute_request(
+                    req, p, [&](const std::string& s) { long_outs[i] += s; return true; }, nullptr);
+            });
+        }
+
+        // Wait briefly while survivors + pinned slabs are active: at most 4 slots total (2 survivors + 2 long prompts)
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        CHECK(runner.peak_active_slots.load(std::memory_order_acquire) <= 4);
+
+        // Once survivors exit, release retained slab commitment (simulating trim_unused_tail)
+        for (auto& t : surv_ths) t.join();
+        runner.mock_committed_slab_bytes.store(0ULL, std::memory_order_release);
+        for (auto& t : long_ths) t.join();
+
+        for (int i = 0; i < 2; ++i) {
+            CHECK(surv_res[i].http_status == 200);
+        }
+        for (int i = 0; i < 3; ++i) {
+            CHECK(long_res[i].reject == IngressRejectKind::kNone);
+            CHECK(long_res[i].http_status == 200);
+            CHECK(long_outs[i] == expected_sequence(static_cast<uint32_t>(3210 + i), 6));
+        }
+        CHECK(runner.peak_active_slots.load() <= 4);
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        sched.stop();
+    }
+
+    // 32b. Symmetric check: pinned high-index KV page (500 MiB) prevents admitting a new dynamic slab (+28 MiB -> 556 > 526 MiB)
+    // until pinned KV clears -> queues cleanly with 0 HTTP 500s!
+    {
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 16;
+        CHECK(KvFloorPolicy::parse("512", cfg.kv_floor));
+
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 5;
+        runner.mock_committed_slab_bytes.store(28ULL << 20, std::memory_order_release); // 2 slots committed
+        runner.mock_pinned_kv_bytes.store(490ULL << 20, std::memory_order_release);     // 490 + 56 (3rd slot) = 546 > 526!
+
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        std::vector<IngressSubmitOutcome> res(4);
+        std::vector<std::thread> ths;
+        for (int i = 0; i < 4; ++i) {
+            ths.emplace_back([&, i]() {
+                RequestProgress p;
+                GenerateRequest req = make_req(static_cast<uint64_t>(3220 + i), 8, "PROMPT_LEN=64");
+                res[i] = sched.execute_request(
+                    req, p, [](const std::string&) { return true; }, nullptr);
+            });
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        // While 490 MiB KV is pinned, 3rd dynamic slab (56 MiB -> 546 > 526) cannot be admitted (max 2 slots active!)
+        CHECK(runner.peak_active_slots.load(std::memory_order_acquire) <= 2);
+        runner.mock_pinned_kv_bytes.store(0ULL, std::memory_order_release);
+        for (auto& t : ths) t.join();
+        for (int i = 0; i < 4; ++i) {
+            CHECK(res[i].reject == IngressRejectKind::kNone);
+            CHECK(res[i].http_status == 200);
+        }
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        sched.stop();
+    }
+
+    std::printf("  [PASS] test_elastic_burst_retained_slabs_and_pinned_kv (clean=%d -> pinned354M=%d pg; 0 HTTP 500s)\n",
+                p_clean, p_pinned);
+}
+
 } // namespace
 
 int main() {
@@ -3929,6 +4079,7 @@ int main() {
     test_batch_stop_match_metadata();
     test_solo_only_long_context_fallback();
     test_elastic_vram_pool_sharing();
-    std::printf("ALL 31 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_elastic_burst_retained_slabs_and_pinned_kv();
+    std::printf("ALL 32 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }

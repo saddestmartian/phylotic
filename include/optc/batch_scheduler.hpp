@@ -468,23 +468,36 @@ public:
         }
     }
 
+    static size_t estimated_slab_bytes_for_slots(const BatchCapabilities& caps, int n_slots) noexcept {
+        constexpr size_t kVmmChunk = 2ULL << 20;
+        const size_t dyn_slabs = (n_slots > 1) ? static_cast<size_t>(n_slots - 1) : 0ULL;
+        const size_t raw_slab  = dyn_slabs * caps.fixed_state_bytes_per_slot;
+        return (raw_slab > 0ULL)
+            ? (((raw_slab + kVmmChunk - 1ULL) / kVmmChunk) * kVmmChunk)
+            : 0ULL;
+    }
+
     // Pure dry-run admission evaluator for `--check-request` and unit tests.
-    // Computes the live elastic KV page ceiling when `n_slots` concurrent GPU slots are active.
+    // Computes the live elastic KV page ceiling when `n_slots` concurrent GPU slots are active,
+    // accounting for retained `committed_slab_bytes` (e.g. slabs still physically pinned by a
+    // high-index surviving slot after a traffic burst).
     // Returns `caps.total_kv_pages` unchanged when elastic pooling (`dynamic_vram_budget_bytes`) is disabled.
-    static int effective_kv_pages_for_slots(const BatchCapabilities& caps, int n_slots) noexcept {
+    static int effective_kv_pages_for_slots(
+        const BatchCapabilities& caps,
+        int n_slots,
+        size_t committed_slab_bytes = 0) noexcept
+    {
         if (caps.total_kv_pages <= 0) return 0;
         if (caps.dynamic_vram_budget_bytes == 0ULL || caps.kv_bytes_per_page == 0ULL) {
             return caps.total_kv_pages;
         }
         constexpr size_t kVmmChunk = 2ULL << 20;
-        const size_t dyn_slabs = (n_slots > 1) ? static_cast<size_t>(n_slots - 1) : 0ULL;
-        const size_t raw_slab  = dyn_slabs * caps.fixed_state_bytes_per_slot;
-        const size_t slab_comm = (raw_slab > 0ULL)
-            ? (((raw_slab + kVmmChunk - 1ULL) / kVmmChunk) * kVmmChunk)
-            : 0ULL;
+        const size_t est_slab  = estimated_slab_bytes_for_slots(caps, n_slots);
+        const size_t slab_comm = (std::max)(est_slab, committed_slab_bytes);
         if (slab_comm >= caps.dynamic_vram_budget_bytes) return 0;
         const size_t kv_avail  = caps.dynamic_vram_budget_bytes - slab_comm;
-        const size_t kv_align  = (kv_avail >= kVmmChunk) ? ((kv_avail / kVmmChunk) * kVmmChunk) : kv_avail;
+        if (kv_avail < kVmmChunk) return 0;
+        const size_t kv_align  = (kv_avail / kVmmChunk) * kVmmChunk;
         const size_t dyn_pages = kv_align / caps.kv_bytes_per_page;
         return static_cast<int>((std::min)(dyn_pages, static_cast<size_t>(caps.total_kv_pages)));
     }
@@ -1895,14 +1908,26 @@ private:
             const int free_slot = slots_->find_free_slot(eff_max);
             if (free_slot < 0) break;
 
-            int gpu_active_n = 0;
-            int used_pages   = 0;
+            int gpu_active_n   = 0;
+            int dyn_gpu_active = 0;
+            int used_pages     = 0;
             for (size_t i = 0; i < kMaxBatchSlots; ++i) {
                 if (slots_->slots[i].occupied && slot_rt_[i].gpu_active) {
                     ++gpu_active_n;
+                    if (i > 0) ++dyn_gpu_active;
                     used_pages += slots_->slots[i].pages_leased;
                 }
             }
+            // Account for Slot 0 being occupied-but-draining when `free_slot > 0` requires a dynamic slab.
+            const int eff_slots_after = dyn_gpu_active + (free_slot > 0 ? 1 : 0) + 1;
+            const size_t cur_slab_bytes  = runner->batch_committed_slab_bytes();
+            const size_t cur_pinned_kv   = runner->batch_pinned_kv_bytes();
+            const int eff_kv_pages       = effective_kv_pages_for_slots(caps, eff_slots_after, cur_slab_bytes);
+            const size_t proj_slab_bytes = estimated_slab_bytes_for_slots(caps, eff_slots_after);
+            const bool slab_blocked_by_pinned_kv =
+                (caps.dynamic_vram_budget_bytes > 0ULL && gpu_active_n > 0 &&
+                 proj_slab_bytes > cur_slab_bytes &&
+                 (proj_slab_bytes + cur_pinned_kv) > caps.dynamic_vram_budget_bytes);
 
             std::shared_ptr<RequestTicket> next_ticket;
             {
@@ -1937,10 +1962,10 @@ private:
                         // to drain cleanly to idle, then scheduler_loop runs it in SOLO mode!
                         break;
                     }
-                    const int eff_kv_pages = effective_kv_pages_for_slots(caps, gpu_active_n + 1);
-                    if (total_kv_pages > 0 && gpu_active_n > 0 &&
-                        (eff_kv_pages <= 0 || (used_pages + front->required_pages) > eff_kv_pages)) {
-                        break; // Wait for elastic KV + slab VRAM headroom to free up
+                    if ((total_kv_pages > 0 && gpu_active_n > 0 &&
+                         (eff_kv_pages <= 0 || (used_pages + front->required_pages) > eff_kv_pages)) ||
+                        slab_blocked_by_pinned_kv) {
+                        break; // Wait for elastic KV + committed slab VRAM headroom to free up
                     }
                     next_ticket = std::move(queue_.front());
                     queue_.pop_front();
@@ -2420,7 +2445,8 @@ private:
                             ++cur_gpu_active;
                         }
                     }
-                    const int eff_kv_pages = effective_kv_pages_for_slots(caps, cur_gpu_active);
+                    const size_t cur_slab_bytes = runner->batch_committed_slab_bytes();
+                    const int eff_kv_pages = effective_kv_pages_for_slots(caps, cur_gpu_active, cur_slab_bytes);
                     if (caps.total_kv_pages <= 0 ||
                         (sum_active_leased_pages() + delta) <= eff_kv_pages) {
                         sl.pages_leased += delta;
@@ -2449,7 +2475,9 @@ private:
                             finished_eos  = false;
                         } else {
                             finish_slot_gracefully(runner, victim_sid, "length", step_end_us);
-                            const int post_eff_pages = effective_kv_pages_for_slots(caps, (std::max)(1, cur_gpu_active - 1));
+                            const size_t post_slab_bytes = runner->batch_committed_slab_bytes();
+                            const int post_eff_pages = effective_kv_pages_for_slots(
+                                caps, (std::max)(1, cur_gpu_active - 1), post_slab_bytes);
                             if ((sum_active_leased_pages() + delta) <= post_eff_pages) {
                                 sl.pages_leased += delta;
                             } else {
