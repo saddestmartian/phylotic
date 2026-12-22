@@ -7778,6 +7778,13 @@ public:
                 pack_sparse_penalties_to_host(meta.emit_slot_id, emit_cursor, pen_entries, pen_row_offsets, pen_use_pen);
             }
 
+            void* single_seq_slot_ptr =
+                (seq_cursor == 1 && meta.seq_slot_id[0] >= 0 &&
+                 meta.seq_row_start[0] == 0 && meta.seq_row_start[1] == row_cursor &&
+                 state_slab_.is_valid())
+                    ? state_slab_.slot_ptr(meta.seq_slot_id[0])
+                    : nullptr;
+
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> varlen_out{};
             engine->run_batched_varlen_step(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
@@ -7785,7 +7792,8 @@ public:
                 pen_entries.data(), pen_entries.size(),
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, batch_kv_mode_,
-                slot_ple_histories_.data(), varlen_out.data());
+                slot_ple_histories_.data(), varlen_out.data(),
+                single_seq_slot_ptr);
 
             for (int e = 0; e < emit_cursor; ++e) {
                 const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];

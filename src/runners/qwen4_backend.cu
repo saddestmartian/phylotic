@@ -992,12 +992,14 @@ void EngineProxy::run_batched_varlen_step(
     const q4_batch::Qwen4BatchStateSlabDesc& slab,
     q4_batch::Qwen4BatchKvMode kv_mode,
     PleNgramHistory* slot_ple_histories,
-    int32_t* out_tokens)
+    int32_t* out_tokens,
+    void* single_seq_slot_ptr)
 {
     raw->run_batched_varlen_step(
         n_rows, n_seqs, n_emit, max_pos_in_step,
         flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
-        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens);
+        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens,
+        single_seq_slot_ptr);
 }
 
 void EngineProxy::migrate_solo_qsa_kv_to_slot0(

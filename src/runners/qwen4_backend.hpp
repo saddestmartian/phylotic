@@ -733,7 +733,8 @@ struct EngineProxy {
         const q4_batch::Qwen4BatchStateSlabDesc& slab,
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
-        int32_t* out_tokens);
+        int32_t* out_tokens,
+        void* single_seq_slot_ptr = nullptr);
     void migrate_solo_qsa_kv_to_slot0(
         const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
         const q4_batch::Qwen4BatchStateSlabDesc& slab,
