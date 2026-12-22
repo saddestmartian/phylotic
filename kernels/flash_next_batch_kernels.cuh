@@ -2729,6 +2729,7 @@ void fn_batch_qsa_k4v4_split_kernel(
         const uint32_t v3 = __ldg(blk_u32 + 224 + lane);
 
         float w0, w1, w2, w3;
+        float we0, we1, we2, we3;
         float m_new, exp_old;
 
         if (kv_base_pos + 3 < causal_len) {
@@ -2756,10 +2757,14 @@ void fn_batch_qsa_k4v4_split_kernel(
             const float m_blk = fmaxf(fmaxf(d0, d1), fmaxf(d2, d3));
             m_new   = fmaxf(m_i, m_blk);
             exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
-            w0 = __expf(d0 - m_new);
-            w1 = __expf(d1 - m_new);
-            w2 = __expf(d2 - m_new);
-            w3 = __expf(d3 - m_new);
+            w0  = __expf(d0 - m_new);
+            w1  = __expf(d1 - m_new);
+            w2  = __expf(d2 - m_new);
+            w3  = __expf(d3 - m_new);
+            we0 = w0 * v_sc4.x;
+            we1 = w1 * v_sc4.y;
+            we2 = w2 * v_sc4.z;
+            we3 = w3 * v_sc4.w;
         } else {
             const float ksc[4] = {k_sc4.x, k_sc4.y, k_sc4.z, k_sc4.w};
             float d4[4];
@@ -2778,16 +2783,21 @@ void fn_batch_qsa_k4v4_split_kernel(
             const float m_blk = fmaxf(fmaxf(d4[0], d4[1]), fmaxf(d4[2], d4[3]));
             m_new   = fmaxf(m_i, m_blk);
             exp_old = (l_i > 0.0f) ? __expf(m_i - m_new) : 0.0f;
-            w0 = (kv_base_pos + 0 < causal_len) ? __expf(d4[0] - m_new) : 0.0f;
-            w1 = (kv_base_pos + 1 < causal_len) ? __expf(d4[1] - m_new) : 0.0f;
-            w2 = (kv_base_pos + 2 < causal_len) ? __expf(d4[2] - m_new) : 0.0f;
-            w3 = (kv_base_pos + 3 < causal_len) ? __expf(d4[3] - m_new) : 0.0f;
+            const bool vld0 = (kv_base_pos + 0 < causal_len);
+            const bool vld1 = (kv_base_pos + 1 < causal_len);
+            const bool vld2 = (kv_base_pos + 2 < causal_len);
+            const bool vld3 = (kv_base_pos + 3 < causal_len);
+            w0  = vld0 ? __expf(d4[0] - m_new) : 0.0f;
+            w1  = vld1 ? __expf(d4[1] - m_new) : 0.0f;
+            w2  = vld2 ? __expf(d4[2] - m_new) : 0.0f;
+            w3  = vld3 ? __expf(d4[3] - m_new) : 0.0f;
+            // Explicitly mask unused value scales so uninitialized NaN/Inf in partial blocks never poisons `bias_blk`.
+            we0 = vld0 ? (w0 * v_sc4.x) : 0.0f;
+            we1 = vld1 ? (w1 * v_sc4.y) : 0.0f;
+            we2 = vld2 ? (w2 * v_sc4.z) : 0.0f;
+            we3 = vld3 ? (w3 * v_sc4.w) : 0.0f;
         }
 
-        const float we0      = w0 * v_sc4.x;
-        const float we1      = w1 * v_sc4.y;
-        const float we2      = w2 * v_sc4.z;
-        const float we3      = w3 * v_sc4.w;
         const float bias_blk = -8.0f * ((we0 + we1) + (we2 + we3));
         #pragma unroll
         for (int i = 0; i < 8; ++i) o8[i] = fmaf(o8[i], exp_old, bias_blk);

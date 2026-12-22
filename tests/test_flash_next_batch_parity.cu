@@ -1851,6 +1851,67 @@ static void run_suite3_qsa_k4v4_and_fixup() {
                         gm.tag, is_sparse ? "sparse" : "dense", dref.max_abs, dref.cos_sim, d_dv.max_abs, d_di.max_abs);
         }
 
+        // Regression test: poison unused k_sc4 / v_sc4 lanes in the trailing partial 4-token KV block
+        // with qNaN / +Inf / -Inf and verify 0-bit identical output (guards against `0.0f * NaN = NaN`).
+        {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            const float pinf = std::numeric_limits<float>::infinity();
+            const float ninf = -std::numeric_limits<float>::infinity();
+            const int   slot_lens[2] = {gm.sparse_len, gm.dense_len};
+            const std::vector<int32_t>* slot_pages[2] = {&p0, &p1};
+            for (int si = 0; si < 2; ++si) {
+                const int causal_len  = slot_lens[si] + 1;
+                const int blk_id      = slot_lens[si] >> 2;
+                const int kv_base     = blk_id << 2;
+                const int phys_page   = (*slot_pages[si])[static_cast<size_t>(blk_id >> 7)];
+                const int blk_in_page = blk_id & 127;
+                for (int hkv = 0; hkv < Hkv; ++hkv) {
+                    const size_t blk_idx = static_cast<size_t>(hkv) * 128 + static_cast<size_t>(blk_in_page);
+                    float* d_sc = reinterpret_cast<float*>(
+                        kv_desc.pool_base
+                        + static_cast<size_t>(phys_page) * static_cast<size_t>(kv_desc.page_stride_bytes)
+                        + static_cast<size_t>(kTestQi) * static_cast<size_t>(kv_desc.layer_stride_bytes)
+                        + static_cast<size_t>(kv_desc.sub_offsets[1])) + blk_idx * 8;
+                    float h_sc[8];
+                    CHECK_CUDA(cudaMemcpy(h_sc, d_sc, sizeof(h_sc), cudaMemcpyDeviceToHost));
+                    for (int j = 0; j < 4; ++j) {
+                        if (kv_base + j >= causal_len) {
+                            h_sc[j]     = (j == 1) ? qnan : ((j == 2) ? pinf : ninf);
+                            h_sc[4 + j] = (j == 1) ? qnan : ((j == 2) ? pinf : ninf);
+                        }
+                    }
+                    CHECK_CUDA(cudaMemcpy(d_sc, h_sc, sizeof(h_sc), cudaMemcpyHostToDevice));
+                }
+            }
+            CHECK_CUDA(cudaMemset(d_Y_dec, 0x3C, static_cast<size_t>(B) * C_q * sizeof(__nv_bfloat16)));
+            CHECK_CUDA(cudaMemset(d_Y_var, 0x3C, static_cast<size_t>(B) * C_q * sizeof(__nv_bfloat16)));
+            fb::launch_fn_batch_qsa_k4v4_decode(
+                d_Q, d_gate, nullptr, kv_desc, kTestQi, d_r2s, d_rpos, d_sblks, B_budget,
+                d_split, split_bytes, 8, d_Y_dec, B, Hq, Hkv);
+            fb::launch_fn_batch_qsa_k4v4_varlen_prefill(
+                d_Q, d_gate, nullptr, kv_desc, kTestQi, d_r2s, d_rpos, d_sblks, B_budget,
+                d_split, split_bytes, 4, d_Y_var, B, Hq, Hkv);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> got_dec_p(static_cast<size_t>(B) * C_q), got_var_p(static_cast<size_t>(B) * C_q);
+            CHECK_CUDA(cudaMemcpy(got_dec_p.data(), d_Y_dec, got_dec_p.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(got_var_p.data(), d_Y_var, got_var_p.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (int si = 0; si < 2; ++si) {
+                const DiffMetrics dpd = compare_bf16(
+                    got_dec_p.data() + static_cast<size_t>(si) * C_q,
+                    got_dec.data()   + static_cast<size_t>(si) * C_q, C_q);
+                const DiffMetrics dpv = compare_bf16(
+                    got_var_p.data() + static_cast<size_t>(si) * C_q,
+                    got_var.data()   + static_cast<size_t>(si) * C_q, C_q);
+                CHECK(dpd.n_nan_inf == 0 && dpd.diff_bits == 0,
+                      "QSA(%s si=%d) NaN-poisoned partial block leaked in decode: nan=%d diff_bits=%zu",
+                      gm.tag, si, dpd.n_nan_inf, dpd.diff_bits);
+                CHECK(dpv.n_nan_inf == 0 && dpv.diff_bits == 0,
+                      "QSA(%s si=%d) NaN-poisoned partial block leaked in varlen: nan=%d diff_bits=%zu",
+                      gm.tag, si, dpv.n_nan_inf, dpv.diff_bits);
+            }
+            std::printf("  [PASS] QSA(%-25s) NaN/Inf partial-block v_sc4/k_sc4 mask: 0-bit diff\n", gm.tag);
+        }
+
         // Verify canary page untouched
         std::vector<uint8_t> canary_after(page_bytes);
         CHECK_CUDA(cudaMemcpy(canary_after.data(),

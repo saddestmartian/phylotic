@@ -597,6 +597,7 @@ struct FnBatchCowGdnEntry {
     uint64_t                      block_hash = 0;
     int32_t                       seq_len    = 0;
     uint64_t                      lru_tick   = 0;
+    uint32_t                      hit_count  = 0;
     fn_launch::PleNgramHistoryPod ple_history{};
     FnPinnedBuf                   slab_buf;
 };
@@ -6549,6 +6550,7 @@ public:
                     return false;
                 }
                 slot_ple_histories_[static_cast<size_t>(sid)] = matched_gdn_ent->ple_history;
+                note_cow_gdn_hit_locked(last_hit_hash);
             } else {
                 const cudaError_t ce = cudaMemsetAsync(slot_ptr, 0, solo_slab_info_.total_bytes, st_main_);
                 if (ce != cudaSuccess) {
@@ -6994,23 +6996,21 @@ public:
                             h = hash_kv_prefix_block(h, blk_toks, kKvPageTokens);
                             const int32_t blk_end = (b + 1) * kKvPageTokens;
                             if (static_cast<size_t>(b) < bt.size() && bt[static_cast<size_t>(b)] >= 0) {
-                                bool gdn_ready = (lookup_cow_gdn_entry_locked(h, blk_end) != nullptr);
-                                if (!gdn_ready && new_pos == blk_end) {
-                                    gdn_ready = capture_cow_gdn_entry_locked(
+                                // Capture GDN+PLE snapshots every 512 tok up to 4096, then every 2048 tok
+                                // so a long unique suffix never self-evicts a shorter shared system prompt.
+                                const bool want_gdn = (blk_end <= 4096) || ((blk_end % 2048) == 0);
+                                if (want_gdn && new_pos == blk_end &&
+                                    lookup_cow_gdn_entry_locked(h, blk_end) == nullptr) {
+                                    (void)capture_cow_gdn_entry_locked(
                                         op.slot_id, h, blk_end,
                                         slot_ple_histories_[static_cast<size_t>(op.slot_id)]);
                                 }
-                                if (gdn_ready) {
-                                    if (qsa_kv_pool_.register_prefix_block(
-                                            bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
-                                        sl.registered_blocks = (std::max)(sl.registered_blocks, b + 1);
-                                    }
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
-                                } else if (new_pos >= blk_end) {
-                                    new_hashed_blocks = b + 1;
-                                    new_last_hash     = h;
+                                if (qsa_kv_pool_.register_prefix_block(
+                                        bt[static_cast<size_t>(b)], h, blk_toks, kKvPageTokens)) {
+                                    sl.registered_blocks = (std::max)(sl.registered_blocks, b + 1);
                                 }
+                                new_hashed_blocks = b + 1;
+                                new_last_hash     = h;
                             }
                         }
                         sl.hashed_blocks   = new_hashed_blocks;
@@ -7444,6 +7444,13 @@ private:
         return &it->second;
     }
 
+    void note_cow_gdn_hit_locked(uint64_t block_hash) noexcept {
+        auto it = batch_cow_gdn_cache_.find(block_hash);
+        if (it == batch_cow_gdn_cache_.end()) return;
+        ++it->second.hit_count;
+        it->second.lru_tick = ++batch_cow_gdn_tick_;
+    }
+
     void recycle_all_cow_gdn_cache_locked() noexcept {
         for (auto& kv : batch_cow_gdn_cache_) {
             if (kv.second.slab_buf.ptr != nullptr &&
@@ -7487,7 +7494,13 @@ private:
                    (batch_cow_gdn_bytes_ + solo_slab_info_.total_bytes) > max_cow_gdn_bytes_) {
                 auto lru_it = batch_cow_gdn_cache_.begin();
                 for (auto it = batch_cow_gdn_cache_.begin(); it != batch_cow_gdn_cache_.end(); ++it) {
-                    if (it->second.lru_tick < lru_it->second.lru_tick) lru_it = it;
+                    const bool it_unhit  = (it->second.hit_count == 0u);
+                    const bool lru_unhit = (lru_it->second.hit_count == 0u);
+                    if (it_unhit != lru_unhit) {
+                        if (it_unhit) lru_it = it;
+                    } else if (it->second.lru_tick < lru_it->second.lru_tick) {
+                        lru_it = it;
+                    }
                 }
                 batch_cow_gdn_bytes_ -= (std::min)(batch_cow_gdn_bytes_, lru_it->second.slab_buf.bytes);
                 if (lru_it->second.slab_buf.ptr != nullptr &&
@@ -7773,8 +7786,9 @@ private:
         const bool  overlap_shared = (fn_shared_overlap_mask() & regime_bit) != 0;
         const float gdn_q_scale    = use_fast_ops_ ? fn_launch::kGdnQScale : 1.0f;
 
-        const int B_budget    = (std::max)(1, (std::min)(idx_budget_ / 4, fn_batch::kFnBatchIdxBudgetBlocksMax));
-        const int sblk_stride = B_budget + 1;
+        const int B_budget       = (std::max)(1, (std::min)(idx_budget_ / 4, fn_batch::kFnBatchIdxBudgetBlocksMax));
+        const int eff_idx_budget = B_budget * 4;
+        const int sblk_stride    = B_budget + 1;
         const int max_qsa_splits = batch_qsa_max_splits(T, qsa_hq_);
         void*     qsa_split_ws   = (max_qsa_splits >= 2) ? d_batch_qsa_split_ws_ : nullptr;
         size_t    qsa_split_ws_b = (max_qsa_splits >= 2) ? batch_qsa_split_ws_bytes_ : 0ULL;
@@ -7902,21 +7916,21 @@ private:
                         kv_desc, q,
                         d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
                         d_scores_h, tc, scores_stride,
-                        idx_budget_, idx_h_, idx_d_, stream);
-                    if (!is_decode && max_pos_in_step >= idx_budget_) {
+                        eff_idx_budget, idx_h_, idx_d_, stream);
+                    if (!is_decode && max_pos_in_step >= eff_idx_budget) {
                         fn_batch::launch_fn_batch_qsa_idx_fix_self_block_score(
                             d_idx_qk_raw_, L.idx_k_norm, slab, q,
                             d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
                             d_idx_q_i8x4_ + static_cast<size_t>(t0) * qi8_stride,
                             d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
                             d_scores_h, t0, tc, scores_stride,
-                            idx_budget_, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream);
+                            eff_idx_budget, idx_h_, idx_d_, qsa_rope_theta_, rms_norm_eps_, stream);
                     }
                     fn_batch::launch_fn_batch_qsa_idx_topk(
                         d_scores_h,
                         d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
                         d_idx_sparse_blks_ + static_cast<size_t>(t0) * sblk_stride,
-                        tc, scores_stride, B_budget, idx_budget_, stream);
+                        tc, scores_stride, B_budget, eff_idx_budget, stream);
                 }
                 if (!is_decode) {
                     fn_batch::launch_fn_batch_qsa_idx_k_save_tail_varlen(
