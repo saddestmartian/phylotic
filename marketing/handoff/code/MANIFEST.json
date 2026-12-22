@@ -1,0 +1,35 @@
+{
+  "commit": "735eca2",
+  "excerpts": [
+    {
+      "file": "marketing/handoff/code/spec_verify.cu",
+      "source_path": "kernels/sampler.cuh",
+      "start_line": 108,
+      "end_line": 121,
+      "line_count": 14,
+      "max_columns": 80,
+      "commit": "735eca2",
+      "description": "Exact lossless speculative verification loop (verify_greedy_spec_kernel)"
+    },
+    {
+      "file": "marketing/handoff/code/sam_propose.hpp",
+      "source_path": "include/optc/session_sam.hpp",
+      "start_line": 238,
+      "end_line": 255,
+      "line_count": 18,
+      "max_columns": 66,
+      "commit": "735eca2",
+      "description": "SAM K=63 Suffix Automaton O(depth+K) tail proposer (SessionSam::propose_from_tail)"
+    },
+    {
+      "file": "marketing/handoff/code/sm120a_nvfp4_e2m1x8.cuh",
+      "source_path": "kernels/nvfp4_codec.cuh",
+      "start_line": 260,
+      "end_line": 272,
+      "line_count": 13,
+      "max_columns": 64,
+      "commit": "735eca2",
+      "description": "Blackwell sm_120a native cvt.rn.f16x2.e2m1x2 8-weight NVFP4 decoder (e2m1x8_to_fp16x8_u32)"
+    }
+  ]
+}
