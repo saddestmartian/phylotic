@@ -8418,8 +8418,10 @@ private:
     bool solo_vmm_growth_guard_locked(size_t delta_bytes) {
         if (!batch_ready_ || batch_vram_budget_bytes_ == 0ULL || delta_bytes == 0ULL) return true;
         if (!any_batch_slot_active_locked()) {
-            // 0 batch slots active: evict/trim batch VMM & CoW caches to 0 B so solo reaches full 1M `max_ctx`!
-            if (batch_vmm_committed_bytes() > 0ULL || !batch_cow_gdp_cache_.empty()) {
+            // 0 batch slots active: only evict/trim idle batch CoW caches when headroom actually needs it
+            // (preserves warm batch CoW prefixes across short solo hops while still letting 512K/1M solo reclaim to 0 B!).
+            if (!check_unified_vram_headroom_locked(delta_bytes) &&
+                (batch_vmm_committed_bytes() > 0ULL || !batch_cow_gdp_cache_.empty())) {
                 if (st_main_) {
                     (void)cudaStreamSynchronize(st_main_);
                 }

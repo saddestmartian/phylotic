@@ -8700,7 +8700,8 @@ private:
                 }
             }
             if (!any_batch_active) {
-                if (batch_vmm_committed_bytes() > 0 || !batch_cow_gdn_cache_.empty()) {
+                if (!check_unified_vram_headroom_locked(delta_bytes) &&
+                    (batch_vmm_committed_bytes() > 0 || !batch_cow_gdn_cache_.empty())) {
                     if (engine && engine->st_main) {
                         (void)cudaStreamSynchronize(engine->st_main);
                     }
