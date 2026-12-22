@@ -35,6 +35,7 @@
 //   - ALL SMEM arrays `alignas(16)`, <= 48.0 KiB static SMEM, 0B register spills, 0B stack/lmem,
 //     10x CUDA Graph `diff_bits == 0`.
 
+#include "nvfp4_codec.cuh"
 #include "nvfp4_dense_gemm.cuh"
 
 #include <cuda_bf16.h>
@@ -629,29 +630,11 @@ __device__ __forceinline__ uint32_t ldg_u32_l2_256b(const uint32_t* ptr) {
 }
 
 __device__ __forceinline__ __half2 dh_e2m1x2_to_h2(uint8_t byte8) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000) && \
-    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) || defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL))
-    uint32_t h2_u32;
-    const uint16_t b16 = static_cast<uint16_t>(byte8);
-    asm("{ .reg .b8 __dh_b0, __dh_b1;\n"
-        "  mov.b16 {__dh_b0, __dh_b1}, %1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, __dh_b0; }\n"
-        : "=r"(h2_u32) : "h"(b16));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    return __half2(__nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte8), __NV_E2M1));
-#endif
+    return optc::kernels::e2m1x2_to_fp16x2(byte8);
 }
 
 __device__ __forceinline__ __half2 dh_ue4m3x2_to_h2(uint16_t raw_e4m3x2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2_u32;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2_u32) : "h"(raw_e4m3x2));
-    return *reinterpret_cast<const __half2*>(&h2_u32);
-#else
-    const __half2_raw hr = __nv_cvt_fp8x2_to_halfraw2(raw_e4m3x2, __NV_E4M3);
-    return *reinterpret_cast<const __half2*>(&hr);
-#endif
+    return optc::kernels::e4m3fnx2_to_fp16x2(raw_e4m3x2);
 }
 
 __device__ __forceinline__ uint32_t dh_bf16x2_to_f16x2_satf_u32(uint32_t b2_u32) {
@@ -675,14 +658,7 @@ __device__ __forceinline__ uint32_t dh_hmul2_u32(__half2 a, __half2 b) {
 }
 
 __device__ __forceinline__ void dh_decode_e2m1x16_u32pair_to_h2(uint32_t lo, uint32_t hi, __half2 (&out)[8]) {
-    out[0] = dh_e2m1x2_to_h2(static_cast<uint8_t>(lo & 0xFFu));
-    out[1] = dh_e2m1x2_to_h2(static_cast<uint8_t>((lo >> 8) & 0xFFu));
-    out[2] = dh_e2m1x2_to_h2(static_cast<uint8_t>((lo >> 16) & 0xFFu));
-    out[3] = dh_e2m1x2_to_h2(static_cast<uint8_t>(lo >> 24));
-    out[4] = dh_e2m1x2_to_h2(static_cast<uint8_t>(hi & 0xFFu));
-    out[5] = dh_e2m1x2_to_h2(static_cast<uint8_t>((hi >> 8) & 0xFFu));
-    out[6] = dh_e2m1x2_to_h2(static_cast<uint8_t>((hi >> 16) & 0xFFu));
-    out[7] = dh_e2m1x2_to_h2(static_cast<uint8_t>(hi >> 24));
+    optc::kernels::e2m1x16_to_fp16x16(lo, hi, out);
 }
 
 __device__ __forceinline__ float dh_dot8_h2(const __half2 (&a)[8], const __half2 (&b)[8]) {

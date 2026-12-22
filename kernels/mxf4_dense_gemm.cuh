@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include "ptx_cache_hints.cuh"
+#include "nvfp4_codec.cuh"
 #include "moe_nvfp4_grouped.cuh"
 #include "moe_nvfp4_tc_prefill.cuh"
 #include "mxf4_dense_decode_j3.cuh"
@@ -2497,15 +2498,7 @@ __device__ __forceinline__ uint32_t ldg_s1_u32(const uint32_t* ptr) {
 }
 
 __device__ __forceinline__ float2 decode_ue4m3x2_f2(uint16_t raw2) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
-    uint32_t h2;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h2) : "h"(raw2));
-    return __half22float2(*reinterpret_cast<const __half2*>(&h2));
-#else
-    return make_float2(
-        decode_ue4m3(static_cast<uint8_t>(raw2 & 0xFFu)),
-        decode_ue4m3(static_cast<uint8_t>(raw2 >> 8)));
-#endif
+    return optc::kernels::e4m3fnx2_to_f32x2(raw2);
 }
 
 __device__ __forceinline__ void load_bf16x16_ldg256_to_h2(const __nv_bfloat16* ptr, __half2 (&out)[8]) {
@@ -4595,12 +4588,11 @@ void mxf4_dense_tc_t32_preq_kernel(
 //     Split-K turnstile identical to `mxf4_dense_tc_decode_v2_kernel` (100% CUDA-Graph & scratch-safe!).
 // ============================================================================
 __device__ __forceinline__ __half2 decode_ue4m3_to_h2(uint8_t bits) {
-    const __half h = __half(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(bits), __NV_E4M3));
-    return __half2half2(h);
+    return e4m3fn_to_fp16x2_broadcast(bits);
 }
 
 __device__ __forceinline__ uint32_t decode_e2m1x2_h2scale_to_bf16x2_u32(uint32_t byte8, __half2 s_h2) {
-    const __half2 p = __hmul2(decode_e2m1x2_h2(byte8), s_h2);
+    const __half2 p = __hmul2(e2m1x2_to_fp16x2(static_cast<uint8_t>(byte8 & 0xFFu)), s_h2);
     const float2 f2 = __half22float2(p);
     const __nv_bfloat162 b2 = __floats2bfloat162_rn(f2.x, f2.y);
     return *reinterpret_cast<const uint32_t*>(&b2);

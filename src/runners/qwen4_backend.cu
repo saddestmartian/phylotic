@@ -820,6 +820,15 @@ void EngineProxy::save_prefix_snapshot(const std::vector<int32_t>& ids, int logi
     raw->save_prefix_snapshot(ids, logits_row, tap_T);
 }
 bool EngineProxy::try_restore_prefix(const std::vector<int32_t>& ids) { return raw->try_restore_prefix(ids); }
+void EngineProxy::configure_disk_kv_cache(const std::string& cache_dir, size_t max_gb, const std::string& model_fingerprint, const std::string& kv_mode) {
+    raw->configure_disk_kv_cache(cache_dir, max_gb, model_fingerprint, kv_mode);
+}
+size_t EngineProxy::flush_prefix_cache_to_disk() { return raw->flush_prefix_cache_to_disk(); }
+size_t EngineProxy::warm_prefix_cache_from_disk() { return raw->warm_prefix_cache_from_disk(); }
+bool EngineProxy::vmm_kv_active() const noexcept { return raw->vmm_kv_active(); }
+size_t EngineProxy::vmm_kv_committed_bytes() const noexcept { return raw->vmm_kv_committed_bytes(); }
+size_t EngineProxy::vmm_kv_reserved_bytes() const noexcept { return raw->vmm_kv_reserved_bytes(); }
+bool EngineProxy::ensure_vmm_kv_committed(int seq_len) noexcept { return raw->ensure_vmm_kv_committed(seq_len); }
 InplacePrefixMatch EngineProxy::match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension) const noexcept {
     return static_cast<InplacePrefixMatch>(raw->match_inplace_prefix(ids, allow_extension));
 }

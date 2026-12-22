@@ -16,6 +16,9 @@
 #include "optc/arena.hpp"
 #include "optc/nemochonk_fast_loader.hpp"
 #include "optc/session_sam.hpp"
+#include "optc/bayesian_spec_controller.hpp"
+#include "optc/vmm_kv_arena.hpp"
+#include "optc/disk_kv_cache.hpp"
 
 #include "flash_next_launchers.hpp"
 
@@ -223,6 +226,10 @@ static inline int fn_gdn_commit_max_ctas() noexcept {
 
 static inline bool fn_prewarm_graphs_enabled() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_PREWARM_GRAPHS", true);
+}
+
+static inline bool fn_vmm_kv_enabled() noexcept {
+    return fn_env_bool("OPTC_VMM_KV", true);
 }
 
 // WDDM-safe non-blocking wait (prevents 10-15 ms OS timer stall on Windows!)
@@ -458,7 +465,10 @@ struct FnPrefixSnapshot {
     int32_t              greedy_next_tok = 0;
     bool                 has_greedy_next_tok = false;
     bool                 has_drafter = false;
+    bool                 has_logits = true;
+    bool                 disk_persisted = false;
     fn_launch::PleNgramHistoryPod      ple_hist{};
+    size_t               used_bytes = 0;
     size_t               host_bytes = 0;
     FnPinnedBuf          buf;
 
@@ -486,6 +496,36 @@ struct FnPrefixSnapshot {
     std::vector<size_t> off_dflash_v;
     std::vector<int>    dflash_saved_slots;
 };
+
+struct FnDiskSnapHeader {
+    static constexpr uint32_t kMagic   = 0x504E4646u; // "FFNP"
+    static constexpr uint32_t kVersion = 1u;
+
+    uint32_t magic            = kMagic;
+    uint32_t version          = kVersion;
+    int32_t  n_layers         = 0;
+    int32_t  n_gdn_layers     = 0;
+    int32_t  n_qsa_layers     = 0;
+    int32_t  H                = 0;
+    int32_t  V                = 0;
+    int32_t  gdn_hk           = 0;
+    int32_t  gdn_hv           = 0;
+    int32_t  gdn_d            = 0;
+    int32_t  qsa_hkv          = 0;
+    int32_t  qsa_d            = 0;
+    int32_t  tail_pages       = 0;
+    int32_t  prefix_len       = 0;
+    int32_t  greedy_next_tok  = 0;
+    uint32_t flags            = 0; // bit 0: has_greedy, bit 1: has_drafter, bit 2: has_logits
+    int32_t  ple_hist_prev1   = 0;
+    int32_t  ple_hist_prev2   = 0;
+    int32_t  dflash_n_layers  = 0;
+    int32_t  dflash_hkv       = 0;
+    int32_t  dflash_d         = 0;
+    int32_t  qsa_raw_rem      = 0;
+    uint64_t raw_buf_bytes    = 0;
+};
+static_assert(std::is_trivially_copyable_v<FnDiskSnapHeader>, "FnDiskSnapHeader must be trivially copyable");
 
 // 1-Slot VRAM Mutable Checkpoint (`~135 MiB` Plain / `~167 MiB` DFlash-2):
 // Saves ONLY mutable decode state (GDN S/conv, PLE conv, QSA tail + 24 KiB k_raw rem, logits, DFlash SWA rings)
@@ -642,6 +682,7 @@ public:
             : (cfg_.sam_k_explicit ? (std::max)(1, (std::min)(cfg_.sam_k, 63))
                                    : (std::max)(1, (std::min)(env_sam_k, 63)));
         sam_min_match_ = cfg_.sam_min_match_explicit ? cfg_.sam_min_match : 6;
+        vmm_kv_enabled_ = fn_vmm_kv_enabled();
 
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
         OptcReader target_rd(cfg_.model_path);
@@ -796,7 +837,10 @@ public:
         auto t_boot1 = std::chrono::steady_clock::now();
         boot_ms_ = std::chrono::duration<double, std::milli>(t_boot1 - t_boot0).count();
 
-        // 7) Populate RunnerInfo
+        // 7) Initialize Online Bayesian Speculation Controller & Persistent NVMe Disk KV Cache
+        init_bayesian_spec_controller();
+
+        // 8) Populate RunnerInfo
         const bool ple_ram = ple_loaded_ && fn_launch::ple_store_is_ram_resident(ple_store_.get());
         info_.model_id      = cfg_.model_id_override.empty() ? shape_.name : cfg_.model_id_override;
         info_.arch_family   = "flash_next_exl3";
@@ -804,7 +848,8 @@ public:
         info_.vocab_size    = V_;
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
-        info_.kv_label      = "K4V4 + FP16 Rolling Tail (" + std::to_string(tail_pages_ * 512) +
+        info_.kv_label      = std::string(vmm_kv_active_any() ? "VMM-Lazy K4V4 + FP16 Rolling Tail (" : "K4V4 + FP16 Rolling Tail (") +
+                              std::to_string(tail_pages_ * 512) +
                               "t) + 36L GDN + " +
                               (ple_ram ? "RAM-Resident PLE (" : "Direct-NVMe PLE (") +
                               std::to_string(ple_cache_bytes_ >> 20) +
@@ -813,22 +858,30 @@ public:
             ? ((use_tree_dflash_ ? "DFlash-2 Tree (" : "DFlash-2 Linear (") +
                std::to_string(dflash_cfg_.n_layers) + "L, B=" +
                std::to_string(use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) +
-               (sam_enabled_ ? (" + SAM K=" + std::to_string(sam_max_k_)) : "") + ")")
+               (sam_enabled_ ? (" + SAM K=" + std::to_string(sam_max_k_)) : "") +
+               (bayesian_spec_.config().bayesian_enabled ? " + Bayes" : "") + ")")
             : (sam_enabled_ ? ("SessionSam K=" + std::to_string(sam_max_k_)) : "OFF");
+
+        init_disk_kv_cache();
 
         std::printf(
             "[FLASH-NEXT] Ready in %.1f ms | %dL (%d GDN + %d QSA) H=%d V=%d E=%d top-%d | "
-            "ctx=%d tail=%dt | PLE=%s (%.0f MiB %s) | Drafter=%s\n",
+            "ctx=%d tail=%dt vmm=%s (%.1f/%.1f MiB) | PLE=%s (%.0f MiB %s) | Drafter=%s | DiskKV=%s\n",
             boot_ms_, n_layers_, n_gdn_layers_, n_qsa_layers_, H_, V_, E_, top_k_,
             max_ctx_, tail_pages_ * 512,
+            vmm_kv_active_any() ? "ON" : "OFF",
+            static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0,
+            static_cast<double>(vmm_kv_reserved_bytes()) / 1048576.0,
             ple_loaded_ ? ple_path_resolved_.c_str() : "NONE",
             static_cast<double>(ple_cache_bytes_) / (1024.0 * 1024.0),
             ple_ram ? "RAM" : "CLOCK",
-            info_.drafter_label.c_str());
+            info_.drafter_label.c_str(),
+            disk_kv_cache_ ? cfg_.kv_cache_dir.c_str() : "OFF");
     }
 
     ~FlashNextRunner() override {
         sync_pending_snapshot_locked();
+        if (st_main_) (void)cudaStreamSynchronize(st_main_);
         if (ple_store_) {
             fn_launch::ple_store_stop(ple_store_.get());
             ple_prefetcher_running_ = false;
@@ -858,6 +911,13 @@ public:
         prefix_snaps_.clear();
         snap_free_pool_.clear();
         vram_ckpt_.arena.reset();
+        vmm_qsa_k4v4_.clear();
+        vmm_qsa_sc_.clear();
+        vmm_qsa_blk_i8_.clear();
+        vmm_qsa_blk_sc_.clear();
+        runtime_arena_.reset();
+        drafter_weight_arena_.reset();
+        weight_arena_.reset();
 
         if (h_mapped_io_)     cudaFreeHost(h_mapped_io_);
         if (h_while_io_)      cudaFreeHost(h_while_io_);
@@ -885,18 +945,23 @@ public:
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override { hooks_ = hooks; }
 
     std::string health_extra_json() const override {
-        char buf[512];
+        char buf[768];
         std::snprintf(buf, sizeof(buf),
             "\"solospec_lora\":false,\"solospec_mode\":\"off\",\"drafter_v3\":false,\"drafter_dmtp\":false,"
             "\"drafter_dflash2\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
-            "\"tail_pages\":%d,\"ple_cache_mb\":%zu,\"boot_ms\":%.1f",
+            "\"tail_pages\":%d,\"ple_cache_mb\":%zu,\"boot_ms\":%.1f,"
+            "\"vmm_kv\":%s,\"spec_bayesian\":%s,\"sam_short_hit\":%s,\"disk_kv_cache\":%s",
             drafter_enabled_ ? "true" : "false",
             drafter_enabled_ ? "flash_next_dflash2" : "none",
             drafter_enabled_ ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1,
             sam_enabled_ ? sam_max_k_ : 0,
             tail_pages_,
             ple_cache_bytes_ >> 20,
-            boot_ms_);
+            boot_ms_,
+            vmm_kv_active_any() ? "true" : "false",
+            bayesian_spec_.config().bayesian_enabled ? "true" : "false",
+            bayesian_spec_.config().sam_short_hit_enabled ? "true" : "false",
+            disk_kv_cache_ ? "true" : "false");
         return std::string(buf);
     }
 
@@ -906,17 +971,31 @@ public:
         const double used_mib = static_cast<double>(tot_b - free_b) / 1048576.0;
         const double tot_mib  = static_cast<double>(tot_b) / 1048576.0;
         const auto pstats = ple_loaded_ ? fn_launch::ple_store_stats(ple_store_.get()) : fn_launch::PleCacheStatsPod{};
-        char buf[640];
+        char buf[1280];
         std::snprintf(buf, sizeof(buf),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
             "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,\"boot_ms\":%.1f,"
-            "\"ple_hit_rate\":%.4f,\"ple_cache_mib\":%.1f",
+            "\"ple_hit_rate\":%.4f,\"ple_cache_mib\":%.1f,"
+            "\"vmm_kv\":%s,\"vmm_kv_committed_mib\":%.1f,\"vmm_kv_reserved_mib\":%.1f,"
+            "\"spec_bayesian\":%s,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu,\"spec_while_hijacks\":%llu,"
+            "\"disk_kv_enabled\":%s,\"disk_kv_writes\":%llu,\"disk_kv_hits\":%llu,\"disk_kv_warm_loads\":%llu",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
             json_escape(info_.drafter_label).c_str(),
             max_ctx_, used_mib, tot_mib, boot_ms_,
             pstats.hit_rate,
-            static_cast<double>(pstats.cache_allocated_bytes) / 1048576.0);
+            static_cast<double>(pstats.cache_allocated_bytes) / 1048576.0,
+            vmm_kv_active_any() ? "true" : "false",
+            static_cast<double>(vmm_kv_committed_bytes()) / 1048576.0,
+            static_cast<double>(vmm_kv_reserved_bytes()) / 1048576.0,
+            bayesian_spec_.config().bayesian_enabled ? "true" : "false",
+            static_cast<unsigned long long>(bayesian_sam_short_rounds_),
+            static_cast<unsigned long long>(bayesian_sam_burst_rounds_),
+            static_cast<unsigned long long>(bayesian_spec_while_hijacks_),
+            disk_kv_cache_ ? "true" : "false",
+            static_cast<unsigned long long>(disk_kv_writes_),
+            static_cast<unsigned long long>(disk_kv_hits_),
+            static_cast<unsigned long long>(disk_kv_warm_loads_));
         return std::string(buf);
     }
 
@@ -936,8 +1015,84 @@ public:
         live_has_logits_ = false;
         live_has_next_tok_ = false;
         session_sam_.reset();
+        bayesian_spec_.reset();
         reset_live_state_locked();
         OPTC_CK(cudaStreamSynchronize(st_main_));
+        trim_vmm_kv_to_initial_locked();
+    }
+
+    size_t flush_prefix_cache_to_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        sync_pending_snapshot_locked();
+        size_t flushed = 0;
+        for (auto& snap : prefix_snaps_) {
+            if (snap.prefix_len <= 0 || !snap.buf.ptr) continue;
+            if (snap.disk_persisted) {
+                const std::string key = DiskKvCache::hash_tokens_hex(snap.tokens);
+                std::error_code ec;
+                if (std::filesystem::exists(disk_kv_cache_->entry_path(disk_kv_model_fp_, key), ec)) {
+                    ++flushed;
+                    continue;
+                }
+            }
+            if (write_snapshot_to_disk_locked(snap)) {
+                ++flushed;
+            }
+        }
+        return flushed;
+    }
+
+    size_t warm_prefix_cache_from_disk() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!disk_kv_cache_) return 0;
+        sync_pending_snapshot_locked();
+        const size_t max_ram = fn_snap_max_bytes();
+        if (max_ram == 0) return 0;
+
+        const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
+        size_t loaded = 0;
+        for (const auto& meta : entries) {
+            if (meta.kv_mode != disk_kv_mode_) continue;
+            if (meta.token_count == 0 || meta.token_count > static_cast<uint64_t>(max_ctx_)) continue;
+            const int plen = static_cast<int>(meta.token_count);
+            const size_t need_b = compute_snapshot_layout(plen, nullptr);
+            if (need_b == 0 || need_b > max_ram) continue;
+            if (!prefix_snaps_.empty() && prefix_snaps_bytes_ + need_b > max_ram) break;
+
+            std::vector<uint8_t> payload;
+            uint64_t tok_cnt = 0;
+            const DiskKvStatus st = disk_kv_cache_->get(
+                disk_kv_model_fp_, meta.prefix_hash_hex, disk_kv_mode_, payload, &tok_cnt);
+            if (st != DiskKvStatus::kOk) continue;
+
+            FnPrefixSnapshot snap{};
+            if (!deserialize_snapshot_payload_locked(payload, snap, /*use_ram_pool=*/true, /*prefer_exact_alloc=*/entries.size() > 1)) {
+                continue;
+            }
+
+            bool dup = false;
+            for (const auto& ex : prefix_snaps_) {
+                if (ex.tokens == snap.tokens && ex.has_drafter == snap.has_drafter) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) {
+                if (snap.buf.ptr) snap_free_pool_.push_back(std::move(snap.buf));
+                continue;
+            }
+            if (prefix_snaps_bytes_ + snap.host_bytes > max_ram && !prefix_snaps_.empty()) {
+                if (snap.buf.ptr) snap_free_pool_.push_back(std::move(snap.buf));
+                break;
+            }
+            snap.disk_persisted = true;
+            prefix_snaps_bytes_ += snap.host_bytes;
+            prefix_snaps_.push_back(std::move(snap));
+            ++loaded;
+            ++disk_kv_warm_loads_;
+        }
+        return loaded;
     }
 
     RunnerDiagnostics diagnostics() override {
@@ -1565,15 +1720,23 @@ private:
         const size_t idx_raw_bytes   = static_cast<size_t>(raw_ring_cap_) * 128ULL * sizeof(float);
         const size_t idx_i8_bytes    = static_cast<size_t>(max_idx_blocks_) * 32ULL * sizeof(int32_t);
         const size_t idx_sc_bytes    = static_cast<size_t>(max_idx_blocks_) * sizeof(float);
+
+        // Wave 2B Lever #4: Per-layer CUDA VMM lazy backing for linearly-indexed QSA KV pages/scales/blocks.
+        // Guarded by OPTC_VMM_KV (default ON=1; =0 reverts cleanly to static StaticVramArena allocation!).
+        const bool use_vmm_k4v4   = vmm_kv_enabled_;
+        const bool use_vmm_sc     = vmm_kv_enabled_ && (k4v4_sc_bytes > VmmLazyKvArena::kDefaultChunkBytes);
+        const bool use_vmm_blk_i8 = vmm_kv_enabled_ && (idx_i8_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
+        const bool use_vmm_blk_sc = vmm_kv_enabled_ && (idx_sc_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
+
         for (int q = 0; q < n_qsa_layers_; ++q) {
-            add(k4v4_page_bytes);
-            add(k4v4_sc_bytes);
+            if (!use_vmm_k4v4)   add(k4v4_page_bytes);
+            if (!use_vmm_sc)     add(k4v4_sc_bytes);
             add(tail_one_bytes); // K_tail
             add(tail_one_bytes); // V_tail
             add(static_cast<size_t>((std::max)(tail_pages_, 1)) * sizeof(int32_t));
             add(idx_raw_bytes);
-            add(idx_i8_bytes);
-            add(idx_sc_bytes);
+            if (!use_vmm_blk_i8) add(idx_i8_bytes);
+            if (!use_vmm_blk_sc) add(idx_sc_bytes);
             if (drafter_enabled_) {
                 add(static_cast<size_t>(fn_launch::kSpecMaxB) * qsa_hkv_ * qsa_d_ * sizeof(__nv_bfloat16));
                 add(static_cast<size_t>(fn_launch::kSpecMaxB) * qsa_hkv_ * qsa_d_ * sizeof(__nv_bfloat16));
@@ -1777,21 +1940,62 @@ private:
         OPTC_CK(cudaMemcpyAsync(d_page_table_, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
 
         qsa_kv_.resize(static_cast<size_t>(n_qsa_layers_));
+        vmm_qsa_k4v4_.clear();
+        vmm_qsa_sc_.clear();
+        vmm_qsa_blk_i8_.clear();
+        vmm_qsa_blk_sc_.clear();
+        if (use_vmm_k4v4)   vmm_qsa_k4v4_.resize(static_cast<size_t>(n_qsa_layers_));
+        if (use_vmm_sc)     vmm_qsa_sc_.resize(static_cast<size_t>(n_qsa_layers_));
+        if (use_vmm_blk_i8) vmm_qsa_blk_i8_.resize(static_cast<size_t>(n_qsa_layers_));
+        if (use_vmm_blk_sc) vmm_qsa_blk_sc_.resize(static_cast<size_t>(n_qsa_layers_));
+
+        auto reserve_vmm_or_throw = [](VmmLazyKvArena& arena, size_t bytes, const char* tag) {
+            if (!arena.reserve(bytes, /*device=*/0)) {
+                throw std::runtime_error(
+                    std::string("FlashNextRunner VMM reserve(") + tag + ") failed: " + arena.last_error());
+            }
+        };
+
         for (int q = 0; q < n_qsa_layers_; ++q) {
-            QsaKvLayerState& kv = qsa_kv_[static_cast<size_t>(q)];
-            kv.KV_pages_k4v4 = A.alloc_typed<uint8_t>(k4v4_page_bytes);
-            kv.KV_pages_sc   = A.alloc_typed<float>(k4v4_sc_bytes / sizeof(float));
+            const size_t qs = static_cast<size_t>(q);
+            QsaKvLayerState& kv = qsa_kv_[qs];
+            if (use_vmm_k4v4) {
+                reserve_vmm_or_throw(vmm_qsa_k4v4_[qs], k4v4_page_bytes, "KV_pages_k4v4");
+                kv.KV_pages_k4v4 = vmm_qsa_k4v4_[qs].data_as<uint8_t>();
+            } else {
+                kv.KV_pages_k4v4 = A.alloc_typed<uint8_t>(k4v4_page_bytes);
+            }
+            if (use_vmm_sc) {
+                reserve_vmm_or_throw(vmm_qsa_sc_[qs], k4v4_sc_bytes, "KV_pages_sc");
+                kv.KV_pages_sc = vmm_qsa_sc_[qs].data_as<float>();
+            } else {
+                kv.KV_pages_sc = A.alloc_typed<float>(k4v4_sc_bytes / sizeof(float));
+            }
             kv.K_tail        = A.alloc_typed<__half>(tail_one_bytes / sizeof(__half));
             kv.V_tail        = A.alloc_typed<__half>(tail_one_bytes / sizeof(__half));
             kv.tail_page_ids = A.alloc_typed<int32_t>(static_cast<size_t>((std::max)(tail_pages_, 1)));
             kv.k_raw_cache   = A.alloc_typed<float>(static_cast<size_t>(raw_ring_cap_) * 128ULL);
-            kv.k_blk_i8x4    = A.alloc_typed<int32_t>(static_cast<size_t>(max_idx_blocks_) * 32ULL);
-            kv.k_blk_sc      = A.alloc_typed<float>(static_cast<size_t>(max_idx_blocks_));
+            if (use_vmm_blk_i8) {
+                reserve_vmm_or_throw(vmm_qsa_blk_i8_[qs], idx_i8_bytes, "k_blk_i8x4");
+                kv.k_blk_i8x4 = vmm_qsa_blk_i8_[qs].data_as<int32_t>();
+            } else {
+                kv.k_blk_i8x4 = A.alloc_typed<int32_t>(static_cast<size_t>(max_idx_blocks_) * 32ULL);
+            }
+            if (use_vmm_blk_sc) {
+                reserve_vmm_or_throw(vmm_qsa_blk_sc_[qs], idx_sc_bytes, "k_blk_sc");
+                kv.k_blk_sc = vmm_qsa_blk_sc_[qs].data_as<float>();
+            } else {
+                kv.k_blk_sc = A.alloc_typed<float>(static_cast<size_t>(max_idx_blocks_));
+            }
             if (drafter_enabled_) {
                 kv.K_tree_spec  = A.alloc_typed<__nv_bfloat16>(static_cast<size_t>(fn_launch::kSpecMaxB) * qsa_hkv_ * qsa_d_);
                 kv.V_tree_spec  = A.alloc_typed<__nv_bfloat16>(static_cast<size_t>(fn_launch::kSpecMaxB) * qsa_hkv_ * qsa_d_);
                 kv.idx_raw_tree = A.alloc_typed<float>(static_cast<size_t>(fn_launch::kSpecMaxB) * 128ULL);
             }
+        }
+        // Commit initial >= 1 page/chunk (2 MiB) per VMM arena BEFORE any graph capture or kernel launch!
+        if (vmm_kv_enabled_) {
+            ensure_vmm_kv_committed_for_len_locked(512);
         }
         d_qsa_tree_descs_ = A.alloc_typed<fn_launch::QsaTreeLayerDescPod>(static_cast<size_t>((std::max)(n_qsa_layers_, 1)));
         if (n_qsa_layers_ > 0) {
@@ -1888,6 +2092,129 @@ private:
 
             build_dflash2_ingest_tree_desc();
         }
+    }
+
+    // Wave 2B Lever #4: VMM Lazy KV Commit / Trim / Telemetry Helpers
+    void ensure_vmm_kv_committed_for_len_locked(int target_seq_len) {
+        if (!vmm_kv_enabled_ || n_qsa_layers_ <= 0) return;
+        const int eff_len = (std::max)(1, (std::min)(target_seq_len, max_ctx_));
+        const size_t used_pages = static_cast<size_t>((eff_len + 511) / 512);
+        const size_t need_k4v4  = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
+        const size_t need_sc    = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float);
+        const size_t used_blks  = static_cast<size_t>((eff_len + 3) / 4);
+        const size_t need_bi8   = used_blks * 32ULL * sizeof(int32_t);
+        const size_t need_bsc   = used_blks * sizeof(float);
+
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            const size_t qs = static_cast<size_t>(q);
+            if (qs < vmm_qsa_k4v4_.size() && vmm_qsa_k4v4_[qs].is_valid()) {
+                if (!vmm_qsa_k4v4_[qs].ensure_committed(need_k4v4)) {
+                    throw std::runtime_error("FlashNextRunner VMM k4v4 commit failed: " + vmm_qsa_k4v4_[qs].last_error());
+                }
+            }
+            if (qs < vmm_qsa_sc_.size() && vmm_qsa_sc_[qs].is_valid()) {
+                if (!vmm_qsa_sc_[qs].ensure_committed(need_sc)) {
+                    throw std::runtime_error("FlashNextRunner VMM sc commit failed: " + vmm_qsa_sc_[qs].last_error());
+                }
+            }
+            if (qs < vmm_qsa_blk_i8_.size() && vmm_qsa_blk_i8_[qs].is_valid()) {
+                if (!vmm_qsa_blk_i8_[qs].ensure_committed(need_bi8)) {
+                    throw std::runtime_error("FlashNextRunner VMM idx_i8 commit failed: " + vmm_qsa_blk_i8_[qs].last_error());
+                }
+            }
+            if (qs < vmm_qsa_blk_sc_.size() && vmm_qsa_blk_sc_[qs].is_valid()) {
+                if (!vmm_qsa_blk_sc_[qs].ensure_committed(need_bsc)) {
+                    throw std::runtime_error("FlashNextRunner VMM idx_sc commit failed: " + vmm_qsa_blk_sc_[qs].last_error());
+                }
+            }
+        }
+    }
+
+    // Caller must synchronize all GPU streams touching QSA KV before trimming trailing VMM chunks.
+    void trim_vmm_kv_to_initial_locked() noexcept {
+        if (!vmm_kv_enabled_) return;
+        const size_t keep = VmmLazyKvArena::kDefaultChunkBytes;
+        for (auto& a : vmm_qsa_k4v4_)   { if (a.is_valid()) (void)a.trim_to(keep); }
+        for (auto& a : vmm_qsa_sc_)     { if (a.is_valid()) (void)a.trim_to(keep); }
+        for (auto& a : vmm_qsa_blk_i8_) { if (a.is_valid()) (void)a.trim_to(keep); }
+        for (auto& a : vmm_qsa_blk_sc_) { if (a.is_valid()) (void)a.trim_to(keep); }
+    }
+
+    bool vmm_kv_active_any() const noexcept {
+        for (const auto& a : vmm_qsa_k4v4_)   if (a.is_vmm_active()) return true;
+        for (const auto& a : vmm_qsa_sc_)     if (a.is_vmm_active()) return true;
+        for (const auto& a : vmm_qsa_blk_i8_) if (a.is_vmm_active()) return true;
+        for (const auto& a : vmm_qsa_blk_sc_) if (a.is_vmm_active()) return true;
+        return false;
+    }
+
+    size_t vmm_kv_committed_bytes() const noexcept {
+        size_t s = 0;
+        for (const auto& a : vmm_qsa_k4v4_)   s += a.committed_bytes();
+        for (const auto& a : vmm_qsa_sc_)     s += a.committed_bytes();
+        for (const auto& a : vmm_qsa_blk_i8_) s += a.committed_bytes();
+        for (const auto& a : vmm_qsa_blk_sc_) s += a.committed_bytes();
+        return s;
+    }
+
+    size_t vmm_kv_reserved_bytes() const noexcept {
+        size_t s = 0;
+        for (const auto& a : vmm_qsa_k4v4_)   s += a.reserved_bytes();
+        for (const auto& a : vmm_qsa_sc_)     s += a.reserved_bytes();
+        for (const auto& a : vmm_qsa_blk_i8_) s += a.reserved_bytes();
+        for (const auto& a : vmm_qsa_blk_sc_) s += a.reserved_bytes();
+        return s;
+    }
+
+    // Wave 2B Lever #3: Configure Online Bayesian Speculation Controller (`OPTC_SPEC_BAYESIAN`, `OPTC_SAM_SHORT_HIT`)
+    void init_bayesian_spec_controller() {
+        BayesianSpecConfig bcfg = BayesianSpecConfig::from_env();
+        const int drafter_k = drafter_enabled_
+            ? (std::max)(1, (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) - 1)
+            : 0;
+        if (drafter_k > 0) {
+            bcfg.drafter_widths = {drafter_k};
+            bcfg.default_static_drafter_width = drafter_k;
+        } else {
+            bcfg.drafter_widths.clear();
+            bcfg.default_static_drafter_width = 0;
+        }
+        bcfg.sam_short_max_k = (std::min)(15, sam_max_k_);
+        bcfg.sam_burst_max_k = (std::min)(63, sam_max_k_);
+        bcfg.sam_burst_min_match_len = (std::max)(1, sam_min_match_);
+        bcfg.sam_strong_match_len    = (std::min)(bcfg.sam_strong_match_len, (std::max)(4, sam_min_match_));
+        if (cfg_.sam_min_match_explicit) {
+            bcfg.sam_short_min_match_len = (std::max)(1, (std::min)(cfg_.sam_min_match, 4));
+        } else if (drafter_enabled_) {
+            bcfg.sam_short_min_match_len = bcfg.sam_strong_match_len;
+        }
+        // Flash-Next 125B Blackwell initial latency priors (continuously refined online via EWMA!)
+        bcfg.base_verify_ms     = 6.80;
+        bcfg.verify_per_tok_ms  = 0.25;
+        bcfg.drafter_fixed_ms   = 1.20;
+        bcfg.drafter_per_tok_ms = 0.05;
+        bayesian_spec_.set_config(bcfg);
+        bayesian_spec_.reset();
+    }
+
+    // Wave 2B Lever #5: Configure Persistent NVMe Disk KV Cache when `--kv-cache-dir` / `OPTC_KV_CACHE_DIR` is set
+    void init_disk_kv_cache() {
+        if (cfg_.kv_cache_dir.empty()) return;
+        uint64_t model_file_bytes = 0;
+        {
+            std::error_code ec;
+            const uint64_t sz = std::filesystem::file_size(cfg_.model_path, ec);
+            if (!ec) model_file_bytes = sz;
+        }
+        const std::string fp_id = !info_.model_id.empty()
+            ? info_.model_id
+            : std::filesystem::path(cfg_.model_path).filename().string();
+        disk_kv_model_fp_ = DiskKvCache::make_model_fingerprint(fp_id, info_.arch_family, model_file_bytes);
+        disk_kv_mode_ = "fn_k4v4_tail" + std::to_string(tail_pages_) +
+                        (drafter_enabled_ ? ("_df2L" + std::to_string(dflash_cfg_.n_layers)) : "_plain");
+        const uint64_t eff_gb = static_cast<uint64_t>((std::max)(static_cast<size_t>(1), cfg_.kv_cache_max_gb));
+        disk_kv_cache_ = std::make_unique<DiskKvCache>(
+            std::filesystem::path(cfg_.kv_cache_dir), eff_gb * 1024ULL * 1024ULL * 1024ULL);
     }
 
     // Allocate 1-slot VRAM mutable checkpoint (~135 MiB Plain / ~167 MiB DFlash-2) if headroom permits!
@@ -3124,6 +3451,7 @@ private:
         cudaGraphExec_t& exec = greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_;
         cudaGraph_t&     gr   = greedy ? g_dec_greedy_      : g_dec_sample_;
         if (exec != nullptr) return;
+        ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + 1, 512));
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
@@ -3161,6 +3489,7 @@ private:
         cudaGraphExec_t& exec = greedy ? g_while_greedy_exec_ : g_while_sample_exec_;
         cudaGraph_t&     gr   = greedy ? g_while_greedy_      : g_while_sample_;
         if (exec != nullptr) return;
+        ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + 1, 512));
 
         OPTC_CK(cudaGraphCreate(&gr, 0));
         cudaGraphConditionalHandle handle{};
@@ -3210,6 +3539,7 @@ private:
 
         const int B_draft  = dflash_cfg_.block_size;
         const int B_verify = use_tree_dflash_ ? dflash_tree_verify_size_ : B_draft;
+        ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + B_verify + 2, 512));
         const bool use_phase_rot = is_while && use_tree_dflash_ && fn_phase_rotate_enabled();
         fn_launch::PleServiceMappedIO* split_root_io =
             (ple_loaded_ && ple_prefetcher_running_ && fn_ple_split_root_enabled()) ? d_ple_io_ : nullptr;
@@ -3389,6 +3719,7 @@ private:
         if (exec != nullptr) return exec;
 
         const int T = sam_bucket_size(bucket);
+        ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + T, 512));
         const bool direct_ple = ple_loaded_ && ple_prefetcher_running_;
 
         OPTC_CK(cudaGraphCreate(&gr, 0));
@@ -3430,6 +3761,7 @@ private:
         spg.T           = T;
         spg.want_logits = want_logits;
         spg.greedy      = greedy;
+        ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + T, 512));
         const bool direct_ple = want_logits && ple_loaded_ && ple_prefetcher_running_;
 
         OPTC_CK(cudaGraphCreate(&spg.gr, 0));
@@ -3564,6 +3896,7 @@ private:
     // Restore ONLY mutable state from 1-slot VRAM checkpoint (`~0.20 ms` graphed D2D! Caller verified `vram_append_prefix_intact_locked`!)
     void restore_vram_checkpoint_locked(bool restore_logits) {
         const int plen = vram_ckpt_.prefix_len;
+        ensure_vmm_kv_committed_for_len_locked(plen);
         cudaGraphExec_t restore_exec = ensure_vckpt_restore_graph();
         OPTC_CK(cudaGraphLaunch(restore_exec, st_main_));
         if (restore_logits && vram_ckpt_.has_logits) {
@@ -3589,6 +3922,9 @@ private:
         if (snap_in_flight_) {
             OPTC_CK(cudaEventSynchronize(ev_snap_all_));
             snap_in_flight_ = false;
+            if (disk_kv_cache_ && !prefix_snaps_.empty() && !prefix_snaps_.back().disk_persisted) {
+                (void)write_snapshot_to_disk_locked(prefix_snaps_.back());
+            }
         }
     }
 
@@ -3716,6 +4052,8 @@ private:
                 if (has_greedy && !s.has_greedy_next_tok) {
                     s.greedy_next_tok = first_tok;
                     s.has_greedy_next_tok = true;
+                    s.disk_persisted = false;
+                    if (disk_kv_cache_) (void)write_snapshot_to_disk_locked(s);
                 }
                 return;
             }
@@ -3723,15 +4061,24 @@ private:
 
         if (!acquire_snap_pinned_buf_locked(total_b, max_ram, snap.buf)) return;
 
+        ensure_vmm_kv_committed_for_len_locked(plen);
+        const bool snap_has_logits = !from_vram_ckpt || vram_ckpt_.has_logits;
+
         snap.tokens              = prompt_ids;
         snap.prefix_len          = plen;
         snap.greedy_next_tok     = first_tok;
         snap.has_greedy_next_tok = has_greedy;
         snap.has_drafter         = drafter_enabled_;
+        snap.has_logits          = snap_has_logits;
+        snap.disk_persisted      = false;
         snap.ple_hist            = from_vram_ckpt ? vram_ckpt_.ple_hist : ple_hist_;
+        snap.used_bytes          = total_b;
         snap.host_bytes          = snap.buf.bytes;
 
         uint8_t* base = snap.buf.raw();
+        if (!snap_has_logits) {
+            std::memset(base + snap.off_logits, 0, static_cast<size_t>(V_) * sizeof(float));
+        }
         OPTC_CK(cudaEventRecord(ev_snap_start_, st_main_));
         OPTC_CK(cudaStreamWaitEvent(st_snap_, ev_snap_start_, 0));
 
@@ -3746,7 +4093,7 @@ private:
         OPTC_CK(cudaMemcpyAsync(base + snap.off_gdn_S,    src_S,    gdn_S_b,    cudaMemcpyDeviceToHost, st_snap_));
         OPTC_CK(cudaMemcpyAsync(base + snap.off_gdn_conv, src_conv, gdn_conv_b, cudaMemcpyDeviceToHost, st_snap_));
         OPTC_CK(cudaMemcpyAsync(base + snap.off_ple_conv, src_ple,  ple_conv_b, cudaMemcpyDeviceToHost, st_snap_));
-        if (!from_vram_ckpt || vram_ckpt_.has_logits) {
+        if (snap_has_logits) {
             OPTC_CK(cudaMemcpyAsync(base + snap.off_logits, src_log, static_cast<size_t>(V_) * sizeof(float),
                                     cudaMemcpyDeviceToHost, st_snap_));
         }
@@ -3818,11 +4165,285 @@ private:
         prefix_snaps_.push_back(std::move(snap));
     }
 
-    const FnPrefixSnapshot* find_best_prefix_snapshot_locked(const std::vector<int32_t>& prompt_ids) const {
+    // Wave 2B Lever #5: Versioned Binary Snapshot Serialization / Deserialization + Disk KV Helpers
+    bool serialize_snapshot_payload_locked(const FnPrefixSnapshot& snap, std::vector<uint8_t>& out) const {
+        out.clear();
+        if (snap.prefix_len <= 0 || !snap.buf.ptr || snap.used_bytes == 0 || snap.used_bytes > snap.buf.bytes) {
+            return false;
+        }
+        if (static_cast<int>(snap.tokens.size()) != snap.prefix_len) return false;
+        if (snap.has_drafter && static_cast<int>(snap.dflash_saved_slots.size()) != dflash_cfg_.n_layers) {
+            return false;
+        }
+
+        FnDiskSnapHeader hdr{};
+        hdr.magic           = FnDiskSnapHeader::kMagic;
+        hdr.version         = FnDiskSnapHeader::kVersion;
+        hdr.n_layers        = n_layers_;
+        hdr.n_gdn_layers    = n_gdn_layers_;
+        hdr.n_qsa_layers    = n_qsa_layers_;
+        hdr.H               = H_;
+        hdr.V               = V_;
+        hdr.gdn_hk          = gdn_hk_;
+        hdr.gdn_hv          = gdn_hv_;
+        hdr.gdn_d           = gdn_d_;
+        hdr.qsa_hkv         = qsa_hkv_;
+        hdr.qsa_d           = qsa_d_;
+        hdr.tail_pages      = tail_pages_;
+        hdr.prefix_len      = snap.prefix_len;
+        hdr.greedy_next_tok = snap.greedy_next_tok;
+        hdr.flags           = (snap.has_greedy_next_tok ? 1u : 0u) |
+                              (snap.has_drafter ? 2u : 0u) |
+                              (snap.has_logits ? 4u : 0u);
+        hdr.ple_hist_prev1  = snap.ple_hist.prev1;
+        hdr.ple_hist_prev2  = snap.ple_hist.prev2;
+        hdr.dflash_n_layers = snap.has_drafter ? dflash_cfg_.n_layers : 0;
+        hdr.dflash_hkv      = snap.has_drafter ? dflash_cfg_.Hkv : 0;
+        hdr.dflash_d        = snap.has_drafter ? dflash_cfg_.D : 0;
+        hdr.qsa_raw_rem     = snap.qsa_raw_rem;
+        hdr.raw_buf_bytes   = static_cast<uint64_t>(snap.used_bytes);
+
+        const size_t tok_bytes = static_cast<size_t>(snap.prefix_len) * sizeof(int32_t);
+        const size_t df_bytes  = snap.has_drafter ? (static_cast<size_t>(hdr.dflash_n_layers) * sizeof(int32_t)) : 0ULL;
+        const size_t total_sz  = sizeof(FnDiskSnapHeader) + tok_bytes + df_bytes + snap.used_bytes;
+
+        out.resize(total_sz);
+        size_t off = 0;
+        std::memcpy(out.data() + off, &hdr, sizeof(FnDiskSnapHeader));
+        off += sizeof(FnDiskSnapHeader);
+        std::memcpy(out.data() + off, snap.tokens.data(), tok_bytes);
+        off += tok_bytes;
+        if (df_bytes > 0) {
+            for (int l = 0; l < hdr.dflash_n_layers; ++l) {
+                const int32_t sv = static_cast<int32_t>(snap.dflash_saved_slots[static_cast<size_t>(l)]);
+                std::memcpy(out.data() + off, &sv, sizeof(int32_t));
+                off += sizeof(int32_t);
+            }
+        }
+        std::memcpy(out.data() + off, snap.buf.raw(), snap.used_bytes);
+        return true;
+    }
+
+    bool deserialize_snapshot_payload_locked(
+        const std::vector<uint8_t>& payload,
+        FnPrefixSnapshot& out_snap,
+        bool use_ram_pool,
+        bool prefer_exact_alloc = false
+    ) {
+        out_snap = FnPrefixSnapshot{};
+        if (payload.size() < sizeof(FnDiskSnapHeader)) return false;
+
+        FnDiskSnapHeader hdr{};
+        std::memcpy(&hdr, payload.data(), sizeof(FnDiskSnapHeader));
+
+        if (hdr.magic != FnDiskSnapHeader::kMagic || hdr.version != FnDiskSnapHeader::kVersion) return false;
+        if (hdr.n_layers != n_layers_ || hdr.n_gdn_layers != n_gdn_layers_ || hdr.n_qsa_layers != n_qsa_layers_) return false;
+        if (hdr.H != H_ || hdr.V != V_) return false;
+        if (hdr.gdn_hk != gdn_hk_ || hdr.gdn_hv != gdn_hv_ || hdr.gdn_d != gdn_d_) return false;
+        if (hdr.qsa_hkv != qsa_hkv_ || hdr.qsa_d != qsa_d_ || hdr.tail_pages != tail_pages_) return false;
+        if (hdr.prefix_len <= 0 || hdr.prefix_len > max_ctx_) return false;
+
+        const bool has_greedy  = (hdr.flags & 1u) != 0u;
+        const bool has_drafter = (hdr.flags & 2u) != 0u;
+        const bool has_logits  = (hdr.flags & 4u) != 0u;
+        if (has_drafter != drafter_enabled_) return false;
+        if (has_drafter) {
+            if (hdr.dflash_n_layers != dflash_cfg_.n_layers ||
+                hdr.dflash_hkv != dflash_cfg_.Hkv ||
+                hdr.dflash_d != dflash_cfg_.D) {
+                return false;
+            }
+        } else if (hdr.dflash_n_layers != 0) {
+            return false;
+        }
+
+        const size_t expect_raw_b = compute_snapshot_layout(hdr.prefix_len, &out_snap);
+        if (expect_raw_b == 0 || hdr.qsa_raw_rem != out_snap.qsa_raw_rem) return false;
+        if (hdr.raw_buf_bytes != static_cast<uint64_t>(expect_raw_b)) return false;
+
+        const uint64_t tok_bytes = static_cast<uint64_t>(hdr.prefix_len) * sizeof(int32_t);
+        const uint64_t df_bytes  = has_drafter ? (static_cast<uint64_t>(hdr.dflash_n_layers) * sizeof(int32_t)) : 0ULL;
+        const uint64_t min_hdr   = static_cast<uint64_t>(sizeof(FnDiskSnapHeader));
+        if (tok_bytes > payload.size() - min_hdr) return false;
+        if (df_bytes  > payload.size() - min_hdr - tok_bytes) return false;
+        const uint64_t expect_total = min_hdr + tok_bytes + df_bytes + hdr.raw_buf_bytes;
+        if (static_cast<uint64_t>(payload.size()) != expect_total) return false;
+
+        size_t off = sizeof(FnDiskSnapHeader);
+        out_snap.tokens.resize(static_cast<size_t>(hdr.prefix_len));
+        std::memcpy(out_snap.tokens.data(), payload.data() + off, static_cast<size_t>(tok_bytes));
+        off += static_cast<size_t>(tok_bytes);
+        for (int32_t tid : out_snap.tokens) {
+            if (tid < 0 || tid >= V_) return false;
+        }
+        if (has_greedy && (hdr.greedy_next_tok < 0 || hdr.greedy_next_tok >= V_)) return false;
+
+        if (has_drafter) {
+            for (int l = 0; l < hdr.dflash_n_layers; ++l) {
+                int32_t sv = 0;
+                std::memcpy(&sv, payload.data() + off, sizeof(int32_t));
+                off += sizeof(int32_t);
+                if (sv != out_snap.dflash_saved_slots[static_cast<size_t>(l)]) return false;
+            }
+        }
+
+        if (use_ram_pool) {
+            const size_t max_ram = fn_snap_max_bytes();
+            if (max_ram == 0 || expect_raw_b > max_ram) return false;
+            if (prefer_exact_alloc) {
+                bool got = false;
+                for (size_t i = 0; i < snap_free_pool_.size(); ++i) {
+                    if (snap_free_pool_[i].bytes >= expect_raw_b &&
+                        snap_free_pool_[i].bytes <= (std::max)(expect_raw_b * 2ULL, 4ULL << 20)) {
+                        out_snap.buf = std::move(snap_free_pool_[i]);
+                        snap_free_pool_.erase(snap_free_pool_.begin() + static_cast<std::ptrdiff_t>(i));
+                        got = true;
+                        break;
+                    }
+                }
+                if (!got && !out_snap.buf.alloc(expect_raw_b)) return false;
+            } else {
+                if (!acquire_snap_pinned_buf_locked(expect_raw_b, max_ram, out_snap.buf)) return false;
+            }
+        } else {
+            if (!out_snap.buf.alloc(expect_raw_b)) return false;
+        }
+
+        std::memcpy(out_snap.buf.raw(), payload.data() + off, expect_raw_b);
+        out_snap.prefix_len          = hdr.prefix_len;
+        out_snap.greedy_next_tok     = hdr.greedy_next_tok;
+        out_snap.has_greedy_next_tok = has_greedy;
+        out_snap.has_drafter         = has_drafter;
+        out_snap.has_logits          = has_logits;
+        out_snap.disk_persisted      = true;
+        out_snap.ple_hist.prev1      = hdr.ple_hist_prev1;
+        out_snap.ple_hist.prev2      = hdr.ple_hist_prev2;
+        out_snap.used_bytes          = expect_raw_b;
+        out_snap.host_bytes          = out_snap.buf.bytes;
+        return true;
+    }
+
+    bool write_snapshot_to_disk_locked(FnPrefixSnapshot& snap) {
+        if (!disk_kv_cache_) return false;
+        std::vector<uint8_t> payload;
+        if (!serialize_snapshot_payload_locked(snap, payload)) return false;
+        const std::string prefix_hash = DiskKvCache::hash_tokens_hex(snap.tokens);
+        const uint32_t flags = (snap.has_greedy_next_tok ? 1u : 0u) |
+                               (snap.has_drafter ? 2u : 0u) |
+                               (snap.has_logits ? 4u : 0u);
+        const DiskKvStatus st = disk_kv_cache_->put(
+            disk_kv_model_fp_, prefix_hash, disk_kv_mode_,
+            static_cast<uint64_t>(snap.prefix_len),
+            payload.data(), payload.size(), flags);
+        if (st == DiskKvStatus::kOk) {
+            snap.disk_persisted = true;
+            ++disk_kv_writes_;
+            return true;
+        }
+        return false;
+    }
+
+    const FnPrefixSnapshot* try_load_best_prefix_from_disk_locked(
+        const std::vector<int32_t>& prompt_ids,
+        int min_exclusive_len,
+        bool greedy,
+        int32_t use_pen,
+        FnPrefixSnapshot& temp_snap_out
+    ) {
+        if (!disk_kv_cache_ || prompt_ids.empty()) return nullptr;
+        const int prompt_n = static_cast<int>(prompt_ids.size());
+        if (min_exclusive_len >= prompt_n) return nullptr;
+
+        auto accept_and_commit = [&](const std::vector<uint8_t>& payload, int expect_len) -> const FnPrefixSnapshot* {
+            const size_t max_ram = fn_snap_max_bytes();
+            const size_t need_b  = compute_snapshot_layout(expect_len, nullptr);
+            const bool into_ram  = (max_ram > 0 && need_b > 0 && need_b <= max_ram);
+            FnPrefixSnapshot snap{};
+            if (!deserialize_snapshot_payload_locked(payload, snap, /*use_ram_pool=*/into_ram)) {
+                return nullptr;
+            }
+            if (snap.prefix_len != expect_len || snap.prefix_len <= min_exclusive_len || snap.prefix_len > prompt_n) {
+                if (into_ram && snap.buf.ptr) snap_free_pool_.push_back(std::move(snap.buf));
+                return nullptr;
+            }
+            if (!std::equal(snap.tokens.begin(), snap.tokens.end(), prompt_ids.begin())) {
+                if (into_ram && snap.buf.ptr) snap_free_pool_.push_back(std::move(snap.buf));
+                return nullptr;
+            }
+            if (snap.prefix_len == prompt_n && !snap.has_logits && !(greedy && use_pen == 0 && snap.has_greedy_next_tok)) {
+                if (into_ram && snap.buf.ptr) snap_free_pool_.push_back(std::move(snap.buf));
+                return nullptr;
+            }
+            ++disk_kv_hits_;
+            if (into_ram) {
+                prefix_snaps_bytes_ += snap.host_bytes;
+                prefix_snaps_.push_back(std::move(snap));
+                return &prefix_snaps_.back();
+            }
+            temp_snap_out = std::move(snap);
+            return &temp_snap_out;
+        };
+
+        auto try_len = [&](int cand_len) -> const FnPrefixSnapshot* {
+            if (cand_len <= min_exclusive_len || cand_len > prompt_n) return nullptr;
+            const std::string h = DiskKvCache::hash_tokens_hex(prompt_ids.data(), static_cast<size_t>(cand_len));
+            std::vector<uint8_t> payload;
+            uint64_t tok_cnt = 0;
+            const DiskKvStatus st = disk_kv_cache_->get(disk_kv_model_fp_, h, disk_kv_mode_, payload, &tok_cnt);
+            if (st != DiskKvStatus::kOk || tok_cnt != static_cast<uint64_t>(cand_len)) return nullptr;
+            return accept_and_commit(payload, cand_len);
+        };
+
+        // 1) O(1) exact prompt hit on NVMe
+        if (const FnPrefixSnapshot* exact = try_len(prompt_n)) return exact;
+
+        // 2) O(1) `<think>` multi-turn split-point hit on NVMe
+        if (prompt_n >= 256 && think_start_tok_ >= 0) {
+            const int scan_lo = (std::max)(1, prompt_n - 8);
+            for (int i = prompt_n - 1; i >= scan_lo; --i) {
+                if (prompt_ids[static_cast<size_t>(i)] == think_start_tok_) {
+                    if (const FnPrefixSnapshot* sp_hit = try_len(i)) return sp_hit;
+                    break;
+                }
+            }
+        }
+
+        // 3) Header-only scan for longest matching prefix on NVMe (only reads winning payload!)
+        const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
+        int best_len = min_exclusive_len;
+        std::string best_hash;
+        for (const auto& meta : entries) {
+            if (meta.kv_mode != disk_kv_mode_) continue;
+            if (meta.token_count == 0 || meta.token_count > static_cast<uint64_t>(prompt_n)) continue;
+            const int clen = static_cast<int>(meta.token_count);
+            if (clen <= best_len) continue;
+            const std::string ch = DiskKvCache::hash_tokens_hex(prompt_ids.data(), static_cast<size_t>(clen));
+            if (ch == meta.prefix_hash_hex) {
+                best_len  = clen;
+                best_hash = ch;
+            }
+        }
+        if (best_len > min_exclusive_len && !best_hash.empty()) {
+            std::vector<uint8_t> payload;
+            uint64_t tok_cnt = 0;
+            const DiskKvStatus st = disk_kv_cache_->get(disk_kv_model_fp_, best_hash, disk_kv_mode_, payload, &tok_cnt);
+            if (st == DiskKvStatus::kOk && tok_cnt == static_cast<uint64_t>(best_len)) {
+                return accept_and_commit(payload, best_len);
+            }
+        }
+        return nullptr;
+    }
+
+    const FnPrefixSnapshot* find_best_prefix_snapshot_locked(
+        const std::vector<int32_t>& prompt_ids,
+        bool greedy,
+        int32_t use_pen
+    ) const {
         const int prompt_n = static_cast<int>(prompt_ids.size());
         const FnPrefixSnapshot* best = nullptr;
         for (const auto& s : prefix_snaps_) {
             if (s.has_drafter != drafter_enabled_ || s.prefix_len <= 0 || s.prefix_len > prompt_n) continue;
+            if (s.prefix_len == prompt_n && !s.has_logits && !(greedy && use_pen == 0 && s.has_greedy_next_tok)) continue;
             if (best && s.prefix_len <= best->prefix_len) continue;
             if (std::equal(s.tokens.begin(), s.tokens.end(), prompt_ids.begin())) best = &s;
         }
@@ -3830,6 +4451,8 @@ private:
     }
 
     void restore_prefix_snapshot_locked(const FnPrefixSnapshot& snap, bool restore_logits) {
+        // CRITICAL (Lever #4): Commit VMM QSA KV pages/scales/blocks BEFORE H2D restore!
+        ensure_vmm_kv_committed_for_len_locked(snap.prefix_len);
         const bool skip_append_only = vram_append_prefix_intact_locked(snap.tokens);
         const uint8_t* base = snap.buf.raw();
         const size_t gdn_S_b    = static_cast<size_t>(n_gdn_layers_) * gdn_hv_ * gdn_d_ * gdn_d_ * sizeof(float);
@@ -3929,6 +4552,7 @@ private:
             if (bucket >= 0) {
                 const int T_b = sam_bucket_size(bucket);
                 if (cur_pos_ + T_b <= max_ctx_) {
+                    ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T_b);
                     int32_t toks[fn_launch::kMaxSpecCap];
                     int32_t poss[fn_launch::kMaxSpecCap];
                     for (int i = 0; i < total; ++i) {
@@ -3983,6 +4607,7 @@ private:
         const bool use_short_pf_gr = (total > 0 && total <= 32 && fn_short_pf_graphs_enabled()) &&
             (total <= 8 || (++short_pf_seen_counts_[static_cast<size_t>(total)] >= 2));
         if (use_short_pf_gr) {
+            ensure_vmm_kv_committed_for_len_locked(cur_pos_ + total);
             int32_t pos_buf[32];
             for (int i = 0; i < total; ++i) pos_buf[i] = cur_pos_ + i;
 
@@ -4016,6 +4641,7 @@ private:
         }
 #endif
 
+        ensure_vmm_kv_committed_for_len_locked(cur_pos_ + total);
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
 
         for (int off = 0; off < total; off += prefill_chunk_) {
@@ -4113,6 +4739,7 @@ private:
         bool greedy,
         int32_t use_pen
     ) {
+        ensure_vmm_kv_committed_for_len_locked(cur_pos_ + 1);
         ensure_decode_graph(greedy);
         const int32_t pos = cur_pos_;
         prefetch_ple_host_tokens(&in_tok, 1, ple_hist_, st_main_);
@@ -4168,6 +4795,7 @@ private:
         if (bucket >= 0) {
             const int T_b = sam_bucket_size(bucket);
             if (cur_pos_ + T_b <= max_ctx_) {
+                ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T_b);
                 for (int i = T; i < T_b; ++i) {
                     toks[i] = toks[T - 1];
                     poss[i] = cur_pos_ + i;
@@ -4185,6 +4813,7 @@ private:
         }
 #endif
         if (!ran_graphed) {
+            ensure_vmm_kv_committed_for_len_locked(cur_pos_ + T);
             prefetch_ple_host_tokens(toks, T, ple_hist_, st_main_);
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -4247,6 +4876,7 @@ public:
     // ========================================================================
     GenerateStats generate(const GenerateRequest& raw_req, TokenCallback cb) override {
         std::lock_guard<std::mutex> lk(mu_);
+        bayesian_spec_.begin_new_request();
 
         GenerateRequest req = raw_req;
         if (!req.has_temperature)        req.temperature        = cfg_.default_temperature;
@@ -4312,8 +4942,21 @@ public:
         const int eff_vckpt_len = (vckpt_is_pref && (vram_ckpt_.prefix_len < prompt_n || vckpt_exact_ok))
             ? vram_ckpt_.prefix_len : 0;
 
-        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids);
-        const int best_snap_len = best_snap ? best_snap->prefix_len : 0;
+        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids, greedy, use_pen);
+        int best_snap_len = best_snap ? best_snap->prefix_len : 0;
+
+        // Wave 2B Lever #5: On RAM/VRAM prefix miss (or partial prefix), probe persistent NVMe Disk KV cache!
+        FnPrefixSnapshot disk_temp_snap{};
+        if (disk_kv_cache_) {
+            const int best_in_mem = (std::max)({eff_live_len, eff_vckpt_len, best_snap_len});
+            if (best_in_mem < prompt_n) {
+                if (const FnPrefixSnapshot* disk_snap = try_load_best_prefix_from_disk_locked(
+                        prompt_ids, best_in_mem, greedy, use_pen, disk_temp_snap)) {
+                    best_snap     = disk_snap;
+                    best_snap_len = disk_snap->prefix_len;
+                }
+            }
+        }
 
         if (eff_live_len > 0 && eff_live_len >= eff_vckpt_len && eff_live_len >= best_snap_len) {
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
@@ -4359,6 +5002,9 @@ public:
             const bool exact_snap = (best_snap_len == prompt_n);
             const bool reuse_greedy = exact_snap && greedy && use_pen == 0 && best_snap->has_greedy_next_tok;
             restore_prefix_snapshot_locked(*best_snap, exact_snap && !reuse_greedy);
+            if (best_snap == &disk_temp_snap) {
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+            }
             st.cache_n = best_snap_len;
             if (exact_snap) {
                 live_tokens_ = prompt_ids; live_valid_ = true;
@@ -4505,9 +5151,18 @@ public:
             live_has_logits_ = false; live_has_next_tok_ = false;
         }
 
-        const bool can_use_dflash = drafter_enabled_ && (use_pen == 0);
-        const int  B_spec = drafter_enabled_
+        const bool can_use_dflash   = drafter_enabled_ && (use_pen == 0);
+        const int  B_spec           = drafter_enabled_
             ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1;
+        const bool bayesian_active  = bayesian_spec_.config().bayesian_enabled;
+        const bool sam_short_active = bayesian_spec_.config().sam_short_hit_enabled;
+        const int  sam_min_m_bayes  = sam_short_active
+            ? (std::min)(bayesian_spec_.config().sam_short_min_match_len, bayesian_spec_.config().sam_burst_min_match_len)
+            : bayesian_spec_.config().sam_burst_min_match_len;
+        const int  sam_min_k_check  = sam_short_active
+            ? bayesian_spec_.config().sam_short_min_k
+            : bayesian_spec_.config().sam_burst_min_k;
+        (void)sam_min_k_check;
 
         while (client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen && cur_pos_ + 2 < max_ctx_) {
             if (in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
@@ -4523,44 +5178,112 @@ public:
                 ? (std::max)(1, think_budget - st.completion_tokens) : rem_total;
             const int chunk_cap = (std::min)({rem_total, rem_before_wrap, max_ctx_ - cur_pos_ - 2});
 
-            // Path 0: Zero-VRAM SessionSam K<=63 exact burst verify (greedy / zero-penalty)!
-            if (sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
-                const int k_cap = (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63});
-                int32_t sam_cands[64];
-                SamMatchInfo sinfo{};
-                const int n_prop = (k_cap >= 1)
-                    ? session_sam_.propose_from_tail(sam_cands, k_cap, sam_min_match_, &sinfo) : 0;
-                if (n_prop >= 2) {
-                    int32_t emitted[64];
-                    int accepted = 0;
-                    const int32_t anchor = next_tok;
-                    const int n_commit = sam_verify_burst_locked(anchor, sam_cands, n_prop, sp, greedy, emitted, accepted);
-                    st.sam_rounds    += 1;
-                    st.spec_rounds   += 1;
-                    st.spec_drafted  += n_prop;
-                    st.spec_accepted += accepted;
-                    st.spec_emitted  += n_commit;
-                    if (live_valid_) {
-                        live_tokens_.push_back(anchor);
-                        for (int k = 0; k < accepted; ++k) live_tokens_.push_back(sam_cands[k]);
-                        if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
-                    }
-                    for (int k = 0; k < n_commit; ++k) {
-                        next_tok = emitted[k];
-                        if (!emit_token(next_tok) || st.completion_tokens >= max_gen) break;
-                    }
-                    continue;
+            // Wave 2B Lever #3: Online Bayesian Speculation Controller (`OPTC_SPEC_BAYESIAN`, `OPTC_SAM_SHORT_HIT`)
+            // Strictly causal pre-step action selection across PLAIN / DRAFTER / SAM_SHORT (K=4..15) / SAM_BURST (K=16..63).
+            // When OPTC_SPEC_BAYESIAN=0, cleanly reverts to Wave F2 policy!
+            int32_t sam_cands[64];
+            SamMatchInfo sinfo{};
+            int sam_k_run = 0;
+            SpecActionKind chosen_action = SpecActionKind::PLAIN;
+            const bool dflash_step_ready = can_use_dflash && fn_spec_while_enabled() &&
+                                           chunk_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_;
+
+            if (bayesian_active) {
+                const bool can_use_sam = sam_enabled_ && (use_pen == 0) && (chunk_cap >= 2);
+                const int k_cap = can_use_sam
+                    ? (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63}) : 0;
+                const int n_sam_avail = (k_cap >= 1)
+                    ? session_sam_.propose_from_tail(sam_cands, k_cap, sam_min_m_bayes, &sinfo) : 0;
+
+                SpecStepQuery sq{};
+                sq.is_sampled             = !greedy;
+                sq.drafter_available      = dflash_step_ready;
+                sq.drafter_is_tree        = use_tree_dflash_;
+                sq.sam_available          = can_use_sam && (n_sam_avail > 0);
+                sq.sam_available_k        = n_sam_avail;
+                sq.sam_match_len          = sinfo.match_len;
+                sq.max_tokens_remaining   = (std::max)(0, (std::min)(chunk_cap - 1, max_ctx_ - cur_pos_ - 3));
+                sq.pre_step_feature.valid = false; // GPU-graphed drafter; no host pre-draw logits before step
+
+                const SpecDecision dec = bayesian_spec_.select_action(sq);
+                chosen_action = dec.action;
+                if ((dec.action == SpecActionKind::SAM_SHORT || dec.action == SpecActionKind::SAM_BURST) &&
+                    dec.width_k >= 2 && dec.width_k <= n_sam_avail) {
+                    sam_k_run = dec.width_k;
                 }
+            } else {
+                // Exact Wave F2 static policy (`OPTC_SPEC_BAYESIAN=0`)
+                if (sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
+                    const int k_cap = (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63});
+                    const int n_prop = (k_cap >= 1)
+                        ? session_sam_.propose_from_tail(sam_cands, k_cap, sam_min_match_, &sinfo) : 0;
+                    if (n_prop >= 2) {
+                        sam_k_run     = n_prop;
+                        chosen_action = (n_prop >= 16) ? SpecActionKind::SAM_BURST : SpecActionKind::SAM_SHORT;
+                    }
+                }
+                if (sam_k_run == 0) {
+                    chosen_action = dflash_step_ready ? SpecActionKind::DRAFTER : SpecActionKind::PLAIN;
+                }
+            }
+
+            // Path 0: Zero-VRAM SessionSam K<=63 exact burst/short-hit verify (TVD=0 coupled RNG!)
+            if (sam_k_run >= 2) {
+                int32_t emitted[64];
+                int accepted = 0;
+                const int32_t anchor = next_tok;
+                const auto t_sam0 = std::chrono::steady_clock::now();
+                const int n_commit = sam_verify_burst_locked(anchor, sam_cands, sam_k_run, sp, greedy, emitted, accepted);
+                const double sam_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - t_sam0).count();
+                st.sam_rounds    += 1;
+                st.spec_rounds   += 1;
+                st.spec_drafted  += sam_k_run;
+                st.spec_accepted += accepted;
+                st.spec_emitted  += n_commit;
+                if (bayesian_active) {
+                    if (chosen_action == SpecActionKind::SAM_SHORT) ++bayesian_sam_short_rounds_;
+                    else                                            ++bayesian_sam_burst_rounds_;
+                    SpecStepOutcome out{};
+                    out.action              = chosen_action;
+                    out.width_k             = sam_k_run;
+                    out.n_accepted          = accepted;
+                    out.is_sampled          = !greedy;
+                    out.sam_match_len       = sinfo.match_len;
+                    out.observed_latency_ms = sam_ms;
+                    bayesian_spec_.observe_outcome(out);
+                }
+                if (live_valid_) {
+                    live_tokens_.push_back(anchor);
+                    for (int k = 0; k < accepted; ++k) live_tokens_.push_back(sam_cands[k]);
+                    if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
+                }
+                for (int k = 0; k < n_commit; ++k) {
+                    next_tok = emitted[k];
+                    if (!emit_token(next_tok) || st.completion_tokens >= max_gen) break;
+                }
+                continue;
             }
 
             // Path A: DFlash-2 SPEC_WHILE multi-round CUDA Graph (Linear OR Tree-DFlash2!)
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-            if (can_use_dflash && fn_spec_while_enabled() && chunk_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_) {
+            if (dflash_step_ready && (!bayesian_active || chosen_action == SpecActionKind::DRAFTER)) {
                 ensure_spec_graph_impl(greedy, /*is_while=*/true);
 
-                // If SAM is also active, use 1-round DFlash-2 chunks so SAM seizes verbatim code-edit bursts immediately!
+                // Wave 2B Lever #3: Unlock multi-round SPEC_WHILE even when SAM is enabled (mid-chunk
+                // Bayesian/SAM hijack signals `host_cancel = 1` cleanly without violating TVD=0!).
+                // Once a request has entered an active SAM_BURST code-edit session (`obs_steps > 0`),
+                // tighten to 1-round chunks so edit boundaries re-enter `SAM K=63` with zero overshoot.
+                // Reverts to `sam_enabled_ ? 1 : ...` when `OPTC_SPEC_BAYESIAN=0`.
+                const bool sam_burst_warm =
+                    (sam_enabled_ && bayesian_spec_.source_obs_steps(SpecSource::SAM_BURST) > 0);
                 const int max_rounds = (std::min)(
-                    sam_enabled_ ? 1 : fn_spec_while_chunk_rounds(), fn_launch::kSpecWhileMaxRnd);
+                    ((bayesian_active && !sam_burst_warm) || !sam_enabled_) ? fn_spec_while_chunk_rounds() : 1,
+                    fn_launch::kSpecWhileMaxRnd);
+                const int max_launch_end_pos = (std::min)(
+                    max_ctx_, cur_pos_ + (std::min)(chunk_cap, max_rounds * B_spec) + B_spec);
+                ensure_vmm_kv_committed_for_len_locked(max_launch_end_pos);
+
                 fn_launch::SpecWhileControlDevice ctrl{};
                 ctrl.rounds_executed = 0;
                 ctrl.max_rounds      = static_cast<uint32_t>(max_rounds);
@@ -4594,28 +5317,97 @@ public:
                     sp, ctrl, /*draft_temp=*/0.0f, sp.seed, effective_tree_tau(sp.temperature),
                     ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, last_serviced_root_seq_, st_main_);
 
+                auto t_round_prev = std::chrono::steady_clock::now();
                 OPTC_CK(cudaGraphLaunch(greedy ? g_spec_while_greedy_exec_ : g_spec_while_sample_exec_, st_main_));
                 OPTC_CK(cudaEventRecord(ev_done_, st_main_));
 
                 int r_idx = 0;
+                int running_pos = cur_pos_;
+                bool bayesian_hijack_cancel = false;
                 while (r_idx < max_rounds) {
                     poll_service_ple_request();
                     const volatile int32_t ready = h_spec_while_io_->rounds[r_idx].n_commit_ready;
                     if (ready > 0) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
                         // Service any split-root PLE published by epilogue BEFORE tokenizer/HTTP work!
                         poll_service_ple_request();
+                        const auto t_round_now = std::chrono::steady_clock::now();
+                        const double round_ms = std::chrono::duration<double, std::milli>(t_round_now - t_round_prev).count();
+                        t_round_prev = t_round_now;
+
                         const auto& rec = h_spec_while_io_->rounds[r_idx];
                         st.spec_rounds   += 1;
                         st.spec_drafted  += (B_spec - 1);
                         st.spec_accepted += rec.accepted_draft;
                         st.spec_emitted  += ready;
+                        running_pos      += ready;
+
+                        if (bayesian_active) {
+                            SpecStepOutcome out{};
+                            out.action              = SpecActionKind::DRAFTER;
+                            out.width_k             = (std::max)(1, B_spec - 1);
+                            out.n_accepted          = rec.accepted_draft;
+                            out.is_sampled          = !greedy;
+                            out.observed_latency_ms = round_ms;
+                            bayesian_spec_.observe_outcome(out);
+                        }
+
                         bool stop_now = false;
                         for (int k = 0; k < ready; ++k) {
                             const int32_t tk = rec.pred_tok[k];
                             next_tok = tk;
                             if (!emit_token(tk) || st.completion_tokens >= max_gen) { stop_now = true; break; }
                         }
-                        if (stop_now) h_spec_while_io_->host_cancel = 1;
+
+                        // Mid-chunk Bayesian / SAM hijack check (strictly causal on already-committed tokens!).
+                        // Signaling `host_cancel = 1` cleanly halts SPEC_WHILE at the next GPU epilogue boundary
+                        // so SAM_BURST / SAM_SHORT (0 ms drafter-skip) or PLAIN can take over with TVD=0!
+                        if (bayesian_active && !stop_now && !bayesian_hijack_cancel &&
+                            (r_idx + 1) < max_rounds && client_ok && !hit_eos && !hit_user_stop) {
+                            const int rem_after = max_gen - st.completion_tokens;
+                            const int rem_wrap_after = (in_think && !wrap_triggered && think_budget < max_gen)
+                                ? (std::max)(0, think_budget - st.completion_tokens) : rem_after;
+                            const int rem_cap = (std::min)({rem_after, rem_wrap_after, max_ctx_ - running_pos - 3});
+                            if (rem_cap >= 2) {
+                                int n_mid_sam = 0;
+                                SamMatchInfo mid_sinfo{};
+                                if (sam_enabled_ && use_pen == 0) {
+                                    int32_t tmp_cands[64];
+                                    const int k_cap = (std::min)({sam_max_k_, rem_cap, 63});
+                                    if (k_cap >= 1) {
+                                        n_mid_sam = session_sam_.propose_from_tail(
+                                            tmp_cands, k_cap, sam_min_m_bayes, &mid_sinfo);
+                                    }
+                                }
+                                if (n_mid_sam >= sam_min_k_check ||
+                                    bayesian_spec_.slot_posterior_mean(SpecSource::DRAFTER, 0, !greedy) < 0.20) {
+                                    SpecStepQuery mid_q{};
+                                    mid_q.is_sampled             = !greedy;
+                                    mid_q.drafter_available      = true;
+                                    mid_q.drafter_is_tree        = use_tree_dflash_;
+                                    mid_q.sam_available          = sam_enabled_ && (use_pen == 0) && (n_mid_sam > 0);
+                                    mid_q.sam_available_k        = n_mid_sam;
+                                    mid_q.sam_match_len          = mid_sinfo.match_len;
+                                    mid_q.max_tokens_remaining   = rem_cap;
+                                    mid_q.pre_step_feature.valid = false;
+                                    const bool want_sam = (n_mid_sam >= sam_min_k_check) &&
+                                                          bayesian_spec_.would_prefer_sam_const(mid_q);
+                                    const bool want_plain = !want_sam &&
+                                        (bayesian_spec_.slot_posterior_mean(SpecSource::DRAFTER, 0, !greedy) < 0.20) &&
+                                        (bayesian_spec_.peek_action_const(mid_q).action == SpecActionKind::PLAIN);
+                                    if (want_sam || want_plain) {
+                                        stop_now = true;
+                                        bayesian_hijack_cancel = true;
+                                        ++bayesian_spec_while_hijacks_;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (stop_now) {
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_spec_while_io_->host_cancel = 1;
+                        }
                         r_idx += 1;
                         continue;
                     }
@@ -4627,9 +5419,19 @@ public:
                             st.spec_drafted  += (B_spec - 1);
                             st.spec_accepted += rec.accepted_draft;
                             st.spec_emitted  += ready2;
+                            if (bayesian_active) {
+                                SpecStepOutcome out{};
+                                out.action              = SpecActionKind::DRAFTER;
+                                out.width_k             = (std::max)(1, B_spec - 1);
+                                out.n_accepted          = rec.accepted_draft;
+                                out.is_sampled          = !greedy;
+                                out.observed_latency_ms = 0.0;
+                                bayesian_spec_.observe_outcome(out);
+                            }
                             for (int k = 0; k < ready2; ++k) {
                                 const int32_t tk = rec.pred_tok[k];
                                 next_tok = tk;
+                                if (!client_ok || hit_eos || hit_user_stop || st.completion_tokens >= max_gen) break;
                                 if (!emit_token(tk) || st.completion_tokens >= max_gen) break;
                             }
                             r_idx += 1;
@@ -4666,8 +5468,9 @@ public:
                 ensure_while_graph(greedy);
                 const int steps = (std::min)({
                     chunk_cap,
-                    sam_enabled_ ? 8 : fn_while_chunk_steps(),
+                    (bayesian_active || !sam_enabled_) ? fn_while_chunk_steps() : 8,
                     fn_launch::kWhileRingCap});
+                ensure_vmm_kv_committed_for_len_locked((std::min)(max_ctx_, cur_pos_ + steps));
 
                 fn_launch::WhileControlDevice ctrl{};
                 ctrl.steps_executed = 0;
@@ -4690,18 +5493,65 @@ public:
                     d_while_ctrl_, d_sp_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
                     sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_);
 
+                auto t_step_prev = std::chrono::steady_clock::now();
                 OPTC_CK(cudaGraphLaunch(greedy ? g_while_greedy_exec_ : g_while_sample_exec_, st_main_));
                 OPTC_CK(cudaEventRecord(ev_done_, st_main_));
 
                 int s_idx = 0;
+                bool while_sam_hijack = false;
                 while (s_idx < steps) {
                     poll_service_ple_request();
                     const volatile int32_t tk = h_while_io_->out_ring[s_idx];
                     if (tk >= 0) {
+                        std::atomic_thread_fence(std::memory_order_acquire);
                         poll_service_ple_request();
+                        const auto t_step_now = std::chrono::steady_clock::now();
+                        const double step_ms = std::chrono::duration<double, std::milli>(t_step_now - t_step_prev).count();
+                        t_step_prev = t_step_now;
+
                         next_tok = tk;
                         st.t1_tail_rounds += 1;
-                        if (!emit_token(tk) || st.completion_tokens >= max_gen) h_while_io_->host_cancel = 1;
+                        if (bayesian_active) {
+                            SpecStepOutcome out{};
+                            out.action              = SpecActionKind::PLAIN;
+                            out.width_k             = 0;
+                            out.n_accepted          = 0;
+                            out.is_sampled          = !greedy;
+                            out.observed_latency_ms = step_ms;
+                            bayesian_spec_.observe_outcome(out);
+                        }
+                        bool stop_w = (!emit_token(tk) || st.completion_tokens >= max_gen);
+                        if (bayesian_active && !stop_w && !while_sam_hijack && sam_enabled_ && use_pen == 0 &&
+                            (s_idx + 1) < steps && client_ok && !hit_eos && !hit_user_stop) {
+                            const int rem_after = max_gen - st.completion_tokens;
+                            const int rem_cap = (std::min)(rem_after, max_ctx_ - (start_pos + s_idx + 1) - 3);
+                            if (rem_cap >= sam_min_k_check) {
+                                int32_t tmp_cands[64];
+                                SamMatchInfo mid_sinfo{};
+                                const int k_cap = (std::min)({sam_max_k_, rem_cap, 63});
+                                const int n_mid = (k_cap >= 1)
+                                    ? session_sam_.propose_from_tail(tmp_cands, k_cap, sam_min_m_bayes, &mid_sinfo) : 0;
+                                if (n_mid >= sam_min_k_check) {
+                                    SpecStepQuery mid_q{};
+                                    mid_q.is_sampled             = !greedy;
+                                    mid_q.drafter_available      = false;
+                                    mid_q.drafter_is_tree        = false;
+                                    mid_q.sam_available          = true;
+                                    mid_q.sam_available_k        = n_mid;
+                                    mid_q.sam_match_len          = mid_sinfo.match_len;
+                                    mid_q.max_tokens_remaining   = rem_cap;
+                                    if (bayesian_spec_.would_prefer_sam_const(mid_q)) {
+                                        stop_w = true;
+                                        while_sam_hijack = true;
+                                        ++bayesian_spec_while_hijacks_;
+                                    }
+                                }
+                            }
+                        }
+                        if (stop_w) {
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_while_io_->host_cancel = 1;
+                        }
                         s_idx += 1;
                         continue;
                     }
@@ -4743,9 +5593,21 @@ public:
             }
 #endif
 
-            // Path C: Single-step T=1 CUDA Graph fallback
+            // Path C: Single-step T=1 CUDA Graph fallback (also used when Bayesian selects PLAIN!)
             const int32_t fed = next_tok;
+            const auto t_c0 = std::chrono::steady_clock::now();
             next_tok = decode_step_t1_graphed_locked(fed, sp, greedy, use_pen);
+            const double t1_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_c0).count();
+            if (bayesian_active) {
+                SpecStepOutcome out{};
+                out.action              = SpecActionKind::PLAIN;
+                out.width_k             = 0;
+                out.n_accepted          = 0;
+                out.is_sampled          = !greedy;
+                out.observed_latency_ms = t1_ms;
+                bayesian_spec_.observe_outcome(out);
+            }
             if (live_valid_) {
                 live_tokens_.push_back(fed);
                 if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
@@ -4781,6 +5643,12 @@ public:
 
         auto t_dec1 = std::chrono::steady_clock::now();
         st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+
+        // Wave 2B Lever #5: Complete any in-flight async host snapshot & write through durably to NVMe!
+        if (disk_kv_cache_ && snap_in_flight_) {
+            sync_pending_snapshot_locked();
+        }
+
         st.finish_reason = (hit_eos || hit_user_stop) ? "stop"
                          : (st.completion_tokens >= max_gen ? "length" : "stop");
         return st;
@@ -4876,6 +5744,7 @@ public:
                 fn_launch::PleServiceMappedIO* split_root_io =
                     (ple_loaded_ && ple_prefetcher_running_ && fn_ple_split_root_enabled()) ? d_ple_io_ : nullptr;
 
+                ensure_vmm_kv_committed_for_len_locked((std::min)(max_ctx_, cur_pos_ + B + 2));
                 fn_launch::spec_while_init(
                     d_spec_ctrl_, d_sp_, d_anchor_tok_, d_anchor_pos_,
                     d_use_pen_, d_draft_temp_, d_draft_seed_, d_tree_tau_, d_ple_hist_, split_root_io,
@@ -5029,11 +5898,30 @@ private:
     fn_launch::PleNgramHistoryPod last_root_hist_{};
     uint64_t                  last_root_ticket_       = 0;
 
-    // SessionSam K<=63
-    SessionSam session_sam_{262144};
-    bool       sam_enabled_   = true;
-    int        sam_max_k_     = 63;
-    int        sam_min_match_ = 6;
+    // SessionSam K<=63 + Wave 2B Lever #3 Online Bayesian Speculation Controller
+    SessionSam             session_sam_{262144};
+    bool                   sam_enabled_   = true;
+    int                    sam_max_k_     = 63;
+    int                    sam_min_match_ = 6;
+    BayesianSpecController bayesian_spec_{};
+    uint64_t               bayesian_sam_short_rounds_   = 0;
+    uint64_t               bayesian_sam_burst_rounds_   = 0;
+    uint64_t               bayesian_spec_while_hijacks_ = 0;
+
+    // Wave 2B Lever #4: Per-layer CUDA VMM Lazy KV Arenas (`OPTC_VMM_KV=1/0`)
+    bool                        vmm_kv_enabled_ = true;
+    std::vector<VmmLazyKvArena> vmm_qsa_k4v4_;
+    std::vector<VmmLazyKvArena> vmm_qsa_sc_;
+    std::vector<VmmLazyKvArena> vmm_qsa_blk_i8_;
+    std::vector<VmmLazyKvArena> vmm_qsa_blk_sc_;
+
+    // Wave 2B Lever #5: Persistent NVMe Disk KV Cache (`--kv-cache-dir` / `OPTC_KV_CACHE_DIR`)
+    std::unique_ptr<DiskKvCache> disk_kv_cache_;
+    std::string                  disk_kv_model_fp_;
+    std::string                  disk_kv_mode_;
+    uint64_t                     disk_kv_writes_     = 0;
+    uint64_t                     disk_kv_hits_       = 0;
+    uint64_t                     disk_kv_warm_loads_ = 0;
 
     // CUDA streams & events
     cudaStream_t st_main_        = nullptr;

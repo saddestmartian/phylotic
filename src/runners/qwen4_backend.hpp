@@ -638,6 +638,13 @@ struct EngineProxy {
     bool save_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1, bool save_l2 = false);
     void save_prefix_snapshot(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1);
     bool try_restore_prefix(const std::vector<int32_t>& ids);
+    void configure_disk_kv_cache(const std::string& cache_dir, size_t max_gb, const std::string& model_fingerprint, const std::string& kv_mode);
+    size_t flush_prefix_cache_to_disk();
+    size_t warm_prefix_cache_from_disk();
+    bool vmm_kv_active() const noexcept;
+    size_t vmm_kv_committed_bytes() const noexcept;
+    size_t vmm_kv_reserved_bytes() const noexcept;
+    bool ensure_vmm_kv_committed(int seq_len) noexcept;
     InplacePrefixMatch match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept;
     bool save_inplace_prefix_checkpoint(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1);
     int try_restore_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = false, bool* out_is_exact = nullptr, bool sync = true);

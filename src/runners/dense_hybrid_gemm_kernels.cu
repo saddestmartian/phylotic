@@ -1817,8 +1817,16 @@ void ensure_m4_smem_configured() {
     kernels::nvfp4_prefill_m4_detail::ensure_m4_smem_configured();
 }
 
+void ensure_m6_smem_configured() {
+    kernels::ensure_m6_smem_configured();
+}
+
 bool optc_use_muse_prefill_m4() {
     return kernels::optc_use_muse_prefill_m4();
+}
+
+bool optc_use_muse_prefill_m6_1t() {
+    return kernels::optc_use_muse_prefill_m6_1t();
 }
 
 bool optc_use_muse_fused_prequant() {
@@ -1841,6 +1849,10 @@ size_t nvfp4_prefill_m4_prequant_only_bytes(int max_T, int max_K) {
     return kernels::nvfp4_prefill_m4_prequant_only_bytes(max_T, max_K);
 }
 
+size_t nvfp4_tma_m6_scratch_bytes(int max_T, int max_K) {
+    return kernels::nvfp4_tma_m6_scratch_bytes(max_T, max_K);
+}
+
 size_t nvfp4_t16_m2_splitk_y_part_bytes(int max_T, int max_N) noexcept {
     return kernels::nvfp4_t16_m2_splitk_y_part_bytes(max_T, max_N);
 }
@@ -1859,12 +1871,14 @@ void launch_nvfp4_dense_linear(
     float* splitk_y_part, uint32_t* splitk_done_ctr,
     bool bf16_act_prefill,
     void* prequant_scratch, size_t prequant_scratch_bytes,
-    bool x_is_prequantized)
+    bool x_is_prequantized,
+    bool is_mlp_1term)
 {
     kernels::launch_nvfp4_dense_linear(
         X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K, stream,
         scratch_x_q4, scratch_x_s1, splitk_y_part, splitk_done_ctr,
-        bf16_act_prefill, prequant_scratch, prequant_scratch_bytes, x_is_prequantized);
+        bf16_act_prefill, prequant_scratch, prequant_scratch_bytes,
+        x_is_prequantized, is_mlp_1term);
 }
 
 void launch_bf16_dense_linear(
@@ -1946,6 +1960,19 @@ bool launch_post_norm_res_pre_norm_prequant_m4(
         prequant_scratch, prequant_bytes, emit_prequant, stream, tap_dst, tap_slot, n_taps);
 }
 
+bool launch_post_norm_res_pre_norm_prequant_1t_m6(
+    __nv_bfloat16* H_res, const __nv_bfloat16* sub_out,
+    const float* post_w, const float* pre_w, __nv_bfloat16* X_next,
+    int T, int H, float post_eps, float pre_eps,
+    void* prequant_scratch, size_t prequant_bytes,
+    bool emit_prequant, cudaStream_t stream,
+    __nv_bfloat16* tap_dst, int tap_slot, int n_taps)
+{
+    return kernels::launch_post_norm_res_pre_norm_prequant_1t_m6(
+        H_res, sub_out, post_w, pre_w, X_next, T, H, post_eps, pre_eps,
+        prequant_scratch, prequant_bytes, emit_prequant, stream, tap_dst, tap_slot, n_taps);
+}
+
 void launch_swiglu_packed_bf16(
     const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
     cudaStream_t stream)
@@ -1959,6 +1986,15 @@ bool launch_swiglu_packed_prequant_m4(
     bool emit_prequant, cudaStream_t stream)
 {
     return kernels::launch_swiglu_packed_prequant_m4(
+        gate_up, out, T, I, prequant_scratch, prequant_bytes, emit_prequant, stream);
+}
+
+bool launch_swiglu_packed_prequant_1t_m6(
+    const __nv_bfloat16* gate_up, __nv_bfloat16* out, int T, int I,
+    void* prequant_scratch, size_t prequant_bytes,
+    bool emit_prequant, cudaStream_t stream)
+{
+    return kernels::launch_swiglu_packed_prequant_1t_m6(
         gate_up, out, T, I, prequant_scratch, prequant_bytes, emit_prequant, stream);
 }
 

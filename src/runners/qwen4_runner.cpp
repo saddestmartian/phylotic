@@ -4,7 +4,9 @@
 
 #include "qwen4_backend.hpp"
 #include "optc/arena.hpp"
+#include "optc/bayesian_spec_controller.hpp"
 #include "optc/chat_template.hpp"
+#include "optc/disk_kv_cache.hpp"
 #include "optc/json_mini.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
@@ -19,6 +21,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -193,6 +196,7 @@ struct DmtpSpecStats {
     int rounds = 0;
     int dmtp_rounds = 0;
     int sam_rounds = 0;
+    int sam_short_rounds = 0;
     int t1_tail_rounds = 0;
     int drafted = 0;
     int accepted = 0;
@@ -477,6 +481,58 @@ static inline float optc_qwen4_min_p_default() noexcept {
 }
 
 // Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` (opt-in default 0 per Step 5b: adaptive T=4..16 + Commit||Draft + L0 PLE wins 4.29 vs 5.14-5.47 ms/r!)
+static inline BayesianSpecConfig make_qwen4_bayesian_cfg(
+    int dmtp_sam_min_match = 8,
+    bool sam_min_match_explicit = false
+) {
+    BayesianSpecConfig cfg = BayesianSpecConfig::from_env();
+    cfg.drafter_widths               = {4, 7, 15};
+    cfg.default_static_drafter_width = 7;
+    cfg.base_verify_ms               = 3.20;
+    cfg.verify_per_tok_ms            = 0.06;
+    cfg.drafter_fixed_ms             = 1.00;
+    cfg.drafter_per_tok_ms           = 0.03;
+    cfg.sam_strong_match_len         = 10;
+    cfg.sam_burst_min_match_len      = sam_min_match_explicit
+        ? std::max(1, dmtp_sam_min_match)
+        : std::max(dmtp_sam_min_match, 8);
+    cfg.sam_short_min_match_len      = sam_min_match_explicit
+        ? std::max(1, std::min(dmtp_sam_min_match, 4))
+        : cfg.sam_strong_match_len;
+    return cfg;
+}
+
+// Strictly causal pre-draw distributional summary from DMTP top-K probabilities (ZERO token ID inspection -> TVD=0!).
+static inline int extract_dmtp_pre_draw_features(
+    const dmtp::DmtpDraftDist* dists,
+    int k,
+    PreDrawSlotFeature* out,
+    int max_out
+) noexcept {
+    if (!dists || !out || k <= 0 || max_out <= 0) return 0;
+    const int n_slots = std::min(k, max_out);
+    for (int j = 0; j < n_slots; ++j) {
+        const auto& d = dists[j];
+        PreDrawSlotFeature f{};
+        if (d.n > 0) {
+            const int lim = std::min<int>(d.n, dmtp::kDmtpSelectorTopK);
+            float top1 = 0.0f;
+            float sum_sq = 0.0f;
+            for (int i = 0; i < lim; ++i) {
+                const float p = std::max(0.0f, d.probs[i]);
+                if (p > top1) top1 = p;
+                sum_sq += p * p;
+            }
+            f.top1_prob = top1;
+            f.sum_p_sq  = std::max(1e-4f, sum_sq);
+            f.p_draft   = top1;
+            f.valid     = (top1 > 0.0f);
+        }
+        out[j] = f;
+    }
+    return n_slots;
+}
+
 static inline bool qwen4_dmtp_spec_while_enabled() noexcept {
     const char* e = std::getenv("OPTC_QWEN4_DMTP_SPEC_WHILE");
     if (!e || !*e) return false;
@@ -1401,6 +1457,28 @@ public:
             return (shape.n_layers == 4) ? 128 : 8192;
         }();
         int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
+        const bool want_vmm_kv = optc_env_bool("OPTC_VMM_KV", true) && !cold_kv_enabled;
+        int n_qsa_shape = 0;
+        for (auto lt : shape.layer_types) {
+            if (lt == LayerType::QSA) ++n_qsa_shape;
+        }
+        const int eff_qsa_slots = n_qsa_shape * (use_loop ? loop_depth : 1);
+        const size_t qsa_vmm_offload_bytes = [&]() -> size_t {
+            if (!want_vmm_kv || eff_qsa_slots <= 0) return 0ULL;
+            const size_t mp = static_cast<size_t>((max_ctx + 511) / 512);
+            const size_t hkv = static_cast<size_t>(shape.qsa_kv_heads);
+            if (k4v4_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1024ULL + 8ULL * sizeof(float));
+            }
+            if (k8v8_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (2048ULL + 8ULL * sizeof(float));
+            }
+            size_t b = static_cast<size_t>(eff_qsa_slots) * mp * hkv * 512ULL * static_cast<size_t>(shape.qsa_head_dim) * 4ULL;
+            if (shape.qsa_head_dim == 256) {
+                b += static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (2048ULL + 8ULL * sizeof(float));
+            }
+            return b;
+        }();
         auto compute_arena_bytes_for_chunk = [&](int try_chunk) -> size_t {
             size_t ab = arena_bytes;
             if (vram_mb_override > 0) {
@@ -1410,7 +1488,13 @@ public:
                 if (ab > hard_cap) ab = hard_cap;
             } else {
                 if (shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
-                    const size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    if (want_vmm_kv && qsa_vmm_offload_bytes > 0) {
+                        const size_t floor_arena = 24576ULL << 20;
+                        min_long_arena = (min_long_arena > qsa_vmm_offload_bytes + floor_arena)
+                            ? (min_long_arena - qsa_vmm_offload_bytes)
+                            : floor_arena;
+                    }
                     ab = std::max(ab, min_long_arena);
                 }
                 if (use_loop) {
@@ -1558,6 +1642,21 @@ public:
 
             engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/!k4v4_only_kv, /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv);
             engine->preopened_optc_reader = nullptr;
+            printf("[OPTC-SERVER] VMM Lazy KV: %s (committed=%.1f MiB / reserved=%.1f MiB)\n",
+                   engine->vmm_kv_active() ? "ON" : "OFF",
+                   static_cast<double>(engine->vmm_kv_committed_bytes()) / (1024.0 * 1024.0),
+                   static_cast<double>(engine->vmm_kv_reserved_bytes()) / (1024.0 * 1024.0));
+            disk_kv_mode_ = engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16");
+            if (engine->cold_kv_enabled) disk_kv_mode_ += "_cold";
+            if (engine->use_defect_kidx_z2) disk_kv_mode_ += "_defect";
+            if (!cfg_.kv_cache_dir.empty()) {
+                std::error_code fsec;
+                const uint64_t fsz = std::filesystem::file_size(model_path, fsec);
+                disk_model_fp_ = DiskKvCache::make_model_fingerprint(served_model_id, served_arch, fsec ? 0ULL : fsz);
+                engine->configure_disk_kv_cache(cfg_.kv_cache_dir, cfg_.kv_cache_max_gb, disk_model_fp_, disk_kv_mode_);
+                printf("[OPTC-SERVER] Disk KV Cache: dir=%s max_gb=%zu fp=%s mode=%s\n",
+                       cfg_.kv_cache_dir.c_str(), cfg_.kv_cache_max_gb, disk_model_fp_.c_str(), disk_kv_mode_.c_str());
+            }
         };
         // Wave H (#2a): Automatic VRAM-safe cascade 8192 -> 4096 -> 2048 when --prefill-chunk is not explicitly forced
         try {
@@ -1803,6 +1902,8 @@ public:
                 dmtp_sam_min_match = sam_min_match_explicit
                     ? sam_min_match
                     : (sam_prefix_min_match_explicit ? sam_prefix_min_match : 8);
+                spec_ctrl_.set_config(make_qwen4_bayesian_cfg(dmtp_sam_min_match, sam_min_match_explicit));
+                spec_ctrl_.reset();
             }
             if (!drafter_v3_path.empty()) {
                 drafter_v3 = RollingKvArDrafterV3::create();
@@ -2144,13 +2245,14 @@ public:
             : (drafter_v3 ? "rolling_kv_ar_v3"
                           : (drafter ? drafter->arch.c_str()
                                      : (solospec ? "solospec_m3" : "none")));
-        char hbuf[1280];
+        char hbuf[1536];
         std::snprintf(hbuf, sizeof(hbuf),
             "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
             "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
             "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
             "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
-            "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d",
+            "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d,"
+            "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s",
             solospec ? "true" : "false",
             json_escape(solospec_mode).c_str(),
             solospec_attn_mode,
@@ -2167,7 +2269,11 @@ public:
             (engine && engine->use_prefill_skip_head) ? "true" : "false",
             engine ? engine->prefill_idx_group : 2,
             static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
-            engine ? engine->loop_depth : 1);
+            engine ? engine->loop_depth : 1,
+            (engine && engine->vmm_kv_active()) ? "true" : "false",
+            spec_ctrl_.config().bayesian_enabled ? "true" : "false",
+            spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
+            !cfg_.kv_cache_dir.empty() ? "true" : "false");
         health_extra_json_ = hbuf;
     }
 
@@ -2184,15 +2290,33 @@ public:
         cudaMemGetInfo(&free_b, &total_b);
         const double used_mib  = static_cast<double>(total_b - free_b) / (1024.0 * 1024.0);
         const double total_mib = static_cast<double>(total_b) / (1024.0 * 1024.0);
-        char tb[512];
+        const double vmm_comm_mib = engine ? (static_cast<double>(engine->vmm_kv_committed_bytes()) / (1024.0 * 1024.0)) : 0.0;
+        const double vmm_res_mib  = engine ? (static_cast<double>(engine->vmm_kv_reserved_bytes()) / (1024.0 * 1024.0)) : 0.0;
+        char tb[768];
         std::snprintf(tb, sizeof(tb),
             "\"gpu_name\":\"%s\",\"kv_mode\":\"%s\",\"drafter_mode\":\"%s\",\"max_ctx\":%d,"
-            "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f",
+            "\"vram_used_mib\":%.1f,\"vram_total_mib\":%.1f,"
+            "\"vmm_kv\":%s,\"vmm_kv_committed_mib\":%.1f,\"vmm_kv_reserved_mib\":%.1f,"
+            "\"bayesian_spec\":%s,\"disk_kv\":%s",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
             json_escape(info_.drafter_label).c_str(),
-            info_.max_context, used_mib, total_mib);
+            info_.max_context, used_mib, total_mib,
+            (engine && engine->vmm_kv_active()) ? "true" : "false",
+            vmm_comm_mib, vmm_res_mib,
+            spec_ctrl_.config().bayesian_enabled ? "true" : "false",
+            !cfg_.kv_cache_dir.empty() ? "true" : "false");
         return std::string(tb);
+    }
+
+    size_t flush_prefix_cache_to_disk() override {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        return engine ? engine->flush_prefix_cache_to_disk() : 0;
+    }
+
+    size_t warm_prefix_cache_from_disk() override {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        return engine ? engine->warm_prefix_cache_from_disk() : 0;
     }
 
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override {
@@ -2203,6 +2327,7 @@ public:
         std::lock_guard<std::mutex> lk(eng_mu);
         if (!engine) return;
         engine->clear_prefix_cache();
+        spec_ctrl_.reset();
         engine->sample_temperature = 0.0f;
         engine->sample_top_k              = 1;
         engine->sample_top_p              = 1.0f;
@@ -2383,6 +2508,7 @@ public:
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
 
         std::lock_guard<std::mutex> lk(eng_mu);
+            spec_ctrl_.begin_new_request();
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);
             auto normalize_tok_id = [&](int32_t id) -> int32_t {
@@ -4701,32 +4827,79 @@ public:
                         int ns_use = 0;
                         int T_raw = 0;
                         int T_pad = 0;
+                        int match_len = 0;
+                        SpecActionKind action = SpecActionKind::SAM_BURST;
                     };
                     PrefetchedSamState prefetched_sam{};
+                    const bool bayesian_on = spec_ctrl_.config().bayesian_enabled;
+                    const bool sam_short_on = bayesian_on && spec_ctrl_.config().sam_short_hit_enabled;
+                    PreDrawSlotFeature last_dmtp_pre_feat{};
+                    PreDrawSlotFeature dmtp_slot_feats[dmtp::kDmtpMaxTotalDrafts]{};
 
-                    auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1) -> PrefetchedSamState {
+                    auto probe_sam_fast_path = [&](int cur_eff_rem, int pos_override = -1, bool const_probe = false) -> PrefetchedSamState {
                         PrefetchedSamState res{};
                         res.valid = true;
                         if (!(dmtp_use_sam && !sam_tail_only && dmtp_sam_max_k > 0)) return res;
                         const int ask_k = std::min({dmtp_sam_max_k, cur_eff_rem, max_spec_drafts, 63});
                         if (ask_k < 2) return res;
+                        const int base_min_match = (sam_short_on && !sam_min_match_explicit)
+                            ? std::min(dmtp_sam_min_match, spec_ctrl_.config().sam_short_min_match_len)
+                            : dmtp_sam_min_match;
+                        // Prevent spurious prose echoes from wasting SAM_BURST probes before a
+                        // strong exact suffix match (`>= max(dmtp_sam_min_match, 10)`) confirms a copy regime.
+                        const bool burst_unconfirmed = (bayesian_on && !sam_min_match_explicit &&
+                                                        spec_ctrl_.source_obs_steps(SpecSource::SAM_BURST) == 0);
+                        const int query_min_match = burst_unconfirmed
+                            ? std::max(base_min_match, spec_ctrl_.config().sam_strong_match_len)
+                            : base_min_match;
                         auto tq0 = std::chrono::steady_clock::now();
                         SamMatchInfo sinfo;
-                        const int ns = session_sam.propose_from_tail(sam_buf, ask_k, dmtp_sam_min_match, &sinfo);
+                        const int ns = session_sam.propose_from_tail(sam_buf, ask_k, query_min_match, &sinfo);
                         auto tq1 = std::chrono::steady_clock::now();
                         ++dmtp_st.sam_queries;
                         dmtp_st.sam_query_us_total += std::chrono::duration<double, std::micro>(tq1 - tq0).count();
                         if (ns >= 2) {
                             const int eff_pos = (pos_override >= 0) ? pos_override : engine->cur_pos;
-                            const int ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
-                            const int T_raw = 1 + ns_use;
-                            const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - eff_pos});
-                            const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
-                            if (ns_use >= 2 && T_pad >= T_raw && eff_pos + T_pad <= engine->max_seq_cap) {
-                                res.hit = true;
-                                res.ns_use = ns_use;
-                                res.T_raw = T_raw;
-                                res.T_pad = T_pad;
+                            int ns_use = 0;
+                            SpecActionKind chosen_act = SpecActionKind::SAM_BURST;
+                            if (bayesian_on) {
+                                SpecStepQuery sq{};
+                                sq.is_sampled           = is_sampled_req;
+                                sq.drafter_available    = true;
+                                sq.drafter_is_tree      = tree_mode;
+                                sq.sam_available        = true;
+                                sq.sam_available_k      = ns;
+                                sq.sam_match_len        = sinfo.match_len;
+                                sq.max_tokens_remaining = ask_k;
+                                sq.pre_step_feature     = last_dmtp_pre_feat;
+                                const SpecDecision dec = const_probe
+                                    ? spec_ctrl_.peek_action_const(sq)
+                                    : spec_ctrl_.select_action(sq);
+                                if (dec.action == SpecActionKind::SAM_SHORT || dec.action == SpecActionKind::SAM_BURST) {
+                                    ns_use = std::min(ns, dec.width_k);
+                                    chosen_act = dec.action;
+                                } else if (!sam_short_on && sinfo.match_len >= dmtp_sam_min_match) {
+                                    // Clean Wave Z5 compatibility when OPTC_SAM_SHORT_HIT=0 and strong match >= dmtp_sam_min_match
+                                    ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
+                                    chosen_act = SpecActionKind::SAM_BURST;
+                                }
+                            } else {
+                                ns_use = compute_adaptive_sam_k(ns, sinfo.match_len, prev_sam_accepted, sam_adapt_cfg);
+                                chosen_act = (ns_use < spec_ctrl_.config().sam_burst_min_k)
+                                    ? SpecActionKind::SAM_SHORT : SpecActionKind::SAM_BURST;
+                            }
+                            if (ns_use >= 2) {
+                                const int T_raw = 1 + ns_use;
+                                const int max_bucket = std::min({64, engine->spec_T_cap, engine->max_seq_cap - eff_pos});
+                                const int T_pad = pick_sam_verify_bucket(T_raw, max_bucket);
+                                if (T_pad >= T_raw && eff_pos + T_pad <= engine->max_seq_cap) {
+                                    res.hit = true;
+                                    res.ns_use = ns_use;
+                                    res.T_raw = T_raw;
+                                    res.T_pad = T_pad;
+                                    res.match_len = sinfo.match_len;
+                                    res.action = chosen_act;
+                                }
                             }
                         }
                         return res;
@@ -4975,6 +5148,7 @@ public:
                                 sres = probe_sam_fast_path(eff_rem);
                             }
                             if (sres.hit) {
+                                const auto t_sam_r0 = std::chrono::steady_clock::now();
                                 const int ns_use = sres.ns_use;
                                 const int T_raw  = sres.T_raw;
                                 const int T_pad  = sres.T_pad;
@@ -4987,6 +5161,7 @@ public:
                                 ++dmtp_st.rounds;
                                 ++dmtp_st.sam_hits;
                                 ++dmtp_st.sam_rounds;
+                                if (sres.action == SpecActionKind::SAM_SHORT) ++dmtp_st.sam_short_rounds;
                                 dmtp_st.drafted     += ns_use;
                                 dmtp_st.sam_drafted += ns_use;
 
@@ -5031,6 +5206,18 @@ public:
                                 dmtp_st.sam_accepted += round_acc;
                                 dmtp_st.emitted      += round_emit;
                                 prev_sam_accepted     = round_acc;
+                                if (bayesian_on) {
+                                    const double sam_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_sam_r0).count();
+                                    SpecStepOutcome so{};
+                                    so.action              = sres.action;
+                                    so.width_k             = ns_use;
+                                    so.n_accepted          = round_acc;
+                                    so.is_sampled          = is_sampled_req;
+                                    so.sam_match_len       = sres.match_len;
+                                    so.observed_latency_ms = sam_ms;
+                                    spec_ctrl_.observe_outcome(so);
+                                }
 
                                 const int n_commit = static_cast<int>(newly_emitted.size());
                                 if (!newly_emitted.empty()) anchor = newly_emitted.back();
@@ -5331,6 +5518,15 @@ public:
                                         dmtp_st.dmtp_accepted += rec.n_acc;
                                         dmtp_st.emitted      += nc;
                                         if (adaptive_b_active) adapt_b.update(nc);
+                                        if (bayesian_on) {
+                                            SpecStepOutcome wo{};
+                                            wo.action              = SpecActionKind::DRAFTER;
+                                            wo.width_k             = spec_while_T - 1;
+                                            wo.n_accepted          = rec.n_acc;
+                                            wo.is_sampled          = is_sampled_req;
+                                            wo.observed_latency_ms = 0.0;
+                                            spec_ctrl_.observe_outcome(wo);
+                                        }
                                         push_emitted_sam_and_stats(r_phase_start);
                                         flush_emitted_sse(r_phase_start);
                                         ++r_drained;
@@ -5341,12 +5537,19 @@ public:
                                             const int next_ctx_rem = std::max(0, engine->max_seq_cap - rec.next_pos - 1);
                                             const int next_eff = std::min(next_rem, next_ctx_rem);
                                             if (next_eff >= 2) {
-                                                SamMatchInfo sinfo_chk;
-                                                const int ns_chk = session_sam.propose_from_tail(
-                                                    sam_buf, std::min({dmtp_sam_max_k, next_eff, max_spec_drafts, 63}),
-                                                    dmtp_sam_min_match, &sinfo_chk);
-                                                if (ns_chk >= 2) {
-                                                    cancel_while_now();
+                                                if (bayesian_on) {
+                                                    const auto chk_sam = probe_sam_fast_path(next_eff, rec.next_pos, /*const_probe=*/true);
+                                                    if (chk_sam.hit) {
+                                                        cancel_while_now();
+                                                    }
+                                                } else {
+                                                    SamMatchInfo sinfo_chk;
+                                                    const int ns_chk = session_sam.propose_from_tail(
+                                                        sam_buf, std::min({dmtp_sam_max_k, next_eff, max_spec_drafts, 63}),
+                                                        dmtp_sam_min_match, &sinfo_chk);
+                                                    if (ns_chk >= 2) {
+                                                        cancel_while_now();
+                                                    }
                                                 }
                                             }
                                         }
@@ -5449,6 +5652,7 @@ public:
                         }
 
                         // 3) Native MTP-T1 + 5L DMTP B=8/16 Draft + Optional G2c SAM Tail Ext + Graphed Verify Round!
+                        const auto t_dmtp_r0 = std::chrono::steady_clock::now();
                         EagerDraftState cur_draft{};
                         if (eager_draft.launched) {
                             cur_draft = eager_draft;
@@ -5472,6 +5676,15 @@ public:
                                 dmtp_io.h_drafts_out, dmtp_io.h_dists_out,
                                 eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K),
                             max_spec_drafts);
+                        int n_dmtp_feats = 0;
+                        if (bayesian_on && dmtp_io.h_dists_out != nullptr &&
+                            (is_sampled_req || (spec_conf_tau > 0.0f && dmtp_spec_conf_greedy_active_for(cur_dmtp_K)))) {
+                            n_dmtp_feats = extract_dmtp_pre_draw_features(
+                                dmtp_io.h_dists_out, k_use, dmtp_slot_feats, dmtp::kDmtpMaxTotalDrafts);
+                            if (n_dmtp_feats > 0 && dmtp_slot_feats[0].valid) {
+                                last_dmtp_pre_feat = dmtp_slot_feats[0];
+                            }
+                        }
                         verify_batch.resize(static_cast<size_t>(1 + k_use));
                         verify_batch[0] = anchor;
                         for (int k = 0; k < k_use; ++k) {
@@ -5605,6 +5818,19 @@ public:
                                 dmtp_st.dmtp_accepted += round_acc;
                                 dmtp_st.emitted       += round_emit;
                                 if (adaptive_b_active) adapt_b.update(round_emit);
+                                if (bayesian_on) {
+                                    const double dmtp_ms = std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - t_dmtp_r0).count();
+                                    SpecStepOutcome bo{};
+                                    bo.action              = SpecActionKind::DRAFTER;
+                                    bo.width_k             = k_use;
+                                    bo.n_accepted          = std::min(round_acc, k_use);
+                                    bo.is_sampled          = is_sampled_req;
+                                    bo.observed_latency_ms = dmtp_ms;
+                                    bo.slot_features       = (n_dmtp_feats > 0) ? dmtp_slot_feats : nullptr;
+                                    bo.num_slot_features   = n_dmtp_feats;
+                                    spec_ctrl_.observe_outcome(bo);
+                                }
 
                                 if (!newly_emitted.empty()) anchor = newly_emitted.back();
                                 const bool cont_round = (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget && !hit_eos && !hit_user_stop && client_ok);
@@ -5792,6 +6018,19 @@ public:
                         dmtp_st.sam_tail_ext_accepted += round_ext_acc;
                         dmtp_st.emitted               += round_emit;
                         if (adaptive_b_active) adapt_b.update(round_emit);
+                        if (bayesian_on) {
+                            const double dmtp_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_dmtp_r0).count();
+                            SpecStepOutcome bo{};
+                            bo.action              = SpecActionKind::DRAFTER;
+                            bo.width_k             = k_use;
+                            bo.n_accepted          = round_dmtp_acc;
+                            bo.is_sampled          = is_sampled_req;
+                            bo.observed_latency_ms = dmtp_ms;
+                            bo.slot_features       = (n_dmtp_feats > 0) ? dmtp_slot_feats : nullptr;
+                            bo.num_slot_features   = n_dmtp_feats;
+                            spec_ctrl_.observe_outcome(bo);
+                        }
 
                         const int n_commit = static_cast<int>(newly_emitted.size());
                         if (!newly_emitted.empty()) anchor = newly_emitted.back();
@@ -6562,6 +6801,9 @@ private:
     int solospec_bd = 15;
     int solospec_2p_tree_size = 32;
     SessionSam session_sam;
+    BayesianSpecController spec_ctrl_{make_qwen4_bayesian_cfg()};
+    std::string disk_model_fp_;
+    std::string disk_kv_mode_;
     int drafter_eff_k = 0;
     std::mutex eng_mu;
     std::string served_model_id;
