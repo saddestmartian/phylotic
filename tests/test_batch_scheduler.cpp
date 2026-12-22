@@ -3812,6 +3812,88 @@ static void test_solo_only_long_context_fallback() {
     std::printf("  [PASS] test_solo_only_long_context_fallback\n");
 }
 
+// ============================================================================
+// Test 31: Elastic Dynamic VRAM Pool Sharing (`LazySlotStateSlab` vs `VmmPagedBlockPool`)
+// ============================================================================
+static void test_elastic_vram_pool_sharing() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 64;
+    caps.max_context_per_slot         = 524288;
+    caps.kv_page_tokens               = 512;
+    // Model a 5.5 GiB dynamic pool with 64 MiB/slot recurrent slabs and 4 MiB/page KV:
+    //   c=2  -> 1 dyn slab  (64 MiB)  -> ~1,392 pages (~712K tok, clamped to total_kv_pages=1024 = 512K!)
+    //   c=32 -> 31 dyn slabs (1984 MiB) -> ~912 pages (~466K tok)
+    //   c=64 -> 63 dyn slabs (4032 MiB) -> ~400 pages (~204K tok)
+    caps.dynamic_vram_budget_bytes    = 5632ULL << 20;
+    caps.fixed_state_bytes_per_slot   = 64ULL << 20;
+    caps.kv_bytes_per_page            = 4ULL << 20;
+    caps.total_kv_pages               = 1024;
+    caps.context_pool_tokens          = 1024 * 512;
+
+    const int p_c2  = BatchScheduler::effective_kv_pages_for_slots(caps, 2);
+    const int p_c32 = BatchScheduler::effective_kv_pages_for_slots(caps, 32);
+    const int p_c64 = BatchScheduler::effective_kv_pages_for_slots(caps, 64);
+    CHECK(p_c2 == 1024);
+    CHECK(p_c32 < p_c2 && p_c32 >= 900);
+    CHECK(p_c64 < p_c32 && p_c64 >= 390);
+
+    // Tighter elastic pool to exercise live graceful queueing (never HTTP 500!) when slab + KV fills:
+    //   budget = 160 MiB, slab = 64 MiB/slot, kv = 4 MiB/page, total_kv_pages = 24
+    //   c=2 -> 1 dyn slab (64 MiB)  -> 24 pages avail
+    //   c=3 -> 2 dyn slabs (128 MiB) -> 8 pages avail!
+    // If 2 slots each lease 6 pages (12 total > 8), a 3rd request MUST queue cleanly until one finishes!
+    BatchCapabilities tight = caps;
+    tight.max_slots_hardware        = 8;
+    tight.dynamic_vram_budget_bytes = 160ULL << 20;
+    tight.total_kv_pages            = 24;
+    tight.context_pool_tokens       = 24 * 512;
+    CHECK(BatchScheduler::effective_kv_pages_for_slots(tight, 2) == 24);
+    CHECK(BatchScheduler::effective_kv_pages_for_slots(tight, 3) == 8);
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    CHECK(KvFloorPolicy::parse("512", cfg.kv_floor));
+
+    // evaluate_admission reflects elastic ceiling at sim_slots=3 (8 pages < 3*6=18 -> will_queue=true)
+    auto rep3 = BatchScheduler::evaluate_admission(tight, cfg, 2500, 1024, 3);
+    CHECK(rep3.admitted && !rep3.solo_only);
+    CHECK(rep3.total_pages_available == 8);
+    CHECK(rep3.will_queue);
+
+    MockBatchRunner runner(tight);
+    runner.solo_step_ms  = 10;
+    runner.batch_step_ms = 5;
+    BatchScheduler sched(&runner, cfg);
+    sched.start();
+
+    std::vector<std::thread> ths;
+    std::vector<IngressSubmitOutcome> res(4);
+    std::vector<std::string> outs(4);
+    for (int i = 0; i < 4; ++i) {
+        ths.emplace_back([&, i]() {
+            RequestProgress p;
+            // PROMPT_LEN=2500 + 512 floor = 3012 tok -> 6 pages/slot -> max 2 active at once under tight elastic cap!
+            GenerateRequest req = make_req(static_cast<uint64_t>(3100 + i), 8, "PROMPT_LEN=2500");
+            res[i] = sched.execute_request(
+                req, p, [&](const std::string& s) { outs[i] += s; return true; }, nullptr);
+        });
+    }
+    for (auto& t : ths) t.join();
+    for (int i = 0; i < 4; ++i) {
+        CHECK(res[i].reject == IngressRejectKind::kNone);
+        CHECK(res[i].http_status == 200);
+        CHECK(outs[i] == expected_sequence(static_cast<uint32_t>(3100 + i), 8));
+    }
+    CHECK(runner.peak_active_slots.load() == 2);
+    CHECK(runner.admitted_count.load() == runner.released_count.load());
+    sched.stop();
+
+    std::printf("  [PASS] test_elastic_vram_pool_sharing (c2=%d -> c32=%d -> c64=%d pg; tight peak_slots=%d==2)\n",
+                p_c2, p_c32, p_c64, runner.peak_active_slots.load());
+}
+
 } // namespace
 
 int main() {
@@ -3846,6 +3928,7 @@ int main() {
     test_512_boundary_prefill_alignment_under_active_decode();
     test_batch_stop_match_metadata();
     test_solo_only_long_context_fallback();
-    std::printf("ALL 30 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_elastic_vram_pool_sharing();
+    std::printf("ALL 31 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }

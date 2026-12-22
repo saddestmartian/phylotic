@@ -196,6 +196,11 @@ struct BatchCapabilities {
     size_t fixed_state_bytes_per_slot   = 0;
     size_t vram_budget_bytes            = 0;
     size_t vram_weights_and_scratch     = 0;
+    // Elastic shared dynamic VRAM budget (0 = legacy fixed `total_kv_pages`).
+    // When > 0, `LazySlotStateSlab` (`max(0, active_slots - 1)` dynamic slabs; Slot[0] aliases solo)
+    // and `VmmPagedBlockPool` dynamically share this budget so low concurrency gets maximum KV pages
+    // while high concurrency smoothly scales up to `max_slots_configured` without OOM or HTTP 500!
+    size_t dynamic_vram_budget_bytes    = 0;
     int    recommended_b_tok            = 512;
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;

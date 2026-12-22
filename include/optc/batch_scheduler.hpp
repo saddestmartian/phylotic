@@ -469,6 +469,26 @@ public:
     }
 
     // Pure dry-run admission evaluator for `--check-request` and unit tests.
+    // Computes the live elastic KV page ceiling when `n_slots` concurrent GPU slots are active.
+    // Returns `caps.total_kv_pages` unchanged when elastic pooling (`dynamic_vram_budget_bytes`) is disabled.
+    static int effective_kv_pages_for_slots(const BatchCapabilities& caps, int n_slots) noexcept {
+        if (caps.total_kv_pages <= 0) return 0;
+        if (caps.dynamic_vram_budget_bytes == 0ULL || caps.kv_bytes_per_page == 0ULL) {
+            return caps.total_kv_pages;
+        }
+        constexpr size_t kVmmChunk = 2ULL << 20;
+        const size_t dyn_slabs = (n_slots > 1) ? static_cast<size_t>(n_slots - 1) : 0ULL;
+        const size_t raw_slab  = dyn_slabs * caps.fixed_state_bytes_per_slot;
+        const size_t slab_comm = (raw_slab > 0ULL)
+            ? (((raw_slab + kVmmChunk - 1ULL) / kVmmChunk) * kVmmChunk)
+            : 0ULL;
+        if (slab_comm >= caps.dynamic_vram_budget_bytes) return 0;
+        const size_t kv_avail  = caps.dynamic_vram_budget_bytes - slab_comm;
+        const size_t kv_align  = (kv_avail >= kVmmChunk) ? ((kv_avail / kVmmChunk) * kVmmChunk) : kv_avail;
+        const size_t dyn_pages = kv_align / caps.kv_bytes_per_page;
+        return static_cast<int>((std::min)(dyn_pages, static_cast<size_t>(caps.total_kv_pages)));
+    }
+
     static AdmissionCheckReport evaluate_admission(
         const BatchCapabilities& caps,
         const BatchSchedulerConfig& cfg,
@@ -479,16 +499,19 @@ public:
         AdmissionCheckReport rep;
         const int eff_max     = resolve_effective_max_slots(caps, cfg);
         const int page_tokens = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
+        const int sim_slots   = (std::max)(1, simulated_slots);
         const int pool_tokens = (caps.context_pool_tokens > 0)
             ? caps.context_pool_tokens
             : (caps.total_kv_pages > 0 ? caps.total_kv_pages * page_tokens : 0);
-        const int total_pages = (caps.total_kv_pages > 0)
+        const int base_pages  = (caps.total_kv_pages > 0)
             ? caps.total_kv_pages
             : ((pool_tokens > 0) ? ((pool_tokens + page_tokens - 1) / page_tokens) : 0);
+        const int total_pages = (caps.dynamic_vram_budget_bytes > 0ULL && caps.total_kv_pages > 0)
+            ? effective_kv_pages_for_slots(caps, sim_slots)
+            : base_pages;
 
         const int p_tok       = (std::max)(0, prompt_tokens);
         const int m_tok       = (std::max)(0, max_tokens);
-        const int sim_slots   = (std::max)(1, simulated_slots);
         const int floor_tok   = cfg.kv_floor.required_decode_tokens(m_tok, pool_tokens, p_tok);
         const int64_t req_tok = static_cast<int64_t>(p_tok) + static_cast<int64_t>(floor_tok);
         const int pages_slot  = (req_tok > 0)
@@ -1914,9 +1937,10 @@ private:
                         // to drain cleanly to idle, then scheduler_loop runs it in SOLO mode!
                         break;
                     }
+                    const int eff_kv_pages = effective_kv_pages_for_slots(caps, gpu_active_n + 1);
                     if (total_kv_pages > 0 && gpu_active_n > 0 &&
-                        (used_pages + front->required_pages) > total_kv_pages) {
-                        break; // Wait for KV headroom to free up
+                        (eff_kv_pages <= 0 || (used_pages + front->required_pages) > eff_kv_pages)) {
+                        break; // Wait for elastic KV + slab VRAM headroom to free up
                     }
                     next_ticket = std::move(queue_.front());
                     queue_.pop_front();
@@ -2389,8 +2413,16 @@ private:
                 const int needed_pages = (sl.cur_pos + page_tokens) / page_tokens;
                 if (needed_pages > sl.pages_leased) {
                     const int delta = needed_pages - sl.pages_leased;
+                    int cur_gpu_active = 0;
+                    for (int sidx = 0; sidx < kMaxBatchSlots; ++sidx) {
+                        if (slots_->slots[static_cast<size_t>(sidx)].occupied &&
+                            slot_rt_[static_cast<size_t>(sidx)].gpu_active) {
+                            ++cur_gpu_active;
+                        }
+                    }
+                    const int eff_kv_pages = effective_kv_pages_for_slots(caps, cur_gpu_active);
                     if (caps.total_kv_pages <= 0 ||
-                        (sum_active_leased_pages() + delta) <= caps.total_kv_pages) {
+                        (sum_active_leased_pages() + delta) <= eff_kv_pages) {
                         sl.pages_leased += delta;
                     } else {
                         // Pool is full: find the newest active decoding slot and finish it gracefully.
@@ -2417,7 +2449,8 @@ private:
                             finished_eos  = false;
                         } else {
                             finish_slot_gracefully(runner, victim_sid, "length", step_end_us);
-                            if ((sum_active_leased_pages() + delta) <= caps.total_kv_pages) {
+                            const int post_eff_pages = effective_kv_pages_for_slots(caps, (std::max)(1, cur_gpu_active - 1));
+                            if ((sum_active_leased_pages() + delta) <= post_eff_pages) {
                                 sl.pages_leased += delta;
                             } else {
                                 push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);

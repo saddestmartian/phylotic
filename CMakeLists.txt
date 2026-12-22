@@ -622,6 +622,8 @@ if(PHYLOTIC_BUILD_TESTS)
     if(_scope_nano)
         phylotic_add_cuda_test(test_phase2_exl3_mul1 tests/test_phase2_exl3_mul1.cu outer nano)
         phylotic_add_cuda_test(test_phase2_nemochonk_ops tests/test_phase2_nemochonk_ops.cu outer nano)
+        phylotic_add_cuda_test(test_nemochonk_batch_parity tests/test_nemochonk_batch_parity.cu inner nano)
+        target_sources(test_nemochonk_batch_parity PRIVATE src/runners/nemochonk_batch_kernels.cu)
     endif()
 
     if(_scope_flash_next)
@@ -757,6 +759,16 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(phylotic_smoke_nemochonk_mini_gpu PROPERTIES
             FIXTURES_REQUIRED mini_nemochonk_jane_fixture
+            LABELS "inner;nano;gpu"
+            RUN_SERIAL TRUE
+        )
+
+        add_test(NAME py_nemochonk_batch_e2e
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nemochonk_batch_e2e.py"
+                --server $<TARGET_FILE:phylotic-server>
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_nemochonk_batch_e2e PROPERTIES
             LABELS "inner;nano;gpu"
             RUN_SERIAL TRUE
         )
