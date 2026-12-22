@@ -1,0 +1,156 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 24,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "ninja-release",
+      "displayName": "Ninja Release (All Runners + Single-Pass PTXAS/SASS Gate + Tests)",
+      "description": "Full release Ninja build with real .d depfiles, auto sccache, and single-pass PTXAS/SASS capture",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/ninja-release",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CUDA_ARCH": "120a",
+        "PHYLOTIC_USE_SCCACHE": "AUTO",
+        "PHYLOTIC_BUILD_ONLY": "all",
+        "PHYLOTIC_TEST_SCOPE": "all",
+        "PHYLOTIC_BUILD_TESTS": "ON",
+        "PHYLOTIC_PTXAS_GATE": "ON"
+      }
+    },
+    {
+      "name": "ninja-muse",
+      "displayName": "Ninja Inner-Loop: Muse-Glimmer Only",
+      "inherits": "ninja-release",
+      "binaryDir": "${sourceDir}/build/ninja-muse",
+      "cacheVariables": {
+        "PHYLOTIC_BUILD_ONLY": "muse",
+        "PHYLOTIC_TEST_SCOPE": "muse"
+      }
+    },
+    {
+      "name": "ninja-qwen4",
+      "displayName": "Ninja Inner-Loop: Qwen4 Only",
+      "inherits": "ninja-release",
+      "binaryDir": "${sourceDir}/build/ninja-qwen4",
+      "cacheVariables": {
+        "PHYLOTIC_BUILD_ONLY": "qwen4",
+        "PHYLOTIC_TEST_SCOPE": "qwen4"
+      }
+    },
+    {
+      "name": "ninja-nano",
+      "displayName": "Ninja Inner-Loop: Mistral-5-Nano Only",
+      "inherits": "ninja-release",
+      "binaryDir": "${sourceDir}/build/ninja-nano",
+      "cacheVariables": {
+        "PHYLOTIC_BUILD_ONLY": "nano",
+        "PHYLOTIC_TEST_SCOPE": "nano"
+      }
+    },
+    {
+      "name": "ninja-flash-next",
+      "displayName": "Ninja Inner-Loop: Flash-Next Only",
+      "inherits": "ninja-release",
+      "binaryDir": "${sourceDir}/build/ninja-flash-next",
+      "cacheVariables": {
+        "PHYLOTIC_BUILD_ONLY": "flash_next",
+        "PHYLOTIC_TEST_SCOPE": "flash_next"
+      }
+    },
+    {
+      "name": "ninja-core",
+      "displayName": "Ninja Inner-Loop: Core CPU/Contract Tests Only",
+      "inherits": "ninja-release",
+      "binaryDir": "${sourceDir}/build/ninja-core",
+      "cacheVariables": {
+        "PHYLOTIC_BUILD_ONLY": "muse",
+        "PHYLOTIC_TEST_SCOPE": "core",
+        "PHYLOTIC_PTXAS_GATE": "OFF"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "ninja-release",
+      "configurePreset": "ninja-release"
+    },
+    {
+      "name": "ninja-release-inner",
+      "configurePreset": "ninja-release",
+      "targets": ["phylotic-inner"]
+    },
+    {
+      "name": "ninja-muse",
+      "configurePreset": "ninja-muse"
+    },
+    {
+      "name": "ninja-muse-inner",
+      "configurePreset": "ninja-muse",
+      "targets": ["phylotic-inner"]
+    },
+    {
+      "name": "ninja-qwen4-inner",
+      "configurePreset": "ninja-qwen4",
+      "targets": ["phylotic-inner"]
+    },
+    {
+      "name": "ninja-nano-inner",
+      "configurePreset": "ninja-nano",
+      "targets": ["phylotic-inner"]
+    },
+    {
+      "name": "ninja-flash-next-inner",
+      "configurePreset": "ninja-flash-next",
+      "targets": ["phylotic-inner"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "inner",
+      "configurePreset": "ninja-release",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^inner$" } }
+    },
+    {
+      "name": "outer",
+      "configurePreset": "ninja-release",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^outer$" } }
+    },
+    {
+      "name": "inner-muse",
+      "configurePreset": "ninja-muse",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^inner$" } }
+    },
+    {
+      "name": "inner-qwen4",
+      "configurePreset": "ninja-qwen4",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^inner$" } }
+    },
+    {
+      "name": "inner-nano",
+      "configurePreset": "ninja-nano",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^inner$" } }
+    },
+    {
+      "name": "inner-flash-next",
+      "configurePreset": "ninja-flash-next",
+      "execution": { "jobs": 4 },
+      "output": { "outputOnFailure": true },
+      "filter": { "include": { "label": "^inner$" } }
+    }
+  ]
+}

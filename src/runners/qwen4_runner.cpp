@@ -1,18 +1,15 @@
-// Qwen4-Exp Blackwell CUDA Runner (`qwen4_runner.cu`, sm_120a, -rdc=false)
+// Qwen4-Exp Blackwell CUDA Runner (`qwen4_runner.cpp`, thin host TU; kernels & engine backend in `qwen4_backend.cu`)
 // Houses OptcEngine, DMTP/V3-AR/SoloSpec/Stage3 drafters, SessionSam, W-1v2 WHILE decode chain,
 // W-6 host pipeline, deferred graph warmup, and all CUDA runtime calls behind `IModelRunner`.
 
+#include "qwen4_backend.hpp"
+#include "optc/arena.hpp"
 #include "optc/chat_template.hpp"
-#include "optc/drafter.hpp"
-#include "optc/drafter_v3_ar.hpp"
-#include "optc/drafter_dmtp.hpp"
-#include "optc/dmtp_tree.hpp"
 #include "optc/json_mini.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
-#include "optc/nemochonk_fast_loader.hpp"
 #include "optc/runner_factory.hpp"
-#include "optc/solospec_m3.hpp"
+#include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
 
 #include <algorithm>
@@ -31,8 +28,39 @@
 #include <unordered_map>
 #include <vector>
 
+#ifndef OPTC_CPU_PAUSE
+#if defined(_MSC_VER) || defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define OPTC_CPU_PAUSE() _mm_pause()
+#else
+#define OPTC_CPU_PAUSE() ((void)0)
+#endif
+#endif
+
 namespace optc {
 namespace {
+
+using namespace ::optc::q4;
+using OptcEngine           = q4::EngineProxy;
+using Stage3Drafter        = q4::Stage3DrafterProxy;
+using RollingKvArDrafterV3 = q4::DrafterV3Proxy;
+using OptcDmtpDrafter      = q4::DmtpDrafterProxy;
+using SoloSpecM3Adapter    = q4::SoloSpecProxy;
+using HostPleStore         = q4::HostPleStoreBox;
+
+namespace dmtp {
+using namespace ::optc::q4;
+using DmtpStateSnapshot = q4::DmtpStateSnapshotBox;
+}
+namespace v3 {
+static constexpr int kMaxFastChainDepth = q4::kMaxFastChainDepth;
+static constexpr int kMaxGraphedIngest  = q4::kV3MaxGraphedIngest;
+inline const char* linear_fmt_name(q4::V3LinearFmt f) noexcept { return q4::v3_linear_fmt_name(f); }
+}
+namespace kernels {
+using namespace ::optc::q4;
+}
+
 
 struct StopStringFilter {
     const std::vector<std::string>* stops = nullptr;
@@ -485,6 +513,7 @@ static inline int choose_dmtp_spec_width_local(
         dmtp_spec_conf_greedy_mode());
 }
 
+
 struct DmtpPrefixEntry {
     std::vector<int32_t> token_ids;
     dmtp::DmtpStateSnapshot snap;
@@ -500,15 +529,6 @@ struct InplaceDmtpPrefixEntry {
     std::shared_ptr<DmtpPrefixEntry> entry;
 };
 
-struct DmtpStepInPacked {
-    int32_t mtp_toks[dmtp::kDmtpMaxBlock]{}; // [0] = anchor_tok, [1..B-1] = pending intermediate next_toks (Wave G2b!)
-    int32_t mtp_pos[dmtp::kDmtpMaxBlock]{};  // [0] = pos_mtp,    [1..B-1] = pending intermediate rel positions
-    int32_t pos0 = 0;
-    int32_t valid_taps = 0;
-    int32_t valid_mtp = 0;   // 0..B-1 valid pending MTP rows to ingest in-graph
-    uint32_t seq = 0;
-    dmtp::DmtpSamplingConfig cfg{};
-};
 
 struct DmtpStepIo {
     int H = 0;
@@ -743,134 +763,6 @@ static TreeVerifyPlan build_solospec_reset_tree16(int32_t root_tok, int32_t mask
     return TreeVerifyPlan::from_topology(t, p);
 }
 
-// ============================================================================
-// Wave 6B: Exact Lossless Sampled Speculative Verification (`t > 0`)
-//   - Zero-copy Stage-2 GPU Top-K + Temperature + Top-P Nucleus extractor
-//     reusing OptcEngine's already-computed Stage-1 [T, 256, K_top] scratch
-//     (< 15 us, <= 10.25 KiB mapped host output, ZERO full [T, 248K] D2H copy!)
-//   - Counter-based Philox4x32-10 53-bit Uniform[0, 1) PRNG keyed by req.seed
-//   - 100% mathematically exact lossless Leviathan / sequential residual
-//     verification for BOTH flat SessionSam chains and deterministic Tree-16!
-// ============================================================================
-static constexpr int kMaxSampledSpecRows = 64;
-
-using optc::kernels::TargetTopKDist;
-
-__global__ void extract_target_topk_probs_stage2_kernel(
-    const float*    __restrict__ blk_val, // [T, 256, K_top] from sample_top20_stage1
-    const int32_t*  __restrict__ blk_idx, // [T, 256, K_top]
-    TargetTopKDist* __restrict__ out_dist,// [T] mapped pinned host or device buffer
-    int V,
-    int K_top,
-    float temperature,
-    float top_p,
-    float min_p = 0.0f
-) {
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x; // 0..255 (1 thread per Stage-1 block)
-    const size_t my_base = (static_cast<size_t>(t) * 256 + tid) * K_top;
-
-    int ptr = 0;
-    float cur_v = blk_val[my_base];
-    int32_t cur_i = blk_idx[my_base];
-
-    __shared__ float sh_v[8];
-    __shared__ int32_t sh_i[8];
-    __shared__ int32_t sh_b[8];
-    __shared__ int32_t sh_win_b;
-    __shared__ float sh_top_v[kernels::kMaxGumbelTopK];
-    __shared__ int32_t sh_top_i[kernels::kMaxGumbelTopK];
-    __shared__ float sh_w[kernels::kMaxGumbelTopK];
-
-    for (int k = 0; k < K_top; ++k) {
-        float bv = cur_v;
-        int32_t bi = cur_i;
-        int32_t bb = tid;
-        for (int o = 16; o > 0; o >>= 1) {
-            float ov = __shfl_down_sync(0xffffffffu, bv, o);
-            int32_t oi = __shfl_down_sync(0xffffffffu, bi, o);
-            int32_t ob = __shfl_down_sync(0xffffffffu, bb, o);
-            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bb = ob; }
-        }
-        if ((tid & 31) == 0) { sh_v[tid >> 5] = bv; sh_i[tid >> 5] = bi; sh_b[tid >> 5] = bb; }
-        __syncthreads();
-        if (tid < 32) {
-            float v = (tid < 8) ? sh_v[tid] : -1e30f;
-            int32_t idx = (tid < 8) ? sh_i[tid] : 0x7fffffff;
-            int32_t blk = (tid < 8) ? sh_b[tid] : 0;
-            for (int o = 4; o > 0; o >>= 1) {
-                float ov = __shfl_down_sync(0xffffffffu, v, o);
-                int32_t oi = __shfl_down_sync(0xffffffffu, idx, o);
-                int32_t ob = __shfl_down_sync(0xffffffffu, blk, o);
-                if (ov > v || (ov == v && oi < idx)) { v = ov; idx = oi; blk = ob; }
-            }
-            if (tid == 0) {
-                sh_top_v[k] = v;
-                sh_top_i[k] = idx;
-                sh_win_b = blk;
-            }
-        }
-        __syncthreads();
-        if (k + 1 < K_top && tid == sh_win_b) {
-            ++ptr;
-            if (ptr < K_top) {
-                cur_v = blk_val[my_base + ptr];
-                cur_i = blk_idx[my_base + ptr];
-            } else {
-                cur_v = -1e30f;
-                cur_i = 0x7fffffff;
-            }
-        }
-    }
-
-    if (tid == 0) {
-        TargetTopKDist* dst = out_dist + t;
-        int n_valid = 0;
-        while (n_valid < K_top && sh_top_i[n_valid] >= 0 && sh_top_i[n_valid] < V) {
-            ++n_valid;
-        }
-        if (n_valid <= 0) {
-            dst->count = 1;
-            dst->tok_ids[0] = 0;
-            dst->probs[0] = 1.0f;
-            return;
-        }
-        if (temperature <= 0.0f || n_valid == 1) {
-            dst->count = 1;
-            dst->tok_ids[0] = sh_top_i[0];
-            dst->probs[0] = 1.0f;
-            return;
-        }
-        const float inv_t = 1.0f / temperature;
-        const float v0 = sh_top_v[0];
-        float sum_p = 0.0f;
-        for (int k = 0; k < n_valid; ++k) {
-            const float wk = expf((sh_top_v[k] - v0) * inv_t);
-            sh_w[k] = wk;
-            sum_p += wk;
-        }
-        const float p_thresh = top_p * sum_p;
-        const float minp_thresh = (min_p > 0.0f && min_p < 1.0f) ? (min_p * sh_w[0]) : 0.0f;
-        float cum = 0.0f;
-        int M = 0;
-        double norm_sum = 0.0;
-        for (int k = 0; k < n_valid; ++k) {
-            if (k > 0 && minp_thresh > 0.0f && sh_w[k] < minp_thresh) break;
-            if (k > 0 && top_p < 1.0f && cum >= p_thresh) break;
-            cum += sh_w[k];
-            norm_sum += static_cast<double>(sh_w[k]);
-            dst->tok_ids[k] = sh_top_i[k];
-            ++M;
-        }
-        const double inv_norm = (norm_sum > 0.0) ? (1.0 / norm_sum) : 0.0;
-        for (int k = 0; k < M; ++k) {
-            dst->probs[k] = (norm_sum > 0.0)
-                ? static_cast<float>(static_cast<double>(sh_w[k]) * inv_norm)
-                : ((k == 0) ? 1.0f : 0.0f);
-        }
-        dst->count = M;
-    }
-}
 
 struct MappedTopKDistBuf {
     TargetTopKDist* h_mapped = nullptr;
@@ -910,10 +802,10 @@ struct MappedTopKDistBuf {
         const int K_top = std::max(1, std::min(eng.sample_top_k, kernels::kMaxGumbelTopK));
         const float eff_mp = (min_p >= 0.0f) ? min_p : eng.sample_min_p;
         TargetTopKDist* dst_dev = (d_mapped != nullptr) ? d_mapped : d_fallback;
-        extract_target_topk_probs_stage2_kernel<<<T, 256, 0, eng.st_main>>>(
+        q4::launch_extract_target_topk_probs_stage2(
             eng.rt.scratch.argmax_blk_val,
             eng.rt.scratch.argmax_blk_idx,
-            dst_dev, V, K_top, temperature, top_p, eff_mp);
+            dst_dev, T, V, K_top, temperature, top_p, eff_mp, eng.st_main);
         if (d_mapped != nullptr) {
             OPTC_CK(cudaStreamSynchronize(eng.st_main));
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -927,41 +819,6 @@ struct MappedTopKDistBuf {
     }
 };
 
-// Reproducible counter-based Philox4x32-10 PRNG producing 53-bit Uniform[0, 1) doubles
-struct SampledSpecRng {
-    uint64_t seed = 0;
-    uint64_t stream_id = 0;
-    uint64_t counter = 0;
-
-    SampledSpecRng(uint64_t s, uint64_t sid = 0x576176653642ULL) : seed(s), stream_id(sid), counter(0) {}
-
-    double next_uniform() noexcept {
-        uint32_t c0 = static_cast<uint32_t>(counter);
-        uint32_t c1 = static_cast<uint32_t>(counter >> 32);
-        uint32_t c2 = static_cast<uint32_t>(stream_id);
-        uint32_t c3 = static_cast<uint32_t>(stream_id >> 32);
-        uint32_t k0 = static_cast<uint32_t>(seed);
-        uint32_t k1 = static_cast<uint32_t>(seed >> 32);
-        ++counter;
-        for (int r = 0; r < 10; ++r) {
-            uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
-            uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
-            uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
-            uint32_t lo0 = static_cast<uint32_t>(p0);
-            uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
-            uint32_t lo1 = static_cast<uint32_t>(p1);
-            c0 = hi1 ^ c1 ^ k0;
-            c1 = lo1;
-            c2 = hi0 ^ c3 ^ k1;
-            c3 = lo0;
-            k0 += 0x9E3779B9u;
-            k1 += 0xBB67AE85u;
-        }
-        // 53 independent uniform bits in [0, 2^53 - 1] -> exact double in [0.0, 1.0)
-        const uint64_t bits53 = (static_cast<uint64_t>(c0) << 21) | (static_cast<uint64_t>(c1) >> 11);
-        return static_cast<double>(bits53) * (1.0 / 9007199254740992.0);
-    }
-};
 
 static inline int32_t sample_categorical_topk(const TargetTopKDist& dist, SampledSpecRng& rng) noexcept {
     if (dist.count <= 1) return dist.tok_ids[0];
@@ -1228,417 +1085,7 @@ static inline TreeVerifyResult verify_tree_sampled_deterministic(
     return res;
 }
 
-// ============================================================================
-// Wave Z5 (VSM #3): In-Graph `dmtp_spec_while_graph` + Full `Commit || Draft` Fork
-//   - Eliminates per-round CPU/WDDM gaps (`-160..210 us/r`) while preserving:
-//       * 100% exact Greedy (`T=0`) AND exact `TVD=0` Leviathan Sampled (`T>0, min_p`) parity
-//       * Layer-0 overlapped DF11 PLE handshake via mapped `ple_req_seq` / `ple_ready_seq`
-//       * Live host SSE token flush & live SessionSam probe (`host_cancel = 1` on SAM hit!)
-//   - 0 B local memory / 0 B stack / 0 B spills / 0 [R+UR] across all helper kernels!
-// ============================================================================
-static constexpr int kDmtpSpecWhileMaxRounds = 32;
 
-struct alignas(64) DmtpSpecWhileRoundRec {
-    int32_t committed_toks[dmtp::kDmtpMaxBlock];
-    int32_t input_toks[dmtp::kDmtpMaxBlock];
-    int32_t n_acc;
-    int32_t n_commit;
-    int32_t next_anchor;
-    int32_t next_pos;
-    int32_t hit_eos;
-    int32_t n_commit_ready;
-};
-
-struct alignas(64) DmtpSpecWhileMappedIO {
-    alignas(64) uint64_t ple_req_seq;
-    alignas(64) int32_t  ple_req_toks[dmtp::kDmtpMaxBlock];
-    alignas(64) int32_t  ple_req_round_idx;
-    alignas(64) uint64_t ple_ready_seq;
-    alignas(64) int32_t  host_cancel;
-    alignas(64) uint32_t rounds_executed;
-    alignas(64) int32_t  final_cur_pos;
-    alignas(64) int32_t  final_rel_pos0;
-    alignas(64) int32_t  final_anchor;
-    alignas(64) uint32_t final_dmtp_rng_seq;
-    alignas(64) uint64_t final_spec_rng_counter;
-    alignas(64) DmtpSpecWhileRoundRec rounds[kDmtpSpecWhileMaxRounds];
-};
-
-struct alignas(64) DmtpSpecWhileCtrlDevice {
-    int32_t  cur_pos;
-    int32_t  rel_pos0;
-    int32_t  anchor;
-    int32_t  rem_tokens;
-    int32_t  max_rounds;
-    int32_t  round_idx;
-    int32_t  max_seq_cap;
-    int32_t  dmtp_max_ctx;
-    int32_t  eos0;
-    int32_t  eos1;
-    int32_t  V;
-    int32_t  n_commit;
-    int32_t  commit_pos_end;
-    int32_t  commit_valid_len;
-    uint64_t ple_target_seq;
-    uint64_t spec_rng_seed;
-    uint64_t spec_rng_stream_id;
-    uint64_t spec_rng_counter;
-};
-
-__device__ __forceinline__ void dmtp_while_store_release_sys_u64(uint64_t* ptr, uint64_t val) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(ptr), "l"(val) : "memory");
-#else
-    __threadfence_system();
-    *reinterpret_cast<volatile uint64_t*>(ptr) = val;
-#endif
-}
-
-__device__ __forceinline__ int32_t dmtp_while_load_acquire_sys_s32(const int32_t* ptr) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    int32_t val = 0;
-    asm volatile("ld.acquire.sys.global.s32 %0, [%1];" : "=r"(val) : "l"(ptr) : "memory");
-    return val;
-#else
-    const int32_t val = *reinterpret_cast<const volatile int32_t*>(ptr);
-    __threadfence_system();
-    return val;
-#endif
-}
-
-__device__ __forceinline__ double dmtp_while_philox_next_uniform(
-    uint64_t seed, uint64_t stream_id, uint64_t& counter
-) {
-    uint32_t c0 = static_cast<uint32_t>(counter);
-    uint32_t c1 = static_cast<uint32_t>(counter >> 32);
-    uint32_t c2 = static_cast<uint32_t>(stream_id);
-    uint32_t c3 = static_cast<uint32_t>(stream_id >> 32);
-    uint32_t k0 = static_cast<uint32_t>(seed);
-    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
-    ++counter;
-    #pragma unroll
-    for (int r = 0; r < 10; ++r) {
-        const uint64_t p0 = static_cast<uint64_t>(0xD2511F53u) * c0;
-        const uint64_t p1 = static_cast<uint64_t>(0xCD9E8D57u) * c2;
-        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
-        const uint32_t lo0 = static_cast<uint32_t>(p0);
-        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
-        const uint32_t lo1 = static_cast<uint32_t>(p1);
-        c0 = hi1 ^ c1 ^ k0;
-        c1 = lo1;
-        c2 = hi0 ^ c3 ^ k1;
-        c3 = lo0;
-        k0 += 0x9E3779B9u;
-        k1 += 0xBB67AE85u;
-    }
-    const uint64_t bits53 = (static_cast<uint64_t>(c0) << 21) | (static_cast<uint64_t>(c1) >> 11);
-    return static_cast<double>(bits53) * (1.0 / 9007199254740992.0);
-}
-
-static __global__ void dmtp_spec_while_init_kernel(
-    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
-    kernels::SampleParamsDevice* __restrict__ d_sp,
-    DmtpStepInPacked* __restrict__ d_step_in,
-    const DmtpStepInPacked* __restrict__ d_step_in_mapped,
-    DmtpSpecWhileCtrlDevice init_ctrl,
-    kernels::SampleParamsDevice init_sp
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    *ctrl = init_ctrl;
-    *d_sp = init_sp;
-    *d_step_in = *d_step_in_mapped;
-}
-
-template <int T_WHILE>
-static __global__ void dmtp_spec_while_prep_verify_kernel(
-    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
-    const int32_t* __restrict__ d_drafts_out,
-    int32_t* __restrict__ d_tok_in,
-    int32_t* __restrict__ d_pos_ids,
-    DmtpSpecWhileMappedIO* __restrict__ io_mapped,
-    int publish_ple_req
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    const int32_t V = ctrl->V;
-    const int32_t pos0 = ctrl->cur_pos;
-    const int32_t anc = ctrl->anchor;
-    d_tok_in[0] = anc;
-    d_pos_ids[0] = pos0;
-    if (publish_ple_req) {
-        io_mapped->ple_req_toks[0] = anc;
-    }
-    #pragma unroll
-    for (int k = 0; k < T_WHILE - 1; ++k) {
-        int32_t dt = d_drafts_out[k];
-        if (dt < 0 || dt >= V) dt = 0;
-        d_tok_in[1 + k] = dt;
-        d_pos_ids[1 + k] = pos0 + 1 + k;
-        if (publish_ple_req) {
-            io_mapped->ple_req_toks[1 + k] = dt;
-        }
-    }
-    if (publish_ple_req) {
-        const uint64_t next_seq = ctrl->ple_target_seq + 1ULL;
-        ctrl->ple_target_seq = next_seq;
-        io_mapped->ple_req_round_idx = ctrl->round_idx;
-        dmtp_while_store_release_sys_u64(&io_mapped->ple_req_seq, next_seq);
-    }
-}
-
-#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-template <int T_WHILE, bool IS_SAMPLED>
-static __global__ void dmtp_spec_while_verify_epilogue_kernel(
-    DmtpSpecWhileCtrlDevice* __restrict__ ctrl,
-    const int32_t* __restrict__ d_tok_in,
-    const int32_t* __restrict__ d_target_out,
-    const TargetTopKDist* __restrict__ d_target_dists,
-    const dmtp::DmtpDraftDist* __restrict__ d_draft_dists,
-    DmtpStepInPacked* __restrict__ d_step_in,
-    DmtpSpecWhileMappedIO* __restrict__ io_mapped,
-    cudaGraphConditionalHandle while_h,
-    cudaGraphConditionalHandle if_draft_h
-) {
-    if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    __shared__ double sh_res_w[kernels::kMaxGumbelTopK];
-    __shared__ int32_t sh_committed[T_WHILE];
-
-    const int K = T_WHILE - 1;
-    int n_acc = 0;
-    int32_t bonus_tok = 0;
-
-    if constexpr (!IS_SAMPLED) {
-        for (int i = 0; i < K; ++i) {
-            const int32_t pred = d_target_out[i];
-            if (pred == d_tok_in[1 + i]) {
-                ++n_acc;
-            } else {
-                bonus_tok = pred;
-                break;
-            }
-        }
-        if (n_acc == K) {
-            bonus_tok = d_target_out[K];
-        }
-    } else {
-        uint64_t rng_ctr = ctrl->spec_rng_counter;
-        const uint64_t rng_seed = ctrl->spec_rng_seed;
-        const uint64_t rng_sid  = ctrl->spec_rng_stream_id;
-        bool rejected = false;
-        for (int i = 0; i < K; ++i) {
-            const TargetTopKDist& dist = d_target_dists[i];
-            const int32_t x = d_tok_in[1 + i];
-            double p_x = 0.0;
-            for (int k = 0; k < dist.count; ++k) {
-                if (dist.tok_ids[k] == x) {
-                    p_x = static_cast<double>(dist.probs[k]);
-                    break;
-                }
-            }
-            const bool has_q = (d_draft_dists != nullptr && d_draft_dists[i].n > 0);
-            double q_x = 0.0;
-            if (!has_q) {
-                q_x = 1.0;
-            } else {
-                for (int c = 0; c < d_draft_dists[i].n; ++c) {
-                    if (d_draft_dists[i].ids[c] == x) q_x += static_cast<double>(d_draft_dists[i].probs[c]);
-                }
-            }
-            const double alpha = (q_x > 0.0) ? ((p_x / q_x < 1.0) ? (p_x / q_x) : 1.0) : ((p_x > 0.0) ? 1.0 : 0.0);
-            const double u = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr);
-            if (alpha >= 1.0 - 1e-7 || (alpha > 0.0 && u < alpha)) {
-                ++n_acc;
-                continue;
-            }
-            double res_sum = 0.0;
-            for (int k = 0; k < dist.count; ++k) {
-                const int32_t tok = dist.tok_ids[k];
-                const double pv = static_cast<double>(dist.probs[k]);
-                double qv = 0.0;
-                if (!has_q) {
-                    qv = (tok == x) ? 1.0 : 0.0;
-                } else {
-                    for (int c = 0; c < d_draft_dists[i].n; ++c) {
-                        if (d_draft_dists[i].ids[c] == tok) qv += static_cast<double>(d_draft_dists[i].probs[c]);
-                    }
-                }
-                const double diff = (pv > qv) ? (pv - qv) : 0.0;
-                sh_res_w[k] = diff;
-                res_sum += diff;
-            }
-            int32_t chosen = -1;
-            if (res_sum <= 1e-12) {
-                double sum = 0.0;
-                for (int k = 0; k < dist.count; ++k) sum += static_cast<double>(dist.probs[k]);
-                if (sum <= 0.0 || dist.count <= 1) {
-                    chosen = dist.tok_ids[0];
-                } else {
-                    const double u_cat = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * sum;
-                    double acc = 0.0;
-                    chosen = dist.tok_ids[dist.count - 1];
-                    for (int k = 0; k < dist.count; ++k) {
-                        acc += static_cast<double>(dist.probs[k]);
-                        if (u_cat < acc) { chosen = dist.tok_ids[k]; break; }
-                    }
-                }
-            } else {
-                const double u_rep = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * res_sum;
-                double acc = 0.0;
-                int32_t last_valid = dist.tok_ids[0];
-                for (int k = 0; k < dist.count; ++k) {
-                    if (!(sh_res_w[k] > 0.0)) continue;
-                    last_valid = dist.tok_ids[k];
-                    acc += sh_res_w[k];
-                    if (u_rep < acc) { chosen = dist.tok_ids[k]; break; }
-                }
-                if (chosen < 0) chosen = last_valid;
-            }
-            bonus_tok = chosen;
-            rejected = true;
-            break;
-        }
-        if (!rejected) {
-            const TargetTopKDist& dist = d_target_dists[K];
-            double sum = 0.0;
-            for (int k = 0; k < dist.count; ++k) sum += static_cast<double>(dist.probs[k]);
-            if (sum <= 0.0 || dist.count <= 1) {
-                bonus_tok = dist.tok_ids[0];
-            } else {
-                const double u_cat = dmtp_while_philox_next_uniform(rng_seed, rng_sid, rng_ctr) * sum;
-                double acc = 0.0;
-                bonus_tok = dist.tok_ids[dist.count - 1];
-                for (int k = 0; k < dist.count; ++k) {
-                    acc += static_cast<double>(dist.probs[k]);
-                    if (u_cat < acc) { bonus_tok = dist.tok_ids[k]; break; }
-                }
-            }
-        }
-        ctrl->spec_rng_counter = rng_ctr;
-    }
-
-    const int rem = ctrl->rem_tokens;
-    const int32_t eos0 = ctrl->eos0;
-    const int32_t eos1 = ctrl->eos1;
-    const int32_t V = ctrl->V;
-    int n_commit = 0;
-    int round_acc = 0;
-    int hit_eos = 0;
-    for (int i = 0; i < n_acc && n_commit < rem; ++i) {
-        const int32_t tk = d_tok_in[1 + i];
-        sh_committed[n_commit++] = tk;
-        ++round_acc;
-        if ((eos0 >= 0 && tk == eos0) || (eos1 >= 0 && tk == eos1) || tk < 0 || tk >= V) {
-            hit_eos = 1;
-            break;
-        }
-    }
-    if (!hit_eos && n_commit < rem) {
-        sh_committed[n_commit++] = bonus_tok;
-        if ((eos0 >= 0 && bonus_tok == eos0) || (eos1 >= 0 && bonus_tok == eos1) || bonus_tok < 0 || bonus_tok >= V) {
-            hit_eos = 1;
-        }
-    }
-    if (n_commit <= 0) n_commit = 1;
-
-    const int32_t old_cur_pos = ctrl->cur_pos;
-    const int32_t old_rel_pos0 = ctrl->rel_pos0;
-    const int32_t new_cur_pos = old_cur_pos + n_commit;
-    const int32_t new_rel_pos0 = old_rel_pos0 + n_commit;
-    const int32_t next_anchor = sh_committed[n_commit - 1];
-    const int r = ctrl->round_idx;
-
-    if (r >= 0 && r < kDmtpSpecWhileMaxRounds) {
-        DmtpSpecWhileRoundRec& rec = io_mapped->rounds[r];
-        for (int i = 0; i < n_commit; ++i) {
-            rec.committed_toks[i] = sh_committed[i];
-            rec.input_toks[i]     = d_tok_in[i];
-        }
-        rec.n_acc       = round_acc;
-        rec.n_commit    = n_commit;
-        rec.next_anchor = next_anchor;
-        rec.next_pos    = new_cur_pos;
-        rec.hit_eos     = hit_eos;
-        kernels::optc_store_release_sys_s32(&rec.n_commit_ready, n_commit);
-    }
-
-    ctrl->n_commit         = n_commit;
-    ctrl->commit_pos_end   = new_cur_pos - 1;
-    ctrl->commit_valid_len = new_cur_pos;
-    ctrl->cur_pos          = new_cur_pos;
-    ctrl->rel_pos0         = new_rel_pos0;
-    ctrl->anchor           = next_anchor;
-    ctrl->rem_tokens      -= n_commit;
-    ctrl->round_idx        = r + 1;
-
-    // Prepare next `draft_step` inputs on-device (ZERO host round-trip!)
-    d_step_in->mtp_toks[0] = next_anchor;
-    d_step_in->mtp_pos[0]  = new_rel_pos0 - 1;
-    d_step_in->valid_mtp   = n_commit - 1;
-    for (int i = 0; i < n_commit - 1; ++i) {
-        d_step_in->mtp_toks[1 + i] = d_tok_in[1 + i];
-        d_step_in->mtp_pos[1 + i]  = old_rel_pos0 + i;
-    }
-    d_step_in->pos0       = old_rel_pos0;
-    d_step_in->valid_taps = n_commit;
-    d_step_in->seq       += 1u;
-
-    const int cancelled = dmtp_while_load_acquire_sys_s32(&io_mapped->host_cancel);
-    const bool keep = (!hit_eos)
-                   && (cancelled == 0)
-                   && (ctrl->rem_tokens > 0)
-                   && (ctrl->round_idx < ctrl->max_rounds)
-                   && (new_cur_pos + T_WHILE <= ctrl->max_seq_cap)
-                   && (new_rel_pos0 + T_WHILE <= ctrl->dmtp_max_ctx);
-    if (!keep) {
-        io_mapped->final_cur_pos          = new_cur_pos;
-        io_mapped->final_rel_pos0         = new_rel_pos0;
-        io_mapped->final_anchor           = next_anchor;
-        io_mapped->final_dmtp_rng_seq     = d_step_in->seq;
-        io_mapped->final_spec_rng_counter = ctrl->spec_rng_counter;
-        kernels::optc_store_release_sys_s32(reinterpret_cast<int32_t*>(&io_mapped->rounds_executed), ctrl->round_idx);
-    }
-    cudaGraphSetConditional(while_h, keep ? 1u : 0u);
-    cudaGraphSetConditional(if_draft_h, keep ? 1u : 0u);
-}
-#endif
-
-static __global__ void dmtp_spec_while_copy_taps_and_x_dev_n_kernel(
-    const __nv_bfloat16* __restrict__ src_taps, // [5, T_src, H]
-    __nv_bfloat16* __restrict__ dst_taps,       // [5, B_dst, H]
-    const __nv_bfloat16* __restrict__ src_x,    // [T_src, 4*H]
-    __nv_bfloat16* __restrict__ dst_x_all,      // [B_dst, 4*H]
-    const int32_t* __restrict__ d_n_commit,
-    int T_src,
-    int B_dst,
-    int n_taps,
-    int H
-) {
-    const int n_commit = __ldg(d_n_commit);
-    if (n_commit <= 0 || n_commit > B_dst || n_commit > T_src) return;
-    const int plane = static_cast<int>(blockIdx.y);
-    const int vec_idx = static_cast<int>(blockIdx.x) * static_cast<int>(blockDim.x) + static_cast<int>(threadIdx.x);
-    if (plane < n_taps) {
-        const int vec_H = H >> 3;
-        const int total_vecs = n_commit * vec_H;
-        if (vec_idx >= total_vecs) return;
-        const int row = vec_idx / vec_H;
-        const int c8  = vec_idx - row * vec_H;
-        const uint4* sp = reinterpret_cast<const uint4*>(
-            src_taps + (static_cast<size_t>(plane) * T_src + row) * H);
-        uint4* dp = reinterpret_cast<uint4*>(
-            dst_taps + (static_cast<size_t>(plane) * B_dst + row) * H);
-        dp[c8] = __ldg(sp + c8);
-    } else if (plane == n_taps) {
-        const int vec_4H = (4 * H) >> 3;
-        const int total_vecs = n_commit * vec_4H;
-        if (vec_idx >= total_vecs) return;
-        const int dst_row = vec_idx / vec_4H;
-        const int c8      = vec_idx - dst_row * vec_4H;
-        const int src_row = (dst_row == 0) ? (n_commit - 1) : (dst_row - 1);
-        const uint4* sp = reinterpret_cast<const uint4*>(src_x + static_cast<size_t>(src_row) * (4 * H));
-        uint4* dp = reinterpret_cast<uint4*>(dst_x_all + static_cast<size_t>(dst_row) * (4 * H));
-        dp[c8] = __ldg(sp + c8);
-    }
-}
 
 struct DmtpSpecWhileState {
     DmtpSpecWhileMappedIO*   h_io = nullptr;
@@ -1699,10 +1146,6 @@ struct DmtpSpecWhileState {
         int T_while,
         bool is_sampled
     ) {
-#if !defined(CUDART_VERSION) || (CUDART_VERSION < 12040)
-        (void)eng; (void)drafter; (void)dmtp_io; (void)T_while; (void)is_sampled;
-        return nullptr;
-#else
         if (!initialized || (T_while != 8 && T_while != 16)) return nullptr;
         const bool has_host_ple = (eng.ple.enabled && eng.ple.embed_table == nullptr && eng.host_ple && eng.host_ple->is_loaded());
         if (has_host_ple != ple_wait_captured) {
@@ -1714,202 +1157,20 @@ struct DmtpSpecWhileState {
             : (is_sampled ? exec_b16_sampled : exec_b16_greedy);
         if (slot != nullptr) return slot;
 
-        eng.wait_pending_commit_on(eng.st_main);
-        eng.wait_prefix_d2h_host();
-        OPTC_CK(cudaStreamSynchronize(eng.st_main));
-
-        const int block_override = (T_while == dmtp::kDmtpBlock && drafter.dmtp_block_size > dmtp::kDmtpBlock)
-            ? dmtp::kDmtpBlock : 0;
-        const int H = eng.rt.shape.hidden_size;
-        const int32_t* target_out_ptr = eng.want_mapped_out(T_while) ? eng.d_out_mapped : eng.rt.scratch.out_tokens;
-        const TargetTopKDist* target_dists_ptr = (eng.d_topk_dist_mapped != nullptr) ? eng.d_topk_dist_mapped : eng.d_topk_dist_fallback;
-        const bool greedy_use_tc_argmax = (!is_sampled) && eng.can_use_lmhead_tc(T_while) && eng.use_w5b_lmhead_argmax_only;
-        const int vec_max = std::max(T_while * (H >> 3), T_while * ((4 * H) >> 3));
-        const int copy_blocks = (vec_max + 255) / 256;
-
-        // Wire external mapped PLE wait pointers for `chain_slot == -2` during capture
-        eng.ext_ple_ready_seq_mapped_ = has_host_ple ? &d_io->ple_ready_seq : nullptr;
-        eng.ext_ple_target_seq_       = has_host_ple ? &d_ctrl->ple_target_seq : nullptr;
-
-        cudaGraph_t root_g = nullptr;
-        cudaGraphExec_t exec = nullptr;
-        if (cudaGraphCreate(&root_g, 0) == cudaSuccess) {
-            cudaGraphConditionalHandle while_h = 0;
-            cudaGraphConditionalHandle if_draft_h = 0;
-            if (cudaGraphConditionalHandleCreate(&while_h, root_g, 1u, cudaGraphCondAssignDefault) == cudaSuccess &&
-                cudaGraphConditionalHandleCreate(&if_draft_h, root_g, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
-                const auto idx_handles = eng.create_qsa_idx_cond_handles(root_g, T_while);
-                std::vector<OptcEngine::PendingQsaIdxIfCapture> pending_ifs;
-
-                // 1) Root graph: Round-0 Draft + PrepVerify -> WHILE node
-                cudaGraph_t cap_root = nullptr;
-                OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, root_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
-                drafter.draft_step(
-                    dmtp_io.d_pending_x_4H,
-                    &dmtp_io.d_step_in->mtp_toks[0],
-                    &dmtp_io.d_step_in->mtp_pos[0],
-                    &dmtp_io.d_step_in->pos0,
-                    &dmtp_io.d_step_in->valid_taps,
-                    &dmtp_io.d_step_in->seq,
-                    &dmtp_io.d_step_in->cfg,
-                    dmtp_io.d_drafts_out,
-                    dmtp_io.d_dists_out,
-                    eng.st_main,
-                    dmtp_io.d_prev_taps,
-                    drafter.dmtp_block_size,
-                    &dmtp_io.d_step_in->valid_taps,
-                    dmtp_io.d_pending_x_all,
-                    dmtp_io.d_step_in->mtp_toks,
-                    dmtp_io.d_step_in->mtp_pos,
-                    &dmtp_io.d_step_in->valid_mtp,
-                    nullptr,
-                    block_override,
-                    /*capture_chain2_bridge=*/false,
-                    /*precomputed_tail_spec=*/false);
-                if (T_while == 8) {
-                    dmtp_spec_while_prep_verify_kernel<8><<<1, 1, 0, eng.st_main>>>(
-                        d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
-                } else {
-                    dmtp_spec_while_prep_verify_kernel<16><<<1, 1, 0, eng.st_main>>>(
-                        d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
-                }
-
-                // Append WHILE node directly onto root_g capture dependencies!
-                cudaStreamCaptureStatus cap_st{};
-                cudaGraph_t cap_graph = nullptr;
-                const cudaGraphNode_t* deps = nullptr;
-                const cudaGraphEdgeData* edge_data = nullptr;
-                size_t num_deps = 0;
-                OPTC_CK(cudaStreamGetCaptureInfo(eng.st_main, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
-                cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                cudaGraphNodeParams while_np{};
-                std::memset(&while_np, 0, sizeof(while_np));
-                while_np.type               = cudaGraphNodeTypeConditional;
-                while_np.conditional.handle = while_h;
-                while_np.conditional.type   = cudaGraphCondTypeWhile;
-                while_np.conditional.size   = 1;
-                cudaGraphNode_t while_node = nullptr;
-                OPTC_CK(cudaGraphAddNode(&while_node, cap_graph, deps, edge_data, num_deps, &while_np));
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                OPTC_CK(cudaStreamUpdateCaptureDependencies(
-                    eng.st_main, &while_node, nullptr, 1, cudaStreamSetCaptureDependencies));
-                cudaGraph_t body_g = while_np.conditional.phGraph_out[0];
-                OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_root));
-
-                // 2) WHILE Body: Target Verify -> VerifyEpilogue -> CopyTaps&X -> FORK(Commit on st_commit || If(Draft+PrepVerify) on st_main) -> JOIN
-                cudaGraph_t if_draft_body_g = nullptr;
-                cudaGraph_t cap_body = nullptr;
-                OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
-                eng.enqueue_forward_body(
-                    T_while, false, /*spec_read_only=*/true, /*logits_last_only=*/false,
-                    /*use_dev_sampler=*/!greedy_use_tc_argmax, /*argmax_only=*/greedy_use_tc_argmax,
-                    /*skip_head=*/false, /*extract_dist=*/is_sampled, /*chain_slot=*/-2,
-                    (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs);
-                if (T_while == 8) {
-                    if (is_sampled) {
-                        dmtp_spec_while_verify_epilogue_kernel<8, true><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
-                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
-                    } else {
-                        dmtp_spec_while_verify_epilogue_kernel<8, false><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
-                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
-                    }
-                } else {
-                    if (is_sampled) {
-                        dmtp_spec_while_verify_epilogue_kernel<16, true><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
-                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
-                    } else {
-                        dmtp_spec_while_verify_epilogue_kernel<16, false><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, eng.dTokIn_dec, target_out_ptr, target_dists_ptr, dmtp_io.d_dists_out,
-                            dmtp_io.d_step_in, d_io, while_h, if_draft_h);
-                    }
-                }
-                dmtp_spec_while_copy_taps_and_x_dev_n_kernel<<<dim3(copy_blocks, drafter.dmtp_n_taps + 1), 256, 0, eng.st_main>>>(
-                    eng.tap_buffer_device(), dmtp_io.d_prev_taps,
-                    eng.last_layer_dX(), dmtp_io.d_pending_x_all,
-                    &d_ctrl->n_commit, T_while, drafter.dmtp_block_size, drafter.dmtp_n_taps, H);
-
-                // FULL IN-GRAPH `Commit || Draft` FORK!
-                OPTC_CK(cudaEventRecord(eng.ev_commit_fork, eng.st_main));
-                OPTC_CK(cudaStreamWaitEvent(eng.st_commit, eng.ev_commit_fork, 0));
-                eng.enqueue_commit_spec_state_prefix_dev_n(
-                    &d_ctrl->n_commit, &d_ctrl->commit_pos_end, &d_ctrl->commit_valid_len, T_while, eng.st_commit);
-                OPTC_CK(cudaEventRecord(eng.ev_commit_done, eng.st_commit));
-
-                // Conditional next-round Draft+PrepVerify on st_main (overlaps 100% with st_commit; skipped on final round!)
-                OPTC_CK(cudaStreamGetCaptureInfo(eng.st_main, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
-                saved_mode = cudaStreamCaptureModeRelaxed;
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                cudaGraphNodeParams if_np{};
-                std::memset(&if_np, 0, sizeof(if_np));
-                if_np.type               = cudaGraphNodeTypeConditional;
-                if_np.conditional.handle = if_draft_h;
-                if_np.conditional.type   = cudaGraphCondTypeIf;
-                if_np.conditional.size   = 1;
-                cudaGraphNode_t if_node = nullptr;
-                OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &if_np));
-                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
-                OPTC_CK(cudaStreamUpdateCaptureDependencies(
-                    eng.st_main, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
-                if_draft_body_g = if_np.conditional.phGraph_out[0];
-
-                OPTC_CK(cudaStreamWaitEvent(eng.st_main, eng.ev_commit_done, 0));
-                OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_body));
-
-                // 3) Populate QSA DSA short-ctx If bodies & conditional next-round Draft+PrepVerify body!
-                eng.populate_pending_qsa_idx_ifs(pending_ifs);
-                if (if_draft_body_g != nullptr) {
-                    cudaGraph_t cap_if = nullptr;
-                    OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, if_draft_body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
-                    drafter.draft_step(
-                        dmtp_io.d_pending_x_4H,
-                        &dmtp_io.d_step_in->mtp_toks[0],
-                        &dmtp_io.d_step_in->mtp_pos[0],
-                        &dmtp_io.d_step_in->pos0,
-                        &dmtp_io.d_step_in->valid_taps,
-                        &dmtp_io.d_step_in->seq,
-                        &dmtp_io.d_step_in->cfg,
-                        dmtp_io.d_drafts_out,
-                        dmtp_io.d_dists_out,
-                        eng.st_main,
-                        dmtp_io.d_prev_taps,
-                        drafter.dmtp_block_size,
-                        &dmtp_io.d_step_in->valid_taps,
-                        dmtp_io.d_pending_x_all,
-                        dmtp_io.d_step_in->mtp_toks,
-                        dmtp_io.d_step_in->mtp_pos,
-                        &dmtp_io.d_step_in->valid_mtp,
-                        nullptr,
-                        block_override,
-                        /*capture_chain2_bridge=*/false,
-                        /*precomputed_tail_spec=*/false);
-                    if (T_while == 8) {
-                        dmtp_spec_while_prep_verify_kernel<8><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
-                    } else {
-                        dmtp_spec_while_prep_verify_kernel<16><<<1, 1, 0, eng.st_main>>>(
-                            d_ctrl, dmtp_io.d_drafts_out, eng.dTokIn_dec, eng.dPosIds_dec, d_io, has_host_ple ? 1 : 0);
-                    }
-                    OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_if));
-                }
-
-                if (cudaGraphInstantiate(&exec, root_g, nullptr, nullptr, 0) == cudaSuccess) {
-                    slot = exec;
-                }
-            }
-            cudaGraphDestroy(root_g);
-        }
-
-        eng.ext_ple_ready_seq_mapped_ = nullptr;
-        eng.ext_ple_target_seq_       = nullptr;
-        OPTC_CK(cudaStreamSynchronize(eng.st_main));
+        DmtpSpecWhileGraphArgs args{};
+        args.d_io            = d_io;
+        args.d_ctrl          = d_ctrl;
+        args.d_pending_x_all = dmtp_io.d_pending_x_all;
+        args.d_pending_x_4H  = dmtp_io.d_pending_x_4H;
+        args.d_prev_taps     = dmtp_io.d_prev_taps;
+        args.d_step_in       = dmtp_io.d_step_in;
+        args.d_drafts_out    = dmtp_io.d_drafts_out;
+        args.d_dists_out     = dmtp_io.d_dists_out;
+        slot = q4::build_dmtp_spec_while_graph(eng, drafter, args, T_while, is_sampled);
         return slot;
-#endif
     }
 };
+
 
 class Qwen4Runner final : public IModelRunner {
 public:
@@ -2060,7 +1321,7 @@ public:
             fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
             tgt_contig && drf_contig &&
             (tgt_payload >= (4ULL << 20));
-        fast_boot::OverlappedJaneBootLoader fast_loader;
+        q4::FastBootLoaderBox fast_loader;
         bool fast_loader_streaming = false;
         if (use_z5_fast_boot) {
             std::vector<fast_boot::FastLoadSegment> segs;
@@ -2213,7 +1474,7 @@ public:
 
         auto init_engine_and_load = [&](int try_chunk) {
             const size_t try_arena = compute_arena_bytes_for_chunk(try_chunk);
-            engine = std::make_unique<OptcEngine>(shape, try_arena);
+            engine = OptcEngine::create(shape, try_arena);
             if (cold_kv_enabled) {
                 engine->cold_kv_enabled = true;
                 if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
@@ -2248,7 +1509,7 @@ public:
                 if (!use_z5_fast_boot && optc_env_bool("OPTC_OVERLAP_DRAFTER_LOAD", false)) {
                     engine->on_load_weights_planned = [&]() {
                         reset_dmtp_preload();
-                        drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                        drafter_dmtp = OptcDmtpDrafter::create();
                         OPTC_CK(cudaStreamCreateWithFlags(&dmtp_load_stream, cudaStreamNonBlocking));
                         const __nv_bfloat16* emb_ptr = engine->embed_weight_device();
                         const LmHeadInt6View lm_view = engine->lm_head_int6_view();
@@ -2279,7 +1540,7 @@ public:
                     std::vector<uint8_t*> d_dsts;
                     d_dsts.push_back(d_tgt_base);
                     if (dmtp_fast_rd) {
-                        drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                        drafter_dmtp = OptcDmtpDrafter::create();
                         auto dmtp_slice = drafter_dmtp->prepare_contiguous_load(
                             *dmtp_fast_rd, max_ctx,
                             engine->embed_weight_device(),
@@ -2360,16 +1621,16 @@ public:
         }
 #endif
         if (engine->loop_enabled()) {
-            const auto& lcfg = engine->loop_adapter->config();
-            const double loop_w_mib = engine->loop_adapter->weight_vram_bytes() / (1024.0 * 1024.0);
-            const double loop_s_mib = engine->loop_adapter->scratch_vram_bytes() / (1024.0 * 1024.0);
+            const auto ls = engine->loop_adapter_summary();
+            const double loop_w_mib = ls.weight_vram_bytes / (1024.0 * 1024.0);
+            const double loop_s_mib = ls.scratch_vram_bytes / (1024.0 * 1024.0);
             printf("[OPTC-SERVER] LoopAdapter: dir=%s depth=%d core=[%d..%d) VRAM=%.2f MiB (weights=%.2f + scratch=%.2f, gdn_slots=%zu, qsa_slots=%zu)\n",
-                   engine->loop_adapter->resolved_dir().c_str(),
+                   ls.resolved_dir.c_str(),
                    engine->loop_depth,
-                   lcfg.core_start, lcfg.core_end,
+                   ls.core_start, ls.core_end,
                    loop_w_mib + loop_s_mib, loop_w_mib, loop_s_mib,
-                   engine->gdn_S.size(),
-                   engine->qsa_K_pages.size());
+                   engine->gdn_s_count(),
+                   engine->qsa_k_pages_count());
         }
         printf("[OPTC-SERVER] Wave 8B/10/H Opts: tc_chunk=%d gdn_tsub=%d gdn_ws_T=%d gdn_dv16=%d gdn_st1_fp16=%d skip_head=%d idx_group=%d hc_2t=%d hc_2t_mask=0x%llx hc_2t_dec_only=%d dense_dec_2t=%d dense_bf16_act=%d lsa_idx=%d defect_idx=%d\n",
                tc_chunk,
@@ -2426,11 +1687,11 @@ public:
 
         // Load Wave 8C M3-SoloSpec-MoE adapter if requested (can coexist with V3-AR for `--solospec-mode auto`!)
         if (!solospec_lora_path.empty()) {
-            solospec = std::make_unique<SoloSpecM3Adapter>();
+            solospec = SoloSpecM3Adapter::create();
             solospec->load_optc_lora(solospec_lora_path, engine->rt.shape);
             solospec_use_litetree = solospec_litetree_explicit
-                ? (solospec_litetree_opt && solospec->litetree.loaded && solospec->litetree_gpu.loaded)
-                : (solospec->litetree.loaded && solospec->litetree_gpu.loaded);
+                ? (solospec_litetree_opt && solospec->litetree_loaded() && solospec->litetree_gpu_loaded())
+                : (solospec->litetree_loaded() && solospec->litetree_gpu_loaded());
             if (solospec_litetree_explicit && solospec_litetree_opt && !solospec_use_litetree) {
                 printf("[OPTC-SERVER] Warning: --solospec-litetree requested but checkpoint has no LiteTree head -> using marginal scores\n");
             }
@@ -2473,7 +1734,7 @@ public:
                     auto t_dr1 = std::chrono::steady_clock::now();
                     dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
                 } else {
-                    drafter_dmtp = std::make_unique<OptcDmtpDrafter>();
+                    drafter_dmtp = OptcDmtpDrafter::create();
                     drafter_dmtp->load(
                         drafter_dmtp_path, max_ctx,
                         engine->embed_weight_device(),
@@ -2544,7 +1805,7 @@ public:
                     : (sam_prefix_min_match_explicit ? sam_prefix_min_match : 8);
             }
             if (!drafter_v3_path.empty()) {
-                drafter_v3 = std::make_unique<RollingKvArDrafterV3>();
+                drafter_v3 = RollingKvArDrafterV3::create();
                 drafter_v3->use_gpu_tree = v3_gpu_tree;
                 const int v3_max_evict = std::max(256, std::min(2048, (max_ctx + 255) / 256 + 64));
                 drafter_v3->load_optc(*engine, drafter_v3_path, /*verify=*/true, v3_max_evict);
@@ -2603,7 +1864,7 @@ public:
                         : (sizeof(kDmtpVerifyBucketsB8)  / sizeof(kDmtpVerifyBucketsB8[0]));
                     for (size_t bi = 0; bi < n_bkts; ++bi) {
                         const int tb = bkts[bi];
-                        if (tb <= engine->spec_T_cap && engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
+                        if (tb <= engine->spec_T_cap && !engine->has_spec_verify_graph(tb)) {
                             if (eager_all_graphs || tb <= eager_max_t) {
                                 engine->capture_spec_verify_graph(tb);
                             } else if (std::find(deferred_spec_verify_buckets.begin(),
@@ -2623,7 +1884,7 @@ public:
                     }
                 }
                 if (solospec) {
-                    engine->solospec_adapter        = solospec.get();
+                    engine->set_solospec_adapter(solospec.get());
                     engine->tidar_verifier_reuse    = true;
                     engine->tidar_draft_shared_topk = solospec_shared_topk;
                     if (solospec_mode == "1p_duallane" || solospec_mode == "auto") {
@@ -2634,11 +1895,11 @@ public:
                         engine->capture_tidar_graph(1, solospec_bd, /*sparse_mode=*/false);
                         engine->capture_tidar_graph(1, solospec_bd, /*sparse_mode=*/true);
                     }
-                    engine->solospec_adapter = nullptr;
+                    engine->set_solospec_adapter(nullptr);
                 }
                 auto t_cg1 = std::chrono::steady_clock::now();
                 printf("[OPTC-SERVER] Wave T1 Verify Graphs: eager=%zu deferred=%zu captured in %.1f ms\n",
-                       engine->spec_verify_graphs.size(),
+                       engine->spec_verify_graph_count(),
                        deferred_spec_verify_buckets.size() + deferred_tree_verify_buckets.size(),
                        std::chrono::duration<double, std::milli>(t_cg1 - t_cg0).count());
             }
@@ -2692,7 +1953,7 @@ public:
                 }
                 if (v3_use_archb_chain) {
                     drafter_v3->capture_fast_chain_graph(v3_archb_depth, engine->embed_tokens, engine->st_main, /*has_oov=*/false);
-                    if (drafter_v3->copy_head.enabled) {
+                    if (drafter_v3->copy_head_enabled()) {
                         drafter_v3->capture_fast_chain_graph(v3_archb_depth, engine->embed_tokens, engine->st_main, /*has_oov=*/true);
                     }
                 }
@@ -2755,10 +2016,7 @@ public:
             }
             if (solospec) {
                 int n_qsa_f = 0, n_gdn_f = 0;
-                for (const auto& L : solospec->layers) {
-                    if (L.qsa_fused.enabled) ++n_qsa_f;
-                    if (L.gdn_fused.enabled) ++n_gdn_f;
-                }
+                solospec->fused_layer_counts(n_gdn_f, n_qsa_f);
                 printf("[OPTC-SERVER] SoloSpecM3: %s (r=%d alpha=%.1f scale=%.2f blk=%d B_d=%d projs=%d fused=%dG/%dQ exit_layer=%d bridge_mlp=%d VRAM=%.2f MiB W8C2=%d/%d)\n",
                        solospec_lora_path.c_str(), solospec->lora_rank, solospec->lora_alpha, solospec->lora_scale,
                        solospec->block_size, solospec_bd, solospec->num_loaded_projs, n_gdn_f, n_qsa_f,
@@ -2768,7 +2026,7 @@ public:
                 printf("[OPTC-SERVER] SoloSpecM3 Config: mode=%s min_ctx=%d attn_mode=%d(%s) litetree=%s(loaded=%d) soft_carry=%d shared_topk=%d 2p_tree=%d supertree=%s(D=%d,alpha=%.2f) sam=%s(max_k=%d,min_match=%d) sampled_t_gt_0=%s\n",
                        solospec_mode.c_str(), solospec_min_ctx,
                        solospec_attn_mode, solospec_attn_mode_name(solospec_attn_mode),
-                       solospec_use_litetree ? "ON" : "OFF", solospec->litetree.loaded ? 1 : 0,
+                       solospec_use_litetree ? "ON" : "OFF", solospec->litetree_loaded() ? 1 : 0,
                        solospec_soft_carry ? 1 : 0, solospec_shared_topk, solospec_2p_tree_size,
                        (solospec_supertree && drafter_v3) ? "ON" : "OFF",
                        solospec_supertree_depth, solospec_supertree_alpha,
@@ -2789,7 +2047,7 @@ public:
                    std::chrono::duration<double, std::milli>(tl1 - tl0).count());
 
             if (!drafter_path.empty()) {
-                drafter = std::make_unique<Stage3Drafter>();
+                drafter = Stage3Drafter::create();
                 drafter->load_optc(*engine, drafter_path, true);
                 const int max_verify_T = std::min({engine->spec_T_cap, engine->max_batch_cap, 16});
                 drafter_eff_k = std::min(drafter->k_draft, std::max(1, max_verify_T - 1));
@@ -2960,12 +2218,7 @@ public:
         d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv);
         // P2-3: Wait for any async prefix archive before inspecting host capacities
         engine->wait_prefix_archive_done();
-        for (const auto& kv : engine->prefix_cache) {
-            if (kv.second) {
-                d.leaked_bf16_snapshot_bytes += kv.second->qsa_k_host.capacity() * sizeof(__nv_bfloat16);
-                d.leaked_bf16_snapshot_bytes += kv.second->qsa_v_host.capacity() * sizeof(__nv_bfloat16);
-            }
-        }
+        d.leaked_bf16_snapshot_bytes += engine->leaked_bf16_snapshot_bytes();
         return d;
     }
 
@@ -3012,7 +2265,7 @@ public:
         std::vector<uint32_t> ref_logits_bits(static_cast<size_t>(V), 0u);
         std::vector<uint32_t> cur_logits_bits(static_cast<size_t>(V), 0u);
         const auto& sh = engine->rt.shape;
-        const size_t gdn_s_elems = engine->gdn_S.size()
+        const size_t gdn_s_elems = engine->gdn_s_count()
             * static_cast<size_t>(sh.gdn_v_heads) * sh.gdn_head_dim * sh.gdn_head_dim;
         std::vector<uint32_t> ref_gdn_bits(gdn_s_elems, 0u);
         std::vector<uint32_t> cur_gdn_bits(gdn_s_elems, 0u);
@@ -3024,9 +2277,9 @@ public:
             cur_tokens.reserve(static_cast<size_t>(steps));
             auto cres = engine->run_decode_chain_t1(
                 anchor_tok, steps, /*eos0=*/-1, /*eos1=*/-1,
-                [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
+                [&](int32_t tk) -> optc::q4::ChainStepAction {
                     cur_tokens.push_back(tk);
-                    return optc::OptcEngine::ChainStepAction::CONTINUE;
+                    return optc::q4::ChainStepAction::CONTINUE;
                 });
             OPTC_CK(cudaStreamSynchronize(engine->st_main));
             if (static_cast<int>(cur_tokens.size()) != steps || cres.hit_eos || cres.stopped_by_cb ||
@@ -3096,14 +2349,14 @@ public:
             };
             for (int tb : deferred_spec_verify_buckets) {
                 if (!run_one([&]() {
-                    if (engine->spec_verify_graphs.find(tb) == engine->spec_verify_graphs.end()) {
+                    if (!engine->has_spec_verify_graph(tb)) {
                         engine->capture_spec_verify_graph(tb);
                     }
                 })) return;
             }
             for (int tb : deferred_tree_verify_buckets) {
                 if (!run_one([&]() {
-                    if (engine->tree_verify_graphs.find(tb) == engine->tree_verify_graphs.end()) {
+                    if (!engine->has_tree_verify_graph(tb)) {
                         engine->capture_tree_verify_graph(tb);
                     }
                 })) return;
@@ -3175,10 +2428,10 @@ public:
                                   || (!drafter_v3 && !drafter_dmtp && !solospec && sam_enabled);
 
             // Guard `solospec_adapter` so prefill / SAM / V3-AR / exceptions NEVER observe a dangling adapter pointer
-            engine->solospec_adapter = nullptr;
+            engine->set_solospec_adapter(nullptr);
             struct SoloSpecAdapterGuard {
                 OptcEngine* eng;
-                ~SoloSpecAdapterGuard() { if (eng) eng->solospec_adapter = nullptr; }
+                ~SoloSpecAdapterGuard() { if (eng) eng->set_solospec_adapter(nullptr); }
             } solospec_guard{engine.get()};
 
             engine->sample_temperature       = 0.0f;
@@ -4099,7 +3352,7 @@ public:
             auto inject_think_wrap = [&](int32_t pending_anchor, std::vector<int32_t>& out_ids, bool& client_ok) -> int32_t {
                 wrap_triggered = true;
                 in_think = false;
-                engine->solospec_adapter = nullptr;
+                engine->set_solospec_adapter(nullptr);
                 std::vector<int32_t> inject_seq;
                 inject_seq.reserve((pending_anchor >= 0 ? 1 : 0) + wrap_safe_ids.size());
                 if (pending_anchor >= 0) inject_seq.push_back(pending_anchor);
@@ -4303,8 +3556,8 @@ public:
                     constexpr int B_v = 16;
                     const int B_d = solospec_bd;
                     const int H   = engine->rt.shape.hidden_size;
-                    const int K_lt = solospec->litetree_gpu.loaded ? solospec->litetree_gpu.cfg.top_k : kSoloSpecMaxTopK;
-                    const bool use_gpu_lt = solospec_use_litetree && solospec->litetree_gpu.loaded;
+                    const int K_lt = solospec->litetree_gpu_loaded() ? solospec->litetree_gpu_top_k() : kSoloSpecMaxTopK;
+                    const bool use_gpu_lt = solospec_use_litetree && solospec->litetree_gpu_loaded();
                     const int32_t safe_mask_id = (solospec->mask_token_id >= 0 && solospec->mask_token_id < V)
                         ? solospec->mask_token_id : (V - 1);
                     const int eff_2p_tree = std::max(4, std::min(solospec_2p_tree_size, kTreeVerifyMaxNodes));
@@ -4387,7 +3640,7 @@ public:
                                     for (int i = 0; i < ns; ++i) sam_ver[static_cast<size_t>(1 + i)] = sam_buf[i];
                                     const int T_ver = static_cast<int>(sam_ver.size());
 
-                                    engine->solospec_adapter = nullptr;
+                                    engine->set_solospec_adapter(nullptr);
                                     auto vp = engine->forward_tokens_spec_verify(sam_ver);
                                     ++ss_st.rounds;
                                     ++ss_st.sam_hits;
@@ -4476,7 +3729,7 @@ public:
                             ? (std::max(1 + B_d, eff_2p_tree) + 2)
                             : (std::max(plan.max_depth(), B_d) + 2);
                         if (engine->cur_pos + min_ctx_room > engine->max_seq_cap) {
-                            engine->solospec_adapter = nullptr;
+                            engine->set_solospec_adapter(nullptr);
                             const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
                             ++ss_st.rounds;
                             ++ss_st.t1_tail_rounds;
@@ -4488,13 +3741,13 @@ public:
 
                         if (will_use_solospec_2p) {
                             // 3A) Two-Pass SoloSpec `1A+15D` Fused + `Tree-32` Verify (greedy + exact lossless t > 0!)
-                            engine->solospec_adapter        = solospec.get();
+                            engine->set_solospec_adapter(solospec.get());
                             engine->tidar_verifier_reuse    = true;
                             engine->tidar_draft_shared_topk = solospec_shared_topk;
                             SoloSpecGpuTreeOut tout = engine->forward_solospec_pass_a_to_tree16_fused(
                                 anchor, B_d, use_gpu_lt, K_lt, /*graphed=*/true, /*commit_anchor=*/true,
                                 eff_2p_tree, solospec->mask_token_id);
-                            engine->solospec_adapter = nullptr;
+                            engine->set_solospec_adapter(nullptr);
 
                             const int32_t bonus_a = tout.bonus_a;
                             ++ss_st.emitted;
@@ -4553,7 +3806,7 @@ public:
                             //     - Sampled (t > 0, no penalties): engine.hpp automatically sets greedy_ok=false -> disables W8C2
                             //       draft_f16_topk_tail -> runs full FP32 verifier+draft logits & Stage-1 Top-K (`argmax_blk_val/idx`)
                             //       -> exact lossless TVD=0 verification via `sampled_topk_buf.extract` + `verify_tree_sampled_deterministic`!
-                            engine->solospec_adapter        = solospec.get();
+                            engine->set_solospec_adapter(solospec.get());
                             engine->tidar_verifier_reuse    = true;
                             engine->tidar_draft_shared_topk = solospec_shared_topk;
                             const int in_graph_t16_mode = (!is_sampled_req && !engine->canonical_prefix_invariant && optc_use_w9c_litetree())
@@ -4564,7 +3817,7 @@ public:
                                 (carry_k > 0) ? carry_ids.data() : nullptr,
                                 (carry_k > 0) ? carry_probs.data() : nullptr,
                                 carry_k, /*force_write_logits=*/true, in_graph_t16_mode);
-                            engine->solospec_adapter = nullptr;
+                            engine->set_solospec_adapter(nullptr);
                             ++ss_st.rounds;
                             ++ss_st.neural_rounds;
                             ss_st.drafted += std::max(0, plan.size - 1);
@@ -4670,7 +3923,7 @@ public:
                                             live_rows, committed, B_d, anchor, V, K_lt, use_gpu_lt, 16, engine->st_main);
                                     } else {
                                         if (use_gpu_lt) {
-                                            solospec->litetree_gpu.score_gpu_async(
+                                            solospec->litetree_gpu_score_async(
                                                 solospec->d_topk_ids, solospec->d_topk_lp, solospec->d_topk_none_lp,
                                                 engine->dY + static_cast<size_t>(B_v + 1) * H, engine->embed_tokens,
                                                 live_rows, anchor, V, engine->st_main,
@@ -4722,7 +3975,7 @@ public:
                         }
                     }
 
-                    engine->solospec_adapter = nullptr;
+                    engine->set_solospec_adapter(nullptr);
                     OPTC_CK(cudaStreamSynchronize(engine->st_main));
                     return phase_ids;
                 };
@@ -4927,7 +4180,7 @@ public:
                                     dists = sampled_topk_buf.extract(
                                         *engine, T_ver, req.temperature, req.top_p);
                                 }
-                                auto fres = optc::verify_fast_chain_leviathan_top8(
+                                auto fres = q4::verify_fast_chain_leviathan_top8(
                                     dists, chain_res, k_use, [&]() noexcept { return spec_rng.next_uniform(); });
                                 n_acc = fres.n_accept;
                                 bonus_tok = fres.bonus_token;
@@ -6030,9 +5283,9 @@ public:
                                 }
                                 std::atomic_thread_fence(std::memory_order_release);
 
-                                dmtp_spec_while_init_kernel<<<1, 1, 0, engine->st_main>>>(
+                                q4::launch_dmtp_spec_while_init(
                                     dmtp_spec_while.d_ctrl, engine->dSampleParams, dmtp_io.d_step_in, dmtp_io.d_step_in_mapped,
-                                    init_ctrl, init_sp);
+                                    init_ctrl, init_sp, engine->st_main);
                                 OPTC_CK(cudaGraphLaunch(while_exec, engine->st_main));
                                 (void)cudaStreamQuery(engine->st_main);
 
@@ -6915,7 +6168,7 @@ public:
                             bool need_loop_wrap = false;
                             auto cres = engine->run_decode_chain_t1(
                                 next_tok, chain_steps, eos0, eos1,
-                                [&](int32_t tk) -> optc::OptcEngine::ChainStepAction {
+                                [&](int32_t tk) -> optc::q4::ChainStepAction {
                                     ++st.completion_tokens;
                                     hooks_.emit_tokens(1);
                                     gen_ids.push_back(tk);
@@ -6923,7 +6176,7 @@ public:
                                         std::string piece = tok.decode_token(tk);
                                         if (!cb(piece)) {
                                             client_ok = false;
-                                            return optc::OptcEngine::ChainStepAction::STOP_NOW;
+                                            return optc::q4::ChainStepAction::STOP_NOW;
                                         }
                                     }
                                     check_think_closed(tk);
@@ -6932,9 +6185,9 @@ public:
                                         st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) < max_gen &&
                                         engine->cur_pos + static_cast<int>(wrap_safe_ids.size()) + 2 < engine->max_seq_cap) {
                                         need_loop_wrap = true;
-                                        return optc::OptcEngine::ChainStepAction::STOP_NOW;
+                                        return optc::q4::ChainStepAction::STOP_NOW;
                                     }
-                                    return optc::OptcEngine::ChainStepAction::CONTINUE;
+                                    return optc::q4::ChainStepAction::CONTINUE;
                                 });
                             if (cres.hit_eos) {
                                 next_tok = cres.next_tok;

@@ -31,7 +31,10 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import asdict, dataclass
@@ -760,6 +763,127 @@ def run_dynamic_smem_audit(
 
 
 # ============================================================================
+# Blackwell sm_120a SASS Audit: 0 `(LDG|STG|LDGSTS) [R+UR]` Address Traps
+# ============================================================================
+_RE_SASS_FUNC = re.compile(r"^\s*Function\s*:\s*(\S+)")
+_RE_SASS_COMMENT = re.compile(r"/\*.*?\*/")
+_RE_SASS_MEM_OP = re.compile(r"\b(LDG|STG|LDGSTS)(?:\.[A-Z0-9_]+)*\b")
+_RE_SASS_R_PLUS_UR = re.compile(
+    r"\[\s*(?:R\d+(?:\.\d+)?\s*\+\s*UR\d+(?:\.\d+)?|UR\d+(?:\.\d+)?\s*\+\s*R\d+(?:\.\d+)?)(?:\s*[+-][^]]*)?\s*\]"
+)
+
+
+def parse_sass_r_plus_ur(sass_text: str) -> tuple[int, list[dict[str, str]]]:
+    """Scans `cuobjdump --dump-sass` output for `(LDG|STG|LDGSTS) [R+UR]` traps.
+
+    Returns `(num_functions, hits)` where each hit records `function`, `opcode`, `operand`, `line`.
+    """
+    num_functions = 0
+    cur_func = "<unknown>"
+    hits: list[dict[str, str]] = []
+
+    for raw_line in sass_text.splitlines():
+        m_fn = _RE_SASS_FUNC.match(raw_line)
+        if m_fn:
+            cur_func = m_fn.group(1)
+            num_functions += 1
+            continue
+
+        stripped = _RE_SASS_COMMENT.sub(" ", raw_line).strip()
+        if not stripped:
+            continue
+
+        m_op = _RE_SASS_MEM_OP.search(stripped)
+        if not m_op:
+            continue
+
+        m_addr = _RE_SASS_R_PLUS_UR.search(stripped)
+        if m_addr:
+            hits.append({
+                "function": cur_func,
+                "opcode": m_op.group(0),
+                "operand": m_addr.group(0),
+                "line": " ".join(stripped.split()),
+            })
+
+    return num_functions, hits
+
+
+def _find_cuobjdump(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit if Path(explicit).exists() or shutil.which(explicit) else None
+    found = shutil.which("cuobjdump")
+    if found:
+        return found
+    cuda_env = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+    if cuda_env:
+        cand = Path(cuda_env) / "bin" / ("cuobjdump.exe" if os.name == "nt" else "cuobjdump")
+        if cand.exists():
+            return str(cand)
+    if os.name == "nt":
+        for ver in ("13.2", "13.1", "13.0", "12.8"):
+            cand = Path(f"C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v{ver}/bin/cuobjdump.exe")
+            if cand.exists():
+                return str(cand)
+    return None
+
+
+def run_sass_r_plus_ur_check(
+    targets: list[Path],
+    cuobjdump: str | None = None,
+) -> tuple[bool, list[str], dict[str, Any]]:
+    """Verifies 0 `(LDG|STG|LDGSTS) [R+UR]` SASS instructions across compiled CUDA objects/binaries."""
+    violations: list[str] = []
+    if not targets:
+        violations.append("[SASS R+UR] No object or binary targets supplied to --check-sass")
+        return False, violations, {"files_checked": 0, "functions": 0, "hits": 0}
+
+    tool = _find_cuobjdump(cuobjdump)
+    if not tool:
+        violations.append("[SASS R+UR] cuobjdump executable not found (pass --cuobjdump or add CUDA bin to PATH)")
+        return False, violations, {"files_checked": 0, "functions": 0, "hits": 0}
+
+    total_funcs = 0
+    total_hits = 0
+    files_checked = 0
+
+    for target in targets:
+        if not target.exists():
+            violations.append(f"[SASS R+UR] Target file not found: {target}")
+            continue
+        proc = subprocess.run(
+            [tool, "--dump-sass", str(target)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        )
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+            violations.append(f"[SASS R+UR] cuobjdump failed on {target.name} (rc={proc.returncode}): {' | '.join(err_tail)}")
+            continue
+
+        files_checked += 1
+        n_funcs, hits = parse_sass_r_plus_ur(proc.stdout)
+        total_funcs += n_funcs
+        total_hits += len(hits)
+        if n_funcs == 0:
+            violations.append(f"[SASS R+UR] 0 CUDA SASS functions decoded from {target.name} (refusing silent false-green)")
+            continue
+        for h in hits:
+            violations.append(
+                f"[SASS R+UR] {target.name} :: {h['function']}: {h['opcode']} {h['operand']} ({h['line']})"
+            )
+
+    stats = {
+        "files_checked": files_checked,
+        "functions": total_funcs,
+        "hits": total_hits,
+    }
+    return len(violations) == 0, violations, stats
+
+
+# ============================================================================
 # Pure-CPU Self-Test
 # ============================================================================
 def run_self_test(repo_root: Path) -> None:
@@ -871,9 +995,41 @@ ptxas info    : Used 96 registers, used 1 barriers, 8 bytes cumulative stack siz
     for kname, exp_b in expected_exact.items():
         got_b = by_kern.get(kname)
         assert got_b == exp_b, f"Dynamic SMEM mismatch for {kname}: got {got_b} B != expected {exp_b} B"
+
+    # 9) Verify SASS `(LDG|STG|LDGSTS) [R+UR]` parser (clean pass + 4 trap detections + empty rejection)
+    clean_sass = """\
+        Function : _ZN4optc7kernels15clean_fast_kernEv
+        /*0080*/  LDG.E.256 R4, [R2.64+0x20] ; /* 0x000 */
+        /*0090*/  STG.E.128 [R8.64], R4 ; /* 0x000 */
+        /*00a0*/  LDGSTS.E.BYPASS.LTC256B.128 [R12], [R6.64+0x10], desc[UR6] ; /* 0x000 */
+        /*00b0*/  LDC R1, c[0x0][0x37c] ; /* 0x000 */
+"""
+    n_fn, hits = parse_sass_r_plus_ur(clean_sass)
+    assert n_fn == 1 and len(hits) == 0, f"Clean SASS false-positive: {hits}"
+
+    bad_sass = """\
+        Function : _ZN4optc7kernels12bad_r_ur_fnEv
+        /*0080*/  LDG.E.256 R4, [R2.64+UR4] ; /* 0x000 */
+        /*0090*/  @P0 STG.E.128 [R8.64+UR2+0x10], R4 ; /* 0x000 */
+        /*00a0*/  LDGSTS.E.BYPASS.LTC256B.128 [R12], [R6.64+UR4], desc[UR6] ; /* 0x000 */
+        /*00b0*/  LDG.E R0, [UR4+R2] ; /* 0x000 */
+"""
+    n_fn_bad, hits_bad = parse_sass_r_plus_ur(bad_sass)
+    assert n_fn_bad == 1 and len(hits_bad) == 4, f"Expected 4 SASS [R+UR] hits, got {hits_bad}"
+
+    n_fn_empty, _ = parse_sass_r_plus_ur("no functions here\n")
+    assert n_fn_empty == 0, "Empty SASS must report 0 functions"
+
+    # 10) Verify --check-sass-list fails closed on an existing 0-line (or whitespace-only) file
+    with tempfile.TemporaryDirectory() as td_sass:
+        empty_sass_list = Path(td_sass) / "empty.objs.txt"
+        empty_sass_list.write_text("\n   \n", encoding="utf-8")
+        rc_empty = main(["--check-sass-list", str(empty_sass_list)])
+        assert rc_empty != 0, "Empty --check-sass-list file must fail closed!"
+
     print(
         f"[PASS] check_ptxas_gate.py --self-test OK "
-        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites / {len(expected_exact)} exact byte assertions)",
+        f"(7/7 parser+regression checks + {len(findings_dyn)} dynamic SMEM sites / {len(expected_exact)} exact byte assertions + SASS [R+UR] & empty-list checks)",
         flush=True,
     )
 
@@ -886,6 +1042,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--check", type=Path, default=None, help="Input ptxas -v log to check against --budgets")
     ap.add_argument("--budgets", type=Path, default=None, help="Path to ptxas_budgets.json")
     ap.add_argument("--check-dynamic-smem-audit", action="store_true", help="Audit cudaFuncSetAttribute MaxDynamicSharedMemorySize sites in kernels/")
+    ap.add_argument("--check-sass", type=Path, action="append", default=[], help="Check compiled .obj/.o/binary with cuobjdump --dump-sass for 0 (LDG|STG|LDGSTS) [R+UR] traps")
+    ap.add_argument("--check-sass-list", type=Path, action="append", default=[], help="File containing newline-separated .obj/.o/binary paths to check with cuobjdump --dump-sass")
+    ap.add_argument("--cuobjdump", type=str, default=None, help="Explicit path to cuobjdump executable (auto-detected if omitted)")
     ap.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parent.parent, help="Repository root for dynamic SMEM audit")
     ap.add_argument("--self-test", action="store_true", help="Run pure-CPU unit tests + live dynamic SMEM audit")
     args = ap.parse_args(argv)
@@ -936,6 +1095,45 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FAIL] dynamic SMEM audit FAILED ({len(viols)} violation(s)):", file=sys.stderr, flush=True)
             for v in viols:
                 print(f"  - {v}", file=sys.stderr, flush=True)
+            failed = True
+        did_action = True
+
+    sass_targets: list[Path] = list(args.check_sass)
+    for list_path in args.check_sass_list:
+        did_action = True
+        if not list_path.exists():
+            print(f"[FAIL] SASS target list not found: {list_path}", file=sys.stderr, flush=True)
+            failed = True
+            continue
+        entries = [
+            Path(line.strip())
+            for line in list_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            if line.strip()
+        ]
+        if not entries:
+            print(
+                f"[FAIL] SASS target list is empty (0 targets; refusing silent skip): {list_path}",
+                file=sys.stderr,
+                flush=True,
+            )
+            failed = True
+            continue
+        sass_targets.extend(entries)
+
+    if sass_targets:
+        ok, viols, stats = run_sass_r_plus_ur_check(sass_targets, cuobjdump=args.cuobjdump)
+        if ok:
+            print(
+                f"[PASS] SASS [R+UR] gate PASSED: {stats['files_checked']} object(s), "
+                f"{stats['functions']} CUDA function(s) checked, 0 (LDG|STG|LDGSTS) [R+UR] traps",
+                flush=True,
+            )
+        else:
+            print(f"[FAIL] SASS [R+UR] gate FAILED ({len(viols)} violation(s)):", file=sys.stderr, flush=True)
+            for v in viols[:50]:
+                print(f"  - {v}", file=sys.stderr, flush=True)
+            if len(viols) > 50:
+                print(f"  ... and {len(viols) - 50} more", file=sys.stderr, flush=True)
             failed = True
         did_action = True
 
