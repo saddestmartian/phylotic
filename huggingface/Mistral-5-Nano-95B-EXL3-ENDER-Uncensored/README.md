@@ -50,3 +50,4 @@ phylotic run --model-preset mistral5-nano --variant uncensored --open-ui
 - **Cold Prefill:** **`17.2K pp/s`** (`4K`) | **`16.9K pp/s`** (`16K`) | **`16.2K pp/s`** (`64K`) | **`4.0K pp/s`** (`1M`)
 - **TTFT:** **`11.1 ms`** short cold (`<128` tok) | **`4.6–9.6 ms`** warm (`16K`) | **`11.05 ms`** warm (`934K` 2-turn)
 - **Context, Needles & Boot:** **`512K K8V8`** & **`1M K4V4`** (`3/3` needles PASS) | CUDA VMM `-271 MiB` (`64K` idle) | **`4.42 s`** cold boot
+- **Reference Quality (`154`-item ledger):** The sibling `2.12 bpw` pack ([`Mistral-5-Nano-95B-EXL3-ENDER`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER), `K8V8`, `68K`, `T=0.6`) scored **`135/154` (`87.7%`, `0` capped)** — MMLU-Pro `32/42`, GPQA `34/40`, IFEval `58/60`, LCB v6 `11/12` (`101/114`, `419.3 t/s` decode); a dedicated `154`-item run on this higher-precision H2-trunk variant is tracked separately.

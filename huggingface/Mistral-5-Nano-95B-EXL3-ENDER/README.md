@@ -51,3 +51,4 @@ phylotic run --model-preset mistral5-nano --preset 1m --open-ui
 - **Cold Prefill:** **`17.2K pp/s`** (`4K`) | **`16.9K pp/s`** (`16K`) | **`16.2K pp/s`** (`64K`) | **`4.0K pp/s`** (`1M`)
 - **TTFT:** **`11.1 ms`** short cold (`<128` tok) | **`4.6–9.6 ms`** warm (`16K`) | **`11.05 ms`** warm (`934K` 2-turn)
 - **Context, Needles & Boot:** **`512K K8V8`** (`30.70 GiB`) & **`1M K4V4`** (`31.17 GiB`) — **`3/3` needles PASS** | CUDA VMM `-271 MiB` (`64K` idle) | **`4.42 s`** cold boot
+- **Quality (`154`-item ledger, `EXL3 2.12 bpw`, `K8V8`, `68K`, `T=0.6`):** **`135/154` (`87.7%`, `0` capped)** — MMLU-Pro `32/42` (76.2%), GPQA `34/40` (85.0%), IFEval `58/60` (96.7%), LCB v6 `11/12` (91.7%), `101/114` (88.6%), **`417.8` eff / `419.3 t/s` decode**

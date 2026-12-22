@@ -38,6 +38,7 @@ All measurements below are **verified on `1× NVIDIA RTX 5090 (32 GB, sm_120a, W
 | **Warm Prefix TTFT** | **`2.7 ms`** Plain · **`4.35 ms`** DMTP (`64K`) | **`18.0 ms`** RAM · **`49.4 ms`** `nvfp4` · **`473.5 ms`** NVMe (`13.8×`) | **`4.6–9.6 ms`** (`16K`) · **`11.05 ms`** (`934K`) | **`0.46 ms`** short · **`15.9 ms`** (`16K`) |
 | **Max GPU Context & Needles** | **`1M` `K4V4 + Rolling FP16 Tail`** (`3/3` needles) · `512K K8V8` | **`1M NVFP4-g16`** (**`23.67 GiB` — fits 24 GB!**, `3/3` needles) | **`512K K8V8`** & **`1M K4V4`** (`3/3` needles) | **`256K` `K4V4 + Rolling FP16 Tail`** (`1.5 GiB` RAM / opt-in RAM PLE) |
 | **CUDA VMM Lazy KV Idle Savings** | **`-2.47 GiB`** (`256K`) | **`-7.41 GiB`** (`1M k8v8`) / **`-3.69 GiB`** (`1M nvfp4`) | **`-271 MiB`** (`64K`) | **`-1.62 GiB`** (`256K`) |
+| **Local `154`-Item Quality** | **`131/154`** `K8V8` (`85.1%`) · **`129/154`** `K4V4+Tail` (`83.8%`) | **`128/154`** Stock (`83.1%`, GPQA `33/40`) · **`126/154`** Abliterated v2 (`81.8%`) | **`135/154`** (**`87.7%`**, LCB `11/12`, `0` cap) | **`127/154`** (`82.5%`, MMLU `35/42`) |
 | **Cold Boot (`0 → /health`)** | **`3.61 s`** Plain · `4.12 s` DMTP | **`1.53 s`** | **`4.42 s`** | **`4.77 s`** |
 
 > [!NOTE]
@@ -51,19 +52,15 @@ End-to-end local accuracy across **`154` items** (`MMLU-Pro 42 + GPQA 40 + IFEva
 
 | Model & KV Configuration | MMLU-Pro (`42`) | GPQA (`40`) | IFEval (`60`) | LCB v6 (`12`) | **114-Item** | **154-Item** | Eff / Decode `tok/s` |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| **`Qwen4-35B-A3B-MDD` (`K8V8`, Default Lossless)** | **`36/42`** (85.7%) | **`33/40`** (82.5%) | **`55/60`** (91.7%) | **`7/12`** (58.3%) | **`98/114` (86.0%)** | **`131/154` (85.1%)** | `643.0 t/s` |
-| **`Qwen4-35B-A3B-MDD` (`K4V4 + Rolling FP16 Tail`)** | **`34/42`** (81.0%) | **`31/40`** (77.5%) | **`56/60`** (93.3%) | **`8/12`** (66.7%) | **`98/114` (86.0%)** | **`129/154` (83.8%)** | **`850.8 t/s`** |
-<!-- P3_PENDING: Muse-Glimmer-1.5-30B (Stock, NVFP4-g16) -->
-| `Muse-Glimmer-1.5-30B` (`Stock, NVFP4-g16`) | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
-<!-- P3_PENDING: Muse-Glimmer-1.5-30B (Abliterated v2) -->
-| `Muse-Glimmer-1.5-30B` (`Abliterated v2`) | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
-<!-- P3_PENDING: Mistral 5 Nano 95B -->
-| `Mistral 5 Nano 95B` (`EXL3 2.12 bpw`) | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
-<!-- P3_PENDING: Qwen 3.8 Flash-Next 125B -->
-| `Qwen 3.8 Flash-Next 125B` (`EXL3 1.66 bpw`) | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* | *Pending* |
+| **`Qwen4-35B-A3B-MDD` (`K8V8`, Default Lossless, `T=1.0`)** | **`36/42`** (85.7%) | **`33/40`** (82.5%) | **`55/60`** (91.7%) | **`7/12`** (58.3%) | **`98/114` (86.0%)** | **`131/154` (85.1%)** | `643.0 t/s` |
+| **`Qwen4-35B-A3B-MDD` (`K4V4 + Rolling FP16 Tail`, `T=1.0`)** | **`34/42`** (81.0%) | **`31/40`** (77.5%) | **`56/60`** (93.3%) | **`8/12`** (66.7%) | **`98/114` (86.0%)** | **`129/154` (83.8%)** | **`843.8` / `850.8 t/s`** |
+| **`Muse-Glimmer-1.5-30B` (`Stock, NVFP4-g16`, `T=0.6`)** | **`32/42`** (76.2%) | **`33/40`** (82.5%) | **`55/60`** (91.7%) | **`8/12`** (66.7%) | **`95/114` (83.3%)** | **`128/154` (83.1%)** | `355.4` / `357.9 t/s` |
+| **`Muse-Glimmer-1.5-30B` (`Abliterated v2, NVFP4-g16`, `T=0.6`)** | **`33/42`** (78.6%) | **`33/40`** (82.5%) | **`52/60`** (86.7%) | **`8/12`** (66.7%) | **`93/114` (81.6%)** | **`126/154` (81.8%)** | `355.0` / `357.4 t/s` |
+| **`Mistral 5 Nano 95B` (`EXL3 2.12 bpw, K8V8`, `T=0.6`)** | **`32/42`** (76.2%) | **`34/40`** (85.0%) | **`58/60`** (96.7%) | **`11/12`** (91.7%) | **`101/114` (88.6%)** | **`135/154` (87.7%)** | `417.8` / `419.3 t/s` |
+| **`Qwen 3.8 Flash-Next 125B` (`EXL3 1.66 bpw, K4V4 + Tail`, `T=0.6`)** | **`35/42`** (83.3%) | **`29/40`** (72.5%) | **`56/60`** (93.3%) | **`7/12`** (58.3%) | **`98/114` (86.0%)** | **`127/154` (82.5%)** | `288.6` / `289.8 t/s` |
 
 > [!TIP]
-> **Rolling FP16 KV Tail (`K4V4` Quality Recovery):** Retaining the newest tokens in a rolling FP16 tail before quantizing older pages to `K4V4` lifts `Qwen4-35B-A3B-MDD` `K4V4` by **`+6` items** (`123/154 → 129/154`, `83.8%`), achieving an exact **`98/114` (`86.0%`) tie with lossless `K8V8`** at **`850.8 t/s`** decode while enabling **`1M`** GPU-resident context.
+> **KV & Abliteration Takeaways:** Retaining the newest tokens in a **Rolling FP16 KV Tail** lifts `Qwen4-35B-A3B-MDD` `K4V4` by **`+6` items** (`123/154 → 129/154`, exact `98/114` tie with `K8V8`) at **`850.8 t/s`**. On `Muse-Glimmer-1.5-30B`, Oblique Ridge-LDA v2 (`NVFP4-g16`) tracks Stock within **`-2/154` (`-1.3 pp`)** with exact ties on GPQA (`33/40`) and LCB v6 (`8/12`) at identical throughput (`357.4` vs `357.9 t/s`), while `Mistral 5 Nano 95B` leads the ledger at **`135/154` (`87.7%`, `11/12` LCB v6, `0` capped)**.
 
 ---
 

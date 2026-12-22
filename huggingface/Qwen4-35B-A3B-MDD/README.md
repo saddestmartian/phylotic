@@ -41,4 +41,4 @@ phylotic run --preset 32gb --open-ui
 - **Uncached Exact Speculative Decode (`TVD=0`):** **`1,053.4 mean / 1,048.6 med`** (`1,439.5` peak, `4.64 ms/r` w/ `5L DMTP B=16`) | `3,228.7` code-edit (`SAM K=63`) | `420.1` plain `T=1` | `458–483 @ 1M K4V4` (`3/3` needles PASS)
 - **Cold Prefill:** **`61,244 pp/s @ 64K`** | `56.9K @ 256K` | `53.0K @ 512K` | `47,177 @ 1M K4V4` (`21.8 s`)
 - **Warm Prefix TTFT:** **`4.5 – 7.8 ms`** (`1K → 1M`, `100%` cached)
-- **Quality (`154`-item ledger):** **`131/154 (85.1%)`** `K8V8` (`98/114`) | `123/154 (79.9%)` `K4V4` (`94/114`)
+- **Quality (`154`-item ledger):** **`131/154 (85.1%)`** `K8V8` (`98/114`) | **`129/154 (83.8%)`** `K4V4 + Rolling FP16 Tail` (`98/114`, `850.8 t/s`)

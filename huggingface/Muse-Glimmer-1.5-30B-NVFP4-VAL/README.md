@@ -49,3 +49,4 @@ phylotic-server --model-preset muse-glimmer --kv-mode nvfp4 --max-ctx 1048576 --
 - **`1M` GPU-Resident Context (`--kv-mode nvfp4`):** **`3/3` Needles PASS** (`10/50/90%`) at **`204.06 t/s`** in **`23.67 GiB` peak VRAM** (`cos = 0.999999` vs FP32 KV ref)
 - **Warm Prefix TTFT & NVMe Disk KV:** **`18.0 ms`** (`64K` RAM) | **`49.4 ms`** (`64K` `nvfp4`) | **`473.5 ms`** cold-restart NVMe `--kv-cache-dir` restore (`13.8×` vs cold, `99.97%` hit)
 - **CUDA VMM Lazy KV Idle Savings (`1M` VA):** **`-7.41 GiB`** (`k8v8`) / **`-3.69 GiB`** (`nvfp4` → `20.08 GiB` idle) | **`1.53 s`** cold boot
+- **Quality (`154`-item ledger, `--kv-mode nvfp4`, `128K`, `T=0.6`):** **`128/154` (`83.1%`)** — MMLU-Pro `32/42` (76.2%), GPQA `33/40` (82.5%), IFEval `55/60` (91.7%), LCB v6 `8/12` (66.7%), `95/114` (83.3%), **`355.4` eff / `357.9 t/s` decode**

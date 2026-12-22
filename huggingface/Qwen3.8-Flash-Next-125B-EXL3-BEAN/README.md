@@ -52,3 +52,4 @@ phylotic run --model-preset flash-next --preset 1m --open-ui
 - **Cold Prefill:** **`14.1K pp/s`** (`16K`) | **`14.3K pp/s`** (`64K`)
 - **TTFT:** **`20.5 ms`** short cold (`pn=40`) | **`0.46 ms`** short warm | **`15.9 ms`** warm (`16K`)
 - **Context, VMM & Boot:** **`256K` `K4V4 + Rolling FP16 Tail`** (`30.09 GiB`, `3/3` needles @ `16K/64K`) | CUDA VMM **`-1.62 GiB`** (`256K` idle) | **`4.77 s`** cold boot
+- **Quality (`154`-item ledger, `EXL3 1.66 bpw`, `K4V4 + Tail`, `64K`, `T=0.6`):** **`127/154` (`82.5%`)** — MMLU-Pro `35/42` (83.3%), GPQA `29/40` (72.5%), IFEval `56/60` (93.3%), LCB v6 `7/12` (58.3%), `98/114` (86.0%), **`288.6` eff / `289.8 t/s` decode**
