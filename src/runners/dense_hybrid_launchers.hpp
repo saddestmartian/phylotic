@@ -668,4 +668,222 @@ void launch_dense_publish_spec_out(
 void launch_dense_increment_token_counts(
     int32_t* counts, const int32_t* toks, int n, int V, cudaStream_t stream);
 
+// ============================================================================
+// Group C: Phase 2 Continuous Batching (`c=2..64`) POD Descriptors & Launchers
+//          (`src/runners/dense_hybrid_batch_kernels.cu`, sm_120a, -rdc=false)
+// ============================================================================
+static constexpr int kDenseBatchMaxSlots        = 64;
+static constexpr int kDenseBatchMaxSubTensors   = 4;
+static constexpr int kDenseBatchMaxTokBudget    = 512;  // Max Sarathi B_tok
+static constexpr int kDenseBatchNumGraphBuckets = 11;   // {1,2,4,8,16,24,32,40,48,56,64}
+static constexpr int kDenseBatchMaxPenaltyToks  = 64;   // Sparse per-slot penalty cap (or overflow map)
+
+// ABI-identical mirror of `optc::PagedKvDeviceView` (`include/optc/paged_kv_pool.hpp:97-109`).
+// Static-asserted in `dense_hybrid_runner.cpp` and `dense_hybrid_batch_kernels.cu`.
+struct DenseBatchGlobalKvDesc {
+    uint8_t* pool_base          = nullptr;
+    int32_t* d_block_tables     = nullptr; // [max_slots, bt_stride]
+    int32_t  bt_stride          = 0;       // max_pages_per_slot
+    int32_t  max_slots          = 0;
+    int32_t  num_layers         = 0;
+    int32_t  page_tokens        = 512;
+    int32_t  num_sub_tensors    = 0;
+    uint64_t page_stride_bytes  = 0;
+    uint64_t layer_stride_bytes = 0;
+    uint64_t sub_offsets[kDenseBatchMaxSubTensors] = {0, 0, 0, 0};
+    uint64_t sub_bytes[kDenseBatchMaxSubTensors]   = {0, 0, 0, 0};
+};
+
+// Slot-indexed SWA-2048 ring slab descriptor backed by `LazySlotStateSlab`.
+// Layout per slot (identical for Slot[0] solo alias AND Slots[1..63] VMM slabs!):
+//   For SWA layer `s in [0..n_swa-1]`:
+//     K_ring(slot, s) = slot_base + (2 * s + 0) * swa_ring_bytes
+//     V_ring(slot, s) = slot_base + (2 * s + 1) * swa_ring_bytes
+//   where `swa_ring_bytes = align_up_256(Hkv * ring_cap * 128 * sizeof(__nv_bfloat16))`.
+// VERIFIED against `dense_hybrid_runner.cpp:4189-4192`: `StaticVramArena` allocates
+// `d_swa_k_[0], d_swa_v_[0], d_swa_k_[1], d_swa_v_[1], ...` consecutively with `kAlign=256`,
+// so `d_slot_ptrs[0] = d_swa_k_[0]` matches this layout with ZERO byte offset and ZERO copies!
+struct DenseBatchSwaSlabDesc {
+    void* const* d_slot_ptrs    = nullptr; // [max_slots] from `LazySlotStateSlab::d_slot_ptrs()`
+    size_t       swa_ring_bytes = 0;       // align_up_256(Hkv * ring_cap * 128 * 2)
+    int32_t      n_swa_layers   = 0;
+    int32_t      ring_cap       = 0;       // swa_ring_cap_ (e.g. 2112 or 2048)
+    int32_t      swa_window     = 2048;
+    int32_t      max_slots      = kDenseBatchMaxSlots;
+};
+
+// Sparse per-slot repetition/presence/frequency penalty entry (replaces 49.3 MiB dense [64, V]!).
+struct SparsePenaltyEntry {
+    int32_t token_id = -1;
+    int32_t count    = 0;
+};
+
+// Device view of per-emit-row sparse penalty slices (`n_emit <= 64`).
+struct DenseBatchSparsePenalties {
+    const SparsePenaltyEntry* entries     = nullptr; // Flat CSR array of (token_id, count)
+    const int32_t*            row_offsets = nullptr; // [n_emit + 1] CSR offsets
+    const int32_t*            use_pen     = nullptr; // [n_emit] 0 or 1
+};
+
+// Device-resident per-step batch metadata (uploaded once per step via single async H2D memcpy;
+// fixed pointers allow pre-captured bucketed CUDA Graphs `{1,2,4,8,16,24,32,40,48,56,64}`!).
+struct alignas(64) DenseBatchStepMetaDevice {
+    int32_t n_rows;                                     // Real + padded rows (== bucket for graphed decode)
+    int32_t n_seqs;                                     // Number of sequences in step (<= 64)
+    int32_t n_emit;                                     // Number of emit rows sent to lm_head (<= 64)
+    int32_t pad0;
+    int32_t row_to_slot[kDenseBatchMaxTokBudget];       // [n_rows]: physical slot [0..63], or -1 for dummy padding!
+    int32_t row_pos[kDenseBatchMaxTokBudget];           // [n_rows]: absolute token position (0 for dummy padding)
+    int32_t seq_slots[kDenseBatchMaxSlots];             // [n_seqs]: physical slot [0..63], or -1 for dummy padding!
+    int32_t seq_cu_rows[kDenseBatchMaxSlots + 1];       // [n_seqs + 1]: CSR row boundaries in [0..n_rows]
+    int32_t seq_start_pos[kDenseBatchMaxSlots];         // [n_seqs]: starting pos of sequence's chunk in this step
+    int32_t seq_kv_lens[kDenseBatchMaxSlots];           // [n_seqs]: total KV len AFTER this step (start_pos + len)
+    int32_t emit_row_idx[kDenseBatchMaxSlots];          // [n_emit]: source row in [0..n_rows-1] to gather for lm_head
+    int32_t emit_slot_id[kDenseBatchMaxSlots];          // [n_emit]: physical slot [0..63], or -1 for dummy padding
+    int32_t emit_pos[kDenseBatchMaxSlots];              // [n_emit]: abs pos of emit row (for Philox4x32-10 RNG!)
+    SampleParamsDevice emit_sample_params[kDenseBatchMaxSlots]; // [n_emit]: per-request sampling params
+};
+
+// 1. Batched RoPE cos/sin table precomputation (`[n_rows, 64] float2`; skips `row_to_slot[r] < 0`).
+void launch_dense_batch_precompute_rope(
+    const int32_t* d_row_pos,
+    const int32_t* d_row_to_slot,
+    float2*        d_rope_cos_sin,
+    int n_rows, float rope_theta,
+    cudaStream_t stream = nullptr);
+
+// 2. Batched Decode-Only (`n_tokens == 1` per seq, bucketed CUDA-Graph safe!) SWA-2048 Attention:
+//    Fuses QK-norm + NeoX RoPE + direct slot-ring write (skipping `slot_id < 0`!) +
+//    slot-indexed Split-KV FlashDecode + fused `* sigmoid(Gate)`.
+//    `grid` is fixed by `bucket_seqs` (`{1,2,4,8,16,24,32,40,48,56,64}`), reading `seq_slots`/`row_pos` on device!
+void launch_dense_batch_swa_decode(
+    const __nv_bfloat16*        QKV_G,          // [bucket_seqs, row_stride]
+    __nv_bfloat16*              Q_scratch,      // [bucket_seqs, Hq, 128]
+    const DenseBatchSwaSlabDesc& swa_slab,      // d_slot_ptrs + swa_ring_bytes + ring_cap + swa_window
+    int                         swa_layer_idx,  // [0 .. n_swa-1]
+    __nv_bfloat16*              Attn_out,       // [bucket_seqs, Hq, 128]
+    float*                      part_m,         // [bucket_seqs, Hq, max_splits]
+    float*                      part_l,         // [bucket_seqs, Hq, max_splits]
+    float*                      part_o,         // [bucket_seqs, Hq, max_splits, 128]
+    const int32_t*              d_row_to_slot,  // [bucket_seqs] (-1 = dummy no-op!)
+    const int32_t*              d_row_pos,      // [bucket_seqs]
+    int bucket_seqs, int Hq, int Hkv, bool has_gate,
+    float rope_theta, float qk_scale_factor, float eps,
+    int max_splits,
+    const float2*               d_rope_cos_sin = nullptr,
+    cudaStream_t                stream         = nullptr);
+
+// 3. Batched Mixed / Varlen Sarathi SWA-2048 Attention (`any_prefill == true`, `n_rows <= B_tok`):
+//    Lock #4 safe (ZERO ring overwrite aliasing!):
+//      Step A: QK-norm + NeoX RoPE -> `Q_scratch [n_rows, Hq, 128]` + linear `K_chunk`/`V_chunk [n_rows, Hkv, 128]`.
+//      Step B: Per-sequence causal SWA attention reading pre-chunk `swa_slab(slot, swa_layer_idx)` + linear chunk KV.
+//      Step C: Commit trailing `min(seq_len_in_chunk, swa_window)` tokens per sequence into `swa_slab(slot, swa_layer_idx)`.
+void launch_dense_batch_swa_varlen(
+    const __nv_bfloat16*        QKV_G,          // [n_rows, row_stride]
+    __nv_bfloat16*              Q_scratch,      // [n_rows, Hq, 128]
+    __nv_bfloat16*              K_chunk,        // [n_rows, Hkv, 128]
+    __nv_bfloat16*              V_chunk,        // [n_rows, Hkv, 128]
+    const DenseBatchSwaSlabDesc& swa_slab,
+    int                         swa_layer_idx,
+    __nv_bfloat16*              Attn_out,       // [n_rows, Hq, 128]
+    const int32_t*              d_row_to_slot,  // [n_rows]
+    const int32_t*              d_row_pos,      // [n_rows]
+    const int32_t*              d_seq_slots,    // [n_seqs]
+    const int32_t*              d_seq_cu_rows,  // [n_seqs + 1]
+    const int32_t*              d_seq_start_pos,// [n_seqs]
+    int n_rows, int n_seqs, int Hq, int Hkv, bool has_gate,
+    float rope_theta, float qk_scale_factor, float eps,
+    const float2*               d_rope_cos_sin = nullptr,
+    cudaStream_t                stream         = nullptr);
+
+// 4. Batched Global NoPE QK-Norm + Multi-Slot `PagedKvDeviceView` Scatter (`BF16`/`K8V8`/`K4V4`/`NVFP4`):
+//    Writes Q -> `Q_scratch [n_rows, Hq, 128]` and K/V -> `kv_desc.page_sub_ptr(lookup_page(slot, pos>>9), global_layer_idx, 0/1)`.
+//    Skips any row with `d_row_to_slot[r] < 0` (100% CUDA-Graph bucket padding safe!).
+void launch_dense_batch_global_prep_scatter(
+    const __nv_bfloat16*          QKV_G,            // [n_rows, row_stride]
+    __nv_bfloat16*                Q_scratch,        // [n_rows, Hq, 128]
+    const DenseBatchGlobalKvDesc& kv_desc,
+    int                           global_layer_idx, // [0 .. n_global-1]
+    const int32_t*                d_row_to_slot,    // [n_rows]
+    const int32_t*                d_row_pos,        // [n_rows]
+    int n_rows, int Hq, int Hkv, DenseKvMode kv_mode,
+    bool has_gate, float eps,
+    cudaStream_t stream = nullptr);
+
+// 5. Batched Decode-Only (`bucket_seqs in {1..64}`, CUDA-Graph safe!) Global NoPE Split-KV Attention:
+//    Supports `BF16`, `K8V8`, `K4V4`, `NVFP4` via `kv_desc`, deterministic ascending Split-KV reduce
+//    + fused `* sigmoid(Gate)`. Skips `d_row_to_slot[r] < 0` cleanly (zero NaN, zero OOB!).
+void launch_dense_batch_global_decode(
+    const __nv_bfloat16*          Q_scratch,        // [bucket_seqs, Hq, 128]
+    const __nv_bfloat16*          QKV_G,            // [bucket_seqs, row_stride] (for Gate slice)
+    const DenseBatchGlobalKvDesc& kv_desc,
+    int                           global_layer_idx, // [0 .. n_global-1]
+    __nv_bfloat16*                Attn_out,         // [bucket_seqs, Hq, 128]
+    void*                         m3_scratch,       // Reuses `global_m3_scratch_` (32.5 MiB!)
+    size_t                        m3_scratch_bytes,
+    const int32_t*                d_row_to_slot,    // [bucket_seqs]
+    const int32_t*                d_row_pos,        // [bucket_seqs]
+    int bucket_seqs, int Hq, int Hkv, DenseKvMode kv_mode,
+    bool has_gate, float qk_scale_factor, int max_splits,
+    cudaStream_t stream = nullptr);
+
+// 6. Batched Mixed / Varlen Sarathi Global NoPE Causal Attention (`n_rows <= B_tok`):
+//    Must be called AFTER `launch_dense_batch_global_prep_scatter` has scattered all `n_rows` into `kv_desc`.
+//    Each row `r` in sequence `s` attends causally over `[0 .. row_pos[r]]` via `kv_desc.lookup_page(slot, k>>9)`!
+void launch_dense_batch_global_varlen(
+    const __nv_bfloat16*          Q_scratch,        // [n_rows, Hq, 128]
+    const __nv_bfloat16*          QKV_G,            // [n_rows, row_stride] (for Gate slice)
+    const DenseBatchGlobalKvDesc& kv_desc,
+    int                           global_layer_idx,
+    __nv_bfloat16*                Attn_out,         // [n_rows, Hq, 128]
+    const int32_t*                d_row_to_slot,    // [n_rows]
+    const int32_t*                d_row_pos,        // [n_rows]
+    int n_rows, int Hq, int Hkv, DenseKvMode kv_mode,
+    bool has_gate, float qk_scale_factor,
+    cudaStream_t stream = nullptr);
+
+// 7. Gather ONLY `n_emit <= 64` rows from `X_all [n_rows, H]` into contiguous `X_emit [n_emit, H]`
+//    before `run_lm_head(X_emit, n_emit)` (never runs lm_head on interior prefill chunk tokens!).
+void launch_dense_batch_gather_emit_rows(
+    const __nv_bfloat16* X_all,       // [n_rows, H]
+    const int32_t*       d_emit_idx,  // [n_emit]
+    const int32_t*       d_emit_slot, // [n_emit] (-1 -> zero row)
+    __nv_bfloat16*       X_emit,      // [n_emit, H]
+    int n_emit, int H,
+    cudaStream_t stream = nullptr);
+
+// 8. Batched Per-Row Sampler (`SampleParamsDevice[n_emit]` + `DenseBatchSparsePenalties`):
+//    Exact greedy argmax tie-breaking (value desc, token_id asc) and exact Philox4x32-10 sampled parity
+//    with solo `launch_sample_logits` (`dense_hybrid_gemm_kernels.cu:567-1484`).
+//    Rows with `d_emit_slot[r] < 0` write `-1` to `out_tok[r]` / `out_tok_mapped[r]`.
+void launch_dense_batch_sample_logits(
+    const float*                     Logits,          // [n_emit, V] (reuses `d_logits_`!)
+    float*                           blk_val,         // Reuses `d_argmax_val_`!
+    int32_t*                         blk_idx,         // Reuses `d_argmax_idx_`!
+    const SampleParamsDevice*        d_emit_params,   // [n_emit]
+    const int32_t*                   d_emit_pos,      // [n_emit]
+    const int32_t*                   d_emit_slot,     // [n_emit]
+    const DenseBatchSparsePenalties& penalties,       // Sparse CSR penalties (nullable when inactive)
+    int32_t*                         out_tok,         // [n_emit]
+    int32_t*                         out_tok_mapped,  // optional [n_emit] zero-copy mapped host out
+    int n_emit, int V,
+    cudaStream_t stream = nullptr);
+
+// 9. Solo -> Paged Global KV D2D Migration Kernel (used during `c=1 -> c=2` `try_promote_solo()`):
+//    Copies `n_pages` from legacy solo per-layer arrays `d_solo_a_ptrs[n_global]` / `d_solo_b_ptrs[n_global]`
+//    into `kv_desc` physical pages assigned to `slot_id = 0` (`~8.4 us` @ 4K ctx on RTX 5090!).
+void launch_dense_copy_solo_global_to_paged(
+    const uint8_t* const*         d_solo_a_ptrs, // [n_global] (K_bf16 or KV_q)
+    const uint8_t* const*         d_solo_b_ptrs, // [n_global] (V_bf16 or KV_sc)
+    const DenseBatchGlobalKvDesc& kv_desc,
+    int32_t                       slot_id,       // 0
+    int32_t                       n_pages,
+    size_t                        solo_page_bytes_a,
+    size_t                        solo_page_bytes_b,
+    cudaStream_t                  stream = nullptr);
+
+// 10. Optional Batch Scratch Sizing Helper for `launch_dense_batch_swa_decode` Split-KV partials
+//     (fits in `64 * 32 * 8 * (2 + 128) * 4 B = 8.125 MiB` when `max_splits = 8`!).
+size_t dense_batch_swa_decode_scratch_bytes(int max_slots, int Hq, int max_splits) noexcept;
+
 } // namespace optc::dense_launch

@@ -199,6 +199,9 @@ struct BatchCapabilities {
     int    recommended_b_tok            = 512;
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;
+    int    max_context_per_slot           = 0;     // 0 = fall back to context_pool_tokens
+    bool   supports_batch_speculation     = false;
+    bool   separate_decode_prefill_budget = false;
 };
 
 struct BatchSlotInit {
@@ -278,6 +281,7 @@ struct SoloPromoteHandoff {
     double               solo_prefill_ms = 0.0;
     double               solo_decode_ms  = 0.0;
     std::string          utf8_carry;
+    std::string          pending_stop_text;
 };
 
 class IModelRunner {
