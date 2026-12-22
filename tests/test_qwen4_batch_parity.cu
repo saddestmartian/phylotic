@@ -3445,10 +3445,12 @@ static void run_suite6_cuda_graph_determinism() {
 
 // ============================================================================
 // SUITE 7 — Qwen4 MoE Bit-Exact Determinism & Slot-Permutation Invariance
-//   Covers all 3 PR #38 root causes at real Qwen4-35B geometry (H=2048, I=512, E=256, K=8):
+//   Covers all 3 PR #38 root causes at real Qwen4-35B geometry (H=2048, I=512, E=256, K in {4,6,8}):
 //     7A (RC-3): BF16-TC MoE decode (T=4, 8, 16) — 5x replays + row permutation + cross-batch invariance
-//     7B (RC-2): MXF4-N16 MoE decode/short-prefill (T=24, 60) — 5x replays + row permutation (non-atomic OutSlots)
-//     7C (RC-1): TC Prefill MoE (T=104 BM64 & T=512 BM128 1T) — 5x replays + row permutation (HC WB & deferred BF16)
+//     7B (RC-2): MXF4-N16 MoE decode/short-prefill (T=24, 60; w5b5 cpasync/splitm AND direct persist170) —
+//                FP32 OutSlots 0-ULP exact accumulation vs CPU FP32 ref + 5x replays + row permutation
+//     7C (RC-1): TC Prefill MoE (T=104 BM64, T=512 BM128 1T, T=1152 H-striped BM128 1T for K=4,6,8) —
+//                5x replays + row permutation + 0-ULP parity between H-striped & non-striped reduce
 // ============================================================================
 static void run_suite7_moe_determinism() {
     std::printf("\n=== [SUITE 7] Qwen4 MoE Determinism & Slot-Permutation Invariance (RC-1/2/3) ===\n");
@@ -3456,7 +3458,7 @@ static void run_suite7_moe_determinism() {
     constexpr int I = 512;
     constexpr int E = 256;
     constexpr int K = 8;
-    constexpr int kMaxT = 512;
+    constexpr int kMaxT = 1152;
     constexpr int kReplays = 5;
 
     uint32_t rng = 0x517A9E3Du;
@@ -3659,7 +3661,7 @@ static void run_suite7_moe_determinism() {
     CHECK_CUDA(cudaMalloc(&d_exp_cnt,  static_cast<size_t>(E) * sizeof(int32_t)));
     CHECK_CUDA(cudaMalloc(&d_exp_cur,  static_cast<size_t>(E) * sizeof(int32_t)));
 
-    // --- 7B (RC-2): MXF4-N16 MoE Decode/Short-Prefill (T=24 & T=60, write_out_slots=true) ---
+    // --- 7B (RC-2): MXF4-N16 MoE Decode/Short-Prefill (T=24 & T=60 w5b5 + direct persist170, FP32 OutSlots) ---
     {
         constexpr int kDecMaxT = 64;
         constexpr int kDecMaxM = kDecMaxT * K;
@@ -3680,69 +3682,146 @@ static void run_suite7_moe_determinism() {
         CHECK_CUDA(cudaMalloc(&dws.tile_m_len, 320 * sizeof(int32_t)));
         CHECK_CUDA(cudaMalloc(&dws.d_n_tiles,  sizeof(int32_t)));
 
-        const int ts[] = {24, 60};
-        for (int T : ts) {
+        float* d_OutSlots_f32 = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_OutSlots_f32, static_cast<size_t>(kDecMaxM) * H * sizeof(float)));
+
+        struct DecCase {
+            int T;
+            int K_cur;
+            int grid_override; // 0 = w5b5 (cpasync / cpasync_splitm), >0 = direct persist170_kernel!
+            const char* label;
+        };
+        const DecCase cases[] = {
+            {24, 8,  0, "w5b5-splitm/cpasync"},
+            {60, 8,  0, "w5b5-cpasync"},
+            {24, 6,  0, "w5b5-K6"},
+            {24, 4,  0, "w5b5-K4"},
+            {24, 8, 16, "persist170-direct"},
+        };
+
+        for (const auto& dc : cases) {
+            const int T = dc.T;
+            const int K_cur = dc.K_cur;
             std::vector<int> id_perm(T);
             std::iota(id_perm.begin(), id_perm.end(), 0);
             std::vector<int> shuf_perm = make_perm(T, 7, 11); // gcd(7, 24)=1, gcd(7, 60)=1
 
-            auto run_once = [&](const std::vector<int>& perm, std::vector<__nv_bfloat16>& out) {
+            auto run_once = [&](const std::vector<int>& perm,
+                                std::vector<__nv_bfloat16>& out_hc,
+                                std::vector<float>& out_y_f32,
+                                std::vector<__nv_bfloat16>& out_y_bf16,
+                                bool verify_cpu_ref) {
                 upload_permuted(perm, 0);
                 bool wrote_splitm = false;
                 solo::MoeSplitMTileTable stbl = dws.splitm_table();
                 if (T <= 32) {
                     solo::launch_router_topk_sort(
                         d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_U_act, d_act_exp,
-                        d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K, nullptr, false, nullptr,
+                        d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K_cur, nullptr, false, nullptr,
                         &stbl, &wrote_splitm);
                 } else {
                     solo::launch_router_topk_prefill(
                         d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_exp_cnt, d_exp_cur,
-                        d_U_act, d_act_exp, d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K);
+                        d_U_act, d_act_exp, d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K_cur);
                 }
-                const int U_grid = std::min(T * K, E);
-                const int splitm_gy = std::min(T * K, U_grid + std::max(0, (T * K - U_grid) / 16));
+                const int U_grid = std::min(T * K_cur, E);
+                const int splitm_gy = std::min(T * K_cur, U_grid + std::max(0, (T * K_cur - U_grid) / 16));
                 solo::launch_moe_nvfp4_mxf4_n16_persist170<true>(
                     d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
                     d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
-                    dws, d_OutSlots, T, U_grid, H, I, nullptr, d_U_act, 0,
+                    dws, nullptr, T, U_grid, H, I, nullptr, d_U_act, dc.grid_override,
                     /*skip_f32_to_bf16=*/true, wrote_splitm, splitm_gy,
-                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true);
-                solo::launch_moe_reduce_shared_hc_wb(
-                    d_OutSlots, d_slot_map, d_Sh, d_X, d_w_sh_gate, d_Inj, d_Xhc, T, K, H);
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, d_OutSlots_f32);
+                solo::launch_moe_deterministic_reduce_f32_to_f32(d_OutSlots_f32, d_slot_map, dws.y_f32, T, K_cur, H);
+                solo::launch_moe_deterministic_reduce_f32_to_bf16(d_OutSlots_f32, d_slot_map, d_Ybf16, T, K_cur, H);
+                solo::moe_f32_shared_hc_wb_kernel<false><<<dim3(T, 4), 128>>>(
+                    dws.y_f32, d_Sh, d_X, d_w_sh_gate, d_Inj, d_Xhc, T, H);
                 CHECK_CUDA(cudaDeviceSynchronize());
-                out.resize(static_cast<size_t>(T) * 4 * H);
-                CHECK_CUDA(cudaMemcpy(out.data(), d_Xhc, out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+                out_hc.resize(static_cast<size_t>(T) * 4 * H);
+                out_y_f32.resize(static_cast<size_t>(T) * H);
+                out_y_bf16.resize(static_cast<size_t>(T) * H);
+                CHECK_CUDA(cudaMemcpy(out_hc.data(),     d_Xhc,     out_hc.size()     * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(out_y_f32.data(),  dws.y_f32, out_y_f32.size()  * sizeof(float),         cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(out_y_bf16.data(), d_Ybf16,   out_y_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+                if (verify_cpu_ref) {
+                    std::vector<float> h_slots_f32(static_cast<size_t>(T) * K_cur * H);
+                    std::vector<int32_t> h_smap(static_cast<size_t>(T) * K_cur);
+                    CHECK_CUDA(cudaMemcpy(h_slots_f32.data(), d_OutSlots_f32, h_slots_f32.size() * sizeof(float),   cudaMemcpyDeviceToHost));
+                    CHECK_CUDA(cudaMemcpy(h_smap.data(),      d_slot_map,     h_smap.size()      * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+                    std::vector<float> cpu_f32(static_cast<size_t>(T) * H);
+                    std::vector<__nv_bfloat16> cpu_bf16(static_cast<size_t>(T) * H);
+                    size_t nonzero_sub_bf16 = 0;
+                    for (int t = 0; t < T; ++t) {
+                        for (int h = 0; h < H; ++h) {
+                            float acc = 0.0f;
+                            for (int k = 0; k < K_cur; ++k) {
+                                const int sl = h_smap[static_cast<size_t>(t) * K_cur + k];
+                                const float v = h_slots_f32[static_cast<size_t>(sl) * H + h];
+                                if (k == 0 && (f32_bits(v) & 0xFFFFu) != 0u) ++nonzero_sub_bf16;
+                                acc = (k == 0) ? v : (acc + v);
+                            }
+                            cpu_f32[static_cast<size_t>(t) * H + h]  = acc;
+                            cpu_bf16[static_cast<size_t>(t) * H + h] = __float2bfloat16_rn(acc);
+                        }
+                    }
+                    // Prove OutSlots_f32 actually retains full FP32 mantissa bits (no BF16 pre-rounding!)
+                    CHECK(nonzero_sub_bf16 > static_cast<size_t>(T * H) / 2,
+                          "RC-2 %s T=%d K=%d OutSlots_f32 appears BF16-rounded! nonzero_low16=%zu",
+                          dc.label, T, K_cur, nonzero_sub_bf16);
+                    const DiffMetrics df = compare_f32(out_y_f32.data(), cpu_f32.data(), cpu_f32.size());
+                    const DiffMetrics db = compare_bf16(out_y_bf16.data(), cpu_bf16.data(), cpu_bf16.size());
+                    CHECK(df.diff_bits == 0 && df.n_nan_inf == 0 && db.diff_bits == 0 && db.n_nan_inf == 0,
+                          "RC-2 %s T=%d K=%d GPU vs CPU FP32 ref mismatch: f32_bits=%zu (max=%.3e) bf16_bits=%zu",
+                          dc.label, T, K_cur, df.diff_bits, df.max_abs, db.diff_bits);
+                }
             };
 
-            std::vector<__nv_bfloat16> ref_out;
+            std::vector<__nv_bfloat16> ref_hc, ref_bf16;
+            std::vector<float> ref_f32;
             for (int rep = 0; rep < kReplays; ++rep) {
-                std::vector<__nv_bfloat16> got;
-                run_once(id_perm, got);
+                std::vector<__nv_bfloat16> got_hc, got_bf16;
+                std::vector<float> got_f32;
+                run_once(id_perm, got_hc, got_f32, got_bf16, /*verify_cpu_ref=*/(rep == 0));
                 if (rep == 0) {
-                    ref_out = got;
+                    ref_hc   = got_hc;
+                    ref_f32  = got_f32;
+                    ref_bf16 = got_bf16;
                 } else {
-                    const DiffMetrics dm = compare_bf16(got.data(), ref_out.data(), got.size());
-                    CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
-                          "RC-2 MXF4-N16 T=%d replay %d non-deterministic: diff_bits=%zu max_abs=%.3e",
-                          T, rep, dm.diff_bits, dm.max_abs);
+                    const DiffMetrics dm_hc = compare_bf16(got_hc.data(),   ref_hc.data(),   got_hc.size());
+                    const DiffMetrics dm_f3 = compare_f32(got_f32.data(),   ref_f32.data(),  got_f32.size());
+                    const DiffMetrics dm_bf = compare_bf16(got_bf16.data(), ref_bf16.data(), got_bf16.size());
+                    CHECK(dm_hc.diff_bits == 0 && dm_hc.n_nan_inf == 0
+                          && dm_f3.diff_bits == 0 && dm_f3.n_nan_inf == 0
+                          && dm_bf.diff_bits == 0 && dm_bf.n_nan_inf == 0,
+                          "RC-2 %s T=%d K=%d replay %d non-deterministic: hc=%zu f32=%zu bf16=%zu",
+                          dc.label, T, K_cur, rep, dm_hc.diff_bits, dm_f3.diff_bits, dm_bf.diff_bits);
                 }
             }
-            std::vector<__nv_bfloat16> shuf_out;
-            run_once(shuf_perm, shuf_out);
+            std::vector<__nv_bfloat16> shuf_hc, shuf_bf16;
+            std::vector<float> shuf_f32;
+            run_once(shuf_perm, shuf_hc, shuf_f32, shuf_bf16, /*verify_cpu_ref=*/false);
             for (int i = 0; i < T; ++i) {
                 const int orig_idx = shuf_perm[i];
-                const DiffMetrics dm = compare_bf16(
-                    shuf_out.data() + static_cast<size_t>(i) * 4 * H,
-                    ref_out.data()  + static_cast<size_t>(orig_idx) * 4 * H,
+                const DiffMetrics dm_hc = compare_bf16(
+                    shuf_hc.data() + static_cast<size_t>(i) * 4 * H,
+                    ref_hc.data()  + static_cast<size_t>(orig_idx) * 4 * H,
                     4 * H);
-                CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
-                      "RC-2 MXF4-N16 T=%d slot-perm mismatch row %d (orig %d): diff_bits=%zu max_abs=%.3e",
-                      T, i, orig_idx, dm.diff_bits, dm.max_abs);
+                const DiffMetrics dm_f3 = compare_f32(
+                    shuf_f32.data() + static_cast<size_t>(i) * H,
+                    ref_f32.data()  + static_cast<size_t>(orig_idx) * H,
+                    H);
+                CHECK(dm_hc.diff_bits == 0 && dm_hc.n_nan_inf == 0 && dm_f3.diff_bits == 0 && dm_f3.n_nan_inf == 0,
+                      "RC-2 %s T=%d K=%d slot-perm mismatch row %d (orig %d): hc=%zu f32=%zu",
+                      dc.label, T, K_cur, i, orig_idx, dm_hc.diff_bits, dm_f3.diff_bits);
             }
-            std::printf("  [PASS] 7B (RC-2) MXF4-N16 MoE T=%2d (5x replay + slot-perm, non-atomic OutSlots): diff_bits=0\n", T);
+            std::printf("  [PASS] 7B (RC-2) MXF4-N16 MoE %-20s T=%2d K=%d (FP32 CPU ref 0-ULP + 5x replay + slot-perm): diff_bits=0\n",
+                        dc.label, T, K_cur);
         }
 
+        CHECK_CUDA(cudaFree(d_OutSlots_f32));
         CHECK_CUDA(cudaFree(dws.x_q4_hi));
         CHECK_CUDA(cudaFree(dws.x_s1_hi));
         CHECK_CUDA(cudaFree(dws.x_q4_lo));
@@ -3845,6 +3924,92 @@ static void run_suite7_moe_determinism() {
             }
             std::printf("  [PASS] 7C (RC-1) TC Prefill MoE T=%3d (%s, 5x replay + slot-perm, HC WB & deferred BF16): diff_bits=0\n",
                         T, (T >= 512) ? "BM128 1T" : "BM64 2T");
+        }
+
+        // --- 7C-Stripe: H-Striped L2-Resident BM128 1T Prefill (T=1152 > 1024) across K in {4, 6, 8} ---
+        // Directly exercises can_stripe + moe_deterministic_reduce_stripe_bf16_kernel<4/6/8> and verifies
+        // 0-ULP bit-exact parity vs full non-striped OutSlots + launch_moe_deterministic_reduce_bf16!
+        {
+            constexpr int T = 1152;
+            const int stripe_ks[] = {4, 6, 8};
+            __nv_bfloat16* d_Ybf16_ref = nullptr;
+            CHECK_CUDA(cudaMalloc(&d_Ybf16_ref, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16)));
+
+            std::vector<int> id_perm(T);
+            std::iota(id_perm.begin(), id_perm.end(), 0);
+            std::vector<int> shuf_perm = make_perm(T, 11, 29); // gcd(11, 1152) == 1
+
+            for (int K_cur : stripe_ks) {
+                auto run_striped = [&](const std::vector<int>& perm,
+                                       std::vector<__nv_bfloat16>& out_bf16,
+                                       bool cross_check_unstriped) {
+                    upload_permuted(perm, 0);
+                    solo::launch_router_topk_prefill(
+                        d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_exp_cnt, d_exp_cur,
+                        d_U_act, d_act_exp, d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K_cur);
+                    const int M_total = T * K_cur;
+                    const int U_grid  = std::min(M_total, E);
+                    bool did_stripe = false;
+                    solo::launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
+                        d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                        d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
+                        d_OutSlots, pws, T, M_total, U_grid, H, I, nullptr, d_U_act,
+                        true, -1, -1, -1, -1, -1, -1, /*write_out_slots=*/true,
+                        d_slot_map, d_Ybf16, K_cur, &did_stripe);
+                    CHECK(did_stripe, "7C-Stripe T=%d K=%d did NOT take H-striped path (can_stripe=false)!", T, K_cur);
+                    CHECK_CUDA(cudaDeviceSynchronize());
+                    out_bf16.resize(static_cast<size_t>(T) * H);
+                    CHECK_CUDA(cudaMemcpy(out_bf16.data(), d_Ybf16, out_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+                    if (cross_check_unstriped) {
+                        bool did_stripe_ref = true;
+                        solo::launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
+                            d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                            d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
+                            d_OutSlots, pws, T, M_total, U_grid, H, I, nullptr, d_U_act,
+                            true, -1, -1, -1, -1, -1, -1, /*write_out_slots=*/true,
+                            nullptr, nullptr, K_cur, &did_stripe_ref);
+                        CHECK(!did_stripe_ref, "7C-Stripe unstriped reference unexpectedly striped!");
+                        solo::launch_moe_deterministic_reduce_bf16(d_OutSlots, d_slot_map, d_Ybf16_ref, T, K_cur, H);
+                        CHECK_CUDA(cudaDeviceSynchronize());
+                        std::vector<__nv_bfloat16> ref_unstriped(static_cast<size_t>(T) * H);
+                        CHECK_CUDA(cudaMemcpy(ref_unstriped.data(), d_Ybf16_ref, ref_unstriped.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                        const DiffMetrics dm = compare_bf16(out_bf16.data(), ref_unstriped.data(), out_bf16.size());
+                        CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                              "7C-Stripe T=%d K=%d striped vs unstriped mismatch: diff_bits=%zu max_abs=%.3e",
+                              T, K_cur, dm.diff_bits, dm.max_abs);
+                    }
+                };
+
+                std::vector<__nv_bfloat16> ref_bf16;
+                for (int rep = 0; rep < kReplays; ++rep) {
+                    std::vector<__nv_bfloat16> got_bf16;
+                    run_striped(id_perm, got_bf16, /*cross_check_unstriped=*/(rep == 0));
+                    if (rep == 0) {
+                        ref_bf16 = got_bf16;
+                    } else {
+                        const DiffMetrics dm = compare_bf16(got_bf16.data(), ref_bf16.data(), got_bf16.size());
+                        CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                              "7C-Stripe T=%d K=%d replay %d non-deterministic: diff_bits=%zu",
+                              T, K_cur, rep, dm.diff_bits);
+                    }
+                }
+                std::vector<__nv_bfloat16> shuf_bf16;
+                run_striped(shuf_perm, shuf_bf16, /*cross_check_unstriped=*/false);
+                for (int i = 0; i < T; ++i) {
+                    const int orig_idx = shuf_perm[i];
+                    const DiffMetrics dm = compare_bf16(
+                        shuf_bf16.data() + static_cast<size_t>(i) * H,
+                        ref_bf16.data()  + static_cast<size_t>(orig_idx) * H,
+                        H);
+                    CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                          "7C-Stripe T=%d K=%d slot-perm mismatch row %d (orig %d): diff_bits=%zu",
+                          T, K_cur, i, orig_idx, dm.diff_bits);
+                }
+                std::printf("  [PASS] 7C (RC-1) H-Striped BM128 1T MoE T=%4d K=%d (striped==unstriped 0-ULP + 5x replay + slot-perm): diff_bits=0\n",
+                            T, K_cur);
+            }
+            CHECK_CUDA(cudaFree(d_Ybf16_ref));
         }
 
         CHECK_CUDA(cudaFree(pws.x_q4_hi));

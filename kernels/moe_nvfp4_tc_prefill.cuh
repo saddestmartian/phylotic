@@ -763,7 +763,7 @@ void moe_nvfp4_tc_down_kernel(
         #pragma unroll
         for (int ni = 0; ni < 8; ++ni) {
             const int c0 = n_block + wn * 64 + ni * 8 + t * 2;
-            if (c0 < H) {
+            if (c0 + 1 < H) {
                 if (r0 < mc) {
                     float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
                     float v1 = (TWO_TERM ? fmaf(dd_lo[ni][1], kInvRes, dd_hi[ni][1]) : dd_hi[ni][1]) * tw0;
@@ -1271,7 +1271,7 @@ void moe_nvfp4_tc_down_bm64_scatter_bf16_kernel(
     #pragma unroll
     for (int ni = 0; ni < 8; ++ni) {
         const int c0 = n_block + wn * 64 + ni * 8 + t * 2;
-        if (c0 < H) {
+        if (c0 + 1 < H) {
             if constexpr (WRITE_OUT_SLOTS) {
                 if (r0 < mc) {
                     float v0 = (TWO_TERM ? fmaf(dd_lo[ni][0], kInvRes, dd_hi[ni][0]) : dd_hi[ni][0]) * tw0;
@@ -2454,7 +2454,7 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
         if constexpr (WRITE_OUT_SLOTS) {
             const int o_stride = (out_stride > 0) ? out_stride : H;
             const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
-            if ((H & 7) == 0 && n_block + 128 <= H) {
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
                 const int hl   = lane & 15;
                 const int half = lane >> 4;
                 const int c_u4 = o_nblock + hl * 8;
@@ -2466,10 +2466,10 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
             } else {
                 const int c0 = n_block + lane * 2;
                 const int c1 = c0 + 64;
-                const bool ok_c0 = (c0 < H);
-                const bool ok_c1 = (c1 < H);
                 const int oc0 = o_nblock + lane * 2;
                 const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
                 for (int row = warp; row < mc; row += 8) {
                     const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                     const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -2481,8 +2481,8 @@ void moe_nvfp4_tc_down_bm128_1t_coal_kernel(
         } else {
             const int c0 = n_block + lane * 2;
             const int c1 = c0 + 64;
-            const bool ok_c0 = (c0 < H);
-            const bool ok_c1 = (c1 < H);
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
             for (int row = warp; row < mc; row += 8) {
                 const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                 const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -3205,7 +3205,7 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
         if constexpr (WRITE_OUT_SLOTS) {
             const int o_stride = (out_stride > 0) ? out_stride : H;
             const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
-            if ((H & 7) == 0 && n_block + 128 <= H) {
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
                 const int hl   = lane & 15;
                 const int half = lane >> 4;
                 const int c_u4 = o_nblock + hl * 8;
@@ -3217,10 +3217,10 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
             } else {
                 const int c0 = n_block + lane * 2;
                 const int c1 = c0 + 64;
-                const bool ok_c0 = (c0 < H);
-                const bool ok_c1 = (c1 < H);
                 const int oc0 = o_nblock + lane * 2;
                 const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
                 for (int row = warp; row < mc; row += 8) {
                     const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                     const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -3232,8 +3232,8 @@ void moe_nvfp4_tc_down_bm128_1t_coal_h2_kernel(
         } else {
             const int c0 = n_block + lane * 2;
             const int c1 = c0 + 64;
-            const bool ok_c0 = (c0 < H);
-            const bool ok_c1 = (c1 < H);
+            const bool ok_c0 = (c0 + 1 < H);
+            const bool ok_c1 = (c1 + 1 < H);
             for (int row = warp; row < mc; row += 8) {
                 const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                 const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -4085,7 +4085,7 @@ void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
         if constexpr (WRITE_OUT_SLOTS) {
             const int o_stride = (out_stride > 0) ? out_stride : H;
             const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
-            if ((H & 7) == 0 && n_block + 128 <= H) {
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
                 const int hl   = lane & 15;
                 const int half = lane >> 4;
                 const int c_u4 = o_nblock + hl * 8;
@@ -4097,10 +4097,10 @@ void moe_nvfp4_tc_down_bm128_1t_l1_kernel(
             } else {
                 const int c0 = n_block + lane * 2;
                 const int c1 = c0 + 64;
-                const bool ok_c0 = (c0 + 1 < H);
-                const bool ok_c1 = (c1 + 1 < H);
                 const int oc0 = o_nblock + lane * 2;
                 const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
                 for (int row = warp; row < mc; row += 4) {
                     const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                     const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -4445,7 +4445,7 @@ void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
         if constexpr (WRITE_OUT_SLOTS) {
             const int o_stride = (out_stride > 0) ? out_stride : H;
             const int o_nblock = (out_stride > 0) ? (n_idx * 128) : n_block;
-            if ((H & 7) == 0 && n_block + 128 <= H) {
+            if ((o_stride & 7) == 0 && n_block + 128 <= H && o_nblock + 128 <= o_stride) {
                 const int hl   = lane & 15;
                 const int half = lane >> 4;
                 const int c_u4 = o_nblock + hl * 8;
@@ -4457,10 +4457,10 @@ void moe_nvfp4_tc_down_bm128_1t_m3_kernel(
             } else {
                 const int c0 = n_block + lane * 2;
                 const int c1 = c0 + 64;
-                const bool ok_c0 = (c0 + 1 < H);
-                const bool ok_c1 = (c1 + 1 < H);
                 const int oc0 = o_nblock + lane * 2;
                 const int oc1 = oc0 + 64;
+                const bool ok_c0 = (c0 + 1 < H) && (oc0 + 1 < o_stride);
+                const bool ok_c1 = (c1 + 1 < H) && (oc1 + 1 < o_stride);
                 for (int row = warp; row < mc; row += 8) {
                     const __nv_bfloat162 v0 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][lane]);
                     const __nv_bfloat162 v1 = *reinterpret_cast<const __nv_bfloat162*>(&smem.epi.buf[row][32 + lane]);
@@ -4898,72 +4898,38 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
         M_q4_hi, M_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 }
 
-// L2-Resident H-Striped Deterministic Rank-Ordered Reduce (K == 8, H_stripe multiple of 256)
+inline int optc_moe_det_h_stripe() noexcept {
+    static const int env_h_stripe = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
+        if (!v || !*v) return 256; // 32 MiB OutSlots @ T=8192 -> 100% L2-resident on RTX 5090!
+        return std::atoi(v);
+    }();
+    return env_h_stripe;
+}
+
+// L2-Resident H-Striped Deterministic Rank-Ordered Reduce (1 <= K <= 8, H_stripe multiple of 256)
 //   - 1 warp (32T) per token, 8 warps/CTA -> 0 __syncthreads(), 0 B SMEM, 0 B spills!
+//   - Specialized K=4/6/8 (Qwen4-35B adaptive K=6/4 + standard K=8) + generic 1<=K<=8 warp-shfl loop
 //   - Keeps OutSlots <= 32 MiB (H_stripe=256 @ T=8192) inside RTX 5090 96 MiB L2 (zero DRAM round-trip!)
+template <int K_FIXED = 0>
 __global__ __launch_bounds__(256, 4)
 void moe_deterministic_reduce_stripe_bf16_kernel(
-    const __nv_bfloat16* __restrict__ OutSlots,      // [T*8, H_stripe]
-    const int32_t*       __restrict__ tok_slot_map,  // [T * 8]
+    const __nv_bfloat16* __restrict__ OutSlots,      // [T*K, H_stripe]
+    const int32_t*       __restrict__ tok_slot_map,  // [T * K]
     __nv_bfloat16*       __restrict__ Y_bf16,        // [T, H]
-    int T, int H, int h_beg, int H_stripe
+    int T, int K, int H, int h_beg, int H_stripe
 ) {
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
     const int t    = static_cast<int>(blockIdx.x) * 8 + warp;
     if (t >= T) return;
 
-    const int sl_lane = (lane < 8) ? __ldg(tok_slot_map + static_cast<size_t>(t) * 8 + lane) : 0;
-    const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
-    const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
-    const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
-    const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
-    const size_t o4 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 4)) * H_stripe;
-    const size_t o5 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 5)) * H_stripe;
-    const size_t o6 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 6)) * H_stripe;
-    const size_t o7 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 7)) * H_stripe;
+    const int K_eff = (K_FIXED > 0) ? K_FIXED : K;
+    const int sl_lane = (lane < K_eff) ? __ldg(tok_slot_map + static_cast<size_t>(t) * K_eff + lane) : 0;
     const uint64_t l2_pol = optc_l2_evict_first_policy();
     __nv_bfloat16* dst_row = Y_bf16 + static_cast<size_t>(t) * H + h_beg;
 
-    for (int i = lane * 8; i < H_stripe; i += 256) {
-        const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
-        const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
-        const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
-        const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
-
-        float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
-        float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
-        float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
-        float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
-        float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
-        float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
-        float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
-        float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
-
-        const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
-        const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
-
-        auto add_u4 = [&](const uint4& raw) {
-            a0 += __uint_as_float(raw.x << 16);
-            a1 += __uint_as_float(raw.x & 0xFFFF0000u);
-            a2 += __uint_as_float(raw.y << 16);
-            a3 += __uint_as_float(raw.y & 0xFFFF0000u);
-            a4 += __uint_as_float(raw.z << 16);
-            a5 += __uint_as_float(raw.z & 0xFFFF0000u);
-            a6 += __uint_as_float(raw.w << 16);
-            a7 += __uint_as_float(raw.w & 0xFFFF0000u);
-        };
-        add_u4(r2);
-        add_u4(r3);
-
-        const uint4 r6 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o6 + i), l2_pol);
-        const uint4 r7 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o7 + i), l2_pol);
-
-        add_u4(r4);
-        add_u4(r5);
-        add_u4(r6);
-        add_u4(r7);
-
+    auto store_u4 = [&](int i, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) {
         uint4 out_u4;
         auto* bv = reinterpret_cast<__nv_bfloat162*>(&out_u4);
         bv[0] = __floats2bfloat162_rn(a0, a1);
@@ -4971,6 +4937,160 @@ void moe_deterministic_reduce_stripe_bf16_kernel(
         bv[2] = __floats2bfloat162_rn(a4, a5);
         bv[3] = __floats2bfloat162_rn(a6, a7);
         *reinterpret_cast<uint4*>(dst_row + i) = out_u4;
+    };
+
+    if constexpr (K_FIXED == 8) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        const size_t o4 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 4)) * H_stripe;
+        const size_t o5 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 5)) * H_stripe;
+        const size_t o6 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 6)) * H_stripe;
+        const size_t o7 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 7)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
+            float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
+            float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
+            float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
+            float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
+            float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
+            float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
+            float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
+
+            const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
+            const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
+
+            auto add_u4 = [&](const uint4& raw) {
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            };
+            add_u4(r2);
+            add_u4(r3);
+
+            const uint4 r6 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o6 + i), l2_pol);
+            const uint4 r7 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o7 + i), l2_pol);
+
+            add_u4(r4);
+            add_u4(r5);
+            add_u4(r6);
+            add_u4(r7);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else if constexpr (K_FIXED == 6) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        const size_t o4 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 4)) * H_stripe;
+        const size_t o5 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 5)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
+            float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
+            float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
+            float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
+            float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
+            float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
+            float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
+            float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
+
+            const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
+            const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
+
+            auto add_u4 = [&](const uint4& raw) {
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            };
+            add_u4(r2);
+            add_u4(r3);
+            add_u4(r4);
+            add_u4(r5);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else if constexpr (K_FIXED == 4) {
+        const size_t o0 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 0)) * H_stripe;
+        const size_t o1 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 1)) * H_stripe;
+        const size_t o2 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 2)) * H_stripe;
+        const size_t o3 = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, 3)) * H_stripe;
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+            const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+            const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+            const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+            float a0 = ((__uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16))         + __uint_as_float(r2.x << 16))         + __uint_as_float(r3.x << 16);
+            float a1 = ((__uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u)) + __uint_as_float(r2.x & 0xFFFF0000u)) + __uint_as_float(r3.x & 0xFFFF0000u);
+            float a2 = ((__uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16))         + __uint_as_float(r2.y << 16))         + __uint_as_float(r3.y << 16);
+            float a3 = ((__uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u)) + __uint_as_float(r2.y & 0xFFFF0000u)) + __uint_as_float(r3.y & 0xFFFF0000u);
+            float a4 = ((__uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16))         + __uint_as_float(r2.z << 16))         + __uint_as_float(r3.z << 16);
+            float a5 = ((__uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u)) + __uint_as_float(r2.z & 0xFFFF0000u)) + __uint_as_float(r3.z & 0xFFFF0000u);
+            float a6 = ((__uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16))         + __uint_as_float(r2.w << 16))         + __uint_as_float(r3.w << 16);
+            float a7 = ((__uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u)) + __uint_as_float(r2.w & 0xFFFF0000u)) + __uint_as_float(r3.w & 0xFFFF0000u);
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    } else {
+        for (int i = lane * 8; i < H_stripe; i += 256) {
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+            for (int k = 0; k < K_eff; ++k) {
+                const size_t ok = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, k)) * H_stripe;
+                const uint4 raw = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + ok + i), l2_pol);
+                a0 += __uint_as_float(raw.x << 16);
+                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                a2 += __uint_as_float(raw.y << 16);
+                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                a4 += __uint_as_float(raw.z << 16);
+                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                a6 += __uint_as_float(raw.w << 16);
+                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            }
+            store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
+        }
+    }
+}
+
+inline void launch_moe_deterministic_reduce_stripe_bf16(
+    const __nv_bfloat16* OutSlots,
+    const int32_t* tok_slot_map,
+    __nv_bfloat16* Y_bf16,
+    int T, int K, int H, int h_beg, int H_stripe,
+    cudaStream_t stream = nullptr
+) {
+    const int red_ctas = (T + 7) >> 3;
+    if (K == 8) {
+        moe_deterministic_reduce_stripe_bf16_kernel<8><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 8, H, h_beg, H_stripe);
+    } else if (K == 6) {
+        moe_deterministic_reduce_stripe_bf16_kernel<6><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 6, H, h_beg, H_stripe);
+    } else if (K == 4) {
+        moe_deterministic_reduce_stripe_bf16_kernel<4><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, 4, H, h_beg, H_stripe);
+    } else {
+        moe_deterministic_reduce_stripe_bf16_kernel<0><<<red_ctas, 256, 0, stream>>>(
+            OutSlots, tok_slot_map, Y_bf16, T, K, H, h_beg, H_stripe);
     }
 }
 
@@ -5000,13 +5120,9 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     bool* out_did_stripe_reduce = nullptr
 ) {
     if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
-    static const int env_h_stripe = []() -> int {
-        const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
-        if (!v || !*v) return 256; // 32 MiB OutSlots @ T=8192 -> 100% L2-resident on RTX 5090!
-        return std::atoi(v);
-    }();
+    const int env_h_stripe = optc_moe_det_h_stripe();
     const bool can_stripe = write_out_slots && (Y_reduced_bf16 != nullptr) && (tok_slot_map_reduce != nullptr)
-                         && (K_reduce == 8) && (T > 1024) && (env_h_stripe >= 256)
+                         && (K_reduce >= 1 && K_reduce <= 8) && (T > 1024) && (env_h_stripe >= 256)
                          && ((env_h_stripe & 255) == 0) && ((H % env_h_stripe) == 0);
 
     const bool use_h2 = ((h2_override >= 0) ? (h2_override != 0) : optc_moe_prefill_h2())
@@ -5087,11 +5203,10 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
                    !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
         }();
         if (can_stripe) {
-            const int red_ctas = (T + 7) >> 3;
             for (int h_beg = 0; h_beg < H; h_beg += env_h_stripe) {
                 run_down(use_down_l1, use_down_m3, use_down_h2, h_beg, env_h_stripe);
-                moe_deterministic_reduce_stripe_bf16_kernel<<<red_ctas, 256, 0, stream>>>(
-                    Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, H, h_beg, env_h_stripe);
+                launch_moe_deterministic_reduce_stripe_bf16(
+                    Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, K_reduce, H, h_beg, env_h_stripe, stream);
             }
             if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = true;
         } else {
@@ -5117,11 +5232,10 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     }
 
     if (can_stripe) {
-        const int red_ctas = (T + 7) >> 3;
         for (int h_beg = 0; h_beg < H; h_beg += env_h_stripe) {
             run_down(false, false, false, h_beg, env_h_stripe);
-            moe_deterministic_reduce_stripe_bf16_kernel<<<red_ctas, 256, 0, stream>>>(
-                Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, H, h_beg, env_h_stripe);
+            launch_moe_deterministic_reduce_stripe_bf16(
+                Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, K_reduce, H, h_beg, env_h_stripe, stream);
         }
         if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = true;
     } else {

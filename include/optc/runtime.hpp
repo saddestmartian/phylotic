@@ -98,7 +98,9 @@ struct DecodeScratch {
     int32_t* tok_slot_map = nullptr;
     __nv_bfloat16* moe_mid = nullptr;
     __nv_bfloat16* moe_out_slots = nullptr;
+    size_t   moe_out_slots_bytes = 0;
     float*   logits = nullptr;
+    size_t   logits_f32_cap = 0;
     float*   argmax_blk_val = nullptr;
     int32_t* argmax_blk_idx = nullptr;
     int32_t* out_tokens = nullptr;
@@ -256,10 +258,12 @@ public:
         const size_t out_rows   = std::max(static_cast<size_t>(out_dec_slots), static_cast<size_t>(max_T));
         scratch.moe_mid         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(dec_slots) * shape.moe_intermediate);
         scratch.moe_out_slots   = arena.alloc_typed<__nv_bfloat16>(out_rows * shape.hidden_size);
+        scratch.moe_out_slots_bytes = out_rows * static_cast<size_t>(shape.hidden_size) * sizeof(__nv_bfloat16);
         const int head_T      = (max_T < eff_head_cap) ? max_T : eff_head_cap;
         const size_t tidar_lg = static_cast<size_t>(head_T) * shape.n_experts * std::max(1, shape.hidden_size / 256);
         const size_t logit_n  = std::max({static_cast<size_t>(head_T) * V, static_cast<size_t>(max_T) * shape.n_experts, tidar_lg});
         scratch.logits        = arena.alloc_typed<float>(logit_n);
+        scratch.logits_f32_cap = logit_n;
         const size_t argmax_blk_n = std::max(
             static_cast<size_t>(head_T) * 256,
             static_cast<size_t>(std::min(head_T, 16)) * static_cast<size_t>(kernels::kLmHeadFusedTopk680Blocks)

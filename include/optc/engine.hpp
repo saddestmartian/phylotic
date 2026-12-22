@@ -8089,10 +8089,26 @@ public:
         const int min_dec_t = (w3c_moe_decode_tc_min_t < 2) ? 2 : w3c_moe_decode_tc_min_t;
         const int max_dec_t = use_w6a_fast_t64 ? 64 : 32;
         const bool t64_router_ok = (T <= 32) || (s.n_experts > 0 && s.n_experts <= 256 && ((s.n_experts % 8) == 0) && K > 0 && K <= 8 && s.n_experts >= K);
+        // Zero-arena-growth FP32 OutSlots[T*K, H] (max 4.0 MiB @ B=64,K=8,H=2048): reuse dead rt.scratch.logits (30+ MiB, overwritten by router right before Down!) or moe_out_slots / pool_layer!
+        const size_t need_dec_slots_f32 = static_cast<size_t>(T) * K * H;
+        const size_t need_dec_slots_f32_bytes = need_dec_slots_f32 * sizeof(float);
+        const size_t dec_dtmp_avail_bytes = (dTmp != nullptr && dQsaBuf != nullptr &&
+                                             reinterpret_cast<uintptr_t>(dQsaBuf) >= reinterpret_cast<uintptr_t>(dTmp))
+            ? ((reinterpret_cast<uintptr_t>(dQsaBuf) - reinterpret_cast<uintptr_t>(dTmp))
+               + d_qsa_buf_bf16_cap_ * sizeof(__nv_bfloat16))
+            : 0ULL;
+        float* dec_out_slots_f32 = nullptr;
+        if (rt.scratch.logits != nullptr && rt.scratch.logits_f32_cap >= need_dec_slots_f32) {
+            dec_out_slots_f32 = rt.scratch.logits;
+        } else if (rt.scratch.moe_out_slots != nullptr && rt.scratch.moe_out_slots_bytes >= need_dec_slots_f32_bytes) {
+            dec_out_slots_f32 = reinterpret_cast<float*>(rt.scratch.moe_out_slots);
+        } else if (dTmp != nullptr && dec_dtmp_avail_bytes >= need_dec_slots_f32_bytes) {
+            dec_out_slots_f32 = reinterpret_cast<float*>(dTmp);
+        }
         const bool can_w3c_dec = use_w3c_moe_decode_tc && !canonical_prefix_invariant && !use_tc_prefill
                               && (rt.decode_moe_mxf4_mode == 0) && (T >= min_dec_t) && (T <= max_dec_t) && t64_router_ok
                               && (rt.scratch.moe_dec_max_T >= T) && (rt.scratch.moe_mxf4_dec_ws.d_sync != nullptr)
-                              && (rt.scratch.moe_mxf4_dec_ws.y_f32 != nullptr)
+                              && (rt.scratch.moe_mxf4_dec_ws.y_f32 != nullptr) && (dec_out_slots_f32 != nullptr)
                               && ((H % 256) == 0) && ((s.moe_intermediate % 128) == 0);
         if (can_w3c_dec) {
             const int U_grid = (T * K < s.n_experts) ? (T * K) : s.n_experts;
@@ -8121,7 +8137,7 @@ public:
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, T, H, s.n_experts, K, st_main, ema_ptr);
             }
-            // Deterministic non-atomic OutSlots -> rank-ordered k=0..K-1 reduce (eliminates red_add_f32 order jitter!)
+            // Deterministic non-atomic FP32 OutSlots -> exact rank-ordered FP32 k=0..K-1 reduce (zero BF16 pre-rounding, zero red_add_f32 order jitter!)
             const bool use_splitm     = want_w9b_moe && wrote_splitm;
             const int  splitm_grid_y  = std::min(T * K, U_grid + std::max(0, (T * K - U_grid) / 16));
             if (use_w3c_moe_decode_1t || use_w5b_moe_1t_decode) {
@@ -8132,10 +8148,10 @@ public:
                     lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
                     rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
                     rt.scratch.tok_weights,
-                    rt.scratch.moe_mxf4_dec_ws, rt.scratch.moe_out_slots,
+                    rt.scratch.moe_mxf4_dec_ws, nullptr,
                     T, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
                     /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
-                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true);
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32);
             } else {
                 kernels::launch_moe_nvfp4_mxf4_n16_persist170<true>(
                     dY_in,
@@ -8144,17 +8160,17 @@ public:
                     lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
                     rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
                     rt.scratch.tok_weights,
-                    rt.scratch.moe_mxf4_dec_ws, rt.scratch.moe_out_slots,
+                    rt.scratch.moe_mxf4_dec_ws, nullptr,
                     T, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
                     /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
-                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true);
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32);
             }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (!is_static_mlp) {
+                kernels::launch_moe_deterministic_reduce_f32_to_f32(
+                    dec_out_slots_f32, rt.scratch.tok_slot_map,
+                    rt.scratch.moe_mxf4_dec_ws.y_f32, T, K, H, st_main);
                 if (allow_defer_moe_wb && out_deferred_wb != nullptr) {
-                    kernels::launch_moe_deterministic_reduce_to_f32(
-                        rt.scratch.moe_out_slots, rt.scratch.tok_slot_map,
-                        rt.scratch.moe_mxf4_dec_ws.y_f32, T, K, H, st_main);
                     out_deferred_wb->moe_y_f32  = rt.scratch.moe_mxf4_dec_ws.y_f32;
                     out_deferred_wb->moe_y_bf16 = nullptr;
                     out_deferred_wb->shared_out = dY_sh;
@@ -8162,13 +8178,13 @@ public:
                     out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
                     out_deferred_wb->prev_inj   = mlp_inj_ptr;
                 } else {
-                    kernels::launch_moe_reduce_shared_hc_wb(
-                        rt.scratch.moe_out_slots, rt.scratch.tok_slot_map, dY_sh, dY_in,
-                        lw.shared_expert_gate, mlp_inj_ptr, dX, T, K, H, st_main);
+                    kernels::moe_f32_shared_hc_wb_kernel<false><<<dim3(T, 4), 128, 0, st_main>>>(
+                        rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
+                        lw.shared_expert_gate, mlp_inj_ptr, dX, T, H);
                 }
             } else {
-                kernels::launch_moe_deterministic_reduce_bf16(
-                    rt.scratch.moe_out_slots, rt.scratch.tok_slot_map, dY, T, K, H, st_main);
+                kernels::launch_moe_deterministic_reduce_f32_to_bf16(
+                    dec_out_slots_f32, rt.scratch.tok_slot_map, dY, T, K, H, st_main);
                 kernels::bf16_gated_shared_add_kernel<<<T, 256, 0, st_main>>>(
                     dY, dY_sh, dY_in, lw.shared_expert_gate, T, H);
                 kernels::launch_hc_static_writeback_bf16(dX, dY, lw.mlp_hc_static_inj, T, H, st_main);
@@ -8200,18 +8216,25 @@ public:
             rt.use_w3c_router_prefill_v2 = (use_w3c_router_prefill_v2 && !canonical_prefix_invariant);
             rt.use_w3c_moe_prefill_bm128 = (use_w3c_moe_prefill_bm128 && !canonical_prefix_invariant);
 
-            // Reuse dead pool_layer (dTmp + dTmp2 + dQsaBuf >= 288 MiB @ 8K) as non-atomic OutSlots[T*K, H] (0 B extra arena!)
+            // Reuse dead pool_layer (dTmp + dTmp2 + dQsaBuf >= 288 MiB @ 8K) as non-atomic OutSlots (0 B extra arena!)
+            const bool will_run_bm128 = rt.prefill_moe_one_term && rt.use_w3c_moe_prefill_bm128 && (T >= 512)
+                                     && ((H % 128) == 0) && ((s.moe_intermediate % 128) == 0);
+            const int  env_h_stripe   = kernels::optc_moe_det_h_stripe();
+            const bool will_stripe_dtmp = will_run_bm128 && (K >= 1 && K <= 8) && (T > 1024)
+                                       && (env_h_stripe >= 256) && ((env_h_stripe & 255) == 0) && ((H % env_h_stripe) == 0)
+                                       && (is_static_mlp ? (dY != nullptr) : (rt.scratch.moe_out_slots != nullptr));
             const size_t need_slots_bytes = static_cast<size_t>(T) * K * H * sizeof(__nv_bfloat16);
+            const size_t need_dtmp_bytes  = will_stripe_dtmp
+                ? (static_cast<size_t>(T) * K * env_h_stripe * sizeof(__nv_bfloat16))
+                : need_slots_bytes;
             const size_t dtmp_avail_bytes = (dTmp != nullptr && dQsaBuf != nullptr &&
                                              reinterpret_cast<uintptr_t>(dQsaBuf) >= reinterpret_cast<uintptr_t>(dTmp))
                 ? ((reinterpret_cast<uintptr_t>(dQsaBuf) - reinterpret_cast<uintptr_t>(dTmp))
-                   + static_cast<size_t>(max_batch_cap) * static_cast<size_t>(s.qsa_q_heads) * static_cast<size_t>(s.qsa_head_dim) * sizeof(__nv_bfloat16))
+                   + d_qsa_buf_bf16_cap_ * sizeof(__nv_bfloat16))
                 : 0ULL;
-            const size_t out_slots_cap_bytes =
-                static_cast<size_t>(std::max(std::min(std::max(12, max_batch_cap), 64) * 8, std::max(12, max_batch_cap)))
-                * H * sizeof(__nv_bfloat16);
+            const size_t out_slots_cap_bytes = rt.scratch.moe_out_slots_bytes;
             __nv_bfloat16* prefill_out_slots = nullptr;
-            if (dtmp_avail_bytes >= need_slots_bytes) {
+            if (dtmp_avail_bytes >= need_dtmp_bytes) {
                 prefill_out_slots = dTmp;
             } else if (out_slots_cap_bytes >= need_slots_bytes) {
                 prefill_out_slots = rt.scratch.moe_out_slots;
@@ -12893,10 +12916,25 @@ public:
         const int U_grid = (U_bound_T * K < s.n_experts) ? (U_bound_T * K) : s.n_experts;
 
         const int min_dec_t = (w3c_moe_decode_tc_min_t < 2) ? 2 : w3c_moe_decode_tc_min_t;
+        const size_t need_tidar_slots_f32 = static_cast<size_t>(T_tot) * K * H;
+        const size_t need_tidar_slots_f32_bytes = need_tidar_slots_f32 * sizeof(float);
+        const size_t tidar_dtmp_avail_bytes = (dTmp != nullptr && dQsaBuf != nullptr &&
+                                               reinterpret_cast<uintptr_t>(dQsaBuf) >= reinterpret_cast<uintptr_t>(dTmp))
+            ? ((reinterpret_cast<uintptr_t>(dQsaBuf) - reinterpret_cast<uintptr_t>(dTmp))
+               + d_qsa_buf_bf16_cap_ * sizeof(__nv_bfloat16))
+            : 0ULL;
+        float* tidar_out_slots_f32 = nullptr;
+        if (rt.scratch.logits != nullptr && rt.scratch.logits_f32_cap >= need_tidar_slots_f32) {
+            tidar_out_slots_f32 = rt.scratch.logits;
+        } else if (rt.scratch.moe_out_slots != nullptr && rt.scratch.moe_out_slots_bytes >= need_tidar_slots_f32_bytes) {
+            tidar_out_slots_f32 = reinterpret_cast<float*>(rt.scratch.moe_out_slots);
+        } else if (dTmp != nullptr && tidar_dtmp_avail_bytes >= need_tidar_slots_f32_bytes) {
+            tidar_out_slots_f32 = reinterpret_cast<float*>(dTmp);
+        }
         const bool can_w3c_dec = use_w3c_moe_decode_tc && !canonical_prefix_invariant
                               && (rt.decode_moe_mxf4_mode == 0) && (T_tot >= min_dec_t) && (T_tot <= 32)
                               && (rt.scratch.moe_dec_max_T >= T_tot) && (rt.scratch.moe_mxf4_dec_ws.d_sync != nullptr)
-                              && (rt.scratch.moe_mxf4_dec_ws.y_f32 != nullptr)
+                              && (rt.scratch.moe_mxf4_dec_ws.y_f32 != nullptr) && (tidar_out_slots_f32 != nullptr)
                               && ((H % 256) == 0) && ((s.moe_intermediate % 128) == 0);
         const bool want_w9b_moe = can_w3c_dec && !canonical_prefix_invariant && kernels::optc_use_w9b_moe()
                                && kernels::optc_use_w5b5_moe() && rt.scratch.moe_mxf4_dec_ws.has_splitm_tiles();
@@ -12918,14 +12956,12 @@ public:
             reuse_split, pool_k, canonical_prefix_invariant, layer_u_stats, T_ver, copy_row0_to_t,
             want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm);
 
+        (void)prev_moe_wb_deferred;
         if (can_w3c_dec) {
-            const bool fuse_f32_wb     = !canonical_prefix_invariant && kernels::optc_use_w8a2_moe()
-                                      && kernels::optc_use_w5b5_moe() && !is_static_mlp && (T_tot >= 2);
+            // Deterministic non-atomic FP32 OutSlots -> exact rank-ordered FP32 k=0..K-1 reduce (matches decode path bit-for-bit!)
             const bool use_splitm      = want_w9b_moe && wrote_splitm;
             const int  max_tiles_exact = std::min(T_tot * K, U_grid + std::max(0, (T_tot * K - U_grid) / 16));
             const int  splitm_grid_y   = tidar_verifier_reuse ? std::min(max_tiles_exact, 64) : max_tiles_exact;
-            const bool skip_zero_y     = want_w9b_moe && (li > 0) && !prev_moe_wb_deferred;
-            const bool self_zero_y     = want_w9b_moe;
             if (use_w3c_moe_decode_1t || use_w5b_moe_1t_decode) {
                 kernels::launch_moe_nvfp4_mxf4_n16_persist170<false>(
                     dY_in,
@@ -12934,9 +12970,10 @@ public:
                     lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
                     rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
                     rt.scratch.tok_weights,
-                    rt.scratch.moe_mxf4_dec_ws, rt.scratch.moe_out_slots,
-                    T_tot, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0, fuse_f32_wb,
-                    use_splitm, splitm_grid_y, skip_zero_y, self_zero_y);
+                    rt.scratch.moe_mxf4_dec_ws, nullptr,
+                    T_tot, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
+                    /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, tidar_out_slots_f32);
             } else {
                 kernels::launch_moe_nvfp4_mxf4_n16_persist170<true>(
                     dY_in,
@@ -12945,37 +12982,34 @@ public:
                     lw.moe.wd_q4, lw.moe.wd_s1, lw.moe.wd_s2,
                     rt.scratch.active_exp, rt.scratch.tok_offsets, rt.scratch.tok_ids,
                     rt.scratch.tok_weights,
-                    rt.scratch.moe_mxf4_dec_ws, rt.scratch.moe_out_slots,
-                    T_tot, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0, fuse_f32_wb,
-                    use_splitm, splitm_grid_y, skip_zero_y, self_zero_y);
+                    rt.scratch.moe_mxf4_dec_ws, nullptr,
+                    T_tot, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
+                    /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, tidar_out_slots_f32);
             }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (!is_static_mlp) {
-                if (fuse_f32_wb) {
-                    if (allow_defer_moe_wb && out_deferred_wb != nullptr) {
-                        out_deferred_wb->moe_y_f32  = rt.scratch.moe_mxf4_dec_ws.y_f32;
-                        out_deferred_wb->shared_out = dY_sh;
-                        out_deferred_wb->mlp_x_in   = dY_in;
-                        out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
-                        out_deferred_wb->prev_inj   = mlp_inj_ptr;
-                    } else if (self_zero_y) {
-                        kernels::moe_f32_shared_hc_wb_kernel<true><<<dim3(T_tot, 4), 128, 0, st_main>>>(
-                            rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
-                            lw.shared_expert_gate, mlp_inj_ptr, dX, T_tot, H);
-                    } else {
-                        kernels::moe_f32_shared_hc_wb_kernel<false><<<dim3(T_tot, 4), 128, 0, st_main>>>(
-                            rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
-                            lw.shared_expert_gate, mlp_inj_ptr, dX, T_tot, H);
-                    }
+                kernels::launch_moe_deterministic_reduce_f32_to_f32(
+                    tidar_out_slots_f32, rt.scratch.tok_slot_map,
+                    rt.scratch.moe_mxf4_dec_ws.y_f32, T_tot, K, H, st_main);
+                if (allow_defer_moe_wb && out_deferred_wb != nullptr) {
+                    out_deferred_wb->moe_y_f32  = rt.scratch.moe_mxf4_dec_ws.y_f32;
+                    out_deferred_wb->moe_y_bf16 = nullptr;
+                    out_deferred_wb->shared_out = dY_sh;
+                    out_deferred_wb->mlp_x_in   = dY_in;
+                    out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
+                    out_deferred_wb->prev_inj   = mlp_inj_ptr;
                 } else {
-                    kernels::moe_bf16_shared_hc_wb_kernel<<<T_tot, 256, 0, st_main>>>(
-                        rt.scratch.moe_out_slots, dY_sh, dY_in,
+                    kernels::moe_f32_shared_hc_wb_kernel<false><<<dim3(T_tot, 4), 128, 0, st_main>>>(
+                        rt.scratch.moe_mxf4_dec_ws.y_f32, dY_sh, dY_in,
                         lw.shared_expert_gate, mlp_inj_ptr, dX, T_tot, H);
                 }
             } else {
+                kernels::launch_moe_deterministic_reduce_f32_to_bf16(
+                    tidar_out_slots_f32, rt.scratch.tok_slot_map, dY, T_tot, K, H, st_main);
                 kernels::bf16_gated_shared_add_kernel<<<T_tot, 256, 0, st_main>>>(
-                    rt.scratch.moe_out_slots, dY_sh, dY_in, lw.shared_expert_gate, T_tot, H);
-                kernels::launch_hc_static_writeback_bf16(dX, rt.scratch.moe_out_slots, lw.mlp_hc_static_inj, T_tot, H, st_main);
+                    dY, dY_sh, dY_in, lw.shared_expert_gate, T_tot, H);
+                kernels::launch_hc_static_writeback_bf16(dX, dY, lw.mlp_hc_static_inj, T_tot, H, st_main);
             }
             return;
         }

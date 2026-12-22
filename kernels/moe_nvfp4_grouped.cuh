@@ -1195,13 +1195,15 @@ inline void launch_moe_reduce_shared_hc_wb(
     }
 }
 
-// Fast 0-Spill Vectorized Deterministic Rank-Ordered Reduce (`OutSlots[M_total, H]` -> `Y_bf16[T, H]` or `Y_f32[T, H]`)
-template <bool OUT_F32 = false>
+// Fast 0-Spill Vectorized Deterministic Rank-Ordered Reduce:
+//   - IN_F32=false: `OutSlots[M_total, H]` (BF16) -> `Y_bf16[T, H]` or `Y_f32[T, H]`
+//   - IN_F32=true:  `OutSlots_f32[M_total, H]` (FP32, float4 streaming loads) -> `Y_bf16[T, H]` (single final BF16 round!) or `Y_f32[T, H]`
+template <bool OUT_F32 = false, bool IN_F32 = false>
 __global__ __launch_bounds__(256, 4)
 void moe_deterministic_reduce_fast_kernel(
-    const __nv_bfloat16* __restrict__ OutSlots,
-    const int32_t*       __restrict__ tok_slot_map,
-    void*                __restrict__ Y_out,
+    const void*    __restrict__ OutSlots_raw,
+    const int32_t* __restrict__ tok_slot_map,
+    void*          __restrict__ Y_out,
     int T, int K, int H
 ) {
     const int t = static_cast<int>(blockIdx.x);
@@ -1213,6 +1215,128 @@ void moe_deterministic_reduce_fast_kernel(
     }
     __syncthreads();
 
+    if constexpr (IN_F32) {
+        const float* OutSlots_f32 = reinterpret_cast<const float*>(OutSlots_raw);
+        auto write_vec4 = [&](int i, float a0, float a1, float a2, float a3) {
+            if constexpr (OUT_F32) {
+                *reinterpret_cast<float4*>(reinterpret_cast<float*>(Y_out) + static_cast<size_t>(t) * H + i) =
+                    make_float4(a0, a1, a2, a3);
+            } else {
+                __nv_bfloat162 b0 = __floats2bfloat162_rn(a0, a1);
+                __nv_bfloat162 b1 = __floats2bfloat162_rn(a2, a3);
+                uint2 pack;
+                pack.x = *reinterpret_cast<const uint32_t*>(&b0);
+                pack.y = *reinterpret_cast<const uint32_t*>(&b1);
+                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(Y_out) + static_cast<size_t>(t) * H + i) = pack;
+            }
+        };
+        if ((H & 3) == 0) {
+            const uint64_t l2_pol = optc_l2_evict_first_policy();
+            auto ld_f4 = [&](size_t off) -> float4 {
+                const uint4 u = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots_f32 + off), l2_pol);
+                return make_float4(__uint_as_float(u.x), __uint_as_float(u.y), __uint_as_float(u.z), __uint_as_float(u.w));
+            };
+            if (K == 8) {
+                const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
+                const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
+                const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
+                const size_t o3 = static_cast<size_t>(sh_slots[3]) * H;
+                const size_t o4 = static_cast<size_t>(sh_slots[4]) * H;
+                const size_t o5 = static_cast<size_t>(sh_slots[5]) * H;
+                const size_t o6 = static_cast<size_t>(sh_slots[6]) * H;
+                const size_t o7 = static_cast<size_t>(sh_slots[7]) * H;
+                for (int i = tid * 4; i < H; i += 256 * 4) {
+                    const float4 r0 = ld_f4(o0 + i);
+                    const float4 r1 = ld_f4(o1 + i);
+                    const float4 r2 = ld_f4(o2 + i);
+                    const float4 r3 = ld_f4(o3 + i);
+                    float a0 = r0.x + r1.x;
+                    float a1 = r0.y + r1.y;
+                    float a2 = r0.z + r1.z;
+                    float a3 = r0.w + r1.w;
+                    const float4 r4 = ld_f4(o4 + i);
+                    const float4 r5 = ld_f4(o5 + i);
+                    a0 = (a0 + r2.x) + r3.x;
+                    a1 = (a1 + r2.y) + r3.y;
+                    a2 = (a2 + r2.z) + r3.z;
+                    a3 = (a3 + r2.w) + r3.w;
+                    const float4 r6 = ld_f4(o6 + i);
+                    const float4 r7 = ld_f4(o7 + i);
+                    a0 = (((a0 + r4.x) + r5.x) + r6.x) + r7.x;
+                    a1 = (((a1 + r4.y) + r5.y) + r6.y) + r7.y;
+                    a2 = (((a2 + r4.z) + r5.z) + r6.z) + r7.z;
+                    a3 = (((a3 + r4.w) + r5.w) + r6.w) + r7.w;
+                    write_vec4(i, a0, a1, a2, a3);
+                }
+            } else if (K == 6) {
+                const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
+                const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
+                const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
+                const size_t o3 = static_cast<size_t>(sh_slots[3]) * H;
+                const size_t o4 = static_cast<size_t>(sh_slots[4]) * H;
+                const size_t o5 = static_cast<size_t>(sh_slots[5]) * H;
+                for (int i = tid * 4; i < H; i += 256 * 4) {
+                    const float4 r0 = ld_f4(o0 + i);
+                    const float4 r1 = ld_f4(o1 + i);
+                    const float4 r2 = ld_f4(o2 + i);
+                    const float4 r3 = ld_f4(o3 + i);
+                    float a0 = r0.x + r1.x;
+                    float a1 = r0.y + r1.y;
+                    float a2 = r0.z + r1.z;
+                    float a3 = r0.w + r1.w;
+                    const float4 r4 = ld_f4(o4 + i);
+                    const float4 r5 = ld_f4(o5 + i);
+                    a0 = (((a0 + r2.x) + r3.x) + r4.x) + r5.x;
+                    a1 = (((a1 + r2.y) + r3.y) + r4.y) + r5.y;
+                    a2 = (((a2 + r2.z) + r3.z) + r4.z) + r5.z;
+                    a3 = (((a3 + r2.w) + r3.w) + r4.w) + r5.w;
+                    write_vec4(i, a0, a1, a2, a3);
+                }
+            } else if (K == 4) {
+                const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
+                const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
+                const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
+                const size_t o3 = static_cast<size_t>(sh_slots[3]) * H;
+                for (int i = tid * 4; i < H; i += 256 * 4) {
+                    const float4 r0 = ld_f4(o0 + i);
+                    const float4 r1 = ld_f4(o1 + i);
+                    const float4 r2 = ld_f4(o2 + i);
+                    const float4 r3 = ld_f4(o3 + i);
+                    const float a0 = ((r0.x + r1.x) + r2.x) + r3.x;
+                    const float a1 = ((r0.y + r1.y) + r2.y) + r3.y;
+                    const float a2 = ((r0.z + r1.z) + r2.z) + r3.z;
+                    const float a3 = ((r0.w + r1.w) + r2.w) + r3.w;
+                    write_vec4(i, a0, a1, a2, a3);
+                }
+            } else {
+                for (int i = tid * 4; i < H; i += 256 * 4) {
+                    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    for (int k = 0; k < K; ++k) {
+                        const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                        const float4 r = ld_f4(static_cast<size_t>(sl) * H + i);
+                        a0 += r.x; a1 += r.y; a2 += r.z; a3 += r.w;
+                    }
+                    write_vec4(i, a0, a1, a2, a3);
+                }
+            }
+        } else {
+            for (int i = tid; i < H; i += 256) {
+                float acc = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    const int sl = (k < 8) ? sh_slots[k] : __ldg(tok_slot_map + static_cast<size_t>(t) * K + k);
+                    acc += __ldg(OutSlots_f32 + static_cast<size_t>(sl) * H + i);
+                }
+                if constexpr (OUT_F32) {
+                    reinterpret_cast<float*>(Y_out)[static_cast<size_t>(t) * H + i] = acc;
+                } else {
+                    reinterpret_cast<__nv_bfloat16*>(Y_out)[static_cast<size_t>(t) * H + i] = __float2bfloat16_rn(acc);
+                }
+            }
+        }
+        return;
+    }
+
+    const __nv_bfloat16* OutSlots = reinterpret_cast<const __nv_bfloat16*>(OutSlots_raw);
     auto write_vec8 = [&](int i, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) {
         if constexpr (OUT_F32) {
             float* dst = reinterpret_cast<float*>(Y_out) + static_cast<size_t>(t) * H + i;
@@ -1282,6 +1406,68 @@ void moe_deterministic_reduce_fast_kernel(
                 add_u4(r7);
                 write_vec8(i, a0, a1, a2, a3, a4, a5, a6, a7);
             }
+        } else if (K == 6) {
+            const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
+            const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
+            const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
+            const size_t o3 = static_cast<size_t>(sh_slots[3]) * H;
+            const size_t o4 = static_cast<size_t>(sh_slots[4]) * H;
+            const size_t o5 = static_cast<size_t>(sh_slots[5]) * H;
+            for (int i = tid * 8; i < H; i += 256 * 8) {
+                const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+                const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+                const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+                const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+                float a0 = __uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16);
+                float a1 = __uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u);
+                float a2 = __uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16);
+                float a3 = __uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u);
+                float a4 = __uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16);
+                float a5 = __uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u);
+                float a6 = __uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16);
+                float a7 = __uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u);
+
+                const uint4 r4 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o4 + i), l2_pol);
+                const uint4 r5 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o5 + i), l2_pol);
+
+                auto add_u4 = [&](const uint4& raw) {
+                    a0 += __uint_as_float(raw.x << 16);
+                    a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                    a2 += __uint_as_float(raw.y << 16);
+                    a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                    a4 += __uint_as_float(raw.z << 16);
+                    a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                    a6 += __uint_as_float(raw.w << 16);
+                    a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+                };
+                add_u4(r2);
+                add_u4(r3);
+                add_u4(r4);
+                add_u4(r5);
+                write_vec8(i, a0, a1, a2, a3, a4, a5, a6, a7);
+            }
+        } else if (K == 4) {
+            const size_t o0 = static_cast<size_t>(sh_slots[0]) * H;
+            const size_t o1 = static_cast<size_t>(sh_slots[1]) * H;
+            const size_t o2 = static_cast<size_t>(sh_slots[2]) * H;
+            const size_t o3 = static_cast<size_t>(sh_slots[3]) * H;
+            for (int i = tid * 8; i < H; i += 256 * 8) {
+                const uint4 r0 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o0 + i), l2_pol);
+                const uint4 r1 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o1 + i), l2_pol);
+                const uint4 r2 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o2 + i), l2_pol);
+                const uint4 r3 = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + o3 + i), l2_pol);
+
+                float a0 = ((__uint_as_float(r0.x << 16)         + __uint_as_float(r1.x << 16))         + __uint_as_float(r2.x << 16))         + __uint_as_float(r3.x << 16);
+                float a1 = ((__uint_as_float(r0.x & 0xFFFF0000u) + __uint_as_float(r1.x & 0xFFFF0000u)) + __uint_as_float(r2.x & 0xFFFF0000u)) + __uint_as_float(r3.x & 0xFFFF0000u);
+                float a2 = ((__uint_as_float(r0.y << 16)         + __uint_as_float(r1.y << 16))         + __uint_as_float(r2.y << 16))         + __uint_as_float(r3.y << 16);
+                float a3 = ((__uint_as_float(r0.y & 0xFFFF0000u) + __uint_as_float(r1.y & 0xFFFF0000u)) + __uint_as_float(r2.y & 0xFFFF0000u)) + __uint_as_float(r3.y & 0xFFFF0000u);
+                float a4 = ((__uint_as_float(r0.z << 16)         + __uint_as_float(r1.z << 16))         + __uint_as_float(r2.z << 16))         + __uint_as_float(r3.z << 16);
+                float a5 = ((__uint_as_float(r0.z & 0xFFFF0000u) + __uint_as_float(r1.z & 0xFFFF0000u)) + __uint_as_float(r2.z & 0xFFFF0000u)) + __uint_as_float(r3.z & 0xFFFF0000u);
+                float a6 = ((__uint_as_float(r0.w << 16)         + __uint_as_float(r1.w << 16))         + __uint_as_float(r2.w << 16))         + __uint_as_float(r3.w << 16);
+                float a7 = ((__uint_as_float(r0.w & 0xFFFF0000u) + __uint_as_float(r1.w & 0xFFFF0000u)) + __uint_as_float(r2.w & 0xFFFF0000u)) + __uint_as_float(r3.w & 0xFFFF0000u);
+                write_vec8(i, a0, a1, a2, a3, a4, a5, a6, a7);
+            }
         } else {
             for (int i = tid * 8; i < H; i += 256 * 8) {
                 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -1325,7 +1511,7 @@ inline void launch_moe_deterministic_reduce_bf16(
     cudaStream_t stream = nullptr
 ) {
     if (T <= 0) return;
-    moe_deterministic_reduce_fast_kernel<false><<<T, 256, 0, stream>>>(
+    moe_deterministic_reduce_fast_kernel<false, false><<<T, 256, 0, stream>>>(
         OutSlots, tok_slot_map, Y_bf16, T, K, H);
 }
 
@@ -1337,8 +1523,32 @@ inline void launch_moe_deterministic_reduce_to_f32(
     cudaStream_t stream = nullptr
 ) {
     if (T <= 0) return;
-    moe_deterministic_reduce_fast_kernel<true><<<T, 256, 0, stream>>>(
+    moe_deterministic_reduce_fast_kernel<true, false><<<T, 256, 0, stream>>>(
         OutSlots, tok_slot_map, Y_f32, T, K, H);
+}
+
+inline void launch_moe_deterministic_reduce_f32_to_bf16(
+    const float* OutSlots_f32,
+    const int32_t* tok_slot_map,
+    __nv_bfloat16* Y_bf16,
+    int T, int K, int H,
+    cudaStream_t stream = nullptr
+) {
+    if (T <= 0) return;
+    moe_deterministic_reduce_fast_kernel<false, true><<<T, 256, 0, stream>>>(
+        OutSlots_f32, tok_slot_map, Y_bf16, T, K, H);
+}
+
+inline void launch_moe_deterministic_reduce_f32_to_f32(
+    const float* OutSlots_f32,
+    const int32_t* tok_slot_map,
+    float* Y_f32,
+    int T, int K, int H,
+    cudaStream_t stream = nullptr
+) {
+    if (T <= 0) return;
+    moe_deterministic_reduce_fast_kernel<true, true><<<T, 256, 0, stream>>>(
+        OutSlots_f32, tok_slot_map, Y_f32, T, K, H);
 }
 
 // Wave B2-v2 Baseline (preserved verbatim for OPTC_USE_W5B5_MOE=0 A/B comparison)
@@ -7287,8 +7497,8 @@ void moe_nvfp4_mxf4_n16_persist170_kernel(
                         const float w0 = sh_tw[tk0];
                         if constexpr (WRITE_OUT_SLOTS) {
                             const size_t base0 = static_cast<size_t>(beg + t_base + tk0) * H;
-                            if (row0 < H) Y_moe_bf16[base0 + row0] = __float2bfloat16_rn(comb(dh[0], dl[0]) * w0);
-                            if (row1 < H) Y_moe_bf16[base0 + row1] = __float2bfloat16_rn(comb(dh[2], dl[2]) * w0);
+                            if (row0 < H) Y_moe_f32[base0 + row0] = comb(dh[0], dl[0]) * w0;
+                            if (row1 < H) Y_moe_f32[base0 + row1] = comb(dh[2], dl[2]) * w0;
                         } else {
                             const int tok0 = sh_tids[tk0];
                             if (tok0 >= 0) {
@@ -7302,8 +7512,8 @@ void moe_nvfp4_mxf4_n16_persist170_kernel(
                         const float w1 = sh_tw[tk1];
                         if constexpr (WRITE_OUT_SLOTS) {
                             const size_t base1 = static_cast<size_t>(beg + t_base + tk1) * H;
-                            if (row0 < H) Y_moe_bf16[base1 + row0] = __float2bfloat16_rn(comb(dh[1], dl[1]) * w1);
-                            if (row1 < H) Y_moe_bf16[base1 + row1] = __float2bfloat16_rn(comb(dh[3], dl[3]) * w1);
+                            if (row0 < H) Y_moe_f32[base1 + row0] = comb(dh[1], dl[1]) * w1;
+                            if (row1 < H) Y_moe_f32[base1 + row1] = comb(dh[3], dl[3]) * w1;
                         } else {
                             const int tok1 = sh_tids[tk1];
                             if (tok1 >= 0) {
@@ -7831,11 +8041,10 @@ void moe_mxf4_down_cpasync_kernel(
     const int32_t*  __restrict__ tok_offsets,
     const int32_t*  __restrict__ tok_ids,
     const float*    __restrict__ tok_weights,
-    float*          __restrict__ Y_moe_f32, // [T, H] L2-hot FP32 accumulator (unused if WRITE_OUT_SLOTS)
+    float*          __restrict__ Y_moe_f32, // [T, H] L2-hot FP32 accumulator (or [M_total, H] FP32 OutSlots when WRITE_OUT_SLOTS)
     int H,
     int I,
-    const int32_t*  __restrict__ d_U_active,
-    __nv_bfloat16*  __restrict__ OutSlots = nullptr // [M_total, H] BF16 when WRITE_OUT_SLOTS
+    const int32_t*  __restrict__ d_U_active
 ) {
     const int u = static_cast<int>(blockIdx.y);
     if (d_U_active != nullptr && u >= *d_U_active) return;
@@ -8043,8 +8252,8 @@ void moe_mxf4_down_cpasync_kernel(
                 const float w0 = sh_tw[tk0];
                 if constexpr (WRITE_OUT_SLOTS) {
                     const size_t base0 = static_cast<size_t>(beg + t_base + tk0) * H;
-                    if (r0_valid) OutSlots[base0 + row0] = __float2bfloat16_rn(comb(dh[0], dl[0]) * w0);
-                    if (r1_valid) OutSlots[base0 + row1] = __float2bfloat16_rn(comb(dh[2], dl[2]) * w0);
+                    if (r0_valid) Y_moe_f32[base0 + row0] = comb(dh[0], dl[0]) * w0;
+                    if (r1_valid) Y_moe_f32[base0 + row1] = comb(dh[2], dl[2]) * w0;
                 } else {
                     const int tok0 = sh_tids[tk0];
                     if (tok0 >= 0) {
@@ -8058,8 +8267,8 @@ void moe_mxf4_down_cpasync_kernel(
                 const float w1 = sh_tw[tk1];
                 if constexpr (WRITE_OUT_SLOTS) {
                     const size_t base1 = static_cast<size_t>(beg + t_base + tk1) * H;
-                    if (r0_valid) OutSlots[base1 + row0] = __float2bfloat16_rn(comb(dh[1], dl[1]) * w1);
-                    if (r1_valid) OutSlots[base1 + row1] = __float2bfloat16_rn(comb(dh[3], dl[3]) * w1);
+                    if (r0_valid) Y_moe_f32[base1 + row0] = comb(dh[1], dl[1]) * w1;
+                    if (r1_valid) Y_moe_f32[base1 + row1] = comb(dh[3], dl[3]) * w1;
                 } else {
                     const int tok1 = sh_tids[tk1];
                     if (tok1 >= 0) {
@@ -8452,11 +8661,10 @@ void moe_mxf4_down_cpasync_splitm_kernel(
     const int32_t*  __restrict__ tile_m_len, // [n_tiles] (bits 0..15 = nt <= 16, bit 16 = is_split)
     const int32_t*  __restrict__ tok_ids,
     const float*    __restrict__ tok_weights,
-    float*          __restrict__ Y_moe_f32,  // [T, H] L2-hot FP32 accumulator (unused if WRITE_OUT_SLOTS)
+    float*          __restrict__ Y_moe_f32,  // [T, H] L2-hot FP32 accumulator (or [M_total, H] FP32 OutSlots when WRITE_OUT_SLOTS)
     int H,
     int I,
-    const int32_t*  __restrict__ d_n_tiles,
-    __nv_bfloat16*  __restrict__ OutSlots = nullptr // [M_total, H] BF16 when WRITE_OUT_SLOTS
+    const int32_t*  __restrict__ d_n_tiles
 ) {
     const int n_tiles  = __ldg(d_n_tiles);
     const int tile_id0 = static_cast<int>(blockIdx.y);
@@ -8662,8 +8870,8 @@ void moe_mxf4_down_cpasync_splitm_kernel(
                 const float w0 = sh_tw[tk0];
                 if constexpr (WRITE_OUT_SLOTS) {
                     const size_t base0 = static_cast<size_t>(beg_slot + tk0) * H;
-                    if (r0_valid) OutSlots[base0 + row0] = __float2bfloat16_rn(comb(dh[0], dl[0]) * w0);
-                    if (r1_valid) OutSlots[base0 + row1] = __float2bfloat16_rn(comb(dh[2], dl[2]) * w0);
+                    if (r0_valid) Y_moe_f32[base0 + row0] = comb(dh[0], dl[0]) * w0;
+                    if (r1_valid) Y_moe_f32[base0 + row1] = comb(dh[2], dl[2]) * w0;
                 } else {
                     const int tok0 = sh_tids[tk0];
                     if (tok0 >= 0) {
@@ -8677,8 +8885,8 @@ void moe_mxf4_down_cpasync_splitm_kernel(
                 const float w1 = sh_tw[tk1];
                 if constexpr (WRITE_OUT_SLOTS) {
                     const size_t base1 = static_cast<size_t>(beg_slot + tk1) * H;
-                    if (r0_valid) OutSlots[base1 + row0] = __float2bfloat16_rn(comb(dh[1], dl[1]) * w1);
-                    if (r1_valid) OutSlots[base1 + row1] = __float2bfloat16_rn(comb(dh[3], dl[3]) * w1);
+                    if (r0_valid) Y_moe_f32[base1 + row0] = comb(dh[1], dl[1]) * w1;
+                    if (r1_valid) Y_moe_f32[base1 + row1] = comb(dh[3], dl[3]) * w1;
                 } else {
                     const int tok1 = sh_tids[tk1];
                     if (tok1 >= 0) {
@@ -8835,9 +9043,11 @@ inline void launch_moe_nvfp4_mxf4_n16_w5b5(
     int splitm_grid_y = 0,
     bool skip_zero_y = false,
     bool self_zero_y = false,
-    bool write_out_slots = false
+    bool write_out_slots = false,
+    float* out_slots_f32 = nullptr
 ) {
     if (T <= 0 || U_fallback <= 0) return;
+    const bool do_out_slots = write_out_slots && (out_slots_f32 != nullptr);
     static const bool carved = []() -> bool {
         cudaFuncSetAttribute(moe_mxf4_gu_swiglu_cpasync_kernel<TWO_TERM>,
                              cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
@@ -8857,7 +9067,7 @@ inline void launch_moe_nvfp4_mxf4_n16_w5b5(
 
     const int total_x_grps = T * (H >> 4);
     const int q_ctas = (total_x_grps + 31) >> 5;
-    if (skip_zero_y || write_out_slots) {
+    if (skip_zero_y || do_out_slots) {
         moe_mxf4_quant_x_zero_y_kernel<TWO_TERM, false><<<q_ctas, 128, 0, stream>>>(
             X, ws.x_q4_hi, ws.x_s1_hi, ws.x_q4_lo, ws.x_s1_lo, ws.y_f32, T, H);
     } else {
@@ -8874,18 +9084,18 @@ inline void launch_moe_nvfp4_mxf4_n16_w5b5(
             ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
             H, I, ws.d_n_tiles);
 
-        if (write_out_slots) {
+        if (do_out_slots) {
             moe_mxf4_down_cpasync_splitm_kernel<TWO_TERM, true><<<dim3((H + 63) >> 6, gy), 128, 0, stream>>>(
                 ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
                 Wd_q4, Wd_s1, Wd_s2,
                 ws.tile_exp, ws.tile_m_off, ws.tile_m_len, tok_ids, tok_weights,
-                nullptr, H, I, ws.d_n_tiles, Y_moe_bf16);
+                out_slots_f32, H, I, ws.d_n_tiles);
         } else {
             moe_mxf4_down_cpasync_splitm_kernel<TWO_TERM, false><<<dim3((H + 63) >> 6, gy), 128, 0, stream>>>(
                 ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
                 Wd_q4, Wd_s1, Wd_s2,
                 ws.tile_exp, ws.tile_m_off, ws.tile_m_len, tok_ids, tok_weights,
-                ws.y_f32, H, I, ws.d_n_tiles, nullptr);
+                ws.y_f32, H, I, ws.d_n_tiles);
         }
     } else {
         moe_mxf4_gu_swiglu_cpasync_kernel<TWO_TERM><<<dim3(I >> 4, U_fallback), 128, 0, stream>>>(
@@ -8895,22 +9105,22 @@ inline void launch_moe_nvfp4_mxf4_n16_w5b5(
             ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
             H, I, d_U_active);
 
-        if (write_out_slots) {
+        if (do_out_slots) {
             moe_mxf4_down_cpasync_kernel<TWO_TERM, true><<<dim3((H + 63) >> 6, U_fallback), 128, 0, stream>>>(
                 ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
                 Wd_q4, Wd_s1, Wd_s2,
                 active_exp, tok_offsets, tok_ids, tok_weights,
-                nullptr, H, I, d_U_active, Y_moe_bf16);
+                out_slots_f32, H, I, d_U_active);
         } else {
             moe_mxf4_down_cpasync_kernel<TWO_TERM, false><<<dim3((H + 63) >> 6, U_fallback), 128, 0, stream>>>(
                 ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
                 Wd_q4, Wd_s1, Wd_s2,
                 active_exp, tok_offsets, tok_ids, tok_weights,
-                ws.y_f32, H, I, d_U_active, nullptr);
+                ws.y_f32, H, I, d_U_active);
         }
     }
 
-    if (!write_out_slots && !skip_f32_to_bf16) {
+    if (!do_out_slots && !skip_f32_to_bf16) {
         const int n_q4 = (T * H) >> 2;
         const int c_ctas = (n_q4 + 127) >> 7;
         if (self_zero_y) {
@@ -8940,18 +9150,20 @@ inline void launch_moe_nvfp4_mxf4_n16_persist170(
     int splitm_grid_y = 0,
     bool skip_zero_y = false,
     bool self_zero_y = false,
-    bool write_out_slots = false
+    bool write_out_slots = false,
+    float* out_slots_f32 = nullptr
 ) {
     if (T <= 0) return;
+    const bool do_out_slots = write_out_slots && (out_slots_f32 != nullptr);
     if (optc_use_w5b5_moe() && grid_ctas_override == 0 && (H % 256 == 0) && (I % 128 == 0)) {
         launch_moe_nvfp4_mxf4_n16_w5b5<TWO_TERM>(
             X, Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2, Wd_q4, Wd_s1, Wd_s2,
             active_exp, tok_offsets, tok_ids, tok_weights,
             ws, Y_moe_bf16, T, U_fallback, H, I, stream, d_U_active, skip_f32_to_bf16,
-            use_splitm_tiles, splitm_grid_y, skip_zero_y, self_zero_y, write_out_slots);
+            use_splitm_tiles, splitm_grid_y, skip_zero_y, self_zero_y, do_out_slots, out_slots_f32);
         return;
     }
-    if (write_out_slots) {
+    if (do_out_slots) {
         int grid_ctas = (grid_ctas_override > 0)
             ? grid_ctas_override
             : moe_dec_detail::pick_resident_grid_ctas<moe_nvfp4_mxf4_n16_persist170_kernel<TWO_TERM, true>>(128, 3, true);
@@ -8960,7 +9172,7 @@ inline void launch_moe_nvfp4_mxf4_n16_persist170(
             active_exp, tok_offsets, tok_ids, tok_weights,
             ws.x_q4_hi, ws.x_s1_hi, ws.x_q4_lo, ws.x_s1_lo,
             ws.m_q4_hi, ws.m_s1_hi, ws.m_q4_lo, ws.m_s1_lo,
-            ws.y_f32, Y_moe_bf16, T, H, I, U_fallback, d_U_active, ws.d_sync);
+            out_slots_f32, nullptr, T, H, I, U_fallback, d_U_active, ws.d_sync);
     } else {
         int grid_ctas = (grid_ctas_override > 0)
             ? grid_ctas_override
