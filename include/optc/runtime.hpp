@@ -251,10 +251,11 @@ public:
         scratch.tok_ids       = arena.alloc_typed<int32_t>(max_slots);
         scratch.tok_weights   = arena.alloc_typed<float>(max_slots);
         scratch.tok_slot_map  = arena.alloc_typed<int32_t>(max_slots);
-        const int dec_slots   = std::min(max_T, 32) * max_K;
-        const size_t out_rows = std::max(static_cast<size_t>(dec_slots), static_cast<size_t>(max_T));
-        scratch.moe_mid       = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(dec_slots) * shape.moe_intermediate);
-        scratch.moe_out_slots = arena.alloc_typed<__nv_bfloat16>(out_rows * shape.hidden_size);
+        const int dec_slots     = std::min(max_T, 32) * max_K;
+        const int out_dec_slots = std::min(max_T, 64) * max_K;
+        const size_t out_rows   = std::max(static_cast<size_t>(out_dec_slots), static_cast<size_t>(max_T));
+        scratch.moe_mid         = arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(dec_slots) * shape.moe_intermediate);
+        scratch.moe_out_slots   = arena.alloc_typed<__nv_bfloat16>(out_rows * shape.hidden_size);
         const int head_T      = (max_T < eff_head_cap) ? max_T : eff_head_cap;
         const size_t tidar_lg = static_cast<size_t>(head_T) * shape.n_experts * std::max(1, shape.hidden_size / 256);
         const size_t logit_n  = std::max({static_cast<size_t>(head_T) * V, static_cast<size_t>(max_T) * shape.n_experts, tidar_lg});
@@ -527,8 +528,13 @@ public:
         int T,
         int layer_idx,
         cudaStream_t stream = nullptr,
-        const kernels::RouterCausalEmaArgs* ema = nullptr
+        const kernels::RouterCausalEmaArgs* ema = nullptr,
+        __nv_bfloat16* out_slots_override = nullptr,
+        bool write_out_slots = false,
+        __nv_bfloat16* reduced_bf16_out = nullptr,
+        bool* out_did_stripe_reduce = nullptr
     ) {
+        if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
         const int K = shape.layer_top_k[layer_idx];
         const int M_total = T * K;
         const int U_grid = (M_total < shape.n_experts) ? M_total : shape.n_experts;
@@ -560,6 +566,7 @@ public:
                 T, shape.hidden_size, shape.n_experts, K, stream, ema
             );
         }
+        __nv_bfloat16* y_dst = (out_slots_override != nullptr) ? out_slots_override : scratch.moe_out_slots;
         if (run_bm128) {
             kernels::launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
                 X,
@@ -568,10 +575,12 @@ public:
                 moe.wd_q4, moe.wd_s1, moe.wd_s2,
                 scratch.active_exp, scratch.tok_offsets, scratch.tok_ids,
                 scratch.tok_weights,
-                scratch.moe_out_slots,
+                y_dst,
                 scratch.moe_tc_ws,
                 T, M_total, U_grid, shape.hidden_size, shape.moe_intermediate, stream,
-                scratch.d_U_active
+                scratch.d_U_active,
+                /*swizzle_l2=*/true, -1, -1, -1, -1, -1, -1, write_out_slots,
+                scratch.tok_slot_map, reduced_bf16_out, K, out_did_stripe_reduce
             );
         } else if (prefill_moe_one_term) {
             kernels::launch_moe_nvfp4_tc_prefill_to_bf16<false>(
@@ -581,10 +590,11 @@ public:
                 moe.wd_q4, moe.wd_s1, moe.wd_s2,
                 scratch.active_exp, scratch.tok_offsets, scratch.tok_ids,
                 scratch.tok_weights,
-                scratch.moe_out_slots,
+                y_dst,
                 scratch.moe_tc_ws,
                 T, M_total, U_grid, shape.hidden_size, shape.moe_intermediate, stream,
-                scratch.d_U_active
+                scratch.d_U_active,
+                /*swizzle_l2=*/true, write_out_slots
             );
         } else {
             kernels::launch_moe_nvfp4_tc_prefill_to_bf16<true>(
@@ -594,10 +604,11 @@ public:
                 moe.wd_q4, moe.wd_s1, moe.wd_s2,
                 scratch.active_exp, scratch.tok_offsets, scratch.tok_ids,
                 scratch.tok_weights,
-                scratch.moe_out_slots,
+                y_dst,
                 scratch.moe_tc_ws,
                 T, M_total, U_grid, shape.hidden_size, shape.moe_intermediate, stream,
-                scratch.d_U_active
+                scratch.d_U_active,
+                /*swizzle_l2=*/true, write_out_slots
             );
         }
     }

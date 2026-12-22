@@ -45,6 +45,10 @@
 #include "gdn_step_fused.cuh"
 #include "qwen4_exact_ops.cuh"
 #include "sampler.cuh"
+#include "router_topk_sort.cuh"
+#include "moe_nvfp4_grouped.cuh"
+#include "moe_nvfp4_tc_prefill.cuh"
+#include "moe_nvfp4_bf16tc_decode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -3439,6 +3443,452 @@ static void run_suite6_cuda_graph_determinism() {
           pool.stats().active_pages, slab.stats().active_slots);
 }
 
+// ============================================================================
+// SUITE 7 — Qwen4 MoE Bit-Exact Determinism & Slot-Permutation Invariance
+//   Covers all 3 PR #38 root causes at real Qwen4-35B geometry (H=2048, I=512, E=256, K=8):
+//     7A (RC-3): BF16-TC MoE decode (T=4, 8, 16) — 5x replays + row permutation + cross-batch invariance
+//     7B (RC-2): MXF4-N16 MoE decode/short-prefill (T=24, 60) — 5x replays + row permutation (non-atomic OutSlots)
+//     7C (RC-1): TC Prefill MoE (T=104 BM64 & T=512 BM128 1T) — 5x replays + row permutation (HC WB & deferred BF16)
+// ============================================================================
+static void run_suite7_moe_determinism() {
+    std::printf("\n=== [SUITE 7] Qwen4 MoE Determinism & Slot-Permutation Invariance (RC-1/2/3) ===\n");
+    constexpr int H = 2048;
+    constexpr int I = 512;
+    constexpr int E = 256;
+    constexpr int K = 8;
+    constexpr int kMaxT = 512;
+    constexpr int kReplays = 5;
+
+    uint32_t rng = 0x517A9E3Du;
+
+    // Allocate & initialize synthetic Qwen4-35B NVFP4 MoE expert weights + router + shared gate
+    const size_t gu_q4_n = static_cast<size_t>(E) * I * (H / 16);
+    const size_t gu_s1_n = static_cast<size_t>(E) * I * (H / 16);
+    const size_t dn_q4_n = static_cast<size_t>(E) * H * (I / 16);
+    const size_t dn_s1_n = static_cast<size_t>(E) * H * (I / 16);
+
+    std::vector<uint64_t> h_wg_q4(gu_q4_n), h_wu_q4(gu_q4_n), h_wd_q4(dn_q4_n);
+    std::vector<uint8_t>  h_wg_s1(gu_s1_n), h_wu_s1(gu_s1_n), h_wd_s1(dn_s1_n);
+    std::vector<float>    h_wg_s2(E), h_wu_s2(E), h_wd_s2(E);
+    std::vector<__nv_bfloat16> h_w_gate(static_cast<size_t>(E) * H), h_w_sh_gate(H);
+
+    // Valid FP8 E4M3 scale byte in [0.0625..0.5] (0x20..0x38) and random NVFP4 nibbles
+    auto gen_q4 = [&](std::vector<uint64_t>& dst) {
+        for (auto& v : dst) {
+            uint64_t lo = static_cast<uint64_t>(xorshift32(rng));
+            uint64_t hi = static_cast<uint64_t>(xorshift32(rng));
+            v = lo | (hi << 32);
+        }
+    };
+    auto gen_s1 = [&](std::vector<uint8_t>& dst) {
+        for (auto& v : dst) v = static_cast<uint8_t>(0x24u + (xorshift32(rng) & 0x0Fu));
+    };
+    gen_q4(h_wg_q4); gen_q4(h_wu_q4); gen_q4(h_wd_q4);
+    gen_s1(h_wg_s1); gen_s1(h_wu_s1); gen_s1(h_wd_s1);
+    for (int e = 0; e < E; ++e) {
+        h_wg_s2[e] = 0.015f + 0.01f * rand_uniform(rng);
+        h_wu_s2[e] = 0.015f + 0.01f * rand_uniform(rng);
+        h_wd_s2[e] = 0.015f + 0.01f * rand_uniform(rng);
+    }
+    for (auto& v : h_w_gate)    v = __float2bfloat16(rand_sym(rng, 0.25f));
+    for (auto& v : h_w_sh_gate) v = __float2bfloat16(rand_sym(rng, 0.15f));
+
+    uint64_t *d_wg_q4 = nullptr, *d_wu_q4 = nullptr, *d_wd_q4 = nullptr;
+    uint8_t  *d_wg_s1 = nullptr, *d_wu_s1 = nullptr, *d_wd_s1 = nullptr;
+    float    *d_wg_s2 = nullptr, *d_wu_s2 = nullptr, *d_wd_s2 = nullptr;
+    __nv_bfloat16 *d_w_gate = nullptr, *d_w_sh_gate = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_wg_q4, gu_q4_n * sizeof(uint64_t)));
+    CHECK_CUDA(cudaMalloc(&d_wu_q4, gu_q4_n * sizeof(uint64_t)));
+    CHECK_CUDA(cudaMalloc(&d_wd_q4, dn_q4_n * sizeof(uint64_t)));
+    CHECK_CUDA(cudaMalloc(&d_wg_s1, gu_s1_n * sizeof(uint8_t)));
+    CHECK_CUDA(cudaMalloc(&d_wu_s1, gu_s1_n * sizeof(uint8_t)));
+    CHECK_CUDA(cudaMalloc(&d_wd_s1, dn_s1_n * sizeof(uint8_t)));
+    CHECK_CUDA(cudaMalloc(&d_wg_s2, E * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_wu_s2, E * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_wd_s2, E * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_w_gate, h_w_gate.size() * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_w_sh_gate, H * sizeof(__nv_bfloat16)));
+
+    CHECK_CUDA(cudaMemcpy(d_wg_q4, h_wg_q4.data(), gu_q4_n * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wu_q4, h_wu_q4.data(), gu_q4_n * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wd_q4, h_wd_q4.data(), dn_q4_n * sizeof(uint64_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wg_s1, h_wg_s1.data(), gu_s1_n * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wu_s1, h_wu_s1.data(), gu_s1_n * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wd_s1, h_wd_s1.data(), dn_s1_n * sizeof(uint8_t), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wg_s2, h_wg_s2.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wu_s2, h_wu_s2.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_wd_s2, h_wd_s2.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_w_gate, h_w_gate.data(), h_w_gate.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_w_sh_gate, h_w_sh_gate.data(), H * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    // Master inputs for up to kMaxT tokens
+    std::vector<__nv_bfloat16> h_X_master(static_cast<size_t>(kMaxT) * H);
+    std::vector<__nv_bfloat16> h_Sh_master(static_cast<size_t>(kMaxT) * H);
+    std::vector<float>         h_Inj_master(static_cast<size_t>(kMaxT) * 4);
+    std::vector<__nv_bfloat16> h_Xhc_master(static_cast<size_t>(kMaxT) * 4 * H);
+    for (auto& v : h_X_master)   v = __float2bfloat16(rand_sym(rng, 0.55f));
+    for (auto& v : h_Sh_master)  v = __float2bfloat16(rand_sym(rng, 0.30f));
+    for (auto& v : h_Inj_master) v = rand_sym(rng, 1.0f);
+    for (auto& v : h_Xhc_master) v = __float2bfloat16(rand_sym(rng, 0.40f));
+
+    __nv_bfloat16 *d_X = nullptr, *d_Sh = nullptr, *d_Xhc = nullptr, *d_OutSlots = nullptr, *d_Ybf16 = nullptr;
+    float *d_Inj = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_X,        static_cast<size_t>(kMaxT) * H * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_Sh,       static_cast<size_t>(kMaxT) * H * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_Xhc,      static_cast<size_t>(kMaxT) * 4 * H * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_OutSlots, static_cast<size_t>(kMaxT) * K * H * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_Ybf16,    static_cast<size_t>(kMaxT) * H * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_Inj,      static_cast<size_t>(kMaxT) * 4 * sizeof(float)));
+
+    auto make_perm = [](int T, int stride, int shift) {
+        std::vector<int> p(T);
+        for (int i = 0; i < T; ++i) p[i] = (i * stride + shift) % T;
+        return p;
+    };
+    auto upload_permuted = [&](const std::vector<int>& perm, int src_base) {
+        const int T = static_cast<int>(perm.size());
+        std::vector<__nv_bfloat16> x(static_cast<size_t>(T) * H), sh(static_cast<size_t>(T) * H);
+        std::vector<float> inj(static_cast<size_t>(T) * 4);
+        std::vector<__nv_bfloat16> xhc(static_cast<size_t>(T) * 4 * H);
+        for (int i = 0; i < T; ++i) {
+            const int s = src_base + perm[i];
+            std::memcpy(x.data()   + static_cast<size_t>(i) * H,     h_X_master.data()   + static_cast<size_t>(s) * H,     H * sizeof(__nv_bfloat16));
+            std::memcpy(sh.data()  + static_cast<size_t>(i) * H,     h_Sh_master.data()  + static_cast<size_t>(s) * H,     H * sizeof(__nv_bfloat16));
+            std::memcpy(inj.data() + static_cast<size_t>(i) * 4,     h_Inj_master.data() + static_cast<size_t>(s) * 4,     4 * sizeof(float));
+            std::memcpy(xhc.data() + static_cast<size_t>(i) * 4 * H, h_Xhc_master.data() + static_cast<size_t>(s) * 4 * H, 4 * H * sizeof(__nv_bfloat16));
+        }
+        CHECK_CUDA(cudaMemcpy(d_X,   x.data(),   x.size()   * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_Sh,  sh.data(),  sh.size()  * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_Inj, inj.data(), inj.size() * sizeof(float),         cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_Xhc, xhc.data(), xhc.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    };
+
+    // --- 7A (RC-3): BF16-TC MoE Decode (T in {4, 8, 16}) ---
+    {
+        const size_t ws_bytes = solo::moe_bf16tc_workspace_bytes(E, I);
+        uint8_t* d_ws_buf = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_ws_buf, ws_bytes));
+        solo::MoeBf16TcWorkspace ws = solo::make_moe_bf16tc_workspace(d_ws_buf, E, I);
+        CHECK_CUDA(solo::init_moe_bf16tc_workspace(ws));
+
+        const int ts[] = {4, 8, 16};
+        std::vector<__nv_bfloat16> tok0_t4_out(4 * H), tok0_t8_out(4 * H);
+
+        for (int T : ts) {
+            std::vector<int> id_perm(T);
+            std::iota(id_perm.begin(), id_perm.end(), 0);
+            std::vector<int> shuf_perm = make_perm(T, 5, 3); // gcd(5, 4/8/16) == 1
+
+            std::vector<__nv_bfloat16> ref_out(static_cast<size_t>(T) * 4 * H);
+            for (int rep = 0; rep < kReplays; ++rep) {
+                upload_permuted(id_perm, 0);
+                solo::launch_moe_nvfp4_bf16tc_decode(
+                    d_X, d_w_gate, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                    d_wd_q4, d_wd_s1, d_wd_s2, d_Sh, d_w_sh_gate, d_Inj, d_Xhc, ws, T, K, H, I, E);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> got(static_cast<size_t>(T) * 4 * H);
+                CHECK_CUDA(cudaMemcpy(got.data(), d_Xhc, got.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                if (rep == 0) {
+                    ref_out = got;
+                } else {
+                    const DiffMetrics dm = compare_bf16(got.data(), ref_out.data(), got.size());
+                    CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                          "RC-3 BF16-TC T=%d replay %d non-deterministic: diff_bits=%zu max_abs=%.3e",
+                          T, rep, dm.diff_bits, dm.max_abs);
+                }
+            }
+
+            // Permuted slot order MUST produce bit-identical output per token!
+            upload_permuted(shuf_perm, 0);
+            solo::launch_moe_nvfp4_bf16tc_decode(
+                d_X, d_w_gate, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                d_wd_q4, d_wd_s1, d_wd_s2, d_Sh, d_w_sh_gate, d_Inj, d_Xhc, ws, T, K, H, I, E);
+            CHECK_CUDA(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> shuf_out(static_cast<size_t>(T) * 4 * H);
+            CHECK_CUDA(cudaMemcpy(shuf_out.data(), d_Xhc, shuf_out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < T; ++i) {
+                const int orig_idx = shuf_perm[i];
+                const DiffMetrics dm = compare_bf16(
+                    shuf_out.data() + static_cast<size_t>(i) * 4 * H,
+                    ref_out.data()  + static_cast<size_t>(orig_idx) * 4 * H,
+                    4 * H);
+                CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                      "RC-3 BF16-TC T=%d slot-permutation mismatch row %d (orig %d): diff_bits=%zu max_abs=%.3e",
+                      T, i, orig_idx, dm.diff_bits, dm.max_abs);
+            }
+
+            if (T == 4) {
+                std::memcpy(tok0_t4_out.data(), ref_out.data(), 4 * H * sizeof(__nv_bfloat16));
+            }
+            if (T == 8) {
+                // Place token 0 at slot 5 with completely different co-batched neighbors (tokens 40..46)!
+                std::vector<int> cross_perm = {40, 41, 42, 43, 44, 0, 45, 46};
+                upload_permuted(cross_perm, 0);
+                solo::launch_moe_nvfp4_bf16tc_decode(
+                    d_X, d_w_gate, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                    d_wd_q4, d_wd_s1, d_wd_s2, d_Sh, d_w_sh_gate, d_Inj, d_Xhc, ws, 8, K, H, I, E);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                CHECK_CUDA(cudaMemcpy(tok0_t8_out.data(), d_Xhc + static_cast<size_t>(5) * 4 * H,
+                                      4 * H * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                const DiffMetrics dm = compare_bf16(tok0_t8_out.data(), tok0_t4_out.data(), 4 * H);
+                CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                      "RC-3 BF16-TC cross-batch (T=4 slot0 vs T=8 slot5 diff neighbors) mismatch: diff_bits=%zu max_abs=%.3e",
+                      dm.diff_bits, dm.max_abs);
+            }
+            std::printf("  [PASS] 7A (RC-3) BF16-TC MoE decode T=%2d (5x replay + slot-perm%s): diff_bits=0\n",
+                        T, (T == 8) ? " + cross-batch T4!=T8 neighbors" : "");
+        }
+        CHECK_CUDA(cudaFree(d_ws_buf));
+    }
+
+    // Shared router buffers for 7B & 7C
+    float   *d_rlogits = nullptr, *d_raw_w = nullptr, *d_tok_w = nullptr;
+    int32_t *d_raw_e = nullptr, *d_U_act = nullptr, *d_act_exp = nullptr;
+    int32_t *d_tok_off = nullptr, *d_tok_ids = nullptr, *d_slot_map = nullptr;
+    int32_t *d_exp_cnt = nullptr, *d_exp_cur = nullptr;
+    const int kMaxSlots = kMaxT * K;
+    CHECK_CUDA(cudaMalloc(&d_rlogits,  static_cast<size_t>(kMaxT) * E * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_raw_e,    static_cast<size_t>(kMaxSlots) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_raw_w,    static_cast<size_t>(kMaxSlots) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_U_act,    sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_act_exp,  static_cast<size_t>(E) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_tok_off,  static_cast<size_t>(E + 1) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_tok_ids,  static_cast<size_t>(kMaxSlots) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_tok_w,    static_cast<size_t>(kMaxSlots) * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_slot_map, static_cast<size_t>(kMaxSlots) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_exp_cnt,  static_cast<size_t>(E) * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_exp_cur,  static_cast<size_t>(E) * sizeof(int32_t)));
+
+    // --- 7B (RC-2): MXF4-N16 MoE Decode/Short-Prefill (T=24 & T=60, write_out_slots=true) ---
+    {
+        constexpr int kDecMaxT = 64;
+        constexpr int kDecMaxM = kDecMaxT * K;
+        solo::MoeMxf4DecodeWorkspace dws{};
+        CHECK_CUDA(cudaMalloc(&dws.x_q4_hi, static_cast<size_t>(kDecMaxT) * (H >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.x_s1_hi, static_cast<size_t>(kDecMaxT) * (H >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&dws.x_q4_lo, static_cast<size_t>(kDecMaxT) * (H >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.x_s1_lo, static_cast<size_t>(kDecMaxT) * (H >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&dws.m_q4_hi, static_cast<size_t>(kDecMaxM) * (I >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.m_s1_hi, static_cast<size_t>(kDecMaxM) * (I >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&dws.m_q4_lo, static_cast<size_t>(kDecMaxM) * (I >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.m_s1_lo, static_cast<size_t>(kDecMaxM) * (I >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&dws.y_f32,   static_cast<size_t>(kDecMaxT) * H * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&dws.d_sync,  8 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMemset(dws.d_sync, 0, 8 * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.tile_exp,   320 * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.tile_m_off, 320 * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.tile_m_len, 320 * sizeof(int32_t)));
+        CHECK_CUDA(cudaMalloc(&dws.d_n_tiles,  sizeof(int32_t)));
+
+        const int ts[] = {24, 60};
+        for (int T : ts) {
+            std::vector<int> id_perm(T);
+            std::iota(id_perm.begin(), id_perm.end(), 0);
+            std::vector<int> shuf_perm = make_perm(T, 7, 11); // gcd(7, 24)=1, gcd(7, 60)=1
+
+            auto run_once = [&](const std::vector<int>& perm, std::vector<__nv_bfloat16>& out) {
+                upload_permuted(perm, 0);
+                bool wrote_splitm = false;
+                solo::MoeSplitMTileTable stbl = dws.splitm_table();
+                if (T <= 32) {
+                    solo::launch_router_topk_sort(
+                        d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_U_act, d_act_exp,
+                        d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K, nullptr, false, nullptr,
+                        &stbl, &wrote_splitm);
+                } else {
+                    solo::launch_router_topk_prefill(
+                        d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_exp_cnt, d_exp_cur,
+                        d_U_act, d_act_exp, d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K);
+                }
+                const int U_grid = std::min(T * K, E);
+                const int splitm_gy = std::min(T * K, U_grid + std::max(0, (T * K - U_grid) / 16));
+                solo::launch_moe_nvfp4_mxf4_n16_persist170<true>(
+                    d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                    d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
+                    dws, d_OutSlots, T, U_grid, H, I, nullptr, d_U_act, 0,
+                    /*skip_f32_to_bf16=*/true, wrote_splitm, splitm_gy,
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true);
+                solo::launch_moe_reduce_shared_hc_wb(
+                    d_OutSlots, d_slot_map, d_Sh, d_X, d_w_sh_gate, d_Inj, d_Xhc, T, K, H);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                out.resize(static_cast<size_t>(T) * 4 * H);
+                CHECK_CUDA(cudaMemcpy(out.data(), d_Xhc, out.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            };
+
+            std::vector<__nv_bfloat16> ref_out;
+            for (int rep = 0; rep < kReplays; ++rep) {
+                std::vector<__nv_bfloat16> got;
+                run_once(id_perm, got);
+                if (rep == 0) {
+                    ref_out = got;
+                } else {
+                    const DiffMetrics dm = compare_bf16(got.data(), ref_out.data(), got.size());
+                    CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                          "RC-2 MXF4-N16 T=%d replay %d non-deterministic: diff_bits=%zu max_abs=%.3e",
+                          T, rep, dm.diff_bits, dm.max_abs);
+                }
+            }
+            std::vector<__nv_bfloat16> shuf_out;
+            run_once(shuf_perm, shuf_out);
+            for (int i = 0; i < T; ++i) {
+                const int orig_idx = shuf_perm[i];
+                const DiffMetrics dm = compare_bf16(
+                    shuf_out.data() + static_cast<size_t>(i) * 4 * H,
+                    ref_out.data()  + static_cast<size_t>(orig_idx) * 4 * H,
+                    4 * H);
+                CHECK(dm.diff_bits == 0 && dm.n_nan_inf == 0,
+                      "RC-2 MXF4-N16 T=%d slot-perm mismatch row %d (orig %d): diff_bits=%zu max_abs=%.3e",
+                      T, i, orig_idx, dm.diff_bits, dm.max_abs);
+            }
+            std::printf("  [PASS] 7B (RC-2) MXF4-N16 MoE T=%2d (5x replay + slot-perm, non-atomic OutSlots): diff_bits=0\n", T);
+        }
+
+        CHECK_CUDA(cudaFree(dws.x_q4_hi));
+        CHECK_CUDA(cudaFree(dws.x_s1_hi));
+        CHECK_CUDA(cudaFree(dws.x_q4_lo));
+        CHECK_CUDA(cudaFree(dws.x_s1_lo));
+        CHECK_CUDA(cudaFree(dws.m_q4_hi));
+        CHECK_CUDA(cudaFree(dws.m_s1_hi));
+        CHECK_CUDA(cudaFree(dws.m_q4_lo));
+        CHECK_CUDA(cudaFree(dws.m_s1_lo));
+        CHECK_CUDA(cudaFree(dws.y_f32));
+        CHECK_CUDA(cudaFree(dws.d_sync));
+        CHECK_CUDA(cudaFree(dws.tile_exp));
+        CHECK_CUDA(cudaFree(dws.tile_m_off));
+        CHECK_CUDA(cudaFree(dws.tile_m_len));
+        CHECK_CUDA(cudaFree(dws.d_n_tiles));
+    }
+
+    // --- 7C (RC-1): TC Prefill MoE (T=104 BM64 & T=512 BM128 1T, write_out_slots=true) ---
+    {
+        solo::MoeTcPrefillWorkspace pws{};
+        const int max_tiles = E + (kMaxSlots + 63) / 64 + 16;
+        CHECK_CUDA(cudaMalloc(&pws.x_q4_hi,   static_cast<size_t>(kMaxT) * (H >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&pws.x_s1_hi,   static_cast<size_t>(kMaxT) * (H >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&pws.x_q4_lo,   static_cast<size_t>(kMaxT) * (H >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&pws.x_s1_lo,   static_cast<size_t>(kMaxT) * (H >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&pws.m_q4_hi,   static_cast<size_t>(kMaxSlots) * (I >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&pws.m_s1_hi,   static_cast<size_t>(kMaxSlots) * (I >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&pws.m_q4_lo,   static_cast<size_t>(kMaxSlots) * (I >> 3) * sizeof(uint32_t)));
+        CHECK_CUDA(cudaMalloc(&pws.m_s1_lo,   static_cast<size_t>(kMaxSlots) * (I >> 4) * sizeof(uint8_t)));
+        CHECK_CUDA(cudaMalloc(&pws.tiles,     static_cast<size_t>(max_tiles) * sizeof(solo::MoeTcTile)));
+        CHECK_CUDA(cudaMalloc(&pws.d_n_tiles, sizeof(int32_t)));
+
+        const int ts[] = {104, 512};
+        for (int T : ts) {
+            std::vector<int> id_perm(T);
+            std::iota(id_perm.begin(), id_perm.end(), 0);
+            std::vector<int> shuf_perm = make_perm(T, 9, 17); // gcd(9, 104)=1, gcd(9, 512)=1
+
+            auto run_once = [&](const std::vector<int>& perm,
+                                std::vector<__nv_bfloat16>& out_hc,
+                                std::vector<__nv_bfloat16>& out_bf16) {
+                upload_permuted(perm, 0);
+                solo::launch_router_topk_prefill(
+                    d_X, d_w_gate, d_rlogits, d_raw_e, d_raw_w, d_exp_cnt, d_exp_cur,
+                    d_U_act, d_act_exp, d_tok_off, d_tok_ids, d_tok_w, d_slot_map, T, H, E, K);
+                const int M_total = T * K;
+                const int U_grid  = std::min(M_total, E);
+                if (T >= 512) {
+                    solo::launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
+                        d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                        d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
+                        d_OutSlots, pws, T, M_total, U_grid, H, I, nullptr, d_U_act,
+                        true, -1, -1, -1, -1, -1, -1, /*write_out_slots=*/true);
+                } else {
+                    solo::launch_moe_nvfp4_tc_prefill_to_bf16<true>(
+                        d_X, d_wg_q4, d_wg_s1, d_wg_s2, d_wu_q4, d_wu_s1, d_wu_s2,
+                        d_wd_q4, d_wd_s1, d_wd_s2, d_act_exp, d_tok_off, d_tok_ids, d_tok_w,
+                        d_OutSlots, pws, T, M_total, U_grid, H, I, nullptr, d_U_act,
+                        true, /*write_out_slots=*/true);
+                }
+                solo::launch_moe_deterministic_reduce_bf16(d_OutSlots, d_slot_map, d_Ybf16, T, K, H);
+                solo::launch_moe_reduce_shared_hc_wb(
+                    d_OutSlots, d_slot_map, d_Sh, d_X, d_w_sh_gate, d_Inj, d_Xhc, T, K, H);
+                CHECK_CUDA(cudaDeviceSynchronize());
+                out_hc.resize(static_cast<size_t>(T) * 4 * H);
+                out_bf16.resize(static_cast<size_t>(T) * H);
+                CHECK_CUDA(cudaMemcpy(out_hc.data(),   d_Xhc,   out_hc.size()   * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                CHECK_CUDA(cudaMemcpy(out_bf16.data(), d_Ybf16, out_bf16.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            };
+
+            std::vector<__nv_bfloat16> ref_hc, ref_bf16;
+            for (int rep = 0; rep < kReplays; ++rep) {
+                std::vector<__nv_bfloat16> got_hc, got_bf16;
+                run_once(id_perm, got_hc, got_bf16);
+                if (rep == 0) {
+                    ref_hc = got_hc;
+                    ref_bf16 = got_bf16;
+                } else {
+                    const DiffMetrics dm_hc = compare_bf16(got_hc.data(), ref_hc.data(), got_hc.size());
+                    const DiffMetrics dm_bf = compare_bf16(got_bf16.data(), ref_bf16.data(), got_bf16.size());
+                    CHECK(dm_hc.diff_bits == 0 && dm_hc.n_nan_inf == 0 && dm_bf.diff_bits == 0 && dm_bf.n_nan_inf == 0,
+                          "RC-1 TC Prefill T=%d replay %d non-deterministic: hc_bits=%zu bf_bits=%zu",
+                          T, rep, dm_hc.diff_bits, dm_bf.diff_bits);
+                }
+            }
+            std::vector<__nv_bfloat16> shuf_hc, shuf_bf16;
+            run_once(shuf_perm, shuf_hc, shuf_bf16);
+            for (int i = 0; i < T; ++i) {
+                const int orig_idx = shuf_perm[i];
+                const DiffMetrics dm_hc = compare_bf16(
+                    shuf_hc.data() + static_cast<size_t>(i) * 4 * H,
+                    ref_hc.data()  + static_cast<size_t>(orig_idx) * 4 * H,
+                    4 * H);
+                const DiffMetrics dm_bf = compare_bf16(
+                    shuf_bf16.data() + static_cast<size_t>(i) * H,
+                    ref_bf16.data()  + static_cast<size_t>(orig_idx) * H,
+                    H);
+                CHECK(dm_hc.diff_bits == 0 && dm_hc.n_nan_inf == 0 && dm_bf.diff_bits == 0 && dm_bf.n_nan_inf == 0,
+                      "RC-1 TC Prefill T=%d slot-perm mismatch row %d (orig %d): hc_bits=%zu bf_bits=%zu",
+                      T, i, orig_idx, dm_hc.diff_bits, dm_bf.diff_bits);
+            }
+            std::printf("  [PASS] 7C (RC-1) TC Prefill MoE T=%3d (%s, 5x replay + slot-perm, HC WB & deferred BF16): diff_bits=0\n",
+                        T, (T >= 512) ? "BM128 1T" : "BM64 2T");
+        }
+
+        CHECK_CUDA(cudaFree(pws.x_q4_hi));
+        CHECK_CUDA(cudaFree(pws.x_s1_hi));
+        CHECK_CUDA(cudaFree(pws.x_q4_lo));
+        CHECK_CUDA(cudaFree(pws.x_s1_lo));
+        CHECK_CUDA(cudaFree(pws.m_q4_hi));
+        CHECK_CUDA(cudaFree(pws.m_s1_hi));
+        CHECK_CUDA(cudaFree(pws.m_q4_lo));
+        CHECK_CUDA(cudaFree(pws.m_s1_lo));
+        CHECK_CUDA(cudaFree(pws.tiles));
+        CHECK_CUDA(cudaFree(pws.d_n_tiles));
+    }
+
+    CHECK_CUDA(cudaFree(d_rlogits));
+    CHECK_CUDA(cudaFree(d_raw_e));
+    CHECK_CUDA(cudaFree(d_raw_w));
+    CHECK_CUDA(cudaFree(d_U_act));
+    CHECK_CUDA(cudaFree(d_act_exp));
+    CHECK_CUDA(cudaFree(d_tok_off));
+    CHECK_CUDA(cudaFree(d_tok_ids));
+    CHECK_CUDA(cudaFree(d_tok_w));
+    CHECK_CUDA(cudaFree(d_slot_map));
+    CHECK_CUDA(cudaFree(d_exp_cnt));
+    CHECK_CUDA(cudaFree(d_exp_cur));
+    CHECK_CUDA(cudaFree(d_X));
+    CHECK_CUDA(cudaFree(d_Sh));
+    CHECK_CUDA(cudaFree(d_Xhc));
+    CHECK_CUDA(cudaFree(d_OutSlots));
+    CHECK_CUDA(cudaFree(d_Ybf16));
+    CHECK_CUDA(cudaFree(d_Inj));
+    CHECK_CUDA(cudaFree(d_wg_q4));
+    CHECK_CUDA(cudaFree(d_wu_q4));
+    CHECK_CUDA(cudaFree(d_wd_q4));
+    CHECK_CUDA(cudaFree(d_wg_s1));
+    CHECK_CUDA(cudaFree(d_wu_s1));
+    CHECK_CUDA(cudaFree(d_wd_s1));
+    CHECK_CUDA(cudaFree(d_wg_s2));
+    CHECK_CUDA(cudaFree(d_wu_s2));
+    CHECK_CUDA(cudaFree(d_wd_s2));
+    CHECK_CUDA(cudaFree(d_w_gate));
+    CHECK_CUDA(cudaFree(d_w_sh_gate));
+}
+
 } // namespace
 
 int main() {
@@ -3456,8 +3906,9 @@ int main() {
     run_suite4_solo_migration();
     run_suite5_penalties_and_sampler();
     run_suite6_cuda_graph_determinism();
+    run_suite7_moe_determinism();
 
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("\nALL 6 QWEN4 BATCH L1 PARITY SUITES PASSED!\n");
+    std::printf("\nALL 7 QWEN4 BATCH L1 PARITY & DETERMINISM SUITES PASSED!\n");
     return 0;
 }

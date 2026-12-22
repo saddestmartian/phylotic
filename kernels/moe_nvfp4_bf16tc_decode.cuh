@@ -5169,6 +5169,12 @@ void moe_q1_gu_swiglu_ldg256_kernel(
     }
 }
 
+__device__ __forceinline__ int moe_bf16tc_ybuf_swiz_idx(int n, int r) {
+    const int tl_b = (n >> 1) & 3;
+    const int b_hi = ((n & 1) << 1) | (r >> 3);
+    return ((n >> 3) << 7) | (tl_b << 5) | ((b_hi ^ tl_b) << 3) | (r & 7);
+}
+
 template <int MAX_T>
 __global__ __launch_bounds__(512, 1)
 void moe_q1_down_128_nobar_kernel(
@@ -5186,13 +5192,12 @@ void moe_q1_down_128_nobar_kernel(
     const float*         __restrict__ hc_inj,
     __nv_bfloat16*       __restrict__ X_hc4,
     __nv_bfloat16*       __restrict__ Y_out,
-    int T, int H, int I
+    int T, int K_topk, int H, int I
 ) {
     using namespace moe_bf16tc_detail;
 
-    constexpr int TILE       = 16;
-    constexpr int DOWN_PAR   = 4;
-    constexpr int DOWN_WARPS = 16;
+    constexpr int TILE     = 16;
+    constexpr int DOWN_PAR = 4;
 
     const int tile = static_cast<int>(blockIdx.x);
     if (tile * TILE >= H) return;
@@ -5203,7 +5208,8 @@ void moe_q1_down_128_nobar_kernel(
     const int g    = lane >> 2;                     // 0..7
     const int tl   = lane & 3;                      // 0..3
 
-    __shared__ float    red[DOWN_WARPS][32][4];     // 8 KB (epilogue only!)
+    // XOR-swizzled [grp][k][MAX_T*16]: 0-way bank conflicts on BOTH hot-loop STS and epilogue LDS!
+    __shared__ float    ybuf[4][8][MAX_T * TILE];   // 8 KiB (MAX_T=4) / 16 KiB (MAX_T=8)
     __shared__ int32_t  sh_uexp[64];
     __shared__ uint64_t sh_umask[64];
     __shared__ float    sh_tw[64];
@@ -5268,7 +5274,10 @@ void moe_q1_down_128_nobar_kernel(
         load_x_chunk(f, xrow, c);
     };
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int n0 = 2 * tl;
+    const int n1 = 2 * tl + 1;
+    const int idx_n0_g0 = moe_bf16tc_ybuf_swiz_idx(n0, g);
+
     if (p < U) {
         FragNvfp4 nxt;
         load_frag(p, nxt);
@@ -5282,53 +5291,58 @@ void moe_q1_down_128_nobar_kernel(
 
             const float wf = __ldg(Wd_s2 + sh_uexp[u]);
             const uint64_t um = sh_umask[u];
-            const int n0 = 2 * tl;
-            const int n1 = 2 * tl + 1;
-            if (n0 < MAX_T) {
+            if (n0 < T) {
                 uint32_t km0 = static_cast<uint32_t>(um >> (8 * n0)) & 0xFFu;
                 if (km0 != 0u) {
-                    float w0 = 0.0f;
-                    while (km0 != 0u) {
+                    const float v0 = d[0] * wf;
+                    const float v2 = d[2] * wf;
+                    do {
                         const int k = __ffs(static_cast<int>(km0)) - 1;
                         km0 &= km0 - 1u;
-                        w0 += sh_tw[n0 * 8 + k];
-                    }
-                    const float sw0 = w0 * wf;
-                    acc[0] = fmaf(sw0, d[0], acc[0]);
-                    acc[2] = fmaf(sw0, d[2], acc[2]);
+                        ybuf[grp][k][idx_n0_g0]     = v0;
+                        ybuf[grp][k][idx_n0_g0 ^ 8] = v2;
+                    } while (km0 != 0u);
                 }
             }
-            if (n1 < MAX_T) {
+            if (n1 < T) {
                 uint32_t km1 = static_cast<uint32_t>(um >> (8 * n1)) & 0xFFu;
                 if (km1 != 0u) {
-                    float w1 = 0.0f;
-                    while (km1 != 0u) {
+                    const float v1 = d[1] * wf;
+                    const float v3 = d[3] * wf;
+                    do {
                         const int k = __ffs(static_cast<int>(km1)) - 1;
                         km1 &= km1 - 1u;
-                        w1 += sh_tw[n1 * 8 + k];
-                    }
-                    const float sw1 = w1 * wf;
-                    acc[1] = fmaf(sw1, d[1], acc[1]);
-                    acc[3] = fmaf(sw1, d[3], acc[3]);
+                        ybuf[grp][k][idx_n0_g0 ^ 16] = v1;
+                        ybuf[grp][k][idx_n0_g0 ^ 24] = v3;
+                    } while (km1 != 0u);
                 }
             }
         }
     }
 
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) red[warp][lane][v] = acc[v];
     __syncthreads();
 
     if (tid < TILE * T) {
-        const int r  = tid & (TILE - 1);
-        const int n  = tid >> 4;
-        const int ch = tile * TILE + r;
-        const int src_lane = ((r & 7) << 2) | (n >> 1);
-        const int src_v    = (((r >> 3) & 1) << 1) | (n & 1);
+        const int r   = tid & (TILE - 1);
+        const int n   = tid >> 4;
+        const int ch  = tile * TILE + r;
+        const int idx = moe_bf16tc_ybuf_swiz_idx(n, r);
 
         float total = 0.0f;
-        #pragma unroll
-        for (int ww = 0; ww < DOWN_WARPS; ++ww) total += red[ww][src_lane][src_v];
+        if (K_topk == 8) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        } else {
+            for (int k = 0; k < K_topk; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        }
 
         const float m = __bfloat162float(__float2bfloat16_rn(total));
         const float comb = (SharedOut != nullptr)
@@ -5352,6 +5366,7 @@ void moe_q1_down_128_nobar_kernel(
 //   - Same 128x512T lockstep zero-barrier architecture as `moe_q1_down_128_nobar_kernel`
 //   - Loads `Wd_s1` (32B/row shared by all 4 K-group warps) via L1-cached `__ldg` instead of
 //     `L1::no_allocate.L2::evict_first`, eliminating 4x sector overfetch across K-group warps!
+//   - Per-rank SMEM `ybuf[4][MAX_T][8][18]` + fixed `k = 0..K_topk-1` sum -> 100% slot-order invariant!
 // ============================================================================
 template <int MAX_T>
 __global__ __launch_bounds__(512, 1)
@@ -5370,13 +5385,12 @@ void moe_s1_down_128_nobar_l1s1_kernel(
     const float*         __restrict__ hc_inj,
     __nv_bfloat16*       __restrict__ X_hc4,
     __nv_bfloat16*       __restrict__ Y_out,
-    int T, int H, int I
+    int T, int K_topk, int H, int I
 ) {
     using namespace moe_bf16tc_detail;
 
-    constexpr int TILE       = 16;
-    constexpr int DOWN_PAR   = 4;
-    constexpr int DOWN_WARPS = 16;
+    constexpr int TILE     = 16;
+    constexpr int DOWN_PAR = 4;
 
     const int tile = static_cast<int>(blockIdx.x);
     if (tile * TILE >= H) return;
@@ -5387,7 +5401,8 @@ void moe_s1_down_128_nobar_l1s1_kernel(
     const int g    = lane >> 2;                     // 0..7
     const int tl   = lane & 3;                      // 0..3
 
-    __shared__ float    red[DOWN_WARPS][32][4];     // 8 KB (epilogue only!)
+    // XOR-swizzled [grp][k][MAX_T*16]: 0-way bank conflicts on BOTH hot-loop STS and epilogue LDS!
+    __shared__ float    ybuf[4][8][MAX_T * TILE];   // 8 KiB (MAX_T=4) / 16 KiB (MAX_T=8)
     __shared__ int32_t  sh_uexp[64];
     __shared__ uint64_t sh_umask[64];
     __shared__ float    sh_tw[64];
@@ -5453,7 +5468,10 @@ void moe_s1_down_128_nobar_l1s1_kernel(
         load_x_chunk(f, xrow, c);
     };
 
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int n0 = 2 * tl;
+    const int n1 = 2 * tl + 1;
+    const int idx_n0_g0 = moe_bf16tc_ybuf_swiz_idx(n0, g);
+
     if (p < U) {
         FragNvfp4 nxt;
         load_frag(p, nxt);
@@ -5467,53 +5485,58 @@ void moe_s1_down_128_nobar_l1s1_kernel(
 
             const float wf = __ldg(Wd_s2 + sh_uexp[u]);
             const uint64_t um = sh_umask[u];
-            const int n0 = 2 * tl;
-            const int n1 = 2 * tl + 1;
-            if (n0 < MAX_T) {
+            if (n0 < T) {
                 uint32_t km0 = static_cast<uint32_t>(um >> (8 * n0)) & 0xFFu;
                 if (km0 != 0u) {
-                    float w0 = 0.0f;
-                    while (km0 != 0u) {
+                    const float v0 = d[0] * wf;
+                    const float v2 = d[2] * wf;
+                    do {
                         const int k = __ffs(static_cast<int>(km0)) - 1;
                         km0 &= km0 - 1u;
-                        w0 += sh_tw[n0 * 8 + k];
-                    }
-                    const float sw0 = w0 * wf;
-                    acc[0] = fmaf(sw0, d[0], acc[0]);
-                    acc[2] = fmaf(sw0, d[2], acc[2]);
+                        ybuf[grp][k][idx_n0_g0]     = v0;
+                        ybuf[grp][k][idx_n0_g0 ^ 8] = v2;
+                    } while (km0 != 0u);
                 }
             }
-            if (n1 < MAX_T) {
+            if (n1 < T) {
                 uint32_t km1 = static_cast<uint32_t>(um >> (8 * n1)) & 0xFFu;
                 if (km1 != 0u) {
-                    float w1 = 0.0f;
-                    while (km1 != 0u) {
+                    const float v1 = d[1] * wf;
+                    const float v3 = d[3] * wf;
+                    do {
                         const int k = __ffs(static_cast<int>(km1)) - 1;
                         km1 &= km1 - 1u;
-                        w1 += sh_tw[n1 * 8 + k];
-                    }
-                    const float sw1 = w1 * wf;
-                    acc[1] = fmaf(sw1, d[1], acc[1]);
-                    acc[3] = fmaf(sw1, d[3], acc[3]);
+                        ybuf[grp][k][idx_n0_g0 ^ 16] = v1;
+                        ybuf[grp][k][idx_n0_g0 ^ 24] = v3;
+                    } while (km1 != 0u);
                 }
             }
         }
     }
 
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) red[warp][lane][v] = acc[v];
     __syncthreads();
 
     if (tid < TILE * T) {
-        const int r  = tid & (TILE - 1);
-        const int n  = tid >> 4;
-        const int ch = tile * TILE + r;
-        const int src_lane = ((r & 7) << 2) | (n >> 1);
-        const int src_v    = (((r >> 3) & 1) << 1) | (n & 1);
+        const int r   = tid & (TILE - 1);
+        const int n   = tid >> 4;
+        const int ch  = tile * TILE + r;
+        const int idx = moe_bf16tc_ybuf_swiz_idx(n, r);
 
         float total = 0.0f;
-        #pragma unroll
-        for (int ww = 0; ww < DOWN_WARPS; ++ww) total += red[ww][src_lane][src_v];
+        if (K_topk == 8) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        } else {
+            for (int k = 0; k < K_topk; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        }
 
         const float m = __bfloat162float(__float2bfloat16_rn(total));
         const float comb = (SharedOut != nullptr)
@@ -6476,11 +6499,12 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
     const float*         __restrict__ hc_inj,
     __nv_bfloat16*       __restrict__ X_hc4,
     __nv_bfloat16*       __restrict__ Y_out,
-    int T, int H
+    int T, int K_topk, int H
 ) {
     using namespace moe_bf16tc_detail;
 
     constexpr int TILE = 16;
+
     const int tile = static_cast<int>(blockIdx.x);
     if (tile * TILE >= H) return;
 
@@ -6490,7 +6514,8 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
     const int g    = lane >> 2;                     // 0..7
     const int tl   = lane & 3;                      // 0..3
 
-    __shared__ float    red[16][32][8]; // 16 KB
+    // XOR-swizzled [grp][k][256]: 0-way bank conflicts on BOTH STS & LDS, 32 KiB (total 36.1 KiB <= 48 KiB!)
+    __shared__ float    ybuf[4][8][16 * TILE];      // 32,768 B (saves 4 KiB SMEM -> more L1!)
     __shared__ int32_t  sh_uexp[128];
     __shared__ uint64_t sh_um_lo[128];
     __shared__ uint64_t sh_um_hi[128];
@@ -6537,8 +6562,8 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
     const uint64_t wpol = optc_l2_evict_first_policy();
     const uint8_t* wd_q_base = reinterpret_cast<const uint8_t*>(Wd_q4);
 
-    float acc0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float acc1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const int n0 = 2 * tl, n1 = 2 * tl + 1;
+    const int idx_n0_g0 = moe_bf16tc_ybuf_swiz_idx(n0, g);
 
     if constexpr (PRELOAD_FRAG_X) {
         auto load_frag = [&](int u_idx, FragNvfp4& f) {
@@ -6577,24 +6602,27 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
                 const float wf = __ldg(Wd_s2 + sh_uexp[u]);
                 const uint64_t um_lo = sh_um_lo[u];
                 const uint64_t um_hi = sh_um_hi[u];
-                const int n0 = 2 * tl, n1 = 2 * tl + 1;
 
                 if (um_lo != 0ULL) {
                     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     mma_frag_nvfp4_bf16(cur, d);
                     uint32_t km0 = static_cast<uint32_t>(um_lo >> (8 * n0)) & 0xFFu;
                     if (km0 != 0u) {
-                        float w0 = 0.0f;
-                        while (km0 != 0u) { const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u; w0 += sh_tw[n0 * 8 + k]; }
-                        const float sw0 = w0 * wf;
-                        acc0[0] = fmaf(sw0, d[0], acc0[0]); acc0[2] = fmaf(sw0, d[2], acc0[2]);
+                        const float v0 = d[0] * wf, v2 = d[2] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u;
+                            ybuf[grp][k][idx_n0_g0]     = v0;
+                            ybuf[grp][k][idx_n0_g0 ^ 8] = v2;
+                        } while (km0 != 0u);
                     }
                     uint32_t km1 = static_cast<uint32_t>(um_lo >> (8 * n1)) & 0xFFu;
                     if (km1 != 0u) {
-                        float w1 = 0.0f;
-                        while (km1 != 0u) { const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u; w1 += sh_tw[n1 * 8 + k]; }
-                        const float sw1 = w1 * wf;
-                        acc0[1] = fmaf(sw1, d[1], acc0[1]); acc0[3] = fmaf(sw1, d[3], acc0[3]);
+                        const float v1 = d[1] * wf, v3 = d[3] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u;
+                            ybuf[grp][k][idx_n0_g0 ^ 16] = v1;
+                            ybuf[grp][k][idx_n0_g0 ^ 24] = v3;
+                        } while (km1 != 0u);
                     }
                     if (um_hi != 0ULL) {
                         const uint32_t km_g = ((g + 8) < T) ? (static_cast<uint32_t>(um_hi >> (8 * g)) & 0xFFu) : 0u;
@@ -6603,37 +6631,45 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
                             : nullptr;
                         float d_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                         mma_chunk_nvfp4_stream_x<1>(cur.r0, cur.r1, xrow, nullptr, c, true, false, d_hi, d_hi);
-                        uint32_t km0h = static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu;
+                        uint32_t km0h = ((8 + n0) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu) : 0u;
                         if (km0h != 0u) {
-                            float w0 = 0.0f;
-                            while (km0h != 0u) { const int k = __ffs(static_cast<int>(km0h)) - 1; km0h &= km0h - 1u; w0 += sh_tw[(8 + n0) * 8 + k]; }
-                            const float sw0 = w0 * wf;
-                            acc1[0] = fmaf(sw0, d_hi[0], acc1[0]); acc1[2] = fmaf(sw0, d_hi[2], acc1[2]);
+                            const float v0 = d_hi[0] * wf, v2 = d_hi[2] * wf;
+                            do {
+                                const int k = __ffs(static_cast<int>(km0h)) - 1; km0h &= km0h - 1u;
+                                ybuf[grp][k][idx_n0_g0 | 128]       = v0;
+                                ybuf[grp][k][(idx_n0_g0 ^ 8) | 128] = v2;
+                            } while (km0h != 0u);
                         }
-                        uint32_t km1h = static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu;
+                        uint32_t km1h = ((8 + n1) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu) : 0u;
                         if (km1h != 0u) {
-                            float w1 = 0.0f;
-                            while (km1h != 0u) { const int k = __ffs(static_cast<int>(km1h)) - 1; km1h &= km1h - 1u; w1 += sh_tw[(8 + n1) * 8 + k]; }
-                            const float sw1 = w1 * wf;
-                            acc1[1] = fmaf(sw1, d_hi[1], acc1[1]); acc1[3] = fmaf(sw1, d_hi[3], acc1[3]);
+                            const float v1 = d_hi[1] * wf, v3 = d_hi[3] * wf;
+                            do {
+                                const int k = __ffs(static_cast<int>(km1h)) - 1; km1h &= km1h - 1u;
+                                ybuf[grp][k][(idx_n0_g0 ^ 16) | 128] = v1;
+                                ybuf[grp][k][(idx_n0_g0 ^ 24) | 128] = v3;
+                            } while (km1h != 0u);
                         }
                     }
                 } else if (um_hi != 0ULL) {
                     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     mma_frag_nvfp4_bf16(cur, d);
-                    uint32_t km0 = static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu;
+                    uint32_t km0 = ((8 + n0) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu) : 0u;
                     if (km0 != 0u) {
-                        float w0 = 0.0f;
-                        while (km0 != 0u) { const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u; w0 += sh_tw[(8 + n0) * 8 + k]; }
-                        const float sw0 = w0 * wf;
-                        acc1[0] = fmaf(sw0, d[0], acc1[0]); acc1[2] = fmaf(sw0, d[2], acc1[2]);
+                        const float v0 = d[0] * wf, v2 = d[2] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u;
+                            ybuf[grp][k][idx_n0_g0 | 128]       = v0;
+                            ybuf[grp][k][(idx_n0_g0 ^ 8) | 128] = v2;
+                        } while (km0 != 0u);
                     }
-                    uint32_t km1 = static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu;
+                    uint32_t km1 = ((8 + n1) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu) : 0u;
                     if (km1 != 0u) {
-                        float w1 = 0.0f;
-                        while (km1 != 0u) { const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u; w1 += sh_tw[(8 + n1) * 8 + k]; }
-                        const float sw1 = w1 * wf;
-                        acc1[1] = fmaf(sw1, d[1], acc1[1]); acc1[3] = fmaf(sw1, d[3], acc1[3]);
+                        const float v1 = d[1] * wf, v3 = d[3] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u;
+                            ybuf[grp][k][(idx_n0_g0 ^ 16) | 128] = v1;
+                            ybuf[grp][k][(idx_n0_g0 ^ 24) | 128] = v3;
+                        } while (km1 != 0u);
                     }
                 }
             }
@@ -6661,7 +6697,6 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
                 const float wf = __ldg(Wd_s2 + sh_uexp[u]);
                 const uint64_t um_lo = sh_um_lo[u];
                 const uint64_t um_hi = sh_um_hi[u];
-                const int n0 = 2 * tl, n1 = 2 * tl + 1;
 
                 if (um_lo != 0ULL) {
                     const uint32_t km_g = static_cast<uint32_t>(um_lo >> (8 * g)) & 0xFFu;
@@ -6672,17 +6707,21 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
                     mma_chunk_nvfp4_stream_x<1>(cur.r0, cur.r1, xrow, nullptr, c, true, false, d, d);
                     uint32_t km0 = static_cast<uint32_t>(um_lo >> (8 * n0)) & 0xFFu;
                     if (km0 != 0u) {
-                        float w0 = 0.0f;
-                        while (km0 != 0u) { const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u; w0 += sh_tw[n0 * 8 + k]; }
-                        const float sw0 = w0 * wf;
-                        acc0[0] = fmaf(sw0, d[0], acc0[0]); acc0[2] = fmaf(sw0, d[2], acc0[2]);
+                        const float v0 = d[0] * wf, v2 = d[2] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u;
+                            ybuf[grp][k][idx_n0_g0]     = v0;
+                            ybuf[grp][k][idx_n0_g0 ^ 8] = v2;
+                        } while (km0 != 0u);
                     }
                     uint32_t km1 = static_cast<uint32_t>(um_lo >> (8 * n1)) & 0xFFu;
                     if (km1 != 0u) {
-                        float w1 = 0.0f;
-                        while (km1 != 0u) { const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u; w1 += sh_tw[n1 * 8 + k]; }
-                        const float sw1 = w1 * wf;
-                        acc0[1] = fmaf(sw1, d[1], acc0[1]); acc0[3] = fmaf(sw1, d[3], acc0[3]);
+                        const float v1 = d[1] * wf, v3 = d[3] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u;
+                            ybuf[grp][k][idx_n0_g0 ^ 16] = v1;
+                            ybuf[grp][k][idx_n0_g0 ^ 24] = v3;
+                        } while (km1 != 0u);
                     }
                 }
                 if (um_hi != 0ULL) {
@@ -6692,43 +6731,51 @@ void moe_v2_down_1k_128cta_par4_t16_kernel(
                         : nullptr;
                     float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                     mma_chunk_nvfp4_stream_x<1>(cur.r0, cur.r1, xrow, nullptr, c, true, false, d, d);
-                    uint32_t km0 = static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu;
+                    uint32_t km0 = ((8 + n0) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n0)) & 0xFFu) : 0u;
                     if (km0 != 0u) {
-                        float w0 = 0.0f;
-                        while (km0 != 0u) { const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u; w0 += sh_tw[(8 + n0) * 8 + k]; }
-                        const float sw0 = w0 * wf;
-                        acc1[0] = fmaf(sw0, d[0], acc1[0]); acc1[2] = fmaf(sw0, d[2], acc1[2]);
+                        const float v0 = d[0] * wf, v2 = d[2] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km0)) - 1; km0 &= km0 - 1u;
+                            ybuf[grp][k][idx_n0_g0 | 128]       = v0;
+                            ybuf[grp][k][(idx_n0_g0 ^ 8) | 128] = v2;
+                        } while (km0 != 0u);
                     }
-                    uint32_t km1 = static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu;
+                    uint32_t km1 = ((8 + n1) < T) ? (static_cast<uint32_t>(um_hi >> (8 * n1)) & 0xFFu) : 0u;
                     if (km1 != 0u) {
-                        float w1 = 0.0f;
-                        while (km1 != 0u) { const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u; w1 += sh_tw[(8 + n1) * 8 + k]; }
-                        const float sw1 = w1 * wf;
-                        acc1[1] = fmaf(sw1, d[1], acc1[1]); acc1[3] = fmaf(sw1, d[3], acc1[3]);
+                        const float v1 = d[1] * wf, v3 = d[3] * wf;
+                        do {
+                            const int k = __ffs(static_cast<int>(km1)) - 1; km1 &= km1 - 1u;
+                            ybuf[grp][k][(idx_n0_g0 ^ 16) | 128] = v1;
+                            ybuf[grp][k][(idx_n0_g0 ^ 24) | 128] = v3;
+                        } while (km1 != 0u);
                     }
                 }
             }
         }
     }
 
-    #pragma unroll
-    for (int v = 0; v < 4; ++v) {
-        red[warp][lane][v]     = acc0[v];
-        red[warp][lane][4 + v] = acc1[v];
-    }
     __syncthreads();
 
     if (tid < TILE * T) {
-        const int r  = tid & 15;
-        const int n  = tid >> 4;
-        const int ch = tile * TILE + r;
-        const int n_lo = n & 7;
-        const int v_base = (n >= 8) ? 4 : 0;
-        const int src_lane = ((r & 7) << 2) | (n_lo >> 1);
-        const int src_v    = v_base + ((((r >> 3) & 1) << 1) | (n_lo & 1));
+        const int r   = tid & 15;
+        const int n   = tid >> 4;
+        const int ch  = tile * TILE + r;
+        const int idx = moe_bf16tc_ybuf_swiz_idx(n, r);
         float total = 0.0f;
-        #pragma unroll
-        for (int ww = 0; ww < 16; ++ww) total += red[ww][src_lane][src_v];
+        if (K_topk == 8) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        } else {
+            for (int k = 0; k < K_topk; ++k) {
+                const float e_val = (ybuf[0][k][idx] + ybuf[1][k][idx])
+                                  + (ybuf[2][k][idx] + ybuf[3][k][idx]);
+                total = fmaf(sh_tw[n * 8 + k], e_val, total);
+            }
+        }
         const float m = __bfloat162float(__float2bfloat16_rn(total));
         const float comb = (SharedOut != nullptr)
             ? __bfloat162float(__float2bfloat16_rn(fmaf(sh_gsh[n], __bfloat162float(pre_ys), m)))
@@ -7327,7 +7374,7 @@ inline void launch_moe_bf16tc_down_combine_hc(
         moe_v2_down_1k_128cta_par4_t16_kernel<true><<<grid, 512, 0, stream>>>(
             ws.mid_bf16, Wd_q4, Wd_s1, Wd_s2, ws.d_u_active, ws.unique_exp,
             ws.slot_mask_lo, ws.slot_mask_hi, ws.slot_mask_w2, ws.slot_mask_w3,
-            ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out, T, H);
+            ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out, T, K, H);
         return;
     }
 
@@ -7419,13 +7466,13 @@ inline void launch_moe_bf16tc_down_combine_hc(
                     ws.mid_bf16, Wd_q4, Wd_s1, Wd_s2,
                     ws.d_u_active, ws.unique_exp, ws.slot_mask_lo, ws.slot_mask_hi,
                     ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out,
-                    T, H, I);
+                    T, K, H, I);
             } else {
                 moe_s1_down_128_nobar_l1s1_kernel<8><<<grid, 512, 0, stream>>>(
                     ws.mid_bf16, Wd_q4, Wd_s1, Wd_s2,
                     ws.d_u_active, ws.unique_exp, ws.slot_mask_lo, ws.slot_mask_hi,
                     ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out,
-                    T, H, I);
+                    T, K, H, I);
             }
             return;
         }
@@ -7435,13 +7482,13 @@ inline void launch_moe_bf16tc_down_combine_hc(
                     ws.mid_bf16, Wd_q4, Wd_s1, Wd_s2,
                     ws.d_u_active, ws.unique_exp, ws.slot_mask_lo, ws.slot_mask_hi,
                     ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out,
-                    T, H, I);
+                    T, K, H, I);
             } else {
                 moe_q1_down_128_nobar_kernel<8><<<grid, 512, 0, stream>>>(
                     ws.mid_bf16, Wd_q4, Wd_s1, Wd_s2,
                     ws.d_u_active, ws.unique_exp, ws.slot_mask_lo, ws.slot_mask_hi,
                     ws.tok_weights, ws.sh_gate, SharedOut, hc_inj, X_hc4, Y_out,
-                    T, H, I);
+                    T, K, H, I);
             }
             return;
         }
