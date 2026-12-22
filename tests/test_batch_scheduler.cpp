@@ -21,6 +21,13 @@
 //  17. Live OptcHttpServer + BatchScheduler loopback integration (SSE heartbeats, 429/503 Retry-After,
 //      400 context_kv_room before SSE headers, /v1/models limits, /v1/telemetry batch fields,
 //      concurrent Anthropic /v1/messages isolation, half-closed SHUT_WR survival)
+//  18. Runner exceptions in batch_admit_slot() & submit_batch_step() -> clean HTTP 500 (no terminate)
+//  19. 4-page pool decode KV lease growth across 512-tok boundaries -> graceful "length" finish (no overcommit)
+//  20. tokenize_for_batch() failure on batch-capable runner -> immediate HTTP 400 invalid_request_error
+//  21. try_promote_solo() false -> HTTP 500 (never truncated 200) + promotion timing & utf8_carry continuity
+//  22. Batch stop-string match (progress.stop_matched) -> clean HTTP 200 "stop" + slot release
+//  23. evaluate_admission() rejects prompt_tokens == pool_tokens + OptcHttpServer::stop() w/ non-reading peer + /health under load
+//  24. Live OptcHttpServer + BatchScheduler loopback req.stop (SOLO + BATCH, stream + non-stream) + non-KV 400 error_code
 
 #include "optc/batch_scheduler.hpp"
 
@@ -122,6 +129,10 @@ public:
             req.messages[0].content.rfind("OVERSIZED", 0) == 0) {
             throw std::invalid_argument("Prompt exceeds model max_context");
         }
+        if (!req.messages.empty() &&
+            req.messages[0].content.rfind("BAD_TEMP", 0) == 0) {
+            throw std::invalid_argument("bad temperature");
+        }
 
         if (prefill_hook_target) {
             prefill_hook_target->note_solo_prefill(hook_prompt_n, hook_cache_n);
@@ -193,8 +204,17 @@ public:
     std::atomic<bool> solo_entered{false};
     std::atomic<bool> gate_batch_step{false};
     std::atomic<bool> fail_next_step_ok{false};
+    std::atomic<bool> throw_next_step{false};
+    std::atomic<bool> throw_next_admit{false};
+    std::atomic<bool> fail_tokenize{false};
+    std::atomic<bool> fail_try_promote{false};
     std::atomic<int>  fail_slot_id{-1};
     bool              simulate_full_prefix_cache = false;
+    double            handoff_solo_prefill_ms    = 0.0;
+    double            handoff_solo_decode_ms     = 0.0;
+    std::string       handoff_utf8_carry;
+    bool              last_init_has_temperature  = false;
+    bool              last_init_has_top_p        = false;
 
     // Instrumentation counters
     std::atomic<int> solo_generate_calls{0};
@@ -234,6 +254,10 @@ public:
         std::vector<int32_t>& out_tokens,
         std::string& err_out) const override
     {
+        if (fail_tokenize.load(std::memory_order_acquire)) {
+            err_out = "mock tokenizer rejected invalid input";
+            return false;
+        }
         (void)err_out;
         out_tokens.clear();
         int n = 16;
@@ -258,12 +282,15 @@ public:
         std::string& utf8_carry,
         std::string& out_piece) const override
     {
-        (void)utf8_carry;
         if (token_id == kMockEosToken || token_id < 0) {
             out_piece.clear();
             return true;
         }
-        out_piece = format_mock_token(token_id);
+        out_piece.clear();
+        if (!utf8_carry.empty()) {
+            out_piece.swap(utf8_carry);
+        }
+        out_piece += format_mock_token(token_id);
         return true;
     }
 
@@ -321,6 +348,9 @@ public:
                 pending_handoff_.cache_n         = 0;
                 pending_handoff_.emitted_tokens  = i;
                 pending_handoff_.next_anchor_tok = last_tok;
+                pending_handoff_.solo_prefill_ms = handoff_solo_prefill_ms;
+                pending_handoff_.solo_decode_ms  = handoff_solo_decode_ms;
+                pending_handoff_.utf8_carry      = handoff_utf8_carry;
                 has_pending_handoff_             = true;
                 st.completion_tokens             = i;
                 st.finish_reason                 = "promoted";
@@ -348,6 +378,15 @@ public:
 
     bool try_promote_solo(SoloPromoteHandoff& out_handoff) override {
         std::lock_guard<std::mutex> lk(mu_);
+        if (fail_try_promote.load(std::memory_order_acquire)) {
+            if (slots_[0].occupied) {
+                slots_[0].occupied = false;
+                released_count.fetch_add(1, std::memory_order_relaxed);
+                active_runner_slots.fetch_sub(1, std::memory_order_relaxed);
+            }
+            has_pending_handoff_ = false;
+            return false;
+        }
         if (!has_pending_handoff_) return false;
         out_handoff          = pending_handoff_;
         has_pending_handoff_ = false;
@@ -362,7 +401,12 @@ public:
     }
 
     bool batch_admit_slot(const BatchSlotInit& init, int32_t& out_cache_n, std::string& err_out) override {
+        if (throw_next_admit.exchange(false, std::memory_order_acq_rel)) {
+            throw std::runtime_error("mock batch_admit_slot exception");
+        }
         std::lock_guard<std::mutex> lk(mu_);
+        last_init_has_temperature = init.has_temperature;
+        last_init_has_top_p       = init.has_top_p;
         if (init.slot_id < 0 || init.slot_id >= kMaxBatchSlots) {
             err_out = "slot_id out of range";
             return false;
@@ -403,6 +447,9 @@ public:
         step_count.fetch_add(1, std::memory_order_relaxed);
         last_spec_policy_b.store(plan.spec_policy_b, std::memory_order_relaxed);
 
+        if (throw_next_step.exchange(false, std::memory_order_acq_rel)) {
+            throw std::runtime_error("mock submit_batch_step exception");
+        }
         if (fail_next_step_ok.exchange(false, std::memory_order_acq_rel)) {
             BatchStepResult bad;
             bad.ok = false;
@@ -2118,6 +2165,683 @@ static void test_http_server_batch_loopback_integration() {
     std::printf("  [PASS] test_http_server_batch_loopback_integration\n");
 }
 
+// ============================================================================
+// Test 18: Runner Exceptions in batch_admit_slot & submit_batch_step -> Clean 500
+// ============================================================================
+static void test_batch_runner_exceptions_return_500() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 65536;
+    caps.total_kv_pages               = 128;
+
+    // 18a. batch_admit_slot() throws std::runtime_error -> clean 500, no terminate, 0 leaks
+    {
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 2;
+        runner.throw_next_admit.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        IngressSubmitOutcome r0, r1;
+        std::thread t0([&]() {
+            ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+            RequestProgress p;
+            GenerateRequest req = make_req(751, 6, "PROMPT_LEN=8");
+            r0 = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        std::thread t1([&]() {
+            ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+            RequestProgress p;
+            GenerateRequest req = make_req(752, 6, "PROMPT_LEN=8");
+            r1 = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        while (ready.load() < 2) std::this_thread::yield();
+        go.store(true);
+        t0.join();
+        t1.join();
+
+        const bool saw_admit_500 =
+            (r0.http_status == 500 && r0.error_message.find("batch_admit_slot threw") != std::string::npos) ||
+            (r1.http_status == 500 && r1.error_message.find("batch_admit_slot threw") != std::string::npos);
+        CHECK(saw_admit_500);
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    }
+
+    // 18b. submit_batch_step() throws std::runtime_error -> clean 500, no terminate, 0 leaks
+    {
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 2;
+        runner.throw_next_step.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        std::atomic<int> ready{0};
+        std::atomic<bool> go{false};
+        IngressSubmitOutcome r0, r1;
+        std::thread t0([&]() {
+            ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+            RequestProgress p;
+            GenerateRequest req = make_req(753, 6, "PROMPT_LEN=8");
+            r0 = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        std::thread t1([&]() {
+            ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+            RequestProgress p;
+            GenerateRequest req = make_req(754, 6, "PROMPT_LEN=8");
+            r1 = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+        while (ready.load() < 2) std::this_thread::yield();
+        go.store(true);
+        t0.join();
+        t1.join();
+
+        const bool saw_step_500 =
+            (r0.http_status == 500 && r0.error_message.find("submit_batch_step threw") != std::string::npos) ||
+            (r1.http_status == 500 && r1.error_message.find("submit_batch_step threw") != std::string::npos);
+        CHECK(saw_step_500);
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    }
+    std::printf("  [PASS] test_batch_runner_exceptions_return_500\n");
+}
+
+// ============================================================================
+// Test 19: 4-Page Pool Decode Growth -> Bounded Lease & Graceful "length" Finish
+// ============================================================================
+static void test_decode_kv_lease_growth_and_graceful_length() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 2048;
+    caps.kv_page_tokens               = 512;
+    caps.total_kv_pages               = 4;
+    caps.recommended_b_tok            = 1024;
+
+    MockBatchRunner runner(caps);
+    runner.solo_step_ms  = 2;
+    runner.batch_step_ms = 0;
+    runner.emit_per_step = 4;
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    CHECK(KvFloorPolicy::parse("off", cfg.kv_floor));
+
+    BatchScheduler sched(&runner, cfg);
+    runner.prefill_hook_target = &sched;
+    sched.start();
+
+    std::string out_a, out_b;
+    IngressSubmitOutcome res_a, res_b;
+    std::atomic<int> a_pieces{0};
+    std::atomic<bool> stop_watch{false};
+    std::atomic<int> peak_kv_pages{0};
+
+    std::thread watcher([&]() {
+        while (!stop_watch.load(std::memory_order_acquire)) {
+            const int used = sched.telemetry_snapshot().kv_pages_used;
+            int prev = peak_kv_pages.load(std::memory_order_relaxed);
+            while (used > prev && !peak_kv_pages.compare_exchange_weak(prev, used)) {}
+            std::this_thread::yield();
+        }
+    });
+
+    // Req A starts slightly earlier -> older admitted_us -> survives while newest Req B finishes "length"
+    std::thread ta([&]() {
+        RequestProgress p;
+        GenerateRequest req = make_req(801, 700, "PROMPT_LEN=500");
+        res_a = sched.execute_request(
+            req, p,
+            [&](const std::string& s) {
+                out_a += s;
+                a_pieces.fetch_add(1, std::memory_order_release);
+                return true;
+            },
+            nullptr);
+    });
+    while (a_pieces.load(std::memory_order_acquire) < 1) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    std::thread tb([&]() {
+        RequestProgress p;
+        GenerateRequest req = make_req(802, 700, "PROMPT_LEN=500");
+        res_b = sched.execute_request(
+            req, p,
+            [&](const std::string& s) { out_b += s; return true; },
+            nullptr);
+    });
+
+    ta.join();
+    tb.join();
+    stop_watch.store(true, std::memory_order_release);
+    watcher.join();
+
+    CHECK(res_a.reject == IngressRejectKind::kNone && res_a.http_status == 200);
+    CHECK(res_b.reject == IngressRejectKind::kNone && res_b.http_status == 200);
+    // Older slot A survives and completes all 700 tokens; newer slot B finishes gracefully with "length" before overcommit!
+    CHECK(out_a == expected_sequence(801, 700));
+    CHECK(res_b.stats.finish_reason == "length");
+    CHECK(res_b.stats.completion_tokens < 700);
+    CHECK(peak_kv_pages.load() <= 4);
+    CHECK(runner.admitted_count.load() == runner.released_count.load());
+    CHECK(runner.active_runner_slots.load() == 0);
+
+    sched.stop();
+    std::printf("  [PASS] test_decode_kv_lease_growth_and_graceful_length (b_tok=%d, peak_pages=%d)\n",
+                res_b.stats.completion_tokens, peak_kv_pages.load());
+}
+
+// ============================================================================
+// Test 20: tokenize_for_batch() Failure on Batch Runner -> Immediate HTTP 400
+// ============================================================================
+static void test_tokenize_for_batch_failure_returns_400() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.max_slots_hardware           = 8;
+    caps.context_pool_tokens          = 8192;
+    caps.total_kv_pages               = 16;
+
+    MockBatchRunner runner(caps);
+    runner.fail_tokenize.store(true, std::memory_order_release);
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    BatchScheduler sched(&runner, cfg);
+    runner.prefill_hook_target = &sched;
+    sched.start();
+
+    RequestProgress p;
+    GenerateRequest req = make_req(810, 8, "PROMPT_LEN=16");
+    auto out = sched.execute_request(req, p, nullptr, nullptr);
+    CHECK(out.reject == IngressRejectKind::kContextKvRoom400);
+    CHECK(out.http_status == 400);
+    CHECK(out.error_code == "invalid_request_error");
+    CHECK(out.error_message.find("mock tokenizer") != std::string::npos);
+    CHECK(runner.admitted_count.load() == 0);
+    CHECK(runner.solo_generate_calls.load() == 0);
+
+    sched.stop();
+    std::printf("  [PASS] test_tokenize_for_batch_failure_returns_400\n");
+}
+
+// ============================================================================
+// Test 21: try_promote_solo() False -> 500 + Promotion Timing & utf8_carry Continuity
+// ============================================================================
+static void test_promotion_failure_500_and_timing_utf8_carry() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 65536;
+    caps.total_kv_pages               = 128;
+
+    // 21a. try_promote_solo() returning false after early "promoted" exit -> HTTP 500 (never truncated 200!)
+    {
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 12;
+        runner.batch_step_ms = 2;
+        runner.fail_try_promote.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        std::atomic<int> t1_pieces{0};
+        IngressSubmitOutcome res1, res2;
+        std::thread t1([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(815, 12, "PROMPT_LEN=8");
+            res1 = sched.execute_request(
+                req, p,
+                [&](const std::string&) { t1_pieces.fetch_add(1, std::memory_order_release); return true; },
+                nullptr);
+        });
+        while (t1_pieces.load(std::memory_order_acquire) < 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread t2([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(816, 4, "PROMPT_LEN=8");
+            res2 = sched.execute_request(req, p, [](const std::string&) { return true; }, nullptr);
+        });
+
+        t1.join();
+        t2.join();
+        CHECK(res1.reject == IngressRejectKind::kInternalError500);
+        CHECK(res1.http_status == 500);
+        CHECK(res2.http_status == 200);
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    }
+
+    // 21b. Successful promotion carries solo_prefill_ms, solo_decode_ms, and utf8_carry seamlessly!
+    {
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms            = 10;
+        runner.batch_step_ms           = 2;
+        runner.handoff_solo_prefill_ms = 12.5;
+        runner.handoff_solo_decode_ms  = 3.5;
+        runner.handoff_utf8_carry      = "<CARRY>";
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        std::atomic<int> t1_pieces{0};
+        std::string out1, out2;
+        IngressSubmitOutcome res1, res2;
+        std::thread t1([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(817, 10, "PROMPT_LEN=8");
+            res1 = sched.execute_request(
+                req, p,
+                [&](const std::string& s) {
+                    out1 += s;
+                    t1_pieces.fetch_add(1, std::memory_order_release);
+                    return true;
+                },
+                nullptr);
+        });
+        while (t1_pieces.load(std::memory_order_acquire) < 2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread t2([&]() {
+            RequestProgress p;
+            GenerateRequest req = make_req(818, 4, "PROMPT_LEN=8");
+            res2 = sched.execute_request(
+                req, p,
+                [&](const std::string& s) { out2 += s; return true; },
+                nullptr);
+        });
+
+        t1.join();
+        t2.join();
+        CHECK(res1.http_status == 200);
+        CHECK(res2.http_status == 200);
+        CHECK(res1.stats.prefill_ms >= 12.5);
+        CHECK(res1.stats.decode_ms >= 3.5);
+        CHECK(out1.find("<CARRY>") != std::string::npos);
+        CHECK(out2 == expected_sequence(818, 4));
+        CHECK(runner.active_runner_slots.load() == 0);
+        sched.stop();
+    }
+    std::printf("  [PASS] test_promotion_failure_500_and_timing_utf8_carry\n");
+}
+
+// ============================================================================
+// Test 22: Batch Stop-String Match (`progress.stop_matched`) -> Clean HTTP 200 "stop"
+// ============================================================================
+static void test_batch_stop_string_clean_finish() {
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 65536;
+    caps.total_kv_pages               = 128;
+
+    MockBatchRunner runner(caps);
+    runner.solo_step_ms  = 5;
+    runner.batch_step_ms = 2;
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    BatchScheduler sched(&runner, cfg);
+    runner.prefill_hook_target = &sched;
+    sched.start();
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::atomic<int> stop_seen{0};
+    IngressSubmitOutcome res_stop, res_sib;
+    std::string out_sib;
+
+    std::thread t_stop([&]() {
+        ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+        RequestProgress p;
+        GenerateRequest req = make_req(821, 40, "PROMPT_LEN=8");
+        req.has_temperature = true;
+        req.has_top_p       = true;
+        req.stop.push_back("[821:2]");
+        res_stop = sched.execute_request(
+            req, p,
+            [&](const std::string&) {
+                if (stop_seen.fetch_add(1) >= 2) {
+                    p.stop_matched.store(true, std::memory_order_release);
+                    return false;
+                }
+                return true;
+            },
+            nullptr);
+    });
+    std::thread t_sib([&]() {
+        ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+        RequestProgress p;
+        GenerateRequest req = make_req(822, 10, "PROMPT_LEN=8");
+        req.has_temperature = true;
+        req.has_top_p       = true;
+        res_sib = sched.execute_request(
+            req, p,
+            [&](const std::string& s) { out_sib += s; return true; },
+            nullptr);
+    });
+    while (ready.load() < 2) std::this_thread::yield();
+    go.store(true);
+    t_stop.join();
+    t_sib.join();
+
+    CHECK(res_stop.reject == IngressRejectKind::kNone);
+    CHECK(res_stop.http_status == 200);
+    CHECK(res_stop.stats.finish_reason == "stop");
+    CHECK(res_sib.reject == IngressRejectKind::kNone);
+    CHECK(res_sib.http_status == 200);
+    CHECK(out_sib == expected_sequence(822, 10));
+    CHECK(runner.last_init_has_temperature && runner.last_init_has_top_p);
+    CHECK(runner.admitted_count.load() == runner.released_count.load());
+    CHECK(runner.active_runner_slots.load() == 0);
+
+    sched.stop();
+    std::printf("  [PASS] test_batch_stop_string_clean_finish\n");
+}
+
+// ============================================================================
+// Test 23: evaluate_admission prompt==pool Reject + Non-Reading Peer stop() + /health Under Load
+// ============================================================================
+static void test_prompt_eq_pool_and_stalled_peer_shutdown() {
+    // 23a. evaluate_admission rejects prompt_tokens == pool_tokens (must leave >=1 gen token room)
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.max_slots_hardware           = 8;
+        caps.context_pool_tokens          = 2048;
+        caps.kv_page_tokens               = 512;
+        caps.total_kv_pages               = 4;
+
+        BatchSchedulerConfig cfg;
+        CHECK(KvFloorPolicy::parse("off", cfg.kv_floor));
+
+        auto rep_eq = BatchScheduler::evaluate_admission(caps, cfg, 2048, 16, 1);
+        CHECK(!rep_eq.admitted);
+        CHECK(rep_eq.http_status == 400);
+        CHECK(rep_eq.error_code == "context_kv_room");
+
+        auto rep_ok = BatchScheduler::evaluate_admission(caps, cfg, 2047, 16, 1);
+        CHECK(rep_ok.admitted);
+        CHECK(rep_ok.http_status == 200);
+    }
+
+    // 23b & 23c. Live OptcHttpServer: /health succeeds under load & stop() does NOT hang on non-reading streaming peer
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.supports_solo_promotion      = true;
+        caps.max_slots_hardware           = 8;
+        caps.max_slots_configured         = 8;
+        caps.context_pool_tokens          = 65536;
+        caps.total_kv_pages               = 128;
+
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 5;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        OptcHttpServer srv(
+            "mock-batch-model",
+            [](const GenerateRequest&, TokenCallback) -> GenerateStats { return {}; },
+            "dense_hybrid");
+        srv.set_batch_ingress(&sched);
+        CHECK(srv.bind_and_listen("127.0.0.1", 0));
+        const int port = srv.bound_port();
+        std::thread srv_th([&]() { srv.serve_forever(); });
+
+        // Open a non-reading streaming peer socket (sends request, intentionally never calls recv!)
+        optc_sock_t stalled_cs = socket(AF_INET, SOCK_STREAM, 0);
+        CHECK(stalled_cs != INVALID_SOCKET);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_port   = htons(static_cast<uint16_t>(port));
+        inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+        CHECK(connect(stalled_cs, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+        const std::string body =
+            "{\"model\":\"mock-batch-model\",\"stream\":true,\"max_tokens\":400,\"seed\":830,"
+            "\"enable_thinking\":false,"
+            "\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT_LEN=16\"}]}";
+        const std::string raw = make_http_post("/v1/chat/completions", body);
+        size_t sent = 0;
+        while (sent < raw.size()) {
+            int n = send(stalled_cs, raw.data() + sent, static_cast<int>(raw.size() - sent), 0);
+            CHECK(n > 0);
+            sent += static_cast<size_t>(n);
+        }
+
+        // Wait briefly for stalled request to begin streaming, then verify /health stays 200 OK under load
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        const std::string health_resp = http_exchange_loopback(
+            port, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        CHECK(health_resp.find("HTTP/1.1 200") != std::string::npos);
+
+        // Shut down server BEFORE stopping scheduler while stalled_cs is STILL open and non-reading -> MUST exit promptly!
+        const auto t0 = std::chrono::steady_clock::now();
+        srv.stop();
+        srv_th.join();
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        CHECK(elapsed_ms < 5000);
+        optc_close_sock(stalled_cs);
+        sched.stop();
+    }
+    std::printf("  [PASS] test_prompt_eq_pool_and_stalled_peer_shutdown\n");
+}
+
+// ============================================================================
+// Test 24: Live OptcHttpServer + BatchScheduler Loopback `req.stop` (SOLO + BATCH)
+//          & Solo Non-KV `std::invalid_argument` -> `"invalid_request_error"`
+// ============================================================================
+static void test_http_loopback_stop_sequences_and_bad_request_code() {
+    // 24a. SOLO runner: streaming + non-streaming req.stop & non-KV bad_request classification
+    {
+        MockSoloRunner runner;
+        runner.tokens_to_emit = 8;
+        BatchScheduler sched(&runner);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        OptcHttpServer srv(
+            "mock-solo-model",
+            [](const GenerateRequest&, TokenCallback) -> GenerateStats { return {}; },
+            "mock_solo");
+        srv.set_batch_ingress(&sched);
+        CHECK(srv.bind_and_listen("127.0.0.1", 0));
+        const int port = srv.bound_port();
+        std::thread srv_th([&]() { srv.serve_forever(); });
+
+        // SOLO streaming with stop sequence "[901:2]" -> HTTP 200, stripped stop, finish_reason=="stop", [DONE]
+        {
+            const std::string body =
+                "{\"model\":\"mock-solo-model\",\"stream\":true,\"max_tokens\":8,\"seed\":901,"
+                "\"enable_thinking\":false,\"stop\":[\"[901:2]\"],"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"solo stop stream\"}]}";
+            const std::string resp = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            CHECK(resp.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(resp.find("[901:0]") != std::string::npos);
+            CHECK(resp.find("[901:1]") != std::string::npos);
+            CHECK(resp.find("[901:2]") == std::string::npos);
+            CHECK(resp.find("[901:3]") == std::string::npos);
+            CHECK(resp.find("\"finish_reason\":\"stop\"") != std::string::npos);
+            CHECK(resp.find("data: [DONE]") != std::string::npos);
+        }
+
+        // SOLO non-streaming with stop sequence "[902:2]" -> HTTP 200, stripped stop, finish_reason=="stop"
+        {
+            const std::string body =
+                "{\"model\":\"mock-solo-model\",\"stream\":false,\"max_tokens\":8,\"seed\":902,"
+                "\"enable_thinking\":false,\"stop\":[\"[902:2]\"],"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"solo stop nonstream\"}]}";
+            const std::string resp = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            CHECK(resp.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(resp.find("[902:0]") != std::string::npos);
+            CHECK(resp.find("[902:1]") != std::string::npos);
+            CHECK(resp.find("[902:2]") == std::string::npos);
+            CHECK(resp.find("\"finish_reason\":\"stop\"") != std::string::npos);
+        }
+
+        // SOLO non-KV std::invalid_argument("bad temperature") -> 400 "invalid_request_error" (NOT "context_kv_room")
+        {
+            const std::string body =
+                "{\"model\":\"mock-solo-model\",\"stream\":false,\"max_tokens\":4,\"seed\":903,"
+                "\"messages\":[{\"role\":\"user\",\"content\":\"BAD_TEMP request\"}]}";
+            const std::string resp = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            CHECK(resp.find("HTTP/1.1 400") != std::string::npos);
+            CHECK(resp.find("invalid_request_error") != std::string::npos);
+            CHECK(resp.find("context_kv_room") == std::string::npos);
+        }
+
+        srv.stop();
+        srv_th.join();
+        sched.stop();
+    }
+
+    // 24b. BATCH runner: concurrent streaming + non-streaming req.stop
+    {
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.supports_solo_promotion      = true;
+        caps.max_slots_hardware           = 8;
+        caps.max_slots_configured         = 8;
+        caps.context_pool_tokens          = 65536;
+        caps.total_kv_pages               = 128;
+
+        MockBatchRunner runner(caps);
+        runner.solo_step_ms  = 5;
+        runner.batch_step_ms = 2;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        runner.prefill_hook_target = &sched;
+        sched.start();
+
+        OptcHttpServer srv(
+            "mock-batch-model",
+            [](const GenerateRequest&, TokenCallback) -> GenerateStats { return {}; },
+            "dense_hybrid");
+        srv.set_batch_ingress(&sched);
+        CHECK(srv.bind_and_listen("127.0.0.1", 0));
+        const int port = srv.bound_port();
+        std::thread srv_th([&]() { srv.serve_forever(); });
+
+        // Concurrent BATCH streaming: Req A stops on "[905:2]", Req B runs all 6 tokens
+        {
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::string ra, rb;
+            std::thread ta([&]() {
+                ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+                const std::string body =
+                    "{\"model\":\"mock-batch-model\",\"stream\":true,\"max_tokens\":12,\"seed\":905,"
+                    "\"enable_thinking\":false,\"stop\":[\"[905:2]\"],"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT_LEN=16\"}]}";
+                ra = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            });
+            std::thread tb([&]() {
+                ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+                const std::string body =
+                    "{\"model\":\"mock-batch-model\",\"stream\":true,\"max_tokens\":6,\"seed\":906,"
+                    "\"enable_thinking\":false,"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT_LEN=16\"}]}";
+                rb = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            });
+            while (ready.load() < 2) std::this_thread::yield();
+            go.store(true);
+            ta.join();
+            tb.join();
+
+            CHECK(ra.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(ra.find("[905:0]") != std::string::npos);
+            CHECK(ra.find("[905:1]") != std::string::npos);
+            CHECK(ra.find("[905:2]") == std::string::npos);
+            CHECK(ra.find("\"finish_reason\":\"stop\"") != std::string::npos);
+            CHECK(ra.find("data: [DONE]") != std::string::npos);
+            CHECK(rb.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(rb.find("[906:5]") != std::string::npos);
+            CHECK(rb.find("data: [DONE]") != std::string::npos);
+        }
+
+        // Concurrent BATCH non-streaming: Req A stops on "[907:2]", Req B runs all 6 tokens
+        {
+            std::atomic<int> ready{0};
+            std::atomic<bool> go{false};
+            std::string ra, rb;
+            std::thread ta([&]() {
+                ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+                const std::string body =
+                    "{\"model\":\"mock-batch-model\",\"stream\":false,\"max_tokens\":12,\"seed\":907,"
+                    "\"enable_thinking\":false,\"stop\":[\"[907:2]\"],"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT_LEN=16\"}]}";
+                ra = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            });
+            std::thread tb([&]() {
+                ready.fetch_add(1); while (!go.load()) std::this_thread::yield();
+                const std::string body =
+                    "{\"model\":\"mock-batch-model\",\"stream\":false,\"max_tokens\":6,\"seed\":908,"
+                    "\"enable_thinking\":false,"
+                    "\"messages\":[{\"role\":\"user\",\"content\":\"PROMPT_LEN=16\"}]}";
+                rb = http_exchange_loopback(port, make_http_post("/v1/chat/completions", body));
+            });
+            while (ready.load() < 2) std::this_thread::yield();
+            go.store(true);
+            ta.join();
+            tb.join();
+
+            CHECK(ra.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(ra.find("[907:0]") != std::string::npos);
+            CHECK(ra.find("[907:1]") != std::string::npos);
+            CHECK(ra.find("[907:2]") == std::string::npos);
+            CHECK(ra.find("\"finish_reason\":\"stop\"") != std::string::npos);
+            CHECK(rb.find("HTTP/1.1 200") != std::string::npos);
+            CHECK(rb.find("[908:5]") != std::string::npos);
+        }
+
+        CHECK(runner.admitted_count.load() == runner.released_count.load());
+        CHECK(runner.active_runner_slots.load() == 0);
+
+        srv.stop();
+        srv_th.join();
+        sched.stop();
+    }
+    std::printf("  [PASS] test_http_loopback_stop_sequences_and_bad_request_code\n");
+}
+
 } // namespace
 
 int main() {
@@ -2139,6 +2863,13 @@ int main() {
     test_solo_promote_cancel_and_drain_safety();
     test_batch_step_failures_and_full_prefix_cache();
     test_http_server_batch_loopback_integration();
-    std::printf("ALL 17 BatchScheduler L0 CPU TESTS PASSED!\n");
+    test_batch_runner_exceptions_return_500();
+    test_decode_kv_lease_growth_and_graceful_length();
+    test_tokenize_for_batch_failure_returns_400();
+    test_promotion_failure_500_and_timing_utf8_carry();
+    test_batch_stop_string_clean_finish();
+    test_prompt_eq_pool_and_stalled_peer_shutdown();
+    test_http_loopback_stop_sequences_and_bad_request_code();
+    std::printf("ALL 24 BatchScheduler L0 CPU TESTS PASSED!\n");
     return 0;
 }

@@ -506,16 +506,22 @@ public:
         rep.total_pages_required  = total_req;
         rep.total_pages_available = total_pages;
 
-        const bool exceeds_pool_tokens = (pool_tokens > 0 && req_tok > static_cast<int64_t>(pool_tokens));
+        const bool exceeds_pool_tokens = (pool_tokens > 0) &&
+            (p_tok >= pool_tokens || req_tok > static_cast<int64_t>(pool_tokens));
         const bool exceeds_pool_pages  = (total_pages > 0 && pages_slot > total_pages);
         if (exceeds_pool_tokens || exceeds_pool_pages) {
             rep.admitted    = false;
             rep.http_status = 400;
             rep.error_code  = "context_kv_room";
             std::ostringstream msg;
-            msg << "Request requires " << req_tok << " tokens (" << p_tok << " prompt + "
-                << floor_tok << " kv_floor; " << pages_slot << " KV pages), exceeding shared pool capacity ("
-                << pool_tokens << " tokens / " << total_pages << " pages)";
+            if (pool_tokens > 0 && p_tok >= pool_tokens) {
+                msg << "Prompt length (" << p_tok << " tokens) leaves no room to generate within shared pool capacity ("
+                    << pool_tokens << " tokens / " << total_pages << " pages)";
+            } else {
+                msg << "Request requires " << req_tok << " tokens (" << p_tok << " prompt + "
+                    << floor_tok << " kv_floor; " << pages_slot << " KV pages), exceeding shared pool capacity ("
+                    << pool_tokens << " tokens / " << total_pages << " pages)";
+            }
             rep.message    = msg.str();
             rep.will_queue = false;
             return rep;
@@ -610,7 +616,17 @@ public:
         int required_pages = 0;
         {
             std::string tok_err;
-            if (runner->tokenize_for_batch(req, prompt_tokens, tok_err)) {
+            bool tok_ok = false;
+            try {
+                tok_ok = runner->tokenize_for_batch(req, prompt_tokens, tok_err);
+            } catch (const std::exception& e) {
+                tok_ok  = false;
+                tok_err = e.what();
+            } catch (...) {
+                tok_ok  = false;
+                tok_err = "tokenize_for_batch threw unknown exception";
+            }
+            if (tok_ok) {
                 tokenized = true;
                 const AdmissionCheckReport chk = evaluate_admission(
                     caps, cfg, static_cast<int>(prompt_tokens.size()), req.max_tokens, 1);
@@ -621,6 +637,10 @@ public:
                         chk.message, 0);
                 }
                 required_pages = chk.pages_per_slot;
+            } else if (caps.supports_continuous_batching) {
+                return make_reject(
+                    IngressRejectKind::kContextKvRoom400, 400, "invalid_request_error",
+                    tok_err.empty() ? "tokenize_for_batch failed" : tok_err, 0);
             }
         }
 
@@ -763,9 +783,10 @@ public:
         auto& sl = slots_->slots[static_cast<size_t>(slot_id)];
         auto& rt = slot_rt_[static_cast<size_t>(slot_id)];
 
-        std::string utf8_carry;
+        std::string utf8_carry = ticket->initial_utf8_carry;
         std::string piece;
         bool client_cancelled     = false;
+        bool stop_matched         = false;
         bool saw_terminal         = false;
         bool saw_error            = false;
         bool saw_cancel           = false;
@@ -775,6 +796,12 @@ public:
         while (true) {
             if (ticket->force_cancelled.load(std::memory_order_acquire)) {
                 saw_cancel = true;
+                break;
+            }
+            if (progress.stop_matched.load(std::memory_order_acquire)) {
+                stop_matched = true;
+                ticket->stop_matched_finish.store(true, std::memory_order_release);
+                sched_cv_.notify_one();
                 break;
             }
             if (progress.cancelled.load(std::memory_order_acquire) ||
@@ -822,8 +849,13 @@ public:
                         piece.clear();
                         if (runner->decode_token_piece(e.token_id, utf8_carry, piece) && !piece.empty()) {
                             if (ticket->on_piece && !ticket->on_piece(piece)) {
-                                progress.cancelled.store(true, std::memory_order_release);
-                                client_cancelled = true;
+                                if (progress.stop_matched.load(std::memory_order_acquire)) {
+                                    stop_matched = true;
+                                    ticket->stop_matched_finish.store(true, std::memory_order_release);
+                                } else {
+                                    progress.cancelled.store(true, std::memory_order_release);
+                                    client_cancelled = true;
+                                }
                                 sched_cv_.notify_one();
                                 break;
                             }
@@ -834,7 +866,7 @@ public:
                         break;
                     }
                 }
-                if (saw_terminal || client_cancelled) break;
+                if (saw_terminal || client_cancelled || stop_matched) break;
                 continue;
             }
 
@@ -866,12 +898,28 @@ public:
                            ticket->batch_done ||
                            ticket->force_cancelled.load(std::memory_order_acquire) ||
                            ticket->ticket_cancelled.load(std::memory_order_acquire) ||
+                           progress.stop_matched.load(std::memory_order_acquire) ||
                            progress.cancelled.load(std::memory_order_acquire);
                 });
         }
 
+        // Flush any remaining UTF-8 carry bytes on clean normal completion.
+        if (saw_terminal && !client_cancelled && !saw_cancel && !saw_error && !stop_matched && !utf8_carry.empty()) {
+            if (ticket->on_piece) {
+                if (!ticket->on_piece(utf8_carry)) {
+                    if (progress.stop_matched.load(std::memory_order_acquire)) {
+                        stop_matched = true;
+                    } else {
+                        progress.cancelled.store(true, std::memory_order_release);
+                        client_cancelled = true;
+                    }
+                }
+            }
+            utf8_carry.clear();
+        }
+
         // Notify GPU scheduler that worker has finished draining this slot's ring and wait for GPU
-        // to finalize `ticket->outcome` (releasing runner slot if client-cancelled).
+        // to finalize `ticket->outcome` (releasing runner slot if client-cancelled or stop-matched).
         IngressSubmitOutcome out;
         {
             std::unique_lock<std::mutex> tlk(ticket->ticket_mu);
@@ -889,7 +937,13 @@ public:
         }
         sched_cv_.notify_one();
 
-        if (client_cancelled || saw_cancel) {
+        if (stop_matched) {
+            out.reject              = IngressRejectKind::kNone;
+            out.http_status         = 200;
+            out.error_code.clear();
+            out.error_message.clear();
+            out.stats.finish_reason = "stop";
+        } else if (client_cancelled || saw_cancel) {
             if (out.reject == IngressRejectKind::kNone) {
                 out.reject        = IngressRejectKind::kCancelled499;
                 out.http_status   = 499;
@@ -978,6 +1032,7 @@ private:
         RequestProgress*         progress       = nullptr;
         TokenCallback            on_piece;
         std::vector<int32_t>     prompt_tokens;
+        std::string              initial_utf8_carry;
         bool                     tokenized      = false;
         int                      required_pages = 0;
         int64_t                  enqueued_us    = 0;
@@ -992,6 +1047,7 @@ private:
         bool                     batch_done     = false;
         bool                     worker_done    = false;
         std::atomic<bool>        ticket_cancelled{false};
+        std::atomic<bool>        stop_matched_finish{false};
         std::atomic<bool>        force_cancelled{false};
         IngressSubmitOutcome     outcome;
     };
@@ -1002,6 +1058,8 @@ private:
         bool                           runner_slot_admitted = false;
         bool                           finish_pending       = false;
         int32_t                        last_emitted_tok     = -1;
+        double                         solo_prefill_ms      = 0.0;
+        double                         solo_decode_ms       = 0.0;
         std::deque<TokenRingEntry>     overflow_queue;
         std::atomic<uint64_t>          owner_req_id{0};
         std::atomic<int>               reader_in_ring{0};
@@ -1012,9 +1070,11 @@ private:
             runner_slot_admitted = false;
             finish_pending       = false;
             last_emitted_tok     = -1;
+            solo_prefill_ms      = 0.0;
+            solo_decode_ms       = 0.0;
             overflow_queue.clear();
             owner_req_id.store(0u, std::memory_order_release);
-            reader_in_ring.store(0, std::memory_order_release);
+            // NOTE: Do NOT store 0 to reader_in_ring; fetch_add/fetch_sub is self-balancing.
             ring_backpressured.store(false, std::memory_order_release);
         }
 
@@ -1023,6 +1083,35 @@ private:
             reset_non_ticket();
         }
     };
+
+    template <typename ReqT>
+    static void populate_optional_sampling_fields(BatchSlotInit& init, const ReqT& req) noexcept {
+        if constexpr (requires(const ReqT& r) { r.min_p; }) {
+            init.min_p = req.min_p;
+        } else {
+            init.min_p = 0.0f;
+        }
+        if constexpr (requires(const ReqT& r) { r.has_min_p; }) {
+            init.has_min_p = req.has_min_p;
+        } else {
+            init.has_min_p = false;
+        }
+        if constexpr (requires(const ReqT& r) { r.has_seed; }) {
+            init.has_seed = req.has_seed;
+        } else {
+            init.has_seed = (req.seed != 0);
+        }
+    }
+
+    int sum_active_leased_pages() const noexcept {
+        int sum = 0;
+        for (size_t i = 0; i < kMaxBatchSlots; ++i) {
+            if (slots_->slots[i].occupied && slot_rt_[i].gpu_active) {
+                sum += slots_->slots[i].pages_leased;
+            }
+        }
+        return sum;
+    }
 
     static bool is_ticket_cancelled(const std::shared_ptr<RequestTicket>& t) noexcept {
         if (!t) return true;
@@ -1210,11 +1299,53 @@ private:
         t->ticket_cv.notify_all();
     }
 
-    void release_runner_slot_if_admitted(IModelRunner* runner, int slot_id) {
+    void release_runner_slot_if_admitted(IModelRunner* runner, int slot_id) noexcept {
         auto& rt = slot_rt_[static_cast<size_t>(slot_id)];
         if (rt.runner_slot_admitted && runner) {
-            runner->batch_release_slot(slot_id);
+            try {
+                runner->batch_release_slot(slot_id);
+            } catch (...) {
+            }
             rt.runner_slot_admitted = false;
+        }
+    }
+
+    void finish_slot_gracefully(
+        IModelRunner* runner,
+        int slot_id,
+        const char* finish_reason,
+        int64_t end_ts)
+    {
+        auto& sl = slots_->slots[static_cast<size_t>(slot_id)];
+        auto& rt = slot_rt_[static_cast<size_t>(slot_id)];
+        auto& st_ticket = sched_slot_tickets_[static_cast<size_t>(slot_id)];
+        if (!sl.occupied || !rt.gpu_active) return;
+
+        release_runner_slot_if_admitted(runner, slot_id);
+        if (st_ticket) {
+            std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
+            st_ticket->outcome.reject                  = IngressRejectKind::kNone;
+            st_ticket->outcome.http_status             = 200;
+            st_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
+            st_ticket->outcome.stats.completion_tokens = sl.gen_n;
+            st_ticket->outcome.stats.cache_n           = sl.cache_n;
+            st_ticket->outcome.stats.prefill_ms        =
+                (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
+            const double batch_dec_ms =
+                (sl.first_tok_us > 0 && end_ts >= sl.first_tok_us)
+                    ? static_cast<double>(end_ts - sl.first_tok_us) / 1000.0
+                    : 0.0;
+            st_ticket->outcome.stats.decode_ms         = rt.solo_decode_ms + batch_dec_ms;
+            st_ticket->outcome.stats.finish_reason     = finish_reason;
+        }
+        push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, end_ts);
+        sl.pages_leased = 0;
+        rt.gpu_active   = false;
+        if (rt.overflow_queue.empty()) {
+            wake_slot_worker(slot_id, true);
+        } else {
+            rt.finish_pending = true;
+            wake_slot_worker(slot_id, false);
         }
     }
 
@@ -1249,7 +1380,7 @@ private:
         telemetry_cache_.spec_policy_b   = spec_policy_b;
         telemetry_cache_.slots           = std::move(snap.slots);
         if (last_step && last_step->ok) {
-            telemetry_cache_.kv_pages_used      = (last_step->kv_pages_used > 0) ? last_step->kv_pages_used : leased_pages_sum;
+            telemetry_cache_.kv_pages_used      = (std::max)(last_step->kv_pages_used, leased_pages_sum);
             telemetry_cache_.kv_pages_total     = (last_step->kv_pages_total > 0) ? last_step->kv_pages_total : kv_pages_total_fallback;
             telemetry_cache_.kv_pages_committed = last_step->kv_pages_committed;
             if (last_step->step_ms > 0.0) {
@@ -1300,7 +1431,8 @@ private:
                 solo_gen_tokens_.fetch_add(1, std::memory_order_relaxed);
                 if (ticket->on_piece) {
                     const bool ok = ticket->on_piece(piece);
-                    if (!ok && ticket->progress) {
+                    if (!ok && ticket->progress &&
+                        !ticket->progress->stop_matched.load(std::memory_order_acquire)) {
                         ticket->progress->cancelled.store(true, std::memory_order_release);
                     }
                     return ok;
@@ -1311,11 +1443,13 @@ private:
         } catch (const std::invalid_argument& e) {
             had_error = true;
             err_out = make_reject(
-                IngressRejectKind::kContextKvRoom400, 400, "context_kv_room", e.what(), 0);
+                IngressRejectKind::kContextKvRoom400, 400,
+                optc::classify_bad_request_code(e.what()), e.what(), 0);
         } catch (const std::out_of_range& e) {
             had_error = true;
             err_out = make_reject(
-                IngressRejectKind::kContextKvRoom400, 400, "context_kv_room", e.what(), 0);
+                IngressRejectKind::kContextKvRoom400, 400,
+                optc::classify_bad_request_code(e.what()), e.what(), 0);
         } catch (const std::exception& e) {
             had_error = true;
             err_out = make_reject(
@@ -1340,26 +1474,46 @@ private:
             stopping_now = stopping_;
         }
 
+        const bool solo_stop_matched_early =
+            (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
         const bool should_try_promote =
             !had_error &&
             caps.supports_solo_promotion &&
-            (st.finish_reason == "promoted" || was_signaled || (has_waiting && eff_max > 1 && !is_ticket_cancelled(ticket)));
+            (st.finish_reason == "promoted" || was_signaled ||
+             (has_waiting && eff_max > 1 && !solo_stop_matched_early && !is_ticket_cancelled(ticket)));
 
         if (should_try_promote) {
             SoloPromoteHandoff handoff;
-            if (runner->try_promote_solo(handoff)) {
-                const bool req1_aborted = is_ticket_cancelled(ticket) || stopping_now;
+            bool promote_ok = false;
+            try {
+                promote_ok = runner->try_promote_solo(handoff);
+            } catch (const std::exception& e) {
+                had_error = true;
+                err_out   = make_reject(
+                    IngressRejectKind::kInternalError500, 500, "internal_error",
+                    std::string("try_promote_solo threw: ") + e.what(), 0);
+            } catch (...) {
+                had_error = true;
+                err_out   = make_reject(
+                    IngressRejectKind::kInternalError500, 500, "internal_error",
+                    "try_promote_solo threw unknown exception", 0);
+            }
+
+            if (promote_ok) {
+                const bool req1_done_or_aborted =
+                    solo_stop_matched_early || is_ticket_cancelled(ticket) || stopping_now;
                 if (handoff.slot_id < 0 || handoff.slot_id >= eff_max) {
                     if (handoff.slot_id >= 0) {
-                        runner->batch_release_slot(handoff.slot_id);
+                        try { runner->batch_release_slot(handoff.slot_id); } catch (...) {}
                     }
                     had_error = true;
                     err_out   = make_reject(
                         IngressRejectKind::kInternalError500, 500, "internal_error",
                         "Promoted slot_id is out of effective_max_slots range", 0);
-                } else if (req1_aborted) {
-                    // Req1 itself was cancelled or scheduler is stopping: release Slot 0 immediately (0 leak).
-                    runner->batch_release_slot(handoff.slot_id);
+                } else if (req1_done_or_aborted) {
+                    // Req1 already matched a stop string, was cancelled, or scheduler is stopping:
+                    // release staged Slot 0 immediately (0 leak) and finish cleanly in normal SOLO path.
+                    try { runner->batch_release_slot(handoff.slot_id); } catch (...) {}
                 } else {
                     const int sid         = handoff.slot_id;
                     const int page_tokens = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
@@ -1379,11 +1533,12 @@ private:
                     sl.gen_n          = handoff.emitted_tokens;
                     sl.max_gen        = (std::max)(0, ticket->req->max_tokens);
                     sl.pages_leased   = (ticket->required_pages > 0)
-                        ? ticket->required_pages
-                        : ((handoff.committed_pos + page_tokens - 1) / page_tokens);
+                        ? (std::max)(ticket->required_pages, (handoff.committed_pos + page_tokens) / page_tokens)
+                        : ((handoff.committed_pos + page_tokens) / page_tokens);
                     sl.admitted_us    = ticket->admitted_us;
                     sl.first_tok_us   = (handoff.emitted_tokens > 0) ? ts : 0;
                     sl.last_tok_us    = (handoff.emitted_tokens > 0) ? ts : 0;
+                    sl.ttft_ms        = (handoff.solo_prefill_ms > 0.0) ? handoff.solo_prefill_ms : st.prefill_ms;
 
                     if (ticket->progress) {
                         ticket->progress->prompt_n.store(sl.prompt_n, std::memory_order_relaxed);
@@ -1391,10 +1546,14 @@ private:
                         ticket->progress->prefill_noted.store(true, std::memory_order_release);
                     }
 
+                    ticket->initial_utf8_carry = handoff.utf8_carry;
+
                     sched_slot_tickets_[static_cast<size_t>(sid)] = ticket;
                     rt.gpu_active           = true;
                     rt.runner_slot_admitted = true;
                     rt.last_emitted_tok     = handoff.next_anchor_tok;
+                    rt.solo_prefill_ms      = (handoff.solo_prefill_ms > 0.0) ? handoff.solo_prefill_ms : st.prefill_ms;
+                    rt.solo_decode_ms       = (handoff.solo_decode_ms > 0.0) ? handoff.solo_decode_ms : st.decode_ms;
                     rt.owner_req_id.store(ticket->req_id, std::memory_order_seq_cst);
 
                     {
@@ -1413,6 +1572,12 @@ private:
                     demote_eligible_since_us_ = 0;
                     return true;
                 }
+            } else if (!had_error && st.finish_reason == "promoted") {
+                // NEVER return truncated HTTP 200 with finish_reason == "promoted" if handoff failed!
+                had_error = true;
+                err_out   = make_reject(
+                    IngressRejectKind::kInternalError500, 500, "internal_error",
+                    "Solo promotion handoff failed after early promote exit", 0);
             }
         }
 
@@ -1434,8 +1599,15 @@ private:
         }
         {
             std::lock_guard<std::mutex> tlk(ticket->ticket_mu);
+            const bool solo_stop_matched =
+                (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
             if (had_error) {
                 ticket->outcome = std::move(err_out);
+            } else if (solo_stop_matched) {
+                ticket->outcome.reject              = IngressRejectKind::kNone;
+                ticket->outcome.http_status         = 200;
+                ticket->outcome.stats               = std::move(st);
+                ticket->outcome.stats.finish_reason = "stop";
             } else if (is_ticket_cancelled(ticket)) {
                 ticket->outcome       = make_reject(
                     IngressRejectKind::kCancelled499, 499, "cancelled",
@@ -1482,8 +1654,39 @@ private:
                 continue;
             }
 
-            // 1b. Handle client-side cancel (`progress->cancelled` or `stop()`).
+            // 1b. Handle stop-string clean finish (`progress->stop_matched`) or client-side cancel.
             auto& cur_ticket = sched_slot_tickets_[static_cast<size_t>(sid)];
+            if (cur_ticket &&
+                (cur_ticket->stop_matched_finish.load(std::memory_order_acquire) ||
+                 (cur_ticket->progress && cur_ticket->progress->stop_matched.load(std::memory_order_acquire)))) {
+                release_runner_slot_if_admitted(runner, sid);
+                auto done_ticket = cur_ticket;
+                clear_slot_live_ticket(sid);
+                {
+                    std::lock_guard<std::mutex> tlk(done_ticket->ticket_mu);
+                    done_ticket->outcome.reject                  = IngressRejectKind::kNone;
+                    done_ticket->outcome.http_status             = 200;
+                    done_ticket->outcome.error_code.clear();
+                    done_ticket->outcome.error_message.clear();
+                    done_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
+                    done_ticket->outcome.stats.completion_tokens = sl.gen_n;
+                    done_ticket->outcome.stats.cache_n           = sl.cache_n;
+                    done_ticket->outcome.stats.prefill_ms        =
+                        (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
+                    const double batch_dec_ms =
+                        (sl.first_tok_us > 0 && ts >= sl.first_tok_us)
+                            ? static_cast<double>(ts - sl.first_tok_us) / 1000.0
+                            : 0.0;
+                    done_ticket->outcome.stats.decode_ms         = rt.solo_decode_ms + batch_dec_ms;
+                    done_ticket->outcome.stats.finish_reason     = "stop";
+                    done_ticket->batch_done                      = true;
+                }
+                done_ticket->ticket_cv.notify_all();
+                rt.gpu_active     = false;
+                rt.finish_pending = false;
+                detach_ring_reader_and_reset_slot(sid);
+                continue;
+            }
             if (cur_ticket && is_ticket_cancelled(cur_ticket)) {
                 release_runner_slot_if_admitted(runner, sid);
                 auto done_ticket = cur_ticket;
@@ -1625,24 +1828,40 @@ private:
             }
 
             BatchSlotInit init;
-            init.slot_id            = free_slot;
-            init.req_id             = next_ticket->req_id;
-            init.prompt_tokens      = next_ticket->prompt_tokens;
-            init.max_tokens         = next_ticket->req->max_tokens;
-            init.temperature        = next_ticket->req->temperature;
-            init.top_p              = next_ticket->req->top_p;
-            init.top_k              = next_ticket->req->top_k;
-            init.min_p              = 0.0f;
-            init.seed               = next_ticket->req->seed;
-            init.presence_penalty   = next_ticket->req->presence_penalty;
-            init.frequency_penalty  = next_ticket->req->frequency_penalty;
-            init.repetition_penalty = next_ticket->req->repetition_penalty;
-            init.enable_thinking    = next_ticket->req->enable_thinking;
-            init.stop               = next_ticket->req->stop;
+            init.slot_id                = free_slot;
+            init.req_id                 = next_ticket->req_id;
+            init.prompt_tokens          = next_ticket->prompt_tokens;
+            init.max_tokens             = next_ticket->req->max_tokens;
+            init.temperature            = next_ticket->req->temperature;
+            init.top_p                  = next_ticket->req->top_p;
+            init.top_k                  = next_ticket->req->top_k;
+            init.seed                   = next_ticket->req->seed;
+            init.presence_penalty       = next_ticket->req->presence_penalty;
+            init.frequency_penalty      = next_ticket->req->frequency_penalty;
+            init.repetition_penalty     = next_ticket->req->repetition_penalty;
+            init.has_temperature        = next_ticket->req->has_temperature;
+            init.has_top_p              = next_ticket->req->has_top_p;
+            init.has_top_k              = next_ticket->req->has_top_k;
+            init.has_presence_penalty   = next_ticket->req->has_presence_penalty;
+            init.has_frequency_penalty  = next_ticket->req->has_frequency_penalty;
+            init.has_repetition_penalty = next_ticket->req->has_repetition_penalty;
+            populate_optional_sampling_fields(init, *next_ticket->req);
+            init.enable_thinking        = next_ticket->req->enable_thinking;
+            init.stop                   = next_ticket->req->stop;
 
             int32_t cache_n = 0;
             std::string admit_err;
-            if (!runner->batch_admit_slot(init, cache_n, admit_err)) {
+            bool admit_ok = false;
+            try {
+                admit_ok = runner->batch_admit_slot(init, cache_n, admit_err);
+            } catch (const std::exception& e) {
+                admit_ok  = false;
+                admit_err = std::string("batch_admit_slot threw: ") + e.what();
+            } catch (...) {
+                admit_ok  = false;
+                admit_err = "batch_admit_slot threw unknown exception";
+            }
+            if (!admit_ok) {
                 {
                     std::lock_guard<std::mutex> tlk(next_ticket->ticket_mu);
                     next_ticket->outcome = make_reject(
@@ -1753,6 +1972,8 @@ private:
 
         // 50 ms demote hysteresis: BATCH -> SOLO only after active_slots == 1 && queue.empty()
         // holds continuously for >= cfg.demote_hysteresis_ms.
+        // Note: `try_demote_to_solo(surviving_slot)` trims idle VMM tails while keeping `surviving_slot`
+        // live so subsequent `submit_batch_step()` calls finish it cleanly at bucket=1 without restarting.
         if (gpu_active_slots == 1 && queue_empty_now && !draining_now &&
             caps.supports_solo_promotion && current_mode() == SchedulerMode::BATCH) {
             const int64_t check_ts = now_us();
@@ -1760,7 +1981,13 @@ private:
                 demote_eligible_since_us_ = check_ts;
             } else if ((check_ts - demote_eligible_since_us_) >=
                        static_cast<int64_t>(cfg.demote_hysteresis_ms) * 1000LL) {
-                if (runner->try_demote_to_solo(surviving_slot)) {
+                bool demoted = false;
+                try {
+                    demoted = runner->try_demote_to_solo(surviving_slot);
+                } catch (...) {
+                    demoted = false;
+                }
+                if (demoted) {
                     std::lock_guard<std::mutex> lk(mu_);
                     if (!draining_ && !stopping_ && queue_.empty()) {
                         set_mode_locked(SchedulerMode::SOLO);
@@ -1865,7 +2092,17 @@ private:
         plan.padded_bucket = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
 
         // 5. Execute the batched step on the runner (NEVER call `on_piece` on this GPU scheduler thread!).
-        const BatchStepResult res = runner->submit_batch_step(plan);
+        BatchStepResult res;
+        std::string step_err;
+        try {
+            res = runner->submit_batch_step(plan);
+        } catch (const std::exception& e) {
+            res.ok   = false;
+            step_err = std::string("submit_batch_step threw: ") + e.what();
+        } catch (...) {
+            res.ok   = false;
+            step_err = "submit_batch_step threw unknown exception";
+        }
         const int64_t step_end_us = now_us();
 
         if (!res.ok) {
@@ -1880,10 +2117,11 @@ private:
                     std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
                     st_ticket->outcome = make_reject(
                         IngressRejectKind::kInternalError500, 500, "internal_error",
-                        "submit_batch_step returned ok=false", 0);
+                        step_err.empty() ? "submit_batch_step returned ok=false" : step_err, 0);
                 }
                 push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagError, {0, 0, 0}}, step_end_us);
-                rt.gpu_active = false;
+                sl.pages_leased = 0;
+                rt.gpu_active   = false;
                 if (rt.overflow_queue.empty()) {
                     wake_slot_worker(op.slot_id, true);
                 } else {
@@ -1935,7 +2173,8 @@ private:
                         out.error_msg.empty() ? "Batch slot failed" : out.error_msg, 0);
                 }
                 push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagError, {0, 0, 0}}, step_end_us);
-                rt.gpu_active = false;
+                sl.pages_leased = 0;
+                rt.gpu_active   = false;
                 if (rt.overflow_queue.empty()) {
                     wake_slot_worker(out.slot_id, true);
                 } else {
@@ -1995,23 +2234,77 @@ private:
                 finished_eos  = true;
             }
 
+            // Track decode KV lease growth across page boundaries (`page_tokens`, e.g. 512).
+            // Never silently overcommit `caps.total_kv_pages`; if full, finish the newest decoding
+            // slot gracefully with `finish_reason = "length"` to free headroom.
+            if (sl.prompt_n + sl.gen_n > sl.cur_pos) {
+                sl.cur_pos = sl.prompt_n + sl.gen_n;
+            }
+            if (!finished_slot) {
+                const int page_tokens  = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
+                const int needed_pages = (sl.cur_pos + page_tokens) / page_tokens;
+                if (needed_pages > sl.pages_leased) {
+                    const int delta = needed_pages - sl.pages_leased;
+                    if (caps.total_kv_pages <= 0 ||
+                        (sum_active_leased_pages() + delta) <= caps.total_kv_pages) {
+                        sl.pages_leased += delta;
+                    } else {
+                        // Pool is full: find the newest active decoding slot and finish it gracefully.
+                        int victim_sid      = -1;
+                        int64_t newest_ts   = -1;
+                        uint64_t newest_req = 0;
+                        for (int cand = 0; cand < kMaxBatchSlots; ++cand) {
+                            const auto& csl = slots_->slots[static_cast<size_t>(cand)];
+                            const auto& crt = slot_rt_[static_cast<size_t>(cand)];
+                            if (!csl.occupied || !crt.gpu_active || csl.is_prefilling) continue;
+                            if (victim_sid < 0 ||
+                                csl.admitted_us > newest_ts ||
+                                (csl.admitted_us == newest_ts && csl.req_id > newest_req)) {
+                                victim_sid = cand;
+                                newest_ts  = csl.admitted_us;
+                                newest_req = csl.req_id;
+                            }
+                        }
+                        if (victim_sid < 0) victim_sid = out.slot_id;
+
+                        if (victim_sid == out.slot_id) {
+                            push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);
+                            finished_slot = true;
+                            finished_eos  = false;
+                        } else {
+                            finish_slot_gracefully(runner, victim_sid, "length", step_end_us);
+                            if ((sum_active_leased_pages() + delta) <= caps.total_kv_pages) {
+                                sl.pages_leased += delta;
+                            } else {
+                                push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);
+                                finished_slot = true;
+                                finished_eos  = false;
+                            }
+                        }
+                    }
+                }
+            }
+
             if (finished_slot) {
                 release_runner_slot_if_admitted(runner, out.slot_id);
                 if (st_ticket) {
                     std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
-                    st_ticket->outcome.reject      = IngressRejectKind::kNone;
-                    st_ticket->outcome.http_status = 200;
+                    st_ticket->outcome.reject                  = IngressRejectKind::kNone;
+                    st_ticket->outcome.http_status             = 200;
                     st_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
                     st_ticket->outcome.stats.completion_tokens = sl.gen_n;
                     st_ticket->outcome.stats.cache_n           = sl.cache_n;
-                    st_ticket->outcome.stats.prefill_ms        = sl.ttft_ms;
-                    st_ticket->outcome.stats.decode_ms         =
+                    st_ticket->outcome.stats.prefill_ms        =
+                        (rt.solo_prefill_ms > 0.0) ? rt.solo_prefill_ms : sl.ttft_ms;
+                    const double batch_dec_ms =
                         (sl.first_tok_us > 0 && step_end_us >= sl.first_tok_us)
                             ? static_cast<double>(step_end_us - sl.first_tok_us) / 1000.0
                             : 0.0;
+                    st_ticket->outcome.stats.decode_ms         = rt.solo_decode_ms + batch_dec_ms;
                     st_ticket->outcome.stats.finish_reason     = finished_eos ? "stop" : "length";
                 }
-                rt.gpu_active = false;
+                sl.pages_leased = 0;
+                rt.gpu_active   = false;
                 if (rt.overflow_queue.empty()) {
                     wake_slot_worker(out.slot_id, true);
                 } else {

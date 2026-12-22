@@ -81,6 +81,9 @@ struct GenerateRequest {
     bool stream = false;
     std::vector<std::string> stop;
     std::string model = "Qwen4-35B-A3B-MDD";
+    float min_p = 0.0f;
+    bool has_min_p = false;
+    bool has_seed = false;
 };
 
 struct GenerateStats {
@@ -151,6 +154,7 @@ struct RequestProgress {
     std::atomic<int>  cache_n{0};
     std::atomic<bool> prefill_noted{false};
     std::atomic<bool> cancelled{false};
+    std::atomic<bool> stop_matched{false};
 };
 
 struct IngressSubmitOutcome {
@@ -190,6 +194,32 @@ struct BatchTelemetrySnapshot {
 // Called periodically while a request is waiting in the admission queue (`queue_pos >= 1`).
 // Returning false signals client disconnect and immediately cancels the queued request.
 using QueueHeartbeatCallback = std::function<bool(int queue_pos)>;
+
+inline const char* classify_bad_request_code(const char* msg) noexcept {
+    if (!msg) return "invalid_request_error";
+    auto contains_ci = [](const char* haystack, const char* needle) noexcept -> bool {
+        const size_t nlen = std::strlen(needle);
+        if (nlen == 0) return true;
+        for (const char* p = haystack; *p != '\0'; ++p) {
+            size_t i = 0;
+            while (i < nlen && p[i] != '\0') {
+                char c = p[i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+                if (c != needle[i]) break;
+                ++i;
+            }
+            if (i == nlen) return true;
+        }
+        return false;
+    };
+    if (contains_ci(msg, "context") ||
+        contains_ci(msg, "length") ||
+        contains_ci(msg, "kv") ||
+        contains_ci(msg, "room")) {
+        return "context_kv_room";
+    }
+    return "invalid_request_error";
+}
 
 class IBatchIngress {
 public:
@@ -495,6 +525,77 @@ private:
     std::string tool_raw_;
 };
 
+// Streaming stop-sequence filter with cross-piece boundary buffering.
+// Zero-copy pass-through when `stops` is empty.
+class StopStringFilter {
+public:
+    explicit StopStringFilter(const std::vector<std::string>& stops) {
+        for (const auto& s : stops) {
+            if (!s.empty()) {
+                stops_.push_back(s);
+            }
+        }
+    }
+
+    bool active() const noexcept { return !stops_.empty(); }
+    bool matched() const noexcept { return matched_; }
+
+    template <typename EmitFn>
+    bool push(const std::string& piece, EmitFn&& emit) {
+        if (matched_) return false;
+        if (stops_.empty()) {
+            return emit(piece);
+        }
+        if (piece.empty()) return true;
+        buf_ += piece;
+
+        size_t best_pos = std::string::npos;
+        for (const auto& st : stops_) {
+            const size_t p = buf_.find(st);
+            if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+                best_pos = p;
+            }
+        }
+        if (best_pos != std::string::npos) {
+            if (best_pos > 0) {
+                if (!emit(buf_.substr(0, best_pos))) {
+                    buf_.clear();
+                    return false;
+                }
+            }
+            buf_.clear();
+            matched_ = true;
+            return false;
+        }
+
+        size_t keep = 0;
+        for (const auto& st : stops_) {
+            const size_t k = tail_prefix_len(buf_, st);
+            if (k > keep) keep = k;
+        }
+        if (buf_.size() > keep) {
+            const size_t emit_len = buf_.size() - keep;
+            std::string safe = buf_.substr(0, emit_len);
+            buf_.erase(0, emit_len);
+            return emit(safe);
+        }
+        return true;
+    }
+
+    template <typename EmitFn>
+    bool flush(EmitFn&& emit) {
+        if (matched_ || buf_.empty()) return true;
+        std::string rem = std::move(buf_);
+        buf_.clear();
+        return emit(rem);
+    }
+
+private:
+    std::vector<std::string> stops_;
+    std::string buf_;
+    bool matched_ = false;
+};
+
 } // namespace detail
 
 class OptcHttpServer {
@@ -756,6 +857,8 @@ public:
     void note_live_prefill(int prompt_n, int cache_n) {
         live_prompt_n_.store(prompt_n, std::memory_order_relaxed);
         live_cache_n_.store(cache_n, std::memory_order_relaxed);
+        live_exact_tokens_.store(false, std::memory_order_relaxed);
+        live_tokens_.store(0, std::memory_order_relaxed);
         live_start_us_.store(now_us(), std::memory_order_relaxed);
     }
 
@@ -806,7 +909,17 @@ public:
 
     int bound_port() const { return bound_port_; }
 
-    static constexpr int kMaxConcurrentClients = 144;
+    static constexpr int kDefaultMaxConcurrentClients = 256;
+    static constexpr int kControlPlaneClientReserve   = 32;
+    static constexpr int kMaxConcurrentClients        = kDefaultMaxConcurrentClients;
+
+    void set_max_concurrent_clients(int n) {
+        max_concurrent_clients_.store((std::max)(1, n), std::memory_order_release);
+    }
+
+    int max_concurrent_clients() const noexcept {
+        return max_concurrent_clients_.load(std::memory_order_acquire);
+    }
 
     void serve_forever() {
         optc_sock_t ls = INVALID_SOCKET;
@@ -828,11 +941,24 @@ public:
             int nodelay = 1;
             setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
                        reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+            // Bound send blocking so a stalled/non-reading peer can never hang a worker forever.
+#ifdef _WIN32
+            DWORD snd_ms = 10000;
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+                       reinterpret_cast<const char*>(&snd_ms), sizeof(snd_ms));
+#else
+            timeval stv{10, 0};
+            setsockopt(client, SOL_SOCKET, SO_SNDTIMEO,
+                       reinterpret_cast<const char*>(&stv), sizeof(stv));
+#endif
 
-            // Bounded client admission (cap at kMaxConcurrentClients = 144).
+            // Bounded client admission with +32 control-plane reserve so /health and /v1/telemetry
+            // remain responsive even when inference connections reach max_concurrent_clients_.
+            const int base_cap = max_concurrent_clients_.load(std::memory_order_acquire);
+            const int hard_cap = base_cap + kControlPlaneClientReserve;
             int prev_clients = active_clients_.load(std::memory_order_relaxed);
             bool admitted = false;
-            while (prev_clients < kMaxConcurrentClients) {
+            while (prev_clients < hard_cap) {
                 if (active_clients_.compare_exchange_weak(
                         prev_clients, prev_clients + 1,
                         std::memory_order_acq_rel, std::memory_order_relaxed)) {
@@ -848,6 +974,7 @@ public:
                 optc_close_sock(client);
                 continue;
             }
+            const bool in_control_reserve = (prev_clients >= base_cap);
 
             // Track spawned client threads cleanly (no detached UAF on stop()).
             std::lock_guard<std::mutex> lk(client_threads_mu_);
@@ -857,20 +984,27 @@ public:
                 break;
             }
             auto slot = std::make_unique<ClientThreadSlot>();
+            slot->sock.store(client, std::memory_order_release);
             ClientThreadSlot* raw_slot = slot.get();
-            slot->thr = std::thread([this, client, raw_slot]() {
+            slot->thr = std::thread([this, client, raw_slot, in_control_reserve]() {
                 struct ClientSlotGuard {
                     OptcHttpServer* self;
-                    optc_sock_t sock;
                     ClientThreadSlot* s;
                     ~ClientSlotGuard() {
-                        optc_close_sock(sock);
+                        optc_sock_t closing = INVALID_SOCKET;
+                        {
+                            std::lock_guard<std::mutex> glk(self->client_threads_mu_);
+                            closing = s->sock.exchange(INVALID_SOCKET, std::memory_order_acq_rel);
+                        }
+                        if (closing != INVALID_SOCKET) {
+                            optc_close_sock(closing);
+                        }
                         self->active_clients_.fetch_sub(1, std::memory_order_acq_rel);
                         s->finished.store(true, std::memory_order_release);
                     }
-                } guard{this, client, raw_slot};
+                } guard{this, raw_slot};
                 try {
-                    handle_client(client);
+                    handle_client(client, in_control_reserve);
                 } catch (...) {
                 }
             });
@@ -886,6 +1020,19 @@ public:
             running_.store(false, std::memory_order_release);
             ls = listen_sock_;
             listen_sock_ = INVALID_SOCKET;
+            // Interrupt all active client sockets so stalled streaming/reading peers unblock
+            // immediately instead of hanging join_all_client_threads() or drain barriers.
+            for (auto& slot : client_threads_) {
+                if (!slot) continue;
+                const optc_sock_t cs = slot->sock.load(std::memory_order_acquire);
+                if (cs != INVALID_SOCKET) {
+#ifdef _WIN32
+                    shutdown(cs, SD_BOTH);
+#else
+                    shutdown(cs, SHUT_RDWR);
+#endif
+                }
+            }
         }
         if (ls != INVALID_SOCKET) {
 #ifdef _WIN32
@@ -962,8 +1109,14 @@ public:
             req.top_k = static_cast<int>(tk->num);
             req.has_top_k = true;
         }
+        if (const auto* mp = root.get("min_p"); mp && mp->kind == JsonVal::JNum) {
+            float v = static_cast<float>(mp->num);
+            req.min_p = (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
+            req.has_min_p = true;
+        }
         if (const auto* sd = root.get("seed"); sd && sd->kind == JsonVal::JNum) {
             req.seed = sd->u64;
+            req.has_seed = true;
         }
         if (const auto* pp_pen = root.get("presence_penalty"); pp_pen && pp_pen->kind == JsonVal::JNum) {
             float v = static_cast<float>(pp_pen->num);
@@ -1160,9 +1313,11 @@ private:
     std::atomic<IBatchIngress*> batch_ingress_{nullptr};
     std::atomic<bool> ingress_drained_{false};
     std::atomic<bool> drain_owned_by_guard_{false};
+    std::atomic<int> max_concurrent_clients_{kDefaultMaxConcurrentClients};
     std::atomic<int> active_clients_{0};
     struct ClientThreadSlot {
         std::thread thr;
+        std::atomic<optc_sock_t> sock{INVALID_SOCKET};
         std::atomic<bool> finished{false};
     };
     std::mutex client_threads_mu_;
@@ -1271,28 +1426,45 @@ private:
         TokenCallback on_piece,
         QueueHeartbeatCallback on_heartbeat)
     {
-        const int prev = active_gen_count_.fetch_add(1, std::memory_order_acq_rel);
-        if (prev == 0) {
-            live_exact_tokens_.store(false, std::memory_order_relaxed);
-            live_tokens_.store(0, std::memory_order_relaxed);
-            live_start_us_.store(0, std::memory_order_relaxed);
-            live_prompt_n_.store(0, std::memory_order_relaxed);
-            live_cache_n_.store(0, std::memory_order_relaxed);
-            active_gen_.store(true, std::memory_order_release);
-        }
-        struct ActiveGenScope {
-            OptcHttpServer* self;
-            ~ActiveGenScope() {
-                if (self->active_gen_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    self->active_gen_.store(false, std::memory_order_release);
+        bool counted_active = false;
+        auto mark_active = [&]() {
+            if (counted_active) return;
+            counted_active = true;
+            const int prev = active_gen_count_.fetch_add(1, std::memory_order_acq_rel);
+            if (prev == 0) {
+                if (!progress.prefill_noted.load(std::memory_order_acquire)) {
+                    live_exact_tokens_.store(false, std::memory_order_relaxed);
+                    live_tokens_.store(0, std::memory_order_relaxed);
+                    live_start_us_.store(now_us(), std::memory_order_relaxed);
+                }
+                active_gen_.store(true, std::memory_order_release);
+            } else {
+                // Overlapping execution start: reset scalar live counters unless exact SOLO
+                // token hooks are active so overlapping requests never carry stale counts/start_us.
+                if (!live_exact_tokens_.load(std::memory_order_relaxed)) {
+                    live_tokens_.store(0, std::memory_order_relaxed);
+                    live_start_us_.store(now_us(), std::memory_order_relaxed);
                 }
             }
-        } scope{this};
+        };
+        struct ActiveGenScope {
+            OptcHttpServer* self;
+            bool* counted;
+            ~ActiveGenScope() {
+                if (*counted && self->active_gen_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    self->active_gen_.store(false, std::memory_order_release);
+                    self->live_exact_tokens_.store(false, std::memory_order_relaxed);
+                    self->live_tokens_.store(0, std::memory_order_relaxed);
+                    self->live_start_us_.store(0, std::memory_order_relaxed);
+                }
+            }
+        } scope{this, &counted_active};
 
         IngressSubmitOutcome out = ing->execute_request(
             req,
             progress,
             [&](const std::string& piece) -> bool {
+                mark_active();
                 int64_t expected = 0;
                 live_start_us_.compare_exchange_strong(expected, now_us(), std::memory_order_relaxed);
                 if (!live_exact_tokens_.load(std::memory_order_relaxed)) {
@@ -1306,6 +1478,10 @@ private:
             record_completed(out.stats);
         }
         return out;
+    }
+
+    static const char* classify_bad_request_code(const char* what_msg) noexcept {
+        return ::optc::classify_bad_request_code(what_msg);
     }
 
     static std::string format_capabilities_json(const ActiveModelCapabilities& caps) {
@@ -1580,6 +1756,11 @@ private:
             bsnap.agg_prefill_tps = 0.0;
             bsnap.spec_policy_b = 1;
         }
+        const bool eff_active = is_active || (bsnap.active_slots > 0);
+        if (eff_active && live_tps == 0.0 && ltok > 1 && lstart > 0) {
+            const double dt_s = static_cast<double>(now_us() - lstart) * 1e-6;
+            if (dt_s > 1e-4) live_tps = static_cast<double>(ltok) / dt_s;
+        }
 
         std::ostringstream oss;
         oss << "{";
@@ -1588,7 +1769,7 @@ private:
             oss << "\"" << json_escape(merged_kv[i].first) << "\":" << merged_kv[i].second;
         }
         std::lock_guard<std::mutex> lk(status_mu_);
-        oss << ",\"active_generation\":" << (is_active ? "true" : "false")
+        oss << ",\"active_generation\":" << (eff_active ? "true" : "false")
             << ",\"live_tokens\":" << ltok
             << ",\"live_tps\":" << live_tps
             << ",\"live_prompt_n\":" << lprompt
@@ -1770,13 +1951,17 @@ private:
         return send_all(s, hdr);
     }
 
-    void handle_client(optc_sock_t s) {
+    void handle_client(optc_sock_t s, bool in_control_reserve = false) {
 #ifdef _WIN32
         DWORD rcv_ms = 30000;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rcv_ms), sizeof(rcv_ms));
+        DWORD snd_ms = 10000;
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&snd_ms), sizeof(snd_ms));
 #else
         timeval tv{30, 0};
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        timeval stv{10, 0};
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&stv), sizeof(stv));
 #endif
         std::string raw;
         char buf[16384];
@@ -1876,6 +2061,18 @@ private:
 
         std::string req_line = raw.substr(0, raw.find("\r\n"));
         std::string body = raw.substr(header_end + 4, content_len);
+
+        if (in_control_reserve) {
+            const bool is_control_route =
+                (req_line.rfind("GET /health", 0) == 0 || req_line.rfind("GET /v1/telemetry", 0) == 0);
+            if (!is_control_route) {
+                send_json_retry(
+                    s, 503, "Service Unavailable",
+                    "{\"error\":{\"code\":\"server_busy\",\"message\":\"Maximum concurrent HTTP connections reached; control-plane endpoints remain available\"}}",
+                    1);
+                return;
+            }
+        }
 
         if (req_line.rfind("GET / ", 0) == 0 || req_line.rfind("GET /dashboard", 0) == 0) {
             send_html_parts(s, 200, "OK", kPhyloticDashboardHtmlParts, kPhyloticDashboardHtmlPartsCount);
@@ -2071,10 +2268,18 @@ private:
                     auto on_think_end = []() -> bool { return true; };
 
                     detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto emit_filtered = [&](const std::string& safe_chunk) -> bool {
+                        if (!ensure_sse_started()) return false;
+                        return splitter.push(safe_chunk, emit_thinking, on_think_end, emit_content);
+                    };
                     auto on_piece = [&](const std::string& piece) -> bool {
                         if (progress.cancelled.load(std::memory_order_acquire)) return false;
-                        if (!ensure_sse_started()) return false;
-                        if (!splitter.push(piece, emit_thinking, on_think_end, emit_content)) {
+                        if (!stop_filter.push(piece, emit_filtered)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
                             progress.cancelled.store(true, std::memory_order_release);
                             return false;
                         }
@@ -2110,7 +2315,9 @@ private:
                         st = run_gen_tracked(req, on_piece);
                     }
                     if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    if (!stop_filter.flush(emit_filtered)) return;
                     if (!ensure_sse_started()) return;
+                    if (stop_filter.matched()) st.finish_reason = "stop";
 
                     std::string final_finish = st.finish_reason;
                     std::vector<ToolCallSpec> calls;
@@ -2140,6 +2347,11 @@ private:
                 } else {
                     std::string full;
                     int64_t last_probe_us = now_us();
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto append_safe = [&](const std::string& safe_chunk) -> bool {
+                        full += safe_chunk;
+                        return true;
+                    };
                     auto on_piece = [&](const std::string& piece) -> bool {
                         if (progress.cancelled.load(std::memory_order_acquire)) return false;
                         const int64_t t_now = now_us();
@@ -2150,7 +2362,14 @@ private:
                                 return false;
                             }
                         }
-                        full += piece;
+                        if (!stop_filter.push(piece, append_safe)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
                         return true;
                     };
                     auto on_heartbeat = [&](int /*pos*/) -> bool {
@@ -2175,6 +2394,8 @@ private:
                         st = run_gen_tracked(req, on_piece);
                     }
                     if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    (void)stop_filter.flush(append_safe);
+                    if (stop_filter.matched()) st.finish_reason = "stop";
 
                     const std::string timings_json = format_timings_json(st);
                     auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
@@ -2206,11 +2427,17 @@ private:
                     send_json(s, 200, "OK", oss.str());
                 }
             } catch (const std::invalid_argument& e) {
-                if (!sse_started) send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
-                else send_all(s, "data: {\"error\":\"" + json_escape(e.what()) + "\"}\n\ndata: [DONE]\n\n");
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
             } catch (const std::out_of_range& e) {
-                if (!sse_started) send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
-                else send_all(s, "data: {\"error\":\"" + json_escape(e.what()) + "\"}\n\ndata: [DONE]\n\n");
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
             } catch (const std::exception& e) {
                 if (!sse_started) send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
                 else send_all(s, "data: {\"error\":\"" + json_escape(e.what()) + "\"}\n\ndata: [DONE]\n\n");
@@ -2368,10 +2595,18 @@ private:
                     };
 
                     detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto emit_filtered = [&](const std::string& safe_chunk) -> bool {
+                        if (!ensure_sse_started()) return false;
+                        return splitter.push(safe_chunk, emit_thinking, on_think_end, emit_text);
+                    };
                     auto on_piece = [&](const std::string& piece) -> bool {
                         if (progress.cancelled.load(std::memory_order_acquire)) return false;
-                        if (!ensure_sse_started()) return false;
-                        if (!splitter.push(piece, emit_thinking, on_think_end, emit_text)) {
+                        if (!stop_filter.push(piece, emit_filtered)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
                             progress.cancelled.store(true, std::memory_order_release);
                             return false;
                         }
@@ -2412,7 +2647,9 @@ private:
                         st = run_gen_tracked(req, on_piece);
                     }
                     if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    if (!stop_filter.flush(emit_filtered)) return;
                     if (!ensure_sse_started()) return;
+                    if (stop_filter.matched()) st.finish_reason = "stop";
 
                     ensure_message_start(st.prompt_tokens, st.cache_n);
                     std::string stop_reason = (st.finish_reason == "length") ? "max_tokens" : "end_turn";
@@ -2449,6 +2686,11 @@ private:
                 } else {
                     std::string full;
                     int64_t last_probe_us = now_us();
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto append_safe = [&](const std::string& safe_chunk) -> bool {
+                        full += safe_chunk;
+                        return true;
+                    };
                     auto on_piece = [&](const std::string& piece) -> bool {
                         if (progress.cancelled.load(std::memory_order_acquire)) return false;
                         const int64_t t_now = now_us();
@@ -2459,7 +2701,14 @@ private:
                                 return false;
                             }
                         }
-                        full += piece;
+                        if (!stop_filter.push(piece, append_safe)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
                         return true;
                     };
                     auto on_heartbeat = [&](int /*pos*/) -> bool {
@@ -2484,6 +2733,8 @@ private:
                         st = run_gen_tracked(req, on_piece);
                     }
                     if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    (void)stop_filter.flush(append_safe);
+                    if (stop_filter.matched()) st.finish_reason = "stop";
 
                     auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
                     std::string stop_reason = !split.tool_calls.empty()
@@ -2524,11 +2775,19 @@ private:
                     send_json(s, 200, "OK", oss.str());
                 }
             } catch (const std::invalid_argument& e) {
-                if (!sse_started) send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
-                else send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}\n\n");
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" +
+                                 std::string(code) + "\",\"message\":\"" + json_escape(e.what()) + "\"}}\n\n");
             } catch (const std::out_of_range& e) {
-                if (!sse_started) send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(e.what()) + "\"}");
-                else send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}\n\n");
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" +
+                                 std::string(code) + "\",\"message\":\"" + json_escape(e.what()) + "\"}}\n\n");
             } catch (const std::exception& e) {
                 if (!sse_started) send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
                 else send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":\"" + json_escape(e.what()) + "\"}}\n\n");

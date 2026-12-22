@@ -213,9 +213,17 @@ struct BatchSlotInit {
     uint64_t                 seed               = 0;
     float                    presence_penalty   = 0.0f;
     float                    frequency_penalty  = 0.0f;
-    float                    repetition_penalty = 1.0f;
-    bool                     enable_thinking    = true;
+    float                    repetition_penalty     = 1.0f;
+    bool                     enable_thinking        = true;
     std::vector<std::string> stop;
+    bool                     has_temperature        = false;
+    bool                     has_top_p              = false;
+    bool                     has_top_k              = false;
+    bool                     has_min_p              = false;
+    bool                     has_seed               = false;
+    bool                     has_presence_penalty   = false;
+    bool                     has_frequency_penalty  = false;
+    bool                     has_repetition_penalty = false;
 };
 
 struct BatchStepSeqOp {
@@ -267,6 +275,9 @@ struct SoloPromoteHandoff {
     int32_t              emitted_tokens  = 0;
     int32_t              next_anchor_tok = -1;
     std::vector<int32_t> live_tokens;
+    double               solo_prefill_ms = 0.0;
+    double               solo_decode_ms  = 0.0;
+    std::string          utf8_carry;
 };
 
 class IModelRunner {
@@ -336,6 +347,8 @@ public:
         (void)out_handoff;
         return false;
     }
+    // Trims idle VMM tails while keeping `surviving_slot` live for `submit_batch_step()` and
+    // tolerating immediate re-entry into BATCH if a new request arrives during demote.
     virtual bool try_demote_to_solo(int32_t surviving_slot) {
         (void)surviving_slot;
         return false;

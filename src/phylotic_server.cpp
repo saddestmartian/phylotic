@@ -1253,6 +1253,13 @@ public:
             bundle_.runner.get(),
             BatchSchedulerConfig::from_server_config(bundle_.cfg));
         scheduler_->start();
+        if (bundle_.runner && bundle_.cfg.kv_floor_mode != "off" &&
+            !bundle_.runner->supports_continuous_batching()) {
+            fprintf(stderr,
+                    "[OPTC-SERVER] WARN: --kv-floor=%s is not enforced by active solo-only runner (%s)\n",
+                    bundle_.cfg.kv_floor_mode.c_str(),
+                    bundle_.rinfo.arch_family.c_str());
+        }
     }
 
     ~LiveModelManager() {
@@ -1417,6 +1424,9 @@ private:
         if (scheduler_) {
             am.capabilities.limits = scheduler_->active_limits();
         }
+        const int eff_slots = scheduler_ ? scheduler_->active_limits().effective_max_slots
+                                         : (std::max)(1, bundle_.cfg.max_slots);
+        srv_->set_max_concurrent_clients((std::max)(256, eff_slots + bundle_.cfg.max_queue_depth + 32));
         srv_->update_active_model(
             bundle_.rinfo.model_id,
             bundle_.rinfo.arch_family,

@@ -197,23 +197,33 @@ public:
             last_error_ = "VmmPagedBlockPool: total_pages must be >= 0";
             return false;
         }
-        if (derived_pages == 0) {
-            if (cfg.vram_budget_bytes == 0) {
-                last_error_ = "VmmPagedBlockPool: either total_pages > 0 or vram_budget_bytes > 0 is required";
-                return false;
-            }
-            const size_t chunk = (cfg.vmm_chunk_bytes > 0) ? cfg.vmm_chunk_bytes : VmmLazyKvArena::kDefaultChunkBytes;
-            size_t usable_budget = cfg.vram_budget_bytes;
-            if (!cfg.force_cuda_malloc_fallback && usable_budget >= chunk) {
-                usable_budget = (usable_budget / chunk) * chunk;
-            }
-            const size_t count_u = usable_budget / page_stride;
-            if (count_u == 0) {
+        const size_t max_int_u = static_cast<size_t>((std::numeric_limits<int>::max)());
+        if (cfg.vram_budget_bytes > 0ULL) {
+            const size_t raw_budget_pages = cfg.vram_budget_bytes / page_stride;
+            if (raw_budget_pages == 0ULL) {
                 last_error_ = "VmmPagedBlockPool: vram_budget_bytes too small for 1 physical page";
                 return false;
             }
-            const size_t max_int_u = static_cast<size_t>((std::numeric_limits<int>::max)());
-            derived_pages = static_cast<int>((std::min)(count_u, max_int_u));
+            const int raw_cap = static_cast<int>((std::min)(raw_budget_pages, max_int_u));
+            if (derived_pages == 0) {
+                const size_t chunk = (cfg.vmm_chunk_bytes > 0ULL) ? cfg.vmm_chunk_bytes : VmmLazyKvArena::kDefaultChunkBytes;
+                size_t usable_budget = cfg.vram_budget_bytes;
+                if (!cfg.force_cuda_malloc_fallback && usable_budget >= chunk) {
+                    usable_budget = (usable_budget / chunk) * chunk;
+                }
+                const size_t count_u = usable_budget / page_stride;
+                if (count_u == 0ULL) {
+                    last_error_ = "VmmPagedBlockPool: vram_budget_bytes too small for 1 physical page";
+                    return false;
+                }
+                derived_pages = static_cast<int>((std::min)(count_u, max_int_u));
+            } else {
+                // Clamp BEFORE arena_.reserve() so cudaMalloc fallback NEVER allocates > vram_budget_bytes.
+                derived_pages = (std::min)(derived_pages, raw_cap);
+            }
+        } else if (derived_pages == 0) {
+            last_error_ = "VmmPagedBlockPool: either total_pages > 0 or vram_budget_bytes > 0 is required";
+            return false;
         }
 
         const size_t total_pages_u = static_cast<size_t>(derived_pages);
@@ -228,15 +238,26 @@ public:
             return false;
         }
 
-        if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active() &&
-            cfg.vram_budget_bytes < arena_.granularity_bytes()) {
-            last_error_ = "VmmPagedBlockPool: vram_budget_bytes (" +
-                          std::to_string(cfg.vram_budget_bytes) +
-                          ") is smaller than VMM granularity (" +
-                          std::to_string(arena_.granularity_bytes()) +
-                          "); cannot commit even 1 VMM granule within budget";
-            arena_.reset();
-            return false;
+        int effective_pages = derived_pages;
+        if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active()) {
+            const size_t gran = arena_.granularity_bytes();
+            if (cfg.vram_budget_bytes < gran) {
+                last_error_ = "VmmPagedBlockPool: vram_budget_bytes (" +
+                              std::to_string(cfg.vram_budget_bytes) +
+                              ") is smaller than VMM granularity (" +
+                              std::to_string(gran) +
+                              "); cannot commit even 1 VMM granule within budget";
+                arena_.reset();
+                return false;
+            }
+            const size_t usable_vmm = (cfg.vram_budget_bytes / gran) * gran;
+            const size_t vmm_pages  = usable_vmm / page_stride;
+            if (vmm_pages == 0ULL) {
+                last_error_ = "VmmPagedBlockPool: vram_budget_bytes too small for 1 VMM-aligned physical page";
+                arena_.reset();
+                return false;
+            }
+            effective_pages = (std::min)(derived_pages, static_cast<int>((std::min)(vmm_pages, max_int_u)));
         }
 
         const size_t bt_elems = static_cast<size_t>(cfg.max_slots) * static_cast<size_t>(cfg.max_pages_per_slot);
@@ -256,19 +277,20 @@ public:
             return false;
         }
 
-        cfg_               = cfg;
-        cfg_.total_pages   = derived_pages;
-        total_pages_       = derived_pages;
-        max_slots_         = cfg.max_slots;
-        max_pages_per_slot_= cfg.max_pages_per_slot;
-        page_stride_bytes_ = page_stride;
-        layer_stride_bytes_= layer_stride;
-        vram_budget_bytes_ = cfg.vram_budget_bytes;
-        d_block_tables_    = d_bt;
+        cfg_                  = cfg;
+        cfg_.total_pages      = effective_pages;
+        total_pages_          = effective_pages;
+        effective_total_pages_= effective_pages;
+        max_slots_            = cfg.max_slots;
+        max_pages_per_slot_   = cfg.max_pages_per_slot;
+        page_stride_bytes_    = page_stride;
+        layer_stride_bytes_   = layer_stride;
+        vram_budget_bytes_    = cfg.vram_budget_bytes;
+        d_block_tables_       = d_bt;
 
         h_block_tables_.assign(bt_elems, -1);
         slot_pages_.assign(static_cast<size_t>(max_slots_), {});
-        pages_.assign(total_pages_u, PageMeta{});
+        pages_.assign(static_cast<size_t>(total_pages_), PageMeta{});
         free_heap_ = MinHeap{};
         for (int32_t p = 0; p < static_cast<int32_t>(total_pages_); ++p) {
             free_heap_.push(p);
@@ -360,7 +382,7 @@ public:
             return false;
         }
         const int cur_leased = leased_pages_locked();
-        const int headroom = total_pages_ - cur_leased;
+        const int headroom = effective_total_pages_ - cur_leased;
         if (pages_needed > headroom) {
             last_error_ = "try_reserve_lease: insufficient page headroom";
             return false;
@@ -384,7 +406,7 @@ public:
             return false;
         }
         if (delta_pages == 0) return true;
-        const int headroom = total_pages_ - leased_pages_locked();
+        const int headroom = effective_total_pages_ - leased_pages_locked();
         if (delta_pages > headroom) {
             last_error_ = "try_extend_lease: insufficient page headroom";
             return false;
@@ -445,7 +467,7 @@ public:
         // Verify lease/headroom capacity BEFORE mutating anything.
         const int covered_by_lease = (std::min)(count, lease_unmat);
         const int extra_needed     = count - covered_by_lease;
-        const int headroom         = total_pages_ - leased_pages_locked();
+        const int headroom         = effective_total_pages_ - leased_pages_locked();
         if (extra_needed > headroom) {
             last_error_ = "alloc_pages_for_slot: insufficient unleased page headroom";
             ++oom_rollbacks_;
@@ -470,7 +492,7 @@ public:
                 ++oom_rollbacks_;
                 return false;
             }
-            acquired.push_back(cand);
+            acquired.push_back(std::move(cand));
         }
 
         // Commit transaction atomically.
@@ -485,6 +507,7 @@ public:
             pm.refcount       = 1;
             pm.has_hash       = false;
             pm.block_hash     = 0;
+            pm.block_tokens.clear();
             pm.owner_lease_id = (i < covered_by_lease && lease_ptr != nullptr) ? lease_ptr->lease_id : 0ULL;
             ++active_pages_;
 
@@ -503,7 +526,15 @@ public:
     // Look up an immutable full 512-token prefix block by `block_hash`.
     // On hit: increments refcount (promoting from LRU evictable queue if 0->1), appends page to
     // `slot_id`'s block table, returns true (ZERO new physical page consumed!).
-    bool try_acquire_prefix_block(int slot_id, uint64_t block_hash, int32_t& out_page_id) {
+    // When `block_tokens != nullptr && n_tokens > 0` and tokens were stored at registration,
+    // verifies exact token-sequence equality to eliminate 64-bit hash collision risk.
+    bool try_acquire_prefix_block(
+        int slot_id,
+        uint64_t block_hash,
+        int32_t& out_page_id,
+        const int32_t* block_tokens = nullptr,
+        int n_tokens = 0)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         if (!valid_.load(std::memory_order_acquire) || !cfg_.enable_cow_prefix_cache) {
             return false;
@@ -526,11 +557,17 @@ public:
         }
 
         PageMeta& pm = pages_[static_cast<size_t>(pid)];
+        if (block_tokens != nullptr && n_tokens > 0 && !pm.block_tokens.empty()) {
+            if (pm.block_tokens.size() != static_cast<size_t>(n_tokens) ||
+                !std::equal(pm.block_tokens.begin(), pm.block_tokens.end(), block_tokens)) {
+                return false;
+            }
+        }
         if (pm.state == PageState::kEvictable) {
             // Promoting refcount 0 -> 1 consumes 1 physical page from evictable pool;
             // respect pre-charged leases held by other slots.
             LeaseRecord* slot_lease = find_unmaterialized_lease_for_slot_locked(slot_id);
-            if (slot_lease == nullptr && leased_pages_locked() >= total_pages_) {
+            if (slot_lease == nullptr && leased_pages_locked() >= effective_total_pages_) {
                 return false;
             }
             cow_lru_.erase(pm.lru_it);
@@ -560,7 +597,13 @@ public:
     }
 
     // Register a filled immutable 512-token block (already owned by `slot_id`) into the CoW hash table.
-    bool register_prefix_block(int32_t page_id, uint64_t block_hash) {
+    // Optional `block_tokens`/`n_tokens` enables exact token-sequence collision checks on lookup.
+    bool register_prefix_block(
+        int32_t page_id,
+        uint64_t block_hash,
+        const int32_t* block_tokens = nullptr,
+        int n_tokens = 0)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         if (!valid_.load(std::memory_order_acquire) || !cfg_.enable_cow_prefix_cache) {
             return false;
@@ -573,11 +616,17 @@ public:
             return false;
         }
         if (pm.has_hash) {
-            if (pm.block_hash == block_hash) return true;
+            if (pm.block_hash == block_hash) {
+                if (pm.block_tokens.empty() && block_tokens != nullptr && n_tokens > 0) {
+                    pm.block_tokens.assign(block_tokens, block_tokens + n_tokens);
+                }
+                return true;
+            }
             if (pm.refcount > 1) return false;
             cow_hash_to_page_.erase(pm.block_hash);
             pm.has_hash   = false;
             pm.block_hash = 0;
+            pm.block_tokens.clear();
         }
         auto existing = cow_hash_to_page_.find(block_hash);
         if (existing != cow_hash_to_page_.end()) {
@@ -585,6 +634,11 @@ public:
         }
         pm.has_hash   = true;
         pm.block_hash = block_hash;
+        if (block_tokens != nullptr && n_tokens > 0) {
+            pm.block_tokens.assign(block_tokens, block_tokens + n_tokens);
+        } else {
+            pm.block_tokens.clear();
+        }
         cow_hash_to_page_[block_hash] = page_id;
         return true;
     }
@@ -632,6 +686,7 @@ public:
                 cow_hash_to_page_.erase(old_pm.block_hash);
                 old_pm.has_hash   = false;
                 old_pm.block_hash = 0;
+                old_pm.block_tokens.clear();
             }
             return old_pid;
         }
@@ -649,7 +704,7 @@ public:
             lease_ptr = &lit->second;
             use_lease_unmat = (lease_ptr->materialized < lease_ptr->reserved);
         }
-        if (!use_lease_unmat && leased_pages_locked() >= total_pages_) {
+        if (!use_lease_unmat && leased_pages_locked() >= effective_total_pages_) {
             last_error_ = "ensure_writable_page: insufficient unleased page headroom";
             ++oom_rollbacks_;
             return -1;
@@ -665,7 +720,8 @@ public:
         uint8_t*       dst = arena_.data_as<uint8_t>() + static_cast<size_t>(cand.page_id) * page_stride_bytes_;
         cudaError_t ce = cudaMemcpyAsync(dst, src, page_stride_bytes_, cudaMemcpyDeviceToDevice, stream);
         if (ce != cudaSuccess) {
-            std::vector<AcquiredCandidate> single{cand};
+            std::vector<AcquiredCandidate> single;
+            single.push_back(std::move(cand));
             rollback_candidates_locked(single);
             last_error_ = std::string("ensure_writable_page: cudaMemcpyAsync D2D failed: ") + cudaGetErrorString(ce);
             ++oom_rollbacks_;
@@ -678,6 +734,7 @@ public:
         new_pm.refcount       = 1;
         new_pm.has_hash       = false;
         new_pm.block_hash     = 0;
+        new_pm.block_tokens.clear();
         new_pm.owner_lease_id = (use_lease_unmat && lease_ptr != nullptr) ? lease_ptr->lease_id : 0ULL;
         if (use_lease_unmat && lease_ptr != nullptr) {
             ++lease_ptr->materialized;
@@ -700,7 +757,9 @@ public:
         if (valid_.load(std::memory_order_acquire) && slot_id >= 0 && slot_id < max_slots_) {
             auto& slot_vec = slot_pages_[static_cast<size_t>(slot_id)];
             const size_t row_base = static_cast<size_t>(slot_id) * static_cast<size_t>(max_pages_per_slot_);
-            for (size_t i = 0; i < slot_vec.size(); ++i) {
+            // Iterate in reverse logical order (block N-1 down to block 0) so chained prefix
+            // tails enter the LRU front before root blocks and always evict first!
+            for (size_t i = slot_vec.size(); i-- > 0;) {
                 const int32_t pid = slot_vec[i];
                 h_block_tables_[row_base + i] = -1;
                 if (pid < 0 || pid >= total_pages_) continue;
@@ -726,6 +785,7 @@ public:
                                 cow_hash_to_page_.erase(pm.block_hash);
                                 pm.has_hash   = false;
                                 pm.block_hash = 0;
+                                pm.block_tokens.clear();
                             }
                             pm.state = PageState::kFree;
                             free_heap_.push(pid);
@@ -752,6 +812,7 @@ public:
                 cow_hash_to_page_.erase(pm.block_hash);
                 pm.has_hash   = false;
                 pm.block_hash = 0;
+                pm.block_tokens.clear();
             }
             pm.state    = PageState::kFree;
             pm.refcount = 0;
@@ -863,6 +924,7 @@ private:
         bool                         has_hash       = false;
         uint64_t                     block_hash     = 0;
         uint64_t                     owner_lease_id = 0;
+        std::vector<int32_t>         block_tokens;
         std::list<int32_t>::iterator lru_it{};
     };
 
@@ -874,9 +936,10 @@ private:
     };
 
     struct AcquiredCandidate {
-        int32_t  page_id      = -1;
-        bool     from_cow     = false;
-        uint64_t evicted_hash = 0;
+        int32_t              page_id      = -1;
+        bool                 from_cow     = false;
+        uint64_t             evicted_hash = 0;
+        std::vector<int32_t> evicted_tokens;
     };
 
     using MinHeap = std::priority_queue<int32_t, std::vector<int32_t>, std::greater<int32_t>>;
@@ -932,7 +995,7 @@ private:
             const int32_t pid = free_heap_.top();
             if (ensure_page_committed_locked(pid)) {
                 free_heap_.pop();
-                out = AcquiredCandidate{pid, false, 0ULL};
+                out = AcquiredCandidate{pid, false, 0ULL, {}};
                 return true;
             }
             // If committing a new free page failed (e.g. VRAM budget reached), fall through to evict
@@ -948,6 +1011,8 @@ private:
             }
             cow_lru_.pop_front();
             const uint64_t old_hash = pm.block_hash;
+            std::vector<int32_t> old_tokens = std::move(pm.block_tokens);
+            pm.block_tokens.clear();
             if (pm.has_hash) {
                 cow_hash_to_page_.erase(old_hash);
                 pm.has_hash   = false;
@@ -957,7 +1022,7 @@ private:
             --cached_evictable_pages_;
             ++cow_evictions_;
             last_error_.clear();
-            out = AcquiredCandidate{pid, true, old_hash};
+            out = AcquiredCandidate{pid, true, old_hash, std::move(old_tokens)};
             return true;
         }
 
@@ -967,15 +1032,16 @@ private:
         return false;
     }
 
-    void rollback_candidates_locked(const std::vector<AcquiredCandidate>& acquired) noexcept {
+    void rollback_candidates_locked(std::vector<AcquiredCandidate>& acquired) noexcept {
         for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
             const int32_t pid = it->page_id;
             PageMeta& pm = pages_[static_cast<size_t>(pid)];
             if (it->from_cow) {
-                pm.state      = PageState::kEvictable;
-                pm.refcount   = 0;
-                pm.has_hash   = true;
-                pm.block_hash = it->evicted_hash;
+                pm.state        = PageState::kEvictable;
+                pm.refcount     = 0;
+                pm.has_hash     = true;
+                pm.block_hash   = it->evicted_hash;
+                pm.block_tokens = std::move(it->evicted_tokens);
                 cow_hash_to_page_[it->evicted_hash] = pid;
                 cow_lru_.push_front(pid);
                 pm.lru_it = cow_lru_.begin();
@@ -986,6 +1052,7 @@ private:
                 pm.refcount       = 0;
                 pm.has_hash       = false;
                 pm.block_hash     = 0;
+                pm.block_tokens.clear();
                 pm.owner_lease_id = 0;
                 free_heap_.push(pid);
             }
@@ -1008,6 +1075,7 @@ private:
         cow_lru_.clear();
         leases_.clear();
         total_pages_            = 0;
+        effective_total_pages_  = 0;
         max_slots_              = 0;
         max_pages_per_slot_     = 0;
         page_stride_bytes_      = 0;
@@ -1039,6 +1107,7 @@ private:
     std::unordered_map<uint64_t, LeaseRecord> leases_;
 
     int      total_pages_            = 0;
+    int      effective_total_pages_  = 0;
     int      max_slots_              = 0;
     int      max_pages_per_slot_     = 0;
     size_t   page_stride_bytes_      = 0;
@@ -1112,9 +1181,19 @@ public:
         }
 
         const bool slot0_aliased = (cfg.solo_slot0_alias != nullptr);
-        const int  dyn_count     = slot0_aliased ? (cfg.max_slots - 1) : cfg.max_slots;
+        int        dyn_count     = slot0_aliased ? (cfg.max_slots - 1) : cfg.max_slots;
 
         if (dyn_count > 0) {
+            if (cfg.vram_budget_bytes > 0ULL) {
+                const size_t max_slabs_raw = cfg.vram_budget_bytes / stride;
+                if (max_slabs_raw == 0ULL) {
+                    last_error_ = "LazySlotStateSlab: vram_budget_bytes too small for 1 dynamic slot slab";
+                    return false;
+                }
+                // Clamp BEFORE arena_.reserve() so cudaMalloc fallback NEVER allocates > vram_budget_bytes.
+                const size_t max_int_u = static_cast<size_t>((std::numeric_limits<int>::max)());
+                dyn_count = (std::min)(dyn_count, static_cast<int>((std::min)(max_slabs_raw, max_int_u)));
+            }
             const size_t dyn_u = static_cast<size_t>(dyn_count);
             if (dyn_u > (std::numeric_limits<size_t>::max)() / stride) {
                 last_error_ = "LazySlotStateSlab: VA reservation overflow";
@@ -1125,15 +1204,26 @@ public:
                 last_error_ = arena_.last_error();
                 return false;
             }
-            if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active() &&
-                cfg.vram_budget_bytes < arena_.granularity_bytes()) {
-                last_error_ = "LazySlotStateSlab: vram_budget_bytes (" +
-                              std::to_string(cfg.vram_budget_bytes) +
-                              ") is smaller than VMM granularity (" +
-                              std::to_string(arena_.granularity_bytes()) +
-                              "); cannot commit even 1 VMM granule within budget";
-                arena_.reset();
-                return false;
+            if (cfg.vram_budget_bytes > 0ULL && arena_.is_vmm_active()) {
+                const size_t gran = arena_.granularity_bytes();
+                if (cfg.vram_budget_bytes < gran) {
+                    last_error_ = "LazySlotStateSlab: vram_budget_bytes (" +
+                                  std::to_string(cfg.vram_budget_bytes) +
+                                  ") is smaller than VMM granularity (" +
+                                  std::to_string(gran) +
+                                  "); cannot commit even 1 VMM granule within budget";
+                    arena_.reset();
+                    return false;
+                }
+                const size_t usable_vmm = (cfg.vram_budget_bytes / gran) * gran;
+                const size_t vmm_slabs  = usable_vmm / stride;
+                if (vmm_slabs == 0ULL) {
+                    last_error_ = "LazySlotStateSlab: vram_budget_bytes too small for 1 VMM-aligned dynamic slot slab";
+                    arena_.reset();
+                    return false;
+                }
+                const size_t max_int_u = static_cast<size_t>((std::numeric_limits<int>::max)());
+                dyn_count = (std::min)(dyn_count, static_cast<int>((std::min)(vmm_slabs, max_int_u)));
             }
         } else {
             // 0 dynamic slots (`max_slots == 1 && solo_slot0_alias != nullptr`):
@@ -1231,7 +1321,16 @@ public:
     // When `max_slots == 1 && solo_slot0_alias != nullptr` (0 dynamic slots), `init()` MUST succeed
     // with 0 VMM reservation while still allocating `d_slot_ptrs_` (1 entry) pointing at `solo_slot0_alias`.
     // Reuses lowest-index freed slab before committing new physical VMM memory.
-    bool acquire_slot(int slot_id, void*& out_ptr) {
+    //
+    // Note: Reused dynamic slabs retain prior slot bytes unless cleared by the caller or
+    // `zero_on_acquire == true` (which asynchronously zeroes `slot_stride_bytes_` on `zero_stream`;
+    // `solo_slot0_alias` is never zeroed so in-place promotion state stays intact).
+    bool acquire_slot(
+        int slot_id,
+        void*& out_ptr,
+        bool zero_on_acquire = false,
+        cudaStream_t zero_stream = nullptr)
+    {
         std::lock_guard<std::mutex> lk(mu_);
         if (!valid_.load(std::memory_order_acquire)) {
             last_error_ = "LazySlotStateSlab not initialized";
@@ -1284,13 +1383,22 @@ public:
             return false;
         }
 
+        void* ptr = arena_.data_as<uint8_t>() + static_cast<size_t>(slab_idx) * slot_stride_bytes_;
+        if (zero_on_acquire) {
+            cudaError_t ce = cudaMemsetAsync(ptr, 0, slot_stride_bytes_, zero_stream);
+            if (ce != cudaSuccess) {
+                last_error_ = std::string("LazySlotStateSlab::acquire_slot: cudaMemsetAsync zero failed: ") +
+                              cudaGetErrorString(ce);
+                return false;
+            }
+        }
+
         free_slabs_.pop();
         slab_in_use_[static_cast<size_t>(slab_idx)] = true;
         slot_to_slab_[static_cast<size_t>(slot_id)] = slab_idx;
         slot_active_[static_cast<size_t>(slot_id)]  = true;
         ++active_slots_;
 
-        void* ptr = arena_.data_as<uint8_t>() + static_cast<size_t>(slab_idx) * slot_stride_bytes_;
         h_slot_ptrs_[static_cast<size_t>(slot_id)] = ptr;
         out_ptr = ptr;
         return true;

@@ -480,8 +480,49 @@ static void test_cow_prefix_copy_and_lru_eviction(unsigned long long* d_err) {
     pool.evict_all_prefix_cache();
     CHECK(pool.stats().active_pages == 0 && pool.stats().cached_evictable_pages == 0 && pool.stats().free_pages == 4);
 
+    // 3b. Reverse-order chained prefix LRU eviction: single slot with 4 chained blocks [h0,h1,h2,h3]
+    //     MUST evict deepest leaf blocks (h3, h2) BEFORE root prefix blocks (h0, h1)!
+    {
+        std::vector<int32_t> chain;
+        CHECK(pool.alloc_pages_for_slot(0, 4, chain));
+        CHECK(pool.register_prefix_block(chain[0], h0, tok_b0.data(), 512));
+        CHECK(pool.register_prefix_block(chain[1], h1, tok_b1.data(), 512));
+        CHECK(pool.register_prefix_block(chain[2], h2, tok_b2.data(), 512));
+        CHECK(pool.register_prefix_block(chain[3], h3, tok_b3.data(), 512));
+
+        // Exact token-sequence collision check: same hash + mismatched tokens MUST miss!
+        std::vector<int32_t> tok_mismatch = tok_b0;
+        tok_mismatch[17] ^= 1;
+        int32_t col_probe = -1;
+        CHECK(!pool.try_acquire_prefix_block(1, h0, col_probe, tok_mismatch.data(), 512));
+        CHECK(pool.try_acquire_prefix_block(1, h0, col_probe, tok_b0.data(), 512) && col_probe == chain[0]);
+        pool.release_slot_pages(1, 0, /*keep_cow_prefix=*/true);
+        CHECK(pool.page_refcount(chain[0]) == 1);
+
+        // Release slot 0: reverse push -> LRU front is chain[3] (h3), then chain[2] (h2), then h1, h0
+        pool.release_slot_pages(0, 0, /*keep_cow_prefix=*/true);
+        CHECK(pool.stats().free_pages == 0 && pool.stats().cached_evictable_pages == 4);
+
+        // Allocate 2 new pages -> MUST evict h3 (chain[3]) and h2 (chain[2]) first, preserving h0 & h1!
+        std::vector<int32_t> evicted_leaf;
+        CHECK(pool.alloc_pages_for_slot(2, 2, evicted_leaf));
+        CHECK(evicted_leaf.size() == 2);
+        CHECK(evicted_leaf[0] == chain[3] && evicted_leaf[1] == chain[2]);
+
+        int32_t p = -1;
+        CHECK(!pool.try_acquire_prefix_block(3, h3, p));
+        CHECK(!pool.try_acquire_prefix_block(3, h2, p));
+        CHECK(pool.try_acquire_prefix_block(3, h0, p, tok_b0.data(), 512) && p == chain[0]);
+        CHECK(pool.try_acquire_prefix_block(3, h1, p, tok_b1.data(), 512) && p == chain[1]);
+
+        pool.release_slot_pages(2, 0, false);
+        pool.release_slot_pages(3, 0, false);
+        pool.evict_all_prefix_cache();
+        CHECK(pool.stats().active_pages == 0 && pool.stats().cached_evictable_pages == 0 && pool.stats().free_pages == 4);
+    }
+
     CK_CUDA(cudaStreamDestroy(stream));
-    std::printf("[PASS] 3/6 CoW prefix hit (0 extra pages) + async D2D split + in-place ref==1 + LRU eviction verified\n");
+    std::printf("[PASS] 3/6 CoW prefix hit + exact token collision guard + async D2D split + reverse-order prefix LRU eviction verified\n");
 }
 
 // ----------------------------------------------------------------------------
@@ -555,12 +596,12 @@ static void test_leases_and_oom_transactional_rollback() {
         CHECK(pool.stats().active_pages == 0 && pool.stats().leased_pages == 0 && pool.stats().free_pages == 8);
     }
 
-    // 4b. Transactional OOM Rollback on hard VRAM budget limit (0 leaked pages!)
+    // 4b. Budget-bounded lease capacity + OOM transactional rollback (0 leaked pages!)
     {
         PagedKvPoolConfig cfg;
         cfg.max_slots          = 8;
         cfg.max_pages_per_slot = 16;
-        cfg.total_pages        = 8; // 8 logical pool pages (16 MiB VA), but hard budget caps commits at 6 MiB (3 pages)
+        cfg.total_pages        = 8; // Requested 8 pages, but hard 6 MiB budget caps effective pool at 3 pages!
         cfg.num_layers         = 1;
         cfg.num_sub_tensors    = 1;
         cfg.sub_tensor_bytes   = {2ULL * kMiB, 0ULL, 0ULL, 0ULL};
@@ -569,13 +610,23 @@ static void test_leases_and_oom_transactional_rollback() {
 
         VmmPagedBlockPool pool;
         CHECK(pool.init(cfg));
+        CHECK(pool.stats().total_pages == 3);
+        CHECK(pool.stats().free_pages == 3);
+
+        // Lease MUST NOT promise more pages than vram_budget_bytes can physically supply!
+        uint64_t bad_lease = 999, ok_lease = 0;
+        CHECK(!pool.try_reserve_lease(0, 4, bad_lease));
+        CHECK(bad_lease == 999);
+        CHECK(pool.try_reserve_lease(0, 3, ok_lease) && ok_lease != 0);
+        CHECK(!pool.try_extend_lease(ok_lease, 1));
+        pool.release_lease(ok_lease);
 
         std::vector<int32_t> s0;
         CHECK(pool.alloc_pages_for_slot(0, 1, s0));
         CHECK(s0.size() == 1 && s0[0] == 0);
-        CHECK(pool.stats().active_pages == 1 && pool.stats().free_pages == 7);
+        CHECK(pool.stats().active_pages == 1 && pool.stats().free_pages == 2);
 
-        // Slot 1 asks for 4 pages: pages 1 & 2 fit in 6 MiB, page 3 hits 8 MiB > 6 MiB -> MUST ROLL BACK!
+        // Slot 1 asks for 4 pages (exceeds remaining 2 budgeted pages) -> clean transactional rollback!
         std::vector<int32_t> s1;
         CHECK(!pool.alloc_pages_for_slot(1, 4, s1));
         CHECK(s1.empty());
@@ -584,18 +635,18 @@ static void test_leases_and_oom_transactional_rollback() {
         const PagedKvPoolStats st = pool.stats();
         CHECK(st.oom_rollbacks == 1);
         CHECK(st.active_pages == 1);
-        CHECK(st.free_pages == 7);
+        CHECK(st.free_pages == 2);
         CHECK(st.leased_pages == 1);
         CHECK(st.committed_bytes <= 6ULL * kMiB);
         CHECK(pool.page_refcount(0) == 1);
-        for (int32_t p = 1; p < 8; ++p) {
-            CHECK(pool.page_refcount(p) == 0);
-        }
+        CHECK(pool.page_refcount(1) == 0);
+        CHECK(pool.page_refcount(2) == 0);
 
         // Subsequent valid allocation of 2 pages (pages 1 & 2) MUST succeed cleanly (0 leaked pages!)
         CHECK(pool.alloc_pages_for_slot(1, 2, s1));
         CHECK(s1.size() == 2 && s1[0] == 1 && s1[1] == 2);
-        CHECK(pool.stats().active_pages == 3 && pool.stats().free_pages == 5);
+        CHECK(pool.stats().active_pages == 3 && pool.stats().free_pages == 0);
+        CHECK(pool.stats().committed_bytes <= 6ULL * kMiB);
     }
 
     std::printf("[PASS] 4/6 Journaled leases (pre-charge/extend/unmat-release/post-free) + OOM transactional rollback (0 leaks)\n");
@@ -819,7 +870,9 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
     }
 
     // 6b. Graceful force_cuda_malloc_fallback = true for both VmmPagedBlockPool & LazySlotStateSlab
+    //     MUST enforce vram_budget_bytes BEFORE cudaMalloc reservation (committed_bytes <= vram_budget_bytes!)
     {
+        const size_t page_bytes = 2ULL * (65536ULL + 4096ULL);
         PagedKvPoolConfig pcfg;
         pcfg.max_slots                  = 4;
         pcfg.max_pages_per_slot         = 8;
@@ -827,7 +880,7 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
         pcfg.num_layers                 = 2;
         pcfg.num_sub_tensors            = 2;
         pcfg.sub_tensor_bytes           = {65536ULL, 4096ULL, 0ULL, 0ULL};
-        pcfg.vram_budget_bytes          = 3ULL * 2ULL * (65536ULL + 4096ULL); // fits 3 pages, rejects 4th
+        pcfg.vram_budget_bytes          = 3ULL * page_bytes; // clamps reservation from 4 -> 3 pages!
         pcfg.force_cuda_malloc_fallback = true;
         pcfg.device                     = 0;
 
@@ -835,7 +888,9 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
         CHECK(pool.init(pcfg));
         CHECK(pool.is_valid());
         CHECK(!pool.stats().using_vmm);
+        CHECK(pool.stats().total_pages == 3);
         CHECK(pool.stats().committed_bytes == pool.stats().reserved_bytes);
+        CHECK(pool.stats().committed_bytes <= pcfg.vram_budget_bytes);
 
         std::vector<int32_t> pages;
         CHECK(pool.alloc_pages_for_slot(0, 3, pages));
@@ -843,15 +898,21 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
         write_slot_page(pool.device_view(), 0, 1, 0xFB01ULL);
         verify_slot_page(pool.device_view(), 0, 1, 0xFB01ULL, d_err);
 
-        // 4th page exceeds vram_budget_bytes even under cudaMalloc fallback
+        // 4th page exceeds clamped budget capacity under cudaMalloc fallback
         std::vector<int32_t> over;
         CHECK(!pool.alloc_pages_for_slot(1, 1, over));
         CHECK(over.empty());
         CHECK(pool.stats().oom_rollbacks == 1);
 
+        // Fallback with budget < 1 page MUST fail init() cleanly
+        pcfg.vram_budget_bytes = page_bytes - 1ULL;
+        CHECK(!pool.init(pcfg));
+        CHECK(!pool.is_valid());
+
         SlotStateSlabConfig scfg;
         scfg.max_slots                  = 4;
         scfg.slot_bytes                 = 262144ULL;
+        scfg.vram_budget_bytes          = 2ULL * 262144ULL; // clamps cudaMalloc fallback from 4 -> 2 slabs!
         scfg.force_cuda_malloc_fallback = true;
         scfg.device                     = 0;
 
@@ -859,8 +920,15 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
         CHECK(slab.init(scfg));
         CHECK(slab.is_valid());
         CHECK(!slab.stats().using_vmm);
+        CHECK(slab.stats().committed_bytes <= scfg.vram_budget_bytes);
+        CHECK(slab.stats().reserved_bytes <= scfg.vram_budget_bytes);
+
         void* p0 = nullptr;
+        void* p1 = nullptr;
+        void* p2 = nullptr;
         CHECK(slab.acquire_slot(0, p0) && p0 != nullptr);
+        CHECK(slab.acquire_slot(1, p1) && p1 != nullptr);
+        CHECK(!slab.acquire_slot(2, p2)); // only 2 slabs fit in vram_budget_bytes
         CHECK(slab.sync_slot_ptrs_to_device());
         write_slab_slot_kernel<<<32, 256>>>(slab.d_slot_ptrs(), 0, 262144ULL / sizeof(uint64_t), 0xFB02ULL);
         CK_CUDA(cudaDeviceSynchronize());
@@ -870,6 +938,20 @@ static void test_hardening_and_edge_cases(unsigned long long* d_err) {
         unsigned long long h_err = 9999;
         CK_CUDA(cudaMemcpy(&h_err, d_err, sizeof(unsigned long long), cudaMemcpyDeviceToHost));
         CHECK(h_err == 0ULL);
+
+        // Verify optional zero_on_acquire clears reused slab bytes cleanly!
+        slab.release_slot(0);
+        void* p0_zeroed = nullptr;
+        CHECK(slab.acquire_slot(2, p0_zeroed, /*zero_on_acquire=*/true) && p0_zeroed == p0);
+        CK_CUDA(cudaDeviceSynchronize());
+        uint64_t first_word = 12345ULL;
+        CK_CUDA(cudaMemcpy(&first_word, p0_zeroed, sizeof(uint64_t), cudaMemcpyDeviceToHost));
+        CHECK(first_word == 0ULL);
+
+        // Fallback slab with budget < 1 slab MUST fail init() cleanly
+        scfg.vram_budget_bytes = 262144ULL - 1ULL;
+        CHECK(!slab.init(scfg));
+        CHECK(!slab.is_valid());
     }
 
     // 6c. LazySlotStateSlab with solo_slot0_alias == nullptr (slot 0 lazily VMM-backed)
