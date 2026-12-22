@@ -1170,16 +1170,98 @@ void fn_extract_tree_idx_raw_k_kernel(
 // ============================================================================
 // Section 2: Zero-Spill Sampler, Mapped PLE Service, & WHILE / SPEC_WHILE
 // ============================================================================
-__device__ __forceinline__ uint64_t fn_splitmix64(uint64_t x) {
-    x += 0x9e3779b97f4a7c15ULL;
-    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
-    return x ^ (x >> 31);
+__device__ __forceinline__ float fn_philox4x32_10_gumbel(
+    uint64_t seed, uint32_t abs_pos, uint32_t token_id
+) {
+    uint32_t c0 = token_id;
+    uint32_t c1 = abs_pos;
+    uint32_t c2 = 0u;
+    uint32_t c3 = 0u;
+    uint32_t k0 = static_cast<uint32_t>(seed);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    #pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0  = static_cast<uint64_t>(0xD2511F53u) * c0;
+        const uint64_t p1  = static_cast<uint64_t>(0xCD9E8D57u) * c2;
+        const uint32_t hi0 = static_cast<uint32_t>(p0 >> 32);
+        const uint32_t lo0 = static_cast<uint32_t>(p0);
+        const uint32_t hi1 = static_cast<uint32_t>(p1 >> 32);
+        const uint32_t lo1 = static_cast<uint32_t>(p1);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const float u = (static_cast<float>(c0 >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    return -logf(-logf(u));
 }
 
-__device__ __forceinline__ float fn_u01_from_hash(uint64_t h) {
-    const uint32_t u = static_cast<uint32_t>((h >> 40) & 0xFFFFFFu);
-    return (static_cast<float>(u) + 0.5f) * (1.0f / 16777216.0f);
+__device__ __forceinline__ uint32_t fn_f32_to_sortable(float v) {
+    v += 0.0f; // canonicalize -0.0f -> +0.0f
+    const uint32_t bits = __float_as_uint(v);
+    return (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+}
+
+__device__ __forceinline__ void fn_bitonic_sort_256_desc(
+    uint32_t* sh_k, float* sh_v, int32_t* sh_i, int tid
+) {
+    uint32_t my_k = sh_k[tid];
+    float    my_v = sh_v[tid];
+    int32_t  my_i = sh_i[tid];
+
+    auto warp_bitonic = [&](int size, int start_step) {
+        const bool dir_desc = ((tid & size) == 0);
+        #pragma unroll
+        for (int step = 16; step >= 1; step >>= 1) {
+            if (step <= start_step) {
+                const uint32_t pk = __shfl_xor_sync(0xffffffffu, my_k, step);
+                const float    pv = __shfl_xor_sync(0xffffffffu, my_v, step);
+                const int32_t  pi = __shfl_xor_sync(0xffffffffu, my_i, step);
+                const int partner = tid ^ step;
+                const bool keep_better = (tid < partner) ? dir_desc : !dir_desc;
+                const bool my_better   = (my_k > pk) || (my_k == pk && my_i < pi);
+                if (my_better != keep_better) {
+                    my_k = pk; my_v = pv; my_i = pi;
+                }
+            }
+        }
+    };
+
+    warp_bitonic(2,  1);
+    warp_bitonic(4,  2);
+    warp_bitonic(8,  4);
+    warp_bitonic(16, 8);
+    warp_bitonic(32, 16);
+
+    #pragma unroll
+    for (int stage = 0; stage < 3; ++stage) {
+        const int size = 64 << stage;
+        const bool dir_desc = ((tid & size) == 0);
+        sh_k[tid] = my_k; sh_v[tid] = my_v; sh_i[tid] = my_i;
+        __syncthreads();
+        for (int step = size >> 1; step >= 32; step >>= 1) {
+            const int partner = tid ^ step;
+            if (partner > tid) {
+                const uint32_t ka = sh_k[tid], kb = sh_k[partner];
+                const int32_t  ia = sh_i[tid], ib = sh_i[partner];
+                const bool a_gt_b = (ka > kb) || (ka == kb && ia < ib);
+                if (dir_desc ? (!a_gt_b) : a_gt_b) {
+                    const float va = sh_v[tid], vb = sh_v[partner];
+                    sh_k[tid] = kb; sh_k[partner] = ka;
+                    sh_v[tid] = vb; sh_v[partner] = va;
+                    sh_i[tid] = ib; sh_i[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+        my_k = sh_k[tid]; my_v = sh_v[tid]; my_i = sh_i[tid];
+        warp_bitonic(size, 16);
+    }
+
+    sh_k[tid] = my_k; sh_v[tid] = my_v; sh_i[tid] = my_i;
+    __syncthreads();
 }
 
 __device__ __forceinline__ float fn_apply_pen(
@@ -1318,107 +1400,204 @@ void fn_sample_topk_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    const float temp = sp->temperature;
-    const int top_k  = max(1, min(sp->top_k, kMaxTopK));
-    const float top_p = sp->top_p;
-    const float min_p = sp->min_p;
-    const bool use_pen = (d_use_pen != nullptr && *d_use_pen != 0 && token_counts != nullptr);
-    const float pres = use_pen ? sp->presence_penalty : 0.0f;
-    const float freq = use_pen ? sp->frequency_penalty : 0.0f;
-    const float* row = logits + static_cast<size_t>(t) * V;
-
-    __shared__ float   sh_v[8];
-    __shared__ int32_t sh_i[8];
-    __shared__ float   sh_tk_v[kMaxTopK];
-    __shared__ int32_t sh_tk_i[kMaxTopK];
-
-    float ceil_v = 1e38f;
-    int32_t ceil_i = -1;
-    for (int k = 0; k < top_k; ++k) {
-        float best_v = -1e38f;
-        int32_t best_i = -1;
-        for (int i = tid; i < V; i += 256) {
-            float v = row[i];
-            if (use_pen) v = fn_apply_pen(v, token_counts[i], pres, freq);
-            const bool below = (k == 0) || (v < ceil_v) || (v == ceil_v && i > ceil_i);
-            if (below && (v > best_v || (v == best_v && (best_i < 0 || i < best_i)))) {
-                best_v = v;
-                best_i = i;
-            }
-        }
-        #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) {
-            const float ov = __shfl_down_sync(0xffffffffu, best_v, o);
-            const int32_t oi = __shfl_down_sync(0xffffffffu, best_i, o);
-            if (oi >= 0 && (best_i < 0 || ov > best_v || (ov == best_v && oi < best_i))) {
-                best_v = ov; best_i = oi;
-            }
-        }
-        if (lane == 0) { sh_v[warp] = best_v; sh_i[warp] = best_i; }
-        __syncthreads();
-        if (warp == 0) {
-            float vv = (lane < 8) ? sh_v[lane] : -1e38f;
-            int32_t ii = (lane < 8) ? sh_i[lane] : -1;
-            #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
-                const float ov = __shfl_down_sync(0xffffffffu, vv, o);
-                const int32_t oi = __shfl_down_sync(0xffffffffu, ii, o);
-                if (oi >= 0 && (ii < 0 || ov > vv || (ov == vv && oi < ii))) {
-                    vv = ov; ii = oi;
-                }
-            }
-            if (lane == 0) {
-                sh_tk_v[k] = vv;
-                sh_tk_i[k] = (ii >= 0) ? ii : 0;
-            }
-        }
-        __syncthreads();
-        ceil_v = sh_tk_v[k];
-        ceil_i = sh_tk_i[k];
-    }
-
-    if (tid == 0) {
-        if (temp <= 1e-6f || top_k == 1) {
-            const int32_t tok = sh_tk_i[0];
-            out_tok[t] = tok;
-            if (mapped_out_tok != nullptr) { __threadfence_system(); mapped_out_tok[t] = tok; }
-            return;
-        }
-        const float inv_t = 1.0f / temp;
-        const float m0 = sh_tk_v[0];
-        float sum = 0.0f;
-        for (int k = 0; k < top_k; ++k) {
-            const float p = expf((sh_tk_v[k] - m0) * inv_t);
-            sh_tk_v[k] = p;
-            sum += p;
-        }
-        const float inv_sum = (sum > 0.0f) ? (1.0f / sum) : 1.0f;
-        const float p0 = sh_tk_v[0] * inv_sum;
-        const float p_thresh = min_p * p0;
-
-        float cum = 0.0f;
-        int keep = 1;
-        for (int k = 0; k < top_k; ++k) {
-            const float pk = sh_tk_v[k] * inv_sum;
-            if (k > 0 && pk < p_thresh) break;
-            sh_tk_v[k] = pk;
-            cum += pk;
-            keep = k + 1;
-            if (cum >= top_p) break;
-        }
-
-        const uint64_t pos_u = (pos_ids != nullptr) ? static_cast<uint64_t>(pos_ids[t]) : static_cast<uint64_t>(t);
-        const float u = fn_u01_from_hash(fn_splitmix64(sp->seed ^ (pos_u * 0x9E3779B97F4A7C15ULL))) * cum;
-        float acc = 0.0f;
-        int32_t chosen = sh_tk_i[keep - 1];
-        for (int k = 0; k < keep; ++k) {
-            acc += sh_tk_v[k];
-            if (u <= acc) { chosen = sh_tk_i[k]; break; }
-        }
-        out_tok[t] = chosen;
+    auto emit_out = [&](int32_t tok) {
+        out_tok[t] = tok;
         if (mapped_out_tok != nullptr) {
             __threadfence_system();
-            mapped_out_tok[t] = chosen;
+            mapped_out_tok[t] = tok;
+        }
+    };
+
+    if (V <= 0) {
+        if (tid == 0) emit_out(0);
+        return;
+    }
+
+    const SampleParamsDevice p = *sp;
+    const bool greedy = (p.temperature <= 0.0f || p.top_k <= 1);
+    const int  K      = greedy ? 1 : min(max(p.top_k, 1), kMaxTopK);
+    const int  eff_k  = min(K, V);
+
+    const bool  use_pen = (!greedy) && (d_use_pen != nullptr && *d_use_pen != 0 && token_counts != nullptr);
+    const float pres    = use_pen ? p.presence_penalty : 0.0f;
+    const float freq    = use_pen ? p.frequency_penalty : 0.0f;
+    const float rep     = use_pen ? p.repetition_penalty : 1.0f;
+    const bool  has_rep = use_pen && (rep > 0.0f && rep != 1.0f);
+    const bool  any_pen = use_pen && (has_rep || pres != 0.0f || freq != 0.0f);
+
+    const float* row = logits + static_cast<size_t>(t) * V;
+
+    auto eval_logit = [&](int32_t idx) -> float {
+        float v = __ldg(row + idx);
+        if (isnan(v)) return -3.402823466e+38f;
+        if (any_pen) {
+            const int32_t cnt = __ldg(token_counts + idx);
+            if (cnt > 0) {
+                if (has_rep) v = (v > 0.0f) ? (v / rep) : (v * rep);
+                v -= (pres + freq * static_cast<float>(cnt));
+            }
+        }
+        return (v < -3.402823466e+38f) ? -3.402823466e+38f : v;
+    };
+
+    __shared__ uint32_t sh_cand_k[256];
+    __shared__ float    sh_cand_v[256];
+    __shared__ int32_t  sh_cand_i[256];
+    __shared__ float    sh_probs[kMaxTopK];
+    __shared__ float    sh_gumbel_sc[kMaxTopK];
+    __shared__ int32_t  sh_cand_cnt;
+
+    // Pass 1: per-thread max across vocab (canonical tie-break: sortable key DESC, tok_id ASC)
+    float    bv = -3.402823466e+38f;
+    uint32_t bk = 0u;
+    int32_t  bi = 0x7fffffff;
+    for (int i = tid; i < V; i += 256) {
+        const float    v = eval_logit(i);
+        const uint32_t k = fn_f32_to_sortable(v);
+        if (bi == 0x7fffffff || k > bk || (k == bk && i < bi)) {
+            bv = v;
+            bk = k;
+            bi = i;
+        }
+    }
+
+    if (K == 1) {
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const uint32_t ok = __shfl_down_sync(0xffffffffu, bk, o);
+            const float    ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int32_t  oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (oi != 0x7fffffff && (bi == 0x7fffffff || ok > bk || (ok == bk && oi < bi))) {
+                bk = ok; bv = ov; bi = oi;
+            }
+        }
+        if (lane == 0) { sh_cand_k[warp] = bk; sh_cand_v[warp] = bv; sh_cand_i[warp] = bi; }
+        __syncthreads();
+        if (warp == 0) {
+            uint32_t wk = (lane < 8) ? sh_cand_k[lane] : 0u;
+            int32_t  wi = (lane < 8) ? sh_cand_i[lane] : 0x7fffffff;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                const uint32_t ok = __shfl_down_sync(0xffffffffu, wk, o);
+                const int32_t  oi = __shfl_down_sync(0xffffffffu, wi, o);
+                if (oi != 0x7fffffff && (wi == 0x7fffffff || ok > wk || (ok == wk && oi < wi))) {
+                    wk = ok; wi = oi;
+                }
+            }
+            if (lane == 0) emit_out((wi >= 0 && wi < V) ? wi : 0);
+        }
+        return;
+    }
+
+    // Sort 256 per-thread maxima descending to establish exact lower-bound threshold (tk, ti)
+    sh_cand_k[tid] = (bi != 0x7fffffff) ? bk : 0u;
+    sh_cand_v[tid] = bv;
+    sh_cand_i[tid] = bi;
+    __syncthreads();
+    fn_bitonic_sort_256_desc(sh_cand_k, sh_cand_v, sh_cand_i, tid);
+
+    if (V > 256) {
+        uint32_t tk = sh_cand_k[eff_k - 1];
+        int32_t  ti = sh_cand_i[eff_k - 1];
+        if (tid == 0) sh_cand_cnt = 0;
+        __syncthreads();
+
+        // Streaming exact Top-K refinement (chunk 192 + retained <= 64 -> always <= 256, 0 overflow!)
+        for (int b0 = 0; b0 < V; b0 += 192) {
+            if (tid < 192) {
+                const int32_t idx = b0 + tid;
+                if (idx < V) {
+                    const float    v = eval_logit(idx);
+                    const uint32_t k = fn_f32_to_sortable(v);
+                    if ((k > tk) || (k == tk && idx <= ti)) {
+                        const int pos = atomicAdd(&sh_cand_cnt, 1);
+                        sh_cand_k[pos] = k; sh_cand_v[pos] = v; sh_cand_i[pos] = idx;
+                    }
+                }
+            }
+            __syncthreads();
+            const int cur = sh_cand_cnt;
+            if (cur > 64 || (b0 + 192 >= V && cur > 0)) {
+                if (tid >= cur) {
+                    sh_cand_k[tid] = 0u;
+                    sh_cand_v[tid] = -3.402823466e+38f;
+                    sh_cand_i[tid] = 0x7fffffff;
+                }
+                __syncthreads();
+                fn_bitonic_sort_256_desc(sh_cand_k, sh_cand_v, sh_cand_i, tid);
+                if (cur >= eff_k) {
+                    tk = sh_cand_k[eff_k - 1];
+                    ti = sh_cand_i[eff_k - 1];
+                }
+                if (tid == 0) sh_cand_cnt = min(cur, eff_k);
+                __syncthreads();
+            }
+        }
+    }
+
+    // Parallel softmax weights + Philox4x32-10 Gumbel-max scores (exact parity with fn_batch_sample_stage2)
+    if (tid < K) {
+        const int32_t tok_id = sh_cand_i[tid];
+        if (tok_id >= 0 && tok_id < V) {
+            const float inv_t  = 1.0f / fmaxf(p.temperature, 1e-5f);
+            const float scaled = (sh_cand_v[tid] - sh_cand_v[0]) * inv_t;
+            sh_probs[tid] = expf(scaled);
+            const uint32_t abs_pos = (pos_ids != nullptr)
+                ? static_cast<uint32_t>(__ldg(pos_ids + t))
+                : static_cast<uint32_t>(t);
+            sh_gumbel_sc[tid] = scaled + fn_philox4x32_10_gumbel(p.seed, abs_pos, static_cast<uint32_t>(tok_id));
+        } else {
+            sh_probs[tid]     = 0.0f;
+            sh_gumbel_sc[tid] = -3.402823466e+38f;
+        }
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int n_valid = 0;
+        while (n_valid < K && sh_cand_i[n_valid] >= 0 && sh_cand_i[n_valid] < V) {
+            ++n_valid;
+        }
+        if (n_valid <= 0) {
+            emit_out(0);
+        } else if (n_valid == 1) {
+            emit_out(sh_cand_i[0]);
+        } else {
+            float sum_p = 0.0f;
+            for (int k = 0; k < n_valid; ++k) sum_p += sh_probs[k];
+
+            int keep = n_valid;
+            if (p.min_p > 0.0f) {
+                const float min_thresh = p.min_p * sh_probs[0];
+                int mk = 1;
+                for (int k = 1; k < keep; ++k) {
+                    if (sh_probs[k] >= min_thresh) mk = k + 1;
+                    else break;
+                }
+                keep = mk;
+            }
+            if (p.top_p > 0.0f && p.top_p < 1.0f) {
+                const float p_thresh = p.top_p * sum_p;
+                float cum = 0.0f;
+                int pk = 1;
+                for (int k = 0; k < keep; ++k) {
+                    if (k > 0 && cum >= p_thresh) break;
+                    cum += sh_probs[k];
+                    pk = k + 1;
+                }
+                keep = pk;
+            }
+
+            float   best_sc  = -3.402823466e+38f;
+            int32_t best_tok = sh_cand_i[0];
+            for (int k = 0; k < keep; ++k) {
+                const float sc = sh_gumbel_sc[k];
+                if (sc > best_sc || (sc == best_sc && sh_cand_i[k] < best_tok)) {
+                    best_sc  = sc;
+                    best_tok = sh_cand_i[k];
+                }
+            }
+            emit_out(best_tok);
         }
     }
 }
@@ -1908,6 +2087,47 @@ cudaError_t ple_ng3_generic(
     fn_ple_generic_conv_inject_kernel<__nv_bfloat16><<<(4 * H + 255) / 256, 256, 0, stream>>>(
         X_hc4, gated_buf, normed_buf, conv_w, conv_state, conv_snap, parent_idx, write_state, T, 4 * H);
     return cudaSuccess;
+}
+
+cudaError_t ple_ng3_pre_conv(
+    const uint16_t* raw_u16, const __half* head_bias, const __half* key_proj, const __half* value_proj,
+    const float* norm_key, const float* norm_query, const float* norm_conv,
+    const __nv_bfloat16* X_hc4, void* ws_void, float** out_gated_ptr, __half** out_normed_ptr,
+    int T, int H, float eps, cudaStream_t stream
+) {
+    uint8_t* ws = reinterpret_cast<uint8_t*>(ws_void);
+    const size_t emb_b  = fn_align256(static_cast<size_t>(T) * kernels::flash_next::kHiddenSize * sizeof(__half));
+    const size_t key_b  = fn_align256(static_cast<size_t>(T) * 4 * H * sizeof(__half));
+    const size_t val_b  = fn_align256(static_cast<size_t>(T) * H * sizeof(__half));
+    const size_t gate_b = fn_align256(static_cast<size_t>(T) * 4 * H * sizeof(float));
+    __half* emb_buf    = reinterpret_cast<__half*>(ws);
+    __half* key_buf    = reinterpret_cast<__half*>(ws + emb_b);
+    __half* val_buf    = reinterpret_cast<__half*>(ws + emb_b + key_b);
+    float*  gated_buf  = reinterpret_cast<float*>(ws + emb_b + key_b + val_b);
+    __half* normed_buf = reinterpret_cast<__half*>(ws + emb_b + key_b + val_b + gate_b);
+    if (out_gated_ptr != nullptr)  *out_gated_ptr  = gated_buf;
+    if (out_normed_ptr != nullptr) *out_normed_ptr = normed_buf;
+    if (T <= 0) return cudaSuccess;
+
+    cudaError_t err = kernels::flash_next::flash_next_ple_ng3_dequant<__half>(
+        raw_u16, head_bias, emb_buf, T, nullptr, stream);
+    if (err != cudaSuccess) return err;
+    err = kernels::flash_next::flash_next_ple_fp16_proj(emb_buf, key_proj, key_buf, T, 4 * H, stream);
+    if (err != cudaSuccess) return err;
+    err = kernels::flash_next::flash_next_ple_fp16_proj(emb_buf, value_proj, val_buf, T, H, stream);
+    if (err != cudaSuccess) return err;
+    if (H == kernels::flash_next::kHiddenSize) {
+        return kernels::flash_next::detail::launch_pdl(
+            dim3(static_cast<unsigned int>(T), kernels::flash_next::kHcStreams), dim3(320), 0, stream,
+            kernels::flash_next::detail::ple_gate_norm_kernel<__nv_bfloat16, float, false, false>,
+            const_cast<__nv_bfloat16*>(X_hc4), key_buf, val_buf,
+            norm_key, norm_query, norm_conv, gated_buf, normed_buf,
+            static_cast<const __half*>(nullptr), static_cast<__half*>(nullptr),
+            static_cast<__half*>(nullptr), false, T, eps);
+    }
+    fn_ple_generic_gate_norm_kernel<__nv_bfloat16><<<dim3(T, 4), 256, 0, stream>>>(
+        X_hc4, key_buf, val_buf, norm_key, norm_query, norm_conv, gated_buf, normed_buf, T, H, eps);
+    return cudaPeekAtLastError();
 }
 
 void ple_conv_commit(
@@ -2494,6 +2714,7 @@ struct PleStoreHandle {
     DirectNvmeAsyncPrefetcher prefetcher;
     bool                      prefetcher_running = false;
     std::vector<uint64_t>     row_ids_host;
+    std::vector<uint8_t>      fallback_staging;
 };
 
 PleStoreHandle* ple_store_create() {
@@ -2639,6 +2860,32 @@ void ple_store_prefetch_host_async_h2d(
     const PleNgramHistory ph{hist.prev1, hist.prev2};
     ple_ngram_row_ids_euclid(h->store.params(), toks, T, ph, h->row_ids_host.data());
     h->store.fetch_rows_async_h2d(h->row_ids_host.data(), T * 16, d_dst_u16, stream);
+}
+
+void ple_store_compute_euclid_row_ids(
+    const PleStoreHandle* h, const int32_t* tok_ids, int n_toks,
+    PleNgramHistoryPod hist, uint64_t* out_row_ids_16x
+) {
+    if (!h || !tok_ids || !out_row_ids_16x || n_toks <= 0) return;
+    const PleNgramHistory ph{hist.prev1, hist.prev2};
+    ple_ngram_row_ids_euclid(h->store.params(), tok_ids, n_toks, ph, out_row_ids_16x);
+}
+
+void ple_store_fetch_row_ids_async_h2d(
+    PleStoreHandle* h, const uint64_t* row_ids, int n_rows,
+    uint16_t* d_dst_u16, cudaStream_t stream
+) {
+    if (!h || !row_ids || !d_dst_u16 || n_rows <= 0) return;
+    if (h->store.uses_nvme_store()) {
+        h->store.fetch_rows_async_h2d(row_ids, n_rows, d_dst_u16, stream);
+        return;
+    }
+    const size_t total_bytes = static_cast<size_t>(n_rows) * h->store.row_bytes();
+    if (h->fallback_staging.size() < total_bytes) {
+        h->fallback_staging.resize(total_bytes);
+    }
+    h->store.fetch_rows(row_ids, n_rows, h->fallback_staging.data());
+    cudaMemcpyAsync(d_dst_u16, h->fallback_staging.data(), total_bytes, cudaMemcpyHostToDevice, stream);
 }
 
 } // namespace optc::fn_launch
