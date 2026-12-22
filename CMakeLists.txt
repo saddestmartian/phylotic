@@ -444,6 +444,12 @@ if(PHYLOTIC_BUILD_TESTS)
 
         phylotic_add_cpu_test(test_bayesian_spec_controller tests/test_bayesian_spec_controller.cpp inner core)
         phylotic_add_cpu_test(test_disk_kv_cache tests/test_disk_kv_cache.cpp inner core)
+
+        phylotic_add_cpu_test(test_batch_scheduler tests/test_batch_scheduler.cpp inner core)
+        target_link_libraries(test_batch_scheduler PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
     endif()
 
     if(_scope_core OR _scope_nano)
@@ -624,6 +630,7 @@ if(PHYLOTIC_BUILD_TESTS)
     if(_scope_core)
         phylotic_add_cuda_test(test_sampler_minp_z5 tests/test_sampler_minp_z5.cu outer core)
         phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)
+        phylotic_add_cuda_test(test_paged_kv_pool tests/test_paged_kv_pool.cu inner core)
     endif()
 
     # =========================================================================

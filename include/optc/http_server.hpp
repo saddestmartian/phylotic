@@ -24,8 +24,10 @@ using optc_sock_t = SOCKET;
 static inline void optc_close_sock(optc_sock_t s) { closesocket(s); }
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/sysinfo.h>
 #include <unistd.h>
@@ -39,6 +41,7 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -110,12 +113,97 @@ struct HostHardwareInfo {
     std::string driver_version;
 };
 
+struct ActiveModelLimits {
+    int         max_slots                    = 1;
+    int         effective_max_slots          = 1;
+    int         context_pool_tokens          = 0;
+    int         max_queue                    = 128;
+    int         queue_timeout_s              = 300;
+    std::string kv_floor                     = "off";
+    bool        supports_continuous_batching = false;
+};
+
 struct ActiveModelCapabilities {
-    bool supports_sam = true;
-    bool supports_drafter = true;
-    bool supports_k4v4 = true;
+    bool supports_sam      = true;
+    bool supports_drafter  = true;
+    bool supports_k4v4     = true;
     bool supports_thinking = true;
-    int max_ctx = 0;
+    int  max_ctx           = 0;
+    // Appended AFTER max_ctx with default initializer so aggregate init
+    // `ActiveModelCapabilities{true, true, true, true, 524288}` remains 100% valid!
+    ActiveModelLimits limits{};
+};
+
+enum class IngressRejectKind : uint8_t {
+    kNone             = 0,
+    kContextKvRoom400 = 1, // HTTP 400: prompt (+ kv_floor) exceeds empty shared context/KV pool
+    kQueueFull429     = 2, // HTTP 429: waiting queue >= --max-queue (Retry-After)
+    kQueueTimeout503  = 3, // HTTP 503: waited > --queue-timeout seconds in queue
+    kDraining503      = 4, // HTTP 503: hot-swap or shutdown draining
+    kCancelled499     = 5, // Client socket disconnected while queued/prefilling/streaming
+    kInternalError500 = 6, // Unexpected runtime error
+};
+
+// Per-request progress & cancellation state — eliminates global `live_prompt_n_`/`live_cache_n_`
+// race in Anthropic SSE `ensure_message_start()` under concurrent requests!
+struct RequestProgress {
+    std::atomic<int>  prompt_n{0};
+    std::atomic<int>  cache_n{0};
+    std::atomic<bool> prefill_noted{false};
+    std::atomic<bool> cancelled{false};
+};
+
+struct IngressSubmitOutcome {
+    IngressRejectKind reject       = IngressRejectKind::kNone;
+    int               http_status  = 200;
+    std::string       error_code;     // "context_kv_room" | "queue_full" | "queue_timeout" | "draining" | "cancelled" | "internal_error"
+    std::string       error_message;
+    int               retry_after_s = 0;
+    GenerateStats     stats;
+};
+
+struct BatchSlotTelemetry {
+    int         id       = 0;
+    std::string phase;     // "solo" | "queued" | "prefill" | "decode"
+    int         prompt_n = 0;
+    int         cache_n  = 0;
+    int         gen_n    = 0;
+    double      ttft_ms  = 0.0;
+    double      itl_ms   = 0.0;
+};
+
+struct BatchTelemetrySnapshot {
+    std::string batch_mode        = "solo"; // "idle" | "solo" | "batch" | "draining"
+    int         active_slots      = 0;
+    int         queued_requests   = 0;
+    int         max_slots         = 1;
+    int         max_queue         = 128;
+    int         kv_pages_used     = 0;
+    int         kv_pages_total    = 0;
+    int         kv_pages_committed = 0;
+    double      agg_decode_tps    = 0.0;
+    double      agg_prefill_tps   = 0.0;
+    int         spec_policy_b     = 1;
+    std::vector<BatchSlotTelemetry> slots;
+};
+
+// Called periodically while a request is waiting in the admission queue (`queue_pos >= 1`).
+// Returning false signals client disconnect and immediately cancels the queued request.
+using QueueHeartbeatCallback = std::function<bool(int queue_pos)>;
+
+class IBatchIngress {
+public:
+    virtual ~IBatchIngress() = default;
+
+    virtual IngressSubmitOutcome execute_request(
+        const GenerateRequest& req,
+        RequestProgress& progress,
+        TokenCallback on_piece,
+        QueueHeartbeatCallback on_queued_heartbeat) = 0;
+
+    virtual BatchTelemetrySnapshot telemetry_snapshot() const = 0;
+    virtual void begin_drain_and_wait() = 0;
+    virtual void end_drain() = 0;
 };
 
 struct ActiveModelMeta {
@@ -482,16 +570,134 @@ public:
         switch_status_cb_ = std::move(cb);
     }
 
-    // Drain barrier: acquire gen_mu_ to wait for any in-flight generation request to complete.
+    ~OptcHttpServer() {
+        stop();
+    }
+
+    void set_batch_ingress(IBatchIngress* ingress) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        batch_ingress_.store(ingress, std::memory_order_release);
+    }
+
+    // Non-blocking peer disconnect probe: WSAPoll (WS2_32.dll ONLY on Windows) / poll on POSIX.
+    // On Windows, WSAPoll sets POLLHUP on peer half-close (SD_SEND / TCP FIN) even while the
+    // client is still reading the HTTP response, so check strictly POLLERR | POLLNVAL on _WIN32
+    // (and POLLHUP | POLLERR | POLLNVAL on POSIX). For streaming clients, send_all() detects peer
+    // close immediately on write.
+    static bool is_socket_disconnected(optc_sock_t s) noexcept {
+        if (s == INVALID_SOCKET) return true;
+#ifdef _WIN32
+        WSAPOLLFD pfd{};
+        pfd.fd = s;
+        pfd.events = POLLRDNORM;
+        pfd.revents = 0;
+        const int pr = WSAPoll(&pfd, 1, 0);
+        if (pr < 0) return true;
+        return (pr > 0) && ((pfd.revents & (POLLERR | POLLNVAL)) != 0);
+#else
+        pollfd pfd{};
+        pfd.fd = s;
+        pfd.events = 0;
+        pfd.revents = 0;
+        const int pr = poll(&pfd, 1, 0);
+        if (pr < 0) return (errno != EINTR);
+        return (pr > 0) && ((pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0);
+#endif
+    }
+
+    // RAII drain guard for exception-safe hot-swap / shutdown draining.
+    struct GenDrainGuard {
+        OptcHttpServer* server = nullptr;
+        std::unique_lock<std::mutex> lock;
+        bool drained = false;
+
+        GenDrainGuard() = default;
+        GenDrainGuard(OptcHttpServer* srv, std::unique_lock<std::mutex> lk, bool did_drain)
+            : server(srv), lock(std::move(lk)), drained(did_drain) {}
+
+        GenDrainGuard(const GenDrainGuard&) = delete;
+        GenDrainGuard& operator=(const GenDrainGuard&) = delete;
+
+        GenDrainGuard(GenDrainGuard&& o) noexcept
+            : server(o.server), lock(std::move(o.lock)), drained(o.drained) {
+            o.server = nullptr;
+            o.drained = false;
+        }
+
+        GenDrainGuard& operator=(GenDrainGuard&& o) noexcept {
+            if (this != &o) {
+                unlock();
+                server = o.server;
+                lock = std::move(o.lock);
+                drained = o.drained;
+                o.server = nullptr;
+                o.drained = false;
+            }
+            return *this;
+        }
+
+        void unlock() {
+            if (drained && server) {
+                drained = false;
+                if (server->ingress_drained_.exchange(false, std::memory_order_acq_rel)) {
+                    if (IBatchIngress* ing = server->batch_ingress_.load(std::memory_order_acquire)) {
+                        ing->end_drain();
+                    }
+                }
+                server->drain_owned_by_guard_.store(false, std::memory_order_release);
+            }
+            if (lock.owns_lock()) {
+                lock.unlock();
+            }
+        }
+
+        ~GenDrainGuard() {
+            unlock();
+        }
+    };
+
+    // Drain barrier: acquire gen_mu_ and drain any active batch ingress slots.
+    // Note: callers with an IBatchIngress bound should prefer `acquire_drain_guard()` for
+    // RAII drain-ownership safety (guarantees `end_drain()` on unwind and prevents premature release).
     std::unique_lock<std::mutex> acquire_gen_lock() {
-        return std::unique_lock<std::mutex>(gen_mu_);
+        std::unique_lock<std::mutex> lk(gen_mu_);
+        if (IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire)) {
+            ing->begin_drain_and_wait();
+            ingress_drained_.store(true, std::memory_order_release);
+        }
+        return lk;
+    }
+
+    GenDrainGuard acquire_drain_guard() {
+        std::unique_lock<std::mutex> lk(gen_mu_);
+        bool did_drain = false;
+        if (IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire)) {
+            drain_owned_by_guard_.store(true, std::memory_order_release);
+            try {
+                ing->begin_drain_and_wait();
+            } catch (...) {
+                drain_owned_by_guard_.store(false, std::memory_order_release);
+                throw;
+            }
+            ingress_drained_.store(true, std::memory_order_release);
+            did_drain = true;
+        }
+        return GenDrainGuard(this, std::move(lk), did_drain);
     }
 
     void set_switching(bool active, std::string state = "idle", int progress = 0) {
         switching_.store(active, std::memory_order_release);
-        std::lock_guard<std::mutex> lk(meta_mu_);
-        switch_state_ = std::move(state);
-        switch_progress_ = progress;
+        {
+            std::lock_guard<std::mutex> lk(meta_mu_);
+            switch_state_ = std::move(state);
+            switch_progress_ = progress;
+        }
+        if (!active && !drain_owned_by_guard_.load(std::memory_order_acquire) &&
+            ingress_drained_.exchange(false, std::memory_order_acq_rel)) {
+            if (IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire)) {
+                ing->end_drain();
+            }
+        }
     }
 
     // Safely detach runner-owned telemetry callback before destroying the active IModelRunner!
@@ -582,7 +788,7 @@ public:
             listen_sock_ = INVALID_SOCKET;
             return false;
         }
-        if (listen(listen_sock_, 64) != 0) {
+        if (listen(listen_sock_, SOMAXCONN) != 0) {
             optc_close_sock(listen_sock_);
             listen_sock_ = INVALID_SOCKET;
             return false;
@@ -594,41 +800,102 @@ public:
         } else {
             bound_port_ = port;
         }
-        running_.store(true);
+        running_.store(true, std::memory_order_release);
         return true;
     }
 
     int bound_port() const { return bound_port_; }
 
+    static constexpr int kMaxConcurrentClients = 144;
+
     void serve_forever() {
-        while (running_.load()) {
+        optc_sock_t ls = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            ls = listen_sock_;
+        }
+        while (running_.load(std::memory_order_acquire)) {
             sockaddr_in cli{};
             socklen_t clen = sizeof(cli);
-            optc_sock_t client = accept(listen_sock_, reinterpret_cast<sockaddr*>(&cli), &clen);
+            optc_sock_t client = accept(ls, reinterpret_cast<sockaddr*>(&cli), &clen);
             if (client == INVALID_SOCKET) {
-                if (!running_.load()) break;
+                if (!running_.load(std::memory_order_acquire)) break;
                 continue;
             }
+            reap_finished_client_threads();
             // Disable Nagle's algorithm immediately to eliminate ~40-200ms Windows/POSIX
             // Nagle + Delayed-ACK spikes on small per-token SSE frames!
             int nodelay = 1;
             setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
                        reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-            // Handle each socket on a lightweight thread so GET / and GET /v1/telemetry
-            // stay sub-millisecond responsive during active streaming generation!
-            std::thread([this, client]() {
-                handle_client(client);
+
+            // Bounded client admission (cap at kMaxConcurrentClients = 144).
+            int prev_clients = active_clients_.load(std::memory_order_relaxed);
+            bool admitted = false;
+            while (prev_clients < kMaxConcurrentClients) {
+                if (active_clients_.compare_exchange_weak(
+                        prev_clients, prev_clients + 1,
+                        std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    admitted = true;
+                    break;
+                }
+            }
+            if (!admitted) {
+                send_json_retry(
+                    client, 503, "Service Unavailable",
+                    "{\"error\":{\"code\":\"server_busy\",\"message\":\"Maximum concurrent HTTP connections reached; retry shortly\"}}",
+                    1);
                 optc_close_sock(client);
-            }).detach();
+                continue;
+            }
+
+            // Track spawned client threads cleanly (no detached UAF on stop()).
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            if (!running_.load(std::memory_order_acquire)) {
+                active_clients_.fetch_sub(1, std::memory_order_acq_rel);
+                optc_close_sock(client);
+                break;
+            }
+            auto slot = std::make_unique<ClientThreadSlot>();
+            ClientThreadSlot* raw_slot = slot.get();
+            slot->thr = std::thread([this, client, raw_slot]() {
+                struct ClientSlotGuard {
+                    OptcHttpServer* self;
+                    optc_sock_t sock;
+                    ClientThreadSlot* s;
+                    ~ClientSlotGuard() {
+                        optc_close_sock(sock);
+                        self->active_clients_.fetch_sub(1, std::memory_order_acq_rel);
+                        s->finished.store(true, std::memory_order_release);
+                    }
+                } guard{this, client, raw_slot};
+                try {
+                    handle_client(client);
+                } catch (...) {
+                }
+            });
+            client_threads_.push_back(std::move(slot));
         }
+        join_all_client_threads();
     }
 
     void stop() {
-        running_.store(false);
-        if (listen_sock_ != INVALID_SOCKET) {
-            optc_close_sock(listen_sock_);
+        optc_sock_t ls = INVALID_SOCKET;
+        {
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            running_.store(false, std::memory_order_release);
+            ls = listen_sock_;
             listen_sock_ = INVALID_SOCKET;
         }
+        if (ls != INVALID_SOCKET) {
+#ifdef _WIN32
+            shutdown(ls, SD_BOTH);
+#else
+            shutdown(ls, SHUT_RDWR);
+#endif
+            optc_close_sock(ls);
+        }
+        join_all_client_threads();
     }
 
     static constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB DoS cap
@@ -890,6 +1157,16 @@ private:
     optc_sock_t listen_sock_ = INVALID_SOCKET;
     int bound_port_ = 0;
     std::atomic<bool> running_{false};
+    std::atomic<IBatchIngress*> batch_ingress_{nullptr};
+    std::atomic<bool> ingress_drained_{false};
+    std::atomic<bool> drain_owned_by_guard_{false};
+    std::atomic<int> active_clients_{0};
+    struct ClientThreadSlot {
+        std::thread thr;
+        std::atomic<bool> finished{false};
+    };
+    std::mutex client_threads_mu_;
+    std::vector<std::unique_ptr<ClientThreadSlot>> client_threads_;
     std::mutex gen_mu_;
     std::mutex status_mu_;
     std::string last_timings_json_ = "{}";
@@ -902,6 +1179,7 @@ private:
 
     // Live mid-generation & rolling session telemetry (zero GPU sync overhead)
     std::atomic<bool> active_gen_{false};
+    std::atomic<int> active_gen_count_{0};
     std::atomic<bool> live_exact_tokens_{false};
     std::atomic<int64_t> live_tokens_{0};
     std::atomic<int64_t> live_start_us_{0};
@@ -947,6 +1225,113 @@ private:
     static int64_t now_us() {
         return std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void reap_finished_client_threads() {
+        std::vector<std::unique_ptr<ClientThreadSlot>> done;
+        {
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            size_t write_idx = 0;
+            for (size_t i = 0; i < client_threads_.size(); ++i) {
+                if (client_threads_[i] && client_threads_[i]->finished.load(std::memory_order_acquire)) {
+                    done.push_back(std::move(client_threads_[i]));
+                } else {
+                    if (write_idx != i) {
+                        client_threads_[write_idx] = std::move(client_threads_[i]);
+                    }
+                    ++write_idx;
+                }
+            }
+            client_threads_.resize(write_idx);
+        }
+        for (auto& slot : done) {
+            if (slot && slot->thr.joinable()) {
+                slot->thr.join();
+            }
+        }
+    }
+
+    void join_all_client_threads() {
+        std::vector<std::unique_ptr<ClientThreadSlot>> pending;
+        {
+            std::lock_guard<std::mutex> lk(client_threads_mu_);
+            pending.swap(client_threads_);
+        }
+        for (auto& slot : pending) {
+            if (slot && slot->thr.joinable()) {
+                slot->thr.join();
+            }
+        }
+    }
+
+    IngressSubmitOutcome run_gen_ingress(
+        IBatchIngress* ing,
+        const GenerateRequest& req,
+        RequestProgress& progress,
+        TokenCallback on_piece,
+        QueueHeartbeatCallback on_heartbeat)
+    {
+        const int prev = active_gen_count_.fetch_add(1, std::memory_order_acq_rel);
+        if (prev == 0) {
+            live_exact_tokens_.store(false, std::memory_order_relaxed);
+            live_tokens_.store(0, std::memory_order_relaxed);
+            live_start_us_.store(0, std::memory_order_relaxed);
+            live_prompt_n_.store(0, std::memory_order_relaxed);
+            live_cache_n_.store(0, std::memory_order_relaxed);
+            active_gen_.store(true, std::memory_order_release);
+        }
+        struct ActiveGenScope {
+            OptcHttpServer* self;
+            ~ActiveGenScope() {
+                if (self->active_gen_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    self->active_gen_.store(false, std::memory_order_release);
+                }
+            }
+        } scope{this};
+
+        IngressSubmitOutcome out = ing->execute_request(
+            req,
+            progress,
+            [&](const std::string& piece) -> bool {
+                int64_t expected = 0;
+                live_start_us_.compare_exchange_strong(expected, now_us(), std::memory_order_relaxed);
+                if (!live_exact_tokens_.load(std::memory_order_relaxed)) {
+                    live_tokens_.fetch_add(1, std::memory_order_relaxed);
+                }
+                return on_piece(piece);
+            },
+            std::move(on_heartbeat));
+
+        if (out.reject == IngressRejectKind::kNone) {
+            record_completed(out.stats);
+        }
+        return out;
+    }
+
+    static std::string format_capabilities_json(const ActiveModelCapabilities& caps) {
+        std::ostringstream cap;
+        cap << "{\"supports_sam\":" << (caps.supports_sam ? "true" : "false")
+            << ",\"supports_drafter\":" << (caps.supports_drafter ? "true" : "false")
+            << ",\"supports_k4v4\":" << (caps.supports_k4v4 ? "true" : "false")
+            << ",\"supports_thinking\":" << (caps.supports_thinking ? "true" : "false")
+            << ",\"max_ctx\":" << caps.max_ctx
+            << ",\"limits\":{"
+            << "\"max_slots\":" << caps.limits.max_slots
+            << ",\"effective_max_slots\":" << caps.limits.effective_max_slots
+            << ",\"context_pool_tokens\":" << caps.limits.context_pool_tokens
+            << ",\"max_queue\":" << caps.limits.max_queue
+            << ",\"queue_timeout_s\":" << caps.limits.queue_timeout_s
+            << ",\"kv_floor\":\"" << json_escape(caps.limits.kv_floor) << "\""
+            << ",\"supports_continuous_batching\":" << (caps.limits.supports_continuous_batching ? "true" : "false")
+            << "}}";
+        return cap.str();
+    }
+
+    static std::string format_ingress_error_json(const IngressSubmitOutcome& out) {
+        const std::string code = out.error_code.empty() ? "internal_error" : out.error_code;
+        const std::string msg  = out.error_message.empty() ? code : out.error_message;
+        return "{\"error\":{\"code\":\"" + json_escape(code) +
+               "\",\"message\":\"" + json_escape(msg) + "\"}}";
     }
 
     GenerateStats run_gen_tracked(const GenerateRequest& req, TokenCallback cb) {
@@ -1173,18 +1558,28 @@ private:
         if (am.capabilities.max_ctx > 0) {
             add_raw("max_ctx", std::to_string(am.capabilities.max_ctx));
         }
-        {
-            std::ostringstream cap;
-            cap << "{\"supports_sam\":" << (am.capabilities.supports_sam ? "true" : "false")
-                << ",\"supports_drafter\":" << (am.capabilities.supports_drafter ? "true" : "false")
-                << ",\"supports_k4v4\":" << (am.capabilities.supports_k4v4 ? "true" : "false")
-                << ",\"supports_thinking\":" << (am.capabilities.supports_thinking ? "true" : "false")
-                << ",\"max_ctx\":" << am.capabilities.max_ctx << "}";
-            add_raw("capabilities", cap.str());
-        }
+        add_raw("capabilities", format_capabilities_json(am.capabilities));
         add_raw("switching", is_switching ? "true" : "false");
         add_str("switch_state", sw_state);
         add_raw("switch_progress", std::to_string(sw_prog));
+
+        BatchTelemetrySnapshot bsnap;
+        if (IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire)) {
+            bsnap = ing->telemetry_snapshot();
+        } else {
+            bsnap.batch_mode = is_switching ? "draining" : (is_active ? "solo" : "idle");
+            bsnap.active_slots = is_active ? 1 : 0;
+            bsnap.queued_requests = 0;
+            bsnap.max_slots = (am.capabilities.limits.effective_max_slots > 0)
+                ? am.capabilities.limits.effective_max_slots : 1;
+            bsnap.max_queue = am.capabilities.limits.max_queue;
+            bsnap.kv_pages_used = 0;
+            bsnap.kv_pages_total = 0;
+            bsnap.kv_pages_committed = 0;
+            bsnap.agg_decode_tps = live_tps;
+            bsnap.agg_prefill_tps = 0.0;
+            bsnap.spec_policy_b = 1;
+        }
 
         std::ostringstream oss;
         oss << "{";
@@ -1223,7 +1618,39 @@ private:
                 h.dmtp_rounds, h.sam_rounds, h.t1_tail_rounds);
             oss << b;
         }
-        oss << "]}";
+        oss << "]";
+        auto append_batch_field = [&](const char* key, const std::string& raw_val) {
+            if (seen_keys.insert(key).second) {
+                oss << ",\"" << key << "\":" << raw_val;
+            }
+        };
+        append_batch_field("batch_mode", "\"" + json_escape(bsnap.batch_mode) + "\"");
+        append_batch_field("active_slots", std::to_string(bsnap.active_slots));
+        append_batch_field("queued_requests", std::to_string(bsnap.queued_requests));
+        append_batch_field("max_slots", std::to_string(bsnap.max_slots));
+        append_batch_field("kv_pages_used", std::to_string(bsnap.kv_pages_used));
+        append_batch_field("kv_pages_total", std::to_string(bsnap.kv_pages_total));
+        append_batch_field("kv_pages_committed", std::to_string(bsnap.kv_pages_committed));
+        append_batch_field("agg_decode_tps", fmt_fixed(bsnap.agg_decode_tps, 2));
+        append_batch_field("agg_prefill_tps", fmt_fixed(bsnap.agg_prefill_tps, 2));
+        append_batch_field("spec_policy_b", std::to_string(bsnap.spec_policy_b));
+        if (seen_keys.insert("slots").second) {
+            oss << ",\"slots\":[";
+            for (size_t i = 0; i < bsnap.slots.size(); ++i) {
+                const auto& sl = bsnap.slots[i];
+                if (i > 0) oss << ",";
+                oss << "{\"id\":" << sl.id
+                    << ",\"phase\":\"" << json_escape(sl.phase) << "\""
+                    << ",\"prompt_n\":" << sl.prompt_n
+                    << ",\"cache_n\":" << sl.cache_n
+                    << ",\"gen_n\":" << sl.gen_n
+                    << ",\"ttft_ms\":" << fmt_fixed(sl.ttft_ms, 2)
+                    << ",\"itl_ms\":" << fmt_fixed(sl.itl_ms, 2)
+                    << "}";
+            }
+            oss << "]";
+        }
+        oss << "}";
         return oss.str();
     }
 
@@ -1255,8 +1682,13 @@ private:
 
     static bool send_all(optc_sock_t s, const std::string& data) {
         size_t sent = 0;
+#ifdef MSG_NOSIGNAL
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
         while (sent < data.size()) {
-            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
             if (n <= 0) return false;
             sent += static_cast<size_t>(n);
         }
@@ -1268,6 +1700,20 @@ private:
         oss << "HTTP/1.1 " << code << " " << status << "\r\n"
             << "Content-Type: application/json\r\n"
             << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n\r\n"
+            << body;
+        send_all(s, oss.str());
+    }
+
+    static void send_json_retry(optc_sock_t s, int code, const std::string& status,
+                                const std::string& body, int retry_after_s) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+            << "Content-Type: application/json\r\n";
+        if (retry_after_s > 0) {
+            oss << "Retry-After: " << retry_after_s << "\r\n";
+        }
+        oss << "Content-Length: " << body.size() << "\r\n"
             << "Connection: close\r\n\r\n"
             << body;
         send_all(s, oss.str());
@@ -1308,6 +1754,7 @@ private:
             case 400: return "Bad Request";
             case 404: return "Not Found";
             case 409: return "Conflict";
+            case 429: return "Too Many Requests";
             case 501: return "Not Implemented";
             case 503: return "Service Unavailable";
             default:  return "Internal Server Error";
@@ -1547,17 +1994,22 @@ private:
         }
         if (req_line.rfind("GET /v1/models", 0) == 0) {
             std::string esc_mid;
+            ActiveModelCapabilities caps;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 esc_mid = escaped_model_id_;
+                caps = active_meta_.capabilities;
             }
             send_json(s, 200, "OK",
-                "{\"object\":\"list\",\"data\":[{\"id\":\"" + esc_mid + "\",\"object\":\"model\",\"owned_by\":\"phylotic\"}]}");
+                "{\"object\":\"list\",\"data\":[{\"id\":\"" + esc_mid +
+                "\",\"object\":\"model\",\"owned_by\":\"phylotic\",\"capabilities\":" +
+                format_capabilities_json(caps) + "}]}");
             return;
         }
         if (req_line.rfind("POST /v1/chat/completions", 0) == 0) {
             if (switching_.load(std::memory_order_acquire)) {
-                send_json(s, 503, "Service Unavailable", "{\"error\":\"Model switch in progress; retry once ready\"}");
+                send_json_retry(s, 503, "Service Unavailable",
+                                "{\"error\":\"Model switch in progress; retry once ready\"}", 2);
                 return;
             }
             std::string cur_model_id, cur_esc_model_id;
@@ -1573,11 +2025,20 @@ private:
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
                 return;
             }
+            RequestProgress progress;
+            IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire);
             bool sse_started = false;
+            auto ensure_sse_started = [&]() -> bool {
+                if (sse_started) return true;
+                if (!send_sse_headers(s)) {
+                    progress.cancelled.store(true, std::memory_order_release);
+                    return false;
+                }
+                sse_started = true;
+                return true;
+            };
             try {
                 if (req.stream) {
-                    if (!send_sse_headers(s)) return;
-                    sse_started = true;
                     const std::string sse_chunk_prefix =
                         "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
                         cur_esc_model_id + "\",\"choices\":[{\"index\":0,\"delta\":{\"";
@@ -1585,6 +2046,7 @@ private:
                     sse_buf.reserve(sse_chunk_prefix.size() + 128);
                     auto emit_delta_field = [&](const char* field, const std::string& txt) -> bool {
                         if (txt.empty()) return true;
+                        if (!ensure_sse_started()) return false;
                         const std::string esc_txt = json_escape(txt);
                         const size_t flen = std::strlen(field);
                         sse_buf.clear();
@@ -1594,7 +2056,11 @@ private:
                         sse_buf.append("\":\"", 3);
                         sse_buf.append(esc_txt);
                         sse_buf.append("\"},\"finish_reason\":null}]}\n\n", 28);
-                        return send_all(s, sse_buf);
+                        if (!send_all(s, sse_buf)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
                     };
                     auto emit_thinking = [&](const std::string& txt) -> bool {
                         return emit_delta_field("reasoning_content", txt);
@@ -1605,9 +2071,46 @@ private:
                     auto on_think_end = []() -> bool { return true; };
 
                     detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
-                    auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool {
-                        return splitter.push(piece, emit_thinking, on_think_end, emit_content);
-                    });
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        if (!ensure_sse_started()) return false;
+                        if (!splitter.push(piece, emit_thinking, on_think_end, emit_content)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int pos) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        if (!ensure_sse_started()) return false;
+                        const std::string hb = ": queued pos=" + std::to_string(pos) + "\n\n";
+                        if (!send_all(s, hb) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            const std::string err_json = format_ingress_error_json(out);
+                            if (!sse_started) send_json_retry(s, code, http_status_text(code), err_json, out.retry_after_s);
+                            else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    if (!ensure_sse_started()) return;
 
                     std::string final_finish = st.finish_reason;
                     std::vector<ToolCallSpec> calls;
@@ -1636,7 +2139,43 @@ private:
                     send_all(s, fin.str());
                 } else {
                     std::string full;
-                    auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool { full += piece; return true; });
+                    int64_t last_probe_us = now_us();
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        const int64_t t_now = now_us();
+                        if ((t_now - last_probe_us) >= 50000) {
+                            last_probe_us = t_now;
+                            if (is_socket_disconnected(s)) {
+                                progress.cancelled.store(true, std::memory_order_release);
+                                return false;
+                            }
+                        }
+                        full += piece;
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int /*pos*/) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            send_json_retry(s, code, http_status_text(code), format_ingress_error_json(out), out.retry_after_s);
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+
                     const std::string timings_json = format_timings_json(st);
                     auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
                     std::string final_finish = split.tool_calls.empty() ? st.finish_reason : "tool_calls";
@@ -1680,7 +2219,8 @@ private:
         }
         if (req_line.rfind("POST /v1/messages", 0) == 0) {
             if (switching_.load(std::memory_order_acquire)) {
-                send_json(s, 503, "Service Unavailable", "{\"error\":\"Model switch in progress; retry once ready\"}");
+                send_json_retry(s, 503, "Service Unavailable",
+                                "{\"error\":\"Model switch in progress; retry once ready\"}", 2);
                 return;
             }
             // Native Anthropic Messages API (Claude Code compatible: thinking + text + tool_use SSE & JSON!)
@@ -1697,18 +2237,44 @@ private:
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
                 return;
             }
+            RequestProgress progress;
+            IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire);
             bool sse_started = false;
+            auto ensure_sse_started = [&]() -> bool {
+                if (sse_started) return true;
+                if (!send_sse_headers(s)) {
+                    progress.cancelled.store(true, std::memory_order_release);
+                    return false;
+                }
+                sse_started = true;
+                return true;
+            };
             try {
                 if (req.stream) {
-                    if (!send_sse_headers(s)) return;
-                    sse_started = true;
                     bool sent_msg_start = false;
                     int next_block_idx = 0;
                     int open_block_idx = -1;
                     int open_block_kind = 0; // 0=none, 1=thinking, 2=text
 
+                    auto resolve_live_prompt_cache = [&]() -> std::pair<int, int> {
+                        if (progress.prefill_noted.load(std::memory_order_acquire)) {
+                            return {
+                                progress.prompt_n.load(std::memory_order_acquire),
+                                progress.cache_n.load(std::memory_order_acquire)
+                            };
+                        }
+                        if (ing == nullptr) {
+                            return {
+                                live_prompt_n_.load(std::memory_order_relaxed),
+                                live_cache_n_.load(std::memory_order_relaxed)
+                            };
+                        }
+                        return {0, 0};
+                    };
+
                     auto ensure_message_start = [&](int prompt_n, int cache_n) -> bool {
                         if (sent_msg_start) return true;
+                        if (!ensure_sse_started()) return false;
                         sent_msg_start = true;
                         const int uncached_in = (std::max)(0, prompt_n - cache_n);
                         std::ostringstream ms;
@@ -1717,7 +2283,11 @@ private:
                            << "\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":"
                            << uncached_in << ",\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":"
                            << cache_n << ",\"output_tokens\":0}}}\n\n";
-                        return send_all(s, ms.str());
+                        if (!send_all(s, ms.str())) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
                     };
                     auto close_open_block = [&]() -> bool {
                         if (open_block_idx < 0) return true;
@@ -1725,21 +2295,28 @@ private:
                             std::to_string(open_block_idx) + "}\n\n";
                         open_block_idx = -1;
                         open_block_kind = 0;
-                        return send_all(s, ev);
+                        if (!send_all(s, ev)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
                     };
                     std::string anth_ev_buf;
                     anth_ev_buf.reserve(256);
                     auto emit_thinking = [&](const std::string& txt) -> bool {
                         if (txt.empty()) return true;
-                        if (!ensure_message_start(live_prompt_n_.load(std::memory_order_relaxed),
-                                                  live_cache_n_.load(std::memory_order_relaxed))) return false;
+                        const auto pc = resolve_live_prompt_cache();
+                        if (!ensure_message_start(pc.first, pc.second)) return false;
                         if (open_block_kind != 1) {
                             if (!close_open_block()) return false;
                             open_block_idx = next_block_idx++;
                             open_block_kind = 1;
                             std::string st_ev = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
                                 std::to_string(open_block_idx) + ",\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
-                            if (!send_all(s, st_ev)) return false;
+                            if (!send_all(s, st_ev)) {
+                                progress.cancelled.store(true, std::memory_order_release);
+                                return false;
+                            }
                         }
                         const std::string esc_txt = json_escape(txt);
                         const std::string idx_s = std::to_string(open_block_idx);
@@ -1750,19 +2327,26 @@ private:
                         anth_ev_buf.append(",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"");
                         anth_ev_buf.append(esc_txt);
                         anth_ev_buf.append("\"}}\n\n");
-                        return send_all(s, anth_ev_buf);
+                        if (!send_all(s, anth_ev_buf)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
                     };
                     auto emit_text = [&](const std::string& txt) -> bool {
                         if (txt.empty()) return true;
-                        if (!ensure_message_start(live_prompt_n_.load(std::memory_order_relaxed),
-                                                  live_cache_n_.load(std::memory_order_relaxed))) return false;
+                        const auto pc = resolve_live_prompt_cache();
+                        if (!ensure_message_start(pc.first, pc.second)) return false;
                         if (open_block_kind != 2) {
                             if (!close_open_block()) return false;
                             open_block_idx = next_block_idx++;
                             open_block_kind = 2;
                             std::string st_ev = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":" +
                                 std::to_string(open_block_idx) + ",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
-                            if (!send_all(s, st_ev)) return false;
+                            if (!send_all(s, st_ev)) {
+                                progress.cancelled.store(true, std::memory_order_release);
+                                return false;
+                            }
                         }
                         const std::string esc_txt = json_escape(txt);
                         const std::string idx_s = std::to_string(open_block_idx);
@@ -1773,16 +2357,62 @@ private:
                         anth_ev_buf.append(",\"delta\":{\"type\":\"text_delta\",\"text\":\"");
                         anth_ev_buf.append(esc_txt);
                         anth_ev_buf.append("\"}}\n\n");
-                        return send_all(s, anth_ev_buf);
+                        if (!send_all(s, anth_ev_buf)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
                     };
                     auto on_think_end = [&]() -> bool {
                         return (open_block_kind == 1) ? close_open_block() : true;
                     };
 
                     detail::StreamTagSplitter splitter(*tmpl, req.enable_thinking);
-                    auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool {
-                        return splitter.push(piece, emit_thinking, on_think_end, emit_text);
-                    });
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        if (!ensure_sse_started()) return false;
+                        if (!splitter.push(piece, emit_thinking, on_think_end, emit_text)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int pos) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        if (!ensure_sse_started()) return false;
+                        const std::string hb = ": queued pos=" + std::to_string(pos) + "\n\n";
+                        if (!send_all(s, hb) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            if (!sse_started) {
+                                send_json_retry(s, code, http_status_text(code), format_ingress_error_json(out), out.retry_after_s);
+                            } else {
+                                const std::string ec = out.error_code.empty() ? "internal_error" : out.error_code;
+                                const std::string em = out.error_message.empty() ? ec : out.error_message;
+                                send_all(s, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" +
+                                         json_escape(ec) + "\",\"message\":\"" + json_escape(em) + "\"}}\n\n");
+                            }
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    if (!ensure_sse_started()) return;
 
                     ensure_message_start(st.prompt_tokens, st.cache_n);
                     std::string stop_reason = (st.finish_reason == "length") ? "max_tokens" : "end_turn";
@@ -1818,7 +2448,43 @@ private:
                     send_all(s, end.str());
                 } else {
                     std::string full;
-                    auto st = run_gen_tracked(req, [&](const std::string& piece) -> bool { full += piece; return true; });
+                    int64_t last_probe_us = now_us();
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        const int64_t t_now = now_us();
+                        if ((t_now - last_probe_us) >= 50000) {
+                            last_probe_us = t_now;
+                            if (is_socket_disconnected(s)) {
+                                progress.cancelled.store(true, std::memory_order_release);
+                                return false;
+                            }
+                        }
+                        full += piece;
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int /*pos*/) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            send_json_retry(s, code, http_status_text(code), format_ingress_error_json(out), out.retry_after_s);
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+
                     auto split = detail::split_non_stream_output(*tmpl, req.enable_thinking, full, st.finish_reason);
                     std::string stop_reason = !split.tool_calls.empty()
                         ? "tool_use"

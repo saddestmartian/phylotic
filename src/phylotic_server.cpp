@@ -12,6 +12,7 @@
 //                   [--tokenizer <tokenizer.json>] --host 127.0.0.1 --port 8099
 //   phylotic-server --smoke-self-test [--model <mini_m8.jane>] [--drafter <drafter.jane>] [--sam] --tokenizer <tokenizer.json>
 
+#include "optc/batch_scheduler.hpp"
 #include "optc/chat_template.hpp"
 #include "optc/container.hpp"
 #include "optc/http_server.hpp"
@@ -35,6 +36,12 @@ int cudaDriverGetVersion(int* driverVersion);
 int cudaMemGetInfo(size_t* free, size_t* total);
 int cudaDeviceSynchronize(void);
 }
+#endif
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -93,6 +100,16 @@ std::string ascii_lower_str(std::string s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     return s;
+}
+
+bool parse_strict_int(const char* raw, int& out) noexcept {
+    if (!raw || *raw == '\0') return false;
+    char* end = nullptr;
+    const long v = std::strtol(raw, &end, 10);
+    if (end == raw || *end != '\0') return false;
+    if (v < -2147483647L || v > 2147483647L) return false;
+    out = static_cast<int>(v);
+    return true;
 }
 
 std::string normalize_preset_name(const std::string& raw) {
@@ -679,8 +696,18 @@ static void print_cli_usage(const char* prog) {
         "  --tokenizer <path.json>        Tokenizer JSON (tokenizer.json / tekken.json)\n"
         "  --host <addr>                  Bind address (default: 127.0.0.1)\n"
         "  --port <port>                  Bind port (default: 8099)\n"
-        "  --max-ctx <tokens>             Override maximum context length\n"
+        "  --max-ctx, --ctx <tokens>      Override maximum context length / shared KV pool cap\n"
         "  --prefill-chunk <tokens>       Override prefill chunk size\n"
+        "\n"
+        "Continuous Batching & Admission:\n"
+        "  --max-slots <auto|1..64>       Maximum concurrent slots (alias: --max-concurrency, default: auto)\n"
+        "  --kv-floor <off|N|full>        Per-slot reserved decode headroom policy (default: off)\n"
+        "  --max-queue <N>                Maximum waiting queue depth before HTTP 429 (1..4096, default: 128)\n"
+        "  --queue-timeout <sec>          Queue wait timeout before HTTP 503 (0..3600, default: 300; 0 = no timeout)\n"
+        "  --check-request                Dry-run admission check (prints JSON report, exits 0=ok / 2=rejected)\n"
+        "  --check-prompt <N>             Prompt tokens for --check-request dry-run\n"
+        "  --check-max-tokens <N>         Max generation tokens for --check-request dry-run\n"
+        "  --check-slots <C>              Simulated concurrent slots for --check-request dry-run\n"
         "\n"
         "KV Cache Options:\n"
         "  --kv-mode <bf16|k8v8|k4v4|nvfp4>\n"
@@ -818,7 +845,108 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--tokenizer") == 0 && i + 1 < argc) { cfg.tok_path = argv[++i]; cfg.tok_path_explicit = true; }
         else if (std::strcmp(argv[i], "--host") == 0 && i + 1 < argc) cfg.host = argv[++i];
         else if (std::strcmp(argv[i], "--port") == 0 && i + 1 < argc) cfg.port = std::atoi(argv[++i]);
-        else if (std::strcmp(argv[i], "--max-ctx") == 0 && i + 1 < argc) { cfg.max_ctx_override = std::atoi(argv[++i]); opts.explicit_max_ctx = true; }
+        else if ((std::strcmp(argv[i], "--max-ctx") == 0 || std::strcmp(argv[i], "--ctx") == 0) && i + 1 < argc) {
+            cfg.max_ctx_override = std::atoi(argv[++i]);
+            opts.explicit_max_ctx = true;
+        }
+        else if (std::strcmp(argv[i], "--max-slots") == 0 || std::strcmp(argv[i], "--max-concurrency") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: %s requires a value (auto|1..%d)\n", argv[i], kMaxBatchSlots);
+                return false;
+            }
+            const std::string raw = ascii_lower_str(argv[++i]);
+            if (raw == "auto") {
+                cfg.max_slots = 0;
+                cfg.max_slots_explicit = false;
+            } else {
+                int v = 0;
+                if (!parse_strict_int(raw.c_str(), v) || v < 1 || v > kMaxBatchSlots) {
+                    fprintf(stderr, "[OPTC-SERVER] Invalid --max-slots '%s' (expected auto or integer in 1..%d)\n",
+                            raw.c_str(), kMaxBatchSlots);
+                    return false;
+                }
+                cfg.max_slots = v;
+                cfg.max_slots_explicit = true;
+            }
+        }
+        else if (std::strcmp(argv[i], "--kv-floor") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --kv-floor requires a value (off|<N>|full)\n");
+                return false;
+            }
+            const std::string raw = argv[++i];
+            KvFloorPolicy pol;
+            if (!KvFloorPolicy::parse(raw, pol)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --kv-floor '%s' (expected off, full, or positive token count)\n",
+                        raw.c_str());
+                return false;
+            }
+            cfg.kv_floor_mode = pol.to_string();
+        }
+        else if (std::strcmp(argv[i], "--max-queue") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --max-queue requires an integer in 1..4096\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 1 || v > 4096) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --max-queue '%s' (expected integer in 1..4096)\n", argv[i]);
+                return false;
+            }
+            cfg.max_queue_depth = v;
+        }
+        else if (std::strcmp(argv[i], "--queue-timeout") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --queue-timeout requires an integer in 0..3600\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 0 || v > 3600) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --queue-timeout '%s' (expected integer in 0..3600)\n", argv[i]);
+                return false;
+            }
+            cfg.queue_timeout_s = v;
+        }
+        else if (std::strcmp(argv[i], "--check-request") == 0) {
+            cfg.check_request_only = true;
+        }
+        else if (std::strcmp(argv[i], "--check-prompt") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --check-prompt requires a non-negative integer\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 0) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --check-prompt '%s' (expected non-negative integer)\n", argv[i]);
+                return false;
+            }
+            cfg.check_request_prompt = v;
+        }
+        else if (std::strcmp(argv[i], "--check-max-tokens") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --check-max-tokens requires a non-negative integer\n");
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 0) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --check-max-tokens '%s' (expected non-negative integer)\n", argv[i]);
+                return false;
+            }
+            cfg.check_request_max_gen = v;
+        }
+        else if (std::strcmp(argv[i], "--check-slots") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --check-slots requires an integer in 1..%d\n", kMaxBatchSlots);
+                return false;
+            }
+            int v = 0;
+            if (!parse_strict_int(argv[++i], v) || v < 1 || v > kMaxBatchSlots) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --check-slots '%s' (expected integer in 1..%d)\n",
+                        argv[i], kMaxBatchSlots);
+                return false;
+            }
+            cfg.check_request_slots = v;
+        }
         else if (std::strcmp(argv[i], "--vram-mb") == 0 && i + 1 < argc) cfg.vram_mb_override = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--prefill-chunk") == 0 && i + 1 < argc) { cfg.prefill_chunk_override = std::atoi(argv[++i]); opts.explicit_prefill_chunk = true; }
         else if (std::strcmp(argv[i], "--temperature") == 0 && i + 1 < argc) {
@@ -937,11 +1065,12 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
                     if (!opts.explicit_max_ctx && m.default_max_ctx > 0) {
                         cfg.max_ctx_override = m.default_max_ctx;
                     }
-                    printf("[OPTC-SERVER] Preset '%s' resolved -> %s (drafter=%s, ple=%s, max_ctx=%d)\n",
-                           opts.model_preset.c_str(), m.filename.c_str(),
-                           m.drafter_file.empty() ? "none" : m.drafter_file.c_str(),
-                           m.ple_file.empty() ? "none" : m.ple_file.c_str(),
-                           cfg.max_ctx_override);
+                    fprintf(cfg.check_request_only ? stderr : stdout,
+                            "[OPTC-SERVER] Preset '%s' resolved -> %s (drafter=%s, ple=%s, max_ctx=%d)\n",
+                            opts.model_preset.c_str(), m.filename.c_str(),
+                            m.drafter_file.empty() ? "none" : m.drafter_file.c_str(),
+                            m.ple_file.empty() ? "none" : m.ple_file.c_str(),
+                            cfg.max_ctx_override);
                     break;
                 }
             }
@@ -989,7 +1118,8 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         return false;
     }
     if (cfg.k4v4_only_kv && cfg.k8v8_only_kv) {
-        printf("[OPTC-SERVER] Note: both --k4v4-only-kv and --k8v8-only-kv passed -> preferring --k4v4-only-kv (disabling --k8v8-only-kv)\n");
+        fprintf(cfg.check_request_only ? stderr : stdout,
+                "[OPTC-SERVER] Note: both --k4v4-only-kv and --k8v8-only-kv passed -> preferring --k4v4-only-kv (disabling --k8v8-only-kv)\n");
         cfg.k8v8_only_kv = false;
     }
 
@@ -1051,9 +1181,10 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
     if (!cfg.model_path.empty()) {
         OptcReader rd(cfg.model_path);
         const std::string meta = rd.metadata_json();
-        printf("[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
-               cfg.model_path.c_str(), rd.header().tensor_count,
-               rd.header().total_file_bytes / (1024.0 * 1024.0));
+        fprintf(cfg.check_request_only ? stderr : stdout,
+                "[OPTC-SERVER] Opened .optc container: %s (%u tensors, %.2f MiB)\n",
+                cfg.model_path.c_str(), rd.header().tensor_count,
+                rd.header().total_file_bytes / (1024.0 * 1024.0));
         parsed_meta = parse_jane_metadata(meta);
         has_parsed_meta = true;
         if (!parsed_meta.shape.tokenizer_type.empty()) tokenizer_type = parsed_meta.shape.tokenizer_type;
@@ -1090,8 +1221,9 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
         if (tok_load_thread.joinable()) {
             tok_load_thread.join();
             if (tok_load_err) std::rethrow_exception(tok_load_err);
-            printf("[OPTC-SERVER] Loaded pure C++20 %s tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
-                   tok->tokenizer_kind(), tok->vocab_size(), tok_load_ms);
+            fprintf(cfg.check_request_only ? stderr : stdout,
+                    "[OPTC-SERVER] Loaded pure C++20 %s tokenizer (vocab=%zu) in %.1f ms (overlapped)\n",
+                    tok->tokenizer_kind(), tok->vocab_size(), tok_load_ms);
         }
     };
 
@@ -1117,6 +1249,10 @@ public:
             opts_.models_dir = std::filesystem::path(bundle_.cfg.model_path).parent_path().string();
         }
         status_.active_model_id = bundle_.rinfo.model_id;
+        scheduler_ = std::make_unique<BatchScheduler>(
+            bundle_.runner.get(),
+            BatchSchedulerConfig::from_server_config(bundle_.cfg));
+        scheduler_->start();
     }
 
     ~LiveModelManager() {
@@ -1124,11 +1260,13 @@ public:
             switch_thread_.join();
         }
         shutdown();
+        scheduler_.reset();
     }
 
     void bind_server(OptcHttpServer* srv) {
         srv_ = srv;
         if (!srv_) return;
+        srv_->set_batch_ingress(scheduler_.get());
         hook_active_runner_to_server();
         srv_->set_catalog_cb([this]() -> std::string {
             return build_catalog_json();
@@ -1139,6 +1277,10 @@ public:
         srv_->set_switch_status_cb([this]() -> std::string {
             return build_switch_status_json();
         });
+    }
+
+    void unbind_server() noexcept {
+        srv_ = nullptr;
     }
 
     GenerateStats generate(const GenerateRequest& req, TokenCallback cb) {
@@ -1200,6 +1342,12 @@ public:
     }
 
     void shutdown() noexcept {
+        if (scheduler_) {
+            try {
+                scheduler_->stop();
+            } catch (...) {
+            }
+        }
         try {
             stop_warmup();
         } catch (...) {
@@ -1234,6 +1382,7 @@ private:
     };
 
     LoadedModelBundle bundle_;
+    std::unique_ptr<BatchScheduler> scheduler_;
     ServerCliOptions opts_;
     OptcHttpServer* srv_ = nullptr;
     mutable std::mutex state_mu_;
@@ -1246,16 +1395,28 @@ private:
         if (!srv_ || !bundle_.runner) return;
         IModelRunner* raw = bundle_.runner.get();
         raw->set_live_telemetry_hooks(LiveTelemetryHooks{
-            srv_,
+            this,
             [](void* ctx, int prompt_n, int cache_n) {
-                static_cast<OptcHttpServer*>(ctx)->note_live_prefill(prompt_n, cache_n);
+                auto* self = static_cast<LiveModelManager*>(ctx);
+                if (self->scheduler_) {
+                    self->scheduler_->note_solo_prefill(prompt_n, cache_n);
+                }
+                if (self->srv_) {
+                    self->srv_->note_live_prefill(prompt_n, cache_n);
+                }
             },
             [](void* ctx, int n_tokens) {
-                static_cast<OptcHttpServer*>(ctx)->add_live_tokens(n_tokens);
+                auto* self = static_cast<LiveModelManager*>(ctx);
+                if (self->srv_) {
+                    self->srv_->add_live_tokens(n_tokens);
+                }
             }
         });
         const std::string health_extra = raw->health_extra_json();
         ActiveModelMeta am = build_active_model_meta(bundle_.rinfo, bundle_.cfg, *bundle_.chat_tmpl, health_extra);
+        if (scheduler_) {
+            am.capabilities.limits = scheduler_->active_limits();
+        }
         srv_->update_active_model(
             bundle_.rinfo.model_id,
             bundle_.rinfo.arch_family,
@@ -1414,13 +1575,17 @@ private:
 
     void execute_switch(const CatalogEntry& target, const SwitchOverrides& ov) {
         try {
-            // 1. Drain in-flight requests cleanly via OptcHttpServer::gen_mu_
+            // 1. Drain in-flight requests cleanly via OptcHttpServer::acquire_drain_guard()
             set_status("draining", 10, "Draining in-flight requests...");
-            std::unique_lock<std::mutex> gen_lk = srv_->acquire_gen_lock();
+            auto drain_guard = srv_->acquire_drain_guard();
 
-            // 2. Stop old warmup, flush persistent disk KV snapshots, detach callbacks, destroy old IModelRunner -> 100% GPU VRAM released!
+            // 2. Stop old warmup, flush persistent disk KV snapshots, detach callbacks & scheduler,
+            //    destroy old IModelRunner -> 100% GPU VRAM released!
             set_status("unloading", 30, "Stopping warmup, flushing disk KV cache & releasing GPU VRAM...");
             srv_->detach_runner_callbacks();
+            if (scheduler_) {
+                scheduler_->rebind_runner(nullptr, BatchSchedulerConfig::from_server_config(bundle_.cfg));
+            }
             if (bundle_.runner) {
                 bundle_.runner->stop_background_warmup();
                 (void)flush_to_disk();
@@ -1430,13 +1595,19 @@ private:
             bundle_.chat_tmpl.reset();
             (void)cudaDeviceSynchronize();
 
-            // 3. Build clean ServerConfig for the newly selected model
+            // 3. Build clean ServerConfig for the newly selected model (preserving batch CLI flags)
             set_status("loading", 55, "Loading " + target.id + " (" + target.family + ")...");
             ServerConfig next_cfg;
             next_cfg.host = bundle_.cfg.host;
             next_cfg.port = bundle_.cfg.port;
             next_cfg.kv_cache_dir = bundle_.cfg.kv_cache_dir;
             next_cfg.kv_cache_max_gb = bundle_.cfg.kv_cache_max_gb;
+            next_cfg.max_slots = bundle_.cfg.max_slots;
+            next_cfg.max_slots_explicit = bundle_.cfg.max_slots_explicit;
+            next_cfg.kv_floor_mode = bundle_.cfg.kv_floor_mode;
+            next_cfg.max_queue_depth = bundle_.cfg.max_queue_depth;
+            next_cfg.queue_timeout_s = bundle_.cfg.queue_timeout_s;
+            next_cfg.demote_hysteresis_ms = bundle_.cfg.demote_hysteresis_ms;
             next_cfg.model_path = target.full_path;
             next_cfg.drafter_path = target.drafter_path;
             if (!target.ple_path.empty()) {
@@ -1510,18 +1681,23 @@ private:
 
             LoadedModelBundle next_bundle = load_model_bundle(next_cfg);
 
-            // 4. Warmup & atomic server state update
+            // 4. Rebind scheduler, warmup & atomic server state update
             set_status("warming", 85, "Binding runtime & starting background graph warmup...");
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
                 bundle_ = std::move(next_bundle);
+            }
+            if (scheduler_) {
+                scheduler_->rebind_runner(
+                    bundle_.runner.get(),
+                    BatchSchedulerConfig::from_server_config(bundle_.cfg));
             }
             hook_active_runner_to_server();
             srv_->reset_telemetry();
             (void)warm_from_disk();
             bundle_.runner->start_background_warmup();
 
-            gen_lk.unlock();
+            drain_guard.unlock();
             set_status("ready", 100, "Loaded " + bundle_.rinfo.model_id);
             printf("[PHYLOTIC] Live model switch READY -> %s (%s, max_ctx=%d)\n",
                    bundle_.rinfo.model_id.c_str(), bundle_.rinfo.arch_family.c_str(), bundle_.rinfo.max_context);
@@ -1755,6 +1931,44 @@ int main(int argc, char** argv) {
     }
 
     try {
+        if (cfg.check_request_only) {
+            struct StdoutToStderrGuard {
+                int saved_fd = -1;
+                StdoutToStderrGuard() {
+                    fflush(stdout);
+#ifdef _WIN32
+                    saved_fd = _dup(_fileno(stdout));
+                    if (saved_fd >= 0) (void)_dup2(_fileno(stderr), _fileno(stdout));
+#else
+                    saved_fd = dup(fileno(stdout));
+                    if (saved_fd >= 0) (void)dup2(fileno(stderr), fileno(stdout));
+#endif
+                }
+                ~StdoutToStderrGuard() {
+                    fflush(stdout);
+                    if (saved_fd >= 0) {
+#ifdef _WIN32
+                        (void)_dup2(saved_fd, _fileno(stdout));
+                        _close(saved_fd);
+#else
+                        (void)dup2(saved_fd, fileno(stdout));
+                        close(saved_fd);
+#endif
+                    }
+                }
+            };
+            AdmissionCheckReport report;
+            {
+                StdoutToStderrGuard redirect_guard;
+                LoadedModelBundle initial = load_model_bundle(cfg);
+                const BatchCapabilities caps = initial.runner->batch_capabilities();
+                const BatchSchedulerConfig bcfg = BatchSchedulerConfig::from_server_config(initial.cfg);
+                report = BatchScheduler::evaluate_admission(
+                    caps, bcfg, cfg.check_request_prompt, cfg.check_request_max_gen, cfg.check_request_slots);
+            }
+            printf("%s\n", report.to_json().c_str());
+            return report.admitted ? 0 : 2;
+        }
         LoadedModelBundle initial = load_model_bundle(cfg);
         const RunnerInfo rinfo_copy = initial.rinfo;
         LiveModelManager mgr(std::move(initial), opts);
@@ -1770,6 +1984,14 @@ int main(int argc, char** argv) {
             return query_live_vram_mib();
         });
         mgr.bind_server(&srv);
+        struct IngressUnbindGuard {
+            OptcHttpServer& srv;
+            LiveModelManager& mgr;
+            ~IngressUnbindGuard() {
+                srv.set_batch_ingress(nullptr);
+                mgr.unbind_server();
+            }
+        } ingress_guard{srv, mgr};
 
         if (!srv.bind_and_listen(cfg.host, cfg.smoke_test ? 0 : cfg.port)) {
             fprintf(stderr, "[OPTC-SERVER] Failed to bind %s:%d\n", cfg.host.c_str(), cfg.port);

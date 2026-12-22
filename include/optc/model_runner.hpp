@@ -5,9 +5,11 @@
 
 #include "http_server.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace optc {
 
@@ -102,6 +104,18 @@ struct ServerConfig {
     std::string model_id_override;
     std::string kv_cache_dir;
     size_t kv_cache_max_gb = 32;
+
+    // Continuous Batching & Admission Controls (Phylotic v3 D1)
+    int         max_slots             = 0;     // 0 = auto per-model/VRAM; 1..64 explicit (--max-slots / --max-concurrency)
+    bool        max_slots_explicit    = false;
+    std::string kv_floor_mode         = "off"; // "off" | "full" | "<N>" tokens (--kv-floor)
+    int         max_queue_depth       = 128;   // Max waiting queue before HTTP 429 (--max-queue)
+    int         queue_timeout_s       = 300;   // Queue wait timeout -> HTTP 503 (--queue-timeout)
+    int         demote_hysteresis_ms  = 50;    // Continuous solo+empty-queue window before BATCH -> SOLO
+    bool        check_request_only    = false; // Dry-run admission check & exit (--check-request)
+    int         check_request_prompt  = 0;     // Prompt tokens for --check-request
+    int         check_request_max_gen = 0;     // Max gen tokens for --check-request
+    int         check_request_slots   = 1;     // Simulated concurrency for --check-request
 };
 
 struct RunnerInfo {
@@ -134,6 +148,127 @@ struct LiveTelemetryHooks {
     }
 };
 
+inline constexpr int     kMaxBatchSlots        = 64;
+inline constexpr int     kKvPageTokens         = 512;
+inline constexpr int32_t kCancelNone           = 0;
+inline constexpr int32_t kCancelClientAbort    = 1;
+inline constexpr int32_t kCancelPromoteToBatch = 2;
+
+inline constexpr int kBatchGraphBuckets[]  = {1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64};
+inline constexpr int kNumBatchGraphBuckets = 11;
+
+inline int select_batch_graph_bucket(int n_rows) noexcept {
+    for (int b : kBatchGraphBuckets) {
+        if (n_rows <= b) return b;
+    }
+    return kMaxBatchSlots;
+}
+
+// Clamps online speculation width to avoid sm_120a Tensor Core collapse at c>=16.
+inline int compute_batch_spec_cap(int active_slots, bool heavy_drafter) noexcept {
+    if (active_slots <= 1) return 16;
+    if (heavy_drafter && active_slots >= 16) return 1;
+    if (active_slots >= 16) return (std::max)(1, (std::min)(4, 256 / active_slots));
+    if (active_slots >= 8)  return 4;
+    return 8;
+}
+
+// Per-model hardware auto default for `--max-slots auto` (32 GB / 24 GB tiers).
+inline int default_auto_max_slots(const std::string& arch_family, double vram_gib) noexcept {
+    const bool tier_32gb = (vram_gib <= 0.0 || vram_gib >= 28.0);
+    const bool tier_24gb = (!tier_32gb && vram_gib >= 20.0);
+    if (arch_family == "dense_hybrid")         return tier_32gb ? 64 : (tier_24gb ? 32 : 4);
+    if (arch_family == "qwen4_exp")            return tier_32gb ? 32 : (tier_24gb ? 16 : 4);
+    if (arch_family == "nemochonk_latent_moe") return tier_32gb ? 32 : (tier_24gb ? 8  : 1);
+    if (arch_family == "flash_next_exl3")      return tier_32gb ? 12 : (tier_24gb ? 4  : 1);
+    return 1;
+}
+
+struct BatchCapabilities {
+    bool   supports_continuous_batching = false;
+    bool   supports_solo_promotion      = false;
+    int    max_slots_hardware           = 1;
+    int    max_slots_configured         = 1;
+    int    context_pool_tokens          = 0;
+    int    kv_page_tokens               = kKvPageTokens;
+    int    total_kv_pages               = 0;
+    size_t kv_bytes_per_page            = 0;
+    size_t fixed_state_bytes_per_slot   = 0;
+    size_t vram_budget_bytes            = 0;
+    size_t vram_weights_and_scratch     = 0;
+    int    recommended_b_tok            = 512;
+    int    max_spec_slots               = 16;
+    bool   uses_heavy_drafter           = false;
+};
+
+struct BatchSlotInit {
+    int                      slot_id            = -1;
+    uint64_t                 req_id             = 0;
+    std::vector<int32_t>     prompt_tokens;
+    int                      max_tokens         = 8192;
+    float                    temperature        = 0.70f;
+    float                    top_p              = 0.95f;
+    int                      top_k              = 20;
+    float                    min_p              = 0.0f;
+    uint64_t                 seed               = 0;
+    float                    presence_penalty   = 0.0f;
+    float                    frequency_penalty  = 0.0f;
+    float                    repetition_penalty = 1.0f;
+    bool                     enable_thinking    = true;
+    std::vector<std::string> stop;
+};
+
+struct BatchStepSeqOp {
+    int32_t slot_id      = -1; // [0..63] or -1 for dummy bucket padding
+    int32_t start_pos    = 0;
+    int32_t n_tokens     = 0;
+    int32_t token_offset = 0;  // Offset into BatchStepPlan::flat_token_ids
+    bool    is_prefill   = false;
+    bool    emit_logits  = false;
+};
+
+struct BatchStepPlan {
+    uint64_t                    step_id         = 0;
+    int32_t                     total_rows      = 0;
+    int32_t                     padded_bucket   = 0; // From kBatchGraphBuckets (0 = ungraphed prefill)
+    int32_t                     spec_policy_b   = 1; // Active B_cap(c)
+    int32_t                     theta_ref_slots = 1; // Clamped to min(active_slots, 8)
+    std::vector<BatchStepSeqOp> seq_ops;
+    std::vector<int32_t>        flat_token_ids;
+};
+
+struct BatchStepSlotOutput {
+    int32_t     slot_id            = -1;
+    int32_t     n_emitted          = 0;
+    int32_t     emitted_tokens[16] = {};
+    int32_t     new_pos            = 0;
+    int32_t     cache_hit_n        = 0;
+    bool        hit_eos            = false;
+    bool        failed             = false;
+    std::string error_msg;
+};
+
+struct BatchStepResult {
+    bool                             ok                       = false;
+    double                           step_ms                  = 0.0;
+    int32_t                          prefill_tokens_processed = 0;
+    int32_t                          decode_tokens_emitted    = 0;
+    int32_t                          kv_pages_used            = 0;
+    int32_t                          kv_pages_total           = 0;
+    int32_t                          kv_pages_committed       = 0;
+    std::vector<BatchStepSlotOutput> slot_outputs;
+};
+
+struct SoloPromoteHandoff {
+    int32_t              slot_id         = 0;
+    int32_t              committed_pos   = 0;
+    int32_t              prompt_tokens   = 0;
+    int32_t              cache_n         = 0;
+    int32_t              emitted_tokens  = 0;
+    int32_t              next_anchor_tok = -1;
+    std::vector<int32_t> live_tokens;
+};
+
 class IModelRunner {
 public:
     virtual ~IModelRunner() = default;
@@ -150,6 +285,61 @@ public:
     virtual void stop_background_warmup() = 0;
     virtual size_t flush_prefix_cache_to_disk() { return 0; }
     virtual size_t warm_prefix_cache_from_disk() { return 0; }
+
+    // --- Optional Continuous Batching Seam (Phylotic v3 D1) ---
+    // Default stubs keep all 4 GPU runners + TokenizerOnlyRunner compiling untouched in Phase 1.
+    virtual bool supports_continuous_batching() const noexcept { return false; }
+    virtual BatchCapabilities batch_capabilities() const {
+        BatchCapabilities caps;
+        const RunnerInfo ri = info();
+        caps.supports_continuous_batching = false;
+        caps.supports_solo_promotion      = false;
+        caps.max_slots_hardware           = 1;
+        caps.max_slots_configured         = 1;
+        caps.context_pool_tokens          = ri.max_context;
+        caps.total_kv_pages               = (ri.max_context + kKvPageTokens - 1) / kKvPageTokens;
+        return caps;
+    }
+    virtual bool tokenize_for_batch(
+        const GenerateRequest& req,
+        std::vector<int32_t>& out_tokens,
+        std::string& err_out) const
+    {
+        (void)req; (void)out_tokens;
+        err_out = "tokenize_for_batch not implemented";
+        return false;
+    }
+    virtual bool decode_token_piece(
+        int32_t token_id,
+        std::string& utf8_carry,
+        std::string& out_piece) const
+    {
+        (void)token_id; (void)utf8_carry; (void)out_piece;
+        return false;
+    }
+    virtual bool is_eos_token_id(int32_t token_id) const noexcept {
+        (void)token_id;
+        return false;
+    }
+    virtual bool batch_admit_slot(const BatchSlotInit& init, int32_t& out_cache_n, std::string& err_out) {
+        (void)init; out_cache_n = 0;
+        err_out = "Continuous batching not supported by active runner";
+        return false;
+    }
+    virtual void batch_release_slot(int32_t slot_id) { (void)slot_id; }
+    virtual BatchStepResult submit_batch_step(const BatchStepPlan& plan) {
+        (void)plan;
+        return BatchStepResult{};
+    }
+    virtual void signal_solo_promote() noexcept {}
+    virtual bool try_promote_solo(SoloPromoteHandoff& out_handoff) {
+        (void)out_handoff;
+        return false;
+    }
+    virtual bool try_demote_to_solo(int32_t surviving_slot) {
+        (void)surviving_slot;
+        return false;
+    }
 };
 
 // RAII guard ensuring any background warmup thread is always cleanly stopped on scope exit (P2-3).
