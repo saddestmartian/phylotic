@@ -12,6 +12,7 @@
 #include "nemochonk_batch_launchers.hpp"
 #include "optc/paged_kv_pool.hpp"
 #include "nemochonk_batch_kernels.cuh"
+#include "dflash2_batch_drafter.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -24,6 +25,13 @@ namespace kb = ::optc::kernels::nemo_batch;
 // Compile-Time ABI & Layout Parity Checks
 // ============================================================================
 static_assert(kNemoBatchMaxSlots                 == kb::kNemoBatchMaxSlots);
+static_assert(kNemoBatchSpecMaxSlots             == kb::kNemoBatchSpecMaxSlots);
+static_assert(kNemoBatchSpecMaxTokens            == kb::kNemoBatchSpecMaxTokens);
+static_assert(kNemoBatchSpecMaxSlots             == ::optc::kernels::kDFlash2BatchMaxSlots);
+static_assert(kNemoBatchSpecMaxTokens            == ::optc::kernels::kDFlash2BatchMaxTokens);
+static_assert(kNemoBatchDFlash2MaxLayers         == ::optc::kernels::kDFlash2BatchMaxLayers);
+static_assert(kNemoBatchDFlash2SwaSplits         == ::optc::kernels::kDFlash2BatchSwaSplits);
+static_assert(kNemoBatchDFlash2TopKBlocks        == ::optc::kernels::kDFlash2BatchTopKBlocks);
 static_assert(kNemoBatchMaxSubTensors            == kb::kNemoBatchMaxSubTensors);
 static_assert(kNemoBatchMaxTokBudget             == kb::kNemoBatchMaxTokBudget);
 static_assert(kNemoBatchKvPageTokens             == kb::kNemoBatchKvPageTokens);
@@ -137,6 +145,36 @@ static_assert(offsetof(NemoSoloQsaLayerSrc, v_scales)           == offsetof(kb::
 static_assert(offsetof(NemoSoloQsaLayerSrc, k_idx_pages)        == offsetof(kb::NemoSoloQsaLayerSrc, k_idx_pages));
 static_assert(offsetof(NemoSoloQsaLayerSrc, k_idx_scales_ue8m0) == offsetof(kb::NemoSoloQsaLayerSrc, k_idx_scales_ue8m0));
 
+static_assert(std::is_standard_layout_v<NemoBatchGdpCommitCacheDesc>);
+static_assert(std::is_standard_layout_v<kb::NemoBatchGdpCommitCacheDesc>);
+static_assert(sizeof(NemoBatchGdpCommitCacheDesc)  == sizeof(kb::NemoBatchGdpCommitCacheDesc));
+static_assert(alignof(NemoBatchGdpCommitCacheDesc) == alignof(kb::NemoBatchGdpCommitCacheDesc));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, k_norm)           == offsetof(kb::NemoBatchGdpCommitCacheDesc, k_norm));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, v_tilde)          == offsetof(kb::NemoBatchGdpCommitCacheDesc, v_tilde));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, beta_decay)       == offsetof(kb::NemoBatchGdpCommitCacheDesc, beta_decay));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, conv_in)          == offsetof(kb::NemoBatchGdpCommitCacheDesc, conv_in));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, k_layer_elems)    == offsetof(kb::NemoBatchGdpCommitCacheDesc, k_layer_elems));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, v_layer_elems)    == offsetof(kb::NemoBatchGdpCommitCacheDesc, v_layer_elems));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, bd_layer_elems)   == offsetof(kb::NemoBatchGdpCommitCacheDesc, bd_layer_elems));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, conv_layer_elems) == offsetof(kb::NemoBatchGdpCommitCacheDesc, conv_layer_elems));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, n_layers)         == offsetof(kb::NemoBatchGdpCommitCacheDesc, n_layers));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, T_cap)            == offsetof(kb::NemoBatchGdpCommitCacheDesc, T_cap));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, H)                == offsetof(kb::NemoBatchGdpCommitCacheDesc, H));
+static_assert(offsetof(NemoBatchGdpCommitCacheDesc, d_tot)            == offsetof(kb::NemoBatchGdpCommitCacheDesc, d_tot));
+
+static_assert(std::is_standard_layout_v<NemoBatchDFlash2IngestDesc>);
+static_assert(std::is_standard_layout_v<::optc::kernels::DFlash2BatchIngestDesc>);
+static_assert(sizeof(NemoBatchDFlash2IngestDesc)  == sizeof(::optc::kernels::DFlash2BatchIngestDesc));
+static_assert(alignof(NemoBatchDFlash2IngestDesc) == alignof(::optc::kernels::DFlash2BatchIngestDesc));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, n_layers)         == offsetof(::optc::kernels::DFlash2BatchIngestDesc, n_layers));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, Hkv)              == offsetof(::optc::kernels::DFlash2BatchIngestDesc, Hkv));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, uniform_ring_cap) == offsetof(::optc::kernels::DFlash2BatchIngestDesc, uniform_ring_cap));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, rope_theta)       == offsetof(::optc::kernels::DFlash2BatchIngestDesc, rope_theta));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, eps)              == offsetof(::optc::kernels::DFlash2BatchIngestDesc, eps));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, k_norm_w)         == offsetof(::optc::kernels::DFlash2BatchIngestDesc, k_norm_w));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, ring_caps)        == offsetof(::optc::kernels::DFlash2BatchIngestDesc, ring_caps));
+static_assert(offsetof(NemoBatchDFlash2IngestDesc, apply_rope)       == offsetof(::optc::kernels::DFlash2BatchIngestDesc, apply_rope));
+
 namespace {
 
 inline kb::NemoBatchKvPoolDesc to_kb(const NemoBatchKvPoolDesc& d) noexcept {
@@ -176,6 +214,42 @@ inline kb::NemoBatchPenaltyCsrDesc to_kb(const NemoBatchPenaltyCsrDesc& c) noexc
     out.use_pen     = c.use_pen;
     out.overflow    = c.overflow;
     return out;
+}
+
+inline kb::NemoBatchGdpCommitCacheDesc to_kb(const NemoBatchGdpCommitCacheDesc& c) noexcept {
+    kb::NemoBatchGdpCommitCacheDesc out{};
+    out.k_norm           = c.k_norm;
+    out.v_tilde          = c.v_tilde;
+    out.beta_decay       = c.beta_decay;
+    out.conv_in          = c.conv_in;
+    out.k_layer_elems    = c.k_layer_elems;
+    out.v_layer_elems    = c.v_layer_elems;
+    out.bd_layer_elems   = c.bd_layer_elems;
+    out.conv_layer_elems = c.conv_layer_elems;
+    out.n_layers         = c.n_layers;
+    out.T_cap            = c.T_cap;
+    out.H                = c.H;
+    out.d_tot            = c.d_tot;
+    return out;
+}
+
+inline ::optc::kernels::DFlash2BatchIngestDesc to_df2(const NemoBatchDFlash2IngestDesc& d) noexcept {
+    ::optc::kernels::DFlash2BatchIngestDesc out{};
+    out.n_layers         = d.n_layers;
+    out.Hkv              = d.Hkv;
+    out.uniform_ring_cap = d.uniform_ring_cap;
+    out.rope_theta       = d.rope_theta;
+    out.eps              = d.eps;
+    for (int i = 0; i < kNemoBatchDFlash2MaxLayers; ++i) {
+        out.k_norm_w[i]   = d.k_norm_w[i];
+        out.ring_caps[i]  = d.ring_caps[i];
+        out.apply_rope[i] = d.apply_rope[i];
+    }
+    return out;
+}
+
+inline size_t align256_local(size_t n) noexcept {
+    return (n + 255ULL) & ~size_t(255);
 }
 
 } // namespace
@@ -222,7 +296,9 @@ void launch_nemo_batch_gdp_conv1d_silu_varlen(
     float*                        k_out,
     float*                        v_out,
     int n_seqs, int d_q, int d_k, int d_v,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only,
+    __nv_bfloat16* conv_in_cache
 ) {
     const int d_tot = d_q + d_k + d_v;
     if (n_seqs <= 0 || d_tot <= 0) return;
@@ -230,7 +306,8 @@ void launch_nemo_batch_gdp_conv1d_silu_varlen(
     kb::nemo_batch_gdp_conv1d_silu_varlen_kernel<<<grid, 128, 0, stream>>>(
         q_raw, k_raw, v_raw, conv_w, conv_bias, to_kb(slab), gdp_layer_idx,
         d_seq_slot_ids, d_seq_row_offsets, d_seq_row_lens,
-        q_out, k_out, v_out, n_seqs, d_q, d_k, d_v);
+        q_out, k_out, v_out, n_seqs, d_q, d_k, d_v,
+        spec_read_only ? 1 : 0, conv_in_cache);
 }
 
 void launch_nemo_batch_gdp_decode_fused(
@@ -282,7 +359,11 @@ void launch_nemo_batch_gdp_varlen(
     float rms_norm_eps,
     bool  has_decay_lower_bound,
     float decay_lower_bound,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool  spec_read_only,
+    float* k_norm_cache,
+    float* v_tilde_cache,
+    float* beta_decay_cache
 ) {
     if (n_seqs <= 0 || H <= 0) return;
     dim3 grid(H, n_seqs);
@@ -291,7 +372,8 @@ void launch_nemo_batch_gdp_varlen(
         A_log, dt_bias, o_norm_w, to_kb(slab), gdp_layer_idx,
         d_seq_slot_ids, d_seq_row_offsets, d_seq_row_lens,
         out, n_seqs, H, rms_norm_eps,
-        has_decay_lower_bound, decay_lower_bound);
+        has_decay_lower_bound, decay_lower_bound,
+        spec_read_only ? 1 : 0, k_norm_cache, v_tilde_cache, beta_decay_cache);
 }
 
 // ============================================================================
@@ -658,6 +740,276 @@ void launch_nemo_batch_copy_paged_kv_page_single(
     dim3 grid(1, n_qsa_layers);
     kb::nemo_batch_copy_paged_kv_pages_kernel<<<grid, 256, 0, stream>>>(
         to_kb(kv_desc), nullptr, nullptr, src_page, dst_page, 1, n_qsa_layers);
+}
+
+// ============================================================================
+// Group G — PR #39 Batched Speculation (`c=2..8`)
+// ============================================================================
+
+size_t nemo_batch_gdp_commit_cache_bytes(int n_layers, int T_cap, int H, int d_tot) noexcept {
+    if (n_layers <= 0 || T_cap <= 0 || H <= 0 || d_tot <= 0) return 256ULL;
+    const size_t k_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * kNemoBatchGdpP * kNemoBatchGdpDk;
+    const size_t v_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * kNemoBatchGdpP * kNemoBatchGdpDv;
+    const size_t bd_layer = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * (kNemoBatchGdpP + 1);
+    const size_t c_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(d_tot);
+    size_t total = 0ULL;
+    total += align256_local(static_cast<size_t>(n_layers) * k_layer  * sizeof(float));
+    total += align256_local(static_cast<size_t>(n_layers) * v_layer  * sizeof(float));
+    total += align256_local(static_cast<size_t>(n_layers) * bd_layer * sizeof(float));
+    total += align256_local(static_cast<size_t>(n_layers) * c_layer  * sizeof(__nv_bfloat16));
+    return total;
+}
+
+NemoBatchGdpCommitCacheDesc nemo_batch_gdp_bind_commit_cache(
+    void* ptr, int n_layers, int T_cap, int H, int d_tot
+) noexcept {
+    NemoBatchGdpCommitCacheDesc desc{};
+    if (ptr == nullptr || n_layers <= 0 || T_cap <= 0 || H <= 0 || d_tot <= 0) return desc;
+    const size_t k_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * kNemoBatchGdpP * kNemoBatchGdpDk;
+    const size_t v_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * kNemoBatchGdpP * kNemoBatchGdpDv;
+    const size_t bd_layer = static_cast<size_t>(T_cap) * static_cast<size_t>(H) * (kNemoBatchGdpP + 1);
+    const size_t c_layer  = static_cast<size_t>(T_cap) * static_cast<size_t>(d_tot);
+    uint8_t* p = static_cast<uint8_t*>(ptr);
+    desc.k_norm           = reinterpret_cast<float*>(p);
+    p                    += align256_local(static_cast<size_t>(n_layers) * k_layer * sizeof(float));
+    desc.v_tilde          = reinterpret_cast<float*>(p);
+    p                    += align256_local(static_cast<size_t>(n_layers) * v_layer * sizeof(float));
+    desc.beta_decay       = reinterpret_cast<float*>(p);
+    p                    += align256_local(static_cast<size_t>(n_layers) * bd_layer * sizeof(float));
+    desc.conv_in          = reinterpret_cast<__nv_bfloat16*>(p);
+    desc.k_layer_elems    = k_layer;
+    desc.v_layer_elems    = v_layer;
+    desc.bd_layer_elems   = bd_layer;
+    desc.conv_layer_elems = c_layer;
+    desc.n_layers         = n_layers;
+    desc.T_cap            = T_cap;
+    desc.H                = H;
+    desc.d_tot            = d_tot;
+    return desc;
+}
+
+void launch_nemo_batch_gdp_spec_commit(
+    const NemoBatchStateSlabDesc&      slab,
+    const NemoBatchGdpCommitCacheDesc& cache,
+    const int32_t*                     d_seq_slot_ids,
+    const int32_t*                     d_seq_row_offsets,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs,
+    cudaStream_t stream
+) {
+    if (n_seqs <= 0 || cache.n_layers <= 0 || cache.H <= 0 || cache.k_norm == nullptr) return;
+    dim3 grid(cache.H, n_seqs, cache.n_layers);
+    kb::nemo_batch_gdp_spec_commit_kernel<<<grid, 256, 0, stream>>>(
+        to_kb(slab), to_kb(cache), d_seq_slot_ids, d_seq_row_offsets, d_seq_n_commit, n_seqs);
+}
+
+void launch_nemo_batch_spec_scatter_verify_toks(
+    const int32_t* verify_seq_row_start,
+    const int32_t* verify_seq_anchor_tok,
+    const int32_t* verify_seq_draft_row_start,
+    const int32_t* d_draft_verify_toks,
+    int32_t*       out_tok_in,
+    int32_t*       out_tok_mapped,
+    int n_verify_seqs, int T_verify, int V,
+    cudaStream_t stream
+) {
+    if (n_verify_seqs <= 0 || T_verify <= 0 || V <= 0) return;
+    kb::nemo_batch_spec_scatter_verify_toks_kernel<<<1, 32, 0, stream>>>(
+        verify_seq_row_start, verify_seq_anchor_tok, verify_seq_draft_row_start,
+        d_draft_verify_toks, out_tok_in, out_tok_mapped, n_verify_seqs, T_verify, V);
+}
+
+void launch_nemo_batch_gather_taps_bf16(
+    const __nv_bfloat16* src_taps,
+    const int32_t*       d_src_rows,
+    __nv_bfloat16*       dst_taps,
+    int T_acc, int row_elems,
+    cudaStream_t stream
+) {
+    if (T_acc <= 0 || row_elems <= 0) return;
+    const bool vec8_ok = ((row_elems & 7) == 0)
+                      && ((reinterpret_cast<uintptr_t>(src_taps) & 15u) == 0u)
+                      && ((reinterpret_cast<uintptr_t>(dst_taps) & 15u) == 0u);
+    if (vec8_ok) {
+        const int n8 = row_elems >> 3;
+        dim3 grid((n8 + 127) / 128, T_acc);
+        kb::nemo_batch_gather_taps_bf16_vec8_kernel<<<grid, 128, 0, stream>>>(
+            src_taps, d_src_rows, dst_taps, T_acc, row_elems);
+    } else {
+        dim3 grid((row_elems + 255) / 256, T_acc);
+        kb::nemo_batch_gather_taps_bf16_scalar_kernel<<<grid, 256, 0, stream>>>(
+            src_taps, d_src_rows, dst_taps, T_acc, row_elems);
+    }
+}
+
+void launch_nemo_batch_dflash2_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream,
+    int32_t* out_row_seq,
+    int32_t* out_row_local
+) {
+    ::optc::kernels::launch_dflash2_batch_pack_draft_inputs(
+        seq_anchor_tok, seq_start_pos, seq_row_start, out_tok_ids, out_abs_pos,
+        n_seqs, T_draft, mask_token_id, stream, out_row_seq, out_row_local);
+}
+
+void launch_nemo_batch_dflash2_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_embed_norm0(
+        W_embed, norm0_w, tok_ids, H_out, X_norm_out, T_draft, H, V, eps, stream);
+}
+
+void launch_nemo_batch_dflash2_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*              KV_ctx_all,
+    const NemoBatchDFlash2IngestDesc& desc,
+    void* const*                      d_slot_kv_ptrs,
+    const int32_t*                    seq_slot_id,
+    const int32_t*                    seq_row_start,
+    const int32_t*                    seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_ingest_ctx_kv_varlen(
+        KV_ctx_all, to_df2(desc), d_slot_kv_ptrs, seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_acc, stream);
+}
+
+void launch_nemo_batch_dflash2_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_dyn_conv_varlen(
+        X, base_kernel, delta, Y, seq_row_start,
+        n_seqs, T_draft, H, conv_group_size, side, k_conv, stream);
+}
+
+void launch_nemo_batch_dflash2_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_qkv_prep_block(
+        QKV_block, q_norm_w, k_norm_w, row_abs_pos, Q_out, K_out, V_out,
+        T_draft, Hq, Hkv, rope_theta, eps, apply_rope, stream);
+}
+
+void launch_nemo_batch_dflash2_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope,
+    cudaStream_t stream,
+    const int32_t* seq_kv_pos_base,
+    float* part_m,
+    float* part_l,
+    float* part_o,
+    int max_splits
+) {
+    ::optc::kernels::launch_dflash2_batch_swa_attn_varlen(
+        Q_block, d_slot_kv_ptrs, K_block, V_block, Out,
+        seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_draft, max_b_per_seq, Hq, Hkv, swa_window, ring_cap,
+        layer_kv_elem_off, apply_rope, stream, seq_kv_pos_base,
+        part_m, part_l, part_o, max_splits);
+}
+
+void launch_nemo_batch_dflash2_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv,
+    bool compact_skip_anchors,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_conv_res_norm_bf16(
+        X_in, base_kernel, delta, H_res, norm_w, X_norm_out, seq_row_start,
+        n_seqs, T_draft, H, conv_group_size, side, eps, k_conv, compact_skip_anchors, stream);
+}
+
+void launch_nemo_batch_dflash2_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream,
+    const int32_t* vocab_ids,
+    const __nv_bfloat16* succ_cb_prefetch,
+    int R_prefetch
+) {
+    ::optc::kernels::launch_dflash2_batch_selector_topk(
+        U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
+        T_scored, K_sel, V, stream, vocab_ids, succ_cb_prefetch, R_prefetch);
+}
+
+void launch_nemo_batch_dflash2_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_selector_walk(
+        seq_anchor_tok, seq_row_start, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+        out_verify_toks, n_seqs, K_sel, R, V_global, scored_is_compacted, stream);
+}
+
+void launch_nemo_batch_dflash2_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted,
+    const int32_t* vocab_ids,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_extract_draft_tokens(
+        seq_anchor_tok, seq_row_start, draft_toks_in, out_verify_tok,
+        n_seqs, T_verify, input_is_compacted, vocab_ids, stream);
 }
 
 } // namespace optc::nemo_batch
