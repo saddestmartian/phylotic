@@ -9851,7 +9851,21 @@ private:
             rope_cos_sin = d_rope_cos_sin_;
         }
 
-        const bool m4_fused_pq_base = (!capture_taps) && (n_rows > 16) && (prequant_scratch_ != nullptr) &&
+        // Pro P1-2 (Option b): Live RTX 5090 A/B showed 2-term M4 TC GEMM delivers 1.30x-1.33x at T>16 vs 0.84x
+        // with 2x M2 chunking; keep M4 enabled by default and gate strict T>16 BF16-act M2 via OPTC_MUSE_SPEC_FORCE_M2=1.
+        static const bool env_spec_force_m2 = []() noexcept -> bool {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
+            const char* v = std::getenv("OPTC_MUSE_SPEC_FORCE_M2");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+            return (v != nullptr && v[0] != '\0' && v[0] != '0');
+        }();
+        const bool spec_force_m2    = capture_taps && env_spec_force_m2;
+        const bool m4_fused_pq_base = (!spec_force_m2) && (n_rows > 16) && (prequant_scratch_ != nullptr) &&
                                       dense_launch::optc_use_muse_prefill_m4() &&
                                       dense_launch::optc_use_muse_fused_prequant();
         auto can_use_fused_pq = [&](const DenseLinearView& W, int K_in) -> bool {
@@ -9932,7 +9946,7 @@ private:
                 return true;
             }
 
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, n_rows, x_prequant_ready, st, false, capture_taps);
+            run_linear(d_x_, L.qkv_gate, d_qkvg_, n_rows, x_prequant_ready, st, false, spec_force_m2);
             x_prequant_ready = false;
 
             if (L.is_swa) {
@@ -9967,7 +9981,7 @@ private:
                 }
             }
 
-            run_linear(d_attn_out_, L.o_proj, d_sub_out_, n_rows, false, st, false, capture_taps);
+            run_linear(d_attn_out_, L.o_proj, d_sub_out_, n_rows, false, st, false, spec_force_m2);
 
             bool gu_pq = false;
             const bool gu_is_1t = m6_1t_base && L.gate_up.is_nvfp4();
@@ -9986,7 +10000,7 @@ private:
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
                     n_rows, H, post_norm_eps_, rms_norm_eps_, st);
             }
-            run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, capture_taps);
+            run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, spec_force_m2);
 
             bool down_pq = false;
             const bool down_is_1t = m6_1t_base && L.down_proj.is_nvfp4();
@@ -10001,7 +10015,7 @@ private:
             } else {
                 dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_rows, I, st);
             }
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_rows, down_pq, st, /*is_mlp_1term=*/down_is_1t, capture_taps);
+            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_rows, down_pq, st, /*is_mlp_1term=*/down_is_1t, spec_force_m2);
 
             const float* next_pre_w = (i + 1 < shape_.n_layers)
                 ? layers_[static_cast<size_t>(i + 1)].input_norm

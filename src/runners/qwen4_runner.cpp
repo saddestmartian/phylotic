@@ -7707,17 +7707,48 @@ public:
             std::array<std::array<int32_t, 8>, q4::kDmtpBatchMaxSlots> slot_drafts{};
 
             // 1) Resolve per-slot K_i (mixed-slot CSR: K_i = 0 for ineligible / penalty / wrap / cold slots!)
-            int total_verify_rows = 0;
+            // When `OPTC_BATCH_SPEC_K_LOW` is not explicitly overridden in env, clamp effective K so
+            // `T_verify <= 16` (`c=2->K=7, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside BF16-TC MoE!
+            static const bool env_k_low_override = []() noexcept -> bool {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#endif
+                const char* v = std::getenv("OPTC_BATCH_SPEC_K_LOW");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+                return (v != nullptr && v[0] != '\0');
+            }();
+            std::array<bool, q4::kDmtpBatchMaxSlots> slot_eligible{};
+            int n_spec_eligible = 0;
             for (int r = 0; r < n_dec; ++r) {
                 const int op_i = decode_op_indices[static_cast<size_t>(r)];
                 const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
                 const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
                 const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
-                int32_t k_i = 0;
                 if (op.allow_spec && !sl.use_pen && !wrap_active && sl.draft_kv_valid && sl.dmtp_kv_slot >= 0) {
+                    slot_eligible[static_cast<size_t>(r)] = true;
+                    ++n_spec_eligible;
+                }
+            }
+            int32_t eff_step_k = plan.spec_draft_k;
+            if (!env_k_low_override && n_spec_eligible > 0) {
+                const int32_t n_ineligible = n_dec - n_spec_eligible;
+                const int32_t avail_rows   = std::max<int32_t>(n_spec_eligible * 2, 16 - n_ineligible);
+                const int32_t t16_k_cap    = std::max<int32_t>(1, (avail_rows / n_spec_eligible) - 1);
+                eff_step_k = std::min(eff_step_k, t16_k_cap);
+            }
+
+            int total_verify_rows = 0;
+            for (int r = 0; r < n_dec; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                int32_t k_i = 0;
+                if (slot_eligible[static_cast<size_t>(r)]) {
                     const int32_t max_emit_k = std::max<int32_t>(0, op.max_emit_tokens - 1);
                     const int32_t ctx_k      = std::max<int32_t>(0, engine->max_seq_cap - 1 - op.start_pos);
-                    k_i = std::min({plan.spec_draft_k, max_emit_k, ctx_k, drafter_dmtp->dmtp_total_drafts, 7});
+                    k_i = std::min({eff_step_k, max_emit_k, ctx_k, drafter_dmtp->dmtp_total_drafts, 7});
                 }
                 slot_k[static_cast<size_t>(r)] = k_i;
                 total_verify_rows += 1 + k_i;
@@ -9434,10 +9465,9 @@ private:
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        // Keep `T_verify <= 16` across `c = 2..8` on Qwen4-35B-A3B (256-expert top-8 MoE) so verify stays
-        // inside `can_bf16tc_dec` + FP8 fused shared-expert + LM-head R2 (`K_high = 1` runs MTP-T1 only,
-        // skipping 5L DMTP block diffusion at `c = 5..8`); still env-tunable via `OPTC_BATCH_SPEC_K_LOW/HIGH`.
-        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(3, drafter_dmtp->dmtp_total_drafts) : 0;
+        // Keep `K_low = 7` (`c=2 -> K=7, T=16`) and `K_high = 1` (`c=5..8 -> MTP-T1 only, T<=16`);
+        // `submit_batch_step()` clamps effective K per step so `T_verify <= 16` unless `OPTC_BATCH_SPEC_K_LOW` is set.
+        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
         batch_caps_.max_slots_hardware             = batch_max_slots_configured_;
