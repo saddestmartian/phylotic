@@ -1635,9 +1635,11 @@ void fn_ple_req_publish_kernel(
     int T
 ) {
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < T) {
-        d_ple_io->tok_ids[tid] = d_toks[tid];
-        d_ple_io->parent_idx[tid] = (d_parent_idx != nullptr) ? d_parent_idx[tid] : -1;
+    for (int i = tid; i < T && i < kMaxSpecCap; i += static_cast<int>(blockDim.x)) {
+        d_ple_io->tok_ids[i] = d_toks[i];
+        if (i < kPleTreeMaxT) {
+            d_ple_io->parent_idx[i] = (d_parent_idx != nullptr) ? d_parent_idx[i] : -1;
+        }
     }
     __syncwarp();
     if (tid == 0) {
@@ -2786,16 +2788,23 @@ PleCacheStatsPod ple_store_stats(const PleStoreHandle* h) noexcept {
     return out;
 }
 
+size_t ple_store_cache_capacity_rows(const PleStoreHandle* h) noexcept {
+    return h ? h->store.nvme_store().cache_capacity_rows() : 0ULL;
+}
+
 void ple_store_start_bg_warm(
     PleStoreHandle* h, const int32_t* hot_toks, size_t n_toks,
-    const int32_t* hot_prev, size_t n_prev, uint64_t max_rows
+    const int32_t* hot_prev, size_t n_prev, uint64_t max_rows, bool pin_hot
 ) {
     if (!h) return;
-    std::vector<int32_t> vt(hot_toks, hot_toks + n_toks);
-    std::vector<int32_t> vp(hot_prev, hot_prev + n_prev);
+    std::vector<int32_t> vt;
+    if (hot_toks != nullptr && n_toks > 0) vt.assign(hot_toks, hot_toks + n_toks);
+    std::vector<int32_t> vp;
+    if (hot_prev != nullptr && n_prev > 0) vp.assign(hot_prev, hot_prev + n_prev);
+    const uint8_t init_ref = pin_hot ? DirectNvmePleStore::kPinnedClockRef : uint8_t{2};
     h->store.start_background_warm_vocab_unigrams(
         std::move(vt), std::move(vp),
-        /*use_euclid_mod=*/true, /*initial_clock_ref=*/2, max_rows);
+        /*use_euclid_mod=*/true, init_ref, max_rows);
 }
 
 uint64_t ple_store_submit_ng3_root(
@@ -2833,16 +2842,34 @@ void ple_store_fetch_sync_batch(
     PleStoreHandle* h, const int32_t* toks, const int32_t* parent_idx, int T,
     bool is_tree, PleNgramHistoryPod hist, uint16_t* dst_u16
 ) {
+    if (!h || !toks || !dst_u16 || T <= 0) return;
+    const int max_T = is_tree ? kPleTreeMaxT : kMaxSpecCap;
+    if (T > max_T) {
+        throw std::invalid_argument("ple_store_fetch_sync_batch: T exceeds capacity");
+    }
+    if (is_tree && parent_idx == nullptr) {
+        throw std::invalid_argument("ple_store_fetch_sync_batch: null parent_idx for tree batch");
+    }
     const PleHashParams& hp = h->store.params();
-    uint64_t row_ids[kSpecMaxB * 16];
+    uint64_t row_ids[kMaxSpecCap * 16];
     const PleNgramHistory ph{hist.prev1, hist.prev2};
     if (!is_tree) {
         ple_ngram_row_ids_euclid(hp, toks, T, ph, row_ids);
     } else {
         for (int u = 0; u < T; ++u) {
             const int p1 = parent_idx[u];
+            if (p1 < -1 || p1 >= u) {
+                throw std::invalid_argument("ple_store_fetch_sync_batch: invalid parent_idx topology");
+            }
+            int p2 = -1;
+            if (p1 >= 0) {
+                p2 = parent_idx[p1];
+                if (p2 < -1 || p2 >= p1) {
+                    throw std::invalid_argument("ple_store_fetch_sync_batch: invalid grandparent topology");
+                }
+            }
             const int32_t prev1 = (p1 < 0) ? hist.prev1 : toks[p1];
-            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((parent_idx[p1] < 0) ? hist.prev1 : toks[parent_idx[p1]]);
+            const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((p2 < 0) ? hist.prev1 : toks[p2]);
             PleNgramHistory nh{prev1, prev2};
             ple_ngram_row_ids_euclid(hp, &toks[u], 1, nh, row_ids + static_cast<size_t>(u) * 16);
         }

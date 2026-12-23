@@ -1828,6 +1828,131 @@ static void run_suite9_ram_resident_mode(
     }
 }
 
+// ============================================================================
+// Suite 10 (Track A A9): Low-RAM (<128 MB) Zipf-Pinned DirectNvmePleStore + Tree-32 Async Prefetcher
+// ============================================================================
+static void run_suite10_a9_zipf_pinned_and_tree32(
+    const std::string& path,
+    uint64_t file_bytes,
+    uint64_t file_seed
+) {
+    std::printf("\n[Suite 10] Track A A9: Low-RAM (<128 MB) Zipf-Pinned CLOCK + Tree-32 Async Prefetcher...\n");
+    constexpr size_t kNg3Rb = 62;
+    const uint64_t total_rows = file_bytes / kNg3Rb;
+
+    optc::DirectNvmeCacheConfig cfg{};
+    cfg.max_cache_bytes        = 16ULL << 20; // Strictly <128 MB (16 MiB tight low-RAM stress!)
+    cfg.row_bytes              = kNg3Rb;
+    cfg.io_queue_depth         = 64;
+    cfg.io_submit_threads      = 4;
+    cfg.io_spin_us             = 1000;
+    cfg.use_compact_32bit_keys = true;
+
+    optc::DirectNvmePleStore store;
+    store.open_flat(path, 0, total_rows, cfg);
+    const auto st_open = store.stats();
+    REQUIRE(st_open.cache_allocated_bytes <= cfg.max_cache_bytes,
+            "Suite 10: allocated bytes exceeded 16 MiB budget");
+    REQUIRE(st_open.cache_capacity_rows > 4096,
+            "Suite 10: unexpectedly small cache capacity");
+
+    // 1) Pin top 16,384 Zipf rows (well within 25% shard pin cap) with kPinnedClockRef
+    const size_t n_hot = std::min<size_t>(16384ULL, st_open.cache_capacity_rows / 8ULL);
+    std::vector<uint64_t> hot_rids(n_hot);
+    for (size_t i = 0; i < n_hot; ++i) hot_rids[i] = (static_cast<uint64_t>(i) * 19ULL + 5ULL) % total_rows;
+    const size_t warmed = store.warm_top_rows(hot_rids.data(), hot_rids.size(), optc::DirectNvmePleStore::kPinnedClockRef);
+    const auto st_warm = store.stats();
+    REQUIRE(warmed > 0 && st_warm.pinned_rows == n_hot,
+            "Suite 10: expected all n_hot Zipf rows to be pinned");
+
+    // 2) Sweep 3x cache capacity of cold rows to force massive CLOCK-Sweep evictions
+    const size_t sweep_rows = std::min<size_t>(static_cast<size_t>(total_rows), st_open.cache_capacity_rows * 3ULL);
+    constexpr size_t kBatch = 8192;
+    std::vector<uint64_t> cold_batch(kBatch);
+    std::vector<uint8_t> cold_dst(kBatch * kNg3Rb);
+    for (size_t off = 0; off < sweep_rows; off += kBatch) {
+        const size_t take = std::min(kBatch, sweep_rows - off);
+        for (size_t i = 0; i < take; ++i) cold_batch[i] = (static_cast<uint64_t>(off + i) * 31ULL + 7ULL) % total_rows;
+        store.fetch_rows(cold_batch.data(), static_cast<int>(take), cold_dst.data());
+    }
+    const auto st_sweep = store.stats();
+    REQUIRE(st_sweep.evictions > 0, "Suite 10: expected evictions > 0 after 3x sweep");
+    REQUIRE(st_sweep.pinned_rows == n_hot, "Suite 10: pinned_rows count drifted during eviction");
+
+    // 3) Re-query ALL n_hot pinned Zipf rows -> MUST incur 0 NVMe reads and 0 cache misses!
+    store.reset_stats();
+    std::vector<uint8_t> hot_dst(n_hot * kNg3Rb);
+    store.fetch_rows(hot_rids.data(), static_cast<int>(n_hot), hot_dst.data());
+    const auto st_check = store.stats();
+    REQUIRE(st_check.cache_misses == 0, "Suite 10: pinned Zipf rows suffered cache misses after 3x sweep!");
+    REQUIRE(st_check.nvme_read_ops == 0, "Suite 10: pinned Zipf rows triggered NVMe reads after 3x sweep!");
+    for (size_t i = 0; i < n_hot; ++i) {
+        REQUIRE(verify_row_cpu(hot_dst.data() + i * kNg3Rb, hot_rids[i] * kNg3Rb, kNg3Rb, file_seed),
+                "Suite 10: pinned Zipf row byte mismatch!");
+    }
+
+    // 4) Tree-32 async prefetcher exactness (`T = 32` branching tree with `start_idx = 1` split root+children!)
+    optc::PleHashParams params{};
+    params.multipliers[0] = 1000003LL;
+    params.multipliers[1] = 2000003LL;
+    params.multipliers[2] = 3000017LL;
+    params.eos            = 2;
+    params.total_rows     = total_rows;
+    params.shard_rows     = total_rows;
+    const int64_t per_h   = static_cast<int64_t>(total_rows / optc::kPleNgramHeads);
+    for (int h = 0; h < optc::kPleNgramHeads; ++h) {
+        params.head_sizes[h]   = per_h;
+        params.head_offsets[h] = static_cast<int64_t>(h) * per_h;
+    }
+    params.valid = true;
+
+    optc::DirectNvmeAsyncPrefetcher pre;
+    optc::DirectNvmeAsyncPrefetcher::Config pcfg{};
+    pcfg.spin_us        = 1000;
+    pcfg.use_euclid_mod = true;
+    pre.start(&store, params, pcfg);
+
+    constexpr int kTreeT = 32;
+    int32_t toks[kTreeT];
+    int32_t pars[kTreeT];
+    std::mt19937 rng(777);
+    toks[0] = 42;
+    pars[0] = -1;
+    for (int u = 1; u < kTreeT; ++u) {
+        toks[u] = static_cast<int32_t>(rng() % 4096u);
+        pars[u] = static_cast<int32_t>(rng() % static_cast<uint32_t>(u));
+    }
+    const optc::PleNgramHistory hist{17, 99};
+    std::vector<uint8_t> async_dst(static_cast<size_t>(kTreeT) * 16 * kNg3Rb, 0);
+    std::vector<uint8_t> sync_dst(static_cast<size_t>(kTreeT) * 16 * kNg3Rb, 0);
+    volatile uint32_t ack_seq = 0u;
+
+    const uint64_t tk_root = pre.submit_ng3_root(toks[0], hist, async_dst.data());
+    const uint64_t tk_tree = pre.submit_ng3_tree_tokens(
+        toks, pars, kTreeT, hist, async_dst.data(), nullptr, 55u, /*start_idx=*/1, &ack_seq);
+    pre.wait_ticket(tk_root);
+    pre.wait_ticket(tk_tree);
+    REQUIRE(ack_seq == 55u, "Suite 10: Tree-32 async prefetcher did not publish ack_seq=55");
+
+    // Reference synchronous compute
+    std::vector<uint64_t> ref_ids(static_cast<size_t>(kTreeT) * 16);
+    for (int u = 0; u < kTreeT; ++u) {
+        const int p1 = pars[u];
+        const int32_t prev1 = (p1 < 0) ? hist.prev1 : toks[p1];
+        const int p2 = (p1 < 0) ? -1 : pars[p1];
+        const int32_t prev2 = (p1 < 0) ? hist.prev2 : ((p2 < 0) ? hist.prev1 : toks[p2]);
+        optc::ple_ngram_row_ids_euclid(params, &toks[u], 1, optc::PleNgramHistory{prev1, prev2}, ref_ids.data() + static_cast<size_t>(u) * 16);
+    }
+    store.fetch_rows(ref_ids.data(), kTreeT * 16, sync_dst.data());
+    REQUIRE(std::memcmp(async_dst.data(), sync_dst.data(), async_dst.size()) == 0,
+            "Suite 10: Tree-32 async prefetcher output mismatch vs sync reference!");
+
+    pre.stop();
+    store.close();
+    std::printf("  [PASS] Suite 10: 16 MiB Zipf-Pinned CLOCK (%zu pinned, %llu evictions, 0 cold NVMe reads on re-check!) + Tree-32 split-root async prefetcher 0-bit exact!\n",
+                n_hot, static_cast<unsigned long long>(st_sweep.evictions));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1880,8 +2005,9 @@ int main(int argc, char** argv) {
         main_guard.path, main_bytes, main_seed,
         eof_guard.path, eof_bytes, eof_seed,
         ng3_ple_path, cpu_only, bench_ram_resident);
+    run_suite10_a9_zipf_pinned_and_tree32(main_guard.path, main_bytes, main_seed);
 
-    std::printf("\n[ALL PASS] Phase 3 + Wave F2 Direct NVMe & RAM-Resident PLE Cache: all %s suites passed!\n",
-                cpu_only ? "8 CPU" : "9");
+    std::printf("\n[ALL PASS] Phase 3 + Wave F2 + A9 Direct NVMe & RAM-Resident PLE Cache: all %s suites passed!\n",
+                cpu_only ? "9 CPU" : "10");
     return 0;
 }

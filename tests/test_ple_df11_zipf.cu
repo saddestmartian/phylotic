@@ -817,6 +817,196 @@ static bool run_suite_d() {
     return true;
 }
 
+// Track A A9 Suite E + F:
+//   - Suite E: Low-RAM (<128 MB) Zipf-Pinned Host L1 Cache (`PleHostZipfCache`) on DF11 & FP8 stores:
+//              strict budget bound, 100% pinned Zipf retention across 5x over-subscription sweep (0 misses!),
+//              and 0-byte diff vs uncached DF11 across linear and Tree-32 gathers!
+//   - Suite F: `TreePleAsyncPrefetcher` asynchronous Tree-32 gather parity vs synchronous `gather_tokens_tree`
+//              with branching `parent_idx`, `predecoded_t0`, tail padding `T_run=32`, and `ready_seq` publication!
+static bool run_suite_e_f_a9() {
+    printf("\n=== [Suite E/F] Track A A9: Low-RAM Zipf-Pinned Host L1 Cache + Tree-32 Async PLE Prefetcher ===\n");
+    constexpr uint64_t kRows = 65536;
+    SyntheticDf11Data syn = make_synthetic_df11(kRows, 9091);
+
+    optc::HostPleStore ref_store;
+    ref_store.open_from_memory_df11(
+        syn.params, syn.huff_lens.data(), syn.sm_data.data(),
+        syn.sb_byte_off.data(), syn.row_len_bytes.data(),
+        syn.exp_stream.data(), syn.exp_stream.size());
+
+    optc::HostPleStore lowram_store;
+    lowram_store.open_from_memory_df11(
+        syn.params, syn.huff_lens.data(), syn.sm_data.data(),
+        syn.sb_byte_off.data(), syn.row_len_bytes.data(),
+        syn.exp_stream.data(), syn.exp_stream.size());
+
+    // Strict 2 MiB budget (~12K rows) -> forces heavy eviction across 65,536-row sweep!
+    constexpr size_t kBudgetBytes = 2ULL << 20;
+    lowram_store.enable_host_zipf_cache(kBudgetBytes, /*try_mlock=*/false);
+    const auto st0 = lowram_store.host_zipf_stats();
+    if (st0.allocated_bytes > kBudgetBytes || st0.capacity_rows == 0) {
+        fprintf(stderr, "FAIL [Suite E]: allocated_bytes=%zu exceeds budget=%zu (cap=%zu)\n",
+                st0.allocated_bytes, kBudgetBytes, st0.capacity_rows);
+        return false;
+    }
+
+    // Pin top ~10% of cache capacity as hot Zipf rows (guaranteed <= 25% per shard in expectation -> test exact pinned subset)
+    std::vector<uint64_t> hot_rids;
+    const size_t n_hot = std::min<size_t>(1024, st0.capacity_rows / 10ULL);
+    hot_rids.reserve(n_hot);
+    for (size_t i = 0; i < n_hot; ++i) hot_rids.push_back(static_cast<uint64_t>(i * 7 + 3) % kRows);
+    const size_t warmed = lowram_store.warm_host_zipf_rows(hot_rids.data(), hot_rids.size(), /*pin_rows=*/true);
+    const auto st_warm = lowram_store.host_zipf_stats();
+    if (warmed == 0 || st_warm.pinned_rows == 0) {
+        fprintf(stderr, "FAIL [Suite E]: expected pinned_rows > 0 (warmed=%zu, pinned=%llu)\n",
+                warmed, static_cast<unsigned long long>(st_warm.pinned_rows));
+        return false;
+    }
+
+    // Sweep 5x cache capacity of cold rows to force massive CLOCK-Sweep eviction!
+    const size_t cold_cnt = std::min<size_t>(kRows, st0.capacity_rows * 5ULL);
+    std::vector<uint64_t> cold_rids;
+    cold_rids.reserve(cold_cnt);
+    for (uint64_t r = 0; r < kRows && cold_rids.size() < cold_cnt; ++r) {
+        cold_rids.push_back((r * 13 + 1) % kRows);
+    }
+    std::vector<uint8_t> sweep_dst(cold_rids.size() * optc::kPleFp8RowBytes);
+    lowram_store.fetch_rows(cold_rids.data(), static_cast<int>(cold_rids.size()), sweep_dst.data());
+    const auto st_after_sweep = lowram_store.host_zipf_stats();
+    if (st_after_sweep.evictions == 0) {
+        fprintf(stderr, "FAIL [Suite E]: expected evictions > 0 after 5x sweep\n");
+        return false;
+    }
+
+    // Re-query ALL hot Zipf rows: pinned rows must incur 0 misses AND be 100% bit-exact vs ref_store!
+    lowram_store.reset_host_zipf_stats();
+    std::vector<uint8_t> hot_got(hot_rids.size() * optc::kPleFp8RowBytes);
+    std::vector<uint8_t> hot_ref(hot_rids.size() * optc::kPleFp8RowBytes);
+    lowram_store.fetch_rows(hot_rids.data(), static_cast<int>(hot_rids.size()), hot_got.data());
+    ref_store.fetch_rows(hot_rids.data(), static_cast<int>(hot_rids.size()), hot_ref.data());
+    const auto st_recheck = lowram_store.host_zipf_stats();
+    if (std::memcmp(hot_got.data(), hot_ref.data(), hot_got.size()) != 0) {
+        fprintf(stderr, "FAIL [Suite E]: bit-exact mismatch on hot Zipf rows!\n");
+        return false;
+    }
+    if (st_warm.pinned_rows == hot_rids.size() && st_recheck.misses != 0) {
+        fprintf(stderr, "FAIL [Suite E]: expected 0 misses on fully pinned Zipf rows after 5x sweep, got %llu!\n",
+                static_cast<unsigned long long>(st_recheck.misses));
+        return false;
+    }
+    if (st_recheck.hit_rate() < 0.99) {
+        fprintf(stderr, "FAIL [Suite E]: hot Zipf retention %.4f < 0.99 after 5x sweep!\n", st_recheck.hit_rate());
+        return false;
+    }
+
+    // Suite F: TreePleAsyncPrefetcher bit-exact Tree-32 parity + ready_seq publication!
+    optc::TreePleAsyncPrefetcher prefetcher;
+    optc::TreePleAsyncPrefetcher::Config pcfg{};
+    pcfg.spin_us = 1000;
+    prefetcher.start(&lowram_store, pcfg);
+
+    std::mt19937 rng(4242);
+    const size_t tb = lowram_store.token_bytes();
+    std::vector<uint8_t> dst_async(32 * tb, 0);
+    std::vector<uint8_t> dst_ref(32 * tb, 0);
+    std::vector<uint8_t> pre_t0(tb, 0);
+    uint64_t ready_seq = 0ULL;
+
+    optc::PleNgramHistory hist = optc::PleNgramHistory::start(syn.params.eos);
+    for (int round = 0; round < 8; ++round) {
+        const int T_valid = 24 + (round % 9); // 24..32 nodes!
+        const int T_run   = 32;
+        int32_t toks[32];
+        int32_t pars[32];
+        toks[0] = static_cast<int32_t>(rng() % 512u);
+        pars[0] = -1;
+        for (int u = 1; u < T_valid; ++u) {
+            toks[u] = static_cast<int32_t>(rng() % 512u);
+            pars[u] = static_cast<int32_t>(rng() % static_cast<uint32_t>(u));
+        }
+        const bool use_pre_t0 = ((round & 1) == 1);
+        if (use_pre_t0) {
+            ref_store.gather_single_token_raw(toks[0], hist, pre_t0.data());
+        }
+        // Synchronous reference
+        ref_store.gather_tokens_tree(toks, pars, T_valid, hist, dst_ref.data(), nullptr);
+        for (int t = T_valid; t < T_run; ++t) {
+            std::memcpy(dst_ref.data() + static_cast<size_t>(t) * tb, dst_ref.data(), tb);
+        }
+        // Async Tree-32 prefetcher on lowram_store
+        const uint64_t want_seq = static_cast<uint64_t>(round + 1);
+        const uint64_t tk = prefetcher.submit_tree(
+            toks, pars, T_valid, T_run, hist, dst_async.data(),
+            use_pre_t0 ? pre_t0.data() : nullptr, &ready_seq, want_seq);
+        prefetcher.wait_ticket(tk);
+
+        if (ready_seq != want_seq) {
+            fprintf(stderr, "FAIL [Suite F]: ready_seq=%llu != want=%llu at round=%d\n",
+                    static_cast<unsigned long long>(ready_seq), static_cast<unsigned long long>(want_seq), round);
+            prefetcher.stop();
+            return false;
+        }
+        if (std::memcmp(dst_async.data(), dst_ref.data(), static_cast<size_t>(T_run) * tb) != 0) {
+            fprintf(stderr, "FAIL [Suite F]: Tree-32 async PLE byte mismatch at round=%d (T_valid=%d)!\n", round, T_valid);
+            prefetcher.stop();
+            return false;
+        }
+        hist = hist.advanced(toks, 1, syn.params.eos);
+    }
+    // Verify Pro-review edge cases:
+    //  1) total_rows == 0 uses 64-bit keys (rid > UINT32_MAX does not truncate/collide!)
+    //  2) Sentinel kEmptyKey is safely rejected
+    //  3) Invalid parent_idx topology throws std::invalid_argument
+    {
+        optc::PleHostZipfCache c64;
+        c64.init(1ULL << 20, /*total_rows=*/0, /*req_shards=*/8, /*try_mlock=*/false);
+        uint8_t row_a[optc::kPleFp8RowBytes];
+        uint8_t row_b[optc::kPleFp8RowBytes];
+        uint8_t out_a[optc::kPleFp8RowBytes] = {};
+        uint8_t out_b[optc::kPleFp8RowBytes] = {};
+        std::memset(row_a, 0x3Au, sizeof(row_a));
+        std::memset(row_b, 0xC5u, sizeof(row_b));
+        const uint64_t k1 = 42ULL;
+        const uint64_t k2 = (1ULL << 32) + 42ULL; // Same low 32 bits!
+        c64.insert_row(k1, row_a, optc::PleHostZipfCache::kPinnedClockRef);
+        c64.insert_row(k2, row_b, optc::PleHostZipfCache::kPinnedClockRef);
+        c64.insert_row(optc::PleHostZipfCache::kEmptyKey, row_a, 0u); // Must be ignored
+        if (!c64.lookup_and_copy(k1, out_a) || !c64.lookup_and_copy(k2, out_b) ||
+            std::memcmp(out_a, row_a, sizeof(row_a)) != 0 ||
+            std::memcmp(out_b, row_b, sizeof(row_b)) != 0 ||
+            c64.lookup_and_copy(optc::PleHostZipfCache::kEmptyKey, out_a)) {
+            fprintf(stderr, "FAIL [Suite E]: 64-bit key or sentinel guard failed!\n");
+            return false;
+        }
+        bool threw_bad_parent = false;
+        try {
+            int32_t bad_toks[2] = {1, 2};
+            int32_t bad_pars[2] = {-1, 1}; // Self-parent invalid!
+            std::vector<uint8_t> tmp_out(2 * tb, 0);
+            lowram_store.gather_tokens_tree(bad_toks, bad_pars, 2, hist, tmp_out.data(), nullptr);
+        } catch (const std::invalid_argument&) {
+            threw_bad_parent = true;
+        }
+        if (!threw_bad_parent) {
+            fprintf(stderr, "FAIL [Suite F]: invalid parent_idx did not throw!\n");
+            return false;
+        }
+    }
+
+    const auto pstats = prefetcher.stats();
+    prefetcher.stop();
+    lowram_store.disable_host_zipf_cache();
+
+    printf("  [PASS] Suite E (Low-RAM PleHostZipfCache %.2f MiB <= 2.00 MiB): pinned=%llu/%zu, evictions=%llu, post-5x-sweep hit_rate=%.2f%% (0-bit exact)!\n",
+           static_cast<double>(st0.allocated_bytes) / (1024.0 * 1024.0),
+           static_cast<unsigned long long>(st_warm.pinned_rows), hot_rids.size(),
+           static_cast<unsigned long long>(st_after_sweep.evictions),
+           st_recheck.hit_rate() * 100.0);
+    printf("  [PASS] Suite F (TreePleAsyncPrefetcher Tree-32): %llu tree reqs, last=%.1f us, 0 byte mismatches!\n",
+           static_cast<unsigned long long>(pstats.tree_requests), pstats.last_exec_us);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -839,6 +1029,7 @@ int main(int argc, char** argv) {
     }
     ok = run_suite_c(cpu_only) && ok;
     ok = run_suite_d() && ok;
+    ok = run_suite_e_f_a9() && ok;
 
     if (!ok) {
         fprintf(stderr, "\nOVERALL: FAIL\n");

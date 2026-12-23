@@ -693,6 +693,9 @@ static void print_cli_usage(const char* prog) {
         "  --drafter <path.jane>          Speculative drafter container (DMTP / Tree-DFlash2)\n"
         "  --ple-file <path.ple>          Direct NVMe PLE table (Flash-Next)\n"
         "  --ple-df11 <path.bin>          DF11 compressed PLE table (Qwen4)\n"
+        "  --ple-cache-mb <MiB>           Host PLE cache budget in MiB (Flash-Next CLOCK / Qwen4 low-RAM Zipf)\n"
+        "  --ple-low-ram                  Enable <128 MB Zipf-pinned low-RAM PLE mode (auto on <=28 GB RAM)\n"
+        "  --no-ple-low-ram               Disable automatic low-RAM PLE mode\n"
         "  --tokenizer <path.json>        Tokenizer JSON (tokenizer.json / tekken.json)\n"
         "  --host <addr>                  Bind address (default: 127.0.0.1)\n"
         "  --port <port>                  Bind port (default: 8099)\n"
@@ -836,6 +839,14 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         else if (std::strcmp(argv[i], "--ple-cache-mb") == 0 && i + 1 < argc) {
             cfg.ple_cache_mb = static_cast<size_t>((std::max)(16, std::atoi(argv[++i])));
+        }
+        else if (std::strcmp(argv[i], "--ple-low-ram") == 0) {
+            cfg.ple_low_ram = true;
+            cfg.ple_low_ram_explicit = true;
+        }
+        else if (std::strcmp(argv[i], "--no-ple-low-ram") == 0) {
+            cfg.ple_low_ram = false;
+            cfg.ple_low_ram_explicit = true;
         }
         else if (std::strcmp(argv[i], "--reasoning-effort") == 0 && i + 1 < argc) {
             cfg.reasoning_effort = argv[++i];

@@ -586,9 +586,33 @@ PleVramCacheView HostPleStoreBox::vram_cache() const noexcept {
     return PleVramCacheView{vc.vram_bytes(), vc.total_slots(), vc.num_sets()};
 }
 void HostPleStoreBox::start_background_df11_warm() { if (raw) raw->start_background_df11_warm(); }
+void HostPleStoreBox::enable_host_zipf_cache(size_t budget_bytes, bool try_mlock) {
+    if (raw) raw->enable_host_zipf_cache(budget_bytes, try_mlock);
+}
+bool HostPleStoreBox::has_host_zipf_cache() const noexcept { return raw && raw->has_host_zipf_cache(); }
+size_t HostPleStoreBox::host_zipf_allocated_bytes() const noexcept {
+    return raw ? raw->host_zipf_stats().allocated_bytes : 0ULL;
+}
+size_t HostPleStoreBox::host_zipf_capacity_rows() const noexcept {
+    return raw ? raw->host_zipf_stats().capacity_rows : 0ULL;
+}
+bool HostPleStoreBox::host_zipf_mlocked() const noexcept {
+    return raw ? raw->host_zipf_stats().mlocked : false;
+}
+void HostPleStoreBox::start_background_warm_host_zipf_vocab(
+    std::vector<int32_t> hot_tokens, std::vector<int32_t> hot_prev_tokens, bool pin_rows, size_t max_rows
+) {
+    if (raw) raw->start_background_warm_host_zipf_vocab(std::move(hot_tokens), std::move(hot_prev_tokens), pin_rows, max_rows);
+}
+size_t HostPleStoreBox::prewarm_vram_zipf_vocab(
+    const int32_t* hot_tokens, size_t n_tokens, const int32_t* hot_prev_tokens, size_t n_prev, size_t max_rows
+) {
+    return raw ? raw->prewarm_vram_zipf_vocab(hot_tokens, n_tokens, hot_prev_tokens, n_prev, max_rows) : 0ULL;
+}
 void HostPleStoreBox::gather_tokens(const int32_t* tok_ids, int n_tokens, const PleNgramHistory& hist, uint8_t* dst_bytes) const {
     if (raw) raw->gather_tokens(tok_ids, n_tokens, *reinterpret_cast<const optc::PleNgramHistory*>(&hist), dst_bytes);
 }
+uint64_t detect_host_total_ram_bytes() noexcept { return optc::detect_host_total_ram_bytes(); }
 
 EngineHostPleRef::operator bool() const noexcept { return eng_raw && eng_raw->host_ple != nullptr; }
 const HostPleStoreBox* EngineHostPleRef::operator->() const noexcept {

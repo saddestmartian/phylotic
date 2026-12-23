@@ -19,6 +19,7 @@ inline constexpr float kGdnQScale           = 0.08838834764831845f; // 1 / sqrt(
 inline constexpr int   kIdxTopKBlk          = 512;                  // 2048 / 4
 inline constexpr int   kIdxSlotCap          = 513;                  // 512 complete + 1 partial tail block
 inline constexpr int   kMaxSpecCap          = 64;                   // Covers B=8 DFlash-2 & K=63 SessionSam
+inline constexpr int   kPleTreeMaxT         = 32;                   // Track A A9: Async Tree-32 PLE prefetcher cap
 inline constexpr int   kMaxTopK             = 64;
 inline constexpr int   kWhileRingCap        = 256;
 inline constexpr int   kSpecWhileMaxRnd     = 64;
@@ -105,7 +106,7 @@ struct alignas(64) PleServiceMappedIO {
     volatile int32_t  hist_prev1;
     volatile int32_t  hist_prev2;
     volatile int32_t  tok_ids[kMaxSpecCap];
-    volatile int32_t  parent_idx[kSpecMaxB];
+    volatile int32_t  parent_idx[kPleTreeMaxT];
     alignas(64) uint16_t raw_u16[kMaxSpecCap * 16 * 31];
 };
 
@@ -771,9 +772,10 @@ extern void ple_store_stop(PleStoreHandle* h) noexcept;
 extern bool ple_store_is_ram_resident(const PleStoreHandle* h) noexcept;
 extern int32_t ple_store_eos(const PleStoreHandle* h) noexcept;
 extern PleCacheStatsPod ple_store_stats(const PleStoreHandle* h) noexcept;
+extern size_t ple_store_cache_capacity_rows(const PleStoreHandle* h) noexcept;
 extern void ple_store_start_bg_warm(
     PleStoreHandle* h, const int32_t* hot_toks, size_t n_toks,
-    const int32_t* hot_prev, size_t n_prev, uint64_t max_rows);
+    const int32_t* hot_prev, size_t n_prev, uint64_t max_rows, bool pin_hot = true);
 extern uint64_t ple_store_submit_ng3_root(
     PleStoreHandle* h, int32_t root_tok, PleNgramHistoryPod hist, uint16_t* dst_u16);
 extern void ple_store_fetch_ng3_inline(

@@ -1474,9 +1474,30 @@ private:
         }
 
         const int env_mb = fn_env_int("OPTC_PLE_CACHE_MB", 0);
+        const char* low_ram_env = std::getenv("OPTC_PLE_LOW_RAM");
+        const bool env_low_ram_set = (low_ram_env != nullptr && *low_ram_env != '\0');
+        const bool env_low_ram_val = env_low_ram_set && fn_env_bool("OPTC_PLE_LOW_RAM", false);
+        uint64_t total_phys_ram = 0ULL;
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) total_phys_ram = static_cast<uint64_t>(ms.ullTotalPhys);
+        }
+#else
+        {
+            struct sysinfo si{};
+            if (sysinfo(&si) == 0) total_phys_ram = static_cast<uint64_t>(si.totalram) * static_cast<uint64_t>(si.mem_unit);
+        }
+#endif
+        const bool auto_low_ram = (total_phys_ram > 0ULL) && (total_phys_ram <= (28ULL << 30));
+        const bool want_low_ram = cfg_.ple_low_ram_explicit
+            ? cfg_.ple_low_ram
+            : (env_low_ram_set ? env_low_ram_val : auto_low_ram);
+        const size_t default_mb = want_low_ram ? 96ULL : 2048ULL; // <128 MB strictly on 16-24 GB RAM hosts!
         const size_t cache_mb = (cfg_.ple_cache_mb > 0)
             ? cfg_.ple_cache_mb
-            : ((env_mb > 0) ? static_cast<size_t>(env_mb) : 2048ULL);
+            : ((env_mb > 0) ? static_cast<size_t>(env_mb) : default_mb);
         ple_cache_bytes_ = cache_mb << 20;
 
         const size_t staging_max_rows =
@@ -1490,8 +1511,8 @@ private:
 
     void start_ple_background_warm() {
         if (!ple_loaded_ || !fn_ple_bg_warm_enabled()) return;
-        // Skip tiny synthetic mini models or very small cache caps
-        if (ple_cache_bytes_ < (256ULL << 20) || V_ < 4096) return;
+        // Skip tiny synthetic mini models or sub-16 MiB cache caps; allow <128 MiB low-RAM Zipf pinning!
+        if (ple_cache_bytes_ < (16ULL << 20) || V_ < 4096) return;
         std::vector<int32_t> hot_toks;
         hot_toks.reserve(256);
         for (int32_t t = 0; t < 128 && t < V_; ++t) hot_toks.push_back(t);
@@ -1515,10 +1536,16 @@ private:
         std::vector<int32_t> hot_prev;
         hot_prev.push_back(fn_launch::ple_store_eos(ple_store_.get()));
         for (size_t i = 0; i < hot_toks.size() && i < 64; ++i) hot_prev.push_back(hot_toks[i]);
-        // Cap to 262,144 rows (~16 MiB CLOCK entries) so warm finishes quickly with zero RSS spike!
+        // Cap to min(262,144, cache_capacity/4) and permanently pin top Zipf unigrams/bigrams
+        // so streaming prefill sweeps NEVER evict hot decode rows even on <128 MB low-RAM caches!
+        const size_t cap_rows = fn_launch::ple_store_cache_capacity_rows(ple_store_.get());
+        const size_t max_rows = (cap_rows > 0)
+            ? (std::min)(static_cast<size_t>(262144ULL), (std::max)(static_cast<size_t>(1024ULL), cap_rows / 4ULL))
+            : 262144ULL;
+        const bool pin_hot = fn_env_bool("OPTC_PLE_ZIPF_PIN", true);
         fn_launch::ple_store_start_bg_warm(
             ple_store_.get(), hot_toks.data(), hot_toks.size(),
-            hot_prev.data(), hot_prev.size(), /*max_rows=*/262144ULL);
+            hot_prev.data(), hot_prev.size(), max_rows, pin_hot);
     }
 
     void load_target_weights(
@@ -2709,14 +2736,15 @@ private:
         if (rseq == last_serviced_ple_seq_) return;
         std::atomic_thread_fence(std::memory_order_acquire);
 
-        const int T        = (std::max)(1, (std::min)(static_cast<int>(h_ple_io_->req_T), fn_launch::kSpecMaxB));
         const bool is_tree = (h_ple_io_->req_is_tree != 0);
+        const int max_T    = is_tree ? fn_launch::kPleTreeMaxT : fn_launch::kMaxSpecCap;
+        const int T        = (std::max)(1, (std::min)(static_cast<int>(h_ple_io_->req_T), max_T));
         const int32_t hp1  = h_ple_io_->hist_prev1;
         const int32_t hp2  = h_ple_io_->hist_prev2;
         const fn_launch::PleNgramHistoryPod hist{hp1, hp2};
 
-        int32_t toks[fn_launch::kSpecMaxB];
-        int32_t pars[fn_launch::kSpecMaxB];
+        int32_t toks[fn_launch::kMaxSpecCap];
+        int32_t pars[fn_launch::kPleTreeMaxT];
         for (int i = 0; i < T; ++i) {
             toks[i] = h_ple_io_->tok_ids[i];
             if (is_tree) pars[i] = h_ple_io_->parent_idx[i];

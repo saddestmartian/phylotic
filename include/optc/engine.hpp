@@ -2898,6 +2898,8 @@ public:
     uint64_t  ple_ready_seq_counter_ = 0;
     uint64_t  z4s_ple_wait_max_cycles_ = 600000000ULL;
     bool      last_captured_l0_overlap_ple = false;
+    size_t    last_captured_tree_mapped_in_bytes = 0;
+    bool      last_captured_tree_l0_overlap_ple  = false;
 #ifdef _WIN32
     HANDLE    z4s_wait_timer_ = nullptr;
 #endif
@@ -3178,6 +3180,7 @@ public:
     bool     use_z4s_hybrid_sync_spec   = false; // OPTC_Z4S_HYBRID_SYNC_SPEC: Wave Z4s W-4 opt-in mapped-out spin for T>=2 spec_verify
     bool     use_z4s_l0_overlap_ple     = true;  // OPTC_Z4S_L0_OVERLAP_PLE: Wave Z4s W-3 Layer-0 overlapped 1T serial DF11 PLE + zero-copy mapped-wait dequant (T==1)
     bool     use_z5_spec_l0_overlap_ple = true;  // OPTC_Z5_SPEC_L0_OVERLAP_PLE: Wave Z5 Layer-0 overlapped DF11 PLE wait for spec_verify_graphs (T=2..64, DMTP + SAM!)
+    bool     use_a9_tree_l0_overlap_ple = true;  // OPTC_A9_TREE_L0_OVERLAP_PLE: Track A A9 Layer-0 overlapped Tree-32 async PLE gather + zero-copy mapped-wait dequant
     bool     use_qsa_dsa_graph_if       = false; // OPTC_QSA_DSA_GRAPH_IF: Wave Z5 opt-in (Step 5b: Blackwell If-node barrier +650 us/r vs hidden st_aux)
     bool     use_z4b_chain_decode       = true;  // OPTC_Z4B_CHAIN_DECODE: Wave Z4b W-1 Depth-2 pre-queued self-chained conditional decode_graphs[1] (kills WDDM launch gap!)
     bool     use_z4s_prio_draft_first   = false; // OPTC_Z4S_PRIO_DRAFT_FIRST: Wave Z4s W-5 opt-in stream priorities (st_main high, st_commit low) + n_commit<=4 draft-first
@@ -3247,6 +3250,8 @@ public:
     std::unordered_map<int, cudaGraphExec_t> tree_verify_sparse_sampled_graphs;
     std::unordered_map<int, GraphSampleKey>  tree_verify_graph_sample;
     std::unordered_map<int, bool>            tree_verify_graph_mapped;
+    std::unordered_map<int, size_t>          tree_verify_graph_mapped_in_bytes;
+    std::unordered_map<int, bool>            tree_verify_graph_l0_overlap_ple;
     // Wave 3D1 + 6D: MoE-TiDAR & M3-SoloSpec-MoE Dual-Mode CUDA Graphs
     SoloSpecM3Adapter*                       solospec_adapter        = nullptr; // Wave 6D: optional Row-Selective LoRA + [MASK]/pos/soft-carry
     bool                                     tidar_verifier_reuse    = true;    // Wave 6D: Verifier-Expert-Reuse (0 extra experts!)
@@ -3365,6 +3370,7 @@ public:
         z4s_hybrid_spin_margin_us_   = std::max(0, optc_env_int("OPTC_Z4S_HYBRID_SPIN_MARGIN_US", 15000));
         use_z4s_l0_overlap_ple       = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4S_L0_OVERLAP_PLE", true);
         use_z5_spec_l0_overlap_ple   = use_z3_mapped_in && optc_env_bool("OPTC_Z5_SPEC_L0_OVERLAP_PLE", true);
+        use_a9_tree_l0_overlap_ple   = use_z3_mapped_in && optc_env_bool("OPTC_A9_TREE_L0_OVERLAP_PLE", true);
         use_qsa_dsa_graph_if         = optc_env_bool("OPTC_QSA_DSA_GRAPH_IF", false);
         use_z4b_chain_decode         = use_z4a_decode_mapped_in && optc_env_bool("OPTC_Z4B_CHAIN_DECODE",   true);
         z4b_chain_chunk_steps_       = std::max(4, std::min(kChainWhileRingCap, optc_env_int("OPTC_Z4B_CHAIN_CHUNK_STEPS", 128)));
@@ -3698,6 +3704,8 @@ public:
         decode_graph_l0_overlap_ple.clear();
         spec_verify_graph_mapped_in_bytes.clear();
         spec_verify_graph_l0_overlap_ple.clear();
+        tree_verify_graph_mapped_in_bytes.clear();
+        tree_verify_graph_l0_overlap_ple.clear();
         free_decode_chain_graphs();
         destroy_batch_graphs();
     }
@@ -3748,6 +3756,28 @@ public:
             && use_packed_h2d
             && !canonical_prefix_invariant
             && (T >= 2) && (T <= 64)
+            && ple.enabled
+            && (ple.embed_table == nullptr)
+            && (host_ple != nullptr)
+            && host_ple->is_loaded()
+            && !host_ple->is_int4()
+            && !use_ple_vram_cache_for(T)
+            && (h_io_packed != nullptr)
+            && (d_io_packed != nullptr)
+            && (d_io_packed_mapped != nullptr)
+            && (h_ple_raw_pinned != nullptr)
+            && (dPleRaw != nullptr)
+            && (dPleTargetSeq != nullptr)
+            && (h_ple_ready_seq != nullptr)
+            && (d_ple_ready_seq_mapped != nullptr);
+    }
+
+    inline bool can_use_a9_tree_l0_overlap_ple(int T) const noexcept {
+        return use_a9_tree_l0_overlap_ple
+            && (T >= 1) && (T <= kTreeVerifyMaxNodes)
+            && use_z3_mapped_in
+            && use_packed_h2d
+            && !canonical_prefix_invariant
             && ple.enabled
             && (ple.embed_table == nullptr)
             && (host_ple != nullptr)
@@ -12326,6 +12356,26 @@ public:
         const bool use_dual = !(single_stream_t1 && T == 1);
         cudaStream_t aux_st = use_dual ? st_aux : st_main;
 
+        // Track A A9: Zero-copy mapped input gather + Layer-0 overlapped Tree-32 PLE wait inside captured tree graphs!
+        cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+        const bool tree_body_capturing = (cudaStreamIsCapturing(st_main, &cap_st) == cudaSuccess) &&
+                                         (cap_st == cudaStreamCaptureStatusActive);
+        last_captured_tree_mapped_in_bytes = 0;
+        last_captured_tree_l0_overlap_ple  = false;
+        if (tree_body_capturing && can_use_a9_tree_l0_overlap_ple(T)) {
+            const size_t copy_end    = io_off_pos + static_cast<size_t>(T) * sizeof(int32_t);
+            const size_t copy_bytes  = copy_end - io_off_tm;
+            const size_t aligned_b   = (copy_bytes + 15u) & ~static_cast<size_t>(15u);
+            const size_t max_safe    = io_packed_total - io_off_tm;
+            const size_t launch_b    = (aligned_b <= max_safe) ? aligned_b : copy_bytes;
+            if (launch_b > 0) {
+                launch_optc_copy_bytes_compute(
+                    d_io_packed + io_off_tm, d_io_packed_mapped + io_off_tm, launch_b, st_main);
+                last_captured_tree_mapped_in_bytes = copy_bytes;
+                last_captured_tree_l0_overlap_ple  = true;
+            }
+        }
+
         kernels::launch_embed_to_hc4(dTokIn, embed_tokens, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
@@ -12339,6 +12389,25 @@ public:
                 if (ple.embed_table != nullptr) {
                     int n_e = T * ple.embed_dim;
                     ple_embed_gather_kernel<<<(n_e + 255) / 256, 256, 0, st_main>>>(dTokIn, ple.embed_table, dPleIn, T, ple.embed_dim);
+                } else if (tree_body_capturing && last_captured_tree_l0_overlap_ple) {
+                    if (T == 1) {
+                        kernels::launch_ple_dequant_fp8_mapped_wait(
+                            d_io_packed_mapped + io_off_ple,
+                            d_ple_ready_seq_mapped,
+                            dPleTargetSeq,
+                            host_ple->params().weight_scale,
+                            dPleIn,
+                            z4s_ple_wait_max_cycles_,
+                            st_main);
+                    } else {
+                        optc_ple_dequant_fp8_mapped_wait_batch_kernel<<<T, 256, 0, st_main>>>(
+                            d_io_packed_mapped + io_off_ple,
+                            d_ple_ready_seq_mapped,
+                            dPleTargetSeq,
+                            host_ple->params().weight_scale,
+                            dPleIn,
+                            z4s_ple_wait_max_cycles_);
+                    }
                 } else {
                     launch_host_ple_dequant_layer1(T);
                 }
@@ -12746,6 +12815,8 @@ public:
             cudaGraphExecDestroy(tree_verify_sparse_sampled_graphs[T_g]);
             tree_verify_sparse_sampled_graphs.erase(T_g);
         }
+        tree_verify_graph_mapped_in_bytes.erase(T_g);
+        tree_verify_graph_l0_overlap_ple.erase(T_g);
         wait_prefix_d2h_host();
         OPTC_CK(cudaStreamSynchronize(st_main));
         const bool split_dense_sparse = !canonical_prefix_invariant && kernels::optc_use_w8a1_t32();
@@ -12762,8 +12833,10 @@ public:
 
         const bool can_extract_dist = (T_g <= 64 && (d_topk_dist_mapped != nullptr || d_topk_dist_fallback != nullptr));
         tree_verify_graphs[T_g] = capture_one(/*use_dev_sampler=*/true, /*argmax_only=*/false, /*sparse_mode=*/!split_dense_sparse, /*extract_dist=*/false);
-        tree_verify_graph_sample[T_g] = current_sample_key();
-        tree_verify_graph_mapped[T_g] = want_mapped_out(T_g);
+        tree_verify_graph_sample[T_g]          = current_sample_key();
+        tree_verify_graph_mapped[T_g]          = want_mapped_out(T_g);
+        tree_verify_graph_mapped_in_bytes[T_g] = last_captured_tree_mapped_in_bytes;
+        tree_verify_graph_l0_overlap_ple[T_g]  = last_captured_tree_l0_overlap_ple;
         if (can_use_lmhead_tc(T_g)) {
             tree_verify_argmax_graphs[T_g] = capture_one(/*use_dev_sampler=*/false, /*argmax_only=*/true, /*sparse_mode=*/!split_dense_sparse, /*extract_dist=*/false);
         }
@@ -12875,11 +12948,29 @@ public:
             tm.committed_pos[t] = committed_last;
         }
 
+        const size_t want_tree_map_b = (io_off_pos + static_cast<size_t>(T_run) * sizeof(int32_t)) - io_off_tm;
+        const auto oit_a9 = (graph_exec != nullptr) ? tree_verify_graph_l0_overlap_ple.find(T_run) : tree_verify_graph_l0_overlap_ple.end();
+        const bool graph_l0_overlap_ple = (oit_a9 != tree_verify_graph_l0_overlap_ple.end() && oit_a9->second);
+        const auto mit_a9 = (graph_exec != nullptr) ? tree_verify_graph_mapped_in_bytes.find(T_run) : tree_verify_graph_mapped_in_bytes.end();
+        const size_t captured_map_b = (mit_a9 != tree_verify_graph_mapped_in_bytes.end()) ? mit_a9->second : 0;
+        const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_a9_tree_l0_overlap_ple(T_run)
+                                   && (captured_map_b == want_tree_map_b) && (captured_map_b > 0);
+        if (graph_l0_overlap_ple && !l0_overlap_valid) {
+            graph_exec = nullptr;
+        }
+        bool do_l0_overlap_ple = false;
+        uint64_t l0_overlap_seq = 0ULL;
+
         if (packed_h2d) {
             sync_pending_prefill_ple_io();
             fill_sample_params_struct(*reinterpret_cast<kernels::SampleParamsDevice*>(h_io_packed + io_off_sp), /*apply_batch_pen=*/false);
             size_t copy_end = io_off_pos + static_cast<size_t>(T_run) * sizeof(int32_t);
-            if (use_ple_vram_cache_for(T_run)) {
+            if (graph_exec != nullptr && l0_overlap_valid) {
+                l0_overlap_seq = ++ple_ready_seq_counter_;
+                *reinterpret_cast<uint64_t*>(h_io_packed + io_off_ple_seq) = l0_overlap_seq;
+                std::atomic_thread_fence(std::memory_order_release);
+                do_l0_overlap_ple = true;
+            } else if (use_ple_vram_cache_for(T_run)) {
                 OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_tm, h_io_packed + io_off_tm, copy_end - io_off_tm, cudaMemcpyHostToDevice, st_main));
                 upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), plan.size, T_run, /*allow_anchor_prefetch=*/true);
             } else {
@@ -12918,6 +13009,21 @@ public:
                 }
             }
             OPTC_CK(cudaGraphLaunch(launch_exec, st_main));
+            if (do_l0_overlap_ple) {
+                (void)cudaStreamQuery(st_main);
+                std::exception_ptr ple_ex = nullptr;
+                try {
+                    gather_host_ple_raw_tree_with_anchor_prefetch(
+                        plan.token_ids.data(), plan.parent_idx.data(), plan.size, T_run, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
+                } catch (...) {
+                    ple_ex = std::current_exception();
+                }
+                store_release_u64_host(h_ple_ready_seq, l0_overlap_seq);
+                if (ple_ex) {
+                    (void)cudaStreamSynchronize(st_main);
+                    std::rethrow_exception(ple_ex);
+                }
+            }
             out_mapped = tree_verify_graph_mapped[T_run];
             last_out_was_mapped = out_mapped;
         } else {
@@ -13024,11 +13130,29 @@ public:
             tm.committed_pos[t] = committed_last;
         }
 
+        const size_t want_tree_map_bs = (io_off_pos + static_cast<size_t>(T_run) * sizeof(int32_t)) - io_off_tm;
+        const auto oit_a9s = (graph_exec != nullptr) ? tree_verify_graph_l0_overlap_ple.find(T_run) : tree_verify_graph_l0_overlap_ple.end();
+        const bool graph_l0_overlap_ple = (oit_a9s != tree_verify_graph_l0_overlap_ple.end() && oit_a9s->second);
+        const auto mit_a9s = (graph_exec != nullptr) ? tree_verify_graph_mapped_in_bytes.find(T_run) : tree_verify_graph_mapped_in_bytes.end();
+        const size_t captured_map_b = (mit_a9s != tree_verify_graph_mapped_in_bytes.end()) ? mit_a9s->second : 0;
+        const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_a9_tree_l0_overlap_ple(T_run)
+                                   && (captured_map_b == want_tree_map_bs) && (captured_map_b > 0);
+        if (graph_l0_overlap_ple && !l0_overlap_valid) {
+            graph_exec = nullptr;
+        }
+        bool do_l0_overlap_ple = false;
+        uint64_t l0_overlap_seq = 0ULL;
+
         if (packed_h2d) {
             sync_pending_prefill_ple_io();
             fill_sample_params_struct(*reinterpret_cast<kernels::SampleParamsDevice*>(h_io_packed + io_off_sp), /*apply_batch_pen=*/false);
             size_t copy_end = io_off_pos + static_cast<size_t>(T_run) * sizeof(int32_t);
-            if (use_ple_vram_cache_for(T_run)) {
+            if (graph_exec != nullptr && l0_overlap_valid) {
+                l0_overlap_seq = ++ple_ready_seq_counter_;
+                *reinterpret_cast<uint64_t*>(h_io_packed + io_off_ple_seq) = l0_overlap_seq;
+                std::atomic_thread_fence(std::memory_order_release);
+                do_l0_overlap_ple = true;
+            } else if (use_ple_vram_cache_for(T_run)) {
                 OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_tm, h_io_packed + io_off_tm, copy_end - io_off_tm, cudaMemcpyHostToDevice, st_main));
                 upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), plan.size, T_run, /*allow_anchor_prefetch=*/true);
             } else {
@@ -13049,6 +13173,21 @@ public:
 
         if (graph_exec != nullptr) {
             OPTC_CK(cudaGraphLaunch(graph_exec, st_main));
+            if (do_l0_overlap_ple) {
+                (void)cudaStreamQuery(st_main);
+                std::exception_ptr ple_ex = nullptr;
+                try {
+                    gather_host_ple_raw_tree_with_anchor_prefetch(
+                        plan.token_ids.data(), plan.parent_idx.data(), plan.size, T_run, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
+                } catch (...) {
+                    ple_ex = std::current_exception();
+                }
+                store_release_u64_host(h_ple_ready_seq, l0_overlap_seq);
+                if (ple_ex) {
+                    (void)cudaStreamSynchronize(st_main);
+                    std::rethrow_exception(ple_ex);
+                }
+            }
         } else {
             enqueue_tree_verify_body(T_run, /*use_dev_sampler=*/true, /*argmax_only=*/false, /*sparse_mode=*/tree_sparse, /*extract_dist=*/true);
         }
@@ -15402,12 +15541,12 @@ public:
             size_t copy_end = io_off_pos + static_cast<size_t>(T_tot) * sizeof(int32_t);
             if (use_ple_vram_cache_for(T_ver + 1)) {
                 OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_tm, h_io_packed + io_off_tm, copy_end - io_off_tm, cudaMemcpyHostToDevice, st_main));
-                upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1);
+                upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1, /*allow_anchor_prefetch=*/true);
             } else {
                 if (host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
                     const size_t tok_bytes = host_ple->token_bytes();
-                    host_ple->gather_tokens_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, ple_history, h_ple_raw_pinned);
-                    std::memcpy(h_ple_raw_pinned + static_cast<size_t>(T_ver) * tok_bytes, h_ple_raw_pinned, tok_bytes);
+                    gather_host_ple_raw_tree_with_anchor_prefetch(
+                        plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
                     copy_end = io_off_ple + static_cast<size_t>(T_ver + 1) * tok_bytes;
                 }
                 OPTC_CK(cudaMemcpyAsync(d_io_packed + io_off_tm, h_io_packed + io_off_tm, copy_end - io_off_tm, cudaMemcpyHostToDevice, st_main));
@@ -15417,11 +15556,11 @@ public:
             OPTC_CK(cudaMemcpyAsync(dPosIds,   h_pos, static_cast<size_t>(T_tot) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
             OPTC_CK(cudaMemcpyAsync(dTreeMeta, &tm,   sizeof(TreeDeviceMeta), cudaMemcpyHostToDevice, st_main));
             if (use_ple_vram_cache_for(T_ver + 1)) {
-                upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1);
+                upload_host_ple_vram_cache_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1, /*allow_anchor_prefetch=*/true);
             } else if (host_ple && host_ple->is_loaded() && h_ple_raw_pinned && dPleRaw) {
                 const size_t tok_bytes = host_ple->token_bytes();
-                host_ple->gather_tokens_tree(plan.token_ids.data(), plan.parent_idx.data(), T_ver, ple_history, h_ple_raw_pinned);
-                std::memcpy(h_ple_raw_pinned + static_cast<size_t>(T_ver) * tok_bytes, h_ple_raw_pinned, tok_bytes);
+                gather_host_ple_raw_tree_with_anchor_prefetch(
+                    plan.token_ids.data(), plan.parent_idx.data(), T_ver, T_ver + 1, h_ple_raw_pinned, /*allow_anchor_prefetch=*/true);
                 OPTC_CK(cudaMemcpyAsync(dPleRaw, h_ple_raw_pinned, static_cast<size_t>(T_ver + 1) * tok_bytes, cudaMemcpyHostToDevice, st_main));
             }
             if (graph_exec != nullptr) upload_sample_params(/*apply_batch_pen=*/false);

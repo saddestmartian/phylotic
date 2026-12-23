@@ -2025,20 +2025,86 @@ public:
                engine->use_defect_kidx_z2 ? 1 : 0);
         sampled_topk_buf.init();
         bool defer_ple_bg_warm = !drafter_dmtp_path.empty();
+        // Track A A9: Low-RAM (<128 MB) Zipf-Pinned PLE mode (CLI --ple-low-ram / --no-ple-low-ram has highest precedence!)
+        auto parse_env_bool_q4 = [](const char* v) noexcept -> bool {
+            if (!v || !*v) return false;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            return true;
+        };
+        const char* low_ram_env = std::getenv("OPTC_PLE_LOW_RAM");
+        const bool env_low_ram_set = (low_ram_env != nullptr && *low_ram_env != '\0');
+        const bool env_low_ram_on  = env_low_ram_set && parse_env_bool_q4(low_ram_env);
+        size_t env_cache_mb = 0;
+        if (const char* cm = std::getenv("OPTC_PLE_CACHE_MB")) {
+            if (*cm) {
+                const long long parsed = std::strtoll(cm, nullptr, 10);
+                if (parsed >= 16) env_cache_mb = static_cast<size_t>(parsed);
+            }
+        }
+        const size_t req_cache_mb = (cfg_.ple_cache_mb > 0) ? cfg_.ple_cache_mb : env_cache_mb;
+        const uint64_t host_phys_ram = q4::detect_host_total_ram_bytes();
+        const bool auto_low_ram = (host_phys_ram > 0ULL) && (host_phys_ram <= (28ULL << 30));
+        const bool low_ram_ple = cfg_.ple_low_ram_explicit
+            ? cfg_.ple_low_ram
+            : (env_low_ram_set ? env_low_ram_on : (auto_low_ram || (req_cache_mb > 0 && req_cache_mb <= 128)));
+        const size_t low_ram_budget_mb = (req_cache_mb > 0) ? req_cache_mb : 96ULL; // Strictly <128 MB default!
+
+        auto build_qwen4_zipf_seed = [&]() -> std::pair<std::vector<int32_t>, std::vector<int32_t>> {
+            std::vector<int32_t> hot_toks;
+            const int V_loc = engine->rt.shape.vocab_size;
+            hot_toks.reserve(256);
+            for (int32_t t = 0; t < 128 && t < V_loc; ++t) hot_toks.push_back(t);
+            static const char* kCommonPieces[] = {
+                " ", "\n", "\n\n", ".", ",", ":", ";", "(", ")", "[", "]", "{", "}", "=", "==",
+                " the", " a", " to", " of", " and", " in", " is", " for", " that", " with",
+                " def", " return", " if", " else", " self", " import", " class", " int", " const",
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\"", "'", "/", "-", "_", "+"
+            };
+            if (tok_) {
+                for (const char* s : kCommonPieces) {
+                    const auto ids = tok_->encode(s);
+                    for (int32_t id : ids) {
+                        if (id >= 0 && id < V_loc) hot_toks.push_back(id);
+                    }
+                }
+            }
+            std::sort(hot_toks.begin(), hot_toks.end());
+            hot_toks.erase(std::unique(hot_toks.begin(), hot_toks.end()), hot_toks.end());
+            if (hot_toks.size() > 256) hot_toks.resize(256);
+            std::vector<int32_t> hot_prev;
+            hot_prev.push_back(engine->host_ple->params().eos);
+            for (size_t i = 0; i < hot_toks.size() && i < 64; ++i) hot_prev.push_back(hot_toks[i]);
+            return {std::move(hot_toks), std::move(hot_prev)};
+        };
+
         if (!ple_df11_path.empty()) {
             auto t_ple0 = std::chrono::steady_clock::now();
             join_ple_preload();
             if (preloaded_ple_err) std::rethrow_exception(preloaded_ple_err);
+            // In low-RAM mode, suppress full 16 GiB mmap warming and pin top Zipf rows in <128 MB host cache!
+            if (low_ram_ple) defer_ple_bg_warm = false;
             engine->attach_preloaded_host_ple_df11(
-                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/!defer_ple_bg_warm);
+                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/(!low_ram_ple && !defer_ple_bg_warm));
+            if (low_ram_ple) {
+                engine->host_ple->enable_host_zipf_cache(low_ram_budget_mb << 20, /*try_mlock=*/true);
+            }
             auto t_ple1 = std::chrono::steady_clock::now();
             const double ple_wait_s = std::chrono::duration<double>(t_ple1 - t_ple0).count();
             const double ple_ram_gib = static_cast<double>(engine->host_ple->df11_resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
             printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, ram=%.2f GiB, wait=%.3fs, bg_open=%.3fs, scale=%.6f, anchor_prefetch=%d)\n",
                    ple_df11_path.c_str(),
-                   engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm" : "DF11-FP8-lossless",
+                   (low_ram_ple && engine->host_ple->is_df11_mmap()) ? "DF11-FP8-lowram-zipf"
+                       : (engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm"
+                       : (low_ram_ple ? "DF11-FP8-resident+zipf" : "DF11-FP8-lossless")),
                    ple_ram_gib, ple_wait_s, ple_bg_load_s, engine->host_ple->params().weight_scale,
                    engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_host_zipf_cache()) {
+                printf("[OPTC-SERVER] Enabled Low-RAM PLE Zipf-Pinned Host Cache: %.1f MiB (%zu rows, mlock=%d)\n",
+                       static_cast<double>(engine->host_ple->host_zipf_allocated_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->host_zipf_capacity_rows(),
+                       engine->host_ple->host_zipf_mlocked() ? 1 : 0);
+            }
             if (engine->host_ple->has_vram_cache()) {
                 printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
                        static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
@@ -2047,12 +2113,22 @@ public:
             }
         } else if (!ple_path.empty()) {
             engine->attach_host_ple(ple_path, ple_int4);
+            if (low_ram_ple && !ple_int4) {
+                engine->host_ple->enable_host_zipf_cache(low_ram_budget_mb << 20, /*try_mlock=*/true);
+            }
             if (ple_vram_cache_mb > 0) {
                 engine->enable_ple_vram_cache(ple_vram_cache_mb);
             }
             printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, scale=%.6f, anchor_prefetch=%d)\n",
-                   ple_path.c_str(), ple_int4 ? "INT4-resident" : "FP8-mmap", engine->host_ple->params().weight_scale,
+                   ple_path.c_str(), ple_int4 ? "INT4-resident" : (low_ram_ple ? "FP8-lowram-zipf" : "FP8-mmap"),
+                   engine->host_ple->params().weight_scale,
                    engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_host_zipf_cache()) {
+                printf("[OPTC-SERVER] Enabled Low-RAM PLE Zipf-Pinned Host Cache: %.1f MiB (%zu rows, mlock=%d)\n",
+                       static_cast<double>(engine->host_ple->host_zipf_allocated_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->host_zipf_capacity_rows(),
+                       engine->host_ple->host_zipf_mlocked() ? 1 : 0);
+            }
             if (engine->host_ple->has_vram_cache()) {
                 printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
                        static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
@@ -2122,8 +2198,8 @@ public:
                     dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
                     dmtp_bg_load_ms = dmtp_wait_ms;
                 }
-                // Start DF11 mmap background warming now (zero I/O contention with model/drafter load, overlaps graph capture!)
-                if (defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
+                // Start DF11 mmap background warming now (suppressed in Low-RAM mode so we never fault 16 GiB!)
+                if (!low_ram_ple && defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
                     engine->host_ple->start_background_df11_warm();
                     defer_ple_bg_warm = false;
                 }
@@ -2472,6 +2548,18 @@ public:
         // P1-5: Join overlapped CPU tokenizer load right AFTER 20 GiB load_optc & graph capture!
         if (finish_tok_load) {
             finish_tok_load();
+        }
+        // Track A A9: Seed Low-RAM Host Zipf cache (background) & VRAM Zipf cache after `tok_` is joined (zero boot race!)
+        if (engine->host_ple && engine->host_ple->is_loaded()) {
+            if (engine->host_ple->has_host_zipf_cache()) {
+                auto [ht, hp] = build_qwen4_zipf_seed();
+                engine->host_ple->start_background_warm_host_zipf_vocab(std::move(ht), std::move(hp), /*pin_rows=*/true);
+            }
+            if (engine->host_ple->has_vram_cache()) {
+                auto [ht, hp] = build_qwen4_zipf_seed();
+                const size_t warmed_vram = engine->host_ple->prewarm_vram_zipf_vocab(ht.data(), ht.size(), hp.data(), hp.size());
+                printf("[OPTC-SERVER] Prewarmed PLE VRAM Zipf Cache: %zu hot unigram/bigram rows\n", warmed_vram);
+            }
         }
 
         // P1-2: Resolve EOS token IDs from ModelShape (legacy V fallback strictly gated on QWEN4_EXP + empty)

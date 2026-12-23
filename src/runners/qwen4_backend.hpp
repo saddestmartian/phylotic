@@ -150,8 +150,26 @@ struct HostPleStoreBox {
     bool has_vram_cache() const noexcept;
     PleVramCacheView vram_cache() const noexcept;
     void start_background_df11_warm();
+    void enable_host_zipf_cache(size_t budget_bytes, bool try_mlock = true);
+    bool has_host_zipf_cache() const noexcept;
+    size_t host_zipf_allocated_bytes() const noexcept;
+    size_t host_zipf_capacity_rows() const noexcept;
+    bool host_zipf_mlocked() const noexcept;
+    void start_background_warm_host_zipf_vocab(
+        std::vector<int32_t> hot_tokens,
+        std::vector<int32_t> hot_prev_tokens,
+        bool pin_rows = true,
+        size_t max_rows = 0);
+    size_t prewarm_vram_zipf_vocab(
+        const int32_t* hot_tokens,
+        size_t n_tokens,
+        const int32_t* hot_prev_tokens,
+        size_t n_prev,
+        size_t max_rows = 0);
     void gather_tokens(const int32_t* tok_ids, int n_tokens, const PleNgramHistory& hist, uint8_t* dst_bytes) const;
 };
+
+uint64_t detect_host_total_ram_bytes() noexcept;
 
 struct EngineHostPleRef {
     OptcEngine* eng_raw = nullptr;
