@@ -36,65 +36,12 @@
 
 namespace optc {
 
-// PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) environment controls.
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4996)
-#endif
-inline bool optc_batch_spec_enabled() noexcept {
-    const char* v = std::getenv("OPTC_BATCH_SPEC");
-    if (!v || !*v) return true;
-    return !(v[0] == '0' && v[1] == '\0') &&
-           !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
-}
-
-inline int32_t optc_batch_spec_max_slots(int32_t cap_default = 8) noexcept {
-    int32_t val = (cap_default > 0) ? cap_default : 8;
-    if (const char* v = std::getenv("OPTC_BATCH_SPEC_MAX_SLOTS"); v && *v) {
-        const int parsed = std::atoi(v);
-        if (parsed > 0) val = parsed;
-    }
-    return (std::max)(int32_t{2}, (std::min)(val, int32_t{8}));
-}
-
-inline int32_t optc_batch_spec_k_low(int32_t cap_default = 7) noexcept {
-    int32_t val = (cap_default >= 0) ? cap_default : 7;
-    if (const char* v = std::getenv("OPTC_BATCH_SPEC_K_LOW"); v && *v) {
-        const int parsed = std::atoi(v);
-        if (parsed > 0) val = parsed;
-    }
-    // Clamp so 4 * (K + 1) <= 32 => K <= 7
-    return (std::max)(int32_t{0}, (std::min)(val, int32_t{7}));
-}
-
-inline int32_t optc_batch_spec_k_high(int32_t cap_default = 3) noexcept {
-    int32_t val = (cap_default >= 0) ? cap_default : 3;
-    if (const char* v = std::getenv("OPTC_BATCH_SPEC_K_HIGH"); v && *v) {
-        const int parsed = std::atoi(v);
-        if (parsed > 0) val = parsed;
-    }
-    // Clamp so 8 * (K + 1) <= 32 => K <= 3
-    return (std::max)(int32_t{0}, (std::min)(val, int32_t{3}));
-}
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-
-// Adaptive step-level draft count K for batched speculation (0 = disabled).
-inline int32_t compute_adaptive_batch_spec_k(
-    const BatchCapabilities& caps,
-    int32_t n_decode_ops,
-    int32_t prefill_tokens_in_step) noexcept
-{
-    if (!caps.supports_batch_speculation || !optc_batch_spec_enabled()) return 0;
-    if (prefill_tokens_in_step != 0) return 0;
-    const int32_t eff_max_spec_slots = optc_batch_spec_max_slots(caps.batch_spec_max_slots);
-    if (n_decode_ops < 2 || n_decode_ops > eff_max_spec_slots) return 0;
-    if (n_decode_ops <= 4) {
-        return (std::min)(optc_batch_spec_k_low(caps.batch_spec_max_k_low), int32_t{7});
-    }
-    return (std::min)(optc_batch_spec_k_high(caps.batch_spec_max_k_high), int32_t{3});
-}
+// PR #39 Batched Speculation env controls (`BatchSpecEnvMode`, `optc_batch_spec_env_mode()`,
+// `optc_batch_spec_enabled()`, `optc_batch_spec_is_active_for_caps()`, `optc_batch_spec_max_slots()`,
+// `optc_batch_spec_effective_max_slots()`, `optc_batch_spec_k_low_override()`,
+// `optc_batch_spec_k_high_override()`, `optc_batch_spec_k_low()`, `optc_batch_spec_k_high()`,
+// `compute_adaptive_batch_spec_k()`) live in `model_runner.hpp` (included above) so both
+// `BatchScheduler` and all GPU runners share a single zero-drift parser.
 
 enum class SchedulerMode : uint8_t {
     IDLE     = 0,
@@ -281,8 +228,11 @@ struct BatchSchedulerConfig {
     int           heartbeat_interval_ms  = 2000;   // SSE `: queued pos=K\n\n` interval
     int           demote_hysteresis_ms   = 50;     // BATCH -> SOLO continuous solo+empty-queue window
     int           slow_client_timeout_ms = 10000;  // Cancel stalled slot if SPSC ring stays full > 10s
-    int           b_tok_override         = 0;      // 0 = use runner BatchCapabilities::recommended_b_tok
+    int           b_tok_override             = 0;      // 0 = use runner BatchCapabilities::recommended_b_tok
     KvFloorPolicy kv_floor{};
+    float         default_presence_penalty   = 0.0f;
+    float         default_frequency_penalty  = 0.0f;
+    float         default_repetition_penalty = 1.0f;
 
     static BatchSchedulerConfig from_server_config(const ServerConfig& cfg) {
         BatchSchedulerConfig out;
@@ -307,6 +257,9 @@ struct BatchSchedulerConfig {
         if (KvFloorPolicy::parse(cfg.kv_floor_mode, parsed)) {
             out.kv_floor = parsed;
         }
+        out.default_presence_penalty   = cfg.default_presence_penalty;
+        out.default_frequency_penalty  = cfg.default_frequency_penalty;
+        out.default_repetition_penalty = cfg.default_repetition_penalty;
         return out;
     }
 };
@@ -1293,6 +1246,26 @@ private:
         return false;
     }
 
+    static bool is_ticket_penalties_active(
+        const std::shared_ptr<RequestTicket>& t,
+        const BatchSchedulerConfig& cfg) noexcept
+    {
+        if (!t || !t->req) return false;
+        const GenerateRequest& r = *t->req;
+        const float eff_pres = r.has_presence_penalty
+            ? r.presence_penalty
+            : ((r.presence_penalty != 0.0f) ? r.presence_penalty : cfg.default_presence_penalty);
+        const float eff_freq = r.has_frequency_penalty
+            ? r.frequency_penalty
+            : ((r.frequency_penalty != 0.0f) ? r.frequency_penalty : cfg.default_frequency_penalty);
+        const float eff_rep  = r.has_repetition_penalty
+            ? r.repetition_penalty
+            : ((r.repetition_penalty > 0.0f && r.repetition_penalty != 1.0f)
+                   ? r.repetition_penalty
+                   : cfg.default_repetition_penalty);
+        return (eff_pres != 0.0f) || (eff_freq != 0.0f) || (eff_rep > 0.0f && eff_rep != 1.0f);
+    }
+
     static int resolve_stop_matched_tokens(const std::shared_ptr<RequestTicket>& t, int32_t sl_gen_n) noexcept {
         if (!t) return static_cast<int>(sl_gen_n);
         const int matched_toks = t->stop_matched_tokens.load(std::memory_order_acquire);
@@ -2237,7 +2210,7 @@ private:
             rec_b_tok,
             (caps.max_prefill_b_tok > 0) ? caps.max_prefill_b_tok : rec_b_tok);
         const int decode_b_tok = (cfg.b_tok_override > 0) ? cfg.b_tok_override : rec_b_tok;
-        const int spec_b = caps.supports_batch_speculation
+        const int spec_b = optc_batch_spec_is_active_for_caps(caps)
             ? compute_batch_spec_cap(gpu_active_slots, caps.uses_heavy_drafter)
             : 1;
         const int theta_ref = (std::min)((std::max)(1, gpu_active_slots), 8);
@@ -2473,18 +2446,17 @@ private:
             return true;
         }
 
-        const int32_t n_decode_ops = static_cast<int32_t>(active_decode_slots);
-        const int32_t spec_draft_k = compute_adaptive_batch_spec_k(
-            caps, n_decode_ops, prefill_tokens_step);
-        plan.n_decode_ops = n_decode_ops;
-        plan.spec_draft_k = spec_draft_k;
-        if (spec_draft_k > 0) {
-            plan.padded_bucket = 0;
-            plan.spec_policy_b = spec_draft_k + 1;
-        } else {
-            plan.padded_bucket = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
-            plan.spec_policy_b = 1;
+        int32_t live_active_slots = 0;
+        for (int sid = 0; sid < kMaxBatchSlots; ++sid) {
+            if (slots_->slots[static_cast<size_t>(sid)].occupied &&
+                slot_rt_[static_cast<size_t>(sid)].gpu_active) {
+                ++live_active_slots;
+            }
         }
+        const int32_t n_decode_ops = static_cast<int32_t>(active_decode_slots);
+        int32_t spec_draft_k = compute_adaptive_batch_spec_k(
+            caps, n_decode_ops, prefill_tokens_step, live_active_slots);
+        int32_t n_spec_eligible_ops = 0;
         for (auto& op : plan.seq_ops) {
             if (op.is_prefill || op.slot_id < 0 || op.slot_id >= kMaxBatchSlots) {
                 op.max_emit_tokens = op.emit_logits ? 1 : 0;
@@ -2504,7 +2476,23 @@ private:
             op.allow_spec = (spec_draft_k > 0) &&
                             (op.max_emit_tokens >= 2) &&
                             !is_ticket_cancelled(ticket) &&
-                            !is_ticket_stop_matched(ticket);
+                            !is_ticket_stop_matched(ticket) &&
+                            !is_ticket_penalties_active(ticket, cfg);
+            if (op.allow_spec) {
+                ++n_spec_eligible_ops;
+            }
+        }
+        if (n_spec_eligible_ops == 0) {
+            spec_draft_k = 0;
+        }
+        plan.n_decode_ops = n_decode_ops;
+        plan.spec_draft_k = spec_draft_k;
+        if (spec_draft_k > 0) {
+            plan.padded_bucket = 0;
+            plan.spec_policy_b = spec_draft_k + 1;
+        } else {
+            plan.padded_bucket = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
+            plan.spec_policy_b = 1;
         }
         const int step_spec_policy_b = plan.spec_policy_b;
 

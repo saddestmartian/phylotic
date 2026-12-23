@@ -121,6 +121,7 @@ public:
     std::atomic<bool> gate_step{false};
     std::atomic<bool> gate_solo{false};
     std::atomic<bool> solo_entered{false};
+    std::atomic<bool> force_eos_next{false};
     std::atomic<int>  active_slots{0};
     std::atomic<int>  admitted{0};
     std::atomic<int>  released{0};
@@ -267,6 +268,13 @@ public:
             n_want = (std::max)(1, (std::min)(n_want, 16));
 
             for (int j = 0; j < n_want; ++j) {
+                if (!op.is_prefill && force_eos_next.load(std::memory_order_acquire)) {
+                    out.emitted_tokens[out.n_emitted++] = kSpecMockEos;
+                    out.hit_eos = true;
+                    sd.cur_pos += 1;
+                    res.decode_tokens_emitted += 1;
+                    break;
+                }
                 if (!op.is_prefill && eos_at_emit_idx >= 0 && j == eos_at_emit_idx) {
                     if (set_hit_eos_flag_only) {
                         out.emitted_tokens[out.n_emitted++] = make_tok(sd.tag, static_cast<uint32_t>(sd.gen_idx++));
@@ -340,7 +348,21 @@ static void test_adaptive_policy_and_env() {
     CHECK(caps.batch_spec_max_slots == 8);
     CHECK(caps.batch_spec_max_k_low == 7);
     CHECK(caps.batch_spec_max_k_high == 3);
+    CHECK(caps.batch_spec_default_on == true);
+    CHECK(caps.batch_spec_auto_max_slots == 8);
     CHECK(compute_adaptive_batch_spec_k(caps, 4, 0) == 0);
+    CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::Auto);
+    CHECK(optc_batch_spec_enabled());
+    CHECK(optc_batch_spec_k_low_override() == -1);
+    CHECK(optc_batch_spec_k_high_override() == -1);
+
+    // Even ForceOn must NOT enable a runner with supports_batch_speculation == false
+    {
+        ScopedEnv on("OPTC_BATCH_SPEC", "1");
+        CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::ForceOn);
+        CHECK(!optc_batch_spec_is_active_for_caps(caps));
+        CHECK(compute_adaptive_batch_spec_k(caps, 4, 0) == 0);
+    }
 
     caps.supports_batch_speculation = true;
     // c=1 -> 0
@@ -357,20 +379,87 @@ static void test_adaptive_policy_and_env() {
     for (int c = 9; c <= 16; ++c) {
         CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 0);
     }
+    // n_active_slots > eff_max_spec_slots -> 0 even when n_decode_ops <= 8
+    CHECK(compute_adaptive_batch_spec_k(caps, 8, 0, 8) == 3);
+    CHECK(compute_adaptive_batch_spec_k(caps, 8, 0, 9) == 0);
+    CHECK(compute_adaptive_batch_spec_k(caps, 4, 0, 9) == 0);
+
     // Prefill-mixed -> 0
     CHECK(compute_adaptive_batch_spec_k(caps, 2, 1) == 0);
     CHECK(compute_adaptive_batch_spec_k(caps, 4, 512) == 0);
     CHECK(compute_adaptive_batch_spec_k(caps, 8, 64) == 0);
 
-    // OPTC_BATCH_SPEC=0 disables globally
-    {
-        ScopedEnv off("OPTC_BATCH_SPEC", "0");
+    // OPTC_BATCH_SPEC ForceOff variants: "0", "off", "false", "no" (case-insensitive + whitespace)
+    for (const char* v : {"0", "off", "OFF", "Off", "false", "FALSE", "no", "NO", " off "}) {
+        ScopedEnv off("OPTC_BATCH_SPEC", v);
+        CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::ForceOff);
         CHECK(!optc_batch_spec_enabled());
+        CHECK(!optc_batch_spec_is_active_for_caps(caps));
         CHECK(compute_adaptive_batch_spec_k(caps, 2, 0) == 0);
         CHECK(compute_adaptive_batch_spec_k(caps, 4, 0) == 0);
         CHECK(compute_adaptive_batch_spec_k(caps, 8, 0) == 0);
     }
+    CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::Auto);
     CHECK(optc_batch_spec_enabled());
+
+    // OPTC_BATCH_SPEC ForceOn variants: "1", "on", "true", "yes" (case-insensitive + whitespace)
+    for (const char* v : {"1", "on", "ON", "On", "true", "TRUE", "yes", "YES", " true "}) {
+        ScopedEnv on("OPTC_BATCH_SPEC", v);
+        CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::ForceOn);
+        CHECK(optc_batch_spec_enabled());
+        CHECK(optc_batch_spec_is_active_for_caps(caps));
+        CHECK(compute_adaptive_batch_spec_k(caps, 3, 0) == 7);
+        CHECK(compute_adaptive_batch_spec_k(caps, 8, 0) == 3);
+    }
+
+    // OPTC_BATCH_SPEC Auto variants: "", "auto", "AUTO" + batch_spec_default_on + batch_spec_auto_max_slots
+    {
+        BatchCapabilities opt_in_caps = caps;
+        opt_in_caps.batch_spec_default_on = false;
+        for (const char* v : {"", "auto", "AUTO", " Auto "}) {
+            ScopedEnv a("OPTC_BATCH_SPEC", v);
+            CHECK(optc_batch_spec_env_mode() == BatchSpecEnvMode::Auto);
+            CHECK(!optc_batch_spec_is_active_for_caps(opt_in_caps));
+            CHECK(compute_adaptive_batch_spec_k(opt_in_caps, 2, 0) == 0);
+            CHECK(compute_adaptive_batch_spec_k(opt_in_caps, 4, 0) == 0);
+        }
+        // ForceOn overrides batch_spec_default_on=false when supports_batch_speculation=true
+        for (const char* v : {"1", "on", "true", "yes"}) {
+            ScopedEnv on("OPTC_BATCH_SPEC", v);
+            CHECK(optc_batch_spec_is_active_for_caps(opt_in_caps));
+            CHECK(compute_adaptive_batch_spec_k(opt_in_caps, 3, 0) == 7);
+            CHECK(compute_adaptive_batch_spec_k(opt_in_caps, 8, 0) == 3);
+        }
+    }
+    {
+        // Qwen4-style Auto cap: c<=3 in Auto, c<=8 in ForceOn
+        BatchCapabilities qwen_caps = caps;
+        qwen_caps.batch_spec_default_on     = true;
+        qwen_caps.batch_spec_max_slots      = 8;
+        qwen_caps.batch_spec_auto_max_slots = 3;
+        {
+            ScopedEnv a("OPTC_BATCH_SPEC", "auto");
+            CHECK(optc_batch_spec_effective_max_slots(qwen_caps) == 3);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 2, 0) == 7);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 3, 0) == 7);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 4, 0) == 0);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 3, 0, 4) == 0);
+        }
+        {
+            ScopedEnv on("OPTC_BATCH_SPEC", "on");
+            CHECK(optc_batch_spec_effective_max_slots(qwen_caps) == 8);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 4, 0) == 7);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 8, 0) == 3);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 9, 0) == 0);
+        }
+        {
+            ScopedEnv a("OPTC_BATCH_SPEC", "");
+            ScopedEnv ms("OPTC_BATCH_SPEC_MAX_SLOTS", "6");
+            CHECK(optc_batch_spec_effective_max_slots(qwen_caps) == 6);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 6, 0) == 3);
+            CHECK(compute_adaptive_batch_spec_k(qwen_caps, 7, 0) == 0);
+        }
+    }
 
     // OPTC_BATCH_SPEC_MAX_SLOTS clamped to [2..8]
     {
@@ -396,6 +485,8 @@ static void test_adaptive_policy_and_env() {
     {
         ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "15");
         ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "9");
+        CHECK(optc_batch_spec_k_low_override() == 7);
+        CHECK(optc_batch_spec_k_high_override() == 3);
         CHECK(optc_batch_spec_k_low(7) == 7);
         CHECK(optc_batch_spec_k_high(3) == 3);
         CHECK(compute_adaptive_batch_spec_k(caps, 4, 0) == 7);
@@ -404,8 +495,45 @@ static void test_adaptive_policy_and_env() {
     {
         ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "5");
         ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "2");
+        CHECK(optc_batch_spec_k_low_override() == 5);
+        CHECK(optc_batch_spec_k_high_override() == 2);
         CHECK(compute_adaptive_batch_spec_k(caps, 3, 0) == 5);
         CHECK(compute_adaptive_batch_spec_k(caps, 6, 0) == 2);
+    }
+    // OPTC_BATCH_SPEC_K_LOW=0 disables c=2..4 while c=5..8 still runs
+    {
+        ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "0");
+        CHECK(optc_batch_spec_k_low_override() == 0);
+        CHECK(optc_batch_spec_k_high_override() == -1);
+        CHECK(optc_batch_spec_k_low(7) == 0);
+        for (int c = 2; c <= 4; ++c) {
+            CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 0);
+        }
+        for (int c = 5; c <= 8; ++c) {
+            CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 3);
+        }
+    }
+    // OPTC_BATCH_SPEC_K_HIGH=0 disables c=5..8 while c=2..4 still runs
+    {
+        ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "0");
+        CHECK(optc_batch_spec_k_low_override() == -1);
+        CHECK(optc_batch_spec_k_high_override() == 0);
+        CHECK(optc_batch_spec_k_high(3) == 0);
+        for (int c = 2; c <= 4; ++c) {
+            CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 7);
+        }
+        for (int c = 5; c <= 8; ++c) {
+            CHECK(compute_adaptive_batch_spec_k(caps, c, 0) == 0);
+        }
+    }
+    // Invalid / negative env strings fall back to -1 (unset sentinel)
+    {
+        ScopedEnv kl("OPTC_BATCH_SPEC_K_LOW", "-1");
+        ScopedEnv kh("OPTC_BATCH_SPEC_K_HIGH", "abc");
+        CHECK(optc_batch_spec_k_low_override() == -1);
+        CHECK(optc_batch_spec_k_high_override() == -1);
+        CHECK(compute_adaptive_batch_spec_k(caps, 3, 0) == 7);
+        CHECK(compute_adaptive_batch_spec_k(caps, 6, 0) == 3);
     }
 
     std::printf("  [PASS] test_adaptive_policy_and_env\n");
@@ -518,6 +646,7 @@ static void test_live_plan_policy_and_telemetry() {
         CHECK(snap.batch_spec_drafted > 0);
         CHECK(snap.batch_spec_accepted > 0);
         CHECK(snap.batch_spec_mean_accept() > 0.0);
+        CHECK(snap.batch_spec_accept_rate() > 0.0 && snap.batch_spec_accept_rate() <= 1.0);
 
         const std::string js = snap.to_json();
         JsonVal root;
@@ -526,9 +655,11 @@ static void test_live_plan_policy_and_telemetry() {
         CHECK(root.get("batch_spec_drafted") != nullptr);
         CHECK(root.get("batch_spec_accepted") != nullptr);
         CHECK(root.get("batch_spec_mean_accept") != nullptr);
+        CHECK(root.get("batch_spec_accept_rate") != nullptr);
         CHECK(static_cast<uint64_t>(root.get("batch_spec_rounds")->num) == snap.batch_spec_rounds);
         CHECK(static_cast<uint64_t>(root.get("batch_spec_drafted")->num) == snap.batch_spec_drafted);
         CHECK(static_cast<uint64_t>(root.get("batch_spec_accepted")->num) == snap.batch_spec_accepted);
+        CHECK(std::fabs(root.get("batch_spec_accept_rate")->num - snap.batch_spec_accept_rate()) < 1e-2);
     }
 
     // c = 6 -> spec_draft_k == 3, spec_policy_b == 4, padded_bucket == 0
@@ -898,6 +1029,433 @@ static void test_p06_spec_pages_allocated_sync() {
     std::printf("  [PASS] test_p06_spec_pages_allocated_sync (peak_kv_used=%d)\n", peak_kv_used.load());
 }
 
+// ============================================================================
+// Test 7: All-Ineligible Decode Batch Stays on Fast Bucketed CUDA-Graph Path
+//         (rem_budget == 1 or penalties active -> spec_draft_k == 0 && padded_bucket > 0)
+// ============================================================================
+static void test_all_ineligible_decode_uses_bucketed_graph() {
+    ScopedEnv e0("OPTC_BATCH_SPEC", "1");
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = false;
+    caps.supports_batch_speculation   = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 65536;
+    caps.total_kv_pages               = 128;
+    caps.recommended_b_tok            = 512;
+
+    // 7a: All 3 decode slots have max_tokens=2 -> prefill emits 1, decode step has rem_budget==1 on ALL slots
+    {
+        MockSpecRunner runner(caps);
+        runner.step_delay_ms = 2;
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        std::vector<IngressSubmitOutcome> outs(3);
+        run_synchronized_batch(sched, runner, 3, [&](int i) {
+            RequestProgress prog;
+            GenerateRequest r = make_req(static_cast<uint64_t>(70 + i), 2);
+            outs[static_cast<size_t>(i)] = sched.execute_request(
+                r, prog, [](const std::string&) { return true; }, nullptr);
+        });
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(outs[static_cast<size_t>(i)].http_status == 200);
+            CHECK(outs[static_cast<size_t>(i)].stats.completion_tokens == 2);
+        }
+        bool saw_c3_decode = false;
+        for (const auto& p : runner.snapshot_plans()) {
+            if (!p.any_prefill && p.n_decode_ops == 3) {
+                CHECK(p.spec_draft_k == 0);
+                CHECK(p.spec_policy_b == 1);
+                CHECK(p.padded_bucket == select_batch_graph_bucket(3));
+                CHECK(p.padded_bucket > 0);
+                for (const auto& op : p.seq_ops) {
+                    CHECK(op.max_emit_tokens == 1);
+                    CHECK(!op.allow_spec);
+                }
+                saw_c3_decode = true;
+            }
+        }
+        CHECK(saw_c3_decode);
+        CHECK(sched.telemetry_snapshot().batch_spec_rounds == 0);
+        sched.stop();
+    }
+
+    // 7b: All 3 decode slots have penalties active -> spec_draft_k == 0 && padded_bucket == 4
+    {
+        MockSpecRunner runner(caps);
+        runner.step_delay_ms = 2;
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        std::vector<IngressSubmitOutcome> outs(3);
+        run_synchronized_batch(sched, runner, 3, [&](int i) {
+            RequestProgress prog;
+            GenerateRequest r = make_req(static_cast<uint64_t>(73 + i), 8);
+            if (i == 0) {
+                r.presence_penalty = 0.5f;
+                r.has_presence_penalty = true;
+            } else if (i == 1) {
+                r.frequency_penalty = 0.25f;
+                r.has_frequency_penalty = true;
+            } else {
+                r.repetition_penalty = 1.15f;
+                r.has_repetition_penalty = true;
+            }
+            outs[static_cast<size_t>(i)] = sched.execute_request(
+                r, prog, [](const std::string&) { return true; }, nullptr);
+        });
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(outs[static_cast<size_t>(i)].http_status == 200);
+            CHECK(outs[static_cast<size_t>(i)].stats.completion_tokens == 8);
+        }
+        bool saw_c3_penalty_decode = false;
+        for (const auto& p : runner.snapshot_plans()) {
+            if (!p.any_prefill && p.n_decode_ops == 3) {
+                CHECK(p.spec_draft_k == 0);
+                CHECK(p.spec_policy_b == 1);
+                CHECK(p.padded_bucket == select_batch_graph_bucket(3));
+                CHECK(p.padded_bucket > 0);
+                for (const auto& op : p.seq_ops) CHECK(!op.allow_spec);
+                saw_c3_penalty_decode = true;
+            }
+        }
+        CHECK(saw_c3_penalty_decode);
+        CHECK(sched.telemetry_snapshot().batch_spec_rounds == 0);
+        sched.stop();
+    }
+
+    // 7c: Mixed batch (2 penalty slots + 1 clean slot) -> spec runs with allow_spec=true ONLY on clean slot
+    {
+        MockSpecRunner runner(caps);
+        runner.step_delay_ms = 2;
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        std::vector<IngressSubmitOutcome> outs(3);
+        run_synchronized_batch(sched, runner, 3, [&](int i) {
+            RequestProgress prog;
+            GenerateRequest r = make_req(static_cast<uint64_t>(76 + i), 10);
+            if (i < 2) {
+                r.presence_penalty = 0.4f;
+                r.has_presence_penalty = true;
+            }
+            outs[static_cast<size_t>(i)] = sched.execute_request(
+                r, prog, [](const std::string&) { return true; }, nullptr);
+        });
+
+        for (int i = 0; i < 3; ++i) {
+            CHECK(outs[static_cast<size_t>(i)].http_status == 200);
+        }
+        bool saw_mixed_spec = false;
+        for (const auto& p : runner.snapshot_plans()) {
+            if (!p.any_prefill && p.n_decode_ops == 3 && p.spec_draft_k > 0) {
+                int n_allow = 0;
+                for (const auto& op : p.seq_ops) {
+                    if (op.allow_spec) ++n_allow;
+                }
+                CHECK(p.spec_draft_k == 7);
+                CHECK(p.padded_bucket == 0);
+                CHECK(n_allow == 1);
+                saw_mixed_spec = true;
+            }
+        }
+        CHECK(saw_mixed_spec);
+        sched.stop();
+    }
+
+    std::printf("  [PASS] test_all_ineligible_decode_uses_bucketed_graph\n");
+}
+
+// ============================================================================
+// Test 8: 9 Active Slots with 1 Backpressured (ring full -> 8 scheduled) => spec_draft_k == 0
+// ============================================================================
+static void test_nine_active_one_backpressured_disables_spec() {
+    ScopedEnv e0("OPTC_BATCH_SPEC", "1");
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = false;
+    caps.supports_batch_speculation   = true;
+    caps.max_slots_hardware           = 16;
+    caps.max_slots_configured         = 16;
+    caps.context_pool_tokens          = 131072;
+    caps.total_kv_pages               = 256;
+    caps.recommended_b_tok            = 512;
+
+    MockSpecRunner runner(caps);
+    runner.burst_emit_override = 16; // Rapidly fills the stalled slot's 4096-entry SpscTokenRing in ~257 steps!
+    runner.step_delay_ms       = 0;
+
+    std::atomic<bool> hold_slow{true};
+    std::atomic<bool> saw_8_of_9_backpressured{false};
+
+    runner.on_step_hook = [&](const BatchStepPlan& plan) {
+        bool any_pf = false;
+        for (const auto& op : plan.seq_ops) {
+            if (op.is_prefill) any_pf = true;
+        }
+        if (!any_pf && plan.n_decode_ops == 8 && !saw_8_of_9_backpressured.load(std::memory_order_acquire)) {
+            // 9 active slots running with 1 ring-full/backpressured -> MUST auto-disable spec!
+            CHECK(plan.spec_draft_k == 0);
+            CHECK(plan.spec_policy_b == 1);
+            CHECK(plan.padded_bucket == 8);
+            for (const auto& op : plan.seq_ops) CHECK(!op.allow_spec);
+            saw_8_of_9_backpressured.store(true, std::memory_order_release);
+            runner.force_eos_next.store(true, std::memory_order_release);
+            hold_slow.store(false, std::memory_order_release);
+        }
+    };
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots              = 16;
+    cfg.slow_client_timeout_ms = 10000;
+    BatchScheduler sched(&runner, cfg);
+    sched.start();
+
+    std::vector<IngressSubmitOutcome> outs(9);
+    run_synchronized_batch(sched, runner, 9, [&](int i) {
+        RequestProgress prog;
+        GenerateRequest r = make_req(static_cast<uint64_t>(80 + i), 8000);
+        outs[static_cast<size_t>(i)] = sched.execute_request(
+            r, prog,
+            [&, i](const std::string&) {
+                if (i == 0) {
+                    while (hold_slow.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                return true;
+            }, nullptr);
+    });
+
+    CHECK(saw_8_of_9_backpressured.load(std::memory_order_acquire));
+    for (int i = 0; i < 9; ++i) {
+        CHECK(outs[static_cast<size_t>(i)].http_status == 200);
+    }
+    CHECK(runner.active_slots.load() == 0);
+    sched.stop();
+    std::printf("  [PASS] test_nine_active_one_backpressured_disables_spec\n");
+}
+
+// ============================================================================
+// Test 9: Mid-Burst Prefill Arrival (c=2 spec -> 3rd arrives -> prefill K=0 -> c=3 resumes spec)
+// ============================================================================
+static void test_mid_burst_prefill_arrival_and_resume() {
+    ScopedEnv e0("OPTC_BATCH_SPEC", "1");
+    BatchCapabilities caps;
+    caps.supports_continuous_batching = true;
+    caps.supports_solo_promotion      = false;
+    caps.supports_batch_speculation   = true;
+    caps.max_slots_hardware           = 8;
+    caps.max_slots_configured         = 8;
+    caps.context_pool_tokens          = 65536;
+    caps.total_kv_pages               = 128;
+    caps.recommended_b_tok            = 512;
+
+    MockSpecRunner runner(caps);
+    runner.step_delay_ms = 3;
+
+    std::atomic<bool> launch_third{false};
+    std::atomic<bool> third_queued{false};
+    runner.on_step_hook = [&](const BatchStepPlan& plan) {
+        bool any_pf = false;
+        for (const auto& op : plan.seq_ops) {
+            if (op.is_prefill) any_pf = true;
+        }
+        if (!any_pf && plan.n_decode_ops == 2 && plan.spec_draft_k == 7) {
+            if (!launch_third.exchange(true, std::memory_order_acq_rel)) {
+                // Hold briefly until 3rd thread starts submitting so it arrives while slots 0 & 1 are mid-burst!
+                for (int w = 0; w < 200 && !third_queued.load(std::memory_order_acquire); ++w) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            }
+        }
+    };
+
+    BatchSchedulerConfig cfg;
+    cfg.max_slots = 8;
+    BatchScheduler sched(&runner, cfg);
+    sched.start();
+
+    IngressSubmitOutcome o3;
+    std::string t3;
+    std::thread third_th([&]() {
+        while (!launch_third.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        third_queued.store(true, std::memory_order_release);
+        RequestProgress p3;
+        GenerateRequest r3 = make_req(93, 18, "PROMPT_LEN=16");
+        o3 = sched.execute_request(r3, p3, [&](const std::string& s) { t3 += s; return true; }, nullptr);
+    });
+
+    std::vector<IngressSubmitOutcome> outs(2);
+    std::vector<std::string> texts(2);
+    run_synchronized_batch(sched, runner, 2, [&](int i) {
+        RequestProgress prog;
+        GenerateRequest r = make_req(static_cast<uint64_t>(91 + i), 36, "PROMPT_LEN=8");
+        outs[static_cast<size_t>(i)] = sched.execute_request(
+            r, prog, [&](const std::string& s) { texts[static_cast<size_t>(i)] += s; return true; }, nullptr);
+    });
+    third_th.join();
+
+    CHECK(outs[0].http_status == 200 && texts[0] == expected_seq(91, 36));
+    CHECK(outs[1].http_status == 200 && texts[1] == expected_seq(92, 36));
+    CHECK(o3.http_status == 200 && t3 == expected_seq(93, 18));
+
+    // Verify exact 3-phase transition in recorded plans:
+    //   phase 1: pure decode c=2 with spec_draft_k==7
+    //   phase 2: mixed prefill+decode with spec_draft_k==0
+    //   phase 3: pure decode c=3 resuming spec_draft_k==7, padded_bucket==0
+    int phase = 0;
+    for (const auto& p : runner.snapshot_plans()) {
+        if (phase == 0 && !p.any_prefill && p.n_decode_ops == 2 && p.spec_draft_k == 7) {
+            CHECK(p.padded_bucket == 0);
+            phase = 1;
+        } else if (phase == 1 && p.any_prefill && p.n_decode_ops == 2) {
+            CHECK(p.spec_draft_k == 0);
+            CHECK(p.spec_policy_b == 1);
+            CHECK(p.padded_bucket == 0);
+            phase = 2;
+        } else if (phase == 2 && !p.any_prefill && p.n_decode_ops == 3) {
+            CHECK(p.spec_draft_k == 7);
+            CHECK(p.spec_policy_b == 8);
+            CHECK(p.padded_bucket == 0);
+            phase = 3;
+            break;
+        }
+    }
+    CHECK(phase == 3);
+    CHECK(runner.active_slots.load() == 0);
+    sched.stop();
+    std::printf("  [PASS] test_mid_burst_prefill_arrival_and_resume\n");
+}
+
+// ============================================================================
+// Test 10: `batch_spec_accept_rate` + Live `/v1/telemetry` Formatting Parity
+// ============================================================================
+static std::string http_get_loopback(int port, const std::string& path) {
+    optc_sock_t cs = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(cs != INVALID_SOCKET);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port   = htons(static_cast<uint16_t>(port));
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+    CHECK(connect(cs, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0);
+    const std::string req = "GET " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    size_t sent = 0;
+    while (sent < req.size()) {
+        int n = send(cs, req.data() + sent, static_cast<int>(req.size() - sent), 0);
+        CHECK(n > 0);
+        sent += static_cast<size_t>(n);
+    }
+    std::string resp;
+    char buf[4096];
+    int n = 0;
+    while ((n = recv(cs, buf, sizeof(buf), 0)) > 0) {
+        resp.append(buf, static_cast<size_t>(n));
+    }
+    optc_close_sock(cs);
+    return resp;
+}
+
+static void test_telemetry_accept_rate_and_http_parity() {
+    // 10a: Direct BatchTelemetrySnapshot math + to_json()
+    {
+        BatchTelemetrySnapshot s;
+        CHECK(s.batch_spec_mean_accept() == 0.0);
+        CHECK(s.batch_spec_accept_rate() == 0.0);
+        s.batch_spec_rounds   = 10;
+        s.batch_spec_drafted  = 80;
+        s.batch_spec_accepted = 52;
+        CHECK(std::fabs(s.batch_spec_mean_accept() - 5.2) < 1e-9);
+        CHECK(std::fabs(s.batch_spec_accept_rate() - 0.65) < 1e-9);
+        const std::string js = s.to_json();
+        CHECK(js.find("\"batch_spec_mean_accept\":5.200") != std::string::npos);
+        CHECK(js.find("\"batch_spec_accept_rate\":0.650") != std::string::npos);
+    }
+
+    // 10b: Live OptcHttpServer `/v1/telemetry` vs `BatchTelemetrySnapshot::to_json()` parity
+    {
+        ScopedEnv e0("OPTC_BATCH_SPEC", "1");
+        BatchCapabilities caps;
+        caps.supports_continuous_batching = true;
+        caps.supports_solo_promotion      = false;
+        caps.supports_batch_speculation   = true;
+        caps.max_slots_hardware           = 8;
+        caps.max_slots_configured         = 8;
+        caps.context_pool_tokens          = 65536;
+        caps.total_kv_pages               = 128;
+        caps.recommended_b_tok            = 512;
+
+        MockSpecRunner runner(caps);
+        runner.step_delay_ms = 2;
+
+        BatchSchedulerConfig cfg;
+        cfg.max_slots = 8;
+        BatchScheduler sched(&runner, cfg);
+        sched.start();
+
+        run_synchronized_batch(sched, runner, 2, [&](int i) {
+            RequestProgress prog;
+            GenerateRequest r = make_req(static_cast<uint64_t>(100 + i), 12);
+            auto out = sched.execute_request(r, prog, [](const std::string&) { return true; }, nullptr);
+            CHECK(out.http_status == 200);
+        });
+
+        OptcHttpServer srv(
+            "mock-spec-model",
+            [](const GenerateRequest&, TokenCallback) -> GenerateStats { return {}; },
+            "dense_hybrid");
+        srv.set_batch_ingress(&sched);
+        CHECK(srv.bind_and_listen("127.0.0.1", 0));
+        const int port = srv.bound_port();
+        std::thread srv_th([&]() { srv.serve_forever(); });
+
+        const BatchTelemetrySnapshot snap = sched.telemetry_snapshot();
+        CHECK(snap.batch_spec_rounds > 0);
+        CHECK(snap.batch_spec_drafted > 0);
+        CHECK(snap.batch_spec_accepted > 0);
+
+        const std::string resp = http_get_loopback(port, "/v1/telemetry");
+        CHECK(resp.find("HTTP/1.1 200") != std::string::npos);
+        const size_t sep = resp.find("\r\n\r\n");
+        CHECK(sep != std::string::npos);
+        const std::string http_body = resp.substr(sep + 4);
+
+        JsonVal snap_root, http_root;
+        CHECK(parse_json_root_public(snap.to_json(), snap_root));
+        CHECK(parse_json_root_public(http_body, http_root));
+
+        for (const char* k : {"batch_spec_rounds", "batch_spec_drafted", "batch_spec_accepted",
+                              "batch_spec_mean_accept", "batch_spec_accept_rate"}) {
+            const JsonVal* sv = snap_root.get(k);
+            const JsonVal* hv = http_root.get(k);
+            CHECK(sv != nullptr && sv->kind == JsonVal::JNum);
+            CHECK(hv != nullptr && hv->kind == JsonVal::JNum);
+            CHECK(std::fabs(sv->num - hv->num) < 1e-6);
+        }
+        const double expected_rate =
+            static_cast<double>(snap.batch_spec_accepted) / static_cast<double>(snap.batch_spec_drafted);
+        CHECK(std::fabs(http_root.get("batch_spec_accept_rate")->num - expected_rate) < 1e-3);
+
+        srv.stop();
+        srv_th.join();
+        sched.stop();
+    }
+
+    std::printf("  [PASS] test_telemetry_accept_rate_and_http_parity\n");
+}
+
 } // namespace
 
 int main() {
@@ -908,6 +1466,10 @@ int main() {
     test_mid_burst_stop_and_cancel();
     test_mid_burst_eos_placement();
     test_p06_spec_pages_allocated_sync();
+    test_all_ineligible_decode_uses_bucketed_graph();
+    test_nine_active_one_backpressured_disables_spec();
+    test_mid_burst_prefill_arrival_and_resume();
+    test_telemetry_accept_rate_and_http_parity();
     std::printf("ALL test_batch_scheduler_spec TESTS PASSED!\n");
     return 0;
 }
