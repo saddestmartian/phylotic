@@ -81,8 +81,10 @@ inline void optc_set_muse_global_prefill_m4(bool en) noexcept { optc_muse_global
 //      hoisted `page_id`, 2-way `m`-interleaving, unified 64-tok `P@V`, `mn > m` rescale guard,
 //      `cvt.pack.sat.u8` P-pack, `L2`-cached for `q_blks > 1`, `S=42`).
 //   2. `NVFP4-g16` `BQ=128` (`S=42`, `L2`-cached for `q_blks > 1`) + `BQ=64` tile-local FP16-accum
-//      `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (419 TF TC) with safe Q head-scale clamping
-//      and 32-tok FP32 `P@V` promotion (plus `T==1` double-buffered `NVFP4-g16`).
+//      `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16` (419 TF TC) with prologue `Q` L1-norm
+//      Holder bound (`<= 32,768 < 65,504` on `Q@K^T`) and `0.5x P` half-scale bound (`<= 43,008 < 65,504`
+//      on 32-tok `P@V`, rescaled `2.0x` once at epilogue) for overflow-free FP16-accum TC
+//      (plus `T==1` double-buffered `NVFP4-g16`).
 //   3. 512-CTA 4-warp cooperative Split-KV reduce for `T <= 32, S >= 16` (+0 B scratch, ~95% HBM/L2!).
 inline bool& optc_muse_m7_glob_v2_state() noexcept {
     static bool enabled = []() -> bool {
@@ -256,18 +258,6 @@ __device__ __forceinline__ void cp_async_saddr_16(uint32_t saddr, const void* gm
     }
 #else
     (void)saddr; (void)gmem_src; (void)l2_pol;
-#endif
-}
-
-// Identity-shuffled SMEM load helper preventing sm_120a ptxas `[R+UR]` folding
-__device__ __forceinline__ int32_t lds_s32_shfl(const int32_t* ptr, int lane) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    const uint32_t a = __shfl_sync(0xffffffffu, static_cast<uint32_t>(__cvta_generic_to_shared(ptr)), lane);
-    int32_t v;
-    asm volatile("ld.shared.s32 %0, [%1];" : "=r"(v) : "r"(a));
-    return v;
-#else
-    return *ptr;
 #endif
 }
 
@@ -5846,9 +5836,10 @@ void dense_global_prefill_m4_nvfp4_kernel(
 //   2. `dense_global_m7_nvfp4_v2_kernel<NW, IS_TREE, STREAM_KV>`:
 //      `BQ=128` (`NW=8`, `q_blks=2`, `S=42`) / `BQ=64` (`NW=4`, 2 CTAs/SM) double-buffered `BKV=64`
 //      NVFP4-g16 Split-KV decode using 419 TF `mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16`
-//      for `Q@K^T` (with zero-cost warp-uniform `qpost` overflow clamp) and 4-way `dt`-interleaved
-//      32-tok `P@V` promoted to FP32 every 32 tokens (zero drift at 256K!), register `m`/`l`,
-//      `L2`-cached for `q_blks > 1`, `<= 41.5 KiB` static SMEM, `0 B` spills!
+//      for `Q@K^T` (with prologue per-row `Q` L1-norm Holder bound `<= 32,768 < 65,504`) and 4-way
+//      `dt`-interleaved 32-tok `P@V` with `0.5x P` half-scale bound (`<= 43,008 < 65,504`, rescaled
+//      `2.0x` once in epilogue) promoted to FP32 every 32 tokens (0 Inf/NaN for any NVFP4 vector,
+//      zero drift at 256K!), register `m`/`l`, `L2`-cached for `q_blks > 1`, `<= 41.5 KiB` static SMEM, `0 B` spills!
 //   3. `dense_global_m7_t1_nvfp4_db_kernel<NW=4>`:
 //      `T==1` warp-split-KV double-buffered NVFP4 (`45.5 KiB` static SMEM <= 48 KiB, 0 `__syncthreads()`
 //      in KV loop, 100% HBM overlap for K0/V0/K1/V1 via `cp.async.wait_group 1`).
@@ -5860,7 +5851,7 @@ void dense_global_m7_i8_v2_kernel(
     const uint32_t*      __restrict__ KV_pages_q,    // K8V8: [P,Hkv,128,256] | K4V4: [P,Hkv,128,128]
     const float*         __restrict__ KV_pages_sc,   // [P, Hkv, 128, 8]
     const int32_t*       __restrict__ page_table,    // [max_pages]
-    const int32_t*       __restrict__ pos_ids,       // [T] (used when !IS_TREE)
+    const int32_t*       __restrict__ pos_ids,       // [T] monotonic non-decreasing when !IS_TREE (M3/M4 single-seq contract)
     float*               __restrict__ part_m,        // [T, Hq, S_SPLITS]
     float*               __restrict__ part_l,        // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,        // [T, Hq, S_SPLITS, 128]
@@ -5891,6 +5882,7 @@ void dense_global_m7_i8_v2_kernel(
     const int anchor_pos     = IS_TREE ? __ldg(d_anchor_pos) : 0;
     const int pass_q_end     = min(total_q, q_base + BQ);
     const int q_last         = pass_q_end - 1;
+    // Causal (!IS_TREE) assumes monotonic non-decreasing pos_ids[0..T-1] (matching M3/M4 single-sequence contract).
     const int kv_end_cta     = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + (q_last / gqa)) + 1);
     const int cta_blks       = (kv_end_cta + 3) >> 2;
     const int max_causal_len = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + T - 1) + 1);
@@ -5972,7 +5964,7 @@ void dense_global_m7_i8_v2_kernel(
         for (int r = 0; r < 16; ++r) {
             const int q_idx = q_idx_min + r;
             uint32_t q8_hi = 0u;
-            float qsc_hi_eff = 0.0f;
+            float sc_hi_raw = 0.0f;
             int32_t qbias_hi = 0;
             if (q_idx < pass_q_end) {
                 const int qt = q_idx / gqa;
@@ -5989,9 +5981,8 @@ void dense_global_m7_i8_v2_kernel(
                 float amax_hi = fmaxf(fmaxf(fabsf(qf[0]), fabsf(qf[1])), fmaxf(fabsf(qf[2]), fabsf(qf[3])));
                 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) amax_hi = fmaxf(amax_hi, __shfl_xor_sync(0xffffffffu, amax_hi, off));
-                const float sc_hi = fmaxf(amax_hi * (1.0f / 127.0f), 1e-12f);
-                qsc_hi_eff = sc_hi * scale * kLog2e;
-                q8_hi = pack4_s8_u32(qf[0], qf[1], qf[2], qf[3], 1.0f / sc_hi);
+                sc_hi_raw = fmaxf(amax_hi * (1.0f / 127.0f), 1e-12f);
+                q8_hi = pack4_s8_u32(qf[0], qf[1], qf[2], qf[3], 1.0f / sc_hi_raw);
                 if constexpr (KV_MODE == kKvModeK4V4) {
                     int32_t s_hi = __dp4a(static_cast<int32_t>(q8_hi), 0x01010101, 0);
                     #pragma unroll
@@ -6001,7 +5992,9 @@ void dense_global_m7_i8_v2_kernel(
             }
             reinterpret_cast<uint32_t*>(sh.q_i8[wp][r])[swz_i8_128_u32(r, lane)] = q8_hi;
             if (lane == 0) {
-                sh_qsc_hi[wp][r]   = qsc_hi_eff;
+                // Store raw sc_hi first; pass 2 reads it directly (no / (scale*kLog2e) NaN/round-trip!)
+                // and converts sh_qsc_hi[wp][r] to sc_hi * scale * kLog2e in-place.
+                sh_qsc_hi[wp][r]   = sc_hi_raw;
                 sh_qbias_hi[wp][r] = qbias_hi;
             }
         }
@@ -6016,6 +6009,7 @@ void dense_global_m7_i8_v2_kernel(
 
         for (int r = 0; r < 16; ++r) {
             const int q_idx = q_idx_min + r;
+            const float sc_hi = sh_qsc_hi[wp][r];
             uint32_t q8_lo = 0u;
             float qsc_lo_eff = 0.0f;
             int32_t qbias_lo = 0;
@@ -6032,7 +6026,6 @@ void dense_global_m7_i8_v2_kernel(
                     wht128_warp_4(qf, lane);
                 }
                 const uint32_t q8_hi = reinterpret_cast<uint32_t*>(sh.q_i8[wp][r])[swz_i8_128_u32(r, lane)];
-                const float sc_hi = sh_qsc_hi[wp][r] / (scale * kLog2e);
                 float qr[4] = {
                     qf[0] - static_cast<float>(static_cast<int8_t>(q8_hi & 0xFFu)) * sc_hi,
                     qf[1] - static_cast<float>(static_cast<int8_t>((q8_hi >> 8) & 0xFFu)) * sc_hi,
@@ -6053,7 +6046,9 @@ void dense_global_m7_i8_v2_kernel(
                 }
             }
             reinterpret_cast<uint32_t*>(sh.q_i8[wp][r])[swz_i8_128_u32(r, lane)] = q8_lo;
+            __syncwarp();
             if (lane == 0) {
+                sh_qsc_hi[wp][r]   = sc_hi * scale * kLog2e;
                 sh_qsc_lo[wp][r]   = qsc_lo_eff;
                 sh_qbias_lo[wp][r] = qbias_lo;
             }
@@ -6607,7 +6602,7 @@ void dense_global_m7_nvfp4_v2_kernel(
     const uint32_t*      __restrict__ KV_pages_q,    // [P, Hkv, 128, 128] u32
     const float*         __restrict__ KV_pages_sc,   // [P, Hkv, 128, 16] E4M3FN
     const int32_t*       __restrict__ page_table,    // [max_pages]
-    const int32_t*       __restrict__ pos_ids,       // [T] (used when !IS_TREE)
+    const int32_t*       __restrict__ pos_ids,       // [T] monotonic non-decreasing when !IS_TREE (M3/M4 single-seq contract)
     float*               __restrict__ part_m,        // [T, Hq, S_SPLITS]
     float*               __restrict__ part_l,        // [T, Hq, S_SPLITS]
     float*               __restrict__ part_o,        // [T, Hq, S_SPLITS, 128]
@@ -6640,6 +6635,7 @@ void dense_global_m7_nvfp4_v2_kernel(
     const int anchor_pos     = IS_TREE ? __ldg(d_anchor_pos) : 0;
     const int pass_q_end     = min(total_q, q_base + BQ);
     const int q_last         = pass_q_end - 1;
+    // Causal (!IS_TREE) assumes monotonic non-decreasing pos_ids[0..T-1] (matching M3/M4 single-sequence contract).
     const int kv_end_cta     = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + (q_last / gqa)) + 1);
     const int cta_blks       = (kv_end_cta + 3) >> 2;
     const int max_causal_len = IS_TREE ? (anchor_pos + T) : (__ldg(pos_ids + T - 1) + 1);
@@ -6699,43 +6695,74 @@ void dense_global_m7_nvfp4_v2_kernel(
     const int q_idx_min     = q_base + wp * 16;
     const bool warp_act     = (q_idx_min < pass_q_end);
 
-    // 1. Prologue: pre-scale Q by `scale_log2e` -> satfinite FP16 into qa[8][4]
-    //    (Post-QK-norm RMS~1 -> |Q_pre . K| ~ O(10) << 65504 FP16 limit, saves 32 FMULs/tile!)
+    // 1. Prologue: L1-norm Holder bound on Q -> overflow-free FP16 qa[8][4]
+    //    For every NVFP4 vector max |K| <= 6.0 * 448.0 = 2688.0.
+    //    Scaling Q_pre = (Q * scale_log2e) / q_div where q_div = max(1, ||Q * scale_log2e||_1 * 2688 / 32768)
+    //    guarantees EVERY partial sum |sum Q_pre[d] * K[d]| <= 32,768 < 65,504 (0 Inf / 0 NaN!).
     uint32_t qa[8][4];
+    float q_div_lo = 1.0f;
+    float q_div_hi = 1.0f;
     if (warp_act) {
         const int c8   = lane & 15;
         const int r_hi = lane >> 4;
         const int rq   = lane & 15;
         const int cq_h = lane >> 4;
+        auto pack2_f16 = [&](float f0, float f1) -> uint32_t {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+            uint32_t h2;
+            asm("cvt.rn.satfinite.f16x2.f32 %0, %2, %1;\n" : "=r"(h2) : "f"(f0), "f"(f1));
+            return h2;
+#else
+            const __half2 p2 = __floats2half2_rn(fmaxf(-65504.0f, fminf(65504.0f, f0)),
+                                                 fmaxf(-65504.0f, fminf(65504.0f, f1)));
+            return *reinterpret_cast<const uint32_t*>(&p2);
+#endif
+        };
         #pragma unroll
         for (int p = 0; p < 8; ++p) {
             const int r     = p * 2 + r_hi;
             const int q_idx = q_idx_min + r;
-            uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+            float qf[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             if (q_idx < pass_q_end) {
                 const int qt = q_idx / gqa;
                 const int hq = hkv * gqa + (q_idx - qt * gqa);
                 const uint4 qbf = __ldg(reinterpret_cast<const uint4*>(
                     Q + (static_cast<size_t>(qt) * Hq + hq) * D + c8 * 8));
-                auto scale_b2_f16 = [&](uint32_t b2) -> uint32_t {
-                    const float f0 = __uint_as_float(b2 << 16) * scale_log2e;
-                    const float f1 = __uint_as_float(b2 & 0xFFFF0000u) * scale_log2e;
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-                    uint32_t h2;
-                    asm("cvt.rn.satfinite.f16x2.f32 %0, %2, %1;\n" : "=r"(h2) : "f"(f0), "f"(f1));
-                    return h2;
-#else
-                    const __half2 p2 = __floats2half2_rn(fmaxf(-65504.0f, fminf(65504.0f, f0)),
-                                                         fmaxf(-65504.0f, fminf(65504.0f, f1)));
-                    return *reinterpret_cast<const uint32_t*>(&p2);
-#endif
-                };
-                qv.x = scale_b2_f16(qbf.x);
-                qv.y = scale_b2_f16(qbf.y);
-                qv.z = scale_b2_f16(qbf.z);
-                qv.w = scale_b2_f16(qbf.w);
+                qf[0] = __uint_as_float(qbf.x << 16) * scale_log2e;
+                qf[1] = __uint_as_float(qbf.x & 0xFFFF0000u) * scale_log2e;
+                qf[2] = __uint_as_float(qbf.y << 16) * scale_log2e;
+                qf[3] = __uint_as_float(qbf.y & 0xFFFF0000u) * scale_log2e;
+                qf[4] = __uint_as_float(qbf.z << 16) * scale_log2e;
+                qf[5] = __uint_as_float(qbf.z & 0xFFFF0000u) * scale_log2e;
+                qf[6] = __uint_as_float(qbf.w << 16) * scale_log2e;
+                qf[7] = __uint_as_float(qbf.w & 0xFFFF0000u) * scale_log2e;
             }
+            // Per-row L1 norm across D=128 (16 lanes x 8 dims per row; xor 1,2,4,8 stays within each half-warp)
+            float q_l1 = ((fabsf(qf[0]) + fabsf(qf[1])) + (fabsf(qf[2]) + fabsf(qf[3])))
+                       + ((fabsf(qf[4]) + fabsf(qf[5])) + (fabsf(qf[6]) + fabsf(qf[7])));
+            q_l1 += __shfl_xor_sync(0xffffffffu, q_l1, 1);
+            q_l1 += __shfl_xor_sync(0xffffffffu, q_l1, 2);
+            q_l1 += __shfl_xor_sync(0xffffffffu, q_l1, 4);
+            q_l1 += __shfl_xor_sync(0xffffffffu, q_l1, 8);
+            const float q_div_raw = q_l1 * (2688.0f / 32768.0f);
+            const float q_div     = isfinite(q_div_raw) ? fmaxf(1.0f, q_div_raw) : 1.0f;
+            const float inv_q_div = 1.0f / q_div;
+            uint4 qv;
+            qv.x = pack2_f16(qf[0] * inv_q_div, qf[1] * inv_q_div);
+            qv.y = pack2_f16(qf[2] * inv_q_div, qf[3] * inv_q_div);
+            qv.z = pack2_f16(qf[4] * inv_q_div, qf[5] * inv_q_div);
+            qv.w = pack2_f16(qf[6] * inv_q_div, qf[7] * inv_q_div);
             *reinterpret_cast<uint4*>(&sh.q_f16[wp][r][swz_bf16_128_chunk(r, c8)]) = qv;
+
+            const float q_div_even = __shfl_sync(0xffffffffu, q_div, 0);
+            const float q_div_odd  = __shfl_sync(0xffffffffu, q_div, 16);
+            if (p < 4) {
+                if (g == p * 2)     q_div_lo = q_div_even;
+                if (g == p * 2 + 1) q_div_lo = q_div_odd;
+            } else {
+                if (g == (p - 4) * 2)     q_div_hi = q_div_even;
+                if (g == (p - 4) * 2 + 1) q_div_hi = q_div_odd;
+            }
         }
         __syncwarp();
         #pragma unroll
@@ -6892,10 +6919,10 @@ void dense_global_m7_nvfp4_v2_kernel(
                     for (int nt = 0; nt < 4; ++nt) {
                         const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&sh16[nt][0]));
                         const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&sh16[nt][1]));
-                        s[nt][0] = f0.x; s[nt][1] = f0.y;
-                        s[nt][2] = f1.x; s[nt][3] = f1.y;
-                        mt_lo = fmaxf(mt_lo, fmaxf(f0.x, f0.y));
-                        mt_hi = fmaxf(mt_hi, fmaxf(f1.x, f1.y));
+                        s[nt][0] = f0.x * q_div_lo; s[nt][1] = f0.y * q_div_lo;
+                        s[nt][2] = f1.x * q_div_hi; s[nt][3] = f1.y * q_div_hi;
+                        mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                        mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
                     }
                 } else {
                     #pragma unroll
@@ -6926,10 +6953,10 @@ void dense_global_m7_nvfp4_v2_kernel(
                             v0_hi = (tk0 < tile_n) && (p0 <= q_pos_hi);
                             v1_hi = (tk1 < tile_n) && (p1 <= q_pos_hi);
                         }
-                        s[nt][0] = v0_lo ? f0.x : -1e30f;
-                        s[nt][1] = v1_lo ? f0.y : -1e30f;
-                        s[nt][2] = v0_hi ? f1.x : -1e30f;
-                        s[nt][3] = v1_hi ? f1.y : -1e30f;
+                        s[nt][0] = v0_lo ? (f0.x * q_div_lo) : -1e30f;
+                        s[nt][1] = v1_lo ? (f0.y * q_div_lo) : -1e30f;
+                        s[nt][2] = v0_hi ? (f1.x * q_div_hi) : -1e30f;
+                        s[nt][3] = v1_hi ? (f1.y * q_div_hi) : -1e30f;
                         mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
                         mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
                     }
@@ -6972,10 +6999,13 @@ void dense_global_m7_nvfp4_v2_kernel(
                     const float p12 = (s[n1][2] > -1e29f) ? ex2_approx_f32(s[n1][2] - mn_hi) : 0.0f;
                     const float p13 = (s[n1][3] > -1e29f) ? ex2_approx_f32(s[n1][3] - mn_hi) : 0.0f;
                     ps_hi += (p02 + p03) + (p12 + p13);
-                    pa[ks][0] = pack_f2_f162_u32(p00, p01);
-                    pa[ks][1] = pack_f2_f162_u32(p02, p03);
-                    pa[ks][2] = pack_f2_f162_u32(p10, p11);
-                    pa[ks][3] = pack_f2_f162_u32(p12, p13);
+                    // 0.5x half-scale on P before FP16-accum P@V:
+                    // |dv| <= 32 * 0.5 * 2688.0 = 43,008 < 65,504 ALWAYS! l_lo/l_hi stay exact unscaled;
+                    // o[dt] accumulates 0.5 * sum(p * V) and is multiplied by 2.0f once at epilogue store.
+                    pa[ks][0] = pack_f2_f162_u32(p00 * 0.5f, p01 * 0.5f);
+                    pa[ks][1] = pack_f2_f162_u32(p02 * 0.5f, p03 * 0.5f);
+                    pa[ks][2] = pack_f2_f162_u32(p10 * 0.5f, p11 * 0.5f);
+                    pa[ks][3] = pack_f2_f162_u32(p12 * 0.5f, p13 * 0.5f);
                 }
 
                 // 4-way dt-interleaved 32-tok FP16-accum P@V -> promoted to FP32 every 32 tokens!
@@ -7049,8 +7079,8 @@ void dense_global_m7_nvfp4_v2_kernel(
                     const int slot = g - r0;
                     #pragma unroll
                     for (int dt = 0; dt < 16; ++dt) {
-                        sh.ep[wp][slot][dt * 8 + t4 * 2 + 0] = (half == 0) ? o[dt][0] : o[dt][2];
-                        sh.ep[wp][slot][dt * 8 + t4 * 2 + 1] = (half == 0) ? o[dt][1] : o[dt][3];
+                        sh.ep[wp][slot][dt * 8 + t4 * 2 + 0] = ((half == 0) ? o[dt][0] : o[dt][2]) * 2.0f;
+                        sh.ep[wp][slot][dt * 8 + t4 * 2 + 1] = ((half == 0) ? o[dt][1] : o[dt][3]) * 2.0f;
                     }
                 }
                 __syncwarp();

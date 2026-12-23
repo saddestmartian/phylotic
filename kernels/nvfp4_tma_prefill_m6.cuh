@@ -48,9 +48,10 @@ inline std::atomic<int>& prefill_m6_1t_override() {
 }
 
 inline bool parse_env_default_on_m6(const char* name) {
-    const char* s = std::getenv(name);
-    if (!s || !*s) return true;
-    return !(s[0] == '0' || s[0] == 'f' || s[0] == 'F' || s[0] == 'n' || s[0] == 'N');
+    const char* v = std::getenv(name);
+    if (!v || !*v) return true;
+    return !(v[0] == '0' && v[1] == '\0') &&
+           !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
 }
 
 inline std::atomic<int>& m7_attn_tma2t_override() {
@@ -2577,14 +2578,22 @@ inline bool ensure_m7_2t_smem_configured() {
     const int cur = state.load(std::memory_order_acquire);
     if (cur >= 0) return cur != 0;
 
+    if (!device_supports_tma_sm120()) {
+        state.store(0, std::memory_order_release);
+        return false;
+    }
     constexpr size_t kSmemBytesM7Tma2tBm128 = 98432ULL; // 96.125 KiB <= 101,376 B sm_120a limit
     const cudaError_t err = cudaFuncSetAttribute(
         nvfp4_tma_prefill_m7_2t_bm128_bn128_bk128_3s_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         static_cast<int>(kSmemBytesM7Tma2tBm128));
-    const bool ok = (err == cudaSuccess);
-    state.store(ok ? 1 : 0, std::memory_order_release);
-    return ok;
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        state.store(0, std::memory_order_release);
+        return false;
+    }
+    state.store(1, std::memory_order_release);
+    return true;
 }
 
 } // namespace nvfp4_tma_m6_detail
@@ -2821,7 +2830,8 @@ inline bool launch_nvfp4_tma_prefill_m7_2term_raw(
     cudaStream_t stream = nullptr
 ) {
     if (!optc_muse_m7_attn_tma2t()) return false;
-    if (T <= 16 || N <= 0 || K < 256 || (K & 255) != 0) return false;
+    // K >= 512 ensures scale_cols = K >> 4 >= 32 == TMA box_cols_bytes (K=256 falls back cleanly to M4).
+    if (T <= 16 || N <= 0 || K < 512 || (K & 255) != 0) return false;
     if (X_q4_t0 == nullptr || X_s1_t0 == nullptr || X_q4_t1 == nullptr || X_s1_t1 == nullptr ||
         W_q4 == nullptr || W_s1 == nullptr || Y_bf16 == nullptr) {
         return false;
@@ -2838,7 +2848,7 @@ inline bool launch_nvfp4_tma_prefill_m7_2term_raw(
 
     alignas(64) CUtensorMap tmap_a0{}, tmap_a1{}, tmap_b{}, tmap_sa0{}, tmap_sa1{}, tmap_sb{};
     const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
-    const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (multiple of 16 B)
+    const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (>= 32 B == box_cols_bytes)
 
     const bool ok =
         nvfp4_tma_m6_detail::encode_tma_2d_u8(
@@ -2899,7 +2909,8 @@ inline bool launch_nvfp4_tma_prefill_m7_2term(
     cudaStream_t stream = nullptr
 ) {
     if (!optc_muse_m7_attn_tma2t()) return false;
-    if (T <= 16 || N <= 0 || K < 256 || (K & 255) != 0) return false;
+    // K >= 512 ensures scale_cols = K >> 4 >= 32 == TMA box_cols_bytes (K=256 falls back cleanly to M4).
+    if (T <= 16 || N <= 0 || K < 512 || (K & 255) != 0) return false;
     if (X_bf16 == nullptr || W_q4 == nullptr || W_s1 == nullptr || Y_bf16 == nullptr || scratch_prequant == nullptr) {
         return false;
     }

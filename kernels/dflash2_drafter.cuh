@@ -27,7 +27,8 @@
 //  10. `launch_dflash2_nvfp4_draft_head_logits` & `launch_dflash2_nvfp4_draft_head_argmax`:
 //      Blackwell `sm_120a` HBM-roofline NVFP4 (`E2M1 + UE4M3 g16 + FP32 s2`) truncated Top-48K draft head
 //      (`T=1` persistent SMEM-X GEMV, `T=2..8` & `T=9..16` `m16n8k16` FP16-TC) + fused argmax & `vocab_ids`
-//      global-ID remapping (`0` `L2::cache_hint` / `0` `[R+UR]` SASS traps, `<= 16 KiB` SMEM, PDL, 0B spills).
+//      global-ID remapping (`L2::cache_hint` with `asm volatile` `[R+UR]` mitigation -> `0` `[R+UR]` SASS traps,
+//      `<= 16 KiB` SMEM, PDL, 0B spills).
 //
 // Invariants:
 //   - ZERO edits to Qwen4 kernels or existing headers.
@@ -1557,7 +1558,7 @@ inline void launch_dflash2_bf16_linear_b16(
             return;
         }
         // Wave M7-5 (`OPTC_MUSE_M7_DFLASH_OPT=1`): Lift `N<=1536, K<=4096` cap for Muse `conv_proj [1664,6656]`
-        // and `sel_hidden_proj [256|512,6656]` using existing 4.6 KiB CTA-Shared-X Split-K (`SK=13 -> 676 CTAs`)!
+        // and `sel_hidden_proj [256|512,6656]` using existing 4.5 KiB (4,608 B) CTA-Shared-X Split-K (`SK=13 -> 676 CTAs`)!
         if (optc_use_muse_m7_dflash_opt() && T <= 16 && N >= 512 && N <= 2048 && K >= 512 && ((K & 63) == 0)) {
             const int n_tiles32 = (N + 31) / 32;
             const int n_k64     = K >> 6;
@@ -5187,7 +5188,7 @@ inline void launch_dflash2_swa_ring_restore_tail_batched(
 // ============================================================================
 // 11. Blackwell `sm_120a` NVFP4 (`E2M1 + UE4M3 g16 + FP32 s2`) Truncated Top-48K
 //     Draft Head + Fused Argmax & `vocab_ids` Global-ID Remapping
-//     - Zero `L2::cache_hint` PTX -> 0 `[R+UR]` SASS traps on CUDA 13.2 `sm_120a`!
+//     - `L2::cache_hint` with `asm volatile` `saddr` materialization -> 0 `[R+UR]` SASS traps on CUDA 13.2 `sm_120a`!
 //     - `T=1`: persistent bank-conflict-free SMEM-X GEMV (`LDG.256` evict-first) + optional fused argmax
 //     - `T=2..8`:  `m16n8k16` FP16-TC (`A=W[16,16], B=X[8,16]`, 8 KiB SMEM, 1 MMA/16 rows) + optional fused argmax
 //     - `T=9..16`: `m16n8k16` FP16-TC (`A=X[16,16], B=W[8,16]`, 16 KiB SMEM, 2 MMAs/16 rows) + optional fused argmax
@@ -6958,7 +6959,7 @@ inline void launch_dflash2_nvfp4_draft_head_topk(
 
 // ============================================================================
 // 12. Wave N3 Blackwell `sm_120a` Pre-Converted FP16-SMEM-X NVFP4 Drafter GEMM Suite
-//     - Zero `L2::cache_hint` PTX -> 0 `[R+UR]` SASS traps on CUDA 13.2 `sm_120a`!
+//     - `L2::cache_hint` with `asm volatile` `saddr` materialization -> 0 `[R+UR]` SASS traps on CUDA 13.2 `sm_120a`!
 //     - Pre-converts `X_bf16 -> clamped FP16` ONCE per CTA during `cp.async` W DMA
 //       (eliminates 4x redundant inner-loop BF16->FP16 ALU stalls on `B=4..16`!).
 //     - Self-contained L2-hot Split-K (`g_dflash2_sk_part` / `g_dflash2_sk_ctr`, 2.0 MiB)
