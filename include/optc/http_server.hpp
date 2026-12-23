@@ -193,6 +193,8 @@ struct BatchTelemetrySnapshot {
     uint64_t    batch_spec_accepted = 0;
     std::vector<BatchSlotTelemetry> slots;
 
+    // Aggregate accepted draft tokens per speculated round (`spec_accepted / spec_rounds`,
+    // summed across all speculated slots participating in each round).
     double batch_spec_mean_accept() const noexcept {
         return (batch_spec_rounds > 0)
             ? (static_cast<double>(batch_spec_accepted) / static_cast<double>(batch_spec_rounds))

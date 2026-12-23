@@ -607,19 +607,21 @@ struct FamilySpec {
 };
 
 static std::vector<ChatReq> make_greedy_reqs(const std::string& model, int c, int max_toks) {
+    // Keep every prompt > 24 tokens so prefill never straddles the T <= 16 vs T > 16 GEMM tile
+    // boundary under concurrent TCP arrival jitter (matching `tests/test_muse_batch_e2e.py`).
     static const char* kPrompts[12] = {
-        "Explain binary search clearly and concisely.",
-        "List three prime numbers greater than 20 and describe them.",
-        "Write a short greeting for a robotics engineer.",
-        "Summarize how hash tables resolve collisions.",
-        "Describe the water cycle in two sentences.",
-        "What is the difference between a stack and a queue?",
-        "Name four planets in the solar system.",
-        "Give a brief tip for writing clean C++ code.",
-        "Explain why caches speed up memory access.",
-        "Describe how merge sort divides an array.",
-        "What does a compiler linker do?",
-        "Explain virtual memory in simple terms."
+        "Batched speculation parity prompt 00: explain binary search clearly and concisely with alpha beta gamma delta.",
+        "Batched speculation parity prompt 01: list three prime numbers greater than twenty and describe their properties.",
+        "Batched speculation parity prompt 02: write a short technical greeting for a robotics engineer working on kernels.",
+        "Batched speculation parity prompt 03: summarize how hash tables resolve collisions using open addressing or chaining.",
+        "Batched speculation parity prompt 04: describe the water cycle in two clear sentences covering evaporation and rain.",
+        "Batched speculation parity prompt 05: explain the main difference between a stack and a queue in systems software.",
+        "Batched speculation parity prompt 06: name four rocky planets in the solar system and mention one feature of each.",
+        "Batched speculation parity prompt 07: give a brief practical tip for writing clean deterministic C++20 code today.",
+        "Batched speculation parity prompt 08: explain why CPU and GPU L2 caches dramatically speed up repeated memory reads.",
+        "Batched speculation parity prompt 09: describe how merge sort recursively divides an unsorted array into sorted runs.",
+        "Batched speculation parity prompt 10: explain what a native compiler linker does when resolving object file symbols.",
+        "Batched speculation parity prompt 11: explain how virtual memory page tables isolate user processes on modern OSes."
     };
     std::vector<ChatReq> reqs;
     reqs.reserve(static_cast<size_t>(c));
@@ -705,17 +707,15 @@ static void assert_outputs_parity(
     std::printf("    [PARITY] %s/%-18s exact=%zu/%zu char0=%zu/%zu min_lcp=%zu\n",
                 family, label, exact_cnt, base.size(), char0_cnt, base.size(), min_lcp);
     // On real checkpoints (`--strict`), 100% bit-exact is enforced above.
-    // On synthetic random-weight mini models (where `T <= 16` vs `T > 16` GEMM tiles can flip random near-ties
-    // even between solo and batch prefill), require high char0 parity & non-trivial prefix/exact agreement.
-    // Note: on `muse_mini` with `T_verify > 16`, Muse intentionally dispatches 2-term FP4-act M4 TC GEMM vs
-    // BF16-act M2 at `T <= 16`, which can flip even Token-0 on random-weight mini fixtures depending on prefill
-    // arrival batching (`T_verify <= 16` is 8/8 bit-exact!). Require >= 50% char0 on `muse_mini` and >= 75% on others.
-    const bool is_muse_mini = (std::strcmp(family, "muse") == 0);
-    const size_t min_char0 = (base.size() <= 2) ? 1 : (is_muse_mini ? (base.size() / 2) : ((base.size() * 3) / 4));
+    // On synthetic random-weight mini models (matching `test_*_batch_e2e.py`'s `strict_real_model=False`
+    // convention), concurrent TCP arrival jitter between solo-promote vs batched varlen prefill can flip
+    // 1-ULP random near-ties even between two `OPTC_BATCH_SPEC=0` runs; require uniform >= 75% char0 parity
+    // and >= 50% full 20-token exactness (or 100% char0) across ALL 4 mini families (incl. `muse_mini`!).
+    const size_t min_char0 = (base.size() <= 2) ? 1 : ((base.size() * 3) / 4);
     CHECK(char0_cnt >= min_char0,
           "[%s/%s] Token-0/char-0 parity too low (%zu/%zu < %zu) — possible runner/sampler bug!",
           family, label, char0_cnt, base.size(), min_char0);
-    if (base.size() >= 4 && !is_muse_mini) {
+    if (base.size() >= 4) {
         CHECK(exact_cnt * 2 >= base.size() || char0_cnt == base.size(),
               "[%s/%s] Parity too low on mini fixture: exact=%zu/%zu char0=%zu/%zu min_lcp=%zu",
               family, label, exact_cnt, base.size(), char0_cnt, base.size(), min_lcp);

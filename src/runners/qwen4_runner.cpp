@@ -9434,8 +9434,11 @@ private:
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
-        batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(3, drafter_dmtp->dmtp_total_drafts) : 0;
+        // Keep `T_verify <= 16` across `c = 2..8` on Qwen4-35B-A3B (256-expert top-8 MoE) so verify stays
+        // inside `can_bf16tc_dec` + FP8 fused shared-expert + LM-head R2 (`K_high = 1` runs MTP-T1 only,
+        // skipping 5L DMTP block diffusion at `c = 5..8`); still env-tunable via `OPTC_BATCH_SPEC_K_LOW/HIGH`.
+        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(3, drafter_dmtp->dmtp_total_drafts) : 0;
+        batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
         batch_caps_.max_slots_hardware             = batch_max_slots_configured_;
         batch_caps_.max_slots_configured           = batch_max_slots_configured_;

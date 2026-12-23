@@ -6284,10 +6284,23 @@ private:
     void run_linear(
         const __nv_bfloat16* X, const DenseLinearView& W, __nv_bfloat16* Y, int T,
         bool x_is_prequantized = false, cudaStream_t stream = nullptr,
-        bool is_mlp_1term = false
+        bool is_mlp_1term = false, bool force_t16_m2 = false
     ) {
         cudaStream_t st = (stream != nullptr) ? stream : st_main_;
         if (W.is_nvfp4()) {
+            if (force_t16_m2 && T > 16) {
+                // Keep speculative verify (`T_verify > 16`) on BF16-act M2 (`2 <= tc <= 16`)
+                // for strict `TVD = 0` bit-exact parity vs `K = 0` batched decode.
+                for (int off = 0; off < T; ) {
+                    const int rem = T - off;
+                    const int tc  = (rem > 16) ? ((rem == 17) ? 9 : 16) : rem;
+                    run_linear(X + static_cast<size_t>(off) * W.K, W,
+                               Y + static_cast<size_t>(off) * W.N, tc,
+                               false, st, false, false);
+                    off += tc;
+                }
+                return;
+            }
             // P1 Guard: `d_splitk_y_part_` is 16-row capped -> NEVER pass for `T > 16`!
             const bool use_m2_sk = dense_launch::optc_use_muse_t16_m2() && (T <= 16);
             dense_launch::launch_nvfp4_dense_linear(
@@ -9838,7 +9851,7 @@ private:
             rope_cos_sin = d_rope_cos_sin_;
         }
 
-        const bool m4_fused_pq_base = (n_rows > 16) && (prequant_scratch_ != nullptr) &&
+        const bool m4_fused_pq_base = (!capture_taps) && (n_rows > 16) && (prequant_scratch_ != nullptr) &&
                                       dense_launch::optc_use_muse_prefill_m4() &&
                                       dense_launch::optc_use_muse_fused_prequant();
         auto can_use_fused_pq = [&](const DenseLinearView& W, int K_in) -> bool {
@@ -9919,7 +9932,7 @@ private:
                 return true;
             }
 
-            run_linear(d_x_, L.qkv_gate, d_qkvg_, n_rows, x_prequant_ready, st);
+            run_linear(d_x_, L.qkv_gate, d_qkvg_, n_rows, x_prequant_ready, st, false, capture_taps);
             x_prequant_ready = false;
 
             if (L.is_swa) {
@@ -9954,7 +9967,7 @@ private:
                 }
             }
 
-            run_linear(d_attn_out_, L.o_proj, d_sub_out_, n_rows, false, st);
+            run_linear(d_attn_out_, L.o_proj, d_sub_out_, n_rows, false, st, false, capture_taps);
 
             bool gu_pq = false;
             const bool gu_is_1t = m6_1t_base && L.gate_up.is_nvfp4();
@@ -9973,7 +9986,7 @@ private:
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
                     n_rows, H, post_norm_eps_, rms_norm_eps_, st);
             }
-            run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t);
+            run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, capture_taps);
 
             bool down_pq = false;
             const bool down_is_1t = m6_1t_base && L.down_proj.is_nvfp4();
@@ -9988,7 +10001,7 @@ private:
             } else {
                 dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_rows, I, st);
             }
-            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_rows, down_pq, st, /*is_mlp_1term=*/down_is_1t);
+            run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_rows, down_pq, st, /*is_mlp_1term=*/down_is_1t, capture_taps);
 
             const float* next_pre_w = (i + 1 < shape_.n_layers)
                 ? layers_[static_cast<size_t>(i + 1)].input_norm
@@ -10062,6 +10075,7 @@ private:
                 ? raw_8
                 : std::max(chunk, paged_kv_align_up_any(raw_8, chunk));
             if (force_malloc_fallback && !check_unified_vram_headroom_locked(budget)) {
+                release_batch_spec_scratch_locked();
                 return false;
             }
             SlotStateSlabConfig dcfg{};
@@ -10073,6 +10087,7 @@ private:
             dcfg.device                     = 0;
             dcfg.force_cuda_malloc_fallback = force_malloc_fallback;
             if (!draft_swa_slab_.init(dcfg)) {
+                release_batch_spec_scratch_locked();
                 return false;
             }
             draft_swa_slab_ptrs_dirty_ = false;

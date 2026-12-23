@@ -9734,6 +9734,8 @@ private:
             if (cudaMalloc(&raw_ptr, arena_bytes) != cudaSuccess) {
                 (void)cudaGetLastError();
                 draft_kv_slab_.reset();
+                draft_slab_owner_.fill(-1);
+                draft_kv_slab_ptrs_dirty_ = false;
                 return false;
             }
             d_batch_spec_arena_     = static_cast<uint8_t*>(raw_ptr);
@@ -10521,7 +10523,6 @@ private:
             }
 
             if (ki > 0) {
-                res.spec_rounds   += 1;
                 res.spec_drafted  += ki;
                 res.spec_accepted += accepted_i;
             }
@@ -10535,7 +10536,10 @@ private:
             cmeta.gdp_seq_row_offsets[r] = r0;
             cmeta.gdp_seq_n_commit[r]    = n_state_commit;
 
-            if (sl.draft_kv_slab_id >= 0 && !res.slot_outputs.back().hit_eos) {
+            const bool slot_done = res.slot_outputs.back().hit_eos ||
+                                   (sl.gen_n >= sl.max_gen) ||
+                                   (sl.cur_pos >= max_ctx_);
+            if (sl.draft_kv_slab_id >= 0 && !slot_done) {
                 if (!sl.draft_kv_valid) {
                     sl.draft_kv_pos_base = op.start_pos;
                     sl.draft_kv_len      = 0;
@@ -10551,6 +10555,7 @@ private:
                 ++n_ingest_seqs;
             }
         }
+        res.spec_rounds = (n_draft_seqs > 0) ? 1 : 0;
         cmeta.ingest_row_start[n_ingest_seqs] = T_acc;
 
         // 5) Post-Verify Selective Commit (1-launch 32L GDP + Compacted BF16 Tap DFlash-2 Ingest, async on st_main_!)

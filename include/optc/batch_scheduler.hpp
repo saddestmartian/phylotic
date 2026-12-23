@@ -2632,7 +2632,6 @@ private:
             bool finished_slot      = false;
             bool finished_eos       = false;
             bool finished_cancelled = false;
-            bool pushed_terminal    = false;
             for (int i = 0; i < n_emit; ++i) {
                 const auto& ticket = sched_slot_tickets_[static_cast<size_t>(out.slot_id)];
                 if (ticket && is_ticket_cancelled(ticket)) {
@@ -2645,7 +2644,6 @@ private:
                 }
                 if (sl.max_gen > 0 && sl.gen_n >= sl.max_gen) {
                     push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);
-                    pushed_terminal = true;
                     finished_slot   = true;
                     break;
                 }
@@ -2665,7 +2663,6 @@ private:
                 }
                 push_or_overflow(sl, rt, TokenRingEntry{tok, flags, {0, 0, 0}}, step_end_us);
                 if (is_last) {
-                    pushed_terminal = true;
                     finished_slot   = true;
                     finished_eos    = is_eos;
                     break;
@@ -2705,11 +2702,9 @@ private:
                     sl, rt,
                     TokenRingEntry{-1, static_cast<uint8_t>(kTokFlagEos | kTokFlagFinish), {0, 0, 0}},
                     step_end_us);
-                pushed_terminal = true;
                 finished_slot   = true;
                 finished_eos    = true;
             }
-            (void)pushed_terminal;
 
             // Track decode KV lease growth across page boundaries (`page_tokens`, e.g. 512).
             // P0-6: incorporate `out.pages_allocated` so speculative lookahead pages are never undercounted.
