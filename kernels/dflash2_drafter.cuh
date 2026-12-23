@@ -122,7 +122,7 @@ inline bool& optc_muse_dflash_pdl_state() noexcept {
 inline bool optc_muse_dflash_pdl() noexcept { return optc_muse_dflash_pdl_state(); }
 inline void optc_set_muse_dflash_pdl(bool en) noexcept { optc_muse_dflash_pdl_state() = en; }
 
-// Wave M7-5 Opt-In Env Switch (`OPTC_MUSE_M7_DFLASH_OPT=1`, default OFF):
+// Wave M7-5 Env Switch (`OPTC_MUSE_M7_DFLASH_OPT`, default ON=1; set 0/false/no to disable):
 //   1. NVFP4 draft body (`T=9..16`): BK=256 K_WARPS=2 (`EVICT_Q4=true, EVICT_S1=false`, s1 pad=48)
 //      for `linear`, `gate_up_swiglu`, `gather_tree` (`fc`), and `batched_kv_slice`, plus `BM_N=64, SK=3`
 //      wave-balanced Split-K for `qkv`/`o_proj`/`down_proj`/`fc` (<= 340 CTAs = 1 full 2-CTA/SM wave).
@@ -134,7 +134,7 @@ inline void optc_set_muse_dflash_pdl(bool en) noexcept { optc_muse_dflash_pdl_st
 inline bool& optc_muse_m7_dflash_opt_state() noexcept {
     static bool enabled = []() -> bool {
         const char* v = std::getenv("OPTC_MUSE_M7_DFLASH_OPT");
-        if (!v || !*v) return false;
+        if (!v || !*v) return true;
         return !(v[0] == '0' && v[1] == '\0') &&
                !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
     }();
