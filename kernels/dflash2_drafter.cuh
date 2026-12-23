@@ -3579,7 +3579,7 @@ void dflash2_topk_fast_stage1_kernel(
     }
     __syncthreads(); // Barrier #1
 
-    // Round 1: 4 warps merge 8 sorted-16 lists -> 4 sorted-16 lists
+    // Round 1: 4 warps merge 8 sorted-16 lists -> 4 sorted-16 lists (disjoint la = wp*2 slots, zero WAR race)
     if (wp < 4) {
         const int la = wp * 2;
         const int lb = la + 1;
@@ -3587,20 +3587,20 @@ void dflash2_topk_fast_stage1_kernel(
         int32_t mi = (ln < 16) ? sh_i[la * 16 + ln] : sh_i[lb * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(mv, mi, ln);
         if (ln < 16) {
-            sh_v[wp * 16 + ln] = mv;
-            sh_i[wp * 16 + ln] = mi;
+            sh_v[la * 16 + ln] = mv;
+            sh_i[la * 16 + ln] = mi;
         }
     }
     __syncthreads(); // Barrier #2
 
     // Round 2+3: Warp 0 merges 4 -> 2 -> 1 purely in registers (ZERO additional barriers!)
     if (wp == 0) {
-        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[1 * 16 + (31 - ln)];
-        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[1 * 16 + (31 - ln)];
+        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[2 * 16 + (31 - ln)];
+        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[2 * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(av, ai, ln);
 
-        float   bv = (ln < 16) ? sh_v[2 * 16 + ln] : sh_v[3 * 16 + (31 - ln)];
-        int32_t bi = (ln < 16) ? sh_i[2 * 16 + ln] : sh_i[3 * 16 + (31 - ln)];
+        float   bv = (ln < 16) ? sh_v[4 * 16 + ln] : sh_v[6 * 16 + (31 - ln)];
+        int32_t bi = (ln < 16) ? sh_i[4 * 16 + ln] : sh_i[6 * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(bv, bi, ln);
 
         const float   rev_bv = __shfl_sync(0xffffffffu, bv, 31 - ln);
@@ -3679,19 +3679,19 @@ void dflash2_topk_fast_stage2_kernel(
         int32_t mi = (ln < 16) ? sh_i[la * 16 + ln] : sh_i[lb * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(mv, mi, ln);
         if (ln < 16) {
-            sh_v[wp * 16 + ln] = mv;
-            sh_i[wp * 16 + ln] = mi;
+            sh_v[la * 16 + ln] = mv;
+            sh_i[la * 16 + ln] = mi;
         }
     }
     __syncthreads(); // Barrier #2
 
     if (wp == 0) {
-        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[1 * 16 + (31 - ln)];
-        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[1 * 16 + (31 - ln)];
+        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[2 * 16 + (31 - ln)];
+        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[2 * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(av, ai, ln);
 
-        float   bv = (ln < 16) ? sh_v[2 * 16 + ln] : sh_v[3 * 16 + (31 - ln)];
-        int32_t bi = (ln < 16) ? sh_i[2 * 16 + ln] : sh_i[3 * 16 + (31 - ln)];
+        float   bv = (ln < 16) ? sh_v[4 * 16 + ln] : sh_v[6 * 16 + (31 - ln)];
+        int32_t bi = (ln < 16) ? sh_i[4 * 16 + ln] : sh_i[6 * 16 + (31 - ln)];
         dflash2_detail::warp_bitonic_merge_desc_32(bv, bi, ln);
 
         const float   rev_bv = __shfl_sync(0xffffffffu, bv, 31 - ln);
@@ -3859,19 +3859,19 @@ void dflash2_topk_fast_stage1_k32_kernel(
         float   av = sh_v[la * 32 + ln];
         int32_t ai = sh_i[la * 32 + ln];
         dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[lb * 32 + ln], sh_i[lb * 32 + ln], ln);
-        sh_v[wp * 32 + ln] = av;
-        sh_i[wp * 32 + ln] = ai;
+        sh_v[la * 32 + ln] = av;
+        sh_i[la * 32 + ln] = ai;
     }
     __syncthreads(); // Barrier #2
 
     if (wp == 0) {
         float   av = sh_v[0 * 32 + ln];
         int32_t ai = sh_i[0 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[1 * 32 + ln], sh_i[1 * 32 + ln], ln);
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[2 * 32 + ln], sh_i[2 * 32 + ln], ln);
 
-        float   bv = sh_v[2 * 32 + ln];
-        int32_t bi = sh_i[2 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[3 * 32 + ln], sh_i[3 * 32 + ln], ln);
+        float   bv = sh_v[4 * 32 + ln];
+        int32_t bi = sh_i[4 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[6 * 32 + ln], sh_i[6 * 32 + ln], ln);
 
         dflash2_detail::warp_merge_top32_desc(av, ai, bv, bi, ln);
 
@@ -3936,19 +3936,19 @@ void dflash2_topk_fast_stage2_k32_kernel(
         float   av = sh_v[la * 32 + ln];
         int32_t ai = sh_i[la * 32 + ln];
         dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[lb * 32 + ln], sh_i[lb * 32 + ln], ln);
-        sh_v[wp * 32 + ln] = av;
-        sh_i[wp * 32 + ln] = ai;
+        sh_v[la * 32 + ln] = av;
+        sh_i[la * 32 + ln] = ai;
     }
     __syncthreads(); // Barrier #2
 
     if (wp == 0) {
         float   av = sh_v[0 * 32 + ln];
         int32_t ai = sh_i[0 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[1 * 32 + ln], sh_i[1 * 32 + ln], ln);
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[2 * 32 + ln], sh_i[2 * 32 + ln], ln);
 
-        float   bv = sh_v[2 * 32 + ln];
-        int32_t bi = sh_i[2 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[3 * 32 + ln], sh_i[3 * 32 + ln], ln);
+        float   bv = sh_v[4 * 32 + ln];
+        int32_t bi = sh_i[4 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[6 * 32 + ln], sh_i[6 * 32 + ln], ln);
 
         dflash2_detail::warp_merge_top32_desc(av, ai, bv, bi, ln);
 
@@ -4177,19 +4177,19 @@ void dflash2_topk_fast_stage2_k32_dyn_kernel(
         float   av = sh_v[la * 32 + ln];
         int32_t ai = sh_i[la * 32 + ln];
         dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[lb * 32 + ln], sh_i[lb * 32 + ln], ln);
-        sh_v[wp * 32 + ln] = av;
-        sh_i[wp * 32 + ln] = ai;
+        sh_v[la * 32 + ln] = av;
+        sh_i[la * 32 + ln] = ai;
     }
     __syncthreads();
 
     if (wp == 0) {
         float   av = sh_v[0 * 32 + ln];
         int32_t ai = sh_i[0 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[1 * 32 + ln], sh_i[1 * 32 + ln], ln);
+        dflash2_detail::warp_merge_top32_desc(av, ai, sh_v[2 * 32 + ln], sh_i[2 * 32 + ln], ln);
 
-        float   bv = sh_v[2 * 32 + ln];
-        int32_t bi = sh_i[2 * 32 + ln];
-        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[3 * 32 + ln], sh_i[3 * 32 + ln], ln);
+        float   bv = sh_v[4 * 32 + ln];
+        int32_t bi = sh_i[4 * 32 + ln];
+        dflash2_detail::warp_merge_top32_desc(bv, bi, sh_v[6 * 32 + ln], sh_i[6 * 32 + ln], ln);
 
         dflash2_detail::warp_merge_top32_desc(av, ai, bv, bi, ln);
 
@@ -4295,19 +4295,19 @@ void dflash2_topk_fast_stage2_k16_dyn_kernel(
         int32_t mi = (ln < 16) ? sh_i[la * 16 + ln] : sh_i[lb * 16 + rev_k];
         dflash2_detail::warp_bitonic_merge_desc_32(mv, mi, ln);
         if (ln < 16) {
-            sh_v[wp * 16 + ln] = mv;
-            sh_i[wp * 16 + ln] = mi;
+            sh_v[la * 16 + ln] = mv;
+            sh_i[la * 16 + ln] = mi;
         }
     }
     __syncthreads();
 
     if (wp == 0) {
-        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[1 * 16 + rev_k];
-        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[1 * 16 + rev_k];
+        float   av = (ln < 16) ? sh_v[0 * 16 + ln] : sh_v[2 * 16 + rev_k];
+        int32_t ai = (ln < 16) ? sh_i[0 * 16 + ln] : sh_i[2 * 16 + rev_k];
         dflash2_detail::warp_bitonic_merge_desc_32(av, ai, ln);
 
-        float   bv = (ln < 16) ? sh_v[2 * 16 + ln] : sh_v[3 * 16 + rev_k];
-        int32_t bi = (ln < 16) ? sh_i[2 * 16 + ln] : sh_i[3 * 16 + rev_k];
+        float   bv = (ln < 16) ? sh_v[4 * 16 + ln] : sh_v[6 * 16 + rev_k];
+        int32_t bi = (ln < 16) ? sh_i[4 * 16 + ln] : sh_i[6 * 16 + rev_k];
         dflash2_detail::warp_bitonic_merge_desc_32(bv, bi, ln);
 
         const float   rev_bv = __shfl_sync(0xffffffffu, bv, rev_k);

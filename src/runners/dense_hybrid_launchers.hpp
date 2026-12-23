@@ -347,13 +347,6 @@ void launch_nvfp4_dense_linear(
     bool x_is_prequantized = false,
     bool is_mlp_1term = false);
 
-bool launch_nvfp4_dense_gate_up_swiglu(
-    const __nv_bfloat16* X_bf16,
-    const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
-    __nv_bfloat16* Y_bf16,
-    int T, int I, int K,
-    cudaStream_t stream = nullptr);
-
 void launch_bf16_dense_linear(
     const __nv_bfloat16* X, const __nv_bfloat16* W, __nv_bfloat16* Y,
     int T, int N, int K, cudaStream_t stream = nullptr);

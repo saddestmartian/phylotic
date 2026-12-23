@@ -58,12 +58,6 @@ inline std::atomic<int>& m7_attn_tma2t_override() {
     return v;
 }
 
-inline bool parse_env_default_off_m6(const char* name) {
-    const char* s = std::getenv(name);
-    if (!s || !*s) return false;
-    return (s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y');
-}
-
 } // namespace nvfp4_tma_m6_detail
 
 inline bool optc_use_muse_prefill_m6_1t() {
@@ -77,11 +71,11 @@ inline void optc_set_muse_prefill_m6_1t(bool enabled) {
     nvfp4_tma_m6_detail::prefill_m6_1t_override().store(enabled ? 1 : 0, std::memory_order_relaxed);
 }
 
-// Wave M7-1 Runtime Feature Switch (`OPTC_MUSE_M7_ATTN_TMA2T`, default OFF=0, CUDA-Graph safe)
+// Wave M7-1 Runtime Feature Switch (`OPTC_MUSE_M7_ATTN_TMA2T`, default ON=1, CUDA-Graph safe)
 inline bool optc_muse_m7_attn_tma2t() {
     const int ov = nvfp4_tma_m6_detail::m7_attn_tma2t_override().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_val = nvfp4_tma_m6_detail::parse_env_default_off_m6("OPTC_MUSE_M7_ATTN_TMA2T");
+    static const bool env_val = nvfp4_tma_m6_detail::parse_env_default_on_m6("OPTC_MUSE_M7_ATTN_TMA2T");
     return env_val;
 }
 
@@ -2802,7 +2796,7 @@ inline bool launch_swiglu_packed_prequant_1t_m6(
 
 // ============================================================================
 // Wave M7-1 Public Host APIs (2-Term 2D TMA Prefill for `qkv_gate` & `o_proj`)
-//   - Guarded by `optc_muse_m7_attn_tma2t()` (`OPTC_MUSE_M7_ATTN_TMA2T=1`, default OFF)
+//   - Guarded by `optc_muse_m7_attn_tma2t()` (`OPTC_MUSE_M7_ATTN_TMA2T`, default ON=1)
 //   - Returns false cleanly if disabled / unaligned / unsupported so caller falls back to M4.
 // ============================================================================
 inline size_t nvfp4_tma_m7_2term_scratch_bytes(int max_T, int max_K) {

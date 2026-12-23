@@ -6607,30 +6607,21 @@ private:
                     T, H, post_norm_eps_, rms_norm_eps_, st);
             }
 
-            // Wave M7-3 opt-in fused target `gate_up + SwiGLU` (`T = 2..16`, `OPTC_MUSE_M7_T16_OPT=1`)
+            run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st, /*is_mlp_1term=*/gu_is_1t);
+
+            // Fused SwiGLU (+ M6-1 1T or M4-1b 2T prequant)
             bool down_pq = false;
             const bool down_is_1t = m6_1t_base && L.down_proj.is_nvfp4();
-            const bool down_pq_possible = can_use_fused_pq_m6_1t(L.down_proj, I) ||
-                                          (!down_is_1t && can_use_fused_pq(L.down_proj, I));
-            const bool fused_gu_swiglu =
-                (T >= 2 && T <= 16 && L.gate_up.is_nvfp4() && !gu_pq && !gu_is_1t && !down_pq_possible) &&
-                dense_launch::launch_nvfp4_dense_gate_up_swiglu(
-                    d_x_, L.gate_up.q4, L.gate_up.s1, L.gate_up.s2, d_mlp_mid_, T, I, H, st);
-            if (!fused_gu_swiglu) {
-                run_linear(d_x_, L.gate_up, d_gate_up_, T, gu_pq, st, /*is_mlp_1term=*/gu_is_1t);
-
-                // Fused SwiGLU (+ M6-1 1T or M4-1b 2T prequant)
-                if (can_use_fused_pq_m6_1t(L.down_proj, I)) {
-                    down_pq = dense_launch::launch_swiglu_packed_prequant_1t_m6(
-                        d_gate_up_, /*out=*/nullptr, T, I,
-                        prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
-                } else if (!down_is_1t && can_use_fused_pq(L.down_proj, I)) {
-                    down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
-                        d_gate_up_, /*out=*/nullptr, T, I,
-                        prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
-                } else {
-                    dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st);
-                }
+            if (can_use_fused_pq_m6_1t(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_1t_m6(
+                    d_gate_up_, /*out=*/nullptr, T, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else if (!down_is_1t && can_use_fused_pq(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
+                    d_gate_up_, /*out=*/nullptr, T, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else {
+                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, T, I, st);
             }
             run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, T, down_pq, st, /*is_mlp_1term=*/down_is_1t);
 
@@ -9817,22 +9808,15 @@ private:
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
                     B, H, post_norm_eps_, rms_norm_eps_, st);
             }
-            bool down_pq = false;
-            const bool down_pq_possible = can_use_fused_pq(L.down_proj, I);
-            const bool fused_gu_swiglu =
-                (B >= 2 && B <= 16 && L.gate_up.is_nvfp4() && !gu_pq && !down_pq_possible) &&
-                dense_launch::launch_nvfp4_dense_gate_up_swiglu(
-                    d_x_, L.gate_up.q4, L.gate_up.s1, L.gate_up.s2, d_mlp_mid_, B, I, H, st);
-            if (!fused_gu_swiglu) {
-                run_linear(d_x_, L.gate_up, d_gate_up_, B, gu_pq, st, /*is_mlp_1term=*/false);
+            run_linear(d_x_, L.gate_up, d_gate_up_, B, gu_pq, st, /*is_mlp_1term=*/false);
 
-                if (down_pq_possible) {
-                    down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
-                        d_gate_up_, /*out=*/nullptr, B, I,
-                        prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
-                } else {
-                    dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, B, I, st);
-                }
+            bool down_pq = false;
+            if (can_use_fused_pq(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
+                    d_gate_up_, /*out=*/nullptr, B, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else {
+                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, B, I, st);
             }
             run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, B, down_pq, st, /*is_mlp_1term=*/false);
 
@@ -9977,14 +9961,8 @@ private:
                 dense_launch::launch_post_norm_res_pre_norm_f32w(
                     d_x_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_batch_emit_x_,
                     n_emit, H, post_norm_eps_, rms_norm_eps_, st);
-                const bool fused_gu_swiglu_emit =
-                    (n_emit >= 2 && n_emit <= 16 && L.gate_up.is_nvfp4()) &&
-                    dense_launch::launch_nvfp4_dense_gate_up_swiglu(
-                        d_batch_emit_x_, L.gate_up.q4, L.gate_up.s1, L.gate_up.s2, d_mlp_mid_, n_emit, I, H, st);
-                if (!fused_gu_swiglu_emit) {
-                    run_linear(d_batch_emit_x_, L.gate_up, d_gate_up_, n_emit, false, st, /*is_mlp_1term=*/false);
-                    dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_emit, I, st);
-                }
+                run_linear(d_batch_emit_x_, L.gate_up, d_gate_up_, n_emit, false, st, /*is_mlp_1term=*/false);
+                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_emit, I, st);
                 run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_emit, false, st, /*is_mlp_1term=*/false);
                 dense_launch::launch_post_norm_res_pre_norm_f32w(
                     d_x_, d_sub_out_, L.post_ffn_norm, final_norm_w_, d_batch_emit_x_,
@@ -10046,28 +10024,20 @@ private:
                     d_h_, d_sub_out_, L.post_attn_norm, L.pre_ffn_norm, d_x_,
                     n_rows, H, post_norm_eps_, rms_norm_eps_, st);
             }
+            run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, spec_force_m2);
+
             bool down_pq = false;
             const bool down_is_1t = m6_1t_base && L.down_proj.is_nvfp4();
-            const bool down_pq_possible = can_use_fused_pq_m6_1t(L.down_proj, I) ||
-                                          (!down_is_1t && can_use_fused_pq(L.down_proj, I));
-            const bool fused_gu_swiglu =
-                (n_rows >= 2 && n_rows <= 16 && L.gate_up.is_nvfp4() && !gu_pq && !gu_is_1t && !down_pq_possible) &&
-                dense_launch::launch_nvfp4_dense_gate_up_swiglu(
-                    d_x_, L.gate_up.q4, L.gate_up.s1, L.gate_up.s2, d_mlp_mid_, n_rows, I, H, st);
-            if (!fused_gu_swiglu) {
-                run_linear(d_x_, L.gate_up, d_gate_up_, n_rows, gu_pq, st, /*is_mlp_1term=*/gu_is_1t, spec_force_m2);
-
-                if (can_use_fused_pq_m6_1t(L.down_proj, I)) {
-                    down_pq = dense_launch::launch_swiglu_packed_prequant_1t_m6(
-                        d_gate_up_, /*out=*/nullptr, n_rows, I,
-                        prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
-                } else if (!down_is_1t && can_use_fused_pq(L.down_proj, I)) {
-                    down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
-                        d_gate_up_, /*out=*/nullptr, n_rows, I,
-                        prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
-                } else {
-                    dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_rows, I, st);
-                }
+            if (can_use_fused_pq_m6_1t(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_1t_m6(
+                    d_gate_up_, /*out=*/nullptr, n_rows, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else if (!down_is_1t && can_use_fused_pq(L.down_proj, I)) {
+                down_pq = dense_launch::launch_swiglu_packed_prequant_m4(
+                    d_gate_up_, /*out=*/nullptr, n_rows, I,
+                    prequant_scratch_, prequant_scratch_bytes_, /*emit_prequant=*/true, st);
+            } else {
+                dense_launch::launch_swiglu_packed_bf16(d_gate_up_, d_mlp_mid_, n_rows, I, st);
             }
             run_linear(d_mlp_mid_, L.down_proj, d_sub_out_, n_rows, down_pq, st, /*is_mlp_1term=*/down_is_1t, spec_force_m2);
 
