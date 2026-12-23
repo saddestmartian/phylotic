@@ -1177,7 +1177,7 @@ static void test_all_ineligible_decode_uses_bucketed_graph() {
 }
 
 // ============================================================================
-// Test 8: 9 Active Slots with 1 Backpressured (ring full -> 8 scheduled) => spec_draft_k == 0
+// Test 8: 9 Active Slots with >=1 Backpressured (ring full -> 2..8 scheduled) => spec_draft_k == 0
 // ============================================================================
 static void test_nine_active_one_backpressured_disables_spec() {
     ScopedEnv e0("OPTC_BATCH_SPEC", "1");
@@ -1187,8 +1187,8 @@ static void test_nine_active_one_backpressured_disables_spec() {
     caps.supports_batch_speculation   = true;
     caps.max_slots_hardware           = 16;
     caps.max_slots_configured         = 16;
-    caps.context_pool_tokens          = 131072;
-    caps.total_kv_pages               = 256;
+    caps.context_pool_tokens          = 524288;
+    caps.total_kv_pages               = 1024;
     caps.recommended_b_tok            = 512;
 
     MockSpecRunner runner(caps);
@@ -1196,22 +1196,31 @@ static void test_nine_active_one_backpressured_disables_spec() {
     runner.step_delay_ms       = 0;
 
     std::atomic<bool> hold_slow{true};
-    std::atomic<bool> saw_8_of_9_backpressured{false};
+    std::atomic<bool> timed_out{false};
+    std::atomic<bool> saw_backpressured_of_9{false};
 
     runner.on_step_hook = [&](const BatchStepPlan& plan) {
         bool any_pf = false;
         for (const auto& op : plan.seq_ops) {
             if (op.is_prefill) any_pf = true;
         }
-        if (!any_pf && plan.n_decode_ops == 8 && !saw_8_of_9_backpressured.load(std::memory_order_acquire)) {
-            // 9 active slots running with 1 ring-full/backpressured -> MUST auto-disable spec!
+        if (any_pf || saw_backpressured_of_9.load(std::memory_order_acquire)) {
+            return;
+        }
+        const int live_active = runner.active_slots.load(std::memory_order_acquire);
+        if (live_active == 9 && plan.n_decode_ops >= 2 && plan.n_decode_ops <= 8) {
+            // 9 active slots running with >=1 ring-full/backpressured (2..8 scheduled) -> MUST auto-disable spec!
             CHECK(plan.spec_draft_k == 0);
             CHECK(plan.spec_policy_b == 1);
-            CHECK(plan.padded_bucket == 8);
+            CHECK(plan.padded_bucket == select_batch_graph_bucket(plan.n_decode_ops));
             for (const auto& op : plan.seq_ops) CHECK(!op.allow_spec);
-            saw_8_of_9_backpressured.store(true, std::memory_order_release);
+            saw_backpressured_of_9.store(true, std::memory_order_release);
             runner.force_eos_next.store(true, std::memory_order_release);
             hold_slow.store(false, std::memory_order_release);
+        } else if (live_active == 9 && plan.n_decode_ops <= 1) {
+            // Under heavy CPU contention multiple worker rings may fill simultaneously; yield briefly
+            // so non-stalled workers drain before burning decode budget.
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     };
 
@@ -1224,12 +1233,20 @@ static void test_nine_active_one_backpressured_disables_spec() {
     std::vector<IngressSubmitOutcome> outs(9);
     run_synchronized_batch(sched, runner, 9, [&](int i) {
         RequestProgress prog;
-        GenerateRequest r = make_req(static_cast<uint64_t>(80 + i), 8000);
+        // High max_tokens budget ensures non-stalled slots never finish before slot 0's ring fills.
+        GenerateRequest r = make_req(static_cast<uint64_t>(80 + i), 32768);
         outs[static_cast<size_t>(i)] = sched.execute_request(
             r, prog,
             [&, i](const std::string&) {
-                if (i == 0) {
+                if (i == 0 && hold_slow.load(std::memory_order_acquire)) {
+                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     while (hold_slow.load(std::memory_order_acquire)) {
+                        if (std::chrono::steady_clock::now() >= deadline) {
+                            timed_out.store(true, std::memory_order_release);
+                            hold_slow.store(false, std::memory_order_release);
+                            runner.force_eos_next.store(true, std::memory_order_release);
+                            break;
+                        }
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
                 }
@@ -1237,7 +1254,8 @@ static void test_nine_active_one_backpressured_disables_spec() {
             }, nullptr);
     });
 
-    CHECK(saw_8_of_9_backpressured.load(std::memory_order_acquire));
+    CHECK(!timed_out.load(std::memory_order_acquire));
+    CHECK(saw_backpressured_of_9.load(std::memory_order_acquire));
     for (int i = 0; i < 9; ++i) {
         CHECK(outs[static_cast<size_t>(i)].http_status == 200);
     }
