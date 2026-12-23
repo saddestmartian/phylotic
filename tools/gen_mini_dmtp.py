@@ -108,6 +108,11 @@ def _load_target_jane_alignment(target_jane: Path) -> dict:
     )
     final_hc_w_down = load_hc_mat("final_hc.w_down", (R_hc, 4 * H))
     final_hc_w_up = load_hc_mat("final_hc.w_up", (4 * H, R_hc))
+    embed_w = (
+        _bf16_bytes_to_f32(tensors["embed_tokens.weight"][2], [V, H])
+        if "embed_tokens.weight" in tensors
+        else None
+    )
 
     return {
         "H": H,
@@ -125,10 +130,48 @@ def _load_target_jane_alignment(target_jane: Path) -> dict:
         "idx_budget": int(ms.get("idx_budget", 16)),
         "rope_theta": float(ms.get("rope_theta", 1e6)),
         "lm_deq": lm_deq,
+        "embed_w": embed_w,
         "final_hc_gamma": final_hc_gamma,
         "final_hc_w_down": final_hc_w_down,
         "final_hc_w_up": final_hc_w_up,
     }
+
+
+def _load_aligned_transitions(path: Path, V: int) -> tuple[list[tuple[int, int]], list[int]]:
+    """Loads observed `(prev_tok, next_tok)` pairs and keeps a calibrated partial subset (`keep_fraction`)
+    so mini drafters exercise BOTH multi-token accept/commit AND reject/rollback paths (`0 < accepted < drafted`)."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    raw_pairs = data.get("transitions", [])
+    keep_frac = float(data.get("keep_fraction", 0.55))
+    counts_by_prev: dict[int, dict[int, int]] = {}
+    for pair in raw_pairs:
+        if len(pair) != 2:
+            continue
+        p, n = int(pair[0]), int(pair[1])
+        if 0 <= p < V and 0 <= n < V:
+            d = counts_by_prev.setdefault(p, {})
+            d[n] = d.get(n, 0) + 1
+    best: list[tuple[int, int, int]] = []
+    for p, d in counts_by_prev.items():
+        nxt, cnt = max(d.items(), key=lambda kv: (kv[1], -kv[0]))
+        best.append((cnt, p, nxt))
+    best.sort(key=lambda x: (-x[0], x[1]))
+    # Strided/interleaved selection balances kept transitions evenly across all prompts/slots
+    # so every slot exercises BOTH multi-token accept/commit AND reject/rollback.
+    kept: list[tuple[int, int]] = []
+    acc = 0.0
+    for _, p, n in best:
+        acc += keep_frac
+        if acc >= 1.0:
+            kept.append((p, n))
+            acc -= 1.0
+    if not kept and best:
+        kept.append((best[0][1], best[0][2]))
+    tcnt: dict[int, int] = {}
+    for _, n in kept:
+        tcnt[n] = tcnt.get(n, 0) + 1
+    top_targets = [tok for tok, _ in sorted(tcnt.items(), key=lambda kv: (-kv[1], kv[0]))]
+    return kept, top_targets
 
 
 def generate_mini_dmtp(
@@ -142,6 +185,7 @@ def generate_mini_dmtp(
     block_size: int = 8,
     verify: bool = False,
     target_jane: Path | None = None,
+    align_transitions: Path | None = None,
 ) -> dict:
     """Generates a deterministic 5L `optc_dmtp_v1` drafter compatible with `qwen4_mini_m8`.
 
@@ -159,6 +203,10 @@ def generate_mini_dmtp(
     rng = np.random.default_rng(seed)
 
     align = _load_target_jane_alignment(target_jane) if target_jane is not None else None
+    kept_trans: list[tuple[int, int]] = []
+    top_targets: list[int] = []
+    if align is not None and align_transitions is not None:
+        kept_trans, top_targets = _load_aligned_transitions(align_transitions, align["V"])
 
     # Target-matched geometry (`qwen4_mini_m8` or loaded from `--target-jane`)
     H = align["H"] if align else 256
@@ -268,12 +316,29 @@ def generate_mini_dmtp(
             add_bf16(f"{pfx}.w_inj", randn((hc_count, hc_count * H), w_inj_std))
 
     # 1) MTP-T1 Weights
-    # When `--target-jane` is active, preserve the RMSNorm(embed[anchor_tok]) stream through MTP-T1
-    # (`fc_embedding = I_H`, tiny subblock writebacks, target `final_hc`) so `draft[0]` tracks target's
-    # leading residual direction cleanly without collapsing to 0% or 100% acceptance.
+    # When `--target-jane` + `--align-transitions` are active, distill `mtp.fc_embedding` via Ridge
+    # regression from `RMSNorm(embed[prev_tok]) -> lm_head[next_tok]` on the kept partial transition
+    # subset (keeping residual subblocks and `final_hc` near-identity) so live GPU runs exercise BOTH
+    # multi-token accept/commit AND reject/rollback (`0 < accepted < drafted`).
     add_fp32("mtp.pre_fc_norm_embedding.weight", np.ones((H,), dtype=np.float32))
     add_fp32("mtp.pre_fc_norm_hidden.weight", np.ones((hc_count * H,), dtype=np.float32))
-    if align is not None:
+    if align is not None and kept_trans and align["embed_w"] is not None:
+        emb_w = align["embed_w"]
+        lm_w = align["lm_deq"]
+        prev_ids = np.asarray([p for p, _ in kept_trans], dtype=np.int64)
+        nxt_ids = np.asarray([n for _, n in kept_trans], dtype=np.int64)
+        e_prev = emb_w[prev_ids]
+        e_rms = e_prev / np.sqrt(np.mean(e_prev * e_prev, axis=-1, keepdims=True) + rms_eps)
+        y_tgt = lm_w[nxt_ids]
+        y_tgt = y_tgt / (np.linalg.norm(y_tgt, axis=-1, keepdims=True) + 1e-6) * np.float32(np.sqrt(H))
+        a_mat = e_rms.T @ e_rms + np.float32(1e-2) * np.eye(H, dtype=np.float32)
+        w_fc = np.linalg.solve(a_mat, e_rms.T @ y_tgt).T.astype(np.float32)
+        add_linear("mtp.fc_embedding", w_fc)
+        add_linear("mtp.fc_hidden", randn((H, H), 0.001))
+        add_hc("mtp.attn_hc", has_inj=True, w_down_std=0.005, w_up_std=0.005, w_inj_std=0.005)
+        add_hc("mtp.mlp_hc", has_inj=True, w_down_std=0.005, w_up_std=0.005, w_inj_std=0.005)
+        add_hc("mtp.final_hc", has_inj=False, w_down_std=0.005, w_up_std=0.005)
+    elif align is not None:
         add_linear("mtp.fc_embedding", np.eye(H, dtype=np.float32))
         add_linear("mtp.fc_hidden", randn((H, H), 0.004))
         add_hc("mtp.attn_hc", has_inj=True, w_down_std=0.01, w_up_std=0.005, w_inj_std=0.004)
@@ -286,7 +351,7 @@ def generate_mini_dmtp(
         add_hc("mtp.mlp_hc", has_inj=True)
         add_hc("mtp.final_hc", has_inj=False)
 
-    mtp_out_std = 0.004 if align is not None else 0.04
+    mtp_out_std = 0.001 if (align is not None and kept_trans) else (0.004 if align is not None else 0.04)
     add_linear("mtp.qsa.q_gate", randn((2 * C_q_mtp, H), 0.04))
     add_linear("mtp.qsa.kv", randn((2 * C_kv_mtp, H), 0.04))
     add_linear("mtp.qsa.o_proj", randn((H, C_q_mtp), mtp_out_std))
@@ -338,17 +403,45 @@ def generate_mini_dmtp(
     # 3) Conditioner & Candidate Selector
     add_fp32("dmtp.conditioner.norm.weight", np.ones((H,), dtype=np.float32))
     add_bf16("dmtp.conditioner.down_proj.weight", randn((dmtp_cond_rank, H), 0.04))
-    add_bf16("dmtp.conditioner.proj.weight", randn((H, dmtp_cond_rank), 0.003 if align is not None else 0.04))
+    add_bf16("dmtp.conditioner.proj.weight", randn((H, dmtp_cond_rank), 0.001 if (align is not None and kept_trans) else (0.003 if align is not None else 0.04)))
 
-    sel_std = 0.002 if align is not None else 0.04
-    add_bf16("dmtp.selector.hidden_projection.weight", randn((dmtp_sel_rank, H), sel_std))
-    add_bf16("dmtp.selector.predecessor_codebook", randn((V, dmtp_sel_rank), sel_std))
-    add_bf16("dmtp.selector.successor_codebook", randn((V, dmtp_sel_rank), sel_std))
+    if align is not None and kept_trans and align["embed_w"] is not None:
+        emb_w = align["embed_w"]
+        mask_ids = np.arange(dmtp_mask_token_id, min(V, dmtp_mask_token_id + block_size), dtype=np.int64)
+        e_m = emb_w[mask_ids]
+        e_m_rms = e_m / np.sqrt(np.mean(e_m * e_m, axis=-1, keepdims=True) + rms_eps)
+        z_dir = np.linalg.lstsq(e_m_rms, np.ones((len(mask_ids),), dtype=np.float32), rcond=None)[0].astype(np.float32)
+        h_proj = np.zeros((dmtp_sel_rank, H), dtype=np.float32)
+        s_sel = top_targets[: min(12, dmtp_sel_rank)]
+        for k in range(len(s_sel)):
+            h_proj[k, :] = z_dir
+        pred_cb = np.zeros((V, dmtp_sel_rank), dtype=np.float32)
+        succ_cb = np.zeros((V, dmtp_sel_rank), dtype=np.float32)
+        s_map = {tok: k for k, tok in enumerate(s_sel)}
+        for tok, k in s_map.items():
+            succ_cb[tok, k] = 4.0
+        for p, n in kept_trans:
+            if n in s_map:
+                pred_cb[p, s_map[n]] = 4.0
+        add_bf16("dmtp.selector.hidden_projection.weight", h_proj)
+        add_bf16("dmtp.selector.predecessor_codebook", pred_cb)
+        add_bf16("dmtp.selector.successor_codebook", succ_cb)
+    else:
+        sel_std = 0.002 if align is not None else 0.04
+        add_bf16("dmtp.selector.hidden_projection.weight", randn((dmtp_sel_rank, H), sel_std))
+        add_bf16("dmtp.selector.predecessor_codebook", randn((V, dmtp_sel_rank), sel_std))
+        add_bf16("dmtp.selector.successor_codebook", randn((V, dmtp_sel_rank), sel_std))
 
     # 4) Optional Draft Head (`h64_int6` when dense_fmt=nvfp4, `bf16` when dense_fmt=bf16)
     has_draft_head = 1 if draft_vocab_size > 0 else 0
     if has_draft_head:
-        vocab_ids = _select_mini_draft_vocab_ids(draft_vocab_size, V)
+        if align is not None and kept_trans:
+            base_ids = _select_mini_draft_vocab_ids(draft_vocab_size, V).tolist()
+            must = [t for t in top_targets if 0 <= t < V]
+            chosen_set = list(dict.fromkeys(must + base_ids))[:draft_vocab_size]
+            vocab_ids = np.asarray(sorted(chosen_set), dtype=np.int32)
+        else:
+            vocab_ids = _select_mini_draft_vocab_ids(draft_vocab_size, V)
         wr.add("dmtp.draft_vocab_ids", po.FMT_FP32, [draft_vocab_size], np.ascontiguousarray(vocab_ids).tobytes())
         counts["fp32"] += 1
         if align is not None:
@@ -517,6 +610,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional target mini .jane/.optc model path to align draft_head & residual pathways for non-trivial L2 acceptance",
     )
+    ap.add_argument(
+        "--align-transitions",
+        type=Path,
+        default=None,
+        help="Optional JSON with observed target transitions [[prev, next], ...] to distill partial-acceptance MTP/DMTP weights",
+    )
     ap.add_argument("--verify", action="store_true", help="Read back & verify checksums, shapes, and metadata")
     args = ap.parse_args(argv)
 
@@ -530,6 +629,7 @@ def main(argv: list[str] | None = None) -> int:
         block_size=args.block_size,
         verify=args.verify,
         target_jane=args.target_jane,
+        align_transitions=args.align_transitions,
     )
     return 0
 

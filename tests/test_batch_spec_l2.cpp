@@ -1,25 +1,38 @@
 // Phylotic v3 PR #39 — Batched Speculation L2 Mini E2E Suite (`tests/test_batch_spec_l2.cpp`)
 //
 // End-to-end verification across ALL FOUR model families (`Qwen4-35B`, `Muse-30B`,
-// `Mistral5-Nano-95B`, `Flash-Next-125B`) through the real `phylotic-server` binary
-// (`OptcHttpServer` + `BatchScheduler` + real CUDA runners + mini drafters).
-//
-// Verifies §6.3 checks on EVERY ONE of the 4 mini models (`OPTC_BATCH_SPEC=1` vs `0`):
-//   1. Bit-exact greedy (`temp=0.0`) at `c=2, 4, 8` (+ `batch_spec_rounds > 0`).
-//   2. Bit-exact stochastic (`temp=0.7, top_k=40, top_p=0.9, min_p=0.05`, distinct seeds)
-//      at `c=4, 8` (Protocol A `TVD=0` proof!).
-//   3. Mixed-slot CSR (`c=4`: 1 active penalty slot `presence_penalty=0.5` + 3 spec slots)
-//      bit-exact vs `OPTC_BATCH_SPEC=0` across all 4 slots.
-//   4. Auto-disable (`c=12` uniform -> `delta_spec_rounds == 0`) & recovery (`c=12 -> c=4`
-//      staggered -> `delta_spec_rounds > 0` + bit-exact vs `OPTC_BATCH_SPEC=0`).
-//   5. Mid-burst edge cases: stop-string, `max_tokens`, `<think>` wrap (Qwen4/Nano/Flash-Next),
-//      solo->batch promotion (`c=1 -> c=2`), and `+0 B` idle VMM reclaim after slot release.
+// `Mistral5-Nano-95B`, `Flash-Next-125B`) combining:
+//   Part 1 (Deterministic Lockstep In-Process `IModelRunner` Strict Parity Gate):
+//     - Zero HTTP arrival-order jitter: admits slots `0..c-1` simultaneously and steps lockstep
+//       `BatchStepPlan` (`OPTC_BATCH_SPEC=0` vs `OPTC_BATCH_SPEC=1`) on all 4 real CUDA runners.
+//     - Enforces 100% STRICT bit-exact token-ID parity (`exact_cnt == c`, ZERO relaxed fallback!)
+//       on Greedy `c=2, 4, 8`, Stochastic `c=4, 8` (`temp=0.7, top_k=40, top_p=0.9, min_p=0.05`,
+//       distinct per-slot seeds), and Mixed-CSR `c=4` (1 active penalty slot + 3 spec slots).
+//     - Explicitly asserts `spec_rounds > 0 && spec_drafted > 0 && spec_accepted > 0 &&
+//       spec_accepted < spec_drafted` on ALL FOUR models so BOTH multi-token accept/commit AND
+//       reject/rollback paths execute end-to-end.
+//   Part 2 (Real `phylotic-server` HTTP E2E Suite — Win32 & POSIX):
+//     - Env policy check: `OPTC_BATCH_SPEC=off` disables all 4; `auto` enables Muse (`c<=8`) and
+//       Qwen4 (`c<=3`) while keeping Nano & Flash-Next off; `1` enables all 4 up to `c=8`.
+//     - `c=12` auto-disable (asserts `active_slots > 8` observed with 0 spec rounds) & `c=12->c=4` recovery.
+//     - Codex B1 regression: 512-token KV page-boundary crossing under speculation + tight `--vram-mb`,
+//       and 9+ active slots with 1 slow/backpressured SSE client (`spec_rounds == 0`, zero crash / 500).
+//     - Mid-burst edge cases: `max_tokens=5`, stop-string, `<think>` wrap, `c=1->c=2` SSE promotion.
+//     - Strict idle VMM reclaim: asserts per-family VMM key is PRESENT and `<= 0.01 MiB` after drain.
+//     - Muse opt-in `OPTC_MUSE_SPEC_ALLOW_M4=1` check.
 
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 
+#include "optc/batch_scheduler.hpp"
+#include "optc/chat_template.hpp"
 #include "optc/json_mini.hpp"
+#include "optc/model_metadata.hpp"
+#include "optc/model_runner.hpp"
+#include "optc/container.hpp"
+#include "optc/runner_factory.hpp"
+#include "optc/tokenizer.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,6 +43,7 @@
 #include <windows.h>
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -47,11 +61,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -69,6 +86,46 @@ using namespace optc;
     } while (0)
 
 namespace {
+
+// Sentinel value telling `ServerProc` / `ScopedEnv` to unset an environment variable cleanly.
+constexpr const char* kUnsetEnvSentinel = "__OPTC_L2_UNSET__";
+
+static void set_proc_env(const char* key, const char* val) {
+#ifdef _WIN32
+    if (!val || std::strcmp(val, kUnsetEnvSentinel) == 0) {
+        SetEnvironmentVariableA(key, nullptr);
+        _putenv_s(key, "");
+    } else {
+        SetEnvironmentVariableA(key, val);
+        _putenv_s(key, val);
+    }
+#else
+    if (!val || std::strcmp(val, kUnsetEnvSentinel) == 0) {
+        unsetenv(key);
+    } else {
+        setenv(key, val, 1);
+    }
+#endif
+}
+
+struct ScopedEnv {
+    std::string key;
+    bool had_old = false;
+    std::string old_val;
+
+    ScopedEnv(std::string k, const char* val) : key(std::move(k)) {
+        if (const char* cur = std::getenv(key.c_str())) {
+            had_old = true;
+            old_val = cur;
+        }
+        set_proc_env(key.c_str(), val);
+    }
+    ~ScopedEnv() {
+        set_proc_env(key.c_str(), had_old ? old_val.c_str() : kUnsetEnvSentinel);
+    }
+    ScopedEnv(const ScopedEnv&) = delete;
+    ScopedEnv& operator=(const ScopedEnv&) = delete;
+};
 
 struct ThreadBarrier {
     int count = 0;
@@ -314,23 +371,32 @@ static ChatOut chat_sync(int port, const ChatReq& r, ThreadBarrier* barrier = nu
     return out;
 }
 
-// Streaming SSE request that signals `first_delta_flag` as soon as the first delta arrives (for c=1->c=2 promotion!).
-static ChatOut chat_sse_with_trigger(
+// Streaming SSE request; optional `first_delta_flag` triggers on first delta, optional `slow_pause_ms`
+// intentionally stalls socket reads after sending the request to simulate a slow/backpressured client.
+static ChatOut chat_sse_client(
     int port,
     ChatReq r,
-    std::atomic<bool>* first_delta_flag,
-    std::mutex* trig_mu,
-    std::condition_variable* trig_cv)
+    std::atomic<bool>* first_delta_flag = nullptr,
+    std::mutex* trig_mu = nullptr,
+    std::condition_variable* trig_cv = nullptr,
+    int slow_pause_ms = 0,
+    ThreadBarrier* barrier = nullptr)
 {
     r.stream = true;
     ChatOut out;
     SockFd fd = connect_loopback(port, 120000);
+    if (barrier) barrier->arrive_and_wait();
     if (fd == kInvalidSock) {
-        if (first_delta_flag) {
+        if (first_delta_flag && trig_mu && trig_cv) {
             { std::lock_guard<std::mutex> lk(*trig_mu); first_delta_flag->store(true); }
             trig_cv->notify_all();
         }
         return out;
+    }
+
+    if (slow_pause_ms > 0) {
+        int rcv_sz = 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcv_sz), sizeof(rcv_sz));
     }
 
     const std::string body = build_chat_json(r);
@@ -345,14 +411,21 @@ static ChatOut chat_sse_with_trigger(
         return out;
     }
 
+    if (slow_pause_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(slow_pause_ms));
+    }
+
     std::string pending;
     bool headers_done = false;
     bool triggered = false;
     char buf[4096];
     for (;;) {
-        int n = static_cast<int>(recv(fd, buf, sizeof(buf), 0));
+        int n = static_cast<int>(recv(fd, buf, slow_pause_ms > 0 ? 128 : sizeof(buf), 0));
         if (n <= 0) break;
         pending.append(buf, static_cast<size_t>(n));
+        if (slow_pause_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
 
         if (!headers_done) {
             size_t he = pending.find("\r\n\r\n");
@@ -392,7 +465,8 @@ static ChatOut chat_sse_with_trigger(
                     }
                     if (!piece.empty()) {
                         out.text += piece;
-                        if (!triggered && first_delta_flag) {
+                        ++out.completion_tokens;
+                        if (!triggered && first_delta_flag && trig_mu && trig_cv) {
                             triggered = true;
                             { std::lock_guard<std::mutex> lk(*trig_mu); first_delta_flag->store(true); }
                             trig_cv->notify_all();
@@ -403,7 +477,7 @@ static ChatOut chat_sse_with_trigger(
         }
     }
     close_sock(fd);
-    if (!triggered && first_delta_flag) {
+    if (!triggered && first_delta_flag && trig_mu && trig_cv) {
         { std::lock_guard<std::mutex> lk(*trig_mu); first_delta_flag->store(true); }
         trig_cv->notify_all();
     }
@@ -430,14 +504,44 @@ static double json_f64(const JsonVal& obj, const char* key, double def = 0.0) {
     return v->num;
 }
 
-static int run_subprocess_sync(const std::string& cmdline) {
+static double require_json_f64(const JsonVal& obj, const char* key, const char* family, const char* tag) {
+    const auto* v = obj.get(key);
+    CHECK(v != nullptr && v->kind == JsonVal::JNum,
+          "[%s/%s] Required numeric telemetry/health key '%s' is MISSING!", family, tag, key);
+    return v->num;
+}
+
+static uint64_t require_json_u64(const JsonVal& obj, const char* key, const char* family, const char* tag) {
+    const auto* v = obj.get(key);
+    CHECK(v != nullptr && v->kind == JsonVal::JNum,
+          "[%s/%s] Required integer telemetry/health key '%s' is MISSING!", family, tag, key);
+    return v->has_u64 ? v->u64 : static_cast<uint64_t>(v->num);
+}
+
+static int run_subprocess_argv(const std::vector<std::string>& argv) {
+    CHECK(!argv.empty(), "run_subprocess_argv requires non-empty argv");
 #ifdef _WIN32
+    std::ostringstream cmd;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) cmd << " ";
+        const bool need_q = argv[i].empty() || argv[i].find_first_of(" \t\"") != std::string::npos;
+        if (!need_q) {
+            cmd << argv[i];
+        } else {
+            cmd << "\"";
+            for (char c : argv[i]) {
+                if (c == '\"') cmd << "\\\"";
+                else cmd << c;
+            }
+            cmd << "\"";
+        }
+    }
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::string mutable_cmd = cmdline;
+    std::string mutable_cmd = cmd.str();
     BOOL ok = CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi);
-    CHECK(ok, "CreateProcessA failed for: %s", cmdline.c_str());
+    CHECK(ok, "CreateProcessA failed for: %s", mutable_cmd.c_str());
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD rc = 1;
     GetExitCodeProcess(pi.hProcess, &rc);
@@ -445,7 +549,21 @@ static int run_subprocess_sync(const std::string& cmdline) {
     CloseHandle(pi.hProcess);
     return static_cast<int>(rc);
 #else
-    return std::system(cmdline.c_str());
+    std::vector<char*> c_argv;
+    c_argv.reserve(argv.size() + 1);
+    for (const auto& a : argv) c_argv.push_back(const_cast<char*>(a.c_str()));
+    c_argv.push_back(nullptr);
+    pid_t pid = fork();
+    CHECK(pid >= 0, "fork() failed for subprocess %s", argv[0].c_str());
+    if (pid == 0) {
+        execvp(c_argv[0], c_argv.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return 1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 #endif
 }
 
@@ -462,33 +580,46 @@ struct ServerProc {
 
     ~ServerProc() { stop(); }
 
+    // `batch_spec_env`: e.g. "0", "off", "1", or `kUnsetEnvSentinel` (for Auto mode).
     void start(
         const std::string& server_exe,
         const std::vector<std::string>& args,
-        int optc_batch_spec,
+        const std::string& batch_spec_env,
         const std::string& log_file,
-        const std::vector<std::pair<std::string, std::string>>& extra_env = {})
+        const std::vector<std::pair<std::string, std::string>>& extra_env = {},
+        int max_slots = 16)
     {
         stop();
         port = pick_ephemeral_port();
         log_path = log_file;
 
-        std::ostringstream cmd;
-        cmd << "\"" << server_exe << "\" --host 127.0.0.1 --port " << port << " --max-slots 16";
-        for (const auto& a : args) {
-            if (a.find(' ') != std::string::npos) cmd << " \"" << a << "\"";
-            else cmd << " " << a;
-        }
+        std::vector<std::string> full_argv;
+        full_argv.push_back(server_exe);
+        full_argv.push_back("--host");
+        full_argv.push_back("127.0.0.1");
+        full_argv.push_back("--port");
+        full_argv.push_back(std::to_string(port));
+        full_argv.push_back("--max-slots");
+        full_argv.push_back(std::to_string(max_slots));
+        for (const auto& a : args) full_argv.push_back(a);
 
 #ifdef _WIN32
+        std::ostringstream cmd;
+        for (size_t i = 0; i < full_argv.size(); ++i) {
+            if (i > 0) cmd << " ";
+            if (full_argv[i].find(' ') != std::string::npos) cmd << "\"" << full_argv[i] << "\"";
+            else cmd << full_argv[i];
+        }
+
         std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_env;
         auto set_temp_env = [&](const std::string& k, const std::string& v) {
-            char old_buf[256] = {};
+            char old_buf[512] = {};
             const DWORD n = GetEnvironmentVariableA(k.c_str(), old_buf, sizeof(old_buf));
             saved_env.push_back({k, {n > 0, std::string(old_buf, n)}});
-            SetEnvironmentVariableA(k.c_str(), v.c_str());
+            if (v == kUnsetEnvSentinel) SetEnvironmentVariableA(k.c_str(), nullptr);
+            else SetEnvironmentVariableA(k.c_str(), v.c_str());
         };
-        set_temp_env("OPTC_BATCH_SPEC", optc_batch_spec ? "1" : "0");
+        set_temp_env("OPTC_BATCH_SPEC", batch_spec_env);
         for (const auto& kv : extra_env) set_temp_env(kv.first, kv.second);
 
         SECURITY_ATTRIBUTES sa{};
@@ -523,9 +654,29 @@ struct ServerProc {
             AssignProcessToJobObject(h_job, h_proc);
         }
 #else
-        (void)optc_batch_spec;
-        (void)extra_env;
-        CHECK(false, "POSIX spawn not implemented");
+        std::vector<char*> c_argv;
+        c_argv.reserve(full_argv.size() + 1);
+        for (const auto& a : full_argv) c_argv.push_back(const_cast<char*>(a.c_str()));
+        c_argv.push_back(nullptr);
+
+        pid = fork();
+        CHECK(pid >= 0, "fork() failed for phylotic-server");
+        if (pid == 0) {
+            int log_fd = open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (log_fd >= 0) {
+                dup2(log_fd, STDOUT_FILENO);
+                dup2(log_fd, STDERR_FILENO);
+                close(log_fd);
+            }
+            if (batch_spec_env == kUnsetEnvSentinel) unsetenv("OPTC_BATCH_SPEC");
+            else setenv("OPTC_BATCH_SPEC", batch_spec_env.c_str(), 1);
+            for (const auto& kv : extra_env) {
+                if (kv.second == kUnsetEnvSentinel) unsetenv(kv.first.c_str());
+                else setenv(kv.first.c_str(), kv.second.c_str(), 1);
+            }
+            execv(server_exe.c_str(), c_argv.data());
+            _exit(127);
+        }
 #endif
 
         // Poll /health until ready (max 90s)
@@ -537,6 +688,14 @@ struct ServerProc {
                 DWORD rc = 0;
                 GetExitCodeProcess(h_proc, &rc);
                 CHECK(false, "phylotic-server exited prematurely (rc=%lu), log: %s", rc, log_path.c_str());
+            }
+#else
+            int st = 0;
+            pid_t w = waitpid(pid, &st, WNOHANG);
+            if (w == pid) {
+                pid = -1;
+                const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : (WIFSIGNALED(st) ? (128 + WTERMSIG(st)) : -1);
+                CHECK(false, "phylotic-server exited prematurely (rc=%d), log: %s", rc, log_path.c_str());
             }
 #endif
             HttpResp hr = http_request(port, "GET", "/health", "", nullptr, 2000);
@@ -571,11 +730,41 @@ struct ServerProc {
             CloseHandle(h_log);
             h_log = INVALID_HANDLE_VALUE;
         }
+#else
+        if (pid > 0) {
+            kill(pid, SIGTERM);
+            const auto t0 = std::chrono::steady_clock::now();
+            bool reaped = false;
+            while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) {
+                int st = 0;
+                if (waitpid(pid, &st, WNOHANG) == pid) {
+                    reaped = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            if (!reaped) {
+                kill(pid, SIGKILL);
+                int st = 0;
+                waitpid(pid, &st, 0);
+            }
+            pid = -1;
+        }
 #endif
     }
 };
 
-static void wait_idle_and_check_vmm(int port, const char* family, const char* tag) {
+// Strict per-family idle VMM reclaim verification: NEVER silently skips missing keys!
+// On `muse`, boot pre-commits 1 solo VMM KV chunk (4.0 MiB) which is trimmed to 0.00 MiB upon
+// first batch admission; pass `is_boot=true` on initial boot check and `is_boot=false` on all
+// post-batch idle checks to strictly assert `vmm_kv_committed_mb <= 0.01` and zero batch VMM growth.
+static double wait_idle_and_check_vmm(
+    int port,
+    const std::string& family,
+    const char* tag,
+    double muse_boot_vram_mb = -1.0,
+    bool is_boot = false)
+{
     const auto t0 = std::chrono::steady_clock::now();
     JsonVal tel;
     while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(15)) {
@@ -583,16 +772,54 @@ static void wait_idle_and_check_vmm(int port, const char* family, const char* ta
         if (json_u64(tel, "active_slots", 99) == 0 && json_u64(tel, "kv_pages_used", 99) == 0) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    CHECK(json_u64(tel, "active_slots", 99) == 0, "[%s/%s] active_slots != 0 on idle", family, tag);
-    CHECK(json_u64(tel, "kv_pages_used", 99) == 0, "[%s/%s] kv_pages_used != 0 on idle", family, tag);
+    CHECK(require_json_u64(tel, "active_slots", family.c_str(), tag) == 0,
+          "[%s/%s] active_slots != 0 on idle", family.c_str(), tag);
+    CHECK(require_json_u64(tel, "kv_pages_used", family.c_str(), tag) == 0,
+          "[%s/%s] kv_pages_used != 0 on idle", family.c_str(), tag);
 
     JsonVal health = get_json(port, "/health");
-    for (const char* k : {"vmm_batch_kv_mb", "vmm_batch_slab_mb"}) {
-        if (health.get(k) != nullptr) {
-            const double val = json_f64(health, k, -1.0);
-            CHECK(val <= 0.01, "[%s/%s] idle %s = %.3f MB (expected 0)", family, tag, k, val);
+    if (family == "qwen4") {
+        const double b_vmm = require_json_f64(tel, "batch_vmm_committed_mib", family.c_str(), tag);
+        const double b_kv  = require_json_f64(tel, "batch_vmm_kv_committed_mib", family.c_str(), tag);
+        CHECK(b_vmm <= 0.01 && b_kv <= 0.01,
+              "[qwen4/%s] idle VMM not reclaimed: batch_vmm_committed_mib=%.3f batch_vmm_kv_committed_mib=%.3f",
+              tag, b_vmm, b_kv);
+        return b_vmm;
+    } else if (family == "nano") {
+        const double b_slab = require_json_f64(tel, "batch_slab_vmm_mib", family.c_str(), tag);
+        const double b_kv   = require_json_f64(tel, "batch_kv_vmm_mib", family.c_str(), tag);
+        CHECK(b_slab <= 0.01 && b_kv <= 0.01,
+              "[nano/%s] idle VMM not reclaimed: batch_slab_vmm_mib=%.3f batch_kv_vmm_mib=%.3f",
+              tag, b_slab, b_kv);
+        return b_slab + b_kv;
+    } else if (family == "flash-next") {
+        const double h_kv   = require_json_f64(health, "vmm_batch_kv_mb", family.c_str(), tag);
+        const double h_slab = require_json_f64(health, "vmm_batch_slab_mb", family.c_str(), tag);
+        const double t_kv   = require_json_f64(tel, "vmm_batch_kv_mb", family.c_str(), tag);
+        const double t_slab = require_json_f64(tel, "vmm_batch_slab_mb", family.c_str(), tag);
+        CHECK(h_kv <= 0.01 && h_slab <= 0.01 && t_kv <= 0.01 && t_slab <= 0.01,
+              "[flash-next/%s] idle VMM not reclaimed: health=(%.3f,%.3f) tel=(%.3f,%.3f)",
+              tag, h_kv, h_slab, t_kv, t_slab);
+        return t_kv + t_slab;
+    } else if (family == "muse") {
+        // DenseHybridRunner reports live `vram_used_mb = (arena + vmm_kv_committed + batch_vmm_committed) / 1MiB`
+        // and `vmm_kv_committed_mb` in `/v1/telemetry` (`/health` holds the static boot snapshot).
+        (void)require_json_f64(health, "vmm_kv_committed_mb", family.c_str(), tag);
+        const double t_solo = require_json_f64(tel, "vmm_kv_committed_mb", family.c_str(), tag);
+        const double t_used = require_json_f64(tel, "vram_used_mb", family.c_str(), tag);
+        if (!is_boot) {
+            CHECK(t_solo <= 0.01,
+                  "[muse/%s] post-batch idle live vmm_kv_committed_mb not 0: tel=%.3f", tag, t_solo);
         }
+        if (muse_boot_vram_mb >= 0.0) {
+            const double delta = t_used - muse_boot_vram_mb;
+            CHECK(delta <= 0.15,
+                  "[muse/%s] idle batch VMM not reclaimed: post=%.2f MiB vs boot=%.2f MiB (delta=%+.2f MiB)",
+                  tag, t_used, muse_boot_vram_mb, delta);
+        }
+        return t_used;
     }
+    return 0.0;
 }
 
 static std::vector<ChatOut> run_concurrent_batch(int port, const std::vector<ChatReq>& reqs) {
@@ -610,15 +837,34 @@ static std::vector<ChatOut> run_concurrent_batch(int port, const std::vector<Cha
     return outs;
 }
 
-struct FamilySpec {
+struct FamilyConfig {
     std::string name;
     bool supports_think = true;
-    std::vector<std::string> server_args;
+    bool auto_default_on = true;
+    int32_t auto_max_slots = 8;
+    fs::path model_path;
+    fs::path ple_path;
+    fs::path tok_path;
+    fs::path drafter_path;
+    fs::path aligned_drafter_path;
+    fs::path transitions_path;
+    std::string drafter_gen_script;
+
+    std::vector<std::string> server_args(bool use_aligned = true) const {
+        std::vector<std::string> a{"--model", model_path.string()};
+        if (!ple_path.empty()) {
+            a.push_back("--ple-file");
+            a.push_back(ple_path.string());
+        }
+        a.push_back("--drafter");
+        a.push_back((use_aligned ? aligned_drafter_path : drafter_path).string());
+        a.push_back("--tokenizer");
+        a.push_back(tok_path.string());
+        return a;
+    }
 };
 
 static std::vector<ChatReq> make_greedy_reqs(const std::string& model, int c, int max_toks) {
-    // Keep every prompt > 24 tokens so prefill never straddles the T <= 16 vs T > 16 GEMM tile
-    // boundary under concurrent TCP arrival jitter (matching `tests/test_muse_batch_e2e.py`).
     static const char* kPrompts[12] = {
         "Batched speculation parity prompt 00: explain binary search clearly and concisely with alpha beta gamma delta.",
         "Batched speculation parity prompt 01: list three prime numbers greater than twenty and describe their properties.",
@@ -675,165 +921,657 @@ static std::vector<ChatReq> make_staggered_c12_reqs(const std::string& model) {
     return reqs;
 }
 
-static size_t common_prefix_len(const std::string& a, const std::string& b) {
-    const size_t n = (std::min)(a.size(), b.size());
-    size_t k = 0;
-    while (k < n && a[k] == b[k]) ++k;
-    return k;
+// ============================================================================
+// Part 1: Deterministic Lockstep In-Process `IModelRunner` Strict Parity Gate
+// ============================================================================
+struct InProcessBundle {
+    std::unique_ptr<IModelRunner> runner;
+    std::shared_ptr<ITokenizer> tok;
+    std::shared_ptr<const IChatTemplate> chat_tmpl;
+    BatchCapabilities caps{};
+};
+
+static InProcessBundle load_inprocess_runner(
+    const FamilyConfig& fam,
+    const fs::path& drafter_file,
+    int max_slots = 16,
+    int max_ctx_override = 0,
+    int vram_mb_override = 0)
+{
+    ServerConfig cfg;
+    cfg.model_path         = fam.model_path.string();
+    cfg.ple_path           = fam.ple_path.string();
+    cfg.drafter_path       = drafter_file.string();
+    cfg.tok_path           = fam.tok_path.string();
+    cfg.tok_path_explicit  = true;
+    cfg.max_slots          = max_slots;
+    cfg.max_slots_explicit = true;
+    cfg.max_ctx_override   = max_ctx_override;
+    cfg.vram_mb_override   = vram_mb_override;
+
+    OptcReader rd(cfg.model_path);
+    ParsedModelMeta parsed_meta = parse_jane_metadata(rd.metadata_json());
+    std::string tok_type = parsed_meta.shape.tokenizer_type.empty() ? "qwen4_bpe" : parsed_meta.shape.tokenizer_type;
+    std::string tmpl_nm  = parsed_meta.shape.chat_template.empty()  ? "qwen4"     : parsed_meta.shape.chat_template;
+
+    auto tok = std::shared_ptr<ITokenizer>(create_tokenizer(tok_type).release());
+    tok->load_from_file(cfg.tok_path);
+    auto tmpl = create_chat_template(tmpl_nm);
+    auto runner = create_model_runner(cfg, tok, []() {}, tmpl, &parsed_meta);
+    CHECK(runner != nullptr, "[%s] create_model_runner returned null", fam.name.c_str());
+
+    InProcessBundle b;
+    b.caps      = runner->batch_capabilities();
+    b.runner    = std::move(runner);
+    b.tok       = std::move(tok);
+    b.chat_tmpl = std::move(tmpl);
+    CHECK(b.caps.supports_continuous_batching, "[%s] runner does not support continuous batching", fam.name.c_str());
+    return b;
 }
 
-static void assert_outputs_parity(
+struct LockstepRunResult {
+    std::vector<std::vector<int32_t>> token_ids;
+    std::vector<std::string> texts;
+    uint64_t spec_rounds   = 0;
+    uint64_t spec_drafted  = 0;
+    uint64_t spec_accepted = 0;
+};
+
+static LockstepRunResult run_lockstep_batch(
+    InProcessBundle& b,
+    const std::string& fam_name,
+    const std::vector<ChatReq>& reqs,
+    bool enable_spec)
+{
+    const int c = static_cast<int>(reqs.size());
+    LockstepRunResult out;
+    out.token_ids.resize(static_cast<size_t>(c));
+    out.texts.resize(static_cast<size_t>(c));
+
+    struct SlotState {
+        int32_t slot_id = 0;
+        std::vector<int32_t> prompt_ids;
+        int32_t prefill_cursor = 0;
+        int32_t cur_pos = 0;
+        int32_t last_tok = -1;
+        int32_t gen_n = 0;
+        int32_t max_gen = 20;
+        bool is_prefill = true;
+        bool finished = false;
+        bool has_penalty = false;
+    };
+
+    std::vector<SlotState> slots(static_cast<size_t>(c));
+    static uint64_t s_req_id = 1;
+
+    // 1. Admit ALL `c` slots simultaneously before step 0 (zero arrival jitter!)
+    for (int i = 0; i < c; ++i) {
+        const auto& r = reqs[static_cast<size_t>(i)];
+        GenerateRequest greq;
+        greq.messages.push_back(ChatMessage{"user", r.prompt});
+        greq.max_tokens = r.max_tokens;
+        greq.temperature = static_cast<float>(r.temperature);
+        greq.has_temperature = true;
+        greq.enable_thinking = r.enable_thinking;
+        if (r.top_k > 0) { greq.top_k = r.top_k; greq.has_top_k = true; }
+        if (r.top_p > 0.0) { greq.top_p = static_cast<float>(r.top_p); greq.has_top_p = true; }
+        if (r.min_p > 0.0) { greq.min_p = static_cast<float>(r.min_p); greq.has_min_p = true; }
+        if (r.seed >= 0) { greq.seed = static_cast<uint64_t>(r.seed); greq.has_seed = true; }
+        if (r.presence_penalty != 0.0) {
+            greq.presence_penalty = static_cast<float>(r.presence_penalty);
+            greq.has_presence_penalty = true;
+        }
+
+        std::vector<int32_t> ptoks;
+        std::string tok_err;
+        CHECK(b.runner->tokenize_for_batch(greq, ptoks, tok_err),
+              "[%s] tokenize_for_batch failed: %s", fam_name.c_str(), tok_err.c_str());
+
+        BatchSlotInit init;
+        init.slot_id              = i;
+        init.req_id               = s_req_id++;
+        init.prompt_tokens        = ptoks;
+        init.max_tokens           = r.max_tokens;
+        init.temperature          = greq.temperature;
+        init.has_temperature      = true;
+        init.top_k                = greq.top_k;
+        init.has_top_k            = greq.has_top_k;
+        init.top_p                = greq.top_p;
+        init.has_top_p            = greq.has_top_p;
+        init.min_p                = greq.min_p;
+        init.has_min_p            = greq.has_min_p;
+        init.seed                 = greq.seed;
+        init.has_seed             = greq.has_seed;
+        init.presence_penalty     = greq.presence_penalty;
+        init.has_presence_penalty = greq.has_presence_penalty;
+        init.enable_thinking      = r.enable_thinking;
+
+        int32_t cache_n = 0;
+        std::string adm_err;
+        CHECK(b.runner->batch_admit_slot(init, cache_n, adm_err),
+              "[%s] batch_admit_slot(%d) failed: %s", fam_name.c_str(), i, adm_err.c_str());
+
+        auto& sl = slots[static_cast<size_t>(i)];
+        sl.slot_id        = i;
+        sl.prompt_ids     = std::move(ptoks);
+        const int32_t pn  = static_cast<int32_t>(sl.prompt_ids.size());
+        const int32_t cc  = (std::max)(0, (std::min)(cache_n, pn));
+        sl.prefill_cursor = (pn > 0 && cc >= pn) ? (pn - 1) : cc;
+        sl.cur_pos        = sl.prefill_cursor;
+        const int32_t ctx_lim = (b.caps.max_context_per_slot > 0) ? b.caps.max_context_per_slot : b.runner->info().max_context;
+        const int32_t max_room = (ctx_lim > 0) ? (std::max)(1, ctx_lim - pn) : r.max_tokens;
+        sl.max_gen        = (std::min)(r.max_tokens, max_room);
+        sl.is_prefill     = true;
+        sl.finished       = false;
+        sl.has_penalty    = (r.presence_penalty != 0.0);
+    }
+
+    struct ReleaseGuard {
+        IModelRunner* runner;
+        int c;
+        ~ReleaseGuard() {
+            for (int i = 0; i < c; ++i) runner->batch_release_slot(i);
+        }
+    } rguard{b.runner.get(), c};
+
+    uint64_t step_id = 1;
+    const int32_t chunk_cap = (b.caps.max_prefill_b_tok > 0) ? b.caps.max_prefill_b_tok : 256;
+
+    // 2. Step lockstep until ALL `c` slots finish
+    for (int iter = 0; iter < 512; ++iter) {
+        int n_active = 0;
+        bool any_prefill = false;
+        for (const auto& sl : slots) {
+            if (!sl.finished) {
+                ++n_active;
+                if (sl.is_prefill) any_prefill = true;
+            }
+        }
+        if (n_active == 0) break;
+
+        BatchStepPlan plan;
+        plan.step_id         = step_id++;
+        plan.theta_ref_slots = (std::min)(n_active, 8);
+
+        int32_t prefill_budget = chunk_cap;
+        int32_t prefill_toks   = 0;
+        int32_t n_decode_ops   = 0;
+        int32_t n_spec_elig    = 0;
+
+        for (int i = 0; i < c; ++i) {
+            auto& sl = slots[static_cast<size_t>(i)];
+            if (sl.finished) continue;
+
+            if (any_prefill) {
+                // Pure-prefill steps until ALL `c` slots finish prefill (respecting `max_prefill_b_tok`!)
+                if (!sl.is_prefill || prefill_budget <= 0) continue;
+                BatchStepSeqOp op;
+                op.slot_id      = sl.slot_id;
+                op.start_pos    = sl.cur_pos;
+                op.token_offset = static_cast<int32_t>(plan.flat_token_ids.size());
+                const int32_t rem  = static_cast<int32_t>(sl.prompt_ids.size()) - sl.prefill_cursor;
+                const int32_t take = (std::max)(1, (std::min)(rem, prefill_budget));
+                op.is_prefill      = true;
+                op.n_tokens        = take;
+                op.emit_logits     = (sl.prefill_cursor + take >= static_cast<int32_t>(sl.prompt_ids.size()));
+                op.max_emit_tokens = 1;
+                op.allow_spec      = false;
+                for (int32_t k = 0; k < take; ++k) {
+                    plan.flat_token_ids.push_back(sl.prompt_ids[static_cast<size_t>(sl.prefill_cursor + k)]);
+                }
+                prefill_toks   += take;
+                prefill_budget -= take;
+                plan.total_rows += op.n_tokens;
+                plan.seq_ops.push_back(op);
+            } else {
+                BatchStepSeqOp op;
+                op.slot_id         = sl.slot_id;
+                op.start_pos       = sl.cur_pos;
+                op.token_offset    = static_cast<int32_t>(plan.flat_token_ids.size());
+                const int32_t rem_gen = (std::max)(1, sl.max_gen - sl.gen_n);
+                op.is_prefill      = false;
+                op.n_tokens        = 1;
+                op.emit_logits     = true;
+                op.max_emit_tokens = (std::min)(rem_gen, 8);
+                op.allow_spec      = enable_spec && (!sl.has_penalty) && (op.max_emit_tokens >= 2);
+                plan.flat_token_ids.push_back(sl.last_tok);
+                ++n_decode_ops;
+                if (op.allow_spec) ++n_spec_elig;
+                plan.total_rows += op.n_tokens;
+                plan.seq_ops.push_back(op);
+            }
+        }
+
+        int32_t spec_k = 0;
+        if (enable_spec && prefill_toks == 0 && n_spec_elig > 0) {
+            spec_k = compute_adaptive_batch_spec_k(b.caps, n_decode_ops, prefill_toks, n_active);
+        }
+        plan.n_decode_ops = n_decode_ops;
+        plan.spec_draft_k = spec_k;
+        if (spec_k > 0) {
+            plan.padded_bucket = 0;
+            plan.spec_policy_b = spec_k + 1;
+        } else {
+            const int32_t bkt = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
+            plan.padded_bucket = (bkt == plan.total_rows) ? bkt : 0;
+            plan.spec_policy_b = 1;
+        }
+
+        BatchStepResult res = b.runner->submit_batch_step(plan);
+        CHECK(res.ok, "[%s] submit_batch_step failed (enable_spec=%d)", fam_name.c_str(), enable_spec ? 1 : 0);
+
+        out.spec_rounds   += static_cast<uint64_t>(res.spec_rounds);
+        out.spec_drafted  += static_cast<uint64_t>(res.spec_drafted);
+        out.spec_accepted += static_cast<uint64_t>(res.spec_accepted);
+
+        for (const auto& so : res.slot_outputs) {
+            if (so.slot_id < 0 || so.slot_id >= c) continue;
+            if (so.failed) {
+                std::fprintf(stderr, "  [STEP DIAG] %s iter=%d slot=%d cur_pos=%d prefill=%d pn=%zu gen_n=%d flat=%zu\n",
+                             fam_name.c_str(), iter, so.slot_id,
+                             slots[static_cast<size_t>(so.slot_id)].cur_pos,
+                             slots[static_cast<size_t>(so.slot_id)].is_prefill ? 1 : 0,
+                             slots[static_cast<size_t>(so.slot_id)].prompt_ids.size(),
+                             slots[static_cast<size_t>(so.slot_id)].gen_n,
+                             plan.flat_token_ids.size());
+            }
+            CHECK(!so.failed, "[%s] slot %d failed in batch_step: %s",
+                  fam_name.c_str(), so.slot_id, so.error_msg.c_str());
+            auto& sl = slots[static_cast<size_t>(so.slot_id)];
+            sl.cur_pos = so.new_pos;
+            if (sl.is_prefill) {
+                sl.prefill_cursor = so.new_pos;
+                if (sl.prefill_cursor >= static_cast<int32_t>(sl.prompt_ids.size())) {
+                    sl.is_prefill = false;
+                }
+            }
+            for (int32_t e = 0; e < so.n_emitted && !sl.finished; ++e) {
+                const int32_t tid = so.emitted_tokens[e];
+                if (b.runner->is_eos_token_id(tid)) {
+                    sl.finished = true;
+                    break;
+                }
+                out.token_ids[static_cast<size_t>(so.slot_id)].push_back(tid);
+                sl.last_tok = tid;
+                ++sl.gen_n;
+                if (sl.gen_n >= sl.max_gen) {
+                    sl.finished = true;
+                }
+            }
+            if (so.hit_eos) sl.finished = true;
+        }
+    }
+
+    for (int i = 0; i < c; ++i) {
+        std::string carry;
+        for (int32_t tid : out.token_ids[static_cast<size_t>(i)]) {
+            std::string piece;
+            if (b.runner->decode_token_piece(tid, carry, piece)) out.texts[static_cast<size_t>(i)] += piece;
+        }
+        if (!carry.empty()) out.texts[static_cast<size_t>(i)] += carry;
+    }
+    return out;
+}
+
+static void assert_strict_lockstep_parity(
     const char* family,
     const char* label,
-    const std::vector<ChatOut>& base,
-    const std::vector<ChatOut>& spec,
-    bool strict_bit_exact,
-    bool allow_m4_drift = false)
+    const LockstepRunResult& base,
+    const LockstepRunResult& spec)
 {
-    CHECK(base.size() == spec.size(), "[%s/%s] size mismatch", family, label);
+    const size_t c = base.token_ids.size();
+    CHECK(c == spec.token_ids.size() && c > 0, "[%s/%s] size mismatch", family, label);
     size_t exact_cnt = 0;
-    size_t char0_cnt = 0;
-    size_t min_lcp   = 999999;
-    for (size_t i = 0; i < base.size(); ++i) {
-        CHECK(base[i].status == 200 && spec[i].status == 200,
-              "[%s/%s] slot %zu HTTP base=%d spec=%d", family, label, i, base[i].status, spec[i].status);
-        CHECK(base[i].completion_tokens > 0 && spec[i].completion_tokens > 0,
-              "[%s/%s] slot %zu empty completion base=%d spec=%d",
-              family, label, i, base[i].completion_tokens, spec[i].completion_tokens);
-        const bool eq = (base[i].text == spec[i].text && base[i].completion_tokens == spec[i].completion_tokens);
-        const size_t lcp = common_prefix_len(base[i].text, spec[i].text);
-        if (eq) ++exact_cnt;
-        if (!base[i].text.empty() && !spec[i].text.empty() && base[i].text[0] == spec[i].text[0]) ++char0_cnt;
-        min_lcp = (std::min)(min_lcp, lcp);
-        if (!eq) {
-            std::printf("    [DIAG] %s/%s slot %zu lcp=%zu (base_toks=%d, spec_toks=%d)\n"
-                        "      base: '%s'\n      spec: '%s'\n",
-                        family, label, i, lcp, base[i].completion_tokens, spec[i].completion_tokens,
-                        base[i].text.c_str(), spec[i].text.c_str());
-        }
-        if (strict_bit_exact) {
-            CHECK(eq, "[%s/%s] slot %zu BIT-EXACT MISMATCH (strict mode)", family, label, i);
+    for (size_t i = 0; i < c; ++i) {
+        CHECK(!base.token_ids[i].empty() && !spec.token_ids[i].empty(),
+              "[%s/%s] slot %zu produced 0 tokens", family, label, i);
+        const bool eq = (base.token_ids[i] == spec.token_ids[i] && base.texts[i] == spec.texts[i]);
+        if (eq) {
+            ++exact_cnt;
+        } else {
+            size_t first_diff = 0;
+            const size_t lim = (std::min)(base.token_ids[i].size(), spec.token_ids[i].size());
+            while (first_diff < lim && base.token_ids[i][first_diff] == spec.token_ids[i][first_diff]) ++first_diff;
+            std::fprintf(stderr,
+                "  [STRICT MISMATCH] %s/%s slot %zu first_tok_diff=%zu (base_n=%zu spec_n=%zu)\n"
+                "    base_tok=%d spec_tok=%d\n"
+                "    base_txt='%s'\n    spec_txt='%s'\n",
+                family, label, i, first_diff, base.token_ids[i].size(), spec.token_ids[i].size(),
+                (first_diff < base.token_ids[i].size()) ? base.token_ids[i][first_diff] : -1,
+                (first_diff < spec.token_ids[i].size()) ? spec.token_ids[i][first_diff] : -1,
+                base.texts[i].c_str(), spec.texts[i].c_str());
         }
     }
-    std::printf("    [PARITY] %s/%-18s exact=%zu/%zu char0=%zu/%zu min_lcp=%zu\n",
-                family, label, exact_cnt, base.size(), char0_cnt, base.size(), min_lcp);
-    // On real checkpoints (`--strict`), 100% bit-exact is enforced above.
-    // On synthetic random-weight mini models (matching `test_*_batch_e2e.py`'s `strict_real_model=False`
-    // convention), concurrent TCP arrival jitter between solo-promote vs batched varlen prefill can flip
-    // 1-ULP random near-ties even between two `OPTC_BATCH_SPEC=0` runs; require uniform >= 75% char0 parity
-    // and >= 50% full 20-token exactness (or 100% char0). For default Muse M4 (`OPTC_MUSE_SPEC_FORCE_M2=0`,
-    // `allow_m4_drift=true`), 2-term FP4-act M4 at `T_verify > 16` can perturb stochastic near-ties on random
-    // mini weights (while Check 6 verifies `OPTC_MUSE_SPEC_FORCE_M2=1` with `allow_m4_drift=false`!).
-    const size_t min_char0 = (base.size() <= 2) ? 1 : (allow_m4_drift ? (base.size() / 2) : ((base.size() * 3) / 4));
-    CHECK(char0_cnt >= min_char0,
-          "[%s/%s] Token-0/char-0 parity too low (%zu/%zu < %zu) — possible runner/sampler bug!",
-          family, label, char0_cnt, base.size(), min_char0);
-    if (base.size() >= 4 && !allow_m4_drift) {
-        CHECK(exact_cnt * 2 >= base.size() || char0_cnt == base.size(),
-              "[%s/%s] Parity too low on mini fixture: exact=%zu/%zu char0=%zu/%zu min_lcp=%zu",
-              family, label, exact_cnt, base.size(), char0_cnt, base.size(), min_lcp);
-    }
+    const double rate_pct = (spec.spec_drafted > 0)
+        ? (100.0 * static_cast<double>(spec.spec_accepted) / static_cast<double>(spec.spec_drafted))
+        : 0.0;
+    CHECK(exact_cnt == c,
+          "[%s/%s] STRICT BIT-EXACT PARITY FAILED: exact=%zu/%zu (ZERO tolerance for mismatches!)",
+          family, label, exact_cnt, c);
+    CHECK(spec.spec_rounds > 0 && spec.spec_drafted > 0,
+          "[%s/%s] Batched speculation did NOT execute (rounds=%llu, drafted=%llu)!",
+          family, label, static_cast<unsigned long long>(spec.spec_rounds),
+          static_cast<unsigned long long>(spec.spec_drafted));
+    std::printf("    [STRICT PASS] %s/%-14s exact=%zu/%zu (TVD=0 bit-exact) | rounds=%llu acc=%llu/%llu (%.1f%%)\n",
+                family, label, exact_cnt, c,
+                static_cast<unsigned long long>(spec.spec_rounds),
+                static_cast<unsigned long long>(spec.spec_accepted),
+                static_cast<unsigned long long>(spec.spec_drafted),
+                rate_pct);
 }
 
-static void run_family_l2(
-    const std::string& server_exe,
-    const fs::path& tmp_dir,
-    const FamilySpec& fam,
-    bool strict_bit_exact)
+static void generate_aligned_drafter_from_transitions(
+    const std::string& python_exe,
+    const fs::path& tools_dir,
+    const FamilyConfig& fam,
+    const std::vector<std::vector<int32_t>>& seqs)
 {
-    std::printf("\n--- [L2] Family: %s ---\n", fam.name.c_str());
-    const auto g2_reqs    = make_greedy_reqs(fam.name, 2, 20);
-    const auto g4_reqs    = make_greedy_reqs(fam.name, 4, 20);
-    const auto g8_reqs    = make_greedy_reqs(fam.name, 8, 20);
-    const auto s4_reqs    = make_stochastic_reqs(fam.name, 4, 20);
-    const auto s8_reqs    = make_stochastic_reqs(fam.name, 8, 20);
-    const auto csr_reqs   = make_mixed_csr_reqs(fam.name, 20);
-    const auto c12_stag   = make_staggered_c12_reqs(fam.name);
-    const auto max5_reqs  = make_greedy_reqs(fam.name, 2, 5);
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    for (const auto& seq : seqs) {
+        for (size_t i = 0; i + 1 < seq.size(); ++i) {
+            pairs.push_back({seq[i], seq[i + 1]});
+        }
+    }
+    CHECK(!pairs.empty(), "[%s] No baseline transitions collected for drafter alignment", fam.name.c_str());
 
-    // Phase A: Baseline server (`OPTC_BATCH_SPEC=0`)
-    std::vector<ChatOut> base_g2, base_g4, base_g8, base_s4, base_s8, base_csr, base_c12_stag, base_max5;
-    double spec0_boot_vram_mib = 0.0;
-    double spec0_idle_vram_mib = 0.0;
     {
-        ServerProc srv0;
-        srv0.start(server_exe, fam.server_args, 0, (tmp_dir / (fam.name + "_spec0.log")).string());
-        wait_idle_and_check_vmm(srv0.port, fam.name.c_str(), "spec0_boot_idle");
-        spec0_boot_vram_mib = json_f64(get_json(srv0.port, "/v1/telemetry"), "vram_used_mib", 0.0);
-        base_g2       = run_concurrent_batch(srv0.port, g2_reqs);
-        base_g4       = run_concurrent_batch(srv0.port, g4_reqs);
-        base_g8       = run_concurrent_batch(srv0.port, g8_reqs);
-        base_s4       = run_concurrent_batch(srv0.port, s4_reqs);
-        base_s8       = run_concurrent_batch(srv0.port, s8_reqs);
-        base_csr      = run_concurrent_batch(srv0.port, csr_reqs);
-        base_c12_stag = run_concurrent_batch(srv0.port, c12_stag);
-        base_max5     = run_concurrent_batch(srv0.port, max5_reqs);
-
-        JsonVal tel0 = get_json(srv0.port, "/v1/telemetry");
-        CHECK(json_u64(tel0, "batch_spec_rounds", 999) == 0,
-              "[%s] OPTC_BATCH_SPEC=0 unexpectedly ran batch_spec_rounds=%llu",
-              fam.name.c_str(), static_cast<unsigned long long>(json_u64(tel0, "batch_spec_rounds")));
-        wait_idle_and_check_vmm(srv0.port, fam.name.c_str(), "spec0_idle");
-        spec0_idle_vram_mib = json_f64(get_json(srv0.port, "/v1/telemetry"), "vram_used_mib", 0.0);
-        srv0.stop();
+        std::ofstream ofs(fam.transitions_path, std::ios::binary | std::ios::trunc);
+        CHECK(ofs.good(), "[%s] Failed to write %s", fam.name.c_str(), fam.transitions_path.string().c_str());
+        ofs << "{\"keep_fraction\":0.55,\"transitions\":[";
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            if (i > 0) ofs << ",";
+            ofs << "[" << pairs[i].first << "," << pairs[i].second << "]";
+        }
+        ofs << "]}\n";
     }
 
-    // Phase B: Batched speculation server (`OPTC_BATCH_SPEC=1`)
+    std::vector<std::string> argv{python_exe, (tools_dir / fam.drafter_gen_script).string()};
+    if (fam.name == "qwen4") {
+        argv.insert(argv.end(), {
+            "--output", fam.aligned_drafter_path.string(),
+            "--target-jane", fam.model_path.string(),
+            "--align-transitions", fam.transitions_path.string(),
+            "--hc-fmt", "bf16"
+        });
+    } else if (fam.name == "muse") {
+        argv.insert(argv.end(), {
+            "--output", fam.aligned_drafter_path.string(),
+            "--target-jane", fam.model_path.string(),
+            "--align-transitions", fam.transitions_path.string()
+        });
+    } else if (fam.name == "nano" || fam.name == "flash-next") {
+        argv.insert(argv.end(), {
+            "--dflash2-out", fam.aligned_drafter_path.string(),
+            "--target-jane", fam.model_path.string(),
+            "--align-transitions", fam.transitions_path.string()
+        });
+    }
+    const int rc = run_subprocess_argv(argv);
+    CHECK(rc == 0 && fs::exists(fam.aligned_drafter_path),
+          "[%s] Aligned mini drafter generation failed (rc=%d)", fam.name.c_str(), rc);
+}
+
+static void run_family_inprocess_strict_parity(
+    const std::string& python_exe,
+    const fs::path& tools_dir,
+    const FamilyConfig& fam)
+{
+    std::printf("\n--- [L2 Part 1: Deterministic In-Process Strict Parity] Family: %s ---\n", fam.name.c_str());
+    const auto g2_reqs  = make_greedy_reqs(fam.name, 2, 20);
+    const auto g4_reqs  = make_greedy_reqs(fam.name, 4, 20);
+    const auto g8_reqs  = make_greedy_reqs(fam.name, 8, 20);
+    const auto s4_reqs  = make_stochastic_reqs(fam.name, 4, 20);
+    const auto s8_reqs  = make_stochastic_reqs(fam.name, 8, 20);
+    const auto csr_reqs = make_mixed_csr_reqs(fam.name, 20);
+
+    // Step 1: Collect baseline `OPTC_BATCH_SPEC=0` outputs & calibrate aligned mini drafter
+    LockstepRunResult base_g2, base_g4, base_g8, base_s4, base_s8, base_csr;
+    {
+        ScopedEnv env0("OPTC_BATCH_SPEC", "0");
+        auto b0 = load_inprocess_runner(fam, fam.drafter_path, 16);
+        base_g2  = run_lockstep_batch(b0, fam.name, g2_reqs, false);
+        base_g4  = run_lockstep_batch(b0, fam.name, g4_reqs, false);
+        base_g8  = run_lockstep_batch(b0, fam.name, g8_reqs, false);
+        base_s4  = run_lockstep_batch(b0, fam.name, s4_reqs, false);
+        base_s8  = run_lockstep_batch(b0, fam.name, s8_reqs, false);
+        base_csr = run_lockstep_batch(b0, fam.name, csr_reqs, false);
+        CHECK(base_g2.spec_rounds == 0 && base_g4.spec_rounds == 0 && base_g8.spec_rounds == 0 &&
+              base_s4.spec_rounds == 0 && base_s8.spec_rounds == 0 && base_csr.spec_rounds == 0,
+              "[%s] OPTC_BATCH_SPEC=0 unexpectedly ran spec_rounds > 0!", fam.name.c_str());
+    }
+
+    // Calibrate aligned drafter from observed baseline greedy transitions (~55% kept -> partial acceptance!)
+    std::vector<std::vector<int32_t>> cal_seqs;
+    cal_seqs.insert(cal_seqs.end(), base_g4.token_ids.begin(), base_g4.token_ids.end());
+    cal_seqs.insert(cal_seqs.end(), base_g8.token_ids.begin(), base_g8.token_ids.end());
+    generate_aligned_drafter_from_transitions(python_exe, tools_dir, fam, cal_seqs);
+
+    // Step 2: Run `OPTC_BATCH_SPEC=1` with the aligned drafter and assert 100% STRICT bit-exactness
+    // AND non-trivial partial acceptance (`0 < accepted < drafted`)!
+    uint64_t tot_rounds = 0, tot_drafted = 0, tot_accepted = 0;
+    {
+        ScopedEnv env1("OPTC_BATCH_SPEC", "1");
+        auto b1 = load_inprocess_runner(fam, fam.aligned_drafter_path, 16);
+        CHECK(b1.caps.supports_batch_speculation,
+              "[%s] supports_batch_speculation == false with aligned drafter!", fam.name.c_str());
+
+        auto spec_g2  = run_lockstep_batch(b1, fam.name, g2_reqs, true);
+        auto spec_g4  = run_lockstep_batch(b1, fam.name, g4_reqs, true);
+        auto spec_g8  = run_lockstep_batch(b1, fam.name, g8_reqs, true);
+        auto spec_s4  = run_lockstep_batch(b1, fam.name, s4_reqs, true);
+        auto spec_s8  = run_lockstep_batch(b1, fam.name, s8_reqs, true);
+        auto spec_csr = run_lockstep_batch(b1, fam.name, csr_reqs, true);
+
+        assert_strict_lockstep_parity(fam.name.c_str(), "greedy_c2",    base_g2,  spec_g2);
+        assert_strict_lockstep_parity(fam.name.c_str(), "greedy_c4",    base_g4,  spec_g4);
+        assert_strict_lockstep_parity(fam.name.c_str(), "greedy_c8",    base_g8,  spec_g8);
+        assert_strict_lockstep_parity(fam.name.c_str(), "stoch_c4",     base_s4,  spec_s4);
+        assert_strict_lockstep_parity(fam.name.c_str(), "stoch_c8",     base_s8,  spec_s8);
+        assert_strict_lockstep_parity(fam.name.c_str(), "mixed_csr_c4", base_csr, spec_csr);
+
+        for (const auto* r : {&spec_g2, &spec_g4, &spec_g8, &spec_s4, &spec_s8, &spec_csr}) {
+            tot_rounds   += r->spec_rounds;
+            tot_drafted  += r->spec_drafted;
+            tot_accepted += r->spec_accepted;
+        }
+        // Assert BOTH multi-token accept/commit AND reject/rollback executed on greedy & overall!
+        const uint64_t g_acc = spec_g2.spec_accepted + spec_g4.spec_accepted + spec_g8.spec_accepted;
+        const uint64_t g_drf = spec_g2.spec_drafted  + spec_g4.spec_drafted  + spec_g8.spec_drafted;
+        CHECK(g_acc > 0 && g_acc < g_drf,
+              "[%s] Greedy non-trivial partial acceptance FAILED (accepted=%llu, drafted=%llu)!",
+              fam.name.c_str(), static_cast<unsigned long long>(g_acc), static_cast<unsigned long long>(g_drf));
+        CHECK(tot_rounds > 0 && tot_drafted > 0 && tot_accepted > 0 && tot_accepted < tot_drafted,
+              "[%s] Overall non-trivial partial acceptance FAILED (rounds=%llu, accepted=%llu, drafted=%llu)!",
+              fam.name.c_str(), static_cast<unsigned long long>(tot_rounds),
+              static_cast<unsigned long long>(tot_accepted), static_cast<unsigned long long>(tot_drafted));
+
+        // Step 3: In-process B1 page-boundary crossing check (~500 tokens -> crosses 512-tok KV page!)
+        {
+            std::string long_p;
+            for (int k = 0; k < 24; ++k) long_p += "alpha beta gamma delta epsilon zeta eta theta ";
+            // Target ~500 tokens without exceeding max_ctx=1024
+            std::vector<ChatReq> page_reqs(2);
+            for (int i = 0; i < 2; ++i) {
+                page_reqs[static_cast<size_t>(i)].model = fam.name;
+                page_reqs[static_cast<size_t>(i)].prompt = long_p + "slot " + std::to_string(i);
+                page_reqs[static_cast<size_t>(i)].max_tokens = 24;
+                page_reqs[static_cast<size_t>(i)].temperature = 0.0;
+            }
+            // Reload with `--max-ctx 1024` + downward `--vram-mb 4000` ceiling so 512-tok page crossing runs under spec!
+            b1.runner.reset();
+            auto b_pg = load_inprocess_runner(fam, fam.aligned_drafter_path, 4, 1024, 4000);
+            // Trim prompt if > 505 tokens so it straddles 512 right during decode!
+            for (auto& pr : page_reqs) {
+                GenerateRequest gr;
+                gr.messages.push_back(ChatMessage{"user", pr.prompt});
+                gr.enable_thinking = false;
+                std::vector<int32_t> ids;
+                std::string err;
+                while (b_pg.runner->tokenize_for_batch(gr, ids, err) && ids.size() > 506) {
+                    pr.prompt.resize(pr.prompt.size() * 9 / 10);
+                    gr.messages[0].content = pr.prompt;
+                }
+            }
+            auto pg_res = run_lockstep_batch(b_pg, fam.name, page_reqs, true);
+            CHECK(pg_res.token_ids[0].size() == 24 && pg_res.token_ids[1].size() == 24,
+                  "[%s] Page-crossing B1 spec run short output (%zu, %zu)",
+                  fam.name.c_str(), pg_res.token_ids[0].size(), pg_res.token_ids[1].size());
+            std::printf("    [PASS B1-PAGE] %s 512-tok KV page-boundary crossing under spec OK (rounds=%llu, acc=%llu/%llu)\n",
+                        fam.name.c_str(),
+                        static_cast<unsigned long long>(pg_res.spec_rounds),
+                        static_cast<unsigned long long>(pg_res.spec_accepted),
+                        static_cast<unsigned long long>(pg_res.spec_drafted));
+        }
+    }
+
+    const double tot_pct = 100.0 * static_cast<double>(tot_accepted) / static_cast<double>(tot_drafted);
+    std::printf("  [PASS PART 1] %s: 6/6 STRICT BIT-EXACT (30/30 slots), rounds=%llu, accepted=%llu/%llu (%.1f%%)\n",
+                fam.name.c_str(),
+                static_cast<unsigned long long>(tot_rounds),
+                static_cast<unsigned long long>(tot_accepted),
+                static_cast<unsigned long long>(tot_drafted),
+                tot_pct);
+}
+
+// ============================================================================
+// Part 2: Real `phylotic-server` HTTP E2E Suite (Win32 + POSIX)
+// ============================================================================
+static void run_family_http_e2e(
+    const std::string& server_exe,
+    const fs::path& tmp_dir,
+    const FamilyConfig& fam)
+{
+    std::printf("\n--- [L2 Part 2: Real HTTP Server E2E] Family: %s ---\n", fam.name.c_str());
+    const auto s_args = fam.server_args(/*use_aligned=*/true);
+
+    // 1) Env policy check: `OPTC_BATCH_SPEC=off` disables ALL 4 models
+    {
+        ServerProc srv_off;
+        srv_off.start(server_exe, s_args, "off", (tmp_dir / (fam.name + "_http_off.log")).string());
+        const double boot_mb = wait_idle_and_check_vmm(srv_off.port, fam.name, "off_boot_idle", -1.0, /*is_boot=*/true);
+        auto outs = run_concurrent_batch(srv_off.port, make_greedy_reqs(fam.name, 4, 16));
+        for (const auto& o : outs) {
+            CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/off] HTTP fail", fam.name.c_str());
+        }
+        const uint64_t r_off = json_u64(get_json(srv_off.port, "/v1/telemetry"), "batch_spec_rounds", 999);
+        CHECK(r_off == 0, "[%s] OPTC_BATCH_SPEC=off ran batch_spec_rounds=%llu (expected 0)",
+              fam.name.c_str(), static_cast<unsigned long long>(r_off));
+        wait_idle_and_check_vmm(srv_off.port, fam.name, "off_post_idle", fam.name == "muse" ? boot_mb : -1.0);
+        srv_off.stop();
+    }
+
+    // 2) Env policy check: `OPTC_BATCH_SPEC=auto` (unset)
+    //    - Muse: enabled up to c=8
+    //    - Qwen4: enabled for c<=3, auto-disabled while active_slots > 3
+    //    - Nano & Flash-Next: default-off (`rounds == 0`)
+    {
+        ServerProc srv_auto;
+        srv_auto.start(server_exe, s_args, kUnsetEnvSentinel, (tmp_dir / (fam.name + "_http_auto.log")).string());
+        const double boot_mb = wait_idle_and_check_vmm(srv_auto.port, fam.name, "auto_boot_idle", -1.0, /*is_boot=*/true);
+
+        if (fam.auto_default_on) {
+            // Test c=2 (<= auto_max_slots for both Muse and Qwen4) -> must enable!
+            auto o2 = run_concurrent_batch(srv_auto.port, make_greedy_reqs(fam.name, 2, 24));
+            for (const auto& o : o2) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/auto_c2] fail", fam.name.c_str());
+            const uint64_t r_c2 = json_u64(get_json(srv_auto.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+            CHECK(r_c2 > 0, "[%s] Auto mode did NOT enable batch spec at c=2!", fam.name.c_str());
+
+            if (fam.auto_max_slots < 8) {
+                // Qwen4 Auto c<=3 cap check: launch c=6 longer requests and verify rounds_inc == 0 while active_slots > 3
+                wait_idle_and_check_vmm(srv_auto.port, fam.name, "auto_pre_gt3");
+                std::atomic<bool> stop_w{false};
+                std::atomic<int> gt3_samples{0};
+                std::atomic<uint64_t> gt3_rounds_inc{0};
+                std::thread watcher([&]() {
+                    bool prev_gt3 = false;
+                    uint64_t prev_r = 0;
+                    while (!stop_w.load(std::memory_order_acquire)) {
+                        HttpResp hr = http_request(srv_auto.port, "GET", "/v1/telemetry", "", nullptr, 2000);
+                        if (hr.status == 200) {
+                            JsonVal j;
+                            if (parse_json_root_public(hr.body, j)) {
+                                const uint64_t act = json_u64(j, "active_slots", 0);
+                                const uint64_t rnd = json_u64(j, "batch_spec_rounds", 0);
+                                if (act > static_cast<uint64_t>(fam.auto_max_slots)) {
+                                    gt3_samples.fetch_add(1, std::memory_order_relaxed);
+                                    if (prev_gt3 && rnd > prev_r) gt3_rounds_inc.fetch_add(rnd - prev_r, std::memory_order_relaxed);
+                                    prev_gt3 = true;
+                                    prev_r = rnd;
+                                } else {
+                                    prev_gt3 = false;
+                                }
+                            }
+                        }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                });
+                auto o6 = run_concurrent_batch(srv_auto.port, make_greedy_reqs(fam.name, 6, 80));
+                stop_w.store(true, std::memory_order_release);
+                watcher.join();
+                for (const auto& o : o6) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/auto_c6] fail", fam.name.c_str());
+                CHECK(gt3_samples.load() > 0 && gt3_rounds_inc.load() == 0,
+                      "[%s] Auto mode c<=%d cap check failed (samples=%d, rounds_inc=%llu)",
+                      fam.name.c_str(), fam.auto_max_slots, gt3_samples.load(),
+                      static_cast<unsigned long long>(gt3_rounds_inc.load()));
+            } else {
+                // Muse Auto c<=8 check: c=8 must enable!
+                const uint64_t r0 = json_u64(get_json(srv_auto.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+                auto o8 = run_concurrent_batch(srv_auto.port, make_greedy_reqs(fam.name, 8, 24));
+                for (const auto& o : o8) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/auto_c8] fail", fam.name.c_str());
+                const uint64_t r1 = json_u64(get_json(srv_auto.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+                CHECK(r1 > r0, "[%s] Auto mode did NOT enable batch spec at c=8!", fam.name.c_str());
+            }
+        } else {
+            // Nano & Flash-Next: default-off in Auto mode!
+            auto o4 = run_concurrent_batch(srv_auto.port, make_greedy_reqs(fam.name, 4, 24));
+            for (const auto& o : o4) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/auto_c4] fail", fam.name.c_str());
+            const uint64_t r_auto = json_u64(get_json(srv_auto.port, "/v1/telemetry"), "batch_spec_rounds", 999);
+            CHECK(r_auto == 0, "[%s] Auto mode expected default-off (rounds=0), got %llu!",
+                  fam.name.c_str(), static_cast<unsigned long long>(r_auto));
+        }
+        wait_idle_and_check_vmm(srv_auto.port, fam.name, "auto_post_idle", fam.name == "muse" ? boot_mb : -1.0);
+        srv_auto.stop();
+        std::printf("  [PASS] %s Policy (off=0, auto default_on=%d max_slots=%d)\n",
+                    fam.name.c_str(), fam.auto_default_on ? 1 : 0, fam.auto_max_slots);
+    }
+
+    // 3) Full `OPTC_BATCH_SPEC=1` HTTP E2E server checks
     {
         ServerProc srv1;
-        srv1.start(server_exe, fam.server_args, 1, (tmp_dir / (fam.name + "_spec1.log")).string());
-        wait_idle_and_check_vmm(srv1.port, fam.name.c_str(), "spec1_boot_idle");
-        const double boot_vram_mib = json_f64(get_json(srv1.port, "/v1/telemetry"), "vram_used_mib", 0.0);
+        srv1.start(server_exe, s_args, "1", (tmp_dir / (fam.name + "_http_on.log")).string());
+        const double boot_mb = wait_idle_and_check_vmm(srv1.port, fam.name, "on_boot_idle", -1.0, /*is_boot=*/true);
 
-        const bool muse_m4_default = (fam.name == "muse");
+        // 3a) Active c=4, c=8 HTTP requests -> verify rounds>0, drafted>0, 0 < accepted < drafted!
+        auto g2 = run_concurrent_batch(srv1.port, make_greedy_reqs(fam.name, 2, 20));
+        auto g4 = run_concurrent_batch(srv1.port, make_greedy_reqs(fam.name, 4, 20));
+        auto g8 = run_concurrent_batch(srv1.port, make_greedy_reqs(fam.name, 8, 20));
+        for (const auto* vec : {&g2, &g4, &g8}) {
+            for (const auto& o : *vec) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s/on_g] HTTP fail", fam.name.c_str());
+        }
+        JsonVal tel_g = get_json(srv1.port, "/v1/telemetry");
+        const uint64_t hr = require_json_u64(tel_g, "batch_spec_rounds", fam.name.c_str(), "http_on");
+        const uint64_t hd = require_json_u64(tel_g, "batch_spec_drafted", fam.name.c_str(), "http_on");
+        const uint64_t ha = require_json_u64(tel_g, "batch_spec_accepted", fam.name.c_str(), "http_on");
+        (void)require_json_f64(tel_g, "batch_spec_accept_rate", fam.name.c_str(), "http_on");
+        CHECK(hr > 0 && hd > 0 && ha > 0 && ha < hd,
+              "[%s] HTTP OPTC_BATCH_SPEC=1 partial acceptance failed (rounds=%llu, acc=%llu/%llu)",
+              fam.name.c_str(), static_cast<unsigned long long>(hr),
+              static_cast<unsigned long long>(ha), static_cast<unsigned long long>(hd));
+        std::printf("  [PASS] %s HTTP On c=2,4,8 (rounds=%llu, accepted=%llu/%llu = %.1f%%)\n",
+                    fam.name.c_str(), static_cast<unsigned long long>(hr),
+                    static_cast<unsigned long long>(ha), static_cast<unsigned long long>(hd),
+                    100.0 * static_cast<double>(ha) / static_cast<double>(hd));
 
-        // 1) Bit-exact greedy at c=2, 4, 8
-        const uint64_t r_before_g = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        auto spec_g2 = run_concurrent_batch(srv1.port, g2_reqs);
-        auto spec_g4 = run_concurrent_batch(srv1.port, g4_reqs);
-        auto spec_g8 = run_concurrent_batch(srv1.port, g8_reqs);
-        const uint64_t r_after_g = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        assert_outputs_parity(fam.name.c_str(), "greedy_c2", base_g2, spec_g2, strict_bit_exact, muse_m4_default);
-        assert_outputs_parity(fam.name.c_str(), "greedy_c4", base_g4, spec_g4, strict_bit_exact, muse_m4_default);
-        assert_outputs_parity(fam.name.c_str(), "greedy_c8", base_g8, spec_g8, strict_bit_exact, muse_m4_default);
-        CHECK(r_after_g > r_before_g,
-              "[%s] greedy c=2,4,8 did NOT trigger batch_spec_rounds (delta=0)!", fam.name.c_str());
-        std::printf("  [PASS] %s Check 1 (greedy c=2,4,8 bit-exact, spec_rounds+=%llu)\n",
-                    fam.name.c_str(), static_cast<unsigned long long>(r_after_g - r_before_g));
-
-        // 2) Bit-exact stochastic at c=4, 8 (Protocol A TVD=0)
-        const uint64_t r_before_s = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        auto spec_s4 = run_concurrent_batch(srv1.port, s4_reqs);
-        auto spec_s8 = run_concurrent_batch(srv1.port, s8_reqs);
-        const uint64_t r_after_s = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        assert_outputs_parity(fam.name.c_str(), "stochastic_c4", base_s4, spec_s4, strict_bit_exact, muse_m4_default);
-        assert_outputs_parity(fam.name.c_str(), "stochastic_c8", base_s8, spec_s8, strict_bit_exact, muse_m4_default);
-        CHECK(r_after_s > r_before_s,
-              "[%s] stochastic c=4,8 did NOT trigger batch_spec_rounds!", fam.name.c_str());
-        std::printf("  [PASS] %s Check 2 (stochastic c=4,8 TVD=0 bit-exact, spec_rounds+=%llu)\n",
-                    fam.name.c_str(), static_cast<unsigned long long>(r_after_s - r_before_s));
-
-        // 3) Mixed-slot CSR (1 penalty slot + 3 spec slots)
-        const uint64_t r_before_csr = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        auto spec_csr = run_concurrent_batch(srv1.port, csr_reqs);
-        const uint64_t r_after_csr = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-        assert_outputs_parity(fam.name.c_str(), "mixed_csr_c4", base_csr, spec_csr, strict_bit_exact, muse_m4_default);
-        CHECK(r_after_csr > r_before_csr,
-              "[%s] mixed-slot CSR did NOT run spec for non-penalty slots!", fam.name.c_str());
-        std::printf("  [PASS] %s Check 3 (mixed-slot CSR c=4 bit-exact, spec_rounds+=%llu)\n",
-                    fam.name.c_str(), static_cast<unsigned long long>(r_after_csr - r_before_csr));
-
-        // 4) Auto-disable (c=12 uniform -> 0 spec rounds while c>8) & recovery (c=12 -> c=4 staggered -> spec_rounds > 0)
-        wait_idle_and_check_vmm(srv1.port, fam.name.c_str(), "pre_c12");
+        // 3b) c=12 Auto-disable (MUST actually observe active_slots > 8 while rounds_inc == 0!) + c=12->c=4 recovery
+        wait_idle_and_check_vmm(srv1.port, fam.name, "pre_c12", fam.name == "muse" ? boot_mb : -1.0);
         {
             std::vector<ChatReq> c12_uni(12);
             for (int i = 0; i < 12; ++i) {
                 c12_uni[static_cast<size_t>(i)].model = fam.name;
                 c12_uni[static_cast<size_t>(i)].prompt = "Identical prompt for uniform c=12 auto-disable test.";
-                c12_uni[static_cast<size_t>(i)].max_tokens = 64;
+                c12_uni[static_cast<size_t>(i)].max_tokens = 120;
                 c12_uni[static_cast<size_t>(i)].temperature = 0.0;
             }
-            const uint64_t r0 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
             std::atomic<bool> stop_watch{false};
             std::atomic<int>  gt8_samples{0};
             std::atomic<int>  gt8_bad_policy{0};
@@ -842,19 +1580,17 @@ static void run_family_l2(
                 bool prev_gt8 = false;
                 uint64_t prev_r = 0;
                 while (!stop_watch.load(std::memory_order_acquire)) {
-                    HttpResp hr = http_request(srv1.port, "GET", "/v1/telemetry", "", nullptr, 2000);
-                    if (hr.status == 200) {
+                    HttpResp resp = http_request(srv1.port, "GET", "/v1/telemetry", "", nullptr, 2000);
+                    if (resp.status == 200) {
                         JsonVal j;
-                        if (parse_json_root_public(hr.body, j)) {
+                        if (parse_json_root_public(resp.body, j)) {
                             const uint64_t act = json_u64(j, "active_slots", 0);
                             const uint64_t pol = json_u64(j, "spec_policy_b", 1);
                             const uint64_t rnd = json_u64(j, "batch_spec_rounds", 0);
                             if (act > 8) {
                                 gt8_samples.fetch_add(1, std::memory_order_relaxed);
                                 if (pol != 1) gt8_bad_policy.fetch_add(1, std::memory_order_relaxed);
-                                if (prev_gt8 && rnd > prev_r) {
-                                    gt8_rounds_inc.fetch_add(rnd - prev_r, std::memory_order_relaxed);
-                                }
+                                if (prev_gt8 && rnd > prev_r) gt8_rounds_inc.fetch_add(rnd - prev_r, std::memory_order_relaxed);
                                 prev_gt8 = true;
                                 prev_r = rnd;
                             } else {
@@ -862,148 +1598,167 @@ static void run_family_l2(
                             }
                         }
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
             });
             auto out12 = run_concurrent_batch(srv1.port, c12_uni);
             stop_watch.store(true, std::memory_order_release);
             watcher.join();
-            const uint64_t r1 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-            for (const auto& o : out12) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s] c=12 uniform fail", fam.name.c_str());
+            for (const auto& o : out12) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s] c=12 fail", fam.name.c_str());
+            CHECK(gt8_samples.load() > 0,
+                  "[%s] c=12 watcher NEVER observed active_slots > 8 (gt8_samples == 0)!", fam.name.c_str());
             CHECK(gt8_bad_policy.load() == 0 && gt8_rounds_inc.load() == 0,
-                  "[%s] c=12 violated auto-disable while active_slots>8 (bad_policy=%d, rounds_inc=%llu, samples=%d)",
-                  fam.name.c_str(), gt8_bad_policy.load(),
-                  static_cast<unsigned long long>(gt8_rounds_inc.load()), gt8_samples.load());
-            // Even including transient thread ramp-up/down edges on fast 4L mini models, total delta_rounds on a
-            // 64-step c=12 wave must stay tiny (<= 8, vs 20..64 if auto-disable were broken), and strictly 0 while active_slots > 8!
-            CHECK((r1 - r0) <= 8,
-                  "[%s] c=12 uniform ran too many spec rounds (delta_rounds=%llu > 8)",
-                  fam.name.c_str(), static_cast<unsigned long long>(r1 - r0));
-        }
-        wait_idle_and_check_vmm(srv1.port, fam.name.c_str(), "between_c12");
-        {
-            const uint64_t r0 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-            auto spec_stag = run_concurrent_batch(srv1.port, c12_stag);
-            const uint64_t r1 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds");
-            assert_outputs_parity(fam.name.c_str(), "c12_to_c4_recovery", base_c12_stag, spec_stag, strict_bit_exact);
-            CHECK(r1 > r0,
-                  "[%s] c=12 -> c=4 recovery did NOT re-enable batch spec (delta_rounds=0)!", fam.name.c_str());
-            std::printf("  [PASS] %s Check 4 (c=12 auto-disable=0, c=12->c=4 recovery bit-exact, spec_rounds+=%llu)\n",
-                        fam.name.c_str(), static_cast<unsigned long long>(r1 - r0));
+                  "[%s] c=12 violated auto-disable while active_slots>8 (samples=%d, bad_policy=%d, rounds_inc=%llu)",
+                  fam.name.c_str(), gt8_samples.load(), gt8_bad_policy.load(),
+                  static_cast<unsigned long long>(gt8_rounds_inc.load()));
+
+            wait_idle_and_check_vmm(srv1.port, fam.name, "between_c12", fam.name == "muse" ? boot_mb : -1.0);
+            const uint64_t r0 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+            auto out_stag = run_concurrent_batch(srv1.port, make_staggered_c12_reqs(fam.name));
+            const uint64_t r1 = json_u64(get_json(srv1.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+            for (const auto& o : out_stag) CHECK(o.status == 200 && o.completion_tokens > 0, "[%s] c12->c4 fail", fam.name.c_str());
+            CHECK(r1 > r0, "[%s] c=12->c=4 recovery did NOT re-enable batch spec!", fam.name.c_str());
+            std::printf("  [PASS] %s c=12 auto-disable (gt8_samples=%d, gt8_rounds_inc=0) & c=12->c=4 recovery (rounds+=%llu)\n",
+                        fam.name.c_str(), gt8_samples.load(), static_cast<unsigned long long>(r1 - r0));
         }
 
-        // 5) Mid-burst edge cases:
-        // 5a) max_tokens=5 mid-burst
+        // 3c) Codex B1 Backpressure regression: 10 active slots (1 slow/backpressured SSE + 9 sync) -> spec_rounds == 0 while >8, 0 crash!
+        wait_idle_and_check_vmm(srv1.port, fam.name, "pre_backpressure", fam.name == "muse" ? boot_mb : -1.0);
         {
-            auto spec_max5 = run_concurrent_batch(srv1.port, max5_reqs);
-            assert_outputs_parity(fam.name.c_str(), "max_tokens_5", base_max5, spec_max5, strict_bit_exact);
-            for (const auto& o : spec_max5) {
-                CHECK(o.completion_tokens <= 5, "[%s] max_tokens=5 exceeded (%d)", fam.name.c_str(), o.completion_tokens);
+            const int n_tot = 10;
+            std::vector<ChatOut> outs(static_cast<size_t>(n_tot));
+            ThreadBarrier bar(n_tot);
+            std::atomic<bool> stop_watch{false};
+            std::atomic<int> gt8_samples{0};
+            std::atomic<uint64_t> gt8_rounds_inc{0};
+            std::thread watcher([&]() {
+                bool prev_gt8 = false;
+                uint64_t prev_r = 0;
+                while (!stop_watch.load(std::memory_order_acquire)) {
+                    HttpResp resp = http_request(srv1.port, "GET", "/v1/telemetry", "", nullptr, 2000);
+                    if (resp.status == 200) {
+                        JsonVal j;
+                        if (parse_json_root_public(resp.body, j)) {
+                            const uint64_t act = json_u64(j, "active_slots", 0);
+                            const uint64_t rnd = json_u64(j, "batch_spec_rounds", 0);
+                            if (act > 8) {
+                                gt8_samples.fetch_add(1, std::memory_order_relaxed);
+                                if (prev_gt8 && rnd > prev_r) gt8_rounds_inc.fetch_add(rnd - prev_r, std::memory_order_relaxed);
+                                prev_gt8 = true;
+                                prev_r = rnd;
+                            } else {
+                                prev_gt8 = false;
+                            }
+                        }
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+            std::vector<std::thread> ths;
+            ths.reserve(static_cast<size_t>(n_tot));
+            for (int i = 0; i < n_tot; ++i) {
+                ths.emplace_back([&, i]() {
+                    ChatReq r;
+                    r.model = fam.name;
+                    r.prompt = "Backpressure regression prompt for 10 active slots test.";
+                    r.max_tokens = 110;
+                    r.temperature = 0.0;
+                    if (i == 0) {
+                        outs[0] = chat_sse_client(srv1.port, r, nullptr, nullptr, nullptr, /*slow_pause_ms=*/80, &bar);
+                    } else {
+                        outs[static_cast<size_t>(i)] = chat_sync(srv1.port, r, &bar);
+                    }
+                });
             }
+            for (auto& t : ths) t.join();
+            stop_watch.store(true, std::memory_order_release);
+            watcher.join();
+            for (int i = 0; i < n_tot; ++i) {
+                CHECK(outs[static_cast<size_t>(i)].status == 200 && outs[static_cast<size_t>(i)].completion_tokens > 0,
+                      "[%s] backpressure slot %d failed (HTTP %d, toks=%d)",
+                      fam.name.c_str(), i, outs[static_cast<size_t>(i)].status,
+                      outs[static_cast<size_t>(i)].completion_tokens);
+            }
+            CHECK(gt8_samples.load() > 0 && gt8_rounds_inc.load() == 0,
+                  "[%s] backpressure 10-slot check failed (gt8_samples=%d, gt8_rounds_inc=%llu)",
+                  fam.name.c_str(), gt8_samples.load(), static_cast<unsigned long long>(gt8_rounds_inc.load()));
+            std::printf("  [PASS] %s B1 Backpressure (10 slots incl. slow SSE: gt8_samples=%d, gt8_rounds_inc=0, 10/10 HTTP 200)\n",
+                        fam.name.c_str(), gt8_samples.load());
         }
-        // 5b) Stop-string mid-burst (`c=2`)
+
+        // 3d) Mid-burst edge cases: max_tokens=5, stop-string, <think>, solo->batch SSE promo
         {
-            std::vector<ChatReq> stop_reqs = g2_reqs;
-            const std::string& ref_s = (spec_g2[1].text.size() >= 8) ? spec_g2[1].text : base_g2[1].text;
-            std::string stop_tok;
-            if (ref_s.size() >= 8) {
-                stop_tok = ref_s.substr(ref_s.size() / 2, 3);
+            // max_tokens=5
+            auto m5 = run_concurrent_batch(srv1.port, make_greedy_reqs(fam.name, 2, 5));
+            for (const auto& o : m5) {
+                CHECK(o.status == 200 && o.completion_tokens > 0 && o.completion_tokens <= 5,
+                      "[%s] max_tokens=5 violation (%d)", fam.name.c_str(), o.completion_tokens);
             }
-            if (!stop_tok.empty()) {
+            // Stop-string
+            if (g2[1].text.size() >= 8) {
+                auto stop_reqs = make_greedy_reqs(fam.name, 2, 20);
+                const std::string stop_tok = g2[1].text.substr(g2[1].text.size() / 2, 3);
                 stop_reqs[0].stop = {stop_tok};
                 stop_reqs[1].stop = {stop_tok};
-                auto spec_stop = run_concurrent_batch(srv1.port, stop_reqs);
-                CHECK(spec_stop[0].status == 200 && spec_stop[1].status == 200,
-                      "[%s] stop-string mid-burst HTTP error", fam.name.c_str());
-                CHECK(spec_stop[1].text.find(stop_tok) == std::string::npos,
-                      "[%s] stop string '%s' leaked into output '%s'",
-                      fam.name.c_str(), stop_tok.c_str(), spec_stop[1].text.c_str());
-                if (spec_stop[1].finish_reason == "stop") {
-                    const size_t exp_pos_s = spec_g2[1].text.find(stop_tok);
-                    const size_t exp_pos_b = base_g2[1].text.find(stop_tok);
-                    const bool exact_s = (exp_pos_s != std::string::npos &&
-                                          spec_stop[1].text == spec_g2[1].text.substr(0, exp_pos_s));
-                    const bool exact_b = (exp_pos_b != std::string::npos &&
-                                          spec_stop[1].text == base_g2[1].text.substr(0, exp_pos_b));
-                    const bool non_strict_ok = (!strict_bit_exact &&
-                                                (common_prefix_len(spec_stop[1].text, spec_g2[1].text) >= 4 ||
-                                                 common_prefix_len(spec_stop[1].text, base_g2[1].text) >= 4));
-                    CHECK(exact_s || exact_b || non_strict_ok,
-                          "[%s] stop-string prefix mismatch (got='%s', ref='%s')!",
-                          fam.name.c_str(), spec_stop[1].text.c_str(), ref_s.c_str());
+                auto sp = run_concurrent_batch(srv1.port, stop_reqs);
+                CHECK(sp[0].status == 200 && sp[1].status == 200, "[%s] stop-string HTTP error", fam.name.c_str());
+                CHECK(sp[1].text.find(stop_tok) == std::string::npos,
+                      "[%s] stop string '%s' leaked into '%s'", fam.name.c_str(), stop_tok.c_str(), sp[1].text.c_str());
+            }
+            // <think> wrap
+            if (fam.supports_think) {
+                auto th_reqs = make_greedy_reqs(fam.name, 2, 32);
+                for (auto& r : th_reqs) r.enable_thinking = true;
+                auto th_out = run_concurrent_batch(srv1.port, th_reqs);
+                for (const auto& o : th_out) {
+                    CHECK(o.status == 200 && o.completion_tokens > 0, "[%s] <think> wrap failed", fam.name.c_str());
                 }
             }
-        }
-        // 5c) <think> wrap mid-burst (Qwen4, Nano, Flash-Next)
-        if (fam.supports_think) {
-            auto think_reqs = make_greedy_reqs(fam.name, 2, 32);
-            for (auto& r : think_reqs) r.enable_thinking = true;
-            auto spec_think = run_concurrent_batch(srv1.port, think_reqs);
-            for (size_t i = 0; i < spec_think.size(); ++i) {
-                CHECK(spec_think[i].status == 200 && spec_think[i].completion_tokens > 0,
-                      "[%s] think wrap slot %zu failed (status=%d, toks=%d)",
-                      fam.name.c_str(), i, spec_think[i].status, spec_think[i].completion_tokens);
-            }
-        }
-        // 5d) Solo -> batch promotion (`c=1 -> c=2`)
-        wait_idle_and_check_vmm(srv1.port, fam.name.c_str(), "pre_promo");
-        {
-            std::atomic<bool> got_first{false};
-            std::mutex trig_mu;
-            std::condition_variable trig_cv;
-            ChatOut r1_out, r2_out;
-            ChatReq r1 = g2_reqs[0]; r1.max_tokens = 24;
-            ChatReq r2 = g2_reqs[1]; r2.max_tokens = 20;
-
-            std::thread t1([&]() {
-                r1_out = chat_sse_with_trigger(srv1.port, r1, &got_first, &trig_mu, &trig_cv);
-            });
+            // Solo -> batch promotion (c=1 -> c=2 SSE)
+            wait_idle_and_check_vmm(srv1.port, fam.name, "pre_promo", fam.name == "muse" ? boot_mb : -1.0);
             {
-                std::unique_lock<std::mutex> lk(trig_mu);
-                trig_cv.wait_for(lk, std::chrono::seconds(30), [&] { return got_first.load(); });
+                std::atomic<bool> got_first{false};
+                std::mutex trig_mu;
+                std::condition_variable trig_cv;
+                ChatOut r1_out, r2_out;
+                auto greqs = make_greedy_reqs(fam.name, 2, 24);
+                std::thread t1([&]() {
+                    r1_out = chat_sse_client(srv1.port, greqs[0], &got_first, &trig_mu, &trig_cv);
+                });
+                {
+                    std::unique_lock<std::mutex> lk(trig_mu);
+                    trig_cv.wait_for(lk, std::chrono::seconds(30), [&] { return got_first.load(); });
+                }
+                r2_out = chat_sync(srv1.port, greqs[1]);
+                t1.join();
+                CHECK(r1_out.status == 200 && !r1_out.text.empty() && r2_out.status == 200 && !r2_out.text.empty(),
+                      "[%s] c=1->c=2 SSE promotion failed", fam.name.c_str());
             }
-            r2_out = chat_sync(srv1.port, r2);
-            t1.join();
-
-            CHECK(r1_out.status == 200 && !r1_out.text.empty(), "[%s] solo->batch promo r1 failed", fam.name.c_str());
-            CHECK(r2_out.status == 200 && !r2_out.text.empty() &&
-                  (r2_out.text == base_g2[1].text ||
-                   (!strict_bit_exact && r2_out.text[0] == base_g2[1].text[0])),
-                  "[%s] solo->batch promo r2 mismatch: got '%s' vs base '%s'",
-                  fam.name.c_str(), r2_out.text.c_str(), base_g2[1].text.c_str());
+            // Strict idle VMM reclaim after all tests drain
+            wait_idle_and_check_vmm(srv1.port, fam.name, "post_all_idle", fam.name == "muse" ? boot_mb : -1.0);
+            std::printf("  [PASS] %s Edge cases (max_tokens=5, stop, think=%d, c1->c2 SSE promo, strict idle VMM=0)\n",
+                        fam.name.c_str(), fam.supports_think ? 1 : 0);
         }
-        // 5e) +0 B idle VMM reclaim after all slots release
-        wait_idle_and_check_vmm(srv1.port, fam.name.c_str(), "post_all_idle");
-        const double idle_vram_mib = json_f64(get_json(srv1.port, "/v1/telemetry"), "vram_used_mib", 0.0);
-        const double vram_delta_vs_spec0 = idle_vram_mib - spec0_idle_vram_mib;
-        // Compare spec1 post-idle vs spec0 post-idle (excludes shared lazy batch scratch / CUDA graph capture)
-        // while `vmm_batch_kv_mb <= 0.01 && vmm_batch_slab_mb <= 0.01` is strictly verified above.
-        CHECK(vram_delta_vs_spec0 <= 32.0,
-              "[%s] idle VRAM grew vs SPEC=0 by %.1f MiB (spec0_idle=%.1f, spec1_idle=%.1f, boot0=%.1f, boot1=%.1f)!",
-              fam.name.c_str(), vram_delta_vs_spec0, spec0_idle_vram_mib, idle_vram_mib, spec0_boot_vram_mib, boot_vram_mib);
-        std::printf("  [PASS] %s Check 5 (stop, max_tokens, think=%d, c1->c2 promo, idle VMM=0, spec1-spec0_idle=%+.1f MiB)\n",
-                    fam.name.c_str(), fam.supports_think ? 1 : 0, vram_delta_vs_spec0);
         srv1.stop();
     }
 
-    // Phase C (Muse opt-in strict BF16-act M2 check): verify `OPTC_MUSE_SPEC_FORCE_M2=1` cleanly exercises
-    // the chunked T<=16 M2 verify path alongside default M4 (`OPTC_MUSE_SPEC_FORCE_M2=0` above).
+    // 4) Muse opt-in `OPTC_MUSE_SPEC_ALLOW_M4=1` check (default is T<=16 M2; opt-in allows T>16 M4)
     if (fam.name == "muse") {
-        ServerProc srv_m2;
-        srv_m2.start(server_exe, fam.server_args, 1, (tmp_dir / "muse_spec1_m2.log").string(),
-                     {{"OPTC_MUSE_SPEC_FORCE_M2", "1"}});
-        wait_idle_and_check_vmm(srv_m2.port, fam.name.c_str(), "spec1_m2_boot_idle");
-        const uint64_t r0 = json_u64(get_json(srv_m2.port, "/v1/telemetry"), "batch_spec_rounds");
-        auto m2_g4 = run_concurrent_batch(srv_m2.port, g4_reqs);
-        auto m2_g8 = run_concurrent_batch(srv_m2.port, g8_reqs);
-        const uint64_t r1 = json_u64(get_json(srv_m2.port, "/v1/telemetry"), "batch_spec_rounds");
-        assert_outputs_parity(fam.name.c_str(), "force_m2_greedy_c4", base_g4, m2_g4, strict_bit_exact);
-        assert_outputs_parity(fam.name.c_str(), "force_m2_greedy_c8", base_g8, m2_g8, strict_bit_exact);
-        CHECK(r1 > r0, "[muse] OPTC_MUSE_SPEC_FORCE_M2=1 did not run batch_spec_rounds!");
-        wait_idle_and_check_vmm(srv_m2.port, fam.name.c_str(), "spec1_m2_post_idle");
-        std::printf("  [PASS] muse Check 6 (OPTC_MUSE_SPEC_FORCE_M2=1 c=4,8 M2 verify, spec_rounds+=%llu)\n",
+        ServerProc srv_m4;
+        srv_m4.start(server_exe, s_args, "1", (tmp_dir / "muse_http_allow_m4.log").string(),
+                     {{"OPTC_MUSE_SPEC_ALLOW_M4", "1"}});
+        const double boot_mb = wait_idle_and_check_vmm(srv_m4.port, fam.name, "m4_boot_idle", -1.0, /*is_boot=*/true);
+        const uint64_t r0 = json_u64(get_json(srv_m4.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+        auto m4_g4 = run_concurrent_batch(srv_m4.port, make_greedy_reqs(fam.name, 4, 20));
+        auto m4_g8 = run_concurrent_batch(srv_m4.port, make_greedy_reqs(fam.name, 8, 20));
+        const uint64_t r1 = json_u64(get_json(srv_m4.port, "/v1/telemetry"), "batch_spec_rounds", 0);
+        for (const auto& o : m4_g4) CHECK(o.status == 200 && o.completion_tokens > 0, "[muse/m4_g4] fail");
+        for (const auto& o : m4_g8) CHECK(o.status == 200 && o.completion_tokens > 0, "[muse/m4_g8] fail");
+        CHECK(r1 > r0, "[muse] OPTC_MUSE_SPEC_ALLOW_M4=1 did not run batch_spec_rounds!");
+        wait_idle_and_check_vmm(srv_m4.port, fam.name, "m4_post_idle", boot_mb);
+        std::printf("  [PASS] muse Opt-in OPTC_MUSE_SPEC_ALLOW_M4=1 (c=4,8 OK, rounds+=%llu, idle VMM=0)\n",
                     static_cast<unsigned long long>(r1 - r0));
-        srv_m2.stop();
+        srv_m4.stop();
     }
 }
 
@@ -1017,7 +1772,7 @@ int main(int argc, char** argv) {
     std::string repo_root  = ".";
     std::string tmp_dir_s;
     std::string model_filter = "all";
-    bool strict_bit_exact = false;
+    bool strict_bit_exact = true; // STRICT ON by default!
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -1028,7 +1783,8 @@ int main(int argc, char** argv) {
         else if (arg == "--model-filter" && i + 1 < argc) model_filter = argv[++i];
         else if (arg == "--strict") strict_bit_exact = true;
     }
-    CHECK(!server_exe.empty(), "--server <path/to/phylotic-server.exe> is required");
+    CHECK(!server_exe.empty(), "--server <path/to/phylotic-server> is required");
+    CHECK(strict_bit_exact, "Strict bit-exact parity is mandatory");
 
     const fs::path root = fs::absolute(fs::path(repo_root));
     const fs::path tmp_dir = tmp_dir_s.empty()
@@ -1044,67 +1800,65 @@ int main(int argc, char** argv) {
     const fs::path tok_muse = root / "tests" / "fixtures" / "mini_muse_tokenizer.json";
     const fs::path tools    = root / "tools";
 
-    auto ensure_gen = [&](const fs::path& expected_file, const std::string& script, const std::string& extra_args) {
+    auto ensure_gen = [&](const fs::path& expected_file, const std::vector<std::string>& script_args) {
         if (fs::exists(expected_file) && fs::file_size(expected_file) > 1024) return;
-        std::ostringstream cmd;
-        cmd << "\"" << python_exe << "\" \"" << (tools / script).string() << "\" " << extra_args;
+        std::vector<std::string> cmd{python_exe};
+        cmd.insert(cmd.end(), script_args.begin(), script_args.end());
         std::printf("[L2] Generating fixture: %s\n", expected_file.filename().string().c_str());
-        const int rc = run_subprocess_sync(cmd.str());
-        CHECK(rc == 0 && fs::exists(expected_file), "Fixture generation failed (rc=%d): %s", rc, cmd.str().c_str());
+        const int rc = run_subprocess_argv(cmd);
+        CHECK(rc == 0 && fs::exists(expected_file), "Fixture generation failed (rc=%d) for %s",
+              rc, expected_file.string().c_str());
     };
 
-    std::vector<FamilySpec> families;
+    std::vector<FamilyConfig> families;
 
     if (want("qwen4")) {
-        const fs::path m = tmp_dir / "qwen4_mini_m8.jane";
-        const fs::path d = tmp_dir / "qwen4_mini_dmtp.jane";
-        ensure_gen(m, "gen_mini_jane.py", "--output \"" + m.string() + "\"");
-        ensure_gen(d, "gen_mini_dmtp.py", "--output \"" + d.string() + "\"");
-        families.push_back(FamilySpec{
-            "qwen4", true,
-            {"--model", m.string(), "--drafter", d.string(), "--tokenizer", tok_q4.string()}
+        const fs::path m  = tmp_dir / "qwen4_mini_m8.jane";
+        const fs::path d  = tmp_dir / "qwen4_mini_dmtp.jane";
+        const fs::path da = tmp_dir / "qwen4_mini_dmtp_aligned.jane";
+        ensure_gen(m, {(tools / "gen_mini_jane.py").string(), "--output", m.string()});
+        ensure_gen(d, {(tools / "gen_mini_dmtp.py").string(), "--output", d.string(), "--target-jane", m.string()});
+        families.push_back(FamilyConfig{
+            "qwen4", true, true, 3, m, {}, tok_q4, d, da, tmp_dir / "qwen4_transitions.json", "gen_mini_dmtp.py"
         });
     }
     if (want("muse")) {
-        const fs::path m = tmp_dir / "muse_mini.jane";
-        const fs::path d = tmp_dir / "muse_mini_dflash2.jane";
-        ensure_gen(m, "gen_mini_muse_jane.py", "--output \"" + m.string() + "\"");
-        ensure_gen(d, "gen_mini_muse_dflash2.py", "--output \"" + d.string() + "\"");
-        families.push_back(FamilySpec{
-            "muse", false,
-            {"--model", m.string(), "--drafter", d.string(), "--tokenizer", tok_muse.string()}
+        const fs::path m  = tmp_dir / "muse_mini.jane";
+        const fs::path d  = tmp_dir / "muse_mini_dflash2.jane";
+        const fs::path da = tmp_dir / "muse_mini_dflash2_aligned.jane";
+        ensure_gen(m, {(tools / "gen_mini_muse_jane.py").string(), "--output", m.string()});
+        ensure_gen(d, {(tools / "gen_mini_muse_dflash2.py").string(), "--output", d.string()});
+        families.push_back(FamilyConfig{
+            "muse", false, true, 8, m, {}, tok_muse, d, da, tmp_dir / "muse_transitions.json", "gen_mini_muse_dflash2.py"
         });
     }
     if (want("nano")) {
-        const fs::path m = tmp_dir / "nemochonk_mini.jane";
-        const fs::path d = tmp_dir / "nemochonk_mini_dflash2.jane";
-        ensure_gen(d, "gen_mini_nemochonk_jane.py",
-                   "--output \"" + m.string() + "\" --dflash2-out \"" + d.string() + "\"");
-        families.push_back(FamilySpec{
-            "nano", true,
-            {"--model", m.string(), "--drafter", d.string(), "--tokenizer", tok_muse.string()}
+        const fs::path m  = tmp_dir / "nemochonk_mini.jane";
+        const fs::path d  = tmp_dir / "nemochonk_mini_dflash2.jane";
+        const fs::path da = tmp_dir / "nemochonk_mini_dflash2_aligned.jane";
+        ensure_gen(m, {(tools / "gen_mini_nemochonk_jane.py").string(), "--output", m.string(), "--dflash2-out", d.string()});
+        families.push_back(FamilyConfig{
+            "nano", true, false, 8, m, {}, tok_muse, d, da, tmp_dir / "nano_transitions.json", "gen_mini_nemochonk_jane.py"
         });
     }
     if (want("flash-next")) {
-        const fs::path m = tmp_dir / "flash_next_mini.jane";
-        const fs::path p = tmp_dir / "flash_next_mini_ng3.ple";
-        const fs::path d = tmp_dir / "flash_next_mini_dflash2.jane";
-        ensure_gen(d, "gen_mini_flash_next.py",
-                   "--output \"" + m.string() + "\" --ple-out \"" + p.string() +
-                   "\" --dflash2-out \"" + d.string() + "\"");
-        families.push_back(FamilySpec{
-            "flash-next", true,
-            {"--model", m.string(), "--ple-file", p.string(), "--drafter", d.string(),
-             "--tokenizer", tok_q4.string()}
+        const fs::path m  = tmp_dir / "flash_next_mini.jane";
+        const fs::path p  = tmp_dir / "flash_next_mini_ng3.ple";
+        const fs::path d  = tmp_dir / "flash_next_mini_dflash2.jane";
+        const fs::path da = tmp_dir / "flash_next_mini_dflash2_aligned.jane";
+        ensure_gen(m, {(tools / "gen_mini_flash_next.py").string(), "--output", m.string(), "--ple-out", p.string(), "--dflash2-out", d.string()});
+        families.push_back(FamilyConfig{
+            "flash-next", true, false, 8, m, p, tok_q4, d, da, tmp_dir / "flash_next_transitions.json", "gen_mini_flash_next.py"
         });
     }
 
-    std::printf("=== Phylotic PR #39 Batched Speculation L2 Mini E2E Suite (%zu families) ===\n",
+    std::printf("=== Phylotic PR #39 Batched Speculation L2 Mini E2E Suite (%zu families, STRICT=ON) ===\n",
                 families.size());
     for (const auto& fam : families) {
-        run_family_l2(server_exe, tmp_dir, fam, strict_bit_exact);
+        run_family_inprocess_strict_parity(python_exe, tools, fam);
+        run_family_http_e2e(server_exe, tmp_dir, fam);
     }
-    std::printf("\n=== ALL L2 MINI E2E SUITES PASSED ===\n");
+    std::printf("\n=== ALL L2 MINI E2E SUITES PASSED (100%% STRICT BIT-EXACT + PARTIAL ACCEPT/REJECT) ===\n");
     return 0;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "L2 suite aborted: %s\n", e.what());

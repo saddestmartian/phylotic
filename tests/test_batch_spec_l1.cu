@@ -140,6 +140,22 @@ inline float max_abs_bf16(const std::vector<__nv_bfloat16>& a, const std::vector
     return m;
 }
 
+inline float max_abs_fp16(const std::vector<__half>& a, const std::vector<__half>& b, int& nan_cnt) {
+    CHECK(a.size() == b.size(), "fp16 size mismatch %zu vs %zu", a.size(), b.size());
+    float m = 0.0f;
+    nan_cnt = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const float fa = __half2float(a[i]);
+        const float fb_v = __half2float(b[i]);
+        if (!std::isfinite(fa) || !std::isfinite(fb_v)) {
+            ++nan_cnt;
+            continue;
+        }
+        m = (std::max)(m, std::fabs(fa - fb_v));
+    }
+    return m;
+}
+
 inline size_t count_diff_bytes(const void* a, const void* b, size_t nbytes) {
     const auto* pa = static_cast<const uint8_t*>(a);
     const auto* pb = static_cast<const uint8_t*>(b);
@@ -273,9 +289,20 @@ static void run_qwen4_gdn_spec_case(int n_seqs, uint32_t& rng) {
         d_slots.ptr, d_row_start.ptr, d_commit.ptr, T, n_seqs, kNGdn, kHk, kHv, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    // 3) Reference: sequential T=1 decode for exact a_i steps per slot on slab_ref
+    // 3) Reference: sequential T=1 decode for ALL T verify rows on `slab_ref_ro` (capturing `Y_ref`)
+    //    and exact `a_i` steps per slot on `slab_ref` (post-commit state).
+    DevBuf<uint8_t> slab_ref_ro_mem(8 * slot_bytes);
+    slab_ref_ro_mem.upload(h_init);
+    std::vector<void*> h_ptrs_ref_ro(8);
+    for (int sl = 0; sl < 8; ++sl) h_ptrs_ref_ro[sl] = slab_ref_ro_mem.ptr + sl * slot_bytes;
+    DevBuf<void*> d_ptrs_ref_ro(8);
+    d_ptrs_ref_ro.upload(h_ptrs_ref_ro);
+    qb::Qwen4BatchStateSlabDesc slab_ref_ro = slab_spec;
+    slab_ref_ro.d_slot_ptrs = d_ptrs_ref_ro.ptr;
+
     DevBuf<__nv_bfloat16> d_qkvz_1(kCqkv + kCv), d_Q1(kHk * kD), d_K1(kHk * kD),
-                          d_V1(kHv * kD), d_Z1(kHv * kD), d_Y1(kHv * kD);
+                          d_V1(kHv * kD), d_Z1(kHv * kD), d_Y1(kHv * kD),
+                          d_Y_ref(kNGdn * T * kHv * kD);
     DevBuf<float> d_dec1(kHv), d_beta1(kHv);
     DevBuf<int32_t> d_slot1(1);
 
@@ -285,7 +312,7 @@ static void run_qwen4_gdn_spec_case(int n_seqs, uint32_t& rng) {
         for (int s = 0; s < n_seqs; ++s) {
             std::vector<int32_t> one_slot{h_slots[s]};
             d_slot1.upload(one_slot);
-            for (int j = 0; j < h_commit[s]; ++j) {
+            for (int j = 0; j < h_lens[s]; ++j) {
                 const int r = h_row_start[s] + j;
                 CHECK_CUDA(cudaMemcpy(
                     d_qkvz_1.ptr,
@@ -297,17 +324,33 @@ static void run_qwen4_gdn_spec_case(int n_seqs, uint32_t& rng) {
                 CHECK_CUDA(cudaMemcpy(
                     d_beta1.ptr, d_beta.ptr + (static_cast<size_t>(g) * T + r) * kHv,
                     kHv * sizeof(float), cudaMemcpyDeviceToDevice));
+                // Full verify-horizon reference output (all T rows including rejected tail)
                 qb::launch_qwen4_batch_gdn_conv_silu_l2norm_decode(
-                    d_qkvz_1.ptr, slab_ref, g, cw_g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                    d_qkvz_1.ptr, slab_ref_ro, g, cw_g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
                     d_slot1.ptr, 1, kHk, kHv, 1e-6f, nullptr);
                 qb::launch_qwen4_batch_gdn_decode_step(
-                    slab_ref, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
-                    d_dec1.ptr, d_beta1.ptr, gam_g, d_Y1.ptr,
+                    slab_ref_ro, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                    d_dec1.ptr, d_beta1.ptr, gam_g, d_Y_ref.ptr + (static_cast<size_t>(g) * T + r) * kHv * kD,
                     d_slot1.ptr, 1, kHk, kHv, true, false, 1e-6f, nullptr);
+                // Selective commit reference state (exact a_i steps)
+                if (j < h_commit[s]) {
+                    qb::launch_qwen4_batch_gdn_conv_silu_l2norm_decode(
+                        d_qkvz_1.ptr, slab_ref, g, cw_g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                        d_slot1.ptr, 1, kHk, kHv, 1e-6f, nullptr);
+                    qb::launch_qwen4_batch_gdn_decode_step(
+                        slab_ref, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                        d_dec1.ptr, d_beta1.ptr, gam_g, d_Y1.ptr,
+                        d_slot1.ptr, 1, kHk, kHv, true, false, 1e-6f, nullptr);
+                }
             }
         }
     }
     CHECK_CUDA(cudaDeviceSynchronize());
+
+    int y_nan = 0;
+    const float y_max_abs = max_abs_bf16(d_Y_spec.download(), d_Y_ref.download(), y_nan);
+    constexpr float kYTol = 2e-2f;
+    constexpr float kSTol = 1e-4f;
 
     const auto got_slab = slab_spec_mem.download();
     const auto ref_slab = slab_ref_mem.download();
@@ -327,9 +370,12 @@ static void run_qwen4_gdn_spec_case(int n_seqs, uint32_t& rng) {
                                                 static_cast<size_t>(kCqkv) * 3ULL * sizeof(__nv_bfloat16));
         }
     }
-    std::printf("  [PASS] Suite 1 (Qwen4 GDN c=%d): ro_diffs=0, S_max_abs=%.2e, conv_diff_bytes=%zu\n",
-                n_seqs, max_s_diff, conv_diff_bytes);
-    CHECK(max_s_diff < 1e-4f && conv_diff_bytes == 0,
+    std::printf("  [PASS] Suite 1 (Qwen4 GDN c=%d): ro_diffs=0, Y_verify_max_abs=%.2e (tol=%.1e, nan=%d), "
+                "S_max_abs=%.2e (tol=%.1e), conv_diff_bytes=%zu (tol=0)\n",
+                n_seqs, y_max_abs, kYTol, y_nan, max_s_diff, kSTol, conv_diff_bytes);
+    CHECK(y_nan == 0 && y_max_abs <= kYTol,
+          "Qwen4 GDN c=%d read-only verify Y mismatch: Y=%.3e (tol=%.1e) nan=%d", n_seqs, y_max_abs, kYTol, y_nan);
+    CHECK(max_s_diff < kSTol && conv_diff_bytes == 0,
           "Qwen4 GDN c=%d commit mismatch: S=%.3e conv_diff=%zu", n_seqs, max_s_diff, conv_diff_bytes);
     (void)kMaxK;
 }
@@ -463,8 +509,18 @@ static void run_nano_gdp_spec_case(int n_seqs, uint32_t& rng) {
         slab_spec, cache, d_slots.ptr, d_off.ptr, d_commit.ptr, n_seqs, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    // Reference sequential T=1 decode
-    DevBuf<__half> d_qkv1(kDtot), d_z1(kH * kDv), d_b1(kH * kP), d_a1(kH), d_out1(kH * kDv);
+    // Reference sequential T=1 decode: full verify horizon on `slab_ref_ro` (`d_out_ref`) + exact `a_i` on `slab_ref`
+    DevBuf<uint8_t> slab_ref_ro_mem(8 * slot_bytes);
+    slab_ref_ro_mem.upload(h_init);
+    std::vector<void*> h_ptrs_ref_ro(8);
+    for (int sl = 0; sl < 8; ++sl) h_ptrs_ref_ro[sl] = slab_ref_ro_mem.ptr + sl * slot_bytes;
+    DevBuf<void*> d_ptrs_ref_ro(8);
+    d_ptrs_ref_ro.upload(h_ptrs_ref_ro);
+    nb::NemoBatchStateSlabDesc slab_ref_ro = slab_spec;
+    slab_ref_ro.d_slot_ptrs = d_ptrs_ref_ro.ptr;
+
+    DevBuf<__half> d_qkv1(kDtot), d_z1(kH * kDv), d_b1(kH * kP), d_a1(kH), d_out1(kH * kDv),
+                   d_out_ref(kNGdp * T * kH * kDv);
     DevBuf<float> d_q1(kDq), d_k1(kDkT), d_v1(kDvT);
     DevBuf<int32_t> d_slot1(1);
 
@@ -472,7 +528,7 @@ static void run_nano_gdp_spec_case(int n_seqs, uint32_t& rng) {
         for (int s = 0; s < n_seqs; ++s) {
             std::vector<int32_t> one{h_slots[s]};
             d_slot1.upload(one);
-            for (int j = 0; j < h_commit[s]; ++j) {
+            for (int j = 0; j < h_lens[s]; ++j) {
                 const int r = h_off[s] + j;
                 CHECK_CUDA(cudaMemcpy(d_qkv1.ptr, d_qkv.ptr + (static_cast<size_t>(g) * T + r) * kDtot,
                                       kDtot * sizeof(__half), cudaMemcpyDeviceToDevice));
@@ -482,17 +538,34 @@ static void run_nano_gdp_spec_case(int n_seqs, uint32_t& rng) {
                                       kH * kP * sizeof(__half), cudaMemcpyDeviceToDevice));
                 CHECK_CUDA(cudaMemcpy(d_a1.ptr, d_a.ptr + (static_cast<size_t>(g) * T + r) * kH,
                                       kH * sizeof(__half), cudaMemcpyDeviceToDevice));
+                // Full verify-horizon reference output (all T rows including rejected tail)
                 nb::launch_nemo_batch_gdp_conv1d_silu_decode(
                     d_qkv1.ptr, nullptr, nullptr, d_cw.ptr + static_cast<size_t>(g) * kDtot * 4, nullptr,
-                    slab_ref, g, d_slot1.ptr, d_q1.ptr, d_k1.ptr, d_v1.ptr, 1, kDq, kDkT, kDvT, nullptr);
+                    slab_ref_ro, g, d_slot1.ptr, d_q1.ptr, d_k1.ptr, d_v1.ptr, 1, kDq, kDkT, kDvT, nullptr);
                 nb::launch_nemo_batch_gdp_decode_fused(
                     d_q1.ptr, d_k1.ptr, d_v1.ptr, d_z1.ptr, d_b1.ptr, d_a1.ptr,
                     d_Alog.ptr + g * kH, d_dt.ptr + g * kH, d_onw.ptr + g * kH * kDv,
-                    slab_ref, g, d_slot1.ptr, d_out1.ptr, 1, kH, 1e-5f, false, 0.0f, nullptr);
+                    slab_ref_ro, g, d_slot1.ptr, d_out_ref.ptr + (static_cast<size_t>(g) * T + r) * kH * kDv,
+                    1, kH, 1e-5f, false, 0.0f, nullptr);
+                // Selective commit reference state (exact a_i steps)
+                if (j < h_commit[s]) {
+                    nb::launch_nemo_batch_gdp_conv1d_silu_decode(
+                        d_qkv1.ptr, nullptr, nullptr, d_cw.ptr + static_cast<size_t>(g) * kDtot * 4, nullptr,
+                        slab_ref, g, d_slot1.ptr, d_q1.ptr, d_k1.ptr, d_v1.ptr, 1, kDq, kDkT, kDvT, nullptr);
+                    nb::launch_nemo_batch_gdp_decode_fused(
+                        d_q1.ptr, d_k1.ptr, d_v1.ptr, d_z1.ptr, d_b1.ptr, d_a1.ptr,
+                        d_Alog.ptr + g * kH, d_dt.ptr + g * kH, d_onw.ptr + g * kH * kDv,
+                        slab_ref, g, d_slot1.ptr, d_out1.ptr, 1, kH, 1e-5f, false, 0.0f, nullptr);
+                }
             }
         }
     }
     CHECK_CUDA(cudaDeviceSynchronize());
+
+    int y_nan = 0;
+    const float y_max_abs = max_abs_fp16(d_out_spec.download(), d_out_ref.download(), y_nan);
+    constexpr float kYTol = 1e-2f;
+    constexpr float kSTol = 1e-4f;
 
     const auto got_slab = slab_spec_mem.download();
     const auto ref_slab = slab_ref_mem.download();
@@ -512,9 +585,12 @@ static void run_nano_gdp_spec_case(int n_seqs, uint32_t& rng) {
                                                 3ULL * static_cast<size_t>(kDtot) * sizeof(__nv_bfloat16));
         }
     }
-    std::printf("  [PASS] Suite 2 (Nano GDP c=%d): ro_diffs=0, S_max_abs=%.2e, conv_diff_bytes=%zu\n",
-                n_seqs, max_s_diff, conv_diff_bytes);
-    CHECK(max_s_diff < 1e-4f && conv_diff_bytes == 0,
+    std::printf("  [PASS] Suite 2 (Nano GDP c=%d): ro_diffs=0, Y_verify_max_abs=%.2e (tol=%.1e, nan=%d), "
+                "S_max_abs=%.2e (tol=%.1e), conv_diff_bytes=%zu (tol=0)\n",
+                n_seqs, y_max_abs, kYTol, y_nan, max_s_diff, kSTol, conv_diff_bytes);
+    CHECK(y_nan == 0 && y_max_abs <= kYTol,
+          "Nano GDP c=%d read-only verify Y mismatch: Y=%.3e (tol=%.1e) nan=%d", n_seqs, y_max_abs, kYTol, y_nan);
+    CHECK(max_s_diff < kSTol && conv_diff_bytes == 0,
           "Nano GDP c=%d commit mismatch: S=%.3e conv_diff=%zu", n_seqs, max_s_diff, conv_diff_bytes);
 }
 
@@ -634,7 +710,17 @@ static void run_fn_gdn_spec_case(int n_seqs, uint32_t& rng) {
         d_slots.ptr, d_row_start.ptr, d_commit.ptr, n_seqs, T, kNGdn, kHk, kHv, nullptr);
     CHECK_CUDA(cudaDeviceSynchronize());
 
-    DevBuf<__half> d_qkv1(kCqkv), d_Z1(kHv * kD), d_Y1(kHv * kD);
+    // Reference sequential T=1 decode: full verify horizon on `slab_ref_ro` (`d_Y_ref`) + exact `a_i` on `slab_ref`
+    DevBuf<uint8_t> slab_ref_ro_mem(8 * slot_bytes);
+    slab_ref_ro_mem.upload(h_init);
+    std::vector<void*> h_ptrs_ref_ro(8);
+    for (int sl = 0; sl < 8; ++sl) h_ptrs_ref_ro[sl] = slab_ref_ro_mem.ptr + sl * slot_bytes;
+    DevBuf<void*> d_ptrs_ref_ro(8);
+    d_ptrs_ref_ro.upload(h_ptrs_ref_ro);
+    fb::FlashNextBatchStateSlabDesc slab_ref_ro = slab_spec;
+    slab_ref_ro.d_slot_ptrs = d_ptrs_ref_ro.ptr;
+
+    DevBuf<__half> d_qkv1(kCqkv), d_Z1(kHv * kD), d_Y1(kHv * kD), d_Y_ref(kNGdn * T * kHv * kD);
     DevBuf<__nv_bfloat16> d_Q1(kHk * kD), d_K1(kHk * kD), d_V1(kHv * kD);
     DevBuf<float> d_dec1(kHv), d_beta1(kHv);
     DevBuf<int32_t> d_slot1(1);
@@ -643,7 +729,7 @@ static void run_fn_gdn_spec_case(int n_seqs, uint32_t& rng) {
         for (int s = 0; s < n_seqs; ++s) {
             std::vector<int32_t> one{h_slots[s]};
             d_slot1.upload(one);
-            for (int j = 0; j < h_commit[s]; ++j) {
+            for (int j = 0; j < h_lens[s]; ++j) {
                 const int r = h_row_start[s] + j;
                 CHECK_CUDA(cudaMemcpy(d_qkv1.ptr, d_qkv.ptr + (static_cast<size_t>(g) * T + r) * kCqkv,
                                       kCqkv * sizeof(__half), cudaMemcpyDeviceToDevice));
@@ -653,18 +739,36 @@ static void run_fn_gdn_spec_case(int n_seqs, uint32_t& rng) {
                                       kHv * sizeof(float), cudaMemcpyDeviceToDevice));
                 CHECK_CUDA(cudaMemcpy(d_beta1.ptr, d_beta.ptr + (static_cast<size_t>(g) * T + r) * kHv,
                                       kHv * sizeof(float), cudaMemcpyDeviceToDevice));
+                // Full verify-horizon reference output (all T rows including rejected tail)
                 fb::launch_fn_batch_gdn_conv_silu_l2norm_decode(
-                    d_qkv1.ptr, slab_ref, g, d_cw.ptr + static_cast<size_t>(g) * kCqkv * 4,
+                    d_qkv1.ptr, slab_ref_ro, g, d_cw.ptr + static_cast<size_t>(g) * kCqkv * 4,
                     d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_slot1.ptr, 1, kHk, kHv,
                     fb::kFnBatchGdnDefaultQScale, 1e-6f, nullptr);
                 fb::launch_fn_batch_gdn_decode_step(
-                    slab_ref, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
-                    d_dec1.ptr, d_beta1.ptr, d_nw.ptr + g * kD, d_Y1.ptr,
+                    slab_ref_ro, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                    d_dec1.ptr, d_beta1.ptr, d_nw.ptr + g * kD,
+                    d_Y_ref.ptr + (static_cast<size_t>(g) * T + r) * kHv * kD,
                     d_slot1.ptr, 1, kHk, kHv, 1e-6f, nullptr);
+                // Selective commit reference state (exact a_i steps)
+                if (j < h_commit[s]) {
+                    fb::launch_fn_batch_gdn_conv_silu_l2norm_decode(
+                        d_qkv1.ptr, slab_ref, g, d_cw.ptr + static_cast<size_t>(g) * kCqkv * 4,
+                        d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_slot1.ptr, 1, kHk, kHv,
+                        fb::kFnBatchGdnDefaultQScale, 1e-6f, nullptr);
+                    fb::launch_fn_batch_gdn_decode_step(
+                        slab_ref, g, d_Q1.ptr, d_K1.ptr, d_V1.ptr, d_Z1.ptr,
+                        d_dec1.ptr, d_beta1.ptr, d_nw.ptr + g * kD, d_Y1.ptr,
+                        d_slot1.ptr, 1, kHk, kHv, 1e-6f, nullptr);
+                }
             }
         }
     }
     CHECK_CUDA(cudaDeviceSynchronize());
+
+    int y_nan = 0;
+    const float y_max_abs = max_abs_fp16(d_Y_spec.download(), d_Y_ref.download(), y_nan);
+    constexpr float kYTol = 1e-2f;
+    constexpr float kSTol = 1e-4f;
 
     const auto got_slab = slab_spec_mem.download();
     const auto ref_slab = slab_ref_mem.download();
@@ -684,9 +788,12 @@ static void run_fn_gdn_spec_case(int n_seqs, uint32_t& rng) {
                                                 3ULL * static_cast<size_t>(kCqkv) * sizeof(__nv_bfloat16));
         }
     }
-    std::printf("  [PASS] Suite 3 (Flash-Next GDN c=%d): ro_diffs=0, S_max_abs=%.2e, conv_diff_bytes=%zu\n",
-                n_seqs, max_s_diff, conv_diff_bytes);
-    CHECK(max_s_diff < 1e-4f && conv_diff_bytes == 0,
+    std::printf("  [PASS] Suite 3 (Flash-Next GDN c=%d): ro_diffs=0, Y_verify_max_abs=%.2e (tol=%.1e, nan=%d), "
+                "S_max_abs=%.2e (tol=%.1e), conv_diff_bytes=%zu (tol=0)\n",
+                n_seqs, y_max_abs, kYTol, y_nan, max_s_diff, kSTol, conv_diff_bytes);
+    CHECK(y_nan == 0 && y_max_abs <= kYTol,
+          "Flash-Next GDN c=%d read-only verify Y mismatch: Y=%.3e (tol=%.1e) nan=%d", n_seqs, y_max_abs, kYTol, y_nan);
+    CHECK(max_s_diff < kSTol && conv_diff_bytes == 0,
           "Flash-Next GDN c=%d commit mismatch: S=%.3e conv_diff=%zu", n_seqs, max_s_diff, conv_diff_bytes);
 }
 
@@ -766,7 +873,8 @@ static void run_ple_rollback_suite(uint32_t& rng) {
             }
         }
         CHECK(x_diff == 0, "Qwen4 PLE committed X_hc4 diff_bytes=%zu", x_diff);
-        std::printf("  [PASS] Suite 4a (Qwen4 PLE rollback): ro_diffs=0, state_diff=0 B, X_diff=0 B\n");
+        std::printf("  [PASS] Suite 4a (Qwen4 PLE rollback): ro_diffs=0, state_diff=%zu B (tol=0), X_diff=%zu B (tol=0)\n",
+                    diff_b, x_diff);
     }
 
     // 4b) Flash-Next PLE (`dilation=3`, state = `[C, 9]` FP16)
@@ -830,7 +938,17 @@ static void run_ple_rollback_suite(uint32_t& rng) {
         const auto gs = s_spec.download(), rs = s_ref.download();
         const size_t diff_b = count_diff_bytes(gs.data(), rs.data(), gs.size());
         CHECK(diff_b == 0, "Flash-Next PLE commit state diff_bytes=%zu", diff_b);
-        std::printf("  [PASS] Suite 4b (Flash-Next PLE rollback): ro_diffs=0, state_diff=0 B\n");
+        const auto gx = d_X_spec.download(), rx = d_X_ref.download();
+        size_t x_diff = 0;
+        for (int s = 0; s < 4; ++s) {
+            for (int j = 0; j < h_commit[s]; ++j) {
+                const int r = h_row_start[s] + j;
+                x_diff += count_diff_bytes(&gx[r * kC], &rx[r * kC], kC * sizeof(__nv_bfloat16));
+            }
+        }
+        CHECK(x_diff == 0, "Flash-Next PLE committed X diff_bytes=%zu", x_diff);
+        std::printf("  [PASS] Suite 4b (Flash-Next PLE rollback): ro_diffs=0, state_diff=%zu B (tol=0), X_diff=%zu B (tol=0)\n",
+                    diff_b, x_diff);
     }
 
     // 4c) Host `PleNgramHistory` rollback parity (copy -> verify K+1 -> commit exact a_i)
@@ -1028,8 +1146,9 @@ static void run_qsa_idx_k_rollback_suite(uint32_t& rng) {
         }
         CHECK(i8_diff == 0 && max_sc_diff <= 1e-6f,
               "Qwen4 QSA paged K_idx mismatch: i8_diff=%zu sc_diff=%.3e", i8_diff, max_sc_diff);
-        std::printf("  [PASS] Suite 5a (Qwen4 QSA idx_k_raw & K_idx): ro_diffs=0, raw_diff=0, i8_diff=0, sc_diff=%.2e\n",
-                    max_sc_diff);
+        std::printf("  [PASS] Suite 5a (Qwen4 QSA idx_k_raw & K_idx): ro_diffs=0, raw_diff=%.2e (tol=0), "
+                    "i8_diff=%zu (tol=0), sc_diff=%.2e (tol=1.0e-6)\n",
+                    max_raw_diff, i8_diff, max_sc_diff);
     }
 
     // 5b) Flash-Next QSA `idx_k_raw` read-only + commit parity
@@ -1129,7 +1248,8 @@ static void run_qsa_idx_k_rollback_suite(uint32_t& rng) {
             }
         }
         CHECK(max_raw_diff == 0.0f, "Flash-Next QSA idx_k_raw commit mismatch %.3e", max_raw_diff);
-        std::printf("  [PASS] Suite 5b (Flash-Next QSA idx_k_raw & K_idx): ro_diffs=0, raw_diff=0\n");
+        std::printf("  [PASS] Suite 5b (Flash-Next QSA idx_k_raw & K_idx): ro_diffs=0, raw_diff=%.2e (tol=0)\n",
+                    max_raw_diff);
     }
 }
 
@@ -1155,6 +1275,7 @@ static void run_dflash2_batch_parity_suite(uint32_t& rng) {
         DevBuf<__nv_bfloat16> d_X, d_base, d_delta, d_Y_batch(T * H), d_Y_solo(T * H);
         d_X.upload(h_X); d_base.upload(h_base); d_delta.upload(h_delta);
 
+        float max_mad = 0.0f;
         for (int side : {0, 1}) {
             dk::launch_dflash2_batch_dyn_conv_varlen(
                 d_X.ptr, d_base.ptr, d_delta.ptr, d_Y_batch.ptr,
@@ -1168,10 +1289,12 @@ static void run_dflash2_batch_parity_suite(uint32_t& rng) {
             CHECK_CUDA(cudaDeviceSynchronize());
             int nan_c = 0;
             const float mad = max_abs_bf16(d_Y_batch.download(), d_Y_solo.download(), nan_c);
+            max_mad = (std::max)(max_mad, mad);
             CHECK(nan_c == 0 && mad <= 1e-3f,
                   "dyn_conv K=%d side=%d mismatch: mad=%.3e nan=%d", k_conv, side, mad, nan_c);
         }
-        std::printf("  [PASS] Suite 6a (dflash2_batch_dyn_conv K=%d): max_abs <= 1e-3, 0 cross-slot bleed\n", k_conv);
+        std::printf("  [PASS] Suite 6a (dflash2_batch_dyn_conv K=%d): max_abs=%.2e (tol=1.0e-3), 0 cross-slot bleed\n",
+                    k_conv, max_mad);
     }
 
     // 6b) `ingest_ctx_kv_varlen` + `qkv_prep_block` + `swa_attn_varlen` (`APPLY_ROPE=true/false`)
@@ -1284,7 +1407,7 @@ static void run_dflash2_batch_parity_suite(uint32_t& rng) {
 
         int nan_c = 0;
         const float mad = max_abs_bf16(d_Out_b.download(), d_Out_s.download(), nan_c);
-        std::printf("  [PASS] Suite 6b (dflash2_batch_swa_attn APPLY_ROPE=%d): max_abs=%.3e nan=%d\n",
+        std::printf("  [PASS] Suite 6b (dflash2_batch_swa_attn APPLY_ROPE=%d): max_abs=%.2e (tol=2.0e-2, nan=%d)\n",
                     apply_rope ? 1 : 0, mad, nan_c);
         CHECK(nan_c == 0 && mad <= 2e-2f,
               "dflash2_batch_swa_attn APPLY_ROPE=%d mismatch: mad=%.3e nan=%d", apply_rope ? 1 : 0, mad, nan_c);
@@ -1345,7 +1468,7 @@ static void run_dflash2_batch_parity_suite(uint32_t& rng) {
             CHECK(got_toks == ref_toks,
                   "selector TOP_K=%d vmap=%d token path mismatch!", top_k, use_vmap ? 1 : 0);
         }
-        std::printf("  [PASS] Suite 6c (dflash2_batch_selector TOP_K=%d, vmap=0/1): 100%% bit-exact draft tokens\n", top_k);
+        std::printf("  [PASS] Suite 6c (dflash2_batch_selector TOP_K=%d, vmap=0/1): 100%% bit-exact draft tokens (tol=0)\n", top_k);
     }
 }
 
@@ -1424,7 +1547,7 @@ static void run_muse_zero_rollback_swa_suite(uint32_t& rng) {
             }
         }
     }
-    std::printf("  [PASS] Suite 7 (Muse Zero-Rollback SWA rcap=2112, W=2048, c=4): active_window_diffs=%zu B\n",
+    std::printf("  [PASS] Suite 7 (Muse Zero-Rollback SWA rcap=2112, W=2048, c=4): active_window_diffs=%zu B (tol=0)\n",
                 active_window_diffs);
     CHECK(active_window_diffs == 0, "Muse Zero-Rollback SWA clobbered %zu bytes in active window!", active_window_diffs);
 }
