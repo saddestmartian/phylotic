@@ -58,9 +58,50 @@ static constexpr int kDmtpMaxTotalDrafts     = kDmtpMaxBlock - 1;
 static constexpr int kDmtpMaxScoredSlots     = 14;
 static constexpr int kDmtpSelectorTopK       = 16;
 static constexpr int kDmtpRing               = 2048;
+static constexpr int kDmtpKvDim              = 512;
+static constexpr int kDmtpBatchMaxSlots      = 8;
+static constexpr int kDmtpBatchMaxDraftT     = 32;
+static constexpr int kDmtpBatchWindow        = 2048;
+static constexpr int kDmtpBatchRingCap       = 2112;
+static constexpr int kDmtpBatchMtpWindow     = 512;
+static constexpr int kDmtpBatchMtpRingCap    = 528;
 static constexpr int kMaxSampledSpecRows     = 64;
 static constexpr int kDmtpSpecWhileMaxRounds = 32;
 static constexpr int32_t kQwen4EosToken      = 248044;
+
+struct DmtpBatchKvSlabDesc {
+    void* const* d_slot_ptrs   = nullptr;
+    size_t       off_dmtp_kv   = 0;
+    size_t       off_mtp_kv    = 0;
+    int32_t      rcap_dmtp     = kDmtpBatchRingCap;
+    int32_t      w_dmtp        = kDmtpBatchWindow;
+    int32_t      rcap_mtp      = kDmtpBatchMtpRingCap;
+    int32_t      w_mtp         = kDmtpBatchMtpWindow;
+    int32_t      n_dmtp_layers = kDmtpLayers;
+    int32_t      mtp_kv_dim    = kDmtpKvDim;
+    int32_t      max_slots     = kDmtpBatchMaxSlots;
+};
+
+struct DmtpBatchIngestSeq {
+    int32_t kv_slot         = -1;
+    int32_t row_start       = 0;
+    int32_t n_commit        = 0;
+    int32_t start_pos       = 0;
+    int32_t emitted_toks[8] = {};
+};
+
+struct DmtpBatchDraftSeq {
+    int32_t kv_slot       = -1;
+    int32_t anchor_tok    = 0;
+    int32_t frontier      = 0;
+    int32_t dmtp_pos_base = 0;
+    int32_t mtp_pos_base  = 0;
+    int32_t k_draft       = 0;
+};
+
+void compute_dmtp_batch_kv_slab_layout(
+    int32_t n_dmtp_layers, int32_t mtp_kv_dim,
+    size_t& out_off_mtp_kv, size_t& out_total_bytes) noexcept;
 
 struct PleNgramHistory {
     int32_t prev1 = kQwen4EosToken;
@@ -741,6 +782,35 @@ struct EngineProxy {
         q4_batch::Qwen4BatchKvMode kv_mode,
         int32_t committed_pos);
 
+    // PR #39 Batched Speculation (`c=2..8`) read-only verify + selective state commit
+    size_t batch_spec_scratch_bytes() const noexcept;
+    void free_batch_spec_scratch() noexcept;
+    void run_batched_spec_verify_step(
+        int n_rows,
+        int n_seqs,
+        int max_pos_in_step,
+        const int32_t* flat_toks,
+        const q4_batch::Qwen4BatchStepMetaDevice& meta,
+        const q4_batch::Qwen4BatchSampleParamsDevice* sp_rows,
+        const q4_batch::Qwen4SparsePenaltyEntry* pen_entries,
+        size_t n_pen_entries,
+        const int32_t* pen_row_offsets,
+        const int32_t* pen_use_pen,
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        const q4_batch::Qwen4BatchStateSlabDesc& slab,
+        q4_batch::Qwen4BatchKvMode kv_mode,
+        const PleNgramHistory* slot_ple_histories,
+        bool capture_taps,
+        int32_t* out_tokens);
+    void commit_batched_spec_state(
+        int n_seqs,
+        const int32_t* h_seq_n_commit,
+        const q4_batch::Qwen4BatchStepMetaDevice& meta,
+        const int32_t* flat_toks,
+        const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
+        const q4_batch::Qwen4BatchStateSlabDesc& slab,
+        PleNgramHistory* slot_ple_histories);
+
 private:
     explicit EngineProxy(OptcEngine* raw_);
 };
@@ -824,6 +894,8 @@ struct DmtpDrafterProxy {
     OptcDmtpDrafter* raw = nullptr;
     int& H;
     int& vocab_size;
+    int& mtp_qsa_kv_heads;
+    int& mtp_qsa_head_dim;
     int& dmtp_num_layers;
     int& dmtp_n_taps;
     int& dmtp_block_size;
@@ -868,6 +940,26 @@ struct DmtpDrafterProxy {
         const int32_t* d_mtp_toks_8 = nullptr, const int32_t* d_mtp_pos_8 = nullptr, const int32_t* d_valid_mtp = nullptr,
         DmtpTreeExtras* d_tree_extras_out = nullptr, int32_t block_size_override = 0,
         bool capture_chain2_bridge = false, bool precomputed_tail_spec = false);
+
+    // PR #39 Batched Speculation (`c=2..8`) lazy scratch, ingest & draft
+    size_t batch_scratch_bytes() const noexcept;
+    size_t estimate_batch_scratch_bytes() const noexcept;
+    void ensure_batch_scratch(cudaStream_t stream = nullptr);
+    void free_batch_scratch() noexcept;
+    void ingest_taps_and_mtp_batched(
+        const __nv_bfloat16* d_taps_5xTxH,
+        const __nv_bfloat16* d_x_Tx4H,
+        int32_t T_verify,
+        const DmtpBatchKvSlabDesc& kv_slab,
+        const DmtpBatchIngestSeq* seqs,
+        int32_t n_seqs,
+        cudaStream_t stream = nullptr);
+    void draft_step_batched(
+        const DmtpBatchKvSlabDesc& kv_slab,
+        const DmtpBatchDraftSeq* seqs,
+        int32_t n_seqs,
+        int32_t* h_out_drafts_8x8,
+        cudaStream_t stream = nullptr);
 
 private:
     explicit DmtpDrafterProxy(OptcDmtpDrafter* raw_);

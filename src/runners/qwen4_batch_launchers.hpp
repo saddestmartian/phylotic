@@ -144,8 +144,9 @@ void launch_qwen4_batch_ple_dilated_conv_decode(
     int B, int C, int dilation,
     cudaStream_t stream = nullptr);
 
-// 2. Batched Varlen Prefill (`T <= 512`, `n_seqs <= 64`):
-//    Loads h[12] once per sequence, streams [seq_row_start[q] .. seq_row_start[q+1]), writes final state once.
+// 2. Batched Varlen Prefill / Spec Verify (`T <= 512`, `n_seqs <= 64`):
+//    Loads h[12] once per sequence, streams [seq_row_start[q] .. seq_row_start[q+1]), writes final state once
+//    unless `spec_read_only == true` (in which case `slab.ple_conv` is untouched and `d_ple_conv_in_cache` saves inputs).
 void launch_qwen4_batch_ple_dilated_conv_varlen(
     const __nv_bfloat16*           gv_raw,          // [n_rows, C]
     const __nv_bfloat16*           gv_norm,         // [n_rows, C]
@@ -155,6 +156,18 @@ void launch_qwen4_batch_ple_dilated_conv_varlen(
     const int32_t*                 d_seq_slot_id,   // [n_seqs] (< 0 -> no-op)
     const int32_t*                 d_seq_row_start, // [n_seqs + 1]
     int n_seqs, int C, int dilation,
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* d_ple_conv_in_cache = nullptr);
+
+// 2b. Post-Verify PLE Dilated Conv1d Selective Commit (0 B SMEM, shifts exact a_i rows per sequence).
+void launch_qwen4_batch_ple_spec_commit(
+    const __nv_bfloat16*           d_ple_conv_in_cache, // [n_rows, C]
+    const Qwen4BatchStateSlabDesc& slab,
+    const int32_t*                 d_seq_slot_id,       // [n_seqs]
+    const int32_t*                 d_seq_row_start,     // [n_seqs + 1]
+    const int32_t*                 d_seq_n_commit,      // [n_seqs]
+    int n_seqs, int C,
     cudaStream_t stream = nullptr);
 
 // ============================================================================
@@ -176,7 +189,7 @@ void launch_qwen4_batch_gdn_conv_silu_l2norm_decode(
     float eps = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 4. Batched GDN QKVZ Split + Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill (`T <= 512`).
+// 4. Batched GDN QKVZ Split + Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill / Spec Verify (`T <= 512`).
 void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
     const __nv_bfloat16*           qkvz_in,         // [n_rows, C_qkv + C_v]
     const Qwen4BatchStateSlabDesc& slab,
@@ -190,7 +203,9 @@ void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
     const int32_t*                 d_seq_row_start, // [n_seqs + 1]
     int n_seqs, int Hk, int Hv,
     float eps = 1e-6f,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* spec_conv_in_dst = nullptr);
 
 // 5. Batched GDN Delta-Rule Decode Step + RMSNorm + Output Gate (+ optional WHT-64 FP16 output).
 //    Exact 256T paired-row `s_reg[64]` FP32 parity with solo `fused_gdn_step_norm_kernel`, 0 B spill!
@@ -212,8 +227,8 @@ void launch_qwen4_batch_gdn_decode_step(
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 6. Batched GDN Varlen Prefill Recurrence + RMSNorm + Output Gate (+ optional WHT-64 FP16 output).
-//    Loads S[slot, gi, hv] ONCE into registers, loops over sequence's tokens, writes S ONCE at end!
+// 6. Batched GDN Varlen Prefill / Spec Verify Recurrence + RMSNorm + Output Gate (+ optional WHT-64 FP16 output).
+//    Loads S[slot, gi, hv] ONCE into registers, loops over sequence's tokens, writes S ONCE at end (unless `spec_read_only`)!
 void launch_qwen4_batch_gdn_varlen_prefill(
     const Qwen4BatchStateSlabDesc& slab,
     int                            gdn_layer_idx,
@@ -231,6 +246,21 @@ void launch_qwen4_batch_gdn_varlen_prefill(
     bool use_sigmoid = true,
     bool do_wht64    = false,
     float eps        = 1e-6f,
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false);
+
+// 6b. Fused GDN Post-Verify Selective Commit (ALL n_gdn_layers x n_seqs x Hv, S + conv, 0 B SMEM).
+void launch_qwen4_batch_gdn_spec_commit(
+    const Qwen4BatchStateSlabDesc& slab,
+    const __nv_bfloat16*           spec_gdn_K_all,       // [n_gdn, spec_T_stride, Hk, 128]
+    const __nv_bfloat16*           spec_gdn_V_all,       // [n_gdn, spec_T_stride, Hv, 128]
+    const float*                   spec_gdn_dec_all,     // [n_gdn, spec_T_stride, Hv]
+    const float*                   spec_gdn_beta_all,    // [n_gdn, spec_T_stride, Hv]
+    const __nv_bfloat16*           spec_gdn_conv_in_all, // [n_gdn, spec_T_stride, C_qkv]
+    const int32_t*                 d_seq_slot_id,        // [n_seqs]
+    const int32_t*                 d_seq_row_start,      // [n_seqs + 1]
+    const int32_t*                 d_seq_n_commit,       // [n_seqs]
+    int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv,
     cudaStream_t stream = nullptr);
 
 // ============================================================================
@@ -282,7 +312,7 @@ void launch_qwen4_batch_qsa_idx_k_pack_decode(
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 9b. Batched QSA Indexer K Pack — Varlen Prefill (`T <= 512`, `n_seqs <= 64`):
+// 9b. Batched QSA Indexer K Pack — Varlen Prefill / Spec Verify (`T <= 512`, `n_seqs <= 64`):
 //     Packs every touched 4-token block into paged `sub[2..3]` and optionally updates `slab.idx_k_raw`.
 void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     const __nv_bfloat16*           QK_raw,          // [n_rows, (H_idx + 1) * D_idx]
@@ -297,7 +327,24 @@ void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr,
-    bool save_trailing_raw = true);
+    bool save_trailing_raw = true,
+    float* spec_idx_k_raw_dst = nullptr);
+
+// 9d. Post-Verify QSA Indexer Selective Commit across ALL QSA layers & seqs:
+//     Repacks completed 4-token blocks in [start_pos .. start_pos + a_i - 1] and updates `slab.idx_k_raw[slot, qi]`.
+void launch_qwen4_batch_qsa_idx_k_spec_commit(
+    const float*                   spec_idx_k_raw_all, // [n_qsa_layers, spec_T_stride, 128]
+    const float* const*            d_k_norm_ptrs,      // [n_qsa_layers]
+    const Qwen4BatchStateSlabDesc& slab,
+    const Qwen4BatchQsaKvDesc&     kv_desc,
+    const int32_t*                 d_seq_slot_id,      // [n_seqs]
+    const int32_t*                 d_seq_row_start,    // [n_seqs + 1]
+    const int32_t*                 d_row_pos,          // [n_rows]
+    const int32_t*                 d_seq_n_commit,     // [n_seqs]
+    int spec_T_stride, int n_seqs, int n_qsa_layers,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr);
 
 // 9c. Save trailing partial block into `slab.idx_k_raw` after varlen self-block scoring.
 void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(

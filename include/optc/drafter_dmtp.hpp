@@ -8074,6 +8074,879 @@ struct DmtpStateSnapshot {
     int32_t boundary_block      = -1;
 };
 
+// ============================================================================
+// PR #39 Batched Speculation (`c = 2..8`): Uniform 8-Slot Lazy DMTP KV Slab & Kernels
+// ============================================================================
+static constexpr int kDmtpBatchMaxSlots    = 8;
+static constexpr int kDmtpBatchMaxDraftT   = 32;
+static constexpr int kDmtpBatchWindow      = 2048;
+static constexpr int kDmtpBatchRingCap     = 2112; // W_batch = 2048 + 64 guard
+static constexpr int kDmtpBatchMtpWindow   = 512;
+static constexpr int kDmtpBatchMtpRingCap  = 528;  // W_mtp = 512 + 16 guard
+static constexpr int kDmtpBatchSwaSplits   = 16;   // 4x smaller than solo S=64 -> 8.13 MiB at T=32!
+static constexpr int kDmtpBatchHeadChunk   = 8;    // Caps d_head_logits <= 7.58 MiB without draft_head!
+
+struct DmtpBatchKvSlabDesc {
+    void* const* d_slot_ptrs   = nullptr; // [max_slots] -> slot base ptr (LazySlotStateSlab, slot0_aliased=false)
+    size_t       off_dmtp_kv   = 0;       // [n_dmtp_layers, 2 (K,V), rcap_dmtp, 512] BF16
+    size_t       off_mtp_kv    = 0;       // [2 (K,V), rcap_mtp, mtp_kv_dim] BF16
+    int32_t      rcap_dmtp     = kDmtpBatchRingCap;
+    int32_t      w_dmtp        = kDmtpBatchWindow;
+    int32_t      rcap_mtp      = kDmtpBatchMtpRingCap;
+    int32_t      w_mtp         = kDmtpBatchMtpWindow;
+    int32_t      n_dmtp_layers = kDmtpLayers;
+    int32_t      mtp_kv_dim    = kDmtpKvDim; // mtp_qsa_kv_heads * mtp_qsa_head_dim
+    int32_t      max_slots     = kDmtpBatchMaxSlots;
+
+    __device__ __forceinline__ __nv_bfloat16* dmtp_k_ptr(int32_t slot, int32_t layer) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot]) + off_dmtp_kv;
+        const size_t plane = static_cast<size_t>(rcap_dmtp) * kDmtpKvDim;
+        return reinterpret_cast<__nv_bfloat16*>(base) + static_cast<size_t>(layer * 2) * plane;
+    }
+    __device__ __forceinline__ __nv_bfloat16* dmtp_v_ptr(int32_t slot, int32_t layer) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot]) + off_dmtp_kv;
+        const size_t plane = static_cast<size_t>(rcap_dmtp) * kDmtpKvDim;
+        return reinterpret_cast<__nv_bfloat16*>(base) + static_cast<size_t>(layer * 2 + 1) * plane;
+    }
+    __device__ __forceinline__ __nv_bfloat16* mtp_k_ptr(int32_t slot) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot]) + off_mtp_kv;
+        return reinterpret_cast<__nv_bfloat16*>(base);
+    }
+    __device__ __forceinline__ __nv_bfloat16* mtp_v_ptr(int32_t slot) const noexcept {
+        uint8_t* base = static_cast<uint8_t*>(d_slot_ptrs[slot]) + off_mtp_kv;
+        const size_t plane = static_cast<size_t>(rcap_mtp) * static_cast<size_t>(mtp_kv_dim);
+        return reinterpret_cast<__nv_bfloat16*>(base) + plane;
+    }
+};
+
+inline void compute_batch_kv_slab_layout(
+    int32_t n_dmtp_layers, int32_t mtp_kv_dim,
+    size_t& out_off_mtp_kv, size_t& out_total_bytes
+) noexcept {
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    const size_t dmtp_bytes = static_cast<size_t>(n_dmtp_layers) * 2ULL *
+                              static_cast<size_t>(kDmtpBatchRingCap) * kDmtpKvDim * sizeof(__nv_bfloat16);
+    const size_t mtp_bytes  = 2ULL * static_cast<size_t>(kDmtpBatchMtpRingCap) *
+                              static_cast<size_t>(mtp_kv_dim) * sizeof(__nv_bfloat16);
+    out_off_mtp_kv  = align256(dmtp_bytes);
+    out_total_bytes = align256(out_off_mtp_kv + mtp_bytes);
+}
+
+struct DmtpBatchIngestSeq {
+    int32_t kv_slot         = -1; // [0..7] in dmtp_kv_slab_
+    int32_t row_start       = 0;  // start row in target dTapBuf[5, T_verify, H] and dX[T_verify, 4*H]
+    int32_t n_commit        = 0;  // exact accepted count a_i >= 1
+    int32_t start_pos       = 0;  // abs_pos of row_start
+    int32_t emitted_toks[8] = {}; // emitted_toks[0..n_commit-2] paired with dX[row_start + j] for intermediate MTP KV
+};
+
+struct DmtpBatchDraftSeq {
+    int32_t kv_slot       = -1; // [0..7] in dmtp_kv_slab_
+    int32_t anchor_tok    = 0;  // anchor token for MTP-T1 & DMTP slot 0
+    int32_t frontier      = 0;  // abs_pos of next verify anchor (= op.start_pos; MTP runs at frontier - 1)
+    int32_t dmtp_pos_base = 0;  // earliest valid abs_pos in dmtp_kv_slab_ for this slot
+    int32_t mtp_pos_base  = 0;  // earliest valid abs_pos in mtp_kv_slab_ for this slot
+    int32_t k_draft       = 0;  // desired draft count in [1..7]
+};
+
+struct alignas(64) DmtpBatchIngestMetaDevice {
+    int32_t tap_src_row[kDmtpBatchMaxDraftT];
+    int32_t tap_kv_slot[kDmtpBatchMaxDraftT];
+    int32_t tap_pos[kDmtpBatchMaxDraftT];
+    int32_t mtp_src_row[kDmtpBatchMaxDraftT];
+    int32_t mtp_kv_slot[kDmtpBatchMaxDraftT];
+    int32_t mtp_tok[kDmtpBatchMaxDraftT];
+    int32_t mtp_pos[kDmtpBatchMaxDraftT];
+    int32_t anchor_src_row[kDmtpBatchMaxSlots];
+    int32_t anchor_kv_slot[kDmtpBatchMaxSlots];
+    int32_t n_taps;
+    int32_t n_mtp;
+    int32_t n_anchors;
+    int32_t pad0;
+};
+
+struct alignas(64) DmtpBatchDraftMetaDevice {
+    int32_t seq_kv_slot[kDmtpBatchMaxSlots];
+    int32_t seq_anchor_tok[kDmtpBatchMaxSlots];
+    int32_t seq_frontier[kDmtpBatchMaxSlots];
+    int32_t seq_dmtp_pos_base[kDmtpBatchMaxSlots];
+    int32_t seq_mtp_pos_base[kDmtpBatchMaxSlots];
+    int32_t seq_mtp_pos[kDmtpBatchMaxSlots];
+    int32_t seq_k_draft[kDmtpBatchMaxSlots];
+    int32_t seq_row_start[kDmtpBatchMaxSlots + 1];
+    int32_t scored_seq_off[kDmtpBatchMaxSlots + 1];
+    int32_t row_to_seq[kDmtpBatchMaxDraftT];
+    int32_t row_local_idx[kDmtpBatchMaxDraftT];
+    int32_t scored_row_src[kDmtpBatchMaxDraftT];
+    int32_t n_seqs;
+    int32_t n_dmtp_rows;
+    int32_t n_scored_rows;
+    int32_t pad0;
+};
+
+// 1) Compact accepted taps `[5, T_verify, H]` -> `d_dmtp_feat[n_taps, 5*H]` (0 B SMEM, 0 B spills)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_gather_taps_kernel(
+    const __nv_bfloat16* __restrict__ d_taps_5xTxH, // [n_taps_l, T_verify, H]
+    const int32_t*       __restrict__ tap_src_row,  // [n_rows]
+    __nv_bfloat16*       __restrict__ d_feat_out,   // [n_rows, n_taps_l * H]
+    int32_t n_rows, int32_t T_verify, int32_t n_taps_l, int32_t H
+) {
+    const int r   = static_cast<int>(blockIdx.x);
+    const int tp  = static_cast<int>(blockIdx.y);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= n_rows || tp >= n_taps_l) return;
+
+    const int src_r  = __ldg(tap_src_row + r);
+    const int chunks = H >> 3;
+    const __nv_bfloat16* src = d_taps_5xTxH + (static_cast<size_t>(tp) * T_verify + src_r) * H;
+    __nv_bfloat16*       dst = d_feat_out   + (static_cast<size_t>(r) * n_taps_l + tp) * H;
+    for (int c = tid; c < chunks; c += 256) {
+        reinterpret_cast<uint4*>(dst)[c] = __ldg(reinterpret_cast<const uint4*>(src) + c);
+    }
+}
+
+// 2) Gather `dX[src_row[r], 4*H]` -> `dst[dst_row_or_r, 4*H]` (used for intermediate MTP rows & per-slot anchor_x)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_gather_x4h_kernel(
+    const __nv_bfloat16* __restrict__ src_x,       // [T_src, 4*H]
+    const int32_t*       __restrict__ src_row_idx, // [n_items]
+    const int32_t*       __restrict__ dst_row_idx, // nullable -> identity r
+    __nv_bfloat16*       __restrict__ dst_x,       // [*, 4*H]
+    int32_t n_items, int32_t H4
+) {
+    const int i   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (i >= n_items) return;
+
+    const int sr = __ldg(src_row_idx + i);
+    const int dr = (dst_row_idx != nullptr) ? __ldg(dst_row_idx + i) : i;
+    if (sr < 0 || dr < 0) return;
+
+    const int chunks = H4 >> 3;
+    const uint4* sp = reinterpret_cast<const uint4*>(src_x + static_cast<size_t>(sr) * H4);
+    uint4*       dp = reinterpret_cast<uint4*>(dst_x + static_cast<size_t>(dr) * H4);
+    for (int c = tid; c < chunks; c += 256) {
+        dp[c] = __ldg(sp + c);
+    }
+}
+
+// 3) Batched 5L DMTP Context KV Write into uniform 8-slot BF16 ring `dmtp_kv_slab_` (`rcap = 2112`)
+__global__ __launch_bounds__(128, 4)
+void dmtp_batch_ctx_kv_write_kernel(
+    const __nv_bfloat16* __restrict__ kv_raw,    // [n_rows, 2*512]
+    const float*         __restrict__ k_norm,    // [256] (1+w)
+    const int32_t*       __restrict__ kv_slot,   // [n_rows] in [0..7]
+    const int32_t*       __restrict__ abs_pos,   // [n_rows]
+    DmtpBatchKvSlabDesc               slab,
+    int32_t layer_idx,
+    int32_t n_rows
+) {
+    const int r    = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y); // 0,1 K; 2,3 V
+    const int tid  = static_cast<int>(threadIdx.x);
+    if (r >= n_rows) return;
+
+    const int32_t slot = __ldg(kv_slot + r);
+    if (slot < 0 || slot >= slab.max_slots) return;
+    const int32_t pos  = __ldg(abs_pos + r);
+    const int32_t ring = pos % slab.rcap_dmtp;
+
+    const __nv_bfloat16* row = kv_raw + static_cast<size_t>(r) * (2 * kDmtpKvDim);
+    __shared__ float red[4];
+    __shared__ float xs[kDmtpHeadDim];
+
+    if (head >= kDmtpKvHeads) {
+        const int vh = head - kDmtpKvHeads;
+        const __nv_bfloat16* src = row + kDmtpKvDim + vh * kDmtpHeadDim;
+        __nv_bfloat16* dst = slab.dmtp_v_ptr(slot, layer_idx) + static_cast<size_t>(ring) * kDmtpKvDim + vh * kDmtpHeadDim;
+        dst[tid]       = src[tid];
+        dst[tid + 128] = src[tid + 128];
+        return;
+    }
+
+    float y0, y1;
+    dmtp_norm_rope_256(row + head * kDmtpHeadDim, k_norm, pos, red, xs, y0, y1);
+    __nv_bfloat16* dst = slab.dmtp_k_ptr(slot, layer_idx) + static_cast<size_t>(ring) * kDmtpKvDim + head * kDmtpHeadDim;
+    dst[tid]       = __float2bfloat16_rn(y0);
+    dst[tid + 128] = __float2bfloat16_rn(y1);
+}
+
+// 4) Batched MTP-T1 QK-RMSNorm + IMRoPE(64) + BF16 Ring Scatter into `dmtp_kv_slab_` (`off_mtp_kv`, `rcap = 528`)
+template <bool KV_ONLY>
+__global__ __launch_bounds__(128, 4)
+void dmtp_batch_mtp_kv_scatter_kernel(
+    const __nv_bfloat16* __restrict__ qg_in,   // nullable when KV_ONLY: [n_rows, 2*Hq*256]
+    const __nv_bfloat16* __restrict__ kv_in,   // [n_rows, 2*Hkv*256]
+    const float*         __restrict__ q_norm,  // [256]
+    const float*         __restrict__ k_norm,  // [256]
+    const int32_t*       __restrict__ kv_slot, // [n_rows]
+    const int32_t*       __restrict__ abs_pos, // [n_rows]
+    DmtpBatchKvSlabDesc               slab,
+    __nv_bfloat16*       __restrict__ q_out,   // nullable when KV_ONLY: [n_rows, Hq, 256]
+    int32_t n_rows, int32_t Hq, int32_t Hkv,
+    float rope_theta, float eps
+) {
+    constexpr int D     = 256;
+    constexpr int N_ROT = 64;
+    const int r    = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x); // 0..127
+    if (r >= n_rows) return;
+
+    const int32_t slot = __ldg(kv_slot + r);
+    if (slot < 0 || slot >= slab.max_slots) return;
+    const int32_t pos  = __ldg(abs_pos + r);
+    const int32_t ring = pos % slab.rcap_mtp;
+    const int C_q  = Hq * D;
+    const int C_kv = Hkv * D;
+
+    const int q_heads = KV_ONLY ? 0 : Hq;
+    if (head >= q_heads + Hkv) {
+        const int vh = head - q_heads - Hkv;
+        const __nv_bfloat16* src = kv_in + static_cast<size_t>(r) * (2 * C_kv) + C_kv + vh * D;
+        __nv_bfloat16* dst = slab.mtp_v_ptr(slot) + static_cast<size_t>(ring) * C_kv + vh * D;
+        dst[tid]       = src[tid];
+        dst[tid + 128] = src[tid + 128];
+        return;
+    }
+
+    const bool is_q = (!KV_ONLY) && (head < Hq);
+    const int h_idx = is_q ? head : (head - q_heads);
+    const __nv_bfloat16* src = is_q
+        ? (qg_in + static_cast<size_t>(r) * (2 * C_q) + h_idx * D)
+        : (kv_in + static_cast<size_t>(r) * (2 * C_kv) + h_idx * D);
+    const float* norm_w = is_q ? q_norm : k_norm;
+
+    __shared__ float red[4];
+    __shared__ float xs[D];
+
+    const float x0 = __bfloat162float(src[tid]);
+    const float x1 = __bfloat162float(src[tid + 128]);
+    const float ss = dmtp_warp_sum(x0 * x0 + x1 * x1);
+    if ((tid & 31) == 0) red[tid >> 5] = ss;
+    __syncthreads();
+    const float rstd = rsqrtf((red[0] + red[1] + red[2] + red[3]) * (1.0f / static_cast<float>(D)) + eps);
+    xs[tid]       = x0 * rstd * __ldg(norm_w + tid);
+    xs[tid + 128] = x1 * rstd * __ldg(norm_w + tid + 128);
+    __syncthreads();
+
+    float y0 = xs[tid];
+    if (tid < N_ROT) {
+        constexpr int half = N_ROT >> 1;
+        const int pi = (tid < half) ? tid : (tid - half);
+        const float ang = static_cast<float>(pos) * powf(rope_theta, -static_cast<float>(2 * pi) / static_cast<float>(N_ROT));
+        float s, c;
+        __sincosf(ang, &s, &c);
+        y0 = (tid < half) ? (xs[pi] * c - xs[pi + half] * s) : (xs[pi + half] * c + xs[pi] * s);
+    }
+    const float y1 = xs[tid + 128];
+
+    __nv_bfloat16* dst = is_q
+        ? (q_out + (static_cast<size_t>(r) * Hq + h_idx) * D)
+        : (slab.mtp_k_ptr(slot) + static_cast<size_t>(ring) * C_kv + h_idx * D);
+    dst[tid]       = __float2bfloat16_rn(y0);
+    dst[tid + 128] = __float2bfloat16_rn(y1);
+}
+
+// 5) Batched MTP-T1 GQA Attention over per-slot BF16 ring `dmtp_kv_slab_` (`<= 512` keys, 0 B SMEM, 0 B spills!)
+__global__ __launch_bounds__(32, 8)
+void dmtp_batch_mtp_attn_kernel(
+    const __nv_bfloat16* __restrict__ q_in,         // [n_seqs, Hq, 256]
+    const __nv_bfloat16* __restrict__ qg_in,        // [n_seqs, 2*Hq*256] (gate at +Hq*256)
+    const int32_t*       __restrict__ seq_kv_slot,  // [n_seqs]
+    const int32_t*       __restrict__ seq_mtp_pos,  // [n_seqs] (inclusive end pos)
+    const int32_t*       __restrict__ seq_pos_base, // [n_seqs] (inclusive min valid pos)
+    DmtpBatchKvSlabDesc               slab,
+    __nv_bfloat16*       __restrict__ attn_out,     // [n_seqs, Hq, 256]
+    int32_t n_seqs, int32_t Hq, int32_t Hkv
+) {
+    constexpr int D = 256;
+    constexpr float kScale = 0.0625f; // 1 / sqrt(256)
+
+    const int hq   = static_cast<int>(blockIdx.x);
+    const int seq  = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x); // 0..31 (8 dims/lane)
+    if (hq >= Hq || seq >= n_seqs) return;
+
+    const int32_t slot = __ldg(seq_kv_slot + seq);
+    if (slot < 0 || slot >= slab.max_slots) return;
+
+    const int32_t pos      = __ldg(seq_mtp_pos + seq);
+    const int32_t pos_base = __ldg(seq_pos_base + seq);
+    const int32_t lo       = max(pos_base, pos - slab.w_mtp + 1);
+    const int32_t kvh      = hq / (Hq / Hkv);
+    const int32_t C_kv     = Hkv * D;
+    const int32_t d0       = lane * 8;
+
+    float qr[8];
+    dmtp_load8_bf16(q_in + (static_cast<size_t>(seq) * Hq + hq) * D + d0, qr);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) qr[i] *= kScale;
+
+    const __nv_bfloat16* k_base = slab.mtp_k_ptr(slot);
+    const __nv_bfloat16* v_base = slab.mtp_v_ptr(slot);
+
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m = dmtp_neg_inf();
+    float l = 0.0f;
+
+    for (int32_t p = lo; p <= pos; ++p) {
+        const int32_t ring = p % slab.rcap_mtp;
+        const size_t kv_off = static_cast<size_t>(ring) * C_kv + static_cast<size_t>(kvh) * D + d0;
+        float kf[8];
+        dmtp_load8_bf16(k_base + kv_off, kf);
+        float acc = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc = fmaf(qr[i], kf[i], acc);
+        const float dot = dmtp_warp_sum(acc);
+
+        const float m_new = fmaxf(m, dot);
+        const float alpha = (m == dmtp_neg_inf()) ? 0.0f : __expf(m - m_new);
+        const float w     = __expf(dot - m_new);
+        l = fmaf(l, alpha, w);
+        m = m_new;
+
+        float vf[8];
+        dmtp_load8_bf16(v_base + kv_off, vf);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) o[i] = fmaf(o[i], alpha, w * vf[i]);
+    }
+
+    const float inv_l = (l > 0.0f) ? (1.0f / l) : 0.0f;
+    const size_t C_q  = static_cast<size_t>(Hq) * D;
+    float gf[8];
+    dmtp_load8_bf16(qg_in + static_cast<size_t>(seq) * (2 * C_q) + C_q + static_cast<size_t>(hq) * D + d0, gf);
+
+    uint4 out_u4;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float g0 = 1.0f / (1.0f + __expf(-gf[p * 2 + 0]));
+        const float g1 = 1.0f / (1.0f + __expf(-gf[p * 2 + 1]));
+        ob[p] = __floats2bfloat162_rn((o[p * 2 + 0] * inv_l) * g0, (o[p * 2 + 1] * inv_l) * g1);
+    }
+    *reinterpret_cast<uint4*>(attn_out + (static_cast<size_t>(seq) * Hq + hq) * D + d0) = out_u4;
+}
+
+// 6) Batched MTP-T1 MoE + Gated Shared Expert + HC Writeback Epilogue (0 B SMEM, 0 B spills!)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_mtp_moe_epilogue_kernel(
+    const __nv_bfloat16* __restrict__ mix_in,      // [n_seqs, H]
+    const __nv_bfloat16* __restrict__ moe_y,       // [n_seqs, H]
+    const __nv_bfloat16* __restrict__ sh_y,        // [n_seqs, H]
+    const __nv_bfloat16* __restrict__ sh_gate_w,   // nullable [H]
+    const float*         __restrict__ inj_presig,  // [n_seqs, 4]
+    __nv_bfloat16*       __restrict__ X_4h,        // [n_seqs, 4, H] updated in-place
+    int32_t n_seqs, int32_t H
+) {
+    const int seq = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (seq >= n_seqs) return;
+
+    __shared__ float s_red[8];
+    __shared__ float s_gate;
+    if (sh_gate_w != nullptr) {
+        float acc = 0.0f;
+        const __nv_bfloat16* mr = mix_in + static_cast<size_t>(seq) * H;
+        for (int c = tid; c < H; c += 256) {
+            acc = fmaf(__bfloat162float(__ldg(mr + c)), __bfloat162float(__ldg(sh_gate_w + c)), acc);
+        }
+        acc = dmtp_warp_sum(acc);
+        if ((tid & 31) == 0) s_red[tid >> 5] = acc;
+        __syncthreads();
+        if (tid == 0) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_red[w];
+            s_gate = 1.0f / (1.0f + __expf(-tot));
+        }
+        __syncthreads();
+    } else if (tid == 0) {
+        s_gate = 1.0f;
+    }
+    if (sh_gate_w == nullptr) __syncthreads();
+
+    const float sh_g = s_gate;
+    const float4 ig  = reinterpret_cast<const float4*>(inj_presig)[seq];
+    const float gs0  = 2.0f / (1.0f + __expf(-ig.x));
+    const float gs1  = 2.0f / (1.0f + __expf(-ig.y));
+    const float gs2  = 2.0f / (1.0f + __expf(-ig.z));
+    const float gs3  = 2.0f / (1.0f + __expf(-ig.w));
+
+    const __nv_bfloat16* my = moe_y + static_cast<size_t>(seq) * H;
+    const __nv_bfloat16* sy = sh_y  + static_cast<size_t>(seq) * H;
+    __nv_bfloat16* xrow = X_4h + static_cast<size_t>(seq) * 4 * H;
+    for (int c = tid; c < H; c += 256) {
+        const float comb = __bfloat162float(__ldg(my + c)) + sh_g * __bfloat162float(__ldg(sy + c));
+        xrow[0 * H + c] = __float2bfloat16_rn(fmaf(comb, gs0, __bfloat162float(xrow[0 * H + c])));
+        xrow[1 * H + c] = __float2bfloat16_rn(fmaf(comb, gs1, __bfloat162float(xrow[1 * H + c])));
+        xrow[2 * H + c] = __float2bfloat16_rn(fmaf(comb, gs2, __bfloat162float(xrow[2 * H + c])));
+        xrow[3 * H + c] = __float2bfloat16_rn(fmaf(comb, gs3, __bfloat162float(xrow[3 * H + c])));
+    }
+}
+
+// 7) Batched T1 Greedy Argmax from Top-16 (`n_seqs <= 8`, 0 B SMEM, 0 B spills)
+__global__ __launch_bounds__(32, 1)
+void dmtp_batch_t1_greedy_kernel(
+    const int32_t* __restrict__ topk_ids, // [n_seqs, 16] (sorted descending)
+    int32_t*       __restrict__ t1_out,   // [n_seqs]
+    int32_t*       __restrict__ drafts_out_8x8, // [8, 8] (sets slot [seq, 0] = t1!)
+    int32_t n_seqs, int32_t vocab_size
+) {
+    const int seq = static_cast<int>(threadIdx.x);
+    if (seq >= n_seqs) return;
+    int32_t tok = topk_ids[seq * kDmtpSelectorTopK];
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+    t1_out[seq] = tok;
+    drafts_out_8x8[seq * 8 + 0] = tok;
+}
+
+// 8) Batched MTP Prefix Conditioner (`n_seqs <= 8`)
+inline void launch_mtp_prefix_conditioner_batched(
+    const __nv_bfloat16* h_mtp,      // [n_seqs, H]
+    const float*         norm_w,     // [H] PLAIN w
+    const __nv_bfloat16* w_down,     // [R_cond, H]
+    const __nv_bfloat16* w_proj,     // [H, R_cond]
+    __nv_bfloat16*       tmp_norm,   // [n_seqs, H]
+    __nv_bfloat16*       tmp_r,      // [n_seqs, R_cond]
+    __nv_bfloat16*       delta_out,  // [n_seqs, H]
+    int32_t n_seqs, int32_t H, int32_t R_cond, float eps, cudaStream_t stream
+) {
+    if (n_seqs <= 0) return;
+    launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(h_mtp, norm_w, tmp_norm, n_seqs, H, eps, stream);
+    launch_dmtp_bf16_gemv<false>(tmp_norm, w_down, tmp_r, n_seqs, R_cond, H, stream);
+    launch_dmtp_bf16_gemv<false>(tmp_r, w_proj, delta_out, n_seqs, H, R_cond, stream);
+}
+
+// 9) Batched Ragged DMTP Block Embedding (`T_draft <= 32`, 0 B SMEM, 0 B spills)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_embed_block_kernel(
+    const __nv_bfloat16* __restrict__ embed_table,   // [V, H]
+    const int32_t*       __restrict__ row_to_seq,    // [T_draft]
+    const int32_t*       __restrict__ row_local_idx, // [T_draft]
+    const int32_t*       __restrict__ seq_anchor,    // [n_seqs]
+    const int32_t*       __restrict__ t1_dev,        // [n_seqs]
+    const __nv_bfloat16* __restrict__ delta_all,     // [n_seqs, H]
+    __nv_bfloat16*       __restrict__ S,             // [T_draft, 4, H]
+    int32_t T_draft, int32_t H, int32_t vocab_size, int32_t mask_base
+) {
+    const int r   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= T_draft) return;
+
+    const int seq = __ldg(row_to_seq + r);
+    const int s   = __ldg(row_local_idx + r);
+    int32_t tok = (s == 0) ? __ldg(seq_anchor + seq)
+                : ((s == 1) ? __ldg(t1_dev + seq) : (mask_base + s - 1));
+    if (tok < 0 || tok >= vocab_size) tok = 0;
+
+    const __nv_bfloat16* delta = delta_all + static_cast<size_t>(seq) * H;
+    const int chunks = H >> 3;
+    for (int c = tid; c < chunks; c += 256) {
+        const int off = c << 3;
+        float ev[8];
+        dmtp_load8_bf16(embed_table + static_cast<int64_t>(tok) * H + off, ev);
+        if (s == 1 && delta != nullptr) {
+            float dv[8];
+            dmtp_load8_bf16(delta + off, dv);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ev[i] = dmtp_bf16_round(ev[i] + dv[i]);
+        }
+        uint4 ov;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(ev[i]);
+        __nv_bfloat16* row = S + static_cast<int64_t>(r) * 4 * H + off;
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            *reinterpret_cast<uint4*>(row + static_cast<int64_t>(st) * H) = ov;
+        }
+    }
+}
+
+// 10) Batched Ragged DFlash2 Dynamic Grouped 2-Tap Conv Prepare & Finish+Combine (ZERO cross-slot bleed!)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_conv_prepare_kernel(
+    const __nv_bfloat16* __restrict__ x,             // [T_draft, H]
+    const __nv_bfloat16* __restrict__ proj_out,      // [T_draft, 4*G]
+    const __nv_bfloat16* __restrict__ base_kernel,   // [4, H]
+    const int32_t*       __restrict__ row_local_idx, // [T_draft]
+    __nv_bfloat16*       __restrict__ y_out,         // [T_draft, H]
+    int32_t T_draft, int32_t H
+) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (t >= T_draft) return;
+
+    const int s      = __ldg(row_local_idx + t);
+    const int G      = H >> 4;
+    const int chunks = H >> 3;
+    const __nv_bfloat16* proj_row = proj_out + static_cast<int64_t>(t) * (4 * G);
+
+    for (int c = tid; c < chunks; c += 256) {
+        const int g   = c >> 1;
+        const int off = c << 3;
+        const float d0 = __bfloat162float(proj_row[0 * G + g]);
+        const float d1 = __bfloat162float(proj_row[1 * G + g]);
+
+        float b0[8], b1[8], x0[8], x1[8];
+        dmtp_load8_bf16(base_kernel + 0 * H + off, b0);
+        dmtp_load8_bf16(base_kernel + 1 * H + off, b1);
+        dmtp_load8_bf16(x + static_cast<int64_t>(t) * H + off, x0);
+        if (s >= 1) dmtp_load8_bf16(x + static_cast<int64_t>(t - 1) * H + off, x1);
+
+        uint4 ov;
+        auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float acc = (b0[i] + d0) * x0[i];
+            if (s >= 1) acc = fmaf(b1[i] + d1, x1[i], acc);
+            ob[i] = __float2bfloat16_rn(acc);
+        }
+        *reinterpret_cast<uint4*>(y_out + static_cast<int64_t>(t) * H + off) = ov;
+    }
+}
+
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_conv_finish_combine_kernel(
+    const __nv_bfloat16* __restrict__ sub_out,       // [T_draft, H]
+    const __nv_bfloat16* __restrict__ proj_out,      // [T_draft, 4*G]
+    const __nv_bfloat16* __restrict__ base_kernel,   // [4, H]
+    const float*         __restrict__ inj,           // [T_draft, 4] pre-sigmoid
+    const int32_t*       __restrict__ row_local_idx, // [T_draft]
+    float clip,
+    __nv_bfloat16*       __restrict__ S,             // [T_draft, 4, H]
+    int32_t T_draft, int32_t H
+) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (t >= T_draft) return;
+
+    const int s      = __ldg(row_local_idx + t);
+    const int G      = H >> 4;
+    const int chunks = H >> 3;
+    const __nv_bfloat16* proj_row = proj_out + static_cast<int64_t>(t) * (4 * G);
+
+    const float4 gates = reinterpret_cast<const float4*>(inj)[t];
+    const float gs0 = 2.0f / (1.0f + __expf(-gates.x));
+    const float gs1 = 2.0f / (1.0f + __expf(-gates.y));
+    const float gs2 = 2.0f / (1.0f + __expf(-gates.z));
+    const float gs3 = 2.0f / (1.0f + __expf(-gates.w));
+
+    for (int c = tid; c < chunks; c += 256) {
+        const int g   = c >> 1;
+        const int off = c << 3;
+        const float d0 = __bfloat162float(proj_row[2 * G + g]);
+        const float d1 = __bfloat162float(proj_row[3 * G + g]);
+
+        float b0[8], b1[8], x0[8], x1[8];
+        dmtp_load8_bf16(base_kernel + 2 * H + off, b0);
+        dmtp_load8_bf16(base_kernel + 3 * H + off, b1);
+        dmtp_load8_bf16(sub_out + static_cast<int64_t>(t) * H + off, x0);
+        if (s >= 1) dmtp_load8_bf16(sub_out + static_cast<int64_t>(t - 1) * H + off, x1);
+
+        float a[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float acc = (b0[i] + d0) * x0[i];
+            if (s >= 1) acc = fmaf(b1[i] + d1, x1[i], acc);
+            a[i] = dmtp_bf16_round(acc);
+            if (clip > 0.0f) a[i] = fminf(fmaxf(a[i], -clip), clip);
+        }
+
+        __nv_bfloat16* row = S + static_cast<int64_t>(t) * 4 * H + off;
+        const float gsv[4] = {gs0, gs1, gs2, gs3};
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            float sv[8];
+            dmtp_load8_bf16(row + static_cast<int64_t>(st) * H, sv);
+            uint4 ov;
+            auto* ob = reinterpret_cast<__nv_bfloat16*>(&ov);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ob[i] = __float2bfloat16_rn(fmaf(a[i], gsv[st], sv[i]));
+            *reinterpret_cast<uint4*>(row + static_cast<int64_t>(st) * H) = ov;
+        }
+    }
+}
+
+// 11) Batched Ragged DMTP Q/K Norm + RoPE (`D=256`, `rotary_dim=64`, `528 B` SMEM, 0 B spills)
+__global__ __launch_bounds__(128, 4)
+void dmtp_batch_qk_norm_rope_kernel(
+    const __nv_bfloat16* __restrict__ qkvg,          // [T_draft, 9216]
+    const float*         __restrict__ q_norm,        // [256] (1+w)
+    const float*         __restrict__ k_norm,        // [256] (1+w)
+    const int32_t*       __restrict__ row_to_seq,    // [T_draft]
+    const int32_t*       __restrict__ row_local_idx, // [T_draft]
+    const int32_t*       __restrict__ seq_frontier,  // [n_seqs]
+    __nv_bfloat16*       __restrict__ q_out,         // [T_draft, 16, 256]
+    __nv_bfloat16*       __restrict__ k_out,         // [T_draft, 2, 256]
+    __nv_bfloat16*       __restrict__ v_out,         // [T_draft, 2, 256]
+    int32_t T_draft
+) {
+    const int t    = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y); // 0..15 Q, 16..17 K, 18..19 V
+    const int tid  = static_cast<int>(threadIdx.x);
+    if (t >= T_draft) return;
+
+    const __nv_bfloat16* row = qkvg + static_cast<int64_t>(t) * kDmtpQkvgRows;
+    const __nv_bfloat16* kv  = row + 2 * kDmtpQDim;
+
+    if (head >= kDmtpQHeads + kDmtpKvHeads) {
+        const int vh = head - kDmtpQHeads - kDmtpKvHeads;
+        const __nv_bfloat16* src = kv + kDmtpKvDim + vh * kDmtpHeadDim;
+        __nv_bfloat16* dst       = v_out + static_cast<int64_t>(t) * kDmtpKvDim + vh * kDmtpHeadDim;
+        dst[tid]       = src[tid];
+        dst[tid + 128] = src[tid + 128];
+        return;
+    }
+
+    __shared__ float red[4];
+    __shared__ float xs[kDmtpHeadDim];
+    const int seq = __ldg(row_to_seq + t);
+    const int s   = __ldg(row_local_idx + t);
+    const int32_t pos = __ldg(seq_frontier + seq) + s;
+    float y0, y1;
+    if (head < kDmtpQHeads) {
+        dmtp_norm_rope_256(row + head * kDmtpHeadDim, q_norm, pos, red, xs, y0, y1);
+        __nv_bfloat16* dst = q_out + static_cast<int64_t>(t) * kDmtpQDim + head * kDmtpHeadDim;
+        dst[tid]       = __float2bfloat16_rn(y0);
+        dst[tid + 128] = __float2bfloat16_rn(y1);
+    } else {
+        const int kh = head - kDmtpQHeads;
+        dmtp_norm_rope_256(kv + kh * kDmtpHeadDim, k_norm, pos, red, xs, y0, y1);
+        __nv_bfloat16* dst = k_out + static_cast<int64_t>(t) * kDmtpKvDim + kh * kDmtpHeadDim;
+        dst[tid]       = __float2bfloat16_rn(y0);
+        dst[tid + 128] = __float2bfloat16_rn(y1);
+    }
+}
+
+// 12) Batched Ragged 5L DMTP Attention Split Kernel (`S_SPLITS = 16`, `rcap = 2112`, `16 KiB` SMEM, 0 B spills)
+//     Causal context keys in `[max(pos_base, frontier + s - W_batch) .. frontier - 1]` from `dmtp_kv_slab_[kv_slot]`
+//     + bidirectional block keys `[r0 .. r0 + B_seq - 1]` from `k_block, v_block`!
+__global__ __launch_bounds__(256, 2)
+void dmtp_batch_attn_split_kernel(
+    const __nv_bfloat16* __restrict__ q,             // [T_draft, 16, 256]
+    const __nv_bfloat16* __restrict__ k_block,       // [T_draft, 2, 256]
+    const __nv_bfloat16* __restrict__ v_block,       // [T_draft, 2, 256]
+    DmtpBatchKvSlabDesc               slab,
+    int32_t                           layer_idx,
+    const int32_t*       __restrict__ row_to_seq,    // [T_draft]
+    const int32_t*       __restrict__ row_local_idx, // [T_draft]
+    const int32_t*       __restrict__ seq_kv_slot,   // [n_seqs]
+    const int32_t*       __restrict__ seq_row_start, // [n_seqs + 1]
+    const int32_t*       __restrict__ seq_frontier,  // [n_seqs]
+    const int32_t*       __restrict__ seq_pos_base,  // [n_seqs]
+    int32_t T_draft,
+    int32_t splits,
+    float*               __restrict__ split_ws       // [T_draft, 16, splits, 260]
+) {
+    constexpr int kGroupHeads = kDmtpQHeads / kDmtpKvHeads; // 8
+    constexpr int kTileKeys   = 16;
+    constexpr float kScale    = 0.0625f;
+
+    const int split = static_cast<int>(blockIdx.x);
+    const int kvh   = static_cast<int>(blockIdx.y);
+    const int j     = static_cast<int>(blockIdx.z);
+    const int h     = static_cast<int>(threadIdx.x) >> 5;
+    const int lane  = static_cast<int>(threadIdx.x) & 31;
+    if (j >= T_draft) return;
+
+    const int seq      = __ldg(row_to_seq + j);
+    const int s_loc    = __ldg(row_local_idx + j);
+    const int kv_slot  = __ldg(seq_kv_slot + seq);
+    const int r0       = __ldg(seq_row_start + seq);
+    const int B_seq    = __ldg(seq_row_start + seq + 1) - r0;
+    const int frontier = __ldg(seq_frontier + seq);
+    const int pos_base = __ldg(seq_pos_base + seq);
+
+    const int32_t my_lo   = max(pos_base, frontier + s_loc - slab.w_dmtp);
+    const int32_t ctx_cnt = max(0, frontier - my_lo);
+    const int32_t total_k = ctx_cnt + B_seq;
+
+    const int32_t per     = (total_k + splits - 1) / splits;
+    const int32_t k_begin = split * per;
+    const int32_t k_end   = min(total_k, k_begin + per);
+
+    float* out = split_ws +
+        ((static_cast<int64_t>(j) * kDmtpQHeads + kvh * kGroupHeads + h) * splits + split) * kDmtpSplitStride;
+
+    if (k_begin >= k_end || kv_slot < 0 || kv_slot >= slab.max_slots) {
+        if (lane == 0) {
+            out[kDmtpHeadDim]     = dmtp_neg_inf();
+            out[kDmtpHeadDim + 1] = 0.0f;
+        }
+        return;
+    }
+
+    const __nv_bfloat16* k_cache = slab.dmtp_k_ptr(kv_slot, layer_idx);
+    const __nv_bfloat16* v_cache = slab.dmtp_v_ptr(kv_slot, layer_idx);
+
+    float qr[8];
+    dmtp_load8_bf16(
+        q + (static_cast<int64_t>(j) * kDmtpQHeads + kvh * kGroupHeads + h) * kDmtpHeadDim + lane * 8,
+        qr);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) qr[i] *= kScale;
+
+    float o[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float m = dmtp_neg_inf();
+    float l = 0.0f;
+
+    __shared__ alignas(16) __nv_bfloat16 s_k[kTileKeys][kDmtpHeadDim];
+    __shared__ alignas(16) __nv_bfloat16 s_v[kTileKeys][kDmtpHeadDim];
+
+    for (int32_t idx0 = k_begin; idx0 < k_end; idx0 += kTileKeys) {
+        const int count = min(kTileKeys, k_end - idx0);
+        #pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            const int idx = static_cast<int>(threadIdx.x) * 2 + r;
+            const int key = idx >> 5;
+            const int col = (idx & 31) * 8;
+            if (key < count) {
+                const int32_t li = idx0 + key;
+                if (li < ctx_cnt) {
+                    const int32_t p    = my_lo + li;
+                    const int32_t ring = p % slab.rcap_dmtp;
+                    const int64_t off  = static_cast<int64_t>(ring) * kDmtpKvDim + kvh * kDmtpHeadDim + col;
+                    *reinterpret_cast<uint4*>(&s_k[key][col]) = __ldg(reinterpret_cast<const uint4*>(k_cache + off));
+                    *reinterpret_cast<uint4*>(&s_v[key][col]) = __ldg(reinterpret_cast<const uint4*>(v_cache + off));
+                } else {
+                    const int32_t blk_row = r0 + (li - ctx_cnt);
+                    const int64_t off     = static_cast<int64_t>(blk_row) * kDmtpKvDim + kvh * kDmtpHeadDim + col;
+                    *reinterpret_cast<uint4*>(&s_k[key][col]) = __ldg(reinterpret_cast<const uint4*>(k_block + off));
+                    *reinterpret_cast<uint4*>(&s_v[key][col]) = __ldg(reinterpret_cast<const uint4*>(v_block + off));
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int tk = 0; tk < count; ++tk) {
+            float kf[8];
+            dmtp_load8_bf16(&s_k[tk][lane * 8], kf);
+            float acc = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) acc = fmaf(qr[i], kf[i], acc);
+            const float dot = dmtp_warp_sum(acc);
+
+            const float m_new = fmaxf(m, dot);
+            const float alpha = (m == dmtp_neg_inf()) ? 0.0f : __expf(m - m_new);
+            const float w     = __expf(dot - m_new);
+            l = fmaf(l, alpha, w);
+            m = m_new;
+
+            float vf[8];
+            dmtp_load8_bf16(&s_v[tk][lane * 8], vf);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) o[i] = fmaf(o[i], alpha, w * vf[i]);
+        }
+        __syncthreads();
+    }
+
+    reinterpret_cast<float4*>(out + lane * 8)[0] = make_float4(o[0], o[1], o[2], o[3]);
+    reinterpret_cast<float4*>(out + lane * 8)[1] = make_float4(o[4], o[5], o[6], o[7]);
+    if (lane == 0) {
+        out[kDmtpHeadDim]     = m;
+        out[kDmtpHeadDim + 1] = l;
+    }
+}
+
+// 13) Compact scored DMTP output rows `[scored_row_src[r]]` -> `d_scored_rows[r, H]` (0 B SMEM, 0 B spills)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_gather_scored_rows_kernel(
+    const __nv_bfloat16* __restrict__ dmtp_out,       // [T_draft, H]
+    const int32_t*       __restrict__ scored_row_src, // [n_scored]
+    __nv_bfloat16*       __restrict__ scored_out,     // [n_scored, H]
+    int32_t n_scored, int32_t H
+) {
+    const int r   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= n_scored) return;
+    const int sr     = __ldg(scored_row_src + r);
+    const int chunks = H >> 3;
+    const uint4* sp  = reinterpret_cast<const uint4*>(dmtp_out + static_cast<size_t>(sr) * H);
+    uint4*       dp  = reinterpret_cast<uint4*>(scored_out + static_cast<size_t>(r) * H);
+    for (int c = tid; c < chunks; c += 256) {
+        dp[c] = __ldg(sp + c);
+    }
+}
+
+// 14) Batched Greedy Bilinear Candidate Selector Walk (1 CTA / seq, 256T = kDmtpSelectorRank, 164 B SMEM, 0 B spills!)
+__global__ __launch_bounds__(256, 4)
+void dmtp_batch_select_candidates_kernel(
+    const float*         __restrict__ topk_vals,      // [n_scored, 16]
+    const int32_t*       __restrict__ topk_ids,       // [n_scored, 16]
+    const float*         __restrict__ g_proj,         // [n_scored, 256]
+    const __nv_bfloat16* __restrict__ pred_cb,        // [V, 256]
+    const __nv_bfloat16* __restrict__ succ_cb,        // [V, 256]
+    const int32_t*       __restrict__ t1_dev,         // [n_seqs]
+    const int32_t*       __restrict__ scored_seq_off, // [n_seqs + 1]
+    int32_t*             __restrict__ drafts_out_8x8, // [8, 8] (writes [seq, 1..k_draft-1])
+    int32_t n_seqs, int32_t vocab_size
+) {
+    const int seq = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x); // 0..255 == r in [0..kDmtpSelectorRank-1]
+    if (seq >= n_seqs) return;
+
+    const int s0 = __ldg(scored_seq_off + seq);
+    const int s1 = __ldg(scored_seq_off + seq + 1);
+    if (s0 >= s1) return;
+
+    __shared__ float   sh_red[8];
+    __shared__ float   sh_vals[kDmtpSelectorTopK];
+    __shared__ int32_t sh_ids[kDmtpSelectorTopK];
+    __shared__ int32_t sh_prev;
+
+    if (tid == 0) {
+        int32_t p = __ldg(t1_dev + seq);
+        if (p < 0 || p >= vocab_size) p = 0;
+        sh_prev = p;
+    }
+    __syncthreads();
+
+    for (int idx = s0; idx < s1; ++idx) {
+        const int slot_k = 1 + (idx - s0);
+        if (tid < kDmtpSelectorTopK) {
+            sh_vals[tid] = __ldg(topk_vals + static_cast<size_t>(idx) * kDmtpSelectorTopK + tid);
+            int32_t cid  = __ldg(topk_ids  + static_cast<size_t>(idx) * kDmtpSelectorTopK + tid);
+            if (cid < 0 || cid >= vocab_size) cid = 0;
+            sh_ids[tid]  = cid;
+        }
+        __syncthreads();
+
+        const int32_t prev = sh_prev;
+        const float p_g = __bfloat162float(__ldg(pred_cb + static_cast<int64_t>(prev) * kDmtpSelectorRank + tid)) *
+                          __ldg(g_proj + static_cast<int64_t>(idx) * kDmtpSelectorRank + tid);
+
+        float   best_sc  = dmtp_neg_inf();
+        int32_t best_tok = sh_ids[0];
+        for (int c = 0; c < kDmtpSelectorTopK; ++c) {
+            const int32_t cid = sh_ids[c];
+            const float prod  = p_g * __bfloat162float(__ldg(succ_cb + static_cast<int64_t>(cid) * kDmtpSelectorRank + tid));
+            const float ws    = dmtp_warp_sum(prod);
+            if ((tid & 31) == 0) sh_red[tid >> 5] = ws;
+            __syncthreads();
+            if (tid == 0) {
+                float dot = (sh_red[0] + sh_red[1]) + (sh_red[2] + sh_red[3]) +
+                            (sh_red[4] + sh_red[5]) + (sh_red[6] + sh_red[7]);
+                const float sc = sh_vals[c] + dot;
+                if (sc > best_sc) {
+                    best_sc  = sc;
+                    best_tok = cid;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            sh_prev = best_tok;
+            if (slot_k < 8) {
+                drafts_out_8x8[seq * 8 + slot_k] = best_tok;
+            }
+        }
+        __syncthreads();
+    }
+}
+
 } // namespace dmtp
 
 // ============================================================================
@@ -8135,7 +9008,7 @@ public:
     };
 
     OptcDmtpDrafter() = default;
-    ~OptcDmtpDrafter() { release_host_and_streams_(); }
+    ~OptcDmtpDrafter() { free_batch_scratch(); release_host_and_streams_(); }
     OptcDmtpDrafter(const OptcDmtpDrafter&) = delete;
     OptcDmtpDrafter& operator=(const OptcDmtpDrafter&) = delete;
     OptcDmtpDrafter(OptcDmtpDrafter&&) = delete;
@@ -11087,6 +11960,614 @@ private:
             dmtp::launch_dflash_topk16(
                 d_head_logits_, rows, vocab_size, nullptr, d_topk_ws_, out_vals, out_ids, stream);
         }
+    }
+
+    // ========================================================================
+    // PR #39 Batched Speculation (`c = 2..8`): Lazy Scratch (`0 B` Idle!),
+    // Batched Tap/MTP Ingest, and Batched MTP-T1 + 5L DMTP Drafting
+    // ========================================================================
+    struct LazyDmtpBatchScratch {
+        bool   allocated = false;
+        size_t total_bytes = 0;
+
+        // Per-slot saved post-Layer-39 4-stream anchor hidden state [8, 4*H]
+        __nv_bfloat16* d_slot_anchor_x = nullptr;
+
+        // Batched MTP-T1 (`T_mtp <= 32`, `n_spec <= 8`)
+        __nv_bfloat16* d_mtp_x_in      = nullptr; // [32, 4*H]
+        __nv_bfloat16* d_mtp_emb       = nullptr; // [32, H]
+        __nv_bfloat16* d_mtp_emb_n     = nullptr; // [32, H]
+        __nv_bfloat16* d_mtp_e         = nullptr; // [32, H]
+        __nv_bfloat16* d_mtp_hid_n     = nullptr; // [32, 4*H]
+        __nv_bfloat16* d_mtp_h         = nullptr; // [32, 4*H]
+        __nv_bfloat16* d_mtp_X         = nullptr; // [32, 4*H]
+        __nv_bfloat16* d_mtp_mix       = nullptr; // [32, H]
+        float*         d_mtp_inj       = nullptr; // [32, 4]
+        float*         d_mtp_inj_alt   = nullptr; // [32, 4]
+        __nv_bfloat16* d_mtp_qkv       = nullptr; // [8, 2*C_q]
+        __nv_bfloat16* d_mtp_kv_raw    = nullptr; // [32, 2*C_kv]
+        __nv_bfloat16* d_mtp_q         = nullptr; // [8, C_q]
+        __nv_bfloat16* d_mtp_attn      = nullptr; // [8, C_q]
+        __nv_bfloat16* d_mtp_y         = nullptr; // [8, H]
+        __nv_bfloat16* d_mtp_sh_gu     = nullptr; // [8, 2*Is]
+        __nv_bfloat16* d_mtp_sh_sw     = nullptr; // [8, Is]
+        __nv_bfloat16* d_mtp_sh_y      = nullptr; // [8, H]
+        float*         d_mtp_rlogits   = nullptr; // [8, E]
+        int32_t*       d_mtp_raw_exp   = nullptr; // [8 * K]
+        float*         d_mtp_raw_w     = nullptr; // [8 * K]
+        int32_t*       d_mtp_u_active  = nullptr; // [1]
+        int32_t*       d_mtp_act_exp   = nullptr; // [max_U]
+        int32_t*       d_mtp_tok_off   = nullptr; // [max_U + 1]
+        int32_t*       d_mtp_tok_ids   = nullptr; // [8 * K]
+        float*         d_mtp_tok_wts   = nullptr; // [8 * K]
+        int32_t*       d_mtp_slot_map  = nullptr; // [8 * K]
+        __nv_bfloat16* d_mtp_moe_mid   = nullptr; // [8 * K, I_moe]
+        __nv_bfloat16* d_mtp_moe_out   = nullptr; // [8 * K, H]
+        __nv_bfloat16* d_mtp_moe_y     = nullptr; // [8, H]
+        __nv_bfloat16* d_h_mtp         = nullptr; // [8, H]
+        __nv_bfloat16* d_cond_norm     = nullptr; // [8, H]
+        __nv_bfloat16* d_cond_r        = nullptr; // [8, R_cond]
+        __nv_bfloat16* d_cond_delta    = nullptr; // [8, H]
+
+        // Batched 5L DMTP (`T_draft <= 32`, `S_SPLITS = 16`)
+        __nv_bfloat16* d_dmtp_feat     = nullptr; // [32, 5*H]
+        __nv_bfloat16* d_dmtp_ctx      = nullptr; // [32, H]
+        __nv_bfloat16* d_dmtp_ctx_n    = nullptr; // [32, H]
+        __nv_bfloat16* d_dmtp_ctx_kv   = nullptr; // [32, 2*512]
+        __nv_bfloat16* d_dmtp_S        = nullptr; // [32, 4*H]
+        __nv_bfloat16* d_dmtp_m        = nullptr; // [32, H]
+        __nv_bfloat16* d_dmtp_cproj    = nullptr; // [32, 4*(H/16)]
+        __nv_bfloat16* d_dmtp_cin      = nullptr; // [32, H]
+        __nv_bfloat16* d_dmtp_qkvg     = nullptr; // [32, 9216]
+        __nv_bfloat16* d_dmtp_q        = nullptr; // [32, 4096]
+        __nv_bfloat16* d_dmtp_kb       = nullptr; // [32, 512]
+        __nv_bfloat16* d_dmtp_vb       = nullptr; // [32, 512]
+        __nv_bfloat16* d_dmtp_attn     = nullptr; // [32, 4096]
+        __nv_bfloat16* d_dmtp_sub      = nullptr; // [32, H]
+        __nv_bfloat16* d_dmtp_mlp_gu   = nullptr; // [32, 1024]
+        __nv_bfloat16* d_dmtp_mlp_h    = nullptr; // [32, 512]
+        __nv_bfloat16* d_dmtp_out      = nullptr; // [32, H]
+        float*         d_dmtp_inj      = nullptr; // [32, 4]
+        float*         d_dmtp_attn_ws  = nullptr; // [32, 16, 16, 260] = 8.13 MiB
+        __nv_bfloat16* d_scored_rows   = nullptr; // [32, H]
+        float*         d_g_proj        = nullptr; // [32, R_sel]
+        __half*        d_head_xrot     = nullptr; // [8, H]
+        float*         d_head_logits   = nullptr; // [8, head_v] (<= 7.58 MiB even without draft_head!)
+        uint64_t*      d_topk_ws       = nullptr; // [8, 64, 16]
+        float*         d_topk_vals     = nullptr; // [32, 16]
+        int32_t*       d_topk_ids      = nullptr; // [32, 16]
+        float*         d_t1_topk_vals  = nullptr; // [8, 16]
+        int32_t*       d_t1_topk_ids   = nullptr; // [8, 16]
+        int32_t*       d_t1_out        = nullptr; // [8]
+        int32_t*       d_drafts_out    = nullptr; // [8, 8]
+
+        // Device & pinned host metadata
+        dmtp::DmtpBatchIngestMetaDevice* d_ing_meta = nullptr;
+        dmtp::DmtpBatchIngestMetaDevice* h_ing_meta = nullptr;
+        dmtp::DmtpBatchDraftMetaDevice*  d_drf_meta = nullptr;
+        dmtp::DmtpBatchDraftMetaDevice*  h_drf_meta = nullptr;
+        int32_t*                         h_drafts_out = nullptr; // pinned [64]
+
+        // Backing single contiguous GPU allocation (1 cudaMalloc / 1 cudaFree!)
+        void* d_arena_base = nullptr;
+    };
+
+    LazyDmtpBatchScratch batch_sc_{};
+
+    void propose_topk16_batched_(
+        const __nv_bfloat16* x, int32_t rows, float* out_vals, int32_t* out_ids, cudaStream_t stream
+    ) {
+        if (rows <= 0) return;
+        // Chunk in slices of <= 8 rows so d_head_logits stays <= 1.5 MiB (with draft_head) / <= 7.58 MiB (fallback),
+        // AND OOV supplement is disabled (d_supp_count = nullptr) per PR #39 P0-2!
+        for (int32_t off = 0; off < rows; off += dmtp::kDmtpBatchHeadChunk) {
+            const int32_t rc = std::min<int32_t>(dmtp::kDmtpBatchHeadChunk, rows - off);
+            const __nv_bfloat16* x_sub = x + static_cast<size_t>(off) * H;
+            float*   v_sub = out_vals + static_cast<size_t>(off) * dmtp::kDmtpSelectorTopK;
+            int32_t* i_sub = out_ids  + static_cast<size_t>(off) * dmtp::kDmtpSelectorTopK;
+
+            if (has_draft_head && draft_vocab_size > 0) {
+                if (draft_head_.is_bf16()) {
+                    dmtp::launch_dmtp_bf16_gemv<true>(
+                        x_sub, draft_head_.bf16, batch_sc_.d_head_logits, rc, draft_vocab_size, H, stream);
+                } else {
+                    dmtp::dmtp_h64_rotate_bf16_to_fp16_kernel<<<static_cast<unsigned>(rc), 256, 0, stream>>>(
+                        x_sub, batch_sc_.d_head_xrot, rc, H);
+                    if (dmtp::dmtp_head_tc_enabled() && rc >= 2 && rc <= 8 && (H % 256 == 0)) {
+                        dmtp::launch_dmtp_h64_int6_head_logits_tc(
+                            batch_sc_.d_head_xrot, draft_head_.h64.qlo, draft_head_.h64.qhi, draft_head_.h64.sc,
+                            batch_sc_.d_head_logits, rc, draft_vocab_size, H, stream);
+                    } else {
+                        const unsigned grid_v = static_cast<unsigned>((draft_vocab_size + 3) / 4);
+                        dmtp::dmtp_h64_int6_head_logits_kernel<8><<<grid_v, 128, 0, stream>>>(
+                            batch_sc_.d_head_xrot, draft_head_.h64.qlo, draft_head_.h64.qhi, draft_head_.h64.sc,
+                            batch_sc_.d_head_logits, rc, draft_vocab_size, H);
+                    }
+                }
+                dmtp::launch_dflash_topk16(
+                    batch_sc_.d_head_logits, rc, draft_vocab_size, d_draft_vocab_ids_,
+                    batch_sc_.d_topk_ws, v_sub, i_sub, stream,
+                    /*supp_logits=*/nullptr, /*supp_ids=*/nullptr, /*supp_count=*/nullptr);
+            } else if (target_lm_head_.qlo != nullptr) {
+                kernels::launch_lm_head_int6_g32(
+                    x_sub, target_lm_head_.qlo, target_lm_head_.qhi, target_lm_head_.sc,
+                    batch_sc_.d_head_logits, rc, vocab_size, H, stream);
+                dmtp::launch_dflash_topk16(
+                    batch_sc_.d_head_logits, rc, vocab_size, nullptr,
+                    batch_sc_.d_topk_ws, v_sub, i_sub, stream,
+                    /*supp_logits=*/nullptr, /*supp_ids=*/nullptr, /*supp_count=*/nullptr);
+            }
+        }
+    }
+
+public:
+    size_t batch_scratch_bytes() const noexcept {
+        return batch_sc_.allocated ? batch_sc_.total_bytes : 0ULL;
+    }
+
+    size_t estimate_batch_scratch_bytes() const noexcept {
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+        const int C_q  = mtp_qsa_q_heads * mtp_qsa_head_dim;
+        const int C_kv = mtp_qsa_kv_heads * mtp_qsa_head_dim;
+        const int max_slots = dmtp::kDmtpBatchMaxSlots * mtp_top_k;
+        const int max_u     = std::min(max_slots, mtp_n_experts);
+        const int head_v    = (has_draft_head && draft_vocab_size > 0) ? draft_vocab_size : vocab_size;
+        constexpr int kT    = dmtp::kDmtpBatchMaxDraftT; // 32
+        constexpr int kS    = dmtp::kDmtpBatchMaxSlots;  // 8
+
+        size_t tot = 0ULL;
+        auto add = [&](size_t bytes) { tot += align256(bytes); };
+        add(static_cast<size_t>(kS) * 4 * H * sizeof(__nv_bfloat16)); // d_slot_anchor_x
+        add(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)); // d_mtp_x_in
+        add(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16) * 4); // emb, emb_n, e, mix
+        add(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16) * 3); // hid_n, h, X
+        add(static_cast<size_t>(kT) * 4 * sizeof(float) * 2); // inj, inj_alt
+        add(static_cast<size_t>(kS) * 2 * C_q * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * 2 * C_kv * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kS) * C_q * sizeof(__nv_bfloat16) * 2); // q, attn
+        add(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16) * 6); // y, sh_y, moe_y, h_mtp, cond_norm, cond_delta
+        add(static_cast<size_t>(kS) * 3 * mtp_shared_inter * sizeof(__nv_bfloat16)); // sh_gu, sh_sw
+        add(static_cast<size_t>(kS) * mtp_n_experts * sizeof(float));
+        add(static_cast<size_t>(max_slots) * sizeof(int32_t) * 3 + static_cast<size_t>(max_slots) * sizeof(float) * 2);
+        add(static_cast<size_t>(max_u + 2) * sizeof(int32_t) * 2);
+        add(static_cast<size_t>(max_slots) * (mtp_moe_inter + H) * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kS) * dmtp_cond_rank * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * dmtp_n_taps * H * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16) * 7); // ctx, ctx_n, m, cin, sub, out, scored_rows
+        add(static_cast<size_t>(kT) * 2 * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)); // d_dmtp_S
+        add(static_cast<size_t>(kT) * 4 * (H / dmtp::kDmtpConvGroupSz) * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * dmtp::kDmtpQkvgRows * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * (2 * dmtp::kDmtpQDim + 2 * dmtp::kDmtpKvDim) * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * 3 * dmtp::kDmtpInter * sizeof(__nv_bfloat16));
+        add(static_cast<size_t>(kT) * 4 * sizeof(float));
+        add(static_cast<size_t>(kT) * dmtp::kDmtpQHeads * dmtp::kDmtpBatchSwaSplits * dmtp::kDmtpSplitStride * sizeof(float));
+        add(static_cast<size_t>(kT) * dmtp_sel_rank * sizeof(float));
+        add(static_cast<size_t>(dmtp::kDmtpBatchHeadChunk) * H * sizeof(__half));
+        add(static_cast<size_t>(dmtp::kDmtpBatchHeadChunk) * head_v * sizeof(float));
+        add(static_cast<size_t>(dmtp::kDmtpBatchHeadChunk) * dmtp::kDmtpTopkTiles * dmtp::kDmtpSelectorTopK * sizeof(uint64_t));
+        add(static_cast<size_t>(kT + kS) * dmtp::kDmtpSelectorTopK * (sizeof(float) + sizeof(int32_t)));
+        add(sizeof(dmtp::DmtpBatchIngestMetaDevice) + sizeof(dmtp::DmtpBatchDraftMetaDevice) + 1024ULL);
+        return tot;
+    }
+
+    void free_batch_scratch() noexcept {
+        if (batch_sc_.d_arena_base) { cudaFree(batch_sc_.d_arena_base);     batch_sc_.d_arena_base = nullptr; }
+        if (batch_sc_.h_ing_meta)   { cudaFreeHost(batch_sc_.h_ing_meta);   batch_sc_.h_ing_meta   = nullptr; }
+        if (batch_sc_.h_drf_meta)   { cudaFreeHost(batch_sc_.h_drf_meta);   batch_sc_.h_drf_meta   = nullptr; }
+        if (batch_sc_.h_drafts_out) { cudaFreeHost(batch_sc_.h_drafts_out); batch_sc_.h_drafts_out = nullptr; }
+        batch_sc_ = LazyDmtpBatchScratch{};
+    }
+
+    void ensure_batch_scratch(cudaStream_t stream = nullptr) {
+        if (batch_sc_.allocated) return;
+        const int C_q       = mtp_qsa_q_heads * mtp_qsa_head_dim;
+        const int C_kv      = mtp_qsa_kv_heads * mtp_qsa_head_dim;
+        const int max_slots = dmtp::kDmtpBatchMaxSlots * mtp_top_k;
+        const int max_u     = std::min(max_slots, mtp_n_experts);
+        const int head_v    = (has_draft_head && draft_vocab_size > 0) ? draft_vocab_size : vocab_size;
+        constexpr int kT    = dmtp::kDmtpBatchMaxDraftT; // 32
+        constexpr int kS    = dmtp::kDmtpBatchMaxSlots;  // 8
+        constexpr int kHC   = dmtp::kDmtpBatchHeadChunk; // 8
+
+        auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+        const size_t total_b = estimate_batch_scratch_bytes() + 4096ULL;
+        void* base = nullptr;
+        OPTC_CK(cudaMalloc(&base, total_b));
+        OPTC_CK(cudaMemsetAsync(base, 0, total_b, stream));
+
+        uintptr_t bump_cur = reinterpret_cast<uintptr_t>(base);
+        auto carve_bytes = [&](size_t bytes) noexcept -> void* {
+            bump_cur = (bump_cur + 255ULL) & ~255ULL;
+            void* p = reinterpret_cast<void*>(bump_cur);
+            bump_cur += bytes;
+            return p;
+        };
+
+        batch_sc_.d_arena_base    = base;
+        batch_sc_.total_bytes     = total_b;
+        batch_sc_.d_slot_anchor_x = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_x_in      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_emb       = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_emb_n     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_e         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_hid_n     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_h         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_X         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_mix       = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_inj       = static_cast<float*>(carve_bytes(static_cast<size_t>(kT) * 4 * sizeof(float)));
+        batch_sc_.d_mtp_inj_alt   = static_cast<float*>(carve_bytes(static_cast<size_t>(kT) * 4 * sizeof(float)));
+        batch_sc_.d_mtp_qkv       = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * 2 * C_q * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_kv_raw    = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 2 * C_kv * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_q         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * C_q * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_attn      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * C_q * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_y         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_sh_gu     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * 2 * mtp_shared_inter * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_sh_sw     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * mtp_shared_inter * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_sh_y      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_rlogits   = static_cast<float*>(carve_bytes(static_cast<size_t>(kS) * mtp_n_experts * sizeof(float)));
+        batch_sc_.d_mtp_raw_exp   = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(max_slots) * sizeof(int32_t)));
+        batch_sc_.d_mtp_raw_w     = static_cast<float*>(carve_bytes(static_cast<size_t>(max_slots) * sizeof(float)));
+        batch_sc_.d_mtp_u_active  = static_cast<int32_t*>(carve_bytes(sizeof(int32_t)));
+        batch_sc_.d_mtp_act_exp   = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(max_u) * sizeof(int32_t)));
+        batch_sc_.d_mtp_tok_off   = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(max_u + 1) * sizeof(int32_t)));
+        batch_sc_.d_mtp_tok_ids   = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(max_slots) * sizeof(int32_t)));
+        batch_sc_.d_mtp_tok_wts   = static_cast<float*>(carve_bytes(static_cast<size_t>(max_slots) * sizeof(float)));
+        batch_sc_.d_mtp_slot_map  = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(max_slots) * sizeof(int32_t)));
+        batch_sc_.d_mtp_moe_mid   = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(max_slots) * mtp_moe_inter * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_moe_out   = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(max_slots) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_mtp_moe_y     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_h_mtp         = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_cond_norm     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_cond_r        = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * dmtp_cond_rank * sizeof(__nv_bfloat16)));
+        batch_sc_.d_cond_delta    = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kS) * H * sizeof(__nv_bfloat16)));
+
+        batch_sc_.d_dmtp_feat     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp_n_taps * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_ctx      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_ctx_n    = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_ctx_kv   = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 2 * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_S        = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_m        = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_cproj    = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 4 * (H / dmtp::kDmtpConvGroupSz) * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_cin      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_qkvg     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpQkvgRows * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_q        = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpQDim * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_kb       = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_vb       = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_attn     = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpQDim * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_sub      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_mlp_gu   = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * 2 * dmtp::kDmtpInter * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_mlp_h    = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpInter * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_out      = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_dmtp_inj      = static_cast<float*>(carve_bytes(static_cast<size_t>(kT) * 4 * sizeof(float)));
+        batch_sc_.d_dmtp_attn_ws  = static_cast<float*>(carve_bytes(
+            static_cast<size_t>(kT) * dmtp::kDmtpQHeads * dmtp::kDmtpBatchSwaSplits * dmtp::kDmtpSplitStride * sizeof(float)));
+        batch_sc_.d_scored_rows   = static_cast<__nv_bfloat16*>(carve_bytes(static_cast<size_t>(kT) * H * sizeof(__nv_bfloat16)));
+        batch_sc_.d_g_proj        = static_cast<float*>(carve_bytes(static_cast<size_t>(kT) * dmtp_sel_rank * sizeof(float)));
+        batch_sc_.d_head_xrot     = static_cast<__half*>(carve_bytes(static_cast<size_t>(kHC) * H * sizeof(__half)));
+        batch_sc_.d_head_logits   = static_cast<float*>(carve_bytes(static_cast<size_t>(kHC) * head_v * sizeof(float)));
+        batch_sc_.d_topk_ws       = static_cast<uint64_t*>(carve_bytes(static_cast<size_t>(kHC) * dmtp::kDmtpTopkTiles * dmtp::kDmtpSelectorTopK * sizeof(uint64_t)));
+        batch_sc_.d_topk_vals     = static_cast<float*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpSelectorTopK * sizeof(float)));
+        batch_sc_.d_topk_ids      = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(kT) * dmtp::kDmtpSelectorTopK * sizeof(int32_t)));
+        batch_sc_.d_t1_topk_vals  = static_cast<float*>(carve_bytes(static_cast<size_t>(kS) * dmtp::kDmtpSelectorTopK * sizeof(float)));
+        batch_sc_.d_t1_topk_ids   = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(kS) * dmtp::kDmtpSelectorTopK * sizeof(int32_t)));
+        batch_sc_.d_t1_out        = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(kS) * sizeof(int32_t)));
+        batch_sc_.d_drafts_out    = static_cast<int32_t*>(carve_bytes(static_cast<size_t>(kS) * 8 * sizeof(int32_t)));
+        batch_sc_.d_ing_meta      = static_cast<dmtp::DmtpBatchIngestMetaDevice*>(carve_bytes(sizeof(dmtp::DmtpBatchIngestMetaDevice)));
+        batch_sc_.d_drf_meta      = static_cast<dmtp::DmtpBatchDraftMetaDevice*>(carve_bytes(sizeof(dmtp::DmtpBatchDraftMetaDevice)));
+
+        OPTC_CK(cudaHostAlloc(&batch_sc_.h_ing_meta,   sizeof(dmtp::DmtpBatchIngestMetaDevice), cudaHostAllocDefault));
+        OPTC_CK(cudaHostAlloc(&batch_sc_.h_drf_meta,   sizeof(dmtp::DmtpBatchDraftMetaDevice),  cudaHostAllocDefault));
+        OPTC_CK(cudaHostAlloc(&batch_sc_.h_drafts_out, static_cast<size_t>(kS) * 8 * sizeof(int32_t), cudaHostAllocDefault));
+        std::memset(batch_sc_.h_ing_meta,   0, sizeof(dmtp::DmtpBatchIngestMetaDevice));
+        std::memset(batch_sc_.h_drf_meta,   0, sizeof(dmtp::DmtpBatchDraftMetaDevice));
+        std::memset(batch_sc_.h_drafts_out, 0, static_cast<size_t>(kS) * 8 * sizeof(int32_t));
+        batch_sc_.allocated = true;
+    }
+
+    // Batched post-verify ingest: writes accepted taps into 5L DMTP ring KV, writes intermediate MTP KV rows,
+    // and saves each slot's last accepted post-Layer-39 `dX` into `d_slot_anchor_x[kv_slot]`.
+    void ingest_taps_and_mtp_batched(
+        const __nv_bfloat16*            d_taps_5xTxH,
+        const __nv_bfloat16*            d_x_Tx4H,
+        int32_t                         T_verify,
+        const dmtp::DmtpBatchKvSlabDesc& kv_slab,
+        const dmtp::DmtpBatchIngestSeq* seqs,
+        int32_t                         n_seqs,
+        cudaStream_t                    stream = nullptr
+    ) {
+        if (n_seqs <= 0 || T_verify <= 0 || seqs == nullptr) return;
+        ensure_batch_scratch(stream);
+
+        auto& hm = *batch_sc_.h_ing_meta;
+        std::memset(&hm, 0, sizeof(hm));
+        int32_t n_taps = 0;
+        int32_t n_mtp  = 0;
+        int32_t n_anc  = 0;
+
+        for (int32_t i = 0; i < n_seqs && i < dmtp::kDmtpBatchMaxSlots; ++i) {
+            const auto& sq = seqs[i];
+            if (sq.kv_slot < 0 || sq.kv_slot >= kv_slab.max_slots || sq.n_commit <= 0) continue;
+            for (int32_t j = 0; j < sq.n_commit && n_taps < dmtp::kDmtpBatchMaxDraftT; ++j) {
+                hm.tap_src_row[n_taps] = sq.row_start + j;
+                hm.tap_kv_slot[n_taps] = sq.kv_slot;
+                hm.tap_pos[n_taps]     = sq.start_pos + j;
+                ++n_taps;
+            }
+            for (int32_t j = 0; j + 1 < sq.n_commit && n_mtp < dmtp::kDmtpBatchMaxDraftT; ++j) {
+                int32_t tk = sq.emitted_toks[j];
+                if (tk < 0 || tk >= vocab_size) tk = 0;
+                hm.mtp_src_row[n_mtp] = sq.row_start + j;
+                hm.mtp_kv_slot[n_mtp] = sq.kv_slot;
+                hm.mtp_tok[n_mtp]     = tk;
+                hm.mtp_pos[n_mtp]     = sq.start_pos + j;
+                ++n_mtp;
+            }
+            if (n_anc < dmtp::kDmtpBatchMaxSlots) {
+                hm.anchor_src_row[n_anc] = sq.row_start + sq.n_commit - 1;
+                hm.anchor_kv_slot[n_anc] = sq.kv_slot;
+                ++n_anc;
+            }
+        }
+        hm.n_taps    = n_taps;
+        hm.n_mtp     = n_mtp;
+        hm.n_anchors = n_anc;
+        if (n_taps <= 0 && n_mtp <= 0 && n_anc <= 0) return;
+
+        OPTC_CK(cudaMemcpyAsync(batch_sc_.d_ing_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream));
+
+        // 1) Save each slot's last committed dX row -> `d_slot_anchor_x[kv_slot]`
+        if (n_anc > 0 && d_x_Tx4H != nullptr) {
+            dmtp::dmtp_batch_gather_x4h_kernel<<<static_cast<unsigned>(n_anc), 256, 0, stream>>>(
+                d_x_Tx4H, batch_sc_.d_ing_meta->anchor_src_row, batch_sc_.d_ing_meta->anchor_kv_slot,
+                batch_sc_.d_slot_anchor_x, n_anc, 4 * H);
+        }
+
+        // 2) Materialize 5L DMTP context KV for all accepted rows in ONE batched pass
+        if (n_taps > 0 && d_taps_5xTxH != nullptr) {
+            dmtp::dmtp_batch_gather_taps_kernel<<<dim3(static_cast<unsigned>(n_taps), static_cast<unsigned>(dmtp_n_taps)), 256, 0, stream>>>(
+                d_taps_5xTxH, batch_sc_.d_ing_meta->tap_src_row, batch_sc_.d_dmtp_feat,
+                n_taps, T_verify, dmtp_n_taps, H);
+            run_linear_(batch_sc_.d_dmtp_feat, dmtp_fc_, batch_sc_.d_dmtp_ctx, n_taps, stream);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                batch_sc_.d_dmtp_ctx, dmtp_hidden_norm_, batch_sc_.d_dmtp_ctx_n, n_taps, H, rms_norm_eps, stream);
+            for (int l = 0; l < dmtp_num_layers; ++l) {
+                run_linear_(batch_sc_.d_dmtp_ctx_n, dmtp_layers_[static_cast<size_t>(l)].kv_slice,
+                            batch_sc_.d_dmtp_ctx_kv, n_taps, stream);
+                dmtp::dmtp_batch_ctx_kv_write_kernel<<<dim3(static_cast<unsigned>(n_taps), 2 * dmtp::kDmtpKvHeads), 128, 0, stream>>>(
+                    batch_sc_.d_dmtp_ctx_kv, dmtp_layers_[static_cast<size_t>(l)].k_norm,
+                    batch_sc_.d_ing_meta->tap_kv_slot, batch_sc_.d_ing_meta->tap_pos,
+                    kv_slab, l, n_taps);
+            }
+        }
+
+        // 3) Scatter intermediate MTP-T1 KV rows (KV-only, skips Q_gate & MoE!)
+        if (n_mtp > 0 && d_x_Tx4H != nullptr) {
+            dmtp::dmtp_batch_gather_x4h_kernel<<<static_cast<unsigned>(n_mtp), 256, 0, stream>>>(
+                d_x_Tx4H, batch_sc_.d_ing_meta->mtp_src_row, nullptr,
+                batch_sc_.d_mtp_x_in, n_mtp, 4 * H);
+            dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(n_mtp), 256, 0, stream>>>(
+                target_embed_, batch_sc_.d_ing_meta->mtp_tok, batch_sc_.d_mtp_emb, n_mtp, H);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                batch_sc_.d_mtp_emb, mtp_.pre_fc_norm_embedding, batch_sc_.d_mtp_emb_n, n_mtp, H, rms_norm_eps, stream);
+            run_linear_(batch_sc_.d_mtp_emb_n, mtp_.fc_embedding, batch_sc_.d_mtp_e, n_mtp, stream);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                batch_sc_.d_mtp_x_in, mtp_.pre_fc_norm_hidden, batch_sc_.d_mtp_hid_n, n_mtp, 4 * H, rms_norm_eps, stream);
+            run_linear_(batch_sc_.d_mtp_hid_n, mtp_.fc_hidden, batch_sc_.d_mtp_h, n_mtp * 4, stream);
+            dmtp::launch_mtp_merge_streams<__nv_bfloat16>(batch_sc_.d_mtp_h, batch_sc_.d_mtp_e, batch_sc_.d_mtp_X, n_mtp, H, stream);
+            run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.attn_hc, batch_sc_.d_mtp_inj, batch_sc_.d_mtp_mix, n_mtp, stream);
+            run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_kv, batch_sc_.d_mtp_kv_raw, n_mtp, stream);
+            dmtp::dmtp_batch_mtp_kv_scatter_kernel<true><<<
+                dim3(static_cast<unsigned>(n_mtp), static_cast<unsigned>(2 * mtp_qsa_kv_heads)), 128, 0, stream>>>(
+                nullptr, batch_sc_.d_mtp_kv_raw, mtp_.qsa_q_norm, mtp_.qsa_k_norm,
+                batch_sc_.d_ing_meta->mtp_kv_slot, batch_sc_.d_ing_meta->mtp_pos,
+                kv_slab, nullptr, n_mtp, mtp_qsa_q_heads, mtp_qsa_kv_heads, rope_theta, rms_norm_eps);
+        }
+    }
+
+    // Batched MTP-T1 (`n_seqs <= 8`) + 5L DMTP (`T_draft <= 32, S_SPLITS = 16`) drafting!
+    // Writes greedy draft tokens into `h_out_drafts_8x8[i * 8 + 0..seqs[i].k_draft-1]` (syncs stream).
+    void draft_step_batched(
+        const dmtp::DmtpBatchKvSlabDesc& kv_slab,
+        const dmtp::DmtpBatchDraftSeq*   seqs,
+        int32_t                          n_seqs,
+        int32_t*                         h_out_drafts_8x8,
+        cudaStream_t                     stream = nullptr
+    ) {
+        if (n_seqs <= 0 || seqs == nullptr || h_out_drafts_8x8 == nullptr) return;
+        ensure_batch_scratch(stream);
+
+        auto& hm = *batch_sc_.h_drf_meta;
+        std::memset(&hm, 0, sizeof(hm));
+        const int32_t eff_n = std::min<int32_t>(n_seqs, dmtp::kDmtpBatchMaxSlots);
+        int32_t row_cur    = 0;
+        int32_t scored_cur = 0;
+
+        for (int32_t i = 0; i < eff_n; ++i) {
+            const auto& sq = seqs[i];
+            int32_t anc = sq.anchor_tok;
+            if (anc < 0 || anc >= vocab_size) anc = 0;
+            const int32_t k_d = std::max<int32_t>(1, std::min<int32_t>(sq.k_draft, dmtp_total_drafts));
+            hm.seq_kv_slot[i]       = sq.kv_slot;
+            hm.seq_anchor_tok[i]    = anc;
+            hm.seq_frontier[i]      = sq.frontier;
+            hm.seq_dmtp_pos_base[i] = sq.dmtp_pos_base;
+            hm.seq_mtp_pos_base[i]  = sq.mtp_pos_base;
+            hm.seq_mtp_pos[i]       = std::max<int32_t>(0, sq.frontier - 1);
+            hm.seq_k_draft[i]       = k_d;
+            hm.seq_row_start[i]     = row_cur;
+            hm.scored_seq_off[i]    = scored_cur;
+
+            if (k_d >= 2) {
+                const int32_t b_len = k_d + 1; // [anchor, T1+delta, mask_1 .. mask_{k_d-1}]
+                if (row_cur + b_len <= dmtp::kDmtpBatchMaxDraftT) {
+                    for (int32_t s = 0; s < b_len; ++s) {
+                        hm.row_to_seq[row_cur + s]    = i;
+                        hm.row_local_idx[row_cur + s] = s;
+                    }
+                    // Rows [row_cur + 1 .. row_cur + k_d - 1] predict drafts[1 .. k_d - 1]
+                    for (int32_t s = 1; s < k_d; ++s) {
+                        hm.scored_row_src[scored_cur++] = row_cur + s;
+                    }
+                    row_cur += b_len;
+                }
+            }
+        }
+        hm.seq_row_start[eff_n]  = row_cur;
+        hm.scored_seq_off[eff_n] = scored_cur;
+        hm.n_seqs        = eff_n;
+        hm.n_dmtp_rows   = row_cur;
+        hm.n_scored_rows = scored_cur;
+
+        OPTC_CK(cudaMemcpyAsync(batch_sc_.d_drf_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream));
+
+        // 1) Batched MTP-T1 Forward (`eff_n <= 8`) -> `d_h_mtp[eff_n, H]` + `d_t1_out[eff_n]` + `d_cond_delta[eff_n, H]`
+        dmtp::dmtp_batch_gather_x4h_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+            batch_sc_.d_slot_anchor_x, batch_sc_.d_drf_meta->seq_kv_slot, nullptr,
+            batch_sc_.d_mtp_x_in, eff_n, 4 * H);
+        dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+            target_embed_, batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_mtp_emb, eff_n, H);
+        dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+            batch_sc_.d_mtp_emb, mtp_.pre_fc_norm_embedding, batch_sc_.d_mtp_emb_n, eff_n, H, rms_norm_eps, stream);
+        run_linear_(batch_sc_.d_mtp_emb_n, mtp_.fc_embedding, batch_sc_.d_mtp_e, eff_n, stream);
+        dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+            batch_sc_.d_mtp_x_in, mtp_.pre_fc_norm_hidden, batch_sc_.d_mtp_hid_n, eff_n, 4 * H, rms_norm_eps, stream);
+        run_linear_(batch_sc_.d_mtp_hid_n, mtp_.fc_hidden, batch_sc_.d_mtp_h, eff_n * 4, stream);
+        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(batch_sc_.d_mtp_h, batch_sc_.d_mtp_e, batch_sc_.d_mtp_X, eff_n, H, stream);
+
+        run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.attn_hc, batch_sc_.d_mtp_inj, batch_sc_.d_mtp_mix, eff_n, stream);
+        run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_q_gate, batch_sc_.d_mtp_qkv, eff_n, stream);
+        run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_kv, batch_sc_.d_mtp_kv_raw, eff_n, stream);
+        dmtp::dmtp_batch_mtp_kv_scatter_kernel<false><<<
+            dim3(static_cast<unsigned>(eff_n), static_cast<unsigned>(mtp_qsa_q_heads + 2 * mtp_qsa_kv_heads)), 128, 0, stream>>>(
+            batch_sc_.d_mtp_qkv, batch_sc_.d_mtp_kv_raw, mtp_.qsa_q_norm, mtp_.qsa_k_norm,
+            batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos,
+            kv_slab, batch_sc_.d_mtp_q, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads, rope_theta, rms_norm_eps);
+        dmtp::dmtp_batch_mtp_attn_kernel<<<
+            dim3(static_cast<unsigned>(mtp_qsa_q_heads), static_cast<unsigned>(eff_n)), 32, 0, stream>>>(
+            batch_sc_.d_mtp_q, batch_sc_.d_mtp_qkv,
+            batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos, batch_sc_.d_drf_meta->seq_mtp_pos_base,
+            kv_slab, batch_sc_.d_mtp_attn, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads);
+        run_linear_(batch_sc_.d_mtp_attn, mtp_.qsa_o_proj, batch_sc_.d_mtp_y, eff_n, stream);
+
+        run_hc_readout_<true>(batch_sc_.d_mtp_X, batch_sc_.d_mtp_y, batch_sc_.d_mtp_inj, mtp_.mlp_hc,
+                              batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_mix, eff_n, stream);
+
+        // Shared expert + Routed MoE (`eff_n <= 8`)
+        run_linear_(batch_sc_.d_mtp_mix, mtp_.shared_gate_up, batch_sc_.d_mtp_sh_gu, eff_n, stream);
+        dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((eff_n * mtp_shared_inter + 255) / 256), 256, 0, stream>>>(
+            batch_sc_.d_mtp_sh_gu, batch_sc_.d_mtp_sh_sw, eff_n, mtp_shared_inter);
+        run_linear_(batch_sc_.d_mtp_sh_sw, mtp_.shared_down, batch_sc_.d_mtp_sh_y, eff_n, stream);
+
+        kernels::launch_router_topk_sort(
+            batch_sc_.d_mtp_mix, mtp_.moe.w_gate, batch_sc_.d_mtp_rlogits,
+            batch_sc_.d_mtp_raw_exp, batch_sc_.d_mtp_raw_w,
+            batch_sc_.d_mtp_u_active, batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off,
+            batch_sc_.d_mtp_tok_ids, batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
+            eff_n, H, mtp_n_experts, mtp_top_k, stream);
+        const int u_grid = std::min(eff_n * mtp_top_k, mtp_n_experts);
+        kernels::launch_moe_nvfp4_grouped(
+            batch_sc_.d_mtp_mix,
+            mtp_.moe.wg_q4, mtp_.moe.wg_s1, mtp_.moe.wg_s2,
+            mtp_.moe.wu_q4, mtp_.moe.wu_s1, mtp_.moe.wu_s2,
+            mtp_.moe.wd_q4, mtp_.moe.wd_s1, mtp_.moe.wd_s2,
+            batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off, batch_sc_.d_mtp_tok_ids,
+            batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
+            batch_sc_.d_mtp_moe_mid, batch_sc_.d_mtp_moe_out, batch_sc_.d_mtp_moe_y,
+            eff_n, mtp_top_k, u_grid, H, mtp_moe_inter, stream, batch_sc_.d_mtp_u_active);
+        dmtp::dmtp_batch_mtp_moe_epilogue_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+            batch_sc_.d_mtp_mix, batch_sc_.d_mtp_moe_y, batch_sc_.d_mtp_sh_y,
+            mtp_.shared_expert_gate, batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_X, eff_n, H);
+
+        run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.final_hc, nullptr, batch_sc_.d_h_mtp, eff_n, stream);
+
+        propose_topk16_batched_(batch_sc_.d_h_mtp, eff_n, batch_sc_.d_t1_topk_vals, batch_sc_.d_t1_topk_ids, stream);
+        dmtp::dmtp_batch_t1_greedy_kernel<<<1, 32, 0, stream>>>(
+            batch_sc_.d_t1_topk_ids, batch_sc_.d_t1_out, batch_sc_.d_drafts_out, eff_n, vocab_size);
+
+        // 2) Batched 5L DMTP Block Diffusion (`row_cur <= 32, S_SPLITS = 16`) if any slot requested `k_draft >= 2`
+        if (row_cur > 0 && scored_cur > 0) {
+            dmtp::launch_mtp_prefix_conditioner_batched(
+                batch_sc_.d_h_mtp, dmtp_cond_.norm, dmtp_cond_.down, dmtp_cond_.proj,
+                batch_sc_.d_cond_norm, batch_sc_.d_cond_r, batch_sc_.d_cond_delta,
+                eff_n, H, dmtp_cond_rank, rms_norm_eps, stream);
+
+            dmtp::dmtp_batch_embed_block_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                target_embed_,
+                batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
+                batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_t1_out, batch_sc_.d_cond_delta,
+                batch_sc_.d_dmtp_S, row_cur, H, vocab_size, dmtp_mask_base);
+
+            for (int l = 0; l < dmtp_num_layers; ++l) {
+                const auto& L = dmtp_layers_[static_cast<size_t>(l)];
+                // Attn sub-block
+                run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.attn_hc,
+                                       batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
+                run_linear_(batch_sc_.d_dmtp_m, L.attention_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
+                dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
+                    batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
+                run_linear_(batch_sc_.d_dmtp_cin, L.qkvg, batch_sc_.d_dmtp_qkvg, row_cur, stream);
+                dmtp::dmtp_batch_qk_norm_rope_kernel<<<
+                    dim3(static_cast<unsigned>(row_cur), dmtp::kDmtpQHeads + 2 * dmtp::kDmtpKvHeads), 128, 0, stream>>>(
+                    batch_sc_.d_dmtp_qkvg, L.q_norm, L.k_norm,
+                    batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
+                    batch_sc_.d_drf_meta->seq_frontier,
+                    batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb, row_cur);
+                dmtp::dmtp_batch_attn_split_kernel<<<
+                    dim3(dmtp::kDmtpBatchSwaSplits, dmtp::kDmtpKvHeads, static_cast<unsigned>(row_cur)), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb,
+                    kv_slab, l,
+                    batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
+                    batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_row_start,
+                    batch_sc_.d_drf_meta->seq_frontier, batch_sc_.d_drf_meta->seq_dmtp_pos_base,
+                    row_cur, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_attn_ws);
+                dmtp::dmtp_attn_merge_kernel<<<dim3(dmtp::kDmtpQHeads, static_cast<unsigned>(row_cur)), dmtp::kDmtpHeadDim, 0, stream>>>(
+                    batch_sc_.d_dmtp_attn_ws, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_qkvg, batch_sc_.d_dmtp_attn);
+                run_linear_(batch_sc_.d_dmtp_attn, L.o_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
+                dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
+                    batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_attn,
+                    batch_sc_.d_dmtp_S, row_cur, H);
+
+                // MLP sub-block
+                run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.mlp_hc,
+                                       batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
+                run_linear_(batch_sc_.d_dmtp_m, L.mlp_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
+                dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
+                    batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
+                run_linear_(batch_sc_.d_dmtp_cin, L.gate_up, batch_sc_.d_dmtp_mlp_gu, row_cur, stream);
+                dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((row_cur * dmtp::kDmtpInter + 255) / 256), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_mlp_gu, batch_sc_.d_dmtp_mlp_h, row_cur, dmtp::kDmtpInter);
+                run_linear_(batch_sc_.d_dmtp_mlp_h, L.down_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
+                dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
+                    batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_mlp,
+                    batch_sc_.d_dmtp_S, row_cur, H);
+            }
+
+            // Final HC mixer -> gather scored rows -> chunked topk16 + g_proj -> batched candidate selector!
+            run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, dmtp_hc_mixer_,
+                                   nullptr, batch_sc_.d_dmtp_out, row_cur, stream);
+            dmtp::dmtp_batch_gather_scored_rows_kernel<<<static_cast<unsigned>(scored_cur), 256, 0, stream>>>(
+                batch_sc_.d_dmtp_out, batch_sc_.d_drf_meta->scored_row_src, batch_sc_.d_scored_rows, scored_cur, H);
+            propose_topk16_batched_(batch_sc_.d_scored_rows, scored_cur, batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, stream);
+            dmtp::launch_dmtp_bf16_gemv<true>(
+                batch_sc_.d_scored_rows, dmtp_sel_.hidden_projection, batch_sc_.d_g_proj,
+                scored_cur, dmtp_sel_rank, H, stream);
+            dmtp::dmtp_batch_select_candidates_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+                batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, batch_sc_.d_g_proj,
+                dmtp_sel_.predecessor_codebook, dmtp_sel_.successor_codebook,
+                batch_sc_.d_t1_out, batch_sc_.d_drf_meta->scored_seq_off,
+                batch_sc_.d_drafts_out, eff_n, vocab_size);
+        }
+
+        OPTC_CK(cudaMemcpyAsync(batch_sc_.h_drafts_out, batch_sc_.d_drafts_out,
+                                static_cast<size_t>(eff_n) * 8 * sizeof(int32_t),
+                                cudaMemcpyDeviceToHost, stream));
+        OPTC_CK(cudaStreamSynchronize(stream));
+        std::memcpy(h_out_drafts_8x8, batch_sc_.h_drafts_out, static_cast<size_t>(eff_n) * 8 * sizeof(int32_t));
     }
 };
 

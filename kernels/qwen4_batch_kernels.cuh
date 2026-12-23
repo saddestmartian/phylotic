@@ -1082,8 +1082,8 @@ inline void launch_qwen4_batch_ple_dilated_conv_decode(
     }
 }
 
-// Kernel 2: PLE Dilated Conv1d Varlen Prefill (`T <= 512`, `n_seqs <= 64`, 0 SMEM, 0 spills, 0 `[R+UR]`)
-template <int DILATION>
+// Kernel 2: PLE Dilated Conv1d Varlen Prefill / Spec Verify (`T <= 512`, `n_seqs <= 64`, 0 SMEM, 0 spills, 0 `[R+UR]`)
+template <int DILATION, bool SPEC_READ_ONLY = false>
 static __global__ __launch_bounds__(256, 4)
 void qwen4_batch_ple_dilated_conv_varlen_kernel(
     const __nv_bfloat16* __restrict__ gv_raw,
@@ -1093,7 +1093,8 @@ void qwen4_batch_ple_dilated_conv_varlen_kernel(
     __nv_bfloat16*       __restrict__ X_hc4,
     const int32_t*       __restrict__ d_seq_slot_id,
     const int32_t*       __restrict__ d_seq_row_start,
-    int n_seqs, int C, int runtime_dilation
+    int n_seqs, int C, int runtime_dilation,
+    __nv_bfloat16*       __restrict__ d_ple_conv_in_cache
 ) {
     const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int q = static_cast<int>(blockIdx.y);
@@ -1122,10 +1123,15 @@ void qwen4_batch_ple_dilated_conv_varlen_kernel(
     const int i0 = 12 - 3 * runtime_dilation;
     const int i1 = 12 - 2 * runtime_dilation;
     const int i2 = 12 - 1 * runtime_dilation;
+    const bool copy_cache = SPEC_READ_ONLY && (d_ple_conv_in_cache != nullptr) && (d_ple_conv_in_cache != gv_norm);
 
     for (int t = t_beg; t < t_end; ++t) {
         const size_t off = static_cast<size_t>(t) * C + c;
-        const float x = __bfloat162float(__ldg(gv_norm + off));
+        const __nv_bfloat16 x_bf = __ldg(gv_norm + off);
+        if constexpr (SPEC_READ_ONLY) {
+            if (copy_cache) d_ple_conv_in_cache[off] = x_bf;
+        }
+        const float x = __bfloat162float(x_bf);
         float t0, t1, t2;
         if constexpr (DILATION == 3) {
             t0 = h3; t1 = h6; t2 = h9;
@@ -1146,12 +1152,14 @@ void qwen4_batch_ple_dilated_conv_varlen_kernel(
         h8 = h9; h9 = h10; h10 = h11; h11 = x;
     }
 
-    st[0] = __float2bfloat16(h0);  st[1] = __float2bfloat16(h1);
-    st[2] = __float2bfloat16(h2);  st[3] = __float2bfloat16(h3);
-    st[4] = __float2bfloat16(h4);  st[5] = __float2bfloat16(h5);
-    st[6] = __float2bfloat16(h6);  st[7] = __float2bfloat16(h7);
-    st[8] = __float2bfloat16(h8);  st[9] = __float2bfloat16(h9);
-    st[10] = __float2bfloat16(h10); st[11] = __float2bfloat16(h11);
+    if constexpr (!SPEC_READ_ONLY) {
+        st[0] = __float2bfloat16(h0);  st[1] = __float2bfloat16(h1);
+        st[2] = __float2bfloat16(h2);  st[3] = __float2bfloat16(h3);
+        st[4] = __float2bfloat16(h4);  st[5] = __float2bfloat16(h5);
+        st[6] = __float2bfloat16(h6);  st[7] = __float2bfloat16(h7);
+        st[8] = __float2bfloat16(h8);  st[9] = __float2bfloat16(h9);
+        st[10] = __float2bfloat16(h10); st[11] = __float2bfloat16(h11);
+    }
 }
 
 inline void launch_qwen4_batch_ple_dilated_conv_varlen(
@@ -1163,20 +1171,101 @@ inline void launch_qwen4_batch_ple_dilated_conv_varlen(
     const int32_t*                 d_seq_slot_id,
     const int32_t*                 d_seq_row_start,
     int n_seqs, int C, int dilation,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* d_ple_conv_in_cache = nullptr
 ) {
     if (n_seqs <= 0 || C <= 0) return;
     const dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(n_seqs));
-    if (dilation == 3) {
-        qwen4_batch_ple_dilated_conv_varlen_kernel<3><<<grid, 256, 0, stream>>>(
-            gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 3);
-    } else if (dilation == 4) {
-        qwen4_batch_ple_dilated_conv_varlen_kernel<4><<<grid, 256, 0, stream>>>(
-            gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 4);
+    if (!spec_read_only) {
+        if (dilation == 3) {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<3, false><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 3, nullptr);
+        } else if (dilation == 4) {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<4, false><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 4, nullptr);
+        } else {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<0, false><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, dilation, nullptr);
+        }
     } else {
-        qwen4_batch_ple_dilated_conv_varlen_kernel<0><<<grid, 256, 0, stream>>>(
-            gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, dilation);
+        if (dilation == 3) {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<3, true><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 3, d_ple_conv_in_cache);
+        } else if (dilation == 4) {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<4, true><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, 4, d_ple_conv_in_cache);
+        } else {
+            qwen4_batch_ple_dilated_conv_varlen_kernel<0, true><<<grid, 256, 0, stream>>>(
+                gv_raw, gv_norm, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, dilation, d_ple_conv_in_cache);
+        }
     }
+}
+
+// Kernel 2b: PLE Dilated Conv1d Post-Verify Selective Commit (0 B SMEM, 0 B spills, 0 `[R+UR]`)
+static __global__ __launch_bounds__(256, 4)
+void qwen4_batch_ple_spec_commit_kernel(
+    const __nv_bfloat16* __restrict__ d_ple_conv_in_cache, // [n_rows, C]
+    Qwen4BatchStateSlabDesc           slab,
+    const int32_t*       __restrict__ d_seq_slot_id,       // [n_seqs]
+    const int32_t*       __restrict__ d_seq_row_start,     // [n_seqs + 1]
+    const int32_t*       __restrict__ d_seq_n_commit,      // [n_seqs] exact a_i >= 0
+    int n_seqs, int C
+) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int q = static_cast<int>(blockIdx.y);
+    if (c >= C || q >= n_seqs) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int32_t a = __ldg(d_seq_n_commit + q);
+    if (a <= 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = t_beg + a;
+    __nv_bfloat16* st = slab.ple_conv_ptr(slot) + static_cast<size_t>(c) * 12;
+
+    if (a >= 12) {
+        #pragma unroll
+        for (int k = 0; k < 12; ++k) {
+            st[k] = __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_end - 12 + k) * C + c);
+        }
+        return;
+    }
+
+    // Read all 12 new values BEFORE mutating st[0..11] (zero dynamic register indexing -> 0 [R+UR]!)
+    const __nv_bfloat16 n0  = (0  + a < 12) ? __ldg(st + (0  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (0  + a - 12)) * C + c);
+    const __nv_bfloat16 n1  = (1  + a < 12) ? __ldg(st + (1  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (1  + a - 12)) * C + c);
+    const __nv_bfloat16 n2  = (2  + a < 12) ? __ldg(st + (2  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (2  + a - 12)) * C + c);
+    const __nv_bfloat16 n3  = (3  + a < 12) ? __ldg(st + (3  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (3  + a - 12)) * C + c);
+    const __nv_bfloat16 n4  = (4  + a < 12) ? __ldg(st + (4  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (4  + a - 12)) * C + c);
+    const __nv_bfloat16 n5  = (5  + a < 12) ? __ldg(st + (5  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (5  + a - 12)) * C + c);
+    const __nv_bfloat16 n6  = (6  + a < 12) ? __ldg(st + (6  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (6  + a - 12)) * C + c);
+    const __nv_bfloat16 n7  = (7  + a < 12) ? __ldg(st + (7  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (7  + a - 12)) * C + c);
+    const __nv_bfloat16 n8  = (8  + a < 12) ? __ldg(st + (8  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (8  + a - 12)) * C + c);
+    const __nv_bfloat16 n9  = (9  + a < 12) ? __ldg(st + (9  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (9  + a - 12)) * C + c);
+    const __nv_bfloat16 n10 = (10 + a < 12) ? __ldg(st + (10 + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (10 + a - 12)) * C + c);
+    const __nv_bfloat16 n11 = (11 + a < 12) ? __ldg(st + (11 + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (11 + a - 12)) * C + c);
+
+    st[0] = n0; st[1] = n1; st[2] = n2;  st[3] = n3;
+    st[4] = n4; st[5] = n5; st[6] = n6;  st[7] = n7;
+    st[8] = n8; st[9] = n9; st[10] = n10; st[11] = n11;
+}
+
+inline void launch_qwen4_batch_ple_spec_commit(
+    const __nv_bfloat16*           d_ple_conv_in_cache,
+    const Qwen4BatchStateSlabDesc& slab,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_seq_n_commit,
+    int n_seqs, int C,
+    cudaStream_t stream = nullptr
+) {
+    if (n_seqs <= 0 || C <= 0 || d_ple_conv_in_cache == nullptr) return;
+    const dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(n_seqs));
+    qwen4_batch_ple_spec_commit_kernel<<<grid, 256, 0, stream>>>(
+        d_ple_conv_in_cache, slab, d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, C);
 }
 
 // ============================================================================
@@ -1290,7 +1379,8 @@ inline void launch_qwen4_batch_gdn_conv_silu_l2norm_decode(
         qkvz_in, slab, gdn_layer_idx, conv_w, Q, K, V, Z, d_row_to_slot, B, Hk, Hv, eps);
 }
 
-// Kernel 4: Batched GDN Conv1d + SiLU + L2-Norm Varlen Prefill (`T <= 512`, `n_seqs <= 64`, 16 B SMEM, 0 spills)
+// Kernel 4: Batched GDN Conv1d + SiLU + L2-Norm Varlen Prefill / Spec Verify (`T <= 512`, `n_seqs <= 64`, 16 B SMEM, 0 spills)
+template <bool SPEC_READ_ONLY = false>
 static __global__ __launch_bounds__(128, 6)
 void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
     const __nv_bfloat16* __restrict__ qkvz_in,
@@ -1303,7 +1393,8 @@ void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
     __nv_bfloat16*       __restrict__ Z,
     const int32_t*       __restrict__ d_seq_slot_id,
     const int32_t*       __restrict__ d_seq_row_start,
-    int n_seqs, int Hk, int Hv, float eps
+    int n_seqs, int Hk, int Hv, float eps,
+    __nv_bfloat16*       __restrict__ spec_conv_in_dst
 ) {
     const int h = static_cast<int>(blockIdx.x);
     const int q = static_cast<int>(blockIdx.y);
@@ -1350,14 +1441,22 @@ void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
     if (h >= 2 * Hk) {
         const int hv = h - 2 * Hk;
         for (int t = t_beg; t < t_end; ++t) {
-            const float x = __bfloat162float(__ldg(qkvz_in + static_cast<size_t>(t) * tot + c));
+            const __nv_bfloat16 x_bf = __ldg(qkvz_in + static_cast<size_t>(t) * tot + c);
+            if constexpr (SPEC_READ_ONLY) {
+                if (spec_conv_in_dst != nullptr) {
+                    spec_conv_in_dst[static_cast<size_t>(t) * C_qkv + c] = x_bf;
+                }
+            }
+            const float x = __bfloat162float(x_bf);
             const float y = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
             V[(static_cast<size_t>(t) * Hv + hv) * 128 + d] = __float2bfloat16(y / (1.0f + __expf(-y)));
             s0 = s1; s1 = s2; s2 = x;
         }
-        cs_ptr[0] = __float2bfloat16(s0);
-        cs_ptr[1] = __float2bfloat16(s1);
-        cs_ptr[2] = __float2bfloat16(s2);
+        if constexpr (!SPEC_READ_ONLY) {
+            cs_ptr[0] = __float2bfloat16(s0);
+            cs_ptr[1] = __float2bfloat16(s1);
+            cs_ptr[2] = __float2bfloat16(s2);
+        }
         return;
     }
 
@@ -1371,7 +1470,13 @@ void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
     __shared__ alignas(16) float sm[4];
 
     for (int t = t_beg; t < t_end; ++t) {
-        const float x    = __bfloat162float(__ldg(qkvz_in + static_cast<size_t>(t) * tot + c));
+        const __nv_bfloat16 x_bf = __ldg(qkvz_in + static_cast<size_t>(t) * tot + c);
+        if constexpr (SPEC_READ_ONLY) {
+            if (spec_conv_in_dst != nullptr) {
+                spec_conv_in_dst[static_cast<size_t>(t) * C_qkv + c] = x_bf;
+            }
+        }
+        const float x    = __bfloat162float(x_bf);
         const float y    = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
         const float v_bf = __bfloat162float(__float2bfloat16(y / (1.0f + __expf(-y))));
         s0 = s1; s1 = s2; s2 = x;
@@ -1389,9 +1494,11 @@ void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
         __syncthreads();
     }
 
-    cs_ptr[0] = __float2bfloat16(s0);
-    cs_ptr[1] = __float2bfloat16(s1);
-    cs_ptr[2] = __float2bfloat16(s2);
+    if constexpr (!SPEC_READ_ONLY) {
+        cs_ptr[0] = __float2bfloat16(s0);
+        cs_ptr[1] = __float2bfloat16(s1);
+        cs_ptr[2] = __float2bfloat16(s2);
+    }
 }
 
 inline void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
@@ -1407,12 +1514,19 @@ inline void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
     const int32_t*                 d_seq_row_start,
     int n_seqs, int Hk, int Hv,
     float eps = 1e-6f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* spec_conv_in_dst = nullptr
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(2 * Hk + 2 * Hv), static_cast<unsigned>(n_seqs));
-    qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel<<<grid, 128, 0, stream>>>(
-        qkvz_in, slab, gdn_layer_idx, conv_w, Q, K, V, Z, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+    if (!spec_read_only) {
+        qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel<false><<<grid, 128, 0, stream>>>(
+            qkvz_in, slab, gdn_layer_idx, conv_w, Q, K, V, Z, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, nullptr);
+    } else {
+        qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel<true><<<grid, 128, 0, stream>>>(
+            qkvz_in, slab, gdn_layer_idx, conv_w, Q, K, V, Z, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, spec_conv_in_dst);
+    }
 }
 
 // Kernel 5: Batched GDN Decode Step + RMSNorm + Output Gate (+ optional WHT-64 FP16 output)
@@ -1596,9 +1710,9 @@ inline void launch_qwen4_batch_gdn_decode_step(
     }
 }
 
-// Kernel 6: Batched GDN Varlen Prefill Recurrence + RMSNorm + Output Gate (+ optional WHT-64)
-// Loads S ONCE into `s_reg[64]`, loops over all tokens of sequence `q`, writes S ONCE at end (0 B spill!)
-template <bool USE_SIGMOID, bool DO_WHT64>
+// Kernel 6: Batched GDN Varlen Prefill / Spec Verify Recurrence + RMSNorm + Output Gate (+ optional WHT-64)
+// Loads S ONCE into `s_reg[64]`, loops over all tokens of sequence `q`, writes S ONCE at end (unless SPEC_READ_ONLY!) (0 B spill!)
+template <bool USE_SIGMOID, bool DO_WHT64, bool SPEC_READ_ONLY = false>
 static __global__ __launch_bounds__(256, 1)
 void qwen4_batch_gdn_varlen_prefill_kernel(
     Qwen4BatchStateSlabDesc           slab,
@@ -1742,9 +1856,11 @@ void qwen4_batch_gdn_varlen_prefill_kernel(
         }
     }
 
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    if constexpr (!SPEC_READ_ONLY) {
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        }
     }
 }
 
@@ -1765,27 +1881,197 @@ inline void launch_qwen4_batch_gdn_varlen_prefill(
     bool use_sigmoid = true,
     bool do_wht64    = false,
     float eps        = 1e-6f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs));
-    if (use_sigmoid) {
-        if (do_wht64) {
-            qwen4_batch_gdn_varlen_prefill_kernel<true, true><<<grid, 256, 0, stream>>>(
-                slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+    if (!spec_read_only) {
+        if (use_sigmoid) {
+            if (do_wht64) {
+                qwen4_batch_gdn_varlen_prefill_kernel<true, true, false><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_varlen_prefill_kernel<true, false, false><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            }
         } else {
-            qwen4_batch_gdn_varlen_prefill_kernel<true, false><<<grid, 256, 0, stream>>>(
-                slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            if (do_wht64) {
+                qwen4_batch_gdn_varlen_prefill_kernel<false, true, false><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_varlen_prefill_kernel<false, false, false><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            }
         }
     } else {
-        if (do_wht64) {
-            qwen4_batch_gdn_varlen_prefill_kernel<false, true><<<grid, 256, 0, stream>>>(
-                slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+        if (use_sigmoid) {
+            if (do_wht64) {
+                qwen4_batch_gdn_varlen_prefill_kernel<true, true, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_varlen_prefill_kernel<true, false, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            }
         } else {
-            qwen4_batch_gdn_varlen_prefill_kernel<false, false><<<grid, 256, 0, stream>>>(
-                slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            if (do_wht64) {
+                qwen4_batch_gdn_varlen_prefill_kernel<false, true, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            } else {
+                qwen4_batch_gdn_varlen_prefill_kernel<false, false, true><<<grid, 256, 0, stream>>>(
+                    slab, gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+            }
         }
     }
+}
+
+// Kernel 6b: Fused GDN Post-Verify Selective Commit (ALL n_gdn_layers x n_seqs x Hv, S + conv, 0 B SMEM, 0 B spills, 0 `[R+UR]`)
+static __global__ __launch_bounds__(256, 1)
+void qwen4_batch_gdn_spec_commit_kernel(
+    Qwen4BatchStateSlabDesc           slab,
+    const __nv_bfloat16* __restrict__ spec_gdn_K_all,       // [n_gdn, spec_T_stride, Hk, 128]
+    const __nv_bfloat16* __restrict__ spec_gdn_V_all,       // [n_gdn, spec_T_stride, Hv, 128]
+    const float*         __restrict__ spec_gdn_dec_all,     // [n_gdn, spec_T_stride, Hv]
+    const float*         __restrict__ spec_gdn_beta_all,    // [n_gdn, spec_T_stride, Hv]
+    const __nv_bfloat16* __restrict__ spec_gdn_conv_in_all, // [n_gdn, spec_T_stride, C_qkv]
+    const int32_t*       __restrict__ d_seq_slot_id,        // [n_seqs]
+    const int32_t*       __restrict__ d_seq_row_start,      // [n_seqs + 1]
+    const int32_t*       __restrict__ d_seq_n_commit,       // [n_seqs] exact a_i >= 0
+    int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv
+) {
+    constexpr int D = 128;
+    const int hv = static_cast<int>(blockIdx.x);
+    const int q  = static_cast<int>(blockIdx.y);
+    const int gi = static_cast<int>(blockIdx.z);
+    if (hv >= Hv || q >= n_seqs || gi >= n_gdn_layers) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int32_t a = __ldg(d_seq_n_commit + q);
+    if (a <= 0) return;
+
+    const int tid   = static_cast<int>(threadIdx.x); // 0..255
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = t_beg + a;
+
+    // 1) Replay exact `a` accepted rows onto `slab.S[slot, gi, hv]` (0 B SMEM, L1-cached K uint4!)
+    const int hk  = hv / (Hv / Hk);
+    const int r   = tid >> 1;
+    const int hlf = tid & 1;
+    const int c0  = hlf * (D / 2);
+
+    const size_t C_k = static_cast<size_t>(Hk) * D;
+    const size_t C_v = static_cast<size_t>(Hv) * D;
+    const __nv_bfloat16* K_layer    = spec_gdn_K_all    + static_cast<size_t>(gi) * spec_T_stride * C_k;
+    const __nv_bfloat16* V_layer    = spec_gdn_V_all    + static_cast<size_t>(gi) * spec_T_stride * C_v;
+    const float*         dec_layer  = spec_gdn_dec_all  + static_cast<size_t>(gi) * spec_T_stride * Hv;
+    const float*         beta_layer = spec_gdn_beta_all + static_cast<size_t>(gi) * spec_T_stride * Hv;
+
+    float* S_base  = slab.gdn_s_ptr(slot, gi);
+    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
+    float s_reg[D / 2];
+    #pragma unroll
+    for (int i = 0; i < D / 8; ++i) {
+        const float4 v4 = s_ptr4[i];
+        s_reg[i * 4 + 0] = v4.x;
+        s_reg[i * 4 + 1] = v4.y;
+        s_reg[i * 4 + 2] = v4.z;
+        s_reg[i * 4 + 3] = v4.w;
+    }
+
+    for (int t = t_beg; t < t_end; ++t) {
+        const float alpha = __expf(__ldg(dec_layer  + static_cast<size_t>(t) * Hv + hv));
+        const float bt    = __ldg(beta_layer + static_cast<size_t>(t) * Hv + hv);
+        const float v_r   = __bfloat162float(__ldg(V_layer + (static_cast<size_t>(t) * Hv + hv) * D + r));
+        const __nv_bfloat16* k_ptr = K_layer + (static_cast<size_t>(t) * Hk + hk) * D + c0;
+
+        float pred_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 kraw = __ldg(reinterpret_cast<const uint4*>(k_ptr + i * 8));
+            const auto* kb2  = reinterpret_cast<const __nv_bfloat162*>(&kraw);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 kf = __bfloat1622float2(kb2[p]);
+                const int idx   = i * 8 + p * 2;
+                const float s0  = s_reg[idx + 0] * alpha;
+                const float s1  = s_reg[idx + 1] * alpha;
+                s_reg[idx + 0]  = s0;
+                s_reg[idx + 1]  = s1;
+                pred_part       = fmaf(s0, kf.x, pred_part);
+                pred_part       = fmaf(s1, kf.y, pred_part);
+            }
+        }
+        const float pred_r  = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 1);
+        const float delta_r = bt * (v_r - pred_r);
+
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 kraw = __ldg(reinterpret_cast<const uint4*>(k_ptr + i * 8));
+            const auto* kb2  = reinterpret_cast<const __nv_bfloat162*>(&kraw);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 kf = __bfloat1622float2(kb2[p]);
+                const int idx   = i * 8 + p * 2;
+                s_reg[idx + 0]  = fmaf(delta_r, kf.x, s_reg[idx + 0]);
+                s_reg[idx + 1]  = fmaf(delta_r, kf.y, s_reg[idx + 1]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < D / 8; ++i) {
+        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    }
+
+    // 2) Update `slab.conv[slot, gi]` to exact tail at `a - 1` across all `C_qkv` channels (strided by `Hv * 256`)
+    if (spec_gdn_conv_in_all != nullptr) {
+        const int C_qkv = static_cast<int>(2 * C_k + C_v);
+        const __nv_bfloat16* conv_in_layer = spec_gdn_conv_in_all + static_cast<size_t>(gi) * spec_T_stride * C_qkv;
+        __nv_bfloat16* conv_base = slab.gdn_conv_ptr(slot, gi);
+        const int stride = Hv * 256;
+        for (int c = hv * 256 + tid; c < C_qkv; c += stride) {
+            __nv_bfloat16* cs_ptr = conv_base + static_cast<size_t>(c) * 3;
+            __nv_bfloat16 n0, n1, n2;
+            if (a >= 3) {
+                n0 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 3) * C_qkv + c);
+                n1 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 2) * C_qkv + c);
+                n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
+            } else if (a == 2) {
+                n0 = __ldg(cs_ptr + 2);
+                n1 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 2) * C_qkv + c);
+                n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
+            } else { // a == 1
+                n0 = __ldg(cs_ptr + 1);
+                n1 = __ldg(cs_ptr + 2);
+                n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
+            }
+            cs_ptr[0] = n0;
+            cs_ptr[1] = n1;
+            cs_ptr[2] = n2;
+        }
+    }
+}
+
+inline void launch_qwen4_batch_gdn_spec_commit(
+    const Qwen4BatchStateSlabDesc& slab,
+    const __nv_bfloat16*           spec_gdn_K_all,
+    const __nv_bfloat16*           spec_gdn_V_all,
+    const float*                   spec_gdn_dec_all,
+    const float*                   spec_gdn_beta_all,
+    const __nv_bfloat16*           spec_gdn_conv_in_all,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_seq_n_commit,
+    int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv,
+    cudaStream_t stream = nullptr
+) {
+    if (n_seqs <= 0 || n_gdn_layers <= 0 || Hk <= 0 || Hv <= 0) return;
+    const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs), static_cast<unsigned>(n_gdn_layers));
+    qwen4_batch_gdn_spec_commit_kernel<<<grid, 256, 0, stream>>>(
+        slab, spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
+        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv);
 }
 
 // ============================================================================
@@ -2196,9 +2482,10 @@ inline void launch_qwen4_batch_qsa_idx_k_pack_decode(
         QK_raw, k_norm_w, slab, kv_desc, qsa_layer_idx, d_row_to_slot, d_row_pos, B, H_idx, rope_theta, eps);
 }
 
-// Kernel 9b: Batched QSA Indexer K Pack — Varlen Prefill (`T <= 512`, `n_seqs <= 64`, 528 B SMEM, 0 spills)
+// Kernel 9b: Batched QSA Indexer K Pack — Varlen Prefill / Spec Verify (`T <= 512`, `n_seqs <= 64`, 528 B SMEM, 0 spills)
 // When `save_trailing_raw == false`, preserves pre-step `slab.idx_k_raw` so Kernel 10c can compute exact
-// causal self-block scores across chunk splits; call `launch_qwen4_batch_qsa_idx_k_save_tail_varlen` after scoring!
+// causal self-block scores across chunk splits; call `launch_qwen4_batch_qsa_idx_k_save_tail_varlen` after scoring
+// (or `launch_qwen4_batch_qsa_idx_k_spec_commit` post-verify when `spec_idx_k_raw_dst != nullptr`!).
 static __global__ __launch_bounds__(128, 6)
 void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
     const __nv_bfloat16* __restrict__ QK_raw,
@@ -2211,7 +2498,8 @@ void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
     const int32_t*       __restrict__ d_row_pos,
     int n_seqs, int H_idx,
     float rope_theta, float eps,
-    int save_trailing_raw
+    int save_trailing_raw,
+    float*               __restrict__ spec_idx_k_raw_dst
 ) {
     constexpr int D_IDX = 128;
     const int q = static_cast<int>(blockIdx.x);
@@ -2231,6 +2519,13 @@ void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
     const int blk_end = pos_end >> 2;
     const int stride  = (H_idx + 1) * D_IDX;
     const int k_off   = H_idx * D_IDX + d;
+
+    if (spec_idx_k_raw_dst != nullptr) {
+        for (int r = t_beg; r < t_end; ++r) {
+            spec_idx_k_raw_dst[static_cast<size_t>(r) * D_IDX + d] =
+                __bfloat162float(__ldg(QK_raw + static_cast<size_t>(r) * stride + k_off));
+        }
+    }
 
     float* raw_ptr = slab.idx_k_raw_ptr(slot, qsa_layer_idx);
     __shared__ float sh_v[D_IDX];
@@ -2268,6 +2563,104 @@ void qwen4_batch_qsa_idx_k_pack_varlen_kernel(
             }
         }
     }
+}
+
+// Kernel 9d: Post-Verify QSA Indexer Selective Commit across ALL QSA layers & seqs (528 B SMEM, 0 B spills, 0 `[R+UR]`)
+// Repacks every touched 4-token block in [start_pos .. start_pos + a_i - 1] into paged sub[2..3] BEFORE updating
+// `slab.idx_k_raw[slot, qi]` with the exact trailing `min(4, a_i)` accepted raw keys!
+static __global__ __launch_bounds__(128, 6)
+void qwen4_batch_qsa_idx_k_spec_commit_kernel(
+    const float*         __restrict__ spec_idx_k_raw_all, // [n_qsa_layers, spec_T_stride, 128]
+    const float* const*  __restrict__ d_k_norm_ptrs,      // [n_qsa_layers] -> lw.qsa_idx_kn (nullable per layer)
+    Qwen4BatchStateSlabDesc           slab,
+    Qwen4BatchQsaKvDesc               kv_desc,
+    const int32_t*       __restrict__ d_seq_slot_id,      // [n_seqs]
+    const int32_t*       __restrict__ d_seq_row_start,    // [n_seqs + 1]
+    const int32_t*       __restrict__ d_row_pos,          // [n_rows]
+    const int32_t*       __restrict__ d_seq_n_commit,     // [n_seqs] exact a_i >= 0
+    int spec_T_stride, int n_seqs, int n_qsa_layers,
+    float rope_theta, float eps
+) {
+    constexpr int D_IDX = 128;
+    const int q  = static_cast<int>(blockIdx.x);
+    const int qi = static_cast<int>(blockIdx.y);
+    const int d  = static_cast<int>(threadIdx.x);
+    if (q >= n_seqs || qi >= n_qsa_layers) return;
+
+    const float* k_norm_w = d_k_norm_ptrs[qi];
+    if (k_norm_w == nullptr) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int32_t a = __ldg(d_seq_n_commit + q);
+    if (a <= 0) return;
+
+    const int t_beg   = __ldg(d_seq_row_start + q);
+    const int pos_beg = __ldg(d_row_pos + t_beg);
+    const int pos_end = pos_beg + a - 1;
+    const int blk_beg = pos_beg >> 2;
+    const int blk_end = pos_end >> 2;
+
+    const float* spec_raw = spec_idx_k_raw_all + static_cast<size_t>(qi) * spec_T_stride * D_IDX;
+    float* raw_ptr        = slab.idx_k_raw_ptr(slot, qi);
+
+    __shared__ float sh_v[D_IDX];
+    __shared__ float sh_r[4];
+
+    if (kv_desc.num_sub_tensors >= 4) {
+        for (int blk = blk_beg; blk <= blk_end; ++blk) {
+            const int p0  = blk << 2;
+            const int cnt = min(4, pos_end - p0 + 1);
+            float sum_v = 0.0f;
+            for (int j = 0; j < cnt; ++j) {
+                const int abs_p = p0 + j;
+                if (abs_p < pos_beg) {
+                    sum_v += raw_ptr[static_cast<size_t>(j) * D_IDX + d];
+                } else {
+                    const int r = t_beg + (abs_p - pos_beg);
+                    sum_v += __ldg(spec_raw + static_cast<size_t>(r) * D_IDX + d);
+                }
+            }
+            const float mean_v = sum_v / static_cast<float>(cnt);
+            detail::idx_pack_mean_to_paged_128(
+                mean_v, k_norm_w, kv_desc, qi, slot, blk, rope_theta, eps, sh_v, sh_r, d);
+            __syncthreads();
+        }
+    }
+
+    // Now safely update `slab.idx_k_raw[slot, qi]` with trailing partial block [blk_end*4 .. pos_end]
+    const int p0_end  = blk_end << 2;
+    const int cnt_end = pos_end - p0_end + 1;
+    for (int j = 0; j < cnt_end; ++j) {
+        const int abs_p = p0_end + j;
+        if (abs_p >= pos_beg) {
+            const int r = t_beg + (abs_p - pos_beg);
+            raw_ptr[static_cast<size_t>(j) * D_IDX + d] = __ldg(spec_raw + static_cast<size_t>(r) * D_IDX + d);
+        }
+    }
+}
+
+inline void launch_qwen4_batch_qsa_idx_k_spec_commit(
+    const float*                   spec_idx_k_raw_all,
+    const float* const*            d_k_norm_ptrs,
+    const Qwen4BatchStateSlabDesc& slab,
+    const Qwen4BatchQsaKvDesc&     kv_desc,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_row_pos,
+    const int32_t*                 d_seq_n_commit,
+    int spec_T_stride, int n_seqs, int n_qsa_layers,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr
+) {
+    if (n_seqs <= 0 || n_qsa_layers <= 0 || spec_idx_k_raw_all == nullptr || d_k_norm_ptrs == nullptr) return;
+    const dim3 grid(static_cast<unsigned>(n_seqs), static_cast<unsigned>(n_qsa_layers));
+    qwen4_batch_qsa_idx_k_spec_commit_kernel<<<grid, 128, 0, stream>>>(
+        spec_idx_k_raw_all, d_k_norm_ptrs, slab, kv_desc,
+        d_seq_slot_id, d_seq_row_start, d_row_pos, d_seq_n_commit,
+        spec_T_stride, n_seqs, n_qsa_layers, rope_theta, eps);
 }
 
 // Kernel 9c: Save trailing partial block into `slab.idx_k_raw` after varlen self-block scoring (0 SMEM, 0 spills!)
@@ -2324,13 +2717,14 @@ inline void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr,
-    bool save_trailing_raw = true
+    bool save_trailing_raw = true,
+    float* spec_idx_k_raw_dst = nullptr
 ) {
     (void)D_idx;
     if (n_seqs <= 0 || kv_desc.num_sub_tensors < 4) return;
     qwen4_batch_qsa_idx_k_pack_varlen_kernel<<<static_cast<unsigned>(n_seqs), 128, 0, stream>>>(
         QK_raw, k_norm_w, slab, kv_desc, qsa_layer_idx, d_seq_slot_id, d_seq_row_start, d_row_pos,
-        n_seqs, H_idx, rope_theta, eps, save_trailing_raw ? 1 : 0);
+        n_seqs, H_idx, rope_theta, eps, save_trailing_raw ? 1 : 0, spec_idx_k_raw_dst);
 }
 
 inline void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
