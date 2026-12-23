@@ -509,6 +509,23 @@ inline bool optc_muse_verify_checksum() noexcept {
     return enabled;
 }
 
+inline bool optc_muse_spec_allow_m4() noexcept {
+    const char* v = detail::batch_spec_getenv("OPTC_MUSE_SPEC_ALLOW_M4");
+    if (!v) return false;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end != '\0') ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    if (v == end) return false;
+    if (detail::batch_spec_ascii_iequals(v, end, "0") ||
+        detail::batch_spec_ascii_iequals(v, end, "off") ||
+        detail::batch_spec_ascii_iequals(v, end, "false") ||
+        detail::batch_spec_ascii_iequals(v, end, "no")) {
+        return false;
+    }
+    return true;
+}
+
 inline bool optc_muse_skip_dead_l51() noexcept {
     static const bool enabled = optc_muse_env_flag("OPTC_MUSE_SKIP_DEAD_L51", true);
     return enabled;
@@ -5364,11 +5381,11 @@ public:
     }
 
     size_t batch_committed_slab_bytes() const noexcept override {
-        size_t tot = 0ULL;
-        if (target_swa_slab_.is_valid()) tot += target_swa_slab_.committed_bytes();
-        if (draft_swa_slab_.is_valid())  tot += draft_swa_slab_.committed_bytes();
-        tot += batch_spec_arena_bytes_;
-        return tot;
+        // Report only mandatory target SWA slab commitment for admission headroom;
+        // evictable draft_swa_slab_ + batch_spec_arena_bytes_ stay tracked in
+        // batch_vmm_committed_bytes() as the GPU OOM guard and can be evicted
+        // whenever mandatory KV pages or new slots need VRAM.
+        return target_swa_slab_.is_valid() ? target_swa_slab_.committed_bytes() : 0ULL;
     }
 
     size_t batch_pinned_kv_bytes() const noexcept override {
@@ -9081,7 +9098,12 @@ private:
 
         est_extra = compute_est_extra(new_commit_pages);
         if (new_commit_pages <= 0) return true;
-        return check_unified_vram_headroom_locked(est_extra);
+        if (check_unified_vram_headroom_locked(est_extra)) return true;
+        if (allow_evict_draft && batch_spec_scratch_.allocated()) {
+            release_batch_spec_scratch_locked();
+            return check_unified_vram_headroom_locked(est_extra);
+        }
+        return false;
     }
 
     void populate_batch_pool_stats(BatchStepResult& res) const {
@@ -9674,11 +9696,13 @@ private:
                 swa_ring_cap_, shape_.swa_window + 8);
         }
         batch_caps_.supports_batch_speculation     = batch_enabled && draft_geom_ok && swa_zero_rb_ok;
+        batch_caps_.batch_spec_default_on          = true;
+        batch_caps_.batch_spec_auto_max_slots      = dense_launch::kDFlash2BatchMaxSlots;
         batch_caps_.batch_spec_max_slots           = dense_launch::kDFlash2BatchMaxSlots;
         batch_caps_.batch_spec_max_k_low           = has_drafter_
             ? std::min(7, std::max(0, dflash2_cfg_.block_size - 1)) : 7;
         batch_caps_.batch_spec_max_k_high          = has_drafter_
-            ? std::min(3, std::max(0, dflash2_cfg_.block_size - 1)) : 3;
+            ? std::min(1, std::max(0, dflash2_cfg_.block_size - 1)) : 1;
         batch_caps_.separate_decode_prefill_budget = true;
 
         batch_ready_ = batch_enabled;
@@ -10129,27 +10153,17 @@ private:
         if (n_real_ops < 2 || n_real_ops > dense_launch::kDFlash2BatchMaxSlots) {
             return false; // Auto-disabled for c < 2 or c > 8
         }
-        if (!ensure_batch_spec_resources_locked()) {
-            return false; // Tight VRAM headroom -> graceful non-spec fallback
-        }
-
-        const int V     = shape_.vocab_size;
-        const int H     = dflash2_cfg_.hidden_size;
-        const int I_d   = dflash2_cfg_.intermediate_size;
-        const int Hq_d  = dflash2_cfg_.q_heads;
-        const int Hkv_d = dflash2_cfg_.kv_heads;
-        const int G_d   = H / dflash2_cfg_.conv_group_size;
-        const int R_d   = dflash2_cfg_.selector_rank;
-        const int K_sel = dflash2_cfg_.selector_top_k;
-        const int c_kv  = 2 * Hkv_d * dense_launch::kDFlash2HeadDim;
 
         std::array<bool, dense_launch::kDenseBatchMaxSlots>        op_failed{};
         std::array<std::string, dense_launch::kDenseBatchMaxSlots> op_err{};
         std::array<int32_t, dense_launch::kDenseBatchMaxSlots>     op_k{};
         std::array<bool, dense_launch::kDenseBatchMaxSlots>        slot_bt_dirty{};
-        int valid_ops = 0;
+        int valid_ops       = 0;
+        int n_spec_eligible = 0;
 
-        // 1. Validate ops, allocate guaranteed 1-token Global KV pages, and resolve initial per-slot `K_i`.
+        // 1a. Validate ops and count `n_spec_eligible` (can draft K_i > 0 OR needs 1-step warm-in)
+        // BEFORE allocating spec scratch/slabs so ineligible batches run the bucketed CUDA-graph path
+        // with 0 B spec allocation!
         for (int i = 0; i < n_ops; ++i) {
             const auto& op = plan.seq_ops[static_cast<size_t>(i)];
             if (op.slot_id < 0) continue;
@@ -10166,37 +10180,61 @@ private:
                 op_err[static_cast<size_t>(i)]    = "Batch step op position or token slice out of bounds";
                 continue;
             }
+            const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+            const int32_t max_k_budget = std::max<int32_t>(0, op.max_emit_tokens - 1);
+            const int32_t max_k_ctx    = std::max<int32_t>(0, (max_ctx_ - 1) - op.start_pos);
+            const int32_t max_k_draft  = std::max<int32_t>(0, dflash2_cfg_.block_size - 1);
+            const int32_t max_k_swa    = std::max<int32_t>(0, swa_ring_cap_ - shape_.swa_window - 1);
+            const int32_t max_k_geom   = std::min({plan.spec_draft_k, max_k_budget, max_k_ctx, max_k_draft, max_k_swa});
+            if (op.allow_spec && !sl.use_pen && op.max_emit_tokens >= 2 && max_k_geom > 0) {
+                ++n_spec_eligible;
+            }
+            ++valid_ops;
+        }
+        if (n_spec_eligible == 0 || valid_ops < 2) {
+            return false; // Fall back to bucketed CUDA-graph path WITHOUT allocating spec resources
+        }
 
-            auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+        auto sync_dirty_bt = [&]() {
             if (n_global_ > 0 && global_kv_pool_.is_valid()) {
+                for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
+                    if (slot_bt_dirty[static_cast<size_t>(sid)]) {
+                        OPTC_CK(global_kv_pool_.sync_slot_block_table_to_device(sid, st_main_)
+                                    ? cudaSuccess : cudaErrorUnknown);
+                        slot_bt_dirty[static_cast<size_t>(sid)] = false;
+                    }
+                }
+            }
+        };
+
+        // 1b. Reserve ALL mandatory 1-token anchor pages (`start_pos + 1`) and CoW write guards FIRST,
+        // WITH `allow_evict_draft = true`, BEFORE allocating optional spec resources!
+        // If any mandatory 1-token page still declines after evicting draft slabs/scratch, return false
+        // cleanly so the non-spec path handles it (NEVER fail a slot just to keep optional draft memory).
+        if (n_global_ > 0 && global_kv_pool_.is_valid()) {
+            for (int i = 0; i < n_ops; ++i) {
+                const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+                if (op.slot_id < 0 || op_failed[static_cast<size_t>(i)]) continue;
+                auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+
                 const int32_t pages_base = (op.start_pos + 1 + kKvPageTokens - 1) / kKvPageTokens;
                 if (pages_base > sl.num_global_pages) {
                     const int32_t delta = pages_base - sl.num_global_pages;
-                    if (!ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/false)) {
-                        op_failed[static_cast<size_t>(i)] = true;
-                        op_err[static_cast<size_t>(i)]    = "Global KV page commit exceeds unified VRAM budget ceiling";
-                        continue;
-                    }
-                    if (sl.lease_id != 0ULL) {
-                        const int32_t need_mat = sl.lease_materialized + delta;
-                        if (need_mat > sl.lease_reserved) {
-                            const int32_t ext = need_mat - sl.lease_reserved;
-                            if (!global_kv_pool_.try_extend_lease(sl.lease_id, ext)) {
-                                op_failed[static_cast<size_t>(i)] = true;
-                                op_err[static_cast<size_t>(i)]    = "Global KV pool lease extension failed: " + global_kv_pool_.last_error();
-                                continue;
-                            }
-                            sl.lease_reserved += ext;
-                        }
+                    if (!ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/true)) {
+                        sync_dirty_bt();
+                        return false;
                     }
                     std::vector<int32_t> new_pages;
                     if (!global_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
-                        op_failed[static_cast<size_t>(i)] = true;
-                        op_err[static_cast<size_t>(i)]    = "Global KV page allocation failed: " + global_kv_pool_.last_error();
-                        continue;
+                        sync_dirty_bt();
+                        return false;
                     }
                     sl.num_global_pages += delta;
-                    if (sl.lease_id != 0ULL) sl.lease_materialized += delta;
+                    if (sl.lease_id != 0ULL) {
+                        const int32_t covered = std::min(
+                            delta, std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized));
+                        sl.lease_materialized += covered;
+                    }
                     slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                 }
                 const int32_t lp0 = op.start_pos / kKvPageTokens;
@@ -10205,22 +10243,50 @@ private:
                     const int32_t old_pid = (static_cast<size_t>(lp0) < bt_before.size())
                         ? bt_before[static_cast<size_t>(lp0)] : -1;
                     if (old_pid >= 0 && global_kv_pool_.page_refcount(old_pid) > 1 &&
-                        !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/false)) {
-                        op_failed[static_cast<size_t>(i)] = true;
-                        op_err[static_cast<size_t>(i)]    = "Global KV CoW page commit exceeds unified VRAM budget ceiling";
-                        continue;
+                        !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/true)) {
+                        sync_dirty_bt();
+                        return false;
                     }
                     const int32_t wp = global_kv_pool_.ensure_writable_page(op.slot_id, lp0, st_main_, sl.lease_id);
                     if (wp < 0) {
-                        op_failed[static_cast<size_t>(i)] = true;
-                        op_err[static_cast<size_t>(i)]    = "Global KV CoW writable guard failed: " + global_kv_pool_.last_error();
-                        continue;
+                        sync_dirty_bt();
+                        return false;
                     }
                     if (wp != old_pid) {
                         slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                        if (sl.lease_id != 0ULL && sl.lease_materialized < sl.lease_reserved) {
+                            ++sl.lease_materialized;
+                        }
                     }
                 }
             }
+        }
+
+        // 1c. Lazily provision optional batch spec scratch + draft SWA slab ONLY AFTER mandatory
+        // anchor pages are secured.
+        if (!ensure_batch_spec_resources_locked()) {
+            sync_dirty_bt();
+            return false; // Tight VRAM headroom -> graceful non-spec fallback
+        }
+
+        const int V     = shape_.vocab_size;
+        const int H     = dflash2_cfg_.hidden_size;
+        const int I_d   = dflash2_cfg_.intermediate_size;
+        const int Hq_d  = dflash2_cfg_.q_heads;
+        const int Hkv_d = dflash2_cfg_.kv_heads;
+        const int G_d   = H / dflash2_cfg_.conv_group_size;
+        const int R_d   = dflash2_cfg_.selector_rank;
+        const int K_sel = dflash2_cfg_.selector_top_k;
+        const int c_kv  = 2 * Hkv_d * dense_launch::kDFlash2HeadDim;
+
+        // 1d. Continuity guard and per-slot `K_i` resolution with default `T_verify <= 16`
+        // single-pass BF16-act M2 exactness clamp (ZERO M4 drift vs K=0 decode by default!).
+        std::array<int32_t, dense_launch::kDenseBatchMaxSlots> op_k_geom{};
+        int n_draft_capable = 0;
+        for (int i = 0; i < n_ops; ++i) {
+            const auto& op = plan.seq_ops[static_cast<size_t>(i)];
+            if (op.slot_id < 0 || op_failed[static_cast<size_t>(i)]) continue;
+            auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
 
             // Continuity guard: invalidate draft KV if position has a gap (`c > 8 -> c <= 8` or non-spec step).
             if (sl.draft_kv_valid &&
@@ -10229,46 +10295,43 @@ private:
                 sl.draft_kv_len   = 0;
             }
 
-            int32_t k_i = 0;
             if (op.allow_spec && !sl.use_pen && sl.draft_kv_valid && sl.has_draft_swa_slab) {
                 const int32_t max_k_budget = std::max<int32_t>(0, op.max_emit_tokens - 1);
                 const int32_t max_k_ctx    = std::max<int32_t>(0, (max_ctx_ - 1) - op.start_pos);
                 const int32_t max_k_draft  = std::max<int32_t>(0, dflash2_cfg_.block_size - 1);
                 const int32_t max_k_swa    = std::max<int32_t>(0, swa_ring_cap_ - shape_.swa_window - 1);
-                k_i = std::min({plan.spec_draft_k, max_k_budget, max_k_ctx, max_k_draft, max_k_swa});
-            }
-            op_k[static_cast<size_t>(i)] = k_i;
-            ++valid_ops;
-        }
-
-        if (valid_ops == 0) {
-            res.ok = true;
-            res.slot_outputs.reserve(static_cast<size_t>(n_ops));
-            for (int i = 0; i < n_ops; ++i) {
-                const auto& op = plan.seq_ops[static_cast<size_t>(i)];
-                if (op.slot_id < 0) continue;
-                BatchStepSlotOutput out{};
-                out.slot_id   = op.slot_id;
-                out.failed    = op_failed[static_cast<size_t>(i)];
-                out.error_msg = op_err[static_cast<size_t>(i)];
-                if (op.slot_id >= 0 && op.slot_id < batch_max_slots_configured_) {
-                    out.pages_allocated = batch_slots_[static_cast<size_t>(op.slot_id)].num_global_pages;
+                const int32_t k_geom = std::min({plan.spec_draft_k, max_k_budget, max_k_ctx, max_k_draft, max_k_swa});
+                op_k_geom[static_cast<size_t>(i)] = k_geom;
+                if (k_geom > 0) {
+                    ++n_draft_capable;
                 }
-                res.slot_outputs.push_back(std::move(out));
             }
-            populate_batch_pool_stats(res);
-            res.step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
-            return true;
         }
 
-        // Enforce hard `T_verify <= 32` ceiling defensively.
+        const bool allow_m4_verify =
+            optc_muse_spec_allow_m4() ||
+            (optc_batch_spec_k_low_override() > 0) ||
+            (optc_batch_spec_k_high_override() > 1);
+        const bool clamp_t16 = !allow_m4_verify;
+        int32_t k_cap = plan.spec_draft_k;
+        if (clamp_t16 && n_draft_capable > 0) {
+            const int32_t avail_draft_rows = std::max<int32_t>(0, 16 - valid_ops);
+            const int32_t t16_k_cap = std::max<int32_t>(1, avail_draft_rows / n_draft_capable);
+            k_cap = std::min(k_cap, t16_k_cap);
+        }
+
         int32_t tot_rows = 0;
         for (int i = 0; i < n_ops; ++i) {
             const auto& op = plan.seq_ops[static_cast<size_t>(i)];
             if (op.slot_id < 0 || op_failed[static_cast<size_t>(i)]) continue;
-            tot_rows += op_k[static_cast<size_t>(i)] + 1;
+            const int32_t k_i = std::min(op_k_geom[static_cast<size_t>(i)], k_cap);
+            op_k[static_cast<size_t>(i)] = k_i;
+            tot_rows += k_i + 1;
         }
-        while (tot_rows > dense_launch::kDFlash2BatchMaxTokens) {
+
+        // Enforce hard `T_verify` ceiling defensively (16 in default BF16-act M2 mode; 32 in M4/override mode).
+        const int32_t max_verify_rows = clamp_t16 ? 16 : dense_launch::kDFlash2BatchMaxTokens;
+        while (tot_rows > max_verify_rows) {
             int best_i = -1;
             int32_t best_k = 0;
             for (int i = 0; i < n_ops; ++i) {
@@ -10284,7 +10347,8 @@ private:
             --tot_rows;
         }
 
-        // 2. P0-6: Safe speculative lookahead Global KV page allocation — clamp `K_i` on decline, NEVER fail slot!
+        // 2. P0-6: Safe speculative lookahead Global KV page allocation — NEVER evict draft slabs,
+        // NEVER leak lease reservation on failure, clamp `K_i` down to pages already held on decline!
         if (n_global_ > 0 && global_kv_pool_.is_valid()) {
             for (int i = 0; i < n_ops; ++i) {
                 const auto& op = plan.seq_ops[static_cast<size_t>(i)];
@@ -10297,27 +10361,19 @@ private:
                 if (need_pages_spec > sl.num_global_pages) {
                     const int32_t delta = need_pages_spec - sl.num_global_pages;
                     bool spec_alloc_ok = ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/false);
-                    int32_t extended_lease = 0;
-                    if (spec_alloc_ok && sl.lease_id != 0ULL) {
-                        const int32_t need_mat = sl.lease_materialized + delta;
-                        if (need_mat > sl.lease_reserved) {
-                            const int32_t ext = need_mat - sl.lease_reserved;
-                            if (global_kv_pool_.try_extend_lease(sl.lease_id, ext)) {
-                                sl.lease_reserved += ext;
-                                extended_lease = ext;
-                            } else {
-                                spec_alloc_ok = false;
-                            }
-                        }
-                    }
                     if (spec_alloc_ok) {
+                        // Call `alloc_pages_for_slot` directly without pre-calling `try_extend_lease`
+                        // so a failed allocation leaves zero leaked unmaterialized lease reservation.
                         std::vector<int32_t> new_pages;
                         if (global_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
                             sl.num_global_pages += delta;
-                            if (sl.lease_id != 0ULL) sl.lease_materialized += delta;
+                            if (sl.lease_id != 0ULL) {
+                                const int32_t covered = std::min(
+                                    delta, std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized));
+                                sl.lease_materialized += covered;
+                            }
                             slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                         } else {
-                            (void)extended_lease;
                             spec_alloc_ok = false;
                         }
                     }
@@ -10350,6 +10406,9 @@ private:
                             }
                             if (wp != old_pid) {
                                 slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
+                                if (sl.lease_id != 0ULL && sl.lease_materialized < sl.lease_reserved) {
+                                    ++sl.lease_materialized;
+                                }
                             }
                         }
                     }
@@ -10359,13 +10418,7 @@ private:
         }
 
         // Sync dirty device page tables and SWA/draft pointer tables before launching kernels.
-        if (n_global_ > 0 && global_kv_pool_.is_valid()) {
-            for (int sid = 0; sid < batch_max_slots_configured_; ++sid) {
-                if (slot_bt_dirty[static_cast<size_t>(sid)]) {
-                    OPTC_CK(global_kv_pool_.sync_slot_block_table_to_device(sid, st_main_) ? cudaSuccess : cudaErrorUnknown);
-                }
-            }
-        }
+        sync_dirty_bt();
         if (swa_slab_ptrs_dirty_ && n_swa_ > 0 && target_swa_slab_.is_valid()) {
             OPTC_CK(target_swa_slab_.sync_slot_ptrs_to_device(st_main_) ? cudaSuccess : cudaErrorUnknown);
             swa_slab_ptrs_dirty_ = false;
@@ -10647,7 +10700,6 @@ private:
 
             int32_t n_emit_out   = 0;
             int32_t n_commit_pos = 1;
-            int32_t accepted_s   = 0;
             bool    hit_eos      = false;
 
             const int32_t t0 = read_target(0);
@@ -10661,7 +10713,6 @@ private:
                 for (int32_t j = 0; j < k_s && n_emit_out < max_emit; ++j) {
                     const int32_t d_j = bs.h_draft_toks[r0 + 1 + j];
                     if (read_target(j) != d_j) break;
-                    ++accepted_s;
                     const int32_t next_t = read_target(j + 1);
                     if (next_t < 0 || next_t >= V || is_eos_token(next_t)) {
                         hit_eos      = true;
@@ -10672,6 +10723,7 @@ private:
                     n_commit_pos = j + 2;
                 }
             }
+            const int32_t accepted_s = std::max<int32_t>(0, std::min<int32_t>(k_s, n_commit_pos - 1));
 
             // Zero-Rollback SWA + Global KV rewind: `swa_ring_cap_ >= W + 8` keeps `[cur_pos - W .. cur_pos - 1]` intact!
             sl.cur_pos          = op.start_pos + n_commit_pos;
@@ -10707,7 +10759,7 @@ private:
             const int op_i = ordered_ops[static_cast<size_t>(s)];
             const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
             auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
-            if (sl.use_pen) continue; // Penalty slots always stay at `K_i = 0`
+            if (!op.allow_spec || sl.use_pen) continue; // Ineligible/penalty slots stay at `K_i = 0`
 
             if (!sl.has_draft_swa_slab && draft_swa_slab_.is_valid()) {
                 const auto st_d = draft_swa_slab_.stats();
