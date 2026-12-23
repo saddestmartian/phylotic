@@ -1316,6 +1316,23 @@ inline void launch_nvfp4_dense_linear(
         X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K);
 }
 
+// Wave M7-3: Unified Fused NVFP4 `gate_up + SwiGLU` Launcher (`T=1..16`, opt-in `OPTC_MUSE_M7_T16_OPT=1`)
+//   - Wraps `launch_nvfp4_t16_m2_gate_up_swiglu` with `optc_use_muse_t1_pdl()`.
+//   - Returns `true` iff launched; returns `false` when `OPTC_MUSE_M7_T16_OPT=0` or ineligible
+//     (caller falls back to `launch_nvfp4_dense_linear(gate_up)` + `launch_swiglu_packed_bf16`).
+inline bool launch_nvfp4_dense_gate_up_swiglu(
+    const __nv_bfloat16* X_bf16,   // [T, K] BF16
+    const uint64_t*      W_q4,     // [2*I, K/16] uint64_t (stacked [Gate(I); Up(I)])
+    const uint8_t*       W_s1,     // [2*I, K/16] uint8_t UE4M3 (stacked [Gate(I); Up(I)])
+    const float*         W_s2,     // [1] FP32 global scale (nullable -> 1.0f)
+    __nv_bfloat16*       Y_bf16,   // [T, I] BF16
+    int T, int I, int K,
+    cudaStream_t stream = nullptr
+) {
+    return launch_nvfp4_t16_m2_gate_up_swiglu(
+        X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, I, K, optc_use_muse_t1_pdl(), stream);
+}
+
 // ============================================================================
 // 4. Raw NVFP4 / BF16 Embedding Lookup + Optional Scaleless FP32 `embed_norm`
 //    - Leaves raw `embed_tokens.{q4,s1,s2}` untouched so Phase 1B DFlash-2 shares it directly!
