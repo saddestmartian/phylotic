@@ -1819,6 +1819,7 @@ void ensure_m4_smem_configured() {
 
 void ensure_m6_smem_configured() {
     kernels::ensure_m6_smem_configured();
+    kernels::ensure_m7_2t_smem_configured();
 }
 
 bool optc_use_muse_prefill_m4() {
@@ -1879,6 +1880,17 @@ void launch_nvfp4_dense_linear(
         scratch_x_q4, scratch_x_s1, splitk_y_part, splitk_done_ctr,
         bf16_act_prefill, prequant_scratch, prequant_scratch_bytes,
         x_is_prequantized, is_mlp_1term);
+}
+
+bool launch_nvfp4_dense_gate_up_swiglu(
+    const __nv_bfloat16* X_bf16,
+    const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
+    __nv_bfloat16* Y_bf16,
+    int T, int I, int K,
+    cudaStream_t stream)
+{
+    return kernels::launch_nvfp4_dense_gate_up_swiglu(
+        X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, I, K, stream);
 }
 
 void launch_bf16_dense_linear(
