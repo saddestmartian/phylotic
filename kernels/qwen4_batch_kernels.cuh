@@ -1234,19 +1234,19 @@ void qwen4_batch_ple_spec_commit_kernel(
         return;
     }
 
-    // Read all 12 new values BEFORE mutating st[0..11] (zero dynamic register indexing -> 0 [R+UR]!)
-    const __nv_bfloat16 n0  = (0  + a < 12) ? __ldg(st + (0  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (0  + a - 12)) * C + c);
-    const __nv_bfloat16 n1  = (1  + a < 12) ? __ldg(st + (1  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (1  + a - 12)) * C + c);
-    const __nv_bfloat16 n2  = (2  + a < 12) ? __ldg(st + (2  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (2  + a - 12)) * C + c);
-    const __nv_bfloat16 n3  = (3  + a < 12) ? __ldg(st + (3  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (3  + a - 12)) * C + c);
-    const __nv_bfloat16 n4  = (4  + a < 12) ? __ldg(st + (4  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (4  + a - 12)) * C + c);
-    const __nv_bfloat16 n5  = (5  + a < 12) ? __ldg(st + (5  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (5  + a - 12)) * C + c);
-    const __nv_bfloat16 n6  = (6  + a < 12) ? __ldg(st + (6  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (6  + a - 12)) * C + c);
-    const __nv_bfloat16 n7  = (7  + a < 12) ? __ldg(st + (7  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (7  + a - 12)) * C + c);
-    const __nv_bfloat16 n8  = (8  + a < 12) ? __ldg(st + (8  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (8  + a - 12)) * C + c);
-    const __nv_bfloat16 n9  = (9  + a < 12) ? __ldg(st + (9  + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (9  + a - 12)) * C + c);
-    const __nv_bfloat16 n10 = (10 + a < 12) ? __ldg(st + (10 + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (10 + a - 12)) * C + c);
-    const __nv_bfloat16 n11 = (11 + a < 12) ? __ldg(st + (11 + a)) : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (11 + a - 12)) * C + c);
+    // Read all 12 new values BEFORE mutating st[0..11] (zero dynamic register indexing -> 0 [R+UR]!; plain load on RW `st`)
+    const __nv_bfloat16 n0  = (0  + a < 12) ? st[0  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (0  + a - 12)) * C + c);
+    const __nv_bfloat16 n1  = (1  + a < 12) ? st[1  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (1  + a - 12)) * C + c);
+    const __nv_bfloat16 n2  = (2  + a < 12) ? st[2  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (2  + a - 12)) * C + c);
+    const __nv_bfloat16 n3  = (3  + a < 12) ? st[3  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (3  + a - 12)) * C + c);
+    const __nv_bfloat16 n4  = (4  + a < 12) ? st[4  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (4  + a - 12)) * C + c);
+    const __nv_bfloat16 n5  = (5  + a < 12) ? st[5  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (5  + a - 12)) * C + c);
+    const __nv_bfloat16 n6  = (6  + a < 12) ? st[6  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (6  + a - 12)) * C + c);
+    const __nv_bfloat16 n7  = (7  + a < 12) ? st[7  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (7  + a - 12)) * C + c);
+    const __nv_bfloat16 n8  = (8  + a < 12) ? st[8  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (8  + a - 12)) * C + c);
+    const __nv_bfloat16 n9  = (9  + a < 12) ? st[9  + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (9  + a - 12)) * C + c);
+    const __nv_bfloat16 n10 = (10 + a < 12) ? st[10 + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (10 + a - 12)) * C + c);
+    const __nv_bfloat16 n11 = (11 + a < 12) ? st[11 + a] : __ldg(d_ple_conv_in_cache + static_cast<size_t>(t_beg + (11 + a - 12)) * C + c);
 
     st[0] = n0; st[1] = n1; st[2] = n2;  st[3] = n3;
     st[4] = n4; st[5] = n5; st[6] = n6;  st[7] = n7;
@@ -1318,9 +1318,9 @@ void qwen4_batch_gdn_conv_silu_l2norm_decode_kernel(
     const float w3 = __uint_as_float(wraw.y & 0xFFFF0000u);
 
     __nv_bfloat16* cs_ptr = slab.gdn_conv_ptr(slot, gdn_layer_idx) + static_cast<size_t>(c) * 3;
-    const float s0 = __bfloat162float(__ldg(cs_ptr + 0));
-    const float s1 = __bfloat162float(__ldg(cs_ptr + 1));
-    const float s2 = __bfloat162float(__ldg(cs_ptr + 2));
+    const float s0 = __bfloat162float(cs_ptr[0]);
+    const float s1 = __bfloat162float(cs_ptr[1]);
+    const float s2 = __bfloat162float(cs_ptr[2]);
 
     const __nv_bfloat16 x_bf = __ldg(qkvz_in + static_cast<size_t>(r) * tot + c);
     const float x = __bfloat162float(x_bf);
@@ -1434,9 +1434,9 @@ void qwen4_batch_gdn_conv_silu_l2norm_varlen_kernel(
     const float w3 = __uint_as_float(wraw.y & 0xFFFF0000u);
 
     __nv_bfloat16* cs_ptr = slab.gdn_conv_ptr(slot, gdn_layer_idx) + static_cast<size_t>(c) * 3;
-    float s0 = __bfloat162float(__ldg(cs_ptr + 0));
-    float s1 = __bfloat162float(__ldg(cs_ptr + 1));
-    float s2 = __bfloat162float(__ldg(cs_ptr + 2));
+    float s0 = __bfloat162float(cs_ptr[0]);
+    float s1 = __bfloat162float(cs_ptr[1]);
+    float s2 = __bfloat162float(cs_ptr[2]);
 
     if (h >= 2 * Hk) {
         const int hv = h - 2 * Hk;
@@ -2039,12 +2039,12 @@ void qwen4_batch_gdn_spec_commit_kernel(
                 n1 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 2) * C_qkv + c);
                 n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
             } else if (a == 2) {
-                n0 = __ldg(cs_ptr + 2);
+                n0 = cs_ptr[2];
                 n1 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 2) * C_qkv + c);
                 n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
             } else { // a == 1
-                n0 = __ldg(cs_ptr + 1);
-                n1 = __ldg(cs_ptr + 2);
+                n0 = cs_ptr[1];
+                n1 = cs_ptr[2];
                 n2 = __ldg(conv_in_layer + static_cast<size_t>(t_end - 1) * C_qkv + c);
             }
             cs_ptr[0] = n0;

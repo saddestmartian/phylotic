@@ -7573,23 +7573,13 @@ public:
                 const int32_t pages_needed = (end_pos + kKvPageTokens - 1) / kKvPageTokens;
                 if (pages_needed > sl.num_qsa_pages) {
                     const int32_t delta = pages_needed - sl.num_qsa_pages;
-                    if (!ensure_kv_commit_headroom_locked(delta)) {
+                    if (!ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/true)) {
                         op_failed[static_cast<size_t>(i)] = true;
                         op_err[static_cast<size_t>(i)]    = "QSA KV page commit exceeds unified VRAM budget ceiling";
                         continue;
                     }
-                    if (sl.lease_id != 0ULL) {
-                        const int32_t need_mat = sl.lease_materialized + delta;
-                        if (need_mat > sl.lease_reserved) {
-                            const int32_t ext = need_mat - sl.lease_reserved;
-                            if (!qsa_kv_pool_.try_extend_lease(sl.lease_id, ext)) {
-                                op_failed[static_cast<size_t>(i)] = true;
-                                op_err[static_cast<size_t>(i)]    = "QSA KV pool lease extension failed: " + qsa_kv_pool_.last_error();
-                                continue;
-                            }
-                            sl.lease_reserved += ext;
-                        }
-                    }
+                    // Atomic allocation: `alloc_pages_for_slot` consumes unmaterialized lease pages and checks
+                    // unleased headroom transactionally under `mu_`, avoiding any leaked `try_extend_lease` delta on failure!
                     std::vector<int32_t> new_pages;
                     if (!qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
                         op_failed[static_cast<size_t>(i)] = true;
@@ -7598,7 +7588,8 @@ public:
                     }
                     sl.num_qsa_pages += delta;
                     if (sl.lease_id != 0ULL) {
-                        sl.lease_materialized += delta;
+                        const int32_t covered = std::min(delta, std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized));
+                        sl.lease_materialized += covered;
                     }
                     slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                 }
@@ -7612,7 +7603,7 @@ public:
                         const int32_t old_pid = (static_cast<size_t>(lp) < bt_before.size())
                             ? bt_before[static_cast<size_t>(lp)] : -1;
                         if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
-                            !ensure_kv_commit_headroom_locked(1)) {
+                            !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/true)) {
                             op_failed[static_cast<size_t>(i)] = true;
                             op_err[static_cast<size_t>(i)]    = "QSA KV CoW page commit exceeds unified VRAM budget ceiling";
                             cow_ok = false;
@@ -7626,6 +7617,9 @@ public:
                             break;
                         }
                         if (wp != old_pid) {
+                            if (sl.lease_id != 0ULL && sl.lease_materialized < sl.lease_reserved) {
+                                ++sl.lease_materialized;
+                            }
                             slot_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                         }
                     }
@@ -7691,15 +7685,55 @@ public:
         // =====================================================================
         // Sub-step 2S: PR #39 Batched DMTP Speculation (`c = 2..8`, auto-off `c > 8`)
         // =====================================================================
-        const bool run_batch_spec =
+        bool run_batch_spec =
             (plan.spec_draft_k > 0) &&
             (n_varlen_ops == 0) &&
             (n_decode_ops >= 2) &&
             (n_decode_ops <= batch_caps_.batch_spec_max_slots) &&
             batch_caps_.supports_batch_speculation &&
             (drafter_dmtp != nullptr) &&
-            dmtp_kv_slab_.is_valid() &&
+            (dmtp_kv_slab_.is_valid() || dmtp_kv_slab_configured_) &&
             (engine->batch_varlen_max_T() >= q4::kDmtpBatchMaxDraftT);
+
+        // Count spec-capable & warm-eligible decode slots BEFORE allocating ANY spec scratch or slabs!
+        std::array<bool, q4::kDmtpBatchMaxSlots> slot_eligible{};
+        int n_spec_capable  = 0;
+        int n_spec_eligible = 0;
+        if (run_batch_spec) {
+            for (int r = 0; r < n_decode_ops; ++r) {
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
+                const bool can_spec = op.allow_spec && !sl.use_pen && !wrap_active &&
+                                      (op.max_emit_tokens > 1) && (op.start_pos + 1 < engine->max_seq_cap);
+                if (can_spec) {
+                    ++n_spec_capable;
+                    if (sl.draft_kv_valid && sl.dmtp_kv_slot >= 0) {
+                        slot_eligible[static_cast<size_t>(r)] = true;
+                        ++n_spec_eligible;
+                    }
+                }
+            }
+            if (n_spec_capable == 0) {
+                run_batch_spec = false;
+            } else {
+                // Atomic combined headroom check BEFORE lazy `dmtp_kv_slab_` init or scratch allocation!
+                const size_t est_eng_sc    = estimate_engine_batch_spec_scratch_bytes_locked();
+                const size_t est_dmtp_sc   = (drafter_dmtp->batch_scratch_bytes() == 0ULL)
+                    ? (drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL) : 0ULL;
+                const int    n_cold_cap    = n_spec_capable - n_spec_eligible;
+                const int    min_new_slabs = (n_spec_eligible == 0 && n_cold_cap > 0) ? 1 : 0;
+                const size_t est_min_slab  = estimate_needed_dmtp_slab_bytes_locked(min_new_slabs);
+                const size_t est_entry_tot = est_eng_sc + est_dmtp_sc + est_min_slab;
+                const bool entry_over_el   = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                             ((batch_vmm_committed_bytes() + est_entry_tot) > batch_caps_.dynamic_vram_budget_bytes);
+                if (entry_over_el || !check_unified_vram_headroom_locked(est_entry_tot) ||
+                    !ensure_dmtp_kv_slab_init_locked()) {
+                    run_batch_spec = false;
+                }
+            }
+        }
 
         if (run_batch_spec) {
             const int n_dec = n_decode_ops;
@@ -7707,33 +7741,18 @@ public:
             std::array<std::array<int32_t, 8>, q4::kDmtpBatchMaxSlots> slot_drafts{};
 
             // 1) Resolve per-slot K_i (mixed-slot CSR: K_i = 0 for ineligible / penalty / wrap / cold slots!)
-            // When `OPTC_BATCH_SPEC_K_LOW` is not explicitly overridden in env, clamp effective K so
-            // `T_verify <= 16` (`c=2->K=7, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside BF16-TC MoE!
-            static const bool env_k_low_override = []() noexcept -> bool {
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable: 4996)
-#endif
-                const char* v = std::getenv("OPTC_BATCH_SPEC_K_LOW");
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-                return (v != nullptr && v[0] != '\0');
-            }();
-            std::array<bool, q4::kDmtpBatchMaxSlots> slot_eligible{};
-            int n_spec_eligible = 0;
-            for (int r = 0; r < n_dec; ++r) {
-                const int op_i = decode_op_indices[static_cast<size_t>(r)];
-                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
-                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
-                const bool wrap_active = (sl.pending_wrap_pos < sl.pending_wrap_ids.size());
-                if (op.allow_spec && !sl.use_pen && !wrap_active && sl.draft_kv_valid && sl.dmtp_kv_slot >= 0) {
-                    slot_eligible[static_cast<size_t>(r)] = true;
-                    ++n_spec_eligible;
-                }
-            }
+            // Clamp effective K so `T_verify <= 16` (`c=2->K=7, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside
+            // BF16-TC MoE, bypassing ONLY when the user explicitly overrides `OPTC_BATCH_SPEC_K_LOW` / `_K_HIGH`
+            // for the active bucket to a value exceeding `T_verify <= 16`.
+            const int32_t k_low_ov    = optc_batch_spec_k_low_override();
+            const int32_t k_high_ov   = optc_batch_spec_k_high_override();
+            const int32_t active_k_ov = (n_dec <= 4) ? k_low_ov : k_high_ov;
+            const bool bypass_t16_clamp =
+                (active_k_ov > 0) &&
+                (n_spec_eligible > 0) &&
+                ((n_dec + n_spec_eligible * active_k_ov) > 16);
             int32_t eff_step_k = plan.spec_draft_k;
-            if (!env_k_low_override && n_spec_eligible > 0) {
+            if (!bypass_t16_clamp && n_spec_eligible > 0) {
                 const int32_t n_ineligible = n_dec - n_spec_eligible;
                 const int32_t avail_rows   = std::max<int32_t>(n_spec_eligible * 2, 16 - n_ineligible);
                 const int32_t t16_k_cap    = std::max<int32_t>(1, (avail_rows / n_spec_eligible) - 1);
@@ -7767,7 +7786,7 @@ public:
                 --total_verify_rows;
             }
 
-            // 2) P0-6 Safe Speculative Lookahead QSA KV Page Allocation (clamp K_i on decline, NEVER fail slot!)
+            // 2) P0-6 Safe Speculative Lookahead QSA KV Page Allocation (allow_evict_draft=false; clamp K_i on decline, NEVER fail slot or leak lease!)
             if (slab_info_.n_qsa_layers > 0 && qsa_kv_pool_.is_valid()) {
                 std::array<bool, q4_batch::kQwen4BatchMaxSlots> lookahead_bt_dirty{};
                 for (int r = 0; r < n_dec; ++r) {
@@ -7781,25 +7800,18 @@ public:
                     const int32_t pages_needed_spec = (end_pos_spec + kKvPageTokens - 1) / kKvPageTokens;
                     if (pages_needed_spec > sl.num_qsa_pages) {
                         const int32_t delta = pages_needed_spec - sl.num_qsa_pages;
-                        bool alloc_ok = can_commit_kv_pages_without_evict_locked(delta);
-                        if (alloc_ok && sl.lease_id != 0ULL) {
-                            const int32_t need_mat = sl.lease_materialized + delta;
-                            if (need_mat > sl.lease_reserved) {
-                                const int32_t ext = need_mat - sl.lease_reserved;
-                                if (!qsa_kv_pool_.try_extend_lease(sl.lease_id, ext)) {
-                                    alloc_ok = false;
-                                } else {
-                                    sl.lease_reserved += ext;
-                                }
-                            }
-                        }
+                        bool alloc_ok = ensure_kv_commit_headroom_locked(delta, /*allow_evict_draft=*/false);
                         if (alloc_ok) {
+                            // Atomic allocation without pre-extending lease -> zero ghost lease leak on decline!
                             std::vector<int32_t> new_pages;
                             if (!qsa_kv_pool_.alloc_pages_for_slot(op.slot_id, delta, new_pages, sl.lease_id)) {
                                 alloc_ok = false;
                             } else {
                                 sl.num_qsa_pages += delta;
-                                if (sl.lease_id != 0ULL) sl.lease_materialized += delta;
+                                if (sl.lease_id != 0ULL) {
+                                    const int32_t covered = std::min(delta, std::max<int32_t>(0, sl.lease_reserved - sl.lease_materialized));
+                                    sl.lease_materialized += covered;
+                                }
                                 lookahead_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                             }
                         }
@@ -7820,7 +7832,7 @@ public:
                                     ? bt_before[static_cast<size_t>(lp)] : -1;
                                 bool cow_ok = true;
                                 if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
-                                    !can_commit_kv_pages_without_evict_locked(1)) {
+                                    !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/false)) {
                                     cow_ok = false;
                                 }
                                 if (cow_ok) {
@@ -7829,6 +7841,9 @@ public:
                                     if (wp < 0) {
                                         cow_ok = false;
                                     } else if (wp != old_pid) {
+                                        if (sl.lease_id != 0ULL && sl.lease_materialized < sl.lease_reserved) {
+                                            ++sl.lease_materialized;
+                                        }
                                         lookahead_bt_dirty[static_cast<size_t>(op.slot_id)] = true;
                                     }
                                 }
@@ -7874,8 +7889,10 @@ public:
             if (n_spec > 0) {
                 bool sc_ok = true;
                 if (drafter_dmtp->batch_scratch_bytes() == 0ULL) {
-                    const size_t est_sc = drafter_dmtp->estimate_batch_scratch_bytes();
-                    if (!check_unified_vram_headroom_locked(est_sc)) {
+                    const size_t est_sc = drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL;
+                    const bool over_el  = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                          ((batch_vmm_committed_bytes() + est_sc) > batch_caps_.dynamic_vram_budget_bytes);
+                    if (over_el || !check_unified_vram_headroom_locked(est_sc)) {
                         sc_ok = false;
                     }
                 }
@@ -8122,7 +8139,7 @@ public:
                 res.decode_tokens_emitted += out.n_emitted;
                 if (k_i > 0) {
                     res.spec_drafted  += k_i;
-                    res.spec_accepted += std::min(accepted_k, std::max<int>(0, out.n_emitted - 1));
+                    res.spec_accepted += std::max<int>(0, std::min({accepted_k, k_i, n_state_commit - 1}));
                 }
 
                 seq_n_commit[static_cast<size_t>(r)]        = n_state_commit;
@@ -8137,22 +8154,35 @@ public:
                 kv_desc, slab_desc_, slot_ple_histories_.data());
 
             // 7) Post-Verify Batched DMTP + MTP-T1 Ingest (including 1-step warm-in for cold slots)
+            // Atomic combined headroom check for `(scratch_bytes + 4096ULL + needed_dmtp_slab_bytes)` BEFORE
+            // acquiring KV slabs or allocating drafter scratch so their sum can NEVER exceed VRAM budget!
             std::array<q4::DmtpBatchIngestSeq, q4::kDmtpBatchMaxSlots> ingest_seqs{};
             int n_ingest = 0;
-            bool ingest_sc_ok = true;
-            if (drafter_dmtp->batch_scratch_bytes() == 0ULL) {
-                const size_t est_sc = drafter_dmtp->estimate_batch_scratch_bytes();
-                if (!check_unified_vram_headroom_locked(est_sc)) {
-                    ingest_sc_ok = false;
-                }
+            int n_cold_ingest = 0;
+            int n_warm_ingest = 0;
+            for (int r = 0; r < n_dec; ++r) {
+                if (!want_drafter_ingest[static_cast<size_t>(r)]) continue;
+                const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                const auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
+                if (sl.dmtp_kv_slot < 0) ++n_cold_ingest;
+                else                     ++n_warm_ingest;
             }
+            const size_t needed_sc = (drafter_dmtp->batch_scratch_bytes() == 0ULL)
+                ? (drafter_dmtp->estimate_batch_scratch_bytes() + 4096ULL) : 0ULL;
+            const int min_slabs_needed = (n_warm_ingest == 0 && n_cold_ingest > 0) ? 1 : 0;
+            const size_t min_combined  = needed_sc + estimate_needed_dmtp_slab_bytes_locked(min_slabs_needed);
+            const bool min_over_el     = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
+                                         ((batch_vmm_committed_bytes() + min_combined) > batch_caps_.dynamic_vram_budget_bytes);
+            bool ingest_sc_ok = (n_warm_ingest + n_cold_ingest > 0) &&
+                                !min_over_el && check_unified_vram_headroom_locked(min_combined);
             if (ingest_sc_ok) {
                 for (int r = 0; r < n_dec; ++r) {
                     if (!want_drafter_ingest[static_cast<size_t>(r)]) continue;
                     const int op_i = decode_op_indices[static_cast<size_t>(r)];
                     const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
                     auto& sl       = batch_slots_[static_cast<size_t>(op.slot_id)];
-                    if (!try_acquire_slot_dmtp_kv_locked(sl)) {
+                    if (!try_acquire_slot_dmtp_kv_locked(sl, needed_sc)) {
                         sl.draft_kv_valid = false;
                         continue;
                     }
@@ -8219,8 +8249,9 @@ public:
             return res;
         }
 
-        // Auto-evict batch-spec VRAM when concurrency exceeds `batch_spec_max_slots` (`c > 8` -> 0 B spec overhead!)
-        if (n_decode_ops > batch_caps_.batch_spec_max_slots &&
+        // Auto-evict batch-spec VRAM when concurrency exceeds effective spec max slots (0 B spec overhead!)
+        const int32_t eff_max_spec_slots = optc_batch_spec_effective_max_slots(batch_caps_);
+        if (n_decode_ops > eff_max_spec_slots && plan.spec_draft_k == 0 &&
             (dmtp_kv_slot_mask_ != 0u || batch_spec_arena_bytes_() > 0ULL)) {
             evict_all_batch_spec_vram_locked(/*stream_already_synced=*/false);
         }
@@ -8390,8 +8421,8 @@ public:
             }
 
             auto& sl = batch_slots_[static_cast<size_t>(op.slot_id)];
-            // Non-spec decode (`c > 8` or `spec_draft_k == 0`) or prefill invalidates drafter KV cleanly
-            // so returning to `c <= 8` triggers a 1-step warm-in with zero stale DMTP KV!
+            // Only invalidate `draft_kv_valid` for ops that actually executed in `plan.seq_ops` (advancing `cur_pos`
+            // without tap ingest); parked decode slots NOT in `plan.seq_ops` preserve their warm `draft_kv_valid`!
             sl.draft_kv_valid     = false;
             const int32_t new_pos = op.start_pos + op.n_tokens;
             sl.cur_pos            = new_pos;
@@ -8725,12 +8756,9 @@ public:
     }
 
     size_t batch_committed_slab_bytes() const noexcept override {
-        size_t tot = state_slab_.is_valid() ? state_slab_.committed_bytes() : 0ULL;
-        if (dmtp_kv_slab_.is_valid()) {
-            tot += dmtp_kv_slab_.stats().committed_bytes;
-        }
-        tot += batch_spec_arena_bytes_();
-        return tot;
+        // Exclude evictable DMTP KV slab + batch-spec scratch from scheduler admission accounting
+        // (still tracked in `batch_vmm_committed_bytes()` for GPU OOM guards and evicted on KV growth).
+        return state_slab_.is_valid() ? state_slab_.committed_bytes() : 0ULL;
     }
 
     size_t batch_pinned_kv_bytes() const noexcept override {
@@ -8792,7 +8820,73 @@ private:
         sl.mtp_kv_len        = 0;
     }
 
-    bool try_acquire_slot_dmtp_kv_locked(Qwen4BatchSlotState& sl) {
+    size_t estimate_engine_batch_spec_scratch_bytes_locked() const noexcept {
+        if (!engine || engine->spec_T_cap >= q4::kDmtpBatchMaxDraftT || engine->batch_spec_scratch_bytes() > 0ULL) {
+            return 0ULL;
+        }
+        const auto& s = engine->rt.shape;
+        constexpr size_t kT = static_cast<size_t>(q4::kDmtpBatchMaxDraftT);
+        size_t tot = 0ULL;
+        if (slab_info_.n_gdn_layers > 0) {
+            const size_t C_k_sz = static_cast<size_t>(s.gdn_k_heads) * s.gdn_head_dim;
+            const size_t C_v_sz = static_cast<size_t>(s.gdn_v_heads) * s.gdn_head_dim;
+            const size_t C_qkv  = 2ULL * C_k_sz + C_v_sz;
+            tot += static_cast<size_t>(slab_info_.n_gdn_layers) * kT * (
+                (C_k_sz + C_v_sz + C_qkv) * sizeof(__nv_bfloat16) +
+                2ULL * static_cast<size_t>(s.gdn_v_heads) * sizeof(float));
+        }
+        if (slab_info_.off_ple_conv > 0 || s.ple_layer_idx >= 0) {
+            tot += kT * 4ULL * static_cast<size_t>(s.hidden_size) * sizeof(__nv_bfloat16);
+        }
+        if (slab_info_.any_qsa_idx && slab_info_.n_qsa_layers > 0) {
+            tot += static_cast<size_t>(slab_info_.n_qsa_layers) * kT * static_cast<size_t>(s.idx_head_dim) * sizeof(float);
+        }
+        return tot;
+    }
+
+    size_t estimate_needed_dmtp_slab_bytes_locked(int n_new_slots) const noexcept {
+        if (n_new_slots <= 0 || dmtp_kv_slot_stride_bytes_ == 0ULL) return 0ULL;
+        uint8_t sim_mask = dmtp_kv_slot_mask_;
+        int max_chosen = -1;
+        int assigned = 0;
+        for (int k = 0; k < q4::kDmtpBatchMaxSlots && assigned < n_new_slots; ++k) {
+            if (((sim_mask >> k) & 1u) == 0u) {
+                sim_mask |= static_cast<uint8_t>(1u << k);
+                max_chosen = k;
+                ++assigned;
+            }
+        }
+        if (max_chosen < 0) return 0ULL;
+        const int committed = dmtp_kv_slab_.is_valid() ? dmtp_kv_slab_.stats().committed_slabs : 0;
+        if (max_chosen < committed) return 0ULL;
+        const size_t need_slabs = static_cast<size_t>(max_chosen - committed + 1);
+        return paged_kv_align_up_any(need_slabs * dmtp_kv_slot_stride_bytes_, VmmLazyKvArena::kDefaultChunkBytes);
+    }
+
+    bool ensure_dmtp_kv_slab_init_locked() {
+        if (dmtp_kv_slab_.is_valid()) return true;
+        if (!dmtp_kv_slab_configured_ || !drafter_dmtp) return false;
+        if (!dmtp_kv_slab_.init(dmtp_kv_slab_cfg_)) {
+            printf("[OPTC-SERVER] Qwen4 Batched DMTP Speculation lazy init failed (%s)\n",
+                   dmtp_kv_slab_.last_error().c_str());
+            dmtp_kv_slab_configured_ = false;
+            return false;
+        }
+        dmtp_kv_desc_.d_slot_ptrs   = dmtp_kv_slab_.d_slot_ptrs();
+        dmtp_kv_desc_.off_dmtp_kv   = 0ULL;
+        dmtp_kv_desc_.off_mtp_kv    = dmtp_kv_off_mtp_kv_;
+        dmtp_kv_desc_.rcap_dmtp     = q4::kDmtpBatchRingCap;
+        dmtp_kv_desc_.w_dmtp        = q4::kDmtpBatchWindow;
+        dmtp_kv_desc_.rcap_mtp      = q4::kDmtpBatchMtpRingCap;
+        dmtp_kv_desc_.w_mtp         = q4::kDmtpBatchMtpWindow;
+        dmtp_kv_desc_.n_dmtp_layers = drafter_dmtp->dmtp_num_layers;
+        dmtp_kv_desc_.mtp_kv_dim    = dmtp_kv_mtp_kv_dim_;
+        dmtp_kv_desc_.max_slots     = q4::kDmtpBatchMaxSlots;
+        dmtp_kv_slab_ptrs_dirty_    = false;
+        return true;
+    }
+
+    bool try_acquire_slot_dmtp_kv_locked(Qwen4BatchSlotState& sl, size_t reserved_extra_bytes = 0ULL) {
         if (sl.dmtp_kv_slot >= 0) return true;
         if (!dmtp_kv_slab_.is_valid()) return false;
         int chosen = -1;
@@ -8808,9 +8902,10 @@ private:
             const size_t need_slabs = static_cast<size_t>(chosen - st.committed_slabs + 1);
             const size_t est_extra  = paged_kv_align_up_any(
                 need_slabs * dmtp_kv_slot_stride_bytes_, VmmLazyKvArena::kDefaultChunkBytes);
+            const size_t total_extra = reserved_extra_bytes + est_extra;
             const bool over_elastic = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
-                                      ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
-            if (over_elastic || !check_unified_vram_headroom_locked(est_extra)) {
+                                      ((batch_vmm_committed_bytes() + total_extra) > batch_caps_.dynamic_vram_budget_bytes);
+            if (over_elastic || !check_unified_vram_headroom_locked(total_extra)) {
                 return false;
             }
         }
@@ -8842,21 +8937,6 @@ private:
         }
     }
 
-    bool can_commit_kv_pages_without_evict_locked(int delta_pages) const noexcept {
-        if (delta_pages <= 0 || !qsa_kv_pool_.is_valid()) return true;
-        const auto st_p = qsa_kv_pool_.stats();
-        if (!st_p.using_vmm) return true;
-        const int occupied = st_p.active_pages + st_p.cached_evictable_pages;
-        const int new_commit = std::max(0, (occupied + delta_pages) - st_p.committed_pages);
-        if (new_commit <= 0) return true;
-        const size_t est_extra = paged_kv_align_up_any(
-            static_cast<size_t>(new_commit) * st_p.page_stride_bytes,
-            VmmLazyKvArena::kDefaultChunkBytes);
-        const bool over_elastic = (batch_caps_.dynamic_vram_budget_bytes > 0ULL) &&
-                                  ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
-        return !over_elastic && check_unified_vram_headroom_locked(est_extra);
-    }
-
     size_t unified_vram_committed_bytes() const noexcept {
         return static_vram_base_bytes_ +
                (engine ? engine->vmm_kv_committed_bytes() : 0ULL) +
@@ -8870,7 +8950,7 @@ private:
                (est_extra_bytes <= (batch_vram_budget_bytes_ - cur));
     }
 
-    bool ensure_kv_commit_headroom_locked(int delta_pages) {
+    bool ensure_kv_commit_headroom_locked(int delta_pages, bool allow_evict_draft = true) {
         if (delta_pages <= 0 || !qsa_kv_pool_.is_valid()) return true;
         auto compute_est_extra = [&](int& out_new_commit) noexcept -> size_t {
             const auto st_p = qsa_kv_pool_.stats();
@@ -8894,6 +8974,11 @@ private:
                                   ((batch_vmm_committed_bytes() + est_extra) > batch_caps_.dynamic_vram_budget_bytes);
         if (!over_elastic && check_unified_vram_headroom_locked(est_extra)) {
             return true;
+        }
+
+        // Speculative lookahead passes `allow_evict_draft = false` so it NEVER evicts in-use draft scratch/slabs!
+        if (!allow_evict_draft) {
+            return false;
         }
 
         if (engine && engine->st_main) {
@@ -9147,6 +9232,7 @@ private:
         batch_kv_mode_ = engine->kv_mode_for_batch();
 
         auto disable_batching = [&](const char* reason) {
+            dmtp_kv_slab_configured_                 = false;
             batch_max_slots_hw_                      = 1;
             batch_max_slots_configured_              = 1;
             batch_caps_.supports_continuous_batching = false;
@@ -9410,9 +9496,13 @@ private:
             return check_unified_vram_headroom_locked(delta_bytes);
         });
 
-        // 3b. PR #39 Batched DMTP Speculation (`c=2..8`): uniform lazy 8-slot VMM `dmtp_kv_slab_` (0 B idle!)
+        // 3b. PR #39 Batched DMTP Speculation (`c=2..3` auto, `c=2..8` ForceOn): deferred lazy 8-slot VMM `dmtp_kv_slab_` (0 B startup/idle!)
         dmtp_kv_slab_.reset();
         dmtp_kv_desc_              = q4::DmtpBatchKvSlabDesc{};
+        dmtp_kv_slab_cfg_          = SlotStateSlabConfig{};
+        dmtp_kv_off_mtp_kv_        = 0ULL;
+        dmtp_kv_mtp_kv_dim_        = 0;
+        dmtp_kv_slab_configured_   = false;
         dmtp_kv_slab_ptrs_dirty_   = false;
         dmtp_kv_slot_mask_         = 0u;
         dmtp_kv_slot_stride_bytes_ = 0ULL;
@@ -9422,41 +9512,31 @@ private:
             drafter_dmtp->dmtp_num_layers == q4::kDmtpLayers &&
             drafter_dmtp->dmtp_total_drafts >= 1 &&
             batch_max_slots_configured_ >= 2 &&
-            optc_env_bool("OPTC_BATCH_SPEC", true)) {
-            const int32_t mtp_kv_dim = drafter_dmtp->mtp_qsa_kv_heads * drafter_dmtp->mtp_qsa_head_dim;
-            size_t off_mtp_kv = 0ULL, dmtp_slot_bytes = 0ULL;
-            q4::compute_dmtp_batch_kv_slab_layout(
-                drafter_dmtp->dmtp_num_layers, mtp_kv_dim, off_mtp_kv, dmtp_slot_bytes);
-            const size_t dmtp_stride = paged_kv_align_up(dmtp_slot_bytes, kPagedKvAlignBytes);
-            const size_t dmtp_budget = force_malloc_fallback
-                ? (static_cast<size_t>(q4::kDmtpBatchMaxSlots) * dmtp_stride)
-                : std::max(chunk, paged_kv_align_up_any(
+            optc_batch_spec_env_mode() != BatchSpecEnvMode::ForceOff) {
+            if (force_malloc_fallback) {
+                printf("[OPTC-SERVER] Qwen4 Batched DMTP Speculation disabled (OPTC_VMM_KV=0 fallback allocator; requires VMM for 0 B idle VRAM)\n");
+            } else {
+                const int32_t mtp_kv_dim = drafter_dmtp->mtp_qsa_kv_heads * drafter_dmtp->mtp_qsa_head_dim;
+                size_t off_mtp_kv = 0ULL, dmtp_slot_bytes = 0ULL;
+                q4::compute_dmtp_batch_kv_slab_layout(
+                    drafter_dmtp->dmtp_num_layers, mtp_kv_dim, off_mtp_kv, dmtp_slot_bytes);
+                const size_t dmtp_stride = paged_kv_align_up(dmtp_slot_bytes, kPagedKvAlignBytes);
+                const size_t dmtp_budget = std::max(chunk, paged_kv_align_up_any(
                     static_cast<size_t>(q4::kDmtpBatchMaxSlots) * dmtp_stride, chunk));
 
-            SlotStateSlabConfig dcfg{};
-            dcfg.max_slots                  = q4::kDmtpBatchMaxSlots;
-            dcfg.slot_bytes                 = dmtp_slot_bytes;
-            dcfg.solo_slot0_alias           = nullptr;
-            dcfg.vram_budget_bytes          = dmtp_budget;
-            dcfg.vmm_chunk_bytes            = chunk;
-            dcfg.device                     = 0;
-            dcfg.force_cuda_malloc_fallback = force_malloc_fallback;
-            if (dmtp_kv_slab_.init(dcfg)) {
-                dmtp_kv_desc_.d_slot_ptrs   = dmtp_kv_slab_.d_slot_ptrs();
-                dmtp_kv_desc_.off_dmtp_kv   = 0ULL;
-                dmtp_kv_desc_.off_mtp_kv    = off_mtp_kv;
-                dmtp_kv_desc_.rcap_dmtp     = q4::kDmtpBatchRingCap;
-                dmtp_kv_desc_.w_dmtp        = q4::kDmtpBatchWindow;
-                dmtp_kv_desc_.rcap_mtp      = q4::kDmtpBatchMtpRingCap;
-                dmtp_kv_desc_.w_mtp         = q4::kDmtpBatchMtpWindow;
-                dmtp_kv_desc_.n_dmtp_layers = drafter_dmtp->dmtp_num_layers;
-                dmtp_kv_desc_.mtp_kv_dim    = mtp_kv_dim;
-                dmtp_kv_desc_.max_slots     = q4::kDmtpBatchMaxSlots;
-                dmtp_kv_slot_stride_bytes_  = dmtp_stride;
-                batch_spec_enabled          = true;
-            } else {
-                printf("[OPTC-SERVER] Qwen4 Batched DMTP Speculation disabled (dmtp_kv_slab_.init failed: %s)\n",
-                       dmtp_kv_slab_.last_error().c_str());
+                // Defer `dmtp_kv_slab_.init()` lazily to the first `c >= 2` spec step (guaranteed 0 B at startup/idle!).
+                dmtp_kv_slab_cfg_.max_slots                  = q4::kDmtpBatchMaxSlots;
+                dmtp_kv_slab_cfg_.slot_bytes                 = dmtp_slot_bytes;
+                dmtp_kv_slab_cfg_.solo_slot0_alias           = nullptr;
+                dmtp_kv_slab_cfg_.vram_budget_bytes          = dmtp_budget;
+                dmtp_kv_slab_cfg_.vmm_chunk_bytes            = chunk;
+                dmtp_kv_slab_cfg_.device                     = 0;
+                dmtp_kv_slab_cfg_.force_cuda_malloc_fallback = false;
+                dmtp_kv_off_mtp_kv_                          = off_mtp_kv;
+                dmtp_kv_mtp_kv_dim_                          = mtp_kv_dim;
+                dmtp_kv_slot_stride_bytes_                   = dmtp_stride;
+                dmtp_kv_slab_configured_                     = true;
+                batch_spec_enabled                           = true;
             }
         }
 
@@ -9464,9 +9544,11 @@ private:
         batch_caps_.supports_continuous_batching   = true;
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
+        batch_caps_.batch_spec_default_on          = true;
+        batch_caps_.batch_spec_auto_max_slots      = 3;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        // Keep `K_low = 7` (`c=2 -> K=7, T=16`) and `K_high = 1` (`c=5..8 -> MTP-T1 only, T<=16`);
-        // `submit_batch_step()` clamps effective K per step so `T_verify <= 16` unless `OPTC_BATCH_SPEC_K_LOW` is set.
+        // Auto mode enables `c=2..3` (`K=7/4, T<=16`); `OPTC_BATCH_SPEC=1` enables full `c=2..8` (`K_low=7, K_high=1`).
+        // `submit_batch_step()` clamps effective K per step so `T_verify <= 16` unless explicit env override exceeds it.
         batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
@@ -9493,7 +9575,7 @@ private:
 
         printf("[OPTC-SERVER] Qwen4 Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
                "slab=%.1f MiB/slot, qsa_page=%.2f MiB, kv_mode=%d, sub=%d, b_tok=%d/%d, cow_gdn_cap=%zu MiB, "
-               "batch_spec=%s[c<=%d,K=%d/%d,dmtp_slab=%.1f MiB/slot], 0 MiB idle)\n",
+               "batch_spec=%s[auto_c<=%d/max_c<=%d,K=%d/%d,dmtp_slab=%.1f MiB/slot], 0 MiB idle)\n",
                batch_max_slots_configured_, batch_max_slots_hw_, total_pool_pages,
                batch_caps_.context_pool_tokens,
                static_cast<double>(slab_stride) / (1024.0 * 1024.0),
@@ -9502,6 +9584,7 @@ private:
                batch_caps_.recommended_b_tok, batch_caps_.max_prefill_b_tok,
                max_cow_gdn_bytes_ >> 20,
                batch_spec_enabled ? "ON" : "OFF",
+               batch_caps_.batch_spec_auto_max_slots,
                batch_caps_.batch_spec_max_slots,
                batch_caps_.batch_spec_max_k_low,
                batch_caps_.batch_spec_max_k_high,
@@ -9772,6 +9855,10 @@ private:
     LazySlotStateSlab                                           state_slab_{};
     LazySlotStateSlab                                           dmtp_kv_slab_{};
     q4::DmtpBatchKvSlabDesc                                     dmtp_kv_desc_{};
+    SlotStateSlabConfig                                         dmtp_kv_slab_cfg_{};
+    size_t                                                      dmtp_kv_off_mtp_kv_         = 0ULL;
+    int32_t                                                     dmtp_kv_mtp_kv_dim_         = 0;
+    bool                                                        dmtp_kv_slab_configured_    = false;
     bool                                                        dmtp_kv_slab_ptrs_dirty_    = false;
     uint8_t                                                     dmtp_kv_slot_mask_          = 0u;
     size_t                                                      dmtp_kv_slot_stride_bytes_  = 0ULL;

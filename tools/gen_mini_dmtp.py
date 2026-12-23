@@ -47,6 +47,90 @@ def _select_mini_draft_vocab_ids(draft_vocab_size: int, vocab_size: int) -> np.n
     return np.asarray(sorted(chosen), dtype=np.int32)
 
 
+def _bf16_bytes_to_f32(raw: bytes, shape: list[int]) -> np.ndarray:
+    u16 = np.frombuffer(raw, dtype=np.uint16).reshape(shape)
+    u32 = u16.astype(np.uint32) << np.uint32(16)
+    return u32.view(np.float32)
+
+
+def _load_target_jane_alignment(target_jane: Path) -> dict:
+    """Reads geometry, dequantized `lm_head`, and `final_hc` from a target `.jane`/`.optc` model."""
+    raw = target_jane.read_bytes()
+    hdr_fmt = "<8sIIQQQQQ"
+    ent_fmt = "<128sBBH4IQQQ"
+    hdr_sz = struct.calcsize(hdr_fmt)
+    ent_sz = struct.calcsize(ent_fmt)
+
+    magic, ver, n_tens, dir_off, _data_off, meta_off, meta_bytes, total_bytes = struct.unpack(hdr_fmt, raw[:hdr_sz])
+    assert magic in po.VALID_MAGICS, f"Bad target-jane magic: {magic!r}"
+    assert ver == 1 and total_bytes == len(raw), f"Invalid target-jane header in {target_jane}"
+    meta = json.loads(raw[meta_off : meta_off + meta_bytes].decode("utf-8"))
+    ms = meta.get("model_shape", {})
+
+    H = int(ms.get("hidden_size", meta.get("hidden_size", 256)))
+    V = int(ms.get("vocab_size", meta.get("vocab_size", 512)))
+    n_layers = int(ms.get("n_layers", meta.get("n_layers", 4)))
+    R_hc = int(ms.get("hc_lowrank", 64))
+
+    tensors: dict[str, tuple[int, list[int], bytes]] = {}
+    for i in range(n_tens):
+        nb, fmt, ndim, _, s0, s1, s2, s3, off, nbytes, _chk = struct.unpack(
+            ent_fmt, raw[dir_off + i * ent_sz : dir_off + (i + 1) * ent_sz]
+        )
+        name = nb.split(b"\x00", 1)[0].decode("utf-8")
+        tensors[name] = (fmt, [s0, s1, s2, s3][:ndim], raw[off : off + nbytes])
+
+    # Dequantize target `lm_head` (supports INT6_G32 from gen_mini_jane.py or BF16)
+    lm_deq: np.ndarray | None = None
+    if "lm_head.qlo" in tensors and "lm_head.qhi" in tensors and "lm_head.sc" in tensors:
+        lm_qlo = np.frombuffer(tensors["lm_head.qlo"][2], dtype=np.uint32).reshape(V, H // 8).astype(np.int64)
+        lm_qhi = np.frombuffer(tensors["lm_head.qhi"][2], dtype=np.uint16).reshape(V, H // 8).astype(np.int64)
+        lm_sc = np.frombuffer(tensors["lm_head.sc"][2], dtype=np.float16).reshape(V, H // 32).astype(np.float32)
+        cols = [((((lm_qlo >> (i * 4)) & 0xF) | (((lm_qhi >> (i * 2)) & 0x3) << 4)) - 31).astype(np.float32) for i in range(8)]
+        lm_deq = (np.stack(cols, axis=-1).reshape(V, H // 32, 32) * lm_sc[:, :, None]).reshape(V, H)
+    elif "lm_head.weight" in tensors:
+        lm_deq = _bf16_bytes_to_f32(tensors["lm_head.weight"][2], [V, H])
+    assert lm_deq is not None, f"Could not load lm_head from {target_jane}"
+
+    def load_hc_mat(pfx: str, expected_shape: tuple[int, int]) -> np.ndarray | None:
+        if f"{pfx}.q8" in tensors and f"{pfx}.sc" in tensors:
+            q8 = np.frombuffer(tensors[f"{pfx}.q8"][2], dtype=np.int8).reshape(expected_shape).astype(np.float32)
+            sc = np.frombuffer(tensors[f"{pfx}.sc"][2], dtype=np.float32).reshape(expected_shape[0], 1)
+            return q8 * sc
+        if pfx in tensors:
+            return _bf16_bytes_to_f32(tensors[pfx][2], list(expected_shape))
+        return None
+
+    final_hc_gamma = (
+        np.frombuffer(tensors["final_hc.gamma"][2], dtype=np.float32).reshape(4, H).copy()
+        if "final_hc.gamma" in tensors
+        else np.ones((4, H), dtype=np.float32)
+    )
+    final_hc_w_down = load_hc_mat("final_hc.w_down", (R_hc, 4 * H))
+    final_hc_w_up = load_hc_mat("final_hc.w_up", (4 * H, R_hc))
+
+    return {
+        "H": H,
+        "V": V,
+        "n_layers": n_layers,
+        "R_hc": R_hc,
+        "E": int(ms.get("n_experts", 16)),
+        "I_moe": int(ms.get("moe_intermediate", 64)),
+        "I_sh": int(ms.get("shared_intermediate", 64)),
+        "Hq_mtp": int(ms.get("qsa_q_heads", 4)),
+        "Hkv_mtp": int(ms.get("qsa_kv_heads", 2)),
+        "D_qsa": int(ms.get("qsa_head_dim", 256)),
+        "H_idx": int(ms.get("idx_n_heads", 4)),
+        "D_idx": int(ms.get("idx_head_dim", 128)),
+        "idx_budget": int(ms.get("idx_budget", 16)),
+        "rope_theta": float(ms.get("rope_theta", 1e6)),
+        "lm_deq": lm_deq,
+        "final_hc_gamma": final_hc_gamma,
+        "final_hc_w_down": final_hc_w_down,
+        "final_hc_w_up": final_hc_w_up,
+    }
+
+
 def generate_mini_dmtp(
     out_path: Path,
     *,
@@ -57,8 +141,14 @@ def generate_mini_dmtp(
     draft_vocab_size: int = 256,
     block_size: int = 8,
     verify: bool = False,
+    target_jane: Path | None = None,
 ) -> dict:
-    """Generates a deterministic 5L `optc_dmtp_v1` drafter compatible with `qwen4_mini_m8`."""
+    """Generates a deterministic 5L `optc_dmtp_v1` drafter compatible with `qwen4_mini_m8`.
+
+    When `target_jane` is provided, aligns MTP-T1 / DMTP residual pathways, `final_hc` / `hc_mixer`,
+    and `draft_head` directly to the target mini `.jane` weights so greedy/batched speculation achieves
+    reliable partial acceptance (`0 < accepted < drafted`) instead of 0% random-weight acceptance.
+    """
     assert dense_fmt in ("nvfp4", "bf16"), f"Unsupported dense_fmt: {dense_fmt}"
     assert hc_fmt in ("int8", "bf16"), f"Unsupported hc_fmt: {hc_fmt}"
     assert magic in po.VALID_MAGICS, f"Unsupported magic: {magic!r}"
@@ -68,27 +158,29 @@ def generate_mini_dmtp(
     t0 = time.perf_counter()
     rng = np.random.default_rng(seed)
 
-    # Target-matched geometry (`qwen4_mini_m8`)
-    H = 256
-    V = 512
+    align = _load_target_jane_alignment(target_jane) if target_jane is not None else None
+
+    # Target-matched geometry (`qwen4_mini_m8` or loaded from `--target-jane`)
+    H = align["H"] if align else 256
+    V = align["V"] if align else 512
     hc_count = 4
-    R_hc = 64
+    R_hc = align["R_hc"] if align else 64
     rms_eps = 1e-6
-    rope_theta = 1e6
+    rope_theta = align["rope_theta"] if align else 1e6
 
     # MTP-T1 geometry (matches `qwen4_mini_m8` QSA + MoE layer)
-    E = 16
+    E = align["E"] if align else 16
     top_k = 4
-    I_moe = 64
-    I_sh = 64
-    Hq_mtp = 4
-    Hkv_mtp = 2
-    D_qsa = 256
+    I_moe = align["I_moe"] if align else 64
+    I_sh = align["I_sh"] if align else 64
+    Hq_mtp = align["Hq_mtp"] if align else 4
+    Hkv_mtp = align["Hkv_mtp"] if align else 2
+    D_qsa = align["D_qsa"] if align else 256
     C_q_mtp = Hq_mtp * D_qsa      # 1024
     C_kv_mtp = Hkv_mtp * D_qsa    # 512
-    H_idx = 4
-    D_idx = 128
-    idx_budget = 16
+    H_idx = align["H_idx"] if align else 4
+    D_idx = align["D_idx"] if align else 128
+    idx_budget = align["idx_budget"] if align else 16
 
     # DMTP 5-Layer geometry (matches compile-time `dmtp::kDmtp*` constants in `drafter_dmtp.hpp`)
     dmtp_num_layers = 5
@@ -101,7 +193,14 @@ def generate_mini_dmtp(
     dmtp_conv_proj_rows = 4 * (H // dmtp_conv_group_sz)  # 64
     dmtp_cond_rank = 64
     dmtp_sel_rank = 256           # Must match `dmtp::kDmtpSelectorRank = 256`
-    target_layer_ids = [0, 1, 2, 2, 3]  # Valid 0..3 indices for 4-layer `qwen4_mini_m8`
+    n_tgt_layers = align["n_layers"] if align else 4
+    target_layer_ids = [
+        0,
+        min(1, n_tgt_layers - 1),
+        min(2, n_tgt_layers - 1),
+        min(2, n_tgt_layers - 1),
+        n_tgt_layers - 1,
+    ]  # Valid 0..3 indices for 4-layer `qwen4_mini_m8`
     dmtp_mask_token_id = 128      # Masks 129..135 stay strictly inside [0, 512), disjoint from ASCII/BPE/EOS
 
     wr = po.OptcContainerWriter()
@@ -146,25 +245,51 @@ def generate_mini_dmtp(
         else:
             add_bf16(name, arr)
 
-    def add_hc(pfx: str, has_inj: bool) -> None:
-        add_fp32(f"{pfx}.gamma", np.ones((hc_count, H), dtype=np.float32))
-        add_hc_mat(f"{pfx}.w_down", randn((R_hc, hc_count * H), 0.03))
-        add_hc_mat(f"{pfx}.w_up", randn((hc_count * H, R_hc), 0.04))
+    def add_hc(
+        pfx: str,
+        has_inj: bool,
+        *,
+        w_down_std: float = 0.03,
+        w_up_std: float = 0.04,
+        w_inj_std: float = 0.02,
+        copy_target_final: bool = False,
+    ) -> None:
+        if copy_target_final and align is not None:
+            add_fp32(f"{pfx}.gamma", align["final_hc_gamma"])
+            w_dn = align["final_hc_w_down"] if align["final_hc_w_down"] is not None else randn((R_hc, hc_count * H), w_down_std)
+            w_up = align["final_hc_w_up"] if align["final_hc_w_up"] is not None else randn((hc_count * H, R_hc), w_up_std)
+            add_hc_mat(f"{pfx}.w_down", w_dn)
+            add_hc_mat(f"{pfx}.w_up", w_up)
+        else:
+            add_fp32(f"{pfx}.gamma", np.ones((hc_count, H), dtype=np.float32))
+            add_hc_mat(f"{pfx}.w_down", randn((R_hc, hc_count * H), w_down_std))
+            add_hc_mat(f"{pfx}.w_up", randn((hc_count * H, R_hc), w_up_std))
         if has_inj:
-            add_bf16(f"{pfx}.w_inj", randn((hc_count, hc_count * H), 0.02))
+            add_bf16(f"{pfx}.w_inj", randn((hc_count, hc_count * H), w_inj_std))
 
     # 1) MTP-T1 Weights
+    # When `--target-jane` is active, preserve the RMSNorm(embed[anchor_tok]) stream through MTP-T1
+    # (`fc_embedding = I_H`, tiny subblock writebacks, target `final_hc`) so `draft[0]` tracks target's
+    # leading residual direction cleanly without collapsing to 0% or 100% acceptance.
     add_fp32("mtp.pre_fc_norm_embedding.weight", np.ones((H,), dtype=np.float32))
     add_fp32("mtp.pre_fc_norm_hidden.weight", np.ones((hc_count * H,), dtype=np.float32))
-    add_linear("mtp.fc_embedding", randn((H, H), 0.04))
-    add_linear("mtp.fc_hidden", randn((H, H), 0.04))
-    add_hc("mtp.attn_hc", has_inj=True)
-    add_hc("mtp.mlp_hc", has_inj=True)
-    add_hc("mtp.final_hc", has_inj=False)
+    if align is not None:
+        add_linear("mtp.fc_embedding", np.eye(H, dtype=np.float32))
+        add_linear("mtp.fc_hidden", randn((H, H), 0.004))
+        add_hc("mtp.attn_hc", has_inj=True, w_down_std=0.01, w_up_std=0.005, w_inj_std=0.004)
+        add_hc("mtp.mlp_hc", has_inj=True, w_down_std=0.01, w_up_std=0.005, w_inj_std=0.004)
+        add_hc("mtp.final_hc", has_inj=False, copy_target_final=True)
+    else:
+        add_linear("mtp.fc_embedding", randn((H, H), 0.04))
+        add_linear("mtp.fc_hidden", randn((H, H), 0.04))
+        add_hc("mtp.attn_hc", has_inj=True)
+        add_hc("mtp.mlp_hc", has_inj=True)
+        add_hc("mtp.final_hc", has_inj=False)
 
+    mtp_out_std = 0.004 if align is not None else 0.04
     add_linear("mtp.qsa.q_gate", randn((2 * C_q_mtp, H), 0.04))
     add_linear("mtp.qsa.kv", randn((2 * C_kv_mtp, H), 0.04))
-    add_linear("mtp.qsa.o_proj", randn((H, C_q_mtp), 0.04))
+    add_linear("mtp.qsa.o_proj", randn((H, C_q_mtp), mtp_out_std))
     add_fp32("mtp.qsa.q_norm", np.ones((D_qsa,), dtype=np.float32))
     add_fp32("mtp.qsa.k_norm", np.ones((D_qsa,), dtype=np.float32))
     add_bf16("mtp.qsa.indexer.index_qk_proj.weight", randn(((H_idx + 1) * D_idx, H), 0.04))
@@ -174,20 +299,26 @@ def generate_mini_dmtp(
     add_bf16("mtp.mlp.gate.weight", randn((E, H), 0.08))
     add_nvfp4("mtp.mlp.experts.w_gate", randn((E, I_moe, H), 0.04))
     add_nvfp4("mtp.mlp.experts.w_up", randn((E, I_moe, H), 0.04))
-    add_nvfp4("mtp.mlp.experts.w_down", randn((E, H, I_moe), 0.04))
+    add_nvfp4("mtp.mlp.experts.w_down", randn((E, H, I_moe), mtp_out_std))
     add_linear("mtp.mlp.shared_gate_up", randn((2 * I_sh, H), 0.04))
-    add_linear("mtp.mlp.shared_down", randn((H, I_sh), 0.04))
+    add_linear("mtp.mlp.shared_down", randn((H, I_sh), mtp_out_std))
     add_bf16("mtp.mlp.shared_expert_gate.weight", randn((H,), 0.04))
 
     # 2) DMTP 5-Layer Weights
     add_linear("dmtp.fc", randn((H, dmtp_n_taps * H), 0.03))
     add_fp32("dmtp.hidden_norm.weight", np.ones((H,), dtype=np.float32))
-    add_hc("dmtp.hc_mixer", has_inj=False)
+    add_hc("dmtp.hc_mixer", has_inj=False, copy_target_final=(align is not None))
 
+    dmtp_o_std = 0.003 if align is not None else 0.02
+    dmtp_d_std = 0.003 if align is not None else 0.03
     for l in range(dmtp_num_layers):
         p = f"dmtp.layers.{l}"
-        add_hc(f"{p}.attn_hc", has_inj=True)
-        add_hc(f"{p}.mlp_hc", has_inj=True)
+        if align is not None:
+            add_hc(f"{p}.attn_hc", has_inj=True, w_down_std=0.01, w_up_std=0.004, w_inj_std=0.004)
+            add_hc(f"{p}.mlp_hc", has_inj=True, w_down_std=0.01, w_up_std=0.004, w_inj_std=0.004)
+        else:
+            add_hc(f"{p}.attn_hc", has_inj=True)
+            add_hc(f"{p}.mlp_hc", has_inj=True)
 
         base_k = np.zeros((4, H), dtype=np.float32)
         base_k[0, :] = 1.0
@@ -200,18 +331,19 @@ def generate_mini_dmtp(
         add_linear(f"{p}.self_attn.qkvg", randn((dmtp_qkvg_rows, H), 0.03))
         add_fp32(f"{p}.self_attn.q_norm", np.ones((D_qsa,), dtype=np.float32))
         add_fp32(f"{p}.self_attn.k_norm", np.ones((D_qsa,), dtype=np.float32))
-        add_linear(f"{p}.self_attn.o_proj", randn((H, dmtp_q_dim), 0.02))
+        add_linear(f"{p}.self_attn.o_proj", randn((H, dmtp_q_dim), dmtp_o_std))
         add_linear(f"{p}.mlp.gate_up", randn((2 * dmtp_inter, H), 0.04))
-        add_linear(f"{p}.mlp.down_proj", randn((H, dmtp_inter), 0.03))
+        add_linear(f"{p}.mlp.down_proj", randn((H, dmtp_inter), dmtp_d_std))
 
     # 3) Conditioner & Candidate Selector
     add_fp32("dmtp.conditioner.norm.weight", np.ones((H,), dtype=np.float32))
     add_bf16("dmtp.conditioner.down_proj.weight", randn((dmtp_cond_rank, H), 0.04))
-    add_bf16("dmtp.conditioner.proj.weight", randn((H, dmtp_cond_rank), 0.04))
+    add_bf16("dmtp.conditioner.proj.weight", randn((H, dmtp_cond_rank), 0.003 if align is not None else 0.04))
 
-    add_bf16("dmtp.selector.hidden_projection.weight", randn((dmtp_sel_rank, H), 0.04))
-    add_bf16("dmtp.selector.predecessor_codebook", randn((V, dmtp_sel_rank), 0.04))
-    add_bf16("dmtp.selector.successor_codebook", randn((V, dmtp_sel_rank), 0.04))
+    sel_std = 0.002 if align is not None else 0.04
+    add_bf16("dmtp.selector.hidden_projection.weight", randn((dmtp_sel_rank, H), sel_std))
+    add_bf16("dmtp.selector.predecessor_codebook", randn((V, dmtp_sel_rank), sel_std))
+    add_bf16("dmtp.selector.successor_codebook", randn((V, dmtp_sel_rank), sel_std))
 
     # 4) Optional Draft Head (`h64_int6` when dense_fmt=nvfp4, `bf16` when dense_fmt=bf16)
     has_draft_head = 1 if draft_vocab_size > 0 else 0
@@ -219,7 +351,10 @@ def generate_mini_dmtp(
         vocab_ids = _select_mini_draft_vocab_ids(draft_vocab_size, V)
         wr.add("dmtp.draft_vocab_ids", po.FMT_FP32, [draft_vocab_size], np.ascontiguousarray(vocab_ids).tobytes())
         counts["fp32"] += 1
-        dh_w = randn((draft_vocab_size, H), 0.08)
+        if align is not None:
+            dh_w = np.ascontiguousarray(align["lm_deq"][vocab_ids], dtype=np.float32)
+        else:
+            dh_w = randn((draft_vocab_size, H), 0.08)
         if dense_fmt == "nvfp4":
             qlo, qhi, sc = pack_split_int6_numpy(dh_w, group_size=64, apply_h64=True)
             wr.add("dmtp.draft_head.qlo", po.FMT_H64_INT6, [draft_vocab_size, H // 8], qlo)
@@ -376,6 +511,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Draft-head vocabulary size (0 disables draft_head to test lm_head fallback; default: 256)",
     )
     ap.add_argument("--block-size", type=int, default=8, help="DMTP block size (default: 8)")
+    ap.add_argument(
+        "--target-jane",
+        type=Path,
+        default=None,
+        help="Optional target mini .jane/.optc model path to align draft_head & residual pathways for non-trivial L2 acceptance",
+    )
     ap.add_argument("--verify", action="store_true", help="Read back & verify checksums, shapes, and metadata")
     args = ap.parse_args(argv)
 
@@ -388,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         draft_vocab_size=args.draft_vocab_size,
         block_size=args.block_size,
         verify=args.verify,
+        target_jane=args.target_jane,
     )
     return 0
 

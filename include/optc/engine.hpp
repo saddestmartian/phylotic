@@ -16202,15 +16202,28 @@ public:
         return (spec_T_cap >= kBatchSpecMaxT_) ? spec_qsa_idx_K_raw_all : lazy_spec_qsa_idx_k_raw_all_;
     }
 
-    void ensure_batch_spec_scratch() {
+    bool ensure_batch_spec_scratch() {
         const auto& s = rt.shape;
         constexpr size_t kMaxS = static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots);
         if (d_batch_seq_n_commit_ == nullptr) {
-            OPTC_CK(cudaMalloc(&d_batch_seq_n_commit_, kMaxS * sizeof(int32_t)));
-            OPTC_CK(cudaMemset(d_batch_seq_n_commit_, 0, kMaxS * sizeof(int32_t)));
+            if (cudaMalloc(&d_batch_seq_n_commit_, kMaxS * sizeof(int32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                d_batch_seq_n_commit_ = nullptr;
+                return false;
+            }
+            if (cudaMemset(d_batch_seq_n_commit_, 0, kMaxS * sizeof(int32_t)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                cudaFree(d_batch_seq_n_commit_);
+                d_batch_seq_n_commit_ = nullptr;
+                return false;
+            }
         }
         if (h_batch_seq_n_commit_pinned_ == nullptr) {
-            OPTC_CK(cudaHostAlloc(&h_batch_seq_n_commit_pinned_, kMaxS * sizeof(int32_t), cudaHostAllocDefault));
+            if (cudaHostAlloc(&h_batch_seq_n_commit_pinned_, kMaxS * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
+                (void)cudaGetLastError();
+                h_batch_seq_n_commit_pinned_ = nullptr;
+                return false;
+            }
             std::memset(h_batch_seq_n_commit_pinned_, 0, kMaxS * sizeof(int32_t));
         }
         const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
@@ -16227,15 +16240,36 @@ public:
                     h_kn[static_cast<size_t>(qi)] = layers[li].qsa_idx_kn;
                 }
             }
-            OPTC_CK(cudaMalloc(&d_batch_qsa_knorm_ptrs_, static_cast<size_t>(n_qsa) * sizeof(const float*)));
-            OPTC_CK(cudaMemcpy(d_batch_qsa_knorm_ptrs_, h_kn.data(),
-                               static_cast<size_t>(n_qsa) * sizeof(const float*), cudaMemcpyHostToDevice));
+            if (cudaMalloc(&d_batch_qsa_knorm_ptrs_, static_cast<size_t>(n_qsa) * sizeof(const float*)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                d_batch_qsa_knorm_ptrs_ = nullptr;
+                d_batch_qsa_knorm_cap_  = 0;
+                return false;
+            }
+            if (cudaMemcpy(d_batch_qsa_knorm_ptrs_, h_kn.data(),
+                           static_cast<size_t>(n_qsa) * sizeof(const float*), cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void)cudaGetLastError();
+                cudaFree(d_batch_qsa_knorm_ptrs_);
+                d_batch_qsa_knorm_ptrs_ = nullptr;
+                d_batch_qsa_knorm_cap_  = 0;
+                return false;
+            }
             d_batch_qsa_knorm_cap_ = n_qsa;
         }
         if (spec_T_cap >= kBatchSpecMaxT_) {
-            return; // Reuse pre-allocated solo spec_gdn_*_all, dPleGVN_spec, spec_qsa_idx_K_raw_all (0 B extra!)
+            return true; // Reuse pre-allocated solo spec_gdn_*_all, dPleGVN_spec, spec_qsa_idx_K_raw_all (0 B extra!)
         }
-        if (lazy_batch_spec_bytes_ > 0) return;
+        if (lazy_batch_spec_bytes_ > 0) return true;
+
+        auto alloc_or_rollback = [&](auto** ptr, size_t bytes) noexcept -> bool {
+            if (cudaMalloc(ptr, bytes) != cudaSuccess) {
+                (void)cudaGetLastError();
+                *ptr = nullptr;
+                free_batch_spec_scratch();
+                return false;
+            }
+            return true;
+        };
 
         size_t tot = 0ULL;
         const int n_gdn = static_cast<int>(gdn_S.size());
@@ -16248,24 +16282,25 @@ public:
             const size_t b_dec   = static_cast<size_t>(n_gdn) * kBatchSpecMaxT_ * s.gdn_v_heads * sizeof(float);
             const size_t b_beta  = b_dec;
             const size_t b_cin   = static_cast<size_t>(n_gdn) * kBatchSpecMaxT_ * C_qkv * sizeof(__nv_bfloat16);
-            OPTC_CK(cudaMalloc(&lazy_spec_gdn_K_all_, b_K));
-            OPTC_CK(cudaMalloc(&lazy_spec_gdn_V_all_, b_V));
-            OPTC_CK(cudaMalloc(&lazy_spec_gdn_dec_all_, b_dec));
-            OPTC_CK(cudaMalloc(&lazy_spec_gdn_beta_all_, b_beta));
-            OPTC_CK(cudaMalloc(&lazy_spec_gdn_conv_in_all_, b_cin));
+            if (!alloc_or_rollback(&lazy_spec_gdn_K_all_, b_K)) return false;
+            if (!alloc_or_rollback(&lazy_spec_gdn_V_all_, b_V)) return false;
+            if (!alloc_or_rollback(&lazy_spec_gdn_dec_all_, b_dec)) return false;
+            if (!alloc_or_rollback(&lazy_spec_gdn_beta_all_, b_beta)) return false;
+            if (!alloc_or_rollback(&lazy_spec_gdn_conv_in_all_, b_cin)) return false;
             tot += b_K + b_V + b_dec + b_beta + b_cin;
         }
         if (ple.enabled) {
             const size_t b_ple = static_cast<size_t>(kBatchSpecMaxT_) * 4ULL * s.hidden_size * sizeof(__nv_bfloat16);
-            OPTC_CK(cudaMalloc(&lazy_spec_ple_gvn_, b_ple));
+            if (!alloc_or_rollback(&lazy_spec_ple_gvn_, b_ple)) return false;
             tot += b_ple;
         }
         if (any_qsa_idx_ && n_qsa > 0) {
             const size_t b_idx = static_cast<size_t>(n_qsa) * kBatchSpecMaxT_ * s.idx_head_dim * sizeof(float);
-            OPTC_CK(cudaMalloc(&lazy_spec_qsa_idx_k_raw_all_, b_idx));
+            if (!alloc_or_rollback(&lazy_spec_qsa_idx_k_raw_all_, b_idx)) return false;
             tot += b_idx;
         }
         lazy_batch_spec_bytes_ = tot;
+        return true;
     }
 
     void free_batch_engine_scratch() noexcept {
@@ -17341,7 +17376,9 @@ public:
                 ", n_seqs=" + std::to_string(n_seqs) + ")");
         }
         init_batch_engine_scratch();
-        ensure_batch_spec_scratch();
+        if (!ensure_batch_spec_scratch()) {
+            throw std::runtime_error("OptcEngine::run_batched_spec_verify_step: failed to allocate batch spec scratch");
+        }
         if (capture_taps && (dTapBuf == nullptr || tap_buf_cap < kBatchSpecMaxT_)) {
             enable_drafter_taps(kBatchSpecMaxT_);
         }
