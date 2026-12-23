@@ -203,11 +203,28 @@ void launch_qwen4_batch_ple_dilated_conv_varlen(
     const int32_t*                 d_seq_slot_id,
     const int32_t*                 d_seq_row_start,
     int n_seqs, int C, int dilation,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only,
+    __nv_bfloat16* d_ple_conv_in_cache
 ) {
     kb::launch_qwen4_batch_ple_dilated_conv_varlen(
         gv_raw, gv_norm, to_kb(slab), conv_w, X_hc4,
-        d_seq_slot_id, d_seq_row_start, n_seqs, C, dilation, stream);
+        d_seq_slot_id, d_seq_row_start, n_seqs, C, dilation, stream,
+        spec_read_only, d_ple_conv_in_cache);
+}
+
+void launch_qwen4_batch_ple_spec_commit(
+    const __nv_bfloat16*           d_ple_conv_in_cache,
+    const Qwen4BatchStateSlabDesc& slab,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_seq_n_commit,
+    int n_seqs, int C,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_ple_spec_commit(
+        d_ple_conv_in_cache, to_kb(slab), d_seq_slot_id, d_seq_row_start,
+        d_seq_n_commit, n_seqs, C, stream);
 }
 
 // ============================================================================
@@ -246,11 +263,14 @@ void launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
     const int32_t*                 d_seq_row_start,
     int n_seqs, int Hk, int Hv,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only,
+    __nv_bfloat16* spec_conv_in_dst
 ) {
     kb::launch_qwen4_batch_gdn_conv_silu_l2norm_varlen(
         qkvz_in, to_kb(slab), gdn_layer_idx, conv_w, Q, K, V, Z,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, stream);
+        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, stream,
+        spec_read_only, spec_conv_in_dst);
 }
 
 void launch_qwen4_batch_gdn_decode_step(
@@ -293,11 +313,31 @@ void launch_qwen4_batch_gdn_varlen_prefill(
     bool use_sigmoid,
     bool do_wht64,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only
 ) {
     kb::launch_qwen4_batch_gdn_varlen_prefill(
         to_kb(slab), gdn_layer_idx, Q, K, V, Z, decay, beta, gamma, Y,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, use_sigmoid, do_wht64, eps, stream);
+        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, use_sigmoid, do_wht64, eps, stream,
+        spec_read_only);
+}
+
+void launch_qwen4_batch_gdn_spec_commit(
+    const Qwen4BatchStateSlabDesc& slab,
+    const __nv_bfloat16*           spec_gdn_K_all,
+    const __nv_bfloat16*           spec_gdn_V_all,
+    const float*                   spec_gdn_dec_all,
+    const float*                   spec_gdn_beta_all,
+    const __nv_bfloat16*           spec_gdn_conv_in_all,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_seq_n_commit,
+    int spec_T_stride, int n_seqs, int n_gdn_layers, int Hk, int Hv,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_gdn_spec_commit(
+        to_kb(slab), spec_gdn_K_all, spec_gdn_V_all, spec_gdn_dec_all, spec_gdn_beta_all, spec_gdn_conv_in_all,
+        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, spec_T_stride, n_seqs, n_gdn_layers, Hk, Hv, stream);
 }
 
 // ============================================================================
@@ -373,12 +413,33 @@ void launch_qwen4_batch_qsa_idx_k_pack_varlen(
     float rope_theta,
     float eps,
     cudaStream_t stream,
-    bool save_trailing_raw
+    bool save_trailing_raw,
+    float* spec_idx_k_raw_dst
 ) {
     kb::launch_qwen4_batch_qsa_idx_k_pack_varlen(
         QK_raw, k_norm_w, to_kb(slab), to_kb(kv_desc), qsa_layer_idx,
         d_seq_slot_id, d_seq_row_start, d_row_pos, n_seqs, H_idx, D_idx,
-        rope_theta, eps, stream, save_trailing_raw);
+        rope_theta, eps, stream, save_trailing_raw, spec_idx_k_raw_dst);
+}
+
+void launch_qwen4_batch_qsa_idx_k_spec_commit(
+    const float*                   spec_idx_k_raw_all,
+    const float* const*            d_k_norm_ptrs,
+    const Qwen4BatchStateSlabDesc& slab,
+    const Qwen4BatchQsaKvDesc&     kv_desc,
+    const int32_t*                 d_seq_slot_id,
+    const int32_t*                 d_seq_row_start,
+    const int32_t*                 d_row_pos,
+    const int32_t*                 d_seq_n_commit,
+    int spec_T_stride, int n_seqs, int n_qsa_layers,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_k_spec_commit(
+        spec_idx_k_raw_all, d_k_norm_ptrs, to_kb(slab), to_kb(kv_desc),
+        d_seq_slot_id, d_seq_row_start, d_row_pos, d_seq_n_commit,
+        spec_T_stride, n_seqs, n_qsa_layers, rope_theta, eps, stream);
 }
 
 void launch_qwen4_batch_qsa_idx_k_save_tail_varlen(

@@ -277,6 +277,75 @@ def generate_mini_nemochonk_jane(
     return {"path": str(out_path), "size_bytes": size_bytes, "n_tensors": len(wr.items), "meta": meta}
 
 
+def _fit_nano_dflash2_alignment(
+    target_jane: Path,
+    align_transitions: Path,
+    mask_token_id: int,
+    V: int,
+    H: int,
+    R: int,
+    top_k: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    import json
+    import pack_flash_next_dflash2 as pfnd
+
+    _, tens = pne._read_jane_container(target_jane)
+    emb_u16 = np.frombuffer(tens["embed_tokens.weight"][2], dtype=np.uint16).reshape(V, H)
+    emb_w = (emb_u16.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    e_mask = emb_w[mask_token_id]
+    _, tr_sh, tr_raw = tens["lm_head.trellis"]
+    _, su_sh, su_raw = tens["lm_head.suh"]
+    _, sv_sh, sv_raw = tens["lm_head.svh"]
+    lm_tr = np.frombuffer(tr_raw, dtype=np.int16).reshape(tr_sh)
+    lm_suh = np.frombuffer(su_raw, dtype=np.float16).reshape(su_sh)
+    lm_svh = np.frombuffer(sv_raw, dtype=np.float16).reshape(sv_sh)
+    lm_w = pfnd.dequant_exl3_mul1_blocks_f32(lm_tr, lm_suh, lm_svh)
+
+    data = json.loads(align_transitions.read_text(encoding="utf-8"))
+    raw_pairs = data.get("transitions", [])
+    keep_frac = float(data.get("keep_fraction", 0.55))
+    counts_by_prev: dict[int, dict[int, int]] = {}
+    for pair in raw_pairs:
+        if len(pair) != 2:
+            continue
+        p, n = int(pair[0]), int(pair[1])
+        if 0 <= p < V and 0 <= n < V:
+            d = counts_by_prev.setdefault(p, {})
+            d[n] = d.get(n, 0) + 1
+    best: list[tuple[int, int, int]] = []
+    for p, d in counts_by_prev.items():
+        nxt, cnt = max(d.items(), key=lambda kv: (kv[1], -kv[0]))
+        best.append((cnt, p, nxt))
+    best.sort(key=lambda x: (-x[0], x[1]))
+    n_keep = max(1, min(len(best), int(round(len(best) * keep_frac))))
+    kept = [(p, n) for _, p, n in best[:n_keep]]
+
+    tcnt: dict[int, int] = {}
+    for _, n in kept:
+        tcnt[n] = tcnt.get(n, 0) + 1
+    max_s = min(top_k - 2, R, 16)
+    s_toks = [tok for tok, _ in sorted(tcnt.items(), key=lambda kv: (-kv[1], kv[0]))[:max_s]]
+    s_map = {tok: k for k, tok in enumerate(s_toks)}
+
+    e_rms = (e_mask / np.sqrt(float(np.mean(e_mask * e_mask)) + 1e-6)).astype(np.float32)
+    v_dir = np.linalg.lstsq(lm_w[s_toks].astype(np.float32), np.ones((len(s_toks),), dtype=np.float32), rcond=None)[0].astype(np.float32)
+    safe_e = np.where(np.abs(e_rms) > 0.2, e_rms, np.where(e_rms >= 0.0, 0.2, -0.2)).astype(np.float32)
+    final_norm = np.clip(v_dir / safe_e, -8.0, 8.0).astype(np.float32)
+
+    z_vec = (v_dir / (float(np.dot(v_dir, v_dir)) + 1e-6)).astype(np.float32)
+    h_proj = np.zeros((R, H), dtype=np.float32)
+    for k in range(len(s_toks)):
+        h_proj[k, :] = z_vec
+    pred_cb = np.zeros((V, R), dtype=np.float32)
+    succ_cb = np.zeros((V, R), dtype=np.float32)
+    for tok, k in s_map.items():
+        succ_cb[tok, k] = 4.0
+    for p, n in kept:
+        if n in s_map:
+            pred_cb[p, s_map[n]] = 4.0
+    return final_norm, h_proj, pred_cb, succ_cb
+
+
 def generate_mini_nemochonk_dflash2_jane(
     out_path: Path,
     *,
@@ -284,6 +353,8 @@ def generate_mini_nemochonk_dflash2_jane(
     quant: str = "nvfp4",
     magic: bytes = po.JANE_MAGIC,
     verify: bool = False,
+    target_jane: Path | None = None,
+    align_transitions: Path | None = None,
 ) -> dict[str, Any]:
     """Generates deterministic 2-layer companion Nano DFlash-2 `.jane` (K_conv=4, top_k=32, no_rope=[1])."""
     assert quant in ("nvfp4", "bf16")
@@ -326,10 +397,18 @@ def generate_mini_nemochonk_dflash2_jane(
             wr.add(f"{name}.s1", po.FMT_NVFP4, [out_n, in_k // 16], s1)
             wr.add(f"{name}.s2", po.FMT_FP32, [1], s2)
 
+    align_tuple = None
+    if target_jane is not None and align_transitions is not None:
+        align_tuple = _fit_nano_dflash2_alignment(
+            target_jane, align_transitions, mask_token_id, V, H, sel_r, sel_top_k
+        )
+
     add_linear("fc", rng.standard_normal((H, n_taps * H)).astype(np.float32) * 0.04)
     add_fp32("hidden_norm.weight", np.ones((H,), dtype=np.float32))
-    add_fp32("final_norm.weight", np.ones((H,), dtype=np.float32))
+    add_fp32("final_norm.weight", align_tuple[0] if align_tuple is not None else np.ones((H,), dtype=np.float32))
 
+    out_std = 0.001 if align_tuple is not None else 0.04
+    kp_std = 0.001 if align_tuple is not None else 0.03
     for li in range(L):
         op = f"layers.{li}"
         add_fp32(f"{op}.input_layernorm.weight", np.ones((H,), dtype=np.float32))
@@ -337,20 +416,26 @@ def generate_mini_nemochonk_dflash2_jane(
         add_fp32(f"{op}.self_attn.q_norm.weight", np.ones((D,), dtype=np.float32))
         add_fp32(f"{op}.self_attn.k_norm.weight", np.ones((D,), dtype=np.float32))
         add_linear(f"{op}.self_attn.qkv", rng.standard_normal((Cq + 2 * Ckv, H)).astype(np.float32) * 0.04)
-        add_linear(f"{op}.self_attn.o_proj", rng.standard_normal((H, Cq)).astype(np.float32) * 0.04)
+        add_linear(f"{op}.self_attn.o_proj", rng.standard_normal((H, Cq)).astype(np.float32) * out_std)
         add_linear(f"{op}.mlp.gate_up", rng.standard_normal((2 * I, H)).astype(np.float32) * 0.04)
-        add_linear(f"{op}.mlp.down_proj", rng.standard_normal((H, I)).astype(np.float32) * 0.04)
+        add_linear(f"{op}.mlp.down_proj", rng.standard_normal((H, I)).astype(np.float32) * out_std)
 
         for conv_nm in ("attention_conv", "mlp_conv"):
             bk = np.zeros((2, conv_k, H), dtype=np.float32)
             bk[:, 0, :] = 1.0  # Identity-like tap 0 (current token)
-            bk += rng.standard_normal((2, conv_k, H)).astype(np.float32) * 0.02
+            if align_tuple is None:
+                bk += rng.standard_normal((2, conv_k, H)).astype(np.float32) * 0.02
             add_bf16(f"{op}.{conv_nm}.base_kernel", bk)
-            add_bf16(f"{op}.{conv_nm}.kernel_projection", rng.standard_normal((kp_rows, H)).astype(np.float32) * 0.03)
+            add_bf16(f"{op}.{conv_nm}.kernel_projection", rng.standard_normal((kp_rows, H)).astype(np.float32) * kp_std)
 
-    add_bf16("candidate_selector.hidden_projection", rng.standard_normal((sel_r, H)).astype(np.float32) * 0.04)
-    add_bf16("candidate_selector.predecessor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
-    add_bf16("candidate_selector.successor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
+    if align_tuple is not None:
+        add_bf16("candidate_selector.hidden_projection", align_tuple[1])
+        add_bf16("candidate_selector.predecessor_codebook", align_tuple[2])
+        add_bf16("candidate_selector.successor_codebook", align_tuple[3])
+    else:
+        add_bf16("candidate_selector.hidden_projection", rng.standard_normal((sel_r, H)).astype(np.float32) * 0.04)
+        add_bf16("candidate_selector.predecessor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
+        add_bf16("candidate_selector.successor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
 
     meta = {
         "name": "NemoChonk-Nano-Mini-DFlash2",
@@ -442,6 +527,8 @@ def main() -> int:
     ap.add_argument("--output", type=Path, default=None, help="Output target .jane path")
     ap.add_argument("--dflash2-out", type=Path, default=None, help="Optional output companion mini DFlash-2 .jane path")
     ap.add_argument("--dflash2-quant", choices=["nvfp4", "bf16"], default="nvfp4", help="Mini DFlash-2 linear quant")
+    ap.add_argument("--target-jane", type=Path, default=None, help="Optional existing target mini .jane for DFlash-2 alignment")
+    ap.add_argument("--align-transitions", type=Path, default=None, help="Optional JSON transitions [[prev, next], ...] for DFlash-2")
     ap.add_argument("--seed", type=int, default=20261223, help="Deterministic PRNG seed")
     ap.add_argument("--magic", choices=["JANEv001", "OPTCv001"], default="JANEv001", help="Container magic header")
     ap.add_argument("--verify", action="store_true", help="Read back and verify generated containers")
@@ -467,6 +554,8 @@ def main() -> int:
             quant=args.dflash2_quant,
             magic=args.magic.encode("ascii"),
             verify=args.verify,
+            target_jane=args.target_jane or args.output,
+            align_transitions=args.align_transitions,
         )
     return 0
 

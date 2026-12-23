@@ -816,6 +816,8 @@ def generate_mini_flash_next_dflash2(
     quant: str = "nvfp4",
     seed: int = 20261226,
     magic: bytes = po.JANE_MAGIC,
+    target_jane: Path | None = None,
+    align_transitions: Path | None = None,
 ) -> dict[str, Any]:
     """Generates deterministic 2-layer companion Flash-Next mini DFlash-2 `.jane` (K_conv=2, top_k=16, B=8)."""
     rng = np.random.default_rng(seed)
@@ -825,6 +827,68 @@ def generate_mini_flash_next_dflash2(
     taps = [0, 1, 2, 3]
     conv_k, conv_g, sel_r, sel_top_k = 2, 16, 32, 16
     kp_rows = 2 * conv_k * (H // conv_g)  # 64
+
+    w_full_deq: np.ndarray | None = None
+    e_mask_vec: np.ndarray | None = None
+    if target_jane is not None and (lm_tr is None or align_transitions is not None):
+        _, tgt_tens = pfn._read_jane_container(target_jane)
+        w_full_deq = _exl3_mat(tgt_tens, "lm_head")
+        if align_transitions is not None:
+            _, et_sh, et_raw = tgt_tens["embed_tokens.trellis"]
+            _, es_sh, es_raw = tgt_tens["embed_tokens.signs"]
+            emb_tr = np.frombuffer(et_raw, dtype=np.int16).reshape(et_sh)
+            emb_sg = np.frombuffer(es_raw, dtype=np.float16).reshape(es_sh)
+            e_mask_vec = decode_ring_trellis_np(
+                emb_tr[MINI_MASK_TOKEN_ID : MINI_MASK_TOKEN_ID + 1], 4, signs_f16=emb_sg[0]
+            )[0].astype(np.float32)
+    elif lm_tr is not None and lm_suh is not None and lm_svh is not None:
+        w_full_deq = pfnd.dequant_exl3_mul1_blocks_f32(lm_tr, lm_suh, lm_svh)
+
+    align_tuple = None
+    s_toks_align: list[int] = []
+    if e_mask_vec is not None and w_full_deq is not None and align_transitions is not None:
+        data = json.loads(align_transitions.read_text(encoding="utf-8"))
+        raw_pairs = data.get("transitions", [])
+        keep_frac = float(data.get("keep_fraction", 0.55))
+        counts_by_prev: dict[int, dict[int, int]] = {}
+        for pair in raw_pairs:
+            if len(pair) != 2:
+                continue
+            p, n = int(pair[0]), int(pair[1])
+            if 0 <= p < V and 0 <= n < V:
+                d = counts_by_prev.setdefault(p, {})
+                d[n] = d.get(n, 0) + 1
+        best: list[tuple[int, int, int]] = []
+        for p, d in counts_by_prev.items():
+            nxt, cnt = max(d.items(), key=lambda kv: (kv[1], -kv[0]))
+            best.append((cnt, p, nxt))
+        best.sort(key=lambda x: (-x[0], x[1]))
+        n_keep = max(1, min(len(best), int(round(len(best) * keep_frac))))
+        kept = [(p, n) for _, p, n in best[:n_keep]]
+        tcnt: dict[int, int] = {}
+        for _, n in kept:
+            tcnt[n] = tcnt.get(n, 0) + 1
+        s_toks_align = [tok for tok, _ in sorted(tcnt.items(), key=lambda kv: (-kv[1], kv[0]))[: min(sel_top_k - 2, sel_r, 14)]]
+        s_map = {tok: k for k, tok in enumerate(s_toks_align)}
+
+        e_rms = (e_mask_vec / np.sqrt(float(np.mean(e_mask_vec * e_mask_vec)) + 1e-6)).astype(np.float32)
+        v_dir = np.linalg.lstsq(
+            w_full_deq[s_toks_align].astype(np.float32), np.ones((len(s_toks_align),), dtype=np.float32), rcond=None
+        )[0].astype(np.float32)
+        safe_e = np.where(np.abs(e_rms) > 0.2, e_rms, np.where(e_rms >= 0.0, 0.2, -0.2)).astype(np.float32)
+        final_norm = np.clip(v_dir / safe_e, -8.0, 8.0).astype(np.float32)
+        z_vec = (v_dir / (float(np.dot(v_dir, v_dir)) + 1e-6)).astype(np.float32)
+        h_proj = np.zeros((sel_r, H), dtype=np.float32)
+        for k in range(len(s_toks_align)):
+            h_proj[k, :] = z_vec
+        pred_cb = np.zeros((V, sel_r), dtype=np.float32)
+        succ_cb = np.zeros((V, sel_r), dtype=np.float32)
+        for tok, k in s_map.items():
+            succ_cb[tok, k] = 4.0
+        for p, n in kept:
+            if n in s_map:
+                pred_cb[p, s_map[n]] = 4.0
+        align_tuple = (final_norm, h_proj, pred_cb, succ_cb)
 
     wr = po.OptcContainerWriter()
 
@@ -848,8 +912,10 @@ def generate_mini_flash_next_dflash2(
 
     add_linear("fc", rng.standard_normal((H, len(taps) * H)).astype(np.float32) * 0.04)
     add_fp32("hidden_norm.weight", np.ones((H,), dtype=np.float32))
-    add_fp32("final_norm.weight", np.ones((H,), dtype=np.float32))
+    add_fp32("final_norm.weight", align_tuple[0] if align_tuple is not None else np.ones((H,), dtype=np.float32))
 
+    out_std = 0.001 if align_tuple is not None else 0.04
+    kp_std = 0.001 if align_tuple is not None else 0.03
     for li in range(L):
         op = f"layers.{li}"
         add_fp32(f"{op}.input_layernorm.weight", np.ones((H,), dtype=np.float32))
@@ -857,27 +923,36 @@ def generate_mini_flash_next_dflash2(
         add_fp32(f"{op}.self_attn.q_norm.weight", np.ones((D,), dtype=np.float32))
         add_fp32(f"{op}.self_attn.k_norm.weight", np.ones((D,), dtype=np.float32))
         add_linear(f"{op}.self_attn.qkv", rng.standard_normal((Cq + 2 * Ckv, H)).astype(np.float32) * 0.04)
-        add_linear(f"{op}.self_attn.o_proj", rng.standard_normal((H, Cq)).astype(np.float32) * 0.04)
+        add_linear(f"{op}.self_attn.o_proj", rng.standard_normal((H, Cq)).astype(np.float32) * out_std)
         add_linear(f"{op}.mlp.gate_up", rng.standard_normal((2 * I, H)).astype(np.float32) * 0.04)
-        add_linear(f"{op}.mlp.down_proj", rng.standard_normal((H, I)).astype(np.float32) * 0.04)
+        add_linear(f"{op}.mlp.down_proj", rng.standard_normal((H, I)).astype(np.float32) * out_std)
         for cnm in ("attention_conv", "mlp_conv"):
             bk = np.zeros((2, conv_k, H), dtype=np.float32)
             bk[:, 0, :] = 1.0
-            bk += rng.standard_normal((2, conv_k, H)).astype(np.float32) * 0.02
+            if align_tuple is None:
+                bk += rng.standard_normal((2, conv_k, H)).astype(np.float32) * 0.02
             add_bf16(f"{op}.{cnm}.base_kernel", bk)
-            add_bf16(f"{op}.{cnm}.kernel_projection", rng.standard_normal((kp_rows, H)).astype(np.float32) * 0.03)
+            add_bf16(f"{op}.{cnm}.kernel_projection", rng.standard_normal((kp_rows, H)).astype(np.float32) * kp_std)
 
-    add_bf16("candidate_selector.hidden_projection", rng.standard_normal((sel_r, H)).astype(np.float32) * 0.04)
-    add_bf16("candidate_selector.predecessor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
-    add_bf16("candidate_selector.successor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
+    if align_tuple is not None:
+        add_bf16("candidate_selector.hidden_projection", align_tuple[1])
+        add_bf16("candidate_selector.predecessor_codebook", align_tuple[2])
+        add_bf16("candidate_selector.successor_codebook", align_tuple[3])
+    else:
+        add_bf16("candidate_selector.hidden_projection", rng.standard_normal((sel_r, H)).astype(np.float32) * 0.04)
+        add_bf16("candidate_selector.predecessor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
+        add_bf16("candidate_selector.successor_codebook", rng.standard_normal((V, sel_r)).astype(np.float32) * 0.04)
 
     has_draft_head = False
     draft_head_vocab_size = 0
-    if lm_tr is not None and lm_suh is not None and lm_svh is not None:
-        # Active printable ASCII (32..126) + 161 merges (256..416) = 256 tokens
-        ids = np.concatenate([np.arange(32, 127, dtype=np.int32), np.arange(256, 417, dtype=np.int32)])
-        w_full = pfnd.dequant_exl3_mul1_blocks_f32(lm_tr, lm_suh, lm_svh)
-        w_sub = np.ascontiguousarray(w_full[ids], dtype=np.float32)
+    if w_full_deq is not None:
+        # Active printable ASCII (32..126) + 161 merges (256..416) = 256 tokens (ensuring aligned targets are included)
+        base_ids = np.concatenate([np.arange(32, 127, dtype=np.int32), np.arange(256, 417, dtype=np.int32)]).tolist()
+        if s_toks_align:
+            ids = np.asarray(sorted(list(dict.fromkeys(s_toks_align + base_ids))[:256]), dtype=np.int32)
+        else:
+            ids = np.asarray(base_ids, dtype=np.int32)
+        w_sub = np.ascontiguousarray(w_full_deq[ids], dtype=np.float32)
         q4, s1, s2 = pm.pack_nvfp4_2d_numpy(w_sub)
         draft_head_vocab_size = int(ids.size)
         wr.add("draft_head.q4", po.FMT_NVFP4, [draft_head_vocab_size, H // 16], q4)
@@ -993,6 +1068,8 @@ def main() -> int:
     ap.add_argument("--golden-out", type=Path, default=None, help="Optional output golden logits/tokens JSON path")
     ap.add_argument("--hc-dtype", choices=["int8", "bf16", "fp16"], default="int8", help="HC mixer weight format")
     ap.add_argument("--dflash2-quant", choices=["nvfp4", "bf16"], default="nvfp4", help="Mini DFlash-2 linear quant")
+    ap.add_argument("--target-jane", type=Path, default=None, help="Optional existing target mini .jane for DFlash-2 alignment")
+    ap.add_argument("--align-transitions", type=Path, default=None, help="Optional JSON transitions [[prev, next], ...] for DFlash-2")
     ap.add_argument("--seed", type=int, default=20261225, help="Deterministic PRNG seed")
     ap.add_argument("--magic", choices=["JANEv001", "OPTCv001"], default="JANEv001", help="Container magic header")
     ap.add_argument("--verify", action="store_true", help="Verify generated artifacts")
@@ -1001,6 +1078,16 @@ def main() -> int:
 
     if args.self_test:
         run_self_test()
+        return 0
+    if args.output is None and args.dflash2_out is not None and args.target_jane is not None:
+        generate_mini_flash_next_dflash2(
+            args.dflash2_out,
+            quant=args.dflash2_quant,
+            seed=args.seed + 1,
+            magic=args.magic.encode("ascii"),
+            target_jane=args.target_jane,
+            align_transitions=args.align_transitions,
+        )
         return 0
     if args.output is None or args.ple_out is None:
         ap.print_help()

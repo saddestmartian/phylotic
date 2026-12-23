@@ -20,6 +20,11 @@ namespace optc::nemo_batch {
 // Compile-Time Constants & Enums (ABI-checked via static_assert in .cu)
 // ============================================================================
 static constexpr int      kNemoBatchMaxSlots                 = 64;
+static constexpr int      kNemoBatchSpecMaxSlots             = 8;
+static constexpr int      kNemoBatchSpecMaxTokens            = 32;
+static constexpr int      kNemoBatchDFlash2MaxLayers         = 8;
+static constexpr int      kNemoBatchDFlash2SwaSplits         = 4;
+static constexpr int      kNemoBatchDFlash2TopKBlocks        = 64;
 static constexpr int      kNemoBatchMaxSubTensors            = 4;
 static constexpr int      kNemoBatchMaxTokBudget             = 2048;
 static constexpr int      kNemoBatchKvPageTokens             = 512;
@@ -127,6 +132,57 @@ struct NemoBatchStateSlabDesc {
     int32_t      max_slots      = kNemoBatchMaxSlots;
 };
 
+// Dedicated batched-speculation GDP read-only commit cache (`T_cap = 32`, NEVER aliases solo SAM cache!).
+struct NemoBatchGdpCommitCacheDesc {
+    float*         k_norm           = nullptr; // [n_layers][T_cap, H, 3, 128] FP32
+    float*         v_tilde          = nullptr; // [n_layers][T_cap, H, 3, 64]  FP32
+    float*         beta_decay       = nullptr; // [n_layers][T_cap, H, 4]      FP32
+    __nv_bfloat16* conv_in          = nullptr; // [n_layers][T_cap, d_tot]     BF16
+    size_t         k_layer_elems    = 0;
+    size_t         v_layer_elems    = 0;
+    size_t         bd_layer_elems   = 0;
+    size_t         conv_layer_elems = 0;
+    int32_t        n_layers         = 0;
+    int32_t        T_cap            = 0;
+    int32_t        H                = 0;
+    int32_t        d_tot            = 0;
+};
+
+// Exact ABI mirror of `optc::kernels::DFlash2BatchIngestDesc` (`kernels/dflash2_batch_drafter.cuh`).
+struct NemoBatchDFlash2IngestDesc {
+    int          n_layers                              = 0;
+    int          Hkv                                   = 0;
+    int          uniform_ring_cap                      = 0;
+    float        rope_theta                            = 500000.0f;
+    float        eps                                   = 1e-6f;
+    const float* k_norm_w[kNemoBatchDFlash2MaxLayers]  = {};
+    int          ring_caps[kNemoBatchDFlash2MaxLayers] = {};
+    uint8_t      apply_rope[kNemoBatchDFlash2MaxLayers]= {};
+};
+
+// Per-step device metadata for batched DFlash-2 draft + mixed-slot verify scatter (1 H2D memcpy).
+struct alignas(64) NemoBatchSpecDraftMetaDevice {
+    int32_t draft_slot_id[kNemoBatchSpecMaxSlots];            // draft_kv_slab_id in [0..7]
+    int32_t draft_row_start[kNemoBatchSpecMaxSlots + 1];      // [n_draft_seqs + 1]
+    int32_t draft_start_pos[kNemoBatchSpecMaxSlots];          // [n_draft_seqs]
+    int32_t draft_kv_pos_base[kNemoBatchSpecMaxSlots];        // [n_draft_seqs]
+    int32_t draft_anchor_tok[kNemoBatchSpecMaxSlots];         // [n_draft_seqs]
+    int32_t verify_row_start[kNemoBatchSpecMaxSlots + 1];     // [n_verify_seqs + 1]
+    int32_t verify_anchor_tok[kNemoBatchSpecMaxSlots];        // [n_verify_seqs]
+    int32_t verify_draft_row_start[kNemoBatchSpecMaxSlots];   // [n_verify_seqs] (-1 if K_i == 0)
+};
+
+// Per-step device metadata for post-verify GDP commit + compacted BF16 tap DFlash-2 ingest (1 H2D memcpy).
+struct alignas(64) NemoBatchSpecCommitMetaDevice {
+    int32_t gdp_seq_slot_ids[kNemoBatchSpecMaxSlots];         // real batch slot_id in [0..63]
+    int32_t gdp_seq_row_offsets[kNemoBatchSpecMaxSlots];      // verify row start r0
+    int32_t gdp_seq_n_commit[kNemoBatchSpecMaxSlots];         // exact a_i in [1..K_i+1]
+    int32_t ingest_slot_id[kNemoBatchSpecMaxSlots];           // draft_kv_slab_id in [0..7]
+    int32_t ingest_row_start[kNemoBatchSpecMaxSlots + 1];     // compacted tap CSR [0..n_ingest_seqs]
+    int32_t ingest_start_pos[kNemoBatchSpecMaxSlots];         // start_pos of committed tokens
+    int32_t gather_src_rows[kNemoBatchSpecMaxTokens];         // [T_acc] verify row indices -> compact taps
+};
+
 // Device-resident per-step metadata uploaded once per batch step (fixed address for 11-bucket CUDA Graphs).
 struct alignas(64) NemoBatchStepDescDevice {
     int32_t row_slot_ids[kNemoBatchMaxTokBudget];    // slot_id in [0..max_slots-1], or -1 for dummy padded row
@@ -216,7 +272,9 @@ extern void launch_nemo_batch_gdp_conv1d_silu_varlen(
     float*                        k_out,           // [R_total, d_k] or nullptr
     float*                        v_out,           // [R_total, d_v] or nullptr
     int n_seqs, int d_q, int d_k, int d_v,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* conv_in_cache = nullptr);
 
 // 3. Batched GDP P=3 Householder Decode + Gated SiLU + Per-Head RMSNorm (`B <= 64`, CUDA-Graph safe).
 //    Single-CTA per `(h, r)` with register-resident `S[64, 128]` (32 FP32 regs/thr, ~3.5 KiB SMEM, 0 B spills).
@@ -263,7 +321,11 @@ extern void launch_nemo_batch_gdp_varlen(
     float rms_norm_eps           = 1e-5f,
     bool  has_decay_lower_bound  = false,
     float decay_lower_bound      = 0.0f,
-    cudaStream_t stream          = nullptr);
+    cudaStream_t stream          = nullptr,
+    bool  spec_read_only         = false,
+    float* k_norm_cache          = nullptr,
+    float* v_tilde_cache         = nullptr,
+    float* beta_decay_cache      = nullptr);
 
 // ============================================================================
 // Group B — Batched DSA Indexer K Scatter & QSA Paged KV Scatter (Kernels 5..7)
@@ -471,6 +533,165 @@ extern void launch_nemo_batch_copy_paged_kv_page_single(
     int32_t                    src_page,
     int32_t                    dst_page,
     int                        n_qsa_layers,
+    cudaStream_t stream = nullptr);
+
+// ============================================================================
+// Group G — PR #39 Batched Speculation (`c=2..8`): GDP Selective Commit,
+//           Verify Scatter, BF16 Tap Gather & Batched DFlash-2 Drafter Wrappers
+// ============================================================================
+
+extern size_t nemo_batch_gdp_commit_cache_bytes(
+    int n_layers, int T_cap, int H, int d_tot) noexcept;
+
+extern NemoBatchGdpCommitCacheDesc nemo_batch_gdp_bind_commit_cache(
+    void* ptr, int n_layers, int T_cap, int H, int d_tot) noexcept;
+
+// 20. Single-launch all-layer GDP selective commit (0 B SMEM, replays exact `d_seq_n_commit[s]` rows).
+extern void launch_nemo_batch_gdp_spec_commit(
+    const NemoBatchStateSlabDesc&      slab,
+    const NemoBatchGdpCommitCacheDesc& cache,
+    const int32_t*                     d_seq_slot_ids,
+    const int32_t*                     d_seq_row_offsets,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs,
+    cudaStream_t stream = nullptr);
+
+// 21. Mixed-slot verify token pack + zero-copy mapped host mirror (0 B SMEM).
+extern void launch_nemo_batch_spec_scatter_verify_toks(
+    const int32_t* verify_seq_row_start,
+    const int32_t* verify_seq_anchor_tok,
+    const int32_t* verify_seq_draft_row_start,
+    const int32_t* d_draft_verify_toks,
+    int32_t*       out_tok_in,
+    int32_t*       out_tok_mapped,
+    int n_verify_seqs, int T_verify, int V,
+    cudaStream_t stream = nullptr);
+
+// 22. Compact accepted BF16 target tap rows `[T_verify, row_elems]` -> `[T_acc, row_elems]` (0 B SMEM).
+extern void launch_nemo_batch_gather_taps_bf16(
+    const __nv_bfloat16* src_taps,
+    const int32_t*       d_src_rows,
+    __nv_bfloat16*       dst_taps,
+    int T_acc, int row_elems,
+    cudaStream_t stream = nullptr);
+
+// Frozen Phase-1 Batched DFlash-2 Drafter Wrappers (`kernels/dflash2_batch_drafter.cuh`)
+extern void launch_nemo_batch_dflash2_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream = nullptr,
+    int32_t* out_row_seq = nullptr,
+    int32_t* out_row_local = nullptr);
+
+extern void launch_nemo_batch_dflash2_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*              KV_ctx_all,
+    const NemoBatchDFlash2IngestDesc& desc,
+    void* const*                      d_slot_kv_ptrs,
+    const int32_t*                    seq_slot_id,
+    const int32_t*                    seq_row_start,
+    const int32_t*                    seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr,
+    const int32_t* seq_kv_pos_base = nullptr,
+    float* part_m = nullptr,
+    float* part_l = nullptr,
+    float* part_o = nullptr,
+    int max_splits = 0);
+
+extern void launch_nemo_batch_dflash2_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv = 4,
+    bool compact_skip_anchors = false,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream = nullptr,
+    const int32_t* vocab_ids = nullptr,
+    const __nv_bfloat16* succ_cb_prefetch = nullptr,
+    int R_prefetch = 0);
+
+extern void launch_nemo_batch_dflash2_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted = true,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dflash2_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted = true,
+    const int32_t* vocab_ids = nullptr,
     cudaStream_t stream = nullptr);
 
 } // namespace optc::nemo_batch

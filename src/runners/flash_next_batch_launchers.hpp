@@ -36,6 +36,11 @@ static constexpr int   kFnBatchSamplerMaxTopK     = 64;
 static constexpr int   kFnBatchPleConvStateLen    = 9;    // dilation=3, k=4 -> (4-1)*3 = 9
 static constexpr int   kFnBatchPleConvDilation    = 3;
 static constexpr int   kFnBatchIdxKRawRows        = 3;    // Partial 4-tok remainder: 3 * 128 * 4 B = 1,536 B/layer
+static constexpr int   kFnBatchSpecMaxSlots       = 8;    // PR #39 batched speculation max concurrent decode slots
+static constexpr int   kFnBatchSpecMaxTokens      = 32;   // PR #39 batched speculation hard verify/draft ceiling
+static constexpr int   kFnBatchMaxQsaLayers       = 16;   // Covers 12 QSA layers on 125B & 1 on mini
+static constexpr int   kFnBatchDFlash2MaxLayers   = 8;    // Matches kDFlash2BatchMaxLayers
+static constexpr int   kFnBatchDFlash2TopKBlocks  = 64;   // Matches kDFlash2BatchTopKBlocks
 static constexpr float kFnBatchGdnDefaultQScale   = 0.08838834764831845f; // 1 / sqrt(128) (125B; mini uses 1.0f)
 static constexpr int   kFnBatchNumBuckets         = 11;
 static constexpr int   kFnBatchBuckets[kFnBatchNumBuckets] = {
@@ -178,6 +183,47 @@ struct FlashNextSoloQsaLayerSrc {
 };
 static_assert(std::is_standard_layout_v<FlashNextSoloQsaLayerSrc>);
 
+// Per-QSA-layer K-norm weights for batched speculative Indexer K selective commit.
+struct FlashNextBatchIdxCommitDesc {
+    int32_t      n_qsa_layers                       = 0;
+    const float* k_norm_w[kFnBatchMaxQsaLayers]     = {};
+};
+static_assert(std::is_standard_layout_v<FlashNextBatchIdxCommitDesc>);
+
+// ABI-identical mirror of `optc::kernels::DFlash2BatchIngestDesc` (`kernels/dflash2_batch_drafter.cuh`).
+struct FlashNextDFlash2IngestDesc {
+    int          n_layers                             = 0;
+    int          Hkv                                  = 0;
+    int          uniform_ring_cap                     = 0;
+    float        rope_theta                           = 500000.0f;
+    float        eps                                  = 1e-6f;
+    const float* k_norm_w[kFnBatchDFlash2MaxLayers]   = {};
+    int          ring_caps[kFnBatchDFlash2MaxLayers]  = {};
+    uint8_t      apply_rope[kFnBatchDFlash2MaxLayers] = {};
+};
+static_assert(std::is_standard_layout_v<FlashNextDFlash2IngestDesc>);
+
+// Device-resident per-step metadata for PR #39 batched DFlash-2 draft, commit, and context-KV ingest.
+struct alignas(64) FlashNextBatchSpecMetaDevice {
+    // Phase 1: Batched DFlash-2 draft (`n_spec_seqs <= 8`, `T_draft <= 32`)
+    int32_t draft_slot_id[kFnBatchSpecMaxSlots];
+    int32_t draft_anchor_tok[kFnBatchSpecMaxSlots];
+    int32_t draft_start_pos[kFnBatchSpecMaxSlots];
+    int32_t draft_kv_pos_base[kFnBatchSpecMaxSlots];
+    int32_t draft_row_start[kFnBatchSpecMaxSlots + 1];
+
+    // Phase 3: Post-verify selective commit (`n_verify_seqs <= 8`)
+    int32_t commit_start_pos[kFnBatchSpecMaxSlots];
+    int32_t commit_n_tokens[kFnBatchSpecMaxSlots];
+
+    // Phase 3B: Accepted tap compaction & varlen DFlash-2 context-KV ingest (`n_ingest <= 8`, `T_acc <= 32`)
+    int32_t ingest_slot_id[kFnBatchSpecMaxSlots];
+    int32_t ingest_start_pos[kFnBatchSpecMaxSlots];
+    int32_t ingest_row_start[kFnBatchSpecMaxSlots + 1];
+    int32_t ingest_src_rows[kFnBatchSpecMaxTokens];
+};
+static_assert(std::is_standard_layout_v<FlashNextBatchSpecMetaDevice>);
+
 // ============================================================================
 // Group A — Batched Layer-1 PLE Dilated Conv1d (`dilation=3, k=4`, Kernels 1 & 2)
 // ============================================================================
@@ -195,8 +241,9 @@ extern void launch_fn_batch_ple_dilated_conv_decode(
     int B, int C,
     cudaStream_t stream = nullptr);
 
-// 2. Batched Varlen Prefill (`n_seqs <= 64`, dummy-row invariant):
-//    Loads `h[9]` once per sequence, streams `[seq_row_start[q] .. seq_row_start[q+1])`, writes final state once.
+// 2. Batched Varlen Prefill / Read-Only Spec Verify (`n_seqs <= 64`, dummy-row invariant):
+//    Loads `h[9]` once per sequence, streams `[seq_row_start[q] .. seq_row_start[q+1])`, writes final state once
+//    (or leaves `slab.ple_conv` untouched & saves `normed` into `d_ple_normed_spec` when `spec_read_only == true`).
 extern void launch_fn_batch_ple_dilated_conv_varlen(
     const float*                       gated,           // [n_rows, C] FP32
     const __half*                      normed,          // [n_rows, C] FP16
@@ -205,6 +252,18 @@ extern void launch_fn_batch_ple_dilated_conv_varlen(
     __nv_bfloat16*                     X_hc4,           // [n_rows, C] BF16 updated in-place
     const int32_t*                     d_seq_slot_id,   // [n_seqs] (< 0 -> no-op)
     const int32_t*                     d_seq_row_start, // [n_seqs + 1]
+    int n_seqs, int C,
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __half* d_ple_normed_spec = nullptr);
+
+// 2b. Batched PLE Dilated Conv1d Post-Verify Selective Commit (0 B SMEM, 0 B spills):
+extern void launch_fn_batch_ple_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __half*                      d_ple_normed_spec, // [T_verify <= 64, C] FP16
+    const int32_t*                     d_seq_slot_id,     // [n_seqs]
+    const int32_t*                     d_seq_row_start,   // [n_seqs + 1]
+    const int32_t*                     d_seq_n_commit,    // [n_seqs]
     int n_seqs, int C,
     cudaStream_t stream = nullptr);
 
@@ -228,7 +287,7 @@ extern void launch_fn_batch_gdn_conv_silu_l2norm_decode(
     float eps     = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 4. Batched GDN Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill (`n_seqs <= 64`):
+// 4. Batched GDN Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill / Read-Only Spec Verify (`n_seqs <= 64`):
 extern void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
     const __half*                      qkv_raw,         // [n_rows, C_qkv] FP16
     const FlashNextBatchStateSlabDesc& slab,
@@ -242,7 +301,9 @@ extern void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
     int n_seqs, int Hk, int Hv,
     float q_scale = kFnBatchGdnDefaultQScale,
     float eps     = 1e-6f,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* d_gdn_raw_spec_layer = nullptr);
 
 // 5. Batched GDN Delta-Rule Decode Step + Plain-Weight RMSNorm + Sigmoid Gate (`B <= 64`, CUDA-Graph safe):
 //    FP16 `Z_in [B, Hv, 128]` -> FP16 `Y_out [B, Hv, 128]`, NO WHT-64, plain FP32 `norm_w [128]` (NO +1).
@@ -262,8 +323,9 @@ extern void launch_fn_batch_gdn_decode_step(
     float eps = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 6. Batched GDN Varlen Prefill Recurrence + Plain-Weight RMSNorm + Sigmoid Gate (`n_seqs <= 64`):
-//    Loads S[slot, gi, hv] ONCE into registers, loops over sequence's tokens, writes S ONCE at end!
+// 6. Batched GDN Varlen Prefill / Read-Only Spec Verify Recurrence + Plain-Weight RMSNorm + Sigmoid Gate:
+//    Loads S[slot, gi, hv] ONCE into registers, loops over sequence's tokens, writes S ONCE at end
+//    (or skips writing S when `spec_read_only == true`).
 extern void launch_fn_batch_gdn_varlen_prefill(
     const FlashNextBatchStateSlabDesc& slab,
     int                                gdn_layer_idx,
@@ -279,6 +341,21 @@ extern void launch_fn_batch_gdn_varlen_prefill(
     const int32_t*                     d_seq_row_start, // [n_seqs + 1]
     int n_seqs, int Hk, int Hv,
     float eps = 1e-6f,
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false);
+
+// 6b. Batched GDN State `S` + Conv `[3, C_qkv]` Post-Verify Selective Commit (0 B SMEM, 0 B spills):
+extern void launch_fn_batch_gdn_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __nv_bfloat16*               d_gdn_K_spec,    // [n_gdn_layers, spec_cap, Hk, 128]
+    const __nv_bfloat16*               d_gdn_V_spec,    // [n_gdn_layers, spec_cap, Hv, 128]
+    const float*                       d_gdn_dec_spec,  // [n_gdn_layers, spec_cap, Hv]
+    const float*                       d_gdn_beta_spec, // [n_gdn_layers, spec_cap, Hv]
+    const __nv_bfloat16*               d_gdn_raw_spec,  // [n_gdn_layers, spec_cap, C_qkv]
+    const int32_t*                     d_seq_slot_id,   // [n_seqs]
+    const int32_t*                     d_seq_row_start, // [n_seqs + 1]
+    const int32_t*                     d_seq_n_commit,  // [n_seqs]
+    int n_seqs, int spec_cap, int n_gdn_layers, int Hk, int Hv,
     cudaStream_t stream = nullptr);
 
 // ============================================================================
@@ -335,9 +412,10 @@ extern void launch_fn_batch_qsa_idx_k_pack_decode(
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr);
 
-// 10. Batched QSA Indexer K Pack — Varlen Prefill (`n_seqs <= 64`):
+// 10. Batched QSA Indexer K Pack — Varlen Prefill / Read-Only Spec Verify (`n_seqs <= 64`):
 //     Packs every newly completed 4-token block (`4*b + 3 <= pos_end`) into paged `sub[2..3]`.
-//     Set `save_trailing_raw = false` when followed by `fix_self_block_score` + `idx_k_save_tail_varlen`!
+//     Set `save_trailing_raw = false` when followed by `fix_self_block_score` + `idx_k_save_tail_varlen`
+//     (or during `spec_read_only` verify with `d_idx_k_raw_spec_layer != nullptr`)!
 extern void launch_fn_batch_qsa_idx_k_pack_varlen(
     const __half*                      qk_raw,          // [n_rows, (H_idx + 1) * D_idx] FP16
     const float*                       k_norm_w,        // [D_idx] FP32 pre-folded 1+w
@@ -351,7 +429,23 @@ extern void launch_fn_batch_qsa_idx_k_pack_varlen(
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr,
-    bool save_trailing_raw = true);
+    bool save_trailing_raw = true,
+    float* d_idx_k_raw_spec_layer = nullptr);
+
+// 11b. QSA Indexer K Post-Verify Selective Commit (completed 4-tok blocks + 3-row `slab.idx_k_raw`):
+extern void launch_fn_batch_qsa_idx_k_spec_commit(
+    const float*                       d_idx_k_raw_spec_all, // [n_qsa_layers, spec_cap, 128] FP32
+    const FlashNextBatchIdxCommitDesc& desc,
+    const FlashNextBatchStateSlabDesc& slab,
+    const FlashNextBatchQsaKvDesc&     kv_desc,
+    const int32_t*                     d_seq_slot_id,        // [n_seqs]
+    const int32_t*                     d_seq_row_start,      // [n_seqs + 1]
+    const int32_t*                     d_seq_start_pos,      // [n_seqs]
+    const int32_t*                     d_seq_n_commit,       // [n_seqs]
+    int n_seqs, int spec_cap, int n_qsa_layers, int D_idx = 128,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr);
 
 // 11. Save trailing `1..3` raw FP32 K vectors (`rem = (pos_end + 1) & 3`) into `slab.idx_k_raw[0..rem-1]`
 //     AFTER `idx_fix_self_block_score` finishes reading pre-step `slab.idx_k_raw`!
@@ -508,5 +602,130 @@ extern void launch_fn_migrate_solo_qsa_kv_to_paged(
     int32_t                            idx_raw_ring_mask, // solo's raw_ring_cap - 1
     int32_t                            k4v4_tail_pages,   // solo's tail_pages (0 if disabled)
     cudaStream_t                       stream = nullptr);
+
+// ============================================================================
+// Group E — PR #39 Batched DFlash-2 Speculation Launchers (`c = 2..8`, `T <= 32`)
+// ============================================================================
+
+// 18. Compact accepted multi-tap rows `[T_verify, row_elems] -> [T_acc, row_elems]` BF16 (0 B SMEM).
+extern void launch_fn_batch_compact_taps(
+    const __nv_bfloat16* tap_src,
+    const int32_t*       src_rows,
+    __nv_bfloat16*       tap_dst,
+    int T_acc, int row_elems,
+    cudaStream_t stream = nullptr);
+
+// Frozen `kernels/dflash2_batch_drafter.cuh` wrappers (compiled in `flash_next_batch_kernels.cu`).
+extern void launch_fn_dflash2_batch_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*            KV_ctx_all,
+    const FlashNextDFlash2IngestDesc& desc,
+    void* const*                    d_slot_kv_ptrs,
+    const int32_t*                  seq_slot_id,
+    const int32_t*                  seq_row_start,
+    const int32_t*                  seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr,
+    const int32_t* seq_kv_pos_base = nullptr);
+
+extern void launch_fn_dflash2_batch_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv = 2,
+    bool compact_skip_anchors = false,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream = nullptr,
+    const int32_t* vocab_ids = nullptr,
+    const __nv_bfloat16* succ_cb_prefetch = nullptr,
+    int R_prefetch = 0);
+
+extern void launch_fn_dflash2_batch_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted = true,
+    cudaStream_t stream = nullptr);
+
+extern void launch_fn_dflash2_batch_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted = true,
+    const int32_t* vocab_ids = nullptr,
+    cudaStream_t stream = nullptr);
 
 } // namespace optc::fn_batch

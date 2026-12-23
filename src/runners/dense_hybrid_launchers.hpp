@@ -886,4 +886,145 @@ void launch_dense_copy_solo_global_to_paged(
 //     (fits in `64 * 32 * 8 * (2 + 128) * 4 B = 8.125 MiB` when `max_splits = 8`!).
 size_t dense_batch_swa_decode_scratch_bytes(int max_slots, int Hq, int max_splits) noexcept;
 
+// ============================================================================
+// Group D: PR #39 Batched DFlash-2 Speculation (`c=2..8`, `T_draft <= 32`)
+//          POD Descriptors & Launchers (`src/runners/dense_hybrid_batch_kernels.cu`)
+// ============================================================================
+static constexpr int kDFlash2BatchMaxSlots   = 8;
+static constexpr int kDFlash2BatchMaxLayers  = 8;
+static constexpr int kDFlash2BatchMaxTokens  = 32;
+static constexpr int kDFlash2BatchSwaSplits  = 4;
+static constexpr int kDFlash2BatchTopKBlocks = 64;
+
+// ABI-identical mirror of `optc::kernels::DFlash2BatchIngestDesc` (`kernels/dflash2_batch_drafter.cuh`).
+// Static-asserted in `src/runners/dense_hybrid_batch_kernels.cu`.
+struct DFlash2BatchIngestDesc {
+    int          n_layers                           = 0;
+    int          Hkv                                = 0;
+    int          uniform_ring_cap                   = 0;
+    float        rope_theta                         = 500000.0f;
+    float        eps                                = 1e-6f;
+    const float* k_norm_w[kDFlash2BatchMaxLayers]   = {};
+    int          ring_caps[kDFlash2BatchMaxLayers]  = {};
+    uint8_t      apply_rope[kDFlash2BatchMaxLayers] = {};
+};
+
+void launch_dflash2_batch_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream = nullptr,
+    int32_t* out_row_seq = nullptr,
+    int32_t* out_row_local = nullptr);
+
+void launch_dflash2_batch_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*          KV_ctx_all,
+    const DFlash2BatchIngestDesc& desc,
+    void* const*                  d_slot_kv_ptrs,
+    const int32_t*                seq_slot_id,
+    const int32_t*                seq_row_start,
+    const int32_t*                seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv = 2,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope = true,
+    cudaStream_t stream = nullptr,
+    const int32_t* seq_kv_pos_base = nullptr,
+    float* part_m = nullptr,
+    float* part_l = nullptr,
+    float* part_o = nullptr,
+    int max_splits = 0);
+
+void launch_dflash2_batch_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv = 2,
+    bool compact_skip_anchors = false,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream = nullptr,
+    const int32_t* vocab_ids = nullptr,
+    const __nv_bfloat16* succ_cb_prefetch = nullptr,
+    int R_prefetch = 0);
+
+void launch_dflash2_batch_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted = true,
+    cudaStream_t stream = nullptr);
+
+void launch_dflash2_batch_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted = true,
+    const int32_t* vocab_ids = nullptr,
+    cudaStream_t stream = nullptr);
+
 } // namespace optc::dense_launch

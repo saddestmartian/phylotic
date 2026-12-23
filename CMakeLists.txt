@@ -148,10 +148,38 @@ if(PHYLOTIC_ENABLE_FLASH_NEXT)
     list(APPEND _phylotic_server_runner_sources ${PHYLOTIC_FLASH_NEXT_SOURCES})
 endif()
 
-add_executable(phylotic-server
-    src/phylotic_server.cpp
+add_library(phylotic-runners OBJECT
     src/runners/runner_factory.cpp
     ${_phylotic_server_runner_sources}
+)
+
+set_target_properties(phylotic-runners PROPERTIES
+    CUDA_SEPARABLE_COMPILATION OFF
+)
+
+target_compile_definitions(phylotic-runners PRIVATE
+    PHYLOTIC_ENABLE_QWEN4=${PHYLOTIC_ENABLE_QWEN4}
+    PHYLOTIC_ENABLE_MUSE=${PHYLOTIC_ENABLE_MUSE}
+    PHYLOTIC_ENABLE_NANO=${PHYLOTIC_ENABLE_NANO}
+    PHYLOTIC_ENABLE_FLASH_NEXT=${PHYLOTIC_ENABLE_FLASH_NEXT}
+)
+
+target_include_directories(phylotic-runners PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+    ${CUDAToolkit_INCLUDE_DIRS}
+)
+
+target_compile_options(phylotic-runners PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+    $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=$<IF:$<CONFIG:Debug>,/MTd,/MT>,/EHsc,/utf-8,/bigobj>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj>
+    $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-O3>
+)
+
+add_executable(phylotic-server
+    src/phylotic_server.cpp
+    $<TARGET_OBJECTS:phylotic-runners>
 )
 
 set_target_properties(phylotic-server PROPERTIES
@@ -229,7 +257,7 @@ if(PHYLOTIC_PTXAS_GATE)
         message(WARNING "Phylotic: cuobjdump not found; SASS [R+UR] check will rely on PATH lookup at CTest runtime")
     endif()
 
-    target_compile_options(phylotic-server PRIVATE
+    target_compile_options(phylotic-runners PRIVATE
         $<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=-v>
     )
 
@@ -243,7 +271,7 @@ if(PHYLOTIC_PTXAS_GATE)
     if(_phylotic_sccache_active)
         list(APPEND _ptxas_cuda_launcher "${PHYLOTIC_SCCACHE_EXECUTABLE}")
     endif()
-    set_target_properties(phylotic-server PROPERTIES
+    set_target_properties(phylotic-runners PROPERTIES
         CUDA_COMPILER_LAUNCHER "${_ptxas_cuda_launcher}"
     )
 
@@ -447,6 +475,12 @@ if(PHYLOTIC_BUILD_TESTS)
 
         phylotic_add_cpu_test(test_batch_scheduler tests/test_batch_scheduler.cpp inner core)
         target_link_libraries(test_batch_scheduler PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+
+        phylotic_add_cpu_test(test_batch_scheduler_spec tests/test_batch_scheduler_spec.cpp inner core)
+        target_link_libraries(test_batch_scheduler_spec PRIVATE
             $<$<PLATFORM_ID:Windows>:ws2_32>
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
@@ -842,6 +876,56 @@ if(PHYLOTIC_BUILD_TESTS)
             LABELS "outer;flash_next;gpu"
             RUN_SERIAL TRUE
         )
+    endif()
+
+    if(_scope_core AND _scope_qwen4 AND _scope_muse AND _scope_nano AND _scope_flash_next)
+        phylotic_add_cuda_test(test_batch_spec_l1 tests/test_batch_spec_l1.cu inner "core;qwen4;muse;nano;flash_next")
+        target_sources(test_batch_spec_l1 PRIVATE
+            src/runners/qwen4_batch_kernels.cu
+            src/runners/nemochonk_batch_kernels.cu
+            src/runners/flash_next_batch_kernels.cu
+        )
+    endif()
+
+    if(PHYLOTIC_ENABLE_QWEN4 AND PHYLOTIC_ENABLE_MUSE AND PHYLOTIC_ENABLE_NANO AND PHYLOTIC_ENABLE_FLASH_NEXT
+       AND _scope_core AND _scope_qwen4 AND _scope_muse AND _scope_nano AND _scope_flash_next)
+        add_executable(test_batch_spec_l2
+            tests/test_batch_spec_l2.cpp
+            $<TARGET_OBJECTS:phylotic-runners>
+        )
+        target_compile_definitions(test_batch_spec_l2 PRIVATE
+            PHYLOTIC_ENABLE_QWEN4=${PHYLOTIC_ENABLE_QWEN4}
+            PHYLOTIC_ENABLE_MUSE=${PHYLOTIC_ENABLE_MUSE}
+            PHYLOTIC_ENABLE_NANO=${PHYLOTIC_ENABLE_NANO}
+            PHYLOTIC_ENABLE_FLASH_NEXT=${PHYLOTIC_ENABLE_FLASH_NEXT}
+        )
+        target_include_directories(test_batch_spec_l2 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CUDAToolkit_INCLUDE_DIRS}
+        )
+        target_compile_options(test_batch_spec_l2 PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_batch_spec_l2 PRIVATE
+            CUDA::cudart
+            CUDA::cublas
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_batch_spec_l2
+            COMMAND $<TARGET_FILE:test_batch_spec_l2>
+                --server $<TARGET_FILE:phylotic-server>
+                --python "${Python3_EXECUTABLE}"
+                --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --tmp-dir "${CMAKE_BINARY_DIR}/test_tmp/batch_spec_l2"
+        )
+        set_tests_properties(test_batch_spec_l2 PROPERTIES
+            LABELS "inner;core;qwen4;muse;nano;flash_next;gpu"
+            RUN_SERIAL TRUE
+            ENVIRONMENT_MODIFICATION "OPTC_USE_GDN_AB_T1_Y1=unset:"
+        )
+        list(APPEND _phylotic_inner_build_targets test_batch_spec_l2)
     endif()
 
     # Fast inner-loop build target: builds phylotic-server + inner test executables only

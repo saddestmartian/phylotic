@@ -6,8 +6,10 @@
 #include "http_server.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -206,9 +208,175 @@ struct BatchCapabilities {
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;
     int    max_context_per_slot           = 0;     // 0 = fall back to context_pool_tokens
-    bool   supports_batch_speculation     = false;
-    bool   separate_decode_prefill_budget = false;
+    bool    supports_batch_speculation     = false; // True when drafter is loaded and runner supports batched speculation
+    bool    separate_decode_prefill_budget = false;
+    int32_t batch_spec_max_slots           = 8;     // Max concurrent decode slots for batch spec in ForceOn mode (default 8)
+    int32_t batch_spec_max_k_low           = 7;     // Scheduler upper cap for draft count K at c in [2..4] (B = K+1 <= 8; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
+    int32_t batch_spec_max_k_high          = 3;     // Scheduler upper cap for draft count K at c in [5..8] (B = K+1 <= 4; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
+    bool    batch_spec_default_on          = true;  // Auto-mode default when OPTC_BATCH_SPEC is unset/"auto" (set false on runners that opt in only under ForceOn)
+    int32_t batch_spec_auto_max_slots      = 8;     // Max concurrent decode slots in Auto mode (clamped by batch_spec_max_slots; e.g. 3 on Qwen4)
 };
+
+// PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) unified environment controls.
+// Defined here in `model_runner.hpp` so both `BatchScheduler` and all runners share the exact same parser.
+enum class BatchSpecEnvMode : uint8_t {
+    Auto     = 0,
+    ForceOff = 1,
+    ForceOn  = 2,
+};
+
+namespace detail {
+
+inline bool batch_spec_ascii_iequals(const char* begin, const char* end, const char* lower_lit) noexcept {
+    const char* p = begin;
+    const char* q = lower_lit;
+    while (p < end && *q != '\0') {
+        char c = *p;
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != *q) return false;
+        ++p;
+        ++q;
+    }
+    return (p == end) && (*q == '\0');
+}
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+inline const char* batch_spec_getenv(const char* name) noexcept {
+    return std::getenv(name);
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+// Parses a non-negative base-10 integer from env var `name`; returns -1 when unset, empty, negative, or invalid.
+inline int32_t batch_spec_parse_nonneg_env_int(const char* name) noexcept {
+    const char* v = batch_spec_getenv(name);
+    if (!v) return -1;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (*v == '\0' || *v == '-') return -1;
+    if (*v == '+') ++v;
+    if (*v < '0' || *v > '9') return -1;
+    int64_t acc = 0;
+    while (*v >= '0' && *v <= '9') {
+        if (acc < static_cast<int64_t>(INT32_MAX)) {
+            acc = acc * 10LL + static_cast<int64_t>(*v - '0');
+            if (acc > static_cast<int64_t>(INT32_MAX)) acc = static_cast<int64_t>(INT32_MAX);
+        }
+        ++v;
+    }
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (*v != '\0') return -1;
+    return static_cast<int32_t>(acc);
+}
+
+} // namespace detail
+
+inline BatchSpecEnvMode optc_batch_spec_env_mode() noexcept {
+    const char* v = detail::batch_spec_getenv("OPTC_BATCH_SPEC");
+    if (!v) return BatchSpecEnvMode::Auto;
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    const char* end = v;
+    while (*end != '\0') ++end;
+    while (end > v && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    if (v == end) return BatchSpecEnvMode::Auto;
+    if (detail::batch_spec_ascii_iequals(v, end, "auto")) return BatchSpecEnvMode::Auto;
+    if (detail::batch_spec_ascii_iequals(v, end, "0") ||
+        detail::batch_spec_ascii_iequals(v, end, "off") ||
+        detail::batch_spec_ascii_iequals(v, end, "false") ||
+        detail::batch_spec_ascii_iequals(v, end, "no")) {
+        return BatchSpecEnvMode::ForceOff;
+    }
+    if (detail::batch_spec_ascii_iequals(v, end, "1") ||
+        detail::batch_spec_ascii_iequals(v, end, "on") ||
+        detail::batch_spec_ascii_iequals(v, end, "true") ||
+        detail::batch_spec_ascii_iequals(v, end, "yes")) {
+        return BatchSpecEnvMode::ForceOn;
+    }
+    return BatchSpecEnvMode::Auto;
+}
+
+inline bool optc_batch_spec_enabled() noexcept {
+    return optc_batch_spec_env_mode() != BatchSpecEnvMode::ForceOff;
+}
+
+inline bool optc_batch_spec_is_active_for_caps(const BatchCapabilities& caps) noexcept {
+    if (!caps.supports_batch_speculation) return false;
+    const BatchSpecEnvMode mode = optc_batch_spec_env_mode();
+    if (mode == BatchSpecEnvMode::ForceOff) return false;
+    if (mode == BatchSpecEnvMode::Auto && !caps.batch_spec_default_on) return false;
+    return true;
+}
+
+inline int32_t optc_batch_spec_max_slots(int32_t cap_default = 8) noexcept {
+    int32_t val = (cap_default > 0) ? cap_default : 8;
+    const int32_t parsed = detail::batch_spec_parse_nonneg_env_int("OPTC_BATCH_SPEC_MAX_SLOTS");
+    if (parsed > 0) val = parsed;
+    return (std::max)(int32_t{2}, (std::min)(val, int32_t{8}));
+}
+
+inline int32_t optc_batch_spec_effective_max_slots(const BatchCapabilities& caps) noexcept {
+    const BatchSpecEnvMode mode = optc_batch_spec_env_mode();
+    int32_t base = (caps.batch_spec_max_slots > 0) ? caps.batch_spec_max_slots : 8;
+    if (mode == BatchSpecEnvMode::Auto && caps.batch_spec_auto_max_slots > 0) {
+        base = (std::min)(base, caps.batch_spec_auto_max_slots);
+    }
+    return optc_batch_spec_max_slots(base);
+}
+
+// Returns -1 when OPTC_BATCH_SPEC_K_LOW is unset/invalid, or >= 0 (clamped to [0..7]) when explicitly set.
+// Setting OPTC_BATCH_SPEC_K_LOW=0 explicitly disables the c=2..4 bucket.
+// Scheduler upper ceiling: 4 * (K + 1) <= 32 => K <= 7; runners may enforce tighter per-model caps
+// (e.g. T_verify <= 16 on Qwen4/Muse).
+inline int32_t optc_batch_spec_k_low_override() noexcept {
+    const int32_t parsed = detail::batch_spec_parse_nonneg_env_int("OPTC_BATCH_SPEC_K_LOW");
+    if (parsed < 0) return -1;
+    return (std::min)(parsed, int32_t{7});
+}
+
+// Returns -1 when OPTC_BATCH_SPEC_K_HIGH is unset/invalid, or >= 0 (clamped to [0..3]) when explicitly set.
+// Setting OPTC_BATCH_SPEC_K_HIGH=0 explicitly disables the c=5..8 bucket.
+// Scheduler upper ceiling: 8 * (K + 1) <= 32 => K <= 3; runners may enforce tighter per-model caps
+// (e.g. T_verify <= 16 on Qwen4/Muse).
+inline int32_t optc_batch_spec_k_high_override() noexcept {
+    const int32_t parsed = detail::batch_spec_parse_nonneg_env_int("OPTC_BATCH_SPEC_K_HIGH");
+    if (parsed < 0) return -1;
+    return (std::min)(parsed, int32_t{3});
+}
+
+inline int32_t optc_batch_spec_k_low(int32_t cap_default = 7) noexcept {
+    const int32_t ov = optc_batch_spec_k_low_override();
+    const int32_t val = (ov >= 0) ? ov : ((cap_default >= 0) ? cap_default : 7);
+    return (std::max)(int32_t{0}, (std::min)(val, int32_t{7}));
+}
+
+inline int32_t optc_batch_spec_k_high(int32_t cap_default = 3) noexcept {
+    const int32_t ov = optc_batch_spec_k_high_override();
+    const int32_t val = (ov >= 0) ? ov : ((cap_default >= 0) ? cap_default : 3);
+    return (std::max)(int32_t{0}, (std::min)(val, int32_t{3}));
+}
+
+// Adaptive step-level draft count K for batched speculation (0 = disabled).
+// Pass `n_active_slots` (total live GPU slots including any backpressured/ring-full slots) so
+// concurrency > effective max slots auto-disables speculation even when fewer decode ops are scheduled.
+inline int32_t compute_adaptive_batch_spec_k(
+    const BatchCapabilities& caps,
+    int32_t n_decode_ops,
+    int32_t prefill_tokens_in_step,
+    int32_t n_active_slots = -1) noexcept
+{
+    if (!optc_batch_spec_is_active_for_caps(caps)) return 0;
+    if (prefill_tokens_in_step != 0) return 0;
+    const int32_t eff_max_spec_slots = optc_batch_spec_effective_max_slots(caps);
+    if (n_decode_ops < 2 || n_decode_ops > eff_max_spec_slots) return 0;
+    if (n_active_slots >= 0 && n_active_slots > eff_max_spec_slots) return 0;
+    if (n_decode_ops <= 4) {
+        return optc_batch_spec_k_low(caps.batch_spec_max_k_low);
+    }
+    return optc_batch_spec_k_high(caps.batch_spec_max_k_high);
+}
 
 struct BatchSlotInit {
     int                      slot_id            = -1;
@@ -236,12 +404,14 @@ struct BatchSlotInit {
 };
 
 struct BatchStepSeqOp {
-    int32_t slot_id      = -1; // [0..63] or -1 for dummy bucket padding
-    int32_t start_pos    = 0;
-    int32_t n_tokens     = 0;
-    int32_t token_offset = 0;  // Offset into BatchStepPlan::flat_token_ids
-    bool    is_prefill   = false;
-    bool    emit_logits  = false;
+    int32_t slot_id         = -1; // [0..63] or -1 for dummy bucket padding
+    int32_t start_pos       = 0;
+    int32_t n_tokens        = 0;
+    int32_t token_offset    = 0;  // Offset into BatchStepPlan::flat_token_ids
+    bool    is_prefill      = false;
+    bool    emit_logits     = false;
+    int32_t max_emit_tokens = 1;     // Remaining token budget for this slot (clamps K_i <= max_emit_tokens - 1)
+    bool    allow_spec      = false; // Per-slot scheduler permission (false if prefill/penalties/stopped/etc.)
 };
 
 struct BatchStepPlan {
@@ -252,6 +422,8 @@ struct BatchStepPlan {
     int32_t                     theta_ref_slots = 1; // Clamped to min(active_slots, 8)
     std::vector<BatchStepSeqOp> seq_ops;
     std::vector<int32_t>        flat_token_ids;
+    int32_t                     n_decode_ops    = 0; // Count of decode ops in `seq_ops` (for fast runner guard)
+    int32_t                     spec_draft_k    = 0; // Requested batch spec draft count K (0 = disabled; >0 = active batch spec)
 };
 
 struct BatchStepSlotOutput {
@@ -263,6 +435,7 @@ struct BatchStepSlotOutput {
     bool        hit_eos            = false;
     bool        failed             = false;
     std::string error_msg;
+    int32_t     pages_allocated    = 0; // Exact physical KV pages currently owned by `slot_id` after step (P0-6!)
 };
 
 struct BatchStepResult {
@@ -274,6 +447,9 @@ struct BatchStepResult {
     int32_t                          kv_pages_total           = 0;
     int32_t                          kv_pages_committed       = 0;
     std::vector<BatchStepSlotOutput> slot_outputs;
+    int32_t                          spec_rounds              = 0; // 1 if this step ran batched speculation, else 0
+    int32_t                          spec_drafted             = 0; // Sum of drafted tokens K_i across speculated slots
+    int32_t                          spec_accepted            = 0; // Sum of accepted draft tokens (n_emitted - 1) across speculated slots
 };
 
 struct SoloPromoteHandoff {

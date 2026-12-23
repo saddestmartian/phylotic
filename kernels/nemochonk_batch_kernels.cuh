@@ -32,6 +32,8 @@ namespace optc::kernels::nemo_batch {
 // Constants, Enums & POD Descriptors (ABI-checked via static_assert in .cu)
 // ============================================================================
 static constexpr int      kNemoBatchMaxSlots                 = 64;
+static constexpr int      kNemoBatchSpecMaxSlots             = 8;
+static constexpr int      kNemoBatchSpecMaxTokens            = 32;
 static constexpr int      kNemoBatchMaxSubTensors            = 4;
 static constexpr int      kNemoBatchMaxTokBudget             = 2048;
 static constexpr int      kNemoBatchKvPageTokens             = 512;
@@ -79,6 +81,21 @@ struct NemoBatchStateSlabDesc {
     size_t       gdp_conv_bytes = 0;
     int32_t      n_gdp_layers   = 0;
     int32_t      max_slots      = kNemoBatchMaxSlots;
+};
+
+struct NemoBatchGdpCommitCacheDesc {
+    float*         k_norm           = nullptr; // [n_layers][T_cap, H, 3, 128] FP32
+    float*         v_tilde          = nullptr; // [n_layers][T_cap, H, 3, 64]  FP32
+    float*         beta_decay       = nullptr; // [n_layers][T_cap, H, 4]      FP32
+    __nv_bfloat16* conv_in          = nullptr; // [n_layers][T_cap, d_tot]     BF16
+    size_t         k_layer_elems    = 0;
+    size_t         v_layer_elems    = 0;
+    size_t         bd_layer_elems   = 0;
+    size_t         conv_layer_elems = 0;
+    int32_t        n_layers         = 0;
+    int32_t        T_cap            = 0;
+    int32_t        H                = 0;
+    int32_t        d_tot            = 0;
 };
 
 struct NemoBatchSampleParamsDevice {
@@ -355,7 +372,9 @@ void nemo_batch_gdp_conv1d_silu_varlen_kernel(
     float* __restrict__ q_out,
     float* __restrict__ k_out,
     float* __restrict__ v_out,
-    int n_seqs, int d_q, int d_k, int d_v
+    int n_seqs, int d_q, int d_k, int d_v,
+    int spec_read_only = 0,
+    __nv_bfloat16* __restrict__ conv_in_cache = nullptr
 ) {
     const int d_tot = d_q + d_k + d_v;
     const int seq = static_cast<int>(blockIdx.y);
@@ -418,14 +437,24 @@ void nemo_batch_gdp_conv1d_silu_varlen_kernel(
         const float u = to_f32(in_base[static_cast<size_t>(t) * in_stride + in_col]);
         const float acc = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, fmaf(w3, u, b))));
         out_base[static_cast<size_t>(t) * out_stride + out_col] = silu_f32(acc);
-        s0 = s1;
-        s1 = s2;
-        s2 = u;
+        if (conv_in_cache != nullptr) {
+            const __nv_bfloat16 u_bf16 = from_f32<__nv_bfloat16>(u);
+            conv_in_cache[static_cast<size_t>(t) * d_tot + c] = u_bf16;
+            s0 = s1;
+            s1 = s2;
+            s2 = to_f32(u_bf16);
+        } else {
+            s0 = s1;
+            s1 = s2;
+            s2 = u;
+        }
     }
 
-    conv_live[static_cast<size_t>(0) * d_tot + c] = from_f32<__nv_bfloat16>(s0);
-    conv_live[static_cast<size_t>(1) * d_tot + c] = from_f32<__nv_bfloat16>(s1);
-    conv_live[static_cast<size_t>(2) * d_tot + c] = from_f32<__nv_bfloat16>(s2);
+    if (spec_read_only == 0) {
+        conv_live[static_cast<size_t>(0) * d_tot + c] = from_f32<__nv_bfloat16>(s0);
+        conv_live[static_cast<size_t>(1) * d_tot + c] = from_f32<__nv_bfloat16>(s1);
+        conv_live[static_cast<size_t>(2) * d_tot + c] = from_f32<__nv_bfloat16>(s2);
+    }
 }
 
 // ============================================================================
@@ -452,7 +481,10 @@ __device__ __forceinline__ void gdp_step_one_token_256(
     float* __restrict__ sh_beta,
     float& sh_decay,
     float4& s0, float4& s1, float4& s2, float4& s3,
-    float4& s4, float4& s5, float4& s6, float4& s7
+    float4& s4, float4& s5, float4& s6, float4& s7,
+    float* __restrict__ k_norm_cache = nullptr,
+    float* __restrict__ v_tilde_cache = nullptr,
+    float* __restrict__ beta_decay_cache = nullptr
 ) {
     constexpr int DK = kNemoBatchGdpDk;
     constexpr int DV = kNemoBatchGdpDv;
@@ -469,22 +501,44 @@ __device__ __forceinline__ void gdp_step_one_token_256(
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
         const float inv = rsqrtf(ss + 1e-6f) * ((warp == 0) ? q_scale : 1.0f);
+        const float4 nv = make_float4(xv.x * inv, xv.y * inv, xv.z * inv, xv.w * inv);
         float* dst = (warp == 0) ? sh_q : sh_k[warp - 1];
-        *reinterpret_cast<float4*>(dst + lane * 4) = make_float4(xv.x * inv, xv.y * inv, xv.z * inv, xv.w * inv);
+        *reinterpret_cast<float4*>(dst + lane * 4) = nv;
+        if (warp >= 1 && k_norm_cache != nullptr) {
+            const size_t kc_off = ((static_cast<size_t>(t) * H + h) * P + (warp - 1)) * DK + lane * 4;
+            *reinterpret_cast<float4*>(k_norm_cache + kc_off) = nv;
+        }
     } else if (warp == 4) {
         const float* vbase = v_tilde + (static_cast<size_t>(t) * H + h) * P * DV;
+        float* vdst = (v_tilde_cache != nullptr)
+            ? (v_tilde_cache + (static_cast<size_t>(t) * H + h) * P * DV)
+            : nullptr;
         #pragma unroll
         for (int p = 0; p < P; ++p) {
-            sh_v[p][lane]      = vbase[p * DV + lane];
-            sh_v[p][lane + 32] = vbase[p * DV + lane + 32];
+            const float v0 = vbase[p * DV + lane];
+            const float v1 = vbase[p * DV + lane + 32];
+            sh_v[p][lane]      = v0;
+            sh_v[p][lane + 32] = v1;
+            if (vdst != nullptr) {
+                vdst[p * DV + lane]      = v0;
+                vdst[p * DV + lane + 32] = v1;
+            }
         }
         if (lane < P) {
-            sh_beta[lane] = sigmoid_f32(__half2float(b_raw[(static_cast<size_t>(t) * H + h) * P + lane]));
+            const float bv = sigmoid_f32(__half2float(b_raw[(static_cast<size_t>(t) * H + h) * P + lane]));
+            sh_beta[lane] = bv;
+            if (beta_decay_cache != nullptr) {
+                beta_decay_cache[(static_cast<size_t>(t) * H + h) * (P + 1) + lane] = bv;
+            }
         }
         if (lane == 0) {
             float gv = neg_exp_a * softplus_f32(__half2float(a_raw[static_cast<size_t>(t) * H + h]) + dt_b);
             if (has_decay_lower_bound) gv = fmaxf(gv, decay_lower_bound);
-            sh_decay = expf(gv);
+            const float dv = expf(gv);
+            sh_decay = dv;
+            if (beta_decay_cache != nullptr) {
+                beta_decay_cache[(static_cast<size_t>(t) * H + h) * (P + 1) + P] = dv;
+            }
         }
     }
     __syncthreads();
@@ -716,7 +770,11 @@ void nemo_batch_gdp_varlen_kernel(
     int n_seqs, int H,
     float rms_norm_eps,
     bool has_decay_lower_bound,
-    float decay_lower_bound
+    float decay_lower_bound,
+    int spec_read_only = 0,
+    float* __restrict__ k_norm_cache = nullptr,
+    float* __restrict__ v_tilde_cache = nullptr,
+    float* __restrict__ beta_decay_cache = nullptr
 ) {
     constexpr int DK = kNemoBatchGdpDk;
     constexpr int DV = kNemoBatchGdpDv;
@@ -791,18 +849,21 @@ void nemo_batch_gdp_varlen_kernel(
             neg_exp_a, dt_b, ow0, ow1,
             rms_norm_eps, has_decay_lower_bound, decay_lower_bound,
             sh_q, sh_k, sh_v, sh_o, sh_beta, sh_decay,
-            s0, s1, s2, s3, s4, s5, s6, s7);
+            s0, s1, s2, s3, s4, s5, s6, s7,
+            k_norm_cache, v_tilde_cache, beta_decay_cache);
         if (t + 1 < r_end) __syncthreads();
     }
 
-    *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
-    *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
-    *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    if (spec_read_only == 0) {
+        *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
+        *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
+        *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+    }
 }
 
 // ============================================================================
@@ -3363,6 +3424,251 @@ void nemo_batch_copy_paged_kv_pages_kernel(
     uint8_t*       dst_ptr = kv_desc.pool_base + dst_lbase;
 
     copy_bytes_vec16(dst_ptr, src_ptr, static_cast<size_t>(kv_desc.layer_stride_bytes), static_cast<int>(threadIdx.x));
+}
+
+// ============================================================================
+// Kernel #20: Batched Speculative GDP Selective Commit (ALL GDP Layers in 1 Launch!)
+//   Grid: dim3(H, n_seqs, n_gdp_layers), Block: 256, Static SMEM: 0 B, 0 B spills!
+//   Replays exact `d_seq_n_commit[seq]` cached post-conv rows onto `S_live` + shifts `conv_live`.
+//   Dummy/invalid slots (`slot < 0 || slot >= slab.max_slots || nc <= 0`) exit immediately.
+// ============================================================================
+static __global__ __launch_bounds__(256, 2)
+void nemo_batch_gdp_spec_commit_kernel(
+    NemoBatchStateSlabDesc slab,
+    NemoBatchGdpCommitCacheDesc cache,
+    const int32_t* __restrict__ d_seq_slot_ids,
+    const int32_t* __restrict__ d_seq_row_offsets,
+    const int32_t* __restrict__ d_seq_n_commit,
+    int n_seqs
+) {
+    constexpr int DK = kNemoBatchGdpDk;
+    constexpr int DV = kNemoBatchGdpDv;
+    constexpr int P  = kNemoBatchGdpP;
+
+    const int h   = static_cast<int>(blockIdx.x);
+    const int seq = static_cast<int>(blockIdx.y);
+    const int g   = static_cast<int>(blockIdx.z);
+    if (h >= cache.H || seq >= n_seqs || g >= cache.n_layers) return;
+
+    const int32_t slot = __ldg(d_seq_slot_ids + seq);
+    if (slot < 0 || slot >= slab.max_slots) return;
+
+    const int nc = __ldg(d_seq_n_commit + seq);
+    if (nc <= 0) return;
+
+    const int r0 = __ldg(d_seq_row_offsets + seq);
+    if (r0 < 0 || (r0 + nc) > cache.T_cap) return;
+
+    uint8_t* slot_base = static_cast<uint8_t*>(slab.d_slot_ptrs[slot]);
+    if (slot_base == nullptr) return;
+
+    const int tid   = static_cast<int>(threadIdx.x);
+    const int v_row = tid >> 2; // 0..63
+    const int k_grp = tid & 3;  // 0..3
+    const int H     = cache.H;
+
+    // 1) Replay exact `nc` cached rows onto `S_live[g]` (0 B SMEM, L1 broadcast of `k_norm`)
+    float* S_live = reinterpret_cast<float*>(
+        slot_base + slab.off_gdp_S + static_cast<size_t>(g) * slab.gdp_s_bytes);
+    const size_t row_s_off = (static_cast<size_t>(h) * DV + v_row) * DK + k_grp * 4;
+
+    float4 s0 = *reinterpret_cast<const float4*>(S_live + row_s_off +   0);
+    float4 s1 = *reinterpret_cast<const float4*>(S_live + row_s_off +  16);
+    float4 s2 = *reinterpret_cast<const float4*>(S_live + row_s_off +  32);
+    float4 s3 = *reinterpret_cast<const float4*>(S_live + row_s_off +  48);
+    float4 s4 = *reinterpret_cast<const float4*>(S_live + row_s_off +  64);
+    float4 s5 = *reinterpret_cast<const float4*>(S_live + row_s_off +  80);
+    float4 s6 = *reinterpret_cast<const float4*>(S_live + row_s_off +  96);
+    float4 s7 = *reinterpret_cast<const float4*>(S_live + row_s_off + 112);
+
+    const float* k_layer  = cache.k_norm     + static_cast<size_t>(g) * cache.k_layer_elems;
+    const float* v_layer  = cache.v_tilde    + static_cast<size_t>(g) * cache.v_layer_elems;
+    const float* bd_layer = cache.beta_decay + static_cast<size_t>(g) * cache.bd_layer_elems;
+
+    for (int j = 0; j < nc; ++j) {
+        const int t = r0 + j;
+        const size_t th = static_cast<size_t>(t) * H + h;
+        const float decay = __ldg(bd_layer + th * (P + 1) + P);
+        s0.x *= decay; s0.y *= decay; s0.z *= decay; s0.w *= decay;
+        s1.x *= decay; s1.y *= decay; s1.z *= decay; s1.w *= decay;
+        s2.x *= decay; s2.y *= decay; s2.z *= decay; s2.w *= decay;
+        s3.x *= decay; s3.y *= decay; s3.z *= decay; s3.w *= decay;
+        s4.x *= decay; s4.y *= decay; s4.z *= decay; s4.w *= decay;
+        s5.x *= decay; s5.y *= decay; s5.z *= decay; s5.w *= decay;
+        s6.x *= decay; s6.y *= decay; s6.z *= decay; s6.w *= decay;
+        s7.x *= decay; s7.y *= decay; s7.z *= decay; s7.w *= decay;
+
+        #pragma unroll 1
+        for (int p = 0; p < P; ++p) {
+            const float* kp = k_layer + (th * P + p) * DK + k_grp * 4;
+            const float vp  = __ldg(v_layer + (th * P + p) * DV + v_row);
+            const float bp  = __ldg(bd_layer + th * (P + 1) + p);
+
+            float pred = 0.0f;
+            {
+                const float4 k0 = __ldg(reinterpret_cast<const float4*>(kp +  0));
+                const float4 k1 = __ldg(reinterpret_cast<const float4*>(kp + 16));
+                const float4 k2 = __ldg(reinterpret_cast<const float4*>(kp + 32));
+                const float4 k3 = __ldg(reinterpret_cast<const float4*>(kp + 48));
+                pred = fmaf(s0.x, k0.x, pred); pred = fmaf(s0.y, k0.y, pred); pred = fmaf(s0.z, k0.z, pred); pred = fmaf(s0.w, k0.w, pred);
+                pred = fmaf(s1.x, k1.x, pred); pred = fmaf(s1.y, k1.y, pred); pred = fmaf(s1.z, k1.z, pred); pred = fmaf(s1.w, k1.w, pred);
+                pred = fmaf(s2.x, k2.x, pred); pred = fmaf(s2.y, k2.y, pred); pred = fmaf(s2.z, k2.z, pred); pred = fmaf(s2.w, k2.w, pred);
+                pred = fmaf(s3.x, k3.x, pred); pred = fmaf(s3.y, k3.y, pred); pred = fmaf(s3.z, k3.z, pred); pred = fmaf(s3.w, k3.w, pred);
+            }
+            {
+                const float4 k4 = __ldg(reinterpret_cast<const float4*>(kp +  64));
+                const float4 k5 = __ldg(reinterpret_cast<const float4*>(kp +  80));
+                const float4 k6 = __ldg(reinterpret_cast<const float4*>(kp +  96));
+                const float4 k7 = __ldg(reinterpret_cast<const float4*>(kp + 112));
+                pred = fmaf(s4.x, k4.x, pred); pred = fmaf(s4.y, k4.y, pred); pred = fmaf(s4.z, k4.z, pred); pred = fmaf(s4.w, k4.w, pred);
+                pred = fmaf(s5.x, k5.x, pred); pred = fmaf(s5.y, k5.y, pred); pred = fmaf(s5.z, k5.z, pred); pred = fmaf(s5.w, k5.w, pred);
+                pred = fmaf(s6.x, k6.x, pred); pred = fmaf(s6.y, k6.y, pred); pred = fmaf(s6.z, k6.z, pred); pred = fmaf(s6.w, k6.w, pred);
+                pred = fmaf(s7.x, k7.x, pred); pred = fmaf(s7.y, k7.y, pred); pred = fmaf(s7.z, k7.z, pred); pred = fmaf(s7.w, k7.w, pred);
+            }
+            pred += __shfl_xor_sync(0xffffffffu, pred, 2);
+            pred += __shfl_xor_sync(0xffffffffu, pred, 1);
+
+            const float delta = (vp - pred) * bp;
+            {
+                const float4 k0 = __ldg(reinterpret_cast<const float4*>(kp +  0));
+                const float4 k1 = __ldg(reinterpret_cast<const float4*>(kp + 16));
+                const float4 k2 = __ldg(reinterpret_cast<const float4*>(kp + 32));
+                const float4 k3 = __ldg(reinterpret_cast<const float4*>(kp + 48));
+                s0.x = fmaf(delta, k0.x, s0.x); s0.y = fmaf(delta, k0.y, s0.y); s0.z = fmaf(delta, k0.z, s0.z); s0.w = fmaf(delta, k0.w, s0.w);
+                s1.x = fmaf(delta, k1.x, s1.x); s1.y = fmaf(delta, k1.y, s1.y); s1.z = fmaf(delta, k1.z, s1.z); s1.w = fmaf(delta, k1.w, s1.w);
+                s2.x = fmaf(delta, k2.x, s2.x); s2.y = fmaf(delta, k2.y, s2.y); s2.z = fmaf(delta, k2.z, s2.z); s2.w = fmaf(delta, k2.w, s2.w);
+                s3.x = fmaf(delta, k3.x, s3.x); s3.y = fmaf(delta, k3.y, s3.y); s3.z = fmaf(delta, k3.z, s3.z); s3.w = fmaf(delta, k3.w, s3.w);
+            }
+            {
+                const float4 k4 = __ldg(reinterpret_cast<const float4*>(kp +  64));
+                const float4 k5 = __ldg(reinterpret_cast<const float4*>(kp +  80));
+                const float4 k6 = __ldg(reinterpret_cast<const float4*>(kp +  96));
+                const float4 k7 = __ldg(reinterpret_cast<const float4*>(kp + 112));
+                s4.x = fmaf(delta, k4.x, s4.x); s4.y = fmaf(delta, k4.y, s4.y); s4.z = fmaf(delta, k4.z, s4.z); s4.w = fmaf(delta, k4.w, s4.w);
+                s5.x = fmaf(delta, k5.x, s5.x); s5.y = fmaf(delta, k5.y, s5.y); s5.z = fmaf(delta, k5.z, s5.z); s5.w = fmaf(delta, k5.w, s5.w);
+                s6.x = fmaf(delta, k6.x, s6.x); s6.y = fmaf(delta, k6.y, s6.y); s6.z = fmaf(delta, k6.z, s6.z); s6.w = fmaf(delta, k6.w, s6.w);
+                s7.x = fmaf(delta, k7.x, s7.x); s7.y = fmaf(delta, k7.y, s7.y); s7.z = fmaf(delta, k7.z, s7.z); s7.w = fmaf(delta, k7.w, s7.w);
+            }
+        }
+    }
+
+    *reinterpret_cast<float4*>(S_live + row_s_off +   0) = s0;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  16) = s1;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  32) = s2;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  48) = s3;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  64) = s4;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  80) = s5;
+    *reinterpret_cast<float4*>(S_live + row_s_off +  96) = s6;
+    *reinterpret_cast<float4*>(S_live + row_s_off + 112) = s7;
+
+    // 2) Shift `conv_live[g]` by exact `nc` rows across all `H * 256` threads per `(seq, g)`
+    const int d_tot = cache.d_tot;
+    __nv_bfloat16* conv_live = reinterpret_cast<__nv_bfloat16*>(
+        slot_base + slab.off_gdp_conv + static_cast<size_t>(g) * slab.gdp_conv_bytes);
+    const __nv_bfloat16* conv_layer = cache.conv_in + static_cast<size_t>(g) * cache.conv_layer_elems;
+
+    const int gtid    = h * 256 + tid;
+    const int gstride = H * 256;
+    for (int c = gtid; c < d_tot; c += gstride) {
+        if (nc >= 3) {
+            conv_live[static_cast<size_t>(0) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + nc - 3) * d_tot + c);
+            conv_live[static_cast<size_t>(1) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + nc - 2) * d_tot + c);
+            conv_live[static_cast<size_t>(2) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + nc - 1) * d_tot + c);
+        } else if (nc == 2) {
+            const __nv_bfloat16 old2 = conv_live[static_cast<size_t>(2) * d_tot + c];
+            conv_live[static_cast<size_t>(0) * d_tot + c] = old2;
+            conv_live[static_cast<size_t>(1) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + 0) * d_tot + c);
+            conv_live[static_cast<size_t>(2) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + 1) * d_tot + c);
+        } else {
+            const __nv_bfloat16 old1 = conv_live[static_cast<size_t>(1) * d_tot + c];
+            const __nv_bfloat16 old2 = conv_live[static_cast<size_t>(2) * d_tot + c];
+            conv_live[static_cast<size_t>(0) * d_tot + c] = old1;
+            conv_live[static_cast<size_t>(1) * d_tot + c] = old2;
+            conv_live[static_cast<size_t>(2) * d_tot + c] = __ldg(conv_layer + static_cast<size_t>(r0 + 0) * d_tot + c);
+        }
+    }
+}
+
+// ============================================================================
+// Kernel #21: Mixed-Slot Spec Verify Token Pack & Zero-Copy Mapped Mirror (0 B SMEM)
+//   Grid: 1, Block: 32, Static SMEM: 0 B
+//   Eliminates any mid-step host sync between Draft and Target Verify!
+// ============================================================================
+static __global__ __launch_bounds__(32, 1)
+void nemo_batch_spec_scatter_verify_toks_kernel(
+    const int32_t* __restrict__ verify_seq_row_start,       // [n_verify_seqs + 1]
+    const int32_t* __restrict__ verify_seq_anchor_tok,      // [n_verify_seqs]
+    const int32_t* __restrict__ verify_seq_draft_row_start, // [n_verify_seqs] (-1 if K_i == 0)
+    const int32_t* __restrict__ d_draft_verify_toks,        // optional [T_draft] `[anchor, d_0..]`
+    int32_t*       __restrict__ out_tok_in,                 // [T_verify]
+    int32_t*       __restrict__ out_tok_mapped,             // optional [T_verify] zero-copy host mirror
+    int n_verify_seqs, int T_verify, int V
+) {
+    for (int r = static_cast<int>(threadIdx.x); r < T_verify; r += 32) {
+        int s = 0;
+        for (int i = 0; i < n_verify_seqs; ++i) {
+            if (r < __ldg(verify_seq_row_start + i + 1)) {
+                s = i;
+                break;
+            }
+        }
+        const int r0      = __ldg(verify_seq_row_start + s);
+        const int local_b = r - r0;
+        int32_t tok;
+        if (local_b == 0) {
+            tok = __ldg(verify_seq_anchor_tok + s);
+        } else {
+            const int dr0 = __ldg(verify_seq_draft_row_start + s);
+            tok = (dr0 >= 0 && d_draft_verify_toks != nullptr)
+                ? __ldg(d_draft_verify_toks + dr0 + local_b)
+                : __ldg(verify_seq_anchor_tok + s);
+        }
+        if (tok < 0 || tok >= V) tok = 0;
+        out_tok_in[r] = tok;
+        if (out_tok_mapped != nullptr) {
+            store_release_sys_s32(out_tok_mapped + r, tok);
+        }
+    }
+}
+
+// ============================================================================
+// Kernel #22: Compact Accepted BF16 Target Taps `[T_verify, row_elems]` -> `[T_acc, row_elems]`
+//   Grid: dim3(cdiv(row_elems/8, 128), T_acc), Block: 128, Static SMEM: 0 B
+// ============================================================================
+static __global__ __launch_bounds__(128, 4)
+void nemo_batch_gather_taps_bf16_vec8_kernel(
+    const __nv_bfloat16* __restrict__ src_taps,        // [T_verify, row_elems] (16B aligned)
+    const int32_t*       __restrict__ d_src_rows,      // [T_acc]
+    __nv_bfloat16*       __restrict__ dst_taps,        // [T_acc, row_elems] (16B aligned)
+    int T_acc, int row_elems
+) {
+    const int dst_r = static_cast<int>(blockIdx.y);
+    const int blk   = static_cast<int>(blockIdx.x) * 128 + static_cast<int>(threadIdx.x);
+    const int n8    = row_elems >> 3;
+    if (dst_r >= T_acc || blk >= n8) return;
+
+    const int src_r = __ldg(d_src_rows + dst_r);
+    if (src_r < 0) return;
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(
+        src_taps + static_cast<size_t>(src_r) * row_elems) + blk);
+    *(reinterpret_cast<uint4*>(dst_taps + static_cast<size_t>(dst_r) * row_elems) + blk) = v;
+}
+
+static __global__ __launch_bounds__(256, 4)
+void nemo_batch_gather_taps_bf16_scalar_kernel(
+    const __nv_bfloat16* __restrict__ src_taps,
+    const int32_t*       __restrict__ d_src_rows,
+    __nv_bfloat16*       __restrict__ dst_taps,
+    int T_acc, int row_elems
+) {
+    const int dst_r = static_cast<int>(blockIdx.y);
+    const int c     = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (dst_r >= T_acc || c >= row_elems) return;
+
+    const int src_r = __ldg(d_src_rows + dst_r);
+    if (src_r < 0) return;
+    dst_taps[static_cast<size_t>(dst_r) * row_elems + c] =
+        __ldg(src_taps + static_cast<size_t>(src_r) * row_elems + c);
 }
 
 } // namespace optc::kernels::nemo_batch
