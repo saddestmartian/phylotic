@@ -10,6 +10,7 @@
 #include "flash_next_batch_launchers.hpp"
 #include "optc/paged_kv_pool.hpp"
 #include "flash_next_batch_kernels.cuh"
+#include "dflash2_batch_drafter.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -36,6 +37,12 @@ static_assert(kFnBatchSamplerMaxTopK     == kb::kFnBatchSamplerMaxTopK);
 static_assert(kFnBatchPleConvStateLen    == kb::kFnBatchPleConvStateLen);
 static_assert(kFnBatchPleConvDilation    == kb::kFnBatchPleConvDilation);
 static_assert(kFnBatchIdxKRawRows        == kb::kFnBatchIdxKRawRows);
+static_assert(kFnBatchSpecMaxTokens      == kb::kFnBatchSpecMaxTokens);
+static_assert(kFnBatchMaxQsaLayers       == kb::kFnBatchMaxQsaLayers);
+static_assert(kFnBatchSpecMaxSlots       == ::optc::kernels::kDFlash2BatchMaxSlots);
+static_assert(kFnBatchSpecMaxTokens      == ::optc::kernels::kDFlash2BatchMaxTokens);
+static_assert(kFnBatchDFlash2MaxLayers   == ::optc::kernels::kDFlash2BatchMaxLayers);
+static_assert(kFnBatchDFlash2TopKBlocks  == ::optc::kernels::kDFlash2BatchTopKBlocks);
 static_assert(kFnBatchNumBuckets         == kb::kFnBatchNumBuckets);
 
 // Exact ABI parity: `optc::fn_batch::*` <-> `optc::kernels::fn_batch::*`
@@ -107,6 +114,24 @@ static_assert(offsetof(FlashNextSoloQsaLayerSrc, k4_k_tail)    == offsetof(kb::F
 static_assert(offsetof(FlashNextSoloQsaLayerSrc, k4_v_tail)    == offsetof(kb::FlashNextSoloQsaLayerSrc, k4_v_tail));
 static_assert(offsetof(FlashNextSoloQsaLayerSrc, k4_tail_pids) == offsetof(kb::FlashNextSoloQsaLayerSrc, k4_tail_pids));
 
+static_assert(std::is_standard_layout_v<kb::FlashNextBatchIdxCommitDesc>);
+static_assert(sizeof(FlashNextBatchIdxCommitDesc)  == sizeof(kb::FlashNextBatchIdxCommitDesc));
+static_assert(alignof(FlashNextBatchIdxCommitDesc) == alignof(kb::FlashNextBatchIdxCommitDesc));
+static_assert(offsetof(FlashNextBatchIdxCommitDesc, n_qsa_layers) == offsetof(kb::FlashNextBatchIdxCommitDesc, n_qsa_layers));
+static_assert(offsetof(FlashNextBatchIdxCommitDesc, k_norm_w)     == offsetof(kb::FlashNextBatchIdxCommitDesc, k_norm_w));
+
+static_assert(std::is_standard_layout_v<::optc::kernels::DFlash2BatchIngestDesc>);
+static_assert(sizeof(FlashNextDFlash2IngestDesc)  == sizeof(::optc::kernels::DFlash2BatchIngestDesc));
+static_assert(alignof(FlashNextDFlash2IngestDesc) == alignof(::optc::kernels::DFlash2BatchIngestDesc));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, n_layers)         == offsetof(::optc::kernels::DFlash2BatchIngestDesc, n_layers));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, Hkv)              == offsetof(::optc::kernels::DFlash2BatchIngestDesc, Hkv));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, uniform_ring_cap) == offsetof(::optc::kernels::DFlash2BatchIngestDesc, uniform_ring_cap));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, rope_theta)       == offsetof(::optc::kernels::DFlash2BatchIngestDesc, rope_theta));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, eps)              == offsetof(::optc::kernels::DFlash2BatchIngestDesc, eps));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, k_norm_w)         == offsetof(::optc::kernels::DFlash2BatchIngestDesc, k_norm_w));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, ring_caps)        == offsetof(::optc::kernels::DFlash2BatchIngestDesc, ring_caps));
+static_assert(offsetof(FlashNextDFlash2IngestDesc, apply_rope)       == offsetof(::optc::kernels::DFlash2BatchIngestDesc, apply_rope));
+
 namespace {
 
 inline kb::FlashNextBatchQsaKvDesc to_kb(const FlashNextBatchQsaKvDesc& d) noexcept {
@@ -151,6 +176,30 @@ inline kb::FlashNextBatchSparsePenalties to_kb(const FlashNextBatchSparsePenalti
     return out;
 }
 
+inline kb::FlashNextBatchIdxCommitDesc to_kb(const FlashNextBatchIdxCommitDesc& d) noexcept {
+    kb::FlashNextBatchIdxCommitDesc out{};
+    out.n_qsa_layers = d.n_qsa_layers;
+    for (int i = 0; i < kFnBatchMaxQsaLayers; ++i) {
+        out.k_norm_w[i] = d.k_norm_w[i];
+    }
+    return out;
+}
+
+inline ::optc::kernels::DFlash2BatchIngestDesc to_df2(const FlashNextDFlash2IngestDesc& d) noexcept {
+    ::optc::kernels::DFlash2BatchIngestDesc out{};
+    out.n_layers         = d.n_layers;
+    out.Hkv              = d.Hkv;
+    out.uniform_ring_cap = d.uniform_ring_cap;
+    out.rope_theta       = d.rope_theta;
+    out.eps              = d.eps;
+    for (int i = 0; i < kFnBatchDFlash2MaxLayers; ++i) {
+        out.k_norm_w[i]   = d.k_norm_w[i];
+        out.ring_caps[i]  = d.ring_caps[i];
+        out.apply_rope[i] = d.apply_rope[i];
+    }
+    return out;
+}
+
 } // namespace
 
 // ============================================================================
@@ -180,10 +229,26 @@ void launch_fn_batch_ple_dilated_conv_varlen(
     const int32_t*                     d_seq_slot_id,
     const int32_t*                     d_seq_row_start,
     int n_seqs, int C,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only,
+    __half* d_ple_normed_spec
 ) {
     kb::launch_fn_batch_ple_dilated_conv_varlen(
-        gated, normed, to_kb(slab), conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C, stream);
+        gated, normed, to_kb(slab), conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C,
+        stream, spec_read_only, d_ple_normed_spec);
+}
+
+void launch_fn_batch_ple_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __half*                      d_ple_normed_spec,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int C,
+    cudaStream_t stream
+) {
+    kb::launch_fn_batch_ple_spec_commit(
+        to_kb(slab), d_ple_normed_spec, d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, C, stream);
 }
 
 // ============================================================================
@@ -222,11 +287,14 @@ void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
     int n_seqs, int Hk, int Hv,
     float q_scale,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only,
+    __nv_bfloat16* d_gdn_raw_spec_layer
 ) {
     kb::launch_fn_batch_gdn_conv_silu_l2norm_varlen(
         qkv_raw, to_kb(slab), gdn_layer_idx, conv_w, Q, K, V,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, q_scale, eps, stream);
+        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, q_scale, eps, stream,
+        spec_read_only, d_gdn_raw_spec_layer);
 }
 
 void launch_fn_batch_gdn_decode_step(
@@ -265,11 +333,30 @@ void launch_fn_batch_gdn_varlen_prefill(
     const int32_t*                     d_seq_row_start,
     int n_seqs, int Hk, int Hv,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool spec_read_only
 ) {
     kb::launch_fn_batch_gdn_varlen_prefill(
         to_kb(slab), gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, stream);
+        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, stream, spec_read_only);
+}
+
+void launch_fn_batch_gdn_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __nv_bfloat16*               d_gdn_K_spec,
+    const __nv_bfloat16*               d_gdn_V_spec,
+    const float*                       d_gdn_dec_spec,
+    const float*                       d_gdn_beta_spec,
+    const __nv_bfloat16*               d_gdn_raw_spec,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int spec_cap, int n_gdn_layers, int Hk, int Hv,
+    cudaStream_t stream
+) {
+    kb::launch_fn_batch_gdn_spec_commit(
+        to_kb(slab), d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec, d_gdn_raw_spec,
+        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv, stream);
 }
 
 // ============================================================================
@@ -347,12 +434,33 @@ void launch_fn_batch_qsa_idx_k_pack_varlen(
     float rope_theta,
     float eps,
     cudaStream_t stream,
-    bool save_trailing_raw
+    bool save_trailing_raw,
+    float* d_idx_k_raw_spec_layer
 ) {
     kb::launch_fn_batch_qsa_idx_k_pack_varlen(
         qk_raw, k_norm_w, to_kb(slab), to_kb(kv_desc), qsa_layer_idx,
         d_seq_slot_id, d_seq_row_start, d_row_pos, n_seqs, H_idx, D_idx,
-        rope_theta, eps, stream, save_trailing_raw);
+        rope_theta, eps, stream, save_trailing_raw, d_idx_k_raw_spec_layer);
+}
+
+void launch_fn_batch_qsa_idx_k_spec_commit(
+    const float*                       d_idx_k_raw_spec_all,
+    const FlashNextBatchIdxCommitDesc& desc,
+    const FlashNextBatchStateSlabDesc& slab,
+    const FlashNextBatchQsaKvDesc&     kv_desc,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_start_pos,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int spec_cap, int n_qsa_layers, int D_idx,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+) {
+    kb::launch_fn_batch_qsa_idx_k_spec_commit(
+        d_idx_k_raw_spec_all, to_kb(desc), to_kb(slab), to_kb(kv_desc),
+        d_seq_slot_id, d_seq_row_start, d_seq_start_pos, d_seq_n_commit,
+        n_seqs, spec_cap, n_qsa_layers, D_idx, rope_theta, eps, stream);
 }
 
 void launch_fn_batch_qsa_idx_k_save_tail_varlen(
@@ -539,6 +647,182 @@ void launch_fn_migrate_solo_qsa_kv_to_paged(
         reinterpret_cast<const kb::FlashNextSoloQsaLayerSrc*>(d_solo_layers),
         to_kb(kv_desc), to_kb(slab), slot_id, committed_pos, Hkv,
         idx_head_dim, idx_raw_ring_mask, k4v4_tail_pages, stream);
+}
+
+// ============================================================================
+// Group E — PR #39 Batched DFlash-2 Speculation Launchers (`c = 2..8`, `T <= 32`)
+// ============================================================================
+
+void launch_fn_batch_compact_taps(
+    const __nv_bfloat16* tap_src,
+    const int32_t*       src_rows,
+    __nv_bfloat16*       tap_dst,
+    int T_acc, int row_elems,
+    cudaStream_t stream
+) {
+    kb::launch_fn_batch_compact_taps(tap_src, src_rows, tap_dst, T_acc, row_elems, stream);
+}
+
+void launch_fn_dflash2_batch_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_pack_draft_inputs(
+        seq_anchor_tok, seq_start_pos, seq_row_start, out_tok_ids, out_abs_pos,
+        n_seqs, T_draft, mask_token_id, stream);
+}
+
+void launch_fn_dflash2_batch_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_embed_norm0(
+        W_embed, norm0_w, tok_ids, H_out, X_norm_out, T_draft, H, V, eps, stream);
+}
+
+void launch_fn_dflash2_batch_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*            KV_ctx_all,
+    const FlashNextDFlash2IngestDesc& desc,
+    void* const*                    d_slot_kv_ptrs,
+    const int32_t*                  seq_slot_id,
+    const int32_t*                  seq_row_start,
+    const int32_t*                  seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_ingest_ctx_kv_varlen(
+        KV_ctx_all, to_df2(desc), d_slot_kv_ptrs, seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_acc, stream);
+}
+
+void launch_fn_dflash2_batch_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_dyn_conv_varlen(
+        X, base_kernel, delta, Y, seq_row_start, n_seqs, T_draft, H, conv_group_size, side, k_conv, stream);
+}
+
+void launch_fn_dflash2_batch_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_qkv_prep_block(
+        QKV_block, q_norm_w, k_norm_w, row_abs_pos, Q_out, K_out, V_out,
+        T_draft, Hq, Hkv, rope_theta, eps, apply_rope, stream);
+}
+
+void launch_fn_dflash2_batch_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope,
+    cudaStream_t stream,
+    const int32_t* seq_kv_pos_base
+) {
+    ::optc::kernels::launch_dflash2_batch_swa_attn_varlen(
+        Q_block, d_slot_kv_ptrs, K_block, V_block, Out,
+        seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_draft, max_b_per_seq, Hq, Hkv, swa_window, ring_cap,
+        layer_kv_elem_off, apply_rope, stream, seq_kv_pos_base);
+}
+
+void launch_fn_dflash2_batch_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv,
+    bool compact_skip_anchors,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_conv_res_norm_bf16(
+        X_in, base_kernel, delta, H_res, norm_w, X_norm_out, seq_row_start,
+        n_seqs, T_draft, H, conv_group_size, side, eps, k_conv, compact_skip_anchors, stream);
+}
+
+void launch_fn_dflash2_batch_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream,
+    const int32_t* vocab_ids,
+    const __nv_bfloat16* succ_cb_prefetch,
+    int R_prefetch
+) {
+    ::optc::kernels::launch_dflash2_batch_selector_topk(
+        U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
+        T_scored, K_sel, V, stream, vocab_ids, succ_cb_prefetch, R_prefetch);
+}
+
+void launch_fn_dflash2_batch_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_selector_walk(
+        seq_anchor_tok, seq_row_start, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+        out_verify_toks, n_seqs, K_sel, R, V_global, scored_is_compacted, stream);
+}
+
+void launch_fn_dflash2_batch_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted,
+    const int32_t* vocab_ids,
+    cudaStream_t stream
+) {
+    ::optc::kernels::launch_dflash2_batch_extract_draft_tokens(
+        seq_anchor_tok, seq_row_start, draft_toks_in, out_verify_tok,
+        n_seqs, T_verify, input_is_compacted, vocab_ids, stream);
 }
 
 } // namespace optc::fn_batch

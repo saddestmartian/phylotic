@@ -48,6 +48,8 @@ static constexpr int   kFnBatchSamplerMaxTopK     = 64;
 static constexpr int   kFnBatchPleConvStateLen    = 9;
 static constexpr int   kFnBatchPleConvDilation    = 3;
 static constexpr int   kFnBatchIdxKRawRows        = 3;
+static constexpr int   kFnBatchSpecMaxTokens      = 32;
+static constexpr int   kFnBatchMaxQsaLayers       = 16;
 static constexpr float kFnBatchGdnDefaultQScale   = 0.08838834764831845f;
 static constexpr int   kFnBatchNumBuckets         = 11;
 static constexpr int   kFnBatchBuckets[kFnBatchNumBuckets] = {
@@ -152,6 +154,11 @@ struct FlashNextSoloQsaLayerSrc {
     const __half*  k4_k_tail    = nullptr;
     const __half*  k4_v_tail    = nullptr;
     const int32_t* k4_tail_pids = nullptr;
+};
+
+struct FlashNextBatchIdxCommitDesc {
+    int32_t      n_qsa_layers                       = 0;
+    const float* k_norm_w[kFnBatchMaxQsaLayers]     = {};
 };
 
 // ============================================================================
@@ -945,7 +952,7 @@ inline void launch_fn_batch_ple_dilated_conv_decode(
         gated, normed, slab, conv_w, X_hc4, d_row_to_slot, B, C);
 }
 
-// Kernel 2: PLE Dilated Conv1d Varlen Prefill (`n_seqs <= 64`, 0 B SMEM, 0 B spills, dummy-row invariant)
+// Kernel 2: PLE Dilated Conv1d Varlen Prefill / Read-Only Spec Verify (`n_seqs <= 64`, 0 B SMEM, 0 B spills)
 static __global__ __launch_bounds__(256, 4)
 void fn_batch_ple_dilated_conv_varlen_kernel(
     const float*                __restrict__ gated,
@@ -955,7 +962,9 @@ void fn_batch_ple_dilated_conv_varlen_kernel(
     __nv_bfloat16*              __restrict__ X_hc4,
     const int32_t*              __restrict__ d_seq_slot_id,
     const int32_t*              __restrict__ d_seq_row_start,
-    int n_seqs, int C
+    int n_seqs, int C,
+    int spec_read_only,
+    __half*                     __restrict__ d_ple_normed_spec
 ) {
     const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     const int q = static_cast<int>(blockIdx.y);
@@ -980,7 +989,11 @@ void fn_batch_ple_dilated_conv_varlen_kernel(
 
     for (int t = t_beg; t < t_end; ++t) {
         const size_t off = static_cast<size_t>(t) * C + c;
-        const float  x   = __half2float(__ldg(normed + off));
+        const __half x_h = __ldg(normed + off);
+        if (spec_read_only != 0 && d_ple_normed_spec != nullptr) {
+            d_ple_normed_spec[off] = x_h;
+        }
+        const float  x   = __half2float(x_h);
         const float  cv  = fmaf(w01.x, h0, fmaf(w01.y, h3, fmaf(w23.x, h6, w23.y * x)));
         const float  sy  = cv / (1.0f + expf(-cv));
         X_hc4[off] = __float2bfloat16_rn((__bfloat162float(X_hc4[off]) + __ldg(gated + off)) + sy);
@@ -990,9 +1003,11 @@ void fn_batch_ple_dilated_conv_varlen_kernel(
         h6 = h7; h7 = h8; h8 = x;
     }
 
-    st[0] = __float2half_rn(h0); st[1] = __float2half_rn(h1); st[2] = __float2half_rn(h2);
-    st[3] = __float2half_rn(h3); st[4] = __float2half_rn(h4); st[5] = __float2half_rn(h5);
-    st[6] = __float2half_rn(h6); st[7] = __float2half_rn(h7); st[8] = __float2half_rn(h8);
+    if (spec_read_only == 0) {
+        st[0] = __float2half_rn(h0); st[1] = __float2half_rn(h1); st[2] = __float2half_rn(h2);
+        st[3] = __float2half_rn(h3); st[4] = __float2half_rn(h4); st[5] = __float2half_rn(h5);
+        st[6] = __float2half_rn(h6); st[7] = __float2half_rn(h7); st[8] = __float2half_rn(h8);
+    }
 }
 
 inline void launch_fn_batch_ple_dilated_conv_varlen(
@@ -1004,12 +1019,72 @@ inline void launch_fn_batch_ple_dilated_conv_varlen(
     const int32_t*                     d_seq_slot_id,
     const int32_t*                     d_seq_row_start,
     int n_seqs, int C,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __half* d_ple_normed_spec = nullptr
 ) {
     if (n_seqs <= 0 || C <= 0) return;
     const dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(n_seqs));
     fn_batch_ple_dilated_conv_varlen_kernel<<<grid, 256, 0, stream>>>(
-        gated, normed, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C);
+        gated, normed, slab, conv_w, X_hc4, d_seq_slot_id, d_seq_row_start, n_seqs, C,
+        spec_read_only ? 1 : 0, d_ple_normed_spec);
+}
+
+// Kernel 2b: PLE Dilated Conv1d Post-Verify Selective Commit (0 B SMEM, 0 B spills, 0 B checkpoint slab)
+static __global__ __launch_bounds__(256, 4)
+void fn_batch_ple_spec_commit_kernel(
+    FlashNextBatchStateSlabDesc slab,
+    const __half*  __restrict__ d_ple_normed_spec, // [T_verify <= 64, C] FP16
+    const int32_t* __restrict__ d_seq_slot_id,     // [n_seqs]
+    const int32_t* __restrict__ d_seq_row_start,   // [n_seqs + 1]
+    const int32_t* __restrict__ d_seq_n_commit,    // [n_seqs]
+    int n_seqs, int C
+) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int q = static_cast<int>(blockIdx.y);
+    if (c >= C || q >= n_seqs) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = __ldg(d_seq_row_start + q + 1);
+    int a = __ldg(d_seq_n_commit + q);
+    if (a <= 0 || t_beg >= t_end) return;
+    const int max_a = t_end - t_beg;
+    if (a > max_a) a = max_a;
+
+    __half* st = slab.ple_conv_ptr(slot) + static_cast<size_t>(c) * kFnBatchPleConvStateLen;
+    if (a >= kFnBatchPleConvStateLen) {
+        const int src_beg = t_beg + a - kFnBatchPleConvStateLen;
+        #pragma unroll
+        for (int i = 0; i < kFnBatchPleConvStateLen; ++i) {
+            st[i] = __ldg(d_ple_normed_spec + static_cast<size_t>(src_beg + i) * C + c);
+        }
+    } else {
+        const int keep = kFnBatchPleConvStateLen - a;
+        for (int i = 0; i < keep; ++i) {
+            st[i] = st[i + a];
+        }
+        for (int j = 0; j < a; ++j) {
+            st[keep + j] = __ldg(d_ple_normed_spec + static_cast<size_t>(t_beg + j) * C + c);
+        }
+    }
+}
+
+inline void launch_fn_batch_ple_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __half*                      d_ple_normed_spec,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int C,
+    cudaStream_t stream = nullptr
+) {
+    if (n_seqs <= 0 || C <= 0 || d_ple_normed_spec == nullptr) return;
+    const dim3 grid(static_cast<unsigned>((C + 255) / 256), static_cast<unsigned>(n_seqs));
+    fn_batch_ple_spec_commit_kernel<<<grid, 256, 0, stream>>>(
+        slab, d_ple_normed_spec, d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, C);
 }
 
 // ============================================================================
@@ -1110,7 +1185,7 @@ inline void launch_fn_batch_gdn_conv_silu_l2norm_decode(
         qkv_raw, slab, gdn_layer_idx, conv_w, Q, K, V, d_row_to_slot, B, Hk, Hv, q_scale, eps);
 }
 
-// Kernel 4: Batched GDN Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill (`n_seqs <= 64`, 16 B SMEM, 0 B spills)
+// Kernel 4: Batched GDN Causal Conv1d(k=4) + SiLU + Q/K L2-Norm Varlen Prefill / Read-Only Verify (16 B SMEM, 0 B spills)
 static __global__ __launch_bounds__(128, 6)
 void fn_batch_gdn_conv_silu_l2norm_varlen_kernel(
     const __half*               __restrict__ qkv_raw,
@@ -1122,7 +1197,9 @@ void fn_batch_gdn_conv_silu_l2norm_varlen_kernel(
     __nv_bfloat16*              __restrict__ V,
     const int32_t*              __restrict__ d_seq_slot_id,
     const int32_t*              __restrict__ d_seq_row_start,
-    int n_seqs, int Hk, int Hv, float q_scale, float eps
+    int n_seqs, int Hk, int Hv, float q_scale, float eps,
+    int spec_read_only,
+    __nv_bfloat16*              __restrict__ d_gdn_raw_spec_layer
 ) {
     const int h = static_cast<int>(blockIdx.x);
     const int q = static_cast<int>(blockIdx.y);
@@ -1156,11 +1233,21 @@ void fn_batch_gdn_conv_silu_l2norm_varlen_kernel(
             const float x  = __half2float(__ldg(qkv_raw + static_cast<size_t>(t) * C_qkv + c));
             const float cv = fmaf(w01.x, s0, fmaf(w01.y, s1, fmaf(w23.x, s2, w23.y * x)));
             V[(static_cast<size_t>(t) * Hv + hv) * 128 + d] = __float2bfloat16_rn(cv / (1.0f + expf(-cv)));
-            s0 = s1; s1 = s2; s2 = x;
+            if (spec_read_only != 0) {
+                const __nv_bfloat16 x_bf = __float2bfloat16_rn(x);
+                if (d_gdn_raw_spec_layer != nullptr) {
+                    d_gdn_raw_spec_layer[static_cast<size_t>(t) * C_qkv + c] = x_bf;
+                }
+                s0 = s1; s1 = s2; s2 = __bfloat162float(x_bf);
+            } else {
+                s0 = s1; s1 = s2; s2 = x;
+            }
         }
-        cs_base[static_cast<size_t>(0) * C_qkv + c] = __float2bfloat16_rn(s0);
-        cs_base[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(s1);
-        cs_base[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(s2);
+        if (spec_read_only == 0) {
+            cs_base[static_cast<size_t>(0) * C_qkv + c] = __float2bfloat16_rn(s0);
+            cs_base[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(s1);
+            cs_base[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(s2);
+        }
         return;
     }
 
@@ -1177,7 +1264,15 @@ void fn_batch_gdn_conv_silu_l2norm_varlen_kernel(
         const float x    = __half2float(__ldg(qkv_raw + static_cast<size_t>(t) * C_qkv + c));
         const float cv   = fmaf(w01.x, s0, fmaf(w01.y, s1, fmaf(w23.x, s2, w23.y * x)));
         const float v_bf = __bfloat162float(__float2bfloat16_rn(cv / (1.0f + expf(-cv))));
-        s0 = s1; s1 = s2; s2 = x;
+        if (spec_read_only != 0) {
+            const __nv_bfloat16 x_bf = __float2bfloat16_rn(x);
+            if (d_gdn_raw_spec_layer != nullptr) {
+                d_gdn_raw_spec_layer[static_cast<size_t>(t) * C_qkv + c] = x_bf;
+            }
+            s0 = s1; s1 = s2; s2 = __bfloat162float(x_bf);
+        } else {
+            s0 = s1; s1 = s2; s2 = x;
+        }
 
         float ss = v_bf * v_bf;
         #pragma unroll
@@ -1192,9 +1287,11 @@ void fn_batch_gdn_conv_silu_l2norm_varlen_kernel(
         __syncthreads();
     }
 
-    cs_base[static_cast<size_t>(0) * C_qkv + c] = __float2bfloat16_rn(s0);
-    cs_base[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(s1);
-    cs_base[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(s2);
+    if (spec_read_only == 0) {
+        cs_base[static_cast<size_t>(0) * C_qkv + c] = __float2bfloat16_rn(s0);
+        cs_base[static_cast<size_t>(1) * C_qkv + c] = __float2bfloat16_rn(s1);
+        cs_base[static_cast<size_t>(2) * C_qkv + c] = __float2bfloat16_rn(s2);
+    }
 }
 
 inline void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
@@ -1210,12 +1307,15 @@ inline void launch_fn_batch_gdn_conv_silu_l2norm_varlen(
     int n_seqs, int Hk, int Hv,
     float q_scale = kFnBatchGdnDefaultQScale,
     float eps     = 1e-6f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false,
+    __nv_bfloat16* d_gdn_raw_spec_layer = nullptr
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(2 * Hk + Hv), static_cast<unsigned>(n_seqs));
     fn_batch_gdn_conv_silu_l2norm_varlen_kernel<<<grid, 128, 0, stream>>>(
-        qkv_raw, slab, gdn_layer_idx, conv_w, Q, K, V, d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, q_scale, eps);
+        qkv_raw, slab, gdn_layer_idx, conv_w, Q, K, V, d_seq_slot_id, d_seq_row_start,
+        n_seqs, Hk, Hv, q_scale, eps, spec_read_only ? 1 : 0, d_gdn_raw_spec_layer);
 }
 
 // Kernel 5: Batched GDN Delta-Rule Decode Step + Plain-Weight RMSNorm + Sigmoid Gate (FP16 Z/Y, NO WHT-64, 0 B spills)
@@ -1347,7 +1447,7 @@ inline void launch_fn_batch_gdn_decode_step(
         slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out, d_row_to_slot, B, Hk, Hv, eps);
 }
 
-// Kernel 6: Batched GDN Varlen Prefill Recurrence + Plain-Weight RMSNorm + Sigmoid Gate (FP16 Z/Y, 0 B spills)
+// Kernel 6: Batched GDN Varlen Prefill / Read-Only Verify Recurrence + Plain-Weight RMSNorm + Sigmoid Gate (0 B spills)
 static __global__ __launch_bounds__(256, 1)
 void fn_batch_gdn_varlen_prefill_kernel(
     FlashNextBatchStateSlabDesc              slab,
@@ -1362,7 +1462,8 @@ void fn_batch_gdn_varlen_prefill_kernel(
     __half*                     __restrict__ Y_out,
     const int32_t*              __restrict__ d_seq_slot_id,
     const int32_t*              __restrict__ d_seq_row_start,
-    int n_seqs, int Hk, int Hv, float eps
+    int n_seqs, int Hk, int Hv, float eps,
+    int spec_read_only
 ) {
     constexpr int D = 128;
     const int hv = static_cast<int>(blockIdx.x);
@@ -1459,9 +1560,11 @@ void fn_batch_gdn_varlen_prefill_kernel(
         __syncthreads();
     }
 
-    #pragma unroll
-    for (int i = 0; i < D / 8; ++i) {
-        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    if (spec_read_only == 0) {
+        #pragma unroll
+        for (int i = 0; i < D / 8; ++i) {
+            s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+        }
     }
 }
 
@@ -1480,13 +1583,182 @@ inline void launch_fn_batch_gdn_varlen_prefill(
     const int32_t*                     d_seq_row_start,
     int n_seqs, int Hk, int Hv,
     float eps = 1e-6f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    bool spec_read_only = false
 ) {
     if (n_seqs <= 0 || Hk <= 0 || Hv <= 0) return;
     const dim3 grid(static_cast<unsigned>(Hv), static_cast<unsigned>(n_seqs));
     fn_batch_gdn_varlen_prefill_kernel<<<grid, 256, 0, stream>>>(
         slab, gdn_layer_idx, Q, K, V, Z_in, decay, beta, norm_w, Y_out,
-        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps);
+        d_seq_slot_id, d_seq_row_start, n_seqs, Hk, Hv, eps, spec_read_only ? 1 : 0);
+}
+
+// Kernel 6b: Batched GDN State `S` Post-Verify Selective Commit (0 B SMEM, 0 B spills, 0 B checkpoint slab!)
+static __global__ __launch_bounds__(256, 1)
+void fn_batch_gdn_spec_commit_kernel(
+    FlashNextBatchStateSlabDesc              slab,
+    const __nv_bfloat16*        __restrict__ d_gdn_K_spec,    // [n_gdn_layers, spec_cap, Hk, 128]
+    const __nv_bfloat16*        __restrict__ d_gdn_V_spec,    // [n_gdn_layers, spec_cap, Hv, 128]
+    const float*                __restrict__ d_gdn_dec_spec,  // [n_gdn_layers, spec_cap, Hv]
+    const float*                __restrict__ d_gdn_beta_spec, // [n_gdn_layers, spec_cap, Hv]
+    const int32_t*              __restrict__ d_seq_slot_id,   // [n_seqs]
+    const int32_t*              __restrict__ d_seq_row_start, // [n_seqs + 1]
+    const int32_t*              __restrict__ d_seq_n_commit,  // [n_seqs]
+    int n_seqs, int spec_cap, int n_gdn_layers, int Hk, int Hv
+) {
+    constexpr int D = 128;
+    const int hv = static_cast<int>(blockIdx.x);
+    const int g  = static_cast<int>(blockIdx.y);
+    const int q  = static_cast<int>(blockIdx.z);
+    if (hv >= Hv || g >= n_gdn_layers || q >= n_seqs) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = __ldg(d_seq_row_start + q + 1);
+    int a = __ldg(d_seq_n_commit + q);
+    if (a <= 0 || t_beg >= t_end) return;
+    if (a > (t_end - t_beg)) a = t_end - t_beg;
+    const int t_lim = t_beg + a;
+
+    const int tid = static_cast<int>(threadIdx.x); // 0..255
+    const int hk  = hv / (Hv / Hk);
+    const int r   = tid >> 1; // 0..127
+    const int hlf = tid & 1;  // 0 or 1
+    const int c0  = hlf * (D / 2);
+
+    float*  S_base = slab.gdn_s_ptr(slot, g);
+    float4* s_ptr4 = reinterpret_cast<float4*>(S_base + (static_cast<size_t>(hv) * D + r) * D + c0);
+    float   s_reg[D / 2];
+    #pragma unroll
+    for (int i = 0; i < D / 8; ++i) {
+        const float4 v4 = s_ptr4[i];
+        s_reg[i * 4 + 0] = v4.x;
+        s_reg[i * 4 + 1] = v4.y;
+        s_reg[i * 4 + 2] = v4.z;
+        s_reg[i * 4 + 3] = v4.w;
+    }
+
+    const __nv_bfloat16* K_layer    = d_gdn_K_spec    + static_cast<size_t>(g) * spec_cap * Hk * D;
+    const __nv_bfloat16* V_layer    = d_gdn_V_spec    + static_cast<size_t>(g) * spec_cap * Hv * D;
+    const float*         dec_layer  = d_gdn_dec_spec  + static_cast<size_t>(g) * spec_cap * Hv;
+    const float*         beta_layer = d_gdn_beta_spec + static_cast<size_t>(g) * spec_cap * Hv;
+
+    for (int t = t_beg; t < t_lim; ++t) {
+        const float alpha = __expf(__ldg(dec_layer + static_cast<size_t>(t) * Hv + hv));
+        const float bt    = __ldg(beta_layer + static_cast<size_t>(t) * Hv + hv);
+        const float v_r   = __bfloat162float(__ldg(V_layer + (static_cast<size_t>(t) * Hv + hv) * D + r));
+        const __nv_bfloat16* k_row = K_layer + (static_cast<size_t>(t) * Hk + hk) * D + c0;
+
+        float pred_part = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_row + i * 8));
+            const auto* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 kf = __bfloat1622float2(kb[p]);
+                const int ci = i * 8 + p * 2;
+                const float s0 = s_reg[ci + 0] * alpha;
+                const float s1 = s_reg[ci + 1] * alpha;
+                s_reg[ci + 0] = s0;
+                s_reg[ci + 1] = s1;
+                pred_part = fmaf(s0, kf.x, pred_part);
+                pred_part = fmaf(s1, kf.y, pred_part);
+            }
+        }
+        const float pred_r  = pred_part + __shfl_xor_sync(0xffffffffu, pred_part, 1);
+        const float delta_r = bt * (v_r - pred_r);
+
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint4 ku = __ldg(reinterpret_cast<const uint4*>(k_row + i * 8));
+            const auto* kb = reinterpret_cast<const __nv_bfloat162*>(&ku);
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 kf = __bfloat1622float2(kb[p]);
+                const int ci = i * 8 + p * 2;
+                s_reg[ci + 0] = fmaf(delta_r, kf.x, s_reg[ci + 0]);
+                s_reg[ci + 1] = fmaf(delta_r, kf.y, s_reg[ci + 1]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < D / 8; ++i) {
+        s_ptr4[i] = make_float4(s_reg[i * 4 + 0], s_reg[i * 4 + 1], s_reg[i * 4 + 2], s_reg[i * 4 + 3]);
+    }
+}
+
+// Kernel 6c: Batched GDN Conv1d Time-Major `[3, C_qkv]` Selective Commit (0 B SMEM, 0 B spills)
+static __global__ __launch_bounds__(256, 4)
+void fn_batch_gdn_conv_spec_commit_kernel(
+    FlashNextBatchStateSlabDesc              slab,
+    const __nv_bfloat16*        __restrict__ d_gdn_raw_spec,  // [n_gdn_layers, spec_cap, C_qkv]
+    const int32_t*              __restrict__ d_seq_slot_id,   // [n_seqs]
+    const int32_t*              __restrict__ d_seq_row_start, // [n_seqs + 1]
+    const int32_t*              __restrict__ d_seq_n_commit,  // [n_seqs]
+    int n_seqs, int spec_cap, int n_gdn_layers, int C_qkv
+) {
+    const int c = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int g = static_cast<int>(blockIdx.y);
+    const int q = static_cast<int>(blockIdx.z);
+    if (c >= C_qkv || g >= n_gdn_layers || q >= n_seqs) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = __ldg(d_seq_row_start + q + 1);
+    int a = __ldg(d_seq_n_commit + q);
+    if (a <= 0 || t_beg >= t_end) return;
+    if (a > (t_end - t_beg)) a = t_end - t_beg;
+
+    __nv_bfloat16*       cs_base  = slab.gdn_conv_ptr(slot, g);
+    const __nv_bfloat16* raw_base = d_gdn_raw_spec + static_cast<size_t>(g) * spec_cap * C_qkv;
+    const size_t C = static_cast<size_t>(C_qkv);
+
+    if (a >= 3) {
+        cs_base[0ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + a - 3) * C + c);
+        cs_base[1ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + a - 2) * C + c);
+        cs_base[2ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + a - 1) * C + c);
+    } else if (a == 2) {
+        const __nv_bfloat16 old2 = __ldg(cs_base + 2ULL * C + c);
+        cs_base[0ULL * C + c] = old2;
+        cs_base[1ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + 0) * C + c);
+        cs_base[2ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + 1) * C + c);
+    } else {
+        const __nv_bfloat16 old1 = __ldg(cs_base + 1ULL * C + c);
+        const __nv_bfloat16 old2 = __ldg(cs_base + 2ULL * C + c);
+        cs_base[0ULL * C + c] = old1;
+        cs_base[1ULL * C + c] = old2;
+        cs_base[2ULL * C + c] = __ldg(raw_base + static_cast<size_t>(t_beg + 0) * C + c);
+    }
+}
+
+inline void launch_fn_batch_gdn_spec_commit(
+    const FlashNextBatchStateSlabDesc& slab,
+    const __nv_bfloat16*               d_gdn_K_spec,
+    const __nv_bfloat16*               d_gdn_V_spec,
+    const float*                       d_gdn_dec_spec,
+    const float*                       d_gdn_beta_spec,
+    const __nv_bfloat16*               d_gdn_raw_spec,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int spec_cap, int n_gdn_layers, int Hk, int Hv,
+    cudaStream_t stream = nullptr
+) {
+    if (n_seqs <= 0 || n_gdn_layers <= 0 || Hk <= 0 || Hv <= 0) return;
+    const dim3 grid_s(static_cast<unsigned>(Hv), static_cast<unsigned>(n_gdn_layers), static_cast<unsigned>(n_seqs));
+    fn_batch_gdn_spec_commit_kernel<<<grid_s, 256, 0, stream>>>(
+        slab, d_gdn_K_spec, d_gdn_V_spec, d_gdn_dec_spec, d_gdn_beta_spec,
+        d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, Hk, Hv);
+    const int C_qkv = (2 * Hk + Hv) * 128;
+    const dim3 grid_c(static_cast<unsigned>((C_qkv + 255) / 256), static_cast<unsigned>(n_gdn_layers), static_cast<unsigned>(n_seqs));
+    fn_batch_gdn_conv_spec_commit_kernel<<<grid_c, 256, 0, stream>>>(
+        slab, d_gdn_raw_spec, d_seq_slot_id, d_seq_row_start, d_seq_n_commit, n_seqs, spec_cap, n_gdn_layers, C_qkv);
 }
 
 // ============================================================================
@@ -1836,7 +2108,7 @@ inline void launch_fn_batch_qsa_idx_k_pack_decode(
         qk_raw, k_norm_w, slab, kv_desc, qsa_layer_idx, d_row_to_slot, d_row_pos, B, H_idx, rope_theta, eps);
 }
 
-// Kernel 10: Batched QSA Indexer K Pack — Varlen Prefill (`n_seqs <= 64`, 1 warp/seq, 0 B SMEM, 0 B spills)
+// Kernel 10: Batched QSA Indexer K Pack — Varlen Prefill / Read-Only Verify (`n_seqs <= 64`, 0 B SMEM, 0 B spills)
 static __global__ __launch_bounds__(32)
 void fn_batch_qsa_idx_k_pack_varlen_kernel(
     const __half*               __restrict__ qk_raw,
@@ -1849,7 +2121,8 @@ void fn_batch_qsa_idx_k_pack_varlen_kernel(
     const int32_t*              __restrict__ d_row_pos,
     int n_seqs, int H_idx,
     float rope_theta, float eps,
-    int save_trailing_raw
+    int save_trailing_raw,
+    float*                      __restrict__ d_idx_k_raw_spec_layer
 ) {
     constexpr int D_IDX = detail::kIdxHeadDim; // 128
     const int q    = static_cast<int>(blockIdx.x);
@@ -1870,6 +2143,17 @@ void fn_batch_qsa_idx_k_pack_varlen_kernel(
     const int stride       = (H_idx + 1) * D_IDX;
     const int d0           = lane * 4;
     const int k_off        = H_idx * D_IDX + d0;
+
+    if (d_idx_k_raw_spec_layer != nullptr) {
+        for (int r = t_beg; r < t_end; ++r) {
+            const uint2  raw = __ldg(reinterpret_cast<const uint2*>(qk_raw + static_cast<size_t>(r) * stride + k_off));
+            const auto*  h2  = reinterpret_cast<const __half2*>(&raw);
+            const float2 f0  = __half22float2(h2[0]);
+            const float2 f1  = __half22float2(h2[1]);
+            *reinterpret_cast<float4*>(d_idx_k_raw_spec_layer + static_cast<size_t>(r) * D_IDX + d0) =
+                make_float4(f0.x, f0.y, f1.x, f1.y);
+        }
+    }
 
     float* raw_ptr = slab.idx_k_raw_ptr(slot, qsa_layer_idx);
 
@@ -1929,13 +2213,120 @@ inline void launch_fn_batch_qsa_idx_k_pack_varlen(
     float rope_theta = 10000000.0f,
     float eps        = 1e-6f,
     cudaStream_t stream = nullptr,
-    bool save_trailing_raw = true
+    bool save_trailing_raw = true,
+    float* d_idx_k_raw_spec_layer = nullptr
 ) {
     (void)D_idx;
     if (n_seqs <= 0 || kv_desc.num_sub_tensors < 4) return;
     fn_batch_qsa_idx_k_pack_varlen_kernel<<<static_cast<unsigned>(n_seqs), 32, 0, stream>>>(
         qk_raw, k_norm_w, slab, kv_desc, qsa_layer_idx, d_seq_slot_id, d_seq_row_start, d_row_pos,
-        n_seqs, H_idx, rope_theta, eps, save_trailing_raw ? 1 : 0);
+        n_seqs, H_idx, rope_theta, eps, save_trailing_raw ? 1 : 0, d_idx_k_raw_spec_layer);
+}
+
+// Kernel 11b: QSA Indexer K Post-Verify Selective Commit (packs completed 4-tok blocks + updates 3-row `slab.idx_k_raw`)
+// 0 B SMEM, 0 B spills, 0 B stack frame (compile-time unrolled cmem lookup for `desc.k_norm_w`).
+static __global__ __launch_bounds__(32)
+void fn_batch_qsa_idx_k_spec_commit_kernel(
+    const float*                __restrict__ d_idx_k_raw_spec_all, // [n_qsa_layers, spec_cap, 128] FP32
+    FlashNextBatchIdxCommitDesc              desc,
+    FlashNextBatchStateSlabDesc              slab,
+    FlashNextBatchQsaKvDesc                  kv_desc,
+    const int32_t*              __restrict__ d_seq_slot_id,        // [n_seqs]
+    const int32_t*              __restrict__ d_seq_row_start,      // [n_seqs + 1]
+    const int32_t*              __restrict__ d_seq_start_pos,      // [n_seqs]
+    const int32_t*              __restrict__ d_seq_n_commit,       // [n_seqs]
+    int n_seqs, int spec_cap,
+    float rope_theta, float eps
+) {
+    constexpr int D_IDX = detail::kIdxHeadDim; // 128
+    const int q    = static_cast<int>(blockIdx.x);
+    const int qi   = static_cast<int>(blockIdx.y);
+    const int lane = static_cast<int>(threadIdx.x); // 0..31 (4 dims/lane)
+    if (q >= n_seqs || qi >= desc.n_qsa_layers) return;
+
+    const int32_t slot = __ldg(d_seq_slot_id + q);
+    if (slot < 0) return;
+
+    const int t_beg = __ldg(d_seq_row_start + q);
+    const int t_end = __ldg(d_seq_row_start + q + 1);
+    int a = __ldg(d_seq_n_commit + q);
+    if (a <= 0 || t_beg >= t_end) return;
+    if (a > (t_end - t_beg)) a = t_end - t_beg;
+
+    const float* k_norm_w = nullptr;
+    #pragma unroll
+    for (int k = 0; k < kFnBatchMaxQsaLayers; ++k) {
+        if (k == qi) k_norm_w = desc.k_norm_w[k];
+    }
+
+    const int pos_beg      = __ldg(d_seq_start_pos + q);
+    const int pos_end      = pos_beg + a - 1;
+    const int blk_beg      = pos_beg >> 2;
+    const int blk_end_excl = (pos_end + 1) >> 2;
+    const int d0           = lane * 4;
+
+    const float* spec_layer = d_idx_k_raw_spec_all + static_cast<size_t>(qi) * spec_cap * D_IDX;
+    float*       raw_ptr    = slab.idx_k_raw_ptr(slot, qi);
+
+    if (k_norm_w != nullptr && kv_desc.num_sub_tensors >= 4) {
+        for (int blk = blk_beg; blk < blk_end_excl; ++blk) {
+            const int p0 = blk << 2;
+            float sum_v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int abs_p = p0 + j;
+                float4 rv;
+                if (abs_p < pos_beg) {
+                    rv = *reinterpret_cast<const float4*>(raw_ptr + static_cast<size_t>(j) * D_IDX + d0);
+                } else {
+                    const int r = t_beg + (abs_p - pos_beg);
+                    rv = __ldg(reinterpret_cast<const float4*>(spec_layer + static_cast<size_t>(r) * D_IDX + d0));
+                }
+                sum_v[0] += rv.x; sum_v[1] += rv.y; sum_v[2] += rv.z; sum_v[3] += rv.w;
+            }
+            float mean_v[4] = {sum_v[0] * 0.25f, sum_v[1] * 0.25f, sum_v[2] * 0.25f, sum_v[3] * 0.25f};
+            detail::idx_pack_mean_to_paged_warp_128(
+                mean_v, k_norm_w, kv_desc, qi, slot, blk, rope_theta, eps, lane);
+        }
+    }
+
+    const int rem = (pos_end + 1) & 3;
+    if (rem > 0) {
+        const int p0_tail = blk_end_excl << 2;
+        for (int j = 0; j < rem; ++j) {
+            const int abs_p = p0_tail + j;
+            if (abs_p >= pos_beg) {
+                const int r = t_beg + (abs_p - pos_beg);
+                const float4 rv = __ldg(reinterpret_cast<const float4*>(spec_layer + static_cast<size_t>(r) * D_IDX + d0));
+                *reinterpret_cast<float4*>(raw_ptr + static_cast<size_t>(j) * D_IDX + d0) = rv;
+            }
+        }
+    }
+}
+
+inline void launch_fn_batch_qsa_idx_k_spec_commit(
+    const float*                       d_idx_k_raw_spec_all,
+    const FlashNextBatchIdxCommitDesc& desc,
+    const FlashNextBatchStateSlabDesc& slab,
+    const FlashNextBatchQsaKvDesc&     kv_desc,
+    const int32_t*                     d_seq_slot_id,
+    const int32_t*                     d_seq_row_start,
+    const int32_t*                     d_seq_start_pos,
+    const int32_t*                     d_seq_n_commit,
+    int n_seqs, int spec_cap, int n_qsa_layers, int D_idx = 128,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr
+) {
+    (void)D_idx;
+    if (n_seqs <= 0 || n_qsa_layers <= 0 || d_idx_k_raw_spec_all == nullptr) return;
+    FlashNextBatchIdxCommitDesc d = desc;
+    d.n_qsa_layers = (n_qsa_layers < kFnBatchMaxQsaLayers) ? n_qsa_layers : kFnBatchMaxQsaLayers;
+    const dim3 grid(static_cast<unsigned>(n_seqs), static_cast<unsigned>(d.n_qsa_layers));
+    fn_batch_qsa_idx_k_spec_commit_kernel<<<grid, 32, 0, stream>>>(
+        d_idx_k_raw_spec_all, d, slab, kv_desc,
+        d_seq_slot_id, d_seq_row_start, d_seq_start_pos, d_seq_n_commit,
+        n_seqs, spec_cap, rope_theta, eps);
 }
 
 // Kernel 11: Save trailing 1..3 raw FP32 K vectors into 3-row `slab.idx_k_raw` AFTER self-block fixup (0 B SMEM, 0 B spills)
@@ -3937,6 +4328,47 @@ inline void launch_fn_migrate_solo_qsa_kv_to_paged(
     fn_migrate_solo_qsa_kv_to_paged_kernel<<<grid, 256, 0, stream>>>(
         d_solo_layers, kv_desc, slab, slot_id, committed_pos, n_pages, Hkv,
         idx_head_dim, idx_raw_ring_mask, k4v4_tail_pages);
+}
+
+// Kernel 18: Compact Accepted Multi-Tap Rows `[T_verify, row_elems] -> [T_acc, row_elems]` BF16 (0 B SMEM, 0 B spills)
+static __global__ __launch_bounds__(256, 4)
+void fn_batch_compact_taps_kernel(
+    const __nv_bfloat16* __restrict__ tap_src,  // [T_verify, row_elems]
+    const int32_t*       __restrict__ src_rows, // [T_acc]
+    __nv_bfloat16*       __restrict__ tap_dst,  // [T_acc, row_elems]
+    int T_acc, int row_elems
+) {
+    const int r   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (r >= T_acc) return;
+
+    const int src_r = __ldg(src_rows + r);
+    const __nv_bfloat16* sp = tap_src + static_cast<size_t>(src_r) * row_elems;
+    __nv_bfloat16*       dp = tap_dst + static_cast<size_t>(r) * row_elems;
+
+    const bool vec_ok = ((row_elems & 7) == 0)
+                     && ((reinterpret_cast<uintptr_t>(sp) & 15u) == 0u)
+                     && ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u);
+    if (vec_ok) {
+        const int    n8 = row_elems >> 3;
+        const uint4* s4 = reinterpret_cast<const uint4*>(sp);
+        uint4*       d4 = reinterpret_cast<uint4*>(dp);
+        for (int i = tid; i < n8; i += 256) d4[i] = __ldg(s4 + i);
+    } else {
+        for (int i = tid; i < row_elems; i += 256) dp[i] = __ldg(sp + i);
+    }
+}
+
+inline void launch_fn_batch_compact_taps(
+    const __nv_bfloat16* tap_src,
+    const int32_t*       src_rows,
+    __nv_bfloat16*       tap_dst,
+    int T_acc, int row_elems,
+    cudaStream_t stream = nullptr
+) {
+    if (T_acc <= 0 || row_elems <= 0 || tap_src == nullptr || src_rows == nullptr || tap_dst == nullptr) return;
+    fn_batch_compact_taps_kernel<<<static_cast<unsigned>(T_acc), 256, 0, stream>>>(
+        tap_src, src_rows, tap_dst, T_acc, row_elems);
 }
 
 } // namespace optc::kernels::fn_batch
