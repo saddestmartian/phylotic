@@ -8072,6 +8072,50 @@ struct DmtpStateSnapshot {
     bool    inplace_prefix_only = false;
     int32_t boundary_page       = -1;
     int32_t boundary_block      = -1;
+    // Wave Z6-1b: Event-fenced reusable pinned host slab for zero-bounce async inplace-prefix save/restore!
+    // Destructor synchronizes `done_ev` before `cudaFreeHost` so in-flight D2H transfers can NEVER race teardown.
+    struct PinnedSlabBox {
+        uint8_t*    ptr     = nullptr;
+        size_t      cap     = 0;
+        cudaEvent_t done_ev = nullptr;
+        bool        pending = false;
+
+        PinnedSlabBox() = default;
+        ~PinnedSlabBox() {
+            if (done_ev != nullptr) {
+                if (pending) (void)cudaEventSynchronize(done_ev);
+                (void)cudaEventDestroy(done_ev);
+                done_ev = nullptr;
+            }
+            if (ptr != nullptr) {
+                (void)cudaFreeHost(ptr);
+                ptr = nullptr;
+            }
+        }
+        PinnedSlabBox(const PinnedSlabBox&) = delete;
+        PinnedSlabBox& operator=(const PinnedSlabBox&) = delete;
+
+        void wait_host() noexcept {
+            if (pending && done_ev != nullptr) {
+                (void)cudaEventSynchronize(done_ev);
+                pending = false;
+            }
+        }
+        void wait_stream(cudaStream_t st) const {
+            if (pending && done_ev != nullptr) {
+                OPTC_CK(cudaStreamWaitEvent(st, done_ev, 0));
+            }
+        }
+    };
+    std::shared_ptr<PinnedSlabBox> pinned_slab;
+    size_t pin_off_k8        = 0, pin_bytes_k8      = 0;
+    size_t pin_off_sc        = 0, pin_bytes_sc      = 0;
+    size_t pin_off_raw       = 0, pin_bytes_raw     = 0;
+    size_t pin_off_i8        = 0, pin_bytes_i8      = 0;
+    size_t pin_off_isc       = 0, pin_bytes_isc     = 0;
+    std::array<size_t, 4> pin_off_swa_k{};
+    std::array<size_t, 4> pin_off_swa_v{};
+    size_t pin_bytes_swa_per = 0;
 };
 
 // ============================================================================
@@ -9395,80 +9439,109 @@ public:
     // For exact in-place prefix reuse (where append-only KV `[0..kv_len-1]` stays intact in GPU VRAM),
     // only the circular rings (`dmtp_swa[0..3]` 16 MiB + `mtp_idx_k_raw` 2 MiB), the single partial
     // boundary MTP page (<=512 KB), single partial indexer block (<=132 B), and OOV IDs need saving/restoring!
-    void save_snapshot_inplace_prefix(dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr) const {
+    void save_snapshot_inplace_prefix(dmtp::DmtpStateSnapshot& snap, cudaStream_t stream = nullptr, bool sync = true) const {
         snap.kv_len              = cur_kv_len;
         snap.inplace_prefix_only = true;
         snap.boundary_page       = -1;
         snap.boundary_block      = -1;
 
+        auto align64 = [](size_t x) -> size_t { return (x + 63ULL) & ~63ULL; };
         const size_t k8_page_bytes = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 2048ULL;
-        const size_t sc_page_cnt   = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 8ULL;
-        if (cur_kv_len > 0 && (cur_kv_len % 512) != 0) {
-            const int bp = cur_kv_len / 512;
-            if (bp < max_pages) {
-                snap.boundary_page = bp;
-                snap.mtp_kv_k8v8_host.resize(k8_page_bytes);
-                snap.mtp_kv_sc_host.resize(sc_page_cnt);
-                OPTC_CK(cudaMemcpyAsync(
-                    snap.mtp_kv_k8v8_host.data(),
-                    d_mtp_kv_k8v8_ + static_cast<size_t>(bp) * k8_page_bytes,
-                    k8_page_bytes, cudaMemcpyDeviceToHost, stream));
-                OPTC_CK(cudaMemcpyAsync(
-                    snap.mtp_kv_sc_host.data(),
-                    d_mtp_kv_sc_ + static_cast<size_t>(bp) * sc_page_cnt,
-                    sc_page_cnt * sizeof(float), cudaMemcpyDeviceToHost, stream));
-            }
-        } else {
-            snap.mtp_kv_k8v8_host.clear();
-            snap.mtp_kv_sc_host.clear();
-        }
+        const size_t sc_page_bytes = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 8ULL * sizeof(float);
+        const size_t raw_bytes     = static_cast<size_t>(mtp_raw_ring_cap) * mtp_idx_head_dim * sizeof(float);
+        const size_t blk_i8_bytes  = static_cast<size_t>(mtp_idx_head_dim / 4) * sizeof(int32_t);
+        const size_t swa_rows      = static_cast<size_t>(std::min(cur_kv_len, dmtp::kDmtpRing));
+        const size_t swa_bytes     = swa_rows * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16);
 
-        const size_t raw_cnt = static_cast<size_t>(mtp_raw_ring_cap) * mtp_idx_head_dim;
-        snap.mtp_idx_k_raw_host.resize(raw_cnt);
-        OPTC_CK(cudaMemcpyAsync(
-            snap.mtp_idx_k_raw_host.data(), d_mtp_idx_k_raw_,
-            raw_cnt * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        const bool want_bp = (cur_kv_len > 0 && (cur_kv_len % 512) != 0 && (cur_kv_len / 512) < max_pages);
+        const bool want_bb = (cur_kv_len > 0 && (cur_kv_len % 4) != 0 && (cur_kv_len / 4) < max_blocks);
+        if (want_bp) snap.boundary_page  = cur_kv_len / 512;
+        if (want_bb) snap.boundary_block = cur_kv_len / 4;
 
-        const size_t blk_i32s = static_cast<size_t>(mtp_idx_head_dim / 4);
-        if (cur_kv_len > 0 && (cur_kv_len % 4) != 0) {
-            const int bb = cur_kv_len / 4;
-            if (bb < max_blocks) {
-                snap.boundary_block = bb;
-                snap.mtp_idx_k_i8_host.resize(blk_i32s);
-                snap.mtp_idx_k_sc_host.resize(1);
-                OPTC_CK(cudaMemcpyAsync(
-                    snap.mtp_idx_k_i8_host.data(),
-                    d_mtp_idx_k_i8_ + static_cast<size_t>(bb) * blk_i32s,
-                    blk_i32s * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-                OPTC_CK(cudaMemcpyAsync(
-                    snap.mtp_idx_k_sc_host.data(),
-                    d_mtp_idx_k_sc_ + static_cast<size_t>(bb),
-                    sizeof(float), cudaMemcpyDeviceToHost, stream));
-            }
-        } else {
-            snap.mtp_idx_k_i8_host.clear();
-            snap.mtp_idx_k_sc_host.clear();
-        }
-
-        const size_t swa_rows  = static_cast<size_t>(std::min(cur_kv_len, dmtp::kDmtpRing));
-        const size_t swa_elems = swa_rows * dmtp::kDmtpKvDim;
+        size_t off = 0;
+        snap.pin_off_k8  = off; snap.pin_bytes_k8  = want_bp ? k8_page_bytes : 0ULL; off = align64(off + snap.pin_bytes_k8);
+        snap.pin_off_sc  = off; snap.pin_bytes_sc  = want_bp ? sc_page_bytes : 0ULL; off = align64(off + snap.pin_bytes_sc);
+        snap.pin_off_raw = off; snap.pin_bytes_raw = raw_bytes;                      off = align64(off + snap.pin_bytes_raw);
+        snap.pin_off_i8  = off; snap.pin_bytes_i8  = want_bb ? blk_i8_bytes  : 0ULL; off = align64(off + snap.pin_bytes_i8);
+        snap.pin_off_isc = off; snap.pin_bytes_isc = want_bb ? sizeof(float) : 0ULL; off = align64(off + snap.pin_bytes_isc);
+        snap.pin_bytes_swa_per = swa_bytes;
         for (int l = 0; l < 4; ++l) {
-            snap.dmtp_swa_k_host[static_cast<size_t>(l)].resize(swa_elems);
-            snap.dmtp_swa_v_host[static_cast<size_t>(l)].resize(swa_elems);
-            if (swa_elems > 0) {
+            snap.pin_off_swa_k[static_cast<size_t>(l)] = off; off = align64(off + swa_bytes);
+            snap.pin_off_swa_v[static_cast<size_t>(l)] = off; off = align64(off + swa_bytes);
+        }
+
+        // Reuse event-fenced pinned slab when exclusively owned (`use_count() == 1`); allocate fresh if shared or too small.
+        if (snap.pinned_slab && snap.pinned_slab.use_count() == 1 && snap.pinned_slab->cap >= off) {
+            snap.pinned_slab->wait_host();
+        } else {
+            const size_t alloc_b = std::max<size_t>(off, align64(
+                k8_page_bytes + sc_page_bytes + raw_bytes + blk_i8_bytes + sizeof(float) +
+                8ULL * static_cast<size_t>(dmtp::kDmtpRing) * dmtp::kDmtpKvDim * sizeof(__nv_bfloat16) + 1024ULL));
+            auto box = std::make_shared<dmtp::DmtpStateSnapshot::PinnedSlabBox>();
+            void* raw_pin = nullptr;
+            OPTC_CK(cudaMallocHost(&raw_pin, alloc_b));
+            box->ptr = static_cast<uint8_t*>(raw_pin);
+            box->cap = alloc_b;
+            OPTC_CK(cudaEventCreateWithFlags(&box->done_ev, cudaEventDisableTiming));
+            snap.pinned_slab = std::move(box);
+        }
+        uint8_t* base = snap.pinned_slab->ptr;
+
+        if (want_bp) {
+            OPTC_CK(cudaMemcpyAsync(
+                base + snap.pin_off_k8,
+                d_mtp_kv_k8v8_ + static_cast<size_t>(snap.boundary_page) * k8_page_bytes,
+                snap.pin_bytes_k8, cudaMemcpyDeviceToHost, stream));
+            OPTC_CK(cudaMemcpyAsync(
+                base + snap.pin_off_sc,
+                d_mtp_kv_sc_ + static_cast<size_t>(snap.boundary_page) * (sc_page_bytes / sizeof(float)),
+                snap.pin_bytes_sc, cudaMemcpyDeviceToHost, stream));
+        }
+        if (raw_bytes > 0) {
+            OPTC_CK(cudaMemcpyAsync(
+                base + snap.pin_off_raw, d_mtp_idx_k_raw_, raw_bytes, cudaMemcpyDeviceToHost, stream));
+        }
+        if (want_bb) {
+            const size_t blk_i32s = static_cast<size_t>(mtp_idx_head_dim / 4);
+            OPTC_CK(cudaMemcpyAsync(
+                base + snap.pin_off_i8,
+                d_mtp_idx_k_i8_ + static_cast<size_t>(snap.boundary_block) * blk_i32s,
+                snap.pin_bytes_i8, cudaMemcpyDeviceToHost, stream));
+            OPTC_CK(cudaMemcpyAsync(
+                base + snap.pin_off_isc,
+                d_mtp_idx_k_sc_ + static_cast<size_t>(snap.boundary_block),
+                snap.pin_bytes_isc, cudaMemcpyDeviceToHost, stream));
+        }
+        if (swa_bytes > 0) {
+            for (int l = 0; l < 4; ++l) {
                 OPTC_CK(cudaMemcpyAsync(
-                    snap.dmtp_swa_k_host[static_cast<size_t>(l)].data(), d_dmtp_k_[l],
-                    swa_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+                    base + snap.pin_off_swa_k[static_cast<size_t>(l)], d_dmtp_k_[l],
+                    swa_bytes, cudaMemcpyDeviceToHost, stream));
                 OPTC_CK(cudaMemcpyAsync(
-                    snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(), d_dmtp_v_[l],
-                    swa_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost, stream));
+                    base + snap.pin_off_swa_v[static_cast<size_t>(l)], d_dmtp_v_[l],
+                    swa_bytes, cudaMemcpyDeviceToHost, stream));
             }
+        }
+        OPTC_CK(cudaEventRecord(snap.pinned_slab->done_ev, stream));
+        snap.pinned_slab->pending = true;
+        // Clear any stale legacy pageable vectors if this snapshot was recycled from `save_snapshot`.
+        snap.mtp_kv_k8v8_host.clear();
+        snap.mtp_kv_sc_host.clear();
+        snap.mtp_idx_k_raw_host.clear();
+        snap.mtp_idx_k_i8_host.clear();
+        snap.mtp_idx_k_sc_host.clear();
+        for (int l = 0; l < 4; ++l) {
+            snap.dmtp_swa_k_host[static_cast<size_t>(l)].clear();
+            snap.dmtp_swa_v_host[static_cast<size_t>(l)].clear();
         }
         snap.dmtp_full_k_host.clear();
         snap.dmtp_full_v_host.clear();
         snap.dmtp_full_sc_host.clear();
         snap.oov_ids_host = oov_filter_.oov_ids;
-        OPTC_CK(cudaStreamSynchronize(stream));
+        if (sync) {
+            OPTC_CK(cudaStreamSynchronize(stream));
+            snap.pinned_slab->pending = false;
+        }
     }
 
     // Restores ONLY ring buffers + boundary page/block + OOV state, leaving intact append-only
@@ -9480,7 +9553,43 @@ public:
         const size_t sc_page_cnt   = static_cast<size_t>(mtp_qsa_kv_heads) * 128ULL * 8ULL;
         const size_t blk_i32s      = static_cast<size_t>(mtp_idx_head_dim / 4);
 
-        if (snap.inplace_prefix_only) {
+        if (snap.inplace_prefix_only && snap.pinned_slab != nullptr && snap.pinned_slab->ptr != nullptr) {
+            snap.pinned_slab->wait_stream(stream);
+            const uint8_t* base = snap.pinned_slab->ptr;
+            if (snap.boundary_page >= 0 && snap.boundary_page < max_pages &&
+                snap.pin_bytes_k8 == k8_page_bytes && snap.pin_bytes_sc == sc_page_cnt * sizeof(float)) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_kv_k8v8_ + static_cast<size_t>(snap.boundary_page) * k8_page_bytes,
+                    base + snap.pin_off_k8, snap.pin_bytes_k8, cudaMemcpyHostToDevice, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_kv_sc_ + static_cast<size_t>(snap.boundary_page) * sc_page_cnt,
+                    base + snap.pin_off_sc, snap.pin_bytes_sc, cudaMemcpyHostToDevice, stream));
+            }
+            if (snap.boundary_block >= 0 && snap.boundary_block < max_blocks &&
+                snap.pin_bytes_i8 == blk_i32s * sizeof(int32_t) && snap.pin_bytes_isc == sizeof(float)) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_idx_k_i8_ + static_cast<size_t>(snap.boundary_block) * blk_i32s,
+                    base + snap.pin_off_i8, snap.pin_bytes_i8, cudaMemcpyHostToDevice, stream));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_idx_k_sc_ + static_cast<size_t>(snap.boundary_block),
+                    base + snap.pin_off_isc, snap.pin_bytes_isc, cudaMemcpyHostToDevice, stream));
+            }
+            if (snap.pin_bytes_raw > 0) {
+                OPTC_CK(cudaMemcpyAsync(
+                    d_mtp_idx_k_raw_, base + snap.pin_off_raw, snap.pin_bytes_raw, cudaMemcpyHostToDevice, stream));
+            }
+            if (snap.pin_bytes_swa_per > 0) {
+                for (int l = 0; l < 4; ++l) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_dmtp_k_[l], base + snap.pin_off_swa_k[static_cast<size_t>(l)],
+                        snap.pin_bytes_swa_per, cudaMemcpyHostToDevice, stream));
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_dmtp_v_[l], base + snap.pin_off_swa_v[static_cast<size_t>(l)],
+                        snap.pin_bytes_swa_per, cudaMemcpyHostToDevice, stream));
+                }
+            }
+        } else {
+            if (snap.inplace_prefix_only) {
             if (snap.boundary_page >= 0 && snap.boundary_page < max_pages &&
                 snap.mtp_kv_k8v8_host.size() == k8_page_bytes &&
                 snap.mtp_kv_sc_host.size() == sc_page_cnt) {
@@ -9553,6 +9662,7 @@ public:
                     d_dmtp_v_[l], snap.dmtp_swa_v_host[static_cast<size_t>(l)].data(),
                     avail * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
             }
+        }
         }
 
         oov_filter_.restore(snap.oov_ids_host);
@@ -12151,7 +12261,32 @@ public:
         return tot;
     }
 
+    // Wave Z6-5b (`OPTC_QWEN4_BATCH_DRAFT_GRAPH`): CUDA Graph cache for `draft_step_batched` (`c=2..8`)!
+    // Eliminates ~115 ungraphed WDDM launches/round (~0.8-1.0 ms/round) with +0 B idle VRAM.
+    std::unordered_map<uint32_t, cudaGraphExec_t> batch_draft_graphs_;
+    dmtp::DmtpBatchKvSlabDesc batch_draft_graph_slab_desc_{};
+
+    void destroy_batch_draft_graphs() noexcept {
+        for (auto& kv : batch_draft_graphs_) {
+            if (kv.second != nullptr) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        batch_draft_graphs_.clear();
+        batch_draft_graph_slab_desc_ = dmtp::DmtpBatchKvSlabDesc{};
+    }
+
+    static bool batch_draft_graph_enabled_() noexcept {
+        static const bool en = []() -> bool {
+            const char* e = std::getenv("OPTC_QWEN4_BATCH_DRAFT_GRAPH");
+            if (!e || !*e) return true;
+            return std::atoi(e) != 0;
+        }();
+        return en;
+    }
+
     void free_batch_scratch() noexcept {
+        destroy_batch_draft_graphs();
         if (batch_sc_.d_arena_base) { cudaFree(batch_sc_.d_arena_base);     batch_sc_.d_arena_base = nullptr; }
         if (batch_sc_.h_ing_meta)   { cudaFreeHost(batch_sc_.h_ing_meta);   batch_sc_.h_ing_meta   = nullptr; }
         if (batch_sc_.h_drf_meta)   { cudaFreeHost(batch_sc_.h_drf_meta);   batch_sc_.h_drf_meta   = nullptr; }
@@ -12421,151 +12556,206 @@ public:
 
         OPTC_CK(cudaMemcpyAsync(batch_sc_.d_drf_meta, &hm, sizeof(hm), cudaMemcpyHostToDevice, stream));
 
-        // 1) Batched MTP-T1 Forward (`eff_n <= 8`) -> `d_h_mtp[eff_n, H]` + `d_t1_out[eff_n]` + `d_cond_delta[eff_n, H]`
-        dmtp::dmtp_batch_gather_x4h_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
-            batch_sc_.d_slot_anchor_x, batch_sc_.d_drf_meta->seq_kv_slot, nullptr,
-            batch_sc_.d_mtp_x_in, eff_n, 4 * H);
-        dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
-            target_embed_, batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_mtp_emb, eff_n, H);
-        dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
-            batch_sc_.d_mtp_emb, mtp_.pre_fc_norm_embedding, batch_sc_.d_mtp_emb_n, eff_n, H, rms_norm_eps, stream);
-        run_linear_(batch_sc_.d_mtp_emb_n, mtp_.fc_embedding, batch_sc_.d_mtp_e, eff_n, stream);
-        dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
-            batch_sc_.d_mtp_x_in, mtp_.pre_fc_norm_hidden, batch_sc_.d_mtp_hid_n, eff_n, 4 * H, rms_norm_eps, stream);
-        run_linear_(batch_sc_.d_mtp_hid_n, mtp_.fc_hidden, batch_sc_.d_mtp_h, eff_n * 4, stream);
-        dmtp::launch_mtp_merge_streams<__nv_bfloat16>(batch_sc_.d_mtp_h, batch_sc_.d_mtp_e, batch_sc_.d_mtp_X, eff_n, H, stream);
+        auto enqueue_draft_body = [&]() {
+            // 1) Batched MTP-T1 Forward (`eff_n <= 8`) -> `d_h_mtp[eff_n, H]` + `d_t1_out[eff_n]` + `d_cond_delta[eff_n, H]`
+            dmtp::dmtp_batch_gather_x4h_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+                batch_sc_.d_slot_anchor_x, batch_sc_.d_drf_meta->seq_kv_slot, nullptr,
+                batch_sc_.d_mtp_x_in, eff_n, 4 * H);
+            dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+                target_embed_, batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_mtp_emb, eff_n, H);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                batch_sc_.d_mtp_emb, mtp_.pre_fc_norm_embedding, batch_sc_.d_mtp_emb_n, eff_n, H, rms_norm_eps, stream);
+            run_linear_(batch_sc_.d_mtp_emb_n, mtp_.fc_embedding, batch_sc_.d_mtp_e, eff_n, stream);
+            dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
+                batch_sc_.d_mtp_x_in, mtp_.pre_fc_norm_hidden, batch_sc_.d_mtp_hid_n, eff_n, 4 * H, rms_norm_eps, stream);
+            run_linear_(batch_sc_.d_mtp_hid_n, mtp_.fc_hidden, batch_sc_.d_mtp_h, eff_n * 4, stream);
+            dmtp::launch_mtp_merge_streams<__nv_bfloat16>(batch_sc_.d_mtp_h, batch_sc_.d_mtp_e, batch_sc_.d_mtp_X, eff_n, H, stream);
 
-        run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.attn_hc, batch_sc_.d_mtp_inj, batch_sc_.d_mtp_mix, eff_n, stream);
-        run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_q_gate, batch_sc_.d_mtp_qkv, eff_n, stream);
-        run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_kv, batch_sc_.d_mtp_kv_raw, eff_n, stream);
-        dmtp::dmtp_batch_mtp_kv_scatter_kernel<false><<<
-            dim3(static_cast<unsigned>(eff_n), static_cast<unsigned>(mtp_qsa_q_heads + 2 * mtp_qsa_kv_heads)), 128, 0, stream>>>(
-            batch_sc_.d_mtp_qkv, batch_sc_.d_mtp_kv_raw, mtp_.qsa_q_norm, mtp_.qsa_k_norm,
-            batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos,
-            kv_slab, batch_sc_.d_mtp_q, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads, rope_theta, rms_norm_eps);
-        dmtp::dmtp_batch_mtp_attn_kernel<<<
-            dim3(static_cast<unsigned>(mtp_qsa_q_heads), static_cast<unsigned>(eff_n)), 32, 0, stream>>>(
-            batch_sc_.d_mtp_q, batch_sc_.d_mtp_qkv,
-            batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos, batch_sc_.d_drf_meta->seq_mtp_pos_base,
-            kv_slab, batch_sc_.d_mtp_attn, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads);
-        run_linear_(batch_sc_.d_mtp_attn, mtp_.qsa_o_proj, batch_sc_.d_mtp_y, eff_n, stream);
+            run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.attn_hc, batch_sc_.d_mtp_inj, batch_sc_.d_mtp_mix, eff_n, stream);
+            run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_q_gate, batch_sc_.d_mtp_qkv, eff_n, stream);
+            run_linear_(batch_sc_.d_mtp_mix, mtp_.qsa_kv, batch_sc_.d_mtp_kv_raw, eff_n, stream);
+            dmtp::dmtp_batch_mtp_kv_scatter_kernel<false><<<
+                dim3(static_cast<unsigned>(eff_n), static_cast<unsigned>(mtp_qsa_q_heads + 2 * mtp_qsa_kv_heads)), 128, 0, stream>>>(
+                batch_sc_.d_mtp_qkv, batch_sc_.d_mtp_kv_raw, mtp_.qsa_q_norm, mtp_.qsa_k_norm,
+                batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos,
+                kv_slab, batch_sc_.d_mtp_q, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads, rope_theta, rms_norm_eps);
+            dmtp::dmtp_batch_mtp_attn_kernel<<<
+                dim3(static_cast<unsigned>(mtp_qsa_q_heads), static_cast<unsigned>(eff_n)), 32, 0, stream>>>(
+                batch_sc_.d_mtp_q, batch_sc_.d_mtp_qkv,
+                batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_mtp_pos, batch_sc_.d_drf_meta->seq_mtp_pos_base,
+                kv_slab, batch_sc_.d_mtp_attn, eff_n, mtp_qsa_q_heads, mtp_qsa_kv_heads);
+            run_linear_(batch_sc_.d_mtp_attn, mtp_.qsa_o_proj, batch_sc_.d_mtp_y, eff_n, stream);
 
-        run_hc_readout_<true>(batch_sc_.d_mtp_X, batch_sc_.d_mtp_y, batch_sc_.d_mtp_inj, mtp_.mlp_hc,
-                              batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_mix, eff_n, stream);
+            run_hc_readout_<true>(batch_sc_.d_mtp_X, batch_sc_.d_mtp_y, batch_sc_.d_mtp_inj, mtp_.mlp_hc,
+                                  batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_mix, eff_n, stream);
 
-        // Shared expert + Routed MoE (`eff_n <= 8`)
-        run_linear_(batch_sc_.d_mtp_mix, mtp_.shared_gate_up, batch_sc_.d_mtp_sh_gu, eff_n, stream);
-        dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((eff_n * mtp_shared_inter + 255) / 256), 256, 0, stream>>>(
-            batch_sc_.d_mtp_sh_gu, batch_sc_.d_mtp_sh_sw, eff_n, mtp_shared_inter);
-        run_linear_(batch_sc_.d_mtp_sh_sw, mtp_.shared_down, batch_sc_.d_mtp_sh_y, eff_n, stream);
+            // Shared expert + Routed MoE (`eff_n <= 8`)
+            run_linear_(batch_sc_.d_mtp_mix, mtp_.shared_gate_up, batch_sc_.d_mtp_sh_gu, eff_n, stream);
+            dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((eff_n * mtp_shared_inter + 255) / 256), 256, 0, stream>>>(
+                batch_sc_.d_mtp_sh_gu, batch_sc_.d_mtp_sh_sw, eff_n, mtp_shared_inter);
+            run_linear_(batch_sc_.d_mtp_sh_sw, mtp_.shared_down, batch_sc_.d_mtp_sh_y, eff_n, stream);
 
-        kernels::launch_router_topk_sort(
-            batch_sc_.d_mtp_mix, mtp_.moe.w_gate, batch_sc_.d_mtp_rlogits,
-            batch_sc_.d_mtp_raw_exp, batch_sc_.d_mtp_raw_w,
-            batch_sc_.d_mtp_u_active, batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off,
-            batch_sc_.d_mtp_tok_ids, batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
-            eff_n, H, mtp_n_experts, mtp_top_k, stream);
-        const int u_grid = std::min(eff_n * mtp_top_k, mtp_n_experts);
-        kernels::launch_moe_nvfp4_grouped(
-            batch_sc_.d_mtp_mix,
-            mtp_.moe.wg_q4, mtp_.moe.wg_s1, mtp_.moe.wg_s2,
-            mtp_.moe.wu_q4, mtp_.moe.wu_s1, mtp_.moe.wu_s2,
-            mtp_.moe.wd_q4, mtp_.moe.wd_s1, mtp_.moe.wd_s2,
-            batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off, batch_sc_.d_mtp_tok_ids,
-            batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
-            batch_sc_.d_mtp_moe_mid, batch_sc_.d_mtp_moe_out, batch_sc_.d_mtp_moe_y,
-            eff_n, mtp_top_k, u_grid, H, mtp_moe_inter, stream, batch_sc_.d_mtp_u_active);
-        dmtp::dmtp_batch_mtp_moe_epilogue_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
-            batch_sc_.d_mtp_mix, batch_sc_.d_mtp_moe_y, batch_sc_.d_mtp_sh_y,
-            mtp_.shared_expert_gate, batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_X, eff_n, H);
+            kernels::launch_router_topk_sort(
+                batch_sc_.d_mtp_mix, mtp_.moe.w_gate, batch_sc_.d_mtp_rlogits,
+                batch_sc_.d_mtp_raw_exp, batch_sc_.d_mtp_raw_w,
+                batch_sc_.d_mtp_u_active, batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off,
+                batch_sc_.d_mtp_tok_ids, batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
+                eff_n, H, mtp_n_experts, mtp_top_k, stream);
+            const int u_grid = std::min(eff_n * mtp_top_k, mtp_n_experts);
+            kernels::launch_moe_nvfp4_grouped(
+                batch_sc_.d_mtp_mix,
+                mtp_.moe.wg_q4, mtp_.moe.wg_s1, mtp_.moe.wg_s2,
+                mtp_.moe.wu_q4, mtp_.moe.wu_s1, mtp_.moe.wu_s2,
+                mtp_.moe.wd_q4, mtp_.moe.wd_s1, mtp_.moe.wd_s2,
+                batch_sc_.d_mtp_act_exp, batch_sc_.d_mtp_tok_off, batch_sc_.d_mtp_tok_ids,
+                batch_sc_.d_mtp_tok_wts, batch_sc_.d_mtp_slot_map,
+                batch_sc_.d_mtp_moe_mid, batch_sc_.d_mtp_moe_out, batch_sc_.d_mtp_moe_y,
+                eff_n, mtp_top_k, u_grid, H, mtp_moe_inter, stream, batch_sc_.d_mtp_u_active);
+            dmtp::dmtp_batch_mtp_moe_epilogue_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+                batch_sc_.d_mtp_mix, batch_sc_.d_mtp_moe_y, batch_sc_.d_mtp_sh_y,
+                mtp_.shared_expert_gate, batch_sc_.d_mtp_inj_alt, batch_sc_.d_mtp_X, eff_n, H);
 
-        run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.final_hc, nullptr, batch_sc_.d_h_mtp, eff_n, stream);
+            run_hc_readout_<false>(batch_sc_.d_mtp_X, nullptr, nullptr, mtp_.final_hc, nullptr, batch_sc_.d_h_mtp, eff_n, stream);
 
-        propose_topk16_batched_(batch_sc_.d_h_mtp, eff_n, batch_sc_.d_t1_topk_vals, batch_sc_.d_t1_topk_ids, stream);
-        dmtp::dmtp_batch_t1_greedy_kernel<<<1, 32, 0, stream>>>(
-            batch_sc_.d_t1_topk_ids, batch_sc_.d_t1_out, batch_sc_.d_drafts_out, eff_n, vocab_size);
+            propose_topk16_batched_(batch_sc_.d_h_mtp, eff_n, batch_sc_.d_t1_topk_vals, batch_sc_.d_t1_topk_ids, stream);
+            dmtp::dmtp_batch_t1_greedy_kernel<<<1, 32, 0, stream>>>(
+                batch_sc_.d_t1_topk_ids, batch_sc_.d_t1_out, batch_sc_.d_drafts_out, eff_n, vocab_size);
 
-        // 2) Batched 5L DMTP Block Diffusion (`row_cur <= 32, S_SPLITS = 16`) if any slot requested `k_draft >= 2`
-        if (row_cur > 0 && scored_cur > 0) {
-            dmtp::launch_mtp_prefix_conditioner_batched(
-                batch_sc_.d_h_mtp, dmtp_cond_.norm, dmtp_cond_.down, dmtp_cond_.proj,
-                batch_sc_.d_cond_norm, batch_sc_.d_cond_r, batch_sc_.d_cond_delta,
-                eff_n, H, dmtp_cond_rank, rms_norm_eps, stream);
+            // 2) Batched 5L DMTP Block Diffusion (`row_cur <= 32, S_SPLITS = 16`) if any slot requested `k_draft >= 2`
+            if (row_cur > 0 && scored_cur > 0) {
+                dmtp::launch_mtp_prefix_conditioner_batched(
+                    batch_sc_.d_h_mtp, dmtp_cond_.norm, dmtp_cond_.down, dmtp_cond_.proj,
+                    batch_sc_.d_cond_norm, batch_sc_.d_cond_r, batch_sc_.d_cond_delta,
+                    eff_n, H, dmtp_cond_rank, rms_norm_eps, stream);
 
-            dmtp::dmtp_batch_embed_block_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
-                target_embed_,
-                batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
-                batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_t1_out, batch_sc_.d_cond_delta,
-                batch_sc_.d_dmtp_S, row_cur, H, vocab_size, dmtp_mask_base);
-
-            for (int l = 0; l < dmtp_num_layers; ++l) {
-                const auto& L = dmtp_layers_[static_cast<size_t>(l)];
-                // Attn sub-block
-                run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.attn_hc,
-                                       batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
-                run_linear_(batch_sc_.d_dmtp_m, L.attention_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
-                dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
-                    batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
-                run_linear_(batch_sc_.d_dmtp_cin, L.qkvg, batch_sc_.d_dmtp_qkvg, row_cur, stream);
-                dmtp::dmtp_batch_qk_norm_rope_kernel<<<
-                    dim3(static_cast<unsigned>(row_cur), dmtp::kDmtpQHeads + 2 * dmtp::kDmtpKvHeads), 128, 0, stream>>>(
-                    batch_sc_.d_dmtp_qkvg, L.q_norm, L.k_norm,
+                dmtp::dmtp_batch_embed_block_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                    target_embed_,
                     batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
-                    batch_sc_.d_drf_meta->seq_frontier,
-                    batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb, row_cur);
-                dmtp::dmtp_batch_attn_split_kernel<<<
-                    dim3(dmtp::kDmtpBatchSwaSplits, dmtp::kDmtpKvHeads, static_cast<unsigned>(row_cur)), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb,
-                    kv_slab, l,
-                    batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
-                    batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_row_start,
-                    batch_sc_.d_drf_meta->seq_frontier, batch_sc_.d_drf_meta->seq_dmtp_pos_base,
-                    row_cur, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_attn_ws);
-                dmtp::dmtp_attn_merge_kernel<<<dim3(dmtp::kDmtpQHeads, static_cast<unsigned>(row_cur)), dmtp::kDmtpHeadDim, 0, stream>>>(
-                    batch_sc_.d_dmtp_attn_ws, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_qkvg, batch_sc_.d_dmtp_attn);
-                run_linear_(batch_sc_.d_dmtp_attn, L.o_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
-                dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
-                    batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_attn,
-                    batch_sc_.d_dmtp_S, row_cur, H);
+                    batch_sc_.d_drf_meta->seq_anchor_tok, batch_sc_.d_t1_out, batch_sc_.d_cond_delta,
+                    batch_sc_.d_dmtp_S, row_cur, H, vocab_size, dmtp_mask_base);
 
-                // MLP sub-block
-                run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.mlp_hc,
-                                       batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
-                run_linear_(batch_sc_.d_dmtp_m, L.mlp_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
-                dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
-                    batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
-                run_linear_(batch_sc_.d_dmtp_cin, L.gate_up, batch_sc_.d_dmtp_mlp_gu, row_cur, stream);
-                dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((row_cur * dmtp::kDmtpInter + 255) / 256), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_mlp_gu, batch_sc_.d_dmtp_mlp_h, row_cur, dmtp::kDmtpInter);
-                run_linear_(batch_sc_.d_dmtp_mlp_h, L.down_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
-                dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
-                    batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
-                    batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_mlp,
-                    batch_sc_.d_dmtp_S, row_cur, H);
+                for (int l = 0; l < dmtp_num_layers; ++l) {
+                    const auto& L = dmtp_layers_[static_cast<size_t>(l)];
+                    // Attn sub-block
+                    run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.attn_hc,
+                                           batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
+                    run_linear_(batch_sc_.d_dmtp_m, L.attention_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
+                    dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
+                        batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
+                    run_linear_(batch_sc_.d_dmtp_cin, L.qkvg, batch_sc_.d_dmtp_qkvg, row_cur, stream);
+                    dmtp::dmtp_batch_qk_norm_rope_kernel<<<
+                        dim3(static_cast<unsigned>(row_cur), dmtp::kDmtpQHeads + 2 * dmtp::kDmtpKvHeads), 128, 0, stream>>>(
+                        batch_sc_.d_dmtp_qkvg, L.q_norm, L.k_norm,
+                        batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
+                        batch_sc_.d_drf_meta->seq_frontier,
+                        batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb, row_cur);
+                    dmtp::dmtp_batch_attn_split_kernel<<<
+                        dim3(dmtp::kDmtpBatchSwaSplits, dmtp::kDmtpKvHeads, static_cast<unsigned>(row_cur)), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_q, batch_sc_.d_dmtp_kb, batch_sc_.d_dmtp_vb,
+                        kv_slab, l,
+                        batch_sc_.d_drf_meta->row_to_seq, batch_sc_.d_drf_meta->row_local_idx,
+                        batch_sc_.d_drf_meta->seq_kv_slot, batch_sc_.d_drf_meta->seq_row_start,
+                        batch_sc_.d_drf_meta->seq_frontier, batch_sc_.d_drf_meta->seq_dmtp_pos_base,
+                        row_cur, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_attn_ws);
+                    dmtp::dmtp_attn_merge_kernel<<<dim3(dmtp::kDmtpQHeads, static_cast<unsigned>(row_cur)), dmtp::kDmtpHeadDim, 0, stream>>>(
+                        batch_sc_.d_dmtp_attn_ws, dmtp::kDmtpBatchSwaSplits, batch_sc_.d_dmtp_qkvg, batch_sc_.d_dmtp_attn);
+                    run_linear_(batch_sc_.d_dmtp_attn, L.o_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
+                    dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.attention_conv.base_kernel,
+                        batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_attn,
+                        batch_sc_.d_dmtp_S, row_cur, H);
+
+                    // MLP sub-block
+                    run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, L.mlp_hc,
+                                           batch_sc_.d_dmtp_inj, batch_sc_.d_dmtp_m, row_cur, stream);
+                    run_linear_(batch_sc_.d_dmtp_m, L.mlp_conv.kernel_projection, batch_sc_.d_dmtp_cproj, row_cur, stream);
+                    dmtp::dmtp_batch_conv_prepare_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_m, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
+                        batch_sc_.d_drf_meta->row_local_idx, batch_sc_.d_dmtp_cin, row_cur, H);
+                    run_linear_(batch_sc_.d_dmtp_cin, L.gate_up, batch_sc_.d_dmtp_mlp_gu, row_cur, stream);
+                    dmtp::dmtp_swiglu_split_kernel<<<static_cast<unsigned>((row_cur * dmtp::kDmtpInter + 255) / 256), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_mlp_gu, batch_sc_.d_dmtp_mlp_h, row_cur, dmtp::kDmtpInter);
+                    run_linear_(batch_sc_.d_dmtp_mlp_h, L.down_proj, batch_sc_.d_dmtp_sub, row_cur, stream);
+                    dmtp::dmtp_batch_conv_finish_combine_kernel<<<static_cast<unsigned>(row_cur), 256, 0, stream>>>(
+                        batch_sc_.d_dmtp_sub, batch_sc_.d_dmtp_cproj, L.mlp_conv.base_kernel,
+                        batch_sc_.d_dmtp_inj, batch_sc_.d_drf_meta->row_local_idx, dmtp_clip_mlp,
+                        batch_sc_.d_dmtp_S, row_cur, H);
+                }
+
+                // Final HC mixer -> gather scored rows -> chunked topk16 + g_proj -> batched candidate selector!
+                run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, dmtp_hc_mixer_,
+                                       nullptr, batch_sc_.d_dmtp_out, row_cur, stream);
+                dmtp::dmtp_batch_gather_scored_rows_kernel<<<static_cast<unsigned>(scored_cur), 256, 0, stream>>>(
+                    batch_sc_.d_dmtp_out, batch_sc_.d_drf_meta->scored_row_src, batch_sc_.d_scored_rows, scored_cur, H);
+                propose_topk16_batched_(batch_sc_.d_scored_rows, scored_cur, batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, stream);
+                dmtp::launch_dmtp_bf16_gemv<true>(
+                    batch_sc_.d_scored_rows, dmtp_sel_.hidden_projection, batch_sc_.d_g_proj,
+                    scored_cur, dmtp_sel_rank, H, stream);
+                dmtp::dmtp_batch_select_candidates_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
+                    batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, batch_sc_.d_g_proj,
+                    dmtp_sel_.predecessor_codebook, dmtp_sel_.successor_codebook,
+                    batch_sc_.d_t1_out, batch_sc_.d_drf_meta->scored_seq_off,
+                    batch_sc_.d_drafts_out, eff_n, vocab_size);
             }
 
-            // Final HC mixer -> gather scored rows -> chunked topk16 + g_proj -> batched candidate selector!
-            run_hc_readout_<false>(batch_sc_.d_dmtp_S, nullptr, nullptr, dmtp_hc_mixer_,
-                                   nullptr, batch_sc_.d_dmtp_out, row_cur, stream);
-            dmtp::dmtp_batch_gather_scored_rows_kernel<<<static_cast<unsigned>(scored_cur), 256, 0, stream>>>(
-                batch_sc_.d_dmtp_out, batch_sc_.d_drf_meta->scored_row_src, batch_sc_.d_scored_rows, scored_cur, H);
-            propose_topk16_batched_(batch_sc_.d_scored_rows, scored_cur, batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, stream);
-            dmtp::launch_dmtp_bf16_gemv<true>(
-                batch_sc_.d_scored_rows, dmtp_sel_.hidden_projection, batch_sc_.d_g_proj,
-                scored_cur, dmtp_sel_rank, H, stream);
-            dmtp::dmtp_batch_select_candidates_kernel<<<static_cast<unsigned>(eff_n), 256, 0, stream>>>(
-                batch_sc_.d_topk_vals, batch_sc_.d_topk_ids, batch_sc_.d_g_proj,
-                dmtp_sel_.predecessor_codebook, dmtp_sel_.successor_codebook,
-                batch_sc_.d_t1_out, batch_sc_.d_drf_meta->scored_seq_off,
-                batch_sc_.d_drafts_out, eff_n, vocab_size);
-        }
+            OPTC_CK(cudaMemcpyAsync(batch_sc_.h_drafts_out, batch_sc_.d_drafts_out,
+                                    static_cast<size_t>(eff_n) * 8 * sizeof(int32_t),
+                                    cudaMemcpyDeviceToHost, stream));
+        };
 
-        OPTC_CK(cudaMemcpyAsync(batch_sc_.h_drafts_out, batch_sc_.d_drafts_out,
-                                static_cast<size_t>(eff_n) * 8 * sizeof(int32_t),
-                                cudaMemcpyDeviceToHost, stream));
+        static_assert(dmtp::kDmtpBatchMaxSlots <= 255);
+        static_assert(dmtp::kDmtpBatchMaxDraftT <= 255);
+        const bool use_graph = batch_draft_graph_enabled_() && (stream != nullptr);
+        if (use_graph) {
+            if (batch_draft_graph_slab_desc_.d_slot_ptrs != kv_slab.d_slot_ptrs ||
+                batch_draft_graph_slab_desc_.off_dmtp_kv != kv_slab.off_dmtp_kv ||
+                batch_draft_graph_slab_desc_.off_mtp_kv  != kv_slab.off_mtp_kv ||
+                batch_draft_graph_slab_desc_.rcap_dmtp   != kv_slab.rcap_dmtp ||
+                batch_draft_graph_slab_desc_.rcap_mtp    != kv_slab.rcap_mtp ||
+                batch_draft_graph_slab_desc_.w_dmtp      != kv_slab.w_dmtp ||
+                batch_draft_graph_slab_desc_.w_mtp       != kv_slab.w_mtp ||
+                batch_draft_graph_slab_desc_.mtp_kv_dim  != kv_slab.mtp_kv_dim ||
+                batch_draft_graph_slab_desc_.max_slots   != kv_slab.max_slots) {
+                destroy_batch_draft_graphs();
+                batch_draft_graph_slab_desc_ = kv_slab;
+            }
+            const uint32_t gkey = (static_cast<uint32_t>(eff_n) << 16)
+                                | (static_cast<uint32_t>(row_cur) << 8)
+                                | static_cast<uint32_t>(scored_cur);
+            auto it = batch_draft_graphs_.find(gkey);
+            cudaGraphExec_t exec = (it != batch_draft_graphs_.end()) ? it->second : nullptr;
+            if (exec == nullptr && batch_draft_graphs_.size() < 64) {
+                OPTC_CK(cudaStreamSynchronize(stream));
+                cudaGraph_t graph = nullptr;
+                struct CaptureGuard {
+                    cudaStream_t st;
+                    bool active = false;
+                    ~CaptureGuard() {
+                        if (active) {
+                            cudaGraph_t g_abort = nullptr;
+                            (void)cudaStreamEndCapture(st, &g_abort);
+                            if (g_abort) (void)cudaGraphDestroy(g_abort);
+                        }
+                    }
+                } cap_guard{stream, false};
+                OPTC_CK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+                cap_guard.active = true;
+                enqueue_draft_body();
+                OPTC_CK(cudaStreamEndCapture(stream, &graph));
+                cap_guard.active = false;
+                OPTC_CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+                OPTC_CK(cudaGraphDestroy(graph));
+                batch_draft_graphs_[gkey] = exec;
+            }
+            if (exec != nullptr) {
+                OPTC_CK(cudaGraphLaunch(exec, stream));
+            } else {
+                enqueue_draft_body();
+            }
+        } else {
+            enqueue_draft_body();
+        }
         OPTC_CK(cudaStreamSynchronize(stream));
         std::memcpy(h_out_drafts_8x8, batch_sc_.h_drafts_out, static_cast<size_t>(eff_n) * 8 * sizeof(int32_t));
     }

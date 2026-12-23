@@ -1832,7 +1832,7 @@ int main(int argc, char** argv) {
         ensure_gen(m, {(tools / "gen_mini_jane.py").string(), "--output", m.string()});
         ensure_gen(d, {(tools / "gen_mini_dmtp.py").string(), "--output", d.string(), "--target-jane", m.string()});
         families.push_back(FamilyConfig{
-            "qwen4", true, true, 3, m, {}, tok_q4, d, da, tmp_dir / "qwen4_transitions.json", "gen_mini_dmtp.py"
+            "qwen4", true, true, 8, m, {}, tok_q4, d, da, tmp_dir / "qwen4_transitions.json", "gen_mini_dmtp.py"
         });
     }
     if (want("muse")) {

@@ -17,6 +17,19 @@
 #include <stdexcept>
 #include <utility>
 
+namespace optc::kernels {
+void qwen4_z6_ensure_nvfp4_tma_ready();
+bool qwen4_z6_launch_nvfp4_tma_raw_1t(
+    const uint32_t* X_q4,
+    const uint8_t*  X_s1,
+    const uint32_t* W_q4,
+    const uint8_t*  W_s1,
+    const float*    W_s2,
+    __nv_bfloat16*  Y_bf16,
+    int M, int N, int K,
+    cudaStream_t stream);
+} // namespace optc::kernels
+
 namespace optc::q4 {
 
 // ============================================================================
@@ -642,11 +655,18 @@ void FastBootLoaderBox::start_streaming_async(const std::vector<uint8_t*>& d_dst
 #endif
 }
 
-fast_boot::FastBootStats FastBootLoaderBox::wait_streaming() {
+fast_boot::FastBootStats FastBootLoaderBox::wait_streaming(bool defer_cleanup_async) {
 #if defined(_WIN32)
-    return impl->loader.wait_streaming();
+    return impl->loader.wait_streaming(defer_cleanup_async);
 #else
+    (void)defer_cleanup_async;
     return fast_boot::FastBootStats{};
+#endif
+}
+
+void FastBootLoaderBox::join_async_cleanup() noexcept {
+#if defined(_WIN32)
+    if (impl) impl->loader.join_async_cleanup();
 #endif
 }
 
@@ -717,7 +737,11 @@ EngineProxy::EngineProxy(OptcEngine* r)
       preopened_optc_reader(r->preopened_optc_reader),
       on_load_weights_planned(r->on_load_weights_planned),
       on_contiguous_weights_ready(r->on_contiguous_weights_ready)
-{}
+{
+    ::optc::kernels::mxf4_dense_tma_raw_1t_hook().store(
+        &::optc::kernels::qwen4_z6_launch_nvfp4_tma_raw_1t, std::memory_order_release);
+    ::optc::kernels::qwen4_z6_ensure_nvfp4_tma_ready();
+}
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {
     OptcEngine* r = new OptcEngine(shape, arena_bytes);
@@ -844,11 +868,26 @@ bool EngineProxy::vmm_kv_active() const noexcept { return raw->vmm_kv_active(); 
 size_t EngineProxy::vmm_kv_committed_bytes() const noexcept { return raw->vmm_kv_committed_bytes(); }
 size_t EngineProxy::vmm_kv_reserved_bytes() const noexcept { return raw->vmm_kv_reserved_bytes(); }
 bool EngineProxy::ensure_vmm_kv_committed(int seq_len) noexcept { return raw->ensure_vmm_kv_committed(seq_len); }
+InplacePrefixMatch EngineProxy::match_inplace_prefix_primary(const std::vector<int32_t>& ids, bool allow_extension) const noexcept {
+    return static_cast<InplacePrefixMatch>(raw->match_inplace_prefix_primary(ids, allow_extension));
+}
+InplacePrefixMatch EngineProxy::match_prethink_prefix(const std::vector<int32_t>& ids) const noexcept {
+    return static_cast<InplacePrefixMatch>(raw->match_prethink_prefix(ids));
+}
 InplacePrefixMatch EngineProxy::match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension) const noexcept {
     return static_cast<InplacePrefixMatch>(raw->match_inplace_prefix(ids, allow_extension));
 }
+bool EngineProxy::save_prethink_prefix_checkpoint(const std::vector<int32_t>& ids, int tap_T) {
+    return raw->save_prethink_prefix_checkpoint(ids, tap_T);
+}
+void EngineProxy::prealloc_prethink_pinned_slab() noexcept {
+    raw->prealloc_prethink_pinned_slab();
+}
 bool EngineProxy::save_inplace_prefix_checkpoint(const std::vector<int32_t>& ids, int logits_row, int tap_T) {
     return raw->save_inplace_prefix_checkpoint(ids, logits_row, tap_T);
+}
+int EngineProxy::try_restore_prethink_prefix(const std::vector<int32_t>& ids, bool sync) {
+    return raw->try_restore_prethink_prefix(ids, sync);
 }
 int EngineProxy::try_restore_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension, bool* out_is_exact, bool sync) {
     return raw->try_restore_inplace_prefix(ids, allow_extension, out_is_exact, sync);
@@ -1167,7 +1206,7 @@ void DmtpDrafterProxy::load(const std::string& path, int max_ctx_tokens, const _
 void DmtpDrafterProxy::reset_state(cudaStream_t stream) { raw->reset_state(stream); }
 void DmtpDrafterProxy::observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream) { raw->observe_session_tokens(tokens, count, stream); }
 void DmtpDrafterProxy::save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot(*snap.ptr, stream); }
-void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot_inplace_prefix(*snap.ptr, stream); }
+void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream, bool sync) const { raw->save_snapshot_inplace_prefix(*snap.ptr, stream, sync); }
 void DmtpDrafterProxy::restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot_inplace_prefix(*snap.ptr, stream); }
 void DmtpDrafterProxy::restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot(*snap.ptr, stream); }
 void DmtpDrafterProxy::ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa, int32_t tap_T, bool precomputed_fc_hid) {

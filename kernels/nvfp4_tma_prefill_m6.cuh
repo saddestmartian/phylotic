@@ -1658,8 +1658,8 @@ void nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel(
     for (int mi = 0; mi < 4; ++mi) {
         const int mg0 = m_block + m_wbase + mi * 16 + g;
         const int mg1 = mg0 + 8;
-        row_sc0[mi] = ((mg0 < M) ? ld_global_nc_f32_m6(X_s2 + mg0) : 0.0f) * w_s2;
-        row_sc1[mi] = ((mg1 < M) ? ld_global_nc_f32_m6(X_s2 + mg1) : 0.0f) * w_s2;
+        row_sc0[mi] = ((mg0 < M) ? ((X_s2 != nullptr) ? ld_global_nc_f32_m6(X_s2 + mg0) : 1.0f) : 0.0f) * w_s2;
+        row_sc1[mi] = ((mg1 < M) ? ((X_s2 != nullptr) ? ld_global_nc_f32_m6(X_s2 + mg1) : 1.0f) : 0.0f) * w_s2;
     }
 
     const bool n_aligned8 = ((N & 7) == 0) && ((reinterpret_cast<uintptr_t>(Y) & 15u) == 0u);
@@ -2607,6 +2607,93 @@ inline size_t nvfp4_tma_m6_scratch_bytes(int max_T, int max_K) {
 
 inline void ensure_m6_smem_configured() {
     (void)nvfp4_tma_m6_detail::ensure_m6_smem_configured();
+}
+
+// Wave Z6-3a (A1): Raw 1-Term 2D TMA W4A4 Prefill for already-prequantized MXF4 activations
+// (`X_s2 == nullptr`, `scale_cols = K/16 >= 32` -> `K >= 512 && (K & 255) == 0`, 16B aligned).
+// Drop-in replacement for Wave Y2 `mxf4_dense_prefill_1t_8w_bm256_bn128_bk128_2s_y2_kernel`!
+// Includes a lock-free thread-local 512-entry direct-mapped `CUtensorMap` cache so constant weight
+// descriptors and repeated `(X_q4, M)` activation tiles pay ~0 ns CPU driver overhead!
+inline bool launch_nvfp4_tma_prefill_m6_raw_1t(
+    const uint32_t* X_q4,
+    const uint8_t*  X_s1,
+    const uint32_t* W_q4,
+    const uint8_t*  W_s1,
+    const float*    W_s2,
+    __nv_bfloat16*  Y_bf16,
+    int M, int N, int K,
+    cudaStream_t stream = nullptr
+) {
+    if (M < 256 || N <= 0 || K < 512 || (K & 255) != 0) return false;
+    if (X_q4 == nullptr || X_s1 == nullptr || W_q4 == nullptr || W_s1 == nullptr || Y_bf16 == nullptr) return false;
+    if (((reinterpret_cast<uintptr_t>(X_q4) | reinterpret_cast<uintptr_t>(W_q4) |
+          reinterpret_cast<uintptr_t>(X_s1) | reinterpret_cast<uintptr_t>(W_s1)) & 15u) != 0u) {
+        return false;
+    }
+    if (!nvfp4_tma_m6_detail::device_supports_tma_sm120() ||
+        !nvfp4_tma_m6_detail::ensure_m6_smem_configured()) {
+        return false;
+    }
+
+    struct TmaDescCacheSlot {
+        uintptr_t     ptr     = 0;
+        uint64_t      cols    = 0;
+        uint64_t      rows    = 0;
+        uint32_t      box_x   = 0;
+        uint32_t      box_y   = 0;
+        uint32_t      swizzle = 0;
+        bool          valid   = false;
+        alignas(64) CUtensorMap tmap{};
+    };
+    static constexpr size_t kTmaCacheSlots = 512;
+    thread_local TmaDescCacheSlot tl_cache[kTmaCacheSlots];
+
+    auto get_or_encode = [&](const void* ptr, uint64_t cols, uint64_t rows,
+                             uint32_t box_x, uint32_t box_y, CUtensorMapSwizzle sw,
+                             CUtensorMap& out_tmap) -> bool {
+        const uintptr_t p = reinterpret_cast<uintptr_t>(ptr);
+        const uint32_t sw_u = static_cast<uint32_t>(sw);
+        uint64_t h = static_cast<uint64_t>(p >> 4) ^ (rows * 0x9E3779B97F4A7C15ULL) ^
+                     (cols * 0xBF58476D1CE4E5B9ULL) ^ (static_cast<uint64_t>(box_y) << 1) ^ sw_u;
+        h ^= (h >> 27);
+        auto& slot = tl_cache[h & (kTmaCacheSlots - 1)];
+        if (slot.valid && slot.ptr == p && slot.cols == cols && slot.rows == rows &&
+            slot.box_x == box_x && slot.box_y == box_y && slot.swizzle == sw_u) {
+            out_tmap = slot.tmap;
+            return true;
+        }
+        alignas(64) CUtensorMap tmp{};
+        if (!nvfp4_tma_m6_detail::encode_tma_2d_u8(tmp, ptr, cols, rows, box_x, box_y, sw)) {
+            return false;
+        }
+        slot.ptr     = p;
+        slot.cols    = cols;
+        slot.rows    = rows;
+        slot.box_x   = box_x;
+        slot.box_y   = box_y;
+        slot.swizzle = sw_u;
+        slot.tmap    = tmp;
+        slot.valid   = true;
+        out_tmap     = tmp;
+        return true;
+    };
+
+    const uint64_t data_cols  = static_cast<uint64_t>(K) >> 1; // K / 2 bytes (multiple of 128 B)
+    const uint64_t scale_cols = static_cast<uint64_t>(K) >> 4; // K / 16 bytes (>= 32 B, multiple of 16 B)
+    alignas(64) CUtensorMap tmap_a{}, tmap_b{}, tmap_sa{}, tmap_sb{};
+    if (!get_or_encode(X_q4, data_cols,  static_cast<uint64_t>(M), 64u, 256u, CU_TENSOR_MAP_SWIZZLE_64B,  tmap_a)  ||
+        !get_or_encode(W_q4, data_cols,  static_cast<uint64_t>(N), 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B,  tmap_b)  ||
+        !get_or_encode(X_s1, scale_cols, static_cast<uint64_t>(M), 32u, 256u, CU_TENSOR_MAP_SWIZZLE_NONE, tmap_sa) ||
+        !get_or_encode(W_s1, scale_cols, static_cast<uint64_t>(N), 32u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE, tmap_sb)) {
+        return false;
+    }
+
+    constexpr size_t kSmemM6 = 98432ULL;
+    const dim3 grid(static_cast<unsigned>((N + 127) / 128),
+                    static_cast<unsigned>((M + 255) / 256));
+    nvfp4_tma_m6_detail::nvfp4_tma_prefill_m6_bm256_bn128_bk128_3s_kernel<<<grid, 384, kSmemM6, stream>>>(
+        tmap_a, tmap_b, tmap_sa, tmap_sb, nullptr, W_s2, Y_bf16, M, N, K);
+    return true;
 }
 
 // Standalone QAT 1-term prequant (writes X_q4, X_s1, X_s2 into scratch_prequant)

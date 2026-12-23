@@ -2421,3 +2421,29 @@ void launch_dense_increment_token_counts(
 }
 
 } // namespace optc::dense_launch
+
+namespace optc::kernels {
+
+// Cross-TU trampoline so `qwen4_backend.cu` invokes Wave M6 2D TMA W4A4 prefill without
+// pulling `extern __shared__ __align__(128)` into Qwen4's TU (keeps static SMEM budgets exact!).
+void qwen4_z6_ensure_nvfp4_tma_ready() {
+    if (nvfp4_tma_m6_detail::device_supports_tma_sm120()) {
+        ensure_m6_smem_configured();
+    }
+}
+
+bool qwen4_z6_launch_nvfp4_tma_raw_1t(
+    const uint32_t* X_q4,
+    const uint8_t*  X_s1,
+    const uint32_t* W_q4,
+    const uint8_t*  W_s1,
+    const float*    W_s2,
+    __nv_bfloat16*  Y_bf16,
+    int M, int N, int K,
+    cudaStream_t stream
+) {
+    return launch_nvfp4_tma_prefill_m6_raw_1t(
+        X_q4, X_s1, W_q4, W_s1, W_s2, Y_bf16, M, N, K, stream);
+}
+
+} // namespace optc::kernels

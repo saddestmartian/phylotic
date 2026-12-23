@@ -4544,6 +4544,11 @@ public:
             1U, 8U);
 
         df11_bg_warm_thread_ = std::thread([this, ranges = std::move(ranges), bg_threads]() {
+#ifdef _WIN32
+            // Wave Z6-1b: Keep background 16 GiB mmap warming below normal priority so it never
+            // preempts foreground decode/prefill threads or WDDM GPU submission!
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             constexpr size_t kChunk = 64ULL << 20; // 64 MiB
             constexpr size_t kPage  = 4096ULL;
             std::atomic<uint64_t> sink_acc{0};
@@ -4591,6 +4596,9 @@ public:
                 std::vector<std::thread> sub;
                 sub.reserve(bg_threads - 1);
                 auto worker = [&]() {
+#ifdef _WIN32
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                     for (;;) {
                         if (df11_bg_warm_stop_.load(std::memory_order_acquire)) return;
                         const size_t ci = next_c.fetch_add(1, std::memory_order_relaxed);

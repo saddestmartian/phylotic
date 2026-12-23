@@ -533,7 +533,8 @@ struct FastBootLoaderBox {
     FastBootLoaderBox& operator=(const FastBootLoaderBox&) = delete;
     void start_preread(std::vector<fast_boot::FastLoadSegment> segs);
     void start_streaming_async(const std::vector<uint8_t*>& d_dsts);
-    fast_boot::FastBootStats wait_streaming();
+    fast_boot::FastBootStats wait_streaming(bool defer_cleanup_async = false);
+    void join_async_cleanup() noexcept;
 };
 
 // ============================================================================
@@ -706,8 +707,13 @@ struct EngineProxy {
     size_t vmm_kv_committed_bytes() const noexcept;
     size_t vmm_kv_reserved_bytes() const noexcept;
     bool ensure_vmm_kv_committed(int seq_len) noexcept;
+    InplacePrefixMatch match_inplace_prefix_primary(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept;
+    InplacePrefixMatch match_prethink_prefix(const std::vector<int32_t>& ids) const noexcept;
     InplacePrefixMatch match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept;
+    bool save_prethink_prefix_checkpoint(const std::vector<int32_t>& ids, int tap_T = -1);
+    void prealloc_prethink_pinned_slab() noexcept;
     bool save_inplace_prefix_checkpoint(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1);
+    int try_restore_prethink_prefix(const std::vector<int32_t>& ids, bool sync = true);
     int try_restore_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = false, bool* out_is_exact = nullptr, bool sync = true);
     int save_spec_state_gpu();
     void restore_spec_state_gpu(int saved_pos);
@@ -920,7 +926,7 @@ struct DmtpDrafterProxy {
     void reset_state(cudaStream_t stream = nullptr);
     void observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream = nullptr);
     void save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
-    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
+    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, bool sync = true) const;
     void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream = nullptr, bool skip_swa = false, int32_t tap_T = -1, bool precomputed_fc_hid = false);
