@@ -1819,6 +1819,7 @@ void ensure_m4_smem_configured() {
 
 void ensure_m6_smem_configured() {
     kernels::ensure_m6_smem_configured();
+    kernels::ensure_m7_2t_smem_configured();
 }
 
 bool optc_use_muse_prefill_m4() {

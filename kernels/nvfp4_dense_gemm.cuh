@@ -1246,6 +1246,24 @@ inline void launch_nvfp4_dense_linear(
         }
     }
 
+    // M7-1: Blackwell Warp-Specialized 2D TMA 2-Term W4A4 Prefill (`qkv_gate` & `o_proj`, default ON=1, `OPTC_MUSE_M7_ATTN_TMA2T=0` to disable)
+    if (!is_mlp_1term && T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0 &&
+        optc_muse_m7_attn_tma2t()) {
+        if (x_is_prequantized) {
+            if (launch_nvfp4_tma_prefill_m7_2term_from_prequant(
+                    W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        } else {
+            if (launch_nvfp4_tma_prefill_m7_2term(
+                    X_bf16, W_q4, W_s1, W_s2, Y_bf16, T, N, K,
+                    prequant_scratch, prequant_scratch_bytes, stream)) {
+                return;
+            }
+        }
+    }
+
     // M4-1a: Blackwell 32B-scale pre-quantized 2-Term `mxf4nvf4.m16n8k64` prefill TC + Split-K (`T > 16`, `K % 128 == 0`)
     if (T > 16 && prequant_scratch != nullptr && prequant_scratch_bytes > 0) {
         if (x_is_prequantized) {
