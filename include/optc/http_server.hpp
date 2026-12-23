@@ -177,18 +177,71 @@ struct BatchSlotTelemetry {
 };
 
 struct BatchTelemetrySnapshot {
-    std::string batch_mode        = "solo"; // "idle" | "solo" | "batch" | "draining"
-    int         active_slots      = 0;
-    int         queued_requests   = 0;
-    int         max_slots         = 1;
-    int         max_queue         = 128;
-    int         kv_pages_used     = 0;
-    int         kv_pages_total    = 0;
-    int         kv_pages_committed = 0;
-    double      agg_decode_tps    = 0.0;
-    double      agg_prefill_tps   = 0.0;
-    int         spec_policy_b     = 1;
+    std::string batch_mode          = "solo"; // "idle" | "solo" | "batch" | "draining"
+    int         active_slots        = 0;
+    int         queued_requests     = 0;
+    int         max_slots           = 1;
+    int         max_queue           = 128;
+    int         kv_pages_used       = 0;
+    int         kv_pages_total      = 0;
+    int         kv_pages_committed  = 0;
+    double      agg_decode_tps      = 0.0;
+    double      agg_prefill_tps     = 0.0;
+    int         spec_policy_b       = 1;
+    uint64_t    batch_spec_rounds   = 0;
+    uint64_t    batch_spec_drafted  = 0;
+    uint64_t    batch_spec_accepted = 0;
     std::vector<BatchSlotTelemetry> slots;
+
+    double batch_spec_mean_accept() const noexcept {
+        return (batch_spec_rounds > 0)
+            ? (static_cast<double>(batch_spec_accepted) / static_cast<double>(batch_spec_rounds))
+            : 0.0;
+    }
+
+    std::string to_json() const {
+        char buf[64];
+        auto fmt2 = [&](double v) -> std::string {
+            std::snprintf(buf, sizeof(buf), "%.2f", v);
+            return std::string(buf);
+        };
+        auto fmt3 = [&](double v) -> std::string {
+            std::snprintf(buf, sizeof(buf), "%.3f", v);
+            return std::string(buf);
+        };
+        std::ostringstream oss;
+        oss << "{"
+            << "\"batch_mode\":\"" << json_escape(batch_mode) << "\""
+            << ",\"active_slots\":" << active_slots
+            << ",\"queued_requests\":" << queued_requests
+            << ",\"max_slots\":" << max_slots
+            << ",\"max_queue\":" << max_queue
+            << ",\"kv_pages_used\":" << kv_pages_used
+            << ",\"kv_pages_total\":" << kv_pages_total
+            << ",\"kv_pages_committed\":" << kv_pages_committed
+            << ",\"agg_decode_tps\":" << fmt2(agg_decode_tps)
+            << ",\"agg_prefill_tps\":" << fmt2(agg_prefill_tps)
+            << ",\"spec_policy_b\":" << spec_policy_b
+            << ",\"batch_spec_rounds\":" << batch_spec_rounds
+            << ",\"batch_spec_drafted\":" << batch_spec_drafted
+            << ",\"batch_spec_accepted\":" << batch_spec_accepted
+            << ",\"batch_spec_mean_accept\":" << fmt3(batch_spec_mean_accept())
+            << ",\"slots\":[";
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& sl = slots[i];
+            if (i > 0) oss << ",";
+            oss << "{\"id\":" << sl.id
+                << ",\"phase\":\"" << json_escape(sl.phase) << "\""
+                << ",\"prompt_n\":" << sl.prompt_n
+                << ",\"cache_n\":" << sl.cache_n
+                << ",\"gen_n\":" << sl.gen_n
+                << ",\"ttft_ms\":" << fmt2(sl.ttft_ms)
+                << ",\"itl_ms\":" << fmt2(sl.itl_ms)
+                << "}";
+        }
+        oss << "]}";
+        return oss.str();
+    }
 };
 
 // Called periodically while a request is waiting in the admission queue (`queue_pos >= 1`).
@@ -1815,6 +1868,10 @@ private:
         append_batch_field("agg_decode_tps", fmt_fixed(bsnap.agg_decode_tps, 2));
         append_batch_field("agg_prefill_tps", fmt_fixed(bsnap.agg_prefill_tps, 2));
         append_batch_field("spec_policy_b", std::to_string(bsnap.spec_policy_b));
+        append_batch_field("batch_spec_rounds", std::to_string(bsnap.batch_spec_rounds));
+        append_batch_field("batch_spec_drafted", std::to_string(bsnap.batch_spec_drafted));
+        append_batch_field("batch_spec_accepted", std::to_string(bsnap.batch_spec_accepted));
+        append_batch_field("batch_spec_mean_accept", fmt_fixed(bsnap.batch_spec_mean_accept(), 3));
         if (seen_keys.insert("slots").second) {
             oss << ",\"slots\":[";
             for (size_t i = 0; i < bsnap.slots.size(); ++i) {

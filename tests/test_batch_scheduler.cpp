@@ -510,7 +510,7 @@ public:
             if (op.is_prefill) any_prefill = true;
             else if (op.slot_id >= 0) ++plan_dec_ops;
         }
-        if (any_prefill) {
+        if (any_prefill || plan.spec_draft_k > 0) {
             if (plan.padded_bucket != 0) bucket_violations.fetch_add(1, std::memory_order_relaxed);
         } else {
             if (!is_valid_bucket(plan.padded_bucket) || plan.padded_bucket < plan.total_rows) {

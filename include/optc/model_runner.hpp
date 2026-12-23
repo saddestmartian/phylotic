@@ -206,8 +206,11 @@ struct BatchCapabilities {
     int    max_spec_slots               = 16;
     bool   uses_heavy_drafter           = false;
     int    max_context_per_slot           = 0;     // 0 = fall back to context_pool_tokens
-    bool   supports_batch_speculation     = false;
-    bool   separate_decode_prefill_budget = false;
+    bool    supports_batch_speculation     = false; // True when drafter is loaded and batch spec is enabled
+    bool    separate_decode_prefill_budget = false;
+    int32_t batch_spec_max_slots           = 8;     // Max concurrent decode slots for batch spec (default 8)
+    int32_t batch_spec_max_k_low           = 7;     // Adaptive draft count K for c in [2..4] (B = K+1 <= 8; T_verify <= 32)
+    int32_t batch_spec_max_k_high          = 3;     // Adaptive draft count K for c in [5..8] (B = K+1 <= 4; T_verify <= 32)
 };
 
 struct BatchSlotInit {
@@ -236,12 +239,14 @@ struct BatchSlotInit {
 };
 
 struct BatchStepSeqOp {
-    int32_t slot_id      = -1; // [0..63] or -1 for dummy bucket padding
-    int32_t start_pos    = 0;
-    int32_t n_tokens     = 0;
-    int32_t token_offset = 0;  // Offset into BatchStepPlan::flat_token_ids
-    bool    is_prefill   = false;
-    bool    emit_logits  = false;
+    int32_t slot_id         = -1; // [0..63] or -1 for dummy bucket padding
+    int32_t start_pos       = 0;
+    int32_t n_tokens        = 0;
+    int32_t token_offset    = 0;  // Offset into BatchStepPlan::flat_token_ids
+    bool    is_prefill      = false;
+    bool    emit_logits     = false;
+    int32_t max_emit_tokens = 1;     // Remaining token budget for this slot (clamps K_i <= max_emit_tokens - 1)
+    bool    allow_spec      = false; // Per-slot scheduler permission (false if prefill/penalties/stopped/etc.)
 };
 
 struct BatchStepPlan {
@@ -252,6 +257,8 @@ struct BatchStepPlan {
     int32_t                     theta_ref_slots = 1; // Clamped to min(active_slots, 8)
     std::vector<BatchStepSeqOp> seq_ops;
     std::vector<int32_t>        flat_token_ids;
+    int32_t                     n_decode_ops    = 0; // Count of decode ops in `seq_ops` (for fast runner guard)
+    int32_t                     spec_draft_k    = 0; // Requested batch spec draft count K (0 = disabled; >0 = active batch spec)
 };
 
 struct BatchStepSlotOutput {
@@ -263,6 +270,7 @@ struct BatchStepSlotOutput {
     bool        hit_eos            = false;
     bool        failed             = false;
     std::string error_msg;
+    int32_t     pages_allocated    = 0; // Exact physical KV pages currently owned by `slot_id` after step (P0-6!)
 };
 
 struct BatchStepResult {
@@ -274,6 +282,9 @@ struct BatchStepResult {
     int32_t                          kv_pages_total           = 0;
     int32_t                          kv_pages_committed       = 0;
     std::vector<BatchStepSlotOutput> slot_outputs;
+    int32_t                          spec_rounds              = 0; // 1 if this step ran batched speculation, else 0
+    int32_t                          spec_drafted             = 0; // Sum of drafted tokens K_i across speculated slots
+    int32_t                          spec_accepted            = 0; // Sum of accepted draft tokens (n_emitted - 1) across speculated slots
 };
 
 struct SoloPromoteHandoff {

@@ -450,6 +450,12 @@ if(PHYLOTIC_BUILD_TESTS)
             $<$<PLATFORM_ID:Windows>:ws2_32>
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
+
+        phylotic_add_cpu_test(test_batch_scheduler_spec tests/test_batch_scheduler_spec.cpp inner core)
+        target_link_libraries(test_batch_scheduler_spec PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
     endif()
 
     if(_scope_core OR _scope_nano)

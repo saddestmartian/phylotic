@@ -22,6 +22,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -34,6 +35,66 @@
 #include <vector>
 
 namespace optc {
+
+// PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) environment controls.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+inline bool optc_batch_spec_enabled() noexcept {
+    const char* v = std::getenv("OPTC_BATCH_SPEC");
+    if (!v || !*v) return true;
+    return !(v[0] == '0' && v[1] == '\0') &&
+           !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+}
+
+inline int32_t optc_batch_spec_max_slots(int32_t cap_default = 8) noexcept {
+    int32_t val = (cap_default > 0) ? cap_default : 8;
+    if (const char* v = std::getenv("OPTC_BATCH_SPEC_MAX_SLOTS"); v && *v) {
+        const int parsed = std::atoi(v);
+        if (parsed > 0) val = parsed;
+    }
+    return (std::max)(int32_t{2}, (std::min)(val, int32_t{8}));
+}
+
+inline int32_t optc_batch_spec_k_low(int32_t cap_default = 7) noexcept {
+    int32_t val = (cap_default >= 0) ? cap_default : 7;
+    if (const char* v = std::getenv("OPTC_BATCH_SPEC_K_LOW"); v && *v) {
+        const int parsed = std::atoi(v);
+        if (parsed > 0) val = parsed;
+    }
+    // Clamp so 4 * (K + 1) <= 32 => K <= 7
+    return (std::max)(int32_t{0}, (std::min)(val, int32_t{7}));
+}
+
+inline int32_t optc_batch_spec_k_high(int32_t cap_default = 3) noexcept {
+    int32_t val = (cap_default >= 0) ? cap_default : 3;
+    if (const char* v = std::getenv("OPTC_BATCH_SPEC_K_HIGH"); v && *v) {
+        const int parsed = std::atoi(v);
+        if (parsed > 0) val = parsed;
+    }
+    // Clamp so 8 * (K + 1) <= 32 => K <= 3
+    return (std::max)(int32_t{0}, (std::min)(val, int32_t{3}));
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+// Adaptive step-level draft count K for batched speculation (0 = disabled).
+inline int32_t compute_adaptive_batch_spec_k(
+    const BatchCapabilities& caps,
+    int32_t n_decode_ops,
+    int32_t prefill_tokens_in_step) noexcept
+{
+    if (!caps.supports_batch_speculation || !optc_batch_spec_enabled()) return 0;
+    if (prefill_tokens_in_step != 0) return 0;
+    const int32_t eff_max_spec_slots = optc_batch_spec_max_slots(caps.batch_spec_max_slots);
+    if (n_decode_ops < 2 || n_decode_ops > eff_max_spec_slots) return 0;
+    if (n_decode_ops <= 4) {
+        return (std::min)(optc_batch_spec_k_low(caps.batch_spec_max_k_low), int32_t{7});
+    }
+    return (std::min)(optc_batch_spec_k_high(caps.batch_spec_max_k_high), int32_t{3});
+}
 
 enum class SchedulerMode : uint8_t {
     IDLE     = 0,
@@ -454,6 +515,9 @@ public:
         telemetry_cache_.max_queue          = cfg_.max_queue_depth;
         telemetry_cache_.kv_pages_total     = cached_caps_.total_kv_pages;
         telemetry_cache_.spec_policy_b      = 1;
+        batch_spec_rounds_.store(0u, std::memory_order_relaxed);
+        batch_spec_drafted_.store(0u, std::memory_order_relaxed);
+        batch_spec_accepted_.store(0u, std::memory_order_relaxed);
     }
 
     // Called from the server's note_prefill telemetry hook on SOLO c=1 requests to mirror
@@ -1057,10 +1121,13 @@ public:
     BatchTelemetrySnapshot telemetry_snapshot() const override {
         std::lock_guard<std::mutex> lk(mu_);
         BatchTelemetrySnapshot snap = telemetry_cache_;
-        snap.batch_mode      = scheduler_mode_name(mode_);
-        snap.queued_requests = static_cast<int>(queue_.size());
-        snap.max_slots       = resolve_effective_max_slots(cached_caps_, cfg_);
-        snap.max_queue       = cfg_.max_queue_depth;
+        snap.batch_mode          = scheduler_mode_name(mode_);
+        snap.queued_requests     = static_cast<int>(queue_.size());
+        snap.max_slots           = resolve_effective_max_slots(cached_caps_, cfg_);
+        snap.max_queue           = cfg_.max_queue_depth;
+        snap.batch_spec_rounds   = batch_spec_rounds_.load(std::memory_order_relaxed);
+        snap.batch_spec_drafted  = batch_spec_drafted_.load(std::memory_order_relaxed);
+        snap.batch_spec_accepted = batch_spec_accepted_.load(std::memory_order_relaxed);
         if (snap.kv_pages_total == 0) {
             snap.kv_pages_total = cached_caps_.total_kv_pages;
         }
@@ -1498,10 +1565,13 @@ private:
         }
 
         std::lock_guard<std::mutex> lk(mu_);
-        active_slots_locked_count_       = slots_->active_count();
-        telemetry_cache_.active_slots    = gpu_active_n;
-        telemetry_cache_.spec_policy_b   = spec_policy_b;
-        telemetry_cache_.slots           = std::move(snap.slots);
+        active_slots_locked_count_           = slots_->active_count();
+        telemetry_cache_.active_slots        = gpu_active_n;
+        telemetry_cache_.spec_policy_b       = spec_policy_b;
+        telemetry_cache_.batch_spec_rounds   = batch_spec_rounds_.load(std::memory_order_relaxed);
+        telemetry_cache_.batch_spec_drafted  = batch_spec_drafted_.load(std::memory_order_relaxed);
+        telemetry_cache_.batch_spec_accepted = batch_spec_accepted_.load(std::memory_order_relaxed);
+        telemetry_cache_.slots               = std::move(snap.slots);
         if (last_step && last_step->ok) {
             telemetry_cache_.kv_pages_used      = (std::max)(last_step->kv_pages_used, leased_pages_sum);
             telemetry_cache_.kv_pages_total     = (last_step->kv_pages_total > 0) ? last_step->kv_pages_total : kv_pages_total_fallback;
@@ -2177,11 +2247,12 @@ private:
         plan.spec_policy_b   = spec_b;
         plan.theta_ref_slots = theta_ref;
 
-        int budget_rem            = (std::max)(1, decode_b_tok);
-        bool any_prefill          = false;
-        const int slot_ctx_limit  = effective_slot_ctx_limit(caps);
-        const int page_tokens     = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
-        bool finished_any_ctx_lim = false;
+        int budget_rem               = (std::max)(1, decode_b_tok);
+        bool any_prefill             = false;
+        int32_t prefill_tokens_step  = 0;
+        const int slot_ctx_limit     = effective_slot_ctx_limit(caps);
+        const int page_tokens        = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
+        bool finished_any_ctx_lim    = false;
 
         // Pass 1: Decode-first packing (all active non-prefilling, non-backpressured slots).
         for (int sid = 0; sid < eff_max; ++sid) {
@@ -2351,6 +2422,7 @@ private:
                 }
                 plan.seq_ops.push_back(op);
                 plan.total_rows    += chunk;
+                prefill_tokens_step += chunk;
                 prefill_budget_rem -= chunk;
                 --rem_pf_slots;
                 if (sl.prefill_cursor < cow_ramp_limit) --rem_ramp_slots;
@@ -2401,7 +2473,40 @@ private:
             return true;
         }
 
-        plan.padded_bucket = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
+        const int32_t n_decode_ops = static_cast<int32_t>(active_decode_slots);
+        const int32_t spec_draft_k = compute_adaptive_batch_spec_k(
+            caps, n_decode_ops, prefill_tokens_step);
+        plan.n_decode_ops = n_decode_ops;
+        plan.spec_draft_k = spec_draft_k;
+        if (spec_draft_k > 0) {
+            plan.padded_bucket = 0;
+            plan.spec_policy_b = spec_draft_k + 1;
+        } else {
+            plan.padded_bucket = (!any_prefill) ? select_batch_graph_bucket(plan.total_rows) : 0;
+            plan.spec_policy_b = 1;
+        }
+        for (auto& op : plan.seq_ops) {
+            if (op.is_prefill || op.slot_id < 0 || op.slot_id >= kMaxBatchSlots) {
+                op.max_emit_tokens = op.emit_logits ? 1 : 0;
+                op.allow_spec      = false;
+                continue;
+            }
+            const auto& sl     = slots_->slots[static_cast<size_t>(op.slot_id)];
+            const auto& ticket = sched_slot_tickets_[static_cast<size_t>(op.slot_id)];
+            int32_t rem_budget = (sl.max_gen > 0)
+                ? (std::max)(int32_t{1}, sl.max_gen - sl.gen_n)
+                : (spec_draft_k + 1);
+            if (slot_ctx_limit > 0) {
+                const int32_t ctx_rem = (std::max)(int32_t{1}, slot_ctx_limit - sl.cur_pos);
+                rem_budget = (std::min)(rem_budget, ctx_rem);
+            }
+            op.max_emit_tokens = (std::min)(int32_t{16}, rem_budget);
+            op.allow_spec = (spec_draft_k > 0) &&
+                            (op.max_emit_tokens >= 2) &&
+                            !is_ticket_cancelled(ticket) &&
+                            !is_ticket_stop_matched(ticket);
+        }
+        const int step_spec_policy_b = plan.spec_policy_b;
 
         // 5. Execute the batched step on the runner (NEVER call `on_piece` on this GPU scheduler thread!).
         BatchStepResult res;
@@ -2441,8 +2546,19 @@ private:
                     wake_slot_worker(op.slot_id, false);
                 }
             }
-            refresh_batch_telemetry(&res, spec_b, caps.total_kv_pages);
+            refresh_batch_telemetry(&res, step_spec_policy_b, caps.total_kv_pages);
             return true;
+        }
+
+        // Accumulate batched speculation telemetry counters.
+        if (res.spec_rounds > 0) {
+            batch_spec_rounds_.fetch_add(static_cast<uint64_t>(res.spec_rounds), std::memory_order_relaxed);
+        }
+        if (res.spec_drafted > 0) {
+            batch_spec_drafted_.fetch_add(static_cast<uint64_t>(res.spec_drafted), std::memory_order_relaxed);
+        }
+        if (res.spec_accepted > 0) {
+            batch_spec_accepted_.fetch_add(static_cast<uint64_t>(res.spec_accepted), std::memory_order_relaxed);
         }
 
         // Advance prefill cursors for all prefill seq_ops.
@@ -2513,9 +2629,27 @@ private:
                 sl.last_tok_us = step_end_us;
             }
 
-            bool finished_slot = false;
-            bool finished_eos  = false;
+            bool finished_slot      = false;
+            bool finished_eos       = false;
+            bool finished_cancelled = false;
+            bool pushed_terminal    = false;
             for (int i = 0; i < n_emit; ++i) {
+                const auto& ticket = sched_slot_tickets_[static_cast<size_t>(out.slot_id)];
+                if (ticket && is_ticket_cancelled(ticket)) {
+                    finished_cancelled = true;
+                    break;
+                }
+                if (ticket && is_ticket_stop_matched(ticket)) {
+                    finished_slot = true;
+                    break;
+                }
+                if (sl.max_gen > 0 && sl.gen_n >= sl.max_gen) {
+                    push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);
+                    pushed_terminal = true;
+                    finished_slot   = true;
+                    break;
+                }
+
                 const int32_t tok = out.emitted_tokens[i];
                 const bool is_eos = (out.hit_eos && i == (n_emit - 1)) || runner->is_eos_token_id(tok);
                 sl.gen_n += 1;
@@ -2531,10 +2665,39 @@ private:
                 }
                 push_or_overflow(sl, rt, TokenRingEntry{tok, flags, {0, 0, 0}}, step_end_us);
                 if (is_last) {
-                    finished_slot = true;
-                    finished_eos  = is_eos;
+                    pushed_terminal = true;
+                    finished_slot   = true;
+                    finished_eos    = is_eos;
                     break;
                 }
+            }
+
+            if (finished_cancelled) {
+                release_runner_slot_if_admitted(runner, out.slot_id);
+                auto done_ticket = st_ticket;
+                clear_slot_live_ticket(out.slot_id);
+                if (done_ticket) {
+                    done_ticket->force_cancelled.store(true, std::memory_order_release);
+                    {
+                        std::lock_guard<std::mutex> tlk(done_ticket->ticket_mu);
+                        if (done_ticket->outcome.reject == IngressRejectKind::kNone) {
+                            done_ticket->outcome = make_reject(
+                                IngressRejectKind::kCancelled499, 499, "cancelled",
+                                "Client disconnected during batched generation", 0);
+                            done_ticket->outcome.stats.prompt_tokens     = sl.prompt_n;
+                            done_ticket->outcome.stats.completion_tokens = sl.gen_n;
+                            done_ticket->outcome.stats.cache_n           = sl.cache_n;
+                            done_ticket->outcome.stats.finish_reason     = "cancelled";
+                        }
+                        done_ticket->batch_done = true;
+                    }
+                    done_ticket->ticket_cv.notify_all();
+                }
+                sl.pages_leased   = 0;
+                rt.gpu_active     = false;
+                rt.finish_pending = false;
+                detach_ring_reader_and_reset_slot(out.slot_id);
+                continue;
             }
 
             if (!finished_slot && out.hit_eos) {
@@ -2542,11 +2705,14 @@ private:
                     sl, rt,
                     TokenRingEntry{-1, static_cast<uint8_t>(kTokFlagEos | kTokFlagFinish), {0, 0, 0}},
                     step_end_us);
-                finished_slot = true;
-                finished_eos  = true;
+                pushed_terminal = true;
+                finished_slot   = true;
+                finished_eos    = true;
             }
+            (void)pushed_terminal;
 
             // Track decode KV lease growth across page boundaries (`page_tokens`, e.g. 512).
+            // P0-6: incorporate `out.pages_allocated` so speculative lookahead pages are never undercounted.
             // Never silently overcommit `caps.total_kv_pages`; if full, finish the newest decoding
             // slot gracefully with `finish_reason = "length"` to free headroom.
             if (!sl.is_prefilling && sl.gen_n > 0) {
@@ -2556,10 +2722,14 @@ private:
                 }
             }
             if (!finished_slot) {
-                const int page_tokens  = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
-                const int needed_pages = (sl.cur_pos + page_tokens) / page_tokens;
-                if (needed_pages > sl.pages_leased) {
-                    const int delta = needed_pages - sl.pages_leased;
+                const int page_tokens    = (caps.kv_page_tokens > 0) ? caps.kv_page_tokens : kKvPageTokens;
+                const int needed_pages   = (sl.cur_pos + page_tokens) / page_tokens;
+                const int eff_needed     = (std::max)(needed_pages, static_cast<int>(out.pages_allocated));
+                const int clamped_needed = (caps.total_kv_pages > 0)
+                    ? (std::min)(eff_needed, caps.total_kv_pages)
+                    : eff_needed;
+                if (clamped_needed > sl.pages_leased) {
+                    const int delta = clamped_needed - sl.pages_leased;
                     int cur_gpu_active = 0;
                     for (int sidx = 0; sidx < kMaxBatchSlots; ++sidx) {
                         if (slots_->slots[static_cast<size_t>(sidx)].occupied &&
@@ -2571,7 +2741,7 @@ private:
                     const int eff_kv_pages = effective_kv_pages_for_slots(caps, cur_gpu_active, cur_slab_bytes);
                     if (caps.total_kv_pages <= 0 ||
                         (sum_active_leased_pages() + delta) <= eff_kv_pages) {
-                        sl.pages_leased += delta;
+                        sl.pages_leased = (std::max)(sl.pages_leased, clamped_needed);
                     } else {
                         // Pool is full: find the newest active decoding slot and finish it gracefully.
                         int victim_sid      = -1;
@@ -2601,7 +2771,7 @@ private:
                             const int post_eff_pages = effective_kv_pages_for_slots(
                                 caps, (std::max)(1, cur_gpu_active - 1), post_slab_bytes);
                             if ((sum_active_leased_pages() + delta) <= post_eff_pages) {
-                                sl.pages_leased += delta;
+                                sl.pages_leased = (std::max)(sl.pages_leased, clamped_needed);
                             } else {
                                 push_or_overflow(sl, rt, TokenRingEntry{-1, kTokFlagFinish, {0, 0, 0}}, step_end_us);
                                 finished_slot = true;
@@ -2647,7 +2817,7 @@ private:
             }
         }
 
-        refresh_batch_telemetry(&res, spec_b, caps.total_kv_pages);
+        refresh_batch_telemetry(&res, step_spec_policy_b, caps.total_kv_pages);
         return true;
     }
 
@@ -2804,6 +2974,9 @@ private:
     std::atomic<int>                                solo_gen_tokens_{0};
     std::atomic<int>                                solo_live_prompt_n_{0};
     std::atomic<int>                                solo_live_cache_n_{0};
+    std::atomic<uint64_t>                           batch_spec_rounds_{0};
+    std::atomic<uint64_t>                           batch_spec_drafted_{0};
+    std::atomic<uint64_t>                           batch_spec_accepted_{0};
 
     uint64_t                                        step_counter_              = 0;
     int                                             prefill_rr_cursor_         = 0;
