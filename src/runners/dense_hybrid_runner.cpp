@@ -10308,10 +10308,12 @@ private:
             }
         }
 
+        const int32_t active_k_ov =
+            (valid_ops <= 4) ? optc_batch_spec_k_low_override() : optc_batch_spec_k_high_override();
         const bool allow_m4_verify =
             optc_muse_spec_allow_m4() ||
-            (optc_batch_spec_k_low_override() > 0) ||
-            (optc_batch_spec_k_high_override() > 1);
+            ((active_k_ov > 0) && (n_draft_capable > 0) &&
+             ((valid_ops + n_draft_capable * active_k_ov) > 16));
         const bool clamp_t16 = !allow_m4_verify;
         int32_t k_cap = plan.spec_draft_k;
         if (clamp_t16 && n_draft_capable > 0) {

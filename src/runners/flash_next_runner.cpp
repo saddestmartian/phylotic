@@ -8939,6 +8939,25 @@ private:
                     sl.num_qsa_pages += delta;
                     bt_dirty[static_cast<size_t>(sid)] = true;
                 }
+                const int32_t lp0 = op.start_pos / kKvPageTokens;
+                if (lp0 < sl.registered_blocks) {
+                    const auto bt_before = qsa_kv_pool_.slot_block_table_copy(sid);
+                    const int32_t old_pid = (static_cast<size_t>(lp0) < bt_before.size())
+                        ? bt_before[static_cast<size_t>(lp0)] : -1;
+                    if (old_pid >= 0 && qsa_kv_pool_.page_refcount(old_pid) > 1 &&
+                        !ensure_kv_commit_headroom_locked(1, /*allow_evict_draft=*/true)) {
+                        sync_dirty_bts();
+                        return false;
+                    }
+                    const int32_t wp = qsa_kv_pool_.ensure_writable_page(sid, lp0, st_main_, sl.lease_id);
+                    if (wp < 0) {
+                        sync_dirty_bts();
+                        return false;
+                    }
+                    if (wp != old_pid) {
+                        bt_dirty[static_cast<size_t>(sid)] = true;
+                    }
+                }
             }
         }
 

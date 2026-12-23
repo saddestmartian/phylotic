@@ -54,6 +54,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -207,7 +208,16 @@ static SockFd connect_loopback(int port, int timeout_ms = 60000) {
 static bool send_all(SockFd fd, const std::string& data) {
     size_t sent = 0;
     while (sent < data.size()) {
-        int n = static_cast<int>(send(fd, data.data() + sent, static_cast<int>(data.size() - sent), 0));
+#ifdef _WIN32
+        const int n = static_cast<int>(send(fd, data.data() + sent, static_cast<int>(data.size() - sent), 0));
+#else
+#ifdef MSG_NOSIGNAL
+        const int send_flags = MSG_NOSIGNAL;
+#else
+        const int send_flags = 0;
+#endif
+        const ssize_t n = send(fd, data.data() + sent, data.size() - sent, send_flags);
+#endif
         if (n <= 0) return false;
         sent += static_cast<size_t>(n);
     }
@@ -1766,6 +1776,9 @@ static void run_family_http_e2e(
 
 int main(int argc, char** argv) {
   try {
+#ifndef _WIN32
+    ::signal(SIGPIPE, SIG_IGN);
+#endif
     WsaInit wsa;
     std::string server_exe;
     std::string python_exe = "python";
