@@ -9,6 +9,7 @@
 #include "dense_hybrid_launchers.hpp"
 #include "optc/paged_kv_pool.hpp"
 #include "dense_hybrid_batch_attn.cuh"
+#include "dflash2_batch_drafter.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -16,6 +17,7 @@
 namespace optc::dense_launch {
 
 namespace kb = ::optc::kernels::dense_batch;
+namespace kd = ::optc::kernels;
 
 // ============================================================================
 // Compile-Time ABI & Layout Parity Checks
@@ -98,6 +100,25 @@ static_assert(offsetof(SampleParamsDevice, min_p)             == offsetof(kb::Sa
 static_assert(offsetof(SampleParamsDevice, seed)              == offsetof(kb::SampleParamsDevice, seed));
 static_assert(offsetof(SampleParamsDevice, presence_penalty)  == offsetof(kb::SampleParamsDevice, presence_penalty));
 static_assert(offsetof(SampleParamsDevice, frequency_penalty) == offsetof(kb::SampleParamsDevice, frequency_penalty));
+
+// Exact ABI parity: `optc::dense_launch::DFlash2BatchIngestDesc` <-> `optc::kernels::DFlash2BatchIngestDesc`
+static_assert(kDFlash2BatchMaxSlots   == kd::kDFlash2BatchMaxSlots);
+static_assert(kDFlash2BatchMaxLayers  == kd::kDFlash2BatchMaxLayers);
+static_assert(kDFlash2BatchMaxTokens  == kd::kDFlash2BatchMaxTokens);
+static_assert(kDFlash2BatchSwaSplits  == kd::kDFlash2BatchSwaSplits);
+static_assert(kDFlash2BatchTopKBlocks == kd::kDFlash2BatchTopKBlocks);
+static_assert(std::is_standard_layout_v<DFlash2BatchIngestDesc>);
+static_assert(std::is_standard_layout_v<kd::DFlash2BatchIngestDesc>);
+static_assert(sizeof(DFlash2BatchIngestDesc)  == sizeof(kd::DFlash2BatchIngestDesc));
+static_assert(alignof(DFlash2BatchIngestDesc) == alignof(kd::DFlash2BatchIngestDesc));
+static_assert(offsetof(DFlash2BatchIngestDesc, n_layers)         == offsetof(kd::DFlash2BatchIngestDesc, n_layers));
+static_assert(offsetof(DFlash2BatchIngestDesc, Hkv)              == offsetof(kd::DFlash2BatchIngestDesc, Hkv));
+static_assert(offsetof(DFlash2BatchIngestDesc, uniform_ring_cap) == offsetof(kd::DFlash2BatchIngestDesc, uniform_ring_cap));
+static_assert(offsetof(DFlash2BatchIngestDesc, rope_theta)       == offsetof(kd::DFlash2BatchIngestDesc, rope_theta));
+static_assert(offsetof(DFlash2BatchIngestDesc, eps)              == offsetof(kd::DFlash2BatchIngestDesc, eps));
+static_assert(offsetof(DFlash2BatchIngestDesc, k_norm_w)         == offsetof(kd::DFlash2BatchIngestDesc, k_norm_w));
+static_assert(offsetof(DFlash2BatchIngestDesc, ring_caps)        == offsetof(kd::DFlash2BatchIngestDesc, ring_caps));
+static_assert(offsetof(DFlash2BatchIngestDesc, apply_rope)       == offsetof(kd::DFlash2BatchIngestDesc, apply_rope));
 
 namespace {
 
@@ -309,6 +330,193 @@ void launch_dense_copy_solo_global_to_paged(
 
 size_t dense_batch_swa_decode_scratch_bytes(int max_slots, int Hq, int max_splits) noexcept {
     return kb::dense_batch_swa_decode_scratch_bytes(max_slots, Hq, max_splits);
+}
+
+// ============================================================================
+// Group D Launcher Implementations (PR #39 Batched DFlash-2, Muse `K=2, RoPE=true, Top-16`)
+// ============================================================================
+
+void launch_dflash2_batch_pack_draft_inputs(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_start_pos,
+    const int32_t* seq_row_start,
+    int32_t*       out_tok_ids,
+    int32_t*       out_abs_pos,
+    int n_seqs, int T_draft, int32_t mask_token_id,
+    cudaStream_t stream,
+    int32_t* out_row_seq,
+    int32_t* out_row_local
+) {
+    kd::launch_dflash2_batch_pack_draft_inputs(
+        seq_anchor_tok, seq_start_pos, seq_row_start, out_tok_ids, out_abs_pos,
+        n_seqs, T_draft, mask_token_id, stream, out_row_seq, out_row_local);
+}
+
+void launch_dflash2_batch_embed_norm0(
+    const __nv_bfloat16* W_embed,
+    const float*         norm0_w,
+    const int32_t*       tok_ids,
+    __nv_bfloat16*       H_out,
+    __nv_bfloat16*       X_norm_out,
+    int T_draft, int H, int V, float eps,
+    cudaStream_t stream
+) {
+    kd::launch_dflash2_batch_embed_norm0(
+        W_embed, norm0_w, tok_ids, H_out, X_norm_out, T_draft, H, V, eps, stream);
+}
+
+void launch_dflash2_batch_ingest_ctx_kv_varlen(
+    const __nv_bfloat16*          KV_ctx_all,
+    const DFlash2BatchIngestDesc& desc,
+    void* const*                  d_slot_kv_ptrs,
+    const int32_t*                seq_slot_id,
+    const int32_t*                seq_row_start,
+    const int32_t*                seq_start_pos,
+    int n_seqs, int T_acc,
+    cudaStream_t stream
+) {
+    kd::DFlash2BatchIngestDesc kd_desc{};
+    kd_desc.n_layers         = desc.n_layers;
+    kd_desc.Hkv              = desc.Hkv;
+    kd_desc.uniform_ring_cap = desc.uniform_ring_cap;
+    kd_desc.rope_theta       = desc.rope_theta;
+    kd_desc.eps              = desc.eps;
+    for (int i = 0; i < kDFlash2BatchMaxLayers; ++i) {
+        kd_desc.k_norm_w[i]   = desc.k_norm_w[i];
+        kd_desc.ring_caps[i]  = desc.ring_caps[i];
+        kd_desc.apply_rope[i] = desc.apply_rope[i];
+    }
+    kd::launch_dflash2_batch_ingest_ctx_kv_varlen(
+        KV_ctx_all, kd_desc, d_slot_kv_ptrs, seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_acc, stream);
+}
+
+void launch_dflash2_batch_dyn_conv_varlen(
+    const __nv_bfloat16* X,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       Y,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, int k_conv,
+    cudaStream_t stream
+) {
+    (void)k_conv; // Muse DFlash-2 strictly uses `K_CONV = 2` (validated by `parse_dflash2_config`).
+    kd::launch_dflash2_batch_dyn_conv_varlen_t<2>(
+        X, base_kernel, delta, Y, seq_row_start, n_seqs, T_draft, H, conv_group_size, side, stream);
+}
+
+void launch_dflash2_batch_qkv_prep_block(
+    const __nv_bfloat16* QKV_block,
+    const float*         q_norm_w,
+    const float*         k_norm_w,
+    const int32_t*       row_abs_pos,
+    __nv_bfloat16*       Q_out,
+    __nv_bfloat16*       K_out,
+    __nv_bfloat16*       V_out,
+    int T_draft, int Hq, int Hkv, float rope_theta, float eps,
+    bool apply_rope,
+    cudaStream_t stream
+) {
+    (void)apply_rope; // Muse DFlash-2 strictly uses `APPLY_ROPE = true`.
+    kd::launch_dflash2_batch_qkv_prep_block_t<true>(
+        QKV_block, q_norm_w, k_norm_w, row_abs_pos, Q_out, K_out, V_out,
+        T_draft, Hq, Hkv, rope_theta, eps, stream);
+}
+
+void launch_dflash2_batch_swa_attn_varlen(
+    const __nv_bfloat16* Q_block,
+    void* const*         d_slot_kv_ptrs,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    __nv_bfloat16*       Out,
+    const int32_t*       seq_slot_id,
+    const int32_t*       seq_row_start,
+    const int32_t*       seq_start_pos,
+    int n_seqs, int T_draft, int max_b_per_seq,
+    int Hq, int Hkv, int swa_window, int ring_cap,
+    size_t layer_kv_elem_off,
+    bool apply_rope,
+    cudaStream_t stream,
+    const int32_t* seq_kv_pos_base,
+    float* part_m,
+    float* part_l,
+    float* part_o,
+    int max_splits
+) {
+    (void)apply_rope; // Muse DFlash-2 strictly uses `APPLY_ROPE = true`.
+    kd::launch_dflash2_batch_swa_attn_varlen_t<true>(
+        Q_block, d_slot_kv_ptrs, K_block, V_block, Out,
+        seq_slot_id, seq_row_start, seq_start_pos,
+        n_seqs, T_draft, max_b_per_seq, Hq, Hkv, swa_window, ring_cap, layer_kv_elem_off,
+        stream, seq_kv_pos_base, part_m, part_l, part_o, max_splits);
+}
+
+void launch_dflash2_batch_conv_res_norm_bf16(
+    const __nv_bfloat16* X_in,
+    const __nv_bfloat16* base_kernel,
+    const __nv_bfloat16* delta,
+    __nv_bfloat16*       H_res,
+    const float*         norm_w,
+    __nv_bfloat16*       X_norm_out,
+    const int32_t*       seq_row_start,
+    int n_seqs, int T_draft, int H, int conv_group_size, int side, float eps, int k_conv,
+    bool compact_skip_anchors,
+    cudaStream_t stream
+) {
+    (void)k_conv; // Muse DFlash-2 strictly uses `K_CONV = 2`.
+    kd::launch_dflash2_batch_conv_res_norm_bf16_t<2>(
+        X_in, base_kernel, delta, H_res, norm_w, X_norm_out,
+        seq_row_start, n_seqs, T_draft, H, conv_group_size, side, eps, compact_skip_anchors, stream);
+}
+
+void launch_dflash2_batch_selector_topk(
+    const float*         U_logits,
+    float*               blk_val_scratch,
+    int32_t*             blk_idx_scratch,
+    float*               cand_unary,
+    int32_t*             cand_ids,
+    int T_scored, int K_sel, int V,
+    cudaStream_t stream,
+    const int32_t* vocab_ids,
+    const __nv_bfloat16* succ_cb_prefetch,
+    int R_prefetch
+) {
+    kd::launch_dflash2_batch_selector_topk_t<16>(
+        U_logits, blk_val_scratch, blk_idx_scratch, cand_unary, cand_ids,
+        T_scored, K_sel, V, stream, vocab_ids, succ_cb_prefetch, R_prefetch);
+}
+
+void launch_dflash2_batch_selector_walk(
+    const int32_t*       seq_anchor_tok,
+    const int32_t*       seq_row_start,
+    const int32_t*       cand_ids,
+    const float*         cand_unary,
+    const __nv_bfloat16* Z_proj,
+    const __nv_bfloat16* pred_cb,
+    const __nv_bfloat16* succ_cb,
+    int32_t*             out_verify_toks,
+    int n_seqs, int K_sel, int R, int V_global,
+    bool scored_is_compacted,
+    cudaStream_t stream
+) {
+    kd::launch_dflash2_batch_selector_walk_t<16>(
+        seq_anchor_tok, seq_row_start, cand_ids, cand_unary, Z_proj, pred_cb, succ_cb,
+        out_verify_toks, n_seqs, K_sel, R, V_global, scored_is_compacted, stream);
+}
+
+void launch_dflash2_batch_extract_draft_tokens(
+    const int32_t* seq_anchor_tok,
+    const int32_t* seq_row_start,
+    const int32_t* draft_toks_in,
+    int32_t*       out_verify_tok,
+    int n_seqs, int T_verify,
+    bool input_is_compacted,
+    const int32_t* vocab_ids,
+    cudaStream_t stream
+) {
+    kd::launch_dflash2_batch_extract_draft_tokens(
+        seq_anchor_tok, seq_row_start, draft_toks_in, out_verify_tok,
+        n_seqs, T_verify, input_is_compacted, vocab_ids, stream);
 }
 
 } // namespace optc::dense_launch
