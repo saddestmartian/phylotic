@@ -850,6 +850,44 @@ if(PHYLOTIC_BUILD_TESTS)
         )
     endif()
 
+    if(_scope_core AND _scope_qwen4 AND _scope_muse AND _scope_nano AND _scope_flash_next)
+        phylotic_add_cuda_test(test_batch_spec_l1 tests/test_batch_spec_l1.cu inner "core;qwen4;muse;nano;flash_next")
+        target_sources(test_batch_spec_l1 PRIVATE
+            src/runners/qwen4_batch_kernels.cu
+            src/runners/nemochonk_batch_kernels.cu
+            src/runners/flash_next_batch_kernels.cu
+        )
+    endif()
+
+    if(PHYLOTIC_ENABLE_QWEN4 AND PHYLOTIC_ENABLE_MUSE AND PHYLOTIC_ENABLE_NANO AND PHYLOTIC_ENABLE_FLASH_NEXT
+       AND _scope_core AND _scope_qwen4 AND _scope_muse AND _scope_nano AND _scope_flash_next)
+        add_executable(test_batch_spec_l2 tests/test_batch_spec_l2.cpp)
+        target_include_directories(test_batch_spec_l2 PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_batch_spec_l2 PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_batch_spec_l2 PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_batch_spec_l2
+            COMMAND $<TARGET_FILE:test_batch_spec_l2>
+                --server $<TARGET_FILE:phylotic-server>
+                --python "${Python3_EXECUTABLE}"
+                --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                --tmp-dir "${CMAKE_BINARY_DIR}/test_tmp/batch_spec_l2"
+        )
+        set_tests_properties(test_batch_spec_l2 PROPERTIES
+            LABELS "inner;core;qwen4;muse;nano;flash_next;gpu"
+            RUN_SERIAL TRUE
+            ENVIRONMENT_MODIFICATION "OPTC_USE_GDN_AB_T1_Y1=unset:"
+        )
+        list(APPEND _phylotic_inner_build_targets test_batch_spec_l2)
+    endif()
+
     # Fast inner-loop build target: builds phylotic-server + inner test executables only
     add_custom_target(phylotic-inner DEPENDS ${_phylotic_inner_build_targets})
 endif()
