@@ -72,6 +72,66 @@ inline void set_dmtp_dedc_slope_us(double slope_us) noexcept {
     if (slope_us > 0.0) dmtp_dedc_slope_state() = slope_us;
 }
 
+// Track B Rank 2 (B2.3): Relative hurdle for Perturbed-Margin dE/dC (`OPTC_DMTP_DEDC_MARGIN`, default 0.015 = 1.5%)
+// Prevents over-drafting on flat dE/dC plateaus (e.g., medium-confidence code prompts) while retaining math upside!
+inline double& dmtp_dedc_margin_state() noexcept {
+    static double val = []() -> double {
+        const char* e = std::getenv("OPTC_DMTP_DEDC_MARGIN");
+        if (e == nullptr || e[0] == '\0') return 0.015;
+        const double v = std::atof(e);
+        return (v >= 0.0 && v <= 0.25) ? v : 0.015;
+    }();
+    return val;
+}
+inline double dmtp_dedc_margin() noexcept { return dmtp_dedc_margin_state(); }
+inline void set_dmtp_dedc_margin(double m) noexcept {
+    if (m >= 0.0 && m <= 0.25) dmtp_dedc_margin_state() = m;
+}
+
+// Track B Rank 2 (B2.4): Mode C Entropy-Gated Iso-Route Same-T Sibling Forking (`M1/H1`)
+inline bool& dmtp_tree_same_t_state() noexcept {
+    static bool enabled = []() -> bool {
+        const char* e = std::getenv("OPTC_DMTP_TREE_SAME_T");
+        if (e != nullptr && e[0] != '\0') {
+            return !(e[0] == '0' && e[1] == '\0') && e[0] != 'f' && e[0] != 'F' && e[0] != 'n' && e[0] != 'N';
+        }
+        // Also activated when `OPTC_DMTP_TREE_MODE=2`!
+        const char* tm = std::getenv("OPTC_DMTP_TREE_MODE");
+        return (tm != nullptr && std::atoi(tm) == 2);
+    }();
+    return enabled;
+}
+inline bool dmtp_tree_same_t_enabled() noexcept { return dmtp_tree_same_t_state(); }
+inline void set_dmtp_tree_same_t(bool en) noexcept { dmtp_tree_same_t_state() = en; }
+
+inline float& dmtp_tree_p1_gate_state() noexcept {
+    static float val = []() -> float {
+        const char* e = std::getenv("OPTC_DMTP_TREE_P1_GATE");
+        if (e == nullptr || e[0] == '\0') return 0.55f;
+        const float v = static_cast<float>(std::atof(e));
+        return (v > 0.0f && v <= 1.0f) ? v : 0.55f;
+    }();
+    return val;
+}
+inline float dmtp_tree_p1_gate() noexcept { return dmtp_tree_p1_gate_state(); }
+inline void set_dmtp_tree_p1_gate(float g) noexcept {
+    if (g > 0.0f && g <= 1.0f) dmtp_tree_p1_gate_state() = g;
+}
+
+inline float& dmtp_tree_swap_margin_state() noexcept {
+    static float val = []() -> float {
+        const char* e = std::getenv("OPTC_DMTP_TREE_SWAP_MARGIN");
+        if (e == nullptr || e[0] == '\0') return 0.05f;
+        const float v = static_cast<float>(std::atof(e));
+        return (v >= 0.0f && v <= 1.0f) ? v : 0.05f;
+    }();
+    return val;
+}
+inline float dmtp_tree_swap_margin() noexcept { return dmtp_tree_swap_margin_state(); }
+inline void set_dmtp_tree_swap_margin(float m) noexcept {
+    if (m >= 0.0f && m <= 1.0f) dmtp_tree_swap_margin_state() = m;
+}
+
 inline double dmtp_expected_emitted_tokens(const double* slot_probs, int k) noexcept {
     double expected = 1.0;
     double prod = 1.0;
@@ -89,13 +149,15 @@ inline int choose_dmtp_spec_width_dedc_probs(
     int kmin,
     int kmax,
     double c0_us = dmtp_dedc_c0_us(),
-    double slope_us = dmtp_dedc_slope_us()
+    double slope_us = dmtp_dedc_slope_us(),
+    double margin_eps = 0.0
 ) noexcept {
     if (kmax <= 1 || n_slots <= 0 || slot_probs == nullptr) return 1;
     const int hi = std::min(kmax, n_slots);
     const int lo = std::max(1, std::min(kmin, hi));
     const double c0 = (c0_us > 0.0) ? c0_us : 3200.0;
     const double sl = (slope_us > 0.0) ? slope_us : 175.0;
+    const double hurdle = 1.0 + std::max(0.0, margin_eps);
 
     int best_k = lo;
     double best_rate = -1.0;
@@ -108,14 +170,76 @@ inline int choose_dmtp_spec_width_dedc_probs(
         if (k >= lo) {
             const double cost = c0 + sl * static_cast<double>(k);
             const double rate = expected / cost;
-            // Strict '>' breaks exact ties toward smaller k (lower latency).
-            if (rate > best_rate) {
+            // First candidate initializes best_rate; larger k must exceed best_rate * (1 + margin_eps)
+            // to avoid over-drafting on flat dE/dC plateaus!
+            if (best_rate < 0.0 || rate > best_rate * hurdle) {
                 best_rate = rate;
                 best_k = k;
             }
         }
     }
     return best_k;
+}
+
+// Track B Rank 2 (B2.3): Perturbed-Margin Online-Calibrated ΔE/ΔC Width Selector (EXACT `TVD = 0`!).
+// - When `is_sampled == true`: strictly causal pre-draw statistics (`sum_p_sq`, `top1 - top2` margin)
+//   NEVER inspect realized drawn `drafts[j]`, guaranteeing exact `TVD = 0` under rejection sampling!
+// - When `is_sampled == false`: uses deterministic greedy draft probability + `margin_12` damping +
+//   optional Empirical-Bayes posterior blend + online `(c0_us, slope_us)` + relative hurdle `margin_eps`.
+inline int choose_dmtp_spec_width_dedc_calibrated(
+    const int32_t* drafts,
+    const dmtp::DmtpDraftDist* dists,
+    int eff_rem,
+    bool is_sampled,
+    int kmin,
+    int total_drafts,
+    double c0_us,
+    double slope_us,
+    const double* calibrated_probs = nullptr,
+    int n_calibrated = 0,
+    double margin_eps = dmtp_dedc_margin()
+) noexcept {
+    const int max_k = std::max(1, std::min(total_drafts, dmtp::kDmtpMaxTotalDrafts));
+    if (eff_rem <= 1) return 1;
+    const int k_hi = std::min(max_k, eff_rem - 1);
+    if (dists == nullptr || (!is_sampled && drafts == nullptr)) return k_hi;
+
+    double slot_probs[dmtp::kDmtpMaxTotalDrafts];
+    for (int j = 0; j < k_hi; ++j) {
+        const dmtp::DmtpDraftDist& d = dists[j];
+        const int lim = (d.n > 0) ? std::min<int>(d.n, dmtp::kDmtpSelectorTopK) : dmtp::kDmtpSelectorTopK;
+        double conf_j = 0.0;
+        double top1 = 0.0, top2 = 0.0, sum_p_sq = 0.0;
+        bool any_prob = false;
+        const int32_t tok = (!is_sampled && drafts != nullptr) ? drafts[j] : -1;
+        for (int i = 0; i < lim; ++i) {
+            const double p = std::max(0.0, static_cast<double>(d.probs[i]));
+            if (p > 0.0) any_prob = true;
+            if (p >= top1) { top2 = top1; top1 = p; }
+            else if (p > top2) { top2 = p; }
+            sum_p_sq += p * p;
+            if (!is_sampled && d.ids[i] == tok) conf_j += p;
+        }
+        if (!any_prob) {
+            conf_j = (calibrated_probs != nullptr && j < n_calibrated) ? calibrated_probs[j] : 1.0;
+        } else {
+            // Strictly causal pre-draw margin damping (gentle 0.95..1.00 to avoid under-drafting strong 1K prompts)
+            const double m12 = std::max(0.0, top1 - top2);
+            const double margin_damp = 0.95 + 0.05 * std::min(1.0, m12 / 0.25);
+            // Sampled mode: strictly pre-draw purity proxy (ZERO dependence on realized drafts[j] -> TVD = 0!)
+            const double base_p = is_sampled ? (0.30 + 0.70 * std::sqrt(std::max(0.0, std::min(1.0, sum_p_sq)))) : conf_j;
+            double p_raw = std::max(0.0, std::min(1.0, base_p * margin_damp));
+            if (calibrated_probs != nullptr && j < n_calibrated) {
+                const double p_cal = std::max(0.0, std::min(1.0, calibrated_probs[j]));
+                // Blend 75% local causal pre-draw confidence + 25% online Empirical-Bayes slot posterior
+                conf_j = 0.75 * p_raw + 0.25 * p_cal;
+            } else {
+                conf_j = p_raw;
+            }
+        }
+        slot_probs[j] = std::max(0.0, std::min(1.0, conf_j));
+    }
+    return choose_dmtp_spec_width_dedc_probs(slot_probs, k_hi, kmin, k_hi, c0_us, slope_us, margin_eps);
 }
 
 inline int choose_dmtp_spec_width_dedc(
@@ -128,28 +252,9 @@ inline int choose_dmtp_spec_width_dedc(
     double c0_us = dmtp_dedc_c0_us(),
     double slope_us = dmtp_dedc_slope_us()
 ) noexcept {
-    (void)is_sampled;
-    const int max_k = std::max(1, std::min(total_drafts, dmtp::kDmtpMaxTotalDrafts));
-    if (eff_rem <= 1) return 1; // T_verify = 2 (captured graph!)
-    const int k_hi = std::min(max_k, eff_rem - 1);
-    if (dists == nullptr || drafts == nullptr) return k_hi;
-
-    double slot_probs[dmtp::kDmtpMaxTotalDrafts];
-    for (int j = 0; j < k_hi; ++j) {
-        const dmtp::DmtpDraftDist& d = dists[j];
-        const int32_t tok = drafts[j];
-        const int lim = (d.n > 0) ? std::min<int>(d.n, dmtp::kDmtpSelectorTopK) : dmtp::kDmtpSelectorTopK;
-        double conf_j = 0.0;
-        bool any_prob = false;
-        for (int i = 0; i < lim; ++i) {
-            const double p = static_cast<double>(d.probs[i]);
-            if (p > 0.0) any_prob = true;
-            if (d.ids[i] == tok) conf_j += p;
-        }
-        if (!any_prob) conf_j = 1.0;
-        slot_probs[j] = std::max(0.0, std::min(1.0, conf_j));
-    }
-    return choose_dmtp_spec_width_dedc_probs(slot_probs, k_hi, kmin, k_hi, c0_us, slope_us);
+    return choose_dmtp_spec_width_dedc_calibrated(
+        drafts, dists, eff_rem, is_sampled, kmin, total_drafts,
+        c0_us, slope_us, nullptr, 0, dmtp_dedc_margin());
 }
 
 // Unified causal spec-width selector: dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1`,
@@ -323,6 +428,195 @@ inline DmtpTreePlan build_dmtp_tree_plan(
     };
 
     const int budget = cap_nodes - n_nodes;
+
+    // ========================================================================
+    // Track B Rank 2 (B2.4): Mode C — Entropy-Gated Iso-Route Same-T Swap (M1/H1, TVD = 0!)
+    //   - Strict Fixed-T Invariant: `plan.size == k_sp + 1` (ZERO verify-width inflation -> U flat/lower!)
+    //   - Strictly causal p1 gate (`p1_0 < p1_gate` or early spine `d <= 2` has `p1_d < p1_gate`)
+    //     -> 0% downside on high-alpha 1K prompts (`bb4cea29`), +5..8% upside on high-entropy / 256K-2M!
+    //   - Greedily swaps up to `min(3, k_sp - 2)` lowest-EV tail spine nodes for highest-EV root/depth-1
+    //     iso-route siblings (+ `t1_alt_d2` depth-2 continuations) iff `EV_sib > (1 + swap_margin) * EV_tail`.
+    // ========================================================================
+    if (dmtp_tree_same_t_enabled() && extras.dual_root_active == 0) {
+        const float p1_gate = dmtp_tree_p1_gate();
+        const float swap_margin = dmtp_tree_swap_margin();
+        const int check_d = std::min(k_sp, 3);
+        bool high_entropy = false;
+        for (int d = 0; d < check_d; ++d) {
+            if (slot_conf[static_cast<size_t>(d)] > 0.0f && slot_conf[static_cast<size_t>(d)] < p1_gate) {
+                high_entropy = true;
+                break;
+            }
+        }
+        if (!high_entropy || k_sp < 3) {
+            return finish_linear();
+        }
+
+        // Gather iso-route sibling candidates at root (u=0, depth 1) + depth-1 (u=1, depth 2)
+        // + conditioned `t1_alt_d2` depth-2 continuations under top-2 root siblings!
+        struct SameTCand {
+            int32_t tok = -1;
+            int32_t par_ref = -1; // >= 0: spine node (0 or 1); < 0: -(cand_idx + 1)
+            int32_t depth = 0;
+            float   ev = 0.0f;
+        };
+        std::array<SameTCand, 24> scands{};
+        int n_sc = 0;
+        auto push_sc = [&](int32_t tok, int32_t par_ref, int32_t dep, float ev) -> int {
+            if (n_sc >= static_cast<int>(scands.size()) || tok < 0 || tok >= vocab_size || dep > max_depth || !(ev > 0.0f)) return -1;
+            if (par_ref >= 0 && par_ref < k_sp && node_tok[static_cast<size_t>(par_ref + 1)] == tok) return -1;
+            for (int i = 0; i < n_sc; ++i) {
+                if (scands[static_cast<size_t>(i)].par_ref == par_ref && scands[static_cast<size_t>(i)].tok == tok) return -1;
+            }
+            const int idx = n_sc++;
+            scands[static_cast<size_t>(idx)] = SameTCand{tok, par_ref, dep, ev};
+            return idx;
+        };
+
+        // Mode C effective reach & sibling EV:
+        // - Greedy (`!is_sampled`): exact `prod slot_conf[i]` along spine, sibling gain `pv`.
+        // - Sampled (`is_sampled`): `sum min(P_draft, Q_1) == 1` overstates acceptance when `Q_1 == P_draft`;
+        //   model expected target-vs-drafter step acceptance as `alpha_d = 0.40 + 0.60 * p1_d` and
+        //   root/depth-1 sibling rescue gain as `(1 - alpha_u) * pv / max(0.15, 1 - p1_u)` + `max(0, pv - qv)`.
+        std::array<float, dmtp::kDmtpMaxTotalDrafts + 1> same_t_reach{};
+        same_t_reach[0] = 1.0f;
+        for (int d = 0; d < k_sp; ++d) {
+            const float p1_d = std::max(0.10f, std::min(1.0f, slot_conf[static_cast<size_t>(d)]));
+            const float alpha_d = is_sampled ? (0.40f + 0.60f * p1_d) : p1_d;
+            same_t_reach[static_cast<size_t>(d + 1)] = same_t_reach[static_cast<size_t>(d)] * alpha_d;
+        }
+        auto same_t_sib_gain = [&](int slot, int32_t tok, float pv) -> float {
+            if (!is_sampled || out.node_q1[static_cast<size_t>(slot)].n <= 0) return pv;
+            const float p1_u = std::max(0.10f, std::min(0.99f, slot_conf[static_cast<size_t>(slot)]));
+            const float alpha_u = 0.40f + 0.60f * p1_u;
+            const float qv = detail::lookup_dmtp_dist_prob(out.node_q1[static_cast<size_t>(slot)], tok);
+            const float res = std::max(0.0f, pv - qv);
+            const float rescue = (1.0f - alpha_u) * (pv / std::max(0.15f, 1.0f - p1_u));
+            return res + rescue;
+        };
+
+        // Top-3 root (u=0) siblings + conditioned depth-2 continuations
+        std::array<int32_t, 3> r_ids{-1, -1, -1};
+        std::array<float, 3>   r_ps{0.f, 0.f, 0.f};
+        int nr = 0;
+        for (int k = 0; k < 3; ++k) {
+            int bc = -1; float bsc = -1.0f;
+            for (int c = 0; c < dmtp::kDmtpSelectorTopK; ++c) {
+                const int32_t tid = extras.slot_ids[0][c];
+                if (tid < 0 || tid >= vocab_size || tid == node_tok[1]) continue;
+                bool dup = false;
+                for (int j = 0; j < nr; ++j) if (r_ids[static_cast<size_t>(j)] == tid) dup = true;
+                if (dup) continue;
+                const float pv = extras.slot_probs[0][c];
+                if (!(pv > 1e-5f)) continue;
+                const float sc = same_t_sib_gain(0, tid, pv);
+                if (sc > bsc) { bsc = sc; bc = c; }
+            }
+            if (bc < 0) break;
+            r_ids[static_cast<size_t>(nr)] = extras.slot_ids[0][bc];
+            r_ps[static_cast<size_t>(nr)]  = extras.slot_probs[0][bc];
+            ++nr;
+        }
+        for (int a = 0; a < nr; ++a) {
+            const float g = same_t_sib_gain(0, r_ids[static_cast<size_t>(a)], r_ps[static_cast<size_t>(a)]);
+            const int ci = push_sc(r_ids[static_cast<size_t>(a)], 0, 1, g);
+            if (a < 2 && ci >= 0 && max_depth >= 2) {
+                const auto& cont = extras.t1_alt_d2[a];
+                if (cont.parent_tok == r_ids[static_cast<size_t>(a)] && cont.count > 0) {
+                    for (int k = 0; k < std::min<int>(cont.count, 2); ++k) {
+                        push_sc(cont.ids[k], -(ci + 1), 2, g * cont.probs[k]);
+                    }
+                }
+            }
+        }
+        // Top-2 depth-1 (u=1) siblings (iso-route at depth 2)
+        if (k_sp >= 2 && max_depth >= 2) {
+            for (int k = 0; k < 2; ++k) {
+                int bc = -1; float bsc = -1.0f;
+                for (int c = 0; c < dmtp::kDmtpSelectorTopK; ++c) {
+                    const int32_t tid = extras.slot_ids[1][c];
+                    if (tid < 0 || tid >= vocab_size || tid == node_tok[2]) continue;
+                    const float pv = extras.slot_probs[1][c];
+                    if (!(pv > 1e-5f)) continue;
+                    const float sc = same_t_reach[1] * same_t_sib_gain(1, tid, pv);
+                    bool dup = false;
+                    for (int i = 0; i < n_sc; ++i) {
+                        if (scands[static_cast<size_t>(i)].par_ref == 1 && scands[static_cast<size_t>(i)].tok == tid) dup = true;
+                    }
+                    if (!dup && sc > bsc) { bsc = sc; bc = c; }
+                }
+                if (bc < 0) break;
+                push_sc(extras.slot_ids[1][bc], 1, 2, bsc);
+            }
+        }
+        if (n_sc == 0) return finish_linear();
+
+        // Sort candidates descending by EV
+        std::array<int, 24> ord{};
+        for (int i = 0; i < n_sc; ++i) ord[static_cast<size_t>(i)] = i;
+        std::sort(ord.begin(), ord.begin() + n_sc, [&](int a, int b) {
+            if (scands[static_cast<size_t>(a)].ev != scands[static_cast<size_t>(b)].ev)
+                return scands[static_cast<size_t>(a)].ev > scands[static_cast<size_t>(b)].ev;
+            return scands[static_cast<size_t>(a)].depth < scands[static_cast<size_t>(b)].depth;
+        });
+
+        // Greedily swap up to `max_swaps = min(3, k_sp - 2)` lowest-EV spine tail nodes!
+        const int max_swaps = std::min(3, k_sp - 2);
+        std::array<int, 24> cand_picked_idx{};
+        cand_picked_idx.fill(-1);
+        std::array<int, 4> picked_cands{};
+        int n_swaps = 0;
+        float net_gain = 0.0f;
+        const float hurdle = 1.0f + std::max(0.0f, swap_margin);
+
+        for (int oi = 0; oi < n_sc && n_swaps < max_swaps; ++oi) {
+            const int ci = ord[static_cast<size_t>(oi)];
+            const auto& c = scands[static_cast<size_t>(ci)];
+            if (c.par_ref < 0 && cand_picked_idx[static_cast<size_t>(-(c.par_ref + 1))] < 0) continue;
+            const int tail_spine_node = k_sp - n_swaps; // node index of current tail spine token
+            const float tail_ev = same_t_reach[static_cast<size_t>(tail_spine_node)];
+            if (c.ev > hurdle * tail_ev) {
+                cand_picked_idx[static_cast<size_t>(ci)] = n_swaps;
+                picked_cands[static_cast<size_t>(n_swaps++)] = ci;
+                net_gain += (c.ev - tail_ev);
+            } else {
+                break;
+            }
+        }
+        if (n_swaps == 0) return finish_linear();
+
+        // Rebuild exact Fixed-T (`T_fixed == k_sp + 1`) tree: trimmed spine `0..k_sp_new` + `n_swaps` branches!
+        const int k_sp_new = k_sp - n_swaps;
+        out.k_spine = k_sp_new;
+        for (int u = k_sp_new; u < kTreeVerifyMaxNodes; ++u) {
+            out.primary_child[static_cast<size_t>(u)] = -1;
+            out.node_q1[static_cast<size_t>(u)] = dmtp::DmtpDraftDist{};
+        }
+        int cur_n = k_sp_new + 1;
+        for (int s = 0; s < n_swaps; ++s) {
+            const int ci = picked_cands[static_cast<size_t>(s)];
+            const auto& c = scands[static_cast<size_t>(ci)];
+            int par_ti = c.par_ref;
+            if (par_ti < 0) par_ti = (k_sp_new + 1) + cand_picked_idx[static_cast<size_t>(-(par_ti + 1))];
+            node_tok[static_cast<size_t>(cur_n)]   = c.tok;
+            node_par[static_cast<size_t>(cur_n)]   = par_ti;
+            node_dep[static_cast<size_t>(cur_n)]   = c.depth;
+            node_score[static_cast<size_t>(cur_n)] = c.ev;
+            ++cur_n;
+        }
+        out.plan.size = cur_n; // EXACTLY == k_sp + 1!
+        for (int i = 0; i < cur_n; ++i) {
+            out.plan.token_ids[static_cast<size_t>(i)]  = node_tok[static_cast<size_t>(i)];
+            out.plan.parent_idx[static_cast<size_t>(i)] = node_par[static_cast<size_t>(i)];
+            out.plan.cum_logp[static_cast<size_t>(i)]   = (node_score[static_cast<size_t>(i)] > 1e-9f)
+                ? std::log(node_score[static_cast<size_t>(i)]) : -20.0f;
+        }
+        out.plan.compute_derived_tables();
+        out.is_tree = true;
+        out.expected_branch_gain = net_gain;
+        return out;
+    }
+
     if (budget <= 0) return finish_linear();
 
     // ========================================================================

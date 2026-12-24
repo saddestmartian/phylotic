@@ -645,8 +645,9 @@ static inline bool dmtp_eager_draft_launch_enabled() noexcept {
 static inline bool dmtp_tree_mode_enabled() noexcept {
     static const bool enabled = [] {
         const char* e = std::getenv("OPTC_DMTP_TREE_MODE");
-        if (!e || !*e) return false;
-        return std::atoi(e) != 0;
+        if (e && *e && std::atoi(e) != 0) return true;
+        const char* s = std::getenv("OPTC_DMTP_TREE_SAME_T");
+        return (s && *s && std::atoi(s) != 0);
     }();
     return enabled;
 }
@@ -751,15 +752,18 @@ static inline int extract_dmtp_pre_draw_features(
         if (d.n > 0) {
             const int lim = std::min<int>(d.n, dmtp::kDmtpSelectorTopK);
             float top1 = 0.0f;
+            float top2 = 0.0f;
             float sum_sq = 0.0f;
             for (int i = 0; i < lim; ++i) {
                 const float p = std::max(0.0f, d.probs[i]);
-                if (p > top1) top1 = p;
+                if (p >= top1) { top2 = top1; top1 = p; }
+                else if (p > top2) { top2 = p; }
                 sum_sq += p * p;
             }
             f.top1_prob = top1;
             f.sum_p_sq  = std::max(1e-4f, sum_sq);
             f.p_draft   = top1;
+            f.margin_12 = std::max(0.0f, top1 - top2);
             f.valid     = (top1 > 0.0f);
         }
         out[j] = f;
@@ -786,8 +790,8 @@ static inline int qwen4_dmtp_spec_while_T_override() noexcept {
     return (v == 8 || v == 16) ? v : 0;
 }
 
-// Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
-// which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
+// Exact lossless causal confidence spec width (delegates to shared single-source backend helpers in `dmtp_tree.hpp`;
+// when `OPTC_DMTP_EXACT_DEDC=1` and `spec_ctrl` is supplied, uses Track B B2.3 online latency + calibrated margin dE/dC!)
 static inline int choose_dmtp_spec_width_local(
     const int32_t* drafts,
     const dmtp::DmtpDraftDist* dists,
@@ -796,9 +800,25 @@ static inline int choose_dmtp_spec_width_local(
     float tau,
     int kmin,
     float gamma = 2.0f,
-    int total_drafts = dmtp::kDmtpTotalDrafts
+    int total_drafts = dmtp::kDmtpTotalDrafts,
+    const BayesianSpecController* spec_ctrl = nullptr
 ) noexcept {
-    return optc::choose_dmtp_spec_width(
+    if (optc::q4::dmtp_exact_dedc_enabled() && spec_ctrl != nullptr && spec_ctrl->config().bayesian_enabled) {
+        const double c0_us = std::max(500.0, (spec_ctrl->est_base_verify_ms() + spec_ctrl->est_drafter_fixed_ms()) * 1000.0);
+        const double sl_us = std::max(25.0,  (spec_ctrl->est_verify_per_tok_ms() + spec_ctrl->est_drafter_per_tok_ms()) * 1000.0);
+        double cal_probs[dmtp::kDmtpMaxTotalDrafts];
+        PreDrawSlotFeature feats[dmtp::kDmtpMaxTotalDrafts];
+        const int n_slots = std::min(std::max(1, total_drafts), dmtp::kDmtpMaxTotalDrafts);
+        const int n_f = (dists != nullptr) ? extract_dmtp_pre_draw_features(dists, n_slots, feats, n_slots) : 0;
+        for (int j = 0; j < n_slots; ++j) {
+            const PreDrawSlotFeature* fp = (j < n_f && feats[j].valid) ? &feats[j] : nullptr;
+            cal_probs[j] = spec_ctrl->calibrated_drafter_slot_prob(j, is_sampled, fp);
+        }
+        return optc::q4::choose_dmtp_spec_width_dedc_calibrated(
+            drafts, dists, eff_rem, is_sampled, kmin, total_drafts,
+            c0_us, sl_us, cal_probs, n_slots, optc::q4::dmtp_dedc_margin());
+    }
+    return optc::q4::choose_dmtp_spec_width(
         drafts, dists, eff_rem, is_sampled, tau, kmin, gamma, total_drafts,
         dmtp_spec_conf_greedy_mode());
 }
@@ -2273,10 +2293,8 @@ public:
                        dmtp_wait_ms, dmtp_bg_load_ms,
                        std::chrono::duration<double, std::milli>(t_dr2 - t_dg0).count());
 
-                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv) {
+                if (dmtp_tree_mode_enabled()) {
                     max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
-                } else if (dmtp_tree_mode_enabled() && (engine->k4v4_only_kv || engine->defect_only_kv)) {
-                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv / --defect-kv (using flat verify)\n");
                 }
 
                 // Wave Y3 (Goal 1a): Install read-only target-tail `st_aux` speculative hook BEFORE verify graph capture!
@@ -2379,8 +2397,12 @@ public:
                         }
                     }
                 }
-                if (!engine->k4v4_only_kv && !engine->defect_only_kv) {
-                    for (int tb = 4; tb <= max_tree_graph_T; tb += 4) {
+                // Track B B2.2 + B2.4: Tree Verify now supports K8V8, K4V4+Tail, AND A3 DEFECT+Tail!
+                // Capture T=6 alongside {4, 8, 12, 16} so Same-T Iso-Route Swap (`k_use=5`) has 0 padding!
+                if (max_tree_graph_T >= 4) {
+                    static constexpr int kTreeBuckets[] = {4, 6, 8, 12, 16, 20, 24, 28, 32};
+                    for (int tb : kTreeBuckets) {
+                        if (tb > max_tree_graph_T) break;
                         if (eager_all_graphs || tb <= 16) {
                             engine->capture_tree_verify_graph(tb);
                         } else {
@@ -5527,7 +5549,7 @@ public:
                     adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
                     const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
                     const float tau_sam_ext   = dmtp_sam_tail_tau();
-                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv;
+                    const bool tree_mode      = dmtp_tree_mode_enabled();
                     const int tree_size       = dmtp_tree_size();
                     const float tree_min_u    = dmtp_tree_min_uncert();
                     const auto& temp_ramp     = dmtp_draft_temp_ramp();
@@ -6467,7 +6489,8 @@ public:
                         const int k_use = std::min(
                             choose_dmtp_spec_width_local(
                                 dmtp_io.h_drafts_out, dmtp_io.h_dists_out,
-                                eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K),
+                                eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K,
+                                bayesian_on ? &spec_ctrl_ : nullptr),
                             max_spec_drafts);
                         int n_dmtp_feats = 0;
                         if (bayesian_on && dmtp_io.h_dists_out != nullptr &&
