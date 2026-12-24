@@ -665,7 +665,134 @@ void test_pass0_to_pass1_mirror_kernels() {
     }
     cudaFree(dK8s); cudaFree(dK8d); cudaFree(dScs); cudaFree(dScd);
     cudaFree(dIxs); cudaFree(dIxd); cudaFree(dPt); cudaFree(dPos); cudaFree(dMq);
-    std::printf("[PASS] test_pass0_to_pass1_mirror_kernels (GDN spec trace + QSA K8V8/idx masked mirror)\n");
+
+    // 3) Calibrated DEFECT DKM1 codebook re-encoding mirror:
+    //    Pass-0 and Pass-1 have DISTINCT per-slot codebooks (cb_dst is a cyclic permutation of cb_src).
+    //    Verify that mirrored easy tokens decode to the EXACT same 2D centroids under cb_dst,
+    //    V + Meta are preserved bit-for-bit, and hard tokens in Def_dst are untouched!
+    {
+        constexpr int kCbElems = optc::kernels::qsa_defect::kCodebookElemsPerHkv; // 128*16 = 2048
+        constexpr int kBlkU32  = optc::kernels::qsa_defect::kDefectBlockU32;      // 136
+        std::vector<__half2> hCbSrc(static_cast<size_t>(Hkv) * kCbElems);
+        std::vector<__half2> hCbDst(static_cast<size_t>(Hkv) * kCbElems);
+        for (int h = 0; h < Hkv; ++h) {
+            for (int p = 0; p < 128; ++p) {
+                for (int k = 0; k < 16; ++k) {
+                    const float x = -1.5f + 0.2f * static_cast<float>(k) + 0.001f * static_cast<float>(p);
+                    const float y =  1.2f - 0.15f * static_cast<float>(k) + 0.002f * static_cast<float>(h);
+                    const __half2 c = __floats2half2_rn(x, y);
+                    hCbSrc[static_cast<size_t>(h) * kCbElems + p * 16 + k] = c;
+                    // Cyclic permutation shift by (3 + h + (p & 3)) so raw byte copy would decode wrong centroids!
+                    const int dst_k = (k + 3 + h + (p & 3)) & 15;
+                    hCbDst[static_cast<size_t>(h) * kCbElems + p * 16 + dst_k] = c;
+                }
+            }
+        }
+        const size_t def_u32_n = static_cast<size_t>(2) * Hkv * 128 * kBlkU32;
+        std::vector<uint32_t> hDefSrc(def_u32_n, 0u);
+        std::vector<uint32_t> hDefDst(def_u32_n, 0xDEADBEEFu);
+        for (int t = 0; t < T; ++t) {
+            const int pos  = hPos[t];
+            const int phys = hPt[pos >> 9];
+            const int blk  = (pos & 511) >> 2;
+            const int tb   = pos & 3;
+            for (int h = 0; h < Hkv; ++h) {
+                const size_t bi = (static_cast<size_t>(phys) * Hkv + h) * 128 + blk;
+                uint32_t* bs = hDefSrc.data() + bi * kBlkU32;
+                // Pack 32 lanes x 4 nibbles = 128 4-bit centroid indices into 16 u32 words
+                for (int w = 0; w < 16; ++w) {
+                    const int lane0 = w * 2 + 0;
+                    const int lane1 = w * 2 + 1;
+                    uint32_t u0 = 0u, u1 = 0u;
+                    for (int s = 0; s < 4; ++s) {
+                        const uint32_t c0 = static_cast<uint32_t>((t * 5 + h * 3 + lane0 * 4 + s) & 15);
+                        const uint32_t c1 = static_cast<uint32_t>((t * 5 + h * 3 + lane1 * 4 + s) & 15);
+                        u0 |= (c0 << (4 * s));
+                        u1 |= (c1 << (4 * s));
+                    }
+                    bs[optc::kernels::qsa_defect::kDefectKOffU32 + tb * 16 + w] = u0 | (u1 << 16);
+                    bs[optc::kernels::qsa_defect::kDefectVOffU32 + tb * 16 + w] = 0x10203040u ^ static_cast<uint32_t>(t * 17 + h * 7 + w);
+                }
+                bs[optc::kernels::qsa_defect::kDefectMetaOffU32 + tb * 2 + 0] = 0x3C003C00u ^ static_cast<uint32_t>(t + h);
+                bs[optc::kernels::qsa_defect::kDefectMetaOffU32 + tb * 2 + 1] = 0x40004000u ^ static_cast<uint32_t>(t * 3 + h);
+            }
+        }
+        uint32_t *dDefS = nullptr, *dDefD = nullptr;
+        __half2 *dCbS = nullptr, *dCbD = nullptr;
+        int32_t *dPt2 = nullptr, *dPos2 = nullptr;
+        uint8_t *dMq2 = nullptr;
+        ck(cudaMalloc(&dDefS, def_u32_n * sizeof(uint32_t)), "dDefS");
+        ck(cudaMalloc(&dDefD, def_u32_n * sizeof(uint32_t)), "dDefD");
+        ck(cudaMalloc(&dCbS, hCbSrc.size() * sizeof(__half2)), "dCbS");
+        ck(cudaMalloc(&dCbD, hCbDst.size() * sizeof(__half2)), "dCbD");
+        ck(cudaMalloc(&dPt2, hPt.size() * 4), "dPt2");
+        ck(cudaMalloc(&dPos2, hPos.size() * 4), "dPos2");
+        ck(cudaMalloc(&dMq2, T), "dMq2");
+        ck(cudaMemcpy(dDefS, hDefSrc.data(), def_u32_n * sizeof(uint32_t), cudaMemcpyHostToDevice), "H2D DefS");
+        ck(cudaMemcpy(dDefD, hDefDst.data(), def_u32_n * sizeof(uint32_t), cudaMemcpyHostToDevice), "H2D DefD");
+        ck(cudaMemcpy(dCbS, hCbSrc.data(), hCbSrc.size() * sizeof(__half2), cudaMemcpyHostToDevice), "H2D CbS");
+        ck(cudaMemcpy(dCbD, hCbDst.data(), hCbDst.size() * sizeof(__half2), cudaMemcpyHostToDevice), "H2D CbD");
+        ck(cudaMemcpy(dPt2, hPt.data(), hPt.size() * 4, cudaMemcpyHostToDevice), "H2D Pt2");
+        ck(cudaMemcpy(dPos2, hPos.data(), hPos.size() * 4, cudaMemcpyHostToDevice), "H2D Pos2");
+        ck(cudaMemcpy(dMq2, hMask.data(), T, cudaMemcpyHostToDevice), "H2D Mq2");
+
+        optc::optc_loop_gate_mirror_qsa_kv_idx_kernel<<<dim3(T, Hkv + 1), 256>>>(
+            nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, nullptr, nullptr, dDefS, dDefD,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, nullptr, dPt2, dPos2, dMq2,
+            T, Hkv, D, /*tail_pages=*/0, kIdxD, kRingMask, dCbS, dCbD);
+        ck(cudaDeviceSynchronize(), "sync defect cb mirror");
+        ck(cudaMemcpy(hDefDst.data(), dDefD, def_u32_n * sizeof(uint32_t), cudaMemcpyDeviceToHost), "D2H DefD");
+
+        for (int t = 0; t < T; ++t) {
+            const bool easy = (hMask[t] == 0u);
+            const int pos   = hPos[t];
+            const int phys  = hPt[pos >> 9];
+            const int blk   = (pos & 511) >> 2;
+            const int tb    = pos & 3;
+            for (int h = 0; h < Hkv; ++h) {
+                const size_t bi = (static_cast<size_t>(phys) * Hkv + h) * 128 + blk;
+                const uint32_t* bs = hDefSrc.data() + bi * kBlkU32;
+                const uint32_t* bd = hDefDst.data() + bi * kBlkU32;
+                for (int w = 0; w < 16; ++w) {
+                    if (!easy) {
+                        CHECK_TRUE(bd[optc::kernels::qsa_defect::kDefectKOffU32 + tb * 16 + w] == 0xDEADBEEFu &&
+                                   bd[optc::kernels::qsa_defect::kDefectVOffU32 + tb * 16 + w] == 0xDEADBEEFu,
+                                   "DEFECT hard token unexpectedly overwritten t=%d h=%d w=%d", t, h, w);
+                    } else {
+                        CHECK_TRUE(bd[optc::kernels::qsa_defect::kDefectVOffU32 + tb * 16 + w] ==
+                                   bs[optc::kernels::qsa_defect::kDefectVOffU32 + tb * 16 + w],
+                                   "DEFECT V mirror mismatch t=%d h=%d w=%d", t, h, w);
+                        const uint32_t wd = bd[optc::kernels::qsa_defect::kDefectKOffU32 + tb * 16 + w];
+                        const uint32_t ws = bs[optc::kernels::qsa_defect::kDefectKOffU32 + tb * 16 + w];
+                        for (int half = 0; half < 2; ++half) {
+                            const int lane = w * 2 + half;
+                            const uint32_t ud = (half == 0) ? (wd & 0xFFFFu) : (wd >> 16);
+                            const uint32_t us = (half == 0) ? (ws & 0xFFFFu) : (ws >> 16);
+                            for (int s = 0; s < 4; ++s) {
+                                const int p = lane * 4 + s;
+                                const int ks = static_cast<int>((us >> (4 * s)) & 0xFu);
+                                const int kd = static_cast<int>((ud >> (4 * s)) & 0xFu);
+                                const int exp_kd = (ks + 3 + h + (p & 3)) & 15;
+                                CHECK_TRUE(kd == exp_kd,
+                                           "DEFECT DKM1 re-encode mismatch t=%d h=%d p=%d: got %d exp %d (src=%d)",
+                                           t, h, p, kd, exp_kd, ks);
+                            }
+                        }
+                    }
+                }
+                for (int m = 0; m < 2; ++m) {
+                    const uint32_t expM = easy ? bs[optc::kernels::qsa_defect::kDefectMetaOffU32 + tb * 2 + m] : 0xDEADBEEFu;
+                    CHECK_TRUE(bd[optc::kernels::qsa_defect::kDefectMetaOffU32 + tb * 2 + m] == expM,
+                               "DEFECT Meta mirror mismatch t=%d h=%d m=%d", t, h, m);
+                }
+            }
+        }
+        cudaFree(dDefS); cudaFree(dDefD); cudaFree(dCbS); cudaFree(dCbD);
+        cudaFree(dPt2); cudaFree(dPos2); cudaFree(dMq2);
+    }
+    std::printf("[PASS] test_pass0_to_pass1_mirror_kernels (GDN spec trace + QSA K8V8/idx + DEFECT DKM1 codebook re-encode mirror)\n");
 }
 
 } // namespace

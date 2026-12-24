@@ -1133,7 +1133,9 @@ optc_loop_gate_mirror_qsa_kv_idx_kernel(
     const int32_t*       __restrict__ page_table,
     const int32_t*       __restrict__ pos_ids,
     const uint8_t*       __restrict__ only_easy_mask, // nullptr = mirror all tokens
-    int T, int Hkv, int D, int tail_pages, int idx_head_dim, int idx_raw_ring_mask
+    int T, int Hkv, int D, int tail_pages, int idx_head_dim, int idx_raw_ring_mask,
+    const __half2*       __restrict__ def_cb_k_src = nullptr,
+    const __half2*       __restrict__ def_cb_k_dst = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int by  = static_cast<int>(blockIdx.y);
@@ -1212,7 +1214,30 @@ optc_loop_gate_mirror_qsa_kv_idx_kernel(
     } else if (Def_src != nullptr && Def_dst != nullptr) {
         const uint32_t* bs = Def_src + blk_idx * kernels::qsa_defect::kDefectBlockU32;
         uint32_t*       bd = Def_dst + blk_idx * kernels::qsa_defect::kDefectBlockU32;
-        if (tid < 16) {
+        if (def_cb_k_src != nullptr && def_cb_k_dst != nullptr && def_cb_k_src != def_cb_k_dst) {
+            // Re-encode calibrated DKM1 K centroid indices from source codebook -> destination codebook!
+            if (tid < 32) {
+                const __half2* cb_s = def_cb_k_src + static_cast<size_t>(h_idx) * kernels::qsa_defect::kCodebookElemsPerHkv;
+                const __half2* cb_d = def_cb_k_dst + static_cast<size_t>(h_idx) * kernels::qsa_defect::kCodebookElemsPerHkv;
+                const uint32_t k_src_u16 = kernels::qsa_defect::detail::load_warp_u16_from_u32x16(
+                    bs + kernels::qsa_defect::kDefectKOffU32 + tok_in_blk * 16, tid);
+                float px[4], py[4];
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int p = tid * 4 + s;
+                    const float2 cv = __half22float2(__ldg(cb_s + p * 16 + ((k_src_u16 >> (4 * s)) & 0xFu)));
+                    px[s] = cv.x;
+                    py[s] = cv.y;
+                }
+                const uint16_t k_dst_u16 = kernels::qsa_defect::detail::encode_4pairs_vq16(px, py, cb_d, tid);
+                kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
+                    bd + kernels::qsa_defect::kDefectKOffU32 + tok_in_blk * 16, k_dst_u16, tid);
+            }
+            if (tid < 16) {
+                bd[kernels::qsa_defect::kDefectVOffU32 + tok_in_blk * 16 + tid] =
+                    bs[kernels::qsa_defect::kDefectVOffU32 + tok_in_blk * 16 + tid];
+            }
+        } else if (tid < 16) {
             bd[kernels::qsa_defect::kDefectKOffU32 + tok_in_blk * 16 + tid] =
                 bs[kernels::qsa_defect::kDefectKOffU32 + tok_in_blk * 16 + tid];
             bd[kernels::qsa_defect::kDefectVOffU32 + tok_in_blk * 16 + tid] =
@@ -9679,12 +9704,19 @@ public:
             const float*         kr_src   = (qi0 < static_cast<int>(qsa_idx_K_raw.size())) ? qsa_idx_K_raw[qi0] : nullptr;
             float*               kr_dst   = (qi1 < static_cast<int>(qsa_idx_K_raw.size())) ? qsa_idx_K_raw[qi1] : nullptr;
 
+            const __half2* def_cb_src = (qi0 < static_cast<int>(qsa_defect_kv_descs.size())) ? qsa_defect_kv_descs[qi0].cb_k : nullptr;
+            const __half2* def_cb_dst = (qi1 < static_cast<int>(qsa_defect_kv_descs.size())) ? qsa_defect_kv_descs[qi1].cb_k : nullptr;
+            if (def_src != nullptr && def_dst != nullptr && ((def_cb_src == nullptr) != (def_cb_dst == nullptr))) {
+                throw std::logic_error("OptcEngine::enqueue_loop_gate_mirror: mismatched DEFECT codebook mode between Pass-0 and Pass-1");
+            }
+
             optc_loop_gate_mirror_qsa_kv_idx_kernel<<<dim3(T, s.qsa_kv_heads + 1), 256, 0, st_main>>>(
                 k_bf_src, k_bf_dst, v_bf_src, v_bf_dst,
                 k8_src, k8_dst, k4_src, k4_dst, def_src, def_dst,
                 sc_src, sc_dst, kt_src, kt_dst, vt_src, vt_dst, tp_dst,
                 kr_src, kr_dst, d_page_table, dPosIds, only_easy_mask,
-                T, s.qsa_kv_heads, s.qsa_head_dim, qsa_k4v4_tail_pages, s.idx_head_dim, idx_raw_ring_mask);
+                T, s.qsa_kv_heads, s.qsa_head_dim, qsa_k4v4_tail_pages, s.idx_head_dim, idx_raw_ring_mask,
+                def_cb_src, def_cb_dst);
 
             if (layers[li].qsa_idx_qk != nullptr && kr_dst != nullptr) {
                 if (use_defect_kidx_z2) {
