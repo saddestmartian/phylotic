@@ -375,7 +375,7 @@ public:
         const int M = max_T * max_K;
         const int H = shape.hidden_size;
         const int I = shape.moe_intermediate;
-        const size_t max_tiles = static_cast<size_t>(shape.n_experts + (M + 63) / 64 + 16);
+        const size_t max_tiles = static_cast<size_t>(shape.n_experts + (M + 31) / 32 + 16);
         const size_t rv2_ctas  = static_cast<size_t>((max_T + 15) / 16);
         size_t tot = 0;
         tot += align256(static_cast<size_t>(max_T) * (H >> 3) * sizeof(uint32_t)) * 2;
@@ -384,6 +384,9 @@ public:
         tot += align256(static_cast<size_t>(M) * (I >> 4) * sizeof(uint8_t))      * 2;
         tot += align256(max_tiles * sizeof(kernels::MoeTcTile));
         tot += align256(sizeof(int32_t));
+        // Track A A2: Mixed-TM tail buckets (at most n_experts tiles each!)
+        tot += align256(static_cast<size_t>(shape.n_experts) * sizeof(kernels::MoeTcTile)) * 2;
+        tot += align256(sizeof(int32_t)) * 2;
         // Wave 3C Router Prefill v2 (BM=32) scratch (~170 KB @ T=4K)
         tot += align256(static_cast<size_t>(M) * sizeof(uint8_t));
         tot += align256(rv2_ctas * 256ULL * sizeof(int32_t));
@@ -397,7 +400,7 @@ public:
         const int M = max_T * max_K;
         const int H = shape.hidden_size;
         const int I = shape.moe_intermediate;
-        const size_t max_tiles = static_cast<size_t>(shape.n_experts + (M + 63) / 64 + 16);
+        const size_t max_tiles = static_cast<size_t>(shape.n_experts + (M + 31) / 32 + 16);
         const size_t rv2_ctas  = static_cast<size_t>((max_T + 15) / 16);
         // exp_counts stays non-aliased and zeroed once at startup (reset inside router_prefill_prefix_sum_kernel / prefix_tiles_v2!)
         scratch.exp_counts = arena.alloc_typed<int32_t>(shape.n_experts);
@@ -423,6 +426,10 @@ public:
             scratch.moe_tc_ws.m_s1_lo   = static_cast<uint8_t*>(carve(static_cast<size_t>(M) * (I >> 4) * sizeof(uint8_t)));
             scratch.moe_tc_ws.tiles     = static_cast<kernels::MoeTcTile*>(carve(max_tiles * sizeof(kernels::MoeTcTile)));
             scratch.moe_tc_ws.d_n_tiles = static_cast<int32_t*>(carve(sizeof(int32_t)));
+            scratch.moe_tc_ws.tiles_b64     = static_cast<kernels::MoeTcTile*>(carve(static_cast<size_t>(shape.n_experts) * sizeof(kernels::MoeTcTile)));
+            scratch.moe_tc_ws.tiles_b32     = static_cast<kernels::MoeTcTile*>(carve(static_cast<size_t>(shape.n_experts) * sizeof(kernels::MoeTcTile)));
+            scratch.moe_tc_ws.d_n_tiles_b64 = static_cast<int32_t*>(carve(sizeof(int32_t)));
+            scratch.moe_tc_ws.d_n_tiles_b32 = static_cast<int32_t*>(carve(sizeof(int32_t)));
             scratch.router_v2_local_rank  = static_cast<uint8_t*>(carve(static_cast<size_t>(M) * sizeof(uint8_t)));
             scratch.router_v2_cta_off     = static_cast<int32_t*>(carve(rv2_ctas * 256ULL * sizeof(int32_t)));
             scratch.router_v2_tile_exp    = static_cast<int32_t*>(carve(max_tiles * sizeof(int32_t)));
@@ -440,6 +447,10 @@ public:
             scratch.moe_tc_ws.m_s1_lo = arena.alloc_typed<uint8_t>(static_cast<size_t>(M) * (I >> 4));
             scratch.moe_tc_ws.tiles   = arena.alloc_typed<kernels::MoeTcTile>(max_tiles);
             scratch.moe_tc_ws.d_n_tiles = arena.alloc_typed<int32_t>(1);
+            scratch.moe_tc_ws.tiles_b64     = arena.alloc_typed<kernels::MoeTcTile>(shape.n_experts);
+            scratch.moe_tc_ws.tiles_b32     = arena.alloc_typed<kernels::MoeTcTile>(shape.n_experts);
+            scratch.moe_tc_ws.d_n_tiles_b64 = arena.alloc_typed<int32_t>(1);
+            scratch.moe_tc_ws.d_n_tiles_b32 = arena.alloc_typed<int32_t>(1);
             scratch.router_v2_local_rank  = arena.alloc_typed<uint8_t>(static_cast<size_t>(M));
             scratch.router_v2_cta_off     = arena.alloc_typed<int32_t>(rv2_ctas * 256ULL);
             scratch.router_v2_tile_exp    = arena.alloc_typed<int32_t>(max_tiles);

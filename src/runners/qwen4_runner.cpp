@@ -1617,7 +1617,7 @@ public:
         if (!std::getenv("OPTC_NANO_BOOT_CHUNK_MB")) {
             _putenv_s("OPTC_NANO_BOOT_CHUNK_MB", "64");
         }
-        const bool use_z5_fast_boot =
+        bool use_z5_fast_boot =
             fast_boot::fast_boot_enabled() &&
             fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
             tgt_contig && drf_contig &&
@@ -1699,7 +1699,22 @@ public:
                 int v = std::atoi(e);
                 if (v >= 64) return v;
             }
-            return (shape.n_layers == 4) ? 128 : 8192;
+            if (shape.n_layers == 4) return 128;
+            // Track A A2: 16K super-chunk + auto H_stripe=128 halves 40L MoE weight reloads (+1.3-1.5% @ 64K, -35ms @ 256K).
+            // Auto-enable only when effective free VRAM after --vram-mb and non-arena reserves has ample headroom
+            // for 64K-320K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=512K (max 2M+ ctx).
+            const size_t cap_vram = (vram_mb_override > 0)
+                ? std::min(free_vram, static_cast<size_t>(vram_mb_override) << 20)
+                : free_vram;
+            const size_t ext_res = ple_cache_extra
+                + (!drafter_dmtp_path.empty() ? (1600ULL << 20) : 0ULL)
+                + (!solospec_lora_path.empty() ? (320ULL << 20) : 0ULL);
+            const size_t eff_free = (cap_vram > ext_res) ? (cap_vram - ext_res) : 0ULL;
+            const bool auto_16k = (shape.n_layers >= 40)
+                               && (max_ctx >= 65536 && max_ctx <= 327680)
+                               && !cold_kv_enabled && !use_loop && drafter_v3_path.empty()
+                               && (eff_free >= (26ULL << 30));
+            return auto_16k ? 16384 : 8192;
         }();
         int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
         const bool want_vmm_kv = optc_env_bool("OPTC_VMM_KV", true) && !cold_kv_enabled;
@@ -1966,12 +1981,16 @@ public:
                     if (fast_loader_streaming && fast_loader_) {
                         (void)fast_loader_->wait_streaming(/*defer_cleanup_async=*/false);
                         fast_loader_streaming = false;
+                        // OverlappedJaneBootLoader is single-use once consumed; reset cleanly so
+                        // fallback chunk retries via OptcCudaBulkUploader without stale IOCP state!
+                        fast_loader_.reset();
+                        use_z5_fast_boot = false;
                     }
 #endif
                     reset_dmtp_preload();
                     drafter_dmtp.reset();
                     if (prefill_chunk_override == 0 && tc_chunk > 2048) {
-                        const int next_chunk = (tc_chunk > 4096) ? 4096 : 2048;
+                        const int next_chunk = (tc_chunk > 8192) ? 8192 : ((tc_chunk > 4096) ? 4096 : 2048);
                         printf("[OPTC-SERVER] VRAM tight at tc_chunk=%d (%s) -> auto-fallback to tc_chunk=%d\n",
                                tc_chunk, e.what(), next_chunk);
                         engine.reset();

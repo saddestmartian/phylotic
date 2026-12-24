@@ -8927,9 +8927,9 @@ public:
             // Reuse dead pool_layer (dTmp + dTmp2 + dQsaBuf >= 288 MiB @ 8K) as non-atomic OutSlots (0 B extra arena!)
             const bool will_run_bm128 = rt.prefill_moe_one_term && rt.use_w3c_moe_prefill_bm128 && (T >= 512)
                                      && ((H % 128) == 0) && ((s.moe_intermediate % 128) == 0);
-            const int  env_h_stripe   = kernels::optc_moe_det_h_stripe();
+            const int  env_h_stripe   = kernels::optc_moe_det_h_stripe_for_T(T);
             const bool will_stripe_dtmp = will_run_bm128 && (K >= 1 && K <= 8) && (T > 1024)
-                                       && (env_h_stripe >= 256) && ((env_h_stripe & 255) == 0) && ((H % env_h_stripe) == 0)
+                                       && (env_h_stripe >= 128) && ((env_h_stripe & 127) == 0) && ((H % env_h_stripe) == 0)
                                        && (is_static_mlp ? (dY != nullptr) : (rt.scratch.moe_out_slots != nullptr));
             const size_t need_slots_bytes = static_cast<size_t>(T) * K * H * sizeof(__nv_bfloat16);
             const size_t need_dtmp_bytes  = will_stripe_dtmp

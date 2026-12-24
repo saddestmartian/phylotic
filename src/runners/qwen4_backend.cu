@@ -62,6 +62,41 @@ bool qwen4_a5_launch_qsa_dense_k8v8_bkv64(
     int, int, int, float, cudaStream_t,
     const int32_t*, uint32_t*, uint8_t*,
     bool, bool, uint64_t);
+void qwen4_a2_build_moe_mixed_tiles(
+    const int32_t*, const int32_t*,
+    MoeTcTile*, MoeTcTile*, MoeTcTile*,
+    int32_t*, int32_t*, int32_t*,
+    int, cudaStream_t);
+void qwen4_a2_launch_moe_gu_mixed_tail(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    uint32_t*, uint8_t*,
+    int, int, int, cudaStream_t, bool);
+void qwen4_a2_launch_moe_down_mixed_tail(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*, const int32_t*,
+    const float*,
+    const MoeTcTile*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    __nv_bfloat16*,
+    int, int, int, cudaStream_t, bool, bool, int, int);
+void qwen4_a2_launch_moe_uniform_bm_1t(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*,
+    const int32_t*, const int32_t*, const float*,
+    MoeTcTile*, int32_t*,
+    uint32_t*, uint8_t*,
+    __nv_bfloat16*,
+    int, int, int, int, int,
+    cudaStream_t, bool, bool, bool, int, int);
 } // namespace optc::kernels
 
 namespace optc::q4 {
@@ -814,6 +849,14 @@ EngineProxy::EngineProxy(OptcEngine* r)
         &::optc::kernels::qwen4_a5_launch_gdn_stage2_ws, std::memory_order_release);
     ::optc::kernels::qsa_a5_dense_bkv64_hook().store(
         &::optc::kernels::qwen4_a5_launch_qsa_dense_k8v8_bkv64, std::memory_order_release);
+    ::optc::kernels::moe_a2_build_mixed_tiles_hook().store(
+        &::optc::kernels::qwen4_a2_build_moe_mixed_tiles, std::memory_order_release);
+    ::optc::kernels::moe_a2_gu_mixed_tail_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_gu_mixed_tail, std::memory_order_release);
+    ::optc::kernels::moe_a2_down_mixed_tail_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_down_mixed_tail, std::memory_order_release);
+    ::optc::kernels::moe_a2_uniform_bm_1t_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_uniform_bm_1t, std::memory_order_release);
 }
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {
