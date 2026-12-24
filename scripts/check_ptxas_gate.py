@@ -72,6 +72,26 @@ DEFAULT_DYNAMIC_SMEM_BUDGETS: dict[str, dict[str, Any]] = {
         "max_bytes": 55296,
         "notes": "GDN Stage 2 scan y3 (DV=16: 47,744 B; DV=32: 53,888 B)",
     },
+    "gdn_ck64_stage2_scan_y3_a5_kernel": {
+        "file": "kernels/gdn_stage2_ws_a5.cuh",
+        "max_bytes": 55296,
+        "notes": "Track A A5 Flash-Next GDN Stage 2 scan y3 (DV=32: 53,888 B, S1||S2 co-resident)",
+    },
+    "gdn_ck64_stage2_ws_a5_kernel": {
+        "file": "kernels/gdn_stage2_ws_a5.cuh",
+        "max_bytes": 55296,
+        "notes": "Track A A5 warp-specialized GDN Stage 2 (384T, DV=32: 54,912 B <= 56.5 KB S1||S2 co-resident)",
+    },
+    "qsa_flash_dense_k8v8_a5_bkv64_kernel": {
+        "file": "kernels/qsa_tma_prefill_a5.cuh",
+        "max_bytes": 50688,
+        "notes": "Track A A5 2D TMA BKV=64 dense K8V8 QSA prefill (50,176 B <= 50,688 B -> 2 CTAs/SM)",
+    },
+    "router_gate_softmax_topk_1pass_v4_gsh_kernel": {
+        "file": "kernels/hc_a4_fused.cuh",
+        "max_bytes": 16384,
+        "notes": "Track A A4 router-fused shared_expert_gate (12,288 B <= 16,384 B)",
+    },
     "h64_int6_tc_prefill_i8_pertok_bk128_kernel": {
         "file": "kernels/h64_int6_gemv.cuh",
         "max_bytes": 89088,
@@ -91,6 +111,16 @@ DEFAULT_DYNAMIC_SMEM_BUDGETS: dict[str, dict[str, Any]] = {
         "file": "kernels/moe_nvfp4_tc_prefill.cuh",
         "max_bytes": 55296,
         "notes": "MoE NVFP4 TC prefill GU+SwiGLU Y2 (54.0 KiB)",
+    },
+    "moe_nvfp4_tma_gu_swiglu_bm128_bn128_1t_3s_kernel": {
+        "file": "kernels/moe_nvfp4_tma_prefill.cuh",
+        "max_bytes": 93312,
+        "notes": "Track A A1 warp-specialized 3D TMA grouped MoE GU+SwiGLU BM128xBN128xBK128 3-stage (91.125 KiB)",
+    },
+    "moe_nvfp4_tma_down_bm128_bn128_1t_3s_kernel": {
+        "file": "kernels/moe_nvfp4_tma_prefill.cuh",
+        "max_bytes": 65664,
+        "notes": "Track A A1 warp-specialized 2D+3D TMA grouped MoE DOWN BM128xBN128xBK128 3-stage (64.125 KiB)",
     },
     "mxf4_dense_prefill_1t_8w_bm256_bn128_bk128_2s_y2_kernel": {
         "file": "kernels/mxf4_dense_gemm.cuh",

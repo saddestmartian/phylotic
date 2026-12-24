@@ -512,6 +512,24 @@ static inline float dmtp_spec_conf_gamma() noexcept {
     return val;
 }
 
+static inline bool qwen4_prethink_prefix_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_QWEN4_PRETHINK_PREFIX");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
+static inline bool qwen4_async_boot_cleanup_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_QWEN4_ASYNC_BOOT_CLEANUP");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 static inline bool dmtp_sam_tail_ext_enabled() noexcept {
     static const bool enabled = [] {
         const char* e = std::getenv("OPTC_DMTP_SAM_TAIL_EXT");
@@ -1523,7 +1541,10 @@ public:
         k8v8_only_kv                  = cfg_.k8v8_only_kv;
         k8v8_only_explicit_off        = cfg_.k8v8_only_explicit_off;
         k4v4_only_kv                  = cfg_.k4v4_only_kv;
+        defect_only_kv                = cfg_.defect_kv;
+        defect_kv_codebook_path       = cfg_.defect_kv_codebook_path;
         cold_kv_enabled               = cfg_.cold_kv_enabled;
+        vocab_block_embed_            = cfg_.vocab_block_embed || optc_env_bool("OPTC_VOCAB_BLOCK", false);
         cold_kv_hot_blocks            = cfg_.cold_kv_hot_blocks;
         lsa_indexer_enabled           = cfg_.lsa_indexer_enabled;
         defect_kidx_codebook_path     = cfg_.defect_kidx_codebook_path;
@@ -1578,7 +1599,15 @@ public:
         uint64_t drf_fstart = 0ULL, drf_fend = 0ULL;
         const bool tgt_contig = fast_boot::can_map_contiguous(target_fast_rd, tgt_fstart, tgt_fend);
         const bool drf_contig = (!dmtp_fast_rd) || fast_boot::can_map_contiguous(*dmtp_fast_rd, drf_fstart, drf_fend);
-        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+        if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty() &&
+            tgt_contig && target_fast_rd.has("embed_tokens.weight")) {
+            const auto& ee = target_fast_rd.entry("embed_tokens.weight");
+            const uint32_t emb_h = (ee.ndim >= 2) ? ee.shape[1] : 0u;
+            if (ee.data_offset == tgt_fstart && emb_h > 0u && (emb_h % 64u) == 0u && (emb_h / 64u) <= 64u) {
+                tgt_fstart = align_up(ee.data_offset + ee.nbytes, kOptcAlign);
+            }
+        }
+        const uint64_t tgt_payload = (tgt_contig && tgt_fend > tgt_fstart) ? (tgt_fend - tgt_fstart) : 0ULL;
 #if defined(_WIN32)
         // Wave Z5 (VSM #1): Default to DIRECT_IOCP (eliminates semi-warm MMAP_WARM 4KB page-fault traps!)
         // and 64 MiB chunks (~512 MiB pinned ring -> halves cudaHostAlloc/cudaFreeHost overhead) unless user overrides!
@@ -1588,12 +1617,12 @@ public:
         if (!std::getenv("OPTC_NANO_BOOT_CHUNK_MB")) {
             _putenv_s("OPTC_NANO_BOOT_CHUNK_MB", "64");
         }
-        const bool use_z5_fast_boot =
+        bool use_z5_fast_boot =
             fast_boot::fast_boot_enabled() &&
             fast_boot::parse_boot_io_mode() != fast_boot::BootIoMode::LEGACY &&
             tgt_contig && drf_contig &&
             (tgt_payload >= (4ULL << 20));
-        q4::FastBootLoaderBox fast_loader;
+        fast_loader_ = std::make_unique<q4::FastBootLoaderBox>();
         bool fast_loader_streaming = false;
         if (use_z5_fast_boot) {
             std::vector<fast_boot::FastLoadSegment> segs;
@@ -1601,7 +1630,7 @@ public:
             if (dmtp_fast_rd) {
                 segs.push_back(fast_boot::FastLoadSegment{drafter_dmtp_path, drf_fstart, drf_fend, nullptr});
             }
-            fast_loader.start_preread(std::move(segs));
+            fast_loader_->start_preread(std::move(segs));
         }
 #else
         const bool use_z5_fast_boot = false;
@@ -1655,7 +1684,7 @@ public:
 
         if (max_ctx_override > 0) max_ctx = max_ctx_override;
         else if (shape.n_layers >= 40) max_ctx = 16384;
-        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv) {
+        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv && !defect_only_kv) {
             k8v8_only_kv = true;
             printf("[OPTC-SERVER] Auto-enabled --k8v8-only-kv for long max_ctx=%d (saves BF16 KV duplication)\n", max_ctx);
         }
@@ -1670,7 +1699,22 @@ public:
                 int v = std::atoi(e);
                 if (v >= 64) return v;
             }
-            return (shape.n_layers == 4) ? 128 : 8192;
+            if (shape.n_layers == 4) return 128;
+            // Track A A2: 16K super-chunk + auto H_stripe=128 halves 40L MoE weight reloads (+1.3-1.5% @ 64K, -35ms @ 256K).
+            // Auto-enable only when effective free VRAM after --vram-mb and non-arena reserves has ample headroom
+            // for 64K-320K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=512K (max 2M+ ctx).
+            const size_t cap_vram = (vram_mb_override > 0)
+                ? std::min(free_vram, static_cast<size_t>(vram_mb_override) << 20)
+                : free_vram;
+            const size_t ext_res = ple_cache_extra
+                + (!drafter_dmtp_path.empty() ? (1600ULL << 20) : 0ULL)
+                + (!solospec_lora_path.empty() ? (320ULL << 20) : 0ULL);
+            const size_t eff_free = (cap_vram > ext_res) ? (cap_vram - ext_res) : 0ULL;
+            const bool auto_16k = (shape.n_layers >= 40)
+                               && (max_ctx >= 65536 && max_ctx <= 327680)
+                               && !cold_kv_enabled && !use_loop && drafter_v3_path.empty()
+                               && (eff_free >= (26ULL << 30));
+            return auto_16k ? 16384 : 8192;
         }();
         int tc_chunk = (prefill_chunk_override > 0) ? prefill_chunk_override : env_prefill_chunk_default;
         const bool want_vmm_kv = optc_env_bool("OPTC_VMM_KV", true) && !cold_kv_enabled;
@@ -1683,6 +1727,9 @@ public:
             if (!want_vmm_kv || eff_qsa_slots <= 0) return 0ULL;
             const size_t mp = static_cast<size_t>((max_ctx + 511) / 512);
             const size_t hkv = static_cast<size_t>(shape.qsa_kv_heads);
+            if (defect_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * 544ULL;
+            }
             if (k4v4_only_kv) {
                 return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1024ULL + 8ULL * sizeof(float));
             }
@@ -1703,8 +1750,11 @@ public:
                 // All QSA KV pages live in lazy VMM outside `rt.arena`; only weights, activations,
                 // GDN recurrent slab, and per-block indexer keys (`132 B/block/QSA-layer`) live in `rt.arena`.
                 const size_t idx_blks     = static_cast<size_t>((max_ctx + 3) / 4);
+                const bool expect_def_kidx = !defect_kidx_codebook_path.empty() ||
+                    (std::getenv("OPTC_DEFECT_KIDX_CODEBOOK") != nullptr && std::getenv("OPTC_DEFECT_KIDX_CODEBOOK")[0] != '\0');
+                const size_t idx_b_per_blk = expect_def_kidx ? 32ULL : (static_cast<size_t>(shape.idx_head_dim) + sizeof(float));
                 const size_t idx_kv_bytes = (eff_qsa_slots > 0 && shape.idx_head_dim > 0)
-                    ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * (static_cast<size_t>(shape.idx_head_dim) + sizeof(float)))
+                    ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * idx_b_per_blk)
                     : 0ULL;
                 const size_t lsa_extra    = (lsa_indexer_enabled && eff_qsa_slots > 0 && idx_blks > 8192)
                     ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * 8ULL + (64ULL << 20))
@@ -1739,7 +1789,7 @@ public:
                 if (ab > eff_cap) ab = eff_cap;
             } else {
                 if (!applied_tight_vmm && shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
-                    size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    size_t min_long_arena = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
                     if (want_vmm_kv && qsa_vmm_offload_bytes > 0) {
                         const size_t floor_arena = 24576ULL << 20;
                         min_long_arena = (min_long_arena > qsa_vmm_offload_bytes + floor_arena)
@@ -1759,7 +1809,7 @@ public:
                     : 0ULL;
                 const bool dmtp_kv_capped   = (dmtp::dmtp_prefill_tail_window() > 0 || dmtp::dmtp_max_kv_env() > 0);
                 const size_t dmtp_extra     = !drafter_dmtp_path.empty() ? ((dmtp_kv_capped ? 1350ULL : 1600ULL) << 20) : 0ULL;
-                const size_t base_wddm      = (k4v4_only_kv && max_ctx >= 524288)
+                const size_t base_wddm      = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288)
                                                ? (1024ULL << 20)
                                                : ((!drafter_v3_path.empty() || !drafter_dmtp_path.empty() || max_ctx > 16384)
                                                   ? (1536ULL << 20) : (3584ULL << 20));
@@ -1814,11 +1864,17 @@ public:
                 engine->cold_kv_enabled = true;
                 if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
             }
+            if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty()) {
+                engine->vocab_block_embed = true;
+            }
             if (lsa_indexer_enabled) {
                 engine->use_lsa_indexer = true;
             }
             if (!defect_kidx_codebook_path.empty()) {
                 engine->set_defect_kidx_codebook(defect_kidx_codebook_path);
+            }
+            if (!defect_kv_codebook_path.empty()) {
+                engine->set_defect_kv_codebook(defect_kv_codebook_path);
             }
             // Wave 8B Track-B Prefill CLI overrides (always keep lossless 40L+final 2T NVFP4-HC during decode T<=64!)
             if (prefill_skip_head_override >= 0) engine->use_prefill_skip_head = (prefill_skip_head_override != 0);
@@ -1885,19 +1941,24 @@ public:
                             /*init_oov_from_reader=*/false);
                         d_dsts.push_back(dmtp_slice.d_base);
                     }
-                    fast_loader.start_streaming_async(d_dsts);
+                    fast_loader_->start_streaming_async(d_dsts);
                     fast_loader_streaming = true;
                 };
             }
 #endif
 
-            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/!k4v4_only_kv, /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv);
+            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/(!k4v4_only_kv && !defect_only_kv), /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv, /*defect_only=*/defect_only_kv);
             engine->preopened_optc_reader = nullptr;
             printf("[OPTC-SERVER] VMM Lazy KV: %s (committed=%.1f MiB / reserved=%.1f MiB)\n",
                    engine->vmm_kv_active() ? "ON" : "OFF",
                    static_cast<double>(engine->vmm_kv_committed_bytes()) / (1024.0 * 1024.0),
                    static_cast<double>(engine->vmm_kv_reserved_bytes()) / (1024.0 * 1024.0));
-            disk_kv_mode_ = engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16");
+            disk_kv_mode_ = engine->defect_only_kv ? "defect" : (engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16"));
+            if (engine->defect_only_kv && engine->defect_kv_cb_hash != 0ULL) {
+                char hbuf[24];
+                std::snprintf(hbuf, sizeof(hbuf), "_dkm1_%08x", static_cast<uint32_t>(engine->defect_kv_cb_hash & 0xFFFFFFFFu));
+                disk_kv_mode_ += hbuf;
+            }
             if (engine->cold_kv_enabled) disk_kv_mode_ += "_cold";
             if (engine->use_defect_kidx_z2) disk_kv_mode_ += "_defect";
             if (!cfg_.kv_cache_dir.empty()) {
@@ -1917,15 +1978,19 @@ public:
                     break;
                 } catch (const std::runtime_error& e) {
 #if defined(_WIN32)
-                    if (fast_loader_streaming) {
-                        (void)fast_loader.wait_streaming();
+                    if (fast_loader_streaming && fast_loader_) {
+                        (void)fast_loader_->wait_streaming(/*defer_cleanup_async=*/false);
                         fast_loader_streaming = false;
+                        // OverlappedJaneBootLoader is single-use once consumed; reset cleanly so
+                        // fallback chunk retries via OptcCudaBulkUploader without stale IOCP state!
+                        fast_loader_.reset();
+                        use_z5_fast_boot = false;
                     }
 #endif
                     reset_dmtp_preload();
                     drafter_dmtp.reset();
                     if (prefill_chunk_override == 0 && tc_chunk > 2048) {
-                        const int next_chunk = (tc_chunk > 4096) ? 4096 : 2048;
+                        const int next_chunk = (tc_chunk > 8192) ? 8192 : ((tc_chunk > 4096) ? 4096 : 2048);
                         printf("[OPTC-SERVER] VRAM tight at tc_chunk=%d (%s) -> auto-fallback to tc_chunk=%d\n",
                                tc_chunk, e.what(), next_chunk);
                         engine.reset();
@@ -1937,10 +2002,11 @@ public:
             }
         } catch (...) {
 #if defined(_WIN32)
-            if (fast_loader_streaming) {
-                (void)fast_loader.wait_streaming();
+            if (fast_loader_streaming && fast_loader_) {
+                (void)fast_loader_->wait_streaming(/*defer_cleanup_async=*/false);
                 fast_loader_streaming = false;
             }
+            fast_loader_.reset();
 #endif
             reset_dmtp_preload();
             join_ple_preload();
@@ -1953,11 +2019,15 @@ public:
             finish_tok_load = nullptr;
         }
 #if defined(_WIN32)
-        if (fast_loader_streaming) {
-            const auto fb_stats = fast_loader.wait_streaming();
+        if (fast_loader_streaming && fast_loader_) {
+            const bool defer_cleanup = qwen4_async_boot_cleanup_enabled() && !smoke_test;
+            const auto fb_stats = fast_loader_->wait_streaming(defer_cleanup);
             fast_loader_streaming = false;
+            if (!defer_cleanup) {
+                fast_loader_.reset();
+            }
             if (fast_boot::boot_profile_enabled()) {
-                printf("[OPTC-SERVER] Wave Z5 Overlapped IOCP Boot: %.2f GiB in %.1f ms (%.2f GB/s, mode=%s, pin=%.1fms, iocp=%.1fms, h2d_tail=%.1fms, cleanup=%.1fms, preread=%.2fGiB)\n",
+                printf("[OPTC-SERVER] Wave Z5 Overlapped IOCP Boot: %.2f GiB in %.1f ms (%.2f GB/s, mode=%s, pin=%.1fms, iocp=%.1fms, h2d_tail=%.1fms, cleanup=%.1fms%s, preread=%.2fGiB)\n",
                        fb_stats.total_bytes / (1024.0 * 1024.0 * 1024.0),
                        fb_stats.stream_ms,
                        (fb_stats.stream_ms > 0.0) ? (fb_stats.total_bytes / (fb_stats.stream_ms * 1e6)) : 0.0,
@@ -1966,8 +2036,11 @@ public:
                        fb_stats.iocp_ms,
                        fb_stats.h2d_tail_ms,
                        fb_stats.cleanup_ms,
+                       defer_cleanup ? "(async)" : "",
                        fb_stats.preread_bytes / (1024.0 * 1024.0 * 1024.0));
             }
+        } else {
+            fast_loader_.reset();
         }
 #endif
         if (engine->loop_enabled()) {
@@ -1999,20 +2072,86 @@ public:
                engine->use_defect_kidx_z2 ? 1 : 0);
         sampled_topk_buf.init();
         bool defer_ple_bg_warm = !drafter_dmtp_path.empty();
+        // Track A A9: Low-RAM (<128 MB) Zipf-Pinned PLE mode (CLI --ple-low-ram / --no-ple-low-ram has highest precedence!)
+        auto parse_env_bool_q4 = [](const char* v) noexcept -> bool {
+            if (!v || !*v) return false;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            return true;
+        };
+        const char* low_ram_env = std::getenv("OPTC_PLE_LOW_RAM");
+        const bool env_low_ram_set = (low_ram_env != nullptr && *low_ram_env != '\0');
+        const bool env_low_ram_on  = env_low_ram_set && parse_env_bool_q4(low_ram_env);
+        size_t env_cache_mb = 0;
+        if (const char* cm = std::getenv("OPTC_PLE_CACHE_MB")) {
+            if (*cm) {
+                const long long parsed = std::strtoll(cm, nullptr, 10);
+                if (parsed >= 16) env_cache_mb = static_cast<size_t>(parsed);
+            }
+        }
+        const size_t req_cache_mb = (cfg_.ple_cache_mb > 0) ? cfg_.ple_cache_mb : env_cache_mb;
+        const uint64_t host_phys_ram = q4::detect_host_total_ram_bytes();
+        const bool auto_low_ram = (host_phys_ram > 0ULL) && (host_phys_ram <= (28ULL << 30));
+        const bool low_ram_ple = cfg_.ple_low_ram_explicit
+            ? cfg_.ple_low_ram
+            : (env_low_ram_set ? env_low_ram_on : (auto_low_ram || (req_cache_mb > 0 && req_cache_mb <= 128)));
+        const size_t low_ram_budget_mb = (req_cache_mb > 0) ? req_cache_mb : 96ULL; // Strictly <128 MB default!
+
+        auto build_qwen4_zipf_seed = [&]() -> std::pair<std::vector<int32_t>, std::vector<int32_t>> {
+            std::vector<int32_t> hot_toks;
+            const int V_loc = engine->rt.shape.vocab_size;
+            hot_toks.reserve(256);
+            for (int32_t t = 0; t < 128 && t < V_loc; ++t) hot_toks.push_back(t);
+            static const char* kCommonPieces[] = {
+                " ", "\n", "\n\n", ".", ",", ":", ";", "(", ")", "[", "]", "{", "}", "=", "==",
+                " the", " a", " to", " of", " and", " in", " is", " for", " that", " with",
+                " def", " return", " if", " else", " self", " import", " class", " int", " const",
+                "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "\"", "'", "/", "-", "_", "+"
+            };
+            if (tok_) {
+                for (const char* s : kCommonPieces) {
+                    const auto ids = tok_->encode(s);
+                    for (int32_t id : ids) {
+                        if (id >= 0 && id < V_loc) hot_toks.push_back(id);
+                    }
+                }
+            }
+            std::sort(hot_toks.begin(), hot_toks.end());
+            hot_toks.erase(std::unique(hot_toks.begin(), hot_toks.end()), hot_toks.end());
+            if (hot_toks.size() > 256) hot_toks.resize(256);
+            std::vector<int32_t> hot_prev;
+            hot_prev.push_back(engine->host_ple->params().eos);
+            for (size_t i = 0; i < hot_toks.size() && i < 64; ++i) hot_prev.push_back(hot_toks[i]);
+            return {std::move(hot_toks), std::move(hot_prev)};
+        };
+
         if (!ple_df11_path.empty()) {
             auto t_ple0 = std::chrono::steady_clock::now();
             join_ple_preload();
             if (preloaded_ple_err) std::rethrow_exception(preloaded_ple_err);
+            // In low-RAM mode, suppress full 16 GiB mmap warming and pin top Zipf rows in <128 MB host cache!
+            if (low_ram_ple) defer_ple_bg_warm = false;
             engine->attach_preloaded_host_ple_df11(
-                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/!defer_ple_bg_warm);
+                std::move(preloaded_ple_df11), ple_vram_cache_mb, /*start_bg_warm=*/(!low_ram_ple && !defer_ple_bg_warm));
+            if (low_ram_ple) {
+                engine->host_ple->enable_host_zipf_cache(low_ram_budget_mb << 20, /*try_mlock=*/true);
+            }
             auto t_ple1 = std::chrono::steady_clock::now();
             const double ple_wait_s = std::chrono::duration<double>(t_ple1 - t_ple0).count();
             const double ple_ram_gib = static_cast<double>(engine->host_ple->df11_resident_bytes()) / (1024.0 * 1024.0 * 1024.0);
             printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, ram=%.2f GiB, wait=%.3fs, bg_open=%.3fs, scale=%.6f, anchor_prefetch=%d)\n",
                    ple_df11_path.c_str(),
-                   engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm" : "DF11-FP8-lossless",
+                   (low_ram_ple && engine->host_ple->is_df11_mmap()) ? "DF11-FP8-lowram-zipf"
+                       : (engine->host_ple->is_df11_mmap() ? "DF11-FP8-mmap+bgwarm"
+                       : (low_ram_ple ? "DF11-FP8-resident+zipf" : "DF11-FP8-lossless")),
                    ple_ram_gib, ple_wait_s, ple_bg_load_s, engine->host_ple->params().weight_scale,
                    engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_host_zipf_cache()) {
+                printf("[OPTC-SERVER] Enabled Low-RAM PLE Zipf-Pinned Host Cache: %.1f MiB (%zu rows, mlock=%d)\n",
+                       static_cast<double>(engine->host_ple->host_zipf_allocated_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->host_zipf_capacity_rows(),
+                       engine->host_ple->host_zipf_mlocked() ? 1 : 0);
+            }
             if (engine->host_ple->has_vram_cache()) {
                 printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
                        static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
@@ -2021,12 +2160,22 @@ public:
             }
         } else if (!ple_path.empty()) {
             engine->attach_host_ple(ple_path, ple_int4);
+            if (low_ram_ple && !ple_int4) {
+                engine->host_ple->enable_host_zipf_cache(low_ram_budget_mb << 20, /*try_mlock=*/true);
+            }
             if (ple_vram_cache_mb > 0) {
                 engine->enable_ple_vram_cache(ple_vram_cache_mb);
             }
             printf("[OPTC-SERVER] Attached Host-RAM PLE (%s, mode=%s, scale=%.6f, anchor_prefetch=%d)\n",
-                   ple_path.c_str(), ple_int4 ? "INT4-resident" : "FP8-mmap", engine->host_ple->params().weight_scale,
+                   ple_path.c_str(), ple_int4 ? "INT4-resident" : (low_ram_ple ? "FP8-lowram-zipf" : "FP8-mmap"),
+                   engine->host_ple->params().weight_scale,
                    engine->use_ple_anchor_prefetch ? 1 : 0);
+            if (engine->host_ple->has_host_zipf_cache()) {
+                printf("[OPTC-SERVER] Enabled Low-RAM PLE Zipf-Pinned Host Cache: %.1f MiB (%zu rows, mlock=%d)\n",
+                       static_cast<double>(engine->host_ple->host_zipf_allocated_bytes()) / (1024.0 * 1024.0),
+                       engine->host_ple->host_zipf_capacity_rows(),
+                       engine->host_ple->host_zipf_mlocked() ? 1 : 0);
+            }
             if (engine->host_ple->has_vram_cache()) {
                 printf("[OPTC-SERVER] Enabled PLE VRAM Zipf Cache: %.1f MiB (%zu slots, %zu 2-way sets)\n",
                        static_cast<double>(engine->host_ple->vram_cache().vram_bytes()) / (1024.0 * 1024.0),
@@ -2096,8 +2245,8 @@ public:
                     dmtp_wait_ms = std::chrono::duration<double, std::milli>(t_dr1 - t_dr0).count();
                     dmtp_bg_load_ms = dmtp_wait_ms;
                 }
-                // Start DF11 mmap background warming now (zero I/O contention with model/drafter load, overlaps graph capture!)
-                if (defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
+                // Start DF11 mmap background warming now (suppressed in Low-RAM mode so we never fault 16 GiB!)
+                if (!low_ram_ple && defer_ple_bg_warm && engine->host_ple && engine->host_ple->is_df11_mmap()) {
                     engine->host_ple->start_background_df11_warm();
                     defer_ple_bg_warm = false;
                 }
@@ -2106,6 +2255,7 @@ public:
                     drafter_dmtp->target_layer_ids != engine->tap_layers) {
                     engine->set_tap_config(drafter_dmtp->target_layer_ids, /*attn_gr=*/true);
                 }
+                drafter_dmtp->bind_target_vb1_embed(*engine);
                 dmtp_io.init(engine->rt.shape.hidden_size, engine->max_batch_cap, drafter_dmtp->dmtp_block_size);
                 dmtp_spec_while.init();
                 const bool dmtp_tail_overlap_y2 = dmtp::tail_draft_overlap_y2_enabled() && dmtp_overlap_commit_enabled();
@@ -2122,10 +2272,10 @@ public:
                        dmtp_wait_ms, dmtp_bg_load_ms,
                        std::chrono::duration<double, std::milli>(t_dr2 - t_dg0).count());
 
-                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv) {
+                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv) {
                     max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
-                } else if (dmtp_tree_mode_enabled() && engine->k4v4_only_kv) {
-                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv (using flat verify)\n");
+                } else if (dmtp_tree_mode_enabled() && (engine->k4v4_only_kv || engine->defect_only_kv)) {
+                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv / --defect-kv (using flat verify)\n");
                 }
 
                 // Wave Y3 (Goal 1a): Install read-only target-tail `st_aux` speculative hook BEFORE verify graph capture!
@@ -2192,10 +2342,12 @@ public:
                 }
             }
 
-            if (!engine->cold_kv_enabled) {
+            if (!engine->cold_kv_blocks_graph()) {
                 auto t_cg0 = std::chrono::steady_clock::now();
                 const bool eager_all_graphs = smoke_test || optc_env_bool("OPTC_EAGER_ALL_GRAPHS", false);
-                const int eager_max_t = std::max(2, optc_env_int("OPTC_EAGER_VERIFY_MAX_T", 16));
+                // Wave Z6-4 (E3): Capture hot core verify buckets eagerly (`T=2..8` + `T=16`),
+                // deferring intermediate `T=9..15` to the idle background capture thread (-65 ms boot!).
+                const int eager_max_t = std::max(2, optc_env_int("OPTC_EAGER_VERIFY_MAX_T", 8));
                 engine->capture_decode_graph(1);
                 for (int vt = 2; vt <= max_flat_verify_T; ++vt) {
                     if (eager_all_graphs || vt <= eager_max_t) {
@@ -2205,8 +2357,8 @@ public:
                     }
                 }
                 if (drafter_dmtp) {
-                    // Hot core buckets captured eagerly (T=2..eager_max_t); wide/rare buckets (T=16, 9..15, 20, 32, 48, 64)
-                    // are captured cleanly in the idle background warmup thread right after Listening!
+                    // Hot core buckets captured eagerly (T=2..eager_max_t + T=16); intermediate/wide buckets
+                    // (T=9..15, 20, 32, 48, 64) are captured cleanly in the idle background warmup thread right after Listening!
                     static constexpr int kDmtpVerifyBucketsB8[]  = {2, 3, 4, 5, 6, 7, 8, 16, 20, 32, 48, 64};
                     static constexpr int kDmtpVerifyBucketsB16[] = {2, 3, 4, 5, 6, 7, 8, 16, 9, 10, 11, 12, 13, 14, 15, 20, 32, 48, 64};
                     const bool wide_dmtp = (drafter_dmtp->dmtp_block_size > dmtp::kDmtpBlock);
@@ -2217,7 +2369,7 @@ public:
                     for (size_t bi = 0; bi < n_bkts; ++bi) {
                         const int tb = bkts[bi];
                         if (tb <= engine->spec_T_cap && !engine->has_spec_verify_graph(tb)) {
-                            if (eager_all_graphs || tb <= eager_max_t) {
+                            if (eager_all_graphs || tb <= eager_max_t || (wide_dmtp && tb == 16)) {
                                 engine->capture_spec_verify_graph(tb);
                             } else if (std::find(deferred_spec_verify_buckets.begin(),
                                                  deferred_spec_verify_buckets.end(), tb) == deferred_spec_verify_buckets.end()) {
@@ -2226,7 +2378,7 @@ public:
                         }
                     }
                 }
-                if (!engine->k4v4_only_kv) {
+                if (!engine->k4v4_only_kv && !engine->defect_only_kv) {
                     for (int tb = 4; tb <= max_tree_graph_T; tb += 4) {
                         if (eager_all_graphs || tb <= 16) {
                             engine->capture_tree_verify_graph(tb);
@@ -2387,7 +2539,7 @@ public:
             }
         } else {
             if (!drafter_path.empty()) engine->enable_drafter_taps();
-            if (!engine->cold_kv_enabled) {
+            if (!engine->cold_kv_blocks_graph()) {
                 engine->capture_decode_graph(1);
                 engine->capture_decode_graph(8);
             }
@@ -2406,7 +2558,7 @@ public:
                 if (k_draft_override > 0) drafter_eff_k = std::min(drafter_eff_k, k_draft_override);
                 drafter->capture_draft_graph(*engine, drafter_eff_k);
                 const int verify_T = 1 + drafter_eff_k;
-                if (!engine->cold_kv_enabled) {
+                if (!engine->cold_kv_blocks_graph()) {
                     for (int vt = 2; vt <= verify_T && vt <= engine->spec_T_cap; ++vt) {
                         engine->capture_spec_verify_graph(vt);
                     }
@@ -2428,7 +2580,7 @@ public:
                     ? std::max(sam_k, drafter_eff_k + sam_max_ext)
                     : sam_k;
                 const int sam_max_verify_T = std::min(max_verify_cap, 1 + want_max_draft);
-                if (!engine->cold_kv_enabled) {
+                if (!engine->cold_kv_blocks_graph()) {
                     for (int vt = 2; vt <= sam_max_verify_T; ++vt) {
                         engine->capture_spec_verify_graph(vt);
                     }
@@ -2444,6 +2596,18 @@ public:
         // P1-5: Join overlapped CPU tokenizer load right AFTER 20 GiB load_optc & graph capture!
         if (finish_tok_load) {
             finish_tok_load();
+        }
+        // Track A A9: Seed Low-RAM Host Zipf cache (background) & VRAM Zipf cache after `tok_` is joined (zero boot race!)
+        if (engine->host_ple && engine->host_ple->is_loaded()) {
+            if (engine->host_ple->has_host_zipf_cache()) {
+                auto [ht, hp] = build_qwen4_zipf_seed();
+                engine->host_ple->start_background_warm_host_zipf_vocab(std::move(ht), std::move(hp), /*pin_rows=*/true);
+            }
+            if (engine->host_ple->has_vram_cache()) {
+                auto [ht, hp] = build_qwen4_zipf_seed();
+                const size_t warmed_vram = engine->host_ple->prewarm_vram_zipf_vocab(ht.data(), ht.size(), hp.data(), hp.size());
+                printf("[OPTC-SERVER] Prewarmed PLE VRAM Zipf Cache: %zu hot unigram/bigram rows\n", warmed_vram);
+            }
         }
 
         // P1-2: Resolve EOS token IDs from ModelShape (legacy V fallback strictly gated on QWEN4_EXP + empty)
@@ -2473,6 +2637,12 @@ public:
         } else {
             think_end_tok = -1;
         }
+        if (supports_think_ && !tags.think_open.empty()) {
+            const auto think_open_enc = tok_->encode(tags.think_open);
+            think_open_tok = (think_open_enc.size() == 1) ? think_open_enc[0] : -1;
+        } else {
+            think_open_tok = -1;
+        }
 
         // Phase 3 Continuous Batching (`c=2..64`): initialize VMM paged QSA KV pool & lazy GDN/PLE slabs (0 VRAM idle!)
         max_cow_gdn_bytes_ = optc_qwen4_cow_gdn_max_bytes();
@@ -2485,7 +2655,7 @@ public:
         info_.vocab_size    = shape.vocab_size;
         info_.is_gpu_engine = true;
         info_.gpu_label     = std::string(prop_.name);
-        info_.kv_label      = k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless");
+        info_.kv_label      = defect_only_kv ? "DEFECT-544 (2.13 BPE)" : (k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"));
         info_.drafter_label = drafter_dmtp
             ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
             : (drafter_v3 ? "Arch B 1L AR" : (drafter ? "Stage3" : "Plain T=1"));
@@ -2537,6 +2707,12 @@ public:
 
     ~Qwen4Runner() override {
         stop_background_warmup();
+#if defined(_WIN32)
+        if (fast_loader_) {
+            fast_loader_->join_async_cleanup();
+            fast_loader_.reset();
+        }
+#endif
         if (engine) {
             engine->set_vmm_growth_guard(nullptr);
             if (engine->st_aux) (void)cudaStreamSynchronize(engine->st_aux);
@@ -2605,13 +2781,17 @@ public:
     void clear_caches_and_reset_sampling() override {
         std::lock_guard<std::mutex> lk(eng_mu);
         if (!engine) return;
+        if (engine->st_main) {
+            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+        }
         engine->clear_prefix_cache();
+        inplace_dmtp_prefix.valid = false;
+        inplace_dmtp_prefix.entry.reset();
+        inplace_dmtp_prethink_prefix.valid = false;
+        inplace_dmtp_prethink_prefix.entry.reset();
         spec_ctrl_.reset();
         if (qsa_kv_pool_.is_valid()) {
             qsa_kv_pool_.evict_all_prefix_cache();
-        }
-        if (engine->st_main) {
-            OPTC_CK(cudaStreamSynchronize(engine->st_main));
         }
         batch_cow_gdn_cache_.clear();
         batch_cow_pinned_pool_.clear();
@@ -2642,7 +2822,7 @@ public:
         RunnerDiagnostics d;
         std::lock_guard<std::mutex> lk(eng_mu);
         if (!engine) return d;
-        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv);
+        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv || engine->defect_only_kv);
         // P2-3: Wait for any async prefix archive before inspecting host capacities
         engine->wait_prefix_archive_done();
         d.leaked_bf16_snapshot_bytes += engine->leaked_bf16_snapshot_bytes();
@@ -2755,7 +2935,16 @@ public:
     }
 
     void start_background_warmup() override {
-        if (!engine || (deferred_spec_verify_buckets.empty() && deferred_tree_verify_buckets.empty())) {
+        const bool has_deferred_boot_cleanup =
+#if defined(_WIN32)
+            (fast_loader_ != nullptr);
+#else
+            false;
+#endif
+        const bool want_prethink_prealloc = qwen4_prethink_prefix_enabled() && think_open_tok >= 0;
+        if (!engine ||
+            (deferred_spec_verify_buckets.empty() && deferred_tree_verify_buckets.empty() &&
+             !has_deferred_boot_cleanup && !want_prethink_prealloc)) {
             return;
         }
         if (deferred_graph_thread_.joinable()) return;
@@ -2787,6 +2976,21 @@ public:
                         engine->capture_tree_verify_graph(tb);
                     }
                 })) return;
+            }
+#if defined(_WIN32)
+            if (fast_loader_) {
+                (void)run_one([&]() {
+                    if (fast_loader_) {
+                        fast_loader_->join_async_cleanup();
+                        fast_loader_.reset();
+                    }
+                });
+            }
+#endif
+            if (qwen4_prethink_prefix_enabled() && think_open_tok >= 0) {
+                (void)run_one([&]() {
+                    if (engine) engine->prealloc_prethink_pinned_slab();
+                });
             }
         });
     }
@@ -3042,6 +3246,51 @@ public:
                 }
             };
 
+            auto find_prethink_split_pos = [&](const std::vector<int32_t>& ids, size_t min_base) -> size_t {
+                static const size_t kMinPrethinkLen = static_cast<size_t>(
+                    std::max(16, optc_env_int("OPTC_QWEN4_PRETHINK_MIN_LEN", 2048)));
+                if (!qwen4_prethink_prefix_enabled() || think_open_tok < 0 || ids.size() < kMinPrethinkLen) {
+                    return 0;
+                }
+                const size_t lo = std::max<size_t>(min_base + 1, (ids.size() > 12) ? (ids.size() - 12) : 1);
+                for (size_t i = ids.size(); i > lo; --i) {
+                    if (ids[i - 1] == think_open_tok) {
+                        return i - 1;
+                    }
+                }
+                return 0;
+            };
+
+            auto save_dmtp_prethink_state = [&](size_t pt_pos, int tap_T_arg) {
+                if (!will_use_dmtp || pt_pos == 0 || pt_pos >= safe_ids.size()) return;
+                std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + pt_pos);
+                if (!engine->save_prethink_prefix_checkpoint(pt_ids, tap_T_arg)) {
+                    inplace_dmtp_prethink_prefix.valid = false;
+                    return;
+                }
+                const int H_eng = engine->rt.shape.hidden_size;
+                std::shared_ptr<DmtpPrefixEntry> ep;
+                if (inplace_dmtp_prethink_prefix.entry && inplace_dmtp_prethink_prefix.entry.use_count() == 1) {
+                    ep = std::move(inplace_dmtp_prethink_prefix.entry);
+                } else {
+                    ep = std::make_shared<DmtpPrefixEntry>();
+                }
+                inplace_dmtp_prethink_prefix.valid = false;
+                ep->token_ids     = std::move(pt_ids);
+                ep->dmtp_pos_base = dmtp_pos_base;
+                ep->dmtp_kv_len   = static_cast<int>(pt_pos) - dmtp_pos_base;
+                ep->mtp_kv_len    = ep->dmtp_kv_len - 1;
+                ep->pending_x_4H.resize(static_cast<size_t>(4 * H_eng));
+                OPTC_CK(cudaMemcpyAsync(
+                    ep->pending_x_4H.data(), dmtp_io.d_pending_x_4H,
+                    ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
+                    cudaMemcpyDeviceToHost, engine->st_main));
+                drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
+                inplace_dmtp_prethink_prefix.entry         = std::move(ep);
+                inplace_dmtp_prethink_prefix.kv_generation = engine->inplace_prefix_generation();
+                inplace_dmtp_prethink_prefix.valid         = true;
+            };
+
             auto save_dmtp_prefix_states = [&](int logits_row_arg, int tap_T_arg) {
                 const size_t L_cur = safe_ids.size();
                 const int H_eng = engine->rt.shape.hidden_size;
@@ -3075,14 +3324,21 @@ public:
                         ep->pending_x_4H.size() * sizeof(__nv_bfloat16),
                         cudaMemcpyDeviceToHost, engine->st_main));
                     if (L_cur > 4096) {
-                        // Wave Z5 (VSM #6): O(1) in-place prefix snapshot (skips 70+ MB append-only KV!)
-                        drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main);
+                        // Wave Z5/Z6-1b: O(1) pinned async in-place prefix snapshot (zero host stall on TTFT!)
+                        drafter_dmtp->save_snapshot_inplace_prefix(ep->snap, engine->st_main, /*sync=*/false);
                     } else {
                         drafter_dmtp->save_snapshot(ep->snap, engine->st_main);
                     }
                     inplace_dmtp_prefix.entry = std::move(ep);
                     inplace_dmtp_prefix.kv_generation = engine->inplace_prefix_generation();
                     inplace_dmtp_prefix.valid = true;
+                    if (inplace_dmtp_prethink_prefix.valid && inplace_dmtp_prethink_prefix.entry != nullptr) {
+                        if (engine->match_prethink_prefix(safe_ids) == InplacePrefixMatch::PREFIX_EXT) {
+                            inplace_dmtp_prethink_prefix.kv_generation = inplace_dmtp_prefix.kv_generation;
+                        } else {
+                            inplace_dmtp_prethink_prefix.valid = false;
+                        }
+                    }
                     saved_dmtp_snap = true;
                 }
                 if (L_cur <= 4096) {
@@ -3233,12 +3489,23 @@ public:
                         " exceeds max_seq_cap " + std::to_string(engine->max_seq_cap));
                 }
                 const size_t step_sz = (engine->gdn_tc_max_T >= 64) ? static_cast<size_t>(engine->gdn_tc_max_T) : 12;
-                if (will_use_dmtp &&
+                const bool dmtp_ext_primary =
+                    will_use_dmtp &&
                     inplace_dmtp_prefix.valid &&
                     inplace_dmtp_prefix.entry != nullptr &&
                     inplace_dmtp_prefix.kv_generation == engine->inplace_prefix_generation() &&
-                    engine->match_inplace_prefix(safe_ids, /*allow_extension=*/true) == InplacePrefixMatch::PREFIX_EXT) {
-                    const size_t L_old = inplace_dmtp_prefix.entry->token_ids.size();
+                    engine->match_inplace_prefix_primary(safe_ids, /*allow_extension=*/true) == InplacePrefixMatch::PREFIX_EXT;
+                const bool dmtp_ext_prethink =
+                    !dmtp_ext_primary &&
+                    will_use_dmtp &&
+                    inplace_dmtp_prethink_prefix.valid &&
+                    inplace_dmtp_prethink_prefix.entry != nullptr &&
+                    inplace_dmtp_prethink_prefix.kv_generation == engine->inplace_prefix_generation() &&
+                    engine->match_prethink_prefix(safe_ids) == InplacePrefixMatch::PREFIX_EXT;
+                if (dmtp_ext_primary || dmtp_ext_prethink) {
+                    std::shared_ptr<DmtpPrefixEntry> ext_src_entry =
+                        dmtp_ext_primary ? inplace_dmtp_prefix.entry : inplace_dmtp_prethink_prefix.entry;
+                    const size_t L_old = ext_src_entry->token_ids.size();
                     const size_t L_new = safe_ids.size();
                     const size_t delta = L_new - L_old;
                     const int H_eng = engine->rt.shape.hidden_size;
@@ -3247,11 +3514,11 @@ public:
                         drafter_dmtp->max_ctx / 2,
                         std::max(4096, (req.max_tokens > 0 ? req.max_tokens : 4096)));
                     const bool fits_dmtp_kv =
-                        (inplace_dmtp_prefix.entry->dmtp_kv_len + static_cast<int>(delta) <= drafter_dmtp->max_ctx);
+                        (ext_src_entry->dmtp_kv_len + static_cast<int>(delta) <= drafter_dmtp->max_ctx);
                     const bool prefer_tail_reset =
                         (W_tail > 0 && delta >= static_cast<size_t>(W_tail) &&
                          W_tail <= engine->tap_buf_cap && W_tail <= dmtp_io.max_chunk_T &&
-                         inplace_dmtp_prefix.entry->dmtp_kv_len + static_cast<int>(delta) + decode_headroom > drafter_dmtp->max_ctx);
+                         ext_src_entry->dmtp_kv_len + static_cast<int>(delta) + decode_headroom > drafter_dmtp->max_ctx);
                     const bool can_extend_dmtp_kv = fits_dmtp_kv && !prefer_tail_reset;
                     const size_t reset_win = (W_tail > 0) ? std::min(delta, static_cast<size_t>(W_tail)) : 0;
                     const bool can_reset_dmtp_tail =
@@ -3263,19 +3530,23 @@ public:
                         struct ExtGuard {
                             OptcEngine* eng;
                             InplaceDmtpPrefixEntry* dmtp_ck;
+                            InplaceDmtpPrefixEntry* dmtp_pt_ck;
                             bool committed = false;
                             ~ExtGuard() {
                                 if (!committed) {
                                     if (eng) eng->invalidate_inplace_prefix();
                                     if (dmtp_ck) dmtp_ck->valid = false;
+                                    if (dmtp_pt_ck) dmtp_pt_ck->valid = false;
                                 }
                             }
-                        } ext_guard{engine.get(), &inplace_dmtp_prefix};
+                        } ext_guard{engine.get(), &inplace_dmtp_prefix, &inplace_dmtp_prethink_prefix};
 
                         if (can_extend_dmtp_kv) {
-                            const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
+                            const int restored_len = dmtp_ext_prethink
+                                ? engine->try_restore_prethink_prefix(safe_ids, /*sync=*/false)
+                                : engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/false);
                             if (restored_len == static_cast<int>(L_old)) {
-                                const auto& entry = *inplace_dmtp_prefix.entry;
+                                const auto& entry = *ext_src_entry;
                                 drafter_dmtp->restore_snapshot_inplace_prefix(entry.snap, engine->st_main);
                                 OPTC_CK(cudaMemcpyAsync(
                                     dmtp_io.d_pending_x_4H, entry.pending_x_4H.data(),
@@ -3289,14 +3560,19 @@ public:
                                 if (dmtp_kv_len > 0 && mtp_kv_len == dmtp_kv_len - 1) {
                                     dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[L_old], mtp_kv_len, 1);
                                     mtp_kv_len = dmtp_kv_len;
-                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
                                 }
                                 drafter_dmtp->observe_session_tokens(safe_ids.data() + L_old, static_cast<int>(delta), engine->st_main);
                                 engine->tap_capture_all_prefill = true;
                                 engine->tap_capture_tail_n      = 0;
                                 const size_t chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
-                                for (size_t off = L_old; off < L_new; off += chunk_cap) {
-                                    const size_t len = std::min(chunk_cap, L_new - off);
+                                const size_t prethink_pos = find_prethink_split_pos(safe_ids, L_old);
+                                size_t off = L_old;
+                                while (off < L_new) {
+                                    size_t len = std::min(chunk_cap, L_new - off);
+                                    if (prethink_pos > off && prethink_pos < off + len) {
+                                        len = prethink_pos - off;
+                                    }
+                                    const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                                     const bool is_last = (off + len >= L_new);
                                     const int rel_off = static_cast<int>(off) - dmtp_pos_base;
                                     std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
@@ -3316,7 +3592,7 @@ public:
                                         static_cast<int32_t>(len), rel_off,
                                         engine->st_main, skip_swa, last_T);
 
-                                    const size_t mtp_n = is_last ? (len - 1) : len;
+                                    const size_t mtp_n = (is_last || is_prethink_cut) ? (len - 1) : len;
                                     if (mtp_n > 0) {
                                         dmtp_ingest_mtp_rows(
                                             engine->last_layer_dX(),
@@ -3324,15 +3600,24 @@ public:
                                             rel_off,
                                             static_cast<int>(mtp_n));
                                     }
-                                    if (is_last) {
+                                    if (is_last || is_prethink_cut) {
                                         OPTC_CK(cudaMemcpyAsync(
                                             dmtp_io.d_pending_x_4H,
                                             engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
                                             static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
                                             cudaMemcpyDeviceToDevice, engine->st_main));
                                     }
-                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                                    if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                    if (is_prethink_cut) {
+                                        save_dmtp_prethink_state(prethink_pos, last_T);
+                                        const int pt_kv_len = static_cast<int>(prethink_pos) - dmtp_pos_base;
+                                        if (pt_kv_len > 0) {
+                                            dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[prethink_pos], pt_kv_len - 1, 1);
+                                        }
+                                    } else {
+                                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                        if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                    }
+                                    off += len;
                                 }
                                 dmtp_kv_len = static_cast<int>(L_new) - dmtp_pos_base;
                                 mtp_kv_len  = dmtp_kv_len - 1;
@@ -3344,14 +3629,22 @@ public:
                                 prefill_handled = true;
                             }
                         } else if (can_reset_dmtp_tail) {
-                            const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/true);
+                            const int restored_len = dmtp_ext_prethink
+                                ? engine->try_restore_prethink_prefix(safe_ids, /*sync=*/true)
+                                : engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/true);
                             if (restored_len == static_cast<int>(L_old)) {
                                 const size_t split_pos = L_new - reset_win;
+                                const size_t prethink_pos = find_prethink_split_pos(safe_ids, std::max(L_old, split_pos));
                                 dmtp_pos_base = static_cast<int>(split_pos);
                                 bool dmtp_reset_done = false;
                                 bool dmtp_obs_done   = false;
-                                for (size_t off = L_old; off < L_new; off += step_sz) {
-                                    const size_t len = std::min(step_sz, L_new - off);
+                                size_t off = L_old;
+                                while (off < L_new) {
+                                    size_t len = std::min(step_sz, L_new - off);
+                                    if (prethink_pos > off && prethink_pos < off + len) {
+                                        len = prethink_pos - off;
+                                    }
+                                    const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                                     const bool is_last = (off + len >= L_new);
                                     const size_t next_off = off + len;
                                     const int32_t* next_ptr = (next_off < L_new) ? (safe_ids.data() + next_off) : nullptr;
@@ -3393,7 +3686,7 @@ public:
                                             engine->tap_buffer_device(), nullptr, nullptr, nullptr,
                                             static_cast<int32_t>(ov_n), rel_off,
                                             engine->st_main, skip_swa, last_T);
-                                        const size_t mtp_n = is_last ? (ov_n - 1) : ov_n;
+                                        const size_t mtp_n = (is_last || is_prethink_cut) ? (ov_n - 1) : ov_n;
                                         if (mtp_n > 0) {
                                             dmtp_ingest_mtp_rows(
                                                 engine->last_layer_dX() + local_row0 * 4 * static_cast<size_t>(H_eng),
@@ -3401,16 +3694,25 @@ public:
                                                 rel_off,
                                                 static_cast<int>(mtp_n));
                                         }
-                                        if (is_last) {
+                                        if (is_last || is_prethink_cut) {
                                             OPTC_CK(cudaMemcpyAsync(
                                                 dmtp_io.d_pending_x_4H,
                                                 engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
                                                 static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
                                                 cudaMemcpyDeviceToDevice, engine->st_main));
                                         }
-                                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                                        if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                        if (is_prethink_cut) {
+                                            save_dmtp_prethink_state(prethink_pos, last_T);
+                                            const int pt_kv_len = static_cast<int>(prethink_pos) - dmtp_pos_base;
+                                            if (pt_kv_len > 0) {
+                                                dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[prethink_pos], pt_kv_len - 1, 1);
+                                            }
+                                        } else {
+                                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                            if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                        }
                                     }
+                                    off += len;
                                 }
                                 engine->tap_capture_tail_n = 0;
                                 if (!dmtp_obs_done) {
@@ -3438,8 +3740,14 @@ public:
                     const int restored_len = engine->try_restore_inplace_prefix(safe_ids, /*allow_extension=*/true, nullptr, /*sync=*/true);
                     if (restored_len > 0) {
                         if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
-                        for (size_t off = static_cast<size_t>(restored_len); off < safe_ids.size(); off += step_sz) {
-                            const size_t len = std::min(step_sz, safe_ids.size() - off);
+                        const size_t prethink_pos = find_prethink_split_pos(safe_ids, static_cast<size_t>(restored_len));
+                        size_t off = static_cast<size_t>(restored_len);
+                        while (off < safe_ids.size()) {
+                            size_t len = std::min(step_sz, safe_ids.size() - off);
+                            if (prethink_pos > off && prethink_pos < off + len) {
+                                len = prethink_pos - off;
+                            }
+                            const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                             const bool is_last = (off + len >= safe_ids.size());
                             const size_t next_off = off + len;
                             const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
@@ -3449,6 +3757,11 @@ public:
                             next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
                             last_T = engine->last_tap_T;
                             last_pos_off = static_cast<int>(len) - 1;
+                            if (is_prethink_cut) {
+                                std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
+                                (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                            }
+                            off += len;
                         }
                         st.cache_n = restored_len;
                         if (short_ttft_z1) {
@@ -3490,6 +3803,7 @@ public:
                     const bool can_unified_tail = (W_tail > 0)
                         && (W_tail <= engine->tap_buf_cap)
                         && (W_tail <= dmtp_io.max_chunk_T);
+                    const size_t prethink_pos = find_prethink_split_pos(safe_ids, split_pos);
 
                     if (can_unified_tail) {
                         // Wave H #2b: Unified Zero-Split Prefill Loop!
@@ -3500,8 +3814,13 @@ public:
                         // into `dTapBuf[5, ov_n, H]` and ingest `[0 .. L - split_pos - 1]` hole-free into DMTP + MTP-T1!
                         bool dmtp_reset_done = false;
                         bool dmtp_obs_done   = false;
-                        for (size_t off = 0; off < L; off += step_sz) {
-                            const size_t len = std::min(step_sz, L - off);
+                        size_t off = 0;
+                        while (off < L) {
+                            size_t len = std::min(step_sz, L - off);
+                            if (prethink_pos > off && prethink_pos < off + len) {
+                                len = prethink_pos - off;
+                            }
+                            const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                             const bool is_last = (off + len >= L);
                             const size_t next_off = off + len;
                             const int32_t* next_ptr = (next_off < L) ? (safe_ids.data() + next_off) : nullptr;
@@ -3548,7 +3867,7 @@ public:
                                     engine->st_main, skip_swa, last_T);
 
                                 // 2) MTP-T1 KV-only prep for `[rel_off .. rel_off + mtp_n - 1]` using shifted `safe_ids[pos + 1]`
-                                const size_t mtp_n = is_last ? (ov_n - 1) : ov_n;
+                                const size_t mtp_n = (is_last || is_prethink_cut) ? (ov_n - 1) : ov_n;
                                 if (mtp_n > 0) {
                                     dmtp_ingest_mtp_rows(
                                         engine->last_layer_dX() + local_row0 * 4 * static_cast<size_t>(H_eng),
@@ -3556,16 +3875,25 @@ public:
                                         rel_off,
                                         static_cast<int>(mtp_n));
                                 }
-                                if (is_last) {
+                                if (is_last || is_prethink_cut) {
                                     OPTC_CK(cudaMemcpyAsync(
                                         dmtp_io.d_pending_x_4H,
                                         engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
                                         static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
                                         cudaMemcpyDeviceToDevice, engine->st_main));
                                 }
-                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                                if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                if (is_prethink_cut) {
+                                    save_dmtp_prethink_state(prethink_pos, last_T);
+                                    const int pt_kv_len = static_cast<int>(prethink_pos) - dmtp_pos_base;
+                                    if (pt_kv_len > 0) {
+                                        dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[prethink_pos], pt_kv_len - 1, 1);
+                                    }
+                                } else {
+                                    OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                    if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                                }
                             }
+                            off += len;
                         }
                         engine->tap_capture_tail_n = 0;
                         if (!dmtp_obs_done) {
@@ -3588,8 +3916,13 @@ public:
                         drafter_dmtp->observe_session_tokens(safe_ids.data(), static_cast<int>(L), engine->st_main);
                         engine->tap_capture_all_prefill = true;
                         const size_t chunk_cap = std::min({step_sz, static_cast<size_t>(std::max(1, engine->tap_buf_cap)), static_cast<size_t>(dmtp_io.max_chunk_T)});
-                        for (size_t off = split_pos; off < L; off += chunk_cap) {
-                            const size_t len = std::min(chunk_cap, L - off);
+                        size_t off = split_pos;
+                        while (off < L) {
+                            size_t len = std::min(chunk_cap, L - off);
+                            if (prethink_pos > off && prethink_pos < off + len) {
+                                len = prethink_pos - off;
+                            }
+                            const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                             const bool is_last = (off + len >= L);
                             const int rel_off = static_cast<int>(off) - dmtp_pos_base;
                             std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
@@ -3609,7 +3942,7 @@ public:
                                 static_cast<int32_t>(len), rel_off,
                                 engine->st_main, skip_swa, last_T);
 
-                            const size_t mtp_n = is_last ? (len - 1) : len;
+                            const size_t mtp_n = (is_last || is_prethink_cut) ? (len - 1) : len;
                             if (mtp_n > 0) {
                                 dmtp_ingest_mtp_rows(
                                     engine->last_layer_dX(),
@@ -3617,15 +3950,24 @@ public:
                                     rel_off,
                                     static_cast<int>(mtp_n));
                             }
-                            if (is_last) {
+                            if (is_last || is_prethink_cut) {
                                 OPTC_CK(cudaMemcpyAsync(
                                     dmtp_io.d_pending_x_4H,
                                     engine->last_layer_dX() + static_cast<size_t>(len - 1) * 4 * H_eng,
                                     static_cast<size_t>(4 * H_eng) * sizeof(__nv_bfloat16),
                                     cudaMemcpyDeviceToDevice, engine->st_main));
                             }
-                            OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                            if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                            if (is_prethink_cut) {
+                                save_dmtp_prethink_state(prethink_pos, last_T);
+                                const int pt_kv_len = static_cast<int>(prethink_pos) - dmtp_pos_base;
+                                if (pt_kv_len > 0) {
+                                    dmtp_ingest_mtp_rows(dmtp_io.d_pending_x_4H, &safe_ids[prethink_pos], pt_kv_len - 1, 1);
+                                }
+                            } else {
+                                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                                if (is_last && short_ttft_z1) engine->note_prefill_stream_synced();
+                            }
+                            off += len;
                         }
                     }
                     dmtp_kv_len = static_cast<int>(L) - dmtp_pos_base;
@@ -3683,8 +4025,14 @@ public:
                 } else {
                     // Full-speed Wave 8B Track-B chunked prefill (zero V3/DMTP tap overhead when SoloSpec / T=1 active!)
                     if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
-                    for (size_t off = 0; off < safe_ids.size(); off += step_sz) {
+                    const size_t prethink_pos = find_prethink_split_pos(safe_ids, 0);
+                    size_t off = 0;
+                    while (off < safe_ids.size()) {
                         size_t len = std::min(step_sz, safe_ids.size() - off);
+                        if (prethink_pos > off && prethink_pos < off + len) {
+                            len = prethink_pos - off;
+                        }
+                        const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
                         const bool is_last = (off + len >= safe_ids.size());
                         const size_t next_off = off + len;
                         const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
@@ -3694,6 +4042,11 @@ public:
                         next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
                         last_T = engine->last_tap_T;
                         last_pos_off = static_cast<int>(len) - 1;
+                        if (is_prethink_cut) {
+                            std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
+                            (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                        }
+                        off += len;
                     }
                     if (short_ttft_z1) {
                         const bool saved_z1 = engine->save_prefix_checkpoint_z1(
@@ -5166,7 +5519,7 @@ public:
                     adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
                     const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
                     const float tau_sam_ext   = dmtp_sam_tail_tau();
-                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv;
+                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv;
                     const int tree_size       = dmtp_tree_size();
                     const float tree_min_u    = dmtp_tree_min_uncert();
                     const auto& temp_ramp     = dmtp_draft_temp_ramp();
@@ -9255,6 +9608,7 @@ private:
         if (engine->loop_enabled()) { disable_batching("loop_adapter_enabled"); return; }
         if (engine->has_causal_ema_router()) { disable_batching("causal_ema_router_enabled"); return; }
         if (engine->use_defect_kidx_z2) { disable_batching("defect_kidx_z2_enabled"); return; }
+        if (engine->defect_only_kv) { disable_batching("defect_kv_enabled"); return; }
         if (slab_info_.base_ptr == nullptr || slab_info_.total_bytes == 0ULL) {
             disable_batching("solo_recurrent_slab_unavailable");
             return;
@@ -9508,6 +9862,7 @@ private:
         dmtp_kv_slot_stride_bytes_ = 0ULL;
         bool batch_spec_enabled    = false;
         if (drafter_dmtp != nullptr &&
+            !engine->vocab_block_embed &&
             engine->rt.shape.hidden_size == drafter_dmtp->H &&
             drafter_dmtp->dmtp_num_layers == q4::kDmtpLayers &&
             drafter_dmtp->dmtp_total_drafts >= 1 &&
@@ -9545,10 +9900,11 @@ private:
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.batch_spec_default_on          = true;
-        batch_caps_.batch_spec_auto_max_slots      = 3;
+        // Wave Z6-5a/5b: Graphed batched verify + graphed batched DMTP draft beat plain decode across ALL c=2..8!
+        batch_caps_.batch_spec_auto_max_slots      = q4::kDmtpBatchMaxSlots;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        // Auto mode enables `c=2..3` (`K=7/4, T<=16`); `OPTC_BATCH_SPEC=1` enables full `c=2..8` (`K_low=7, K_high=1`).
-        // `submit_batch_step()` clamps effective K per step so `T_verify <= 16` unless explicit env override exceeds it.
+        // Auto mode enables full `c=2..8` (`K_low=7, K_high=1`); `submit_batch_step()` clamps effective K per step
+        // so `T_verify <= 16` unless an explicit env override exceeds it.
         batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
@@ -9773,7 +10129,10 @@ private:
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
+    bool defect_only_kv = false;
+    std::string defect_kv_codebook_path;
     bool cold_kv_enabled = false;
+    bool vocab_block_embed_ = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
     std::string defect_kidx_codebook_path;
@@ -9806,6 +10165,10 @@ private:
     std::vector<std::shared_ptr<DmtpPrefixEntry>> dmtp_prefix_recycle;
     static constexpr size_t kMaxDmtpPrefixCache = 4;
     InplaceDmtpPrefixEntry inplace_dmtp_prefix;
+    InplaceDmtpPrefixEntry inplace_dmtp_prethink_prefix;
+#if defined(_WIN32)
+    std::unique_ptr<q4::FastBootLoaderBox> fast_loader_;
+#endif
     MappedTopKDistBuf sampled_topk_buf;
     bool v3_use_sam = false;
     bool dmtp_use_sam = false;
@@ -9835,6 +10198,7 @@ private:
     std::string think_wrap_str;
     std::vector<int32_t> think_wrap_raw_ids;
     int32_t think_end_tok = -1;
+    int32_t think_open_tok = -1;
 
     std::atomic<bool> deferred_graph_stop_{false};
     std::thread deferred_graph_thread_;

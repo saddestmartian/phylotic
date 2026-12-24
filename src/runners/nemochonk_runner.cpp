@@ -640,9 +640,10 @@ inline size_t align256(size_t n) noexcept {
 // Section 4: Weight & State Structures
 // ============================================================================
 enum class KvMode : int {
-    FP16 = 0,
-    K8V8 = 1,
-    K4V4 = 2,
+    FP16   = 0,
+    K8V8   = 1,
+    K4V4   = 2,
+    DEFECT = 3,
 };
 
 enum class MixerKind : int {
@@ -1063,7 +1064,9 @@ public:
     {
         auto t_boot0 = std::chrono::steady_clock::now();
 
-        if (cfg_.k4v4_only_kv) {
+        if (cfg_.defect_kv) {
+            kv_mode_ = KvMode::DEFECT;
+        } else if (cfg_.k4v4_only_kv) {
             kv_mode_ = KvMode::K4V4;
         } else if (cfg_.k8v8_only_explicit_off) {
             kv_mode_ = KvMode::FP16;
@@ -1072,6 +1075,7 @@ public:
         }
         use_fp8_dsa_ = optc_nemo_fp8_dsa();
         use_vmm_kv_  = optc_nemo_env_flag("OPTC_VMM_KV", true);
+        vocab_block_embed_ = cfg_.vocab_block_embed || optc_nemo_env_flag("OPTC_VOCAB_BLOCK", false);
 
         // Extract exact NemoChonk dimensions from ParsedModelMeta
         n_layers_          = shape_.n_layers;
@@ -1170,7 +1174,14 @@ public:
         uint64_t drf_fstart = 0, drf_fend = 0;
         const bool tgt_contig = fast_boot::can_map_contiguous(target_rd, tgt_fstart, tgt_fend);
         const bool drf_contig = (!draft_rd) || fast_boot::can_map_contiguous(*draft_rd, drf_fstart, drf_fend);
-        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+        if (vocab_block_embed_ && tgt_contig && target_rd.has("embed_tokens.weight") &&
+            (H_ % 64) == 0 && (H_ / 64) <= 64) {
+            const auto& ee = target_rd.entry("embed_tokens.weight");
+            if (ee.data_offset == tgt_fstart) {
+                tgt_fstart = align_up(ee.data_offset + ee.nbytes, kOptcAlign);
+            }
+        }
+        const uint64_t tgt_payload = (tgt_contig && tgt_fend > tgt_fstart) ? (tgt_fend - tgt_fstart) : 0ULL;
         const uint64_t drf_payload = (draft_rd && drf_contig) ? (drf_fend - drf_fstart) : 0ULL;
 
 #if defined(_WIN32)
@@ -1330,7 +1341,9 @@ public:
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
         const char* dsa_tag = use_fp8_dsa_ ? "FP8-DSA" : "FP16-DSA";
-        info_.kv_label      = (kv_mode_ == KvMode::K8V8)
+        info_.kv_label      = (kv_mode_ == KvMode::DEFECT)
+                                ? (std::string("DEFECT-544 (2.13 BPE, 8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
+                            : (kv_mode_ == KvMode::K8V8)
                                 ? (std::string("K8V8-only (8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
                             : (kv_mode_ == KvMode::K4V4)
                                 ? (std::string("K4V4-only (8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
@@ -1367,7 +1380,7 @@ public:
             if (!ec) model_file_size = static_cast<uint64_t>(sz);
             disk_model_fp_ = DiskKvCache::make_model_fingerprint(
                 info_.model_id, info_.arch_family, model_file_size);
-            disk_kv_mode_ = std::string(kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16"))
+            disk_kv_mode_ = std::string(kv_mode_ == KvMode::DEFECT ? "defect" : (kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16")))
                           + (use_fp8_dsa_ ? "_fp8dsa" : "_fp16dsa")
                           + (drafter_enabled_ ? ("_df2_" + std::to_string(dflash_cfg_.n_layers) + "l") : "_nodf2");
             if (!cfg_.kv_cache_dir.empty()) {
@@ -1415,7 +1428,7 @@ public:
             "Drafter=%s | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(), n_layers_, n_gdp_layers_, n_qsa_layers_,
             n_moe_layers_, E_, top_k_, H_, V_, boot_ms_,
-            (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16")),
+            (kv_mode_ == KvMode::DEFECT ? "DEFECT-544" : (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16"))),
             dsa_tag, max_ctx_, prefill_chunk_,
             vmm_kv_active_ ? "ON" : (use_vmm_kv_ ? "FALLBACK" : "OFF"),
             static_cast<double>(vmm_res_b) / 1048576.0,
@@ -1806,7 +1819,34 @@ private:
             return queue_exl3_bank(rd, *weight_arena_, jobs, pfx, E, K, N, contiguous_base, contiguous_fstart);
         };
 
-        d_embed_w_       = qt.template operator()<__nv_bfloat16>("embed_tokens.weight");
+        const bool vb1_can_skip = (contiguous_base == nullptr) ||
+            (rd.has("embed_tokens.weight") && rd.entry("embed_tokens.weight").data_offset < contiguous_fstart);
+        if (vocab_block_embed_ && rd.has("embed_tokens.weight") && (H_ % 64) == 0 && (H_ / 64) <= 64 && vb1_can_skip) {
+            d_embed_w_ = nullptr;
+            const auto& ee = rd.entry("embed_tokens.weight");
+            __nv_bfloat16* d_tmp_emb = nullptr;
+            OPTC_CK(cudaMalloc(&d_tmp_emb, static_cast<size_t>(ee.nbytes)));
+            try {
+                nemo_launch::TensorUploadJobPod job{ee.data_offset, ee.nbytes, d_tmp_emb, ee.fnv1a_64, "embed_tokens.weight"};
+                nemo_launch::bulk_upload_tensors(rd, &job, 1, optc_nemo_verify_checksum(), st_main_);
+                auto tv0 = std::chrono::steady_clock::now();
+                size_t cmp_bytes = 0;
+                vb1_embed_.reset(nemo_launch::create_vocab_block_v1_from_bf16(d_tmp_emb, V_, H_, st_main_, &cmp_bytes));
+                auto tv1 = std::chrono::steady_clock::now();
+                const double pack_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                const double raw_mb  = static_cast<double>(ee.nbytes) / (1024.0 * 1024.0);
+                const double cmp_mb  = static_cast<double>(cmp_bytes) / (1024.0 * 1024.0);
+                std::fprintf(stderr,
+                    "[nemochonk] vocab-block-v1 embed_tokens ACTIVE (0-bit exact): %.1f MiB -> %.1f MiB (saved %.1f MiB in %.1f ms)\n",
+                    raw_mb, cmp_mb, raw_mb - cmp_mb, pack_ms);
+            } catch (...) {
+                cudaFree(d_tmp_emb);
+                throw;
+            }
+            OPTC_CK(cudaFree(d_tmp_emb));
+        } else {
+            d_embed_w_       = qt.template operator()<__nv_bfloat16>("embed_tokens.weight");
+        }
         d_readout_logit_ = qt.template operator()<float>("wide_residual_readout.read_logit");
         d_final_norm_w_  = qt.template operator()<float>("final_norm.weight");
         lm_head_         = ql("lm_head", H_, V_);
@@ -2204,9 +2244,10 @@ private:
             // Wave 2B Lever #4: When OPTC_VMM_KV=1, back per-layer QSA KV & DSA pools with lazy
             // VmmLazyKvArena (0 physical VRAM until committed on demand!); keep <2 MiB scale arrays
             // in runtime_arena_ to avoid 2 MiB VMM chunk rounding bloat.
-            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
-                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
-                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16)   ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8)   ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                       : (kv_mode_ == KvMode::DEFECT) ? (kv_slots * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                                      : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
             const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
             const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
                                                        : (kv_slots * idx_d_ * sizeof(__half));
@@ -2514,9 +2555,10 @@ private:
         vmm_kv_active_ = false;
         vmm_committed_slots_ = 0;
         if (use_vmm_kv_ && n_qsa_layers_ > 0) {
-            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
-                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
-                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16)   ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8)   ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                       : (kv_mode_ == KvMode::DEFECT) ? (kv_slots * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                                      : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
             const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
             const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
                                                        : (kv_slots * idx_d_ * sizeof(__half));
@@ -2587,8 +2629,9 @@ private:
                     kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                     kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                 } else {
-                    kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
-                    kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
+                    const size_t u_bpt = (kv_mode_ == KvMode::DEFECT) ? static_cast<size_t>(qsa_d_ / 4) : static_cast<size_t>(qsa_d_ / 2);
+                    kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * u_bpt);
+                    kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * u_bpt);
                     kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                     kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                 }
@@ -2859,9 +2902,10 @@ private:
         if (aligned_slots <= vmm_committed_slots_) return;
 
         const size_t n = static_cast<size_t>(aligned_slots);
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
-                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (n * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (n * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (n * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
                                               : (n * idx_d_ * sizeof(__half));
@@ -2934,9 +2978,10 @@ private:
             num_kv_pages_,
             (clamped + nemo_launch::kKvPageSize - 1) / nemo_launch::kKvPageSize);
         const size_t n = static_cast<size_t>(pages) * nemo_launch::kKvPageSize;
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
-                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (n * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (n * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (n * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
                                               : (n * idx_d_ * sizeof(__half));
@@ -3335,8 +3380,12 @@ private:
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [T, 3, H] FP32
         const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
-        nemo_launch::launch_embed_expand_3stream(
-            d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+        if (vb1_embed_) {
+            nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), tok_in_ptr, d_streams_, T, stream);
+        } else {
+            nemo_launch::launch_embed_expand_3stream(
+                d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+        }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         // Wave N5 Async #2: Evaluate `pos + 1 > idx_budget_` ONCE per step to gate all 8 QSA DSA score+topk If-nodes!
@@ -3621,6 +3670,11 @@ private:
                         d_qsa_k_, d_qsa_v_,
                         nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8, kv.K_scales, kv.V_scales,
                         d_page_table_, scatter_pos_ptr, T, stream);
+                } else if (kv_mode_ == KvMode::DEFECT) {
+                    nope_mqa_kv_scatter_defect(
+                        d_qsa_k_, d_qsa_v_,
+                        kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                        d_page_table_, scatter_pos_ptr, T, stream);
                 } else {
                     nope_mqa_kv_scatter_k4v4(
                         d_qsa_k_, d_qsa_v_,
@@ -3638,7 +3692,26 @@ private:
                 const int  mqa_dec_splits = (T <= 16)
                     ? kNopeMqaDecodeSplits
                     : std::max(8, std::min(64, 1024 / T));
-                if (kv_mode_ == KvMode::K4V4) {
+                if (kv_mode_ == KvMode::DEFECT) {
+                    if (is_tree_verify) {
+                        nope_mqa_decode_defect_tree_plan(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_tree_plan_, d_dsa_topk_, idx_budget_,
+                            d_qsa_dec_scratch_, d_qsa_o_,
+                            T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream);
+                    } else if (use_mqa_decode_path) {
+                        nope_mqa_decode_defect(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
+                            d_qsa_dec_scratch_, d_qsa_o_,
+                            T, qsa_hq_, mqa_dec_splits, attn_scale, stream);
+                    } else {
+                        nope_mqa_prefill_defect(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
+                            d_qsa_o_, T, qsa_hq_, attn_scale, stream);
+                    }
+                } else if (kv_mode_ == KvMode::K4V4) {
                     if (is_tree_verify) {
                         nope_mqa_decode_k4v4_tree_plan(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
@@ -3908,10 +3981,16 @@ private:
         // 1) Wave N5 1-Launch Fused Prepare [anchor_tok, mask x (B-1)] + Embed Lookup + Layer-0 RMSNorm!
         const float* norm0_w = (dflash_cfg_.n_layers > 0) ? dflash_layers_[0].input_norm_w : nullptr;
         __nv_bfloat16* x_norm0 = (dflash_cfg_.n_layers > 0) ? d_draft_norm_ : nullptr;
-        nemo_launch::launch_dflash2_prepare_embed_norm0(
-            d_embed_w_, norm0_w, d_anchor_tok_, d_anchor_pos_,
-            d_draft_h_, x_norm0, B, H_d, V_, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps,
-            stream, /*out_block_tok=*/nullptr, /*out_block_pos=*/nullptr);
+        if (vb1_embed_ && H_d == H_) {
+            nemo_launch::launch_vb1_dflash2_prepare_embed_norm0(
+                vb1_embed_.get(), norm0_w, d_anchor_tok_,
+                d_draft_h_, x_norm0, B, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps, stream);
+        } else {
+            nemo_launch::launch_dflash2_prepare_embed_norm0(
+                d_embed_w_, norm0_w, d_anchor_tok_, d_anchor_pos_,
+                d_draft_h_, x_norm0, B, H_d, V_, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps,
+                stream, /*out_block_tok=*/nullptr, /*out_block_pos=*/nullptr);
+        }
 
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
             const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
@@ -4212,7 +4291,8 @@ private:
                 d_qsa_K_sc_ptrs_,  d_qsa_V_sc_ptrs_,
                 d_qsa_K_idx_fp8_ptrs_, d_qsa_K_idx_ue8_ptrs_, d_qsa_K_idx_f16_ptrs_,
                 d_page_table_, d_tree_win_path_, d_tree_n_commit_, d_tree_pre_anchor_pos_,
-                n_qsa_layers_, /*host_n_commit=*/0, /*host_anchor_pos=*/0, stream);
+                n_qsa_layers_, /*host_n_commit=*/0, /*host_anchor_pos=*/0, stream,
+                (kv_mode_ == KvMode::DEFECT) ? 64 : 128);
         }
     }
 
@@ -4889,9 +4969,10 @@ private:
         const size_t o_logits = reserve(static_cast<size_t>(V_) * sizeof(float));
         if (out_snap) out_snap->off_last_logits = o_logits;
 
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(int8_t))
-                                                           : (static_cast<size_t>(plen) * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (static_cast<size_t>(plen) * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (static_cast<size_t>(plen) * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (static_cast<size_t>(plen) * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_
             ? (static_cast<size_t>(plen) * idx_d_ * sizeof(uint8_t))
@@ -8988,7 +9069,11 @@ private:
         const int max_slots_eff           = batch_max_slots_configured_;
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [R_total, 3, H] FP32
-        launch_embed_expand_3stream(d_embed_w_, d_tok_in_, d_streams_, R_total, H_, V_, stream);
+        if (vb1_embed_) {
+            nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), d_tok_in_, d_streams_, R_total, stream);
+        } else {
+            launch_embed_expand_3stream(d_embed_w_, d_tok_in_, d_streams_, R_total, H_, V_, stream);
+        }
 
         // 0b) Layer-0 Pre-Attention Read (+ Shortcut-MoE Dual Read if Layer 0 is MoE)
         if (n_layers_ > 0) {
@@ -9892,10 +9977,16 @@ private:
         // 2) Embed lookup + Layer-0 RMSNorm
         const float* norm0_w   = (dflash_cfg_.n_layers > 0) ? dflash_layers_[0].input_norm_w : nullptr;
         __nv_bfloat16* x_norm0 = (dflash_cfg_.n_layers > 0) ? d_batch_draft_norm_ : nullptr;
-        launch_nemo_batch_dflash2_embed_norm0(
-            d_embed_w_, norm0_w, d_batch_draft_tok_ids_,
-            d_batch_draft_h_, x_norm0,
-            T_draft, H_d, V_, dflash_cfg_.rms_norm_eps, stream);
+        if (vb1_embed_ && H_d == H_) {
+            nemo_launch::launch_vb1_batch_dflash2_embed_norm0(
+                vb1_embed_.get(), norm0_w, d_batch_draft_tok_ids_,
+                d_batch_draft_h_, x_norm0, T_draft, dflash_cfg_.rms_norm_eps, stream);
+        } else {
+            launch_nemo_batch_dflash2_embed_norm0(
+                d_embed_w_, norm0_w, d_batch_draft_tok_ids_,
+                d_batch_draft_h_, x_norm0,
+                T_draft, H_d, V_, dflash_cfg_.rms_norm_eps, stream);
+        }
 
         // 3) Varlen DFlash-2 Layers (K_conv in {2, 4}, RoPE / NoPE per layer, SWA reading `draft_kv_slab_`)
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -10704,6 +10795,10 @@ private:
             printf("[OPTC-SERVER] NemoChonk continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
         };
 
+        if (kv_mode_ == KvMode::DEFECT) {
+            disable_batching("DEFECT-544 KV mode (solo-only)");
+            return;
+        }
         if (!optc_nemo_batch_enabled()) {
             disable_batching("OPTC_NANO_BATCH=0 / OPTC_NO_BATCH=1");
             return;
@@ -11057,6 +11152,13 @@ private:
 
     // Target weights
     const __nv_bfloat16*         d_embed_w_ = nullptr;
+    bool                         vocab_block_embed_ = false;
+    struct VocabBlockV1Deleter {
+        void operator()(nemo_launch::VocabBlockV1Handle* p) const noexcept {
+            nemo_launch::destroy_vocab_block_v1(p);
+        }
+    };
+    std::unique_ptr<nemo_launch::VocabBlockV1Handle, VocabBlockV1Deleter> vb1_embed_;
     const float*                 d_readout_logit_ = nullptr;
     const float*                 d_final_norm_w_ = nullptr;
     Exl3LinearW                  lm_head_{};

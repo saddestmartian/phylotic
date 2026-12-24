@@ -150,8 +150,26 @@ struct HostPleStoreBox {
     bool has_vram_cache() const noexcept;
     PleVramCacheView vram_cache() const noexcept;
     void start_background_df11_warm();
+    void enable_host_zipf_cache(size_t budget_bytes, bool try_mlock = true);
+    bool has_host_zipf_cache() const noexcept;
+    size_t host_zipf_allocated_bytes() const noexcept;
+    size_t host_zipf_capacity_rows() const noexcept;
+    bool host_zipf_mlocked() const noexcept;
+    void start_background_warm_host_zipf_vocab(
+        std::vector<int32_t> hot_tokens,
+        std::vector<int32_t> hot_prev_tokens,
+        bool pin_rows = true,
+        size_t max_rows = 0);
+    size_t prewarm_vram_zipf_vocab(
+        const int32_t* hot_tokens,
+        size_t n_tokens,
+        const int32_t* hot_prev_tokens,
+        size_t n_prev,
+        size_t max_rows = 0);
     void gather_tokens(const int32_t* tok_ids, int n_tokens, const PleNgramHistory& hist, uint8_t* dst_bytes) const;
 };
+
+uint64_t detect_host_total_ram_bytes() noexcept;
 
 struct EngineHostPleRef {
     OptcEngine* eng_raw = nullptr;
@@ -533,7 +551,8 @@ struct FastBootLoaderBox {
     FastBootLoaderBox& operator=(const FastBootLoaderBox&) = delete;
     void start_preread(std::vector<fast_boot::FastLoadSegment> segs);
     void start_streaming_async(const std::vector<uint8_t*>& d_dsts);
-    fast_boot::FastBootStats wait_streaming();
+    fast_boot::FastBootStats wait_streaming(bool defer_cleanup_async = false);
+    void join_async_cleanup() noexcept;
 };
 
 // ============================================================================
@@ -624,6 +643,9 @@ struct EngineProxy {
     bool& use_short_ttft_z1;
     bool& k8v8_only_kv;
     bool& k4v4_only_kv;
+    bool& defect_only_kv;
+    bool& vocab_block_embed;
+    uint64_t& defect_kv_cb_hash;
     bool& use_lsa_indexer;
     bool& cold_kv_enabled;
     int& cold_kv_hot_blocks;
@@ -661,6 +683,8 @@ struct EngineProxy {
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
     void set_defect_kidx_codebook(const std::string& path);
+    bool cold_kv_blocks_graph() const noexcept;
+    void set_defect_kv_codebook(const std::string& path);
     void wait_pending_commit_on(cudaStream_t target_st = nullptr);
     void record_commit_fork_on(cudaStream_t src_st = nullptr);
     void note_kv_high_water(int end_pos) noexcept;
@@ -678,7 +702,7 @@ struct EngineProxy {
     void attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox> store, size_t vram_cache_mb = 0, bool start_bg_warm = true);
     void enable_ple_vram_cache(size_t cache_mb);
     void prefetch_anchor_ple_async(int32_t anchor_tok);
-    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false);
+    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false);
     const __nv_bfloat16* last_layer_dX() const noexcept;
     const __nv_bfloat16* embed_weight_device() const noexcept;
     LmHeadInt6View lm_head_int6_view() const noexcept;
@@ -706,8 +730,13 @@ struct EngineProxy {
     size_t vmm_kv_committed_bytes() const noexcept;
     size_t vmm_kv_reserved_bytes() const noexcept;
     bool ensure_vmm_kv_committed(int seq_len) noexcept;
+    InplacePrefixMatch match_inplace_prefix_primary(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept;
+    InplacePrefixMatch match_prethink_prefix(const std::vector<int32_t>& ids) const noexcept;
     InplacePrefixMatch match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept;
+    bool save_prethink_prefix_checkpoint(const std::vector<int32_t>& ids, int tap_T = -1);
+    void prealloc_prethink_pinned_slab() noexcept;
     bool save_inplace_prefix_checkpoint(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1);
+    int try_restore_prethink_prefix(const std::vector<int32_t>& ids, bool sync = true);
     int try_restore_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension = false, bool* out_is_exact = nullptr, bool sync = true);
     int save_spec_state_gpu();
     void restore_spec_state_gpu(int saved_pos);
@@ -917,10 +946,11 @@ struct DmtpDrafterProxy {
     ContiguousWeightSlice prepare_contiguous_load(const OptcReader& rd, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream = nullptr, bool use_full_layer_fp8 = true, bool init_oov_from_reader = false);
     void finalize_preloaded_oov(cudaStream_t stream = nullptr, const int32_t* host_draft_vocab_ids = nullptr);
     void load(const std::string& path, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream = nullptr, bool use_full_layer_fp8 = true, bool verify_checksum = true);
+    void bind_target_vb1_embed(const EngineProxy& eng) noexcept;
     void reset_state(cudaStream_t stream = nullptr);
     void observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream = nullptr);
     void save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
-    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;
+    void save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr, bool sync = true) const;
     void restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr);
     void ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream = nullptr, bool skip_swa = false, int32_t tap_T = -1, bool precomputed_fc_hid = false);

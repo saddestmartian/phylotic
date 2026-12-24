@@ -15,6 +15,7 @@
 //          -> `cold_kv_scatter_packed_to_hot_kernel` places them in VRAM -> feeds REAL `qsa_flash_decode_k8v8`!
 
 #include <cuda_runtime.h>
+#include "cold_kv_deepselect.cuh"
 #include <atomic>
 #include <algorithm>
 #include <cstdint>
@@ -105,8 +106,19 @@ public:
     static constexpr int kPackThreads = 8;
 
     struct LayerState {
-        uint8_t* h_kv = nullptr; // [max_blocks, Hkv * 2048] aligned host RAM
-        float*   h_sc = nullptr; // [max_blocks, Hkv * 8] aligned host RAM
+        uint8_t* h_kv = nullptr; // [max_blocks, Hkv * 2048] aligned or pinned UVA host RAM
+        float*   h_sc = nullptr; // [max_blocks, Hkv * 8] aligned or pinned UVA host RAM
+        bool     host_pinned_uva = false;
+        // Track A A7: GPU-resident CLOCK Hot-Cache Directory + Zero-Copy UVA descriptors
+        uint8_t*  d_host_kv_uva  = nullptr;
+        float*    d_host_sc_uva  = nullptr;
+        int32_t*  d_blk_to_slot  = nullptr;
+        int32_t*  d_slot_to_blk  = nullptr;
+        uint8_t*  d_slot_dirty   = nullptr;
+        uint8_t*  d_slot_ref     = nullptr;
+        uint32_t* d_slot_pin_gen = nullptr;
+        int32_t*  d_clock_hand   = nullptr;
+        uint32_t* d_cur_pin_gen  = nullptr;
         std::vector<int32_t> blk_to_slot; // [max_blocks] -> [0..hot_cap-1] or -1
         std::vector<int32_t> slot_to_blk; // [hot_cap] -> logical blk_id or -1
         std::vector<uint8_t> slot_dirty;  // [hot_cap] -> 1 if modified in VRAM since last flush
@@ -118,6 +130,7 @@ public:
         uint32_t cur_pin_gen = 1;
     };
 
+    bool graphed_mode = true; // Track A A7: CUDA-Graphed DeepSelect Cold-KV (OPTC_COLD_KV_GRAPH=0 for legacy CPU LRU)
     int n_qsa      = 0;
     int Hkv        = 2;
     int max_blocks = 0;
@@ -144,6 +157,15 @@ public:
     int32_t* d_stage_slots = nullptr;
     int32_t* d_sparse_hot_slots = nullptr; // [io_max_T, 512]
     int32_t* d_scatter_phys_blk = nullptr; // [io_max_T]
+    // Shared DeepSelect GPU transfer queues (allocated once, shared across all QSA layers on stream!)
+    int32_t* d_ds_evict_slot   = nullptr; // [hot_cap]
+    int32_t* d_ds_evict_blk    = nullptr; // [hot_cap]
+    int32_t* d_ds_miss_slot    = nullptr; // [hot_cap]
+    int32_t* d_ds_miss_blk     = nullptr; // [hot_cap]
+    int32_t* d_ds_raw_miss_idx = nullptr; // [ds_raw_miss_cap]
+    int32_t* d_ds_raw_miss_blk = nullptr; // [ds_raw_miss_cap]
+    int32_t* d_ds_xfer_counts  = nullptr; // [2]
+    int      ds_raw_miss_cap   = 0;
 
     // Strict H2D host-buffer completion events (prevents CPU from clobbering pinned host staging while async H2D is in flight!)
     cudaEvent_t ev_stage_h2d = nullptr;
@@ -283,11 +305,66 @@ public:
         blk_kv_bytes = static_cast<size_t>(Hkv) * 2048ULL;
         blk_sc_floats = static_cast<size_t>(Hkv) * 8ULL;
 
+        // Track A A7: Default ON CUDA-Graphed DeepSelect Cold-KV unless OPTC_COLD_KV_GRAPH=0
+        graphed_mode = true;
+        if (const char* env_g = std::getenv("OPTC_COLD_KV_GRAPH")) {
+            if (env_g[0] == '0' || env_g[0] == 'f' || env_g[0] == 'F' || env_g[0] == 'n' || env_g[0] == 'N') {
+                graphed_mode = false;
+            }
+        }
+
+        auto free_layer_ds_gpu = [](LayerState& ls) {
+            if (ls.d_blk_to_slot)  { cudaFree(ls.d_blk_to_slot);  ls.d_blk_to_slot  = nullptr; }
+            if (ls.d_slot_to_blk)  { cudaFree(ls.d_slot_to_blk);  ls.d_slot_to_blk  = nullptr; }
+            if (ls.d_slot_dirty)   { cudaFree(ls.d_slot_dirty);   ls.d_slot_dirty   = nullptr; }
+            if (ls.d_slot_ref)     { cudaFree(ls.d_slot_ref);     ls.d_slot_ref     = nullptr; }
+            if (ls.d_slot_pin_gen) { cudaFree(ls.d_slot_pin_gen); ls.d_slot_pin_gen = nullptr; }
+            if (ls.d_clock_hand)   { cudaFree(ls.d_clock_hand);   ls.d_clock_hand   = nullptr; }
+            if (ls.d_cur_pin_gen)  { cudaFree(ls.d_cur_pin_gen);  ls.d_cur_pin_gen  = nullptr; }
+        };
+        auto free_shared_ds_gpu = [&]() {
+            if (d_ds_evict_slot)   { cudaFree(d_ds_evict_slot);   d_ds_evict_slot   = nullptr; }
+            if (d_ds_evict_blk)    { cudaFree(d_ds_evict_blk);    d_ds_evict_blk    = nullptr; }
+            if (d_ds_miss_slot)    { cudaFree(d_ds_miss_slot);    d_ds_miss_slot    = nullptr; }
+            if (d_ds_miss_blk)     { cudaFree(d_ds_miss_blk);     d_ds_miss_blk     = nullptr; }
+            if (d_ds_raw_miss_idx) { cudaFree(d_ds_raw_miss_idx); d_ds_raw_miss_idx = nullptr; }
+            if (d_ds_raw_miss_blk) { cudaFree(d_ds_raw_miss_blk); d_ds_raw_miss_blk = nullptr; }
+            if (d_ds_xfer_counts)  { cudaFree(d_ds_xfer_counts);  d_ds_xfer_counts  = nullptr; }
+            ds_raw_miss_cap = 0;
+        };
+
         layers.resize(n_qsa);
         for (int qi = 0; qi < n_qsa; ++qi) {
             auto& ls = layers[qi];
-            ls.h_kv = static_cast<uint8_t*>(alloc_aligned(static_cast<size_t>(max_blocks) * blk_kv_bytes));
-            ls.h_sc = static_cast<float*>(alloc_aligned(static_cast<size_t>(max_blocks) * blk_sc_floats * sizeof(float)));
+            if (graphed_mode) {
+                cudaError_t e1 = cudaHostAlloc(&ls.h_kv, static_cast<size_t>(max_blocks) * blk_kv_bytes, cudaHostAllocMapped);
+                cudaError_t e2 = (e1 == cudaSuccess)
+                    ? cudaHostAlloc(&ls.h_sc, static_cast<size_t>(max_blocks) * blk_sc_floats * sizeof(float), cudaHostAllocMapped)
+                    : e1;
+                if (e1 == cudaSuccess && e2 == cudaSuccess &&
+                    cudaHostGetDevicePointer(&ls.d_host_kv_uva, ls.h_kv, 0) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&ls.d_host_sc_uva, ls.h_sc, 0) == cudaSuccess &&
+                    cudaMalloc(&ls.d_blk_to_slot,  static_cast<size_t>(max_blocks) * sizeof(int32_t)) == cudaSuccess &&
+                    cudaMalloc(&ls.d_slot_to_blk,  static_cast<size_t>(hot_cap) * sizeof(int32_t))    == cudaSuccess &&
+                    cudaMalloc(&ls.d_slot_dirty,   static_cast<size_t>(hot_cap) * sizeof(uint8_t))    == cudaSuccess &&
+                    cudaMalloc(&ls.d_slot_ref,     static_cast<size_t>(hot_cap) * sizeof(uint8_t))    == cudaSuccess &&
+                    cudaMalloc(&ls.d_slot_pin_gen, static_cast<size_t>(hot_cap) * sizeof(uint32_t))   == cudaSuccess &&
+                    cudaMalloc(&ls.d_clock_hand,   sizeof(int32_t))                                   == cudaSuccess &&
+                    cudaMalloc(&ls.d_cur_pin_gen,  sizeof(uint32_t))                                  == cudaSuccess) {
+                    ls.host_pinned_uva = true;
+                } else {
+                    free_layer_ds_gpu(ls);
+                    if (ls.h_kv) { cudaFreeHost(ls.h_kv); ls.h_kv = nullptr; }
+                    if (ls.h_sc) { cudaFreeHost(ls.h_sc); ls.h_sc = nullptr; }
+                    ls.d_host_kv_uva = nullptr;
+                    ls.d_host_sc_uva = nullptr;
+                    graphed_mode = false;
+                }
+            }
+            if (!ls.host_pinned_uva) {
+                ls.h_kv = static_cast<uint8_t*>(alloc_aligned(static_cast<size_t>(max_blocks) * blk_kv_bytes));
+                ls.h_sc = static_cast<float*>(alloc_aligned(static_cast<size_t>(max_blocks) * blk_sc_floats * sizeof(float)));
+            }
             ls.blk_to_slot.assign(max_blocks, -1);
             ls.slot_to_blk.assign(hot_cap, -1);
             ls.slot_dirty.assign(hot_cap, 0);
@@ -295,6 +372,40 @@ public:
             ls.lru_prev.resize(hot_cap);
             ls.lru_next.resize(hot_cap);
             reset_layer_lru(ls);
+        }
+        // If any layer fell back from pinned UVA, disable graphed_mode uniformly and release partial GPU state
+        for (const auto& ls : layers) {
+            if (!ls.host_pinned_uva) { graphed_mode = false; break; }
+        }
+        if (graphed_mode) {
+            ds_raw_miss_cap = std::max(hot_cap, io_max_T * 1024);
+            const bool shared_ok =
+                cudaMalloc(&d_ds_evict_slot,   static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+                cudaMalloc(&d_ds_evict_blk,    static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+                cudaMalloc(&d_ds_miss_slot,    static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+                cudaMalloc(&d_ds_miss_blk,     static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+                cudaMalloc(&d_ds_raw_miss_idx, static_cast<size_t>(ds_raw_miss_cap) * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&d_ds_raw_miss_blk, static_cast<size_t>(ds_raw_miss_cap) * sizeof(int32_t)) == cudaSuccess &&
+                cudaMalloc(&d_ds_xfer_counts,  3 * sizeof(int32_t))                                    == cudaSuccess;
+            if (!shared_ok) {
+                free_shared_ds_gpu();
+                graphed_mode = false;
+            }
+        }
+        if (!graphed_mode) {
+            for (auto& ls : layers) free_layer_ds_gpu(ls);
+        } else {
+            for (int qi = 0; qi < n_qsa; ++qi) {
+                kernels::deepselect::launch_deepselect_reset(make_ds_desc(qi, nullptr, nullptr), nullptr);
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                free_shared_ds_gpu();
+                for (auto& ls : layers) free_layer_ds_gpu(ls);
+                graphed_mode = false;
+            } else {
+                std::printf("[ColdKvStore] DeepSelect CUDA-Graphed Cold-KV ACTIVE (%d layers x %d hot blks, 32-CTA UVA slab)\n",
+                            n_qsa, hot_cap);
+            }
         }
 
         // Pinned bounce buffers (only ~16 MiB total for 4K hot blocks!)
@@ -337,8 +448,26 @@ public:
         ls.cur_pin_gen = 1;
     }
 
+    kernels::deepselect::DeepSelectLayerDesc make_ds_desc(int qi, uint8_t* d_hot_kv, float* d_hot_sc) const noexcept {
+        const auto& ls = layers[qi];
+        return kernels::deepselect::DeepSelectLayerDesc{
+            d_hot_kv, d_hot_sc, ls.d_host_kv_uva, ls.d_host_sc_uva,
+            ls.d_blk_to_slot, ls.d_slot_to_blk, ls.d_slot_dirty, ls.d_slot_ref,
+            ls.d_slot_pin_gen, ls.d_clock_hand, ls.d_cur_pin_gen,
+            d_ds_evict_slot, d_ds_evict_blk, d_ds_miss_slot, d_ds_miss_blk,
+            d_ds_raw_miss_idx, d_ds_raw_miss_blk, d_ds_xfer_counts,
+            max_blocks, hot_cap, Hkv, ds_raw_miss_cap
+        };
+    }
+
     void reset() {
-        for (auto& ls : layers) reset_layer_lru(ls);
+        for (int qi = 0; qi < static_cast<int>(layers.size()); ++qi) {
+            reset_layer_lru(layers[qi]);
+            if (graphed_mode && layers[qi].d_blk_to_slot != nullptr) {
+                kernels::deepselect::launch_deepselect_reset(make_ds_desc(qi, nullptr, nullptr), nullptr);
+            }
+        }
+        if (graphed_mode) cudaDeviceSynchronize();
         stats.reset();
     }
 
@@ -350,8 +479,23 @@ public:
             workers.clear();
         }
         for (auto& ls : layers) {
-            free_aligned(ls.h_kv); ls.h_kv = nullptr;
-            free_aligned(ls.h_sc); ls.h_sc = nullptr;
+            if (ls.host_pinned_uva) {
+                if (ls.h_kv) { cudaFreeHost(ls.h_kv); ls.h_kv = nullptr; }
+                if (ls.h_sc) { cudaFreeHost(ls.h_sc); ls.h_sc = nullptr; }
+            } else {
+                free_aligned(ls.h_kv); ls.h_kv = nullptr;
+                free_aligned(ls.h_sc); ls.h_sc = nullptr;
+            }
+            if (ls.d_blk_to_slot)  { cudaFree(ls.d_blk_to_slot);  ls.d_blk_to_slot  = nullptr; }
+            if (ls.d_slot_to_blk)  { cudaFree(ls.d_slot_to_blk);  ls.d_slot_to_blk  = nullptr; }
+            if (ls.d_slot_dirty)   { cudaFree(ls.d_slot_dirty);   ls.d_slot_dirty   = nullptr; }
+            if (ls.d_slot_ref)     { cudaFree(ls.d_slot_ref);     ls.d_slot_ref     = nullptr; }
+            if (ls.d_slot_pin_gen) { cudaFree(ls.d_slot_pin_gen); ls.d_slot_pin_gen = nullptr; }
+            if (ls.d_clock_hand)   { cudaFree(ls.d_clock_hand);   ls.d_clock_hand   = nullptr; }
+            if (ls.d_cur_pin_gen)  { cudaFree(ls.d_cur_pin_gen);  ls.d_cur_pin_gen  = nullptr; }
+            ls.d_host_kv_uva = nullptr;
+            ls.d_host_sc_uva = nullptr;
+            ls.host_pinned_uva = false;
         }
         layers.clear();
         if (h_stage_kv)        { cudaFreeHost(h_stage_kv);        h_stage_kv = nullptr; }
@@ -366,6 +510,14 @@ public:
         if (d_stage_slots)     { cudaFree(d_stage_slots);         d_stage_slots = nullptr; }
         if (d_sparse_hot_slots){ cudaFree(d_sparse_hot_slots);    d_sparse_hot_slots = nullptr; }
         if (d_scatter_phys_blk){ cudaFree(d_scatter_phys_blk);    d_scatter_phys_blk = nullptr; }
+        if (d_ds_evict_slot)   { cudaFree(d_ds_evict_slot);       d_ds_evict_slot    = nullptr; }
+        if (d_ds_evict_blk)    { cudaFree(d_ds_evict_blk);        d_ds_evict_blk     = nullptr; }
+        if (d_ds_miss_slot)    { cudaFree(d_ds_miss_slot);        d_ds_miss_slot     = nullptr; }
+        if (d_ds_miss_blk)     { cudaFree(d_ds_miss_blk);         d_ds_miss_blk      = nullptr; }
+        if (d_ds_raw_miss_idx) { cudaFree(d_ds_raw_miss_idx);     d_ds_raw_miss_idx  = nullptr; }
+        if (d_ds_raw_miss_blk) { cudaFree(d_ds_raw_miss_blk);     d_ds_raw_miss_blk  = nullptr; }
+        if (d_ds_xfer_counts)  { cudaFree(d_ds_xfer_counts);      d_ds_xfer_counts   = nullptr; }
+        ds_raw_miss_cap = 0;
         if (ev_stage_h2d)      { cudaEventDestroy(ev_stage_h2d);  ev_stage_h2d = nullptr; }
         if (ev_phys_h2d)       { cudaEventDestroy(ev_phys_h2d);   ev_phys_h2d = nullptr; }
         if (ev_scat_h2d)       { cudaEventDestroy(ev_scat_h2d);   ev_scat_h2d = nullptr; }
@@ -465,6 +617,44 @@ public:
         }
     }
 
+    // Track A A7: 100% CUDA-Graph-capturable DeepSelect GPU scatter & attention resolution!
+    // Single-stream invariant: callers must serialize on one CUDA stream when sharing `d_ds_*` scratch.
+    void prepare_scatter_slots_gpu(
+        int qi, const int32_t* d_pos_ids, int T,
+        uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
+    ) {
+        if (T <= 0) return;
+        if (T > io_max_T || ((T + 3) / 4 + 1) > hot_cap) {
+            throw std::invalid_argument("ColdKvStore::prepare_scatter_slots_gpu: T exceeds io_max_T or hot_cap");
+        }
+        const auto desc = make_ds_desc(qi, d_hot_kv, d_hot_sc);
+        kernels::deepselect::launch_deepselect_prepare_scatter(
+            desc, d_pos_ids, d_scatter_phys_blk, T, st);
+    }
+
+    // Maximum query rows T that can be resolved in one Cold-KV attention call without exhausting hot_cap/stage_cap
+    int max_attention_batch_T(int B_budget) const noexcept {
+        return std::max(1, std::min(hot_cap, stage_cap) / std::max(1, B_budget));
+    }
+
+    void resolve_attention_slots_gpu(
+        int qi, const int32_t* d_pos_ids, const int32_t* d_sparse_blocks,
+        int T, int B_budget, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
+    ) {
+        if (T <= 0) return;
+        if (B_budget < 0 || T > io_max_T || B_budget > 512) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots_gpu: T/B_budget exceeds allocated ColdKvStore capacity");
+        }
+        const size_t max_lookups = static_cast<size_t>(T) * static_cast<size_t>(B_budget);
+        if (d_sparse_blocks != nullptr &&
+            (max_lookups > static_cast<size_t>(hot_cap) || max_lookups > static_cast<size_t>(ds_raw_miss_cap))) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots_gpu: T * B_budget exceeds hot_cap (sub-batch queries before calling)");
+        }
+        const auto desc = make_ds_desc(qi, d_hot_kv, d_hot_sc);
+        kernels::deepselect::launch_deepselect_resolve_attention(
+            desc, d_pos_ids, d_sparse_blocks, d_sparse_hot_slots, T, B_budget, st);
+    }
+
     // Step A (before QSA scatter): reserve hot slots for new tokens `pos_ids[0..T-1]` -> `d_scatter_phys_blk[0..T-1]`!
     // Note: if a new token lands in a partial block (`pos & 3 != 0`) that was evicted earlier, load it from Host RAM first!
     void prepare_scatter_slots(
@@ -494,6 +684,15 @@ public:
         int qi, const int32_t* h_pos, const int32_t* d_sparse_blocks,
         int T, int B_budget, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
     ) {
+        if (T <= 0) return;
+        if (B_budget < 0 || T > io_max_T || B_budget > 512) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots: T/B_budget exceeds allocated ColdKvStore capacity");
+        }
+        const size_t max_lookups = static_cast<size_t>(T) * static_cast<size_t>(B_budget);
+        if (d_sparse_blocks != nullptr &&
+            max_lookups > static_cast<size_t>(std::min(hot_cap, stage_cap))) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots: T * B_budget exceeds hot_cap/stage_cap (sub-batch queries before calling)");
+        }
         auto& ls = layers[qi];
         // Fresh pin generation per attention sub-batch (scatter kernel already completed on `st`,
         // so any dirty scatter block evicted here is safely written back to Host RAM first!).

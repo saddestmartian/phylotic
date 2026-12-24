@@ -340,7 +340,10 @@ public:
     }
 
     // Step 2b (after runtime arena + mapped IO + tokenizer are ready): wait for weight upload!
-    FastBootStats wait_streaming() {
+    // Wave Z6-4 (E3): When `defer_cleanup_async=true`, closes OS file handles & frees VirtualAlloc
+    // pre-read immediately (<0.2 ms), deferring the ~44 ms `cudaFreeHost(pinned_pool_)` teardown
+    // to `join_async_cleanup()` (invoked off the boot critical path after eager graph capture!).
+    FastBootStats wait_streaming(bool defer_cleanup_async = false) {
         if (stats_.total_bytes == 0) return stats_;
 
         if (consumer_thread_.joinable()) consumer_thread_.join();
@@ -354,19 +357,29 @@ public:
         }
         const uint64_t got_total = total_copied_bytes_.load(std::memory_order_acquire);
         stats_.dma_copies = dma_copies_atomic_.load(std::memory_order_acquire);
-        cleanup_all();
-        auto t_cl1 = std::chrono::steady_clock::now();
-        stats_.cleanup_ms = std::chrono::duration<double, std::milli>(t_cl1 - t_cl0).count();
-
         if (got_total != stats_.total_bytes) {
+            cleanup_all();
             throw std::runtime_error(
                 "OverlappedJaneBootLoader: byte count mismatch (copied=" +
                 std::to_string(got_total) + " expected=" + std::to_string(stats_.total_bytes) + ")");
         }
+        if (defer_cleanup_async) {
+            close_handles();
+            if (pre_buf_) { VirtualFree(pre_buf_, 0, MEM_RELEASE); pre_buf_ = nullptr; }
+            pre_active_ = false;
+        } else {
+            cleanup_all();
+        }
+        auto t_cl1 = std::chrono::steady_clock::now();
+        stats_.cleanup_ms = std::chrono::duration<double, std::milli>(t_cl1 - t_cl0).count();
 
         auto t_stream1 = std::chrono::steady_clock::now();
         stats_.stream_ms = std::chrono::duration<double, std::milli>(t_stream1 - t_stream0_).count();
         return stats_;
+    }
+
+    void join_async_cleanup() noexcept {
+        cleanup_all();
     }
 
 private:

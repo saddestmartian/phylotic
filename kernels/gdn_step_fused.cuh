@@ -9959,14 +9959,14 @@ void gdn_ck64_stage2_scan_y3_kernel(
     }
 }
 
-// Wave Z5 (VSM #8): Stage-2 Scan selector (`OPTC_GDN_S2_PREFILL_Z5`):
+// Wave Z5 (VSM #8) + Track A A5: Stage-2 Scan selector (`OPTC_GDN_S2_PREFILL_Z5`):
 //   0 = legacy R3 DV=32 (7 barriers/chunk)
-//   3 = Y3 DV=32 (`PAIRED_ROW=false`, 6 barriers/chunk, full W/PU/K/Q overlap, fused K*dec, hoisted P) -> default ON!
-//       Proven +2.7% @ T=2048 & +1.2% @ T=4096 Cold-L2 on RTX 5090, cos=0.9999999, 0 B spills!
+//   3 = Y3 DV=32 (`PAIRED_ROW=false`, 6 barriers/chunk, full W/PU/K/Q overlap, fused K*dec, hoisted P)
+//   4 = A5 Warp-Spec 384T (`WG0 [256T] Recurrence || WG1 [128T] Output+Q/P`, 54,912 B S1||S2 co-resident) -> default ON!
 inline int optc_gdn_s2_prefill_z5_mode() noexcept {
     static const int mode = []() -> int {
         const char* v = std::getenv("OPTC_GDN_S2_PREFILL_Z5");
-        if (!v || !*v) return 3;
+        if (!v || !*v) return 4;
         if ((v[0] == '0' && v[1] == '\0') ||
             v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
         return std::atoi(v);
@@ -9991,6 +9991,16 @@ inline void init_gdn_r3_attrs_once() {
     }
 }
 
+using GdnA5Stage2WsFn = void (*)(
+    float*, const __nv_bfloat16*, const __nv_bfloat16*,
+    __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*,
+    __nv_bfloat16*, int, int, int, int, cudaStream_t);
+
+inline std::atomic<GdnA5Stage2WsFn>& gdn_a5_stage2_ws_hook() noexcept {
+    static std::atomic<GdnA5Stage2WsFn> fn{nullptr};
+    return fn;
+}
+
 inline void launch_gdn_ck64_stage2_r3_or_y3(
     float* S, const __nv_bfloat16* Q, const __nv_bfloat16* K,
     const GdnCk64V2Workspace& ws, __nv_bfloat16* Y_raw_bf16,
@@ -10001,6 +10011,12 @@ inline void launch_gdn_ck64_stage2_r3_or_y3(
     constexpr size_t kSt2Y3Smem32 = gdn_ck64_stage2_y3_smem_bytes<32>();
     init_gdn_r3_attrs_once();
     const int z5_mode = (z5_mode_override >= 0) ? z5_mode_override : optc_gdn_s2_prefill_z5_mode();
+    if (z5_mode == 4) {
+        if (auto fn = gdn_a5_stage2_ws_hook().load(std::memory_order_acquire)) {
+            fn(S, Q, K, ws.W_all, ws.P_all, ws.U_all, ws.G_all, Y_raw_bf16, T, Hk, Hv, nc, stream);
+            return;
+        }
+    }
     if (y3_mode != 0 || z5_mode != 0) {
         gdn_ck64_stage2_scan_y3_kernel<false, false><<<dim3(Hv, 4), 256, kSt2Y3Smem32, stream>>>(
             S, Q, K, ws, Y_raw_bf16, T, Hk, Hv, nc);

@@ -17,6 +17,90 @@
 #include <stdexcept>
 #include <utility>
 
+namespace optc::kernels {
+#if defined(PHYLOTIC_ENABLE_MUSE) && PHYLOTIC_ENABLE_MUSE
+void qwen4_z6_ensure_nvfp4_tma_ready();
+bool qwen4_z6_launch_nvfp4_tma_raw_1t(
+    const uint32_t* X_q4,
+    const uint8_t*  X_s1,
+    const uint32_t* W_q4,
+    const uint8_t*  W_s1,
+    const float*    W_s2,
+    __nv_bfloat16*  Y_bf16,
+    int M, int N, int K,
+    cudaStream_t stream);
+#endif
+void qwen4_a1_ensure_moe_tma_ready();
+bool qwen4_a1_launch_moe_tma_gu_1t(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    int max_tiles, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2);
+bool qwen4_a1_launch_moe_tma_down_1t(
+    const uint32_t* M_q4_hi, const uint8_t* M_s1_hi,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const float* tok_weights,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    __nv_bfloat16* Y_moe_bf16,
+    int max_tiles, int M_total, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
+void qwen4_a4_ensure_ready();
+bool qwen4_a4_launch_router_v4_gsh(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*,
+    int32_t*, float*, uint8_t*, int32_t*, int32_t*, int, int, int, cudaStream_t);
+void qwen4_a5_launch_gdn_stage2_ws(
+    float*, const __nv_bfloat16*, const __nv_bfloat16*,
+    __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*,
+    __nv_bfloat16*, int, int, int, int, cudaStream_t);
+bool qwen4_a5_launch_qsa_dense_k8v8_bkv64(
+    const __nv_bfloat16*, const uint32_t*, const float*,
+    const int32_t*, const int32_t*,
+    const __nv_bfloat16*, int, __nv_bfloat16*,
+    int, int, int, float, cudaStream_t,
+    const int32_t*, uint32_t*, uint8_t*,
+    bool, bool, uint64_t);
+void qwen4_a2_build_moe_mixed_tiles(
+    const int32_t*, const int32_t*,
+    MoeTcTile*, MoeTcTile*, MoeTcTile*,
+    int32_t*, int32_t*, int32_t*,
+    int, cudaStream_t);
+void qwen4_a2_launch_moe_gu_mixed_tail(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    uint32_t*, uint8_t*,
+    int, int, int, cudaStream_t, bool);
+void qwen4_a2_launch_moe_down_mixed_tail(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*, const int32_t*,
+    const float*,
+    const MoeTcTile*, const int32_t*,
+    const MoeTcTile*, const int32_t*,
+    __nv_bfloat16*,
+    int, int, int, cudaStream_t, bool, bool, int, int);
+void qwen4_a2_launch_moe_uniform_bm_1t(
+    const uint32_t*, const uint8_t*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const uint64_t*, const uint8_t*, const float*,
+    const int32_t*, const int32_t*,
+    const int32_t*, const int32_t*, const float*,
+    MoeTcTile*, int32_t*,
+    uint32_t*, uint8_t*,
+    __nv_bfloat16*,
+    int, int, int, int, int,
+    cudaStream_t, bool, bool, bool, int, int);
+} // namespace optc::kernels
+
 namespace optc::q4 {
 
 // ============================================================================
@@ -573,9 +657,33 @@ PleVramCacheView HostPleStoreBox::vram_cache() const noexcept {
     return PleVramCacheView{vc.vram_bytes(), vc.total_slots(), vc.num_sets()};
 }
 void HostPleStoreBox::start_background_df11_warm() { if (raw) raw->start_background_df11_warm(); }
+void HostPleStoreBox::enable_host_zipf_cache(size_t budget_bytes, bool try_mlock) {
+    if (raw) raw->enable_host_zipf_cache(budget_bytes, try_mlock);
+}
+bool HostPleStoreBox::has_host_zipf_cache() const noexcept { return raw && raw->has_host_zipf_cache(); }
+size_t HostPleStoreBox::host_zipf_allocated_bytes() const noexcept {
+    return raw ? raw->host_zipf_stats().allocated_bytes : 0ULL;
+}
+size_t HostPleStoreBox::host_zipf_capacity_rows() const noexcept {
+    return raw ? raw->host_zipf_stats().capacity_rows : 0ULL;
+}
+bool HostPleStoreBox::host_zipf_mlocked() const noexcept {
+    return raw ? raw->host_zipf_stats().mlocked : false;
+}
+void HostPleStoreBox::start_background_warm_host_zipf_vocab(
+    std::vector<int32_t> hot_tokens, std::vector<int32_t> hot_prev_tokens, bool pin_rows, size_t max_rows
+) {
+    if (raw) raw->start_background_warm_host_zipf_vocab(std::move(hot_tokens), std::move(hot_prev_tokens), pin_rows, max_rows);
+}
+size_t HostPleStoreBox::prewarm_vram_zipf_vocab(
+    const int32_t* hot_tokens, size_t n_tokens, const int32_t* hot_prev_tokens, size_t n_prev, size_t max_rows
+) {
+    return raw ? raw->prewarm_vram_zipf_vocab(hot_tokens, n_tokens, hot_prev_tokens, n_prev, max_rows) : 0ULL;
+}
 void HostPleStoreBox::gather_tokens(const int32_t* tok_ids, int n_tokens, const PleNgramHistory& hist, uint8_t* dst_bytes) const {
     if (raw) raw->gather_tokens(tok_ids, n_tokens, *reinterpret_cast<const optc::PleNgramHistory*>(&hist), dst_bytes);
 }
+uint64_t detect_host_total_ram_bytes() noexcept { return optc::detect_host_total_ram_bytes(); }
 
 EngineHostPleRef::operator bool() const noexcept { return eng_raw && eng_raw->host_ple != nullptr; }
 const HostPleStoreBox* EngineHostPleRef::operator->() const noexcept {
@@ -642,11 +750,18 @@ void FastBootLoaderBox::start_streaming_async(const std::vector<uint8_t*>& d_dst
 #endif
 }
 
-fast_boot::FastBootStats FastBootLoaderBox::wait_streaming() {
+fast_boot::FastBootStats FastBootLoaderBox::wait_streaming(bool defer_cleanup_async) {
 #if defined(_WIN32)
-    return impl->loader.wait_streaming();
+    return impl->loader.wait_streaming(defer_cleanup_async);
 #else
+    (void)defer_cleanup_async;
     return fast_boot::FastBootStats{};
+#endif
+}
+
+void FastBootLoaderBox::join_async_cleanup() noexcept {
+#if defined(_WIN32)
+    if (impl) impl->loader.join_async_cleanup();
 #endif
 }
 
@@ -701,6 +816,9 @@ EngineProxy::EngineProxy(OptcEngine* r)
       use_short_ttft_z1(r->use_short_ttft_z1),
       k8v8_only_kv(r->k8v8_only_kv),
       k4v4_only_kv(r->k4v4_only_kv),
+      defect_only_kv(r->defect_only_kv),
+      vocab_block_embed(r->vocab_block_embed),
+      defect_kv_cb_hash(r->defect_kv_cb_hash),
       use_lsa_indexer(r->use_lsa_indexer),
       cold_kv_enabled(r->cold_kv_enabled),
       cold_kv_hot_blocks(r->cold_kv_hot_blocks),
@@ -717,7 +835,33 @@ EngineProxy::EngineProxy(OptcEngine* r)
       preopened_optc_reader(r->preopened_optc_reader),
       on_load_weights_planned(r->on_load_weights_planned),
       on_contiguous_weights_ready(r->on_contiguous_weights_ready)
-{}
+{
+#if defined(PHYLOTIC_ENABLE_MUSE) && PHYLOTIC_ENABLE_MUSE
+    ::optc::kernels::mxf4_dense_tma_raw_1t_hook().store(
+        &::optc::kernels::qwen4_z6_launch_nvfp4_tma_raw_1t, std::memory_order_release);
+    ::optc::kernels::qwen4_z6_ensure_nvfp4_tma_ready();
+#endif
+    ::optc::kernels::moe_nvfp4_tma_gu_1t_hook().store(
+        &::optc::kernels::qwen4_a1_launch_moe_tma_gu_1t, std::memory_order_release);
+    ::optc::kernels::moe_nvfp4_tma_down_1t_hook().store(
+        &::optc::kernels::qwen4_a1_launch_moe_tma_down_1t, std::memory_order_release);
+    ::optc::kernels::qwen4_a1_ensure_moe_tma_ready();
+    ::optc::kernels::router_a4_v4_gsh_hook().store(
+        &::optc::kernels::qwen4_a4_launch_router_v4_gsh, std::memory_order_release);
+    ::optc::kernels::qwen4_a4_ensure_ready();
+    ::optc::kernels::gdn_a5_stage2_ws_hook().store(
+        &::optc::kernels::qwen4_a5_launch_gdn_stage2_ws, std::memory_order_release);
+    ::optc::kernels::qsa_a5_dense_bkv64_hook().store(
+        &::optc::kernels::qwen4_a5_launch_qsa_dense_k8v8_bkv64, std::memory_order_release);
+    ::optc::kernels::moe_a2_build_mixed_tiles_hook().store(
+        &::optc::kernels::qwen4_a2_build_moe_mixed_tiles, std::memory_order_release);
+    ::optc::kernels::moe_a2_gu_mixed_tail_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_gu_mixed_tail, std::memory_order_release);
+    ::optc::kernels::moe_a2_down_mixed_tail_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_down_mixed_tail, std::memory_order_release);
+    ::optc::kernels::moe_a2_uniform_bm_1t_hook().store(
+        &::optc::kernels::qwen4_a2_launch_moe_uniform_bm_1t, std::memory_order_release);
+}
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {
     OptcEngine* r = new OptcEngine(shape, arena_bytes);
@@ -772,6 +916,8 @@ bool EngineProxy::has_causal_ema_router() const noexcept { return raw->has_causa
 bool EngineProxy::loop_enabled() const noexcept { return raw->loop_enabled(); }
 void EngineProxy::load_loop_adapter(const std::string& loop_dir, int depth) { raw->load_loop_adapter(loop_dir, depth); }
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
+bool EngineProxy::cold_kv_blocks_graph() const noexcept { return raw->cold_kv_blocks_graph(); }
+void EngineProxy::set_defect_kv_codebook(const std::string& path) { raw->set_defect_kv_codebook(path); }
 void EngineProxy::wait_pending_commit_on(cudaStream_t target_st) { raw->wait_pending_commit_on(target_st); }
 void EngineProxy::record_commit_fork_on(cudaStream_t src_st) { raw->record_commit_fork_on(src_st); }
 void EngineProxy::note_kv_high_water(int end_pos) noexcept { raw->note_kv_high_water(end_pos); }
@@ -797,8 +943,8 @@ void EngineProxy::attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox
 }
 void EngineProxy::enable_ple_vram_cache(size_t cache_mb) { raw->enable_ple_vram_cache(cache_mb); }
 void EngineProxy::prefetch_anchor_ple_async(int32_t anchor_tok) { raw->prefetch_anchor_ple_async(anchor_tok); }
-void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only) {
-    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only);
+void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only, bool defect_only) {
+    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only, defect_only);
 }
 const __nv_bfloat16* EngineProxy::last_layer_dX() const noexcept { return raw->last_layer_dX(); }
 const __nv_bfloat16* EngineProxy::embed_weight_device() const noexcept { return raw->embed_weight_device(); }
@@ -844,11 +990,26 @@ bool EngineProxy::vmm_kv_active() const noexcept { return raw->vmm_kv_active(); 
 size_t EngineProxy::vmm_kv_committed_bytes() const noexcept { return raw->vmm_kv_committed_bytes(); }
 size_t EngineProxy::vmm_kv_reserved_bytes() const noexcept { return raw->vmm_kv_reserved_bytes(); }
 bool EngineProxy::ensure_vmm_kv_committed(int seq_len) noexcept { return raw->ensure_vmm_kv_committed(seq_len); }
+InplacePrefixMatch EngineProxy::match_inplace_prefix_primary(const std::vector<int32_t>& ids, bool allow_extension) const noexcept {
+    return static_cast<InplacePrefixMatch>(raw->match_inplace_prefix_primary(ids, allow_extension));
+}
+InplacePrefixMatch EngineProxy::match_prethink_prefix(const std::vector<int32_t>& ids) const noexcept {
+    return static_cast<InplacePrefixMatch>(raw->match_prethink_prefix(ids));
+}
 InplacePrefixMatch EngineProxy::match_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension) const noexcept {
     return static_cast<InplacePrefixMatch>(raw->match_inplace_prefix(ids, allow_extension));
 }
+bool EngineProxy::save_prethink_prefix_checkpoint(const std::vector<int32_t>& ids, int tap_T) {
+    return raw->save_prethink_prefix_checkpoint(ids, tap_T);
+}
+void EngineProxy::prealloc_prethink_pinned_slab() noexcept {
+    raw->prealloc_prethink_pinned_slab();
+}
 bool EngineProxy::save_inplace_prefix_checkpoint(const std::vector<int32_t>& ids, int logits_row, int tap_T) {
     return raw->save_inplace_prefix_checkpoint(ids, logits_row, tap_T);
+}
+int EngineProxy::try_restore_prethink_prefix(const std::vector<int32_t>& ids, bool sync) {
+    return raw->try_restore_prethink_prefix(ids, sync);
 }
 int EngineProxy::try_restore_inplace_prefix(const std::vector<int32_t>& ids, bool allow_extension, bool* out_is_exact, bool sync) {
     return raw->try_restore_inplace_prefix(ids, allow_extension, out_is_exact, sync);
@@ -1164,10 +1325,13 @@ void DmtpDrafterProxy::finalize_preloaded_oov(cudaStream_t stream, const int32_t
 void DmtpDrafterProxy::load(const std::string& path, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream, bool use_full_layer_fp8, bool verify_checksum) {
     raw->load(path, max_ctx_tokens, target_embed_ptr, *reinterpret_cast<const optc::LmHeadInt6View*>(&target_lm_head_view), stream, use_full_layer_fp8, verify_checksum);
 }
+void DmtpDrafterProxy::bind_target_vb1_embed(const EngineProxy& eng) noexcept {
+    raw->set_target_vb1_embed(eng.raw->embed_vb1_view());
+}
 void DmtpDrafterProxy::reset_state(cudaStream_t stream) { raw->reset_state(stream); }
 void DmtpDrafterProxy::observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream) { raw->observe_session_tokens(tokens, count, stream); }
 void DmtpDrafterProxy::save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot(*snap.ptr, stream); }
-void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream) const { raw->save_snapshot_inplace_prefix(*snap.ptr, stream); }
+void DmtpDrafterProxy::save_snapshot_inplace_prefix(DmtpStateSnapshotBox& snap, cudaStream_t stream, bool sync) const { raw->save_snapshot_inplace_prefix(*snap.ptr, stream, sync); }
 void DmtpDrafterProxy::restore_snapshot_inplace_prefix(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot_inplace_prefix(*snap.ptr, stream); }
 void DmtpDrafterProxy::restore_snapshot(const DmtpStateSnapshotBox& snap, cudaStream_t stream) { raw->restore_snapshot(*snap.ptr, stream); }
 void DmtpDrafterProxy::ingest_prefill_chunk(const __nv_bfloat16* d_taps_5xTxH, const __nv_bfloat16* d_x_pre_mixer_Tx4H, const int32_t* d_next_tokens, const int32_t* d_positions, int32_t T, int32_t pos0_host, cudaStream_t stream, bool skip_swa, int32_t tap_T, bool precomputed_fc_hid) {

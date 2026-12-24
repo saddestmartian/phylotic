@@ -12,6 +12,7 @@
 #include "optc/nemochonk_fast_loader.hpp"
 
 #include "nemochonk_ops.cuh"
+#include "vocab_block_v1.cuh"
 
 #include <cstddef>
 #include <cstring>
@@ -2049,6 +2050,57 @@ void nope_mqa_prefill_k4v4(
         T, Hq, scale, stream);
 }
 
+void nope_mqa_kv_scatter_defect(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_u2, uint8_t* V_pages_u2,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_kv_scatter_defect<__half>(
+        K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, T, stream);
+}
+
+void nope_mqa_decode_defect_tree_plan(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_decode_defect_tree_plan<DFlash2TreePlanDevice, __half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, d_plan, sparse_idx, topk, scratch, out,
+        T_cap, Hq, n_splits, scale, stream);
+}
+
+void nope_mqa_decode_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_decode_defect<__half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, sparse_idx, topk, scratch, out,
+        T, Hq, n_splits, scale, stream);
+}
+
+void nope_mqa_prefill_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_prefill_defect<__half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, sparse_idx, topk, out,
+        T, Hq, scale, stream);
+}
+
 void nope_mqa_decode_tree_plan(
     bool use_k8v8,
     const __half* Q,
@@ -2127,7 +2179,8 @@ void nope_mqa_compact_tree_kv_all_layers(
     __half* const* K_idx_pages_f16_ptrs,
     const int32_t* page_table,
     const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
-    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream
+    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream,
+    int kv_u4_bytes
 ) {
     kernels::nemochonk::nope_mqa_compact_tree_kv_all_layers(
         K_pages_f16_ptrs, V_pages_f16_ptrs,
@@ -2136,7 +2189,7 @@ void nope_mqa_compact_tree_kv_all_layers(
         K_scales_ptrs, V_scales_ptrs,
         K_idx_pages_fp8_ptrs, K_idx_scales_ue8_ptrs, K_idx_pages_f16_ptrs,
         page_table, d_win_path, d_n_commit, d_anchor_pos,
-        n_qsa_layers, host_n_commit, host_anchor_pos, stream);
+        n_qsa_layers, host_n_commit, host_anchor_pos, stream, kv_u4_bytes);
 }
 
 void nemochonk_tree_verify_commit_and_clamp_plan(
@@ -2329,6 +2382,129 @@ void launch_unpad_o_from16(
     const __half* O_pad, __half* O_out, int T, int Hq, cudaStream_t stream
 ) {
     nemo_unpad_o_from16_kernel<<<dim3(Hq, T), 256, 0, stream>>>(O_pad, O_out, T, Hq);
+}
+
+// ============================================================================
+// Track A A7: `vocab-block-v1` Nano Embed Wrappers (0-bit exact, ~449 MiB saved!)
+// ============================================================================
+struct VocabBlockV1Handle {
+    optc::kernels::vocab_block::VocabBlockV1Owner owner;
+};
+
+static __global__ __launch_bounds__(64, 4)
+void nemo_vb1_dflash2_embed_norm0_kernel(
+    optc::kernels::vocab_block::VocabBlockV1View vb1,
+    const float* __restrict__ norm0_w,
+    const int32_t* __restrict__ d_tok_ids, // if is_prepare: scalar anchor_tok; else [T]
+    __nv_bfloat16* __restrict__ d_draft_h,
+    __nv_bfloat16* __restrict__ d_draft_norm,
+    int T, int mask_token_id, float rms_eps, bool is_prepare
+) {
+    using namespace optc::kernels::vocab_block;
+    __shared__ __align__(16) uint16_t sh_lut[kLutSize];
+    __shared__ float sh_ss[64];
+    const int row = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    vb1_load_lut_smem(sh_lut, vb1.dec_lut, tid, static_cast<int>(blockDim.x));
+    __syncthreads();
+    if (row >= T) return;
+
+    int tok = is_prepare ? ((row == 0) ? __ldg(d_tok_ids) : mask_token_id) : __ldg(d_tok_ids + row);
+    if (tok < 0) tok = 0;
+    if (tok >= vb1.V) tok = vb1.V - 1;
+
+    __nv_bfloat16* h_dst = d_draft_h + static_cast<size_t>(row) * vb1.H;
+    float ss = 0.0f;
+    for (int c = tid; c < vb1.n_chunks; c += static_cast<int>(blockDim.x)) {
+        vb1_decode_chunk64_apply(vb1, sh_lut, tok, c, [&](int d0, const uint16_t (&u16)[8]) {
+            uint4 packed;
+            uint16_t* p16 = reinterpret_cast<uint16_t*>(&packed);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                p16[i] = u16[i];
+                const float f = __bfloat162float(__ushort_as_bfloat16(u16[i]));
+                ss = fmaf(f, f, ss);
+            }
+            *reinterpret_cast<uint4*>(h_dst + d0) = packed;
+        });
+    }
+    sh_ss[tid] = ss;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < static_cast<int>(blockDim.x); ++i) tot += sh_ss[i];
+        sh_ss[0] = rsqrtf(tot / static_cast<float>(vb1.H) + rms_eps);
+    }
+    __syncthreads();
+
+    if (d_draft_norm != nullptr && norm0_w != nullptr) {
+        const float inv = sh_ss[0];
+        __nv_bfloat16* n_dst = d_draft_norm + static_cast<size_t>(row) * vb1.H;
+        const int n4 = vb1.H >> 2;
+        for (int i4 = tid; i4 < n4; i4 += static_cast<int>(blockDim.x)) {
+            const int d = i4 << 2;
+            const uint2 raw = *reinterpret_cast<const uint2*>(h_dst + d);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            const float2 f0 = __bfloat1622float2(b2[0]);
+            const float2 f1 = __bfloat1622float2(b2[1]);
+            const float4 gw = *reinterpret_cast<const float4*>(norm0_w + d);
+            uint2 out2;
+            auto* ob = reinterpret_cast<__nv_bfloat162*>(&out2);
+            ob[0] = __floats2bfloat162_rn(f0.x * inv * gw.x, f0.y * inv * gw.y);
+            ob[1] = __floats2bfloat162_rn(f1.x * inv * gw.z, f1.y * inv * gw.w);
+            *reinterpret_cast<uint2*>(n_dst + d) = out2;
+        }
+    }
+}
+
+VocabBlockV1Handle* create_vocab_block_v1_from_bf16(
+    const __nv_bfloat16* d_bf16, int V, int H, cudaStream_t stream, size_t* out_vram_bytes
+) {
+    auto* h = new VocabBlockV1Handle{};
+    try {
+        h->owner.compress_from_device_bf16(d_bf16, V, H, stream);
+        if (out_vram_bytes) *out_vram_bytes = h->owner.total_vram_bytes;
+        return h;
+    } catch (...) {
+        delete h;
+        throw;
+    }
+}
+
+void destroy_vocab_block_v1(VocabBlockV1Handle* handle) noexcept {
+    delete handle;
+}
+
+void launch_vb1_embed_expand_3stream(
+    const VocabBlockV1Handle* vb1, const int32_t* tok_ids, float* streams,
+    int T, cudaStream_t stream
+) {
+    if (!vb1 || T <= 0) return;
+    optc::kernels::vocab_block::launch_vb1_embed_to_wide_f32(tok_ids, vb1->owner.view(), streams, T, 3, stream);
+}
+
+void launch_vb1_dflash2_prepare_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* d_anchor_tok,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int B, int mask_token_id, float rms_eps, cudaStream_t stream
+) {
+    if (!vb1 || B <= 0) return;
+    const auto v = vb1->owner.view();
+    const int threads = (v.n_chunks <= 32) ? 32 : 64;
+    nemo_vb1_dflash2_embed_norm0_kernel<<<B, threads, 0, stream>>>(
+        v, norm0_w, d_anchor_tok, d_draft_h, d_draft_norm, B, mask_token_id, rms_eps, true);
+}
+
+void launch_vb1_batch_dflash2_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* tok_ids,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int T, float rms_eps, cudaStream_t stream
+) {
+    if (!vb1 || T <= 0) return;
+    const auto v = vb1->owner.view();
+    const int threads = (v.n_chunks <= 32) ? 32 : 64;
+    nemo_vb1_dflash2_embed_norm0_kernel<<<T, threads, 0, stream>>>(
+        v, norm0_w, tok_ids, d_draft_h, d_draft_norm, T, 0, rms_eps, false);
 }
 
 // ============================================================================

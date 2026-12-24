@@ -179,6 +179,11 @@ static inline bool fn_fused_moe_enabled() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_FUSED_MOE", true);
 }
 
+static inline bool fn_gdn_v2_prefill_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FN_GDN_V2", true);
+    return enabled;
+}
+
 // Bitmask for 2-stream shared_expert || routed_MoE overlap:
 //   bit 0 (1): T == 1
 //   bit 1 (2): T in [2..16] (DFlash-2 B=8/16)
@@ -836,6 +841,7 @@ public:
                                    : (std::max)(1, (std::min)(env_sam_k, 63)));
         sam_min_match_ = cfg_.sam_min_match_explicit ? cfg_.sam_min_match : 6;
         vmm_kv_enabled_ = fn_vmm_kv_enabled();
+        defect_kv_      = cfg_.defect_kv;
 
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
         OptcReader target_rd(cfg_.model_path);
@@ -1002,7 +1008,9 @@ public:
         info_.vocab_size    = V_;
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
-        info_.kv_label      = std::string(vmm_kv_active_any() ? "VMM-Lazy K4V4 + FP16 Rolling Tail (" : "K4V4 + FP16 Rolling Tail (") +
+        info_.kv_label      = std::string(vmm_kv_active_any()
+                                  ? (defect_kv_ ? "VMM-Lazy DEFECT-544 (2.13 BPE) + FP16 Rolling Tail (" : "VMM-Lazy K4V4 + FP16 Rolling Tail (")
+                                  : (defect_kv_ ? "DEFECT-544 (2.13 BPE) + FP16 Rolling Tail (" : "K4V4 + FP16 Rolling Tail (")) +
                               std::to_string(tail_pages_ * 512) +
                               "t) + 36L GDN + " +
                               (ple_ram ? "RAM-Resident PLE (" : "Direct-NVMe PLE (") +
@@ -1474,9 +1482,30 @@ private:
         }
 
         const int env_mb = fn_env_int("OPTC_PLE_CACHE_MB", 0);
+        const char* low_ram_env = std::getenv("OPTC_PLE_LOW_RAM");
+        const bool env_low_ram_set = (low_ram_env != nullptr && *low_ram_env != '\0');
+        const bool env_low_ram_val = env_low_ram_set && fn_env_bool("OPTC_PLE_LOW_RAM", false);
+        uint64_t total_phys_ram = 0ULL;
+#ifdef _WIN32
+        {
+            MEMORYSTATUSEX ms{};
+            ms.dwLength = sizeof(ms);
+            if (GlobalMemoryStatusEx(&ms)) total_phys_ram = static_cast<uint64_t>(ms.ullTotalPhys);
+        }
+#else
+        {
+            struct sysinfo si{};
+            if (sysinfo(&si) == 0) total_phys_ram = static_cast<uint64_t>(si.totalram) * static_cast<uint64_t>(si.mem_unit);
+        }
+#endif
+        const bool auto_low_ram = (total_phys_ram > 0ULL) && (total_phys_ram <= (28ULL << 30));
+        const bool want_low_ram = cfg_.ple_low_ram_explicit
+            ? cfg_.ple_low_ram
+            : (env_low_ram_set ? env_low_ram_val : auto_low_ram);
+        const size_t default_mb = want_low_ram ? 96ULL : 2048ULL; // <128 MB strictly on 16-24 GB RAM hosts!
         const size_t cache_mb = (cfg_.ple_cache_mb > 0)
             ? cfg_.ple_cache_mb
-            : ((env_mb > 0) ? static_cast<size_t>(env_mb) : 2048ULL);
+            : ((env_mb > 0) ? static_cast<size_t>(env_mb) : default_mb);
         ple_cache_bytes_ = cache_mb << 20;
 
         const size_t staging_max_rows =
@@ -1490,8 +1519,8 @@ private:
 
     void start_ple_background_warm() {
         if (!ple_loaded_ || !fn_ple_bg_warm_enabled()) return;
-        // Skip tiny synthetic mini models or very small cache caps
-        if (ple_cache_bytes_ < (256ULL << 20) || V_ < 4096) return;
+        // Skip tiny synthetic mini models or sub-16 MiB cache caps; allow <128 MiB low-RAM Zipf pinning!
+        if (ple_cache_bytes_ < (16ULL << 20) || V_ < 4096) return;
         std::vector<int32_t> hot_toks;
         hot_toks.reserve(256);
         for (int32_t t = 0; t < 128 && t < V_; ++t) hot_toks.push_back(t);
@@ -1515,10 +1544,16 @@ private:
         std::vector<int32_t> hot_prev;
         hot_prev.push_back(fn_launch::ple_store_eos(ple_store_.get()));
         for (size_t i = 0; i < hot_toks.size() && i < 64; ++i) hot_prev.push_back(hot_toks[i]);
-        // Cap to 262,144 rows (~16 MiB CLOCK entries) so warm finishes quickly with zero RSS spike!
+        // Cap to min(262,144, cache_capacity/4) and permanently pin top Zipf unigrams/bigrams
+        // so streaming prefill sweeps NEVER evict hot decode rows even on <128 MB low-RAM caches!
+        const size_t cap_rows = fn_launch::ple_store_cache_capacity_rows(ple_store_.get());
+        const size_t max_rows = (cap_rows > 0)
+            ? (std::min)(static_cast<size_t>(262144ULL), (std::max)(static_cast<size_t>(1024ULL), cap_rows / 4ULL))
+            : 262144ULL;
+        const bool pin_hot = fn_env_bool("OPTC_PLE_ZIPF_PIN", true);
         fn_launch::ple_store_start_bg_warm(
             ple_store_.get(), hot_toks.data(), hot_toks.size(),
-            hot_prev.data(), hot_prev.size(), /*max_rows=*/262144ULL);
+            hot_prev.data(), hot_prev.size(), max_rows, pin_hot);
     }
 
     void load_target_weights(
@@ -1721,8 +1756,15 @@ private:
             const std::string lp = "layers." + std::to_string(l);
             DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
             DL.is_full_attn = (l < static_cast<int>(ltypes.size()) && ltypes[static_cast<size_t>(l)] == "FULL");
-            DL.window       = DL.is_full_attn ? max_ctx_ : dflash_cfg_.swa_window;
-            DL.ring_cap     = DL.is_full_attn ? max_ctx_ : (dflash_cfg_.swa_window + 16);
+            const int fn_full_cap = (max_ctx_ <= 68000)
+                ? max_ctx_
+                : ((max_ctx_ <= 262144 && !defect_kv_) ? max_ctx_ : ((max_ctx_ <= 262144) ? 16384 : 8192));
+            if (DL.is_full_attn && defect_kv_ && max_ctx_ > 68000 && fn_full_cap < max_ctx_) {
+                std::fprintf(stderr, "[flash_next] DEFECT-544 KV active: capping DFlash-2 FULL-attn layer %d ring %d -> %d to preserve GPU KV headroom\n",
+                             l, max_ctx_, fn_full_cap);
+            }
+            DL.window       = DL.is_full_attn ? fn_full_cap : dflash_cfg_.swa_window;
+            DL.ring_cap     = DL.is_full_attn ? fn_full_cap : (dflash_cfg_.swa_window + 16);
             DL.apply_rope   = (std::find(no_rope.begin(), no_rope.end(), l) == no_rope.end());
 
             DL.input_norm_w     = qt.template operator()<float>(lp + ".input_layernorm.weight");
@@ -1774,7 +1816,9 @@ private:
             fn_align256(static_cast<size_t>(max_T) * 4 * H_ * 4) +
             fn_align256(static_cast<size_t>(max_T) * 4 * H_ * 2));
 
-        gdn_tc_ws_bytes_ = fn_launch::gdn_tc_prefill_workspace_bytes(max_T, gdn_hv_);
+        gdn_tc_ws_bytes_ = (std::max)(
+            fn_launch::gdn_tc_prefill_workspace_bytes(max_T, gdn_hv_),
+            fn_launch::gdn_ck64_v2_workspace_bytes(max_T, gdn_hv_));
         size_t gdn_phase_bytes = 0;
         {
             auto gadd = [&](size_t nb) { gdn_phase_bytes += fn_align256(nb); };
@@ -1927,8 +1971,8 @@ private:
 
         // QSA K4V4 + Rolling FP16 Tail + Indexer state across all QSA layers
         add(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));                          // d_page_table_
-        const size_t k4v4_page_bytes = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * (qsa_d_ * 4ULL);
-        const size_t k4v4_sc_bytes   = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float);
+        const size_t k4v4_page_bytes = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * (defect_kv_ ? 544ULL : (qsa_d_ * 4ULL));
+        const size_t k4v4_sc_bytes   = defect_kv_ ? 0ULL : (static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float));
         const size_t tail_one_bytes  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
         const size_t idx_raw_bytes   = static_cast<size_t>(raw_ring_cap_) * 128ULL * sizeof(float);
         const size_t idx_i8_bytes    = static_cast<size_t>(max_idx_blocks_) * 32ULL * sizeof(int32_t);
@@ -2213,7 +2257,9 @@ private:
             } else {
                 kv.KV_pages_k4v4 = A.alloc_typed<uint8_t>(k4v4_page_bytes);
             }
-            if (use_vmm_sc) {
+            if (k4v4_sc_bytes == 0ULL) {
+                kv.KV_pages_sc = nullptr;
+            } else if (use_vmm_sc) {
                 reserve_vmm_or_throw(vmm_qsa_sc_[qs], k4v4_sc_bytes, "KV_pages_sc");
                 kv.KV_pages_sc = vmm_qsa_sc_[qs].data_as<float>();
             } else {
@@ -2347,8 +2393,8 @@ private:
         if (!vmm_kv_enabled_ || n_qsa_layers_ <= 0) return;
         const int eff_len = (std::max)(1, (std::min)(target_seq_len, max_ctx_));
         const size_t used_pages = static_cast<size_t>((eff_len + 511) / 512);
-        const size_t need_k4v4  = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
-        const size_t need_sc    = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float);
+        const size_t need_k4v4  = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * (defect_kv_ ? 544ULL : (static_cast<size_t>(qsa_d_) * 4ULL));
+        const size_t need_sc    = defect_kv_ ? 0ULL : (used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float));
         const size_t used_blks  = static_cast<size_t>((eff_len + 3) / 4);
         const size_t need_bi8   = used_blks * 32ULL * sizeof(int32_t);
         const size_t need_bsc   = used_blks * sizeof(float);
@@ -2504,7 +2550,7 @@ private:
             ? info_.model_id
             : std::filesystem::path(cfg_.model_path).filename().string();
         disk_kv_model_fp_ = DiskKvCache::make_model_fingerprint(fp_id, info_.arch_family, model_file_bytes);
-        disk_kv_mode_ = "fn_k4v4_tail" + std::to_string(tail_pages_) +
+        disk_kv_mode_ = std::string(defect_kv_ ? "fn_defect_tail" : "fn_k4v4_tail") + std::to_string(tail_pages_) +
                         (drafter_enabled_ ? ("_df2L" + std::to_string(dflash_cfg_.n_layers)) : "_plain");
         const uint64_t eff_gb = static_cast<uint64_t>((std::max)(static_cast<size_t>(1), cfg_.kv_cache_max_gb));
         disk_kv_cache_ = std::make_unique<DiskKvCache>(
@@ -2709,14 +2755,15 @@ private:
         if (rseq == last_serviced_ple_seq_) return;
         std::atomic_thread_fence(std::memory_order_acquire);
 
-        const int T        = (std::max)(1, (std::min)(static_cast<int>(h_ple_io_->req_T), fn_launch::kSpecMaxB));
         const bool is_tree = (h_ple_io_->req_is_tree != 0);
+        const int max_T    = is_tree ? fn_launch::kPleTreeMaxT : fn_launch::kMaxSpecCap;
+        const int T        = (std::max)(1, (std::min)(static_cast<int>(h_ple_io_->req_T), max_T));
         const int32_t hp1  = h_ple_io_->hist_prev1;
         const int32_t hp2  = h_ple_io_->hist_prev2;
         const fn_launch::PleNgramHistoryPod hist{hp1, hp2};
 
-        int32_t toks[fn_launch::kSpecMaxB];
-        int32_t pars[fn_launch::kSpecMaxB];
+        int32_t toks[fn_launch::kMaxSpecCap];
+        int32_t pars[fn_launch::kPleTreeMaxT];
         for (int i = 0; i < T; ++i) {
             toks[i] = h_ple_io_->tok_ids[i];
             if (is_tree) pars[i] = h_ple_io_->parent_idx[i];
@@ -3052,6 +3099,7 @@ private:
                     fn_launch::gdn_ab_gate(
                         d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, T, gdn_hv_, stream);
 
+                    bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
                         if (T >= 16 && fn_sam_gdn_tc_enabled()) {
                             OPTC_CK(cudaMemcpyAsync(d_gdn_S_fork_stack_, S_live, gdn_S_one * sizeof(float),
@@ -3068,14 +3116,24 @@ private:
                         fn_launch::gdn_step_splitdv(
                             S_live, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst, d_gdn_Y_raw_,
                             T, gdn_hk_, gdn_hv_, /*write_state=*/true, stream);
+                    } else if (T >= 64 && gdn_d_ == fn_launch::kGdnD &&
+                               gdn_hk_ > 0 && gdn_hv_ > 0 && (gdn_hv_ % gdn_hk_) == 0 &&
+                               fn_gdn_v2_prefill_enabled()) {
+                        fn_launch::gdn_prefill_ck64_v2_sigmoid(
+                            S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
+                            d_gdn_z_, L.gdn_norm_w, reinterpret_cast<__nv_bfloat16*>(d_gdn_Y_raw_),
+                            d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
+                        gdn_out_fused_done = true;
                     } else {
                         fn_launch::gdn_tc_prefill_ck16(
                             S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
                             d_gdn_Y_raw_, T, gdn_hk_, gdn_hv_, stream);
                     }
 
-                    fn_launch::gdn_norm_sigmoid_gate(
-                        d_gdn_Y_raw_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hv_, rms_norm_eps_, stream);
+                    if (!gdn_out_fused_done) {
+                        fn_launch::gdn_norm_sigmoid_gate(
+                            d_gdn_Y_raw_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hv_, rms_norm_eps_, stream);
+                    }
                 }
 
                 OPTC_CK(fn_launch::exl3_gemm_f16_f16(
@@ -4255,8 +4313,8 @@ private:
         const int used_pages = (plen + 511) / 512;
         const int used_blks  = plen >> 2;
         const int raw_rem    = plen & 3; // Wave F1 Lever 6: ONLY save `0..3` trailing rows (`<= 1.5 KiB/L` vs `2 MiB/L`!)
-        const size_t k4v4_b  = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * (qsa_d_ * 4ULL);
-        const size_t sc_b    = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float);
+        const size_t k4v4_b  = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * (defect_kv_ ? 544ULL : (qsa_d_ * 4ULL));
+        const size_t sc_b    = defect_kv_ ? 0ULL : (static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float));
         const size_t tail_b  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
         const size_t tpid_b  = static_cast<size_t>((std::max)(tail_pages_, 1)) * sizeof(int32_t);
         const size_t bi8_b   = static_cast<size_t>(used_blks) * 32ULL * sizeof(int32_t);
@@ -4454,7 +4512,9 @@ private:
             const size_t qs = static_cast<size_t>(q);
             if (snap.qsa_k4v4_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_k4v4[qs], kv.KV_pages_k4v4, snap.qsa_k4v4_bytes, cudaMemcpyDeviceToHost, st_snap_));
-                OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_sc[qs],   kv.KV_pages_sc,   snap.qsa_sc_bytes,   cudaMemcpyDeviceToHost, st_snap_));
+                if (snap.qsa_sc_bytes > 0 && kv.KV_pages_sc != nullptr) {
+                    OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_sc[qs], kv.KV_pages_sc, snap.qsa_sc_bytes, cudaMemcpyDeviceToHost, st_snap_));
+                }
             }
             if (snap.qsa_blk_i8_b > 0) {
                 OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_blki8[qs], kv.k_blk_i8x4, snap.qsa_blk_i8_b, cudaMemcpyDeviceToHost, st_snap_));
@@ -4773,7 +4833,9 @@ private:
             const size_t qs = static_cast<size_t>(q);
             if (!skip_append_only && snap.qsa_k4v4_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(kv.KV_pages_k4v4, base + snap.off_qsa_k4v4[qs], snap.qsa_k4v4_bytes, cudaMemcpyHostToDevice, st_main_));
-                OPTC_CK(cudaMemcpyAsync(kv.KV_pages_sc,   base + snap.off_qsa_sc[qs],   snap.qsa_sc_bytes,   cudaMemcpyHostToDevice, st_main_));
+                if (snap.qsa_sc_bytes > 0 && kv.KV_pages_sc != nullptr) {
+                    OPTC_CK(cudaMemcpyAsync(kv.KV_pages_sc, base + snap.off_qsa_sc[qs], snap.qsa_sc_bytes, cudaMemcpyHostToDevice, st_main_));
+                }
             }
             if (snap.qsa_tail_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(kv.K_tail,        base + snap.off_qsa_ktail[qs], snap.qsa_tail_bytes, cudaMemcpyHostToDevice, st_main_));
@@ -9761,6 +9823,10 @@ private:
             std::printf("[FLASH-NEXT] Continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
         };
 
+        if (defect_kv_) {
+            disable_batching("defect_kv_enabled");
+            return;
+        }
         if (solo_slab_info_.base_ptr == nullptr || solo_slab_info_.total_bytes == 0ULL) {
             disable_batching("solo_recurrent_slab_unavailable");
             return;
@@ -10142,6 +10208,7 @@ private:
 
     // Wave 2B Lever #4: Per-layer CUDA VMM Lazy KV Arenas (`OPTC_VMM_KV=1/0`)
     bool                        vmm_kv_enabled_ = true;
+    bool                        defect_kv_      = false;
     std::vector<VmmLazyKvArena> vmm_qsa_k4v4_;
     std::vector<VmmLazyKvArena> vmm_qsa_sc_;
     std::vector<VmmLazyKvArena> vmm_qsa_blk_i8_;

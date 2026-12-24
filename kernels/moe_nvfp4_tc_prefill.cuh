@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -334,11 +335,14 @@ __global__ void quant_bf16_to_nvfp4_vec2_kernel(
 // ============================================================================
 // Parallel 256-Thread Grouped Tile Builder (BM = 64 rows/tile, < 2 us!)
 // ============================================================================
+#ifndef OPTC_MOE_TC_TILE_DEFINED
+#define OPTC_MOE_TC_TILE_DEFINED
 struct MoeTcTile {
     int32_t u;
     int32_t m_start;
     int32_t m_count;
 };
+#endif
 
 __global__ void build_moe_tc_tiles_kernel(
     const int32_t* __restrict__ d_U_active,
@@ -822,8 +826,13 @@ struct MoeTcPrefillWorkspace {
     uint8_t*  m_s1_hi = nullptr;
     uint32_t* m_q4_lo = nullptr;
     uint8_t*  m_s1_lo = nullptr;
-    MoeTcTile* tiles  = nullptr;
-    int32_t*  d_n_tiles = nullptr;
+    MoeTcTile* tiles     = nullptr;
+    int32_t*   d_n_tiles = nullptr;
+    // Track A A2: Mixed-TM (BM=64 / BM=32) tail buckets (at most U_grid <= E tiles each!)
+    MoeTcTile* tiles_b64     = nullptr;
+    MoeTcTile* tiles_b32     = nullptr;
+    int32_t*   d_n_tiles_b64 = nullptr;
+    int32_t*   d_n_tiles_b32 = nullptr;
 };
 
 template <bool TWO_TERM = true>
@@ -4898,16 +4907,21 @@ inline void launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
         M_q4_hi, M_s1_hi, max_tiles, H, I, stream, swizzle_l2);
 }
 
-inline int optc_moe_det_h_stripe() noexcept {
+inline int optc_moe_det_h_stripe_for_T(int T) noexcept {
     static const int env_h_stripe = []() -> int {
         const char* v = std::getenv("OPTC_MOE_DET_H_STRIPE");
-        if (!v || !*v) return 256; // 32 MiB OutSlots @ T=8192 -> 100% L2-resident on RTX 5090!
+        if (!v || !*v) return -1;
         return std::atoi(v);
     }();
-    return env_h_stripe;
+    if (env_h_stripe >= 0) return env_h_stripe;
+    return (T > 8192) ? 128 : 256;
 }
 
-// L2-Resident H-Striped Deterministic Rank-Ordered Reduce (1 <= K <= 8, H_stripe multiple of 256)
+inline int optc_moe_det_h_stripe() noexcept {
+    return optc_moe_det_h_stripe_for_T(0);
+}
+
+// L2-Resident H-Striped Deterministic Rank-Ordered Reduce (1 <= K <= 8, H_stripe multiple of 128)
 //   - 1 warp (32T) per token, 8 warps/CTA -> 0 __syncthreads(), 0 B SMEM, 0 B spills!
 //   - Specialized K=4/6/8 (Qwen4-35B adaptive K=6/4 + standard K=8) + generic 1<=K<=8 warp-shfl loop
 //   - Keeps OutSlots <= 32 MiB (H_stripe=256 @ T=8192) inside RTX 5090 96 MiB L2 (zero DRAM round-trip!)
@@ -5051,20 +5065,30 @@ void moe_deterministic_reduce_stripe_bf16_kernel(
             store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
         }
     } else {
+        // Hoist full-warp __shfl_sync BEFORE the H_stripe loop so odd multiples of 128 (e.g. H_stripe=128)
+        // never execute full-mask __shfl_sync under warp divergence (lanes 16..31 exiting loop)!
+        // Keep `k` statically unrolled (0..7) so `ok[8]` stays 100% in registers (0 B stack_frame!).
+        size_t ok[8];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            ok[k] = (k < K_eff) ? (static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, k)) * H_stripe) : 0ULL;
+        }
         for (int i = lane * 8; i < H_stripe; i += 256) {
             float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-            for (int k = 0; k < K_eff; ++k) {
-                const size_t ok = static_cast<size_t>(__shfl_sync(0xffffffffu, sl_lane, k)) * H_stripe;
-                const uint4 raw = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + ok + i), l2_pol);
-                a0 += __uint_as_float(raw.x << 16);
-                a1 += __uint_as_float(raw.x & 0xFFFF0000u);
-                a2 += __uint_as_float(raw.y << 16);
-                a3 += __uint_as_float(raw.y & 0xFFFF0000u);
-                a4 += __uint_as_float(raw.z << 16);
-                a5 += __uint_as_float(raw.z & 0xFFFF0000u);
-                a6 += __uint_as_float(raw.w << 16);
-                a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < K_eff) {
+                    const uint4 raw = ldg_stream_u4(reinterpret_cast<const uint4*>(OutSlots + ok[k] + i), l2_pol);
+                    a0 += __uint_as_float(raw.x << 16);
+                    a1 += __uint_as_float(raw.x & 0xFFFF0000u);
+                    a2 += __uint_as_float(raw.y << 16);
+                    a3 += __uint_as_float(raw.y & 0xFFFF0000u);
+                    a4 += __uint_as_float(raw.z << 16);
+                    a5 += __uint_as_float(raw.z & 0xFFFF0000u);
+                    a6 += __uint_as_float(raw.w << 16);
+                    a7 += __uint_as_float(raw.w & 0xFFFF0000u);
+                }
             }
             store_u4(i, a0, a1, a2, a3, a4, a5, a6, a7);
         }
@@ -5094,6 +5118,132 @@ inline void launch_moe_deterministic_reduce_stripe_bf16(
     }
 }
 
+// Track A Rank 3 (A1 Remainder): Cross-TU 3D TMA Grouped MoE Prefill hooks (independently gated!)
+using MoeTmaGu1tHookFn = bool (*)(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    int max_tiles, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2);
+
+using MoeTmaDown1tHookFn = bool (*)(
+    const uint32_t* M_q4_hi, const uint8_t* M_s1_hi,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const float* tok_weights,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    __nv_bfloat16* Y_moe_bf16,
+    int max_tiles, int M_total, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
+
+inline std::atomic<MoeTmaGu1tHookFn>& moe_nvfp4_tma_gu_1t_hook() {
+    static std::atomic<MoeTmaGu1tHookFn> fn{nullptr};
+    return fn;
+}
+
+inline std::atomic<MoeTmaDown1tHookFn>& moe_nvfp4_tma_down_1t_hook() {
+    static std::atomic<MoeTmaDown1tHookFn> fn{nullptr};
+    return fn;
+}
+
+inline bool optc_moe_tma_gu_1t() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MOE_TMA_GU_1T");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+inline bool optc_moe_tma_down_1t() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MOE_TMA_DOWN_1T");
+        if (!v || !*v) return false; // Default OFF: at I=512 (n_k128=4), 2-CTA/SM M3 beats 1-CTA/SM 3D TMA at 64K (-27.5ms); opt-in for I>=1024!
+        return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+    }();
+    return enabled;
+}
+
+// Track A Rank 8 (`A2`): Cross-TU Mixed-TM (`BM=32 / BM=64 / BM=128`) 1-Term MoE Prefill hooks!
+using MoeA2BuildMixedTilesHookFn = void (*)(
+    const int32_t* d_U_active, const int32_t* tok_offsets,
+    MoeTcTile* tiles_128, MoeTcTile* tiles_64, MoeTcTile* tiles_32,
+    int32_t* d_n_tiles_128, int32_t* d_n_tiles_64, int32_t* d_n_tiles_32,
+    int U_static, cudaStream_t stream);
+
+using MoeA2GuMixedTailHookFn = void (*)(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const MoeTcTile* tiles_64, const int32_t* d_n_tiles_64,
+    const MoeTcTile* tiles_32, const int32_t* d_n_tiles_32,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    int U_grid, int H, int I, cudaStream_t stream, bool swizzle_l2);
+
+using MoeA2DownMixedTailHookFn = void (*)(
+    const uint32_t* M_q4_hi, const uint8_t* M_s1_hi,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const float* tok_weights,
+    const MoeTcTile* tiles_64, const int32_t* d_n_tiles_64,
+    const MoeTcTile* tiles_32, const int32_t* d_n_tiles_32,
+    __nv_bfloat16* Y_moe_bf16,
+    int U_grid, int H, int I, cudaStream_t stream,
+    bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
+
+inline std::atomic<MoeA2BuildMixedTilesHookFn>& moe_a2_build_mixed_tiles_hook() {
+    static std::atomic<MoeA2BuildMixedTilesHookFn> fn{nullptr};
+    return fn;
+}
+inline std::atomic<MoeA2GuMixedTailHookFn>& moe_a2_gu_mixed_tail_hook() {
+    static std::atomic<MoeA2GuMixedTailHookFn> fn{nullptr};
+    return fn;
+}
+inline std::atomic<MoeA2DownMixedTailHookFn>& moe_a2_down_mixed_tail_hook() {
+    static std::atomic<MoeA2DownMixedTailHookFn> fn{nullptr};
+    return fn;
+}
+
+using MoeA2UniformBm1tHookFn = void (*)(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* d_U_active, const int32_t* active_exp,
+    const int32_t* tok_offsets, const int32_t* tok_ids, const float* tok_weights,
+    MoeTcTile* tiles, int32_t* d_n_tiles,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    __nv_bfloat16* Y_moe_bf16,
+    int M_total, int U_grid, int H, int I, int bm,
+    cudaStream_t stream, bool swizzle_l2, bool write_out_slots,
+    bool do_gu_only, int h_beg, int out_stride);
+
+inline std::atomic<MoeA2UniformBm1tHookFn>& moe_a2_uniform_bm_1t_hook() {
+    static std::atomic<MoeA2UniformBm1tHookFn> fn{nullptr};
+    return fn;
+}
+
+// Track A A2 MoE Prefill TM selector (`OPTC_MOE_MIXED_TM_A2`):
+//   0 = uniform BM=128 (A1 3D TMA GU + M3 Down; default ON — beats non-TMA BM=32/64 on RTX 5090!)
+//   1 = Adaptive Single-Kernel TM (BM=32 @ T<=1536, BM=64 @ T<=3072, BM=128 @ T>3072; opt-in)
+//   2 = force single-kernel BM=32 (opt-in)
+//   3 = force single-kernel BM=64 (opt-in)
+//   4 = 3-bucket split (B128 + B64 + B32, diagnostic opt-in)
+inline int optc_moe_mixed_tm_a2_mode() noexcept {
+    static const int mode = []() -> int {
+        const char* v = std::getenv("OPTC_MOE_MIXED_TM_A2");
+        if (!v || !*v) return 0;
+        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return 0;
+        return std::atoi(v);
+    }();
+    return mode;
+}
+
 inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const __nv_bfloat16* X,
     const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
@@ -5117,20 +5267,96 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const int32_t* tok_slot_map_reduce = nullptr,
     __nv_bfloat16* Y_reduced_bf16 = nullptr,
     int K_reduce = 8,
-    bool* out_did_stripe_reduce = nullptr
+    bool* out_did_stripe_reduce = nullptr,
+    int n_experts = 0
 ) {
     if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
-    const int env_h_stripe = optc_moe_det_h_stripe();
+    const int env_h_stripe = optc_moe_det_h_stripe_for_T(T);
     const bool can_stripe = write_out_slots && (Y_reduced_bf16 != nullptr) && (tok_slot_map_reduce != nullptr)
-                         && (K_reduce >= 1 && K_reduce <= 8) && (T > 1024) && (env_h_stripe >= 256)
-                         && ((env_h_stripe & 255) == 0) && ((H % env_h_stripe) == 0);
+                         && (K_reduce >= 1 && K_reduce <= 8) && (T > 1024) && (env_h_stripe >= 128)
+                         && ((env_h_stripe & 127) == 0) && ((H % env_h_stripe) == 0);
 
     const bool use_h2 = ((h2_override >= 0) ? (h2_override != 0) : optc_moe_prefill_h2())
                      && ((H & 127) == 0) && ((I & 127) == 0);
     const int x_g16 = T * (H >> 4);
     const int max_tiles = U_grid + (M_total + 127) / 128;
 
+    const auto a2_build_hook = moe_a2_build_mixed_tiles_hook().load(std::memory_order_acquire);
+    const auto a2_gu_hook    = moe_a2_gu_mixed_tail_hook().load(std::memory_order_acquire);
+    const auto a2_down_hook  = moe_a2_down_mixed_tail_hook().load(std::memory_order_acquire);
+    const auto a2_unif_hook  = moe_a2_uniform_bm_1t_hook().load(std::memory_order_acquire);
+    const int  a2_mode       = (tile_level_override < 0 && gu_l1_override < 0 && gu_y2_override < 0 &&
+                                down_l1_override < 0 && down_m3_override < 0)
+                               ? optc_moe_mixed_tm_a2_mode() : 0;
+    const int  unif_bm       = (use_h2 && a2_unif_hook != nullptr)
+                               ? ((a2_mode == 2) ? 32
+                                  : (a2_mode == 3) ? 64
+                                  : (a2_mode == 1) ? ((T <= 1536) ? 32 : ((T <= 3072) ? 64 : 0))
+                                  : 0)
+                               : 0;
+    const bool use_mixed_tm  = use_h2 && (a2_mode == 4)
+                            && (a2_build_hook != nullptr) && (a2_gu_hook != nullptr) && (a2_down_hook != nullptr)
+                            && (ws.tiles_b64 != nullptr) && (ws.tiles_b32 != nullptr)
+                            && (ws.d_n_tiles_b64 != nullptr) && (ws.d_n_tiles_b32 != nullptr);
+
+    if (unif_bm > 0) {
+        const bool fuse_zero = (!write_out_slots) && (Y_moe_bf16 != X);
+        quant_bf16_to_nvfp4_vec2_zero_kernel<<<(x_g16 + 31) / 32, 256, 0, stream>>>(
+            X, ws.x_q4_hi, ws.x_s1_hi, fuse_zero ? Y_moe_bf16 : nullptr, T, H);
+        a2_unif_hook(
+            ws.x_q4_hi, ws.x_s1_hi,
+            Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2, Wd_q4, Wd_s1, Wd_s2,
+            d_U_active, active_exp, tok_offsets, tok_ids, tok_weights,
+            ws.tiles, ws.d_n_tiles, ws.m_q4_hi, ws.m_s1_hi, Y_moe_bf16,
+            M_total, U_grid, H, I, unif_bm, stream, swizzle_l2, write_out_slots,
+            /*do_gu_only=*/true, 0, 0);
+        if (!write_out_slots && !fuse_zero) {
+            cudaMemsetAsync(Y_moe_bf16, 0, static_cast<size_t>(T) * H * sizeof(__nv_bfloat16), stream);
+        }
+        if (can_stripe) {
+            for (int h_beg = 0; h_beg < H; h_beg += env_h_stripe) {
+                a2_unif_hook(
+                    ws.x_q4_hi, ws.x_s1_hi,
+                    Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2, Wd_q4, Wd_s1, Wd_s2,
+                    d_U_active, active_exp, tok_offsets, tok_ids, tok_weights,
+                    ws.tiles, ws.d_n_tiles, ws.m_q4_hi, ws.m_s1_hi, Y_moe_bf16,
+                    M_total, U_grid, H, I, unif_bm, stream, swizzle_l2, write_out_slots,
+                    /*do_gu_only=*/false, h_beg, env_h_stripe);
+                launch_moe_deterministic_reduce_stripe_bf16(
+                    Y_moe_bf16, tok_slot_map_reduce, Y_reduced_bf16, T, K_reduce, H, h_beg, env_h_stripe, stream);
+            }
+            if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = true;
+        } else {
+            a2_unif_hook(
+                ws.x_q4_hi, ws.x_s1_hi,
+                Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2, Wd_q4, Wd_s1, Wd_s2,
+                d_U_active, active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles, ws.d_n_tiles, ws.m_q4_hi, ws.m_s1_hi, Y_moe_bf16,
+                M_total, U_grid, H, I, unif_bm, stream, swizzle_l2, write_out_slots,
+                /*do_gu_only=*/false, 0, 0);
+        }
+        return;
+    }
+
     auto run_down = [&](bool use_down_l1, bool use_down_m3, bool use_down_h2, int h_beg, int out_stride) {
+        if (n_experts > 0 && down_l1_override < 0 && down_m3_override < 0 && optc_moe_tma_down_1t()) {
+            const auto down_hook = moe_nvfp4_tma_down_1t_hook().load(std::memory_order_acquire);
+            if (down_hook != nullptr && down_hook(
+                    ws.m_q4_hi, ws.m_s1_hi,
+                    Wd_q4, Wd_s1, Wd_s2,
+                    active_exp, tok_offsets, tok_ids, tok_weights,
+                    ws.tiles, ws.d_n_tiles, Y_moe_bf16,
+                    max_tiles, M_total, n_experts, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride)) {
+                if (use_mixed_tm) {
+                    a2_down_hook(
+                        ws.m_q4_hi, ws.m_s1_hi, Wd_q4, Wd_s1, Wd_s2,
+                        active_exp, tok_offsets, tok_ids, tok_weights,
+                        ws.tiles_b64, ws.d_n_tiles_b64, ws.tiles_b32, ws.d_n_tiles_b32,
+                        Y_moe_bf16, U_grid, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+                }
+                return;
+            }
+        }
         if (use_down_l1) {
             launch_moe_nvfp4_tc_down_bm128_1t_l1(
                 ws.m_q4_hi, ws.m_s1_hi,
@@ -5156,6 +5382,13 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
                 active_exp, tok_offsets, tok_ids, tok_weights,
                 ws.tiles, ws.d_n_tiles, Y_moe_bf16, max_tiles, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
         }
+        if (use_mixed_tm) {
+            a2_down_hook(
+                ws.m_q4_hi, ws.m_s1_hi, Wd_q4, Wd_s1, Wd_s2,
+                active_exp, tok_offsets, tok_ids, tok_weights,
+                ws.tiles_b64, ws.d_n_tiles_b64, ws.tiles_b32, ws.d_n_tiles_b32,
+                Y_moe_bf16, U_grid, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride);
+        }
     };
 
     if (use_h2) {
@@ -5163,14 +5396,35 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
         quant_bf16_to_nvfp4_vec2_zero_kernel<<<(x_g16 + 31) / 32, 256, 0, stream>>>(
             X, ws.x_q4_hi, ws.x_s1_hi, fuse_zero ? Y_moe_bf16 : nullptr, T, H);
 
-        launch_build_moe_tc_tiles_bm128(
-            d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid, stream, tile_level_override);
+        if (use_mixed_tm) {
+            a2_build_hook(
+                d_U_active, tok_offsets,
+                ws.tiles, ws.tiles_b64, ws.tiles_b32,
+                ws.d_n_tiles, ws.d_n_tiles_b64, ws.d_n_tiles_b32,
+                U_grid, stream);
+        } else {
+            launch_build_moe_tc_tiles_bm128(
+                d_U_active, tok_offsets, ws.tiles, ws.d_n_tiles, U_grid, stream, tile_level_override);
+        }
 
         const bool use_gu_y2 = (gu_y2_override >= 0)
             ? (gu_y2_override != 0)
             : ((gu_l1_override < 0) && optc_moe_gu_prefill_y2());
         const bool use_gu_l1 = (gu_l1_override >= 0) ? (gu_l1_override != 0) : optc_moe_prefill_gu_l1();
-        if (use_gu_y2) {
+        bool launched_gu_tma = false;
+        if (n_experts > 0 && gu_l1_override < 0 && gu_y2_override < 0 && optc_moe_tma_gu_1t()) {
+            const auto gu_hook = moe_nvfp4_tma_gu_1t_hook().load(std::memory_order_acquire);
+            if (gu_hook != nullptr) {
+                launched_gu_tma = gu_hook(
+                    ws.x_q4_hi, ws.x_s1_hi,
+                    Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
+                    active_exp, tok_offsets, tok_ids, ws.tiles, ws.d_n_tiles,
+                    ws.m_q4_hi, ws.m_s1_hi, max_tiles, n_experts, H, I, stream, swizzle_l2);
+            }
+        }
+        if (launched_gu_tma) {
+            // Track A A1 3D TMA Hybrid Warp-Specialized MOE_GU+SwiGLU completed.
+        } else if (use_gu_y2) {
             launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
                 ws.x_q4_hi, ws.x_s1_hi,
                 Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
@@ -5188,6 +5442,14 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
                 Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
                 active_exp, tok_offsets, tok_ids, ws.tiles, ws.d_n_tiles,
                 ws.m_q4_hi, ws.m_s1_hi, max_tiles, H, I, stream, swizzle_l2);
+        }
+        if (use_mixed_tm) {
+            a2_gu_hook(
+                ws.x_q4_hi, ws.x_s1_hi,
+                Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
+                active_exp, tok_offsets, tok_ids,
+                ws.tiles_b64, ws.d_n_tiles_b64, ws.tiles_b32, ws.d_n_tiles_b32,
+                ws.m_q4_hi, ws.m_s1_hi, U_grid, H, I, stream, swizzle_l2);
         }
 
         if (!write_out_slots && !fuse_zero) {

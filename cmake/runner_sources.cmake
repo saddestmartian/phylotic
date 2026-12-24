@@ -13,6 +13,10 @@ set(PHYLOTIC_QWEN4_SOURCES
     src/runners/qwen4_runner.cpp
     src/runners/qwen4_backend.cu
     src/runners/qwen4_batch_kernels.cu
+    src/runners/qwen4_moe_tma_kernels.cu
+    src/runners/qwen4_moe_mixed_tm_kernels.cu
+    src/runners/qwen4_hc_a4_kernels.cu
+    src/runners/qwen4_gdn_a5_kernels.cu
 )
 
 set(PHYLOTIC_MUSE_SOURCES
@@ -34,4 +38,5 @@ set(PHYLOTIC_FLASH_NEXT_SOURCES
     src/runners/flash_next_ops_kernels.cu
     src/runners/flash_next_gemm_kernels.cu
     src/runners/flash_next_batch_kernels.cu
+    src/runners/flash_next_gdn_a5_kernels.cu
 )

@@ -34,6 +34,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -79,6 +80,26 @@ static constexpr int kPleDf11ExpTailPad     = 16;                           // >
 static constexpr int kPleDf11MaxHuffLen     = 8;                            // <=8-bit canonical Huffman -> 256-entry L1 LUT
 static constexpr int kPleShards             = 128;
 static constexpr int32_t kQwen4EosToken     = 248044;
+
+// Detect total physical host RAM in bytes (0 if unavailable).
+// Used by Track A A9 to auto-enable <128 MB Zipf-pinned low-RAM PLE on <=28 GiB hosts.
+inline uint64_t detect_host_total_ram_bytes() noexcept {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms)) {
+        return static_cast<uint64_t>(ms.ullTotalPhys);
+    }
+    return 0ULL;
+#else
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long psz   = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psz > 0) {
+        return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);
+    }
+    return 0ULL;
+#endif
+}
 
 enum class HostPleStorageMode : uint8_t {
     NONE              = 0,
@@ -355,6 +376,82 @@ inline void ple_ngram_row_ids_euclid(
         prev2 = prev1;
         prev1 = x0;
     }
+}
+
+// Shared frequency-ordered Zipf unigram + bigram PLE row-ID generator (reused by VRAM & Host Zipf caches).
+inline std::vector<uint64_t> build_zipf_vocab_row_ids(
+    const PleHashParams& params,
+    const int32_t* hot_tokens,
+    size_t n_tokens,
+    const int32_t* hot_prev_tokens,
+    size_t n_prev,
+    bool use_euclid_mod,
+    size_t row_cap,
+    const std::atomic<bool>* cancel_flag = nullptr
+) {
+    std::vector<uint64_t> rids;
+    if (!params.valid || params.total_rows == 0 || row_cap == 0 || n_tokens == 0) return rids;
+
+    std::vector<int32_t> tok_buf;
+    const int32_t* toks = hot_tokens;
+    if (toks == nullptr) {
+        tok_buf.reserve(n_tokens + 1);
+        for (size_t i = 0; i < n_tokens; ++i) tok_buf.push_back(static_cast<int32_t>(i));
+        tok_buf.push_back(params.eos);
+        toks = tok_buf.data();
+        n_tokens = tok_buf.size();
+    }
+
+    std::vector<int32_t> prev_buf;
+    const int32_t* prevs = hot_prev_tokens;
+    if (prevs == nullptr && n_prev > 0) {
+        prev_buf.reserve(n_prev + 1);
+        for (size_t i = 0; i < n_prev; ++i) prev_buf.push_back(static_cast<int32_t>(i));
+        prev_buf.push_back(params.eos);
+        prevs = prev_buf.data();
+        n_prev = prev_buf.size();
+    }
+
+    const size_t est = std::min<size_t>(
+        row_cap,
+        n_tokens * static_cast<size_t>(kPleNgramHeads) +
+        n_tokens * n_prev * static_cast<size_t>(kPleNgramHeadsPerOrder));
+    rids.reserve(est);
+    std::unordered_set<uint64_t> seen;
+    seen.reserve(est);
+
+    uint64_t tmp16[kPleNgramHeads];
+    const PleNgramHistory eos_hist = PleNgramHistory::start(params.eos);
+    for (size_t i = 0; i < n_tokens && rids.size() < row_cap; ++i) {
+        if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) break;
+        if (use_euclid_mod) {
+            ple_ngram_row_ids_euclid(params, &toks[i], 1, eos_hist, tmp16);
+        } else {
+            ple_ngram_row_ids(params, &toks[i], 1, eos_hist, tmp16);
+        }
+        for (int h = 0; h < kPleNgramHeads && rids.size() < row_cap; ++h) {
+            if (tmp16[h] < params.total_rows && seen.insert(tmp16[h]).second) {
+                rids.push_back(tmp16[h]);
+            }
+        }
+    }
+    for (size_t p = 0; p < n_prev && rids.size() < row_cap; ++p) {
+        if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) break;
+        const PleNgramHistory h_pair{prevs[p], params.eos};
+        for (size_t i = 0; i < n_tokens && rids.size() < row_cap; ++i) {
+            if (use_euclid_mod) {
+                ple_ngram_row_ids_euclid(params, &toks[i], 1, h_pair, tmp16);
+            } else {
+                ple_ngram_row_ids(params, &toks[i], 1, h_pair, tmp16);
+            }
+            for (int h = 0; h < kPleNgramHeadsPerOrder && rids.size() < row_cap; ++h) {
+                if (tmp16[h] < params.total_rows && seen.insert(tmp16[h]).second) {
+                    rids.push_back(tmp16[h]);
+                }
+            }
+        }
+    }
+    return rids;
 }
 
 struct PleFp8E4M3Luts {
@@ -1199,6 +1296,7 @@ struct DirectNvmeCacheStats {
     size_t   io_queue_depth        = 0;
     size_t   io_submit_threads     = 0;
     uint64_t warmed_rows           = 0;
+    uint64_t pinned_rows           = 0;
     bool     ram_resident_active   = false;
     double   ram_preload_ms        = 0.0;
 
@@ -1212,8 +1310,9 @@ public:
     static constexpr uint64_t kSectorSize  = 4096ULL;
     static constexpr uint64_t kEmptyKey    = UINT64_MAX;
     static constexpr uint32_t kEmptyKey32  = UINT32_MAX;
-    static constexpr uint32_t kInvalidSlot = UINT32_MAX;
-    static constexpr uint8_t  kMaxClockRef = 3;
+    static constexpr uint32_t kInvalidSlot    = UINT32_MAX;
+    static constexpr uint8_t  kMaxClockRef    = 3;
+    static constexpr uint8_t  kPinnedClockRef = 0xFF; // Non-evictable Zipf-pinned hot slot (capped <=25% per shard)
 
     DirectNvmePleStore() = default;
     ~DirectNvmePleStore() { close(); }
@@ -1498,7 +1597,9 @@ public:
     ) {
         if (!is_open_ || ram_resident_active_ || row_ids == nullptr || count == 0 || cache_capacity_rows_ == 0) return 0;
         const size_t cap_limit = std::min(count, cache_capacity_rows_);
-        const uint8_t init_ref = std::min<uint8_t>(initial_clock_ref, kMaxClockRef);
+        const uint8_t init_ref = (initial_clock_ref == kPinnedClockRef)
+            ? kPinnedClockRef
+            : std::min<uint8_t>(initial_clock_ref, kMaxClockRef);
 
         constexpr size_t kChunk = 1024;
         std::vector<uint64_t> miss_chunk;
@@ -1606,6 +1707,9 @@ public:
         bg_warm_stop_.store(false, std::memory_order_release);
         bg_warm_active_.store(true, std::memory_order_release);
         bg_warm_thread_ = std::thread([this, ids = std::move(row_ids), initial_clock_ref]() {
+#ifdef _WIN32
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             try {
                 warm_top_rows(ids.data(), ids.size(), initial_clock_ref, &bg_warm_stop_);
             } catch (...) {
@@ -1630,6 +1734,9 @@ public:
         bg_warm_thread_ = std::thread(
             [this, params, toks = std::move(hot_tokens), prevs = std::move(hot_prev_tokens),
              use_euclid_mod, initial_clock_ref, max_rows]() {
+#ifdef _WIN32
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                 try {
                     const int32_t* tp = toks.empty() ? nullptr : toks.data();
                     const size_t nt = toks.empty() ? 256ULL : toks.size();
@@ -1677,6 +1784,7 @@ public:
             std::fill(sp->ht_slots.begin(), sp->ht_slots.end(), kInvalidSlot);
             std::fill(sp->slot_ref.begin(), sp->slot_ref.end(), uint8_t{0});
             sp->used_slots = 0;
+            sp->pinned_slots = 0;
             sp->clock_hand = 0;
         }
     }
@@ -1712,6 +1820,7 @@ public:
                 st.cache_misses += sp->misses;
                 st.evictions += sp->evictions;
                 st.cache_used_rows += sp->used_slots;
+                st.pinned_rows += sp->pinned_slots;
             }
         }
         st.lookups = st.cache_hits + st.cache_misses;
@@ -2123,9 +2232,11 @@ private:
     struct alignas(64) CacheShard {
         mutable CacheSpinLock mu;
         uint8_t*              slab       = nullptr; // slice of global data_slab_
-        size_t                cap_slots  = 0;
-        size_t                used_slots = 0;
-        size_t                clock_hand = 0;
+        size_t                cap_slots        = 0;
+        size_t                used_slots       = 0;
+        size_t                pinned_slots     = 0;
+        size_t                max_pinned_slots = 0;
+        size_t                clock_hand       = 0;
         size_t                ht_mask    = 0;
         std::vector<uint64_t> ht_keys;
         std::vector<uint32_t> ht_keys32;
@@ -2794,6 +2905,8 @@ private:
             sp->slab = (per_shard_slab > 0) ? (data_slab_ + s * per_shard_slab) : nullptr;
             sp->cap_slots = slots_per_shard;
             sp->used_slots = 0;
+            sp->pinned_slots = 0;
+            sp->max_pinned_slots = slots_per_shard / 4ULL; // Strictly <=25% pinned so >=75% stays evictable!
             sp->clock_hand = 0;
             if (slots_per_shard > 0) {
                 sp->ht_mask = ht_cap - 1ULL;
@@ -2841,7 +2954,18 @@ private:
             while (sp.ht_keys32[b] != kEmptyKey32) {
                 if (sp.ht_keys32[b] == k32) {
                     const uint32_t slot = sp.ht_slots[b];
-                    if (sp.slot_ref[slot] < min_ref) sp.slot_ref[slot] = min_ref;
+                    if (min_ref == kPinnedClockRef) {
+                        if (sp.slot_ref[slot] != kPinnedClockRef) {
+                            if (sp.pinned_slots < sp.max_pinned_slots) {
+                                sp.slot_ref[slot] = kPinnedClockRef;
+                                sp.pinned_slots++;
+                            } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                                sp.slot_ref[slot] = kMaxClockRef;
+                            }
+                        }
+                    } else if (sp.slot_ref[slot] < min_ref) {
+                        sp.slot_ref[slot] = std::min<uint8_t>(min_ref, kMaxClockRef);
+                    }
                     return true;
                 }
                 b = (b + 1ULL) & mask;
@@ -2850,7 +2974,18 @@ private:
             while (sp.ht_keys[b] != kEmptyKey) {
                 if (sp.ht_keys[b] == rid) {
                     const uint32_t slot = sp.ht_slots[b];
-                    if (sp.slot_ref[slot] < min_ref) sp.slot_ref[slot] = min_ref;
+                    if (min_ref == kPinnedClockRef) {
+                        if (sp.slot_ref[slot] != kPinnedClockRef) {
+                            if (sp.pinned_slots < sp.max_pinned_slots) {
+                                sp.slot_ref[slot] = kPinnedClockRef;
+                                sp.pinned_slots++;
+                            } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                                sp.slot_ref[slot] = kMaxClockRef;
+                            }
+                        }
+                    } else if (sp.slot_ref[slot] < min_ref) {
+                        sp.slot_ref[slot] = std::min<uint8_t>(min_ref, kMaxClockRef);
+                    }
                     return true;
                 }
                 b = (b + 1ULL) & mask;
@@ -2945,8 +3080,18 @@ private:
             while (sp.ht_keys32[b] != kEmptyKey32) {
                 if (sp.ht_keys32[b] == k32) {
                     const uint32_t slot = sp.ht_slots[b];
-                    if (sp.slot_ref[slot] < kMaxClockRef) {
-                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), init_ref);
+                    if (init_ref == kPinnedClockRef) {
+                        if (sp.slot_ref[slot] != kPinnedClockRef) {
+                            if (sp.pinned_slots < sp.max_pinned_slots) {
+                                sp.slot_ref[slot] = kPinnedClockRef;
+                                sp.pinned_slots++;
+                            } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                                sp.slot_ref[slot] = kMaxClockRef;
+                            }
+                        }
+                    } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                        const uint8_t clamped_init = std::min<uint8_t>(init_ref, kMaxClockRef);
+                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), clamped_init);
                         if (sp.slot_ref[slot] > kMaxClockRef) sp.slot_ref[slot] = kMaxClockRef;
                     }
                     return;
@@ -2957,8 +3102,18 @@ private:
             while (sp.ht_keys[b] != kEmptyKey) {
                 if (sp.ht_keys[b] == rid) {
                     const uint32_t slot = sp.ht_slots[b];
-                    if (sp.slot_ref[slot] < kMaxClockRef) {
-                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), init_ref);
+                    if (init_ref == kPinnedClockRef) {
+                        if (sp.slot_ref[slot] != kPinnedClockRef) {
+                            if (sp.pinned_slots < sp.max_pinned_slots) {
+                                sp.slot_ref[slot] = kPinnedClockRef;
+                                sp.pinned_slots++;
+                            } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                                sp.slot_ref[slot] = kMaxClockRef;
+                            }
+                        }
+                    } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                        const uint8_t clamped_init = std::min<uint8_t>(init_ref, kMaxClockRef);
+                        sp.slot_ref[slot] = std::max<uint8_t>(static_cast<uint8_t>(sp.slot_ref[slot] + 1u), clamped_init);
                         if (sp.slot_ref[slot] > kMaxClockRef) sp.slot_ref[slot] = kMaxClockRef;
                     }
                     return;
@@ -2974,12 +3129,15 @@ private:
         } else {
             size_t hand = sp.clock_hand;
             for (;;) {
-                if (sp.slot_ref[hand] == 0u) {
+                const uint8_t r = sp.slot_ref[hand];
+                if (r == 0u) {
                     target_slot = static_cast<uint32_t>(hand);
                     sp.clock_hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
                     break;
                 }
-                sp.slot_ref[hand]--;
+                if (r != kPinnedClockRef) {
+                    sp.slot_ref[hand] = static_cast<uint8_t>(r - 1u);
+                }
                 hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
             }
             // Erase victim key from open-addressing hash table via tombstone-free backward-shift
@@ -3012,9 +3170,14 @@ private:
             }
         }
 
-        // Copy payload into slab and install hash entry with probation ref (0 for misses, >=1 for prewarm)
+        // Copy payload into slab and install hash entry with probation ref (0 for misses, >=1 for prewarm, 0xFF for pinned)
         std::memcpy(sp.slab + static_cast<size_t>(target_slot) * row_bytes_, src, row_bytes_);
-        sp.slot_ref[target_slot] = std::min<uint8_t>(init_ref, kMaxClockRef);
+        if (init_ref == kPinnedClockRef && sp.pinned_slots < sp.max_pinned_slots) {
+            sp.slot_ref[target_slot] = kPinnedClockRef;
+            sp.pinned_slots++;
+        } else {
+            sp.slot_ref[target_slot] = std::min<uint8_t>(init_ref, kMaxClockRef);
+        }
 
         // Re-locate insertion bucket (backward-shift may have shifted entries)
         size_t ib = static_cast<size_t>((h >> shard_bits_) & mask);
@@ -3920,8 +4083,14 @@ public:
         int out_r = 0;
         for (int u = start_idx; u < count; ++u) {
             const int p1 = (parents != nullptr) ? parents[u] : (u - 1);
-            const int32_t prev1 = (p1 < 0) ? history.prev1 : tokens[p1];
+            if (p1 < -1 || p1 >= u) {
+                throw std::invalid_argument("DirectNvmeAsyncPrefetcher::fetch_ng3_tree_tokens_inline: invalid parent topology");
+            }
             const int p2 = (p1 < 0) ? -1 : ((parents != nullptr) ? parents[p1] : (p1 - 1));
+            if (p1 >= 0 && (p2 < -1 || p2 >= p1)) {
+                throw std::invalid_argument("DirectNvmeAsyncPrefetcher::fetch_ng3_tree_tokens_inline: invalid grandparent topology");
+            }
+            const int32_t prev1 = (p1 < 0) ? history.prev1 : tokens[p1];
             const int32_t prev2 = (p1 < 0) ? history.prev2 : ((p2 < 0) ? history.prev1 : tokens[p2]);
             const PleNgramHistory node_hist{prev1, prev2};
             if (cfg_.use_euclid_mod) {
@@ -4262,10 +4431,17 @@ private:
                     int out_r = 0;
                     for (int u = req.start_idx; u < req.count; ++u) {
                         const int p1 = req.parents[u];
+                        if (p1 < -1 || p1 >= u) {
+                            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::worker_loop: invalid parent topology");
+                        }
+                        const int p2 = (p1 < 0) ? -1 : req.parents[p1];
+                        if (p1 >= 0 && (p2 < -1 || p2 >= p1)) {
+                            throw std::invalid_argument("DirectNvmeAsyncPrefetcher::worker_loop: invalid grandparent topology");
+                        }
                         const int32_t prev1 = (p1 < 0) ? req.history.prev1 : req.tokens[p1];
                         const int32_t prev2 = (p1 < 0)
                             ? req.history.prev2
-                            : ((req.parents[p1] < 0) ? req.history.prev1 : req.tokens[req.parents[p1]]);
+                            : ((p2 < 0) ? req.history.prev1 : req.tokens[p2]);
                         const PleNgramHistory node_hist{prev1, prev2};
                         if (cfg_.use_euclid_mod) {
                             ple_ngram_row_ids_euclid(params_, &req.tokens[u], 1, node_hist, row_ids + static_cast<size_t>(out_r));
@@ -4330,6 +4506,507 @@ private:
     std::atomic<uint64_t> stat_inline_calls_{0};
     std::atomic<uint64_t> last_wakeup_ns_{0};
     std::atomic<uint64_t> last_exec_ns_{0};
+};
+
+// ============================================================================
+// Track A A9: Strictly Bounded (<128 MB) Zipf-Pinned Host RAM PLE L1 Cache
+//   - For low-RAM (16-24 GB) systems using Qwen4 DF11 / FP8 mmap PLE:
+//     * Suppresses full 16 GiB mmap warming (0 OS page-cache thrashing!)
+//     * Stores decoded 128 B FP8 rows in a strictly bounded <=budget_bytes slab
+//     * Permanently pins top Zipf vocab unigrams/bigrams (<=25% per shard, kPinnedClockRef=0xFF)
+//     * Uses best-effort VirtualLock/mlock when <=128 MiB so hot Zipf rows never swap out!
+//     * Remaining >=75% uses 2-bit CLOCK-Sweep for active session trigrams (0 cold NVMe faults!)
+// ============================================================================
+struct PleHostZipfStats {
+    uint64_t hits            = 0;
+    uint64_t misses          = 0;
+    uint64_t evictions       = 0;
+    uint64_t pinned_rows     = 0;
+    uint64_t warmed_rows     = 0;
+    size_t   capacity_rows   = 0;
+    size_t   used_rows       = 0;
+    size_t   allocated_bytes = 0;
+    bool     mlocked         = false;
+
+    double hit_rate() const noexcept {
+        const uint64_t tot = hits + misses;
+        return tot ? static_cast<double>(hits) / static_cast<double>(tot) : 0.0;
+    }
+};
+
+class PleHostZipfCache {
+public:
+    static constexpr uint64_t kEmptyKey       = UINT64_MAX;
+    static constexpr uint32_t kEmptyKey32     = UINT32_MAX;
+    static constexpr uint32_t kInvalidSlot    = UINT32_MAX;
+    static constexpr uint8_t  kMaxClockRef    = 3;
+    static constexpr uint8_t  kPinnedClockRef = 0xFF;
+
+    PleHostZipfCache() = default;
+    ~PleHostZipfCache() { free(); }
+
+    PleHostZipfCache(const PleHostZipfCache&) = delete;
+    PleHostZipfCache& operator=(const PleHostZipfCache&) = delete;
+
+    static inline uint64_t hash64(uint64_t x) noexcept {
+        x += 0x9e3779b97f4a7c15ULL;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+
+    void init(size_t budget_bytes, uint64_t total_rows = 0, size_t req_shards = 64, bool try_mlock = true) {
+        free();
+        if (budget_bytes < (1ULL << 20)) {
+            throw std::invalid_argument("PleHostZipfCache::init: budget_bytes must be >= 1 MiB");
+        }
+        use_keys32_ = (total_rows > 0 && total_rows < static_cast<uint64_t>(UINT32_MAX));
+
+        size_t n_shards = 1;
+        while ((n_shards << 1) <= std::max<size_t>(1, req_shards)) n_shards <<= 1;
+        const size_t min_one = shard_bytes_for(1);
+        while (n_shards > 1 && n_shards * min_one > budget_bytes) n_shards >>= 1;
+
+        size_t slots_per_shard = 0;
+        if (budget_bytes >= n_shards * min_one) {
+            size_t lo = 1;
+            size_t hi = budget_bytes / (n_shards * static_cast<size_t>(kPleFp8RowBytes));
+            if (hi < 1) hi = 1;
+            while (lo < hi) {
+                const size_t mid = lo + ((hi - lo + 1ULL) >> 1);
+                if (n_shards * shard_bytes_for(mid) <= budget_bytes) lo = mid;
+                else hi = mid - 1;
+            }
+            slots_per_shard = (n_shards * shard_bytes_for(lo) <= budget_bytes) ? lo : 0;
+        }
+        if (slots_per_shard == 0) {
+            throw std::runtime_error("PleHostZipfCache::init: budget too small for any cache slots");
+        }
+
+        const size_t per_shard_slab = align4k(slots_per_shard * static_cast<size_t>(kPleFp8RowBytes));
+        data_slab_bytes_ = per_shard_slab * n_shards;
+#ifdef _WIN32
+        data_slab_ = static_cast<uint8_t*>(_aligned_malloc(data_slab_bytes_, 4096));
+#else
+        void* p = nullptr;
+        if (posix_memalign(&p, 4096, data_slab_bytes_) == 0) data_slab_ = static_cast<uint8_t*>(p);
+#endif
+        if (data_slab_ == nullptr) {
+            data_slab_bytes_ = 0;
+            throw std::runtime_error("PleHostZipfCache::init: aligned allocation failed");
+        }
+
+        // Best-effort OS page lock for <=128 MiB low-RAM hot cache (never fatal if OS quota denies)
+        mlocked_ = false;
+        if (try_mlock && budget_bytes <= (128ULL << 20)) {
+#ifdef _WIN32
+            if (VirtualLock(data_slab_, data_slab_bytes_)) mlocked_ = true;
+#else
+            if (::mlock(data_slab_, data_slab_bytes_) == 0) mlocked_ = true;
+#endif
+        }
+
+        shards_.clear();
+        shards_.reserve(n_shards);
+        shard_mask_ = n_shards - 1ULL;
+        shard_bits_ = 0;
+        for (size_t s = n_shards; s > 1; s >>= 1) shard_bits_++;
+
+        const size_t ht_cap = ht_cap_for(slots_per_shard);
+        const size_t key_sz = use_keys32_ ? sizeof(uint32_t) : sizeof(uint64_t);
+        size_t meta_total = 0;
+        for (size_t s = 0; s < n_shards; ++s) {
+            auto sp = std::make_unique<Shard>();
+            sp->slab             = data_slab_ + s * per_shard_slab;
+            sp->cap_slots        = slots_per_shard;
+            sp->used_slots       = 0;
+            sp->pinned_slots     = 0;
+            sp->max_pinned_slots = slots_per_shard / 4ULL;
+            sp->clock_hand       = 0;
+            sp->ht_mask          = ht_cap - 1ULL;
+            if (use_keys32_) {
+                sp->ht_keys32.assign(ht_cap, kEmptyKey32);
+                sp->slot_keys32.assign(slots_per_shard, kEmptyKey32);
+            } else {
+                sp->ht_keys.assign(ht_cap, kEmptyKey);
+                sp->slot_keys.assign(slots_per_shard, kEmptyKey);
+            }
+            sp->ht_slots.assign(ht_cap, kInvalidSlot);
+            sp->slot_ref.assign(slots_per_shard, 0u);
+            meta_total += slots_per_shard * (key_sz + sizeof(uint8_t))
+                        + ht_cap * (key_sz + sizeof(uint32_t));
+            shards_.push_back(std::move(sp));
+        }
+
+        capacity_rows_   = slots_per_shard * n_shards;
+        allocated_bytes_ = data_slab_bytes_ + meta_total;
+        budget_bytes_    = budget_bytes;
+        stat_warmed_rows_.store(0, std::memory_order_relaxed);
+        enabled_.store(true, std::memory_order_release);
+    }
+
+    void free() noexcept {
+        enabled_.store(false, std::memory_order_release);
+        shards_.clear();
+        if (data_slab_ != nullptr) {
+            if (mlocked_) {
+#ifdef _WIN32
+                VirtualUnlock(data_slab_, data_slab_bytes_);
+#else
+                ::munlock(data_slab_, data_slab_bytes_);
+#endif
+                mlocked_ = false;
+            }
+#ifdef _WIN32
+            _aligned_free(data_slab_);
+#else
+            std::free(data_slab_);
+#endif
+            data_slab_ = nullptr;
+        }
+        data_slab_bytes_ = 0;
+        capacity_rows_   = 0;
+        allocated_bytes_ = 0;
+        budget_bytes_    = 0;
+        shard_mask_      = 0;
+        shard_bits_      = 0;
+        stat_warmed_rows_.store(0, std::memory_order_relaxed);
+    }
+
+    void clear() noexcept {
+        if (!enabled_.load(std::memory_order_acquire)) return;
+        for (auto& sp : shards_) {
+            SpinGuard lk(sp->mu);
+            if (use_keys32_) {
+                std::fill(sp->ht_keys32.begin(), sp->ht_keys32.end(), kEmptyKey32);
+                std::fill(sp->slot_keys32.begin(), sp->slot_keys32.end(), kEmptyKey32);
+            } else {
+                std::fill(sp->ht_keys.begin(), sp->ht_keys.end(), kEmptyKey);
+                std::fill(sp->slot_keys.begin(), sp->slot_keys.end(), kEmptyKey);
+            }
+            std::fill(sp->ht_slots.begin(), sp->ht_slots.end(), kInvalidSlot);
+            std::fill(sp->slot_ref.begin(), sp->slot_ref.end(), uint8_t{0});
+            sp->used_slots   = 0;
+            sp->pinned_slots = 0;
+            sp->clock_hand   = 0;
+            sp->hits         = 0;
+            sp->misses       = 0;
+            sp->evictions    = 0;
+        }
+        stat_warmed_rows_.store(0, std::memory_order_relaxed);
+    }
+
+    void reset_stats() noexcept {
+        for (auto& sp : shards_) {
+            SpinGuard lk(sp->mu);
+            sp->hits      = 0;
+            sp->misses    = 0;
+            sp->evictions = 0;
+        }
+    }
+
+    bool enabled() const noexcept { return enabled_.load(std::memory_order_acquire); }
+    size_t capacity_rows() const noexcept { return capacity_rows_; }
+    size_t allocated_bytes() const noexcept { return allocated_bytes_; }
+    size_t budget_bytes() const noexcept { return budget_bytes_; }
+    bool mlocked() const noexcept { return mlocked_; }
+
+    void note_warmed(size_t n) noexcept {
+        stat_warmed_rows_.fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+    }
+
+    PleHostZipfStats stats() const noexcept {
+        PleHostZipfStats st{};
+        st.capacity_rows   = capacity_rows_;
+        st.allocated_bytes = allocated_bytes_;
+        st.mlocked         = mlocked_;
+        st.warmed_rows     = stat_warmed_rows_.load(std::memory_order_relaxed);
+        for (const auto& sp : shards_) {
+            SpinGuard lk(sp->mu);
+            st.hits        += sp->hits;
+            st.misses      += sp->misses;
+            st.evictions   += sp->evictions;
+            st.pinned_rows += sp->pinned_slots;
+            st.used_rows   += sp->used_slots;
+        }
+        return st;
+    }
+
+    inline void prefetch_bucket(uint64_t rid) const noexcept {
+        if (!enabled_.load(std::memory_order_relaxed) || shards_.empty()) return;
+        const uint64_t h = hash64(rid);
+        const auto& sp = shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t b = static_cast<size_t>((h >> shard_bits_) & sp->ht_mask);
+        if (use_keys32_) OPTC_PREFETCH(&sp->ht_keys32[b]);
+        else OPTC_PREFETCH(&sp->ht_keys[b]);
+        OPTC_PREFETCH(&sp->ht_slots[b]);
+    }
+
+    inline bool is_invalid_key(uint64_t rid) const noexcept {
+        return use_keys32_ ? (rid >= static_cast<uint64_t>(kEmptyKey32)) : (rid == kEmptyKey);
+    }
+
+    inline bool contains_and_bump(uint64_t rid, uint8_t min_ref) noexcept {
+        if (!enabled_.load(std::memory_order_relaxed) || shards_.empty() || is_invalid_key(rid)) return false;
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t mask = sp.ht_mask;
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+        SpinGuard lk(sp.mu);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    bump_ref_locked(sp, sp.ht_slots[b], min_ref);
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    bump_ref_locked(sp, sp.ht_slots[b], min_ref);
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        }
+        return false;
+    }
+
+    inline bool lookup_and_copy(uint64_t rid, uint8_t* dst_128) noexcept {
+        if (!enabled_.load(std::memory_order_relaxed) || shards_.empty() || is_invalid_key(rid)) return false;
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        const size_t mask = sp.ht_mask;
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+        SpinGuard lk(sp.mu);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) sp.slot_ref[slot]++;
+                    std::memcpy(dst_128, sp.slab + static_cast<size_t>(slot) * kPleFp8RowBytes, kPleFp8RowBytes);
+                    sp.hits++;
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    const uint32_t slot = sp.ht_slots[b];
+                    if (sp.slot_ref[slot] < kMaxClockRef) sp.slot_ref[slot]++;
+                    std::memcpy(dst_128, sp.slab + static_cast<size_t>(slot) * kPleFp8RowBytes, kPleFp8RowBytes);
+                    sp.hits++;
+                    return true;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        }
+        sp.misses++;
+        return false;
+    }
+
+    inline void insert_row(uint64_t rid, const uint8_t* src_128, uint8_t init_ref = 0u) noexcept {
+        if (!enabled_.load(std::memory_order_relaxed) || shards_.empty() || is_invalid_key(rid)) return;
+        const uint64_t h = hash64(rid);
+        auto& sp = *shards_[static_cast<size_t>(h & shard_mask_)];
+        if (sp.cap_slots == 0) return;
+        const size_t mask = sp.ht_mask;
+
+        SpinGuard lk(sp.mu);
+        size_t b = static_cast<size_t>((h >> shard_bits_) & mask);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            while (sp.ht_keys32[b] != kEmptyKey32) {
+                if (sp.ht_keys32[b] == k32) {
+                    bump_ref_locked(sp, sp.ht_slots[b], init_ref);
+                    return;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        } else {
+            while (sp.ht_keys[b] != kEmptyKey) {
+                if (sp.ht_keys[b] == rid) {
+                    bump_ref_locked(sp, sp.ht_slots[b], init_ref);
+                    return;
+                }
+                b = (b + 1ULL) & mask;
+            }
+        }
+
+        uint32_t target_slot = 0;
+        if (sp.used_slots < sp.cap_slots) {
+            target_slot = static_cast<uint32_t>(sp.used_slots++);
+        } else {
+            size_t hand = sp.clock_hand;
+            for (;;) {
+                const uint8_t r = sp.slot_ref[hand];
+                if (r == 0u) {
+                    target_slot = static_cast<uint32_t>(hand);
+                    sp.clock_hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
+                    break;
+                }
+                if (r != kPinnedClockRef) {
+                    sp.slot_ref[hand] = static_cast<uint8_t>(r - 1u);
+                }
+                hand = (hand + 1ULL == sp.cap_slots) ? 0ULL : (hand + 1ULL);
+            }
+            if (use_keys32_) {
+                const uint32_t vic = sp.slot_keys32[target_slot];
+                if (vic != kEmptyKey32) {
+                    size_t vb = static_cast<size_t>((hash64(static_cast<uint64_t>(vic)) >> shard_bits_) & mask);
+                    while (sp.ht_keys32[vb] != kEmptyKey32) {
+                        if (sp.ht_keys32[vb] == vic) { ht_erase(sp, vb); break; }
+                        vb = (vb + 1ULL) & mask;
+                    }
+                    sp.evictions++;
+                }
+            } else {
+                const uint64_t vic = sp.slot_keys[target_slot];
+                if (vic != kEmptyKey) {
+                    size_t vb = static_cast<size_t>((hash64(vic) >> shard_bits_) & mask);
+                    while (sp.ht_keys[vb] != kEmptyKey) {
+                        if (sp.ht_keys[vb] == vic) { ht_erase(sp, vb); break; }
+                        vb = (vb + 1ULL) & mask;
+                    }
+                    sp.evictions++;
+                }
+            }
+        }
+
+        std::memcpy(sp.slab + static_cast<size_t>(target_slot) * kPleFp8RowBytes, src_128, kPleFp8RowBytes);
+        if (init_ref == kPinnedClockRef && sp.pinned_slots < sp.max_pinned_slots) {
+            sp.slot_ref[target_slot] = kPinnedClockRef;
+            sp.pinned_slots++;
+        } else {
+            sp.slot_ref[target_slot] = std::min<uint8_t>(init_ref, kMaxClockRef);
+        }
+
+        size_t ib = static_cast<size_t>((h >> shard_bits_) & mask);
+        if (use_keys32_) {
+            const uint32_t k32 = static_cast<uint32_t>(rid);
+            sp.slot_keys32[target_slot] = k32;
+            while (sp.ht_keys32[ib] != kEmptyKey32) ib = (ib + 1ULL) & mask;
+            sp.ht_keys32[ib] = k32;
+            sp.ht_slots[ib]  = target_slot;
+        } else {
+            sp.slot_keys[target_slot] = rid;
+            while (sp.ht_keys[ib] != kEmptyKey) ib = (ib + 1ULL) & mask;
+            sp.ht_keys[ib]  = rid;
+            sp.ht_slots[ib] = target_slot;
+        }
+    }
+
+private:
+    struct SpinLock {
+        std::atomic<bool> locked{false};
+        inline void lock() noexcept {
+            for (;;) {
+                if (!locked.exchange(true, std::memory_order_acquire)) return;
+                while (locked.load(std::memory_order_relaxed)) OPTC_CPU_PAUSE();
+            }
+        }
+        inline void unlock() noexcept { locked.store(false, std::memory_order_release); }
+    };
+    struct SpinGuard {
+        SpinLock& lk;
+        explicit SpinGuard(SpinLock& m) noexcept : lk(m) { lk.lock(); }
+        ~SpinGuard() noexcept { lk.unlock(); }
+    };
+    struct alignas(64) Shard {
+        mutable SpinLock      mu;
+        uint8_t*              slab             = nullptr;
+        size_t                cap_slots        = 0;
+        size_t                used_slots       = 0;
+        size_t                pinned_slots     = 0;
+        size_t                max_pinned_slots = 0;
+        size_t                clock_hand       = 0;
+        size_t                ht_mask          = 0;
+        std::vector<uint64_t> ht_keys;
+        std::vector<uint32_t> ht_keys32;
+        std::vector<uint32_t> ht_slots;
+        std::vector<uint64_t> slot_keys;
+        std::vector<uint32_t> slot_keys32;
+        std::vector<uint8_t>  slot_ref;
+        uint64_t              hits      = 0;
+        uint64_t              misses    = 0;
+        uint64_t              evictions = 0;
+    };
+
+    static inline size_t align4k(size_t v) noexcept { return (v + 4095ULL) & ~4095ULL; }
+    static inline size_t ht_cap_for(size_t slots) noexcept {
+        size_t cap = 4;
+        const size_t need = slots * 2ULL;
+        while (cap < need) cap <<= 1;
+        return cap;
+    }
+    inline size_t shard_bytes_for(size_t slots) const noexcept {
+        const size_t key_sz = use_keys32_ ? sizeof(uint32_t) : sizeof(uint64_t);
+        const size_t data_b = align4k(slots * static_cast<size_t>(kPleFp8RowBytes));
+        const size_t meta_b = slots * (key_sz + sizeof(uint8_t)) + ht_cap_for(slots) * (key_sz + sizeof(uint32_t));
+        return data_b + meta_b;
+    }
+    static inline void bump_ref_locked(Shard& sp, uint32_t slot, uint8_t min_ref) noexcept {
+        if (min_ref == kPinnedClockRef) {
+            if (sp.slot_ref[slot] != kPinnedClockRef) {
+                if (sp.pinned_slots < sp.max_pinned_slots) {
+                    sp.slot_ref[slot] = kPinnedClockRef;
+                    sp.pinned_slots++;
+                } else if (sp.slot_ref[slot] < kMaxClockRef) {
+                    sp.slot_ref[slot] = kMaxClockRef;
+                }
+            }
+        } else if (sp.slot_ref[slot] < kMaxClockRef) {
+            const uint8_t c = std::min<uint8_t>(min_ref, kMaxClockRef);
+            if (sp.slot_ref[slot] < c) sp.slot_ref[slot] = c;
+        }
+    }
+    inline void ht_erase(Shard& sp, size_t idx) const noexcept {
+        const size_t mask = sp.ht_mask;
+        size_t cur = idx;
+        size_t nxt = (cur + 1ULL) & mask;
+        if (use_keys32_) {
+            while (sp.ht_keys32[nxt] != kEmptyKey32) {
+                const size_t home = static_cast<size_t>((hash64(static_cast<uint64_t>(sp.ht_keys32[nxt])) >> shard_bits_) & mask);
+                if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                    sp.ht_keys32[cur] = sp.ht_keys32[nxt];
+                    sp.ht_slots[cur]  = sp.ht_slots[nxt];
+                    cur = nxt;
+                }
+                nxt = (nxt + 1ULL) & mask;
+            }
+            sp.ht_keys32[cur] = kEmptyKey32;
+            sp.ht_slots[cur]  = kInvalidSlot;
+        } else {
+            while (sp.ht_keys[nxt] != kEmptyKey) {
+                const size_t home = static_cast<size_t>((hash64(sp.ht_keys[nxt]) >> shard_bits_) & mask);
+                if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                    sp.ht_keys[cur]  = sp.ht_keys[nxt];
+                    sp.ht_slots[cur] = sp.ht_slots[nxt];
+                    cur = nxt;
+                }
+                nxt = (nxt + 1ULL) & mask;
+            }
+            sp.ht_keys[cur]  = kEmptyKey;
+            sp.ht_slots[cur] = kInvalidSlot;
+        }
+    }
+
+    std::atomic<bool>              enabled_{false};
+    bool                           use_keys32_      = true;
+    bool                           mlocked_         = false;
+    uint8_t*                       data_slab_       = nullptr;
+    size_t                         data_slab_bytes_ = 0;
+    size_t                         capacity_rows_   = 0;
+    size_t                         allocated_bytes_ = 0;
+    size_t                         budget_bytes_    = 0;
+    size_t                         shard_mask_      = 0;
+    size_t                         shard_bits_      = 0;
+    std::vector<std::unique_ptr<Shard>> shards_;
+    std::atomic<uint64_t>          stat_warmed_rows_{0};
 };
 
 class HostPleStore {
@@ -4544,6 +5221,11 @@ public:
             1U, 8U);
 
         df11_bg_warm_thread_ = std::thread([this, ranges = std::move(ranges), bg_threads]() {
+#ifdef _WIN32
+            // Wave Z6-1b: Keep background 16 GiB mmap warming below normal priority so it never
+            // preempts foreground decode/prefill threads or WDDM GPU submission!
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
             constexpr size_t kChunk = 64ULL << 20; // 64 MiB
             constexpr size_t kPage  = 4096ULL;
             std::atomic<uint64_t> sink_acc{0};
@@ -4591,6 +5273,9 @@ public:
                 std::vector<std::thread> sub;
                 sub.reserve(bg_threads - 1);
                 auto worker = [&]() {
+#ifdef _WIN32
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
                     for (;;) {
                         if (df11_bg_warm_stop_.load(std::memory_order_acquire)) return;
                         const size_t ci = next_c.fetch_add(1, std::memory_order_relaxed);
@@ -5542,6 +6227,10 @@ public:
             return;
         }
         auto* dst = static_cast<uint8_t*>(dst_pinned_or_host);
+        if (host_zipf_cache_.enabled()) {
+            fetch_fp8_rows_with_host_zipf(row_ids, static_cast<size_t>(count), dst, nullptr, /*force_serial=*/false);
+            return;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             decode_df11_batch_pipelined(row_ids, static_cast<size_t>(count), dst);
             return;
@@ -5882,23 +6571,139 @@ public:
             nvme_store_.fetch_rows(&row_id, 1, dst_128);
             return;
         }
-        if (mode_ == HostPleStorageMode::DF11_FP8) {
-            if (row_id >= params_.total_rows) {
-                throw std::out_of_range("HostPleStore::fetch_fp8_row: row_id out of bounds");
-            }
-            decode_df11_row_to_fp8(row_id, dst_128);
+        if (host_zipf_cache_.enabled()) {
+            if (host_zipf_cache_.lookup_and_copy(row_id, dst_128)) return;
+            fetch_fp8_row_uncached(row_id, dst_128);
+            host_zipf_cache_.insert_row(row_id, dst_128, /*init_ref=*/0u);
             return;
         }
-        if (int4_) {
-            throw std::logic_error("HostPleStore::fetch_fp8_row: cannot fetch raw FP8 from INT4 store");
+        fetch_fp8_row_uncached(row_id, dst_128);
+    }
+
+    // Track A A9: Low-RAM (<128 MB) Zipf-Pinned Host L1 Cache API for DF11_FP8 / MMAP_FP8
+    void enable_host_zipf_cache(size_t budget_bytes, bool try_mlock = true) {
+        stop_host_zipf_bg_warm();
+        if (int4_ || uses_nvme_store()) {
+            throw std::logic_error("HostPleStore::enable_host_zipf_cache: requires DF11_FP8 or MMAP_FP8 store");
         }
-        const uint64_t sr = params_.shard_rows;
-        const uint64_t shard = row_id / sr;
-        const uint64_t local = row_id - shard * sr;
-        if (shard >= shard_base_.size() || shard_base_[static_cast<size_t>(shard)] == nullptr || local >= sr) {
-            throw std::out_of_range("HostPleStore::fetch_fp8_row: row/shard out of bounds");
+        host_zipf_cache_.init(budget_bytes, params_.total_rows, /*req_shards=*/64, try_mlock);
+    }
+
+    void disable_host_zipf_cache() noexcept {
+        stop_host_zipf_bg_warm();
+        host_zipf_cache_.free();
+    }
+
+    bool has_host_zipf_cache() const noexcept { return host_zipf_cache_.enabled(); }
+    PleHostZipfStats host_zipf_stats() const noexcept { return host_zipf_cache_.stats(); }
+    void reset_host_zipf_stats() const noexcept { host_zipf_cache_.reset_stats(); }
+
+    size_t warm_host_zipf_rows(
+        const uint64_t* row_ids,
+        size_t count,
+        bool pin_rows = true,
+        const std::atomic<bool>* cancel_flag = nullptr
+    ) const {
+        if (!host_zipf_cache_.enabled() || row_ids == nullptr || count == 0) return 0;
+        const uint8_t ref = pin_rows ? PleHostZipfCache::kPinnedClockRef : uint8_t{2};
+        const size_t cap_limit = std::min(count, host_zipf_cache_.capacity_rows());
+        constexpr size_t kChunk = 1024;
+        std::vector<uint64_t> miss_rids;
+        miss_rids.reserve(kChunk);
+        std::vector<uint8_t> tmp_fp8;
+        size_t warmed = 0;
+
+        for (size_t off = 0; off < cap_limit; off += kChunk) {
+            if (cancel_flag != nullptr && cancel_flag->load(std::memory_order_acquire)) break;
+            const size_t take = std::min(kChunk, cap_limit - off);
+            miss_rids.clear();
+            for (size_t i = 0; i < take; ++i) {
+                const uint64_t rid = row_ids[off + i];
+                if (rid >= params_.total_rows) continue;
+                if (!host_zipf_cache_.contains_and_bump(rid, ref)) {
+                    miss_rids.push_back(rid);
+                }
+            }
+            if (miss_rids.empty()) continue;
+            tmp_fp8.resize(miss_rids.size() * static_cast<size_t>(kPleFp8RowBytes));
+            fetch_fp8_rows_uncached(miss_rids.data(), miss_rids.size(), tmp_fp8.data(), nullptr, /*force_serial=*/true);
+            for (size_t i = 0; i < miss_rids.size(); ++i) {
+                host_zipf_cache_.insert_row(miss_rids[i], tmp_fp8.data() + i * kPleFp8RowBytes, ref);
+            }
+            warmed += miss_rids.size();
         }
-        std::memcpy(dst_128, shard_base_[static_cast<size_t>(shard)] + local * kPleFp8RowBytes, kPleFp8RowBytes);
+        host_zipf_cache_.note_warmed(warmed);
+        return warmed;
+    }
+
+    size_t warm_host_zipf_vocab(
+        const int32_t* hot_tokens = nullptr,
+        size_t n_tokens = 256,
+        const int32_t* hot_prev_tokens = nullptr,
+        size_t n_prev = 0,
+        bool pin_rows = true,
+        size_t max_rows = 0,
+        const std::atomic<bool>* cancel_flag = nullptr
+    ) const {
+        if (!host_zipf_cache_.enabled() || !params_.valid || n_tokens == 0) return 0;
+        const size_t row_cap = (max_rows > 0)
+            ? std::min(max_rows, host_zipf_cache_.capacity_rows())
+            : std::min<size_t>(262144ULL, std::max<size_t>(1024ULL, host_zipf_cache_.capacity_rows() / 4ULL));
+        auto rids = build_zipf_vocab_row_ids(
+            params_, hot_tokens, n_tokens, hot_prev_tokens, n_prev, /*use_euclid_mod=*/false, row_cap, cancel_flag);
+        return warm_host_zipf_rows(rids.data(), rids.size(), pin_rows, cancel_flag);
+    }
+
+    void start_background_warm_host_zipf_vocab(
+        std::vector<int32_t> hot_tokens = {},
+        std::vector<int32_t> hot_prev_tokens = {},
+        bool pin_rows = true,
+        size_t max_rows = 0
+    ) {
+        stop_host_zipf_bg_warm();
+        if (!host_zipf_cache_.enabled() || !params_.valid) return;
+        host_zipf_bg_warm_stop_.store(false, std::memory_order_release);
+        host_zipf_bg_warm_thread_ = std::thread(
+            [this, toks = std::move(hot_tokens), prevs = std::move(hot_prev_tokens), pin_rows, max_rows]() {
+#ifdef _WIN32
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+                try {
+                    const int32_t* tp = toks.empty() ? nullptr : toks.data();
+                    const size_t   nt = toks.empty() ? 256ULL : toks.size();
+                    const int32_t* pp = prevs.empty() ? nullptr : prevs.data();
+                    const size_t   np = prevs.size();
+                    warm_host_zipf_vocab(tp, nt, pp, np, pin_rows, max_rows, &host_zipf_bg_warm_stop_);
+                } catch (...) {
+                    // Best-effort background warmup; never terminate process
+                }
+            });
+    }
+
+    void stop_host_zipf_bg_warm() noexcept {
+        host_zipf_bg_warm_stop_.store(true, std::memory_order_release);
+        if (host_zipf_bg_warm_thread_.joinable()) {
+            host_zipf_bg_warm_thread_.join();
+        }
+        host_zipf_bg_warm_stop_.store(false, std::memory_order_relaxed);
+    }
+
+    // Batch-prewarm PleVramZipfCache with frequency-ordered vocab unigrams + bigrams
+    size_t prewarm_vram_zipf_vocab(
+        const int32_t* hot_tokens = nullptr,
+        size_t n_tokens = 256,
+        const int32_t* hot_prev_tokens = nullptr,
+        size_t n_prev = 0,
+        size_t max_rows = 0,
+        cudaStream_t st = nullptr
+    ) {
+        if (!vram_cache_.enabled() || !params_.valid || n_tokens == 0) return 0;
+        const size_t row_cap = (max_rows > 0)
+            ? std::min(max_rows, vram_cache_.total_slots() / 4ULL)
+            : std::min<size_t>(131072ULL, std::max<size_t>(1024ULL, vram_cache_.total_slots() / 8ULL));
+        auto rids = build_zipf_vocab_row_ids(
+            params_, hot_tokens, n_tokens, hot_prev_tokens, n_prev, /*use_euclid_mod=*/false, row_cap);
+        return prewarm_hot_rows(rids, st);
     }
 
     // Item #5 VRAM Zipf Hot-Row Cache integration on HostPleStore
@@ -5974,6 +6779,10 @@ public:
                     dst_16x128 + static_cast<size_t>(miss_heads[k]) * kPleFp8RowBytes,
                     tmp + k * kPleFp8RowBytes, kPleFp8RowBytes);
             }
+            return valid_mask;
+        }
+        if (host_zipf_cache_.enabled()) {
+            fetch_fp8_rows_with_host_zipf(miss_rids, n_miss, dst_16x128, miss_heads, /*force_serial=*/false);
             return valid_mask;
         }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
@@ -6081,6 +6890,8 @@ public:
                             tmp_rows.data() + k * static_cast<size_t>(kPleFp8RowBytes),
                             kPleFp8RowBytes);
                     }
+                } else if (host_zipf_cache_.enabled()) {
+                    fetch_fp8_rows_with_host_zipf(dec_rids, n_dec, h_miss_fp8_pinned, dec_mi, /*force_serial=*/false);
                 } else if (mode_ == HostPleStorageMode::DF11_FP8) {
                     decode_df11_batch_pipelined(dec_rids, n_dec, h_miss_fp8_pinned, dec_mi);
                 } else {
@@ -6261,6 +7072,10 @@ public:
             nvme_store_.fetch_rows(ids, static_cast<int>(n), staging_dst);
             return;
         }
+        if (host_zipf_cache_.enabled()) {
+            fetch_fp8_rows_with_host_zipf(ids, n, staging_dst, nullptr, force_serial);
+            return;
+        }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
             if (force_serial) {
                 decode_df11_batch_pipelined_serial(ids, n, staging_dst);
@@ -6368,7 +7183,13 @@ public:
             if (t == 0) {
                 hist[0] = history;
             } else {
+                if (parents == nullptr) {
+                    throw std::invalid_argument("HostPleStore::gather_tokens_tree: null parents for T > 1");
+                }
                 const int p = parents[t];
+                if (p < 0 || p >= t) {
+                    throw std::invalid_argument("HostPleStore::gather_tokens_tree: invalid topological parent_idx");
+                }
                 hist[t] = hist[p].advanced(&tokens[p], 1, params_.eos);
             }
             if (t == 0 && predecoded_t0_raw != nullptr) continue;
@@ -6385,6 +7206,13 @@ public:
 
         if (uses_nvme_store()) {
             nvme_store_.fetch_rows(stack_ids + n_start, static_cast<int>(n_rem), staging_dst + n_start * row_bytes_);
+            return;
+        }
+        if (host_zipf_cache_.enabled()) {
+            fetch_fp8_rows_with_host_zipf(
+                stack_ids + n_start, n_rem,
+                staging_dst + n_start * static_cast<size_t>(kPleFp8RowBytes),
+                nullptr, /*force_serial=*/false);
             return;
         }
         if (mode_ == HostPleStorageMode::DF11_FP8) {
@@ -6476,9 +7304,11 @@ public:
     }
 
     void close() {
+        stop_host_zipf_bg_warm();
         stop_df11_bg_warm();
         stop_df11_pool();
         stop_pool();
+        host_zipf_cache_.free();
         vram_cache_.free();
         nvme_store_.close();
 #ifdef _WIN32
@@ -6537,8 +7367,131 @@ private:
     uint8_t  df11_lut_len_[256]  = {};
     // Item #5 GPU-resident VRAM Zipf hot-row PLE cache
     PleVramZipfCache vram_cache_;
+    // Track A A9: Low-RAM (<128 MB) Zipf-Pinned Host RAM L1 Cache for DF11/FP8 mmap
+    mutable PleHostZipfCache host_zipf_cache_;
+    std::atomic<bool>        host_zipf_bg_warm_stop_{false};
+    std::thread              host_zipf_bg_warm_thread_;
     // Phase 3 Direct unbuffered NVMe + <=2 GiB bounded CLOCK row cache
     mutable DirectNvmePleStore nvme_store_;
+
+    inline void fetch_fp8_row_uncached(uint64_t row_id, uint8_t* dst_128) const {
+        if (mode_ == HostPleStorageMode::DF11_FP8) {
+            if (row_id >= params_.total_rows) {
+                throw std::out_of_range("HostPleStore::fetch_fp8_row: row_id out of bounds");
+            }
+            decode_df11_row_to_fp8(row_id, dst_128);
+            return;
+        }
+        if (int4_) {
+            throw std::logic_error("HostPleStore::fetch_fp8_row: cannot fetch raw FP8 from INT4 store");
+        }
+        const uint64_t sr = params_.shard_rows;
+        const uint64_t shard = row_id / sr;
+        const uint64_t local = row_id - shard * sr;
+        if (shard >= shard_base_.size() || shard_base_[static_cast<size_t>(shard)] == nullptr || local >= sr) {
+            throw std::out_of_range("HostPleStore::fetch_fp8_row: row/shard out of bounds");
+        }
+        std::memcpy(dst_128, shard_base_[static_cast<size_t>(shard)] + local * kPleFp8RowBytes, kPleFp8RowBytes);
+    }
+
+    void fetch_fp8_rows_uncached(
+        const uint64_t* row_ids,
+        size_t cnt,
+        uint8_t* dst_fp8,
+        const int32_t* dst_row_indices,
+        bool force_serial
+    ) const {
+        if (cnt == 0) return;
+        if (mode_ == HostPleStorageMode::DF11_FP8) {
+            if (force_serial) {
+                decode_df11_batch_pipelined_serial(row_ids, cnt, dst_fp8, dst_row_indices);
+            } else if (cnt >= 256 && dst_row_indices == nullptr) {
+                run_parallel_pool(cnt, [&](size_t beg, size_t end) {
+                    decode_df11_batch_pipelined_serial(
+                        row_ids + beg, end - beg,
+                        dst_fp8 + beg * static_cast<size_t>(kPleFp8RowBytes));
+                });
+            } else {
+                decode_df11_batch_pipelined(row_ids, cnt, dst_fp8, dst_row_indices);
+            }
+            return;
+        }
+        if (int4_) {
+            throw std::logic_error("HostPleStore::fetch_fp8_rows_uncached: requires FP8/DF11 store");
+        }
+        const uint64_t sr = params_.shard_rows;
+        const size_t n_shards = shard_base_.size();
+        constexpr size_t kPre = 4;
+        auto checked_ptr = [&](uint64_t r) -> const uint8_t* {
+            const uint64_t sh = r / sr;
+            const uint64_t lo = r - sh * sr;
+            if (sh >= n_shards || shard_base_[static_cast<size_t>(sh)] == nullptr || lo >= sr) {
+                throw std::out_of_range("HostPleStore::fetch_fp8_rows_uncached: row out of bounds");
+            }
+            return shard_base_[static_cast<size_t>(sh)] + lo * kPleFp8RowBytes;
+        };
+        const size_t pe = std::min(cnt, kPre);
+        for (size_t i = 0; i < pe; ++i) {
+            const uint8_t* p = checked_ptr(row_ids[i]);
+            OPTC_PREFETCH(p);
+            OPTC_PREFETCH(p + 64);
+        }
+        for (size_t i = 0; i < cnt; ++i) {
+            if (i + kPre < cnt) {
+                const uint8_t* pn = checked_ptr(row_ids[i + kPre]);
+                OPTC_PREFETCH(pn);
+                OPTC_PREFETCH(pn + 64);
+            }
+            const size_t slot = (dst_row_indices != nullptr) ? static_cast<size_t>(dst_row_indices[i]) : i;
+            std::memcpy(dst_fp8 + slot * kPleFp8RowBytes, checked_ptr(row_ids[i]), kPleFp8RowBytes);
+        }
+    }
+
+    void fetch_fp8_rows_with_host_zipf(
+        const uint64_t* row_ids,
+        size_t cnt,
+        uint8_t* dst_fp8,
+        const int32_t* dst_row_indices,
+        bool force_serial
+    ) const {
+        if (cnt == 0) return;
+        constexpr size_t kStackCap = 1024; // T <= 64 on stack (zero heap alloc!)
+        uint64_t stack_miss_rids[kStackCap];
+        int32_t  stack_miss_slots[kStackCap];
+        std::vector<uint64_t> heap_miss_rids;
+        std::vector<int32_t>  heap_miss_slots;
+        uint64_t* miss_rids  = stack_miss_rids;
+        int32_t*  miss_slots = stack_miss_slots;
+        if (cnt > kStackCap) {
+            heap_miss_rids.resize(cnt);
+            heap_miss_slots.resize(cnt);
+            miss_rids  = heap_miss_rids.data();
+            miss_slots = heap_miss_slots.data();
+        }
+
+        constexpr size_t kPre = 4;
+        const size_t pe = std::min(cnt, kPre);
+        for (size_t i = 0; i < pe; ++i) host_zipf_cache_.prefetch_bucket(row_ids[i]);
+
+        size_t n_miss = 0;
+        for (size_t i = 0; i < cnt; ++i) {
+            if (i + kPre < cnt) host_zipf_cache_.prefetch_bucket(row_ids[i + kPre]);
+            const size_t slot = (dst_row_indices != nullptr) ? static_cast<size_t>(dst_row_indices[i]) : i;
+            uint8_t* out_p = dst_fp8 + slot * kPleFp8RowBytes;
+            if (!host_zipf_cache_.lookup_and_copy(row_ids[i], out_p)) {
+                miss_rids[n_miss]  = row_ids[i];
+                miss_slots[n_miss] = static_cast<int32_t>(slot);
+                ++n_miss;
+            }
+        }
+        if (n_miss == 0) return;
+
+        fetch_fp8_rows_uncached(miss_rids, n_miss, dst_fp8, miss_slots, force_serial);
+        for (size_t i = 0; i < n_miss; ++i) {
+            const uint8_t* src_p = dst_fp8 + static_cast<size_t>(miss_slots[i]) * kPleFp8RowBytes;
+            host_zipf_cache_.insert_row(miss_rids[i], src_p, /*init_ref=*/0u);
+        }
+    }
 #ifdef _WIN32
     HANDLE hFile_ = INVALID_HANDLE_VALUE;
     HANDLE hMap_  = nullptr;
@@ -6845,6 +7798,333 @@ private:
         df11_ex_ = nullptr;
         df11_pool_active_threads_ = 0;
     }
+};
+
+// ============================================================================
+// Track A A9: Persistent Spin-Parked Async `Tree-32` / Linear PLE Prefetcher for `HostPleStore`
+//   - Overlaps topological Tree-32 (`T <= 32`) or linear (`T <= 64`) HostPleStore gather/DF11 decode
+//     (automatically using `<128 MB` PleHostZipfCache when active!) behind GPU drafter or Layer 0!
+//   - Optional atomic/volatile `ready_seq_ptr` publication integrates directly with GPU mapped-wait kernels.
+// ============================================================================
+class TreePleAsyncPrefetcher {
+public:
+    static constexpr size_t kQueueCap   = 16;
+    static constexpr size_t kQueueMask  = kQueueCap - 1ULL;
+    static constexpr int    kMaxTreeT   = 32;
+    static constexpr int    kMaxLinearT = 64;
+
+    struct Config {
+        size_t spin_us          = 2000; // 2 ms active spin -> <1 us hot wake, 0% CPU when idle!
+        bool   elevate_priority = true;
+    };
+
+    struct Stats {
+        uint64_t requests_submitted = 0;
+        uint64_t requests_completed = 0;
+        uint64_t tree_requests      = 0;
+        uint64_t hot_wakeups        = 0;
+        uint64_t cv_wakeups         = 0;
+        double   last_exec_us       = 0.0;
+    };
+
+    TreePleAsyncPrefetcher() = default;
+    ~TreePleAsyncPrefetcher() { stop(); }
+
+    TreePleAsyncPrefetcher(const TreePleAsyncPrefetcher&) = delete;
+    TreePleAsyncPrefetcher& operator=(const TreePleAsyncPrefetcher&) = delete;
+
+    void start(const HostPleStore* store, Config cfg = Config{}) {
+        stop();
+        if (store == nullptr || !store->is_loaded()) {
+            throw std::invalid_argument("TreePleAsyncPrefetcher::start: store must be loaded");
+        }
+        store_ = store;
+        cfg_   = cfg;
+        head_.store(0, std::memory_order_relaxed);
+        tail_.store(0, std::memory_order_relaxed);
+        completed_ticket_.store(0, std::memory_order_relaxed);
+        sleeping_.store(false, std::memory_order_relaxed);
+        stop_.store(false, std::memory_order_relaxed);
+        has_exception_.store(false, std::memory_order_relaxed);
+        reset_stats();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            last_ex_ = nullptr;
+        }
+        worker_ = std::thread([this]() { worker_loop(); });
+        running_.store(true, std::memory_order_release);
+    }
+
+    void stop() noexcept {
+        if (!worker_.joinable()) {
+            running_.store(false, std::memory_order_relaxed);
+            store_ = nullptr;
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_.store(true, std::memory_order_seq_cst);
+        }
+        cv_.notify_one();
+        worker_.join();
+        running_.store(false, std::memory_order_relaxed);
+        stop_.store(false, std::memory_order_relaxed);
+        store_ = nullptr;
+    }
+
+    bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
+
+    void reset_stats() noexcept {
+        stat_submitted_.store(0, std::memory_order_relaxed);
+        stat_completed_.store(0, std::memory_order_relaxed);
+        stat_tree_reqs_.store(0, std::memory_order_relaxed);
+        stat_hot_wakes_.store(0, std::memory_order_relaxed);
+        stat_cv_wakes_.store(0, std::memory_order_relaxed);
+        last_exec_ns_.store(0, std::memory_order_relaxed);
+    }
+
+    Stats stats() const noexcept {
+        Stats s{};
+        s.requests_submitted = stat_submitted_.load(std::memory_order_relaxed);
+        s.requests_completed = stat_completed_.load(std::memory_order_relaxed);
+        s.tree_requests      = stat_tree_reqs_.load(std::memory_order_relaxed);
+        s.hot_wakeups        = stat_hot_wakes_.load(std::memory_order_relaxed);
+        s.cv_wakeups         = stat_cv_wakes_.load(std::memory_order_relaxed);
+        s.last_exec_us       = static_cast<double>(last_exec_ns_.load(std::memory_order_relaxed)) * 1e-3;
+        return s;
+    }
+
+    uint64_t submit_tree(
+        const int32_t* tokens,
+        const int32_t* parents,
+        int T_valid,
+        int T_run,
+        const PleNgramHistory& history,
+        uint8_t* dst_pinned,
+        const uint8_t* predecoded_t0_raw = nullptr,
+        uint64_t* ready_seq_host_ptr = nullptr,
+        uint64_t ready_seq_val = 0ULL
+    ) {
+        if (!running_.load(std::memory_order_acquire)) {
+            throw std::logic_error("TreePleAsyncPrefetcher::submit_tree: not running");
+        }
+        if (tokens == nullptr || parents == nullptr || dst_pinned == nullptr ||
+            T_valid <= 0 || T_valid > kMaxTreeT || T_run < T_valid || T_run > kMaxTreeT) {
+            throw std::invalid_argument("TreePleAsyncPrefetcher::submit_tree: invalid arguments");
+        }
+        if (predecoded_t0_raw != nullptr && store_->token_bytes() > sizeof(Slot::predecoded_t0)) {
+            throw std::invalid_argument("TreePleAsyncPrefetcher::submit_tree: token_bytes exceeds predecoded_t0 buffer");
+        }
+        for (int u = 1; u < T_valid; ++u) {
+            if (parents[u] < 0 || parents[u] >= u) {
+                throw std::invalid_argument("TreePleAsyncPrefetcher::submit_tree: invalid topological parent_idx");
+            }
+        }
+        Slot& s = claim_slot();
+        s.is_tree           = true;
+        s.T_valid           = T_valid;
+        s.T_run             = T_run;
+        s.history           = history;
+        s.dst_pinned        = dst_pinned;
+        s.has_predecoded_t0 = (predecoded_t0_raw != nullptr);
+        if (s.has_predecoded_t0) {
+            std::memcpy(s.predecoded_t0, predecoded_t0_raw, store_->token_bytes());
+        }
+        s.ready_seq_host_ptr = ready_seq_host_ptr;
+        s.ready_seq_val      = ready_seq_val;
+        std::memcpy(s.tokens, tokens, static_cast<size_t>(T_valid) * sizeof(int32_t));
+        std::memcpy(s.parents, parents, static_cast<size_t>(T_valid) * sizeof(int32_t));
+        stat_tree_reqs_.fetch_add(1, std::memory_order_relaxed);
+        return publish_slot(s);
+    }
+
+    uint64_t submit_linear(
+        const int32_t* tokens,
+        int T,
+        const PleNgramHistory& history,
+        uint8_t* dst_pinned,
+        uint64_t* ready_seq_host_ptr = nullptr,
+        uint64_t ready_seq_val = 0ULL
+    ) {
+        if (!running_.load(std::memory_order_acquire)) {
+            throw std::logic_error("TreePleAsyncPrefetcher::submit_linear: not running");
+        }
+        if (tokens == nullptr || dst_pinned == nullptr || T <= 0 || T > kMaxLinearT) {
+            throw std::invalid_argument("TreePleAsyncPrefetcher::submit_linear: invalid arguments");
+        }
+        Slot& s = claim_slot();
+        s.is_tree            = false;
+        s.T_valid            = T;
+        s.T_run              = T;
+        s.history            = history;
+        s.dst_pinned         = dst_pinned;
+        s.has_predecoded_t0  = false;
+        s.ready_seq_host_ptr = ready_seq_host_ptr;
+        s.ready_seq_val      = ready_seq_val;
+        std::memcpy(s.tokens, tokens, static_cast<size_t>(T) * sizeof(int32_t));
+        return publish_slot(s);
+    }
+
+    bool is_ticket_done(uint64_t ticket) const noexcept {
+        return completed_ticket_.load(std::memory_order_acquire) >= ticket;
+    }
+
+    void wait_ticket(uint64_t ticket) const {
+        while (completed_ticket_.load(std::memory_order_acquire) < ticket) {
+            OPTC_CPU_PAUSE();
+        }
+        if (has_exception_.load(std::memory_order_acquire)) {
+            std::exception_ptr ex;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ex = last_ex_;
+                last_ex_ = nullptr;
+                has_exception_.store(false, std::memory_order_relaxed);
+            }
+            if (ex) std::rethrow_exception(ex);
+        }
+    }
+
+private:
+    struct alignas(64) Slot {
+        bool            is_tree            = true;
+        bool            has_predecoded_t0  = false;
+        int             T_valid            = 0;
+        int             T_run              = 0;
+        PleNgramHistory history{};
+        uint8_t*        dst_pinned         = nullptr;
+        uint64_t*       ready_seq_host_ptr = nullptr;
+        uint64_t        ready_seq_val      = 0ULL;
+        uint64_t        ticket             = 0ULL;
+        int32_t         tokens[kMaxLinearT]   = {};
+        int32_t         parents[kMaxTreeT]    = {};
+        uint8_t         predecoded_t0[kPleEmbedDim] = {};
+    };
+
+    Slot& claim_slot() noexcept {
+        const uint64_t t = tail_.load(std::memory_order_relaxed);
+        while ((t - head_.load(std::memory_order_acquire)) >= kQueueCap) {
+            OPTC_CPU_PAUSE();
+        }
+        Slot& s = ring_[t & kQueueMask];
+        s.ticket = t + 1ULL;
+        return s;
+    }
+
+    uint64_t publish_slot(Slot& s) noexcept {
+        const uint64_t ticket = s.ticket;
+        stat_submitted_.fetch_add(1, std::memory_order_relaxed);
+        tail_.store(ticket, std::memory_order_seq_cst);
+        if (sleeping_.load(std::memory_order_seq_cst)) {
+            stat_cv_wakes_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+            }
+            cv_.notify_one();
+        } else {
+            stat_hot_wakes_.fetch_add(1, std::memory_order_relaxed);
+        }
+        return ticket;
+    }
+
+    void worker_loop() noexcept {
+#ifdef _WIN32
+        if (cfg_.elevate_priority) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+#endif
+        const auto spin_dur = std::chrono::microseconds(cfg_.spin_us);
+        for (;;) {
+            const uint64_t h = head_.load(std::memory_order_relaxed);
+            if (tail_.load(std::memory_order_acquire) == h) {
+                if (stop_.load(std::memory_order_acquire)) return;
+                bool woke = false;
+                if (cfg_.spin_us > 0) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (;;) {
+                        for (int k = 0; k < 256; ++k) {
+                            OPTC_CPU_PAUSE();
+                            if (tail_.load(std::memory_order_acquire) != h ||
+                                stop_.load(std::memory_order_acquire)) {
+                                woke = true;
+                                break;
+                            }
+                        }
+                        if (woke) break;
+                        if ((std::chrono::steady_clock::now() - t0) >= spin_dur) break;
+                    }
+                }
+                if (!woke) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    sleeping_.store(true, std::memory_order_seq_cst);
+                    cv_.wait(lk, [&]() {
+                        return stop_.load(std::memory_order_seq_cst) ||
+                               tail_.load(std::memory_order_seq_cst) != h;
+                    });
+                    sleeping_.store(false, std::memory_order_relaxed);
+                }
+            }
+            if (stop_.load(std::memory_order_acquire) && tail_.load(std::memory_order_acquire) == h) return;
+            if (tail_.load(std::memory_order_acquire) == h) continue;
+
+            const auto t_beg = std::chrono::steady_clock::now();
+            const Slot& req = ring_[h & kQueueMask];
+            try {
+                if (req.is_tree) {
+                    store_->gather_tokens_tree(
+                        req.tokens, req.parents, req.T_valid, req.history, req.dst_pinned,
+                        req.has_predecoded_t0 ? req.predecoded_t0 : nullptr);
+                    const size_t tb = store_->token_bytes();
+                    for (int t = req.T_valid; t < req.T_run; ++t) {
+                        std::memcpy(req.dst_pinned + static_cast<size_t>(t) * tb, req.dst_pinned, tb);
+                    }
+                } else {
+                    store_->gather_tokens(req.tokens, req.T_valid, req.history, req.dst_pinned);
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (!last_ex_) last_ex_ = std::current_exception();
+                has_exception_.store(true, std::memory_order_release);
+            }
+
+            if (req.ready_seq_host_ptr != nullptr) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *reinterpret_cast<volatile uint64_t*>(req.ready_seq_host_ptr) = req.ready_seq_val;
+            }
+            const auto t_end = std::chrono::steady_clock::now();
+            const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_beg).count();
+            last_exec_ns_.store(ns > 0 ? static_cast<uint64_t>(ns) : 0ULL, std::memory_order_relaxed);
+            stat_completed_.fetch_add(1, std::memory_order_relaxed);
+
+            const uint64_t done_tk = req.ticket;
+            head_.store(h + 1ULL, std::memory_order_release);
+            completed_ticket_.store(done_tk, std::memory_order_release);
+        }
+    }
+
+    const HostPleStore* store_ = nullptr;
+    Config              cfg_{};
+    Slot                ring_[kQueueCap]{};
+
+    alignas(64) std::atomic<uint64_t> head_{0};
+    alignas(64) std::atomic<uint64_t> tail_{0};
+    alignas(64) std::atomic<uint64_t> completed_ticket_{0};
+    alignas(64) std::atomic<bool>     sleeping_{false};
+    alignas(64) std::atomic<bool>     stop_{false};
+    std::atomic<bool>                 running_{false};
+    mutable std::atomic<bool>         has_exception_{false};
+
+    mutable std::mutex         mu_;
+    std::condition_variable    cv_;
+    std::thread                worker_;
+    mutable std::exception_ptr last_ex_ = nullptr;
+
+    std::atomic<uint64_t> stat_submitted_{0};
+    std::atomic<uint64_t> stat_completed_{0};
+    std::atomic<uint64_t> stat_tree_reqs_{0};
+    std::atomic<uint64_t> stat_hot_wakes_{0};
+    std::atomic<uint64_t> stat_cv_wakes_{0};
+    std::atomic<uint64_t> last_exec_ns_{0};
 };
 
 } // namespace optc

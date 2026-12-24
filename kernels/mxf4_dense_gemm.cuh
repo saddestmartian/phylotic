@@ -22,6 +22,7 @@
 #include <cuda_fp4.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -1970,6 +1971,24 @@ void mxf4_dense_prefill_1t_8w_bm256_bn128_bk128_2s_y2_kernel(
     }
 }
 
+using Mxf4DenseTmaRaw1tFn = bool (*)(
+    const uint32_t*, const uint8_t*, const uint32_t*, const uint8_t*, const float*,
+    __nv_bfloat16*, int, int, int, cudaStream_t);
+
+inline std::atomic<Mxf4DenseTmaRaw1tFn>& mxf4_dense_tma_raw_1t_hook() noexcept {
+    static std::atomic<Mxf4DenseTmaRaw1tFn> fn{nullptr};
+    return fn;
+}
+
+inline bool optc_qwen4_z6_dense_tma() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* e = std::getenv("OPTC_QWEN4_Z6_DENSE_TMA");
+        if (!e || !*e) return true;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 inline void launch_mxf4_dense_prefill_1t_mode(
     const uint32_t* X_q4,
     const uint8_t*  X_s1,
@@ -1981,6 +2000,12 @@ inline void launch_mxf4_dense_prefill_1t_mode(
     int mode,
     cudaStream_t stream = nullptr
 ) {
+    if (optc_qwen4_z6_dense_tma() && M >= 256 && K >= 512 && (K & 255) == 0) {
+        if (auto* tma_fn = mxf4_dense_tma_raw_1t_hook().load(std::memory_order_acquire);
+            tma_fn != nullptr && tma_fn(X_q4, X_s1, W_q4, W_s1, W_s2, Y, M, N, K, stream)) {
+            return;
+        }
+    }
     if (mode == 7 && M >= 256) {
         constexpr size_t kY2SmemBytes = 55296;
         static const bool s_y2_attr_ok = []() -> bool {

@@ -7252,6 +7252,7 @@ struct HcDeferredMoeWb {
     const __nv_bfloat16* mlp_x_in   = nullptr; // [T, 2048] BF16 MLP input (`dY_in`) for shared gate dot
     const __nv_bfloat16* w_sh_gate  = nullptr; // [2048]    BF16 shared expert gate weight (nullable)
     const float*         prev_inj   = nullptr; // [T, 4]    FP32 previous layer MLP HC inj
+    const float*         precomputed_gsh = nullptr; // [T]  FP32 optional router-fused sigmoid(dot(mlp_x_in, w_sh_gate))
     bool active() const { return (moe_y_f32 != nullptr || moe_y_bf16 != nullptr) && shared_out != nullptr && prev_inj != nullptr; }
 };
 

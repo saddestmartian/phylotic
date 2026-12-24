@@ -41,7 +41,9 @@ struct ServerConfig {
     std::string ple_df11_path;
     bool ple_int4 = true;
     size_t ple_vram_cache_mb = 0;
-    size_t ple_cache_mb = 0;       // Direct NVMe CLOCK cache budget in MiB (0 = default 2048 MiB)
+    size_t ple_cache_mb = 0;       // Direct NVMe CLOCK / low-RAM host Zipf cache budget in MiB (0 = auto)
+    bool ple_low_ram = false;      // Force <128 MB Zipf-pinned low-RAM PLE mode (Qwen4 & Flash-Next)
+    bool ple_low_ram_explicit = false;
     std::string reasoning_effort;  // Optional Qwen4/Flash-Next reasoning effort ("xhigh" | "medium" | "low")
     bool sam_enabled = false;
     bool no_sam = false;
@@ -85,11 +87,14 @@ struct ServerConfig {
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
+    bool defect_kv = false;
     bool nvfp4_kv = false;
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
+    bool vocab_block_embed = false;
     std::string defect_kidx_codebook_path;
+    std::string defect_kv_codebook_path;
     bool smoke_test = false;
     int k_draft_override = 0;
     float default_temperature = 0.70f;

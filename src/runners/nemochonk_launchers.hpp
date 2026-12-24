@@ -643,6 +643,34 @@ extern void nope_mqa_prefill_k4v4(
     const int32_t* sparse_idx, int topk, __half* out,
     int T, int Hq, float scale, cudaStream_t stream);
 
+extern void nope_mqa_kv_scatter_defect(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_u2, uint8_t* V_pages_u2,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream);
+
+extern void nope_mqa_decode_defect_tree_plan(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_prefill_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+
 extern void nope_mqa_decode_tree_plan(
     bool use_k8v8,
     const __half* Q,
@@ -682,7 +710,8 @@ extern void nope_mqa_compact_tree_kv_all_layers(
     __half* const* K_idx_pages_f16_ptrs,
     const int32_t* page_table,
     const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
-    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream);
+    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream,
+    int kv_u4_bytes = 128);
 
 extern void nemochonk_tree_verify_commit_and_clamp_plan(
     const int32_t* d_out_tok, const DFlash2TreePlanDevice* d_plan,
@@ -757,6 +786,23 @@ extern void launch_fill_iota(int32_t* dst, int n, cudaStream_t stream);
 extern void launch_embed_expand_3stream(
     const __nv_bfloat16* embed_w, const int32_t* tok_ids, float* streams,
     int T, int H, int V, cudaStream_t stream);
+
+// Track A A7: `vocab-block-v1` opaque owner & 0-bit exact Nano embed launchers (~449 MiB VRAM saved!)
+struct VocabBlockV1Handle;
+extern VocabBlockV1Handle* create_vocab_block_v1_from_bf16(
+    const __nv_bfloat16* d_bf16, int V, int H, cudaStream_t stream, size_t* out_vram_bytes);
+extern void destroy_vocab_block_v1(VocabBlockV1Handle* handle) noexcept;
+extern void launch_vb1_embed_expand_3stream(
+    const VocabBlockV1Handle* vb1, const int32_t* tok_ids, float* streams,
+    int T, cudaStream_t stream);
+extern void launch_vb1_dflash2_prepare_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* d_anchor_tok,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int B, int mask_token_id, float rms_eps, cudaStream_t stream);
+extern void launch_vb1_batch_dflash2_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* tok_ids,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int T, float rms_eps, cudaStream_t stream);
 
 extern void launch_dsa_score_dev_pos(
     const __half* q_idx, const __half* w_idx, const __half* K_idx_pages,

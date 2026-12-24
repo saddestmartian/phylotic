@@ -1341,6 +1341,9 @@ public:
             kv_mode_ = dense_launch::DENSE_KV_BF16;
         } else if (cfg_.nvfp4_kv) {
             kv_mode_ = dense_launch::DENSE_KV_NVFP4;
+        } else if (cfg_.defect_kv) {
+            fprintf(stderr, "[DENSE-HYBRID] Warning: --kv-mode defect is QSA-only; using NVFP4-g16 KV on Muse.\n");
+            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
         } else if (cfg_.k4v4_only_kv) {
             kv_mode_ = dense_launch::DENSE_KV_K4V4;
         } else if (cfg_.k8v8_only_kv) {
