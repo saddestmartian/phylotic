@@ -10451,6 +10451,8 @@ public:
                     } else if (T >= 32 && k8_ptr != nullptr && (!canonical_prefix_invariant || qsa_K_pages[qi] == nullptr)) {
                         const int gqa = s.qsa_q_heads / s.qsa_kv_heads;
                         const float qsa_scale = 1.0f / std::sqrt(256.0f);
+                        const uint64_t k8_tot_blks = static_cast<uint64_t>((vram_kv_pages > 0) ? vram_kv_pages : max_pages) *
+                                                     static_cast<uint64_t>(s.qsa_kv_heads) * 128ULL;
                         if (mixed_causal_prefill && hot_slots_ptr == nullptr) {
                             const int t_split = t_idx_start;
                             const int t_rem   = T - t_split;
@@ -10458,7 +10460,8 @@ public:
                             if (qsa_rot) {
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, true>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
-                                    dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr);
+                                    dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
+                                    nullptr, nullptr, k8_tot_blks);
                                 kernels::launch_qsa_flash_sparse_k8v8_shared_idx<256, true>(
                                     dQ + static_cast<size_t>(t_split) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
                                     d_page_table, dPosIds + t_split, sp_rem, B_budget,
@@ -10469,7 +10472,7 @@ public:
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, false, true, true>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
                                     dTmp + C_q, 2 * C_q, nullptr, t_split, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
-                                    rt.scratch.mxf4_x_q4_main, rt.scratch.mxf4_x_s1_main);
+                                    rt.scratch.mxf4_x_q4_main, rt.scratch.mxf4_x_s1_main, k8_tot_blks);
                                 kernels::launch_qsa_flash_sparse_k8v8_shared_idx<256, false, true, true>(
                                     dQ + static_cast<size_t>(t_split) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
                                     d_page_table, dPosIds + t_split, sp_rem, B_budget,
@@ -10481,7 +10484,8 @@ public:
                             } else {
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, false>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
-                                    dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr);
+                                    dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
+                                    nullptr, nullptr, k8_tot_blks);
                                 kernels::launch_qsa_flash_sparse_k8v8_shared_idx<256, false>(
                                     dQ + static_cast<size_t>(t_split) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
                                     d_page_table, dPosIds + t_split, sp_rem, B_budget,
@@ -10493,17 +10497,19 @@ public:
                             if (qsa_rot) {
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, true>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
-                                    dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr);
+                                    dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
+                                    nullptr, nullptr, k8_tot_blks);
                             } else if (emit_qsa_mxf4) {
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, false, true, true>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
                                     dTmp + C_q, 2 * C_q, nullptr, T, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
-                                    rt.scratch.mxf4_x_q4_main, rt.scratch.mxf4_x_s1_main);
+                                    rt.scratch.mxf4_x_q4_main, rt.scratch.mxf4_x_s1_main, k8_tot_blks);
                                 qsa_out_already_mxf4 = true;
                             } else {
                                 kernels::launch_qsa_flash_dense_k8v8_prefill<256, false>(
                                     dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
-                                    dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr);
+                                    dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, st_main, nullptr,
+                                    nullptr, nullptr, k8_tot_blks);
                             }
                         } else {
                             if (qsa_rot) {

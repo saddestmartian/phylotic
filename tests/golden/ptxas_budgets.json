@@ -43,6 +43,21 @@
       "max_bytes": 55296,
       "notes": "GDN Stage 2 scan y3 (DV=16: 47,744 B; DV=32: 53,888 B)"
     },
+    "gdn_ck64_stage2_scan_y3_a5_kernel": {
+      "file": "kernels/gdn_stage2_ws_a5.cuh",
+      "max_bytes": 55296,
+      "notes": "Track A A5 Flash-Next GDN Stage 2 scan y3 (DV=32: 53,888 B, S1||S2 co-resident)"
+    },
+    "gdn_ck64_stage2_ws_a5_kernel": {
+      "file": "kernels/gdn_stage2_ws_a5.cuh",
+      "max_bytes": 55296,
+      "notes": "Track A A5 warp-specialized GDN Stage 2 (384T, DV=32: 54,912 B <= 56.5 KB S1||S2 co-resident)"
+    },
+    "qsa_flash_dense_k8v8_a5_bkv64_kernel": {
+      "file": "kernels/qsa_tma_prefill_a5.cuh",
+      "max_bytes": 50688,
+      "notes": "Track A A5 2D TMA BKV=64 dense K8V8 QSA prefill (50,176 B <= 50,688 B -> 2 CTAs/SM)"
+    },
     "h64_int6_tc_prefill_i8_pertok_bk128_kernel": {
       "file": "kernels/h64_int6_gemv.cuh",
       "max_bytes": 89088,

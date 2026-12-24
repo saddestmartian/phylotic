@@ -179,6 +179,11 @@ static inline bool fn_fused_moe_enabled() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_FUSED_MOE", true);
 }
 
+static inline bool fn_gdn_v2_prefill_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FN_GDN_V2", true);
+    return enabled;
+}
+
 // Bitmask for 2-stream shared_expert || routed_MoE overlap:
 //   bit 0 (1): T == 1
 //   bit 1 (2): T in [2..16] (DFlash-2 B=8/16)
@@ -1811,7 +1816,9 @@ private:
             fn_align256(static_cast<size_t>(max_T) * 4 * H_ * 4) +
             fn_align256(static_cast<size_t>(max_T) * 4 * H_ * 2));
 
-        gdn_tc_ws_bytes_ = fn_launch::gdn_tc_prefill_workspace_bytes(max_T, gdn_hv_);
+        gdn_tc_ws_bytes_ = (std::max)(
+            fn_launch::gdn_tc_prefill_workspace_bytes(max_T, gdn_hv_),
+            fn_launch::gdn_ck64_v2_workspace_bytes(max_T, gdn_hv_));
         size_t gdn_phase_bytes = 0;
         {
             auto gadd = [&](size_t nb) { gdn_phase_bytes += fn_align256(nb); };
@@ -3092,6 +3099,7 @@ private:
                     fn_launch::gdn_ab_gate(
                         d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, T, gdn_hv_, stream);
 
+                    bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
                         if (T >= 16 && fn_sam_gdn_tc_enabled()) {
                             OPTC_CK(cudaMemcpyAsync(d_gdn_S_fork_stack_, S_live, gdn_S_one * sizeof(float),
@@ -3108,14 +3116,24 @@ private:
                         fn_launch::gdn_step_splitdv(
                             S_live, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst, d_gdn_Y_raw_,
                             T, gdn_hk_, gdn_hv_, /*write_state=*/true, stream);
+                    } else if (T >= 64 && gdn_d_ == fn_launch::kGdnD &&
+                               gdn_hk_ > 0 && gdn_hv_ > 0 && (gdn_hv_ % gdn_hk_) == 0 &&
+                               fn_gdn_v2_prefill_enabled()) {
+                        fn_launch::gdn_prefill_ck64_v2_sigmoid(
+                            S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
+                            d_gdn_z_, L.gdn_norm_w, reinterpret_cast<__nv_bfloat16*>(d_gdn_Y_raw_),
+                            d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
+                        gdn_out_fused_done = true;
                     } else {
                         fn_launch::gdn_tc_prefill_ck16(
                             S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
                             d_gdn_Y_raw_, T, gdn_hk_, gdn_hv_, stream);
                     }
 
-                    fn_launch::gdn_norm_sigmoid_gate(
-                        d_gdn_Y_raw_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hv_, rms_norm_eps_, stream);
+                    if (!gdn_out_fused_done) {
+                        fn_launch::gdn_norm_sigmoid_gate(
+                            d_gdn_Y_raw_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hv_, rms_norm_eps_, stream);
+                    }
                 }
 
                 OPTC_CK(fn_launch::exl3_gemm_f16_f16(

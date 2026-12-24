@@ -430,6 +430,7 @@ extern size_t gdn_tree_fork_stack_bytes(int B_max, int Hv, int D) noexcept;
 extern size_t gdn_t1_workspace_bytes(int Hk, int Hv, int D) noexcept;
 extern size_t qsa_tree_decode_workspace_bytes(int max_T, int Hq, int S_splits, int D) noexcept;
 extern size_t gdn_tc_prefill_workspace_bytes(int T, int Hv) noexcept;
+extern size_t gdn_ck64_v2_workspace_bytes(int max_T, int Hv) noexcept;
 extern size_t nemochonk_router_workspace_bytes(int T, int E) noexcept;
 
 // Embedding & HC
@@ -558,6 +559,14 @@ extern void gdn_tc_prefill_ck16(
     float* S, void* ws, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const float* decay, const float* beta, float* Y_raw,
     int T, int Hk, int Hv, cudaStream_t stream);
+
+extern void gdn_prefill_ck64_v2_sigmoid(
+    float* S, void* ws_raw,
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const float* decay, const float* beta,
+    const __half* Z_in, const float* norm_w,
+    __nv_bfloat16* Y_raw_bf16, __half* Y_out,
+    int T, int Hk, int Hv, float eps, cudaStream_t stream);
 
 extern void gdn_norm_sigmoid_gate(
     const float* Y_raw, const __half* Z_in, const float* norm_w, __half* Y_out,

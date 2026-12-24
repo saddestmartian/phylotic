@@ -20,6 +20,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -1458,6 +1459,24 @@ qsa_flash_dense_k8v8_bm_kernel(
     }
 }
 
+using QsaA5DenseBkv64Fn = bool (*)(
+    const __nv_bfloat16*, const uint32_t*, const float*,
+    const int32_t*, const int32_t*,
+    const __nv_bfloat16*, int, __nv_bfloat16*,
+    int, int, int, float, cudaStream_t,
+    const int32_t*, uint32_t*, uint8_t*,
+    bool, bool, uint64_t);
+
+inline std::atomic<QsaA5DenseBkv64Fn>& qsa_a5_dense_bkv64_hook() noexcept {
+    static std::atomic<QsaA5DenseBkv64Fn> fn{nullptr};
+    return fn;
+}
+
+inline bool optc_qsa_dense_a5_tma() noexcept {
+    static const bool enabled = optc_qsa_env_flag("OPTC_QSA_DENSE_A5_TMA", false);
+    return enabled;
+}
+
 template <int D = 256, bool FUSE_H64_ROT = true, bool EMIT_MXF4_1T = false, bool ROUND_BF16 = true>
 inline void launch_qsa_flash_dense_k8v8_prefill(
     const __nv_bfloat16* Q,
@@ -1472,10 +1491,22 @@ inline void launch_qsa_flash_dense_k8v8_prefill(
     cudaStream_t stream = nullptr,
     const int32_t* blk_phys_slots = nullptr,
     uint32_t* X_mxf4_q4 = nullptr,
-    uint8_t*  X_mxf4_s1 = nullptr
+    uint8_t*  X_mxf4_s1 = nullptr,
+    uint64_t  kv_total_blocks = 0ULL
 ) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0) return;
     const int gqa = Hq / Hkv;
+    if constexpr (D == 256 && ROUND_BF16) {
+        if (gqa >= 8 && T >= 32 && optc_qsa_dense_a5_tma()) {
+            if (auto fn = qsa_a5_dense_bkv64_hook().load(std::memory_order_acquire)) {
+                if (fn(Q, KV_pages_k8v8, KV_pages_sc, page_table, pos_ids, gate, gate_row_stride, Y,
+                       T, Hq, Hkv, scale, stream, blk_phys_slots, X_mxf4_q4, X_mxf4_s1,
+                       FUSE_H64_ROT, EMIT_MXF4_1T, kv_total_blocks)) {
+                    return;
+                }
+            }
+        }
+    }
     if (gqa >= 8 && T >= 1536) {
         // BM_Q = 16, HQ_TILE = 8 (128 rows/CTA, 16x K8V8 BW reduction, >=256 CTAs at T>=2048)
         constexpr int kBMQ = 16;

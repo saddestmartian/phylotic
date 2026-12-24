@@ -51,6 +51,17 @@ void qwen4_a4_ensure_ready();
 bool qwen4_a4_launch_router_v4_gsh(
     const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*,
     int32_t*, float*, uint8_t*, int32_t*, int32_t*, int, int, int, cudaStream_t);
+void qwen4_a5_launch_gdn_stage2_ws(
+    float*, const __nv_bfloat16*, const __nv_bfloat16*,
+    __nv_bfloat16*, __nv_bfloat16*, __nv_bfloat16*, float*,
+    __nv_bfloat16*, int, int, int, int, cudaStream_t);
+bool qwen4_a5_launch_qsa_dense_k8v8_bkv64(
+    const __nv_bfloat16*, const uint32_t*, const float*,
+    const int32_t*, const int32_t*,
+    const __nv_bfloat16*, int, __nv_bfloat16*,
+    int, int, int, float, cudaStream_t,
+    const int32_t*, uint32_t*, uint8_t*,
+    bool, bool, uint64_t);
 } // namespace optc::kernels
 
 namespace optc::q4 {
@@ -799,6 +810,10 @@ EngineProxy::EngineProxy(OptcEngine* r)
     ::optc::kernels::router_a4_v4_gsh_hook().store(
         &::optc::kernels::qwen4_a4_launch_router_v4_gsh, std::memory_order_release);
     ::optc::kernels::qwen4_a4_ensure_ready();
+    ::optc::kernels::gdn_a5_stage2_ws_hook().store(
+        &::optc::kernels::qwen4_a5_launch_gdn_stage2_ws, std::memory_order_release);
+    ::optc::kernels::qsa_a5_dense_bkv64_hook().store(
+        &::optc::kernels::qwen4_a5_launch_qsa_dense_k8v8_bkv64, std::memory_order_release);
 }
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {
