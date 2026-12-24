@@ -695,7 +695,7 @@ static void print_cli_usage(const char* prog) {
         "  --model <path.jane>            Path to packed .jane model container\n"
         "  --model-preset <name>          Auto-discover preset (qwen4|muse-glimmer|mistral5-nano|flash-next)\n"
         "  --models-dir <dir>             Directory scanned for model catalog & preset auto-discovery\n"
-        "  --preset <32gb|1m|24gb>        Memory/context preset tier (alias: --24gb)\n"
+        "  --preset <32gb|1m|2m|24gb>     Memory/context preset tier (alias: --24gb)\n"
         "  --drafter <path.jane>          Speculative drafter container (DMTP / Tree-DFlash2)\n"
         "  --ple-file <path.ple>          Direct NVMe PLE table (Flash-Next)\n"
         "  --ple-df11 <path.bin>          DF11 compressed PLE table (Qwen4)\n"
@@ -726,7 +726,9 @@ static void print_cli_usage(const char* prog) {
         "  --no-k8v8-only-kv              Disable automatic K8V8-only KV promotion\n"
         "  --k4v4-only-kv                 Enable 100%% GPU-resident K4V4 KV cache\n"
         "  --defect-kv                    Enable DEFECT Track 2 (544 B/blk, 2.13 BPE) Main QSA KV cache (2M+ ctx!)\n"
-        "  --defect-kv-codebook <path>    Optional calibrated DKM1 2D-VQ codebook for --kv-mode defect\n"
+        "  --defect-kv-codebook <path>    Optional calibrated DKM1 2D-VQ codebook for --kv-mode defect (Qwen4)\n"
+        "  --vocab-block                  Enable lossless vocab-block-v1 embed_tokens compression (Qwen4, Nano)\n"
+        "  --lsa-indexer                  Enable Ward-16 LSA L1 indexer gate for long-context QSA (Qwen4)\n"
         "  --cold-kv                      Enable K8V8 Cold-KV paging (--cold-kv-blocks <N>)\n"
         "  --kv-cache-dir <dir>           Persistent NVMe disk prefix KV cache directory (env: OPTC_KV_CACHE_DIR)\n"
         "  --kv-cache-max-gb <GB>         Persistent disk KV cache byte cap in GiB (default: 32)\n"
@@ -1136,11 +1138,19 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
     } else if (opts.mem_preset == "2m") {
         if (!opts.explicit_kv_mode) {
-            cfg.defect_kv = true;
-            cfg.k4v4_only_kv = false;
-            cfg.k8v8_only_kv = false;
-            cfg.k8v8_only_explicit_off = true;
-        } else if (!cfg.defect_kv) {
+            if (opts.model_preset == "muse-glimmer") {
+                cfg.nvfp4_kv = true;
+                cfg.defect_kv = false;
+                cfg.k4v4_only_kv = false;
+                cfg.k8v8_only_kv = false;
+                cfg.k8v8_only_explicit_off = true;
+            } else {
+                cfg.defect_kv = true;
+                cfg.k4v4_only_kv = false;
+                cfg.k8v8_only_kv = false;
+                cfg.k8v8_only_explicit_off = true;
+            }
+        } else if (!cfg.defect_kv && !(opts.model_preset == "muse-glimmer" && cfg.nvfp4_kv)) {
             fprintf(stderr, "[OPTC-SERVER] Warning: --preset 2m combined with explicit non-defect KV mode; VRAM may exceed 32 GB at 2M context.\n");
         }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
@@ -1675,6 +1685,13 @@ private:
             next_cfg.max_queue_depth = bundle_.cfg.max_queue_depth;
             next_cfg.queue_timeout_s = bundle_.cfg.queue_timeout_s;
             next_cfg.demote_hysteresis_ms = bundle_.cfg.demote_hysteresis_ms;
+            next_cfg.ple_low_ram = bundle_.cfg.ple_low_ram;
+            next_cfg.ple_low_ram_explicit = bundle_.cfg.ple_low_ram_explicit;
+            next_cfg.ple_cache_mb = bundle_.cfg.ple_cache_mb;
+            next_cfg.ple_vram_cache_mb = bundle_.cfg.ple_vram_cache_mb;
+            next_cfg.lsa_indexer_enabled = bundle_.cfg.lsa_indexer_enabled;
+            next_cfg.cold_kv_enabled = bundle_.cfg.cold_kv_enabled;
+            next_cfg.cold_kv_hot_blocks = bundle_.cfg.cold_kv_hot_blocks;
             next_cfg.model_path = target.full_path;
             next_cfg.drafter_path = target.drafter_path;
             if (!target.ple_path.empty()) {
@@ -1708,8 +1725,14 @@ private:
                     next_cfg.k8v8_only_kv = false;
                     next_cfg.k8v8_only_explicit_off = true;
                 } else if (ov.kv_mode == "defect") {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv = true;
+                    if (target.family == "muse-glimmer") {
+                        next_cfg.nvfp4_kv = true;
+                        next_cfg.defect_kv = false;
+                    } else {
+                        next_cfg.nvfp4_kv = false;
+                        next_cfg.defect_kv = true;
+                        next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
+                    }
                     next_cfg.k4v4_only_kv = false;
                     next_cfg.k8v8_only_kv = false;
                     next_cfg.k8v8_only_explicit_off = true;
@@ -1736,22 +1759,32 @@ private:
                 } else {
                     next_cfg.nvfp4_kv = false;
                     if (opts_.mem_preset == "2m") {
-                        next_cfg.defect_kv = true;
+                        if (target.family == "muse-glimmer") {
+                            next_cfg.nvfp4_kv = true;
+                            next_cfg.defect_kv = false;
+                        } else {
+                            next_cfg.defect_kv = true;
+                            next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
+                        }
                         next_cfg.k4v4_only_kv = false;
                         next_cfg.k8v8_only_kv = false;
                         next_cfg.k8v8_only_explicit_off = true;
-                        next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
                     } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
                         next_cfg.k4v4_only_kv = true;
                     }
                 }
             } else if (bundle_.cfg.defect_kv || opts_.mem_preset == "2m") {
-                next_cfg.defect_kv = true;
-                next_cfg.nvfp4_kv = false;
+                if (target.family == "muse-glimmer") {
+                    next_cfg.nvfp4_kv = true;
+                    next_cfg.defect_kv = false;
+                } else {
+                    next_cfg.defect_kv = true;
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
+                }
                 next_cfg.k4v4_only_kv = false;
                 next_cfg.k8v8_only_kv = false;
                 next_cfg.k8v8_only_explicit_off = true;
-                next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
             } else if (bundle_.cfg.nvfp4_kv) {
                 next_cfg.nvfp4_kv = true;
                 next_cfg.k4v4_only_kv = false;

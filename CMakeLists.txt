@@ -635,6 +635,17 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_qsa_lsa_ward tests/test_qsa_lsa_ward.cu inner qwen4)
         phylotic_add_cuda_test(test_track_a_a5_gdn_qsa_tma tests/test_track_a_a5_gdn_qsa_tma.cu inner qwen4)
         phylotic_add_cuda_test(test_track_a_a2_moe_mixed_tm tests/test_track_a_a2_moe_mixed_tm.cu inner qwen4)
+        phylotic_add_cuda_test(test_ple_df11_zipf tests/test_ple_df11_zipf.cu inner qwen4)
+        add_test(NAME py_calibrate_defect_kv_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/calibrate_defect_kv.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_calibrate_defect_kv_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_pack_vocab_block_v1_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_vocab_block_v1.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_pack_vocab_block_v1_selftest PROPERTIES LABELS "inner;core;cpu")
         phylotic_add_cuda_test(test_wave_z3_outgraph_gdn_pack tests/test_wave_z3_outgraph_gdn_pack.cu outer qwen4)
         phylotic_add_cuda_test(test_qsa_k4v4 tests/test_qsa_k4v4.cu outer qwen4)
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)

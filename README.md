@@ -240,7 +240,7 @@ phylotic-server \
 
 ### Key CLI Flags & Sampling Defaults
 - **Provider Sampling Defaults (overridable per request or CLI):** `T=0.70`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0`, `frequency_penalty=0.0`, `repetition_penalty=1.0`, `max_tokens`/`max_completion_tokens=8192`.
-- **KV & Speculation Controls:** `--kv-mode <bf16|k8v8|k4v4|nvfp4>`, `--nvfp4-kv`, `--k8v8-only-kv`, `--k4v4-only-kv`, `--kv-cache-dir <dir>`, `--kv-cache-max-gb <GB>`, `--sam` / `--no-sam`, `--sam-max-k <K>`, `OPTC_VMM_KV=1|0`, `OPTC_SPEC_BAYESIAN=1|0`.
+- **KV & Speculation Controls:** `--kv-mode <bf16|k8v8|k4v4|defect|nvfp4>`, `--preset <32gb|1m|2m|24gb>`, `--defect-kv`, `--defect-kv-codebook <path>`, `--nvfp4-kv`, `--k8v8-only-kv`, `--k4v4-only-kv`, `--cold-kv`, `--vocab-block`, `--lsa-indexer`, `--ple-low-ram`, `--ple-cache-mb <MiB>`, `--kv-cache-dir <dir>`, `--kv-cache-max-gb <GB>`, `--sam` / `--no-sam`, `--sam-max-k <K>`, `OPTC_VMM_KV=1|0`, `OPTC_SPEC_BAYESIAN=1|0`.
 
 ### Converting Models to `.jane` Format
 ```bash

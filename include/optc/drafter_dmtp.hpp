@@ -10657,7 +10657,7 @@ public:
         bool                            apply_delta_s1 = true,
         cudaStream_t                    stream = nullptr
     ) {
-        if (!chain2_enabled) return;
+        if (!chain2_enabled || target_embed_ == nullptr) return;
         const int32_t eff_B = std::max(4, std::min(B_pass2, dmtp::kDmtpMaxBlock));
         const int32_t n_pass2 = eff_B - 1 - k1;
         if (k1 < 1 || n_pass2 <= 0) return;
@@ -10718,7 +10718,7 @@ public:
         bool                            use_tc_attn_direct_kv = false,
         cudaStream_t                    stream = nullptr
     ) {
-        if (!chain2_enabled || d_chain2_frontier_ == nullptr) return;
+        if (!chain2_enabled || d_chain2_frontier_ == nullptr || target_embed_ == nullptr) return;
         const int32_t eff_B   = std::max(4, std::min(B_pass2, dmtp::kDmtpMaxBlock));
         const int32_t n_pass2 = eff_B - dmtp::kDmtpKnownPrefix;
         const int32_t gap     = k1 - 1;

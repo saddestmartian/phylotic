@@ -1599,7 +1599,7 @@ public:
         uint64_t drf_fstart = 0ULL, drf_fend = 0ULL;
         const bool tgt_contig = fast_boot::can_map_contiguous(target_fast_rd, tgt_fstart, tgt_fend);
         const bool drf_contig = (!dmtp_fast_rd) || fast_boot::can_map_contiguous(*dmtp_fast_rd, drf_fstart, drf_fend);
-        if (vocab_block_embed_ && drafter_v3_path.empty() && solospec_lora_path.empty() &&
+        if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty() &&
             tgt_contig && target_fast_rd.has("embed_tokens.weight")) {
             const auto& ee = target_fast_rd.entry("embed_tokens.weight");
             const uint32_t emb_h = (ee.ndim >= 2) ? ee.shape[1] : 0u;
@@ -1864,7 +1864,7 @@ public:
                 engine->cold_kv_enabled = true;
                 if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
             }
-            if (vocab_block_embed_ && drafter_v3_path.empty() && solospec_lora_path.empty()) {
+            if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty()) {
                 engine->vocab_block_embed = true;
             }
             if (lsa_indexer_enabled) {
@@ -9862,6 +9862,7 @@ private:
         dmtp_kv_slot_stride_bytes_ = 0ULL;
         bool batch_spec_enabled    = false;
         if (drafter_dmtp != nullptr &&
+            !engine->vocab_block_embed &&
             engine->rt.shape.hidden_size == drafter_dmtp->H &&
             drafter_dmtp->dmtp_num_layers == q4::kDmtpLayers &&
             drafter_dmtp->dmtp_total_drafts >= 1 &&

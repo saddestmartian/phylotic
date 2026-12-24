@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Offline calibration CLI for DEFECT Track 2 Main QSA KV 2D-VQ Codebooks (`DKM1`, arXiv:2612.22714).
 
-Reads pre-RoPE post-RMSNorm Main QSA K samples and post-norm Q 2x2 pair covariances from a
-`DMC1` capture file (produced by `OPTC_DEFECT_KV_CAPTURE=<path.dmc1>` during a single prefill pass),
+Reads pre-RoPE post-RMSNorm Main QSA K samples and post-norm Q 2x2 pair covariances from an
+offline `DMC1` capture file (matching the binary layout parsed in `load_dmc1()` below; note that
+`--kv-mode defect` Mode 0 zero-calibration requires no capture file or codebook),
 fits per-(layer, hkv, pair) 16-centroid 2D-VQ codebooks (`128` pairs x `4` bits/pair = `64 B/tok`
 = `256 B / 4-tok blk` = exact `2.000 BPE`, `8 KB` SMEM per `(layer, hkv)`), and writes a compact
 `DKM1` binary file consumed by `--kv-mode defect --defect-kv-codebook <path.dkm1>`.

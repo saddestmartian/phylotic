@@ -18,6 +18,7 @@
 #include <utility>
 
 namespace optc::kernels {
+#if defined(PHYLOTIC_ENABLE_MUSE) && PHYLOTIC_ENABLE_MUSE
 void qwen4_z6_ensure_nvfp4_tma_ready();
 bool qwen4_z6_launch_nvfp4_tma_raw_1t(
     const uint32_t* X_q4,
@@ -28,6 +29,7 @@ bool qwen4_z6_launch_nvfp4_tma_raw_1t(
     __nv_bfloat16*  Y_bf16,
     int M, int N, int K,
     cudaStream_t stream);
+#endif
 void qwen4_a1_ensure_moe_tma_ready();
 bool qwen4_a1_launch_moe_tma_gu_1t(
     const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
@@ -834,9 +836,11 @@ EngineProxy::EngineProxy(OptcEngine* r)
       on_load_weights_planned(r->on_load_weights_planned),
       on_contiguous_weights_ready(r->on_contiguous_weights_ready)
 {
+#if defined(PHYLOTIC_ENABLE_MUSE) && PHYLOTIC_ENABLE_MUSE
     ::optc::kernels::mxf4_dense_tma_raw_1t_hook().store(
         &::optc::kernels::qwen4_z6_launch_nvfp4_tma_raw_1t, std::memory_order_release);
     ::optc::kernels::qwen4_z6_ensure_nvfp4_tma_ready();
+#endif
     ::optc::kernels::moe_nvfp4_tma_gu_1t_hook().store(
         &::optc::kernels::qwen4_a1_launch_moe_tma_gu_1t, std::memory_order_release);
     ::optc::kernels::moe_nvfp4_tma_down_1t_hook().store(

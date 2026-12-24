@@ -708,7 +708,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Model preset: qwen4 | muse-glimmer | mistral5-nano | flash-next (auto-resolves .jane, drafter, PLE, tokenizer)",
     )
     p_run.add_argument("--variant", default="default", help="Model variant (e.g. default, uncensored, h2-uncensored)")
-    p_run.add_argument("--preset", choices=["32gb", "1m", "24gb"], default="32gb", help="Memory/context tier preset")
+    p_run.add_argument("--preset", choices=["32gb", "1m", "2m", "24gb"], default="32gb", help="Memory/context tier preset")
     p_run.add_argument("--24gb", dest="preset_24gb", action="store_true", help="24 GB laptop preset (K4V4 KV + 4096 prefill chunk + 256K ctx for Muse/Qwen4)")
     p_run.add_argument("--dir", default=str(DEFAULT_CACHE), help="Models root directory (also passed as --models-dir for cockpit switcher)")
     p_run.add_argument("--models-dir", default="", help="Explicit --models-dir override for Web Cockpit model catalog")

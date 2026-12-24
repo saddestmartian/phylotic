@@ -87,6 +87,11 @@ DEFAULT_DYNAMIC_SMEM_BUDGETS: dict[str, dict[str, Any]] = {
         "max_bytes": 50688,
         "notes": "Track A A5 2D TMA BKV=64 dense K8V8 QSA prefill (50,176 B <= 50,688 B -> 2 CTAs/SM)",
     },
+    "router_gate_softmax_topk_1pass_v4_gsh_kernel": {
+        "file": "kernels/hc_a4_fused.cuh",
+        "max_bytes": 16384,
+        "notes": "Track A A4 router-fused shared_expert_gate (12,288 B <= 16,384 B)",
+    },
     "h64_int6_tc_prefill_i8_pertok_bk128_kernel": {
         "file": "kernels/h64_int6_gemv.cuh",
         "max_bytes": 89088,
