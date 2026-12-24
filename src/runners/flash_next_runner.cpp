@@ -836,6 +836,7 @@ public:
                                    : (std::max)(1, (std::min)(env_sam_k, 63)));
         sam_min_match_ = cfg_.sam_min_match_explicit ? cfg_.sam_min_match : 6;
         vmm_kv_enabled_ = fn_vmm_kv_enabled();
+        defect_kv_      = cfg_.defect_kv;
 
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
         OptcReader target_rd(cfg_.model_path);
@@ -1002,7 +1003,9 @@ public:
         info_.vocab_size    = V_;
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
-        info_.kv_label      = std::string(vmm_kv_active_any() ? "VMM-Lazy K4V4 + FP16 Rolling Tail (" : "K4V4 + FP16 Rolling Tail (") +
+        info_.kv_label      = std::string(vmm_kv_active_any()
+                                  ? (defect_kv_ ? "VMM-Lazy DEFECT-544 (2.13 BPE) + FP16 Rolling Tail (" : "VMM-Lazy K4V4 + FP16 Rolling Tail (")
+                                  : (defect_kv_ ? "DEFECT-544 (2.13 BPE) + FP16 Rolling Tail (" : "K4V4 + FP16 Rolling Tail (")) +
                               std::to_string(tail_pages_ * 512) +
                               "t) + 36L GDN + " +
                               (ple_ram ? "RAM-Resident PLE (" : "Direct-NVMe PLE (") +
@@ -1748,8 +1751,15 @@ private:
             const std::string lp = "layers." + std::to_string(l);
             DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
             DL.is_full_attn = (l < static_cast<int>(ltypes.size()) && ltypes[static_cast<size_t>(l)] == "FULL");
-            DL.window       = DL.is_full_attn ? max_ctx_ : dflash_cfg_.swa_window;
-            DL.ring_cap     = DL.is_full_attn ? max_ctx_ : (dflash_cfg_.swa_window + 16);
+            const int fn_full_cap = (max_ctx_ <= 68000)
+                ? max_ctx_
+                : ((max_ctx_ <= 262144 && !defect_kv_) ? max_ctx_ : ((max_ctx_ <= 262144) ? 16384 : 8192));
+            if (DL.is_full_attn && defect_kv_ && max_ctx_ > 68000 && fn_full_cap < max_ctx_) {
+                std::fprintf(stderr, "[flash_next] DEFECT-544 KV active: capping DFlash-2 FULL-attn layer %d ring %d -> %d to preserve GPU KV headroom\n",
+                             l, max_ctx_, fn_full_cap);
+            }
+            DL.window       = DL.is_full_attn ? fn_full_cap : dflash_cfg_.swa_window;
+            DL.ring_cap     = DL.is_full_attn ? fn_full_cap : (dflash_cfg_.swa_window + 16);
             DL.apply_rope   = (std::find(no_rope.begin(), no_rope.end(), l) == no_rope.end());
 
             DL.input_norm_w     = qt.template operator()<float>(lp + ".input_layernorm.weight");
@@ -1954,8 +1964,8 @@ private:
 
         // QSA K4V4 + Rolling FP16 Tail + Indexer state across all QSA layers
         add(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));                          // d_page_table_
-        const size_t k4v4_page_bytes = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * (qsa_d_ * 4ULL);
-        const size_t k4v4_sc_bytes   = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float);
+        const size_t k4v4_page_bytes = static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * (defect_kv_ ? 544ULL : (qsa_d_ * 4ULL));
+        const size_t k4v4_sc_bytes   = defect_kv_ ? 0ULL : (static_cast<size_t>(num_kv_pages_) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float));
         const size_t tail_one_bytes  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
         const size_t idx_raw_bytes   = static_cast<size_t>(raw_ring_cap_) * 128ULL * sizeof(float);
         const size_t idx_i8_bytes    = static_cast<size_t>(max_idx_blocks_) * 32ULL * sizeof(int32_t);
@@ -2240,7 +2250,9 @@ private:
             } else {
                 kv.KV_pages_k4v4 = A.alloc_typed<uint8_t>(k4v4_page_bytes);
             }
-            if (use_vmm_sc) {
+            if (k4v4_sc_bytes == 0ULL) {
+                kv.KV_pages_sc = nullptr;
+            } else if (use_vmm_sc) {
                 reserve_vmm_or_throw(vmm_qsa_sc_[qs], k4v4_sc_bytes, "KV_pages_sc");
                 kv.KV_pages_sc = vmm_qsa_sc_[qs].data_as<float>();
             } else {
@@ -2374,8 +2386,8 @@ private:
         if (!vmm_kv_enabled_ || n_qsa_layers_ <= 0) return;
         const int eff_len = (std::max)(1, (std::min)(target_seq_len, max_ctx_));
         const size_t used_pages = static_cast<size_t>((eff_len + 511) / 512);
-        const size_t need_k4v4  = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
-        const size_t need_sc    = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float);
+        const size_t need_k4v4  = used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * (defect_kv_ ? 544ULL : (static_cast<size_t>(qsa_d_) * 4ULL));
+        const size_t need_sc    = defect_kv_ ? 0ULL : (used_pages * static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL * sizeof(float));
         const size_t used_blks  = static_cast<size_t>((eff_len + 3) / 4);
         const size_t need_bi8   = used_blks * 32ULL * sizeof(int32_t);
         const size_t need_bsc   = used_blks * sizeof(float);
@@ -2531,7 +2543,7 @@ private:
             ? info_.model_id
             : std::filesystem::path(cfg_.model_path).filename().string();
         disk_kv_model_fp_ = DiskKvCache::make_model_fingerprint(fp_id, info_.arch_family, model_file_bytes);
-        disk_kv_mode_ = "fn_k4v4_tail" + std::to_string(tail_pages_) +
+        disk_kv_mode_ = std::string(defect_kv_ ? "fn_defect_tail" : "fn_k4v4_tail") + std::to_string(tail_pages_) +
                         (drafter_enabled_ ? ("_df2L" + std::to_string(dflash_cfg_.n_layers)) : "_plain");
         const uint64_t eff_gb = static_cast<uint64_t>((std::max)(static_cast<size_t>(1), cfg_.kv_cache_max_gb));
         disk_kv_cache_ = std::make_unique<DiskKvCache>(
@@ -4283,8 +4295,8 @@ private:
         const int used_pages = (plen + 511) / 512;
         const int used_blks  = plen >> 2;
         const int raw_rem    = plen & 3; // Wave F1 Lever 6: ONLY save `0..3` trailing rows (`<= 1.5 KiB/L` vs `2 MiB/L`!)
-        const size_t k4v4_b  = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * (qsa_d_ * 4ULL);
-        const size_t sc_b    = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float);
+        const size_t k4v4_b  = static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * (defect_kv_ ? 544ULL : (qsa_d_ * 4ULL));
+        const size_t sc_b    = defect_kv_ ? 0ULL : (static_cast<size_t>(used_pages) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float));
         const size_t tail_b  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
         const size_t tpid_b  = static_cast<size_t>((std::max)(tail_pages_, 1)) * sizeof(int32_t);
         const size_t bi8_b   = static_cast<size_t>(used_blks) * 32ULL * sizeof(int32_t);
@@ -4482,7 +4494,9 @@ private:
             const size_t qs = static_cast<size_t>(q);
             if (snap.qsa_k4v4_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_k4v4[qs], kv.KV_pages_k4v4, snap.qsa_k4v4_bytes, cudaMemcpyDeviceToHost, st_snap_));
-                OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_sc[qs],   kv.KV_pages_sc,   snap.qsa_sc_bytes,   cudaMemcpyDeviceToHost, st_snap_));
+                if (snap.qsa_sc_bytes > 0 && kv.KV_pages_sc != nullptr) {
+                    OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_sc[qs], kv.KV_pages_sc, snap.qsa_sc_bytes, cudaMemcpyDeviceToHost, st_snap_));
+                }
             }
             if (snap.qsa_blk_i8_b > 0) {
                 OPTC_CK(cudaMemcpyAsync(base + snap.off_qsa_blki8[qs], kv.k_blk_i8x4, snap.qsa_blk_i8_b, cudaMemcpyDeviceToHost, st_snap_));
@@ -4801,7 +4815,9 @@ private:
             const size_t qs = static_cast<size_t>(q);
             if (!skip_append_only && snap.qsa_k4v4_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(kv.KV_pages_k4v4, base + snap.off_qsa_k4v4[qs], snap.qsa_k4v4_bytes, cudaMemcpyHostToDevice, st_main_));
-                OPTC_CK(cudaMemcpyAsync(kv.KV_pages_sc,   base + snap.off_qsa_sc[qs],   snap.qsa_sc_bytes,   cudaMemcpyHostToDevice, st_main_));
+                if (snap.qsa_sc_bytes > 0 && kv.KV_pages_sc != nullptr) {
+                    OPTC_CK(cudaMemcpyAsync(kv.KV_pages_sc, base + snap.off_qsa_sc[qs], snap.qsa_sc_bytes, cudaMemcpyHostToDevice, st_main_));
+                }
             }
             if (snap.qsa_tail_bytes > 0) {
                 OPTC_CK(cudaMemcpyAsync(kv.K_tail,        base + snap.off_qsa_ktail[qs], snap.qsa_tail_bytes, cudaMemcpyHostToDevice, st_main_));
@@ -9789,6 +9805,10 @@ private:
             std::printf("[FLASH-NEXT] Continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
         };
 
+        if (defect_kv_) {
+            disable_batching("defect_kv_enabled");
+            return;
+        }
         if (solo_slab_info_.base_ptr == nullptr || solo_slab_info_.total_bytes == 0ULL) {
             disable_batching("solo_recurrent_slab_unavailable");
             return;
@@ -10170,6 +10190,7 @@ private:
 
     // Wave 2B Lever #4: Per-layer CUDA VMM Lazy KV Arenas (`OPTC_VMM_KV=1/0`)
     bool                        vmm_kv_enabled_ = true;
+    bool                        defect_kv_      = false;
     std::vector<VmmLazyKvArena> vmm_qsa_k4v4_;
     std::vector<VmmLazyKvArena> vmm_qsa_sc_;
     std::vector<VmmLazyKvArena> vmm_qsa_blk_i8_;

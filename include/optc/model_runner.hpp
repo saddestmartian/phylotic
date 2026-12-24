@@ -87,11 +87,13 @@ struct ServerConfig {
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
+    bool defect_kv = false;
     bool nvfp4_kv = false;
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
     std::string defect_kidx_codebook_path;
+    std::string defect_kv_codebook_path;
     bool smoke_test = false;
     int k_draft_override = 0;
     float default_temperature = 0.70f;

@@ -4987,10 +4987,8 @@ qsa_k4v4_tail_scatter_kv_kernel(
     detail::copy_vec8(K_tail + tail_off, K_in + src_off);
     detail::copy_vec8(V_tail + tail_off, V_in + src_off);
 
-    if constexpr (FILTER_MODE != 1) {
-        if (hkv == 0 && lane_d == 0) {
-            tail_page_ids[ring_slot] = lp;
-        }
+    if (hkv == 0 && lane_d == 0) {
+        tail_page_ids[ring_slot] = lp;
     }
 }
 

@@ -640,9 +640,10 @@ inline size_t align256(size_t n) noexcept {
 // Section 4: Weight & State Structures
 // ============================================================================
 enum class KvMode : int {
-    FP16 = 0,
-    K8V8 = 1,
-    K4V4 = 2,
+    FP16   = 0,
+    K8V8   = 1,
+    K4V4   = 2,
+    DEFECT = 3,
 };
 
 enum class MixerKind : int {
@@ -1063,7 +1064,9 @@ public:
     {
         auto t_boot0 = std::chrono::steady_clock::now();
 
-        if (cfg_.k4v4_only_kv) {
+        if (cfg_.defect_kv) {
+            kv_mode_ = KvMode::DEFECT;
+        } else if (cfg_.k4v4_only_kv) {
             kv_mode_ = KvMode::K4V4;
         } else if (cfg_.k8v8_only_explicit_off) {
             kv_mode_ = KvMode::FP16;
@@ -1330,7 +1333,9 @@ public:
         info_.is_gpu_engine = true;
         info_.gpu_label     = gpu_name_;
         const char* dsa_tag = use_fp8_dsa_ ? "FP8-DSA" : "FP16-DSA";
-        info_.kv_label      = (kv_mode_ == KvMode::K8V8)
+        info_.kv_label      = (kv_mode_ == KvMode::DEFECT)
+                                ? (std::string("DEFECT-544 (2.13 BPE, 8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
+                            : (kv_mode_ == KvMode::K8V8)
                                 ? (std::string("K8V8-only (8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
                             : (kv_mode_ == KvMode::K4V4)
                                 ? (std::string("K4V4-only (8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
@@ -1367,7 +1372,7 @@ public:
             if (!ec) model_file_size = static_cast<uint64_t>(sz);
             disk_model_fp_ = DiskKvCache::make_model_fingerprint(
                 info_.model_id, info_.arch_family, model_file_size);
-            disk_kv_mode_ = std::string(kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16"))
+            disk_kv_mode_ = std::string(kv_mode_ == KvMode::DEFECT ? "defect" : (kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16")))
                           + (use_fp8_dsa_ ? "_fp8dsa" : "_fp16dsa")
                           + (drafter_enabled_ ? ("_df2_" + std::to_string(dflash_cfg_.n_layers) + "l") : "_nodf2");
             if (!cfg_.kv_cache_dir.empty()) {
@@ -1415,7 +1420,7 @@ public:
             "Drafter=%s | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(), n_layers_, n_gdp_layers_, n_qsa_layers_,
             n_moe_layers_, E_, top_k_, H_, V_, boot_ms_,
-            (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16")),
+            (kv_mode_ == KvMode::DEFECT ? "DEFECT-544" : (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16"))),
             dsa_tag, max_ctx_, prefill_chunk_,
             vmm_kv_active_ ? "ON" : (use_vmm_kv_ ? "FALLBACK" : "OFF"),
             static_cast<double>(vmm_res_b) / 1048576.0,
@@ -2204,9 +2209,10 @@ private:
             // Wave 2B Lever #4: When OPTC_VMM_KV=1, back per-layer QSA KV & DSA pools with lazy
             // VmmLazyKvArena (0 physical VRAM until committed on demand!); keep <2 MiB scale arrays
             // in runtime_arena_ to avoid 2 MiB VMM chunk rounding bloat.
-            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
-                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
-                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16)   ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8)   ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                       : (kv_mode_ == KvMode::DEFECT) ? (kv_slots * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                                      : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
             const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
             const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
                                                        : (kv_slots * idx_d_ * sizeof(__half));
@@ -2514,9 +2520,10 @@ private:
         vmm_kv_active_ = false;
         vmm_committed_slots_ = 0;
         if (use_vmm_kv_ && n_qsa_layers_ > 0) {
-            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16) ? (kv_slots * qsa_d_ * sizeof(__half))
-                                       : (kv_mode_ == KvMode::K8V8) ? (kv_slots * qsa_d_ * sizeof(int8_t))
-                                                                    : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
+            const size_t kv_data_bytes = (kv_mode_ == KvMode::FP16)   ? (kv_slots * qsa_d_ * sizeof(__half))
+                                       : (kv_mode_ == KvMode::K8V8)   ? (kv_slots * qsa_d_ * sizeof(int8_t))
+                                       : (kv_mode_ == KvMode::DEFECT) ? (kv_slots * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                                      : (kv_slots * (qsa_d_ / 2) * sizeof(uint8_t));
             const size_t kv_sc_bytes   = (kv_mode_ == KvMode::FP16) ? 0ULL : (kv_slots * sizeof(float));
             const size_t idx_data_bytes = use_fp8_dsa_ ? (kv_slots * idx_d_ * sizeof(uint8_t))
                                                        : (kv_slots * idx_d_ * sizeof(__half));
@@ -2587,8 +2594,9 @@ private:
                     kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                     kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                 } else {
-                    kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
-                    kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * (qsa_d_ / 2));
+                    const size_t u_bpt = (kv_mode_ == KvMode::DEFECT) ? static_cast<size_t>(qsa_d_ / 4) : static_cast<size_t>(qsa_d_ / 2);
+                    kv.K_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * u_bpt);
+                    kv.V_pages_u4 = runtime_arena_->alloc_typed<uint8_t>(kv_slots * u_bpt);
                     kv.K_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                     kv.V_scales   = runtime_arena_->alloc_typed<float>(kv_slots);
                 }
@@ -2859,9 +2867,10 @@ private:
         if (aligned_slots <= vmm_committed_slots_) return;
 
         const size_t n = static_cast<size_t>(aligned_slots);
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
-                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (n * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (n * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (n * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
                                               : (n * idx_d_ * sizeof(__half));
@@ -2934,9 +2943,10 @@ private:
             num_kv_pages_,
             (clamped + nemo_launch::kKvPageSize - 1) / nemo_launch::kKvPageSize);
         const size_t n = static_cast<size_t>(pages) * nemo_launch::kKvPageSize;
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (n * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (n * qsa_d_ * sizeof(int8_t))
-                                                           : (n * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (n * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (n * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (n * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (n * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (n * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_ ? (n * idx_d_ * sizeof(uint8_t))
                                               : (n * idx_d_ * sizeof(__half));
@@ -3621,6 +3631,11 @@ private:
                         d_qsa_k_, d_qsa_v_,
                         nullptr, nullptr, kv.K_pages_i8, kv.V_pages_i8, kv.K_scales, kv.V_scales,
                         d_page_table_, scatter_pos_ptr, T, stream);
+                } else if (kv_mode_ == KvMode::DEFECT) {
+                    nope_mqa_kv_scatter_defect(
+                        d_qsa_k_, d_qsa_v_,
+                        kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                        d_page_table_, scatter_pos_ptr, T, stream);
                 } else {
                     nope_mqa_kv_scatter_k4v4(
                         d_qsa_k_, d_qsa_v_,
@@ -3638,7 +3653,26 @@ private:
                 const int  mqa_dec_splits = (T <= 16)
                     ? kNopeMqaDecodeSplits
                     : std::max(8, std::min(64, 1024 / T));
-                if (kv_mode_ == KvMode::K4V4) {
+                if (kv_mode_ == KvMode::DEFECT) {
+                    if (is_tree_verify) {
+                        nope_mqa_decode_defect_tree_plan(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_tree_plan_, d_dsa_topk_, idx_budget_,
+                            d_qsa_dec_scratch_, d_qsa_o_,
+                            T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream);
+                    } else if (use_mqa_decode_path) {
+                        nope_mqa_decode_defect(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
+                            d_qsa_dec_scratch_, d_qsa_o_,
+                            T, qsa_hq_, mqa_dec_splits, attn_scale, stream);
+                    } else {
+                        nope_mqa_prefill_defect(
+                            d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
+                            d_page_table_, d_pos_ids_, d_dsa_topk_, idx_budget_,
+                            d_qsa_o_, T, qsa_hq_, attn_scale, stream);
+                    }
+                } else if (kv_mode_ == KvMode::K4V4) {
                     if (is_tree_verify) {
                         nope_mqa_decode_k4v4_tree_plan(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
@@ -4212,7 +4246,8 @@ private:
                 d_qsa_K_sc_ptrs_,  d_qsa_V_sc_ptrs_,
                 d_qsa_K_idx_fp8_ptrs_, d_qsa_K_idx_ue8_ptrs_, d_qsa_K_idx_f16_ptrs_,
                 d_page_table_, d_tree_win_path_, d_tree_n_commit_, d_tree_pre_anchor_pos_,
-                n_qsa_layers_, /*host_n_commit=*/0, /*host_anchor_pos=*/0, stream);
+                n_qsa_layers_, /*host_n_commit=*/0, /*host_anchor_pos=*/0, stream,
+                (kv_mode_ == KvMode::DEFECT) ? 64 : 128);
         }
     }
 
@@ -4889,9 +4924,10 @@ private:
         const size_t o_logits = reserve(static_cast<size_t>(V_) * sizeof(float));
         if (out_snap) out_snap->off_last_logits = o_logits;
 
-        const size_t kv_bytes = (kv_mode_ == KvMode::FP16) ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(__half))
-                              : (kv_mode_ == KvMode::K8V8) ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(int8_t))
-                                                           : (static_cast<size_t>(plen) * (qsa_d_ / 2) * sizeof(uint8_t));
+        const size_t kv_bytes = (kv_mode_ == KvMode::FP16)   ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(__half))
+                              : (kv_mode_ == KvMode::K8V8)   ? (static_cast<size_t>(plen) * qsa_d_ * sizeof(int8_t))
+                              : (kv_mode_ == KvMode::DEFECT) ? (static_cast<size_t>(plen) * (qsa_d_ / 4) * sizeof(uint8_t))
+                                                             : (static_cast<size_t>(plen) * (qsa_d_ / 2) * sizeof(uint8_t));
         const size_t sc_bytes  = (kv_mode_ == KvMode::FP16) ? 0ULL : (static_cast<size_t>(plen) * sizeof(float));
         const size_t idx_bytes = use_fp8_dsa_
             ? (static_cast<size_t>(plen) * idx_d_ * sizeof(uint8_t))
@@ -10704,6 +10740,10 @@ private:
             printf("[OPTC-SERVER] NemoChonk continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
         };
 
+        if (kv_mode_ == KvMode::DEFECT) {
+            disable_batching("DEFECT-544 KV mode (solo-only)");
+            return;
+        }
         if (!optc_nemo_batch_enabled()) {
             disable_batching("OPTC_NANO_BATCH=0 / OPTC_NO_BATCH=1");
             return;

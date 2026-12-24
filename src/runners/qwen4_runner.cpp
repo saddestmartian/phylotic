@@ -1541,6 +1541,8 @@ public:
         k8v8_only_kv                  = cfg_.k8v8_only_kv;
         k8v8_only_explicit_off        = cfg_.k8v8_only_explicit_off;
         k4v4_only_kv                  = cfg_.k4v4_only_kv;
+        defect_only_kv                = cfg_.defect_kv;
+        defect_kv_codebook_path       = cfg_.defect_kv_codebook_path;
         cold_kv_enabled               = cfg_.cold_kv_enabled;
         cold_kv_hot_blocks            = cfg_.cold_kv_hot_blocks;
         lsa_indexer_enabled           = cfg_.lsa_indexer_enabled;
@@ -1673,7 +1675,7 @@ public:
 
         if (max_ctx_override > 0) max_ctx = max_ctx_override;
         else if (shape.n_layers >= 40) max_ctx = 16384;
-        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv) {
+        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv && !defect_only_kv) {
             k8v8_only_kv = true;
             printf("[OPTC-SERVER] Auto-enabled --k8v8-only-kv for long max_ctx=%d (saves BF16 KV duplication)\n", max_ctx);
         }
@@ -1701,6 +1703,9 @@ public:
             if (!want_vmm_kv || eff_qsa_slots <= 0) return 0ULL;
             const size_t mp = static_cast<size_t>((max_ctx + 511) / 512);
             const size_t hkv = static_cast<size_t>(shape.qsa_kv_heads);
+            if (defect_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * 544ULL;
+            }
             if (k4v4_only_kv) {
                 return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1024ULL + 8ULL * sizeof(float));
             }
@@ -1721,8 +1726,11 @@ public:
                 // All QSA KV pages live in lazy VMM outside `rt.arena`; only weights, activations,
                 // GDN recurrent slab, and per-block indexer keys (`132 B/block/QSA-layer`) live in `rt.arena`.
                 const size_t idx_blks     = static_cast<size_t>((max_ctx + 3) / 4);
+                const bool expect_def_kidx = !defect_kidx_codebook_path.empty() ||
+                    (std::getenv("OPTC_DEFECT_KIDX_CODEBOOK") != nullptr && std::getenv("OPTC_DEFECT_KIDX_CODEBOOK")[0] != '\0');
+                const size_t idx_b_per_blk = expect_def_kidx ? 32ULL : (static_cast<size_t>(shape.idx_head_dim) + sizeof(float));
                 const size_t idx_kv_bytes = (eff_qsa_slots > 0 && shape.idx_head_dim > 0)
-                    ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * (static_cast<size_t>(shape.idx_head_dim) + sizeof(float)))
+                    ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * idx_b_per_blk)
                     : 0ULL;
                 const size_t lsa_extra    = (lsa_indexer_enabled && eff_qsa_slots > 0 && idx_blks > 8192)
                     ? (static_cast<size_t>(eff_qsa_slots) * idx_blks * 8ULL + (64ULL << 20))
@@ -1757,7 +1765,7 @@ public:
                 if (ab > eff_cap) ab = eff_cap;
             } else {
                 if (!applied_tight_vmm && shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
-                    size_t min_long_arena = (k4v4_only_kv && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    size_t min_long_arena = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
                     if (want_vmm_kv && qsa_vmm_offload_bytes > 0) {
                         const size_t floor_arena = 24576ULL << 20;
                         min_long_arena = (min_long_arena > qsa_vmm_offload_bytes + floor_arena)
@@ -1777,7 +1785,7 @@ public:
                     : 0ULL;
                 const bool dmtp_kv_capped   = (dmtp::dmtp_prefill_tail_window() > 0 || dmtp::dmtp_max_kv_env() > 0);
                 const size_t dmtp_extra     = !drafter_dmtp_path.empty() ? ((dmtp_kv_capped ? 1350ULL : 1600ULL) << 20) : 0ULL;
-                const size_t base_wddm      = (k4v4_only_kv && max_ctx >= 524288)
+                const size_t base_wddm      = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288)
                                                ? (1024ULL << 20)
                                                : ((!drafter_v3_path.empty() || !drafter_dmtp_path.empty() || max_ctx > 16384)
                                                   ? (1536ULL << 20) : (3584ULL << 20));
@@ -1837,6 +1845,9 @@ public:
             }
             if (!defect_kidx_codebook_path.empty()) {
                 engine->set_defect_kidx_codebook(defect_kidx_codebook_path);
+            }
+            if (!defect_kv_codebook_path.empty()) {
+                engine->set_defect_kv_codebook(defect_kv_codebook_path);
             }
             // Wave 8B Track-B Prefill CLI overrides (always keep lossless 40L+final 2T NVFP4-HC during decode T<=64!)
             if (prefill_skip_head_override >= 0) engine->use_prefill_skip_head = (prefill_skip_head_override != 0);
@@ -1909,13 +1920,18 @@ public:
             }
 #endif
 
-            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/!k4v4_only_kv, /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv);
+            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/(!k4v4_only_kv && !defect_only_kv), /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv, /*defect_only=*/defect_only_kv);
             engine->preopened_optc_reader = nullptr;
             printf("[OPTC-SERVER] VMM Lazy KV: %s (committed=%.1f MiB / reserved=%.1f MiB)\n",
                    engine->vmm_kv_active() ? "ON" : "OFF",
                    static_cast<double>(engine->vmm_kv_committed_bytes()) / (1024.0 * 1024.0),
                    static_cast<double>(engine->vmm_kv_reserved_bytes()) / (1024.0 * 1024.0));
-            disk_kv_mode_ = engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16");
+            disk_kv_mode_ = engine->defect_only_kv ? "defect" : (engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16"));
+            if (engine->defect_only_kv && engine->defect_kv_cb_hash != 0ULL) {
+                char hbuf[24];
+                std::snprintf(hbuf, sizeof(hbuf), "_dkm1_%08x", static_cast<uint32_t>(engine->defect_kv_cb_hash & 0xFFFFFFFFu));
+                disk_kv_mode_ += hbuf;
+            }
             if (engine->cold_kv_enabled) disk_kv_mode_ += "_cold";
             if (engine->use_defect_kidx_z2) disk_kv_mode_ += "_defect";
             if (!cfg_.kv_cache_dir.empty()) {
@@ -2224,10 +2240,10 @@ public:
                        dmtp_wait_ms, dmtp_bg_load_ms,
                        std::chrono::duration<double, std::milli>(t_dr2 - t_dg0).count());
 
-                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv) {
+                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv) {
                     max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
-                } else if (dmtp_tree_mode_enabled() && engine->k4v4_only_kv) {
-                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv (using flat verify)\n");
+                } else if (dmtp_tree_mode_enabled() && (engine->k4v4_only_kv || engine->defect_only_kv)) {
+                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv / --defect-kv (using flat verify)\n");
                 }
 
                 // Wave Y3 (Goal 1a): Install read-only target-tail `st_aux` speculative hook BEFORE verify graph capture!
@@ -2330,7 +2346,7 @@ public:
                         }
                     }
                 }
-                if (!engine->k4v4_only_kv) {
+                if (!engine->k4v4_only_kv && !engine->defect_only_kv) {
                     for (int tb = 4; tb <= max_tree_graph_T; tb += 4) {
                         if (eager_all_graphs || tb <= 16) {
                             engine->capture_tree_verify_graph(tb);
@@ -2607,7 +2623,7 @@ public:
         info_.vocab_size    = shape.vocab_size;
         info_.is_gpu_engine = true;
         info_.gpu_label     = std::string(prop_.name);
-        info_.kv_label      = k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless");
+        info_.kv_label      = defect_only_kv ? "DEFECT-544 (2.13 BPE)" : (k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"));
         info_.drafter_label = drafter_dmtp
             ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
             : (drafter_v3 ? "Arch B 1L AR" : (drafter ? "Stage3" : "Plain T=1"));
@@ -2774,7 +2790,7 @@ public:
         RunnerDiagnostics d;
         std::lock_guard<std::mutex> lk(eng_mu);
         if (!engine) return d;
-        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv);
+        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv || engine->defect_only_kv);
         // P2-3: Wait for any async prefix archive before inspecting host capacities
         engine->wait_prefix_archive_done();
         d.leaked_bf16_snapshot_bytes += engine->leaked_bf16_snapshot_bytes();
@@ -5471,7 +5487,7 @@ public:
                     adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
                     const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
                     const float tau_sam_ext   = dmtp_sam_tail_tau();
-                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv;
+                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv;
                     const int tree_size       = dmtp_tree_size();
                     const float tree_min_u    = dmtp_tree_min_uncert();
                     const auto& temp_ramp     = dmtp_draft_temp_ramp();
@@ -9560,6 +9576,7 @@ private:
         if (engine->loop_enabled()) { disable_batching("loop_adapter_enabled"); return; }
         if (engine->has_causal_ema_router()) { disable_batching("causal_ema_router_enabled"); return; }
         if (engine->use_defect_kidx_z2) { disable_batching("defect_kidx_z2_enabled"); return; }
+        if (engine->defect_only_kv) { disable_batching("defect_kv_enabled"); return; }
         if (slab_info_.base_ptr == nullptr || slab_info_.total_bytes == 0ULL) {
             disable_batching("solo_recurrent_slab_unavailable");
             return;
@@ -10079,6 +10096,8 @@ private:
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
+    bool defect_only_kv = false;
+    std::string defect_kv_codebook_path;
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;

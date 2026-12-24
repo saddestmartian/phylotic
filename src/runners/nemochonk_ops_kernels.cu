@@ -2049,6 +2049,57 @@ void nope_mqa_prefill_k4v4(
         T, Hq, scale, stream);
 }
 
+void nope_mqa_kv_scatter_defect(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_u2, uint8_t* V_pages_u2,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_kv_scatter_defect<__half>(
+        K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, T, stream);
+}
+
+void nope_mqa_decode_defect_tree_plan(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_decode_defect_tree_plan<DFlash2TreePlanDevice, __half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, d_plan, sparse_idx, topk, scratch, out,
+        T_cap, Hq, n_splits, scale, stream);
+}
+
+void nope_mqa_decode_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_decode_defect<__half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, sparse_idx, topk, scratch, out,
+        T, Hq, n_splits, scale, stream);
+}
+
+void nope_mqa_prefill_defect(
+    const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream
+) {
+    kernels::nemochonk::nope_mqa_prefill_defect<__half, __half>(
+        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+        page_table, pos_ids, sparse_idx, topk, out,
+        T, Hq, scale, stream);
+}
+
 void nope_mqa_decode_tree_plan(
     bool use_k8v8,
     const __half* Q,
@@ -2127,7 +2178,8 @@ void nope_mqa_compact_tree_kv_all_layers(
     __half* const* K_idx_pages_f16_ptrs,
     const int32_t* page_table,
     const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
-    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream
+    int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream,
+    int kv_u4_bytes
 ) {
     kernels::nemochonk::nope_mqa_compact_tree_kv_all_layers(
         K_pages_f16_ptrs, V_pages_f16_ptrs,
@@ -2136,7 +2188,7 @@ void nope_mqa_compact_tree_kv_all_layers(
         K_scales_ptrs, V_scales_ptrs,
         K_idx_pages_fp8_ptrs, K_idx_scales_ue8_ptrs, K_idx_pages_f16_ptrs,
         page_table, d_win_path, d_n_commit, d_anchor_pos,
-        n_qsa_layers, host_n_commit, host_anchor_pos, stream);
+        n_qsa_layers, host_n_commit, host_anchor_pos, stream, kv_u4_bytes);
 }
 
 void nemochonk_tree_verify_commit_and_clamp_plan(

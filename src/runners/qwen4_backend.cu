@@ -768,6 +768,8 @@ EngineProxy::EngineProxy(OptcEngine* r)
       use_short_ttft_z1(r->use_short_ttft_z1),
       k8v8_only_kv(r->k8v8_only_kv),
       k4v4_only_kv(r->k4v4_only_kv),
+      defect_only_kv(r->defect_only_kv),
+      defect_kv_cb_hash(r->defect_kv_cb_hash),
       use_lsa_indexer(r->use_lsa_indexer),
       cold_kv_enabled(r->cold_kv_enabled),
       cold_kv_hot_blocks(r->cold_kv_hot_blocks),
@@ -851,6 +853,7 @@ bool EngineProxy::has_causal_ema_router() const noexcept { return raw->has_causa
 bool EngineProxy::loop_enabled() const noexcept { return raw->loop_enabled(); }
 void EngineProxy::load_loop_adapter(const std::string& loop_dir, int depth) { raw->load_loop_adapter(loop_dir, depth); }
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
+void EngineProxy::set_defect_kv_codebook(const std::string& path) { raw->set_defect_kv_codebook(path); }
 void EngineProxy::wait_pending_commit_on(cudaStream_t target_st) { raw->wait_pending_commit_on(target_st); }
 void EngineProxy::record_commit_fork_on(cudaStream_t src_st) { raw->record_commit_fork_on(src_st); }
 void EngineProxy::note_kv_high_water(int end_pos) noexcept { raw->note_kv_high_water(end_pos); }
@@ -876,8 +879,8 @@ void EngineProxy::attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox
 }
 void EngineProxy::enable_ple_vram_cache(size_t cache_mb) { raw->enable_ple_vram_cache(cache_mb); }
 void EngineProxy::prefetch_anchor_ple_async(int32_t anchor_tok) { raw->prefetch_anchor_ple_async(anchor_tok); }
-void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only) {
-    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only);
+void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only, bool defect_only) {
+    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only, defect_only);
 }
 const __nv_bfloat16* EngineProxy::last_layer_dX() const noexcept { return raw->last_layer_dX(); }
 const __nv_bfloat16* EngineProxy::embed_weight_device() const noexcept { return raw->embed_weight_device(); }

@@ -643,6 +643,8 @@ struct EngineProxy {
     bool& use_short_ttft_z1;
     bool& k8v8_only_kv;
     bool& k4v4_only_kv;
+    bool& defect_only_kv;
+    uint64_t& defect_kv_cb_hash;
     bool& use_lsa_indexer;
     bool& cold_kv_enabled;
     int& cold_kv_hot_blocks;
@@ -680,6 +682,7 @@ struct EngineProxy {
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
     void set_defect_kidx_codebook(const std::string& path);
+    void set_defect_kv_codebook(const std::string& path);
     void wait_pending_commit_on(cudaStream_t target_st = nullptr);
     void record_commit_fork_on(cudaStream_t src_st = nullptr);
     void note_kv_high_water(int end_pos) noexcept;
@@ -697,7 +700,7 @@ struct EngineProxy {
     void attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox> store, size_t vram_cache_mb = 0, bool start_bg_warm = true);
     void enable_ple_vram_cache(size_t cache_mb);
     void prefetch_anchor_ple_async(int32_t anchor_tok);
-    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false);
+    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false);
     const __nv_bfloat16* last_layer_dX() const noexcept;
     const __nv_bfloat16* embed_weight_device() const noexcept;
     LmHeadInt6View lm_head_int6_view() const noexcept;
