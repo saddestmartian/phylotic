@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import shutil
 import statistics
@@ -42,6 +43,7 @@ class ModelPresetSpec:
     ctx_32gb: int
     ctx_1m: int
     ctx_24gb: int
+    ctx_2m: int = 0
     supports_sam: bool = True
     sam_max_k: int = 63
     drafter_label: str = "Tree-DFlash2"
@@ -84,10 +86,11 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         ctx_32gb=524288,
         ctx_1m=1064960,
         ctx_24gb=262144,
+        ctx_2m=2097152,
         supports_sam=True,
         sam_max_k=63,
         drafter_label="5L DMTP B=16",
-        extra_notes="512K K8V8 (32GB) / 1M K4V4 (--preset 1m) / 256K K4V4 (--24gb)",
+        extra_notes="512K K8V8 (32GB) / 1M K4V4 (--preset 1m) / 2.09M DEFECT (--preset 2m) / 256K K4V4 (--24gb)",
     ),
     "muse-glimmer": ModelPresetSpec(
         key="muse-glimmer",
@@ -112,10 +115,11 @@ MODEL_REGISTRY: dict[str, ModelPresetSpec] = {
         ctx_32gb=524288,
         ctx_1m=1048576,
         ctx_24gb=262144,
+        ctx_2m=1048576,
         supports_sam=True,
         sam_max_k=63,
         drafter_label="Tree-DFlash2",
-        extra_notes="SWA-BF16 + Global-K8V8 (32GB) / 1M NVFP4-g16 (23.67 GiB, fits 24GB)",
+        extra_notes="SWA-BF16 + Global-K8V8 (32GB) / 1M NVFP4-g16 (22.57 GiB, fits 24GB)",
     ),
     "mistral5-nano": ModelPresetSpec(
         key="mistral5-nano",
@@ -264,7 +268,7 @@ def resolve_local_artifacts(
         search_dirs = [model_parent] + search_dirs
 
     # 2. Drafter .jane
-    drafter_fname = var.drafter_file_1m if (tier == "1m" and var.drafter_file_1m) else var.drafter_file
+    drafter_fname = var.drafter_file_1m if (tier in ("1m", "2m") and var.drafter_file_1m) else var.drafter_file
     drafter_p = find_exact(drafter_fname)
     if drafter_p is None and var.drafter_file and drafter_fname != var.drafter_file:
         drafter_p = find_exact(var.drafter_file)
@@ -319,6 +323,8 @@ def find_binary(explicit: str = "") -> Path:
             return p
     repo_root = Path(__file__).resolve().parent.parent
     for cand in (
+        repo_root / "build" / "ninja-release" / "phylotic-server.exe",
+        repo_root / "build" / "ninja-release" / "phylotic-server",
         repo_root / "build" / "phylotic-server.exe",
         repo_root / "build" / "phylotic-server",
         repo_root / "build_e" / "Release" / "phylotic-server.exe",
@@ -453,6 +459,19 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         cmd += ["--loop-depth", str(loop_depth)]
     if args.loop_dir:
         cmd += ["--loop-dir", args.loop_dir]
+    if getattr(args, "loop_gate", False):
+        cmd += ["--loop-gate"]
+
+    if getattr(args, "max_slots", 0):
+        cmd += ["--max-slots", str(args.max_slots)]
+    if getattr(args, "kv_cache_dir", ""):
+        cmd += ["--kv-cache-dir", args.kv_cache_dir]
+    if getattr(args, "cold_kv", False):
+        cmd += ["--cold-kv"]
+    if getattr(args, "vocab_block", False):
+        cmd += ["--vocab-block"]
+    if getattr(args, "lsa_indexer", False):
+        cmd += ["--lsa-indexer"]
 
     if args.temperature is not None:
         cmd += ["--temperature", str(args.temperature)]
@@ -476,12 +495,24 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         sam_k = getattr(args, "sam_max_k", 0) or spec.sam_max_k
         cmd += ["--sam-max-k", str(sam_k)]
 
+    kv_mode = (getattr(args, "kv_mode", "") or "").strip().lower()
+    if kv_mode:
+        cmd += ["--kv-mode", kv_mode]
+
     if tier == "32gb":
         cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_32gb)]
     elif tier == "1m":
-        cmd += ["--k4v4-only-kv", "--max-ctx", str(args.max_ctx or spec.ctx_1m)]
+        if not kv_mode:
+            cmd += ["--nvfp4-kv" if spec.key == "muse-glimmer" else "--k4v4-only-kv"]
+        cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_1m)]
+    elif tier == "2m":
+        if not kv_mode:
+            cmd += ["--nvfp4-kv" if spec.key == "muse-glimmer" else "--defect-kv"]
+        cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_2m or spec.ctx_1m)]
     elif tier == "24gb":
-        cmd += ["--k4v4-only-kv", "--prefill-chunk", str(spec.prefill_chunk_24gb), "--max-ctx", str(args.max_ctx or spec.ctx_24gb)]
+        if not kv_mode:
+            cmd += ["--k4v4-only-kv"]
+        cmd += ["--prefill-chunk", str(spec.prefill_chunk_24gb), "--max-ctx", str(args.max_ctx or spec.ctx_24gb)]
 
     tok = args.tokenizer or resolved["tokenizer"]
     if tok:
@@ -620,12 +651,14 @@ def cmd_bench(args: argparse.Namespace) -> int:
     )
 
     tier_specs = []
-    if args.tier in ("64k", "full"):
+    if args.tier in ("64k", "full", "2m"):
         tier_specs.append(("64K", 185000, [(0.52, "PHYLOTIC-64K-7913")]))
-    if args.tier == "full":
+    if args.tier in ("full", "2m"):
         tier_specs.append(("256K", 760000, [(0.52, "PHYLOTIC-256K-3184")]))
         tier_specs.append(("512K", 1500000, [(0.52, "PHYLOTIC-512K-6027")]))
         tier_specs.append(("1M", 2920000, [(0.15, "PHYLOTIC-1M-1589"), (0.52, "PHYLOTIC-1M-4721"), (0.88, "PHYLOTIC-1M-9034")]))
+    if args.tier == "2m":
+        tier_specs.append(("2M", 5850000, [(0.15, "PHYLOTIC-2M-1942"), (0.52, "PHYLOTIC-2M-5817"), (0.88, "PHYLOTIC-2M-9306")]))
 
     for tname, chars, codes in tier_specs:
         q = (
@@ -652,6 +685,31 @@ def cmd_bench(args: argparse.Namespace) -> int:
             )
         except Exception as e:
             print(f"[Long {tname:4s}] Skipped/Error (ensure server --max-ctx covers {tname}): {e}", flush=True)
+
+    conc = int(getattr(args, "concurrency", 1) or 1)
+    if conc > 1:
+        t0_c = time.perf_counter()
+        def _worker(i: int) -> tuple[int, float]:
+            p = f"[Request {i}] " + prompts[i % len(prompts)]
+            tim, u, _ = _http_post_chat(url, p, min(args.max_tokens, 256), 0.0, 400 + i, think=False)
+            ntok = int(u.get("completion_tokens", tim.get("predicted_n", 0)) or 0)
+            return ntok, float(tim.get("prompt_ms", 0.0))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=conc) as pool:
+            outs = list(pool.map(_worker, range(conc)))
+        wall_s = max(1e-6, time.perf_counter() - t0_c)
+        tot_toks = sum(o[0] for o in outs)
+        agg_tps = tot_toks / wall_s
+        results["concurrency"] = {
+            "c": conc,
+            "total_tokens": tot_toks,
+            "wall_s": round(wall_s, 3),
+            "aggregate_e2e_tps": round(agg_tps, 1),
+            "max_ttft_ms": round(max(o[1] for o in outs), 1),
+        }
+        print(
+            f"[Batch c={conc:2d} Burst] agg={agg_tps:7.1f} tok/s ({tot_toks} tok in {wall_s:.2f}s) | max_ttft={results['concurrency']['max_ttft_ms']:.1f} ms",
+            flush=True,
+        )
 
     if args.out_json:
         Path(args.out_json).write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -723,6 +781,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--port", type=int, default=8099)
     p_run.add_argument("--loop", "--loop-depth", dest="loop_depth", type=int, choices=[0, 1, 2, 3], default=1, help="Forward passes: 1 (default single-pass; 0 alias), 2/3 w/ --loop-dir")
     p_run.add_argument("--loop-dir", default="", help="Optional path to LoopAdapter checkpoint directory (required for --loop-depth 2 or 3)")
+    p_run.add_argument("--loop-gate", action="store_true", help="Enable dynamic per-token Loop-2 entropy/routing gate (B5)")
+    p_run.add_argument("--kv-mode", choices=["bf16", "k8v8", "k4v4", "defect", "nvfp4"], default="", help="Explicit KV storage mode override")
+    p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV (Qwen4 K8V8)")
+    p_run.add_argument("--vocab-block", action="store_true", help="Enable lossless vocab-block-v1 embed_tokens compression")
+    p_run.add_argument("--lsa-indexer", action="store_true", help="Enable Ward-sealed LSA QSA indexer")
+    p_run.add_argument("--max-slots", type=int, default=0, help="Max concurrent continuous-batching slots (1..64)")
+    p_run.add_argument("--kv-cache-dir", default="", help="Persistent SHA-NI NVMe Disk KV cache directory")
     p_run.add_argument("--temperature", type=float, default=None, help="Provider default sampling temperature (default: 0.70)")
     p_run.add_argument("--top-p", type=float, default=None, help="Provider default top_p (default: 0.95)")
     p_run.add_argument("--top-k", type=int, default=None, help="Provider default top_k (default: 20)")
@@ -735,9 +800,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--open-ui", action="store_true", help="Open http://127.0.0.1:<port>/ in browser")
     p_run.set_defaults(func=cmd_run)
 
-    p_bench = sub.add_parser("bench", help="Run reproducible 1K-1M claims verification against a running Phylotic server")
+    p_bench = sub.add_parser("bench", help="Run reproducible 1K-2M claims & batching verification against a running Phylotic server")
     p_bench.add_argument("--url", default="http://127.0.0.1:8099", help="Running Phylotic server URL")
-    p_bench.add_argument("--tier", choices=["quick", "64k", "full"], default="quick", help="quick=1K+WarmTTFT, 64k=+64K, full=1K..1M")
+    p_bench.add_argument("--tier", choices=["quick", "64k", "full", "2m"], default="quick", help="quick=1K+WarmTTFT, 64k=+64K, full=1K..1M, 2m=1K..2M")
+    p_bench.add_argument("--concurrency", type=int, default=1, help="Optional concurrent batch burst size (e.g. 4 or 8) to measure aggregate E2E tok/s")
     p_bench.add_argument("--max-tokens", type=int, default=384)
     p_bench.add_argument("--out-json", default="", help="Optional path to save benchmark JSON")
     p_bench.set_defaults(func=cmd_bench)
