@@ -127,10 +127,34 @@ class TestPhaseECliPresets(unittest.TestCase):
             self.assertIn("--drafter", cmd_fn)
             self.assertIn("131072", cmd_fn)
 
+            # Verify --preset 2m, --kv-mode, --max-slots, --cold-kv, --loop-gate, and --kv-cache-dir
+            q4_dir = root / "qwen4"
+            q4_dir.mkdir()
+            (q4_dir / "qwen4-35b-a3b-mdd.jane").write_bytes(b"JANE")
+            (q4_dir / "qwen4-35b-a3b-mdd-ple-df11.bin").write_bytes(b"PLE")
+            (q4_dir / "qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane").write_bytes(b"JANE")
+            (q4_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+            a_2m = ap.parse_args(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--max-slots", "64", "--vocab-block", "--dry-run"])
+            cmd_2m, _, tier_2m = cli.build_run_command(a_2m, Path("phylotic-server"))
+            self.assertEqual(tier_2m, "2m")
+            self.assertIn("--defect-kv", cmd_2m)
+            self.assertIn("2097152", cmd_2m)
+            self.assertIn("--max-slots", cmd_2m)
+            self.assertIn("64", cmd_2m)
+            self.assertIn("--vocab-block", cmd_2m)
+
+            a_m1m = ap.parse_args(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--preset", "1m", "--kv-cache-dir", str(root), "--dry-run"])
+            cmd_m1m, _, _ = cli.build_run_command(a_m1m, Path("phylotic-server"))
+            self.assertIn("--nvfp4-kv", cmd_m1m)
+            self.assertIn("1048576", cmd_m1m)
+            self.assertIn("--kv-cache-dir", cmd_m1m)
+
             # Verify --dry-run CLI entrypoint returns 0 cleanly
             self.assertEqual(cli.main(["pull", "--list"]), 0)
             self.assertEqual(cli.main(["pull", "muse-glimmer", "--dir", str(root), "--dry-run"]), 0)
             self.assertEqual(cli.main(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--24gb", "--dry-run"]), 0)
+            self.assertEqual(cli.main(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--dry-run"]), 0)
 
 
 if __name__ == "__main__":

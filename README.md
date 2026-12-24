@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/phylotic_hero.jpg" alt="Phylotic v2 — Blackwell sm_120a Multi-Model Single-GPU CUDA Inference Engine" width="100%" />
+  <img src="docs/assets/phylotic_hero.jpg" alt="Phylotic v3 — Blackwell sm_120a Multi-Model Single-GPU CUDA Inference Engine" width="100%" />
 </p>
 
 <h1 align="center">Phylotic</h1>
@@ -12,34 +12,33 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <a href="#quick-start"><img src="https://img.shields.io/badge/CUDA-13.0%2B_sm__120a-76b900.svg" alt="CUDA 13.0+ sm_120a" /></a>
   <a href="#4-model-flagship-benchmarks"><img src="https://img.shields.io/badge/Speculative-Exact_TVD%3D0-34d399.svg" alt="Exact Speculative TVD=0" /></a>
-  <a href="#4-model-flagship-benchmarks"><img src="https://img.shields.io/badge/Models-4_Flagship_Runners-a78bfa.svg" alt="4 Flagship Runners" /></a>
+  <a href="#4-model-flagship-benchmarks"><img src="https://img.shields.io/badge/Context-Up_to_2.09M_GPU--Resident-a78bfa.svg" alt="Up to 2.09M Context" /></a>
   <a href="#live-localhost-telemetry-cockpit"><img src="https://img.shields.io/badge/Live_UI-Localhost_Cockpit-38bdf8.svg" alt="Live Localhost Cockpit" /></a>
 </p>
 
-Phylotic is a zero-dependency C++20/CUDA inference engine engineered for single-GPU NVIDIA Blackwell (**`RTX 5090 24–32 GB`** and **`RTX PRO 6000 96 GB`**). One unified static binary (`WS2_32.dll + KERNEL32.dll` only on Windows) serves **four flagship model families** (`30B` dense hybrid through `125B` MoE) with exact `TVD=0` speculative decoding (`5L DMTP B=16`, `Tree-DFlash2`, and `SAM K=63`), **`1M`-token GPU-resident context** (including **`23.67 GiB` `1M` via QAT `NVFP4-g16` KV** — fitting on a `24 GB` GPU), lazy CUDA VMM KV backing, persistent SHA-NI NVMe prefix caching, and an embedded real-time localhost telemetry cockpit.
+Phylotic is a zero-dependency C++20/CUDA inference engine engineered for single-GPU NVIDIA Blackwell (**`RTX 5090 24–32 GB`** and **`RTX PRO 6000 96 GB`**). One unified static binary (`WS2_32.dll + KERNEL32.dll` only on Windows) serves **four flagship model families** (`30B` dense hybrid through `125B` MoE) with exact `TVD=0` speculative decoding (`5L DMTP B=16`, `Tree-DFlash2`, and `SAM K=63`), continuous batching up to **`c=64`** with batched speculation (`c=2..8`), **`2.09M`-token GPU-resident context** via `DEFECT` Track 2 KV (and **`22.57 GiB` `1M` via QAT `NVFP4-g16` KV** — fitting on a `24 GB` GPU), CUDA-Graphed `DeepSelect` Cold-KV, lazy CUDA VMM KV backing, persistent SHA-NI NVMe prefix caching, and an embedded real-time localhost telemetry cockpit.
 
 > [!IMPORTANT]
-> **Exact Speculative Guarantee (`TVD=0`):** Every Phylotic speculative path — `5L DMTP B=16`, `Tree-DFlash2`, Online Bayesian speculation control, and `SAM K=63` Suffix Automaton — uses exact Leviathan rejection sampling. Output distributions are mathematically **`100%` identical (`TVD=0`)** to the loaded `.jane` target model.
+> **Exact Speculative Guarantee (`TVD=0`):** Every Phylotic speculative path — `5L DMTP B=16`, `Tree-DFlash2`, Online Bayesian speculation control, batched speculation (`c=2..8`), and `SAM K=63` Suffix Automaton — uses exact Leviathan rejection sampling. Output distributions are mathematically **`100%` identical (`TVD=0`)** to the loaded `.jane` target model.
 
 ---
 
 ## 4-Model Flagship Benchmarks
 
-All measurements below are **verified on `1× NVIDIA RTX 5090 (32 GB, sm_120a, Windows 11, CUDA 13.2)`**, single-stream (`c=1`), with `0 B` register spills and `0` `[R+UR]` SASS traps across all four runners.
+All measurements below are **verified on `1× NVIDIA RTX 5090 (32 GB, sm_120a, Windows 11, CUDA 13.2)`** with **`66/66`** inner CTests passing, `0 B` register spills, and `0` `[R+UR]` Blackwell SASS traps across all four runners.
 
-| Metric (`1× RTX 5090 32 GB`, `c=1`) | `Qwen4-35B-A3B-MDD` | `Muse-Glimmer-1.5-30B` | `Mistral 5 Nano 95B` | `Qwen 3.8 Flash-Next 125B` |
+| Metric (`1× RTX 5090 32 GB`) | `Qwen4-35B-A3B-MDD` | `Muse-Glimmer-1.5-30B` | `Mistral 5 Nano 95B` | `Qwen 3.8 Flash-Next 125B` |
 |---|---|---|---|---|
 | **Architecture & Quant** | `35B / A3B` `256E` MoE (`30 GDN / 10 QSA`), `NVFP4 + FP8 + DF11 PLE` | `30B` Dense Hybrid (`39 SWA / 13 Global NoPE`), native `NVFP4` (`14.60 GiB`) | `95B / A7B` `512E` Latent-MoE (`32 GDP / 8 Sparse MQA`), `EXL3 2.12 bpw` | `125B` `512E` MoE (`36 GDN / 12 QSA`), `EXL3 1.66 bpw` + `ng3` NVMe PLE |
-| **Uncached Spec Decode (`TVD=0`)** | **`1,058–1,213 t/s`** (`1,464` peak, `5L DMTP B=16`) | **`335–451 t/s`** (`840` peak, `Tree-DFlash2`) | **`550.1 t/s`** (`725.7` peak, `Tree-DFlash2 B=8`) | **`381.5 t/s`** prose (**`+8.8%`**) · **`407–529 t/s`** code (`Tree-DFlash2 B=8`) |
+| **Uncached Spec Decode (`c=1`, `TVD=0`)** | **`1,058–1,213 t/s`** (`1,464` peak); `644–851` agentic `1K–512K` (**`1,129`** max @ `512K`); **`652–824` @ `2.09M`** | **`431–543 t/s`** (`1,332` peak @ `1K`, **`475 t/s` @ `64K NVFP4`**); **`221–262` @ `1M`** | **`550.1 t/s`** (`725.7` peak); `404–539` agentic `1K–512K`; **`383–493` @ `1M`** | **`381.5 t/s`** prose · **`407–529 t/s`** code; `326–370` agentic (`467` max) |
 | **Code-Edit / Cached (`SAM K=63`)** | **`4,067 t/s`** | **`1,626–2,513 t/s`** | **`1,994–2,565 t/s`** | **`1,873–2,047 t/s`** |
-| **Plain `T=1` Decode** | **`416.6 t/s`** (`1K`) · `392.7` (`64K`) | **`99.7 t/s`** short · `93.6` (`64K`) | **`424.6 t/s`** short · `363–378` (`64K`) | **`209.2 t/s`** (RAM PLE) · `202.2` (`2 GiB` NVMe) |
-| **Cold Prefill (`pp/s`)** | **`65.7K`** (`64K`) · **`53.5K`** (`1M`) | **`15.68K`** (`4K`, **`+64%`** 2D TMA) · **`12.23K`** (`64K`, **`+52%`**) | **`17.2K`** (`4K`) · **`16.2K`** (`64K`) · `4.0K` (`1M`) | **`14.1K`** (`16K`) · **`14.3K`** (`64K`) |
-| **Short Cold TTFT (`<128` tok)** | **`20.7–23.9 ms`** | **`54.7 ms`** (`pn=148` chat header) | **`11.1 ms`** | **`20.5 ms`** (`pn=40`) |
-| **Warm Prefix TTFT** | **`2.7 ms`** Plain · **`4.35 ms`** DMTP (`64K`) | **`18.0 ms`** RAM · **`49.4 ms`** `nvfp4` · **`473.5 ms`** NVMe (`13.8×`) | **`4.6–9.6 ms`** (`16K`) · **`11.05 ms`** (`934K`) | **`0.46 ms`** short · **`15.9 ms`** (`16K`) |
-| **Max GPU Context & Needles** | **`1M` `K4V4 + Rolling FP16 Tail`** (`3/3` needles) · `512K K8V8` | **`1M NVFP4-g16`** (**`23.67 GiB` — fits 24 GB!**, `3/3` needles) | **`512K K8V8`** & **`1M K4V4`** (`3/3` needles) | **`256K` `K4V4 + Rolling FP16 Tail`** (`1.5 GiB` RAM / opt-in RAM PLE) |
-| **CUDA VMM Lazy KV Idle Savings** | **`-2.47 GiB`** (`256K`) | **`-7.41 GiB`** (`1M k8v8`) / **`-3.69 GiB`** (`1M nvfp4`) | **`-271 MiB`** (`64K`) | **`-1.62 GiB`** (`256K`) |
+| **Plain `T=1` / Dynamic Loop-2** | **`416.6 t/s`** (`1K`) · Dynamic Loop-2 **`410.1`** (`843.4` DMTP) | **`99.7 t/s`** short · `93.6` (`64K`) | **`424.6 t/s`** short · `363–378` (`64K`) | **`209.2 t/s`** (RAM PLE) · `202.2` (`2 GiB` NVMe) |
+| **Cold Prefill (`pp/s`)** | **`66.1K`** (`64K` & `128K`) · **`64.1K`** (`256K`) · **`61.0K`** (`512K`) · **`49.4–53.5K`** (`1M`) · **`36.1K`** (`2.09M`) | **`16.7K`** (`8K`, 2-term 2D TMA) · **`13.4K`** (`64K K8V8`) / **`12.1K`** (`NVFP4`) · `2.1K` (`1M`) | **`17.2K`** (`4K`) · **`14.7–16.2K`** (`64K`) · **`12.1K`** (`256K`) · **`5.4K`** (`1M`) | **`14.0–14.1K`** (`16K`) · **`14.0–14.3K`** (`64K`) · **`13.2K`** (`256K K4V4`) |
+| **Warm Prefix TTFT** | **`2.7–4.4 ms`** 2-turn · **`46.8–58.9 ms`** MT (`1K–128K`) · **`66.1 ms`** (`512K`) · **`156.4 ms`** (`2.09M`) | **`18.0 ms`** RAM · **`98.8 ms`** MT (`64K`) · **`473.5 ms`** NVMe (`13.8×`) | **`4.6–9.6 ms`** (`16K`) · **`101.6 ms`** (`256K`) · **`134.3 ms`** (`512K`) · **`210.9 ms`** (`1M` O(1)!) | **`0.46 ms`** short · **`64.9 ms`** MT (`64K`) · **`96.6 ms`** (`256K`, `100%` hit) |
+| **Max GPU Context & Needles** | **`2.09M` `DEFECT`** (`30.41 GiB`, **`11/11` needles PASS**) · `1M K4V4` · `512K K8V8` | **`1M NVFP4-g16`** (**`22.57 GiB` — fits 24 GB!**, **`9/9` needles PASS**) | **`512K K8V8`** & **`1M K4V4`** (`31.84 GiB`, **`9/9` needles PASS**) | **`256K` `K4V4 + Rolling FP16 Tail`** (`1.5 GiB` RAM, **`7/7` needles PASS**) |
+| **Peak Concurrency (`c=2..64`)** | **`3,439 E2E / 3,573 Steady`** (`c=64`, `25.65 GiB`; `c=2 733.5`, `c=8 1,889`) | **`6,253 Steady`** short / **`2,857`** `64K` (`c=64`, `19.60 GiB`; `c=8 891`) | **`2,808 E2E / 3,036 Steady`** (`c=16`, `29.39 GiB` 100% VRAM) | **`882 E2E`** (`c=64`) / **`898 Steady`** (`c=8`, `29.25 GiB`) |
 | **Local `154`-Item Quality** | **`131/154`** `K8V8` (`85.1%`) · **`129/154`** `K4V4+Tail` (`83.8%`) | **`128/154`** Stock (`83.1%`, GPQA `33/40`) · **`126/154`** Abliterated v2 (`81.8%`) | **`135/154`** (**`87.7%`**, LCB `11/12`, `0` cap) | **`127/154`** (`82.5%`, MMLU `35/42`) |
-| **Cold Boot (`0 → /health`)** | **`3.61 s`** Plain · `4.12 s` DMTP | **`1.53 s`** | **`4.42 s`** | **`4.77 s`** |
+| **Cold Boot (`0 → /health`)** | **`3.55–4.06 s`** | **`1.53–1.56 s`** | **`4.42–5.02 s`** | **`4.77–5.55 s`** |
 
 > [!NOTE]
 > **Precision & Provenance:** `Qwen4-35B-A3B-MDD` packages `NVFP4 + FP8` weights from `Qwen4-35B-A3B-Abliterated-v3` (Apache-2.0) alongside bit-exact lossless `DFloat11` Layer-1 PLE (`16.05 GiB` host RAM + `512 MiB` VRAM Zipf cache) and custom on-policy `5L DMTP B=16` drafters ([`saddestmartian/Qwen4-35B-A3B-MDD`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD) & [`saddestmartian/Qwen4-35B-A3B-MDD-DMTP`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP)). `Muse-Glimmer-1.5-30B` ([`Muse-Glimmer-1.5-30B-NVFP4-VAL`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL) & [`-Uncensored`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored)) uses native `NVFP4` weights with `Tree-DFlash2` and QAT-exact block-16 `NVFP4` global KV (`cos = 0.999999` vs FP32). `Mistral 5 Nano 95B` ([`Mistral-5-Nano-95B-EXL3-ENDER`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER) & [`-Uncensored`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored)) and `Qwen 3.8 Flash-Next 125B` ([`Qwen3.8-Flash-Next-125B-EXL3-BEAN`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN)) run native `EXL3` kernels with `Tree-DFlash2` and `SAM K=63`.
@@ -96,16 +95,21 @@ phylotic run --model-preset muse-glimmer --open-ui
 phylotic run --model-preset mistral5-nano --open-ui
 phylotic run --model-preset flash-next --open-ui
 
+# 2M GPU-resident DEFECT context on 1x RTX 5090 (30.41 GiB peak, 652-824 tok/s!)
+phylotic run --model-preset qwen4 --preset 2m --open-ui
+
 # 24 GB GPU / Laptop preset (auto-configures 4-bit KV + 4096 prefill chunk + 256K ctx)
 phylotic run --model-preset muse-glimmer --24gb --open-ui
 
-# Direct binary flags for QAT NVFP4-g16 1M KV (23.67 GiB peak) & persistent NVMe Disk KV Cache
-phylotic-server --model-preset muse-glimmer --kv-mode nvfp4 --max-ctx 1048576 --kv-cache-dir ./kv-cache
+# 1M QAT NVFP4-g16 KV (22.57 GiB peak, fits 24 GB!) + persistent NVMe Disk KV Cache
+phylotic run --model-preset muse-glimmer --kv-mode nvfp4 --max-ctx 1048576 --kv-cache-dir ./kv-cache
 
 # Reproduce headline claims in 1 command (watch the cockpit animate live)
-phylotic bench --tier quick    # 1K T=0/T=1 decode + Warm Prefix TTFT
-phylotic bench --tier 64k      # + 64K cold prefill, decode & needle check
-phylotic bench --tier full     # Full 1K -> 64K -> 256K -> 512K -> 1M suite
+phylotic bench --tier quick                 # 1K T=0/T=1 decode + Warm Prefix TTFT
+phylotic bench --tier 64k                   # + 64K cold prefill, decode & needle check
+phylotic bench --tier full                  # Full 1K -> 64K -> 256K -> 512K -> 1M suite
+phylotic bench --tier 2m                    # + 2.09M DEFECT context & needle verification
+phylotic bench --tier quick --concurrency 8 # + c=8 continuous batching aggregate throughput check
 ```
 
 ---
@@ -124,8 +128,8 @@ Every `phylotic-server` instance serves a **zero-dependency embedded real-time d
   <img src="docs/assets/promo/phylotic_agentic_splitscreen.gif" alt="Phylotic driving live autonomous coding harness at 70K-75K context on RTX 5090" width="100%" />
 </p>
 
-- **Live Model Switcher (`/v1/admin/switch-model`):** Hot-swap between cataloged models directly from the cockpit header with request draining, clean VRAM release, and automatic `--kv-cache-dir` flush/restore (`475.5 ms` `Muse → Qwen4 → Muse` `64K` restore at `99.97%` hit rate, `0.0 MiB` per-switch leak).
-- **Clear CTA (`/v1/telemetry/reset`), Run Fast Benchmark & Share Perf:** Reset rolling medians and sparklines in one click without unloading GPU weights, run the built-in ~10–15 s standardized benchmark (`Cold PP`, `Warm TTFT`, `T=0/T=1 Decode`, `SAM`), and export a branded **`1200×630` PNG performance card** directly from the browser.
+- **Live Model & KV-Mode Switcher (`/v1/admin/switch-model`):** Hot-swap between cataloged models and KV storage modes (`auto`, `k8v8`, `k4v4`, `nvfp4`, `defect`, `bf16`) directly from the cockpit header with request draining, clean VRAM release, and automatic `--kv-cache-dir` flush/restore (`475.5 ms` `Muse → Qwen4 → Muse` `64K` restore at `99.97%` hit rate, `0.0 MiB` per-switch leak).
+- **One-Click Claims, Batch Burst (`4×`), Fast Benchmark & Share Perf:** Reset rolling medians without unloading weights, test single-stream depth (`1K → 256K`), warm prefix TTFT (`2×`), `Batch Burst (4×)` continuous batching aggregate throughput, run the standardized ~10–15 s Fast Benchmark, and export a branded **`1200×630` PNG performance card**.
 - **Drop-In Agentic API Server:** Full native OpenAI (`/v1/chat/completions`, supporting both `max_tokens` and `max_completion_tokens`) and Anthropic (`/v1/messages`) streaming SSE + tool-calling (`tools` / `tool_calls` / `tool_use` / `tool_result`) compatibility for Claude Code, OpenCode, Cursor, Continue, and custom harnesses.
 
 *(More 1x real-time captures & annotated visuals in [`docs/assets/promo/`](docs/assets/promo): [`phylotic_40k_sam_burst.gif`](docs/assets/promo/phylotic_40k_sam_burst.gif), [`promo_01_telemetry_blueprint.png`](docs/assets/promo/promo_01_telemetry_blueprint.png), [`promo_02_social_launch_1953.png`](docs/assets/promo/promo_02_social_launch_1953.png), and [`promo_03_agentic_split_70k.png`](docs/assets/promo/promo_03_agentic_split_70k.png).)*
@@ -137,46 +141,53 @@ Every `phylotic-server` instance serves a **zero-dependency embedded real-time d
 <details>
 <summary><strong>1. Architecture & Blackwell Engineering Highlights</strong></summary>
 
-- **`.jane` Zero-Repack Container (`include/optc/container.hpp`):** 256-byte aligned single-mmap binary layout (`JANEv001`, backward-compatible with `OPTCv001`) with per-tensor 64-bit FNV-1a checksums and `1.53–4.77 s` cold NVMe boot.
-- **2D TMA 1-Term `W4A4` MLP Prefill:** Fused Blackwell `sm_120a` 2D TMA 1-term `NVFP4` MLP prefill + `pf_chunk=4096` delivers **`1,730.7 TFLOPS`** cold-L2 MLP (`2.36×` vs 2-term) and lifts `Muse-Glimmer-1.5-30B` live prefill to **`15.68K pp/s` (`+63.7%`)** at `4K` and **`12.23K pp/s` (`+51.9%`)** at `64K`.
-- **QAT-Exact Unit-Scale Block-16 `NVFP4` KV (`--kv-mode nvfp4` / `--nvfp4-kv`):** `72 B/head` (`3,744 B/tok`), zero Hadamard rotation, `cos = 0.999999` vs FP32 reference, enabling **`1M`-token `3/3` needle recall in `23.67 GiB` peak VRAM** on `Muse-Glimmer-1.5-30B` (fits a `24 GB` GPU!).
-- **Rolling FP16 KV Tail:** Keeps the hot decode tail in FP16 before flushing committed blocks into `K4V4`, closing the `114`-item quality gap (`98/114` exact tie with `K8V8`, `129/154` total) at `850.8 t/s` on `Qwen4-35B-A3B-MDD` and enabling `256K` on `Qwen 3.8 Flash-Next 125B`.
-- **Exact Speculation Stack (`TVD=0`):**
-  - `5L DMTP B=16` (`Qwen4`) & `Tree-DFlash2` (`Muse-Glimmer`, `Mistral 5 Nano`, `Flash-Next`) CUDA-graph drafters with `Commit || Draft` overlap.
-  - **Online Bayesian Speculation Controller (`OPTC_SPEC_BAYESIAN=1`):** Unlocks multi-round `SPEC_WHILE` chunks and lifts `Flash-Next` prose decode **`+8.8%`** (`350 → 381.5 t/s`, `-6.8% ms/r`) while preserving `SAM K=63` burst speed.
-  - **`SAM K=63` Suffix Automaton (`session_sam.hpp`):** Wired across all 4 models for **`1,626–4,067 t/s`** exact code-edit and structured repetition acceleration.
-- **CUDA VMM Lazy KV Backing (`OPTC_VMM_KV=1`):** Dynamic `cudaGetDriverEntryPointByVersion` virtual-address reservation with on-demand physical page backing (zero static `nvcuda.dll` import), saving up to **`-7.41 GiB`** idle VRAM on `1M` `Muse` `k8v8`, **`-3.69 GiB`** on `1M` `Muse` `nvfp4`, **`-2.47 GiB`** on `256K` `Qwen4`, and **`-1.62 GiB`** on `256K` `Flash-Next`.
-- **Persistent SHA-NI NVMe Disk KV Cache (`--kv-cache-dir`):** Runtime-CPUID **SHA-NI (`2,640 MB/s`, `6.5×` vs scalar)** checksummed disk snapshots with post-stream write-through restore `64K` (`385.55 MB`) prefixes in **`473.5 ms` (`13.8×` faster than cold)** across process restarts and live cockpit model hot-swaps (`99.97%` cache hit).
-- **Bit-Exact `PRMT` `E2M1`/`E4M3FN` Codecs (`kernels/nvfp4_codec.cuh`):** Verified **`0` bit mismatches** across all `256` `E2M1x2`, `65,536` `E4M3FNx2`, and `524,288` `E2M1x8` words on both Blackwell (`sm_120a`) and live Ampere (`RTX 3080 Ti`, `sm_86`), laying the portable codec foundation for `sm_86` / `sm_89` / `sm_121a`.
-- **Blackwell `sm_120a` Core Kernel Suite (`kernels/*.cuh`, `0 B` Spills):** `865 TOPS` FP8-E4M3 Prefill TC, `1,620 GB/s` 1-kernel pipelined `NVFP4` MoE, `1,630+ GB/s` persistent `BK=256 LDG.256` H64-INT6 LM-Head, Zero-KV-SMEM `K8V8`/`K4V4` Sparse Flash Attention, and unified 8-lane `LDG.256` GDN Spec-RO kernels.
+- **`.jane` Zero-Repack Container (`include/optc/container.hpp`):** 256-byte aligned single-mmap binary layout (`JANEv001`, backward-compatible with `OPTCv001`) with per-tensor 64-bit FNV-1a checksums and `1.53–5.55 s` cold NVMe boot.
+- **Continuous Batching (`c=2..64`), Elastic VRAM Pooling & Batched Speculation (`c=2..8`):** Dual-mode `BatchScheduler` (`0.0%` `c=1` regression, `0 MiB` idle batch VRAM, `0` leaked KV pages) with dynamic batched prefill budgeting and shared `dflash2_batch_drafter.cuh` delivers **`6,253 t/s`** (`Muse c=64`), **`3,573 t/s`** (`Qwen4 c=64`, `c=2 = 733.5`, `c=8 = 1,889`), **`3,036 t/s`** (`Nano c=16`), and **`898 t/s`** (`Flash-Next c=8`).
+- **`DEFECT` Track 2 Main QSA KV (`--preset 2m --kv-mode defect`, `544 B/blk`, `2.13 BPE`):** Unlocks **`2,089,689`-token (`2.09M`) GPU-resident context** on `1× RTX 5090 32 GB` (`30.41 GiB` peak VRAM, **`36,097 pp/s`** cold prefill, **`156.4 ms`** warm TTFT, **`651.5 mean / 824.1 max tok/s`**, needle PASS), paired with K4V4/DEFECT tree verification (`0 MiB` Tree-WY GDN).
+- **2D TMA `W4A4` & Native `mxf8f6f4` Prefill + FP8 HC & GDN Warp-Spec Fusion:** Fused Blackwell `sm_120a` 2D TMA prefill (`cuTensorMapEncodeTiled`), mixed `TM=16/32/64` `mxf8f6f4` MoE prefill + auto `16K` chunking, FP8 Hyper-Connections cross-kernel fusion (`hc_a4_fused.cuh`), and GDN Stage-2 warp specialization (`gdn_stage2_ws_a5.cuh`) lift `Qwen4` Cold PP to **`66.1K pp/s`** (`64K–128K`) / **`61.0K pp/s`** (`512K`) and `Muse` to **`16.7K pp/s`** (`8K`) / **`13.4K pp/s`** (`64K K8V8`).
+- **QAT-Exact Unit-Scale Block-16 `NVFP4` KV (`--kv-mode nvfp4`) + Overflow-Free `489.5 TF` FP16-TC Global NoPE:** `72 B/head` (`3,744 B/tok`), `cos = 0.999999` vs FP32, enabling **`1M`-token `9/9` needle recall in `22.57 GiB` peak VRAM** on `Muse-Glimmer-1.5-30B` (`475 t/s` @ `64K`, `221–262 t/s` @ `1M`, fits `24 GB` GPUs!).
+- **O(1) In-Place VRAM Prefix Checkpointing & CUDA-Graphed `DeepSelect` Cold-KV (`--cold-kv`):**
+  - On `Mistral 5 Nano 95B`, O(1) in-place VRAM GDP-only prefix checkpoints slash multi-turn warm TTFT at `256K` (`101.6 ms`, **`201×`**), `512K` (`134.3 ms`, **`386×`**), and `1M` (`210.9 ms`, **`821×`**).
+  - `DeepSelect` Cold-KV (`kernels/cold_kv_deepselect.cuh`) runs a 100% CUDA-Graph-capturable GPU CLOCK hot-cache over pinned UVA host RAM with capacity-bounded tree/linear sub-batching.
+- **Exact Speculation & Dynamic Depth Stack (`TVD=0`):**
+  - `5L DMTP B=16` (`Qwen4`) with **`O(1)` QSA-Guided Layer-4 Attention** (`43.1–43.8 µs` dead-flat `4K → 256K`, **`20.20×`** faster @ `256K`), `0 MiB` Tree-WY GDN, and `Tree-DFlash2` (`Muse`, `Nano`, `Flash-Next`).
+  - **Dynamic Per-Token Entropy/Routing Loop-2 Gate (`--loop-gate`):** Delivers Loop-2 refinement at **`91%` of Loop-1 speed** (`410.1 t/s` plain, `843.4 t/s` DMTP).
+  - **Online Bayesian Speculation Controller (`OPTC_SPEC_BAYESIAN=1`) & `SAM K=63` Suffix Automaton:** Wired across all 4 models for **`1,626–4,067 t/s`** exact code-edit acceleration.
+  - **Track B Research & Training Infrastructure:** `Hydra-EAGLE` (`Arch C`) 8×-batched LM-head kernels (`hydra_eagle_archc.cuh`), `32K` H64-INT6 + `R=512` `DynamicCopyHead` (`drafter_v3_ar.hpp`), dynamic `nvcuda.dll` CUDA 13.2 Green-Context SM partitioning (`green_context.hpp`), and Tier C Sticky-Router telemetry (`tier_c_codesign.hpp`).
+- **Lossless `vocab-block-v1` (`--vocab-block`), CUDA VMM Lazy KV (`OPTC_VMM_KV=1`) & SHA-NI NVMe Disk KV (`--kv-cache-dir`):** `~31%` lossless `embed_tokens` VRAM reduction (`0`-bit diff), up to **`-7.41 GiB`** VMM idle savings, and **`2,640 MB/s`** SHA-NI verified NVMe snapshots (`473.5 ms` `64K` cold-restart restore).
 
 </details>
 
 <details>
-<summary><strong>2. Hardware & VRAM Scaling Matrix (24 GB / 32 GB / 96 GB & Architecture Notes)</strong></summary>
+<summary><strong>2. Hardware & VRAM Scaling Matrix (24 GB / 32 GB / 96 GB & Full 1K → 2.09M Depth Table)</strong></summary>
 
 ### GPU Tier Scaling
 
 | GPU Tier | VRAM | Recommended Preset / Flags | Verified Context & Highlights | Status |
 |---|---:|---|---|---|
-| **RTX 5090 (`32 GB` Desktop)** | `32 GB` | `--preset 32gb` or `--preset 1m` | All 4 models verified: `1M` `Qwen4`/`Muse`/`Nano`, `256K` `Flash-Next` (`65.7K pp/s`, `1,464` peak, `4,067` SAM) | **Primary — Fully Verified** |
-| **RTX 5090 (`24 GB` Laptop)** | `24 GB` | `--24gb` or `--kv-mode nvfp4` | **`Muse-Glimmer 1M` in `23.67 GiB`** (`NVFP4-g16`, `3/3` needles) · **`Qwen4 256K` in `22.99 GiB`** (`K4V4`) | **VRAM Budget Verified** |
+| **RTX 5090 (`32 GB` Desktop)** | `32 GB` | `--preset 32gb`, `--preset 1m`, or `--preset 2m` | All 4 models verified: **`2.09M` `Qwen4`**, `1M` `Muse`/`Nano`, `256K` `Flash-Next` (`66.1K pp/s`, `1,464` peak, `4,067` SAM, `c=64` batching) | **Primary — Fully Verified** |
+| **RTX 5090 (`24 GB` Laptop)** | `24 GB` | `--24gb` or `--kv-mode nvfp4` | **`Muse-Glimmer 1M` in `22.57 GiB`** (`NVFP4-g16`, `9/9` needles) · **`Qwen4 256K` in `22.99 GiB`** (`K4V4`) | **VRAM Budget Verified** |
 | **RTX PRO 6000 Blackwell** | `96 GB` | `--max-ctx 1064960` (`K8V8` lossless) | Full `1M+` lossless `K8V8` across all models + optional VRAM-resident PLE | **Supported (`sm_120a`)** — same binary |
 | **Blackwell GB10 (`sm_121a`)** | Unified | Portable `PRMT` NVFP4/FP8 codec path | Bit-exact `nvfp4_codec.cuh` ready | **Codec Ready** |
-| **Ada (`sm_89`) / Ampere (`sm_86`)** | `12–24 GB` | Portable `PRMT` codec verified on `RTX 3080 Ti` (`sm_86`) | `0` bit mismatches across all `E2M1`/`E4M3FN` words; full `sm_86`/`sm_89` GEMM/attention runner port on roadmap | **Codec Verified · Runner Roadmap** |
+| **Ada (`sm_89`) / Ampere (`sm_86`)** | `12–24 GB` | Portable `PRMT` codec verified on `RTX 3080 Ti` (`sm_86`) | `0` bit mismatches across all `E2M1`/`E4M3FN` words; full `sm_86`/`sm_89` runner port on roadmap | **Codec Verified · Runner Roadmap** |
 
-**Recommended host RAM:** `32 GB` minimum for `Qwen4-35B-A3B-MDD` (`16.05 GiB` mmap'd lossless `DFloat11` PLE); `Qwen 3.8 Flash-Next 125B` streams `ng3` PLE directly from NVMe in **`1.5 GiB` RAM** (with opt-in RAM PLE for `209.2 t/s` plain decode).
+**Recommended host RAM:** `32 GB` minimum for `Qwen4-35B-A3B-MDD` (`16.05 GiB` mmap'd lossless `DFloat11` PLE, or `<128 MB` with `--ple-low-ram`); `Qwen 3.8 Flash-Next 125B` streams `ng3` PLE directly from NVMe in **`1.5 GiB` RAM**.
 
-### `Qwen4-35B-A3B-MDD` Full `1K → 1M` Depth Scaling (`1× RTX 5090 32 GB`, `Loop-1`)
+### `Qwen4-35B-A3B-MDD` Full `1K → 2.09M` Multi-Turn Agentic Depth Scaling (`1× RTX 5090 32 GB`, `c=1`)
 
-| Context Depth | KV Mode | Cold Prefill (`pp/s`) | Cold TTFT | Warm TTFT | Decode (`tok/s`) | Round Time | Needles |
-|---:|---|---:|---:|---:|---:|---:|:---:|
-| **Short (`<128`t)** | `K8V8` | — | **`20.7–27.3 ms`** | **`4.34–4.47 ms`** | **`954–988` mean / `1,464.4` peak** | **`4.38–4.46 ms/r`** | — |
-| **`1K`** (`1,018`t) | `K8V8` | **`25,183`** | **`40.4 ms`** | **`4.44 ms`** | **`1,057.9` cold / `1,212.6` warm** | **`4.65 ms/r`** | **PASS** |
-| **`64K`** (`64,900`t) | `K8V8` | **`63,621–65,700`** | **`1.020 s`** | **`4.35 ms`** | **`816.4` cold / `813.6` warm** | **`4.75 ms/r`** | **PASS** |
-| **`256K`** (`260,449`t) | `K8V8` | **`61,833`** | **`4.212 s`** | **`5.07 ms`** | **`917.5` cold / `747.7` warm** | **`4.98 ms/r`** | **PASS** |
-| **`512K`** (`509,714`t) | `K8V8` | **`58,639`** | **`8.693 s`** | **`5.93 ms`** | **`674.2`** (`v1prefix`) / **`659.9`** (`joint`) | **`4.75–4.85 ms/r`** | **3 / 3 PASS** |
-| **`1M`** (`1,020,229`t) | **`K4V4 + Tail`** | **`53,165–53,504`** | **`19.07–19.19 s`** | **`6.70–7.29 ms`** | **`733.3` cold / `751.2` warm** | **`4.76–4.99 ms/r`** | **3 / 3 PASS** |
+| Context Depth | KV Mode | Cold Prefill (`pp/s`) | Cold TTFT | Warm Multi-Turn TTFT | Decode Mean / Max (`tok/s`) | Round Time | Needle | Peak VRAM |
+|---:|---|---:|---:|---:|---:|---:|:---:|---:|
+| **`1K`** (`1,043`t) | `K8V8` | `21,291` | `50.3 ms` | **`58.9 ms`** | **`817.3 / 845.9`** (`1,464` peak burst) | `4.74 ms/r` | **PASS** | `25.73 GiB` |
+| **`8K`** (`8,440`t) | `K8V8` | `50,035` | `169.9 ms` | **`46.8 ms`** | `716.8 / 896.1` | `4.74 ms/r` | **PASS** | `24.73 GiB` |
+| **`16K`** (`16,795`t) | `K8V8` | `60,193` | `301.7 ms` | **`48.2 ms`** | `693.0 / 835.4` | `4.75 ms/r` | **PASS** | `24.81 GiB` |
+| **`32K`** (`33,716`t) | `K8V8` | `64,701` | `541.1 ms` | **`51.1 ms`** | **`831.9 / 1,038.0`** | `4.87 ms/r` | **PASS** | `24.97 GiB` |
+| **`64K`** (`67,622`t) | `K8V8` | **`66,139`** | `1.046 s` | **`47.7 ms`** (`4.35 ms` 2-turn) | `768.7 / 931.3` | `4.76 ms/r` | **PASS** | `25.30 GiB` |
+| **`128K`** (`136,168`t) | `K8V8` | **`66,146`** | `2.064 s` | **`50.1 ms`** | `734.6 / 939.7` | `4.88 ms/r` | **PASS** | `25.96 GiB` |
+| **`256K`** (`273,402`t) | `K8V8` | **`64,075`** | `4.281 s` | **`53.7 ms`** | `643.5 / 764.2` | `4.91 ms/r` | **PASS** | `27.29 GiB` |
+| **`512K`** (`498,761`t) | `K8V8` | **`61,041`** | `8.216 s` | **`66.1 ms`** | **`851.0 / 1,128.9`** | `4.93 ms/r` | **PASS** | `30.54 GiB` |
+| **`1M`** (`1,001,923`t) | `K4V4 + Tail` | **`49,389`** | `20.317 s` | **`96.7 ms`** | `600.8 / 758.9` | `5.10 ms/r` | **PASS** | `29.72 GiB` |
+| **`1M`** (`1,075,923`t) | `DEFECT` | `45,530` | `23.665 s` | **`86.7 ms`** | `569.4 / 766.2` | `5.52 ms/r` | **PASS** | `27.84 GiB` |
+| **`2.09M`** (`2,089,689`t) | **`DEFECT`** | **`36,097`** | `57.955 s` | **`156.4 ms`** | **`651.5 / 824.1`** | `5.81 ms/r` | **PASS** | **`30.41 GiB`** |
 
 </details>
 
@@ -197,8 +208,8 @@ powershell -ExecutionPolicy Bypass -File scripts\dev_build.ps1 -Preset ninja-mus
 # Linux / Cross-Platform CMake Presets
 cmake --preset ninja-release
 cmake --build --preset ninja-release
-ctest --preset inner    # Fast inner-loop contracts + PTXAS/SASS gates
-ctest --preset outer    # Full 64/64 CTest suite including GPU smoke tests
+ctest --preset inner    # Fast inner-loop contracts + PTXAS/SASS gates (66/66 PASS)
+ctest --preset outer    # Full CTest suite including GPU smoke & parity tests
 ```
 
 ### Paired Benchmarking & Hard Engineering Gates
@@ -208,7 +219,7 @@ ctest --preset outer    # Full 64/64 CTest suite including GPU smoke tests
   - **`0`** `(LDG|STG|LDGSTS) [R+UR]` Blackwell SASS address-mode traps
   - Dynamic shared-memory audit within `sm_120a` limits
 - **Zero-Dependency Windows Static Binary:** Built with `/MT`; `dumpbin /dependents` verified **`WS2_32.dll` + `KERNEL32.dll` ONLY** (zero `nvcuda.dll`, `ADVAPI32.dll`, or MSVC runtime DLLs).
-- **Test Suite:** **`64/64` CTest PASS** across core CPU contracts, KV/codec unit tests, Phase E CLI/cockpit tests, PTXAS/SASS gates, and live mini-GPU smokes.
+- **Test Suite:** **`66/66` inner CTest PASS** across core CPU contracts, Track A & Track B CUDA unit/parity tests, Phase E CLI/cockpit tests, `4/4` PTXAS/SASS gates, and live mini-GPU smokes.
 
 </details>
 
@@ -220,27 +231,28 @@ ctest --preset outer    # Full 64/64 CTest suite including GPU smoke tests
 ```bash
 # Auto-discover model + drafter + PLE + tokenizer by preset
 phylotic-server --model-preset qwen4 --models-dir /path/to/models --preset 32gb --port 8099
+phylotic-server --model-preset qwen4 --models-dir /path/to/models --preset 2m --port 8099
 phylotic-server --model-preset muse-glimmer --models-dir /path/to/models --kv-mode nvfp4 --max-ctx 1048576 --kv-cache-dir ./kv-cache
 phylotic-server --model-preset mistral5-nano --models-dir /path/to/models --port 8099
 phylotic-server --model-preset flash-next --models-dir /path/to/models --port 8099
 
-# Explicit paths (Qwen4 1M K4V4 + Rolling FP16 Tail)
+# Explicit paths (Qwen4 2.09M DEFECT Track 2 KV)
 phylotic-server \
   --model qwen4-35b-a3b-mdd.jane \
   --ple-df11 qwen4-35b-a3b-mdd-ple-df11.bin \
   --drafter qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane \
-  --loop-depth 1 --k4v4-only-kv --max-ctx 1064960 --port 8099
+  --preset 2m --kv-mode defect --port 8099
 ```
 
 ### Model-Specific Notes & Hugging Face Repositories
-- **`Qwen4-35B-A3B-MDD`** ([`saddestmartian/Qwen4-35B-A3B-MDD`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD) + [`-DMTP`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP)): Supports `--preset 32gb` (`512K K8V8`), `--preset 1m` (`1M K4V4 + Rolling FP16 Tail`), `--24gb` (`256K` in `22.99 GiB`), optional `--loop-depth 2|3 --loop-dir <adapter_dir>`, and opt-in `--defect-kidx-codebook <file.bin>` (`2.0 BPE`, `-254 MiB` VRAM @ `1M`). See [`huggingface/Qwen4-35B-A3B-MDD/README.md`](huggingface/Qwen4-35B-A3B-MDD/README.md).
-- **`Muse-Glimmer-1.5-30B`** ([`saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL) / [`-Uncensored`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored)): Native `NVFP4` weights (`14.60 GiB`); supports `--kv-mode bf16|k8v8|k4v4|nvfp4` (`--nvfp4-kv` fits `1M` in `23.67 GiB`), `2D TMA` 1-term W4A4 prefill, `Tree-DFlash2`, `SAM K=63`, `--kv-cache-dir` NVMe persistence, and `default` / `uncensored` CLI variants.
-- **`Mistral 5 Nano 95B`** ([`saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER) / [`-Uncensored`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored)): `EXL3 mul1 2.12 bpw` Latent-MoE (`default`) and H2-trunk (`uncensored` / `h2-uncensored`) with `Tree-DFlash2 B=8`, `SAM K=63`, and `512K K8V8` & `1M K4V4` (`3/3` needles).
-- **`Qwen 3.8 Flash-Next 125B`** ([`saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN)): `EXL3 mul1 1.66 bpw` with streaming `ng3` NVMe PLE (`--ple-file`, `1.5 GiB` RAM footprint; opt-in RAM PLE for max plain decode), `Tree-DFlash2 B=8`, `SAM K=63`, and `256K K4V4 + Rolling FP16 Tail`.
+- **`Qwen4-35B-A3B-MDD`** ([`saddestmartian/Qwen4-35B-A3B-MDD`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD) + [`-DMTP`](https://huggingface.co/saddestmartian/Qwen4-35B-A3B-MDD-DMTP)): Supports `--preset 32gb` (`512K K8V8`), `--preset 1m` (`1M K4V4 + Rolling FP16 Tail`), **`--preset 2m`** (`2.09M DEFECT` in `30.41 GiB`), `--24gb` (`256K` in `22.99 GiB`), `--cold-kv` (`DeepSelect` CUDA-Graphed Cold-KV), `--vocab-block`, `--lsa-indexer`, and `--loop-depth 2 --loop-dir <dir> --loop-gate`. See [`huggingface/Qwen4-35B-A3B-MDD/README.md`](huggingface/Qwen4-35B-A3B-MDD/README.md).
+- **`Muse-Glimmer-1.5-30B`** ([`saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL) / [`-Uncensored`](https://huggingface.co/saddestmartian/Muse-Glimmer-1.5-30B-NVFP4-VAL-Uncensored)): Native `NVFP4` weights (`14.60 GiB`); supports `--kv-mode bf16|k8v8|k4v4|nvfp4` (`--nvfp4-kv` fits `1M` in `22.57 GiB`), 2-term `2D TMA` prefill, overflow-free `489.5 TF` FP16-TC global NoPE, `Tree-DFlash2`, `SAM K=63`, `c=64` batching (`6,253 t/s`), and `--kv-cache-dir` NVMe persistence.
+- **`Mistral 5 Nano 95B`** ([`saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER) / [`-Uncensored`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER-Uncensored)): `EXL3 mul1 2.12 bpw` Latent-MoE (`default`) and H2-trunk (`uncensored` / `h2-uncensored`) with `Tree-DFlash2 B=8`, `SAM K=63`, O(1) in-place `256K–1M` prefix checkpoints (`101.6–210.9 ms`), `c=16` `3,036 t/s` Steady concurrency, and `512K K8V8` / `1M K4V4` (`9/9` needles).
+- **`Qwen 3.8 Flash-Next 125B`** ([`saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN`](https://huggingface.co/saddestmartian/Qwen3.8-Flash-Next-125B-EXL3-BEAN)): `EXL3 mul1 1.66 bpw` with streaming `ng3` NVMe PLE (`--ple-file`, `1.5 GiB` RAM footprint; opt-in RAM PLE for max plain decode), `Tree-DFlash2 B=8`, `SAM K=63`, `c=8` `898 t/s` Steady concurrency, and `256K K4V4 + Rolling FP16 Tail` (`7/7` needles).
 
 ### Key CLI Flags & Sampling Defaults
 - **Provider Sampling Defaults (overridable per request or CLI):** `T=0.70`, `top_p=0.95`, `top_k=20`, `presence_penalty=0.0`, `frequency_penalty=0.0`, `repetition_penalty=1.0`, `max_tokens`/`max_completion_tokens=8192`.
-- **KV & Speculation Controls:** `--kv-mode <bf16|k8v8|k4v4|defect|nvfp4>`, `--preset <32gb|1m|2m|24gb>`, `--defect-kv`, `--defect-kv-codebook <path>`, `--nvfp4-kv`, `--k8v8-only-kv`, `--k4v4-only-kv`, `--cold-kv`, `--vocab-block`, `--lsa-indexer`, `--ple-low-ram`, `--ple-cache-mb <MiB>`, `--kv-cache-dir <dir>`, `--kv-cache-max-gb <GB>`, `--sam` / `--no-sam`, `--sam-max-k <K>`, `OPTC_VMM_KV=1|0`, `OPTC_SPEC_BAYESIAN=1|0`.
+- **KV, Batching & Speculation Controls:** `--kv-mode <bf16|k8v8|k4v4|defect|nvfp4>`, `--preset <32gb|1m|2m|24gb>`, `--max-slots <1..64>`, `--defect-kv`, `--defect-kv-codebook <path>`, `--nvfp4-kv`, `--k8v8-only-kv`, `--k4v4-only-kv`, `--cold-kv`, `--vocab-block`, `--lsa-indexer`, `--loop-gate`, `--ple-low-ram`, `--ple-cache-mb <MiB>`, `--kv-cache-dir <dir>`, `--kv-cache-max-gb <GB>`, `--sam` / `--no-sam`, `--sam-max-k <K>`, `OPTC_VMM_KV=1|0`, `OPTC_SPEC_BAYESIAN=1|0`.
 
 ### Converting Models to `.jane` Format
 ```bash

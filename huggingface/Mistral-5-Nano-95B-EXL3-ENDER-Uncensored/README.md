@@ -16,7 +16,7 @@ tags:
 
 # Mistral-5-Nano-95B-EXL3-ENDER-Uncensored (`.jane` Package for Phylotic)
 
-**`Mistral-5-Nano-95B-EXL3-ENDER-Uncensored`** is the higher-precision **H2-trunk** (`5.0/6.0 bpw` dense/attention trunk + `2.0/2.5 bpw` routed experts) zero-repack Blackwell (`sm_120a`) `.jane` runtime bundle for **[Phylotic](https://github.com/saddestmartian/phylotic)** — paired with the `5L` NVFP4 **`Tree-DFlash2 B=8`** exact speculative drafter (`TVD=0`), **`SAM K=63`** code-edit acceleration, and **`512K K8V8` / `1M K4V4`** GPU-resident context.
+**`Mistral-5-Nano-95B-EXL3-ENDER-Uncensored`** is the higher-precision **H2-trunk** (`5.0/6.0 bpw` dense/attention trunk + `2.0/2.5 bpw` routed experts) zero-repack Blackwell (`sm_120a`) `.jane` runtime bundle for **[Phylotic](https://github.com/saddestmartian/phylotic)** — paired with the `5L` NVFP4 **`Tree-DFlash2 B=8`** exact speculative drafter (`TVD=0`), **`SAM K=63`** code-edit acceleration, **O(1) in-place VRAM prefix checkpoints (`256K–1M`)**, continuous batching (`c=2..64`), and **`512K K8V8` / `1M K4V4`** GPU-resident context.
 
 > **License & Attribution (`2026 - Mistral`):** Distributed under the **Mistral 5 Ecosystem Open-Weight License** (see verbatim [`LICENSE.md`](LICENSE.md) included in this repository). Derived from **`mistralai/NemoChonk-Nano-95B-A7B-Preview`** via `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored` with EXL3 `mul1` H2-trunk quantization. Use is subject to the license terms including Model-as-a-Service and commercial revenue clauses.
 
@@ -44,10 +44,10 @@ phylotic run --model-preset mistral5-nano --variant uncensored --open-ui
 | `tokenizer.json` | `0.021 GiB` (`22,176,222 B`) | Hugging Face tokenizer |
 | `LICENSE.md` | `3.0 KB` | Verbatim Mistral 5 Ecosystem Open-Weight License (`2026 - Mistral`) |
 
-## Verified Engine Characteristics (`1× RTX 5090 32 GB`, `sm_120a`, `c=1`)
+## Verified Engine Characteristics (`1× RTX 5090 32 GB`, `sm_120a`, Phylotic v3)
 
-- **Uncached Exact Speculative Decode (`TVD=0`):** **`550.1 t/s`** mean, **`725.7 t/s`** peak (`Tree-DFlash2 B=8`) | **`1,994–2,565 t/s`** code-edit (`SAM K=63`) | **`424.6 t/s`** plain `T=1`
-- **Cold Prefill:** **`17.2K pp/s`** (`4K`) | **`16.9K pp/s`** (`16K`) | **`16.2K pp/s`** (`64K`) | **`4.0K pp/s`** (`1M`)
-- **TTFT:** **`11.1 ms`** short cold (`<128` tok) | **`4.6–9.6 ms`** warm (`16K`) | **`11.05 ms`** warm (`934K` 2-turn)
-- **Context, Needles & Boot:** **`512K K8V8`** & **`1M K4V4`** (`3/3` needles PASS) | CUDA VMM `-271 MiB` (`64K` idle) | **`4.42 s`** cold boot
+- **Uncached Exact Speculative Decode (`c=1`, `TVD=0`):** **`550.1 t/s`** mean (`494.1` H2), **`725.7 t/s`** peak (`Tree-DFlash2 B=8`) | **`1,994–2,565 t/s`** code-edit (`SAM K=63`) | **`424.6 t/s`** plain `T=1`
+- **Cold Prefill:** **`17.2K pp/s`** (`4K`) | **`14.7–16.2K pp/s`** (`64K`) | **`12.1K pp/s`** (`256K`) | **`5.45K pp/s`** (`1M`)
+- **O(1) In-Place Warm Prefix TTFT:** **`11.1 ms`** short cold | Multi-turn warm: **`101.6 ms`** (`256K`), **`134.3 ms`** (`512K`), **`210.9 ms`** (`1M`)
+- **Context, Concurrency & Boot:** **`512K K8V8`** & **`1M K4V4`** (**`9/9` needles PASS `1K → 1M`**) | **`c=16 = 2,808.2 E2E / 3,036.3 Steady`** | **`4.42–5.02 s`** cold boot
 - **Reference Quality (`154`-item ledger):** The sibling `2.12 bpw` pack ([`Mistral-5-Nano-95B-EXL3-ENDER`](https://huggingface.co/saddestmartian/Mistral-5-Nano-95B-EXL3-ENDER), `K8V8`, `68K`, `T=0.6`) scored **`135/154` (`87.7%`, `0` capped)** — MMLU-Pro `32/42`, GPQA `34/40`, IFEval `58/60`, LCB v6 `11/12` (`101/114`, `419.3 t/s` decode); a dedicated `154`-item run on this higher-precision H2-trunk variant is tracked separately.

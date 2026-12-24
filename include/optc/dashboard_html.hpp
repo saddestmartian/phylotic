@@ -340,6 +340,14 @@ static constexpr const char* kPhyloticDashboardHtmlPart1 = R"PHYLOTIC_P1(<body>
       <div class="model-ctrl">
         <span class="ctrl-lbl">Model</span>
         <select id="modelSelect" class="model-select" onchange="onModelSelectChange()" title="Select a local .jane model from --models-dir"></select>
+        <select id="kvModeSelect" class="model-select" style="max-width:110px;" onchange="onModelSelectChange()" title="Optional KV mode override on model switch">
+          <option value="">KV: auto</option>
+          <option value="k8v8">k8v8</option>
+          <option value="k4v4">k4v4</option>
+          <option value="nvfp4">nvfp4</option>
+          <option value="defect">defect</option>
+          <option value="bf16">bf16</option>
+        </select>
         <button id="btnSwitchModel" onclick="triggerModelSwitch()" disabled>Switch Model</button>
       </div>
       <div class="cta-group">
@@ -491,6 +499,8 @@ static constexpr const char* kPhyloticDashboardHtmlPart1 = R"PHYLOTIC_P1(<body>
         <button type="button" class="preset-pill ctx-pill" data-ctx="8" onclick="applyTargetCtx(8)">8K</button>
         <button type="button" class="preset-pill ctx-pill" data-ctx="32" onclick="applyTargetCtx(32)">32K</button>
         <button type="button" class="preset-pill ctx-pill" data-ctx="64" onclick="applyTargetCtx(64)">64K</button>
+        <button type="button" class="preset-pill ctx-pill" data-ctx="128" onclick="applyTargetCtx(128)">128K</button>
+        <button type="button" class="preset-pill ctx-pill" data-ctx="256" onclick="applyTargetCtx(256)">256K</button>
       </div>
       <textarea id="promptBox" oninput="updatePromptMeta()">Derive the closed-form solution for the recurrence a_n = 5*a_{n-1} - 6*a_{n-2} + 2^n with a_0 = 1, a_1 = 4, and verify a_4.</textarea>
       <div class="console-controls">
@@ -498,6 +508,7 @@ static constexpr const char* kPhyloticDashboardHtmlPart1 = R"PHYLOTIC_P1(<body>
         <button id="btnSendDef" onclick="runPrompt(0.7)">Stream (T=0.7)</button>
         <button id="btnSendStoch" onclick="runPrompt(1.0)">Stream (T=1.0)</button>
         <button id="btnWarm" onclick="runWarmTest()">Verify Warm TTFT (2x)</button>
+        <button id="btnBatchBurst" onclick="runBatchBurst(4)" title="Fire 4 concurrent coding prompts to measure continuous batching aggregate tok/s">Batch Burst (4x)</button>
         <button onclick="document.getElementById('outBox').textContent=''">Clear Output</button>
       </div>
       <div id="outBox" class="out-box">Click "Stream Prompt" or "Run Fast Benchmark" to verify live telemetry in real time.</div>
@@ -560,35 +571,35 @@ let lastMouseX = null;
 
 const FAMILY_CLAIMS = {
   qwen4: {
-    title: 'Qwen4-35B-A3B-MDD · RTX 5090 Claims vs Live',
-    decodeName: 'Uncached DMTP Decode (1K)', decodeRef: '1,058–1,213 · 1,464 peak',
-    ppName: 'Cold Prefill (64K / 1M)', ppRef: '63.6K / 53.5K pp/s',
-    msrName: 'Round Time (1K / 64K / 1M)', msrRef: '4.38 / 4.75 / 4.76 ms/r',
-    ttftName: 'Warm Prefix TTFT (1K→1M)', ttftRef: '4.3 – 7.3 ms',
+    title: 'Qwen4-35B-A3B-MDD · RTX 5090 v3 Claims vs Live',
+    decodeName: 'DMTP Decode / c=64 Batch', decodeRef: '1,058–1,464 · c=64 3,573',
+    ppName: 'Cold Prefill (64K / 512K / 2M)', ppRef: '66.1K / 61.0K / 36.1K pp/s',
+    msrName: 'Round Time (1K / 512K / 2M)', msrRef: '4.74 / 4.93 / 5.81 ms/r',
+    ttftName: 'Warm TTFT (2-Turn / 2M MT)', ttftRef: '4.3 ms / 156 ms (2.09M)',
     draftLabel: '5L DMTP'
   },
   'muse-glimmer': {
-    title: 'Muse-Glimmer-1.5-30B · RTX 5090 Claims vs Live',
-    decodeName: 'Tree-DFlash2 Decode (1K)', decodeRef: '460–540 · 2.5K SAM',
-    ppName: 'Cold Prefill (NVFP4 TC)', ppRef: '36K–45K pp/s',
-    msrName: 'Round Time (Tree-DFlash2)', msrRef: '6.8 – 8.2 ms/r',
-    ttftName: 'Warm Prefix TTFT (SWA+Glob)', ttftRef: '5.5 – 12.0 ms',
+    title: 'Muse-Glimmer-1.5-30B · RTX 5090 v3 Claims vs Live',
+    decodeName: 'Tree-DFlash2 / c=64 Batch', decodeRef: '431–543 · c=64 6,253',
+    ppName: 'Cold Prefill (8K / 64K K8V8)', ppRef: '16.7K / 13.4K pp/s',
+    msrName: 'Round Time (64K / 1M NVFP4)', msrRef: '14.4 / 28.6 ms/r',
+    ttftName: 'Warm TTFT (RAM / 1M MT)', ttftRef: '18.0 ms / 743 ms (22.6G)',
     draftLabel: 'Tree-DFlash2'
   },
   'mistral5-nano': {
-    title: 'Mistral-5-Nano-95B-A7B · RTX 5090 Claims vs Live',
-    decodeName: 'EXL3 + Tree-DFlash2 Decode', decodeRef: '220–320 tok/s',
-    ppName: 'Cold Prefill (EXL3 mul1)', ppRef: '12K–18K pp/s',
-    msrName: 'Round Time (95B EXL3)', msrRef: '12.5 – 16.0 ms/r',
-    ttftName: 'Warm Prefix TTFT', ttftRef: '8.0 – 18.0 ms',
+    title: 'Mistral-5-Nano-95B-A7B · RTX 5090 v3 Claims vs Live',
+    decodeName: 'EXL3 + DFlash2 / c=16 Batch', decodeRef: '550–726 · c=16 3,036',
+    ppName: 'Cold Prefill (4K / 64K / 1M)', ppRef: '17.2K / 16.2K / 5.4K pp/s',
+    msrName: 'Round Time (1K / 512K / 1M)', msrRef: '5.31 / 6.20 / 7.91 ms/r',
+    ttftName: 'O(1) Warm TTFT (256K / 1M)', ttftRef: '101.6 / 210.9 ms (1M)',
     draftLabel: 'Tree-DFlash2'
   },
   'flash-next': {
-    title: 'Qwen3.8-Flash-Next-125B · RTX 5090 Claims vs Live',
-    decodeName: 'EXL3 + Tree-DFlash2 / SAM', decodeRef: '150–240 · 2.0K SAM',
-    ppName: 'Cold Prefill (125B EXL3)', ppRef: '12.8K+ pp/s',
-    msrName: 'Round Time (125B + PLE)', msrRef: '16.5 – 21.0 ms/r',
-    ttftName: 'Warm Prefix TTFT', ttftRef: '10.0 – 22.0 ms',
+    title: 'Qwen3.8-Flash-Next-125B · RTX 5090 v3 Claims vs Live',
+    decodeName: 'EXL3 + DFlash2 / c=8 Batch', decodeRef: '381–529 · c=8 898',
+    ppName: 'Cold Prefill (16K / 64K / 256K)', ppRef: '14.0K / 14.3K / 13.2K pp/s',
+    msrName: 'Round Time (1K / 64K / 256K)', msrRef: '9.72 / 9.89 / 11.52 ms/r',
+    ttftName: 'Warm TTFT (64K / 256K MT)', ttftRef: '64.9 / 96.6 ms (100% hit)',
     draftLabel: 'Tree-DFlash2'
   }
 };
@@ -629,10 +640,11 @@ function updateShareButtonState() {
 
 function updateActionLockState() {
   const locked = busy || switchingModel || benchRunning;
-  $('btnSend').disabled = $('btnSendDef').disabled = $('btnSendStoch').disabled = $('btnWarm').disabled = locked;
+  $('btnSend').disabled = $('btnSendDef').disabled = $('btnSendStoch').disabled = $('btnWarm').disabled = $('btnBatchBurst').disabled = locked;
   $('btnFastBench').disabled = locked;
   $('btnClearMetrics').disabled = switchingModel || benchRunning;
   $('modelSelect').disabled = locked || catalogModels.length === 0;
+  $('kvModeSelect').disabled = locked || catalogModels.length === 0;
   onModelSelectChange();
   updateShareButtonState();
 }
@@ -1095,13 +1107,15 @@ async function loadModelCatalog() {
 function onModelSelectChange() {
   const sel = $('modelSelect');
   const chosen = sel.value || '';
-  const canSwitch = !busy && !switchingModel && !benchRunning && catalogModels.length > 0 && chosen !== '' && chosen !== activeCatalogKey;
+  const kvOv = ($('kvModeSelect')?.value || '');
+  const canSwitch = !busy && !switchingModel && !benchRunning && catalogModels.length > 0 && chosen !== '' && (chosen !== activeCatalogKey || kvOv !== '');
   $('btnSwitchModel').disabled = !canSwitch;
 }
 
 async function triggerModelSwitch() {
   const chosen = $('modelSelect').value;
-  if (!chosen || chosen === activeCatalogKey || busy || switchingModel || benchRunning) return;
+  const kvOv = ($('kvModeSelect')?.value || '');
+  if (!chosen || (chosen === activeCatalogKey && kvOv === '') || busy || switchingModel || benchRunning) return;
   switchingModel = true;
   invalidateVerifiedBench();
   updateActionLockState();
@@ -1112,15 +1126,17 @@ async function triggerModelSwitch() {
   const pctEl = $('switchProgPct');
   fill.classList.remove('err');
   wrap.classList.add('visible');
-  lbl.textContent = 'Requesting model switch...';
+  lbl.textContent = kvOv ? `Requesting switch (kv=${kvOv})...` : 'Requesting model switch...';
   fill.style.width = '8%';
   pctEl.textContent = '8%';
 
   try {
+    const reqBody = { catalog_key: chosen };
+    if (kvOv) reqBody.kv_mode = kvOv;
     const resp = await fetch('/v1/admin/switch-model', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ catalog_key: chosen })
+      body: JSON.stringify(reqBody)
     });
     const j = await resp.json().catch(() => ({}));
     if (!resp.ok) {
@@ -1800,6 +1816,46 @@ async function runWarmTest() {
   await runPrompt(0.0);
   $('runState').textContent = 'Pass 2/2 (Warm Prefix Hit)...';
   await runPrompt(0.0);
+}
+
+async function runBatchBurst(c = 4) {
+  if (busy || switchingModel || benchRunning) return;
+  busy = true;
+  updateActionLockState();
+  $('runState').textContent = `Running Batch Burst (c=${c})...`;
+  const box = $('outBox');
+  box.textContent = `=== Continuous Batching Burst (c=${c}, unique prompts, max_tokens=256, T=0.0) ===\n`;
+  const burstPrompts = [
+    'Write a clean C++20 thread-safe LRU cache with O(1) get/put and explain locking.',
+    'Derive the closed-form solution for a_n = 4*a_{n-1} - 3*a_{n-2} + 2^n with a_0=1, a_1=3.',
+    'Implement a Python persistent red-black tree insert with concise invariant proofs.',
+    'Explain Blackwell sm_120a TMA async tensor loads and shared-memory swizzling.'
+  ];
+  const t0 = performance.now();
+  try {
+    const res = await Promise.all(Array.from({length: c}, (_, i) =>
+      postChatJson(`[Slot ${i}] ${burstPrompts[i % burstPrompts.length]}`, {max_tokens: 256, temperature: 0.0, seed: 300 + i, enable_thinking: false})
+    ));
+    const wallS = Math.max(0.001, (performance.now() - t0) / 1000);
+    let totTok = 0, maxTtft = 0;
+    res.forEach((d, i) => {
+      const t = d.timings || {};
+      const n = Number(d.usage?.completion_tokens || t.predicted_n || 0);
+      totTok += n;
+      maxTtft = Math.max(maxTtft, Number(t.prompt_ms || 0));
+      box.textContent += `  [Slot ${i}] ${n} tok · ${fmtNum(t.predicted_per_second, 1)} t/s · TTFT ${fmtNum(t.prompt_ms, 1)} ms\n`;
+    });
+    const agg = totTok / wallS;
+    box.textContent += `\nAggregate E2E: ${fmtNum(agg, 1)} tok/s (${totTok} tok in ${wallS.toFixed(2)}s · ${fmtNum(agg / c, 1)} t/s/req · max TTFT ${fmtNum(maxTtft, 1)} ms)`;
+    box.scrollTop = box.scrollHeight;
+  } catch (e) {
+    box.textContent += `Batch Burst error: ${e.message || e}`;
+  } finally {
+    busy = false;
+    updateActionLockState();
+    $('runState').textContent = 'Ready';
+    pollTelemetry();
+  }
 }
 
 $('sparkWrap').addEventListener('mousemove', e => {
