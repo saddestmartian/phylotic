@@ -636,6 +636,33 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_a_a5_gdn_qsa_tma tests/test_track_a_a5_gdn_qsa_tma.cu inner qwen4)
         phylotic_add_cuda_test(test_track_a_a2_moe_mixed_tm tests/test_track_a_a2_moe_mixed_tm.cu inner qwen4)
         phylotic_add_cuda_test(test_ple_df11_zipf tests/test_ple_df11_zipf.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b5_loop_gate tests/test_track_b_b5_loop_gate.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b2_tree_dedc tests/test_track_b_b2_tree_dedc.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b1_eagle3_megakernel tests/test_track_b_b1_eagle3_megakernel.cu inner qwen4)
+        add_test(NAME py_train_eagle3_b1_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_eagle3_b1.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_train_eagle3_b1_selftest PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_track_b_b4_hydra_eagle tests/test_track_b_b4_hydra_eagle.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b3_qsa_drafter_attn tests/test_track_b_b3_qsa_drafter_attn.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b6_green_ctx_shadow tests/test_track_b_b6_green_ctx_shadow.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b8_tier_c_codesign tests/test_track_b_b8_tier_c_codesign.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b7_falsifiers tests/test_track_b_b7_falsifiers.cu inner qwen4)
+        add_test(NAME py_train_tier_c_codesign_b8_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_tier_c_codesign_b8.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(py_train_tier_c_codesign_b8_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_collect_onpolicy_traces_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/collect_onpolicy_traces.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_collect_onpolicy_traces_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_train_dflash2_hydra_b4_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_dflash2_hydra_b4.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_train_dflash2_hydra_b4_selftest PROPERTIES LABELS "inner;core;cpu")
         add_test(NAME py_calibrate_defect_kv_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/calibrate_defect_kv.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

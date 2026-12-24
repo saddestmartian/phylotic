@@ -157,6 +157,22 @@ inline bool optc_use_gdn_spec_ro_w1() { return optc_gdn_spec_ro_w1_state(); }
 inline void optc_set_gdn_spec_ro_w1(bool en) { optc_gdn_spec_ro_w1_state() = en; }
 #endif
 
+// Track B Rank 2 (B2.1): Blackwell LDG.256 + 128B-padded atom.acq_rel.gpu 1-launch 0 MiB Tree-WY GDN (`OPTC_GDN_TREE_WY_B2`, default 1)
+#ifndef OPTC_GDN_TREE_WY_B2_TOGGLE_DEFINED
+#define OPTC_GDN_TREE_WY_B2_TOGGLE_DEFINED
+inline bool& optc_gdn_tree_wy_b2_state() {
+    static bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_GDN_TREE_WY_B2");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+inline bool optc_use_gdn_tree_wy_b2() { return optc_gdn_tree_wy_b2_state(); }
+inline void optc_set_gdn_tree_wy_b2(bool en) { optc_gdn_tree_wy_b2_state() = en; }
+#endif
+
 // Self-resetting turnstile counters for 1-launch 256-CTA WY-GDN (linear & tree; supports Hv <= 128)
 static __device__ uint32_t g_w5b4_wy_done[128];
 static __device__ uint32_t g_w5b4_tree_wy_done[128];
@@ -4567,6 +4583,274 @@ __global__ void __launch_bounds__(128, 4) gdn_tree_wy_ck16_ro_w5b4_kernel(
 }
 
 // ============================================================================
+// Track B Rank 2 (B2.1): Blackwell 0 MiB T<=16 Read-Only Tree-WY GDN (1-Launch Fused!)
+//   - Native L2::256B `LDG.256` S_0 load (2 x 32B/thread = 2x fewer load insns vs W5B4!)
+//   - 128B-padded `g_w1_wy_done[hv * 32]` + `atom.acq_rel.gpu` turnstile (0 false sharing, 0 __threadfence)
+//   - `st.global.cg.f32` Y_raw + paired 2-token `w1_warp_norm2_h64_f4_cg` (-30 launches/round on Qwen4!)
+//   - 0 B extra VRAM, <= 25 KiB SMEM (4 CTAs/SM), 0 B spills, 0 B stack.
+// ============================================================================
+template <typename ParentIdx = int8_t, bool USE_SIGMOID = true, bool DO_WHT64 = true>
+__global__ void __launch_bounds__(128, 4) gdn_tree_wy_ck16_ro_b2_kernel(
+    const float* __restrict__ S,                  // [Hv, 128, 128] (READ-ONLY!)
+    const __nv_bfloat16* __restrict__ Q,          // [T, Hk, 128]
+    const __nv_bfloat16* __restrict__ K,          // [T, Hk, 128]
+    const __nv_bfloat16* __restrict__ V,          // [T, Hv, 128]
+    const __nv_bfloat16* __restrict__ Z,          // [T, Hv, 128]
+    const float* __restrict__ decay,              // [T, Hv]
+    const float* __restrict__ beta,               // [T, Hv]
+    const float* __restrict__ gamma,              // [128]
+    const uint32_t* __restrict__ d_ancestor_mask, // [T]
+    const ParentIdx* __restrict__ d_parent,       // [T]
+    float* __restrict__ Y_raw,                    // [T, Hv, 128]
+    __nv_bfloat16* __restrict__ Y_rot_fp16,       // [T, Hv, 128]
+    int T, int Hk, int Hv, float eps = 1e-6f
+) {
+    constexpr int C     = 16;
+    constexpr int D     = 128;
+    constexpr int D_PAD = 136;
+    constexpr int DV    = 16;
+    static_assert(std::is_signed_v<ParentIdx>, "gdn_tree_wy_ck16_ro_b2_kernel requires signed ParentIdx");
+
+    const int hv   = blockIdx.x;
+    const int vblk = blockIdx.y; // 0..7
+    if (hv >= Hv || T <= 0 || T > C) return;
+    const int hk   = hv / (Hv / Hk);
+    const int v0   = vblk * DV;
+    const int tid  = threadIdx.x; // 128 threads = 4 warps
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ alignas(16) half  sh_Q[C * D_PAD];    // 4,352 B
+    __shared__ alignas(16) half  sh_K[C * D_PAD];    // 4,352 B
+    __shared__ alignas(16) half  sh_Shi[DV * D_PAD]; // 4,352 B
+    __shared__ alignas(16) half  sh_Slo[DV * D_PAD]; // 4,352 B
+    __shared__ alignas(16) float sh_F[C * C];        // 1,024 B
+    __shared__ alignas(16) float sh_M[C * C];        // 1,024 B
+    __shared__ alignas(16) float sh_P[C * C];        // 1,024 B
+    __shared__ alignas(16) float sh_U0[C * DV];      // 1,024 B
+    __shared__ alignas(16) float sh_U[C * DV];       // 1,024 B
+    __shared__ alignas(16) float sh_Y[C * DV];       // 1,024 B
+    __shared__ float    sh_G[C];
+    __shared__ float    sh_B[C];
+    __shared__ float    sh_BG[C];
+    __shared__ uint32_t sh_anc[C];
+    __shared__ int      sh_par[C];
+    __shared__ int      sh_is_last;
+
+    // 1) Cycle-0 native Blackwell L2::256B LDG.256 of S_0 (16 rows x 128 floats = 256 x 8-float chunks -> 2 LDG.256/thread!)
+    const float* s_base = S + (static_cast<size_t>(hv) * D + v0) * D;
+    const int sr0 = tid >> 4;          // 0..7
+    const int sc  = (tid & 15) * 8;    // 0, 8, ..., 120
+    const gdn_t2_f4x2 s_lo = gdn_w1_ldg256_s<false>(s_base + sr0 * D + sc);
+    const gdn_t2_f4x2 s_hi = gdn_w1_ldg256_s<false>(s_base + (sr0 + 8) * D + sc);
+
+    // 2) Topological tree-path cumulative decay inside warp 0
+    if (tid < C) {
+        sh_G[tid]   = (tid < T) ? __ldg(decay + static_cast<size_t>(tid) * Hv + hv) : 0.0f;
+        sh_B[tid]   = (tid < T) ? __ldg(beta + static_cast<size_t>(tid) * Hv + hv)  : 0.0f;
+        sh_anc[tid] = (tid < T) ? __ldg(d_ancestor_mask + tid) : 0u;
+        sh_par[tid] = (tid < T) ? static_cast<int>(__ldg(d_parent + tid)) : -1;
+        __syncwarp(0xFFFFu);
+        if (tid == 0) {
+            for (int i = 0; i < T; ++i) {
+                const int p = sh_par[i];
+                sh_G[i] = ((p >= 0) ? sh_G[p] : 0.0f) + sh_G[i];
+            }
+        }
+        __syncwarp(0xFFFFu);
+        sh_BG[tid] = (tid < T) ? (sh_B[tid] * __expf(sh_G[tid])) : 0.0f;
+    }
+
+    // 3) Load Q, K -> padded sh_Q, sh_K
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int r   = idx >> 4;
+        const int c   = (idx & 15) * 8;
+        if (r < T) {
+            const size_t base = (static_cast<size_t>(r) * Hk + hk) * D + c;
+            const uint4 rq = __ldg(reinterpret_cast<const uint4*>(Q + base));
+            const uint4 rk = __ldg(reinterpret_cast<const uint4*>(K + base));
+            const auto* qb = reinterpret_cast<const __nv_bfloat162*>(&rq);
+            const auto* kb = reinterpret_cast<const __nv_bfloat162*>(&rk);
+            half2 hq[4], hk2[4];
+            #pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const float2 qf = __bfloat1622float2(qb[q]);
+                const float2 kf = __bfloat1622float2(kb[q]);
+                hq[q]  = __floats2half2_rn(qf.x, qf.y);
+                hk2[q] = __floats2half2_rn(kf.x, kf.y);
+            }
+            *reinterpret_cast<uint4*>(sh_Q + r * D_PAD + c) = *reinterpret_cast<const uint4*>(hq);
+            *reinterpret_cast<uint4*>(sh_K + r * D_PAD + c) = *reinterpret_cast<const uint4*>(hk2);
+        } else {
+            const uint4 z = make_uint4(0, 0, 0, 0);
+            *reinterpret_cast<uint4*>(sh_Q + r * D_PAD + c) = z;
+            *reinterpret_cast<uint4*>(sh_K + r * D_PAD + c) = z;
+        }
+    }
+
+    // 4) Load V * beta -> sh_U0
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int r = idx >> 4, dv = idx & 15;
+        if (r < T) {
+            const float b_r = __ldg(beta + static_cast<size_t>(r) * Hv + hv);
+            const float v_r = __bfloat162float(__ldg(V + (static_cast<size_t>(r) * Hv + hv) * D + v0 + dv));
+            sh_U0[idx] = b_r * v_r;
+        } else {
+            sh_U0[idx] = 0.0f;
+        }
+    }
+
+    // 5) Split-FP16 store of LDG.256-prefetched S_0 rows (sr0 and sr0+8, 8 elems each -> 16B uint4 stores!)
+    auto store_s8_split = [&](int r_row, const gdn_t2_f4x2& sv) {
+        const half2 h0 = __floats2half2_rn(sv.a.x, sv.a.y);
+        const half2 h1 = __floats2half2_rn(sv.a.z, sv.a.w);
+        const half2 h2 = __floats2half2_rn(sv.b.x, sv.b.y);
+        const half2 h3 = __floats2half2_rn(sv.b.z, sv.b.w);
+        const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
+        const float2 f2 = __half22float2(h2), f3 = __half22float2(h3);
+        const half2 l0 = __floats2half2_rn(sv.a.x - f0.x, sv.a.y - f0.y);
+        const half2 l1 = __floats2half2_rn(sv.a.z - f1.x, sv.a.w - f1.y);
+        const half2 l2 = __floats2half2_rn(sv.b.x - f2.x, sv.b.y - f2.y);
+        const half2 l3 = __floats2half2_rn(sv.b.z - f3.x, sv.b.w - f3.y);
+        const int dst_off = r_row * D_PAD + sc;
+        *reinterpret_cast<uint4*>(sh_Shi + dst_off) = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1),
+            *reinterpret_cast<const uint32_t*>(&h2), *reinterpret_cast<const uint32_t*>(&h3));
+        *reinterpret_cast<uint4*>(sh_Slo + dst_off) = make_uint4(
+            *reinterpret_cast<const uint32_t*>(&l0), *reinterpret_cast<const uint32_t*>(&l1),
+            *reinterpret_cast<const uint32_t*>(&l2), *reinterpret_cast<const uint32_t*>(&l3));
+    };
+    store_s8_split(sr0, s_lo);
+    store_s8_split(sr0 + 8, s_hi);
+    __syncthreads();
+
+    // Phase 1: 4 warps run direct-PTX ldmatrix.x4 + m16n8k16 in parallel
+    {
+        const half* a_base = (warp == 0) ? sh_K : sh_Q;
+        const half* b_base = (warp < 2) ? sh_K : ((warp == 2) ? sh_Shi : sh_Slo);
+        float* dst = (warp == 0) ? sh_F : ((warp == 1) ? sh_M : ((warp == 2) ? sh_Y : sh_P));
+        w5b4_warp_mma16x16_f16<D_PAD>(a_base, b_base, dst, lane, warp == 0);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int i = idx >> 4, j = idx & 15;
+        const bool is_anc = (i < T) && (j < T) && (((sh_anc[i] >> j) & 1u) != 0u);
+        const float qk = sh_M[idx];
+        const float kk = sh_F[idx];
+        sh_Y[idx] = sh_Y[idx] + sh_P[idx];
+        const float eg = is_anc ? __expf(sh_G[i] - sh_G[j]) : 0.0f;
+        sh_P[idx] = is_anc            ? (eg * qk) : 0.0f;
+        sh_F[idx] = (is_anc && i > j) ? (sh_B[i] * eg * kk) : 0.0f;
+        sh_M[idx] = (i == j) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+
+    // Phase 2: Preload k_col[16] overlapped with ancestor-masked triangular solve
+    float k_col[16];
+    #pragma unroll
+    for (int m = 0; m < 16; ++m) {
+        k_col[m] = (m < T) ? (__half2float(sh_K[m * D_PAD + tid]) * sh_BG[m]) : 0.0f;
+    }
+
+    if (tid < T) {
+        const int j = tid;
+        for (int i = j + 1; i < T; ++i) {
+            if (((sh_anc[i] >> j) & 1u) == 0u) continue;
+            float sum = 0.0f;
+            for (int m = j; m < i; ++m) sum = fmaf(sh_F[i * C + m], sh_M[m * C + j], sum);
+            sh_M[i * C + j] = -sum;
+        }
+    }
+    __syncthreads();
+
+    // Phase 3: W = M @ W0 -> Split-FP16 & U = M @ U0
+    for (int r = 0; r < T; ++r) {
+        float acc = 0.0f;
+        #pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            acc = fmaf(sh_M[r * C + m], k_col[m], acc);
+        }
+        const half whi = __float2half(acc);
+        const half wlo = __float2half(acc - __half2float(whi));
+        sh_Q[r * D_PAD + tid] = whi;
+        sh_K[r * D_PAD + tid] = wlo;
+    }
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int r = idx >> 4, dv = idx & 15;
+        float acc = 0.0f;
+        if (r < T) {
+            const uint32_t mask = sh_anc[r];
+            for (int m = 0; m <= r; ++m) {
+                if ((mask >> m) & 1u) acc = fmaf(sh_M[r * C + m], sh_U0[m * DV + dv], acc);
+            }
+        }
+        sh_U[idx] = acc;
+    }
+    __syncthreads();
+
+    // Phase 4: 3 warps compute Split-FP16 W @ S_0^T
+    if (warp < 3) {
+        const half* a_base = (warp == 2) ? sh_K : sh_Q;
+        const half* b_base = (warp == 1) ? sh_Slo : sh_Shi;
+        float* dst = (warp == 0) ? sh_U0 : ((warp == 1) ? sh_F : sh_M);
+        w5b4_warp_mma16x16_f16<D_PAD>(a_base, b_base, dst, lane, false);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int r = idx >> 4;
+        sh_U[idx] = (r < T) ? (sh_U[idx] - ((sh_U0[idx] + sh_F[idx]) + sh_M[idx])) : 0.0f;
+    }
+    __syncthreads();
+
+    // Phase 5: Write Y_raw via L2-coherent `st.global.cg.f32`
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 128;
+        const int r = idx >> 4, dv = idx & 15;
+        if (r < T) {
+            const uint32_t mask = sh_anc[r];
+            float acc = __expf(sh_G[r]) * sh_Y[idx];
+            for (int m = 0; m <= r; ++m) {
+                if ((mask >> m) & 1u) acc = fmaf(sh_P[r * C + m], sh_U[m * DV + dv], acc);
+            }
+            float* dst = Y_raw + (static_cast<size_t>(r) * Hv + hv) * D + v0 + dv;
+            asm volatile("st.global.cg.f32 [%0], %1;\n" :: "l"(dst), "f"(acc) : "memory");
+        }
+    }
+
+    // Phase 6: 128B-padded zero-false-sharing `atom.acq_rel.gpu` turnstile -> paired 2-tok NormGate!
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t* cnt = &g_w1_wy_done[hv * 32];
+        const uint32_t done = gdn_w1_atomic_add_acq_rel_gpu(cnt, 1u);
+        sh_is_last = (done == 7u) ? 1 : 0;
+        if (sh_is_last) atomicExch(cnt, 0u);
+    }
+    __syncthreads();
+    if (sh_is_last) {
+        for (int t = warp; t < T; t += 8) {
+            if (t + 4 < T) {
+                w1_warp_norm2_h64_f4_cg<USE_SIGMOID, DO_WHT64>(Y_raw, Z, gamma, Y_rot_fp16, t, t + 4, hv, Hv, lane, eps);
+            } else {
+                w1_warp_norm1_h64_f4_cg<USE_SIGMOID, DO_WHT64>(Y_raw, Z, gamma, Y_rot_fp16, t, hv, Hv, lane, eps);
+            }
+        }
+    }
+}
+
+// ============================================================================
 // Wave 7A: Zero-Spill 256-CTA Direct-PTX `m16n8k16` Tree-32 WY-GDN + Fused Turnstile Norm/Gate/H64
 //   - Loads S_0 STRICTLY ONCE from HBM/L2 per head/tile for ALL 17 <= T <= 32 tree nodes!
 //   - 45,188 B static SMEM (fits default 48 KB limit -> 2 CTAs/SM on sm_120a, ZERO cudaFuncSetAttribute!)
@@ -4916,6 +5200,27 @@ inline void launch_gdn_tree_wy_ck16_ro_h64(
         return;
     }
     if (optc_use_w5b4_gdn()) {
+        // Track B Rank 2 (B2.1): Blackwell 0 MiB 1-Launch Tree-WY GDN (LDG.256 + 128B-padded turnstile + paired 2-tok NormGate)
+        if (optc_use_gdn_tree_wy_b2() && Hv <= 128 && ((reinterpret_cast<uintptr_t>(S) & 31u) == 0u)) {
+            if (do_wht64) {
+                if (use_sigmoid) {
+                    gdn_tree_wy_ck16_ro_b2_kernel<ParentIdx, true, true><<<dim3(Hv, 8), 128, 0, stream>>>(
+                        S, Q, K, V, Z, decay, beta, gamma, d_ancestor_mask, d_parent, Y_raw_tmp, Y_rot_fp16, T, Hk, Hv);
+                } else {
+                    gdn_tree_wy_ck16_ro_b2_kernel<ParentIdx, false, true><<<dim3(Hv, 8), 128, 0, stream>>>(
+                        S, Q, K, V, Z, decay, beta, gamma, d_ancestor_mask, d_parent, Y_raw_tmp, Y_rot_fp16, T, Hk, Hv);
+                }
+            } else {
+                if (use_sigmoid) {
+                    gdn_tree_wy_ck16_ro_b2_kernel<ParentIdx, true, false><<<dim3(Hv, 8), 128, 0, stream>>>(
+                        S, Q, K, V, Z, decay, beta, gamma, d_ancestor_mask, d_parent, Y_raw_tmp, Y_rot_fp16, T, Hk, Hv);
+                } else {
+                    gdn_tree_wy_ck16_ro_b2_kernel<ParentIdx, false, false><<<dim3(Hv, 8), 128, 0, stream>>>(
+                        S, Q, K, V, Z, decay, beta, gamma, d_ancestor_mask, d_parent, Y_raw_tmp, Y_rot_fp16, T, Hk, Hv);
+                }
+            }
+            return;
+        }
         if (optc_use_w5b4_gdn_fused() && Hv <= 128) {
             if (do_wht64) {
                 if (use_sigmoid) {

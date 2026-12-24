@@ -571,6 +571,22 @@ struct LoopAdapterSummary {
     double weight_vram_bytes = 0.0;
     double scratch_vram_bytes = 0.0;
     std::string resolved_dir;
+    bool gate_enabled = false;
+    std::string gate_policy = "off";
+    std::string gate_mode = "hybrid";
+    float gate_tau = 0.55f;
+    float gate_target = -1.0f;
+};
+
+struct LoopGateStatsProxy {
+    uint64_t total_tokens = 0;
+    uint64_t pass2_tokens = 0;
+    uint64_t batch_fast_skips = 0;
+    uint64_t batch_calls = 0;
+    float current_tau = 0.55f;
+    double pass2_rate() const noexcept {
+        return (total_tokens > 0ULL) ? (static_cast<double>(pass2_tokens) / static_cast<double>(total_tokens)) : 0.0;
+    }
 };
 
 struct EngineProxy {
@@ -682,6 +698,12 @@ struct EngineProxy {
     bool has_causal_ema_router() const noexcept;
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
+    void set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate);
+    bool loop_gate_enabled() const noexcept;
+    LoopGateStatsProxy loop_gate_stats() const;
+    void reset_loop_gate_stats();
+    void set_loop_gate_draft_p1_from_dists(const float* probs_base, int stride_floats, int dist_k, int n_drafts, int T_verify, cudaStream_t st = nullptr);
+    void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr);
     void set_defect_kidx_codebook(const std::string& path);
     bool cold_kv_blocks_graph() const noexcept;
     void set_defect_kv_codebook(const std::string& path);
@@ -1092,6 +1114,14 @@ DmtpTreePlan build_dmtp_tree_plan(
     int32_t anchor, const int32_t* drafts_7, const DmtpDraftDist* q_dists_7,
     const DmtpTreeExtras& extras, int k_spine, int max_tree_size, float min_uncert,
     int eff_rem, bool is_sampled, int vocab_size, int total_drafts = kDmtpTotalDrafts);
+
+bool dmtp_exact_dedc_enabled() noexcept;
+double dmtp_dedc_margin() noexcept;
+int choose_dmtp_spec_width_dedc_calibrated(
+    const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,
+    int kmin, int total_drafts, double c0_us, double slope_us,
+    const double* calibrated_probs = nullptr, int n_calibrated = 0,
+    double margin_eps = -1.0) noexcept;
 
 int choose_dmtp_spec_width(
     const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,

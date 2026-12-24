@@ -1463,6 +1463,210 @@ inline void launch_qsa_defect_tail_decode(
     }
 }
 
+// Track B Rank 2 (B2.2): DEFECT Track 2 (544 B/blk) + Rolling FP16 Tail Tree-Verify Reduce-Gate Kernel
+// Supports BOTH Mode 0 (Zero-Cal H128*D_128, USE_H64_V=false) and Mode 1 (Calibrated DKM1 H64*D_64, USE_H64_V=true)!
+template <int D = 256, bool FUSE_H64_ROT = false, bool USE_H64_V = false>
+static __global__ void __launch_bounds__(128, 4)
+qsa_defect_tail_decode_tree_reduce_kernel(
+    const float* __restrict__ part_m,            // [T, Hq, S_splits] (log2 scale; ignored when base_pos <= 0)
+    const float* __restrict__ part_l,            // [T, Hq, S_splits]
+    const float* __restrict__ part_o,            // [T, Hq, S_splits, D] (H*D-rotated)
+    const __nv_bfloat16* __restrict__ Q_tree,    // [T, Hq, D]
+    const __nv_bfloat16* __restrict__ K_tree,    // [T, Hkv, D]
+    const __nv_bfloat16* __restrict__ V_tree,    // [T, Hkv, D]
+    const uint32_t* __restrict__ ancestor_mask,  // [T]
+    const __nv_bfloat16* __restrict__ gate,      // [T, gate_row_stride] (nullable)
+    __nv_bfloat16* __restrict__ Y,               // [T, Hq, D]
+    int T, int Hq, int Hkv,
+    int base_pos_arg,
+    float scale,
+    int gate_row_stride,
+    int S_splits,
+    const int32_t* __restrict__ d_base_pos = nullptr
+) {
+    static_assert(D == 256, "qsa_defect_tail_decode_tree_reduce_kernel requires D == 256");
+    const int hq   = static_cast<int>(blockIdx.x);
+    const int t    = static_cast<int>(blockIdx.y);
+    const int tid  = static_cast<int>(threadIdx.x); // 0..127 (2 dims/thread -> 256 dims)
+    const int warp = tid >> 5;                      // 0..3
+    const int lane = tid & 31;
+    if (hq >= Hq || t >= T) return;
+
+    const int hkv = hq / (Hq / Hkv);
+    const int base_pos = (d_base_pos != nullptr) ? __ldg(d_base_pos) : base_pos_arg;
+    const uint32_t anc_mask = __ldg(ancestor_mask + t);
+
+    __shared__ float sh_m[kMaxDecodeSplits];
+    __shared__ float sh_w[kMaxDecodeSplits];
+    __shared__ float sh_o[D];
+    __shared__ float sh_wred[4];
+    __shared__ float sh_m_comm;
+    __shared__ float sh_l_comm;
+    __shared__ float sh_score_j;
+
+    float oc0 = 0.0f, oc1 = 0.0f;
+    float m_comm = -1e30f;
+    float l_comm = 0.0f;
+    if (base_pos > 0) {
+        const size_t base_idx = (static_cast<size_t>(t) * Hq + hq) * S_splits;
+        if (tid < S_splits) sh_m[tid] = part_m[base_idx + tid];
+        __syncthreads();
+
+        if (warp == 0) {
+            float mx = -1e30f;
+            for (int s = lane; s < S_splits; s += 32) mx = fmaxf(mx, sh_m[s]);
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            if (lane == 0) sh_m_comm = mx;
+        }
+        __syncthreads();
+        m_comm = sh_m_comm;
+
+        if (warp == 0) {
+            float l_sum = 0.0f;
+            for (int s = lane; s < S_splits; s += 32) {
+                const float lp = part_l[base_idx + s];
+                const float w  = (lp > 0.0f) ? qsa_k4v4_detail::ex2_approx(sh_m[s] - m_comm) : 0.0f;
+                sh_w[s] = w;
+                l_sum += lp * w;
+            }
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) l_sum += __shfl_xor_sync(0xffffffffu, l_sum, o);
+            if (lane == 0) sh_l_comm = l_sum;
+        }
+        __syncthreads();
+        l_comm = sh_l_comm;
+
+        if (l_comm > 0.0f) {
+            float o0 = 0.0f, o1 = 0.0f;
+            for (int s = 0; s < S_splits; ++s) {
+                const float w = sh_w[s];
+                if (w > 0.0f) {
+                    const float2 ov = *reinterpret_cast<const float2*>(part_o + (base_idx + s) * D + tid * 2);
+                    o0 = fmaf(w, ov.x, o0);
+                    o1 = fmaf(w, ov.y, o1);
+                }
+            }
+            qsa_k4v4_detail::wht64_warp_2_unscaled(o0, o1, lane);
+            if constexpr (USE_H64_V) {
+                oc0 = o0 * 0.125f * detail::rademacher_sign(tid * 2 + 0);
+                oc1 = o1 * 0.125f * detail::rademacher_sign(tid * 2 + 1);
+            } else {
+                constexpr float kInvSqrt128 = 0.08838834764831845f;
+                sh_o[tid * 2 + 0] = o0 * kInvSqrt128;
+                sh_o[tid * 2 + 1] = o1 * kInvSqrt128;
+                __syncthreads();
+                const int half_base = (warp >> 1) * 128;
+                const int j = lane * 2;
+                const float2 q0 = *reinterpret_cast<const float2*>(&sh_o[half_base +  0 + j]);
+                const float2 q1 = *reinterpret_cast<const float2*>(&sh_o[half_base + 64 + j]);
+                const float sgn = (warp & 1) ? -1.0f : 1.0f;
+                oc0 = (q0.x + sgn * q1.x) * detail::rademacher_sign(tid * 2 + 0);
+                oc1 = (q0.y + sgn * q1.y) * detail::rademacher_sign(tid * 2 + 1);
+                __syncthreads();
+            }
+        }
+    }
+
+    const float2 qv = __bfloat1622float2(
+        *reinterpret_cast<const __nv_bfloat162*>(Q_tree + (static_cast<size_t>(t) * Hq + hq) * D + tid * 2));
+    const float scale_log2 = scale * 1.4426950408889634f;
+    float m_tot = (l_comm > 0.0f) ? m_comm : -1e30f;
+    float l_tot = l_comm;
+    float acc0  = oc0;
+    float acc1  = oc1;
+
+    for (int j = 0; j < T; ++j) {
+        if (((anc_mask >> j) & 1u) == 0u) continue;
+        const size_t kv_off = (static_cast<size_t>(j) * Hkv + hkv) * D + tid * 2;
+        const float2 kv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(K_tree + kv_off));
+        float dot = fmaf(qv.x, kv.x, qv.y * kv.y);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if (lane == 0) sh_wred[warp] = dot;
+        __syncthreads();
+        if (tid == 0) {
+            sh_score_j = (sh_wred[0] + sh_wred[1] + sh_wred[2] + sh_wred[3]) * scale_log2;
+        }
+        __syncthreads();
+        const float sc_j = sh_score_j;
+        const float2 vv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(V_tree + kv_off));
+        const float m_new = fmaxf(m_tot, sc_j);
+        const float alpha = (l_tot > 0.0f) ? qsa_k4v4_detail::ex2_approx(m_tot - m_new) : 0.0f;
+        const float p_j   = qsa_k4v4_detail::ex2_approx(sc_j - m_new);
+        acc0  = fmaf(p_j, vv.x, acc0 * alpha);
+        acc1  = fmaf(p_j, vv.y, acc1 * alpha);
+        l_tot = fmaf(l_tot, alpha, p_j);
+        m_tot = m_new;
+    }
+
+    const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    float y0 = acc0 * inv_l;
+    float y1 = acc1 * inv_l;
+    const size_t y_off = (static_cast<size_t>(t) * Hq + hq) * D + tid * 2;
+    if (gate != nullptr) {
+        const size_t g_off = (gate_row_stride > 0)
+            ? (static_cast<size_t>(t) * gate_row_stride + static_cast<size_t>(hq) * D + tid * 2)
+            : y_off;
+        const float2 gf = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(gate + g_off));
+        y0 *= (1.0f / (1.0f + __expf(-gf.x)));
+        y1 *= (1.0f / (1.0f + __expf(-gf.y)));
+    }
+    if constexpr (!FUSE_H64_ROT) {
+        *reinterpret_cast<__nv_bfloat162*>(Y + y_off) = __floats2bfloat162_rn(y0, y1);
+    } else {
+        qsa_k4v4_detail::wht64_warp_2_unscaled(y0, y1, lane);
+        __half* Yh = reinterpret_cast<__half*>(Y) + y_off;
+        *reinterpret_cast<__half2*>(Yh) = __floats2half2_rn(y0 * 0.125f, y1 * 0.125f);
+    }
+}
+
+template <int D = 256, int N_ROT = 64, typename TailT = __half, bool FUSE_H64_ROT = false>
+inline void launch_qsa_defect_tail_decode_tree(
+    const __nv_bfloat16* Q_tree,
+    const __nv_bfloat16* K_tree,
+    const __nv_bfloat16* V_tree,
+    const uint32_t* KV_pages_defect,
+    const DefectMainKvLayerDesc& desc,
+    const qsa_k4v4::RollingTailConstView<TailT>& tail,
+    const int32_t* page_table,
+    const int32_t* committed_pos_ids, // [T] = max(0, base_pos - 1)
+    const int32_t* d_base_pos,        // [1] = base_pos
+    const uint32_t* ancestor_mask,    // [T]
+    const int32_t* sparse_blocks, int n_sparse_blocks,
+    const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o,
+    __nv_bfloat16* Y,
+    int T, int Hq, int Hkv,
+    int S_splits = kDefectFlashSplits,
+    cudaStream_t stream = nullptr,
+    int gate_row_stride = 0
+) {
+    if (T <= 0 || T > 32 || Hq <= 0 || Hkv <= 0 || S_splits <= 0) return;
+    if (S_splits > kMaxDecodeSplits) S_splits = kMaxDecodeSplits;
+    const float scale  = 1.0f / std::sqrt(static_cast<float>(D));
+    const int gqa      = Hq / Hkv;
+    const int n_hq_grp = (gqa <= 8) ? 1 : ((gqa + 7) >> 3);
+    const int threads  = (n_hq_grp == 1) ? (gqa * 32) : 256;
+    if (desc.has_codebook()) {
+        qsa_defect_tail_decode_split_kernel<D, N_ROT, TailT, true><<<dim3(S_splits * n_hq_grp, Hkv, T), threads, 0, stream>>>(
+            Q_tree, KV_pages_defect, desc, tail, page_table, committed_pos_ids,
+            sparse_blocks, n_sparse_blocks, part_m, part_l, part_o,
+            T, Hq, Hkv, scale, S_splits);
+        qsa_defect_tail_decode_tree_reduce_kernel<D, FUSE_H64_ROT, true><<<dim3(Hq, T), 128, 0, stream>>>(
+            part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
+            T, Hq, Hkv, 0, scale, gate_row_stride, S_splits, d_base_pos);
+    } else {
+        qsa_defect_tail_decode_split_kernel<D, N_ROT, TailT, false><<<dim3(S_splits * n_hq_grp, Hkv, T), threads, 0, stream>>>(
+            Q_tree, KV_pages_defect, desc, tail, page_table, committed_pos_ids,
+            sparse_blocks, n_sparse_blocks, part_m, part_l, part_o,
+            T, Hq, Hkv, scale, S_splits);
+        qsa_defect_tail_decode_tree_reduce_kernel<D, FUSE_H64_ROT, false><<<dim3(Hq, T), 128, 0, stream>>>(
+            part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
+            T, Hq, Hkv, 0, scale, gate_row_stride, S_splits, d_base_pos);
+    }
+}
+
 // ============================================================================
 // 4) BF16-TC (mma.sync.m16n8k16) Dense & Sparse Prefill Kernel (`<= 38 KB` SMEM,
 //    0 B dynamic SMEM, 0 B spills, 0 B stack, 2-3 CTAs/SM!)

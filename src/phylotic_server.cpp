@@ -1003,6 +1003,10 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             cfg.loop_depth = (std::max)(1, (std::min)(3, std::atoi(argv[++i])));
             cfg.loop_depth_explicit = true;
         }
+        else if (std::strcmp(argv[i], "--loop-gate") == 0 && i + 1 < argc) cfg.loop_gate = ascii_lower_str(argv[++i]);
+        else if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) cfg.loop_gate_mode = ascii_lower_str(argv[++i]);
+        else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
+        else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { cfg.k8v8_only_kv = true; cfg.k8v8_only_explicit_off = false; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
@@ -1807,7 +1811,14 @@ private:
             out_err = "Invalid switch config: cold_kv_enabled is mutually exclusive with k4v4/defect/nvfp4 KV";
         }
 
-        next_cfg.vocab_block_embed = base_cfg.vocab_block_embed;
+        next_cfg.vocab_block_embed   = base_cfg.vocab_block_embed;
+        next_cfg.loop_dir            = base_cfg.loop_dir;
+        next_cfg.loop_depth          = base_cfg.loop_depth;
+        next_cfg.loop_depth_explicit = base_cfg.loop_depth_explicit;
+        next_cfg.loop_gate           = base_cfg.loop_gate;
+        next_cfg.loop_gate_mode      = base_cfg.loop_gate_mode;
+        next_cfg.loop_gate_tau       = base_cfg.loop_gate_tau;
+        next_cfg.loop_gate_target    = base_cfg.loop_gate_target;
         if (opts_.mem_preset == "24gb") {
             next_cfg.prefill_chunk_override = 4096;
         }

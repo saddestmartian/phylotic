@@ -645,8 +645,9 @@ static inline bool dmtp_eager_draft_launch_enabled() noexcept {
 static inline bool dmtp_tree_mode_enabled() noexcept {
     static const bool enabled = [] {
         const char* e = std::getenv("OPTC_DMTP_TREE_MODE");
-        if (!e || !*e) return false;
-        return std::atoi(e) != 0;
+        if (e && *e && std::atoi(e) != 0) return true;
+        const char* s = std::getenv("OPTC_DMTP_TREE_SAME_T");
+        return (s && *s && std::atoi(s) != 0);
     }();
     return enabled;
 }
@@ -751,15 +752,18 @@ static inline int extract_dmtp_pre_draw_features(
         if (d.n > 0) {
             const int lim = std::min<int>(d.n, dmtp::kDmtpSelectorTopK);
             float top1 = 0.0f;
+            float top2 = 0.0f;
             float sum_sq = 0.0f;
             for (int i = 0; i < lim; ++i) {
                 const float p = std::max(0.0f, d.probs[i]);
-                if (p > top1) top1 = p;
+                if (p >= top1) { top2 = top1; top1 = p; }
+                else if (p > top2) { top2 = p; }
                 sum_sq += p * p;
             }
             f.top1_prob = top1;
             f.sum_p_sq  = std::max(1e-4f, sum_sq);
             f.p_draft   = top1;
+            f.margin_12 = std::max(0.0f, top1 - top2);
             f.valid     = (top1 > 0.0f);
         }
         out[j] = f;
@@ -786,8 +790,8 @@ static inline int qwen4_dmtp_spec_while_T_override() noexcept {
     return (v == 8 || v == 16) ? v : 0;
 }
 
-// Exact lossless causal confidence spec width (delegates to shared header helper `optc::choose_dmtp_spec_width`
-// which dispatches exact ΔE/ΔC when `OPTC_DMTP_EXACT_DEDC=1` and baseline `tau` threshold when `0`)
+// Exact lossless causal confidence spec width (delegates to shared single-source backend helpers in `dmtp_tree.hpp`;
+// when `OPTC_DMTP_EXACT_DEDC=1` and `spec_ctrl` is supplied, uses Track B B2.3 online latency + calibrated margin dE/dC!)
 static inline int choose_dmtp_spec_width_local(
     const int32_t* drafts,
     const dmtp::DmtpDraftDist* dists,
@@ -796,9 +800,25 @@ static inline int choose_dmtp_spec_width_local(
     float tau,
     int kmin,
     float gamma = 2.0f,
-    int total_drafts = dmtp::kDmtpTotalDrafts
+    int total_drafts = dmtp::kDmtpTotalDrafts,
+    const BayesianSpecController* spec_ctrl = nullptr
 ) noexcept {
-    return optc::choose_dmtp_spec_width(
+    if (optc::q4::dmtp_exact_dedc_enabled() && spec_ctrl != nullptr && spec_ctrl->config().bayesian_enabled) {
+        const double c0_us = std::max(500.0, (spec_ctrl->est_base_verify_ms() + spec_ctrl->est_drafter_fixed_ms()) * 1000.0);
+        const double sl_us = std::max(25.0,  (spec_ctrl->est_verify_per_tok_ms() + spec_ctrl->est_drafter_per_tok_ms()) * 1000.0);
+        double cal_probs[dmtp::kDmtpMaxTotalDrafts];
+        PreDrawSlotFeature feats[dmtp::kDmtpMaxTotalDrafts];
+        const int n_slots = std::min(std::max(1, total_drafts), dmtp::kDmtpMaxTotalDrafts);
+        const int n_f = (dists != nullptr) ? extract_dmtp_pre_draw_features(dists, n_slots, feats, n_slots) : 0;
+        for (int j = 0; j < n_slots; ++j) {
+            const PreDrawSlotFeature* fp = (j < n_f && feats[j].valid) ? &feats[j] : nullptr;
+            cal_probs[j] = spec_ctrl->calibrated_drafter_slot_prob(j, is_sampled, fp);
+        }
+        return optc::q4::choose_dmtp_spec_width_dedc_calibrated(
+            drafts, dists, eff_rem, is_sampled, kmin, total_drafts,
+            c0_us, sl_us, cal_probs, n_slots, optc::q4::dmtp_dedc_margin());
+    }
+    return optc::q4::choose_dmtp_spec_width(
         drafts, dists, eff_rem, is_sampled, tau, kmin, gamma, total_drafts,
         dmtp_spec_conf_greedy_mode());
 }
@@ -1702,7 +1722,7 @@ public:
             if (shape.n_layers == 4) return 128;
             // Track A A2: 16K super-chunk + auto H_stripe=128 halves 40L MoE weight reloads (+1.3-1.5% @ 64K, -35ms @ 256K).
             // Auto-enable only when effective free VRAM after --vram-mb and non-arena reserves has ample headroom
-            // for 64K-320K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=512K (max 2M+ ctx).
+            // for 64K-512K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=1M (max 2M+ ctx).
             const size_t cap_vram = (vram_mb_override > 0)
                 ? std::min(free_vram, static_cast<size_t>(vram_mb_override) << 20)
                 : free_vram;
@@ -1711,7 +1731,7 @@ public:
                 + (!solospec_lora_path.empty() ? (320ULL << 20) : 0ULL);
             const size_t eff_free = (cap_vram > ext_res) ? (cap_vram - ext_res) : 0ULL;
             const bool auto_16k = (shape.n_layers >= 40)
-                               && (max_ctx >= 65536 && max_ctx <= 327680)
+                               && (max_ctx >= 65536 && max_ctx <= 524288)
                                && !cold_kv_enabled && !use_loop && drafter_v3_path.empty()
                                && (eff_free >= (26ULL << 30));
             return auto_16k ? 16384 : 8192;
@@ -1889,6 +1909,7 @@ public:
             }
 
             if (use_loop) {
+                engine->set_loop_gate_config(cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target);
                 engine->load_loop_adapter(loop_dir, loop_depth);
             }
             if (!drafter_dmtp_path.empty()) {
@@ -2272,10 +2293,8 @@ public:
                        dmtp_wait_ms, dmtp_bg_load_ms,
                        std::chrono::duration<double, std::milli>(t_dr2 - t_dg0).count());
 
-                if (dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv) {
+                if (dmtp_tree_mode_enabled()) {
                     max_tree_graph_T = std::max(max_tree_graph_T, TreeVerifyPlan::pack_bucket_4(dmtp_tree_size(), kTreeVerifyMaxNodes));
-                } else if (dmtp_tree_mode_enabled() && (engine->k4v4_only_kv || engine->defect_only_kv)) {
-                    printf("[OPTC-SERVER] Note: OPTC_DMTP_TREE_MODE disabled under --k4v4-only-kv / --defect-kv (using flat verify)\n");
                 }
 
                 // Wave Y3 (Goal 1a): Install read-only target-tail `st_aux` speculative hook BEFORE verify graph capture!
@@ -2378,8 +2397,12 @@ public:
                         }
                     }
                 }
-                if (!engine->k4v4_only_kv && !engine->defect_only_kv) {
-                    for (int tb = 4; tb <= max_tree_graph_T; tb += 4) {
+                // Track B B2.2 + B2.4: Tree Verify now supports K8V8, K4V4+Tail, AND A3 DEFECT+Tail!
+                // Capture T=6 alongside {4, 8, 12, 16} so Same-T Iso-Route Swap (`k_use=5`) has 0 padding!
+                if (max_tree_graph_T >= 4) {
+                    static constexpr int kTreeBuckets[] = {4, 6, 8, 12, 16, 20, 24, 28, 32};
+                    for (int tb : kTreeBuckets) {
+                        if (tb > max_tree_graph_T) break;
                         if (eager_all_graphs || tb <= 16) {
                             engine->capture_tree_verify_graph(tb);
                         } else {
@@ -2670,13 +2693,15 @@ public:
             : (drafter_v3 ? "rolling_kv_ar_v3"
                           : (drafter ? drafter->arch.c_str()
                                      : (solospec ? "solospec_m3" : "none")));
-        char hbuf[1536];
+        const auto loop_sum_h = engine ? engine->loop_adapter_summary() : LoopAdapterSummary{};
+        char hbuf[1792];
         std::snprintf(hbuf, sizeof(hbuf),
             "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
             "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
             "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
             "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
             "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d,"
+            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\",\"loop_gate_tau\":%.4f,\"loop_gate_target\":%.4f,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2696,6 +2721,11 @@ public:
             engine ? engine->prefill_idx_group : 2,
             static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
             engine ? engine->loop_depth : 1,
+            loop_sum_h.gate_enabled ? "true" : "false",
+            json_escape(loop_sum_h.gate_policy).c_str(),
+            json_escape(loop_sum_h.gate_mode).c_str(),
+            loop_sum_h.gate_tau,
+            loop_sum_h.gate_target,
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
@@ -3248,7 +3278,7 @@ public:
 
             auto find_prethink_split_pos = [&](const std::vector<int32_t>& ids, size_t min_base) -> size_t {
                 static const size_t kMinPrethinkLen = static_cast<size_t>(
-                    std::max(16, optc_env_int("OPTC_QWEN4_PRETHINK_MIN_LEN", 2048)));
+                    std::max(16, optc_env_int("OPTC_QWEN4_PRETHINK_MIN_LEN", 512)));
                 if (!qwen4_prethink_prefix_enabled() || think_open_tok < 0 || ids.size() < kMinPrethinkLen) {
                     return 0;
                 }
@@ -5519,7 +5549,7 @@ public:
                     adapt_b.reset(dmtp_B, dmtp_adaptive_b_hi(), dmtp_adaptive_b_lo(), dmtp_adaptive_b_alpha());
                     const bool sam_tail_ext   = dmtp_use_sam && dmtp_sam_tail_ext_enabled();
                     const float tau_sam_ext   = dmtp_sam_tail_tau();
-                    const bool tree_mode      = dmtp_tree_mode_enabled() && !engine->k4v4_only_kv && !engine->defect_only_kv;
+                    const bool tree_mode      = dmtp_tree_mode_enabled();
                     const int tree_size       = dmtp_tree_size();
                     const float tree_min_u    = dmtp_tree_min_uncert();
                     const auto& temp_ramp     = dmtp_draft_temp_ramp();
@@ -6459,7 +6489,8 @@ public:
                         const int k_use = std::min(
                             choose_dmtp_spec_width_local(
                                 dmtp_io.h_drafts_out, dmtp_io.h_dists_out,
-                                eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K),
+                                eff_rem, is_sampled_req, spec_conf_tau, spec_conf_kmin, spec_conf_gamma, cur_dmtp_K,
+                                bayesian_on ? &spec_ctrl_ : nullptr),
                             max_spec_drafts);
                         int n_dmtp_feats = 0;
                         if (bayesian_on && dmtp_io.h_dists_out != nullptr &&
@@ -6754,6 +6785,12 @@ public:
 
                         int n_acc = 0;
                         int32_t bonus_tok = 0;
+                        if (engine->loop_gate_enabled() && dmtp_io.d_dists_out != nullptr) {
+                            engine->set_loop_gate_draft_p1_from_dists(
+                                &dmtp_io.d_dists_out[0].probs[0],
+                                static_cast<int>(sizeof(dmtp::DmtpDraftDist) / sizeof(float)),
+                                dmtp::kDmtpSelectorTopK, k_use, T_verify);
+                        }
                         if (is_sampled_req) {
                             const dmtp::DmtpDraftDist* q_ptr = dmtp_io.h_dists_out;
                             if (n_sam_ext > 0) {
@@ -8094,7 +8131,7 @@ public:
             std::array<std::array<int32_t, 8>, q4::kDmtpBatchMaxSlots> slot_drafts{};
 
             // 1) Resolve per-slot K_i (mixed-slot CSR: K_i = 0 for ineligible / penalty / wrap / cold slots!)
-            // Clamp effective K so `T_verify <= 16` (`c=2->K=7, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside
+            // Clamp effective K so `T_verify <= 16` (`c=2->K=4, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside
             // BF16-TC MoE, bypassing ONLY when the user explicitly overrides `OPTC_BATCH_SPEC_K_LOW` / `_K_HIGH`
             // for the active bucket to a value exceeding `T_verify <= 16`.
             const int32_t k_low_ov    = optc_batch_spec_k_low_override();
@@ -9903,9 +9940,9 @@ private:
         // Wave Z6-5a/5b: Graphed batched verify + graphed batched DMTP draft beat plain decode across ALL c=2..8!
         batch_caps_.batch_spec_auto_max_slots      = q4::kDmtpBatchMaxSlots;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        // Auto mode enables full `c=2..8` (`K_low=7, K_high=1`); `submit_batch_step()` clamps effective K per step
-        // so `T_verify <= 16` unless an explicit env override exceeds it.
-        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
+        // Auto mode enables full `c=2..8` (`K_low=4, K_high=1`): K=4 keeps c=2 at T_verify=10 (smaller MoE
+        // fanout & faster DMTP draft than K=7/T=16, avoiding cold c=2 over-speculation while keeping 95%+ accept!).
+        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(4, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
         batch_caps_.max_slots_hardware             = batch_max_slots_configured_;
