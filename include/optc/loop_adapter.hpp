@@ -61,6 +61,86 @@ struct LoopConfig {
     std::vector<int> mixer_layers; // Typically [15, 19, 23, 27]
 };
 
+// Track B Rank 1 (B5 / H3): Dynamic Per-Token Entropy / Routing-Novelty Loop-2 Gate
+static constexpr int kLoopGateMaxSlots = 4; // Last 4 core layers (e.g. L24..27)
+static constexpr int kLoopGateMaxK     = 8; // Top-K experts tracked per layer
+
+enum class LoopGatePolicy : int {
+    Off     = 0, // Static Loop-2 (0-bit legacy parity)
+    Dynamic = 1, // Active per-token H3 dynamic Pass-2 gating
+    Auto    = 2, // Alias for Dynamic when loop_depth == 2
+};
+
+enum class LoopGateMode : int {
+    Hybrid    = 0, // Late-core router entropy + routing novelty + core drift + optional DMTP draft 1-p1
+    Router    = 1, // Late-core router entropy + routing novelty + core drift only
+    DraftConf = 2, // Draft uncertainty (1 - p1_draft) when available, else fallback to Hybrid
+};
+
+struct LoopGateConfig {
+    LoopGatePolicy policy       = LoopGatePolicy::Off;
+    LoopGateMode   mode         = LoopGateMode::Hybrid;
+    float          tau          = 0.55f;  // Score threshold: score >= tau -> Hard (run Pass 2); <= -1 -> all-1, >= 2 -> all-0
+    float          target_rate  = -1.0f;  // Optional PI target Pass-2 rate in [0.05, 0.50] (<= 0 disables PI)
+    float          w_entropy    = 0.45f;
+    float          w_novelty    = 0.25f;
+    float          w_draft      = 0.30f;
+    float          w_drift      = 0.15f;
+    float          pi_lr        = 0.02f;
+    int            late_layers  = kLoopGateMaxSlots; // 1..4
+    bool           prefill_gate = false;  // Phase 1: keep T >= 32 prefill static Loop-2
+
+    bool active() const noexcept {
+        return policy == LoopGatePolicy::Dynamic || policy == LoopGatePolicy::Auto;
+    }
+};
+
+struct LoopGateStats {
+    uint64_t total_tokens     = 0;
+    uint64_t pass2_tokens     = 0;
+    uint64_t batch_fast_skips = 0;
+    uint64_t batch_calls      = 0;
+    float    current_tau      = 0.55f;
+
+    double pass2_rate() const noexcept {
+        return (total_tokens > 0ULL) ? (static_cast<double>(pass2_tokens) / static_cast<double>(total_tokens)) : 0.0;
+    }
+};
+
+inline const char* loop_gate_policy_name(LoopGatePolicy p) noexcept {
+    switch (p) {
+        case LoopGatePolicy::Dynamic: return "dynamic";
+        case LoopGatePolicy::Auto:    return "auto";
+        default:                      return "off";
+    }
+}
+
+inline const char* loop_gate_mode_name(LoopGateMode m) noexcept {
+    switch (m) {
+        case LoopGateMode::Router:    return "router";
+        case LoopGateMode::DraftConf: return "draft-conf";
+        default:                      return "hybrid";
+    }
+}
+
+inline LoopGatePolicy parse_loop_gate_policy(const std::string& raw) noexcept {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (s == "dynamic" || s == "on" || s == "1" || s == "true") return LoopGatePolicy::Dynamic;
+    if (s == "auto") return LoopGatePolicy::Auto;
+    return LoopGatePolicy::Off;
+}
+
+inline LoopGateMode parse_loop_gate_mode(const std::string& raw) noexcept {
+    std::string s;
+    s.reserve(raw.size());
+    for (char c : raw) s.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    if (s == "router" || s == "moe") return LoopGateMode::Router;
+    if (s == "draft-conf" || s == "draft_conf" || s == "draft") return LoopGateMode::DraftConf;
+    return LoopGateMode::Hybrid;
+}
+
 namespace loop_detail {
 
 inline void cuda_check(cudaError_t err, const char* file, int line) {
@@ -1567,6 +1647,329 @@ inline void launch_loop_bf16_linear(
     }
 }
 
+// ============================================================================
+// Track B Rank 1 (B5 / H3) Dynamic Loop-2 Gate Kernels (0B Spills, Graph-Safe)
+// ============================================================================
+
+// Accumulates normalized router top-K entropy H_route in [0, 1] and temporal routing
+// novelty N_route in [0, 1] for one late-core Pass-0 layer (`slot_idx` in 0..3).
+// Grid: <<<T, 32>>> (1 warp per token, < 1.5 us).
+__global__ __launch_bounds__(32, 8)
+void loop_gate_accum_router_kernel(
+    const int32_t* __restrict__ raw_exp,       // [T, K]
+    const float*   __restrict__ raw_w,         // [T, K]
+    int32_t*       __restrict__ prev_exp,      // [4, 8] persistent previous committed token experts (-1 = none)
+    int32_t*       __restrict__ batch_exp,     // [4, batch_cap, 8] saved for spec commit (nullable)
+    float*         __restrict__ h_sum,         // [T]
+    float*         __restrict__ n_sum,         // [T]
+    int T, int K, int slot_idx, int batch_cap, int update_prev_inplace
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T || threadIdx.x != 0) return;
+
+    const int eff_k = (K > kLoopGateMaxK) ? kLoopGateMaxK : ((K < 1) ? 1 : K);
+    const int32_t* cur_e = raw_exp + static_cast<size_t>(t) * K;
+    const float*   cur_w = raw_w   + static_cast<size_t>(t) * K;
+
+    int32_t e_local[kLoopGateMaxK];
+    float   w_local[kLoopGateMaxK];
+    float   w_tot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kLoopGateMaxK; ++k) {
+        if (k < eff_k) {
+            e_local[k] = cur_e[k];
+            const float wk = fmaxf(cur_w[k], 0.0f);
+            w_local[k] = wk;
+            w_tot += wk;
+        } else {
+            e_local[k] = -1;
+            w_local[k] = 0.0f;
+        }
+    }
+
+    // Normalized Shannon entropy H in [0, 1]
+    float h_val = 0.0f;
+    if (eff_k > 1 && w_tot > 1e-12f) {
+        const float inv_wt = 1.0f / w_tot;
+        float ent = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kLoopGateMaxK; ++k) {
+            if (k < eff_k) {
+                const float p = w_local[k] * inv_wt;
+                if (p > 1e-7f) ent -= p * __logf(p);
+            }
+        }
+        h_val = fminf(1.0f, fmaxf(0.0f, ent / __logf(static_cast<float>(eff_k))));
+    }
+
+    // Temporal routing novelty N = 1 - |E_t \cap E_{t-1}| / K
+    const int32_t* ref_e = (t == 0)
+        ? (prev_exp + static_cast<size_t>(slot_idx) * kLoopGateMaxK)
+        : (raw_exp + static_cast<size_t>(t - 1) * K);
+    const bool has_ref = (ref_e[0] >= 0);
+    float n_val = 0.0f;
+    if (has_ref) {
+        int overlap = 0;
+#pragma unroll
+        for (int k = 0; k < kLoopGateMaxK; ++k) {
+            if (k < eff_k) {
+                const int32_t ek = e_local[k];
+                bool found = false;
+#pragma unroll
+                for (int j = 0; j < kLoopGateMaxK; ++j) {
+                    if (j < eff_k && ref_e[j] == ek) found = true;
+                }
+                if (found) ++overlap;
+            }
+        }
+        n_val = 1.0f - static_cast<float>(overlap) / static_cast<float>(eff_k);
+    }
+
+    if (slot_idx == 0) {
+        h_sum[t] = h_val;
+        n_sum[t] = n_val;
+    } else {
+        h_sum[t] += h_val;
+        n_sum[t] += n_val;
+    }
+
+    if (batch_exp != nullptr && t < batch_cap) {
+        int32_t* dst_b = batch_exp + (static_cast<size_t>(slot_idx) * batch_cap + static_cast<size_t>(t)) * kLoopGateMaxK;
+#pragma unroll
+        for (int k = 0; k < kLoopGateMaxK; ++k) dst_b[k] = e_local[k];
+    }
+    if (update_prev_inplace && t == T - 1) {
+        int32_t* dst_p = prev_exp + static_cast<size_t>(slot_idx) * kLoopGateMaxK;
+#pragma unroll
+        for (int k = 0; k < kLoopGateMaxK; ++k) dst_p[k] = e_local[k];
+    }
+}
+
+// Commits the last accepted token's late-core expert sets into `prev_exp` after speculative verify.
+// Grid: <<<4, 32>>>
+__global__ __launch_bounds__(32, 8)
+void loop_gate_commit_prev_exp_kernel(
+    const int32_t* __restrict__ batch_exp, // [4, batch_cap, 8]
+    int32_t*       __restrict__ prev_exp,  // [4, 8]
+    const int32_t* __restrict__ d_n_commit, // nullable -> use `n_commit_imm`
+    int n_commit_imm, int batch_cap
+) {
+    const int slot = static_cast<int>(blockIdx.x);
+    const int lane = static_cast<int>(threadIdx.x);
+    if (slot >= kLoopGateMaxSlots || lane >= kLoopGateMaxK) return;
+    const int nc = (d_n_commit != nullptr) ? (*d_n_commit) : n_commit_imm;
+    if (nc <= 0) return;
+    const int t_idx = (nc - 1 < batch_cap) ? (nc - 1) : (batch_cap - 1);
+    prev_exp[slot * kLoopGateMaxK + lane] =
+        batch_exp[(static_cast<size_t>(slot) * batch_cap + static_cast<size_t>(t_idx)) * kLoopGateMaxK + lane];
+}
+
+// Extracts top-1 probability `p1` from an array of draft distributions (`probs_base + i * stride_floats`).
+// In DMTP verify of T tokens: position t in [0..T-2] predicts draft slot t -> probs[0..dist_k-1];
+// position t == T-1 (bonus slot) or all-zero greedy probs -> -1.0f (fallback to router+drift).
+// Grid: <<<1, 32>>> (grid-stride handles T_verify up to 64+).
+__global__ __launch_bounds__(32, 4)
+void loop_gate_extract_draft_p1_kernel(
+    const float* __restrict__ probs_base,
+    int stride_floats,
+    int dist_k,
+    int n_drafts,
+    int T_verify,
+    float* __restrict__ draft_p1_out
+) {
+    for (int t = static_cast<int>(threadIdx.x); t < T_verify; t += 32) {
+        if (probs_base == nullptr || t >= n_drafts || dist_k <= 0) {
+            draft_p1_out[t] = -1.0f;
+            continue;
+        }
+        const float* p = probs_base + static_cast<size_t>(t) * static_cast<size_t>(stride_floats);
+        float pmax = 0.0f;
+        float psum = 0.0f;
+        for (int k = 0; k < dist_k; ++k) {
+            const float v = p[k];
+            if (v > 0.0f) psum += v;
+            if (v > pmax) pmax = v;
+        }
+        draft_p1_out[t] = (psum > 1e-6f) ? fminf(1.0f, fmaxf(0.0f, pmax)) : -1.0f;
+    }
+}
+
+// Evaluates per-token Loop-2 difficulty scores at Layer (core_end - 1) Pass-0 exit, computes
+// `gate_mask[t] in {0, 1}`, auto-clears `draft_p1[t]` to -1.0f after consumption (preventing staleness
+// across plain T=1 / SAM / tree switches), optionally updates PI threshold `*tau_dev`, updates atomic stats,
+// and drives CUDA Graph `cudaGraphCondTypeIf` handles (`if_pass2_h`, `if_mirror_h`).
+// Grid: <<<1, 256>>> (< 2 us for T <= 16).
+__global__ __launch_bounds__(256, 4)
+void loop_gate_eval_and_set_cond_kernel(
+    const __nv_bfloat16* __restrict__ dX_cur,      // [T, 8192] Pass-0 core exit
+    const __nv_bfloat16* __restrict__ d_anchor,    // [T, 8192] Pre-core anchor
+    const float*         __restrict__ h_sum,       // [T]
+    const float*         __restrict__ n_sum,       // [T]
+    float*               __restrict__ draft_p1,    // [T] (-1.0f = unavailable; auto-cleared after read; nullable)
+    float*               __restrict__ score_out,   // [T]
+    uint8_t*             __restrict__ mask_out,    // [T]
+    int32_t*             __restrict__ k_hard_out,  // [1] (nullable)
+    float*               __restrict__ tau_dev,     // [1]
+    uint64_t*            __restrict__ stats_out,   // [4]: total_tok, pass2_tok, fast_skips, calls (nullable)
+    int T,
+    int n_late_layers,
+    int gate_mode, // 0=Hybrid, 1=Router, 2=DraftConf
+    float w_entropy,
+    float w_novelty,
+    float w_draft,
+    float w_drift,
+    float target_rate,
+    float pi_lr,
+    int use_cond_handles
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    , cudaGraphConditionalHandle if_pass2_h = 0
+    , cudaGraphConditionalHandle if_mirror_h = 0
+#endif
+) {
+    __shared__ float smem2[2][8];
+    __shared__ int   sh_k_hard;
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) sh_k_hard = 0;
+    __syncthreads();
+
+    const float inv_layers = (n_late_layers > 0) ? (1.0f / static_cast<float>(n_late_layers)) : 1.0f;
+    const float tau_cur = (tau_dev != nullptr) ? (*tau_dev) : 0.55f;
+    const bool need_drift = (w_drift > 0.0f) && (dX_cur != nullptr) && (d_anchor != nullptr);
+
+    // 8192 BF16 = 1024 uint4 per token -> 4 uint4/thread across 256 threads
+    constexpr int kU4PerTok = kLoopStreamWidth / 8; // 1024
+    for (int t = 0; t < T; ++t) {
+        float r_drift = 0.0f;
+        if (need_drift) {
+            const uint4* xp = reinterpret_cast<const uint4*>(dX_cur   + static_cast<size_t>(t) * kLoopStreamWidth);
+            const uint4* ap = reinterpret_cast<const uint4*>(d_anchor + static_cast<size_t>(t) * kLoopStreamWidth);
+            float d2 = 0.0f;
+            float a2 = 0.0f;
+#pragma unroll
+            for (int it = 0; it < 4; ++it) {
+                const int idx = tid + it * 256;
+                if (idx < kU4PerTok) {
+                    const uint4 xv = xp[idx];
+                    const uint4 av = ap[idx];
+                    const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                    const __nv_bfloat162* ab = reinterpret_cast<const __nv_bfloat162*>(&av);
+#pragma unroll
+                    for (int p = 0; p < 4; ++p) {
+                        const float2 xf = __bfloat1622float2(xb[p]);
+                        const float2 af = __bfloat1622float2(ab[p]);
+                        const float dx0 = xf.x - af.x;
+                        const float dx1 = xf.y - af.y;
+                        d2 = fmaf(dx0, dx0, fmaf(dx1, dx1, d2));
+                        a2 = fmaf(af.x, af.x, fmaf(af.y, af.y, a2));
+                    }
+                }
+            }
+            float sum_d2 = 0.0f, sum_a2 = 0.0f;
+            block_reduce_sum2_256(d2, a2, smem2, sum_d2, sum_a2);
+            if (tid == 0) {
+                r_drift = fminf(1.0f, sqrtf(sum_d2 / fmaxf(sum_a2, 1e-6f)));
+            }
+        }
+        if (tid == 0) {
+            const float h_avg = (h_sum != nullptr) ? (h_sum[t] * inv_layers) : 0.0f;
+            const float n_avg = (n_sum != nullptr) ? (n_sum[t] * inv_layers) : 0.0f;
+            float p1 = -1.0f;
+            if (draft_p1 != nullptr) {
+                p1 = draft_p1[t];
+                draft_p1[t] = -1.0f; // Auto-clear after consumption so plain T=1 / SAM / tree never read stale p1!
+            }
+            const bool has_p1 = (p1 >= 0.0f);
+            const float u_dr  = has_p1 ? fminf(1.0f, fmaxf(0.0f, 1.0f - p1)) : 0.0f;
+
+            float score = 0.0f;
+            if (gate_mode == 2 && has_p1) {
+                score = u_dr;
+            } else {
+                const float eff_wd = (gate_mode != 1 && has_p1) ? w_draft : 0.0f;
+                const float wsum = fmaxf(w_entropy + w_novelty + w_drift + eff_wd, 1e-6f);
+                score = (w_entropy * h_avg + w_novelty * n_avg + w_drift * r_drift + eff_wd * u_dr) / wsum;
+            }
+            score_out[t] = score;
+
+            uint8_t m = 0u;
+            if (tau_cur <= -1.0f) {
+                m = 1u;
+            } else if (tau_cur >= 2.0f) {
+                m = 0u;
+            } else {
+                m = (score >= tau_cur) ? 1u : 0u;
+            }
+            mask_out[t] = m;
+            if (m != 0u) sh_k_hard += 1;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int kh = sh_k_hard;
+        if (k_hard_out != nullptr) *k_hard_out = kh;
+        if (stats_out != nullptr) {
+            atomicAdd(reinterpret_cast<unsigned long long*>(&stats_out[0]), static_cast<unsigned long long>(T));
+            atomicAdd(reinterpret_cast<unsigned long long*>(&stats_out[1]), static_cast<unsigned long long>(kh));
+            if (kh == 0) {
+                atomicAdd(reinterpret_cast<unsigned long long*>(&stats_out[2]), 1ULL);
+            }
+            atomicAdd(reinterpret_cast<unsigned long long*>(&stats_out[3]), 1ULL);
+        }
+        if (tau_dev != nullptr && target_rate > 0.0f && tau_cur > -1.0f && tau_cur < 2.0f && T > 0) {
+            // Regulate actual Pass-2 execution rate (1.0 when Pass-2 fires, 0.0 when fast-skipped;
+            // identical to kh/T for T=1 and prevents T=8..16 batch-OR inflation under speculative verify).
+            const float obs = (kh > 0) ? 1.0f : 0.0f;
+            const float next_tau = fminf(0.98f, fmaxf(0.05f, tau_cur + pi_lr * (obs - target_rate)));
+            *tau_dev = next_tau;
+        }
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        if (use_cond_handles) {
+            cudaGraphSetConditional(if_pass2_h,  (kh > 0)  ? 1u : 0u);
+            cudaGraphSetConditional(if_mirror_h, (kh == 0) ? 1u : 0u);
+        }
+#endif
+    }
+}
+
+// Restores Pass-0 residual `d_s_prev[t]` into `dX[t]` for Easy tokens (`gate_mask[t] == 0`)
+// at Layer (core_end - 1) Pass-2 exit in mixed speculative batches (`1 <= k_hard < T`).
+// Grid: <<<dim3(T, 4), 256>>> (< 1.5 us; Hard tokens return immediately with 0 writes).
+__global__ __launch_bounds__(256, 4)
+void loop_gate_restore_easy_dX_kernel(
+    __nv_bfloat16*       __restrict__ dX,
+    const __nv_bfloat16* __restrict__ d_s_prev,
+    const uint8_t*       __restrict__ gate_mask,
+    int T
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    if (t >= T || h >= kLoopHcCount) return;
+    if (gate_mask[t] != 0u) return;
+
+    const size_t base = static_cast<size_t>(t) * kLoopStreamWidth + static_cast<size_t>(h) * kLoopHiddenSize;
+    uint4*       dst = reinterpret_cast<uint4*>(dX       + base);
+    const uint4* src = reinterpret_cast<const uint4*>(d_s_prev + base);
+    // 2048 BF16 = 256 uint4 -> 1 uint4 per thread!
+    dst[threadIdx.x] = src[threadIdx.x];
+}
+
+// Helper kernel to reset `prev_exp` to -1 and `draft_p1` to -1.0f on sequence reset (100% CUDA-Graph safe).
+__global__ __launch_bounds__(64, 4)
+void loop_gate_reset_state_kernel(
+    int32_t* __restrict__ prev_exp,
+    float*   __restrict__ draft_p1,
+    int max_T
+) {
+    const int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < kLoopGateMaxSlots * kLoopGateMaxK) {
+        prev_exp[idx] = -1;
+    }
+    if (draft_p1 != nullptr && idx < max_T) {
+        draft_p1[idx] = -1.0f;
+    }
+}
+
 } // namespace loop_kernels
 
 // ============================================================================
@@ -1658,6 +2061,21 @@ public:
         d_mixed_  = nullptr;
         d_rms_a_  = nullptr;
         d_tc_splitk_ = nullptr;
+        d_gate_h_sum_     = nullptr;
+        d_gate_n_sum_     = nullptr;
+        d_gate_prev_exp_  = nullptr;
+        d_gate_batch_exp_ = nullptr;
+        d_gate_draft_p1_  = nullptr;
+        d_gate_score_     = nullptr;
+        d_gate_mask_      = nullptr;
+        d_gate_k_hard_    = nullptr;
+        d_gate_tau_dev_   = nullptr;
+        d_gate_stats_     = nullptr;
+        gate_batch_cap_   = 0;
+        if (h_gate_k_hard_pinned_) {
+            cudaFreeHost(h_gate_k_hard_pinned_);
+            h_gate_k_hard_pinned_ = nullptr;
+        }
     }
 
     // Loads loop adapter from `<loop_dir>/mlx/default_t{2,3}/loop_adapter_mlx.{json,safetensors}`
@@ -1956,33 +2374,73 @@ public:
         const int sk_elems = loop_kernels::kLoopTcSplitKMax * sk_T * max_rank;
         const uint64_t sz_tc_sk  = static_cast<uint64_t>(sk_elems) * sizeof(float);
 
+        // Track B B5: Dynamic Loop-2 Gate scratch (~16 KiB total)
+        const int g_bcap = std::min(max_T, 64);
+        const uint64_t sz_g_hsum  = t64 * sizeof(float);
+        const uint64_t sz_g_nsum  = t64 * sizeof(float);
+        const uint64_t sz_g_prev  = static_cast<uint64_t>(kLoopGateMaxSlots * kLoopGateMaxK) * sizeof(int32_t);
+        const uint64_t sz_g_bexp  = static_cast<uint64_t>(kLoopGateMaxSlots * g_bcap * kLoopGateMaxK) * sizeof(int32_t);
+        const uint64_t sz_g_dp1   = t64 * sizeof(float);
+        const uint64_t sz_g_score = t64 * sizeof(float);
+        const uint64_t sz_g_mask  = t64 * sizeof(uint8_t);
+        const uint64_t sz_g_kh    = sizeof(int32_t);
+        const uint64_t sz_g_tau   = sizeof(float);
+        const uint64_t sz_g_stats = 4ULL * sizeof(uint64_t);
+
         uint64_t off = 0;
-        const uint64_t off_anchor = off; off = loop_detail::align_up(off + sz_anchor);
-        const uint64_t off_s_prev = off; off = loop_detail::align_up(off + sz_s_prev);
-        const uint64_t off_cat    = off; off = loop_detail::align_up(off + sz_cat);
-        const uint64_t off_mid    = off; off = loop_detail::align_up(off + sz_mid);
-        const uint64_t off_delta  = off; off = loop_detail::align_up(off + sz_delta);
-        const uint64_t off_mixed  = off; off = loop_detail::align_up(off + sz_mixed);
-        const uint64_t off_rms_a  = off; off = loop_detail::align_up(off + sz_rms_a);
-        const uint64_t off_tc_sk  = off; off = loop_detail::align_up(off + sz_tc_sk);
+        const uint64_t off_anchor  = off; off = loop_detail::align_up(off + sz_anchor);
+        const uint64_t off_s_prev  = off; off = loop_detail::align_up(off + sz_s_prev);
+        const uint64_t off_cat     = off; off = loop_detail::align_up(off + sz_cat);
+        const uint64_t off_mid     = off; off = loop_detail::align_up(off + sz_mid);
+        const uint64_t off_delta   = off; off = loop_detail::align_up(off + sz_delta);
+        const uint64_t off_mixed   = off; off = loop_detail::align_up(off + sz_mixed);
+        const uint64_t off_rms_a   = off; off = loop_detail::align_up(off + sz_rms_a);
+        const uint64_t off_tc_sk   = off; off = loop_detail::align_up(off + sz_tc_sk);
+        const uint64_t off_g_hsum  = off; off = loop_detail::align_up(off + sz_g_hsum);
+        const uint64_t off_g_nsum  = off; off = loop_detail::align_up(off + sz_g_nsum);
+        const uint64_t off_g_prev  = off; off = loop_detail::align_up(off + sz_g_prev);
+        const uint64_t off_g_bexp  = off; off = loop_detail::align_up(off + sz_g_bexp);
+        const uint64_t off_g_dp1   = off; off = loop_detail::align_up(off + sz_g_dp1);
+        const uint64_t off_g_score = off; off = loop_detail::align_up(off + sz_g_score);
+        const uint64_t off_g_mask  = off; off = loop_detail::align_up(off + sz_g_mask);
+        const uint64_t off_g_kh    = off; off = loop_detail::align_up(off + sz_g_kh);
+        const uint64_t off_g_tau   = off; off = loop_detail::align_up(off + sz_g_tau);
+        const uint64_t off_g_stats = off; off = loop_detail::align_up(off + sz_g_stats);
 
         OPTC_LOOP_CK(cudaMalloc(&d_scratch_, static_cast<size_t>(off)));
         auto* base = static_cast<uint8_t*>(d_scratch_);
-        d_anchor_    = reinterpret_cast<__nv_bfloat16*>(base + off_anchor);
-        d_s_prev_    = reinterpret_cast<__nv_bfloat16*>(base + off_s_prev);
-        d_cat_       = reinterpret_cast<__nv_bfloat16*>(base + off_cat);
-        d_mid_       = reinterpret_cast<__nv_bfloat16*>(base + off_mid);
-        d_delta_     = reinterpret_cast<__nv_bfloat16*>(base + off_delta);
-        d_mixed_     = reinterpret_cast<float*>(base + off_mixed);
-        d_rms_a_     = reinterpret_cast<float*>(base + off_rms_a);
-        d_tc_splitk_ = reinterpret_cast<float*>(base + off_tc_sk);
+        d_anchor_         = reinterpret_cast<__nv_bfloat16*>(base + off_anchor);
+        d_s_prev_         = reinterpret_cast<__nv_bfloat16*>(base + off_s_prev);
+        d_cat_            = reinterpret_cast<__nv_bfloat16*>(base + off_cat);
+        d_mid_            = reinterpret_cast<__nv_bfloat16*>(base + off_mid);
+        d_delta_          = reinterpret_cast<__nv_bfloat16*>(base + off_delta);
+        d_mixed_          = reinterpret_cast<float*>(base + off_mixed);
+        d_rms_a_          = reinterpret_cast<float*>(base + off_rms_a);
+        d_tc_splitk_      = reinterpret_cast<float*>(base + off_tc_sk);
+        d_gate_h_sum_     = reinterpret_cast<float*>(base + off_g_hsum);
+        d_gate_n_sum_     = reinterpret_cast<float*>(base + off_g_nsum);
+        d_gate_prev_exp_  = reinterpret_cast<int32_t*>(base + off_g_prev);
+        d_gate_batch_exp_ = reinterpret_cast<int32_t*>(base + off_g_bexp);
+        d_gate_draft_p1_  = reinterpret_cast<float*>(base + off_g_dp1);
+        d_gate_score_     = reinterpret_cast<float*>(base + off_g_score);
+        d_gate_mask_      = reinterpret_cast<uint8_t*>(base + off_g_mask);
+        d_gate_k_hard_    = reinterpret_cast<int32_t*>(base + off_g_kh);
+        d_gate_tau_dev_   = reinterpret_cast<float*>(base + off_g_tau);
+        d_gate_stats_     = reinterpret_cast<uint64_t*>(base + off_g_stats);
+        gate_batch_cap_   = g_bcap;
         tc_splitk_max_elems_ = sk_elems;
+
+        OPTC_LOOP_CK(cudaHostAlloc(&h_gate_k_hard_pinned_, sizeof(int32_t), cudaHostAllocDefault));
+        *h_gate_k_hard_pinned_ = 0;
 
         OPTC_LOOP_CK(cudaEventCreateWithFlags(&ev_s_prev_ready_, cudaEventDisableTiming));
         OPTC_LOOP_CK(cudaEventCreateWithFlags(&ev_mixer_done_, cudaEventDisableTiming));
 
         scratch_vram_bytes_ = static_cast<size_t>(off);
         max_T_ = max_T;
+        reset_gate_state(nullptr);
+        reset_gate_stats(nullptr);
+        sync_gate_tau_to_device(nullptr);
     }
 
     bool loaded() const noexcept { return loaded_; }
@@ -1999,6 +2457,152 @@ public:
 
     const __nv_bfloat16* d_anchor() const noexcept { return d_anchor_; }
     const __nv_bfloat16* d_s_prev() const noexcept { return d_s_prev_; }
+
+    // Track B Rank 1 (B5): Dynamic Loop-2 Gate configuration, runtime hooks & telemetry
+    const LoopGateConfig& gate_config() const noexcept { return gate_cfg_; }
+    bool gate_enabled() const noexcept {
+        return enabled() && cfg_.num_passes == 2 && gate_cfg_.active();
+    }
+    const uint8_t* d_gate_mask() const noexcept { return d_gate_mask_; }
+    const float*   d_gate_score() const noexcept { return d_gate_score_; }
+    float*         d_gate_draft_p1() noexcept { return d_gate_draft_p1_; }
+    int32_t*       d_gate_k_hard() noexcept { return d_gate_k_hard_; }
+    int32_t*       h_gate_k_hard_pinned() noexcept { return h_gate_k_hard_pinned_; }
+
+    int gate_late_layer_slot(int li) const noexcept {
+        const int n_late = std::max(1, std::min(kLoopGateMaxSlots, gate_cfg_.late_layers));
+        const int start_li = std::max(cfg_.core_start, cfg_.core_end - n_late);
+        if (li < start_li || li >= cfg_.core_end) return -1;
+        return li - start_li;
+    }
+
+    int gate_effective_late_layers() const noexcept {
+        const int n_late = std::max(1, std::min(kLoopGateMaxSlots, gate_cfg_.late_layers));
+        return std::max(1, std::min(n_late, cfg_.core_end - cfg_.core_start));
+    }
+
+    void set_gate_config(const LoopGateConfig& cfg, cudaStream_t st = nullptr) {
+        gate_cfg_ = cfg;
+        gate_cfg_.late_layers = std::max(1, std::min(kLoopGateMaxSlots, gate_cfg_.late_layers));
+        if (gate_cfg_.target_rate > 0.0f) {
+            gate_cfg_.target_rate = std::max(0.05f, std::min(0.50f, gate_cfg_.target_rate));
+        }
+        sync_gate_tau_to_device(st);
+    }
+
+    void sync_gate_tau_to_device(cudaStream_t st = nullptr) {
+        if (!d_gate_tau_dev_) return;
+        const float tau = gate_cfg_.tau;
+        if (st != nullptr) {
+            OPTC_LOOP_CK(cudaMemcpyAsync(d_gate_tau_dev_, &tau, sizeof(float), cudaMemcpyHostToDevice, st));
+        } else {
+            OPTC_LOOP_CK(cudaMemcpy(d_gate_tau_dev_, &tau, sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
+
+    void reset_gate_state(cudaStream_t st = nullptr) {
+        if (!d_gate_prev_exp_ || max_T_ <= 0) return;
+        const int n = std::max(kLoopGateMaxSlots * kLoopGateMaxK, max_T_);
+        loop_kernels::loop_gate_reset_state_kernel<<<(n + 63) / 64, 64, 0, st>>>(
+            d_gate_prev_exp_, d_gate_draft_p1_, max_T_);
+    }
+
+    void clear_gate_draft_p1(int T, cudaStream_t st = nullptr) {
+        if (!d_gate_draft_p1_ || T <= 0) return;
+        const int n = std::min(T, max_T_);
+        loop_kernels::loop_gate_extract_draft_p1_kernel<<<1, 32, 0, st>>>(
+            nullptr, 0, 0, 0, n, d_gate_draft_p1_);
+    }
+
+    void enqueue_gate_set_draft_p1_from_dists(
+        const float* probs_base, int stride_floats, int dist_k,
+        int n_drafts, int T_verify, cudaStream_t st
+    ) {
+        if (!d_gate_draft_p1_ || T_verify <= 0) return;
+        const int n = std::min(T_verify, max_T_);
+        loop_kernels::loop_gate_extract_draft_p1_kernel<<<1, 32, 0, st>>>(
+            probs_base, stride_floats, dist_k, n_drafts, n, d_gate_draft_p1_);
+    }
+
+    void reset_gate_stats(cudaStream_t st = nullptr) {
+        if (!d_gate_stats_) return;
+        if (st != nullptr) {
+            OPTC_LOOP_CK(cudaMemsetAsync(d_gate_stats_, 0, 4 * sizeof(uint64_t), st));
+        } else {
+            OPTC_LOOP_CK(cudaMemset(d_gate_stats_, 0, 4 * sizeof(uint64_t)));
+        }
+    }
+
+    LoopGateStats read_gate_stats(cudaStream_t st = nullptr) const {
+        LoopGateStats out{};
+        out.current_tau = gate_cfg_.tau;
+        if (!d_gate_stats_) return out;
+        uint64_t raw[4] = {0, 0, 0, 0};
+        float tau_now = gate_cfg_.tau;
+        if (st != nullptr) cudaStreamSynchronize(st);
+        if (cudaMemcpy(raw, d_gate_stats_, sizeof(raw), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            out.total_tokens     = raw[0];
+            out.pass2_tokens     = raw[1];
+            out.batch_fast_skips = raw[2];
+            out.batch_calls      = raw[3];
+        }
+        if (d_gate_tau_dev_ && cudaMemcpy(&tau_now, d_gate_tau_dev_, sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            out.current_tau = tau_now;
+        }
+        return out;
+    }
+
+    void enqueue_gate_accum_router(
+        const int32_t* raw_exp, const float* raw_w,
+        int T, int K, int slot_idx, bool spec_read_only, cudaStream_t st
+    ) {
+        if (!d_gate_h_sum_ || !raw_exp || !raw_w || T <= 0 || slot_idx < 0 || slot_idx >= kLoopGateMaxSlots) return;
+        check_scratch(T);
+        // Only update `prev_exp` in-place when `!spec_read_only && T == 1`; for `T >= 2` avoid cross-CTA race
+        // between block 0 (reading prev_exp) and block T-1 (writing prev_exp) by committing after the loop.
+        const int upd_inplace = (!spec_read_only && T == 1) ? 1 : 0;
+        loop_kernels::loop_gate_accum_router_kernel<<<static_cast<unsigned>(T), 32, 0, st>>>(
+            raw_exp, raw_w, d_gate_prev_exp_, d_gate_batch_exp_,
+            d_gate_h_sum_, d_gate_n_sum_,
+            T, K, slot_idx, gate_batch_cap_, upd_inplace);
+    }
+
+    void enqueue_gate_commit_prev_exp(int n_commit, cudaStream_t st, const int32_t* d_n_commit = nullptr) {
+        if (!d_gate_batch_exp_ || !d_gate_prev_exp_) return;
+        loop_kernels::loop_gate_commit_prev_exp_kernel<<<kLoopGateMaxSlots, 32, 0, st>>>(
+            d_gate_batch_exp_, d_gate_prev_exp_, d_n_commit, n_commit, gate_batch_cap_);
+    }
+
+    void enqueue_gate_eval(
+        const __nv_bfloat16* dX_cur, int T, cudaStream_t st,
+        bool use_cond_handles = false
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        , cudaGraphConditionalHandle if_pass2_h = 0
+        , cudaGraphConditionalHandle if_mirror_h = 0
+#endif
+    ) {
+        if (T <= 0) return;
+        check_scratch(T);
+        loop_kernels::loop_gate_eval_and_set_cond_kernel<<<1, 256, 0, st>>>(
+            dX_cur, d_anchor_, d_gate_h_sum_, d_gate_n_sum_, d_gate_draft_p1_,
+            d_gate_score_, d_gate_mask_, d_gate_k_hard_, d_gate_tau_dev_, d_gate_stats_,
+            T, gate_effective_late_layers(), static_cast<int>(gate_cfg_.mode),
+            gate_cfg_.w_entropy, gate_cfg_.w_novelty, gate_cfg_.w_draft, gate_cfg_.w_drift,
+            gate_cfg_.target_rate, gate_cfg_.pi_lr,
+            use_cond_handles ? 1 : 0
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+            , if_pass2_h, if_mirror_h
+#endif
+        );
+    }
+
+    void enqueue_gate_restore_easy_dX(__nv_bfloat16* dX, int T, cudaStream_t st) {
+        if (T <= 0 || !d_gate_mask_ || !d_s_prev_) return;
+        check_scratch(T);
+        const dim3 grid(static_cast<unsigned>(T), static_cast<unsigned>(kLoopHcCount));
+        loop_kernels::loop_gate_restore_easy_dX_kernel<<<grid, 256, 0, st>>>(
+            dX, d_s_prev_, d_gate_mask_, T);
+    }
 
     bool is_mixer_layer(int li) const noexcept {
         if (!loaded_ || li < 0 || li >= kLoopMaxLayers) return false;
@@ -2187,6 +2791,19 @@ private:
         tc_splitk_max_elems_ = o.tc_splitk_max_elems_;
         ev_s_prev_ready_    = o.ev_s_prev_ready_;
         ev_mixer_done_      = o.ev_mixer_done_;
+        gate_cfg_           = o.gate_cfg_;
+        d_gate_h_sum_       = o.d_gate_h_sum_;
+        d_gate_n_sum_       = o.d_gate_n_sum_;
+        d_gate_prev_exp_    = o.d_gate_prev_exp_;
+        d_gate_batch_exp_   = o.d_gate_batch_exp_;
+        d_gate_draft_p1_    = o.d_gate_draft_p1_;
+        d_gate_score_       = o.d_gate_score_;
+        d_gate_mask_        = o.d_gate_mask_;
+        d_gate_k_hard_      = o.d_gate_k_hard_;
+        d_gate_tau_dev_     = o.d_gate_tau_dev_;
+        d_gate_stats_       = o.d_gate_stats_;
+        gate_batch_cap_     = o.gate_batch_cap_;
+        h_gate_k_hard_pinned_ = o.h_gate_k_hard_pinned_;
         last_error_         = std::move(o.last_error_);
         resolved_dir_       = std::move(o.resolved_dir_);
 
@@ -2207,6 +2824,18 @@ private:
         o.tc_splitk_max_elems_ = 0;
         o.ev_s_prev_ready_    = nullptr;
         o.ev_mixer_done_      = nullptr;
+        o.d_gate_h_sum_       = nullptr;
+        o.d_gate_n_sum_       = nullptr;
+        o.d_gate_prev_exp_    = nullptr;
+        o.d_gate_batch_exp_   = nullptr;
+        o.d_gate_draft_p1_    = nullptr;
+        o.d_gate_score_       = nullptr;
+        o.d_gate_mask_        = nullptr;
+        o.d_gate_k_hard_      = nullptr;
+        o.d_gate_tau_dev_     = nullptr;
+        o.d_gate_stats_       = nullptr;
+        o.gate_batch_cap_     = 0;
+        o.h_gate_k_hard_pinned_ = nullptr;
         o.mixer_slot_.fill(-1);
     }
 
@@ -2239,6 +2868,21 @@ private:
     int            tc_splitk_max_elems_ = 0;
     cudaEvent_t    ev_s_prev_ready_ = nullptr;
     cudaEvent_t    ev_mixer_done_   = nullptr;
+
+    // Track B Rank 1 (B5): Dynamic Loop-2 Gate state
+    LoopGateConfig gate_cfg_{};
+    float*         d_gate_h_sum_     = nullptr;
+    float*         d_gate_n_sum_     = nullptr;
+    int32_t*       d_gate_prev_exp_  = nullptr;
+    int32_t*       d_gate_batch_exp_ = nullptr;
+    float*         d_gate_draft_p1_  = nullptr;
+    float*         d_gate_score_     = nullptr;
+    uint8_t*       d_gate_mask_      = nullptr;
+    int32_t*       d_gate_k_hard_    = nullptr;
+    float*         d_gate_tau_dev_   = nullptr;
+    uint64_t*      d_gate_stats_     = nullptr;
+    int            gate_batch_cap_   = 0;
+    int32_t*       h_gate_k_hard_pinned_ = nullptr;
 
     std::string last_error_;
     std::string resolved_dir_;

@@ -108,6 +108,10 @@ struct ServerConfig {
     std::string loop_dir;
     int loop_depth = 1;
     bool loop_depth_explicit = false;
+    std::string loop_gate = "off";       // "off" | "auto" | "dynamic" (Track B B5)
+    std::string loop_gate_mode = "hybrid"; // "hybrid" | "router" | "draft-conf"
+    float loop_gate_tau = 0.55f;
+    float loop_gate_target = -1.0f;      // <= 0 disables online PI target rate
     std::string model_id_override;
     std::string kv_cache_dir;
     size_t kv_cache_max_gb = 32;

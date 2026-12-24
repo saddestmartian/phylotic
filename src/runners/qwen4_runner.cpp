@@ -1889,6 +1889,7 @@ public:
             }
 
             if (use_loop) {
+                engine->set_loop_gate_config(cfg_.loop_gate, cfg_.loop_gate_mode, cfg_.loop_gate_tau, cfg_.loop_gate_target);
                 engine->load_loop_adapter(loop_dir, loop_depth);
             }
             if (!drafter_dmtp_path.empty()) {
@@ -2670,13 +2671,15 @@ public:
             : (drafter_v3 ? "rolling_kv_ar_v3"
                           : (drafter ? drafter->arch.c_str()
                                      : (solospec ? "solospec_m3" : "none")));
-        char hbuf[1536];
+        const auto loop_sum_h = engine ? engine->loop_adapter_summary() : LoopAdapterSummary{};
+        char hbuf[1792];
         std::snprintf(hbuf, sizeof(hbuf),
             "\"solospec_lora\":%s,\"solospec_mode\":\"%s\",\"solospec_attn_mode\":%d,"
             "\"solospec_attn_mode_name\":\"%s\",\"solospec_litetree\":%s,\"solospec_min_ctx\":%d,"
             "\"solospec_supertree\":%s,\"solospec_supertree_depth\":%d,"
             "\"drafter_v3\":%s,\"drafter_dmtp\":%s,\"drafter_arch\":\"%s\",\"spec_tree_size\":%d,\"sam_max_k\":%d,"
             "\"prefill_skip_head\":%s,\"prefill_idx_group\":%d,\"hc_nvfp4_2t_mask\":\"0x%llx\",\"loop_depth\":%d,"
+            "\"loop_gate_enabled\":%s,\"loop_gate_policy\":\"%s\",\"loop_gate_mode\":\"%s\",\"loop_gate_tau\":%.4f,\"loop_gate_target\":%.4f,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s,"
             "\"batch_ready\":%s,\"batch_max_slots\":%d",
             solospec ? "true" : "false",
@@ -2696,6 +2699,11 @@ public:
             engine ? engine->prefill_idx_group : 2,
             static_cast<unsigned long long>(engine ? engine->hc_nvfp4_2t_mask : 0ULL),
             engine ? engine->loop_depth : 1,
+            loop_sum_h.gate_enabled ? "true" : "false",
+            json_escape(loop_sum_h.gate_policy).c_str(),
+            json_escape(loop_sum_h.gate_mode).c_str(),
+            loop_sum_h.gate_tau,
+            loop_sum_h.gate_target,
             (engine && engine->vmm_kv_active()) ? "true" : "false",
             spec_ctrl_.config().bayesian_enabled ? "true" : "false",
             spec_ctrl_.config().sam_short_hit_enabled ? "true" : "false",
@@ -6754,6 +6762,12 @@ public:
 
                         int n_acc = 0;
                         int32_t bonus_tok = 0;
+                        if (engine->loop_gate_enabled() && dmtp_io.d_dists_out != nullptr) {
+                            engine->set_loop_gate_draft_p1_from_dists(
+                                &dmtp_io.d_dists_out[0].probs[0],
+                                static_cast<int>(sizeof(dmtp::DmtpDraftDist) / sizeof(float)),
+                                dmtp::kDmtpSelectorTopK, k_use, T_verify);
+                        }
                         if (is_sampled_req) {
                             const dmtp::DmtpDraftDist* q_ptr = dmtp_io.h_dists_out;
                             if (n_sam_ext > 0) {

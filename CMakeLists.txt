@@ -636,6 +636,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_a_a5_gdn_qsa_tma tests/test_track_a_a5_gdn_qsa_tma.cu inner qwen4)
         phylotic_add_cuda_test(test_track_a_a2_moe_mixed_tm tests/test_track_a_a2_moe_mixed_tm.cu inner qwen4)
         phylotic_add_cuda_test(test_ple_df11_zipf tests/test_ple_df11_zipf.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b5_loop_gate tests/test_track_b_b5_loop_gate.cu inner qwen4)
         add_test(NAME py_calibrate_defect_kv_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/calibrate_defect_kv.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
