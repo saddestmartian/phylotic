@@ -536,9 +536,13 @@ public:
         __nv_bfloat16* out_slots_override = nullptr,
         bool write_out_slots = false,
         __nv_bfloat16* reduced_bf16_out = nullptr,
-        bool* out_did_stripe_reduce = nullptr
+        bool* out_did_stripe_reduce = nullptr,
+        const __nv_bfloat16* w_sh_gate = nullptr,
+        float* gsh_out = nullptr,
+        bool* out_did_gsh = nullptr
     ) {
         if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
+        if (out_did_gsh != nullptr) *out_did_gsh = false;
         const int K = shape.layer_top_k[layer_idx];
         const int M_total = T * K;
         const int U_grid = (M_total < shape.n_experts) ? M_total : shape.n_experts;
@@ -559,7 +563,8 @@ public:
                 scratch.router_v2_tile_exp, scratch.router_v2_tile_m_off, scratch.router_v2_tile_m_len,
                 scratch.router_v2_d_num_tiles,
                 T, shape.hidden_size, shape.n_experts, K,
-                /*tile_m=*/run_bm128 ? 128 : 64, stream
+                /*tile_m=*/run_bm128 ? 128 : 64, stream,
+                w_sh_gate, gsh_out, out_did_gsh
             );
         } else {
             kernels::launch_router_topk_prefill(

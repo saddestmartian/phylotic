@@ -9165,7 +9165,8 @@ inline void launch_hc_dyn_fused_wb_rms_down_inj_fp8_prefill(
     int force_l2pin    = -1,                  // -1: env (`OPTC_FP8_HC_H3_L2PIN`), 0: off, 1: precompute_gsh+L2Pin, 2: precombine+L2Pin
     int force_m3       = -1,                  // -1: env (`OPTC_FP8_HC_BM64_M3`), 0: legacy BM64 Base, 1: M3 mode 1, 2: M3 mode 2
     int force_r3       = -1,                  // -1: env (`OPTC_HC_PREFILL_R3`), 0: off, 1: R3 BM32 (T<=2048 or !MOE)
-    int force_y3       = -1                   // -1: env (`OPTC_HC_BM64_PREFILL_Y3`), 0: off, 1: Y3 BM32 LDG256, 2: Y3 BM64 LDG256
+    int force_y3       = -1,                  // -1: env (`OPTC_HC_BM64_PREFILL_Y3`), 0: off, 1: Y3 BM32 LDG256, 2: Y3 BM64 LDG256
+    const float* precomputed_gsh_in = nullptr // [T] FP32 optional router-fused g_sh (skips hc_precompute_shared_gate_kernel!)
 ) {
     if (T <= 0 || H <= 0 || R != 256) return;
     const bool do_wb          = do_writeback && (branch_out != nullptr) && (beta != nullptr);
@@ -9253,9 +9254,11 @@ inline void launch_hc_dyn_fused_wb_rms_down_inj_fp8_prefill(
                 }
             }
         } else {
-            // Wave H3A Mode 1 (default): 1-pass precomputed shared_expert_gate (`L2::evict_first` on mlp_x_in!)
+            // Wave H3A Mode 1 (default): 1-pass precomputed shared_expert_gate (skipped when A4 router already fused g_sh!)
             const float* pre_gsh = nullptr;
-            if (use_l2pin && do_moe && shc != nullptr && w_sh_gate != nullptr && mxc != nullptr && ((H & 7) == 0)) {
+            if (use_l2pin && do_moe && shc != nullptr && precomputed_gsh_in != nullptr) {
+                pre_gsh = precomputed_gsh_in + off;
+            } else if (use_l2pin && do_moe && shc != nullptr && w_sh_gate != nullptr && mxc != nullptr && ((H & 7) == 0)) {
                 hc_precompute_shared_gate_kernel<<<(tc + 3) / 4, 128, 0, st>>>(
                     mxc, w_sh_gate, gsh_buf, tc, H);
                 pre_gsh = gsh_buf;
@@ -11668,7 +11671,8 @@ inline void launch_hc_dynamic_fp8_fused(
     int                  force_dec_l2_up     = -1,
     int                  force_dec_l2_rms    = -1,
     int                  force_hc_down_p3    = -1,
-    int                  force_dec_r3        = -1
+    int                  force_dec_r3        = -1,
+    const float*         deferred_pre_gsh    = nullptr
 ) {
     if (T <= 0 || H <= 0 || R <= 0) return;
     const int H4 = 4 * H;
@@ -11727,7 +11731,9 @@ inline void launch_hc_dynamic_fp8_fused(
                     Xc, brc, pic, DO_WRITEBACK, has_deferred_moe, moec, shc, mbc,
                     gamma, W_down.fp8, W_down.fp8_sc, has_inj ? W_inj : nullptr,
                     inv_rms_buf, m_fp8, m_sc, ioc, part_scratch, sk_done_prefill,
-                    tc, H, R, st, 1e-6f, mxc, deferred_w_sh_gate, use_bm64 ? 1 : 0, tc);
+                    tc, H, R, st, 1e-6f, mxc, deferred_w_sh_gate, use_bm64 ? 1 : 0, tc,
+                    -1, -1, -1, -1,
+                    (has_deferred_moe && deferred_pre_gsh != nullptr) ? (deferred_pre_gsh + off) : nullptr);
 
                 launch_hc_up_mix_fp8_prefill(
                     m_fp8, m_sc, W_up.fp8, W_up.fp8_sc, Xc, inv_rms_buf, gamma, yo,

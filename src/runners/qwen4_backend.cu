@@ -47,6 +47,10 @@ bool qwen4_a1_launch_moe_tma_down_1t(
     __nv_bfloat16* Y_moe_bf16,
     int max_tiles, int M_total, int E, int H, int I,
     cudaStream_t stream, bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
+void qwen4_a4_ensure_ready();
+bool qwen4_a4_launch_router_v4_gsh(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*,
+    int32_t*, float*, uint8_t*, int32_t*, int32_t*, int, int, int, cudaStream_t);
 } // namespace optc::kernels
 
 namespace optc::q4 {
@@ -789,6 +793,9 @@ EngineProxy::EngineProxy(OptcEngine* r)
     ::optc::kernels::moe_nvfp4_tma_down_1t_hook().store(
         &::optc::kernels::qwen4_a1_launch_moe_tma_down_1t, std::memory_order_release);
     ::optc::kernels::qwen4_a1_ensure_moe_tma_ready();
+    ::optc::kernels::router_a4_v4_gsh_hook().store(
+        &::optc::kernels::qwen4_a4_launch_router_v4_gsh, std::memory_order_release);
+    ::optc::kernels::qwen4_a4_ensure_ready();
 }
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {

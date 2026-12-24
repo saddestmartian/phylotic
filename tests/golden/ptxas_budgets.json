@@ -133,6 +133,11 @@
       "max_bytes": 49152,
       "notes": "Router prefill 1-pass v4 (BM=64: 48.0 KiB)"
     },
+    "router_gate_softmax_topk_1pass_v4_gsh_kernel": {
+      "file": "kernels/hc_a4_fused.cuh",
+      "max_bytes": 49152,
+      "notes": "Track A A4 Router prefill 1-pass v4 BM=32 + fused shared_expert_gate g_sh (40.0 KiB)"
+    },
     "router_gate_softmax_topk_1pass_v5_kernel": {
       "file": "kernels/router_topk_sort.cuh",
       "max_bytes": 49152,

@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -6930,6 +6931,16 @@ inline void router_prefill_v4_ensure_smem() {
     }
 }
 
+// Track A Rank 4 (A4-P3) cross-TU hook for router v4 BM=32 + fused shared_expert_gate `g_sh`
+using RouterA4V4GshFn = bool(*)(
+    const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, float*,
+    int32_t*, float*, uint8_t*, int32_t*, int32_t*, int, int, int, cudaStream_t);
+
+inline std::atomic<RouterA4V4GshFn>& router_a4_v4_gsh_hook() noexcept {
+    static std::atomic<RouterA4V4GshFn> fn{nullptr};
+    return fn;
+}
+
 template <int BM = 64>
 inline void launch_router_prefill_v4(
     const __nv_bfloat16* X,            // [T, H] BF16
@@ -6952,17 +6963,31 @@ inline void launch_router_prefill_v4(
     int32_t*             d_num_tiles,  // [1]
     int T, int H, int E, int K,
     int tile_m = 64,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __nv_bfloat16* w_sh_gate = nullptr,
+    float*               gsh_out   = nullptr,
+    bool*                out_did_gsh = nullptr
 ) {
     static_assert(BM == 32 || BM == 64, "launch_router_prefill_v4 supports BM in {32, 64}");
+    if (out_did_gsh != nullptr) *out_did_gsh = false;
     if (T <= 0 || H <= 0 || E != 256 || (H & 63) != 0 || K <= 0 || K > 8) return;
 
-    router_prefill_v4_ensure_smem<BM>();
     const int n_ctas = (T + BM - 1) / BM;
-    const size_t smem_bytes = router_prefill_v4_smem_bytes<BM>();
-
-    router_gate_softmax_topk_1pass_v4_kernel<BM><<<n_ctas, 256, smem_bytes, stream>>>(
-        X, W_gate, raw_exp, raw_w, local_rank, exp_counts, cta_off, T, H, K);
+    bool ran_fused_gsh = false;
+    if constexpr (BM == 32) {
+        if (w_sh_gate != nullptr && gsh_out != nullptr) {
+            if (auto hook = router_a4_v4_gsh_hook().load(std::memory_order_acquire)) {
+                ran_fused_gsh = hook(X, W_gate, w_sh_gate, gsh_out, raw_exp, raw_w, local_rank, exp_counts, cta_off, T, H, K, stream);
+                if (ran_fused_gsh && out_did_gsh != nullptr) *out_did_gsh = true;
+            }
+        }
+    }
+    if (!ran_fused_gsh) {
+        router_prefill_v4_ensure_smem<BM>();
+        const size_t smem_bytes = router_prefill_v4_smem_bytes<BM>();
+        router_gate_softmax_topk_1pass_v4_kernel<BM><<<n_ctas, 256, smem_bytes, stream>>>(
+            X, W_gate, raw_exp, raw_w, local_rank, exp_counts, cta_off, T, H, K);
+    }
 
     if (tile_m == 128) {
         router_prefill_prefix_tiles_v2_kernel<128><<<1, 256, 0, stream>>>(
@@ -7448,8 +7473,12 @@ inline void launch_router_prefill_v3(
     int32_t*             d_num_tiles,  // [1]
     int T, int H, int E, int K,
     int tile_m = 64,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __nv_bfloat16* w_sh_gate = nullptr,
+    float*               gsh_out   = nullptr,
+    bool*                out_did_gsh = nullptr
 ) {
+    if (out_did_gsh != nullptr) *out_did_gsh = false;
     if (T <= 0 || H <= 0 || E != 256 || (H & 31) != 0 || K <= 0 || K > 8) return;
 
     if (!optc_router_prefill_v3() && (H & 63) == 0) {
@@ -7479,7 +7508,7 @@ inline void launch_router_prefill_v3(
                     exp_counts, exp_offsets, d_U_active, active_exp, tok_offsets,
                     tok_ids, tok_weights, tok_slot_map,
                     tile_exp, tile_m_off, tile_m_len, d_num_tiles,
-                    T, H, E, K, tile_m, stream);
+                    T, H, E, K, tile_m, stream, w_sh_gate, gsh_out, out_did_gsh);
             }
             return;
         }

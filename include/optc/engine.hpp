@@ -8022,7 +8022,9 @@ public:
                         fp8_fuses_deferred_moe ? deferred_moe_wb->w_sh_gate  : nullptr,
                         /*force_dec_i1=*/-1,
                         emit_mxf4 ? y_mxf4_q4_dst : nullptr,
-                        emit_mxf4 ? y_mxf4_s1_dst : nullptr);
+                        emit_mxf4 ? y_mxf4_s1_dst : nullptr,
+                        -1, -1, -1, -1,
+                        fp8_fuses_deferred_moe ? deferred_moe_wb->precomputed_gsh : nullptr);
                 }
                 out_inj_ptr = inj_dst;
                 return emit_fp8 || emit_mxf4;
@@ -8687,13 +8689,25 @@ public:
             const bool use_det_slots = (prefill_out_slots != nullptr);
 
             bool did_stripe_reduce = false;
+            bool did_router_gsh = false;
+            const bool want_router_gsh = !is_static_mlp && allow_defer_moe_wb && (out_deferred_wb != nullptr)
+                                      && (!use_det_slots || prefill_out_slots != rt.scratch.moe_out_slots)
+                                      && kernels::optc_fp8_hc_fused_bm64()
+                                      && kernels::optc_fp8_hc_h3_l2pin()
+                                      && !kernels::optc_fp8_hc_h3_precombine()
+                                      && (lw.shared_expert_gate != nullptr)
+                                      && (rt.scratch.logits != nullptr)
+                                      && (rt.scratch.logits_f32_cap >= static_cast<size_t>(T));
             __nv_bfloat16* stripe_reduce_dst =
                 (use_det_slots && prefill_out_slots != rt.scratch.moe_out_slots)
                 ? (is_static_mlp ? dY : rt.scratch.moe_out_slots)
                 : nullptr;
             rt.run_moe_layer_tc_prefill_to_bf16(
                 lw.moe, dY_in, T, li, st_main, ema_ptr,
-                prefill_out_slots, use_det_slots, stripe_reduce_dst, &did_stripe_reduce);
+                prefill_out_slots, use_det_slots, stripe_reduce_dst, &did_stripe_reduce,
+                want_router_gsh ? lw.shared_expert_gate : nullptr,
+                want_router_gsh ? rt.scratch.logits : nullptr,
+                want_router_gsh ? &did_router_gsh : nullptr);
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (use_det_slots && !did_stripe_reduce) {
                 if (!is_static_mlp) {
@@ -8708,6 +8722,7 @@ public:
                         out_deferred_wb->mlp_x_in   = dY_in;
                         out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
                         out_deferred_wb->prev_inj   = mlp_inj_ptr;
+                        out_deferred_wb->precomputed_gsh = did_router_gsh ? rt.scratch.logits : nullptr;
                     } else {
                         kernels::launch_moe_reduce_shared_hc_wb(
                             prefill_out_slots, rt.scratch.tok_slot_map, dY_sh, dY_in,
@@ -8728,6 +8743,7 @@ public:
                     out_deferred_wb->mlp_x_in   = dY_in;
                     out_deferred_wb->w_sh_gate  = lw.shared_expert_gate;
                     out_deferred_wb->prev_inj   = mlp_inj_ptr;
+                    out_deferred_wb->precomputed_gsh = did_router_gsh ? rt.scratch.logits : nullptr;
                 } else {
                     kernels::moe_bf16_shared_hc_wb_kernel<<<T, 256, 0, st_main>>>(
                         rt.scratch.moe_out_slots, dY_sh, dY_in,

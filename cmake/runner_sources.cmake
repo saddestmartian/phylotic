@@ -14,6 +14,7 @@ set(PHYLOTIC_QWEN4_SOURCES
     src/runners/qwen4_backend.cu
     src/runners/qwen4_batch_kernels.cu
     src/runners/qwen4_moe_tma_kernels.cu
+    src/runners/qwen4_hc_a4_kernels.cu
 )
 
 set(PHYLOTIC_MUSE_SOURCES
