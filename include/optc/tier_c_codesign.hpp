@@ -35,7 +35,7 @@ struct AnsibleSkipBlockConfig {
 inline bool sticky_router_telemetry_enabled() noexcept {
     static bool en = [] {
         const char* e = std::getenv("OPTC_STICKY_ROUTER_TELEMETRY");
-        return (e != nullptr && e[0] != '\0' && e[0] != '0' && e[0] != 'f' && e[0] != 'F');
+        return (e != nullptr && e[0] != '\0' && e[0] != '0' && e[0] != 'f' && e[0] != 'F' && e[0] != 'n' && e[0] != 'N');
     }();
     return en;
 }
@@ -69,8 +69,8 @@ __global__ void sticky_router_telemetry_kernel(
     if (tid < 16) s_seen[tid] = 0u;
     __syncthreads();
 
-    const int total = T * top_k;
-    for (int i = tid; i < total; i += blockDim.x) {
+    const int64_t total = (T > 0 && top_k > 0) ? (static_cast<int64_t>(T) * top_k) : 0;
+    for (int64_t i = tid; i < total; i += blockDim.x) {
         const int32_t e = topk_ids[i];
         if (e >= 0 && e < 512) {
             atomicOr(&s_seen[e >> 5], 1u << (e & 31));
@@ -84,30 +84,44 @@ __global__ void sticky_router_telemetry_kernel(
         for (int w = 0; w < 16; ++w) uniq += __popc(s_seen[w]);
 
         float j_sum = 0.0f;
-        for (int t = 1; t < T; ++t) {
-            int inter = 0;
-            const int32_t* cur  = topk_ids + t * top_k;
-            const int32_t* prev = topk_ids + (t - 1) * top_k;
-            for (int a = 0; a < top_k; ++a) {
-                const int32_t ea = cur[a];
-                for (int b = 0; b < top_k; ++b) {
-                    if (ea == prev[b]) { ++inter; break; }
+        if (T > 1 && top_k > 0) {
+            for (int t = 1; t < T; ++t) {
+                int inter = 0, u_cur = 0, u_prev = 0;
+                const int32_t* cur  = topk_ids + static_cast<int64_t>(t) * top_k;
+                const int32_t* prev = topk_ids + static_cast<int64_t>(t - 1) * top_k;
+                for (int a = 0; a < top_k; ++a) {
+                    const int32_t ea = cur[a];
+                    if (ea < 0) continue;
+                    bool dup = false;
+                    for (int p = 0; p < a; ++p) if (cur[p] == ea) { dup = true; break; }
+                    if (dup) continue;
+                    ++u_cur;
+                    for (int b = 0; b < top_k; ++b) {
+                        if (prev[b] == ea) { ++inter; break; }
+                    }
                 }
+                for (int b = 0; b < top_k; ++b) {
+                    const int32_t eb = prev[b];
+                    if (eb < 0) continue;
+                    bool dup = false;
+                    for (int p = 0; p < b; ++p) if (prev[p] == eb) { dup = true; break; }
+                    if (!dup) ++u_prev;
+                }
+                const int uni = u_cur + u_prev - inter;
+                j_sum += (uni > 0) ? (static_cast<float>(inter) / static_cast<float>(uni)) : 0.0f;
             }
-            const int uni = 2 * top_k - inter;
-            j_sum += (uni > 0) ? (static_cast<float>(inter) / static_cast<float>(uni)) : 0.0f;
         }
-        const int denom = (n_experts < total) ? n_experts : total;
+        const int64_t denom = (static_cast<int64_t>(n_experts) < total) ? static_cast<int64_t>(n_experts) : total;
         out->unique_experts    = uniq;
         out->total_slots       = static_cast<uint32_t>(total);
-        out->mean_jaccard      = (T > 1) ? (j_sum / static_cast<float>(T - 1)) : 1.0f;
+        out->mean_jaccard      = (T <= 0 || top_k <= 0) ? 0.0f : ((T > 1) ? (j_sum / static_cast<float>(T - 1)) : 1.0f);
         out->hbm_traffic_ratio = (denom > 0) ? (static_cast<float>(uniq) / static_cast<float>(denom)) : 0.0f;
     }
 }
 
 // Evaluates Ansible Skip-Block predicate per layer `l in [0..n_layers-1]` for a batch's max token entropy.
 // Writes `run_layer_pred[l] = 0` (skip!) iff block `l` is marked skippable AND `max_entropy <= threshold`,
-// else `1` (execute!). Directly consumable by `cudaGraphSetConditional` or conditional launch wrapper.
+// else `1` (execute!). Fails CLOSED (runs all layers) on NaN/Inf entropy and supports any `n_layers`.
 __global__ void ansible_skip_block_eval_kernel(
     const float* __restrict__ token_entropies, // [T]
     int32_t T,
@@ -120,16 +134,17 @@ __global__ void ansible_skip_block_eval_kernel(
     if (threadIdx.x == 0) {
         float mx = 0.0f;
         for (int t = 0; t < T; ++t) {
-            if (token_entropies[t] > mx) mx = token_entropies[t];
+            const float e = token_entropies[t];
+            if (isnan(e)) { mx = INFINITY; break; }
+            if (e > mx) mx = e;
         }
         s_max_ent = mx;
     }
     __syncthreads();
 
-    const int l = threadIdx.x;
-    if (l < n_layers) {
+    for (int l = threadIdx.x; l < n_layers; l += blockDim.x) {
         const bool eligible = (l < 64) && (((skip_block_mask >> l) & 1ULL) != 0ULL);
-        const bool skip_now = eligible && (s_max_ent <= entropy_threshold);
+        const bool skip_now = eligible && !isnan(s_max_ent) && (s_max_ent <= entropy_threshold);
         run_layer_pred[l] = skip_now ? 0u : 1u;
     }
 }

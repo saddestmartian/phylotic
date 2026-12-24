@@ -15,29 +15,33 @@ import argparse
 import json
 import math
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 
 def parse_openai_logprobs_trace(response_json: dict) -> dict:
     """Convert an OpenAI /v1/chat/completions response with logprobs into a normalized trace record."""
-    choice = response_json["choices"][0]
-    text = choice["message"]["content"]
+    choices = response_json.get("choices") or []
+    if not choices:
+        raise ValueError("OpenAI response missing 'choices'")
+    choice = choices[0]
+    text = (choice.get("message") or {}).get("content") or ""
     lp_content = (choice.get("logprobs") or {}).get("content") or []
     steps = []
     for item in lp_content:
         top = item.get("top_logprobs") or []
-        probs = []
-        toks = []
-        for entry in top:
-            toks.append(entry["token"])
-            probs.append(math.exp(float(entry["logprob"])))
+        raw_lps = [float(entry["logprob"]) for entry in top if entry.get("logprob") is not None]
+        toks = [entry["token"] for entry in top if entry.get("logprob") is not None]
+        max_lp = max(raw_lps) if raw_lps else 0.0
+        probs = [math.exp(max(-700.0, lp - max_lp)) for lp in raw_lps]
         s = sum(probs)
         if s > 0.0:
             probs = [p / s for p in probs]
+        item_lp = item.get("logprob")
         steps.append({
-            "token": item["token"],
-            "logprob": float(item["logprob"]),
+            "token": item.get("token", ""),
+            "logprob": float(item_lp) if item_lp is not None else -100.0,
             "top_tokens": toks,
             "top_probs": probs,
         })
@@ -49,7 +53,11 @@ def parse_openai_logprobs_trace(response_json: dict) -> dict:
 
 
 def collect_from_server(url: str, prompts: list[str], out_path: Path, max_tokens: int = 256, temperature: float = 0.7) -> int:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Unsupported or invalid server URL (http/https required): {url!r}")
     endpoint = url.rstrip("/") + "/v1/chat/completions"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     written = 0
     with out_path.open("w", encoding="utf-8") as fh:
         for idx, prompt in enumerate(prompts):

@@ -650,7 +650,8 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_track_b_b8_tier_c_codesign tests/test_track_b_b8_tier_c_codesign.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b7_falsifiers tests/test_track_b_b7_falsifiers.cu inner qwen4)
         add_test(NAME py_train_tier_c_codesign_b8_selftest
-            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_tier_c_codesign_b8.py" --self-test)
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_tier_c_codesign_b8.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
         set_tests_properties(py_train_tier_c_codesign_b8_selftest PROPERTIES LABELS "inner;core;cpu")
         add_test(NAME py_collect_onpolicy_traces_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/collect_onpolicy_traces.py" --self-test

@@ -219,26 +219,29 @@ void run_gate2_solospec_duallane_falsifier() {
     const int extra_experts = static_cast<int>(t_dual.unique_experts) - static_cast<int>(t_ver.unique_experts);
     REQUIRE(extra_experts == 0, "SoloSpec 1P Dual-Lane must add exactly 0 extra experts");
 
-    // 2) Measure 40-layer rank-16 BF16 2-Stage Dual-Lane LoRA overhead (4 projections/layer x 40 layers = 160 LoRA ops)
+    // 2) Measure 40-layer rank-16 BF16 2-Stage Dual-Lane LoRA overhead (160 DISTINCT layer weight pairs ~20 MiB L2-resident!)
     constexpr int H = 2048, r = 16, n_ops = 160;
+    const size_t w_stride = static_cast<size_t>(r) * H;
     __nv_bfloat16 *d_x, *d_a, *d_b, *d_y;
     float* d_mid_lora = nullptr;
     CK(cudaMalloc(&d_x, B_d * H * sizeof(__nv_bfloat16)));
-    CK(cudaMalloc(&d_a, r * H * sizeof(__nv_bfloat16)));
-    CK(cudaMalloc(&d_b, H * r * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_a, static_cast<size_t>(n_ops) * w_stride * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_b, static_cast<size_t>(n_ops) * w_stride * sizeof(__nv_bfloat16)));
     CK(cudaMalloc(&d_y, B_d * H * sizeof(__nv_bfloat16)));
     CK(cudaMalloc(&d_mid_lora, B_d * r * sizeof(float)));
     CK(cudaMemset(d_x, 0x3c, B_d * H * sizeof(__nv_bfloat16)));
-    CK(cudaMemset(d_a, 0x3c, r * H * sizeof(__nv_bfloat16)));
-    CK(cudaMemset(d_b, 0x3c, H * r * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(d_a, 0x3c, static_cast<size_t>(n_ops) * w_stride * sizeof(__nv_bfloat16)));
+    CK(cudaMemset(d_b, 0x3c, static_cast<size_t>(n_ops) * w_stride * sizeof(__nv_bfloat16)));
 
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     cudaGraph_t g = nullptr; cudaGraphExec_t exec = nullptr;
     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
     for (int op = 0; op < n_ops; ++op) {
-        b7_lora_stage1_kernel<<<(B_d * r + 7) / 8, 256, 0, st>>>(d_x, d_a, d_mid_lora, B_d, H, r);
-        b7_lora_stage2_kernel<<<(H + 127) / 128, 256, 0, st>>>(d_mid_lora, d_b, d_y, B_d, H, r);
+        const __nv_bfloat16* a_op = d_a + static_cast<size_t>(op) * w_stride;
+        const __nv_bfloat16* b_op = d_b + static_cast<size_t>(op) * w_stride;
+        b7_lora_stage1_kernel<<<(B_d * r + 7) / 8, 256, 0, st>>>(d_x, a_op, d_mid_lora, B_d, H, r);
+        b7_lora_stage2_kernel<<<(H + 127) / 128, 256, 0, st>>>(d_mid_lora, b_op, d_y, B_d, H, r);
     }
     CK(cudaStreamEndCapture(st, &g));
     CK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));

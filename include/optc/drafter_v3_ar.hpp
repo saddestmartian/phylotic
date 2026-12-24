@@ -3831,7 +3831,7 @@ __global__ void __launch_bounds__(256, 4) v3_archb_fuse_fc_ldg256_kernel(
             } else if (p_slot >= 0) {
                 h_src = TreeHOut + static_cast<size_t>(p_slot) * 2048;
             } else {
-                const int tap_slot = (st->anchor_pos - 1) % ring_size;
+                const int tap_slot = (st->anchor_pos > 0) ? ((st->anchor_pos - 1) % ring_size) : 0;
                 h_src = RingTapCtx + static_cast<size_t>(tap_slot) * 2048;
             }
             rmsnorm_2048_to_padded_smem(h_src, fusion_h_norm, sh_x + b * kFullRow, sm_red, tid, eps);
@@ -4603,7 +4603,7 @@ __global__ void __launch_bounds__(256, 1) v3_archb_1l_persistent_block_kernel(
             } else if (p_slot >= 0) {
                 h_src = TreeHOut + static_cast<size_t>(p_slot) * 2048;
             } else {
-                const int tap_slot = (st->anchor_pos - 1) % ring_size;
+                const int tap_slot = (st->anchor_pos > 0) ? ((st->anchor_pos - 1) % ring_size) : 0;
                 h_src = RingTapCtx + static_cast<size_t>(tap_slot) * 2048;
             }
             rmsnorm_2048_cg_to_padded_smem(h_src, fusion_h_norm, sm.x + b * kFullRow, sm_red, tid, eps);
@@ -6435,13 +6435,22 @@ public:
         OPTC_CK(cudaMemset(dAttnDone,   0, static_cast<size_t>(v3::kMaxFrontier) * 32 * sizeof(uint32_t)));
         OPTC_CK(cudaMemset(dPersistBar, 0, 2 * sizeof(uint32_t)));
         {
-            int max_b1 = 0, max_b2 = 0;
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &max_b1, v3::archb::v3_archb_1l_persistent_block_kernel<1, false>, 256, 0);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                &max_b2, v3::archb::v3_archb_1l_persistent_block_kernel<2, false>, 256, 0);
-            const int min_b = std::min(max_b1, max_b2);
-            archb_persist_ctas = (min_b >= 1 && sm_count > 0) ? sm_count : 0;
+            int coop_supported = 0;
+            if (cudaDeviceGetAttribute(&coop_supported, cudaDevAttrCooperativeLaunch, dev) != cudaSuccess) {
+                coop_supported = 0;
+            }
+            int max_b10 = 0, max_b20 = 0, max_b11 = 0, max_b21 = 0;
+            const bool occ_ok =
+                (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_b10, v3::archb::v3_archb_1l_persistent_block_kernel<1, false>, 256, 0) == cudaSuccess) &&
+                (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_b20, v3::archb::v3_archb_1l_persistent_block_kernel<2, false>, 256, 0) == cudaSuccess) &&
+                (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_b11, v3::archb::v3_archb_1l_persistent_block_kernel<1, true>, 256, 0) == cudaSuccess) &&
+                (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+                    &max_b21, v3::archb::v3_archb_1l_persistent_block_kernel<2, true>, 256, 0) == cudaSuccess);
+            const int min_b = std::min({max_b10, max_b20, max_b11, max_b21});
+            archb_persist_ctas = (coop_supported != 0 && occ_ok && min_b >= 1 && sm_count > 0) ? sm_count : 0;
         }
 
         if (!h_top8_mapped) {
@@ -6904,32 +6913,41 @@ public:
         const size_t layer_tree_stride = static_cast<size_t>(v3::kMaxTreeKvSlots) * n_kv * head_dim;
 
         if (can_use_archb_1l_persistent()) {
-            // Track B Rank 3 (B1.1): Single-Launch 1L Persistent Megakernel (6 kernels -> 1 launch!)
+            // Track B Rank 3 (B1.1): Single-Launch 1L Persistent Megakernel (cooperative launch guarantees forward progress!)
             const auto& bk = blocks[0];
-            const int use_ward = (l4_ward_centroids != 0) ? 1 : 0;
-            v3::archb::v3_archb_1l_persistent_block_kernel<TILE_B, L2_EVICT><<<archb_persist_ctas, 256, 0, stream>>>(
-                dRingTapCtx, dTreeHOut, d_ext_h_prev, d_embed_table,
-                fusion_h_norm_w, fusion_e_norm_w,
-                fc_fusion.nvfp4_q4, fc_fusion.nvfp4_s1, fc_fusion.nvfp4_s2,
-                bk.attn_norm,
-                bk.q_proj.nvfp4_q4, bk.q_proj.nvfp4_s1, bk.q_proj.nvfp4_s2,
-                bk.k_proj.nvfp4_q4, bk.k_proj.nvfp4_s1, bk.k_proj.nvfp4_s2,
-                bk.v_proj.nvfp4_q4, bk.v_proj.nvfp4_s1, bk.v_proj.nvfp4_s2,
-                bk.q_norm, bk.k_norm, dInvFreq,
-                dRingK, dRingV, dTreeK, dTreeV,
-                use_ward ? dL4CentK : nullptr,
-                use_ward ? dL4CentV : nullptr,
-                use_ward ? dL4CentLogCnt : nullptr,
-                bk.o_proj.nvfp4_q4, bk.o_proj.nvfp4_s1, bk.o_proj.nvfp4_s2,
-                bk.mlp_norm,
-                bk.gate_proj.nvfp4_q4, bk.gate_proj.nvfp4_s1, bk.gate_proj.nvfp4_s2,
-                bk.up_proj.nvfp4_q4,   bk.up_proj.nvfp4_s1,   bk.up_proj.nvfp4_s2,
-                bk.down_proj.nvfp4_q4, bk.down_proj.nvfp4_s1, bk.down_proj.nvfp4_s2,
-                dStepState, dX, dQ, dKStep, dVStep,
-                dAttnPm, dAttnPl, dAttnPo, dAttnDone,
-                reinterpret_cast<__half*>(dRot), reinterpret_cast<__half*>(dMid),
-                dPersistBar,
-                B, n_q, n_kv, inter_size, ring_size, use_ward, rms_norm_eps);
+            int use_ward = (l4_ward_centroids != 0) ? 1 : 0;
+            const __nv_bfloat16* cent_k = use_ward ? dL4CentK : nullptr;
+            const __nv_bfloat16* cent_v = use_ward ? dL4CentV : nullptr;
+            const float* cent_lc        = use_ward ? dL4CentLogCnt : nullptr;
+            __half* rot_h = reinterpret_cast<__half*>(dRot);
+            __half* mid_h = reinterpret_cast<__half*>(dMid);
+            int b_arg = B, nq_arg = n_q, nkv_arg = n_kv, inter_arg = inter_size, ring_arg = ring_size;
+            float eps_arg = rms_norm_eps;
+            void* k_args[] = {
+                (void*)&dRingTapCtx, (void*)&dTreeHOut, (void*)&d_ext_h_prev, (void*)&d_embed_table,
+                (void*)&fusion_h_norm_w, (void*)&fusion_e_norm_w,
+                (void*)&fc_fusion.nvfp4_q4, (void*)&fc_fusion.nvfp4_s1, (void*)&fc_fusion.nvfp4_s2,
+                (void*)&bk.attn_norm,
+                (void*)&bk.q_proj.nvfp4_q4, (void*)&bk.q_proj.nvfp4_s1, (void*)&bk.q_proj.nvfp4_s2,
+                (void*)&bk.k_proj.nvfp4_q4, (void*)&bk.k_proj.nvfp4_s1, (void*)&bk.k_proj.nvfp4_s2,
+                (void*)&bk.v_proj.nvfp4_q4, (void*)&bk.v_proj.nvfp4_s1, (void*)&bk.v_proj.nvfp4_s2,
+                (void*)&bk.q_norm, (void*)&bk.k_norm, (void*)&dInvFreq,
+                (void*)&dRingK, (void*)&dRingV, (void*)&dTreeK, (void*)&dTreeV,
+                (void*)&cent_k, (void*)&cent_v, (void*)&cent_lc,
+                (void*)&bk.o_proj.nvfp4_q4, (void*)&bk.o_proj.nvfp4_s1, (void*)&bk.o_proj.nvfp4_s2,
+                (void*)&bk.mlp_norm,
+                (void*)&bk.gate_proj.nvfp4_q4, (void*)&bk.gate_proj.nvfp4_s1, (void*)&bk.gate_proj.nvfp4_s2,
+                (void*)&bk.up_proj.nvfp4_q4,   (void*)&bk.up_proj.nvfp4_s1,   (void*)&bk.up_proj.nvfp4_s2,
+                (void*)&bk.down_proj.nvfp4_q4, (void*)&bk.down_proj.nvfp4_s1, (void*)&bk.down_proj.nvfp4_s2,
+                (void*)&dStepState, (void*)&dX, (void*)&dQ, (void*)&dKStep, (void*)&dVStep,
+                (void*)&dAttnPm, (void*)&dAttnPl, (void*)&dAttnPo, (void*)&dAttnDone,
+                (void*)&rot_h, (void*)&mid_h, (void*)&dPersistBar,
+                (void*)&b_arg, (void*)&nq_arg, (void*)&nkv_arg, (void*)&inter_arg, (void*)&ring_arg,
+                (void*)&use_ward, (void*)&eps_arg
+            };
+            OPTC_CK(cudaLaunchCooperativeKernel(
+                (void*)v3::archb::v3_archb_1l_persistent_block_kernel<TILE_B, L2_EVICT>,
+                dim3(static_cast<unsigned>(archb_persist_ctas)), dim3(256), k_args, 0, stream));
         } else {
         // 1) Fused EAGLE-3 Input Norm [h_prev || embed[tok]] + NVFP4 `fc_fusion` (256 CTAs x 256T)
         v3::archb::v3_archb_fuse_fc_ldg256_kernel<TILE_B, L2_EVICT><<<256, 256, 0, stream>>>(
@@ -6991,8 +7009,10 @@ public:
         }
 
         // 3) Draft Head + Optional DynamicCopyHead (parallel CUDA-Graph fork-join when enabled & n_oov > 0!)
+        //    Note: `v3_archb_merge_top8_kernel<IS_CHAIN=true>` supports up to 512 blocks (V_draft <= 16384),
+        //    so keep `fast_head` gated to <= 16384 under IS_CHAIN so `draft_chain_fast` never drops chain state!
         const int V_stride = draft_vocab_size + v3::kMaxOovTokens;
-        const bool fast_head = can_use_archb_head();
+        const bool fast_head = can_use_archb_head() && (!IS_CHAIN || draft_vocab_size <= 16384);
         const bool fast_copy = run_copy_head && copy_head.enabled &&
                                ((copy_head.rank % 512) == 0) &&
                                ptr_aligned_32(copy_head.w_down) &&

@@ -132,9 +132,15 @@ public:
         destroy();
         // Ensure CUDA runtime primary context is active on this device first (per CUDA docs).
         cudaError_t rt_err = cudaSetDevice(dev_ordinal);
-        if (rt_err != cudaSuccess) return false;
+        if (rt_err != cudaSuccess) {
+            last_status_ = "cudaSetDevice_failed";
+            return false;
+        }
         rt_err = cudaFree(nullptr);
-        if (rt_err != cudaSuccess) return false;
+        if (rt_err != cudaSuccess) {
+            last_status_ = "cudaFree_init_failed";
+            return false;
+        }
 
         const auto& api = DriverGreenCtxApi::instance();
         if (!api.loaded) {
@@ -221,9 +227,14 @@ public:
             primary_sms_ = rem_res.sm.smCount;
         }
 
-        if (api.cuGreenCtxStreamCreateFn(&shadow_cu_stream_, shadow_ctx_, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS ||
-            api.cuGreenCtxStreamCreateFn(&primary_cu_stream_, primary_ctx_, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
-            last_status_ = "cuGreenCtxStreamCreate_failed";
+        if (api.cuGreenCtxStreamCreateFn(&shadow_cu_stream_, shadow_ctx_, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
+            last_status_ = "cuGreenCtxStreamCreate_shadow_failed";
+            destroy();
+            return init_fallback_streams_();
+        }
+        streams_are_green_ = true;
+        if (api.cuGreenCtxStreamCreateFn(&primary_cu_stream_, primary_ctx_, CU_STREAM_NON_BLOCKING, 0) != CUDA_SUCCESS) {
+            last_status_ = "cuGreenCtxStreamCreate_primary_failed";
             destroy();
             return init_fallback_streams_();
         }
@@ -235,19 +246,25 @@ public:
 
     void destroy() noexcept {
         const auto& api = DriverGreenCtxApi::instance();
-        if (green_active_) {
+        if (streams_are_green_) {
             if (shadow_cu_stream_ && api.cuStreamDestroyFn)  api.cuStreamDestroyFn(shadow_cu_stream_);
             if (primary_cu_stream_ && api.cuStreamDestroyFn) api.cuStreamDestroyFn(primary_cu_stream_);
-            if (shadow_ctx_ && api.cuGreenCtxDestroyFn)      api.cuGreenCtxDestroyFn(shadow_ctx_);
-            if (primary_ctx_ && api.cuGreenCtxDestroyFn)     api.cuGreenCtxDestroyFn(primary_ctx_);
         } else {
             if (shadow_cu_stream_)  cudaStreamDestroy(reinterpret_cast<cudaStream_t>(shadow_cu_stream_));
             if (primary_cu_stream_) cudaStreamDestroy(reinterpret_cast<cudaStream_t>(primary_cu_stream_));
         }
+        if (shadow_ctx_ && api.cuGreenCtxDestroyFn)  api.cuGreenCtxDestroyFn(shadow_ctx_);
+        if (primary_ctx_ && api.cuGreenCtxDestroyFn) api.cuGreenCtxDestroyFn(primary_ctx_);
         shadow_cu_stream_  = nullptr;
         primary_cu_stream_ = nullptr;
         shadow_ctx_        = nullptr;
         primary_ctx_       = nullptr;
+        total_sms_         = 0;
+        primary_sms_       = 0;
+        shadow_sms_        = 0;
+        min_part_sms_      = 0;
+        cosched_align_     = 0;
+        streams_are_green_ = false;
         green_active_      = false;
     }
 
@@ -264,13 +281,18 @@ public:
 private:
     bool init_fallback_streams_() noexcept {
         cudaStream_t ps = nullptr, ss = nullptr;
-        if (cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) != cudaSuccess) return false;
+        if (cudaStreamCreateWithFlags(&ps, cudaStreamNonBlocking) != cudaSuccess) {
+            last_status_ += ":fallback_stream_failed";
+            return false;
+        }
         if (cudaStreamCreateWithFlags(&ss, cudaStreamNonBlocking) != cudaSuccess) {
             cudaStreamDestroy(ps);
+            last_status_ += ":fallback_stream_failed";
             return false;
         }
         primary_cu_stream_ = reinterpret_cast<CUstream>(ps);
         shadow_cu_stream_  = reinterpret_cast<CUstream>(ss);
+        streams_are_green_ = false;
         green_active_      = false;
         return false;
     }
@@ -284,6 +306,7 @@ private:
     unsigned int shadow_sms_        = 0;
     unsigned int min_part_sms_      = 0;
     unsigned int cosched_align_     = 0;
+    bool         streams_are_green_ = false;
     bool         green_active_      = false;
     std::string  last_status_;
 };
