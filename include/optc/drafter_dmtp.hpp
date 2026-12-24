@@ -31,6 +31,7 @@
 #include "qsa_flash_decode.cuh"
 #include "qsa_prefill_k8v8.cuh"
 #include "qwen4_exact_ops.cuh"
+#include "vocab_block_v1.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -9081,6 +9082,10 @@ public:
         target_lm_head_ = target_lm_head_view;
     }
 
+    void set_target_vb1_embed(const kernels::vocab_block::VocabBlockV1View& v) noexcept {
+        target_vb1_embed_ = v;
+    }
+
     // ------------------------------------------------------------------------
     // Wave Z5-D: Zero-Copy Contiguous-Base Load Helpers for `OverlappedJaneBootLoader`
     // ------------------------------------------------------------------------
@@ -10028,11 +10033,18 @@ public:
         __half* w2_xh16 = w2_prenorm_hc ? reinterpret_cast<__half*>(d_hc_xnorm_) : nullptr;
         float*  w2_xsc  = w2_prenorm_hc ? reinterpret_cast<float*>(d_hc_mdown_)  : nullptr;
         float*  w2_ir   = w2_prenorm_hc ? (w2_xsc + 512)                         : nullptr;
-        dmtp::launch_dmtp_embed_block<__nv_bfloat16>(
-            target_embed_, d_anchor_tok, d_drafts_out_7, d_cond_delta_,
-            d_dmtp_S_, B_tot, H, dmtp_mask_base, stream,
-            B_br, use_dual_root ? d_t1_alt_ : nullptr,
-            w2_prenorm_hc ? dmtp_layers_[0].attn_hc.gamma : nullptr, w2_xh16, w2_xsc, w2_ir, rms_norm_eps);
+        if (target_embed_ != nullptr) {
+            dmtp::launch_dmtp_embed_block<__nv_bfloat16>(
+                target_embed_, d_anchor_tok, d_drafts_out_7, d_cond_delta_,
+                d_dmtp_S_, B_tot, H, dmtp_mask_base, stream,
+                B_br, use_dual_root ? d_t1_alt_ : nullptr,
+                w2_prenorm_hc ? dmtp_layers_[0].attn_hc.gamma : nullptr, w2_xh16, w2_xsc, w2_ir, rms_norm_eps);
+        } else if (target_vb1_embed_.valid()) {
+            const int vb_t = (target_vb1_embed_.n_chunks <= 32) ? 32 : 64;
+            kernels::vocab_block::vb1_dmtp_embed_block_kernel<__nv_bfloat16><<<static_cast<unsigned>(B_tot), vb_t, 0, stream>>>(
+                target_vb1_embed_, d_anchor_tok, d_drafts_out_7, d_cond_delta_,
+                d_dmtp_S_, dmtp_mask_base, B_br, use_dual_root ? d_t1_alt_ : nullptr);
+        }
 
         // Join overlapped DMTP context tap materialization BEFORE DMTP 5L reads DMTP KV!
         if (taps_on_aux) {
@@ -10205,8 +10217,12 @@ public:
             const int32_t* tok_fe = batched_mtp ? d_mtp_toks_8 : d_anchor_tok;
             const int32_t* pos_fe = batched_mtp ? d_mtp_pos_8 : d_pos_mtp;
 
-            dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T_bat), 256, 0, stream>>>(
-                target_embed_, tok_fe, d_mtp_emb_, T_bat, H);
+            if (target_embed_ != nullptr) {
+                dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T_bat), 256, 0, stream>>>(
+                    target_embed_, tok_fe, d_mtp_emb_, T_bat, H);
+            } else if (target_vb1_embed_.valid()) {
+                kernels::vocab_block::launch_vb1_embed_to_bf16(tok_fe, target_vb1_embed_, d_mtp_emb_, T_bat, stream);
+            }
             dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
                 d_mtp_emb_, mtp_.pre_fc_norm_embedding, d_mtp_emb_n_, T_bat, H, rms_norm_eps, stream);
             run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T_bat, stream, LinearScratchSlot::Main);
@@ -10348,10 +10364,17 @@ public:
             __half* w2_xh16 = w2_prenorm_hc ? reinterpret_cast<__half*>(d_hc_xnorm_) : nullptr;
             float*  w2_xsc  = w2_prenorm_hc ? reinterpret_cast<float*>(d_hc_mdown_)  : nullptr;
             float*  w2_ir   = w2_prenorm_hc ? (w2_xsc + 512)                         : nullptr;
-            dmtp::launch_dmtp_embed_block<__nv_bfloat16>(
-                target_embed_, d_anchor_tok, d_drafts_out, d_cond_delta_,
-                d_dmtp_S_, B_br, H, dmtp_mask_base, stream, B_br, nullptr,
-                w2_prenorm_hc ? dmtp_layers_[0].attn_hc.gamma : nullptr, w2_xh16, w2_xsc, w2_ir, rms_norm_eps);
+            if (target_embed_ != nullptr) {
+                dmtp::launch_dmtp_embed_block<__nv_bfloat16>(
+                    target_embed_, d_anchor_tok, d_drafts_out, d_cond_delta_,
+                    d_dmtp_S_, B_br, H, dmtp_mask_base, stream, B_br, nullptr,
+                    w2_prenorm_hc ? dmtp_layers_[0].attn_hc.gamma : nullptr, w2_xh16, w2_xsc, w2_ir, rms_norm_eps);
+            } else if (target_vb1_embed_.valid()) {
+                const int vb_t = (target_vb1_embed_.n_chunks <= 32) ? 32 : 64;
+                kernels::vocab_block::vb1_dmtp_embed_block_kernel<__nv_bfloat16><<<static_cast<unsigned>(B_br), vb_t, 0, stream>>>(
+                    target_vb1_embed_, d_anchor_tok, d_drafts_out, d_cond_delta_,
+                    d_dmtp_S_, dmtp_mask_base, B_br, nullptr);
+            }
             e_t1_done = M();
 
             // 2) 5L DMTP per-op breakdown
@@ -10831,6 +10854,7 @@ private:
     size_t external_weight_bytes_ = 0;
     bool   oov_initialized_       = false;
     const __nv_bfloat16* target_embed_ = nullptr;
+    kernels::vocab_block::VocabBlockV1View target_vb1_embed_{};
     LmHeadInt6View target_lm_head_{};
 
     // MTP-T1 & DMTP weight views
@@ -11599,8 +11623,12 @@ private:
             OPTC_CK(cudaEventRecord(ev_join_, st_aux_));
         }
 
-        dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
-            target_embed_, d_tokens, d_mtp_emb_, T, H);
+        if (target_embed_ != nullptr) {
+            dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T), 256, 0, stream>>>(
+                target_embed_, d_tokens, d_mtp_emb_, T, H);
+        } else if (target_vb1_embed_.valid()) {
+            kernels::vocab_block::launch_vb1_embed_to_bf16(d_tokens, target_vb1_embed_, d_mtp_emb_, T, stream);
+        }
         dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
             d_mtp_emb_, mtp_.pre_fc_norm_embedding, d_mtp_emb_n_, T, H, rms_norm_eps, stream);
         run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T, stream, LinearScratchSlot::Main);
@@ -11694,8 +11722,12 @@ private:
             OPTC_CK(cudaEventRecord(ev_join_, st_aux_));
         }
 
-        dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T_bat), 256, 0, stream>>>(
-            target_embed_, d_toks_8, d_mtp_emb_, T_bat, H);
+        if (target_embed_ != nullptr) {
+            dmtp::dmtp_embed_gather_kernel<<<static_cast<unsigned>(T_bat), 256, 0, stream>>>(
+                target_embed_, d_toks_8, d_mtp_emb_, T_bat, H);
+        } else if (target_vb1_embed_.valid()) {
+            kernels::vocab_block::launch_vb1_embed_to_bf16(d_toks_8, target_vb1_embed_, d_mtp_emb_, T_bat, stream);
+        }
         dmtp::launch_dmtp_rmsnorm_bf16<__nv_bfloat16>(
             d_mtp_emb_, mtp_.pre_fc_norm_embedding, d_mtp_emb_n_, T_bat, H, rms_norm_eps, stream);
         run_linear_(d_mtp_emb_n_, mtp_.fc_embedding, d_mtp_e_, T_bat, stream, LinearScratchSlot::Main);
@@ -11836,6 +11868,7 @@ private:
     }
 
     bool can_use_w2_prenorm_hc_(int32_t B_tot) const {
+        if (target_embed_ == nullptr) return false;
         if (!dmtp::dmtp_draft_w2_enabled()) return false;
         if (H != dmtp::kHidden || hc_lowrank != 256 || B_tot < 2 || B_tot > 16) return false;
         if (!dmtp_hc_mixer_.w_down.is_int8() || !dmtp_hc_mixer_.w_up.is_int8()) return false;

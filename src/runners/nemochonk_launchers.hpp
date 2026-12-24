@@ -787,6 +787,23 @@ extern void launch_embed_expand_3stream(
     const __nv_bfloat16* embed_w, const int32_t* tok_ids, float* streams,
     int T, int H, int V, cudaStream_t stream);
 
+// Track A A7: `vocab-block-v1` opaque owner & 0-bit exact Nano embed launchers (~449 MiB VRAM saved!)
+struct VocabBlockV1Handle;
+extern VocabBlockV1Handle* create_vocab_block_v1_from_bf16(
+    const __nv_bfloat16* d_bf16, int V, int H, cudaStream_t stream, size_t* out_vram_bytes);
+extern void destroy_vocab_block_v1(VocabBlockV1Handle* handle) noexcept;
+extern void launch_vb1_embed_expand_3stream(
+    const VocabBlockV1Handle* vb1, const int32_t* tok_ids, float* streams,
+    int T, cudaStream_t stream);
+extern void launch_vb1_dflash2_prepare_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* d_anchor_tok,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int B, int mask_token_id, float rms_eps, cudaStream_t stream);
+extern void launch_vb1_batch_dflash2_embed_norm0(
+    const VocabBlockV1Handle* vb1, const float* norm0_w, const int32_t* tok_ids,
+    __nv_bfloat16* d_draft_h, __nv_bfloat16* d_draft_norm,
+    int T, float rms_eps, cudaStream_t stream);
+
 extern void launch_dsa_score_dev_pos(
     const __half* q_idx, const __half* w_idx, const __half* K_idx_pages,
     const int32_t* page_table, const int32_t* pos_ids, float* scores,

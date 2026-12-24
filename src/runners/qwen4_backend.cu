@@ -769,6 +769,7 @@ EngineProxy::EngineProxy(OptcEngine* r)
       k8v8_only_kv(r->k8v8_only_kv),
       k4v4_only_kv(r->k4v4_only_kv),
       defect_only_kv(r->defect_only_kv),
+      vocab_block_embed(r->vocab_block_embed),
       defect_kv_cb_hash(r->defect_kv_cb_hash),
       use_lsa_indexer(r->use_lsa_indexer),
       cold_kv_enabled(r->cold_kv_enabled),
@@ -853,6 +854,7 @@ bool EngineProxy::has_causal_ema_router() const noexcept { return raw->has_causa
 bool EngineProxy::loop_enabled() const noexcept { return raw->loop_enabled(); }
 void EngineProxy::load_loop_adapter(const std::string& loop_dir, int depth) { raw->load_loop_adapter(loop_dir, depth); }
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
+bool EngineProxy::cold_kv_blocks_graph() const noexcept { return raw->cold_kv_blocks_graph(); }
 void EngineProxy::set_defect_kv_codebook(const std::string& path) { raw->set_defect_kv_codebook(path); }
 void EngineProxy::wait_pending_commit_on(cudaStream_t target_st) { raw->wait_pending_commit_on(target_st); }
 void EngineProxy::record_commit_fork_on(cudaStream_t src_st) { raw->record_commit_fork_on(src_st); }
@@ -1260,6 +1262,9 @@ ContiguousWeightSlice DmtpDrafterProxy::prepare_contiguous_load(const OptcReader
 void DmtpDrafterProxy::finalize_preloaded_oov(cudaStream_t stream, const int32_t* host_draft_vocab_ids) { raw->finalize_preloaded_oov(stream, host_draft_vocab_ids); }
 void DmtpDrafterProxy::load(const std::string& path, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream, bool use_full_layer_fp8, bool verify_checksum) {
     raw->load(path, max_ctx_tokens, target_embed_ptr, *reinterpret_cast<const optc::LmHeadInt6View*>(&target_lm_head_view), stream, use_full_layer_fp8, verify_checksum);
+}
+void DmtpDrafterProxy::bind_target_vb1_embed(const EngineProxy& eng) noexcept {
+    raw->set_target_vb1_embed(eng.raw->embed_vb1_view());
 }
 void DmtpDrafterProxy::reset_state(cudaStream_t stream) { raw->reset_state(stream); }
 void DmtpDrafterProxy::observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream) { raw->observe_session_tokens(tokens, count, stream); }

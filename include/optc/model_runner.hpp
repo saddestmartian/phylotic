@@ -92,6 +92,7 @@ struct ServerConfig {
     bool cold_kv_enabled = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
+    bool vocab_block_embed = false;
     std::string defect_kidx_codebook_path;
     std::string defect_kv_codebook_path;
     bool smoke_test = false;

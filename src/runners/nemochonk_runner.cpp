@@ -1075,6 +1075,7 @@ public:
         }
         use_fp8_dsa_ = optc_nemo_fp8_dsa();
         use_vmm_kv_  = optc_nemo_env_flag("OPTC_VMM_KV", true);
+        vocab_block_embed_ = cfg_.vocab_block_embed || optc_nemo_env_flag("OPTC_VOCAB_BLOCK", false);
 
         // Extract exact NemoChonk dimensions from ParsedModelMeta
         n_layers_          = shape_.n_layers;
@@ -1173,7 +1174,14 @@ public:
         uint64_t drf_fstart = 0, drf_fend = 0;
         const bool tgt_contig = fast_boot::can_map_contiguous(target_rd, tgt_fstart, tgt_fend);
         const bool drf_contig = (!draft_rd) || fast_boot::can_map_contiguous(*draft_rd, drf_fstart, drf_fend);
-        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+        if (vocab_block_embed_ && tgt_contig && target_rd.has("embed_tokens.weight") &&
+            (H_ % 64) == 0 && (H_ / 64) <= 64) {
+            const auto& ee = target_rd.entry("embed_tokens.weight");
+            if (ee.data_offset == tgt_fstart) {
+                tgt_fstart = align_up(ee.data_offset + ee.nbytes, kOptcAlign);
+            }
+        }
+        const uint64_t tgt_payload = (tgt_contig && tgt_fend > tgt_fstart) ? (tgt_fend - tgt_fstart) : 0ULL;
         const uint64_t drf_payload = (draft_rd && drf_contig) ? (drf_fend - drf_fstart) : 0ULL;
 
 #if defined(_WIN32)
@@ -1811,7 +1819,34 @@ private:
             return queue_exl3_bank(rd, *weight_arena_, jobs, pfx, E, K, N, contiguous_base, contiguous_fstart);
         };
 
-        d_embed_w_       = qt.template operator()<__nv_bfloat16>("embed_tokens.weight");
+        const bool vb1_can_skip = (contiguous_base == nullptr) ||
+            (rd.has("embed_tokens.weight") && rd.entry("embed_tokens.weight").data_offset < contiguous_fstart);
+        if (vocab_block_embed_ && rd.has("embed_tokens.weight") && (H_ % 64) == 0 && (H_ / 64) <= 64 && vb1_can_skip) {
+            d_embed_w_ = nullptr;
+            const auto& ee = rd.entry("embed_tokens.weight");
+            __nv_bfloat16* d_tmp_emb = nullptr;
+            OPTC_CK(cudaMalloc(&d_tmp_emb, static_cast<size_t>(ee.nbytes)));
+            try {
+                nemo_launch::TensorUploadJobPod job{ee.data_offset, ee.nbytes, d_tmp_emb, ee.fnv1a_64, "embed_tokens.weight"};
+                nemo_launch::bulk_upload_tensors(rd, &job, 1, optc_nemo_verify_checksum(), st_main_);
+                auto tv0 = std::chrono::steady_clock::now();
+                size_t cmp_bytes = 0;
+                vb1_embed_.reset(nemo_launch::create_vocab_block_v1_from_bf16(d_tmp_emb, V_, H_, st_main_, &cmp_bytes));
+                auto tv1 = std::chrono::steady_clock::now();
+                const double pack_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                const double raw_mb  = static_cast<double>(ee.nbytes) / (1024.0 * 1024.0);
+                const double cmp_mb  = static_cast<double>(cmp_bytes) / (1024.0 * 1024.0);
+                std::fprintf(stderr,
+                    "[nemochonk] vocab-block-v1 embed_tokens ACTIVE (0-bit exact): %.1f MiB -> %.1f MiB (saved %.1f MiB in %.1f ms)\n",
+                    raw_mb, cmp_mb, raw_mb - cmp_mb, pack_ms);
+            } catch (...) {
+                cudaFree(d_tmp_emb);
+                throw;
+            }
+            OPTC_CK(cudaFree(d_tmp_emb));
+        } else {
+            d_embed_w_       = qt.template operator()<__nv_bfloat16>("embed_tokens.weight");
+        }
         d_readout_logit_ = qt.template operator()<float>("wide_residual_readout.read_logit");
         d_final_norm_w_  = qt.template operator()<float>("final_norm.weight");
         lm_head_         = ql("lm_head", H_, V_);
@@ -3345,8 +3380,12 @@ private:
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [T, 3, H] FP32
         const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
-        nemo_launch::launch_embed_expand_3stream(
-            d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+        if (vb1_embed_) {
+            nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), tok_in_ptr, d_streams_, T, stream);
+        } else {
+            nemo_launch::launch_embed_expand_3stream(
+                d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+        }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         // Wave N5 Async #2: Evaluate `pos + 1 > idx_budget_` ONCE per step to gate all 8 QSA DSA score+topk If-nodes!
@@ -3942,10 +3981,16 @@ private:
         // 1) Wave N5 1-Launch Fused Prepare [anchor_tok, mask x (B-1)] + Embed Lookup + Layer-0 RMSNorm!
         const float* norm0_w = (dflash_cfg_.n_layers > 0) ? dflash_layers_[0].input_norm_w : nullptr;
         __nv_bfloat16* x_norm0 = (dflash_cfg_.n_layers > 0) ? d_draft_norm_ : nullptr;
-        nemo_launch::launch_dflash2_prepare_embed_norm0(
-            d_embed_w_, norm0_w, d_anchor_tok_, d_anchor_pos_,
-            d_draft_h_, x_norm0, B, H_d, V_, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps,
-            stream, /*out_block_tok=*/nullptr, /*out_block_pos=*/nullptr);
+        if (vb1_embed_ && H_d == H_) {
+            nemo_launch::launch_vb1_dflash2_prepare_embed_norm0(
+                vb1_embed_.get(), norm0_w, d_anchor_tok_,
+                d_draft_h_, x_norm0, B, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps, stream);
+        } else {
+            nemo_launch::launch_dflash2_prepare_embed_norm0(
+                d_embed_w_, norm0_w, d_anchor_tok_, d_anchor_pos_,
+                d_draft_h_, x_norm0, B, H_d, V_, dflash_cfg_.mask_token_id, dflash_cfg_.rms_norm_eps,
+                stream, /*out_block_tok=*/nullptr, /*out_block_pos=*/nullptr);
+        }
 
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
             const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
@@ -9024,7 +9069,11 @@ private:
         const int max_slots_eff           = batch_max_slots_configured_;
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [R_total, 3, H] FP32
-        launch_embed_expand_3stream(d_embed_w_, d_tok_in_, d_streams_, R_total, H_, V_, stream);
+        if (vb1_embed_) {
+            nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), d_tok_in_, d_streams_, R_total, stream);
+        } else {
+            launch_embed_expand_3stream(d_embed_w_, d_tok_in_, d_streams_, R_total, H_, V_, stream);
+        }
 
         // 0b) Layer-0 Pre-Attention Read (+ Shortcut-MoE Dual Read if Layer 0 is MoE)
         if (n_layers_ > 0) {
@@ -9928,10 +9977,16 @@ private:
         // 2) Embed lookup + Layer-0 RMSNorm
         const float* norm0_w   = (dflash_cfg_.n_layers > 0) ? dflash_layers_[0].input_norm_w : nullptr;
         __nv_bfloat16* x_norm0 = (dflash_cfg_.n_layers > 0) ? d_batch_draft_norm_ : nullptr;
-        launch_nemo_batch_dflash2_embed_norm0(
-            d_embed_w_, norm0_w, d_batch_draft_tok_ids_,
-            d_batch_draft_h_, x_norm0,
-            T_draft, H_d, V_, dflash_cfg_.rms_norm_eps, stream);
+        if (vb1_embed_ && H_d == H_) {
+            nemo_launch::launch_vb1_batch_dflash2_embed_norm0(
+                vb1_embed_.get(), norm0_w, d_batch_draft_tok_ids_,
+                d_batch_draft_h_, x_norm0, T_draft, dflash_cfg_.rms_norm_eps, stream);
+        } else {
+            launch_nemo_batch_dflash2_embed_norm0(
+                d_embed_w_, norm0_w, d_batch_draft_tok_ids_,
+                d_batch_draft_h_, x_norm0,
+                T_draft, H_d, V_, dflash_cfg_.rms_norm_eps, stream);
+        }
 
         // 3) Varlen DFlash-2 Layers (K_conv in {2, 4}, RoPE / NoPE per layer, SWA reading `draft_kv_slab_`)
         for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
@@ -11097,6 +11152,13 @@ private:
 
     // Target weights
     const __nv_bfloat16*         d_embed_w_ = nullptr;
+    bool                         vocab_block_embed_ = false;
+    struct VocabBlockV1Deleter {
+        void operator()(nemo_launch::VocabBlockV1Handle* p) const noexcept {
+            nemo_launch::destroy_vocab_block_v1(p);
+        }
+    };
+    std::unique_ptr<nemo_launch::VocabBlockV1Handle, VocabBlockV1Deleter> vb1_embed_;
     const float*                 d_readout_logit_ = nullptr;
     const float*                 d_final_norm_w_ = nullptr;
     Exl3LinearW                  lm_head_{};

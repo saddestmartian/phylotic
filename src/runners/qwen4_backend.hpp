@@ -644,6 +644,7 @@ struct EngineProxy {
     bool& k8v8_only_kv;
     bool& k4v4_only_kv;
     bool& defect_only_kv;
+    bool& vocab_block_embed;
     uint64_t& defect_kv_cb_hash;
     bool& use_lsa_indexer;
     bool& cold_kv_enabled;
@@ -682,6 +683,7 @@ struct EngineProxy {
     bool loop_enabled() const noexcept;
     void load_loop_adapter(const std::string& loop_dir, int depth = 2);
     void set_defect_kidx_codebook(const std::string& path);
+    bool cold_kv_blocks_graph() const noexcept;
     void set_defect_kv_codebook(const std::string& path);
     void wait_pending_commit_on(cudaStream_t target_st = nullptr);
     void record_commit_fork_on(cudaStream_t src_st = nullptr);
@@ -944,6 +946,7 @@ struct DmtpDrafterProxy {
     ContiguousWeightSlice prepare_contiguous_load(const OptcReader& rd, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream = nullptr, bool use_full_layer_fp8 = true, bool init_oov_from_reader = false);
     void finalize_preloaded_oov(cudaStream_t stream = nullptr, const int32_t* host_draft_vocab_ids = nullptr);
     void load(const std::string& path, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream = nullptr, bool use_full_layer_fp8 = true, bool verify_checksum = true);
+    void bind_target_vb1_embed(const EngineProxy& eng) noexcept;
     void reset_state(cudaStream_t stream = nullptr);
     void observe_session_tokens(const int32_t* tokens, int count, cudaStream_t stream = nullptr);
     void save_snapshot(DmtpStateSnapshotBox& snap, cudaStream_t stream = nullptr) const;

@@ -1544,6 +1544,7 @@ public:
         defect_only_kv                = cfg_.defect_kv;
         defect_kv_codebook_path       = cfg_.defect_kv_codebook_path;
         cold_kv_enabled               = cfg_.cold_kv_enabled;
+        vocab_block_embed_            = cfg_.vocab_block_embed || optc_env_bool("OPTC_VOCAB_BLOCK", false);
         cold_kv_hot_blocks            = cfg_.cold_kv_hot_blocks;
         lsa_indexer_enabled           = cfg_.lsa_indexer_enabled;
         defect_kidx_codebook_path     = cfg_.defect_kidx_codebook_path;
@@ -1598,7 +1599,15 @@ public:
         uint64_t drf_fstart = 0ULL, drf_fend = 0ULL;
         const bool tgt_contig = fast_boot::can_map_contiguous(target_fast_rd, tgt_fstart, tgt_fend);
         const bool drf_contig = (!dmtp_fast_rd) || fast_boot::can_map_contiguous(*dmtp_fast_rd, drf_fstart, drf_fend);
-        const uint64_t tgt_payload = tgt_contig ? (tgt_fend - tgt_fstart) : 0ULL;
+        if (vocab_block_embed_ && drafter_v3_path.empty() && solospec_lora_path.empty() &&
+            tgt_contig && target_fast_rd.has("embed_tokens.weight")) {
+            const auto& ee = target_fast_rd.entry("embed_tokens.weight");
+            const uint32_t emb_h = (ee.ndim >= 2) ? ee.shape[1] : 0u;
+            if (ee.data_offset == tgt_fstart && emb_h > 0u && (emb_h % 64u) == 0u && (emb_h / 64u) <= 64u) {
+                tgt_fstart = align_up(ee.data_offset + ee.nbytes, kOptcAlign);
+            }
+        }
+        const uint64_t tgt_payload = (tgt_contig && tgt_fend > tgt_fstart) ? (tgt_fend - tgt_fstart) : 0ULL;
 #if defined(_WIN32)
         // Wave Z5 (VSM #1): Default to DIRECT_IOCP (eliminates semi-warm MMAP_WARM 4KB page-fault traps!)
         // and 64 MiB chunks (~512 MiB pinned ring -> halves cudaHostAlloc/cudaFreeHost overhead) unless user overrides!
@@ -1839,6 +1848,9 @@ public:
             if (cold_kv_enabled) {
                 engine->cold_kv_enabled = true;
                 if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
+            }
+            if (vocab_block_embed_ && drafter_v3_path.empty() && solospec_lora_path.empty()) {
+                engine->vocab_block_embed = true;
             }
             if (lsa_indexer_enabled) {
                 engine->use_lsa_indexer = true;
@@ -2224,6 +2236,7 @@ public:
                     drafter_dmtp->target_layer_ids != engine->tap_layers) {
                     engine->set_tap_config(drafter_dmtp->target_layer_ids, /*attn_gr=*/true);
                 }
+                drafter_dmtp->bind_target_vb1_embed(*engine);
                 dmtp_io.init(engine->rt.shape.hidden_size, engine->max_batch_cap, drafter_dmtp->dmtp_block_size);
                 dmtp_spec_while.init();
                 const bool dmtp_tail_overlap_y2 = dmtp::tail_draft_overlap_y2_enabled() && dmtp_overlap_commit_enabled();
@@ -2310,7 +2323,7 @@ public:
                 }
             }
 
-            if (!engine->cold_kv_enabled) {
+            if (!engine->cold_kv_blocks_graph()) {
                 auto t_cg0 = std::chrono::steady_clock::now();
                 const bool eager_all_graphs = smoke_test || optc_env_bool("OPTC_EAGER_ALL_GRAPHS", false);
                 // Wave Z6-4 (E3): Capture hot core verify buckets eagerly (`T=2..8` + `T=16`),
@@ -2507,7 +2520,7 @@ public:
             }
         } else {
             if (!drafter_path.empty()) engine->enable_drafter_taps();
-            if (!engine->cold_kv_enabled) {
+            if (!engine->cold_kv_blocks_graph()) {
                 engine->capture_decode_graph(1);
                 engine->capture_decode_graph(8);
             }
@@ -2526,7 +2539,7 @@ public:
                 if (k_draft_override > 0) drafter_eff_k = std::min(drafter_eff_k, k_draft_override);
                 drafter->capture_draft_graph(*engine, drafter_eff_k);
                 const int verify_T = 1 + drafter_eff_k;
-                if (!engine->cold_kv_enabled) {
+                if (!engine->cold_kv_blocks_graph()) {
                     for (int vt = 2; vt <= verify_T && vt <= engine->spec_T_cap; ++vt) {
                         engine->capture_spec_verify_graph(vt);
                     }
@@ -2548,7 +2561,7 @@ public:
                     ? std::max(sam_k, drafter_eff_k + sam_max_ext)
                     : sam_k;
                 const int sam_max_verify_T = std::min(max_verify_cap, 1 + want_max_draft);
-                if (!engine->cold_kv_enabled) {
+                if (!engine->cold_kv_blocks_graph()) {
                     for (int vt = 2; vt <= sam_max_verify_T; ++vt) {
                         engine->capture_spec_verify_graph(vt);
                     }
@@ -10099,6 +10112,7 @@ private:
     bool defect_only_kv = false;
     std::string defect_kv_codebook_path;
     bool cold_kv_enabled = false;
+    bool vocab_block_embed_ = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;
     std::string defect_kidx_codebook_path;

@@ -1005,6 +1005,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--defect-kv") == 0) { cfg.defect_kv = true; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--vocab-block") == 0) { cfg.vocab_block_embed = true; }
         else if (std::strcmp(argv[i], "--nvfp4-kv") == 0) { cfg.nvfp4_kv = true; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
         else if (std::strcmp(argv[i], "--kv-mode") == 0) {
             if (i + 1 >= argc) {
@@ -1759,6 +1760,7 @@ private:
             } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
                 next_cfg.k4v4_only_kv = true;
             }
+            next_cfg.vocab_block_embed = bundle_.cfg.vocab_block_embed;
             if (opts_.mem_preset == "24gb") {
                 next_cfg.prefill_chunk_override = 4096;
             }

@@ -21,6 +21,7 @@
 #include "qsa_prefill_k8v8.cuh"
 #include "qsa_k4v4.cuh"
 #include "qsa_defect_kv.cuh"
+#include "vocab_block_v1.cuh"
 #include "qsa_lsa_ward.cuh"
 #include "ple_embed_conv.cuh"
 #include "ple_tc_bf16.cuh"
@@ -2174,6 +2175,9 @@ class OptcEngine {
 public:
     OptcRuntime rt;
     const __nv_bfloat16* embed_tokens = nullptr; // [V, H]
+    bool vocab_block_embed = false;              // Track A A7: lossless vocab-block-v1 embed_tokens (~302 MiB saved!)
+    kernels::vocab_block::VocabBlockV1Owner vb1_embed_owner_;
+    kernels::vocab_block::VocabBlockV1View  vb1_embed_view_{};
     const float* final_norm_w = nullptr;         // [H] (legacy static fallback)
     // Optional exact final `hyper_connection_mixer` (Qwen4MoeTextGatedResidual, use_combine=False!)
     const float* final_hc_gamma = nullptr;       // [4, H]
@@ -3735,11 +3739,14 @@ public:
         decode_graph_chain_uses_ple_wait = false;
     }
 
+    inline bool cold_kv_blocks_graph() const noexcept {
+        return cold_kv_enabled && (cold_kv == nullptr || !cold_kv->graphed_mode);
+    }
     inline bool can_use_z4b_chain_decode() const noexcept {
 #if !defined(CUDART_VERSION) || (CUDART_VERSION < 12040)
         return false;
 #else
-        if (!use_z4b_chain_decode || canonical_prefix_invariant || fixed_origin_gdn || cold_kv_enabled || use_lsa_indexer) return false;
+        if (!use_z4b_chain_decode || canonical_prefix_invariant || fixed_origin_gdn || cold_kv_blocks_graph() || use_lsa_indexer) return false;
         if (d_chain_ctrl == nullptr || h_chain_io_mapped == nullptr || d_chain_io_mapped == nullptr) return false;
         if (dSampleParams == nullptr || dTokIn_dec == nullptr || dPosIds_dec == nullptr || rt.scratch.out_tokens == nullptr) return false;
         const bool has_host_ple = (ple.enabled && ple.embed_table == nullptr && host_ple && host_ple->is_loaded());
@@ -4093,11 +4100,27 @@ public:
         uint64_t contig_fstart        = 0ULL;
         size_t   contig_payload_bytes = 0ULL;
         bool     use_contig_fast_boot = false;
+        bool want_vb1_embed = vocab_block_embed
+                           && rd.has("embed_tokens.weight")
+                           && ((H % kernels::vocab_block::kChunkElems) == 0)
+                           && ((H / kernels::vocab_block::kChunkElems) <= 64);
+        bool skip_contig_embed = false;
         if (on_contiguous_weights_ready && !verify) {
             const auto& hdr = rd.header();
             if (hdr.total_file_bytes > hdr.data_offset && (hdr.data_offset % kOptcAlign) == 0) {
-                contig_fstart        = hdr.data_offset;
-                contig_payload_bytes = static_cast<size_t>(hdr.total_file_bytes - hdr.data_offset);
+                contig_fstart = hdr.data_offset;
+                if (want_vb1_embed) {
+                    const auto& ee = rd.entry("embed_tokens.weight");
+                    if (ee.data_offset == contig_fstart) {
+                        contig_fstart = align_up(ee.data_offset + ee.nbytes, kOptcAlign);
+                        skip_contig_embed = true;
+                    } else {
+                        std::fprintf(stderr,
+                            "[OptcEngine] vocab-block-v1 skipped: embed_tokens.weight is not tensor[0] under contiguous fast-boot (avoids double VRAM)\n");
+                        want_vb1_embed = false;
+                    }
+                }
+                contig_payload_bytes = static_cast<size_t>(hdr.total_file_bytes - contig_fstart);
                 d_contig_weight_base = rt.arena.alloc_typed<uint8_t>(contig_payload_bytes);
                 use_contig_fast_boot = true;
             }
@@ -4203,7 +4226,34 @@ public:
             return v;
         };
 
-        embed_tokens = queue_bf16("embed_tokens.weight");
+        vb1_embed_owner_.reset();
+        vb1_embed_view_ = kernels::vocab_block::VocabBlockV1View{};
+        if (want_vb1_embed) {
+            embed_tokens = nullptr;
+            const auto& ee = rd.entry("embed_tokens.weight");
+            __nv_bfloat16* d_tmp_emb = nullptr;
+            OPTC_CK(cudaMalloc(&d_tmp_emb, static_cast<size_t>(ee.nbytes)));
+            try {
+                std::vector<OptcTensorUploadJob> emb_job;
+                emb_job.push_back(OptcTensorUploadJob{ee.data_offset, ee.nbytes, d_tmp_emb, ee.fnv1a_64, "embed_tokens.weight"});
+                (void)OptcCudaBulkUploader::upload_all(rd, std::move(emb_job), verify, st_main);
+                auto tv0 = std::chrono::steady_clock::now();
+                vb1_embed_owner_.compress_from_device_bf16(d_tmp_emb, V, H, st_main);
+                auto tv1 = std::chrono::steady_clock::now();
+                vb1_embed_view_ = vb1_embed_owner_.view();
+                const double pack_ms = std::chrono::duration<double, std::milli>(tv1 - tv0).count();
+                const double raw_mb  = static_cast<double>(vb1_embed_owner_.raw_bf16_bytes) / (1024.0 * 1024.0);
+                const double cmp_mb  = static_cast<double>(vb1_embed_owner_.total_vram_bytes) / (1024.0 * 1024.0);
+                std::printf("[OPTC] vocab-block-v1 embed_tokens ACTIVE (0-bit exact): %.1f MiB -> %.1f MiB (saved %.1f MiB in %.1f ms, contig_skip=%d)\n",
+                            raw_mb, cmp_mb, raw_mb - cmp_mb, pack_ms, skip_contig_embed ? 1 : 0);
+            } catch (...) {
+                cudaFree(d_tmp_emb);
+                throw;
+            }
+            OPTC_CK(cudaFree(d_tmp_emb));
+        } else {
+            embed_tokens = queue_bf16("embed_tokens.weight");
+        }
         if (rd.has("final_norm.weight")) final_norm_w = queue_f32("final_norm.weight");
         final_hc_static_gate = nullptr;
         final_hc_gate_scalar = false;
@@ -5297,6 +5347,14 @@ public:
     //   - `tap_buffer_device()`: `[5, tap_T, H]` BF16 captured post-next-HC-mix taps
     const __nv_bfloat16* last_layer_dX() const noexcept { return dX; }
     const __nv_bfloat16* embed_weight_device() const noexcept { return embed_tokens; }
+    const kernels::vocab_block::VocabBlockV1View& embed_vb1_view() const noexcept { return vb1_embed_view_; }
+    inline void launch_embed_hc4_dispatch(const int32_t* tok_ids, __nv_bfloat16* X_hc4, int T, int H, cudaStream_t st) const {
+        if (vb1_embed_view_.valid()) {
+            kernels::vocab_block::launch_vb1_embed_to_hc4(tok_ids, vb1_embed_view_, X_hc4, T, st);
+        } else {
+            kernels::launch_embed_to_hc4(tok_ids, embed_tokens, X_hc4, T, H, st);
+        }
+    }
     LmHeadInt6View lm_head_int6_view() const noexcept { return lm_head; }
     const __nv_bfloat16* tap_buffer_device() const noexcept { return dTapBuf; }
 
@@ -9236,7 +9294,7 @@ public:
         uint32_t* hc_prefill_done = (use_w2_prefill && (use_tc_prefill || short_pf_y1) && T >= 32 && !canonical_prefix_invariant)
                                   ? dHcPrefillDone : nullptr;
         const bool use_cold_kv = (cold_kv_enabled && cold_kv != nullptr);
-        if (use_cold_kv) {
+        if (use_cold_kv && !cold_kv->graphed_mode) {
             for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = cur_pos + t;
         }
 
@@ -9272,7 +9330,7 @@ public:
         }
 #endif
 
-        kernels::launch_embed_to_hc4(dTokIn, embed_tokens, dX, T, H, st_main);
+        launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
@@ -10095,7 +10153,11 @@ public:
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                 const int32_t* scatter_phys_ptr = nullptr;
                 if (use_cold_kv && k8_ptr != nullptr) {
-                    cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, T, k8_ptr, sc_ptr, st_main);
+                    if (cold_kv->graphed_mode) {
+                        cold_kv->prepare_scatter_slots_gpu(qi, dPosIds, T, k8_ptr, sc_ptr, st_main);
+                    } else {
+                        cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, T, k8_ptr, sc_ptr, st_main);
+                    }
                     scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                 }
                 if (def_ptr != nullptr) {
@@ -10139,7 +10201,11 @@ public:
                     for (int t0 = 0; t0 < T; t0 += t_sub) {
                         const int tc = std::min(t_sub, T - t0);
                         const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
-                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->resolve_attention_slots_gpu(qi, dPosIds + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        }
                         if (qsa_rot) {
                             kernels::qsa_flash_sparse_k8v8_s1_4cta_kernel<256, true><<<dim3(tc, s.qsa_kv_heads, (gqa + 7) / 8), 128, 0, st_main>>>(
                                 dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
@@ -10168,7 +10234,11 @@ public:
                     if (use_cold_kv && k8_ptr != nullptr) {
                         // For decode T < 32 (e.g. T=1..8), ensure tc * B_budget <= min(hot_cap, stage_cap) as well!
                         if (T * B_budget <= std::min(cold_kv->hot_cap, cold_kv->stage_cap)) {
-                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                            if (cold_kv->graphed_mode) {
+                                cold_kv->resolve_attention_slots_gpu(qi, dPosIds, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                            } else {
+                                cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                            }
                             hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                         } else {
                             // Sub-batch T < 32 when T * B_budget > min(hot_cap, stage_cap)
@@ -10176,7 +10246,11 @@ public:
                             for (int t0 = 0; t0 < T; t0 += t_sub) {
                                 const int tc = std::min(t_sub, T - t0);
                                 const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
-                                cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                if (cold_kv->graphed_mode) {
+                                    cold_kv->resolve_attention_slots_gpu(qi, dPosIds + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                } else {
+                                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                }
                                 kernels::launch_qsa_flash_decode_k8v8(
                                     dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
                                     d_page_table, dPosIds + t0, sp_sub, B_budget,
@@ -10670,11 +10744,11 @@ public:
         const bool use_dual = !(single_stream_t1 && T == 1);
         cudaStream_t aux_st = use_dual ? st_aux : st_main;
         const bool use_cold_kv = (cold_kv_enabled && cold_kv != nullptr);
-        if (use_cold_kv) {
+        if (use_cold_kv && !cold_kv->graphed_mode) {
             for (int t = 0; t < L_br; ++t) cold_kv->h_pos_io[t] = cur_pos + t;
         }
 
-        kernels::launch_embed_to_hc4(dTokIn, embed_tokens, dX, T, H, st_main);
+        launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
@@ -10924,7 +10998,11 @@ public:
                     const int32_t* sp_b  = sparse_ptr ? (sparse_ptr + t_off * B_budget) : nullptr;
                     const int32_t* scatter_phys_ptr = nullptr;
                     if (use_cold_kv && k8_ptr != nullptr) {
-                        cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, L_br, k8_ptr, sc_ptr, st_main);
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->prepare_scatter_slots_gpu(qi, pos_b, L_br, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, L_br, k8_ptr, sc_ptr, st_main);
+                        }
                         scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                     }
                     if (def_ptr != nullptr) {
@@ -10957,14 +11035,22 @@ public:
                     const int32_t* hot_slots_ptr = nullptr;
                     if (use_cold_kv && k8_ptr != nullptr) {
                         if (L_br * B_budget <= std::min(cold_kv->hot_cap, cold_kv->stage_cap)) {
-                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_b, L_br, B_budget, k8_ptr, sc_ptr, st_main);
+                            if (cold_kv->graphed_mode) {
+                                cold_kv->resolve_attention_slots_gpu(qi, pos_b, sp_b, L_br, B_budget, k8_ptr, sc_ptr, st_main);
+                            } else {
+                                cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_b, L_br, B_budget, k8_ptr, sc_ptr, st_main);
+                            }
                             hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                         } else {
                             const int t_sub = std::max(1, std::min(cold_kv->hot_cap, cold_kv->stage_cap) / std::max(1, B_budget));
                             for (int t0 = 0; t0 < L_br; t0 += t_sub) {
                                 const int tc = std::min(t_sub, L_br - t0);
                                 const int32_t* sp_sub = sp_b ? (sp_b + static_cast<size_t>(t0) * B_budget) : nullptr;
-                                cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                if (cold_kv->graphed_mode) {
+                                    cold_kv->resolve_attention_slots_gpu(qi, pos_b + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                } else {
+                                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                }
                                 kernels::launch_qsa_flash_decode_k8v8(
                                     dQ_b + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
                                     d_page_table, pos_b + t0, sp_sub, B_budget,
@@ -11880,7 +11966,7 @@ public:
         const bool graph_l0_overlap_ple = (oit_z5 != spec_verify_graph_l0_overlap_ple.end() && oit_z5->second);
         const bool packed_h2d = use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_z5_spec_l0_overlap_ple(T);
-        const bool use_graph = (!cold_kv_enabled && git != spec_verify_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
+        const bool use_graph = (!cold_kv_blocks_graph() && git != spec_verify_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
         bool do_l0_overlap_ple = false;
         uint64_t l0_overlap_seq = 0ULL;
 
@@ -12020,7 +12106,7 @@ public:
         const bool graph_l0_overlap_ple = (oit_z5 != spec_verify_graph_l0_overlap_ple.end() && oit_z5->second);
         const bool packed_h2d = use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_z5_spec_l0_overlap_ple(T);
-        const bool use_graph = (!cold_kv_enabled && git != spec_verify_sampled_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
+        const bool use_graph = (!cold_kv_blocks_graph() && git != spec_verify_sampled_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
         bool do_l0_overlap_ple = false;
         uint64_t l0_overlap_seq = 0ULL;
 
@@ -12407,7 +12493,7 @@ public:
 
         const int gkey = (B_br << 8) | L_br;
         auto git = branch_verify_graphs.find(gkey);
-        const bool use_graph = (!force_eager && !cold_kv_enabled && git != branch_verify_graphs.end());
+        const bool use_graph = (!force_eager && !cold_kv_blocks_graph() && git != branch_verify_graphs.end());
         const bool packed_h2d = use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
 
         if (packed_h2d) {
@@ -12560,7 +12646,7 @@ public:
                     qsa_tail_page_ids_all, static_cast<int>(qsa_K_tail.size()), qsa_k4v4_tail_pages,
                     cur_pos, st_main, nullptr, kernels::qsa_k4v4::kMaxTailPages);
             }
-            if (use_cold_kv) {
+            if (use_cold_kv && !cold_kv->graphed_mode) {
                 for (int t = 0; t < n_commit; ++t) cold_kv->h_pos_io[t] = cur_pos + t;
             }
             const int max_touched = (n_commit + 3) / 4 + 1;
@@ -12576,7 +12662,11 @@ public:
                     float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                     const int32_t* scatter_phys_ptr = nullptr;
                     if (use_cold_kv && k8_ptr != nullptr) {
-                        cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_commit, k8_ptr, sc_ptr, st_main);
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->prepare_scatter_slots_gpu(qi, dPosIds, n_commit, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_commit, k8_ptr, sc_ptr, st_main);
+                        }
                         scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
                     }
                     if (def_ptr != nullptr) {
@@ -12714,7 +12804,7 @@ public:
             }
         }
 
-        kernels::launch_embed_to_hc4(dTokIn, embed_tokens, dX, T, H, st_main);
+        launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
@@ -12963,9 +13053,13 @@ public:
                 const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
                 const int32_t* hot_slots_ptr = nullptr;
                 if (cold_kv_enabled && cold_kv != nullptr) {
-                    const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                    for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = max_comm;
-                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                    if (cold_kv->graphed_mode) {
+                        cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                    } else {
+                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                        for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = max_comm;
+                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                    }
                     hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                 }
                 if (canonical_prefix_invariant) {
@@ -13234,7 +13328,7 @@ public:
 
         int T_run = plan.size;
         cudaGraphExec_t graph_exec = nullptr;
-        if (!force_eager && !cold_kv_enabled) {
+        if (!force_eager && !cold_kv_blocks_graph()) {
             auto git = tree_verify_graphs.find(plan.size);
             if (git != tree_verify_graphs.end()) {
                 graph_exec = git->second;
@@ -13412,7 +13506,7 @@ public:
         const bool tree_sparse = (cur_pos > rt.shape.idx_budget);
         int T_run = plan.size;
         cudaGraphExec_t graph_exec = nullptr;
-        if (!force_eager && !cold_kv_enabled) {
+        if (!force_eager && !cold_kv_blocks_graph()) {
             auto lookup_sd = [&](int sz) -> cudaGraphExec_t {
                 if (tree_sparse) {
                     auto sit = tree_verify_sparse_sampled_graphs.find(sz);
@@ -13646,7 +13740,7 @@ public:
         }
 
         // 3) All 10 QSA layers: scatter winning K_tree/V_tree -> permanent KV pages + update QSA Indexer!
-        if (use_cold_kv) {
+        if (use_cold_kv && !cold_kv->graphed_mode) {
             for (int k = 0; k < n_commit; ++k) cold_kv->h_pos_io[k] = cur_pos + k;
         }
         const int max_touched = (n_commit + 3) / 4 + 1;
@@ -13662,7 +13756,11 @@ public:
             }
             const int32_t* scatter_phys_ptr = nullptr;
             if (use_cold_kv && k8_ptr != nullptr) {
-                cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_commit, k8_ptr, sc_ptr, cst);
+                if (cold_kv->graphed_mode) {
+                    cold_kv->prepare_scatter_slots_gpu(qi, dTreeCommitPos, n_commit, k8_ptr, sc_ptr, cst);
+                } else {
+                    cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_commit, k8_ptr, sc_ptr, cst);
+                }
                 scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
             }
             kernels::launch_qsa_commit_tree_path_k8v8(
@@ -14297,9 +14395,13 @@ public:
                 const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
                 const int32_t* hot_slots_ptr = nullptr;
                 if (cold_kv_enabled && cold_kv != nullptr) {
-                    const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                    for (int t = 0; t < T_cur; ++t) cold_kv->h_pos_io[t] = max_comm;
-                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_cur, B_budget, k8_ptr, sc_ptr, st_main);
+                    if (cold_kv->graphed_mode) {
+                        cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_cur, B_budget, k8_ptr, sc_ptr, st_main);
+                    } else {
+                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                        for (int t = 0; t < T_cur; ++t) cold_kv->h_pos_io[t] = max_comm;
+                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_cur, B_budget, k8_ptr, sc_ptr, st_main);
+                    }
                     hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                 }
                 kernels::launch_qsa_flash_decode_k8v8_tidar(
@@ -14563,7 +14665,7 @@ public:
         const uint64_t key = tidar_graph_key(T_ver, T_msk, sparse_mode);
 
         cudaGraphExec_t graph_exec = nullptr;
-        if (graphed && !cold_kv_enabled) {
+        if (graphed && !cold_kv_blocks_graph()) {
             auto git = tidar_graphs.find(key);
             if (git == tidar_graphs.end() || tidar_graph_mapped[key] != want_mapped_out(T_tot)) {
                 capture_tidar_graph(T_ver, T_msk, sparse_mode);
@@ -14751,7 +14853,7 @@ public:
         const bool std_mask_filter    = (mask_id_filter == -1 || mask_id_filter == solospec_adapter->mask_token_id);
 
         cudaGraphExec_t graph_exec = nullptr;
-        if (!want_w10a_fused && graphed && !cold_kv_enabled) {
+        if (!want_w10a_fused && graphed && !cold_kv_blocks_graph()) {
             auto git = tidar_graphs.find(key);
             if (git == tidar_graphs.end() || tidar_graph_mapped[key] != want_mapped_out(T_tot)) {
                 capture_tidar_graph(T_ver, B_d, sparse_mode);
@@ -14816,7 +14918,7 @@ public:
                 solospec_adapter->h_post_params->src_rows   = B_d;
                 std::atomic_thread_fence(std::memory_order_release);
             }
-            if (graphed && !cold_kv_enabled && std_mask_filter) {
+            if (graphed && !cold_kv_blocks_graph() && std_mask_filter) {
                 const uint64_t mapped_bit = want_mapped_out(T_tot) ? 1ULL : 0ULL;
                 const uint64_t mfilt_bit  = (mask_id_filter >= 0) ? 1ULL : 0ULL;
                 // tidar_pass_a_fused_graphs vkey layout (0 collisions with tidar_graph_key bits 0..28!):
@@ -15367,9 +15469,13 @@ public:
                     const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
                     const int32_t* hot_slots_ptr = nullptr;
                     if (cold_kv_enabled && cold_kv != nullptr) {
-                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                        for (int t = 0; t < T_ver; ++t) cold_kv->h_pos_io[t] = max_comm;
-                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_ver, B_budget, k8_ptr, sc_ptr, st_main);
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_ver, B_budget, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                            for (int t = 0; t < T_ver; ++t) cold_kv->h_pos_io[t] = max_comm;
+                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_ver, B_budget, k8_ptr, sc_ptr, st_main);
+                        }
                         hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                     }
                     if (canonical_prefix_invariant) {
@@ -15525,9 +15631,13 @@ public:
                     const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
                     const int32_t* hot_slots_ptr = nullptr;
                     if (cold_kv_enabled && cold_kv != nullptr) {
-                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                        for (int t = 0; t < T_tot; ++t) cold_kv->h_pos_io[t] = max_comm;
-                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_tot, B_budget, k8_ptr, sc_ptr, st_main);
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_tot, B_budget, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                            for (int t = 0; t < T_tot; ++t) cold_kv->h_pos_io[t] = max_comm;
+                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_tot, B_budget, k8_ptr, sc_ptr, st_main);
+                        }
                         hot_slots_ptr = cold_kv->d_sparse_hot_slots;
                     }
                     if (canonical_prefix_invariant) {
@@ -15825,7 +15935,7 @@ public:
         const uint64_t key = duallane_graph_key(T_ver, B_d, sparse_mode, draft_ver_attn_mode);
 
         cudaGraphExec_t graph_exec = nullptr;
-        if (graphed && !cold_kv_enabled) {
+        if (graphed && !cold_kv_blocks_graph()) {
             auto git = duallane_graphs.find(key);
             if (git == duallane_graphs.end() || duallane_graph_mapped[key] != want_mapped_out(T_tot)) {
                 capture_solospec_duallane_tree_graph(T_ver, B_d, sparse_mode, draft_ver_attn_mode);
@@ -16123,7 +16233,7 @@ public:
         }
 
         const bool use_cold_kv = (cold_kv_enabled && cold_kv != nullptr);
-        if (use_cold_kv) {
+        if (use_cold_kv && !cold_kv->graphed_mode) {
             for (int k = 0; k < n_accept; ++k) cold_kv->h_pos_io[k] = cur_pos + k;
         }
         const int max_touched = (n_accept + 3) / 4 + 1;
@@ -16139,7 +16249,11 @@ public:
             }
             const int32_t* scatter_phys_ptr = nullptr;
             if (use_cold_kv && k8_ptr != nullptr) {
-                cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_accept, k8_ptr, sc_ptr, st_main);
+                if (cold_kv->graphed_mode) {
+                    cold_kv->prepare_scatter_slots_gpu(qi, dTreeCommitPos, n_accept, k8_ptr, sc_ptr, st_main);
+                } else {
+                    cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, n_accept, k8_ptr, sc_ptr, st_main);
+                }
                 scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
             }
             kernels::launch_qsa_commit_tree_path_k8v8(
@@ -16208,7 +16322,7 @@ public:
         const bool l0_overlap_valid = graph_l0_overlap_ple && (T == 1) && can_use_z4s_l0_overlap_ple(1, false)
                                    && (captured_map_b == (io_off_pos + sizeof(int32_t) - io_off_sp));
         const bool need_topk64 = (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK);
-        const bool use_graph = (!force_eager && !cold_kv_enabled && !need_topk64 && git != decode_graphs.end()
+        const bool use_graph = (!force_eager && !cold_kv_blocks_graph() && !need_topk64 && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool packed_mapped = use_graph && captured_map_b > 0 && use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
         const bool use_l0_overlap = use_graph && packed_mapped && l0_overlap_valid;
@@ -16535,7 +16649,7 @@ public:
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && (T == 1) && can_use_z4s_l0_overlap_ple(1, false)
                                    && (captured_map_b == (io_off_pos + sizeof(int32_t) - io_off_sp));
         const bool need_topk64 = (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK);
-        const bool use_graph = (!cold_kv_enabled && !need_topk64 && git != decode_graphs.end()
+        const bool use_graph = (!cold_kv_blocks_graph() && !need_topk64 && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool use_l0_overlap = use_graph && l0_overlap_valid;
         const bool out_mapped_graph = use_graph && decode_graph_mapped[T];
@@ -17321,7 +17435,7 @@ public:
                                   ? dHcPrefillDone : nullptr;
 
         // 0) Token Embedding -> 4-Stream HC Residual
-        kernels::launch_embed_to_hc4(dTokIn, embed_tokens, dX, T, H, st_main);
+        launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
         bool prev_moe_wb_deferred = false;
