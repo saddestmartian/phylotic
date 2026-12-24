@@ -644,6 +644,17 @@ if(PHYLOTIC_BUILD_TESTS)
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(py_train_eagle3_b1_selftest PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_track_b_b4_hydra_eagle tests/test_track_b_b4_hydra_eagle.cu inner qwen4)
+        add_test(NAME py_collect_onpolicy_traces_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/collect_onpolicy_traces.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_collect_onpolicy_traces_selftest PROPERTIES LABELS "inner;core;cpu")
+        add_test(NAME py_train_dflash2_hydra_b4_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_dflash2_hydra_b4.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_train_dflash2_hydra_b4_selftest PROPERTIES LABELS "inner;core;cpu")
         add_test(NAME py_calibrate_defect_kv_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/calibrate_defect_kv.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
