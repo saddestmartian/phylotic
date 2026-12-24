@@ -638,6 +638,12 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_ple_df11_zipf tests/test_ple_df11_zipf.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b5_loop_gate tests/test_track_b_b5_loop_gate.cu inner qwen4)
         phylotic_add_cuda_test(test_track_b_b2_tree_dedc tests/test_track_b_b2_tree_dedc.cu inner qwen4)
+        phylotic_add_cuda_test(test_track_b_b1_eagle3_megakernel tests/test_track_b_b1_eagle3_megakernel.cu inner qwen4)
+        add_test(NAME py_train_eagle3_b1_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/train_eagle3_b1.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_train_eagle3_b1_selftest PROPERTIES LABELS "inner;core;cpu")
         add_test(NAME py_calibrate_defect_kv_selftest
             COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/calibrate_defect_kv.py" --self-test
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
