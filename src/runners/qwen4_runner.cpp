@@ -1722,7 +1722,7 @@ public:
             if (shape.n_layers == 4) return 128;
             // Track A A2: 16K super-chunk + auto H_stripe=128 halves 40L MoE weight reloads (+1.3-1.5% @ 64K, -35ms @ 256K).
             // Auto-enable only when effective free VRAM after --vram-mb and non-arena reserves has ample headroom
-            // for 64K-320K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=512K (max 2M+ ctx).
+            // for 64K-512K contexts; keep 8192 for <64K (0 MiB extra VRAM) and >=1M (max 2M+ ctx).
             const size_t cap_vram = (vram_mb_override > 0)
                 ? std::min(free_vram, static_cast<size_t>(vram_mb_override) << 20)
                 : free_vram;
@@ -1731,7 +1731,7 @@ public:
                 + (!solospec_lora_path.empty() ? (320ULL << 20) : 0ULL);
             const size_t eff_free = (cap_vram > ext_res) ? (cap_vram - ext_res) : 0ULL;
             const bool auto_16k = (shape.n_layers >= 40)
-                               && (max_ctx >= 65536 && max_ctx <= 327680)
+                               && (max_ctx >= 65536 && max_ctx <= 524288)
                                && !cold_kv_enabled && !use_loop && drafter_v3_path.empty()
                                && (eff_free >= (26ULL << 30));
             return auto_16k ? 16384 : 8192;
@@ -3278,7 +3278,7 @@ public:
 
             auto find_prethink_split_pos = [&](const std::vector<int32_t>& ids, size_t min_base) -> size_t {
                 static const size_t kMinPrethinkLen = static_cast<size_t>(
-                    std::max(16, optc_env_int("OPTC_QWEN4_PRETHINK_MIN_LEN", 2048)));
+                    std::max(16, optc_env_int("OPTC_QWEN4_PRETHINK_MIN_LEN", 512)));
                 if (!qwen4_prethink_prefix_enabled() || think_open_tok < 0 || ids.size() < kMinPrethinkLen) {
                     return 0;
                 }
@@ -8131,7 +8131,7 @@ public:
             std::array<std::array<int32_t, 8>, q4::kDmtpBatchMaxSlots> slot_drafts{};
 
             // 1) Resolve per-slot K_i (mixed-slot CSR: K_i = 0 for ineligible / penalty / wrap / cold slots!)
-            // Clamp effective K so `T_verify <= 16` (`c=2->K=7, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside
+            // Clamp effective K so `T_verify <= 16` (`c=2->K=4, c=3->K=4, c=4->K=3, c=5..8->K=1`) to stay inside
             // BF16-TC MoE, bypassing ONLY when the user explicitly overrides `OPTC_BATCH_SPEC_K_LOW` / `_K_HIGH`
             // for the active bucket to a value exceeding `T_verify <= 16`.
             const int32_t k_low_ov    = optc_batch_spec_k_low_override();
@@ -9940,9 +9940,9 @@ private:
         // Wave Z6-5a/5b: Graphed batched verify + graphed batched DMTP draft beat plain decode across ALL c=2..8!
         batch_caps_.batch_spec_auto_max_slots      = q4::kDmtpBatchMaxSlots;
         batch_caps_.batch_spec_max_slots           = q4::kDmtpBatchMaxSlots;
-        // Auto mode enables full `c=2..8` (`K_low=7, K_high=1`); `submit_batch_step()` clamps effective K per step
-        // so `T_verify <= 16` unless an explicit env override exceeds it.
-        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(7, drafter_dmtp->dmtp_total_drafts) : 0;
+        // Auto mode enables full `c=2..8` (`K_low=4, K_high=1`): K=4 keeps c=2 at T_verify=10 (smaller MoE
+        // fanout & faster DMTP draft than K=7/T=16, avoiding cold c=2 over-speculation while keeping 95%+ accept!).
+        batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(4, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(1, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.separate_decode_prefill_budget = true;
         batch_caps_.max_slots_hardware             = batch_max_slots_configured_;

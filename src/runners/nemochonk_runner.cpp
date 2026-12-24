@@ -1045,6 +1045,27 @@ struct PrefixSnapshot {
     std::vector<int>     dflash_saved_slots;
 };
 
+// O(1) In-Place VRAM Prefix Checkpoint (Phase 1 only: GDP recurrent state + logits + non-append-only
+// DFlash-2 SWA rings). Leaves QSA KV + Indexer + append-only drafter KV untouched in VRAM so 256K-1M
+// multi-turn sessions get instant warm prefix hits even when full host KV copy exceeds 1024 MiB!
+struct InplacePrefixCheckpoint {
+    bool                 valid = false;
+    std::vector<int32_t> tokens;
+    int                  prefix_len = 0;
+    int32_t              greedy_next_tok = 0;
+    bool                 has_greedy_next_tok = false;
+    bool                 has_drafter = false;
+    bool                 fp8_dsa = true;
+    KvMode               kv_mode = KvMode::K8V8;
+    PinnedHostBuf        buf;
+    size_t               off_last_logits = 0;
+    std::vector<size_t>  off_gdp_S;
+    std::vector<size_t>  off_gdp_conv;
+    std::vector<size_t>  off_dflash_k;
+    std::vector<size_t>  off_dflash_v;
+    std::vector<int>     dflash_saved_slots;
+};
+
 // ============================================================================
 // Section 5: NemoChonkRunner
 // ============================================================================
@@ -1553,6 +1574,9 @@ public:
         sync_pending_snapshot_locked();
         prefix_snaps_.clear();
         prefix_snaps_bytes_ = 0;
+        inplace_prefix_.valid = false;
+        inplace_prefix_.tokens.clear();
+        inplace_prefix_.buf.reset();
         live_tokens_.clear();
         live_valid_ = false;
         live_has_logits_ = false;
@@ -2968,6 +2992,8 @@ private:
             if (va.k_idx_scales.is_valid()) (void)va.k_idx_scales.trim_to(0);
         }
         vmm_committed_slots_ = 0;
+        inplace_prefix_.valid = false;
+        inplace_prefix_.tokens.clear();
     }
 
     // Release trailing physical VMM segments above `keep_slots` (caller must sync streams first!).
@@ -2996,6 +3022,10 @@ private:
             if (va.k_idx_scales.is_valid()) (void)va.k_idx_scales.trim_to(idx_sc_bytes);
         }
         vmm_committed_slots_ = 0;
+        if (inplace_prefix_.valid && static_cast<size_t>(inplace_prefix_.prefix_len) > n) {
+            inplace_prefix_.valid = false;
+            inplace_prefix_.tokens.clear();
+        }
     }
 
     void vmm_kv_stats_bytes(size_t& reserved_out, size_t& committed_out) const noexcept {
@@ -3106,6 +3136,8 @@ private:
                 static_cast<size_t>(dflash_tree_ingest_cap_) * n_taps * H_ * sizeof(__nv_bfloat16), st_main_));
         }
         cur_pos_ = 0;
+        inplace_prefix_.valid = false;
+        inplace_prefix_.tokens.clear();
     }
 
     void destroy_graphs() {
@@ -5033,9 +5065,174 @@ private:
         return off;
     }
 
+    size_t compute_inplace_checkpoint_layout(int plen, InplacePrefixCheckpoint* out_ck) const {
+        size_t off = 0;
+        auto reserve = [&](size_t nb) -> size_t {
+            const size_t cur = off;
+            off += align256(nb);
+            return cur;
+        };
+        const size_t s_bytes = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
+        const size_t c_bytes = static_cast<size_t>(3) * gdp_d_tot_ * sizeof(__nv_bfloat16);
+        if (out_ck) {
+            out_ck->off_gdp_S.resize(static_cast<size_t>(n_gdp_layers_));
+            out_ck->off_gdp_conv.resize(static_cast<size_t>(n_gdp_layers_));
+        }
+        for (int g = 0; g < n_gdp_layers_; ++g) {
+            const size_t os = reserve(s_bytes);
+            const size_t oc = reserve(c_bytes);
+            if (out_ck) {
+                out_ck->off_gdp_S[static_cast<size_t>(g)]    = os;
+                out_ck->off_gdp_conv[static_cast<size_t>(g)] = oc;
+            }
+        }
+        const size_t o_logits = reserve(static_cast<size_t>(V_) * sizeof(float));
+        if (out_ck) out_ck->off_last_logits = o_logits;
+
+        if (drafter_enabled_) {
+            const int nl = dflash_cfg_.n_layers;
+            if (out_ck) {
+                out_ck->off_dflash_k.assign(static_cast<size_t>(nl), 0ULL);
+                out_ck->off_dflash_v.assign(static_cast<size_t>(nl), 0ULL);
+                out_ck->dflash_saved_slots.assign(static_cast<size_t>(nl), 0);
+            }
+            for (int l = 0; l < nl; ++l) {
+                const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                const bool is_append_only_ring = DL.is_full_attn && (DL.window >= max_ctx_);
+                if (is_append_only_ring) continue;
+                const int saved_slots = std::min(plen, DL.ring_cap);
+                const size_t rbytes = static_cast<size_t>(dflash_cfg_.Hkv) *
+                                      static_cast<size_t>(saved_slots) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                const size_t ok = reserve(rbytes);
+                const size_t ov = reserve(rbytes);
+                if (out_ck) {
+                    const size_t ls = static_cast<size_t>(l);
+                    out_ck->off_dflash_k[ls]       = ok;
+                    out_ck->off_dflash_v[ls]       = ov;
+                    out_ck->dflash_saved_slots[ls] = saved_slots;
+                }
+            }
+        }
+        return off;
+    }
+
+    void start_async_inplace_checkpoint_locked(
+        const std::vector<int32_t>& prompt_ids,
+        int32_t first_tok,
+        bool has_greedy_tok
+    ) {
+        if (prompt_ids.empty()) return;
+        sync_pending_snapshot_locked();
+        const int plen = static_cast<int>(prompt_ids.size());
+        inplace_prefix_.valid = false;
+        const size_t need_bytes = compute_inplace_checkpoint_layout(plen, &inplace_prefix_);
+        if (need_bytes == 0) {
+            inplace_prefix_.tokens.clear();
+            return;
+        }
+        if (!inplace_prefix_.buf.ptr || inplace_prefix_.buf.bytes < need_bytes) {
+            if (!inplace_prefix_.buf.alloc(need_bytes)) {
+                inplace_prefix_.tokens.clear();
+                return;
+            }
+        }
+        inplace_prefix_.tokens              = prompt_ids;
+        inplace_prefix_.prefix_len          = plen;
+        inplace_prefix_.greedy_next_tok     = first_tok;
+        inplace_prefix_.has_greedy_next_tok = has_greedy_tok;
+        inplace_prefix_.has_drafter         = drafter_enabled_;
+        inplace_prefix_.fp8_dsa             = use_fp8_dsa_;
+        inplace_prefix_.kv_mode             = kv_mode_;
+
+        uint8_t* base = inplace_prefix_.buf.raw();
+        const size_t s_bytes = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
+        const size_t c_bytes = static_cast<size_t>(3) * gdp_d_tot_ * sizeof(__nv_bfloat16);
+
+        OPTC_CK(cudaEventRecord(ev_snap_start_, st_main_));
+        OPTC_CK(cudaStreamWaitEvent(st_snap_, ev_snap_start_, 0));
+        for (int g = 0; g < n_gdp_layers_; ++g) {
+            OPTC_CK(cudaMemcpyAsync(base + inplace_prefix_.off_gdp_S[g], gdp_state_[g].S_live,
+                                    s_bytes, cudaMemcpyDeviceToHost, st_snap_));
+            OPTC_CK(cudaMemcpyAsync(base + inplace_prefix_.off_gdp_conv[g], gdp_state_[g].conv_live,
+                                    c_bytes, cudaMemcpyDeviceToHost, st_snap_));
+        }
+        OPTC_CK(cudaMemcpyAsync(base + inplace_prefix_.off_last_logits, d_logits_,
+                                static_cast<size_t>(V_) * sizeof(float), cudaMemcpyDeviceToHost, st_snap_));
+        if (drafter_enabled_) {
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                const int saved = inplace_prefix_.dflash_saved_slots[static_cast<size_t>(l)];
+                if (saved <= 0) continue;
+                if (saved >= DL.ring_cap) {
+                    const size_t rbytes = static_cast<size_t>(dflash_cfg_.Hkv) *
+                                          static_cast<size_t>(DL.ring_cap) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    OPTC_CK(cudaMemcpyAsync(base + inplace_prefix_.off_dflash_k[l], dflash_k_rings_[l],
+                                            rbytes, cudaMemcpyDeviceToHost, st_snap_));
+                    OPTC_CK(cudaMemcpyAsync(base + inplace_prefix_.off_dflash_v[l], dflash_v_rings_[l],
+                                            rbytes, cudaMemcpyDeviceToHost, st_snap_));
+                } else {
+                    const size_t width  = static_cast<size_t>(saved) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    const size_t spitch = static_cast<size_t>(DL.ring_cap) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    OPTC_CK(cudaMemcpy2DAsync(base + inplace_prefix_.off_dflash_k[l], width, dflash_k_rings_[l], spitch,
+                                              width, static_cast<size_t>(dflash_cfg_.Hkv), cudaMemcpyDeviceToHost, st_snap_));
+                    OPTC_CK(cudaMemcpy2DAsync(base + inplace_prefix_.off_dflash_v[l], width, dflash_v_rings_[l], spitch,
+                                              width, static_cast<size_t>(dflash_cfg_.Hkv), cudaMemcpyDeviceToHost, st_snap_));
+                }
+            }
+        }
+        OPTC_CK(cudaEventRecord(ev_snap_gdp_done_, st_snap_));
+        OPTC_CK(cudaStreamWaitEvent(st_main_, ev_snap_gdp_done_, 0));
+        OPTC_CK(cudaEventRecord(ev_snap_all_done_, st_snap_));
+        snap_in_flight_ = true;
+        inplace_prefix_.valid = true;
+    }
+
+    void restore_inplace_checkpoint_locked(bool restore_logits) {
+        const uint8_t* base = inplace_prefix_.buf.raw();
+        const int plen = inplace_prefix_.prefix_len;
+        ensure_qsa_kv_committed_locked(plen);
+        const size_t s_bytes = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
+        const size_t c_bytes = static_cast<size_t>(3) * gdp_d_tot_ * sizeof(__nv_bfloat16);
+        for (int g = 0; g < n_gdp_layers_; ++g) {
+            OPTC_CK(cudaMemcpyAsync(gdp_state_[g].S_live, base + inplace_prefix_.off_gdp_S[g],
+                                    s_bytes, cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(gdp_state_[g].conv_live, base + inplace_prefix_.off_gdp_conv[g],
+                                    c_bytes, cudaMemcpyHostToDevice, st_main_));
+        }
+        if (restore_logits) {
+            OPTC_CK(cudaMemcpyAsync(d_logits_, base + inplace_prefix_.off_last_logits,
+                                    static_cast<size_t>(V_) * sizeof(float), cudaMemcpyHostToDevice, st_main_));
+        }
+        if (drafter_enabled_) {
+            for (int l = 0; l < dflash_cfg_.n_layers; ++l) {
+                const DFlash2LayerW& DL = dflash_layers_[static_cast<size_t>(l)];
+                const int saved = inplace_prefix_.dflash_saved_slots[static_cast<size_t>(l)];
+                if (saved <= 0) continue;
+                if (saved >= DL.ring_cap) {
+                    const size_t rbytes = static_cast<size_t>(dflash_cfg_.Hkv) *
+                                          static_cast<size_t>(DL.ring_cap) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    OPTC_CK(cudaMemcpyAsync(dflash_k_rings_[l], base + inplace_prefix_.off_dflash_k[l],
+                                            rbytes, cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(dflash_v_rings_[l], base + inplace_prefix_.off_dflash_v[l],
+                                            rbytes, cudaMemcpyHostToDevice, st_main_));
+                } else {
+                    const size_t width  = static_cast<size_t>(saved) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    const size_t dpitch = static_cast<size_t>(DL.ring_cap) * dflash_cfg_.D * sizeof(__nv_bfloat16);
+                    OPTC_CK(cudaMemcpy2DAsync(dflash_k_rings_[l], dpitch, base + inplace_prefix_.off_dflash_k[l], width,
+                                              width, static_cast<size_t>(dflash_cfg_.Hkv), cudaMemcpyHostToDevice, st_main_));
+                    OPTC_CK(cudaMemcpy2DAsync(dflash_v_rings_[l], dpitch, base + inplace_prefix_.off_dflash_v[l], width,
+                                              width, static_cast<size_t>(dflash_cfg_.Hkv), cudaMemcpyHostToDevice, st_main_));
+                }
+            }
+        }
+        OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
+        cur_pos_ = plen;
+    }
+
     // Async pinned D2H prefix snapshot on `st_snap_`:
     //   Phase 1 (`gdp_S`, `gdp_conv`, `d_logits_`, SWA rings) -> `ev_snap_gdp_done_` -> GPU wait on `st_main_`
     //   Phase 2 (`qsa_kv_[0..plen-1]`, FULL rings) -> runs 100% asynchronously alongside decode!
+    //   When full KV snapshot exceeds `max_snap_ram` (>=256K), falls back to O(1) in-place VRAM checkpoint!
     void start_async_prefix_snapshot_locked(
         const std::vector<int32_t>& prompt_ids,
         int32_t first_tok,
@@ -5049,7 +5246,11 @@ private:
         const int plen = static_cast<int>(prompt_ids.size());
         PrefixSnapshot snap{};
         const size_t total_bytes = compute_snapshot_layout(plen, &snap);
-        if (total_bytes == 0 || total_bytes > max_snap_ram) return;
+        if (total_bytes == 0) return;
+        if (total_bytes > max_snap_ram) {
+            start_async_inplace_checkpoint_locked(prompt_ids, first_tok, has_greedy_tok);
+            return;
+        }
 
         // Avoid duplicating an identical cached snapshot
         for (auto& s : prefix_snaps_) {
@@ -5171,6 +5372,8 @@ private:
     }
 
     void restore_prefix_snapshot_locked(const PrefixSnapshot& snap, bool restore_logits) {
+        inplace_prefix_.valid = false;
+        inplace_prefix_.tokens.clear();
         const uint8_t* base = snap.buf.raw();
         const int plen = snap.prefix_len;
         ensure_qsa_kv_committed_locked(plen);
@@ -5856,18 +6059,30 @@ public:
         const PrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids);
         int best_snap_len = best_snap ? best_snap->prefix_len : 0;
 
+        // O(1) In-Place VRAM GDP-Only Prefix Checkpoint match (covers 256K-1M without host KV copy!)
+        const int inplace_len =
+            (inplace_prefix_.valid &&
+             inplace_prefix_.has_drafter == drafter_enabled_ &&
+             inplace_prefix_.fp8_dsa == use_fp8_dsa_ &&
+             inplace_prefix_.kv_mode == kv_mode_ &&
+             inplace_prefix_.prefix_len > 0 &&
+             inplace_prefix_.prefix_len <= prompt_n &&
+             inplace_prefix_.tokens.size() == static_cast<size_t>(inplace_prefix_.prefix_len) &&
+             std::equal(inplace_prefix_.tokens.begin(), inplace_prefix_.tokens.end(), prompt_ids.begin()))
+            ? inplace_prefix_.prefix_len : 0;
+
         // Wave 2B Lever #5: On RAM prefix miss (or shorter RAM/VRAM prefix), restore exact or LCP snapshot from NVMe!
         std::unique_ptr<PrefixSnapshot> transient_disk_snap;
-        if (disk_kv_cache_ != nullptr && std::max(eff_live_len, best_snap_len) < prompt_n) {
+        if (disk_kv_cache_ != nullptr && std::max({eff_live_len, best_snap_len, inplace_len}) < prompt_n) {
             const PrefixSnapshot* disk_snap = try_load_prefix_snapshot_from_disk_locked(
-                prompt_ids, std::max(eff_live_len, best_snap_len), transient_disk_snap);
+                prompt_ids, std::max({eff_live_len, best_snap_len, inplace_len}), transient_disk_snap);
             if (disk_snap != nullptr && disk_snap->prefix_len > best_snap_len) {
                 best_snap = disk_snap;
                 best_snap_len = disk_snap->prefix_len;
             }
         }
 
-        if (eff_live_len > 0 && eff_live_len >= best_snap_len) {
+        if (eff_live_len > 0 && eff_live_len >= best_snap_len && eff_live_len >= inplace_len) {
             // Live VRAM Prefix Hit (ZERO H2D copy!)
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
             st.cache_n = eff_live_len;
@@ -5886,6 +6101,41 @@ public:
                 // Multi-turn continuation: prefill ONLY delta suffix [eff_live_len .. prompt_n)!
                 next_tok = prefill_sequence_locked(
                     prompt_ids.data() + eff_live_len, prompt_n - eff_live_len, sp, greedy, use_pen);
+                live_tokens_       = prompt_ids;
+                live_valid_        = true;
+                live_has_logits_   = true;
+                live_next_tok_     = next_tok;
+                live_has_next_tok_ = (greedy && use_pen == 0);
+                should_snapshot    = true;
+            }
+        } else if (inplace_len > 0 && inplace_len >= best_snap_len) {
+            // O(1) In-Place VRAM Prefix Hit (~28-157 MiB GDP+SWA H2D, 0 QSA KV copy, works 256K-1M!)
+            const bool exact_ck = (inplace_len == prompt_n);
+            const bool reuse_ck_greedy = exact_ck && greedy && use_pen == 0 && inplace_prefix_.has_greedy_next_tok;
+            live_valid_        = false;
+            live_tokens_.clear();
+            live_has_logits_   = false;
+            live_has_next_tok_ = false;
+            restore_inplace_checkpoint_locked(/*restore_logits=*/exact_ck && !reuse_ck_greedy);
+            st.cache_n = inplace_len;
+            if (exact_ck) {
+                live_tokens_ = prompt_ids;
+                live_valid_  = true;
+                if (reuse_ck_greedy) {
+                    next_tok           = inplace_prefix_.greedy_next_tok;
+                    live_next_tok_     = next_tok;
+                    live_has_next_tok_ = true;
+                    live_has_logits_   = false;
+                    need_sync_main     = true;
+                } else {
+                    next_tok           = sample_existing_logits_locked(prompt_n - 1, sp, greedy, use_pen);
+                    live_has_logits_   = true;
+                    live_next_tok_     = next_tok;
+                    live_has_next_tok_ = (greedy && use_pen == 0);
+                }
+            } else {
+                next_tok = prefill_sequence_locked(
+                    prompt_ids.data() + inplace_len, prompt_n - inplace_len, sp, greedy, use_pen);
                 live_tokens_       = prompt_ids;
                 live_valid_        = true;
                 live_has_logits_   = true;
@@ -7418,6 +7668,8 @@ public:
             }
             live_valid_ = false;
             live_tokens_.clear();
+            inplace_prefix_.valid = false;
+            inplace_prefix_.tokens.clear();
             live_has_logits_ = false;
             live_has_next_tok_ = false;
             trim_solo_vmm_kv_to_zero_locked();
@@ -8395,6 +8647,8 @@ public:
         live_tokens_.clear();
         live_has_logits_ = false;
         live_has_next_tok_ = false;
+        inplace_prefix_.valid = false;
+        inplace_prefix_.tokens.clear();
 
         auto& sl = batch_slots_[0];
         sl.reset();
@@ -8771,6 +9025,8 @@ private:
         if (slot_id == 0) {
             live_valid_ = false;
             live_tokens_.clear();
+            inplace_prefix_.valid = false;
+            inplace_prefix_.tokens.clear();
             live_has_logits_ = false;
             live_has_next_tok_ = false;
         }
@@ -11366,6 +11622,7 @@ private:
     bool                       live_has_next_tok_ = false;
     std::deque<PrefixSnapshot> prefix_snaps_;
     size_t                     prefix_snaps_bytes_ = 0;
+    InplacePrefixCheckpoint    inplace_prefix_;
 
     // Wave 2B Lever #3: Online Bayesian Speculation Controller + Short-Hit SAM K=4..15
     BayesianSpecController     bayesian_spec_;
