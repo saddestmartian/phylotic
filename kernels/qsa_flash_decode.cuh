@@ -56,7 +56,7 @@ inline void optc_set_qsa_k8v8_x2(bool en) noexcept { optc_qsa_k8v8_x2_state() = 
 //    q_in:   [T, Hq, D]  BF16 (updated in-place -> Q normed + RoPE'd)
 //    k_in:   [T, Hkv, D] BF16 (read -> normed + RoPE'd -> scattered into K_pages)
 //    v_in:   [T, Hkv, D] BF16 (scattered into V_pages)
-//    K_pages, V_pages: [num_pages, Hkv, 512, D] BF16 (512-token TensorFold pages!)
+//    K_pages, V_pages: [num_pages, Hkv, 512, D] BF16 (512-token paged KV blocks!)
 //    page_table: [max_pages] int32 logical_page -> physical_page_id
 //    pos_ids: [T] int32 token positions
 // ============================================================================
@@ -980,7 +980,8 @@ __global__ void qsa_flash_split_gqa_k8v8_r2_lowreg_kernel(
     float* __restrict__ part_o,                   // [T, Hq, S_SPLITS, D]
     int T, int Hq, int Hkv,
     float scale,
-    const int32_t* __restrict__ blk_phys_slots = nullptr
+    const int32_t* __restrict__ blk_phys_slots = nullptr,
+    int T_tree_total = -1
 ) {
     const int sp  = blockIdx.x;
     const int hkv = blockIdx.y;
@@ -3042,7 +3043,8 @@ __global__ void qsa_flash_reduce_tree_gate_kernel(
     int T, int Hq, int Hkv, int base_pos,
     float scale,
     int gate_row_stride = 0,
-    const int32_t* __restrict__ d_base_pos = nullptr
+    const int32_t* __restrict__ d_base_pos = nullptr,
+    int T_tree_total = -1
 ) {
     const int hq = blockIdx.x;
     const int t  = blockIdx.y;
@@ -3118,7 +3120,8 @@ __global__ void qsa_flash_reduce_tree_gate_kernel(
         __syncthreads();
     }
 
-    const uint32_t valid_bits = (T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u);
+    const int eff_T_tree = (T_tree_total > 0) ? T_tree_total : T;
+    const uint32_t valid_bits = (eff_T_tree >= 32) ? 0xFFFFFFFFu : ((1u << eff_T_tree) - 1u);
     uint32_t rem = ancestor_mask[t] & valid_bits;
 
     while (rem != 0u) {
@@ -3257,7 +3260,8 @@ inline void launch_qsa_flash_decode_k8v8_tree(
     int gate_row_stride = 0,
     const int32_t* blk_phys_slots = nullptr,
     const int32_t* d_base_pos = nullptr,
-    bool quant_tree_k8v8 = false
+    bool quant_tree_k8v8 = false,
+    int T_tree_total = -1
 ) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0) return;
     const float scale = 1.0f / std::sqrt(256.0f);
@@ -3273,21 +3277,21 @@ inline void launch_qsa_flash_decode_k8v8_tree(
         if (quant_tree_k8v8) {
             qsa_flash_reduce_tree_gate_kernel<256, S, true, true><<<dim3(Hq, T), 256, 0, stream>>>(
                 part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
-                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos);
+                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos, T_tree_total);
         } else {
             qsa_flash_reduce_tree_gate_kernel<256, S, true, false><<<dim3(Hq, T), 256, 0, stream>>>(
                 part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
-                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos);
+                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos, T_tree_total);
         }
     } else {
         if (quant_tree_k8v8) {
             qsa_flash_reduce_tree_gate_kernel<256, S, false, true><<<dim3(Hq, T), 256, 0, stream>>>(
                 part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
-                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos);
+                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos, T_tree_total);
         } else {
             qsa_flash_reduce_tree_gate_kernel<256, S, false, false><<<dim3(Hq, T), 256, 0, stream>>>(
                 part_m, part_l, part_o, Q_tree, K_tree, V_tree, ancestor_mask, gate, Y,
-                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos);
+                T, Hq, Hkv, base_pos, scale, gate_row_stride, d_base_pos, T_tree_total);
         }
     }
 }
@@ -3509,7 +3513,8 @@ __global__ void qsa_flash_split_gqa_k8v8_tree_canonical_kernel(
     float* __restrict__ part_o,                   // [T, Hq, S_SPLITS, D]
     int T, int Hq, int Hkv,
     float scale,
-    const int32_t* __restrict__ blk_phys_slots = nullptr
+    const int32_t* __restrict__ blk_phys_slots = nullptr,
+    int T_tree_total = -1
 ) {
     const int sp  = blockIdx.x;
     const int hkv = blockIdx.y;
@@ -3533,7 +3538,8 @@ __global__ void qsa_flash_split_gqa_k8v8_tree_canonical_kernel(
     __shared__ int sh_n_anc;
     if (threadIdx.x == 0) {
         int n_anc = 0;
-        const uint32_t valid_bits = (T >= 32) ? 0xFFFFFFFFu : ((1u << T) - 1u);
+        const int eff_T_tree = (T_tree_total > 0) ? T_tree_total : T;
+        const uint32_t valid_bits = (eff_T_tree >= 32) ? 0xFFFFFFFFu : ((1u << eff_T_tree) - 1u);
         uint32_t rem = ancestor_mask[t] & valid_bits;
         while (rem != 0u && n_anc < 32) {
             const int a = __ffs(static_cast<int>(rem)) - 1;
@@ -3789,7 +3795,8 @@ inline void launch_qsa_flash_decode_k8v8_tree_canonical(
     bool fuse_h64_rot = false,
     cudaStream_t stream = nullptr,
     int gate_row_stride = 0,
-    const int32_t* blk_phys_slots = nullptr
+    const int32_t* blk_phys_slots = nullptr,
+    int T_tree_total = -1
 ) {
     if (T <= 0 || Hq <= 0 || Hkv <= 0) return;
     const float scale = 1.0f / std::sqrt(256.0f);
@@ -3798,7 +3805,7 @@ inline void launch_qsa_flash_decode_k8v8_tree_canonical(
     qsa_flash_split_gqa_k8v8_tree_canonical_kernel<256, S><<<dim3(S, Hkv, T), gqa * 32, 0, stream>>>(
         Q_tree, K_tree, V_tree, KV_pages_k8v8, KV_pages_sc, page_table,
         pos_ids, d_base_pos, ancestor_mask, sparse_blocks, n_sparse_blocks,
-        part_m, part_l, part_o, T, Hq, Hkv, scale, blk_phys_slots);
+        part_m, part_l, part_o, T, Hq, Hkv, scale, blk_phys_slots, T_tree_total);
     if (fuse_h64_rot) {
         qsa_flash_reduce_gate_kernel<256, S, true><<<dim3(Hq, T), 256, 0, stream>>>(
             part_m, part_l, part_o, gate, Y, T, Hq, gate_row_stride);

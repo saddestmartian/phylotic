@@ -11,6 +11,9 @@
 
 #include "vocab_block_v1.cuh"
 #include "cold_kv_deepselect.cuh"
+#include "optc/cold_kv_cache.hpp"
+#include "qsa_flash_decode.cuh"
+#include "tidar_dual_mode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -348,6 +351,212 @@ void run_deepselect_coldkv_suite() {
     CK(cudaFree(d_hot_sc)); CK(cudaFree(d_hot_kv));
 }
 
+void run_coldkv_tree_subbatch_suite() {
+    printf("\n=== A7 Suite 3: Cold-KV Tree Sub-Batching & Fail-Closed Guard (T=8, B=512, hot_cap=1024) ===\n");
+    constexpr int Hq = 16, Hkv = 2, D = 256, T = 8, B_budget = 512;
+    constexpr int n_pages_full = 24;
+    constexpr int max_blocks = n_pages_full * 128; // 3072 blocks = 12288 tokens
+    constexpr int base_pos = max_blocks * 4;
+    constexpr int hot_blocks = 1024;               // 8 hot pages -> t_sub = 1024 / 512 = 2
+    constexpr int hot_pages = hot_blocks / 128;
+
+    optc::ColdKvStore store;
+    store.init(/*n_qsa_layers=*/1, Hkv, /*max_seq_tokens=*/base_pos, hot_blocks, /*max_T_io=*/64);
+    if (store.max_attention_batch_T(B_budget) != 2) {
+        fprintf(stderr, "FAIL: expected max_attention_batch_T(512)==2, got %d\n", store.max_attention_batch_T(B_budget));
+        exit(1);
+    }
+
+    uint8_t *d_full_kv = nullptr, *d_hot_kv = nullptr;
+    float   *d_full_sc = nullptr, *d_hot_sc = nullptr;
+    CK(cudaMalloc(&d_full_kv, static_cast<size_t>(n_pages_full) * Hkv * 128 * 2048));
+    CK(cudaMalloc(&d_full_sc, static_cast<size_t>(n_pages_full) * Hkv * 128 * 8 * sizeof(float)));
+    CK(cudaMalloc(&d_hot_kv,  static_cast<size_t>(hot_pages)    * Hkv * 128 * 2048));
+    CK(cudaMalloc(&d_hot_sc,  static_cast<size_t>(hot_pages)    * Hkv * 128 * 8 * sizeof(float)));
+
+    // Populate identical deterministic K8V8 data into full VRAM reference & ColdKvStore host UVA slab
+    std::vector<uint8_t> h_blk_kv(static_cast<size_t>(max_blocks) * Hkv * 2048);
+    std::vector<float>   h_blk_sc(static_cast<size_t>(max_blocks) * Hkv * 8);
+    std::vector<uint8_t> h_full_kv(static_cast<size_t>(n_pages_full) * Hkv * 128 * 2048);
+    std::vector<float>   h_full_sc(static_cast<size_t>(n_pages_full) * Hkv * 128 * 8);
+    for (int blk = 0; blk < max_blocks; ++blk) {
+        const int pg = blk >> 7;
+        const int bp = blk & 127;
+        for (int h = 0; h < Hkv; ++h) {
+            const size_t u_bidx = static_cast<size_t>(blk) * Hkv + h;
+            const size_t p_bidx = (static_cast<size_t>(pg) * Hkv + h) * 128ULL + bp;
+            for (int i = 0; i < 2048; ++i) {
+                const int8_t v = static_cast<int8_t>(((blk * 17 + h * 31 + i * 7) % 199) - 99);
+                h_blk_kv[u_bidx * 2048ULL + i] = static_cast<uint8_t>(v);
+                h_full_kv[p_bidx * 2048ULL + i] = static_cast<uint8_t>(v);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const float sc = 0.005f + 0.0001f * static_cast<float>((blk + h * 13 + j * 5) & 63);
+                h_blk_sc[u_bidx * 8ULL + j] = sc;
+                h_full_sc[p_bidx * 8ULL + j] = sc;
+            }
+        }
+    }
+    CK(cudaMemcpy(d_full_kv, h_full_kv.data(), h_full_kv.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_full_sc, h_full_sc.data(), h_full_sc.size() * sizeof(float), cudaMemcpyHostToDevice));
+    std::memcpy(store.layers[0].h_kv, h_blk_kv.data(), h_blk_kv.size());
+    std::memcpy(store.layers[0].h_sc, h_blk_sc.data(), h_blk_sc.size() * sizeof(float));
+
+    // Tree inputs: T=8 nodes spanning 2560+ distinct sparse blocks (> 2.5x hot_cap=1024!)
+    std::vector<int32_t> h_page_table(n_pages_full);
+    for (int i = 0; i < n_pages_full; ++i) h_page_table[i] = i;
+    std::vector<int32_t> h_comm_pos(T, base_pos - 1);
+    std::vector<int32_t> h_pos_ids(T);
+    std::vector<uint32_t> h_anc_mask(T);
+    for (int t = 0; t < T; ++t) {
+        h_pos_ids[t] = base_pos + t;
+        h_anc_mask[t] = (1u << (t + 1)) - 1u;
+    }
+    std::vector<int32_t> h_sparse(static_cast<size_t>(T) * B_budget);
+    for (int t = 0; t < T; ++t) {
+        const int start_blk = (t * 320) % (max_blocks - B_budget);
+        for (int bi = 0; bi < B_budget; ++bi) {
+            h_sparse[static_cast<size_t>(t) * B_budget + bi] = start_blk + bi;
+        }
+    }
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<__nv_bfloat16> h_Q(static_cast<size_t>(T) * Hq * D);
+    std::vector<__nv_bfloat16> h_K(static_cast<size_t>(T) * Hkv * D);
+    std::vector<__nv_bfloat16> h_V(static_cast<size_t>(T) * Hkv * D);
+    std::vector<__nv_bfloat16> h_G(static_cast<size_t>(T) * 2 * Hq * D);
+    for (auto& x : h_Q) x = __float2bfloat16_rn(nd(rng));
+    for (auto& x : h_K) x = __float2bfloat16_rn(nd(rng));
+    for (auto& x : h_V) x = __float2bfloat16_rn(nd(rng));
+    for (auto& x : h_G) x = __float2bfloat16_rn(nd(rng));
+
+    int32_t *d_pt = nullptr, *d_cpos = nullptr, *d_pos = nullptr, *d_bpos = nullptr, *d_sp = nullptr;
+    uint32_t* d_anc = nullptr;
+    __nv_bfloat16 *d_Q = nullptr, *d_K = nullptr, *d_V = nullptr, *d_G = nullptr, *d_Y_ref = nullptr, *d_Y_sub = nullptr;
+    float *d_pm = nullptr, *d_pl = nullptr, *d_po = nullptr;
+    CK(cudaMalloc(&d_pt, h_page_table.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_cpos, T * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos, T * sizeof(int32_t)));
+    CK(cudaMalloc(&d_bpos, sizeof(int32_t)));
+    CK(cudaMalloc(&d_anc, T * sizeof(uint32_t)));
+    CK(cudaMalloc(&d_sp, h_sparse.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_Q, h_Q.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_K, h_K.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_V, h_V.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_G, h_G.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_Y_ref, h_Q.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_Y_sub, h_Q.size() * sizeof(__nv_bfloat16)));
+    CK(cudaMalloc(&d_pm, static_cast<size_t>(T) * Hq * optc::kernels::kQsaFlashSplits * sizeof(float)));
+    CK(cudaMalloc(&d_pl, static_cast<size_t>(T) * Hq * optc::kernels::kQsaFlashSplits * sizeof(float)));
+    CK(cudaMalloc(&d_po, (static_cast<size_t>(T) * Hq * optc::kernels::kQsaFlashSplits * D + 65536) * sizeof(float)));
+
+    CK(cudaMemcpy(d_pt, h_page_table.data(), h_page_table.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_cpos, h_comm_pos.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos, h_pos_ids.data(), T * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bpos, &base_pos, sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_anc, h_anc_mask.data(), T * sizeof(uint32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_sp, h_sparse.data(), h_sparse.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_Q, h_Q.data(), h_Q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_G, h_G.data(), h_G.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    // 1) Fail-closed check: T=4 * B=512 = 2048 > hot_cap=1024 MUST throw!
+    bool threw_gpu = false, threw_cpu = false;
+    try {
+        store.resolve_attention_slots_gpu(0, d_cpos, d_sp, 4, B_budget, d_hot_kv, d_hot_sc, nullptr);
+    } catch (const std::invalid_argument&) {
+        threw_gpu = true;
+    }
+    try {
+        store.resolve_attention_slots(0, h_comm_pos.data(), d_sp, 4, B_budget, d_hot_kv, d_hot_sc, nullptr);
+    } catch (const std::invalid_argument&) {
+        threw_cpu = true;
+    }
+    if (!threw_gpu || !threw_cpu) {
+        fprintf(stderr, "FAIL: ColdKvStore failed to reject T*B_budget > hot_cap (gpu=%d cpu=%d)\n", threw_gpu, threw_cpu);
+        exit(1);
+    }
+    printf("  [COLDKV-GUARD] Fail-closed rejection when T*B_budget > hot_cap (GPU + CPU): [PASS]\n");
+
+    // 2) Sub-batched 0-bit exact parity across ALL 3 tree attention kernels (tree_tc, tree, tree_canonical)!
+    const int C_q = Hq * D;
+    const int t_sub = store.max_attention_batch_T(B_budget);
+    std::vector<uint16_t> h_ref(h_Q.size()), h_sub(h_Q.size());
+    for (int mode = 0; mode < 3; ++mode) {
+        CK(cudaMemset(d_Y_ref, 0, h_Q.size() * sizeof(__nv_bfloat16)));
+        CK(cudaMemset(d_Y_sub, 0, h_Q.size() * sizeof(__nv_bfloat16)));
+        if (mode == 0) {
+            optc::kernels::launch_qsa_flash_decode_k8v8_tree_tc(
+                d_Q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_full_kv), d_full_sc, d_pt,
+                d_bpos, d_anc, d_sp, B_budget, d_G + C_q, d_pm, d_pl, d_po, d_Y_ref,
+                T, Hq, Hkv, false, nullptr, 2 * C_q, nullptr);
+        } else if (mode == 1) {
+            optc::kernels::launch_qsa_flash_decode_k8v8_tree(
+                d_Q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_full_kv), d_full_sc, d_pt,
+                0, d_anc, d_sp, B_budget, d_G + C_q, d_pm, d_pl, d_po, d_Y_ref,
+                T, Hq, Hkv, false, nullptr, 2 * C_q, nullptr, d_bpos, false);
+        } else {
+            optc::kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
+                d_Q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_full_kv), d_full_sc, d_pt,
+                d_pos, d_bpos, d_anc, d_sp, B_budget, d_G + C_q, d_pm, d_pl, d_po, d_Y_ref,
+                T, Hq, Hkv, false, nullptr, 2 * C_q, nullptr);
+        }
+        CK(cudaDeviceSynchronize());
+
+        for (int t0 = 0; t0 < T; t0 += t_sub) {
+            const int tc = std::min(t_sub, T - t0);
+            const int32_t* sp_sub = d_sp + static_cast<size_t>(t0) * B_budget;
+            store.resolve_attention_slots_gpu(0, d_cpos + t0, sp_sub, tc, B_budget, d_hot_kv, d_hot_sc, nullptr);
+            if (store.graphed_mode) {
+                int32_t xcnt[3]{};
+                CK(cudaMemcpy(xcnt, store.d_ds_xfer_counts, sizeof(xcnt), cudaMemcpyDeviceToHost));
+                if (xcnt[2] != 0) {
+                    fprintf(stderr, "FAIL: mode=%d t0=%d tripped DeepSelect overflow!\n", mode, t0);
+                    exit(1);
+                }
+            }
+            if (mode == 0) {
+                optc::kernels::launch_qsa_flash_decode_k8v8_tree_tc(
+                    d_Q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_hot_kv), d_hot_sc, d_pt,
+                    d_bpos, d_anc, d_sp, B_budget, d_G + C_q, d_pm, d_pl, d_po, d_Y_sub,
+                    T, Hq, Hkv, false, nullptr, 2 * C_q, store.d_sparse_hot_slots, t0, tc);
+            } else if (mode == 1) {
+                optc::kernels::launch_qsa_flash_decode_k8v8_tree(
+                    d_Q + static_cast<size_t>(t0) * C_q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_hot_kv), d_hot_sc, d_pt,
+                    0, d_anc + t0, sp_sub, B_budget, d_G + static_cast<size_t>(t0) * (2 * C_q) + C_q, d_pm, d_pl, d_po,
+                    d_Y_sub + static_cast<size_t>(t0) * C_q,
+                    tc, Hq, Hkv, false, nullptr, 2 * C_q, store.d_sparse_hot_slots, d_bpos, false, T);
+            } else {
+                optc::kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
+                    d_Q + static_cast<size_t>(t0) * C_q, d_K, d_V, reinterpret_cast<const uint32_t*>(d_hot_kv), d_hot_sc, d_pt,
+                    d_pos + t0, d_bpos, d_anc + t0, sp_sub, B_budget, d_G + static_cast<size_t>(t0) * (2 * C_q) + C_q, d_pm, d_pl, d_po,
+                    d_Y_sub + static_cast<size_t>(t0) * C_q,
+                    tc, Hq, Hkv, false, nullptr, 2 * C_q, store.d_sparse_hot_slots, T);
+            }
+        }
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(h_ref.data(), d_Y_ref, h_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(h_sub.data(), d_Y_sub, h_sub.size() * 2, cudaMemcpyDeviceToHost));
+        size_t diffs = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            if (h_ref[i] != h_sub[i]) ++diffs;
+        }
+        if (diffs != 0) {
+            fprintf(stderr, "FAIL: Cold-KV sub-batched tree mode=%d had %zu bit mismatches vs VRAM!\n", mode, diffs);
+            exit(1);
+        }
+    }
+    printf("  [COLDKV-TREE] Sub-batched tree_tc / tree / tree_canonical under 2.5x oversubscription: diff_bits == 0 [PASS]\n");
+
+    CK(cudaFree(d_po)); CK(cudaFree(d_pl)); CK(cudaFree(d_pm));
+    CK(cudaFree(d_Y_sub)); CK(cudaFree(d_Y_ref));
+    CK(cudaFree(d_G)); CK(cudaFree(d_V)); CK(cudaFree(d_K)); CK(cudaFree(d_Q));
+    CK(cudaFree(d_sp)); CK(cudaFree(d_anc)); CK(cudaFree(d_bpos)); CK(cudaFree(d_pos)); CK(cudaFree(d_cpos)); CK(cudaFree(d_pt));
+    CK(cudaFree(d_hot_sc)); CK(cudaFree(d_hot_kv)); CK(cudaFree(d_full_sc)); CK(cudaFree(d_full_kv));
+}
+
 } // namespace
 
 int main() {
@@ -385,6 +594,7 @@ int main() {
         printf("  [VB1] Edge histograms (1-sym + 256-sym uniform) 0-bit exact: [PASS]\n");
     }
     run_deepselect_coldkv_suite();
+    run_coldkv_tree_subbatch_suite();
     printf("\n[PASS] ALL Track A A7 vocab-block-v1 & DeepSelect Cold-KV tests passed!\n");
     return 0;
 }

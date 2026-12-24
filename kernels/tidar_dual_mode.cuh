@@ -1565,14 +1565,16 @@ __global__ void __launch_bounds__(128, 4) qsa_flash_tc_k8v8_tidar_kernel(
     __nv_bfloat16* __restrict__ Y,                   // [T_tot, Hq, D] (used when S_SPLITS == 1)
     int T_ver, int T_tot, int Hq, int Hkv,
     float scale,
-    const int32_t* __restrict__ blk_phys_slots = nullptr
+    const int32_t* __restrict__ blk_phys_slots = nullptr,
+    int t_start = 0
 ) {
     const int sp       = blockIdx.x;
     const int gqa      = Hq / Hkv;
     const int n_hq_grp = (gqa + 7) >> 3;
     const int hkv      = blockIdx.y / n_hq_grp;
     const int hq_grp   = blockIdx.y % n_hq_grp;
-    const int t        = blockIdx.z;
+    const int t_rel    = blockIdx.z;
+    const int t        = t_start + t_rel;
     if (t >= T_tot || hkv >= Hkv) return;
 
     const int hq_sub0 = hq_grp * 8;
@@ -1711,7 +1713,7 @@ __global__ void __launch_bounds__(128, 4) qsa_flash_tc_k8v8_tidar_kernel(
                         src_sc  = tail_sc   + (static_cast<size_t>(hkv) * 9 + tb) * 8;
                     } else {
                         const int phys_blk = (blk_phys_slots != nullptr)
-                            ? __ldg(blk_phys_slots + (use_sparse ? (static_cast<size_t>(t) * n_sparse_blocks + bi) : static_cast<size_t>(bi)))
+                            ? __ldg(blk_phys_slots + (use_sparse ? (static_cast<size_t>(t_rel) * n_sparse_blocks + bi) : static_cast<size_t>(bi)))
                             : blk_id;
                         const int page_id = (blk_phys_slots != nullptr) ? (phys_blk >> 7) : __ldg(page_table + (blk_id >> 7));
                         const size_t blk_idx = (static_cast<size_t>(page_id) * Hkv + hkv) * 128 + (phys_blk & 127);
@@ -1983,7 +1985,7 @@ __global__ void __launch_bounds__(128, 4) qsa_flash_tc_k8v8_tidar_kernel(
 
         for (int h = 0; h < hq_cnt; ++h) {
             const int hq = hq_base + h;
-            const size_t sp_idx = (static_cast<size_t>(t) * Hq + hq) * S_SPLITS + sp;
+            const size_t sp_idx = (static_cast<size_t>(t_rel) * Hq + hq) * S_SPLITS + sp;
             if (warp == 0 && lane == 0) {
                 part_m[sp_idx] = sh_m[h];
                 part_l[sp_idx] = sh_l[h];
@@ -2008,9 +2010,12 @@ inline void launch_qsa_flash_decode_k8v8_tidar(
     cudaStream_t stream = nullptr,
     int gate_row_stride = 0,
     const int32_t* blk_phys_slots = nullptr,
-    bool canonical = false
+    bool canonical = false,
+    int t_start = 0,
+    int t_cnt_override = -1
 ) {
-    if (T_tot <= 0 || Hq <= 0 || Hkv <= 0) return;
+    const int T_cnt = (t_cnt_override >= 0) ? t_cnt_override : (T_tot - t_start);
+    if (T_cnt <= 0 || Hq <= 0 || Hkv <= 0) return;
     const float scale = 1.0f / std::sqrt(256.0f);
     const int gqa      = Hq / Hkv;
     const int n_hq_grp = (gqa + 7) >> 3;
@@ -2018,11 +2023,11 @@ inline void launch_qsa_flash_decode_k8v8_tidar(
     // Carve 69 KB transient K8V8 staging out of L2-hot tail of part_o (always >= 672 KB free post-ev_join!)
     constexpr int kTidarSparseSplits = 4;
     const bool is_sparse     = (sparse_blocks != nullptr);
-    const bool use_s1_sparse = is_sparse && !canonical && (T_tot >= 16) && optc_use_w10c_qsa_s1();
+    const bool use_s1_sparse = is_sparse && !canonical && (T_cnt >= 16) && optc_use_w10c_qsa_s1();
     const bool use_s1        = !is_sparse || use_s1_sparse;
     const size_t stage_off_f = use_s1
         ? 0ULL
-        : (static_cast<size_t>(T_tot) * Hq * kTidarSparseSplits * 256ULL);
+        : (static_cast<size_t>(T_cnt) * Hq * kTidarSparseSplits * 256ULL);
     uintptr_t stage_addr = (reinterpret_cast<uintptr_t>(part_o + stage_off_f) + 255ULL) & ~255ULL;
     uint32_t* tail_k8v8       = reinterpret_cast<uint32_t*>(stage_addr);
     stage_addr += static_cast<size_t>(Hkv) * 9 * 512 * sizeof(uint32_t);
@@ -2040,35 +2045,39 @@ inline void launch_qsa_flash_decode_k8v8_tidar(
         tail_k8v8, tail_sc, mask_trans_k8v8, mask_trans_sc, T_tot, Hkv);
 
     if (use_s1) {
-        // Dense OR Wave 10C Sparse (T_tot >= 16): S=1 single-launch Tensor-Core K8V8 (0 part_o traffic, 0 reduce launch!)
-        const dim3 grid(1, Hkv * n_hq_grp, T_tot);
+        // Dense OR Wave 10C Sparse (T_cnt >= 16): S=1 single-launch Tensor-Core K8V8 (0 part_o traffic, 0 reduce launch!)
+        const dim3 grid(1, Hkv * n_hq_grp, T_cnt);
         if (fuse_h64_rot) {
             qsa_flash_tc_k8v8_tidar_kernel<256, 1, true><<<grid, 128, 0, stream>>>(
                 Q_tidar, KV_pages_k8v8, KV_pages_sc, tail_k8v8, tail_sc, mask_trans_k8v8, mask_trans_sc,
                 page_table, pos_ids, d_base_pos, is_sparse ? sparse_blocks : nullptr, n_sparse_blocks,
                 gate, gate_row_stride, nullptr, nullptr, nullptr, Y,
-                T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots);
+                T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots, t_start);
         } else {
             qsa_flash_tc_k8v8_tidar_kernel<256, 1, false><<<grid, 128, 0, stream>>>(
                 Q_tidar, KV_pages_k8v8, KV_pages_sc, tail_k8v8, tail_sc, mask_trans_k8v8, mask_trans_sc,
                 page_table, pos_ids, d_base_pos, is_sparse ? sparse_blocks : nullptr, n_sparse_blocks,
                 gate, gate_row_stride, nullptr, nullptr, nullptr, Y,
-                T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots);
+                T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots, t_start);
         }
     } else {
         // Sparse: S=4 Tensor-Core K8V8 (256 CTAs @ T=32, 2.09 MB L2-hot part_o) + lightweight 4-split reduce!
-        const dim3 grid(kTidarSparseSplits, Hkv * n_hq_grp, T_tot);
+        const dim3 grid(kTidarSparseSplits, Hkv * n_hq_grp, T_cnt);
         qsa_flash_tc_k8v8_tidar_kernel<256, kTidarSparseSplits, false><<<grid, 128, 0, stream>>>(
             Q_tidar, KV_pages_k8v8, KV_pages_sc, tail_k8v8, tail_sc, mask_trans_k8v8, mask_trans_sc,
             page_table, pos_ids, d_base_pos, sparse_blocks, n_sparse_blocks,
             nullptr, 0, part_m, part_l, part_o, nullptr,
-            T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots);
+            T_ver, T_tot, Hq, Hkv, scale, blk_phys_slots, t_start);
+        const __nv_bfloat16* gate_sub = (gate != nullptr)
+            ? (gate + static_cast<size_t>(t_start) * ((gate_row_stride > 0) ? gate_row_stride : (Hq * 256)))
+            : nullptr;
+        __nv_bfloat16* Y_sub = Y + static_cast<size_t>(t_start) * Hq * 256;
         if (fuse_h64_rot) {
-            qsa_flash_reduce_gate_kernel<256, kTidarSparseSplits, true><<<dim3(Hq, T_tot), 256, 0, stream>>>(
-                part_m, part_l, part_o, gate, Y, T_tot, Hq, gate_row_stride);
+            qsa_flash_reduce_gate_kernel<256, kTidarSparseSplits, true><<<dim3(Hq, T_cnt), 256, 0, stream>>>(
+                part_m, part_l, part_o, gate_sub, Y_sub, T_cnt, Hq, gate_row_stride);
         } else {
-            qsa_flash_reduce_gate_kernel<256, kTidarSparseSplits, false><<<dim3(Hq, T_tot), 256, 0, stream>>>(
-                part_m, part_l, part_o, gate, Y, T_tot, Hq, gate_row_stride);
+            qsa_flash_reduce_gate_kernel<256, kTidarSparseSplits, false><<<dim3(Hq, T_cnt), 256, 0, stream>>>(
+                part_m, part_l, part_o, gate_sub, Y_sub, T_cnt, Hq, gate_row_stride);
         }
     }
 }
@@ -3824,7 +3833,7 @@ __global__ void __launch_bounds__(128, 4) qsa_flash_tc_k8v8_duallane_tree_kernel
                     const int cnt = min(4, base_pos - kv_base_pos);
                     tok_valid_mask4 = (cnt >= 4) ? 0xFu : ((1u << cnt) - 1u);
                     const int phys_blk = (blk_phys_slots != nullptr)
-                        ? __ldg(blk_phys_slots + (use_sparse ? (static_cast<size_t>(t) * n_sparse_blocks + bi) : static_cast<size_t>(bi)))
+                        ? __ldg(blk_phys_slots + (use_sparse ? (static_cast<size_t>(t_rel) * n_sparse_blocks + bi) : static_cast<size_t>(bi)))
                         : blk_id;
                     const int page_id = (blk_phys_slots != nullptr) ? (phys_blk >> 7) : __ldg(page_table + (blk_id >> 7));
                     const size_t blk_idx = (static_cast<size_t>(page_id) * Hkv + hkv) * 128 + (phys_blk & 127);
@@ -4116,9 +4125,10 @@ inline void launch_qsa_flash_decode_k8v8_duallane_tree(
     const int32_t* blk_phys_slots = nullptr,
     int t_start = 0,
     const int32_t* tree_depth = nullptr,
-    bool canonical = false
+    bool canonical = false,
+    int t_cnt_override = -1
 ) {
-    const int T_cnt = T_tot - t_start;
+    const int T_cnt = (t_cnt_override >= 0) ? t_cnt_override : (T_tot - t_start);
     if (T_cnt <= 0 || Hq <= 0 || Hkv <= 0) return;
     const float scale = 1.0f / std::sqrt(256.0f);
     const int gqa      = Hq / Hkv;
@@ -4197,7 +4207,9 @@ inline void launch_qsa_flash_decode_k8v8_tree_tc(
     bool fuse_h64_rot = false,
     cudaStream_t stream = nullptr,
     int gate_row_stride = 0,
-    const int32_t* blk_phys_slots = nullptr
+    const int32_t* blk_phys_slots = nullptr,
+    int t_start = 0,
+    int t_cnt_override = -1
 ) {
     launch_qsa_flash_decode_k8v8_duallane_tree(
         Q_tree, K_tree, V_tree, KV_pages_k8v8, KV_pages_sc, page_table,
@@ -4205,7 +4217,8 @@ inline void launch_qsa_flash_decode_k8v8_tree_tc(
         gate, part_m, part_l, part_o, Y,
         /*T_ver=*/T, /*T_tot=*/T, Hq, Hkv,
         /*draft_ver_attn_mode=*/0, fuse_h64_rot, stream, gate_row_stride,
-        blk_phys_slots, /*t_start=*/0, /*tree_depth=*/nullptr);
+        blk_phys_slots, /*t_start=*/t_start, /*tree_depth=*/nullptr, /*canonical=*/false,
+        /*t_cnt_override=*/t_cnt_override);
 }
 
 } // namespace optc::kernels

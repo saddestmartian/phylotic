@@ -632,13 +632,23 @@ public:
             desc, d_pos_ids, d_scatter_phys_blk, T, st);
     }
 
+    // Maximum query rows T that can be resolved in one Cold-KV attention call without exhausting hot_cap/stage_cap
+    int max_attention_batch_T(int B_budget) const noexcept {
+        return std::max(1, std::min(hot_cap, stage_cap) / std::max(1, B_budget));
+    }
+
     void resolve_attention_slots_gpu(
         int qi, const int32_t* d_pos_ids, const int32_t* d_sparse_blocks,
         int T, int B_budget, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
     ) {
         if (T <= 0) return;
-        if (T > io_max_T || B_budget > 512 || static_cast<size_t>(T) * static_cast<size_t>(B_budget) > static_cast<size_t>(ds_raw_miss_cap)) {
+        if (B_budget < 0 || T > io_max_T || B_budget > 512) {
             throw std::invalid_argument("ColdKvStore::resolve_attention_slots_gpu: T/B_budget exceeds allocated ColdKvStore capacity");
+        }
+        const size_t max_lookups = static_cast<size_t>(T) * static_cast<size_t>(B_budget);
+        if (d_sparse_blocks != nullptr &&
+            (max_lookups > static_cast<size_t>(hot_cap) || max_lookups > static_cast<size_t>(ds_raw_miss_cap))) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots_gpu: T * B_budget exceeds hot_cap (sub-batch queries before calling)");
         }
         const auto desc = make_ds_desc(qi, d_hot_kv, d_hot_sc);
         kernels::deepselect::launch_deepselect_resolve_attention(
@@ -674,6 +684,15 @@ public:
         int qi, const int32_t* h_pos, const int32_t* d_sparse_blocks,
         int T, int B_budget, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
     ) {
+        if (T <= 0) return;
+        if (B_budget < 0 || T > io_max_T || B_budget > 512) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots: T/B_budget exceeds allocated ColdKvStore capacity");
+        }
+        const size_t max_lookups = static_cast<size_t>(T) * static_cast<size_t>(B_budget);
+        if (d_sparse_blocks != nullptr &&
+            max_lookups > static_cast<size_t>(std::min(hot_cap, stage_cap))) {
+            throw std::invalid_argument("ColdKvStore::resolve_attention_slots: T * B_budget exceeds hot_cap/stage_cap (sub-batch queries before calling)");
+        }
         auto& ls = layers[qi];
         // Fresh pin generation per attention sub-batch (scatter kernel already completed on `st`,
         // so any dirty scatter block evicted here is safely written back to Host RAM first!).

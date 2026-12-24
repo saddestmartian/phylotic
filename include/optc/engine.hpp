@@ -13057,25 +13057,55 @@ public:
                     throw std::runtime_error("OptcEngine::enqueue_tree_verify_body: K8V8 KV pages required (unsupported with --k4v4-only-kv; load with force_k8v8_kv=true)");
                 }
                 const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
-                const int32_t* hot_slots_ptr = nullptr;
                 if (cold_kv_enabled && cold_kv != nullptr) {
-                    if (cold_kv->graphed_mode) {
-                        cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
-                    } else {
-                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                        for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = max_comm;
-                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T, B_budget, k8_ptr, sc_ptr, st_main);
+                    const int t_sub = cold_kv->max_attention_batch_T(B_budget);
+                    const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                    for (int t0 = 0; t0 < T; t0 += t_sub) {
+                        const int tc = std::min(t_sub, T - t0);
+                        const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        }
+                        const int32_t* hot_slots_ptr = cold_kv->d_sparse_hot_slots;
+                        if (canonical_prefix_invariant) {
+                            kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
+                                dQsaBuf + static_cast<size_t>(t0) * C_q, dQsaTreeK[qi], dQsaTreeV[qi],
+                                reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                dPosIds + t0, dTreeBasePos, dTreeAncestorMask + t0, sp_sub, B_budget,
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                dAttnRot + static_cast<size_t>(t0) * C_q,
+                                tc, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                hot_slots_ptr, /*T_tree_total=*/T);
+                        } else if (use_w8a1) {
+                            kernels::launch_qsa_flash_decode_k8v8_tree_tc(
+                                dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                                reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                                dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                                T, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                hot_slots_ptr, /*t_start=*/t0, /*t_cnt_override=*/tc);
+                        } else {
+                            kernels::launch_qsa_flash_decode_k8v8_tree(
+                                dQsaBuf + static_cast<size_t>(t0) * C_q, dQsaTreeK[qi], dQsaTreeV[qi],
+                                reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                /*base_pos=*/0, dTreeAncestorMask + t0, sp_sub, B_budget,
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                dAttnRot + static_cast<size_t>(t0) * C_q,
+                                tc, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                hot_slots_ptr, dTreeBasePos, /*quant_tree_k8v8=*/false, /*T_tree_total=*/T);
+                        }
                     }
-                    hot_slots_ptr = cold_kv->d_sparse_hot_slots;
-                }
-                if (canonical_prefix_invariant) {
+                } else if (canonical_prefix_invariant) {
                     kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
                         dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
                         reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
                         dPosIds, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                         dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                         T, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                        hot_slots_ptr);
+                        nullptr);
                 } else if (use_w8a1) {
                     // Wave 8A1: Blackwell Tensor-Core Tree QSA (S=1 Dense zero-part_o / S=4 Sparse L2-hot part_o!)
                     kernels::launch_qsa_flash_decode_k8v8_tree_tc(
@@ -13084,7 +13114,7 @@ public:
                         dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                         dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                         T, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                        hot_slots_ptr);
+                        nullptr);
                 } else {
                     kernels::launch_qsa_flash_decode_k8v8_tree(
                         dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
@@ -13092,7 +13122,7 @@ public:
                         /*base_pos=*/0, dTreeAncestorMask, sparse_ptr, B_budget,
                         dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                         T, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                        hot_slots_ptr, dTreeBasePos, /*quant_tree_k8v8=*/false);
+                        nullptr, dTreeBasePos, /*quant_tree_k8v8=*/false);
                 }
                 launch_dense_main_prerot(dAttnRot, lw.qsa_o_proj, dY, T, st_main, nullptr, nullptr, false, dAttnRot, false);
             }
@@ -14399,24 +14429,36 @@ public:
                     throw std::runtime_error("OptcEngine::enqueue_tidar_body: K8V8 KV pages required (load with force_k8v8_kv=true)");
                 }
                 const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
-                const int32_t* hot_slots_ptr = nullptr;
                 if (cold_kv_enabled && cold_kv != nullptr) {
-                    if (cold_kv->graphed_mode) {
-                        cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_cur, B_budget, k8_ptr, sc_ptr, st_main);
-                    } else {
-                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                        for (int t = 0; t < T_cur; ++t) cold_kv->h_pos_io[t] = max_comm;
-                        cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_cur, B_budget, k8_ptr, sc_ptr, st_main);
+                    const int t_sub = cold_kv->max_attention_batch_T(B_budget);
+                    const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                    for (int t0 = 0; t0 < T_cur; t0 += t_sub) {
+                        const int tc = std::min(t_sub, T_cur - t0);
+                        const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                        }
+                        kernels::launch_qsa_flash_decode_k8v8_tidar(
+                            dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                            reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                            dPosIds, dTreeBasePos, sparse_ptr, B_budget,
+                            dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                            T_ver, T_cur, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                            cold_kv->d_sparse_hot_slots, canonical_prefix_invariant,
+                            /*t_start=*/t0, /*t_cnt_override=*/tc);
                     }
-                    hot_slots_ptr = cold_kv->d_sparse_hot_slots;
+                } else {
+                    kernels::launch_qsa_flash_decode_k8v8_tidar(
+                        dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                        reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                        dPosIds, dTreeBasePos, sparse_ptr, B_budget,
+                        dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                        T_ver, T_cur, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                        nullptr, canonical_prefix_invariant);
                 }
-                kernels::launch_qsa_flash_decode_k8v8_tidar(
-                    dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
-                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
-                    dPosIds, dTreeBasePos, sparse_ptr, B_budget,
-                    dTmp + C_q, dPm, dPl, dPo, dAttnRot,
-                    T_ver, T_cur, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                    hot_slots_ptr, canonical_prefix_invariant);
                 prof_end(prof->qsa_ms);
 
                 prof_begin();
@@ -15473,25 +15515,55 @@ public:
                         throw std::runtime_error("OptcEngine::enqueue_solospec_duallane_tree_body: K8V8 KV pages required");
                     }
                     const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
-                    const int32_t* hot_slots_ptr = nullptr;
                     if (cold_kv_enabled && cold_kv != nullptr) {
-                        if (cold_kv->graphed_mode) {
-                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_ver, B_budget, k8_ptr, sc_ptr, st_main);
-                        } else {
-                            const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                            for (int t = 0; t < T_ver; ++t) cold_kv->h_pos_io[t] = max_comm;
-                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_ver, B_budget, k8_ptr, sc_ptr, st_main);
+                        const int t_sub = cold_kv->max_attention_batch_T(B_budget);
+                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                        for (int t0 = 0; t0 < T_ver; t0 += t_sub) {
+                            const int tc = std::min(t_sub, T_ver - t0);
+                            const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                            if (cold_kv->graphed_mode) {
+                                cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                            } else {
+                                for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                                cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                            }
+                            const int32_t* hot_slots_ptr = cold_kv->d_sparse_hot_slots;
+                            if (canonical_prefix_invariant) {
+                                kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
+                                    dQsaBuf + static_cast<size_t>(t0) * C_q, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    dPosIds + t0, dTreeBasePos, dTreeAncestorMask + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q,
+                                    tc, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                    hot_slots_ptr, /*T_tree_total=*/T_ver);
+                            } else if (use_w8a1) {
+                                kernels::launch_qsa_flash_decode_k8v8_tree_tc(
+                                    dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                                    dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                                    T_ver, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                    hot_slots_ptr, /*t_start=*/t0, /*t_cnt_override=*/tc);
+                            } else {
+                                kernels::launch_qsa_flash_decode_k8v8_tree(
+                                    dQsaBuf + static_cast<size_t>(t0) * C_q, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    /*base_pos=*/0, dTreeAncestorMask + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q,
+                                    tc, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                    hot_slots_ptr, dTreeBasePos, /*quant_tree_k8v8=*/false, /*T_tree_total=*/T_ver);
+                            }
                         }
-                        hot_slots_ptr = cold_kv->d_sparse_hot_slots;
-                    }
-                    if (canonical_prefix_invariant) {
+                    } else if (canonical_prefix_invariant) {
                         kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
                             dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
                             reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
                             dPosIds, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                            hot_slots_ptr);
+                            nullptr);
                     } else if (use_w8a1) {
                         kernels::launch_qsa_flash_decode_k8v8_tree_tc(
                             dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
@@ -15499,7 +15571,7 @@ public:
                             dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                            hot_slots_ptr);
+                            nullptr);
                     } else {
                         kernels::launch_qsa_flash_decode_k8v8_tree(
                             dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
@@ -15507,7 +15579,7 @@ public:
                             /*base_pos=*/0, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                            hot_slots_ptr, dTreeBasePos, /*quant_tree_k8v8=*/false);
+                            nullptr, dTreeBasePos, /*quant_tree_k8v8=*/false);
                     }
                     launch_dense_main_prerot(dAttnRot, lw.qsa_o_proj, dY, T_ver, st_main, nullptr, nullptr, false, dAttnRot, false);
                 } else {
@@ -15635,32 +15707,81 @@ public:
                         throw std::runtime_error("OptcEngine::enqueue_solospec_duallane_tree_body: K8V8 KV pages required");
                     }
                     const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
-                    const int32_t* hot_slots_ptr = nullptr;
                     if (cold_kv_enabled && cold_kv != nullptr) {
-                        if (cold_kv->graphed_mode) {
-                            cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos, sparse_ptr, T_tot, B_budget, k8_ptr, sc_ptr, st_main);
+                        const int t_sub = cold_kv->max_attention_batch_T(B_budget);
+                        const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
+                        if (canonical_prefix_invariant) {
+                            for (int t0 = 0; t0 < T_ver; t0 += t_sub) {
+                                const int tc = std::min(t_sub, T_ver - t0);
+                                const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                                if (cold_kv->graphed_mode) {
+                                    cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                } else {
+                                    for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                }
+                                kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
+                                    dQsaBuf + static_cast<size_t>(t0) * C_q, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    dPosIds + t0, dTreeBasePos, dTreeAncestorMask + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q,
+                                    tc, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
+                                    cold_kv->d_sparse_hot_slots, /*T_tree_total=*/T_ver);
+                            }
+                            for (int t0 = T_ver; t0 < T_tot; t0 += t_sub) {
+                                const int tc = std::min(t_sub, T_tot - t0);
+                                const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                                if (cold_kv->graphed_mode) {
+                                    cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                } else {
+                                    for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                }
+                                kernels::launch_qsa_flash_decode_k8v8_duallane_tree(
+                                    dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                                    dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                                    T_ver, T_tot, s.qsa_q_heads, s.qsa_kv_heads, draft_ver_attn_mode,
+                                    /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, cold_kv->d_sparse_hot_slots,
+                                    /*t_start=*/t0, dTreeDepth, /*canonical=*/true, /*t_cnt_override=*/tc);
+                            }
                         } else {
-                            const int32_t max_comm = (cur_pos > 0) ? (cur_pos - 1) : 0;
-                            for (int t = 0; t < T_tot; ++t) cold_kv->h_pos_io[t] = max_comm;
-                            cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sparse_ptr, T_tot, B_budget, k8_ptr, sc_ptr, st_main);
+                            for (int t0 = 0; t0 < T_tot; t0 += t_sub) {
+                                const int tc = std::min(t_sub, T_tot - t0);
+                                const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                                if (cold_kv->graphed_mode) {
+                                    cold_kv->resolve_attention_slots_gpu(qi, dTreeCommittedPos + t0, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                } else {
+                                    for (int t = 0; t < tc; ++t) cold_kv->h_pos_io[t] = max_comm;
+                                    cold_kv->resolve_attention_slots(qi, cold_kv->h_pos_io, sp_sub, tc, B_budget, k8_ptr, sc_ptr, st_main);
+                                }
+                                kernels::launch_qsa_flash_decode_k8v8_duallane_tree(
+                                    dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                                    reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
+                                    dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                                    dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                                    T_ver, T_tot, s.qsa_q_heads, s.qsa_kv_heads, draft_ver_attn_mode,
+                                    /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, cold_kv->d_sparse_hot_slots,
+                                    /*t_start=*/t0, dTreeDepth, /*canonical=*/false, /*t_cnt_override=*/tc);
+                            }
                         }
-                        hot_slots_ptr = cold_kv->d_sparse_hot_slots;
-                    }
-                    if (canonical_prefix_invariant) {
+                    } else if (canonical_prefix_invariant) {
                         kernels::launch_qsa_flash_decode_k8v8_tree_canonical(
                             dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
                             reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
                             dPosIds, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, s.qsa_q_heads, s.qsa_kv_heads, /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q,
-                            hot_slots_ptr);
+                            nullptr);
                         kernels::launch_qsa_flash_decode_k8v8_duallane_tree(
                             dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
                             reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table,
                             dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, T_tot, s.qsa_q_heads, s.qsa_kv_heads, draft_ver_attn_mode,
-                            /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, hot_slots_ptr, /*t_start=*/T_ver,
+                            /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, nullptr, /*t_start=*/T_ver,
                             dTreeDepth, /*canonical=*/true);
                     } else {
                         kernels::launch_qsa_flash_decode_k8v8_duallane_tree(
@@ -15669,7 +15790,7 @@ public:
                             dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T_ver, T_tot, s.qsa_q_heads, s.qsa_kv_heads, draft_ver_attn_mode,
-                            /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, hot_slots_ptr, /*t_start=*/0,
+                            /*fuse_h64_rot=*/qsa_rot, st_main, 2 * C_q, nullptr, /*t_start=*/0,
                             dTreeDepth, /*canonical=*/false);
                     }
 

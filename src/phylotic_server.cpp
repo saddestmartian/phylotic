@@ -1628,6 +1628,19 @@ private:
             switch_thread_.join();
         }
 
+        // Build & validate target ServerConfig BEFORE draining/unloading the active runner!
+        ServerConfig base_cfg;
+        {
+            std::lock_guard<std::mutex> lk(state_mu_);
+            base_cfg = bundle_.cfg;
+        }
+        std::string cfg_err;
+        ServerConfig next_cfg = build_switch_config(base_cfg, target, ov, cfg_err);
+        if (!cfg_err.empty()) {
+            in_progress_.store(false, std::memory_order_release);
+            return {400, "{\"error\":\"" + json_escape(cfg_err) + "\"}"};
+        }
+
         {
             std::lock_guard<std::mutex> lk(state_mu_);
             ++status_.switch_seq;
@@ -1643,14 +1656,170 @@ private:
         }
         if (srv_) srv_->set_switching(true, "draining", 10);
 
-        switch_thread_ = std::thread([this, target, ov]() {
-            execute_switch(target, ov);
+        switch_thread_ = std::thread([this, target, next_cfg]() {
+            execute_switch(target, next_cfg);
         });
 
         return {202, build_switch_status_json()};
     }
 
-    void execute_switch(const CatalogEntry& target, const SwitchOverrides& ov) {
+    ServerConfig build_switch_config(
+        const ServerConfig& base_cfg,
+        const CatalogEntry& target,
+        const SwitchOverrides& ov,
+        std::string& out_err
+    ) const {
+        out_err.clear();
+        ServerConfig next_cfg;
+        next_cfg.host = base_cfg.host;
+        next_cfg.port = base_cfg.port;
+        next_cfg.kv_cache_dir = base_cfg.kv_cache_dir;
+        next_cfg.kv_cache_max_gb = base_cfg.kv_cache_max_gb;
+        next_cfg.max_slots = base_cfg.max_slots;
+        next_cfg.max_slots_explicit = base_cfg.max_slots_explicit;
+        next_cfg.kv_floor_mode = base_cfg.kv_floor_mode;
+        next_cfg.max_queue_depth = base_cfg.max_queue_depth;
+        next_cfg.queue_timeout_s = base_cfg.queue_timeout_s;
+        next_cfg.demote_hysteresis_ms = base_cfg.demote_hysteresis_ms;
+        next_cfg.ple_low_ram = base_cfg.ple_low_ram;
+        next_cfg.ple_low_ram_explicit = base_cfg.ple_low_ram_explicit;
+        next_cfg.ple_cache_mb = base_cfg.ple_cache_mb;
+        next_cfg.ple_vram_cache_mb = base_cfg.ple_vram_cache_mb;
+        next_cfg.lsa_indexer_enabled = base_cfg.lsa_indexer_enabled;
+        next_cfg.cold_kv_enabled = base_cfg.cold_kv_enabled;
+        next_cfg.cold_kv_hot_blocks = base_cfg.cold_kv_hot_blocks;
+        next_cfg.model_path = target.full_path;
+        next_cfg.drafter_path = target.drafter_path;
+        if (!target.ple_path.empty()) {
+            if (target.ple_is_df11) next_cfg.ple_df11_path = target.ple_path;
+            else next_cfg.ple_path = target.ple_path;
+        }
+        if (!target.tokenizer_path.empty()) {
+            next_cfg.tok_path = target.tokenizer_path;
+            next_cfg.tok_path_explicit = true;
+        }
+        next_cfg.sam_enabled = true;
+        next_cfg.sam_max_k = 63;
+        next_cfg.sam_max_k_explicit = true;
+        if (!ov.kv_mode.empty()) {
+            if (ov.kv_mode == "bf16") {
+                next_cfg.nvfp4_kv = false;
+                next_cfg.defect_kv = false;
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
+            } else if (ov.kv_mode == "k8v8") {
+                next_cfg.nvfp4_kv = false;
+                next_cfg.defect_kv = false;
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = true;
+                next_cfg.k8v8_only_explicit_off = false;
+            } else if (ov.kv_mode == "k4v4") {
+                next_cfg.nvfp4_kv = false;
+                next_cfg.defect_kv = false;
+                next_cfg.k4v4_only_kv = true;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
+            } else if (ov.kv_mode == "defect") {
+                if (target.family == "muse-glimmer") {
+                    next_cfg.nvfp4_kv = true;
+                    next_cfg.defect_kv = false;
+                } else {
+                    next_cfg.nvfp4_kv = false;
+                    next_cfg.defect_kv = true;
+                    next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
+                }
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
+            } else if (ov.kv_mode == "nvfp4") {
+                next_cfg.nvfp4_kv = true;
+                next_cfg.defect_kv = false;
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
+            }
+        } else if (ov.has_nvfp4 || ov.has_k4v4) {
+            if (ov.has_nvfp4 && ov.nvfp4_kv) {
+                next_cfg.nvfp4_kv = true;
+                next_cfg.k4v4_only_kv = false;
+                next_cfg.k8v8_only_kv = false;
+                next_cfg.k8v8_only_explicit_off = true;
+            } else if (ov.has_k4v4) {
+                next_cfg.nvfp4_kv = false;
+                next_cfg.k4v4_only_kv = ov.k4v4_only_kv;
+                if (ov.k4v4_only_kv) {
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                }
+            } else {
+                next_cfg.nvfp4_kv = false;
+                if (opts_.mem_preset == "2m") {
+                    if (target.family == "muse-glimmer") {
+                        next_cfg.nvfp4_kv = true;
+                        next_cfg.defect_kv = false;
+                    } else {
+                        next_cfg.defect_kv = true;
+                        next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
+                    }
+                    next_cfg.k4v4_only_kv = false;
+                    next_cfg.k8v8_only_kv = false;
+                    next_cfg.k8v8_only_explicit_off = true;
+                } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
+                    next_cfg.k4v4_only_kv = true;
+                }
+            }
+        } else if (base_cfg.defect_kv || opts_.mem_preset == "2m") {
+            if (target.family == "muse-glimmer") {
+                next_cfg.nvfp4_kv = true;
+                next_cfg.defect_kv = false;
+            } else {
+                next_cfg.defect_kv = true;
+                next_cfg.nvfp4_kv = false;
+                next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
+            }
+            next_cfg.k4v4_only_kv = false;
+            next_cfg.k8v8_only_kv = false;
+            next_cfg.k8v8_only_explicit_off = true;
+        } else if (base_cfg.nvfp4_kv) {
+            next_cfg.nvfp4_kv = true;
+            next_cfg.k4v4_only_kv = false;
+            next_cfg.k8v8_only_kv = false;
+            next_cfg.k8v8_only_explicit_off = true;
+        } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
+            next_cfg.k4v4_only_kv = true;
+        }
+
+        // Reconcile inherited --cold-kv (K8V8-only) with incompatible KV overrides (bf16/k4v4/defect/nvfp4)
+        // BEFORE unloading the active runner so switches never fail post-unload!
+        if (next_cfg.cold_kv_enabled &&
+            (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || ov.kv_mode == "bf16")) {
+            fprintf(stdout,
+                    "[PHYLOTIC] Note: disabling inherited --cold-kv for model switch '%s' (incompatible with requested KV mode)\n",
+                    target.id.c_str());
+            next_cfg.cold_kv_enabled = false;
+        }
+
+        if (next_cfg.defect_kv && next_cfg.k4v4_only_kv) {
+            out_err = "Invalid switch config: defect_kv and k4v4_only_kv are mutually exclusive";
+        } else if (next_cfg.cold_kv_enabled &&
+                   (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv)) {
+            out_err = "Invalid switch config: cold_kv_enabled is mutually exclusive with k4v4/defect/nvfp4 KV";
+        }
+
+        next_cfg.vocab_block_embed = base_cfg.vocab_block_embed;
+        if (opts_.mem_preset == "24gb") {
+            next_cfg.prefill_chunk_override = 4096;
+        }
+        if (ov.max_ctx > 0) {
+            next_cfg.max_ctx_override = ov.max_ctx;
+        } else if (target.default_max_ctx > 0) {
+            next_cfg.max_ctx_override = target.default_max_ctx;
+        }
+        return next_cfg;
+    }
+
+    void execute_switch(const CatalogEntry& target, const ServerConfig& next_cfg) {
         try {
             // 1. Drain in-flight requests cleanly via OptcHttpServer::acquire_drain_guard()
             set_status("draining", 10, "Draining in-flight requests...");
@@ -1672,137 +1841,8 @@ private:
             bundle_.chat_tmpl.reset();
             (void)cudaDeviceSynchronize();
 
-            // 3. Build clean ServerConfig for the newly selected model (preserving batch CLI flags)
+            // 3. Load replacement model with pre-reconciled & validated ServerConfig
             set_status("loading", 55, "Loading " + target.id + " (" + target.family + ")...");
-            ServerConfig next_cfg;
-            next_cfg.host = bundle_.cfg.host;
-            next_cfg.port = bundle_.cfg.port;
-            next_cfg.kv_cache_dir = bundle_.cfg.kv_cache_dir;
-            next_cfg.kv_cache_max_gb = bundle_.cfg.kv_cache_max_gb;
-            next_cfg.max_slots = bundle_.cfg.max_slots;
-            next_cfg.max_slots_explicit = bundle_.cfg.max_slots_explicit;
-            next_cfg.kv_floor_mode = bundle_.cfg.kv_floor_mode;
-            next_cfg.max_queue_depth = bundle_.cfg.max_queue_depth;
-            next_cfg.queue_timeout_s = bundle_.cfg.queue_timeout_s;
-            next_cfg.demote_hysteresis_ms = bundle_.cfg.demote_hysteresis_ms;
-            next_cfg.ple_low_ram = bundle_.cfg.ple_low_ram;
-            next_cfg.ple_low_ram_explicit = bundle_.cfg.ple_low_ram_explicit;
-            next_cfg.ple_cache_mb = bundle_.cfg.ple_cache_mb;
-            next_cfg.ple_vram_cache_mb = bundle_.cfg.ple_vram_cache_mb;
-            next_cfg.lsa_indexer_enabled = bundle_.cfg.lsa_indexer_enabled;
-            next_cfg.cold_kv_enabled = bundle_.cfg.cold_kv_enabled;
-            next_cfg.cold_kv_hot_blocks = bundle_.cfg.cold_kv_hot_blocks;
-            next_cfg.model_path = target.full_path;
-            next_cfg.drafter_path = target.drafter_path;
-            if (!target.ple_path.empty()) {
-                if (target.ple_is_df11) next_cfg.ple_df11_path = target.ple_path;
-                else next_cfg.ple_path = target.ple_path;
-            }
-            if (!target.tokenizer_path.empty()) {
-                next_cfg.tok_path = target.tokenizer_path;
-                next_cfg.tok_path_explicit = true;
-            }
-            next_cfg.sam_enabled = true;
-            next_cfg.sam_max_k = 63;
-            next_cfg.sam_max_k_explicit = true;
-            if (!ov.kv_mode.empty()) {
-                if (ov.kv_mode == "bf16") {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv = false;
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
-                } else if (ov.kv_mode == "k8v8") {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv = false;
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = true;
-                    next_cfg.k8v8_only_explicit_off = false;
-                } else if (ov.kv_mode == "k4v4") {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv = false;
-                    next_cfg.k4v4_only_kv = true;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
-                } else if (ov.kv_mode == "defect") {
-                    if (target.family == "muse-glimmer") {
-                        next_cfg.nvfp4_kv = true;
-                        next_cfg.defect_kv = false;
-                    } else {
-                        next_cfg.nvfp4_kv = false;
-                        next_cfg.defect_kv = true;
-                        next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
-                    }
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
-                } else if (ov.kv_mode == "nvfp4") {
-                    next_cfg.nvfp4_kv = true;
-                    next_cfg.defect_kv = false;
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
-                }
-            } else if (ov.has_nvfp4 || ov.has_k4v4) {
-                if (ov.has_nvfp4 && ov.nvfp4_kv) {
-                    next_cfg.nvfp4_kv = true;
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
-                } else if (ov.has_k4v4) {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.k4v4_only_kv = ov.k4v4_only_kv;
-                    if (ov.k4v4_only_kv) {
-                        next_cfg.k8v8_only_kv = false;
-                        next_cfg.k8v8_only_explicit_off = true;
-                    }
-                } else {
-                    next_cfg.nvfp4_kv = false;
-                    if (opts_.mem_preset == "2m") {
-                        if (target.family == "muse-glimmer") {
-                            next_cfg.nvfp4_kv = true;
-                            next_cfg.defect_kv = false;
-                        } else {
-                            next_cfg.defect_kv = true;
-                            next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
-                        }
-                        next_cfg.k4v4_only_kv = false;
-                        next_cfg.k8v8_only_kv = false;
-                        next_cfg.k8v8_only_explicit_off = true;
-                    } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
-                        next_cfg.k4v4_only_kv = true;
-                    }
-                }
-            } else if (bundle_.cfg.defect_kv || opts_.mem_preset == "2m") {
-                if (target.family == "muse-glimmer") {
-                    next_cfg.nvfp4_kv = true;
-                    next_cfg.defect_kv = false;
-                } else {
-                    next_cfg.defect_kv = true;
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv_codebook_path = bundle_.cfg.defect_kv_codebook_path;
-                }
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
-            } else if (bundle_.cfg.nvfp4_kv) {
-                next_cfg.nvfp4_kv = true;
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
-            } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
-                next_cfg.k4v4_only_kv = true;
-            }
-            next_cfg.vocab_block_embed = bundle_.cfg.vocab_block_embed;
-            if (opts_.mem_preset == "24gb") {
-                next_cfg.prefill_chunk_override = 4096;
-            }
-            if (ov.max_ctx > 0) {
-                next_cfg.max_ctx_override = ov.max_ctx;
-            } else if (target.default_max_ctx > 0) {
-                next_cfg.max_ctx_override = target.default_max_ctx;
-            }
-
             LoadedModelBundle next_bundle = load_model_bundle(next_cfg);
 
             // 4. Rebind scheduler, warmup & atomic server state update
