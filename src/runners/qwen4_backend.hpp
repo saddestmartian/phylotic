@@ -1115,6 +1115,14 @@ DmtpTreePlan build_dmtp_tree_plan(
     const DmtpTreeExtras& extras, int k_spine, int max_tree_size, float min_uncert,
     int eff_rem, bool is_sampled, int vocab_size, int total_drafts = kDmtpTotalDrafts);
 
+bool dmtp_exact_dedc_enabled() noexcept;
+double dmtp_dedc_margin() noexcept;
+int choose_dmtp_spec_width_dedc_calibrated(
+    const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,
+    int kmin, int total_drafts, double c0_us, double slope_us,
+    const double* calibrated_probs = nullptr, int n_calibrated = 0,
+    double margin_eps = -1.0) noexcept;
+
 int choose_dmtp_spec_width(
     const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,
     float tau, int kmin, float gamma = 2.0f, int total_drafts = kDmtpTotalDrafts, int greedy_mode = -1) noexcept;

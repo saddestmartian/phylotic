@@ -60,8 +60,9 @@ inline const char* spec_action_name(SpecActionKind a) noexcept {
 struct PreDrawSlotFeature {
     float top1_prob = 0.0f; // Pre-draw peak probability max_v q_j(v) in [0, 1]
     float sum_p_sq  = 0.0f; // Pre-draw purity / collision probability sum_v q_j(v)^2 in (0, 1]
-    float p_draft   = 0.0f; // Pre-draw sampled confidence numerator (falls back to top1_prob if <= 0)
+    float p_draft   = 0.0f; // Pre-draw confidence numerator (set to top1_prob or pre-draw proxy; falls back to top1_prob if <= 0)
     bool  valid     = false;
+    float margin_12 = 0.0f; // Track B B2.3: strictly causal top1 - top2 margin in [0, 1] (telemetry / external dE/dC; ZERO token IDs -> TVD=0!)
 };
 
 struct BayesianSpecConfig {
@@ -394,6 +395,13 @@ public:
             out.should_continue = (score_nxt >= score_now);
         }
         return out;
+    }
+
+    // Non-mutating read-only calibrated per-slot acceptance getter (Track B B2.3 dE/dC)
+    double calibrated_drafter_slot_prob(
+        int slot, bool is_sampled, const PreDrawSlotFeature* feat = nullptr
+    ) const noexcept {
+        return calibrated_slot_prob(SpecSource::DRAFTER, slot, is_sampled, 0, feat, /*conservative_lcb=*/false);
     }
 
     // Non-mutating read-only action evaluation (never increments `decision_steps_` or runs calibration probes).

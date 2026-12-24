@@ -1612,6 +1612,26 @@ DmtpTreePlan build_dmtp_tree_plan(
     return out;
 }
 
+bool dmtp_exact_dedc_enabled() noexcept {
+    return optc::dmtp_exact_dedc_enabled();
+}
+
+double dmtp_dedc_margin() noexcept {
+    return optc::dmtp_dedc_margin();
+}
+
+int choose_dmtp_spec_width_dedc_calibrated(
+    const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,
+    int kmin, int total_drafts, double c0_us, double slope_us,
+    const double* calibrated_probs, int n_calibrated, double margin_eps) noexcept
+{
+    const double eff_margin = (margin_eps >= 0.0) ? margin_eps : optc::dmtp_dedc_margin();
+    return optc::choose_dmtp_spec_width_dedc_calibrated(
+        drafts, reinterpret_cast<const dmtp::DmtpDraftDist*>(dists),
+        eff_rem, is_sampled, kmin, total_drafts, c0_us, slope_us,
+        calibrated_probs, n_calibrated, eff_margin);
+}
+
 int choose_dmtp_spec_width(
     const int32_t* drafts, const DmtpDraftDist* dists, int eff_rem, bool is_sampled,
     float tau, int kmin, float gamma, int total_drafts, int greedy_mode) noexcept
