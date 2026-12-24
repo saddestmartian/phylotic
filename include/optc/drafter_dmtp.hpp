@@ -2532,8 +2532,9 @@ void dmtp_attn_split_tc_qsa_sparse_kernel(
 
     const int32_t frontier      = *frontier_dev;
     const int32_t swa_lo        = max(0, frontier - kDmtpRing);
-    const int32_t n_sparse_keys = n_qsa_blocks << 2;
-    const bool    use_sparse    = (qsa_sparse_blocks != nullptr) && (n_qsa_blocks > 0) && (swa_lo > n_sparse_keys);
+    const bool    valid_n_blks  = (qsa_sparse_blocks != nullptr) && (n_qsa_blocks > 0) && (n_qsa_blocks <= (1 << 28));
+    const int32_t n_sparse_keys = valid_n_blks ? (n_qsa_blocks << 2) : 0;
+    const bool    use_sparse    = valid_n_blks && (swa_lo > n_sparse_keys);
     const int32_t total_v       = use_sparse
         ? (n_sparse_keys + (frontier - swa_lo) + eff_b)
         : (frontier + eff_b);
@@ -2606,7 +2607,7 @@ void dmtp_attn_split_tc_qsa_sparse_kernel(
         if (!use_sparse) return v;
         if (v < n_sparse_keys) {
             const int32_t b = __ldg(qsa_sparse_blocks + (v >> 2));
-            if (b < 0) return -1;
+            if (b < 0 || static_cast<uint32_t>(b) >= static_cast<uint32_t>((swa_lo + 3) >> 2)) return -1;
             const int32_t p = (b << 2) | (v & 3);
             return (p < swa_lo) ? p : -1;
         }
@@ -9757,6 +9758,9 @@ public:
         if (d_mtp_idx_k_sc_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_mtp_idx_k_sc_, 0, static_cast<size_t>(max_blocks) * sizeof(float), stream));
         }
+        if (d_mtp_sparse_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_mtp_sparse_, 0xFF, static_cast<size_t>(std::max(1, mtp_idx_budget / 4)) * sizeof(int32_t), stream));
+        }
     }
 
     const std::vector<int32_t>& oov_ids() const noexcept { return oov_filter_.oov_ids; }
@@ -11190,8 +11194,7 @@ public:
             dmtp::launch_dmtp_qk_norm_rope(d_dmtp_qkvg_, L.q_norm, L.k_norm, d_chain2_frontier_, eff_B, d_dmtp_q_, d_dmtp_kb_, d_dmtp_vb_, stream, eff_B);
 
             if (direct_tc) {
-                const int32_t l4_qsa_blks = (full && mtp_.qsa_idx_qk != nullptr && max_blocks > (mtp_idx_budget / 4))
-                    ? (mtp_idx_budget / 4) : 0;
+                // Keep shifted chain2 Pass-2 on dense L4 (d_mtp_sparse_ corresponds to Pass-1 frontier, not d_chain2_frontier_!)
                 dmtp::launch_dmtp_attention(
                     d_dmtp_q_, d_dmtp_kb_, d_dmtp_vb_,
                     d_dmtp_k_[static_cast<size_t>(l)], d_dmtp_v_[static_cast<size_t>(l)],
@@ -11200,8 +11203,7 @@ public:
                     full ? 0x7fffffff : (dmtp::kDmtpRing - 1),
                     full ? dmtp::kDmtpFullSplits : dmtp::kDmtpSwaSplits,
                     d_dmtp_qkvg_, d_dmtp_attn_, d_dmtp_attn_ws_, stream,
-                    (full && dmtp_full_fp8) ? d_dmtp_full_scales_ : nullptr, eff_B,
-                    l4_qsa_blks > 0 ? d_mtp_sparse_ : nullptr, l4_qsa_blks);
+                    (full && dmtp_full_fp8) ? d_dmtp_full_scales_ : nullptr, eff_B);
             } else {
                 const bool use_br = (kv_mode != Chain2KvMode::GapSkip) && (gap > 0);
                 dmtp::launch_dmtp_attention_bridge(
@@ -11792,6 +11794,7 @@ private:
         d_mtp_idx_qsc_  = a.alloc_typed<float>(static_cast<size_t>(kMaxChunkT_) * mtp_idx_n_heads);
         d_mtp_idx_sc_   = a.alloc_typed<__half>(static_cast<size_t>(max_blocks));
         d_mtp_sparse_   = a.alloc_typed<int32_t>(static_cast<size_t>(std::max(1, mtp_idx_budget / 4)));
+        OPTC_CK(cudaMemsetAsync(d_mtp_sparse_, 0xFF, static_cast<size_t>(std::max(1, mtp_idx_budget / 4)) * sizeof(int32_t), stream));
         d_mtp_pm_       = a.alloc_typed<float>(static_cast<size_t>(mtp_qsa_q_heads) * kernels::kQsaFlashSplits);
         d_mtp_pl_       = a.alloc_typed<float>(static_cast<size_t>(mtp_qsa_q_heads) * kernels::kQsaFlashSplits);
         d_mtp_po_       = a.alloc_typed<float>(static_cast<size_t>(mtp_qsa_q_heads) * kernels::kQsaFlashSplits * mtp_qsa_head_dim);

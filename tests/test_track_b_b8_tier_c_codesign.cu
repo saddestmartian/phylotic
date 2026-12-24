@@ -107,7 +107,15 @@ int main() {
     CK(cudaMemcpy(h_pred.data(), d_pred, L * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     for (int l = 0; l < L; ++l) REQUIRE(h_pred[l] == 1u, "Hard batch must execute all layers");
 
-    std::printf("  [B8 Ansible Skip-Block] easy_skipped=%d/40 hard_skipped=0/40  PASS\n", skipped);
+    // NaN entropy regression test (Pro Review #6): NaN MUST fail CLOSED (run all layers, skip 0!)
+    std::vector<float> h_nan(T, 0.10f);
+    h_nan[3] = std::nanf("");
+    CK(cudaMemcpy(d_ent, h_nan.data(), T * sizeof(float), cudaMemcpyHostToDevice));
+    optc::tier_c::ansible_skip_block_eval_kernel<<<1, 64>>>(d_ent, T, skip_mask, 0.35f, L, d_pred);
+    CK(cudaMemcpy(h_pred.data(), d_pred, L * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    for (int l = 0; l < L; ++l) REQUIRE(h_pred[l] == 1u, "NaN entropy MUST fail closed (run all layers)");
+
+    std::printf("  [B8 Ansible Skip-Block] easy_skipped=%d/40 hard_skipped=0/40 nan_skipped=0/40  PASS\n", skipped);
 
     CK(cudaFree(d_ids)); CK(cudaFree(d_tel)); CK(cudaFree(d_ent)); CK(cudaFree(d_pred));
     std::printf("ALL TRACK B RANK 7 (B8) TESTS PASSED!\n");

@@ -9,11 +9,11 @@ Key Features:
      `w_k = prod_{j < k} alpha_j` (where `alpha_j = sum_v min(P_target_j(v), Q_draft_j(v))` or
      top-1 match probability). Concentrates gradient capacity on steps actually reached before
      the first rejection — 0 ms inference overhead!
-  2. R=512 DynamicCopyHead (`DynamicCopyHeadB1`):
+  2. R=512 DynamicCopyHead (`pack_synthetic_v3_ar_jane` copy-head weights):
      Jointly scores the static 32K draft vocabulary AND up to 512 per-session OOV context tokens
      via shared target embeddings `(dot(w_up(w_down(g_out)), embed[oov]) / sqrt(H)) * scale + bias`,
      eliminating 13-35% OOV code/JSON/identifier rejections!
-  3. `.jane` v3 AR Packer (`pack_eagle3_b1_jane`):
+  3. `.jane` v3 AR Packer (`pack_synthetic_v3_ar_jane`):
      Writes `rolling_kv_ar_v3` v3 containers with NVFP4 g16 block weights, H64-INT6 draft LM head,
      and BF16 DynamicCopyHead loadable directly by `optc::RollingKvArDrafterV3::load_optc()`.
 
@@ -23,10 +23,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import json
 import math
-import os
-import struct
 import sys
 import tempfile
 from pathlib import Path
@@ -78,10 +75,12 @@ def compute_first_rejection_loss_np(
 
 
 def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
-    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    f32 = np.ascontiguousarray(arr, dtype=np.float32)
+    u32 = f32.view(np.uint32).copy()
+    is_nan = (u32 & np.uint32(0x7FFFFFFF)) > np.uint32(0x7F800000)
     lsb = (u32 >> 16) & np.uint32(1)
-    u32 = u32 + np.uint32(0x7FFF) + lsb
-    bf16 = (u32 >> 16).astype(np.uint16)
+    rounded = u32 + np.uint32(0x7FFF) + lsb
+    bf16 = np.where(is_nan, np.uint16(0x7FC0), (rounded >> 16).astype(np.uint16))
     return bf16.tobytes()
 
 

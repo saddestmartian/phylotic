@@ -67,6 +67,8 @@ def compute_sticky_router_metrics(
       Returns (sticky_l2_loss, unique_experts_U_T, load_balance_cv2).
     """
     T = len(router_logits)
+    if T == 0 or len(router_logits[0]) == 0 or top_k <= 0:
+        return 0.0, 0.0, 0.0
     E = len(router_logits[0])
     probs = [_softmax(row) for row in router_logits]
 
@@ -105,31 +107,38 @@ def simulate_sticky_router_gradient_step(
     steps: int,
 ) -> List[List[float]]:
     """
-    Clean-room deterministic gradient descent on Sticky-Router loss `beta * L_sticky`
-    over a synthetic T=16 verify window to prove strict reduction in unique experts |U_T|.
+    Exact gradient descent on Sticky-Router loss `beta * L_sticky` w.r.t. router
+    logits `z_t` (including the exact softmax Jacobian `p * (g_p - sum(p * g_p))`)
+    over a synthetic T=16 verify window to prove strict reduction in `|U_T|`.
     """
-    assert 0.0 < beta <= 0.35, f"Sticky-router beta={beta} exceeds B8 ceiling 0.35!"
+    if not (0.0 < beta <= 0.35):
+        raise ValueError(f"Sticky-router beta={beta} must lie in (0.0, 0.35]!")
     cur = [row[:] for row in logits]
     T = len(cur)
+    if T <= 1:
+        return cur
     E = len(cur[0])
     for _ in range(steps):
         probs = [_softmax(row) for row in cur]
-        grads = [[0.0] * E for _ in range(T)]
+        g_probs = [[0.0] * E for _ in range(T)]
         for t in range(1, T):
-            # Pull adjacent token logits toward shared local routing manifold
+            scale = 2.0 * beta / (T - 1)
             for e in range(E):
                 d = probs[t][e] - probs[t - 1][e]
-                grads[t][e] += (2.0 * beta / (T - 1)) * d
-                grads[t - 1][e] -= (2.0 * beta / (T - 1)) * d
+                g_probs[t][e] += scale * d
+                g_probs[t - 1][e] -= scale * d
+        # Apply exact softmax Jacobian: dL/dz_e = p_e * (dL/dp_e - sum_j p_j * dL/dp_j)
         for t in range(T):
+            dot_gp = sum(probs[t][j] * g_probs[t][j] for j in range(E))
             for e in range(E):
-                cur[t][e] -= lr * grads[t][e]
+                gz = probs[t][e] * (g_probs[t][e] - dot_gp)
+                cur[t][e] -= lr * gz
     return cur
 
 
 def emit_cluster_recipe(cfg: TierCCoDesignConfig, out_path: str) -> Dict:
-    if cfg.sticky_beta > 0.35:
-        raise ValueError(f"sticky_beta={cfg.sticky_beta} violates B8 bound (<= 0.35)")
+    if not (0.0 < cfg.sticky_beta <= 0.35):
+        raise ValueError(f"sticky_beta={cfg.sticky_beta} violates B8 bound (0 < beta <= 0.35)")
     recipe = {
         "track": "Track B Rank 7 (B8) — Tier C Base-Model Co-Design",
         "config": asdict(cfg),
@@ -160,8 +169,8 @@ def run_self_test() -> None:
     base_logits = [[rng.gauss(0.0, 1.0) for _ in range(E)] for _ in range(T)]
     base_loss, base_u, _ = compute_sticky_router_metrics(base_logits, top_k)
 
-    # Apply Sticky-Router co-design optimization (beta=0.25 <= 0.35)
-    opt_logits = simulate_sticky_router_gradient_step(base_logits, beta=0.25, lr=4.0, steps=60)
+    # Apply Sticky-Router co-design optimization (beta=0.25 <= 0.35) with exact softmax Jacobian
+    opt_logits = simulate_sticky_router_gradient_step(base_logits, beta=0.25, lr=120.0, steps=120)
     opt_loss, opt_u, _ = compute_sticky_router_metrics(opt_logits, top_k)
 
     assert opt_loss < base_loss * 0.5, f"Sticky loss failed to drop: {base_loss:.4f} -> {opt_loss:.4f}"
@@ -191,13 +200,19 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true", help="Run deterministic Sticky-Router & Skip-Block self-test")
     ap.add_argument("--emit-recipe", type=str, default="", help="Write 8x B200/H200 JSON recipe to path")
     ap.add_argument("--sticky-beta", type=float, default=0.25)
+    ap.add_argument("--draft-kl-weight", type=float, default=0.10)
+    ap.add_argument("--skip-target-rate", type=float, default=0.45)
     args = ap.parse_args()
 
     if args.self_test:
         run_self_test()
         return 0
     if args.emit_recipe:
-        cfg = TierCCoDesignConfig(sticky_beta=args.sticky_beta)
+        cfg = TierCCoDesignConfig(
+            sticky_beta=args.sticky_beta,
+            draft_kl_weight=args.draft_kl_weight,
+            skip_target_rate=args.skip_target_rate,
+        )
         emit_cluster_recipe(cfg, args.emit_recipe)
         print(f"[B8] Wrote Tier C co-design recipe -> {args.emit_recipe}")
         return 0

@@ -22,6 +22,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cfloat>
 #include <cstdint>
 
 namespace optc {
@@ -49,7 +50,8 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_step_proj_kernel(
     const int tid  = threadIdx.x; // 0..255
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
-    const int tok  = __ldg(d_prev_tok);
+    const int raw_tok = __ldg(d_prev_tok);
+    const int tok     = (raw_tok >= 0) ? raw_tok : 0;
     const __nv_bfloat16* e_row = embed_table + static_cast<size_t>(tok) * H;
 
     // 1) Coalesced sum `h_prev + embed[tok]` + RMSNorm into sh_x[H]
@@ -197,7 +199,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_stage1_kernel(
 
     const int row0 = static_cast<int>(blockIdx.x) * kHydraHeadBlkRows + warp * 4;
     const int h8   = H >> 3;
-    float best_v = -1e30f;
+    float best_v = -FLT_MAX;
     int32_t best_i = 0;
 
     #pragma unroll
@@ -230,7 +232,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_stage1_kernel(
     }
     __syncthreads();
     if (tid == 0) {
-        float bv = -1e30f;
+        float bv = -FLT_MAX;
         int32_t bi = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -255,8 +257,12 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_stage2_kernel(
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    float bv = -1e30f;
+    float bv = -FLT_MAX;
     int32_t bi = 0;
+    if (n_blks <= 0) {
+        if (tid == 0) out_tok[0] = 0;
+        return;
+    }
     for (int i = tid; i < n_blks; i += 256) {
         const float v = blk_val[i];
         if (v > bv) { bv = v; bi = blk_idx[i]; }
@@ -270,7 +276,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_stage2_kernel(
     if (lane == 0) { sm_v[warp] = bv; sm_i[warp] = bi; }
     __syncthreads();
     if (tid == 0) {
-        float fv = -1e30f;
+        float fv = -FLT_MAX;
         int32_t fi = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -300,6 +306,7 @@ inline void launch_hydra_eagle_step(
     cudaStream_t stream = nullptr,
     float eps = 1e-6f
 ) {
+    if (H <= 0 || R <= 0 || V_draft <= 0 || (H & 7) != 0 || (R & 7) != 0 || H > 12288) return;
     hydra_eagle_step_proj_kernel<<<(R + 7) / 8, 256, static_cast<size_t>(H) * sizeof(float), stream>>>(
         h_prev, embed_table, d_prev_tok, norm_w, W_gate, W_up, d_mid, H, R, eps);
     hydra_eagle_step_down_kernel<<<(H + 7) / 8, 256, static_cast<size_t>(R) * sizeof(float), stream>>>(
@@ -423,7 +430,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_batched_stage1_kernel
         #pragma unroll
         for (int o = 16; o > 0; o >>= 1) a += __shfl_down_sync(0xffffffffu, a, o);
         if (lane == 0) {
-            sm_bv[h][warp] = (row < V_draft) ? a : -1e30f;
+            sm_bv[h][warp] = (row < V_draft) ? a : -FLT_MAX;
             sm_bi[h][warp] = (row < V_draft) ? row : 0;
         }
     }
@@ -431,7 +438,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_batched_stage1_kernel
 
     if (tid < kHeads) {
         const int h = tid;
-        float bv = -1e30f;
+        float bv = -FLT_MAX;
         int32_t bi = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -459,8 +466,12 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_batched_stage2_kernel
     const float*   bv_row = blk_val + static_cast<size_t>(h) * n_blks;
     const int32_t* bi_row = blk_idx + static_cast<size_t>(h) * n_blks;
 
-    float bv = -1e30f;
+    float bv = -FLT_MAX;
     int32_t bi = 0;
+    if (n_blks <= 0) {
+        if (tid == 0) out_toks[h] = 0;
+        return;
+    }
     for (int i = tid; i < n_blks; i += 256) {
         const float v = bv_row[i];
         if (v > bv) { bv = v; bi = bi_row[i]; }
@@ -474,7 +485,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_head_batched_stage2_kernel
     if (lane == 0) { sm_v[warp] = bv; sm_i[warp] = bi; }
     __syncthreads();
     if (tid == 0) {
-        float fv = -1e30f;
+        float fv = -FLT_MAX;
         int32_t fi = 0;
         #pragma unroll
         for (int w = 0; w < 8; ++w) {
@@ -497,6 +508,7 @@ inline void launch_hydra_batched_lm_head_k8(
     cudaStream_t stream = nullptr,
     float eps = 1e-6f
 ) {
+    if (H <= 0 || V_draft <= 0 || (H & 7) != 0) return;
     hydra_eagle_batch_rmsnorm_kernel<<<8, 256, 0, stream>>>(h_all, final_nw, d_h_norm, H, eps);
     const int n_blks = (V_draft + 7) / 8;
     hydra_eagle_head_batched_stage1_kernel<8><<<n_blks, 256, 0, stream>>>(
