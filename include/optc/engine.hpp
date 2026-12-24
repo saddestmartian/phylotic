@@ -1979,9 +1979,11 @@ inline void launch_router_topk_sort_t64(
     int stats_split_T = 0,
     int copy_row0_to_t = -1,
     const kernels::MoeSplitMTileTable* splitm = nullptr,
-    bool* wrote_splitm_out = nullptr
+    bool* wrote_splitm_out = nullptr,
+    int* wrote_tile_m_out = nullptr
 ) {
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = false;
+    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 0;
     const bool use_ema = (ema != nullptr && ema->enabled());
     const bool use_sm  = (!canonical_splitk && splitm != nullptr && splitm->valid());
     int32_t* t_exp = use_sm ? splitm->tile_exp   : nullptr;
@@ -2057,6 +2059,7 @@ inline void launch_router_topk_sort_t64(
             reuse_split_T, draft_shared_topk, d_u_stats, stats_split_T, copy_row0_to_t, stream,
             use_sm ? splitm : nullptr);
         if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
         return;
     }
     if (!canonical_splitk && kernels::optc_use_w8c1_duallane() && !use_ema
@@ -2067,7 +2070,7 @@ inline void launch_router_topk_sort_t64(
             logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
             tok_ids, tok_weights, tok_slot_map, T, K, E,
             reuse_split_T, draft_shared_topk, d_u_stats, stats_split_T, copy_row0_to_t, stream,
-            use_sm ? splitm : nullptr);
+            use_sm ? splitm : nullptr, wrote_tile_m_out);
         if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
         return;
     }
@@ -2077,6 +2080,7 @@ inline void launch_router_topk_sort_t64(
         reuse_split_T, draft_shared_topk, 1, d_u_stats, stats_split_T, copy_row0_to_t,
         t_exp, t_off, t_len, t_cnt);
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
 }
 
 struct PrefixSnapshot {
@@ -8549,22 +8553,25 @@ public:
             const int U_grid = (T * K < s.n_experts) ? (T * K) : s.n_experts;
             const bool want_w9b_moe = !canonical_prefix_invariant && kernels::optc_use_w9b_moe()
                                    && kernels::optc_use_w5b5_moe() && rt.scratch.moe_mxf4_dec_ws.has_splitm_tiles();
-            const kernels::MoeSplitMTileTable splitm_tbl = rt.scratch.moe_mxf4_dec_ws.splitm_table();
+            kernels::MoeSplitMTileTable splitm_tbl = rt.scratch.moe_mxf4_dec_ws.splitm_table();
+            const bool want_a6_t32 = want_w9b_moe && (T > 16) && kernels::optc_a6_qwen4_t32_moe();
+            splitm_tbl.tile_m = want_a6_t32 ? 32 : 16;
             bool wrote_splitm = false;
+            int  wrote_tile_m = 0;
             if (T > 32) {
                 launch_router_topk_sort_t64(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, H, s.n_experts, K, st_main, ema_ptr,
-                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm);
+                    0, 0, false, nullptr, 0, -1, want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m);
             } else if (T <= 16 || (use_w5d_fast_t32 && kernels::optc_use_w5b2_router() && T <= 32)) {
                 kernels::launch_router_topk_sort(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
                     rt.scratch.d_U_active, rt.scratch.active_exp, rt.scratch.tok_offsets,
                     rt.scratch.tok_ids, rt.scratch.tok_weights, rt.scratch.tok_slot_map,
                     T, H, s.n_experts, K, st_main, false, ema_ptr,
-                    want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm);
+                    want_w9b_moe ? &splitm_tbl : nullptr, &wrote_splitm, &wrote_tile_m);
             } else {
                 kernels::launch_router_topk_sort_tidar(
                     dY_in, lw.moe.w_gate, rt.scratch.logits, rt.scratch.raw_exp, rt.scratch.raw_w,
@@ -8574,7 +8581,8 @@ public:
             }
             // Deterministic non-atomic FP32 OutSlots -> exact rank-ordered FP32 k=0..K-1 reduce (zero BF16 pre-rounding, zero red_add_f32 order jitter!)
             const bool use_splitm     = want_w9b_moe && wrote_splitm;
-            const int  splitm_grid_y  = std::min(T * K, U_grid + std::max(0, (T * K - U_grid) / 16));
+            const int  eff_tile_m     = (use_splitm && wrote_tile_m == 32) ? 32 : 16;
+            const int  splitm_grid_y  = std::min(T * K, U_grid + std::max(0, (T * K - U_grid) / eff_tile_m));
             if (use_w3c_moe_decode_1t || use_w5b_moe_1t_decode) {
                 kernels::launch_moe_nvfp4_mxf4_n16_persist170<false>(
                     dY_in,
@@ -8586,7 +8594,8 @@ public:
                     rt.scratch.moe_mxf4_dec_ws, nullptr,
                     T, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
                     /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
-                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32);
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32,
+                    eff_tile_m);
             } else {
                 kernels::launch_moe_nvfp4_mxf4_n16_persist170<true>(
                     dY_in,
@@ -8598,7 +8607,8 @@ public:
                     rt.scratch.moe_mxf4_dec_ws, nullptr,
                     T, U_grid, H, s.moe_intermediate, st_main, rt.scratch.d_U_active, 0,
                     /*skip_f32_to_bf16=*/true, use_splitm, splitm_grid_y,
-                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32);
+                    /*skip_zero_y=*/true, /*self_zero_y=*/false, /*write_out_slots=*/true, dec_out_slots_f32,
+                    eff_tile_m);
             }
             if (use_dual) OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
             if (!is_static_mlp) {

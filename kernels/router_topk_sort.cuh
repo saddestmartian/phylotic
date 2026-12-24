@@ -507,8 +507,9 @@ inline bool optc_use_w9b_router() {
 struct MoeSplitMTileTable {
     int32_t* tile_exp   = nullptr; // [max_tiles] expert id
     int32_t* tile_m_off = nullptr; // [max_tiles] absolute start slot in tok_ids / M_q4
-    int32_t* tile_m_len = nullptr; // [max_tiles] bits 0..15 = len in [1,16]; bit 16 = split expert (L2 weight reuse)
+    int32_t* tile_m_len = nullptr; // [max_tiles] bits 0..15 = len in [1,tile_m]; bit 16 = split expert (L2 weight reuse)
     int32_t* d_n_tiles  = nullptr; // [1] active tile count
+    int      tile_m     = 16;      // 16 (legacy splitm) or 32 (Track A A6 single-pass hot-expert T=32/64)
     bool valid() const {
         return tile_exp != nullptr && tile_m_off != nullptr && tile_m_len != nullptr && d_n_tiles != nullptr;
     }
@@ -2355,6 +2356,155 @@ void router_compact_from_raw_1cta_kernel(
     }
 }
 
+// Track A A6: T=17..32 single-pass TM=32 router compaction (cnt <= 32 always -> 0 split tiles!)
+__global__ __launch_bounds__(256, 1)
+void router_compact_from_raw_t32_1cta_kernel(
+    const int32_t* __restrict__ raw_exp,      // [T * K]
+    const float*   __restrict__ raw_w,        // [T * K]
+    int32_t*       __restrict__ d_U_active,   // [1]
+    int32_t*       __restrict__ active_exp,   // [max_U]
+    int32_t*       __restrict__ tok_offsets,  // [max_U + 1]
+    int32_t*       __restrict__ tok_ids,      // [T * K]
+    float*         __restrict__ tok_weights,  // [T * K]
+    int32_t*       __restrict__ tok_slot_map, // [T * K]
+    int T, int K, int E,
+    int32_t*       __restrict__ tile_exp   = nullptr,
+    int32_t*       __restrict__ tile_m_off = nullptr,
+    int32_t*       __restrict__ tile_m_len = nullptr,
+    int32_t*       __restrict__ d_n_tiles  = nullptr
+) {
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int TK   = T * K;
+
+    __shared__ uint32_t sh_tok_mask[256];
+    __shared__ int32_t  sh_cur[256];
+    __shared__ int32_t  sh_warp_u[8];
+    __shared__ int32_t  sh_warp_s[8];
+    __shared__ int32_t  sh_warp_b1[8];
+    __shared__ int32_t  sh_warp_b2[8];
+    __shared__ int32_t  sh_tot_b1;
+
+    sh_tok_mask[tid] = 0u;
+    __syncthreads();
+
+    int   my_e = 0;
+    float my_w = 0.0f;
+    int   my_t = 0;
+    if (tid < TK) {
+        my_e = raw_exp[tid];
+        my_w = raw_w[tid];
+        my_t = (K == 8) ? (tid >> 3) : ((K == 4) ? (tid >> 2) : ((K == 6) ? ((tid * 10923) >> 16) : (tid / K)));
+        atomicOr(&sh_tok_mask[my_e], 1u << my_t);
+    }
+    __syncthreads();
+
+    const int32_t  cnt         = (tid < E) ? __popc(sh_tok_mask[tid]) : 0;
+    const uint32_t active_mask = __ballot_sync(0xffffffffu, cnt > 0);
+    const int32_t  warp_u_cnt  = __popc(active_mask);
+    const int32_t  lane_u_off  = __popc(active_mask & ((1u << lane) - 1u));
+
+    int32_t scan_c = cnt;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int32_t up = __shfl_up_sync(0xffffffffu, scan_c, o);
+        if (lane >= o) scan_c += up;
+    }
+    const int32_t lane_s_off = scan_c - cnt;
+
+    const bool emit_tiles = (d_n_tiles != nullptr);
+    int32_t lb1 = 0, lb2 = 0;
+    if (emit_tiles) {
+        const uint32_t m_b1 = __ballot_sync(0xffffffffu, cnt > 16);
+        const uint32_t m_b2 = __ballot_sync(0xffffffffu, cnt > 0 && cnt <= 16);
+        const int32_t wb1   = __popc(m_b1);
+        const int32_t wb2   = __popc(m_b2);
+        lb1 = __popc(m_b1 & ((1u << lane) - 1u));
+        lb2 = __popc(m_b2 & ((1u << lane) - 1u));
+        if (lane == 31) {
+            sh_warp_b1[warp] = wb1;
+            sh_warp_b2[warp] = wb2;
+        }
+    }
+
+    if (lane == 31) {
+        sh_warp_u[warp] = warp_u_cnt;
+        sh_warp_s[warp] = scan_c;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int32_t wu = (lane < 8) ? sh_warp_u[lane] : 0;
+        const int32_t ws = (lane < 8) ? sh_warp_s[lane] : 0;
+        int32_t wu_s = wu, ws_s = ws;
+        #pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int32_t up_u = __shfl_up_sync(0xffffffffu, wu_s, o);
+            const int32_t up_s = __shfl_up_sync(0xffffffffu, ws_s, o);
+            if (lane >= o) { wu_s += up_u; ws_s += up_s; }
+        }
+        if (lane < 8) {
+            sh_warp_u[lane] = wu_s - wu;
+            sh_warp_s[lane] = ws_s - ws;
+        }
+        if (lane == 7) {
+            *d_U_active       = wu_s;
+            tok_offsets[wu_s] = ws_s;
+        }
+        if (emit_tiles) {
+            const int32_t b1 = (lane < 8) ? sh_warp_b1[lane] : 0;
+            const int32_t b2 = (lane < 8) ? sh_warp_b2[lane] : 0;
+            int32_t b1s = b1, b2s = b2;
+            #pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const int32_t u1 = __shfl_up_sync(0xffffffffu, b1s, o);
+                const int32_t u2 = __shfl_up_sync(0xffffffffu, b2s, o);
+                if (lane >= o) { b1s += u1; b2s += u2; }
+            }
+            if (lane < 8) {
+                sh_warp_b1[lane] = b1s - b1;
+                sh_warp_b2[lane] = b2s - b2;
+            }
+            if (lane == 7) {
+                sh_tot_b1  = b1s;
+                *d_n_tiles = b1s + b2s;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (cnt > 0) {
+        const int32_t u_idx = sh_warp_u[warp] + lane_u_off;
+        const int32_t s_off = sh_warp_s[warp] + lane_s_off;
+        active_exp[u_idx]   = tid;
+        tok_offsets[u_idx]  = s_off;
+        sh_cur[tid]         = s_off;
+        if (emit_tiles) {
+            if (cnt > 16) {
+                const int32_t tb = sh_warp_b1[warp] + lb1;
+                tile_exp[tb]   = tid;
+                tile_m_off[tb] = s_off;
+                tile_m_len[tb] = cnt;
+            } else {
+                const int32_t tb = sh_tot_b1 + sh_warp_b2[warp] + lb2;
+                tile_exp[tb]   = tid;
+                tile_m_off[tb] = s_off;
+                tile_m_len[tb] = cnt;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < TK) {
+        const int rank = __popc(sh_tok_mask[my_e] & ((1u << my_t) - 1u));
+        const int dst  = sh_cur[my_e] + rank;
+        tok_ids[dst]      = my_t;
+        tok_weights[dst]  = my_w;
+        tok_slot_map[tid] = dst;
+    }
+}
+
 // ============================================================================
 // Wave 8C1 (WT-8C1): Parallel Multi-CTA Verifier-Reuse Router for T <= 64, E <= 256, K <= 8
 //   - Step 1: `router_ver_topk_reuse_parallel_kernel<<<reuse_split_T, 32>>>`
@@ -2917,6 +3067,249 @@ void router_compact_t64_from_raw_1cta_kernel(
     }
 }
 
+// Track A A6: T=33..64 single-pass TM=32 router compaction (splits ONLY at cnt > 32 -> 0 reloads for cnt <= 32,
+// 2x L2-shared tiles for cnt in 33..64 instead of 3-4x TM=16 tiles!)
+template <bool CLEAR_MASKS>
+__global__ __launch_bounds__(256, 1)
+void router_compact_t64_from_raw_t32_1cta_kernel(
+    const int32_t* __restrict__ raw_exp,      // [T * K]
+    const float*   __restrict__ raw_w,        // [T * K]
+    int32_t*       __restrict__ d_U_active,   // [1]
+    int32_t*       __restrict__ active_exp,   // [max_U]
+    int32_t*       __restrict__ tok_offsets,  // [max_U + 1]
+    int32_t*       __restrict__ tok_ids,      // [T * K]
+    float*         __restrict__ tok_weights,  // [T * K]
+    int32_t*       __restrict__ tok_slot_map, // [T * K]
+    int T, int K, int E,
+    int32_t* __restrict__ d_u_stats = nullptr,
+    int split_eff = 0,
+    int32_t* __restrict__ tile_exp   = nullptr,
+    int32_t* __restrict__ tile_m_off = nullptr,
+    int32_t* __restrict__ tile_m_len = nullptr,
+    int32_t* __restrict__ d_n_tiles  = nullptr
+) {
+    const int tid  = threadIdx.x; // 0..255
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int TK   = T * K;
+
+    if constexpr (CLEAR_MASKS) {
+        if (tid < 4) {
+            g_w8c1_ver_mask[tid]   = 0ULL;
+            g_w8c1_draft_mask[tid] = 0ULL;
+        }
+    }
+
+    __shared__ uint32_t sh_tok_mask_lo[256];
+    __shared__ uint32_t sh_tok_mask_hi[256];
+    __shared__ int32_t  sh_cur[256];
+    __shared__ int32_t  sh_warp_u[8];
+    __shared__ int32_t  sh_warp_s[8];
+    __shared__ int32_t  sh_warp_b0[8];
+    __shared__ int32_t  sh_warp_b1[8];
+    __shared__ int32_t  sh_warp_b2[8];
+    __shared__ int32_t  sh_tot_b0;
+    __shared__ int32_t  sh_tot_b1;
+
+    sh_tok_mask_lo[tid] = 0u;
+    sh_tok_mask_hi[tid] = 0u;
+    __syncthreads();
+
+    auto fast_div_k = [K](int idx) -> int {
+        if (K == 8) return idx >> 3;
+        if (K == 4) return idx >> 2;
+        if (K == 6) return (idx * 10923) >> 16;
+        return idx / K;
+    };
+
+    int   e0 = 0, t0 = 0;
+    float w0 = 0.0f;
+    if (tid < TK) {
+        e0 = raw_exp[tid];
+        w0 = raw_w[tid];
+        t0 = fast_div_k(tid);
+        if (t0 < 32) atomicOr(&sh_tok_mask_lo[e0], 1u << t0);
+        else         atomicOr(&sh_tok_mask_hi[e0], 1u << (t0 - 32));
+    }
+    int   e1 = 0, t1 = 0;
+    float w1 = 0.0f;
+    const int idx1 = tid + 256;
+    if (idx1 < TK) {
+        e1 = raw_exp[idx1];
+        w1 = raw_w[idx1];
+        t1 = fast_div_k(idx1);
+        if (t1 < 32) atomicOr(&sh_tok_mask_lo[e1], 1u << t1);
+        else         atomicOr(&sh_tok_mask_hi[e1], 1u << (t1 - 32));
+    }
+    __syncthreads();
+
+    const int32_t  cnt         = (tid < E) ? (__popc(sh_tok_mask_lo[tid]) + __popc(sh_tok_mask_hi[tid])) : 0;
+    const uint32_t active_mask = __ballot_sync(0xffffffffu, cnt > 0);
+    const int32_t  warp_u_cnt  = __popc(active_mask);
+    const int32_t  lane_u_off  = __popc(active_mask & ((1u << lane) - 1u));
+
+    int32_t scan_c = cnt;
+    #pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int32_t up = __shfl_up_sync(0xffffffffu, scan_c, o);
+        if (lane >= o) scan_c += up;
+    }
+    const int32_t lane_s_off = scan_c - cnt;
+
+    const bool emit_tiles = (d_n_tiles != nullptr);
+    int32_t t_b0 = 0, lane_b0_off = 0, lb1 = 0, lb2 = 0;
+    if (emit_tiles) {
+        t_b0 = (cnt > 32) ? ((cnt + 31) >> 5) : 0;
+        int32_t scan_b0 = t_b0;
+        #pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int32_t up = __shfl_up_sync(0xffffffffu, scan_b0, o);
+            if (lane >= o) scan_b0 += up;
+        }
+        lane_b0_off = scan_b0 - t_b0;
+        const uint32_t m_b1 = __ballot_sync(0xffffffffu, cnt > 16 && cnt <= 32);
+        const uint32_t m_b2 = __ballot_sync(0xffffffffu, cnt > 0 && cnt <= 16);
+        const int32_t wb1   = __popc(m_b1);
+        const int32_t wb2   = __popc(m_b2);
+        lb1 = __popc(m_b1 & ((1u << lane) - 1u));
+        lb2 = __popc(m_b2 & ((1u << lane) - 1u));
+        if (lane == 31) {
+            sh_warp_b0[warp] = scan_b0;
+            sh_warp_b1[warp] = wb1;
+            sh_warp_b2[warp] = wb2;
+        }
+    }
+
+    if (lane == 31) {
+        sh_warp_u[warp] = warp_u_cnt;
+        sh_warp_s[warp] = scan_c;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        const int32_t wu = (lane < 8) ? sh_warp_u[lane] : 0;
+        const int32_t ws = (lane < 8) ? sh_warp_s[lane] : 0;
+        int32_t wu_s = wu, ws_s = ws;
+        #pragma unroll
+        for (int o = 1; o < 8; o <<= 1) {
+            const int32_t up_u = __shfl_up_sync(0xffffffffu, wu_s, o);
+            const int32_t up_s = __shfl_up_sync(0xffffffffu, ws_s, o);
+            if (lane >= o) { wu_s += up_u; ws_s += up_s; }
+        }
+        if (lane < 8) {
+            sh_warp_u[lane] = wu_s - wu;
+            sh_warp_s[lane] = ws_s - ws;
+        }
+        if (lane == 7) {
+            *d_U_active       = wu_s;
+            tok_offsets[wu_s] = ws_s;
+        }
+        if (emit_tiles) {
+            const int32_t b0 = (lane < 8) ? sh_warp_b0[lane] : 0;
+            const int32_t b1 = (lane < 8) ? sh_warp_b1[lane] : 0;
+            const int32_t b2 = (lane < 8) ? sh_warp_b2[lane] : 0;
+            int32_t b0s = b0, b1s = b1, b2s = b2;
+            #pragma unroll
+            for (int o = 1; o < 8; o <<= 1) {
+                const int32_t u0 = __shfl_up_sync(0xffffffffu, b0s, o);
+                const int32_t u1 = __shfl_up_sync(0xffffffffu, b1s, o);
+                const int32_t u2 = __shfl_up_sync(0xffffffffu, b2s, o);
+                if (lane >= o) { b0s += u0; b1s += u1; b2s += u2; }
+            }
+            if (lane < 8) {
+                sh_warp_b0[lane] = b0s - b0;
+                sh_warp_b1[lane] = b1s - b1;
+                sh_warp_b2[lane] = b2s - b2;
+            }
+            if (lane == 7) {
+                sh_tot_b0  = b0s;
+                sh_tot_b1  = b1s;
+                *d_n_tiles = b0s + b1s + b2s;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (cnt > 0) {
+        const int32_t u_idx = sh_warp_u[warp] + lane_u_off;
+        const int32_t s_off = sh_warp_s[warp] + lane_s_off;
+        active_exp[u_idx]   = tid;
+        tok_offsets[u_idx]  = s_off;
+        sh_cur[tid]         = s_off;
+        if (emit_tiles) {
+            if (cnt > 32) {
+                const int32_t tb = sh_warp_b0[warp] + lane_b0_off;
+                for (int32_t k = 0; k < t_b0; ++k) {
+                    const int32_t ms  = k << 5;
+                    const int32_t rem = cnt - ms;
+                    tile_exp[tb + k]   = tid;
+                    tile_m_off[tb + k] = s_off + ms;
+                    tile_m_len[tb + k] = ((rem < 32) ? rem : 32) | 0x10000;
+                }
+            } else if (cnt > 16) {
+                const int32_t tb = sh_tot_b0 + sh_warp_b1[warp] + lb1;
+                tile_exp[tb]   = tid;
+                tile_m_off[tb] = s_off;
+                tile_m_len[tb] = cnt;
+            } else {
+                const int32_t tb = sh_tot_b0 + sh_tot_b1 + sh_warp_b2[warp] + lb2;
+                tile_exp[tb]   = tid;
+                tile_m_off[tb] = s_off;
+                tile_m_len[tb] = cnt;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < TK) {
+        const int rank0 = (t0 < 32)
+            ? __popc(sh_tok_mask_lo[e0] & ((1u << t0) - 1u))
+            : (__popc(sh_tok_mask_lo[e0]) + __popc(sh_tok_mask_hi[e0] & ((1u << (t0 - 32)) - 1u)));
+        const int dst0    = sh_cur[e0] + rank0;
+        tok_ids[dst0]      = t0;
+        tok_weights[dst0]  = w0;
+        tok_slot_map[tid]  = dst0;
+    }
+    if (idx1 < TK) {
+        const int rank1 = (t1 < 32)
+            ? __popc(sh_tok_mask_lo[e1] & ((1u << t1) - 1u))
+            : (__popc(sh_tok_mask_lo[e1]) + __popc(sh_tok_mask_hi[e1] & ((1u << (t1 - 32)) - 1u)));
+        const int dst1     = sh_cur[e1] + rank1;
+        tok_ids[dst1]      = t1;
+        tok_weights[dst1]  = w1;
+        tok_slot_map[idx1] = dst1;
+    }
+
+    if (d_u_stats != nullptr) {
+        __syncthreads();
+        const uint32_t v_lo_mask = (split_eff >= 32) ? 0xFFFFFFFFu : ((split_eff <= 0) ? 0u : ((1u << split_eff) - 1u));
+        const uint32_t v_hi_mask = (split_eff <= 32) ? 0u : ((split_eff >= 64) ? 0xFFFFFFFFu : ((1u << (split_eff - 32)) - 1u));
+        const bool in_ver = (tid < E) && (((sh_tok_mask_lo[tid] & v_lo_mask) | (sh_tok_mask_hi[tid] & v_hi_mask)) != 0u);
+        const bool in_tot = (cnt > 0);
+        const int32_t wu_v = __popc(__ballot_sync(0xffffffffu, in_ver));
+        const int32_t wu_x = __popc(__ballot_sync(0xffffffffu, in_tot && !in_ver));
+        if (lane == 31) {
+            sh_warp_u[warp] = wu_v;
+            sh_warp_s[warp] = wu_x;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            int32_t sv = (lane < 8) ? sh_warp_u[lane] : 0;
+            int32_t sx = (lane < 8) ? sh_warp_s[lane] : 0;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) {
+                sv += __shfl_down_sync(0xffffffffu, sv, o);
+                sx += __shfl_down_sync(0xffffffffu, sx, o);
+            }
+            if (lane == 0) {
+                d_u_stats[0] = sv;
+                d_u_stats[1] = sv + sx;
+                d_u_stats[2] = sx;
+            }
+        }
+    }
+}
+
 inline void launch_router_topk_reuse_parallel_t64(
     const float* logits_scratch,
     int32_t* raw_exp_scratch,
@@ -2934,12 +3327,14 @@ inline void launch_router_topk_reuse_parallel_t64(
     int stats_split_T,
     int copy_row0_to_t,
     cudaStream_t stream = nullptr,
-    const MoeSplitMTileTable* splitm = nullptr
+    const MoeSplitMTileTable* splitm = nullptr,
+    int* wrote_tile_m_out = nullptr
 ) {
     const bool reuse_on  = (reuse_split_T > 0 && reuse_split_T < T);
     const int  split_eff = (stats_split_T > 0 && stats_split_T < T) ? stats_split_T
                          : (reuse_on ? reuse_split_T : T);
     const bool use_sm    = (splitm != nullptr && splitm->valid());
+    const bool use_t32   = (use_sm && splitm->tile_m == 32);
     int32_t* t_exp = use_sm ? splitm->tile_exp   : nullptr;
     int32_t* t_off = use_sm ? splitm->tile_m_off : nullptr;
     int32_t* t_len = use_sm ? splitm->tile_m_len : nullptr;
@@ -2960,18 +3355,33 @@ inline void launch_router_topk_reuse_parallel_t64(
                     logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E, draft_start);
             }
         }
-        router_compact_t64_from_raw_1cta_kernel<true><<<1, 256, 0, stream>>>(
-            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-            tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
-            t_exp, t_off, t_len, t_cnt);
+        if (use_t32) {
+            router_compact_t64_from_raw_t32_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
+                t_exp, t_off, t_len, t_cnt);
+        } else {
+            router_compact_t64_from_raw_1cta_kernel<true><<<1, 256, 0, stream>>>(
+                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
+                t_exp, t_off, t_len, t_cnt);
+        }
     } else {
         router_topk_per_tok_parallel_kernel<<<T, 32, 0, stream>>>(
             logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E);
-        router_compact_t64_from_raw_1cta_kernel<false><<<1, 256, 0, stream>>>(
-            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-            tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
-            t_exp, t_off, t_len, t_cnt);
+        if (use_t32) {
+            router_compact_t64_from_raw_t32_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
+                t_exp, t_off, t_len, t_cnt);
+        } else {
+            router_compact_t64_from_raw_1cta_kernel<false><<<1, 256, 0, stream>>>(
+                raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                tok_ids, tok_weights, tok_slot_map, T, K, E, d_u_stats, split_eff,
+                t_exp, t_off, t_len, t_cnt);
+        }
     }
+    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? (use_t32 ? 32 : 16) : 0;
 }
 
 // ============================================================================
@@ -4188,11 +4598,14 @@ inline void launch_router_topk_sort(
     int T, int H, int E, int K, cudaStream_t stream = nullptr, bool force_tc_t1 = false,
     const RouterCausalEmaArgs* ema = nullptr,
     const MoeSplitMTileTable* splitm = nullptr,
-    bool* wrote_splitm_out = nullptr
+    bool* wrote_splitm_out = nullptr,
+    int* wrote_tile_m_out = nullptr
 ) {
     if (wrote_splitm_out != nullptr) *wrote_splitm_out = false;
+    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 0;
     const bool use_ema = (ema != nullptr && ema->enabled());
     const bool use_sm  = (splitm != nullptr && splitm->valid());
+    const bool use_t32 = (use_sm && splitm->tile_m == 32);
     int32_t* t_exp = use_sm ? splitm->tile_exp   : nullptr;
     int32_t* t_off = use_sm ? splitm->tile_m_off : nullptr;
     int32_t* t_len = use_sm ? splitm->tile_m_len : nullptr;
@@ -4217,6 +4630,7 @@ inline void launch_router_topk_sort(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
                         tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt);
                     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+                    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
             } else {
                 if (optc_use_w5b2_router_fused()) {
@@ -4232,6 +4646,7 @@ inline void launch_router_topk_sort(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
                         tok_ids, tok_weights, tok_slot_map, 1, K, E, t_exp, t_off, t_len, t_cnt);
                     if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
+                    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
             }
             return;
@@ -4280,13 +4695,22 @@ inline void launch_router_topk_sort(
                 if (optc_use_w8a2_moe() && T >= 16 && raw_exp_scratch != nullptr && raw_w_scratch != nullptr) {
                     router_topk_per_tok_parallel_kernel<<<T, 32, 0, stream>>>(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, T, K, E);
-                    router_compact_from_raw_1cta_kernel<<<1, 256, 0, stream>>>(
-                        raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
-                        tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                    if (use_t32) {
+                        router_compact_from_raw_t32_1cta_kernel<<<1, 256, 0, stream>>>(
+                            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = 32;
+                    } else {
+                        router_compact_from_raw_1cta_kernel<<<1, 256, 0, stream>>>(
+                            raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
+                            tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                        if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
+                    }
                 } else {
                     router_topk_sort_1cta_kernel<<<1, 256, 0, stream>>>(
                         logits_scratch, raw_exp_scratch, raw_w_scratch, d_U_active, active_exp, tok_offsets,
                         tok_ids, tok_weights, tok_slot_map, T, K, E, t_exp, t_off, t_len, t_cnt);
+                    if (wrote_tile_m_out != nullptr) *wrote_tile_m_out = use_sm ? 16 : 0;
                 }
                 if (wrote_splitm_out != nullptr) *wrote_splitm_out = use_sm;
             }

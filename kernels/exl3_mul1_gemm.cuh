@@ -28,6 +28,7 @@
 #endif
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
 
 namespace optc::kernels::exl3 {
@@ -4291,6 +4292,72 @@ void exl3_mul1_moe_csr_reduce_had_kernel(
     pdl_trigger();
 }
 
+inline int optc_a6_exl3_hot_rows() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_HOT_ROWS");
+        if (!v || !*v) return -1; // -1 = A6 auto (ROWS=16 for n_chunks<=24 / narrow-N large-K, ROWS=8 for ultra-wide n_chunks>24)
+        const int n = std::atoi(v);
+        if (n == 8 || n == 16 || n == 32) return n;
+        return -1;
+    }();
+    return val;
+}
+
+inline int optc_a6_exl3_w2_t64_rows() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_W2_T64_ROWS");
+        if (!v || !*v) return -1;
+        const int n = std::atoi(v);
+        if (n == 8 || n == 16 || n == 32) return n;
+        return -1;
+    }();
+    return val;
+}
+
+inline int optc_a6_exl3_gu_t64_rows() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_GU_T64_ROWS");
+        if (!v || !*v) return -1;
+        const int n = std::atoi(v);
+        if (n == 8 || n == 16 || n == 32) return n;
+        return -1;
+    }();
+    return val;
+}
+
+inline int optc_a6_exl3_w2_t64_sk() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_W2_T64_SK");
+        if (!v || !*v) return 2;
+        const int n = std::atoi(v);
+        if (n >= 1 && n <= 8) return n;
+        return 2;
+    }();
+    return val;
+}
+
+inline int optc_a6_exl3_gu_t64_sk() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_GU_T64_SK");
+        if (!v || !*v) return -1;
+        const int n = std::atoi(v);
+        if (n >= 1 && n <= 8) return n;
+        return -1;
+    }();
+    return val;
+}
+
+inline int optc_a6_exl3_hot_msplits() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_A6_EXL3_HOT_MSPLITS");
+        if (!v || !*v) return 1;
+        const int n = std::atoi(v);
+        if (n == 1 || n == 2 || n == 4) return n;
+        return 1;
+    }();
+    return val;
+}
+
 inline DecodeSkPlan choose_moe_sk_plan(
     int K, int N, int max_active, int max_slots, size_t avail_partial_bytes, int cluster_mode
 ) {
@@ -4305,13 +4372,29 @@ inline DecodeSkPlan choose_moe_sk_plan(
     //   - HBM Split-K SK=2 + PDL (`plan = {2, false}`) beats Cluster SK=2/4 AND SK=1 across ALL B=4 & B=16
     //     cases (exact 1-wave 480-CTA fill at B=4 -> -148..-165 us/28L; zero GPC cluster-sync stalls at B=16
     //     -> -465..-468 us/28L combined with low-reg 3-CTA/SM prerot<8>!).
+    //   - Track A A6: extend HBM Split-K to T=32/64 (`max_slots in (256..1024]`) for narrow-N large-K W2
+    //     (e.g., Nano W2 K=4096, N=768) so hot Zipfian experts do not stall on 6 serial SK=1 CTAs.
     //   - `moe_w2_verify_sk`: >0 forces Cluster SK (2/4), <=-2 forces HBM SK (-2/-3/-4), 1 forces SK=1.
     if (base_ctas >= 170) {
-        if (n_chunks <= 8 && K >= 2048 && max_slots <= 256) {
+        if (n_chunks <= 8 && K >= 2048 && max_slots <= 1024) {
             const int req_sk = dispatch_control().moe_w2_verify_sk;
             int want_sk = 1;
             bool allow_cluster = false;
-            if (req_sk > 0) {
+            if (max_slots > 256) {
+                if (req_sk > 0) {
+                    want_sk = min(req_sk, min(8, max_k_sk));
+                    allow_cluster = (cluster_mode > 0 && sm90_features_supported());
+                } else if (req_sk <= -2) {
+                    want_sk = min(-req_sk, min(8, max_k_sk));
+                    allow_cluster = false;
+                } else if (K >= 3072 && max_k_sk >= 2) {
+                    const int a6_sk = optc_a6_exl3_w2_t64_sk();
+                    if (a6_sk >= 2) {
+                        want_sk = min(a6_sk, min(8, max_k_sk));
+                        allow_cluster = false;
+                    }
+                }
+            } else if (req_sk > 0) {
                 want_sk = min(req_sk, min(8, max_k_sk));
                 allow_cluster = (cluster_mode > 0 && sm90_features_supported());
             } else if (req_sk <= -2) {
@@ -5628,14 +5711,31 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
         const detail::DecodeSkPlan plan = detail::choose_moe_sk_plan(
             K, N, csr.max_active, max_slots, partial_cap, cluster_mode);
         const int SK = plan.sk;
-        // Wave N2 row-tile & horizontal m_splits policy:
-        //   - ROWS=8 (`mma_r8`, ~76 regs -> 3 CTAs/SM): B=1..16 verify (`avg m_u <= 4`)
+        // Wave N2 + Track A A6 row-tile & horizontal m_splits policy:
+        //   - ROWS=8 (`mma_r8`, ~76 regs -> 3 CTAs/SM): B=1..16 verify (`max_slots < 256`, `avg m_u <= 4`)
+        //   - Track A A6 (`max_slots in [256..2047]`, T=32/64 SAM & Tree-32): promote to ROWS=16/32 so
+        //     Zipfian hot experts (`m_u = 16..64`) finish in 1 weight pass instead of 2-8x serial reloads!
         //   - ROWS=16 (`MT=1`): T=256..512 prefill (`avg m_u in [5..13]`)
         //   - ROWS=32 (`MT=2`): T=1024+ prefill (`avg m_u >= 14`, halves trellis reads!)
         //   - `m_splits=4` on narrow-N W2 prefill (`n_chunks <= 12, max_slots >= 4096`) splits hot Zipfian stragglers!
-        const bool use_rows8  = (max_slots <= csr.max_active * 4);
-        const bool use_rows32 = (!use_rows8 && SK == 1 && max_slots >= csr.max_active * 14);
-        const int  m_splits   = (SK == 1 && !use_rows8 && n_chunks <= 12 && max_slots >= 4096) ? 4 : 1;
+        const bool a6_hot_window = (max_slots >= 256 && max_slots < 2048);
+        const bool a6_narrow_large_k = (n_chunks <= 8 && K >= 2048);
+        int a6_rows = 8;
+        if (a6_hot_window) {
+            const int req_all = detail::optc_a6_exl3_hot_rows();
+            const int req_w2  = a6_narrow_large_k ? detail::optc_a6_exl3_w2_t64_rows() : -1;
+            if (req_w2 > 0)       a6_rows = req_w2;
+            else if (req_all > 0) a6_rows = req_all;
+            else                  a6_rows = (n_chunks <= 24) ? 16 : 8;
+        }
+        bool use_rows8  = a6_hot_window ? (a6_rows == 8) : (max_slots <= csr.max_active * 4);
+        bool use_rows32 = a6_hot_window
+            ? (a6_rows == 32 && !(plan.use_cluster && SK > 1))
+            : (!use_rows8 && SK == 1 && max_slots >= csr.max_active * 14);
+        int  m_splits   = (SK == 1 && !use_rows8 && n_chunks <= 12 && max_slots >= 4096) ? 4 : 1;
+        if (a6_hot_window && SK == 1 && !use_rows8) {
+            m_splits = detail::optc_a6_exl3_hot_msplits();
+        }
 
         // Exact FP16-TC prefill (`bits_x2 > 10`, `tc_mode == 2`, or 0 B workspace) runs `prerot<32>` (2 CTAs/SM).
 
@@ -5645,12 +5745,28 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
                 constexpr int  R  = decltype(rows_tag)::value;
                 constexpr bool PH = decltype(ph_tag)::value;
                 if constexpr (R == 32) {
-                    const dim3 grid(n_chunks * m_splits, csr.max_active, 1);
-                    return detail::launch_exl3_kernel(
-                        enable_pdl, grid, dim3(256), 0, stream,
-                        detail::exl3_mul1_moe_csr_prerot_kernel<BX2, 32, false, PH, OutT>,
-                        X_had_use, weights, csr, Y, nullptr, K, N, 1, m_splits,
-                        epilogue, epilogue_param, inv_ep_param, post_had);
+                    if (SK == 1) {
+                        const dim3 grid(n_chunks * m_splits, csr.max_active, 1);
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, grid, dim3(256), 0, stream,
+                            detail::exl3_mul1_moe_csr_prerot_kernel<BX2, 32, false, PH, OutT>,
+                            X_had_use, weights, csr, Y, nullptr, K, N, 1, m_splits,
+                            epilogue, epilogue_param, inv_ep_param, post_had);
+                    } else {
+                        const dim3 grid(n_chunks, csr.max_active, SK);
+                        cudaError_t e1 = detail::launch_exl3_kernel(
+                            enable_pdl, grid, dim3(256), 0, stream,
+                            detail::exl3_mul1_moe_csr_prerot_kernel<BX2, 32, true, false, OutT>,
+                            X_had_use, weights, csr, nullptr, partial_ptr, K, N, SK, 1,
+                            Exl3Epilogue::NONE, epilogue_param, inv_ep_param, detail::Exl3PostHadDesc{});
+                        if (e1 != cudaSuccess) return e1;
+                        const dim3 rgrid(n_chunks, csr.max_active);
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, rgrid, dim3(32), 0, stream,
+                            detail::exl3_mul1_moe_csr_reduce_had_kernel<OutT>,
+                            partial_ptr, weights, csr, Y, N, SK,
+                            epilogue, epilogue_param, inv_ep_param, post_had);
+                    }
                 } else {
                     if (plan.use_cluster && SK > 1) {
                         const dim3 grid(n_chunks * SK, csr.max_active, 1);
@@ -6996,28 +7112,50 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
             const int req = min(-gu_mode, max_k_sk_gu);
             plan = {max(1, min(req, max_mem_sk)), false};
         } else if (base_ctas_gu >= 170 && n_chunks <= 8 && K >= 2048 && max_slots <= 1024 && max_k_sk_gu >= 2) {
-            // Wave F2-A1/A2: HBM SK=4 (`B=8/16`, `T=24..32` Warm 16K) and HBM SK=2 (`T=48..64` SAM K=63) with 4-warp
-            // `gu_reduce_had` beats Cluster-2 across B=8 (`-40..-80 us/rd`), Warm 16K, and SAM K=63!
-            const int target_sk = (max_slots <= 400) ? 4 : 2;
+            // Wave F2-A1/A2 + Track A A6: HBM SK=4 across B=8/16 AND T=32/64 SAM K=63 (with ROWS=16!)
+            // eliminates hot-expert straggler tail on narrow-N large-K GU (+8.97% / -1.64 ms/r on Flash-Next!).
+            const int a6_gu_sk  = (max_slots >= 256) ? detail::optc_a6_exl3_gu_t64_sk() : -1;
+            const int target_sk = (a6_gu_sk > 0) ? a6_gu_sk : 4;
             const int eff_sk    = min(target_sk, min(max_k_sk_gu, max_mem_sk));
-            if (eff_sk >= 2 && partial_ptr != nullptr) {
+            if (target_sk <= 1) {
+                plan = {1, false};
+            } else if (eff_sk >= 2 && partial_ptr != nullptr) {
                 plan = {eff_sk, false};
             } else if (cluster_mode > 0 && detail::sm90_features_supported()) {
                 plan = {2, true};
+            } else {
+                plan = {1, false};
             }
         }
         const int SK = plan.sk;
         const size_t bank_stride_f32 = static_cast<size_t>(max_slots) * static_cast<size_t>(n_chunks) * static_cast<size_t>(SK) * 128ULL;
 
-        bool use_rows8  = (max_slots <= csr.max_active * 4);
-        bool use_rows32 = (!use_rows8 && SK == 1 && max_slots >= csr.max_active * 14);
+        const bool a6_gu_hot = (gu_mode == -1 && max_slots >= 256 && max_slots < 2048);
+        int a6_gu_r = 8;
+        if (a6_gu_hot) {
+            if (detail::optc_a6_exl3_gu_t64_rows() > 0)   a6_gu_r = detail::optc_a6_exl3_gu_t64_rows();
+            else if (detail::optc_a6_exl3_hot_rows() > 0) a6_gu_r = detail::optc_a6_exl3_hot_rows();
+            else                                          a6_gu_r = 16;
+        }
+        bool use_rows8  = a6_gu_hot ? (a6_gu_r == 8) : (max_slots <= csr.max_active * 4);
+        bool use_rows32 = a6_gu_hot
+            ? (a6_gu_r == 32 && !(plan.use_cluster && SK > 1))
+            : (!use_rows8 && SK == 1 && max_slots >= csr.max_active * 14);
         int  m_splits   = (SK == 1 && !use_rows8 && n_chunks <= 12 && max_slots >= 4096) ? 4 : 1;
+        if (a6_gu_hot && SK == 1 && !use_rows8) {
+            m_splits = detail::optc_a6_exl3_hot_msplits();
+        }
         if (gu_mode == 16) { use_rows8 = false; use_rows32 = false; m_splits = 1; }
         else if (gu_mode == 17) { use_rows8 = false; use_rows32 = false; m_splits = 2; }
         else if (gu_mode == 18) { use_rows8 = false; use_rows32 = false; m_splits = 4; }
         else if (gu_mode == 19 || gu_mode == 20) { use_rows8 = false; use_rows32 = false; m_splits = 1; }
         else if (gu_mode == 32) { use_rows8 = false; use_rows32 = true;  m_splits = 1; }
         else if (gu_mode == 33) { use_rows8 = false; use_rows32 = true;  m_splits = 2; }
+        // Cluster-SK dispatch in launch_gu_pr only supports R == 8; never fall through to HBM SPLIT_K with undersized partial_ptr.
+        if (plan.use_cluster && SK > 1) {
+            use_rows8  = true;
+            use_rows32 = false;
+        }
 
         return detail::dispatch_bits_x2(bits_x2, [&](auto tag) -> cudaError_t {
             constexpr int BX2 = decltype(tag)::value;
@@ -7025,11 +7163,26 @@ inline cudaError_t exl3_mul1_moe_csr_gate_up_swiglu(
                 constexpr int  R  = decltype(rows_tag)::value;
                 constexpr bool PH = decltype(ph_tag)::value;
                 if constexpr (R == 32) {
-                    const dim3 grid(n_chunks * m_splits, csr.max_active, 1);
-                    return detail::launch_exl3_kernel(
-                        enable_pdl, grid, dim3(256), 0, stream,
-                        detail::exl3_mul1_moe_csr_gu_prerot_kernel<BX2, 32, false, PH, OutT>,
-                        x_had_g, x_had_u, gate_weights, up_weights, csr, Y, nullptr, 0ULL, K, N, 1, m_splits, post_had);
+                    if (SK == 1) {
+                        const dim3 grid(n_chunks * m_splits, csr.max_active, 1);
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, grid, dim3(256), 0, stream,
+                            detail::exl3_mul1_moe_csr_gu_prerot_kernel<BX2, 32, false, PH, OutT>,
+                            x_had_g, x_had_u, gate_weights, up_weights, csr, Y, nullptr, 0ULL, K, N, 1, m_splits, post_had);
+                    } else {
+                        const dim3 grid(n_chunks, csr.max_active, SK);
+                        cudaError_t e1 = detail::launch_exl3_kernel(
+                            enable_pdl, grid, dim3(256), 0, stream,
+                            detail::exl3_mul1_moe_csr_gu_prerot_kernel<BX2, 32, true, false, OutT>,
+                            x_had_g, x_had_u, gate_weights, up_weights, csr, nullptr, partial_ptr, bank_stride_f32,
+                            K, N, SK, 1, detail::Exl3PostHadDesc{});
+                        if (e1 != cudaSuccess) return e1;
+                        const dim3 rgrid(n_chunks, csr.max_active);
+                        return detail::launch_exl3_kernel(
+                            enable_pdl, rgrid, dim3(128), 0, stream,
+                            detail::exl3_mul1_moe_csr_gu_reduce_had_kernel<OutT>,
+                            partial_ptr, gate_weights, up_weights, csr, Y, bank_stride_f32, N, SK, post_had);
+                    }
                 } else {
                     if constexpr (R == 8) {
                         if (plan.use_cluster && SK > 1) {
