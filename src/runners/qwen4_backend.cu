@@ -28,6 +28,25 @@ bool qwen4_z6_launch_nvfp4_tma_raw_1t(
     __nv_bfloat16*  Y_bf16,
     int M, int N, int K,
     cudaStream_t stream);
+void qwen4_a1_ensure_moe_tma_ready();
+bool qwen4_a1_launch_moe_tma_gu_1t(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    int max_tiles, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2);
+bool qwen4_a1_launch_moe_tma_down_1t(
+    const uint32_t* M_q4_hi, const uint8_t* M_s1_hi,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const float* tok_weights,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    __nv_bfloat16* Y_moe_bf16,
+    int max_tiles, int M_total, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
 } // namespace optc::kernels
 
 namespace optc::q4 {
@@ -765,6 +784,11 @@ EngineProxy::EngineProxy(OptcEngine* r)
     ::optc::kernels::mxf4_dense_tma_raw_1t_hook().store(
         &::optc::kernels::qwen4_z6_launch_nvfp4_tma_raw_1t, std::memory_order_release);
     ::optc::kernels::qwen4_z6_ensure_nvfp4_tma_ready();
+    ::optc::kernels::moe_nvfp4_tma_gu_1t_hook().store(
+        &::optc::kernels::qwen4_a1_launch_moe_tma_gu_1t, std::memory_order_release);
+    ::optc::kernels::moe_nvfp4_tma_down_1t_hook().store(
+        &::optc::kernels::qwen4_a1_launch_moe_tma_down_1t, std::memory_order_release);
+    ::optc::kernels::qwen4_a1_ensure_moe_tma_ready();
 }
 
 std::unique_ptr<EngineProxy> EngineProxy::create(const ModelShape& shape, size_t arena_bytes) {

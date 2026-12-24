@@ -63,6 +63,16 @@
       "max_bytes": 55296,
       "notes": "MoE NVFP4 TC prefill GU+SwiGLU Y2 (54.0 KiB)"
     },
+    "moe_nvfp4_tma_gu_swiglu_bm128_bn128_1t_3s_kernel": {
+      "file": "kernels/moe_nvfp4_tma_prefill.cuh",
+      "max_bytes": 93312,
+      "notes": "Track A A1 warp-specialized 3D TMA grouped MoE GU+SwiGLU BM128xBN128xBK128 3-stage (91.125 KiB)"
+    },
+    "moe_nvfp4_tma_down_bm128_bn128_1t_3s_kernel": {
+      "file": "kernels/moe_nvfp4_tma_prefill.cuh",
+      "max_bytes": 65664,
+      "notes": "Track A A1 warp-specialized 2D+3D TMA grouped MoE DOWN BM128xBN128xBK128 3-stage (64.125 KiB)"
+    },
     "mxf4_dense_prefill_1t_8w_bm256_bn128_bk128_2s_y2_kernel": {
       "file": "kernels/mxf4_dense_gemm.cuh",
       "max_bytes": 55296,

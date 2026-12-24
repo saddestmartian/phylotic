@@ -584,7 +584,8 @@ public:
                 T, M_total, U_grid, shape.hidden_size, shape.moe_intermediate, stream,
                 scratch.d_U_active,
                 /*swizzle_l2=*/true, -1, -1, -1, -1, -1, -1, write_out_slots,
-                scratch.tok_slot_map, reduced_bf16_out, K, out_did_stripe_reduce
+                scratch.tok_slot_map, reduced_bf16_out, K, out_did_stripe_reduce,
+                shape.n_experts
             );
         } else if (prefill_moe_one_term) {
             kernels::launch_moe_nvfp4_tc_prefill_to_bf16<false>(

@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <cstdlib>
@@ -334,11 +335,14 @@ __global__ void quant_bf16_to_nvfp4_vec2_kernel(
 // ============================================================================
 // Parallel 256-Thread Grouped Tile Builder (BM = 64 rows/tile, < 2 us!)
 // ============================================================================
+#ifndef OPTC_MOE_TC_TILE_DEFINED
+#define OPTC_MOE_TC_TILE_DEFINED
 struct MoeTcTile {
     int32_t u;
     int32_t m_start;
     int32_t m_count;
 };
+#endif
 
 __global__ void build_moe_tc_tiles_kernel(
     const int32_t* __restrict__ d_U_active,
@@ -5094,6 +5098,56 @@ inline void launch_moe_deterministic_reduce_stripe_bf16(
     }
 }
 
+// Track A Rank 3 (A1 Remainder): Cross-TU 3D TMA Grouped MoE Prefill hooks (independently gated!)
+using MoeTmaGu1tHookFn = bool (*)(
+    const uint32_t* X_q4_hi, const uint8_t* X_s1_hi,
+    const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
+    const uint64_t* Wu_q4, const uint8_t* Wu_s1, const float* Wu_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    uint32_t* M_q4_hi, uint8_t* M_s1_hi,
+    int max_tiles, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2);
+
+using MoeTmaDown1tHookFn = bool (*)(
+    const uint32_t* M_q4_hi, const uint8_t* M_s1_hi,
+    const uint64_t* Wd_q4, const uint8_t* Wd_s1, const float* Wd_s2,
+    const int32_t* active_exp, const int32_t* tok_offsets, const int32_t* tok_ids,
+    const float* tok_weights,
+    const MoeTcTile* tiles, const int32_t* d_n_tiles,
+    __nv_bfloat16* Y_moe_bf16,
+    int max_tiles, int M_total, int E, int H, int I,
+    cudaStream_t stream, bool swizzle_l2, bool write_out_slots, int h_beg, int out_stride);
+
+inline std::atomic<MoeTmaGu1tHookFn>& moe_nvfp4_tma_gu_1t_hook() {
+    static std::atomic<MoeTmaGu1tHookFn> fn{nullptr};
+    return fn;
+}
+
+inline std::atomic<MoeTmaDown1tHookFn>& moe_nvfp4_tma_down_1t_hook() {
+    static std::atomic<MoeTmaDown1tHookFn> fn{nullptr};
+    return fn;
+}
+
+inline bool optc_moe_tma_gu_1t() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MOE_TMA_GU_1T");
+        if (!v || !*v) return true;
+        return !(v[0] == '0' && v[1] == '\0') &&
+               !(v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
+    }();
+    return enabled;
+}
+
+inline bool optc_moe_tma_down_1t() {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_MOE_TMA_DOWN_1T");
+        if (!v || !*v) return false; // Default OFF: at I=512 (n_k128=4), 2-CTA/SM M3 beats 1-CTA/SM 3D TMA at 64K (-27.5ms); opt-in for I>=1024!
+        return (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+    }();
+    return enabled;
+}
+
 inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const __nv_bfloat16* X,
     const uint64_t* Wg_q4, const uint8_t* Wg_s1, const float* Wg_s2,
@@ -5117,7 +5171,8 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const int32_t* tok_slot_map_reduce = nullptr,
     __nv_bfloat16* Y_reduced_bf16 = nullptr,
     int K_reduce = 8,
-    bool* out_did_stripe_reduce = nullptr
+    bool* out_did_stripe_reduce = nullptr,
+    int n_experts = 0
 ) {
     if (out_did_stripe_reduce != nullptr) *out_did_stripe_reduce = false;
     const int env_h_stripe = optc_moe_det_h_stripe();
@@ -5131,6 +5186,17 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
     const int max_tiles = U_grid + (M_total + 127) / 128;
 
     auto run_down = [&](bool use_down_l1, bool use_down_m3, bool use_down_h2, int h_beg, int out_stride) {
+        if (n_experts > 0 && down_l1_override < 0 && down_m3_override < 0 && optc_moe_tma_down_1t()) {
+            const auto down_hook = moe_nvfp4_tma_down_1t_hook().load(std::memory_order_acquire);
+            if (down_hook != nullptr && down_hook(
+                    ws.m_q4_hi, ws.m_s1_hi,
+                    Wd_q4, Wd_s1, Wd_s2,
+                    active_exp, tok_offsets, tok_ids, tok_weights,
+                    ws.tiles, ws.d_n_tiles, Y_moe_bf16,
+                    max_tiles, M_total, n_experts, H, I, stream, swizzle_l2, write_out_slots, h_beg, out_stride)) {
+                return;
+            }
+        }
         if (use_down_l1) {
             launch_moe_nvfp4_tc_down_bm128_1t_l1(
                 ws.m_q4_hi, ws.m_s1_hi,
@@ -5170,7 +5236,20 @@ inline void launch_moe_nvfp4_tc_prefill_to_bf16_bm128_1t(
             ? (gu_y2_override != 0)
             : ((gu_l1_override < 0) && optc_moe_gu_prefill_y2());
         const bool use_gu_l1 = (gu_l1_override >= 0) ? (gu_l1_override != 0) : optc_moe_prefill_gu_l1();
-        if (use_gu_y2) {
+        bool launched_gu_tma = false;
+        if (n_experts > 0 && gu_l1_override < 0 && gu_y2_override < 0 && optc_moe_tma_gu_1t()) {
+            const auto gu_hook = moe_nvfp4_tma_gu_1t_hook().load(std::memory_order_acquire);
+            if (gu_hook != nullptr) {
+                launched_gu_tma = gu_hook(
+                    ws.x_q4_hi, ws.x_s1_hi,
+                    Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
+                    active_exp, tok_offsets, tok_ids, ws.tiles, ws.d_n_tiles,
+                    ws.m_q4_hi, ws.m_s1_hi, max_tiles, n_experts, H, I, stream, swizzle_l2);
+            }
+        }
+        if (launched_gu_tma) {
+            // Track A A1 3D TMA Hybrid Warp-Specialized MOE_GU+SwiGLU completed.
+        } else if (use_gu_y2) {
             launch_moe_nvfp4_tc_gu_swiglu_bm128_bn128_1t_y2(
                 ws.x_q4_hi, ws.x_s1_hi,
                 Wg_q4, Wg_s1, Wg_s2, Wu_q4, Wu_s1, Wu_s2,
