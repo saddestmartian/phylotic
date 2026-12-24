@@ -908,6 +908,12 @@ LoopAdapterSummary EngineProxy::loop_adapter_summary() const {
         s.weight_vram_bytes = static_cast<double>(raw->loop_adapter->weight_vram_bytes());
         s.scratch_vram_bytes = static_cast<double>(raw->loop_adapter->scratch_vram_bytes());
         s.resolved_dir = raw->loop_adapter->resolved_dir();
+        s.gate_enabled = raw->loop_gate_enabled();
+        const auto gcfg = raw->loop_gate_config();
+        s.gate_policy = loop_gate_policy_name(gcfg.policy);
+        s.gate_mode   = loop_gate_mode_name(gcfg.mode);
+        s.gate_tau    = gcfg.tau;
+        s.gate_target = gcfg.target_rate;
     }
     return s;
 }
@@ -915,6 +921,32 @@ LoopAdapterSummary EngineProxy::loop_adapter_summary() const {
 bool EngineProxy::has_causal_ema_router() const noexcept { return raw->has_causal_ema_router(); }
 bool EngineProxy::loop_enabled() const noexcept { return raw->loop_enabled(); }
 void EngineProxy::load_loop_adapter(const std::string& loop_dir, int depth) { raw->load_loop_adapter(loop_dir, depth); }
+void EngineProxy::set_loop_gate_config(const std::string& policy, const std::string& mode, float tau, float target_rate) {
+    LoopGateConfig gcfg{};
+    gcfg.policy      = parse_loop_gate_policy(policy);
+    gcfg.mode        = parse_loop_gate_mode(mode);
+    gcfg.tau         = tau;
+    gcfg.target_rate = target_rate;
+    raw->set_loop_gate_config(gcfg);
+}
+bool EngineProxy::loop_gate_enabled() const noexcept { return raw->loop_gate_enabled(); }
+LoopGateStatsProxy EngineProxy::loop_gate_stats() const {
+    const auto st = raw->loop_gate_stats();
+    LoopGateStatsProxy out{};
+    out.total_tokens     = st.total_tokens;
+    out.pass2_tokens     = st.pass2_tokens;
+    out.batch_fast_skips = st.batch_fast_skips;
+    out.batch_calls      = st.batch_calls;
+    out.current_tau      = st.current_tau;
+    return out;
+}
+void EngineProxy::reset_loop_gate_stats() { raw->reset_loop_gate_stats(); }
+void EngineProxy::set_loop_gate_draft_p1_from_dists(
+    const float* probs_base, int stride_floats, int dist_k, int n_drafts, int T_verify, cudaStream_t st
+) {
+    raw->set_loop_gate_draft_p1_from_dists(probs_base, stride_floats, dist_k, n_drafts, T_verify, st);
+}
+void EngineProxy::clear_loop_gate_draft_p1(int T, cudaStream_t st) { raw->clear_loop_gate_draft_p1(T, st); }
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
 bool EngineProxy::cold_kv_blocks_graph() const noexcept { return raw->cold_kv_blocks_graph(); }
 void EngineProxy::set_defect_kv_codebook(const std::string& path) { raw->set_defect_kv_codebook(path); }
@@ -1704,8 +1736,10 @@ cudaGraphExec_t build_dmtp_spec_while_graph(
         cudaGraphConditionalHandle if_draft_h = 0;
         if (cudaGraphConditionalHandleCreate(&while_h, root_g, 1u, cudaGraphCondAssignDefault) == cudaSuccess &&
             cudaGraphConditionalHandleCreate(&if_draft_h, root_g, 0u, cudaGraphCondAssignDefault) == cudaSuccess) {
-            const auto idx_handles = eng.create_qsa_idx_cond_handles(root_g, T_while);
+            const auto idx_handles  = eng.create_qsa_idx_cond_handles(root_g, T_while);
+            const auto loop_handles = eng.create_loop_gate_cond_handles(root_g, T_while);
             std::vector<OptcEngine::PendingQsaIdxIfCapture> pending_ifs;
+            std::vector<OptcEngine::PendingLoopGateIfCapture> pending_loop_ifs;
 
             cudaGraph_t cap_root = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, root_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
@@ -1749,11 +1783,18 @@ cudaGraphExec_t build_dmtp_spec_while_graph(
             cudaGraph_t if_draft_body_g = nullptr;
             cudaGraph_t cap_body = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(eng.st_main, body_g, nullptr, nullptr, 0, cudaStreamCaptureModeGlobal));
+            if (eng.loop_gate_enabled() && k_dists_out != nullptr) {
+                eng.set_loop_gate_draft_p1_from_dists(
+                    &k_dists_out[0].probs[0],
+                    static_cast<int>(sizeof(dmtp::DmtpDraftDist) / sizeof(float)),
+                    dmtp::kDmtpSelectorTopK, T_while - 1, T_while, eng.st_main);
+            }
             eng.enqueue_forward_body(
                 T_while, false, true, false,
                 !greedy_use_tc_argmax, greedy_use_tc_argmax,
                 false, is_sampled, -2,
-                (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs);
+                (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
+                loop_handles.active ? &loop_handles : nullptr, &pending_loop_ifs);
             if (T_while == 8) {
                 if (is_sampled) {
                     dmtp_spec_while_verify_epilogue_kernel<8, true><<<1, 1, 0, eng.st_main>>>(
@@ -1804,6 +1845,8 @@ cudaGraphExec_t build_dmtp_spec_while_graph(
             OPTC_CK(cudaStreamWaitEvent(eng.st_main, eng.ev_commit_done, 0));
             OPTC_CK(cudaStreamEndCapture(eng.st_main, &cap_body));
 
+            eng.populate_pending_loop_gate_ifs(
+                pending_loop_ifs, (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs);
             eng.populate_pending_qsa_idx_ifs(pending_ifs);
             if (if_draft_body_g != nullptr) {
                 cudaGraph_t cap_if = nullptr;
