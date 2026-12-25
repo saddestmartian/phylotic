@@ -239,6 +239,8 @@ static void test_cockpit_and_http_routes() {
         CHECK(dash.find("/v1/admin/switch-model") != std::string::npos);
         CHECK(dash.find("/v1/admin/switch-status") != std::string::npos);
         CHECK(dash.find("/v1/telemetry/reset") != std::string::npos);
+        CHECK(dash.find("const API_BASE =") != std::string::npos);
+        CHECK(dash.find("fetch(apiUrl('/v1/telemetry'))") != std::string::npos);
         CHECK(dash.find("#080d1a") != std::string::npos);
         CHECK(dash.find("https://github.com/saddestmartian/phylotic") != std::string::npos);
         std::printf("[PASS] GET / dashboard HTML contains all Phase E cockpit controls & 1200x630 canvas card\n");
