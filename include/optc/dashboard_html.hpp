@@ -1047,9 +1047,11 @@ function drawSpark(hist, d) {
 function updateSpecRibbon(lt) {
   const fc = FAMILY_CLAIMS[currentModelFamily] || FAMILY_CLAIMS.qwen4;
   const draftLbl = fc.draftLabel || 'Drafter';
-  const dmtpR = Math.max(0, Number(lt?.dmtp_rounds || 0));
   const samR  = Math.max(0, Number(lt?.sam_rounds || 0));
   const t1R   = Math.max(0, Number(lt?.t1_tail_rounds || 0));
+  const rawDraft = Math.max(0, Number(lt?.dmtp_rounds || 0));
+  const totalSpec = Math.max(0, Number(lt?.spec_rounds || lt?.draft_rounds || 0));
+  const dmtpR = rawDraft > 0 ? rawDraft : Math.max(0, totalSpec - samR - t1R);
   const total = dmtpR + samR + t1R;
 
   if (total > 0) {

@@ -1637,7 +1637,7 @@ private:
         if (dec_tps > peak_decode_tps_) peak_decode_tps_ = dec_tps;
         if (dec_tps > 0.0) session_dec_tps_.push_back(dec_tps);
         if (uncached_n >= 64 && pp_tps > peak_prefill_tps_) peak_prefill_tps_ = pp_tps;
-        if (uncached_n > 0 && pp_tps > 0.0) session_pp_tps_.push_back(pp_tps);
+        if (uncached_n >= 64 && pp_tps > 0.0) session_pp_tps_.push_back(pp_tps);
         if (st.cache_n > 0 && st.prompt_tokens > 0) {
             const double pct = (std::min)(100.0,
                 100.0 * static_cast<double>(st.cache_n) / static_cast<double>(st.prompt_tokens));
@@ -1653,7 +1653,10 @@ private:
         rt.prompt_n = st.prompt_tokens;
         rt.cache_n = st.cache_n;
         rt.predicted_n = st.completion_tokens;
-        rt.dmtp_rounds = st.dmtp_rounds;
+        const int eff_draft_rounds = (st.dmtp_rounds > 0)
+            ? st.dmtp_rounds
+            : (std::max)(0, st.spec_rounds - st.sam_rounds - st.t1_tail_rounds);
+        rt.dmtp_rounds = eff_draft_rounds;
         rt.sam_rounds = st.sam_rounds;
         rt.t1_tail_rounds = st.t1_tail_rounds;
         rt.prompt_ms = st.prefill_ms;
@@ -1900,6 +1903,9 @@ private:
             ? (static_cast<double>(eff_emitted) / static_cast<double>(st.spec_rounds)) : 0.0;
         const double ms_per_rd = (st.spec_rounds > 0 && st.decode_ms > 0.0)
             ? (st.decode_ms / static_cast<double>(st.spec_rounds)) : 0.0;
+        const int eff_draft_rounds = (st.dmtp_rounds > 0)
+            ? st.dmtp_rounds
+            : (std::max)(0, st.spec_rounds - st.sam_rounds - st.t1_tail_rounds);
         char buf[768];
         std::snprintf(buf, sizeof(buf),
             "{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_second\":%.2f,\"cache_n\":%d,"
@@ -1911,7 +1917,7 @@ private:
             st.completion_tokens, st.decode_ms, st.decode_ms, pred_tps,
             ms_per_rd, st.spec_drafted, st.spec_accepted, st.spec_rounds,
             st.spec_rounds, st.spec_accepted, emit_per_rd,
-            st.dmtp_rounds, st.sam_rounds, st.t1_tail_rounds);
+            eff_draft_rounds, st.sam_rounds, st.t1_tail_rounds);
         return std::string(buf);
     }
 
