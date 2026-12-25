@@ -554,6 +554,14 @@ static constexpr const char* kPhyloticDashboardHtmlPart1 = R"PHYLOTIC_P1(<body>
 
 static constexpr const char* kPhyloticDashboardHtmlPart2 = R"PHYLOTIC_P2(<script>
 const $ = id => document.getElementById(id);
+// Support both direct root serving (http://host:port/ or /dashboard) and
+// subpath reverse proxies such as llama-swap (/upstream/<lane>/).
+const API_BASE = (() => {
+  let p = (window.location.pathname || '/').replace(/\/dashboard\/?$/, '/');
+  if (!p.endsWith('/')) p += '/';
+  return p;
+})();
+const apiUrl = path => API_BASE + String(path).replace(/^\/+/, '');
 let busy = false;
 let switchingModel = false;
 let benchRunning = false;
@@ -1077,7 +1085,7 @@ function updateSpecRibbon(lt) {
 static constexpr const char* kPhyloticDashboardHtmlPart3 = R"PHYLOTIC_P3(
 async function loadModelCatalog() {
   try {
-    const r = await fetch('/v1/models/catalog');
+    const r = await fetch(apiUrl('/v1/models/catalog'));
     if (!r.ok) return;
     const data = await r.json();
     catalogModels = data.models || [];
@@ -1133,7 +1141,7 @@ async function triggerModelSwitch() {
   try {
     const reqBody = { catalog_key: chosen };
     if (kvOv) reqBody.kv_mode = kvOv;
-    const resp = await fetch('/v1/admin/switch-model', {
+    const resp = await fetch(apiUrl('/v1/admin/switch-model'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(reqBody)
@@ -1144,7 +1152,7 @@ async function triggerModelSwitch() {
     }
     while (true) {
       await new Promise(res => setTimeout(res, 150));
-      const sr = await fetch('/v1/admin/switch-status');
+      const sr = await fetch(apiUrl('/v1/admin/switch-status'));
       if (!sr.ok) continue;
       const st = await sr.json();
       const prog = Math.max(0, Math.min(100, Number(st.progress || 0)));
@@ -1179,7 +1187,7 @@ async function triggerModelSwitch() {
 async function resetTelemetryMetrics() {
   if (switchingModel || benchRunning) return;
   try {
-    await fetch('/v1/telemetry/reset', { method: 'POST' });
+    await fetch(apiUrl('/v1/telemetry/reset'), { method: 'POST' });
   } catch (_) {}
   invalidateVerifiedBench();
   $('kTps').textContent = '0.0';
@@ -1201,7 +1209,7 @@ async function resetTelemetryMetrics() {
 
 async function pollTelemetry() {
   try {
-    const r = await fetch('/v1/telemetry');
+    const r = await fetch(apiUrl('/v1/telemetry'));
     if (!r.ok) return;
     const d = await r.json();
     lastTelemetry = d;
@@ -1360,7 +1368,7 @@ async function pollTelemetry() {
 }
 
 async function postChatJson(prompt, opts = {}) {
-  const resp = await fetch('/v1/chat/completions', {
+  const resp = await fetch(apiUrl('/v1/chat/completions'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1764,7 +1772,7 @@ async function runPrompt(temp = 0.0) {
   box.textContent = '';
   try {
     const maxTok = activePreset === 'sam' ? 768 : 384;
-    const resp = await fetch('/v1/chat/completions', {
+    const resp = await fetch(apiUrl('/v1/chat/completions'), {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
