@@ -1003,7 +1003,13 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             cfg.loop_depth = (std::max)(1, (std::min)(3, std::atoi(argv[++i])));
             cfg.loop_depth_explicit = true;
         }
-        else if (std::strcmp(argv[i], "--loop-gate") == 0 && i + 1 < argc) cfg.loop_gate = ascii_lower_str(argv[++i]);
+        else if (std::strcmp(argv[i], "--loop-gate") == 0) {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.loop_gate = ascii_lower_str(argv[++i]);
+            } else {
+                cfg.loop_gate = "dynamic";
+            }
+        }
         else if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) cfg.loop_gate_mode = ascii_lower_str(argv[++i]);
         else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));

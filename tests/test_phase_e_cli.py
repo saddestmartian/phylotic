@@ -135,7 +135,7 @@ class TestPhaseECliPresets(unittest.TestCase):
             (q4_dir / "qwen4-35b-a3b-mdd-dmtp-b16-v1prefix.jane").write_bytes(b"JANE")
             (q4_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
 
-            a_2m = ap.parse_args(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--max-slots", "64", "--vocab-block", "--dry-run"])
+            a_2m = ap.parse_args(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--max-slots", "64", "--vocab-block", "--loop-gate", "--dry-run"])
             cmd_2m, _, tier_2m = cli.build_run_command(a_2m, Path("phylotic-server"))
             self.assertEqual(tier_2m, "2m")
             self.assertIn("--defect-kv", cmd_2m)
@@ -143,6 +143,8 @@ class TestPhaseECliPresets(unittest.TestCase):
             self.assertIn("--max-slots", cmd_2m)
             self.assertIn("64", cmd_2m)
             self.assertIn("--vocab-block", cmd_2m)
+            lg_idx = cmd_2m.index("--loop-gate")
+            self.assertEqual(cmd_2m[lg_idx + 1], "dynamic")
 
             a_m1m = ap.parse_args(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--preset", "1m", "--kv-cache-dir", str(root), "--dry-run"])
             cmd_m1m, _, _ = cli.build_run_command(a_m1m, Path("phylotic-server"))

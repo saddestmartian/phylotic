@@ -459,8 +459,9 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         cmd += ["--loop-depth", str(loop_depth)]
     if args.loop_dir:
         cmd += ["--loop-dir", args.loop_dir]
-    if getattr(args, "loop_gate", False):
-        cmd += ["--loop-gate"]
+    lg_val = getattr(args, "loop_gate", "")
+    if lg_val:
+        cmd += ["--loop-gate", "dynamic" if lg_val is True else str(lg_val)]
 
     if getattr(args, "max_slots", 0):
         cmd += ["--max-slots", str(args.max_slots)]
@@ -781,7 +782,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--port", type=int, default=8099)
     p_run.add_argument("--loop", "--loop-depth", dest="loop_depth", type=int, choices=[0, 1, 2, 3], default=1, help="Forward passes: 1 (default single-pass; 0 alias), 2/3 w/ --loop-dir")
     p_run.add_argument("--loop-dir", default="", help="Optional path to LoopAdapter checkpoint directory (required for --loop-depth 2 or 3)")
-    p_run.add_argument("--loop-gate", action="store_true", help="Enable dynamic per-token Loop-2 entropy/routing gate (B5)")
+    p_run.add_argument("--loop-gate", nargs="?", const="dynamic", default="", choices=["off", "dynamic", "auto", "on"], help="Enable dynamic per-token Loop-2 entropy/routing gate (B5; bare flag defaults to dynamic)")
     p_run.add_argument("--kv-mode", choices=["bf16", "k8v8", "k4v4", "defect", "nvfp4"], default="", help="Explicit KV storage mode override")
     p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV (Qwen4 K8V8)")
     p_run.add_argument("--vocab-block", action="store_true", help="Enable lossless vocab-block-v1 embed_tokens compression")
