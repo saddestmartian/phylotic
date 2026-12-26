@@ -476,7 +476,7 @@ __device__ __forceinline__ void gpu_top_logprobs_body(
 
 } // namespace detail
 
-__global__ void __launch_bounds__(256, 4)
+static __global__ void __launch_bounds__(256, 4)
 gpu_top_logprobs_kernel(
     const float* __restrict__ d_logits,
     const int32_t* __restrict__ d_row_indices,
@@ -493,7 +493,7 @@ gpu_top_logprobs_kernel(
         n_rows, vocab_size, row_stride, uniform_top_k);
 }
 
-__global__ void __launch_bounds__(256, 4)
+static __global__ void __launch_bounds__(256, 4)
 gpu_top_logprobs_fp16_kernel(
     const __half* __restrict__ d_logits,
     const int32_t* __restrict__ d_row_indices,
