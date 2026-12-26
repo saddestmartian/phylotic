@@ -756,6 +756,7 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)
         phylotic_add_cuda_test(test_paged_kv_pool tests/test_paged_kv_pool.cu inner core)
         phylotic_add_cuda_test(test_track_d_deepselect_v2 tests/test_track_d_deepselect_v2.cu inner core)
+        phylotic_add_cuda_test(test_d5_gpu_top_logprobs tests/test_d5_gpu_top_logprobs.cu inner core)
     endif()
 
     # =========================================================================
