@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -164,8 +165,28 @@ public:
     int32_t* d_ds_miss_blk     = nullptr; // [hot_cap]
     int32_t* d_ds_raw_miss_idx = nullptr; // [ds_raw_miss_cap]
     int32_t* d_ds_raw_miss_blk = nullptr; // [ds_raw_miss_cap]
-    int32_t* d_ds_xfer_counts  = nullptr; // [2]
+    int32_t* d_ds_xfer_counts  = nullptr; // [3]
     int      ds_raw_miss_cap   = 0;
+
+    // Track D3b (A7-v2): DeepSelect v2 + StrideKV multi-request async prefetch state
+    bool     v2_enabled      = false;
+    int      v2_kv_blk_bytes = 2048;
+    int      v2_sc_floats    = 8;
+    int      v2_blk_shift    = 0;
+    int      v2_tok_shift    = 2;
+    int      v2_page_shift   = 7;
+    int      v2_max_bs       = 1;
+    int      v2_max_topk     = 512;
+    int      v2_io_depth     = 256;
+    int      v2_stride_s     = 1;
+    float*   d_v2_price          = nullptr; // [n_qsa] per-layer adaptive residency price[q]
+    float*   d_v2_delta          = nullptr; // [v2_max_bs] scratch per-request residency bonus delta
+    int32_t* d_v2_req_bases      = nullptr; // [v2_max_bs] per-request base offset in d_blk_to_slot
+    int32_t* d_v2_prev_hot_slots = nullptr; // [n_qsa * v2_max_bs * v2_max_topk] StrideKV persistent slots
+    int32_t* d_v2_step_idx       = nullptr; // [1] device step counter for CUDA-Graphed StrideKV
+    cudaStream_t st_io_          = nullptr; // dedicated non-blocking async UVA IO stream
+    std::vector<cudaEvent_t> ev_reqs_ready_;
+    std::vector<cudaEvent_t> ev_io_done_;
 
     // Strict H2D host-buffer completion events (prevents CPU from clobbering pinned host staging while async H2D is in flight!)
     cudaEvent_t ev_stage_h2d = nullptr;
@@ -433,6 +454,106 @@ public:
         start_workers();
     }
 
+    // Track D3b (A7-v2): Initialize multi-request DeepSelect v2 + StrideKV store with parameterized codec
+    void init_v2(
+        int n_sparse_layers,
+        kernels::deepselect::ColdKvCodecSpec codec,
+        int total_logical_blocks,
+        int hot_blocks_per_layer,
+        int max_bs = 1,
+        int max_topk = 512,
+        int io_depth = 256,
+        int stride_s = 1
+    ) {
+        destroy();
+        if (n_sparse_layers <= 0 || total_logical_blocks <= 0 || codec.Hkv <= 0 || codec.kv_blk_bytes <= 0) {
+            throw std::invalid_argument("ColdKvStore::init_v2: invalid geometry parameters");
+        }
+        const int page_blks = 1 << codec.page_shift;
+        n_qsa           = n_sparse_layers;
+        Hkv             = codec.Hkv;
+        max_blocks      = total_logical_blocks;
+        hot_cap         = std::max(page_blks, ((hot_blocks_per_layer + page_blks - 1) / page_blks) * page_blks);
+        stage_cap       = std::min(hot_cap, 16384);
+        io_max_T        = std::max(64, max_bs);
+        blk_kv_bytes    = static_cast<size_t>(Hkv) * static_cast<size_t>(codec.kv_blk_bytes);
+        blk_sc_floats   = static_cast<size_t>(Hkv) * static_cast<size_t>(codec.sc_floats);
+        graphed_mode    = true;
+        v2_enabled      = true;
+        v2_kv_blk_bytes = codec.kv_blk_bytes;
+        v2_sc_floats    = codec.sc_floats;
+        v2_blk_shift    = codec.blk_shift;
+        v2_tok_shift    = codec.tok_shift;
+        v2_page_shift   = codec.page_shift;
+        v2_max_bs       = std::max(1, std::min(max_bs, kernels::deepselect::kMaxBatchV2));
+        v2_max_topk     = std::max(1, max_topk);
+        v2_io_depth     = std::max(2, io_depth);
+        v2_stride_s     = std::max(1, stride_s);
+
+        layers.resize(n_qsa);
+        for (int qi = 0; qi < n_qsa; ++qi) {
+            auto& ls = layers[qi];
+            if (cudaHostAlloc(&ls.h_kv, static_cast<size_t>(max_blocks) * blk_kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&ls.d_host_kv_uva, ls.h_kv, 0) != cudaSuccess) {
+                destroy();
+                throw std::runtime_error("ColdKvStore::init_v2: cudaHostAllocMapped failed for KV slab");
+            }
+            if (blk_sc_floats > 0) {
+                if (cudaHostAlloc(&ls.h_sc, static_cast<size_t>(max_blocks) * blk_sc_floats * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&ls.d_host_sc_uva, ls.h_sc, 0) != cudaSuccess) {
+                    destroy();
+                    throw std::runtime_error("ColdKvStore::init_v2: cudaHostAllocMapped failed for scale slab");
+                }
+            }
+            if (cudaMalloc(&ls.d_blk_to_slot,  static_cast<size_t>(max_blocks) * sizeof(int32_t)) != cudaSuccess ||
+                cudaMalloc(&ls.d_slot_to_blk,  static_cast<size_t>(hot_cap) * sizeof(int32_t))    != cudaSuccess ||
+                cudaMalloc(&ls.d_slot_dirty,   static_cast<size_t>(hot_cap) * sizeof(uint8_t))    != cudaSuccess ||
+                cudaMalloc(&ls.d_slot_ref,     static_cast<size_t>(hot_cap) * sizeof(uint8_t))    != cudaSuccess ||
+                cudaMalloc(&ls.d_slot_pin_gen, static_cast<size_t>(hot_cap) * sizeof(uint32_t))   != cudaSuccess ||
+                cudaMalloc(&ls.d_clock_hand,   sizeof(int32_t))                                   != cudaSuccess ||
+                cudaMalloc(&ls.d_cur_pin_gen,  sizeof(uint32_t))                                  != cudaSuccess) {
+                destroy();
+                throw std::runtime_error("ColdKvStore::init_v2: cudaMalloc failed for layer directory");
+            }
+            ls.host_pinned_uva = true;
+        }
+
+        ds_raw_miss_cap = std::max(hot_cap, v2_max_bs * v2_max_topk);
+        const size_t prev_slots_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(v2_max_bs) * static_cast<size_t>(v2_max_topk);
+        const bool ok =
+            cudaMalloc(&d_ds_evict_slot,      static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+            cudaMalloc(&d_ds_evict_blk,       static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+            cudaMalloc(&d_ds_miss_slot,       static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+            cudaMalloc(&d_ds_miss_blk,        static_cast<size_t>(hot_cap) * sizeof(int32_t))         == cudaSuccess &&
+            cudaMalloc(&d_ds_raw_miss_idx,    static_cast<size_t>(ds_raw_miss_cap) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_ds_raw_miss_blk,    static_cast<size_t>(ds_raw_miss_cap) * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_ds_xfer_counts,     3 * sizeof(int32_t))                                    == cudaSuccess &&
+            cudaMalloc(&d_sparse_hot_slots,   static_cast<size_t>(v2_max_bs) * v2_max_topk * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc(&d_scatter_phys_blk,   static_cast<size_t>(io_max_T) * sizeof(int32_t))        == cudaSuccess &&
+            cudaMalloc(&d_v2_price,           static_cast<size_t>(n_qsa) * sizeof(float))             == cudaSuccess &&
+            cudaMalloc(&d_v2_delta,           static_cast<size_t>(v2_max_bs) * sizeof(float))         == cudaSuccess &&
+            cudaMalloc(&d_v2_req_bases,       static_cast<size_t>(v2_max_bs) * sizeof(int32_t))       == cudaSuccess &&
+            cudaMalloc(&d_v2_prev_hot_slots,  prev_slots_elems * sizeof(int32_t))                     == cudaSuccess &&
+            cudaMalloc(&d_v2_step_idx,        sizeof(int32_t))                                        == cudaSuccess &&
+            cudaMemset(d_v2_req_bases, 0,     static_cast<size_t>(v2_max_bs) * sizeof(int32_t))       == cudaSuccess &&
+            cudaMemset(d_v2_prev_hot_slots, 0, prev_slots_elems * sizeof(int32_t))                    == cudaSuccess &&
+            cudaStreamCreateWithFlags(&st_io_, cudaStreamNonBlocking)                                 == cudaSuccess;
+        if (!ok) {
+            destroy();
+            throw std::runtime_error("ColdKvStore::init_v2: cudaMalloc/stream creation failed for v2 state");
+        }
+        ev_reqs_ready_.assign(n_qsa, nullptr);
+        ev_io_done_.assign(n_qsa, nullptr);
+        for (int qi = 0; qi < n_qsa; ++qi) {
+            if (cudaEventCreateWithFlags(&ev_reqs_ready_[qi], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_io_done_[qi],    cudaEventDisableTiming) != cudaSuccess) {
+                destroy();
+                throw std::runtime_error("ColdKvStore::init_v2: cudaEventCreateWithFlags failed");
+            }
+        }
+        reset();
+    }
+
     static void reset_layer_lru(LayerState& ls) {
         const int cap = static_cast<int>(ls.slot_to_blk.size());
         std::fill(ls.blk_to_slot.begin(), ls.blk_to_slot.end(), -1);
@@ -460,11 +581,42 @@ public:
         };
     }
 
+    kernels::deepselect::DeepSelectV2LayerDesc make_ds_v2_desc(int qi, uint8_t* d_hot_kv, float* d_hot_sc) const noexcept {
+        const auto& ls = layers[qi];
+        int32_t* prev_layer_slots = (d_v2_prev_hot_slots != nullptr)
+            ? (d_v2_prev_hot_slots + static_cast<size_t>(qi) * static_cast<size_t>(v2_max_bs) * static_cast<size_t>(v2_max_topk))
+            : nullptr;
+        return kernels::deepselect::DeepSelectV2LayerDesc{
+            d_hot_kv, d_hot_sc, ls.d_host_kv_uva, ls.d_host_sc_uva,
+            ls.d_blk_to_slot, ls.d_slot_to_blk, ls.d_slot_dirty, ls.d_slot_ref,
+            ls.d_slot_pin_gen, ls.d_clock_hand, ls.d_cur_pin_gen,
+            d_ds_evict_slot, d_ds_evict_blk, d_ds_miss_slot, d_ds_miss_blk,
+            d_ds_raw_miss_idx, d_ds_raw_miss_blk, d_ds_xfer_counts,
+            d_v2_req_bases, d_v2_price, prev_layer_slots, d_v2_step_idx,
+            max_blocks, hot_cap, Hkv, ds_raw_miss_cap,
+            v2_kv_blk_bytes, v2_sc_floats, v2_blk_shift, v2_tok_shift, v2_page_shift,
+            qi, v2_io_depth, v2_stride_s
+        };
+    }
+
+    cudaStream_t io_stream() const noexcept { return st_io_; }
+    cudaEvent_t  reqs_ready_event(int qi) const noexcept {
+        return (qi >= 0 && qi < static_cast<int>(ev_reqs_ready_.size())) ? ev_reqs_ready_[qi] : nullptr;
+    }
+    cudaEvent_t  io_done_event(int qi) const noexcept {
+        return (qi >= 0 && qi < static_cast<int>(ev_io_done_.size())) ? ev_io_done_[qi] : nullptr;
+    }
+
     void reset() {
         for (int qi = 0; qi < static_cast<int>(layers.size()); ++qi) {
-            reset_layer_lru(layers[qi]);
+            if (!layers[qi].slot_to_blk.empty()) reset_layer_lru(layers[qi]);
             if (graphed_mode && layers[qi].d_blk_to_slot != nullptr) {
-                kernels::deepselect::launch_deepselect_reset(make_ds_desc(qi, nullptr, nullptr), nullptr);
+                if (v2_enabled) {
+                    kernels::deepselect::launch_deepselect_v2_reset(
+                        make_ds_v2_desc(qi, nullptr, nullptr), nullptr, qi == 0);
+                } else {
+                    kernels::deepselect::launch_deepselect_reset(make_ds_desc(qi, nullptr, nullptr), nullptr);
+                }
             }
         }
         if (graphed_mode) cudaDeviceSynchronize();
@@ -521,6 +673,17 @@ public:
         if (ev_stage_h2d)      { cudaEventDestroy(ev_stage_h2d);  ev_stage_h2d = nullptr; }
         if (ev_phys_h2d)       { cudaEventDestroy(ev_phys_h2d);   ev_phys_h2d = nullptr; }
         if (ev_scat_h2d)       { cudaEventDestroy(ev_scat_h2d);   ev_scat_h2d = nullptr; }
+        if (d_v2_price)          { cudaFree(d_v2_price);          d_v2_price = nullptr; }
+        if (d_v2_delta)          { cudaFree(d_v2_delta);          d_v2_delta = nullptr; }
+        if (d_v2_req_bases)      { cudaFree(d_v2_req_bases);      d_v2_req_bases = nullptr; }
+        if (d_v2_prev_hot_slots) { cudaFree(d_v2_prev_hot_slots); d_v2_prev_hot_slots = nullptr; }
+        if (d_v2_step_idx)       { cudaFree(d_v2_step_idx);       d_v2_step_idx = nullptr; }
+        for (auto& ev : ev_reqs_ready_) { if (ev) cudaEventDestroy(ev); }
+        ev_reqs_ready_.clear();
+        for (auto& ev : ev_io_done_)    { if (ev) cudaEventDestroy(ev); }
+        ev_io_done_.clear();
+        if (st_io_) { cudaStreamDestroy(st_io_); st_io_ = nullptr; }
+        v2_enabled = false;
     }
 
     static inline void touch_mru(LayerState& ls, int32_t slot) {
@@ -653,6 +816,49 @@ public:
         const auto desc = make_ds_desc(qi, d_hot_kv, d_hot_sc);
         kernels::deepselect::launch_deepselect_resolve_attention(
             desc, d_pos_ids, d_sparse_blocks, d_sparse_hot_slots, T, B_budget, st);
+    }
+
+    // Track D3b (A7-v2): Split async prefetch plan / IO / wait helpers (100% CUDA-Graph safe!)
+    void prefetch_plan_v2_gpu(
+        int qi, const int32_t* d_selected_ids, const int32_t* d_row_valid_k,
+        const int32_t* d_req_bases, int32_t* d_hot_slots,
+        int bs, int topk, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st_prod,
+        int stride_s_override = -1, const int32_t* d_step_idx_override = nullptr, int step_idx = 0,
+        bool run_update_price = true
+    ) {
+        if (bs <= 0 || topk <= 0) return;
+        if (bs > v2_max_bs || topk > v2_max_topk) {
+            throw std::invalid_argument("ColdKvStore::prefetch_plan_v2_gpu: bs/topk exceeds v2 capacity");
+        }
+        const auto desc = make_ds_v2_desc(qi, d_hot_kv, d_hot_sc);
+        kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+            desc, d_selected_ids, d_row_valid_k, d_req_bases,
+            (d_hot_slots != nullptr) ? d_hot_slots : d_sparse_hot_slots,
+            bs, topk, st_prod, reqs_ready_event(qi),
+            stride_s_override, d_step_idx_override, step_idx, nullptr, run_update_price);
+    }
+
+    void launch_io_async_v2_gpu(int qi, uint8_t* d_hot_kv, float* d_hot_sc) {
+        const auto desc = make_ds_v2_desc(qi, d_hot_kv, d_hot_sc);
+        kernels::deepselect::launch_deepselect_v2_io_async(
+            desc, st_io_, reqs_ready_event(qi), io_done_event(qi));
+    }
+
+    void wait_io_v2_gpu(int qi, cudaStream_t st_cons) const {
+        kernels::deepselect::launch_deepselect_v2_wait_io(st_cons, io_done_event(qi));
+    }
+
+    void prepare_scatter_slots_v2_gpu(
+        int qi, const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+        int T, uint8_t* d_hot_kv, float* d_hot_sc, cudaStream_t st
+    ) {
+        if (T <= 0) return;
+        if (T > io_max_T) {
+            throw std::invalid_argument("ColdKvStore::prepare_scatter_slots_v2_gpu: T exceeds io_max_T");
+        }
+        const auto desc = make_ds_v2_desc(qi, d_hot_kv, d_hot_sc);
+        kernels::deepselect::launch_deepselect_v2_prepare_scatter(
+            desc, d_pos_ids, d_req_ids, d_req_bases, d_scatter_phys_blk, T, st);
     }
 
     // Step A (before QSA scatter): reserve hot slots for new tokens `pos_ids[0..T-1]` -> `d_scatter_phys_blk[0..T-1]`!
