@@ -30,6 +30,7 @@
 #include "fp8_e4m3_gemm.cuh"
 #include "hc_dec_u1.cuh"
 #include "tidar_dual_mode.cuh"
+#include "gpu_top_logprobs.cuh"
 #include "../../src/runners/qwen4_batch_launchers.hpp"
 
 #include <array>
@@ -4265,6 +4266,22 @@ public:
     bool     use_lmhead_s1_r2_t16       = true;  // OPTC_LMHEAD_S1_R2_T16: Wave S1 route T=6..16 through Wave R2 r2_tc_bk256 instead of legacy tc_batch_argmax (-83 us @ T>=9!)
     bool     use_lmhead_fused_topk256   = false; // OPTC_LMHEAD_FUSED_TOPK256: online 256-CTA Top-20 inside TC LMHead (rejected +0.09ms at T<=8)
     bool     use_lmhead_fused_topk680   = false; // OPTC_LMHEAD_FUSED_TOPK680: 680-CTA (170 SMs x 4) online Top-20 (-0.050ms @ T=16 vs TC+s20; opt-in, default 0 for T=8 smem8w & 256-blk server compat)
+    bool     suppress_fused_topk_logits_ = false; // Track D5: forces full FP32 rt.scratch.logits when req.logprobs == true
+
+    // Track D5: Lazy GPU Top-K Logprobs Scratch (0 B idle; allocated ONLY on first logprobs call!)
+    static constexpr int kGpuLogprobsMaxRows_ = 64;
+    GpuTokenLogprobPod* d_logprobs_out_              = nullptr;
+    int32_t*            d_logprobs_row_idx_          = nullptr;
+    int32_t*            d_logprobs_chosen_id_        = nullptr;
+    int32_t*            d_logprobs_top_k_            = nullptr;
+    int32_t*            d_logprobs_top_k_aux_        = nullptr;
+    GpuTokenLogprobPod* h_logprobs_out_pinned_       = nullptr;
+    int32_t*            h_logprobs_row_idx_pinned_   = nullptr;
+    int32_t*            h_logprobs_chosen_pinned_    = nullptr;
+    int32_t*            h_logprobs_top_k_pinned_     = nullptr;
+    int32_t*            h_logprobs_top_k_aux_pinned_ = nullptr;
+    float*              d_logprobs_raw_stash_        = nullptr; // Allocated ONLY if batch logprobs + active penalties coincide
+    int                 d_logprobs_raw_stash_rows_   = 0;
     bool     use_h64i8_turnstile_sk     = false; // OPTC_H64I8_TURNSTILE_SK: H64-INT8 T=2..16 turnstile split-K (rejected +0.28ms)
     bool     use_qsa_fp16_idx_decode    = true;  // OPTC_QSA_FP16_IDX_DECODE: deep-context QSA FP16 Tensor-Core indexer + 2-pass FP16 TopK at T=2..64
     bool     use_short_prefill_y1       = true;  // OPTC_SHORT_PREFILL_Y1: Wave Y1c fast T=17..127 GDN v2 + dynamic QSA idx + HC turnstile + fast reset/snapshot
@@ -4658,6 +4675,7 @@ public:
         }
         free_decode_chain_graphs();
         free_batch_engine_scratch();
+        free_logprobs_scratch();
         d_io_packed_mapped = nullptr;
         if (h_io_packed) {
             cudaFreeHost(h_io_packed);
@@ -10414,9 +10432,9 @@ public:
                                && (T_lm >= 6) && (T_lm <= 16)
                                && (lm_head.qlo != nullptr) && (lm_head.H >= 256) && ((lm_head.H % 256) == 0);
         const bool use_lm_tc = can_use_lmhead_tc(T_lm, force_tc_lmhead);
-        const bool use_lm_fused_topk680 = !extract_dist && allow_fused_topk256 && use_lmhead_fused_topk680
+        const bool use_lm_fused_topk680 = !extract_dist && !suppress_fused_topk_logits_ && allow_fused_topk256 && use_lmhead_fused_topk680
                                        && use_lm_tc && (T_lm <= 16);
-        const bool use_lm_fused_topk256 = !extract_dist && allow_fused_topk256 && !use_lm_fused_topk680 && use_lmhead_fused_topk256
+        const bool use_lm_fused_topk256 = !extract_dist && !suppress_fused_topk_logits_ && allow_fused_topk256 && !use_lm_fused_topk680 && use_lmhead_fused_topk256
                                        && use_lm_tc && (T_lm <= 16);
         int32_t* out_tok_dst = (out_tok_override != nullptr) ? out_tok_override : select_out_tokens(T_lm);
 
@@ -14209,19 +14227,29 @@ public:
 
     // Zero-Replay Read-Only Speculative Verify: runs T tokens WITHOUT mutating gdn_S, gdn_conv, dPleConvState, ple_history, or cur_pos!
     // Must be followed by `commit_spec_state_prefix(1 + n_acc, T, tokens.data())`!
-    std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens) {
+    std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens, bool need_logits = false) {
         wait_pending_commit_on(st_main);
         const int T = static_cast<int>(tokens.size());
         check_token_bounds(T, "forward_tokens_spec_verify", spec_T_cap);
         PrefillTokPosGuard tok_pos_guard(this, T > 64);
         note_kv_high_water(cur_pos + T);
         ensure_fixed_origin_gdn();
+        struct SuppressFusedTopkGuard {
+            bool& flag;
+            bool prev;
+            SuppressFusedTopkGuard(bool& f, bool enable) noexcept : flag(f), prev(f) {
+                if (enable) flag = true;
+            }
+            ~SuppressFusedTopkGuard() noexcept { flag = prev; }
+        } fused_topk_guard(suppress_fused_topk_logits_, need_logits);
         auto git = spec_verify_graphs.find(T);
         const auto oit_z5 = (git != spec_verify_graphs.end()) ? spec_verify_graph_l0_overlap_ple.find(T) : spec_verify_graph_l0_overlap_ple.end();
         const bool graph_l0_overlap_ple = (oit_z5 != spec_verify_graph_l0_overlap_ple.end() && oit_z5->second);
         const bool packed_h2d = use_packed_h2d && !canonical_prefix_invariant && h_io_packed != nullptr && d_io_packed != nullptr && T <= 64;
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && can_use_z5_spec_l0_overlap_ple(T);
-        const bool use_graph = (!cold_kv_blocks_graph() && git != spec_verify_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
+        const bool fused_topk_conflict = need_logits && (use_lmhead_fused_topk256 || use_lmhead_fused_topk680)
+                                      && can_use_lmhead_tc(T) && (T <= 16);
+        const bool use_graph = (!fused_topk_conflict && !cold_kv_blocks_graph() && git != spec_verify_graphs.end() && (!graph_l0_overlap_ple || l0_overlap_valid));
         bool do_l0_overlap_ple = false;
         uint64_t l0_overlap_seq = 0ULL;
 
@@ -14279,7 +14307,7 @@ public:
             if (use_graph) upload_sample_params(/*apply_batch_pen=*/T > 1);
         }
 
-        const bool want_argmax_only = use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T)
+        const bool want_argmax_only = !need_logits && use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T)
                                    && !(sample_temperature > 0.0f && sample_top_k > 1);
         bool out_mapped = false;
         cudaGraphExec_t launch_exec = nullptr;
@@ -15658,7 +15686,8 @@ public:
     std::vector<int32_t> forward_tokens_spec_verify_tree(
         const TreeVerifyPlan& plan,
         bool force_eager = false,
-        std::vector<float>* out_logits = nullptr
+        std::vector<float>* out_logits = nullptr,
+        bool need_logits = false
     ) {
         wait_pending_commit_on(st_main);
         if (plan.size < 1 || plan.size > kTreeVerifyMaxNodes) {
@@ -15769,7 +15798,7 @@ public:
         }
 
         const bool want_argmax_only = use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T_run)
-                                   && (out_logits == nullptr)
+                                   && (out_logits == nullptr) && !need_logits
                                    && !(sample_temperature > 0.0f && sample_top_k > 1);
         const bool tree_sparse = (cur_pos > rt.shape.idx_budget);
         bool out_mapped = false;
@@ -19342,7 +19371,7 @@ public:
         return last_tok;
     }
 
-    std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens) {
+    std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens, bool need_logits = false) {
         wait_pending_commit_on(st_main);
         const int T = static_cast<int>(tokens.size());
         check_token_bounds(T, "forward_tokens_all_argmax", spec_T_cap);
@@ -19465,7 +19494,7 @@ public:
                 out_mapped = out_mapped_graph;
                 last_out_was_mapped = out_mapped;
             } else {
-                const bool want_argmax_only = use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T)
+                const bool want_argmax_only = !need_logits && use_w5b_lmhead_argmax_only && can_use_lmhead_tc(T)
                                            && !(sample_temperature > 0.0f && sample_top_k > 1);
                 enqueue_forward_body(T, false, false, false, false, /*argmax_only=*/want_argmax_only);
                 out_mapped = last_out_was_mapped;
@@ -20006,6 +20035,182 @@ public:
         return true;
     }
 
+    void free_logprobs_scratch() noexcept {
+        if (d_logprobs_out_)              { cudaFree(d_logprobs_out_);              d_logprobs_out_ = nullptr; }
+        if (d_logprobs_row_idx_)          { cudaFree(d_logprobs_row_idx_);          d_logprobs_row_idx_ = nullptr; }
+        if (d_logprobs_chosen_id_)        { cudaFree(d_logprobs_chosen_id_);        d_logprobs_chosen_id_ = nullptr; }
+        if (d_logprobs_top_k_)            { cudaFree(d_logprobs_top_k_);            d_logprobs_top_k_ = nullptr; }
+        if (d_logprobs_top_k_aux_)        { cudaFree(d_logprobs_top_k_aux_);        d_logprobs_top_k_aux_ = nullptr; }
+        if (h_logprobs_out_pinned_)       { cudaFreeHost(h_logprobs_out_pinned_);   h_logprobs_out_pinned_ = nullptr; }
+        if (h_logprobs_row_idx_pinned_)   { cudaFreeHost(h_logprobs_row_idx_pinned_); h_logprobs_row_idx_pinned_ = nullptr; }
+        if (h_logprobs_chosen_pinned_)    { cudaFreeHost(h_logprobs_chosen_pinned_); h_logprobs_chosen_pinned_ = nullptr; }
+        if (h_logprobs_top_k_pinned_)     { cudaFreeHost(h_logprobs_top_k_pinned_); h_logprobs_top_k_pinned_ = nullptr; }
+        if (h_logprobs_top_k_aux_pinned_) { cudaFreeHost(h_logprobs_top_k_aux_pinned_); h_logprobs_top_k_aux_pinned_ = nullptr; }
+        if (d_logprobs_raw_stash_)        { cudaFree(d_logprobs_raw_stash_);        d_logprobs_raw_stash_ = nullptr; d_logprobs_raw_stash_rows_ = 0; }
+    }
+
+    void ensure_logprobs_scratch() {
+        if (d_logprobs_out_ != nullptr) return;
+        constexpr size_t kMaxR = static_cast<size_t>(kGpuLogprobsMaxRows_);
+        try {
+            OPTC_CK(cudaMalloc(&d_logprobs_out_,       kMaxR * sizeof(GpuTokenLogprobPod)));
+            OPTC_CK(cudaMalloc(&d_logprobs_row_idx_,   kMaxR * sizeof(int32_t)));
+            OPTC_CK(cudaMalloc(&d_logprobs_chosen_id_, kMaxR * sizeof(int32_t)));
+            OPTC_CK(cudaMalloc(&d_logprobs_top_k_,     kMaxR * sizeof(int32_t)));
+            OPTC_CK(cudaMalloc(&d_logprobs_top_k_aux_, kMaxR * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(&h_logprobs_out_pinned_,       kMaxR * sizeof(GpuTokenLogprobPod), cudaHostAllocDefault));
+            OPTC_CK(cudaHostAlloc(&h_logprobs_row_idx_pinned_,   kMaxR * sizeof(int32_t), cudaHostAllocDefault));
+            OPTC_CK(cudaHostAlloc(&h_logprobs_chosen_pinned_,    kMaxR * sizeof(int32_t), cudaHostAllocDefault));
+            OPTC_CK(cudaHostAlloc(&h_logprobs_top_k_pinned_,     kMaxR * sizeof(int32_t), cudaHostAllocDefault));
+            OPTC_CK(cudaHostAlloc(&h_logprobs_top_k_aux_pinned_, kMaxR * sizeof(int32_t), cudaHostAllocDefault));
+        } catch (...) {
+            free_logprobs_scratch();
+            throw;
+        }
+    }
+
+    void ensure_logprobs_raw_stash(int need_rows) {
+        if (need_rows <= 0) return;
+        if (d_logprobs_raw_stash_ != nullptr && d_logprobs_raw_stash_rows_ >= need_rows) return;
+        if (d_logprobs_raw_stash_ != nullptr) {
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            cudaFree(d_logprobs_raw_stash_);
+            d_logprobs_raw_stash_      = nullptr;
+            d_logprobs_raw_stash_rows_ = 0;
+        }
+        const int alloc_rows = std::min(kGpuLogprobsMaxRows_, std::max(need_rows, 4));
+        const size_t bytes   = static_cast<size_t>(alloc_rows) * static_cast<size_t>(rt.shape.vocab_size) * sizeof(float);
+        OPTC_CK(cudaMalloc(&d_logprobs_raw_stash_, bytes));
+        d_logprobs_raw_stash_rows_ = alloc_rows;
+    }
+
+    // Track D5: On-GPU FP64 LSE Top-K Logprobs Extractor (`176 B/tok` D2H, 0 B idle!).
+    void extract_top_logprobs(
+        const int32_t* h_row_indices, // optional (nullptr => identity 0..n_rows-1)
+        const int32_t* h_chosen_ids,  // optional (nullptr => -1)
+        const int32_t* h_top_ks,      // optional (nullptr => uniform_top_k; < 0 skips row)
+        int n_rows,
+        int uniform_top_k,
+        GpuTokenLogprobPod* h_out,
+        const float* d_logits_override = nullptr,
+        const int32_t* d_chosen_ids_override = nullptr
+    ) {
+        if (n_rows <= 0 || h_out == nullptr) return;
+        if (n_rows > kGpuLogprobsMaxRows_) {
+            throw std::invalid_argument(
+                "OptcEngine::extract_top_logprobs: n_rows=" + std::to_string(n_rows) +
+                " exceeds max " + std::to_string(kGpuLogprobsMaxRows_));
+        }
+        const float* d_lg = (d_logits_override != nullptr) ? d_logits_override : rt.scratch.logits;
+        const int V = rt.shape.vocab_size;
+        if (d_lg == nullptr || V <= 0) {
+            for (int i = 0; i < n_rows; ++i) {
+                h_out[i]                = GpuTokenLogprobPod{};
+                h_out[i].chosen_id      = (h_chosen_ids != nullptr) ? h_chosen_ids[i] : -1;
+                h_out[i].chosen_logprob = -100.0f;
+                h_out[i].top_k          = 0;
+            }
+            return;
+        }
+        wait_pending_commit_on(st_main);
+        ensure_logprobs_scratch();
+
+        const int32_t* d_row_arg = nullptr;
+        if (h_row_indices != nullptr) {
+            std::memcpy(h_logprobs_row_idx_pinned_, h_row_indices, static_cast<size_t>(n_rows) * sizeof(int32_t));
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_row_idx_, h_logprobs_row_idx_pinned_,
+                                    static_cast<size_t>(n_rows) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            d_row_arg = d_logprobs_row_idx_;
+        }
+
+        const int32_t* d_chosen_arg = d_chosen_ids_override;
+        if (d_chosen_arg == nullptr && h_chosen_ids != nullptr) {
+            std::memcpy(h_logprobs_chosen_pinned_, h_chosen_ids, static_cast<size_t>(n_rows) * sizeof(int32_t));
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_chosen_id_, h_logprobs_chosen_pinned_,
+                                    static_cast<size_t>(n_rows) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            d_chosen_arg = d_logprobs_chosen_id_;
+        }
+
+        const int32_t* d_topk_arg = nullptr;
+        if (h_top_ks != nullptr) {
+            std::memcpy(h_logprobs_top_k_pinned_, h_top_ks, static_cast<size_t>(n_rows) * sizeof(int32_t));
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_top_k_, h_logprobs_top_k_pinned_,
+                                    static_cast<size_t>(n_rows) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            d_topk_arg = d_logprobs_top_k_;
+        }
+
+        kernels::launch_gpu_top_logprobs(
+            d_lg, d_row_arg, d_chosen_arg, d_topk_arg,
+            d_logprobs_out_, n_rows, V, static_cast<size_t>(V), uniform_top_k, st_main);
+        OPTC_CK(cudaMemcpyAsync(h_logprobs_out_pinned_, d_logprobs_out_,
+                                static_cast<size_t>(n_rows) * sizeof(GpuTokenLogprobPod),
+                                cudaMemcpyDeviceToHost, st_main));
+        OPTC_CK(cudaStreamSynchronize(st_main));
+        std::memcpy(h_out, h_logprobs_out_pinned_, static_cast<size_t>(n_rows) * sizeof(GpuTokenLogprobPod));
+    }
+
+    // Single-sync batched logprobs enqueue right after `launch_qwen4_batch_sample` (before stream sync).
+    // Uses `rt.scratch.out_tokens` directly on GPU and reads raw unmutated logits (`d_logprobs_raw_stash_`
+    // for rows with active sparse penalties, `rt.scratch.logits` for unpenalized rows).
+    void enqueue_batch_logprobs_extract_async(
+        int n_emit,
+        const int32_t* lp_top_ks,
+        int n_stash,
+        const int32_t* stash_slot_of_row
+    ) {
+        if (n_emit <= 0 || lp_top_ks == nullptr || rt.scratch.logits == nullptr) return;
+        ensure_logprobs_scratch();
+        const int V = rt.shape.vocab_size;
+
+        if (n_stash <= 0) {
+            std::memcpy(h_logprobs_top_k_pinned_, lp_top_ks, static_cast<size_t>(n_emit) * sizeof(int32_t));
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_top_k_, h_logprobs_top_k_pinned_,
+                                    static_cast<size_t>(n_emit) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            kernels::launch_gpu_top_logprobs(
+                rt.scratch.logits, nullptr, rt.scratch.out_tokens, d_logprobs_top_k_,
+                d_logprobs_out_, n_emit, V, static_cast<size_t>(V), 0, st_main);
+        } else {
+            bool any_unpen = false;
+            for (int e = 0; e < n_emit; ++e) {
+                const int sidx = (stash_slot_of_row != nullptr) ? stash_slot_of_row[e] : -1;
+                if (lp_top_ks[e] >= 0 && sidx >= 0) {
+                    h_logprobs_top_k_pinned_[e]     = -1;
+                    h_logprobs_top_k_aux_pinned_[e] = lp_top_ks[e];
+                    h_logprobs_row_idx_pinned_[e]   = sidx;
+                } else {
+                    h_logprobs_top_k_pinned_[e]     = lp_top_ks[e];
+                    h_logprobs_top_k_aux_pinned_[e] = -1;
+                    h_logprobs_row_idx_pinned_[e]   = -1;
+                    if (lp_top_ks[e] >= 0) any_unpen = true;
+                }
+            }
+            if (any_unpen) {
+                OPTC_CK(cudaMemcpyAsync(d_logprobs_top_k_, h_logprobs_top_k_pinned_,
+                                        static_cast<size_t>(n_emit) * sizeof(int32_t),
+                                        cudaMemcpyHostToDevice, st_main));
+                kernels::launch_gpu_top_logprobs(
+                    rt.scratch.logits, nullptr, rt.scratch.out_tokens, d_logprobs_top_k_,
+                    d_logprobs_out_, n_emit, V, static_cast<size_t>(V), 0, st_main);
+            }
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_top_k_aux_, h_logprobs_top_k_aux_pinned_,
+                                    static_cast<size_t>(n_emit) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            OPTC_CK(cudaMemcpyAsync(d_logprobs_row_idx_, h_logprobs_row_idx_pinned_,
+                                    static_cast<size_t>(n_emit) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main));
+            kernels::launch_gpu_top_logprobs(
+                d_logprobs_raw_stash_, d_logprobs_row_idx_, rt.scratch.out_tokens, d_logprobs_top_k_aux_,
+                d_logprobs_out_, n_emit, V, static_cast<size_t>(V), 0, st_main);
+        }
+        OPTC_CK(cudaMemcpyAsync(h_logprobs_out_pinned_, d_logprobs_out_,
+                                static_cast<size_t>(n_emit) * sizeof(GpuTokenLogprobPod),
+                                cudaMemcpyDeviceToHost, st_main));
+    }
+
     void free_batch_engine_scratch() noexcept {
         destroy_batch_graphs();
         free_batch_spec_scratch();
@@ -20125,6 +20330,8 @@ public:
         , const QsaIdxCondHandleArray* batch_stride_cond = nullptr
         , std::vector<PendingBatchStrideIf>* pending_batch_stride_ifs = nullptr
 #endif
+        , const int32_t* raw_stash_emit_rows = nullptr
+        , int n_raw_stash = 0
     ) {
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
@@ -20811,6 +21018,18 @@ public:
 
         const int32_t* d_emit_slots = is_decode ? d_batch_meta_->row_to_slot : d_batch_meta_->emit_slot_id;
         const int32_t* d_emit_pos   = is_decode ? d_batch_meta_->row_pos     : d_batch_meta_->emit_pos;
+        if (n_raw_stash > 0 && raw_stash_emit_rows != nullptr && d_logprobs_raw_stash_ != nullptr) {
+            const size_t row_bytes = static_cast<size_t>(lm_head.V) * sizeof(float);
+            for (int si = 0; si < n_raw_stash; ++si) {
+                const int e_row = raw_stash_emit_rows[si];
+                if (e_row >= 0 && e_row < n_emit) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_logprobs_raw_stash_ + static_cast<size_t>(si) * static_cast<size_t>(lm_head.V),
+                        rt.scratch.logits + static_cast<size_t>(e_row) * static_cast<size_t>(lm_head.V),
+                        row_bytes, cudaMemcpyDeviceToDevice, st_main));
+                }
+            }
+        }
         q4_batch::launch_qwen4_batch_apply_sparse_penalties(
             rt.scratch.logits, d_batch_sp_, d_emit_slots, penalties, n_emit, lm_head.V, st_main);
         q4_batch::launch_qwen4_batch_sample(
@@ -21108,7 +21327,9 @@ public:
         const q4_batch::Qwen4BatchStateSlabDesc& slab,
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
-        int32_t* out_tokens
+        int32_t* out_tokens,
+        const int32_t* lp_top_ks = nullptr,
+        GpuTokenLogprobPod* lp_out = nullptr
     ) {
         if (B <= 0 || B > q4_batch::kQwen4BatchMaxSlots) {
             throw std::invalid_argument("OptcEngine::run_batched_decode_step: invalid B=" + std::to_string(B));
@@ -21119,12 +21340,33 @@ public:
         sync_pending_prefill_ple_io();
         invalidate_inplace_prefix();
 
+        bool any_lp = false;
+        int n_raw_stash = 0;
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> raw_stash_emit_rows{};
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> stash_slot_of_row{};
+        stash_slot_of_row.fill(-1);
+        if (lp_top_ks != nullptr && lp_out != nullptr) {
+            for (int r = 0; r < B; ++r) {
+                if (lp_top_ks[r] >= 0) {
+                    any_lp = true;
+                    if (pen_use_pen != nullptr && pen_use_pen[r] != 0 &&
+                        sp_rows[r].temperature > 0.0f && sp_rows[r].top_k > 1) {
+                        stash_slot_of_row[static_cast<size_t>(r)] = n_raw_stash;
+                        raw_stash_emit_rows[static_cast<size_t>(n_raw_stash++)] = r;
+                    }
+                }
+            }
+            if (n_raw_stash > 0) {
+                ensure_logprobs_raw_stash(n_raw_stash);
+            }
+        }
+
         int bucket_idx = -1;
         for (int bi = 0; bi < q4_batch::kQwen4BatchNumBuckets; ++bi) {
             if (q4_batch::kQwen4BatchBuckets[bi] == B) { bucket_idx = bi; break; }
         }
         const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(q4_batch::kQwen4BatchGraphPenEntriesCap));
-        const bool use_graph = (bucket_idx >= 0) && !pen_will_overflow && !canonical_prefix_invariant
+        const bool use_graph = (bucket_idx >= 0) && (n_raw_stash == 0) && !pen_will_overflow && !canonical_prefix_invariant
                             && !optc_env_bool("OPTC_QWEN4_BATCH_NO_GRAPH", false);
         if (use_graph) {
             // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
@@ -21168,7 +21410,17 @@ public:
             OPTC_CK(cudaGraphLaunch(batch_decode_graphs_[static_cast<size_t>(bucket_idx)], st_main));
         } else {
             enqueue_batched_core_body(B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
-                                      kv_desc, slab, kv_mode, penalties);
+                                      kv_desc, slab, kv_mode, penalties,
+                                      /*single_seq_slot_ptr=*/nullptr, /*spec_read_only=*/false, /*capture_taps=*/false
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                                      , nullptr, nullptr
+#endif
+                                      , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash);
+        }
+
+        if (any_lp) {
+            enqueue_batch_logprobs_extract_async(
+                B, lp_top_ks, n_raw_stash, (n_raw_stash > 0) ? stash_slot_of_row.data() : nullptr);
         }
 
         if (h_batch_out_tok_mapped_ != nullptr && d_batch_out_tok_mapped_ != nullptr) {
@@ -21178,6 +21430,9 @@ public:
         } else {
             OPTC_CK(cudaStreamSynchronize(st_main));
             OPTC_CK(cudaMemcpy(out_tokens, rt.scratch.out_tokens, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        if (any_lp) {
+            std::memcpy(lp_out, h_logprobs_out_pinned_, static_cast<size_t>(B) * sizeof(GpuTokenLogprobPod));
         }
     }
 
@@ -21198,7 +21453,9 @@ public:
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens,
-        void* single_seq_slot_ptr = nullptr
+        void* single_seq_slot_ptr = nullptr,
+        const int32_t* lp_top_ks = nullptr,
+        GpuTokenLogprobPod* lp_out = nullptr
     ) {
         const int varlen_cap = batch_varlen_max_T();
         if (n_rows <= 0 || n_rows > varlen_cap || n_rows > q4_batch::kQwen4BatchMaxTokBudget ||
@@ -21215,6 +21472,27 @@ public:
         invalidate_inplace_prefix();
 
         PrefillTokPosGuard tok_pos_guard(this, n_rows > 64);
+
+        bool any_lp = false;
+        int n_raw_stash = 0;
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> raw_stash_emit_rows{};
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> stash_slot_of_row{};
+        stash_slot_of_row.fill(-1);
+        if (n_emit > 0 && lp_top_ks != nullptr && lp_out != nullptr) {
+            for (int e = 0; e < n_emit; ++e) {
+                if (lp_top_ks[e] >= 0) {
+                    any_lp = true;
+                    if (pen_use_pen != nullptr && pen_use_pen[e] != 0 &&
+                        sp_rows[e].temperature > 0.0f && sp_rows[e].top_k > 1) {
+                        stash_slot_of_row[static_cast<size_t>(e)] = n_raw_stash;
+                        raw_stash_emit_rows[static_cast<size_t>(n_raw_stash++)] = e;
+                    }
+                }
+            }
+            if (n_raw_stash > 0) {
+                ensure_logprobs_raw_stash(n_raw_stash);
+            }
+        }
 
         std::memcpy(h_batch_tok_in_pinned_, flat_toks, static_cast<size_t>(n_rows) * sizeof(int32_t));
         std::memcpy(h_batch_meta_pinned_, &meta, sizeof(q4_batch::Qwen4BatchStepMetaDevice));
@@ -21262,9 +21540,19 @@ public:
                 : nullptr;
 
         enqueue_batched_core_body(n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
-                                  kv_desc, slab, kv_mode, penalties, validated_single_slot_ptr);
+                                  kv_desc, slab, kv_mode, penalties, validated_single_slot_ptr,
+                                  /*spec_read_only=*/false, /*capture_taps=*/false
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                                  , nullptr, nullptr
+#endif
+                                  , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash);
         if (d_batch_stride_step_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
+        }
+
+        if (any_lp) {
+            enqueue_batch_logprobs_extract_async(
+                n_emit, lp_top_ks, n_raw_stash, (n_raw_stash > 0) ? stash_slot_of_row.data() : nullptr);
         }
 
         if (n_emit > 0 && out_tokens != nullptr) {
@@ -21275,6 +21563,9 @@ public:
             } else {
                 OPTC_CK(cudaStreamSynchronize(st_main));
                 OPTC_CK(cudaMemcpy(out_tokens, rt.scratch.out_tokens, static_cast<size_t>(n_emit) * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+            if (any_lp) {
+                std::memcpy(lp_out, h_logprobs_out_pinned_, static_cast<size_t>(n_emit) * sizeof(GpuTokenLogprobPod));
             }
         } else {
             OPTC_CK(cudaStreamSynchronize(st_main));

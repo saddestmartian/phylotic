@@ -34,6 +34,18 @@ class OptcDmtpDrafter;
 class SoloSpecM3Adapter;
 class HostPleStore;
 
+#ifndef OPTC_GPU_TOKEN_LOGPROB_POD_DEFINED
+#define OPTC_GPU_TOKEN_LOGPROB_POD_DEFINED
+struct alignas(16) GpuTokenLogprobPod {
+    int32_t chosen_id      = -1;
+    float   chosen_logprob = -100.0f;
+    int32_t top_k          = 0;
+    int32_t _pad           = 0;
+    int32_t top_ids[20]      = {};
+    float   top_logprobs[20] = {};
+};
+#endif
+
 namespace dmtp {
 struct DmtpStateSnapshot;
 }
@@ -767,11 +779,11 @@ struct EngineProxy {
     void capture_spec_verify_graph(int T_g);
     void capture_decode_graph(int T_g);
     void sync_pending_prefill_ple_io();
-    std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens);
+    std::vector<int32_t> forward_tokens_spec_verify(const std::vector<int32_t>& tokens, bool need_logits = false);
     const TargetTopKDist* forward_tokens_spec_verify_sampled(const std::vector<int32_t>& tokens);
     void commit_spec_state_prefix(int n_commit, int T_verify, const int32_t* batch_tokens, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false);
     void capture_tree_verify_graph(int T_g);
-    std::vector<int32_t> forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager = false, std::vector<float>* out_logits = nullptr);
+    std::vector<int32_t> forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager = false, std::vector<float>* out_logits = nullptr, bool need_logits = false);
     const TargetTopKDist* forward_tokens_spec_verify_tree_sampled(const TreeVerifyPlan& plan, bool force_eager = false);
     void gather_winning_path_taps(const int32_t* win_nodes, int n_commit, __nv_bfloat16* dst_flat_taps, cudaStream_t stream = nullptr, int n_taps = 5);
     void commit_spec_state_tree(const TreeVerifyPlan& plan, const std::vector<int32_t>& win_nodes, cudaStream_t commit_st = nullptr, bool fork_already_recorded = false);
@@ -786,7 +798,16 @@ struct EngineProxy {
     int32_t prefill_tokens(const std::vector<int32_t>& tokens, bool skip_head = false, const int32_t* next_tokens = nullptr, int next_T = 0, bool defer_sync = false);
     bool should_use_layer_prefill(int seq_len) const noexcept;
     int32_t prefill_tokens_chunked(const std::vector<int32_t>& tokens, int chunk_size = 0, bool skip_final_head = false);
-    std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens);
+    std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens, bool need_logits = false);
+    void extract_top_logprobs(
+        const int32_t* h_row_indices,
+        const int32_t* h_chosen_ids,
+        const int32_t* h_top_ks,
+        int n_rows,
+        int uniform_top_k,
+        GpuTokenLogprobPod* h_out,
+        const float* d_logits_override = nullptr,
+        const int32_t* d_chosen_ids_override = nullptr);
     DecodeChainResult run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag = nullptr);
 
     // Phase 3: Continuous Batching & c=1 -> c=2 Promotion Seam
@@ -811,7 +832,9 @@ struct EngineProxy {
         const q4_batch::Qwen4BatchStateSlabDesc& slab,
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
-        int32_t* out_tokens);
+        int32_t* out_tokens,
+        const int32_t* lp_top_ks = nullptr,
+        GpuTokenLogprobPod* lp_out = nullptr);
     int batch_varlen_max_T() const noexcept;
     void run_batched_varlen_step(
         int n_rows,
@@ -830,7 +853,9 @@ struct EngineProxy {
         q4_batch::Qwen4BatchKvMode kv_mode,
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens,
-        void* single_seq_slot_ptr = nullptr);
+        void* single_seq_slot_ptr = nullptr,
+        const int32_t* lp_top_ks = nullptr,
+        GpuTokenLogprobPod* lp_out = nullptr);
     void migrate_solo_qsa_kv_to_slot0(
         const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
         const q4_batch::Qwen4BatchStateSlabDesc& slab,

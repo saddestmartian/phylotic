@@ -143,6 +143,7 @@ static_assert(sizeof(SoloRecurrentSlabInfo) == sizeof(OptcEngine::SoloRecurrentS
 static_assert(sizeof(DmtpBatchKvSlabDesc) == sizeof(dmtp::DmtpBatchKvSlabDesc));
 static_assert(sizeof(DmtpBatchIngestSeq) == sizeof(dmtp::DmtpBatchIngestSeq));
 static_assert(sizeof(DmtpBatchDraftSeq) == sizeof(dmtp::DmtpBatchDraftSeq));
+static_assert(sizeof(optc::GpuTokenLogprobPod) == 176 && alignof(optc::GpuTokenLogprobPod) == 16);
 
 void compute_dmtp_batch_kv_slab_layout(
     int32_t n_dmtp_layers, int32_t mtp_kv_dim,
@@ -1053,8 +1054,8 @@ void EngineProxy::restore_spec_state_gpu(int saved_pos) { raw->restore_spec_stat
 void EngineProxy::capture_spec_verify_graph(int T_g) { raw->capture_spec_verify_graph(T_g); }
 void EngineProxy::capture_decode_graph(int T_g) { raw->capture_decode_graph(T_g); }
 void EngineProxy::sync_pending_prefill_ple_io() { raw->sync_pending_prefill_ple_io(); }
-std::vector<int32_t> EngineProxy::forward_tokens_spec_verify(const std::vector<int32_t>& tokens) {
-    return raw->forward_tokens_spec_verify(tokens);
+std::vector<int32_t> EngineProxy::forward_tokens_spec_verify(const std::vector<int32_t>& tokens, bool need_logits) {
+    return raw->forward_tokens_spec_verify(tokens, need_logits);
 }
 const TargetTopKDist* EngineProxy::forward_tokens_spec_verify_sampled(const std::vector<int32_t>& tokens) {
     return reinterpret_cast<const TargetTopKDist*>(raw->forward_tokens_spec_verify_sampled(tokens));
@@ -1063,8 +1064,8 @@ void EngineProxy::commit_spec_state_prefix(int n_commit, int T_verify, const int
     raw->commit_spec_state_prefix(n_commit, T_verify, batch_tokens, commit_st, fork_already_recorded);
 }
 void EngineProxy::capture_tree_verify_graph(int T_g) { raw->capture_tree_verify_graph(T_g); }
-std::vector<int32_t> EngineProxy::forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager, std::vector<float>* out_logits) {
-    return raw->forward_tokens_spec_verify_tree(plan, force_eager, out_logits);
+std::vector<int32_t> EngineProxy::forward_tokens_spec_verify_tree(const TreeVerifyPlan& plan, bool force_eager, std::vector<float>* out_logits, bool need_logits) {
+    return raw->forward_tokens_spec_verify_tree(plan, force_eager, out_logits, need_logits);
 }
 const TargetTopKDist* EngineProxy::forward_tokens_spec_verify_tree_sampled(const TreeVerifyPlan& plan, bool force_eager) {
     return reinterpret_cast<const TargetTopKDist*>(raw->forward_tokens_spec_verify_tree_sampled(plan, force_eager));
@@ -1104,8 +1105,22 @@ bool EngineProxy::should_use_layer_prefill(int seq_len) const noexcept {
 int32_t EngineProxy::prefill_tokens_chunked(const std::vector<int32_t>& tokens, int chunk_size, bool skip_final_head) {
     return raw->prefill_tokens_chunked(tokens, chunk_size, skip_final_head);
 }
-std::vector<int32_t> EngineProxy::forward_tokens_all_argmax(const std::vector<int32_t>& tokens) {
-    return raw->forward_tokens_all_argmax(tokens);
+std::vector<int32_t> EngineProxy::forward_tokens_all_argmax(const std::vector<int32_t>& tokens, bool need_logits) {
+    return raw->forward_tokens_all_argmax(tokens, need_logits);
+}
+void EngineProxy::extract_top_logprobs(
+    const int32_t* h_row_indices,
+    const int32_t* h_chosen_ids,
+    const int32_t* h_top_ks,
+    int n_rows,
+    int uniform_top_k,
+    GpuTokenLogprobPod* h_out,
+    const float* d_logits_override,
+    const int32_t* d_chosen_ids_override)
+{
+    raw->extract_top_logprobs(
+        h_row_indices, h_chosen_ids, h_top_ks, n_rows, uniform_top_k, h_out,
+        d_logits_override, d_chosen_ids_override);
 }
 DecodeChainResult EngineProxy::run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag) {
     const auto r = raw->run_decode_chain_t1(first_anchor_tok, max_steps, eos0, eos1, [&](int32_t tok) -> OptcEngine::ChainStepAction {
@@ -1176,11 +1191,14 @@ void EngineProxy::run_batched_decode_step(
     const q4_batch::Qwen4BatchStateSlabDesc& slab,
     q4_batch::Qwen4BatchKvMode kv_mode,
     PleNgramHistory* slot_ple_histories,
-    int32_t* out_tokens)
+    int32_t* out_tokens,
+    const int32_t* lp_top_ks,
+    GpuTokenLogprobPod* lp_out)
 {
     raw->run_batched_decode_step(
         B, flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
-        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens);
+        kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens,
+        lp_top_ks, lp_out);
 }
 
 int EngineProxy::batch_varlen_max_T() const noexcept {
@@ -1204,13 +1222,15 @@ void EngineProxy::run_batched_varlen_step(
     q4_batch::Qwen4BatchKvMode kv_mode,
     PleNgramHistory* slot_ple_histories,
     int32_t* out_tokens,
-    void* single_seq_slot_ptr)
+    void* single_seq_slot_ptr,
+    const int32_t* lp_top_ks,
+    GpuTokenLogprobPod* lp_out)
 {
     raw->run_batched_varlen_step(
         n_rows, n_seqs, n_emit, max_pos_in_step,
         flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
         kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens,
-        single_seq_slot_ptr);
+        single_seq_slot_ptr, lp_top_ks, lp_out);
 }
 
 void EngineProxy::migrate_solo_qsa_kv_to_slot0(

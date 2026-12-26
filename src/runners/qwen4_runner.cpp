@@ -3095,7 +3095,7 @@ public:
             const bool needs_topk64   = (is_sampled_req && req.top_k > kernels::kMaxGumbelTopK);
             const bool solospec_eligible = !req.logprobs && (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
             const bool v3_eligible       = !req.logprobs && (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
-            const bool dmtp_eligible     = !req.logprobs && (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
+            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
             const bool want_solospec_by_mode = (solospec != nullptr) && (
                 (solospec_mode == "1p_duallane") ||
                 (solospec_mode == "2p_tree32") ||
@@ -3107,10 +3107,10 @@ public:
             const bool will_use_v3_decode   = !will_use_solospec && v3_eligible;
             const bool will_use_dmtp        = !will_use_solospec && !will_use_v3_decode && dmtp_eligible;
             const bool need_v3_prefill_warm = will_use_v3_decode || will_use_supertree;
-            const bool any_sam_req = !req.logprobs && ((will_use_solospec && solospec_use_sam)
+            const bool any_sam_req = (will_use_solospec && solospec_use_sam)
                                   || (will_use_v3_decode && v3_use_sam)
                                   || (will_use_dmtp && dmtp_use_sam)
-                                  || (!drafter_v3 && !drafter_dmtp && !solospec && sam_enabled));
+                                  || (!req.logprobs && !drafter_v3 && !drafter_dmtp && !solospec && sam_enabled);
 
             // Guard `solospec_adapter` so prefill / SAM / V3-AR / exceptions NEVER observe a dangling adapter pointer
             engine->set_solospec_adapter(nullptr);
@@ -4190,6 +4190,7 @@ public:
             } promote_cleanup{this, promoted_out};
 
             auto can_promote_now = [&](bool need_wrap_now, bool client_ok_now) noexcept -> bool {
+                if (req.logprobs) return false;
                 if (!solo_promote_requested_.load(std::memory_order_acquire)) return false;
                 if (!batch_ready_ || batch_max_slots_configured_ < 2) {
                     clear_solo_promote_cancel();
@@ -5467,6 +5468,9 @@ public:
                 }
             } else if (will_use_dmtp) {
                 used_dmtp = true;
+                if (req.logprobs) {
+                    st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                }
                 bool need_wrap = false;
                 bool wrap_from_eos = false;
                 auto think_stop = [&](const std::vector<int32_t>& cur_gen) -> bool {
@@ -5533,12 +5537,31 @@ public:
                         }
                     };
 
+                    std::array<GpuTokenLogprobPod, 64> round_lp_pods{};
+                    std::array<int32_t, 64>            lp_cand_ids{};
+                    std::array<int32_t, 64>            lp_cand_rows{};
+                    auto emit_one_logprob = [&](const GpuTokenLogprobPod& pod) {
+                        TokenLogprobStep lstep = gpu_logprob_pod_to_step(
+                            pod, V, [&](int32_t id) { return tok.decode_token(id); });
+                        if (req.on_token_logprob) req.on_token_logprob(lstep);
+                        st.token_logprobs.push_back(std::move(lstep));
+                    };
+
                     auto flush_emitted_sse = [&](size_t phase_start_idx) {
                         const size_t phase_end_idx = phase_ids.size();
-                        if (req.stream && !stop_filter.active()) {
-                            for (size_t idx = phase_start_idx; idx < phase_end_idx && client_ok; ++idx) {
-                                std::string piece = tok.decode_stream_piece(phase_ids[idx], utf8_carry);
-                                if (!piece.empty() && !cb(piece)) client_ok = false;
+                        if (!stop_filter.active()) {
+                            if (req.stream) {
+                                for (size_t idx = phase_start_idx; idx < phase_end_idx && client_ok; ++idx) {
+                                    if (req.logprobs) {
+                                        emit_one_logprob(round_lp_pods[idx - phase_start_idx]);
+                                    }
+                                    std::string piece = tok.decode_stream_piece(phase_ids[idx], utf8_carry);
+                                    if (!piece.empty() && !cb(piece)) client_ok = false;
+                                }
+                            } else if (req.logprobs) {
+                                for (size_t idx = phase_start_idx; idx < phase_end_idx; ++idx) {
+                                    emit_one_logprob(round_lp_pods[idx - phase_start_idx]);
+                                }
                             }
                         }
                     };
@@ -5550,6 +5573,12 @@ public:
 
                     auto emit_one = [&](int32_t tid) -> bool {
                         const size_t ps = phase_ids.size();
+                        if (req.logprobs && !is_eos_token(tid, V)) {
+                            engine->extract_top_logprobs(nullptr, &tid, nullptr, 1, req.top_logprobs, &round_lp_pods[0]);
+                            if (stop_filter.active()) {
+                                emit_one_logprob(round_lp_pods[0]);
+                            }
+                        }
                         const bool stopped = accept_one_fast(tid);
                         finish_emitted_after_commit(ps);
                         return stopped || !client_ok;
@@ -5998,7 +6027,7 @@ public:
                                     if (single_sync_ver) {
                                         dists = engine->forward_tokens_spec_verify_sampled(sam_ver);
                                     } else {
-                                        (void)engine->forward_tokens_spec_verify(sam_ver);
+                                        (void)engine->forward_tokens_spec_verify(sam_ver, /*need_logits=*/req.logprobs);
                                         dists = sampled_topk_buf.extract(
                                             *engine, T_raw, req.temperature, req.top_p);
                                     }
@@ -6006,9 +6035,25 @@ public:
                                     n_acc = fres.n_accept;
                                     bonus_tok = fres.bonus_token;
                                 } else {
-                                    auto vp = engine->forward_tokens_spec_verify(sam_ver);
+                                    auto vp = engine->forward_tokens_spec_verify(sam_ver, /*need_logits=*/req.logprobs);
                                     while (n_acc < ns_use && vp[static_cast<size_t>(n_acc)] == sam_buf[n_acc]) ++n_acc;
                                     bonus_tok = vp[static_cast<size_t>(n_acc)];
+                                }
+
+                                if (req.logprobs) {
+                                    const int max_cand = std::min(64, std::max(0, phase_budget - static_cast<int>(phase_ids.size())));
+                                    int cand_n = 0;
+                                    for (int i = 0; i < n_acc && cand_n < max_cand; ++i) {
+                                        if (is_eos_token(sam_buf[i], V)) break;
+                                        lp_cand_ids[static_cast<size_t>(cand_n++)] = sam_buf[i];
+                                    }
+                                    if (cand_n == n_acc && cand_n < max_cand && !is_eos_token(bonus_tok, V)) {
+                                        lp_cand_ids[static_cast<size_t>(cand_n++)] = bonus_tok;
+                                    }
+                                    if (cand_n > 0) {
+                                        engine->extract_top_logprobs(
+                                            nullptr, lp_cand_ids.data(), nullptr, cand_n, req.top_logprobs, round_lp_pods.data());
+                                    }
                                 }
 
                                 newly_emitted.clear();
@@ -6016,16 +6061,23 @@ public:
                                 bool stop_round = false;
                                 int round_acc = 0;
                                 int round_emit = 0;
+                                int sam_lp_idx = 0;
                                 for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
                                     const int32_t tk = sam_buf[i];
                                     newly_emitted.push_back(tk);
                                     ++round_acc;
                                     ++round_emit;
+                                    if (req.logprobs && stop_filter.active() && !is_eos_token(tk, V)) {
+                                        emit_one_logprob(round_lp_pods[static_cast<size_t>(sam_lp_idx++)]);
+                                    }
                                     if (accept_one_fast(tk)) { stop_round = true; break; }
                                 }
                                 if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
                                     newly_emitted.push_back(bonus_tok);
                                     ++round_emit;
+                                    if (req.logprobs && stop_filter.active() && !is_eos_token(bonus_tok, V)) {
+                                        emit_one_logprob(round_lp_pods[static_cast<size_t>(sam_lp_idx++)]);
+                                    }
                                     if (accept_one_fast(bonus_tok)) { stop_round = true; }
                                 }
                                 dmtp_st.accepted     += round_acc;
@@ -6117,7 +6169,7 @@ public:
                             const int pos0 = engine->cur_pos;
                             const int rel_pos0 = pos0 - dmtp_pos_base;
                             const int32_t prev_anchor = anchor;
-                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor})[0];
+                            const int32_t t1_tok = engine->forward_tokens_all_argmax({anchor}, /*need_logits=*/req.logprobs)[0];
                             ++dmtp_st.rounds;
                             ++dmtp_st.t1_tail_rounds;
                             ++dmtp_st.emitted;
@@ -6195,6 +6247,7 @@ public:
                             (!engine->host_ple->is_int4() && !engine->use_ple_vram_cache_for(spec_while_T) &&
                              engine->h_ple_raw_pinned != nullptr && engine->d_io_packed_mapped != nullptr);
                         const bool can_run_dmtp_spec_while =
+                            !req.logprobs &&
                             qwen4_dmtp_spec_while_enabled() &&
                             dmtp_spec_while.initialized &&
                             (spec_while_T == 8 || spec_while_T == 16) &&
@@ -6609,32 +6662,60 @@ public:
                                     if (single_sync_ver) {
                                         dists = engine->forward_tokens_spec_verify_tree_sampled(dtree.plan);
                                     } else {
-                                        (void)engine->forward_tokens_spec_verify_tree(dtree.plan);
+                                        (void)engine->forward_tokens_spec_verify_tree(dtree.plan, /*force_eager=*/false, /*out_logits=*/nullptr, /*need_logits=*/req.logprobs);
                                         dists = sampled_topk_buf.extract(
                                             *engine, dtree.plan.size, req.temperature, req.top_p);
                                     }
                                     tv = verify_dmtp_tree_sampled(dtree, dists, spec_rng);
                                 } else {
-                                    auto vp = engine->forward_tokens_spec_verify_tree(dtree.plan);
+                                    auto vp = engine->forward_tokens_spec_verify_tree(dtree.plan, /*force_eager=*/false, /*out_logits=*/nullptr, /*need_logits=*/req.logprobs);
                                     tv = dtree.plan.verify_tree_greedy(vp.data());
                                 }
                                 const int tap_src_T = engine->last_tap_T;
+
+                                if (req.logprobs) {
+                                    const int max_cand = std::min(64, std::max(0, phase_budget - static_cast<int>(phase_ids.size())));
+                                    int cand_n = 0;
+                                    for (int i = 0; i < tv.n_accept && cand_n < max_cand; ++i) {
+                                        const int32_t tk = tv.emitted_tokens[static_cast<size_t>(i)];
+                                        if (is_eos_token(tk, V)) break;
+                                        lp_cand_rows[static_cast<size_t>(cand_n)] = tv.win_path[static_cast<size_t>(i)];
+                                        lp_cand_ids[static_cast<size_t>(cand_n)]  = tk;
+                                        ++cand_n;
+                                    }
+                                    if (cand_n == tv.n_accept && cand_n < max_cand && !is_eos_token(tv.bonus_token, V)) {
+                                        lp_cand_rows[static_cast<size_t>(cand_n)] = tv.win_path[static_cast<size_t>(tv.n_accept)];
+                                        lp_cand_ids[static_cast<size_t>(cand_n)]  = tv.bonus_token;
+                                        ++cand_n;
+                                    }
+                                    if (cand_n > 0) {
+                                        engine->extract_top_logprobs(
+                                            lp_cand_rows.data(), lp_cand_ids.data(), nullptr, cand_n, req.top_logprobs, round_lp_pods.data());
+                                    }
+                                }
 
                                 newly_emitted.clear();
                                 const size_t tree_phase_start = phase_ids.size();
                                 bool stop_round = false;
                                 int round_acc = 0;
                                 int round_emit = 0;
+                                int tree_lp_idx = 0;
                                 for (int i = 0; i < tv.n_accept && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
                                     const int32_t tk = tv.emitted_tokens[static_cast<size_t>(i)];
                                     newly_emitted.push_back(tk);
                                     ++round_acc;
                                     ++round_emit;
+                                    if (req.logprobs && stop_filter.active() && !is_eos_token(tk, V)) {
+                                        emit_one_logprob(round_lp_pods[static_cast<size_t>(tree_lp_idx++)]);
+                                    }
                                     if (accept_one_fast(tk)) { stop_round = true; break; }
                                 }
                                 if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
                                     newly_emitted.push_back(tv.bonus_token);
                                     ++round_emit;
+                                    if (req.logprobs && stop_filter.active() && !is_eos_token(tv.bonus_token, V)) {
+                                        emit_one_logprob(round_lp_pods[static_cast<size_t>(tree_lp_idx++)]);
+                                    }
                                     if (accept_one_fast(tv.bonus_token)) { stop_round = true; }
                                 }
 
@@ -6826,7 +6907,7 @@ public:
                             if (single_sync_ver) {
                                 dists = engine->forward_tokens_spec_verify_sampled(verify_batch);
                             } else {
-                                (void)engine->forward_tokens_spec_verify(verify_batch);
+                                (void)engine->forward_tokens_spec_verify(verify_batch, /*need_logits=*/req.logprobs);
                                 dists = sampled_topk_buf.extract(
                                     *engine, 1 + k_total, req.temperature, req.top_p);
                             }
@@ -6835,9 +6916,26 @@ public:
                             n_acc = fres.n_accept;
                             bonus_tok = fres.bonus_token;
                         } else {
-                            auto vp = engine->forward_tokens_spec_verify(verify_batch);
+                            auto vp = engine->forward_tokens_spec_verify(verify_batch, /*need_logits=*/req.logprobs);
                             while (n_acc < k_total && vp[static_cast<size_t>(n_acc)] == verify_batch[static_cast<size_t>(1 + n_acc)]) ++n_acc;
                             bonus_tok = vp[static_cast<size_t>(n_acc)];
+                        }
+
+                        if (req.logprobs) {
+                            const int max_cand = std::min(64, std::max(0, phase_budget - static_cast<int>(phase_ids.size())));
+                            int cand_n = 0;
+                            for (int i = 0; i < n_acc && cand_n < max_cand; ++i) {
+                                const int32_t tk = verify_batch[static_cast<size_t>(1 + i)];
+                                if (is_eos_token(tk, V)) break;
+                                lp_cand_ids[static_cast<size_t>(cand_n++)] = tk;
+                            }
+                            if (cand_n == n_acc && cand_n < max_cand && !is_eos_token(bonus_tok, V)) {
+                                lp_cand_ids[static_cast<size_t>(cand_n++)] = bonus_tok;
+                            }
+                            if (cand_n > 0) {
+                                engine->extract_top_logprobs(
+                                    nullptr, lp_cand_ids.data(), nullptr, cand_n, req.top_logprobs, round_lp_pods.data());
+                            }
                         }
 
                         newly_emitted.clear();
@@ -6845,16 +6943,23 @@ public:
                         bool stop_round = false;
                         int round_acc = 0;
                         int round_emit = 0;
+                        int flat_lp_idx = 0;
                         for (int i = 0; i < n_acc && static_cast<int>(phase_ids.size()) < phase_budget; ++i) {
                             const int32_t tk = verify_batch[static_cast<size_t>(1 + i)];
                             newly_emitted.push_back(tk);
                             ++round_acc;
                             ++round_emit;
+                            if (req.logprobs && stop_filter.active() && !is_eos_token(tk, V)) {
+                                emit_one_logprob(round_lp_pods[static_cast<size_t>(flat_lp_idx++)]);
+                            }
                             if (accept_one_fast(tk)) { stop_round = true; break; }
                         }
                         if (!stop_round && static_cast<int>(phase_ids.size()) < phase_budget) {
                             newly_emitted.push_back(bonus_tok);
                             ++round_emit;
+                            if (req.logprobs && stop_filter.active() && !is_eos_token(bonus_tok, V)) {
+                                emit_one_logprob(round_lp_pods[static_cast<size_t>(flat_lp_idx++)]);
+                            }
                             if (accept_one_fast(bonus_tok)) { stop_round = true; }
                         }
                         const int round_dmtp_acc = std::min(round_acc, k_use);
@@ -7204,9 +7309,7 @@ public:
                 gen_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
                 std::string full_non_stream;
                 bool client_ok = true;
-                std::vector<float> h_logits_lp;
                 if (req.logprobs) {
-                    h_logits_lp.resize(static_cast<size_t>(V));
                     st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
                 }
                 while (st.completion_tokens < max_gen && client_ok) {
@@ -7229,15 +7332,10 @@ public:
                         break;
                     }
                     if (req.logprobs && engine->rt.scratch.logits != nullptr) {
-                        engine->wait_pending_commit_on(engine->st_main);
-                        OPTC_CK(cudaMemcpyAsync(
-                            h_logits_lp.data(), engine->rt.scratch.logits,
-                            static_cast<size_t>(V) * sizeof(float),
-                            cudaMemcpyDeviceToHost, engine->st_main));
-                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                        TokenLogprobStep lstep = compute_token_logprob_step_from_logits(
-                            h_logits_lp.data(), V, next_tok, req.top_logprobs,
-                            [&](int32_t id) { return tok.decode_token(id); });
+                        GpuTokenLogprobPod pod{};
+                        engine->extract_top_logprobs(nullptr, &next_tok, nullptr, 1, req.top_logprobs, &pod);
+                        TokenLogprobStep lstep = gpu_logprob_pod_to_step(
+                            pod, V, [&](int32_t id) { return tok.decode_token(id); });
                         if (req.on_token_logprob) req.on_token_logprob(lstep);
                         st.token_logprobs.push_back(std::move(lstep));
                     }
@@ -7395,7 +7493,7 @@ public:
                         }
                         // Wave 3B (WT-3B2): Delegate single-token decode through forward_tokens_all_argmax({next_tok})
                         // so Wave 3A mapped-D2H (h_out_mapped), packed-H2D, decode_graphs[1], and LSA cluster updates stay 100% consistent!
-                        next_tok = engine->forward_tokens_all_argmax({next_tok})[0];
+                        next_tok = engine->forward_tokens_all_argmax({next_tok}, /*need_logits=*/req.logprobs)[0];
                     } else {
                         break;
                     }
@@ -7641,6 +7739,13 @@ public:
         }
         out_piece = tok_->decode_stream_piece(token_id, utf8_carry);
         return true;
+    }
+
+    std::string decode_single_token_raw(int32_t token_id) const override {
+        if (!tok_ || token_id < 0 || token_id >= shape_.vocab_size) {
+            return {};
+        }
+        return tok_->decode_token(token_id);
     }
 
     bool is_eos_token_id(int32_t token_id) const noexcept override {
@@ -8112,14 +8217,26 @@ public:
             }
         }
 
-        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> op_sampled_tok{};
-        std::array<bool, q4_batch::kQwen4BatchMaxSlots>    op_has_sampled_tok{};
+        std::array<int32_t, q4_batch::kQwen4BatchMaxSlots>            op_sampled_tok{};
+        std::array<bool, q4_batch::kQwen4BatchMaxSlots>               op_has_sampled_tok{};
+        std::array<GpuTokenLogprobPod, q4_batch::kQwen4BatchMaxSlots> op_logprob_pod{};
+        std::array<bool, q4_batch::kQwen4BatchMaxSlots>               op_has_logprob{};
         const int V = engine->rt.shape.vocab_size;
+
+        bool any_decode_logprobs = false;
+        for (int r = 0; r < n_decode_ops; ++r) {
+            const int op_i = decode_op_indices[static_cast<size_t>(r)];
+            if (plan.seq_ops[static_cast<size_t>(op_i)].logprobs) {
+                any_decode_logprobs = true;
+                break;
+            }
+        }
 
         // =====================================================================
         // Sub-step 2S: PR #39 Batched DMTP Speculation (`c = 2..8`, auto-off `c > 8`)
         // =====================================================================
         bool run_batch_spec =
+            !any_decode_logprobs &&
             (plan.spec_draft_k > 0) &&
             (n_varlen_ops == 0) &&
             (n_decode_ops >= 2) &&
@@ -8734,17 +8851,36 @@ public:
             pack_sparse_penalties_to_host(meta.emit_slot_id, B, pen_entries, pen_row_offsets, pen_use_pen);
 
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> dec_out{};
+            std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> dec_lp_top_ks{};
+            std::array<GpuTokenLogprobPod, q4_batch::kQwen4BatchMaxSlots> dec_lp_pods{};
+            if (any_decode_logprobs) {
+                dec_lp_top_ks.fill(-1);
+                for (int r = 0; r < n_decode_ops; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    if (op.logprobs) {
+                        dec_lp_top_ks[static_cast<size_t>(r)] =
+                            std::max(0, std::min(static_cast<int>(op.top_logprobs), kMaxTopLogprobs));
+                    }
+                }
+            }
             engine->run_batched_decode_step(
                 B, flat_toks.data(), meta, sp_rows.data(),
                 pen_entries.data(), pen_entries.size(),
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, batch_kv_mode_,
-                slot_ple_histories_.data(), dec_out.data());
+                slot_ple_histories_.data(), dec_out.data(),
+                any_decode_logprobs ? dec_lp_top_ks.data() : nullptr,
+                any_decode_logprobs ? dec_lp_pods.data()   : nullptr);
 
             for (int r = 0; r < n_decode_ops; ++r) {
                 const int op_i = decode_op_indices[static_cast<size_t>(r)];
                 op_sampled_tok[static_cast<size_t>(op_i)]     = dec_out[static_cast<size_t>(r)];
                 op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+                if (any_decode_logprobs && dec_lp_top_ks[static_cast<size_t>(r)] >= 0) {
+                    op_logprob_pod[static_cast<size_t>(op_i)] = dec_lp_pods[static_cast<size_t>(r)];
+                    op_has_logprob[static_cast<size_t>(op_i)] = true;
+                }
             }
         }
 
@@ -8817,6 +8953,21 @@ public:
                     : nullptr;
 
             std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> varlen_out{};
+            std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> varlen_lp_top_ks{};
+            std::array<GpuTokenLogprobPod, q4_batch::kQwen4BatchMaxSlots> varlen_lp_pods{};
+            bool any_varlen_logprobs = false;
+            if (emit_cursor > 0) {
+                varlen_lp_top_ks.fill(-1);
+                for (int e = 0; e < emit_cursor; ++e) {
+                    const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    if (op.logprobs) {
+                        varlen_lp_top_ks[static_cast<size_t>(e)] =
+                            std::max(0, std::min(static_cast<int>(op.top_logprobs), kMaxTopLogprobs));
+                        any_varlen_logprobs = true;
+                    }
+                }
+            }
             engine->run_batched_varlen_step(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
                 flat_toks.data(), meta, sp_rows.data(),
@@ -8824,12 +8975,18 @@ public:
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, batch_kv_mode_,
                 slot_ple_histories_.data(), varlen_out.data(),
-                single_seq_slot_ptr);
+                single_seq_slot_ptr,
+                any_varlen_logprobs ? varlen_lp_top_ks.data() : nullptr,
+                any_varlen_logprobs ? varlen_lp_pods.data()   : nullptr);
 
             for (int e = 0; e < emit_cursor; ++e) {
                 const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
                 op_sampled_tok[static_cast<size_t>(op_i)]     = varlen_out[static_cast<size_t>(e)];
                 op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+                if (any_varlen_logprobs && varlen_lp_top_ks[static_cast<size_t>(e)] >= 0) {
+                    op_logprob_pod[static_cast<size_t>(op_i)] = varlen_lp_pods[static_cast<size_t>(e)];
+                    op_has_logprob[static_cast<size_t>(op_i)] = true;
+                }
             }
         }
 
@@ -8948,6 +9105,31 @@ public:
                     }
                 };
 
+                auto append_emitted_logprob = [&](int32_t emitted_tok) {
+                    if (!op.logprobs) return;
+                    GpuTokenLogprobPod pod{};
+                    if (op_has_logprob[static_cast<size_t>(i)]) {
+                        pod = op_logprob_pod[static_cast<size_t>(i)];
+                        if (pod.chosen_id != emitted_tok) {
+                            float found_lp = -100.0f;
+                            const int tk = std::max(0, std::min(static_cast<int>(pod.top_k), kMaxTopLogprobs));
+                            for (int j = 0; j < tk; ++j) {
+                                if (pod.top_ids[j] == emitted_tok) {
+                                    found_lp = pod.top_logprobs[j];
+                                    break;
+                                }
+                            }
+                            pod.chosen_id      = emitted_tok;
+                            pod.chosen_logprob = found_lp;
+                        }
+                    } else {
+                        pod.chosen_id      = emitted_tok;
+                        pod.chosen_logprob = -100.0f;
+                        pod.top_k          = 0;
+                    }
+                    out.emitted_logprobs.push_back(pod);
+                };
+
                 if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
                     // Drain forced `<think>` wrap-up tokens one per decode step so each token is ingested
                     // through QSA KV, GDN S/conv, and PLE history before resuming real answer sampling!
@@ -8959,6 +9141,7 @@ public:
                     out.n_emitted         = 1;
                     out.emitted_tokens[0] = wtok;
                     out.hit_eos           = false;
+                    append_emitted_logprob(wtok);
                     sl.gen_n             += 1;
                     res.decode_tokens_emitted += 1;
                     if (sl.use_pen) {
@@ -8983,6 +9166,7 @@ public:
                         out.n_emitted         = 1;
                         out.emitted_tokens[0] = wtok;
                         out.hit_eos           = false;
+                        append_emitted_logprob(wtok);
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
                         if (sl.use_pen) {
@@ -8995,6 +9179,7 @@ public:
                         out.n_emitted         = 1;
                         out.emitted_tokens[0] = tok;
                         out.hit_eos           = false;
+                        append_emitted_logprob(tok);
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
                         if (sl.use_pen) {
@@ -9672,6 +9857,7 @@ private:
             batch_caps_.supports_continuous_batching = false;
             batch_caps_.supports_solo_promotion      = false;
             batch_caps_.supports_batch_speculation   = false;
+            batch_caps_.supports_batch_logprobs      = false;
             batch_caps_.separate_decode_prefill_budget = true;
             batch_caps_.max_slots_hardware           = 1;
             batch_caps_.max_slots_configured         = 1;
@@ -9980,6 +10166,7 @@ private:
         batch_caps_.supports_continuous_batching   = true;
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
+        batch_caps_.supports_batch_logprobs        = true;
         batch_caps_.batch_spec_default_on          = true;
         // Wave Z6-5a/5b: Graphed batched verify + graphed batched DMTP draft beat plain decode across ALL c=2..8!
         batch_caps_.batch_spec_auto_max_slots      = q4::kDmtpBatchMaxSlots;
