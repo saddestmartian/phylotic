@@ -3149,22 +3149,25 @@ public:
         const float eff_top_p = req.has_top_p       ? req.top_p       : cfg_.default_top_p;
         const int   eff_top_k = std::min(req.has_top_k ? req.top_k : cfg_.default_top_k, dense_sampler::kMaxTopK);
         const float eff_min_p = req.has_min_p       ? req.min_p       : optc_muse_min_p_default();
-        const float eff_pres  = req.has_presence_penalty  ? req.presence_penalty  : cfg_.default_presence_penalty;
-        const float eff_freq  = req.has_frequency_penalty ? req.frequency_penalty : cfg_.default_frequency_penalty;
+        const float eff_pres  = req.has_presence_penalty   ? req.presence_penalty   : cfg_.default_presence_penalty;
+        const float eff_freq  = req.has_frequency_penalty  ? req.frequency_penalty  : cfg_.default_frequency_penalty;
+        const float eff_rep_r = req.has_repetition_penalty ? req.repetition_penalty : cfg_.default_repetition_penalty;
+        const float eff_rep   = (eff_rep_r > 0.0f && eff_rep_r != 1.0f) ? eff_rep_r : 1.0f;
         const uint64_t eff_seed = req.seed;
 
         dense_sampler::SampleParamsDevice sp{};
-        sp.top_k             = (eff_temp <= 0.0f) ? 1 : std::max(1, eff_top_k);
-        sp.temperature       = (eff_temp < 0.0f) ? 0.0f : eff_temp;
-        sp.top_p             = std::max(0.01f, std::min(1.0f, eff_top_p));
-        sp.min_p             = (eff_temp <= 0.0f) ? 0.0f : std::max(0.0f, eff_min_p);
-        sp.seed              = eff_seed;
-        sp.presence_penalty  = eff_pres;
-        sp.frequency_penalty = eff_freq;
+        sp.top_k              = (eff_temp <= 0.0f) ? 1 : std::max(1, eff_top_k);
+        sp.temperature        = (eff_temp < 0.0f) ? 0.0f : eff_temp;
+        sp.top_p              = std::max(0.01f, std::min(1.0f, eff_top_p));
+        sp.min_p              = (eff_temp <= 0.0f) ? 0.0f : std::max(0.0f, eff_min_p);
+        sp.seed               = eff_seed;
+        sp.presence_penalty   = eff_pres;
+        sp.frequency_penalty  = eff_freq;
+        sp.repetition_penalty = eff_rep;
 
         const bool greedy_req = is_greedy_params(sp);
         const int  gi_req     = greedy_req ? 1 : 0;
-        const bool use_pen    = (eff_pres != 0.0f || eff_freq != 0.0f);
+        const bool use_pen    = (eff_pres != 0.0f || eff_freq != 0.0f || eff_rep != 1.0f);
 
         std::unique_ptr<JsonSchemaFsm> solo_fsm;
         if (req.response_format.active()) {
@@ -4802,24 +4805,27 @@ public:
 
         // Resolve per-slot sampling params honoring `init.has_*` flags (falling back to exact `cfg_.default_*`
         // defaults as solo `generate()` so solo and batch sample identically under load!).
-        // Frozen `SampleParamsDevice` ABI carries `presence_penalty` & `frequency_penalty` identically to solo.
-        const float raw_temp    = init.has_temperature       ? init.temperature       : cfg_.default_temperature;
+        // Frozen `SampleParamsDevice` ABI carries `presence_penalty`, `frequency_penalty`, and `repetition_penalty` identically to solo.
+        const float raw_temp    = init.has_temperature        ? init.temperature        : cfg_.default_temperature;
         const float eff_temp    = (raw_temp < 0.0f) ? 0.0f : raw_temp;
-        const float eff_top_p   = init.has_top_p             ? init.top_p             : cfg_.default_top_p;
-        const int   eff_top_k   = init.has_top_k             ? init.top_k             : cfg_.default_top_k;
-        const float eff_min_p   = init.has_min_p             ? init.min_p             : optc_muse_min_p_default();
-        const uint64_t eff_seed = init.has_seed              ? init.seed              : 0ULL;
-        const float eff_pres    = init.has_presence_penalty  ? init.presence_penalty  : cfg_.default_presence_penalty;
-        const float eff_freq    = init.has_frequency_penalty ? init.frequency_penalty : cfg_.default_frequency_penalty;
+        const float eff_top_p   = init.has_top_p              ? init.top_p              : cfg_.default_top_p;
+        const int   eff_top_k   = init.has_top_k              ? init.top_k              : cfg_.default_top_k;
+        const float eff_min_p   = init.has_min_p              ? init.min_p              : optc_muse_min_p_default();
+        const uint64_t eff_seed = init.has_seed               ? init.seed               : 0ULL;
+        const float eff_pres    = init.has_presence_penalty   ? init.presence_penalty   : cfg_.default_presence_penalty;
+        const float eff_freq    = init.has_frequency_penalty  ? init.frequency_penalty  : cfg_.default_frequency_penalty;
+        const float eff_rep_r   = init.has_repetition_penalty ? init.repetition_penalty : cfg_.default_repetition_penalty;
+        const float eff_rep     = (eff_rep_r > 0.0f && eff_rep_r != 1.0f) ? eff_rep_r : 1.0f;
 
         dense_launch::SampleParamsDevice sp{};
-        sp.top_k             = (eff_temp <= 0.0f) ? 1 : std::max(1, std::min(eff_top_k, dense_sampler::kMaxTopK));
-        sp.temperature       = eff_temp;
-        sp.top_p             = std::max(0.01f, std::min(1.0f, eff_top_p));
-        sp.min_p             = (eff_temp <= 0.0f) ? 0.0f : std::max(0.0f, eff_min_p);
-        sp.seed              = eff_seed;
-        sp.presence_penalty  = eff_pres;
-        sp.frequency_penalty = eff_freq;
+        sp.top_k              = (eff_temp <= 0.0f) ? 1 : std::max(1, std::min(eff_top_k, dense_sampler::kMaxTopK));
+        sp.temperature        = eff_temp;
+        sp.top_p              = std::max(0.01f, std::min(1.0f, eff_top_p));
+        sp.min_p              = (eff_temp <= 0.0f) ? 0.0f : std::max(0.0f, eff_min_p);
+        sp.seed               = eff_seed;
+        sp.presence_penalty   = eff_pres;
+        sp.frequency_penalty  = eff_freq;
+        sp.repetition_penalty = eff_rep;
 
         auto& sl = batch_slots_[static_cast<size_t>(sid)];
         sl.reset();
@@ -4836,7 +4842,8 @@ public:
         sl.registered_blocks  = cow_blocks_hit;
         sl.last_block_hash    = last_hit_hash;
         sl.sample_params      = sp;
-        sl.use_pen            = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+        sl.use_pen            = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
+                                 (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f));
         sl.prompt_tokens      = init.prompt_tokens;
         if (init.response_format.active()) {
             std::string fsm_err;
@@ -5138,7 +5145,7 @@ public:
                 meta.emit_row_idx[r]      = r;
                 meta.emit_slot_id[r]      = -1;
                 meta.emit_pos[r]          = 0;
-                meta.emit_sample_params[r]= dense_launch::SampleParamsDevice{1, 0.0f, 1.0f, 0.0f, 0ULL, 0.0f, 0.0f};
+                meta.emit_sample_params[r]= dense_launch::SampleParamsDevice{1, 0.0f, 1.0f, 0.0f, 0ULL, 0.0f, 0.0f, 1.0f};
             }
             meta.seq_cu_rows[B] = B;
 
@@ -7292,7 +7299,8 @@ private:
             h_io_mapped_->sample_params = sp;
         }
         OPTC_CK(cudaMemcpyAsync(d_sample_params_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
-        const int32_t up = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f) ? 1 : 0;
+        const int32_t up = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
+                            (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f)) ? 1 : 0;
         if (d_use_pen_ != nullptr) {
             OPTC_CK(cudaMemcpyAsync(d_use_pen_, &up, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         }
@@ -11155,7 +11163,7 @@ private:
             dummy_meta.emit_row_idx[r]       = r;
             dummy_meta.emit_slot_id[r]       = -1;
             dummy_meta.emit_pos[r]           = 0;
-            dummy_meta.emit_sample_params[r] = dense_launch::SampleParamsDevice{1, 0.0f, 1.0f, 0.0f, 0ULL, 0.0f, 0.0f};
+            dummy_meta.emit_sample_params[r] = dense_launch::SampleParamsDevice{1, 0.0f, 1.0f, 0.0f, 0ULL, 0.0f, 0.0f, 1.0f};
         }
         dummy_meta.seq_cu_rows[B] = B;
 

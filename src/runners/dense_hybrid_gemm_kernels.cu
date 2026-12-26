@@ -598,7 +598,7 @@ __device__ __forceinline__ float penalized_logit(
     float v, int32_t id,
     const int32_t* __restrict__ token_counts,
     const int32_t* __restrict__ sh_intra, int n_intra,
-    int32_t use_pen, float pres_pen, float freq_pen
+    int32_t use_pen, float pres_pen, float freq_pen, float rep_pen = 1.0f
 ) {
     if (use_pen != 0 && token_counts != nullptr) {
         int32_t c = token_counts[id];
@@ -606,6 +606,9 @@ __device__ __forceinline__ float penalized_logit(
             if (sh_intra[u] == id) c += 1;
         }
         if (c > 0) {
+            if (rep_pen > 0.0f && rep_pen != 1.0f) {
+                v = (v > 0.0f) ? (v / rep_pen) : (v * rep_pen);
+            }
             v -= pres_pen + freq_pen * static_cast<float>(c);
         }
     }
@@ -758,8 +761,10 @@ void dense_argmax_stage1_kernel(
 
     const float pres_pen = (d_sp != nullptr) ? d_sp->presence_penalty : 0.0f;
     const float freq_pen = (d_sp != nullptr) ? d_sp->frequency_penalty : 0.0f;
+    const float rep_pen  = (d_sp != nullptr) ? d_sp->repetition_penalty : 1.0f;
+    const bool  has_rep  = (rep_pen > 0.0f && rep_pen != 1.0f);
     const int32_t use_pen = (counts != nullptr) &&
-                            ((d_use_pen != nullptr) ? (*d_use_pen != 0) : (pres_pen != 0.0f || freq_pen != 0.0f))
+                            ((d_use_pen != nullptr) ? (*d_use_pen != 0) : (pres_pen != 0.0f || freq_pen != 0.0f || has_rep))
                             ? 1 : 0;
 
     __shared__ float   sh_v[8];
@@ -781,7 +786,7 @@ void dense_argmax_stage1_kernel(
         const float4* row4 = reinterpret_cast<const float4*>(row);
         auto check_one = [&](float v, int32_t idx) {
             if (!isfinite(v)) v = -1e30f;
-            else v = penalized_logit(v, idx, counts, sh_intra, n_intra, use_pen, pres_pen, freq_pen);
+            else v = penalized_logit(v, idx, counts, sh_intra, n_intra, use_pen, pres_pen, freq_pen, rep_pen);
             if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
         };
         for (int i4 = b * 256 + tid; i4 < v4; i4 += kStage1Blocks * 256) {
@@ -796,7 +801,7 @@ void dense_argmax_stage1_kernel(
         for (int i = b * 256 + tid; i < V; i += kStage1Blocks * 256) {
             float v = row[i];
             if (!isfinite(v)) v = -1e30f;
-            else v = penalized_logit(v, i, counts, sh_intra, n_intra, use_pen, pres_pen, freq_pen);
+            else v = penalized_logit(v, i, counts, sh_intra, n_intra, use_pen, pres_pen, freq_pen, rep_pen);
             if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
         }
     }
@@ -896,10 +901,11 @@ void dense_sample_topk_stage1_kernel(
 
     const SampleParamsDevice sp = *d_sp;
     const int K = (sp.temperature <= 0.0f) ? 1 : max(1, min(sp.top_k, kMaxTopK));
+    const bool has_rep = (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f);
     const int32_t use_pen = (counts != nullptr) &&
                             ((d_use_pen != nullptr)
                                  ? (*d_use_pen != 0)
-                                 : (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f))
+                                 : (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || has_rep))
                             ? 1 : 0;
 
     const float* row = logits + static_cast<size_t>(t) * V;
@@ -937,7 +943,7 @@ void dense_sample_topk_stage1_kernel(
 
     auto clean_val = [&](float v, int32_t idx) -> float {
         if (!isfinite(v)) return -1e30f;
-        v = penalized_logit(v, idx, counts, sh_intra, n_intra, use_pen, sp.presence_penalty, sp.frequency_penalty);
+        v = penalized_logit(v, idx, counts, sh_intra, n_intra, use_pen, sp.presence_penalty, sp.frequency_penalty, sp.repetition_penalty);
         return (v < -1e30f) ? -1e30f : v;
     };
 

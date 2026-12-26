@@ -1747,8 +1747,9 @@ static int32_t cpu_ref_sample_row(
     if (slot_id < 0) return -1;
 
     const int K = (sp.temperature <= 0.0f) ? 1 : (std::max)(1, (std::min)(sp.top_k, db::kMaxTopK));
+    const bool has_rep    = (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f);
     const bool pen_active = (use_pen != 0) && (pen_entries != nullptr) && (pen_end > pen_beg) &&
-                            (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+                            (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || has_rep);
 
     // Collect top-K using exact (value desc, token_id asc) tie-breaking
     struct Cand { float v; int32_t id; };
@@ -1769,6 +1770,9 @@ static int32_t cpu_ref_sample_row(
                     if (pen_entries[p].token_id == i) c += pen_entries[p].count;
                 }
                 if (c > 0) {
+                    if (has_rep) {
+                        v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                    }
                     v -= sp.presence_penalty + sp.frequency_penalty * static_cast<float>(c);
                 }
             }
@@ -1874,8 +1878,9 @@ static void run_suite4_sampler_for_vocab(int V, const char* tag) {
         sp.top_p             = 0.95f;
         sp.min_p             = 0.0f;
         sp.seed              = 0x123456789ABCDEF0ULL ^ (static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ULL);
-        sp.presence_penalty  = 0.0f;
-        sp.frequency_penalty = 0.0f;
+        sp.presence_penalty   = 0.0f;
+        sp.frequency_penalty  = 0.0f;
+        sp.repetition_penalty = 1.0f;
 
         if (r == 0) {
             // Exact float tie across distant blocks -> lower token_id MUST win!
@@ -1950,9 +1955,10 @@ static void run_suite4_sampler_for_vocab(int V, const char* tag) {
                 row[tid] = 6.0f - static_cast<float>(k) * 0.10f;
             }
             if ((r & 1) == 1) {
-                h_use_pen[r]         = 1;
-                sp.presence_penalty  = 0.40f;
-                sp.frequency_penalty = 0.25f;
+                h_use_pen[r]          = 1;
+                sp.presence_penalty   = 0.40f;
+                sp.frequency_penalty  = 0.25f;
+                sp.repetition_penalty = ((r & 3) == 3) ? 1.35f : 1.0f;
                 for (int j = 0; j < 6; ++j) {
                     const int tid = static_cast<int>((static_cast<size_t>(j) * 4099ULL + static_cast<size_t>(r) * 131ULL) % static_cast<size_t>(V));
                     h_pen_entries.push_back(db::SparsePenaltyEntry{tid, 1 + (j % 4)});
@@ -1962,6 +1968,7 @@ static void run_suite4_sampler_for_vocab(int V, const char* tag) {
             // device --use_fast_math expf cannot diverge by 1 ULP on any boundary sample.
             const int32_t pen_beg_r = h_pen_offsets[r];
             const int32_t pen_end_r = static_cast<int32_t>(h_pen_entries.size());
+            const bool has_rep_r    = (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f);
             for (int tries = 0; tries < 64; ++tries) {
                 const float u = philox4x32_10_u01_ref(sp.seed, static_cast<uint32_t>(h_pos[r]), 0xA511E9B3u);
                 std::vector<float> topv;
@@ -1972,6 +1979,9 @@ static void run_suite4_sampler_for_vocab(int V, const char* tag) {
                     if (h_use_pen[r] != 0) {
                         for (int32_t p = pen_beg_r; p < pen_end_r; ++p) {
                             if (h_pen_entries[p].token_id == tid) {
+                                if (has_rep_r) {
+                                    lv = (lv > 0.0f) ? (lv / sp.repetition_penalty) : (lv * sp.repetition_penalty);
+                                }
                                 lv -= sp.presence_penalty + sp.frequency_penalty * static_cast<float>(h_pen_entries[p].count);
                             }
                         }
@@ -2132,7 +2142,9 @@ static void run_suite4_edge_cases() {
         if (sp.temperature <= 0.0f || sp.top_k <= 1) return;
         const int K = (std::max)(1, (std::min)(sp.top_k, db::kMaxTopK));
         const bool pen_active = (use_pen != 0) && (pen_end > pen_beg) &&
-                                (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+                                (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f ||
+                                 (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f));
+        const bool has_rep_t = (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f);
         struct Cand { float v; int32_t id; };
         auto better = [](const Cand& a, const Cand& b) noexcept -> bool {
             return (a.v > b.v) || (a.v == b.v && a.id < b.id);
@@ -2148,7 +2160,12 @@ static void run_suite4_edge_cases() {
                     for (int32_t p = pen_beg; p < pen_end; ++p) {
                         if (entries[p].token_id == i) c += entries[p].count;
                     }
-                    if (c > 0) v -= sp.presence_penalty + sp.frequency_penalty * static_cast<float>(c);
+                    if (c > 0) {
+                        if (has_rep_t) {
+                            v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                        }
+                        v -= sp.presence_penalty + sp.frequency_penalty * static_cast<float>(c);
+                    }
                 }
                 if (v < -1e30f) v = -1e30f;
             }

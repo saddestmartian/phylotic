@@ -136,6 +136,7 @@ struct SampleParamsDevice {
     uint64_t seed;
     float    presence_penalty;
     float    frequency_penalty;
+    float    repetition_penalty;
 };
 
 struct alignas(64) WhileControlDevice {

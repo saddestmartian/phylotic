@@ -76,6 +76,8 @@ def _chat_rf(
     temperature: float = 0.0,
     presence_penalty: float | None = None,
     frequency_penalty: float | None = None,
+    repetition_penalty: float | None = None,
+    seed: int | None = None,
     logprobs: bool = False,
     top_logprobs: int = 3,
     enable_thinking: bool = False,
@@ -97,6 +99,10 @@ def _chat_rf(
         body["presence_penalty"] = presence_penalty
     if frequency_penalty is not None:
         body["frequency_penalty"] = frequency_penalty
+    if repetition_penalty is not None:
+        body["repetition_penalty"] = repetition_penalty
+    if seed is not None:
+        body["seed"] = seed
     if logprobs:
         body["logprobs"] = True
         body["top_logprobs"] = top_logprobs
@@ -359,7 +365,7 @@ def verify_family(d7: Any, server: Path, family: str, tmp_root: Path) -> None:
         if code_p3 != 200 or not txt_p3:
             raise AssertionError(f"[{family}] prefix-reuse unconstrained HTTP {code_p3}: {raw_p3}")
 
-        # 4. Solo (c=1) strict json_schema (sampled T=0.8 + presence/frequency penalty + logprobs=True)
+        # 4. Solo (c=1) strict json_schema (sampled T=0.8 + presence/frequency/repetition penalty + logprobs=True)
         code_s, txt_s, fin_s, raw_s = _chat_rf(
             d7,
             srv.host,
@@ -373,6 +379,7 @@ def verify_family(d7: Any, server: Path, family: str, tmp_root: Path) -> None:
             temperature=0.8,
             presence_penalty=1.5,
             frequency_penalty=3.0,
+            repetition_penalty=1.25,
             logprobs=True,
             top_logprobs=3,
         )
@@ -382,6 +389,22 @@ def verify_family(d7: Any, server: Path, family: str, tmp_root: Path) -> None:
         lp_content = ((raw_s.get("choices") or [{}])[0].get("logprobs") or {}).get("content") or []
         if not lp_content:
             raise AssertionError(f"[{family}] expected non-empty logprobs.content for sampled+lp")
+
+        # 4b. Verify `repetition_penalty` actively alters sampled generation on all 4 families (including Muse!)
+        c_r1, t_r1, _, r_r1 = _chat_rf(
+            d7, srv.host, srv.port, "Repeat a short pattern continuously.",
+            response_format=None, max_tokens=32, temperature=0.7, seed=1337,
+            presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=1.0,
+        )
+        c_r2, t_r2, _, r_r2 = _chat_rf(
+            d7, srv.host, srv.port, "Repeat a short pattern continuously.",
+            response_format=None, max_tokens=32, temperature=0.7, seed=1337,
+            presence_penalty=0.0, frequency_penalty=0.0, repetition_penalty=2.0,
+        )
+        if c_r1 != 200 or c_r2 != 200:
+            raise AssertionError(f"[{family}] repetition_penalty check HTTP {c_r1}/{c_r2}: {r_r1} / {r_r2}")
+        if t_r1 == t_r2:
+            raise AssertionError(f"[{family}] repetition_penalty=2.0 had zero effect vs 1.0 (both={t_r1!r})")
 
         # 5. Solo (c=1) json_object mode (validate parsed JSON object if stopped, or valid '{' prefix if length-capped)
         code_o, txt_o, fin_o, raw_o = _chat_rf(
@@ -461,6 +484,7 @@ def verify_family(d7: Any, server: Path, family: str, tmp_root: Path) -> None:
                 temperature=0.7,
                 presence_penalty=1.5,
                 frequency_penalty=3.0,
+                repetition_penalty=1.25,
                 logprobs=True,
             )
             fb = pool.submit(
@@ -477,6 +501,7 @@ def verify_family(d7: Any, server: Path, family: str, tmp_root: Path) -> None:
                 temperature=0.7,
                 presence_penalty=1.5,
                 frequency_penalty=3.0,
+                repetition_penalty=1.25,
                 logprobs=True,
             )
             ca, ta, fina, ra = fa.result()

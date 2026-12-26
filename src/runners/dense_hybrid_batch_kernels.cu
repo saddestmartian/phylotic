@@ -100,8 +100,9 @@ static_assert(offsetof(SampleParamsDevice, temperature)       == offsetof(kb::Sa
 static_assert(offsetof(SampleParamsDevice, top_p)             == offsetof(kb::SampleParamsDevice, top_p));
 static_assert(offsetof(SampleParamsDevice, min_p)             == offsetof(kb::SampleParamsDevice, min_p));
 static_assert(offsetof(SampleParamsDevice, seed)              == offsetof(kb::SampleParamsDevice, seed));
-static_assert(offsetof(SampleParamsDevice, presence_penalty)  == offsetof(kb::SampleParamsDevice, presence_penalty));
-static_assert(offsetof(SampleParamsDevice, frequency_penalty) == offsetof(kb::SampleParamsDevice, frequency_penalty));
+static_assert(offsetof(SampleParamsDevice, presence_penalty)   == offsetof(kb::SampleParamsDevice, presence_penalty));
+static_assert(offsetof(SampleParamsDevice, frequency_penalty)  == offsetof(kb::SampleParamsDevice, frequency_penalty));
+static_assert(offsetof(SampleParamsDevice, repetition_penalty) == offsetof(kb::SampleParamsDevice, repetition_penalty));
 
 // Exact ABI parity: `optc::dense_launch::DFlash2BatchIngestDesc` <-> `optc::kernels::DFlash2BatchIngestDesc`
 static_assert(kDFlash2BatchMaxSlots   == kd::kDFlash2BatchMaxSlots);
