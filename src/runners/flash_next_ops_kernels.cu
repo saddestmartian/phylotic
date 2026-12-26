@@ -3451,6 +3451,7 @@ struct ColdKvV2Handle {
     ~ColdKvV2Handle() { destroy(); }
 
     void destroy() noexcept {
+        if (st_io) { (void)cudaStreamSynchronize(st_io); }
         for (auto& ld : layers) {
             if (ld.h_kv)           { cudaFreeHost(ld.h_kv);       ld.h_kv = nullptr; }
             if (ld.h_sc)           { cudaFreeHost(ld.h_sc);       ld.h_sc = nullptr; }

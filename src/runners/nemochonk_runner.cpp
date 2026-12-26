@@ -6408,8 +6408,44 @@ private:
         return w;
     }
 
+    static size_t query_avail_host_ram_bytes() noexcept {
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            return static_cast<size_t>(ms.ullAvailPhys);
+        }
+#else
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    std::fclose(f);
+                    return static_cast<size_t>(kb) * 1024ULL;
+                }
+            }
+            std::fclose(f);
+        }
+#endif
+        return 0ULL;
+    }
+
     bool should_use_layer_prefill(int seq_len) const noexcept {
-        return n_qsa_layers_ >= 2 && compute_layer_prefill_width(seq_len) < n_qsa_layers_;
+        if (n_qsa_layers_ < 2) return false;
+        const int w = compute_layer_prefill_width(seq_len);
+        if (w >= n_qsa_layers_) return false;
+        const size_t res_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hc_count_) *
+                                 static_cast<size_t>(H_) * sizeof(float);
+        const char* env_gb = std::getenv("OPTC_LAYER_PREFILL_MAX_HOST_GB");
+        if (env_gb && env_gb[0]) {
+            const int max_gb = std::atoi(env_gb);
+            if (max_gb > 0 && res_bytes > static_cast<size_t>(max_gb) * (1ULL << 30)) return false;
+        } else {
+            const size_t avail = query_avail_host_ram_bytes();
+            if (avail > 0 && res_bytes > (avail / 10ULL) * 7ULL) return false;
+        }
+        return true;
     }
 
     // Row-Major Layer-Grouped Prefill (`layer_prefill`) for Mistral 5 Nano Cold-KV (`K8V8` & `K4V4`):
@@ -6508,6 +6544,10 @@ private:
 
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
         cudaStream_t st_io = nemo_launch::cold_kv_v2_io_stream(cold_kv_.get());
+        struct IoStreamGuard {
+            cudaStream_t st = nullptr;
+            ~IoStreamGuard() noexcept { if (st) (void)cudaStreamSynchronize(st); }
+        } io_stream_guard{st_io};
         int32_t last_tok = 0;
 
         for (int p = 0; p < n_passes; ++p) {
@@ -6584,12 +6624,15 @@ private:
 
                 // Flush completed linear 8-tok micro-pages asynchronously to Host-RAM UVA on `st_io`!
                 const int ready_blks = is_last_chunk ? prompt_blks : ((off + len) >> 3);
-                if (ready_blks > flushed_blks && st_io != nullptr) {
-                    OPTC_CK(cudaEventRecord(ev_pass_flush, st_main_));
-                    OPTC_CK(cudaStreamWaitEvent(st_io, ev_pass_flush, 0));
+                if (ready_blks > flushed_blks) {
+                    cudaStream_t flush_st = (st_io != nullptr) ? st_io : st_main_;
+                    if (flush_st != st_main_) {
+                        OPTC_CK(cudaEventRecord(ev_pass_flush, st_main_));
+                        OPTC_CK(cudaStreamWaitEvent(flush_st, ev_pass_flush, 0));
+                    }
                     for (int qi = q_beg; qi < q_end; ++qi) {
                         nemo_launch::launch_cold_kv_v2_flush_linear_to_uva(
-                            cold_kv_.get(), qi, flushed_blks, ready_blks, st_io);
+                            cold_kv_.get(), qi, flushed_blks, ready_blks, flush_st);
                     }
                     flushed_blks = ready_blks;
                 }

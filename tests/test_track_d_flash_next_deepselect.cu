@@ -1224,17 +1224,20 @@ v0 = lp_vram["top_logprobs"][0]
 r0 = lp_rm["top_logprobs"][0]
 u0 = lp_1p["top_logprobs"][0]
 assert set(v0.keys()) == set(r0.keys()), f"Top-5 logprob keys mismatch: rm={r0} vs vram={v0}"
+assert set(v0.keys()) == set(u0.keys()), f"Top-5 logprob keys mismatch (1p): 1p={u0} vs vram={v0}"
 max_diff_rm = max(abs(float(r0[k]) - float(v0[k])) for k in v0)
-max_diff_1p = max(abs(float(u0[k]) - float(v0[k])) for k in v0 if k in u0)
+max_diff_1p = max(abs(float(u0[k]) - float(v0[k])) for k in v0)
 assert max_diff_rm <= 1e-6, f"Row-major prefill logprob diff too large: {max_diff_rm} (rm={r0}, vram={v0})"
 # Note: mini fixture has gqa=2 (<8), so 1-pass LINEAR_UVA uses G=1 while VRAM uses G=4 (sub-1e-3 softmax tile scale rounding;
 # on real 125B gqa=12 both use mq_v2<4,12> verified 0-bit exact in Suite 6A!).
 assert max_diff_1p <= 1e-3, f"1-pass UVA prefill logprob diff too large: {max_diff_1p} (1p={u0}, vram={v0})"
 
-# Verify post-layer_prefill Cold-KV decode produced all 12 finite valid tokens!
+# Verify post-layer_prefill Cold-KV decode produced all 12 finite valid tokens and tracks VRAM parity!
 assert len(lp_rm["tokens"]) == 12, f"Expected 12 decoded tokens, got {len(lp_rm['tokens'])}"
 for lp in lp_rm["token_logprobs"]:
     assert math.isfinite(float(lp)), f"Non-finite logprob in post-layer_prefill decode: {lp}"
+exact_tok_matches = sum(1 for a, b in zip(lp_rm["tokens"], lp_vram["tokens"]) if a == b)
+assert exact_tok_matches >= 6, f"Post-layer_prefill decode diverged vs VRAM ({exact_tok_matches}/12: rm={lp_rm['tokens']} vs vram={lp_vram['tokens']})"
 
 print(f"  PASS Suite 6B (8L/2-QSA prompt={ptoks}t | passes={tel_rm['layer_prefill_passes']} width={tel_rm['layer_prefill_width']} "
       f"readbacks={tel_rm['layer_prefill_readbacks']} | tok0={lp_rm['tokens'][0]!r}=={lp_vram['tokens'][0]!r} "

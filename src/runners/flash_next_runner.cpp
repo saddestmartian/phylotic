@@ -5478,9 +5478,43 @@ private:
         return w;
     }
 
+    static size_t query_avail_host_ram_bytes() noexcept {
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            return static_cast<size_t>(ms.ullAvailPhys);
+        }
+#else
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    std::fclose(f);
+                    return static_cast<size_t>(kb) * 1024ULL;
+                }
+            }
+            std::fclose(f);
+        }
+#endif
+        return 0ULL;
+    }
+
     bool should_use_layer_prefill(int seq_len) const noexcept {
         if (cur_pos_ != 0 || n_qsa_layers_ < 2) return false;
-        return compute_layer_prefill_width(seq_len) < n_qsa_layers_;
+        const int w = compute_layer_prefill_width(seq_len);
+        if (w >= n_qsa_layers_) return false;
+        const size_t res_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hc_count_) *
+                                 static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+        const int env_max_gb = fn_env_int("OPTC_LAYER_PREFILL_MAX_HOST_GB", 0);
+        if (env_max_gb > 0) {
+            if (res_bytes > static_cast<size_t>(env_max_gb) * (1ULL << 30)) return false;
+        } else {
+            const size_t avail = query_avail_host_ram_bytes();
+            if (avail > 0 && res_bytes > (avail / 10ULL) * 7ULL) return false;
+        }
+        return true;
     }
 
     // Track D3b (`A7-v2`): Row-Major Layer-Grouped Prefill (`layer_prefill`) for Flash-Next Cold-KV.
@@ -5538,7 +5572,8 @@ private:
         if (drafter_enabled_ && n_taps > 0) {
             int max_win = 0;
             for (const auto& DL : dflash_layers_) {
-                max_win = (std::max)(max_win, (std::min)(total, DL.window));
+                const int dl_cap = (DL.ring_cap > 0) ? DL.ring_cap : DL.window;
+                max_win = (std::max)(max_win, (std::min)(total, dl_cap));
             }
             tap_win   = (std::min)(total, max_win);
             tap_start = total - tap_win;
@@ -5583,6 +5618,10 @@ private:
         const size_t page_k4_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
         const size_t page_sc_floats = static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL;
         cudaStream_t st_io          = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get());
+        struct IoStreamGuard {
+            cudaStream_t st = nullptr;
+            ~IoStreamGuard() noexcept { if (st) (void)cudaStreamSynchronize(st); }
+        } io_stream_guard{st_io};
 
         std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
         int32_t last_tok = 0;
@@ -5682,6 +5721,10 @@ private:
                 } else {
                     ready_blk_end = is_last_chunk ? prompt_blks : (cur_end_pos >> 2);
                 }
+                const int max_uva_blks = fn_launch::cold_kv_v2_max_blocks(cold_kv_v2_.get());
+                if (max_uva_blks > 0 && ready_blk_end > max_uva_blks) {
+                    ready_blk_end = max_uva_blks;
+                }
                 if (ready_blk_end > flushed_blk_end) {
                     cudaStream_t flush_st = (st_io != nullptr) ? st_io : st_main_;
                     if (flush_st != st_main_) {
@@ -5704,6 +5747,9 @@ private:
                         d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_ + (len - 1),
                         d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr, 1, V_, greedy, st_main_);
                     OPTC_CK(cudaMemcpyAsync(&last_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_main_));
+                } else if (total > 65536 && (((off + len) & 16383) < prefill_chunk_)) {
+                    OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                    wddm_safe_wait_event(ev_done_);
                 }
             }
 
