@@ -323,7 +323,8 @@ int recommended_max_ctx(const std::string& family, const std::string& mem_preset
 std::vector<CatalogEntry> scan_models_catalog(
     const std::string& models_dir,
     const std::string& active_model_path,
-    const std::string& mem_preset = "32gb")
+    const std::string& mem_preset = "32gb",
+    bool cold_kv_enabled = false)
 {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidate_janes;
@@ -408,7 +409,7 @@ std::vector<CatalogEntry> scan_models_catalog(
             ce.n_layers = pm.shape.n_layers;
             ce.tokenizer_type = pm.shape.tokenizer_type;
             ce.chat_template = pm.shape.chat_template;
-            ce.default_max_ctx = recommended_max_ctx(ce.family, mem_preset, pm.shape.n_layers, pm.default_max_ctx);
+            ce.default_max_ctx = recommended_max_ctx(ce.family, mem_preset, pm.shape.n_layers, pm.default_max_ctx, cold_kv_enabled);
             if (pm.shape.arch_family == ArchFamily::QWEN4_EXP && pm.shape.n_layers == 40) {
                 ce.id = "Qwen4-35B-A3B-MDD";
             } else if (!pm.shape.name.empty()) {
@@ -729,8 +730,9 @@ static void print_cli_usage(const char* prog) {
         "  --defect-kv-codebook <path>    Optional calibrated DKM1 2D-VQ codebook for --kv-mode defect (Qwen4)\n"
         "  --vocab-block                  Enable lossless vocab-block-v1 embed_tokens compression (Qwen4, Nano)\n"
         "  --lsa-indexer                  Enable Ward-16 LSA L1 indexer gate for long-context QSA (Qwen4)\n"
-        "  --cold-kv                      Enable K8V8 Cold-KV paging (--cold-kv-blocks <N>)\n"
-        "  --cold-kv-prefetch             Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident\n"
+        "  --cold-kv                      Enable K8V8 Cold-KV paging (Qwen4/Nano)\n"
+        "  --cold-kv-blocks <N>           Hot-LRU GPU block budget per QSA layer for Cold-KV (default: 4096 Qwen4/FN, 16384 Nano)\n"
+        "  --cold-kv-prefetch             Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident (Qwen4 K8V8/K4V4/DEFECT, Nano K8V8/K4V4, Flash-Next K4V4)\n"
         "  --kv-retrieve-stride <1|2>     StrideKV batch-synchronized sparse retrieval stride (1=every step, 2=skip odd steps)\n"
         "  --kv-cache-dir <dir>           Persistent NVMe disk prefix KV cache directory (env: OPTC_KV_CACHE_DIR)\n"
         "  --kv-cache-max-gb <GB>         Persistent disk KV cache byte cap in GiB (default: 32)\n"
@@ -1100,7 +1102,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             }
             if (opts.models_dir.empty()) opts.models_dir = ".";
         }
-        const auto catalog = scan_models_catalog(opts.models_dir, cfg.model_path, opts.mem_preset);
+        const auto catalog = scan_models_catalog(
+            opts.models_dir, cfg.model_path, opts.mem_preset,
+            cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         if (cfg.model_path.empty()) {
             for (const auto& m : catalog) {
                 if (m.family == opts.model_preset) {
@@ -1143,12 +1147,12 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
         if (!opts.explicit_prefill_chunk) cfg.prefill_chunk_override = 4096;
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144, cfg.cold_kv_enabled);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144, cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         }
     } else if (opts.mem_preset == "1m") {
         if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960, cfg.cold_kv_enabled);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960, cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         }
     } else if (opts.mem_preset == "2m") {
         if (!opts.explicit_kv_mode) {
@@ -1158,17 +1162,23 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
                 cfg.k4v4_only_kv = false;
                 cfg.k8v8_only_kv = false;
                 cfg.k8v8_only_explicit_off = true;
+            } else if ((cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
+                       (opts.model_preset == "flash-next" || opts.model_preset == "mistral5-nano")) {
+                cfg.k4v4_only_kv = true;
+                cfg.defect_kv = false;
+                cfg.k8v8_only_kv = false;
             } else {
                 cfg.defect_kv = true;
                 cfg.k4v4_only_kv = false;
                 cfg.k8v8_only_kv = false;
                 cfg.k8v8_only_explicit_off = true;
             }
-        } else if (!cfg.defect_kv && !(opts.model_preset == "muse-glimmer" && cfg.nvfp4_kv)) {
+        } else if (!cfg.defect_kv && !(opts.model_preset == "muse-glimmer" && cfg.nvfp4_kv) &&
+                   !(cfg.cold_kv_enabled || cfg.cold_kv_prefetch)) {
             fprintf(stderr, "[OPTC-SERVER] Warning: --preset 2m combined with explicit non-defect KV mode; VRAM may exceed 32 GB at 2M context.\n");
         }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "2m", 40, 2097152, cfg.cold_kv_enabled);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "2m", 40, 2097152, cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         }
     }
 
@@ -1182,6 +1192,13 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     }
     if (cfg.defect_kv && cfg.cold_kv_enabled && !cfg.cold_kv_prefetch) {
         fprintf(stderr, "[OPTC-SERVER] Error: --defect-kv and --cold-kv are mutually exclusive (use --cold-kv-prefetch for DeepSelect v2 DEFECT Cold-KV)\n");
+        return false;
+    }
+    if (cfg.defect_kv && (cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
+        (opts.model_preset == "flash-next" || opts.model_preset == "mistral5-nano")) {
+        fprintf(stderr,
+                "[OPTC-SERVER] Error: --defect-kv with --cold-kv-prefetch is not supported on '%s' (use --kv-mode k4v4 or k8v8)\n",
+                opts.model_preset.c_str());
         return false;
     }
     if (cfg.defect_kv && (cfg.k4v4_only_kv || cfg.k8v8_only_kv || cfg.nvfp4_kv)) {
@@ -1811,8 +1828,10 @@ private:
         }
 
         // Reconcile inherited --cold-kv with incompatible KV overrides BEFORE unloading the active runner!
+        const bool arch_defect_cold_incompat =
+            next_cfg.defect_kv && (target.family == "flash-next" || target.family == "mistral5-nano");
         const bool cold_kv_incompat = next_cfg.cold_kv_prefetch
-            ? (next_cfg.nvfp4_kv || ov.kv_mode == "bf16")
+            ? (next_cfg.nvfp4_kv || ov.kv_mode == "bf16" || arch_defect_cold_incompat)
             : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || ov.kv_mode == "bf16");
         if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
             fprintf(stdout,

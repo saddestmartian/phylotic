@@ -1207,15 +1207,15 @@ public:
         if (const auto* lp = root.get("logprobs")) {
             if (lp->kind == JsonVal::JBool) {
                 req.logprobs = lp->b;
-            } else if (lp->kind == JsonVal::JNum && lp->num >= 0.0) {
+            } else if (lp->kind == JsonVal::JNum && std::isfinite(lp->num) && lp->num >= 0.0) {
                 req.logprobs = true;
-                const int n = static_cast<int>(lp->num);
-                req.top_logprobs = (std::max)(0, (std::min)(kMaxTopLogprobs, n));
+                const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), lp->num));
+                req.top_logprobs = static_cast<int>(clamped);
             }
         }
-        if (const auto* tlp = root.get("top_logprobs"); tlp && tlp->kind == JsonVal::JNum) {
-            const int n = static_cast<int>(tlp->num);
-            req.top_logprobs = (std::max)(0, (std::min)(kMaxTopLogprobs, n));
+        if (const auto* tlp = root.get("top_logprobs"); tlp && tlp->kind == JsonVal::JNum && std::isfinite(tlp->num)) {
+            const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), tlp->num));
+            req.top_logprobs = static_cast<int>(clamped);
         }
         if (const auto* ec = root.get("echo"); ec && ec->kind == JsonVal::JBool) {
             req.echo = ec->b;
@@ -1425,7 +1425,7 @@ public:
         if (!p) return false;
         if (p->kind == JsonVal::JStr) {
             req.raw_prompt = p->str;
-        } else if (p->kind == JsonVal::JArr && !p->arr.empty() && p->arr[0].kind == JsonVal::JStr) {
+        } else if (p->kind == JsonVal::JArr && p->arr.size() == 1 && p->arr[0].kind == JsonVal::JStr) {
             req.raw_prompt = p->arr[0].str;
         } else {
             return false;

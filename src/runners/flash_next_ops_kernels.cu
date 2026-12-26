@@ -3747,7 +3747,8 @@ void deepselect_v2_lookup_resident_slots_batch(
     int32_t* dst = (d_hot_slots_out != nullptr) ? d_hot_slots_out : desc.d_prev_hot_slots;
     kernels::deepselect::launch_deepselect_v2_lookup_resident_slots(
         desc, d_global_blks, d_row_valid_k, nullptr, dst,
-        bs, topk, stream, stride_s, d_step_idx, 0, desc.d_prev_hot_slots, /*touch_ref=*/true);
+        bs, topk, stream, stride_s, d_step_idx, 0, desc.d_prev_hot_slots, /*touch_ref=*/true,
+        /*miss_sentinel=*/-1);
 }
 
 void deepselect_v2_advance_step(int32_t* d_step_idx, cudaStream_t stream, int32_t delta) {

@@ -873,7 +873,8 @@ extern void launch_cold_kv_v2_prefetch_plan(
     const int32_t* d_selected_ids, const int32_t* d_row_valid_k, const int32_t* d_req_bases,
     int bs, int topk, cudaStream_t st_prod,
     int stride_s_override, const int32_t* d_step_idx_override, bool run_update_price,
-    bool record_event = true);
+    bool record_event = true,
+    const int32_t* d_row_req_ids = nullptr);
 extern void launch_cold_kv_v2_record_reqs_ready(ColdKvV2Handle* handle, int qi, cudaStream_t st_prod);
 extern void launch_cold_kv_v2_io_async(ColdKvV2Handle* handle, int qi);
 extern void launch_cold_kv_v2_io_on_stream(ColdKvV2Handle* handle, int qi, cudaStream_t stream);

@@ -1120,10 +1120,16 @@ public:
         kv_retrieve_stride_ = (cfg_.kv_retrieve_stride > 1)
             ? cfg_.kv_retrieve_stride
             : optc_nemo_kv_retrieve_stride();
-        cold_kv_enabled_ = cfg_.cold_kv_enabled &&
+        const bool want_cold_prefetch = cfg_.cold_kv_prefetch || optc_nemo_env_flag("OPTC_COLD_KV_PREFETCH", false);
+        const bool want_cold_kv       = cfg_.cold_kv_enabled || want_cold_prefetch;
+        if (want_cold_kv && kv_mode_ != KvMode::K8V8 && kv_mode_ != KvMode::K4V4) {
+            fprintf(stderr,
+                    "[nemochonk] Warning: Cold-KV on Mistral 5 Nano requires K8V8 or K4V4 KV mode (use --kv-mode k8v8 or k4v4); disabling Cold-KV.\n");
+        }
+        cold_kv_enabled_ = want_cold_kv &&
             (kv_mode_ == KvMode::K8V8 || kv_mode_ == KvMode::K4V4);
         cold_kv_prefetch_ = cold_kv_enabled_ &&
-            (cfg_.cold_kv_prefetch || optc_nemo_env_flag("OPTC_COLD_KV_PREFETCH", true));
+            (want_cold_prefetch || optc_nemo_env_flag("OPTC_COLD_KV_PREFETCH", true));
 
         // Extract exact NemoChonk dimensions from ParsedModelMeta
         n_layers_          = shape_.n_layers;
@@ -10219,7 +10225,9 @@ private:
                                 nt, idx_budget_, stream,
                                 use_batch_stride ? kv_retrieve_stride_ : 1,
                                 use_batch_stride ? d_batch_stride_step_ : nullptr,
-                                /*run_update_price=*/true);
+                                /*run_update_price=*/true,
+                                /*record_event=*/true,
+                                /*d_row_req_ids=*/d_row_slot_ids + r0);
                             launch_cold_kv_v2_io_async(batch_cold_kv_.get(), L.qsa_idx);
                             launch_cold_kv_v2_wait_io(batch_cold_kv_.get(), L.qsa_idx, stream);
                         }

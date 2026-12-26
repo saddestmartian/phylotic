@@ -2833,7 +2833,8 @@ void launch_cold_kv_v2_prefetch_plan(
     const int32_t* d_selected_ids, const int32_t* d_row_valid_k, const int32_t* d_req_bases,
     int bs, int topk, cudaStream_t st_prod,
     int stride_s_override, const int32_t* d_step_idx_override, bool run_update_price,
-    bool record_event
+    bool record_event,
+    const int32_t* d_row_req_ids
 ) {
     if (!handle || qi < 0 || qi >= handle->n_qsa || bs <= 0 || topk <= 0) return;
     const auto desc = handle->make_desc(qi);
@@ -2841,7 +2842,8 @@ void launch_cold_kv_v2_prefetch_plan(
         desc, d_selected_ids, d_row_valid_k, d_req_bases, handle->d_hot_slots,
         bs, topk, st_prod,
         record_event ? handle->ev_reqs_ready[static_cast<size_t>(qi)] : nullptr,
-        stride_s_override, d_step_idx_override, /*step_idx=*/0, nullptr, run_update_price);
+        stride_s_override, d_step_idx_override, /*step_idx=*/0, nullptr, run_update_price,
+        d_row_req_ids);
 }
 
 void launch_cold_kv_v2_record_reqs_ready(ColdKvV2Handle* handle, int qi, cudaStream_t st_prod) {

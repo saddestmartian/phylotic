@@ -1334,8 +1334,13 @@ void qwen4_d3b_patch_self_and_verify_slots_kernel(
         } else if (hrow != nullptr && d_blk_to_slot != nullptr) {
             if (blk >= 0 && blk < max_blocks) {
                 const int32_t s = __ldg(d_blk_to_slot + blk);
-                hrow[k] = (s >= 0) ? s : cur_phys;
-                if (s < 0) srow[k] = cur_blk;
+                if (s >= 0) {
+                    hrow[k] = s;
+                } else {
+                    // Evicted block: mark invalid (`-1`) so qsa_flash_decode skips it without duplicating `cur_blk`!
+                    srow[k] = -1;
+                    hrow[k] = 0;
+                }
             }
         }
     }
@@ -10904,7 +10909,9 @@ public:
         }
         const int prompt_pages    = (seq_len + 511) / 512;
         const int total_hot_pages = n_qsa * vram_kv_pages;
-        if (prompt_pages <= vram_kv_pages) return n_qsa;
+        // Only engage Row-Major `layer_prefill` when `vram_kv_pages < prompt_pages <= total_hot_pages`,
+        // so `linear_fits_pool` is guaranteed true (true 0-readback pooled prefill, never multi-pass host residual + Cold-KV thrash!).
+        if (prompt_pages <= vram_kv_pages || prompt_pages > total_hot_pages) return n_qsa;
         int w = total_hot_pages / std::max(1, prompt_pages);
         if (w < 1) w = 1;
         if (w > n_qsa) w = n_qsa;

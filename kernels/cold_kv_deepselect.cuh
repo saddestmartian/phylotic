@@ -983,6 +983,7 @@ void deepselect_v2_score_resident_fp8_kernel(
             size_t phys_tok = 0ULL;
             if (page_table != nullptr) {
                 const int32_t pg = __ldg(page_table + pt_base + static_cast<size_t>(jt >> 9));
+                if (pg < 0) continue;
                 phys_tok = static_cast<size_t>(pg) * 512ULL + static_cast<size_t>(jt & 511);
             } else {
                 phys_tok = static_cast<size_t>(k_base + jt);
@@ -1036,11 +1037,12 @@ void deepselect_v2_prefetch_plan_kernel(
     DeepSelectV2LayerDesc desc,
     const int32_t* __restrict__ d_selected_ids,   // [bs, topk]
     const int32_t* __restrict__ d_row_valid_k,    // optional [bs] (nullptr -> topk)
-    const int32_t* __restrict__ d_req_bases,      // optional [bs] (nullptr -> desc.d_req_bases -> 0)
+    const int32_t* __restrict__ d_req_bases,      // optional [max_slots] (nullptr -> desc.d_req_bases -> 0)
     int32_t*       __restrict__ d_hot_slots,      // [bs, topk]
     int32_t*       __restrict__ d_prev_hot_slots, // optional [bs, topk] (nullptr -> desc.d_prev_hot_slots)
     int bs, int topk,
-    int stride_s, const int32_t* __restrict__ d_step_idx, int step_idx
+    int stride_s, const int32_t* __restrict__ d_step_idx, int step_idx,
+    const int32_t* __restrict__ d_row_req_ids = nullptr // optional [bs] slot/request ID per row (nullptr -> row index b)
 ) {
     __shared__ uint32_t sh_pin_gen;
     __shared__ int32_t  sh_warp_cnt[4];
@@ -1079,11 +1081,17 @@ void deepselect_v2_prefetch_plan_kernel(
         sh_n_raw_miss = 0;
     }
     if (tid < bs && tid < kMaxBatchV2) {
-        sh_bases[tid] = (bases_ptr != nullptr) ? __ldg(bases_ptr + tid) : 0;
-        int vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + tid) : topk;
-        if (vk < 0) vk = 0;
-        if (vk > topk) vk = topk;
-        sh_valid_k[tid] = vk;
+        const int32_t req_id = (d_row_req_ids != nullptr) ? __ldg(d_row_req_ids + tid) : tid;
+        if (req_id < 0) {
+            sh_bases[tid]   = 0;
+            sh_valid_k[tid] = 0;
+        } else {
+            sh_bases[tid] = (bases_ptr != nullptr) ? __ldg(bases_ptr + req_id) : 0;
+            int vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + tid) : topk;
+            if (vk < 0) vk = 0;
+            if (vk > topk) vk = topk;
+            sh_valid_k[tid] = vk;
+        }
     }
     __syncthreads();
 
@@ -1099,15 +1107,23 @@ void deepselect_v2_prefetch_plan_kernel(
         if (idx < total_lookups) {
             const int b = idx / topk;
             const int k = idx - b * topk;
-            const int vk = (b < kMaxBatchV2)
-                ? sh_valid_k[b]
-                : ((d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + b) : topk);
+            int vk = topk;
+            int32_t req_base = 0;
+            if (b < kMaxBatchV2) {
+                vk       = sh_valid_k[b];
+                req_base = sh_bases[b];
+            } else {
+                const int32_t req_id = (d_row_req_ids != nullptr) ? __ldg(d_row_req_ids + b) : b;
+                if (req_id < 0) {
+                    vk = 0;
+                } else {
+                    vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + b) : topk;
+                    req_base = (bases_ptr != nullptr) ? __ldg(bases_ptr + req_id) : 0;
+                }
+            }
             if (k < vk) {
                 const int32_t raw_id = __ldg(d_selected_ids + idx);
                 if (raw_id >= 0) {
-                    const int32_t req_base = (b < kMaxBatchV2)
-                        ? sh_bases[b]
-                        : ((bases_ptr != nullptr) ? __ldg(bases_ptr + b) : 0);
                     blk_id = req_base + (raw_id >> blk_shift);
                     if (blk_id < 0 || blk_id >= desc.max_blocks) {
                         blk_id = -1;
@@ -1239,7 +1255,12 @@ void deepselect_v2_prepare_scatter_plan_kernel(
     if (pin_gen == 0u) pin_gen = 1u;
     *desc.d_cur_pin_gen = pin_gen;
 
-    const int32_t* bases_ptr = (d_req_bases != nullptr) ? d_req_bases : desc.d_req_bases;
+    // Solo multi-token scatter passes `d_req_ids == nullptr && d_req_bases == nullptr` with `T` up to 4096:
+    // NEVER index `desc.d_req_bases` (sized `v2_max_bs <= 64`) by token index `t` in solo mode!
+    const bool use_req_bases = (d_req_ids != nullptr || d_req_bases != nullptr);
+    const int32_t* bases_ptr = use_req_bases
+        ? ((d_req_bases != nullptr) ? d_req_bases : desc.d_req_bases)
+        : nullptr;
     const int tok_shift = desc.tok_shift;
     const int tok_mask  = (1 << tok_shift) - 1;
 
@@ -1252,7 +1273,11 @@ void deepselect_v2_prepare_scatter_plan_kernel(
         int32_t req_base = 0;
         if (bases_ptr != nullptr) {
             const int32_t req_id = (d_req_ids != nullptr) ? __ldg(d_req_ids + t) : t;
-            req_base = (req_id >= 0) ? __ldg(bases_ptr + req_id) : 0;
+            if (req_id < 0) {
+                d_scatter_phys_blk[t] = 0;
+                continue;
+            }
+            req_base = __ldg(bases_ptr + req_id);
         }
         const int32_t blk = req_base + (pos >> tok_shift);
         if (blk < 0 || blk >= desc.max_blocks) {
@@ -1320,7 +1345,8 @@ void deepselect_v2_lookup_resident_slots_kernel(
     int32_t*       __restrict__ d_hot_slots,      // [bs, topk]
     int32_t*       __restrict__ d_prev_hot_slots, // optional [bs, topk]
     int bs, int topk, int max_blocks, int blk_shift,
-    int stride_s, const int32_t* __restrict__ d_step_idx, int step_idx
+    int stride_s, const int32_t* __restrict__ d_step_idx, int step_idx,
+    int32_t miss_sentinel = 0
 ) {
     const int total = bs * topk;
     const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
@@ -1336,7 +1362,7 @@ void deepselect_v2_lookup_resident_slots_kernel(
     const int b = idx / topk;
     const int k = idx - b * topk;
     const int vk = (d_row_valid_k != nullptr) ? __ldg(d_row_valid_k + b) : topk;
-    int32_t slot = 0;
+    int32_t slot = miss_sentinel;
     if (k < vk) {
         const int32_t raw_id = __ldg(d_selected_ids + idx);
         if (raw_id >= 0) {
@@ -1508,14 +1534,15 @@ inline void launch_deepselect_v2_prefetch_plan(
     const int32_t* d_step_idx_override = nullptr,
     int step_idx = 0,
     int32_t* d_prev_hot_slots_override = nullptr,
-    bool run_update_price = true
+    bool run_update_price = true,
+    const int32_t* d_row_req_ids = nullptr
 ) {
     if (bs <= 0 || topk <= 0) return;
     const int eff_stride = (stride_s_override > 0) ? stride_s_override : desc.stride_s;
     const int32_t* eff_step_ptr = (d_step_idx_override != nullptr) ? d_step_idx_override : desc.d_step_idx;
     deepselect_v2_prefetch_plan_kernel<<<1, 128, 0, st_producer>>>(
         desc, d_selected_ids, d_row_valid_k, d_req_bases, d_hot_slots, d_prev_hot_slots_override,
-        bs, topk, eff_stride, eff_step_ptr, step_idx);
+        bs, topk, eff_stride, eff_step_ptr, step_idx, d_row_req_ids);
     if (run_update_price && desc.d_price != nullptr) {
         deepselect_v2_update_price_kernel<<<1, 32, 0, st_producer>>>(
             desc.d_price, desc.d_xfer_counts + 1, desc.layer_q, bs, topk, desc.io_depth,
@@ -1579,7 +1606,8 @@ inline void launch_deepselect_v2_lookup_resident_slots(
     const int32_t* d_step_idx_override = nullptr,
     int step_idx = 0,
     int32_t* d_prev_hot_slots_override = nullptr,
-    bool touch_ref = true
+    bool touch_ref = true,
+    int32_t miss_sentinel = 0
 ) {
     const int total = bs * topk;
     if (total <= 0) return;
@@ -1590,7 +1618,7 @@ inline void launch_deepselect_v2_lookup_resident_slots(
     deepselect_v2_lookup_resident_slots_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
         desc.d_blk_to_slot, touch_ref ? desc.d_slot_ref : nullptr,
         d_selected_ids, d_row_valid_k, eff_bases, d_hot_slots, eff_prev,
-        bs, topk, desc.max_blocks, desc.blk_shift, eff_stride, eff_step_ptr, step_idx);
+        bs, topk, desc.max_blocks, desc.blk_shift, eff_stride, eff_step_ptr, step_idx, miss_sentinel);
 }
 
 } // namespace optc::kernels::deepselect

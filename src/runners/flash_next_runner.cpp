@@ -845,6 +845,10 @@ public:
         vmm_kv_enabled_     = fn_vmm_kv_enabled();
         defect_kv_          = cfg_.defect_kv;
         cold_kv_prefetch_   = cfg_.cold_kv_prefetch || fn_env_bool("OPTC_COLD_KV_PREFETCH", false);
+        if ((cfg_.cold_kv_enabled || cold_kv_prefetch_) && defect_kv_) {
+            fprintf(stderr,
+                    "[flash-next] Warning: Cold-KV on Flash-Next requires K4V4 KV mode (not --defect-kv); disabling Cold-KV.\n");
+        }
         cold_kv_enabled_    = (cfg_.cold_kv_enabled || cold_kv_prefetch_) && !defect_kv_;
         kv_retrieve_stride_ = (std::max)(1, (cfg_.kv_retrieve_stride > 1)
             ? cfg_.kv_retrieve_stride : fn_env_int("OPTC_KV_RETRIEVE_STRIDE", 1));
@@ -8562,6 +8566,10 @@ private:
             draft_kv_slab_ptrs_dirty_ = true;
         }
         sl.reset();
+        last_batch_stride_B_ = -1;
+        if (d_batch_stride_step_ != nullptr && st_main_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main_));
+        }
         if (slot_id == 0) {
             invalidate_solo_live_state_locked();
         }
@@ -8962,6 +8970,14 @@ private:
                     cold_desc.max_blocks    = fn_launch::cold_kv_v2_max_blocks(batch_cold_kv_v2_.get());
                     cold_desc.Hkv           = qsa_hkv_;
 
+                    // Join async L-3/L-1 UVA IO BEFORE scattering new tokens into d_host_kv_uva / KV_pages_k4v4 (eliminates RAW/WAW race on partial 4-tok blocks!)
+                    if (is_decode) {
+                        const int batch_tap_l = (l == 3 && ple_loaded_ && ple_layer_idx_ == 1) ? 1 : (l - 3);
+                        if (batch_tap_l >= l_begin && l < l_end) {
+                            fn_launch::deepselect_v2_wait_io(batch_cold_kv_v2_.get(), q, stream);
+                        }
+                    }
+
                     fn_batch::launch_fn_batch_qsa_norm_rope_scatter_k4v4_cold(
                         d_qsa_qg_raw_, d_qsa_k_raw_, d_qsa_v_raw_, d_qsa_Q_, nullptr,
                         L.qsa_q_norm, L.qsa_k_norm, kv_desc, cold_desc,
@@ -9035,10 +9051,6 @@ private:
                             batch_cold_kv_v2_.get(), q, kv.KV_pages_k4v4, kv.KV_pages_sc,
                             d_batch_pf_global_blks_, d_batch_pf_valid_k_,
                             prev_hslots, T, sblk_stride, eff_stride, eff_step, stream);
-                        const int batch_tap_l = (l == 3 && ple_loaded_ && ple_layer_idx_ == 1) ? 1 : (l - 3);
-                        if (batch_tap_l >= l_begin && l < l_end) {
-                            fn_launch::deepselect_v2_wait_io(batch_cold_kv_v2_.get(), q, stream);
-                        }
                         fn_batch::launch_fn_batch_qsa_k4v4_decode_cold(
                             d_qsa_Q_, nullptr, d_qsa_qg_raw_, kv_desc, cold_desc,
                             d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
@@ -9541,6 +9553,33 @@ private:
                         std::memset(&h_batch_ple_row_ids_[static_cast<size_t>(r) * 16ULL], 0, 16ULL * sizeof(uint64_t));
                     }
                 }
+            }
+        }
+
+        // Reset StrideKV step counter whenever active batch size, slot membership, or token progression changes
+        // (prevents cross-request KV aliasing on row-indexed `d_batch_prev_sparse_blks_` / `d_prev_hot_slots`!).
+        if (d_batch_stride_step_ != nullptr && kv_retrieve_stride_ > 1) {
+            bool need_reset = (last_batch_stride_B_ != B);
+            for (int r = 0; !need_reset && r < B; ++r) {
+                const int32_t sid = meta.row_to_slot[r];
+                const int32_t pos = meta.row_pos[r];
+                if (sid != last_batch_stride_slots_[static_cast<size_t>(r)]) {
+                    need_reset = true;
+                } else if (sid >= 0) {
+                    if (pos != last_batch_stride_pos_[static_cast<size_t>(r)] + 1) {
+                        need_reset = true;
+                    } else if (pos == idx_budget_) {
+                        need_reset = true;
+                    }
+                }
+            }
+            last_batch_stride_B_ = B;
+            for (int r = 0; r < B; ++r) {
+                last_batch_stride_slots_[static_cast<size_t>(r)] = meta.row_to_slot[r];
+                last_batch_stride_pos_[static_cast<size_t>(r)]   = meta.row_pos[r];
+            }
+            if (need_reset) {
+                OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main_));
             }
         }
 
@@ -11443,6 +11482,9 @@ private:
     LazySlotStateSlab                                                   state_slab_{};
     std::array<FnBatchSlotState, fn_batch::kFnBatchMaxSlots>            batch_slots_{};
     std::array<fn_launch::PleNgramHistoryPod, fn_batch::kFnBatchMaxSlots> slot_ple_histories_{};
+    int                                                                 last_batch_stride_B_        = -1;
+    std::array<int32_t, fn_batch::kFnBatchMaxSlots>                     last_batch_stride_slots_{};
+    std::array<int32_t, fn_batch::kFnBatchMaxSlots>                     last_batch_stride_pos_{};
 
     // PR #39 Batched DFlash-2 Speculation (`c = 2..8`, 0 B idle / c=1 / c>8)
     LazySlotStateSlab                                                   draft_kv_slab_{};

@@ -493,6 +493,8 @@ public:
         layers.resize(n_qsa);
         for (int qi = 0; qi < n_qsa; ++qi) {
             auto& ls = layers[qi];
+            // Mark host_pinned_uva BEFORE cudaHostAlloc so any OOM error path in destroy() calls cudaFreeHost, never free_aligned!
+            ls.host_pinned_uva = true;
             if (cudaHostAlloc(&ls.h_kv, static_cast<size_t>(max_blocks) * blk_kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer(&ls.d_host_kv_uva, ls.h_kv, 0) != cudaSuccess) {
                 destroy();
@@ -515,7 +517,6 @@ public:
                 destroy();
                 throw std::runtime_error("ColdKvStore::init_v2: cudaMalloc failed for layer directory");
             }
-            ls.host_pinned_uva = true;
         }
 
         ds_raw_miss_cap = std::max(hot_cap, v2_max_bs * v2_max_topk);

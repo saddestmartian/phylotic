@@ -152,11 +152,40 @@ class TestPhaseECliPresets(unittest.TestCase):
             self.assertIn("1048576", cmd_m1m)
             self.assertIn("--kv-cache-dir", cmd_m1m)
 
+            # Verify Flash-Next DeepSelect v2 Cold-KV unlocks 1M (`1048576`) & 24GB (`262144`) + flag forwarding
+            a_fn_1m = ap.parse_args([
+                "run", "--model-preset", "flash-next", "--dir", str(root),
+                "--preset", "1m", "--cold-kv-prefetch", "--cold-kv-blocks", "4096",
+                "--kv-retrieve-stride", "2", "--dry-run",
+            ])
+            cmd_fn_1m, _, tier_fn_1m = cli.build_run_command(a_fn_1m, Path("phylotic-server"))
+            self.assertEqual(tier_fn_1m, "1m")
+            self.assertIn("--cold-kv-prefetch", cmd_fn_1m)
+            self.assertIn("--cold-kv-blocks", cmd_fn_1m)
+            self.assertIn("4096", cmd_fn_1m)
+            self.assertIn("--kv-retrieve-stride", cmd_fn_1m)
+            self.assertIn("2", cmd_fn_1m)
+            self.assertIn("--k4v4-only-kv", cmd_fn_1m)
+            self.assertIn("1048576", cmd_fn_1m)
+
+            # Without Cold-KV, Flash-Next 1m remains capped at VRAM-resident 262144
+            a_fn_1m_vram = ap.parse_args(["run", "--model-preset", "flash-next", "--dir", str(root), "--preset", "1m", "--dry-run"])
+            cmd_fn_1m_vram, _, _ = cli.build_run_command(a_fn_1m_vram, Path("phylotic-server"))
+            self.assertIn("262144", cmd_fn_1m_vram)
+            self.assertNotIn("1048576", cmd_fn_1m_vram)
+
+            # Flash-Next --24gb --cold-kv promotes to --cold-kv-prefetch and unlocks 262144
+            a_fn_24_cold = ap.parse_args(["run", "--model-preset", "flash-next", "--dir", str(root), "--24gb", "--cold-kv", "--dry-run"])
+            cmd_fn_24_cold, _, _ = cli.build_run_command(a_fn_24_cold, Path("phylotic-server"))
+            self.assertIn("--cold-kv-prefetch", cmd_fn_24_cold)
+            self.assertIn("262144", cmd_fn_24_cold)
+
             # Verify --dry-run CLI entrypoint returns 0 cleanly
             self.assertEqual(cli.main(["pull", "--list"]), 0)
             self.assertEqual(cli.main(["pull", "muse-glimmer", "--dir", str(root), "--dry-run"]), 0)
             self.assertEqual(cli.main(["run", "--model-preset", "muse-glimmer", "--dir", str(root), "--24gb", "--dry-run"]), 0)
             self.assertEqual(cli.main(["run", "--model-preset", "qwen4", "--dir", str(root), "--preset", "2m", "--dry-run"]), 0)
+            self.assertEqual(cli.main(["run", "--model-preset", "flash-next", "--dir", str(root), "--preset", "1m", "--cold-kv-prefetch", "--dry-run"]), 0)
 
 
 if __name__ == "__main__":
