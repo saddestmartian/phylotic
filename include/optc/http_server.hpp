@@ -78,6 +78,19 @@ struct TokenLogprobStep {
 using LogprobCallback = std::function<void(const TokenLogprobStep&)>;
 using TokenizeFn      = std::function<std::vector<int32_t>(const std::string&)>;
 
+#ifndef OPTC_RESPONSE_FORMAT_SPEC_DEFINED
+#define OPTC_RESPONSE_FORMAT_SPEC_DEFINED
+enum class ResponseFormatKind : uint8_t { Text = 0, JsonObject = 1, JsonSchema = 2 };
+
+struct ResponseFormatSpec {
+    ResponseFormatKind kind = ResponseFormatKind::Text;
+    std::string        schema_name;
+    std::string        schema_json; // Raw JSON schema string when kind == JsonSchema
+    bool               strict = true;
+    bool active() const noexcept { return kind != ResponseFormatKind::Text; }
+};
+#endif
+
 struct GenerateRequest {
     std::vector<ChatMessage> messages;
     std::vector<std::string> tools_json;
@@ -110,6 +123,8 @@ struct GenerateRequest {
     bool logprobs = false;
     int top_logprobs = 0; // clamped to 0..20
     LogprobCallback on_token_logprob;
+    // OpenAI response_format / json_schema structured outputs (Track D5; zero overhead when kind == Text)
+    ResponseFormatSpec response_format;
 };
 
 struct GenerateStats {
@@ -1216,6 +1231,48 @@ public:
         if (const auto* tlp = root.get("top_logprobs"); tlp && tlp->kind == JsonVal::JNum && std::isfinite(tlp->num)) {
             const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), tlp->num));
             req.top_logprobs = static_cast<int>(clamped);
+        }
+        if (const auto* rf = root.get("response_format")) {
+            if (rf->kind == JsonVal::JNull) {
+                // Explicit null treated as omitted -> default Text
+            } else if (rf->kind != JsonVal::JObj) {
+                return false;
+            } else {
+                const JsonVal* rtype = rf->get("type");
+                if (!rtype || rtype->kind != JsonVal::JStr) {
+                    return false;
+                }
+                if (rtype->str == "text") {
+                    req.response_format = ResponseFormatSpec{};
+                    req.response_format.kind = ResponseFormatKind::Text;
+                } else if (rtype->str == "json_object") {
+                    req.response_format = ResponseFormatSpec{};
+                    req.response_format.kind = ResponseFormatKind::JsonObject;
+                } else if (rtype->str == "json_schema") {
+                    const JsonVal* js_obj = rf->get("json_schema");
+                    if (!js_obj || js_obj->kind != JsonVal::JObj) {
+                        return false;
+                    }
+                    const JsonVal* schema = js_obj->get("schema");
+                    if (!schema || schema->kind != JsonVal::JObj) {
+                        return false;
+                    }
+                    ResponseFormatSpec spec;
+                    spec.kind = ResponseFormatKind::JsonSchema;
+                    if (const JsonVal* nm = js_obj->get("name")) {
+                        if (nm->kind != JsonVal::JStr) return false;
+                        spec.schema_name = nm->str;
+                    }
+                    if (const JsonVal* st_flag = js_obj->get("strict")) {
+                        if (st_flag->kind != JsonVal::JBool) return false;
+                        spec.strict = st_flag->b;
+                    }
+                    spec.schema_json = json_val_to_string(*schema);
+                    req.response_format = std::move(spec);
+                } else {
+                    return false;
+                }
+            }
         }
         if (const auto* ec = root.get("echo"); ec && ec->kind == JsonVal::JBool) {
             req.echo = ec->b;

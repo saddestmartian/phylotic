@@ -17,6 +17,8 @@
 
 namespace optc {
 
+using ResponseFormat = ResponseFormatSpec;
+
 inline constexpr uint64_t kWave8BHcNvfp42TMask12L = 0x001fc0000003fULL;
 inline constexpr int kServerTreeVerifyMaxNodes = 32;
 inline constexpr int kServerMaxFastChainDepth = 16;
@@ -229,6 +231,7 @@ struct BatchCapabilities {
     bool    batch_spec_default_on          = true;  // Auto-mode default when OPTC_BATCH_SPEC is unset/"auto" (set false on runners that opt in only under ForceOn)
     int32_t batch_spec_auto_max_slots      = 8;     // Max concurrent decode slots in Auto mode (clamped by batch_spec_max_slots; e.g. 3 on Qwen4)
     bool    supports_batch_logprobs        = false; // True when runner computes per-slot GPU top-K logprobs in submit_batch_step()
+    bool    supports_response_format       = false; // True when runner supports constrained JSON/schema decoding
 };
 
 // PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) unified environment controls.
@@ -417,6 +420,7 @@ struct BatchSlotInit {
     bool                     has_repetition_penalty = false;
     bool                     logprobs               = false;
     int                      top_logprobs           = 0;
+    ResponseFormatSpec       response_format;
 };
 
 struct BatchStepSeqOp {
