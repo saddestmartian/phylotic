@@ -256,10 +256,11 @@ def collect_from_server(
             "messages": entry["messages"],
             "max_tokens": entry["max_tokens"],
             "temperature": entry["temperature"],
-            "logprobs": True,
-            "top_logprobs": top_logprobs,
             "stream": False,
         }
+        if require_logprobs:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = top_logprobs
         req = urllib.request.Request(
             endpoint,
             data=json.dumps(payload).encode("utf-8"),
@@ -289,11 +290,19 @@ def collect_from_server(
                 fh.flush()
                 written += 1
         else:
+            abort_ev = threading.Event()
+
             def _worker(item: tuple[int, dict[str, Any]]) -> int:
+                if abort_ev.is_set():
+                    return 0
                 idx, entry = item
                 rec = _fetch_one(idx, entry)
+                if abort_ev.is_set():
+                    return 0
                 line = json.dumps(rec, ensure_ascii=False) + "\n"
                 with write_lock:
+                    if abort_ev.is_set():
+                        return 0
                     fh.write(line)
                     fh.flush()
                 return 1
@@ -304,6 +313,7 @@ def collect_from_server(
                     for fut in concurrent.futures.as_completed(futures):
                         written += fut.result()
                 except Exception:
+                    abort_ev.set()
                     for fut in futures:
                         fut.cancel()
                     raise

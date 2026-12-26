@@ -7938,6 +7938,7 @@ public:
                 auto make_wrap_logprob_pod = [&](size_t op_idx, int32_t wtok) -> GpuTokenLogprobPod {
                     if (op_has_logprob[op_idx]) {
                         GpuTokenLogprobPod pod = op_logprob[op_idx];
+                        if (pod.chosen_id == wtok) return pod;
                         pod.chosen_id      = wtok;
                         pod.chosen_logprob = -100.0f;
                         const int tk = (std::min)(pod.top_k, kMaxTopLogprobs);

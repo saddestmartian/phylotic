@@ -973,9 +973,10 @@ public:
                         break;
                     }
                     if (e.token_id >= 0) {
+                        const bool is_eos_entry = ((e.flags & kTokFlagEos) != 0);
                         ++worker_consumed_tokens;
-                        if (req_logprobs) {
-                            GpuTokenLogprobPod pod;
+                        if (req_logprobs && !is_eos_entry) {
+                            GpuTokenLogprobPod pod{};
                             bool has_pod = false;
                             {
                                 std::lock_guard<std::mutex> tlk(ticket->ticket_mu);
@@ -2708,8 +2709,8 @@ private:
                 } else if (hit_len) {
                     flags = static_cast<uint8_t>(kTokFlagFinish);
                 }
-                if (sl.logprobs && st_ticket && tok >= 0) {
-                    GpuTokenLogprobPod pod;
+                if (sl.logprobs && st_ticket && tok >= 0 && !is_eos) {
+                    GpuTokenLogprobPod pod{};
                     if (static_cast<size_t>(i) < out.emitted_logprobs.size()) {
                         pod = out.emitted_logprobs[static_cast<size_t>(i)];
                     } else {

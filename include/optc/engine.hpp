@@ -19373,6 +19373,14 @@ public:
 
     std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens, bool need_logits = false) {
         wait_pending_commit_on(st_main);
+        struct SuppressFusedTopkGuard {
+            bool& flag;
+            bool prev;
+            SuppressFusedTopkGuard(bool& f, bool enable) noexcept : flag(f), prev(f) {
+                if (enable) flag = true;
+            }
+            ~SuppressFusedTopkGuard() noexcept { flag = prev; }
+        } fused_topk_guard(suppress_fused_topk_logits_, need_logits);
         const int T = static_cast<int>(tokens.size());
         check_token_bounds(T, "forward_tokens_all_argmax", spec_T_cap);
         PrefillTokPosGuard tok_pos_guard(this, T > 64);
@@ -19387,7 +19395,11 @@ public:
         const bool l0_overlap_valid = graph_l0_overlap_ple && packed_h2d && (T == 1) && can_use_z4s_l0_overlap_ple(1, false)
                                    && (captured_map_b == (io_off_pos + sizeof(int32_t) - io_off_sp));
         const bool need_topk64 = (sample_temperature > 0.0f && sample_top_k > kernels::kMaxGumbelTopK);
-        const bool use_graph = (!cold_kv_blocks_graph() && !need_topk64 && git != decode_graphs.end()
+        // decode_graphs[T] captures argmax_only=false, spec_read_only=false -> writes full FP32 rt.scratch.logits
+        // unless fused top-k env overrides were enabled at capture time.
+        const bool fused_topk_conflict = need_logits && (use_lmhead_fused_topk256 || use_lmhead_fused_topk680);
+        const bool use_graph = (!cold_kv_blocks_graph() && !need_topk64 && !fused_topk_conflict
+                                && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool use_l0_overlap = use_graph && l0_overlap_valid;
         const bool out_mapped_graph = use_graph && decode_graph_mapped[T];

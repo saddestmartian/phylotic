@@ -335,11 +335,11 @@ __device__ __forceinline__ void gpu_top_logprobs_body(
         for (int w = 0; w < kGpuLogprobsNumWarps; ++w) {
             tot += sh_sum[w];
         }
-        sh_sum[0] = max_d + log((tot > 0.0) ? tot : 1.0);
+        sh_sum[0] = log((tot > 0.0) ? tot : 1.0);
     }
     __syncthreads();
 
-    const double lse      = sh_sum[0];
+    const double log_tot  = sh_sum[0];
     const int    cand_cnt = sh_cand_cnt;
 
     // ------------------------------------------------------------------------
@@ -379,7 +379,7 @@ __device__ __forceinline__ void gpu_top_logprobs_body(
                         if (wpos >= 0 && is_finite_f32(wv)) {
                             sh_cand_id[wpos]               = -1;
                             d_out[out_idx].top_ids[j]      = wid;
-                            d_out[out_idx].top_logprobs[j] = static_cast<float>(static_cast<double>(wv) - lse);
+                            d_out[out_idx].top_logprobs[j] = static_cast<float>((static_cast<double>(wv) - max_d) - log_tot);
                             sh_actual_k                    = j + 1;
                         } else {
                             sh_done = 1;
@@ -434,7 +434,7 @@ __device__ __forceinline__ void gpu_top_logprobs_body(
                     if (lane == 0) {
                         if (wid != INT32_MAX && is_finite_f32(wv)) {
                             d_out[out_idx].top_ids[j]      = wid;
-                            d_out[out_idx].top_logprobs[j] = static_cast<float>(static_cast<double>(wv) - lse);
+                            d_out[out_idx].top_logprobs[j] = static_cast<float>((static_cast<double>(wv) - max_d) - log_tot);
                             sh_prev_v                      = wv;
                             sh_prev_id                     = wid;
                             sh_actual_k                    = j + 1;
@@ -460,7 +460,7 @@ __device__ __forceinline__ void gpu_top_logprobs_body(
         if (chosen_id >= 0 && chosen_id < vocab_size) {
             const float cv = load_logit_f32(row, chosen_id);
             if (is_finite_f32(cv)) {
-                chosen_lp = static_cast<float>(static_cast<double>(cv) - lse);
+                chosen_lp = static_cast<float>((static_cast<double>(cv) - max_d) - log_tot);
             }
         }
         d_out[out_idx].chosen_id      = chosen_id;
