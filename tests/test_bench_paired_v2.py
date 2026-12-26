@@ -1033,6 +1033,7 @@ class TestCliHelpAndDepthParsing(unittest.TestCase):
             ["warm-ttft", "--help"],
             ["depth-panel", "--help"],
             ["sam", "--help"],
+            ["step5b-gates", "--help"],
         ):
             res = subprocess.run(
                 [sys.executable, str(SCRIPTS_DIR / "bench_paired_v2.py"), *argv],
@@ -1043,6 +1044,87 @@ class TestCliHelpAndDepthParsing(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, msg=f"argv={argv} stderr={res.stderr}")
             self.assertTrue(res.stdout.strip())
+
+
+class TestStep5bGatesIntegrationAndHelpers(unittest.TestCase):
+    def test_d7_helper_functions(self) -> None:
+        d7 = bp2._load_step5b_gates_module()
+        self.assertEqual(d7.normalize_families("qwen4,muse,nano,flash-next"), ["qwen4", "muse", "nano", "flash-next"])
+        self.assertEqual(d7.normalize_families("muse-glimmer,nemochonk,flash_next"), ["muse", "nano", "flash-next"])
+        with self.assertRaises(ValueError):
+            d7.normalize_families("nonexistent_family")
+
+        self.assertEqual(d7.first_diff_index("abc", "abc"), -1)
+        self.assertEqual(d7.first_diff_index("abc", "axc"), 1)
+
+        v_mb, key_mb = d7.extract_vram_used_mb({"vram_used_mb": 34.0, "vram_used_mib": 1200.0})
+        self.assertEqual((v_mb, key_mb), (34.0, "vram_used_mb"))
+        v_mib, key_mib = d7.extract_vram_used_mb({"vram_used_mib": 512.5})
+        self.assertEqual((v_mib, key_mib), (512.5, "vram_used_mib"))
+        with self.assertRaises(RuntimeError):
+            d7.extract_vram_used_mb({"status": "ok"})
+
+        cmd = d7.build_fixture_server_cmd(
+            Path("phylotic-server"),
+            model_path=Path("m.jane"),
+            tokenizer_path=Path("tok.json"),
+            ple_file=Path("m.ple"),
+            models_dir=Path("mdir"),
+        )
+        self.assertIn("--port", cmd)
+        self.assertIn("0", cmd)
+        self.assertIn("--sam-max-k", cmd)
+        self.assertIn("63", cmd)
+        self.assertIn("--ple-file", cmd)
+        self.assertIn("--models-dir", cmd)
+
+    def test_bench_paired_step5b_gates_cli_pass_and_fail(self) -> None:
+        d7 = bp2._load_step5b_gates_module()
+
+        # 1. Clean mock server via top-level `--step5b-gates` shorthand -> PASS (rc=0) + JSON/MD artifacts
+        with tempfile.TemporaryDirectory() as td, d7._MockStep5bServer() as srv:
+            out_json = Path(td) / "step5b.json"
+            out_md = Path(td) / "step5b.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = bp2.main(
+                    [
+                        "--step5b-gates",
+                        "--url",
+                        srv.base_url,
+                        "--hot-swap-targets",
+                        "muse/muse_mini.jane,qwen4/qwen4_mini_m8.jane",
+                        "--out-json",
+                        str(out_json),
+                        "--out-md",
+                        str(out_md),
+                    ]
+                )
+            self.assertEqual(rc, 0, msg=buf.getvalue())
+            rep = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(rep["command"], "step5b-gates")
+            self.assertTrue(rep["passed"])
+            self.assertEqual(len(rep["results"]["gates"]), 4)
+            self.assertTrue(all(g["passed"] for g in rep["results"]["gates"]))
+            md_txt = out_md.read_text(encoding="utf-8")
+            self.assertIn("Step 5b Determinism & Parity Regression Gates", md_txt)
+            self.assertIn("gate4_hotswap_vram_leak", md_txt)
+
+        # 2. Faulty mock server (warm parity break + SAM bleed) via `step5b-gates` subcommand -> FAIL (rc=2)
+        with d7._MockStep5bServer(break_warm_parity=True, inject_sam_bleed=True) as srv:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_fail = bp2.main(["step5b-gates", "--url", srv.base_url])
+            self.assertEqual(rc_fail, 2)
+            self.assertIn("FAIL", buf.getvalue())
+
+    def test_d7_self_test_entrypoint(self) -> None:
+        d7 = bp2._load_step5b_gates_module()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = d7.main(["--self-test"])
+        self.assertEqual(rc, 0)
+        self.assertIn("[PASS]", buf.getvalue())
 
 
 if __name__ == "__main__":

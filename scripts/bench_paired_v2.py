@@ -23,6 +23,9 @@ Implements Devloop Shift-Left & `/inference-loop` benchmark invariants for `phyl
                         `emit/r`) across configurable context depths with optional needle checks.
       * `sam`         — Code-edit `SAM K=63` throughput + exactness check (repeatability and
                         optional `--verify-no-sam` exact parity).
+      * `step5b-gates` (or `--step5b-gates`) — Permanent Track D D7 Step 5b regression gates
+                        (`cold==warm`, seeded sampling invariance, `SAM K=63` isolation, and
+                        optional `2x` hot-swap VRAM leak gate) against live servers.
 
 Pure Python standard library (zero third-party dependencies).
 """
@@ -32,6 +35,7 @@ import argparse
 import csv
 import datetime
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -2213,6 +2217,131 @@ def cmd_sam(args: argparse.Namespace) -> int:
     return 0 if exactness_passed else 2
 
 
+def _load_step5b_gates_module() -> Any:
+    """Lazily loads `tests/test_d7_step5b_regression_gates.py` as a reusable module."""
+    mod_name = "_phylotic_d7_step5b_regression_gates"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    gates_path = Path(__file__).resolve().parent.parent / "tests" / "test_d7_step5b_regression_gates.py"
+    if not gates_path.is_file():
+        raise FileNotFoundError(f"Step 5b regression gates module not found: {gates_path}")
+    spec = importlib.util.spec_from_file_location(mod_name, str(gates_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to construct module spec for {gates_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def format_step5b_gates_markdown(report: dict[str, Any]) -> str:
+    res = report.get("results") or {}
+    gates = res.get("gates") or []
+    verdict = "PASS" if report.get("passed") else "FAIL"
+    lines = [
+        f"## Step 5b Determinism & Parity Regression Gates — **{verdict}**",
+        "",
+        "| Gate | Status | Summary |",
+        "|------|--------|---------|",
+    ]
+    for g in gates:
+        st = "PASS" if g.get("passed") else "FAIL"
+        lines.append(f"| `{g.get('gate', '')}` | **{st}** | {g.get('summary', '')} |")
+    return "\n".join(lines)
+
+
+def cmd_step5b_gates(args: argparse.Namespace) -> int:
+    bin_id: BinaryIdentity | None = None
+    if args.binary is not None:
+        bin_id = verify_binary_sha256(args.binary, expect_sha256=args.expect_sha256, label="binary")
+        print(f"[SHA256] binary {bin_id.name}: {bin_id.sha256}", flush=True)
+        if args.print_sha256:
+            return 0
+    elif args.print_sha256:
+        raise ValueError("--print-sha256 requires --binary")
+    elif not args.url:
+        raise ValueError("`step5b-gates` requires either --binary or --url")
+
+    hs_targets: tuple[str, str] | None = None
+    raw_hs = (args.hot_swap_targets or "").strip()
+    if raw_hs:
+        parts = [p.strip() for p in raw_hs.split(",") if p.strip()]
+        if len(parts) != 2:
+            raise ValueError("--hot-swap-targets expects two comma-separated catalog keys: modelA,modelB")
+        hs_targets = (parts[0], parts[1])
+
+    gates_mod = _load_step5b_gates_module()
+    budget = StageBudget("step5b-gates", args.stage_timeout)
+
+    if args.url:
+        preflight = {"skipped": True, "mode": "attach_url"}
+        health = http_get_json(f"{args.url.rstrip('/')}/health", timeout_s=min(10.0, budget.remaining_s()))
+        model_id = args.model_id or health.get("model_id") or "phylotic"
+        results = gates_mod.run_gates_against_url(
+            args.url,
+            tag=model_id,
+            model=model_id,
+            max_tokens=int(args.max_tokens),
+            seed=int(args.seed),
+            hot_swap_targets=hs_targets,
+            vram_drift_limit_mb=float(args.vram_drift_limit_mb),
+            timeout_s=budget.effective_request_timeout(args.request_timeout),
+        )
+    else:
+        preflight = run_gpu_preflight_guard(swap_url=args.swap_url, skip_gpu_guard=args.skip_gpu_guard)
+        extra_env = parse_env_overrides(args.env)
+        cmd = build_phylotic_server_cmd(args.binary, args)
+        tmp_ctx = tempfile.TemporaryDirectory(prefix="phylotic_step5b_gates_") if args.log_dir is None else None
+        try:
+            log_dir = Path(args.log_dir) if args.log_dir is not None else Path(tmp_ctx.name)
+            with ServerProcess(
+                cmd=cmd,
+                host=args.host,
+                port=args.port,
+                log_path=log_dir / "step5b_gates.log",
+                boot_timeout_s=min(args.boot_timeout, budget.remaining_s()),
+                extra_env=extra_env,
+            ) as srv:
+                health = srv.health_info
+                model_id = args.model_id or health.get("model_id") or "phylotic"
+                results = gates_mod.run_gates_against_url(
+                    srv.base_url,
+                    tag=model_id,
+                    model=model_id,
+                    max_tokens=int(args.max_tokens),
+                    seed=int(args.seed),
+                    hot_swap_targets=hs_targets,
+                    vram_drift_limit_mb=float(args.vram_drift_limit_mb),
+                    timeout_s=budget.effective_request_timeout(args.request_timeout),
+                )
+        finally:
+            if tmp_ctx is not None:
+                tmp_ctx.cleanup()
+
+    passed = bool(results.get("passed"))
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "command": "step5b-gates",
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "passed": passed,
+        "preflight": preflight,
+        "binary": asdict(bin_id) if bin_id else None,
+        "server_info": {"health": health},
+        "config": {
+            "max_tokens": int(args.max_tokens),
+            "seed": int(args.seed),
+            "hot_swap_targets": list(hs_targets) if hs_targets else None,
+            "vram_drift_limit_mb": float(args.vram_drift_limit_mb),
+        },
+        "results": results,
+    }
+    md = format_step5b_gates_markdown(report)
+    report["markdown"] = md
+    _write_outputs(report, md, args)
+    return 0 if passed else 2
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
@@ -2278,6 +2407,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--binary", type=Path, default=None, help="Binary path for top-level --print-sha256 / --expect-sha256 check")
     ap.add_argument("--expect-sha256", default=None, help="Expected 64-hex SHA-256 digest for top-level binary check")
     ap.add_argument("--print-sha256", action="store_true", help="Print SHA-256 of --binary and exit 0")
+    ap.add_argument(
+        "--step5b-gates",
+        action="store_true",
+        help="Shorthand to invoke the `step5b-gates` subcommand against --url or --binary",
+    )
 
     sub = ap.add_subparsers(dest="command", required=False)
 
@@ -2372,12 +2506,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sam.add_argument("--verify-no-sam", action="store_true", help="Also run --no-sam reference pass and assert byte-exact TVD=0 parity")
     p_sam.set_defaults(func=cmd_sam)
 
+    # 5) step5b-gates
+    p_s5b = sub.add_parser(
+        "step5b-gates",
+        parents=[common],
+        help="Run Track D D7 Step 5b regression gates (cold==warm, seed=1337, SAM isolation, optional 2x hot-swap)",
+    )
+    p_s5b.add_argument("--url", default="", help="Attach to an already-running server URL instead of launching --binary")
+    p_s5b.add_argument("--max-tokens", type=int, default=24, help="Max completion tokens per gate probe (default: 24)")
+    p_s5b.add_argument("--seed", type=int, default=1337, help="Seed for Gate 2 sampled invariance (default: 1337)")
+    p_s5b.add_argument(
+        "--hot-swap-targets",
+        default="",
+        help="Optional 'modelA,modelB' catalog keys to also execute Gate 4 (2x hot-swap VRAM leak check)",
+    )
+    p_s5b.add_argument(
+        "--vram-drift-limit-mb",
+        type=float,
+        default=4.0,
+        help="Max allowed steady-state VRAM drift in MiB across 2x hot-swap (default: 4.0)",
+    )
+    p_s5b.set_defaults(func=cmd_step5b_gates)
+
     return ap
+
+
+def _normalize_argv(argv: list[str] | None) -> list[str]:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    known_cmds = {"paired", "warm-ttft", "depth-panel", "sam", "step5b-gates"}
+    if "--step5b-gates" in raw and not any(tok in known_cmds for tok in raw):
+        rest = [tok for tok in raw if tok != "--step5b-gates"]
+        return ["step5b-gates", *rest]
+    return raw
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = build_arg_parser()
-    args = ap.parse_args(argv)
+    args = ap.parse_args(_normalize_argv(argv))
 
     if args.command is None:
         if args.print_sha256 or args.expect_sha256:
