@@ -291,25 +291,25 @@ std::string canonical_path_key(const std::filesystem::path& p) {
     return s;
 }
 
-int recommended_max_ctx(const std::string& family, const std::string& mem_preset, int n_layers, int fallback_ctx) {
+int recommended_max_ctx(const std::string& family, const std::string& mem_preset, int n_layers, int fallback_ctx, bool cold_kv_enabled = false) {
     if (n_layers > 0 && n_layers < 16) {
         return (fallback_ctx > 0) ? fallback_ctx : 512;
     }
     if (mem_preset == "24gb") {
         if (family == "qwen4" || family == "muse-glimmer") return 262144;
         if (family == "mistral5-nano") return 65536;
-        if (family == "flash-next") return 32768;
+        if (family == "flash-next") return cold_kv_enabled ? 262144 : 32768;
         return 65536;
     }
     if (mem_preset == "1m") {
         if (family == "qwen4") return 1064960;
         if (family == "muse-glimmer" || family == "mistral5-nano") return 1048576;
-        if (family == "flash-next") return 262144;
+        if (family == "flash-next") return cold_kv_enabled ? 1048576 : 262144;
         return 1048576;
     }
     if (mem_preset == "2m") {
         if (family == "qwen4" || family == "mistral5-nano") return 2097152;
-        if (family == "flash-next") return 524288;
+        if (family == "flash-next") return cold_kv_enabled ? 1048576 : 524288;
         if (family == "muse-glimmer") return 1048576;
         return 2097152;
     }
@@ -1143,12 +1143,12 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
         if (!opts.explicit_prefill_chunk) cfg.prefill_chunk_override = 4096;
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144, cfg.cold_kv_enabled);
         }
     } else if (opts.mem_preset == "1m") {
         if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960, cfg.cold_kv_enabled);
         }
     } else if (opts.mem_preset == "2m") {
         if (!opts.explicit_kv_mode) {
@@ -1168,7 +1168,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             fprintf(stderr, "[OPTC-SERVER] Warning: --preset 2m combined with explicit non-defect KV mode; VRAM may exceed 32 GB at 2M context.\n");
         }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
-            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "2m", 40, 2097152);
+            cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "2m", 40, 2097152, cfg.cold_kv_enabled);
         }
     }
 

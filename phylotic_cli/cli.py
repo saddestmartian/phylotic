@@ -469,6 +469,12 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         cmd += ["--kv-cache-dir", args.kv_cache_dir]
     if getattr(args, "cold_kv", False):
         cmd += ["--cold-kv"]
+    if getattr(args, "cold_kv_prefetch", False):
+        cmd += ["--cold-kv-prefetch"]
+    if getattr(args, "cold_kv_blocks", 0):
+        cmd += ["--cold-kv-blocks", str(int(args.cold_kv_blocks))]
+    if getattr(args, "kv_retrieve_stride", 0) and int(args.kv_retrieve_stride) > 1:
+        cmd += ["--kv-retrieve-stride", str(int(args.kv_retrieve_stride))]
     if getattr(args, "vocab_block", False):
         cmd += ["--vocab-block"]
     if getattr(args, "lsa_indexer", False):
@@ -784,7 +790,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--loop-dir", default="", help="Optional path to LoopAdapter checkpoint directory (required for --loop-depth 2 or 3)")
     p_run.add_argument("--loop-gate", nargs="?", const="dynamic", default="", choices=["off", "dynamic", "auto", "on"], help="Enable dynamic per-token Loop-2 entropy/routing gate (B5; bare flag defaults to dynamic)")
     p_run.add_argument("--kv-mode", choices=["bf16", "k8v8", "k4v4", "defect", "nvfp4"], default="", help="Explicit KV storage mode override")
-    p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV (Qwen4 K8V8)")
+    p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV")
+    p_run.add_argument("--cold-kv-prefetch", action="store_true", help="Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident")
+    p_run.add_argument("--cold-kv-blocks", type=int, default=0, help="GPU Hot-LRU block/micro-page budget per sparse layer for Cold-KV")
+    p_run.add_argument("--kv-retrieve-stride", type=int, default=1, help="StrideKV batch-synchronized sparse retrieval stride (1=every step, 2=skip odd steps)")
     p_run.add_argument("--vocab-block", action="store_true", help="Enable lossless vocab-block-v1 embed_tokens compression")
     p_run.add_argument("--lsa-indexer", action="store_true", help="Enable Ward-sealed LSA QSA indexer")
     p_run.add_argument("--max-slots", type=int, default=0, help="Max concurrent continuous-batching slots (1..64)")
