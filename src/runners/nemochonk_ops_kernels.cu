@@ -14,6 +14,7 @@
 #include "nemochonk_ops.cuh"
 #include "vocab_block_v1.cuh"
 #include "cold_kv_deepselect.cuh"
+#include "gpu_top_logprobs.cuh"
 
 #include <cstddef>
 #include <cstring>
@@ -2299,6 +2300,23 @@ void launch_sample_logits(
         nemo_sample_topk_stage2_kernel<<<T, 256, 0, stream>>>(
             blk_val, blk_idx, d_sp, pos_ids, out_tok, out_tok_mapped);
     }
+}
+
+void launch_nemo_gpu_top_logprobs(
+    const float* d_logits,
+    const int32_t* d_row_indices,
+    const int32_t* d_chosen_ids,
+    const int32_t* d_top_ks,
+    optc::GpuTokenLogprobPod* d_out,
+    int n_rows,
+    int vocab_size,
+    size_t row_stride,
+    int uniform_top_k,
+    cudaStream_t stream
+) {
+    optc::kernels::launch_gpu_top_logprobs(
+        d_logits, d_row_indices, d_chosen_ids, d_top_ks, d_out,
+        n_rows, vocab_size, row_stride, uniform_top_k, stream);
 }
 
 void launch_while_init(
