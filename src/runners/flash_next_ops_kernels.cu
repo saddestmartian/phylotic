@@ -14,6 +14,7 @@
 #include "qsa_defect_kv.cuh"
 #include "gdn_tc_prefill.cuh"
 #include "cold_kv_deepselect.cuh"
+#include "gpu_top_logprobs.cuh"
 
 #include <algorithm>
 #include <cstddef>
@@ -2637,6 +2638,23 @@ void sample_logits(
         fn_sample_topk_kernel<<<T, 256, 0, stream>>>(
             logits, token_counts, d_sp, d_use_pen, d_pos_ids, d_out_tok, d_mapped_out_tok, T, V);
     }
+}
+
+void gpu_top_logprobs(
+    const float* d_logits,
+    const int32_t* d_row_indices,
+    const int32_t* d_chosen_ids,
+    const int32_t* d_top_ks,
+    optc::GpuTokenLogprobPod* d_out,
+    int n_rows,
+    int vocab_size,
+    size_t row_stride,
+    int uniform_top_k,
+    cudaStream_t stream
+) {
+    kernels::launch_gpu_top_logprobs(
+        d_logits, d_row_indices, d_chosen_ids, d_top_ks, d_out,
+        n_rows, vocab_size, row_stride, uniform_top_k, stream);
 }
 
 void record_tokens(

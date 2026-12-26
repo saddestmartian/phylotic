@@ -10,6 +10,7 @@
 #include "optc/paged_kv_pool.hpp"
 #include "dense_hybrid_batch_attn.cuh"
 #include "dflash2_batch_drafter.cuh"
+#include "gpu_top_logprobs.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -517,6 +518,27 @@ void launch_dflash2_batch_extract_draft_tokens(
     kd::launch_dflash2_batch_extract_draft_tokens(
         seq_anchor_tok, seq_row_start, draft_toks_in, out_verify_tok,
         n_seqs, T_verify, input_is_compacted, vocab_ids, stream);
+}
+
+// ============================================================================
+// Group E Launcher Implementation (Track D5 On-GPU Top-K Logprobs)
+// ============================================================================
+
+void launch_dense_gpu_top_logprobs(
+    const float* d_logits,
+    const int32_t* d_row_indices,
+    const int32_t* d_chosen_ids,
+    const int32_t* d_top_ks,
+    optc::GpuTokenLogprobPod* d_out,
+    int n_rows,
+    int vocab_size,
+    size_t row_stride,
+    int uniform_top_k,
+    cudaStream_t stream
+) {
+    kd::launch_gpu_top_logprobs(
+        d_logits, d_row_indices, d_chosen_ids, d_top_ks, d_out,
+        n_rows, vocab_size, row_stride, uniform_top_k, stream);
 }
 
 } // namespace optc::dense_launch

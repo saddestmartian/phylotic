@@ -228,6 +228,7 @@ struct BatchCapabilities {
     int32_t batch_spec_max_k_high          = 3;     // Scheduler upper cap for draft count K at c in [5..8] (B = K+1 <= 4; scheduler ceiling T_verify <= 32, runners may enforce tighter caps e.g. T_verify <= 16 on Qwen4/Muse)
     bool    batch_spec_default_on          = true;  // Auto-mode default when OPTC_BATCH_SPEC is unset/"auto" (set false on runners that opt in only under ForceOn)
     int32_t batch_spec_auto_max_slots      = 8;     // Max concurrent decode slots in Auto mode (clamped by batch_spec_max_slots; e.g. 3 on Qwen4)
+    bool    supports_batch_logprobs        = false; // True when runner computes per-slot GPU top-K logprobs in submit_batch_step()
 };
 
 // PR #39 Batched Speculation (`c = 2..8`, auto-disabled `c > 8`) unified environment controls.
@@ -414,6 +415,8 @@ struct BatchSlotInit {
     bool                     has_presence_penalty   = false;
     bool                     has_frequency_penalty  = false;
     bool                     has_repetition_penalty = false;
+    bool                     logprobs               = false;
+    int                      top_logprobs           = 0;
 };
 
 struct BatchStepSeqOp {
@@ -425,7 +428,25 @@ struct BatchStepSeqOp {
     bool    emit_logits     = false;
     int32_t max_emit_tokens = 1;     // Remaining token budget for this slot (clamps K_i <= max_emit_tokens - 1)
     bool    allow_spec      = false; // Per-slot scheduler permission (false if prefill/penalties/stopped/etc.)
+    bool    logprobs        = false; // Request per-token GPU top-K logprobs for emitted tokens
+    int32_t top_logprobs    = 0;     // Requested K in [0..kMaxTopLogprobs] when logprobs == true
 };
+
+// Compact fixed-size POD for GPU->Host top-K logprob handoff (176 B, 16-byte aligned; C++ & CUDA compatible).
+#ifndef OPTC_GPU_TOKEN_LOGPROB_POD_DEFINED
+#define OPTC_GPU_TOKEN_LOGPROB_POD_DEFINED
+struct alignas(16) GpuTokenLogprobPod {
+    int32_t chosen_id      = -1;
+    float   chosen_logprob = -100.0f;
+    int32_t top_k          = 0;
+    int32_t _pad           = 0;
+    int32_t top_ids[kMaxTopLogprobs]      = {};
+    float   top_logprobs[kMaxTopLogprobs] = {};
+};
+#endif
+static_assert(kMaxTopLogprobs == 20, "GpuTokenLogprobPod expects kMaxTopLogprobs == 20");
+static_assert(sizeof(GpuTokenLogprobPod) == 176 && alignof(GpuTokenLogprobPod) == 16,
+              "GpuTokenLogprobPod layout mismatch");
 
 struct BatchStepPlan {
     uint64_t                    step_id         = 0;
@@ -449,6 +470,7 @@ struct BatchStepSlotOutput {
     bool        failed             = false;
     std::string error_msg;
     int32_t     pages_allocated    = 0; // Exact physical KV pages currently owned by `slot_id` after step (P0-6!)
+    std::vector<GpuTokenLogprobPod> emitted_logprobs; // Empty when logprobs == false (0 allocs on hot path)
 };
 
 struct BatchStepResult {
@@ -526,6 +548,13 @@ public:
     {
         (void)token_id; (void)utf8_carry; (void)out_piece;
         return false;
+    }
+    virtual std::string decode_single_token_raw(int32_t token_id) const {
+        std::string carry;
+        std::string piece;
+        decode_token_piece(token_id, carry, piece);
+        if (!carry.empty()) piece += carry;
+        return piece;
     }
     virtual bool is_eos_token_id(int32_t token_id) const noexcept {
         (void)token_id;
@@ -651,6 +680,37 @@ inline TokenLogprobStep compute_token_logprob_step_from_logits(
             e.token_id = top_ids[idx];
             e.token    = decode_token_fn(e.token_id);
             e.logprob  = static_cast<float>(static_cast<double>(top_vals[idx]) - lse);
+            step.top_logprobs.push_back(std::move(e));
+        }
+    }
+    return step;
+}
+
+// Convert a compact GPU-produced `GpuTokenLogprobPod` into an OpenAI `TokenLogprobStep`
+// using the exact same single-token decoding contract as `compute_token_logprob_step_from_logits`.
+template <typename DecodeTokenFn>
+inline TokenLogprobStep gpu_logprob_pod_to_step(
+    const GpuTokenLogprobPod& pod,
+    int vocab_size,
+    DecodeTokenFn&& decode_token_fn)
+{
+    TokenLogprobStep step;
+    step.token_id = pod.chosen_id;
+    step.token    = (pod.chosen_id >= 0 && (vocab_size <= 0 || pod.chosen_id < vocab_size))
+                        ? decode_token_fn(pod.chosen_id)
+                        : std::string{};
+    step.logprob  = std::isfinite(pod.chosen_logprob) ? pod.chosen_logprob : -100.0f;
+
+    const int k = (std::max)(0, (std::min)(static_cast<int>(pod.top_k), kMaxTopLogprobs));
+    if (k > 0) {
+        step.top_logprobs.reserve(static_cast<size_t>(k));
+        for (int j = 0; j < k; ++j) {
+            const int32_t tid = pod.top_ids[j];
+            if (tid < 0 || (vocab_size > 0 && tid >= vocab_size)) continue;
+            TopLogprobEntry e;
+            e.token_id = tid;
+            e.token    = decode_token_fn(tid);
+            e.logprob  = std::isfinite(pod.top_logprobs[j]) ? pod.top_logprobs[j] : -100.0f;
             step.top_logprobs.push_back(std::move(e));
         }
     }

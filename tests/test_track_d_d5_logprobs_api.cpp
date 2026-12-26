@@ -20,6 +20,7 @@
 #include "optc/runner_factory.hpp"
 #include "optc/tokenizer.hpp"
 
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -168,7 +170,27 @@ static void test_logprob_extractor_math() {
     for (const auto& e : s20.top_logprobs) prob_sum += std::exp(static_cast<double>(e.logprob));
     CHECK(prob_sum > 0.0 && prob_sum <= 1.0 + 1e-5);
 
-    std::printf("[PASS] compute_token_logprob_step_from_logits (FP64 LSE, +1000 shift, NaN/-Inf, tie-break, clamp<=20)\n");
+    // Verify gpu_logprob_pod_to_step() matches compute_token_logprob_step_from_logits() exactly
+    GpuTokenLogprobPod pod;
+    pod.chosen_id      = s.token_id;
+    pod.chosen_logprob = s.logprob;
+    pod.top_k          = static_cast<int32_t>(s.top_logprobs.size());
+    for (size_t j = 0; j < s.top_logprobs.size(); ++j) {
+        pod.top_ids[j]      = s.top_logprobs[j].token_id;
+        pod.top_logprobs[j] = s.top_logprobs[j].logprob;
+    }
+    const TokenLogprobStep from_pod = gpu_logprob_pod_to_step(pod, static_cast<int>(logits.size()), dec);
+    CHECK(from_pod.token_id == s.token_id);
+    CHECK(from_pod.token == s.token);
+    CHECK(std::fabs(from_pod.logprob - s.logprob) < 1e-6f);
+    CHECK(from_pod.top_logprobs.size() == s.top_logprobs.size());
+    for (size_t j = 0; j < s.top_logprobs.size(); ++j) {
+        CHECK(from_pod.top_logprobs[j].token_id == s.top_logprobs[j].token_id);
+        CHECK(from_pod.top_logprobs[j].token == s.top_logprobs[j].token);
+        CHECK(std::fabs(from_pod.top_logprobs[j].logprob - s.top_logprobs[j].logprob) < 1e-6f);
+    }
+
+    std::printf("[PASS] compute_token_logprob_step_from_logits & gpu_logprob_pod_to_step (FP64 LSE, +1000 shift, NaN/-Inf, tie-break, clamp<=20)\n");
 }
 
 static void test_request_parsing() {
@@ -462,6 +484,355 @@ static void test_http_server_d5_endpoints(const std::string& tok_path, const std
     srv_thr.join();
 }
 
+// ============================================================================
+// MockBatchLogprobsRunner: exercises BatchCapabilities::supports_batch_logprobs
+// through BatchScheduler (both false -> solo_only AND true -> concurrent c=4 BATCH!)
+// ============================================================================
+class MockBatchLogprobsRunner final : public IModelRunner {
+public:
+    static constexpr int kVocabSize = 256;
+
+    bool enable_batch_logprobs = true;
+    std::atomic<bool> hold_solo_gate{false};
+    std::atomic<bool> entered_solo{false};
+    std::atomic<int>  solo_logprob_calls{0};
+    std::atomic<int>  batch_step_calls{0};
+    std::atomic<int>  max_concurrent_logprob_ops{0};
+    mutable std::atomic<int> raw_decode_calls{0};
+
+    struct SlotState {
+        bool occupied     = false;
+        bool logprobs     = false;
+        int  top_logprobs = 0;
+        int  prompt_len   = 0;
+        int  step_emitted = 0;
+        int  tag          = 0;
+    };
+
+    mutable std::mutex mu_;
+    SlotState slots_[8]{};
+
+    RunnerInfo info() const override {
+        RunnerInfo ri;
+        ri.model_id    = "D5-MockBatchLogprobs";
+        ri.arch_family = "mock_batch_lp";
+        ri.max_context = 4096;
+        ri.vocab_size  = kVocabSize;
+        return ri;
+    }
+
+    bool supports_continuous_batching() const noexcept override { return true; }
+
+    BatchCapabilities batch_capabilities() const override {
+        BatchCapabilities c;
+        c.supports_continuous_batching = true;
+        c.supports_solo_promotion      = false;
+        c.supports_batch_speculation   = true;
+        c.supports_batch_logprobs      = enable_batch_logprobs;
+        c.max_slots_hardware           = 8;
+        c.max_slots_configured         = 8;
+        c.context_pool_tokens          = 8192;
+        c.kv_page_tokens               = 512;
+        c.total_kv_pages               = 16;
+        c.recommended_b_tok            = 512;
+        c.max_prefill_b_tok            = 512;
+        return c;
+    }
+
+    bool tokenize_for_batch(
+        const GenerateRequest& req,
+        std::vector<int32_t>& out_tokens,
+        std::string& err_out) const override
+    {
+        (void)err_out;
+        out_tokens.clear();
+        const int tag = static_cast<int>((req.seed > 0) ? (req.seed & 0x3Fu) : 1u);
+        out_tokens.push_back(10 + tag);
+        out_tokens.push_back(20 + tag);
+        out_tokens.push_back(30 + tag);
+        return true;
+    }
+
+    bool decode_token_piece(
+        int32_t token_id,
+        std::string& utf8_carry,
+        std::string& out_piece) const override
+    {
+        (void)utf8_carry;
+        out_piece = "T" + std::to_string(token_id) + " ";
+        return true;
+    }
+
+    std::string decode_single_token_raw(int32_t token_id) const override {
+        raw_decode_calls.fetch_add(1, std::memory_order_relaxed);
+        return "RAW_" + std::to_string(token_id);
+    }
+
+    bool is_eos_token_id(int32_t token_id) const noexcept override {
+        return token_id == 0;
+    }
+
+    bool batch_admit_slot(const BatchSlotInit& init, int32_t& out_cache_n, std::string& err_out) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (init.slot_id < 0 || init.slot_id >= 8) {
+            err_out = "slot_id out of range";
+            return false;
+        }
+        auto& sl = slots_[init.slot_id];
+        sl.occupied     = true;
+        sl.logprobs     = init.logprobs;
+        sl.top_logprobs = init.top_logprobs;
+        sl.prompt_len   = static_cast<int>(init.prompt_tokens.size());
+        sl.step_emitted = 0;
+        sl.tag          = init.prompt_tokens.empty() ? 1 : (init.prompt_tokens[0] - 10);
+        out_cache_n     = 0;
+        return true;
+    }
+
+    void batch_release_slot(int32_t slot_id) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (slot_id >= 0 && slot_id < 8) {
+            slots_[slot_id] = SlotState{};
+        }
+    }
+
+    static GpuTokenLogprobPod make_deterministic_pod(int32_t chosen_id, int top_k) {
+        GpuTokenLogprobPod pod;
+        pod.chosen_id      = chosen_id;
+        pod.chosen_logprob = -0.25f;
+        const int k        = (std::max)(0, (std::min)(top_k, kMaxTopLogprobs));
+        pod.top_k          = k;
+        for (int j = 0; j < k; ++j) {
+            pod.top_ids[j]      = (j == 0) ? chosen_id : ((chosen_id + j) % (kVocabSize - 1) + 1);
+            pod.top_logprobs[j] = -0.25f - static_cast<float>(j) * 0.5f;
+        }
+        return pod;
+    }
+
+    BatchStepResult submit_batch_step(const BatchStepPlan& plan) override {
+        std::lock_guard<std::mutex> lk(mu_);
+        batch_step_calls.fetch_add(1, std::memory_order_relaxed);
+        BatchStepResult res;
+        res.ok = true;
+        res.step_ms = 0.2;
+
+        int lp_ops_in_step = 0;
+        for (const auto& op : plan.seq_ops) {
+            if (op.slot_id < 0 || op.slot_id >= 8) continue;
+            auto& sl = slots_[op.slot_id];
+            CHECK(sl.occupied);
+
+            // Verify BatchScheduler sets logprobs/top_logprobs and disables allow_spec on logprobs slots!
+            if (op.emit_logits) {
+                CHECK(op.logprobs == sl.logprobs);
+                if (op.logprobs) {
+                    CHECK(op.top_logprobs == sl.top_logprobs);
+                    CHECK(op.allow_spec == false);
+                    ++lp_ops_in_step;
+                }
+            }
+
+            BatchStepSlotOutput out;
+            out.slot_id = op.slot_id;
+            if (op.is_prefill) {
+                res.prefill_tokens_processed += op.n_tokens;
+                out.new_pos = op.start_pos + op.n_tokens;
+            } else {
+                out.new_pos = op.start_pos + 1;
+            }
+            if (op.emit_logits) {
+                const int32_t tok = 40 + ((sl.tag * 17 + sl.step_emitted) % 180);
+                out.n_emitted         = 1;
+                out.emitted_tokens[0] = tok;
+                out.hit_eos           = false;
+                if (op.logprobs) {
+                    out.emitted_logprobs.push_back(make_deterministic_pod(tok, op.top_logprobs));
+                }
+                sl.step_emitted += 1;
+                res.decode_tokens_emitted += 1;
+            }
+            res.slot_outputs.push_back(std::move(out));
+        }
+
+        int prev = max_concurrent_logprob_ops.load(std::memory_order_relaxed);
+        while (lp_ops_in_step > prev &&
+               !max_concurrent_logprob_ops.compare_exchange_weak(prev, lp_ops_in_step)) {
+        }
+        return res;
+    }
+
+    GenerateStats generate(const GenerateRequest& req, TokenCallback cb) override {
+        entered_solo.store(true, std::memory_order_release);
+        if (req.logprobs) {
+            solo_logprob_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+        while (hold_solo_gate.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        GenerateStats st;
+        st.prompt_tokens = 3;
+        const int n = (std::max)(1, (std::min)(req.max_tokens, 4));
+        for (int i = 0; i < n; ++i) {
+            const int32_t tok = 50 + i;
+            if (req.logprobs) {
+                const auto pod = make_deterministic_pod(tok, req.top_logprobs);
+                TokenLogprobStep lstep = gpu_logprob_pod_to_step(
+                    pod, kVocabSize, [&](int32_t id) { return decode_single_token_raw(id); });
+                if (req.on_token_logprob) req.on_token_logprob(lstep);
+                st.token_logprobs.push_back(std::move(lstep));
+            }
+            st.completion_tokens += 1;
+            if (cb && !cb("S" + std::to_string(tok) + " ")) break;
+        }
+        st.finish_reason = "length";
+        return st;
+    }
+
+    std::string telemetry_extra_json() const override { return ""; }
+    void clear_caches_and_reset_sampling() override {}
+    RunnerDiagnostics diagnostics() override { return {}; }
+    bool verify_graph_determinism(int, int, std::string&) override { return true; }
+    void start_background_warmup() override {}
+    void stop_background_warmup() override {}
+};
+
+static void test_batch_scheduler_concurrent_c4_logprobs() {
+    // 1. Default supports_batch_logprobs=false MUST keep solo_only fallback!
+    {
+        MockBatchLogprobsRunner runner;
+        runner.enable_batch_logprobs = false;
+        BatchScheduler sched(&runner, BatchSchedulerConfig{});
+        sched.start();
+
+        GenerateRequest req;
+        req.max_tokens   = 3;
+        req.logprobs     = true;
+        req.top_logprobs = 4;
+        req.messages.push_back(ChatMessage{"user", "solo fallback"});
+        RequestProgress prog;
+        std::string text;
+        const IngressSubmitOutcome out = sched.execute_request(
+            req, prog,
+            [&](const std::string& p) { text += p; return true; },
+            nullptr);
+        CHECK(out.reject == IngressRejectKind::kNone);
+        CHECK(runner.solo_logprob_calls.load() == 1);
+        CHECK(runner.batch_step_calls.load() == 0);
+        CHECK(out.stats.token_logprobs.size() == 3);
+        sched.stop();
+        std::printf("[PASS] BatchScheduler (supports_batch_logprobs=false) keeps solo_only fallback\n");
+    }
+
+    // 2. supports_batch_logprobs=true executes c=4 concurrent logprobs requests in BATCH mode!
+    {
+        MockBatchLogprobsRunner runner;
+        runner.enable_batch_logprobs = true;
+        runner.hold_solo_gate.store(true, std::memory_order_release);
+
+        BatchSchedulerConfig scfg;
+        scfg.max_slots = 8;
+        BatchScheduler sched(&runner, scfg);
+        sched.start();
+
+        // Hold SOLO briefly with a non-logprobs gate request so all 4 logprobs requests queue together
+        // and immediately enter BATCH mode at c=4!
+        std::thread gate_thr([&]() {
+            GenerateRequest greq;
+            greq.max_tokens = 1;
+            greq.logprobs   = false;
+            greq.messages.push_back(ChatMessage{"user", "gate"});
+            RequestProgress gprog;
+            const auto gout = sched.execute_request(
+                greq, gprog, [](const std::string&) { return true; }, nullptr);
+            CHECK(gout.reject == IngressRejectKind::kNone);
+        });
+        while (!runner.entered_solo.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        constexpr int kC = 4;
+        const int top_ks[kC] = {4, 6, 8, 12};
+        const int max_toks[kC] = {6, 8, 5, 7};
+        std::vector<std::thread> workers;
+        std::vector<IngressSubmitOutcome> outcomes(kC);
+        std::vector<std::vector<TokenLogprobStep>> streamed_lps(kC);
+        std::vector<std::string> texts(kC);
+
+        for (int i = 0; i < kC; ++i) {
+            workers.emplace_back([&, i]() {
+                GenerateRequest req;
+                req.seed         = static_cast<uint64_t>(i + 1);
+                req.max_tokens   = max_toks[i];
+                req.logprobs     = true;
+                req.top_logprobs = top_ks[i];
+                req.stream       = (i % 2 == 1);
+                req.messages.push_back(ChatMessage{"user", "batch lp " + std::to_string(i)});
+                if (req.stream) {
+                    req.on_token_logprob = [&, i](const TokenLogprobStep& s) {
+                        streamed_lps[static_cast<size_t>(i)].push_back(s);
+                    };
+                }
+                RequestProgress prog;
+                outcomes[static_cast<size_t>(i)] = sched.execute_request(
+                    req, prog,
+                    [&, i](const std::string& piece) {
+                        texts[static_cast<size_t>(i)] += piece;
+                        return true;
+                    },
+                    nullptr);
+            });
+        }
+
+        // Wait until all 4 logprobs requests are waiting in queue, then release gate!
+        while (sched.telemetry_snapshot().queued_requests < kC) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        runner.hold_solo_gate.store(false, std::memory_order_release);
+
+        gate_thr.join();
+        for (auto& w : workers) w.join();
+
+        CHECK(runner.solo_logprob_calls.load() == 0);
+        CHECK(runner.batch_step_calls.load() > 0);
+        CHECK(runner.max_concurrent_logprob_ops.load() == kC);
+        CHECK(runner.raw_decode_calls.load() > 0);
+
+        for (int i = 0; i < kC; ++i) {
+            const auto& out = outcomes[static_cast<size_t>(i)];
+            CHECK(out.reject == IngressRejectKind::kNone);
+            CHECK(out.http_status == 200);
+            CHECK(out.stats.completion_tokens == max_toks[i]);
+            CHECK(static_cast<int>(out.stats.token_logprobs.size()) == max_toks[i]);
+            CHECK(!texts[static_cast<size_t>(i)].empty());
+            for (int step = 0; step < max_toks[i]; ++step) {
+                const auto& ls = out.stats.token_logprobs[static_cast<size_t>(step)];
+                const int32_t expected_tok = 40 + (((i + 1) * 17 + step) % 180);
+                CHECK(ls.token_id == expected_tok);
+                CHECK(ls.token == "RAW_" + std::to_string(expected_tok));
+                CHECK(std::fabs(ls.logprob - (-0.25f)) < 1e-5f);
+                CHECK(static_cast<int>(ls.top_logprobs.size()) == top_ks[i]);
+                CHECK(ls.top_logprobs[0].token_id == expected_tok);
+                CHECK(ls.top_logprobs[0].token == "RAW_" + std::to_string(expected_tok));
+                for (int j = 1; j < top_ks[i]; ++j) {
+                    CHECK(ls.top_logprobs[static_cast<size_t>(j)].logprob <
+                          ls.top_logprobs[static_cast<size_t>(j - 1)].logprob);
+                }
+            }
+            if (i % 2 == 1) {
+                CHECK(static_cast<int>(streamed_lps[static_cast<size_t>(i)].size()) == max_toks[i]);
+                for (int step = 0; step < max_toks[i]; ++step) {
+                    CHECK(streamed_lps[static_cast<size_t>(i)][static_cast<size_t>(step)].token_id ==
+                          out.stats.token_logprobs[static_cast<size_t>(step)].token_id);
+                }
+            }
+        }
+
+        sched.stop();
+        std::printf("[PASS] BatchScheduler (supports_batch_logprobs=true) concurrent c=4 batched logprobs (max_c=%d, steps=%d)\n",
+                    runner.max_concurrent_logprob_ops.load(), runner.batch_step_calls.load());
+    }
+}
+
 int main(int argc, char** argv) {
     std::string tok_path = "tests/fixtures/mini_tokenizer.json";
     std::string dump_chat_lp_path;
@@ -479,6 +850,7 @@ int main(int argc, char** argv) {
     test_logprob_extractor_math();
     test_request_parsing();
     test_http_server_d5_endpoints(tok_path, dump_chat_lp_path);
+    test_batch_scheduler_concurrent_c4_logprobs();
 
     std::printf("[PASS] ALL Track D5 Server API & top_logprobs CPU checks passed!\n");
     return 0;

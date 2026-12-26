@@ -23,11 +23,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import http.server
 import json
 import math
 import tempfile
 import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -201,6 +203,7 @@ def collect_from_server(
     timeout: float = 600.0,
     resume: bool = False,
     limit: int = 0,
+    concurrency: int = 1,
 ) -> int:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -211,6 +214,8 @@ def collect_from_server(
         raise ValueError(f"--timeout must be positive, got {timeout}")
     if limit < 0:
         raise ValueError(f"--limit must be >= 0, got {limit}")
+    if concurrency < 1:
+        raise ValueError(f"--concurrency must be >= 1, got {concurrency}")
 
     endpoint = url.rstrip("/") + "/v1/chat/completions"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,6 +226,20 @@ def collect_from_server(
         seen_ids, seen_idxs = load_completed_keys(out_path)
 
     selected = list(prompts[:limit]) if limit > 0 else list(prompts)
+    work_items: list[tuple[int, dict[str, Any]]] = []
+    for idx, raw_item in enumerate(selected):
+        entry = _normalize_prompt_entry(raw_item, max_tokens, temperature)
+        prompt_id = entry["prompt_id"]
+        if resume:
+            if prompt_id is not None and prompt_id in seen_ids:
+                continue
+            if prompt_id is None and idx in seen_idxs:
+                continue
+            if prompt_id is not None:
+                seen_ids.add(prompt_id)
+            seen_idxs.add(idx)
+        work_items.append((idx, entry))
+
     appending = resume and out_path.exists()
     needs_leading_newline = False
     if appending and out_path.stat().st_size > 0:
@@ -229,48 +248,75 @@ def collect_from_server(
             needs_leading_newline = rfh.read(1) != b"\n"
     mode = "a" if appending else "w"
     written = 0
+    write_lock = threading.Lock()
+
+    def _fetch_one(idx: int, entry: dict[str, Any]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": entry["messages"],
+            "max_tokens": entry["max_tokens"],
+            "temperature": entry["temperature"],
+            "stream": False,
+        }
+        if require_logprobs:
+            payload["logprobs"] = True
+            payload["top_logprobs"] = top_logprobs
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        rec = parse_openai_logprobs_trace(body, require_logprobs=require_logprobs)
+        rec["prompt_idx"] = idx
+        rec["prompt_id"] = entry["prompt_id"]
+        rec["domain"] = entry["domain"]
+        rec["context_band"] = entry["context_band"]
+        rec["temperature"] = entry["temperature"]
+        rec["prompt"] = entry["prompt"]
+        return rec
+
     with out_path.open(mode, encoding="utf-8") as fh:
         if needs_leading_newline:
             fh.write("\n")
             fh.flush()
-        for idx, raw_item in enumerate(selected):
-            entry = _normalize_prompt_entry(raw_item, max_tokens, temperature)
-            prompt_id = entry["prompt_id"]
-            if resume:
-                if prompt_id is not None and prompt_id in seen_ids:
-                    continue
-                if prompt_id is None and idx in seen_idxs:
-                    continue
+        if not work_items:
+            return 0
+        if concurrency == 1:
+            for idx, entry in work_items:
+                rec = _fetch_one(idx, entry)
+                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                fh.flush()
+                written += 1
+        else:
+            abort_ev = threading.Event()
 
-            payload: dict[str, Any] = {
-                "model": model,
-                "messages": entry["messages"],
-                "max_tokens": entry["max_tokens"],
-                "temperature": entry["temperature"],
-                "logprobs": True,
-                "top_logprobs": top_logprobs,
-                "stream": False,
-            }
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                body = json.loads(resp.read().decode("utf-8"))
-            rec = parse_openai_logprobs_trace(body, require_logprobs=require_logprobs)
-            rec["prompt_idx"] = idx
-            rec["prompt_id"] = prompt_id
-            rec["domain"] = entry["domain"]
-            rec["context_band"] = entry["context_band"]
-            rec["temperature"] = entry["temperature"]
-            rec["prompt"] = entry["prompt"]
-            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            fh.flush()
-            if prompt_id is not None:
-                seen_ids.add(prompt_id)
-            seen_idxs.add(idx)
-            written += 1
+            def _worker(item: tuple[int, dict[str, Any]]) -> int:
+                if abort_ev.is_set():
+                    return 0
+                idx, entry = item
+                rec = _fetch_one(idx, entry)
+                if abort_ev.is_set():
+                    return 0
+                line = json.dumps(rec, ensure_ascii=False) + "\n"
+                with write_lock:
+                    if abort_ev.is_set():
+                        return 0
+                    fh.write(line)
+                    fh.flush()
+                return 1
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+                futures = [pool.submit(_worker, item) for item in work_items]
+                try:
+                    for fut in concurrent.futures.as_completed(futures):
+                        written += fut.result()
+                except Exception:
+                    abort_ev.set()
+                    for fut in futures:
+                        fut.cancel()
+                    raise
     return written
 
 
@@ -342,52 +388,65 @@ def run_self_test() -> None:
         pass
 
     # End-to-end test: structured JSONL manifest loading, plain-text loading, metadata preservation,
-    # --model / --top-logprobs / --limit, and --resume deduplication over a local mock HTTP server.
+    # --model / --top-logprobs / --limit, --concurrency 4, and --resume deduplication over a local mock HTTP server.
     seen_requests: list[dict[str, Any]] = []
+    req_lock = threading.Lock()
+    state = {"in_flight": 0, "max_in_flight": 0, "delay_s": 0.0}
 
     class _MockHandler(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0"))
             req_body = json.loads(self.rfile.read(length).decode("utf-8"))
-            seen_requests.append(req_body)
-            user_text = req_body["messages"][-1]["content"]
-            resp_body = {
-                "model": req_body.get("model", "default"),
-                "usage": {
-                    "prompt_tokens": len(user_text.split()) + 4,
-                    "completion_tokens": 2,
-                    "total_tokens": len(user_text.split()) + 6,
-                },
-                "choices": [{
-                    "message": {"content": f"Echo: {user_text[:16]}"},
-                    "logprobs": {
-                        "content": [
-                            {
-                                "token": "Echo:",
-                                "logprob": -0.15,
-                                "top_logprobs": [
-                                    {"token": "Echo:", "logprob": -0.15},
-                                    {"token": "Reply:", "logprob": -2.1},
-                                ],
-                            },
-                            {
-                                "token": " ok",
-                                "logprob": -0.05,
-                                "top_logprobs": [
-                                    {"token": " ok", "logprob": -0.05},
-                                    {"token": " done", "logprob": -3.0},
-                                ],
-                            },
-                        ]
+            with req_lock:
+                seen_requests.append(req_body)
+                state["in_flight"] += 1
+                if state["in_flight"] > state["max_in_flight"]:
+                    state["max_in_flight"] = state["in_flight"]
+                delay_s = state["delay_s"]
+            try:
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                user_text = req_body["messages"][-1]["content"]
+                resp_body = {
+                    "model": req_body.get("model", "default"),
+                    "usage": {
+                        "prompt_tokens": len(user_text.split()) + 4,
+                        "completion_tokens": 2,
+                        "total_tokens": len(user_text.split()) + 6,
                     },
-                }],
-            }
-            raw = json.dumps(resp_body).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+                    "choices": [{
+                        "message": {"content": f"Echo: {user_text[:16]}"},
+                        "logprobs": {
+                            "content": [
+                                {
+                                    "token": "Echo:",
+                                    "logprob": -0.15,
+                                    "top_logprobs": [
+                                        {"token": "Echo:", "logprob": -0.15},
+                                        {"token": "Reply:", "logprob": -2.1},
+                                    ],
+                                },
+                                {
+                                    "token": " ok",
+                                    "logprob": -0.05,
+                                    "top_logprobs": [
+                                        {"token": " ok", "logprob": -0.05},
+                                        {"token": " done", "logprob": -3.0},
+                                    ],
+                                },
+                            ]
+                        },
+                    }],
+                }
+                raw = json.dumps(resp_body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            finally:
+                with req_lock:
+                    state["in_flight"] -= 1
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -504,6 +563,49 @@ def run_self_test() -> None:
             assert [r["prompt_idx"] for r in txt_records] == [0, 1]
             assert [r["prompt"] for r in txt_records] == ["First plain prompt", "Second plain prompt"]
             assert all(r["prompt_id"] is None and r["temperature"] == 0.6 for r in txt_records)
+
+            # 3) Concurrent collection (--concurrency 4) + thread-safe JSONL + --resume dedup
+            par_prompts = [
+                {"id": f"par-{i:03d}", "domain": "code", "context_band": "4k", "prompt": f"Parallel prompt #{i}"}
+                for i in range(8)
+            ]
+            out_par = td_path / "par_traces.jsonl"
+            with req_lock:
+                state["max_in_flight"] = 0
+                state["delay_s"] = 0.03
+            c1 = collect_from_server(
+                base_url, par_prompts, out_par,
+                max_tokens=64, temperature=0.5, require_logprobs=True,
+                model="qwen4", top_logprobs=8, timeout=30.0,
+                resume=False, limit=4, concurrency=4,
+            )
+            assert c1 == 4
+            with req_lock:
+                assert state["max_in_flight"] >= 2, f"Expected parallel requests, max_in_flight={state['max_in_flight']}"
+                req_count_after_c1 = len(seen_requests)
+
+            c2 = collect_from_server(
+                base_url, par_prompts, out_par,
+                max_tokens=64, temperature=0.5, require_logprobs=True,
+                model="qwen4", top_logprobs=8, timeout=30.0,
+                resume=True, limit=0, concurrency=4,
+            )
+            assert c2 == 4
+            c3 = collect_from_server(
+                base_url, par_prompts, out_par,
+                max_tokens=64, temperature=0.5, require_logprobs=True,
+                model="qwen4", top_logprobs=8, timeout=30.0,
+                resume=True, limit=0, concurrency=4,
+            )
+            assert c3 == 0
+            with req_lock:
+                assert len(seen_requests) == req_count_after_c1 + 4
+                state["delay_s"] = 0.0
+
+            par_records = [json.loads(line) for line in out_par.read_text(encoding="utf-8").splitlines() if line.strip()]
+            assert len(par_records) == 8
+            assert {r["prompt_id"] for r in par_records} == {f"par-{i:03d}" for i in range(8)}
+            assert {r["prompt_idx"] for r in par_records} == set(range(8))
     finally:
         server.shutdown()
         server.server_close()
@@ -511,7 +613,7 @@ def run_self_test() -> None:
     print(
         "[PASS] collect_onpolicy_traces --self-test: OpenAI logprobs normalization, "
         "fail-closed guard, structured JSONL manifest & plain-text loading, metadata preservation, "
-        "and --resume deduplication OK"
+        "--concurrency 4 parallel collection, and --resume deduplication OK"
     )
 
 
@@ -534,6 +636,8 @@ def main() -> None:
                     help="Append to existing --out file and skip already-collected prompt_id / prompt_idx entries")
     ap.add_argument("--limit", type=int, default=0,
                     help="Maximum number of prompts from the input file to process (0 = all)")
+    ap.add_argument("--concurrency", type=int, default=1,
+                    help="Number of concurrent in-flight HTTP requests (default: 1; e.g. 8..16 for batched serving)")
     ap.add_argument("--allow-text-only", action="store_true",
                     help="Allow collecting text-only completions without logprobs/top_logprobs")
     args = ap.parse_args()
@@ -556,6 +660,7 @@ def main() -> None:
         timeout=args.timeout,
         resume=args.resume,
         limit=args.limit,
+        concurrency=args.concurrency,
     )
     print(f"Collected {n} on-policy traces -> {args.out}")
 

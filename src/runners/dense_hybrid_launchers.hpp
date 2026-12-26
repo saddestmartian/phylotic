@@ -14,6 +14,7 @@
 
 namespace optc {
 class OptcReader;
+struct GpuTokenLogprobPod;
 }
 
 namespace optc::dense_launch {
@@ -1025,6 +1026,22 @@ void launch_dflash2_batch_extract_draft_tokens(
     int n_seqs, int T_verify,
     bool input_is_compacted = true,
     const int32_t* vocab_ids = nullptr,
+    cudaStream_t stream = nullptr);
+
+// ============================================================================
+// Group E: Track D5 On-GPU Top-K Logprobs Extractor (`gpu_top_logprobs.cuh`)
+//          (`src/runners/dense_hybrid_batch_kernels.cu`, sm_120a, -rdc=false)
+// ============================================================================
+void launch_dense_gpu_top_logprobs(
+    const float* d_logits,
+    const int32_t* d_row_indices,
+    const int32_t* d_chosen_ids,
+    const int32_t* d_top_ks,
+    optc::GpuTokenLogprobPod* d_out,
+    int n_rows,
+    int vocab_size,
+    size_t row_stride,
+    int uniform_top_k,
     cudaStream_t stream = nullptr);
 
 } // namespace optc::dense_launch

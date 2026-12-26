@@ -324,6 +324,8 @@ struct SlotTable {
         int64_t              ring_full_since_us = 0;
         double               ttft_ms            = 0.0;
         double               itl_ema_ms         = 0.0;
+        bool                 logprobs           = false;
+        int32_t              top_logprobs       = 0;
         std::vector<int32_t> prompt_tokens;
         SpscTokenRing<4096>  token_ring;
 
@@ -345,6 +347,8 @@ struct SlotTable {
             ring_full_since_us = 0;
             ttft_ms            = 0.0;
             itl_ema_ms         = 0.0;
+            logprobs           = false;
+            top_logprobs       = 0;
             prompt_tokens.clear();
             token_ring.reset();
         }
@@ -713,7 +717,7 @@ public:
                         chk.message, 0);
                 }
                 required_pages = chk.pages_per_slot;
-                solo_only      = chk.solo_only || req.logprobs;
+                solo_only      = chk.solo_only || (req.logprobs && !caps.supports_batch_logprobs);
             } else if (caps.supports_continuous_batching) {
                 return make_reject(
                     IngressRejectKind::kContextKvRoom400, 400, "invalid_request_error",
@@ -747,7 +751,10 @@ public:
                     "Admission queue is full; retry shortly", 1);
             }
             queue_.push_back(ticket);
-            const bool active_solo_is_solo_only = (solo_ticket_ != nullptr && solo_ticket_->solo_only);
+            const bool active_solo_is_solo_only =
+                (solo_ticket_ != nullptr &&
+                 (solo_ticket_->solo_only ||
+                  (solo_ticket_->req != nullptr && solo_ticket_->req->logprobs)));
             if (mode_ == SchedulerMode::SOLO && solo_running_ &&
                 !active_solo_is_solo_only && !ticket->solo_only &&
                 caps.supports_solo_promotion &&
@@ -867,6 +874,15 @@ public:
 
         std::string utf8_carry = ticket->initial_utf8_carry;
         std::string piece;
+        const bool req_logprobs = (ticket->req != nullptr && ticket->req->logprobs);
+        const int  vocab_size   = req_logprobs ? runner->info().vocab_size : 0;
+        std::vector<TokenLogprobStep> worker_token_logprobs;
+        if (req_logprobs) {
+            const int reserve_n = (ticket->req->max_tokens > 0)
+                ? (std::min)(ticket->req->max_tokens, 8192)
+                : 256;
+            worker_token_logprobs.reserve(static_cast<size_t>(reserve_n));
+        }
         int  worker_consumed_tokens = ticket->promoted_emitted_tokens;
         bool client_cancelled       = false;
         bool stop_matched           = false;
@@ -957,7 +973,32 @@ public:
                         break;
                     }
                     if (e.token_id >= 0) {
+                        const bool is_eos_entry = ((e.flags & kTokFlagEos) != 0);
                         ++worker_consumed_tokens;
+                        if (req_logprobs && !is_eos_entry) {
+                            GpuTokenLogprobPod pod{};
+                            bool has_pod = false;
+                            {
+                                std::lock_guard<std::mutex> tlk(ticket->ticket_mu);
+                                if (!ticket->logprob_queue.empty()) {
+                                    pod = ticket->logprob_queue.front();
+                                    ticket->logprob_queue.pop_front();
+                                    has_pod = true;
+                                }
+                            }
+                            if (!has_pod) {
+                                pod.chosen_id      = e.token_id;
+                                pod.chosen_logprob = -100.0f;
+                                pod.top_k          = 0;
+                            }
+                            TokenLogprobStep lstep = gpu_logprob_pod_to_step(
+                                pod, vocab_size,
+                                [&](int32_t id) { return runner->decode_single_token_raw(id); });
+                            if (ticket->req->on_token_logprob) {
+                                ticket->req->on_token_logprob(lstep);
+                            }
+                            worker_token_logprobs.push_back(std::move(lstep));
+                        }
                         piece.clear();
                         if (runner->decode_token_piece(e.token_id, utf8_carry, piece) && !piece.empty()) {
                             if (ticket->on_piece && !ticket->on_piece(piece)) {
@@ -1070,6 +1111,9 @@ public:
             out.error_code    = "internal_error";
             out.error_message = "Batch execution failed";
         }
+        if (req_logprobs) {
+            out.stats.token_logprobs = std::move(worker_token_logprobs);
+        }
         return out;
     }
 
@@ -1171,6 +1215,7 @@ private:
         std::atomic<int>         stop_matched_tokens{-1};
         std::atomic<bool>        force_cancelled{false};
         IngressSubmitOutcome     outcome;
+        std::deque<GpuTokenLogprobPod> logprob_queue; // Guarded by ticket_mu; ONLY touched when req->logprobs == true
     };
 
     struct SlotRuntime {
@@ -1644,9 +1689,11 @@ private:
 
         const bool solo_stop_matched_early =
             (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
+        const bool solo_req_logprobs = (ticket->req != nullptr && ticket->req->logprobs);
         const bool should_try_promote =
             !had_error &&
             !ticket->solo_only &&
+            !solo_req_logprobs &&
             caps.supports_solo_promotion &&
             (st.finish_reason == "promoted" || was_signaled ||
              (has_waiting && eff_max > 1 && !solo_stop_matched_early && !is_ticket_cancelled(ticket)));
@@ -2050,6 +2097,10 @@ private:
             populate_optional_sampling_fields(init, *next_ticket->req);
             init.enable_thinking        = next_ticket->req->enable_thinking;
             init.stop                   = next_ticket->req->stop;
+            init.logprobs               = next_ticket->req->logprobs;
+            init.top_logprobs           = next_ticket->req->logprobs
+                ? (std::max)(0, (std::min)(next_ticket->req->top_logprobs, kMaxTopLogprobs))
+                : 0;
 
             int32_t cache_n = 0;
             std::string admit_err;
@@ -2103,6 +2154,8 @@ private:
             }
             sl.pages_leased   = next_ticket->required_pages;
             sl.admitted_us    = admit_ts;
+            sl.logprobs       = init.logprobs;
+            sl.top_logprobs   = static_cast<int32_t>(init.top_logprobs);
             sl.prompt_tokens  = next_ticket->prompt_tokens;
 
             if (next_ticket->progress) {
@@ -2249,6 +2302,8 @@ private:
             op.token_offset = static_cast<int32_t>(plan.flat_token_ids.size());
             op.is_prefill   = false;
             op.emit_logits  = true;
+            op.logprobs     = sl.logprobs;
+            op.top_logprobs = sl.logprobs ? sl.top_logprobs : 0;
             plan.flat_token_ids.push_back(rt.last_emitted_tok);
             plan.seq_ops.push_back(op);
             plan.total_rows += op.n_tokens;
@@ -2391,6 +2446,8 @@ private:
                 op.token_offset = static_cast<int32_t>(plan.flat_token_ids.size());
                 op.is_prefill   = true;
                 op.emit_logits  = (sl.prefill_cursor + chunk == sl.prompt_n);
+                op.logprobs     = op.emit_logits && sl.logprobs;
+                op.top_logprobs = op.logprobs ? sl.top_logprobs : 0;
                 for (int k = 0; k < chunk; ++k) {
                     plan.flat_token_ids.push_back(
                         sl.prompt_tokens[static_cast<size_t>(sl.prefill_cursor + k)]);
@@ -2476,6 +2533,7 @@ private:
             }
             op.max_emit_tokens = (std::min)(int32_t{16}, rem_budget);
             op.allow_spec = (spec_draft_k > 0) &&
+                            !sl.logprobs &&
                             (op.max_emit_tokens >= 2) &&
                             !is_ticket_cancelled(ticket) &&
                             !is_ticket_stop_matched(ticket) &&
@@ -2650,6 +2708,18 @@ private:
                     flags = static_cast<uint8_t>(kTokFlagEos | kTokFlagFinish);
                 } else if (hit_len) {
                     flags = static_cast<uint8_t>(kTokFlagFinish);
+                }
+                if (sl.logprobs && st_ticket && tok >= 0 && !is_eos) {
+                    GpuTokenLogprobPod pod{};
+                    if (static_cast<size_t>(i) < out.emitted_logprobs.size()) {
+                        pod = out.emitted_logprobs[static_cast<size_t>(i)];
+                    } else {
+                        pod.chosen_id      = tok;
+                        pod.chosen_logprob = -100.0f;
+                        pod.top_k          = 0;
+                    }
+                    std::lock_guard<std::mutex> tlk(st_ticket->ticket_mu);
+                    st_ticket->logprob_queue.push_back(pod);
                 }
                 push_or_overflow(sl, rt, TokenRingEntry{tok, flags, {0, 0, 0}}, step_end_us);
                 if (is_last) {
