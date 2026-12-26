@@ -326,6 +326,7 @@ struct SlotTable {
         double               itl_ema_ms         = 0.0;
         bool                 logprobs           = false;
         int32_t              top_logprobs       = 0;
+        bool                 response_format_active = false;
         std::vector<int32_t> prompt_tokens;
         SpscTokenRing<4096>  token_ring;
 
@@ -349,6 +350,7 @@ struct SlotTable {
             itl_ema_ms         = 0.0;
             logprobs           = false;
             top_logprobs       = 0;
+            response_format_active = false;
             prompt_tokens.clear();
             token_ring.reset();
         }
@@ -717,12 +719,14 @@ public:
                         chk.message, 0);
                 }
                 required_pages = chk.pages_per_slot;
-                solo_only      = chk.solo_only || (req.logprobs && !caps.supports_batch_logprobs);
+                solo_only      = chk.solo_only ||
+                                 (req.logprobs && !caps.supports_batch_logprobs) ||
+                                 (req.response_format.active() && !caps.supports_response_format);
             } else if (caps.supports_continuous_batching) {
                 return make_reject(
                     IngressRejectKind::kContextKvRoom400, 400, "invalid_request_error",
                     tok_err.empty() ? "tokenize_for_batch failed" : tok_err, 0);
-            } else if (req.logprobs) {
+            } else if (req.logprobs || req.response_format.active()) {
                 solo_only = true;
             }
         }
@@ -754,7 +758,8 @@ public:
             const bool active_solo_is_solo_only =
                 (solo_ticket_ != nullptr &&
                  (solo_ticket_->solo_only ||
-                  (solo_ticket_->req != nullptr && solo_ticket_->req->logprobs)));
+                  (solo_ticket_->req != nullptr &&
+                   (solo_ticket_->req->logprobs || solo_ticket_->req->response_format.active()))));
             if (mode_ == SchedulerMode::SOLO && solo_running_ &&
                 !active_solo_is_solo_only && !ticket->solo_only &&
                 caps.supports_solo_promotion &&
@@ -1690,10 +1695,12 @@ private:
         const bool solo_stop_matched_early =
             (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
         const bool solo_req_logprobs = (ticket->req != nullptr && ticket->req->logprobs);
+        const bool solo_req_rf = (ticket->req != nullptr && ticket->req->response_format.active());
         const bool should_try_promote =
             !had_error &&
             !ticket->solo_only &&
             !solo_req_logprobs &&
+            !solo_req_rf &&
             caps.supports_solo_promotion &&
             (st.finish_reason == "promoted" || was_signaled ||
              (has_waiting && eff_max > 1 && !solo_stop_matched_early && !is_ticket_cancelled(ticket)));
@@ -2101,6 +2108,8 @@ private:
             init.top_logprobs           = next_ticket->req->logprobs
                 ? (std::max)(0, (std::min)(next_ticket->req->top_logprobs, kMaxTopLogprobs))
                 : 0;
+            init.use_raw_prompt         = next_ticket->req->use_raw_prompt;
+            init.response_format        = next_ticket->req->response_format;
 
             int32_t cache_n = 0;
             std::string admit_err;
@@ -2156,6 +2165,7 @@ private:
             sl.admitted_us    = admit_ts;
             sl.logprobs       = init.logprobs;
             sl.top_logprobs   = static_cast<int32_t>(init.top_logprobs);
+            sl.response_format_active = init.response_format.active();
             sl.prompt_tokens  = next_ticket->prompt_tokens;
 
             if (next_ticket->progress) {
@@ -2534,6 +2544,7 @@ private:
             op.max_emit_tokens = (std::min)(int32_t{16}, rem_budget);
             op.allow_spec = (spec_draft_k > 0) &&
                             !sl.logprobs &&
+                            !sl.response_format_active &&
                             (op.max_emit_tokens >= 2) &&
                             !is_ticket_cancelled(ticket) &&
                             !is_ticket_stop_matched(ticket) &&

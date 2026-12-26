@@ -1122,6 +1122,15 @@ void EngineProxy::extract_top_logprobs(
         h_row_indices, h_chosen_ids, h_top_ks, n_rows, uniform_top_k, h_out,
         d_logits_override, d_chosen_ids_override);
 }
+void EngineProxy::set_solo_token_bitmask(const uint32_t* d_mask) noexcept {
+    raw->set_solo_token_bitmask(d_mask);
+}
+void EngineProxy::apply_token_bitmask_on_logits(const uint32_t* d_mask) {
+    raw->apply_token_bitmask_on_logits(d_mask);
+}
+int32_t EngineProxy::apply_token_bitmask_and_argmax_current_logits(const uint32_t* d_mask) {
+    return raw->apply_token_bitmask_and_argmax_current_logits(d_mask);
+}
 DecodeChainResult EngineProxy::run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag) {
     const auto r = raw->run_decode_chain_t1(first_anchor_tok, max_steps, eos0, eos1, [&](int32_t tok) -> OptcEngine::ChainStepAction {
         const ChainStepAction a = on_token(tok);
@@ -1193,12 +1202,15 @@ void EngineProxy::run_batched_decode_step(
     PleNgramHistory* slot_ple_histories,
     int32_t* out_tokens,
     const int32_t* lp_top_ks,
-    GpuTokenLogprobPod* lp_out)
+    GpuTokenLogprobPod* lp_out,
+    const uint32_t* d_fsm_masks,
+    size_t fsm_mask_stride,
+    const uint8_t* d_fsm_active)
 {
     raw->run_batched_decode_step(
         B, flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
         kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens,
-        lp_top_ks, lp_out);
+        lp_top_ks, lp_out, d_fsm_masks, fsm_mask_stride, d_fsm_active);
 }
 
 int EngineProxy::batch_varlen_max_T() const noexcept {
@@ -1224,13 +1236,16 @@ void EngineProxy::run_batched_varlen_step(
     int32_t* out_tokens,
     void* single_seq_slot_ptr,
     const int32_t* lp_top_ks,
-    GpuTokenLogprobPod* lp_out)
+    GpuTokenLogprobPod* lp_out,
+    const uint32_t* d_fsm_masks,
+    size_t fsm_mask_stride,
+    const uint8_t* d_fsm_active)
 {
     raw->run_batched_varlen_step(
         n_rows, n_seqs, n_emit, max_pos_in_step,
         flat_toks, meta, sp_rows, pen_entries, n_pen_entries, pen_row_offsets, pen_use_pen,
         kv_desc, slab, kv_mode, reinterpret_cast<optc::PleNgramHistory*>(slot_ple_histories), out_tokens,
-        single_seq_slot_ptr, lp_top_ks, lp_out);
+        single_seq_slot_ptr, lp_top_ks, lp_out, d_fsm_masks, fsm_mask_stride, d_fsm_active);
 }
 
 void EngineProxy::migrate_solo_qsa_kv_to_slot0(

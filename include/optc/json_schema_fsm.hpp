@@ -726,6 +726,14 @@ struct SchemaArena {
                 } else {
                     node.properties[found_idx].required = true;
                 }
+                const uint32_t req_sid = node.properties[found_idx].schema_id;
+                if (req_sid != kInvalidNodeId && req_sid < nodes.size()) {
+                    const SchemaNode& rn = nodes[req_sid];
+                    if (rn.type_mask == 0 && !rn.has_enum && !rn.has_combinator) {
+                        err = "Required property '" + rv.str + "' has unsatisfiable schema";
+                        return false;
+                    }
+                }
                 if (found_idx < 64u) {
                     node.required_mask_lo |= (uint64_t{1} << found_idx);
                 } else {
@@ -757,7 +765,10 @@ struct VocabIndex {
     std::vector<uint32_t>         safe_str_ascii_mask; // pre-packed bitmask for instant unconstrained InString!
     size_t                        safe_str_ascii_count = 0;
 
-    static std::shared_ptr<const VocabIndex> build(const ITokenizer& tok) {
+    static std::shared_ptr<const VocabIndex> build(
+        const ITokenizer& tok,
+        const std::vector<int32_t>* runner_eos_ids = nullptr)
+    {
         auto idx = std::make_shared<VocabIndex>();
         const size_t vsz = tok.vocab_size();
         idx->vocab_size = vsz;
@@ -770,8 +781,12 @@ struct VocabIndex {
         const size_t n_words = (vsz + 31u) / 32u;
         idx->safe_str_ascii_mask.assign(n_words, 0u);
 
-        for (int32_t eid : tok.eos_token_ids()) {
-            if (eid >= 0 && static_cast<size_t>(eid) < vsz) {
+        const std::vector<int32_t> tok_eos =
+            (runner_eos_ids != nullptr && !runner_eos_ids->empty())
+                ? *runner_eos_ids
+                : tok.eos_token_ids();
+        for (int32_t eid : tok_eos) {
+            if (eid >= 0 && static_cast<size_t>(eid) < vsz && idx->is_eos[static_cast<size_t>(eid)] == 0) {
                 idx->is_eos[static_cast<size_t>(eid)] = 1;
                 idx->eos_ids.push_back(eid);
             }
@@ -1071,6 +1086,7 @@ private:
 struct JsonFsmSnapshot {
     json_fsm_detail::ThinkingPhase           thinking_phase  = json_fsm_detail::ThinkingPhase::JsonActive;
     size_t                                   think_match_pos = 0;
+    bool                                     at_start        = true;
     bool                                     dead            = false;
     bool                                     finished_eos    = false;
     uint32_t                                 next_oneof_id   = 1;
@@ -1079,6 +1095,15 @@ struct JsonFsmSnapshot {
 
 class JsonSchemaFsm {
 public:
+    using SharedVocabIndex = std::shared_ptr<const json_fsm_detail::VocabIndex>;
+
+    static SharedVocabIndex build_vocab_index(
+        const ITokenizer& tok,
+        const std::vector<int32_t>* runner_eos_ids = nullptr)
+    {
+        return json_fsm_detail::VocabIndex::build(tok, runner_eos_ids);
+    }
+
     JsonSchemaFsm() = default;
 
     // Compiles a ResponseFormatSpec (`JsonObject` or `JsonSchema`) and optional tokenizer.
@@ -1163,11 +1188,26 @@ public:
         }
     }
 
+    // Zero-cost bind using a pre-built immutable VocabIndex (e.g. cached once per runner for 248K+ vocabs).
+    void bind_vocab_index(const ITokenizer& tok, SharedVocabIndex idx) {
+        if (tokenizer_ == &tok && vocab_idx_ == idx) {
+            return;
+        }
+        const bool had_prior = (tokenizer_ != nullptr);
+        tokenizer_ = &tok;
+        vocab_idx_ = idx ? std::move(idx) : json_fsm_detail::VocabIndex::build(tok);
+        if (had_prior) {
+            const size_t cap = cache_ ? cache_->capacity() : json_fsm_detail::kDefaultCacheCap;
+            cache_ = std::make_shared<json_fsm_detail::MaskLruCache>(cap);
+        }
+    }
+
     void reset() {
         state_ = JsonFsmSnapshot{};
-        state_.thinking_phase = end_think_str_.empty()
-            ? json_fsm_detail::ThinkingPhase::JsonActive
-            : json_fsm_detail::ThinkingPhase::InThinking;
+        state_.at_start = true;
+        state_.thinking_phase = (!end_think_str_.empty() && opt_open_think_tok_ < 0)
+            ? json_fsm_detail::ThinkingPhase::InThinking
+            : json_fsm_detail::ThinkingPhase::JsonActive;
         state_.think_match_pos = 0;
         state_.dead = false;
         state_.finished_eos = false;
@@ -1192,10 +1232,11 @@ public:
     // Once `end_think_str` (e.g. "</think>") is observed in the output byte stream, the FSM
     // immediately transitions to strict JSON Schema enforcement on the very next byte.
     void allow_thinking_prefix(std::string end_think_str) {
-        if (end_think_str != end_think_str_) {
+        if (end_think_str != end_think_str_ || opt_open_think_tok_ >= 0) {
             const size_t cap = cache_ ? cache_->capacity() : json_fsm_detail::kDefaultCacheCap;
             cache_ = std::make_shared<json_fsm_detail::MaskLruCache>(cap);
         }
+        opt_open_think_tok_ = -1;
         end_think_str_ = std::move(end_think_str);
         build_think_kmp();
         if (!end_think_str_.empty()) {
@@ -1205,6 +1246,27 @@ public:
             state_.thinking_phase = json_fsm_detail::ThinkingPhase::JsonActive;
             state_.think_match_pos = 0;
         }
+    }
+
+    // Allows an OPTIONAL thinking block opened by `open_think_tok_id` (e.g. Mistral `[THINK]`)
+    // at token 0 ONLY: if token 0 is `open_think_tok_id`, enters `InThinking` until `end_think_str`
+    // (e.g. `[/THINK]`), then enforces strict JSON; if token 0 is any valid JSON token, enforces
+    // strict JSON immediately with zero deadlock if the model skips thinking.
+    void allow_optional_thinking_token(int32_t open_think_tok_id, std::string end_think_str) {
+        if (open_think_tok_id < 0 || end_think_str.empty()) {
+            allow_thinking_prefix("");
+            return;
+        }
+        if (opt_open_think_tok_ != open_think_tok_id || end_think_str != end_think_str_) {
+            const size_t cap = cache_ ? cache_->capacity() : json_fsm_detail::kDefaultCacheCap;
+            cache_ = std::make_shared<json_fsm_detail::MaskLruCache>(cap);
+        }
+        opt_open_think_tok_ = open_think_tok_id;
+        end_think_str_ = std::move(end_think_str);
+        build_think_kmp();
+        state_.thinking_phase = json_fsm_detail::ThinkingPhase::JsonActive;
+        state_.think_match_pos = 0;
+        state_.at_start = true;
     }
 
     bool in_thinking_prefix() const noexcept {
@@ -1226,6 +1288,7 @@ public:
         copy.cache_ = cache_;
         copy.end_think_str_ = end_think_str_;
         copy.think_kmp_ = think_kmp_;
+        copy.opt_open_think_tok_ = opt_open_think_tok_;
         copy.state_ = state_;
         return copy;
     }
@@ -1240,6 +1303,9 @@ public:
         if (state_.dead || state_.finished_eos) {
             state_.dead = true;
             return false;
+        }
+        if (!bytes.empty()) {
+            state_.at_start = false;
         }
         for (unsigned char c : bytes) {
             if (!step_state_byte(state_, c)) {
@@ -1297,6 +1363,10 @@ public:
         }
         if (state_.dead || state_.finished_eos) return false;
         const size_t uid = static_cast<size_t>(token_id);
+        if (state_.at_start && opt_open_think_tok_ >= 0 && token_id == opt_open_think_tok_ &&
+            state_.thinking_phase == json_fsm_detail::ThinkingPhase::JsonActive) {
+            return true;
+        }
         if (vocab_idx_->is_eos[uid]) {
             return is_state_accepting(state_);
         }
@@ -1320,6 +1390,7 @@ private:
     std::shared_ptr<json_fsm_detail::MaskLruCache>      cache_;
     std::string                                         end_think_str_;
     std::vector<size_t>                                 think_kmp_;
+    int32_t                                             opt_open_think_tok_ = -1;
     JsonFsmSnapshot                                     state_;
 
     void build_think_kmp() {
@@ -1342,8 +1413,16 @@ private:
             return false;
         }
         const size_t uid = static_cast<size_t>(token_id);
+        if (state_.at_start && opt_open_think_tok_ >= 0 && token_id == opt_open_think_tok_ &&
+            state_.thinking_phase == json_fsm_detail::ThinkingPhase::JsonActive) {
+            state_.at_start = false;
+            state_.thinking_phase = json_fsm_detail::ThinkingPhase::InThinking;
+            state_.think_match_pos = 0;
+            return true;
+        }
         if (vidx.is_eos[uid]) {
             if (is_state_accepting(state_)) {
+                state_.at_start = false;
                 state_.finished_eos = true;
                 return true;
             }
@@ -2700,6 +2779,7 @@ private:
         std::string key;
         key.reserve(64 + st.threads.size() * 48);
         key.push_back(static_cast<char>(st.thinking_phase));
+        key.push_back((st.at_start && opt_open_think_tok_ >= 0) ? 1 : 0);
         key.push_back(st.dead ? 1 : 0);
         key.push_back(st.finished_eos ? 1 : 0);
         if (st.thinking_phase == json_fsm_detail::ThinkingPhase::InThinking) {
@@ -2836,6 +2916,17 @@ private:
                     bitmask_out[uid >> 5] |= (1u << (uid & 31));
                     ++allowed_cnt;
                 }
+            }
+        }
+
+        // 4. Optional thinking-open token allowed at token 0 before any JSON byte is emitted
+        if (state_.thinking_phase == json_fsm_detail::ThinkingPhase::JsonActive &&
+            state_.at_start && opt_open_think_tok_ >= 0 &&
+            static_cast<size_t>(opt_open_think_tok_) < vsz) {
+            const size_t uid = static_cast<size_t>(opt_open_think_tok_);
+            if ((bitmask_out[uid >> 5] & (1u << (uid & 31))) == 0u) {
+                bitmask_out[uid >> 5] |= (1u << (uid & 31));
+                ++allowed_cnt;
             }
         }
 

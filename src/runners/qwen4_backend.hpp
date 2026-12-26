@@ -808,6 +808,9 @@ struct EngineProxy {
         GpuTokenLogprobPod* h_out,
         const float* d_logits_override = nullptr,
         const int32_t* d_chosen_ids_override = nullptr);
+    void set_solo_token_bitmask(const uint32_t* d_mask) noexcept;
+    void apply_token_bitmask_on_logits(const uint32_t* d_mask);
+    int32_t apply_token_bitmask_and_argmax_current_logits(const uint32_t* d_mask);
     DecodeChainResult run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag = nullptr);
 
     // Phase 3: Continuous Batching & c=1 -> c=2 Promotion Seam
@@ -834,7 +837,10 @@ struct EngineProxy {
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* lp_out = nullptr);
+        GpuTokenLogprobPod* lp_out = nullptr,
+        const uint32_t* d_fsm_masks = nullptr,
+        size_t fsm_mask_stride = 0,
+        const uint8_t* d_fsm_active = nullptr);
     int batch_varlen_max_T() const noexcept;
     void run_batched_varlen_step(
         int n_rows,
@@ -855,7 +861,10 @@ struct EngineProxy {
         int32_t* out_tokens,
         void* single_seq_slot_ptr = nullptr,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* lp_out = nullptr);
+        GpuTokenLogprobPod* lp_out = nullptr,
+        const uint32_t* d_fsm_masks = nullptr,
+        size_t fsm_mask_stride = 0,
+        const uint8_t* d_fsm_active = nullptr);
     void migrate_solo_qsa_kv_to_slot0(
         const q4_batch::Qwen4BatchQsaKvDesc& kv_desc,
         const q4_batch::Qwen4BatchStateSlabDesc& slab,

@@ -420,6 +420,7 @@ struct BatchSlotInit {
     bool                     has_repetition_penalty = false;
     bool                     logprobs               = false;
     int                      top_logprobs           = 0;
+    bool                     use_raw_prompt         = false;
     ResponseFormatSpec       response_format;
 };
 

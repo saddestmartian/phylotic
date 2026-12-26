@@ -719,6 +719,22 @@ extern void gpu_top_logprobs(
     int uniform_top_k,
     cudaStream_t stream);
 
+extern void apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream);
+
+extern void apply_token_bitmask_batch(
+    float* d_logits,
+    const uint32_t* d_bitmasks,
+    int n_rows,
+    int vocab_size,
+    size_t logit_row_stride,
+    size_t mask_row_stride_words,
+    const uint8_t* d_row_active,
+    cudaStream_t stream);
+
 extern void record_tokens(
     const int32_t* toks, int32_t* counts, int T, int V, cudaStream_t stream);
 

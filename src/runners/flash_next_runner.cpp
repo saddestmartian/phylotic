@@ -20,6 +20,7 @@
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/paged_kv_pool.hpp"
 #include "optc/disk_kv_cache.hpp"
+#include "optc/fsm_gpu_runtime.hpp"
 
 #include "flash_next_launchers.hpp"
 #include "flash_next_batch_launchers.hpp"
@@ -348,7 +349,11 @@ struct FnBatchSlotState {
     int32_t                                   draft_kv_pos_base  = 0;
     int32_t                                   draft_kv_len       = 0;
 
+    // Track D5 TVD=0 JSON Schema FSM (nullptr when response_format == Text -> 0% overhead)
+    std::unique_ptr<JsonSchemaFsm>            fsm;
+
     void reset() {
+        fsm.reset();
         active             = false;
         slot_id            = -1;
         req_id             = 0;
@@ -6151,6 +6156,74 @@ private:
         return *out_slot;
     }
 
+    // Eager T=1 constrained decode step used ONLY when `req.response_format.active() == true` (0% impact on normal solo!).
+    int32_t decode_step_t1_masked_locked(
+        int32_t in_tok,
+        const fn_launch::SampleParamsDevice& sp,
+        bool greedy,
+        int32_t use_pen,
+        JsonSchemaFsm& fsm,
+        int logprobs_top_k = -1,
+        GpuTokenLogprobPod* out_logprob = nullptr
+    ) {
+        ensure_vmm_kv_committed_for_len_locked(cur_pos_ + 1);
+        const bool want_lp = (logprobs_top_k >= 0 && out_logprob != nullptr && d_logits_ != nullptr);
+        if (want_lp) {
+            ensure_gpu_logprobs_scratch_locked();
+        }
+        const int32_t pos = cur_pos_;
+        prefetch_ple_host_tokens(&in_tok, 1, ple_hist_, st_main_);
+        advance_ple_hist(ple_hist_, in_tok);
+
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, &in_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
+        if (use_pen != 0) {
+            fn_launch::record_tokens(d_tok_in_, d_token_counts_, 1, V_, st_main_);
+        }
+
+        forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
+                       /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
+                       /*compute_logits=*/true);
+        if (drafter_enabled_) dflash2_ingest_ctx_kv(/*T=*/1, d_pos_ids_, st_main_);
+
+        if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(fsm, V_, st_main_)) {
+            fn_launch::apply_token_bitmask(d_logits_, d_mask, V_, st_main_);
+        }
+
+        volatile int32_t* out_slot = &h_mapped_io_->out_tok[0];
+        *out_slot = -1;
+        fn_launch::sample_logits(
+            d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
+            d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
+            /*T=*/1, V_, greedy, st_main_);
+        if (kv_retrieve_stride_ > 1 && d_stride_step_ != nullptr) {
+            fn_launch::deepselect_v2_advance_step(d_stride_step_, st_main_, 1);
+        }
+        if (want_lp) {
+            const int eff_k = (std::max)(0, (std::min)(logprobs_top_k, kMaxTopLogprobs));
+            fn_launch::gpu_top_logprobs(
+                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                1, V_, static_cast<size_t>(V_), eff_k, st_main_);
+            OPTC_CK(cudaMemcpyAsync(
+                h_lp_out_pinned_, d_lp_out_, sizeof(GpuTokenLogprobPod),
+                cudaMemcpyDeviceToHost, st_main_));
+        }
+        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+        fn_wddm_safe_wait(ev_done_);
+        if (want_lp) {
+            *out_logprob = h_lp_out_pinned_[0];
+        }
+        if (static_cast<int>(vram_append_tokens_.size()) == cur_pos_) {
+            vram_append_tokens_.push_back(in_tok);
+        } else {
+            vram_append_tokens_.clear();
+        }
+        cur_pos_ += 1;
+        return *out_slot;
+    }
+
     // SessionSam K<=63 Burst Verification (`TVD = 0` exact for greedy & lossless sampled!)
     // Wave F1 Lever 7: Bucketed CUDA Graphs (`T_bucket in {8, 16, 32, 64}`) + WY-TC GDN + decode_t32/t64 + async PLE!
     int sam_verify_burst_locked(
@@ -6325,6 +6398,20 @@ public:
         sp.frequency_penalty  = eff_freq;
         sp.repetition_penalty = eff_rep;
 
+        std::unique_ptr<JsonSchemaFsm> solo_fsm;
+        if (req.response_format.active()) {
+            std::string fsm_err;
+            solo_fsm = create_configured_fsm(
+                req.response_format, *tok_, fsm_vcache_, "flash_next_exl3",
+                req.enable_thinking, req.use_raw_prompt, &fsm_err, &eos_ids_);
+            if (!solo_fsm) {
+                throw std::invalid_argument(
+                    fsm_err.empty() ? "Invalid response_format schema" : fsm_err);
+            }
+        }
+        const bool has_fsm = (solo_fsm != nullptr);
+        const bool bypass_greedy_reuse = req.logprobs || has_fsm;
+
         // 1) Live-VRAM + 1-Slot VRAM Mutable Checkpoint + Pinned Host Snapshot LCP Warm Prefix Reuse
         sync_pending_snapshot_locked();
         has_deferred_snap_ = false;
@@ -6338,7 +6425,7 @@ public:
         const bool live_is_pref = (live_len > 0 && live_len <= prompt_n &&
                                    std::equal(live_tokens_.begin(), live_tokens_.end(), prompt_ids.begin()));
         const bool live_exact_ok = live_is_pref && (live_len == prompt_n) &&
-                                   ((!req.logprobs && greedy && use_pen == 0 && live_has_next_tok_) || live_has_logits_);
+                                   ((!bypass_greedy_reuse && greedy && use_pen == 0 && live_has_next_tok_) || live_has_logits_);
         const int eff_live_len = (live_is_pref && (live_len < prompt_n || live_exact_ok)) ? live_len : 0;
 
         // Check 1-Slot VRAM Mutable Checkpoint (`< 0.15 ms` D2D restore when live VRAM append-only pages are intact!)
@@ -6346,11 +6433,11 @@ public:
                                    std::equal(vram_ckpt_.tokens.begin(), vram_ckpt_.tokens.end(), prompt_ids.begin()) &&
                                    vram_append_prefix_intact_locked(vram_ckpt_.tokens);
         const bool vckpt_exact_ok = vckpt_is_pref && (vram_ckpt_.prefix_len == prompt_n) &&
-                                    ((!req.logprobs && greedy && use_pen == 0 && vram_ckpt_.has_greedy) || vram_ckpt_.has_logits);
+                                    ((!bypass_greedy_reuse && greedy && use_pen == 0 && vram_ckpt_.has_greedy) || vram_ckpt_.has_logits);
         const int eff_vckpt_len = (vckpt_is_pref && (vram_ckpt_.prefix_len < prompt_n || vckpt_exact_ok))
             ? vram_ckpt_.prefix_len : 0;
 
-        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids, greedy && !req.logprobs, use_pen);
+        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids, greedy && !bypass_greedy_reuse, use_pen);
         int best_snap_len = best_snap ? best_snap->prefix_len : 0;
 
         // Wave 2B Lever #5: On RAM/VRAM prefix miss (or partial prefix), probe persistent NVMe Disk KV cache!
@@ -6359,7 +6446,7 @@ public:
             const int best_in_mem = (std::max)({eff_live_len, eff_vckpt_len, best_snap_len});
             if (best_in_mem < prompt_n) {
                 if (const FnPrefixSnapshot* disk_snap = try_load_best_prefix_from_disk_locked(
-                        prompt_ids, best_in_mem, greedy && !req.logprobs, use_pen, disk_temp_snap)) {
+                        prompt_ids, best_in_mem, greedy && !bypass_greedy_reuse, use_pen, disk_temp_snap)) {
                     best_snap     = disk_snap;
                     best_snap_len = disk_snap->prefix_len;
                 }
@@ -6370,23 +6457,23 @@ public:
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
             st.cache_n = eff_live_len;
             if (eff_live_len == prompt_n) {
-                if (!req.logprobs && greedy && use_pen == 0 && live_has_next_tok_) {
+                if (!bypass_greedy_reuse && greedy && use_pen == 0 && live_has_next_tok_) {
                     next_tok = live_next_tok_;
                     need_sync = true;
                 } else {
                     next_tok = sample_existing_logits_locked(prompt_n - 1, sp, greedy, use_pen);
-                    if (greedy && use_pen == 0) { live_next_tok_ = next_tok; live_has_next_tok_ = true; }
+                    if (!has_fsm && greedy && use_pen == 0) { live_next_tok_ = next_tok; live_has_next_tok_ = true; }
                 }
             } else {
                 bool did_snap = false;
                 next_tok = prefill_with_multiturn_snap_locked(prompt_ids, eff_live_len, sp, greedy, use_pen, did_snap);
                 live_tokens_ = prompt_ids; live_valid_ = true; live_has_logits_ = true;
-                live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
-                should_snap = !did_snap;
+                live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
+                should_snap = !did_snap && !has_fsm;
             }
         } else if (eff_vckpt_len > 0 && eff_vckpt_len >= best_snap_len) {
             const bool exact_vckpt  = (eff_vckpt_len == prompt_n);
-            const bool reuse_greedy = !req.logprobs && exact_vckpt && greedy && use_pen == 0 && vram_ckpt_.has_greedy;
+            const bool reuse_greedy = !bypass_greedy_reuse && exact_vckpt && greedy && use_pen == 0 && vram_ckpt_.has_greedy;
             restore_vram_checkpoint_locked(exact_vckpt && !reuse_greedy);
             st.cache_n = eff_vckpt_len;
             if (exact_vckpt) {
@@ -6397,18 +6484,18 @@ public:
                     need_sync = true;
                 } else {
                     next_tok = sample_existing_logits_locked(prompt_n - 1, sp, greedy, use_pen);
-                    live_has_logits_ = true; live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
+                    live_has_logits_ = true; live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
                 }
             } else {
                 bool did_snap = false;
                 next_tok = prefill_with_multiturn_snap_locked(prompt_ids, eff_vckpt_len, sp, greedy, use_pen, did_snap);
                 live_tokens_ = prompt_ids; live_valid_ = true; live_has_logits_ = true;
-                live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
-                should_snap = !did_snap;
+                live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
+                should_snap = !did_snap && !has_fsm;
             }
         } else if (best_snap != nullptr) {
             const bool exact_snap = (best_snap_len == prompt_n);
-            const bool reuse_greedy = !req.logprobs && exact_snap && greedy && use_pen == 0 && best_snap->has_greedy_next_tok;
+            const bool reuse_greedy = !bypass_greedy_reuse && exact_snap && greedy && use_pen == 0 && best_snap->has_greedy_next_tok;
             restore_prefix_snapshot_locked(*best_snap, exact_snap && !reuse_greedy);
             if (best_snap == &disk_temp_snap) {
                 OPTC_CK(cudaStreamSynchronize(st_main_));
@@ -6422,14 +6509,14 @@ public:
                     need_sync = true;
                 } else {
                     next_tok = sample_existing_logits_locked(prompt_n - 1, sp, greedy, use_pen);
-                    live_has_logits_ = true; live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
+                    live_has_logits_ = true; live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
                 }
             } else {
                 bool did_snap = false;
                 next_tok = prefill_with_multiturn_snap_locked(prompt_ids, best_snap_len, sp, greedy, use_pen, did_snap);
                 live_tokens_ = prompt_ids; live_valid_ = true; live_has_logits_ = true;
-                live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
-                should_snap = !did_snap;
+                live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
+                should_snap = !did_snap && !has_fsm;
             }
         } else {
             reset_live_state_locked();
@@ -6438,10 +6525,21 @@ public:
             next_tok = prefill_with_multiturn_snap_locked(prompt_ids, 0, sp, greedy, use_pen, did_snap);
             st.cache_n = 0;
             live_tokens_ = prompt_ids; live_valid_ = true; live_has_logits_ = true;
-            live_next_tok_ = next_tok; live_has_next_tok_ = (greedy && use_pen == 0);
-            should_snap = !did_snap;
+            live_next_tok_ = next_tok; live_has_next_tok_ = (!has_fsm && greedy && use_pen == 0);
+            should_snap = !did_snap && !has_fsm;
         }
         if (need_sync) OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        if (has_fsm) {
+            // Apply TVD=0 FSM mask onto raw prefill logits and re-sample token 0 (never cache masked logits!).
+            if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V_, st_main_)) {
+                fn_launch::apply_token_bitmask(d_logits_, d_mask, V_, st_main_);
+                next_tok = sample_existing_logits_locked(prompt_n - 1, sp, greedy, use_pen);
+            }
+            live_has_logits_ = false;
+            live_has_next_tok_ = false;
+            should_snap = false;
+        }
 
         auto t_pf1 = std::chrono::steady_clock::now();
         st.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
@@ -6516,7 +6614,8 @@ public:
         int32_t promote_anchor_tok = -1;
 
         auto can_promote_now = [&](bool need_wrap_now, bool client_ok_now) -> bool {
-            return solo_promote_requested_.load(std::memory_order_acquire) &&
+            return !has_fsm &&
+                   solo_promote_requested_.load(std::memory_order_acquire) &&
                    !need_wrap_now &&
                    client_ok_now && !hit_eos && !hit_user_stop &&
                    st.completion_tokens < max_gen &&
@@ -6551,6 +6650,7 @@ public:
             }
             st.completion_tokens += 1;
             solo_emitted_ids.push_back(tid);
+            if (solo_fsm) (void)solo_fsm->advance_token(tid);
             hooks_.emit_tokens(1);
             check_think_closed(tid);
             if (sam_enabled_) session_sam_.push_token(tid);
@@ -6576,13 +6676,20 @@ public:
             for (int32_t wtid : wrap_safe_ids) {
                 inject_seq.push_back(wtid);
                 solo_emitted_ids.push_back(wtid);
+                if (solo_fsm) (void)solo_fsm->advance_token(wtid);
             }
             if (!cb(think_wrap_str_)) client_ok = false;
             const int counted_wrap = (std::min)(static_cast<int>(wrap_safe_ids.size()), (std::max)(1, wrap_cost));
             st.completion_tokens += counted_wrap;
             if (counted_wrap > 0) hooks_.emit_tokens(counted_wrap);
-            const int32_t tok_after = prefill_sequence_locked(inject_seq, sp, greedy, use_pen);
+            int32_t tok_after = prefill_sequence_locked(inject_seq, sp, greedy, use_pen);
             if (live_valid_) live_tokens_.insert(live_tokens_.end(), inject_seq.begin(), inject_seq.end());
+            if (solo_fsm) {
+                if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V_, st_main_)) {
+                    fn_launch::apply_token_bitmask(d_logits_, d_mask, V_, st_main_);
+                    tok_after = sample_existing_logits_locked(cur_pos_ - 1, sp, greedy, use_pen);
+                }
+            }
             return tok_after;
         };
 
@@ -6606,7 +6713,7 @@ public:
             promote_anchor_tok = next_tok;
         }
 
-        const bool can_use_dflash   = drafter_enabled_ && (use_pen == 0);
+        const bool can_use_dflash   = drafter_enabled_ && (use_pen == 0) && !has_fsm;
         const int  B_spec           = drafter_enabled_
             ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1;
         const bool bayesian_active  = bayesian_spec_.config().bayesian_enabled;
@@ -6651,7 +6758,7 @@ public:
             const bool dflash_step_ready = can_use_dflash && fn_spec_while_enabled() &&
                                            chunk_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_;
 
-            if (bayesian_active) {
+            if (!has_fsm && bayesian_active) {
                 const bool can_use_sam = sam_enabled_ && (use_pen == 0) && (chunk_cap >= 2);
                 const int k_cap = can_use_sam
                     ? (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63}) : 0;
@@ -6674,7 +6781,7 @@ public:
                     dec.width_k >= 2 && dec.width_k <= n_sam_avail) {
                     sam_k_run = dec.width_k;
                 }
-            } else {
+            } else if (!has_fsm) {
                 // Exact Wave F2 static policy (`OPTC_SPEC_BAYESIAN=0`)
                 if (sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
                     const int k_cap = (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63});
@@ -7020,7 +7127,7 @@ public:
             }
 
             // Path B: Plain T=1 WHILE CUDA Graph (when drafter OFF!)
-            if (!req.logprobs && !drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
+            if (!req.logprobs && !has_fsm && !drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
                 ensure_while_graph(greedy);
                 const int steps = (std::min)({
                     chunk_cap,
@@ -7186,14 +7293,19 @@ public:
             }
 #endif
 
-            // Path C: Single-step T=1 CUDA Graph fallback (also used when Bayesian selects PLAIN!)
+            // Path C: Single-step T=1 CUDA Graph fallback (or eager FSM-masked step when response_format is active!)
             const int32_t fed = next_tok;
             const auto t_c0 = std::chrono::steady_clock::now();
             GpuTokenLogprobPod t1_lp_pod{};
-            next_tok = decode_step_t1_graphed_locked(
-                fed, sp, greedy, use_pen,
-                req.logprobs ? req.top_logprobs : -1,
-                req.logprobs ? &t1_lp_pod : nullptr);
+            next_tok = has_fsm
+                ? decode_step_t1_masked_locked(
+                      fed, sp, greedy, use_pen, *solo_fsm,
+                      req.logprobs ? req.top_logprobs : -1,
+                      req.logprobs ? &t1_lp_pod : nullptr)
+                : decode_step_t1_graphed_locked(
+                      fed, sp, greedy, use_pen,
+                      req.logprobs ? req.top_logprobs : -1,
+                      req.logprobs ? &t1_lp_pod : nullptr);
             const double t1_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_c0).count();
             if (bayesian_active) {
@@ -7840,6 +7952,23 @@ public:
         sl.use_pen            = (!is_greedy) &&
                                 (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || sp.repetition_penalty != 1.0f);
         sl.prompt_tokens      = init.prompt_tokens;
+        if (init.response_format.active()) {
+            std::string fsm_err;
+            sl.fsm = create_configured_fsm(
+                init.response_format, *tok_, fsm_vcache_, "flash_next_exl3",
+                init.enable_thinking, init.use_raw_prompt, &fsm_err, &eos_ids_);
+            if (!sl.fsm) {
+                sl.reset();
+                if (n_qsa_layers_ > 0 && qsa_kv_pool_.is_valid()) {
+                    qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
+                    (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                }
+                state_slab_.release_slot(sid);
+                state_slab_ptrs_dirty_ = true;
+                err_out = fsm_err.empty() ? "batch_admit_slot: invalid response_format schema" : fsm_err;
+                return false;
+            }
+        }
 
         // Initialize per-slot `<think>` answer-room reserve & loop-detection state (matches solo `generate()`)
         int slot_max_gen = (init.max_tokens > 0) ? init.max_tokens : 64;
@@ -8054,12 +8183,14 @@ public:
         int n_decode_ops = 0;
         int n_varlen_ops = 0;
         bool any_decode_logprobs = false;
+        bool any_decode_rf = false;
         for (int i = 0; i < n_ops; ++i) {
             const auto& op = plan.seq_ops[static_cast<size_t>(i)];
             if (op.slot_id < 0 || op_failed[static_cast<size_t>(i)]) continue;
             if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
                 decode_op_indices[static_cast<size_t>(n_decode_ops++)] = i;
                 if (op.logprobs) any_decode_logprobs = true;
+                if (batch_slots_[static_cast<size_t>(op.slot_id)].fsm != nullptr) any_decode_rf = true;
             } else {
                 varlen_op_indices[static_cast<size_t>(n_varlen_ops++)] = i;
             }
@@ -8067,8 +8198,9 @@ public:
 
         // PR #39 Batched DFlash-2 Speculation fast-path (`2 <= n_decode_ops <= 8`, pure decode, `spec_draft_k > 0`):
         // Leaves `c = 1` solo and `c > 8` (`spec_draft_k == 0` or `active_slots > 8`) bucketed CUDA-graph decode 100% untouched!
-        // Bypassed whenever any decode op requests `logprobs == true` so standard 2A decode extracts exact GPU top-K logprobs.
+        // Bypassed whenever any decode op requests `logprobs == true` or active `response_format`.
         if (!any_decode_logprobs &&
+            !any_decode_rf &&
             plan.spec_draft_k > 0 &&
             optc_batch_spec_is_active_for_caps(batch_caps_) &&
             n_varlen_ops == 0 &&
@@ -8136,13 +8268,24 @@ public:
 
             std::array<int32_t, fn_batch::kFnBatchMaxSlots>            dec_out{};
             std::array<GpuTokenLogprobPod, fn_batch::kFnBatchMaxSlots> dec_lp_out{};
+            FsmGpuMaskBuffer::BatchUpload dec_fsm_up{};
+            if (any_decode_rf) {
+                std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(B), nullptr);
+                for (int r = 0; r < n_decode_ops; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    row_fsms[static_cast<size_t>(r)] = batch_slots_[static_cast<size_t>(op.slot_id)].fsm.get();
+                }
+                dec_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V_, st_main_);
+            }
             run_batched_decode_step_locked(
                 B, flat_toks.data(), meta, sp_rows.data(),
                 pen_entries.data(), pen_entries.size(),
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, dec_out.data(),
                 any_decode_logprobs ? dec_top_ks.data() : nullptr,
-                any_decode_logprobs ? dec_lp_out.data() : nullptr);
+                any_decode_logprobs ? dec_lp_out.data() : nullptr,
+                (dec_fsm_up.n_active_rows > 0) ? &dec_fsm_up : nullptr);
 
             for (int r = 0; r < n_decode_ops; ++r) {
                 const int op_i = decode_op_indices[static_cast<size_t>(r)];
@@ -8226,6 +8369,25 @@ public:
             std::array<int32_t, fn_batch::kFnBatchMaxSlots>            varlen_out{};
             std::array<GpuTokenLogprobPod, fn_batch::kFnBatchMaxSlots> varlen_lp_out{};
             const bool want_varlen_lp = (emit_cursor > 0 && any_varlen_logprobs);
+            FsmGpuMaskBuffer::BatchUpload varlen_fsm_up{};
+            if (emit_cursor > 0) {
+                bool any_varlen_rf = false;
+                for (int e = 0; e < emit_cursor; ++e) {
+                    const int32_t esid = meta.emit_slot_id[e];
+                    if (esid >= 0 && batch_slots_[static_cast<size_t>(esid)].fsm != nullptr) {
+                        any_varlen_rf = true;
+                        break;
+                    }
+                }
+                if (any_varlen_rf) {
+                    std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(emit_cursor), nullptr);
+                    for (int e = 0; e < emit_cursor; ++e) {
+                        const int32_t esid = meta.emit_slot_id[e];
+                        if (esid >= 0) row_fsms[static_cast<size_t>(e)] = batch_slots_[static_cast<size_t>(esid)].fsm.get();
+                    }
+                    varlen_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V_, st_main_);
+                }
+            }
             run_batched_varlen_step_locked(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
                 flat_toks.data(), meta, sp_rows.data(),
@@ -8233,7 +8395,8 @@ public:
                 pen_row_offsets.data(), pen_use_pen.data(),
                 kv_desc, slab_desc_, varlen_out.data(),
                 want_varlen_lp ? varlen_top_ks.data() : nullptr,
-                want_varlen_lp ? varlen_lp_out.data() : nullptr);
+                want_varlen_lp ? varlen_lp_out.data() : nullptr,
+                (varlen_fsm_up.n_active_rows > 0) ? &varlen_fsm_up : nullptr);
 
             for (int e = 0; e < emit_cursor; ++e) {
                 const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
@@ -8394,6 +8557,7 @@ public:
                     }
                     sl.gen_n             += 1;
                     res.decode_tokens_emitted += 1;
+                    if (sl.fsm) (void)sl.fsm->advance_token(wtok);
                     if (sl.use_pen) {
                         sl.pen_counts[wtok] += 1;
                     }
@@ -8420,6 +8584,7 @@ public:
                         }
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(wtok);
                         if (sl.use_pen) {
                             sl.pen_counts[wtok] += 1;
                         }
@@ -8443,6 +8608,7 @@ public:
                         }
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(tok);
                         if (sl.use_pen) {
                             sl.pen_counts[tok] += 1;
                         }
@@ -9518,7 +9684,8 @@ private:
         __nv_bfloat16* d_tap_dst = nullptr,
         float* d_idx_k_raw_spec_all = nullptr,
         const int32_t* h_lp_pen_stash_rows = nullptr,
-        int n_lp_pen_stash_rows = 0
+        int n_lp_pen_stash_rows = 0,
+        const FsmGpuMaskBuffer::BatchUpload* fsm_mask = nullptr
     ) {
         if (run_embed) {
             OPTC_CK(fn_launch::embed_exl3_k4_bf16(
@@ -10075,10 +10242,18 @@ private:
             const size_t row_bytes = static_cast<size_t>(V_) * sizeof(float);
             for (int k = 0; k < n_lp_pen_stash_rows; ++k) {
                 const int e = h_lp_pen_stash_rows[k];
+                float* dst_row = d_lp_raw_logits_ + static_cast<size_t>(k) * static_cast<size_t>(V_);
                 OPTC_CK(cudaMemcpyAsync(
-                    d_lp_raw_logits_ + static_cast<size_t>(k) * static_cast<size_t>(V_),
+                    dst_row,
                     d_logits_ + static_cast<size_t>(e) * static_cast<size_t>(V_),
                     row_bytes, cudaMemcpyDeviceToDevice, stream));
+                if (fsm_mask != nullptr && fsm_mask->n_active_rows > 0) {
+                    fn_launch::apply_token_bitmask_batch(
+                        dst_row,
+                        fsm_mask->d_masks + static_cast<size_t>(e) * fsm_mask->mask_row_stride,
+                        1, V_, static_cast<size_t>(V_), fsm_mask->mask_row_stride,
+                        fsm_mask->d_active + e, stream);
+                }
             }
         }
 
@@ -10086,6 +10261,11 @@ private:
         const int32_t* d_emit_pos   = is_decode ? d_batch_meta_->row_pos     : d_batch_meta_->emit_pos;
         fn_batch::launch_fn_batch_apply_sparse_penalties(
             d_logits_, d_batch_sp_, d_emit_slots, penalties, n_emit, V_, stream);
+        if (fsm_mask != nullptr && fsm_mask->n_active_rows > 0) {
+            fn_launch::apply_token_bitmask_batch(
+                d_logits_, fsm_mask->d_masks, n_emit, V_,
+                static_cast<size_t>(V_), fsm_mask->mask_row_stride, fsm_mask->d_active, stream);
+        }
         fn_batch::launch_fn_batch_sample(
             d_logits_, d_batch_samp_blk_val_, d_batch_samp_blk_idx_,
             d_batch_sp_, d_emit_pos, d_emit_slots,
@@ -10208,7 +10388,8 @@ private:
         const fn_batch::FlashNextBatchStateSlabDesc& slab,
         int32_t* out_tokens,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* out_logprobs = nullptr
+        GpuTokenLogprobPod* out_logprobs = nullptr,
+        const FsmGpuMaskBuffer::BatchUpload* fsm_mask = nullptr
     ) {
         if (B <= 0 || B > fn_batch::kFnBatchMaxSlots) {
             throw std::invalid_argument("FlashNextRunner::run_batched_decode_step: invalid B=" + std::to_string(B));
@@ -10239,7 +10420,8 @@ private:
             if (fn_batch::kFnBatchBuckets[bi] == B) { bucket_idx = bi; break; }
         }
         const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(fn_batch::kFnBatchGraphPenEntriesCap));
-        const bool use_graph = (bucket_idx >= 0) && !pen_will_overflow && (n_lp_pen_rows == 0) && !fn_batch_no_graph();
+        const bool has_fsm_mask = (fsm_mask != nullptr && fsm_mask->n_active_rows > 0);
+        const bool use_graph = (bucket_idx >= 0) && !pen_will_overflow && (n_lp_pen_rows == 0) && !has_fsm_mask && !fn_batch_no_graph();
         if (use_graph) {
             // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
             ensure_batch_decode_graph_locked(bucket_idx, kv_desc, slab);
@@ -10345,7 +10527,7 @@ private:
                     B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
                     kv_desc, slab, penalties, st_main_,
                     /*spec_read_only=*/false, /*capture_taps=*/false, nullptr, nullptr,
-                    (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows);
+                    (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows, fsm_mask);
             }
         } else {
             if (ple_loaded_) {
@@ -10362,7 +10544,7 @@ private:
                     B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
                     kv_desc, slab, penalties, st_main_,
                     /*spec_read_only=*/false, /*capture_taps=*/false, nullptr, nullptr,
-                    (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows);
+                    (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows, fsm_mask);
             }
         }
 
@@ -10408,7 +10590,8 @@ private:
         const fn_batch::FlashNextBatchStateSlabDesc& slab,
         int32_t* out_tokens,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* out_logprobs = nullptr
+        GpuTokenLogprobPod* out_logprobs = nullptr,
+        const FsmGpuMaskBuffer::BatchUpload* fsm_mask = nullptr
     ) {
         if (n_rows <= 0 || n_rows > max_batch_cap_ || n_rows > fn_batch::kFnBatchMaxTokBudget ||
             n_seqs <= 0 || n_seqs > fn_batch::kFnBatchMaxSlots ||
@@ -10508,7 +10691,7 @@ private:
                 n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
                 kv_desc, slab, penalties, st_main_,
                 /*spec_read_only=*/false, /*capture_taps=*/false, nullptr, nullptr,
-                (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows);
+                (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows, fsm_mask);
         } else {
             if (ple_loaded_) {
                 fn_launch::ple_store_fetch_row_ids_async_h2d(
@@ -10521,7 +10704,7 @@ private:
                 n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
                 kv_desc, slab, penalties, st_main_,
                 /*spec_read_only=*/false, /*capture_taps=*/false, nullptr, nullptr,
-                (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows);
+                (n_lp_pen_rows > 0) ? lp_pen_rows.data() : nullptr, n_lp_pen_rows, fsm_mask);
         }
 
         if (want_lp) {
@@ -11488,6 +11671,7 @@ private:
             batch_caps_.supports_solo_promotion        = false;
             batch_caps_.supports_batch_speculation     = false;
             batch_caps_.supports_batch_logprobs        = false;
+            batch_caps_.supports_response_format       = true;
             batch_caps_.batch_spec_default_on          = false;
             batch_caps_.separate_decode_prefill_budget = true;
             batch_caps_.max_slots_hardware             = 1;
@@ -11733,6 +11917,7 @@ private:
         batch_caps_.uses_heavy_drafter             = drafter_enabled_;
         batch_caps_.max_context_per_slot           = max_ctx_;
         batch_caps_.supports_batch_logprobs        = true;
+        batch_caps_.supports_response_format       = true;
         batch_ready_                               = true;
 
         std::printf("[FLASH-NEXT] Continuous Batching: ON (max_slots=%d/%d, kv_pages=%d [%d tok], "
@@ -12231,6 +12416,10 @@ private:
     int32_t*            h_lp_top_ks_pinned_   = nullptr;
     float*              d_lp_raw_logits_      = nullptr;
     int                 d_lp_raw_logits_rows_ = 0;
+
+    // Lazy Track D5 TVD=0 JSON Schema FSM GPU mask runtime (0 B idle when response_format == Text!)
+    FsmVocabCache       fsm_vcache_;
+    FsmGpuMaskBuffer    fsm_mask_buf_;
 
     // Slimmed lazy batch-only scratch (`< 600 KiB` device VRAM)
     bool                                         batch_scratch_initialized_      = false;

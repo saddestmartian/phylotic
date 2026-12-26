@@ -18,6 +18,7 @@
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
 #include "optc/vmm_kv_arena.hpp"
+#include "optc/fsm_gpu_runtime.hpp"
 
 #include "dense_hybrid_launchers.hpp"
 
@@ -156,8 +157,10 @@ struct BatchSlotState {
     bool                             has_draft_swa_slab = false;
     std::vector<int32_t>             prompt_tokens;
     std::map<int32_t, int32_t>       pen_counts;
+    std::unique_ptr<JsonSchemaFsm>   fsm;
 
     void reset() {
+        fsm.reset();
         active             = false;
         slot_id            = -1;
         req_id             = 0;
@@ -3122,9 +3125,13 @@ public:
         GenerateStats st;
 
         // 1. Format chat prompt and tokenize (no double-BOS: chat template emits BOS if needed)
-        const std::string prompt_text = req.use_raw_prompt
+        std::string prompt_text = req.use_raw_prompt
             ? req.raw_prompt
             : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+        if (req.response_format.active() && !req.use_raw_prompt && !req.enable_thinking &&
+            tok_->token_to_id("<|message|>") >= 0) {
+            prompt_text += " to=user<|message|>";
+        }
         std::vector<int32_t> prompt_ids = tok_->encode(prompt_text);
         if (prompt_ids.empty()) {
             prompt_ids.push_back(0);
@@ -3159,8 +3166,23 @@ public:
         const int  gi_req     = greedy_req ? 1 : 0;
         const bool use_pen    = (eff_pres != 0.0f || eff_freq != 0.0f);
 
+        std::unique_ptr<JsonSchemaFsm> solo_fsm;
+        if (req.response_format.active()) {
+            std::string fsm_err;
+            solo_fsm = create_configured_fsm(
+                req.response_format, *tok_, fsm_vcache_, "dense_hybrid",
+                req.enable_thinking, req.use_raw_prompt, &fsm_err, &eos_ids_);
+            if (!solo_fsm) {
+                throw std::invalid_argument(
+                    fsm_err.empty() ? "Invalid response_format schema" : fsm_err);
+            }
+        }
+        const bool has_fsm = (solo_fsm != nullptr);
+
         // Lazily capture ONLY the graph actually needed for this mode (skip unused T=1 when DFlash-2/WHILE active!)
-        if (req.logprobs) {
+        if (has_fsm) {
+            // Eager FSM-masked path; no CUDA graph needed.
+        } else if (req.logprobs) {
             ensure_t1_graph_captured(greedy_req);
         } else if (has_drafter_) {
             if (use_tree_dflash_ && !use_pen && can_use_spec_while()) {
@@ -3460,6 +3482,16 @@ public:
         set_sample_params(sp);
 
         const int max_gen = std::max(1, std::min(req.max_tokens, max_ctx_ - prompt_n));
+        if (has_fsm) {
+            // Wait for any async SWA checkpoint copy of `d_logits_` before masking `d_logits_` in-place!
+            if (swa_ckpt_in_flight_) {
+                OPTC_CK(cudaStreamWaitEvent(st_main_, ev_swa_ckpt_done_, 0));
+            }
+            if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, shape_.vocab_size, st_main_)) {
+                dense_launch::launch_dense_apply_token_bitmask(d_logits_, d_mask, shape_.vocab_size, st_main_);
+            }
+            live_logits_valid_ = false;
+        }
         int32_t next_tok = sample_current_logits_dev(prompt_n - 1);
 
         auto t_pre1 = std::chrono::steady_clock::now();
@@ -3476,7 +3508,7 @@ public:
         }
 
         // Wave M5 Pillar 2: Incremental SessionSam update AFTER `t_pre1` -> 0.00 ms Warm TTFT overhead!
-        const bool sam_active = sam_enabled_ && !use_pen && (session_sam_ != nullptr) &&
+        const bool sam_active = !has_fsm && sam_enabled_ && !use_pen && (session_sam_ != nullptr) &&
                                 (swa_ring_cap_ >= shape_.swa_window + dense_sampler::kMaxSamTokens);
         if (sam_active) {
             const auto& sam_toks = session_sam_->tokens();
@@ -3528,6 +3560,9 @@ public:
             if (sam_active) {
                 session_sam_->push_token(tok);
             }
+            if (solo_fsm) {
+                (void)solo_fsm->advance_token(tok);
+            }
             ++emitted;
             hooks_.emit_tokens(1);
             const std::string piece = tok_->decode_stream_piece(tok, utf8_carry);
@@ -3560,7 +3595,7 @@ public:
         } promote_cleanup{this, promoted_out};
 
         auto can_promote_now = [&](int pos_now, int emitted_now, int max_gen_lim) noexcept -> bool {
-            if (req.logprobs) return false;
+            if (req.logprobs || has_fsm) return false;
             if (!solo_promote_requested_.load(std::memory_order_acquire)) return false;
             if (!batch_ready_ || batch_max_slots_configured_ < 1) {
                 clear_solo_promote_cancel();
@@ -3576,7 +3611,7 @@ public:
             return true;
         };
 
-        if (!has_drafter_) {
+        if (!has_drafter_ || has_fsm) {
             if (emit_token(next_tok)) {
                 wait_swa_ckpt_on_main();
                 const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
@@ -3695,7 +3730,7 @@ public:
                         ++cur_pos;
                         if (!emit_token(cur_tok)) break;
                     }
-                } else if (!req.logprobs && max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
+                } else if (!req.logprobs && !has_fsm && max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
                     int32_t cur_tok = next_tok;
                     int rem_steps   = max_steps;
                     bool stop_early = false;
@@ -3807,10 +3842,12 @@ public:
                             break;
                         }
                         const int32_t fed_tok = next_tok;
-                        next_tok = run_t1_graphed_step(fed_tok, cur_pos, use_pen);
+                        next_tok = has_fsm
+                            ? run_t1_masked_step(fed_tok, cur_pos, *solo_fsm, use_pen)
+                            : run_t1_graphed_step(fed_tok, cur_pos, use_pen);
                         live_tokens_.push_back(fed_tok);
                         live_swa_max_written_ = std::max(live_swa_max_written_, static_cast<int>(live_tokens_.size()));
-                        live_logits_valid_    = true;
+                        live_logits_valid_    = !has_fsm;
                         live_logits_pos_      = cur_pos;
                         ++cur_pos;
                         if (!emit_token(next_tok)) break;
@@ -4506,9 +4543,13 @@ public:
             return false;
         }
         try {
-            const std::string prompt_text = req.use_raw_prompt
+            std::string prompt_text = req.use_raw_prompt
                 ? req.raw_prompt
                 : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+            if (req.response_format.active() && !req.use_raw_prompt && !req.enable_thinking &&
+                tok_->token_to_id("<|message|>") >= 0) {
+                prompt_text += " to=user<|message|>";
+            }
             out_tokens = tok_->encode(prompt_text);
             if (out_tokens.empty()) {
                 out_tokens.push_back(0);
@@ -4797,6 +4838,25 @@ public:
         sl.sample_params      = sp;
         sl.use_pen            = (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
         sl.prompt_tokens      = init.prompt_tokens;
+        if (init.response_format.active()) {
+            std::string fsm_err;
+            sl.fsm = create_configured_fsm(
+                init.response_format, *tok_, fsm_vcache_, "dense_hybrid",
+                init.enable_thinking, init.use_raw_prompt, &fsm_err, &eos_ids_);
+            if (!sl.fsm) {
+                sl.reset();
+                if (n_global_ > 0 && global_kv_pool_.is_valid()) {
+                    global_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
+                    (void)global_kv_pool_.sync_slot_block_table_to_device(sid, st_main_);
+                }
+                if (n_swa_ > 0) {
+                    target_swa_slab_.release_slot(sid);
+                    swa_slab_ptrs_dirty_ = true;
+                }
+                err_out = fsm_err.empty() ? "batch_admit_slot: invalid response_format schema" : fsm_err;
+                return false;
+            }
+        }
 
         out_cache_n = cow_blocks_hit * kKvPageTokens;
         return true;
@@ -4830,9 +4890,14 @@ public:
         int64_t decode_rows = 0;
         int64_t varlen_rows = 0;
         bool    any_step_logprobs = false;
+        bool    any_step_rf       = false;
         for (const auto& op : plan.seq_ops) {
             if (op.slot_id < 0) continue;
             if (op.logprobs) any_step_logprobs = true;
+            if (op.slot_id < batch_max_slots_configured_ &&
+                batch_slots_[static_cast<size_t>(op.slot_id)].fsm != nullptr) {
+                any_step_rf = true;
+            }
             if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
                 ++decode_rows;
             } else if (op.n_tokens > 0) {
@@ -4851,8 +4916,8 @@ public:
 
         // PR #39: Batched DFlash-2 Speculation (`c = 2..8`, `plan.spec_draft_k > 0`).
         // Leaves `c = 1` solo fast path and `c > 8` (`spec_draft_k == 0`) bucketed CUDA-graph path 100% untouched.
-        // Bypass batch-spec when any op requests logprobs so Sub-step 2A runs exact per-slot GPU top-K logprobs.
-        if (plan.spec_draft_k > 0 && batch_caps_.supports_batch_speculation && !any_step_logprobs) {
+        // Bypass batch-spec when any op requests logprobs or active response_format.
+        if (plan.spec_draft_k > 0 && batch_caps_.supports_batch_speculation && !any_step_logprobs && !any_step_rf) {
             if (submit_batch_spec_step_locked(plan, t_step0, res)) {
                 return res;
             }
@@ -5077,17 +5142,33 @@ public:
             }
             meta.seq_cu_rows[B] = B;
 
+            FsmGpuMaskBuffer::BatchUpload dec_fsm_up{};
+            if (any_step_rf) {
+                std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(B), nullptr);
+                for (int r = 0; r < n_decode_ops; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    row_fsms[static_cast<size_t>(r)] = batch_slots_[static_cast<size_t>(op.slot_id)].fsm.get();
+                }
+                dec_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, st_main_);
+            }
+            const bool dec_has_fsm = (dec_fsm_up.n_active_rows > 0);
             const auto packed_pen = pack_sparse_penalties_to_device(
-                meta.emit_slot_id, B, /*for_graph=*/(dec_bucket_idx >= 0), st_main_);
+                meta.emit_slot_id, B, /*for_graph=*/(dec_bucket_idx >= 0 && !dec_has_fsm), st_main_);
 
             OPTC_CK(cudaMemcpyAsync(d_batch_meta_, h_batch_meta_pinned_, sizeof(meta), cudaMemcpyHostToDevice, st_main_));
             OPTC_CK(cudaMemcpyAsync(d_tok_in_, h_batch_tok_in_pinned_, static_cast<size_t>(B) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
-            if (dec_bucket_idx >= 0 && !packed_pen.used_overflow) {
+            if (dec_bucket_idx >= 0 && !packed_pen.used_overflow && !dec_has_fsm) {
                 OPTC_CK(cudaGraphLaunch(batch_decode_graph_exec_[dec_bucket_idx], st_main_));
             } else {
                 forward_layers_batched_decode(B, st_main_);
                 run_lm_head(d_x_, B, st_main_);
+                if (dec_has_fsm) {
+                    dense_launch::launch_dense_apply_token_bitmask_batch(
+                        d_logits_, dec_fsm_up.d_masks, B, V,
+                        static_cast<size_t>(V), dec_fsm_up.mask_row_stride, dec_fsm_up.d_active, st_main_);
+                }
                 dense_launch::DenseBatchSparsePenalties pen{};
                 if (packed_pen.any_pen) {
                     pen.entries     = packed_pen.d_entries;
@@ -5208,6 +5289,19 @@ public:
                         d_batch_emit_x_, emit_cursor, shape_.hidden_size, st_main_);
                 }
                 run_lm_head(d_batch_emit_x_, emit_cursor, st_main_);
+                if (any_step_rf) {
+                    std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(emit_cursor), nullptr);
+                    for (int e = 0; e < emit_cursor; ++e) {
+                        const int32_t esid = meta.emit_slot_id[e];
+                        if (esid >= 0) row_fsms[static_cast<size_t>(e)] = batch_slots_[static_cast<size_t>(esid)].fsm.get();
+                    }
+                    const auto vl_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, st_main_);
+                    if (vl_fsm_up.n_active_rows > 0) {
+                        dense_launch::launch_dense_apply_token_bitmask_batch(
+                            d_logits_, vl_fsm_up.d_masks, emit_cursor, V,
+                            static_cast<size_t>(V), vl_fsm_up.mask_row_stride, vl_fsm_up.d_active, st_main_);
+                    }
+                }
                 dense_launch::DenseBatchSparsePenalties pen{};
                 if (packed_pen.any_pen) {
                     pen.entries     = packed_pen.d_entries;
@@ -5350,6 +5444,9 @@ public:
                     out.n_emitted         = 1;
                     out.emitted_tokens[0] = tok;
                     out.hit_eos           = false;
+                    if (sl.fsm) {
+                        (void)sl.fsm->advance_token(tok);
+                    }
                     if (op.logprobs && op_has_logprob[static_cast<size_t>(i)]) {
                         out.emitted_logprobs.push_back(op_logprobs[static_cast<size_t>(i)]);
                     }
@@ -8281,6 +8378,36 @@ private:
         return sample_current_logits_dev(abs_pos);
     }
 
+    // Eager T=1 constrained decode step used ONLY when `req.response_format.active() == true` (0% impact on normal solo!).
+    int32_t run_t1_masked_step(int32_t tok_id, int32_t pos, JsonSchemaFsm& fsm, bool use_pen = false) {
+        ensure_global_kv_tokens_committed(pos + 1);
+        const bool greedy = is_greedy_params(cur_sample_params_);
+        if (use_pen) {
+            OPTC_CK(cudaMemcpyAsync(d_single_tok_tmp_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            dense_launch::launch_dense_increment_token_counts(
+                d_token_counts_, d_single_tok_tmp_, 1, shape_.vocab_size, st_main_);
+        }
+        OPTC_CK(cudaMemcpyAsync(d_tok_in_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+        forward_tokens(1, /*head_last_only=*/true, /*capture_taps=*/has_drafter_, /*async_stage_ctx_kv=*/false,
+                       /*is_tree_verify=*/false, st_main_);
+        if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(fsm, shape_.vocab_size, st_main_)) {
+            dense_launch::launch_dense_apply_token_bitmask(d_logits_, d_mask, shape_.vocab_size, st_main_);
+        }
+        dense_sampler::launch_sample_logits(
+            d_logits_, d_argmax_val_, d_argmax_idx_, d_pos_ids_, d_out_tok_, nullptr,
+            1, shape_.vocab_size, d_sample_params_, d_token_counts_, d_use_pen_,
+            greedy, st_main_);
+        if (has_drafter_) {
+            update_dflash2_ctx_kv(1, st_main_);
+        }
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+        int32_t out_tok = 0;
+        OPTC_CK(cudaMemcpy(&out_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        return out_tok;
+    }
+
     // Single-token T=1 step that also syncs DFlash-2's 5L SWA context KV ring (used when
     // BayesianSpecController selects `PLAIN` while a drafter is attached, preserving draft KV & prefix reuse).
     int32_t run_t1_with_taps_step(int32_t tok_id, int32_t pos, bool use_pen = false) {
@@ -9796,6 +9923,7 @@ private:
         batch_caps_.supports_continuous_batching = batch_enabled;
         batch_caps_.supports_solo_promotion      = batch_enabled;
         batch_caps_.supports_batch_logprobs      = batch_enabled;
+        batch_caps_.supports_response_format     = true;
         batch_caps_.max_slots_hardware           = batch_max_slots_hw_;
         batch_caps_.max_slots_configured         = batch_max_slots_configured_;
         batch_caps_.kv_page_tokens               = kKvPageTokens;
@@ -11428,6 +11556,8 @@ private:
 
     // Lossless `c=1 -> c=2` Solo Promotion handoff state
     GpuTokenLogprobPod*                        d_lp_out_                   = nullptr;
+    FsmVocabCache                              fsm_vcache_;
+    FsmGpuMaskBuffer                           fsm_mask_buf_;
     int32_t*                                   d_lp_top_ks_                = nullptr;
     GpuTokenLogprobPod*                        h_lp_out_pinned_            = nullptr;
     int32_t*                                   h_lp_top_ks_pinned_         = nullptr;

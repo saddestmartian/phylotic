@@ -14,6 +14,7 @@
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
+#include "optc/fsm_gpu_runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -235,7 +236,11 @@ struct Qwen4BatchSlotState {
     int32_t                               mtp_kv_pos_base    = 0;
     int32_t                               mtp_kv_len         = 0;
 
+    // Track D5 TVD=0 JSON Schema FSM (nullptr when response_format == Text -> 0% overhead)
+    std::unique_ptr<JsonSchemaFsm>        fsm;
+
     void reset() {
+        fsm.reset();
         active             = false;
         slot_id            = -1;
         req_id             = 0;
@@ -3090,12 +3095,25 @@ public:
                 : 0.0f;
             const bool is_sampled_req = (req.temperature > 0.0f && req.top_k > 1);
             const bool has_penalties  = (is_sampled_req && (eff_pres_pen != 0.0f || eff_freq_pen != 0.0f || has_rep_pen));
+            std::unique_ptr<JsonSchemaFsm> solo_fsm;
+            if (req.response_format.active()) {
+                std::string fsm_err;
+                solo_fsm = create_configured_fsm(
+                    req.response_format, tok, fsm_vcache_, "qwen4_exp",
+                    req.enable_thinking, req.use_raw_prompt, &fsm_err, &resolved_eos_ids_);
+                if (!solo_fsm) {
+                    throw std::invalid_argument(
+                        fsm_err.empty() ? "Invalid response_format schema" : fsm_err);
+                }
+            }
+            const bool has_fsm = (solo_fsm != nullptr);
+
             // Speculative TargetTopKDist holds at most kMaxGumbelTopK (20) entries; bypass spec when top_k > 20
             // so solo uses launch_sample_radix_topk64 (exact parity with batch top_k <= 64).
             const bool needs_topk64   = (is_sampled_req && req.top_k > kernels::kMaxGumbelTopK);
-            const bool solospec_eligible = !req.logprobs && (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
-            const bool v3_eligible       = !req.logprobs && (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
-            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
+            const bool solospec_eligible = !req.logprobs && !has_fsm && (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
+            const bool v3_eligible       = !req.logprobs && !has_fsm && (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
+            const bool dmtp_eligible     = !has_fsm && (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
             const bool want_solospec_by_mode = (solospec != nullptr) && (
                 (solospec_mode == "1p_duallane") ||
                 (solospec_mode == "2p_tree32") ||
@@ -3107,16 +3125,23 @@ public:
             const bool will_use_v3_decode   = !will_use_solospec && v3_eligible;
             const bool will_use_dmtp        = !will_use_solospec && !will_use_v3_decode && dmtp_eligible;
             const bool need_v3_prefill_warm = will_use_v3_decode || will_use_supertree;
-            const bool any_sam_req = (will_use_solospec && solospec_use_sam)
+            const bool any_sam_req = !has_fsm && (
+                                     (will_use_solospec && solospec_use_sam)
                                   || (will_use_v3_decode && v3_use_sam)
                                   || (will_use_dmtp && dmtp_use_sam)
-                                  || (!req.logprobs && !drafter_v3 && !drafter_dmtp && !solospec && sam_enabled);
+                                  || (!req.logprobs && !drafter_v3 && !drafter_dmtp && !solospec && sam_enabled));
 
-            // Guard `solospec_adapter` so prefill / SAM / V3-AR / exceptions NEVER observe a dangling adapter pointer
+            // Guard `solospec_adapter` & `solo_token_bitmask_` so exceptions NEVER leave stale engine state!
             engine->set_solospec_adapter(nullptr);
+            engine->set_solo_token_bitmask(nullptr);
             struct SoloSpecAdapterGuard {
                 OptcEngine* eng;
-                ~SoloSpecAdapterGuard() { if (eng) eng->set_solospec_adapter(nullptr); }
+                ~SoloSpecAdapterGuard() {
+                    if (eng) {
+                        eng->set_solospec_adapter(nullptr);
+                        eng->set_solo_token_bitmask(nullptr);
+                    }
+                }
             } solospec_guard{engine.get()};
 
             engine->sample_temperature       = 0.0f;
@@ -4115,6 +4140,17 @@ public:
                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                 }
             }
+            if (has_fsm) {
+                // Apply TVD=0 FSM mask onto raw prefill logits AFTER prefix snapshot save (0 cache pollution!).
+                if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V, engine->st_main)) {
+                    if (is_sampled_req) {
+                        engine->apply_token_bitmask_on_logits(d_mask);
+                        next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                    } else {
+                        next_tok = engine->apply_token_bitmask_and_argmax_current_logits(d_mask);
+                    }
+                }
+            }
             auto t_pre1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t_pre1 - t_pre0).count();
             hooks_.emit_prefill(st.prompt_tokens, st.cache_n);
@@ -4190,7 +4226,7 @@ public:
             } promote_cleanup{this, promoted_out};
 
             auto can_promote_now = [&](bool need_wrap_now, bool client_ok_now) noexcept -> bool {
-                if (req.logprobs) return false;
+                if (req.logprobs || has_fsm) return false;
                 if (!solo_promote_requested_.load(std::memory_order_acquire)) return false;
                 if (!batch_ready_ || batch_max_slots_configured_ < 2) {
                     clear_solo_promote_cancel();
@@ -4272,7 +4308,10 @@ public:
                 } else {
                     for (int32_t wtid : wrap_safe_ids) out_ids.push_back(wtid);
                 }
-                for (int32_t wtid : wrap_safe_ids) solo_emitted_ids.push_back(wtid);
+                for (int32_t wtid : wrap_safe_ids) {
+                    solo_emitted_ids.push_back(wtid);
+                    if (solo_fsm) (void)solo_fsm->advance_token(wtid);
+                }
                 st.completion_tokens += static_cast<int>(wrap_safe_ids.size());
                 if (!wrap_safe_ids.empty()) {
                     hooks_.emit_tokens(static_cast<int>(wrap_safe_ids.size()));
@@ -4346,7 +4385,20 @@ public:
                     mtp_kv_len  = std::max(0, dmtp_kv_len - 1);
                 }
                 if (need_v3_prefill_warm) OPTC_CK(cudaStreamSynchronize(engine->st_main));
-                post_tok = sample_from_current_logits(req, lpo, engine->sample_presence_penalty, engine->sample_frequency_penalty);
+                if (solo_fsm) {
+                    if (const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V, engine->st_main)) {
+                        if (is_sampled_req) {
+                            engine->apply_token_bitmask_on_logits(d_mask);
+                            post_tok = sample_from_current_logits(req, lpo, engine->sample_presence_penalty, engine->sample_frequency_penalty);
+                        } else {
+                            post_tok = engine->apply_token_bitmask_and_argmax_current_logits(d_mask);
+                        }
+                    } else {
+                        post_tok = sample_from_current_logits(req, lpo, engine->sample_presence_penalty, engine->sample_frequency_penalty);
+                    }
+                } else {
+                    post_tok = sample_from_current_logits(req, lpo, engine->sample_presence_penalty, engine->sample_frequency_penalty);
+                }
                 if (need_v3_prefill_warm) {
                     drafter_v3->observe_tokens(wrap_safe_ids.data(), static_cast<int>(wrap_safe_ids.size()), engine->st_main);
                     drafter_v3->observe_tokens(&post_tok, 1, engine->st_main);
@@ -7196,7 +7248,7 @@ public:
                         }
                     }
                 }
-            } else if (!req.logprobs && !drafter_v3 && !drafter_dmtp && !solospec && (drafter || sam_enabled)) {
+            } else if (!req.logprobs && !has_fsm && !drafter_v3 && !drafter_dmtp && !solospec && (drafter || sam_enabled)) {
                 used_spec = true;
                 bool need_wrap = false;
                 bool wrap_from_eos = false;
@@ -7343,6 +7395,7 @@ public:
                     hooks_.emit_tokens(1);
                     gen_ids.push_back(next_tok);
                     solo_emitted_ids.push_back(next_tok);
+                    if (solo_fsm) (void)solo_fsm->advance_token(next_tok);
                     engine->record_generated_tokens(&next_tok, 1);
                     if (req.stream) {
                         std::string piece = tok.decode_stream_piece(next_tok, utf8_carry);
@@ -7388,6 +7441,7 @@ public:
                         }
                         const int chain_steps = std::min({rem_gen, rem_ctx, rem_think});
                         const bool can_chain_now = !req.logprobs
+                                                && !has_fsm
                                                 && engine->can_run_decode_chain_t1()
                                                 && (chain_steps >= 3)
                                                 && !stop_filter.active()
@@ -7493,7 +7547,19 @@ public:
                         }
                         // Wave 3B (WT-3B2): Delegate single-token decode through forward_tokens_all_argmax({next_tok})
                         // so Wave 3A mapped-D2H (h_out_mapped), packed-H2D, decode_graphs[1], and LSA cluster updates stay 100% consistent!
-                        next_tok = engine->forward_tokens_all_argmax({next_tok}, /*need_logits=*/req.logprobs)[0];
+                        if (has_fsm) {
+                            const uint32_t* d_mask = fsm_mask_buf_.upload_single(*solo_fsm, V, engine->st_main);
+                            engine->set_solo_token_bitmask(d_mask);
+                            try {
+                                next_tok = engine->forward_tokens_all_argmax({next_tok}, /*need_logits=*/true)[0];
+                            } catch (...) {
+                                engine->set_solo_token_bitmask(nullptr);
+                                throw;
+                            }
+                            engine->set_solo_token_bitmask(nullptr);
+                        } else {
+                            next_tok = engine->forward_tokens_all_argmax({next_tok}, /*need_logits=*/req.logprobs)[0];
+                        }
                     } else {
                         break;
                     }
@@ -8013,6 +8079,23 @@ public:
         sl.hashed_blocks      = cow_blocks_hit;
         sl.registered_blocks  = cow_blocks_hit;
         sl.last_block_hash    = last_hit_hash;
+        if (init.response_format.active()) {
+            std::string fsm_err;
+            sl.fsm = create_configured_fsm(
+                init.response_format, *tok_, fsm_vcache_, "qwen4_exp",
+                init.enable_thinking, init.use_raw_prompt, &fsm_err, &resolved_eos_ids_);
+            if (!sl.fsm) {
+                sl.reset();
+                if (slab_info_.n_qsa_layers > 0 && qsa_kv_pool_.is_valid()) {
+                    qsa_kv_pool_.release_slot_pages(sid, lease_id, /*keep_cow_prefix=*/true);
+                    (void)qsa_kv_pool_.sync_slot_block_table_to_device(sid, engine->st_main);
+                }
+                state_slab_.release_slot(sid);
+                state_slab_ptrs_dirty_ = true;
+                err_out = fsm_err.empty() ? "batch_admit_slot: invalid response_format schema" : fsm_err;
+                return false;
+            }
+        }
         sl.sample_params      = sp;
         sl.use_pen            = (!is_greedy) &&
                                 (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || sp.repetition_penalty != 1.0f);
@@ -8224,12 +8307,12 @@ public:
         const int V = engine->rt.shape.vocab_size;
 
         bool any_decode_logprobs = false;
+        bool any_decode_rf = false;
         for (int r = 0; r < n_decode_ops; ++r) {
             const int op_i = decode_op_indices[static_cast<size_t>(r)];
-            if (plan.seq_ops[static_cast<size_t>(op_i)].logprobs) {
-                any_decode_logprobs = true;
-                break;
-            }
+            const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+            if (op.logprobs) any_decode_logprobs = true;
+            if (batch_slots_[static_cast<size_t>(op.slot_id)].fsm != nullptr) any_decode_rf = true;
         }
 
         // =====================================================================
@@ -8237,6 +8320,7 @@ public:
         // =====================================================================
         bool run_batch_spec =
             !any_decode_logprobs &&
+            !any_decode_rf &&
             (plan.spec_draft_k > 0) &&
             (n_varlen_ops == 0) &&
             (n_decode_ops >= 2) &&
@@ -8864,6 +8948,16 @@ public:
                     }
                 }
             }
+            FsmGpuMaskBuffer::BatchUpload dec_fsm_up{};
+            if (any_decode_rf) {
+                std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(B), nullptr);
+                for (int r = 0; r < n_decode_ops; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    row_fsms[static_cast<size_t>(r)] = batch_slots_[static_cast<size_t>(op.slot_id)].fsm.get();
+                }
+                dec_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, engine->st_main);
+            }
             engine->run_batched_decode_step(
                 B, flat_toks.data(), meta, sp_rows.data(),
                 pen_entries.data(), pen_entries.size(),
@@ -8871,7 +8965,10 @@ public:
                 kv_desc, slab_desc_, batch_kv_mode_,
                 slot_ple_histories_.data(), dec_out.data(),
                 any_decode_logprobs ? dec_lp_top_ks.data() : nullptr,
-                any_decode_logprobs ? dec_lp_pods.data()   : nullptr);
+                any_decode_logprobs ? dec_lp_pods.data()   : nullptr,
+                (dec_fsm_up.n_active_rows > 0) ? dec_fsm_up.d_masks : nullptr,
+                dec_fsm_up.mask_row_stride,
+                (dec_fsm_up.n_active_rows > 0) ? dec_fsm_up.d_active : nullptr);
 
             for (int r = 0; r < n_decode_ops; ++r) {
                 const int op_i = decode_op_indices[static_cast<size_t>(r)];
@@ -8968,6 +9065,25 @@ public:
                     }
                 }
             }
+            FsmGpuMaskBuffer::BatchUpload varlen_fsm_up{};
+            if (emit_cursor > 0) {
+                bool any_varlen_rf = false;
+                for (int e = 0; e < emit_cursor; ++e) {
+                    const int32_t esid = meta.emit_slot_id[e];
+                    if (esid >= 0 && batch_slots_[static_cast<size_t>(esid)].fsm != nullptr) {
+                        any_varlen_rf = true;
+                        break;
+                    }
+                }
+                if (any_varlen_rf) {
+                    std::vector<JsonSchemaFsm*> row_fsms(static_cast<size_t>(emit_cursor), nullptr);
+                    for (int e = 0; e < emit_cursor; ++e) {
+                        const int32_t esid = meta.emit_slot_id[e];
+                        if (esid >= 0) row_fsms[static_cast<size_t>(e)] = batch_slots_[static_cast<size_t>(esid)].fsm.get();
+                    }
+                    varlen_fsm_up = fsm_mask_buf_.upload_batch(row_fsms, V, engine->st_main);
+                }
+            }
             engine->run_batched_varlen_step(
                 row_cursor, seq_cursor, emit_cursor, max_pos_in_step,
                 flat_toks.data(), meta, sp_rows.data(),
@@ -8977,7 +9093,10 @@ public:
                 slot_ple_histories_.data(), varlen_out.data(),
                 single_seq_slot_ptr,
                 any_varlen_logprobs ? varlen_lp_top_ks.data() : nullptr,
-                any_varlen_logprobs ? varlen_lp_pods.data()   : nullptr);
+                any_varlen_logprobs ? varlen_lp_pods.data()   : nullptr,
+                (varlen_fsm_up.n_active_rows > 0) ? varlen_fsm_up.d_masks : nullptr,
+                varlen_fsm_up.mask_row_stride,
+                (varlen_fsm_up.n_active_rows > 0) ? varlen_fsm_up.d_active : nullptr);
 
             for (int e = 0; e < emit_cursor; ++e) {
                 const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
@@ -9144,6 +9263,7 @@ public:
                     append_emitted_logprob(wtok);
                     sl.gen_n             += 1;
                     res.decode_tokens_emitted += 1;
+                    if (sl.fsm) (void)sl.fsm->advance_token(wtok);
                     if (sl.use_pen) {
                         sl.pen_counts[wtok] += 1;
                     }
@@ -9169,6 +9289,7 @@ public:
                         append_emitted_logprob(wtok);
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(wtok);
                         if (sl.use_pen) {
                             sl.pen_counts[wtok] += 1;
                         }
@@ -9182,6 +9303,7 @@ public:
                         append_emitted_logprob(tok);
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
+                        if (sl.fsm) (void)sl.fsm->advance_token(tok);
                         if (sl.use_pen) {
                             sl.pen_counts[tok] += 1;
                         }
@@ -9858,6 +9980,7 @@ private:
             batch_caps_.supports_solo_promotion      = false;
             batch_caps_.supports_batch_speculation   = false;
             batch_caps_.supports_batch_logprobs      = false;
+            batch_caps_.supports_response_format     = true;
             batch_caps_.separate_decode_prefill_budget = true;
             batch_caps_.max_slots_hardware           = 1;
             batch_caps_.max_slots_configured         = 1;
@@ -10167,6 +10290,7 @@ private:
         batch_caps_.supports_solo_promotion        = true;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.supports_batch_logprobs        = true;
+        batch_caps_.supports_response_format       = true;
         batch_caps_.batch_spec_default_on          = true;
         // Wave Z6-5a/5b: Graphed batched verify + graphed batched DMTP draft beat plain decode across ALL c=2..8!
         batch_caps_.batch_spec_auto_max_slots      = q4::kDmtpBatchMaxSlots;
@@ -10539,6 +10663,8 @@ private:
     int32_t                                                     pending_solo_dmtp_pos_base_ = 0;
     int32_t                                                     pending_solo_dmtp_kv_len_   = 0;
     int32_t                                                     pending_solo_mtp_kv_len_    = 0;
+    FsmVocabCache                                               fsm_vcache_;
+    FsmGpuMaskBuffer                                            fsm_mask_buf_;
 };
 
 } // namespace
