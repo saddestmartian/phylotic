@@ -18,8 +18,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -590,6 +592,7 @@ public:
         std::atomic<bool> cancelled{false};
         std::mutex ready_mu;
         std::condition_variable ready_cv;
+        std::exception_ptr worker_exc;
 
         const size_t worker_cnt = (std::min)(n_threads, (std::max)(size_t{1}, num_units));
         std::vector<std::thread> workers;
@@ -608,33 +611,42 @@ public:
 
         for (size_t w = 0; w < worker_cnt; ++w) {
             workers.emplace_back([&]() {
-                BpeScratch local_scratch;
-                local_scratch.init_cache(kStreamUnitTargetBytes);
-                while (!cancelled.load(std::memory_order_acquire)) {
-                    const size_t idx = next_task.fetch_add(1, std::memory_order_acq_rel);
-                    if (idx >= num_units) break;
-                    const StreamUnit& u = units[idx];
-                    std::vector<int32_t> local_ids;
-                    if (u.kind == StreamUnit::SpecialId) {
-                        local_ids.push_back(u.special_id);
-                    } else if (u.kind == StreamUnit::NormalSlice) {
-                        local_ids.reserve((u.slice.size() >> 2) + 8);
-                        encode_normal_segment_fast(u.slice, local_ids, local_scratch);
-                    } else {
-                        const std::string_view seg = piece_bank_segs[u.piece_base_idx];
-                        const auto& pieces = piece_banks[u.piece_base_idx];
-                        local_ids.reserve((u.piece_end - u.piece_begin) * 2 + 8);
-                        for (size_t p = u.piece_begin; p < u.piece_end; ++p) {
-                            const PieceSpan sp = pieces[p];
-                            bpe_encode_chunk(seg.substr(sp.off, sp.len), local_ids, local_scratch);
+                try {
+                    BpeScratch local_scratch;
+                    local_scratch.init_cache(kStreamUnitTargetBytes);
+                    while (!cancelled.load(std::memory_order_acquire)) {
+                        const size_t idx = next_task.fetch_add(1, std::memory_order_acq_rel);
+                        if (idx >= num_units) break;
+                        const StreamUnit& u = units[idx];
+                        std::vector<int32_t> local_ids;
+                        if (u.kind == StreamUnit::SpecialId) {
+                            local_ids.push_back(u.special_id);
+                        } else if (u.kind == StreamUnit::NormalSlice) {
+                            local_ids.reserve((u.slice.size() >> 2) + 8);
+                            encode_normal_segment_fast(u.slice, local_ids, local_scratch);
+                        } else {
+                            const std::string_view seg = piece_bank_segs[u.piece_base_idx];
+                            const auto& pieces = piece_banks[u.piece_base_idx];
+                            local_ids.reserve((u.piece_end - u.piece_begin) * 2 + 8);
+                            for (size_t p = u.piece_begin; p < u.piece_end; ++p) {
+                                const PieceSpan sp = pieces[p];
+                                bpe_encode_chunk(seg.substr(sp.off, sp.len), local_ids, local_scratch);
+                            }
                         }
+                        {
+                            std::lock_guard<std::mutex> lk(ready_mu);
+                            unit_out[idx] = std::move(local_ids);
+                            unit_ready[idx] = 1;
+                        }
+                        ready_cv.notify_one();
                     }
+                } catch (...) {
                     {
                         std::lock_guard<std::mutex> lk(ready_mu);
-                        unit_out[idx] = std::move(local_ids);
-                        unit_ready[idx] = 1;
+                        if (!worker_exc) worker_exc = std::current_exception();
                     }
-                    ready_cv.notify_one();
+                    cancelled.store(true, std::memory_order_release);
+                    ready_cv.notify_all();
                 }
             });
         }
@@ -672,10 +684,19 @@ public:
 
         for (size_t idx = 0; idx < num_units && keep_going; ++idx) {
             std::vector<int32_t> ready_ids;
+            std::exception_ptr exc_copy;
             {
                 std::unique_lock<std::mutex> lk(ready_mu);
-                ready_cv.wait(lk, [&]() { return unit_ready[idx] != 0; });
-                ready_ids = std::move(unit_out[idx]);
+                ready_cv.wait(lk, [&]() { return unit_ready[idx] != 0 || worker_exc != nullptr; });
+                if (worker_exc) {
+                    exc_copy = worker_exc;
+                } else {
+                    ready_ids = std::move(unit_out[idx]);
+                }
+            }
+            if (exc_copy) {
+                cancelled.store(true, std::memory_order_release);
+                std::rethrow_exception(exc_copy);
             }
             flush_full_chunks(ready_ids);
         }
@@ -686,6 +707,13 @@ public:
             chunk_buf.clear();
         }
         cancelled.store(true, std::memory_order_release);
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(ready_mu);
+            if (worker_exc) std::rethrow_exception(worker_exc);
+        }
         return total_emitted;
     }
 
@@ -903,14 +931,15 @@ protected:
 
             // Search outward from `target` for `data[k - 1] == '\n' && is_sync_byte_after_newline(data[k])`
             size_t found = 0;
-            for (size_t k = target; k < hi; ++k) {
+            const size_t fwd_start = (std::max)(target, lo);
+            for (size_t k = fwd_start; k < hi; ++k) {
                 if (data[k - 1] == '\n' && is_sync_byte_after_newline(static_cast<unsigned char>(data[k]))) {
                     found = k;
                     break;
                 }
             }
-            if (found == 0) {
-                for (size_t k = target; k > lo; --k) {
+            if (found == 0 && target > lo) {
+                for (size_t k = (std::min)(target, hi); k > lo; --k) {
                     const size_t idx = k - 1;
                     if (data[idx - 1] == '\n' && is_sync_byte_after_newline(static_cast<unsigned char>(data[idx]))) {
                         found = idx;
@@ -976,12 +1005,28 @@ protected:
             std::vector<std::vector<int32_t>> partials(n_slices);
             std::vector<std::thread> workers;
             workers.reserve(n_slices - 1);
+            std::mutex exc_mu;
+            std::exception_ptr worker_exc;
+            struct ThreadJoinGuard {
+                std::vector<std::thread>& v;
+                ~ThreadJoinGuard() {
+                    for (auto& t : v) {
+                        if (t.joinable()) t.join();
+                    }
+                }
+            } join_guard{workers};
+
             for (size_t s = 1; s < n_slices; ++s) {
-                workers.emplace_back([this, slice = slices[s], &dst = partials[s]]() {
-                    dst.reserve((slice.size() >> 1) + 16);
-                    BpeScratch local_scratch;
-                    local_scratch.init_cache(slice.size());
-                    encode_normal_segment_fast(slice, dst, local_scratch);
+                workers.emplace_back([this, slice = slices[s], &dst = partials[s], &exc_mu, &worker_exc]() {
+                    try {
+                        dst.reserve((slice.size() >> 1) + 16);
+                        BpeScratch local_scratch;
+                        local_scratch.init_cache(slice.size());
+                        encode_normal_segment_fast(slice, dst, local_scratch);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(exc_mu);
+                        if (!worker_exc) worker_exc = std::current_exception();
+                    }
                 });
             }
             // Main thread encodes slice 0 directly (saves 1 thread spawn)
@@ -990,7 +1035,10 @@ protected:
             main_scratch.init_cache(slices[0].size());
             encode_normal_segment_fast(slices[0], partials[0], main_scratch);
 
-            for (auto& w : workers) w.join();
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+            if (worker_exc) std::rethrow_exception(worker_exc);
 
             size_t total_add = 0;
             for (const auto& p : partials) total_add += p.size();
@@ -1011,6 +1059,13 @@ protected:
 
         // Exact fallback B: Pre-tokenize into exact PieceSpan list, then partition pieces across threads!
         // Mathematically 100% bit-identical to serial encode() for EVERY possible UTF-8 byte stream.
+        if (seg.size() > static_cast<size_t>((std::numeric_limits<uint32_t>::max)())) {
+            if (scratch.cache_mask == 0 && seg.size() >= 256) {
+                scratch.init_cache(seg.size());
+            }
+            encode_normal_segment_fast(seg, out, scratch);
+            return;
+        }
         std::vector<PieceSpan> pieces;
         pretokenize_segment(seg, pieces);
         if (pieces.size() < 256u) {
@@ -1051,6 +1106,16 @@ protected:
         std::vector<std::vector<int32_t>> partials(actual_parts);
         std::vector<std::thread> workers;
         workers.reserve(actual_parts > 0 ? actual_parts - 1 : 0);
+        std::mutex exc_mu;
+        std::exception_ptr worker_exc;
+        struct ThreadJoinGuard {
+            std::vector<std::thread>& v;
+            ~ThreadJoinGuard() {
+                for (auto& t : v) {
+                    if (t.joinable()) t.join();
+                }
+            }
+        } join_guard{workers};
 
         auto encode_range = [this, seg, &pieces](size_t b, size_t e, std::vector<int32_t>& dst) {
             dst.reserve((e - b) * 2 + 16);
@@ -1064,13 +1129,21 @@ protected:
 
         for (size_t t = 1; t < actual_parts; ++t) {
             workers.emplace_back([&, t]() {
-                encode_range(ranges[t].first, ranges[t].second, partials[t]);
+                try {
+                    encode_range(ranges[t].first, ranges[t].second, partials[t]);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(exc_mu);
+                    if (!worker_exc) worker_exc = std::current_exception();
+                }
             });
         }
         if (actual_parts > 0) {
             encode_range(ranges[0].first, ranges[0].second, partials[0]);
         }
-        for (auto& w : workers) w.join();
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        if (worker_exc) std::rethrow_exception(worker_exc);
 
         size_t total_add = 0;
         for (const auto& p : partials) total_add += p.size();

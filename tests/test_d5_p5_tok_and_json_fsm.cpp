@@ -600,7 +600,7 @@ void test_response_format_http_parsing() {
         CHECK(parsed_schema.kind == JsonVal::JObj);
         CHECK(parsed_schema.get("type")->str == "object");
     }
-    // 5. Malformed response_format MUST return false (HTTP 400)
+    // 5. Malformed or uncompilable response_format MUST return false (HTTP 400)
     const std::vector<std::string> bad_payloads = {
         R"({"response_format":"json_object","messages":[]})",
         R"({"response_format":{},"messages":[]})",
@@ -611,14 +611,18 @@ void test_response_format_http_parsing() {
         R"({"response_format":{"type":"json_schema","json_schema":{"name":"x"}},"messages":[]})",
         R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":"bad"}},"messages":[]})",
         R"({"response_format":{"type":"json_schema","json_schema":{"name":42,"schema":{}}},"messages":[]})",
-        R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{},"strict":"yes"}},"messages":[]})"
+        R"({"response_format":{"type":"json_schema","json_schema":{"name":"x","schema":{},"strict":"yes"}},"messages":[]})",
+        R"({"response_format":{"type":"json_schema","json_schema":{"name":"bad_type","schema":{"type":"bogus"}}},"messages":[]})",
+        R"({"response_format":{"type":"json_schema","json_schema":{"name":"bad_ref","schema":{"$ref":"#/$defs/Missing"}}},"messages":[]})",
+        R"({"response_format":{"type":"json_schema","json_schema":{"name":"bad_len","schema":{"type":"string","minLength":5,"maxLength":2}}},"messages":[]})"
     };
     for (const auto& bp : bad_payloads) {
         GenerateRequest req;
         CHECK(!OptcHttpServer::parse_request_json_checked(bp, "def", req));
     }
 
-    // 6. Live loopback HTTP server check (HTTP 400 on bad response_format, HTTP 200 on valid)
+    // 6. Live loopback HTTP server check (fail-closed HTTP 400 when runner doesn't support response_format,
+    //    HTTP 400 on bad/uncompilable schema, HTTP 200 once enabled)
     ResponseFormatSpec seen_rf;
     OptcHttpServer srv(
         "D5-Fsm-HttpTest",
@@ -635,14 +639,27 @@ void test_response_format_http_parsing() {
     const int port = srv.bound_port();
     std::thread thr([&]() { srv.serve_forever(); });
 
+    const std::string valid_rf_body =
+        R"({"model":"m","enable_thinking":false,"response_format":{"type":"json_schema","json_schema":{"name":"ok_schema","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}},"messages":[{"role":"user","content":"hi"}]})";
+
+    // Default server has response_format_supported == false -> MUST fail closed with HTTP 400 (no silent 200!)
+    const std::string r400_unwired = http_post_raw(port, "/v1/chat/completions", valid_rf_body);
+    CHECK(r400_unwired.find("400 Bad Request") != std::string::npos);
+
+    // Enable runner support -> bad schema still 400, valid schema now 200!
+    srv.set_response_format_supported(true);
+
     const std::string r400 = http_post_raw(
         port, "/v1/chat/completions",
         R"({"model":"m","response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":[1,2]}},"messages":[{"role":"user","content":"hi"}]})");
     CHECK(r400.find("400 Bad Request") != std::string::npos);
 
-    const std::string r200 = http_post_raw(
+    const std::string r400_bogus = http_post_raw(
         port, "/v1/chat/completions",
-        R"({"model":"m","enable_thinking":false,"response_format":{"type":"json_schema","json_schema":{"name":"ok_schema","strict":true,"schema":{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}}},"messages":[{"role":"user","content":"hi"}]})");
+        R"({"model":"m","response_format":{"type":"json_schema","json_schema":{"name":"bad","schema":{"type":"bogus"}}},"messages":[{"role":"user","content":"hi"}]})");
+    CHECK(r400_bogus.find("400 Bad Request") != std::string::npos);
+
+    const std::string r200 = http_post_raw(port, "/v1/chat/completions", valid_rf_body);
     CHECK(r200.find("200 OK") != std::string::npos);
     CHECK(seen_rf.kind == ResponseFormatKind::JsonSchema);
     CHECK(seen_rf.schema_name == "ok_schema");
@@ -789,6 +806,81 @@ void test_json_schema_fsm_core(const std::string& fixtures_dir) {
             CHECK(!probe.can_advance_bytes("-"));
         }
         std::printf("[PASS] JsonSchemaFsm enum/const/anyOf/oneOf/recursive-$defs-$ref\n");
+    }
+
+    // 4b. Adversarial review regression suite: chained $ref, cyclic $ref error, nested oneOf,
+    //     numeric spelling equivalence (1.0/1e2/1.50), bounds validation, and cache invalidation.
+    {
+        // Chained $ref alias: A -> B -> integer (must NOT collapse to kTypeAny!)
+        std::string err;
+        auto chained = JsonSchemaFsm::from_schema_json(
+            R"({"$defs":{"A":{"$ref":"#/$defs/B"},"B":{"type":"integer"}},"$ref":"#/$defs/A"})",
+            nullptr, &err);
+        CHECK(chained != nullptr);
+        CHECK(fsm_accepts_full(*chained, "42"));
+        CHECK(!fsm_accepts_full(*chained, "\"hello\""));
+        CHECK(!fsm_accepts_full(*chained, "3.14"));
+
+        // Unguarded cyclic $ref (A -> A and A -> B -> A) MUST fail compilation!
+        err.clear();
+        CHECK(JsonSchemaFsm::from_schema_json(
+            R"({"$defs":{"A":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"})", nullptr, &err) == nullptr);
+        err.clear();
+        CHECK(JsonSchemaFsm::from_schema_json(
+            R"({"$defs":{"A":{"$ref":"#/$defs/B"},"B":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"})", nullptr, &err) == nullptr);
+
+        // Nested oneOf inside array: inner exclusivity must reject [5] (matches BOTH integer and number!)
+        auto nested_oo = JsonSchemaFsm::from_schema_json(
+            R"({"type":"array","items":{"oneOf":[{"oneOf":[{"type":"integer"},{"type":"number"}]},{"type":"string"}]}})",
+            nullptr, &err);
+        CHECK(nested_oo != nullptr);
+        CHECK(fsm_accepts_full(*nested_oo, R"(["ok", 1.5])"));
+        CHECK(!fsm_accepts_full(*nested_oo, R"([5])"));
+
+        // Nested oneOf at root: 5 matches both inner branches -> rejected; 1.5 and "x" accepted
+        auto nested_oo_root = JsonSchemaFsm::from_schema_json(
+            R"({"oneOf":[{"oneOf":[{"type":"integer"},{"type":"number"}]},{"type":"string"}]})",
+            nullptr, &err);
+        CHECK(nested_oo_root != nullptr);
+        CHECK(fsm_accepts_full(*nested_oo_root, "1.5"));
+        CHECK(fsm_accepts_full(*nested_oo_root, "\"x\""));
+        CHECK(!fsm_accepts_full(*nested_oo_root, "5"));
+
+        // {"type":"integer","const":1.0} and numeric enum spelling equivalence
+        auto int_const = JsonSchemaFsm::from_schema_json(R"({"type":"integer","const":1.0})", nullptr, &err);
+        CHECK(int_const != nullptr);
+        CHECK(fsm_accepts_full(*int_const, "1"));
+        CHECK(!fsm_accepts_full(*int_const, "2"));
+        CHECK(!fsm_accepts_full(*int_const, "1.0"));
+
+        auto sci_enum = JsonSchemaFsm::from_schema_json(R"({"enum":[1e2, 1.5]})", nullptr, &err);
+        CHECK(sci_enum != nullptr);
+        CHECK(fsm_accepts_full(*sci_enum, "100"));
+        CHECK(fsm_accepts_full(*sci_enum, "1e2"));
+        CHECK(fsm_accepts_full(*sci_enum, "100.0"));
+        CHECK(fsm_accepts_full(*sci_enum, "1.5"));
+        CHECK(fsm_accepts_full(*sci_enum, "1.50"));
+        CHECK(fsm_accepts_full(*sci_enum, "1.5e0"));
+        CHECK(!fsm_accepts_full(*sci_enum, "101"));
+        CHECK(!fsm_accepts_full(*sci_enum, "1.6"));
+
+        // Out-of-range minLength/maxLength rejected cleanly without UB
+        CHECK(JsonSchemaFsm::from_schema_json(R"({"type":"string","maxLength":1e20})", nullptr, &err) == nullptr);
+
+        // Cache invalidation on allow_thinking_prefix() change & bind_tokenizer() rebind
+        SyntheticJsonTokenizer syn1, syn2;
+        auto cfsm = JsonSchemaFsm::from_schema_json(R"({"type":"integer"})", &syn1);
+        CHECK(cfsm != nullptr);
+        std::vector<uint32_t> m1, m2;
+        cfsm->allow_thinking_prefix("</think>");
+        CHECK(cfsm->compute_allowed_mask(m1) > 0);
+        CHECK(cfsm->cache_size() == 1u);
+        cfsm->allow_thinking_prefix("</reason>");
+        CHECK(cfsm->cache_size() == 0u);
+        cfsm->bind_tokenizer(syn2);
+        CHECK(cfsm->compute_allowed_mask(m2) > 0);
+        CHECK(cfsm->cache_size() == 1u);
+        std::printf("[PASS] JsonSchemaFsm chained-$ref/cycle/nested-oneOf/num-spelling/cache-invalidation\n");
     }
 
     // 5. Exact Token-Mask Oracle Verification + LRU Cache O(1) Hit + Speculative TVD=0 Snapshot/Restore

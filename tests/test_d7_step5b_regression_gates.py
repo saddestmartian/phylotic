@@ -154,8 +154,8 @@ def extract_usage_and_timings(data: dict[str, Any]) -> tuple[int, int, int, floa
 
 
 def extract_vram_used_mb(telemetry: dict[str, Any]) -> tuple[float, str]:
-    """Extracts GPU VRAM usage in MiB from `/v1/telemetry` (`vram_used_mb` or `vram_used_mib`)."""
-    for key in ("vram_used_mb", "vram_used_mib"):
+    """Extracts GPU VRAM usage in MiB from `/v1/telemetry` (prefers live CUDA `vram_used_mib`)."""
+    for key in ("vram_used_mib", "vram_used_mb"):
         val = telemetry.get(key)
         if val is not None:
             try:
@@ -165,7 +165,7 @@ def extract_vram_used_mb(telemetry: dict[str, Any]) -> tuple[float, str]:
             if fval >= 0.0:
                 return fval, key
     raise RuntimeError(
-        f"Telemetry response missing 'vram_used_mb' / 'vram_used_mib': {sorted(telemetry.keys())}"
+        f"Telemetry response missing 'vram_used_mib' / 'vram_used_mb': {sorted(telemetry.keys())}"
     )
 
 
@@ -673,6 +673,14 @@ def _perform_hot_swap(
             f"POST /v1/admin/switch-model ({target_catalog_key!r}) failed HTTP {code}: {resp}"
         )
 
+    expected_seq: int | None = None
+    if resp.get("switch_seq") is not None:
+        try:
+            expected_seq = int(resp["switch_seq"])
+        except (TypeError, ValueError):
+            expected_seq = None
+    expected_target_id = str(resp.get("target_model_id") or "")
+
     deadline = time.monotonic() + swap_timeout_s
     last_status: dict[str, Any] = resp
     while time.monotonic() < deadline:
@@ -680,12 +688,23 @@ def _perform_hot_swap(
         if st_code == 200:
             last_status = st_data
             state = str(st_data.get("state", "")).lower()
-            if state == "ready":
-                return st_data
-            if state == "error":
+            cur_seq = st_data.get("switch_seq")
+            seq_ok = True
+            if expected_seq is not None and cur_seq is not None:
+                try:
+                    seq_ok = int(cur_seq) >= expected_seq
+                except (TypeError, ValueError):
+                    seq_ok = False
+            if state == "error" and seq_ok:
                 raise RuntimeError(
                     f"Model switch to {target_catalog_key!r} entered error state: {st_data}"
                 )
+            if state == "ready" and seq_ok:
+                active_id = str(st_data.get("active_model_id") or "")
+                if expected_target_id and active_id and active_id != expected_target_id:
+                    time.sleep(0.05)
+                    continue
+                return st_data
         time.sleep(0.05)
 
     raise TimeoutError(
@@ -705,6 +724,16 @@ def run_gate4_hotswap_vram_leak(
     timeout_s: float = 120.0,
 ) -> GateResult:
     """Gate 4: 2x round-trip hot-swap (`A -> B -> A -> B -> A`) VRAM leak gate (`<= 4.0 MiB`)."""
+    if not model_a_key or not model_b_key or model_a_key == model_b_key:
+        return GateResult(
+            gate="gate4_hotswap_vram_leak",
+            passed=False,
+            summary=(
+                f"Hot-swap targets must be two distinct models "
+                f"(got model_a_key={model_a_key!r}, model_b_key={model_b_key!r})"
+            ),
+            details={"model_a_key": model_a_key, "model_b_key": model_b_key},
+        )
     # 1. Verify initial model A generation & record baseline VRAM.
     init_res = chat_completion(
         host,
@@ -789,6 +818,20 @@ def run_gate4_hotswap_vram_leak(
                 "elapsed_ms": sw_status.get("elapsed_ms"),
             }
         )
+
+    # Verify active model_id actually alternated on every swap (non-vacuous hot-swap proof).
+    observed_ids = [str(e.get("model_id") or "") for e in trace]
+    for idx in range(1, len(observed_ids)):
+        if observed_ids[idx] and observed_ids[idx - 1] and observed_ids[idx] == observed_ids[idx - 1]:
+            return GateResult(
+                gate="gate4_hotswap_vram_leak",
+                passed=False,
+                summary=(
+                    f"Hot-swap step {trace[idx]['step']} did not change active model_id "
+                    f"(remained {observed_ids[idx]!r})"
+                ),
+                details={"trace": trace, "observed_model_ids": observed_ids},
+            )
 
     # Compare final Model A (swap4) vs post-first-swap Model A (swap2) to exclude one-time CUDA context init.
     rt1_entry = trace[2]  # swap2_b_to_a
@@ -985,7 +1028,7 @@ class ManagedPhyloticServer:
                 f"[{self.label}] server failed to become healthy within {self.boot_timeout_s:.1f}s. Log tail:\n"
                 + self.tail_log()
             )
-        except Exception:
+        except BaseException:
             self.__exit__(None, None, None)
             raise
 
@@ -1550,9 +1593,10 @@ def main(argv: list[str] | None = None) -> int:
             if len(parts) != 2:
                 ap.error("--hot-swap-targets expects exactly two comma-separated catalog keys: modelA,modelB")
             hs_targets = (parts[0], parts[1])
+        run_nonce = f"{int(time.time() * 1000) & 0xFFFFFF:06x}"
         report = run_gates_against_url(
             args.url,
-            tag="live-url",
+            tag=f"live-url-{run_nonce}",
             max_tokens=args.max_tokens,
             seed=args.seed,
             hot_swap_targets=hs_targets,

@@ -476,6 +476,12 @@ if(PHYLOTIC_BUILD_TESTS)
         )
         set_tests_properties(py_phase_e_cli_selftest PROPERTIES LABELS "inner;core;cpu")
 
+        add_test(NAME py_d7_step5b_regression_gates
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d7_step5b_regression_gates.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_d7_step5b_regression_gates PROPERTIES LABELS "inner;core;cpu")
+
         add_executable(test_runner_seam
             tests/test_runner_seam.cpp
             src/runners/runner_factory.cpp

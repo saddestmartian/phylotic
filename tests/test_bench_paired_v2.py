@@ -1057,12 +1057,18 @@ class TestStep5bGatesIntegrationAndHelpers(unittest.TestCase):
         self.assertEqual(d7.first_diff_index("abc", "abc"), -1)
         self.assertEqual(d7.first_diff_index("abc", "axc"), 1)
 
-        v_mb, key_mb = d7.extract_vram_used_mb({"vram_used_mb": 34.0, "vram_used_mib": 1200.0})
-        self.assertEqual((v_mb, key_mb), (34.0, "vram_used_mb"))
-        v_mib, key_mib = d7.extract_vram_used_mb({"vram_used_mib": 512.5})
-        self.assertEqual((v_mib, key_mib), (512.5, "vram_used_mib"))
+        v_mib_pref, key_mib_pref = d7.extract_vram_used_mb({"vram_used_mb": 34.0, "vram_used_mib": 1200.0})
+        self.assertEqual((v_mib_pref, key_mib_pref), (1200.0, "vram_used_mib"))
+        v_mb_fb, key_mb_fb = d7.extract_vram_used_mb({"vram_used_mb": 34.0})
+        self.assertEqual((v_mb_fb, key_mb_fb), (34.0, "vram_used_mb"))
         with self.assertRaises(RuntimeError):
             d7.extract_vram_used_mb({"status": "ok"})
+
+        # `_normalize_argv` must not be confused when a flag value equals another subcommand name (e.g. `--model-id sam`).
+        self.assertEqual(
+            bp2._normalize_argv(["--step5b-gates", "--url", "http://127.0.0.1:8080", "--model-id", "sam"]),
+            ["step5b-gates", "--url", "http://127.0.0.1:8080", "--model-id", "sam"],
+        )
 
         cmd = d7.build_fixture_server_cmd(
             Path("phylotic-server"),

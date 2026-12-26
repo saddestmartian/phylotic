@@ -2278,9 +2278,10 @@ def cmd_step5b_gates(args: argparse.Namespace) -> int:
         preflight = {"skipped": True, "mode": "attach_url"}
         health = http_get_json(f"{args.url.rstrip('/')}/health", timeout_s=min(10.0, budget.remaining_s()))
         model_id = args.model_id or health.get("model_id") or "phylotic"
+        run_nonce = f"{int(time.time() * 1000) & 0xFFFFFF:06x}"
         results = gates_mod.run_gates_against_url(
             args.url,
-            tag=model_id,
+            tag=f"{model_id}-{run_nonce}",
             model=model_id,
             max_tokens=int(args.max_tokens),
             seed=int(args.seed),
@@ -2534,9 +2535,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _normalize_argv(argv: list[str] | None) -> list[str]:
     raw = list(sys.argv[1:] if argv is None else argv)
     known_cmds = {"paired", "warm-ttft", "depth-panel", "sam", "step5b-gates"}
-    if "--step5b-gates" in raw and not any(tok in known_cmds for tok in raw):
-        rest = [tok for tok in raw if tok != "--step5b-gates"]
-        return ["step5b-gates", *rest]
+    if "--step5b-gates" in raw:
+        # Check only whether the first positional command token (skipping known global flag values) is a subcommand.
+        first_pos: str | None = None
+        i = 0
+        while i < len(raw):
+            tok = raw[i]
+            if tok == "--step5b-gates":
+                i += 1
+                continue
+            if tok in ("--binary", "--expect-sha256"):
+                i += 2
+                continue
+            if tok.startswith("-"):
+                i += 1
+                continue
+            first_pos = tok
+            break
+        if first_pos not in known_cmds:
+            rest = [tok for tok in raw if tok != "--step5b-gates"]
+            return ["step5b-gates", *rest]
     return raw
 
 

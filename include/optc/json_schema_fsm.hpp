@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -29,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -101,7 +103,9 @@ struct SchemaProperty {
 struct SchemaNumLiteral {
     double      val    = 0.0;
     bool        is_int = false;
-    std::string canon; // Canonical decimal string for deadlock-free prefix pruning
+    std::string canon;      // Canonical decimal string (e.g. "100", "1.5")
+    std::string raw;        // Original JSON text from schema (e.g. "1e2")
+    std::string sig_digits; // Significant non-zero decimal digits of |val| (e.g. "15" for 1.5, "1" for 1e2)
 };
 
 struct SchemaNode {
@@ -176,6 +180,10 @@ struct SchemaArena {
                 cur = cur->get(key.c_str());
                 if (!cur) return nullptr;
             } else if (cur->kind == JsonVal::JArr) {
+                if (key.empty() || (key.size() > 1 && key[0] == '0')) return nullptr;
+                for (unsigned char ch : key) {
+                    if (ch < '0' || ch > '9') return nullptr;
+                }
                 char* endp = nullptr;
                 unsigned long idx = std::strtoul(key.c_str(), &endp, 10);
                 if (!endp || *endp != '\0' || idx >= cur->arr.size()) return nullptr;
@@ -206,6 +214,47 @@ struct SchemaArena {
         return id;
     }
 
+    static SchemaNumLiteral make_num_literal(double v, const std::string& raw) {
+        SchemaNumLiteral lit;
+        lit.val = (v == 0.0) ? 0.0 : v; // normalize -0.0 -> 0.0
+        lit.is_int = std::isfinite(lit.val) && (std::floor(lit.val) == lit.val);
+        lit.raw = raw;
+        char buf[64];
+        if (lit.is_int && std::fabs(lit.val) <= 9007199254740992.0) {
+            std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(lit.val));
+            lit.canon = buf;
+        } else {
+            std::snprintf(buf, sizeof(buf), "%.17g", lit.val);
+            lit.canon = buf;
+        }
+        // Extract significant digits of |val| for scientific/trailing-zero equivalence (e.g. 1.5 -> "15", 1e2 -> "1")
+        if (lit.val == 0.0) {
+            lit.sig_digits = "0";
+        } else {
+            char ebuf[64];
+            std::snprintf(ebuf, sizeof(ebuf), "%.15e", std::fabs(lit.val));
+            std::string digs;
+            for (const char* p = ebuf; *p && *p != 'e' && *p != 'E'; ++p) {
+                if (*p >= '0' && *p <= '9') digs.push_back(*p);
+            }
+            while (digs.size() > 1 && digs.back() == '0') digs.pop_back();
+            lit.sig_digits = std::move(digs);
+        }
+        return lit;
+    }
+
+    static bool parse_nonneg_i32_kw(const JsonVal* v, int32_t& out, const char* name, std::string& err) {
+        if (!v) return true;
+        if (v->kind != JsonVal::JNum || !std::isfinite(v->num) ||
+            v->num < 0.0 || v->num > static_cast<double>((std::numeric_limits<int32_t>::max)()) ||
+            std::floor(v->num) != v->num) {
+            err = std::string("JSON schema '") + name + "' must be a non-negative 32-bit integer";
+            return false;
+        }
+        out = static_cast<int32_t>(v->num);
+        return true;
+    }
+
     // Compiles a literal JSON value (used for complex object/array entries in `const` / `enum`).
     uint32_t compile_literal_value(const JsonVal& lit) {
         const uint32_t id = alloc_node();
@@ -223,12 +272,10 @@ struct SchemaArena {
                 node.allow_false = !lit.b;
                 break;
             case JsonVal::JNum: {
-                const bool is_int = (lit.str.find('.') == std::string::npos &&
-                                     lit.str.find('e') == std::string::npos &&
-                                     lit.str.find('E') == std::string::npos);
-                node.type_mask = is_int ? kTypeInteger : kTypeNumber;
+                SchemaNumLiteral nlit = make_num_literal(lit.num, lit.str);
+                node.type_mask = nlit.is_int ? (kTypeInteger | kTypeNumber) : kTypeNumber;
                 node.has_num_enum = true;
-                node.num_enum.push_back({lit.num, is_int, lit.str});
+                node.num_enum.push_back(std::move(nlit));
                 break;
             }
             case JsonVal::JStr:
@@ -286,30 +333,78 @@ struct SchemaArena {
             return kInvalidNodeId;
         }
 
-        // Local $ref resolution (with recursive-cycle memoization)
+        // Local $ref resolution: follows chained aliases iteratively, rejects unguarded cycles (A -> A / A -> B -> A),
+        // and memoizes guarded recursive types (e.g. Node -> properties.next -> Node).
         if (const JsonVal* ref_v = v.get("$ref")) {
             if (ref_v->kind != JsonVal::JStr || ref_v->str.empty()) {
                 err = "$ref must be a non-empty string";
                 return kInvalidNodeId;
             }
-            uint32_t target_id = kInvalidNodeId;
-            auto it = ref_memo.find(ref_v->str);
-            if (it != ref_memo.end()) {
-                target_id = it->second;
-            } else {
-                const JsonVal* target = resolve_json_pointer(root, ref_v->str);
-                if (!target) {
-                    err = "Unresolved local $ref: " + ref_v->str;
-                    return kInvalidNodeId;
-                }
-                target_id = alloc_node();
-                ref_memo[ref_v->str] = target_id;
-                if (!compile_schema_into(root, *target, target_id, ref_memo, err, depth + 1)) {
-                    return kInvalidNodeId;
-                }
-            }
-            // Support sibling `"nullable": true` alongside `$ref`
+            bool any_nullable = false;
             if (const JsonVal* nul = v.get("nullable"); nul && nul->kind == JsonVal::JBool && nul->b) {
+                any_nullable = true;
+            }
+            std::vector<std::string> chain_refs;
+            std::unordered_set<std::string> chain_seen;
+            std::string cur_ref = ref_v->str;
+            const JsonVal* term_target = nullptr;
+            uint32_t target_id = kInvalidNodeId;
+
+            while (true) {
+                if (!chain_seen.insert(cur_ref).second) {
+                    err = "Cyclic unguarded $ref alias: " + cur_ref;
+                    return kInvalidNodeId;
+                }
+                auto mit = ref_memo.find(cur_ref);
+                if (mit != ref_memo.end()) {
+                    target_id = mit->second;
+                    break;
+                }
+                const JsonVal* resolved = resolve_json_pointer(root, cur_ref);
+                if (!resolved) {
+                    err = "Unresolved local $ref: " + cur_ref;
+                    return kInvalidNodeId;
+                }
+                chain_refs.push_back(cur_ref);
+                if (resolved->kind == JsonVal::JObj) {
+                    if (const JsonVal* next_ref = resolved->get("$ref")) {
+                        if (next_ref->kind != JsonVal::JStr || next_ref->str.empty()) {
+                            err = "$ref must be a non-empty string";
+                            return kInvalidNodeId;
+                        }
+                        if (const JsonVal* nul = resolved->get("nullable"); nul && nul->kind == JsonVal::JBool && nul->b) {
+                            any_nullable = true;
+                        }
+                        cur_ref = next_ref->str;
+                        if (static_cast<int>(chain_refs.size()) > kMaxJsonDepth) {
+                            err = "JSON schema $ref chain exceeds maximum depth";
+                            return kInvalidNodeId;
+                        }
+                        continue;
+                    }
+                }
+                term_target = resolved;
+                break;
+            }
+
+            if (target_id == kInvalidNodeId) {
+                target_id = alloc_node();
+                // Memoize terminal ref (and non-nullable chain aliases) BEFORE recursing so guarded recursion works!
+                if (!chain_refs.empty()) {
+                    ref_memo[chain_refs.back()] = target_id;
+                    if (!any_nullable) {
+                        for (const auto& cr : chain_refs) ref_memo[cr] = target_id;
+                    }
+                }
+                if (!compile_schema_into(root, *term_target, target_id, ref_memo, err, depth + 1)) {
+                    return kInvalidNodeId;
+                }
+            } else if (!any_nullable) {
+                for (const auto& cr : chain_refs) ref_memo[cr] = target_id;
+            }
+
+            // Support `"nullable": true` alongside `$ref`
+            if (any_nullable) {
                 const uint32_t wrap_id = alloc_node();
                 const uint32_t null_id = alloc_node();
                 nodes[null_id].type_mask = kTypeNull;
@@ -416,12 +511,10 @@ struct SchemaArena {
                         else node.allow_false = true;
                         break;
                     case JsonVal::JNum: {
-                        const bool is_int = (item->str.find('.') == std::string::npos &&
-                                             item->str.find('e') == std::string::npos &&
-                                             item->str.find('E') == std::string::npos);
-                        node.type_mask |= (is_int ? kTypeInteger : kTypeNumber);
+                        SchemaNumLiteral nlit = make_num_literal(item->num, item->str);
+                        node.type_mask |= nlit.is_int ? (kTypeInteger | kTypeNumber) : kTypeNumber;
                         node.has_num_enum = true;
-                        node.num_enum.push_back({item->num, is_int, item->str});
+                        node.num_enum.push_back(std::move(nlit));
                         break;
                     }
                     case JsonVal::JStr:
@@ -522,24 +615,16 @@ struct SchemaArena {
         }
 
         // 4. String keywords: minLength / maxLength
-        if (const JsonVal* ml = v.get("minLength"); ml && ml->kind == JsonVal::JNum && ml->num >= 0.0) {
-            node.min_length = static_cast<int32_t>(ml->num);
-        }
-        if (const JsonVal* xl = v.get("maxLength"); xl && xl->kind == JsonVal::JNum && xl->num >= 0.0) {
-            node.max_length = static_cast<int32_t>(xl->num);
-        }
+        if (!parse_nonneg_i32_kw(v.get("minLength"), node.min_length, "minLength", err)) return false;
+        if (!parse_nonneg_i32_kw(v.get("maxLength"), node.max_length, "maxLength", err)) return false;
         if (node.max_length >= 0 && node.min_length > node.max_length) {
             err = "JSON schema minLength exceeds maxLength";
             return false;
         }
 
         // 5. Array keywords: items / prefixItems / minItems / maxItems
-        if (const JsonVal* mi = v.get("minItems"); mi && mi->kind == JsonVal::JNum && mi->num >= 0.0) {
-            node.min_items = static_cast<int32_t>(mi->num);
-        }
-        if (const JsonVal* xi = v.get("maxItems"); xi && xi->kind == JsonVal::JNum && xi->num >= 0.0) {
-            node.max_items = static_cast<int32_t>(xi->num);
-        }
+        if (!parse_nonneg_i32_kw(v.get("minItems"), node.min_items, "minItems", err)) return false;
+        if (!parse_nonneg_i32_kw(v.get("maxItems"), node.max_items, "maxItems", err)) return false;
         if (node.max_items >= 0 && node.min_items > node.max_items) {
             err = "JSON schema minItems exceeds maxItems";
             return false;
@@ -769,6 +854,15 @@ enum class FramePhase : uint8_t {
 
 enum class LiteralKind : uint8_t { None = 0, True = 1, False = 2, Null = 3 };
 
+struct OneOfTag {
+    uint32_t group_id   = 0;
+    uint16_t branch_idx = 0;
+
+    bool operator==(const OneOfTag& o) const noexcept {
+        return group_id == o.group_id && branch_idx == o.branch_idx;
+    }
+};
+
 struct Frame {
     uint32_t    schema_id        = 0;
     FramePhase  phase            = FramePhase::ExpectValue;
@@ -795,9 +889,8 @@ struct Frame {
     // Literal state
     LiteralKind lit_kind         = LiteralKind::None;
     uint8_t     lit_pos          = 0;
-    // oneOf tracking on this frame (if spawned from a oneOf combinator)
-    uint32_t    oneof_group_id   = 0;
-    uint16_t    oneof_branch_idx = 0;
+    // oneOf tracking stack on this frame (supports arbitrary nested oneOf combinators)
+    std::vector<OneOfTag> oneof_tags;
 
     bool operator==(const Frame& o) const noexcept {
         return schema_id == o.schema_id &&
@@ -820,8 +913,7 @@ struct Frame {
                cur_num == o.cur_num &&
                lit_kind == o.lit_kind &&
                lit_pos == o.lit_pos &&
-               oneof_group_id == o.oneof_group_id &&
-               oneof_branch_idx == o.oneof_branch_idx;
+               oneof_tags == o.oneof_tags;
     }
 
     void append_key_bytes(std::string& out) const {
@@ -865,8 +957,11 @@ struct Frame {
         put_str(cur_num);
         put_u8(static_cast<uint8_t>(lit_kind));
         put_u8(lit_pos);
-        put_u32(oneof_group_id);
-        put_u16(oneof_branch_idx);
+        put_u32(static_cast<uint32_t>(oneof_tags.size()));
+        for (const auto& tg : oneof_tags) {
+            put_u32(tg.group_id);
+            put_u16(tg.branch_idx);
+        }
     }
 };
 
@@ -952,6 +1047,7 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return slots_.size();
     }
+    size_t capacity() const noexcept { return capacity_; }
 
 private:
     struct Entry {
@@ -1057,8 +1153,14 @@ public:
         if (tokenizer_ == &tok && vocab_idx_ && vocab_idx_->vocab_size == tok.vocab_size()) {
             return;
         }
+        const bool had_prior = (tokenizer_ != nullptr);
         tokenizer_ = &tok;
         vocab_idx_ = json_fsm_detail::VocabIndex::build(tok);
+        if (had_prior) {
+            // Allocate a fresh LRU cache so clones bound to the prior tokenizer are untouched and no stale masks alias.
+            const size_t cap = cache_ ? cache_->capacity() : json_fsm_detail::kDefaultCacheCap;
+            cache_ = std::make_shared<json_fsm_detail::MaskLruCache>(cap);
+        }
     }
 
     void reset() {
@@ -1090,6 +1192,10 @@ public:
     // Once `end_think_str` (e.g. "</think>") is observed in the output byte stream, the FSM
     // immediately transitions to strict JSON Schema enforcement on the very next byte.
     void allow_thinking_prefix(std::string end_think_str) {
+        if (end_think_str != end_think_str_) {
+            const size_t cap = cache_ ? cache_->capacity() : json_fsm_detail::kDefaultCacheCap;
+            cache_ = std::make_shared<json_fsm_detail::MaskLruCache>(cap);
+        }
         end_think_str_ = std::move(end_think_str);
         build_think_kmp();
         if (!end_think_str_.empty()) {
@@ -1353,13 +1459,81 @@ private:
 
     static bool any_num_enum_has_prefix(
         const json_fsm_detail::SchemaNode& node,
-        std::string_view prefix) noexcept
+        std::string_view prefix,
+        bool integer_only = false) noexcept
     {
         if (!node.has_num_enum) return true;
+        if (prefix.empty() || prefix.size() > 32u) return false;
+
+        // Fast exact prefix check against canonical decimal or raw schema text
         for (const auto& lit : node.num_enum) {
+            if (integer_only && !lit.is_int) continue;
             if (!lit.canon.empty() && lit.canon.size() >= prefix.size() &&
                 std::memcmp(lit.canon.data(), prefix.data(), prefix.size()) == 0) {
                 return true;
+            }
+            if (!integer_only && !lit.raw.empty() && lit.raw.size() >= prefix.size() &&
+                std::memcmp(lit.raw.data(), prefix.data(), prefix.size()) == 0) {
+                return true;
+            }
+            if (integer_only && lit.val == 0.0 && (prefix == "-" || prefix == "-0")) {
+                return true;
+            }
+        }
+        if (integer_only) return false;
+
+        // Floating / general number enum: also accept numerically equivalent JSON spellings
+        // (e.g. "1.50" for 1.5, "100" or "100.0" for 1e2, "15e-1" / "1.5e0" for 1.5).
+        const bool neg = (prefix[0] == '-');
+        const size_t e_pos = prefix.find_first_of("eE");
+        const std::string_view mant = (e_pos == std::string_view::npos) ? prefix : prefix.substr(0, e_pos);
+        const std::string_view exp_part = (e_pos == std::string_view::npos) ? std::string_view{} : prefix.substr(e_pos + 1);
+        if (exp_part.size() > 5u) return false;
+
+        // Extract stripped mantissa significant digits (ignoring leading '-', '.', leading '0's)
+        std::string mant_sig;
+        bool seen_nz = false;
+        for (size_t i = neg ? 1u : 0u; i < mant.size(); ++i) {
+            const char ch = mant[i];
+            if (ch == '.') continue;
+            if (ch >= '0' && ch <= '9') {
+                if (ch != '0') seen_nz = true;
+                if (seen_nz) mant_sig.push_back(ch);
+            }
+        }
+        // Trim trailing zeros only if mantissa already has '.' or exponent (e.g. "1.50" or "100e0")
+        const bool has_dot = (mant.find('.') != std::string_view::npos);
+        std::string mant_sig_trim = mant_sig;
+        if (has_dot || e_pos != std::string_view::npos) {
+            while (mant_sig_trim.size() > 1u && mant_sig_trim.back() == '0') mant_sig_trim.pop_back();
+        }
+
+        for (const auto& lit : node.num_enum) {
+            if (neg && lit.val > 0.0) continue;
+            if (!neg && lit.val < 0.0) continue;
+            if (lit.val == 0.0) {
+                if (!seen_nz) return true;
+                continue;
+            }
+            if (e_pos != std::string_view::npos) {
+                // Once 'e'/'E' is entered, mantissa significant digits must match lit.sig_digits
+                if (mant_sig_trim == lit.sig_digits) return true;
+            } else {
+                // Before 'e'/'E': allow leading "0" / "0." / "-0." (e.g. "0.15e1") or prefix of sig_digits
+                if (!seen_nz) return true;
+                if (mant_sig_trim.size() <= lit.sig_digits.size() &&
+                    std::memcmp(lit.sig_digits.data(), mant_sig_trim.data(), mant_sig_trim.size()) == 0) {
+                    return true;
+                }
+                // Also allow trailing zeros on integer mantissa before exponent (e.g. "10" for 1e2)
+                if (mant_sig.size() >= lit.sig_digits.size() &&
+                    std::memcmp(mant_sig.data(), lit.sig_digits.data(), lit.sig_digits.size()) == 0) {
+                    bool all_zero_tail = true;
+                    for (size_t k = lit.sig_digits.size(); k < mant_sig.size(); ++k) {
+                        if (mant_sig[k] != '0') { all_zero_tail = false; break; }
+                    }
+                    if (all_zero_tail) return true;
+                }
             }
         }
         return false;
@@ -1506,9 +1680,8 @@ private:
             json_fsm_detail::ParseThread forked = src;
             auto& f = forked.stack.back();
             f.schema_id = node.branches[bi];
-            if (node.is_one_of && f.oneof_group_id == 0u) {
-                f.oneof_group_id = gid;
-                f.oneof_branch_idx = static_cast<uint16_t>(bi);
+            if (node.is_one_of) {
+                f.oneof_tags.push_back({gid, static_cast<uint16_t>(bi)});
             }
             expand_combinators(forked, out, next_oneof_id);
         }
@@ -1639,21 +1812,26 @@ private:
         std::vector<json_fsm_detail::ParseThread>& next_threads,
         std::vector<OneOfCompletionRec>& oneof_recs,
         uint32_t& next_oneof_id,
-        uint32_t pending_oo_group = 0,
-        uint16_t pending_oo_branch = 0,
+        const std::vector<json_fsm_detail::OneOfTag>* pending_oo_tags = nullptr,
         size_t   pending_oo_depth = 0) const
     {
         using namespace json_fsm_detail;
         if (th.stack.empty()) return;
 
-        auto emit_thread = [&](const ParseThread& t, uint32_t oog = 0, uint16_t oob = 0, size_t ood = 0) {
+        auto emit_thread = [&](const ParseThread& t,
+                               const std::vector<OneOfTag>* oo_tags = nullptr,
+                               size_t ood = 0) {
             const size_t idx = push_unique_thread(next_threads, t);
             if (idx < next_threads.size()) {
-                if (pending_oo_group != 0u) {
-                    oneof_recs.push_back({pending_oo_group, pending_oo_branch, pending_oo_depth, idx});
+                if (pending_oo_tags) {
+                    for (const auto& tg : *pending_oo_tags) {
+                        oneof_recs.push_back({tg.group_id, tg.branch_idx, pending_oo_depth, idx});
+                    }
                 }
-                if (oog != 0u) {
-                    oneof_recs.push_back({oog, oob, ood, idx});
+                if (oo_tags) {
+                    for (const auto& tg : *oo_tags) {
+                        oneof_recs.push_back({tg.group_id, tg.branch_idx, ood, idx});
+                    }
                 }
             }
         };
@@ -1727,7 +1905,7 @@ private:
                     f.cur_num.clear();
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     if (c == '-')      f.phase = FramePhase::NumAfterMinus;
                     else if (c == '0') f.phase = FramePhase::NumZero;
@@ -1749,11 +1927,10 @@ private:
                 if (f.lit_pos >= tlen || static_cast<char>(c) != target[f.lit_pos]) return;
                 ++f.lit_pos;
                 if (f.lit_pos == tlen) {
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     normalize_frame(th.stack.back());
-                    emit_thread(th, oog, oob, th.stack.size());
+                    emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                 } else {
                     emit_thread(th);
                 }
@@ -1768,11 +1945,10 @@ private:
                     if (c == '"') {
                         if (f.str_char_count < node.min_length) return;
                         if (node.has_str_enum && !str_enum_exact_match(node, f.cur_str)) return;
-                        const uint32_t oog = f.oneof_group_id;
-                        const uint16_t oob = f.oneof_branch_idx;
+                        const auto oo_tags = f.oneof_tags;
                         if (!complete_top_value(th)) return;
                         normalize_frame(th.stack.back());
-                        emit_thread(th, oog, oob, th.stack.size());
+                        emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                         return;
                     }
                     if (node.max_length >= 0 && f.str_char_count >= node.max_length) {
@@ -1919,14 +2095,14 @@ private:
                     f.phase = FramePhase::NumZero;
                     if (node.has_num_enum) {
                         f.cur_num.push_back('0');
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 } else if (c >= '1' && c <= '9') {
                     f.phase = FramePhase::NumIntDigits;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 }
@@ -1937,7 +2113,7 @@ private:
                     f.phase = FramePhase::NumFracStart;
                     if (node.has_num_enum) {
                         f.cur_num.push_back('.');
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
@@ -1946,18 +2122,17 @@ private:
                     f.phase = FramePhase::NumExpStart;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
                 }
                 if (node.has_num_enum && !num_enum_exact_match(node, f.cur_num)) return;
                 {
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     step_thread_byte(std::move(th), c, next_threads, oneof_recs, next_oneof_id,
-                                     oog, oob, th.stack.size());
+                                     oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                 }
                 return;
 
@@ -1966,7 +2141,7 @@ private:
                     if (node.has_num_enum) {
                         if (f.cur_num.size() >= 64u) return;
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
@@ -1975,7 +2150,7 @@ private:
                     f.phase = FramePhase::NumFracStart;
                     if (node.has_num_enum) {
                         f.cur_num.push_back('.');
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
@@ -1984,18 +2159,17 @@ private:
                     f.phase = FramePhase::NumExpStart;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
                 }
                 if (node.has_num_enum && !num_enum_exact_match(node, f.cur_num)) return;
                 {
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     step_thread_byte(std::move(th), c, next_threads, oneof_recs, next_oneof_id,
-                                     oog, oob, th.stack.size());
+                                     oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                 }
                 return;
 
@@ -2004,7 +2178,7 @@ private:
                     f.phase = FramePhase::NumFracDigits;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 }
@@ -2015,7 +2189,7 @@ private:
                     if (node.has_num_enum) {
                         if (f.cur_num.size() >= 64u) return;
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
@@ -2024,18 +2198,17 @@ private:
                     f.phase = FramePhase::NumExpStart;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
                 }
                 if (node.has_num_enum && !num_enum_exact_match(node, f.cur_num)) return;
                 {
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     step_thread_byte(std::move(th), c, next_threads, oneof_recs, next_oneof_id,
-                                     oog, oob, th.stack.size());
+                                     oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                 }
                 return;
 
@@ -2044,14 +2217,14 @@ private:
                     f.phase = FramePhase::NumExpSign;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 } else if (c >= '0' && c <= '9') {
                     f.phase = FramePhase::NumExpDigits;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 }
@@ -2062,7 +2235,7 @@ private:
                     f.phase = FramePhase::NumExpDigits;
                     if (node.has_num_enum) {
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                 }
@@ -2073,18 +2246,17 @@ private:
                     if (node.has_num_enum) {
                         if (f.cur_num.size() >= 64u) return;
                         f.cur_num.push_back(static_cast<char>(c));
-                        if (!any_num_enum_has_prefix(node, f.cur_num)) return;
+                        if (!any_num_enum_has_prefix(node, f.cur_num, f.num_integer_only)) return;
                     }
                     emit_thread(th);
                     return;
                 }
                 if (node.has_num_enum && !num_enum_exact_match(node, f.cur_num)) return;
                 {
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     step_thread_byte(std::move(th), c, next_threads, oneof_recs, next_oneof_id,
-                                     oog, oob, th.stack.size());
+                                     oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                 }
                 return;
 
@@ -2098,11 +2270,10 @@ private:
                 }
                 if (c == ']') {
                     if (f.elem_count < node.min_items) return;
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     normalize_frame(th.stack.back());
-                    emit_thread(th, oog, oob, th.stack.size());
+                    emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                     return;
                 }
                 {
@@ -2136,11 +2307,10 @@ private:
                 }
                 if (c == ']') {
                     if (f.elem_count < node.min_items) return;
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     normalize_frame(th.stack.back());
-                    emit_thread(th, oog, oob, th.stack.size());
+                    emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                     return;
                 }
                 if (c == ',') {
@@ -2194,11 +2364,10 @@ private:
                 }
                 if (c == '}') {
                     if (!all_required_seen(f, node)) return;
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     normalize_frame(th.stack.back());
-                    emit_thread(th, oog, oob, th.stack.size());
+                    emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                     return;
                 }
                 if (c == '"') {
@@ -2386,11 +2555,10 @@ private:
                 }
                 if (c == '}') {
                     if (!all_required_seen(f, node)) return;
-                    const uint32_t oog = f.oneof_group_id;
-                    const uint16_t oob = f.oneof_branch_idx;
+                    const auto oo_tags = f.oneof_tags;
                     if (!complete_top_value(th)) return;
                     normalize_frame(th.stack.back());
-                    emit_thread(th, oog, oob, th.stack.size());
+                    emit_thread(th, oo_tags.empty() ? nullptr : &oo_tags, th.stack.size());
                     return;
                 }
                 if (c == ',') {
@@ -2492,8 +2660,9 @@ private:
         if (st.dead || st.finished_eos) return false;
         if (st.thinking_phase == json_fsm_detail::ThinkingPhase::InThinking) return false;
 
-        int accepting_non_oneof = 0;
-        std::vector<uint32_t> accepting_oneof_groups;
+        // Collect all accepting root threads and track distinct accepting branch_idx per oneOf group_id.
+        std::vector<const json_fsm_detail::Frame*> acc_frames;
+        std::unordered_map<uint32_t, std::unordered_set<uint16_t>> group_branches;
         for (const auto& th : st.threads) {
             if (th.stack.size() != 1u) continue;
             const auto& f = th.stack.back();
@@ -2507,22 +2676,22 @@ private:
                 }
             }
             if (acc) {
-                if (f.oneof_group_id == 0u) {
-                    ++accepting_non_oneof;
-                } else {
-                    accepting_oneof_groups.push_back(f.oneof_group_id);
+                acc_frames.push_back(&f);
+                for (const auto& tg : f.oneof_tags) {
+                    group_branches[tg.group_id].insert(tg.branch_idx);
                 }
             }
         }
-        if (accepting_non_oneof > 0) return true;
-        if (accepting_oneof_groups.empty()) return false;
-        // Accept iff some oneOf group has EXACTLY 1 accepting branch
-        for (size_t i = 0; i < accepting_oneof_groups.size(); ++i) {
-            size_t cnt = 0;
-            for (uint32_t g : accepting_oneof_groups) {
-                if (g == accepting_oneof_groups[i]) ++cnt;
+        // Accept iff at least one accepting root thread has ALL its oneOf scopes satisfied uniquely (size == 1).
+        for (const auto* fp : acc_frames) {
+            bool valid = true;
+            for (const auto& tg : fp->oneof_tags) {
+                if (group_branches[tg.group_id].size() != 1u) {
+                    valid = false;
+                    break;
+                }
             }
-            if (cnt == 1u) return true;
+            if (valid) return true;
         }
         return false;
     }
@@ -2537,6 +2706,8 @@ private:
             const uint32_t mp = static_cast<uint32_t>(st.think_match_pos);
             key.push_back(static_cast<char>(mp & 0xFFu));
             key.push_back(static_cast<char>((mp >> 8) & 0xFFu));
+            key.push_back(static_cast<char>((mp >> 16) & 0xFFu));
+            key.push_back(static_cast<char>((mp >> 24) & 0xFFu));
             return key;
         }
         const uint32_t nt = static_cast<uint32_t>(st.threads.size());
