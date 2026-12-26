@@ -23,6 +23,7 @@
 #endif
 #include <winsock2.h>
 #include <windows.h>
+#include <malloc.h>
 #else
 #include <sys/sysinfo.h>
 #endif
@@ -254,6 +255,29 @@ inline float optc_nemo_cold_kv_residency_base_scale() noexcept {
         return (parsed >= 0.0f && parsed <= 2.0f) ? parsed : 0.05f;
     }();
     return val;
+}
+
+inline void* nemo_alloc_aligned(size_t bytes, size_t align = 64) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    void* p = _aligned_malloc(bytes, align);
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
+    const size_t sz = (bytes + align - 1) & ~(align - 1);
+    void* p = std::aligned_alloc(align, sz);
+    if (!p) throw std::bad_alloc();
+    return p;
+#endif
+}
+
+inline void nemo_free_aligned(void* p) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
 }
 
 // Bitmask for Branch B router_topk_csr (st_rtr_) || latent_down (st_moe_):
@@ -2005,12 +2029,15 @@ private:
         early_tap_target_layer_.assign(static_cast<size_t>(n_layers_), -1);
         qsa_has_early_tap_.assign(static_cast<size_t>(n_qsa_layers_), false);
         early_dsa_handle_idx_.assign(static_cast<size_t>(n_qsa_layers_), -1);
+        qsa_layer_indices_.clear();
+        qsa_layer_indices_.reserve(static_cast<size_t>(std::max(0, n_qsa_layers_)));
         n_early_tap_layers_ = 0;
         if (n_qsa_layers_ > 0) {
             int prev_qsa_l = -1;
             for (int l = 0; l < n_layers_; ++l) {
                 const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
                 if (L.mixer == MixerKind::SPARSE_MQA) {
+                    qsa_layer_indices_.push_back(l);
                     const int cand_tap = prev_qsa_l + 1;
                     if (cand_tap >= 0 && cand_tap < l &&
                         layers_[static_cast<size_t>(cand_tap)].ffn != FfnKind::NONE &&
@@ -3550,9 +3577,16 @@ private:
         bool is_tree_verify = false,
         const nemo_launch::DsaCondHandleArray* dsa_cond_handles = nullptr,
         std::vector<PendingDsaIfCapture>* pending_dsa_ifs = nullptr,
-        bool is_sam_verify = false
+        bool is_sam_verify = false,
+        int layer_beg = 0,
+        int layer_end = -1,
+        int cold_linear_pool_blks = 0,
+        bool skip_embed = false
     ) {
         using namespace nemo_launch;
+
+        const int l_beg = std::max(0, layer_beg);
+        const int l_end = (layer_end < 0 || layer_end > n_layers_) ? n_layers_ : layer_end;
 
         const bool sam_exact_fp16 = is_sam_verify && (T <= 64);
         const PrefillMode proj_pf_mode = (sam_exact_fp16 && T > 32) ? PrefillMode::FP16_TC : PrefillMode::AUTO;
@@ -3568,6 +3602,12 @@ private:
         const bool use_stride_kv   = (kv_retrieve_stride_ > 1) && (prefill_kv_len == 0) && !is_sam_verify &&
                                      (T <= stride_topk_cap_) && (d_dsa_topk_prev_ != nullptr);
         const bool use_cold_kv     = cold_kv_enabled_ && (cold_kv_ != nullptr);
+        // NOTE: L-3/L-4 early `st_dsa_` tap reads `d_streams_` 3-4 layers before Layer L and blends
+        // `0.5 * q_early + 0.5 * q_prev`. This is lossless ONLY under Cold-KV prefetch (`use_cold_kv && cold_kv_prefetch_`)
+        // because early `st_dsa_` solely guides async PCIe prefetch (`st_io_`), while Layer L re-scores exact `q_L`
+        // over all resident blocks (`score_resident_fp8`). Standalone VRAM-resident decode (`!use_cold_kv`) already
+        // holds 100% of KV in VRAM and overlaps exact Layer-L `st_dsa_` with QSA QKV (`use_async_dsa`); enabling
+        // approximate L-3/L-4 early `st_dsa_` without Layer-L rescoring would degrade VRAM-resident accuracy!
         const bool use_cold_prefetch = use_cold_kv && cold_kv_prefetch_ && use_fp8_dsa_ &&
                                        (prefill_kv_len == 0) && !is_sam_verify &&
                                        (T <= cold_early_cap_) &&
@@ -3575,12 +3615,14 @@ private:
         int early_dsa_in_flight_q  = -1;
 
         // 0) Wide Residual ExpandStreams: broadcast BF16 embed_tokens[tok] -> [T, 3, H] FP32
-        const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
-        if (vb1_embed_) {
-            nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), tok_in_ptr, d_streams_, T, stream);
-        } else {
-            nemo_launch::launch_embed_expand_3stream(
-                d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+        if (!skip_embed) {
+            const int32_t* tok_in_ptr = is_tree_verify ? d_tree_plan_->token_ids : d_tok_in_;
+            if (vb1_embed_) {
+                nemo_launch::launch_vb1_embed_expand_3stream(vb1_embed_.get(), tok_in_ptr, d_streams_, T, stream);
+            } else {
+                nemo_launch::launch_embed_expand_3stream(
+                    d_embed_w_, tok_in_ptr, d_streams_, T, H_, V_, stream);
+            }
         }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
@@ -3597,9 +3639,9 @@ private:
         }
 #endif
 
-        // 0b) Layer-0 Pre-Attention Read (+ Shortcut-MoE Dual Read if Layer 0 is MoE)
-        if (n_layers_ > 0) {
-            const NemoChonkLayerW& L0 = layers_[0];
+        // 0b) Entry-Layer (`l_beg`) Pre-Attention Read (+ Shortcut-MoE Dual Read if `layers_[l_beg]` is MoE)
+        if (l_beg < l_end) {
+            const NemoChonkLayerW& L0 = layers_[static_cast<size_t>(l_beg)];
             if (L0.ffn == FfnKind::MOE) {
                 wide_residual_dual_read_rmsnorm(
                     d_streams_,
@@ -3614,8 +3656,8 @@ private:
 
         bool final_norm_done = false;
 
-        // 1) 40-Layer Hybrid Trunk (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
-        for (int l = 0; l < n_layers_; ++l) {
+        // 1) Hybrid Trunk `[l_beg .. l_end)` (Fused WideResidual + Horizontal Batched EXL3 + 2-Stream MoE)
+        for (int l = l_beg; l < l_end; ++l) {
             const NemoChonkLayerW& L = layers_[static_cast<size_t>(l)];
 
             // 1a) Lever #2: On Shortcut-MoE layers, fork `st_moe_` right after pre-layer dual read
@@ -3959,7 +4001,10 @@ private:
                 }
 
                 if (use_cold_kv) {
-                    if (cold_split_scatter) {
+                    if (cold_linear_pool_blks > 0) {
+                        launch_cold_kv_v2_scatter_linear(
+                            cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream);
+                    } else if (cold_split_scatter) {
                         launch_cold_kv_v2_scatter_prepared(
                             cold_kv_.get(), L.qsa_idx, d_qsa_k_, d_qsa_v_, scatter_pos_ptr, T, stream);
                     } else {
@@ -4013,7 +4058,14 @@ private:
                     ? kNopeMqaDecodeSplits
                     : std::max(8, std::min(64, 1024 / T));
                 if (use_cold_kv) {
-                    if (prefill_kv_len > 0) {
+                    if (cold_linear_pool_blks > 0) {
+                        // Row-Major `layer_prefill`: 100% GPU-resident linear pool TC prefill (`0` UVA readbacks!)
+                        launch_cold_kv_v2_prefill_linear(
+                            cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                            (prefill_kv_len > idx_budget_) ? d_topk_dst : nullptr,
+                            idx_budget_, d_qsa_o_,
+                            T, qsa_hq_, cold_linear_pool_blks, attn_scale, stream);
+                    } else if (prefill_kv_len > 0) {
                         if (prefill_kv_len <= idx_budget_) {
                             launch_cold_kv_v2_ensure_dense_resident(cold_kv_.get(), L.qsa_idx, prefill_kv_len, stream);
                             launch_cold_kv_v2_prefill(
@@ -4325,7 +4377,7 @@ private:
                 }
             }
 
-            if (l + 1 < n_layers_) {
+            if (l + 1 < l_end) {
                 const NemoChonkLayerW& NL = layers_[static_cast<size_t>(l + 1)];
                 if (NL.ffn == FfnKind::MOE) {
                     wide_residual_write_then_dual_read_rmsnorm(
@@ -4341,7 +4393,7 @@ private:
                         T, H_, wide_max_forget_, rms_norm_eps_, end_upd_add, stream,
                         tap_out_ptr, tap_logit, tap_slot_w, tap_nt_w);
                 }
-            } else if (compute_logits && compute_all_logits) {
+            } else if (l + 1 == n_layers_ && compute_logits && compute_all_logits) {
                 wide_residual_write_then_read_rmsnorm(
                     d_streams_, d_streams_, end_upd, end_w_logit, end_r_logit,
                     d_readout_logit_, d_final_norm_w_, d_x_norm_,
@@ -6332,6 +6384,313 @@ private:
         return tok;
     }
 
+    // Row-Major Layer-Grouped Prefill (`layer_prefill`) width calculator for Nano Cold-KV (`K8V8` & `K4V4`):
+    //   Pools all `n_qsa_layers_` Hot-LRU slabs (`8 * 16384 = 131,072` 8-tok blks = 1,048,576 tok = FULL 1M!).
+    //   Triggers ONLY when `cold_kv_enabled_ && cold_kv_ && cur_pos_ == 0 && n_qsa_layers_ >= 2`
+    //   and `hot_cap < prompt_blks <= total_hot_blks` (guaranteeing `linear_fits_pool == true`, 0 PCIe readbacks!).
+    int compute_layer_prefill_width(int seq_len) const noexcept {
+        if (!cold_kv_enabled_ || !cold_kv_ || cur_pos_ != 0 || n_qsa_layers_ < 2 || seq_len <= 0) {
+            return n_qsa_layers_;
+        }
+        if (static_cast<int>(qsa_layer_indices_.size()) != n_qsa_layers_) {
+            return n_qsa_layers_;
+        }
+        const int hot_cap = nemo_launch::cold_kv_v2_hot_cap(cold_kv_.get());
+        if (hot_cap <= 0) return n_qsa_layers_;
+        const int prompt_blks    = (seq_len + 7) / 8;
+        const int total_hot_blks = n_qsa_layers_ * hot_cap;
+        if (prompt_blks <= hot_cap || prompt_blks > total_hot_blks) {
+            return n_qsa_layers_;
+        }
+        int w = total_hot_blks / std::max(1, prompt_blks);
+        if (w < 1) w = 1;
+        if (w > n_qsa_layers_) w = n_qsa_layers_;
+        return w;
+    }
+
+    static size_t query_avail_host_ram_bytes() noexcept {
+#if defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) {
+            return static_cast<size_t>(ms.ullAvailPhys);
+        }
+#else
+        if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (std::fgets(line, sizeof(line), f)) {
+                unsigned long long kb = 0;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+                    std::fclose(f);
+                    return static_cast<size_t>(kb) * 1024ULL;
+                }
+            }
+            std::fclose(f);
+        }
+#endif
+        return 0ULL;
+    }
+
+    bool should_use_layer_prefill(int seq_len) const noexcept {
+        if (n_qsa_layers_ < 2) return false;
+        const int w = compute_layer_prefill_width(seq_len);
+        if (w >= n_qsa_layers_) return false;
+        const size_t res_bytes = static_cast<size_t>(seq_len) * static_cast<size_t>(hc_count_) *
+                                 static_cast<size_t>(H_) * sizeof(float);
+        const char* env_gb = std::getenv("OPTC_LAYER_PREFILL_MAX_HOST_GB");
+        if (env_gb && env_gb[0]) {
+            const int max_gb = std::atoi(env_gb);
+            if (max_gb > 0 && res_bytes > static_cast<size_t>(max_gb) * (1ULL << 30)) return false;
+        } else {
+            const size_t avail = query_avail_host_ram_bytes();
+            if (avail > 0 && res_bytes > (avail / 10ULL) * 7ULL) return false;
+        }
+        return true;
+    }
+
+    // Row-Major Layer-Grouped Prefill (`layer_prefill`) for Mistral 5 Nano Cold-KV (`K8V8` & `K4V4`):
+    //   Executes prefill in `ceil(n_qsa / width)` row-major passes using dynamic QSA group boundaries
+    //   (`qsa_layer_indices_`), giving 100% of the contiguous GPU Hot-LRU pool to the active `width` QSA layers,
+    //   flushing completed 8-tok blocks asynchronously to Host-RAM UVA on `st_io_`, and saving group-exit
+    //   WideResidual streams `[total, hc_count_ * H_]` FP32 in pinned host RAM -> `0` PCIe readbacks up to 1M!
+    int32_t prefill_tokens_layer_grouped_locked(
+        const int32_t* ids_ptr,
+        int total,
+        bool greedy
+    ) {
+        const int hot_cap        = nemo_launch::cold_kv_v2_hot_cap(cold_kv_.get());
+        const int prompt_blks    = (total + 7) / 8;
+        const int total_hot_blks = n_qsa_layers_ * hot_cap;
+        const int width          = compute_layer_prefill_width(total);
+        const int n_passes       = (n_qsa_layers_ + width - 1) / width;
+        const int group_blks     = total_hot_blks / width;
+
+        std::fprintf(stderr,
+            "[nemochonk] Row-Major layer_prefill ACTIVE (L=%d, blks=%d, width=%d/%d, passes=%d, group_blks=%d, readbacks=0)\n",
+            total, prompt_blks, width, n_qsa_layers_, n_passes, group_blks);
+
+        // Allocate 1 pinned host FP32 WideResidual buffer `[total, hc_count_ * H_]` (fallback aligned host alloc)
+        const size_t stream_row_elems = static_cast<size_t>(hc_count_) * static_cast<size_t>(H_);
+        const size_t res_bytes        = static_cast<size_t>(total) * stream_row_elems * sizeof(float);
+        float* h_res = nullptr;
+        bool h_res_pinned = false;
+        if (n_passes > 1) {
+            if (cudaHostAlloc(&h_res, res_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                h_res_pinned = true;
+            } else {
+                (void)cudaGetLastError();
+                h_res = static_cast<float*>(nemo_alloc_aligned(res_bytes));
+            }
+        }
+        struct HostResGuard {
+            float* ptr;
+            bool pinned;
+            ~HostResGuard() noexcept {
+                if (!ptr) return;
+                if (pinned) (void)cudaFreeHost(ptr);
+                else nemo_free_aligned(ptr);
+            }
+        } res_guard{h_res, h_res_pinned};
+
+        // Optional DFlash-2 tail tap staging `[dflash_keep, n_taps, H_]` BF16 so multi-pass prefill
+        // populates all DFlash-2 KV rings bit-exact with single-pass prefill!
+        const int n_taps = drafter_enabled_ ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
+        int dflash_keep = 0;
+        int tap_start_pos = total;
+        __nv_bfloat16* h_taps = nullptr;
+        bool h_taps_pinned = false;
+        if (drafter_enabled_ && n_taps > 0 && n_passes > 1) {
+            int max_rcap = 0;
+            for (const auto& dl : dflash_layers_) {
+                max_rcap = std::max(max_rcap, dl.ring_cap);
+            }
+            dflash_keep   = std::min(total, max_rcap);
+            tap_start_pos = total - dflash_keep;
+            if (dflash_keep > 0) {
+                const size_t tap_bytes = static_cast<size_t>(dflash_keep) * static_cast<size_t>(n_taps) *
+                                         static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                if (cudaHostAlloc(&h_taps, tap_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                    h_taps_pinned = true;
+                } else {
+                    (void)cudaGetLastError();
+                    h_taps = static_cast<__nv_bfloat16*>(nemo_alloc_aligned(tap_bytes));
+                }
+            }
+        }
+        struct HostTapGuard {
+            __nv_bfloat16* ptr;
+            bool pinned;
+            ~HostTapGuard() noexcept {
+                if (!ptr) return;
+                if (pinned) (void)cudaFreeHost(ptr);
+                else nemo_free_aligned(ptr);
+            }
+        } tap_guard{h_taps, h_taps_pinned};
+
+        // RAII guard restoring default per-layer Hot-LRU slices on exit/throw!
+        struct ColdPoolRestoreGuard {
+            nemo_launch::ColdKvV2Handle* handle;
+            ~ColdPoolRestoreGuard() noexcept {
+                if (handle) nemo_launch::cold_kv_v2_restore_default_slices(handle);
+            }
+        } pool_restore{cold_kv_.get()};
+
+        cudaEvent_t ev_pass_flush = nullptr;
+        OPTC_CK(cudaEventCreateWithFlags(&ev_pass_flush, cudaEventDisableTiming));
+        struct EventGuard {
+            cudaEvent_t ev;
+            ~EventGuard() noexcept { if (ev) (void)cudaEventDestroy(ev); }
+        } ev_guard{ev_pass_flush};
+
+        std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
+        cudaStream_t st_io = nemo_launch::cold_kv_v2_io_stream(cold_kv_.get());
+        struct IoStreamGuard {
+            cudaStream_t st = nullptr;
+            ~IoStreamGuard() noexcept { if (st) (void)cudaStreamSynchronize(st); }
+        } io_stream_guard{st_io};
+        int32_t last_tok = 0;
+
+        for (int p = 0; p < n_passes; ++p) {
+            const int q_beg = p * width;
+            const int q_end = std::min(n_qsa_layers_, q_beg + width);
+            const int l_beg = (p == 0) ? 0 : (qsa_layer_indices_[static_cast<size_t>(q_beg - 1)] + 1);
+            const int l_end = (p == n_passes - 1) ? n_layers_ : (qsa_layer_indices_[static_cast<size_t>(q_end - 1)] + 1);
+            const bool is_first_pass = (p == 0);
+            const bool is_last_pass  = (p == n_passes - 1);
+
+            // Bind 100% of contiguous GPU Hot-LRU pool to active `[q_beg .. q_end - 1]` QSA layers!
+            for (int qi = q_beg; qi < q_end; ++qi) {
+                nemo_launch::cold_kv_v2_bind_pool_slice(cold_kv_.get(), qi, qi - q_beg, group_blks);
+            }
+
+            std::vector<int> pass_tap_slots;
+            if (h_taps != nullptr) {
+                for (int l = l_beg; l < l_end; ++l) {
+                    if (layers_[static_cast<size_t>(l)].tap_slot >= 0) {
+                        pass_tap_slots.push_back(layers_[static_cast<size_t>(l)].tap_slot);
+                    }
+                }
+            }
+
+            int flushed_blks = 0;
+            for (int off = 0; off < total; off += prefill_chunk_) {
+                const int len = std::min(prefill_chunk_, total - off);
+                const bool is_last_chunk = (off + len >= total);
+                for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = off + i;
+
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
+                                        static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+
+                if (is_first_pass) {
+                    OPTC_CK(cudaMemcpyAsync(d_tok_in_, ids_ptr + off,
+                                            static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_streams_, h_res + static_cast<size_t>(off) * stream_row_elems,
+                        static_cast<size_t>(len) * stream_row_elems * sizeof(float),
+                        cudaMemcpyHostToDevice, st_main_));
+                }
+
+                const bool chunk_compute_logits = is_last_pass && is_last_chunk;
+                forward_target(
+                    len, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
+                    /*capture_taps=*/(h_taps != nullptr && !pass_tap_slots.empty() && (off + len > tap_start_pos)),
+                    st_main_, /*prefill_kv_len=*/off + len,
+                    /*compute_logits=*/chunk_compute_logits, /*is_tree_verify=*/false,
+                    /*dsa_cond_handles=*/nullptr, /*pending_dsa_ifs=*/nullptr, /*is_sam_verify=*/false,
+                    /*layer_beg=*/l_beg, /*layer_end=*/l_end,
+                    /*cold_linear_pool_blks=*/group_blks, /*skip_embed=*/!is_first_pass);
+
+                if (!is_last_pass) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        h_res + static_cast<size_t>(off) * stream_row_elems, d_streams_,
+                        static_cast<size_t>(len) * stream_row_elems * sizeof(float),
+                        cudaMemcpyDeviceToHost, st_main_));
+                }
+
+                if (h_taps != nullptr && !pass_tap_slots.empty() && (off + len > tap_start_pos)) {
+                    const int c_beg = std::max(0, tap_start_pos - off);
+                    const int c_cnt = len - c_beg;
+                    const size_t pitch_b = static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                    const size_t width_b = static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                    for (int slot : pass_tap_slots) {
+                        const __nv_bfloat16* src = d_tap_buf_ + (static_cast<size_t>(c_beg) * n_taps + slot) * H_;
+                        __nv_bfloat16*       dst = h_taps + (static_cast<size_t>(off + c_beg - tap_start_pos) * n_taps + slot) * H_;
+                        OPTC_CK(cudaMemcpy2DAsync(
+                            dst, pitch_b, src, pitch_b, width_b, static_cast<size_t>(c_cnt),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
+                }
+
+                // Flush completed linear 8-tok micro-pages asynchronously to Host-RAM UVA on `st_io`!
+                const int ready_blks = is_last_chunk ? prompt_blks : ((off + len) >> 3);
+                if (ready_blks > flushed_blks) {
+                    cudaStream_t flush_st = (st_io != nullptr) ? st_io : st_main_;
+                    if (flush_st != st_main_) {
+                        OPTC_CK(cudaEventRecord(ev_pass_flush, st_main_));
+                        OPTC_CK(cudaStreamWaitEvent(flush_st, ev_pass_flush, 0));
+                    }
+                    for (int qi = q_beg; qi < q_end; ++qi) {
+                        nemo_launch::launch_cold_kv_v2_flush_linear_to_uva(
+                            cold_kv_.get(), qi, flushed_blks, ready_blks, flush_st);
+                    }
+                    flushed_blks = ready_blks;
+                }
+
+                if (chunk_compute_logits) {
+                    nemo_launch::launch_sample_logits(
+                        d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_ + (len - 1),
+                        d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
+                        /*T=*/1, V_, greedy, st_main_);
+                    OPTC_CK(cudaMemcpyAsync(&last_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_main_));
+                } else if (total > 65536 && (((off + len) & 16383) < prefill_chunk_)) {
+                    OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                    wddm_safe_wait_event(ev_done_);
+                }
+            }
+
+            // Sync `st_io` + `st_main_` before recycling GPU pool for Pass `p + 1`!
+            if (st_io != nullptr) {
+                OPTC_CK(cudaStreamSynchronize(st_io));
+            }
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+            // Reset Hot-LRU directory for `[q_beg .. q_end - 1]` (all blocks cleanly committed in Host-RAM UVA, 0 dirty!)
+            for (int qi = q_beg; qi < q_end; ++qi) {
+                nemo_launch::reset_cold_kv_v2_layer(cold_kv_.get(), qi, st_main_, /*reset_step_idx=*/(qi == 0));
+            }
+        }
+
+        // Ingest retained tail window into DFlash-2 KV rings (exact match with single-pass prefill!)
+        if (h_taps != nullptr && dflash_keep > 0) {
+            const size_t tap_row_elems = static_cast<size_t>(n_taps) * static_cast<size_t>(H_);
+            for (int off = tap_start_pos; off < total; off += prefill_chunk_) {
+                const int len = std::min(prefill_chunk_, total - off);
+                for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = off + i;
+                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
+                                        static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_tap_buf_, h_taps + static_cast<size_t>(off - tap_start_pos) * tap_row_elems,
+                    static_cast<size_t>(len) * tap_row_elems * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, st_main_));
+                dflash2_ingest_ctx_kv(len, d_pos_ids_, st_main_);
+            }
+        }
+
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main_));
+        }
+        if (d_idx_q_prev_valid_ != nullptr && n_qsa_layers_ > 0) {
+            OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, static_cast<size_t>(n_qsa_layers_) * sizeof(uint8_t), st_main_));
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        cur_pos_ = total;
+        last_layer_prefill_passes_    = n_passes;
+        last_layer_prefill_width_     = width;
+        last_layer_prefill_readbacks_ = 0ULL;
+        return last_tok;
+    }
+
     // Ingest tokens[0..n-1] starting at `cur_pos_`, returning the sampled next token from the final position.
     int32_t prefill_sequence_locked(
         const int32_t* ids_ptr,
@@ -6354,6 +6713,14 @@ private:
             }
             ensure_qsa_kv_committed_locked(commit_slots);
         }
+
+        // Row-Major `layer_prefill` auto-route for Cold-KV (`hot_cap < prompt_blks <= n_qsa * hot_cap`, 0 PCIe readbacks!)
+        if (should_use_layer_prefill(total)) {
+            return prefill_tokens_layer_grouped_locked(ids_ptr, total, greedy);
+        }
+        last_layer_prefill_passes_    = 1;
+        last_layer_prefill_width_     = n_qsa_layers_;
+        last_layer_prefill_readbacks_ = 0ULL;
 
         // Phase D: Bucketed Short-Prefill Graph Replay for `1 < total <= 32` (`use_pen == 0`)
         // Reuses pre-warmed `{8, 16, 32}` SAM graphs (read-only GDP + linear commit) to eliminate eager WDDM gaps!
@@ -12680,7 +13047,11 @@ private:
     std::vector<int>  early_tap_target_layer_;   // [n_layers] -> target QSA layer L (or -1)
     std::vector<bool> qsa_has_early_tap_;        // [n_qsa_layers]
     std::vector<int>  early_dsa_handle_idx_;     // [n_qsa_layers] -> dense conditional handle index (or -1)
+    std::vector<int>  qsa_layer_indices_;        // [n_qsa_layers] -> ascending layer indices of QSA layers
     int               n_early_tap_layers_ = 0;
+    int               last_layer_prefill_passes_    = 0;
+    int               last_layer_prefill_width_     = 0;
+    uint64_t          last_layer_prefill_readbacks_ = 0;
     struct ColdKvV2Deleter {
         void operator()(nemo_launch::ColdKvV2Handle* p) const noexcept {
             nemo_launch::destroy_cold_kv_v2(p);

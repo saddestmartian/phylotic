@@ -865,16 +865,33 @@ extern ColdKvV2Handle* create_cold_kv_v2(
     size_t* out_vram_bytes, size_t* out_host_bytes);
 extern void destroy_cold_kv_v2(ColdKvV2Handle* handle) noexcept;
 extern void reset_cold_kv_v2(ColdKvV2Handle* handle, cudaStream_t stream = nullptr, bool reset_step_idx = false);
+extern void reset_cold_kv_v2_layer(ColdKvV2Handle* handle, int qi, cudaStream_t stream = nullptr, bool reset_step_idx = false);
+extern int  cold_kv_v2_n_qsa(const ColdKvV2Handle* handle) noexcept;
 extern int  cold_kv_v2_hot_cap(const ColdKvV2Handle* handle) noexcept;
 extern int  cold_kv_v2_max_blocks(const ColdKvV2Handle* handle) noexcept;
 extern int  cold_kv_v2_max_bs(const ColdKvV2Handle* handle) noexcept;
 extern int  cold_kv_v2_max_scatter_T(const ColdKvV2Handle* handle) noexcept;
 extern bool cold_kv_v2_is_k4v4(const ColdKvV2Handle* handle) noexcept;
+extern cudaStream_t cold_kv_v2_io_stream(const ColdKvV2Handle* handle) noexcept;
+extern void cold_kv_v2_bind_pool_slice(ColdKvV2Handle* handle, int qi, int local_q, int group_blks) noexcept;
+extern void cold_kv_v2_restore_default_slices(ColdKvV2Handle* handle) noexcept;
 extern int32_t* cold_kv_v2_xfer_counts(ColdKvV2Handle* handle) noexcept;
 extern int32_t* cold_kv_v2_req_bases(ColdKvV2Handle* handle) noexcept;
 extern uint8_t* cold_kv_v2_layer_hot_kv(ColdKvV2Handle* handle, int qi) noexcept;
 extern float*   cold_kv_v2_layer_hot_sc(ColdKvV2Handle* handle, int qi) noexcept;
 extern const int32_t* cold_kv_v2_layer_blk_to_slot(const ColdKvV2Handle* handle, int qi) noexcept;
+extern void launch_cold_kv_v2_scatter_linear(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+extern void launch_cold_kv_v2_prefill_linear(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, int group_blks, float scale, cudaStream_t stream);
+extern void launch_cold_kv_v2_flush_linear_to_uva(
+    ColdKvV2Handle* handle, int qi,
+    int blk_beg, int blk_end, cudaStream_t stream = nullptr);
 extern void launch_cold_kv_v2_zero_xfer_counts(ColdKvV2Handle* handle, cudaStream_t stream);
 extern void launch_cold_kv_v2_residency_bonus(
     ColdKvV2Handle* handle, int qi,
