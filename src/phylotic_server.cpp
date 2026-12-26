@@ -730,6 +730,8 @@ static void print_cli_usage(const char* prog) {
         "  --vocab-block                  Enable lossless vocab-block-v1 embed_tokens compression (Qwen4, Nano)\n"
         "  --lsa-indexer                  Enable Ward-16 LSA L1 indexer gate for long-context QSA (Qwen4)\n"
         "  --cold-kv                      Enable K8V8 Cold-KV paging (--cold-kv-blocks <N>)\n"
+        "  --cold-kv-prefetch             Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident\n"
+        "  --kv-retrieve-stride <1|2>     StrideKV batch-synchronized sparse retrieval stride (1=every step, 2=skip odd steps)\n"
         "  --kv-cache-dir <dir>           Persistent NVMe disk prefix KV cache directory (env: OPTC_KV_CACHE_DIR)\n"
         "  --kv-cache-max-gb <GB>         Persistent disk KV cache byte cap in GiB (default: 32)\n"
         "\n"
@@ -1067,7 +1069,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             }
         }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
+        else if (std::strcmp(argv[i], "--cold-kv-prefetch") == 0) { cfg.cold_kv_enabled = true; cfg.cold_kv_prefetch = true; }
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
+        else if (std::strcmp(argv[i], "--kv-retrieve-stride") == 0 && i + 1 < argc) { cfg.kv_retrieve_stride = (std::max)(1, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) cfg.kv_cache_dir = argv[++i];
         else if (std::strcmp(argv[i], "--kv-cache-max-gb") == 0 && i + 1 < argc) {
             cfg.kv_cache_max_gb = static_cast<size_t>((std::max)(1ULL, static_cast<unsigned long long>(std::strtoull(argv[++i], nullptr, 10))));
@@ -1173,11 +1177,11 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         return false;
     }
     if (cfg.nvfp4_kv && cfg.cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8)\n");
+        fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8/K4V4/DEFECT)\n");
         return false;
     }
-    if (cfg.defect_kv && cfg.cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --defect-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8)\n");
+    if (cfg.defect_kv && cfg.cold_kv_enabled && !cfg.cold_kv_prefetch) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --defect-kv and --cold-kv are mutually exclusive (use --cold-kv-prefetch for DeepSelect v2 DEFECT Cold-KV)\n");
         return false;
     }
     if (cfg.defect_kv && (cfg.k4v4_only_kv || cfg.k8v8_only_kv || cfg.nvfp4_kv)) {
@@ -1188,8 +1192,8 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv is mutually exclusive with --k4v4-only-kv and --k8v8-only-kv (use --kv-mode <bf16|k8v8|k4v4|defect|nvfp4>)\n");
         return false;
     }
-    if (cfg.k4v4_only_kv && cfg.cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --k4v4-only-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8; use --k4v4-only-kv for 100%% GPU-resident KV up to 1M)\n");
+    if (cfg.k4v4_only_kv && cfg.cold_kv_enabled && !cfg.cold_kv_prefetch) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --k4v4-only-kv and --cold-kv are mutually exclusive (use --cold-kv-prefetch for DeepSelect v2 K4V4 Cold-KV)\n");
         return false;
     }
     if (cfg.k4v4_only_kv && cfg.k8v8_only_kv) {
@@ -1701,7 +1705,9 @@ private:
         next_cfg.ple_vram_cache_mb = base_cfg.ple_vram_cache_mb;
         next_cfg.lsa_indexer_enabled = base_cfg.lsa_indexer_enabled;
         next_cfg.cold_kv_enabled = base_cfg.cold_kv_enabled;
+        next_cfg.cold_kv_prefetch = base_cfg.cold_kv_prefetch;
         next_cfg.cold_kv_hot_blocks = base_cfg.cold_kv_hot_blocks;
+        next_cfg.kv_retrieve_stride = base_cfg.kv_retrieve_stride;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
         if (!target.ple_path.empty()) {
@@ -1804,21 +1810,23 @@ private:
             next_cfg.k4v4_only_kv = true;
         }
 
-        // Reconcile inherited --cold-kv (K8V8-only) with incompatible KV overrides (bf16/k4v4/defect/nvfp4)
-        // BEFORE unloading the active runner so switches never fail post-unload!
-        if (next_cfg.cold_kv_enabled &&
-            (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || ov.kv_mode == "bf16")) {
+        // Reconcile inherited --cold-kv with incompatible KV overrides BEFORE unloading the active runner!
+        const bool cold_kv_incompat = next_cfg.cold_kv_prefetch
+            ? (next_cfg.nvfp4_kv || ov.kv_mode == "bf16")
+            : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || ov.kv_mode == "bf16");
+        if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
             fprintf(stdout,
                     "[PHYLOTIC] Note: disabling inherited --cold-kv for model switch '%s' (incompatible with requested KV mode)\n",
                     target.id.c_str());
             next_cfg.cold_kv_enabled = false;
+            next_cfg.cold_kv_prefetch = false;
         }
 
         if (next_cfg.defect_kv && next_cfg.k4v4_only_kv) {
             out_err = "Invalid switch config: defect_kv and k4v4_only_kv are mutually exclusive";
         } else if (next_cfg.cold_kv_enabled &&
-                   (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv)) {
-            out_err = "Invalid switch config: cold_kv_enabled is mutually exclusive with k4v4/defect/nvfp4 KV";
+                   (next_cfg.nvfp4_kv || (!next_cfg.cold_kv_prefetch && (next_cfg.k4v4_only_kv || next_cfg.defect_kv)))) {
+            out_err = "Invalid switch config: cold_kv_enabled is mutually exclusive with requested KV mode";
         }
 
         next_cfg.vocab_block_embed   = base_cfg.vocab_block_embed;
