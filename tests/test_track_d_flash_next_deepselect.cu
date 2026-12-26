@@ -9,9 +9,14 @@
 //            UVA flush (0-bit exact parity vs VRAM reference!)
 //   Suite 5: Batched Cold-KV (`bs=8`, shared Hot-LRU + `score_resident_paged` + `qsa_k4v4_decode_cold` +
 //            StrideKV s=2 -> 0-bit exact parity vs VRAM paged K4V4 reference!)
+//   Suite 6: Row-Major `layer_prefill` Flush Layout Parity (`KV_pages_k4v4` -> Host-RAM UVA ->
+//            `deepselect_v2_io_kernel` reload = 0-bit exact!) + `LINEAR_UVA` `mq_v2` parity +
+//            End-to-End Mini Flash-Next Fixture Parity (`flash_next_mini.jane` 8L/2-QSA: Cold-KV
+//            Row-Major `layer_prefill` vs VRAM-resident prefill = exact token & logit parity!)
 
 #include "src/runners/flash_next_launchers.hpp"
 #include "src/runners/flash_next_batch_launchers.hpp"
+#include "optc/container.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -23,7 +28,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
 #define CK(expr)                                                                     \
@@ -677,13 +685,583 @@ static void test_suite5_batched_coldkv() {
     std::printf("  PASS Suite 5 (bs=8 shared Hot-LRU Cold-KV batch decode 0-bit exact parity)!\n");
 }
 
+// ============================================================================
+// Suite 6A: Row-Major `layer_prefill` Contiguous Pool + Flush Layout Parity
+//           (`KV_pages_k4v4` -> Host-RAM UVA -> `deepselect_v2_io_kernel` reload = 0-bit exact!)
+//           + `LINEAR_UVA` `mq_v2` (G=4, HQ_TILE=12) 0-bit exact parity vs VRAM paged reference!
+// ============================================================================
+static void test_suite6a_rowmajor_flush_and_linear_uva_parity() {
+    std::printf("[Suite 6A] Row-Major layer_prefill Flush Layout + Reload + LINEAR_UVA mq_v2 0-bit Parity...\n");
+    constexpr int NQsa      = 2;
+    constexpr int Hq        = 24;
+    constexpr int Hkv       = 2;
+    constexpr int D         = 256;
+    constexpr int TailPages = 2;
+    constexpr int Splits    = 16;
+    constexpr int EffPages  = 3;                       // 3 hot pages/layer -> total_hot_pages = 6
+    constexpr int TotPages  = NQsa * EffPages;         // 6 pages = 3072 tokens
+    constexpr int TotalTok  = TotPages * 512;          // 3072 tokens (4 history pages + 2 tail pages)
+    constexpr int MaxBlks   = TotalTok / 4;            // 768 blocks
+    constexpr int HistPages = TotPages - TailPages;    // 4 history pages = 512 blocks
+    constexpr int HistBlks  = HistPages * 128;
+    constexpr int ChunkTok  = 1024;
+    constexpr size_t PageKvBytes = static_cast<size_t>(Hkv) * 128ULL * 1024ULL;
+    constexpr size_t PageScFloat = static_cast<size_t>(Hkv) * 128ULL * 8ULL;
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    cudaEvent_t ev_flush = nullptr;
+    CK(cudaEventCreateWithFlags(&ev_flush, cudaEventDisableTiming));
+
+    fn_launch::ColdKvV2Handle* ck = fn_launch::cold_kv_v2_create();
+    fn_launch::cold_kv_v2_init_k4v4(ck, NQsa, Hkv, MaxBlks, EffPages * 128, 16, fn_launch::kIdxSlotCap, 256, 1);
+    cudaStream_t st_io = fn_launch::cold_kv_v2_io_stream(ck);
+
+    // Contiguous GPU Hot-LRU pool shared across 2 QSA layers (0 extra VRAM!)
+    DevVec<uint8_t> pool_kv(static_cast<size_t>(TotPages) * PageKvBytes);
+    DevVec<float>   pool_sc(static_cast<size_t>(TotPages) * PageScFloat);
+    pool_kv.zero();
+    pool_sc.zero();
+
+    // Full VRAM reference for both QSA layers
+    DevVec<uint8_t> ref_kv[NQsa];
+    DevVec<float>   ref_sc[NQsa];
+    DevVec<__half>  ref_kt[NQsa], ref_vt[NQsa], cold_kt[NQsa], cold_vt[NQsa];
+    DevVec<int32_t> ref_tp[NQsa], cold_tp[NQsa];
+    for (int q = 0; q < NQsa; ++q) {
+        ref_kv[q].alloc(static_cast<size_t>(TotPages) * PageKvBytes); ref_kv[q].zero();
+        ref_sc[q].alloc(static_cast<size_t>(TotPages) * PageScFloat); ref_sc[q].zero();
+        ref_kt[q].alloc(static_cast<size_t>(TailPages) * Hkv * 512 * D);  ref_kt[q].zero();
+        ref_vt[q].alloc(static_cast<size_t>(TailPages) * Hkv * 512 * D);  ref_vt[q].zero();
+        cold_kt[q].alloc(static_cast<size_t>(TailPages) * Hkv * 512 * D); cold_kt[q].zero();
+        cold_vt[q].alloc(static_cast<size_t>(TailPages) * Hkv * 512 * D); cold_vt[q].zero();
+        ref_tp[q].alloc(TailPages);
+        cold_tp[q].alloc(TailPages);
+        fn_launch::RollingTailViewPod rtv{ref_kt[q].ptr, ref_vt[q].ptr, ref_tp[q].ptr, TailPages};
+        fn_launch::RollingTailViewPod ctv{cold_kt[q].ptr, cold_vt[q].ptr, cold_tp[q].ptr, TailPages};
+        fn_launch::qsa_k4v4_tail_reset(rtv, st);
+        fn_launch::qsa_k4v4_tail_reset(ctv, st);
+    }
+
+    std::vector<int32_t> h_pt(TotPages);
+    for (int p = 0; p < TotPages; ++p) h_pt[p] = p;
+    DevVec<int32_t> d_pt; d_pt.h2d(h_pt);
+
+    std::vector<int32_t> h_pos(TotalTok);
+    for (int i = 0; i < TotalTok; ++i) h_pos[i] = i;
+    DevVec<int32_t> d_pos; d_pos.h2d(h_pos);
+
+    DevVec<__nv_bfloat16> d_K[NQsa], d_V[NQsa];
+    for (int q = 0; q < NQsa; ++q) {
+        d_K[q].h2d(rand_bf16(static_cast<size_t>(TotalTok) * Hkv * D, 1100u + static_cast<uint32_t>(q) * 31u));
+        d_V[q].h2d(rand_bf16(static_cast<size_t>(TotalTok) * Hkv * D, 2200u + static_cast<uint32_t>(q) * 37u));
+    }
+
+    // Reference 1-pass VRAM-resident write for both layers
+    for (int q = 0; q < NQsa; ++q) {
+        fn_launch::RollingTailViewPod rtv{ref_kt[q].ptr, ref_vt[q].ptr, ref_tp[q].ptr, TailPages};
+        for (int off = 0; off < TotalTok; off += ChunkTok) {
+            const int len = std::min(ChunkTok, TotalTok - off);
+            fn_launch::qsa_k4v4_tail_write_kv(
+                d_K[q].ptr + static_cast<size_t>(off) * Hkv * D,
+                d_V[q].ptr + static_cast<size_t>(off) * Hkv * D,
+                rtv, ref_kv[q].ptr, ref_sc[q].ptr, d_pt.ptr, d_pos.ptr + off, len, Hkv, st);
+        }
+    }
+
+    // 2-Pass Row-Major `layer_prefill` (`width = 1`, `group_pages = 6`):
+    // Pass p gives 100% of `pool_kv`/`pool_sc` to layer `q = p`, flushes aged history blocks async on `st_io`,
+    // waits for `st_io` + `st`, resets layer `q` Hot-LRU directory, then recycles the pool for Pass `p + 1`!
+    for (int q = 0; q < NQsa; ++q) {
+        fn_launch::RollingTailViewPod ctv{cold_kt[q].ptr, cold_vt[q].ptr, cold_tp[q].ptr, TailPages};
+        int flushed_blk_end = 0;
+        for (int off = 0; off < TotalTok; off += ChunkTok) {
+            const int len = std::min(ChunkTok, TotalTok - off);
+            fn_launch::qsa_k4v4_tail_write_kv(
+                d_K[q].ptr + static_cast<size_t>(off) * Hkv * D,
+                d_V[q].ptr + static_cast<size_t>(off) * Hkv * D,
+                ctv, pool_kv.ptr, pool_sc.ptr, d_pt.ptr, d_pos.ptr + off, len, Hkv, st);
+            const int cur_last_lp    = (off + len - 1) >> 9;
+            const int cur_hist_pages = std::max(0, cur_last_lp - TailPages + 1);
+            const int ready_blk_end  = cur_hist_pages * 128;
+            if (ready_blk_end > flushed_blk_end) {
+                CK(cudaEventRecord(ev_flush, st));
+                CK(cudaStreamWaitEvent(st_io, ev_flush, 0));
+                fn_launch::cold_kv_v2_flush_linear_k4v4_to_uva(
+                    pool_kv.ptr, pool_sc.ptr,
+                    fn_launch::cold_kv_v2_d_host_kv_uva(ck, q),
+                    fn_launch::cold_kv_v2_d_host_sc_uva(ck, q),
+                    flushed_blk_end, ready_blk_end, Hkv, st_io);
+                flushed_blk_end = ready_blk_end;
+            }
+        }
+        if (flushed_blk_end != HistBlks) {
+            std::fprintf(stderr, "FAIL Suite 6A: expected flushed_blk_end=%d, got %d\n", HistBlks, flushed_blk_end);
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(st_io));
+        CK(cudaStreamSynchronize(st));
+        fn_launch::cold_kv_v2_reset_layer(ck, q, st);
+    }
+    CK(cudaStreamSynchronize(st));
+
+    // 1) Verify 0-bit exact byte match between VRAM ref and flushed Host-RAM UVA for BOTH layers!
+    for (int q = 0; q < NQsa; ++q) {
+        auto h_ref_kv = ref_kv[q].d2h();
+        auto h_ref_sc = ref_sc[q].d2h();
+        const uint8_t* uva_kv = fn_launch::cold_kv_v2_host_kv_ptr(ck, q);
+        const float*   uva_sc = fn_launch::cold_kv_v2_host_sc_ptr(ck, q);
+        for (int lp = 0; lp < HistPages; ++lp) {
+            for (int h = 0; h < Hkv; ++h) {
+                for (int b = 0; b < 128; ++b) {
+                    const size_t ref_bidx  = (static_cast<size_t>(lp) * Hkv + h) * 128 + b;
+                    const size_t host_bidx = static_cast<size_t>(lp * 128 + b) * Hkv + h;
+                    if (std::memcmp(h_ref_kv.data() + ref_bidx * 1024, uva_kv + host_bidx * 1024, 1024) != 0) {
+                        std::fprintf(stderr, "FAIL Suite 6A: UVA KV mismatch q=%d lp=%d h=%d b=%d\n", q, lp, h, b);
+                        std::exit(1);
+                    }
+                    if (std::memcmp(h_ref_sc.data() + ref_bidx * 8, uva_sc + host_bidx * 8, 8 * sizeof(float)) != 0) {
+                        std::fprintf(stderr, "FAIL Suite 6A: UVA SC mismatch q=%d lp=%d h=%d b=%d\n", q, lp, h, b);
+                        std::exit(1);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) Restore normal per-layer Hot-LRU slices (`EffPages = 3` = 384 blocks/layer) & reload via `deepselect_v2_io_kernel`!
+    std::vector<int32_t> h_sblk(fn_launch::kIdxSlotCap, -1);
+    for (int i = 0; i < 320; ++i) h_sblk[i] = (i * 3) % HistBlks; // 320 history blocks (< 384 hot cap!)
+    for (int i = 0; i < 192; ++i) h_sblk[320 + i] = HistBlks + i; // 192 live FP16 tail blocks
+    h_sblk[512] = MaxBlks - 1;
+    DevVec<int32_t> d_sblk; d_sblk.h2d(h_sblk);
+    DevVec<int32_t> d_hslots(fn_launch::kIdxSlotCap);
+    DevVec<int32_t> d_vk; d_vk.h2d(std::vector<int32_t>{320}); // only history blocks need Hot-LRU resolve
+
+    DevVec<__nv_bfloat16> d_Q;    d_Q.h2d(rand_bf16(Hq * D, 3301));
+    DevVec<__nv_bfloat16> d_gate; d_gate.h2d(rand_bf16(Hq * D, 3302));
+    DevVec<float> pm(Hq * Splits), pl(Hq * Splits), po(Hq * Splits * D);
+    DevVec<__nv_bfloat16> y_ref(Hq * D), y_cold(Hq * D);
+
+    for (int q = 0; q < NQsa; ++q) {
+        uint8_t* layer_hot_kv = pool_kv.ptr + static_cast<size_t>(q) * EffPages * PageKvBytes;
+        float*   layer_hot_sc = pool_sc.ptr + static_cast<size_t>(q) * EffPages * PageScFloat;
+        fn_launch::deepselect_v2_resolve_sync(
+            ck, q, layer_hot_kv, layer_hot_sc, d_sblk.ptr, d_vk.ptr, d_hslots.ptr, 1, fn_launch::kIdxSlotCap, st);
+
+        fn_launch::RollingTailConstViewPod rtro{ref_kt[q].ptr, ref_vt[q].ptr, ref_tp[q].ptr, TailPages};
+        fn_launch::RollingTailConstViewPod ctro{cold_kt[q].ptr, cold_vt[q].ptr, cold_tp[q].ptr, TailPages};
+        fn_launch::qsa_k4v4_tail_decode(
+            d_Q.ptr, reinterpret_cast<const uint32_t*>(ref_kv[q].ptr), ref_sc[q].ptr, rtro,
+            d_pt.ptr, d_pos.ptr + (TotalTok - 1), d_sblk.ptr, fn_launch::kIdxSlotCap, d_gate.ptr,
+            pm.ptr, pl.ptr, po.ptr, y_ref.ptr, 1, Hq, Hkv, Splits, st, nullptr);
+        fn_launch::qsa_k4v4_tail_decode(
+            d_Q.ptr, reinterpret_cast<const uint32_t*>(layer_hot_kv), layer_hot_sc, ctro,
+            d_pt.ptr, d_pos.ptr + (TotalTok - 1), d_sblk.ptr, fn_launch::kIdxSlotCap, d_gate.ptr,
+            pm.ptr, pl.ptr, po.ptr, y_cold.ptr, 1, Hq, Hkv, Splits, st, d_hslots.ptr);
+        CK(cudaStreamSynchronize(st));
+
+        float max_abs = 0.0f;
+        const uint32_t ulp = max_bf16_bit_diff(y_ref.d2h(), y_cold.d2h(), max_abs);
+        if (ulp != 0) {
+            std::fprintf(stderr, "FAIL Suite 6A: layer %d reload decode ulp=%u max_abs=%.6f\n", q, ulp, max_abs);
+            std::exit(1);
+        }
+    }
+
+    // 3) Verify `LINEAR_UVA` `mq_v2` (T=256, G=4, HQ_TILE=12) sparse TC prefill == VRAM paged `mq_v2` (0-bit exact!)
+    constexpr int TSp = 256;
+    DevVec<__nv_bfloat16> d_Qsp; d_Qsp.h2d(rand_bf16(static_cast<size_t>(TSp) * Hq * D, 4401));
+    DevVec<__nv_bfloat16> d_Gsp; d_Gsp.h2d(rand_bf16(static_cast<size_t>(TSp) * Hq * D, 4402));
+    DevVec<__nv_bfloat16> y_sp_vram(static_cast<size_t>(TSp) * Hq * D);
+    DevVec<__nv_bfloat16> y_sp_uva(static_cast<size_t>(TSp) * Hq * D);
+    std::vector<int32_t> h_sp_blks(static_cast<size_t>(TSp) * fn_launch::kIdxSlotCap, -1);
+    for (int t = 0; t < TSp; ++t) {
+        const int pos = TotalTok - TSp + t;
+        const int cur_blk = pos >> 2;
+        for (int i = 0; i < 384; ++i) {
+            h_sp_blks[static_cast<size_t>(t) * fn_launch::kIdxSlotCap + i] = (i + (t & 7)) % HistBlks;
+        }
+        for (int i = 0; i < 128; ++i) {
+            h_sp_blks[static_cast<size_t>(t) * fn_launch::kIdxSlotCap + 384 + i] = HistBlks + i;
+        }
+        h_sp_blks[static_cast<size_t>(t) * fn_launch::kIdxSlotCap + 512] = cur_blk;
+    }
+    DevVec<int32_t> d_sp_blks; d_sp_blks.h2d(h_sp_blks);
+    fn_launch::RollingTailConstViewPod rtro0{ref_kt[0].ptr, ref_vt[0].ptr, ref_tp[0].ptr, TailPages};
+    fn_launch::RollingTailConstViewPod ctro0{cold_kt[0].ptr, cold_vt[0].ptr, cold_tp[0].ptr, TailPages};
+    fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
+        d_Qsp.ptr, reinterpret_cast<const uint32_t*>(ref_kv[0].ptr), ref_sc[0].ptr,
+        rtro0, d_pt.ptr, d_pos.ptr + (TotalTok - TSp),
+        d_sp_blks.ptr, fn_launch::kIdxSlotCap, d_Gsp.ptr, y_sp_vram.ptr, TSp, Hq, Hkv, st, nullptr);
+    fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
+        d_Qsp.ptr, reinterpret_cast<const uint32_t*>(fn_launch::cold_kv_v2_d_host_kv_uva(ck, 0)),
+        fn_launch::cold_kv_v2_d_host_sc_uva(ck, 0),
+        ctro0, /*page_table=*/nullptr, d_pos.ptr + (TotalTok - TSp),
+        d_sp_blks.ptr, fn_launch::kIdxSlotCap, d_Gsp.ptr, y_sp_uva.ptr, TSp, Hq, Hkv, st, nullptr);
+    CK(cudaStreamSynchronize(st));
+
+    float sp_max_abs = 0.0f;
+    const uint32_t sp_ulp = max_bf16_bit_diff(y_sp_vram.d2h(), y_sp_uva.d2h(), sp_max_abs);
+    if (sp_ulp != 0) {
+        std::fprintf(stderr, "FAIL Suite 6A: LINEAR_UVA mq_v2 parity ulp=%u max_abs=%.6f\n", sp_ulp, sp_max_abs);
+        std::exit(1);
+    }
+
+    CK(cudaEventDestroy(ev_flush));
+    fn_launch::cold_kv_v2_destroy(ck);
+    CK(cudaStreamDestroy(st));
+    std::printf("  PASS Suite 6A (2-pass pooled UVA flush + deepselect_v2_io reload + LINEAR_UVA mq_v2 = 0-bit exact)!\n");
+}
+
+// ============================================================================
+// Suite 6B: End-to-End Mini Flash-Next Fixture Parity (`flash_next_mini.jane` 8L / 2-QSA)
+//           Cold-KV Row-Major `layer_prefill` vs VRAM-Resident Prefill (exact token & logit parity!)
+// ============================================================================
+static void clone_flash_next_mini_to_8l(const std::filesystem::path& src_path, const std::filesystem::path& dst_path) {
+    OptcReader rd(src_path.string());
+    std::string meta_out = rd.metadata_json();
+
+    auto replace_all_exact = [](std::string& s, const std::string& from, const std::string& to) -> size_t {
+        size_t cnt = 0;
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+            ++cnt;
+        }
+        return cnt;
+    };
+    size_t n_rep = replace_all_exact(meta_out, "\"n_layers\": 4", "\"n_layers\": 8");
+    n_rep += replace_all_exact(meta_out, "\"n_layers\":4", "\"n_layers\":8");
+    if (n_rep == 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not update n_layers in flash_next_mini metadata\n");
+        std::exit(1);
+    }
+    size_t lt_rep = replace_all_exact(
+        meta_out,
+        "\"layer_types\": [\"GDN\", \"GDN\", \"GDN\", \"QSA\"]",
+        "\"layer_types\": [\"GDN\", \"GDN\", \"GDN\", \"QSA\", \"GDN\", \"GDN\", \"GDN\", \"QSA\"]");
+    lt_rep += replace_all_exact(
+        meta_out,
+        "\"layer_types\":[\"GDN\",\"GDN\",\"GDN\",\"QSA\"]",
+        "\"layer_types\":[\"GDN\",\"GDN\",\"GDN\",\"QSA\",\"GDN\",\"GDN\",\"GDN\",\"QSA\"]");
+    if (lt_rep == 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not update layer_types in flash_next_mini metadata\n");
+        std::exit(1);
+    }
+    size_t tk_rep = replace_all_exact(
+        meta_out,
+        "\"layer_top_k\": [4, 4, 4, 4]",
+        "\"layer_top_k\": [4, 4, 4, 4, 4, 4, 4, 4]");
+    tk_rep += replace_all_exact(
+        meta_out,
+        "\"layer_top_k\":[4,4,4,4]",
+        "\"layer_top_k\":[4,4,4,4,4,4,4,4]");
+    if (tk_rep == 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not update layer_top_k in flash_next_mini metadata\n");
+        std::exit(1);
+    }
+    size_t ft_rep = replace_all_exact(
+        meta_out,
+        "\"layer_ffn_types\": [\"moe\", \"moe\", \"moe\", \"moe\"]",
+        "\"layer_ffn_types\": [\"moe\", \"moe\", \"moe\", \"moe\", \"moe\", \"moe\", \"moe\", \"moe\"]");
+    ft_rep += replace_all_exact(
+        meta_out,
+        "\"layer_ffn_types\":[\"moe\",\"moe\",\"moe\",\"moe\"]",
+        "\"layer_ffn_types\":[\"moe\",\"moe\",\"moe\",\"moe\",\"moe\",\"moe\",\"moe\",\"moe\"]");
+    if (ft_rep == 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not update layer_ffn_types in flash_next_mini metadata\n");
+        std::exit(1);
+    }
+    size_t fm_rep = replace_all_exact(
+        meta_out,
+        "\"layer_ffn_is_moe\": [true, true, true, true]",
+        "\"layer_ffn_is_moe\": [true, true, true, true, true, true, true, true]");
+    fm_rep += replace_all_exact(
+        meta_out,
+        "\"layer_ffn_is_moe\":[true,true,true,true]",
+        "\"layer_ffn_is_moe\":[true,true,true,true,true,true,true,true]");
+    if (fm_rep == 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not update layer_ffn_is_moe in flash_next_mini metadata\n");
+        std::exit(1);
+    }
+
+    struct OutTensor {
+        OptcTensorEntry entry;
+        std::vector<uint8_t> data;
+    };
+    std::vector<OutTensor> out_tensors;
+    out_tensors.reserve(rd.entries().size() * 2);
+
+    std::ifstream fin(src_path, std::ios::binary);
+    if (!fin.good()) {
+        std::fprintf(stderr, "FAIL Suite 6B: cannot open %s\n", src_path.string().c_str());
+        std::exit(1);
+    }
+    for (const auto& e : rd.entries()) {
+        std::vector<uint8_t> buf(static_cast<size_t>(e.nbytes));
+        if (e.nbytes > 0) {
+            fin.seekg(static_cast<std::streamoff>(e.data_offset), std::ios::beg);
+            fin.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(e.nbytes));
+        }
+        OutTensor orig{e, buf};
+        out_tensors.push_back(std::move(orig));
+
+        const std::string name(e.name);
+        if (name.rfind("layers.", 0) == 0 && name.size() > 8 && name[8] == '.' && name[7] >= '0' && name[7] <= '3') {
+            std::string dup_name = name;
+            dup_name[7] = static_cast<char>(name[7] + 4);
+            OutTensor dup{};
+            dup.entry = e;
+            std::memset(dup.entry.name, 0, sizeof(dup.entry.name));
+            std::memcpy(dup.entry.name, dup_name.data(), std::min(dup_name.size(), sizeof(dup.entry.name) - 1));
+            dup.data = std::move(buf);
+            dup.entry.fnv1a_64 = fnv1a_64(dup.data.data(), dup.data.size());
+            out_tensors.push_back(std::move(dup));
+        }
+    }
+
+    auto align_up_u64 = [](uint64_t v, uint64_t a) -> uint64_t { return (v + a - 1ULL) & ~(a - 1ULL); };
+    const uint32_t tensor_count = static_cast<uint32_t>(out_tensors.size());
+    const uint64_t dir_off      = align_up_u64(sizeof(OptcFileHeader), kOptcAlign);
+    const uint64_t dir_bytes    = static_cast<uint64_t>(tensor_count) * sizeof(OptcTensorEntry);
+    const uint64_t meta_off     = align_up_u64(dir_off + dir_bytes, kOptcAlign);
+    const uint64_t meta_bytes   = static_cast<uint64_t>(meta_out.size());
+    uint64_t cur_off            = align_up_u64(meta_off + meta_bytes, kOptcAlign);
+    const uint64_t data_off     = cur_off;
+
+    for (auto& t : out_tensors) {
+        t.entry.data_offset = cur_off;
+        t.entry.nbytes      = static_cast<uint64_t>(t.data.size());
+        cur_off             = align_up_u64(cur_off + t.entry.nbytes, kOptcAlign);
+    }
+
+    OptcFileHeader hdr{};
+    std::memcpy(hdr.magic, kJaneMagic, 8);
+    hdr.version              = rd.header().version;
+    hdr.tensor_count         = tensor_count;
+    hdr.directory_offset     = dir_off;
+    hdr.data_offset          = data_off;
+    hdr.metadata_json_offset = meta_off;
+    hdr.metadata_json_bytes  = meta_bytes;
+    hdr.total_file_bytes     = cur_off;
+
+    std::filesystem::create_directories(dst_path.parent_path());
+    std::ofstream fout(dst_path, std::ios::binary | std::ios::trunc);
+    auto pad_to = [&](uint64_t target) {
+        const uint64_t pos = static_cast<uint64_t>(fout.tellp());
+        if (target > pos) {
+            std::vector<char> zeros(static_cast<size_t>(target - pos), 0);
+            fout.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+        }
+    };
+    fout.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    pad_to(dir_off);
+    for (const auto& t : out_tensors) fout.write(reinterpret_cast<const char*>(&t.entry), sizeof(OptcTensorEntry));
+    pad_to(meta_off);
+    fout.write(meta_out.data(), static_cast<std::streamsize>(meta_out.size()));
+    for (const auto& t : out_tensors) {
+        pad_to(t.entry.data_offset);
+        if (!t.data.empty()) fout.write(reinterpret_cast<const char*>(t.data.data()), static_cast<std::streamsize>(t.data.size()));
+    }
+    pad_to(cur_off);
+    fout.close();
+    if (!fout.good()) {
+        std::fprintf(stderr, "FAIL Suite 6B: failed writing 8L fixture %s\n", dst_path.string().c_str());
+        std::exit(1);
+    }
+}
+
+static void test_suite6b_mini_fixture_e2e_parity(const char* argv0) {
+    namespace fs = std::filesystem;
+    std::printf("[Suite 6B] End-to-End Mini Flash-Next Fixture Parity (8L/2-QSA Row-Major layer_prefill vs VRAM)...\n");
+
+    const fs::path exe_dir = fs::absolute(fs::path(argv0 ? argv0 : ".")).parent_path();
+#ifdef _WIN32
+    const fs::path server_exe = exe_dir / "phylotic-server.exe";
+#else
+    const fs::path server_exe = exe_dir / "phylotic-server";
+#endif
+    if (!fs::exists(server_exe)) {
+        std::fprintf(stderr, "FAIL Suite 6B: phylotic-server binary not found at %s\n", server_exe.string().c_str());
+        std::exit(1);
+    }
+
+    // Locate repo root containing `tests/fixtures/mini_tokenizer.json` and `tools/gen_mini_flash_next.py`
+    fs::path repo_root;
+    for (fs::path cur = exe_dir; !cur.empty(); cur = cur.parent_path()) {
+        if (fs::exists(cur / "tests" / "fixtures" / "mini_tokenizer.json") &&
+            fs::exists(cur / "tools" / "gen_mini_flash_next.py")) {
+            repo_root = cur;
+            break;
+        }
+        if (cur == cur.parent_path()) break;
+    }
+    if (repo_root.empty()) {
+        const fs::path cwd = fs::current_path();
+        if (fs::exists(cwd / "tests" / "fixtures" / "mini_tokenizer.json")) repo_root = cwd;
+    }
+    if (repo_root.empty()) {
+        std::fprintf(stderr, "FAIL Suite 6B: could not locate repo root with mini_tokenizer.json\n");
+        std::exit(1);
+    }
+
+    const fs::path tmp_dir   = exe_dir / "test_tmp";
+    const fs::path mini_jane = tmp_dir / "flash_next_mini.jane";
+    const fs::path mini_ple  = tmp_dir / "flash_next_mini_ng3.ple";
+    const fs::path mini_8l   = tmp_dir / "flash_next_mini_8l.jane";
+    const fs::path tok_json  = repo_root / "tests" / "fixtures" / "mini_tokenizer.json";
+
+    if (!fs::exists(mini_jane) || !fs::exists(mini_ple)) {
+        fs::create_directories(tmp_dir);
+        const std::string gen_cmd =
+            "python \"" + (repo_root / "tools" / "gen_mini_flash_next.py").string() +
+            "\" --output \"" + mini_jane.string() +
+            "\" --ple-out \"" + mini_ple.string() + "\"";
+        if (std::system(gen_cmd.c_str()) != 0 || !fs::exists(mini_jane)) {
+            std::fprintf(stderr, "FAIL Suite 6B: failed to generate flash_next_mini.jane\n");
+            std::exit(1);
+        }
+    }
+    clone_flash_next_mini_to_8l(mini_jane, mini_8l);
+
+    // Write tiny self-contained parity driver to test_tmp and run it against live phylotic-server instances
+    const fs::path py_script = tmp_dir / "verify_flash_next_rowmajor_e2e.py";
+    {
+        std::ofstream pf(py_script, std::ios::trunc);
+        pf << R"PY(
+import json, math, socket, subprocess, sys, time, urllib.request
+
+server_exe, model_8l, ple_path, tok_path = sys.argv[1:5]
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+def http_json(port, path, payload=None):
+    url = f"http://127.0.0.1:{port}{path}"
+    if payload is None:
+        req = urllib.request.Request(url, method="GET")
+    else:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def wait_health(port, proc):
+    t0 = time.time()
+    while time.time() - t0 < 60.0:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"Server exited early rc={proc.returncode}:\n{out}\n{err}")
+        try:
+            http_json(port, "/health")
+            return
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("Timed out waiting for server /health")
+
+def run_case(label, extra_args, prompt_text):
+    port = free_port()
+    cmd = [
+        server_exe,
+        "--model", model_8l,
+        "--ple-file", ple_path,
+        "--tokenizer", tok_path,
+        "--max-ctx", "4096",
+        "--prefill-chunk", "256",
+        "--host", "127.0.0.1",
+        "--port", str(port),
+        "--no-sam",
+    ] + extra_args
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        wait_health(port, proc)
+        res = http_json(port, "/v1/completions", {
+            "prompt": prompt_text,
+            "max_tokens": 12,
+            "temperature": 0.0,
+            "top_k": 1,
+            "logprobs": 5,
+            "stream": False,
+        })
+        tel = http_json(port, "/v1/telemetry")
+        return res, tel
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            proc.kill()
+
+# Deterministic ~2450-token prompt (5 pages) on mini_tokenizer (>2048 sparse prefill + 3 history pages + 2 tail pages)!
+# With 8L (n_qsa=2), --cold-kv-blocks 384 (eff_kv_pages=3 -> total_hot_pages=6):
+#   eff_kv_pages(3) < prompt_pages(5) <= total_hot_pages(6) => width=1, n_passes=2, 384 history blks flushed to UVA!
+prompt_text = ("The quick brown fox jumps over the lazy dog 0123456789! " * 64)[:3300]
+
+res_vram, tel_vram = run_case("vram", [], prompt_text)
+res_rm,   tel_rm   = run_case("rowmajor", ["--cold-kv-prefetch", "--cold-kv-blocks", "384"], prompt_text)
+res_1p,   tel_1p   = run_case("cold_1p", ["--cold-kv-prefetch", "--cold-kv-blocks", "640"], prompt_text)
+
+ptoks = res_rm["usage"]["prompt_tokens"]
+assert ptoks > 2048, f"Expected prompt_tokens > 2048 for sparse prefill + tail flush, got {ptoks}"
+assert tel_rm.get("layer_prefill_passes") == 2, f"Expected layer_prefill_passes==2, got {tel_rm}"
+assert tel_rm.get("layer_prefill_width") == 1, f"Expected layer_prefill_width==1, got {tel_rm}"
+assert tel_rm.get("layer_prefill_readbacks") == 0, f"Expected layer_prefill_readbacks==0, got {tel_rm}"
+assert tel_1p.get("layer_prefill_passes") == 1, f"Expected 1-pass Cold-KV when eff_kv_pages>=prompt_pages, got {tel_1p}"
+
+lp_vram = res_vram["choices"][0]["logprobs"]
+lp_rm   = res_rm["choices"][0]["logprobs"]
+lp_1p   = res_1p["choices"][0]["logprobs"]
+
+# Exact token & top-5 logprob parity on prefill output token 0 (row-major vs VRAM AND 1-pass UVA vs VRAM!)
+assert lp_rm["tokens"][0] == lp_vram["tokens"][0], f"Prefill token mismatch: rm={lp_rm['tokens'][0]!r} vs vram={lp_vram['tokens'][0]!r}"
+assert lp_1p["tokens"][0] == lp_vram["tokens"][0], f"1-pass UVA token mismatch: 1p={lp_1p['tokens'][0]!r} vs vram={lp_vram['tokens'][0]!r}"
+
+v0 = lp_vram["top_logprobs"][0]
+r0 = lp_rm["top_logprobs"][0]
+u0 = lp_1p["top_logprobs"][0]
+assert set(v0.keys()) == set(r0.keys()), f"Top-5 logprob keys mismatch: rm={r0} vs vram={v0}"
+max_diff_rm = max(abs(float(r0[k]) - float(v0[k])) for k in v0)
+max_diff_1p = max(abs(float(u0[k]) - float(v0[k])) for k in v0 if k in u0)
+assert max_diff_rm <= 1e-6, f"Row-major prefill logprob diff too large: {max_diff_rm} (rm={r0}, vram={v0})"
+# Note: mini fixture has gqa=2 (<8), so 1-pass LINEAR_UVA uses G=1 while VRAM uses G=4 (sub-1e-3 softmax tile scale rounding;
+# on real 125B gqa=12 both use mq_v2<4,12> verified 0-bit exact in Suite 6A!).
+assert max_diff_1p <= 1e-3, f"1-pass UVA prefill logprob diff too large: {max_diff_1p} (1p={u0}, vram={v0})"
+
+# Verify post-layer_prefill Cold-KV decode produced all 12 finite valid tokens!
+assert len(lp_rm["tokens"]) == 12, f"Expected 12 decoded tokens, got {len(lp_rm['tokens'])}"
+for lp in lp_rm["token_logprobs"]:
+    assert math.isfinite(float(lp)), f"Non-finite logprob in post-layer_prefill decode: {lp}"
+
+print(f"  PASS Suite 6B (8L/2-QSA prompt={ptoks}t | passes={tel_rm['layer_prefill_passes']} width={tel_rm['layer_prefill_width']} "
+      f"readbacks={tel_rm['layer_prefill_readbacks']} | tok0={lp_rm['tokens'][0]!r}=={lp_vram['tokens'][0]!r} "
+      f"max_lp_diff={max_diff_rm:.2e} | 12-step Cold-KV decode clean)!")
+)PY";
+        pf.close();
+    }
+
+    const std::string cmd =
+        "python \"" + py_script.string() + "\" \"" + server_exe.string() + "\" \"" +
+        mini_8l.string() + "\" \"" + mini_ple.string() + "\" \"" + tok_json.string() + "\"";
+    if (std::system(cmd.c_str()) != 0) {
+        std::fprintf(stderr, "FAIL Suite 6B: end-to-end mini Flash-Next parity failed!\n");
+        std::exit(1);
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    (void)argc;
     test_suite1_rolling_tail_uva_parity();
     test_suite2_3_deepselect_v2_graph_and_stridekv();
     test_suite4_tree_dflash2_coldkv();
     test_suite5_batched_coldkv();
-    std::printf("\nALL 5 TRACK D3b FLASH-NEXT DEEPSELECT V2 SUITES PASSED!\n");
+    test_suite6a_rowmajor_flush_and_linear_uva_parity();
+    test_suite6b_mini_fixture_e2e_parity(argv[0]);
+    std::printf("\nALL 6 TRACK D3b FLASH-NEXT DEEPSELECT V2 SUITES PASSED!\n");
     return 0;
 }

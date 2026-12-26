@@ -3337,6 +3337,46 @@ void fn_copy_dense_slots_if_needed_kernel(
     }
 }
 
+static __global__ __launch_bounds__(128, 4)
+void fn_flush_linear_k4v4_to_uva_kernel(
+    const uint8_t* __restrict__ d_linear_kv,   // [pages, Hkv, 128, 1024 B]
+    const float*   __restrict__ d_linear_sc,   // [pages, Hkv, 128, 8 f32]
+    uint8_t*       __restrict__ d_host_kv_uva, // [max_blocks, Hkv, 1024 B]
+    float*         __restrict__ d_host_sc_uva, // [max_blocks, Hkv, 8 f32]
+    int blk_beg, int blk_end, int Hkv
+) {
+    const int tid      = static_cast<int>(threadIdx.x);
+    const int total_u4 = Hkv * 64;
+    const int total_sc = Hkv * 8;
+    for (int blk = blk_beg + static_cast<int>(blockIdx.x); blk < blk_end; blk += static_cast<int>(gridDim.x)) {
+        const int page_id  = blk >> 7;
+        const int blk_in_p = blk & 127;
+        for (int idx = tid; idx < total_u4; idx += 128) {
+            const int h  = idx >> 6;
+            const int u4 = idx & 63;
+            const size_t src_bidx =
+                (static_cast<size_t>(page_id) * static_cast<size_t>(Hkv) + static_cast<size_t>(h)) * 128ULL +
+                static_cast<size_t>(blk_in_p);
+            const size_t dst_bidx = static_cast<size_t>(blk) * static_cast<size_t>(Hkv) + static_cast<size_t>(h);
+            const uint4* src4 = reinterpret_cast<const uint4*>(d_linear_kv + src_bidx * 1024ULL);
+            uint4*       dst4 = reinterpret_cast<uint4*>(d_host_kv_uva + dst_bidx * 1024ULL);
+            dst4[u4] = src4[u4];
+        }
+        if (d_linear_sc != nullptr && d_host_sc_uva != nullptr) {
+            for (int sidx = tid; sidx < total_sc; sidx += 128) {
+                const int h = sidx >> 3;
+                const int s = sidx & 7;
+                const size_t src_bidx =
+                    (static_cast<size_t>(page_id) * static_cast<size_t>(Hkv) + static_cast<size_t>(h)) * 128ULL +
+                    static_cast<size_t>(blk_in_p);
+                const size_t dst_bidx = static_cast<size_t>(blk) * static_cast<size_t>(Hkv) + static_cast<size_t>(h);
+                d_host_sc_uva[dst_bidx * 8ULL + static_cast<size_t>(s)] =
+                    d_linear_sc[src_bidx * 8ULL + static_cast<size_t>(s)];
+            }
+        }
+    }
+}
+
 static __global__ __launch_bounds__(64)
 void fn_stride_patch_tail_blk_kernel(
     const int32_t* __restrict__ pos_ids,
@@ -3548,6 +3588,28 @@ void cold_kv_v2_reset(ColdKvV2Handle* h) {
         kernels::deepselect::launch_deepselect_v2_reset(h->make_desc(qi, nullptr, nullptr), nullptr, false);
     }
     cudaDeviceSynchronize();
+}
+
+void cold_kv_v2_reset_layer(ColdKvV2Handle* h, int qi, cudaStream_t stream) {
+    if (!h || qi < 0 || qi >= h->n_layers) return;
+    kernels::deepselect::launch_deepselect_v2_reset(h->make_desc(qi, nullptr, nullptr), stream, false);
+}
+
+void cold_kv_v2_flush_linear_k4v4_to_uva(
+    const uint8_t* d_linear_kv,
+    const float* d_linear_sc,
+    uint8_t* d_host_kv_uva,
+    float* d_host_sc_uva,
+    int blk_beg,
+    int blk_end,
+    int Hkv,
+    cudaStream_t stream
+) {
+    if (d_linear_kv == nullptr || d_host_kv_uva == nullptr || blk_end <= blk_beg || Hkv <= 0) return;
+    const int n_blks = blk_end - blk_beg;
+    const int ctas   = (n_blks < kernels::deepselect::kUvaCopyCtas) ? n_blks : kernels::deepselect::kUvaCopyCtas;
+    fn_flush_linear_k4v4_to_uva_kernel<<<ctas, 128, 0, stream>>>(
+        d_linear_kv, d_linear_sc, d_host_kv_uva, d_host_sc_uva, blk_beg, blk_end, Hkv);
 }
 
 cudaStream_t cold_kv_v2_io_stream(const ColdKvV2Handle* h) noexcept { return h ? h->st_io : nullptr; }

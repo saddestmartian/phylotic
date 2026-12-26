@@ -55,6 +55,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <malloc.h>
 #include <windows.h>
 #include <emmintrin.h>
 #define FN_CPU_PAUSE() _mm_pause()
@@ -610,6 +611,28 @@ struct FnPinnedBuf {
     uint8_t* raw() const noexcept { return static_cast<uint8_t*>(ptr); }
 };
 
+static inline void* fn_aligned_host_alloc(size_t bytes, size_t alignment = 4096) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    void* p = _aligned_malloc(bytes, alignment);
+    if (!p) throw std::bad_alloc();
+    return p;
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, alignment, bytes) != 0 || !p) throw std::bad_alloc();
+    return p;
+#endif
+}
+
+static inline void fn_aligned_host_free(void* p) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
 struct FnBatchCowGdnEntry {
     uint64_t                      block_hash = 0;
     int32_t                       seq_len    = 0;
@@ -856,7 +879,8 @@ public:
             const int req_hot = (cfg_.cold_kv_hot_blocks > 0)
                 ? cfg_.cold_kv_hot_blocks
                 : fn_env_int("OPTC_COLD_KV_HOT_BLOCKS", 4096);
-            cold_kv_hot_blocks_ = (std::max)(1024, ((req_hot + 127) / 128) * 128);
+            const int min_hot = (idx_budget_ <= 128) ? 128 : 1024;
+            cold_kv_hot_blocks_ = (std::max)(min_hot, ((req_hot + 127) / 128) * 128);
         }
 
         // 2) Open .jane (+ optional DFlash-2 .jane) & launch overlapped Win32 Direct IOCP pre-read!
@@ -1198,6 +1222,7 @@ public:
             "\"vmm_kv\":%s,\"vmm_kv_committed_mib\":%.1f,\"vmm_kv_reserved_mib\":%.1f,"
             "\"vmm_batch_kv_mb\":%.2f,\"vmm_batch_slab_mb\":%.2f,\"batch_max_slots\":%d,\"batch_kv_pages\":%d,"
             "\"spec_bayesian\":%s,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu,\"spec_while_hijacks\":%llu,"
+            "\"layer_prefill_passes\":%d,\"layer_prefill_width\":%d,\"layer_prefill_readbacks\":%llu,"
             "\"disk_kv_enabled\":%s,\"disk_kv_writes\":%llu,\"disk_kv_hits\":%llu,\"disk_kv_warm_loads\":%llu",
             json_escape(info_.gpu_label).c_str(),
             json_escape(info_.kv_label).c_str(),
@@ -1216,6 +1241,9 @@ public:
             static_cast<unsigned long long>(bayesian_sam_short_rounds_),
             static_cast<unsigned long long>(bayesian_sam_burst_rounds_),
             static_cast<unsigned long long>(bayesian_spec_while_hijacks_),
+            last_layer_prefill_passes_,
+            last_layer_prefill_width_,
+            static_cast<unsigned long long>(last_layer_prefill_readbacks_),
             disk_kv_cache_ ? "true" : "false",
             static_cast<unsigned long long>(disk_kv_writes_),
             static_cast<unsigned long long>(disk_kv_hits_),
@@ -2005,6 +2033,7 @@ private:
         // QSA K4V4 + Rolling FP16 Tail + Indexer state across all QSA layers
         add(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));                          // d_page_table_
         const int    eff_kv_pages    = cold_kv_enabled_ ? ((cold_kv_hot_blocks_ + 127) / 128) : num_kv_pages_;
+        eff_kv_pages_                = eff_kv_pages;
         const size_t k4v4_page_bytes = static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * (defect_kv_ ? 544ULL : (qsa_d_ * 4ULL));
         const size_t k4v4_sc_bytes   = defect_kv_ ? 0ULL : (static_cast<size_t>(eff_kv_pages) * qsa_hkv_ * 128ULL * 8ULL * sizeof(float));
         const size_t tail_one_bytes  = static_cast<size_t>((std::max)(tail_pages_, 1)) * qsa_hkv_ * 512ULL * qsa_d_ * sizeof(__half);
@@ -2014,12 +2043,19 @@ private:
 
         // Wave 2B Lever #4: Per-layer CUDA VMM lazy backing for linearly-indexed QSA KV pages/scales/blocks.
         // Guarded by OPTC_VMM_KV (default ON=1; =0 reverts cleanly to static StaticVramArena allocation!).
-        // Track D3b (`A7-v2`): Under Cold-KV, replace `vmm_qsa_k4v4_`/`sc_` with fixed GPU Hot-LRU in `runtime_arena_`
-        // while keeping `vmm_qsa_blk_i8_`/`sc_` VMM-backed in VRAM!
+        // Track D3b (`A7-v2`): Under Cold-KV, allocate 1 contiguous GPU Hot-LRU pool (`qsa_KV_k4v4_pool_` / `qsa_KV_sc_pool_`)
+        // sliced evenly across `n_qsa_layers_` (0 B extra VRAM!) to enable 100% pool sharing during Row-Major `layer_prefill`!
         const bool use_vmm_k4v4   = vmm_kv_enabled_ && !cold_kv_enabled_;
         const bool use_vmm_sc     = vmm_kv_enabled_ && !cold_kv_enabled_ && (k4v4_sc_bytes > VmmLazyKvArena::kDefaultChunkBytes);
         const bool use_vmm_blk_i8 = vmm_kv_enabled_ && (idx_i8_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
         const bool use_vmm_blk_sc = vmm_kv_enabled_ && (idx_sc_bytes  > VmmLazyKvArena::kDefaultChunkBytes);
+        const bool use_contig_cold_pool = cold_kv_enabled_ && !defect_kv_ && n_qsa_layers_ > 0;
+        if (use_contig_cold_pool) {
+            add(static_cast<size_t>(n_qsa_layers_) * k4v4_page_bytes); // qsa_KV_k4v4_pool_
+            if (k4v4_sc_bytes > 0ULL) {
+                add(static_cast<size_t>(n_qsa_layers_) * k4v4_sc_bytes); // qsa_KV_sc_pool_
+            }
+        }
 
         // Track D3b (`A7-v2`): Dedicated Cold-KV / StrideKV persistent scratch (disjoint from `d_phase_scratch_` union!)
         const bool need_d3b_scratch = cold_kv_enabled_ || (kv_retrieve_stride_ > 1);
@@ -2036,8 +2072,8 @@ private:
         }
 
         for (int q = 0; q < n_qsa_layers_; ++q) {
-            if (!use_vmm_k4v4)   add(k4v4_page_bytes);
-            if (!use_vmm_sc)     add(k4v4_sc_bytes);
+            if (!use_vmm_k4v4 && !use_contig_cold_pool) add(k4v4_page_bytes);
+            if (!use_vmm_sc   && !use_contig_cold_pool) add(k4v4_sc_bytes);
             add(tail_one_bytes); // K_tail
             add(tail_one_bytes); // V_tail
             add(static_cast<size_t>((std::max)(tail_pages_, 1)) * sizeof(int32_t));
@@ -2298,10 +2334,21 @@ private:
             }
         };
 
+        qsa_KV_k4v4_pool_ = nullptr;
+        qsa_KV_sc_pool_   = nullptr;
+        if (use_contig_cold_pool) {
+            qsa_KV_k4v4_pool_ = A.alloc_typed<uint8_t>(static_cast<size_t>(n_qsa_layers_) * k4v4_page_bytes);
+            qsa_KV_sc_pool_   = (k4v4_sc_bytes > 0ULL)
+                ? A.alloc_typed<float>(static_cast<size_t>(n_qsa_layers_) * (k4v4_sc_bytes / sizeof(float)))
+                : nullptr;
+        }
+
         for (int q = 0; q < n_qsa_layers_; ++q) {
             const size_t qs = static_cast<size_t>(q);
             QsaKvLayerState& kv = qsa_kv_[qs];
-            if (use_vmm_k4v4) {
+            if (use_contig_cold_pool) {
+                kv.KV_pages_k4v4 = qsa_KV_k4v4_pool_ + qs * k4v4_page_bytes;
+            } else if (use_vmm_k4v4) {
                 reserve_vmm_or_throw(vmm_qsa_k4v4_[qs], k4v4_page_bytes, "KV_pages_k4v4");
                 kv.KV_pages_k4v4 = vmm_qsa_k4v4_[qs].data_as<uint8_t>();
             } else {
@@ -2309,6 +2356,8 @@ private:
             }
             if (k4v4_sc_bytes == 0ULL) {
                 kv.KV_pages_sc = nullptr;
+            } else if (use_contig_cold_pool) {
+                kv.KV_pages_sc = qsa_KV_sc_pool_ + qs * (k4v4_sc_bytes / sizeof(float));
             } else if (use_vmm_sc) {
                 reserve_vmm_or_throw(vmm_qsa_sc_[qs], k4v4_sc_bytes, "KV_pages_sc");
                 kv.KV_pages_sc = vmm_qsa_sc_[qs].data_as<float>();
@@ -3159,12 +3208,19 @@ private:
         const fn_launch::IdxCondHandleArray* idx_cond_handles = nullptr,
         std::vector<PendingIdxIfCapture>* pending_idx_ifs = nullptr,
         bool wait_direct_ple = false,
-        bool allow_stride_skip = false
+        bool allow_stride_skip = false,
+        int layer_beg = 0,
+        int layer_end = -1,
+        bool bypass_cold_kv = false,
+        bool skip_embed = false
     ) {
         const int32_t* tok_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->token_ids : d_tok_in_;
         const int32_t* pos_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->abs_pos   : d_pos_ids_;
         const int eff_stride = (allow_stride_skip && kv_retrieve_stride_ > 1) ? kv_retrieve_stride_ : 1;
         const int32_t* eff_step_ptr = (eff_stride > 1) ? d_stride_step_ : nullptr;
+        const int eff_l_beg = (std::max)(0, layer_beg);
+        const int eff_l_end = (layer_end < 0 || layer_end > n_layers_) ? n_layers_ : layer_end;
+        const bool use_cold_kv = cold_kv_enabled_ && cold_kv_v2_ && !bypass_cold_kv;
 
         // If running inside WHILE / SPEC_WHILE CUDA Graph, publish PLE request IMMEDIATELY so host services it during Layer 0!
         if (wait_mapped_ple && !wait_direct_ple && ple_loaded_) {
@@ -3179,8 +3235,10 @@ private:
 #endif
 
         // 0) EXL3 K=4 Embedding Lookup + 256-pt WHT -> 4-stream HC4 `[T, 4, H]`
-        OPTC_CK(fn_launch::embed_exl3_k4_bf16(
-            tok_ptr, embed_trellis_, embed_signs_, d_x_hc4_, T, V_, H_, /*expand_hc4=*/true, stream));
+        if (!skip_embed) {
+            OPTC_CK(fn_launch::embed_exl3_k4_bf16(
+                tok_ptr, embed_trellis_, embed_signs_, d_x_hc4_, T, V_, H_, /*expand_hc4=*/true, stream));
+        }
 
         const int  n_taps         = drafter_enabled_ ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
         const bool use_fused_hc   = fn_fused_hc_enabled() && use_fast_ops_;
@@ -3193,7 +3251,7 @@ private:
         bool need_attn_hc_read    = true;
         bool fused_final_collapse = false;
 
-        for (int l = 0; l < n_layers_; ++l) {
+        for (int l = eff_l_beg; l < eff_l_end; ++l) {
             const FlashNextLayerW& L = layers_[static_cast<size_t>(l)];
 
             // Layer 1 PLE Injection (`ple_layer_idx == 1`) — MUST run before Layer 1 Attn HC Read!
@@ -3456,7 +3514,7 @@ private:
                             d_qsa_gate_, d_qsa_tree_ws_, d_qsa_Y_,
                             T, qsa_hq_, qsa_hkv_, qsa_tree_splits_, stream));
                     }
-                } else if (cold_kv_enabled_ && cold_kv_v2_) {
+                } else if (use_cold_kv) {
                     // Track D3b (`A7-v2`): Cold-KV Rolling-Tail UVA Flush + Read-Only Hot-LRU + score_resident + StrideKV!
                     uint8_t* d_host_kv_uva = fn_launch::cold_kv_v2_d_host_kv_uva(cold_kv_v2_.get(), q);
                     float*   d_host_sc_uva = fn_launch::cold_kv_v2_d_host_sc_uva(cold_kv_v2_.get(), q);
@@ -3748,7 +3806,7 @@ private:
             // Track D3b (`A7-v2`): L-3 Pre-FFN Early Q Tap + Sync Prefetch Plan + Async `st_io_` Fork!
             // CRITICAL (`#12` Gotcha #1): Runs synchronously on `stream` right BEFORE L-3 MoE (while `d_phase_scratch_`
             // is 100% free!) into dedicated `d_pf_h_in_`, and forks ONLY `deepselect_v2_io_async` onto `st_io_`!
-            if (cold_kv_enabled_ && cold_kv_v2_ && T <= 64 && prefill_kv_len == 0 &&
+            if (use_cold_kv && T <= 64 && prefill_kv_len == 0 &&
                 static_cast<size_t>(l) < tap_target_qsa_layer_.size() &&
                 tap_target_qsa_layer_[static_cast<size_t>(l)] >= 0) {
                 const int target_l = tap_target_qsa_layer_[static_cast<size_t>(l)];
@@ -3880,13 +3938,14 @@ private:
             __nv_bfloat16* tap_ptr = (tslot >= 0) ? d_tap_buf_ : nullptr;
             const int tap_s = (tslot >= 0) ? tslot : 0;
 
-            const bool is_last_layer = (l + 1 == n_layers_);
-            const bool next_is_ple   = (!is_last_layer) && (l + 1 == ple_layer_idx_) && ple_loaded_;
-            if (use_fused_hc && !is_last_layer && !next_is_ple) {
+            const bool is_slice_last = (l + 1 == eff_l_end);
+            const bool is_model_last = (l + 1 == n_layers_);
+            const bool next_is_ple   = (!is_slice_last) && (l + 1 == ple_layer_idx_) && ple_loaded_;
+            if (use_fused_hc && !is_slice_last && !next_is_ple) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, layers_[static_cast<size_t>(l + 1)].attn_hc,
                                       d_h_in_, d_post_w_, T, tap_ptr, tap_s, n_taps, stream);
                 need_attn_hc_read = false;
-            } else if (use_fused_hc && is_last_layer && compute_logits && (compute_all_logits || T == 1)) {
+            } else if (use_fused_hc && is_model_last && compute_logits && (compute_all_logits || T == 1)) {
                 run_hc_write_and_read(d_sub_out_, d_shared_out_, final_hc_,
                                       d_h_in_, nullptr, T, tap_ptr, tap_s, n_taps, stream);
                 fused_final_collapse = true;
@@ -5392,6 +5451,311 @@ private:
         return tok;
     }
 
+    // Row-Major Layer-Grouped Prefill (`layer_prefill`) width calculator for Cold-KV:
+    //   width = clamp(total_hot_pages / prompt_pages, 1, n_qsa_layers_).
+    //   Strictly engages ONLY when `eff_kv_pages_ < prompt_pages <= total_hot_pages` so `linear_fits_pool`
+    //   is GUARANTEED true (100% GPU-resident pooled K4V4 Tensor Core prefill, 0 Cold-KV readbacks!).
+    int compute_layer_prefill_width(int seq_len) const noexcept {
+        if (!cold_kv_enabled_ || !cold_kv_v2_ || qsa_KV_k4v4_pool_ == nullptr ||
+            n_qsa_layers_ < 2 || eff_kv_pages_ <= 0 || seq_len <= 0) {
+            return n_qsa_layers_;
+        }
+        if (n_layers_ != 4 * n_qsa_layers_) return n_qsa_layers_;
+        if (ple_loaded_ && ple_layer_idx_ >= 4) return n_qsa_layers_;
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            for (int j = 0; j < 3; ++j) {
+                if (layers_[static_cast<size_t>(q * 4 + j)].is_qsa) return n_qsa_layers_;
+            }
+            const auto& QL = layers_[static_cast<size_t>(q * 4 + 3)];
+            if (!QL.is_qsa || QL.qsa_idx != q) return n_qsa_layers_;
+        }
+        const int prompt_pages    = (seq_len + 511) / 512;
+        const int total_hot_pages = n_qsa_layers_ * eff_kv_pages_;
+        if (prompt_pages <= eff_kv_pages_ || prompt_pages > total_hot_pages) return n_qsa_layers_;
+        int w = total_hot_pages / (std::max)(1, prompt_pages);
+        if (w < 1) w = 1;
+        if (w > n_qsa_layers_) w = n_qsa_layers_;
+        return w;
+    }
+
+    bool should_use_layer_prefill(int seq_len) const noexcept {
+        if (cur_pos_ != 0 || n_qsa_layers_ < 2) return false;
+        return compute_layer_prefill_width(seq_len) < n_qsa_layers_;
+    }
+
+    // Track D3b (`A7-v2`): Row-Major Layer-Grouped Prefill (`layer_prefill`) for Flash-Next Cold-KV.
+    //   Gives 100% of the contiguous GPU Hot-LRU pool (`total_hot_pages = n_qsa_layers_ * eff_kv_pages_`)
+    //   to the active `width` QSA layers per pass, running native GPU-resident K4V4 Tensor Core prefill
+    //   with 0 PCIe readbacks while flushing aged history K4V4 blocks async to Host-RAM UVA on `st_io_`
+    //   and keeping per-layer FP16 rolling tails (`K_tail`/`V_tail`) intact!
+    int32_t prefill_tokens_layer_grouped_locked(
+        const int32_t* ids_ptr,
+        int total,
+        const fn_launch::SampleParamsDevice& sp,
+        bool greedy,
+        int32_t use_pen,
+        bool compute_final_logits
+    ) {
+        (void)sp;
+        (void)use_pen;
+        ensure_vmm_kv_committed_for_len_locked(total);
+
+        const int prompt_pages    = (total + 511) / 512;
+        const int prompt_blks     = (total + 3) / 4;
+        const int total_hot_pages = n_qsa_layers_ * eff_kv_pages_;
+        const int width           = compute_layer_prefill_width(total);
+        const int n_passes        = (n_qsa_layers_ + width - 1) / width;
+        const int group_pages     = total_hot_pages / width;
+        (void)prompt_pages;
+
+        // 1) Allocate 1 pinned host residual buffer `[total, hc_count_ * H_]` BF16 (fallback aligned host alloc)
+        struct HostBufGuard {
+            __nv_bfloat16* ptr    = nullptr;
+            bool           pinned = false;
+            ~HostBufGuard() noexcept {
+                if (!ptr) return;
+                if (pinned) (void)cudaFreeHost(ptr);
+                else fn_aligned_host_free(ptr);
+            }
+        };
+        const size_t res_row_elems = static_cast<size_t>(hc_count_) * static_cast<size_t>(H_);
+        const size_t res_bytes     = static_cast<size_t>(total) * res_row_elems * sizeof(__nv_bfloat16);
+        HostBufGuard res_guard{};
+        if (n_passes > 1) {
+            if (cudaHostAlloc(&res_guard.ptr, res_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                res_guard.pinned = true;
+            } else {
+                (void)cudaGetLastError();
+                res_guard.ptr = static_cast<__nv_bfloat16*>(fn_aligned_host_alloc(res_bytes, 4096));
+            }
+        }
+
+        // 2) Optional lossless DFlash-2 tap staging across passes (0 B when !drafter_enabled_)
+        const int n_taps = drafter_enabled_ ? static_cast<int>(dflash_cfg_.target_layer_ids.size()) : 0;
+        int tap_win   = 0;
+        int tap_start = total;
+        HostBufGuard tap_guard{};
+        if (drafter_enabled_ && n_taps > 0) {
+            int max_win = 0;
+            for (const auto& DL : dflash_layers_) {
+                max_win = (std::max)(max_win, (std::min)(total, DL.window));
+            }
+            tap_win   = (std::min)(total, max_win);
+            tap_start = total - tap_win;
+            if (tap_win > 0) {
+                const size_t tap_bytes = static_cast<size_t>(tap_win) * static_cast<size_t>(n_taps) *
+                                         static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                if (cudaHostAlloc(&tap_guard.ptr, tap_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                    tap_guard.pinned = true;
+                } else {
+                    (void)cudaGetLastError();
+                    tap_guard.ptr = static_cast<__nv_bfloat16*>(fn_aligned_host_alloc(tap_bytes, 4096));
+                }
+            }
+        }
+
+        // 3) Save original per-layer KV pointers so EVERY exit/throw path restores cleanly!
+        std::vector<uint8_t*> saved_k4(static_cast<size_t>(n_qsa_layers_));
+        std::vector<float*>   saved_sc(static_cast<size_t>(n_qsa_layers_));
+        for (int q = 0; q < n_qsa_layers_; ++q) {
+            saved_k4[static_cast<size_t>(q)] = qsa_kv_[static_cast<size_t>(q)].KV_pages_k4v4;
+            saved_sc[static_cast<size_t>(q)] = qsa_kv_[static_cast<size_t>(q)].KV_pages_sc;
+        }
+        struct KvPtrRestoreGuard {
+            std::vector<QsaKvLayerState>* qsa_kv;
+            std::vector<uint8_t*>         k4;
+            std::vector<float*>           sc;
+            ~KvPtrRestoreGuard() noexcept {
+                for (size_t q = 0; q < k4.size(); ++q) {
+                    (*qsa_kv)[q].KV_pages_k4v4 = k4[q];
+                    (*qsa_kv)[q].KV_pages_sc   = sc[q];
+                }
+            }
+        } kv_restore{&qsa_kv_, std::move(saved_k4), std::move(saved_sc)};
+
+        cudaEvent_t ev_pass_flush = nullptr;
+        OPTC_CK(cudaEventCreateWithFlags(&ev_pass_flush, cudaEventDisableTiming));
+        struct EventGuard {
+            cudaEvent_t ev;
+            ~EventGuard() noexcept { if (ev) (void)cudaEventDestroy(ev); }
+        } ev_guard{ev_pass_flush};
+
+        const size_t page_k4_bytes  = static_cast<size_t>(qsa_hkv_) * 128ULL * (static_cast<size_t>(qsa_d_) * 4ULL);
+        const size_t page_sc_floats = static_cast<size_t>(qsa_hkv_) * 128ULL * 8ULL;
+        cudaStream_t st_io          = fn_launch::cold_kv_v2_io_stream(cold_kv_v2_.get());
+
+        std::vector<int32_t> pos_buf(static_cast<size_t>(prefill_chunk_));
+        int32_t last_tok = 0;
+
+        for (int p = 0; p < n_passes; ++p) {
+            const int  q_beg         = p * width;
+            const int  q_end         = (std::min)(n_qsa_layers_, q_beg + width);
+            const int  l_beg         = q_beg * 4;
+            const int  l_end         = q_end * 4;
+            const bool is_first_pass = (p == 0);
+            const bool is_last_pass  = (p == n_passes - 1);
+
+            // Give 100% of contiguous GPU Hot-LRU pool to active `[q_beg .. q_end - 1]` QSA layers!
+            for (int qi = q_beg; qi < q_end; ++qi) {
+                const size_t local_q = static_cast<size_t>(qi - q_beg);
+                qsa_kv_[static_cast<size_t>(qi)].KV_pages_k4v4 =
+                    qsa_KV_k4v4_pool_ + local_q * static_cast<size_t>(group_pages) * page_k4_bytes;
+                qsa_kv_[static_cast<size_t>(qi)].KV_pages_sc = (qsa_KV_sc_pool_ != nullptr)
+                    ? (qsa_KV_sc_pool_ + local_q * static_cast<size_t>(group_pages) * page_sc_floats)
+                    : nullptr;
+            }
+
+            std::vector<int> pass_tap_slots;
+            if (drafter_enabled_ && tap_guard.ptr != nullptr) {
+                for (int l = l_beg; l < l_end; ++l) {
+                    const int ts = tap_slot_for_layer_[static_cast<size_t>(l)];
+                    if (ts >= 0) pass_tap_slots.push_back(ts);
+                }
+            }
+
+            int flushed_blk_end = 0;
+            for (int off = 0; off < total; off += prefill_chunk_) {
+                const int  len           = (std::min)(prefill_chunk_, total - off);
+                const bool is_last_chunk = (off + len >= total);
+                const bool want_logits   = is_last_pass && is_last_chunk && compute_final_logits;
+                for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = off + i;
+
+                OPTC_CK(cudaMemcpyAsync(
+                    d_pos_ids_, pos_buf.data(), static_cast<size_t>(len) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, st_main_));
+
+                if (is_first_pass) {
+                    // Only Pass 0 runs Embed + Layer 1 Direct-NVMe ng3 PLE (`ple_layer_idx_ == 1`)!
+                    prefetch_ple_host_tokens(ids_ptr + off, len, ple_hist_, st_main_);
+                    for (int i = 0; i < len; ++i) advance_ple_hist(ple_hist_, ids_ptr[off + i]);
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_tok_in_, ids_ptr + off, static_cast<size_t>(len) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, st_main_));
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_x_hc4_, res_guard.ptr + static_cast<size_t>(off) * res_row_elems,
+                        static_cast<size_t>(len) * res_row_elems * sizeof(__nv_bfloat16),
+                        cudaMemcpyHostToDevice, st_main_));
+                }
+
+                const bool chunk_capture_taps = !pass_tap_slots.empty() && (off + len > tap_start);
+                forward_target(
+                    len, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
+                    /*capture_taps=*/chunk_capture_taps, st_main_, /*prefill_kv_len=*/off + len,
+                    /*compute_logits=*/want_logits, /*is_tree_verify=*/false, /*wait_mapped_ple=*/false,
+                    /*idx_cond_handles=*/nullptr, /*pending_idx_ifs=*/nullptr,
+                    /*wait_direct_ple=*/false, /*allow_stride_skip=*/false,
+                    /*layer_beg=*/l_beg, /*layer_end=*/l_end,
+                    /*bypass_cold_kv=*/true, /*skip_embed=*/!is_first_pass);
+
+                if (!is_last_pass) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        res_guard.ptr + static_cast<size_t>(off) * res_row_elems, d_x_hc4_,
+                        static_cast<size_t>(len) * res_row_elems * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToHost, st_main_));
+                }
+
+                if (chunk_capture_taps) {
+                    const int ov_beg = (std::max)(0, tap_start - off);
+                    const int ov_cnt = len - ov_beg;
+                    const size_t pitch_b = static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                    const size_t row_b   = static_cast<size_t>(H_) * sizeof(__nv_bfloat16);
+                    for (int ts : pass_tap_slots) {
+                        const __nv_bfloat16* src = d_tap_buf_ +
+                            (static_cast<size_t>(ov_beg) * static_cast<size_t>(n_taps) + static_cast<size_t>(ts)) * static_cast<size_t>(H_);
+                        __nv_bfloat16* dst = tap_guard.ptr +
+                            (static_cast<size_t>(off + ov_beg - tap_start) * static_cast<size_t>(n_taps) + static_cast<size_t>(ts)) * static_cast<size_t>(H_);
+                        OPTC_CK(cudaMemcpy2DAsync(
+                            dst, pitch_b, src, pitch_b, row_b, static_cast<size_t>(ov_cnt),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
+                }
+
+                // Flush newly-finalized history K4V4 blocks (strictly older than the rolling FP16 tail!)
+                // asynchronously to Host-RAM UVA on `st_io` while per-layer `K_tail`/`V_tail` stay intact!
+                const int cur_end_pos = off + len;
+                int ready_blk_end = 0;
+                if (tail_pages_ > 0) {
+                    const int cur_last_lp    = (cur_end_pos - 1) >> 9;
+                    const int cur_hist_pages = (std::max)(0, cur_last_lp - tail_pages_ + 1);
+                    ready_blk_end = cur_hist_pages * 128;
+                } else {
+                    ready_blk_end = is_last_chunk ? prompt_blks : (cur_end_pos >> 2);
+                }
+                if (ready_blk_end > flushed_blk_end) {
+                    cudaStream_t flush_st = (st_io != nullptr) ? st_io : st_main_;
+                    if (flush_st != st_main_) {
+                        OPTC_CK(cudaEventRecord(ev_pass_flush, st_main_));
+                        OPTC_CK(cudaStreamWaitEvent(flush_st, ev_pass_flush, 0));
+                    }
+                    for (int qi = q_beg; qi < q_end; ++qi) {
+                        const auto& kv = qsa_kv_[static_cast<size_t>(qi)];
+                        fn_launch::cold_kv_v2_flush_linear_k4v4_to_uva(
+                            kv.KV_pages_k4v4, kv.KV_pages_sc,
+                            fn_launch::cold_kv_v2_d_host_kv_uva(cold_kv_v2_.get(), qi),
+                            fn_launch::cold_kv_v2_d_host_sc_uva(cold_kv_v2_.get(), qi),
+                            flushed_blk_end, ready_blk_end, qsa_hkv_, flush_st);
+                    }
+                    flushed_blk_end = ready_blk_end;
+                }
+
+                if (want_logits) {
+                    fn_launch::sample_logits(
+                        d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_ + (len - 1),
+                        d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr, 1, V_, greedy, st_main_);
+                    OPTC_CK(cudaMemcpyAsync(&last_tok, d_out_tok_, sizeof(int32_t), cudaMemcpyDeviceToHost, st_main_));
+                }
+            }
+
+            // Wait for all async Host-RAM UVA flushes of Pass `p` before recycling GPU pool for Pass `p + 1`!
+            if (st_io != nullptr) {
+                OPTC_CK(cudaStreamSynchronize(st_io));
+            }
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+
+            // Reset GPU Hot-LRU directory for `[q_beg .. q_end - 1]` (all history blocks cleanly committed in UVA, 0 dirty!)
+            for (int qi = q_beg; qi < q_end; ++qi) {
+                fn_launch::cold_kv_v2_reset_layer(cold_kv_v2_.get(), qi, st_main_);
+            }
+        }
+
+        // Ingest collected DFlash-2 context taps cleanly into drafter KV rings (if drafter attached)
+        if (drafter_enabled_ && tap_guard.ptr != nullptr && tap_win > 0) {
+            const size_t row_elems = static_cast<size_t>(n_taps) * static_cast<size_t>(H_);
+            for (int t_off = 0; t_off < tap_win; t_off += prefill_chunk_) {
+                const int t_len = (std::min)(prefill_chunk_, tap_win - t_off);
+                for (int i = 0; i < t_len; ++i) pos_buf[static_cast<size_t>(i)] = tap_start + t_off + i;
+                OPTC_CK(cudaMemcpyAsync(
+                    d_pos_ids_, pos_buf.data(), static_cast<size_t>(t_len) * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, st_main_));
+                OPTC_CK(cudaMemcpyAsync(
+                    d_tap_buf_, tap_guard.ptr + static_cast<size_t>(t_off) * row_elems,
+                    static_cast<size_t>(t_len) * row_elems * sizeof(__nv_bfloat16),
+                    cudaMemcpyHostToDevice, st_main_));
+                dflash2_ingest_ctx_kv(t_len, d_pos_ids_, st_main_);
+            }
+        }
+
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main_));
+        }
+        if (d_idx_q_prev_valid_ != nullptr && n_qsa_layers_ > 0) {
+            OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, static_cast<size_t>(n_qsa_layers_) * sizeof(int32_t), st_main_));
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        if (vram_append_tokens_.empty()) {
+            vram_append_tokens_.assign(ids_ptr, ids_ptr + total);
+        } else {
+            vram_append_tokens_.clear();
+        }
+        cur_pos_ = total;
+        last_layer_prefill_passes_    = n_passes;
+        last_layer_prefill_width_     = width;
+        last_layer_prefill_readbacks_ = 0ULL;
+        return last_tok;
+    }
+
     int32_t prefill_sequence_locked(
         const int32_t* ids_ptr,
         int total,
@@ -5402,6 +5766,17 @@ private:
     ) {
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
+
+        // Track D3b (`A7-v2`): Auto-route to Row-Major Layer-Grouped Prefill (`layer_prefill`) ONLY when
+        // Cold-KV v2 is active at `cur_pos_ == 0` with `eff_kv_pages_ < prompt_pages <= total_hot_pages`!
+        if (should_use_layer_prefill(total)) {
+            return prefill_tokens_layer_grouped_locked(ids_ptr, total, sp, greedy, use_pen, compute_final_logits);
+        }
+        if (cur_pos_ == 0) {
+            last_layer_prefill_passes_    = 1;
+            last_layer_prefill_width_     = n_qsa_layers_;
+            last_layer_prefill_readbacks_ = 0ULL;
+        }
 
         int32_t last_tok = 0;
 
@@ -11477,11 +11852,17 @@ private:
     // Wave 2B Lever #4: Per-layer CUDA VMM Lazy KV Arenas (`OPTC_VMM_KV=1/0`)
     bool                        vmm_kv_enabled_ = true;
     bool                        defect_kv_      = false;
-    // Track D3b (`A7-v2`): Cold-KV DeepSelect v2 + StrideKV state
+    // Track D3b (`A7-v2`): Cold-KV DeepSelect v2 + StrideKV + Row-Major `layer_prefill` state
     bool                        cold_kv_enabled_    = false;
     bool                        cold_kv_prefetch_   = false;
     int                         cold_kv_hot_blocks_ = 4096;
+    int                         eff_kv_pages_       = 0;
     int                         kv_retrieve_stride_ = 1;
+    uint8_t*                    qsa_KV_k4v4_pool_   = nullptr;
+    float*                      qsa_KV_sc_pool_     = nullptr;
+    int                         last_layer_prefill_passes_    = 0;
+    int                         last_layer_prefill_width_     = 0;
+    uint64_t                    last_layer_prefill_readbacks_ = 0;
     std::unique_ptr<fn_launch::ColdKvV2Handle, decltype(&fn_launch::cold_kv_v2_destroy)>
                                 cold_kv_v2_{nullptr, &fn_launch::cold_kv_v2_destroy};
     std::unique_ptr<fn_launch::ColdKvV2Handle, decltype(&fn_launch::cold_kv_v2_destroy)>

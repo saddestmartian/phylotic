@@ -857,6 +857,16 @@ extern void cold_kv_v2_init_k4v4(
     int io_depth,
     int stride_s);
 extern void cold_kv_v2_reset(ColdKvV2Handle* h);
+extern void cold_kv_v2_reset_layer(ColdKvV2Handle* h, int qi, cudaStream_t stream);
+extern void cold_kv_v2_flush_linear_k4v4_to_uva(
+    const uint8_t* d_linear_kv,
+    const float* d_linear_sc,
+    uint8_t* d_host_kv_uva,
+    float* d_host_sc_uva,
+    int blk_beg,
+    int blk_end,
+    int Hkv,
+    cudaStream_t stream);
 extern cudaStream_t cold_kv_v2_io_stream(const ColdKvV2Handle* h) noexcept;
 extern int cold_kv_v2_hot_cap(const ColdKvV2Handle* h) noexcept;
 extern int cold_kv_v2_max_blocks(const ColdKvV2Handle* h) noexcept;
