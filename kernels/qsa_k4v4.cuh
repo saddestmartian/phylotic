@@ -4478,6 +4478,61 @@ __device__ __forceinline__ void quantize_store_k4v4_token(
     }
 }
 
+// Track D3b (A7-v2) Additive Helper: Quantize & store a single K4V4 token directly into
+// Host-RAM UVA `[max_blocks, Hkv, 1024 B]` + `[max_blocks, Hkv, 8 f32]` (and optionally mirror
+// into GPU Hot-LRU `[hot_pages, Hkv, 128, 1024 B]` if `d_blk_to_slot[logical_blk] >= 0`).
+template <int D>
+__device__ __forceinline__ void quantize_store_k4v4_token_uva(
+    float (&kf)[8],
+    float (&vf)[8],
+    int lane_d,        // 0..31 for D=256, 0..15 for D=128
+    uint8_t* __restrict__ d_host_kv_uva,
+    float* __restrict__ d_host_sc_uva,
+    int logical_blk,
+    int hkv,
+    int Hkv,
+    int tok_in_blk,
+    const int32_t* __restrict__ d_blk_to_slot = nullptr,
+    uint8_t* __restrict__ d_hot_kv = nullptr,
+    float* __restrict__ d_hot_sc = nullptr
+) {
+    constexpr int kWordsPerTok = D / 8; // 32 for D=256, 16 for D=128
+    constexpr int kBlkU32      = k4v4_blk_u32_stride<D>();
+
+    wht_dim_8<D>(kf, lane_d);
+    wht_dim_8<D>(vf, lane_d);
+
+    const float ksc     = compute_k4v4_scale_dim_8<D>(kf);
+    const float vsc     = compute_k4v4_scale_dim_8<D>(vf);
+    const uint32_t k_u4 = qsa_k4v4_detail::pack8_s4_interleaved(kf, 1.0f / ksc);
+    const uint32_t v_u4 = qsa_k4v4_detail::pack8_s4_interleaved(vf, 1.0f / vsc);
+
+    const size_t host_bidx = static_cast<size_t>(logical_blk) * Hkv + hkv;
+    uint32_t* host_u32     = reinterpret_cast<uint32_t*>(d_host_kv_uva) + host_bidx * kBlkU32;
+    host_u32[tok_in_blk * kWordsPerTok + lane_d]                    = k_u4;
+    host_u32[4 * kWordsPerTok + tok_in_blk * kWordsPerTok + lane_d] = v_u4;
+    if (lane_d == 0) {
+        d_host_sc_uva[host_bidx * 8 + tok_in_blk]     = ksc;
+        d_host_sc_uva[host_bidx * 8 + 4 + tok_in_blk] = vsc;
+    }
+
+    if (d_blk_to_slot != nullptr && d_hot_kv != nullptr && d_hot_sc != nullptr) {
+        const int32_t phys_slot = __ldg(d_blk_to_slot + logical_blk);
+        if (phys_slot >= 0) {
+            const int phys_page   = phys_slot >> 7;
+            const int blk_in_page = phys_slot & 127;
+            const size_t hot_bidx = (static_cast<size_t>(phys_page) * Hkv + hkv) * kBlocksPerPage + blk_in_page;
+            uint32_t* hot_u32     = reinterpret_cast<uint32_t*>(d_hot_kv) + hot_bidx * kBlkU32;
+            hot_u32[tok_in_blk * kWordsPerTok + lane_d]                    = k_u4;
+            hot_u32[4 * kWordsPerTok + tok_in_blk * kWordsPerTok + lane_d] = v_u4;
+            if (lane_d == 0) {
+                d_hot_sc[hot_bidx * 8 + tok_in_blk]     = ksc;
+                d_hot_sc[hot_bidx * 8 + 4 + tok_in_blk] = vsc;
+            }
+        }
+    }
+}
+
 // Native FP16x2 / BF16x2 packed Q helper (4 regs instead of 8 -> +33% occupancy & 4x fewer K-dot ops!)
 template <typename TailT>
 struct PackedTailQ4 {
@@ -5110,6 +5165,232 @@ inline void launch_qsa_k4v4_tail_write_kv(
     qsa_k4v4_flush_tail_page_if_needed_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
         tail.K_tail, tail.V_tail, tail.tail_page_ids, KV_pages_k4v4, KV_pages_sc,
         page_table, pos_ids, T, Hkv, tail.tail_pages);
+    qsa_k4v4_tail_scatter_kv_kernel<D, TailT, InT, 0><<<grid_tok, kThreads, 0, stream>>>(
+        K_in, V_in, tail.K_tail, tail.V_tail, tail.tail_page_ids,
+        pos_ids, T, Hkv, tail.tail_pages, kv_row_stride);
+}
+
+// Track D3b (A7-v2) Additive Cold-KV Rolling-Tail UVA Flush Kernels & Overload:
+// Flushes aged 512-tok tail pages (and bulk prefill history pages) directly to Host-RAM UVA
+// `[max_blocks, Hkv, 1024 B]` + `[max_blocks, Hkv, 8 f32]`, keeping GPU Hot-LRU 100% READ-ONLY!
+template <int D = 256, typename TailT = __half>
+__global__ void __launch_bounds__((D == 256) ? 256 : 128, 4)
+qsa_k4v4_flush_tail_page_if_needed_uva_kernel(
+    const TailT* __restrict__ K_tail,
+    const TailT* __restrict__ V_tail,
+    const int32_t* __restrict__ tail_page_ids,
+    uint8_t* __restrict__ d_host_kv_uva,
+    float* __restrict__ d_host_sc_uva,
+    const int32_t* __restrict__ pos_ids,
+    int T, int Hkv, int tail_pages,
+    const int32_t* __restrict__ d_blk_to_slot,
+    uint8_t* __restrict__ d_hot_kv,
+    float* __restrict__ d_hot_sc
+) {
+    static_assert(D == 128 || D == 256, "qsa_k4v4_flush_tail_page_if_needed_uva_kernel requires D == 128 or 256");
+    if (T <= 0 || tail_pages <= 0) return;
+
+    const int blk_pair = static_cast<int>(blockIdx.x);
+    const int hkv      = static_cast<int>(blockIdx.y);
+    if (blk_pair >= (kBlocksPerPage / 2) || hkv >= Hkv) return;
+
+    int max_pos = __ldg(pos_ids + (T - 1));
+    if (T > 1) {
+        const int p0 = __ldg(pos_ids);
+        if (p0 > max_pos) max_pos = p0;
+        for (int i = 1; i < T - 1; ++i) {
+            const int pi = __ldg(pos_ids + i);
+            if (pi > max_pos) max_pos = pi;
+        }
+    }
+    if (max_pos < 0) return;
+
+    const int new_lp    = max_pos >> 9;
+    const int ring_slot = detail::ring_slot_of(new_lp, tail_pages);
+    const int old_lp    = __ldg(tail_page_ids + ring_slot);
+    if (old_lp < 0 || old_lp >= new_lp) return;
+
+    constexpr int kLanesPerTok = D / 8;
+    const int tid        = threadIdx.x;
+    const int tok_in_cta = tid / kLanesPerTok; // 0..7
+    const int lane_d     = tid % kLanesPerTok; // 0..31 or 0..15
+    const int blk        = blk_pair * 2 + (tok_in_cta >> 2);
+    const int tok_in_blk = tok_in_cta & 3;
+    const int slot_tok   = blk_pair * 8 + tok_in_cta;
+    const int logical_blk = old_lp * kBlocksPerPage + blk;
+
+    const size_t tail_off =
+        (((static_cast<size_t>(ring_slot) * Hkv + hkv) * kPageTokens) + slot_tok) * D + lane_d * 8;
+    float kf[8], vf[8];
+    detail::load_vec8_f32(K_tail + tail_off, kf);
+    detail::load_vec8_f32(V_tail + tail_off, vf);
+
+    detail::quantize_store_k4v4_token_uva<D>(
+        kf, vf, lane_d, d_host_kv_uva, d_host_sc_uva, logical_blk, hkv, Hkv, tok_in_blk,
+        d_blk_to_slot, d_hot_kv, d_hot_sc);
+}
+
+template <int D = 256, typename TailT = __half>
+__global__ void __launch_bounds__((D == 256) ? 256 : 128, 4)
+qsa_k4v4_flush_aged_tail_slots_uva_kernel(
+    const TailT* __restrict__ K_tail,
+    const TailT* __restrict__ V_tail,
+    const int32_t* __restrict__ tail_page_ids,
+    uint8_t* __restrict__ d_host_kv_uva,
+    float* __restrict__ d_host_sc_uva,
+    const int32_t* __restrict__ pos_ids,
+    int T, int Hkv, int tail_pages,
+    const int32_t* __restrict__ d_blk_to_slot,
+    uint8_t* __restrict__ d_hot_kv,
+    float* __restrict__ d_hot_sc
+) {
+    static_assert(D == 128 || D == 256, "qsa_k4v4_flush_aged_tail_slots_uva_kernel requires D == 128 or 256");
+    if (T <= 0 || tail_pages <= 0) return;
+
+    const int blk_pair  = static_cast<int>(blockIdx.x);
+    const int hkv       = static_cast<int>(blockIdx.y);
+    const int ring_slot = static_cast<int>(blockIdx.z);
+    if (blk_pair >= (kBlocksPerPage / 2) || hkv >= Hkv || ring_slot >= tail_pages) return;
+
+    const int max_pos = max(__ldg(pos_ids), __ldg(pos_ids + (T - 1)));
+    if (max_pos < 0) return;
+    const int max_lp          = max_pos >> 9;
+    const int tail_start_page = max(0, max_lp - tail_pages + 1);
+    const int old_lp          = __ldg(tail_page_ids + ring_slot);
+    if (old_lp < 0 || old_lp >= tail_start_page) return;
+
+    constexpr int kLanesPerTok = D / 8;
+    const int tid         = threadIdx.x;
+    const int tok_in_cta  = tid / kLanesPerTok; // 0..7
+    const int lane_d      = tid % kLanesPerTok; // 0..31 or 0..15
+    const int blk         = blk_pair * 2 + (tok_in_cta >> 2);
+    const int tok_in_blk  = tok_in_cta & 3;
+    const int slot_tok    = blk_pair * 8 + tok_in_cta;
+    const int logical_blk = old_lp * kBlocksPerPage + blk;
+
+    const size_t tail_off =
+        (((static_cast<size_t>(ring_slot) * Hkv + hkv) * kPageTokens) + slot_tok) * D + lane_d * 8;
+    float kf[8], vf[8];
+    detail::load_vec8_f32(K_tail + tail_off, kf);
+    detail::load_vec8_f32(V_tail + tail_off, vf);
+
+    detail::quantize_store_k4v4_token_uva<D>(
+        kf, vf, lane_d, d_host_kv_uva, d_host_sc_uva, logical_blk, hkv, Hkv, tok_in_blk,
+        d_blk_to_slot, d_hot_kv, d_hot_sc);
+}
+
+template <int D = 256, typename TailT = __half, typename InT = __nv_bfloat16>
+__global__ void __launch_bounds__((D == 256) ? 128 : 64, 6)
+qsa_k4v4_tail_prefill_write_kv_uva_kernel(
+    const InT* __restrict__ K_in,
+    const InT* __restrict__ V_in,
+    TailT* __restrict__ K_tail,
+    TailT* __restrict__ V_tail,
+    int32_t* __restrict__ tail_page_ids,
+    uint8_t* __restrict__ d_host_kv_uva,
+    float* __restrict__ d_host_sc_uva,
+    const int32_t* __restrict__ pos_ids,
+    int T, int Hkv, int tail_pages,
+    int kv_row_stride,
+    const int32_t* __restrict__ d_blk_to_slot,
+    uint8_t* __restrict__ d_hot_kv,
+    float* __restrict__ d_hot_sc
+) {
+    static_assert(D == 128 || D == 256, "qsa_k4v4_tail_prefill_write_kv_uva_kernel requires D == 128 or 256");
+    constexpr int kLanesPerTok = D / 8;
+    const int tid        = threadIdx.x;
+    const int tok_in_cta = tid / kLanesPerTok; // 0..3
+    const int lane_d     = tid % kLanesPerTok; // 0..31 or 0..15
+    const int t          = static_cast<int>(blockIdx.x) * 4 + tok_in_cta;
+    const int hkv        = static_cast<int>(blockIdx.y);
+    if (t >= T || hkv >= Hkv) return;
+
+    const int pos = __ldg(pos_ids + t);
+    if (pos < 0) return;
+
+    const int max_pos         = max(__ldg(pos_ids), __ldg(pos_ids + (T - 1)));
+    const int max_lp          = max_pos >> 9;
+    const int tail_start_page = (tail_pages > 0) ? max(0, max_lp - tail_pages + 1) : (max_lp + 1);
+
+    const int lp         = pos >> 9;
+    const size_t stride  = (kv_row_stride > 0) ? static_cast<size_t>(kv_row_stride) : (static_cast<size_t>(Hkv) * D);
+    const size_t src_off = static_cast<size_t>(t) * stride + static_cast<size_t>(hkv) * D + lane_d * 8;
+
+    if (lp >= tail_start_page && tail_pages > 0) {
+        const int ring_slot = detail::ring_slot_of(lp, tail_pages);
+        const int slot_tok  = pos & 511;
+        const size_t tail_off =
+            (((static_cast<size_t>(ring_slot) * Hkv + hkv) * kPageTokens) + slot_tok) * D + lane_d * 8;
+        detail::copy_vec8(K_tail + tail_off, K_in + src_off);
+        detail::copy_vec8(V_tail + tail_off, V_in + src_off);
+        if (hkv == 0 && lane_d == 0) {
+            tail_page_ids[ring_slot] = lp;
+        }
+    } else {
+        float kf[8], vf[8];
+        detail::load_vec8_f32(K_in + src_off, kf);
+        detail::load_vec8_f32(V_in + src_off, vf);
+        const int logical_blk = pos >> 2;
+        const int tok_in_blk  = pos & 3;
+        detail::quantize_store_k4v4_token_uva<D>(
+            kf, vf, lane_d, d_host_kv_uva, d_host_sc_uva, logical_blk, hkv, Hkv, tok_in_blk,
+            d_blk_to_slot, d_hot_kv, d_hot_sc);
+    }
+}
+
+template <int D = 256, typename TailT = __half, typename InT = __nv_bfloat16>
+inline void launch_qsa_k4v4_tail_write_kv_uva(
+    const InT* K_in,
+    const InT* V_in,
+    const RollingTailView<TailT>& tail,
+    uint8_t* d_host_kv_uva,
+    float* d_host_sc_uva,
+    const int32_t* pos_ids,
+    int T, int Hkv,
+    cudaStream_t stream = nullptr,
+    int kv_row_stride = 0,
+    const int32_t* d_blk_to_slot = nullptr,
+    uint8_t* d_hot_kv = nullptr,
+    float* d_hot_sc = nullptr
+) {
+    if (T <= 0 || Hkv <= 0) return;
+    constexpr int kThreads = (D == 256) ? 128 : 64;
+    const dim3 grid_tok((T + 3) / 4, Hkv);
+
+    if (tail.tail_pages <= 0) {
+        qsa_k4v4_tail_prefill_write_kv_uva_kernel<D, TailT, InT><<<grid_tok, kThreads, 0, stream>>>(
+            K_in, V_in, nullptr, nullptr, nullptr, d_host_kv_uva, d_host_sc_uva,
+            pos_ids, T, Hkv, 0, kv_row_stride, d_blk_to_slot, d_hot_kv, d_hot_sc);
+        return;
+    }
+
+    constexpr int kFlushThreads = (D == 256) ? 256 : 128;
+    if (T > kPageTokens) {
+        qsa_k4v4_flush_aged_tail_slots_uva_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv, tail.tail_pages), kFlushThreads, 0, stream>>>(
+            tail.K_tail, tail.V_tail, tail.tail_page_ids, d_host_kv_uva, d_host_sc_uva,
+            pos_ids, T, Hkv, tail.tail_pages, d_blk_to_slot, d_hot_kv, d_hot_sc);
+        qsa_k4v4_tail_prefill_write_kv_uva_kernel<D, TailT, InT><<<grid_tok, kThreads, 0, stream>>>(
+            K_in, V_in, tail.K_tail, tail.V_tail, tail.tail_page_ids, d_host_kv_uva, d_host_sc_uva,
+            pos_ids, T, Hkv, tail.tail_pages, kv_row_stride, d_blk_to_slot, d_hot_kv, d_hot_sc);
+        return;
+    }
+
+    if (tail.tail_pages == 1 && T > 1) {
+        qsa_k4v4_tail_scatter_kv_kernel<D, TailT, InT, 1><<<grid_tok, kThreads, 0, stream>>>(
+            K_in, V_in, tail.K_tail, tail.V_tail, tail.tail_page_ids,
+            pos_ids, T, Hkv, tail.tail_pages, kv_row_stride);
+        qsa_k4v4_flush_tail_page_if_needed_uva_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
+            tail.K_tail, tail.V_tail, tail.tail_page_ids, d_host_kv_uva, d_host_sc_uva,
+            pos_ids, T, Hkv, tail.tail_pages, d_blk_to_slot, d_hot_kv, d_hot_sc);
+        qsa_k4v4_tail_scatter_kv_kernel<D, TailT, InT, 2><<<grid_tok, kThreads, 0, stream>>>(
+            K_in, V_in, tail.K_tail, tail.V_tail, tail.tail_page_ids,
+            pos_ids, T, Hkv, tail.tail_pages, kv_row_stride);
+        return;
+    }
+
+    qsa_k4v4_flush_tail_page_if_needed_uva_kernel<D, TailT><<<dim3(kBlocksPerPage / 2, Hkv), kFlushThreads, 0, stream>>>(
+        tail.K_tail, tail.V_tail, tail.tail_page_ids, d_host_kv_uva, d_host_sc_uva,
+        pos_ids, T, Hkv, tail.tail_pages, d_blk_to_slot, d_hot_kv, d_hot_sc);
     qsa_k4v4_tail_scatter_kv_kernel<D, TailT, InT, 0><<<grid_tok, kThreads, 0, stream>>>(
         K_in, V_in, tail.K_tail, tail.V_tail, tail.tail_page_ids,
         pos_ids, T, Hkv, tail.tail_pages, kv_row_stride);

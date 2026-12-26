@@ -25,7 +25,7 @@ inline constexpr int   kWhileRingCap        = 256;
 inline constexpr int   kSpecWhileMaxRnd     = 64;
 inline constexpr int   kSpecMaxB            = 16;
 inline constexpr int   kMaxEos              = 8;
-inline constexpr int   kMaxIdxIfHandles     = 16;
+inline constexpr int   kMaxIdxIfHandles     = 32;
 inline constexpr int   kDFlash2MaxBlockSize = 32;
 inline constexpr int   kDFlash2MaxLayers    = 8;
 
@@ -155,6 +155,9 @@ struct QsaTreeLayerDescPod {
     const __nv_bfloat16* K_tree_spec   = nullptr;
     const __nv_bfloat16* V_tree_spec   = nullptr;
     const float*         idx_raw_tree  = nullptr;
+    uint8_t*             d_host_kv_uva = nullptr;
+    float*               d_host_sc_uva = nullptr;
+    const int32_t*       d_blk_to_slot = nullptr;
 };
 
 // Mirrors of `optc::kernels::qsa_k4v4::RollingTailView<__half>` / `RollingTailConstView<__half>`
@@ -625,23 +628,32 @@ extern cudaError_t qsa_tree_decode_plan(
     const __half* K_tail, const __half* V_tail, const int32_t* tail_page_ids, int tail_pages,
     const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
     const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
-    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream,
+    const int32_t* blk_phys_slots = nullptr);
 
 extern void qsa_k4v4_tail_write_kv(
     const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
     uint8_t* KV_pages_k4v4, float* KV_pages_sc, const int32_t* page_table,
     const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream);
 
+extern void qsa_k4v4_tail_write_kv_uva(
+    const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
+    uint8_t* d_host_kv_uva, float* d_host_sc_uva,
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream,
+    const int32_t* d_blk_to_slot = nullptr, uint8_t* d_hot_kv = nullptr, float* d_hot_sc = nullptr);
+
 extern void qsa_k4v4_tail_sparse_prefill_tc(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
-    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream);
+    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream,
+    const int32_t* blk_phys_slots = nullptr);
 
 extern void qsa_k4v4_tail_prefill_tc(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
-    const __nv_bfloat16* gate, __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream);
+    const __nv_bfloat16* gate, __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream,
+    const int32_t* blk_phys_slots = nullptr);
 
 extern void qsa_k4v4_tail_prefill(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
@@ -653,13 +665,15 @@ extern void qsa_k4v4_tail_decode(
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
     float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
-    int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+    int T, int Hq, int Hkv, int splits, cudaStream_t stream,
+    const int32_t* blk_phys_slots = nullptr);
 
 extern void qsa_k4v4_tail_sparse_prefill_generic(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_blks, const __nv_bfloat16* gate, __nv_bfloat16* Y,
-    int T, int Hq, int Hkv, float scale, cudaStream_t stream);
+    int T, int Hq, int Hkv, float scale, cudaStream_t stream,
+    const int32_t* blk_phys_slots = nullptr);
 
 extern cudaError_t qsa_compact_tree_all_layers(
     const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,
@@ -697,7 +711,8 @@ extern void set_verify_pos(
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 extern void set_idx_cond_handles(
-    const int32_t* d_pos_ids, int T, int idx_budget, IdxCondHandleArray handles, cudaStream_t stream);
+    const int32_t* d_pos_ids, int T, int idx_budget, IdxCondHandleArray handles, cudaStream_t stream,
+    int stride_s = 1, const int32_t* d_step_idx = nullptr);
 
 extern void while_init(
     WhileControlDevice* d_ctrl, SampleParamsDevice* d_sp,
@@ -808,5 +823,131 @@ extern void ple_store_compute_euclid_row_ids(
 extern void ple_store_fetch_row_ids_async_h2d(
     PleStoreHandle* h, const uint64_t* row_ids, int n_rows,
     uint16_t* d_dst_u16, cudaStream_t stream);
+
+// ============================================================================
+// Group D: Track D3b (`A7-v2`) DeepSelect v2 + StrideKV Bridge (`flash_next_ops_kernels.cu`)
+// ============================================================================
+struct ColdKvV2Handle;
+extern ColdKvV2Handle* cold_kv_v2_create();
+extern void cold_kv_v2_destroy(ColdKvV2Handle* h) noexcept;
+extern void cold_kv_v2_init_k4v4(
+    ColdKvV2Handle* h,
+    int n_sparse_layers,
+    int Hkv,
+    int total_logical_blocks,
+    int hot_blocks_per_layer,
+    int max_bs,
+    int max_topk,
+    int io_depth,
+    int stride_s);
+extern void cold_kv_v2_reset(ColdKvV2Handle* h);
+extern cudaStream_t cold_kv_v2_io_stream(const ColdKvV2Handle* h) noexcept;
+extern int cold_kv_v2_hot_cap(const ColdKvV2Handle* h) noexcept;
+extern int cold_kv_v2_max_blocks(const ColdKvV2Handle* h) noexcept;
+extern uint8_t* cold_kv_v2_host_kv_ptr(const ColdKvV2Handle* h, int qi) noexcept;
+extern float*   cold_kv_v2_host_sc_ptr(const ColdKvV2Handle* h, int qi) noexcept;
+extern uint8_t* cold_kv_v2_d_host_kv_uva(const ColdKvV2Handle* h, int qi) noexcept;
+extern float*   cold_kv_v2_d_host_sc_uva(const ColdKvV2Handle* h, int qi) noexcept;
+extern int32_t* cold_kv_v2_d_blk_to_slot(const ColdKvV2Handle* h, int qi) noexcept;
+extern int32_t* cold_kv_v2_d_sparse_hot_slots(const ColdKvV2Handle* h) noexcept;
+extern int32_t* cold_kv_v2_d_prev_hot_slots(const ColdKvV2Handle* h, int qi) noexcept;
+extern float*   cold_kv_v2_d_price(const ColdKvV2Handle* h) noexcept;
+extern int32_t* cold_kv_v2_d_xfer_counts(const ColdKvV2Handle* h) noexcept;
+
+// L-3 early Q (lerp_prev=true, k_raw_ring=nullptr) & Layer-L true Q (save_prev=true, k_raw_ring!=nullptr)
+extern void indexer_q_norm_rope_lerp_quant(
+    const __half* qk_raw, const float* q_norm, const int32_t* pos_ids,
+    int32_t* q_i8x4, float* q_sc, float* k_raw_ring,
+    __half* d_q_prev, int32_t* d_q_prev_valid,
+    int T, float rope_theta, float eps, int raw_ring_mask,
+    bool fold_scale, bool lerp_prev, bool save_prev, cudaStream_t stream);
+
+// L-3 full index scan masking out tail-resident pages to -INFINITY (0 PCIe wasted on FP16 tail!)
+extern void idx_score_dev_pos_mask_tail(
+    const int32_t* q_i8x4, const float* q_sc, const int32_t* k_blk_i8x4, const float* k_blk_sc,
+    const int32_t* pos_ids, const int32_t* tail_page_ids, int tail_pages,
+    float* scores_out, int32_t* d_row_lens_out,
+    int T, int score_stride, int idx_gx, const int32_t* d_prefix_len, cudaStream_t stream);
+
+extern void deepselect_v2_residency_bonus(
+    ColdKvV2Handle* h, int qi,
+    float* d_logits, const int32_t* d_row_lens,
+    int T, int n_cols, int score_stride, float base_scale, cudaStream_t stream);
+
+extern void deepselect_v2_zero_xfer_counts(ColdKvV2Handle* h, cudaStream_t stream);
+
+extern void deepselect_v2_prefetch_plan_solo(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_selected_ids, const int32_t* d_pos_ids, const int32_t* d_prefix_len,
+    int32_t* d_row_valid_k_scratch, int tail_pages,
+    int T, int sblk_stride,
+    int stride_s, const int32_t* d_step_idx,
+    bool record_reqs_ready_ev, cudaStream_t st_prod);
+
+extern void deepselect_v2_record_reqs_ready(ColdKvV2Handle* h, int qi, cudaStream_t st_prod);
+
+extern void deepselect_v2_io_async(
+    ColdKvV2Handle* h, int qi, uint8_t* d_hot_kv, float* d_hot_sc);
+
+extern void deepselect_v2_wait_io(
+    ColdKvV2Handle* h, int qi, cudaStream_t st_cons);
+
+// Layer-L cold-skipping score_resident_i8 + FP16 tail-block scoring (runs concurrently with st_io_!)
+extern void deepselect_v2_score_resident_and_tail(
+    ColdKvV2Handle* h, int qi,
+    const int32_t* q_i8x4, const float* q_sc,
+    const int32_t* k_blk_i8x4, const float* k_blk_sc,
+    const int32_t* pos_ids, const int32_t* d_prefix_len,
+    const int32_t* tail_page_ids, int tail_pages,
+    float* scores_out, int32_t* d_row_lens_scratch,
+    int T, int n_cols, int score_stride, cudaStream_t stream);
+
+extern void deepselect_v2_lookup_resident_slots_solo(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_selected_ids, const int32_t* d_pos_ids, const int32_t* d_prefix_len,
+    int32_t* d_row_valid_k_scratch, int tail_pages,
+    int32_t* d_hot_slots_out, int T, int sblk_stride,
+    int stride_s, const int32_t* d_step_idx, cudaStream_t stream);
+
+// Device-conditional dense history resolver for the 1025..2051 transition window (0-work no-op outside!)
+extern void deepselect_v2_ensure_dense_history(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_pos_ids, const int32_t* d_prefix_len,
+    int32_t* d_dense_ids_scratch, int32_t* d_dense_valid_k_scratch,
+    int32_t* d_hot_slots_out, int T, int tail_pages, int idx_budget, cudaStream_t stream);
+
+// Synchronous resolve helper for bulk prefill chunks (T > 64 or dense prefill <= 2051)
+extern void deepselect_v2_resolve_sync(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_selected_ids, const int32_t* d_row_valid_k,
+    int32_t* d_hot_slots_out, int bs, int topk, cudaStream_t stream);
+
+// Multi-request batch DeepSelect v2 helpers (shared pool via global block IDs, d_req_bases=nullptr)
+extern void deepselect_v2_prefetch_plan_batch(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_global_blks, const int32_t* d_row_valid_k,
+    int32_t* d_hot_slots_out, int bs, int topk,
+    int stride_s, const int32_t* d_step_idx,
+    bool record_reqs_ready_ev, cudaStream_t st_prod);
+
+extern void deepselect_v2_lookup_resident_slots_batch(
+    ColdKvV2Handle* h, int qi,
+    uint8_t* d_hot_kv, float* d_hot_sc,
+    const int32_t* d_global_blks, const int32_t* d_row_valid_k,
+    int32_t* d_hot_slots_out, int bs, int topk,
+    int stride_s, const int32_t* d_step_idx, cudaStream_t stream);
+
+extern void deepselect_v2_advance_step(int32_t* d_step_idx, cudaStream_t stream, int32_t delta = 1);
+
+extern void stride_patch_tail_blk(
+    const int32_t* d_pos_ids, const int32_t* d_prefix_len,
+    int32_t* d_sparse_blks, int32_t* d_hot_slots,
+    int T, int sblk_stride, int topk_blk,
+    int stride_s, const int32_t* d_step_idx, cudaStream_t stream);
 
 } // namespace optc::fn_launch

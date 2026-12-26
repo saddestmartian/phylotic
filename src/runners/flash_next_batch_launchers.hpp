@@ -728,4 +728,147 @@ extern void launch_fn_dflash2_batch_extract_draft_tokens(
     const int32_t* vocab_ids = nullptr,
     cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Group F — Track D3b (`A7-v2`) Batched Cold-KV + DeepSelect v2 + StrideKV (`c=2..64`)
+// ============================================================================
+
+struct FlashNextBatchColdKvDesc {
+    uint8_t*       d_hot_kv      = nullptr; // [hot_pages, Hkv, 128, 1024 B] VRAM Hot-LRU
+    float*         d_hot_sc      = nullptr; // [hot_pages, Hkv, 128, 8 f32]  VRAM Hot-LRU scales
+    uint8_t*       d_host_kv_uva = nullptr; // [max_blocks, Hkv, 1024 B]     Host-RAM UVA
+    float*         d_host_sc_uva = nullptr; // [max_blocks, Hkv, 8 f32]      Host-RAM UVA scales
+    const int32_t* d_blk_to_slot = nullptr; // [max_blocks]                  DeepSelect v2 directory
+    int32_t        hot_cap       = 0;
+    int32_t        max_blocks    = 0;
+    int32_t        Hkv           = 2;
+};
+static_assert(std::is_standard_layout_v<FlashNextBatchColdKvDesc>);
+
+// F1. QSA Norm+RoPE + Cold-KV K4V4 Scatter directly into Host-RAM UVA at `global_blk = phys_page*128 + blk_in_page`
+//     (mirror-writes to GPU Hot-LRU if `d_blk_to_slot[global_blk] >= 0` -> 100% Read-Only Hot-LRU, 0 dirty evictions!)
+extern void launch_fn_batch_qsa_norm_rope_scatter_k4v4_cold(
+    const __half*                   qg_raw,
+    const __half*                   k_raw,
+    const __half*                   v_raw,
+    __nv_bfloat16*                  Q_out,
+    __nv_bfloat16*                  gate_out,
+    const float*                    q_norm_w,
+    const float*                    k_norm_w,
+    const FlashNextBatchQsaKvDesc&  kv_desc,
+    const FlashNextBatchColdKvDesc& cold_desc,
+    const int32_t*                  d_row_to_slot,
+    const int32_t*                  d_row_pos,
+    int n_rows, int Hq, int Hkv,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr);
+
+// F2. Batched Indexer Q Norm+RoPE with L-3 `0.5` rotated-Q lerp (`lerp_prev=true`) OR Layer-L true-Q save (`save_prev=true`)
+extern void launch_fn_batch_qsa_idx_q_norm_rope_lerp(
+    const __half*  qk_raw,
+    const float*   q_norm_w,
+    const int32_t* d_row_to_slot,
+    const int32_t* d_row_pos,
+    int32_t*       Q_i8x4,
+    float*         Q_sc,
+    __half*        d_q_prev_slots,       // [max_slots, H_idx, D_idx] FP16
+    int32_t*       d_q_prev_valid_slots, // [max_slots] int32
+    int n_rows, int H_idx, int D_idx,
+    float rope_theta, float eps,
+    bool lerp_prev, bool save_prev,
+    cudaStream_t stream = nullptr);
+
+// F3. Batched L-3 Adaptive Residency Bonus over FP16 paged scores (`sub[2..3]` in VRAM, `d_blk_to_slot` global check!)
+extern void launch_fn_batch_qsa_idx_add_residency_paged(
+    __half*                        d_scores_fp16,
+    const FlashNextBatchQsaKvDesc& kv_desc,
+    const int32_t*                 d_blk_to_slot,
+    const float*                   d_price,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_row_to_slot,
+    const int32_t*                 d_row_pos,
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget, float base_scale,
+    cudaStream_t stream = nullptr);
+
+// F4. Map per-row logical block IDs `[n_rows, sblk_stride]` -> global UVA block IDs `phys_page*128 + blk_in_page`
+//     (and populate `d_row_valid_k[r]`) so DeepSelectV2 shares 1 Hot-LRU + CoW deduplication across all batch slots!
+extern void launch_fn_batch_qsa_idx_map_to_global_blks(
+    const int32_t*                 d_sparse_blocks, // [n_rows, sblk_stride]
+    const FlashNextBatchQsaKvDesc& kv_desc,
+    const int32_t*                 d_row_to_slot,
+    const int32_t*                 d_row_pos,
+    int32_t*                       d_global_blks,   // [n_rows, sblk_stride]
+    int32_t*                       d_row_valid_k,   // [n_rows]
+    int n_rows, int sblk_stride, int B_budget, int max_blocks,
+    cudaStream_t stream = nullptr);
+
+// F5. Layer-L Cold-Skipping Resident Paged Scorer (checks `d_blk_to_slot[global_blk] >= 0` BEFORE loading `sub[2..3]`,
+//     always scores self-block `pos >> 2`, writes `-INF` for cold entries, 0 B spills!)
+extern void launch_fn_batch_qsa_idx_score_resident_paged(
+    const int32_t*                 Q_i8x4,
+    const float*                   Q_sc,
+    const FlashNextBatchQsaKvDesc& kv_desc,
+    const int32_t*                 d_blk_to_slot,
+    int                            qsa_layer_idx,
+    const int32_t*                 d_row_to_slot,
+    const int32_t*                 d_row_pos,
+    __half*                        d_scores_fp16,
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget, int H_idx, int D_idx,
+    int stride_s, const int32_t* d_step_idx,
+    cudaStream_t stream = nullptr);
+
+// F6. Batched Cold-KV QSA K4V4 Decode / Varlen Prefill Attention (reads GPU Hot-LRU via `d_hot_slots` or
+//     `d_blk_to_slot[global_blk]`, with automatic Host-RAM UVA fallback for freshly written self-blocks!)
+extern void launch_fn_batch_qsa_k4v4_decode_cold(
+    const __nv_bfloat16*            Q,
+    const __nv_bfloat16*            gate,
+    const __half*                   qg_raw_interleaved,
+    const FlashNextBatchQsaKvDesc&  kv_desc,
+    const FlashNextBatchColdKvDesc& cold_desc,
+    const int32_t*                  d_row_to_slot,
+    const int32_t*                  d_row_pos,
+    const int32_t*                  d_sparse_blocks,   // optional [n_rows, idx_budget_blocks + 1]
+    const int32_t*                  d_sparse_hot_slots,// optional [n_rows, idx_budget_blocks + 1]
+    int                             idx_budget_blocks,
+    void*                           split_scratch,
+    size_t                          split_scratch_bytes,
+    int                             max_splits,
+    __nv_bfloat16*                  Y,
+    int n_rows, int Hq, int Hkv,
+    cudaStream_t stream = nullptr);
+
+// F7. Batched StrideKV commit/patch: on even steps saves `d_cur_sparse_blks -> d_prev_sparse_blks`;
+//     on odd steps keeps `d_prev_sparse_blks` and patches slot `B_budget` with current `pos >> 2`!
+extern void launch_fn_batch_stride_patch_tail_blk(
+    const FlashNextBatchQsaKvDesc& kv_desc,
+    const int32_t*                 d_blk_to_slot,
+    const int32_t*                 d_row_to_slot,
+    const int32_t*                 d_row_pos,
+    const int32_t*                 d_cur_sparse_blks,  // optional [n_rows, B_budget + 1]
+    int32_t*                       d_prev_sparse_blks, // [n_rows, B_budget + 1]
+    int32_t*                       d_prev_hot_slots,   // optional [n_rows, B_budget + 1]
+    int n_rows, int B_budget, int max_blocks,
+    int stride_s, const int32_t* d_step_idx,
+    cudaStream_t stream = nullptr);
+
+// F8. Solo -> Batch Cold-KV Slot[0] Migration (copies solo UVA K4V4 + quantizes live FP16 K_tail/V_tail -> batch UVA,
+//     plus copies Indexer K blocks into paged `sub[2..3]` and 3-row partial `slab.idx_k_raw`!)
+extern void launch_fn_migrate_solo_qsa_kv_to_paged_cold(
+    const FlashNextSoloQsaLayerSrc*    d_solo_layers,
+    uint8_t* const*                    d_solo_uva_kv_ptrs,
+    float* const*                      d_solo_uva_sc_ptrs,
+    uint8_t* const*                    d_batch_uva_kv_ptrs,
+    float* const*                      d_batch_uva_sc_ptrs,
+    const FlashNextBatchQsaKvDesc&     kv_desc,
+    const FlashNextBatchStateSlabDesc& slab,
+    int32_t                            slot_id,
+    int32_t                            committed_pos,
+    int32_t                            Hkv,
+    int32_t                            idx_head_dim,
+    int32_t                            idx_raw_ring_mask,
+    int32_t                            k4v4_tail_pages,
+    cudaStream_t                       stream = nullptr);
+
 } // namespace optc::fn_batch

@@ -734,6 +734,11 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/flash_next_batch_kernels.cu
             src/runners/flash_next_ops_kernels.cu
         )
+        phylotic_add_cuda_test(test_track_d_flash_next_deepselect tests/test_track_d_flash_next_deepselect.cu inner flash_next)
+        target_sources(test_track_d_flash_next_deepselect PRIVATE
+            src/runners/flash_next_ops_kernels.cu
+            src/runners/flash_next_batch_kernels.cu
+        )
     endif()
 
     if(_scope_core)

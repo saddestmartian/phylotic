@@ -116,6 +116,10 @@ struct QsaTreeLayerDesc {
     const __nv_bfloat16* K_tree_spec   = nullptr; // [B_max, Hkv, 256]
     const __nv_bfloat16* V_tree_spec   = nullptr; // [B_max, Hkv, 256]
     const float*         idx_raw_tree  = nullptr; // [B_max, 128]
+    // Track D3b (A7-v2): Optional Host-RAM UVA Cold-KV flush targets (nullptr = VRAM path)
+    uint8_t*             d_host_kv_uva = nullptr; // [max_blocks, Hkv, 1024 B]
+    float*               d_host_sc_uva = nullptr; // [max_blocks, Hkv, 8]
+    const int32_t*       d_blk_to_slot = nullptr; // [max_blocks]
 };
 
 // Weight view for GatedResidual HC projections (supports INT8_ROW fast path AND exact FP16/BF16).
@@ -7132,6 +7136,45 @@ __device__ __forceinline__ void qsa_quantize_store_k4v4_d256(
     }
 }
 
+__device__ __forceinline__ void qsa_quantize_store_k4v4_d256_uva(
+    float (&kf)[8], float (&vf)[8], int lane,
+    uint8_t* __restrict__ d_host_kv_uva, float* __restrict__ d_host_sc_uva,
+    int logical_blk, int hkv, int Hkv, int tok_in_blk,
+    const int32_t* __restrict__ d_blk_to_slot = nullptr,
+    uint8_t* __restrict__ d_hot_kv = nullptr,
+    float* __restrict__ d_hot_sc = nullptr
+) {
+    qsa_wht256_warp8(kf, lane);
+    qsa_wht256_warp8(vf, lane);
+    const float ksc = qsa_k4v4_scale_warp8(kf);
+    const float vsc = qsa_k4v4_scale_warp8(vf);
+    const uint32_t k_u4 = qsa_pack8_s4_interleaved(kf, 1.0f / ksc);
+    const uint32_t v_u4 = qsa_pack8_s4_interleaved(vf, 1.0f / vsc);
+    const size_t host_bidx = static_cast<size_t>(logical_blk) * Hkv + hkv;
+    uint32_t* host_u32 = reinterpret_cast<uint32_t*>(d_host_kv_uva) + host_bidx * 256ULL;
+    host_u32[tok_in_blk * 32 + lane]       = k_u4;
+    host_u32[128 + tok_in_blk * 32 + lane] = v_u4;
+    if (lane == 0) {
+        d_host_sc_uva[host_bidx * 8 + tok_in_blk]     = ksc;
+        d_host_sc_uva[host_bidx * 8 + 4 + tok_in_blk] = vsc;
+    }
+    if (d_blk_to_slot != nullptr && d_hot_kv != nullptr && d_hot_sc != nullptr) {
+        const int32_t phys_slot = __ldg(d_blk_to_slot + logical_blk);
+        if (phys_slot >= 0) {
+            const int phys_page   = phys_slot >> 7;
+            const int blk_in_page = phys_slot & 127;
+            const size_t hot_bidx = (static_cast<size_t>(phys_page) * Hkv + hkv) * kQsaBlocksPerPage + blk_in_page;
+            uint32_t* hot_u32 = reinterpret_cast<uint32_t*>(d_hot_kv) + hot_bidx * 256ULL;
+            hot_u32[tok_in_blk * 32 + lane]       = k_u4;
+            hot_u32[128 + tok_in_blk * 32 + lane] = v_u4;
+            if (lane == 0) {
+                d_hot_sc[hot_bidx * 8 + tok_in_blk]     = ksc;
+                d_hot_sc[hot_bidx * 8 + 4 + tok_in_blk] = vsc;
+            }
+        }
+    }
+}
+
 __device__ __forceinline__ void qsa_prepare_q_k4v4_d256(
     const __nv_bfloat16* __restrict__ q_ptr, int lane, float scale_log2e,
     int32_t& q8_a, int32_t& q8_b, int32_t& q_bias, float& q_sc_scaled2
@@ -7427,6 +7470,24 @@ void qsa_compact_tree_all_layers_kernel(
     const QsaTreeLayerDesc L = layers[q];
 
     auto flush_tail_slot = [&](int ring_slot, int old_lp) {
+        if (L.d_host_kv_uva != nullptr && L.d_host_sc_uva != nullptr) {
+            const int total_tok = kQsaPageTokens * Hkv; // 512 * 2 = 1024
+            for (int idx = warp; idx < total_tok; idx += 8) {
+                const int hkv         = idx / kQsaPageTokens;
+                const int slot_tok    = idx - hkv * kQsaPageTokens;
+                const int blk_in_pg   = slot_tok >> 2;
+                const int tok_in_blk  = slot_tok & 3;
+                const int logical_blk = old_lp * kQsaBlocksPerPage + blk_in_pg;
+                const size_t t_off = (((static_cast<size_t>(ring_slot) * Hkv + hkv) * kQsaPageTokens) + slot_tok) * 256ULL + lane * 8;
+                float kf[8], vf[8];
+                load8_f32(L.K_tail + t_off, kf);
+                load8_f32(L.V_tail + t_off, vf);
+                qsa_quantize_store_k4v4_d256_uva(
+                    kf, vf, lane, L.d_host_kv_uva, L.d_host_sc_uva, logical_blk, hkv, Hkv, tok_in_blk,
+                    L.d_blk_to_slot, L.KV_pages_k4v4, L.KV_pages_sc);
+            }
+            return;
+        }
         const int dst_phys = __ldg(page_table + old_lp);
         if (dst_phys < 0 || L.KV_pages_k4v4 == nullptr) return;
         const int total_tok = kQsaPageTokens * Hkv; // 512 * 2 = 1024
@@ -7495,6 +7556,21 @@ void qsa_compact_tree_all_layers_kernel(
                     __syncthreads();
                 }
                 scatter_tail_range(0, max_lp);
+            }
+        } else if (L.d_host_kv_uva != nullptr && L.d_host_sc_uva != nullptr) {
+            const int total_pairs = nc * Hkv;
+            for (int idx = warp; idx < total_pairs; idx += 8) {
+                const int k   = idx / Hkv;
+                const int hkv = idx - k * Hkv;
+                const int pos = P + k;
+                const int u   = sh_win[k];
+                const size_t src_off = (static_cast<size_t>(u) * Hkv + hkv) * 256ULL + lane * 8;
+                float kf[8], vf[8];
+                load8_f32(L.K_tree_spec + src_off, kf);
+                load8_f32(L.V_tree_spec + src_off, vf);
+                qsa_quantize_store_k4v4_d256_uva(
+                    kf, vf, lane, L.d_host_kv_uva, L.d_host_sc_uva, pos >> 2, hkv, Hkv, pos & 3,
+                    L.d_blk_to_slot, L.KV_pages_k4v4, L.KV_pages_sc);
             }
         } else if (L.KV_pages_k4v4 != nullptr) {
             const int total_pairs = nc * Hkv;
@@ -7619,7 +7695,8 @@ void qsa_tree_decode_split_kernel(
     float*               __restrict__ part_m,         // [T_cap, Hq, S_splits]
     float*               __restrict__ part_l,         // [T_cap, Hq, S_splits]
     float*               __restrict__ part_o,         // [T_cap, Hq, S_splits, 256] (in H256 space)
-    int T_cap, int Hq, int Hkv, float scale, int S_splits
+    int T_cap, int Hq, int Hkv, float scale, int S_splits,
+    const int32_t*       __restrict__ blk_phys_slots = nullptr
 ) {
     constexpr float kLog2e = 1.44269504088896340736f;
     constexpr float kLn2   = 0.69314718055994530942f;
@@ -7715,9 +7792,10 @@ void qsa_tree_decode_split_kernel(
                     float q_sc_scaled2;
                     qsa_prepare_q_k4v4_d256(q_ptr, lane, scale_log2e, q8_a, q8_b, q_bias, q_sc_scaled2);
                     for (int blk_id = h_beg; blk_id < h_end; ++blk_id) {
-                        const int page_id = __ldg(page_table + (blk_id >> 7));
+                        const int phys_blk = (blk_phys_slots != nullptr) ? __ldg(blk_phys_slots + blk_id) : blk_id;
+                        const int page_id  = (blk_phys_slots != nullptr) ? (phys_blk >> 7) : __ldg(page_table + (blk_id >> 7));
                         qsa_k4v4_block_step_d256(
-                            KV_pages_k4v4, KV_pages_sc, page_id, blk_id & 127, hkv, Hkv,
+                            KV_pages_k4v4, KV_pages_sc, page_id, phys_blk & 127, hkv, Hkv,
                             blk_id << 2, past_len, lane, q8_a, q8_b, q_bias, q_sc_scaled2, o_h256, m_h, l_h);
                     }
                 }
@@ -7807,9 +7885,12 @@ void qsa_tree_decode_split_kernel(
                             const int lp = blk_id >> 7;
                             if (qsa_sel_tail_pid(qsa_ring_slot(lp, tp_cnt), tp0, tp1, tp2, tp3) == lp) continue;
                         }
-                        const int page_id = __ldg(page_table + (blk_id >> 7));
+                        const int phys_blk = (blk_phys_slots != nullptr)
+                            ? __ldg(blk_phys_slots + static_cast<size_t>(u) * n_sparse_blocks + bi)
+                            : blk_id;
+                        const int page_id = (blk_phys_slots != nullptr) ? (phys_blk >> 7) : __ldg(page_table + (blk_id >> 7));
                         qsa_k4v4_block_step_d256(
-                            KV_pages_k4v4, KV_pages_sc, page_id, blk_id & 127, hkv, Hkv,
+                            KV_pages_k4v4, KV_pages_sc, page_id, phys_blk & 127, hkv, Hkv,
                             blk_id << 2, past_len, lane, q8_a, q8_b, q_bias, q_sc_scaled2, o_h256, m_h, l_h);
                     }
                 }
@@ -10133,7 +10214,8 @@ inline cudaError_t flash_next_qsa_tree_decode_adaptive(
     int                  Hkv              = kQsaKvHeads,
     int                  S_splits         = 32,
     const int32_t*       d_tree_size      = nullptr,
-    cudaStream_t         stream           = nullptr
+    cudaStream_t         stream           = nullptr,
+    const int32_t*       blk_phys_slots   = nullptr
 ) {
     if (T_cap <= 0 || Hq <= 0 || Hkv <= 0) return cudaSuccess;
     if (S_splits < 1) S_splits = 1;
@@ -10158,7 +10240,7 @@ inline cudaError_t flash_next_qsa_tree_decode_adaptive(
             Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
             K_tail, V_tail, tail_page_ids, tail_pages, page_table,
             d_anchor_pos, d_ancestor_mask, d_tree_size, sparse_blocks, n_sparse_blocks,
-            part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits);
+            part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots);
         if (err != cudaSuccess) return err;
 
         return detail::launch_pdl(
@@ -10174,7 +10256,7 @@ inline cudaError_t flash_next_qsa_tree_decode_adaptive(
         Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
         K_tail, V_tail, tail_page_ids, tail_pages, page_table,
         d_anchor_pos, d_ancestor_mask, d_tree_size, sparse_blocks, n_sparse_blocks,
-        part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits);
+        part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots);
     if (err != cudaSuccess) return err;
 
     return detail::launch_pdl(
@@ -10207,7 +10289,8 @@ inline cudaError_t flash_next_qsa_tree_decode_plan(
     int                  Hq               = kQsaQHeads,
     int                  Hkv              = kQsaKvHeads,
     int                  S_splits         = 32,
-    cudaStream_t         stream           = nullptr
+    cudaStream_t         stream           = nullptr,
+    const int32_t*       blk_phys_slots   = nullptr
 ) {
     return flash_next_qsa_tree_decode_adaptive<TailT>(
         Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
@@ -10217,7 +10300,7 @@ inline cudaError_t flash_next_qsa_tree_decode_plan(
         sparse_blocks, n_sparse_blocks, gate, workspace, Y_out,
         T_cap, Hq, Hkv, S_splits,
         detail::tree_plan_field_ptr<int32_t>(d_plan, offsetof(TreePlanT, size)),
-        stream);
+        stream, blk_phys_slots);
 }
 
 // ============================================================================
