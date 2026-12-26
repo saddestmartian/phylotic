@@ -1632,6 +1632,10 @@ public:
         if (h_batch_tok_in_pinned_)      cudaFreeHost(h_batch_tok_in_pinned_);
         if (h_batch_meta_pinned_)        cudaFreeHost(h_batch_meta_pinned_);
         if (h_batch_out_tok_mapped_)     cudaFreeHost(h_batch_out_tok_mapped_);
+        if (h_lp_top_ks_pinned_)         cudaFreeHost(h_lp_top_ks_pinned_);
+        if (h_lp_out_pinned_)            cudaFreeHost(h_lp_out_pinned_);
+        if (d_lp_top_ks_)                cudaFree(d_lp_top_ks_);
+        if (d_lp_out_)                   cudaFree(d_lp_out_);
         vmm_glob_a_.clear();
         vmm_glob_b_.clear();
         if (h_spec_while_io_mapped_) cudaFreeHost(h_spec_while_io_mapped_);
@@ -3499,25 +3503,24 @@ public:
         int cur_pos = prompt_n;
         int emitted = 0;
         st.finish_reason = "length";
-        std::vector<float> h_logits_lp;
         if (req.logprobs) {
-            h_logits_lp.resize(static_cast<size_t>(shape_.vocab_size));
+            ensure_gpu_logprobs_scratch_locked();
             st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
         }
 
-        auto emit_token = [&](int32_t tok) -> bool {
+        auto emit_token = [&](int32_t tok, const GpuTokenLogprobPod* precomputed_lp = nullptr) -> bool {
             if (is_eos_token(tok)) {
                 st.finish_reason = "stop";
                 return false;
             }
             if (req.logprobs && d_logits_ != nullptr) {
-                OPTC_CK(cudaMemcpyAsync(
-                    h_logits_lp.data(), d_logits_,
-                    static_cast<size_t>(shape_.vocab_size) * sizeof(float),
-                    cudaMemcpyDeviceToHost, st_main_));
-                OPTC_CK(cudaStreamSynchronize(st_main_));
-                TokenLogprobStep lstep = compute_token_logprob_step_from_logits(
-                    h_logits_lp.data(), shape_.vocab_size, tok, req.top_logprobs,
+                const GpuTokenLogprobPod* pod_ptr = precomputed_lp;
+                if (pod_ptr == nullptr) {
+                    extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, 1, req.top_logprobs);
+                    pod_ptr = &h_lp_out_pinned_[0];
+                }
+                TokenLogprobStep lstep = gpu_logprob_pod_to_step(
+                    *pod_ptr, shape_.vocab_size,
                     [&](int32_t id) { return tok_->decode_token(id); });
                 if (req.on_token_logprob) req.on_token_logprob(lstep);
                 st.token_logprobs.push_back(std::move(lstep));
@@ -3572,14 +3575,14 @@ public:
             return true;
         };
 
-        if (!has_drafter_ || req.logprobs) {
+        if (!has_drafter_) {
             if (emit_token(next_tok)) {
                 wait_swa_ckpt_on_main();
                 const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
                 if (can_promote_now(cur_pos, emitted, max_gen)) {
                     promote_anchor_tok = next_tok;
                     promoted_out       = true;
-                } else if (!req.logprobs && cfg_.sam_enabled && sam_active && max_steps > 0) {
+                } else if (cfg_.sam_enabled && sam_active && max_steps > 0) {
                     // Lever #3: Persistent cross-request Online Bayesian Speculation Controller for SAM-only mode
                     const bool use_bayesian = spec_ctrl_.config().bayesian_enabled;
                     int32_t cur_tok = next_tok;
@@ -3653,11 +3656,17 @@ public:
                             live_swa_max_written_ = std::max(live_swa_max_written_, cur_pos + bucket_t);
                             live_logits_valid_    = (n_commit == 1);
                             live_logits_pos_      = (n_commit == 1) ? cur_pos : -1;
+                            if (req.logprobs && n_commit > 0) {
+                                extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                            }
                             bool keep_going = true;
                             for (int j = 0; j < n_commit; ++j) {
                                 if (emitted >= max_gen) { keep_going = false; break; }
                                 st.spec_emitted += 1;
-                                if (!emit_token(sam_pred[j])) { keep_going = false; break; }
+                                if (!emit_token(sam_pred[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                                    keep_going = false;
+                                    break;
+                                }
                             }
                             cur_pos += n_commit;
                             cur_tok  = sam_pred[acc];
@@ -3919,11 +3928,17 @@ public:
                         live_logits_valid_      = (n_commit == 1);
                         live_logits_pos_        = (n_commit == 1) ? cur_pos : -1;
 
+                        if (req.logprobs && n_commit > 0) {
+                            extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                        }
                         bool keep_going = true;
                         for (int j = 0; j < n_commit; ++j) {
                             if (emitted >= max_gen) { keep_going = false; break; }
                             st.spec_emitted += 1;
-                            if (!emit_token(sam_pred[j])) { keep_going = false; break; }
+                            if (!emit_token(sam_pred[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                                keep_going = false;
+                                break;
+                            }
                         }
                         cur_pos += n_commit;
                         anchor   = sam_pred[acc];
@@ -3967,7 +3982,7 @@ public:
                         rem >= 2 && B_tree >= 2 && (cur_pos + B_tree <= max_ctx_)) {
                         ensure_tree_spec_while_graph_captured(greedy_req, B_tree);
                         if (get_tree_spec_while_exec(greedy_req, B_tree) != nullptr) {
-                            const int chunk_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos);
+                            const int chunk_rounds = (sam_hot || req.logprobs) ? 1 : effective_spec_while_chunk_rounds(cur_pos);
                             sam_hot = false;
 
                             const auto t_chunk0 = std::chrono::steady_clock::now();
@@ -4023,6 +4038,10 @@ public:
                                 live_logits_valid_      = (n_commit == 1);
                                 live_logits_pos_        = (n_commit == 1) ? r_start_pos : -1;
 
+                                if (req.logprobs && n_commit > 0) {
+                                    extract_solo_gpu_logprobs_locked(
+                                        d_tree_win_path_, d_tree_emit_tokens_, n_commit, req.top_logprobs);
+                                }
                                 bool hit_eos = false;
                                 bool keep_going = true;
                                 for (int j = 0; j < n_commit; ++j) {
@@ -4037,7 +4056,7 @@ public:
                                     }
                                     bool emit_ok = false;
                                     try {
-                                        emit_ok = emit_token(tok);
+                                        emit_ok = emit_token(tok, req.logprobs ? &h_lp_out_pinned_[j] : nullptr);
                                     } catch (...) {
                                         signal_spec_while_host_cancel();
                                         (void)cudaStreamSynchronize(st_main_);
@@ -4154,7 +4173,7 @@ public:
 
                     if (can_use_spec_while() && B_eff == dflash2_cfg_.block_size &&
                         spec_while_graph_exec_[gi_req] != nullptr) {
-                        const int chunk_rounds = sam_hot ? 1 : effective_spec_while_chunk_rounds(cur_pos);
+                        const int chunk_rounds = (sam_hot || req.logprobs) ? 1 : effective_spec_while_chunk_rounds(cur_pos);
                         sam_hot = false;
                         auto t_lin_prev = std::chrono::steady_clock::now();
                         launch_spec_while_chunk(
@@ -4204,6 +4223,9 @@ public:
                             live_logits_valid_      = (n_commit == 1);
                             live_logits_pos_        = (n_commit == 1) ? r_start_pos : -1;
 
+                            if (req.logprobs && n_commit > 0) {
+                                extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                            }
                             bool hit_eos = false;
                             bool keep_going = true;
                             for (int j = 0; j < n_commit; ++j) {
@@ -4218,7 +4240,7 @@ public:
                                 }
                                 bool emit_ok = false;
                                 try {
-                                    emit_ok = emit_token(tok);
+                                    emit_ok = emit_token(tok, req.logprobs ? &h_lp_out_pinned_[j] : nullptr);
                                 } catch (...) {
                                     signal_spec_while_host_cancel();
                                     (void)cudaStreamSynchronize(st_main_);
@@ -4330,11 +4352,17 @@ public:
                     live_logits_valid_ = (n_commit == 1);
                     live_logits_pos_   = (n_commit == 1) ? cur_pos : -1;
 
+                    if (req.logprobs && n_commit > 0) {
+                        extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                    }
                     bool keep_going = true;
                     for (int j = 0; j < n_commit; ++j) {
                         if (emitted >= max_gen) { keep_going = false; break; }
                         st.spec_emitted += 1;
-                        if (!emit_token(h_pred[j])) { keep_going = false; break; }
+                        if (!emit_token(h_pred[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                            keep_going = false;
+                            break;
+                        }
                     }
 
                     // Commit ONLY accepted target taps 0..n_commit-1 into DFlash-2 draft SWA context KV!
@@ -4502,6 +4530,13 @@ public:
         }
         out_piece = tok_->decode_stream_piece(token_id, utf8_carry);
         return true;
+    }
+
+    std::string decode_single_token_raw(int32_t token_id) const override {
+        if (!tok_ || token_id < 0 || token_id >= shape_.vocab_size) {
+            return {};
+        }
+        return tok_->decode_token(token_id);
     }
 
     bool is_eos_token_id(int32_t token_id) const noexcept override {
@@ -4793,8 +4828,10 @@ public:
             std::min(dense_launch::kDenseBatchMaxTokBudget, max_prefill_chunk_));
         int64_t decode_rows = 0;
         int64_t varlen_rows = 0;
+        bool    any_step_logprobs = false;
         for (const auto& op : plan.seq_ops) {
             if (op.slot_id < 0) continue;
+            if (op.logprobs) any_step_logprobs = true;
             if (!op.is_prefill && op.n_tokens == 1 && op.emit_logits) {
                 ++decode_rows;
             } else if (op.n_tokens > 0) {
@@ -4813,7 +4850,8 @@ public:
 
         // PR #39: Batched DFlash-2 Speculation (`c = 2..8`, `plan.spec_draft_k > 0`).
         // Leaves `c = 1` solo fast path and `c > 8` (`spec_draft_k == 0`) bucketed CUDA-graph path 100% untouched.
-        if (plan.spec_draft_k > 0 && batch_caps_.supports_batch_speculation) {
+        // Bypass batch-spec when any op requests logprobs so Sub-step 2A runs exact per-slot GPU top-K logprobs.
+        if (plan.spec_draft_k > 0 && batch_caps_.supports_batch_speculation && !any_step_logprobs) {
             if (submit_batch_spec_step_locked(plan, t_step0, res)) {
                 return res;
             }
@@ -4979,6 +5017,12 @@ public:
         auto& meta = *h_batch_meta_pinned_;
         std::array<int32_t, dense_launch::kDenseBatchMaxSlots> op_sampled_tok{};
         std::array<bool, dense_launch::kDenseBatchMaxSlots>    op_has_sampled_tok{};
+        std::array<bool, dense_launch::kDenseBatchMaxSlots>    op_has_logprob{};
+        std::vector<GpuTokenLogprobPod>                        op_logprobs;
+        if (any_step_logprobs) {
+            ensure_gpu_logprobs_scratch_locked();
+            op_logprobs.resize(static_cast<size_t>(n_ops));
+        }
         int32_t fallback_out_tok[dense_launch::kDenseBatchMaxSlots] = {};
         const int V = shape_.vocab_size;
 
@@ -5059,6 +5103,32 @@ public:
                 OPTC_CK(cudaMemcpyAsync(fallback_out_tok, d_out_tok_, static_cast<size_t>(B) * sizeof(int32_t),
                                         cudaMemcpyDeviceToHost, st_main_));
             }
+            bool any_dec_logprobs = false;
+            if (any_step_logprobs) {
+                for (int r = 0; r < n_decode_ops; ++r) {
+                    const int op_i = decode_op_indices[static_cast<size_t>(r)];
+                    const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                    if (op.logprobs) {
+                        any_dec_logprobs = true;
+                        h_lp_top_ks_pinned_[r] = std::max(0, std::min(static_cast<int>(op.top_logprobs), kMaxTopLogprobs));
+                    } else {
+                        h_lp_top_ks_pinned_[r] = -1;
+                    }
+                }
+                if (any_dec_logprobs) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        d_lp_top_ks_, h_lp_top_ks_pinned_,
+                        static_cast<size_t>(n_decode_ops) * sizeof(int32_t),
+                        cudaMemcpyHostToDevice, st_main_));
+                    dense_launch::launch_dense_gpu_top_logprobs(
+                        d_logits_, nullptr, d_out_tok_, d_lp_top_ks_, d_lp_out_,
+                        n_decode_ops, V, static_cast<size_t>(V), 0, st_main_);
+                    OPTC_CK(cudaMemcpyAsync(
+                        h_lp_out_pinned_, d_lp_out_,
+                        static_cast<size_t>(n_decode_ops) * sizeof(GpuTokenLogprobPod),
+                        cudaMemcpyDeviceToHost, st_main_));
+                }
+            }
             OPTC_CK(cudaEventRecord(ev_step_, st_main_));
             wddm_safe_wait_event(ev_step_);
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -5069,6 +5139,10 @@ public:
                     ? *reinterpret_cast<const volatile int32_t*>(h_batch_out_tok_mapped_ + r)
                     : fallback_out_tok[r];
                 op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+                if (any_dec_logprobs && plan.seq_ops[static_cast<size_t>(op_i)].logprobs) {
+                    op_logprobs[static_cast<size_t>(op_i)]    = h_lp_out_pinned_[r];
+                    op_has_logprob[static_cast<size_t>(op_i)] = true;
+                }
             }
         }
 
@@ -5125,6 +5199,7 @@ public:
             const bool emit_already_gathered = forward_layers_batched_varlen(
                 row_cursor, seq_cursor, emit_cursor, /*apply_final_norm=*/(emit_cursor > 0), st_main_);
 
+            bool any_pf_logprobs = false;
             if (emit_cursor > 0) {
                 if (!emit_already_gathered) {
                     dense_launch::launch_dense_batch_gather_emit_rows(
@@ -5147,6 +5222,31 @@ public:
                     OPTC_CK(cudaMemcpyAsync(fallback_out_tok, d_out_tok_, static_cast<size_t>(emit_cursor) * sizeof(int32_t),
                                             cudaMemcpyDeviceToHost, st_main_));
                 }
+                if (any_step_logprobs) {
+                    for (int e = 0; e < emit_cursor; ++e) {
+                        const int op_i = varlen_emit_op_i[static_cast<size_t>(e)];
+                        const auto& op = plan.seq_ops[static_cast<size_t>(op_i)];
+                        if (op.logprobs) {
+                            any_pf_logprobs = true;
+                            h_lp_top_ks_pinned_[e] = std::max(0, std::min(static_cast<int>(op.top_logprobs), kMaxTopLogprobs));
+                        } else {
+                            h_lp_top_ks_pinned_[e] = -1;
+                        }
+                    }
+                    if (any_pf_logprobs) {
+                        OPTC_CK(cudaMemcpyAsync(
+                            d_lp_top_ks_, h_lp_top_ks_pinned_,
+                            static_cast<size_t>(emit_cursor) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st_main_));
+                        dense_launch::launch_dense_gpu_top_logprobs(
+                            d_logits_, nullptr, d_out_tok_, d_lp_top_ks_, d_lp_out_,
+                            emit_cursor, V, static_cast<size_t>(V), 0, st_main_);
+                        OPTC_CK(cudaMemcpyAsync(
+                            h_lp_out_pinned_, d_lp_out_,
+                            static_cast<size_t>(emit_cursor) * sizeof(GpuTokenLogprobPod),
+                            cudaMemcpyDeviceToHost, st_main_));
+                    }
+                }
             }
             OPTC_CK(cudaEventRecord(ev_step_, st_main_));
             wddm_safe_wait_event(ev_step_);
@@ -5158,6 +5258,10 @@ public:
                     ? *reinterpret_cast<const volatile int32_t*>(h_batch_out_tok_mapped_ + e)
                     : fallback_out_tok[e];
                 op_has_sampled_tok[static_cast<size_t>(op_i)] = true;
+                if (any_pf_logprobs && plan.seq_ops[static_cast<size_t>(op_i)].logprobs) {
+                    op_logprobs[static_cast<size_t>(op_i)]    = h_lp_out_pinned_[e];
+                    op_has_logprob[static_cast<size_t>(op_i)] = true;
+                }
             }
         }
 
@@ -5245,6 +5349,9 @@ public:
                     out.n_emitted         = 1;
                     out.emitted_tokens[0] = tok;
                     out.hit_eos           = false;
+                    if (op.logprobs && op_has_logprob[static_cast<size_t>(i)]) {
+                        out.emitted_logprobs.push_back(op_logprobs[static_cast<size_t>(i)]);
+                    }
                     res.decode_tokens_emitted += 1;
                     if (sl.use_pen) {
                         sl.pen_counts[tok] += 1;
@@ -9687,6 +9794,7 @@ private:
         const bool batch_enabled                 = (batch_max_slots_configured_ >= 2);
         batch_caps_.supports_continuous_batching = batch_enabled;
         batch_caps_.supports_solo_promotion      = batch_enabled;
+        batch_caps_.supports_batch_logprobs      = batch_enabled;
         batch_caps_.max_slots_hardware           = batch_max_slots_hw_;
         batch_caps_.max_slots_configured         = batch_max_slots_configured_;
         batch_caps_.kv_page_tokens               = kKvPageTokens;
@@ -11278,7 +11386,43 @@ private:
     size_t                                     batch_cow_swa_bytes_        = 0;
     uint64_t                                   batch_cow_swa_tick_         = 0;
 
+    void ensure_gpu_logprobs_scratch_locked() {
+        if (d_lp_out_ != nullptr) return;
+        constexpr size_t kCap = static_cast<size_t>(dense_launch::kDenseBatchMaxSlots);
+        OPTC_CK(cudaMalloc(&d_lp_out_, kCap * sizeof(GpuTokenLogprobPod)));
+        OPTC_CK(cudaMalloc(&d_lp_top_ks_, kCap * sizeof(int32_t)));
+        OPTC_CK(cudaMallocHost(&h_lp_out_pinned_, kCap * sizeof(GpuTokenLogprobPod)));
+        OPTC_CK(cudaMallocHost(&h_lp_top_ks_pinned_, kCap * sizeof(int32_t)));
+    }
+
+    void extract_solo_gpu_logprobs_locked(
+        const int32_t* d_row_indices,
+        const int32_t* d_chosen_ids,
+        int n_rows,
+        int top_k)
+    {
+        if (n_rows <= 0 || d_logits_ == nullptr) return;
+        ensure_gpu_logprobs_scratch_locked();
+        const int n_clamped = std::min(n_rows, dense_launch::kDenseBatchMaxSlots);
+        const int k_clamped = std::max(0, std::min(top_k, kMaxTopLogprobs));
+        dense_launch::launch_dense_gpu_top_logprobs(
+            d_logits_, d_row_indices, d_chosen_ids, nullptr, d_lp_out_,
+            n_clamped, shape_.vocab_size, static_cast<size_t>(shape_.vocab_size),
+            k_clamped, st_main_);
+        OPTC_CK(cudaMemcpyAsync(
+            h_lp_out_pinned_, d_lp_out_,
+            static_cast<size_t>(n_clamped) * sizeof(GpuTokenLogprobPod),
+            cudaMemcpyDeviceToHost, st_main_));
+        OPTC_CK(cudaEventRecord(ev_step_, st_main_));
+        wddm_safe_wait_event(ev_step_);
+    }
+
     // Lossless `c=1 -> c=2` Solo Promotion handoff state
+    GpuTokenLogprobPod*                        d_lp_out_                   = nullptr;
+    int32_t*                                   d_lp_top_ks_                = nullptr;
+    GpuTokenLogprobPod*                        h_lp_out_pinned_            = nullptr;
+    int32_t*                                   h_lp_top_ks_pinned_         = nullptr;
+
     std::atomic<bool>                          solo_promote_requested_{false};
     bool                                       solo_promoted_pending_      = false;
     SoloPromoteHandoff                         pending_solo_handoff_{};
