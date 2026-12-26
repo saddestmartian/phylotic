@@ -13,20 +13,75 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace optc {
+
+inline bool optc_parallel_tok_enabled() noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* v = std::getenv("OPTC_PARALLEL_TOK");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (!v) return true; // Default ON for large prompts (>= 64 KiB)
+    while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') ++v;
+    if (*v == '\0') return true;
+    auto ieq = [](const char* s, const char* lit) noexcept -> bool {
+        while (*s && *lit) {
+            char c = *s;
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != *lit) return false;
+            ++s;
+            ++lit;
+        }
+        while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') ++s;
+        return *s == '\0' && *lit == '\0';
+    };
+    if (ieq(v, "0") || ieq(v, "off") || ieq(v, "false") || ieq(v, "no")) return false;
+    return true;
+}
+
+inline size_t optc_parallel_tok_threads() noexcept {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+    const char* v = std::getenv("OPTC_PARALLEL_TOK_THREADS");
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+    if (v) {
+        while (*v == ' ' || *v == '\t') ++v;
+        if (*v >= '0' && *v <= '9') {
+            unsigned long n = std::strtoul(v, nullptr, 10);
+            if (n >= 1) return static_cast<size_t>((std::min)(n, 16UL));
+        }
+    }
+    const unsigned int hw = std::thread::hardware_concurrency();
+    if (hw <= 1u) return 1u;
+    return static_cast<size_t>((std::min)(hw, 8u));
+}
 
 class ITokenizer {
 public:
@@ -34,6 +89,28 @@ public:
 
     virtual bool load_from_file(const std::string& path) = 0;
     virtual std::vector<int32_t> encode(std::string_view text, bool add_bos = false, bool parse_special = true) const = 0;
+    virtual size_t encode_streaming(
+        std::string_view text,
+        size_t chunk_tokens,
+        std::function<bool(const std::vector<int32_t>&)> on_chunk,
+        bool add_bos = false,
+        bool parse_special = true) const
+    {
+        const std::vector<int32_t> all = encode(text, add_bos, parse_special);
+        if (!on_chunk || all.empty()) return all.size();
+        const size_t step = (chunk_tokens > 0) ? chunk_tokens : all.size();
+        size_t emitted = 0;
+        std::vector<int32_t> buf;
+        buf.reserve((std::min)(step, all.size()));
+        for (size_t off = 0; off < all.size(); off += step) {
+            const size_t n = (std::min)(step, all.size() - off);
+            buf.assign(all.begin() + static_cast<std::ptrdiff_t>(off),
+                       all.begin() + static_cast<std::ptrdiff_t>(off + n));
+            emitted += n;
+            if (!on_chunk(buf)) break;
+        }
+        return emitted;
+    }
     virtual std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const = 0;
     virtual std::string decode_token(int32_t id) const = 0;
     virtual std::string decode_stream_piece(int32_t id, std::string& utf8_carry) const = 0;
@@ -248,8 +325,7 @@ public:
                 out.push_back(bos_id_);
             }
             BpeScratch scratch;
-            scratch.init_cache(text.size());
-            encode_normal_segment_fast(text, out, scratch);
+            encode_normal_segment_maybe_parallel(text, out, scratch);
             return out;
         }
 
@@ -349,7 +425,7 @@ public:
                 }
                 ++next_added;
             }
-            encode_normal_segment_fast(text.substr(pos, next_added - pos), out, scratch);
+            encode_normal_segment_maybe_parallel(text.substr(pos, next_added - pos), out, scratch);
             pos = next_added;
         }
 
@@ -366,6 +442,279 @@ public:
         }
 
         return out;
+    }
+
+    size_t encode_streaming(
+        std::string_view text,
+        size_t chunk_tokens,
+        std::function<bool(const std::vector<int32_t>&)> on_chunk,
+        bool add_bos = false,
+        bool parse_special = true) const override
+    {
+        if (!on_chunk) {
+            return encode(text, add_bos, parse_special).size();
+        }
+        const size_t step = (chunk_tokens > 0) ? chunk_tokens : 4096u;
+        const size_t n_threads = optc_parallel_tok_enabled() ? optc_parallel_tok_threads() : 1u;
+
+        // Small input or single-threaded mode: stream directly without spawning threads.
+        if (text.size() < kParallelThresholdBytes || n_threads <= 1u) {
+            const std::vector<int32_t> all = encode(text, add_bos, parse_special);
+            size_t emitted = 0;
+            std::vector<int32_t> buf;
+            buf.reserve((std::min)(step, all.size()));
+            for (size_t off = 0; off < all.size(); off += step) {
+                const size_t n = (std::min)(step, all.size() - off);
+                buf.assign(all.begin() + static_cast<std::ptrdiff_t>(off),
+                           all.begin() + static_cast<std::ptrdiff_t>(off + n));
+                emitted += n;
+                if (!on_chunk(buf)) break;
+            }
+            return emitted;
+        }
+
+        // Large input pipelined parallel streaming:
+        // 1) Split on added/special tokens (exact O(N) scan) and sub-split normal segments into
+        //    independent work units (via exact newline sync points, or piece spans if no newlines).
+        // 2) Worker threads encode units in parallel while the calling thread emits early chunks
+        //    in strict order as soon as leading units finish (and stops workers immediately on cancel).
+        const AddedLookup& lookup = parse_special ? lookup_all_ : lookup_nonspec_;
+
+        struct StreamUnit {
+            enum Kind : uint8_t { SpecialId, NormalSlice, PieceSlice } kind = NormalSlice;
+            int32_t special_id = -1;
+            std::string_view slice;
+            size_t piece_base_idx = 0;
+            size_t piece_begin = 0;
+            size_t piece_end = 0;
+        };
+
+        std::vector<std::vector<PieceSpan>> piece_banks;
+        std::vector<std::string_view> piece_bank_segs;
+        std::vector<StreamUnit> units;
+        units.reserve((text.size() / kStreamUnitTargetBytes) + 16);
+
+        auto push_normal_segment = [&](std::string_view seg) {
+            if (seg.empty()) return;
+            if (seg.size() <= kStreamUnitTargetBytes) {
+                StreamUnit u;
+                u.kind = StreamUnit::NormalSlice;
+                u.slice = seg;
+                units.push_back(u);
+                return;
+            }
+            // Try exact newline sync-point splitting into ~16 KiB units
+            std::vector<size_t> splits;
+            if (find_sync_splits(seg, kStreamUnitTargetBytes, splits)) {
+                size_t prev = 0;
+                for (size_t sp : splits) {
+                    StreamUnit u;
+                    u.kind = StreamUnit::NormalSlice;
+                    u.slice = seg.substr(prev, sp - prev);
+                    units.push_back(u);
+                    prev = sp;
+                }
+                StreamUnit tail;
+                tail.kind = StreamUnit::NormalSlice;
+                tail.slice = seg.substr(prev);
+                units.push_back(tail);
+                return;
+            }
+            // Exact fallback: pre-tokenize once, then partition piece list into parallel units
+            const size_t bank_idx = piece_banks.size();
+            piece_banks.emplace_back();
+            piece_bank_segs.push_back(seg);
+            auto& pieces = piece_banks.back();
+            pretokenize_segment(seg, pieces);
+            if (pieces.empty()) return;
+            const size_t target_units = (std::max)(n_threads, (seg.size() + kStreamUnitTargetBytes - 1) / kStreamUnitTargetBytes);
+            const size_t per_unit = (std::max)(size_t{64}, (pieces.size() + target_units - 1) / target_units);
+            for (size_t p = 0; p < pieces.size(); p += per_unit) {
+                StreamUnit u;
+                u.kind = StreamUnit::PieceSlice;
+                u.piece_base_idx = bank_idx;
+                u.piece_begin = p;
+                u.piece_end = (std::min)(pieces.size(), p + per_unit);
+                units.push_back(u);
+            }
+        };
+
+        if (lookup.empty) {
+            push_normal_segment(text);
+        } else {
+            size_t pos = 0;
+            bool has_pending = false;
+            int32_t pending_id = -1;
+            size_t pending_len = 0;
+            while (pos < text.size()) {
+                if (has_pending) {
+                    has_pending = false;
+                    StreamUnit su;
+                    su.kind = StreamUnit::SpecialId;
+                    su.special_id = pending_id;
+                    units.push_back(su);
+                    pos += pending_len;
+                    continue;
+                }
+                int32_t matched_id = -1;
+                size_t matched_len = 0;
+                if (match_added_at(lookup, text, pos, matched_id, matched_len)) {
+                    StreamUnit su;
+                    su.kind = StreamUnit::SpecialId;
+                    su.special_id = matched_id;
+                    units.push_back(su);
+                    pos += matched_len;
+                    continue;
+                }
+                size_t next_added = pos + 1;
+                while (next_added < text.size()) {
+                    if (lookup.lead_mask[static_cast<uint8_t>(text[next_added])]) {
+                        int32_t tmp_id = -1;
+                        size_t tmp_len = 0;
+                        if (match_added_at(lookup, text, next_added, tmp_id, tmp_len)) {
+                            has_pending = true;
+                            pending_id = tmp_id;
+                            pending_len = tmp_len;
+                            break;
+                        }
+                    }
+                    ++next_added;
+                }
+                push_normal_segment(text.substr(pos, next_added - pos));
+                pos = next_added;
+            }
+        }
+
+        const size_t num_units = units.size();
+        std::vector<std::vector<int32_t>> unit_out(num_units);
+        std::vector<uint8_t> unit_ready(num_units, 0);
+        std::atomic<size_t> next_task{0};
+        std::atomic<bool> cancelled{false};
+        std::mutex ready_mu;
+        std::condition_variable ready_cv;
+        std::exception_ptr worker_exc;
+
+        const size_t worker_cnt = (std::min)(n_threads, (std::max)(size_t{1}, num_units));
+        std::vector<std::thread> workers;
+        workers.reserve(worker_cnt);
+
+        struct WorkerJoinGuard {
+            std::atomic<bool>& cancel_flag;
+            std::vector<std::thread>& thr_vec;
+            ~WorkerJoinGuard() {
+                cancel_flag.store(true, std::memory_order_release);
+                for (auto& t : thr_vec) {
+                    if (t.joinable()) t.join();
+                }
+            }
+        } join_guard{cancelled, workers};
+
+        for (size_t w = 0; w < worker_cnt; ++w) {
+            workers.emplace_back([&]() {
+                try {
+                    BpeScratch local_scratch;
+                    local_scratch.init_cache(kStreamUnitTargetBytes);
+                    while (!cancelled.load(std::memory_order_acquire)) {
+                        const size_t idx = next_task.fetch_add(1, std::memory_order_acq_rel);
+                        if (idx >= num_units) break;
+                        const StreamUnit& u = units[idx];
+                        std::vector<int32_t> local_ids;
+                        if (u.kind == StreamUnit::SpecialId) {
+                            local_ids.push_back(u.special_id);
+                        } else if (u.kind == StreamUnit::NormalSlice) {
+                            local_ids.reserve((u.slice.size() >> 2) + 8);
+                            encode_normal_segment_fast(u.slice, local_ids, local_scratch);
+                        } else {
+                            const std::string_view seg = piece_bank_segs[u.piece_base_idx];
+                            const auto& pieces = piece_banks[u.piece_base_idx];
+                            local_ids.reserve((u.piece_end - u.piece_begin) * 2 + 8);
+                            for (size_t p = u.piece_begin; p < u.piece_end; ++p) {
+                                const PieceSpan sp = pieces[p];
+                                bpe_encode_chunk(seg.substr(sp.off, sp.len), local_ids, local_scratch);
+                            }
+                        }
+                        {
+                            std::lock_guard<std::mutex> lk(ready_mu);
+                            unit_out[idx] = std::move(local_ids);
+                            unit_ready[idx] = 1;
+                        }
+                        ready_cv.notify_one();
+                    }
+                } catch (...) {
+                    {
+                        std::lock_guard<std::mutex> lk(ready_mu);
+                        if (!worker_exc) worker_exc = std::current_exception();
+                    }
+                    cancelled.store(true, std::memory_order_release);
+                    ready_cv.notify_all();
+                }
+            });
+        }
+
+        size_t total_emitted = 0;
+        std::vector<int32_t> chunk_buf;
+        chunk_buf.reserve(step);
+        bool keep_going = true;
+
+        auto flush_full_chunks = [&](const std::vector<int32_t>& src) {
+            size_t off = 0;
+            while (keep_going && off < src.size()) {
+                const size_t room = step - chunk_buf.size();
+                const size_t take = (std::min)(room, src.size() - off);
+                chunk_buf.insert(chunk_buf.end(),
+                                 src.begin() + static_cast<std::ptrdiff_t>(off),
+                                 src.begin() + static_cast<std::ptrdiff_t>(off + take));
+                off += take;
+                if (chunk_buf.size() >= step) {
+                    total_emitted += chunk_buf.size();
+                    keep_going = on_chunk(chunk_buf);
+                    chunk_buf.clear();
+                }
+            }
+        };
+
+        if (add_bos && bos_id_ >= 0) {
+            chunk_buf.push_back(bos_id_);
+            if (chunk_buf.size() >= step) {
+                total_emitted += chunk_buf.size();
+                keep_going = on_chunk(chunk_buf);
+                chunk_buf.clear();
+            }
+        }
+
+        for (size_t idx = 0; idx < num_units && keep_going; ++idx) {
+            std::vector<int32_t> ready_ids;
+            std::exception_ptr exc_copy;
+            {
+                std::unique_lock<std::mutex> lk(ready_mu);
+                ready_cv.wait(lk, [&]() { return unit_ready[idx] != 0 || worker_exc != nullptr; });
+                if (worker_exc) {
+                    exc_copy = worker_exc;
+                } else {
+                    ready_ids = std::move(unit_out[idx]);
+                }
+            }
+            if (exc_copy) {
+                cancelled.store(true, std::memory_order_release);
+                std::rethrow_exception(exc_copy);
+            }
+            flush_full_chunks(ready_ids);
+        }
+
+        if (keep_going && !chunk_buf.empty()) {
+            total_emitted += chunk_buf.size();
+            (void)on_chunk(chunk_buf);
+            chunk_buf.clear();
+        }
+        cancelled.store(true, std::memory_order_release);
+        for (auto& t : workers) {
+            if (t.joinable()) t.join();
+        }
+        {
+            std::lock_guard<std::mutex> lk(ready_mu);
+            if (worker_exc) std::rethrow_exception(worker_exc);
+        }
+        return total_emitted;
     }
 
     std::string decode(const std::vector<int32_t>& ids, bool skip_special = false) const override {
@@ -485,10 +834,14 @@ protected:
         size_t cache_mask = 0;
 
         void init_cache(size_t est_bytes) {
-            if (est_bytes >= 4096) {
+            if (est_bytes >= 65536) {
                 cache.assign(4096, ChunkCacheSlot{});
                 cache_mask = 4095;
                 cache_ids_pool.reserve(4096);
+            } else if (est_bytes >= 4096) {
+                cache.assign(1024, ChunkCacheSlot{});
+                cache_mask = 1023;
+                cache_ids_pool.reserve(1024);
             } else if (est_bytes >= 256) {
                 cache.assign(512, ChunkCacheSlot{});
                 cache_mask = 511;
@@ -531,11 +884,282 @@ protected:
     mutable std::mutex prefix_cache_mu_;
     mutable PrefixCacheEntry prefix_cache_;
 
+    struct PieceSpan {
+        uint32_t off = 0;
+        uint32_t len = 0;
+    };
+
+    static constexpr size_t kParallelThresholdBytes = 65536u;
+    static constexpr size_t kStreamUnitTargetBytes  = 16384u;
+
     virtual void encode_normal_segment(std::string_view seg, std::vector<int32_t>& out) const = 0;
     virtual void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& /*scratch*/) const {
         encode_normal_segment(seg, out);
     }
+    virtual void pretokenize_segment(std::string_view seg, std::vector<PieceSpan>& pieces) const = 0;
     virtual void configure_special_ids() = 0;
+
+    // Mathematically exact pre-tokenization sync predicate for Qwen4, Muse, and Tekken:
+    // After '\n', any printable ASCII byte other than '/' (0x21..0x7E, c != '/') CANNOT continue
+    // any preceding token (\s*[\r\n]+ stops, punct [\r\n/]* stops, letter prefix excludes '\n',
+    // and lookahead \s+(?!\S) is always preempted by \s*[\r\n]+ when '\n' precedes it).
+    static inline bool is_sync_byte_after_newline(unsigned char c) noexcept {
+        return c >= 0x21u && c <= 0x7Eu && c != static_cast<unsigned char>('/');
+    }
+
+    // Finds strictly increasing exact sync points spaced roughly `target_chunk_bytes` apart.
+    // Returns true iff at least 1 balanced sync split was found (all chunks reasonably sized).
+    static bool find_sync_splits(
+        std::string_view seg,
+        size_t target_chunk_bytes,
+        std::vector<size_t>& splits_out)
+    {
+        splits_out.clear();
+        const size_t n = seg.size();
+        if (n < target_chunk_bytes * 2 || target_chunk_bytes < 1024u) return false;
+        const size_t num_chunks = (std::max)(size_t{2}, (n + target_chunk_bytes / 2) / target_chunk_bytes);
+        const size_t stride = n / num_chunks;
+        const size_t search_radius = (std::max)(size_t{1024}, stride / 3);
+        const char* data = seg.data();
+
+        size_t prev_split = 0;
+        for (size_t c = 1; c < num_chunks; ++c) {
+            const size_t target = (n * c) / num_chunks;
+            const size_t lo = (std::max)(prev_split + 512u, (target > search_radius) ? (target - search_radius) : 1u);
+            const size_t hi = (std::min)(n - 512u, target + search_radius);
+            if (lo >= hi) continue;
+
+            // Search outward from `target` for `data[k - 1] == '\n' && is_sync_byte_after_newline(data[k])`
+            size_t found = 0;
+            const size_t fwd_start = (std::max)(target, lo);
+            for (size_t k = fwd_start; k < hi; ++k) {
+                if (data[k - 1] == '\n' && is_sync_byte_after_newline(static_cast<unsigned char>(data[k]))) {
+                    found = k;
+                    break;
+                }
+            }
+            if (found == 0 && target > lo) {
+                for (size_t k = (std::min)(target, hi); k > lo; --k) {
+                    const size_t idx = k - 1;
+                    if (data[idx - 1] == '\n' && is_sync_byte_after_newline(static_cast<unsigned char>(data[idx]))) {
+                        found = idx;
+                        break;
+                    }
+                }
+            }
+            if (found > prev_split && found < n) {
+                splits_out.push_back(found);
+                prev_split = found;
+            }
+        }
+        if (splits_out.empty()) return false;
+        // Verify reasonable balance (largest slice <= 2.5x average target)
+        size_t max_slice = splits_out.front();
+        for (size_t i = 1; i < splits_out.size(); ++i) {
+            max_slice = (std::max)(max_slice, splits_out[i] - splits_out[i - 1]);
+        }
+        max_slice = (std::max)(max_slice, n - splits_out.back());
+        const size_t avg_slice = n / (splits_out.size() + 1);
+        return max_slice <= (avg_slice * 5) / 2 + 4096u;
+    }
+
+    // Guaranteed 100%-bit-identical parallel BPE encoder for large normal segments (>= 64 KiB).
+    // Uses exact newline sync points when available (parallelizing BOTH pre-tokenization and BPE),
+    // and falls back to exact post-pre-tokenization piece-list partitioning for newline-free inputs
+    // (e.g., minified single-line JSON or pure CJK).
+    void encode_normal_segment_maybe_parallel(
+        std::string_view seg,
+        std::vector<int32_t>& out,
+        BpeScratch& scratch) const
+    {
+        if (seg.size() < kParallelThresholdBytes || !optc_parallel_tok_enabled()) {
+            if (scratch.cache_mask == 0 && seg.size() >= 256) {
+                scratch.init_cache(seg.size());
+            }
+            encode_normal_segment_fast(seg, out, scratch);
+            return;
+        }
+        const size_t n_threads = optc_parallel_tok_threads();
+        if (n_threads <= 1u) {
+            if (scratch.cache_mask == 0 && seg.size() >= 256) {
+                scratch.init_cache(seg.size());
+            }
+            encode_normal_segment_fast(seg, out, scratch);
+            return;
+        }
+
+        // Fast path A: Exact sync-point byte slicing (parallelizes pre-tokenization + BPE!).
+        const size_t target_slice = (std::max)(size_t{8192}, seg.size() / n_threads);
+        std::vector<size_t> splits;
+        if (find_sync_splits(seg, target_slice, splits)) {
+            const size_t n_slices = splits.size() + 1;
+            std::vector<std::string_view> slices;
+            slices.reserve(n_slices);
+            size_t prev = 0;
+            for (size_t sp : splits) {
+                slices.push_back(seg.substr(prev, sp - prev));
+                prev = sp;
+            }
+            slices.push_back(seg.substr(prev));
+
+            std::vector<std::vector<int32_t>> partials(n_slices);
+            std::vector<std::thread> workers;
+            workers.reserve(n_slices - 1);
+            std::mutex exc_mu;
+            std::exception_ptr worker_exc;
+            struct ThreadJoinGuard {
+                std::vector<std::thread>& v;
+                ~ThreadJoinGuard() {
+                    for (auto& t : v) {
+                        if (t.joinable()) t.join();
+                    }
+                }
+            } join_guard{workers};
+
+            for (size_t s = 1; s < n_slices; ++s) {
+                workers.emplace_back([this, slice = slices[s], &dst = partials[s], &exc_mu, &worker_exc]() {
+                    try {
+                        dst.reserve((slice.size() >> 1) + 16);
+                        BpeScratch local_scratch;
+                        local_scratch.init_cache(slice.size());
+                        encode_normal_segment_fast(slice, dst, local_scratch);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> lk(exc_mu);
+                        if (!worker_exc) worker_exc = std::current_exception();
+                    }
+                });
+            }
+            // Main thread encodes slice 0 directly (saves 1 thread spawn)
+            partials[0].reserve((slices[0].size() >> 1) + 16);
+            BpeScratch main_scratch;
+            main_scratch.init_cache(slices[0].size());
+            encode_normal_segment_fast(slices[0], partials[0], main_scratch);
+
+            for (auto& w : workers) {
+                if (w.joinable()) w.join();
+            }
+            if (worker_exc) std::rethrow_exception(worker_exc);
+
+            size_t total_add = 0;
+            for (const auto& p : partials) total_add += p.size();
+            if (out.empty() && !partials.empty()) {
+                out = std::move(partials[0]);
+                out.reserve(total_add);
+                for (size_t s = 1; s < partials.size(); ++s) {
+                    out.insert(out.end(), partials[s].begin(), partials[s].end());
+                }
+            } else {
+                out.reserve(out.size() + total_add);
+                for (const auto& p : partials) {
+                    out.insert(out.end(), p.begin(), p.end());
+                }
+            }
+            return;
+        }
+
+        // Exact fallback B: Pre-tokenize into exact PieceSpan list, then partition pieces across threads!
+        // Mathematically 100% bit-identical to serial encode() for EVERY possible UTF-8 byte stream.
+        if (seg.size() > static_cast<size_t>((std::numeric_limits<uint32_t>::max)())) {
+            if (scratch.cache_mask == 0 && seg.size() >= 256) {
+                scratch.init_cache(seg.size());
+            }
+            encode_normal_segment_fast(seg, out, scratch);
+            return;
+        }
+        std::vector<PieceSpan> pieces;
+        pretokenize_segment(seg, pieces);
+        if (pieces.size() < 256u) {
+            if (scratch.cache_mask == 0 && seg.size() >= 256) {
+                scratch.init_cache(seg.size());
+            }
+            for (const PieceSpan sp : pieces) {
+                bpe_encode_chunk(seg.substr(sp.off, sp.len), out, scratch);
+            }
+            return;
+        }
+
+        const size_t n_parts = (std::min)(n_threads, pieces.size() / 64u);
+        std::vector<std::pair<size_t, size_t>> ranges;
+        ranges.reserve(n_parts);
+        // Weight pieces by (len + 4) to balance BPE cost across slices
+        uint64_t total_weight = 0;
+        for (const PieceSpan sp : pieces) total_weight += static_cast<uint64_t>(sp.len) + 4ULL;
+        size_t p_cur = 0;
+        for (size_t t = 0; t < n_parts && p_cur < pieces.size(); ++t) {
+            const size_t p_start = p_cur;
+            if (t + 1 == n_parts) {
+                p_cur = pieces.size();
+            } else {
+                const uint64_t target_w = (total_weight + n_parts - 1) / n_parts;
+                uint64_t acc = 0;
+                while (p_cur < pieces.size() && acc < target_w) {
+                    acc += static_cast<uint64_t>(pieces[p_cur].len) + 4ULL;
+                    ++p_cur;
+                }
+            }
+            if (p_cur > p_start) {
+                ranges.emplace_back(p_start, p_cur);
+            }
+        }
+
+        const size_t actual_parts = ranges.size();
+        std::vector<std::vector<int32_t>> partials(actual_parts);
+        std::vector<std::thread> workers;
+        workers.reserve(actual_parts > 0 ? actual_parts - 1 : 0);
+        std::mutex exc_mu;
+        std::exception_ptr worker_exc;
+        struct ThreadJoinGuard {
+            std::vector<std::thread>& v;
+            ~ThreadJoinGuard() {
+                for (auto& t : v) {
+                    if (t.joinable()) t.join();
+                }
+            }
+        } join_guard{workers};
+
+        auto encode_range = [this, seg, &pieces](size_t b, size_t e, std::vector<int32_t>& dst) {
+            dst.reserve((e - b) * 2 + 16);
+            BpeScratch local_scratch;
+            local_scratch.init_cache(seg.size() / 4 + 4096);
+            for (size_t i = b; i < e; ++i) {
+                const PieceSpan sp = pieces[i];
+                bpe_encode_chunk(seg.substr(sp.off, sp.len), dst, local_scratch);
+            }
+        };
+
+        for (size_t t = 1; t < actual_parts; ++t) {
+            workers.emplace_back([&, t]() {
+                try {
+                    encode_range(ranges[t].first, ranges[t].second, partials[t]);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(exc_mu);
+                    if (!worker_exc) worker_exc = std::current_exception();
+                }
+            });
+        }
+        if (actual_parts > 0) {
+            encode_range(ranges[0].first, ranges[0].second, partials[0]);
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+        if (worker_exc) std::rethrow_exception(worker_exc);
+
+        size_t total_add = 0;
+        for (const auto& p : partials) total_add += p.size();
+        if (out.empty() && !partials.empty()) {
+            out = std::move(partials[0]);
+            out.reserve(total_add);
+            for (size_t t = 1; t < partials.size(); ++t) {
+                out.insert(out.end(), partials[t].begin(), partials[t].end());
+            }
+        } else {
+            out.reserve(out.size() + total_add);
+            for (const auto& p : partials) {
+                out.insert(out.end(), p.begin(), p.end());
+            }
+        }
+    }
 
     static size_t longest_common_prefix(std::string_view a, std::string_view b) noexcept {
         const size_t lim = (std::min)(a.size(), b.size());
@@ -1175,6 +1799,21 @@ protected:
     }
 
     void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        scan_qwen4_pieces(seg, [&](size_t start, size_t len) {
+            bpe_encode_chunk(seg.substr(start, len), out, scratch);
+        });
+    }
+
+    void pretokenize_segment(std::string_view seg, std::vector<PieceSpan>& pieces) const override {
+        pieces.clear();
+        pieces.reserve((seg.size() >> 2) + 8);
+        scan_qwen4_pieces(seg, [&](size_t start, size_t len) {
+            pieces.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(len)});
+        });
+    }
+
+    template <typename EmitFn>
+    static void scan_qwen4_pieces(std::string_view seg, EmitFn&& emit) {
         const size_t n = seg.size();
         size_t pos = 0;
         auto lower_ascii = [](uint32_t c) noexcept -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
@@ -1191,7 +1830,7 @@ protected:
                 const uint32_t c1 = lower_ascii(peek_utf8(seg, p1, p2));
                 if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
                     pos = p2;
-                    bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                    emit(start, pos - start);
                     continue;
                 }
                 if (p2 < n) {
@@ -1199,7 +1838,7 @@ protected:
                     const uint32_t c2 = lower_ascii(peek_utf8(seg, p2, p3));
                     if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
                         pos = p3;
-                        bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                        emit(start, pos - start);
                         continue;
                     }
                 }
@@ -1212,7 +1851,7 @@ protected:
                     if (!is_lm(peek_utf8(seg, pos, nxt))) break;
                     pos = nxt;
                 }
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             if (cp0 != '\r' && cp0 != '\n' && !is_unicode_letter(cp0) && !is_unicode_number(cp0) && p1 < n) {
@@ -1224,14 +1863,14 @@ protected:
                         if (!is_lm(peek_utf8(seg, pos, nxt))) break;
                         pos = nxt;
                     }
-                    bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                    emit(start, pos - start);
                     continue;
                 }
             }
             // Branch 3: \p{N} (single digit!)
             if (is_unicode_number(cp0)) {
                 pos = p1;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
@@ -1243,7 +1882,7 @@ protected:
                     pos = nxt;
                 }
                 while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n')) ++pos;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             // Branch 5/6/7: \s*[\r\n]+ | \s+(?!\S) | \s+
@@ -1268,12 +1907,12 @@ protected:
                 } else {
                     pos = j; // \s+
                 }
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             // Fallback single codepoint
             pos = p1;
-            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+            emit(start, pos - start);
         }
     }
 };
@@ -1344,6 +1983,21 @@ protected:
     }
 
     void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        scan_muse_pieces(seg, [&](size_t start, size_t len) {
+            bpe_encode_chunk(seg.substr(start, len), out, scratch);
+        });
+    }
+
+    void pretokenize_segment(std::string_view seg, std::vector<PieceSpan>& pieces) const override {
+        pieces.clear();
+        pieces.reserve((seg.size() >> 2) + 8);
+        scan_muse_pieces(seg, [&](size_t start, size_t len) {
+            pieces.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(len)});
+        });
+    }
+
+    template <typename EmitFn>
+    static void scan_muse_pieces(std::string_view seg, EmitFn&& emit) {
         const size_t n = seg.size();
         size_t pos = 0;
         auto lower_ascii = [](uint32_t c) noexcept -> uint32_t { return (c >= 'A' && c <= 'Z') ? (c + 32) : c; };
@@ -1427,24 +2081,24 @@ protected:
             // Branch 1: [^\r\n\p{L}\p{N}]? U* L+ contraction?
             if (pref && try_branch1_at(p1, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             if (try_branch1_at(pos, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
             // Branch 2: [^\r\n\p{L}\p{N}]? U+ L* contraction?
             if (pref && try_branch2_at(p1, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             if (try_branch2_at(pos, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
@@ -1458,7 +2112,7 @@ protected:
                     pos = nxt;
                     ++cnt;
                 }
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
@@ -1471,7 +2125,7 @@ protected:
                     pos = nxt;
                 }
                 while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n' || seg[pos] == '/')) ++pos;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
@@ -1497,13 +2151,13 @@ protected:
                 } else {
                     pos = j; // \s+
                 }
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
             // Fallback single codepoint
             pos = p1;
-            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+            emit(start, pos - start);
         }
     }
 };
@@ -1577,6 +2231,21 @@ protected:
     }
 
     void encode_normal_segment_fast(std::string_view seg, std::vector<int32_t>& out, BpeScratch& scratch) const override {
+        scan_tekken_pieces(seg, [&](size_t start, size_t len) {
+            bpe_encode_chunk(seg.substr(start, len), out, scratch);
+        });
+    }
+
+    void pretokenize_segment(std::string_view seg, std::vector<PieceSpan>& pieces) const override {
+        pieces.clear();
+        pieces.reserve((seg.size() >> 2) + 8);
+        scan_tekken_pieces(seg, [&](size_t start, size_t len) {
+            pieces.push_back({static_cast<uint32_t>(start), static_cast<uint32_t>(len)});
+        });
+    }
+
+    template <typename EmitFn>
+    static void scan_tekken_pieces(std::string_view seg, EmitFn&& emit) {
         const size_t n = seg.size();
         size_t pos = 0;
 
@@ -1642,24 +2311,24 @@ protected:
             // Branch 1: [^\r\n\p{L}\p{N}]? U* L+
             if (pref && try_branch1_at(p1, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             if (try_branch1_at(pos, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
             // Branch 2: [^\r\n\p{L}\p{N}]? U+ L*
             if (pref && try_branch2_at(p1, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
             if (try_branch2_at(pos, end)) {
                 pos = end;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
@@ -1683,7 +2352,7 @@ protected:
                         (void)peek_utf8(seg, pos, nxt);
                         pos = nxt;
                     }
-                    bpe_encode_chunk(seg.substr(chunk_start, pos - chunk_start), out, scratch);
+                    emit(chunk_start, pos - chunk_start);
                     rem -= take;
                     take = 3;
                 }
@@ -1699,7 +2368,7 @@ protected:
                     pos = nxt;
                 }
                 while (pos < n && (seg[pos] == '\r' || seg[pos] == '\n' || seg[pos] == '/')) ++pos;
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
@@ -1725,13 +2394,13 @@ protected:
                 } else {
                     pos = j; // \s+
                 }
-                bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+                emit(start, pos - start);
                 continue;
             }
 
             // Fallback single codepoint
             pos = p1;
-            bpe_encode_chunk(seg.substr(start, pos - start), out, scratch);
+            emit(start, pos - start);
         }
     }
 };

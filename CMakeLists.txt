@@ -436,11 +436,51 @@ if(PHYLOTIC_BUILD_TESTS)
         set_tests_properties(test_track_d_d5_logprobs_api PROPERTIES LABELS "inner;core;cpu")
         list(APPEND _phylotic_inner_build_targets test_track_d_d5_logprobs_api)
 
+        add_executable(test_d5_p5_tok_and_json_fsm
+            tests/test_d5_p5_tok_and_json_fsm.cpp
+        )
+        set_source_files_properties(tests/test_d5_p5_tok_and_json_fsm.cpp PROPERTIES
+            LANGUAGE CUDA
+        )
+        set_target_properties(test_d5_p5_tok_and_json_fsm PROPERTIES
+            CUDA_SEPARABLE_COMPILATION OFF
+        )
+        target_include_directories(test_d5_p5_tok_and_json_fsm PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CMAKE_CURRENT_SOURCE_DIR}/kernels
+        )
+        target_compile_options(test_d5_p5_tok_and_json_fsm PRIVATE
+            $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>
+            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<CXX_COMPILER_ID:MSVC>>:-Xcompiler=$<IF:$<CONFIG:Debug>,/MTd,/MT>,/EHsc,/utf-8,/bigobj,/UNDEBUG>
+            $<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CXX_COMPILER_ID:MSVC>>>:-UNDEBUG>
+        )
+        target_link_libraries(test_d5_p5_tok_and_json_fsm PRIVATE
+            CUDA::cudart
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_d5_p5_tok_and_json_fsm
+            COMMAND $<TARGET_FILE:test_d5_p5_tok_and_json_fsm>
+                --fixtures-dir "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures"
+        )
+        set_tests_properties(test_d5_p5_tok_and_json_fsm PROPERTIES
+            LABELS "inner;core;gpu"
+            RUN_SERIAL TRUE
+        )
+        list(APPEND _phylotic_inner_build_targets test_d5_p5_tok_and_json_fsm)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
         set_tests_properties(py_phase_e_cli_selftest PROPERTIES LABELS "inner;core;cpu")
+
+        add_test(NAME py_d7_step5b_regression_gates
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_d7_step5b_regression_gates.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_d7_step5b_regression_gates PROPERTIES LABELS "inner;core;cpu")
 
         add_executable(test_runner_seam
             tests/test_runner_seam.cpp

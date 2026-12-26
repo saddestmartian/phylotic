@@ -57,6 +57,7 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 #include "chat_template.hpp"
 #include "dashboard_html.hpp"
 #include "json_mini.hpp"
+#include "json_schema_fsm.hpp"
 
 namespace optc {
 
@@ -110,6 +111,8 @@ struct GenerateRequest {
     bool logprobs = false;
     int top_logprobs = 0; // clamped to 0..20
     LogprobCallback on_token_logprob;
+    // OpenAI response_format / json_schema structured outputs (Track D5; zero overhead when kind == Text)
+    ResponseFormatSpec response_format;
 };
 
 struct GenerateStats {
@@ -898,6 +901,14 @@ public:
         return GenDrainGuard(this, std::move(lk), did_drain);
     }
 
+    void set_response_format_supported(bool enabled) noexcept {
+        response_format_supported_.store(enabled, std::memory_order_release);
+    }
+
+    bool response_format_supported() const noexcept {
+        return response_format_supported_.load(std::memory_order_acquire);
+    }
+
     void set_switching(bool active, std::string state = "idle", int progress = 0) {
         switching_.store(active, std::memory_order_release);
         {
@@ -1217,6 +1228,52 @@ public:
             const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), tlp->num));
             req.top_logprobs = static_cast<int>(clamped);
         }
+        if (const auto* rf = root.get("response_format")) {
+            if (rf->kind == JsonVal::JNull) {
+                // Explicit null treated as omitted -> default Text
+            } else if (rf->kind != JsonVal::JObj) {
+                return false;
+            } else {
+                const JsonVal* rtype = rf->get("type");
+                if (!rtype || rtype->kind != JsonVal::JStr) {
+                    return false;
+                }
+                if (rtype->str == "text") {
+                    req.response_format = ResponseFormatSpec{};
+                    req.response_format.kind = ResponseFormatKind::Text;
+                } else if (rtype->str == "json_object") {
+                    req.response_format = ResponseFormatSpec{};
+                    req.response_format.kind = ResponseFormatKind::JsonObject;
+                } else if (rtype->str == "json_schema") {
+                    const JsonVal* js_obj = rf->get("json_schema");
+                    if (!js_obj || js_obj->kind != JsonVal::JObj) {
+                        return false;
+                    }
+                    const JsonVal* schema = js_obj->get("schema");
+                    if (!schema || schema->kind != JsonVal::JObj) {
+                        return false;
+                    }
+                    ResponseFormatSpec spec;
+                    spec.kind = ResponseFormatKind::JsonSchema;
+                    if (const JsonVal* nm = js_obj->get("name")) {
+                        if (nm->kind != JsonVal::JStr) return false;
+                        spec.schema_name = nm->str;
+                    }
+                    if (const JsonVal* st_flag = js_obj->get("strict")) {
+                        if (st_flag->kind != JsonVal::JBool) return false;
+                        spec.strict = st_flag->b;
+                    }
+                    spec.schema_json = json_val_to_string(*schema);
+                    std::string compile_err;
+                    if (!JsonSchemaFsm::compile(spec, nullptr, &compile_err)) {
+                        return false;
+                    }
+                    req.response_format = std::move(spec);
+                } else {
+                    return false;
+                }
+            }
+        }
         if (const auto* ec = root.get("echo"); ec && ec->kind == JsonVal::JBool) {
             req.echo = ec->b;
         }
@@ -1489,6 +1546,7 @@ private:
     TokenizeFn tokenize_cb_;
 
     // Live mid-generation & rolling session telemetry (zero GPU sync overhead)
+    std::atomic<bool> response_format_supported_{false};
     std::atomic<bool> active_gen_{false};
     std::atomic<int> active_gen_count_{0};
     std::atomic<bool> live_exact_tokens_{false};
@@ -2481,6 +2539,11 @@ private:
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body or missing 'prompt'\"}");
                 return;
             }
+            if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":\"response_format is not yet enabled for the active runner\"}");
+                return;
+            }
             RequestProgress progress;
             IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire);
             bool sse_started = false;
@@ -2724,6 +2787,11 @@ private:
             GenerateRequest req;
             if (!parse_request_json_checked(body, cur_model_id, req)) {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+                return;
+            }
+            if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":\"response_format is not yet enabled for the active runner\"}");
                 return;
             }
             RequestProgress progress;
@@ -3007,6 +3075,11 @@ private:
             GenerateRequest req;
             if (!parse_request_json_checked(body, cur_model_id, req)) {
                 send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+                return;
+            }
+            if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":\"response_format is not yet enabled for the active runner\"}");
                 return;
             }
             RequestProgress progress;
