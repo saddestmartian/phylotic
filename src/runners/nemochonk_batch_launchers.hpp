@@ -694,4 +694,106 @@ extern void launch_nemo_batch_dflash2_extract_draft_tokens(
     const int32_t* vocab_ids = nullptr,
     cudaStream_t stream = nullptr);
 
+// ============================================================================
+// Group H — Track D3b (`A7-v2`): Batch StrideKV (`s=2`) & 8-Tok Micro-Page Cold-KV
+// ============================================================================
+
+// Record per-slot prev_pos on even steps & advance batch `d_stride_step` at end of decode step.
+extern void launch_nemo_batch_stride_record_prev_pos(
+    const int32_t* d_row_slot_ids,
+    const int32_t* d_row_pos_ids,
+    const int32_t* d_stride_step,
+    int32_t*       d_slot_prev_pos, // [max_slots]
+    int B, int max_slots, int stride_s,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_stride_advance(
+    int32_t*       d_stride_step,
+    const int32_t* d_row_slot_ids,
+    const int32_t* d_row_pos_ids,
+    int B, int max_slots, int topk,
+    cudaStream_t stream = nullptr);
+
+// Ensure newly-written self-token(s) [prev_pos+1 .. row_pos] are in `d_topk[r, 0..topk-1]`
+// on odd StrideKV reuse steps (or always when `force_patch == true` for Cold-KV boundary safety).
+extern void launch_nemo_batch_stride_patch_self_tokens(
+    int32_t*       d_topk,          // [B, topk]
+    const int32_t* d_row_slot_ids,  // [B]
+    const int32_t* d_row_pos_ids,   // [B]
+    const int32_t* d_stride_step,   // optional [1]
+    const int32_t* d_slot_prev_pos, // optional [max_slots]
+    int B, int max_slots, int topk, int stride_s, bool force_patch,
+    cudaStream_t stream = nullptr);
+
+// Stride-gated batch FP8 DSA score & radix top-k (1-instruction early exit on odd StrideKV steps!)
+extern void launch_nemo_batch_dsa_score_fp8_strided(
+    const __half*              q_idx,
+    const __half*              w_idx,
+    const NemoBatchKvPoolDesc& kv_desc,
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_slot_ids,
+    const int32_t*             d_row_pos_ids,
+    float*                     scores,
+    int R_tile, int max_kv_len, int score_stride,
+    int   topk, float weight_scale,
+    int   stride_s, const int32_t* d_stride_step,
+    cudaStream_t stream = nullptr);
+
+extern void launch_nemo_batch_dsa_topk_select_strided(
+    const float*   scores,
+    const int32_t* d_row_slot_ids,
+    const int32_t* d_row_pos_ids,
+    int32_t*       topk_indices,
+    int R_tile, int score_stride,
+    int topk, int max_slots,
+    int stride_s, const int32_t* d_stride_step,
+    cudaStream_t stream = nullptr);
+
+// Cold-skipping batch resident FP8 DSA scorer over `kv_desc` `sub[2]`/`sub[3]` & `d_blk_to_slot` (`blk_shift=3`)
+extern void launch_nemo_batch_dsa_score_resident_fp8(
+    const __half*              q_idx,          // [R_tile, 4, 128]
+    const __half*              w_idx,          // [R_tile, 4]
+    const NemoBatchKvPoolDesc& kv_desc,
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_slot_ids, // [R_tile]
+    const int32_t*             d_row_pos_ids,  // [R_tile]
+    const int32_t*             d_blk_to_slot,  // [max_blocks]
+    int                        blks_per_slot,  // req_base = slot * blks_per_slot
+    int                        max_blocks,
+    float*                     scores,         // [R_tile, score_stride]
+    int R_tile, int max_kv_len, int score_stride,
+    int topk, float weight_scale,
+    int stride_s = 1, const int32_t* d_stride_step = nullptr,
+    cudaStream_t stream = nullptr);
+
+// Batch 8-token micro-page Cold-KV scatter (`K8V8` / `K4V4`)
+extern void launch_nemo_batch_qsa_kv_scatter_cold8(
+    const __half*  K_in,               // [R_total, 256]
+    const __half*  V_in,               // [R_total, 256]
+    uint8_t*       d_hot_kv,           // [hot_cap, 4096 or 2048]
+    float*         d_hot_sc,           // [hot_cap, 16]
+    const int32_t* d_scatter_phys_blk, // [R_total]
+    const int32_t* d_row_slot_ids,     // [R_total] (< 0 || >= max_slots -> skip)
+    const int32_t* d_row_pos_ids,      // [R_total]
+    int R_total, int max_slots, bool is_k4v4,
+    cudaStream_t stream = nullptr);
+
+// Batch 8-token micro-page Cold-KV Split-KV FlashDecode (`K8V8` / `K4V4`, reuses combine kernel!)
+extern void launch_nemo_batch_qsa_decode_cold8(
+    const __half*  Q,              // [B, Hq, 256]
+    const uint8_t* d_hot_kv,       // [hot_cap, 4096 or 2048]
+    const float*   d_hot_sc,       // [hot_cap, 16]
+    const int32_t* d_blk_to_slot,  // [max_blocks]
+    int            blks_per_slot,
+    int            max_blocks,
+    const int32_t* d_row_slot_ids, // [B]
+    const int32_t* d_row_pos_ids,  // [B]
+    const int32_t* d_sparse_idx,   // optional [B, topk]
+    int            topk,
+    void*          scratch,
+    __half*        out,            // [B, Hq, 256]
+    int B, int Hq, int n_splits, int max_slots, bool is_k4v4,
+    float scale         = 0.0625f,
+    cudaStream_t stream = nullptr);
+
 } // namespace optc::nemo_batch

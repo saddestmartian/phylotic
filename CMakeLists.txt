@@ -723,6 +723,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_phase2_nemochonk_ops tests/test_phase2_nemochonk_ops.cu outer nano)
         phylotic_add_cuda_test(test_nemochonk_batch_parity tests/test_nemochonk_batch_parity.cu inner nano)
         target_sources(test_nemochonk_batch_parity PRIVATE src/runners/nemochonk_batch_kernels.cu)
+        phylotic_add_cuda_test(test_track_d_nano_deepselect tests/test_track_d_nano_deepselect.cu inner nano)
+        target_sources(test_track_d_nano_deepselect PRIVATE
+            src/runners/nemochonk_ops_kernels.cu
+            src/runners/nemochonk_batch_kernels.cu
+        )
     endif()
 
     if(_scope_flash_next)

@@ -13,6 +13,7 @@
 
 #include "nemochonk_ops.cuh"
 #include "vocab_block_v1.cuh"
+#include "cold_kv_deepselect.cuh"
 
 #include <cstddef>
 #include <cstring>
@@ -1086,7 +1087,11 @@ void nemo_set_dsa_cond_handles_kernel(
     const int32_t* __restrict__ d_tree_sz, // nullptr for non-tree
     int T_cap,
     int idx_budget,
-    DsaCondHandleArray handles
+    DsaCondHandleArray handles,
+    int stride_s,
+    const int32_t* __restrict__ d_stride_step,
+    int32_t* __restrict__ d_stride_prev_pos,
+    int32_t* __restrict__ d_xfer_counts_to_zero
 ) {
     if (blockIdx.x != 0) return;
     const int tid = static_cast<int>(threadIdx.x);
@@ -1096,10 +1101,77 @@ void nemo_set_dsa_cond_handles_kernel(
     for (int i = tid; i < n_eff; i += 32) {
         if (__ldg(d_pos_ptr + i) + 1 > idx_budget) over = true;
     }
-    const uint32_t need = __any_sync(0xffffffffu, over) ? 1u : 0u;
+    const bool any_over = (__any_sync(0xffffffffu, over) != 0);
+    const int32_t step_idx = (d_stride_step != nullptr) ? __ldg(d_stride_step) : 0;
+    const bool stride_run = (stride_s <= 1) || ((step_idx % stride_s) == 0);
+    const uint32_t need = (any_over && stride_run) ? 1u : 0u;
     if (tid < handles.count) {
         cudaGraphSetConditional(handles.h[tid], need);
     }
+    if (tid == 0) {
+        if (need != 0u && d_stride_prev_pos != nullptr && n_eff > 0) {
+            *d_stride_prev_pos = __ldg(d_pos_ptr + 0);
+        }
+        if (d_xfer_counts_to_zero != nullptr) {
+            d_xfer_counts_to_zero[0] = 0;
+            d_xfer_counts_to_zero[1] = 0;
+            d_xfer_counts_to_zero[2] = 0;
+        }
+    }
+}
+
+static __global__ __launch_bounds__(32, 1)
+void nemo_stride_step_advance_kernel(
+    int32_t* __restrict__ d_stride_step,
+    const int32_t* __restrict__ d_pos_ptr,
+    const int32_t* __restrict__ d_tree_sz,
+    int T_cap,
+    int idx_budget
+) {
+    if (blockIdx.x != 0 || d_stride_step == nullptr) return;
+    const int tid = static_cast<int>(threadIdx.x);
+    int n_eff = (d_tree_sz != nullptr) ? __ldg(d_tree_sz) : T_cap;
+    if (n_eff > T_cap) n_eff = T_cap;
+    bool over = false;
+    for (int i = tid; i < n_eff; i += 32) {
+        if (__ldg(d_pos_ptr + i) + 1 > idx_budget) over = true;
+    }
+    const bool any_over = (__any_sync(0xffffffffu, over) != 0);
+    if (tid == 0) {
+        *d_stride_step = any_over ? (*d_stride_step + 1) : 0;
+    }
+}
+
+static __global__ __launch_bounds__(32, 4)
+void nemo_zero_xfer_counts_kernel(int32_t* __restrict__ d_xfer_counts) {
+    if (threadIdx.x < 3 && d_xfer_counts != nullptr) {
+        d_xfer_counts[threadIdx.x] = 0;
+    }
+}
+
+static __global__ __launch_bounds__(64, 4)
+void nemo_fill_row_lens_kernel(
+    const int32_t* __restrict__ d_pos_ids,
+    const int32_t* __restrict__ d_tree_size,
+    int32_t* __restrict__ d_row_lens,
+    int bs
+) {
+    const int b = static_cast<int>(blockIdx.x) * 64 + static_cast<int>(threadIdx.x);
+    if (b >= bs || d_row_lens == nullptr || d_pos_ids == nullptr) return;
+    if (d_tree_size != nullptr) {
+        int T_eff = __ldg(d_tree_size);
+        if (T_eff > kernels::nemochonk::kTreeDFlashMaxNodes) T_eff = kernels::nemochonk::kTreeDFlashMaxNodes;
+        if (T_eff < 1) T_eff = 1;
+        d_row_lens[b] = (b < T_eff) ? (__ldg(d_pos_ids) + T_eff) : 0;
+    } else {
+        d_row_lens[b] = __ldg(d_pos_ids + b) + 1;
+    }
+}
+
+static __global__ __launch_bounds__(256, 4)
+void nemo_fill_dense_blk_toks_kernel(int32_t* __restrict__ d_ids, int n_blks) {
+    const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (i < n_blks) d_ids[i] = i << 3;
 }
 
 static __global__ __launch_bounds__(32, 1)
@@ -2267,10 +2339,22 @@ void launch_spec_while_init(
 
 void launch_set_dsa_cond_handles(
     const int32_t* d_pos_ptr, const int32_t* d_tree_sz,
-    int T_cap, int idx_budget, DsaCondHandleArray handles, cudaStream_t stream
+    int T_cap, int idx_budget, DsaCondHandleArray handles, cudaStream_t stream,
+    int stride_s, const int32_t* d_stride_step,
+    int32_t* d_stride_prev_pos, int32_t* d_xfer_counts_to_zero
 ) {
     nemo_set_dsa_cond_handles_kernel<<<1, 32, 0, stream>>>(
-        d_pos_ptr, d_tree_sz, T_cap, idx_budget, handles);
+        d_pos_ptr, d_tree_sz, T_cap, idx_budget, handles,
+        stride_s, d_stride_step, d_stride_prev_pos, d_xfer_counts_to_zero);
+}
+
+void launch_stride_step_advance(
+    int32_t* d_stride_step, const int32_t* d_pos_ptr, const int32_t* d_tree_sz,
+    int T_cap, int idx_budget, cudaStream_t stream
+) {
+    if (d_stride_step == nullptr) return;
+    nemo_stride_step_advance_kernel<<<1, 32, 0, stream>>>(
+        d_stride_step, d_pos_ptr, d_tree_sz, T_cap, idx_budget);
 }
 
 void launch_spec_while_epilogue(
@@ -2382,6 +2466,601 @@ void launch_unpad_o_from16(
     const __half* O_pad, __half* O_out, int T, int Hq, cudaStream_t stream
 ) {
     nemo_unpad_o_from16_kernel<<<dim3(Hq, T), 256, 0, stream>>>(O_pad, O_out, T, Hq);
+}
+
+// ============================================================================
+// Track D3b (`A7-v2`): DeepSelect v2 8-Token Micro-Page Cold-KV + StrideKV
+// ============================================================================
+void launch_nemo_lerp_q_idx_fp16(
+    __half* d_idx_q, const __half* d_idx_q_prev, const uint8_t* d_valid,
+    int n_elems, cudaStream_t stream
+) {
+    kernels::nemochonk::nemo_lerp_q_idx_fp16(d_idx_q, d_idx_q_prev, d_valid, n_elems, stream);
+}
+
+void launch_nemo_save_q_idx_prev(
+    const __half* d_idx_q, __half* d_idx_q_prev, uint8_t* d_valid,
+    int n_elems, cudaStream_t stream
+) {
+    kernels::nemochonk::nemo_save_q_idx_prev(d_idx_q, d_idx_q_prev, d_valid, n_elems, stream);
+}
+
+void launch_nemo_stride_patch_self_tokens(
+    int32_t* d_topk, const int32_t* d_pos_ids,
+    const int32_t* d_stride_step, const int32_t* d_stride_prev_pos,
+    int T_cap, int topk, int stride_s, bool force_patch, cudaStream_t stream
+) {
+    kernels::nemochonk::nemo_stride_patch_self_tokens(
+        d_topk, d_pos_ids, nullptr, nullptr, nullptr,
+        d_stride_step, d_stride_prev_pos, T_cap, topk, stride_s, /*is_tree=*/false, force_patch, stream);
+}
+
+void launch_nemo_stride_patch_self_tokens_tree_plan(
+    int32_t* d_topk, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* d_stride_step, const int32_t* d_stride_prev_pos,
+    int T_cap, int topk, int stride_s, bool force_patch, cudaStream_t stream
+) {
+    if (d_plan == nullptr) return;
+    kernels::nemochonk::nemo_stride_patch_self_tokens(
+        d_topk,
+        d_plan->kv_slot, d_plan->depth, d_plan->ancestor_mask, &d_plan->size,
+        d_stride_step, d_stride_prev_pos, T_cap, topk, stride_s, /*is_tree=*/true, force_patch, stream);
+}
+
+struct ColdKvV2Handle {
+    struct LayerBufs {
+        uint8_t*  h_kv           = nullptr;
+        float*    h_sc           = nullptr;
+        uint8_t*  d_host_kv_uva  = nullptr;
+        float*    d_host_sc_uva  = nullptr;
+        uint8_t*  d_hot_kv       = nullptr;
+        float*    d_hot_sc       = nullptr;
+        int32_t*  d_blk_to_slot  = nullptr;
+        int32_t*  d_slot_to_blk  = nullptr;
+        uint8_t*  d_slot_dirty   = nullptr;
+        uint8_t*  d_slot_ref     = nullptr;
+        uint32_t* d_slot_pin_gen = nullptr;
+        int32_t*  d_clock_hand   = nullptr;
+        uint32_t* d_cur_pin_gen  = nullptr;
+    };
+
+    int  n_qsa         = 0;
+    bool is_k4v4       = false;
+    int  max_blocks    = 0;
+    int  hot_cap       = 0;
+    int  max_bs        = 1;
+    int  max_topk      = 2048;
+    int  io_depth      = 256;
+    int  stride_s      = 1;
+    int  max_scatter_T = 64;
+    int  raw_miss_cap  = 0;
+    kernels::deepselect::ColdKvCodecSpec codec{};
+
+    std::vector<LayerBufs> layers;
+
+    // Shared GPU queues & v2 state
+    int32_t*  d_evict_slot     = nullptr;
+    int32_t*  d_evict_blk      = nullptr;
+    int32_t*  d_miss_slot      = nullptr;
+    int32_t*  d_miss_blk       = nullptr;
+    int32_t*  d_raw_miss_idx   = nullptr;
+    int32_t*  d_raw_miss_blk   = nullptr;
+    int32_t*  d_xfer_counts    = nullptr; // [3]
+    int32_t*  d_hot_slots      = nullptr; // [max_bs * max_topk]
+    int32_t*  d_prev_hot_slots = nullptr; // [n_qsa * max_bs * max_topk]
+    int32_t*  d_scatter_phys   = nullptr; // [max_scatter_T]
+    float*    d_price          = nullptr; // [n_qsa]
+    float*    d_delta          = nullptr; // [max_bs]
+    int32_t*  d_req_bases      = nullptr; // [max_bs]
+    int32_t*  d_step_idx       = nullptr; // [1]
+    // Quantized Q_idx & row_lens scratch for `score_resident_fp8` & `residency_bonus`
+    uint8_t*  d_q_fp8          = nullptr; // [max_bs * 4 * 128]
+    float*    d_q_weff         = nullptr; // [max_bs * 4]
+    int32_t*  d_row_lens       = nullptr; // [max_bs]
+    int32_t*  d_dense_ids      = nullptr; // [256] for dense prefill resident check
+    // Device pointer tables for Tree-DFlash2 all-layer cold8 compaction
+    uint8_t** d_hot_kv_ptrs    = nullptr; // [n_qsa]
+    float**   d_hot_sc_ptrs    = nullptr; // [n_qsa]
+    int32_t** d_b2s_ptrs       = nullptr; // [n_qsa]
+    uint8_t** d_dirty_ptrs     = nullptr; // [n_qsa]
+
+    cudaStream_t             st_io = nullptr;
+    std::vector<cudaEvent_t> ev_reqs_ready;
+    std::vector<cudaEvent_t> ev_io_done;
+
+    ~ColdKvV2Handle() { destroy(); }
+
+    void destroy() noexcept {
+        if (st_io) (void)cudaStreamSynchronize(st_io);
+        for (auto& ls : layers) {
+            if (ls.h_kv)           { cudaFreeHost(ls.h_kv);       ls.h_kv = nullptr; }
+            if (ls.h_sc)           { cudaFreeHost(ls.h_sc);       ls.h_sc = nullptr; }
+            if (ls.d_hot_kv)       { cudaFree(ls.d_hot_kv);       ls.d_hot_kv = nullptr; }
+            if (ls.d_hot_sc)       { cudaFree(ls.d_hot_sc);       ls.d_hot_sc = nullptr; }
+            if (ls.d_blk_to_slot)  { cudaFree(ls.d_blk_to_slot);  ls.d_blk_to_slot = nullptr; }
+            if (ls.d_slot_to_blk)  { cudaFree(ls.d_slot_to_blk);  ls.d_slot_to_blk = nullptr; }
+            if (ls.d_slot_dirty)   { cudaFree(ls.d_slot_dirty);   ls.d_slot_dirty = nullptr; }
+            if (ls.d_slot_ref)     { cudaFree(ls.d_slot_ref);     ls.d_slot_ref = nullptr; }
+            if (ls.d_slot_pin_gen) { cudaFree(ls.d_slot_pin_gen); ls.d_slot_pin_gen = nullptr; }
+            if (ls.d_clock_hand)   { cudaFree(ls.d_clock_hand);   ls.d_clock_hand = nullptr; }
+            if (ls.d_cur_pin_gen)  { cudaFree(ls.d_cur_pin_gen);  ls.d_cur_pin_gen = nullptr; }
+        }
+        layers.clear();
+        auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_evict_slot); cf(d_evict_blk); cf(d_miss_slot); cf(d_miss_blk);
+        cf(d_raw_miss_idx); cf(d_raw_miss_blk); cf(d_xfer_counts);
+        cf(d_hot_slots); cf(d_prev_hot_slots); cf(d_scatter_phys);
+        cf(d_price); cf(d_delta); cf(d_req_bases); cf(d_step_idx);
+        cf(d_q_fp8); cf(d_q_weff); cf(d_row_lens); cf(d_dense_ids);
+        cf(d_hot_kv_ptrs); cf(d_hot_sc_ptrs); cf(d_b2s_ptrs); cf(d_dirty_ptrs);
+        for (auto& e : ev_reqs_ready) if (e) { cudaEventDestroy(e); e = nullptr; }
+        for (auto& e : ev_io_done)    if (e) { cudaEventDestroy(e); e = nullptr; }
+        ev_reqs_ready.clear();
+        ev_io_done.clear();
+        if (st_io) { cudaStreamDestroy(st_io); st_io = nullptr; }
+    }
+
+    kernels::deepselect::DeepSelectV2LayerDesc make_desc(int qi) const noexcept {
+        const auto& ls = layers[static_cast<size_t>(qi)];
+        int32_t* prev_layer_slots = (d_prev_hot_slots != nullptr)
+            ? (d_prev_hot_slots + static_cast<size_t>(qi) * static_cast<size_t>(max_bs) * static_cast<size_t>(max_topk))
+            : nullptr;
+        return kernels::deepselect::DeepSelectV2LayerDesc{
+            ls.d_hot_kv, ls.d_hot_sc, ls.d_host_kv_uva, ls.d_host_sc_uva,
+            ls.d_blk_to_slot, ls.d_slot_to_blk, ls.d_slot_dirty, ls.d_slot_ref,
+            ls.d_slot_pin_gen, ls.d_clock_hand, ls.d_cur_pin_gen,
+            d_evict_slot, d_evict_blk, d_miss_slot, d_miss_blk,
+            d_raw_miss_idx, d_raw_miss_blk, d_xfer_counts,
+            d_req_bases, d_price, prev_layer_slots, d_step_idx,
+            max_blocks, hot_cap, codec.Hkv, raw_miss_cap,
+            codec.kv_blk_bytes, codec.sc_floats, codec.blk_shift, codec.tok_shift, codec.page_shift,
+            qi, io_depth, stride_s
+        };
+    }
+};
+
+ColdKvV2Handle* create_cold_kv_v2(
+    int n_qsa_layers, bool is_k4v4, int total_logical_blocks, int hot_blocks_per_layer,
+    int max_bs, int max_topk, int io_depth, int stride_s, int max_scatter_T,
+    size_t* out_vram_bytes, size_t* out_host_bytes
+) {
+    using namespace kernels::deepselect;
+    if (n_qsa_layers <= 0 || total_logical_blocks <= 0) return nullptr;
+    auto* h = new ColdKvV2Handle{};
+    try {
+        h->codec = get_cold_kv_codec_spec(
+            is_k4v4 ? ColdKvCodec::NANO_K4V4_8TOK_H1 : ColdKvCodec::NANO_K8V8_8TOK_H1);
+        const int page_blks = 1 << h->codec.page_shift; // 64
+        h->n_qsa         = n_qsa_layers;
+        h->is_k4v4       = is_k4v4;
+        h->max_blocks    = total_logical_blocks;
+        h->hot_cap       = std::max(page_blks, ((hot_blocks_per_layer + page_blks - 1) / page_blks) * page_blks);
+        h->max_bs        = std::max(1, std::min(max_bs, kMaxBatchV2));
+        h->max_topk      = std::max(1, max_topk);
+        h->io_depth      = std::max(2, io_depth);
+        h->stride_s      = std::max(1, stride_s);
+        h->max_scatter_T = std::max(64, max_scatter_T);
+        h->raw_miss_cap  = std::max(h->hot_cap, h->max_bs * h->max_topk);
+
+        size_t vram_b = 0ULL;
+        size_t host_b = 0ULL;
+        auto alloc_dev = [&]<typename T>(T*& ptr, size_t count) {
+            const size_t bytes = count * sizeof(T);
+            if (cudaMalloc(&ptr, bytes) != cudaSuccess) {
+                throw std::runtime_error("create_cold_kv_v2: cudaMalloc failed");
+            }
+            vram_b += bytes;
+        };
+
+        h->layers.resize(static_cast<size_t>(n_qsa_layers));
+        std::vector<uint8_t*> h_kv_ptrs(static_cast<size_t>(n_qsa_layers));
+        std::vector<float*>   h_sc_ptrs(static_cast<size_t>(n_qsa_layers));
+        std::vector<int32_t*> h_b2s_ptrs(static_cast<size_t>(n_qsa_layers));
+        std::vector<uint8_t*> h_dirty_ptrs(static_cast<size_t>(n_qsa_layers));
+
+        const size_t blk_kv_b  = static_cast<size_t>(h->codec.kv_blk_bytes);
+        const size_t blk_sc_f  = static_cast<size_t>(h->codec.sc_floats);
+        for (int qi = 0; qi < n_qsa_layers; ++qi) {
+            auto& ls = h->layers[static_cast<size_t>(qi)];
+            const size_t host_kv_bytes = static_cast<size_t>(h->max_blocks) * blk_kv_b;
+            const size_t host_sc_bytes = static_cast<size_t>(h->max_blocks) * blk_sc_f * sizeof(float);
+            if (cudaHostAlloc(&ls.h_kv, host_kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&ls.d_host_kv_uva, ls.h_kv, 0) != cudaSuccess ||
+                cudaHostAlloc(&ls.h_sc, host_sc_bytes, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer(&ls.d_host_sc_uva, ls.h_sc, 0) != cudaSuccess) {
+                throw std::runtime_error("create_cold_kv_v2: cudaHostAllocMapped failed for Nano 8-tok UVA slab");
+            }
+            host_b += host_kv_bytes + host_sc_bytes;
+
+            alloc_dev(ls.d_hot_kv,       static_cast<size_t>(h->hot_cap) * blk_kv_b);
+            alloc_dev(ls.d_hot_sc,       static_cast<size_t>(h->hot_cap) * blk_sc_f);
+            alloc_dev(ls.d_blk_to_slot,  static_cast<size_t>(h->max_blocks));
+            alloc_dev(ls.d_slot_to_blk,  static_cast<size_t>(h->hot_cap));
+            alloc_dev(ls.d_slot_dirty,   static_cast<size_t>(h->hot_cap));
+            alloc_dev(ls.d_slot_ref,     static_cast<size_t>(h->hot_cap));
+            alloc_dev(ls.d_slot_pin_gen, static_cast<size_t>(h->hot_cap));
+            alloc_dev(ls.d_clock_hand,   1ULL);
+            alloc_dev(ls.d_cur_pin_gen,  1ULL);
+
+            h_kv_ptrs[static_cast<size_t>(qi)]    = ls.d_hot_kv;
+            h_sc_ptrs[static_cast<size_t>(qi)]    = ls.d_hot_sc;
+            h_b2s_ptrs[static_cast<size_t>(qi)]   = ls.d_blk_to_slot;
+            h_dirty_ptrs[static_cast<size_t>(qi)] = ls.d_slot_dirty;
+        }
+
+        const size_t bs_topk = static_cast<size_t>(h->max_bs) * static_cast<size_t>(h->max_topk);
+        alloc_dev(h->d_evict_slot,     static_cast<size_t>(h->hot_cap));
+        alloc_dev(h->d_evict_blk,      static_cast<size_t>(h->hot_cap));
+        alloc_dev(h->d_miss_slot,      static_cast<size_t>(h->hot_cap));
+        alloc_dev(h->d_miss_blk,       static_cast<size_t>(h->hot_cap));
+        alloc_dev(h->d_raw_miss_idx,   static_cast<size_t>(h->raw_miss_cap));
+        alloc_dev(h->d_raw_miss_blk,   static_cast<size_t>(h->raw_miss_cap));
+        alloc_dev(h->d_xfer_counts,    3ULL);
+        alloc_dev(h->d_hot_slots,      bs_topk);
+        alloc_dev(h->d_prev_hot_slots, static_cast<size_t>(n_qsa_layers) * bs_topk);
+        alloc_dev(h->d_scatter_phys,   static_cast<size_t>(h->max_scatter_T));
+        alloc_dev(h->d_price,          static_cast<size_t>(n_qsa_layers));
+        alloc_dev(h->d_delta,          static_cast<size_t>(h->max_bs));
+        alloc_dev(h->d_req_bases,      static_cast<size_t>(h->max_bs));
+        alloc_dev(h->d_step_idx,       1ULL);
+        alloc_dev(h->d_q_fp8,          static_cast<size_t>(h->max_bs) * 4ULL * 128ULL);
+        alloc_dev(h->d_q_weff,         static_cast<size_t>(h->max_bs) * 4ULL);
+        alloc_dev(h->d_row_lens,       static_cast<size_t>(h->max_bs));
+        alloc_dev(h->d_dense_ids,      256ULL);
+        alloc_dev(h->d_hot_kv_ptrs,    static_cast<size_t>(n_qsa_layers));
+        alloc_dev(h->d_hot_sc_ptrs,    static_cast<size_t>(n_qsa_layers));
+        alloc_dev(h->d_b2s_ptrs,       static_cast<size_t>(n_qsa_layers));
+        alloc_dev(h->d_dirty_ptrs,     static_cast<size_t>(n_qsa_layers));
+
+        if (cudaMemset(h->d_req_bases, 0, static_cast<size_t>(h->max_bs) * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemset(h->d_prev_hot_slots, 0, static_cast<size_t>(n_qsa_layers) * bs_topk * sizeof(int32_t)) != cudaSuccess ||
+            cudaMemcpy(h->d_hot_kv_ptrs, h_kv_ptrs.data(), h_kv_ptrs.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(h->d_hot_sc_ptrs, h_sc_ptrs.data(), h_sc_ptrs.size() * sizeof(float*), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(h->d_b2s_ptrs, h_b2s_ptrs.data(), h_b2s_ptrs.size() * sizeof(int32_t*), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaMemcpy(h->d_dirty_ptrs, h_dirty_ptrs.data(), h_dirty_ptrs.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&h->st_io, cudaStreamNonBlocking) != cudaSuccess) {
+            throw std::runtime_error("create_cold_kv_v2: initialization failed");
+        }
+        nemo_fill_dense_blk_toks_kernel<<<1, 256>>>(h->d_dense_ids, 256);
+
+        h->ev_reqs_ready.assign(static_cast<size_t>(n_qsa_layers), nullptr);
+        h->ev_io_done.assign(static_cast<size_t>(n_qsa_layers), nullptr);
+        for (int qi = 0; qi < n_qsa_layers; ++qi) {
+            if (cudaEventCreateWithFlags(&h->ev_reqs_ready[static_cast<size_t>(qi)], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&h->ev_io_done[static_cast<size_t>(qi)],    cudaEventDisableTiming) != cudaSuccess) {
+                throw std::runtime_error("create_cold_kv_v2: cudaEventCreateWithFlags failed");
+            }
+        }
+        reset_cold_kv_v2(h, nullptr, /*reset_step_idx=*/true);
+        cudaDeviceSynchronize();
+        if (out_vram_bytes) *out_vram_bytes = vram_b;
+        if (out_host_bytes) *out_host_bytes = host_b;
+        return h;
+    } catch (...) {
+        delete h;
+        throw;
+    }
+}
+
+void destroy_cold_kv_v2(ColdKvV2Handle* handle) noexcept {
+    delete handle;
+}
+
+void reset_cold_kv_v2(ColdKvV2Handle* handle, cudaStream_t stream, bool reset_step_idx) {
+    if (!handle) return;
+    for (int qi = 0; qi < handle->n_qsa; ++qi) {
+        kernels::deepselect::launch_deepselect_v2_reset(
+            handle->make_desc(qi), stream, reset_step_idx && (qi == 0));
+    }
+}
+
+int cold_kv_v2_hot_cap(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->hot_cap : 0;
+}
+
+int cold_kv_v2_max_blocks(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->max_blocks : 0;
+}
+
+int cold_kv_v2_max_bs(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->max_bs : 0;
+}
+
+int cold_kv_v2_max_scatter_T(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->max_scatter_T : 0;
+}
+
+bool cold_kv_v2_is_k4v4(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->is_k4v4 : false;
+}
+
+int32_t* cold_kv_v2_xfer_counts(ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->d_xfer_counts : nullptr;
+}
+
+int32_t* cold_kv_v2_req_bases(ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->d_req_bases : nullptr;
+}
+
+uint8_t* cold_kv_v2_layer_hot_kv(ColdKvV2Handle* handle, int qi) noexcept {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return nullptr;
+    return handle->layers[static_cast<size_t>(qi)].d_hot_kv;
+}
+
+float* cold_kv_v2_layer_hot_sc(ColdKvV2Handle* handle, int qi) noexcept {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return nullptr;
+    return handle->layers[static_cast<size_t>(qi)].d_hot_sc;
+}
+
+const int32_t* cold_kv_v2_layer_blk_to_slot(const ColdKvV2Handle* handle, int qi) noexcept {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return nullptr;
+    return handle->layers[static_cast<size_t>(qi)].d_blk_to_slot;
+}
+
+void launch_cold_kv_v2_zero_xfer_counts(ColdKvV2Handle* handle, cudaStream_t stream) {
+    if (!handle) return;
+    nemo_zero_xfer_counts_kernel<<<1, 32, 0, stream>>>(handle->d_xfer_counts);
+}
+
+void launch_cold_kv_v2_residency_bonus(
+    ColdKvV2Handle* handle, int qi,
+    float* d_logits, const int32_t* d_pos_ids, const DFlash2TreePlanDevice* d_tree_plan,
+    const int32_t* d_req_bases, int bs, int n_cols, int score_stride, float base_scale,
+    cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || bs <= 0 || n_cols <= 0) return;
+    const int eff_bs = (bs <= handle->max_bs) ? bs : handle->max_bs;
+    int32_t* row_lens_ptr = nullptr;
+    if (d_tree_plan != nullptr) {
+        nemo_fill_row_lens_kernel<<<(eff_bs + 63) / 64, 64, 0, stream>>>(
+            d_tree_plan->kv_slot, &d_tree_plan->size, handle->d_row_lens, eff_bs);
+        row_lens_ptr = handle->d_row_lens;
+    } else if (d_pos_ids != nullptr) {
+        nemo_fill_row_lens_kernel<<<(eff_bs + 63) / 64, 64, 0, stream>>>(
+            d_pos_ids, nullptr, handle->d_row_lens, eff_bs);
+        row_lens_ptr = handle->d_row_lens;
+    }
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    kernels::deepselect::launch_deepselect_v2_residency_bonus(
+        d_logits, ls.d_blk_to_slot, d_req_bases, row_lens_ptr,
+        handle->d_price, handle->d_delta,
+        qi, eff_bs, n_cols, score_stride, handle->max_blocks,
+        /*blk_shift=*/3, base_scale, stream);
+}
+
+void launch_cold_kv_v2_prefetch_plan(
+    ColdKvV2Handle* handle, int qi,
+    const int32_t* d_selected_ids, const int32_t* d_row_valid_k, const int32_t* d_req_bases,
+    int bs, int topk, cudaStream_t st_prod,
+    int stride_s_override, const int32_t* d_step_idx_override, bool run_update_price,
+    bool record_event
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || bs <= 0 || topk <= 0) return;
+    const auto desc = handle->make_desc(qi);
+    kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+        desc, d_selected_ids, d_row_valid_k, d_req_bases, handle->d_hot_slots,
+        bs, topk, st_prod,
+        record_event ? handle->ev_reqs_ready[static_cast<size_t>(qi)] : nullptr,
+        stride_s_override, d_step_idx_override, /*step_idx=*/0, nullptr, run_update_price);
+}
+
+void launch_cold_kv_v2_record_reqs_ready(ColdKvV2Handle* handle, int qi, cudaStream_t st_prod) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return;
+    cudaEventRecord(handle->ev_reqs_ready[static_cast<size_t>(qi)], st_prod);
+}
+
+void launch_cold_kv_v2_io_async(ColdKvV2Handle* handle, int qi) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return;
+    const auto desc = handle->make_desc(qi);
+    kernels::deepselect::launch_deepselect_v2_io_async(
+        desc, handle->st_io,
+        handle->ev_reqs_ready[static_cast<size_t>(qi)],
+        handle->ev_io_done[static_cast<size_t>(qi)]);
+}
+
+void launch_cold_kv_v2_io_on_stream(ColdKvV2Handle* handle, int qi, cudaStream_t stream) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return;
+    const auto desc = handle->make_desc(qi);
+    kernels::deepselect::launch_deepselect_v2_io_async(desc, stream, nullptr, nullptr);
+}
+
+void launch_cold_kv_v2_wait_io(ColdKvV2Handle* handle, int qi, cudaStream_t st_cons) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return;
+    kernels::deepselect::launch_deepselect_v2_wait_io(
+        st_cons, handle->ev_io_done[static_cast<size_t>(qi)]);
+}
+
+void launch_cold_kv_v2_prepare_scatter(
+    ColdKvV2Handle* handle, int qi,
+    const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+    int T, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto desc = handle->make_desc(qi);
+    kernels::deepselect::launch_deepselect_v2_prepare_scatter(
+        desc, d_pos_ids, d_req_ids, d_req_bases, handle->d_scatter_phys, T, stream);
+}
+
+void launch_cold_kv_v2_scatter_prepared(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, int T, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto desc = handle->make_desc(qi);
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
+            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
+            K_in, V_in, desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids, T, stream);
+    }
+}
+
+void launch_cold_kv_v2_scatter(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+    int T, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto desc = handle->make_desc(qi);
+    const int chunk_cap = std::max(1, std::min(handle->max_scatter_T, std::max(64, handle->hot_cap * 4)));
+    for (int t0 = 0; t0 < T; t0 += chunk_cap) {
+        const int nt = (t0 + chunk_cap <= T) ? chunk_cap : (T - t0);
+        kernels::deepselect::launch_deepselect_v2_prepare_scatter(
+            desc, d_pos_ids + t0,
+            (d_req_ids != nullptr) ? (d_req_ids + t0) : nullptr,
+            d_req_bases, handle->d_scatter_phys, nt, stream);
+        if (handle->is_k4v4) {
+            kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
+                K_in + static_cast<size_t>(t0) * 256ULL,
+                V_in + static_cast<size_t>(t0) * 256ULL,
+                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream);
+        } else {
+            kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
+                K_in + static_cast<size_t>(t0) * 256ULL,
+                V_in + static_cast<size_t>(t0) * 256ULL,
+                desc.d_hot_kv, desc.d_hot_sc, handle->d_scatter_phys, d_pos_ids + t0, nt, stream);
+        }
+    }
+}
+
+void launch_cold_kv_v2_score_resident_fp8(
+    ColdKvV2Handle* handle, int qi,
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* k_fp8, const uint8_t* k_sc_ue8,
+    const int32_t* page_table, int page_table_stride,
+    const int32_t* d_pos_ids, const DFlash2TreePlanDevice* d_tree_plan,
+    const int32_t* d_req_bases, float* scores_out,
+    int bs, int n_cols, int score_stride, float weight_scale, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || bs <= 0 || n_cols <= 0) return;
+    const int eff_bs = (bs <= handle->max_bs) ? bs : handle->max_bs;
+    const int32_t* pos_src  = (d_tree_plan != nullptr) ? d_tree_plan->kv_slot : d_pos_ids;
+    const int32_t* tree_sz  = (d_tree_plan != nullptr) ? &d_tree_plan->size   : nullptr;
+    int32_t* row_lens_ptr   = (pos_src != nullptr) ? handle->d_row_lens : nullptr;
+
+    kernels::nemochonk::nemo_quant_q_idx_fp8(
+        q_idx, w_idx, handle->d_q_fp8, handle->d_q_weff,
+        pos_src, tree_sz, row_lens_ptr, eff_bs, weight_scale, stream);
+
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    kernels::deepselect::launch_deepselect_v2_score_resident_fp8(
+        handle->d_q_fp8, handle->d_q_weff, k_fp8, k_sc_ue8,
+        page_table, page_table_stride,
+        ls.d_blk_to_slot, d_req_bases, /*d_k_bases=*/nullptr, row_lens_ptr,
+        scores_out, eff_bs, n_cols, score_stride, handle->max_blocks, /*blk_shift=*/3, stream);
+
+    if (d_tree_plan != nullptr) {
+        kernels::nemochonk::nemo_mask_tree_scores_plan<DFlash2TreePlanDevice>(
+            scores_out, d_tree_plan, eff_bs, score_stride, stream);
+    }
+}
+
+void launch_cold_kv_v2_decode(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_decode_cold8<true, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            pos_ids, sparse_idx, topk, scratch, out, T, Hq, n_splits, scale, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_decode_cold8<false, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            pos_ids, sparse_idx, topk, scratch, out, T, Hq, n_splits, scale, stream);
+    }
+}
+
+void launch_cold_kv_v2_decode_tree_plan(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T_cap <= 0 || !d_plan) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_decode_cold8_tree_plan<DFlash2TreePlanDevice, true, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            d_plan, sparse_idx, topk, scratch, out, T_cap, Hq, n_splits, scale, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_decode_cold8_tree_plan<DFlash2TreePlanDevice, false, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            d_plan, sparse_idx, topk, scratch, out, T_cap, Hq, n_splits, scale, stream);
+    }
+}
+
+void launch_cold_kv_v2_prefill(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_prefill_cold8<true, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_prefill_cold8<false, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream);
+    }
+}
+
+void launch_cold_kv_v2_compact_tree_all_layers(
+    ColdKvV2Handle* handle,
+    uint8_t* const* K_idx_pages_fp8_ptrs, uint8_t* const* K_idx_scales_ue8_ptrs,
+    __half* const* K_idx_pages_f16_ptrs,
+    const int32_t* page_table,
+    const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
+    int host_n_commit, int host_anchor_pos, cudaStream_t stream
+) {
+    if (!handle || handle->n_qsa <= 0) return;
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_compact_tree_kv_cold8_all_layers<true>(
+            handle->d_hot_kv_ptrs, handle->d_hot_sc_ptrs,
+            handle->d_b2s_ptrs, handle->d_dirty_ptrs,
+            K_idx_pages_fp8_ptrs, K_idx_scales_ue8_ptrs, K_idx_pages_f16_ptrs,
+            page_table, d_win_path, d_n_commit, d_anchor_pos,
+            handle->n_qsa, handle->max_blocks, host_n_commit, host_anchor_pos, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_compact_tree_kv_cold8_all_layers<false>(
+            handle->d_hot_kv_ptrs, handle->d_hot_sc_ptrs,
+            handle->d_b2s_ptrs, handle->d_dirty_ptrs,
+            K_idx_pages_fp8_ptrs, K_idx_scales_ue8_ptrs, K_idx_pages_f16_ptrs,
+            page_table, d_win_path, d_n_commit, d_anchor_pos,
+            handle->n_qsa, handle->max_blocks, host_n_commit, host_anchor_pos, stream);
+    }
+}
+
+void launch_cold_kv_v2_ensure_dense_resident(
+    ColdKvV2Handle* handle, int qi, int n_tokens, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || n_tokens <= 0) return;
+    int n_blks = (n_tokens + 7) >> 3;
+    if (n_blks > 256) n_blks = 256;
+    if (n_blks > handle->max_blocks) n_blks = handle->max_blocks;
+    const auto desc = handle->make_desc(qi);
+    kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+        desc, handle->d_dense_ids, /*d_row_valid_k=*/nullptr, /*d_req_bases=*/nullptr,
+        handle->d_hot_slots, /*bs=*/1, /*topk=*/n_blks, stream,
+        handle->ev_reqs_ready[static_cast<size_t>(qi)],
+        /*stride_s_override=*/1, /*d_step_idx_override=*/nullptr, /*step_idx=*/0,
+        nullptr, /*run_update_price=*/false);
+    kernels::deepselect::launch_deepselect_v2_io_async(
+        desc, handle->st_io,
+        handle->ev_reqs_ready[static_cast<size_t>(qi)],
+        handle->ev_io_done[static_cast<size_t>(qi)]);
+    kernels::deepselect::launch_deepselect_v2_wait_io(
+        stream, handle->ev_io_done[static_cast<size_t>(qi)]);
 }
 
 // ============================================================================
