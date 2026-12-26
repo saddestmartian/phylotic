@@ -7764,7 +7764,8 @@ template <
     int HQ_TILE = 16,
     typename TailT = __half,
     bool FUSE_H64_ROT = false,
-    bool CLUSTER_SPLIT = false
+    bool CLUSTER_SPLIT = false,
+    bool LINEAR_UVA = false
 >
 __global__ void __launch_bounds__(128, 3)
 qsa_k4v4_tail_sparse_prefill_tc_kernel(
@@ -8120,13 +8121,18 @@ qsa_k4v4_tail_sparse_prefill_tc_kernel(
                             blk_id = use_sparse ? sh_blks[b_idx] : b_idx;
                         }
                         if (blk_id >= 0) {
-                            const int phys_blk = (blk_phys_slots != nullptr && !use_sparse)
-                                ? __ldg(blk_phys_slots + static_cast<size_t>(blk_id))
-                                : blk_id;
-                            const int phys = (blk_phys_slots != nullptr && !use_sparse)
-                                ? (phys_blk >> 7)
-                                : __ldg(page_table + (blk_id >> 7));
-                            blk_flat = static_cast<uint32_t>((phys * Hkv + hkv) * 128 + (phys_blk & 127));
+                            if constexpr (LINEAR_UVA) {
+                                // Direct linear Host-RAM UVA layout: [max_blocks, Hkv, 256 u32] & [max_blocks, Hkv, 8 f32]
+                                blk_flat = static_cast<uint32_t>(blk_id * Hkv + hkv);
+                            } else {
+                                const int phys_blk = (blk_phys_slots != nullptr && !use_sparse)
+                                    ? __ldg(blk_phys_slots + static_cast<size_t>(blk_id))
+                                    : blk_id;
+                                const int phys = (blk_phys_slots != nullptr && !use_sparse)
+                                    ? (phys_blk >> 7)
+                                    : __ldg(page_table + (blk_id >> 7));
+                                blk_flat = static_cast<uint32_t>((phys * Hkv + hkv) * 128 + (phys_blk & 127));
+                            }
                         }
                         sh.p1.sh_blk_flat[slot][ld_b] = (blk_id >= 0) ? blk_flat : 0xFFFFFFFFu;
                     }
@@ -8139,16 +8145,30 @@ qsa_k4v4_tail_sparse_prefill_tc_kernel(
                         sh.p1.sh_kpos[slot][ld_b * 4 + ld_l16] = (kp < max_causal_len) ? kp : -1;
                     }
                     const float* sc_base = KV_pages_sc + static_cast<size_t>(blk_flat) * 8;
-                    if (ld_l16 == 0) {
-                        const uint32_t s_ksc = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.p1.sh_ksc[slot][ld_b * 4]));
-                        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                                     :: "r"(s_ksc), "l"(sc_base), "r"(src_b));
-                    } else if (ld_l16 == 1) {
-                        const uint32_t s_vsc = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.p1.sh_vsc[slot][ld_b * 4]));
-                        asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
-                                     :: "r"(s_vsc), "l"(sc_base + 4), "r"(src_b));
+                    if constexpr (LINEAR_UVA) {
+                        // Avoid cp.async on mapped host UVA memory (illegal/slow on system memory); use L2-cached float4 __ldg!
+                        if (ld_l16 == 0) {
+                            const float4 v = valid_blk ? __ldg(reinterpret_cast<const float4*>(sc_base))
+                                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            *reinterpret_cast<float4*>(&sh.p1.sh_ksc[slot][ld_b * 4]) = v;
+                        } else if (ld_l16 == 1) {
+                            const float4 v = valid_blk ? __ldg(reinterpret_cast<const float4*>(sc_base + 4))
+                                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                            *reinterpret_cast<float4*>(&sh.p1.sh_vsc[slot][ld_b * 4]) = v;
+                        }
+                        asm volatile("cp.async.commit_group;\n");
+                    } else {
+                        if (ld_l16 == 0) {
+                            const uint32_t s_ksc = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.p1.sh_ksc[slot][ld_b * 4]));
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                                         :: "r"(s_ksc), "l"(sc_base), "r"(src_b));
+                        } else if (ld_l16 == 1) {
+                            const uint32_t s_vsc = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.p1.sh_vsc[slot][ld_b * 4]));
+                            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                                         :: "r"(s_vsc), "l"(sc_base + 4), "r"(src_b));
+                        }
+                        asm volatile("cp.async.commit_group;\n");
                     }
-                    asm volatile("cp.async.commit_group;\n");
                 };
 
                 prepare_k4_meta(0, h_tbeg);
@@ -11958,6 +11978,25 @@ inline void launch_qsa_k4v4_tail_sparse_prefill_tc(
     } else {
         const float scale = 1.0f / std::sqrt(static_cast<float>(D));
         const int gqa     = Hq / Hkv;
+
+        // Track D3b Direct Linear UVA Sparse TC Prefill (`page_table == nullptr && blk_phys_slots == nullptr`):
+        // Full Blackwell Tensor Core `mma.s8.m16n8k32` + L2-cached `LDG.256` directly over linear Host-RAM UVA
+        // `[max_blocks, Hkv, 1024 B]` with ZERO CLOCK eviction thrash and ZERO `cp.async` on host memory!
+        if (page_table == nullptr && blk_phys_slots == nullptr) {
+            static bool s_carve_uva = false;
+            if (!s_carve_uva) {
+                qsa_k4v4_detail::set_qsa_max_smem_carveout(
+                    qsa_k4v4_tail_sparse_prefill_tc_kernel<D, 1, 16, TailT, FUSE_H64_ROT, false, true>);
+                s_carve_uva = true;
+            }
+            const int n_hq_grp = (gqa + 15) / 16;
+            dim3 grid(T * n_hq_grp, Hkv, 1);
+            qsa_k4v4_tail_sparse_prefill_tc_kernel<D, 1, 16, TailT, FUSE_H64_ROT, false, true><<<grid, 128, 0, stream>>>(
+                Q, KV_pages_k4v4, KV_pages_sc, tail, page_table, pos_ids,
+                sparse_blocks, n_sparse_blocks, gate, gate_row_stride, Y,
+                T, Hq, Hkv, scale, blk_phys_slots);
+            return;
+        }
 
         // Wave F2 Supercharged 2-CTA/SM mq_v2 Sparse TC path (T >= 256):
         //   - Fused LDS.128 V4 unpack + 16-lane Softmax + Token-0 Direct Seed + q0-partition + rg-skip!

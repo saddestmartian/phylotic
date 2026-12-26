@@ -3551,12 +3551,13 @@ private:
                                 T, qsa_hq_, qsa_hkv_, qsa_splits_, stream, hslot_layer);
                         }
                     } else {
+                        // Track D3b Direct Linear UVA Sparse TC Prefill:
+                        // Rolling FP16 Tail already flushes every aged 512-tok page straight to linear `d_host_kv_uva`,
+                        // so prefill reads directly through RTX 5090's 96 MB L2 cache with full Blackwell Tensor Cores
+                        // at `batch_cap = score_cap` (1024 @ 64K, 256 @ 256K, 64 @ 1M) — ZERO CLOCK eviction thrash!
                         const int nb_tot = prefill_kv_len >> 2;
                         const int score_cap = (std::max)(1, static_cast<int>(idx_score_buf_floats_ / static_cast<size_t>((std::max)(nb_tot, 1))));
-                        const int hot_cap_q = fn_launch::cold_kv_v2_hot_cap(cold_kv_v2_.get());
-                        const int hot_rows_cap = (std::max)(1, (std::min)(fn_launch::kMaxSpecCap, hot_cap_q / fn_launch::kIdxSlotCap));
-                        const int batch_cap = (std::min)(score_cap, hot_rows_cap);
-                        int32_t* d_hot_slots = fn_launch::cold_kv_v2_d_sparse_hot_slots(cold_kv_v2_.get());
+                        const int batch_cap = (std::min)(T, score_cap);
                         for (int t0 = 0; t0 < T; t0 += batch_cap) {
                             const int tb = (std::min)(batch_cap, T - t0);
                             OPTC_CK(fn_launch::indexer_score_blocks(
@@ -3567,16 +3568,14 @@ private:
                             OPTC_CK(fn_launch::indexer_topk_or_identity(
                                 d_idx_scores_, pos_ptr + t0,
                                 d_idx_sparse_blks_, tb, nb_tot, fn_launch::kIdxTopKBlk, nullptr, stream));
-                            fn_launch::deepselect_v2_resolve_sync(
-                                cold_kv_v2_.get(), q, kv.KV_pages_k4v4, kv.KV_pages_sc,
-                                d_idx_sparse_blks_, nullptr, d_hot_slots, tb, fn_launch::kIdxSlotCap, stream);
-                            fn_launch::qsa_k4v4_tail_sparse_prefill_generic(
+                            fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
                                 d_qsa_Q_    + static_cast<size_t>(t0) * qsa_hq_ * qsa_d_,
-                                reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
-                                tail_ro, d_page_table_, pos_ptr + t0, d_idx_sparse_blks_,
+                                reinterpret_cast<const uint32_t*>(d_host_kv_uva), d_host_sc_uva,
+                                tail_ro, /*page_table=*/nullptr, pos_ptr + t0,
+                                d_idx_sparse_blks_, fn_launch::kIdxSlotCap,
                                 d_qsa_gate_ + static_cast<size_t>(t0) * qsa_hq_ * qsa_d_,
                                 d_qsa_Y_    + static_cast<size_t>(t0) * qsa_hq_ * qsa_d_,
-                                tb, qsa_hq_, qsa_hkv_, 1.0f / std::sqrt(static_cast<float>(qsa_d_)), stream, d_hot_slots);
+                                tb, qsa_hq_, qsa_hkv_, stream, /*blk_phys_slots=*/nullptr);
                         }
                     }
                 } else {

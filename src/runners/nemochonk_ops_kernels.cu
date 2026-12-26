@@ -3007,11 +3007,13 @@ void launch_cold_kv_v2_prefill(
     if (handle->is_k4v4) {
         kernels::nemochonk::nope_mqa_prefill_cold8<true, __half, __half>(
             Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
-            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream);
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream,
+            ls.d_host_kv_uva, ls.d_host_sc_uva);
     } else {
         kernels::nemochonk::nope_mqa_prefill_cold8<false, __half, __half>(
             Q, ls.d_hot_kv, ls.d_hot_sc, ls.d_blk_to_slot, handle->max_blocks,
-            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream);
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream,
+            ls.d_host_kv_uva, ls.d_host_sc_uva);
     }
 }
 

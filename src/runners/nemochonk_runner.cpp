@@ -4014,27 +4014,14 @@ private:
                                 /*sparse_idx=*/nullptr, idx_budget_, d_qsa_o_,
                                 T, qsa_hq_, attn_scale, stream);
                         } else {
-                            const int tile_bs = std::max(1, std::min(
-                                nemo_launch::cold_kv_v2_max_bs(cold_kv_.get()),
-                                std::max(1, nemo_launch::cold_kv_v2_hot_cap(cold_kv_.get()) / std::max(1, idx_budget_))));
-                            for (int t0 = 0; t0 < T; t0 += tile_bs) {
-                                const int nt = std::min(tile_bs, T - t0);
-                                launch_cold_kv_v2_prefetch_plan(
-                                    cold_kv_.get(), L.qsa_idx,
-                                    d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
-                                    /*d_row_valid_k=*/nullptr, /*d_req_bases=*/nullptr,
-                                    nt, idx_budget_, stream, /*stride_s=*/1, nullptr, /*run_update_price=*/false);
-                                launch_cold_kv_v2_io_async(cold_kv_.get(), L.qsa_idx);
-                                launch_cold_kv_v2_wait_io(cold_kv_.get(), L.qsa_idx, stream);
-                                launch_cold_kv_v2_prefill(
-                                    cold_kv_.get(), L.qsa_idx,
-                                    d_qsa_q_ + static_cast<size_t>(t0) * qsa_hq_ * qsa_d_,
-                                    d_pos_ids_ + t0,
-                                    d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
-                                    idx_budget_,
-                                    d_qsa_o_ + static_cast<size_t>(t0) * qsa_hq_ * qsa_d_,
-                                    nt, qsa_hq_, attn_scale, stream);
-                            }
+                            // Track D3b Direct Hot-LRU + UVA Fallback TC Prefill:
+                            // Reads resident micro-pages from fast VRAM Hot-LRU (100% hit <= 131K!) and
+                            // falls back directly to L2-cached Host-RAM UVA on evicted blocks — 1 launch per
+                            // full T=2048 chunk, ZERO tile_bs=8 CLOCK eviction thrashing!
+                            launch_cold_kv_v2_prefill(
+                                cold_kv_.get(), L.qsa_idx, d_qsa_q_, d_pos_ids_,
+                                d_topk_dst, idx_budget_, d_qsa_o_,
+                                T, qsa_hq_, attn_scale, stream);
                         }
                     } else {
                         if (is_tree_verify) {

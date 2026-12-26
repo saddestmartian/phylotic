@@ -17959,7 +17959,9 @@ void nope_mqa_prefill_cold8_tc_kernel(
     const int32_t* __restrict__ sparse_idx,    // optional [T, topk]
     int topk,
     OutT*          __restrict__ out,           // [T, Hq, 256]
-    int T, int Hq, float scale
+    int T, int Hq, float scale,
+    const uint8_t* __restrict__ d_host_kv_uva = nullptr, // optional [max_blocks, 4096 or 2048] fallback on Hot-LRU miss
+    const float*   __restrict__ d_host_sc_uva = nullptr  // optional [max_blocks, 16] fallback on Hot-LRU miss
 ) {
     constexpr int HQ_MAX = 16;
     constexpr int D      = 256;
@@ -18046,8 +18048,14 @@ void nope_mqa_prefill_cold8_tc_kernel(
                 if (pos >= 0 && pos < causal_len) {
                     const int32_t blk = pos >> 3;
                     if (blk < max_blocks) {
-                        slot = __ldg(d_blk_to_slot + blk);
-                        if (slot >= 0) sub = pos & 7;
+                        slot = (d_blk_to_slot != nullptr) ? __ldg(d_blk_to_slot + blk) : -1;
+                        if (slot >= 0) {
+                            sub = pos & 7;
+                        } else if (d_host_kv_uva != nullptr) {
+                            // Encode direct Host-RAM UVA fallback as `-(blk + 2)` (< -1) -> zero CLOCK thrash!
+                            slot = -(blk + 2);
+                            sub  = pos & 7;
+                        }
                     }
                 }
             }
@@ -18064,18 +18072,22 @@ void nope_mqa_prefill_cold8_tc_kernel(
             const int d0    = w_idx << 3;
             const int sub   = sh_sub[j];
             if (sub >= 0) {
-                const int32_t phys_slot = sh_slot[j];
-                const size_t sc_base = static_cast<size_t>(phys_slot) * 16ULL;
-                const float ksc = __ldg(d_hot_sc + sc_base + sub);
-                const float vsc = __ldg(d_hot_sc + sc_base + 8 + sub);
+                const int32_t raw_slot = sh_slot[j];
+                const bool use_uva     = (raw_slot < 0);
+                const int32_t phys_idx = use_uva ? (-raw_slot - 2) : raw_slot;
+                const uint8_t* kv_base = use_uva ? d_host_kv_uva : d_hot_kv;
+                const float*   sc_ptr  = use_uva ? d_host_sc_uva : d_hot_sc;
+                const size_t sc_base   = static_cast<size_t>(phys_idx) * 16ULL;
+                const float ksc = __ldg(sc_ptr + sc_base + sub);
+                const float vsc = __ldg(sc_ptr + sc_base + 8 + sub);
                 if constexpr (!IS_K4V4) {
-                    const uint8_t* blk_p = d_hot_kv + static_cast<size_t>(phys_slot) * 4096ULL;
+                    const uint8_t* blk_p = kv_base + static_cast<size_t>(phys_idx) * 4096ULL;
                     const uint2 kw = *reinterpret_cast<const uint2*>(blk_p + static_cast<size_t>(sub) * 256ULL + d0);
                     const uint2 vw = *reinterpret_cast<const uint2*>(blk_p + 2048ULL + static_cast<size_t>(sub) * 256ULL + d0);
                     *reinterpret_cast<uint4*>(&sh_K[j][d0]) = unpack8_i8(kw, ksc);
                     *reinterpret_cast<uint4*>(&sh_V[j][d0]) = unpack8_i8(vw, vsc);
                 } else {
-                    const uint8_t* blk_p = d_hot_kv + static_cast<size_t>(phys_slot) * 2048ULL;
+                    const uint8_t* blk_p = kv_base + static_cast<size_t>(phys_idx) * 2048ULL;
                     const uint32_t kw = *reinterpret_cast<const uint32_t*>(blk_p + static_cast<size_t>(sub) * 128ULL + w_idx * 4);
                     const uint32_t vw = *reinterpret_cast<const uint32_t*>(blk_p + 1024ULL + static_cast<size_t>(sub) * 128ULL + w_idx * 4);
                     *reinterpret_cast<uint4*>(&sh_K[j][d0]) = unpack8_u4(kw, ksc);
@@ -18197,12 +18209,14 @@ inline void nope_mqa_prefill_cold8(
     const int32_t* sparse_idx, int topk,
     OutT* out,
     int T, int Hq = 16, float scale = 0.0625f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const uint8_t* d_host_kv_uva = nullptr,
+    const float* d_host_sc_uva = nullptr
 ) {
     if (T <= 0 || Hq <= 0 || Hq > 16) return;
     nope_mqa_prefill_cold8_tc_kernel<IS_K4V4, QInT, OutT><<<T, 128, 0, stream>>>(
         Q, d_hot_kv, d_hot_sc, d_blk_to_slot, max_blocks,
-        pos_ids, sparse_idx, topk, out, T, Hq, scale);
+        pos_ids, sparse_idx, topk, out, T, Hq, scale, d_host_kv_uva, d_host_sc_uva);
 }
 
 // 8-token micro-page Tree-DFlash2 Winning-Path Compaction across all QSA layers!
