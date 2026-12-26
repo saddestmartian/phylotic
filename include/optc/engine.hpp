@@ -13458,7 +13458,13 @@ public:
     QsaIdxCondHandleArray create_qsa_idx_cond_handles(cudaGraph_t root_gr, int T) {
         QsaIdxCondHandleArray arr{};
         const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
-        const bool want_d3b_v2_if = cold_kv_v2_active() && !use_defect_kidx_z2 && (T <= 64) && (T <= spec_T_cap)
+        const int B_bud = std::max(1, rt.shape.idx_budget / 4);
+        const bool d3b_fits_hot = cold_kv_v2_active()
+                               && (d_pf_h_in_ != nullptr)
+                               && (T * B_bud <= cold_kv->hot_cap)
+                               && (T <= cold_kv->v2_max_bs)
+                               && (B_bud <= cold_kv->v2_max_topk);
+        const bool want_d3b_v2_if = d3b_fits_hot && !use_defect_kidx_z2 && (T <= 64) && (T <= spec_T_cap)
                                  && (2 * n_qsa <= kMaxQsaIdxIfHandles);
         const bool want_vram_stride_if = (!cold_kv_enabled && kv_retrieve_stride > 1 && d_prev_sparse_blks_ != nullptr && T <= 64);
         // Skip for `k4v4_only_kv && T >= 32` because `qsa_k4v4_tail_sparse_prefill_tc_kernel` reads `sparse_blocks`
