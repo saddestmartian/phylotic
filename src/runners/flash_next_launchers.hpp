@@ -9,6 +9,10 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace optc {
+struct GpuTokenLogprobPod;
+} // namespace optc
+
 namespace optc::fn_launch {
 
 // ============================================================================
@@ -702,6 +706,18 @@ extern void sample_logits(
     const int32_t* d_use_pen, const int32_t* d_pos_ids,
     float* d_blk_val, int32_t* d_blk_idx, int32_t* d_out_tok,
     volatile int32_t* d_mapped_out_tok, int T, int V, bool greedy, cudaStream_t stream);
+
+extern void gpu_top_logprobs(
+    const float* d_logits,
+    const int32_t* d_row_indices,
+    const int32_t* d_chosen_ids,
+    const int32_t* d_top_ks,
+    optc::GpuTokenLogprobPod* d_out,
+    int n_rows,
+    int vocab_size,
+    size_t row_stride,
+    int uniform_top_k,
+    cudaStream_t stream);
 
 extern void record_tokens(
     const int32_t* toks, int32_t* counts, int T, int V, cudaStream_t stream);
