@@ -2556,6 +2556,10 @@ struct ColdKvV2Handle {
 
     std::vector<LayerBufs> layers;
 
+    // Contiguous GPU Hot-LRU pools (`0` extra VRAM; enables 100% pool sharing in Row-Major `layer_prefill`!)
+    uint8_t*  d_hot_kv_pool    = nullptr; // [n_qsa * hot_cap * codec.kv_blk_bytes]
+    float*    d_hot_sc_pool    = nullptr; // [n_qsa * hot_cap * codec.sc_floats]
+
     // Shared GPU queues & v2 state
     int32_t*  d_evict_slot     = nullptr;
     int32_t*  d_evict_blk      = nullptr;
@@ -2593,8 +2597,8 @@ struct ColdKvV2Handle {
         for (auto& ls : layers) {
             if (ls.h_kv)           { cudaFreeHost(ls.h_kv);       ls.h_kv = nullptr; }
             if (ls.h_sc)           { cudaFreeHost(ls.h_sc);       ls.h_sc = nullptr; }
-            if (ls.d_hot_kv)       { cudaFree(ls.d_hot_kv);       ls.d_hot_kv = nullptr; }
-            if (ls.d_hot_sc)       { cudaFree(ls.d_hot_sc);       ls.d_hot_sc = nullptr; }
+            ls.d_hot_kv = nullptr; // Owned by d_hot_kv_pool
+            ls.d_hot_sc = nullptr; // Owned by d_hot_sc_pool
             if (ls.d_blk_to_slot)  { cudaFree(ls.d_blk_to_slot);  ls.d_blk_to_slot = nullptr; }
             if (ls.d_slot_to_blk)  { cudaFree(ls.d_slot_to_blk);  ls.d_slot_to_blk = nullptr; }
             if (ls.d_slot_dirty)   { cudaFree(ls.d_slot_dirty);   ls.d_slot_dirty = nullptr; }
@@ -2605,6 +2609,7 @@ struct ColdKvV2Handle {
         }
         layers.clear();
         auto cf = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+        cf(d_hot_kv_pool); cf(d_hot_sc_pool);
         cf(d_evict_slot); cf(d_evict_blk); cf(d_miss_slot); cf(d_miss_blk);
         cf(d_raw_miss_idx); cf(d_raw_miss_blk); cf(d_xfer_counts);
         cf(d_hot_slots); cf(d_prev_hot_slots); cf(d_scatter_phys);
@@ -2676,8 +2681,15 @@ ColdKvV2Handle* create_cold_kv_v2(
         std::vector<int32_t*> h_b2s_ptrs(static_cast<size_t>(n_qsa_layers));
         std::vector<uint8_t*> h_dirty_ptrs(static_cast<size_t>(n_qsa_layers));
 
-        const size_t blk_kv_b  = static_cast<size_t>(h->codec.kv_blk_bytes);
-        const size_t blk_sc_f  = static_cast<size_t>(h->codec.sc_floats);
+        const size_t blk_kv_b       = static_cast<size_t>(h->codec.kv_blk_bytes);
+        const size_t blk_sc_f       = static_cast<size_t>(h->codec.sc_floats);
+        const size_t layer_kv_bytes = static_cast<size_t>(h->hot_cap) * blk_kv_b;
+        const size_t layer_sc_elems = static_cast<size_t>(h->hot_cap) * blk_sc_f;
+
+        // Allocate all QSA layers' Hot-LRU KV & scale slabs as single contiguous GPU pools (0 extra VRAM!)
+        alloc_dev(h->d_hot_kv_pool, static_cast<size_t>(n_qsa_layers) * layer_kv_bytes);
+        alloc_dev(h->d_hot_sc_pool, static_cast<size_t>(n_qsa_layers) * layer_sc_elems);
+
         for (int qi = 0; qi < n_qsa_layers; ++qi) {
             auto& ls = h->layers[static_cast<size_t>(qi)];
             const size_t host_kv_bytes = static_cast<size_t>(h->max_blocks) * blk_kv_b;
@@ -2690,8 +2702,8 @@ ColdKvV2Handle* create_cold_kv_v2(
             }
             host_b += host_kv_bytes + host_sc_bytes;
 
-            alloc_dev(ls.d_hot_kv,       static_cast<size_t>(h->hot_cap) * blk_kv_b);
-            alloc_dev(ls.d_hot_sc,       static_cast<size_t>(h->hot_cap) * blk_sc_f);
+            ls.d_hot_kv = h->d_hot_kv_pool + static_cast<size_t>(qi) * layer_kv_bytes;
+            ls.d_hot_sc = h->d_hot_sc_pool + static_cast<size_t>(qi) * layer_sc_elems;
             alloc_dev(ls.d_blk_to_slot,  static_cast<size_t>(h->max_blocks));
             alloc_dev(ls.d_slot_to_blk,  static_cast<size_t>(h->hot_cap));
             alloc_dev(ls.d_slot_dirty,   static_cast<size_t>(h->hot_cap));
@@ -2772,6 +2784,15 @@ void reset_cold_kv_v2(ColdKvV2Handle* handle, cudaStream_t stream, bool reset_st
     }
 }
 
+void reset_cold_kv_v2_layer(ColdKvV2Handle* handle, int qi, cudaStream_t stream, bool reset_step_idx) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa) return;
+    kernels::deepselect::launch_deepselect_v2_reset(handle->make_desc(qi), stream, reset_step_idx);
+}
+
+int cold_kv_v2_n_qsa(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->n_qsa : 0;
+}
+
 int cold_kv_v2_hot_cap(const ColdKvV2Handle* handle) noexcept {
     return handle ? handle->hot_cap : 0;
 }
@@ -2790,6 +2811,86 @@ int cold_kv_v2_max_scatter_T(const ColdKvV2Handle* handle) noexcept {
 
 bool cold_kv_v2_is_k4v4(const ColdKvV2Handle* handle) noexcept {
     return handle ? handle->is_k4v4 : false;
+}
+
+cudaStream_t cold_kv_v2_io_stream(const ColdKvV2Handle* handle) noexcept {
+    return handle ? handle->st_io : nullptr;
+}
+
+void cold_kv_v2_bind_pool_slice(ColdKvV2Handle* handle, int qi, int local_q, int group_blks) noexcept {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || local_q < 0 || group_blks <= 0) return;
+    const size_t blk_kv_b  = static_cast<size_t>(handle->codec.kv_blk_bytes);
+    const size_t blk_sc_f  = static_cast<size_t>(handle->codec.sc_floats);
+    const size_t slice_off = static_cast<size_t>(local_q) * static_cast<size_t>(group_blks);
+    auto& ls = handle->layers[static_cast<size_t>(qi)];
+    ls.d_hot_kv = handle->d_hot_kv_pool + slice_off * blk_kv_b;
+    ls.d_hot_sc = handle->d_hot_sc_pool + slice_off * blk_sc_f;
+}
+
+void cold_kv_v2_restore_default_slices(ColdKvV2Handle* handle) noexcept {
+    if (!handle) return;
+    const size_t blk_kv_b       = static_cast<size_t>(handle->codec.kv_blk_bytes);
+    const size_t blk_sc_f       = static_cast<size_t>(handle->codec.sc_floats);
+    const size_t layer_kv_bytes = static_cast<size_t>(handle->hot_cap) * blk_kv_b;
+    const size_t layer_sc_elems = static_cast<size_t>(handle->hot_cap) * blk_sc_f;
+    for (int qi = 0; qi < handle->n_qsa; ++qi) {
+        auto& ls = handle->layers[static_cast<size_t>(qi)];
+        ls.d_hot_kv = handle->d_hot_kv_pool + static_cast<size_t>(qi) * layer_kv_bytes;
+        ls.d_hot_sc = handle->d_hot_sc_pool + static_cast<size_t>(qi) * layer_sc_elems;
+    }
+}
+
+void launch_cold_kv_v2_scatter_linear(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, int T, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_kv_scatter_cold8<true, __half>(
+            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream);
+    } else {
+        kernels::nemochonk::nope_mqa_kv_scatter_cold8<false, __half>(
+            K_in, V_in, ls.d_hot_kv, ls.d_hot_sc, /*d_scatter_phys_blk=*/nullptr, d_pos_ids, T, stream);
+    }
+}
+
+void launch_cold_kv_v2_prefill_linear(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, int group_blks, float scale, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || T <= 0 || group_blks <= 0) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    const int max_blks = (group_blks < handle->max_blocks) ? group_blks : handle->max_blocks;
+    if (handle->is_k4v4) {
+        kernels::nemochonk::nope_mqa_prefill_cold8<true, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, /*d_blk_to_slot=*/nullptr, max_blks,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream,
+            /*d_host_kv_uva=*/nullptr, /*d_host_sc_uva=*/nullptr);
+    } else {
+        kernels::nemochonk::nope_mqa_prefill_cold8<false, __half, __half>(
+            Q, ls.d_hot_kv, ls.d_hot_sc, /*d_blk_to_slot=*/nullptr, max_blks,
+            pos_ids, sparse_idx, topk, out, T, Hq, scale, stream,
+            /*d_host_kv_uva=*/nullptr, /*d_host_sc_uva=*/nullptr);
+    }
+}
+
+void launch_cold_kv_v2_flush_linear_to_uva(
+    ColdKvV2Handle* handle, int qi,
+    int blk_beg, int blk_end, cudaStream_t stream
+) {
+    if (!handle || qi < 0 || qi >= handle->n_qsa || blk_end <= blk_beg) return;
+    if (blk_beg < 0) blk_beg = 0;
+    if (blk_end > handle->max_blocks) blk_end = handle->max_blocks;
+    if (blk_end <= blk_beg) return;
+    const auto& ls = handle->layers[static_cast<size_t>(qi)];
+    cudaStream_t st = (stream != nullptr) ? stream : handle->st_io;
+    kernels::nemochonk::nemo_flush_linear_kv_to_uva_kernel<<<kernels::deepselect::kUvaCopyCtas, 128, 0, st>>>(
+        ls.d_hot_kv, ls.d_hot_sc, ls.d_host_kv_uva, ls.d_host_sc_uva,
+        blk_beg, blk_end, handle->codec.kv_blk_bytes, handle->codec.sc_floats);
 }
 
 int32_t* cold_kv_v2_xfer_counts(ColdKvV2Handle* handle) noexcept {

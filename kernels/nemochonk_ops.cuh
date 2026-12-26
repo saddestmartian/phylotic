@@ -411,9 +411,10 @@ void wide_residual_read_rmsnorm_kernel(
     if (rmsnorm_weight != nullptr) {
         float ss = 0.0f;
         for (int d = tid; d < H; d += 256) {
-            float y = a0 * s0_ptr[d];
-            if constexpr (S_FIXED > 1) y = fmaf(a1, s1_ptr[d], y);
-            if constexpr (S_FIXED > 2) y = fmaf(a2, s2_ptr[d], y);
+            const float v0 = s0_ptr[d];
+            const float v1 = (S_FIXED > 1) ? s1_ptr[d] : 0.0f;
+            const float v2 = (S_FIXED > 2) ? s2_ptr[d] : 0.0f;
+            const float y = fmaf(a0, v0, fmaf(a1, v1, a2 * v2));
             ss = fmaf(y, y, ss);
         }
         #pragma unroll
@@ -430,9 +431,10 @@ void wide_residual_read_rmsnorm_kernel(
         inv = sh_red[0];
     }
     for (int d = tid; d < H; d += 256) {
-        float y = a0 * s0_ptr[d];
-        if constexpr (S_FIXED > 1) y = fmaf(a1, s1_ptr[d], y);
-        if constexpr (S_FIXED > 2) y = fmaf(a2, s2_ptr[d], y);
+        const float v0 = s0_ptr[d];
+        const float v1 = (S_FIXED > 1) ? s1_ptr[d] : 0.0f;
+        const float v2 = (S_FIXED > 2) ? s2_ptr[d] : 0.0f;
+        float y = fmaf(a0, v0, fmaf(a1, v1, a2 * v2));
         if (rmsnorm_weight != nullptr) y = y * inv * rmsnorm_weight[d];
         out_row[d] = from_f32<OutT>(y);
     }
@@ -17332,8 +17334,9 @@ void nope_mqa_kv_scatter_cold8_kernel(
     if (t >= T) return;
 
     const int pos       = __ldg(pos_ids + t);
-    const int phys_slot = __ldg(d_scatter_phys_blk + t);
-    if (pos < 0 || phys_slot < 0) return;
+    if (pos < 0) return;
+    const int phys_slot = (d_scatter_phys_blk != nullptr) ? __ldg(d_scatter_phys_blk + t) : (pos >> 3);
+    if (phys_slot < 0) return;
 
     const int sub = pos & 7;
     const size_t sc_base = static_cast<size_t>(phys_slot) * 16ULL;
@@ -18048,12 +18051,18 @@ void nope_mqa_prefill_cold8_tc_kernel(
                 if (pos >= 0 && pos < causal_len) {
                     const int32_t blk = pos >> 3;
                     if (blk < max_blocks) {
-                        slot = (d_blk_to_slot != nullptr) ? __ldg(d_blk_to_slot + blk) : -1;
-                        if (slot >= 0) {
-                            sub = pos & 7;
-                        } else if (d_host_kv_uva != nullptr) {
-                            // Encode direct Host-RAM UVA fallback as `-(blk + 2)` (< -1) -> zero CLOCK thrash!
-                            slot = -(blk + 2);
+                        if (d_blk_to_slot != nullptr) {
+                            slot = __ldg(d_blk_to_slot + blk);
+                            if (slot >= 0) {
+                                sub = pos & 7;
+                            } else if (d_host_kv_uva != nullptr) {
+                                // Encode direct Host-RAM UVA fallback as `-(blk + 2)` (< -1) -> zero CLOCK thrash!
+                                slot = -(blk + 2);
+                                sub  = pos & 7;
+                            }
+                        } else if (d_host_kv_uva == nullptr) {
+                            // Row-Major `layer_prefill` direct linear GPU pool (`slot == blk`, 0 UVA readbacks!)
+                            slot = blk;
                             sub  = pos & 7;
                         }
                     }
@@ -18217,6 +18226,32 @@ inline void nope_mqa_prefill_cold8(
     nope_mqa_prefill_cold8_tc_kernel<IS_K4V4, QInT, OutT><<<T, 128, 0, stream>>>(
         Q, d_hot_kv, d_hot_sc, d_blk_to_slot, max_blocks,
         pos_ids, sparse_idx, topk, out, T, Hq, scale, d_host_kv_uva, d_host_sc_uva);
+}
+
+// Row-Major `layer_prefill`: 32-CTA coalesced linear GPU pool -> Host-RAM UVA async flush
+// (`Hkv=1`, 8-tok micro-pages: K8V8 4096 B = 256 uint4s, K4V4 2048 B = 128 uint4s, 16 f32 scales; 0 B spills!)
+static __global__ __launch_bounds__(128, 4)
+void nemo_flush_linear_kv_to_uva_kernel(
+    const uint8_t* __restrict__ d_linear_kv,   // [group_blks, kv_blk_bytes]
+    const float*   __restrict__ d_linear_sc,   // [group_blks, sc_floats]
+    uint8_t*       __restrict__ d_host_kv_uva, // [max_blocks, kv_blk_bytes]
+    float*         __restrict__ d_host_sc_uva, // [max_blocks, sc_floats]
+    int blk_beg, int blk_end, int kv_blk_bytes, int sc_floats
+) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int n_u4 = kv_blk_bytes >> 4;
+    for (int blk = blk_beg + static_cast<int>(blockIdx.x); blk < blk_end; blk += static_cast<int>(gridDim.x)) {
+        const size_t kv_off = static_cast<size_t>(blk) * static_cast<size_t>(kv_blk_bytes);
+        const uint4* src4   = reinterpret_cast<const uint4*>(d_linear_kv + kv_off);
+        uint4*       dst4   = reinterpret_cast<uint4*>(d_host_kv_uva + kv_off);
+        for (int u = tid; u < n_u4; u += 128) {
+            dst4[u] = src4[u];
+        }
+        if (sc_floats > 0 && tid < sc_floats && d_linear_sc != nullptr && d_host_sc_uva != nullptr) {
+            const size_t sc_off = static_cast<size_t>(blk) * static_cast<size_t>(sc_floats);
+            d_host_sc_uva[sc_off + tid] = d_linear_sc[sc_off + tid];
+        }
+    }
 }
 
 // 8-token micro-page Tree-DFlash2 Winning-Path Compaction across all QSA layers!

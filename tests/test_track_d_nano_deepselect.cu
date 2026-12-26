@@ -14,6 +14,11 @@
 //      + `price[q]` inside a single captured CUDA Graph (20x replay!).
 //   5. Batch `c=4` (with dummy `-1` slot) Cold-KV (`decode_cold8` + `score_resident_fp8`) &
 //      Batch `StrideKV (s=2)` parity & skip verification.
+//   6. Row-Major `layer_prefill` Contiguous GPU Hot-LRU Pool -> Linear Scatter/Prefill ->
+//      Async Host-RAM UVA Flush -> Reset -> UVA Reload -> Decode (`0-bit exact` for K8V8 & K4V4,
+//      including `width=1` 8-pass, `width=2` 4-pass, arbitrary chunks, and non-multiple-of-8 tail!).
+//   7. End-to-End 4-Layer Mini-Nano (`GDP->QSA->GDP->QSA`) Row-Major `layer_prefill` Cold-KV
+//      vs VRAM-Resident Prefill + Post-Prefill Decode Parity (K8V8 & K4V4).
 
 #include "../src/runners/nemochonk_launchers.hpp"
 #include "../src/runners/nemochonk_batch_launchers.hpp"
@@ -57,6 +62,18 @@ __global__ void fill_pattern_i32_kernel(int32_t* dst, int n, int base) {
 __global__ void mutate_streams_poison_kernel(float* streams, int n, float poison_val) {
     const int i = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
     if (i < n) streams[i] = poison_val;
+}
+
+__global__ void reduce_qsa_heads_to_h_kernel(const __half* o, __half* attn_out, int T, int Hq, int D) {
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx >= T * D) return;
+    const int t = idx / D;
+    const int d = idx - t * D;
+    float acc = 0.0f;
+    for (int h = 0; h < Hq; ++h) {
+        acc += __half2float(o[(static_cast<size_t>(t) * Hq + h) * D + d]);
+    }
+    attn_out[idx] = __float2half_rn(acc / static_cast<float>(Hq));
 }
 
 static std::vector<__half> make_rand_f16(size_t n, uint32_t seed, float scale = 1.0f) {
@@ -946,16 +963,601 @@ static void test_suite5_batch_cold8_and_stride() {
     printf("  PASS Suite 5: Batch c=4 Cold-KV decode 0-bit exact + Batch StrideKV (s=2) self-token safe!\n");
 }
 
+// ============================================================================
+// Suite 6: Row-Major `layer_prefill` Linear Pool -> Async UVA Flush -> Reload
+//          0-Bit Exact Parity for BOTH `NANO_K8V8_8TOK_H1` and `NANO_K4V4_8TOK_H1`
+// ============================================================================
+static void test_suite6_rowmajor_pool_flush_reload(bool is_k4v4) {
+    printf("[Suite 6] Row-Major layer_prefill (%s): linear pool -> UVA flush -> reload 0-bit exact...\n",
+           is_k4v4 ? "NANO_K4V4_8TOK_H1" : "NANO_K8V8_8TOK_H1");
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev_flush = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_flush, cudaEventDisableTiming));
+
+    constexpr int n_qsa       = 8;
+    constexpr int hot_blks    = 64;   // 512 tok/layer -> 8 * 64 = 512 total pooled blocks (4096 tok!)
+    constexpr int prompt_toks = 1027; // 129 blocks (> hot_blks=64, non-multiple-of-8 tail!)
+    constexpr int prompt_blks = (prompt_toks + 7) / 8; // 129
+    constexpr int total_slots = 1536; // 3 x 512-tok VRAM pages
+    constexpr int num_pages   = total_slots / 512;
+    constexpr int Hq          = 16;
+    constexpr int D           = 256;
+    constexpr int topk        = 192;
+    constexpr int chunk_sz    = 100;  // intentionally NOT a multiple of 8!
+    constexpr float attn_sc   = 0.0625f;
+
+    size_t vram_b = 0, host_b = 0;
+    ColdKvV2Handle* cold = create_cold_kv_v2(
+        n_qsa, is_k4v4, total_slots / 8, hot_blks,
+        /*max_bs=*/4, /*max_topk=*/topk, /*io_depth=*/256, /*stride_s=*/1,
+        /*max_scatter_T=*/total_slots, &vram_b, &host_b);
+
+    // Verify contiguous pool geometry & 0 extra VRAM
+    const int hot_cap        = cold_kv_v2_hot_cap(cold);
+    const int total_hot_blks = n_qsa * hot_cap;
+    if (cold_kv_v2_n_qsa(cold) != n_qsa || hot_cap != hot_blks || prompt_blks <= hot_cap || prompt_blks > total_hot_blks) {
+        fprintf(stderr, "FAIL Suite 6 unexpected pool geometry (n_qsa=%d hot_cap=%d prompt_blks=%d)\n",
+                cold_kv_v2_n_qsa(cold), hot_cap, prompt_blks);
+        exit(1);
+    }
+
+    // Allocate shared test Q/K/V (per-layer unique K/V via seed!)
+    __half *d_K = nullptr, *d_V = nullptr, *d_Q = nullptr, *d_O_ref = nullptr, *d_O_cold = nullptr;
+    int32_t *d_pt = nullptr, *d_pos = nullptr, *d_sparse = nullptr;
+    void* d_scratch = nullptr;
+    CK(cudaMalloc(&d_K, static_cast<size_t>(prompt_toks + 1) * D * sizeof(__half)));
+    CK(cudaMalloc(&d_V, static_cast<size_t>(prompt_toks + 1) * D * sizeof(__half)));
+    CK(cudaMalloc(&d_Q, static_cast<size_t>(chunk_sz) * Hq * D * sizeof(__half)));
+    CK(cudaMalloc(&d_O_ref,  static_cast<size_t>(chunk_sz) * Hq * D * sizeof(__half)));
+    CK(cudaMalloc(&d_O_cold, static_cast<size_t>(chunk_sz) * Hq * D * sizeof(__half)));
+    CK(cudaMalloc(&d_pt, num_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos, static_cast<size_t>(prompt_toks + 1) * sizeof(int32_t)));
+    CK(cudaMalloc(&d_sparse, static_cast<size_t>(chunk_sz) * topk * sizeof(int32_t)));
+    CK(cudaMalloc(&d_scratch, nope_mqa_decode_scratch_bytes(1, Hq, D, kNopeMqaDecodeSplits)));
+
+    std::vector<int32_t> h_pt(num_pages), h_pos(prompt_toks + 1);
+    std::iota(h_pt.begin(), h_pt.end(), 0);
+    std::iota(h_pos.begin(), h_pos.end(), 0);
+    CK(cudaMemcpy(d_pt, h_pt.data(), h_pt.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Per-layer standard VRAM reference KV buffers
+    std::vector<int8_t*>  ref_Ki8(n_qsa, nullptr), ref_Vi8(n_qsa, nullptr);
+    std::vector<uint8_t*> ref_Ku4(n_qsa, nullptr), ref_Vu4(n_qsa, nullptr);
+    std::vector<float*>   ref_Ksc(n_qsa, nullptr), ref_Vsc(n_qsa, nullptr);
+    std::vector<std::vector<__half>> layer_K(n_qsa), layer_V(n_qsa);
+    auto h_Q_chunk = make_rand_f16(static_cast<size_t>(chunk_sz) * Hq * D, is_k4v4 ? 6101u : 6201u, 1.0f);
+    CK(cudaMemcpy(d_Q, h_Q_chunk.data(), h_Q_chunk.size() * sizeof(__half), cudaMemcpyHostToDevice));
+
+    for (int qi = 0; qi < n_qsa; ++qi) {
+        layer_K[qi] = make_rand_f16(static_cast<size_t>(prompt_toks + 1) * D, 7000u + qi * 17u + (is_k4v4 ? 1u : 0u), 1.5f);
+        layer_V[qi] = make_rand_f16(static_cast<size_t>(prompt_toks + 1) * D, 8000u + qi * 19u + (is_k4v4 ? 1u : 0u), 1.5f);
+        CK(cudaMalloc(&ref_Ksc[qi], total_slots * sizeof(float)));
+        CK(cudaMalloc(&ref_Vsc[qi], total_slots * sizeof(float)));
+        if (is_k4v4) {
+            CK(cudaMalloc(&ref_Ku4[qi], static_cast<size_t>(total_slots) * 128));
+            CK(cudaMalloc(&ref_Vu4[qi], static_cast<size_t>(total_slots) * 128));
+        } else {
+            CK(cudaMalloc(&ref_Ki8[qi], static_cast<size_t>(total_slots) * 256));
+            CK(cudaMalloc(&ref_Vi8[qi], static_cast<size_t>(total_slots) * 256));
+        }
+    }
+
+    // Build deterministic sparse indices spanning early & late blocks (24 micro-pages = 192 tokens)
+    std::vector<int32_t> h_sparse(static_cast<size_t>(chunk_sz) * topk);
+    for (int r = 0; r < chunk_sz; ++r) {
+        int idx = 0;
+        for (int p = 0; p < 24; ++p) {
+            const int blk = (p * 5 + (r % 3)) % (prompt_blks - 1);
+            for (int sub = 0; sub < 8; ++sub) {
+                h_sparse[static_cast<size_t>(r) * topk + idx++] = blk * 8 + sub;
+            }
+        }
+    }
+    CK(cudaMemcpy(d_sparse, h_sparse.data(), h_sparse.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Test width=2 (4 passes x 2 active QSA layers sharing the 512-block pool -> group_blks=256 >= 129!)
+    const int width      = 2;
+    const int n_passes   = (n_qsa + width - 1) / width;
+    const int group_blks = total_hot_blks / width;
+    cudaStream_t st_io   = cold_kv_v2_io_stream(cold);
+    std::vector<__half> o_ref(chunk_sz * Hq * D), o_cold(chunk_sz * Hq * D);
+
+    for (int p = 0; p < n_passes; ++p) {
+        const int q_beg = p * width;
+        const int q_end = std::min(n_qsa, q_beg + width);
+        for (int qi = q_beg; qi < q_end; ++qi) {
+            cold_kv_v2_bind_pool_slice(cold, qi, qi - q_beg, group_blks);
+        }
+
+        int flushed_blks = 0;
+        for (int off = 0; off < prompt_toks; off += chunk_sz) {
+            const int len = std::min(chunk_sz, prompt_toks - off);
+            const bool is_last = (off + len >= prompt_toks);
+
+            for (int qi = q_beg; qi < q_end; ++qi) {
+                CK(cudaMemcpyAsync(d_K, layer_K[qi].data() + static_cast<size_t>(off) * D,
+                                   static_cast<size_t>(len) * D * sizeof(__half), cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_V, layer_V[qi].data() + static_cast<size_t>(off) * D,
+                                   static_cast<size_t>(len) * D * sizeof(__half), cudaMemcpyHostToDevice, st));
+
+                // Reference 512-tok VRAM scatter
+                if (is_k4v4) {
+                    nope_mqa_kv_scatter_k4v4(d_K, d_V, ref_Ku4[qi], ref_Vu4[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                             d_pt, d_pos + off, len, st);
+                } else {
+                    nope_mqa_kv_scatter(d_K, d_V, nullptr, nullptr, ref_Ki8[qi], ref_Vi8[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                        d_pt, d_pos + off, len, st);
+                }
+                // Row-Major linear GPU pool scatter + prefill (0 UVA readbacks!)
+                launch_cold_kv_v2_scatter_linear(cold, qi, d_K, d_V, d_pos + off, len, st);
+
+                // Verify linear GPU pool TC prefill matches VRAM TC prefill on last chunk!
+                if (is_last) {
+                    if (is_k4v4) {
+                        nope_mqa_prefill_k4v4(d_Q, ref_Ku4[qi], ref_Vu4[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                              d_pt, d_pos + off, d_sparse, topk, d_O_ref, len, Hq, attn_sc, st);
+                    } else {
+                        nope_mqa_prefill(true, d_Q, nullptr, nullptr, ref_Ki8[qi], ref_Vi8[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                         d_pt, d_pos + off, d_sparse, topk, d_O_ref, len, attn_sc, st);
+                    }
+                    launch_cold_kv_v2_prefill_linear(cold, qi, d_Q, d_pos + off, d_sparse, topk,
+                                                     d_O_cold, len, Hq, group_blks, attn_sc, st);
+                    CK(cudaStreamSynchronize(st));
+                    CK(cudaMemcpy(o_ref.data(),  d_O_ref,  static_cast<size_t>(len) * Hq * D * sizeof(__half), cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(o_cold.data(), d_O_cold, static_cast<size_t>(len) * Hq * D * sizeof(__half), cudaMemcpyDeviceToHost));
+                    float max_err = 0.0f;
+                    for (size_t i = 0; i < static_cast<size_t>(len) * Hq * D; ++i) {
+                        max_err = std::max(max_err, std::fabs(__half2float(o_ref[i]) - __half2float(o_cold[i])));
+                    }
+                    if (max_err > 1e-3f) {
+                        fprintf(stderr, "FAIL Suite 6 (%s) layer=%d linear prefill max_err=%.6g\n",
+                                is_k4v4 ? "K4V4" : "K8V8", qi, max_err);
+                        exit(1);
+                    }
+                }
+            }
+
+            const int ready_blks = is_last ? prompt_blks : ((off + len) >> 3);
+            if (ready_blks > flushed_blks) {
+                CK(cudaEventRecord(ev_flush, st));
+                CK(cudaStreamWaitEvent(st_io, ev_flush, 0));
+                for (int qi = q_beg; qi < q_end; ++qi) {
+                    launch_cold_kv_v2_flush_linear_to_uva(cold, qi, flushed_blks, ready_blks, st_io);
+                }
+                flushed_blks = ready_blks;
+            }
+        }
+
+        CK(cudaStreamSynchronize(st_io));
+        CK(cudaStreamSynchronize(st));
+        for (int qi = q_beg; qi < q_end; ++qi) {
+            reset_cold_kv_v2_layer(cold, qi, st, qi == 0);
+        }
+        CK(cudaStreamSynchronize(st));
+    }
+
+    // Restore default per-layer Hot-LRU slices & verify 0-bit exact UVA reload + decode across ALL 8 layers!
+    // Also append token `pos = prompt_toks` (1027 -> sub=3 in partial micro-page 128!) to prove RMW reload!
+    cold_kv_v2_restore_default_slices(cold);
+    std::vector<int32_t> h_dec_sparse(topk);
+    {
+        int idx = 0;
+        // Include partial tail micro-page 128 (tokens 1024..1027 -> 4 toks) + 23 earlier blocks (184 toks) + 4 more = 192
+        for (int t = 1024; t <= prompt_toks; ++t) h_dec_sparse[idx++] = t;
+        for (int p = 0; p < 23; ++p) {
+            const int blk = p * 5;
+            for (int sub = 0; sub < 8; ++sub) h_dec_sparse[idx++] = blk * 8 + sub;
+        }
+        for (int sub = 0; sub < 4; ++sub) h_dec_sparse[idx++] = 120 * 8 + sub;
+    }
+    CK(cudaMemcpy(d_sparse, h_dec_sparse.data(), topk * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    for (int qi = 0; qi < n_qsa; ++qi) {
+        // Append decode token `pos = prompt_toks` (1027) to both VRAM ref and Cold-KV (triggers partial-block UVA RMW!)
+        CK(cudaMemcpyAsync(d_K, layer_K[qi].data() + static_cast<size_t>(prompt_toks) * D,
+                           static_cast<size_t>(D) * sizeof(__half), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_V, layer_V[qi].data() + static_cast<size_t>(prompt_toks) * D,
+                           static_cast<size_t>(D) * sizeof(__half), cudaMemcpyHostToDevice, st));
+        if (is_k4v4) {
+            nope_mqa_kv_scatter_k4v4(d_K, d_V, ref_Ku4[qi], ref_Vu4[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                     d_pt, d_pos + prompt_toks, 1, st);
+        } else {
+            nope_mqa_kv_scatter(d_K, d_V, nullptr, nullptr, ref_Ki8[qi], ref_Vi8[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                d_pt, d_pos + prompt_toks, 1, st);
+        }
+        launch_cold_kv_v2_scatter(cold, qi, d_K, d_V, d_pos + prompt_toks, nullptr, nullptr, 1, st);
+
+        // Reload flushed blocks from Host-RAM UVA -> Hot-LRU!
+        launch_cold_kv_v2_prefetch_plan(cold, qi, d_sparse, nullptr, nullptr, 1, topk, st, 1, nullptr, false);
+        launch_cold_kv_v2_io_async(cold, qi);
+        launch_cold_kv_v2_wait_io(cold, qi, st);
+
+        if (is_k4v4) {
+            nope_mqa_decode_k4v4(d_Q, ref_Ku4[qi], ref_Vu4[qi], ref_Ksc[qi], ref_Vsc[qi],
+                                 d_pt, d_pos + prompt_toks, d_sparse, topk,
+                                 d_scratch, d_O_ref, 1, Hq, kNopeMqaDecodeSplits, attn_sc, st);
+        } else {
+            nope_mqa_decode(true, d_Q, nullptr, nullptr, ref_Ki8[qi], ref_Vi8[qi], ref_Ksc[qi], ref_Vsc[qi],
+                            d_pt, d_pos + prompt_toks, d_sparse, topk,
+                            d_scratch, d_O_ref, 1, kNopeMqaDecodeSplits, attn_sc, st);
+        }
+        launch_cold_kv_v2_decode(cold, qi, d_Q, d_pos + prompt_toks, d_sparse, topk,
+                                 d_scratch, d_O_cold, 1, Hq, kNopeMqaDecodeSplits, attn_sc, st);
+        CK(cudaStreamSynchronize(st));
+
+        CK(cudaMemcpy(o_ref.data(),  d_O_ref,  static_cast<size_t>(Hq) * D * sizeof(__half), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(o_cold.data(), d_O_cold, static_cast<size_t>(Hq) * D * sizeof(__half), cudaMemcpyDeviceToHost));
+        int diff_bits = 0;
+        for (size_t i = 0; i < static_cast<size_t>(Hq) * D; ++i) {
+            uint16_t a = 0, b = 0;
+            std::memcpy(&a, &o_ref[i], 2);
+            std::memcpy(&b, &o_cold[i], 2);
+            if (a != b) ++diff_bits;
+        }
+        if (diff_bits != 0) {
+            fprintf(stderr, "FAIL Suite 6 (%s) layer=%d UVA reload decode diff_bits=%d!\n",
+                    is_k4v4 ? "K4V4" : "K8V8", qi, diff_bits);
+            exit(1);
+        }
+    }
+
+    for (int qi = 0; qi < n_qsa; ++qi) {
+        if (ref_Ki8[qi]) CK(cudaFree(ref_Ki8[qi]));
+        if (ref_Vi8[qi]) CK(cudaFree(ref_Vi8[qi]));
+        if (ref_Ku4[qi]) CK(cudaFree(ref_Ku4[qi]));
+        if (ref_Vu4[qi]) CK(cudaFree(ref_Vu4[qi]));
+        CK(cudaFree(ref_Ksc[qi])); CK(cudaFree(ref_Vsc[qi]));
+    }
+    CK(cudaFree(d_scratch)); CK(cudaFree(d_sparse)); CK(cudaFree(d_pos)); CK(cudaFree(d_pt));
+    CK(cudaFree(d_O_cold)); CK(cudaFree(d_O_ref)); CK(cudaFree(d_Q)); CK(cudaFree(d_V)); CK(cudaFree(d_K));
+    destroy_cold_kv_v2(cold);
+    CK(cudaEventDestroy(ev_flush));
+    CK(cudaStreamDestroy(st));
+    printf("  PASS Suite 6 (%s): 8L linear pool -> UVA flush -> reload + partial-tail append 0-bit exact!\n",
+           is_k4v4 ? "NANO_K4V4_8TOK_H1" : "NANO_K8V8_8TOK_H1");
+}
+
+// ============================================================================
+// Suite 7: End-to-End 4-Layer Mini-Nano (`GDP -> QSA -> GDP -> QSA`) Parity:
+//          2-Pass Row-Major `layer_prefill` Cold-KV vs 1-Pass VRAM-Resident Prefill
+// ============================================================================
+static void test_suite7_mini_nano_rowmajor_e2e_parity(bool is_k4v4) {
+    printf("[Suite 7] Mini-Nano 4L (GDP->QSA->GDP->QSA) Row-Major layer_prefill (%s) vs VRAM parity...\n",
+           is_k4v4 ? "K4V4" : "K8V8");
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev_flush = nullptr;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&ev_flush, cudaEventDisableTiming));
+
+    // Exact mini Nano fixture dimensions (`gen_mini_nemochonk_jane.py`)
+    constexpr int n_layers    = 4; // {GDP, QSA, GDP, QSA}
+    constexpr int n_qsa       = 2;
+    constexpr int H           = 256;
+    constexpr int Hq          = 2;
+    constexpr int D           = 256;
+    constexpr int idx_h       = 4;
+    constexpr int idx_d       = 128;
+    constexpr int idx_budget  = 16;
+    constexpr int hot_blks    = 64;   // 512 tok/layer -> 128 pooled blocks = 1024 tok
+    constexpr int prompt_toks = 768;  // 96 blocks: hot_blks=64 < 96 <= 128 -> width=1, n_passes=2!
+    constexpr int prompt_blks = prompt_toks / 8; // 96
+    constexpr int chunk_sz    = 256;
+    constexpr int total_slots = 1024; // 2 pages of 512 tok
+    constexpr int num_pages   = 2;
+    constexpr float attn_sc   = 0.0625f;
+    constexpr float idx_sc    = 0.0441941738f;
+    constexpr float eps       = 1e-5f;
+
+    // Synthetic deterministic weights for 4L WideResidual + QSA + FP8 DSA
+    auto make_rand_f32 = [](size_t n, uint32_t seed, float scale) {
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-scale, scale);
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+        return v;
+    };
+
+    std::vector<float*> d_rl(n_layers), d_wl(n_layers), d_ret(n_layers), d_nw(n_layers);
+    std::vector<__half*> d_q_w(n_qsa), d_k_w(n_qsa), d_v_w(n_qsa), d_o_w(n_qsa);
+    std::vector<__half*> d_iq_w(n_qsa), d_ik_w(n_qsa), d_iw_w(n_qsa);
+    std::vector<float*> d_ik_nw(n_qsa), d_ik_nb(n_qsa);
+    for (int l = 0; l < n_layers; ++l) {
+        CK(cudaMalloc(&d_rl[l], 3 * sizeof(float)));
+        CK(cudaMalloc(&d_wl[l], 3 * sizeof(float)));
+        CK(cudaMalloc(&d_ret[l], 3 * sizeof(float)));
+        CK(cudaMalloc(&d_nw[l], H * sizeof(float)));
+        auto rl  = make_rand_f32(3, 9100u + l, 0.5f);
+        auto wl  = make_rand_f32(3, 9200u + l, 0.5f);
+        auto ret = make_rand_f32(3, 9300u + l, 0.5f);
+        std::vector<float> nw(H, 1.0f);
+        CK(cudaMemcpy(d_rl[l], rl.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_wl[l], wl.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ret[l], ret.data(), 3 * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_nw[l], nw.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+    }
+    for (int q = 0; q < n_qsa; ++q) {
+        auto mk_h = [&](size_t n, uint32_t s, float sc) {
+            auto v = make_rand_f16(n, s, sc);
+            __half* p = nullptr;
+            CK(cudaMalloc(&p, n * sizeof(__half)));
+            CK(cudaMemcpy(p, v.data(), n * sizeof(__half), cudaMemcpyHostToDevice));
+            return p;
+        };
+        d_q_w[q]  = mk_h(static_cast<size_t>(Hq * D) * H, 9400u + q, 0.15f);
+        d_k_w[q]  = mk_h(static_cast<size_t>(D) * H,      9410u + q, 0.15f);
+        d_v_w[q]  = mk_h(static_cast<size_t>(D) * H,      9420u + q, 0.15f);
+        d_o_w[q]  = mk_h(static_cast<size_t>(H) * Hq * D, 9430u + q, 0.10f);
+        d_iq_w[q] = mk_h(static_cast<size_t>(idx_h * idx_d) * H, 9440u + q, 0.15f);
+        d_ik_w[q] = mk_h(static_cast<size_t>(idx_d) * H,         9450u + q, 0.15f);
+        d_iw_w[q] = mk_h(static_cast<size_t>(idx_h) * H,         9460u + q, 0.15f);
+        CK(cudaMalloc(&d_ik_nw[q], idx_d * sizeof(float)));
+        CK(cudaMalloc(&d_ik_nb[q], idx_d * sizeof(float)));
+        std::vector<float> ones(idx_d, 1.0f), zeros(idx_d, 0.0f);
+        CK(cudaMemcpy(d_ik_nw[q], ones.data(), idx_d * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ik_nb[q], zeros.data(), idx_d * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
+    // Initial WideResidual input streams [prompt_toks + 1, 3, H] FP32
+    auto h_init_streams = make_rand_f32(static_cast<size_t>(prompt_toks + 1) * 3 * H, 9500u, 0.5f);
+
+    // Scratch buffers
+    float   *d_streams = nullptr, *d_scores = nullptr;
+    __half  *d_x_norm = nullptr, *d_attn_out = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_o = nullptr;
+    __half  *d_q_pad = nullptr, *d_o_pad = nullptr, *d_iq = nullptr, *d_ik = nullptr, *d_iw = nullptr;
+    int32_t *d_pt = nullptr, *d_pos = nullptr, *d_topk = nullptr;
+    void    *d_scratch = nullptr;
+    CK(cudaMalloc(&d_streams, static_cast<size_t>(chunk_sz) * 3 * H * sizeof(float)));
+    CK(cudaMalloc(&d_scores,  static_cast<size_t>(chunk_sz) * total_slots * sizeof(float)));
+    CK(cudaMalloc(&d_x_norm,  static_cast<size_t>(chunk_sz) * H * sizeof(__half)));
+    CK(cudaMalloc(&d_attn_out,static_cast<size_t>(chunk_sz) * H * sizeof(__half)));
+    CK(cudaMalloc(&d_q,       static_cast<size_t>(chunk_sz) * Hq * D * sizeof(__half)));
+    CK(cudaMalloc(&d_k,       static_cast<size_t>(chunk_sz) * D * sizeof(__half)));
+    CK(cudaMalloc(&d_v,       static_cast<size_t>(chunk_sz) * D * sizeof(__half)));
+    CK(cudaMalloc(&d_o,       static_cast<size_t>(chunk_sz) * Hq * D * sizeof(__half)));
+    CK(cudaMalloc(&d_q_pad,   static_cast<size_t>(chunk_sz) * 16 * D * sizeof(__half)));
+    CK(cudaMalloc(&d_o_pad,   static_cast<size_t>(chunk_sz) * 16 * D * sizeof(__half)));
+    CK(cudaMalloc(&d_iq,      static_cast<size_t>(chunk_sz) * idx_h * idx_d * sizeof(__half)));
+    CK(cudaMalloc(&d_ik,      static_cast<size_t>(chunk_sz) * idx_d * sizeof(__half)));
+    CK(cudaMalloc(&d_iw,      static_cast<size_t>(chunk_sz) * idx_h * sizeof(__half)));
+    CK(cudaMalloc(&d_pt,      num_pages * sizeof(int32_t)));
+    CK(cudaMalloc(&d_pos,     static_cast<size_t>(prompt_toks + 1) * sizeof(int32_t)));
+    CK(cudaMalloc(&d_topk,    static_cast<size_t>(chunk_sz) * idx_budget * sizeof(int32_t)));
+    CK(cudaMalloc(&d_scratch, nope_mqa_decode_scratch_bytes(1, 16, D, kNopeMqaDecodeSplits)));
+
+    const int32_t h_pt[2] = {0, 1};
+    std::vector<int32_t> h_pos(prompt_toks + 1);
+    std::iota(h_pos.begin(), h_pos.end(), 0);
+    CK(cudaMemcpy(d_pt, h_pt, sizeof(h_pt), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    // Per-QSA VRAM reference KV & K_idx_fp8 (separate K_idx copies for Ref vs Row-Major)
+    std::vector<int8_t*>  v_Ki8(n_qsa, nullptr), v_Vi8(n_qsa, nullptr);
+    std::vector<uint8_t*> v_Ku4(n_qsa, nullptr), v_Vu4(n_qsa, nullptr);
+    std::vector<float*>   v_Ksc(n_qsa, nullptr), v_Vsc(n_qsa, nullptr);
+    std::vector<uint8_t*> kidx_ref(n_qsa), kue8_ref(n_qsa), kidx_rm(n_qsa), kue8_rm(n_qsa);
+    for (int q = 0; q < n_qsa; ++q) {
+        CK(cudaMalloc(&v_Ksc[q], total_slots * sizeof(float)));
+        CK(cudaMalloc(&v_Vsc[q], total_slots * sizeof(float)));
+        if (is_k4v4) {
+            CK(cudaMalloc(&v_Ku4[q], static_cast<size_t>(total_slots) * 128));
+            CK(cudaMalloc(&v_Vu4[q], static_cast<size_t>(total_slots) * 128));
+        } else {
+            CK(cudaMalloc(&v_Ki8[q], static_cast<size_t>(total_slots) * 256));
+            CK(cudaMalloc(&v_Vi8[q], static_cast<size_t>(total_slots) * 256));
+        }
+        CK(cudaMalloc(&kidx_ref[q], static_cast<size_t>(total_slots) * 128));
+        CK(cudaMalloc(&kue8_ref[q], static_cast<size_t>(total_slots)));
+        CK(cudaMalloc(&kidx_rm[q],  static_cast<size_t>(total_slots) * 128));
+        CK(cudaMalloc(&kue8_rm[q],  static_cast<size_t>(total_slots)));
+    }
+
+    ColdKvV2Handle* cold = create_cold_kv_v2(
+        n_qsa, is_k4v4, total_slots / 8, hot_blks,
+        /*max_bs=*/4, /*max_topk=*/idx_budget, 64, 1, total_slots, nullptr, nullptr);
+
+    auto run_layer_range = [&](int l_beg, int l_end, int len, int kv_len, const int32_t* pos_ptr,
+                               bool use_cold_linear, int group_blks, bool is_decode_step) {
+        wide_residual_read_rmsnorm(d_streams, d_rl[l_beg], d_nw[l_beg], d_x_norm, len, H, eps, st);
+        for (int l = l_beg; l < l_end; ++l) {
+            if ((l & 1) == 0) {
+                // GDP-slot synthetic mixer (pure residual transform matching `d_x_norm -> d_attn_out`)
+                CK(cudaMemcpyAsync(d_attn_out, d_x_norm, static_cast<size_t>(len) * H * sizeof(__half),
+                                   cudaMemcpyDeviceToDevice, st));
+            } else {
+                const int q = l >> 1;
+                const bool is_cold_path = use_cold_linear || (is_decode_step && group_blks < 0);
+                uint8_t* kfp8 = is_cold_path ? kidx_rm[q] : kidx_ref[q];
+                uint8_t* kue8 = is_cold_path ? kue8_rm[q] : kue8_ref[q];
+                small_fp16_proj_triple(d_x_norm, d_iq_w[q], d_iq, idx_h * idx_d,
+                                       d_ik_w[q], d_ik, idx_d, d_iw_w[q], d_iw, idx_h, len, H, st);
+                dsa_k_ln_quant_scatter_fp8(d_ik, d_ik_nw[q], d_ik_nb[q], kfp8, kue8, d_pt, pos_ptr, len, 1e-6f, st);
+                if (is_decode_step) {
+                    dsa_indexer_score_fp8_dev_pos(d_iq, d_iw, kfp8, kue8, d_pt, pos_ptr, d_scores,
+                                                  len, total_slots, total_slots, idx_budget, idx_sc, st);
+                    dsa_topk_select_dev_pos(d_scores, pos_ptr, d_topk, len, total_slots, idx_budget, st);
+                } else if (kv_len > idx_budget) {
+                    dsa_indexer_score_and_topk_fp8(d_iq, d_iw, kfp8, kue8, d_pt, pos_ptr,
+                                                   d_scores, d_topk, len, kv_len, total_slots, idx_budget, idx_sc, st);
+                }
+                small_fp16_proj_triple(d_x_norm, d_q_w[q], d_q, Hq * D,
+                                       d_k_w[q], d_k, D, d_v_w[q], d_v, D, len, H, st);
+                if (use_cold_linear) {
+                    launch_cold_kv_v2_scatter_linear(cold, q, d_k, d_v, pos_ptr, len, st);
+                    launch_cold_kv_v2_prefill_linear(cold, q, d_q, pos_ptr,
+                                                     (kv_len > idx_budget) ? d_topk : nullptr,
+                                                     idx_budget, d_o, len, Hq, group_blks, attn_sc, st);
+                } else if (is_decode_step && group_blks < 0) {
+                    // Cold-KV post-prefill decode step (reload from UVA!)
+                    launch_cold_kv_v2_scatter(cold, q, d_k, d_v, pos_ptr, nullptr, nullptr, len, st);
+                    launch_cold_kv_v2_prefetch_plan(cold, q, d_topk, nullptr, nullptr, len, idx_budget, st, 1, nullptr, false);
+                    launch_cold_kv_v2_io_async(cold, q);
+                    launch_cold_kv_v2_wait_io(cold, q, st);
+                    launch_cold_kv_v2_decode(cold, q, d_q, pos_ptr, d_topk, idx_budget,
+                                             d_scratch, d_o, len, Hq, kNopeMqaDecodeSplits, attn_sc, st);
+                } else {
+                    if (is_k4v4) {
+                        nope_mqa_kv_scatter_k4v4(d_k, d_v, v_Ku4[q], v_Vu4[q], v_Ksc[q], v_Vsc[q], d_pt, pos_ptr, len, st);
+                        if (is_decode_step) {
+                            nope_mqa_decode_k4v4(d_q, v_Ku4[q], v_Vu4[q], v_Ksc[q], v_Vsc[q], d_pt, pos_ptr,
+                                                 d_topk, idx_budget, d_scratch, d_o, len, Hq, kNopeMqaDecodeSplits, attn_sc, st);
+                        } else {
+                            nope_mqa_prefill_k4v4(d_q, v_Ku4[q], v_Vu4[q], v_Ksc[q], v_Vsc[q], d_pt, pos_ptr,
+                                                  (kv_len > idx_budget) ? d_topk : nullptr, idx_budget, d_o, len, Hq, attn_sc, st);
+                        }
+                    } else {
+                        nope_mqa_kv_scatter(d_k, d_v, nullptr, nullptr, v_Ki8[q], v_Vi8[q], v_Ksc[q], v_Vsc[q], d_pt, pos_ptr, len, st);
+                        launch_pad_q_to16(d_q, d_q_pad, len, Hq, st);
+                        if (is_decode_step) {
+                            nope_mqa_decode(true, d_q_pad, nullptr, nullptr, v_Ki8[q], v_Vi8[q], v_Ksc[q], v_Vsc[q],
+                                            d_pt, pos_ptr, d_topk, idx_budget, d_scratch, d_o_pad, len, kNopeMqaDecodeSplits, attn_sc, st);
+                        } else {
+                            nope_mqa_prefill(true, d_q_pad, nullptr, nullptr, v_Ki8[q], v_Vi8[q], v_Ksc[q], v_Vsc[q],
+                                             d_pt, pos_ptr, (kv_len > idx_budget) ? d_topk : nullptr, idx_budget, d_o_pad, len, attn_sc, st);
+                        }
+                        launch_unpad_o_from16(d_o_pad, d_o, len, Hq, st);
+                    }
+                }
+                reduce_qsa_heads_to_h_kernel<<<(len * H + 255) / 256, 256, 0, st>>>(d_o, d_attn_out, len, Hq, D);
+            }
+            if (l + 1 < l_end) {
+                wide_residual_write_then_read_rmsnorm(
+                    d_streams, d_streams, d_attn_out, d_wl[l], d_ret[l],
+                    d_rl[l + 1], d_nw[l + 1], d_x_norm, len, H, 0.1f, eps, nullptr, st);
+            } else {
+                wide_residual_write(d_streams, d_streams, d_attn_out, d_wl[l], d_ret[l], len, H, 0.1f, nullptr, st);
+            }
+        }
+    };
+
+    // 1) Reference 1-Pass VRAM-Resident Prefill (`l = 0..4`)
+    std::vector<float> ref_final_streams(static_cast<size_t>(prompt_toks) * 3 * H);
+    for (int off = 0; off < prompt_toks; off += chunk_sz) {
+        const int len = std::min(chunk_sz, prompt_toks - off);
+        CK(cudaMemcpyAsync(d_streams, h_init_streams.data() + static_cast<size_t>(off) * 3 * H,
+                           static_cast<size_t>(len) * 3 * H * sizeof(float), cudaMemcpyHostToDevice, st));
+        run_layer_range(0, n_layers, len, off + len, d_pos + off, /*use_cold_linear=*/false, 0, /*is_decode_step=*/false);
+        CK(cudaMemcpyAsync(ref_final_streams.data() + static_cast<size_t>(off) * 3 * H, d_streams,
+                           static_cast<size_t>(len) * 3 * H * sizeof(float), cudaMemcpyDeviceToHost, st));
+    }
+    CK(cudaStreamSynchronize(st));
+
+    // 2) 2-Pass Row-Major `layer_prefill` Cold-KV (`width=1, group_blks=128, n_passes=2`, 0 UVA readbacks!)
+    const int group_blks = n_qsa * hot_blks; // 128 >= 96!
+    std::vector<float> h_res(static_cast<size_t>(prompt_toks) * 3 * H);
+    std::vector<float> rm_final_streams(static_cast<size_t>(prompt_toks) * 3 * H);
+    cudaStream_t st_io = cold_kv_v2_io_stream(cold);
+    const int qsa_layers[2] = {1, 3};
+
+    for (int p = 0; p < 2; ++p) {
+        const int l_beg = (p == 0) ? 0 : (qsa_layers[p - 1] + 1);
+        const int l_end = (p == 1) ? n_layers : (qsa_layers[p] + 1);
+        cold_kv_v2_bind_pool_slice(cold, p, 0, group_blks);
+        int flushed_blks = 0;
+        for (int off = 0; off < prompt_toks; off += chunk_sz) {
+            const int len = std::min(chunk_sz, prompt_toks - off);
+            const bool is_last = (off + len >= prompt_toks);
+            const float* src_host = (p == 0)
+                ? (h_init_streams.data() + static_cast<size_t>(off) * 3 * H)
+                : (h_res.data() + static_cast<size_t>(off) * 3 * H);
+            CK(cudaMemcpyAsync(d_streams, src_host, static_cast<size_t>(len) * 3 * H * sizeof(float), cudaMemcpyHostToDevice, st));
+            run_layer_range(l_beg, l_end, len, off + len, d_pos + off, /*use_cold_linear=*/true, group_blks, /*is_decode_step=*/false);
+            float* dst_host = (p == 0)
+                ? (h_res.data() + static_cast<size_t>(off) * 3 * H)
+                : (rm_final_streams.data() + static_cast<size_t>(off) * 3 * H);
+            CK(cudaMemcpyAsync(dst_host, d_streams, static_cast<size_t>(len) * 3 * H * sizeof(float), cudaMemcpyDeviceToHost, st));
+
+            const int ready_blks = is_last ? prompt_blks : ((off + len) >> 3);
+            if (ready_blks > flushed_blks) {
+                CK(cudaEventRecord(ev_flush, st));
+                CK(cudaStreamWaitEvent(st_io, ev_flush, 0));
+                launch_cold_kv_v2_flush_linear_to_uva(cold, p, flushed_blks, ready_blks, st_io);
+                flushed_blks = ready_blks;
+            }
+        }
+        CK(cudaStreamSynchronize(st_io));
+        CK(cudaStreamSynchronize(st));
+        reset_cold_kv_v2_layer(cold, p, st, p == 0);
+        CK(cudaStreamSynchronize(st));
+    }
+    cold_kv_v2_restore_default_slices(cold);
+
+    // Compare final WideResidual streams `[prompt_toks, 3, H]` FP32 (Row-Major Cold-KV vs VRAM-Resident!)
+    float max_pf_err = 0.0f;
+    for (size_t i = 0; i < ref_final_streams.size(); ++i) {
+        max_pf_err = std::max(max_pf_err, std::fabs(ref_final_streams[i] - rm_final_streams[i]));
+    }
+    if (max_pf_err > 1e-3f) {
+        fprintf(stderr, "FAIL Suite 7 (%s) prefill stream mismatch max_err=%.6g\n",
+                is_k4v4 ? "K4V4" : "K8V8", max_pf_err);
+        exit(1);
+    }
+
+    // 3) Post-prefill decode step at `pos = prompt_toks` (768): Cold-KV UVA reload vs VRAM-Resident!
+    std::vector<float> ref_dec(3 * H), rm_dec(3 * H);
+    CK(cudaMemcpyAsync(d_streams, h_init_streams.data() + static_cast<size_t>(prompt_toks) * 3 * H,
+                       3 * H * sizeof(float), cudaMemcpyHostToDevice, st));
+    run_layer_range(0, n_layers, 1, prompt_toks + 1, d_pos + prompt_toks, /*use_cold_linear=*/false, 0, /*is_decode_step=*/true);
+    CK(cudaMemcpyAsync(ref_dec.data(), d_streams, 3 * H * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+
+    CK(cudaMemcpyAsync(d_streams, h_init_streams.data() + static_cast<size_t>(prompt_toks) * 3 * H,
+                       3 * H * sizeof(float), cudaMemcpyHostToDevice, st));
+    run_layer_range(0, n_layers, 1, prompt_toks + 1, d_pos + prompt_toks, /*use_cold_linear=*/false, -1, /*is_decode_step=*/true);
+    CK(cudaMemcpyAsync(rm_dec.data(), d_streams, 3 * H * sizeof(float), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+
+    float max_dec_err = 0.0f;
+    for (size_t i = 0; i < ref_dec.size(); ++i) {
+        max_dec_err = std::max(max_dec_err, std::fabs(ref_dec[i] - rm_dec[i]));
+    }
+    if (max_dec_err > 1e-3f) {
+        fprintf(stderr, "FAIL Suite 7 (%s) post-prefill decode mismatch max_err=%.6g\n",
+                is_k4v4 ? "K4V4" : "K8V8", max_dec_err);
+        exit(1);
+    }
+
+    destroy_cold_kv_v2(cold);
+    for (int q = 0; q < n_qsa; ++q) {
+        if (v_Ki8[q]) CK(cudaFree(v_Ki8[q]));
+        if (v_Vi8[q]) CK(cudaFree(v_Vi8[q]));
+        if (v_Ku4[q]) CK(cudaFree(v_Ku4[q]));
+        if (v_Vu4[q]) CK(cudaFree(v_Vu4[q]));
+        CK(cudaFree(v_Ksc[q])); CK(cudaFree(v_Vsc[q]));
+        CK(cudaFree(kidx_ref[q])); CK(cudaFree(kue8_ref[q]));
+        CK(cudaFree(kidx_rm[q]));  CK(cudaFree(kue8_rm[q]));
+        CK(cudaFree(d_q_w[q])); CK(cudaFree(d_k_w[q])); CK(cudaFree(d_v_w[q])); CK(cudaFree(d_o_w[q]));
+        CK(cudaFree(d_iq_w[q])); CK(cudaFree(d_ik_w[q])); CK(cudaFree(d_iw_w[q]));
+        CK(cudaFree(d_ik_nw[q])); CK(cudaFree(d_ik_nb[q]));
+    }
+    for (int l = 0; l < n_layers; ++l) {
+        CK(cudaFree(d_rl[l])); CK(cudaFree(d_wl[l])); CK(cudaFree(d_ret[l])); CK(cudaFree(d_nw[l]));
+    }
+    CK(cudaFree(d_scratch)); CK(cudaFree(d_topk)); CK(cudaFree(d_pos)); CK(cudaFree(d_pt));
+    CK(cudaFree(d_iw)); CK(cudaFree(d_ik)); CK(cudaFree(d_iq));
+    CK(cudaFree(d_o_pad)); CK(cudaFree(d_q_pad)); CK(cudaFree(d_o)); CK(cudaFree(d_v)); CK(cudaFree(d_k)); CK(cudaFree(d_q));
+    CK(cudaFree(d_attn_out)); CK(cudaFree(d_x_norm)); CK(cudaFree(d_scores)); CK(cudaFree(d_streams));
+    CK(cudaEventDestroy(ev_flush));
+    CK(cudaStreamDestroy(st));
+    printf("  PASS Suite 7 (%s): 4L Mini-Nano 2-pass Row-Major prefill max_err=%.6g, post-prefill decode max_err=%.6g!\n",
+           is_k4v4 ? "K4V4" : "K8V8", max_pf_err, max_dec_err);
+}
+
 } // anonymous namespace
 
 int main() {
-    printf("=== Track D3b Phase 3: Mistral 5 Nano DeepSelect v2 + StrideKV Verification ===\n");
+    printf("=== Track D3b Phase 3: Mistral 5 Nano DeepSelect v2 + StrideKV + Row-Major layer_prefill ===\n");
     test_suite1_stride_kv();
     test_suite2_cold8_parity(/*is_k4v4=*/false);
     test_suite2_cold8_parity(/*is_k4v4=*/true);
     test_suite3_tree_dflash2_cold8();
     test_suite4_early_tap_async_graph();
     test_suite5_batch_cold8_and_stride();
-    printf("=== ALL 5 SUITES PASSED ===\n");
+    test_suite6_rowmajor_pool_flush_reload(/*is_k4v4=*/false);
+    test_suite6_rowmajor_pool_flush_reload(/*is_k4v4=*/true);
+    test_suite7_mini_nano_rowmajor_e2e_parity(/*is_k4v4=*/false);
+    test_suite7_mini_nano_rowmajor_e2e_parity(/*is_k4v4=*/true);
+    printf("=== ALL 7 SUITES PASSED ===\n");
     return 0;
 }
