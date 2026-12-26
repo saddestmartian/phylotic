@@ -1028,12 +1028,19 @@ static __global__ void optc_set_qsa_idx_cond_handles_kernel(
     const int32_t* __restrict__ pos_ids,
     int T,
     int idx_budget,
-    QsaIdxCondHandleArray handles
+    QsaIdxCondHandleArray handles,
+    int stride_s = 1,
+    const int32_t* __restrict__ d_stride_step = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid >= handles.count || T <= 0) return;
     const int max_pos = __ldg(pos_ids + (T - 1));
-    const unsigned int need_sparse = ((max_pos + 1) > idx_budget) ? 1u : 0u;
+    unsigned int need_sparse = ((max_pos + 1) > idx_budget) ? 1u : 0u;
+    if (need_sparse != 0u && stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) {
+            need_sparse = 0u;
+        }
+    }
     cudaGraphSetConditional(handles.h[tid], need_sparse);
 }
 
@@ -1044,6 +1051,654 @@ struct LoopGateCondHandles {
     cudaGraphConditionalHandle if_mirror_h = 0;
 };
 #endif
+
+// ============================================================================
+// Track D3b (`A7-v2`): Qwen4 DeepSelect v2 + StrideKV (s=2) + DEFECT-544 Cold-KV
+//                      + Row-Major Layer-Grouped Prefill (`layer_prefill`) Kernels
+// All kernels: 0 B spills, 0 B stack, <= 1 KB static SMEM, 100% CUDA-Graph safe!
+// ============================================================================
+namespace kernels::qwen4_d3b {
+
+// Q-RMSNorm + RoPE + optional 0.5 rotated-Q lerp with `d_q_prev` + optional save of true rotated `q_L`
+// + INT8 quantization, plus optional unconditional K_raw ring write at Layer L!
+template <int D_IDX = 128, int N_ROT = 64>
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_idx_q_norm_rope_lerp_kernel(
+    const __nv_bfloat16* __restrict__ QK_raw, // [T, qk_stride]
+    const float*         __restrict__ q_norm_w,
+    const int32_t*       __restrict__ pos_ids,
+    int32_t*             __restrict__ Q_i8x4,
+    float*               __restrict__ Q_sc,
+    float*               __restrict__ K_ring_raw, // nullable when !write_k_raw
+    float*               __restrict__ d_q_prev,   // [H_idx, D_IDX] rotated FP32 prior
+    int32_t*             __restrict__ d_q_prev_valid, // [1]
+    int T, int H_idx, int qk_stride,
+    float rope_theta, float eps, int raw_ring_mask,
+    bool write_k_raw, bool do_lerp, bool save_prev,
+    int stride_s, const int32_t* __restrict__ d_stride_step
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int h = static_cast<int>(blockIdx.y);
+    const int d = static_cast<int>(threadIdx.x);
+    if (t >= T || d >= D_IDX) return;
+    const int pos = __ldg(pos_ids + t);
+
+    if (h == H_idx) {
+        if (write_k_raw && K_ring_raw != nullptr && pos >= 0) {
+            const float kv = __bfloat162float(QK_raw[static_cast<size_t>(t) * qk_stride + H_idx * D_IDX + d]);
+            K_ring_raw[static_cast<size_t>(pos & raw_ring_mask) * D_IDX + d] = kv;
+        }
+        return;
+    }
+
+    if (do_lerp && stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) return;
+    }
+
+    __shared__ float sh_v[D_IDX];
+    __shared__ float sh_r[4];
+
+    const float x = __bfloat162float(QK_raw[static_cast<size_t>(t) * qk_stride + h * D_IDX + d]);
+    float ss = x * x;
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_down_sync(0xffffffffu, ss, o);
+    if ((d & 31) == 0) sh_r[d >> 5] = ss;
+    __syncthreads();
+    if (d < 32) {
+        float v = (d < 4) ? sh_r[d] : 0.0f;
+        #pragma unroll
+        for (int o = 2; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (d == 0) sh_r[0] = rsqrtf(v / static_cast<float>(D_IDX) + eps);
+    }
+    __syncthreads();
+    sh_v[d] = x * sh_r[0] * __ldg(q_norm_w + d);
+    __syncthreads();
+
+    float out_v = sh_v[d];
+    if (d < N_ROT) {
+        const int half = N_ROT >> 1;
+        const int pi   = (d < half) ? d : (d - half);
+        const float ang = static_cast<float>(pos) * powf(rope_theta, -static_cast<float>(2 * pi) / static_cast<float>(N_ROT));
+        float s_val, c_val;
+        __sincosf(ang, &s_val, &c_val);
+        const float x0 = sh_v[pi];
+        const float x1 = sh_v[pi + half];
+        out_v = (d < half) ? fmaf(x0, c_val, -x1 * s_val) : fmaf(x1, c_val, x0 * s_val);
+    }
+
+    if (do_lerp && d_q_prev != nullptr && d_q_prev_valid != nullptr && __ldg(d_q_prev_valid) != 0) {
+        const float prev_v = __ldg(d_q_prev + static_cast<size_t>(h) * D_IDX + d);
+        out_v = 0.5f * (out_v + prev_v);
+    }
+    if (save_prev && d_q_prev != nullptr && t == (T - 1)) {
+        d_q_prev[static_cast<size_t>(h) * D_IDX + d] = out_v;
+        if (h == 0 && d == 0 && d_q_prev_valid != nullptr) {
+            *d_q_prev_valid = 1;
+        }
+    }
+
+    __syncthreads();
+    sh_v[d] = out_v;
+    float amax = fabsf(out_v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xffffffffu, amax, o));
+    if ((d & 31) == 0) sh_r[d >> 5] = amax;
+    __syncthreads();
+    if (d < 32) {
+        float v = (d < 4) ? sh_r[d] : 0.0f;
+        #pragma unroll
+        for (int o = 2; o > 0; o >>= 1) v = fmaxf(v, __shfl_down_sync(0xffffffffu, v, o));
+        if (d == 0) sh_r[0] = fmaxf(v / 127.0f, 1e-8f);
+    }
+    __syncthreads();
+    const float sc = sh_r[0];
+    const float inv_sc = 1.0f / sc;
+    if (d == 0) Q_sc[static_cast<size_t>(t) * H_idx + h] = sc;
+    if (d < (D_IDX >> 2)) {
+        int32_t packed = 0;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int q = __float2int_rn(fminf(fmaxf(sh_v[d * 4 + c] * inv_sc, -127.0f), 127.0f));
+            packed |= (q & 0xFF) << (c * 8);
+        }
+        Q_i8x4[(static_cast<size_t>(t) * H_idx + h) * (D_IDX >> 2) + d] = packed;
+    }
+}
+
+// Compute per-row valid block counts (`d_row_lens`) and top-k counts (`d_valid_k`) for DeepSelect v2.
+// Sets 0 when dense causal (`max_blk <= B_budget`) or on odd StrideKV steps!
+static __global__ __launch_bounds__(64, 4)
+void qwen4_d3b_compute_row_lens_kernel(
+    const int32_t* __restrict__ pos_ids,
+    int32_t*       __restrict__ d_row_lens,
+    int32_t*       __restrict__ d_valid_k,
+    int T, int max_blocks, int B_budget,
+    int stride_s, const int32_t* __restrict__ d_stride_step
+) {
+    const int t = static_cast<int>(threadIdx.x);
+    if (t >= T) return;
+    bool skip = false;
+    if (stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) skip = true;
+    }
+    const int pos = __ldg(pos_ids + t);
+    int max_blk = (pos >= 0) ? ((pos >> 2) + 1) : 0;
+    if (max_blk > max_blocks) max_blk = max_blocks;
+    const bool sparse = (!skip) && (max_blk > B_budget);
+    if (d_row_lens != nullptr) d_row_lens[t] = sparse ? max_blk : 0;
+    if (d_valid_k  != nullptr) d_valid_k[t]  = sparse ? B_budget : 0;
+}
+
+static __global__ __launch_bounds__(32, 4)
+void qwen4_d3b_zero_xfer_counts_kernel(int32_t* __restrict__ d_xfer_counts) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < 3 && d_xfer_counts != nullptr) {
+        d_xfer_counts[tid] = 0;
+    }
+}
+
+// Full INT8 block index scan at L-3 (writes FP32 `scores_out[T, score_stride]`, early-exits when `row_n == 0`!).
+// Exact same arithmetic as `deepselect_v2_score_resident_i8_kernel` (0 B SMEM, ~38 regs, 0 B spills!).
+static __global__ __launch_bounds__(256, 4)
+void qwen4_d3b_score_full_i8_guarded_kernel(
+    const int32_t* __restrict__ q_i8x4,     // [T, 4, 32]
+    const float*   __restrict__ q_sc,       // [T, 4]
+    const int32_t* __restrict__ k_blk_i8x4, // [max_blocks, 32]
+    const float*   __restrict__ k_blk_sc,   // [max_blocks]
+    const int32_t* __restrict__ d_row_lens, // [T] (0 -> skip row!)
+    float*         __restrict__ scores_out, // [T, score_stride]
+    int T, int n_cols, int score_stride
+) {
+    const int b = static_cast<int>(blockIdx.y);
+    if (b >= T) return;
+    int row_n = (d_row_lens != nullptr) ? __ldg(d_row_lens + b) : n_cols;
+    if (row_n <= 0) return;
+    if (row_n > n_cols) row_n = n_cols;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const size_t q_row = static_cast<size_t>(b) * 4ULL;
+    const int32_t q0 = __ldg(q_i8x4 + (q_row + 0ULL) * 32ULL + lane);
+    const int32_t q1 = __ldg(q_i8x4 + (q_row + 1ULL) * 32ULL + lane);
+    const int32_t q2 = __ldg(q_i8x4 + (q_row + 2ULL) * 32ULL + lane);
+    const int32_t q3 = __ldg(q_i8x4 + (q_row + 3ULL) * 32ULL + lane);
+    const float qs0 = __ldg(q_sc + q_row + 0ULL);
+    const float qs1 = __ldg(q_sc + q_row + 1ULL);
+    const float qs2 = __ldg(q_sc + q_row + 2ULL);
+    const float qs3 = __ldg(q_sc + q_row + 3ULL);
+
+    float* out_row = scores_out + static_cast<size_t>(b) * static_cast<size_t>(score_stride);
+    const int grid_step = static_cast<int>(gridDim.x) * 8;
+    for (int jb = static_cast<int>(blockIdx.x) * 8 + warp; jb < row_n; jb += grid_step) {
+        const int32_t kv = __ldg(k_blk_i8x4 + static_cast<size_t>(jb) * 32ULL + lane);
+        int32_t d0 = __dp4a(q0, kv, 0);
+        int32_t d1 = __dp4a(q1, kv, 0);
+        int32_t d2 = __dp4a(q2, kv, 0);
+        int32_t d3 = __dp4a(q3, kv, 0);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, o);
+            d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, o);
+            d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, o);
+            d3 += __shfl_xor_sync(0xFFFFFFFFu, d3, o);
+        }
+        if (lane == 0) {
+            const float ks = __ldg(k_blk_sc + jb);
+            const float h0 = static_cast<float>(d0 > 0 ? d0 : 0) * qs0;
+            const float h1 = static_cast<float>(d1 > 0 ? d1 : 0) * qs1;
+            const float h2 = static_cast<float>(d2 > 0 ? d2 : 0) * qs2;
+            const float h3 = static_cast<float>(d3 > 0 ? d3 : 0) * qs3;
+            out_row[jb] = ((h0 + h1) + (h2 + h3)) * ks;
+        }
+    }
+}
+
+// Ensure current block `pos_ids[t] >> 2` is present in `d_selected[t, 0..B_budget-1]` before L-3 `prefetch_plan`
+// so `prefetch_plan` pre-reserves its Hot-LRU slot (making Layer-L `prepare_scatter_slots_v2_gpu` a 100% hit!).
+static __global__ __launch_bounds__(64, 4)
+void qwen4_d3b_patch_self_blk_for_prefetch_kernel(
+    const int32_t* __restrict__ pos_ids,
+    int32_t*       __restrict__ d_selected,
+    int T, int B_budget,
+    int stride_s, const int32_t* __restrict__ d_stride_step
+) {
+    if (stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) return;
+    }
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= T || B_budget <= 0) return;
+    const int pos = __ldg(pos_ids + t);
+    if (pos < 0 || (pos + 1) <= B_budget * 4) return;
+    const int cur_blk = pos >> 2;
+    int32_t* row = d_selected + static_cast<size_t>(t) * static_cast<size_t>(B_budget);
+    const int tid = static_cast<int>(threadIdx.x);
+    bool found = false;
+    for (int k = tid; k < B_budget; k += 64) {
+        if (row[k] == cur_blk) found = true;
+    }
+    if (!__syncthreads_or(found)) {
+        if (tid == 0) row[B_budget - 1] = cur_blk;
+    }
+}
+
+// Copy `src_sparse -> dst_prev_sparse` on even steps (skip on odd StrideKV steps), preserving previous layer selection!
+static __global__ __launch_bounds__(256, 4)
+void qwen4_d3b_copy_or_keep_sparse_kernel(
+    const int32_t* __restrict__ src_sparse,
+    int32_t*       __restrict__ dst_prev_sparse,
+    int T, int B_budget,
+    int stride_s, const int32_t* __restrict__ d_stride_step
+) {
+    if (stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) return;
+    }
+    const int total = T * B_budget;
+    const int idx = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (idx < total) {
+        dst_prev_sparse[idx] = __ldg(src_sparse + idx);
+    }
+}
+
+// Layer-L post-scatter unconditional self-block patch & Hot-LRU slot verification:
+//   - Guarantees `cur_blk = pos_ids[t] >> 2` is always present in `d_sparse_blks[t, 0..B_budget-1]` (even on odd StrideKV steps!)
+//   - When Cold-KV (`d_hot_slots != nullptr && d_blk_to_slot != nullptr`), keeps `d_hot_slots[t, k]` synchronized with
+//     `d_blk_to_slot[blk]` and `d_scatter_phys_blk[t]` (0 stale slot dereferences!).
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_patch_self_and_verify_slots_kernel(
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ d_scatter_phys_blk, // nullable for VRAM-resident
+    const int32_t* __restrict__ d_blk_to_slot,      // nullable for VRAM-resident
+    int32_t*       __restrict__ d_sparse_blks,      // [T, B_budget]
+    int32_t*       __restrict__ d_hot_slots,        // [T, B_budget] nullable for VRAM-resident
+    int T, int B_budget, int max_blocks
+) {
+    const int t = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (t >= T || B_budget <= 0) return;
+    const int pos = __ldg(pos_ids + t);
+    if (pos < 0 || (pos + 1) <= B_budget * 4) return;
+    const int cur_blk  = pos >> 2;
+    const int cur_phys = (d_scatter_phys_blk != nullptr) ? __ldg(d_scatter_phys_blk + t) : 0;
+
+    int32_t* srow = d_sparse_blks + static_cast<size_t>(t) * static_cast<size_t>(B_budget);
+    int32_t* hrow = (d_hot_slots != nullptr) ? (d_hot_slots + static_cast<size_t>(t) * static_cast<size_t>(B_budget)) : nullptr;
+
+    bool found = false;
+    for (int k = tid; k < B_budget; k += 128) {
+        const int32_t blk = srow[k];
+        if (blk == cur_blk) {
+            found = true;
+            if (hrow != nullptr) hrow[k] = cur_phys;
+        } else if (hrow != nullptr && d_blk_to_slot != nullptr) {
+            if (blk >= 0 && blk < max_blocks) {
+                const int32_t s = __ldg(d_blk_to_slot + blk);
+                hrow[k] = (s >= 0) ? s : cur_phys;
+                if (s < 0) srow[k] = cur_blk;
+            }
+        }
+    }
+    if (!__syncthreads_or(found)) {
+        if (tid == 0) {
+            srow[B_budget - 1] = cur_blk;
+            if (hrow != nullptr) hrow[B_budget - 1] = cur_phys;
+        }
+    }
+}
+
+// Dense causal (`min_pos + 1 <= B_budget * 4`) Cold-KV v2 prep + copy helpers (no-op in pure sparse mode!).
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_ensure_dense_slots_prep_kernel(
+    const int32_t* __restrict__ pos_ids,
+    int32_t*       __restrict__ d_dense_ids,
+    int32_t*       __restrict__ d_dense_valid_k,
+    int T, int B_budget
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    __shared__ int sh_blks;
+    if (tid == 0) {
+        int min_pos = 0x7fffffff;
+        int max_pos = -1;
+        for (int i = 0; i < T; ++i) {
+            const int p = __ldg(pos_ids + i);
+            if (p < min_pos) min_pos = p;
+            if (p > max_pos) max_pos = p;
+        }
+        int nb = 0;
+        if (max_pos >= 0 && (min_pos + 1) <= B_budget * 4) {
+            nb = (max_pos + 4) >> 2;
+            if (nb > B_budget) nb = B_budget;
+        }
+        sh_blks = nb;
+        d_dense_valid_k[0] = nb;
+    }
+    __syncthreads();
+    const int nb = sh_blks;
+    for (int i = tid; i < nb; i += 128) {
+        d_dense_ids[i] = i;
+    }
+}
+
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_copy_dense_slots_kernel(
+    const int32_t* __restrict__ d_dense_valid_k,
+    const int32_t* __restrict__ d_src_slots,
+    int32_t*       __restrict__ d_dst_slots
+) {
+    const int nb = __ldg(d_dense_valid_k);
+    if (nb <= 0) return;
+    for (int i = static_cast<int>(threadIdx.x); i < nb; i += 128) {
+        d_dst_slots[i] = __ldg(d_src_slots + i);
+    }
+}
+
+// Row-Major `layer_prefill`: 32-CTA coalesced linear-VRAM -> Host-RAM UVA flush (`K8V8`, `K4V4`, AND `DEFECT-544`!).
+// `kv_blk_bytes` is always a multiple of 16 B (`2048`, `1024`, `544` -> 128, 64, 34 `uint4`s per head per block!).
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_flush_linear_kv_to_uva_kernel(
+    const uint8_t* __restrict__ d_linear_kv, // [pages, Hkv, 128, kv_blk_bytes]
+    const float*   __restrict__ d_linear_sc, // [pages, Hkv, 128, sc_floats] (nullptr if sc_floats==0)
+    uint8_t*       __restrict__ d_host_kv_uva, // [max_blocks, Hkv, kv_blk_bytes]
+    float*         __restrict__ d_host_sc_uva, // [max_blocks, Hkv, sc_floats]
+    int blk_beg, int blk_end, int Hkv, int kv_blk_bytes, int sc_floats
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n_u4 = kv_blk_bytes >> 4;
+    for (int blk = blk_beg + static_cast<int>(blockIdx.x); blk < blk_end; blk += static_cast<int>(gridDim.x)) {
+        const int page_id  = blk >> 7;
+        const int blk_in_p = blk & 127;
+        for (int h = 0; h < Hkv; ++h) {
+            const size_t src_bidx = (static_cast<size_t>(page_id) * Hkv + h) * 128ULL + blk_in_p;
+            const size_t dst_bidx = static_cast<size_t>(blk) * Hkv + h;
+            const uint4* src4 = reinterpret_cast<const uint4*>(d_linear_kv + src_bidx * static_cast<size_t>(kv_blk_bytes));
+            uint4*       dst4 = reinterpret_cast<uint4*>(d_host_kv_uva + dst_bidx * static_cast<size_t>(kv_blk_bytes));
+            if (tid < n_u4) {
+                dst4[tid] = src4[tid];
+            }
+            if (sc_floats > 0 && tid < sc_floats && d_linear_sc != nullptr && d_host_sc_uva != nullptr) {
+                d_host_sc_uva[dst_bidx * static_cast<size_t>(sc_floats) + tid] =
+                    d_linear_sc[src_bidx * static_cast<size_t>(sc_floats) + tid];
+            }
+        }
+    }
+}
+
+// VRAM-Resident Batched Decode StrideKV (s=2): save per-slot sparse blocks on even step, restore + patch cur_blk on odd step!
+static __global__ __launch_bounds__(128, 4)
+void qwen4_d3b_batch_save_or_restore_sparse_kernel(
+    int32_t*       __restrict__ d_sparse_blks,      // [T, B_budget]
+    int32_t*       __restrict__ d_slot_prev_sparse, // [max_slots, B_budget]
+    const int32_t* __restrict__ row_to_slot,        // [T]
+    const int32_t* __restrict__ row_pos,            // [T]
+    int T, int B_budget, int max_slots,
+    int stride_s, const int32_t* __restrict__ d_stride_step
+) {
+    const int t   = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    if (t >= T || B_budget <= 0) return;
+    const int slot = __ldg(row_to_slot + t);
+    if (slot < 0 || slot >= max_slots) return;
+    const int pos = __ldg(row_pos + t);
+    if (pos < 0 || (pos + 1) <= B_budget * 4) return;
+
+    const bool is_odd = (stride_s > 1 && d_stride_step != nullptr && ((__ldg(d_stride_step) % stride_s) != 0));
+    int32_t* srow = d_sparse_blks + static_cast<size_t>(t) * static_cast<size_t>(B_budget);
+    int32_t* prow = d_slot_prev_sparse + static_cast<size_t>(slot) * static_cast<size_t>(B_budget);
+    if (!is_odd) {
+        for (int k = tid; k < B_budget; k += 128) {
+            prow[k] = srow[k];
+        }
+    } else {
+        const int cur_blk = pos >> 2;
+        bool found = false;
+        for (int k = tid; k < B_budget; k += 128) {
+            const int32_t b = prow[k];
+            srow[k] = b;
+            if (b == cur_blk) found = true;
+        }
+        if (!__syncthreads_or(found)) {
+            if (tid == 0) srow[B_budget - 1] = cur_blk;
+        }
+    }
+}
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+static __global__ __launch_bounds__(32, 4)
+void qwen4_d3b_batch_set_stride_cond_kernel(
+    QsaIdxCondHandleArray handles,
+    int stride_s,
+    const int32_t* __restrict__ d_stride_step
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid >= handles.count) return;
+    unsigned int run_idx = 1u;
+    if (stride_s > 1 && d_stride_step != nullptr) {
+        if ((__ldg(d_stride_step) % stride_s) != 0) run_idx = 0u;
+    }
+    cudaGraphSetConditional(handles.h[tid], run_idx);
+}
+#endif
+
+// DEFECT-544 Cold-KV Scatter Kernel (writes directly to `phys_blk = pos_to_phys_blk[t]` in Hot-LRU!)
+template <int D = 256, int N_ROT = 64>
+static __global__ __launch_bounds__(128, 4)
+void qsa_defect_cold_norm_rope_scatter_kernel(
+    const __nv_bfloat16* __restrict__ QG_in,
+    const __nv_bfloat16* __restrict__ KV_in,
+    __nv_bfloat16*       __restrict__ Q_out,
+    const float*         __restrict__ q_gamma,
+    const float*         __restrict__ k_gamma,
+    uint32_t*            __restrict__ KV_pages_defect,
+    qsa_defect::DefectMainKvLayerDesc desc,
+    const int32_t*       __restrict__ pos_ids,
+    const int32_t*       __restrict__ pos_to_phys_blk,
+    int T, int Hq, int Hkv, float eps
+) {
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int t    = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int h    = static_cast<int>(blockIdx.y);
+    if (t >= T || h >= (Hq + Hkv)) return;
+
+    const int pos = __ldg(pos_ids + t);
+    const int d0  = lane * 8;
+    const bool is_q = (h < Hq);
+
+    float xf[8];
+    if (is_q) {
+        const size_t q_off = (static_cast<size_t>(t) * 2 * Hq + h) * D + d0;
+        qsa_k4v4::detail::load_vec8_f32(QG_in + q_off, xf);
+        qsa_k4v4::detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(xf, q_gamma, tid, lane, d0, pos, desc.rope_theta, eps);
+        qsa_k4v4::detail::store_vec8_f32(Q_out + (static_cast<size_t>(t) * Hq + h) * D + d0, xf);
+        return;
+    }
+
+    const int hkv = h - Hq;
+    const size_t k_off = (static_cast<size_t>(t) * 2 * Hkv + hkv) * D + d0;
+    const size_t v_off = (static_cast<size_t>(t) * 2 * Hkv + Hkv + hkv) * D + d0;
+    float kf[8], vf[8];
+    qsa_k4v4::detail::load_vec8_f32(KV_in + k_off, kf);
+    qsa_k4v4::detail::load_vec8_f32(KV_in + v_off, vf);
+
+    const __half2* cb_hkv = desc.has_codebook()
+        ? (desc.cb_k + static_cast<size_t>(hkv) * qsa_defect::kCodebookElemsPerHkv)
+        : nullptr;
+    if (cb_hkv != nullptr) {
+        qsa_defect::detail::apply_qsa_rmsnorm_only_vec8_d256(kf, k_gamma, lane, eps);
+    } else {
+        qsa_k4v4::detail::apply_qsa_rmsnorm_rope_vec8<D, N_ROT>(kf, k_gamma, tid, lane, d0, pos, desc.rope_theta, eps);
+    }
+
+    const int phys_blk    = __ldg(pos_to_phys_blk + t);
+    const int phys_page   = phys_blk >> 7;
+    const int blk_in_page = phys_blk & 127;
+    const int tok_in_blk  = pos & 3;
+    qsa_defect::detail::quantize_store_defect_token_d256<N_ROT>(
+        kf, vf, lane, KV_pages_defect, cb_hkv, phys_page, hkv, Hkv, blk_in_page, tok_in_blk);
+}
+
+// DEFECT-544 Cold-KV Split-K FlashDecode Kernel (reads `phys_blk = blk_phys_slots[...]` from Hot-LRU!)
+template <int D = 256, int N_ROT = 64, bool USE_CB = false>
+static __global__ __launch_bounds__(256, 2)
+void qsa_defect_cold_decode_split_kernel(
+    const __nv_bfloat16* __restrict__ Q,
+    const uint32_t*      __restrict__ KV_pages_defect,
+    qsa_defect::DefectMainKvLayerDesc desc,
+    const int32_t*       __restrict__ pos_ids,
+    const int32_t*       __restrict__ sparse_blocks, int n_sparse_blocks,
+    const int32_t*       __restrict__ blk_phys_slots,
+    float*               __restrict__ part_m,
+    float*               __restrict__ part_l,
+    float*               __restrict__ part_o,
+    int T, int Hq, int Hkv,
+    float scale, int S_splits
+) {
+    constexpr float kLog2e = 1.4426950408889634f;
+    const int gqa      = Hq / Hkv;
+    const int n_hq_grp = (gqa <= 8) ? 1 : ((gqa + 7) >> 3);
+    const int split_id = static_cast<int>(blockIdx.x) / n_hq_grp;
+    const int hq_grp   = static_cast<int>(blockIdx.x) % n_hq_grp;
+    const int hkv      = static_cast<int>(blockIdx.y);
+    const int t        = static_cast<int>(blockIdx.z);
+    if (t >= T || hkv >= Hkv || split_id >= S_splits) return;
+
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int hq_local = hq_grp * 8 + warp;
+    const int hq = hkv * gqa + hq_local;
+
+    __shared__ __align__(16) __half2 sh_cb_k[USE_CB ? qsa_defect::kCodebookElemsPerHkv : 1];
+    if constexpr (USE_CB) {
+        qsa_defect::detail::load_cb_k_smem(
+            sh_cb_k, desc.cb_k + static_cast<size_t>(hkv) * qsa_defect::kCodebookElemsPerHkv,
+            static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
+        __syncthreads();
+    }
+
+    if (hq_local >= gqa || hq >= Hq) return;
+
+    const int pos        = __ldg(pos_ids + t);
+    const int causal_len = pos + 1;
+    const int total_blks = (causal_len + 3) >> 2;
+    const bool use_sparse = (sparse_blocks != nullptr && n_sparse_blocks > 0 && total_blks > n_sparse_blocks);
+    const int n_work     = use_sparse ? n_sparse_blocks : total_blks;
+    const int32_t* sb_row = use_sparse ? (sparse_blocks + static_cast<size_t>(t) * n_sparse_blocks) : nullptr;
+
+    const int blks_per_split = (n_work + S_splits - 1) / S_splits;
+    const int b_beg = split_id * blks_per_split;
+    const int b_end = min(b_beg + blks_per_split, n_work);
+
+    const size_t part_idx = (static_cast<size_t>(t) * Hq + hq) * S_splits + split_id;
+    if (b_beg >= b_end) {
+        if (lane == 0) {
+            part_m[part_idx] = -1e30f;
+            part_l[part_idx] = 0.0f;
+        }
+        return;
+    }
+
+    const size_t q_off = (static_cast<size_t>(t) * Hq + hq) * D + lane * 8;
+    float qf[8];
+    qsa_k4v4::detail::load_vec8_f32(Q + q_off, qf);
+    const float sc_log2 = scale * kLog2e;
+
+    float q_rot[8];
+    float qx[4], qy[4];
+    double r_freq[4];
+    float  r_cs[4], r_sn[4];
+    if constexpr (!USE_CB) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q_rot[i] = qf[i] * sc_log2;
+        qsa_defect::detail::apply_rademacher_8(q_rot, lane * 8);
+        qsa_defect::detail::wht128_half_warp_8(q_rot, lane);
+    } else {
+        float q_sc[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) q_sc[i] = qf[i] * sc_log2;
+        qsa_defect::detail::gather_4pairs_from_vec8_d256<N_ROT>(q_sc, lane, qx, qy);
+        if constexpr (N_ROT == 64) {
+            if (lane < 8) {
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const int p = lane * 4 + s;
+                    r_freq[s] = qsa_defect::detail::rope_inv_freq_d64_f64(p, desc.rope_theta);
+                    sincosf(static_cast<float>(r_freq[s]), &r_sn[s], &r_cs[s]);
+                }
+            }
+        }
+    }
+
+    float o_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float m_hist = -1e30f, l_hist = 0.0f;
+
+    for (int bi = b_beg; bi < b_end; ++bi) {
+        const int blk_id = use_sparse ? __ldg(sb_row + bi) : bi;
+        if (blk_id < 0 || blk_id >= total_blks) continue;
+        const int phys_blk = __ldg(blk_phys_slots + (use_sparse ? (static_cast<size_t>(t) * n_sparse_blocks + bi) : static_cast<size_t>(bi)));
+        const int phys_page   = phys_blk >> 7;
+        const int blk_in_page = phys_blk & 127;
+        const int kv_base_pos = blk_id << 2;
+        if constexpr (!USE_CB) {
+            qsa_defect::detail::defect_block_step_zerocal_d256(
+                KV_pages_defect, phys_page, blk_in_page, hkv, Hkv,
+                kv_base_pos, causal_len, lane, q_rot, o_hist, m_hist, l_hist);
+        } else {
+            qsa_defect::detail::defect_block_step_dkm1_d256<N_ROT>(
+                KV_pages_defect, sh_cb_k, phys_page, blk_in_page, hkv, Hkv,
+                kv_base_pos, causal_len, lane, qx, qy, r_freq, r_cs, r_sn,
+                o_hist, m_hist, l_hist);
+        }
+    }
+
+    if (lane == 0) {
+        part_m[part_idx] = m_hist;
+        part_l[part_idx] = l_hist;
+    }
+    float* po = part_o + part_idx * D + lane * 8;
+    *reinterpret_cast<float4*>(po + 0) = make_float4(o_hist[0], o_hist[1], o_hist[2], o_hist[3]);
+    *reinterpret_cast<float4*>(po + 4) = make_float4(o_hist[4], o_hist[5], o_hist[6], o_hist[7]);
+}
+
+template <int D = 256, int N_ROT = 64, bool FUSE_H64_ROT = false>
+inline void launch_qsa_defect_cold_decode(
+    const __nv_bfloat16* Q,
+    const uint32_t* KV_pages_defect,
+    const qsa_defect::DefectMainKvLayerDesc& desc,
+    const int32_t* pos_ids,
+    const int32_t* sparse_blocks, int n_sparse_blocks,
+    const int32_t* blk_phys_slots,
+    const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o,
+    __nv_bfloat16* Y,
+    int T, int Hq, int Hkv,
+    int S_splits = qsa_defect::kDefectFlashSplits,
+    cudaStream_t stream = nullptr,
+    int gate_row_stride = 0
+) {
+    if (T <= 0 || Hq <= 0 || Hkv <= 0 || S_splits <= 0) return;
+    if (S_splits > qsa_defect::kMaxDecodeSplits) S_splits = qsa_defect::kMaxDecodeSplits;
+    const float scale  = 1.0f / std::sqrt(static_cast<float>(D));
+    const int gqa      = Hq / Hkv;
+    const int n_hq_grp = (gqa <= 8) ? 1 : ((gqa + 7) >> 3);
+    const int threads  = (n_hq_grp == 1) ? (gqa * 32) : 256;
+    if (desc.has_codebook()) {
+        qsa_defect_cold_decode_split_kernel<D, N_ROT, true><<<dim3(S_splits * n_hq_grp, Hkv, T), threads, 0, stream>>>(
+            Q, KV_pages_defect, desc, pos_ids, sparse_blocks, n_sparse_blocks, blk_phys_slots,
+            part_m, part_l, part_o, T, Hq, Hkv, scale, S_splits);
+        qsa_defect::qsa_defect_tail_decode_reduce_kernel<D, FUSE_H64_ROT, true><<<dim3(Hq, T), 128, 0, stream>>>(
+            part_m, part_l, part_o, gate, Y, T, Hq, gate_row_stride, S_splits);
+    } else {
+        qsa_defect_cold_decode_split_kernel<D, N_ROT, false><<<dim3(S_splits * n_hq_grp, Hkv, T), threads, 0, stream>>>(
+            Q, KV_pages_defect, desc, pos_ids, sparse_blocks, n_sparse_blocks, blk_phys_slots,
+            part_m, part_l, part_o, T, Hq, Hkv, scale, S_splits);
+        qsa_defect::qsa_defect_tail_decode_reduce_kernel<D, FUSE_H64_ROT, false><<<dim3(Hq, T), 128, 0, stream>>>(
+            part_m, part_l, part_o, gate, Y, T, Hq, gate_row_stride, S_splits);
+    }
+}
+
+} // namespace kernels::qwen4_d3b
 
 // Track B Rank 1 (B5): Pass-0 -> Pass-1 spec_gdn trace mirror (`spec_read_only` Easy tokens, < 2 us for 12L x T=8)
 // Grid: dim3(core_n_gdn, T), 256 threads/CTA.
@@ -2879,6 +3534,47 @@ public:
     // Option 3B: VRAM Hot-LRU + Host-RAM Cold-KV Store (80-160 MiB VRAM @ 1M ctx!)
     std::unique_ptr<ColdKvStore> cold_kv;
     int vram_kv_pages = 0;
+    // Track D3b (`A7-v2`): Contiguous GPU KV pool bases (enabling 100% pool sharing in Row-Major `layer_prefill`!)
+    uint8_t*  qsa_KV_k8v8_pool_   = nullptr;
+    uint8_t*  qsa_KV_k4v4_pool_   = nullptr;
+    uint32_t* qsa_KV_defect_pool_ = nullptr;
+    float*    qsa_KV_sc_pool_     = nullptr;
+    // Track D3b (`A7-v2`): DeepSelect v2 + StrideKV (s=2) persistent & async prefetch scratch (allocated ONLY when active!)
+    __nv_bfloat16* d_pf_h_in_              = nullptr; // [spec_T_cap, H] dedicated L-3 target attn_hc tap
+    float*         d_pf_hc_inj_            = nullptr; // [spec_T_cap * 4] throwaway inj_out for L-3 HC tap
+    float*         d_idx_q_prev_           = nullptr; // [n_qsa_slots, H_idx, D_idx] rotated-Q prior for 0.5 lerp
+    int32_t*       d_idx_q_prev_valid_     = nullptr; // [n_qsa_slots]
+    int32_t*       d_pf_row_lens_          = nullptr; // [spec_T_cap]
+    int32_t*       d_pf_valid_k_           = nullptr; // [spec_T_cap]
+    int32_t*       d_prev_sparse_blks_     = nullptr; // [n_qsa_slots, spec_T_cap, B_budget] StrideKV persistent block IDs
+    int32_t*       d_pf_dense_ids_         = nullptr; // [B_budget] dense causal [0..total_blks-1] Cold-KV v2 scratch
+    int32_t*       d_pf_dense_slots_       = nullptr; // [B_budget] dense causal resolved Hot-LRU slots (never clobbers sparse!)
+    int32_t*       d_pf_dense_valid_k_     = nullptr; // [1]
+    int32_t*       d_stride_step_          = nullptr; // [1] device StrideKV step counter (CUDA-Graph safe!)
+    int32_t*       d_batch_prev_sparse_blks_ = nullptr; // [n_qsa_slots, kMaxBatchSlots, B_budget] VRAM batched StrideKV
+    int32_t*       d_batch_stride_step_    = nullptr; // [1] batched decode StrideKV step counter
+    struct D3bColdKvLayerBak {
+        std::vector<int32_t>  blk_to_slot;
+        std::vector<int32_t>  slot_to_blk;
+        std::vector<uint8_t>  slot_dirty;
+        std::vector<uint8_t>  slot_ref;
+        std::vector<uint32_t> slot_pin_gen;
+        int32_t               clock_hand  = 0;
+        uint32_t              cur_pin_gen = 1u;
+    };
+    std::vector<float>             d3b_q_prev_bak_host_;
+    std::vector<int32_t>           d3b_q_prev_valid_bak_host_;
+    std::vector<int32_t>           d3b_prev_sparse_bak_host_;
+    std::vector<float>             d3b_v2_price_bak_host_;
+    std::vector<int32_t>           d3b_v2_prev_slots_bak_host_;
+    std::vector<D3bColdKvLayerBak> d3b_v2_lru_bak_host_;
+    std::vector<uint8_t>           d3b_v2_kv_pool_bak_host_;
+    std::vector<float>             d3b_v2_sc_pool_bak_host_;
+    int32_t                        d3b_stride_step_bak_host_ = 0;
+    // Track D3b: Row-Major Layer-Grouped Prefill (`layer_prefill`) telemetry
+    int      last_layer_prefill_passes_    = 0;
+    int      last_layer_prefill_width_     = 0;
+    uint64_t last_layer_prefill_readbacks_ = 0;
     __nv_bfloat16* dPleConvState = nullptr;      // [4H, 12] rolling dilated conv1d history
     int32_t* d_page_table = nullptr;
     int max_pages = 0;
@@ -2920,6 +3616,23 @@ public:
         int T = 0;
         int B_budget = 0;
         bool need_sorted_topk = false;
+        // Track D3b (`A7-v2`): DeepSelect v2 L-3 prefetch / Layer-L score_resident + StrideKV persistent dst
+        bool is_d3b_l3_prefetch = false;
+        bool is_d3b_layer_l     = false;
+        bool use_stride_persist = false;
+        int  target_li          = -1;
+        int  eff_stride         = 1;
+    };
+
+    struct PendingBatchStrideIf {
+        int qi = 0;
+        int li = 0;
+        cudaGraph_t body_graph = nullptr;
+        int T = 0;
+        int B_budget = 0;
+        int scores_stride = 0;
+        int tile_rows = 0;
+        q4_batch::Qwen4BatchQsaKvDesc kv_desc{};
     };
 
     enum class ForwardBodySlice : int {
@@ -2942,6 +3655,17 @@ public:
         int  chain_slot          = -1;
     };
 #else
+    struct PendingBatchStrideIf {
+        int qi = 0;
+        int li = 0;
+        cudaGraph_t body_graph = nullptr;
+        int T = 0;
+        int B_budget = 0;
+        int scores_stride = 0;
+        int tile_rows = 0;
+        q4_batch::Qwen4BatchQsaKvDesc kv_desc{};
+    };
+
     enum class ForwardBodySlice : int {
         Full           = 0,
         LoopPass2Only  = 1,
@@ -3567,7 +4291,9 @@ public:
     int      lsa_P_buckets              = 256;   // Top-P Ward-16 buckets expanded in Stage 2 (256=4K leaves, 512=8K leaves)
     int      lsa_min_clusters           = 512;   // Engage LSA once n_clusters >= lsa_min_clusters (512 = 32K ctx)
     bool     cold_kv_enabled            = false; // Option 3B: VRAM Hot-LRU + Host-RAM K8V8 Cold-KV Store (opt-in!)
+    bool     cold_kv_prefetch           = false; // Track D3b (`A7-v2`): DeepSelect v2 L-3 async prefetch + score_resident_i8 + price[q]
     int      cold_kv_hot_blocks         = 4096;  // Hot blocks per QSA layer in VRAM (2048=80MiB, 4096=160MiB across 10L)
+    int      kv_retrieve_stride         = 1;     // Track D3b: StrideKV batch-synchronized retrieval stride (1=exact, 2=skip odd steps)
     int      sample_top_k               = 1;
     float    sample_temperature         = 0.0f;
     float    sample_top_p               = 1.0f;
@@ -4875,24 +5601,41 @@ public:
             gdn_S[i]    = gdn_S_all    + static_cast<size_t>(i) * gdn_s_elems;
             gdn_conv[i] = gdn_conv_all + static_cast<size_t>(i) * gdn_c_elems;
         }
+        if (!cold_kv_prefetch && optc_env_bool("OPTC_COLD_KV_PREFETCH", false)) {
+            cold_kv_prefetch = true;
+        }
+        if (cold_kv_prefetch) {
+            cold_kv_enabled = true;
+        }
+        if (kv_retrieve_stride <= 1) {
+            const int env_stride = optc_env_int("OPTC_KV_RETRIEVE_STRIDE", 1);
+            if (env_stride > 1) kv_retrieve_stride = env_stride;
+        }
+        if (kv_retrieve_stride < 1) kv_retrieve_stride = 1;
+
         max_pages = (max_seq_tokens + 511) / 512;
-        const bool use_cold_kv = (cold_kv_enabled && s.qsa_head_dim == 256 && n_qsa_slots > 0);
+        const bool use_cold_kv    = (cold_kv_enabled && s.qsa_head_dim == 256 && n_qsa_slots > 0);
+        const bool use_cold_kv_v2 = (use_cold_kv && cold_kv_prefetch);
         const bool want_defect = (defect_only || defect_only_kv);
         const bool req_k4v4    = (k4v4_only || k4v4_only_kv);
         if (want_defect && req_k4v4) {
             throw std::invalid_argument("OptcEngine::load_optc: defect_only_kv and k4v4_only_kv are mutually exclusive");
         }
         const bool want_k4v4   = req_k4v4;
-        if ((want_k4v4 || want_defect) && use_cold_kv) {
+        if ((want_k4v4 || want_defect) && use_cold_kv && !use_cold_kv_v2) {
             throw std::invalid_argument("OptcEngine::load_optc: k4v4_only_kv / defect_only_kv is mutually exclusive with cold_kv_enabled");
         }
-        defect_only_kv = (want_defect && s.qsa_head_dim == 256 && !use_cold_kv);
-        k4v4_only_kv   = (!defect_only_kv) && (want_k4v4 && s.qsa_head_dim == 256 && !use_cold_kv);
+        defect_only_kv = (want_defect && s.qsa_head_dim == 256 && (!use_cold_kv || use_cold_kv_v2));
+        k4v4_only_kv   = (!defect_only_kv) && (want_k4v4 && s.qsa_head_dim == 256 && (!use_cold_kv || use_cold_kv_v2));
         k8v8_only_kv   = (!defect_only_kv && !k4v4_only_kv) && ((k8v8_only || use_cold_kv) && s.qsa_head_dim == 256);
         const bool alloc_defect = defect_only_kv;
         const bool alloc_k4v4   = k4v4_only_kv;
         const bool alloc_k8v8   = (!alloc_defect && !alloc_k4v4) && (s.qsa_head_dim == 256) && (max_tc_prefill_T >= 32 || force_k8v8_kv || k8v8_only_kv);
-        vram_kv_pages = use_cold_kv ? std::max(8, (cold_kv_hot_blocks + 127) / 128) : max_pages;
+        const int min_v2_hot_pages = std::max(1, (std::max(1, s.idx_budget / 4) + 127) / 128);
+        vram_kv_pages = use_cold_kv
+            ? (use_cold_kv_v2 ? std::max(min_v2_hot_pages, (cold_kv_hot_blocks + 127) / 128)
+                              : std::max(8, (cold_kv_hot_blocks + 127) / 128))
+            : max_pages;
         vmm_qsa_k_bf16_.clear();
         vmm_qsa_v_bf16_.clear();
         vmm_qsa_kv_.clear();
@@ -4929,6 +5672,10 @@ public:
         qsa_KV_k8v8.clear();
         qsa_KV_k4v4.clear();
         qsa_KV_defect.clear();
+        qsa_KV_k8v8_pool_   = nullptr;
+        qsa_KV_k4v4_pool_   = nullptr;
+        qsa_KV_defect_pool_ = nullptr;
+        qsa_KV_sc_pool_     = nullptr;
         qsa_defect_kv_descs.clear();
         d_defect_kv_cb = nullptr;
         defect_kv_cb_hash = 0;
@@ -4951,6 +5698,12 @@ public:
                         throw std::runtime_error("OptcEngine::load_optc: VMM DEFECT KV reserve failed: " + vmm_qsa_kv_[i].last_error());
                     }
                     qsa_KV_defect[i] = vmm_qsa_kv_[i].data_as<uint32_t>();
+                }
+            } else if (use_cold_kv_v2) {
+                const size_t def_u32_per_layer = def_bytes / sizeof(uint32_t);
+                qsa_KV_defect_pool_ = rt.arena.alloc_typed<uint32_t>(static_cast<size_t>(n_qsa_slots) * def_u32_per_layer);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    qsa_KV_defect[i] = qsa_KV_defect_pool_ + static_cast<size_t>(i) * def_u32_per_layer;
                 }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
@@ -5005,10 +5758,10 @@ public:
                 std::printf("[OPTC] DEFECT Track 2 Main KV (544 B/blk, 2.13 BPE) active: Zero-Cal H128*D_128 LM2 (0 B external scales, %.1f MiB reserved @ %d pages)\n",
                             (static_cast<double>(def_bytes) * n_qsa_slots) / (1024.0 * 1024.0), vram_kv_pages);
             }
-            // Allocate shared Rolling FP16 KV Tail (20 MiB @ tp=2 -> recent 1,024 tokens lossless FP16!)
+            // Allocate shared Rolling FP16 KV Tail (20 MiB @ tp=2 -> recent 1,024 tokens lossless FP16; disabled under Cold-KV v2 so Hot-LRU owns 100% of DEFECT blocks!)
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
             const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
-            int want_tp = tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages;
+            int want_tp = use_cold_kv_v2 ? 0 : (tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages);
             if (want_tp <= 0) want_tp = 0;
             else if (want_tp == 1) want_tp = 1;
             else if (want_tp <= 2) want_tp = 2;
@@ -5056,16 +5809,23 @@ public:
                     qsa_KV_k4v4[i] = vmm_qsa_kv_[i].data_as<uint8_t>();
                     qsa_KV_sc[i]   = vmm_qsa_sc_[i].data_as<float>();
                 }
+            } else if (use_cold_kv_v2) {
+                qsa_KV_k4v4_pool_ = rt.arena.alloc_typed<uint8_t>(static_cast<size_t>(n_qsa_slots) * k4_bytes);
+                qsa_KV_sc_pool_   = rt.arena.alloc_typed<float>(static_cast<size_t>(n_qsa_slots) * sc_floats);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    qsa_KV_k4v4[i] = qsa_KV_k4v4_pool_ + static_cast<size_t>(i) * k4_bytes;
+                    qsa_KV_sc[i]   = qsa_KV_sc_pool_   + static_cast<size_t>(i) * sc_floats;
+                }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
                     qsa_KV_k4v4[i] = rt.arena.alloc_typed<uint8_t>(k4_bytes);
                     qsa_KV_sc[i]   = rt.arena.alloc_typed<float>(sc_floats);
                 }
             }
-            // Wave Z5: Allocate Rolling FP16 KV Tail ONLY when k4v4_only_kv == true (20 MiB @ tp=2; 0 B K8V8 impact!)
+            // Wave Z5: Allocate Rolling FP16 KV Tail ONLY when k4v4_only_kv == true && !use_cold_kv_v2 (20 MiB @ tp=2; 0 B K8V8 impact!)
             const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
             const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
-            int want_tp = tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages;
+            int want_tp = use_cold_kv_v2 ? 0 : (tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages);
             if (want_tp <= 0) want_tp = 0;
             else if (want_tp == 1) want_tp = 1;
             else if (want_tp <= 2) want_tp = 2;
@@ -5113,6 +5873,13 @@ public:
                     qsa_KV_k8v8[i] = vmm_qsa_kv_[i].data_as<uint8_t>();
                     qsa_KV_sc[i]   = vmm_qsa_sc_[i].data_as<float>();
                 }
+            } else if (use_cold_kv_v2) {
+                qsa_KV_k8v8_pool_ = rt.arena.alloc_typed<uint8_t>(static_cast<size_t>(n_qsa_slots) * k8_bytes);
+                qsa_KV_sc_pool_   = rt.arena.alloc_typed<float>(static_cast<size_t>(n_qsa_slots) * sc_floats);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    qsa_KV_k8v8[i] = qsa_KV_k8v8_pool_ + static_cast<size_t>(i) * k8_bytes;
+                    qsa_KV_sc[i]   = qsa_KV_sc_pool_   + static_cast<size_t>(i) * sc_floats;
+                }
             } else {
                 for (int i = 0; i < n_qsa_slots; ++i) {
                     qsa_KV_k8v8[i] = rt.arena.alloc_typed<uint8_t>(k8_bytes);
@@ -5129,7 +5896,63 @@ public:
         cold_kv.reset();
         if (use_cold_kv) {
             cold_kv = std::make_unique<ColdKvStore>();
-            cold_kv->init(n_qsa_slots, s.qsa_kv_heads, max_seq_tokens, vram_kv_pages * 128, std::max(64, max_batch_cap));
+            if (use_cold_kv_v2) {
+                const auto codec_enum = defect_only_kv
+                    ? kernels::deepselect::ColdKvCodec::DEFECT544_4TOK_H2
+                    : (k4v4_only_kv ? kernels::deepselect::ColdKvCodec::K4V4_4TOK_H2
+                                    : kernels::deepselect::ColdKvCodec::K8V8_4TOK_H2);
+                auto codec_spec = kernels::deepselect::get_cold_kv_codec_spec(codec_enum);
+                codec_spec.Hkv = s.qsa_kv_heads;
+                const int total_logical_blks = (max_seq_tokens + 3) / 4;
+                const int topk_blks = std::max(1, s.idx_budget / 4);
+                cold_kv->init_v2(
+                    n_qsa_slots, codec_spec, total_logical_blks, vram_kv_pages * 128,
+                    /*max_bs=*/std::max(64, max_batch_cap), /*max_topk=*/topk_blks,
+                    /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride);
+                std::printf("[ColdKvStore] DeepSelect v2 ACTIVE (codec=%s, %d layers x %d hot blks, stride_s=%d, L-3 async UVA)\n",
+                            defect_only_kv ? "DEFECT544_4TOK_H2" : (k4v4_only_kv ? "K4V4_4TOK_H2" : "K8V8_4TOK_H2"),
+                            n_qsa_slots, cold_kv->hot_cap, kv_retrieve_stride);
+            } else {
+                cold_kv->init(n_qsa_slots, s.qsa_kv_heads, max_seq_tokens, vram_kv_pages * 128, std::max(64, max_batch_cap));
+            }
+        }
+        // Track D3b (`A7-v2`): Allocate DeepSelect v2 + StrideKV scratch ONLY when active (0 B impact when disabled!)
+        d_pf_h_in_ = nullptr; d_pf_hc_inj_ = nullptr;
+        d_idx_q_prev_ = nullptr; d_idx_q_prev_valid_ = nullptr;
+        d_pf_row_lens_ = nullptr; d_pf_valid_k_ = nullptr;
+        d_prev_sparse_blks_ = nullptr;
+        d_pf_dense_ids_ = nullptr; d_pf_dense_slots_ = nullptr; d_pf_dense_valid_k_ = nullptr;
+        d_stride_step_ = nullptr;
+        d_batch_prev_sparse_blks_ = nullptr; d_batch_stride_step_ = nullptr;
+        if ((use_cold_kv_v2 || kv_retrieve_stride > 1) && n_qsa_slots > 0 && s.idx_head_dim > 0) {
+            const int pf_T_cap = std::max(64, spec_T_cap);
+            const int B_bud    = std::max(1, s.idx_budget / 4);
+            d_prev_sparse_blks_ = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(n_qsa_slots) * pf_T_cap * B_bud);
+            d_stride_step_      = rt.arena.alloc_typed<int32_t>(1);
+            OPTC_CK(cudaMemsetAsync(d_prev_sparse_blks_, 0, static_cast<size_t>(n_qsa_slots) * pf_T_cap * B_bud * sizeof(int32_t), st_main));
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main));
+            if (use_cold_kv_v2) {
+                d_pf_h_in_          = rt.arena.alloc_typed<__nv_bfloat16>(static_cast<size_t>(pf_T_cap) * H);
+                d_pf_hc_inj_        = rt.arena.alloc_typed<float>(static_cast<size_t>(pf_T_cap) * 4);
+                d_idx_q_prev_       = rt.arena.alloc_typed<float>(static_cast<size_t>(n_qsa_slots) * s.idx_n_heads * s.idx_head_dim);
+                d_idx_q_prev_valid_ = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(n_qsa_slots));
+                d_pf_row_lens_      = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(pf_T_cap));
+                d_pf_valid_k_       = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(pf_T_cap));
+                d_pf_dense_ids_     = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(B_bud));
+                d_pf_dense_slots_   = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(B_bud));
+                d_pf_dense_valid_k_ = rt.arena.alloc_typed<int32_t>(1);
+                OPTC_CK(cudaMemsetAsync(d_idx_q_prev_, 0, static_cast<size_t>(n_qsa_slots) * s.idx_n_heads * s.idx_head_dim * sizeof(float), st_main));
+                OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, static_cast<size_t>(n_qsa_slots) * sizeof(int32_t), st_main));
+                OPTC_CK(cudaMemsetAsync(d_pf_dense_valid_k_, 0, sizeof(int32_t), st_main));
+            }
+            if (!use_cold_kv && kv_retrieve_stride > 1) {
+                d_batch_prev_sparse_blks_ = rt.arena.alloc_typed<int32_t>(
+                    static_cast<size_t>(n_qsa_slots) * q4_batch::kQwen4BatchMaxSlots * B_bud);
+                d_batch_stride_step_ = rt.arena.alloc_typed<int32_t>(1);
+                OPTC_CK(cudaMemsetAsync(d_batch_prev_sparse_blks_, 0,
+                    static_cast<size_t>(n_qsa_slots) * q4_batch::kQwen4BatchMaxSlots * B_bud * sizeof(int32_t), st_main));
+                OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
+            }
         }
         d_qsa_repack_descs = nullptr;
         n_qsa_repack_descs = 0;
@@ -5928,6 +6751,15 @@ public:
             }
         }
         if (cold_kv) cold_kv->reset();
+        if (d_idx_q_prev_valid_ != nullptr && !qsa_layer_of_slot.empty()) {
+            OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, qsa_layer_of_slot.size() * sizeof(int32_t), st_main));
+        }
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main));
+        }
+        if (d_batch_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
+        }
         lsa_clustered_blks = 0;
         lsa_n_clusters = 0;
         if (dLsaNClusteredBlks) OPTC_CK(cudaMemsetAsync(dLsaNClusteredBlks, 0, sizeof(int32_t), st_main));
@@ -7351,6 +8183,18 @@ public:
         return warmed;
     }
 
+    void reset_d3b_decode_ephemeral_state_(cudaStream_t st) {
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st));
+        }
+        if (d_idx_q_prev_valid_ != nullptr && !qsa_layer_of_slot.empty()) {
+            OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, qsa_layer_of_slot.size() * sizeof(int32_t), st));
+        }
+        if (cold_kv != nullptr && cold_kv->v2_enabled && cold_kv->d_v2_price != nullptr && cold_kv->n_qsa > 0) {
+            OPTC_CK(cudaMemsetAsync(cold_kv->d_v2_price, 0, static_cast<size_t>(cold_kv->n_qsa) * sizeof(float), st));
+        }
+    }
+
     bool try_restore_prefix(const std::vector<int32_t>& ids) {
         wait_pending_commit_on(st_main);
         const uint64_t key = hash_prefix(ids);
@@ -7544,6 +8388,7 @@ public:
         cur_pos = snap.kv_len;
         note_kv_high_water(cur_pos);
         ple_history = snap.ple_history;
+        reset_d3b_decode_ephemeral_state_(st_main);
         invalidate_anchor_ple_prefetch();
         sync_pending_prefill_ple_io();
         OPTC_CK(cudaStreamSynchronize(st_main));
@@ -8156,6 +9001,7 @@ public:
         cur_pos     = ck.kv_len;
         note_kv_high_water(cur_pos);
         ple_history = ck.ple_history;
+        reset_d3b_decode_ephemeral_state_(st_main);
         if (sync) {
             OPTC_CK(cudaStreamSynchronize(st_main));
         }
@@ -8232,6 +9078,63 @@ public:
             OPTC_CK(cudaMemcpy(qsa_V_tail_bak_host.data(),   qsa_V_tail_all,        tail_elems * sizeof(__half),  cudaMemcpyDeviceToHost));
             OPTC_CK(cudaMemcpy(qsa_tail_ids_bak_host.data(), qsa_tail_page_ids_all, ids_elems * sizeof(int32_t), cudaMemcpyDeviceToHost));
         }
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemcpy(&d3b_stride_step_bak_host_, d_stride_step_, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        if (d_idx_q_prev_ != nullptr && d_idx_q_prev_valid_ != nullptr && !qsa_layer_of_slot.empty()) {
+            const size_t n_qsa = qsa_layer_of_slot.size();
+            const size_t qp_elems = n_qsa * static_cast<size_t>(s.idx_n_heads) * static_cast<size_t>(s.idx_head_dim);
+            d3b_q_prev_bak_host_.resize(qp_elems);
+            d3b_q_prev_valid_bak_host_.resize(n_qsa);
+            OPTC_CK(cudaMemcpy(d3b_q_prev_bak_host_.data(), d_idx_q_prev_, qp_elems * sizeof(float), cudaMemcpyDeviceToHost));
+            OPTC_CK(cudaMemcpy(d3b_q_prev_valid_bak_host_.data(), d_idx_q_prev_valid_, n_qsa * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        if (d_prev_sparse_blks_ != nullptr && !qsa_layer_of_slot.empty()) {
+            const size_t ps_elems = qsa_layer_of_slot.size() * static_cast<size_t>(std::max(64, spec_T_cap)) * static_cast<size_t>(std::max(1, s.idx_budget / 4));
+            d3b_prev_sparse_bak_host_.resize(ps_elems);
+            OPTC_CK(cudaMemcpy(d3b_prev_sparse_bak_host_.data(), d_prev_sparse_blks_, ps_elems * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        }
+        if (cold_kv != nullptr && cold_kv->v2_enabled && cold_kv->d_v2_price != nullptr && !qsa_layer_of_slot.empty()) {
+            if (cold_kv->io_stream() != nullptr) OPTC_CK(cudaStreamSynchronize(cold_kv->io_stream()));
+            d3b_v2_price_bak_host_.resize(static_cast<size_t>(cold_kv->n_qsa));
+            OPTC_CK(cudaMemcpy(d3b_v2_price_bak_host_.data(), cold_kv->d_v2_price, d3b_v2_price_bak_host_.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (cold_kv->d_v2_prev_hot_slots != nullptr) {
+                const size_t hs_elems = static_cast<size_t>(cold_kv->n_qsa) * static_cast<size_t>(cold_kv->v2_max_bs) * static_cast<size_t>(cold_kv->v2_max_topk);
+                d3b_v2_prev_slots_bak_host_.resize(hs_elems);
+                OPTC_CK(cudaMemcpy(d3b_v2_prev_slots_bak_host_.data(), cold_kv->d_v2_prev_hot_slots, hs_elems * sizeof(int32_t), cudaMemcpyDeviceToHost));
+            }
+            d3b_v2_lru_bak_host_.resize(static_cast<size_t>(cold_kv->n_qsa));
+            for (int q = 0; q < cold_kv->n_qsa; ++q) {
+                const auto& ls = cold_kv->layers[static_cast<size_t>(q)];
+                auto& bk = d3b_v2_lru_bak_host_[static_cast<size_t>(q)];
+                bk.blk_to_slot.resize(static_cast<size_t>(cold_kv->max_blocks));
+                bk.slot_to_blk.resize(static_cast<size_t>(cold_kv->hot_cap));
+                bk.slot_dirty.resize(static_cast<size_t>(cold_kv->hot_cap));
+                bk.slot_ref.resize(static_cast<size_t>(cold_kv->hot_cap));
+                bk.slot_pin_gen.resize(static_cast<size_t>(cold_kv->hot_cap));
+                OPTC_CK(cudaMemcpy(bk.blk_to_slot.data(), ls.d_blk_to_slot, bk.blk_to_slot.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(bk.slot_to_blk.data(), ls.d_slot_to_blk, bk.slot_to_blk.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(bk.slot_dirty.data(), ls.d_slot_dirty, bk.slot_dirty.size() * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(bk.slot_ref.data(), ls.d_slot_ref, bk.slot_ref.size() * sizeof(uint8_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(bk.slot_pin_gen.data(), ls.d_slot_pin_gen, bk.slot_pin_gen.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(&bk.clock_hand, ls.d_clock_hand, sizeof(int32_t), cudaMemcpyDeviceToHost));
+                OPTC_CK(cudaMemcpy(&bk.cur_pin_gen, ls.d_cur_pin_gen, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            }
+            const size_t n_qsa_sz = static_cast<size_t>(cold_kv->n_qsa);
+            const size_t kv_tot_b = n_qsa_sz * static_cast<size_t>(vram_kv_pages) * static_cast<size_t>(s.qsa_kv_heads) * 128ULL * static_cast<size_t>(cold_kv->v2_kv_blk_bytes);
+            const size_t sc_tot_f = n_qsa_sz * static_cast<size_t>(vram_kv_pages) * static_cast<size_t>(s.qsa_kv_heads) * 128ULL * static_cast<size_t>(cold_kv->v2_sc_floats);
+            const void* kv_pool_src = (qsa_KV_defect_pool_ != nullptr) ? static_cast<const void*>(qsa_KV_defect_pool_)
+                                    : (qsa_KV_k4v4_pool_ != nullptr) ? static_cast<const void*>(qsa_KV_k4v4_pool_)
+                                    : static_cast<const void*>(qsa_KV_k8v8_pool_);
+            if (kv_pool_src != nullptr && kv_tot_b > 0) {
+                d3b_v2_kv_pool_bak_host_.resize(kv_tot_b);
+                OPTC_CK(cudaMemcpy(d3b_v2_kv_pool_bak_host_.data(), kv_pool_src, kv_tot_b, cudaMemcpyDeviceToHost));
+            }
+            if (qsa_KV_sc_pool_ != nullptr && sc_tot_f > 0) {
+                d3b_v2_sc_pool_bak_host_.resize(sc_tot_f);
+                OPTC_CK(cudaMemcpy(d3b_v2_sc_pool_bak_host_.data(), qsa_KV_sc_pool_, sc_tot_f * sizeof(float), cudaMemcpyDeviceToHost));
+            }
+        }
         ple_history_bak = ple_history;
         return cur_pos;
     }
@@ -8241,6 +9144,47 @@ public:
         if ((inplace_prefix_.valid && saved_pos < inplace_prefix_.kv_len) ||
             (prethink_prefix_.valid && saved_pos < prethink_prefix_.kv_len)) {
             invalidate_inplace_prefix();
+        }
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemcpyAsync(d_stride_step_, &d3b_stride_step_bak_host_, sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+        }
+        if (d_idx_q_prev_ != nullptr && !d3b_q_prev_bak_host_.empty()) {
+            OPTC_CK(cudaMemcpyAsync(d_idx_q_prev_, d3b_q_prev_bak_host_.data(), d3b_q_prev_bak_host_.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
+        }
+        if (d_idx_q_prev_valid_ != nullptr && !d3b_q_prev_valid_bak_host_.empty()) {
+            OPTC_CK(cudaMemcpyAsync(d_idx_q_prev_valid_, d3b_q_prev_valid_bak_host_.data(), d3b_q_prev_valid_bak_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+        }
+        if (d_prev_sparse_blks_ != nullptr && !d3b_prev_sparse_bak_host_.empty()) {
+            OPTC_CK(cudaMemcpyAsync(d_prev_sparse_blks_, d3b_prev_sparse_bak_host_.data(), d3b_prev_sparse_bak_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+        }
+        if (cold_kv != nullptr && cold_kv->v2_enabled && cold_kv->d_v2_price != nullptr && !d3b_v2_price_bak_host_.empty()) {
+            if (cold_kv->io_stream() != nullptr) OPTC_CK(cudaStreamSynchronize(cold_kv->io_stream()));
+            OPTC_CK(cudaMemcpyAsync(cold_kv->d_v2_price, d3b_v2_price_bak_host_.data(), d3b_v2_price_bak_host_.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
+            if (cold_kv->d_v2_prev_hot_slots != nullptr && !d3b_v2_prev_slots_bak_host_.empty()) {
+                OPTC_CK(cudaMemcpyAsync(cold_kv->d_v2_prev_hot_slots, d3b_v2_prev_slots_bak_host_.data(), d3b_v2_prev_slots_bak_host_.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+            }
+            if (static_cast<int>(d3b_v2_lru_bak_host_.size()) == cold_kv->n_qsa) {
+                for (int q = 0; q < cold_kv->n_qsa; ++q) {
+                    const auto& ls = cold_kv->layers[static_cast<size_t>(q)];
+                    const auto& bk = d3b_v2_lru_bak_host_[static_cast<size_t>(q)];
+                    OPTC_CK(cudaMemcpyAsync(ls.d_blk_to_slot, bk.blk_to_slot.data(), bk.blk_to_slot.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_slot_to_blk, bk.slot_to_blk.data(), bk.slot_to_blk.size() * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_slot_dirty, bk.slot_dirty.data(), bk.slot_dirty.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_slot_ref, bk.slot_ref.data(), bk.slot_ref.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_slot_pin_gen, bk.slot_pin_gen.data(), bk.slot_pin_gen.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_clock_hand, &bk.clock_hand, sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(ls.d_cur_pin_gen, &bk.cur_pin_gen, sizeof(uint32_t), cudaMemcpyHostToDevice, st_main));
+                }
+            }
+            void* kv_pool_dst = (qsa_KV_defect_pool_ != nullptr) ? static_cast<void*>(qsa_KV_defect_pool_)
+                              : (qsa_KV_k4v4_pool_ != nullptr) ? static_cast<void*>(qsa_KV_k4v4_pool_)
+                              : static_cast<void*>(qsa_KV_k8v8_pool_);
+            if (kv_pool_dst != nullptr && !d3b_v2_kv_pool_bak_host_.empty()) {
+                OPTC_CK(cudaMemcpyAsync(kv_pool_dst, d3b_v2_kv_pool_bak_host_.data(), d3b_v2_kv_pool_bak_host_.size(), cudaMemcpyHostToDevice, st_main));
+            }
+            if (qsa_KV_sc_pool_ != nullptr && !d3b_v2_sc_pool_bak_host_.empty()) {
+                OPTC_CK(cudaMemcpyAsync(qsa_KV_sc_pool_, d3b_v2_sc_pool_bak_host_.data(), d3b_v2_sc_pool_bak_host_.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
+            }
         }
         if (!gdn_S_bak_host.empty() && gdn_S_all) {
             OPTC_CK(cudaMemcpyAsync(gdn_S_all, gdn_S_bak_host.data(), gdn_S_bak_host.size() * sizeof(float), cudaMemcpyHostToDevice, st_main));
@@ -9733,6 +10677,246 @@ public:
         }
     }
 
+    // =========================================================================
+    // Track D3b (`A7-v2`): DeepSelect v2 + StrideKV (s=2) + Row-Major layer_prefill Helpers
+    // =========================================================================
+    inline bool cold_kv_v2_active() const noexcept {
+        return cold_kv_enabled && cold_kv_prefetch && cold_kv != nullptr && cold_kv->v2_enabled;
+    }
+
+    inline void cold_kv_layer_hot_ptrs(int qi, uint8_t*& hot_kv, float*& hot_sc) const noexcept {
+        hot_kv = nullptr;
+        hot_sc = nullptr;
+        if (qi < 0) return;
+        if (!qsa_KV_defect.empty() && static_cast<size_t>(qi) < qsa_KV_defect.size()) {
+            hot_kv = reinterpret_cast<uint8_t*>(qsa_KV_defect[qi]);
+            hot_sc = nullptr;
+        } else if (!qsa_KV_k4v4.empty() && static_cast<size_t>(qi) < qsa_KV_k4v4.size()) {
+            hot_kv = qsa_KV_k4v4[qi];
+            hot_sc = (!qsa_KV_sc.empty() && static_cast<size_t>(qi) < qsa_KV_sc.size()) ? qsa_KV_sc[qi] : nullptr;
+        } else if (!qsa_KV_k8v8.empty() && static_cast<size_t>(qi) < qsa_KV_k8v8.size()) {
+            hot_kv = qsa_KV_k8v8[qi];
+            hot_sc = (!qsa_KV_sc.empty() && static_cast<size_t>(qi) < qsa_KV_sc.size()) ? qsa_KV_sc[qi] : nullptr;
+        }
+    }
+
+    inline int32_t* d3b_prev_sparse_for_layer(int qi, int B_budget) const noexcept {
+        if (d_prev_sparse_blks_ == nullptr || qi < 0) return nullptr;
+        return d_prev_sparse_blks_ + static_cast<size_t>(qi) * static_cast<size_t>(std::max(64, spec_T_cap)) * static_cast<size_t>(B_budget);
+    }
+
+    inline int32_t* d3b_prev_hot_slots_for_layer(int qi) const noexcept {
+        if (!cold_kv || !cold_kv->v2_enabled || cold_kv->d_v2_prev_hot_slots == nullptr || qi < 0) return nullptr;
+        return cold_kv->d_v2_prev_hot_slots +
+               static_cast<size_t>(qi) * static_cast<size_t>(cold_kv->v2_max_bs) * static_cast<size_t>(cold_kv->v2_max_topk);
+    }
+
+    // Returns target QSA layer index `L = li + 3` if `li` is a valid L-3 GDN tap point in the same contiguous pass
+    // (guarded cleanly against `loop_depth > 1` pass boundaries!), or `-1` otherwise.
+    inline int d3b_prefetch_target_qsa_layer(int li, int pass) const noexcept {
+        const int tl = li + 3;
+        if (tl < 0 || tl >= rt.shape.n_layers) return -1;
+        if (layers[tl].type != LayerType::QSA || layers[tl].qsa_idx_qk == nullptr) return -1;
+        if (loop_enabled()) {
+            const int c0 = loop_adapter->core_start();
+            const int c1 = loop_adapter->core_end();
+            const bool same_pre  = (pass == 0 && li < c0 && tl < c0);
+            const bool same_core = (li >= c0 && tl < c1);
+            const bool same_post = (pass == 0 && li >= c1 && tl < rt.shape.n_layers);
+            if (!same_pre && !same_core && !same_post) return -1;
+        }
+        return tl;
+    }
+
+    // Tap 4-stream HC residual `dX` using target layer `tlw`'s `attn_hc` into dedicated `d_pf_h_in_`
+    // WITHOUT clobbering `dY_in`, `dAttnRot`, `mlp_inj_ptr`, or any live FFN activation buffer!
+    void launch_hc_readout_for_prefetch(const LayerWeights& tlw, int T, cudaStream_t stream) {
+        const int H = rt.shape.hidden_size;
+        const int R = rt.shape.hc_lowrank;
+        if (tlw.attn_hc_down != nullptr) {
+            if (tlw.attn_hc_down.is_fp8() && tlw.attn_hc_up.is_fp8()) {
+                kernels::launch_hc_dynamic_fp8_fused<false>(
+                    dX, nullptr, nullptr,
+                    tlw.attn_hc_gamma, tlw.attn_hc_down, tlw.attn_hc_up, tlw.attn_hc_inj,
+                    dHcNorm, dHcDown, d_pf_hc_inj_, d_pf_h_in_, nullptr,
+                    T, H, R, stream, reinterpret_cast<float*>(dHcGate), canonical_prefix_invariant,
+                    dHcSplitkDone, nullptr);
+            } else if (tlw.attn_hc_down.is_nvfp4() && tlw.attn_hc_up.is_nvfp4()) {
+                void* hc_ws = (T <= 64) ? rt.scratch.hc_dyn_ws : dHcNvfp4PrefillWs;
+                kernels::launch_hc_dynamic_nvfp4_fused<false, false, false, true>(
+                    dX, nullptr, nullptr,
+                    tlw.attn_hc_gamma,
+                    tlw.attn_hc_down.q4, tlw.attn_hc_down.s1, tlw.attn_hc_down.s2,
+                    tlw.attn_hc_up.q4,   tlw.attn_hc_up.s1,   tlw.attn_hc_up.s2,
+                    tlw.attn_hc_inj, d_pf_hc_inj_, d_pf_h_in_, nullptr, nullptr, nullptr,
+                    hc_ws, rt.scratch.hc_dyn_sk_done, T, H, R, stream, 4096, 1e-6f, canonical_prefix_invariant);
+            } else {
+                kernels::launch_hc_dynamic_readout_fused<false>(
+                    dX, nullptr, nullptr,
+                    tlw.attn_hc_gamma, tlw.attn_hc_down, tlw.attn_hc_up, tlw.attn_hc_inj,
+                    dHcNorm, dHcDown, d_pf_hc_inj_, d_pf_h_in_, nullptr,
+                    T, H, R, stream, reinterpret_cast<float*>(dHcGate), canonical_prefix_invariant,
+                    dHcSplitkDone);
+            }
+        } else {
+            hc4_mean_to_tap_kernel<<<(T * H + 255) / 256, 256, 0, stream>>>(dX, d_pf_h_in_, T, H);
+        }
+    }
+
+    // L-3 Prefetch Body (runs on `stream`, either directly or inside `cudaGraphCondTypeIf` body):
+    //   1) Target layer `L`'s `attn_hc` tap -> `d_pf_h_in_`
+    //   2) Q-row-only indexer projection (`N_q = H_idx * D_idx`)
+    //   3) Q-RMSNorm + RoPE + 0.5 rotated-Q lerp with `d_idx_q_prev_[tqi]`
+    //   4) Full index scan -> `dIdxScores` + `launch_deepselect_v2_residency_bonus` (`price[tqi]`)
+    //   5) Top-`B_budget` -> `dSparseBlocks` + self-block pre-reservation + `prefetch_plan` (updates `d_blk_to_slot` & `price[tqi]`)
+    void enqueue_d3b_l3_prefetch_body(
+        int target_li, int tqi, int T, int B_budget, int eff_stride, cudaStream_t stream
+    ) {
+        const auto& s   = rt.shape;
+        const auto& tlw = layers[target_li];
+        const int H     = s.hidden_size;
+        const int N_q   = s.idx_n_heads * s.idx_head_dim;
+
+        launch_hc_readout_for_prefetch(tlw, T, stream);
+        kernels::launch_qsa_indexer_qk_proj_tiled(
+            d_pf_h_in_, tlw.qsa_idx_qk, dIdxQK, T, N_q, H, stream, canonical_prefix_invariant);
+
+        float* q_prev_ptr = (d_idx_q_prev_ != nullptr)
+            ? (d_idx_q_prev_ + static_cast<size_t>(tqi) * s.idx_n_heads * s.idx_head_dim)
+            : nullptr;
+        int32_t* q_prev_valid_ptr = (d_idx_q_prev_valid_ != nullptr) ? (d_idx_q_prev_valid_ + tqi) : nullptr;
+        const int32_t* step_ptr = (eff_stride > 1) ? d_stride_step_ : nullptr;
+
+        kernels::qwen4_d3b::qwen4_d3b_idx_q_norm_rope_lerp_kernel<128, 64><<<dim3(T, s.idx_n_heads), 128, 0, stream>>>(
+            dIdxQK, tlw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc,
+            nullptr, q_prev_ptr, q_prev_valid_ptr,
+            T, s.idx_n_heads, N_q, s.rope_theta, 1e-6f, idx_raw_ring_mask,
+            /*write_k_raw=*/false, /*do_lerp=*/true, /*save_prev=*/false, eff_stride, step_ptr);
+
+        kernels::qwen4_d3b::qwen4_d3b_compute_row_lens_kernel<<<1, 64, 0, stream>>>(
+            dPosIds, d_pf_row_lens_, d_pf_valid_k_, T, max_idx_blocks, B_budget, eff_stride, step_ptr);
+
+        const int gx = std::min(1024, (max_idx_blocks + 7) / 8);
+        kernels::qwen4_d3b::qwen4_d3b_score_full_i8_guarded_kernel<<<dim3(gx, T), 256, 0, stream>>>(
+            dIdxQi8, dIdxQsc, qsa_idx_K_i8[tqi], qsa_idx_K_sc[tqi],
+            d_pf_row_lens_, dIdxScores, T, max_idx_blocks, max_idx_blocks);
+
+        kernels::deepselect::launch_deepselect_v2_residency_bonus(
+            dIdxScores, cold_kv->layers[tqi].d_blk_to_slot, nullptr,
+            d_pf_row_lens_, cold_kv->d_v2_price, cold_kv->d_v2_delta,
+            tqi, T, max_idx_blocks, max_idx_blocks, cold_kv->max_blocks,
+            cold_kv->v2_blk_shift, /*base_scale=*/0.05f, stream);
+
+        kernels::launch_qsa_indexer_topk_blocks(
+            dIdxScores, dPosIds, dSparseBlocks, T, max_idx_blocks, B_budget, stream,
+            idx_topk_ws.d_hist ? &idx_topk_ws : nullptr, /*sort_asc=*/false);
+
+        kernels::qwen4_d3b::qwen4_d3b_patch_self_blk_for_prefetch_kernel<<<T, 64, 0, stream>>>(
+            dPosIds, dSparseBlocks, T, B_budget, eff_stride, step_ptr);
+
+        uint8_t* hot_kv = nullptr;
+        float*   hot_sc = nullptr;
+        cold_kv_layer_hot_ptrs(tqi, hot_kv, hot_sc);
+        auto desc = cold_kv->make_ds_v2_desc(tqi, hot_kv, hot_sc);
+        desc.d_prev_hot_slots = nullptr; // L-3 never overwrites Layer-L persistent d_prev_hot_slots!
+        kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+            desc, dSparseBlocks, d_pf_valid_k_, nullptr, cold_kv->d_sparse_hot_slots,
+            T, B_budget, stream, /*ev_reqs_ready=*/nullptr,
+            eff_stride, step_ptr, 0, nullptr, /*run_update_price=*/true);
+    }
+
+    // Layer-L Resident Reselection Body (runs on `stream`, overlapped with `st_io_`!):
+    //   1) Cold-skipping `launch_deepselect_v2_score_resident_i8`
+    //   2) Top-`B_budget` -> `layer_sparse_dst`
+    //   3) `launch_deepselect_v2_lookup_resident_slots` -> `layer_hot_slots_dst`
+    void enqueue_d3b_layer_l_score_body(
+        int li, int qi, int T, int B_budget, int eff_stride, cudaStream_t stream
+    ) {
+        (void)li;
+        const int32_t* step_ptr = (eff_stride > 1) ? d_stride_step_ : nullptr;
+        kernels::qwen4_d3b::qwen4_d3b_compute_row_lens_kernel<<<1, 64, 0, stream>>>(
+            dPosIds, d_pf_row_lens_, d_pf_valid_k_, T, max_idx_blocks, B_budget, eff_stride, step_ptr);
+
+        kernels::deepselect::launch_deepselect_v2_score_resident_i8(
+            dIdxQi8, dIdxQsc, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi],
+            cold_kv->layers[qi].d_blk_to_slot, nullptr, nullptr, d_pf_row_lens_,
+            dIdxScores, T, max_idx_blocks, max_idx_blocks, cold_kv->max_blocks,
+            cold_kv->v2_blk_shift, 1.0f, stream);
+
+        int32_t* layer_sparse_dst = d3b_prev_sparse_for_layer(qi, B_budget);
+        int32_t* topk_dst = (eff_stride > 1) ? dSparseBlocks : ((layer_sparse_dst != nullptr) ? layer_sparse_dst : dSparseBlocks);
+        kernels::launch_qsa_indexer_topk_blocks(
+            dIdxScores, dPosIds, topk_dst, T, max_idx_blocks, B_budget, stream,
+            idx_topk_ws.d_hist ? &idx_topk_ws : nullptr, /*sort_asc=*/false);
+        if (eff_stride > 1 && layer_sparse_dst != nullptr) {
+            const int tot = T * B_budget;
+            kernels::qwen4_d3b::qwen4_d3b_copy_or_keep_sparse_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
+                dSparseBlocks, layer_sparse_dst, T, B_budget, eff_stride, step_ptr);
+        }
+
+        uint8_t* hot_kv = nullptr;
+        float*   hot_sc = nullptr;
+        cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+        const auto desc = cold_kv->make_ds_v2_desc(qi, hot_kv, hot_sc);
+        int32_t* hot_dst = d3b_prev_hot_slots_for_layer(qi);
+        if (hot_dst == nullptr) hot_dst = cold_kv->d_sparse_hot_slots;
+        const int32_t* sel_src = (layer_sparse_dst != nullptr) ? layer_sparse_dst : dSparseBlocks;
+        kernels::deepselect::launch_deepselect_v2_lookup_resident_slots(
+            desc, sel_src, d_pf_valid_k_, nullptr, hot_dst,
+            T, B_budget, stream, eff_stride, step_ptr, 0, desc.d_prev_hot_slots, /*touch_ref=*/true);
+    }
+
+    // Dense causal (`min_pos + 1 <= B_budget * 4`) Cold-KV v2 slot resolution on `st_main` (0-work no-op in pure sparse mode!).
+    void enqueue_d3b_ensure_dense_slots_v2(
+        int qi, int T, int B_budget, int32_t* hot_slots_dst, cudaStream_t stream,
+        const int32_t* pos_override = nullptr
+    ) {
+        if (!cold_kv || !cold_kv->v2_enabled || d_pf_dense_ids_ == nullptr || d_pf_dense_slots_ == nullptr || d_pf_dense_valid_k_ == nullptr) return;
+        kernels::qwen4_d3b::qwen4_d3b_ensure_dense_slots_prep_kernel<<<1, 128, 0, stream>>>(
+            pos_override ? pos_override : dPosIds, d_pf_dense_ids_, d_pf_dense_valid_k_, T, B_budget);
+        uint8_t* hot_kv = nullptr;
+        float*   hot_sc = nullptr;
+        cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+        auto desc = cold_kv->make_ds_v2_desc(qi, hot_kv, hot_sc);
+        desc.d_prev_hot_slots = nullptr; // Never clobber persistent sparse slots when valid_k == 0!
+        kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+            desc, d_pf_dense_ids_, d_pf_dense_valid_k_, nullptr, d_pf_dense_slots_,
+            /*bs=*/1, /*topk=*/B_budget, stream, nullptr,
+            /*stride_s_override=*/1, nullptr, 0, nullptr, /*run_update_price=*/false);
+        kernels::deepselect::launch_deepselect_v2_io_async(desc, stream, nullptr, nullptr);
+        if (hot_slots_dst != nullptr) {
+            kernels::qwen4_d3b::qwen4_d3b_copy_dense_slots_kernel<<<1, 128, 0, stream>>>(
+                d_pf_dense_valid_k_, d_pf_dense_slots_, hot_slots_dst);
+        }
+    }
+
+    // Row-Major Layer-Grouped Prefill (`layer_prefill`) width calculator:
+    //   width = min(n_qsa, total_hot_pages / prompt_pages).
+    //   Triggers ONLY when `cold_kv_v2_active()` && `!loop_enabled()` && `n_qsa >= 2` && `width < n_qsa`!
+    int compute_layer_prefill_width(int seq_len) const noexcept {
+        const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
+        if (!cold_kv_v2_active() || loop_enabled() || n_qsa < 2 || vram_kv_pages <= 0 || seq_len <= 0) {
+            return n_qsa;
+        }
+        if (rt.shape.n_layers != 4 * n_qsa) return n_qsa;
+        for (int q = 0; q < n_qsa; ++q) {
+            if (rt.shape.layer_types[q * 4 + 3] != LayerType::QSA) return n_qsa;
+        }
+        const int prompt_pages    = (seq_len + 511) / 512;
+        const int total_hot_pages = n_qsa * vram_kv_pages;
+        if (prompt_pages <= vram_kv_pages) return n_qsa;
+        int w = total_hot_pages / std::max(1, prompt_pages);
+        if (w < 1) w = 1;
+        if (w > n_qsa) w = n_qsa;
+        return w;
+    }
+
+    bool should_use_layer_prefill(int seq_len) const noexcept {
+        const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
+        if (cur_pos != 0 || n_qsa < 2) return false;
+        return compute_layer_prefill_width(seq_len) < n_qsa;
+    }
+
     // 100% CUDA-Graph-capturable forward pass body (exact official Qwen4-35B-A3B math + Zero-Replay read-only verify mode!)
     void enqueue_forward_body(
         int T,
@@ -9751,12 +10935,19 @@ public:
         , std::vector<PendingLoopGateIfCapture>* pending_loop_ifs = nullptr
 #endif
         , ForwardBodySlice body_slice = ForwardBodySlice::Full
+        , int layer_beg = 0
+        , int layer_end = -1
+        , bool bypass_cold_kv = false
+        , int active_kv_pages_override = 0
+        , bool skip_embed = false
     ) {
         if (body_slice == ForwardBodySlice::LoopMirrorOnly) {
             enqueue_pass0_to_pass1_state_mirror(T, spec_read_only, nullptr);
             return;
         }
         const auto& s = rt.shape;
+        const int eff_layer_beg = std::max(0, layer_beg);
+        const int eff_layer_end = (layer_end > 0 && layer_end <= s.n_layers) ? layer_end : s.n_layers;
         const int H = s.hidden_size;
         const int C_k = s.gdn_k_heads * s.gdn_head_dim;
         const int C_v = s.gdn_v_heads * s.gdn_head_dim;
@@ -9781,12 +10972,20 @@ public:
         if (!body_capturing) note_kv_high_water(cur_pos + T);
         uint32_t* hc_prefill_done = (use_w2_prefill && (use_tc_prefill || short_pf_y1) && T >= 32 && !canonical_prefix_invariant)
                                   ? dHcPrefillDone : nullptr;
-        const bool use_cold_kv = (cold_kv_enabled && cold_kv != nullptr);
+        const bool use_cold_kv    = (!bypass_cold_kv && cold_kv_enabled && cold_kv != nullptr);
+        const bool use_cold_kv_v2 = (use_cold_kv && cold_kv_prefetch && cold_kv->v2_enabled);
+        const int  eff_stride     = (!use_tc_prefill && !spec_read_only && !bypass_cold_kv && !skip_embed
+                                     && kv_retrieve_stride > 1 && d_stride_step_ != nullptr)
+                                    ? kv_retrieve_stride : 1;
+        const bool use_stride_persist = (eff_stride > 1 && !use_tc_prefill && T <= std::max(64, spec_T_cap)
+                                         && d_prev_sparse_blks_ != nullptr);
+        const int  n_qsa_slots_cur = static_cast<int>(qsa_layer_of_slot.size());
+        bool pf_launched[kMaxQsaIdxIfHandles]{};
         if (use_cold_kv && !cold_kv->graphed_mode) {
             for (int t = 0; t < T; ++t) cold_kv->h_pos_io[t] = cur_pos + t;
         }
 
-        if (body_slice == ForwardBodySlice::Full) {
+        if (body_slice == ForwardBodySlice::Full && !skip_embed) {
             // Wave Z3a + Z4a + Z4s (W-3) + Z5: Zero-copy mapped input gather inside captured spec-verify & decode graphs
             // (eliminates pre-launch H2D DMA switch; skipped in W-1 chain_slot>=0 and Z5 spec_while chain_slot==-2!)
             last_captured_mapped_in_bytes = 0;
@@ -9812,10 +11011,11 @@ public:
             }
 
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-            // Wave Z5 (VSM #7): Set QSA DSA short-ctx `cudaGraphCondTypeIf(pos + T > idx_budget)` handles once from dPosIds!
+            // Wave Z5 (VSM #7) + Track D3b StrideKV: Set QSA DSA `cudaGraphCondTypeIf` handles once from dPosIds & d_stride_step_!
             if (body_capturing && idx_cond_handles != nullptr && idx_cond_handles->count > 0) {
                 optc_set_qsa_idx_cond_handles_kernel<<<1, 32, 0, st_main>>>(
-                    dPosIds, T, s.idx_budget, *idx_cond_handles);
+                    dPosIds, T, s.idx_budget, *idx_cond_handles,
+                    eff_stride, (eff_stride > 1) ? d_stride_step_ : nullptr);
             }
 #endif
 
@@ -10415,6 +11615,64 @@ public:
                     if (!idx_qk_done) {
                         kernels::launch_qsa_indexer_qk_proj_tiled(dY_in, lw.qsa_idx_qk, dIdxQK, T, N_qk, H, aux_st, canonical_prefix_invariant);
                     }
+                    const bool use_d3b_layer_l = use_cold_kv_v2 && (qi >= 0 && qi < kMaxQsaIdxIfHandles && pf_launched[qi]);
+                    if (use_d3b_layer_l) {
+                        // Track D3b (`A7-v2`): Layer-L true q_L save + k_I pack + overlapped score_resident_i8 + top-k + lookup_resident_slots!
+                        float* q_prev_ptr = (d_idx_q_prev_ != nullptr)
+                            ? (d_idx_q_prev_ + static_cast<size_t>(qi) * s.idx_n_heads * s.idx_head_dim)
+                            : nullptr;
+                        int32_t* q_prev_valid_ptr = (d_idx_q_prev_valid_ != nullptr) ? (d_idx_q_prev_valid_ + qi) : nullptr;
+                        kernels::qwen4_d3b::qwen4_d3b_idx_q_norm_rope_lerp_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
+                            dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc,
+                            qsa_idx_K_raw[qi], q_prev_ptr, q_prev_valid_ptr,
+                            T, s.idx_n_heads, N_qk, s.rope_theta, 1e-6f, idx_raw_ring_mask,
+                            /*write_k_raw=*/true, /*do_lerp=*/false, /*save_prev=*/!spec_read_only, /*stride_s=*/1, nullptr);
+                        const int max_touched = (T + 3) / 4 + 1;
+                        kernels::qsa_indexer_pack_blocks_kernel<128, 64><<<max_touched, 128, 0, aux_st>>>(
+                            qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
+                        cudaStreamCaptureStatus idx_cap_st_v2 = cudaStreamCaptureStatusNone;
+                        cudaStreamIsCapturing(aux_st, &idx_cap_st_v2);
+                        const bool idx_cap_v2 = (idx_cap_st_v2 != cudaStreamCaptureStatusNone);
+                        bool d3b_l_captured = false;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                        if (idx_cap_v2 && idx_cond_handles != nullptr && pending_idx_ifs != nullptr && qi < idx_cond_handles->count) {
+                            cudaStreamCaptureStatus cap_st{};
+                            cudaGraph_t cap_graph = nullptr;
+                            const cudaGraphNode_t* deps = nullptr;
+                            const cudaGraphEdgeData* edge_data = nullptr;
+                            size_t num_deps = 0;
+                            OPTC_CK(cudaStreamGetCaptureInfo(aux_st, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                            cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                            OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                            cudaGraphNodeParams np{};
+                            std::memset(&np, 0, sizeof(np));
+                            np.type               = cudaGraphNodeTypeConditional;
+                            np.conditional.handle = idx_cond_handles->h[qi];
+                            np.conditional.type   = cudaGraphCondTypeIf;
+                            np.conditional.size   = 1;
+                            cudaGraphNode_t if_node = nullptr;
+                            OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &np));
+                            OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                            OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                                aux_st, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                            PendingQsaIdxIfCapture rec{};
+                            rec.qi             = qi;
+                            rec.li             = li;
+                            rec.body_graph     = np.conditional.phGraph_out[0];
+                            rec.T              = T;
+                            rec.B_budget       = B_budget;
+                            rec.is_d3b_layer_l = true;
+                            rec.eff_stride     = eff_stride;
+                            pending_idx_ifs->push_back(rec);
+                            d3b_l_captured = true;
+                        }
+#endif
+                        if (!d3b_l_captured) {
+                            enqueue_d3b_layer_l_score_body(li, qi, T, B_budget, eff_stride, aux_st);
+                        }
+                        int32_t* ldst = d3b_prev_sparse_for_layer(qi, B_budget);
+                        sparse_ptr = (ldst != nullptr) ? ldst : dSparseBlocks;
+                    } else {
                     kernels::qsa_indexer_norm_rope_compress_kernel<128, 64><<<dim3(T, s.idx_n_heads + 1), 128, 0, aux_st>>>(
                         dIdxQK, lw.qsa_idx_qn, dPosIds, dIdxQi8, dIdxQsc, qsa_idx_K_raw[qi], T, s.idx_n_heads, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                     if (use_defect_kidx_z2) {
@@ -10495,17 +11753,18 @@ public:
                             OPTC_CK(cudaStreamUpdateCaptureDependencies(
                                 aux_st, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
                             PendingQsaIdxIfCapture rec{};
-                            rec.qi               = qi;
-                            rec.li               = li;
-                            rec.body_graph       = np.conditional.phGraph_out[0];
-                            rec.use_fp16_qsa     = use_fp16_qsa;
-                            rec.eff_idx_group    = eff_idx_group;
-                            rec.nb_use           = nb_use;
-                            rec.idx_chunk_T      = idx_chunk_T;
-                            rec.t_idx_start      = t_idx_start;
-                            rec.T                = T;
-                            rec.B_budget         = B_budget;
-                            rec.need_sorted_topk = need_sorted_topk;
+                            rec.qi                 = qi;
+                            rec.li                 = li;
+                            rec.body_graph         = np.conditional.phGraph_out[0];
+                            rec.use_fp16_qsa       = use_fp16_qsa;
+                            rec.eff_idx_group      = eff_idx_group;
+                            rec.nb_use             = nb_use;
+                            rec.idx_chunk_T        = idx_chunk_T;
+                            rec.t_idx_start        = t_idx_start;
+                            rec.T                  = T;
+                            rec.B_budget           = B_budget;
+                            rec.need_sorted_topk   = need_sorted_topk;
+                            rec.use_stride_persist = use_stride_persist;
                             pending_idx_ifs->push_back(rec);
                             idx_captured_via_if = true;
                         }
@@ -10631,7 +11890,24 @@ public:
                                     idx_topk_ws.d_hist ? &idx_topk_ws : nullptr, need_sorted_topk);
                             }
                         }
-                        sparse_ptr = dSparseBlocks;
+                        if (use_stride_persist) {
+                            int32_t* ldst = d3b_prev_sparse_for_layer(qi, B_budget);
+                            if (!idx_captured_via_if && ldst != nullptr) {
+                                const int tot = T * B_budget;
+                                kernels::qwen4_d3b::qwen4_d3b_copy_or_keep_sparse_kernel<<<(tot + 255) / 256, 256, 0, aux_st>>>(
+                                    dSparseBlocks, ldst, T, B_budget, eff_stride, d_stride_step_);
+                            }
+                            if (ldst != nullptr) {
+                                kernels::qwen4_d3b::qwen4_d3b_patch_self_and_verify_slots_kernel<<<T, 128, 0, aux_st>>>(
+                                    dPosIds, nullptr, nullptr, ldst, nullptr, T, B_budget, max_idx_blocks);
+                                sparse_ptr = ldst;
+                            } else {
+                                sparse_ptr = dSparseBlocks;
+                            }
+                        } else {
+                            sparse_ptr = dSparseBlocks;
+                        }
+                    }
                     }
                     if (use_dual) OPTC_CK(cudaEventRecord(ev_join, st_aux));
                 }
@@ -10657,40 +11933,85 @@ public:
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
                 uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
-                const int32_t* scatter_phys_ptr = nullptr;
-                if (use_cold_kv && k8_ptr != nullptr) {
-                    if (cold_kv->graphed_mode) {
-                        cold_kv->prepare_scatter_slots_gpu(qi, dPosIds, T, k8_ptr, sc_ptr, st_main);
-                    } else {
-                        cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, T, k8_ptr, sc_ptr, st_main);
+                const bool d3b_pf_joined = use_cold_kv_v2 && (qi >= 0 && qi < kMaxQsaIdxIfHandles && pf_launched[qi]);
+                if (use_cold_kv_v2) {
+                    // Join overlapped aux_st (score_resident_i8 + lookup_resident_slots) AND st_io_ (L-3 UVA IO) BEFORE scatter & attention!
+                    if (lw.qsa_idx_qk != nullptr && use_dual) {
+                        OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
                     }
-                    scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
-                }
-                if (def_ptr != nullptr) {
-                    const auto tail_v = qsa_k4v4_tail_view(qi);
-                    kernels::qsa_defect::launch_qsa_defect_tail_fused_norm_rope_write_kv<256, 64, __half>(
-                        dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
-                        def_ptr, qsa_defect_kv_descs[qi], d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
-                        1e-6f, st_main, nullptr);
-                } else if (k4_ptr != nullptr) {
-                    if (qsa_k4v4_tail_pages > 0) {
-                        const auto tail_v = qsa_k4v4_tail_view(qi);
-                        kernels::qsa_k4v4::launch_qsa_k4v4_tail_fused_norm_rope_write_kv<256, 64, __half>(
-                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
-                            k4_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
-                            s.rope_theta, 1e-6f, st_main, nullptr);
-                    } else {
-                        kernels::launch_qsa_fused_norm_rope_scatter_k4v4<256, 64>(
-                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
-                            k4_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, scatter_phys_ptr);
+                    if (d3b_pf_joined) {
+                        cold_kv->wait_io_v2_gpu(qi, st_main);
+                    }
+                    uint8_t* hot_kv = nullptr;
+                    float*   hot_sc = nullptr;
+                    cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+                    // Sub-batch scatter safely whenever ((T+3)/4 + 1) > hot_cap or T > io_max_T (zero hot_cap overflow!)
+                    const int max_scat_T = std::max(1, std::min(cold_kv->io_max_T, std::max(1, (cold_kv->hot_cap - 2)) * 4));
+                    const int C_kv = s.qsa_kv_heads * s.qsa_head_dim;
+                    for (int t0 = 0; t0 < T; t0 += max_scat_T) {
+                        const int tc = std::min(max_scat_T, T - t0);
+                        cold_kv->prepare_scatter_slots_v2_gpu(qi, dPosIds + t0, nullptr, nullptr, tc, hot_kv, hot_sc, st_main);
+                        const int32_t* s_phys = cold_kv->d_scatter_phys_blk;
+                        if (def_ptr != nullptr) {
+                            kernels::qwen4_d3b::qsa_defect_cold_norm_rope_scatter_kernel<256, 64><<<dim3((tc + 3) / 4, s.qsa_q_heads + s.qsa_kv_heads), 128, 0, st_main>>>(
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q),
+                                dTmp2 + static_cast<size_t>(t0) * (2 * C_kv),
+                                dQ + static_cast<size_t>(t0) * C_q,
+                                lw.qsa_q_norm, lw.qsa_k_norm,
+                                def_ptr, qsa_defect_kv_descs[qi],
+                                dPosIds + t0, s_phys, tc, s.qsa_q_heads, s.qsa_kv_heads, 1e-6f);
+                        } else if (k4_ptr != nullptr) {
+                            kernels::launch_qsa_fused_norm_rope_scatter_k4v4<256, 64>(
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q),
+                                dTmp2 + static_cast<size_t>(t0) * (2 * C_kv),
+                                dQ + static_cast<size_t>(t0) * C_q,
+                                lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                                k4_ptr, sc_ptr, d_page_table, dPosIds + t0, tc, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, s_phys);
+                        } else {
+                            kernels::launch_qsa_fused_norm_rope_scatter_k8v8<256, 64>(
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q),
+                                dTmp2 + static_cast<size_t>(t0) * (2 * C_kv),
+                                dQ + static_cast<size_t>(t0) * C_q,
+                                lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                                k8_ptr, sc_ptr, d_page_table, dPosIds + t0, tc, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, s_phys);
+                        }
                     }
                 } else {
-                    kernels::launch_qsa_fused_norm_rope_scatter_k8v8<256, 64>(
-                        dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
-                        k8_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, scatter_phys_ptr);
-                }
-                if (lw.qsa_idx_qk != nullptr && use_dual) {
-                    OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                    const int32_t* scatter_phys_ptr = nullptr;
+                    if (use_cold_kv && k8_ptr != nullptr) {
+                        if (cold_kv->graphed_mode) {
+                            cold_kv->prepare_scatter_slots_gpu(qi, dPosIds, T, k8_ptr, sc_ptr, st_main);
+                        } else {
+                            cold_kv->prepare_scatter_slots(qi, cold_kv->h_pos_io, T, k8_ptr, sc_ptr, st_main);
+                        }
+                        scatter_phys_ptr = cold_kv->d_scatter_phys_blk;
+                    }
+                    if (def_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        kernels::qsa_defect::launch_qsa_defect_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                            def_ptr, qsa_defect_kv_descs[qi], d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                            1e-6f, st_main, nullptr);
+                    } else if (k4_ptr != nullptr) {
+                        if (qsa_k4v4_tail_pages > 0) {
+                            const auto tail_v = qsa_k4v4_tail_view(qi);
+                            kernels::qsa_k4v4::launch_qsa_k4v4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                                k4_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        } else {
+                            kernels::launch_qsa_fused_norm_rope_scatter_k4v4<256, 64>(
+                                dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                                k4_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, scatter_phys_ptr);
+                        }
+                    } else {
+                        kernels::launch_qsa_fused_norm_rope_scatter_k8v8<256, 64>(
+                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, qsa_K_pages[qi], qsa_V_pages[qi],
+                            k8_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads, s.rope_theta, 1e-6f, st_main, scatter_phys_ptr);
+                    }
+                    if (lw.qsa_idx_qk != nullptr && use_dual) {
+                        OPTC_CK(cudaStreamWaitEvent(st_main, ev_join, 0));
+                    }
                 }
                 const bool qsa_rot = !lw.qsa_o_proj.is_nvfp4() && !lw.qsa_o_proj.is_fp8();
                 const bool emit_qsa_mxf4 = use_w5a_mxf4_epilogues && !canonical_prefix_invariant
@@ -10699,7 +12020,143 @@ public:
                                         && (rt.scratch.mxf4_x_q4_main != nullptr)
                                         && (rt.scratch.mxf4_x_s1_main != nullptr);
                 bool qsa_out_already_mxf4 = false;
-                if (use_cold_kv && k8_ptr != nullptr && T >= 32 && (!canonical_prefix_invariant || qsa_K_pages[qi] == nullptr)) {
+                if (use_cold_kv_v2 && d3b_pf_joined) {
+                    // Track D3b (`A7-v2`): DeepSelect v2 overlapped path — slots already resolved in Hot-LRU!
+                    int32_t* ldst    = d3b_prev_sparse_for_layer(qi, B_budget);
+                    int32_t* hdst    = d3b_prev_hot_slots_for_layer(qi);
+                    int32_t* sp_mut  = (ldst != nullptr) ? ldst : dSparseBlocks;
+                    int32_t* hs_mut  = (hdst != nullptr) ? hdst : cold_kv->d_sparse_hot_slots;
+                    kernels::qwen4_d3b::qwen4_d3b_patch_self_and_verify_slots_kernel<<<T, 128, 0, st_main>>>(
+                        dPosIds, cold_kv->d_scatter_phys_blk, cold_kv->layers[qi].d_blk_to_slot,
+                        sp_mut, hs_mut, T, B_budget, cold_kv->max_blocks);
+                    enqueue_d3b_ensure_dense_slots_v2(qi, T, B_budget, hs_mut, st_main);
+                    if (def_ptr != nullptr) {
+                        if (qsa_rot) {
+                            kernels::qwen4_d3b::launch_qsa_defect_cold_decode<256, 64, true>(
+                                dQ, def_ptr, qsa_defect_kv_descs[qi], dPosIds, sp_mut, B_budget, hs_mut,
+                                dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                        } else {
+                            kernels::qwen4_d3b::launch_qsa_defect_cold_decode<256, 64, false>(
+                                dQ, def_ptr, qsa_defect_kv_descs[qi], dPosIds, sp_mut, B_budget, hs_mut,
+                                dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                        }
+                    } else if (k4_ptr != nullptr) {
+                        kernels::launch_qsa_flash_decode_k4v4(
+                            dQ, reinterpret_cast<const uint32_t*>(k4_ptr), sc_ptr, d_page_table, dPosIds,
+                            sp_mut, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                            qsa_rot, st_main, 2 * C_q, hs_mut);
+                    } else {
+                        kernels::launch_qsa_flash_decode_k8v8(
+                            dQ, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr, d_page_table, dPosIds,
+                            sp_mut, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                            qsa_rot, st_main, 2 * C_q, hs_mut);
+                    }
+                } else if (use_cold_kv_v2) {
+                    // Track D3b (`A7-v2`): Synchronous fallback for standard 1-pass prefill (`width == n_qsa`),
+                    // `loop_depth > 1` pass boundaries, or oversized `T * B_budget > hot_cap` across ALL 3 codecs!
+                    uint8_t* hot_kv = nullptr;
+                    float*   hot_sc = nullptr;
+                    cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+                    const int t_sub = std::max(1, std::min(cold_kv->v2_max_bs, cold_kv->hot_cap / std::max(1, B_budget)));
+                    const int gqa = s.qsa_q_heads / s.qsa_kv_heads;
+                    const float qsa_scale = 1.0f / std::sqrt(256.0f);
+                    auto desc = cold_kv->make_ds_v2_desc(qi, hot_kv, hot_sc);
+                    desc.d_prev_hot_slots = nullptr;
+                    for (int t0 = 0; t0 < T; t0 += t_sub) {
+                        const int tc = std::min(t_sub, T - t0);
+                        const int32_t* sp_sub = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t0) * B_budget) : nullptr;
+                        if (sp_sub != nullptr) {
+                            kernels::qwen4_d3b::qwen4_d3b_compute_row_lens_kernel<<<1, 64, 0, st_main>>>(
+                                dPosIds + t0, d_pf_row_lens_, d_pf_valid_k_, tc, max_idx_blocks, B_budget, /*stride_s=*/1, nullptr);
+                            kernels::deepselect::launch_deepselect_v2_prefetch_plan(
+                                desc, sp_sub, d_pf_valid_k_, nullptr, cold_kv->d_sparse_hot_slots,
+                                tc, B_budget, st_main, nullptr, /*stride_s_override=*/1, nullptr, 0, nullptr, /*run_update_price=*/false);
+                            kernels::deepselect::launch_deepselect_v2_io_async(desc, st_main, nullptr, nullptr);
+                        }
+                        // Also resolve dense causal blocks [0..total_blks-1] when row 0 is dense (never clobbers sparse rows!)
+                        enqueue_d3b_ensure_dense_slots_v2(qi, tc, B_budget, cold_kv->d_sparse_hot_slots, st_main, dPosIds + t0);
+                        if (def_ptr != nullptr) {
+                            const int def_sub = std::min(tc, 32);
+                            for (int d0 = 0; d0 < tc; d0 += def_sub) {
+                                const int dc = std::min(def_sub, tc - d0);
+                                const int32_t* sp_d = sp_sub ? (sp_sub + static_cast<size_t>(d0) * B_budget) : nullptr;
+                                const int32_t* hs_d = (sp_sub != nullptr) ? (cold_kv->d_sparse_hot_slots + static_cast<size_t>(d0) * B_budget) : cold_kv->d_sparse_hot_slots;
+                                if (qsa_rot) {
+                                    kernels::qwen4_d3b::launch_qsa_defect_cold_decode<256, 64, true>(
+                                        dQ + static_cast<size_t>(t0 + d0) * C_q, def_ptr, qsa_defect_kv_descs[qi],
+                                        dPosIds + t0 + d0, sp_d, B_budget, hs_d,
+                                        dTmp + static_cast<size_t>(t0 + d0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                        dAttnRot + static_cast<size_t>(t0 + d0) * C_q, dc, s.qsa_q_heads, s.qsa_kv_heads,
+                                        kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                                } else {
+                                    kernels::qwen4_d3b::launch_qsa_defect_cold_decode<256, 64, false>(
+                                        dQ + static_cast<size_t>(t0 + d0) * C_q, def_ptr, qsa_defect_kv_descs[qi],
+                                        dPosIds + t0 + d0, sp_d, B_budget, hs_d,
+                                        dTmp + static_cast<size_t>(t0 + d0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                        dAttnRot + static_cast<size_t>(t0 + d0) * C_q, dc, s.qsa_q_heads, s.qsa_kv_heads,
+                                        kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                                }
+                            }
+                        } else if (k4_ptr != nullptr) {
+                            if (tc >= 32) {
+                                if (qsa_rot) {
+                                    kernels::launch_qsa_flash_sparse_k4v4_prefill<256, true>(
+                                        dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k4_ptr), sc_ptr,
+                                        d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                        dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale,
+                                        1, st_main, cold_kv->d_sparse_hot_slots);
+                                } else {
+                                    kernels::launch_qsa_flash_sparse_k4v4_prefill<256, false>(
+                                        dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k4_ptr), sc_ptr,
+                                        d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                        dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale,
+                                        1, st_main, cold_kv->d_sparse_hot_slots);
+                                }
+                            } else {
+                                kernels::launch_qsa_flash_decode_k4v4(
+                                    dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k4_ptr), sc_ptr,
+                                    d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads,
+                                    qsa_rot, st_main, 2 * C_q, cold_kv->d_sparse_hot_slots);
+                            }
+                        } else if (T >= 32) {
+                            if (qsa_rot) {
+                                kernels::qsa_flash_sparse_k8v8_s1_4cta_kernel<256, true><<<dim3(tc, s.qsa_kv_heads, (gqa + 7) / 8), 128, 0, st_main>>>(
+                                    dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
+                                    d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, 2 * C_q,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, cold_kv->d_sparse_hot_slots);
+                            } else if (emit_qsa_mxf4) {
+                                kernels::qsa_flash_sparse_k8v8_s1_4cta_kernel<256, false, true, true><<<dim3(tc, s.qsa_kv_heads, (gqa + 7) / 8), 128, 0, st_main>>>(
+                                    dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
+                                    d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, 2 * C_q,
+                                    nullptr, tc, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, cold_kv->d_sparse_hot_slots,
+                                    rt.scratch.mxf4_x_q4_main + static_cast<size_t>(t0) * (C_q >> 3),
+                                    rt.scratch.mxf4_x_s1_main + static_cast<size_t>(t0) * (C_q >> 4));
+                                qsa_out_already_mxf4 = true;
+                            } else {
+                                kernels::qsa_flash_sparse_k8v8_s1_4cta_kernel<256, false><<<dim3(tc, s.qsa_kv_heads, (gqa + 7) / 8), 128, 0, st_main>>>(
+                                    dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
+                                    d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                    dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, 2 * C_q,
+                                    dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads, qsa_scale, cold_kv->d_sparse_hot_slots);
+                            }
+                        } else {
+                            kernels::launch_qsa_flash_decode_k8v8(
+                                dQ + static_cast<size_t>(t0) * C_q, reinterpret_cast<const uint32_t*>(k8_ptr), sc_ptr,
+                                d_page_table, dPosIds + t0, sp_sub, B_budget,
+                                dTmp + static_cast<size_t>(t0) * (2 * C_q) + C_q, dPm, dPl, dPo,
+                                dAttnRot + static_cast<size_t>(t0) * C_q, tc, s.qsa_q_heads, s.qsa_kv_heads,
+                                qsa_rot, st_main, 2 * C_q, cold_kv->d_sparse_hot_slots);
+                        }
+                    }
+                } else if (use_cold_kv && k8_ptr != nullptr && T >= 32 && (!canonical_prefix_invariant || qsa_K_pages[qi] == nullptr)) {
                     const int gqa = s.qsa_q_heads / s.qsa_kv_heads;
                     const float qsa_scale = 1.0f / std::sqrt(256.0f);
                     // Mathematically guaranteed sub-batch size: tc * B_budget <= min(hot_cap, stage_cap) -> NEVER exhausts Hot-LRU or stage buffer!
@@ -10957,7 +12414,10 @@ public:
                     } else if (T >= 32 && k8_ptr != nullptr && (!canonical_prefix_invariant || qsa_K_pages[qi] == nullptr)) {
                         const int gqa = s.qsa_q_heads / s.qsa_kv_heads;
                         const float qsa_scale = 1.0f / std::sqrt(256.0f);
-                        const uint64_t k8_tot_blks = static_cast<uint64_t>((vram_kv_pages > 0) ? vram_kv_pages : max_pages) *
+                        const int eff_k8_pages = (active_kv_pages_override > 0)
+                            ? active_kv_pages_override
+                            : ((vram_kv_pages > 0) ? vram_kv_pages : max_pages);
+                        const uint64_t k8_tot_blks = static_cast<uint64_t>(eff_k8_pages) *
                                                      static_cast<uint64_t>(s.qsa_kv_heads) * 128ULL;
                         if (mixed_causal_prefill && hot_slots_ptr == nullptr) {
                             const int t_split = t_idx_start;
@@ -11056,6 +12516,72 @@ public:
                 attn_inj_ptr, lw.attn_hc_static_inj, lw.shared_gate_up.is_nvfp4(), T, hc_prefill_done, mlp_inj_ptr, fast_spec_t, li,
                 nullptr, 0, 0, nullptr, lw.shared_gate_up.is_fp8());
 
+            // 3b) Track D3b (`A7-v2`): DeepSelect v2 L-3 Async Prefetch Tap (pre-FFN after GDN HC write!)
+            //     Taps `dX` using target layer `L = li + 3`'s `attn_hc` into dedicated `d_pf_h_in_`,
+            //     runs 0.5 rotated-Q lerp + full index scan + price[q] residency bonus + top-B + prefetch_plan on `st_main`,
+            //     and forks ONLY `launch_deepselect_v2_io_async` onto `cold_kv->io_stream()`!
+            if (use_cold_kv_v2 && !use_tc_prefill && T <= 64 && T <= spec_T_cap && !canonical_prefix_invariant
+                && !use_defect_kidx_z2 && lw.type == LayerType::GDN && d_pf_h_in_ != nullptr) {
+                const int tl = d3b_prefetch_target_qsa_layer(li, pass);
+                if (tl >= eff_layer_beg && tl < eff_layer_end) {
+                    const int tqi   = qsa_slot_of(tl, pass);
+                    const int B_bud = std::max(1, s.idx_budget / 4);
+                    if (tqi >= 0 && tqi < kMaxQsaIdxIfHandles
+                        && T * B_bud <= cold_kv->hot_cap
+                        && T <= cold_kv->v2_max_bs
+                        && B_bud <= cold_kv->v2_max_topk) {
+                        // Zero xfer counts outside IF so skipped IF (dense ctx or odd StrideKV step) does 0 UVA work!
+                        kernels::qwen4_d3b::qwen4_d3b_zero_xfer_counts_kernel<<<1, 32, 0, st_main>>>(cold_kv->d_ds_xfer_counts);
+                        bool l3_captured_via_if = false;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                        const int l3_h_idx = n_qsa_slots_cur + tqi;
+                        if (body_capturing && idx_cond_handles != nullptr && pending_idx_ifs != nullptr
+                            && l3_h_idx < idx_cond_handles->count) {
+                            cudaStreamCaptureStatus cap_st{};
+                            cudaGraph_t cap_graph = nullptr;
+                            const cudaGraphNode_t* deps = nullptr;
+                            const cudaGraphEdgeData* edge_data = nullptr;
+                            size_t num_deps = 0;
+                            OPTC_CK(cudaStreamGetCaptureInfo(st_main, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                            cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                            OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                            cudaGraphNodeParams np{};
+                            std::memset(&np, 0, sizeof(np));
+                            np.type               = cudaGraphNodeTypeConditional;
+                            np.conditional.handle = idx_cond_handles->h[l3_h_idx];
+                            np.conditional.type   = cudaGraphCondTypeIf;
+                            np.conditional.size   = 1;
+                            cudaGraphNode_t if_node = nullptr;
+                            OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &np));
+                            OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                            OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                                st_main, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                            PendingQsaIdxIfCapture rec{};
+                            rec.qi                 = tqi;
+                            rec.li                 = li;
+                            rec.target_li          = tl;
+                            rec.body_graph         = np.conditional.phGraph_out[0];
+                            rec.T                  = T;
+                            rec.B_budget           = B_bud;
+                            rec.is_d3b_l3_prefetch = true;
+                            rec.eff_stride         = eff_stride;
+                            pending_idx_ifs->push_back(rec);
+                            l3_captured_via_if = true;
+                        }
+#endif
+                        if (!l3_captured_via_if) {
+                            enqueue_d3b_l3_prefetch_body(tl, tqi, T, B_bud, eff_stride, st_main);
+                        }
+                        uint8_t* thot_kv = nullptr;
+                        float*   thot_sc = nullptr;
+                        cold_kv_layer_hot_ptrs(tqi, thot_kv, thot_sc);
+                        OPTC_CK(cudaEventRecord(cold_kv->reqs_ready_event(tqi), st_main));
+                        cold_kv->launch_io_async_v2_gpu(tqi, thot_kv, thot_sc);
+                        pf_launched[tqi] = true;
+                    }
+                }
+            }
+
             // 4) Dual-Stream Concurrent MoE || Shared Expert (or single-stream when single_stream_t1 && T==1)!
             if (use_dual) {
                 OPTC_CK(cudaEventRecord(ev_fork, st_main));
@@ -11105,8 +12631,9 @@ public:
 
             // Main stream: Wave 3C Persistent T=1 / MXF4-N16 T=2..32 / Router v3 + BM=128 Prefill + Shared/HC Epilogue!
             const int gate_late_slot = (loop_gate_active_here && pass == 0) ? loop_adapter->gate_late_layer_slot(li) : -1;
-            const bool allow_defer_wb = (!use_tc_prefill && can_defer_moe_wb_to_next_attn_hc(li, T))
-                                     || (use_tc_prefill && can_defer_prefill_fp8_moe_wb(li, T));
+            const bool allow_defer_wb = (li + 1 < eff_layer_end)
+                                     && ((!use_tc_prefill && can_defer_moe_wb_to_next_attn_hc(li, T))
+                                         || (use_tc_prefill && can_defer_prefill_fp8_moe_wb(li, T)));
             run_moe_and_epilogue(lw, mlp_inj_ptr, T, li, use_tc_prefill, use_dual, spec_read_only,
                                  nullptr, 0, allow_defer_wb, &pending_moe_wb, prev_moe_wb_deferred,
                                  /*want_gate_router_stats=*/(gate_late_slot >= 0));
@@ -11154,10 +12681,9 @@ public:
         }
 
         if (!loop_enabled()) {
-            int gdn_i = 0, qsa_i = 0;
-            for (int li = 0; li < s.n_layers; ++li) {
+            for (int li = eff_layer_beg; li < eff_layer_end; ++li) {
                 const bool is_gdn = (layers[li].type == LayerType::GDN);
-                run_layer(li, is_gdn ? gdn_i++ : -1, is_gdn ? -1 : qsa_i++, 0, true);
+                run_layer(li, is_gdn ? gdn_slot_of(li, 0) : -1, is_gdn ? -1 : qsa_slot_of(li, 0), 0, true);
             }
         } else if (loop_gate_active_here) {
             const int c0 = loop_adapter->core_start();
@@ -11366,6 +12892,10 @@ public:
             kernels::gdn_commit_state_wy_ck16_all_layers_kernel<<<dim3(s.gdn_v_heads, 4, static_cast<int>(gdn_S.size())), 256, 0, st_main>>>(
                 gdn_S_all, fo_gdn_K_all, fo_gdn_V_all, fo_gdn_dec_all, fo_gdn_beta_all,
                 16, 16, s.gdn_k_heads, s.gdn_v_heads, dPosIds + (T - 1));
+        }
+        // Track D3b (`StrideKV`): Advance device step counter once per committed plain decode step (CUDA-Graph safe!)
+        if (eff_stride > 1 && d_stride_step_ != nullptr) {
+            kernels::deepselect::launch_deepselect_v2_advance_step(d_stride_step_, st_main, 1);
         }
     }
 
@@ -11928,12 +13458,16 @@ public:
     QsaIdxCondHandleArray create_qsa_idx_cond_handles(cudaGraph_t root_gr, int T) {
         QsaIdxCondHandleArray arr{};
         const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
+        const bool want_d3b_v2_if = cold_kv_v2_active() && !use_defect_kidx_z2 && (T <= 64) && (T <= spec_T_cap)
+                                 && (2 * n_qsa <= kMaxQsaIdxIfHandles);
+        const bool want_vram_stride_if = (!cold_kv_enabled && kv_retrieve_stride > 1 && d_prev_sparse_blks_ != nullptr && T <= 64);
         // Skip for `k4v4_only_kv && T >= 32` because `qsa_k4v4_tail_sparse_prefill_tc_kernel` reads `sparse_blocks`
         // unconditionally when `sparse_blocks != nullptr` (unlike `tail_decode` and all K8V8 kernels which check `causal_len > 4*B`).
-        if (use_qsa_dsa_graph_if && !canonical_prefix_invariant && !cold_kv_enabled && !use_lsa_indexer &&
+        if ((want_d3b_v2_if || want_vram_stride_if || (use_qsa_dsa_graph_if && !cold_kv_enabled)) &&
+            !canonical_prefix_invariant && !use_lsa_indexer &&
             !((k4v4_only_kv || defect_only_kv) && qsa_k4v4_tail_pages > 0 && T >= 32) &&
             n_qsa > 0 && n_qsa <= kMaxQsaIdxIfHandles && st_if_cap != nullptr && !qsa_idx_K_raw.empty()) {
-            arr.count = n_qsa;
+            arr.count = want_d3b_v2_if ? (2 * n_qsa) : n_qsa;
             for (int q = 0; q < arr.count; ++q) {
                 OPTC_CK(cudaGraphConditionalHandleCreate(&arr.h[q], root_gr, 0u, cudaGraphCondAssignDefault));
             }
@@ -11946,17 +13480,30 @@ public:
         const auto& s = rt.shape;
         const size_t qi8_stride = static_cast<size_t>(s.idx_n_heads) * (s.idx_head_dim >> 2);
         for (const auto& item : pending) {
-            const auto& lw = layers[item.li];
-            const int qi = item.qi;
             cudaGraph_t cap_out = nullptr;
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap, item.body_graph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+            if (item.is_d3b_l3_prefetch) {
+                enqueue_d3b_l3_prefetch_body(item.target_li, item.qi, item.T, item.B_budget, item.eff_stride, st_if_cap);
+                OPTC_CK(cudaStreamEndCapture(st_if_cap, &cap_out));
+                continue;
+            }
+            if (item.is_d3b_layer_l) {
+                enqueue_d3b_layer_l_score_body(item.li, item.qi, item.T, item.B_budget, item.eff_stride, st_if_cap);
+                OPTC_CK(cudaStreamEndCapture(st_if_cap, &cap_out));
+                continue;
+            }
+            const auto& lw = layers[item.li];
+            const int qi = item.qi;
+            int32_t* sb_base = (item.use_stride_persist && d_prev_sparse_blks_ != nullptr)
+                ? d3b_prev_sparse_for_layer(qi, item.B_budget)
+                : dSparseBlocks;
             for (int idx_off = item.t_idx_start; idx_off < item.T; idx_off += item.idx_chunk_T) {
                 const int tc = std::min(item.idx_chunk_T, item.T - idx_off);
                 const int32_t* qi8_p = dIdxQi8 + static_cast<size_t>(idx_off) * qi8_stride;
                 const float*   qsc_p = dIdxQsc + static_cast<size_t>(idx_off) * s.idx_n_heads;
                 const int32_t* pos_p = dPosIds + idx_off;
-                int32_t*       sb_p  = dSparseBlocks + static_cast<size_t>(idx_off) * item.B_budget;
+                int32_t*       sb_p  = sb_base + static_cast<size_t>(idx_off) * item.B_budget;
                 if (item.use_fp16_qsa) {
                     __half* scores_h = reinterpret_cast<__half*>(dIdxScores);
                     if (item.eff_idx_group == 2) {
@@ -17484,6 +19031,7 @@ public:
         const uint64_t saved_s = sample_seed;
         sample_top_k = 1; sample_temperature = 0.0f; sample_top_p = 1.0f; sample_seed = 0;
         enqueue_forward_body(T, use_tc, false, /*logits_last_only=*/true, false, false, eff_skip_head);
+        reset_d3b_decode_ephemeral_state_(st_main);
         sample_top_k = saved_k; sample_temperature = saved_t; sample_top_p = saved_p; sample_seed = saved_s;
         const bool eff_defer_sync = defer_sync && use_short_ttft_z1 && !eff_skip_head && !cold_kv_enabled && !prefill_sync_each_chunk && !use_lsa_indexer;
         if (!eff_defer_sync && (!eff_skip_head || cold_kv_enabled || prefill_sync_each_chunk)) {
@@ -17510,6 +19058,239 @@ public:
         return last_tok;
     }
 
+    // Track D3b (`A7-v2`): Row-Major Layer-Grouped Prefill (`layer_prefill`)
+    //   Triggered ONLY when `cold_kv_prefetch` is active and `width = min(n_qsa, total_hot_pages / prompt_pages) < n_qsa`!
+    //   Executes prefill in `ceil(n_qsa / width)` row-major passes (`4 * width` layers per pass), giving 100% of
+    //   GPU Hot-LRU pool to the active `width` QSA layers, flushing new KV pages async to Host-RAM UVA, and saving
+    //   only group-exit 4-stream HC residuals `[seq_len, 4 * H]` BF16 in pinned host RAM -> `0` prefill readbacks!
+    int32_t prefill_tokens_layer_grouped(
+        const std::vector<int32_t>& tokens,
+        int chunk_size = 0,
+        bool skip_final_head = false
+    ) {
+        const size_t L = tokens.size();
+        if (L == 0) {
+            throw std::invalid_argument("OptcEngine::prefill_tokens_layer_grouped: empty token batch");
+        }
+        if (static_cast<int>(L) > max_seq_cap) {
+            throw std::out_of_range("OptcEngine::prefill_tokens_layer_grouped: prompt length exceeds max_seq_cap");
+        }
+        wait_pending_commit_on(st_main);
+        sync_pending_prefill_ple_io();
+        ensure_fixed_origin_gdn();
+
+        const auto& s = rt.shape;
+        const int H = s.hidden_size;
+        const int n_qsa = static_cast<int>(qsa_layer_of_slot.size());
+        const int prompt_pages    = static_cast<int>((L + 511ULL) / 512ULL);
+        const int prompt_blks     = static_cast<int>((L + 3ULL) / 4ULL);
+        const int total_hot_pages = n_qsa * vram_kv_pages;
+        const int width           = compute_layer_prefill_width(static_cast<int>(L));
+        const int n_passes        = (n_qsa + width - 1) / width;
+        const int group_pages     = total_hot_pages / width;
+        const bool linear_fits_pool = (prompt_pages <= group_pages);
+
+        const size_t step_sz = (chunk_size > 0)
+            ? static_cast<size_t>(std::min(chunk_size, max_batch_cap))
+            : static_cast<size_t>((gdn_tc_max_T >= 64) ? gdn_tc_max_T : max_batch_cap);
+
+        // Allocate 1 pinned host BF16 residual buffer `[L, 4 * H]` for group-exit 4-stream HC residuals
+        const size_t res_elems = L * static_cast<size_t>(4 * H);
+        const size_t res_bytes = res_elems * sizeof(__nv_bfloat16);
+        __nv_bfloat16* h_res = nullptr;
+        bool h_res_pinned = false;
+        if (n_passes > 1) {
+            if (cudaHostAlloc(&h_res, res_bytes, cudaHostAllocDefault) == cudaSuccess) {
+                h_res_pinned = true;
+            } else {
+                (void)cudaGetLastError();
+                h_res = static_cast<__nv_bfloat16*>(ColdKvStore::alloc_aligned(res_bytes));
+            }
+        }
+        struct HostResGuard {
+            __nv_bfloat16* ptr;
+            bool pinned;
+            ~HostResGuard() noexcept {
+                if (!ptr) return;
+                if (pinned) (void)cudaFreeHost(ptr);
+                else ColdKvStore::free_aligned(ptr);
+            }
+        } res_guard{h_res, h_res_pinned};
+
+        // Save original per-layer KV pointers so we ALWAYS restore them cleanly on exit/throw!
+        const auto saved_k8  = qsa_KV_k8v8;
+        const auto saved_k4  = qsa_KV_k4v4;
+        const auto saved_def = qsa_KV_defect;
+        const auto saved_sc  = qsa_KV_sc;
+        struct KvPtrRestoreGuard {
+            OptcEngine* eng;
+            std::vector<uint8_t*>  k8;
+            std::vector<uint8_t*>  k4;
+            std::vector<uint32_t*> def;
+            std::vector<float*>    sc;
+            ~KvPtrRestoreGuard() noexcept {
+                eng->qsa_KV_k8v8   = k8;
+                eng->qsa_KV_k4v4   = k4;
+                eng->qsa_KV_defect = def;
+                eng->qsa_KV_sc     = sc;
+            }
+        } kv_restore{this, saved_k8, saved_k4, saved_def, saved_sc};
+
+        const size_t page_k8_bytes  = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL;
+        const size_t page_k4_bytes  = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL;
+        const size_t page_def_u32   = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockU32;
+        const size_t page_sc_floats = static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL;
+
+        const int saved_k = sample_top_k;
+        const float saved_t = sample_temperature;
+        const float saved_p = sample_top_p;
+        const uint64_t saved_s = sample_seed;
+        sample_top_k = 1; sample_temperature = 0.0f; sample_top_p = 1.0f; sample_seed = 0;
+        struct SampleRestoreGuard {
+            OptcEngine* eng; int k; float t; float p; uint64_t s;
+            ~SampleRestoreGuard() noexcept {
+                eng->sample_top_k = k; eng->sample_temperature = t; eng->sample_top_p = p; eng->sample_seed = s;
+            }
+        } samp_guard{this, saved_k, saved_t, saved_p, saved_s};
+
+        // Ensure dedicated UVA flush completion event
+        cudaEvent_t ev_pass_flush = nullptr;
+        OPTC_CK(cudaEventCreateWithFlags(&ev_pass_flush, cudaEventDisableTiming));
+        struct EventGuard {
+            cudaEvent_t ev;
+            ~EventGuard() noexcept { if (ev) (void)cudaEventDestroy(ev); }
+        } ev_guard{ev_pass_flush};
+
+        std::vector<int32_t> pos_vec;
+        pos_vec.reserve(std::min(L, step_sz));
+        cudaStream_t st_io = cold_kv->io_stream();
+
+        for (int p = 0; p < n_passes; ++p) {
+            const int q_beg = p * width;
+            const int q_end = std::min(n_qsa, q_beg + width);
+            const int l_beg = q_beg * 4;
+            const int l_end = q_end * 4;
+            const bool is_first_pass = (p == 0);
+            const bool is_last_pass  = (p == n_passes - 1);
+
+            // Give 100% of contiguous GPU Hot-LRU pool to the active `[q_beg .. q_end - 1]` QSA layers!
+            if (linear_fits_pool) {
+                for (int qi = q_beg; qi < q_end; ++qi) {
+                    const size_t local_q = static_cast<size_t>(qi - q_beg);
+                    if (qsa_KV_defect_pool_ != nullptr) {
+                        qsa_KV_defect[qi] = qsa_KV_defect_pool_ + local_q * static_cast<size_t>(group_pages) * page_def_u32;
+                    } else if (qsa_KV_k4v4_pool_ != nullptr) {
+                        qsa_KV_k4v4[qi] = qsa_KV_k4v4_pool_ + local_q * static_cast<size_t>(group_pages) * page_k4_bytes;
+                        qsa_KV_sc[qi]   = qsa_KV_sc_pool_   + local_q * static_cast<size_t>(group_pages) * page_sc_floats;
+                    } else if (qsa_KV_k8v8_pool_ != nullptr) {
+                        qsa_KV_k8v8[qi] = qsa_KV_k8v8_pool_ + local_q * static_cast<size_t>(group_pages) * page_k8_bytes;
+                        qsa_KV_sc[qi]   = qsa_KV_sc_pool_   + local_q * static_cast<size_t>(group_pages) * page_sc_floats;
+                    }
+                }
+            }
+
+            for (size_t off = 0; off < L; off += step_sz) {
+                const int len = static_cast<int>(std::min(step_sz, L - off));
+                const bool is_last_chunk = (off + static_cast<size_t>(len) >= L);
+                cur_pos = static_cast<int>(off);
+                PrefillTokPosGuard tok_pos_guard(this, len > 64);
+
+                pos_vec.resize(static_cast<size_t>(len));
+                for (int t = 0; t < len; ++t) pos_vec[t] = static_cast<int32_t>(off) + t;
+                OPTC_CK(cudaMemcpyAsync(dPosIds, pos_vec.data(), static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+
+                if (is_first_pass) {
+                    OPTC_CK(cudaMemcpyAsync(dTokIn, tokens.data() + off, static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    prepare_host_ple_step(tokens.data() + off, len);
+                } else {
+                    OPTC_CK(cudaMemcpyAsync(
+                        dX, h_res + off * static_cast<size_t>(4 * H),
+                        static_cast<size_t>(len) * static_cast<size_t>(4 * H) * sizeof(__nv_bfloat16),
+                        cudaMemcpyHostToDevice, st_main));
+                }
+
+                const bool use_tc = (len >= 64 && gdn_tc_ws != nullptr && len <= gdn_tc_max_T);
+                const bool chunk_skip_head = (!is_last_pass) || (!is_last_chunk) || skip_final_head;
+                enqueue_forward_body(
+                    len, use_tc, /*spec_read_only=*/false, /*logits_last_only=*/true,
+                    /*use_dev_sampler=*/false, /*argmax_only=*/false, /*skip_head=*/chunk_skip_head,
+                    /*extract_dist=*/false, /*chain_slot=*/-1
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                    , nullptr, nullptr, nullptr, nullptr
+#endif
+                    , ForwardBodySlice::Full, l_beg, l_end,
+                    /*bypass_cold_kv=*/linear_fits_pool,
+                    /*active_kv_pages_override=*/linear_fits_pool ? group_pages : 0,
+                    /*skip_embed=*/!is_first_pass);
+
+                if (!is_last_pass) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        h_res + off * static_cast<size_t>(4 * H), dX,
+                        static_cast<size_t>(len) * static_cast<size_t>(4 * H) * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToHost, st_main));
+                }
+                // Flush completed KV blocks asynchronously to Host-RAM UVA on `st_io_` after each chunk!
+                if (linear_fits_pool && st_io != nullptr) {
+                    const int blk_beg = static_cast<int>(off >> 2);
+                    const int blk_end = is_last_chunk
+                        ? prompt_blks
+                        : static_cast<int>((off + static_cast<size_t>(len)) >> 2);
+                    if (blk_end > blk_beg) {
+                        OPTC_CK(cudaEventRecord(ev_pass_flush, st_main));
+                        OPTC_CK(cudaStreamWaitEvent(st_io, ev_pass_flush, 0));
+                        for (int qi = q_beg; qi < q_end; ++qi) {
+                            uint8_t* hot_kv = nullptr;
+                            float*   hot_sc = nullptr;
+                            cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+                            const auto& ls = cold_kv->layers[qi];
+                            kernels::qwen4_d3b::qwen4_d3b_flush_linear_kv_to_uva_kernel<<<kernels::deepselect::kUvaCopyCtas, 128, 0, st_io>>>(
+                                hot_kv, hot_sc, ls.d_host_kv_uva, ls.d_host_sc_uva,
+                                blk_beg, blk_end, cold_kv->Hkv, cold_kv->v2_kv_blk_bytes, cold_kv->v2_sc_floats);
+                        }
+                    }
+                }
+            }
+
+            // Wait for all async Host-RAM UVA flushes of Pass `p` before recycling GPU pool for Pass `p + 1`!
+            if (linear_fits_pool) {
+                if (st_io != nullptr) {
+                    OPTC_CK(cudaStreamSynchronize(st_io));
+                }
+                OPTC_CK(cudaStreamSynchronize(st_main));
+                // Reset GPU Hot-LRU directory for `[q_beg .. q_end - 1]` (all KV blocks cleanly committed in Host-RAM UVA, 0 dirty!)
+                for (int qi = q_beg; qi < q_end; ++qi) {
+                    kernels::deepselect::launch_deepselect_v2_reset(
+                        cold_kv->make_ds_v2_desc(qi, nullptr, nullptr), st_main, /*reset_step_idx=*/(qi == 0));
+                }
+            }
+        }
+
+        if (d_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main));
+        }
+        if (d_idx_q_prev_valid_ != nullptr && n_qsa > 0) {
+            OPTC_CK(cudaMemsetAsync(d_idx_q_prev_valid_, 0, static_cast<size_t>(n_qsa) * sizeof(int32_t), st_main));
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main));
+        note_prefill_stream_synced();
+        cur_pos = static_cast<int>(L);
+        maybe_update_lsa_clusters();
+        last_layer_prefill_passes_    = n_passes;
+        last_layer_prefill_width_     = width;
+        last_layer_prefill_readbacks_ = 0ULL;
+        last_tap_T = 1;
+
+        if (skip_final_head) return -1;
+        int32_t last_tok = -1;
+        if (last_out_was_mapped && h_out_mapped != nullptr) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            last_tok = h_out_mapped[0];
+        } else {
+            OPTC_CK(cudaMemcpy(&last_tok, rt.scratch.out_tokens, 4, cudaMemcpyDeviceToHost));
+        }
+        return last_tok;
+    }
+
     // Wave P1: Multi-chunk prefill helper with automatic lookahead double-buffered async CPU DF11 PLE prefetch
     // across every chunk boundary (100% overlap of chunk i+1's DF11 decode during chunk i's Layers 2..39!).
     int32_t prefill_tokens_chunked(
@@ -17521,6 +19302,14 @@ public:
         if (L == 0) {
             throw std::invalid_argument("OptcEngine::prefill_tokens_chunked: empty token batch");
         }
+        // Track D3b (`A7-v2`): Auto-route to Row-Major Layer-Grouped Prefill (`layer_prefill`) ONLY when
+        // `cold_kv_prefetch` is active and `width < n_qsa`; keep standard 1-pass prefill unchanged when `width == n_qsa`!
+        if (should_use_layer_prefill(static_cast<int>(L))) {
+            return prefill_tokens_layer_grouped(tokens, chunk_size, skip_final_head);
+        }
+        last_layer_prefill_passes_    = 1;
+        last_layer_prefill_width_     = static_cast<int>(qsa_layer_of_slot.size());
+        last_layer_prefill_readbacks_ = 0ULL;
         const size_t step_sz = (chunk_size > 0)
             ? static_cast<size_t>(std::min(chunk_size, max_batch_cap))
             : static_cast<size_t>((gdn_tc_max_T >= 64) ? gdn_tc_max_T : max_batch_cap);
@@ -18319,6 +20108,10 @@ public:
         void* single_seq_slot_ptr = nullptr,
         bool spec_read_only = false,
         bool capture_taps = false
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        , const QsaIdxCondHandleArray* batch_stride_cond = nullptr
+        , std::vector<PendingBatchStrideIf>* pending_batch_stride_ifs = nullptr
+#endif
     ) {
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
@@ -18326,6 +20119,10 @@ public:
         const int C_v   = s.gdn_v_heads * s.gdn_head_dim;
         const int C_q   = s.qsa_q_heads * s.qsa_head_dim;
         const int B_budget = s.idx_budget / 4;
+        const bool use_batch_stride = is_decode && !spec_read_only && !cold_kv_enabled
+                                   && (kv_retrieve_stride > 1)
+                                   && (d_batch_stride_step_ != nullptr)
+                                   && (d_batch_prev_sparse_blks_ != nullptr);
 
         const bool use_tc_prefill = (!is_decode) && (T >= 64);
         const bool fast_t32    = use_w5d_fast_t32 && !canonical_prefix_invariant && !use_tc_prefill && (T > 16) && (T <= 32);
@@ -18342,6 +20139,12 @@ public:
                                   ? dHcPrefillDone : nullptr;
 
         // 0) Token Embedding -> 4-Stream HC Residual
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        if (use_batch_stride && batch_stride_cond != nullptr && batch_stride_cond->count > 0) {
+            kernels::qwen4_d3b::qwen4_d3b_batch_set_stride_cond_kernel<<<1, 32, 0, st_main>>>(
+                *batch_stride_cond, kv_retrieve_stride, d_batch_stride_step_);
+        }
+#endif
         launch_embed_hc4_dispatch(dTokIn, dX, T, H, st_main);
 
         kernels::HcDeferredMoeWb pending_moe_wb{};
@@ -18713,17 +20516,17 @@ public:
                         kernels::launch_qsa_indexer_qk_proj_tiled(dY_in, lw.qsa_idx_qk, dIdxQK, T, N_qk, H, aux_st, canonical_prefix_invariant);
                     }
                     const bool need_idx_scoring = is_decode || (max_pos_in_step < 0) || (max_pos_in_step >= s.idx_budget);
-                    if (need_idx_scoring) {
-                        q4_batch::launch_qwen4_batch_qsa_idx_q_norm_rope(
-                            dIdxQK, lw.qsa_idx_qn, d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
-                            dIdxQi8, dIdxQsc, T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
-                    }
                     if (is_decode) {
                         q4_batch::launch_qwen4_batch_qsa_idx_k_pack_decode(
                             dIdxQK, lw.qsa_idx_kn, slab, kv_desc, qi,
                             d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
                             T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
                     } else {
+                        if (need_idx_scoring) {
+                            q4_batch::launch_qwen4_batch_qsa_idx_q_norm_rope(
+                                dIdxQK, lw.qsa_idx_qn, d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                                dIdxQi8, dIdxQsc, T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                        }
                         // When scoring is needed OR `spec_read_only`, preserve pre-step `slab.idx_k_raw`!
                         float* spec_idx_k_dst = (spec_read_only && active_spec_qsa_idx_k_raw_all() != nullptr)
                             ? (active_spec_qsa_idx_k_raw_all() + static_cast<size_t>(qi) * batch_spec_stride_T() * s.idx_head_dim)
@@ -18748,29 +20551,83 @@ public:
                             static_cast<int>(scores_cap_h / static_cast<size_t>(std::max(1, scores_stride)))));
                         const size_t qi8_stride = static_cast<size_t>(s.idx_n_heads) * static_cast<size_t>(s.idx_head_dim >> 2);
                         __half* d_scores_h = reinterpret_cast<__half*>(dIdxScores);
-                        for (int t0 = 0; t0 < T; t0 += tile_rows) {
-                            const int tc = std::min(tile_rows, T - t0);
-                            q4_batch::launch_qwen4_batch_qsa_idx_score_paged(
-                                dIdxQi8 + static_cast<size_t>(t0) * qi8_stride,
-                                dIdxQsc + static_cast<size_t>(t0) * s.idx_n_heads,
-                                kv_desc, qi,
-                                d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
-                                d_scores_h, tc, scores_stride,
-                                s.idx_budget, s.idx_n_heads, s.idx_head_dim, aux_st);
-                            if (!is_decode && max_pos_in_step >= s.idx_budget) {
-                                q4_batch::launch_qwen4_batch_qsa_idx_fix_self_block_score(
-                                    dIdxQK, lw.qsa_idx_kn, slab, qi,
-                                    d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                        bool batch_stride_if_captured = false;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+                        if (use_batch_stride && batch_stride_cond != nullptr && pending_batch_stride_ifs != nullptr
+                            && qi < batch_stride_cond->count) {
+                            cudaStreamCaptureStatus cap_st{};
+                            cudaGraph_t cap_graph = nullptr;
+                            const cudaGraphNode_t* deps = nullptr;
+                            const cudaGraphEdgeData* edge_data = nullptr;
+                            size_t num_deps = 0;
+                            OPTC_CK(cudaStreamGetCaptureInfo(aux_st, &cap_st, nullptr, &cap_graph, &deps, &edge_data, &num_deps));
+                            if (cap_st != cudaStreamCaptureStatusNone) {
+                                cudaStreamCaptureMode saved_mode = cudaStreamCaptureModeRelaxed;
+                                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                                cudaGraphNodeParams np{};
+                                std::memset(&np, 0, sizeof(np));
+                                np.type               = cudaGraphNodeTypeConditional;
+                                np.conditional.handle = batch_stride_cond->h[qi];
+                                np.conditional.type   = cudaGraphCondTypeIf;
+                                np.conditional.size   = 1;
+                                cudaGraphNode_t if_node = nullptr;
+                                OPTC_CK(cudaGraphAddNode(&if_node, cap_graph, deps, edge_data, num_deps, &np));
+                                OPTC_CK(cudaThreadExchangeStreamCaptureMode(&saved_mode));
+                                OPTC_CK(cudaStreamUpdateCaptureDependencies(
+                                    aux_st, &if_node, nullptr, 1, cudaStreamSetCaptureDependencies));
+                                PendingBatchStrideIf rec{};
+                                rec.qi            = qi;
+                                rec.li            = li;
+                                rec.body_graph    = np.conditional.phGraph_out[0];
+                                rec.T             = T;
+                                rec.B_budget      = B_budget;
+                                rec.scores_stride = scores_stride;
+                                rec.tile_rows     = tile_rows;
+                                rec.kv_desc       = kv_desc;
+                                pending_batch_stride_ifs->push_back(rec);
+                                batch_stride_if_captured = true;
+                            }
+                        }
+#endif
+                        if (!batch_stride_if_captured) {
+                            if (is_decode) {
+                                q4_batch::launch_qwen4_batch_qsa_idx_q_norm_rope(
+                                    dIdxQK, lw.qsa_idx_qn, d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                                    dIdxQi8, dIdxQsc, T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                            }
+                            for (int t0 = 0; t0 < T; t0 += tile_rows) {
+                                const int tc = std::min(tile_rows, T - t0);
+                                q4_batch::launch_qwen4_batch_qsa_idx_score_paged(
                                     dIdxQi8 + static_cast<size_t>(t0) * qi8_stride,
                                     dIdxQsc + static_cast<size_t>(t0) * s.idx_n_heads,
-                                    d_scores_h, t0, tc, scores_stride,
-                                    s.idx_budget, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                                    kv_desc, qi,
+                                    d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                                    d_scores_h, tc, scores_stride,
+                                    s.idx_budget, s.idx_n_heads, s.idx_head_dim, aux_st);
+                                if (!is_decode && max_pos_in_step >= s.idx_budget) {
+                                    q4_batch::launch_qwen4_batch_qsa_idx_fix_self_block_score(
+                                        dIdxQK, lw.qsa_idx_kn, slab, qi,
+                                        d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                                        dIdxQi8 + static_cast<size_t>(t0) * qi8_stride,
+                                        dIdxQsc + static_cast<size_t>(t0) * s.idx_n_heads,
+                                        d_scores_h, t0, tc, scores_stride,
+                                        s.idx_budget, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, aux_st);
+                                }
+                                q4_batch::launch_qwen4_batch_qsa_idx_topk(
+                                    d_scores_h,
+                                    d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                                    dSparseBlocks + static_cast<size_t>(t0) * B_budget,
+                                    tc, scores_stride, B_budget, s.idx_budget, aux_st);
                             }
-                            q4_batch::launch_qwen4_batch_qsa_idx_topk(
-                                d_scores_h,
-                                d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
-                                dSparseBlocks + static_cast<size_t>(t0) * B_budget,
-                                tc, scores_stride, B_budget, s.idx_budget, aux_st);
+                        }
+                        if (use_batch_stride) {
+                            int32_t* slot_prev = d_batch_prev_sparse_blks_
+                                + static_cast<size_t>(qi) * static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots) * static_cast<size_t>(B_budget);
+                            kernels::qwen4_d3b::qwen4_d3b_batch_save_or_restore_sparse_kernel<<<T, 128, 0, aux_st>>>(
+                                dSparseBlocks, slot_prev,
+                                d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                                T, B_budget, q4_batch::kQwen4BatchMaxSlots,
+                                kv_retrieve_stride, d_batch_stride_step_);
                         }
                         if (!is_decode && !spec_read_only) {
                             q4_batch::launch_qwen4_batch_qsa_idx_k_save_tail_varlen(
@@ -18897,6 +20754,10 @@ public:
             }
         }
 
+        if (use_batch_stride) {
+            kernels::deepselect::launch_deepselect_v2_advance_step(d_batch_stride_step_, st_main, 1);
+        }
+
         // 5) Final HC + INT6-g32 LM Head + Sparse Penalties + 2-Stage Per-Row Sampler
         if (n_emit <= 0) return;
 
@@ -19004,9 +20865,63 @@ public:
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         OPTC_CK(cudaStreamBeginCapture(st_main, cudaStreamCaptureModeGlobal));
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        QsaIdxCondHandleArray batch_stride_cond{};
+        std::vector<PendingBatchStrideIf> pending_batch_ifs;
+        const bool use_batch_stride_if = (!cold_kv_enabled && kv_retrieve_stride > 1
+                                       && d_batch_stride_step_ != nullptr && d_batch_prev_sparse_blks_ != nullptr
+                                       && st_if_cap != nullptr && any_qsa_idx_);
+        if (use_batch_stride_if) {
+            cudaStreamCaptureStatus cs{};
+            cudaGraph_t cg = nullptr;
+            OPTC_CK(cudaStreamGetCaptureInfo(st_main, &cs, nullptr, &cg, nullptr, nullptr, nullptr));
+            const int n_qsa = std::min(static_cast<int>(qsa_layer_of_slot.size()), kMaxQsaIdxIfHandles);
+            batch_stride_cond.count = n_qsa;
+            for (int q = 0; q < n_qsa; ++q) {
+                OPTC_CK(cudaGraphConditionalHandleCreate(&batch_stride_cond.h[q], cg, 1u, cudaGraphCondAssignDefault));
+            }
+        }
+        enqueue_batched_core_body(B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
+                                  kv_desc, slab, kv_mode, fixed_pen,
+                                  /*single_seq_slot_ptr=*/nullptr, /*spec_read_only=*/false, /*capture_taps=*/false,
+                                  use_batch_stride_if ? &batch_stride_cond : nullptr,
+                                  use_batch_stride_if ? &pending_batch_ifs : nullptr);
+#else
         enqueue_batched_core_body(B, /*is_decode=*/true, /*n_seqs=*/0, /*n_emit=*/B, /*max_pos=*/-1,
                                   kv_desc, slab, kv_mode, fixed_pen);
+#endif
         OPTC_CK(cudaStreamEndCapture(st_main, &graph));
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+        if (!pending_batch_ifs.empty()) {
+            const auto& s = rt.shape;
+            const size_t qi8_stride = static_cast<size_t>(s.idx_n_heads) * static_cast<size_t>(s.idx_head_dim >> 2);
+            __half* d_scores_h = reinterpret_cast<__half*>(dIdxScores);
+            for (const auto& rec : pending_batch_ifs) {
+                const auto& lw = layers[rec.li];
+                OPTC_CK(cudaStreamBeginCaptureToGraph(st_if_cap, rec.body_graph, nullptr, nullptr, 0, cudaStreamCaptureModeRelaxed));
+                q4_batch::launch_qwen4_batch_qsa_idx_q_norm_rope(
+                    dIdxQK, lw.qsa_idx_qn, d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
+                    dIdxQi8, dIdxQsc, rec.T, s.idx_n_heads, s.idx_head_dim, s.rope_theta, 1e-6f, st_if_cap);
+                for (int t0 = 0; t0 < rec.T; t0 += rec.tile_rows) {
+                    const int tc = std::min(rec.tile_rows, rec.T - t0);
+                    q4_batch::launch_qwen4_batch_qsa_idx_score_paged(
+                        dIdxQi8 + static_cast<size_t>(t0) * qi8_stride,
+                        dIdxQsc + static_cast<size_t>(t0) * s.idx_n_heads,
+                        rec.kv_desc, rec.qi,
+                        d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                        d_scores_h, tc, rec.scores_stride,
+                        s.idx_budget, s.idx_n_heads, s.idx_head_dim, st_if_cap);
+                    q4_batch::launch_qwen4_batch_qsa_idx_topk(
+                        d_scores_h,
+                        d_batch_meta_->row_to_slot + t0, d_batch_meta_->row_pos + t0,
+                        dSparseBlocks + static_cast<size_t>(t0) * rec.B_budget,
+                        tc, rec.scores_stride, rec.B_budget, s.idx_budget, st_if_cap);
+                }
+                cudaGraph_t cap_out = nullptr;
+                OPTC_CK(cudaStreamEndCapture(st_if_cap, &cap_out));
+            }
+        }
+#endif
         OPTC_CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         OPTC_CK(cudaGraphDestroy(graph));
         batch_decode_graphs_[static_cast<size_t>(bucket_idx)] = exec;
@@ -19335,6 +21250,9 @@ public:
 
         enqueue_batched_core_body(n_rows, /*is_decode=*/false, n_seqs, n_emit, max_pos_in_step,
                                   kv_desc, slab, kv_mode, penalties, validated_single_slot_ptr);
+        if (d_batch_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
+        }
 
         if (n_emit > 0 && out_tokens != nullptr) {
             if (h_batch_out_tok_mapped_ != nullptr && d_batch_out_tok_mapped_ != nullptr) {

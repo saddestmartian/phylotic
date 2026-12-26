@@ -1563,7 +1563,9 @@ public:
         k4v4_only_kv                  = cfg_.k4v4_only_kv;
         defect_only_kv                = cfg_.defect_kv;
         defect_kv_codebook_path       = cfg_.defect_kv_codebook_path;
-        cold_kv_enabled               = cfg_.cold_kv_enabled;
+        cold_kv_prefetch              = cfg_.cold_kv_prefetch || optc_env_bool("OPTC_COLD_KV_PREFETCH", false);
+        cold_kv_enabled               = cfg_.cold_kv_enabled || cold_kv_prefetch;
+        kv_retrieve_stride            = std::max(1, (cfg_.kv_retrieve_stride > 1) ? cfg_.kv_retrieve_stride : optc_env_int("OPTC_KV_RETRIEVE_STRIDE", 1));
         vocab_block_embed_            = cfg_.vocab_block_embed || optc_env_bool("OPTC_VOCAB_BLOCK", false);
         cold_kv_hot_blocks            = cfg_.cold_kv_hot_blocks;
         lsa_indexer_enabled           = cfg_.lsa_indexer_enabled;
@@ -1884,6 +1886,8 @@ public:
                 engine->cold_kv_enabled = true;
                 if (cold_kv_hot_blocks > 0) engine->cold_kv_hot_blocks = cold_kv_hot_blocks;
             }
+            engine->cold_kv_prefetch   = cold_kv_prefetch;
+            engine->kv_retrieve_stride = kv_retrieve_stride;
             if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty()) {
                 engine->vocab_block_embed = true;
             }
@@ -2678,7 +2682,18 @@ public:
         info_.vocab_size    = shape.vocab_size;
         info_.is_gpu_engine = true;
         info_.gpu_label     = std::string(prop_.name);
-        info_.kv_label      = defect_only_kv ? "DEFECT-544 (2.13 BPE)" : (k4v4_only_kv ? "K4V4 (1M/24GB)" : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"));
+        if (cold_kv_prefetch) {
+            info_.kv_label = defect_only_kv ? "DEFECT-544 DeepSelect-v2"
+                           : (k4v4_only_kv  ? "K4V4 DeepSelect-v2"
+                                            : "K8V8 DeepSelect-v2");
+        } else {
+            info_.kv_label = defect_only_kv ? "DEFECT-544 (2.13 BPE)"
+                           : (k4v4_only_kv  ? "K4V4 (1M/24GB)"
+                                            : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"));
+        }
+        if (kv_retrieve_stride > 1) {
+            info_.kv_label += " + StrideKV(s=" + std::to_string(kv_retrieve_stride) + ")";
+        }
         info_.drafter_label = drafter_dmtp
             ? ("5L DMTP B=" + std::to_string(drafter_dmtp->dmtp_block_size))
             : (drafter_v3 ? "Arch B 1L AR" : (drafter ? "Stage3" : "Plain T=1"));
@@ -4057,28 +4072,35 @@ public:
                 } else {
                     // Full-speed Wave 8B Track-B chunked prefill (zero V3/DMTP tap overhead when SoloSpec / T=1 active!)
                     if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
-                    const size_t prethink_pos = find_prethink_split_pos(safe_ids, 0);
-                    size_t off = 0;
-                    while (off < safe_ids.size()) {
-                        size_t len = std::min(step_sz, safe_ids.size() - off);
-                        if (prethink_pos > off && prethink_pos < off + len) {
-                            len = prethink_pos - off;
-                        }
-                        const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
-                        const bool is_last = (off + len >= safe_ids.size());
-                        const size_t next_off = off + len;
-                        const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
-                        const int next_len = (next_off < safe_ids.size()) ? static_cast<int>(std::min(step_sz, safe_ids.size() - next_off)) : 0;
-                        std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
-                        if (off > 0 && is_last) start_async_sam_build();
-                        next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                    if (engine->should_use_layer_prefill(static_cast<int>(safe_ids.size()))) {
+                        start_async_sam_build();
+                        next_tok = engine->prefill_tokens_chunked(safe_ids, static_cast<int>(step_sz), /*skip_final_head=*/false);
                         last_T = engine->last_tap_T;
-                        last_pos_off = static_cast<int>(len) - 1;
-                        if (is_prethink_cut) {
-                            std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
-                            (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                        last_pos_off = 0;
+                    } else {
+                        const size_t prethink_pos = find_prethink_split_pos(safe_ids, 0);
+                        size_t off = 0;
+                        while (off < safe_ids.size()) {
+                            size_t len = std::min(step_sz, safe_ids.size() - off);
+                            if (prethink_pos > off && prethink_pos < off + len) {
+                                len = prethink_pos - off;
+                            }
+                            const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
+                            const bool is_last = (off + len >= safe_ids.size());
+                            const size_t next_off = off + len;
+                            const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
+                            const int next_len = (next_off < safe_ids.size()) ? static_cast<int>(std::min(step_sz, safe_ids.size() - next_off)) : 0;
+                            std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                            if (off > 0 && is_last) start_async_sam_build();
+                            next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                            last_T = engine->last_tap_T;
+                            last_pos_off = static_cast<int>(len) - 1;
+                            if (is_prethink_cut) {
+                                std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
+                                (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                            }
+                            off += len;
                         }
-                        off += len;
                     }
                     if (short_ttft_z1) {
                         const bool saved_z1 = engine->save_prefix_checkpoint_z1(
@@ -10191,6 +10213,8 @@ private:
     bool defect_only_kv = false;
     std::string defect_kv_codebook_path;
     bool cold_kv_enabled = false;
+    bool cold_kv_prefetch = false;
+    int kv_retrieve_stride = 1;
     bool vocab_block_embed_ = false;
     int cold_kv_hot_blocks = 0;
     bool lsa_indexer_enabled = false;

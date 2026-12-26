@@ -700,6 +700,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)
         target_sources(test_qwen4_batch_parity PRIVATE src/runners/qwen4_batch_kernels.cu)
+        phylotic_add_cuda_test(test_track_d_qwen4_deepselect tests/test_track_d_qwen4_deepselect.cu inner qwen4)
+        target_sources(test_track_d_qwen4_deepselect PRIVATE src/runners/qwen4_batch_kernels.cu)
+        set_tests_properties(test_track_d_qwen4_deepselect PROPERTIES
+            FIXTURES_REQUIRED mini_jane_fixture
+        )
     endif()
 
     if(_scope_muse)

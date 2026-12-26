@@ -822,6 +822,8 @@ EngineProxy::EngineProxy(OptcEngine* r)
       use_lsa_indexer(r->use_lsa_indexer),
       cold_kv_enabled(r->cold_kv_enabled),
       cold_kv_hot_blocks(r->cold_kv_hot_blocks),
+      cold_kv_prefetch(r->cold_kv_prefetch),
+      kv_retrieve_stride(r->kv_retrieve_stride),
       sample_top_k(r->sample_top_k),
       sample_temperature(r->sample_temperature),
       sample_top_p(r->sample_top_p),
@@ -1095,6 +1097,12 @@ std::vector<int32_t> EngineProxy::forward_tokens_solospec_duallane_tree(
 }
 int32_t EngineProxy::prefill_tokens(const std::vector<int32_t>& tokens, bool skip_head, const int32_t* next_tokens, int next_T, bool defer_sync) {
     return raw->prefill_tokens(tokens, skip_head, next_tokens, next_T, defer_sync);
+}
+bool EngineProxy::should_use_layer_prefill(int seq_len) const noexcept {
+    return raw->should_use_layer_prefill(seq_len);
+}
+int32_t EngineProxy::prefill_tokens_chunked(const std::vector<int32_t>& tokens, int chunk_size, bool skip_final_head) {
+    return raw->prefill_tokens_chunked(tokens, chunk_size, skip_final_head);
 }
 std::vector<int32_t> EngineProxy::forward_tokens_all_argmax(const std::vector<int32_t>& tokens) {
     return raw->forward_tokens_all_argmax(tokens);

@@ -665,6 +665,8 @@ struct EngineProxy {
     bool& use_lsa_indexer;
     bool& cold_kv_enabled;
     int& cold_kv_hot_blocks;
+    bool& cold_kv_prefetch;
+    int& kv_retrieve_stride;
     int& sample_top_k;
     float& sample_temperature;
     float& sample_top_p;
@@ -782,6 +784,8 @@ struct EngineProxy {
         const int32_t* carry_ids = nullptr, const float* carry_probs = nullptr, int carry_k = 0,
         bool force_write_logits = true, int in_graph_tree16_mode = 0);
     int32_t prefill_tokens(const std::vector<int32_t>& tokens, bool skip_head = false, const int32_t* next_tokens = nullptr, int next_T = 0, bool defer_sync = false);
+    bool should_use_layer_prefill(int seq_len) const noexcept;
+    int32_t prefill_tokens_chunked(const std::vector<int32_t>& tokens, int chunk_size = 0, bool skip_final_head = false);
     std::vector<int32_t> forward_tokens_all_argmax(const std::vector<int32_t>& tokens);
     DecodeChainResult run_decode_chain_t1(int32_t first_anchor_tok, int max_steps, int32_t eos0, int32_t eos1, const std::function<ChainStepAction(int32_t)>& on_token, const std::atomic<bool>* promote_flag = nullptr);
 
