@@ -3039,7 +3039,9 @@ public:
         if (!req.has_top_p) req.top_p = default_top_p;
         if (!req.has_top_k) req.top_k = default_top_k;
         GenerateStats st;
-        std::string prompt = chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+        std::string prompt = req.use_raw_prompt
+            ? req.raw_prompt
+            : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
         auto prompt_ids = tok.encode(prompt);
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
 
@@ -3076,9 +3078,9 @@ public:
             // Speculative TargetTopKDist holds at most kMaxGumbelTopK (20) entries; bypass spec when top_k > 20
             // so solo uses launch_sample_radix_topk64 (exact parity with batch top_k <= 64).
             const bool needs_topk64   = (is_sampled_req && req.top_k > kernels::kMaxGumbelTopK);
-            const bool solospec_eligible = (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
-            const bool v3_eligible       = (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
-            const bool dmtp_eligible     = (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
+            const bool solospec_eligible = !req.logprobs && (solospec != nullptr) && (!is_sampled_req || (!solospec_greedy_only && !has_penalties && !needs_topk64));
+            const bool v3_eligible       = !req.logprobs && (drafter_v3 != nullptr) && (!is_sampled_req || (!v3_greedy_only && !has_penalties && !needs_topk64));
+            const bool dmtp_eligible     = !req.logprobs && (drafter_dmtp != nullptr) && (!is_sampled_req || (!has_penalties && !needs_topk64));
             const bool want_solospec_by_mode = (solospec != nullptr) && (
                 (solospec_mode == "1p_duallane") ||
                 (solospec_mode == "2p_tree32") ||
@@ -3090,10 +3092,10 @@ public:
             const bool will_use_v3_decode   = !will_use_solospec && v3_eligible;
             const bool will_use_dmtp        = !will_use_solospec && !will_use_v3_decode && dmtp_eligible;
             const bool need_v3_prefill_warm = will_use_v3_decode || will_use_supertree;
-            const bool any_sam_req = (will_use_solospec && solospec_use_sam)
+            const bool any_sam_req = !req.logprobs && ((will_use_solospec && solospec_use_sam)
                                   || (will_use_v3_decode && v3_use_sam)
                                   || (will_use_dmtp && dmtp_use_sam)
-                                  || (!drafter_v3 && !drafter_dmtp && !solospec && sam_enabled);
+                                  || (!drafter_v3 && !drafter_dmtp && !solospec && sam_enabled));
 
             // Guard `solospec_adapter` so prefill / SAM / V3-AR / exceptions NEVER observe a dangling adapter pointer
             engine->set_solospec_adapter(nullptr);
@@ -7067,7 +7069,7 @@ public:
                         }
                     }
                 }
-            } else if (!drafter_v3 && !drafter_dmtp && !solospec && (drafter || sam_enabled)) {
+            } else if (!req.logprobs && !drafter_v3 && !drafter_dmtp && !solospec && (drafter || sam_enabled)) {
                 used_spec = true;
                 bool need_wrap = false;
                 bool wrap_from_eos = false;
@@ -7180,6 +7182,11 @@ public:
                 gen_ids.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
                 std::string full_non_stream;
                 bool client_ok = true;
+                std::vector<float> h_logits_lp;
+                if (req.logprobs) {
+                    h_logits_lp.resize(static_cast<size_t>(V));
+                    st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+                }
                 while (st.completion_tokens < max_gen && client_ok) {
                     if (is_eos_token(next_tok, V)) {
                         if (use_think_wrap && in_think && !wrap_triggered &&
@@ -7198,6 +7205,19 @@ public:
                         }
                         hit_eos = true;
                         break;
+                    }
+                    if (req.logprobs && engine->rt.scratch.logits != nullptr) {
+                        engine->wait_pending_commit_on(engine->st_main);
+                        OPTC_CK(cudaMemcpyAsync(
+                            h_logits_lp.data(), engine->rt.scratch.logits,
+                            static_cast<size_t>(V) * sizeof(float),
+                            cudaMemcpyDeviceToHost, engine->st_main));
+                        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                        TokenLogprobStep lstep = compute_token_logprob_step_from_logits(
+                            h_logits_lp.data(), V, next_tok, req.top_logprobs,
+                            [&](int32_t id) { return tok.decode_token(id); });
+                        if (req.on_token_logprob) req.on_token_logprob(lstep);
+                        st.token_logprobs.push_back(std::move(lstep));
                     }
                     ++st.completion_tokens;
                     hooks_.emit_tokens(1);
@@ -7247,7 +7267,8 @@ public:
                             rem_think = std::max(0, think_budget - st.completion_tokens);
                         }
                         const int chain_steps = std::min({rem_gen, rem_ctx, rem_think});
-                        const bool can_chain_now = engine->can_run_decode_chain_t1()
+                        const bool can_chain_now = !req.logprobs
+                                                && engine->can_run_decode_chain_t1()
                                                 && (chain_steps >= 3)
                                                 && !stop_filter.active()
                                                 && (engine->sample_presence_penalty == 0.0f)
@@ -7557,8 +7578,9 @@ public:
             return false;
         }
         try {
-            const std::string prompt = chat_tmpl_->format_prompt(
-                req.messages, req.enable_thinking, req.tools_json);
+            const std::string prompt = req.use_raw_prompt
+                ? req.raw_prompt
+                : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
             auto raw_ids = tok_->encode(prompt);
             const int V = engine->rt.shape.vocab_size;
             const bool is_synthetic_mini = (engine->rt.shape.n_layers == 4 && V <= 1024);

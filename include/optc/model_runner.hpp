@@ -7,9 +7,11 @@
 
 #include <algorithm>
 #include <climits>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -557,6 +559,103 @@ public:
     // Prevents new dynamic slab commits from colliding with pinned high-index KV pages.
     virtual size_t batch_pinned_kv_bytes() const noexcept { return 0; }
 };
+
+// Numerically stable FP32 top-K log-softmax extractor over a single [vocab_size] logits vector.
+// Invoked ONLY when `req.logprobs == true` (ZERO overhead on the hot `req.logprobs == false` path!).
+// Uses FP64 log-sum-exp for exactness across 248K+ vocabularies and deterministic tie-breaking by token_id.
+template <typename DecodeTokenFn>
+inline TokenLogprobStep compute_token_logprob_step_from_logits(
+    const float* logits,
+    int vocab_size,
+    int32_t chosen_id,
+    int top_k,
+    DecodeTokenFn&& decode_token_fn)
+{
+    TokenLogprobStep step;
+    step.token_id = chosen_id;
+    step.token    = (chosen_id >= 0 && chosen_id < vocab_size) ? decode_token_fn(chosen_id) : std::string{};
+    step.logprob  = -100.0f;
+    if (!logits || vocab_size <= 0) return step;
+
+    const int k = (std::max)(0, (std::min)(top_k, kMaxTopLogprobs));
+
+    float   max_logit = -std::numeric_limits<float>::infinity();
+    int32_t top_ids[kMaxTopLogprobs];
+    float   top_vals[kMaxTopLogprobs];
+    int     top_n = 0;
+    float   min_top_val = -std::numeric_limits<float>::infinity();
+    int     min_top_pos = 0;
+
+    for (int i = 0; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (!std::isfinite(v)) continue;
+        if (v > max_logit) max_logit = v;
+        if (k > 0) {
+            if (top_n < k) {
+                top_ids[top_n]  = static_cast<int32_t>(i);
+                top_vals[top_n] = v;
+                ++top_n;
+                if (top_n == k) {
+                    min_top_val = top_vals[0];
+                    min_top_pos = 0;
+                    for (int j = 1; j < k; ++j) {
+                        if (top_vals[j] < min_top_val) {
+                            min_top_val = top_vals[j];
+                            min_top_pos = j;
+                        }
+                    }
+                }
+            } else if (v > min_top_val) {
+                top_ids[min_top_pos]  = static_cast<int32_t>(i);
+                top_vals[min_top_pos] = v;
+                min_top_val = top_vals[0];
+                min_top_pos = 0;
+                for (int j = 1; j < k; ++j) {
+                    if (top_vals[j] < min_top_val) {
+                        min_top_val = top_vals[j];
+                        min_top_pos = j;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!std::isfinite(max_logit)) return step;
+
+    double sum_exp = 0.0;
+    for (int i = 0; i < vocab_size; ++i) {
+        const float v = logits[i];
+        if (!std::isfinite(v)) continue;
+        const double d = static_cast<double>(v) - static_cast<double>(max_logit);
+        if (d > -80.0) {
+            sum_exp += std::exp(d);
+        }
+    }
+    const double lse = static_cast<double>(max_logit) + std::log((sum_exp > 0.0) ? sum_exp : 1.0);
+
+    if (chosen_id >= 0 && chosen_id < vocab_size && std::isfinite(logits[chosen_id])) {
+        step.logprob = static_cast<float>(static_cast<double>(logits[chosen_id]) - lse);
+    }
+
+    if (top_n > 0) {
+        int order[kMaxTopLogprobs];
+        for (int j = 0; j < top_n; ++j) order[j] = j;
+        std::sort(order, order + top_n, [&](int a, int b) {
+            if (top_vals[a] != top_vals[b]) return top_vals[a] > top_vals[b];
+            return top_ids[a] < top_ids[b];
+        });
+        step.top_logprobs.reserve(static_cast<size_t>(top_n));
+        for (int j = 0; j < top_n; ++j) {
+            const int idx = order[j];
+            TopLogprobEntry e;
+            e.token_id = top_ids[idx];
+            e.token    = decode_token_fn(e.token_id);
+            e.logprob  = static_cast<float>(static_cast<double>(top_vals[idx]) - lse);
+            step.top_logprobs.push_back(std::move(e));
+        }
+    }
+    return step;
+}
 
 // RAII guard ensuring any background warmup thread is always cleanly stopped on scope exit (P2-3).
 struct RunnerWarmupGuard {

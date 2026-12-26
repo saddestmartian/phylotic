@@ -3,10 +3,13 @@
 
 #include "optc/runner_factory.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace optc {
 namespace {
@@ -54,7 +57,9 @@ public:
         if (!req.has_top_k)       req.top_k       = cfg_.default_top_k;
 
         GenerateStats st;
-        const std::string prompt = chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+        const std::string prompt = req.use_raw_prompt
+            ? req.raw_prompt
+            : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
         const auto prompt_ids = tok_->encode(prompt);
         st.prompt_tokens = static_cast<int>(prompt_ids.size());
         hooks_.emit_prefill(st.prompt_tokens, 0);
@@ -66,9 +71,56 @@ public:
         const int limit = (req.max_tokens > 0 && req.max_tokens < static_cast<int>(out_ids.size()))
             ? req.max_tokens : static_cast<int>(out_ids.size());
 
+        const int vocab_n = (std::max)(1, info_.vocab_size);
+        const int top_k_lp = req.logprobs ? (std::max)(0, (std::min)(req.top_logprobs, kMaxTopLogprobs)) : 0;
+        if (req.logprobs) {
+            st.token_logprobs.reserve(static_cast<size_t>(limit));
+        }
+
         std::string utf8_carry;
         for (int i = 0; i < limit; ++i) {
-            const std::string piece = tok_->decode_stream_piece(out_ids[static_cast<size_t>(i)], utf8_carry);
+            const int32_t tid = out_ids[static_cast<size_t>(i)];
+            if (req.logprobs) {
+                // Deterministic normalized mock log-softmax distribution over real tokenizer vocab IDs
+                // (used strictly for CPU-only CI testing when req.logprobs == true).
+                const int n_cands = (std::min)(vocab_n, (std::max)(top_k_lp, 4));
+                std::vector<int32_t> cand_ids;
+                cand_ids.reserve(static_cast<size_t>(n_cands));
+                cand_ids.push_back((tid >= 0 && tid < vocab_n) ? tid : 0);
+                for (int step = 1; static_cast<int>(cand_ids.size()) < n_cands && step <= vocab_n; ++step) {
+                    const int32_t alt = static_cast<int32_t>(
+                        (static_cast<int64_t>(cand_ids[0]) + static_cast<int64_t>(step) * 7LL + static_cast<int64_t>(i)) %
+                        static_cast<int64_t>(vocab_n));
+                    if (std::find(cand_ids.begin(), cand_ids.end(), alt) == cand_ids.end()) {
+                        cand_ids.push_back(alt);
+                    }
+                }
+                double sum_exp = 0.0;
+                std::vector<double> scores(cand_ids.size());
+                for (size_t j = 0; j < cand_ids.size(); ++j) {
+                    scores[j] = -1.25 * static_cast<double>(j) - 0.05 * static_cast<double>((i + static_cast<int>(j)) % 5);
+                    sum_exp += std::exp(scores[j]);
+                }
+                const double lse = std::log((sum_exp > 0.0) ? sum_exp : 1.0);
+                TokenLogprobStep step_lp;
+                step_lp.token_id = cand_ids[0];
+                step_lp.token    = tok_->decode_token(cand_ids[0]);
+                step_lp.logprob  = static_cast<float>(scores[0] - lse);
+                const int emit_top = (std::min)(top_k_lp, static_cast<int>(cand_ids.size()));
+                step_lp.top_logprobs.reserve(static_cast<size_t>(emit_top));
+                for (int j = 0; j < emit_top; ++j) {
+                    TopLogprobEntry e;
+                    e.token_id = cand_ids[static_cast<size_t>(j)];
+                    e.token    = tok_->decode_token(e.token_id);
+                    e.logprob  = static_cast<float>(scores[static_cast<size_t>(j)] - lse);
+                    step_lp.top_logprobs.push_back(std::move(e));
+                }
+                if (req.on_token_logprob) {
+                    req.on_token_logprob(step_lp);
+                }
+                st.token_logprobs.push_back(std::move(step_lp));
+            }
+            const std::string piece = tok_->decode_stream_piece(tid, utf8_carry);
             ++st.completion_tokens;
             hooks_.emit_tokens(1);
             if (!piece.empty() && !cb(piece)) break;
@@ -78,6 +130,23 @@ public:
         }
         st.finish_reason = (limit < static_cast<int>(out_ids.size())) ? "length" : "stop";
         return st;
+    }
+
+    bool tokenize_for_batch(
+        const GenerateRequest& req,
+        std::vector<int32_t>& out_tokens,
+        std::string& err_out) const override
+    {
+        try {
+            const std::string prompt = req.use_raw_prompt
+                ? req.raw_prompt
+                : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
+            out_tokens = tok_->encode(prompt);
+            return true;
+        } catch (const std::exception& e) {
+            err_out = e.what();
+            return false;
+        }
     }
 
     std::string health_extra_json() const override {

@@ -5255,9 +5255,11 @@ public:
         if (!req.has_repetition_penalty) req.repetition_penalty = cfg_.default_repetition_penalty;
 
         GenerateStats st{};
-        const std::string prompt = cfg_.reasoning_effort.empty()
-            ? chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json)
-            : chat_tmpl_->format_prompt_with_effort(req.messages, req.enable_thinking, req.tools_json, cfg_.reasoning_effort);
+        const std::string prompt = req.use_raw_prompt
+            ? req.raw_prompt
+            : (cfg_.reasoning_effort.empty()
+                ? chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json)
+                : chat_tmpl_->format_prompt_with_effort(req.messages, req.enable_thinking, req.tools_json, cfg_.reasoning_effort));
         std::vector<int32_t> prompt_ids = tok_->encode(prompt);
         if (prompt_ids.empty()) prompt_ids.push_back(normalize_tok_id(shape_.bos_token_id));
         for (int32_t& id : prompt_ids) id = normalize_tok_id(id);
@@ -5307,7 +5309,7 @@ public:
         const bool live_is_pref = (live_len > 0 && live_len <= prompt_n &&
                                    std::equal(live_tokens_.begin(), live_tokens_.end(), prompt_ids.begin()));
         const bool live_exact_ok = live_is_pref && (live_len == prompt_n) &&
-                                   ((greedy && use_pen == 0 && live_has_next_tok_) || live_has_logits_);
+                                   ((!req.logprobs && greedy && use_pen == 0 && live_has_next_tok_) || live_has_logits_);
         const int eff_live_len = (live_is_pref && (live_len < prompt_n || live_exact_ok)) ? live_len : 0;
 
         // Check 1-Slot VRAM Mutable Checkpoint (`< 0.15 ms` D2D restore when live VRAM append-only pages are intact!)
@@ -5315,11 +5317,11 @@ public:
                                    std::equal(vram_ckpt_.tokens.begin(), vram_ckpt_.tokens.end(), prompt_ids.begin()) &&
                                    vram_append_prefix_intact_locked(vram_ckpt_.tokens);
         const bool vckpt_exact_ok = vckpt_is_pref && (vram_ckpt_.prefix_len == prompt_n) &&
-                                    ((greedy && use_pen == 0 && vram_ckpt_.has_greedy) || vram_ckpt_.has_logits);
+                                    ((!req.logprobs && greedy && use_pen == 0 && vram_ckpt_.has_greedy) || vram_ckpt_.has_logits);
         const int eff_vckpt_len = (vckpt_is_pref && (vram_ckpt_.prefix_len < prompt_n || vckpt_exact_ok))
             ? vram_ckpt_.prefix_len : 0;
 
-        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids, greedy, use_pen);
+        const FnPrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids, greedy && !req.logprobs, use_pen);
         int best_snap_len = best_snap ? best_snap->prefix_len : 0;
 
         // Wave 2B Lever #5: On RAM/VRAM prefix miss (or partial prefix), probe persistent NVMe Disk KV cache!
@@ -5328,7 +5330,7 @@ public:
             const int best_in_mem = (std::max)({eff_live_len, eff_vckpt_len, best_snap_len});
             if (best_in_mem < prompt_n) {
                 if (const FnPrefixSnapshot* disk_snap = try_load_best_prefix_from_disk_locked(
-                        prompt_ids, best_in_mem, greedy, use_pen, disk_temp_snap)) {
+                        prompt_ids, best_in_mem, greedy && !req.logprobs, use_pen, disk_temp_snap)) {
                     best_snap     = disk_snap;
                     best_snap_len = disk_snap->prefix_len;
                 }
@@ -5339,7 +5341,7 @@ public:
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
             st.cache_n = eff_live_len;
             if (eff_live_len == prompt_n) {
-                if (greedy && use_pen == 0 && live_has_next_tok_) {
+                if (!req.logprobs && greedy && use_pen == 0 && live_has_next_tok_) {
                     next_tok = live_next_tok_;
                     need_sync = true;
                 } else {
@@ -5355,7 +5357,7 @@ public:
             }
         } else if (eff_vckpt_len > 0 && eff_vckpt_len >= best_snap_len) {
             const bool exact_vckpt  = (eff_vckpt_len == prompt_n);
-            const bool reuse_greedy = exact_vckpt && greedy && use_pen == 0 && vram_ckpt_.has_greedy;
+            const bool reuse_greedy = !req.logprobs && exact_vckpt && greedy && use_pen == 0 && vram_ckpt_.has_greedy;
             restore_vram_checkpoint_locked(exact_vckpt && !reuse_greedy);
             st.cache_n = eff_vckpt_len;
             if (exact_vckpt) {
@@ -5377,7 +5379,7 @@ public:
             }
         } else if (best_snap != nullptr) {
             const bool exact_snap = (best_snap_len == prompt_n);
-            const bool reuse_greedy = exact_snap && greedy && use_pen == 0 && best_snap->has_greedy_next_tok;
+            const bool reuse_greedy = !req.logprobs && exact_snap && greedy && use_pen == 0 && best_snap->has_greedy_next_tok;
             restore_prefix_snapshot_locked(*best_snap, exact_snap && !reuse_greedy);
             if (best_snap == &disk_temp_snap) {
                 OPTC_CK(cudaStreamSynchronize(st_main_));
@@ -5493,8 +5495,26 @@ public:
                    can_solo_promote_fit(cur_pos_);
         };
 
+        std::vector<float> h_logits_lp;
+        if (req.logprobs) {
+            h_logits_lp.resize(static_cast<size_t>(V_));
+            st.token_logprobs.reserve(static_cast<size_t>((std::min)(max_gen, 8192)));
+        }
+
         auto emit_token = [&](int32_t tid) -> bool {
             if (is_eos_token(tid)) { hit_eos = true; return false; }
+            if (req.logprobs && d_logits_ != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(
+                    h_logits_lp.data(), d_logits_,
+                    static_cast<size_t>(V_) * sizeof(float),
+                    cudaMemcpyDeviceToHost, st_main_));
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                TokenLogprobStep lstep = compute_token_logprob_step_from_logits(
+                    h_logits_lp.data(), V_, tid, req.top_logprobs,
+                    [&](int32_t id) { return tok_->decode_token(id); });
+                if (req.on_token_logprob) req.on_token_logprob(lstep);
+                st.token_logprobs.push_back(std::move(lstep));
+            }
             st.completion_tokens += 1;
             solo_emitted_ids.push_back(tid);
             hooks_.emit_tokens(1);
@@ -5552,7 +5572,7 @@ public:
             promote_anchor_tok = next_tok;
         }
 
-        const bool can_use_dflash   = drafter_enabled_ && (use_pen == 0);
+        const bool can_use_dflash   = !req.logprobs && drafter_enabled_ && (use_pen == 0);
         const int  B_spec           = drafter_enabled_
             ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1;
         const bool bayesian_active  = bayesian_spec_.config().bayesian_enabled;
@@ -5598,7 +5618,7 @@ public:
                                            chunk_cap >= 2 && cur_pos_ + B_spec + 2 <= max_ctx_;
 
             if (bayesian_active) {
-                const bool can_use_sam = sam_enabled_ && (use_pen == 0) && (chunk_cap >= 2);
+                const bool can_use_sam = !req.logprobs && sam_enabled_ && (use_pen == 0) && (chunk_cap >= 2);
                 const int k_cap = can_use_sam
                     ? (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63}) : 0;
                 const int n_sam_avail = (k_cap >= 1)
@@ -5622,7 +5642,7 @@ public:
                 }
             } else {
                 // Exact Wave F2 static policy (`OPTC_SPEC_BAYESIAN=0`)
-                if (sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
+                if (!req.logprobs && sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
                     const int k_cap = (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63});
                     const int n_prop = (k_cap >= 1)
                         ? session_sam_.propose_from_tail(sam_cands, k_cap, sam_min_match_, &sinfo) : 0;
@@ -5909,7 +5929,7 @@ public:
             }
 
             // Path B: Plain T=1 WHILE CUDA Graph (when drafter OFF!)
-            if (!drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
+            if (!req.logprobs && !drafter_enabled_ && fn_while_decode_enabled() && chunk_cap >= 2) {
                 ensure_while_graph(greedy);
                 const int steps = (std::min)({
                     chunk_cap,
@@ -6393,10 +6413,12 @@ public:
             return false;
         }
         try {
-            const std::string prompt = cfg_.reasoning_effort.empty()
-                ? chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json)
-                : chat_tmpl_->format_prompt_with_effort(
-                      req.messages, req.enable_thinking, req.tools_json, cfg_.reasoning_effort);
+            const std::string prompt = req.use_raw_prompt
+                ? req.raw_prompt
+                : (cfg_.reasoning_effort.empty()
+                    ? chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json)
+                    : chat_tmpl_->format_prompt_with_effort(
+                          req.messages, req.enable_thinking, req.tools_json, cfg_.reasoning_effort));
             std::vector<int32_t> ids = tok_->encode(prompt);
             if (ids.empty()) ids.push_back(normalize_tok_id(shape_.bos_token_id));
             for (int32_t& id : ids) id = normalize_tok_id(id);

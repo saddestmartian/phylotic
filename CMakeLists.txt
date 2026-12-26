@@ -414,6 +414,28 @@ if(PHYLOTIC_BUILD_TESTS)
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
 
+        add_executable(test_track_d_d5_logprobs_api
+            tests/test_track_d_d5_logprobs_api.cpp
+            src/runners/runner_factory.cpp
+        )
+        target_include_directories(test_track_d_d5_logprobs_api PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_track_d_d5_logprobs_api PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_track_d_d5_logprobs_api PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_track_d_d5_logprobs_api
+            COMMAND $<TARGET_FILE:test_track_d_d5_logprobs_api>
+                --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_tokenizer.json"
+        )
+        set_tests_properties(test_track_d_d5_logprobs_api PROPERTIES LABELS "inner;core;cpu")
+        list(APPEND _phylotic_inner_build_targets test_track_d_d5_logprobs_api)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
