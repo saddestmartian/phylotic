@@ -90,7 +90,9 @@ struct ServerConfig {
     bool defect_kv = false;
     bool nvfp4_kv = false;
     bool cold_kv_enabled = false;
+    bool cold_kv_prefetch = false; // Track D3b: DeepSelect v2 L-3/L-4 async prefetch + score_resident + adaptive price
     int cold_kv_hot_blocks = 0;
+    int kv_retrieve_stride = 1;    // Track D3b: StrideKV batch-synchronized retrieval stride (1=exact, 2=skip odd steps)
     bool lsa_indexer_enabled = false;
     bool vocab_block_embed = false;
     std::string defect_kidx_codebook_path;
