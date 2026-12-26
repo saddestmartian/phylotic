@@ -9932,28 +9932,33 @@ private:
 
     void init_logprobs_scratch_locked() {
         if (lp_scratch_initialized_) return;
-        OPTC_CK(cudaMalloc(&d_lp_out_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(GpuTokenLogprobPod)));
-        OPTC_CK(cudaHostAlloc(
-            reinterpret_cast<void**>(&h_lp_out_pinned_),
-            static_cast<size_t>(kLogprobsMaxRows) * sizeof(GpuTokenLogprobPod),
-            cudaHostAllocDefault));
-        OPTC_CK(cudaMalloc(&d_lp_row_idx_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(
-            reinterpret_cast<void**>(&h_lp_row_idx_),
-            static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t),
-            cudaHostAllocDefault));
-        OPTC_CK(cudaMalloc(&d_lp_chosen_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(
-            reinterpret_cast<void**>(&h_lp_chosen_),
-            static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t),
-            cudaHostAllocDefault));
-        // Double capacity: [0..63] unpenalized rows, [64..127] penalized stashed rows
-        OPTC_CK(cudaMalloc(&d_lp_top_ks_, static_cast<size_t>(kLogprobsMaxRows * 2) * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(
-            reinterpret_cast<void**>(&h_lp_top_ks_),
-            static_cast<size_t>(kLogprobsMaxRows * 2) * sizeof(int32_t),
-            cudaHostAllocDefault));
-        lp_scratch_initialized_ = true;
+        try {
+            OPTC_CK(cudaMalloc(&d_lp_out_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(GpuTokenLogprobPod)));
+            OPTC_CK(cudaHostAlloc(
+                reinterpret_cast<void**>(&h_lp_out_pinned_),
+                static_cast<size_t>(kLogprobsMaxRows) * sizeof(GpuTokenLogprobPod),
+                cudaHostAllocDefault));
+            OPTC_CK(cudaMalloc(&d_lp_row_idx_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(
+                reinterpret_cast<void**>(&h_lp_row_idx_),
+                static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t),
+                cudaHostAllocDefault));
+            OPTC_CK(cudaMalloc(&d_lp_chosen_, static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(
+                reinterpret_cast<void**>(&h_lp_chosen_),
+                static_cast<size_t>(kLogprobsMaxRows) * sizeof(int32_t),
+                cudaHostAllocDefault));
+            // Double capacity: [0..63] unpenalized rows, [64..127] penalized stashed rows
+            OPTC_CK(cudaMalloc(&d_lp_top_ks_, static_cast<size_t>(kLogprobsMaxRows * 2) * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(
+                reinterpret_cast<void**>(&h_lp_top_ks_),
+                static_cast<size_t>(kLogprobsMaxRows * 2) * sizeof(int32_t),
+                cudaHostAllocDefault));
+            lp_scratch_initialized_ = true;
+        } catch (...) {
+            destroy_logprobs_scratch_locked();
+            throw;
+        }
     }
 
     void ensure_lp_raw_logits_stash_locked(int need_rows) {
@@ -12188,6 +12193,7 @@ private:
             batch_caps_.supports_continuous_batching   = false;
             batch_caps_.supports_solo_promotion        = false;
             batch_caps_.supports_batch_speculation     = false;
+            batch_caps_.supports_batch_logprobs        = false;
             batch_caps_.batch_spec_default_on          = false;
             batch_caps_.separate_decode_prefill_budget = true;
             batch_caps_.max_slots_hardware             = 1;

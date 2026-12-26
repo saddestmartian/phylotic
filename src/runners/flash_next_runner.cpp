@@ -5606,14 +5606,19 @@ private:
     void ensure_gpu_logprobs_scratch_locked() {
         if (d_lp_out_ != nullptr) return;
         constexpr size_t kN = static_cast<size_t>(kGpuLogprobsMaxRows);
-        OPTC_CK(cudaMalloc(&d_lp_out_, kN * sizeof(GpuTokenLogprobPod)));
-        OPTC_CK(cudaHostAlloc(&h_lp_out_pinned_, kN * sizeof(GpuTokenLogprobPod), cudaHostAllocDefault));
-        OPTC_CK(cudaMalloc(&d_lp_row_idx_, kN * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(&h_lp_row_idx_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
-        OPTC_CK(cudaMalloc(&d_lp_chosen_, kN * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(&h_lp_chosen_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
-        OPTC_CK(cudaMalloc(&d_lp_top_ks_, kN * sizeof(int32_t)));
-        OPTC_CK(cudaHostAlloc(&h_lp_top_ks_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
+        try {
+            OPTC_CK(cudaMalloc(&d_lp_out_, kN * sizeof(GpuTokenLogprobPod)));
+            OPTC_CK(cudaHostAlloc(&h_lp_out_pinned_, kN * sizeof(GpuTokenLogprobPod), cudaHostAllocDefault));
+            OPTC_CK(cudaMalloc(&d_lp_row_idx_, kN * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(&h_lp_row_idx_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
+            OPTC_CK(cudaMalloc(&d_lp_chosen_, kN * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(&h_lp_chosen_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
+            OPTC_CK(cudaMalloc(&d_lp_top_ks_, kN * sizeof(int32_t)));
+            OPTC_CK(cudaHostAlloc(&h_lp_top_ks_pinned_, kN * sizeof(int32_t), cudaHostAllocDefault));
+        } catch (...) {
+            free_gpu_logprobs_scratch();
+            throw;
+        }
     }
 
     void ensure_gpu_logprobs_raw_stash_locked(int n_rows) {
@@ -7930,6 +7935,27 @@ public:
                     }
                 };
 
+                auto make_wrap_logprob_pod = [&](size_t op_idx, int32_t wtok) -> GpuTokenLogprobPod {
+                    if (op_has_logprob[op_idx]) {
+                        GpuTokenLogprobPod pod = op_logprob[op_idx];
+                        pod.chosen_id      = wtok;
+                        pod.chosen_logprob = -100.0f;
+                        const int tk = (std::min)(pod.top_k, kMaxTopLogprobs);
+                        for (int k = 0; k < tk; ++k) {
+                            if (pod.top_ids[k] == wtok) {
+                                pod.chosen_logprob = pod.top_logprobs[k];
+                                break;
+                            }
+                        }
+                        return pod;
+                    }
+                    GpuTokenLogprobPod pod{};
+                    pod.chosen_id      = wtok;
+                    pod.chosen_logprob = -100.0f;
+                    pod.top_k          = 0;
+                    return pod;
+                };
+
                 if (sl.pending_wrap_pos < sl.pending_wrap_ids.size()) {
                     // Drain forced `<think>` wrap-up tokens one per decode step so each token is ingested
                     // through QSA KV, GDN S/conv, and PLE history before resuming real answer sampling!
@@ -7942,11 +7968,7 @@ public:
                     out.emitted_tokens[0] = wtok;
                     out.hit_eos           = false;
                     if (op.logprobs) {
-                        GpuTokenLogprobPod pod{};
-                        pod.chosen_id      = wtok;
-                        pod.chosen_logprob = 0.0f;
-                        pod.top_k          = 0;
-                        out.emitted_logprobs.push_back(pod);
+                        out.emitted_logprobs.push_back(make_wrap_logprob_pod(static_cast<size_t>(i), wtok));
                     }
                     sl.gen_n             += 1;
                     res.decode_tokens_emitted += 1;
@@ -7972,11 +7994,7 @@ public:
                         out.emitted_tokens[0] = wtok;
                         out.hit_eos           = false;
                         if (op.logprobs) {
-                            GpuTokenLogprobPod pod{};
-                            pod.chosen_id      = wtok;
-                            pod.chosen_logprob = 0.0f;
-                            pod.top_k          = 0;
-                            out.emitted_logprobs.push_back(pod);
+                            out.emitted_logprobs.push_back(make_wrap_logprob_pod(static_cast<size_t>(i), wtok));
                         }
                         sl.gen_n             += 1;
                         res.decode_tokens_emitted += 1;
@@ -9784,7 +9802,8 @@ private:
         if (want_lp) {
             ensure_gpu_logprobs_scratch_locked();
             for (int r = 0; r < B; ++r) {
-                if (lp_top_ks[r] >= 0 && pen_use_pen != nullptr && pen_use_pen[r] != 0) {
+                if (lp_top_ks[r] >= 0 && pen_use_pen != nullptr && pen_use_pen[r] != 0 &&
+                    sp_rows[r].temperature > 0.0f && sp_rows[r].top_k > 1) {
                     lp_pen_rows[static_cast<size_t>(n_lp_pen_rows++)] = r;
                 }
             }
@@ -10039,7 +10058,8 @@ private:
             if (want_lp) {
                 ensure_gpu_logprobs_scratch_locked();
                 for (int e = 0; e < n_emit; ++e) {
-                    if (lp_top_ks[e] >= 0 && pen_use_pen != nullptr && pen_use_pen[e] != 0) {
+                    if (lp_top_ks[e] >= 0 && pen_use_pen != nullptr && pen_use_pen[e] != 0 &&
+                        sp_rows[e].temperature > 0.0f && sp_rows[e].top_k > 1) {
                         lp_pen_rows[static_cast<size_t>(n_lp_pen_rows++)] = e;
                     }
                 }

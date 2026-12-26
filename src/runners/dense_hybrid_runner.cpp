@@ -3560,6 +3560,7 @@ public:
         } promote_cleanup{this, promoted_out};
 
         auto can_promote_now = [&](int pos_now, int emitted_now, int max_gen_lim) noexcept -> bool {
+            if (req.logprobs) return false;
             if (!solo_promote_requested_.load(std::memory_order_acquire)) return false;
             if (!batch_ready_ || batch_max_slots_configured_ < 1) {
                 clear_solo_promote_cancel();
@@ -11389,10 +11390,18 @@ private:
     void ensure_gpu_logprobs_scratch_locked() {
         if (d_lp_out_ != nullptr) return;
         constexpr size_t kCap = static_cast<size_t>(dense_launch::kDenseBatchMaxSlots);
-        OPTC_CK(cudaMalloc(&d_lp_out_, kCap * sizeof(GpuTokenLogprobPod)));
-        OPTC_CK(cudaMalloc(&d_lp_top_ks_, kCap * sizeof(int32_t)));
-        OPTC_CK(cudaMallocHost(&h_lp_out_pinned_, kCap * sizeof(GpuTokenLogprobPod)));
-        OPTC_CK(cudaMallocHost(&h_lp_top_ks_pinned_, kCap * sizeof(int32_t)));
+        try {
+            OPTC_CK(cudaMalloc(&d_lp_out_, kCap * sizeof(GpuTokenLogprobPod)));
+            OPTC_CK(cudaMalloc(&d_lp_top_ks_, kCap * sizeof(int32_t)));
+            OPTC_CK(cudaMallocHost(&h_lp_out_pinned_, kCap * sizeof(GpuTokenLogprobPod)));
+            OPTC_CK(cudaMallocHost(&h_lp_top_ks_pinned_, kCap * sizeof(int32_t)));
+        } catch (...) {
+            if (d_lp_out_)           { cudaFree(d_lp_out_);               d_lp_out_ = nullptr; }
+            if (d_lp_top_ks_)        { cudaFree(d_lp_top_ks_);            d_lp_top_ks_ = nullptr; }
+            if (h_lp_out_pinned_)    { cudaFreeHost(h_lp_out_pinned_);    h_lp_out_pinned_ = nullptr; }
+            if (h_lp_top_ks_pinned_) { cudaFreeHost(h_lp_top_ks_pinned_); h_lp_top_ks_pinned_ = nullptr; }
+            throw;
+        }
     }
 
     void extract_solo_gpu_logprobs_locked(

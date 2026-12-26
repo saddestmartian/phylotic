@@ -2708,7 +2708,7 @@ private:
                 } else if (hit_len) {
                     flags = static_cast<uint8_t>(kTokFlagFinish);
                 }
-                if (sl.logprobs && st_ticket) {
+                if (sl.logprobs && st_ticket && tok >= 0) {
                     GpuTokenLogprobPod pod;
                     if (static_cast<size_t>(i) < out.emitted_logprobs.size()) {
                         pod = out.emitted_logprobs[static_cast<size_t>(i)];
