@@ -60,6 +60,24 @@ static inline void optc_close_sock(optc_sock_t s) { close(s); }
 
 namespace optc {
 
+inline constexpr int kMaxTopLogprobs = 20;
+
+struct TopLogprobEntry {
+    int32_t     token_id = -1;
+    std::string token;
+    float       logprob  = 0.0f;
+};
+
+struct TokenLogprobStep {
+    int32_t                      token_id = -1;
+    std::string                  token;
+    float                        logprob  = 0.0f;
+    std::vector<TopLogprobEntry> top_logprobs;
+};
+
+using LogprobCallback = std::function<void(const TokenLogprobStep&)>;
+using TokenizeFn      = std::function<std::vector<int32_t>(const std::string&)>;
+
 struct GenerateRequest {
     std::vector<ChatMessage> messages;
     std::vector<std::string> tools_json;
@@ -84,6 +102,14 @@ struct GenerateRequest {
     float min_p = 0.0f;
     bool has_min_p = false;
     bool has_seed = false;
+    // Raw prompt bypass for POST /v1/completions (bypasses chat template cleanly when true)
+    bool use_raw_prompt = false;
+    std::string raw_prompt;
+    bool echo = false;
+    // OpenAI logprobs & top_logprobs (Track D5; zero overhead when logprobs == false)
+    bool logprobs = false;
+    int top_logprobs = 0; // clamped to 0..20
+    LogprobCallback on_token_logprob;
 };
 
 struct GenerateStats {
@@ -100,6 +126,7 @@ struct GenerateStats {
     double prefill_ms = 0.0;
     double decode_ms = 0.0;
     std::string finish_reason = "stop";
+    std::vector<TokenLogprobStep> token_logprobs; // Populated ONLY when req.logprobs == true
 };
 
 using TokenCallback = std::function<bool(const std::string& text_piece)>;
@@ -751,6 +778,11 @@ public:
         switch_status_cb_ = std::move(cb);
     }
 
+    void set_tokenize_cb(TokenizeFn cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        tokenize_cb_ = std::move(cb);
+    }
+
     ~OptcHttpServer() {
         stop();
     }
@@ -885,6 +917,7 @@ public:
     void detach_runner_callbacks() {
         std::lock_guard<std::mutex> lk(meta_mu_);
         telemetry_extra_cb_ = nullptr;
+        tokenize_cb_ = nullptr;
         health_extra_json_.clear();
     }
 
@@ -1171,6 +1204,22 @@ public:
         if (const auto* st = root.get("stream"); st && st->kind == JsonVal::JBool) {
             req.stream = st->b;
         }
+        if (const auto* lp = root.get("logprobs")) {
+            if (lp->kind == JsonVal::JBool) {
+                req.logprobs = lp->b;
+            } else if (lp->kind == JsonVal::JNum && std::isfinite(lp->num) && lp->num >= 0.0) {
+                req.logprobs = true;
+                const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), lp->num));
+                req.top_logprobs = static_cast<int>(clamped);
+            }
+        }
+        if (const auto* tlp = root.get("top_logprobs"); tlp && tlp->kind == JsonVal::JNum && std::isfinite(tlp->num)) {
+            const double clamped = (std::max)(0.0, (std::min)(static_cast<double>(kMaxTopLogprobs), tlp->num));
+            req.top_logprobs = static_cast<int>(clamped);
+        }
+        if (const auto* ec = root.get("echo"); ec && ec->kind == JsonVal::JBool) {
+            req.echo = ec->b;
+        }
         if (const auto* mt = root.get("max_tokens"); mt && mt->kind == JsonVal::JNum && mt->num > 0) {
             req.max_tokens = static_cast<int>(mt->num);
         }
@@ -1360,6 +1409,32 @@ public:
         return true;
     }
 
+    static bool parse_completions_request_json_checked(
+        const std::string& body,
+        const std::string& def_model,
+        GenerateRequest& req)
+    {
+        if (!parse_request_json_checked(body, def_model, req)) {
+            return false;
+        }
+        JsonVal root;
+        if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+            return false;
+        }
+        const JsonVal* p = root.get("prompt");
+        if (!p) return false;
+        if (p->kind == JsonVal::JStr) {
+            req.raw_prompt = p->str;
+        } else if (p->kind == JsonVal::JArr && p->arr.size() == 1 && p->arr[0].kind == JsonVal::JStr) {
+            req.raw_prompt = p->arr[0].str;
+        } else {
+            return false;
+        }
+        req.use_raw_prompt = true;
+        req.enable_thinking = false;
+        return true;
+    }
+
     static bool parse_json_root_public(const std::string& s, JsonVal& out) {
         return ::optc::parse_json_root_public(s, out);
     }
@@ -1411,6 +1486,7 @@ private:
     std::function<std::string()> catalog_cb_;
     std::function<std::pair<int, std::string>(const std::string&)> switch_model_cb_;
     std::function<std::string()> switch_status_cb_;
+    TokenizeFn tokenize_cb_;
 
     // Live mid-generation & rolling session telemetry (zero GPU sync overhead)
     std::atomic<bool> active_gen_{false};
@@ -1674,6 +1750,76 @@ private:
         if (!std::isfinite(v)) v = 0.0;
         std::snprintf(buf, sizeof(buf), "%.*f", prec, v);
         return std::string(buf);
+    }
+
+    static std::string fmt_logprob(float v) {
+        if (!std::isfinite(v)) v = -100.0f;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%.6f", static_cast<double>(v));
+        return std::string(buf);
+    }
+
+    static std::string format_chat_logprob_item_json(const TokenLogprobStep& step) {
+        std::ostringstream oss;
+        oss << "{\"token\":\"" << json_escape(step.token)
+            << "\",\"logprob\":" << fmt_logprob(step.logprob)
+            << ",\"top_logprobs\":[";
+        for (size_t i = 0; i < step.top_logprobs.size(); ++i) {
+            if (i > 0) oss << ",";
+            const auto& e = step.top_logprobs[i];
+            oss << "{\"token\":\"" << json_escape(e.token)
+                << "\",\"logprob\":" << fmt_logprob(e.logprob) << "}";
+        }
+        oss << "]}";
+        return oss.str();
+    }
+
+    static std::string format_chat_logprobs_obj_json(const std::vector<TokenLogprobStep>& steps) {
+        std::ostringstream oss;
+        oss << "{\"content\":[";
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << format_chat_logprob_item_json(steps[i]);
+        }
+        oss << "]}";
+        return oss.str();
+    }
+
+    static std::string format_text_completion_logprobs_json(
+        const std::vector<TokenLogprobStep>& steps,
+        size_t base_offset = 0)
+    {
+        std::ostringstream oss;
+        oss << "{\"tokens\":[";
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "\"" << json_escape(steps[i].token) << "\"";
+        }
+        oss << "],\"token_logprobs\":[";
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << fmt_logprob(steps[i].logprob);
+        }
+        oss << "],\"top_logprobs\":[";
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << "{";
+            for (size_t j = 0; j < steps[i].top_logprobs.size(); ++j) {
+                if (j > 0) oss << ",";
+                const auto& e = steps[i].top_logprobs[j];
+                oss << "\"" << json_escape(e.token) << "\":" << fmt_logprob(e.logprob);
+            }
+            oss << "}";
+        }
+        oss << "],\"text_offset\":[";
+        size_t off = base_offset;
+        for (size_t i = 0; i < steps.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << off;
+            off += steps[i].token.size();
+        }
+        oss << "]}";
+        return oss.str();
     }
 
     std::string build_telemetry_json() {
@@ -2263,6 +2409,304 @@ private:
                 format_capabilities_json(caps) + "}]}");
             return;
         }
+        if (req_line.rfind("POST /v1/tokenize ", 0) == 0 ||
+            req_line.rfind("POST /v1/tokenize?", 0) == 0 ||
+            req_line.rfind("POST /tokenize ", 0) == 0 ||
+            req_line.rfind("POST /tokenize?", 0) == 0) {
+            TokenizeFn tok_cb;
+            std::string cur_model_id;
+            std::shared_ptr<const IChatTemplate> tmpl;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                tok_cb = tokenize_cb_;
+                cur_model_id = model_id_;
+                tmpl = chat_template_;
+            }
+            if (!tok_cb) {
+                send_json(s, 501, "Not Implemented", "{\"error\":\"Tokenize endpoint is not configured\"}");
+                return;
+            }
+            JsonVal root;
+            if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+                return;
+            }
+            std::string text_to_tok;
+            if (const auto* c = root.get("content"); c && c->kind == JsonVal::JStr) {
+                text_to_tok = c->str;
+            } else if (const auto* p = root.get("prompt"); p && p->kind == JsonVal::JStr) {
+                text_to_tok = p->str;
+            } else if (const auto* m = root.get("messages"); m && m->kind == JsonVal::JArr) {
+                GenerateRequest tmp_req;
+                if (!parse_request_json_checked(body, cur_model_id, tmp_req)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"Invalid messages payload\"}");
+                    return;
+                }
+                text_to_tok = tmpl ? tmpl->format_prompt(tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json)
+                                   : std::string{};
+            } else {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Expected 'content' (string), 'prompt' (string), or 'messages' (array)\"}");
+                return;
+            }
+            try {
+                const std::vector<int32_t> tokens = tok_cb(text_to_tok);
+                std::ostringstream oss;
+                oss << "{\"tokens\":[";
+                for (size_t i = 0; i < tokens.size(); ++i) {
+                    if (i > 0) oss << ",";
+                    oss << tokens[i];
+                }
+                oss << "],\"count\":" << tokens.size() << "}";
+                send_json(s, 200, "OK", oss.str());
+            } catch (const std::exception& e) {
+                send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+            }
+            return;
+        }
+        if (req_line.rfind("POST /v1/completions ", 0) == 0 ||
+            req_line.rfind("POST /v1/completions?", 0) == 0) {
+            if (switching_.load(std::memory_order_acquire)) {
+                send_json_retry(s, 503, "Service Unavailable",
+                                "{\"error\":\"Model switch in progress; retry once ready\"}", 2);
+                return;
+            }
+            std::string cur_model_id, cur_esc_model_id;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                cur_model_id = model_id_;
+                cur_esc_model_id = escaped_model_id_;
+            }
+            GenerateRequest req;
+            if (!parse_completions_request_json_checked(body, cur_model_id, req)) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body or missing 'prompt'\"}");
+                return;
+            }
+            RequestProgress progress;
+            IBatchIngress* ing = batch_ingress_.load(std::memory_order_acquire);
+            bool sse_started = false;
+            auto ensure_sse_started = [&]() -> bool {
+                if (sse_started) return true;
+                if (!send_sse_headers(s)) {
+                    progress.cancelled.store(true, std::memory_order_release);
+                    return false;
+                }
+                sse_started = true;
+                return true;
+            };
+            try {
+                if (req.stream) {
+                    std::mutex lp_mu;
+                    std::vector<TokenLogprobStep> pending_lps;
+                    size_t running_text_offset = req.echo ? req.raw_prompt.size() : 0;
+                    if (req.logprobs) {
+                        req.on_token_logprob = [&](const TokenLogprobStep& step) {
+                            std::lock_guard<std::mutex> llk(lp_mu);
+                            pending_lps.push_back(step);
+                        };
+                    }
+                    bool echoed_prompt = false;
+                    auto ensure_echo_sent = [&]() -> bool {
+                        if (!req.echo || echoed_prompt || req.raw_prompt.empty()) {
+                            echoed_prompt = true;
+                            return true;
+                        }
+                        if (!ensure_sse_started()) return false;
+                        echoed_prompt = true;
+                        std::string echo_ev =
+                            "data: {\"id\":\"cmpl-phylotic\",\"object\":\"text_completion\",\"model\":\"" +
+                            cur_esc_model_id + "\",\"choices\":[{\"text\":\"" + json_escape(req.raw_prompt) +
+                            "\",\"index\":0,\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+                        if (!send_all(s, echo_ev)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto emit_raw_chunk = [&](const std::string& txt) -> bool {
+                        if (txt.empty()) return true;
+                        if (!ensure_echo_sent()) return false;
+                        if (!ensure_sse_started()) return false;
+                        std::string lp_json = "null";
+                        if (req.logprobs) {
+                            std::vector<TokenLogprobStep> drained;
+                            {
+                                std::lock_guard<std::mutex> llk(lp_mu);
+                                drained.swap(pending_lps);
+                            }
+                            if (!drained.empty()) {
+                                lp_json = format_text_completion_logprobs_json(drained, running_text_offset);
+                                for (const auto& ds : drained) running_text_offset += ds.token.size();
+                            }
+                        }
+                        std::ostringstream ev;
+                        ev << "data: {\"id\":\"cmpl-phylotic\",\"object\":\"text_completion\",\"model\":\""
+                           << cur_esc_model_id << "\",\"choices\":[{\"text\":\"" << json_escape(txt)
+                           << "\",\"index\":0,\"logprobs\":" << lp_json << ",\"finish_reason\":null}]}\n\n";
+                        if (!send_all(s, ev.str())) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        if (!stop_filter.push(piece, emit_raw_chunk)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int pos) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        if (!ensure_sse_started()) return false;
+                        const std::string hb = ": queued pos=" + std::to_string(pos) + "\n\n";
+                        if (!send_all(s, hb) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            const std::string err_json = format_ingress_error_json(out);
+                            if (!sse_started) send_json_retry(s, code, http_status_text(code), err_json, out.retry_after_s);
+                            else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    if (!ensure_echo_sent()) return;
+                    if (!stop_filter.flush(emit_raw_chunk)) return;
+                    if (!ensure_sse_started()) return;
+                    if (stop_filter.matched()) st.finish_reason = "stop";
+
+                    std::string tail_lp_json = "null";
+                    if (req.logprobs) {
+                        std::vector<TokenLogprobStep> rem_lps;
+                        {
+                            std::lock_guard<std::mutex> llk(lp_mu);
+                            rem_lps.swap(pending_lps);
+                        }
+                        if (!rem_lps.empty()) {
+                            tail_lp_json = format_text_completion_logprobs_json(rem_lps, running_text_offset);
+                        }
+                    }
+                    std::ostringstream fin;
+                    fin << "data: {\"id\":\"cmpl-phylotic\",\"object\":\"text_completion\",\"model\":\""
+                        << cur_esc_model_id << "\",\"choices\":[{\"text\":\"\",\"index\":0,\"logprobs\":"
+                        << tail_lp_json << ",\"finish_reason\":\"" << json_escape(st.finish_reason)
+                        << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
+                        << ",\"completion_tokens\":" << st.completion_tokens
+                        << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)
+                        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cache_n
+                        << "}}}\n\ndata: [DONE]\n\n";
+                    send_all(s, fin.str());
+                } else {
+                    std::string full;
+                    int64_t last_probe_us = now_us();
+                    detail::StopStringFilter stop_filter(req.stop);
+                    auto append_safe = [&](const std::string& safe_chunk) -> bool {
+                        full += safe_chunk;
+                        return true;
+                    };
+                    auto on_piece = [&](const std::string& piece) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire)) return false;
+                        const int64_t t_now = now_us();
+                        if ((t_now - last_probe_us) >= 50000) {
+                            last_probe_us = t_now;
+                            if (is_socket_disconnected(s)) {
+                                progress.cancelled.store(true, std::memory_order_release);
+                                return false;
+                            }
+                        }
+                        if (!stop_filter.push(piece, append_safe)) {
+                            if (stop_filter.matched()) {
+                                progress.stop_matched.store(true, std::memory_order_release);
+                                return false;
+                            }
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+                    auto on_heartbeat = [&](int /*pos*/) -> bool {
+                        if (progress.cancelled.load(std::memory_order_acquire) || is_socket_disconnected(s)) {
+                            progress.cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        return true;
+                    };
+
+                    GenerateStats st;
+                    if (ing != nullptr) {
+                        IngressSubmitOutcome out = run_gen_ingress(ing, req, progress, on_piece, on_heartbeat);
+                        if (out.reject != IngressRejectKind::kNone) {
+                            if (out.reject == IngressRejectKind::kCancelled499) return;
+                            const int code = (out.http_status > 0) ? out.http_status : 500;
+                            send_json_retry(s, code, http_status_text(code), format_ingress_error_json(out), out.retry_after_s);
+                            return;
+                        }
+                        st = std::move(out.stats);
+                    } else {
+                        st = run_gen_tracked(req, on_piece);
+                    }
+                    if (progress.cancelled.load(std::memory_order_acquire)) return;
+                    (void)stop_filter.flush(append_safe);
+                    if (stop_filter.matched()) st.finish_reason = "stop";
+
+                    const std::string timings_json = format_timings_json(st);
+                    const std::string out_text = req.echo ? (req.raw_prompt + full) : full;
+                    const size_t base_offset = req.echo ? req.raw_prompt.size() : 0;
+                    const std::string lp_json = req.logprobs
+                        ? format_text_completion_logprobs_json(st.token_logprobs, base_offset)
+                        : std::string("null");
+                    std::ostringstream oss;
+                    oss << "{\"id\":\"cmpl-phylotic\",\"object\":\"text_completion\",\"model\":\"" << cur_esc_model_id
+                        << "\",\"choices\":[{\"text\":\"" << json_escape(out_text)
+                        << "\",\"index\":0,\"logprobs\":" << lp_json
+                        << ",\"finish_reason\":\"" << json_escape(st.finish_reason)
+                        << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
+                        << ",\"completion_tokens\":" << st.completion_tokens
+                        << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)
+                        << ",\"prompt_tokens_details\":{\"cached_tokens\":" << st.cache_n
+                        << "}},\"timings\":" << timings_json << "}";
+                    send_json(s, 200, "OK", oss.str());
+                }
+            } catch (const std::invalid_argument& e) {
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
+            } catch (const std::out_of_range& e) {
+                const char* code = classify_bad_request_code(e.what());
+                const std::string err_json = "{\"error\":{\"code\":\"" + std::string(code) +
+                                             "\",\"message\":\"" + json_escape(e.what()) + "\"}}";
+                if (!sse_started) send_json(s, 400, "Bad Request", err_json);
+                else send_all(s, "data: " + err_json + "\n\ndata: [DONE]\n\n");
+            } catch (const std::exception& e) {
+                if (!sse_started) send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+                else send_all(s, "data: {\"error\":\"" + json_escape(e.what()) + "\"}\n\ndata: [DONE]\n\n");
+            }
+            return;
+        }
         if (req_line.rfind("POST /v1/chat/completions", 0) == 0) {
             if (switching_.load(std::memory_order_acquire)) {
                 send_json_retry(s, 503, "Service Unavailable",
@@ -2296,6 +2740,14 @@ private:
             };
             try {
                 if (req.stream) {
+                    std::mutex lp_mu;
+                    std::vector<TokenLogprobStep> pending_lps;
+                    if (req.logprobs) {
+                        req.on_token_logprob = [&](const TokenLogprobStep& step) {
+                            std::lock_guard<std::mutex> llk(lp_mu);
+                            pending_lps.push_back(step);
+                        };
+                    }
                     const std::string sse_chunk_prefix =
                         "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\"" +
                         cur_esc_model_id + "\",\"choices\":[{\"index\":0,\"delta\":{\"";
@@ -2307,12 +2759,31 @@ private:
                         const std::string esc_txt = json_escape(txt);
                         const size_t flen = std::strlen(field);
                         sse_buf.clear();
-                        sse_buf.reserve(sse_chunk_prefix.size() + flen + esc_txt.size() + 32);
-                        sse_buf.append(sse_chunk_prefix);
-                        sse_buf.append(field, flen);
-                        sse_buf.append("\":\"", 3);
-                        sse_buf.append(esc_txt);
-                        sse_buf.append("\"},\"finish_reason\":null}]}\n\n", 28);
+                        if (!req.logprobs) {
+                            sse_buf.reserve(sse_chunk_prefix.size() + flen + esc_txt.size() + 32);
+                            sse_buf.append(sse_chunk_prefix);
+                            sse_buf.append(field, flen);
+                            sse_buf.append("\":\"", 3);
+                            sse_buf.append(esc_txt);
+                            sse_buf.append("\"},\"finish_reason\":null}]}\n\n", 28);
+                        } else {
+                            std::vector<TokenLogprobStep> drained;
+                            {
+                                std::lock_guard<std::mutex> llk(lp_mu);
+                                drained.swap(pending_lps);
+                            }
+                            const std::string lp_json = drained.empty()
+                                ? std::string("null")
+                                : format_chat_logprobs_obj_json(drained);
+                            sse_buf.reserve(sse_chunk_prefix.size() + flen + esc_txt.size() + lp_json.size() + 48);
+                            sse_buf.append(sse_chunk_prefix);
+                            sse_buf.append(field, flen);
+                            sse_buf.append("\":\"", 3);
+                            sse_buf.append(esc_txt);
+                            sse_buf.append("\"},\"logprobs\":", 14);
+                            sse_buf.append(lp_json);
+                            sse_buf.append(",\"finish_reason\":null}]}\n\n", 26);
+                        }
                         if (!send_all(s, sse_buf)) {
                             progress.cancelled.store(true, std::memory_order_release);
                             return false;
@@ -2397,7 +2868,17 @@ private:
                     }
                     std::ostringstream fin;
                     fin << "data: {\"id\":\"chatcmpl-phylotic\",\"object\":\"chat.completion.chunk\",\"model\":\""
-                        << cur_esc_model_id << "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\""
+                        << cur_esc_model_id << "\",\"choices\":[{\"index\":0,\"delta\":{}";
+                    if (req.logprobs) {
+                        std::vector<TokenLogprobStep> rem_lps;
+                        {
+                            std::lock_guard<std::mutex> llk(lp_mu);
+                            rem_lps.swap(pending_lps);
+                        }
+                        fin << ",\"logprobs\":"
+                            << (rem_lps.empty() ? std::string("null") : format_chat_logprobs_obj_json(rem_lps));
+                    }
+                    fin << ",\"finish_reason\":\""
                         << json_escape(final_finish) << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
                         << ",\"completion_tokens\":" << st.completion_tokens
                         << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)
@@ -2478,7 +2959,11 @@ private:
                         }
                         oss << "]";
                     }
-                    oss << "},\"finish_reason\":\"" << json_escape(final_finish)
+                    oss << "}";
+                    if (req.logprobs) {
+                        oss << ",\"logprobs\":" << format_chat_logprobs_obj_json(st.token_logprobs);
+                    }
+                    oss << ",\"finish_reason\":\"" << json_escape(final_finish)
                         << "\"}],\"usage\":{\"prompt_tokens\":" << st.prompt_tokens
                         << ",\"completion_tokens\":" << st.completion_tokens
                         << ",\"total_tokens\":" << (st.prompt_tokens + st.completion_tokens)

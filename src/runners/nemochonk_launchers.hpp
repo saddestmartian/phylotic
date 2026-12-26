@@ -751,7 +751,13 @@ extern void launch_spec_while_init(
 
 extern void launch_set_dsa_cond_handles(
     const int32_t* d_pos_ptr, const int32_t* d_tree_sz,
-    int T_cap, int idx_budget, DsaCondHandleArray handles, cudaStream_t stream);
+    int T_cap, int idx_budget, DsaCondHandleArray handles, cudaStream_t stream,
+    int stride_s = 1, const int32_t* d_stride_step = nullptr,
+    int32_t* d_stride_prev_pos = nullptr, int32_t* d_xfer_counts_to_zero = nullptr);
+
+extern void launch_stride_step_advance(
+    int32_t* d_stride_step, const int32_t* d_pos_ptr, const int32_t* d_tree_sz,
+    int T_cap, int idx_budget, cudaStream_t stream);
 
 extern void launch_spec_while_epilogue(
     const int32_t* d_draft_tok, const int32_t* d_pred_tok,
@@ -819,6 +825,105 @@ extern void launch_pad_q_to16(
 
 extern void launch_unpad_o_from16(
     const __half* O_pad, __half* O_out, int T, int Hq, cudaStream_t stream);
+
+// Track D3b (`A7-v2`): DeepSelect v2 8-Token Micro-Page Cold-KV + StrideKV Opaque Owner & Launchers
+extern void launch_nemo_lerp_q_idx_fp16(
+    __half* d_idx_q, const __half* d_idx_q_prev, const uint8_t* d_valid,
+    int n_elems, cudaStream_t stream);
+
+extern void launch_nemo_save_q_idx_prev(
+    const __half* d_idx_q, __half* d_idx_q_prev, uint8_t* d_valid,
+    int n_elems, cudaStream_t stream);
+
+extern void launch_nemo_stride_patch_self_tokens(
+    int32_t* d_topk, const int32_t* d_pos_ids,
+    const int32_t* d_stride_step, const int32_t* d_stride_prev_pos,
+    int T_cap, int topk, int stride_s, bool force_patch, cudaStream_t stream);
+
+extern void launch_nemo_stride_patch_self_tokens_tree_plan(
+    int32_t* d_topk, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* d_stride_step, const int32_t* d_stride_prev_pos,
+    int T_cap, int topk, int stride_s, bool force_patch, cudaStream_t stream);
+
+struct ColdKvV2Handle;
+extern ColdKvV2Handle* create_cold_kv_v2(
+    int n_qsa_layers, bool is_k4v4, int total_logical_blocks, int hot_blocks_per_layer,
+    int max_bs, int max_topk, int io_depth, int stride_s, int max_scatter_T,
+    size_t* out_vram_bytes, size_t* out_host_bytes);
+extern void destroy_cold_kv_v2(ColdKvV2Handle* handle) noexcept;
+extern void reset_cold_kv_v2(ColdKvV2Handle* handle, cudaStream_t stream = nullptr, bool reset_step_idx = false);
+extern int  cold_kv_v2_hot_cap(const ColdKvV2Handle* handle) noexcept;
+extern int  cold_kv_v2_max_blocks(const ColdKvV2Handle* handle) noexcept;
+extern int  cold_kv_v2_max_bs(const ColdKvV2Handle* handle) noexcept;
+extern int  cold_kv_v2_max_scatter_T(const ColdKvV2Handle* handle) noexcept;
+extern bool cold_kv_v2_is_k4v4(const ColdKvV2Handle* handle) noexcept;
+extern int32_t* cold_kv_v2_xfer_counts(ColdKvV2Handle* handle) noexcept;
+extern int32_t* cold_kv_v2_req_bases(ColdKvV2Handle* handle) noexcept;
+extern uint8_t* cold_kv_v2_layer_hot_kv(ColdKvV2Handle* handle, int qi) noexcept;
+extern float*   cold_kv_v2_layer_hot_sc(ColdKvV2Handle* handle, int qi) noexcept;
+extern const int32_t* cold_kv_v2_layer_blk_to_slot(const ColdKvV2Handle* handle, int qi) noexcept;
+extern void launch_cold_kv_v2_zero_xfer_counts(ColdKvV2Handle* handle, cudaStream_t stream);
+extern void launch_cold_kv_v2_residency_bonus(
+    ColdKvV2Handle* handle, int qi,
+    float* d_logits, const int32_t* d_pos_ids, const DFlash2TreePlanDevice* d_tree_plan,
+    const int32_t* d_req_bases, int bs, int n_cols, int score_stride, float base_scale,
+    cudaStream_t stream);
+extern void launch_cold_kv_v2_prefetch_plan(
+    ColdKvV2Handle* handle, int qi,
+    const int32_t* d_selected_ids, const int32_t* d_row_valid_k, const int32_t* d_req_bases,
+    int bs, int topk, cudaStream_t st_prod,
+    int stride_s_override, const int32_t* d_step_idx_override, bool run_update_price,
+    bool record_event = true,
+    const int32_t* d_row_req_ids = nullptr);
+extern void launch_cold_kv_v2_record_reqs_ready(ColdKvV2Handle* handle, int qi, cudaStream_t st_prod);
+extern void launch_cold_kv_v2_io_async(ColdKvV2Handle* handle, int qi);
+extern void launch_cold_kv_v2_io_on_stream(ColdKvV2Handle* handle, int qi, cudaStream_t stream);
+extern void launch_cold_kv_v2_wait_io(ColdKvV2Handle* handle, int qi, cudaStream_t st_cons);
+extern void launch_cold_kv_v2_prepare_scatter(
+    ColdKvV2Handle* handle, int qi,
+    const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+    int T, cudaStream_t stream);
+extern void launch_cold_kv_v2_scatter_prepared(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, int T, cudaStream_t stream);
+extern void launch_cold_kv_v2_scatter(
+    ColdKvV2Handle* handle, int qi,
+    const __half* K_in, const __half* V_in,
+    const int32_t* d_pos_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+    int T, cudaStream_t stream);
+extern void launch_cold_kv_v2_score_resident_fp8(
+    ColdKvV2Handle* handle, int qi,
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* k_fp8, const uint8_t* k_sc_ue8,
+    const int32_t* page_table, int page_table_stride,
+    const int32_t* d_pos_ids, const DFlash2TreePlanDevice* d_tree_plan,
+    const int32_t* d_req_bases, float* scores_out,
+    int bs, int n_cols, int score_stride, float weight_scale, cudaStream_t stream);
+extern void launch_cold_kv_v2_decode(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+extern void launch_cold_kv_v2_decode_tree_plan(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+extern void launch_cold_kv_v2_prefill(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+extern void launch_cold_kv_v2_compact_tree_all_layers(
+    ColdKvV2Handle* handle,
+    uint8_t* const* K_idx_pages_fp8_ptrs, uint8_t* const* K_idx_scales_ue8_ptrs,
+    __half* const* K_idx_pages_f16_ptrs,
+    const int32_t* page_table,
+    const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
+    int host_n_commit, int host_anchor_pos, cudaStream_t stream);
+extern void launch_cold_kv_v2_ensure_dense_resident(
+    ColdKvV2Handle* handle, int qi, int n_tokens, cudaStream_t stream);
 
 // Bulk tensor upload & Windows overlapped boot wrappers (container.hpp / nemochonk_fast_loader.hpp
 // guard CUDA upload helpers behind __CUDACC__, so these live in nemochonk_ops_kernels.cu).

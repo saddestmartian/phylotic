@@ -3118,8 +3118,9 @@ public:
         GenerateStats st;
 
         // 1. Format chat prompt and tokenize (no double-BOS: chat template emits BOS if needed)
-        const std::string prompt_text = chat_tmpl_->format_prompt(
-            req.messages, req.enable_thinking, req.tools_json);
+        const std::string prompt_text = req.use_raw_prompt
+            ? req.raw_prompt
+            : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
         std::vector<int32_t> prompt_ids = tok_->encode(prompt_text);
         if (prompt_ids.empty()) {
             prompt_ids.push_back(0);
@@ -3155,7 +3156,9 @@ public:
         const bool use_pen    = (eff_pres != 0.0f || eff_freq != 0.0f);
 
         // Lazily capture ONLY the graph actually needed for this mode (skip unused T=1 when DFlash-2/WHILE active!)
-        if (has_drafter_) {
+        if (req.logprobs) {
+            ensure_t1_graph_captured(greedy_req);
+        } else if (has_drafter_) {
             if (use_tree_dflash_ && !use_pen && can_use_spec_while()) {
                 ensure_tree_spec_while_graph_captured(greedy_req);
             } else if (can_use_spec_while()) {
@@ -3496,11 +3499,28 @@ public:
         int cur_pos = prompt_n;
         int emitted = 0;
         st.finish_reason = "length";
+        std::vector<float> h_logits_lp;
+        if (req.logprobs) {
+            h_logits_lp.resize(static_cast<size_t>(shape_.vocab_size));
+            st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
+        }
 
         auto emit_token = [&](int32_t tok) -> bool {
             if (is_eos_token(tok)) {
                 st.finish_reason = "stop";
                 return false;
+            }
+            if (req.logprobs && d_logits_ != nullptr) {
+                OPTC_CK(cudaMemcpyAsync(
+                    h_logits_lp.data(), d_logits_,
+                    static_cast<size_t>(shape_.vocab_size) * sizeof(float),
+                    cudaMemcpyDeviceToHost, st_main_));
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                TokenLogprobStep lstep = compute_token_logprob_step_from_logits(
+                    h_logits_lp.data(), shape_.vocab_size, tok, req.top_logprobs,
+                    [&](int32_t id) { return tok_->decode_token(id); });
+                if (req.on_token_logprob) req.on_token_logprob(lstep);
+                st.token_logprobs.push_back(std::move(lstep));
             }
             if (sam_active) {
                 session_sam_->push_token(tok);
@@ -3552,14 +3572,14 @@ public:
             return true;
         };
 
-        if (!has_drafter_) {
+        if (!has_drafter_ || req.logprobs) {
             if (emit_token(next_tok)) {
                 wait_swa_ckpt_on_main();
                 const int max_steps = std::min(max_gen - 1, std::max(0, (max_ctx_ - 1) - cur_pos));
                 if (can_promote_now(cur_pos, emitted, max_gen)) {
                     promote_anchor_tok = next_tok;
                     promoted_out       = true;
-                } else if (cfg_.sam_enabled && sam_active && max_steps > 0) {
+                } else if (!req.logprobs && cfg_.sam_enabled && sam_active && max_steps > 0) {
                     // Lever #3: Persistent cross-request Online Bayesian Speculation Controller for SAM-only mode
                     const bool use_bayesian = spec_ctrl_.config().bayesian_enabled;
                     int32_t cur_tok = next_tok;
@@ -3665,7 +3685,7 @@ public:
                         ++cur_pos;
                         if (!emit_token(cur_tok)) break;
                     }
-                } else if (max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
+                } else if (!req.logprobs && max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
                     int32_t cur_tok = next_tok;
                     int rem_steps   = max_steps;
                     bool stop_early = false;
@@ -4457,8 +4477,9 @@ public:
             return false;
         }
         try {
-            const std::string prompt_text = chat_tmpl_->format_prompt(
-                req.messages, req.enable_thinking, req.tools_json);
+            const std::string prompt_text = req.use_raw_prompt
+                ? req.raw_prompt
+                : chat_tmpl_->format_prompt(req.messages, req.enable_thinking, req.tools_json);
             out_tokens = tok_->encode(prompt_text);
             if (out_tokens.empty()) {
                 out_tokens.push_back(0);

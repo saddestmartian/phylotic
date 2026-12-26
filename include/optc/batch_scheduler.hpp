@@ -713,11 +713,13 @@ public:
                         chk.message, 0);
                 }
                 required_pages = chk.pages_per_slot;
-                solo_only      = chk.solo_only;
+                solo_only      = chk.solo_only || req.logprobs;
             } else if (caps.supports_continuous_batching) {
                 return make_reject(
                     IngressRejectKind::kContextKvRoom400, 400, "invalid_request_error",
                     tok_err.empty() ? "tokenize_for_batch failed" : tok_err, 0);
+            } else if (req.logprobs) {
+                solo_only = true;
             }
         }
 

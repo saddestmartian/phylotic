@@ -414,6 +414,28 @@ if(PHYLOTIC_BUILD_TESTS)
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
 
+        add_executable(test_track_d_d5_logprobs_api
+            tests/test_track_d_d5_logprobs_api.cpp
+            src/runners/runner_factory.cpp
+        )
+        target_include_directories(test_track_d_d5_logprobs_api PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_track_d_d5_logprobs_api PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_track_d_d5_logprobs_api PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_track_d_d5_logprobs_api
+            COMMAND $<TARGET_FILE:test_track_d_d5_logprobs_api>
+                --tokenizer "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/mini_tokenizer.json"
+        )
+        set_tests_properties(test_track_d_d5_logprobs_api PROPERTIES LABELS "inner;core;cpu")
+        list(APPEND _phylotic_inner_build_targets test_track_d_d5_logprobs_api)
+
         add_test(NAME py_phase_e_cli_selftest
             COMMAND ${Python3_EXECUTABLE} -m unittest "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_phase_e_cli.py"
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -678,6 +700,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_qwen4_wave_z5_ops tests/test_qwen4_wave_z5_ops.cu outer qwen4)
         phylotic_add_cuda_test(test_qwen4_batch_parity tests/test_qwen4_batch_parity.cu inner qwen4)
         target_sources(test_qwen4_batch_parity PRIVATE src/runners/qwen4_batch_kernels.cu)
+        phylotic_add_cuda_test(test_track_d_qwen4_deepselect tests/test_track_d_qwen4_deepselect.cu inner qwen4)
+        target_sources(test_track_d_qwen4_deepselect PRIVATE src/runners/qwen4_batch_kernels.cu)
+        set_tests_properties(test_track_d_qwen4_deepselect PROPERTIES
+            FIXTURES_REQUIRED mini_jane_fixture
+        )
     endif()
 
     if(_scope_muse)
@@ -701,6 +728,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_phase2_nemochonk_ops tests/test_phase2_nemochonk_ops.cu outer nano)
         phylotic_add_cuda_test(test_nemochonk_batch_parity tests/test_nemochonk_batch_parity.cu inner nano)
         target_sources(test_nemochonk_batch_parity PRIVATE src/runners/nemochonk_batch_kernels.cu)
+        phylotic_add_cuda_test(test_track_d_nano_deepselect tests/test_track_d_nano_deepselect.cu inner nano)
+        target_sources(test_track_d_nano_deepselect PRIVATE
+            src/runners/nemochonk_ops_kernels.cu
+            src/runners/nemochonk_batch_kernels.cu
+        )
     endif()
 
     if(_scope_flash_next)
@@ -712,12 +744,18 @@ if(PHYLOTIC_BUILD_TESTS)
             src/runners/flash_next_batch_kernels.cu
             src/runners/flash_next_ops_kernels.cu
         )
+        phylotic_add_cuda_test(test_track_d_flash_next_deepselect tests/test_track_d_flash_next_deepselect.cu inner flash_next)
+        target_sources(test_track_d_flash_next_deepselect PRIVATE
+            src/runners/flash_next_ops_kernels.cu
+            src/runners/flash_next_batch_kernels.cu
+        )
     endif()
 
     if(_scope_core)
         phylotic_add_cuda_test(test_sampler_minp_z5 tests/test_sampler_minp_z5.cu outer core)
         phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)
         phylotic_add_cuda_test(test_paged_kv_pool tests/test_paged_kv_pool.cu inner core)
+        phylotic_add_cuda_test(test_track_d_deepselect_v2 tests/test_track_d_deepselect_v2.cu inner core)
     endif()
 
     # =========================================================================

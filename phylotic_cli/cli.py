@@ -467,8 +467,25 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         cmd += ["--max-slots", str(args.max_slots)]
     if getattr(args, "kv_cache_dir", ""):
         cmd += ["--kv-cache-dir", args.kv_cache_dir]
-    if getattr(args, "cold_kv", False):
+    cold_kv_flag = bool(getattr(args, "cold_kv", False))
+    cold_kv_prefetch_flag = bool(getattr(args, "cold_kv_prefetch", False))
+    use_cold_kv = cold_kv_flag or cold_kv_prefetch_flag
+    # When --cold-kv is combined with K4V4/DEFECT presets (1m/2m/24gb), promote to --cold-kv-prefetch (DeepSelect v2)
+    # so phylotic-server does not reject --cold-kv + --k4v4-only-kv / --defect-kv as mutually exclusive.
+    kv_mode = (getattr(args, "kv_mode", "") or "").strip().lower()
+    if cold_kv_flag and not cold_kv_prefetch_flag and (
+        tier in ("1m", "2m", "24gb") or kv_mode in ("k4v4", "defect")
+    ):
+        cold_kv_prefetch_flag = True
+
+    if cold_kv_flag:
         cmd += ["--cold-kv"]
+    if cold_kv_prefetch_flag:
+        cmd += ["--cold-kv-prefetch"]
+    if getattr(args, "cold_kv_blocks", 0):
+        cmd += ["--cold-kv-blocks", str(int(args.cold_kv_blocks))]
+    if getattr(args, "kv_retrieve_stride", 0) and int(args.kv_retrieve_stride) > 1:
+        cmd += ["--kv-retrieve-stride", str(int(args.kv_retrieve_stride))]
     if getattr(args, "vocab_block", False):
         cmd += ["--vocab-block"]
     if getattr(args, "lsa_indexer", False):
@@ -496,7 +513,6 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
         sam_k = getattr(args, "sam_max_k", 0) or spec.sam_max_k
         cmd += ["--sam-max-k", str(sam_k)]
 
-    kv_mode = (getattr(args, "kv_mode", "") or "").strip().lower()
     if kv_mode:
         cmd += ["--kv-mode", kv_mode]
 
@@ -505,15 +521,23 @@ def build_run_command(args: argparse.Namespace, exe: Path) -> tuple[list[str], M
     elif tier == "1m":
         if not kv_mode:
             cmd += ["--nvfp4-kv" if spec.key == "muse-glimmer" else "--k4v4-only-kv"]
-        cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_1m)]
+        default_1m_ctx = 1048576 if (spec.key == "flash-next" and use_cold_kv) else spec.ctx_1m
+        cmd += ["--max-ctx", str(args.max_ctx or default_1m_ctx)]
     elif tier == "2m":
         if not kv_mode:
-            cmd += ["--nvfp4-kv" if spec.key == "muse-glimmer" else "--defect-kv"]
-        cmd += ["--max-ctx", str(args.max_ctx or spec.ctx_2m or spec.ctx_1m)]
+            if spec.key == "muse-glimmer":
+                cmd += ["--nvfp4-kv"]
+            elif use_cold_kv and spec.key in ("flash-next", "mistral5-nano"):
+                cmd += ["--k4v4-only-kv"]
+            else:
+                cmd += ["--defect-kv"]
+        default_2m_ctx = 1048576 if (spec.key == "flash-next" and use_cold_kv) else (spec.ctx_2m or spec.ctx_1m)
+        cmd += ["--max-ctx", str(args.max_ctx or default_2m_ctx)]
     elif tier == "24gb":
         if not kv_mode:
             cmd += ["--k4v4-only-kv"]
-        cmd += ["--prefill-chunk", str(spec.prefill_chunk_24gb), "--max-ctx", str(args.max_ctx or spec.ctx_24gb)]
+        default_24gb_ctx = 262144 if (spec.key == "flash-next" and use_cold_kv) else spec.ctx_24gb
+        cmd += ["--prefill-chunk", str(spec.prefill_chunk_24gb), "--max-ctx", str(args.max_ctx or default_24gb_ctx)]
 
     tok = args.tokenizer or resolved["tokenizer"]
     if tok:
@@ -784,7 +808,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--loop-dir", default="", help="Optional path to LoopAdapter checkpoint directory (required for --loop-depth 2 or 3)")
     p_run.add_argument("--loop-gate", nargs="?", const="dynamic", default="", choices=["off", "dynamic", "auto", "on"], help="Enable dynamic per-token Loop-2 entropy/routing gate (B5; bare flag defaults to dynamic)")
     p_run.add_argument("--kv-mode", choices=["bf16", "k8v8", "k4v4", "defect", "nvfp4"], default="", help="Explicit KV storage mode override")
-    p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV (Qwen4 K8V8)")
+    p_run.add_argument("--cold-kv", action="store_true", help="Enable CUDA-Graphed DeepSelect Cold-KV")
+    p_run.add_argument("--cold-kv-prefetch", action="store_true", help="Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident")
+    p_run.add_argument("--cold-kv-blocks", type=int, default=0, help="GPU Hot-LRU block/micro-page budget per sparse layer for Cold-KV")
+    p_run.add_argument("--kv-retrieve-stride", type=int, default=1, help="StrideKV batch-synchronized sparse retrieval stride (1=every step, 2=skip odd steps)")
     p_run.add_argument("--vocab-block", action="store_true", help="Enable lossless vocab-block-v1 embed_tokens compression")
     p_run.add_argument("--lsa-indexer", action="store_true", help="Enable Ward-sealed LSA QSA indexer")
     p_run.add_argument("--max-slots", type=int, default=0, help="Max concurrent continuous-batching slots (1..64)")
