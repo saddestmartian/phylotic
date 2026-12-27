@@ -75,7 +75,10 @@ public:
 
     bool validate_against_text_hidden(int32_t model_hidden, std::string& err_out) const {
         err_out.clear();
-        if (model_hidden <= 0) return true;
+        if (model_hidden <= 0) {
+            err_out = "invalid active text model_hidden: " + std::to_string(model_hidden);
+            return false;
+        }
         if (cfg_.text_hidden_size <= 0) {
             err_out = "Vision section missing text_hidden_size";
             return false;
@@ -471,7 +474,10 @@ public:
                 return false;
             }
             if (!vr.validate_tensors(err_out)) return false;
-            if (!vr.validate_against_text_hidden(expected_text_hidden_size, err_out)) return false;
+            const int32_t check_hidden = (expected_text_hidden_size > 0)
+                ? expected_text_hidden_size
+                : vr.config().text_hidden_size;
+            if (!vr.validate_against_text_hidden(check_hidden, err_out)) return false;
 
             cfg_ = vr.config();
             const int32_t H_v = cfg_.hidden_size;

@@ -817,10 +817,15 @@ static void run_arch_parity_suite(const char* label, const CpuSyntheticVit& vit,
     const std::string jane_path = (tmp_dir / (std::string("test_vit_") + label + ".jane")).string();
     vit.write_jane(jane_path);
 
-    // Fail-closed text_hidden_size mismatch check
+    // Fail-closed text_hidden_size mismatch check + expected_text_hidden_size <= 0 wildcard acceptance
     std::string err;
     auto bad_enc = create_cuda_vision_encoder(jane_path, vit.H_text + 64, err);
     CHECK_TRUE(bad_enc == nullptr && !err.empty(), std::string(label) + ": must fail closed on H_text mismatch");
+
+    auto auto_enc = create_cuda_vision_encoder(jane_path, 0, err);
+    CHECK_TRUE(auto_enc != nullptr && auto_enc->text_hidden_size() == vit.H_text,
+               std::string(label) + ": create_cuda_vision_encoder(expected_text_hidden_size=0) failed: " + err);
+    auto_enc.reset();
 
     auto enc = create_cuda_vision_encoder(jane_path, vit.H_text, err);
     CHECK_TRUE(enc != nullptr, std::string(label) + ": create_cuda_vision_encoder failed: " + err);
