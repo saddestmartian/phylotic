@@ -9,11 +9,13 @@
 #include "optc/chat_template.hpp"
 #include "optc/container.hpp"
 #include "optc/disk_kv_cache.hpp"
+#include "optc/disk_kv_dma.hpp"
 #include "optc/http_server.hpp"
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/model_shape.hpp"
 #include "optc/paged_kv_pool.hpp"
+#include "optc/radix_prefix_pool.hpp"
 #include "optc/runner_factory.hpp"
 #include "optc/session_sam.hpp"
 #include "optc/tokenizer.hpp"
@@ -39,6 +41,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1129,11 +1133,11 @@ struct DensePrefixSnapshot {
     std::vector<uint16_t> swa_kv_bf16;
     // Optional DFlash-2 draft SWA ring buffers (BF16): empty when !has_drafter_
     std::vector<uint16_t> draft_swa_kv_bf16;
-    // Global NoPE active pages (ONLY allocated for the active KV mode — 0 leaked BF16 bytes in K8V8/K4V4!)
+    // Global NoPE active pages (ONLY allocated for the active KV mode — 0 leaked BF16 bytes in quantized modes!)
     int n_global_pages = 0;
     std::vector<uint16_t> global_kv_bf16; // empty unless kv_mode == DENSE_KV_BF16!
-    std::vector<uint32_t> global_kv_q;    // empty unless kv_mode == K8V8 or K4V4
-    std::vector<float>    global_kv_sc;   // empty unless kv_mode == K8V8 or K4V4
+    std::vector<uint32_t> global_kv_q;    // empty unless kv_mode is K8V8 / K6V4 / K4V4 / NVFP4
+    std::vector<float>    global_kv_sc;   // empty unless kv_mode is K8V8 / K6V4 / K4V4 / NVFP4
     std::vector<float>    last_logits;    // [V] FP32 exact post-softcap logits for last prompt token
     size_t                host_bytes = 0;
 };
@@ -1263,7 +1267,9 @@ public:
         use_spec_while_           = optc_muse_spec_while();
         spec_while_chunk_rounds_  = optc_muse_spec_while_chunk_rounds();
         spec_while_chunk_explicit_= optc_muse_spec_while_chunk_rounds_explicit();
-        max_prefix_snap_bytes_    = optc_muse_prefix_snap_max_bytes();
+        max_prefix_snap_bytes_    = (cfg_.prefix_ram_mb > 0)
+            ? (cfg_.prefix_ram_mb << 20)
+            : optc_muse_prefix_snap_max_bytes();
         max_cow_swa_bytes_        = optc_muse_cow_swa_max_bytes();
         sam_enabled_              = !cfg_.no_sam && optc_muse_sam_enabled();
         sam_max_k_                = cfg_.sam_max_k_explicit
@@ -1324,7 +1330,7 @@ public:
             throw std::runtime_error("DenseHybridRunner supports SWA and GLOBAL_NOPE layers only");
         }
 
-        // Choose Global NoPE KV storage mode (env OPTC_MUSE_KV_MODE=nvfp4|k4v4|k8v8|bf16 overrides CLI defaults; fail-closed)
+        // Choose Global NoPE KV storage mode (env OPTC_MUSE_KV_MODE=nvfp4|k6v4|k4v4|k8v8|bf16 overrides CLI defaults; fail-closed)
         RequestedKvMode chosen_kv = RequestedKvMode::Auto;
         const char* env_kv_raw = std::getenv("OPTC_MUSE_KV_MODE");
         if (env_kv_raw && *env_kv_raw) {
@@ -1332,10 +1338,11 @@ public:
             if (!parse_kv_mode(env_kv_raw, env_mode)) {
                 throw std::invalid_argument(
                     std::string("[DENSE-HYBRID] Invalid OPTC_MUSE_KV_MODE '") + env_kv_raw +
-                    "' (expected auto|bf16|k8v8|nvfp4|k4v4)");
+                    "' (expected auto|bf16|k8v8|nvfp4|k6v4|k4v4)");
             }
             std::string env_kv_err;
-            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, env_mode, env_kv_err)) {
+            if (env_mode != RequestedKvMode::K6v4 &&
+                !validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, env_mode, env_kv_err)) {
                 throw std::invalid_argument("[DENSE-HYBRID] " + env_kv_err);
             }
             chosen_kv = env_mode;
@@ -1343,7 +1350,8 @@ public:
         if (chosen_kv == RequestedKvMode::Auto) {
             const RequestedKvMode req_kv = effective_requested_kv_mode(cfg_);
             std::string kv_err;
-            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, req_kv, kv_err)) {
+            if (req_kv != RequestedKvMode::K6v4 &&
+                !validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, req_kv, kv_err)) {
                 throw std::invalid_argument("[DENSE-HYBRID] " + kv_err);
             }
             chosen_kv = req_kv;
@@ -1351,6 +1359,9 @@ public:
         switch (chosen_kv) {
             case RequestedKvMode::Nvfp4:
                 kv_mode_ = dense_launch::DENSE_KV_NVFP4;
+                break;
+            case RequestedKvMode::K6v4:
+                kv_mode_ = dense_launch::DENSE_KV_K6V4;
                 break;
             case RequestedKvMode::K4v4:
                 kv_mode_ = dense_launch::DENSE_KV_K4V4;
@@ -1548,10 +1559,15 @@ public:
         info_.is_gpu_engine = true;
         info_.gpu_label   = prop_.name;
         info_.kv_label    = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? "NVFP4-g16"
+                          : (kv_mode_ == dense_launch::DENSE_KV_K6V4)  ? "SWA-BF16+Global-K6V4"
                           : (kv_mode_ == dense_launch::DENSE_KV_K4V4)  ? "SWA-BF16+Global-K4V4"
                           : (kv_mode_ == dense_launch::DENSE_KV_K8V8)  ? "SWA-BF16+Global-K8V8"
                                                                        : "SWA-BF16+Global-BF16";
         info_.supported_kv_modes = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
+        if (std::find(info_.supported_kv_modes.begin(), info_.supported_kv_modes.end(), "k6v4") ==
+            info_.supported_kv_modes.end()) {
+            info_.supported_kv_modes.emplace_back("k6v4");
+        }
         if (has_drafter_) {
             info_.drafter_label = use_tree_dflash_
                 ? ("Tree-DFlash2-B" + std::to_string(dflash_tree_verify_size_) +
@@ -1608,6 +1624,7 @@ public:
         stop_background_warmup();
         if (st_aux_) cudaStreamSynchronize(st_aux_);
         if (st_main_) cudaStreamSynchronize(st_main_);
+        disk_kv_dma_ring_.release();
         for (auto& ck : live_swa_ckpts_) ck.release();
         live_swa_ckpts_.clear();
         batch_cow_swa_cache_.clear();
@@ -1698,19 +1715,30 @@ public:
         const double phys_used_mb =
             ((arena_ ? arena_->used_bytes() : 0ULL) + vmm_kv_committed_bytes() + batch_vmm_committed_bytes()) /
             (1024.0 * 1024.0);
-        char buf[512];
+        const RadixPrefixPoolStats pstats = prefix_pool_.stats();
+        const size_t payload_entries = count_prefix_payloads();
+        char buf[768];
         std::snprintf(buf, sizeof(buf),
                       "\"arch\":\"dense_hybrid\",\"kv_mode\":\"%s\",\"vram_used_mb\":%.1f,"
                       "\"vmm_kv_active\":%s,\"vmm_kv_committed_mb\":%.1f,\"vmm_kv_reserved_mb\":%.1f,"
-                      "\"prefix_cache_entries\":%zu,\"disk_kv_hits\":%llu,\"disk_kv_writes\":%llu,"
+                      "\"prefix_cache_entries\":%zu,\"prefix_pool_nodes\":%zu,\"prefix_pool_ram_mb\":%.1f,"
+                      "\"prefix_pool_hits\":%llu,\"prefix_pool_misses\":%llu,"
+                      "\"disk_kv_hits\":%llu,\"disk_kv_writes\":%llu,"
+                      "\"disk_kv_dma_restores\":%llu,\"disk_kv_dma_ring_mb\":%.1f,"
                       "\"bayesian_decisions\":%llu,\"sam_short_rounds\":%llu,\"sam_burst_rounds\":%llu",
                       info_.kv_label.c_str(), phys_used_mb,
                       vmm_kv_any_active() ? "true" : "false",
                       vmm_kv_committed_bytes() / (1024.0 * 1024.0),
                       vmm_kv_reserved_bytes() / (1024.0 * 1024.0),
-                      prefix_cache_.size(),
+                      payload_entries,
+                      pstats.node_count,
+                      pstats.total_ram_bytes / (1024.0 * 1024.0),
+                      static_cast<unsigned long long>(pstats.hits),
+                      static_cast<unsigned long long>(pstats.misses),
                       static_cast<unsigned long long>(disk_kv_hits_),
                       static_cast<unsigned long long>(disk_kv_writes_),
+                      static_cast<unsigned long long>(disk_kv_dma_restores_),
+                      disk_kv_dma_ring_.allocated_bytes() / (1024.0 * 1024.0),
                       static_cast<unsigned long long>(bayesian_decisions_total_),
                       static_cast<unsigned long long>(sam_short_rounds_total_),
                       static_cast<unsigned long long>(sam_burst_rounds_total_));
@@ -1723,14 +1751,14 @@ public:
         sync_swa_ckpt_if_pending();
         size_t flushed = 0;
         std::unordered_set<std::string> flushed_hashes;
-        for (const auto& snap : prefix_cache_) {
-            if (snap.seq_len <= 0 || snap.tokens.empty()) continue;
+        for_each_prefix_payload([&](const DensePrefixSnapshot& snap) {
+            if (snap.seq_len <= 0 || snap.tokens.empty()) return;
             const std::string ph = DiskKvCache::hash_tokens_hex(snap.tokens);
-            if (!flushed_hashes.insert(ph).second) continue;
+            if (!flushed_hashes.insert(ph).second) return;
             if (persist_snapshot_to_disk_locked(snap, ph)) {
                 ++flushed;
             }
-        }
+        });
         // Also flush active live VRAM sequence if it holds exact final logits and wasn't already persisted
         if (!live_tokens_.empty() && live_logits_valid_ &&
             live_logits_pos_ == static_cast<int>(live_tokens_.size()) - 1) {
@@ -1767,11 +1795,12 @@ public:
             if (!deserialize_snapshot(payload, snap)) continue;
             if (static_cast<uint64_t>(snap.seq_len) != tok_cnt) continue;
             disk_persisted_hashes_.insert(meta.prefix_hash_hex);
-            bool dup = false;
-            for (const auto& existing : prefix_cache_) {
-                if (existing.tokens == snap.tokens) { dup = true; break; }
+            const auto existing_m = prefix_pool_.match_longest(
+                std::span<const int32_t>(snap.tokens.data(), snap.tokens.size()));
+            if (existing_m.deepest_with_payload_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
+                existing_m.matched_payload_tokens == snap.tokens.size()) {
+                continue;
             }
-            if (dup) continue;
             if (max_prefix_snap_bytes_ > 0 && snap.host_bytes <= max_prefix_snap_bytes_) {
                 store_snapshot(std::move(snap));
                 ++warmed;
@@ -1787,8 +1816,7 @@ public:
     void clear_caches_and_reset_sampling() override {
         std::lock_guard<std::mutex> lk(mu_);
         sync_swa_ckpt_if_pending();
-        prefix_cache_.clear();
-        prefix_cache_bytes_ = 0;
+        prefix_pool_.clear();
         invalidate_live_vram_state();
         if (session_sam_) session_sam_->reset();
         spec_ctrl_.reset();
@@ -1831,9 +1859,9 @@ public:
         RunnerDiagnostics d;
         d.k8v8_or_k4v4_only = (kv_mode_ != dense_launch::DENSE_KV_BF16);
         size_t bf16_snap_bytes = 0;
-        for (const auto& entry : prefix_cache_) {
+        for_each_prefix_payload([&](const DensePrefixSnapshot& entry) {
             bf16_snap_bytes += entry.global_kv_bf16.capacity() * sizeof(uint16_t);
-        }
+        });
         d.leaked_bf16_snapshot_bytes = bf16_snap_bytes;
         return d;
     }
@@ -3318,31 +3346,24 @@ public:
             }
         }
 
-        // Evaluate Tier 3 (RAM-capped Host Prefix Snapshot cache)
-        int best_snap_idx = -1;
-        int best_snap_lcp = 0;
-        for (int idx = 0; idx < static_cast<int>(prefix_cache_.size()); ++idx) {
-            const auto& e = prefix_cache_[idx];
-            if (e.seq_len <= prompt_n && e.seq_len > best_snap_lcp) {
-                bool match = true;
-                for (int k = 0; k < e.seq_len; ++k) {
-                    if (e.tokens[k] != prompt_ids[k]) { match = false; break; }
-                }
-                if (match) {
-                    best_snap_lcp = e.seq_len;
-                    best_snap_idx = idx;
-                }
-            }
-        }
+        // Evaluate Tier 3 (O(L) Multi-Branch Radix Prefix Pool bounded by cfg_.prefix_ram_mb)
+        const auto radix_match = prefix_pool_.match_longest(
+            std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()));
+        const auto best_snap_node = radix_match.deepest_with_payload_node;
+        const int best_snap_lcp =
+            (best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode)
+                ? static_cast<int>(radix_match.matched_payload_tokens)
+                : 0;
 
-        // Evaluate Tier 4 (Lever #5 Persistent NVMe Disk KV Cache on in-RAM prefix miss)
-        DensePrefixSnapshot disk_snap;
+        // Evaluate Tier 4 (D3a-1 Persistent NVMe Disk KV Cache — metadata-only probe, 0 B pinned RAM on miss!)
+        std::string disk_hit_hash;
+        DiskKvEntryMeta disk_hit_meta;
         int disk_snap_lcp = 0;
         const int best_in_ram_lcp = std::max(tier1_reuse_n, std::max(tier2_reuse_n, best_snap_lcp));
         if (disk_kv_cache_ != nullptr &&
             (best_in_ram_lcp < prompt_n || (!tier1_has_exact_logits && !tier2_has_exact_logits && best_snap_lcp < prompt_n))) {
-            if (lookup_disk_prefix_snapshot_locked(prompt_ids, best_in_ram_lcp, disk_snap)) {
-                disk_snap_lcp = disk_snap.seq_len;
+            if (find_best_disk_kv_entry_locked(prompt_ids, best_in_ram_lcp, disk_hit_hash, disk_hit_meta)) {
+                disk_snap_lcp = static_cast<int>(disk_hit_meta.token_count);
             }
         }
 
@@ -3418,10 +3439,12 @@ public:
             } else {
                 exact_ckpt_hit = true;
             }
-        } else if (!prefer_disk_exact && best_snap_idx >= 0 && best_snap_lcp >= disk_snap_lcp) {
-            // Tier 3: RAM-capped Host Prefix Snapshot restore
-            restore_snapshot(prefix_cache_[best_snap_idx]);
-            cache_n = prefix_cache_[best_snap_idx].seq_len;
+        } else if (!prefer_disk_exact && best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
+                   best_snap_lcp >= disk_snap_lcp) {
+            // Tier 3: O(L) Multi-Branch Radix Prefix Pool restore
+            const DensePrefixSnapshot* snap_ptr = prefix_pool_.get_payload(best_snap_node);
+            restore_snapshot(*snap_ptr);
+            cache_n = snap_ptr->seq_len;
             invalidate_all_swa_ckpts();
             live_tokens_.assign(prompt_ids.begin(), prompt_ids.begin() + cache_n);
             live_swa_max_written_ = cache_n;
@@ -3440,10 +3463,10 @@ public:
                         : std::max(live_draft_max_written_, prompt_n);
                 }
             }
-        } else if (disk_snap_lcp > 0) {
-            // Tier 4: Persistent NVMe Disk KV Cache hit -> restore into VMM/VRAM!
-            restore_snapshot(disk_snap);
-            cache_n = disk_snap.seq_len;
+        } else if (disk_snap_lcp > 0 &&
+                   restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)) {
+            // Tier 4: D3a-1 Async IOCP/DMA Direct NVMe -> GPU Restore (PHYLKV02 / PHYLKV01)
+            cache_n = disk_snap_lcp;
             ++disk_kv_hits_;
             exact_disk_hit = (cache_n == prompt_n);
             invalidate_all_swa_ckpts();
@@ -3463,9 +3486,6 @@ public:
                         ? (prompt_n + draft_extra_headroom)
                         : std::max(live_draft_max_written_, prompt_n);
                 }
-            }
-            if (should_store_full_host_snapshot(disk_snap.seq_len)) {
-                store_snapshot(std::move(disk_snap));
             }
         } else {
             // Cold prefill from position 0
@@ -3489,10 +3509,11 @@ public:
             begin_async_live_swa_ckpt_capture(prompt_n, /*capture_logits=*/true, /*has_draft_ctx=*/true);
         }
 
-        // Only push small prompts into full RAM-capped host `prefix_cache_` (never stalls 4K..1M prefill or OOMs 1M!).
+        // Only push small prompts into full RAM-capped host `prefix_pool_` (never stalls 4K..1M prefill or OOMs 1M!).
         // Persistent NVMe Disk KV write-through is STRICTLY deferred until AFTER `t_dec1` / client streaming
         // (0 ms TTFT stall!) and skipped when `(prompt_n - cache_n) < disk_kv_min_tokens_`!
-        const bool want_ram_snap  = (best_snap_idx < 0 || cache_n < prompt_n) && should_store_full_host_snapshot(prompt_n);
+        const bool want_ram_snap  = (best_snap_node == RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode || cache_n < prompt_n) &&
+                                    should_store_full_host_snapshot(prompt_n);
         const bool want_disk_snap = (disk_kv_cache_ != nullptr) && (prompt_n >= disk_kv_min_tokens_) &&
                                     (!exact_disk_hit) && ((prompt_n - cache_n) >= disk_kv_min_tokens_);
         if (want_ram_snap) {
@@ -4509,11 +4530,13 @@ public:
             const std::string ph = DiskKvCache::hash_tokens_hex(prompt_ids);
             if (disk_persisted_hashes_.find(ph) == disk_persisted_hashes_.end()) {
                 bool persisted = false;
-                for (auto it = prefix_cache_.rbegin(); it != prefix_cache_.rend(); ++it) {
-                    if (it->seq_len == prompt_n && it->tokens == prompt_ids) {
-                        (void)persist_snapshot_to_disk_locked(*it, ph);
+                const auto dm = prefix_pool_.match_longest(
+                    std::span<const int32_t>(prompt_ids.data(), prompt_ids.size()));
+                if (dm.deepest_with_payload_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
+                    dm.matched_payload_tokens == static_cast<size_t>(prompt_n)) {
+                    if (const auto* sp_snap = prefix_pool_.get_payload(dm.deepest_with_payload_node)) {
+                        (void)persist_snapshot_to_disk_locked(*sp_snap, ph);
                         persisted = true;
-                        break;
                     }
                 }
                 if (!persisted) {
@@ -5650,23 +5673,27 @@ public:
     }
 
 private:
+    size_t global_kv_u32_per_blk() const noexcept {
+        switch (kv_mode_) {
+            case dense_launch::DENSE_KV_K8V8: return 256ULL;
+            case dense_launch::DENSE_KV_K6V4: return 160ULL;
+            default:                          return 128ULL; // K4V4, NVFP4
+        }
+    }
+
+    size_t global_kv_sc_per_blk() const noexcept {
+        return (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+    }
+
     size_t compute_global_kv_bytes_per_page() const noexcept {
         if (n_global_ <= 0) return 0;
         const size_t hkv = static_cast<size_t>(shape_.qsa_kv_heads);
         size_t per_layer = 0;
         if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
             per_layer = 2ULL * hkv * 512ULL * dense_launch::kDenseAttnHeadDim * sizeof(__nv_bfloat16);
-        } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
-            const size_t q_bytes  = hkv * 128ULL * 256ULL * sizeof(uint32_t); // 1024 B/blk
-            const size_t sc_bytes = hkv * 128ULL * 8ULL * sizeof(float);
-            per_layer = ((q_bytes + 255ULL) & ~255ULL) + ((sc_bytes + 255ULL) & ~255ULL);
-        } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
-            const size_t q_bytes  = hkv * 128ULL * 128ULL * sizeof(uint32_t); // 512 B/blk (64 B/head K + 64 B/head V)
-            const size_t sc_bytes = hkv * 128ULL * 16ULL * sizeof(float);     // 64 B/blk (8 B/head K_sc + 8 B/head V_sc)
-            per_layer = ((q_bytes + 255ULL) & ~255ULL) + ((sc_bytes + 255ULL) & ~255ULL);
         } else {
-            const size_t q_bytes  = hkv * 128ULL * 128ULL * sizeof(uint32_t); // 512 B/blk
-            const size_t sc_bytes = hkv * 128ULL * 8ULL * sizeof(float);
+            const size_t q_bytes  = hkv * 128ULL * global_kv_u32_per_blk() * sizeof(uint32_t);
+            const size_t sc_bytes = hkv * 128ULL * global_kv_sc_per_blk() * sizeof(float);
             per_layer = ((q_bytes + 255ULL) & ~255ULL) + ((sc_bytes + 255ULL) & ~255ULL);
         }
         return static_cast<size_t>(n_global_) * ((per_layer + 255ULL) & ~255ULL);
@@ -6093,15 +6120,9 @@ private:
         if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
             vmm_page_bytes_a_ = Hkv * 512ULL * D * sizeof(__nv_bfloat16);
             vmm_page_bytes_b_ = Hkv * 512ULL * D * sizeof(__nv_bfloat16);
-        } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
-            vmm_page_bytes_a_ = Hkv * 128ULL * 256ULL * sizeof(uint32_t);
-            vmm_page_bytes_b_ = Hkv * 128ULL * 8ULL * sizeof(float);
-        } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
-            vmm_page_bytes_a_ = Hkv * 128ULL * 128ULL * sizeof(uint32_t);
-            vmm_page_bytes_b_ = Hkv * 128ULL * 16ULL * sizeof(float);
         } else {
-            vmm_page_bytes_a_ = Hkv * 128ULL * 128ULL * sizeof(uint32_t);
-            vmm_page_bytes_b_ = Hkv * 128ULL * 8ULL * sizeof(float);
+            vmm_page_bytes_a_ = Hkv * 128ULL * global_kv_u32_per_blk() * sizeof(uint32_t);
+            vmm_page_bytes_b_ = Hkv * 128ULL * global_kv_sc_per_blk() * sizeof(float);
         }
         vmm_committed_pages_ = 0;
 
@@ -6134,15 +6155,9 @@ private:
                 if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
                     d_glob_k_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
                     d_glob_v_bf16_[g] = arena_->alloc_typed<__nv_bfloat16>(P * Hkv * 512ULL * D);
-                } else if (kv_mode_ == dense_launch::DENSE_KV_K8V8) {
-                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 256ULL);
-                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
-                } else if (kv_mode_ == dense_launch::DENSE_KV_NVFP4) {
-                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
-                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 16ULL);
                 } else {
-                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * 128ULL);
-                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * 8ULL);
+                    d_glob_kv_q_[g]  = arena_->alloc_typed<uint32_t>(P * Hkv * 128ULL * global_kv_u32_per_blk());
+                    d_glob_kv_sc_[g] = arena_->alloc_typed<float>(P * Hkv * 128ULL * global_kv_sc_per_blk());
                 }
             }
         }
@@ -8617,6 +8632,7 @@ private:
     std::string disk_kv_mode_str() const {
         switch (kv_mode_) {
             case dense_launch::DENSE_KV_NVFP4: return "NVFP4-g16";
+            case dense_launch::DENSE_KV_K6V4:  return "K6V4";
             case dense_launch::DENSE_KV_K4V4:  return "K4V4";
             case dense_launch::DENSE_KV_K8V8:  return "K8V8";
             case dense_launch::DENSE_KV_BF16:  return "BF16";
@@ -8701,16 +8717,13 @@ private:
         return true;
     }
 
-    bool deserialize_snapshot(const std::vector<uint8_t>& buf, DensePrefixSnapshot& out) const {
-        out = DensePrefixSnapshot{};
-        if (buf.size() < sizeof(DiskSnapPayloadHeader)) return false;
-        DiskSnapPayloadHeader hdr{};
-        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+    bool validate_disk_snap_header(const DiskSnapPayloadHeader& hdr, int expected_seq_len) const noexcept {
         if (hdr.magic != kDiskSnapMagic || hdr.version != kDiskSnapVersion) return false;
         if (hdr.kv_mode != static_cast<int32_t>(kv_mode_)) return false;
         if (hdr.n_swa != n_swa_ || hdr.n_global != n_global_ ||
             hdr.swa_ring_cap != swa_ring_cap_ || hdr.vocab_size != shape_.vocab_size) return false;
         if (hdr.seq_len <= 0 || hdr.seq_len > max_ctx_) return false;
+        if (expected_seq_len > 0 && hdr.seq_len != expected_seq_len) return false;
         if (hdr.tokens_count != static_cast<uint64_t>(hdr.seq_len)) return false;
 
         const int expect_pages = (hdr.seq_len + 511) / 512;
@@ -8737,8 +8750,8 @@ private:
                 expect_gbf16 = static_cast<uint64_t>(n_global_) * 2ULL *
                                static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 512ULL * D;
             } else {
-                const uint64_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
-                const uint64_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                const uint64_t u32_per_blk = global_kv_u32_per_blk();
+                const uint64_t sc_per_blk  = global_kv_sc_per_blk();
                 expect_gq  = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 128ULL * u32_per_blk;
                 expect_gsc = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(hdr.n_global_pages) * Hkv * 128ULL * sc_per_blk;
             }
@@ -8747,6 +8760,45 @@ private:
             return false;
         }
         if (hdr.logits_f32_count != static_cast<uint64_t>(shape_.vocab_size)) return false;
+        return true;
+    }
+
+    uint64_t expected_disk_payload_bytes(int seq_len) const noexcept {
+        if (seq_len <= 0 || seq_len > max_ctx_) return 0ULL;
+        const int n_pages = (seq_len + 511) / 512;
+        if (n_pages > num_global_pages_) return 0ULL;
+        const uint64_t expect_swa = static_cast<uint64_t>(n_swa_) * 2ULL * swa_ring_elems_;
+        const uint64_t expect_dswa = has_drafter_
+            ? (static_cast<uint64_t>(dflash2_cfg_.n_layers) * 2ULL * draft_swa_ring_elems_)
+            : 0ULL;
+        const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
+        const size_t D   = dense_launch::kDenseAttnHeadDim;
+        uint64_t expect_gbf16 = 0, expect_gq = 0, expect_gsc = 0;
+        if (n_global_ > 0 && n_pages > 0) {
+            if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                expect_gbf16 = static_cast<uint64_t>(n_global_) * 2ULL *
+                               static_cast<uint64_t>(n_pages) * Hkv * 512ULL * D;
+            } else {
+                expect_gq  = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(n_pages) * Hkv * 128ULL * global_kv_u32_per_blk();
+                expect_gsc = static_cast<uint64_t>(n_global_) * static_cast<uint64_t>(n_pages) * Hkv * 128ULL * global_kv_sc_per_blk();
+            }
+        }
+        return static_cast<uint64_t>(sizeof(DiskSnapPayloadHeader)) +
+               static_cast<uint64_t>(seq_len)          * sizeof(int32_t) +
+               expect_swa                              * sizeof(uint16_t) +
+               expect_dswa                             * sizeof(uint16_t) +
+               expect_gbf16                            * sizeof(uint16_t) +
+               expect_gq                               * sizeof(uint32_t) +
+               expect_gsc                              * sizeof(float) +
+               static_cast<uint64_t>(shape_.vocab_size) * sizeof(float);
+    }
+
+    bool deserialize_snapshot(const std::vector<uint8_t>& buf, DensePrefixSnapshot& out) const {
+        out = DensePrefixSnapshot{};
+        if (buf.size() < sizeof(DiskSnapPayloadHeader)) return false;
+        DiskSnapPayloadHeader hdr{};
+        std::memcpy(&hdr, buf.data(), sizeof(hdr));
+        if (!validate_disk_snap_header(hdr, /*expected_seq_len=*/0)) return false;
 
         const uint64_t expect_bytes =
             static_cast<uint64_t>(sizeof(hdr)) +
@@ -8784,7 +8836,8 @@ private:
         if (!disk_kv_cache_ || snap.seq_len <= 0) return false;
         std::vector<uint8_t> payload;
         if (!serialize_snapshot(snap, payload)) return false;
-        const DiskKvStatus st = disk_kv_cache_->put(
+        // D3a-1: Always persist as PHYLKV02 (4 KiB-aligned payload + parallel SHA-NI Merkle leaf table)
+        const DiskKvStatus st = disk_kv_cache_->put_parallel_hash(
             disk_kv_model_fp_, prefix_hash_hex, disk_kv_mode_str(),
             static_cast<uint64_t>(snap.seq_len), payload.data(), payload.size());
         if (st == DiskKvStatus::kOk) {
@@ -8795,60 +8848,163 @@ private:
         return false;
     }
 
-    bool lookup_disk_prefix_snapshot_locked(
+    // D3a-1 Lightweight Metadata-Only Probe (0 payload bytes read, 0 B pinned RAM on miss!)
+    bool find_best_disk_kv_entry_locked(
         const std::vector<int32_t>& prompt_ids,
         int min_beat_lcp,
-        DensePrefixSnapshot& out_snap
-    ) {
+        std::string& out_hash,
+        DiskKvEntryMeta& out_meta
+    ) const {
+        out_hash.clear();
+        out_meta = DiskKvEntryMeta{};
         if (!disk_kv_cache_ || prompt_ids.empty()) return false;
         const std::string mode_s = disk_kv_mode_str();
         const int prompt_n = static_cast<int>(prompt_ids.size());
 
-        // 1. Fast O(1) exact prompt lookup
+        // 1. Fast O(1) exact prompt header-only check
         const std::string exact_hash = DiskKvCache::hash_tokens_hex(prompt_ids);
         {
-            std::vector<uint8_t> payload;
-            uint64_t tok_cnt = 0;
-            if (disk_kv_cache_->get(disk_kv_model_fp_, exact_hash, mode_s, payload, &tok_cnt) == DiskKvStatus::kOk &&
-                tok_cnt == static_cast<uint64_t>(prompt_n)) {
-                DensePrefixSnapshot cand;
-                if (deserialize_snapshot(payload, cand) && cand.tokens == prompt_ids) {
-                    disk_persisted_hashes_.insert(exact_hash);
-                    out_snap = std::move(cand);
-                    return true;
-                }
+            DiskKvEntryMeta exact_meta;
+            const auto ep = disk_kv_cache_->entry_path(disk_kv_model_fp_, exact_hash);
+            if (disk_kv_cache_->read_entry_meta(ep, exact_meta) &&
+                exact_meta.model_fingerprint == disk_kv_model_fp_ &&
+                exact_meta.kv_mode == mode_s &&
+                exact_meta.token_count == static_cast<uint64_t>(prompt_n) &&
+                exact_meta.payload_bytes == expected_disk_payload_bytes(prompt_n)) {
+                out_hash = exact_hash;
+                out_meta = std::move(exact_meta);
+                return true;
             }
         }
 
-        // 2. Prefix lookup via lightweight 96-byte header scan (finds longest cached prefix > min_beat_lcp!)
+        // 2. Prefix lookup via lightweight header scan (finds longest cached prefix > min_beat_lcp!)
         const auto entries = disk_kv_cache_->list_entries(disk_kv_model_fp_);
-        std::string best_hash;
         int best_len = min_beat_lcp;
         for (const auto& meta : entries) {
             if (meta.kv_mode != mode_s) continue;
             if (meta.token_count <= static_cast<uint64_t>(best_len) ||
                 meta.token_count >= static_cast<uint64_t>(prompt_n)) continue;
+            const int tok_n = static_cast<int>(meta.token_count);
+            if (meta.payload_bytes != expected_disk_payload_bytes(tok_n)) continue;
             const std::string p_hash = DiskKvCache::hash_tokens_hex(
-                prompt_ids.data(), static_cast<size_t>(meta.token_count));
+                prompt_ids.data(), static_cast<size_t>(tok_n));
             if (p_hash == meta.prefix_hash_hex) {
-                best_len  = static_cast<int>(meta.token_count);
-                best_hash = meta.prefix_hash_hex;
+                best_len = tok_n;
+                out_hash = meta.prefix_hash_hex;
+                out_meta = meta;
             }
         }
-        if (best_hash.empty()) return false;
+        return !out_hash.empty();
+    }
 
-        std::vector<uint8_t> payload;
-        uint64_t tok_cnt = 0;
-        if (disk_kv_cache_->get(disk_kv_model_fp_, best_hash, mode_s, payload, &tok_cnt) != DiskKvStatus::kOk) {
+    // D3a-1 Direct Async IOCP/DMA NVMe -> GPU Span Restore (supports BOTH PHYLKV02 and PHYLKV01!)
+    // Lazily allocates `disk_kv_dma_ring_` ONLY on actual cache hit (0 B idle pinned RAM when unused).
+    // Preserves atomicity: on ANY corruption or header/token mismatch, cleanly resets KV state!
+    bool restore_disk_kv_via_dma_locked(
+        const std::string& prefix_hash_hex,
+        const DiskKvEntryMeta& meta,
+        const std::vector<int32_t>& prompt_ids
+    ) {
+        if (!disk_kv_cache_ || prefix_hash_hex.empty()) return false;
+        const int seq_len = static_cast<int>(meta.token_count);
+        if (seq_len <= 0 || seq_len > static_cast<int>(prompt_ids.size()) || seq_len > max_ctx_) return false;
+        const uint64_t expect_bytes = expected_disk_payload_bytes(seq_len);
+        if (expect_bytes == 0ULL || meta.payload_bytes != expect_bytes) return false;
+
+        sync_swa_ckpt_if_pending();
+        invalidate_live_vram_state();
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        const int n_pages = (seq_len + 511) / 512;
+        ensure_global_kv_pages_committed(n_pages);
+
+        DiskSnapPayloadHeader hdr_out{};
+        std::vector<int32_t> tokens_out(static_cast<size_t>(seq_len), 0);
+
+        std::vector<DiskKvDeviceSpan> spans;
+        spans.reserve(
+            2 + static_cast<size_t>(n_swa_) * 2 +
+            (has_drafter_ ? static_cast<size_t>(dflash2_cfg_.n_layers) * 2 : 0) +
+            static_cast<size_t>(n_global_) * 2 + 1);
+
+        size_t off = 0;
+        auto push_span = [&](void* dst, size_t nbytes, cudaMemcpyKind kind) {
+            if (nbytes > 0) {
+                spans.push_back(DiskKvDeviceSpan{dst, off, nbytes, kind});
+                off += nbytes;
+            }
+        };
+
+        // 1. Payload header + token IDs (HostToHost for exact post-DMA verification)
+        push_span(&hdr_out, sizeof(hdr_out), cudaMemcpyHostToHost);
+        push_span(tokens_out.data(), tokens_out.size() * sizeof(int32_t), cudaMemcpyHostToHost);
+
+        // 2. Target SWA ring buffers (BF16) -> GPU
+        const size_t swa_layer_bytes = swa_ring_elems_ * sizeof(uint16_t);
+        for (int s = 0; s < n_swa_; ++s) {
+            push_span(d_swa_k_[s], swa_layer_bytes, cudaMemcpyHostToDevice);
+            push_span(d_swa_v_[s], swa_layer_bytes, cudaMemcpyHostToDevice);
+        }
+
+        // 3. Optional DFlash-2 draft SWA ring buffers (BF16) -> GPU
+        if (has_drafter_) {
+            const size_t dswa_layer_bytes = draft_swa_ring_elems_ * sizeof(uint16_t);
+            for (int l = 0; l < dflash2_cfg_.n_layers; ++l) {
+                push_span(d_draft_swa_k_[l], dswa_layer_bytes, cudaMemcpyHostToDevice);
+                push_span(d_draft_swa_v_[l], dswa_layer_bytes, cudaMemcpyHostToDevice);
+            }
+        }
+
+        // 4. Global NoPE active pages -> GPU (exact byte layout matching `serialize_snapshot`!)
+        const size_t Hkv = static_cast<size_t>(shape_.qsa_kv_heads);
+        const size_t D   = dense_launch::kDenseAttnHeadDim;
+        if (n_global_ > 0 && n_pages > 0) {
+            if (kv_mode_ == dense_launch::DENSE_KV_BF16) {
+                const size_t per_l_bytes = static_cast<size_t>(n_pages) * Hkv * 512ULL * D * sizeof(uint16_t);
+                for (int g = 0; g < n_global_; ++g) {
+                    push_span(d_glob_k_bf16_[g], per_l_bytes, cudaMemcpyHostToDevice);
+                    push_span(d_glob_v_bf16_[g], per_l_bytes, cudaMemcpyHostToDevice);
+                }
+            } else {
+                const size_t q_per_l_bytes  = static_cast<size_t>(n_pages) * Hkv * 128ULL * global_kv_u32_per_blk() * sizeof(uint32_t);
+                const size_t sc_per_l_bytes = static_cast<size_t>(n_pages) * Hkv * 128ULL * global_kv_sc_per_blk() * sizeof(float);
+                for (int g = 0; g < n_global_; ++g) {
+                    push_span(d_glob_kv_q_[g], q_per_l_bytes, cudaMemcpyHostToDevice);
+                }
+                for (int g = 0; g < n_global_; ++g) {
+                    push_span(d_glob_kv_sc_[g], sc_per_l_bytes, cudaMemcpyHostToDevice);
+                }
+            }
+        }
+
+        // 5. Exact last prompt logits -> GPU
+        push_span(d_logits_, static_cast<size_t>(shape_.vocab_size) * sizeof(float), cudaMemcpyHostToDevice);
+
+        if (static_cast<uint64_t>(off) != expect_bytes) {
             return false;
         }
-        DensePrefixSnapshot cand;
-        if (!deserialize_snapshot(payload, cand) || cand.seq_len != best_len) return false;
-        for (int k = 0; k < cand.seq_len; ++k) {
-            if (cand.tokens[k] != prompt_ids[k]) return false;
+
+        DiskKvEntryMeta restored_meta;
+        DiskKvDmaRestoreOptions dma_opts;
+        dma_opts.queue_depth  = 4;
+        dma_opts.hash_threads = 4;
+        dma_opts.sync_stream  = true;
+        DiskKvDmaStats dma_stats;
+        const DiskKvStatus st = disk_kv_dma_ring_.restore_spans_async(
+            *disk_kv_cache_, disk_kv_model_fp_, prefix_hash_hex, disk_kv_mode_str(),
+            spans, st_main_, &restored_meta, dma_opts, &dma_stats);
+
+        const bool hdr_ok = (st == DiskKvStatus::kOk) &&
+                            validate_disk_snap_header(hdr_out, seq_len) &&
+                            std::equal(tokens_out.begin(), tokens_out.end(), prompt_ids.begin());
+        if (!hdr_ok) {
+            invalidate_live_vram_state();
+            reset_kv_only();
+            return false;
         }
-        disk_persisted_hashes_.insert(best_hash);
-        out_snap = std::move(cand);
+
+        disk_persisted_hashes_.insert(prefix_hash_hex);
+        ++disk_kv_dma_restores_;
         return true;
     }
 
@@ -8893,8 +9049,8 @@ private:
                                        d_glob_v_bf16_[g], per_l * sizeof(uint16_t), cudaMemcpyDeviceToHost));
                 }
             } else {
-                const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
-                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                const size_t u32_per_blk = global_kv_u32_per_blk();
+                const size_t sc_per_blk  = global_kv_sc_per_blk();
                 const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
                 const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
                 snap.global_kv_q.resize(static_cast<size_t>(n_global_) * q_per_l);
@@ -8979,8 +9135,8 @@ private:
                                        d_glob_v_bf16_[g], per_l * sizeof(uint16_t), cudaMemcpyDeviceToHost));
                 }
             } else {
-                const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
-                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                const size_t u32_per_blk = global_kv_u32_per_blk();
+                const size_t sc_per_blk  = global_kv_sc_per_blk();
                 const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
                 const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
                 snap.global_kv_q.resize(static_cast<size_t>(n_global_) * q_per_l);
@@ -9210,8 +9366,8 @@ private:
                                             per_l * sizeof(uint16_t), cudaMemcpyHostToDevice, st_main_));
                 }
             } else {
-                const size_t u32_per_blk = (kv_mode_ == dense_launch::DENSE_KV_K8V8) ? 256ULL : 128ULL;
-                const size_t sc_per_blk  = (kv_mode_ == dense_launch::DENSE_KV_NVFP4) ? 16ULL : 8ULL;
+                const size_t u32_per_blk = global_kv_u32_per_blk();
+                const size_t sc_per_blk  = global_kv_sc_per_blk();
                 const size_t q_per_l  = static_cast<size_t>(n_pages) * Hkv * 128ULL * u32_per_blk;
                 const size_t sc_per_l = static_cast<size_t>(n_pages) * Hkv * 128ULL * sc_per_blk;
                 for (int g = 0; g < n_global_; ++g) {
@@ -9229,19 +9385,48 @@ private:
         }
     }
 
+    template <typename Fn>
+    void for_each_prefix_payload(Fn&& fn) const {
+        const auto cap = static_cast<RadixPrefixPool<DensePrefixSnapshot>::NodeId>(prefix_pool_.arena_capacity());
+        for (RadixPrefixPool<DensePrefixSnapshot>::NodeId id = 1; id < cap; ++id) {
+            if (const auto* p = prefix_pool_.get_payload(id)) {
+                fn(*p);
+            }
+        }
+    }
+
+    size_t count_prefix_payloads() const noexcept {
+        size_t n = 0;
+        for_each_prefix_payload([&](const DensePrefixSnapshot&) { ++n; });
+        return n;
+    }
+
     void store_snapshot(DensePrefixSnapshot&& snap) {
-        static constexpr size_t kMaxPrefixSnapshots = 4;
-        if (max_prefix_snap_bytes_ == 0 || snap.host_bytes > max_prefix_snap_bytes_) {
+        if (max_prefix_snap_bytes_ == 0 || snap.seq_len <= 0 || snap.tokens.empty() ||
+            snap.host_bytes > max_prefix_snap_bytes_) {
             return;
         }
-        while (!prefix_cache_.empty() &&
-               (prefix_cache_.size() >= kMaxPrefixSnapshots ||
-                (prefix_cache_bytes_ + snap.host_bytes) > max_prefix_snap_bytes_)) {
-            prefix_cache_bytes_ -= std::min(prefix_cache_bytes_, prefix_cache_.front().host_bytes);
-            prefix_cache_.pop_front();
+        const size_t ram_bytes = snap.host_bytes;
+        std::vector<int32_t> key_tokens = snap.tokens;
+        std::string disk_hash;
+        if (disk_kv_cache_) {
+            disk_hash = DiskKvCache::hash_tokens_hex(key_tokens);
         }
-        prefix_cache_bytes_ += snap.host_bytes;
-        prefix_cache_.push_back(std::move(snap));
+        const auto nid = prefix_pool_.insert(
+            std::span<const int32_t>(key_tokens.data(), key_tokens.size()),
+            std::optional<DensePrefixSnapshot>(std::move(snap)),
+            ram_bytes,
+            /*vram_bytes=*/0ULL,
+            /*kv_page_id=*/-1,
+            std::move(disk_hash));
+        if (nid != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode) {
+            prefix_pool_.pin(nid);
+            prefix_pool_.evict_to_budget(max_prefix_snap_bytes_, /*max_vram_bytes=*/0ULL);
+            prefix_pool_.unpin(nid);
+            if (prefix_pool_.total_ram_bytes() > max_prefix_snap_bytes_) {
+                prefix_pool_.evict_to_budget(max_prefix_snap_bytes_, /*max_vram_bytes=*/0ULL);
+            }
+        }
     }
 
     // =========================================================================
@@ -9946,7 +10131,8 @@ private:
         }
 
         // 4. Populate `BatchCapabilities`
-        const bool batch_enabled                 = (batch_max_slots_configured_ >= 2);
+        const bool batch_enabled                 = (batch_max_slots_configured_ >= 2) &&
+                                                   (kv_mode_ != dense_launch::DENSE_KV_K6V4);
         batch_caps_.supports_continuous_batching = batch_enabled;
         batch_caps_.supports_solo_promotion      = batch_enabled;
         batch_caps_.supports_batch_logprobs      = batch_enabled;
@@ -11462,16 +11648,17 @@ private:
     bool                            live_logits_valid_      = false;
     int                             live_logits_pos_        = -1;
     std::vector<LiveSwaCheckpoint>  live_swa_ckpts_;
-    size_t                          max_prefix_snap_bytes_  = 256ULL << 20;
-    size_t                          prefix_cache_bytes_     = 0;
-    std::deque<DensePrefixSnapshot> prefix_cache_;
+    size_t                                 max_prefix_snap_bytes_     = 256ULL << 20;
+    RadixPrefixPool<DensePrefixSnapshot>   prefix_pool_{1};
 
-    // Lever #5 Persistent NVMe Disk KV Cache + Lever #3 Bayesian Speculation Telemetry
-    std::unique_ptr<DiskKvCache>    disk_kv_cache_;
-    std::string                     disk_kv_model_fp_;
-    int                             disk_kv_min_tokens_        = 512;
-    uint64_t                        disk_kv_hits_              = 0;
-    uint64_t                        disk_kv_writes_            = 0;
+    // D3a-1 Persistent NVMe Disk KV Cache + Lazy Async DMA Ring (0 B idle!) + Bayesian Telemetry
+    std::unique_ptr<DiskKvCache>           disk_kv_cache_;
+    DiskKvDmaStagingRing                   disk_kv_dma_ring_;
+    std::string                            disk_kv_model_fp_;
+    int                                    disk_kv_min_tokens_        = 512;
+    uint64_t                               disk_kv_hits_              = 0;
+    uint64_t                               disk_kv_writes_            = 0;
+    uint64_t                               disk_kv_dma_restores_      = 0;
     std::unordered_set<std::string> disk_persisted_hashes_;
     BayesianSpecController          spec_ctrl_;
     uint64_t                        bayesian_decisions_total_  = 0;
