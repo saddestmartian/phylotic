@@ -195,7 +195,8 @@ void fn_tree_spec_while_epilogue_kernel(
             d_ple_io_split_root->root_hist_prev1 = d_ple_hist->prev1;
             d_ple_io_split_root->root_hist_prev2 = d_ple_hist->prev2;
             __threadfence_system();
-            d_ple_io_split_root->root_req_seq    = next_rseq;
+            uint32_t* rseq_raw = const_cast<uint32_t*>(&d_ple_io_split_root->root_req_seq);
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(rseq_raw), "r"(next_rseq) : "memory");
         }
         const unsigned int keep = stop ? 0u : 1u;
         cudaGraphSetConditional(while_handle, keep);

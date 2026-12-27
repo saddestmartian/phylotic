@@ -3844,6 +3844,394 @@ static void run_suite7_2seg_cuda_graph_determinism() {
           pool.stats().active_pages, slab.stats().active_slots);
 }
 
+static __global__ void f3_ple_verify_pattern_kernel(
+    const uint16_t* __restrict__ d_ple_raw_u16,
+    const optc::fn_launch::PleHistDevice* d_ple_hist,
+    const uint32_t* d_direct_seq,
+    int T,
+    int32_t* d_err_cnt
+) {
+    const uint32_t seq = (d_direct_seq != nullptr) ? *d_direct_seq : d_ple_hist->req_seq;
+    const int n = T * 16 * 31;
+    for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < n;
+         i += static_cast<int>(gridDim.x * blockDim.x)) {
+        const uint16_t exp = static_cast<uint16_t>(((seq * 2654435761u) ^ static_cast<uint32_t>(i * 40503u + 17u)) & 0xFFFFu);
+        if (d_ple_raw_u16[i] != exp) {
+            atomicAdd(d_err_cnt, 1);
+        }
+    }
+}
+
+static __global__ void f3_ple_dummy_step_tok_kernel(
+    const optc::fn_launch::WhileControlDevice* d_ctrl,
+    int32_t* d_out_tok
+) {
+    if (threadIdx.x == 0) {
+        d_out_tok[0] = static_cast<int32_t>(100u + d_ctrl->steps_executed);
+    }
+}
+
+// ============================================================================
+// Suite 8 (Wave F3-0 Iter 2): System-Coherent `ple_wait_copy` Fast `uint4`
+//   + Concurrent Host-GPU Repeated Prefill/SAM -> Multi-Chunk WHILE Handoff Stress!
+// ============================================================================
+void run_suite8_f3_ple_wait_copy_fast() {
+    std::printf("\n--- Suite 8 (Wave F3-0): ple_wait_copy fast uint4 + repeated prefill/SAM/WHILE coherence ---\n");
+    namespace fl = optc::fn_launch;
+    fl::PleServiceMappedIO* h_io = nullptr;
+    fl::PleServiceMappedIO* d_io = nullptr;
+    fl::WhileMappedIO* h_wio = nullptr;
+    fl::WhileMappedIO* d_wio = nullptr;
+    fl::PleHistDevice* d_hist = nullptr;
+    fl::WhileControlDevice* d_wctrl = nullptr;
+    fl::SampleParamsDevice* d_sp = nullptr;
+    int32_t* d_tok_in = nullptr;
+    int32_t* d_out_tok = nullptr;
+    int32_t* d_pos_ids = nullptr;
+    int32_t* d_counts = nullptr;
+    uint32_t* d_direct_seq = nullptr;
+    int32_t* d_err_cnt = nullptr;
+    uint16_t* d_dst_slow = nullptr;
+    uint16_t* d_dst_fast = nullptr;
+
+    CHECK_CUDA(cudaHostAlloc(&h_io, sizeof(fl::PleServiceMappedIO), cudaHostAllocMapped));
+    CHECK_CUDA(cudaHostAlloc(&h_wio, sizeof(fl::WhileMappedIO), cudaHostAllocMapped));
+    std::memset(h_io, 0, sizeof(fl::PleServiceMappedIO));
+    std::memset(h_wio, 0, sizeof(fl::WhileMappedIO));
+    CHECK_CUDA(cudaHostGetDevicePointer(&d_io, h_io, 0));
+    CHECK_CUDA(cudaHostGetDevicePointer(&d_wio, h_wio, 0));
+    CHECK_CUDA(cudaMalloc(&d_hist, sizeof(fl::PleHistDevice)));
+    CHECK_CUDA(cudaMalloc(&d_wctrl, sizeof(fl::WhileControlDevice)));
+    CHECK_CUDA(cudaMalloc(&d_sp, sizeof(fl::SampleParamsDevice)));
+    CHECK_CUDA(cudaMalloc(&d_tok_in, 64 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_out_tok, 64 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pos_ids, 64 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_counts, 1024 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_direct_seq, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&d_err_cnt, sizeof(int32_t)));
+    const size_t max_u16 = static_cast<size_t>(fl::kMaxSpecCap) * 16ULL * 31ULL;
+    CHECK_CUDA(cudaMalloc(&d_dst_slow, max_u16 * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&d_dst_fast, max_u16 * sizeof(uint16_t)));
+
+    // 1) Static bit-exact parity vs legacy scalar across T={1,8,16,64}
+    uint32_t rng = 0xF3005123u;
+    for (size_t i = 0; i < max_u16; ++i) {
+        h_io->raw_u16[i] = static_cast<uint16_t>(xorshift32(rng) & 0xFFFFu);
+    }
+    for (int T : {1, 8, 16, 64}) {
+        fl::PleHistDevice hh{0, 0, 7u, 0u};
+        CHECK_CUDA(cudaMemcpy(d_hist, &hh, sizeof(hh), cudaMemcpyHostToDevice));
+        h_io->ack_seq = 7u;
+        CHECK_CUDA(cudaMemset(d_dst_slow, 0, max_u16 * sizeof(uint16_t)));
+        CHECK_CUDA(cudaMemset(d_dst_fast, 0, max_u16 * sizeof(uint16_t)));
+
+        fl::ple_wait_copy(d_hist, d_io, d_dst_slow, T, nullptr, nullptr, /*fast_mode=*/false);
+        fl::ple_wait_copy(d_hist, d_io, d_dst_fast, T, nullptr, nullptr, /*fast_mode=*/true);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        const size_t n = static_cast<size_t>(T) * 16ULL * 31ULL;
+        std::vector<uint16_t> h_slow(n), h_fast(n);
+        CHECK_CUDA(cudaMemcpy(h_slow.data(), d_dst_slow, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_fast.data(), d_dst_fast, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(h_slow.data(), h_fast.data(), n * sizeof(uint16_t)) == 0,
+              "ple_wait_copy fast_mode mismatch at T=%d", T);
+        CHECK(std::memcmp(h_io->raw_u16, h_fast.data(), n * sizeof(uint16_t)) == 0,
+              "ple_wait_copy fast_mode source mismatch at T=%d", T);
+    }
+
+    // 2) Live concurrent host-GPU stress: repeated SAM (`direct_seq`, T=64) -> multi-chunk WHILE CUDA Graph
+    //    (`T=1`, early publish in `while_init`/`while_epilogue`) -> Tree (`T=8`, `ple_req_publish`)!
+    //    Every byte of `d_dst_fast` is verified on GPU against the fresh host-mutated pattern keyed by `seq`.
+    cudaStream_t st = nullptr;
+    cudaEvent_t ev = nullptr;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+    CHECK_CUDA(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+    CHECK_CUDA(cudaMemset(d_err_cnt, 0, sizeof(int32_t)));
+
+    auto fill_host_pattern = [](uint16_t* dst, uint32_t seq, int T) {
+        const int n = T * 16 * 31;
+        for (int i = 0; i < n; ++i) {
+            dst[i] = static_cast<uint16_t>(((seq * 2654435761u) ^ static_cast<uint32_t>(i * 40503u + 17u)) & 0xFFFFu);
+        }
+    };
+
+    uint32_t ple_seq = 10u;
+    h_io->req_seq = ple_seq;
+    h_io->ack_seq = ple_seq;
+    uint32_t last_serviced = ple_seq;
+    auto poll_host = [&]() {
+        const uint32_t rseq = std::atomic_ref<uint32_t>(
+            *const_cast<uint32_t*>(&h_io->req_seq)).load(std::memory_order_acquire);
+        if (rseq != last_serviced) {
+            const int T_req = (std::max)(1, (std::min)(static_cast<int>(h_io->req_T), fl::kMaxSpecCap));
+            fill_host_pattern(const_cast<uint16_t*>(h_io->raw_u16), rseq, T_req);
+            std::atomic_thread_fence(std::memory_order_release);
+            h_io->ack_seq = rseq;
+            last_serviced = rseq;
+            if (rseq > ple_seq) ple_seq = rseq;
+        }
+    };
+
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
+    // Capture a real CUDA Graph WHILE loop with early PLE publish (`while_init` + `while_epilogue`)!
+    cudaGraph_t wgr = nullptr;
+    cudaGraphExec_t wexec = nullptr;
+    CHECK_CUDA(cudaGraphCreate(&wgr, 0));
+    cudaGraphConditionalHandle wh{};
+    CHECK_CUDA(cudaGraphConditionalHandleCreate(&wh, wgr, 1, cudaGraphCondAssignDefault));
+    cudaGraphNodeParams np{};
+    np.type = cudaGraphNodeTypeConditional;
+    np.conditional.handle = wh;
+    np.conditional.type = cudaGraphCondTypeWhile;
+    np.conditional.size = 1;
+    cudaGraphNode_t wn = nullptr;
+    CHECK_CUDA(cudaGraphAddNode(&wn, wgr, nullptr, nullptr, 0, &np));
+    cudaGraph_t cap_out = nullptr;
+    CHECK_CUDA(cudaStreamBeginCaptureToGraph(st, np.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+    fl::ple_wait_copy(d_hist, d_io, d_dst_fast, /*T=*/1, nullptr, st, /*fast_mode=*/true);
+    f3_ple_verify_pattern_kernel<<<2, 256, 0, st>>>(d_dst_fast, d_hist, nullptr, /*T=*/1, d_err_cnt);
+    f3_ple_dummy_step_tok_kernel<<<1, 32, 0, st>>>(d_wctrl, d_out_tok);
+    fl::while_epilogue(d_out_tok, d_tok_in, d_pos_ids, d_counts, d_hist, d_wctrl,
+                       &d_wio->out_ring[0], &d_wio->host_cancel, wh, st, d_io);
+    CHECK_CUDA(cudaStreamEndCapture(st, &cap_out));
+    CHECK_CUDA(cudaGraphInstantiate(&wexec, wgr, nullptr, nullptr, 0));
+
+    for (int cycle = 0; cycle < 3; ++cycle) {
+        // Phase A: SAM direct_seq burst (`T=64`)
+        const uint32_t sam_seq = ++ple_seq;
+        CHECK_CUDA(cudaMemcpyAsync(d_direct_seq, &sam_seq, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
+        fl::ple_wait_copy(d_hist, d_io, d_dst_fast, /*T=*/64, d_direct_seq, st, /*fast_mode=*/true);
+        f3_ple_verify_pattern_kernel<<<16, 256, 0, st>>>(d_dst_fast, d_hist, d_direct_seq, /*T=*/64, d_err_cnt);
+        CHECK_CUDA(cudaEventRecord(ev, st));
+        fill_host_pattern(const_cast<uint16_t*>(h_io->raw_u16), sam_seq, 64);
+        std::atomic_thread_fence(std::memory_order_release);
+        h_io->ack_seq = sam_seq;
+        CHECK_CUDA(cudaEventSynchronize(ev));
+
+        // Phase B: Two consecutive 32-step WHILE chunks (64 steps total, simulating deep decode chunk handoff!)
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            fl::SampleParamsDevice sp{};
+            fl::WhileControlDevice ctrl{};
+            ctrl.steps_executed = 0;
+            ctrl.max_steps      = 32u;
+            ctrl.vocab_size     = 1024;
+            ctrl.use_pen        = 0;
+            ctrl.num_eos        = 0;
+            h_wio->host_cancel  = 0;
+            for (int s = 0; s < 32; ++s) h_wio->out_ring[s] = -1;
+            h_io->req_seq = ple_seq;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            last_serviced = ple_seq;
+
+            fl::while_init(d_wctrl, d_sp, d_tok_in, d_pos_ids, d_counts, d_hist,
+                           sp, ctrl, /*init_tok=*/50 + cycle * 10 + chunk, /*init_pos=*/10000 + chunk * 32,
+                           /*prev1=*/1, /*prev2=*/2, ple_seq, st, d_io);
+            CHECK_CUDA(cudaGraphLaunch(wexec, st));
+            CHECK_CUDA(cudaEventRecord(ev, st));
+            while (cudaEventQuery(ev) == cudaErrorNotReady) {
+                poll_host();
+            }
+            CHECK_CUDA(cudaEventSynchronize(ev));
+        }
+
+        // Phase C: Tree-verify `T=8` (`ple_req_publish` + `ple_wait_copy(fast=true)`) x 16 rounds
+        for (int r = 0; r < 16; ++r) {
+            h_io->req_seq = ple_seq;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            last_serviced = ple_seq;
+            fl::PleHistDevice hh{1, 2, ple_seq, 0u};
+            CHECK_CUDA(cudaMemcpyAsync(d_hist, &hh, sizeof(hh), cudaMemcpyHostToDevice, st));
+            fl::ple_req_publish(d_tok_in, nullptr, d_hist, d_io, /*T=*/8, st);
+            fl::ple_wait_copy(d_hist, d_io, d_dst_fast, /*T=*/8, nullptr, st, /*fast_mode=*/true);
+            f3_ple_verify_pattern_kernel<<<8, 256, 0, st>>>(d_dst_fast, d_hist, nullptr, /*T=*/8, d_err_cnt);
+            CHECK_CUDA(cudaEventRecord(ev, st));
+            while (cudaEventQuery(ev) == cudaErrorNotReady) {
+                poll_host();
+            }
+            CHECK_CUDA(cudaEventSynchronize(ev));
+        }
+    }
+
+    int32_t h_err = -1;
+    CHECK_CUDA(cudaMemcpy(&h_err, d_err_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CHECK(h_err == 0, "Suite 8 live SAM+WHILE+Tree PLE fast coherence failed with %d mismatched u16s!", h_err);
+    CHECK_CUDA(cudaGraphExecDestroy(wexec));
+    CHECK_CUDA(cudaGraphDestroy(wgr));
+#endif
+
+    CHECK_CUDA(cudaEventDestroy(ev));
+    CHECK_CUDA(cudaStreamDestroy(st));
+    CHECK_CUDA(cudaFree(d_dst_fast));
+    CHECK_CUDA(cudaFree(d_dst_slow));
+    CHECK_CUDA(cudaFree(d_err_cnt));
+    CHECK_CUDA(cudaFree(d_direct_seq));
+    CHECK_CUDA(cudaFree(d_counts));
+    CHECK_CUDA(cudaFree(d_pos_ids));
+    CHECK_CUDA(cudaFree(d_out_tok));
+    CHECK_CUDA(cudaFree(d_tok_in));
+    CHECK_CUDA(cudaFree(d_sp));
+    CHECK_CUDA(cudaFree(d_wctrl));
+    CHECK_CUDA(cudaFree(d_hist));
+    CHECK_CUDA(cudaFreeHost(h_wio));
+    CHECK_CUDA(cudaFreeHost(h_io));
+    std::printf("[PASS] Suite 8: ple_wait_copy fast uint4 bit-exact + 3x(SAM64 + 64-step WHILE + 16xTree8) 0 mismatches!\n");
+}
+
+// ============================================================================
+// Suite 9 (Wave F3-1c): 0-Bit Exact Read-Only `ck16` SAM GDN (`gdn_tc_prefill_ck16_ro`)
+//   - Bit-exact `Y_raw` parity vs `cudaMemcpyAsync(S_fork, S_live) + gdn_tc_prefill_ck16`
+//   - Zero mutation (`0 B`) of `S_live` across `T = {16, 24, 32, 48, 64}` (`Hk=16, Hv=48, D=128`)
+//   - Paired `CTL1 -> CAND -> CTL2` 36-layer SAM `T=64` burst latency microbench
+// ============================================================================
+void run_suite9_f3_sam_gdn_ck16_ro() {
+    std::printf("\n--- Suite 9 (Wave F3-1c): SAM Read-Only ck16 GDN (`gdn_tc_prefill_ck16_ro`) 0-Bit Parity & Microbench ---\n");
+    namespace fl = optc::fn_launch;
+    constexpr int kHk   = 16;
+    constexpr int kHv   = 48;
+    constexpr int kD    = 128;
+    constexpr int kMaxT = 64;
+
+    const size_t s_elems  = static_cast<size_t>(kHv) * kD * kD;
+    const size_t s_bytes  = s_elems * sizeof(float);
+    const size_t qk_elems = static_cast<size_t>(kMaxT) * kHk * kD;
+    const size_t v_elems  = static_cast<size_t>(kMaxT) * kHv * kD;
+    const size_t g_elems  = static_cast<size_t>(kMaxT) * kHv;
+    const size_t ws_bytes = fl::gdn_tc_prefill_workspace_bytes(kMaxT, kHv);
+
+    uint32_t rng = 0xF31C6400u;
+    std::vector<float> h_S(s_elems);
+    for (auto& v : h_S) v = rand_sym(rng, 0.05f);
+    std::vector<__nv_bfloat16> h_Q(qk_elems), h_K(qk_elems), h_V(v_elems);
+    for (int t = 0; t < kMaxT; ++t) {
+        for (int h = 0; h < kHk; ++h) {
+            float qf[kD], kf[kD], qn = 0.0f, kn = 0.0f;
+            for (int d = 0; d < kD; ++d) {
+                qf[d] = rand_sym(rng, 1.0f); qn += qf[d] * qf[d];
+                kf[d] = rand_sym(rng, 1.0f); kn += kf[d] * kf[d];
+            }
+            const float iq = fl::kGdnQScale / std::sqrt(qn + 1e-6f);
+            const float ik = 1.0f / std::sqrt(kn + 1e-6f);
+            const size_t base = (static_cast<size_t>(t) * kHk + h) * kD;
+            for (int d = 0; d < kD; ++d) {
+                h_Q[base + d] = __float2bfloat16_rn(qf[d] * iq);
+                h_K[base + d] = __float2bfloat16_rn(kf[d] * ik);
+            }
+        }
+    }
+    for (auto& v : h_V) v = __float2bfloat16_rn(rand_sym(rng, 0.25f));
+    std::vector<float> h_decay(g_elems), h_beta(g_elems);
+    for (size_t i = 0; i < g_elems; ++i) {
+        h_decay[i] = -0.01f - 0.30f * rand_uniform(rng); // log-decay <= 0
+        h_beta[i]  = 0.05f + 0.90f * rand_uniform(rng);
+    }
+
+    float *d_S_live = nullptr, *d_S_copy = nullptr, *d_decay = nullptr, *d_beta = nullptr;
+    float *d_Y_ref = nullptr, *d_Y_ro = nullptr;
+    __nv_bfloat16 *d_Q = nullptr, *d_K = nullptr, *d_V = nullptr;
+    void* d_ws = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_S_live, s_bytes));
+    CHECK_CUDA(cudaMalloc(&d_S_copy, s_bytes));
+    CHECK_CUDA(cudaMalloc(&d_Q, qk_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_K, qk_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_V, v_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_decay, g_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_beta, g_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_Y_ref, v_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_Y_ro, v_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_ws, ws_bytes));
+
+    CHECK_CUDA(cudaMemcpy(d_S_live, h_S.data(), s_bytes, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_Q, h_Q.data(), qk_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_K, h_K.data(), qk_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_V, h_V.data(), v_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_decay, h_decay.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_beta, h_beta.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::vector<uint8_t> s_before(s_bytes), s_after(s_bytes);
+    std::memcpy(s_before.data(), h_S.data(), s_bytes);
+
+    for (int T : {16, 24, 32, 48, 64}) {
+        const size_t y_elems = static_cast<size_t>(T) * kHv * kD;
+        CHECK_CUDA(cudaMemset(d_Y_ref, 0x5A, y_elems * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_Y_ro,  0xA5, y_elems * sizeof(float)));
+
+        // Reference: D2D S_live -> S_copy + standard ck16
+        CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+        fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, T, kHk, kHv, nullptr);
+
+        // Candidate: Read-Only ck16 directly on S_live (0 D2D copy, 0 S writeback!)
+        fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, T, kHk, kHv, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<float> h_Y_ref(y_elems), h_Y_ro(y_elems);
+        CHECK_CUDA(cudaMemcpy(h_Y_ref.data(), d_Y_ref, y_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_Y_ro.data(),  d_Y_ro,  y_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(s_after.data(), d_S_live, s_bytes, cudaMemcpyDeviceToHost));
+
+        const DiffMetrics dy = compare_f32(h_Y_ro.data(), h_Y_ref.data(), y_elems);
+        const size_t s_diffs = count_byte_diffs(s_before, s_after);
+        CHECK(dy.n_nan_inf == 0 && dy.diff_bits == 0,
+              "Suite 9 gdn_tc_prefill_ck16_ro mismatch at T=%d: diff_bits=%zu max_abs=%.3e",
+              T, dy.diff_bits, dy.max_abs);
+        CHECK(s_diffs == 0,
+              "Suite 9 gdn_tc_prefill_ck16_ro mutated S_live at T=%d (%zu bytes)!", T, s_diffs);
+        std::printf("  [PASS] T=%2d (Hk=16,Hv=48,D=128): Y_raw diff_bits=0 (0-bit exact!), S_live diffs=0B\n", T);
+    }
+
+    // Paired CTL1 -> CAND -> CTL2 microbench for 36 GDN layers (1 full 125B SAM K=63 burst, T=64)
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+    auto bench_36L = [&](bool ro) -> float {
+        constexpr int kWarm = 5, kIters = 20, kLayers = 36;
+        for (int w = 0; w < kWarm; ++w) {
+            if (ro) {
+                fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, 64, kHk, kHv, nullptr);
+            } else {
+                CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+                fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, 64, kHk, kHv, nullptr);
+            }
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaEventRecord(ev0));
+        for (int it = 0; it < kIters; ++it) {
+            for (int l = 0; l < kLayers; ++l) {
+                if (ro) {
+                    fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, 64, kHk, kHv, nullptr);
+                } else {
+                    CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+                    fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, 64, kHk, kHv, nullptr);
+                }
+            }
+        }
+        CHECK_CUDA(cudaEventRecord(ev1));
+        CHECK_CUDA(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+        return ms / static_cast<float>(kIters);
+    };
+    const float ctl1_ms = bench_36L(false);
+    const float cand_ms = bench_36L(true);
+    const float ctl2_ms = bench_36L(false);
+    const float ctl_avg = 0.5f * (ctl1_ms + ctl2_ms);
+    std::printf("  [BENCH 36L SAM T=64] CTL1=%.3f ms | CAND(RO)=%.3f ms | CTL2=%.3f ms (delta=%.3f ms / %.1f%%)\n",
+                ctl1_ms, cand_ms, ctl2_ms, cand_ms - ctl_avg, 100.0f * (ctl_avg - cand_ms) / ctl_avg);
+
+    CHECK_CUDA(cudaEventDestroy(ev1));
+    CHECK_CUDA(cudaEventDestroy(ev0));
+    CHECK_CUDA(cudaFree(d_ws));
+    CHECK_CUDA(cudaFree(d_Y_ro));
+    CHECK_CUDA(cudaFree(d_Y_ref));
+    CHECK_CUDA(cudaFree(d_beta));
+    CHECK_CUDA(cudaFree(d_decay));
+    CHECK_CUDA(cudaFree(d_V));
+    CHECK_CUDA(cudaFree(d_K));
+    CHECK_CUDA(cudaFree(d_Q));
+    CHECK_CUDA(cudaFree(d_S_copy));
+    CHECK_CUDA(cudaFree(d_S_live));
+    std::printf("[PASS] Suite 9: gdn_tc_prefill_ck16_ro 0-bit exact + 0B S_live mutation across T={16,24,32,48,64}!\n");
+}
+
 } // namespace
 
 int main() {
@@ -3862,8 +4250,10 @@ int main() {
     run_suite5_coalesced_nvme_ple();
     run_suite6_penalties_and_sampler();
     run_suite7_2seg_cuda_graph_determinism();
+    run_suite8_f3_ple_wait_copy_fast();
+    run_suite9_f3_sam_gdn_ck16_ro();
 
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("\nALL 7 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
+    std::printf("\nALL 9 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
     return 0;
 }

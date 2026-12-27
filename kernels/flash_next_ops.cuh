@@ -3448,10 +3448,12 @@ void hc_down_inj_int8_tc_prefill_kernel(
     pdl_trigger();
 }
 
-// 3D-f2) Wave F2 Prefill (`T > 64`) Blackwell INT8-TC `BM=32, BN=64, BK=128` HC Down + W_inj!
+// 3D-f2) Wave F2 Prefill (`T > 64`) Blackwell INT8-TC `BM=32, BN=64, BK=128` HC Down + W_inj (+ optional Wave F3-5b Fused G64 Quant)!
 //        - Cuts `X_q8` traffic nearly 2x (`11 -> 6` reads per site!) with `256` threads (2x4 warps, 1 m16 x 2 n8/warp)!
-//        - `24.3 KB` SMEM (`<= 48 KB`), `r <= 72` regs (`3 CTAs/SM` -> 384 CTAs @ T=2048 fits in 1 wave!), `0 B` spills!
-template <bool HAS_INJ>
+//        - When `FUSE_QUANT_Z == true`: reuses `sh_A` (`8,192 B` = `float[32][64]`, ZERO extra SMEM!) to quantize each exact
+//          Group-64 CTA tile directly to `Z_q8 [T, 320]` + `Z_sc [T, 5]`, eliminating `Z_f32` HBM write+read & `hc_quant_z_g64_kernel`!
+//        - `24.8 KB` SMEM (`<= 48 KB`), `r <= 72` regs (`3 CTAs/SM` -> 384 CTAs @ T=2048 fits in 1 wave!), `0 B` spills!
+template <bool HAS_INJ, bool FUSE_QUANT_Z = false>
 __global__ __launch_bounds__(256, 3)
 void hc_down_inj_int8_tc_prefill_bn64_kernel(
     const int8_t* __restrict__ X_q8,      // [T, 10240]
@@ -3460,9 +3462,11 @@ void hc_down_inj_int8_tc_prefill_bn64_kernel(
     const float*  __restrict__ W_down_sc, // [320]
     const int8_t* __restrict__ W_inj_q8,  // [4, 10240] (if HAS_INJ)
     const float*  __restrict__ W_inj_sc,  // [4]
-    float*        __restrict__ Z_out,     // [T, 320]
+    float*        __restrict__ Z_out,     // [T, 320] (if !FUSE_QUANT_Z)
     float*        __restrict__ Post_out,  // [T, 4] (if HAS_INJ)
-    int           T
+    int           T,
+    int8_t*       __restrict__ Z_q8_out = nullptr, // [T, 320] (if FUSE_QUANT_Z)
+    float*        __restrict__ Z_sc_out = nullptr  // [T, 5]   (if FUSE_QUANT_Z)
 ) {
     constexpr int BM = 32;
     constexpr int BN = 64;
@@ -3589,7 +3593,66 @@ void hc_down_inj_int8_tc_prefill_bn64_kernel(
     }
     cp_async_wait<0>();
 
-    if (warp_active) {
+    if constexpr (FUSE_QUANT_Z) {
+        if (is_inj) {
+            if (warp_active) {
+                const int gr0 = m_base + ar0;
+                const int gr8 = m_base + ar8;
+                const int c0 = wn * 16 + t * 2;
+                if (c0 < n_lim) {
+                    const float ws0 = __ldg(W_inj_sc + c0);
+                    const float ws1 = (c0 + 1 < n_lim) ? __ldg(W_inj_sc + c0 + 1) : 0.0f;
+                    if (gr0 < T) {
+                        Post_out[static_cast<size_t>(gr0) * kHcStreams + c0] = 2.0f * sigmoid_f32(acc_f[0][0] * ws0 * 0.25f);
+                        if (c0 + 1 < n_lim) Post_out[static_cast<size_t>(gr0) * kHcStreams + c0 + 1] = 2.0f * sigmoid_f32(acc_f[0][1] * ws1 * 0.25f);
+                    }
+                    if (gr8 < T) {
+                        Post_out[static_cast<size_t>(gr8) * kHcStreams + c0] = 2.0f * sigmoid_f32(acc_f[0][2] * ws0 * 0.25f);
+                        if (c0 + 1 < n_lim) Post_out[static_cast<size_t>(gr8) * kHcStreams + c0 + 1] = 2.0f * sigmoid_f32(acc_f[0][3] * ws1 * 0.25f);
+                    }
+                }
+            }
+        } else {
+            // Reuse `sh_A` (`8,192 B` = `float[32][64]`, exact Group-64 tile!) — ZERO extra SMEM!
+            float* sh_z = reinterpret_cast<float*>(&sh_A[0][0][0]);
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                const int lc0 = wn * 16 + ni * 8 + t * 2;
+                const int gc0 = n_base + lc0;
+                const float ws0 = __ldg(W_down_sc + gc0);
+                const float ws1 = __ldg(W_down_sc + gc0 + 1);
+                sh_z[ar0 * BN + lc0 + 0] = silu_f32(acc_f[ni][0] * ws0 * 0.25f);
+                sh_z[ar0 * BN + lc0 + 1] = silu_f32(acc_f[ni][1] * ws1 * 0.25f);
+                sh_z[ar8 * BN + lc0 + 0] = silu_f32(acc_f[ni][2] * ws0 * 0.25f);
+                sh_z[ar8 * BN + lc0 + 1] = silu_f32(acc_f[ni][3] * ws1 * 0.25f);
+            }
+            __syncthreads();
+
+            // 8 warps x 4 rows/warp = 32 rows; each warp quantizes 64 cols (32 lanes x 2 elems -> exact hc_quant_z_g64 parity!)
+            #pragma unroll
+            for (int rr = 0; rr < 4; ++rr) {
+                const int r  = warp * 4 + rr;
+                const int gm = m_base + r;
+                if (gm < T) {
+                    const float z0 = sh_z[r * BN + lane * 2 + 0];
+                    const float z1 = sh_z[r * BN + lane * 2 + 1];
+                    float amax = fmaxf(fabsf(z0), fabsf(z1));
+                    #pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                    const float sc     = fmaxf(amax * (1.0f / 127.0f), 1e-8f);
+                    const float inv_sc = 1.0f / sc;
+                    if (lane == 0) {
+                        Z_sc_out[static_cast<size_t>(gm) * 5ULL + n_blk] = sc;
+                    }
+                    const int8_t q0 = f32_to_i8_sat(z0 * inv_sc);
+                    const int8_t q1 = f32_to_i8_sat(z1 * inv_sc);
+                    const uint16_t q2 = static_cast<uint16_t>(static_cast<uint8_t>(q0)) |
+                                        (static_cast<uint16_t>(static_cast<uint8_t>(q1)) << 8);
+                    *reinterpret_cast<uint16_t*>(Z_q8_out + static_cast<size_t>(gm) * kHcRank + n_base + lane * 2) = q2;
+                }
+            }
+        }
+    } else if (warp_active) {
         const float* W_sc = is_inj ? W_inj_sc : W_down_sc;
         const int gr0 = m_base + ar0;
         const int gr8 = m_base + ar8;
@@ -9345,10 +9408,9 @@ inline cudaError_t hc_dispatch_int8_down_up(
     float*               post_out,
     int                  T,
     bool                 has_inj,
-    cudaStream_t         stream
+    cudaStream_t         stream,
+    int                  fuse_quant_z_override = -1
 ) {
-    (void)z_q8;
-    (void)z_sc;
     cudaError_t err = cudaSuccess;
 
     // Step 2: W_down (10240 -> 320 + SiLU) + optional W_inj (10240 -> 4 + 2*sigmoid)
@@ -9410,19 +9472,49 @@ inline cudaError_t hc_dispatch_int8_down_up(
             : launch_pdl(dgrid, dim3(320), 0, stream, hc_down_inj_int8_dec_kernel<16, false>,
                          x_q8, x_sc, W_down.q8, W_down.sc, nullptr, nullptr, nullptr, z_buf, nullptr, T);
     } else {
+        // Wave F3-5b: Fused Group-64 Z Quantization inside `hc_down_inj_int8_tc_prefill_bn64_kernel`
+        // (`OPTC_FLASH_NEXT_HC_FUSED_QUANT={0|1}`, promoted default `1`, overridable via env `=0`!).
+        static const bool env_fused_quant = []() -> bool {
+            const char* v = std::getenv("OPTC_FLASH_NEXT_HC_FUSED_QUANT");
+            if (v == nullptr || *v == '\0') return true;
+            return (std::atoi(v) != 0);
+        }();
+        const bool use_fused_quant = (fuse_quant_z_override >= 0) ? (fuse_quant_z_override != 0) : env_fused_quant;
         const bool inj_tc = has_inj && W_inj.is_int8();
         const dim3 pgrid(static_cast<unsigned int>(5 + (inj_tc ? 1 : 0)),
                          static_cast<unsigned int>((T + 31) / 32));
-        err = inj_tc
-            ? launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<true>,
-                         x_q8, x_sc, W_down.q8, W_down.sc, W_inj.q8, W_inj.sc, z_buf, post_out, T)
-            : launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<false>,
-                         x_q8, x_sc, W_down.q8, W_down.sc, nullptr, nullptr, z_buf, nullptr, T);
+        if (use_fused_quant) {
+            err = inj_tc
+                ? launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<true, true>,
+                             x_q8, x_sc, W_down.q8, W_down.sc, W_inj.q8, W_inj.sc,
+                             static_cast<float*>(nullptr), post_out, T, z_q8, z_sc)
+                : launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<false, true>,
+                             x_q8, x_sc, W_down.q8, W_down.sc, nullptr, nullptr,
+                             static_cast<float*>(nullptr), nullptr, T, z_q8, z_sc);
+        } else {
+            err = inj_tc
+                ? launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<true, false>,
+                             x_q8, x_sc, W_down.q8, W_down.sc, W_inj.q8, W_inj.sc, z_buf, post_out, T,
+                             static_cast<int8_t*>(nullptr), static_cast<float*>(nullptr))
+                : launch_pdl(pgrid, dim3(256), 0, stream, hc_down_inj_int8_tc_prefill_bn64_kernel<false, false>,
+                             x_q8, x_sc, W_down.q8, W_down.sc, nullptr, nullptr, z_buf, nullptr, T,
+                             static_cast<int8_t*>(nullptr), static_cast<float*>(nullptr));
+        }
         if (err == cudaSuccess && has_inj && !inj_tc && W_inj.is_f16()) {
             err = launch_pdl(dim3(kHcStreams, static_cast<unsigned int>(T)), dim3(320), 0, stream,
                              hc_down_inj_exact_kernel<__half, true>,
                              x_norm, static_cast<const __half*>(nullptr), W_inj.f16, nullptr, post_out, T);
         }
+        if (err != cudaSuccess) return err;
+
+        if (!use_fused_quant) {
+            err = launch_pdl(dim3(static_cast<unsigned int>((T + 3) / 4)), dim3(128), 0, stream,
+                             hc_quant_z_g64_kernel, z_buf, z_q8, z_sc, T);
+            if (err != cudaSuccess) return err;
+        }
+        const dim3 ugrid(static_cast<unsigned int>(kHiddenSize / 64), static_cast<unsigned int>((T + 63) / 64));
+        return launch_pdl(ugrid, dim3(256), 0, stream, hc_up_mix_int8_tc_prefill_256_kernel<OutT, 64>,
+                          z_q8, z_sc, W_up.q8, W_up.sc, x_norm, h_in_out, T);
     }
     if (err != cudaSuccess) return err;
 
@@ -9447,24 +9539,15 @@ inline cudaError_t hc_dispatch_int8_down_up(
         return launch_pdl(ugrid, dim3(256), 0, stream, hc_up_mix_int8_t1_f16_kernel<OutT, 8>,
                           z_buf, W_up.q8, W_up.sc, x_norm, h_in_out, T);
     }
-    if (T <= 64) {
-        if (T <= 16) {
-            return launch_pdl(dim3(static_cast<unsigned int>(kHiddenSize / 8), 1u), dim3(128), 0, stream,
-                              hc_up_mix_int8_tc_small_t_kernel<OutT, 16>,
-                              z_buf, W_up.q8, W_up.sc, x_norm, h_in_out, T);
-        }
-        // For T=17..64: use BM=32 with 2D M-split `(320, ceil(T/32))` -> halves SMEM & per-CTA Z_f32 quant!
-        return launch_pdl(dim3(static_cast<unsigned int>(kHiddenSize / 8), static_cast<unsigned int>((T + 31) / 32)),
-                          dim3(128), 0, stream, hc_up_mix_int8_tc_small_t_kernel<OutT, 32>,
+    if (T <= 16) {
+        return launch_pdl(dim3(static_cast<unsigned int>(kHiddenSize / 8), 1u), dim3(128), 0, stream,
+                          hc_up_mix_int8_tc_small_t_kernel<OutT, 16>,
                           z_buf, W_up.q8, W_up.sc, x_norm, h_in_out, T);
     }
-    // Prefill `T > 64`: 2 us `hc_quant_z_g64` + 256-thread `BM=64` (`r <= 80`, `2x` less W_up reads!) `hc_up_mix_int8_tc_prefill_256`!
-    err = launch_pdl(dim3(static_cast<unsigned int>((T + 3) / 4)), dim3(128), 0, stream,
-                     hc_quant_z_g64_kernel, z_buf, z_q8, z_sc, T);
-    if (err != cudaSuccess) return err;
-    const dim3 ugrid(static_cast<unsigned int>(kHiddenSize / 64), static_cast<unsigned int>((T + 63) / 64));
-    return launch_pdl(ugrid, dim3(256), 0, stream, hc_up_mix_int8_tc_prefill_256_kernel<OutT, 64>,
-                      z_q8, z_sc, W_up.q8, W_up.sc, x_norm, h_in_out, T);
+    // For T=17..64: use BM=32 with 2D M-split `(320, ceil(T/32))` -> halves SMEM & per-CTA Z_f32 quant!
+    return launch_pdl(dim3(static_cast<unsigned int>(kHiddenSize / 8), static_cast<unsigned int>((T + 31) / 32)),
+                      dim3(128), 0, stream, hc_up_mix_int8_tc_small_t_kernel<OutT, 32>,
+                      z_buf, W_up.q8, W_up.sc, x_norm, h_in_out, T);
 }
 
 } // namespace detail
@@ -9480,8 +9563,9 @@ inline cudaError_t flash_next_hc_read(
     float*              post_out,   // [T, 4] = 2*sigmoid(...) (nullptr if !W_inj.valid())
     void*               workspace,  // >= hc_workspace_bytes(T)
     int                 T,
-    float               eps         = 1e-6f,
-    cudaStream_t        stream      = nullptr
+    float               eps                   = 1e-6f,
+    cudaStream_t        stream                = nullptr,
+    int                 fuse_quant_z_override = -1
 ) {
     if (T <= 0) return cudaSuccess;
     const bool has_inj  = W_inj.valid() && (post_out != nullptr);
@@ -9536,7 +9620,8 @@ inline cudaError_t flash_next_hc_read(
 
     if (use_int8) {
         return detail::hc_dispatch_int8_down_up<OutT>(
-            x_norm, x_q8, x_sc, z_buf, z_q8, z_sc, W_down, W_up, W_inj, h_in_out, post_out, T, has_inj, stream);
+            x_norm, x_q8, x_sc, z_buf, z_q8, z_sc, W_down, W_up, W_inj, h_in_out, post_out, T, has_inj, stream,
+            fuse_quant_z_override);
     }
 
     // Exact FP16 / BF16 fallback path
@@ -9611,8 +9696,9 @@ inline cudaError_t flash_next_hc_write_and_read(
     __nv_bfloat16*      tap_out         = nullptr,
     int                 tap_slot        = 0,
     int                 tap_n_taps      = 5,
-    float               eps             = 1e-6f,
-    cudaStream_t        stream          = nullptr
+    float               eps                   = 1e-6f,
+    cudaStream_t        stream                = nullptr,
+    int                 fuse_quant_z_override = -1
 ) {
     if (T <= 0) return cudaSuccess;
 
@@ -9689,7 +9775,7 @@ inline cudaError_t flash_next_hc_write_and_read(
     if (use_int8) {
         return detail::hc_dispatch_int8_down_up<OutT>(
             x_norm, x_q8, x_sc, z_buf, z_q8, z_sc, next_W_down, next_W_up, next_W_inj,
-            next_h_in_out, next_post_out, T, has_inj, stream);
+            next_h_in_out, next_post_out, T, has_inj, stream, fuse_quant_z_override);
     }
 
     const dim3 dgrid(static_cast<unsigned int>(kHcRank + (has_inj ? kHcStreams : 0)), static_cast<unsigned int>(T));
@@ -9727,8 +9813,9 @@ inline cudaError_t flash_next_hc_final_collapse(
     OutT*               lm_in_out,  // [T, 2560] straight into `lm_head`
     void*               workspace,  // >= hc_workspace_bytes(T)
     int                 T,
-    float               eps         = 1e-6f,
-    cudaStream_t        stream      = nullptr
+    float               eps                   = 1e-6f,
+    cudaStream_t        stream                = nullptr,
+    int                 fuse_quant_z_override = -1
 ) {
     return flash_next_hc_read<XType, OutT, NormT, ADD_ONE>(
         X_hc4, hc_norm_w, W_down, W_up, HcWeightView{}, lm_in_out, nullptr, workspace, T, eps, stream);

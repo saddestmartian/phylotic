@@ -3409,6 +3409,177 @@ void run_wave_f2_paired_microbenchmarks() {
     CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
+// ============================================================================
+// Wave F3 Iter 2 (`F3-5b`): Fused Group-64 Z Quantization in `hc_down_inj_int8_tc_prefill_bn64_kernel`
+//   - Verifies 0-bit exact parity of `Z_q8`, `Z_sc`, `Post_out`, and `h_in_out` at T=128 & T=257
+//     for both `flash_next_hc_read` and `flash_next_hc_write_and_read` (with & without `W_inj`).
+// ============================================================================
+static void test_wave_f3_iter2_hc_fused_quant() {
+    std::printf("\n[Wave F3-5b] Testing Fused Group-64 Z Quantization in HC Prefill BN64 (T=128, T=257)...\n");
+    uint32_t rng = 0xF35B2026u;
+
+    std::vector<float> h_gamma(kHcFlatDim);
+    for (auto& v : h_gamma) v = rand_sym(rng, 0.25f);
+    std::vector<int8_t> h_wd_q8(static_cast<size_t>(kHcRank) * kHcFlatDim);
+    std::vector<float>  h_wd_sc(kHcRank);
+    std::vector<int8_t> h_wu_q8(static_cast<size_t>(kHcFlatDim) * kHcRank);
+    std::vector<float>  h_wu_sc(kHcFlatDim);
+    std::vector<int8_t> h_wi_q8(static_cast<size_t>(kHcStreams) * kHcFlatDim);
+    std::vector<float>  h_wi_sc(kHcStreams);
+    for (auto& q : h_wd_q8) q = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 255u) - 127);
+    for (auto& q : h_wu_q8) q = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 255u) - 127);
+    for (auto& q : h_wi_q8) q = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 255u) - 127);
+    for (auto& s : h_wd_sc) s = 0.002f + 0.006f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+    for (auto& s : h_wu_sc) s = 0.002f + 0.006f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+    for (auto& s : h_wi_sc) s = 0.002f + 0.006f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+
+    DevBuf<float>  d_gamma; d_gamma.h2d(h_gamma);
+    DevBuf<int8_t> d_wd_q8; d_wd_q8.h2d(h_wd_q8);
+    DevBuf<float>  d_wd_sc; d_wd_sc.h2d(h_wd_sc);
+    DevBuf<int8_t> d_wu_q8; d_wu_q8.h2d(h_wu_q8);
+    DevBuf<float>  d_wu_sc; d_wu_sc.h2d(h_wu_sc);
+    DevBuf<int8_t> d_wi_q8; d_wi_q8.h2d(h_wi_q8);
+    DevBuf<float>  d_wi_sc; d_wi_sc.h2d(h_wi_sc);
+
+    HcWeightView W_down{d_wd_q8.ptr, d_wd_sc.ptr, nullptr, nullptr};
+    HcWeightView W_up{d_wu_q8.ptr, d_wu_sc.ptr, nullptr, nullptr};
+    HcWeightView W_inj{d_wi_q8.ptr, d_wi_sc.ptr, nullptr, nullptr};
+    HcWeightView W_none{};
+
+    for (int T : {128, 257}) {
+        std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * kHcFlatDim);
+        std::vector<__half>        h_y(static_cast<size_t>(T) * kHiddenSize);
+        std::vector<__half>        h_add(static_cast<size_t>(T) * kHiddenSize);
+        std::vector<float>         h_prev_p(static_cast<size_t>(T) * kHcStreams);
+        for (auto& v : h_x)      v = __float2bfloat16(rand_sym(rng, 1.5f));
+        for (auto& v : h_y)      v = __float2half(rand_sym(rng, 0.8f));
+        for (auto& v : h_add)    v = __float2half(rand_sym(rng, 0.4f));
+        for (auto& v : h_prev_p) v = 0.5f + 1.0f * (static_cast<float>(xorshift32(rng) & 0xFFFFu) / 65535.0f);
+
+        DevBuf<__nv_bfloat16> d_x0; d_x0.h2d(h_x);
+        DevBuf<__nv_bfloat16> d_x1; d_x1.h2d(h_x);
+        DevBuf<__half>        d_y;  d_y.h2d(h_y);
+        DevBuf<__half>        d_add; d_add.h2d(h_add);
+        DevBuf<float>         d_prev_p; d_prev_p.h2d(h_prev_p);
+
+        const size_t ws_b = hc_workspace_bytes(T);
+        DevBuf<uint8_t> d_ws0(ws_b), d_ws1(ws_b);
+        DevBuf<__half>  d_h0(static_cast<size_t>(T) * kHiddenSize), d_h1(static_cast<size_t>(T) * kHiddenSize);
+        DevBuf<float>   d_p0(static_cast<size_t>(T) * kHcStreams),  d_p1(static_cast<size_t>(T) * kHcStreams);
+
+        // 1) `flash_next_hc_read` with W_inj (`has_inj = true`)
+        d_ws0.zero(); d_ws1.zero(); d_h0.zero(); d_h1.zero(); d_p0.zero(); d_p1.zero();
+        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_inj, d_h0.ptr, d_p0.ptr, d_ws0.ptr, T, 1e-6f, nullptr, 0)));
+        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_inj, d_h1.ptr, d_p1.ptr, d_ws1.ptr, T, 1e-6f, nullptr, 1)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        const size_t norm_b = align_up_256(static_cast<size_t>(T) * kHcFlatDim * sizeof(__nv_bfloat16));
+        const size_t fq8_b  = align_up_256(static_cast<size_t>(T) * kHcFlatDim * sizeof(int8_t));
+        const size_t fsc_b  = align_up_256(static_cast<size_t>(T) * 80ULL      * sizeof(float));
+        const size_t z_b    = align_up_256(static_cast<size_t>(T) * kHcRank    * sizeof(float));
+        const size_t zq8_b  = align_up_256(static_cast<size_t>(T) * kHcRank    * sizeof(int8_t));
+
+        std::vector<uint8_t> ws0_h(ws_b), ws1_h(ws_b);
+        d_ws0.d2h(ws0_h); d_ws1.d2h(ws1_h);
+        const size_t zq8_off = norm_b + fq8_b + fsc_b + z_b;
+        const size_t zsc_off = zq8_off + zq8_b;
+        size_t zq8_diffs = 0, zsc_diffs = 0;
+        for (size_t i = 0; i < static_cast<size_t>(T) * kHcRank; ++i) {
+            if (ws0_h[zq8_off + i] != ws1_h[zq8_off + i]) ++zq8_diffs;
+        }
+        const float* sc0 = reinterpret_cast<const float*>(ws0_h.data() + zsc_off);
+        const float* sc1 = reinterpret_cast<const float*>(ws1_h.data() + zsc_off);
+        for (size_t i = 0; i < static_cast<size_t>(T) * 5ULL; ++i) {
+            if (std::memcmp(&sc0[i], &sc1[i], sizeof(float)) != 0) ++zsc_diffs;
+        }
+
+        std::vector<__half> h0(static_cast<size_t>(T) * kHiddenSize), h1(static_cast<size_t>(T) * kHiddenSize);
+        std::vector<float>  p0(static_cast<size_t>(T) * kHcStreams),  p1(static_cast<size_t>(T) * kHcStreams);
+        d_h0.d2h(h0); d_h1.d2h(h1); d_p0.d2h(p0); d_p1.d2h(p1);
+        size_t h_diffs = 0, p_diffs = 0;
+        for (size_t i = 0; i < h0.size(); ++i) if (__half_as_ushort(h0[i]) != __half_as_ushort(h1[i])) ++h_diffs;
+        for (size_t i = 0; i < p0.size(); ++i) if (std::memcmp(&p0[i], &p1[i], sizeof(float)) != 0) ++p_diffs;
+        std::printf("  [F3-5b hc_read T=%3d] z_q8_diffs=%zu z_sc_diffs=%zu post_diffs=%zu h_in_diffs=%zu\n",
+                    T, zq8_diffs, zsc_diffs, p_diffs, h_diffs);
+        CHECK(zq8_diffs == 0 && zsc_diffs == 0 && p_diffs == 0 && h_diffs == 0,
+              "F3-5b hc_read fused quant mismatch!");
+
+        // 2) `flash_next_hc_read` without W_inj (final collapse)
+        d_h0.zero(); d_h1.zero();
+        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_none, d_h0.ptr, nullptr, d_ws0.ptr, T, 1e-6f, nullptr, 0)));
+        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_none, d_h1.ptr, nullptr, d_ws1.ptr, T, 1e-6f, nullptr, 1)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        d_h0.d2h(h0); d_h1.d2h(h1);
+        h_diffs = 0;
+        for (size_t i = 0; i < h0.size(); ++i) if (__half_as_ushort(h0[i]) != __half_as_ushort(h1[i])) ++h_diffs;
+        CHECK(h_diffs == 0, "F3-5b hc_read(no-inj) fused quant mismatch!");
+
+        // 3) `flash_next_hc_write_and_read` (`has_inj = true`, with `y_add`)
+        d_x0.h2d(h_x); d_x1.h2d(h_x); d_h0.zero(); d_h1.zero(); d_p0.zero(); d_p1.zero();
+        CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, true, __half, __half>(
+            d_x0.ptr, d_y.ptr, d_prev_p.ptr, d_gamma.ptr, W_down, W_up, W_inj,
+            d_h0.ptr, d_p0.ptr, d_ws0.ptr, T, d_add.ptr, nullptr, 0, 5, 1e-6f, nullptr, 0)));
+        CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, true, __half, __half>(
+            d_x1.ptr, d_y.ptr, d_prev_p.ptr, d_gamma.ptr, W_down, W_up, W_inj,
+            d_h1.ptr, d_p1.ptr, d_ws1.ptr, T, d_add.ptr, nullptr, 0, 5, 1e-6f, nullptr, 1)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        d_h0.d2h(h0); d_h1.d2h(h1); d_p0.d2h(p0); d_p1.d2h(p1);
+        h_diffs = 0; p_diffs = 0;
+        for (size_t i = 0; i < h0.size(); ++i) if (__half_as_ushort(h0[i]) != __half_as_ushort(h1[i])) ++h_diffs;
+        for (size_t i = 0; i < p0.size(); ++i) if (std::memcmp(&p0[i], &p1[i], sizeof(float)) != 0) ++p_diffs;
+        CHECK(h_diffs == 0 && p_diffs == 0, "F3-5b hc_write_and_read fused quant mismatch!");
+    }
+
+    // Paired microbenchmark at prefill chunk `T = 2048` (96 HC sites/chunk equivalent!)
+    {
+        constexpr int T = 2048;
+        DevBuf<__nv_bfloat16> d_x(static_cast<size_t>(T) * kHcFlatDim); d_x.zero();
+        DevBuf<__half>        d_h(static_cast<size_t>(T) * kHiddenSize);
+        DevBuf<float>         d_p(static_cast<size_t>(T) * kHcStreams);
+        DevBuf<uint8_t>       d_ws(hc_workspace_bytes(T)); d_ws.zero();
+
+        cudaStream_t st = nullptr;
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        CUDA_CHECK(cudaStreamCreate(&st));
+        CUDA_CHECK(cudaEventCreate(&e0));
+        CUDA_CHECK(cudaEventCreate(&e1));
+
+        auto bench_mode = [&](int mode) -> double {
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
+                d_x.ptr, d_gamma.ptr, W_down, W_up, W_inj, d_h.ptr, d_p.ptr, d_ws.ptr, T, 1e-6f, st, mode)));
+            CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+            for (int w = 0; w < 5; ++w) CUDA_CHECK(cudaGraphLaunch(ex, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(cudaEventRecord(e0, st));
+            for (int r = 0; r < 20; ++r) CUDA_CHECK(cudaGraphLaunch(ex, st));
+            CUDA_CHECK(cudaEventRecord(e1, st));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            CUDA_CHECK(cudaGraphExecDestroy(ex));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            return (ms * 1000.0) / 20.0;
+        };
+        const double t_ctl1 = bench_mode(0);
+        const double t_cand = bench_mode(1);
+        const double t_ctl2 = bench_mode(0);
+        const double t_ctl  = 0.5 * (t_ctl1 + t_ctl2);
+        std::printf("  [F3-5b Paired T=2048] CTL=%.1f us (%.1f/%.1f) | CAND=%.1f us | Delta=%+.1f us/site (%+.2f ms / 96 sites)\n",
+                    t_ctl, t_ctl1, t_ctl2, t_cand, t_cand - t_ctl, (t_cand - t_ctl) * 96.0 / 1000.0);
+        CUDA_CHECK(cudaEventDestroy(e0));
+        CUDA_CHECK(cudaEventDestroy(e1));
+        CUDA_CHECK(cudaStreamDestroy(st));
+    }
+    std::printf("  [PASS] Wave F3-5b HC Fused Group-64 Quant 0-bit exact parity!\n");
+}
+
 } // namespace
 
 int main() {
@@ -3428,10 +3599,11 @@ int main() {
     test_wave_f1_10x_cuda_graph();
     test_wave_f2_parity();
     test_wave_f2_10x_cuda_graph();
+    test_wave_f3_iter2_hc_fused_quant();
     run_cold_l2_microbenchmarks();
     run_wave_f1_paired_microbenchmarks();
     run_wave_f2_paired_microbenchmarks();
 
-    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 FLASH-NEXT OPS TESTS PASSED!\n");
+    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 + WAVE F3-5b FLASH-NEXT OPS TESTS PASSED!\n");
     return 0;
 }
