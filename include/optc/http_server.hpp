@@ -113,6 +113,8 @@ struct GenerateRequest {
     LogprobCallback on_token_logprob;
     // OpenAI response_format / json_schema structured outputs (Track D5; zero overhead when kind == Text)
     ResponseFormatSpec response_format;
+    // Multimodal image inputs parsed in exact request order (Track D4; empty for text-only requests)
+    std::vector<ImageInput> images;
 };
 
 struct GenerateStats {
@@ -165,6 +167,8 @@ struct ActiveModelCapabilities {
     // Appended AFTER max_ctx with default initializer so aggregate init
     // `ActiveModelCapabilities{true, true, true, true, 524288}` remains 100% valid!
     ActiveModelLimits limits{};
+    bool        supports_vision = false;
+    std::string vision_arch;
 };
 
 enum class IngressRejectKind : uint8_t {
@@ -909,6 +913,27 @@ public:
         return response_format_supported_.load(std::memory_order_acquire);
     }
 
+    void set_vision_capability(bool supports_vision, std::string vision_arch = "") {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        active_meta_.capabilities.supports_vision = supports_vision;
+        active_meta_.capabilities.vision_arch = std::move(vision_arch);
+    }
+
+    template <typename RunnerInfoLike>
+    void set_vision_capability_from_runner_info(const RunnerInfoLike& rinfo) {
+        set_vision_capability(rinfo.supports_vision, rinfo.vision_arch);
+    }
+
+    bool supports_vision() const {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        return active_meta_.capabilities.supports_vision;
+    }
+
+    std::string vision_arch() const {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        return active_meta_.capabilities.vision_arch;
+    }
+
     void set_switching(bool active, std::string state = "idle", int progress = 0) {
         switching_.store(active, std::memory_order_release);
         {
@@ -931,6 +956,8 @@ public:
         telemetry_extra_cb_ = nullptr;
         tokenize_cb_ = nullptr;
         health_extra_json_.clear();
+        active_meta_.capabilities.supports_vision = false;
+        active_meta_.capabilities.vision_arch.clear();
     }
 
     // Atomically swap active model identity, chat template, metadata, and callbacks.
@@ -1170,7 +1197,7 @@ public:
         join_all_client_threads();
     }
 
-    static constexpr size_t kMaxBodyBytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB DoS cap
+    static constexpr size_t kMaxBodyBytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB DoS cap (accommodates <=32 MiB base64 images + JSON framing)
     static constexpr size_t kMaxHeaderBytes = 64ULL * 1024ULL;
     static constexpr int    kMaxJsonDepth = ::optc::kMaxJsonDepth;
 
@@ -1198,16 +1225,115 @@ public:
         return "";
     }
 
-    static bool parse_request_json_checked(const std::string& body, const std::string& def_model, GenerateRequest& req) {
+    static bool parse_openai_image_url_block(
+        const JsonVal& blk,
+        int32_t part_idx,
+        ImageInput& out_img,
+        std::string& err_out)
+    {
+        const JsonVal* iu = blk.get("image_url");
+        if (!iu) {
+            err_out = "Missing 'image_url' field in image_url content block";
+            return false;
+        }
+        std::string url;
+        std::string detail;
+        if (iu->kind == JsonVal::JStr) {
+            url = iu->str;
+        } else if (iu->kind == JsonVal::JObj) {
+            const JsonVal* u = iu->get("url");
+            if (!u || u->kind != JsonVal::JStr) {
+                err_out = "Missing or non-string 'image_url.url' field";
+                return false;
+            }
+            url = u->str;
+            if (const JsonVal* det = iu->get("detail")) {
+                if (det->kind != JsonVal::JStr) {
+                    err_out = "Invalid 'image_url.detail' field (expected string: auto|low|high)";
+                    return false;
+                }
+                if (!det->str.empty() && det->str != "auto" && det->str != "low" && det->str != "high") {
+                    err_out = "Invalid 'image_url.detail' value '" + det->str + "' (expected auto|low|high)";
+                    return false;
+                }
+                detail = det->str;
+            }
+        } else {
+            err_out = "Invalid 'image_url' field (expected object {url,detail} or data URI string)";
+            return false;
+        }
+
+        ImageInput img;
+        if (!parse_data_image_uri(url, img.media_type, img.data_base64, err_out)) {
+            return false;
+        }
+        img.detail = std::move(detail);
+        img.part_index = part_idx;
+        out_img = std::move(img);
+        return true;
+    }
+
+    static bool parse_anthropic_image_block(
+        const JsonVal& blk,
+        int32_t part_idx,
+        ImageInput& out_img,
+        std::string& err_out)
+    {
+        const JsonVal* src = blk.get("source");
+        if (!src || src->kind != JsonVal::JObj) {
+            err_out = "Missing or invalid 'source' object in Anthropic image block";
+            return false;
+        }
+        const JsonVal* st = src->get("type");
+        if (!st || st->kind != JsonVal::JStr) {
+            err_out = "Missing or non-string 'source.type' in Anthropic image block";
+            return false;
+        }
+        if (st->str == "url") {
+            err_out = "Unsupported Anthropic image source type 'url': remote image URLs are rejected for SSRF protection; use 'base64' source";
+            return false;
+        }
+        if (st->str != "base64") {
+            err_out = "Unsupported Anthropic image source type '" + st->str + "' (only 'base64' is supported)";
+            return false;
+        }
+        const JsonVal* mt = src->get("media_type");
+        const JsonVal* dt = src->get("data");
+        if (!mt || mt->kind != JsonVal::JStr) {
+            err_out = "Missing or non-string 'source.media_type' in Anthropic image block";
+            return false;
+        }
+        if (!dt || dt->kind != JsonVal::JStr) {
+            err_out = "Missing or non-string 'source.data' in Anthropic image block";
+            return false;
+        }
+        ImageInput img;
+        if (!validate_image_base64_input(mt->str, dt->str, img.media_type, img.data_base64, err_out)) {
+            return false;
+        }
+        img.part_index = part_idx;
+        out_img = std::move(img);
+        return true;
+    }
+
+    static bool parse_request_json_checked(
+        const std::string& body,
+        const std::string& def_model,
+        GenerateRequest& req,
+        std::string& err_out)
+    {
+        err_out.clear();
         req = GenerateRequest{};
         req.model = def_model;
         JsonVal root;
         size_t pos = 0;
         if (!parse_json_value(body, pos, root, 0) || root.kind != JsonVal::JObj) {
+            err_out = "Invalid JSON request body";
             return false;
         }
         skip_ws(body, pos);
         if (pos != body.size()) {
+            err_out = "Trailing characters after JSON request body";
             return false;
         }
         if (const auto* m = root.get("model"); m && m->kind == JsonVal::JStr && !m->str.empty()) {
@@ -1379,7 +1505,16 @@ public:
             std::string sc = flatten_content_blocks(*sys);
             if (!sc.empty()) req.messages.push_back({"system", std::move(sc)});
         }
-        // Parse "messages": OpenAI strings/arrays AND Anthropic content blocks (text, thinking, tool_use, tool_result)
+        // Parse "messages": OpenAI strings/arrays (incl. image_url) AND Anthropic content blocks (text, image, thinking, tool_use, tool_result)
+        size_t total_images_seen = 0;
+        auto push_message_with_images = [&](ChatMessage&& msg) {
+            const int32_t midx = static_cast<int32_t>(req.messages.size());
+            for (auto& img : msg.images) {
+                img.msg_index = midx;
+                req.images.push_back(img);
+            }
+            req.messages.push_back(std::move(msg));
+        };
         if (const auto* msgs = root.get("messages"); msgs && msgs->kind == JsonVal::JArr) {
             for (const auto& item : msgs->arr) {
                 if (item.kind != JsonVal::JObj) continue;
@@ -1412,9 +1547,14 @@ public:
                 if (cp && cp->kind == JsonVal::JArr) {
                     std::vector<ChatMessage> tool_results;
                     std::string text_accum;
-                    for (const auto& blk : cp->arr) {
+                    std::vector<ChatContentPart> ordered_parts;
+                    for (size_t part_i = 0; part_i < cp->arr.size(); ++part_i) {
+                        const auto& blk = cp->arr[part_i];
                         if (blk.kind == JsonVal::JStr) {
                             text_accum += blk.str;
+                            if (!blk.str.empty()) {
+                                ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Text, blk.str, -1});
+                            }
                             continue;
                         }
                         if (blk.kind != JsonVal::JObj) continue;
@@ -1441,30 +1581,110 @@ public:
                                 tr.tool_call_id = tuid->str;
                             }
                             if (const auto* trc = blk.get("content")) {
-                                tr.content = flatten_content_blocks(*trc);
+                                if (trc->kind == JsonVal::JArr) {
+                                    std::string tr_text;
+                                    std::vector<ChatContentPart> tr_parts;
+                                    for (size_t tr_pi = 0; tr_pi < trc->arr.size(); ++tr_pi) {
+                                        const auto& tb = trc->arr[tr_pi];
+                                        if (tb.kind == JsonVal::JStr) {
+                                            tr_text += tb.str;
+                                            if (!tb.str.empty()) {
+                                                tr_parts.push_back(ChatContentPart{ChatContentPart::Kind::Text, tb.str, -1});
+                                            }
+                                        } else if (tb.kind == JsonVal::JObj) {
+                                            const auto* ttp = tb.get("type");
+                                            const std::string tbt = (ttp && ttp->kind == JsonVal::JStr) ? ttp->str : "";
+                                            if (tbt == "image" || tbt == "image_url") {
+                                                ImageInput img;
+                                                const bool ok = (tbt == "image")
+                                                    ? parse_anthropic_image_block(tb, static_cast<int32_t>(tr_pi), img, err_out)
+                                                    : parse_openai_image_url_block(tb, static_cast<int32_t>(tr_pi), img, err_out);
+                                                if (!ok) return false;
+                                                ++total_images_seen;
+                                                if (total_images_seen > kMaxImagesPerRequest) {
+                                                    err_out = "Too many images in request (max 16 images per request)";
+                                                    return false;
+                                                }
+                                                const int32_t local_idx = static_cast<int32_t>(tr.images.size());
+                                                tr.images.push_back(std::move(img));
+                                                tr_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
+                                            } else if (tbt.empty() || tbt == "text") {
+                                                if (const auto* ttx = tb.get("text"); ttx && ttx->kind == JsonVal::JStr) {
+                                                    tr_text += ttx->str;
+                                                    if (!ttx->str.empty()) {
+                                                        tr_parts.push_back(ChatContentPart{ChatContentPart::Kind::Text, ttx->str, -1});
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    tr.content = std::move(tr_text);
+                                    if (!tr.images.empty()) {
+                                        tr.parts = std::move(tr_parts);
+                                    }
+                                } else {
+                                    tr.content = flatten_content_blocks(*trc);
+                                }
                             }
                             tool_results.push_back(std::move(tr));
+                        } else if (btype == "image_url") {
+                            ImageInput img;
+                            if (!parse_openai_image_url_block(blk, static_cast<int32_t>(part_i), img, err_out)) {
+                                return false;
+                            }
+                            ++total_images_seen;
+                            if (total_images_seen > kMaxImagesPerRequest) {
+                                err_out = "Too many images in request (max 16 images per request)";
+                                return false;
+                            }
+                            const int32_t local_idx = static_cast<int32_t>(cm.images.size());
+                            cm.images.push_back(std::move(img));
+                            ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
+                        } else if (btype == "image") {
+                            ImageInput img;
+                            if (!parse_anthropic_image_block(blk, static_cast<int32_t>(part_i), img, err_out)) {
+                                return false;
+                            }
+                            ++total_images_seen;
+                            if (total_images_seen > kMaxImagesPerRequest) {
+                                err_out = "Too many images in request (max 16 images per request)";
+                                return false;
+                            }
+                            const int32_t local_idx = static_cast<int32_t>(cm.images.size());
+                            cm.images.push_back(std::move(img));
+                            ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
                         } else if (btype.empty() || btype == "text") {
                             if (const auto* tx = blk.get("text"); tx && tx->kind == JsonVal::JStr) {
                                 text_accum += tx->str;
+                                if (!tx->str.empty()) {
+                                    ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Text, tx->str, -1});
+                                }
                             }
                         }
                     }
                     cm.content = std::move(text_accum);
+                    if (!cm.images.empty()) {
+                        cm.parts = std::move(ordered_parts);
+                    }
                     if (!tool_results.empty()) {
-                        for (auto& tr : tool_results) req.messages.push_back(std::move(tr));
-                        if (!cm.content.empty() || !cm.reasoning_content.empty() || !cm.tool_calls.empty()) {
-                            req.messages.push_back(std::move(cm));
+                        for (auto& tr : tool_results) push_message_with_images(std::move(tr));
+                        if (!cm.content.empty() || !cm.reasoning_content.empty() || !cm.tool_calls.empty() || !cm.images.empty()) {
+                            push_message_with_images(std::move(cm));
                         }
                         continue;
                     }
                 } else {
                     cm.content = cp ? flatten_content_blocks(*cp) : "";
                 }
-                req.messages.push_back(std::move(cm));
+                push_message_with_images(std::move(cm));
             }
         }
         return true;
+    }
+
+    static bool parse_request_json_checked(const std::string& body, const std::string& def_model, GenerateRequest& req) {
+        std::string unused_err;
+        return parse_request_json_checked(body, def_model, req, unused_err);
     }
 
     static bool parse_completions_request_json_checked(
@@ -1705,6 +1925,8 @@ private:
             << ",\"supports_drafter\":" << (caps.supports_drafter ? "true" : "false")
             << ",\"supports_k4v4\":" << (caps.supports_k4v4 ? "true" : "false")
             << ",\"supports_thinking\":" << (caps.supports_thinking ? "true" : "false")
+            << ",\"supports_vision\":" << (caps.supports_vision ? "true" : "false")
+            << ",\"vision_arch\":\"" << json_escape(caps.vision_arch) << "\""
             << ",\"max_ctx\":" << caps.max_ctx
             << ",\"limits\":{"
             << "\"max_slots\":" << caps.limits.max_slots
@@ -2289,7 +2511,7 @@ private:
                                     }
                                 }
                                 if (overflow || parsed_cl > kMaxBodyBytes) {
-                                    send_json(s, 413, "Payload Too Large", "{\"error\":\"Request body exceeds 32 MiB limit\"}");
+                                    send_json(s, 413, "Payload Too Large", "{\"error\":\"Request body exceeds 64 MiB limit\"}");
                                     return;
                                 }
                                 content_len = parsed_cl;
@@ -2308,7 +2530,7 @@ private:
             }
             if (header_end != std::string::npos) {
                 if (raw.size() > header_end + 4 + kMaxBodyBytes) {
-                    send_json(s, 413, "Payload Too Large", "{\"error\":\"Request body exceeds 32 MiB limit\"}");
+                    send_json(s, 413, "Payload Too Large", "{\"error\":\"Request body exceeds 64 MiB limit\"}");
                     return;
                 }
                 if (raw.size() >= header_end + 4 + content_len) break;
@@ -2377,6 +2599,8 @@ private:
                         << ",\"supports_drafter\":" << (caps.supports_drafter ? "true" : "false")
                         << ",\"supports_k4v4\":" << (caps.supports_k4v4 ? "true" : "false")
                         << ",\"supports_thinking\":" << (caps.supports_thinking ? "true" : "false")
+                        << ",\"supports_vision\":" << (caps.supports_vision ? "true" : "false")
+                        << ",\"vision_arch\":\"" << json_escape(caps.vision_arch) << "\""
                         << ",\"max_ctx\":" << caps.max_ctx << "}}]}";
                 send_json(s, 200, "OK", def_cat.str());
             }
@@ -2418,13 +2642,23 @@ private:
             return;
         }
         if (req_line.rfind("GET /health", 0) == 0) {
-            std::string esc_arch, h_extra;
+            std::string esc_arch, h_extra, vis_arch;
+            bool sup_vis = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 esc_arch = escaped_arch_;
                 h_extra = health_extra_json_;
+                sup_vis = active_meta_.capabilities.supports_vision;
+                vis_arch = active_meta_.capabilities.vision_arch;
             }
             std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            if (h_extra.find("\"supports_vision\"") == std::string::npos) {
+                payload += ",\"supports_vision\":";
+                payload += (sup_vis ? "true" : "false");
+            }
+            if (h_extra.find("\"vision_arch\"") == std::string::npos) {
+                payload += ",\"vision_arch\":\"" + json_escape(vis_arch) + "\"";
+            }
             if (!h_extra.empty()) {
                 payload += ",";
                 payload += h_extra;
@@ -2439,13 +2673,23 @@ private:
                 std::lock_guard<std::mutex> lk(status_mu_);
                 lt = last_timings_json_;
             }
-            std::string esc_arch, h_extra;
+            std::string esc_arch, h_extra, vis_arch;
+            bool sup_vis = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 esc_arch = escaped_arch_;
                 h_extra = health_extra_json_;
+                sup_vis = active_meta_.capabilities.supports_vision;
+                vis_arch = active_meta_.capabilities.vision_arch;
             }
             std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            if (h_extra.find("\"supports_vision\"") == std::string::npos) {
+                payload += ",\"supports_vision\":";
+                payload += (sup_vis ? "true" : "false");
+            }
+            if (h_extra.find("\"vision_arch\"") == std::string::npos) {
+                payload += ",\"vision_arch\":\"" + json_escape(vis_arch) + "\"";
+            }
             if (!h_extra.empty()) {
                 payload += ",";
                 payload += h_extra;
@@ -2464,7 +2708,10 @@ private:
             }
             send_json(s, 200, "OK",
                 "{\"object\":\"list\",\"data\":[{\"id\":\"" + esc_mid +
-                "\",\"object\":\"model\",\"owned_by\":\"phylotic\",\"capabilities\":" +
+                "\",\"object\":\"model\",\"owned_by\":\"phylotic\",\"supports_vision\":" +
+                (caps.supports_vision ? "true" : "false") +
+                ",\"vision_arch\":\"" + json_escape(caps.vision_arch) +
+                "\",\"capabilities\":" +
                 format_capabilities_json(caps) + "}]}");
             return;
         }
@@ -2779,15 +3026,25 @@ private:
             }
             std::string cur_model_id, cur_esc_model_id;
             std::shared_ptr<const IChatTemplate> tmpl;
+            bool cur_supports_vision = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 cur_model_id = model_id_;
                 cur_esc_model_id = escaped_model_id_;
                 tmpl = chat_template_;
+                cur_supports_vision = active_meta_.capabilities.supports_vision;
             }
             GenerateRequest req;
-            if (!parse_request_json_checked(body, cur_model_id, req)) {
-                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+            std::string parse_err;
+            if (!parse_request_json_checked(body, cur_model_id, req, parse_err)) {
+                const std::string err_msg = parse_err.empty() ? "Invalid JSON request body" : parse_err;
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"" + json_escape(err_msg) + "\"}}");
+                return;
+            }
+            if (!req.images.empty() && !cur_supports_vision) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"vision_not_supported\",\"message\":\"Image inputs are not supported by the active model/runner (supports_vision=false)\"}}");
                 return;
             }
             if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {
@@ -3067,15 +3324,25 @@ private:
             // Native Anthropic Messages API (Claude Code compatible: thinking + text + tool_use SSE & JSON!)
             std::string cur_model_id, cur_esc_model_id;
             std::shared_ptr<const IChatTemplate> tmpl;
+            bool cur_supports_vision = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 cur_model_id = model_id_;
                 cur_esc_model_id = escaped_model_id_;
                 tmpl = chat_template_;
+                cur_supports_vision = active_meta_.capabilities.supports_vision;
             }
             GenerateRequest req;
-            if (!parse_request_json_checked(body, cur_model_id, req)) {
-                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+            std::string parse_err;
+            if (!parse_request_json_checked(body, cur_model_id, req, parse_err)) {
+                const std::string err_msg = parse_err.empty() ? "Invalid JSON request body" : parse_err;
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"" + json_escape(err_msg) + "\"}}");
+                return;
+            }
+            if (!req.images.empty() && !cur_supports_vision) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"vision_not_supported\",\"message\":\"Image inputs are not supported by the active model/runner (supports_vision=false)\"}}");
                 return;
             }
             if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {

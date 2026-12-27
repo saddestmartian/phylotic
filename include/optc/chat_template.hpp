@@ -8,6 +8,8 @@
 #include "json_mini.hpp"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <set>
@@ -19,6 +21,27 @@
 #include <vector>
 
 namespace optc {
+
+inline constexpr size_t kMaxImagesPerRequest = 16;
+inline constexpr size_t kMaxImageBase64Bytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB per image
+
+#ifndef OPTC_IMAGE_INPUT_DEFINED
+#define OPTC_IMAGE_INPUT_DEFINED
+struct ImageInput {
+    std::string media_type;   // e.g. "image/png", "image/jpeg", "image/webp"
+    std::string data_base64;  // raw base64 payload (data URI prefix stripped)
+    std::string detail;       // optional OpenAI "auto" | "low" | "high"
+    int32_t     msg_index = -1;
+    int32_t     part_index = -1;
+};
+#endif
+
+struct ChatContentPart {
+    enum class Kind : uint8_t { Text = 0, Image = 1 };
+    Kind        kind = Kind::Text;
+    std::string text;
+    int32_t     image_index = -1; // index into ChatMessage::images when kind == Kind::Image
+};
 
 struct ToolCallSpec {
     std::string id;
@@ -32,7 +55,244 @@ struct ChatMessage {
     std::string reasoning_content;
     std::string tool_call_id;
     std::vector<ToolCallSpec> tool_calls;
+    std::vector<ImageInput> images;
+    std::vector<ChatContentPart> parts; // Optional ordered text/image segments for exact image placement
 };
+
+inline constexpr std::string_view kQwenVlImagePlaceholder = "<|vision_start|><|image_pad|><|vision_end|>";
+inline constexpr std::string_view kPixtralImagePlaceholder = "[IMG]";
+inline constexpr std::string_view kMuseImagePlaceholder = "<|image|>";
+inline constexpr std::string_view kPlainImagePlaceholder = "<image>";
+
+namespace multimodal_detail {
+
+inline bool starts_with_ascii_ci(std::string_view s, std::string_view prefix_lower) noexcept {
+    if (s.size() < prefix_lower.size()) return false;
+    for (size_t i = 0; i < prefix_lower.size(); ++i) {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != prefix_lower[i]) return false;
+    }
+    return true;
+}
+
+inline bool ends_with_ascii_ci(std::string_view s, std::string_view suffix_lower) noexcept {
+    if (s.size() < suffix_lower.size()) return false;
+    const size_t off = s.size() - suffix_lower.size();
+    for (size_t i = 0; i < suffix_lower.size(); ++i) {
+        char c = s[off + i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != suffix_lower[i]) return false;
+    }
+    return true;
+}
+
+inline bool has_image_parts(const ChatMessage& m) noexcept {
+    for (const auto& part : m.parts) {
+        if (part.kind == ChatContentPart::Kind::Image) return true;
+    }
+    return false;
+}
+
+template <typename EmitTextFn>
+inline void render_message_body(
+    std::string& out,
+    const ChatMessage& m,
+    std::string_view image_placeholder,
+    EmitTextFn&& emit_text)
+{
+    const bool parts_have_images = has_image_parts(m);
+    if (m.images.empty() && !parts_have_images) {
+        emit_text(out, m.content);
+        return;
+    }
+    if (!m.parts.empty() && parts_have_images) {
+        for (const auto& part : m.parts) {
+            if (part.kind == ChatContentPart::Kind::Image) {
+                out.append(image_placeholder.data(), image_placeholder.size());
+            } else if (!part.text.empty()) {
+                emit_text(out, part.text);
+            }
+        }
+        return;
+    }
+    for (size_t i = 0; i < m.images.size(); ++i) {
+        out.append(image_placeholder.data(), image_placeholder.size());
+    }
+    emit_text(out, m.content);
+}
+
+} // namespace multimodal_detail
+
+inline bool validate_image_media_type(
+    std::string_view raw_media_type,
+    std::string& out_media_type,
+    std::string& out_err)
+{
+    out_media_type.clear();
+    out_err.clear();
+    if (raw_media_type.empty()) {
+        out_err = "Missing image media_type (allowed: image/png, image/jpeg, image/jpg, image/webp, image/bmp)";
+        return false;
+    }
+    std::string lower;
+    lower.reserve(raw_media_type.size());
+    for (char c : raw_media_type) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        lower.push_back(c);
+    }
+    if (lower == "image/png" || lower == "image/jpeg" || lower == "image/webp" || lower == "image/bmp") {
+        out_media_type = std::move(lower);
+        return true;
+    }
+    if (lower == "image/jpg") {
+        out_media_type = "image/jpeg";
+        return true;
+    }
+    out_err = "Unsupported image media_type '" + lower +
+              "' (allowed: image/png, image/jpeg, image/jpg, image/webp, image/bmp)";
+    return false;
+}
+
+inline bool validate_image_base64_payload(
+    std::string_view raw_base64,
+    std::string& out_base64,
+    std::string& out_err)
+{
+    out_base64.clear();
+    out_err.clear();
+    if (raw_base64.empty()) {
+        out_err = "Image base64 payload is empty";
+        return false;
+    }
+    if (raw_base64.size() > kMaxImageBase64Bytes) {
+        out_err = "Image base64 payload exceeds 32 MiB limit";
+        return false;
+    }
+    std::string cleaned;
+    cleaned.reserve(raw_base64.size());
+    size_t pad_count = 0;
+    for (char c : raw_base64) {
+        if (c == '\r' || c == '\n') {
+            continue;
+        }
+        if (c == '=') {
+            ++pad_count;
+            if (pad_count > 2) {
+                out_err = "Invalid base64 payload: excessive '=' padding";
+                return false;
+            }
+            cleaned.push_back(c);
+            continue;
+        }
+        if (pad_count > 0) {
+            out_err = "Invalid base64 payload: non-padding character after '='";
+            return false;
+        }
+        const bool ok =
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '+' || c == '/';
+        if (!ok) {
+            out_err = "Invalid base64 payload: illegal character";
+            return false;
+        }
+        cleaned.push_back(c);
+    }
+    if (cleaned.empty()) {
+        out_err = "Image base64 payload is empty";
+        return false;
+    }
+    if (cleaned.size() > kMaxImageBase64Bytes) {
+        out_err = "Image base64 payload exceeds 32 MiB limit";
+        return false;
+    }
+    if ((cleaned.size() % 4u) == 1u || (pad_count > 0 && (cleaned.size() % 4u) != 0u)) {
+        out_err = "Invalid base64 payload length/padding";
+        return false;
+    }
+    out_base64 = std::move(cleaned);
+    return true;
+}
+
+inline bool validate_image_base64_input(
+    std::string_view raw_media_type,
+    std::string_view raw_base64,
+    std::string& out_media_type,
+    std::string& out_base64,
+    std::string& out_err)
+{
+    out_media_type.clear();
+    out_base64.clear();
+    out_err.clear();
+    if (!validate_image_media_type(raw_media_type, out_media_type, out_err)) {
+        return false;
+    }
+    if (!validate_image_base64_payload(raw_base64, out_base64, out_err)) {
+        out_media_type.clear();
+        return false;
+    }
+    return true;
+}
+
+inline bool parse_data_image_uri(
+    const std::string& uri,
+    std::string& out_media_type,
+    std::string& out_base64,
+    std::string& out_err)
+{
+    out_media_type.clear();
+    out_base64.clear();
+    out_err.clear();
+
+    if (uri.empty()) {
+        out_err = "Image URI is empty";
+        return false;
+    }
+
+    std::string_view sv(uri);
+    std::string_view trimmed_lead = sv;
+    while (!trimmed_lead.empty() &&
+           (trimmed_lead.front() == ' ' || trimmed_lead.front() == '\t' ||
+            trimmed_lead.front() == '\r' || trimmed_lead.front() == '\n')) {
+        trimmed_lead.remove_prefix(1);
+    }
+
+    // Fail closed on remote/local URL schemes to block SSRF.
+    static constexpr std::string_view kBlockedSchemes[] = {
+        "http://", "https://", "file://", "file:", "ftp://", "ftps://",
+        "gopher://", "ws://", "wss://", "dict://", "ldap://", "sftp://"
+    };
+    for (std::string_view scheme : kBlockedSchemes) {
+        if (multimodal_detail::starts_with_ascii_ci(trimmed_lead, scheme)) {
+            out_err = "External/remote image URLs (http://, https://, file://, etc.) are rejected for SSRF protection; "
+                      "provide an inline data:image/<png|jpeg|jpg|webp|bmp>;base64,<payload> URI";
+            return false;
+        }
+    }
+
+    if (!multimodal_detail::starts_with_ascii_ci(sv, "data:")) {
+        out_err = "Unsupported image URI scheme: expected inline data:image/<png|jpeg|jpg|webp|bmp>;base64,<payload>";
+        return false;
+    }
+
+    const size_t comma = sv.find(',', 5);
+    if (comma == std::string_view::npos) {
+        out_err = "Malformed data image URI: missing ',' separator";
+        return false;
+    }
+
+    const std::string_view meta = sv.substr(5, comma - 5);
+    if (!multimodal_detail::ends_with_ascii_ci(meta, ";base64")) {
+        out_err = "Malformed data image URI: expected ';base64,' encoding specifier";
+        return false;
+    }
+
+    const std::string_view raw_mime = meta.substr(0, meta.size() - 7);
+    const std::string_view raw_payload = sv.substr(comma + 1);
+    return validate_image_base64_input(raw_mime, raw_payload, out_media_type, out_base64, out_err);
+}
 
 struct ChatTemplateTags {
     std::string think_open;
@@ -214,7 +474,7 @@ inline std::string format_qwen4_chat_prompt(
         size_t est = merged_sys.size() + reasoning_instructions.size() + 1024;
         for (const auto& tj : tools_json) est += tj.size() + 2;
         for (size_t i = start_idx; i < msgs.size(); ++i) {
-            est += msgs[i].content.size() + msgs[i].reasoning_content.size() + 64;
+            est += msgs[i].content.size() + msgs[i].reasoning_content.size() + msgs[i].images.size() * 48 + 64;
         }
         p.reserve(est);
     }
@@ -257,13 +517,18 @@ inline std::string format_qwen4_chat_prompt(
         p += "<|im_end|>\n";
     }
 
+    auto emit_raw = [](std::string& dst, std::string_view s) {
+        dst.append(s.data(), s.size());
+    };
     for (size_t i = start_idx; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         if (m.role == "tool") {
             if (i == start_idx || msgs[i - 1].role != "tool") {
                 p += "<|im_start|>user";
             }
-            p += "\n<tool_response>\n" + m.content + "\n</tool_response>";
+            p += "\n<tool_response>\n";
+            multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_raw);
+            p += "\n</tool_response>";
             if (i + 1 >= msgs.size() || msgs[i + 1].role != "tool") {
                 p += "<|im_end|>\n";
             }
@@ -287,7 +552,9 @@ inline std::string format_qwen4_chat_prompt(
             p += "<|im_end|>\n";
         } else {
             const std::string role = (m.role == "developer") ? "system" : m.role;
-            p += "<|im_start|>" + role + "\n" + m.content + "<|im_end|>\n";
+            p += "<|im_start|>" + role + "\n";
+            multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_raw);
+            p += "<|im_end|>\n";
         }
     }
 
@@ -330,6 +597,7 @@ public:
 
     virtual const char* name() const noexcept = 0;
     virtual const ChatTemplateTags& tags() const noexcept = 0;
+    virtual std::string_view image_placeholder_token() const noexcept { return {}; }
 
     virtual std::string format_prompt(
         const std::vector<ChatMessage>& msgs,
@@ -391,6 +659,7 @@ public:
 
     const char* name() const noexcept override { return "qwen4"; }
     const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    std::string_view image_placeholder_token() const noexcept override { return kQwenVlImagePlaceholder; }
     const std::string& default_reasoning_effort() const noexcept { return default_reasoning_effort_; }
 
     std::string format_prompt(
@@ -447,16 +716,22 @@ public:
 
     const char* name() const noexcept override { return "plain"; }
     const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    std::string_view image_placeholder_token() const noexcept override { return kPlainImagePlaceholder; }
 
     std::string format_prompt(
         const std::vector<ChatMessage>& msgs,
         bool /*enable_thinking*/ = false,
         const std::vector<std::string>& /*tools_json*/ = {}) const override
     {
+        auto emit_raw = [](std::string& dst, std::string_view s) {
+            dst.append(s.data(), s.size());
+        };
         std::string out;
         for (const auto& m : msgs) {
             const std::string role = (m.role == "developer") ? "system" : m.role;
-            out += role + ": " + m.content + "\n";
+            out += role + ": ";
+            multimodal_detail::render_message_body(out, m, kPlainImagePlaceholder, emit_raw);
+            out += "\n";
         }
         out += "assistant: ";
         return out;
@@ -1032,7 +1307,7 @@ inline std::string format_muse_chat_prompt(
     size_t est_bytes = 2560;
     for (const auto& tj : tools_json) est_bytes += tj.size() + 96;
     for (const auto& m : msgs) {
-        est_bytes += m.content.size() + m.reasoning_content.size() + 80;
+        est_bytes += m.content.size() + m.reasoning_content.size() + m.images.size() * 16 + 80;
         for (const auto& tc : m.tool_calls) {
             est_bytes += tc.name.size() + tc.arguments_json.size() + 128;
         }
@@ -1086,15 +1361,18 @@ inline std::string format_muse_chat_prompt(
         const std::string& role = m.role;
         const char* end_token = (i + 1 < msgs.size() && msgs[i + 1].role == role) ? "<|eom|>" : "<|eot|>";
 
+        auto emit_muse_esc = [](std::string& dst, std::string_view s) {
+            muse_detail::append_escaped(dst, s);
+        };
         if (role == "system" || role == "developer") {
             out.append("<|start|>");
             out.append(role);
             out.append("<|message|>");
-            muse_detail::append_escaped(out, m.content);
+            multimodal_detail::render_message_body(out, m, kMuseImagePlaceholder, emit_muse_esc);
             out.append("<|eot|>");
         } else if (role == "user") {
             out.append("<|start|>user<|message|>");
-            muse_detail::append_escaped(out, m.content);
+            multimodal_detail::render_message_body(out, m, kMuseImagePlaceholder, emit_muse_esc);
             out.append("<|eot|>");
         } else if (role == "tool") {
             std::string_view tname = m.tool_call_id;
@@ -1132,7 +1410,7 @@ inline std::string format_muse_chat_prompt(
             out.append("<|message|><tool_output name=\"");
             muse_detail::append_escaped_attr(out, tname);
             out.append("\">\n");
-            muse_detail::append_escaped(out, m.content);
+            multimodal_detail::render_message_body(out, m, kMuseImagePlaceholder, emit_muse_esc);
             out.append("\n</tool_output><|eot|>");
         } else if (role == "assistant") {
             if (!m.reasoning_content.empty()) {
@@ -1450,6 +1728,7 @@ public:
 
     const char* name() const noexcept override { return "muse"; }
     const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    std::string_view image_placeholder_token() const noexcept override { return kMuseImagePlaceholder; }
 
     std::string format_prompt(
         const std::vector<ChatMessage>& msgs,
@@ -1590,7 +1869,7 @@ inline std::string format_mistral_chat_prompt(
         if (m.role == "system" || m.role == "developer") {
             system_prompt = m.content;
         }
-        est += m.content.size() + m.reasoning_content.size() + 48;
+        est += m.content.size() + m.reasoning_content.size() + m.images.size() * 8 + 48;
         for (const auto& tc : m.tool_calls) {
             est += tc.name.size() + tc.arguments_json.size() + 24;
         }
@@ -1624,12 +1903,15 @@ inline std::string format_mistral_chat_prompt(
     out.append(enable_thinking ? "high" : "none");
     out.append("\"}[/MODEL_SETTINGS]");
 
+    auto emit_raw = [](std::string& dst, std::string_view s) {
+        dst.append(s.data(), s.size());
+    };
     for (const auto& m : msgs) {
         if (m.role == "system" || m.role == "developer") {
             continue;
         } else if (m.role == "user") {
             out.append("[INST]");
-            out.append(m.content);
+            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_raw);
             out.append("[/INST]");
         } else if (m.role == "assistant") {
             if (!m.reasoning_content.empty()) {
@@ -1647,7 +1929,7 @@ inline std::string format_mistral_chat_prompt(
             out.append("</s>");
         } else if (m.role == "tool") {
             out.append("[TOOL_RESULTS]");
-            out.append(m.content);
+            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_raw);
             out.append("[/TOOL_RESULTS]");
         }
     }
@@ -1793,6 +2075,7 @@ public:
 
     const char* name() const noexcept override { return "mistral_tekken"; }
     const ChatTemplateTags& tags() const noexcept override { return tags_; }
+    std::string_view image_placeholder_token() const noexcept override { return kPixtralImagePlaceholder; }
 
     std::string format_prompt(
         const std::vector<ChatMessage>& msgs,
