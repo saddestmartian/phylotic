@@ -404,7 +404,7 @@ void test_suite_1_registry() {
 
     CHECK(reg.unregister_runner("custom_test_runner_z"));
     CHECK(!reg.contains("custom_test_runner_z"));
-    std::printf("  [PASS 1/6] RunnerRegistry self-registration, lookup, listing, KV validation, & override rules\n");
+    std::printf("  [PASS 1/7] RunnerRegistry self-registration, lookup, listing, KV validation, & override rules\n");
 }
 
 // =============================================================================
@@ -441,6 +441,30 @@ void test_suite_2_factory_dispatch() {
         try {
             (void)create_model_runner(cfg, tok, nullptr, tmpl, nullptr);
         } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        CHECK(threw);
+    }
+
+    // 2C-bis. Whitespace-only or empty `--section runner=   ` fails closed (A2-LOW-12).
+    for (const char* bad_key : {"", "   ", "\t \r\n"}) {
+        ServerConfig cfg;
+        cfg.sections["runner"] = bad_key;
+        bool threw = false;
+        try {
+            (void)create_model_runner(cfg, tok, nullptr, tmpl, nullptr);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        CHECK(threw);
+
+        // Also fail closed when parsed_meta is present!
+        cfg.model_path = "synthetic_ref.jane";
+        const ParsedModelMeta meta = make_ref_meta(256);
+        threw = false;
+        try {
+            (void)create_model_runner(cfg, tok, nullptr, tmpl, &meta);
+        } catch (const std::invalid_argument&) {
             threw = true;
         }
         CHECK(threw);
@@ -488,7 +512,7 @@ void test_suite_2_factory_dispatch() {
         CHECK(g_builtin_qwen4_calls.load(std::memory_order_relaxed) == before + 1);
     }
 
-    std::printf("  [PASS 2/6] create_model_runner dispatch (reference_modular_v1, --section runner, override, built-in fallback)\n");
+    std::printf("  [PASS 2/7] create_model_runner dispatch (reference_modular_v1, --section runner, override, built-in fallback)\n");
 }
 
 // =============================================================================
@@ -536,7 +560,7 @@ void test_suite_3_runner_base_kv_and_json() {
         CHECK(msg.find("bf16") != std::string::npos && msg.find("k8v8") != std::string::npos && msg.find("k4v4") != std::string::npos);
     }
 
-    std::printf("  [PASS 3/6] RunnerBase KV mode validation (fail-closed), ServerConfig sections, diagnostics, & EOS\n");
+    std::printf("  [PASS 3/7] RunnerBase KV mode validation (fail-closed), ServerConfig sections, diagnostics, & EOS\n");
 }
 
 // =============================================================================
@@ -616,7 +640,7 @@ void test_suite_4_radix_and_disk_kv_roundtrip() {
     CHECK(s3.cache_n == s2.prompt_tokens); // Exact warmed full-prompt hit!
     CHECK(runner->prefix_kit().stats().total_vram_bytes == 0);
 
-    std::printf("  [PASS 4/6] RadixPrefixPool + DiskKvCache round-trip (flushed=%zu, warmed=%zu, 0 B idle VRAM)\n",
+    std::printf("  [PASS 4/7] RadixPrefixPool + DiskKvCache round-trip (flushed=%zu, warmed=%zu, 0 B idle VRAM)\n",
                 flushed, warmed);
 }
 
@@ -680,7 +704,7 @@ void test_suite_5_vision_encoder_attach() {
     CHECK(!runner->encode_images(too_many, nullptr, vis_out, err));
     CHECK(err.find("max_images_per_request") != std::string::npos);
 
-    std::printf("  [PASS 5/6] Mock IVisionEncoder attach + hidden-size mismatch fail-closed + encode_images\n");
+    std::printf("  [PASS 5/7] Mock IVisionEncoder attach + hidden-size mismatch fail-closed + encode_images\n");
 }
 
 // =============================================================================
@@ -703,7 +727,240 @@ void test_suite_6_reusable_conformance_harness() {
     exp.model_hidden_size = 256;
 
     run_e10_runner_conformance_suite(*runner, exp);
-    std::printf("  [PASS 6/6] Reusable E10 Conformance Harness (logprobs, telemetry, JSON, vision, determinism)\n");
+    std::printf("  [PASS 6/7] Reusable E10 Conformance Harness (logprobs, telemetry, JSON, vision, determinism)\n");
+}
+
+// =============================================================================
+// Suite 7: Axis-2 Pro Review Regressions (HIGH-4, HIGH-5, HIGH-6, MED-10)
+// =============================================================================
+class ZeroHiddenTestRunner final : public RunnerBase {
+public:
+    ZeroHiddenTestRunner(
+        const ServerConfig& cfg,
+        std::shared_ptr<ITokenizer> tok,
+        std::shared_ptr<const IChatTemplate> tmpl,
+        const ParsedModelMeta& meta)
+        : RunnerBase([&]() {
+              RunnerInitParams p;
+              p.cfg = cfg;
+              p.tokenizer = std::move(tok);
+              p.chat_template = std::move(tmpl);
+              p.parsed_meta = meta;
+              p.arch_key = "zero_hidden_test_runner";
+              p.supported_kv_modes = {RequestedKvMode::Bf16};
+              p.default_kv_mode = RequestedKvMode::Bf16;
+              p.supports_vision_section = true;
+              return p;
+          }()) {}
+
+    int idle_release_calls = 0;
+    int node_release_calls = 0;
+    int vision_changed_calls = 0;
+
+protected:
+    GenerateStats on_generate(const RunnerGenerateContext& ctx) override {
+        // Insert a node with dummy VRAM handle to verify IdleVramGuard invokes virtual hooks!
+        if (!ctx.prompt_tokens.empty()) {
+            (void)prefix_kit_.store_prefix(
+                ctx.prompt_tokens, std::vector<uint8_t>{1, 2, 3, 4}, 4, /*vram_bytes=*/64, /*kv_page_id=*/7);
+        }
+        GenerateStats st;
+        st.prompt_tokens = static_cast<int>(ctx.prompt_tokens.size());
+        return st;
+    }
+
+    void on_release_vram_node(const RadixPrefixPool<std::vector<uint8_t>>::Node& node) override {
+        if (node.kv_page_id == 7) {
+            ++node_release_calls;
+        }
+    }
+
+    void on_idle_vram_release() override {
+        ++idle_release_calls;
+    }
+
+    void on_vision_encoder_changed() override {
+        ++vision_changed_calls;
+    }
+};
+
+void test_suite_7_axis2_regressions() {
+    auto tok = std::make_shared<ByteMockTokenizer>();
+    auto tmpl = create_chat_template("plain");
+
+    // 7A. Cross-image prefix cache isolation (A2-HIGH-4):
+    // Same prompt text + different images MUST NOT trigger a false prefix cache hit or pollute prefix_kit_.
+    {
+        ServerConfig cfg;
+        const ParsedModelMeta meta = make_ref_meta(256);
+        auto runner = std::make_unique<ReferenceModularRunner>(cfg, tok, nullptr, tmpl, meta);
+        auto enc = std::make_shared<MockVisionEncoder>(VisionArch::QWEN_VL, 256, /*max_imgs=*/4);
+        std::string verr;
+        CHECK(runner->attach_vision_encoder(enc, verr));
+        CHECK(verr.empty());
+
+        GenerateRequest text_seed;
+        text_seed.use_raw_prompt = true;
+        text_seed.raw_prompt = "Describe the image in detail.";
+        text_seed.max_tokens = 16;
+        (void)runner->generate(text_seed, [](const std::string&) { return true; });
+        const size_t nodes_before_img = runner->prefix_kit().stats().node_count;
+        CHECK(nodes_before_img >= 1);
+
+        GenerateRequest req_a = text_seed;
+        ImageInput img_a;
+        img_a.media_type = "image/png";
+        img_a.data_base64 = "AAAA_IMAGE_ONE";
+        req_a.images.push_back(img_a);
+
+        const GenerateStats sa = runner->generate(req_a, [](const std::string&) { return true; });
+        CHECK(sa.cache_n == 0); // Must bypass text-only prefix cache when images are present!
+        CHECK(runner->last_encoded_vision_tokens() == 16);
+        CHECK(runner->prefix_kit().stats().node_count == nodes_before_img);
+
+        GenerateRequest req_b = req_a;
+        req_b.images[0].data_base64 = "BBBB_IMAGE_TWO";
+        const GenerateStats sb = runner->generate(req_b, [](const std::string&) { return true; });
+        CHECK(sb.cache_n == 0); // No false cache hit across distinct images!
+        CHECK(runner->last_encoded_vision_tokens() == 16);
+        CHECK(runner->prefix_kit().stats().node_count == nodes_before_img);
+        CHECK(enc->encode_calls == 2);
+    }
+
+    // 7B. prefix_kit_ cleared on vision encoder swap & detach (A2-HIGH-4 / A2-HIGH-5).
+    {
+        ServerConfig cfg;
+        const ParsedModelMeta meta = make_ref_meta(256);
+        auto runner = std::make_unique<ReferenceModularRunner>(cfg, tok, nullptr, tmpl, meta);
+
+        GenerateRequest text_req;
+        text_req.use_raw_prompt = true;
+        text_req.raw_prompt = "Cached text prompt before vision attach.";
+        text_req.max_tokens = 8;
+        (void)runner->generate(text_req, [](const std::string&) { return true; });
+        CHECK(runner->prefix_kit().stats().node_count >= 1);
+
+        auto enc1 = std::make_shared<MockVisionEncoder>(VisionArch::QWEN_VL, 256);
+        std::string verr;
+        CHECK(runner->attach_vision_encoder(enc1, verr));
+        CHECK(runner->prefix_kit().stats().node_count == 0); // Cleared on attach!
+
+        (void)runner->generate(text_req, [](const std::string&) { return true; });
+        CHECK(runner->prefix_kit().stats().node_count >= 1);
+
+        auto enc2 = std::make_shared<MockVisionEncoder>(VisionArch::PIXTRAL, 256);
+        CHECK(runner->attach_vision_encoder(enc2, verr));
+        CHECK(runner->prefix_kit().stats().node_count == 0); // Cleared on swap!
+        CHECK(runner->info().vision_arch == "pixtral");
+
+        (void)runner->generate(text_req, [](const std::string&) { return true; });
+        CHECK(runner->prefix_kit().stats().node_count >= 1);
+
+        runner->detach_vision_encoder();
+        CHECK(runner->prefix_kit().stats().node_count == 0); // Cleared on detach!
+        CHECK(!runner->has_vision_encoder());
+        CHECK(!runner->info().supports_vision);
+        CHECK(runner->info().vision_arch.empty());
+    }
+
+    // 7C. RunnerPrefixKit::store_prefix oversized ram_bytes > max_ram_bytes_ returns kInvalidNode (A2-MED-10).
+    {
+        RunnerPrefixKit<std::vector<uint8_t>> kit(/*chunk_tokens=*/1, /*max_ram_bytes=*/64);
+        const std::vector<int32_t> t1 = {1, 2, 3, 4};
+        const std::vector<int32_t> t2 = {5, 6, 7, 8};
+
+        const auto id_ok = kit.store_prefix(t1, std::vector<uint8_t>(32, 0xAB), /*ram_bytes=*/32);
+        CHECK(id_ok != RunnerPrefixKit<std::vector<uint8_t>>::Pool::kInvalidNode);
+        CHECK(kit.stats().node_count == 1);
+
+        const auto id_over = kit.store_prefix(t2, std::vector<uint8_t>(128, 0xCD), /*ram_bytes=*/128);
+        CHECK(id_over == RunnerPrefixKit<std::vector<uint8_t>>::Pool::kInvalidNode);
+        // Existing cached prefix must remain intact and unaffected!
+        CHECK(kit.stats().node_count == 1);
+        CHECK(kit.match_longest(t1).matched_tokens == t1.size());
+    }
+
+    // 7D. warm_from_disk_custom skips entries whose deserialized ram_bytes > max_ram_bytes_ (A2-MED-10).
+    {
+        const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+        const std::filesystem::path temp_dir =
+            std::filesystem::temp_directory_path() / ("phylotic_e10_warm_cap_" + std::to_string(now_ns));
+        std::error_code ec;
+        std::filesystem::remove_all(temp_dir, ec);
+        struct Cleanup {
+            std::filesystem::path d;
+            ~Cleanup() { std::error_code e; std::filesystem::remove_all(d, e); }
+        } cleanup{temp_dir};
+
+        RunnerPrefixKit<std::vector<uint8_t>> kit(1, 256);
+        kit.configure_disk(temp_dir.string(), 1, "fp_test", "bf16");
+        const std::vector<int32_t> toks = {10, 20, 30, 40};
+        CHECK(kit.store_prefix(toks, std::vector<uint8_t>(16, 1), 16) !=
+              RunnerPrefixKit<std::vector<uint8_t>>::Pool::kInvalidNode);
+        CHECK(kit.flush_to_disk() == 1);
+        kit.clear();
+
+        // Lower RAM budget to 64 bytes, while custom deserializer reports expanded ram_bytes = 512 > 64.
+        kit.set_ram_budget_bytes(64);
+        const size_t warmed = kit.warm_from_disk_custom(
+            [](const std::vector<uint8_t>& raw, std::vector<uint8_t>& out, size_t& ram_bytes) {
+                out = raw;
+                ram_bytes = 512; // Exceeds max_ram_bytes_ (64)
+                return true;
+            });
+        CHECK(warmed == 0);
+        CHECK(kit.stats().node_count == 0);
+    }
+
+    // 7E. expected_text_hidden_size_ <= 0 fails closed on attach_vision_encoder (A2-HIGH-6),
+    //     prefix_ram_mb overflow clamps cleanly, and IdleVramGuard invokes virtual release hooks (A2-MED-10).
+    {
+        ServerConfig cfg;
+        cfg.prefix_ram_mb = (std::numeric_limits<size_t>::max)() / 2; // Would overflow * 1 MiB without clamping!
+        ParsedModelMeta zero_meta;
+        zero_meta.shape.hidden_size = 0; // Unset / invalid hidden size
+        zero_meta.shape.vocab_size = 258;
+        zero_meta.shape.chat_template = "plain";
+
+        ZeroHiddenTestRunner zrunner(cfg, tok, tmpl, zero_meta);
+        CHECK(zrunner.prefix_kit().max_ram_bytes() == (std::numeric_limits<size_t>::max)());
+
+        auto enc = std::make_shared<MockVisionEncoder>(VisionArch::QWEN_VL, 256);
+        std::string verr;
+        CHECK(!zrunner.attach_vision_encoder(enc, verr));
+        CHECK(!verr.empty());
+        CHECK(!zrunner.has_vision_encoder());
+        CHECK(!zrunner.info().supports_vision);
+        CHECK(zrunner.vision_changed_calls == 0);
+
+        GenerateRequest greq;
+        greq.use_raw_prompt = true;
+        greq.raw_prompt = "Trigger idle vram hook";
+        (void)zrunner.generate(greq, [](const std::string&) { return true; });
+        CHECK(zrunner.idle_release_calls == 1);
+        CHECK(zrunner.node_release_calls == 1);
+        CHECK(zrunner.prefix_kit().stats().total_vram_bytes == 0);
+    }
+
+    // 7F. ReferenceModularRunner without `--model` (hidden_size == 0) defaults to expected_text_hidden_size_ == 2048 (A2-HIGH-6).
+    {
+        ServerConfig cfg;
+        cfg.sections["runner"] = "reference_modular_v1";
+        auto runner = create_model_runner(cfg, tok, nullptr, tmpl, nullptr);
+        CHECK(runner != nullptr);
+
+        std::string verr;
+        auto wrong_enc = std::make_shared<MockVisionEncoder>(VisionArch::QWEN_VL, 256);
+        CHECK(!runner->attach_vision_encoder(wrong_enc, verr));
+        CHECK(verr.find("2048") != std::string::npos);
+
+        auto right_enc = std::make_shared<MockVisionEncoder>(VisionArch::QWEN_VL, 2048);
+        CHECK(runner->attach_vision_encoder(right_enc, verr));
+        CHECK(verr.empty());
+        CHECK(runner->info().supports_vision);
+    }
+
+    std::printf("  [PASS 7/7] Axis-2 regressions (cross-image isolation, vision swap clear, oversized store/warm, hidden<=0 fail-closed, idle VRAM hooks)\n");
 }
 
 } // namespace
@@ -716,6 +973,7 @@ int main() {
     test_suite_4_radix_and_disk_kv_roundtrip();
     test_suite_5_vision_encoder_attach();
     test_suite_6_reusable_conformance_harness();
-    std::printf("[ALL PASS] test_runner_sdk_conformance: 6/6 suites passed!\n");
+    test_suite_7_axis2_regressions();
+    std::printf("[ALL PASS] test_runner_sdk_conformance: 7/7 suites passed!\n");
     return 0;
 }

@@ -107,6 +107,30 @@ public:
 };
 #endif
 
+namespace detail {
+
+inline constexpr size_t kRunnerSdkBytesPerMiB = 1024ULL * 1024ULL;
+inline constexpr uint64_t kRunnerSdkBytesPerGiB = 1024ULL * 1024ULL * 1024ULL;
+
+inline constexpr size_t mb_to_bytes_clamped(size_t mb) noexcept {
+    constexpr size_t kMaxSizeT = (std::numeric_limits<size_t>::max)();
+    if (mb > kMaxSizeT / kRunnerSdkBytesPerMiB) {
+        return kMaxSizeT;
+    }
+    return mb * kRunnerSdkBytesPerMiB;
+}
+
+inline constexpr uint64_t gb_to_bytes_clamped(size_t gb) noexcept {
+    constexpr uint64_t kMaxU64 = (std::numeric_limits<uint64_t>::max)();
+    const uint64_t g = static_cast<uint64_t>((std::max)(static_cast<size_t>(1), gb));
+    if (g > kMaxU64 / kRunnerSdkBytesPerGiB) {
+        return kMaxU64;
+    }
+    return g * kRunnerSdkBytesPerGiB;
+}
+
+} // namespace detail
+
 // Shared prefix-cache lifecycle helper composing `RadixPrefixPool<PayloadT>` + `DiskKvCache`
 // with automatic RAM budgeting, deterministic disk envelopes, and strict `0 B` idle VRAM contract.
 template <typename PayloadT = std::vector<uint8_t>>
@@ -121,11 +145,15 @@ public:
     explicit RunnerPrefixKit(size_t chunk_tokens = 1, size_t max_ram_bytes = 256ULL << 20)
         : pool_(chunk_tokens), max_ram_bytes_(max_ram_bytes) {}
 
-    void set_ram_budget_bytes(size_t max_ram_bytes) noexcept {
+    void set_ram_budget_bytes(size_t max_ram_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
         max_ram_bytes_ = max_ram_bytes;
     }
 
-    size_t max_ram_bytes() const noexcept { return max_ram_bytes_; }
+    size_t max_ram_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return max_ram_bytes_;
+    }
 
     void configure_disk(
         const std::string& cache_dir,
@@ -133,19 +161,22 @@ public:
         std::string model_fingerprint,
         std::string kv_mode_tag)
     {
+        std::lock_guard<std::mutex> lk(mu_);
         model_fingerprint_ = std::move(model_fingerprint);
         kv_mode_tag_       = std::move(kv_mode_tag);
         if (cache_dir.empty()) {
             disk_.reset();
             return;
         }
-        const uint64_t gb = static_cast<uint64_t>((std::max)(static_cast<size_t>(1), max_gb));
         disk_ = std::make_unique<DiskKvCache>(
             std::filesystem::path(cache_dir),
-            gb * 1024ULL * 1024ULL * 1024ULL);
+            detail::gb_to_bytes_clamped(max_gb));
     }
 
-    bool disk_enabled() const noexcept { return disk_ != nullptr; }
+    bool disk_enabled() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return disk_ != nullptr;
+    }
     const std::string& model_fingerprint() const noexcept { return model_fingerprint_; }
     const std::string& kv_mode_tag() const noexcept { return kv_mode_tag_; }
 
@@ -154,9 +185,13 @@ public:
     DiskKvCache* disk_cache() noexcept { return disk_.get(); }
     const DiskKvCache* disk_cache() const noexcept { return disk_.get(); }
 
-    RadixPrefixPoolStats stats() const noexcept { return pool_.stats(); }
+    RadixPrefixPoolStats stats() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pool_.stats();
+    }
 
     MatchResult match_longest(std::span<const int32_t> tokens) {
+        std::lock_guard<std::mutex> lk(mu_);
         return pool_.match_longest(tokens);
     }
 
@@ -167,44 +202,40 @@ public:
         size_t vram_bytes = 0,
         int32_t kv_page_id = -1)
     {
-        const size_t aligned = (tokens.size() / pool_.chunk_tokens()) * pool_.chunk_tokens();
-        if (aligned == 0) {
-            return Pool::kInvalidNode;
-        }
-        const std::string disk_hash = DiskKvCache::hash_tokens_hex(tokens.data(), aligned, 32);
-        const NodeId id = pool_.insert(
-            tokens.first(aligned),
-            std::optional<PayloadT>(std::move(payload)),
-            ram_bytes,
-            vram_bytes,
-            kv_page_id,
-            disk_hash);
-        if (id != Pool::kInvalidNode && max_ram_bytes_ > 0) {
-            pool_.evict_to_budget(max_ram_bytes_, (std::numeric_limits<size_t>::max)());
-        }
-        return id;
+        std::lock_guard<std::mutex> lk(mu_);
+        return store_prefix_locked(tokens, std::move(payload), ram_bytes, vram_bytes, kv_page_id);
     }
 
-    bool pin(NodeId id) { return pool_.pin(id); }
-    bool unpin(NodeId id) { return pool_.unpin(id); }
+    bool pin(NodeId id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pool_.pin(id);
+    }
+    bool unpin(NodeId id) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pool_.unpin(id);
+    }
 
     // Releases all weak VRAM handles across live radix nodes (enforcing `0 B` idle VRAM).
     size_t release_idle_vram() {
+        std::lock_guard<std::mutex> lk(mu_);
         return pool_.release_all_vram_handles([](const typename Pool::Node&) {});
     }
 
     template <typename ReleaseFn>
     size_t release_idle_vram(ReleaseFn&& on_release) {
+        std::lock_guard<std::mutex> lk(mu_);
         return pool_.release_all_vram_handles(std::forward<ReleaseFn>(on_release));
     }
 
     size_t clear() {
+        std::lock_guard<std::mutex> lk(mu_);
         return pool_.clear();
     }
 
     // Persists all live payload-bearing radix nodes to `DiskKvCache` with token-sequence envelopes.
     template <typename SerializeFn>
     size_t flush_to_disk_custom(SerializeFn&& serialize_payload) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (!disk_ || model_fingerprint_.empty()) return 0;
         size_t flushed = 0;
         const size_t cap = pool_.arena_capacity();
@@ -240,6 +271,7 @@ public:
     // back into the radix tree up to `max_ram_bytes_`.
     template <typename DeserializeFn>
     size_t warm_from_disk_custom(DeserializeFn&& deserialize_payload) {
+        std::lock_guard<std::mutex> lk(mu_);
         if (!disk_ || model_fingerprint_.empty()) return 0;
         const auto entries = disk_->list_entries(model_fingerprint_);
         size_t warmed = 0;
@@ -261,7 +293,8 @@ public:
             PayloadT obj{};
             size_t ram_bytes = 0;
             if (!deserialize_payload(raw_payload, obj, ram_bytes)) continue;
-            if (store_prefix(tokens, std::move(obj), ram_bytes, /*vram_bytes=*/0, /*kv_page_id=*/-1) !=
+            if (max_ram_bytes_ > 0 && ram_bytes > max_ram_bytes_) continue;
+            if (store_prefix_locked(tokens, std::move(obj), ram_bytes, /*vram_bytes=*/0, /*kv_page_id=*/-1) !=
                 Pool::kInvalidNode)
             {
                 ++warmed;
@@ -287,6 +320,37 @@ public:
     }
 
 private:
+    NodeId store_prefix_locked(
+        std::span<const int32_t> tokens,
+        PayloadT payload,
+        size_t ram_bytes,
+        size_t vram_bytes,
+        int32_t kv_page_id)
+    {
+        const size_t aligned = (tokens.size() / pool_.chunk_tokens()) * pool_.chunk_tokens();
+        if (aligned == 0) {
+            return Pool::kInvalidNode;
+        }
+        if (max_ram_bytes_ > 0 && ram_bytes > max_ram_bytes_) {
+            return Pool::kInvalidNode;
+        }
+        const std::string disk_hash = DiskKvCache::hash_tokens_hex(tokens.data(), aligned, 32);
+        const NodeId id = pool_.insert(
+            tokens.first(aligned),
+            std::optional<PayloadT>(std::move(payload)),
+            ram_bytes,
+            vram_bytes,
+            kv_page_id,
+            disk_hash);
+        if (id != Pool::kInvalidNode && max_ram_bytes_ > 0) {
+            pool_.evict_to_budget(max_ram_bytes_, (std::numeric_limits<size_t>::max)());
+            if (!pool_.is_alive(id)) {
+                return Pool::kInvalidNode;
+            }
+        }
+        return id;
+    }
+
     static std::vector<uint8_t> pack_envelope(
         const std::vector<int32_t>& tokens,
         const std::vector<uint8_t>& payload)
@@ -324,6 +388,7 @@ private:
         return true;
     }
 
+    mutable std::mutex           mu_;
     Pool                         pool_;
     size_t                       max_ram_bytes_ = 256ULL << 20;
     std::unique_ptr<DiskKvCache> disk_;
@@ -428,8 +493,8 @@ public:
           expected_text_hidden_size_(parsed_meta_.shape.hidden_size),
           prefix_kit_(
               params.prefix_chunk_tokens,
-              ((cfg_.prefix_ram_mb > 0) ? cfg_.prefix_ram_mb : params.default_prefix_ram_mb) *
-                  (1024ULL * 1024ULL))
+              detail::mb_to_bytes_clamped(
+                  (cfg_.prefix_ram_mb > 0) ? cfg_.prefix_ram_mb : params.default_prefix_ram_mb))
     {
         if (params.finish_tok_load) {
             params.finish_tok_load();
@@ -527,7 +592,12 @@ public:
 
     ~RunnerBase() override = default;
 
-    RunnerInfo info() const override { return info_; }
+    RunnerInfo info() const override {
+        std::lock_guard<std::mutex> lk(vision_mu_);
+        return info_;
+    }
+
+    int32_t expected_text_hidden_size() const noexcept { return expected_text_hidden_size_; }
 
     void set_live_telemetry_hooks(LiveTelemetryHooks hooks) override {
         hooks_ = hooks;
@@ -541,13 +611,25 @@ public:
         ctx.prompt_tokens = tok_->encode(ctx.prompt_text);
         ctx.callback      = std::move(cb);
         ctx.hooks         = hooks_;
-        ctx.vision_encoder = vision_encoder_;
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            ctx.vision_encoder = vision_encoder_;
+        }
 
         // Enforce `0 B` idle VRAM guarantee on scope exit even if `on_generate` throws.
         struct IdleVramGuard {
-            RunnerPrefixKit<std::vector<uint8_t>>& kit;
-            ~IdleVramGuard() { kit.release_idle_vram(); }
-        } idle_guard{prefix_kit_};
+            RunnerBase* self;
+            ~IdleVramGuard() {
+                try {
+                    self->prefix_kit_.release_idle_vram(
+                        [this](const RadixPrefixPool<std::vector<uint8_t>>::Node& node) {
+                            self->on_release_vram_node(node);
+                        });
+                    self->on_idle_vram_release();
+                } catch (...) {
+                }
+            }
+        } idle_guard{this};
 
         return on_generate(ctx);
     }
@@ -606,7 +688,13 @@ public:
             err_out = "IVisionEncoder reported invalid text_hidden_size=" + std::to_string(enc_hidden);
             return false;
         }
-        if (expected_text_hidden_size_ > 0 && enc_hidden != expected_text_hidden_size_) {
+        if (expected_text_hidden_size_ <= 0) {
+            err_out = "Runner '" + arch_key_ +
+                      "' cannot attach vision encoder without positive expected_text_hidden_size (got " +
+                      std::to_string(expected_text_hidden_size_) + ")";
+            return false;
+        }
+        if (enc_hidden != expected_text_hidden_size_) {
             err_out = "Vision encoder text_hidden_size mismatch: encoder=" +
                       std::to_string(enc_hidden) + ", model=" +
                       std::to_string(expected_text_hidden_size_);
@@ -618,20 +706,43 @@ public:
             }
             return false;
         }
-        vision_encoder_       = std::move(enc);
-        info_.supports_vision = true;
-        const char* aname     = vision_encoder_->arch_name();
-        info_.vision_arch     = (aname && aname[0] != '\0')
-            ? std::string(aname)
-            : std::string(vision_arch_name(vision_encoder_->arch()));
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            vision_encoder_       = std::move(enc);
+            info_.supports_vision = true;
+            const char* aname     = vision_encoder_->arch_name();
+            info_.vision_arch     = (aname && aname[0] != '\0')
+                ? std::string(aname)
+                : std::string(vision_arch_name(vision_encoder_->arch()));
+        }
+        prefix_kit_.clear();
+        on_vision_encoder_changed();
         return true;
     }
 
-    bool has_vision_encoder() const noexcept { return vision_encoder_ != nullptr; }
-    const std::shared_ptr<IVisionEncoder>& vision_encoder() const noexcept { return vision_encoder_; }
+    void detach_vision_encoder() {
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            vision_encoder_.reset();
+            info_.supports_vision = false;
+            info_.vision_arch.clear();
+        }
+        prefix_kit_.clear();
+        on_vision_encoder_changed();
+    }
 
-    // Helper for subclasses or direct tests to encode images through the attached vision encoder.
+    bool has_vision_encoder() const {
+        std::lock_guard<std::mutex> lk(vision_mu_);
+        return vision_encoder_ != nullptr;
+    }
+    std::shared_ptr<IVisionEncoder> vision_encoder() const {
+        std::lock_guard<std::mutex> lk(vision_mu_);
+        return vision_encoder_;
+    }
+
+    // Helper for subclasses using an explicitly snapshotted `IVisionEncoder` (e.g. `ctx.vision_encoder`).
     bool encode_images(
+        const std::shared_ptr<IVisionEncoder>& enc,
         const std::vector<ImageInput>& images,
         void* cuda_stream,
         VisionEncodeOutput& out,
@@ -642,27 +753,49 @@ public:
             out = VisionEncodeOutput{};
             return true;
         }
-        if (!vision_encoder_) {
+        if (!enc) {
             err_out = "Images provided but no IVisionEncoder is attached to runner '" + arch_key_ + "'";
             return false;
         }
-        const int32_t cap = vision_encoder_->max_images_per_request();
+        const int32_t cap = enc->max_images_per_request();
         if (cap > 0 && static_cast<int32_t>(images.size()) > cap) {
             err_out = "Image count " + std::to_string(images.size()) +
                       " exceeds max_images_per_request=" + std::to_string(cap);
             return false;
         }
-        return vision_encoder_->encode_images(images, cuda_stream, out, err_out);
+        return enc->encode_images(images, cuda_stream, out, err_out);
+    }
+
+    // Helper for subclasses or direct tests to encode images through the currently attached vision encoder.
+    bool encode_images(
+        const std::vector<ImageInput>& images,
+        void* cuda_stream,
+        VisionEncodeOutput& out,
+        std::string& err_out) const
+    {
+        std::shared_ptr<IVisionEncoder> enc;
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            enc = vision_encoder_;
+        }
+        return encode_images(enc, images, cuda_stream, out, err_out);
     }
 
     std::string health_extra_json() const override {
         const RadixPrefixPoolStats ps = prefix_kit_.stats();
+        bool supports_vis = false;
+        std::string vis_arch;
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            supports_vis = info_.supports_vision;
+            vis_arch     = info_.vision_arch;
+        }
         std::ostringstream oss;
         oss << "\"runner_sdk\":\"e10_v1\""
             << ",\"arch_family\":\"" << json_escape(info_.arch_family) << "\""
             << ",\"kv_mode\":\"" << json_escape(info_.kv_label) << "\""
-            << ",\"supports_vision\":" << (info_.supports_vision ? "true" : "false")
-            << ",\"vision_arch\":\"" << json_escape(info_.vision_arch) << "\""
+            << ",\"supports_vision\":" << (supports_vis ? "true" : "false")
+            << ",\"vision_arch\":\"" << json_escape(vis_arch) << "\""
             << ",\"prefix_radix_nodes\":" << ps.node_count
             << ",\"prefix_ram_bytes\":" << ps.total_ram_bytes
             << ",\"prefix_vram_bytes\":" << ps.total_vram_bytes
@@ -676,14 +809,21 @@ public:
 
     std::string telemetry_extra_json() const override {
         const RadixPrefixPoolStats ps = prefix_kit_.stats();
+        bool supports_vis = false;
+        std::string vis_arch;
+        {
+            std::lock_guard<std::mutex> lk(vision_mu_);
+            supports_vis = info_.supports_vision;
+            vis_arch     = info_.vision_arch;
+        }
         std::ostringstream oss;
         oss << "\"gpu_name\":\"" << json_escape(info_.gpu_label) << "\""
             << ",\"kv_mode\":\"" << json_escape(info_.kv_label) << "\""
             << ",\"drafter_mode\":\"" << json_escape(info_.drafter_label) << "\""
             << ",\"max_ctx\":" << info_.max_context
             << ",\"vram_used_mib\":0.0,\"vram_total_mib\":0.0"
-            << ",\"supports_vision\":" << (info_.supports_vision ? "true" : "false")
-            << ",\"vision_arch\":\"" << json_escape(info_.vision_arch) << "\""
+            << ",\"supports_vision\":" << (supports_vis ? "true" : "false")
+            << ",\"vision_arch\":\"" << json_escape(vis_arch) << "\""
             << ",\"prefix_hits\":" << ps.hits
             << ",\"prefix_misses\":" << ps.misses
             << ",\"prefix_nodes\":" << ps.node_count
@@ -735,6 +875,9 @@ protected:
     {
         return true;
     }
+    virtual void on_vision_encoder_changed() {}
+    virtual void on_release_vram_node(const RadixPrefixPool<std::vector<uint8_t>>::Node& /*node*/) {}
+    virtual void on_idle_vram_release() {}
     virtual std::string on_health_extra_json() const { return ""; }
     virtual std::string on_telemetry_extra_json() const { return ""; }
     virtual void on_start_background_warmup() {}
@@ -751,6 +894,7 @@ protected:
     int32_t                               expected_text_hidden_size_ = 0;
     RunnerInfo                            info_;
     LiveTelemetryHooks                    hooks_;
+    mutable std::mutex                    vision_mu_;
     std::shared_ptr<IVisionEncoder>       vision_encoder_;
     RunnerPrefixKit<std::vector<uint8_t>> prefix_kit_;
 };

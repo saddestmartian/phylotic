@@ -594,7 +594,7 @@ if(PHYLOTIC_BUILD_TESTS)
             $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
         )
         target_link_libraries(test_runner_sdk_conformance PRIVATE
-            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<PLATFORM_ID:Windows>:ws2_32;ole32;windowscodecs>
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
         add_test(NAME test_runner_sdk_conformance COMMAND $<TARGET_FILE:test_runner_sdk_conformance>)

@@ -215,8 +215,12 @@ std::unique_ptr<IModelRunner> create_model_runner(
 
     // Check explicit `--section runner=<arch_key>` override first (even for synthetic/reference runs).
     std::string explicit_runner_key;
-    if (auto it = cfg.sections.find("runner"); it != cfg.sections.end() && !it->second.empty()) {
+    if (auto it = cfg.sections.find("runner"); it != cfg.sections.end()) {
         explicit_runner_key = RunnerRegistry::normalize_key(it->second);
+        if (explicit_runner_key.empty()) {
+            throw std::invalid_argument(
+                "create_model_runner: requested runner section key is empty or whitespace-only");
+        }
     }
 
     if (cfg.model_path.empty() && parsed_meta == nullptr) {

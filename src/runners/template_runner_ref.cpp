@@ -29,6 +29,9 @@ RunnerInitParams make_reference_init_params(
     p.finish_tok_load         = std::move(finish_tok_load);
     p.chat_template           = std::move(chat_tmpl);
     p.parsed_meta             = parsed_meta;
+    if (p.parsed_meta.shape.hidden_size <= 0) {
+        p.parsed_meta.shape.hidden_size = 2048;
+    }
     p.arch_key                = kReferenceModularArchKey;
     p.supported_kv_modes      = {RequestedKvMode::Bf16, RequestedKvMode::K8v8, RequestedKvMode::K4v4};
     p.default_kv_mode         = RequestedKvMode::Bf16;
@@ -71,26 +74,32 @@ GenerateStats ReferenceModularRunner::on_generate(const RunnerGenerateContext& c
     // 1. Optional multimodal vision encoding when request carries images.
     last_vis_tokens_ = 0;
     const auto req_images = RunnerServiceKit::request_images_view(ctx.request);
-    if (!req_images.empty()) {
+    const bool has_images = !req_images.empty();
+    if (has_images) {
         std::vector<ImageInput> imgs(req_images.begin(), req_images.end());
         VisionEncodeOutput vis_out;
         std::string vis_err;
-        if (!encode_images(imgs, /*cuda_stream=*/nullptr, vis_out, vis_err)) {
+        if (!encode_images(ctx.vision_encoder, imgs, /*cuda_stream=*/nullptr, vis_out, vis_err)) {
             throw std::runtime_error("ReferenceModularRunner vision encode failed: " + vis_err);
         }
         last_vis_tokens_ = vis_out.total_vis_tokens;
     }
 
     // 2. Multi-branch RadixPrefixPool longest-prefix lookup + live prefill telemetry.
-    const auto match = prefix_kit_.match_longest(ctx.prompt_tokens);
-    st.cache_n = static_cast<int>(match.matched_tokens);
-    if (st.cache_n > 0) {
-        ++total_prefix_hits_;
+    // Bypass text-only prefix cache for multimodal requests so distinct images never collide.
+    if (!has_images) {
+        const auto match = prefix_kit_.match_longest(ctx.prompt_tokens);
+        st.cache_n = static_cast<int>(match.matched_tokens);
+        if (st.cache_n > 0) {
+            ++total_prefix_hits_;
+        }
+    } else {
+        st.cache_n = 0;
     }
     ctx.hooks.emit_prefill(st.prompt_tokens, st.cache_n);
 
     // 3. Persist prompt prefix snapshot into RadixPrefixPool (strict `0 B` idle VRAM).
-    if (!ctx.prompt_tokens.empty()) {
+    if (!has_images && !ctx.prompt_tokens.empty()) {
         std::vector<uint8_t> snap = make_prefix_snapshot_bytes(ctx.prompt_tokens);
         const size_t snap_bytes = snap.size();
         (void)prefix_kit_.store_prefix(ctx.prompt_tokens, std::move(snap), snap_bytes, /*vram_bytes=*/0);
