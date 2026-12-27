@@ -18783,11 +18783,90 @@ void nemo_copy_dsa_topk_win_row_kernel(
     if (row < 0) row = 0;
     if (row >= T_cap) row = T_cap - 1;
     const int32_t* src = src_topk + static_cast<size_t>(row) * static_cast<size_t>(topk);
-    const int n4 = topk >> 2;
-    for (int i = static_cast<int>(threadIdx.x); i < n4; i += 256) {
-        reinterpret_cast<int4*>(dst_topk)[i] = __ldg(reinterpret_cast<const int4*>(src) + i);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // Wave N6-6b Pro-Review Fix (H2): `dsa_topk_select_fast_vec_kernel` & StrideKV tail-patch can emit
+    // unsorted/duplicate token indices, whereas `nemo_dflash2_l4_sparse_attn_split_kernel` binary-searches
+    // `d_qsa_topk`. Sort + deduplicate + `-1`-pad in-SMEM (16 KiB, ~1.4 us) so `dst_topk` is ALWAYS
+    // strictly ascending, unique, non-negative, and `-1`-tailed (and safe for any `topk` alignment)!
+    if (topk <= 2048) {
+        constexpr int kInf = 0x7FFFFFFF;
+        __shared__ int32_t sh_a[2048];
+        __shared__ int32_t sh_b[2048];
+        __shared__ int32_t sh_blk[256];
+
+        for (int i = tid; i < 2048; i += 256) {
+            const int32_t v = (i < topk) ? __ldg(src + i) : -1;
+            sh_a[i] = (v >= 0) ? v : kInf;
+        }
+        __syncthreads();
+
+        // 2048-element ascending bitonic sort (256 threads x 4 pairs/step = 1024 disjoint pairs)
+        for (int k = 2; k <= 2048; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int mask = j - 1;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int pair = (p << 8) | tid;
+                    const int lo   = ((pair & ~mask) << 1) | (pair & mask);
+                    const int hi   = lo | j;
+                    const int32_t a = sh_a[lo];
+                    const int32_t b = sh_a[hi];
+                    const bool asc = ((lo & k) == 0);
+                    if (asc ? (a > b) : (a < b)) {
+                        sh_a[lo] = b;
+                        sh_a[hi] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Deduplicate & compact unique valid entries to the front; pad remainder with -1
+        for (int i = tid; i < 2048; i += 256) {
+            const int32_t v = sh_a[i];
+            const bool keep = (v < kInf) && (i == 0 || v != sh_a[i - 1]);
+            sh_b[i] = keep ? 1 : 0;
+        }
+        __syncthreads();
+
+        const int base = tid << 3;
+        int local_sum = 0;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int flag = sh_b[base + r];
+            sh_b[base + r] = local_sum;
+            local_sum += flag;
+        }
+        sh_blk[tid] = local_sum;
+        __syncthreads();
+
+        // Inclusive Hillis-Steele scan over 256 block totals
+        for (int off = 1; off < 256; off <<= 1) {
+            const int v = (tid >= off) ? sh_blk[tid - off] : 0;
+            __syncthreads();
+            sh_blk[tid] += v;
+            __syncthreads();
+        }
+        const int blk_off   = (tid > 0) ? sh_blk[tid - 1] : 0;
+        const int n_unique  = sh_blk[255];
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int idx = base + r;
+            const int32_t v = sh_a[idx];
+            if (v < kInf && (idx == 0 || v != sh_a[idx - 1])) {
+                const int out_pos = blk_off + sh_b[idx];
+                if (out_pos < topk) dst_topk[out_pos] = v;
+            }
+        }
+        for (int i = n_unique + tid; i < topk; i += 256) {
+            dst_topk[i] = -1;
+        }
+        return;
     }
-    for (int i = (n4 << 2) + static_cast<int>(threadIdx.x); i < topk; i += 256) {
+
+    for (int i = tid; i < topk; i += 256) {
         dst_topk[i] = __ldg(src + i);
     }
 }
@@ -19095,7 +19174,11 @@ void nemo_dflash2_l4_sparse_attn_split_kernel(
             }
         }
 
-        const bool full_valid = (tile_n == BKV);
+        // Wave N6-6b Pro-Review Fix (H3, 0 B extra SMEM): On distant tiles (`tile_idx0 < n_distant`),
+        // verify per-key `[ctx_min, swa_lo)` validity so any rejected/zero-filled distant slot is masked
+        // to `-1e30f` rather than diluting softmax with score `0.0`!
+        const bool is_distant_tile = (tile_idx0 < n_distant);
+        const bool full_valid      = (tile_n == BKV) && !is_distant_tile;
         float mt_lo = -1e30f;
         float mt_hi = -1e30f;
         if (full_valid) {
@@ -19113,8 +19196,18 @@ void nemo_dflash2_l4_sparse_attn_split_kernel(
             for (int nt = 0; nt < 4; ++nt) {
                 const int tk0 = nt * 8 + t4 * 2;
                 const int tk1 = tk0 + 1;
-                const bool v0 = (tk0 < tile_n);
-                const bool v1 = (tk1 < tile_n);
+                bool v0 = (tk0 < tile_n);
+                bool v1 = (tk1 < tile_n);
+                if (is_distant_tile) {
+                    if (v0 && (tile_idx0 + tk0) < n_distant) {
+                        const int pos0 = __ldg(d_qsa_topk + lo_i + tile_idx0 + tk0);
+                        v0 = (pos0 >= ctx_min && pos0 < swa_lo);
+                    }
+                    if (v1 && (tile_idx0 + tk1) < n_distant) {
+                        const int pos1 = __ldg(d_qsa_topk + lo_i + tile_idx0 + tk1);
+                        v1 = (pos1 >= ctx_min && pos1 < swa_lo);
+                    }
+                }
                 s[nt][0] = v0 ? (s[nt][0] * kScaleLog2E) : -1e30f;
                 s[nt][1] = v1 ? (s[nt][1] * kScaleLog2E) : -1e30f;
                 s[nt][2] = v0 ? (s[nt][2] * kScaleLog2E) : -1e30f;
@@ -19258,7 +19351,8 @@ void nemo_dflash2_l4_sparse_attn_reduce_kernel(
     __nv_bfloat16* __restrict__ Out,    // [B, Hq, 128]
     int B, int Hq
 ) {
-    static_assert(S_SPLITS <= 32, "S_SPLITS must be <= 32");
+    static_assert(S_SPLITS > 0 && S_SPLITS <= 32 && ((S_SPLITS & (S_SPLITS - 1)) == 0),
+                  "S_SPLITS must be a power of 2 in [1, 32]");
     constexpr int D = 128;
     const int wp   = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;

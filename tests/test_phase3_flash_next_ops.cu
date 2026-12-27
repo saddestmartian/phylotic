@@ -3444,7 +3444,6 @@ static void test_wave_f3_iter2_hc_fused_quant() {
     HcWeightView W_down{d_wd_q8.ptr, d_wd_sc.ptr, nullptr, nullptr};
     HcWeightView W_up{d_wu_q8.ptr, d_wu_sc.ptr, nullptr, nullptr};
     HcWeightView W_inj{d_wi_q8.ptr, d_wi_sc.ptr, nullptr, nullptr};
-    HcWeightView W_none{};
 
     for (int T : {128, 257}) {
         std::vector<__nv_bfloat16> h_x(static_cast<size_t>(T) * kHcFlatDim);
@@ -3506,17 +3505,17 @@ static void test_wave_f3_iter2_hc_fused_quant() {
         CHECK(zq8_diffs == 0 && zsc_diffs == 0 && p_diffs == 0 && h_diffs == 0,
               "F3-5b hc_read fused quant mismatch!");
 
-        // 2) `flash_next_hc_read` without W_inj (final collapse)
+        // 2) `flash_next_hc_final_collapse` (no W_inj, verifying fuse_quant_z_override forwarding - M5!)
         d_h0.zero(); d_h1.zero();
-        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
-            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_none, d_h0.ptr, nullptr, d_ws0.ptr, T, 1e-6f, nullptr, 0)));
-        CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, true>(
-            d_x0.ptr, d_gamma.ptr, W_down, W_up, W_none, d_h1.ptr, nullptr, d_ws1.ptr, T, 1e-6f, nullptr, 1)));
+        CUDA_CHECK((flash_next_hc_final_collapse<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, d_h0.ptr, d_ws0.ptr, T, 1e-6f, nullptr, 0)));
+        CUDA_CHECK((flash_next_hc_final_collapse<__nv_bfloat16, __half, float, true>(
+            d_x0.ptr, d_gamma.ptr, W_down, W_up, d_h1.ptr, d_ws1.ptr, T, 1e-6f, nullptr, 1)));
         CUDA_CHECK(cudaDeviceSynchronize());
         d_h0.d2h(h0); d_h1.d2h(h1);
         h_diffs = 0;
         for (size_t i = 0; i < h0.size(); ++i) if (__half_as_ushort(h0[i]) != __half_as_ushort(h1[i])) ++h_diffs;
-        CHECK(h_diffs == 0, "F3-5b hc_read(no-inj) fused quant mismatch!");
+        CHECK(h_diffs == 0, "F3-5b hc_final_collapse fused quant mismatch!");
 
         // 3) `flash_next_hc_write_and_read` (`has_inj = true`, with `y_add`)
         d_x0.h2d(h_x); d_x1.h2d(h_x); d_h0.zero(); d_h1.zero(); d_p0.zero(); d_p1.zero();

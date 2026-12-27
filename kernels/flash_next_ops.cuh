@@ -9477,6 +9477,10 @@ inline cudaError_t hc_dispatch_int8_down_up(
         static const bool env_fused_quant = []() -> bool {
             const char* v = std::getenv("OPTC_FLASH_NEXT_HC_FUSED_QUANT");
             if (v == nullptr || *v == '\0') return true;
+            if (v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N') return false;
+            if (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y') return true;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'f' || v[1] == 'F')) return false;
+            if ((v[0] == 'o' || v[0] == 'O') && (v[1] == 'n' || v[1] == 'N')) return true;
             return (std::atoi(v) != 0);
         }();
         const bool use_fused_quant = (fuse_quant_z_override >= 0) ? (fuse_quant_z_override != 0) : env_fused_quant;
@@ -9818,7 +9822,8 @@ inline cudaError_t flash_next_hc_final_collapse(
     int                 fuse_quant_z_override = -1
 ) {
     return flash_next_hc_read<XType, OutT, NormT, ADD_ONE>(
-        X_hc4, hc_norm_w, W_down, W_up, HcWeightView{}, lm_in_out, nullptr, workspace, T, eps, stream);
+        X_hc4, hc_norm_w, W_down, W_up, HcWeightView{}, lm_in_out, nullptr, workspace, T, eps, stream,
+        fuse_quant_z_override);
 }
 
 // ============================================================================

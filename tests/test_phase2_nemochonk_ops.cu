@@ -6195,6 +6195,91 @@ static void test_wave_n6_l4_sparse() {
             printf("  [N6-6b L4-Sparse pos=8192 (1536+2048+8 keys)] max_abs_vs_f64=%.3e 10x_graph_diff=%d\n",
                    max_abs, g_diff);
             CHECK(max_abs < 2e-3 && g_diff == 0, "N6-6b L4-Sparse pos=8192 fail max_abs=%.4e diff=%d", max_abs, g_diff);
+
+            // Pro-Review H2+H3 Regression: unsorted + duplicate + interleaved -1 + SWA-overlap topk_mat!
+            std::vector<int32_t> h_dirty(B * topk_len, -1);
+            // Put the exact same 1536 distant keys in REVERSE/SHUFFLED order, with duplicates, -1 holes, and SWA overlaps!
+            std::vector<int32_t> dirty_row;
+            for (int i = 1535; i >= 0; --i) {
+                dirty_row.push_back(h_topk_mat[win_row * topk_len + i]);
+                if (i % 7 == 0) dirty_row.push_back(h_topk_mat[win_row * topk_len + i]); // duplicate
+                if (i % 13 == 0) dirty_row.push_back(-1);                                // interleaved -1
+                if (i % 11 == 0) dirty_row.push_back(swa_lo + (i % 256));                // SWA overlap
+            }
+            dirty_row.resize(topk_len, -1);
+            std::copy(dirty_row.begin(), dirty_row.end(), h_dirty.begin() + win_row * topk_len);
+            DevBuf<int32_t> d_dirty(h_dirty.size()), d_clean(topk_len);
+            d_dirty.h2d(h_dirty);
+            nemo_copy_dsa_topk_win_row(d_dirty.ptr, d_wp.ptr, d_nc.ptr, nullptr, d_clean.ptr, topk_len, B, -1, nullptr);
+            DevBuf<__nv_bfloat16> d_out_dirty(B * Hq * D);
+            nemo_dflash2_l4_sparse_attn(
+                d_q.ptr, d_kr.ptr, d_vr.ptr, d_kb.ptr, d_vb.ptr, d_clean.ptr,
+                d_out_dirty.ptr, d_apos.ptr, d_scratch.ptr,
+                B, Hq, Hkv, full_window, rcap, local_swa, topk_len, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> ho_dirty;
+            d_out_dirty.d2h(ho_dirty);
+            int dirty_diffs = 0;
+            for (size_t i = 0; i < ho0.size(); ++i) {
+                if (__bfloat16_as_ushort(ho_dirty[i]) != __bfloat16_as_ushort(ho0[i])) ++dirty_diffs;
+            }
+            printf("  [N6-6b H2+H3 Unsorted+Dup+Neg+SWA-Overlap -> Clean] bit_diffs_vs_sorted=%d\n", dirty_diffs);
+            CHECK(dirty_diffs == 0, "N6-6b H2+H3 dirty topk bit_diffs=%d", dirty_diffs);
+
+            // H3 direct defense-in-depth check: inject an invalid out-of-window entry directly into d_topk!
+            std::vector<int32_t> h_bad_direct(topk_len, -1);
+            for (int i = 0; i < 1536; ++i) h_bad_direct[i] = h_topk_mat[win_row * topk_len + i];
+            // Replace slot 100 with an invalid SWA-window entry (pos = swa_lo + 5) while keeping endpoints sorted:
+            // Compare against CPU reference that skips slot 100 (must NOT dilute softmax with zero-key score 0.0!).
+            const int dropped_key = h_bad_direct[100];
+            h_bad_direct[100] = swa_lo + 5;
+            d_clean.h2d(h_bad_direct);
+            nemo_dflash2_l4_sparse_attn(
+                d_q.ptr, d_kr.ptr, d_vr.ptr, d_kb.ptr, d_vb.ptr, d_clean.ptr,
+                d_out_dirty.ptr, d_apos.ptr, d_scratch.ptr,
+                B, Hq, Hkv, full_window, rcap, local_swa, topk_len, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            d_out_dirty.d2h(ho_dirty);
+            double max_abs_h3 = 0.0;
+            {
+                const int b_chk = 0, hq_chk = 0, hkv_chk = 0;
+                std::vector<int> keys;
+                for (int i = 0; i < 1536; ++i) {
+                    const int pk = h_topk_mat[win_row * topk_len + i];
+                    if (pk != dropped_key) keys.push_back(pk);
+                }
+                for (int p = swa_lo; p < apos; ++p) keys.push_back(p);
+                const int n_ctx = static_cast<int>(keys.size());
+                const int n_tot = n_ctx + B;
+                std::vector<double> scores(n_tot, 0.0);
+                double smax = -1e30;
+                for (int ki = 0; ki < n_tot; ++ki) {
+                    const __nv_bfloat16* kptr = (ki < n_ctx)
+                        ? (&h_kr[(static_cast<size_t>(hkv_chk) * rcap + (keys[ki] % rcap)) * D])
+                        : (&h_kb[(static_cast<size_t>(ki - n_ctx) * Hkv + hkv_chk) * D]);
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d)
+                        dot += static_cast<double>(__bfloat162float(h_q[(b_chk * Hq + hq_chk) * D + d])) *
+                               static_cast<double>(__bfloat162float(kptr[d]));
+                    scores[ki] = dot * scale;
+                    if (scores[ki] > smax) smax = scores[ki];
+                }
+                double denom = 0.0;
+                for (int ki = 0; ki < n_tot; ++ki) { scores[ki] = std::exp(scores[ki] - smax); denom += scores[ki]; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int ki = 0; ki < n_tot; ++ki) {
+                        const __nv_bfloat16* vptr = (ki < n_ctx)
+                            ? (&h_vr[(static_cast<size_t>(hkv_chk) * rcap + (keys[ki] % rcap)) * D])
+                            : (&h_vb[(static_cast<size_t>(ki - n_ctx) * Hkv + hkv_chk) * D]);
+                        acc += (scores[ki] / denom) * static_cast<double>(__bfloat162float(vptr[d]));
+                    }
+                    const double got = static_cast<double>(__bfloat162float(ho_dirty[(b_chk * Hq + hq_chk) * D + d]));
+                    max_abs_h3 = std::max(max_abs_h3, std::fabs(got - acc));
+                }
+            }
+            printf("  [N6-6b H3 Direct Invalid-Slot Softmax Masking] max_abs_vs_f64=%.3e\n", max_abs_h3);
+            CHECK(max_abs_h3 < 2e-3, "N6-6b H3 direct invalid-slot softmax pollution max_abs=%.4e", max_abs_h3);
         }
     }
     printf("  [PASS] Wave N6-6b DFlash-2 Layer-4 Sparse Attention verified!\n");

@@ -271,7 +271,8 @@ extern cudaError_t exl3_mul1_gemm_f16_f16(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     __half* Y, int T, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
-    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64);
+    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
+    uint32_t* fsk_done = nullptr);
 
 extern cudaError_t exl3_mul1_gemm_decode_f16_f32(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
@@ -293,13 +294,12 @@ extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
     __half* Y, int max_slots, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
-    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax);
+    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax,
+    int moe_w2_prefill_mode_ovr = -1);
 
 extern cudaError_t exl3_moe_csr_input_had_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
     __half* X_had, int K, cudaStream_t stream);
-
-extern void exl3_set_moe_w2_prefill_mode(int mode) noexcept;
 
 extern void launch_dflash2_nvfp4_linear(
     const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,

@@ -1501,15 +1501,35 @@ void exl3_mul1_decode_fused_cluster_kernel(
 
 // Pre-rotated dense decode/verify body for ROWS in {8, 16, 32} (MT=1/2 full m16n8k16).
 // Supports both single-projection (`nb = local_nb, global_nb = local_nb`) and horizontally batched projections.
-// Wave F2-A2 / Wave N6-4: 128B-padded zero-initialized per-TU atomic completion counters for deterministic
-// single-launch Fused Last-CTA HBM Split-K (`atom.acq_rel.gpu` + `cg` L2 partials, ZERO false sharing, ZERO __threadfence).
-// Keyed by hash of `partials` pointer so concurrent streams with distinct workspaces never collide;
-// last CTA resets its counter to 0 before pdl_trigger -> 100% CUDA-Graph & PDL safe, 0-bit row invariant!
-static __device__ alignas(128) uint32_t g_exl3_decode_sk_done[16][256][32];
+// Wave F2-A2 / Wave N6-4: Zero-initialized atomic completion counters for deterministic
+// single-launch Fused Last-CTA HBM Split-K (`atom.acq_rel.gpu` + `cg` L2 partials + `st.release.gpu` reset).
+// Callers running concurrent streams pass dedicated 128B-padded per-stream `fsk_done` buffers (`256 * 32` u32 = 32 KiB)
+// for 0% collision probability; callers passing `fsk_done == nullptr` use a 64-slot full-64-bit SplitMix fallback (`64 KiB` BSS).
+static __device__ alignas(128) uint32_t g_exl3_decode_sk_done[64][256];
 
 __device__ __forceinline__ uint32_t exl3_fsk_slot(const void* partials) {
-    const uintptr_t p = reinterpret_cast<uintptr_t>(partials);
-    return static_cast<uint32_t>(((p >> 16) ^ (p >> 20)) & 15ULL);
+    uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(partials)) >> 8;
+    x ^= x >> 17;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 31;
+    return static_cast<uint32_t>(x & 63ULL);
+}
+
+__device__ __forceinline__ uint32_t* exl3_fsk_counter_ptr(
+    uint32_t* fsk_done, const void* partials, int global_nb
+) {
+    if (fsk_done != nullptr) {
+        return fsk_done + (static_cast<size_t>(global_nb) << 5); // 128B-padded per global_nb
+    }
+    return &g_exl3_decode_sk_done[exl3_fsk_slot(partials)][global_nb];
+}
+
+__device__ __forceinline__ void exl3_st_release_gpu_u32(uint32_t* addr, uint32_t val) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.release.gpu.global.u32 [%0], %1;\n" :: "l"(addr), "r"(val) : "memory");
+#else
+    atomicExch(addr, val);
+#endif
 }
 
 __device__ __forceinline__ uint32_t exl3_atomic_add_acq_rel_gpu(uint32_t* addr, uint32_t val) {
@@ -1553,7 +1573,8 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
     const int          sk,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     static_assert(ROWS == 8 || ROWS == 16 || ROWS == 32, "ROWS must be 8, 16, or 32");
     static_assert(!(IS_CLUSTER && SPLIT_K), "IS_CLUSTER cannot combine with HBM SPLIT_K");
@@ -1814,10 +1835,10 @@ __device__ __forceinline__ void exl3_mul1_decode_body(
         __syncthreads();
         __shared__ int s_is_last;
         if (tid == 0) {
-            const uint32_t slot = exl3_fsk_slot(partials);
-            const uint32_t done = exl3_atomic_add_acq_rel_gpu(&g_exl3_decode_sk_done[slot][global_nb][0], 1u) + 1u;
+            uint32_t* done_ptr = exl3_fsk_counter_ptr(fsk_done, partials, global_nb);
+            const uint32_t done = exl3_atomic_add_acq_rel_gpu(done_ptr, 1u) + 1u;
             const int last = (done == static_cast<uint32_t>(SK)) ? 1 : 0;
-            if (last) g_exl3_decode_sk_done[slot][global_nb][0] = 0u;
+            if (last) exl3_st_release_gpu_u32(done_ptr, 0u);
             s_is_last = last;
         }
         __syncthreads();
@@ -1859,12 +1880,13 @@ void exl3_mul1_decode_fsk_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = blockIdx.y;
     exl3_mul1_decode_body<BITS_X2, ROWS, false, true, OutT, true>(
-        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done);
 }
 
 template <int BITS_X2, int ROWS, bool SPLIT_K, typename OutT>
@@ -1934,7 +1956,8 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
     const int          sk,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     static_assert(ROWS == 1 || ROWS == 8 || ROWS == 16, "coop decode supports ROWS in {1, 8, 16}");
     static_assert(!(IS_CLUSTER && SPLIT_K), "IS_CLUSTER cannot combine with HBM SPLIT_K");
@@ -2198,10 +2221,10 @@ __device__ __forceinline__ void exl3_mul1_decode_coop_body(
         __syncthreads();
         __shared__ int s_is_last;
         if (tid == 0) {
-            const uint32_t slot = exl3_fsk_slot(partials);
-            const uint32_t done = exl3_atomic_add_acq_rel_gpu(&g_exl3_decode_sk_done[slot][global_nb][0], 1u) + 1u;
+            uint32_t* done_ptr = exl3_fsk_counter_ptr(fsk_done, partials, global_nb);
+            const uint32_t done = exl3_atomic_add_acq_rel_gpu(done_ptr, 1u) + 1u;
             const int last = (done == static_cast<uint32_t>(SK)) ? 1 : 0;
-            if (last) g_exl3_decode_sk_done[slot][global_nb][0] = 0u;
+            if (last) exl3_st_release_gpu_u32(done_ptr, 0u);
             s_is_last = last;
         }
         __syncthreads();
@@ -2244,12 +2267,13 @@ void exl3_mul1_decode_coop_fsk_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = blockIdx.y;
     exl3_mul1_decode_coop_body<BITS_X2, ROWS, false, true, InT, OutT, true>(
-        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+        X, trellis, suh, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done);
 }
 
 template <int BITS_X2, int ROWS, bool SPLIT_K, typename InT, typename OutT>
@@ -2319,7 +2343,8 @@ __device__ __forceinline__ void exl3_mul1_decode_t64_body(
     const int          sk,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     static_assert(!(IS_CLUSTER && SPLIT_K), "IS_CLUSTER cannot combine with HBM SPLIT_K");
     constexpr int WK       = 4;
@@ -2540,10 +2565,10 @@ __device__ __forceinline__ void exl3_mul1_decode_t64_body(
         __syncthreads();
         __shared__ int s_is_last;
         if (tid == 0) {
-            const uint32_t slot = exl3_fsk_slot(partials);
-            const uint32_t done = exl3_atomic_add_acq_rel_gpu(&g_exl3_decode_sk_done[slot][global_nb][0], 1u) + 1u;
+            uint32_t* done_ptr = exl3_fsk_counter_ptr(fsk_done, partials, global_nb);
+            const uint32_t done = exl3_atomic_add_acq_rel_gpu(done_ptr, 1u) + 1u;
             const int last = (done == static_cast<uint32_t>(SK)) ? 1 : 0;
-            if (last) g_exl3_decode_sk_done[slot][global_nb][0] = 0u;
+            if (last) exl3_st_release_gpu_u32(done_ptr, 0u);
             s_is_last = last;
         }
         __syncthreads();
@@ -2585,12 +2610,13 @@ void exl3_mul1_decode_t64_fsk_kernel(
     const int          SK,
     const Exl3Epilogue epilogue,
     const float        epilogue_param,
-    const float        inv_epilogue_param
+    const float        inv_epilogue_param,
+    uint32_t* __restrict__ fsk_done = nullptr
 ) {
     const int nb = blockIdx.x;
     const int sk = blockIdx.y;
     exl3_mul1_decode_t64_body<BITS_X2, false, true, OutT, true>(
-        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param);
+        X_had, trellis, svh, bias, Y, partials, T, K, N, SK, nb, nb, sk, epilogue, epilogue_param, inv_epilogue_param, fsk_done);
 }
 
 template <int BITS_X2, bool SPLIT_K, typename OutT>
@@ -3147,7 +3173,8 @@ inline cudaError_t exl3_mul1_gemm_decode(
     const half*     bias              = nullptr,
     bool            input_already_had = false,
     Exl3Epilogue    epilogue          = Exl3Epilogue::NONE,
-    float           epilogue_param    = 16.0f
+    float           epilogue_param    = 16.0f,
+    uint32_t*       fsk_done          = nullptr
 ) {
     if (T <= 0 || K <= 0 || N <= 0) return cudaSuccess;
     if (T > 64 || (K & 127) != 0 || (N & 127) != 0 || !is_supported_bits_x2(bits_x2)) {
@@ -3222,7 +3249,7 @@ inline cudaError_t exl3_mul1_gemm_decode(
                     return detail::launch_exl3_kernel(
                         enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                         detail::exl3_mul1_decode_coop_fsk_kernel<BX2, 1, InT, OutT>,
-                        X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param);
+                        X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
                 } else {
                     cudaError_t err = detail::launch_exl3_kernel(
                         enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
@@ -3296,7 +3323,7 @@ inline cudaError_t exl3_mul1_gemm_decode(
                             return detail::launch_exl3_kernel(
                                 enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
                                 detail::exl3_mul1_decode_coop_fsk_kernel<BX2, 8, InT, OutT>,
-                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param);
+                                X, trellis, suh, svh, bias, Y, partial_ptr, T, K, N, SK, epilogue, epilogue_param, inv_ep_param, fsk_done);
                         }
                         cudaError_t err = detail::launch_exl3_kernel(
                             enable_pdl, dim3(n_chunks, SK), dim3(256), dyn_smem, stream,
@@ -5606,8 +5633,9 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
     float                    epilogue_param   = 16.0f,
     bool                     x_is_pre_rotated = false,
     const Exl3ExpertWeights* next_suh_weights = nullptr,
-    float*                   out_row_amax     = nullptr, // optional [max_slots]: emit deterministic FP16 post-epilogue row amax
-    const float*             in_row_amax      = nullptr  // optional [max_slots]: consume precomputed row amax (skip row_scale / 1-pass quant!)
+    float*                   out_row_amax               = nullptr, // optional [max_slots]: emit deterministic FP16 post-epilogue row amax
+    const float*             in_row_amax                = nullptr, // optional [max_slots]: consume precomputed row amax (skip row_scale / 1-pass quant!)
+    int                      moe_w2_prefill_mode_ovr    = -1       // optional per-call override (-1 = use dispatch_control)
 ) {
     if (csr.max_active <= 0 || max_slots <= 0 || K <= 0 || N <= 0) return cudaSuccess;
     if ((K & 127) != 0 || (N & 127) != 0 || !is_supported_bits_x2(bits_x2)) {
@@ -5669,7 +5697,7 @@ inline cudaError_t exl3_mul1_moe_csr_gemm(
         const size_t sc_bytes = align_up_256(static_cast<size_t>(max_slots) * sizeof(float));
         const size_t i8_smem  = 4ULL * static_cast<size_t>(K) * sizeof(half);
 
-        const int w2_mode = ctrl.moe_w2_prefill_mode;
+        const int w2_mode = (moe_w2_prefill_mode_ovr >= 0) ? moe_w2_prefill_mode_ovr : ctrl.moe_w2_prefill_mode;
         const bool pq_fits = (x_is_pre_rotated ? std::is_same_v<InT, half> : (i8_smem <= 49152ULL))
                              && (ws_rem >= xq_bytes + sc_bytes + wl_bytes);
         const bool want_pq = pq_fits && !(x_is_pre_rotated && (w2_mode == 0 || w2_mode == 2));
@@ -8576,7 +8604,8 @@ inline cudaError_t exl3_mul1_gemm(
     const half*     bias           = nullptr,
     PrefillMode     prefill_mode   = PrefillMode::AUTO,
     Exl3Epilogue    epilogue       = Exl3Epilogue::NONE,
-    float           epilogue_param = 16.0f
+    float           epilogue_param = 16.0f,
+    uint32_t*       fsk_done       = nullptr
 ) {
     // Wave F1-C / F2-A4: RTX 5090 silicon-proven SAM T=17..64 decode_t32/t64 crossover under PrefillMode::AUTO:
     //   - T <= 32: decode<32> beats recon_int8+igemm across 100% of shapes (`1.23x-2.59x`, `-2.08 ms` on Flash-Next!).
@@ -8589,7 +8618,7 @@ inline cudaError_t exl3_mul1_gemm(
     if (use_dec) {
         return exl3_mul1_gemm_decode<InT, OutT>(
             X, trellis, suh, svh, Y, T, K, N, bits_x2, workspace, workspace_bytes,
-            stream, bias, false, epilogue, epilogue_param);
+            stream, bias, false, epilogue, epilogue_param, fsk_done);
     }
     return exl3_mul1_gemm_prefill<InT, OutT>(
         X, trellis, suh, svh, Y, T, K, N, bits_x2, workspace, workspace_bytes,

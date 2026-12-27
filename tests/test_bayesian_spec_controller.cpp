@@ -746,7 +746,23 @@ static void test_sam_burst_mode_split_isolation() {
     CHECK(d_sampled_reset.action == SpecActionKind::SAM_BURST);
     CHECK(d_sampled_reset.width_k == 63);
 
-    std::printf("[PASS] 9/9 Wave F3-6 SAM_BURST greedy/sampled mode-split posterior & backoff isolation\n");
+    // Pro-Review M3: Greedy SAM_BURST success MUST NOT cross-warm sampled SAM_SHORT strong bucket!
+    for (int h = 0; h < 6; ++h) {
+        ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::SAM_BURST, 63, 40, /*is_sampled=*/false, 12, 18.0, nullptr, 0});
+    }
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/false) == 6);
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/true) == 0);
+    SpecStepQuery q_short_sampled{};
+    q_short_sampled.is_sampled           = true;
+    q_short_sampled.drafter_available    = true;
+    q_short_sampled.sam_available        = true;
+    q_short_sampled.sam_available_k      = 10;
+    q_short_sampled.sam_match_len        = 12;
+    q_short_sampled.max_tokens_remaining = 64;
+    // Sampled strong SAM_SHORT bucket remains cold (0 obs) despite greedy SAM_BURST hits
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_SHORT, /*is_sampled=*/true, 12) == 0);
+
+    std::printf("[PASS] 9/9 Wave F3-6 SAM_BURST & SAM_SHORT greedy/sampled mode-split posterior & backoff isolation\n");
 }
 
 int main() {

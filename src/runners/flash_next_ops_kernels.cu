@@ -2415,7 +2415,7 @@ void gdn_step_splitdv(
 //   - Eliminates ALL 36 `cudaMemcpyAsync(S_fork_stack, S_live)` D2D copies (`113.2 MB` R + `113.2 MB` W = `226.4 MB/burst`),
 //     eliminates ALL 36 final `S` HBM writebacks (`113.2 MB/burst`), AND skips the last chunk's (`ch == nc - 1`)
 //     redundant `S` update MMA (`-25%` stage-2 TC compute) -> `-339.6 MB/burst` HBM + `-36` D2D launches/burst!
-//   - `47,168 B <= 49,152 B` SMEM, `0 B` spills!
+//   - `48,192 B <= 49,152 B` static SMEM (2 CTAs/SM on sm_120a), `0 B` spills!
 static __global__ __launch_bounds__(256, 2)
 void fn_gdn_ck16_stage2_scan_ro_kernel(
     const float*         __restrict__ S_live, // [Hv, 128, 128] READ-ONLY!
@@ -2663,6 +2663,7 @@ void gdn_tc_prefill_ck16_ro(
     const float* decay, const float* beta, float* Y_raw,
     int T, int Hk, int Hv, cudaStream_t stream
 ) {
+    if (T <= 0 || Hk <= 0 || Hv <= 0) return;
     const int nc = (T + 15) / 16;
     const auto ws = kernels::bind_gdn_ck16_workspace(ws_raw, T, Hv);
     kernels::gdn_ck16_stage1_wy_kernel<<<dim3(nc, Hv), 256, 0, stream>>>(Q, K, V, decay, beta, ws, T, Hk, Hv, nc);

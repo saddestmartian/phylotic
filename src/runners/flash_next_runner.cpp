@@ -2999,8 +2999,8 @@ private:
         fn_launch::ple_store_fetch_sync_batch(
             ple_store_.get(), toks, is_tree ? pars : nullptr, T, is_tree, hist,
             const_cast<uint16_t*>(h_ple_io_->raw_u16));
-        std::atomic_thread_fence(std::memory_order_release);
-        h_ple_io_->ack_seq = rseq;
+        std::atomic_ref<uint32_t>(*const_cast<uint32_t*>(&h_ple_io_->ack_seq))
+            .store(rseq, std::memory_order_release);
         last_serviced_ple_seq_ = rseq;
         if (rseq > ple_seq_counter_) ple_seq_counter_ = rseq;
     }
@@ -3762,17 +3762,24 @@ private:
                             // Wave F3: Always use device-guarded `idx_score_dev_pos` + `indexer_topk_or_identity`
                             // (100% CUDA-Graph safe & bit-exact with `IDX_GRAPH_IF=1` at ALL contexts 0..64K;
                             // NEVER bake host `cur_pos_` into captured graphs!).
-                            const bool use_stride_persist = (kv_retrieve_stride_ > 1 && d_prev_sparse_blks_ != nullptr);
+                            const bool use_stride_persist = (kv_retrieve_stride_ > 1 && d_prev_sparse_blks_ != nullptr && T <= fn_launch::kMaxSpecCap);
                             int32_t* sblk_target = use_stride_persist
                                 ? (d_prev_sparse_blks_ + static_cast<size_t>(q) * fn_launch::kMaxSpecCap * fn_launch::kIdxSlotCap)
                                 : d_idx_sparse_blks_;
-                            const int idx_gx = (std::min)((max_idx_blocks_ + 7) / 8, (T >= 16) ? 64 : 256);
-                            fn_launch::idx_score_dev_pos(
-                                d_idx_q_i8x4_, d_idx_q_sc_, kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr, d_idx_scores_,
-                                T, max_idx_blocks_, idx_gx, nullptr, stream);
-                            OPTC_CK(fn_launch::indexer_topk_or_identity(
-                                d_idx_scores_, pos_ptr, sblk_target, T, max_idx_blocks_,
-                                fn_launch::kIdxTopKBlk, nullptr, stream));
+                            const int idx_gx   = (std::max)(1, (std::min)((max_idx_blocks_ + 7) / 8, (T >= 16) ? 64 : 256));
+                            const int idx_step = (std::max)(1, idx_score_batch_cap_);
+                            for (int t0 = 0; t0 < T; t0 += idx_step) {
+                                const int nt = (std::min)(idx_step, T - t0);
+                                fn_launch::idx_score_dev_pos(
+                                    d_idx_q_i8x4_ + static_cast<size_t>(t0) * idx_h_ * (idx_d_ / 4),
+                                    d_idx_q_sc_ + static_cast<size_t>(t0) * idx_h_,
+                                    kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr + t0, d_idx_scores_,
+                                    nt, max_idx_blocks_, idx_gx, nullptr, stream);
+                                OPTC_CK(fn_launch::indexer_topk_or_identity(
+                                    d_idx_scores_, pos_ptr + t0,
+                                    sblk_target + static_cast<size_t>(t0) * fn_launch::kIdxSlotCap,
+                                    nt, max_idx_blocks_, fn_launch::kIdxTopKBlk, nullptr, stream));
+                            }
                             if (T >= 16 && use_qsa_tc) {
                                 fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
                                     d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
@@ -6904,7 +6911,7 @@ public:
                 // tighten to 1-round chunks so edit boundaries re-enter `SAM K=63` with zero overshoot.
                 // Reverts to `sam_enabled_ ? 1 : ...` when `OPTC_SPEC_BAYESIAN=0`.
                 const bool sam_burst_warm =
-                    (sam_enabled_ && bayesian_spec_.source_obs_steps(SpecSource::SAM_BURST) > 0);
+                    (sam_enabled_ && bayesian_spec_.source_obs_steps(SpecSource::SAM_BURST, !greedy) > 0);
                 const int max_rounds = use_spec_while
                     ? (std::min)(
                         ((bayesian_active && !sam_burst_warm) || !sam_enabled_) ? fn_spec_while_chunk_rounds() : 1,

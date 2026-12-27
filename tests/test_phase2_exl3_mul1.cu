@@ -5819,7 +5819,94 @@ void test_wave_n6_features() {
         cudaFree(d_ws);
         dispatch_control() = saved_ctrl;
     }
-    printf("  [PASS] Wave N6-4 EXL3 tests (4-Warp MoE Reduce + ROWS=8 FSK) 100%% bit-exact!\n");
+    // 3) Pro-Review H1 Regression: 2-stream concurrent FSK-T8 at exact 64 MiB workspace stride (T=4, 20x!)
+    {
+        auto saved_ctrl = dispatch_control();
+        dispatch_control().enable_cluster_sk = 0; // force HBM SK -> FSK-T8
+        dispatch_control().decode_fsk_t8 = 1;
+        const int T = 4, K = 3072, N = 768, bx2 = 4;
+        const size_t t_u16 = trellis_u16_count(K, N, bx2);
+        std::vector<uint16_t> h_t(t_u16);
+        std::vector<half> h_suh(K), h_svh(N), h_x1(T * K), h_x2(T * K);
+        fill_random_trellis(h_t, rng);
+        fill_random_signs_and_scale(h_suh, rng, 0.05f);
+        fill_random_signs_and_scale(h_svh, rng, 0.05f);
+        for (auto& v : h_x1) v = __float2half_rn(rand_sym(rng, 0.4f));
+        for (auto& v : h_x2) v = __float2half_rn(rand_sym(rng, 0.4f));
+
+        uint16_t* d_t = nullptr; half *d_suh = nullptr, *d_svh = nullptr;
+        half *d_x1 = nullptr, *d_x2 = nullptr, *d_y1_ref = nullptr, *d_y2_ref = nullptr, *d_y1 = nullptr, *d_y2 = nullptr;
+        uint8_t* d_ws_pair = nullptr;
+        uint32_t *d_done1 = nullptr, *d_done2 = nullptr;
+        const size_t stride_64m = 64ULL << 20;
+        const size_t ws_each    = 8ULL << 20;
+        CUDA_CHECK(cudaMalloc(&d_t, t_u16 * sizeof(uint16_t)));
+        CUDA_CHECK(cudaMalloc(&d_suh, K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_svh, N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_x1, T * K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_x2, T * K * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y1_ref, T * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y2_ref, T * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y1, T * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_y2, T * N * sizeof(half)));
+        CUDA_CHECK(cudaMalloc(&d_ws_pair, stride_64m + ws_each));
+        CUDA_CHECK(cudaMalloc(&d_done1, 256ULL * 32ULL * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMalloc(&d_done2, 256ULL * 32ULL * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_done1, 0, 256ULL * 32ULL * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemset(d_done2, 0, 256ULL * 32ULL * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemcpy(d_t, h_t.data(), t_u16 * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_suh, h_suh.data(), K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_svh, h_svh.data(), N * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x1, h_x1.data(), T * K * sizeof(half), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x2, h_x2.data(), T * K * sizeof(half), cudaMemcpyHostToDevice));
+
+        void* ws1 = d_ws_pair;
+        void* ws2 = d_ws_pair + stride_64m; // exact 64 MiB stride!
+
+        // Serial reference with FSK disabled
+        dispatch_control().decode_fsk_t8 = 0;
+        CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(d_x1, d_t, d_suh, d_svh, d_y1_ref, T, K, N, bx2, ws1, ws_each)));
+        CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(d_x2, d_t, d_suh, d_svh, d_y2_ref, T, K, N, bx2, ws2, ws_each)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        dispatch_control().decode_fsk_t8 = 1;
+        cudaStream_t st1 = nullptr, st2 = nullptr;
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st1, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking));
+
+        std::vector<uint16_t> r1(T * N), r2(T * N), g1(T * N), g2(T * N);
+        CUDA_CHECK(cudaMemcpy(r1.data(), d_y1_ref, r1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(r2.data(), d_y2_ref, r2.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        int total_diffs = 0;
+        for (int mode = 0; mode < 2; ++mode) { // mode 0: dedicated fsk_done, mode 1: nullptr 64-bit SplitMix fallback
+            uint32_t* c1 = (mode == 0) ? d_done1 : nullptr;
+            uint32_t* c2 = (mode == 0) ? d_done2 : nullptr;
+            for (int rep = 0; rep < 20; ++rep) {
+                CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(d_x1, d_t, d_suh, d_svh, d_y1, T, K, N, bx2, ws1, ws_each, st1, nullptr, false, Exl3Epilogue::NONE, 16.0f, c1)));
+                CUDA_CHECK((exl3_mul1_gemm_decode<half, half>(d_x2, d_t, d_suh, d_svh, d_y2, T, K, N, bx2, ws2, ws_each, st2, nullptr, false, Exl3Epilogue::NONE, 16.0f, c2)));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(st1));
+            CUDA_CHECK(cudaStreamSynchronize(st2));
+            CUDA_CHECK(cudaMemcpy(g1.data(), d_y1, g1.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(g2.data(), d_y2, g2.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < r1.size(); ++i) {
+                if (g1[i] != r1[i]) ++total_diffs;
+                if (g2[i] != r2[i]) ++total_diffs;
+            }
+        }
+        printf("  [N6-4b H1 2-Stream 64MiB-Stride FSK-T8 T=4 (20x ded + 20x fallback)] diff_bits=%d\n", total_diffs);
+        if (total_diffs != 0) {
+            fprintf(stderr, "FAIL: H1 2-stream FSK-T8 collision diff_bits=%d\n", total_diffs);
+            std::exit(1);
+        }
+        cudaStreamDestroy(st1); cudaStreamDestroy(st2);
+        cudaFree(d_done1); cudaFree(d_done2); cudaFree(d_ws_pair);
+        cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_y1_ref); cudaFree(d_y2_ref);
+        cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_t); cudaFree(d_suh); cudaFree(d_svh);
+        dispatch_control() = saved_ctrl;
+    }
+    printf("  [PASS] Wave N6-4 EXL3 tests (4-Warp MoE Reduce + ROWS=8 FSK + 2-Stream H1) 100%% bit-exact!\n");
 }
 
 } // namespace

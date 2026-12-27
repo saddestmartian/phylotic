@@ -4150,7 +4150,7 @@ void run_suite9_f3_sam_gdn_ck16_ro() {
     std::vector<uint8_t> s_before(s_bytes), s_after(s_bytes);
     std::memcpy(s_before.data(), h_S.data(), s_bytes);
 
-    for (int T : {16, 24, 32, 48, 64}) {
+    for (int T : {16, 17, 24, 31, 32, 33, 48, 63, 64}) {
         const size_t y_elems = static_cast<size_t>(T) * kHv * kD;
         CHECK_CUDA(cudaMemset(d_Y_ref, 0x5A, y_elems * sizeof(float)));
         CHECK_CUDA(cudaMemset(d_Y_ro,  0xA5, y_elems * sizeof(float)));
@@ -4229,7 +4229,7 @@ void run_suite9_f3_sam_gdn_ck16_ro() {
     CHECK_CUDA(cudaFree(d_Q));
     CHECK_CUDA(cudaFree(d_S_copy));
     CHECK_CUDA(cudaFree(d_S_live));
-    std::printf("[PASS] Suite 9: gdn_tc_prefill_ck16_ro 0-bit exact + 0B S_live mutation across T={16,24,32,48,64}!\n");
+    std::printf("[PASS] Suite 9: gdn_tc_prefill_ck16_ro 0-bit exact + 0B S_live mutation across T={16,17,24,31,32,33,48,63,64}!\n");
 }
 
 } // namespace
