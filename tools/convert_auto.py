@@ -16,9 +16,10 @@ deterministic, fail-closed auto-detecting CLI with zero packer logic duplication
     - `nemochonk_dflash2`    -> `tools/pack_nemochonk_dflash2.py` (Mistral 5 Nano DFlash-2)
     - `flash_next_dflash2`   -> `tools/pack_flash_next_dflash2.py` (Qwen 3.8 Flash-Next DFlash-2)
 
-  Auxiliary Artifacts (2 families):
+  Auxiliary Artifacts (3 families):
     - `ple_df11`             -> `tools/pack_ple_df11.py` (Qwen4 Layer-1 FP8 PLE -> `OPDF11v1`)
     - `vocab_block_v1`       -> `tools/pack_vocab_block_v1.py` (lossless BF16 `embed_tokens` -> `VBLKv001`)
+    - `vision_section`       -> `tools/pack_vision_jane.py` (Muse/SigLIP, Pixtral, Qwen-VL ViT -> `JANEv001`)
 
 Usage:
   python tools/convert_auto.py --auto <input_dir_or_file> --out <output_path> \\
@@ -207,6 +208,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         supported_formats=("auto", "vblk", "vocab_block_v1"),
         aliases=("vocab_block_v1", "vocab-block-v1", "vocab_block", "vblk"),
         description="Lossless BF16 embed_tokens codec -> VBLKv001 binary container",
+    ),
+    "vision_section": FamilySpec(
+        family="vision_section",
+        role="vision",
+        packer="pack_vision_jane.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto", "bf16", "fp16"),
+        aliases=("vision", "vision_section", "vit", "muse_vision", "pixtral", "qwen_vl"),
+        description="Standalone pluggable ViT vision section (Muse/SigLIP, Pixtral, Qwen-VL -> .jane v2)",
     ),
 }
 
@@ -1185,6 +1196,17 @@ def build_conversion_plan(
             missing_required.append("ple_safetensors_file")
             warnings.append("pack_ple_df11.py requires a PLE FP8 .safetensors file as --input.")
         argv = [sys.executable, str(packer_path), "--input", str(effective_input), "--output", str(out_path)]
+    elif spec.family == "vision_section":
+        if not effective_input.is_dir():
+            missing_required.append("vision_ckpt_dir")
+            warnings.append("pack_vision_jane.py requires an HF checkpoint directory as --ckpt-dir.")
+        argv = [sys.executable, str(packer_path), "--ckpt-dir", str(effective_input), "--out", str(out_path)]
+        if fmt_norm != "auto" and not _extra_has_flag(extra, "--dtype"):
+            argv.extend(["--dtype", fmt_norm])
+        if family_override and not _extra_has_flag(extra, "--arch"):
+            ov_norm = family_override.strip().lower()
+            if ov_norm in ("muse_vision", "pixtral", "qwen_vl"):
+                argv.extend(["--arch", ov_norm])
     else:
         raise AutoDetectError(f"Unhandled family {spec.family!r}")
 

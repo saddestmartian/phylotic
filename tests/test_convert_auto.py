@@ -756,6 +756,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 ("nemochonk_dflash2", dummy_dir, ["--format", "bf16", "--name", "Nano-DF2", "--device", "cpu"]),
                 ("flash_next_dflash2", dummy_dir, ["--format", "nvfp4", "--name", "FN-DF2", "--device", "cpu"]),
                 ("ple_df11", dummy_st, []),
+                ("vision_section", dummy_dir, ["--format", "bf16"]),
             ]
 
             for fam, inp, extra_cli in cases:
@@ -813,6 +814,7 @@ class TestDryRunJsonAndRealPackerCliFlags(unittest.TestCase):
                 "flash_next_dflash2",
                 "ple_df11",
                 "vocab_block_v1",
+                "vision_section",
             },
         )
 
@@ -1053,6 +1055,90 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
             self.assertEqual(man["family"], "dense_hybrid")
             self.assertEqual(man["packer"], "pack_muse_jane.py")
             self.assertEqual(man["sha256"], hashlib.sha256(out_jane.read_bytes()).hexdigest())
+
+    def test_end_to_end_subprocess_vision_section_pack_verify(self) -> None:
+        """Real subprocess delegation test: --family vision -> pack_vision_jane.py -> verified JANEv001."""
+        import pack_vision_jane as pvj
+
+        rng = np.random.default_rng(123)
+        H, I, L, P, C, IMG, H_txt = 32, 64, 1, 4, 3, 16, 128
+        n_pos = (IMG // P) ** 2
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ck = root / "muse_vis_tiny"
+            ck.mkdir()
+            (ck / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "muse_vlm",
+                        "architectures": ["MuseForConditionalGeneration"],
+                        "image_token_id": 200010,
+                        "text_config": {"hidden_size": H_txt},
+                        "vision_config": {
+                            "model_type": "siglip_vision_model",
+                            "hidden_size": H,
+                            "intermediate_size": I,
+                            "num_hidden_layers": L,
+                            "num_attention_heads": 4,
+                            "patch_size": P,
+                            "image_size": IMG,
+                            "num_channels": C,
+                            "layer_norm_eps": 1e-6,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            bf = lambda sh: ("BF16", list(sh), pvj.f32_to_bf16_bytes(rng.standard_normal(sh).astype(np.float32) * 0.05))
+            f32 = lambda arr: ("F32", list(arr.shape), np.ascontiguousarray(arr, dtype=np.float32).tobytes())
+            st: dict[str, tuple[str, list[int], bytes]] = {
+                "model.vision_tower.vision_model.embeddings.patch_embedding.weight": bf((H, C, P, P)),
+                "model.vision_tower.vision_model.embeddings.patch_embedding.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.embeddings.position_embedding.weight": bf((n_pos, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.layer_norm1.weight": f32(np.ones((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.layer_norm1.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.weight": bf((H, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.k_proj.weight": bf((H, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.v_proj.weight": bf((H, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.q_proj.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.k_proj.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.v_proj.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.out_proj.weight": bf((H, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.self_attn.out_proj.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.layer_norm2.weight": f32(np.ones((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.layer_norm2.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.mlp.fc1.weight": bf((I, H)),
+                "model.vision_tower.vision_model.encoder.layers.0.mlp.fc1.bias": f32(np.zeros((I,), dtype=np.float32)),
+                "model.vision_tower.vision_model.encoder.layers.0.mlp.fc2.weight": bf((H, I)),
+                "model.vision_tower.vision_model.encoder.layers.0.mlp.fc2.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.post_layernorm.weight": f32(np.ones((H,), dtype=np.float32)),
+                "model.vision_tower.vision_model.post_layernorm.bias": f32(np.zeros((H,), dtype=np.float32)),
+                "model.multi_modal_projector.linear_1.weight": bf((H_txt, H)),
+                "model.multi_modal_projector.linear_1.bias": f32(np.zeros((H_txt,), dtype=np.float32)),
+                "model.multi_modal_projector.linear_2.weight": bf((H_txt, H_txt)),
+                "model.multi_modal_projector.linear_2.bias": f32(np.zeros((H_txt,), dtype=np.float32)),
+            }
+            _write_safetensors(ck / "model.safetensors", st)
+
+            out_jane = root / "muse_vis_tiny.jane"
+            rc, out, err = _run_cli([
+                "--auto", str(ck),
+                "--family", "vision",
+                "--format", "bf16",
+                "--out", str(out_jane),
+                "--verify",
+                "--emit-sha256",
+                "--json",
+            ])
+            self.assertEqual(rc, 0, msg=err)
+            res = json.loads(out)
+            self.assertEqual(res["plan"]["family"], "vision_section")
+            self.assertEqual(res["plan"]["role"], "vision")
+            self.assertEqual(res["plan"]["packer"], "pack_vision_jane.py")
+            v0 = res["verifications"][0]
+            self.assertEqual(v0["magic"], "JANEv001")
+            self.assertTrue(v0["verified"])
 
 
 if __name__ == "__main__":

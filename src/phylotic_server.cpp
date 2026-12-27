@@ -19,7 +19,9 @@
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/runner_factory.hpp"
+#include "optc/template_runner_ref.hpp"
 #include "optc/tokenizer.hpp"
+#include "optc/vision_encoder.hpp"
 
 #if defined(__has_include)
 #if __has_include(<cuda_runtime.h>)
@@ -283,6 +285,7 @@ struct CatalogEntry {
     std::string quant_recipe;
     std::string hf_repo_url;
     int n_layers = 0;
+    int hidden_size = 0;
     int default_max_ctx = 0;
     bool active = false;
     ActiveModelCapabilities capabilities;
@@ -455,6 +458,7 @@ std::vector<CatalogEntry> scan_models_catalog(
             ce.supported_kv_modes = supported_kv_mode_names_for_arch(pm.shape.arch_family);
             ce.family = family_from_arch(pm.shape.arch_family);
             ce.n_layers = pm.shape.n_layers;
+            ce.hidden_size = pm.shape.hidden_size;
             ce.tokenizer_type = pm.shape.tokenizer_type;
             ce.chat_template = pm.shape.chat_template;
             ce.default_max_ctx = recommended_max_ctx(ce.family, mem_preset, pm.shape.n_layers, pm.default_max_ctx, cold_kv_enabled);
@@ -637,6 +641,8 @@ ActiveModelMeta build_active_model_meta(
     am.capabilities.supports_drafter = (rinfo.arch_family != "tokenizer_only");
     am.capabilities.supports_k4v4 = (rinfo.arch_family != "tokenizer_only");
     am.capabilities.supports_thinking = chat_tmpl.tags().supports_thinking;
+    am.capabilities.supports_vision = rinfo.supports_vision;
+    am.capabilities.vision_arch = rinfo.vision_arch;
     am.capabilities.max_ctx = rinfo.max_context;
     return am;
 }
@@ -752,6 +758,8 @@ static void print_cli_usage(const char* prog) {
         "  --ple-cache-mb <MiB>           Host PLE cache budget in MiB (Flash-Next CLOCK / Qwen4 low-RAM Zipf)\n"
         "  --ple-low-ram                  Enable <128 MB Zipf-pinned low-RAM PLE mode (auto on <=28 GB RAM)\n"
         "  --no-ple-low-ram               Disable automatic low-RAM PLE mode\n"
+        "  --section <name>=<path>        Attach pluggable section (repeatable, e.g. --section vision=<path.jane>, --section runner=<arch>)\n"
+        "  --vision-section <path.jane>   Convenience alias for --section vision=<path.jane>\n"
         "  --tokenizer <path.json>        Tokenizer JSON (tokenizer.json / tekken.json)\n"
         "  --host <addr>                  Bind address (default: 127.0.0.1)\n"
         "  --port <port>                  Bind port (default: 8099)\n"
@@ -1215,6 +1223,33 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         else if (std::strcmp(argv[i], "--lsa-indexer") == 0) cfg.lsa_indexer_enabled = true;
         else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id_override = argv[++i];
+        else if (std::strcmp(argv[i], "--section") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --section requires <name>=<path>\n");
+                return false;
+            }
+            const std::string raw = argv[++i];
+            const size_t eq = raw.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= raw.size()) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --section '%s' (expected <non-empty-name>=<non-empty-path>)\n",
+                        raw.c_str());
+                return false;
+            }
+            const std::string sec_name = ascii_lower_str(raw.substr(0, eq));
+            const std::string sec_path = raw.substr(eq + 1);
+            cfg.sections[sec_name] = sec_path;
+            if (sec_name == "vision") {
+                cfg.vision_section_path = sec_path;
+            }
+        }
+        else if (std::strcmp(argv[i], "--vision-section") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "[OPTC-SERVER] Error: --vision-section requires a non-empty .jane path\n");
+                return false;
+            }
+            cfg.vision_section_path = argv[++i];
+            cfg.sections["vision"] = cfg.vision_section_path;
+        }
         else if (std::strcmp(argv[i], "--smoke-self-test") == 0) cfg.smoke_test = true;
     }
 
@@ -1396,6 +1431,9 @@ struct LoadedModelBundle {
 };
 
 static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
+    // Anchor Track E10 reference runner static registration against dead-stripping.
+    (void)reference_modular_runner_registered();
+
     ServerConfig cfg = in_cfg;
     bool has_parsed_meta = false;
     ParsedModelMeta parsed_meta;
@@ -1468,6 +1506,31 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
     std::unique_ptr<IModelRunner> runner = create_model_runner(
         cfg, tok, finish_tok_load, chat_tmpl, has_parsed_meta ? &parsed_meta : nullptr);
     finish_tok_load();
+
+    if (!cfg.vision_section_path.empty()) {
+        std::string vis_err;
+        const int32_t expected_hidden = has_parsed_meta ? static_cast<int32_t>(parsed_meta.shape.hidden_size) : 0;
+        std::unique_ptr<IVisionEncoder> vis_enc = create_cuda_vision_encoder(
+            cfg.vision_section_path, expected_hidden, vis_err);
+        if (!vis_enc) {
+            throw std::invalid_argument(
+                "Failed to load vision section '" + cfg.vision_section_path + "': " +
+                (vis_err.empty() ? "unknown error" : vis_err));
+        }
+        std::shared_ptr<IVisionEncoder> shared_enc(std::move(vis_enc));
+        std::string attach_err;
+        if (!runner->attach_vision_encoder(std::move(shared_enc), attach_err)) {
+            throw std::invalid_argument(
+                "Failed to attach vision section '" + cfg.vision_section_path + "' to active runner: " +
+                (attach_err.empty() ? "runner does not support vision" : attach_err));
+        }
+        const RunnerInfo post_attach = runner->info();
+        fprintf(cfg.check_request_only ? stderr : stdout,
+                "[OPTC-SERVER] Attached vision section: %s (arch=%s, supports_vision=%s)\n",
+                cfg.vision_section_path.c_str(),
+                post_attach.vision_arch.empty() ? "unknown" : post_attach.vision_arch.c_str(),
+                post_attach.supports_vision ? "true" : "false");
+    }
 
     LoadedModelBundle b;
     b.rinfo = runner->info();
@@ -1629,6 +1692,7 @@ private:
         RequestedKvMode kv_mode_enum = RequestedKvMode::Auto;
         std::string kv_mode; // optional: "auto" | "bf16" | "fp16" | "k8v8" | "nvfp4" | "k6v4" | "k4v4" | "defect"
         int max_ctx = 0;
+        std::string vision_section_path;
     };
 
     LoadedModelBundle bundle_;
@@ -1689,6 +1753,7 @@ private:
             std::move(am),
             health_extra,
             [raw]() -> std::string { return raw->telemetry_extra_json(); });
+        srv_->set_vision_capability_from_runner_info(bundle_.rinfo);
         std::shared_ptr<ITokenizer> tok_ref = bundle_.tok;
         srv_->set_tokenize_cb([tok_ref](const std::string& text) -> std::vector<int32_t> {
             return tok_ref ? tok_ref->encode(text) : std::vector<int32_t>{};
@@ -1816,6 +1881,9 @@ private:
         }
         if (const auto* v = root.get("max_ctx"); v && v->kind == JsonVal::JNum && v->num > 0) {
             ov.max_ctx = static_cast<int>(v->num);
+        }
+        if (const auto* v = root.get("vision_section"); v && v->kind == JsonVal::JStr && !v->str.empty()) {
+            ov.vision_section_path = v->str;
         }
 
         bool expected = false;
@@ -2011,6 +2079,32 @@ private:
         next_cfg.loop_gate_mode      = base_cfg.loop_gate_mode;
         next_cfg.loop_gate_tau       = base_cfg.loop_gate_tau;
         next_cfg.loop_gate_target    = base_cfg.loop_gate_target;
+        // Propagate generic non-runner, non-vision sections; keep vision_section_path empty
+        // on model switch unless explicitly requested (and validated against target hidden_size).
+        for (const auto& kv : base_cfg.sections) {
+            if (kv.first != "vision" && kv.first != "runner") {
+                next_cfg.sections[kv.first] = kv.second;
+            }
+        }
+        if (!ov.vision_section_path.empty()) {
+            try {
+                VisionSectionReader vrd(ov.vision_section_path);
+                std::string vis_err;
+                if (!vrd.has_vision()) {
+                    out_err = "Invalid vision_section '" + ov.vision_section_path + "': missing vision section";
+                    return next_cfg;
+                }
+                if (target.hidden_size > 0 && !vrd.validate_against_text_hidden(target.hidden_size, vis_err)) {
+                    out_err = "Invalid vision_section for '" + target.id + "': " + vis_err;
+                    return next_cfg;
+                }
+            } catch (const std::exception& e) {
+                out_err = std::string("Failed to validate vision_section '") + ov.vision_section_path + "': " + e.what();
+                return next_cfg;
+            }
+            next_cfg.vision_section_path = ov.vision_section_path;
+            next_cfg.sections["vision"] = ov.vision_section_path;
+        }
         if (opts_.mem_preset == "24gb") {
             next_cfg.prefill_chunk_override = 4096;
         }
@@ -2170,7 +2264,7 @@ static int run_smoke_self_test(
 
     {
         auto r_chunked = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-        auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n");
+        auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 134217728\r\n\r\n");
         auto r_bad_cl  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc123\r\n\r\n");
         auto r_bad_js  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{notjson}");
         auto r_trunc   = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\n\r\n{\"model\":\"m\"}", /*half_close_tx=*/true);
@@ -2181,7 +2275,7 @@ static int run_smoke_self_test(
             fprintf(stderr, "FAIL HTTP hardening!\n");
             return 1;
         }
-        printf("  [PASS 7/9] HTTP Hardening (chunked->501, >32MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
+        printf("  [PASS 7/9] HTTP Hardening (chunked->501, >64MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
     }
 
     if (rinfo.is_gpu_engine) {
