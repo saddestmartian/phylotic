@@ -268,9 +268,10 @@ inline bool optc_nemo_sam_t64_i8tc() noexcept {
 }
 
 // Wave N6-6b: O(1) Long-Context DFlash-2 Layer-4 Sparse Attention (`SWA-2048 U Layer-36 QSA Top-2048`,
-// eliminates 268.4 MB full-64K BF16 KV read, diff_bits=0 at <=2K; default 0 for paired A/B!).
+// eliminates 268.4 MB full-64K BF16 KV read, diff_bits=0 at <=2K; Wave N6 Iter 2 silicon winner
+// +2.78% / -145 us/r @ 65K Decode, 0.00% tax @ 1K, GREEDY_EQ=True -> default ON, overridable via =0!).
 inline bool optc_nemo_dflash_l4_sparse() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_DFLASH_L4_SPARSE", false);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_DFLASH_L4_SPARSE", true);
     return enabled;
 }
 

@@ -65,12 +65,10 @@ struct Exl3DispatchControl {
     int moe_w2_prefill_mode = -1; // -1 = auto, 0 = PREQUANT_A=false, 1 = unwindowed PREQUANT_A=true, 2 = L2-hot tile-windowed PREQUANT_A=true
     int decode_t64_max_t    = -1; // -1 = auto (T<=64 via decode_t32/t64 under PrefillMode::AUTO), 16 = legacy T>16 prefill
     int moe_gu_sk_mode      = -1; // -1 = auto, 0 = force gu_coop, 1 = force gu_prerot SK=1, 2 = force gu_prerot Cluster-2, -2 = force gu_prerot HBM-2
-    int gdn_out_sk_mode     = -1; // -1 = env OPTC_EXL3_GDN_OUT_SK8 (default 0 -> SK=16), 0 = SK=16 HBM, 1 = SK=8 Cl1/HBM, 2 = FSK T=1
+    int gdn_out_sk_mode     = -1; // -1 = auto (Wave F2: Fused Last-CTA SK=16 single-launch!), 0 = legacy 2-launch SK=16 HBM, 1 = SK=8 Cl, 2 = SK=4 Cl
     int moe_gu_pf_dual_mode = -1; // -1 = auto (Wave F2: 2-window compact dual input_had_i8), 0 = legacy 2x input_had_i8
     int moe_reduce_4warp    = -1; // -1 = env OPTC_EXL3_MOE_REDUCE_4WARP (Wave N6 default 1), 0 = legacy 1-warp (32 thr), 1 = 4-warp (128 thr)
     int decode_fsk_t8       = -1; // -1 = env OPTC_EXL3_DECODE_FSK_T8 (Wave N6 default 1), 0 = 2-launch reduce_had, 1 = fused last-CTA ROWS=8 SK
-    int t64_cluster         = -1; // -1 = env OPTC_EXL3_T64_CLUSTER (default 0), 1 = enable SK in {2,4} cluster up to T=64 (NO Cluster-8!)
-    int t64_wide_n          = -1; // -1 = env OPTC_EXL3_T64_WIDE_N (default 0), 1 = lift total_N cap for SAM T=64 decode_t64
 };
 
 inline Exl3DispatchControl& dispatch_control() noexcept {
@@ -3040,49 +3038,17 @@ inline bool optc_exl3_moe_reduce_4warp_enabled(int ctrl_override) noexcept {
     return env_val;
 }
 
-inline bool optc_exl3_t64_cluster_enabled(int ctrl_override) noexcept {
-    if (ctrl_override >= 0) return ctrl_override != 0;
-    static const bool env_val = []() -> bool {
-        const char* v = std::getenv("OPTC_EXL3_T64_CLUSTER");
-        if (!v || !*v) return false;
-        return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
-    }();
-    return env_val;
-}
-
-inline bool optc_exl3_t64_wide_n_enabled(int ctrl_override) noexcept {
-    if (ctrl_override >= 0) return ctrl_override != 0;
-    static const bool env_val = []() -> bool {
-        const char* v = std::getenv("OPTC_EXL3_T64_WIDE_N");
-        if (!v || !*v) return false;
-        return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N');
-    }();
-    return env_val;
-}
-
-inline int optc_exl3_gdn_out_sk8_env() noexcept {
-    static const int env_val = []() -> int {
-        const char* v = std::getenv("OPTC_EXL3_GDN_OUT_SK8");
-        if (!v || !*v) return 0; // 0 = legacy SK=16, 1 = 1-wave SK=8 (Cl1/HBM+FSK), 2 = 1-wave SK=8 FSK (no Cl8)
-        const int n = std::atoi(v);
-        return (n == 1 || n == 2) ? n : 0;
-    }();
-    return env_val;
-}
-
 inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_partial_bytes, int cluster_mode) {
     const int n_chunks = N >> 7;
     const int k_slices = K >> 4;
     if (n_chunks >= 170) return {1, false};
 
-    const auto& ctrl = dispatch_control();
     const int max_k_sk = max(1, k_slices / 6); // >= 1..2 k-tiles per warp across WK=4 warps
     // Shape-keyed ONLY on (K, N, cluster_mode) so T=1..64 share IDENTICAL SK & K-reduction order (0-bit row invariance!).
-    // DSMEM Cluster SK in {2, 4} runs across T in [1..16] (or [1..64] when OPTC_EXL3_T64_CLUSTER=1),
-    // Cluster SK=3 runs across T in [1..8] (`can_cluster_t8`), while SK=8 Cluster runs ONLY at T==1 (`can_cluster_t1`)
-    // because RTX 5090 silicon microbench proved HBM/FSK SK=8 beats Cluster-8 by -3.7..-4.1 us/call at T=8!
-    const int  max_cl_t        = optc_exl3_t64_cluster_enabled(ctrl.t64_cluster) ? 64 : 16;
-    const bool can_cluster_t16 = (T >= 1 && T <= max_cl_t) && (cluster_mode > 0) && sm90_features_supported();
+    // DSMEM Cluster SK in {2, 4} runs across ALL T in [1..16] (`can_cluster_t16`), Cluster SK=3 runs across T in [1..8]
+    // (`can_cluster_t8`, zero reduce_had on dense.w1), while SK=8 Cluster runs ONLY at T==1 (`can_cluster_t1`) because
+    // RTX 5090 silicon microbench proved PDL-overlapped HBM SK=8 beats Cluster-8 by -3.7..-4.1 us/call at T=8!
+    const bool can_cluster_t16 = (T >= 1 && T <= 16) && (cluster_mode > 0) && sm90_features_supported();
     const bool can_cluster_t8  = (T >= 1 && T <= ((cluster_mode == 2) ? 1 : 8)) && (cluster_mode > 0) && sm90_features_supported();
     const bool can_cluster_t1  = (T == 1) && (cluster_mode > 0) && sm90_features_supported();
 
@@ -3091,7 +3057,7 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
 
     if (n_chunks >= 121) {
         // N in [15488..21632] (e.g. Nano GDP QKVZ batched N=18432 -> n_chunks=144, Flash GDN QKVZ N=16384 -> n_chunks=128):
-        // Cluster SK=2 across T=1..16 (or T=1..64 with OPTC_EXL3_T64_CLUSTER=1).
+        // Cluster SK=2 across T=1..16 (HBM SK=2 at T>=17 avoids multi-pass cluster.sync() overhead!).
         if (cluster_mode == 3) {
             want_sk = 1;
         } else {
@@ -3107,15 +3073,15 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
         }
     } else if (n_chunks >= 33) {
         // N in [4224..10880] (Nano QSA QKV n_chunks=36, k_proj n_chunks=72, Flash in_proj_qkv n_chunks=80):
-        // Cluster SK=4 (144..320 CTAs, 3-4 clusters/GPC) wins across T=1..16 (or T=1..64 with OPTC_EXL3_T64_CLUSTER=1)!
+        // Cluster SK=4 (144..320 CTAs, 3-4 clusters/GPC) wins across ALL T=1..16!
         want_sk = min(4, max_k_sk);
         use_cluster = can_cluster_t16 && (want_sk == 2 || want_sk == 4);
     } else if (K <= 4096) {
         // Narrow-N trunk projections (N <= 4096, K <= 4096):
         //   - K >= 2560 (shared.w1/w2, qsa.o_proj, latent_down, gdp.wq/wv):
-        //     SK=8 Cluster at T=1 + PDL-safe HBM/FSK SK=8 at T=2..64.
+        //     SK=8 Cluster at T=1 + PDL-safe HBM SK=8 at T=2..64.
         //   - K < 2560 (gdp.o_proj K=1536, latent_up K=768, Flash shared_down K=640):
-        //     Cluster SK=4 across T=1..16 (or T=1..64 with OPTC_EXL3_T64_CLUSTER=1)!
+        //     Cluster SK=4 across T=1..16, HBM SK=4 at T=17..64!
         if (cluster_mode == 5 && K >= 1536 && n_chunks >= 24) {
             want_sk = (n_chunks >= 32) ? min(5, max_k_sk) : min(6, max_k_sk);
             use_cluster = can_cluster_t1;
@@ -3134,15 +3100,17 @@ inline DecodeSkPlan choose_decode_sk_plan(int K, int N, int T, size_t avail_part
         }
     } else {
         // Large-K narrow-N (Flash gdn_out/qsa_o 6144x2560, Nano Dense ffn.w2 12288x3072):
-        //   - Default (`gdn_out_sk_mode == -1` && `OPTC_EXL3_GDN_OUT_SK8 == 0`): SK=16 HBM+PDL across T=1..64.
-        //   - `gdn_out_sk_mode == 1` OR `OPTC_EXL3_GDN_OUT_SK8 == 1`: 1-wave SK=8 (Cl1 at T=1, FSK/HBM SK=8 at T=2..64).
-        //   - `OPTC_EXL3_GDN_OUT_SK8 == 2` (when ctrl.gdn_out_sk_mode < 0): 1-wave SK=8 FSK (no Cl8 at T=1!).
-        const int gdn_mode = ctrl.gdn_out_sk_mode;
-        const int sk8_env  = (gdn_mode < 0) ? optc_exl3_gdn_out_sk8_env() : 0;
-        if ((gdn_mode == 1 || sk8_env == 1 || sk8_env == 2) &&
-            K <= 8192 && n_chunks >= 16 && n_chunks <= 32 && max_k_sk >= 8 && cluster_mode > 0) {
+        // Wave F2-A2a RTX 5090 silicon scorecard:
+        //   - For K in [4097..8192] & n_chunks in [16..32] (Flash gdn_out/qsa_o 6144->2560, ZERO effect on Nano!):
+        //     SK=8 (Cluster-8 at T=1 [9.00 us], HBM SK=8 at T=2..64 -> 1-wave 160 CTAs at T=64: 26.43 -> 20.04 us,
+        //     -306 us/48L on SAM K=63 & -61 us/48L on Warm 16K!) with 100% 0-bit M=1 row invariance across T=1..64!
+        const int gdn_mode = dispatch_control().gdn_out_sk_mode;
+        // Step 5b Salvage: Default (`gdn_mode == -1`) uses Wave F1 `SK=16` HBM+PDL consistently across ALL `T=1..64`
+        // (`T=1` -32 us, `B=8` -41 us, and guaranteed 0-bit `T=1 == T=8 == T=25 == T=32 == T=64` row0 invariance!).
+        // Explicit `gdn_mode == 1` remains available for `SK=8` parity/bench testing.
+        if (gdn_mode == 1 && K <= 8192 && n_chunks >= 16 && n_chunks <= 32 && max_k_sk >= 8 && cluster_mode > 0) {
             want_sk = 8;
-            use_cluster = (sk8_env == 2) ? false : can_cluster_t1;
+            use_cluster = can_cluster_t1;
         } else {
             want_sk = min(340 / n_chunks, min(16, max_k_sk));
         }
@@ -3221,10 +3189,8 @@ inline cudaError_t exl3_mul1_gemm_decode(
     const int cluster_mode_here = (partial_cap > 0 || workspace == nullptr) ? cluster_mode : 0;
     const detail::DecodeSkPlan plan = detail::choose_decode_sk_plan(K, N, T, partial_cap, cluster_mode_here);
     const int SK = plan.sk;
-    const bool use_fsk_t1 = (T == 1) &&
-                            ((ctrl.gdn_out_sk_mode == 2) || (ctrl.gdn_out_sk_mode < 0 && detail::optc_exl3_gdn_out_sk8_env() == 2)) &&
-                            (K >= 4096 && K <= 8192) &&
-                            (n_chunks <= 32) && (SK >= 8) && (partial_ptr != nullptr);
+    const bool use_fsk_t1 = (T == 1) && (ctrl.gdn_out_sk_mode == 2) && (K >= 4096 && K <= 8192) &&
+                            (n_chunks <= 24) && (SK >= 8) && (partial_ptr != nullptr);
 
     // Path 1: T=1 single-launch fused or cooperative CTA-shared input-had_128 + trellis GEMM (+ Cluster DSMEM Split-K).
     if (!input_already_had && T == 1) {
@@ -8615,10 +8581,9 @@ inline cudaError_t exl3_mul1_gemm(
     // Wave F1-C / F2-A4: RTX 5090 silicon-proven SAM T=17..64 decode_t32/t64 crossover under PrefillMode::AUTO:
     //   - T <= 32: decode<32> beats recon_int8+igemm across 100% of shapes (`1.23x-2.59x`, `-2.08 ms` on Flash-Next!).
     //   - T in [33..64]: decode_t64 wins when `(N <= 4096 && K >= 512) || N >= 65536 || bits_x2 > 10` (adds shared_down `-0.16 ms/48L`!).
-    const int  req_max_t = dispatch_control().decode_t64_max_t;
-    const bool t64_wide  = detail::optc_exl3_t64_wide_n_enabled(dispatch_control().t64_wide_n);
-    const bool t64_wins  = (T <= 32) || t64_wide || (N <= 4096 && K >= 512) || (N >= 65536) || (bits_x2 > 10);
-    const bool use_dec   = (T <= 16) ||
+    const int req_max_t = dispatch_control().decode_t64_max_t;
+    const bool t64_wins = (T <= 32) || (N <= 4096 && K >= 512) || (N >= 65536) || (bits_x2 > 10);
+    const bool use_dec  = (T <= 16) ||
         (prefill_mode == PrefillMode::AUTO && workspace != nullptr && T <= 64 &&
          ((req_max_t > 0) ? (T <= req_max_t) : t64_wins));
     if (use_dec) {
@@ -8652,9 +8617,8 @@ inline cudaError_t exl3_mul1_gemm_batched_proj(
         total_N_probe += projs[p].N;
         if (projs[p].bits_x2 > 10) all_i8_probe = false;
     }
-    const int  req_max_t = dispatch_control().decode_t64_max_t;
-    const bool t64_wide  = detail::optc_exl3_t64_wide_n_enabled(dispatch_control().t64_wide_n);
-    const bool t64_wins  = (T <= 32) || t64_wide || (total_N_probe <= 4096 && K >= 512) || (total_N_probe >= 65536) || !all_i8_probe;
+    const int req_max_t = dispatch_control().decode_t64_max_t;
+    const bool t64_wins = (T <= 32) || (total_N_probe <= 4096 && K >= 512) || (total_N_probe >= 65536) || !all_i8_probe;
     const bool use_dec_t64 = (T <= 16) ||
         (prefill_mode == PrefillMode::AUTO && workspace != nullptr && T <= 64 &&
          ((req_max_t > 0) ? (T <= req_max_t) : t64_wins));
