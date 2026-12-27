@@ -534,6 +534,14 @@ if(PHYLOTIC_BUILD_TESTS)
 
         phylotic_add_cpu_test(test_bayesian_spec_controller tests/test_bayesian_spec_controller.cpp inner core)
         phylotic_add_cpu_test(test_disk_kv_cache tests/test_disk_kv_cache.cpp inner core)
+        phylotic_add_cpu_test(test_radix_prefix_pool tests/test_radix_prefix_pool.cpp inner core)
+        phylotic_add_cpu_test(test_kv_mode_validation tests/test_kv_mode_validation.cpp inner core)
+
+        add_test(NAME py_convert_auto
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_convert_auto.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_convert_auto PROPERTIES LABELS "inner;core;cpu")
 
         phylotic_add_cpu_test(test_batch_scheduler tests/test_batch_scheduler.cpp inner core)
         target_link_libraries(test_batch_scheduler PRIVATE
@@ -745,6 +753,8 @@ if(PHYLOTIC_BUILD_TESTS)
         set_tests_properties(test_track_d_qwen4_deepselect PROPERTIES
             FIXTURES_REQUIRED mini_jane_fixture
         )
+        phylotic_add_cuda_test(test_qwen4_batch_cold_kv tests/test_qwen4_batch_cold_kv.cu inner qwen4)
+        target_sources(test_qwen4_batch_cold_kv PRIVATE src/runners/qwen4_batch_kernels.cu)
     endif()
 
     if(_scope_muse)
@@ -796,6 +806,8 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_vmm_kv_arena tests/test_vmm_kv_arena.cu outer core)
         phylotic_add_cuda_test(test_paged_kv_pool tests/test_paged_kv_pool.cu inner core)
         phylotic_add_cuda_test(test_track_d_deepselect_v2 tests/test_track_d_deepselect_v2.cu inner core)
+        phylotic_add_cuda_test(test_disk_kv_dma tests/test_disk_kv_dma.cu inner core)
+        phylotic_add_cuda_test(test_cold_kv_tier3 tests/test_cold_kv_tier3.cu inner core)
         phylotic_add_cuda_test(test_d5_gpu_top_logprobs tests/test_d5_gpu_top_logprobs.cu inner core)
     endif()
 

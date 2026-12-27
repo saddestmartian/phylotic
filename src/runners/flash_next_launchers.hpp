@@ -162,6 +162,7 @@ struct QsaTreeLayerDescPod {
     uint8_t*             d_host_kv_uva = nullptr;
     float*               d_host_sc_uva = nullptr;
     const int32_t*       d_blk_to_slot = nullptr;
+    const __half2*       defect_cb_k   = nullptr;
 };
 
 // Mirrors of `optc::kernels::qsa_k4v4::RollingTailView<__half>` / `RollingTailConstView<__half>`
@@ -639,12 +640,14 @@ extern cudaError_t qsa_tree_decode_plan(
     const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
     const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
     void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream,
-    const int32_t* blk_phys_slots = nullptr);
+    const int32_t* blk_phys_slots = nullptr,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_write_kv(
     const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
     uint8_t* KV_pages_k4v4, float* KV_pages_sc, const int32_t* page_table,
-    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream);
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_write_kv_uva(
     const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
@@ -657,18 +660,21 @@ extern void qsa_k4v4_tail_sparse_prefill_tc(
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
     __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream,
-    const int32_t* blk_phys_slots = nullptr);
+    const int32_t* blk_phys_slots = nullptr,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_prefill_tc(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const __nv_bfloat16* gate, __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream,
-    const int32_t* blk_phys_slots = nullptr);
+    const int32_t* blk_phys_slots = nullptr,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_prefill(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
-    const __nv_bfloat16* gate, __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream);
+    const __nv_bfloat16* gate, __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_decode(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
@@ -676,14 +682,16 @@ extern void qsa_k4v4_tail_decode(
     const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
     float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
     int T, int Hq, int Hkv, int splits, cudaStream_t stream,
-    const int32_t* blk_phys_slots = nullptr);
+    const int32_t* blk_phys_slots = nullptr,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern void qsa_k4v4_tail_sparse_prefill_generic(
     const __nv_bfloat16* Q, const uint32_t* KV_pages_k4v4, const float* KV_pages_sc,
     RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_blks, const __nv_bfloat16* gate, __nv_bfloat16* Y,
     int T, int Hq, int Hkv, float scale, cudaStream_t stream,
-    const int32_t* blk_phys_slots = nullptr);
+    const int32_t* blk_phys_slots = nullptr,
+    const __half2* defect_cb_k = nullptr, float rope_theta = 10000000.0f);
 
 extern cudaError_t qsa_compact_tree_all_layers(
     const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,

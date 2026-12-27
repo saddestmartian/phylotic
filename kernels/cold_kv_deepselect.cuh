@@ -532,6 +532,8 @@ struct DeepSelectV2LayerDesc {
     int            layer_q          = 0;       // sparse layer index `q` into d_price[q]
     int            io_depth         = 256;     // IO queue depth for update_price budget = min(16*bs, io_depth-1)
     int            stride_s         = 1;       // StrideKV reuse stride (1 = every step, 2 = skip odd steps)
+    // Track D3a-3: Optional Tier-3 NVMe Spill logical->Tier-2 RAM slot indirection (nullptr when disabled)
+    const int32_t* d_blk_to_ram_slot = nullptr; // optional [max_blocks] -> [0..ram_blocks-1] or -1
 };
 
 inline DeepSelectV2LayerDesc make_v2_from_v1(const DeepSelectLayerDesc& v1) noexcept {
@@ -601,7 +603,7 @@ __device__ __forceinline__ void ds_v2_e4m3x4_to_f32x4(uint32_t packed, float& f0
 __device__ __forceinline__ void uva_copy_hot_to_host_blk_v2(
     const uint8_t* __restrict__ d_hot_kv, const float* __restrict__ d_hot_sc,
     uint8_t* __restrict__ d_host_kv_uva, float* __restrict__ d_host_sc_uva,
-    int phys_slot, int logical_blk, int Hkv, int kv_blk_bytes, int sc_floats, int page_shift, int tid
+    int phys_slot, int kv_blk, int sc_blk, int Hkv, int kv_blk_bytes, int sc_floats, int page_shift, int tid
 ) {
     const int blks_per_p = 1 << page_shift;
     const int page_id    = phys_slot >> page_shift;
@@ -611,10 +613,10 @@ __device__ __forceinline__ void uva_copy_hot_to_host_blk_v2(
     const bool aligned16 = ((kv_blk_bytes & 15) == 0);
     const int n_u4       = kv_blk_bytes >> 4;
     for (int h = 0; h < Hkv; ++h) {
-        const size_t src_bidx = (static_cast<size_t>(page_id) * Hkv + h) * static_cast<size_t>(blks_per_p) + blk_in_p;
-        const size_t dst_bidx = static_cast<size_t>(logical_blk) * Hkv + h;
-        const uint8_t* src_p  = d_hot_kv + src_bidx * blk_b;
-        uint8_t*       dst_p  = d_host_kv_uva + dst_bidx * blk_b;
+        const size_t src_bidx    = (static_cast<size_t>(page_id) * Hkv + h) * static_cast<size_t>(blks_per_p) + blk_in_p;
+        const size_t kv_dst_bidx = static_cast<size_t>(kv_blk) * Hkv + h;
+        const uint8_t* src_p     = d_hot_kv + src_bidx * blk_b;
+        uint8_t*       dst_p     = d_host_kv_uva + kv_dst_bidx * blk_b;
         if (aligned16) {
             const uint4* src_u4 = reinterpret_cast<const uint4*>(src_p);
             uint4*       dst_u4 = reinterpret_cast<uint4*>(dst_p);
@@ -627,8 +629,9 @@ __device__ __forceinline__ void uva_copy_hot_to_host_blk_v2(
             }
         }
         if (sc_floats > 0 && d_hot_sc != nullptr && d_host_sc_uva != nullptr) {
+            const size_t sc_dst_bidx = static_cast<size_t>(sc_blk) * Hkv + h;
             for (int s = tid; s < sc_floats; s += 128) {
-                d_host_sc_uva[dst_bidx * sc_f + s] = d_hot_sc[src_bidx * sc_f + s];
+                d_host_sc_uva[sc_dst_bidx * sc_f + s] = d_hot_sc[src_bidx * sc_f + s];
             }
         }
     }
@@ -637,7 +640,7 @@ __device__ __forceinline__ void uva_copy_hot_to_host_blk_v2(
 __device__ __forceinline__ void uva_copy_host_to_hot_blk_v2(
     const uint8_t* __restrict__ d_host_kv_uva, const float* __restrict__ d_host_sc_uva,
     uint8_t* __restrict__ d_hot_kv, float* __restrict__ d_hot_sc,
-    int logical_blk, int phys_slot, int Hkv, int kv_blk_bytes, int sc_floats, int page_shift, int tid
+    int kv_blk, int sc_blk, int phys_slot, int Hkv, int kv_blk_bytes, int sc_floats, int page_shift, int tid
 ) {
     const int blks_per_p = 1 << page_shift;
     const int page_id    = phys_slot >> page_shift;
@@ -647,10 +650,10 @@ __device__ __forceinline__ void uva_copy_host_to_hot_blk_v2(
     const bool aligned16 = ((kv_blk_bytes & 15) == 0);
     const int n_u4       = kv_blk_bytes >> 4;
     for (int h = 0; h < Hkv; ++h) {
-        const size_t src_bidx = static_cast<size_t>(logical_blk) * Hkv + h;
-        const size_t dst_bidx = (static_cast<size_t>(page_id) * Hkv + h) * static_cast<size_t>(blks_per_p) + blk_in_p;
-        const uint8_t* src_p  = d_host_kv_uva + src_bidx * blk_b;
-        uint8_t*       dst_p  = d_hot_kv + dst_bidx * blk_b;
+        const size_t kv_src_bidx = static_cast<size_t>(kv_blk) * Hkv + h;
+        const size_t dst_bidx    = (static_cast<size_t>(page_id) * Hkv + h) * static_cast<size_t>(blks_per_p) + blk_in_p;
+        const uint8_t* src_p     = d_host_kv_uva + kv_src_bidx * blk_b;
+        uint8_t*       dst_p     = d_hot_kv + dst_bidx * blk_b;
         if (aligned16) {
             const uint4* src_u4 = reinterpret_cast<const uint4*>(src_p);
             uint4*       dst_u4 = reinterpret_cast<uint4*>(dst_p);
@@ -663,8 +666,9 @@ __device__ __forceinline__ void uva_copy_host_to_hot_blk_v2(
             }
         }
         if (sc_floats > 0 && d_hot_sc != nullptr && d_host_sc_uva != nullptr) {
+            const size_t sc_src_bidx = static_cast<size_t>(sc_blk) * Hkv + h;
             for (int s = tid; s < sc_floats; s += 128) {
-                d_hot_sc[dst_bidx * sc_f + s] = d_host_sc_uva[src_bidx * sc_f + s];
+                d_hot_sc[dst_bidx * sc_f + s] = d_host_sc_uva[sc_src_bidx * sc_f + s];
             }
         }
     }
@@ -678,9 +682,13 @@ void deepselect_v2_uva_evict_kernel(DeepSelectV2LayerDesc desc) {
     for (int i = static_cast<int>(blockIdx.x); i < n_ev; i += static_cast<int>(gridDim.x)) {
         const int slot = __ldg(desc.d_evict_slot + i);
         const int blk  = __ldg(desc.d_evict_blk + i);
+        const int uva_idx = (desc.d_blk_to_ram_slot != nullptr)
+            ? ((blk >= 0 && blk < desc.max_blocks) ? __ldg(desc.d_blk_to_ram_slot + blk) : -1)
+            : blk;
+        if (uva_idx < 0 || uva_idx >= desc.max_blocks) continue;
         uva_copy_hot_to_host_blk_v2(
             desc.d_hot_kv, desc.d_hot_sc, desc.d_host_kv_uva, desc.d_host_sc_uva,
-            slot, blk, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
+            slot, uva_idx, blk, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
     }
 }
 
@@ -692,9 +700,13 @@ void deepselect_v2_uva_load_kernel(DeepSelectV2LayerDesc desc) {
     for (int i = static_cast<int>(blockIdx.x); i < n_ld; i += static_cast<int>(gridDim.x)) {
         const int slot = __ldg(desc.d_miss_slot + i);
         const int blk  = __ldg(desc.d_miss_blk + i);
+        const int uva_idx = (desc.d_blk_to_ram_slot != nullptr)
+            ? ((blk >= 0 && blk < desc.max_blocks) ? __ldg(desc.d_blk_to_ram_slot + blk) : -1)
+            : blk;
+        if (uva_idx < 0 || uva_idx >= desc.max_blocks) continue;
         uva_copy_host_to_hot_blk_v2(
             desc.d_host_kv_uva, desc.d_host_sc_uva, desc.d_hot_kv, desc.d_hot_sc,
-            blk, slot, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
+            uva_idx, blk, slot, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
     }
 }
 

@@ -14,6 +14,24 @@
 //          persistent CPU packer into a small pinned staging buffer -> 1x contiguous H2D Copy-Engine DMA
 //          -> `cold_kv_scatter_packed_to_hot_kernel` places them in VRAM -> feeds REAL `qsa_flash_decode_k8v8`!
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <winioctl.h>
+#include <malloc.h>
+#include <immintrin.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+#endif
+
 #include <cuda_runtime.h>
 #include "cold_kv_deepselect.cuh"
 #include <atomic>
@@ -22,16 +40,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
-
-#ifdef _WIN32
-#include <malloc.h>
-#include <immintrin.h>
-#else
-#include <stdlib.h>
-#endif
 
 namespace optc::kernels {
 
@@ -102,6 +116,28 @@ struct ColdKvStats {
     void reset() { lookups = hits = misses = dirty_wb = h2d_bytes = d2h_bytes = 0; }
 };
 
+// Track D3a-3: Opt-in Tier-3 Safe File-Backed NVMe Spill for DeepSelect v2 Cold-KV (>48 GiB pools)
+// Default `enabled == false` -> 0 B extra RAM/VRAM, `d_blk_to_ram_slot == nullptr`, zero runtime overhead.
+struct ColdKvTier3Config {
+    bool        enabled           = false;
+    std::string spill_dir;
+    size_t      ram_budget_bytes  = 0;
+    size_t      nvme_budget_bytes = 0;
+    size_t      staging_mb        = 16;
+};
+
+struct ColdKvTier3Stats {
+    uint64_t stage_calls      = 0;
+    uint64_t ram_hits         = 0;
+    uint64_t nvme_reads       = 0;
+    uint64_t nvme_writes      = 0;
+    uint64_t nvme_read_bytes  = 0;
+    uint64_t nvme_write_bytes = 0;
+    void reset() {
+        stage_calls = ram_hits = nvme_reads = nvme_writes = nvme_read_bytes = nvme_write_bytes = 0;
+    }
+};
+
 class ColdKvStore {
 public:
     static constexpr int kPackThreads = 8;
@@ -129,6 +165,18 @@ public:
         int32_t lru_head = -1; // MRU
         int32_t lru_tail = -1; // LRU (evict victim!)
         uint32_t cur_pin_gen = 1;
+        // Track D3a-3: Tier-3 NVMe Spill per-layer CLOCK directory (empty / nullptr when disabled -> 0 B!)
+        int32_t*              d_blk_to_ram_slot = nullptr; // [max_blocks] device mirror when tier3 active
+        std::vector<int32_t>  blk_to_ram_slot;             // [max_blocks] -> [0..ram_blocks-1] or -1
+        std::vector<int32_t>  ram_slot_to_blk;             // [ram_blocks] -> logical blk_id or -1
+        std::vector<uint8_t>  ram_dirty;                   // [ram_blocks] -> 1 if modified vs NVMe
+        std::vector<uint8_t>  ram_ref;                     // [ram_blocks] -> CLOCK second-chance ref bit
+        std::vector<uint32_t> ram_pin_gen;                 // [ram_blocks] -> pinned in current stage op
+        std::vector<uint8_t>  blk_on_nvme;                 // [max_blocks] -> 1 once persisted to Tier-3 file
+        std::vector<uint64_t> ram_clean_hash_lo;           // [ram_blocks] -> 128-bit clean fingerprint (lo)
+        std::vector<uint64_t> ram_clean_hash_hi;           // [ram_blocks] -> 128-bit clean fingerprint (hi)
+        int32_t               ram_clock_hand  = 0;
+        uint32_t              ram_cur_pin_gen = 1;
     };
 
     bool graphed_mode = true; // Track A A7: CUDA-Graphed DeepSelect Cold-KV (OPTC_COLD_KV_GRAPH=0 for legacy CPU LRU)
@@ -187,6 +235,42 @@ public:
     cudaStream_t st_io_          = nullptr; // dedicated non-blocking async UVA IO stream
     std::vector<cudaEvent_t> ev_reqs_ready_;
     std::vector<cudaEvent_t> ev_io_done_;
+
+    // Track D3a-3: Tier-3 File-Backed NVMe Spill state (0 B allocated when tier3_enabled_ == false)
+    struct T3IoItem {
+        int32_t blk;
+        int32_t ram_slot;
+    };
+    struct T3Extent {
+        int32_t start_blk;
+        int32_t count;
+        size_t  item_begin;
+    };
+    static constexpr size_t kT3SectorBytes  = 4096ULL;
+    static constexpr int    kT3MaxOpsPerBuf = 32;
+
+    bool                  tier3_enabled_         = false;
+    bool                  tier3_direct_iocp_     = false;
+    int                   tier3_ram_blocks_      = 0;
+    size_t                tier3_nvme_blk_stride_ = kT3SectorBytes;
+    uint64_t              tier3_nvme_file_bytes_ = 0;
+    std::string           tier3_spill_file_path_;
+    uint8_t*              h_t3_stage_[2]         = {nullptr, nullptr};
+    size_t                t3_stage_buf_bytes_    = 0;
+    size_t                t3_stage_max_blks_     = 0;
+    std::vector<int32_t>  t3_vram_slot_to_blk_;
+    std::vector<uint8_t>  t3_vram_slot_dirty_;
+    std::vector<int32_t>  t3_unique_needed_;
+    std::vector<T3IoItem> t3_evict_items_;
+    std::vector<T3IoItem> t3_fill_items_;
+    std::vector<T3Extent> t3_extents_;
+    ColdKvTier3Stats      tier3_stats_{};
+#ifdef _WIN32
+    HANDLE                t3_file_               = INVALID_HANDLE_VALUE;
+    HANDLE                t3_iocp_               = nullptr;
+#else
+    int                   t3_fd_                 = -1;
+#endif
 
     // Strict H2D host-buffer completion events (prevents CPU from clobbering pinned host staging while async H2D is in flight!)
     cudaEvent_t ev_stage_h2d = nullptr;
@@ -454,8 +538,10 @@ public:
         start_workers();
     }
 
-    // Track D3b (A7-v2): Initialize multi-request DeepSelect v2 + StrideKV store with parameterized codec
-    void init_v2(
+    // Track D3b (A7-v2) + Track D3a-3 (Tier-3 NVMe Spill):
+    // Initialize multi-request DeepSelect v2 + StrideKV store with parameterized codec and optional Tier-3 NVMe spill.
+    // Returns true on success; when `tier3.enabled == true`, fails closed (returns false with 0 leaked files/memory).
+    bool init_v2(
         int n_sparse_layers,
         kernels::deepselect::ColdKvCodecSpec codec,
         int total_logical_blocks,
@@ -463,10 +549,12 @@ public:
         int max_bs = 1,
         int max_topk = 512,
         int io_depth = 256,
-        int stride_s = 1
+        int stride_s = 1,
+        const ColdKvTier3Config& tier3 = {}
     ) {
         destroy();
         if (n_sparse_layers <= 0 || total_logical_blocks <= 0 || codec.Hkv <= 0 || codec.kv_blk_bytes <= 0) {
+            if (tier3.enabled) return false;
             throw std::invalid_argument("ColdKvStore::init_v2: invalid geometry parameters");
         }
         const int page_blks = 1 << codec.page_shift;
@@ -490,20 +578,108 @@ public:
         v2_io_depth     = std::max(2, io_depth);
         v2_stride_s     = std::max(1, stride_s);
 
+        int kv_ram_blocks = max_blocks;
+        if (tier3.enabled) {
+            // Fail-closed validation of spill directory & RAM/NVMe budgets
+            if (tier3.spill_dir.empty() || blk_kv_bytes == 0) {
+                destroy();
+                return false;
+            }
+            if (static_cast<size_t>(n_qsa) > (std::numeric_limits<size_t>::max() / blk_kv_bytes)) {
+                destroy();
+                return false;
+            }
+            const size_t per_ram_blk_all_layers = static_cast<size_t>(n_qsa) * blk_kv_bytes;
+            if (tier3.ram_budget_bytes < per_ram_blk_all_layers) {
+                destroy();
+                return false;
+            }
+            const size_t budget_ram_blocks = tier3.ram_budget_bytes / per_ram_blk_all_layers;
+            const int capped_ram_blocks = static_cast<int>(
+                std::min<size_t>(static_cast<size_t>(max_blocks), budget_ram_blocks));
+            if (capped_ram_blocks < hot_cap + 16) {
+                destroy();
+                return false;
+            }
+
+            const size_t nvme_stride = ((blk_kv_bytes + kT3SectorBytes - 1ULL) / kT3SectorBytes) * kT3SectorBytes;
+            const uint64_t total_layer_blks = static_cast<uint64_t>(n_qsa) * static_cast<uint64_t>(max_blocks);
+            if (nvme_stride == 0 || total_layer_blks > (std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(nvme_stride))) {
+                destroy();
+                return false;
+            }
+            const uint64_t required_nvme_bytes = total_layer_blks * static_cast<uint64_t>(nvme_stride);
+            if (tier3.nvme_budget_bytes < required_nvme_bytes || required_nvme_bytes == 0) {
+                destroy();
+                return false;
+            }
+
+            std::error_code ec;
+            std::filesystem::path dir_path(tier3.spill_dir);
+            if (!std::filesystem::exists(dir_path, ec)) {
+                if (!std::filesystem::create_directories(dir_path, ec) || ec) {
+                    destroy();
+                    return false;
+                }
+            }
+            if (!std::filesystem::is_directory(dir_path, ec) || ec) {
+                destroy();
+                return false;
+            }
+
+            tier3_enabled_         = true;
+            tier3_ram_blocks_      = capped_ram_blocks;
+            tier3_nvme_blk_stride_ = nvme_stride;
+            tier3_nvme_file_bytes_ = required_nvme_bytes;
+            kv_ram_blocks          = capped_ram_blocks;
+
+            if (!open_tier3_backing_file_(dir_path, required_nvme_bytes)) {
+                destroy();
+                return false;
+            }
+
+            // Bounded 2x pinned 4096 B-aligned staging buffers (`staging_mb` total budget across both, capped <= 128 MiB)
+            const size_t clamped_stage_mb = std::min<size_t>(tier3.staging_mb > 0 ? tier3.staging_mb : 16ULL, 128ULL);
+            const size_t req_stage_total = clamped_stage_mb << 20;
+            size_t per_buf = std::max<size_t>(nvme_stride, ((req_stage_total / 2ULL) / nvme_stride) * nvme_stride);
+            const size_t max_single_layer_bytes = static_cast<size_t>(max_blocks) * nvme_stride;
+            if (max_single_layer_bytes >= nvme_stride && per_buf > max_single_layer_bytes) {
+                per_buf = max_single_layer_bytes;
+            }
+            per_buf = std::min<size_t>(per_buf, 64ULL << 20); // cap single DWORD IO <= 64 MiB
+            per_buf = std::max<size_t>(nvme_stride, (per_buf / nvme_stride) * nvme_stride);
+            t3_stage_buf_bytes_ = per_buf;
+            t3_stage_max_blks_  = per_buf / nvme_stride;
+            if (cudaHostAlloc(&h_t3_stage_[0], t3_stage_buf_bytes_, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc(&h_t3_stage_[1], t3_stage_buf_bytes_, cudaHostAllocDefault) != cudaSuccess) {
+                destroy();
+                return false;
+            }
+            t3_vram_slot_to_blk_.resize(hot_cap, -1);
+            t3_vram_slot_dirty_.resize(hot_cap, 0);
+            t3_unique_needed_.reserve(static_cast<size_t>(capped_ram_blocks));
+            t3_evict_items_.reserve(static_cast<size_t>(capped_ram_blocks));
+            t3_fill_items_.reserve(static_cast<size_t>(capped_ram_blocks));
+            t3_extents_.reserve(static_cast<size_t>(capped_ram_blocks));
+        }
+
         layers.resize(n_qsa);
         for (int qi = 0; qi < n_qsa; ++qi) {
             auto& ls = layers[qi];
             // Mark host_pinned_uva BEFORE cudaHostAlloc so any OOM error path in destroy() calls cudaFreeHost, never free_aligned!
             ls.host_pinned_uva = true;
-            if (cudaHostAlloc(&ls.h_kv, static_cast<size_t>(max_blocks) * blk_kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
+            if (cudaHostAlloc(&ls.h_kv, static_cast<size_t>(kv_ram_blocks) * blk_kv_bytes, cudaHostAllocMapped) != cudaSuccess ||
                 cudaHostGetDevicePointer(&ls.d_host_kv_uva, ls.h_kv, 0) != cudaSuccess) {
                 destroy();
+                if (tier3.enabled) return false;
                 throw std::runtime_error("ColdKvStore::init_v2: cudaHostAllocMapped failed for KV slab");
             }
             if (blk_sc_floats > 0) {
+                // Keep scales 100% RAM-resident even in Tier-3 mode (tiny: 64 B/blk for K8V8/K4V4)
                 if (cudaHostAlloc(&ls.h_sc, static_cast<size_t>(max_blocks) * blk_sc_floats * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
                     cudaHostGetDevicePointer(&ls.d_host_sc_uva, ls.h_sc, 0) != cudaSuccess) {
                     destroy();
+                    if (tier3.enabled) return false;
                     throw std::runtime_error("ColdKvStore::init_v2: cudaHostAllocMapped failed for scale slab");
                 }
             }
@@ -515,7 +691,24 @@ public:
                 cudaMalloc(&ls.d_clock_hand,   sizeof(int32_t))                                   != cudaSuccess ||
                 cudaMalloc(&ls.d_cur_pin_gen,  sizeof(uint32_t))                                  != cudaSuccess) {
                 destroy();
+                if (tier3.enabled) return false;
                 throw std::runtime_error("ColdKvStore::init_v2: cudaMalloc failed for layer directory");
+            }
+            if (tier3_enabled_) {
+                if (cudaMalloc(&ls.d_blk_to_ram_slot, static_cast<size_t>(max_blocks) * sizeof(int32_t)) != cudaSuccess) {
+                    destroy();
+                    return false;
+                }
+                ls.blk_to_ram_slot.assign(max_blocks, -1);
+                ls.ram_slot_to_blk.assign(tier3_ram_blocks_, -1);
+                ls.ram_dirty.assign(tier3_ram_blocks_, 0);
+                ls.ram_ref.assign(tier3_ram_blocks_, 0);
+                ls.ram_pin_gen.assign(tier3_ram_blocks_, 0u);
+                ls.blk_on_nvme.assign(max_blocks, 0);
+                ls.ram_clean_hash_lo.assign(tier3_ram_blocks_, 0ULL);
+                ls.ram_clean_hash_hi.assign(tier3_ram_blocks_, 0ULL);
+                ls.ram_clock_hand  = 0;
+                ls.ram_cur_pin_gen = 1u;
             }
         }
 
@@ -541,6 +734,7 @@ public:
             cudaStreamCreateWithFlags(&st_io_, cudaStreamNonBlocking)                                 == cudaSuccess;
         if (!ok) {
             destroy();
+            if (tier3.enabled) return false;
             throw std::runtime_error("ColdKvStore::init_v2: cudaMalloc/stream creation failed for v2 state");
         }
         ev_reqs_ready_.assign(n_qsa, nullptr);
@@ -549,10 +743,12 @@ public:
             if (cudaEventCreateWithFlags(&ev_reqs_ready_[qi], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&ev_io_done_[qi],    cudaEventDisableTiming) != cudaSuccess) {
                 destroy();
+                if (tier3.enabled) return false;
                 throw std::runtime_error("ColdKvStore::init_v2: cudaEventCreateWithFlags failed");
             }
         }
         reset();
+        return true;
     }
 
     static void reset_layer_lru(LayerState& ls) {
@@ -596,9 +792,17 @@ public:
             d_v2_req_bases, d_v2_price, prev_layer_slots, d_v2_step_idx,
             max_blocks, hot_cap, Hkv, ds_raw_miss_cap,
             v2_kv_blk_bytes, v2_sc_floats, v2_blk_shift, v2_tok_shift, v2_page_shift,
-            qi, v2_io_depth, v2_stride_s
+            qi, v2_io_depth, v2_stride_s,
+            ls.d_blk_to_ram_slot
         };
     }
+
+    bool tier3_enabled() const noexcept { return tier3_enabled_; }
+    bool tier3_using_direct_iocp() const noexcept { return tier3_direct_iocp_; }
+    int  tier3_ram_blocks() const noexcept { return tier3_ram_blocks_; }
+    size_t tier3_nvme_blk_stride() const noexcept { return tier3_nvme_blk_stride_; }
+    const std::string& tier3_spill_file_path() const noexcept { return tier3_spill_file_path_; }
+    const ColdKvTier3Stats& tier3_stats() const noexcept { return tier3_stats_; }
 
     cudaStream_t io_stream() const noexcept { return st_io_; }
     cudaEvent_t  reqs_ready_event(int qi) const noexcept {
@@ -610,8 +814,9 @@ public:
 
     void reset() {
         for (int qi = 0; qi < static_cast<int>(layers.size()); ++qi) {
-            if (!layers[qi].slot_to_blk.empty()) reset_layer_lru(layers[qi]);
-            if (graphed_mode && layers[qi].d_blk_to_slot != nullptr) {
+            auto& ls = layers[qi];
+            if (!ls.slot_to_blk.empty()) reset_layer_lru(ls);
+            if (graphed_mode && ls.d_blk_to_slot != nullptr) {
                 if (v2_enabled) {
                     kernels::deepselect::launch_deepselect_v2_reset(
                         make_ds_v2_desc(qi, nullptr, nullptr), nullptr, qi == 0);
@@ -619,9 +824,25 @@ public:
                     kernels::deepselect::launch_deepselect_reset(make_ds_desc(qi, nullptr, nullptr), nullptr);
                 }
             }
+            if (tier3_enabled_) {
+                std::fill(ls.blk_to_ram_slot.begin(), ls.blk_to_ram_slot.end(), -1);
+                std::fill(ls.ram_slot_to_blk.begin(), ls.ram_slot_to_blk.end(), -1);
+                std::fill(ls.ram_dirty.begin(), ls.ram_dirty.end(), 0);
+                std::fill(ls.ram_ref.begin(), ls.ram_ref.end(), 0);
+                std::fill(ls.ram_pin_gen.begin(), ls.ram_pin_gen.end(), 0u);
+                std::fill(ls.blk_on_nvme.begin(), ls.blk_on_nvme.end(), 0);
+                std::fill(ls.ram_clean_hash_lo.begin(), ls.ram_clean_hash_lo.end(), 0ULL);
+                std::fill(ls.ram_clean_hash_hi.begin(), ls.ram_clean_hash_hi.end(), 0ULL);
+                ls.ram_clock_hand  = 0;
+                ls.ram_cur_pin_gen = 1u;
+                if (ls.d_blk_to_ram_slot != nullptr) {
+                    cudaMemset(ls.d_blk_to_ram_slot, 0xFF, static_cast<size_t>(max_blocks) * sizeof(int32_t));
+                }
+            }
         }
         if (graphed_mode) cudaDeviceSynchronize();
         stats.reset();
+        tier3_stats_.reset();
     }
 
     void destroy() {
@@ -639,18 +860,36 @@ public:
                 free_aligned(ls.h_kv); ls.h_kv = nullptr;
                 free_aligned(ls.h_sc); ls.h_sc = nullptr;
             }
-            if (ls.d_blk_to_slot)  { cudaFree(ls.d_blk_to_slot);  ls.d_blk_to_slot  = nullptr; }
-            if (ls.d_slot_to_blk)  { cudaFree(ls.d_slot_to_blk);  ls.d_slot_to_blk  = nullptr; }
-            if (ls.d_slot_dirty)   { cudaFree(ls.d_slot_dirty);   ls.d_slot_dirty   = nullptr; }
-            if (ls.d_slot_ref)     { cudaFree(ls.d_slot_ref);     ls.d_slot_ref     = nullptr; }
-            if (ls.d_slot_pin_gen) { cudaFree(ls.d_slot_pin_gen); ls.d_slot_pin_gen = nullptr; }
-            if (ls.d_clock_hand)   { cudaFree(ls.d_clock_hand);   ls.d_clock_hand   = nullptr; }
-            if (ls.d_cur_pin_gen)  { cudaFree(ls.d_cur_pin_gen);  ls.d_cur_pin_gen  = nullptr; }
+            if (ls.d_blk_to_slot)     { cudaFree(ls.d_blk_to_slot);     ls.d_blk_to_slot     = nullptr; }
+            if (ls.d_slot_to_blk)     { cudaFree(ls.d_slot_to_blk);     ls.d_slot_to_blk     = nullptr; }
+            if (ls.d_slot_dirty)      { cudaFree(ls.d_slot_dirty);      ls.d_slot_dirty      = nullptr; }
+            if (ls.d_slot_ref)        { cudaFree(ls.d_slot_ref);        ls.d_slot_ref        = nullptr; }
+            if (ls.d_slot_pin_gen)    { cudaFree(ls.d_slot_pin_gen);    ls.d_slot_pin_gen    = nullptr; }
+            if (ls.d_clock_hand)      { cudaFree(ls.d_clock_hand);      ls.d_clock_hand      = nullptr; }
+            if (ls.d_cur_pin_gen)     { cudaFree(ls.d_cur_pin_gen);     ls.d_cur_pin_gen     = nullptr; }
+            if (ls.d_blk_to_ram_slot) { cudaFree(ls.d_blk_to_ram_slot); ls.d_blk_to_ram_slot = nullptr; }
             ls.d_host_kv_uva = nullptr;
             ls.d_host_sc_uva = nullptr;
             ls.host_pinned_uva = false;
         }
         layers.clear();
+        if (h_t3_stage_[0]) { cudaFreeHost(h_t3_stage_[0]); h_t3_stage_[0] = nullptr; }
+        if (h_t3_stage_[1]) { cudaFreeHost(h_t3_stage_[1]); h_t3_stage_[1] = nullptr; }
+        t3_stage_buf_bytes_ = 0;
+        t3_stage_max_blks_  = 0;
+        t3_vram_slot_to_blk_.clear();
+        t3_vram_slot_dirty_.clear();
+        t3_unique_needed_.clear();
+        t3_evict_items_.clear();
+        t3_fill_items_.clear();
+        t3_extents_.clear();
+        close_tier3_backing_file_();
+        tier3_enabled_         = false;
+        tier3_direct_iocp_     = false;
+        tier3_ram_blocks_      = 0;
+        tier3_nvme_blk_stride_ = kT3SectorBytes;
+        tier3_nvme_file_bytes_ = 0;
+        tier3_stats_.reset();
         if (h_stage_kv)        { cudaFreeHost(h_stage_kv);        h_stage_kv = nullptr; }
         if (h_stage_sc)        { cudaFreeHost(h_stage_sc);        h_stage_sc = nullptr; }
         if (h_stage_slots)     { cudaFreeHost(h_stage_slots);     h_stage_slots = nullptr; }
@@ -860,6 +1099,667 @@ public:
         const auto desc = make_ds_v2_desc(qi, d_hot_kv, d_hot_sc);
         kernels::deepselect::launch_deepselect_v2_prepare_scatter(
             desc, d_pos_ids, d_req_ids, d_req_bases, d_scatter_phys_blk, T, st);
+    }
+
+    // ========================================================================
+    // Track D3a-3: Tier-3 Safe File-Backed NVMe Spill Helpers & Staging API
+    // ========================================================================
+    static inline void hash_kv_block_128_(
+        const uint8_t* data, size_t bytes, uint64_t& out_lo, uint64_t& out_hi
+    ) noexcept {
+        uint64_t h0 = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(bytes);
+        uint64_t h1 = 0xBF58476D1CE4E5B9ULL ^ (static_cast<uint64_t>(bytes) * 0x94D049BB133111EBULL);
+        size_t i = 0;
+        for (; i + 16 <= bytes; i += 16) {
+            uint64_t w0 = 0, w1 = 0;
+            std::memcpy(&w0, data + i, 8);
+            std::memcpy(&w1, data + i + 8, 8);
+            h0 ^= w0;
+            h0 = (h0 ^ (h0 >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            h1 ^= w1;
+            h1 = (h1 ^ (h1 >> 27)) * 0x94D049BB133111EBULL;
+            h0 += h1;
+        }
+        for (; i < bytes; ++i) {
+            h0 ^= static_cast<uint64_t>(data[i]) << ((i & 7) * 8);
+            h0 *= 0x9E3779B97F4A7C15ULL;
+        }
+        out_lo = h0 ^ (h0 >> 31);
+        out_hi = h1 ^ (h1 >> 31);
+    }
+
+    bool open_tier3_backing_file_(const std::filesystem::path& dir_path, uint64_t required_bytes) {
+        close_tier3_backing_file_();
+        if (required_bytes == 0 ||
+            required_bytes > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            return false;
+        }
+        static std::atomic<uint64_t> s_next_file_id{1};
+        const uint64_t id = s_next_file_id.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+        const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+        const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+        const std::filesystem::path full_path =
+            dir_path / ("cold_kv_t3_" + std::to_string(pid) + "_" + std::to_string(id) + ".bin");
+        tier3_spill_file_path_ = full_path.string();
+
+#ifdef _WIN32
+        auto try_open_win32 = [&](bool unbuffered) -> bool {
+            const DWORD flags = FILE_ATTRIBUTE_TEMPORARY
+                | FILE_FLAG_OVERLAPPED
+                | FILE_FLAG_DELETE_ON_CLOSE
+                | (unbuffered ? FILE_FLAG_NO_BUFFERING : 0u);
+            HANDLE h = CreateFileW(
+                full_path.c_str(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr,
+                CREATE_ALWAYS,
+                flags,
+                nullptr
+            );
+            if (h == INVALID_HANDLE_VALUE) return false;
+
+            if (unbuffered) {
+                FILE_STORAGE_INFO storage_info{};
+                if (GetFileInformationByHandleEx(h, FileStorageInfo, &storage_info, sizeof(storage_info))) {
+                    if (storage_info.LogicalBytesPerSector > kT3SectorBytes) {
+                        CloseHandle(h);
+                        return false;
+                    }
+                }
+            }
+
+            DWORD bytes_ret = 0;
+            (void)DeviceIoControl(h, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &bytes_ret, nullptr);
+
+            LARGE_INTEGER eof_li{};
+            eof_li.QuadPart = static_cast<LONGLONG>(required_bytes);
+            if (!SetFilePointerEx(h, eof_li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+                CloseHandle(h);
+                return false;
+            }
+
+            (void)SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE);
+            HANDLE iocp = CreateIoCompletionPort(h, nullptr, 1, 0);
+            if (!iocp) {
+                CloseHandle(h);
+                return false;
+            }
+            t3_file_ = h;
+            t3_iocp_ = iocp;
+            tier3_direct_iocp_ = unbuffered;
+            return true;
+        };
+
+        if (try_open_win32(/*unbuffered=*/true)) return true;
+        if (try_open_win32(/*unbuffered=*/false)) return true;
+        std::error_code ec;
+        std::filesystem::remove(full_path, ec);
+        tier3_spill_file_path_.clear();
+        return false;
+#else
+        int fd = ::open(tier3_spill_file_path_.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            tier3_spill_file_path_.clear();
+            return false;
+        }
+        if (::ftruncate(fd, static_cast<off_t>(required_bytes)) != 0) {
+            ::close(fd);
+            ::unlink(tier3_spill_file_path_.c_str());
+            tier3_spill_file_path_.clear();
+            return false;
+        }
+        // Unlink immediately for crash-safe delete-on-close semantics matching Win32 FILE_FLAG_DELETE_ON_CLOSE
+        ::unlink(tier3_spill_file_path_.c_str());
+        tier3_spill_file_path_.clear();
+        t3_fd_ = fd;
+        tier3_direct_iocp_ = false;
+        return true;
+#endif
+    }
+
+    void close_tier3_backing_file_() noexcept {
+#ifdef _WIN32
+        if (t3_iocp_ != nullptr) {
+            CloseHandle(t3_iocp_);
+            t3_iocp_ = nullptr;
+        }
+        if (t3_file_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(t3_file_);
+            t3_file_ = INVALID_HANDLE_VALUE;
+        }
+#else
+        if (t3_fd_ >= 0) {
+            ::close(t3_fd_);
+            t3_fd_ = -1;
+        }
+#endif
+        if (!tier3_spill_file_path_.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(tier3_spill_file_path_), ec);
+            tier3_spill_file_path_.clear();
+        }
+    }
+
+    inline uint64_t tier3_block_file_offset_(int layer, int32_t blk) const noexcept {
+        return (static_cast<uint64_t>(layer) * static_cast<uint64_t>(max_blocks) + static_cast<uint64_t>(blk))
+            * static_cast<uint64_t>(tier3_nvme_blk_stride_);
+    }
+
+    void build_tier3_extents_(const std::vector<T3IoItem>& sorted_items) {
+        t3_extents_.clear();
+        const size_t n = sorted_items.size();
+        const size_t max_ext_blks = std::max<size_t>(1ULL, t3_stage_max_blks_);
+        size_t i = 0;
+        while (i < n) {
+            const int32_t start_blk = sorted_items[i].blk;
+            size_t j = i + 1;
+            while (j < n &&
+                   (j - i) < max_ext_blks &&
+                   sorted_items[j].blk == start_blk + static_cast<int32_t>(j - i)) {
+                ++j;
+            }
+            t3_extents_.push_back(T3Extent{start_blk, static_cast<int32_t>(j - i), i});
+            i = j;
+        }
+    }
+
+    bool tier3_nvme_write_batch_(int layer, const std::vector<T3IoItem>& sorted_items) {
+        if (sorted_items.empty()) return true;
+        build_tier3_extents_(sorted_items);
+        const auto& ls = layers[layer];
+        const size_t stride = tier3_nvme_blk_stride_;
+
+#ifdef _WIN32
+        if (t3_file_ == INVALID_HANDLE_VALUE || t3_iocp_ == nullptr) return false;
+        struct T3OverlappedOp {
+            OVERLAPPED ov{};
+            int        buf_idx = 0;
+            DWORD      expected_bytes = 0;
+        };
+        T3OverlappedOp ops[2][kT3MaxOpsPerBuf];
+        int in_flight[2] = {0, 0};
+        bool had_err = false;
+
+        auto drain_until = [&](int target_buf, bool drain_all) {
+            OVERLAPPED_ENTRY ents[kT3MaxOpsPerBuf * 2];
+            while ((drain_all ? (in_flight[0] + in_flight[1]) : in_flight[target_buf]) > 0) {
+                ULONG removed = 0;
+                if (!GetQueuedCompletionStatusEx(
+                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, 5000, FALSE)) {
+                    const DWORD err = GetLastError();
+                    if (err == WAIT_TIMEOUT) continue;
+                    had_err = true;
+                    if (!drain_all) break;
+                    // Fatal IOCP failure while draining cancelled IRPs: cancel again and break only if handle invalid
+                    if (err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
+                    continue;
+                }
+                if (removed == 0) continue;
+                for (ULONG c = 0; c < removed; ++c) {
+                    auto* op = reinterpret_cast<T3OverlappedOp*>(ents[c].lpOverlapped);
+                    if (op && (op->buf_idx == 0 || op->buf_idx == 1)) {
+                        --in_flight[op->buf_idx];
+                    }
+                    const uint32_t ntstatus = static_cast<uint32_t>(ents[c].Internal);
+                    if (ntstatus != 0u || !op || ents[c].dwNumberOfBytesTransferred != op->expected_bytes) {
+                        had_err = true;
+                    }
+                }
+            }
+        };
+
+        size_t ext_cursor = 0;
+        int cur_buf = 0;
+        while (ext_cursor < t3_extents_.size() && !had_err) {
+            // Wait only for `cur_buf` while the other staging buffer remains in flight on IOCP!
+            drain_until(cur_buf, /*drain_all=*/false);
+            if (had_err) break;
+
+            uint8_t* stage_base = h_t3_stage_[cur_buf];
+            size_t used_blks = 0;
+            int n_ops = 0;
+
+            while (ext_cursor < t3_extents_.size() && n_ops < kT3MaxOpsPerBuf) {
+                const auto& ext = t3_extents_[ext_cursor];
+                if (used_blks > 0 && (used_blks + static_cast<size_t>(ext.count)) > t3_stage_max_blks_) {
+                    break;
+                }
+                const size_t stage_off = used_blks * stride;
+                uint8_t* dst = stage_base + stage_off;
+                for (int k = 0; k < ext.count; ++k) {
+                    const auto& it = sorted_items[ext.item_begin + static_cast<size_t>(k)];
+                    const uint8_t* src = ls.h_kv + static_cast<size_t>(it.ram_slot) * blk_kv_bytes;
+                    uint8_t* slot_dst = dst + static_cast<size_t>(k) * stride;
+                    std::memcpy(slot_dst, src, blk_kv_bytes);
+                    if (stride > blk_kv_bytes) {
+                        std::memset(slot_dst + blk_kv_bytes, 0, stride - blk_kv_bytes);
+                    }
+                }
+                const uint64_t foff = tier3_block_file_offset_(layer, ext.start_blk);
+                const DWORD io_bytes = static_cast<DWORD>(static_cast<size_t>(ext.count) * stride);
+                auto& op = ops[cur_buf][n_ops];
+                std::memset(&op.ov, 0, sizeof(OVERLAPPED));
+                op.ov.Offset     = static_cast<DWORD>(foff & 0xFFFFFFFFULL);
+                op.ov.OffsetHigh = static_cast<DWORD>(foff >> 32);
+                op.buf_idx        = cur_buf;
+                op.expected_bytes = io_bytes;
+
+                DWORD written = 0;
+                BOOL ok = WriteFile(t3_file_, dst, io_bytes, &written, &op.ov);
+                if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                    had_err = true;
+                    break;
+                }
+                ++in_flight[cur_buf];
+                ++n_ops;
+                used_blks += static_cast<size_t>(ext.count);
+                ++ext_cursor;
+            }
+            cur_buf ^= 1;
+        }
+
+        if (had_err && (in_flight[0] + in_flight[1]) > 0) {
+            CancelIoEx(t3_file_, nullptr);
+        }
+        drain_until(0, /*drain_all=*/true);
+        return !had_err;
+#else
+        if (t3_fd_ < 0) return false;
+        uint8_t* stage_base = h_t3_stage_[0];
+        for (const auto& ext : t3_extents_) {
+            for (int k = 0; k < ext.count; ++k) {
+                const auto& it = sorted_items[ext.item_begin + static_cast<size_t>(k)];
+                const uint8_t* src = ls.h_kv + static_cast<size_t>(it.ram_slot) * blk_kv_bytes;
+                uint8_t* slot_dst = stage_base + static_cast<size_t>(k) * stride;
+                std::memcpy(slot_dst, src, blk_kv_bytes);
+                if (stride > blk_kv_bytes) {
+                    std::memset(slot_dst + blk_kv_bytes, 0, stride - blk_kv_bytes);
+                }
+            }
+            const uint64_t foff = tier3_block_file_offset_(layer, ext.start_blk);
+            const size_t total_bytes = static_cast<size_t>(ext.count) * stride;
+            size_t done = 0;
+            while (done < total_bytes) {
+                const ssize_t w = ::pwrite(
+                    t3_fd_, stage_base + done, total_bytes - done, static_cast<off_t>(foff + done));
+                if (w < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (w == 0) return false;
+                done += static_cast<size_t>(w);
+            }
+        }
+        return true;
+#endif
+    }
+
+    bool tier3_nvme_read_batch_(int layer, const std::vector<T3IoItem>& sorted_items) {
+        if (sorted_items.empty()) return true;
+        build_tier3_extents_(sorted_items);
+        auto& ls = layers[layer];
+        const size_t stride = tier3_nvme_blk_stride_;
+
+#ifdef _WIN32
+        if (t3_file_ == INVALID_HANDLE_VALUE || t3_iocp_ == nullptr) return false;
+        struct T3OverlappedOp {
+            OVERLAPPED ov{};
+            int        buf_idx = 0;
+            DWORD      expected_bytes = 0;
+            size_t     extent_idx = 0;
+            size_t     stage_byte_off = 0;
+        };
+        T3OverlappedOp ops[2][kT3MaxOpsPerBuf];
+        int in_flight[2] = {0, 0};
+        bool had_err = false;
+
+        auto unpack_extent = [&](const T3OverlappedOp& op) {
+            const auto& ext = t3_extents_[op.extent_idx];
+            const uint8_t* src_base = h_t3_stage_[op.buf_idx] + op.stage_byte_off;
+            for (int k = 0; k < ext.count; ++k) {
+                const auto& it = sorted_items[ext.item_begin + static_cast<size_t>(k)];
+                uint8_t* dst = ls.h_kv + static_cast<size_t>(it.ram_slot) * blk_kv_bytes;
+                std::memcpy(dst, src_base + static_cast<size_t>(k) * stride, blk_kv_bytes);
+            }
+        };
+
+        auto drain_until = [&](int target_buf, bool drain_all) {
+            OVERLAPPED_ENTRY ents[kT3MaxOpsPerBuf * 2];
+            while ((drain_all ? (in_flight[0] + in_flight[1]) : in_flight[target_buf]) > 0) {
+                ULONG removed = 0;
+                if (!GetQueuedCompletionStatusEx(
+                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, 5000, FALSE)) {
+                    const DWORD err = GetLastError();
+                    if (err == WAIT_TIMEOUT) continue;
+                    had_err = true;
+                    if (!drain_all) break;
+                    if (err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
+                    continue;
+                }
+                if (removed == 0) continue;
+                for (ULONG c = 0; c < removed; ++c) {
+                    auto* op = reinterpret_cast<T3OverlappedOp*>(ents[c].lpOverlapped);
+                    if (op && (op->buf_idx == 0 || op->buf_idx == 1)) {
+                        --in_flight[op->buf_idx];
+                    }
+                    const uint32_t ntstatus = static_cast<uint32_t>(ents[c].Internal);
+                    if (ntstatus != 0u || !op || ents[c].dwNumberOfBytesTransferred != op->expected_bytes) {
+                        had_err = true;
+                    } else if (!had_err) {
+                        unpack_extent(*op);
+                    }
+                }
+            }
+        };
+
+        size_t ext_cursor = 0;
+        int cur_buf = 0;
+        while (ext_cursor < t3_extents_.size() && !had_err) {
+            drain_until(cur_buf, /*drain_all=*/false);
+            if (had_err) break;
+
+            uint8_t* stage_base = h_t3_stage_[cur_buf];
+            size_t used_blks = 0;
+            int n_ops = 0;
+
+            while (ext_cursor < t3_extents_.size() && n_ops < kT3MaxOpsPerBuf) {
+                const auto& ext = t3_extents_[ext_cursor];
+                if (used_blks > 0 && (used_blks + static_cast<size_t>(ext.count)) > t3_stage_max_blks_) {
+                    break;
+                }
+                const size_t stage_off = used_blks * stride;
+                const uint64_t foff = tier3_block_file_offset_(layer, ext.start_blk);
+                const DWORD io_bytes = static_cast<DWORD>(static_cast<size_t>(ext.count) * stride);
+                auto& op = ops[cur_buf][n_ops];
+                std::memset(&op.ov, 0, sizeof(OVERLAPPED));
+                op.ov.Offset      = static_cast<DWORD>(foff & 0xFFFFFFFFULL);
+                op.ov.OffsetHigh  = static_cast<DWORD>(foff >> 32);
+                op.buf_idx        = cur_buf;
+                op.expected_bytes = io_bytes;
+                op.extent_idx     = ext_cursor;
+                op.stage_byte_off = stage_off;
+
+                DWORD got = 0;
+                BOOL ok = ReadFile(t3_file_, stage_base + stage_off, io_bytes, &got, &op.ov);
+                if (!ok && GetLastError() != ERROR_IO_PENDING) {
+                    had_err = true;
+                    break;
+                }
+                ++in_flight[cur_buf];
+                ++n_ops;
+                used_blks += static_cast<size_t>(ext.count);
+                ++ext_cursor;
+            }
+            cur_buf ^= 1;
+        }
+
+        if (had_err && (in_flight[0] + in_flight[1]) > 0) {
+            CancelIoEx(t3_file_, nullptr);
+        }
+        drain_until(0, /*drain_all=*/true);
+        return !had_err;
+#else
+        if (t3_fd_ < 0) return false;
+        uint8_t* stage_base = h_t3_stage_[0];
+        for (const auto& ext : t3_extents_) {
+            const uint64_t foff = tier3_block_file_offset_(layer, ext.start_blk);
+            const size_t total_bytes = static_cast<size_t>(ext.count) * stride;
+            size_t done = 0;
+            while (done < total_bytes) {
+                const ssize_t r = ::pread(
+                    t3_fd_, stage_base + done, total_bytes - done, static_cast<off_t>(foff + done));
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    return false;
+                }
+                if (r == 0) return false;
+                done += static_cast<size_t>(r);
+            }
+            for (int k = 0; k < ext.count; ++k) {
+                const auto& it = sorted_items[ext.item_begin + static_cast<size_t>(k)];
+                uint8_t* dst = ls.h_kv + static_cast<size_t>(it.ram_slot) * blk_kv_bytes;
+                std::memcpy(dst, stage_base + static_cast<size_t>(k) * stride, blk_kv_bytes);
+            }
+        }
+        return true;
+#endif
+    }
+
+    // Ensure all requested logical blocks in `host_needed_blks[0..count-1]` are resident in Tier-2
+    // pinned UVA RAM and sync updated `d_blk_to_ram_slot` on `stream` before GPU UVA DMA!
+    // No-op (0 overhead) when Tier-3 is disabled.
+    bool stage_tier3_blocks(
+        int layer, const int32_t* host_needed_blks, int count, cudaStream_t stream = nullptr
+    ) {
+        if (!tier3_enabled_ || count <= 0 || host_needed_blks == nullptr) return true;
+        if (layer < 0 || layer >= n_qsa) return false;
+
+        ++tier3_stats_.stage_calls;
+        auto& ls = layers[layer];
+        uint32_t pin_gen = ls.ram_cur_pin_gen + 1u;
+        if (pin_gen == 0u) {
+            std::fill(ls.ram_pin_gen.begin(), ls.ram_pin_gen.end(), 0u);
+            pin_gen = 1u;
+        }
+        ls.ram_cur_pin_gen = pin_gen;
+
+        // Fast path: check if every valid requested block is already in Tier-2 RAM
+        t3_unique_needed_.clear();
+        for (int i = 0; i < count; ++i) {
+            const int32_t b = host_needed_blks[i];
+            if (b < 0 || b >= max_blocks) continue;
+            const int32_t rs = ls.blk_to_ram_slot[b];
+            if (rs >= 0) {
+                if (ls.ram_pin_gen[rs] != pin_gen) {
+                    ls.ram_pin_gen[rs] = pin_gen;
+                    ls.ram_ref[rs] = 1;
+                    ++tier3_stats_.ram_hits;
+                }
+            } else {
+                t3_unique_needed_.push_back(b);
+            }
+        }
+        if (t3_unique_needed_.empty()) {
+            return true;
+        }
+
+        // Deduplicate missing logical blocks deterministically
+        std::sort(t3_unique_needed_.begin(), t3_unique_needed_.end());
+        t3_unique_needed_.erase(
+            std::unique(t3_unique_needed_.begin(), t3_unique_needed_.end()),
+            t3_unique_needed_.end());
+
+        // Slow path: synchronize GPU UVA streams BEFORE reading/mutating Tier-2 slots or d_blk_to_ram_slot
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        if (st_io_ != nullptr && st_io_ != stream) {
+            if (cudaStreamSynchronize(st_io_) != cudaSuccess) return false;
+        }
+
+        // Pin every block currently resident in Tier-1 VRAM so GPU UVA evictions always have a valid Tier-2 slot
+        if (cudaMemcpy(t3_vram_slot_to_blk_.data(), ls.d_slot_to_blk,
+                       static_cast<size_t>(hot_cap) * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaMemcpy(t3_vram_slot_dirty_.data(), ls.d_slot_dirty,
+                       static_cast<size_t>(hot_cap) * sizeof(uint8_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        for (int s = 0; s < hot_cap; ++s) {
+            const int32_t vblk = t3_vram_slot_to_blk_[s];
+            if (vblk >= 0 && vblk < max_blocks) {
+                const int32_t rs = ls.blk_to_ram_slot[vblk];
+                if (rs >= 0) {
+                    ls.ram_pin_gen[rs] = pin_gen;
+                    ls.ram_ref[rs] = 1;
+                    if (t3_vram_slot_dirty_[s] != 0) {
+                        ls.ram_dirty[rs] = 1;
+                    }
+                }
+            }
+        }
+
+        // Upfront atomic capacity check: refuse cleanly without mutating directory if insufficient unpinned Tier-2 slots
+        size_t unpinned_slots = 0;
+        for (int s = 0; s < tier3_ram_blocks_; ++s) {
+            if (ls.ram_pin_gen[s] != pin_gen) ++unpinned_slots;
+        }
+        if (unpinned_slots < t3_unique_needed_.size()) {
+            return false;
+        }
+
+        auto pick_ram_victim = [&]() -> int32_t {
+            int hand = ls.ram_clock_hand;
+            if (hand < 0 || hand >= tier3_ram_blocks_) hand = 0;
+            // First scan for any completely empty slot
+            for (int step = 0; step < tier3_ram_blocks_; ++step) {
+                const int s = (hand + step) % tier3_ram_blocks_;
+                if (ls.ram_pin_gen[s] != pin_gen && ls.ram_slot_to_blk[s] < 0) {
+                    ls.ram_clock_hand = (s + 1 < tier3_ram_blocks_) ? (s + 1) : 0;
+                    return s;
+                }
+            }
+            // Standard 2-pass CLOCK second-chance sweep skipping pinned Tier-1/current-batch slots
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int step = 0; step < tier3_ram_blocks_; ++step) {
+                    const int s = hand;
+                    hand = (hand + 1 < tier3_ram_blocks_) ? (hand + 1) : 0;
+                    if (ls.ram_pin_gen[s] == pin_gen) continue;
+                    if (pass == 0 && ls.ram_ref[s] != 0) {
+                        ls.ram_ref[s] = 0;
+                        continue;
+                    }
+                    ls.ram_clock_hand = hand;
+                    return s;
+                }
+            }
+            ls.ram_clock_hand = hand;
+            return -1;
+        };
+
+        t3_evict_items_.clear();
+        t3_fill_items_.clear();
+
+        struct T3DirUndo {
+            int32_t  vic         = -1;
+            int32_t  old_blk     = -1;
+            int32_t  new_blk     = -1;
+            uint8_t  old_dirty   = 0;
+            uint8_t  old_ref     = 0;
+            uint32_t old_pin_gen = 0;
+            bool     is_fill     = false;
+        };
+        const int saved_clock_hand = ls.ram_clock_hand;
+        std::vector<T3DirUndo> undo_log;
+        undo_log.reserve(t3_unique_needed_.size());
+
+        auto rollback_directory = [&](bool fills_may_have_clobbered_ram) {
+            for (auto it = undo_log.rbegin(); it != undo_log.rend(); ++it) {
+                ls.blk_to_ram_slot[it->new_blk] = -1;
+                if (fills_may_have_clobbered_ram && it->is_fill) {
+                    // `h_kv[vic]` may be partially overwritten by a failed NVMe read; old_blk is safe on NVMe.
+                    ls.ram_slot_to_blk[it->vic] = -1;
+                    ls.ram_dirty[it->vic]       = 0;
+                    ls.ram_ref[it->vic]         = 0;
+                    ls.ram_pin_gen[it->vic]     = 0;
+                } else {
+                    ls.ram_slot_to_blk[it->vic] = it->old_blk;
+                    if (it->old_blk >= 0) {
+                        ls.blk_to_ram_slot[it->old_blk] = it->vic;
+                    }
+                    ls.ram_dirty[it->vic]   = it->old_dirty;
+                    ls.ram_ref[it->vic]     = it->old_ref;
+                    ls.ram_pin_gen[it->vic] = it->old_pin_gen;
+                }
+            }
+            ls.ram_clock_hand = saved_clock_hand;
+        };
+
+        for (const int32_t blk : t3_unique_needed_) {
+            const int32_t vic = pick_ram_victim();
+            if (vic < 0) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/false);
+                return false;
+            }
+            const int32_t old_blk = ls.ram_slot_to_blk[vic];
+            const bool is_fill = (ls.blk_on_nvme[blk] != 0);
+            undo_log.push_back(T3DirUndo{
+                vic, old_blk, blk, ls.ram_dirty[vic], ls.ram_ref[vic], ls.ram_pin_gen[vic], is_fill});
+            ls.ram_pin_gen[vic] = pin_gen;
+
+            if (old_blk >= 0) {
+                bool need_wb = (ls.ram_dirty[vic] != 0) || (ls.blk_on_nvme[old_blk] == 0);
+                if (!need_wb) {
+                    uint64_t hlo = 0, hhi = 0;
+                    hash_kv_block_128_(ls.h_kv + static_cast<size_t>(vic) * blk_kv_bytes, blk_kv_bytes, hlo, hhi);
+                    if (hlo != ls.ram_clean_hash_lo[vic] || hhi != ls.ram_clean_hash_hi[vic]) {
+                        need_wb = true;
+                    }
+                }
+                if (need_wb) {
+                    t3_evict_items_.push_back(T3IoItem{old_blk, vic});
+                }
+                ls.blk_to_ram_slot[old_blk] = -1;
+            }
+
+            ls.ram_slot_to_blk[vic] = blk;
+            ls.blk_to_ram_slot[blk] = vic;
+            ls.ram_ref[vic]         = 1;
+            if (is_fill) {
+                t3_fill_items_.push_back(T3IoItem{blk, vic});
+                ls.ram_dirty[vic] = 0;
+            } else {
+                ls.ram_dirty[vic] = 1;
+            }
+        }
+
+        // 1) Write back dirty Tier-2 victims to Tier-3 NVMe FIRST (before fills overwrite their RAM slots!)
+        if (!t3_evict_items_.empty()) {
+            std::sort(t3_evict_items_.begin(), t3_evict_items_.end(),
+                      [](const T3IoItem& a, const T3IoItem& b) { return a.blk < b.blk; });
+            if (!tier3_nvme_write_batch_(layer, t3_evict_items_)) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/false);
+                return false;
+            }
+            for (const auto& it : t3_evict_items_) {
+                ls.blk_on_nvme[it.blk] = 1;
+            }
+            tier3_stats_.nvme_writes += static_cast<uint64_t>(t3_evict_items_.size());
+            tier3_stats_.nvme_write_bytes +=
+                static_cast<uint64_t>(t3_evict_items_.size()) * static_cast<uint64_t>(tier3_nvme_blk_stride_);
+        }
+
+        // 2) Fill requested blocks from Tier-3 NVMe into their newly assigned Tier-2 RAM slots
+        if (!t3_fill_items_.empty()) {
+            std::sort(t3_fill_items_.begin(), t3_fill_items_.end(),
+                      [](const T3IoItem& a, const T3IoItem& b) { return a.blk < b.blk; });
+            if (!tier3_nvme_read_batch_(layer, t3_fill_items_)) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/true);
+                (void)cudaMemcpyAsync(ls.d_blk_to_ram_slot, ls.blk_to_ram_slot.data(),
+                                      static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, stream);
+                return false;
+            }
+            for (const auto& it : t3_fill_items_) {
+                uint64_t hlo = 0, hhi = 0;
+                hash_kv_block_128_(ls.h_kv + static_cast<size_t>(it.ram_slot) * blk_kv_bytes, blk_kv_bytes, hlo, hhi);
+                ls.ram_clean_hash_lo[it.ram_slot] = hlo;
+                ls.ram_clean_hash_hi[it.ram_slot] = hhi;
+            }
+            tier3_stats_.nvme_reads += static_cast<uint64_t>(t3_fill_items_.size());
+            tier3_stats_.nvme_read_bytes +=
+                static_cast<uint64_t>(t3_fill_items_.size()) * static_cast<uint64_t>(tier3_nvme_blk_stride_);
+        }
+
+        // 3) Sync updated host `blk_to_ram_slot` -> device `d_blk_to_ram_slot` on `stream` before GPU UVA DMA
+        if (cudaMemcpyAsync(ls.d_blk_to_ram_slot, ls.blk_to_ram_slot.data(),
+                            static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            rollback_directory(/*fills_may_have_clobbered_ram=*/!t3_fill_items_.empty());
+            return false;
+        }
+        return true;
     }
 
     // Step A (before QSA scatter): reserve hot slots for new tokens `pos_ids[0..T-1]` -> `d_scatter_phys_blk[0..T-1]`!

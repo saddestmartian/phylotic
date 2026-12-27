@@ -1503,6 +1503,10 @@ public:
         if (!tok_) {
             throw std::invalid_argument("Qwen4Runner requires a non-null ITokenizer");
         }
+        if (cfg_.nvfp4_kv) {
+            throw std::invalid_argument(
+                "Qwen4Runner: --nvfp4-kv is not supported on Qwen4 (supported KV modes: K8V8, K4V4, BF16, DEFECT)");
+        }
         if (!chat_tmpl_) {
             chat_tmpl_ = create_chat_template("qwen4");
         }
@@ -7845,6 +7849,9 @@ public:
         if (batch_slots_[static_cast<size_t>(sid)].active) {
             release_batch_slot_locked(sid);
         }
+        if (engine->cold_kv_enabled) {
+            engine->reset_batch_cold_kv_slot(sid);
+        }
         // Reclaim solo VMM KV pages before batch growth so solo + batch never stay doubly committed!
         if (sid == 0 || engine->vmm_kv_committed_bytes() > 0) {
             if (engine->st_main) {
@@ -9894,6 +9901,9 @@ private:
             state_slab_ptrs_dirty_ = true;
         }
         sl.reset();
+        if (engine && engine->cold_kv_enabled) {
+            engine->reset_batch_cold_kv_slot(slot_id);
+        }
         if (slot_id == 0 && engine) {
             engine->invalidate_inplace_prefix();
         }
@@ -9993,8 +10003,11 @@ private:
             printf("[OPTC-SERVER] Qwen4 continuous batching disabled (%s) -> c=1 solo mode only\n", reason);
         };
 
-        // Feature-flag gating (Contract §2.3)
-        if (engine->cold_kv_enabled) { disable_batching("cold_kv_enabled"); return; }
+        // Feature-flag gating (Contract §2.3 + Track D3b A2 Batched Cold-KV DeepSelect-v2)
+        if (engine->cold_kv_enabled && (!engine->cold_kv_v2_active() || engine->defect_only_kv)) {
+            disable_batching(engine->defect_only_kv ? "cold_kv_defect_solo_only" : "cold_kv_legacy_non_v2");
+            return;
+        }
         if (engine->loop_enabled()) { disable_batching("loop_adapter_enabled"); return; }
         if (engine->has_causal_ema_router()) { disable_batching("causal_ema_router_enabled"); return; }
         if (engine->use_defect_kidx_z2) { disable_batching("defect_kidx_z2_enabled"); return; }
@@ -10042,13 +10055,19 @@ private:
             ? std::max(1, std::min(cfg_.max_slots, max_slots_hw))
             : max_slots_auto;
 
-        // Exact QSA KV sub-tensor byte sizes per layer per 512-token page
+        // Exact QSA KV sub-tensor byte sizes per layer per 512-token page.
+        // Under Cold-KV DeepSelect-v2 (Track D3b A2), shrink `sub[0..1]` to 256 B placeholders so
+        // `VmmPagedBlockPool` holds ONLY VRAM indexer pages (`sub[2..3]`, ~165 KiB/page across 10 QSA layers)
+        // while K8V8/K4V4 lives in Host-RAM UVA fronted by the shared GPU Hot-LRU!
         const size_t hkv   = static_cast<size_t>(shape_.qsa_kv_heads);
         const size_t d_qsa = static_cast<size_t>(shape_.qsa_head_dim);
         const size_t d_idx = static_cast<size_t>(shape_.idx_head_dim);
         std::array<size_t, kPagedKvMaxSubTensors> sub_bytes{};
         int num_sub = 2;
-        if (batch_kv_mode_ == q4_batch::QWEN4_KV_BF16) {
+        if (engine->cold_kv_enabled) {
+            sub_bytes[0] = 256ULL;
+            sub_bytes[1] = 256ULL;
+        } else if (batch_kv_mode_ == q4_batch::QWEN4_KV_BF16) {
             sub_bytes[0] = hkv * 512ULL * d_qsa * sizeof(__nv_bfloat16);
             sub_bytes[1] = hkv * 512ULL * d_qsa * sizeof(__nv_bfloat16);
         } else if (batch_kv_mode_ == q4_batch::QWEN4_KV_K8V8) {
@@ -10166,7 +10185,17 @@ private:
                 : qsa_kv_budget;
             const size_t budget_pages_u     = std::max<size_t>(1ULL, aligned_budget / qsa_page_stride);
             const size_t max_useful_pages_u = static_cast<size_t>(batch_max_slots_configured_) * static_cast<size_t>(max_pages_per_slot);
-            const size_t chosen_pages_u     = std::min(budget_pages_u, max_useful_pages_u);
+            size_t chosen_pages_u           = std::min(budget_pages_u, max_useful_pages_u);
+            if (engine->cold_kv_enabled) {
+                // Cap batch Host-RAM UVA slab safely within available host RAM (default 24 GiB or OPTC_COLD_KV_BATCH_HOST_GB)
+                const size_t host_gb_cap    = static_cast<size_t>(std::max(1, optc_env_int("OPTC_COLD_KV_BATCH_HOST_GB", 24)));
+                const size_t blk_kv_b       = (batch_kv_mode_ == q4_batch::QWEN4_KV_K4V4) ? 1024ULL : 2048ULL;
+                const size_t uva_page_bytes = static_cast<size_t>(slab_info_.n_qsa_layers) * 128ULL * hkv * (blk_kv_b + 32ULL);
+                const size_t host_pages_cap = (uva_page_bytes > 0ULL)
+                    ? std::max<size_t>(1ULL, (host_gb_cap << 30) / uva_page_bytes)
+                    : chosen_pages_u;
+                chosen_pages_u = std::min(chosen_pages_u, host_pages_cap);
+            }
             const int chosen_pages          = static_cast<int>(
                 std::min<size_t>(chosen_pages_u, static_cast<size_t>((std::numeric_limits<int>::max)())));
 
@@ -10182,7 +10211,7 @@ private:
             pcfg.vmm_chunk_bytes            = chunk;
             pcfg.device                     = 0;
             pcfg.force_cuda_malloc_fallback = force_malloc_fallback;
-            pcfg.enable_cow_prefix_cache    = true;
+            pcfg.enable_cow_prefix_cache    = !engine->cold_kv_enabled;
 
             if (!qsa_kv_pool_.init(pcfg)) {
                 state_slab_.reset();
@@ -10193,6 +10222,7 @@ private:
         } else {
             total_pool_pages = std::max(1, (engine->max_seq_cap + kKvPageTokens - 1) / kKvPageTokens);
         }
+        engine->set_batch_cold_kv_pool_pages(total_pool_pages);
 
         // 3. Register solo VMM growth guard so solo long-context evicts/trims batch CoW caches before growing!
         // When NO batch slots are active, reclaiming batch VMM to 0 B lets solo reach full `max_ctx` (512K / 1M)
@@ -10287,7 +10317,7 @@ private:
 
         // 4. Populate BatchCapabilities (all PR #33 Day-0 & PR #39 invariants locked!)
         batch_caps_.supports_continuous_batching   = true;
-        batch_caps_.supports_solo_promotion        = true;
+        batch_caps_.supports_solo_promotion        = !engine->cold_kv_enabled;
         batch_caps_.supports_batch_speculation     = batch_spec_enabled;
         batch_caps_.supports_batch_logprobs        = true;
         batch_caps_.supports_response_format       = true;

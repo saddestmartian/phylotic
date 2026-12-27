@@ -952,6 +952,9 @@ void EngineProxy::set_loop_gate_draft_p1_from_dists(
 void EngineProxy::clear_loop_gate_draft_p1(int T, cudaStream_t st) { raw->clear_loop_gate_draft_p1(T, st); }
 void EngineProxy::set_defect_kidx_codebook(const std::string& path) { raw->set_defect_kidx_codebook(path); }
 bool EngineProxy::cold_kv_blocks_graph() const noexcept { return raw->cold_kv_blocks_graph(); }
+bool EngineProxy::cold_kv_v2_active() const noexcept { return raw->cold_kv_v2_active(); }
+void EngineProxy::set_batch_cold_kv_pool_pages(int total_pages) noexcept { raw->set_batch_cold_kv_pool_pages(total_pages); }
+void EngineProxy::reset_batch_cold_kv_slot(int32_t slot_id) { raw->reset_batch_cold_kv_slot(slot_id); }
 void EngineProxy::set_defect_kv_codebook(const std::string& path) { raw->set_defect_kv_codebook(path); }
 void EngineProxy::wait_pending_commit_on(cudaStream_t target_st) { raw->wait_pending_commit_on(target_st); }
 void EngineProxy::record_commit_fork_on(cudaStream_t src_st) { raw->record_commit_fork_on(src_st); }

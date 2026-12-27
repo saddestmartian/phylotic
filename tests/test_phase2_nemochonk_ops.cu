@@ -6285,6 +6285,461 @@ static void test_wave_n6_l4_sparse() {
     printf("  [PASS] Wave N6-6b DFlash-2 Layer-4 Sparse Attention verified!\n");
 }
 
+// ============================================================================
+// Track E (E8-1): Nano NoPE DEFECT Track 2 Mode 1 (DKM1) + Mode 0 Parity & 10x Graph Test
+// ============================================================================
+static void test_e8_1_nope_defect_dkm1() {
+    printf("[Test E8-1] Nano NoPE DEFECT Track 2 Mode 1 (DKM1 2D-VQ K + H64*D_64 LM2 V) + Mode 0 Regression...\n");
+    constexpr int D       = 256;
+    constexpr int Hq      = 16;
+    constexpr int S_kv    = 640; // spans 2 pages (>512)
+    constexpr int P_pages = 2;
+    constexpr int T_dec   = 4;
+    constexpr int T_pf    = 20;
+    constexpr int TOPK    = 64;
+    constexpr float scale = 0.0625f; // 256^-0.5
+
+    auto rademacher_host = [](int d) -> double {
+        static constexpr uint64_t kMasks[4] = {
+            0xA5C3965A3C69A53Cull,
+            0x5A3C69A5C3965A63ull,
+            0x965AA53C5A63C396ull,
+            0x69A55AC3A59C3C69ull
+        };
+        return (((kMasks[(d >> 6) & 3] >> (d & 63)) & 1ull) ? 1.0 : -1.0);
+    };
+    auto fwht_inplace = [](double* a, int n) {
+        for (int len = 1; len < n; len <<= 1) {
+            for (int i = 0; i < n; i += (len << 1)) {
+                for (int j = 0; j < len; ++j) {
+                    const double u = a[i + j];
+                    const double v = a[i + j + len];
+                    a[i + j]       = u + v;
+                    a[i + j + len] = u - v;
+                }
+            }
+        }
+        const double inv = 1.0 / std::sqrt(static_cast<double>(n));
+        for (int i = 0; i < n; ++i) a[i] *= inv;
+    };
+    auto lm2_quant_dequant = [](double x, double sc_h) -> double {
+        constexpr double kThresh = 0.9815988;
+        constexpr double kLo     = 0.4527800;
+        constexpr double kHi     = 1.5104176;
+        const double inv_s = 1.0 / std::max(sc_h, 1e-7);
+        const double u     = x * inv_s;
+        const double mag   = (std::fabs(u) >= kThresh) ? kHi : kLo;
+        const double sgn   = (u >= 0.0) ? 1.0 : -1.0;
+        return sgn * mag * sc_h;
+    };
+
+    uint32_t rng = 0xE81D4F17u;
+
+    // Build calibrated NoPE DKM1 codebook [128, 16] __half2 (8 KiB)
+    std::vector<__half2> h_cb(128 * 16);
+    for (int p = 0; p < 128; ++p) {
+        for (int k = 0; k < 16; ++k) {
+            const float ang = static_cast<float>(k) * (6.2831853f / 16.0f) + static_cast<float>(p % 7) * 0.13f;
+            const float rad = (k & 1) ? 0.85f : 0.35f;
+            const float cx  = rad * std::cos(ang) + rand_sym(rng, 0.05f);
+            const float cy  = rad * std::sin(ang) + rand_sym(rng, 0.05f);
+            h_cb[static_cast<size_t>(p) * 16 + k] = __floats2half2_rn(cx, cy);
+        }
+    }
+
+    // Generate K[S_kv, 256] (drawn near codebook centroids + small noise) and V[S_kv, 256]
+    std::vector<__half> h_K(static_cast<size_t>(S_kv) * D);
+    std::vector<__half> h_V(static_cast<size_t>(S_kv) * D);
+    for (int t = 0; t < S_kv; ++t) {
+        for (int p = 0; p < 128; ++p) {
+            const int cid = static_cast<int>(xorshift32(rng) & 15u);
+            const float2 c = __half22float2(h_cb[static_cast<size_t>(p) * 16 + cid]);
+            h_K[static_cast<size_t>(t) * D + 2 * p + 0] = __float2half_rn(c.x + rand_sym(rng, 0.06f));
+            h_K[static_cast<size_t>(t) * D + 2 * p + 1] = __float2half_rn(c.y + rand_sym(rng, 0.06f));
+        }
+        for (int d = 0; d < D; ++d) {
+            h_V[static_cast<size_t>(t) * D + d] = __float2half_rn(rand_sym(rng, 0.6f));
+        }
+    }
+
+    // Generate Q_dec[T_dec, Hq, D] and Q_pf[T_pf, Hq, D]
+    std::vector<__half> h_Q_dec(static_cast<size_t>(T_dec) * Hq * D);
+    std::vector<__half> h_Q_pf(static_cast<size_t>(T_pf) * Hq * D);
+    for (auto& v : h_Q_dec) v = __float2half_rn(rand_sym(rng, 0.7f));
+    for (auto& v : h_Q_pf)  v = __float2half_rn(rand_sym(rng, 0.7f));
+
+    std::vector<int32_t> h_pt = {1, 0}; // non-identity page mapping to verify page_table indirection!
+    std::vector<int32_t> h_scatter_pos(S_kv);
+    std::iota(h_scatter_pos.begin(), h_scatter_pos.end(), 0);
+    std::vector<int32_t> h_dec_pos = {63, 255, 513, S_kv - 1};
+    std::vector<int32_t> h_pf_pos(T_pf);
+    for (int t = 0; t < T_pf; ++t) h_pf_pos[t] = S_kv - T_pf + t;
+
+    std::vector<int32_t> h_dec_sparse(static_cast<size_t>(T_dec) * TOPK);
+    for (int t = 0; t < T_dec; ++t) {
+        const int clen = h_dec_pos[t] + 1;
+        for (int k = 0; k < TOPK; ++k) {
+            h_dec_sparse[static_cast<size_t>(t) * TOPK + k] = (k * 9 + t * 5) % clen;
+        }
+    }
+    std::vector<int32_t> h_pf_sparse(static_cast<size_t>(T_pf) * TOPK);
+    for (int t = 0; t < T_pf; ++t) {
+        const int clen = h_pf_pos[t] + 1;
+        for (int k = 0; k < TOPK; ++k) {
+            h_pf_sparse[static_cast<size_t>(t) * TOPK + k] = (k * 7 + t * 11) % clen;
+        }
+    }
+
+    DevBuf<__half2> d_cb(h_cb.size());           d_cb.h2d(h_cb);
+    DevBuf<__half>  d_K(h_K.size());             d_K.h2d(h_K);
+    DevBuf<__half>  d_V(h_V.size());             d_V.h2d(h_V);
+    DevBuf<__half>  d_Q_dec(h_Q_dec.size());     d_Q_dec.h2d(h_Q_dec);
+    DevBuf<__half>  d_Q_pf(h_Q_pf.size());       d_Q_pf.h2d(h_Q_pf);
+    DevBuf<int32_t> d_pt(h_pt.size());           d_pt.h2d(h_pt);
+    DevBuf<int32_t> d_spos(h_scatter_pos.size()); d_spos.h2d(h_scatter_pos);
+    DevBuf<int32_t> d_dpos(h_dec_pos.size());    d_dpos.h2d(h_dec_pos);
+    DevBuf<int32_t> d_ppos(h_pf_pos.size());     d_ppos.h2d(h_pf_pos);
+    DevBuf<int32_t> d_dsp(h_dec_sparse.size());  d_dsp.h2d(h_dec_sparse);
+    DevBuf<int32_t> d_psp(h_pf_sparse.size());   d_psp.h2d(h_pf_sparse);
+
+    const size_t kv_slots = static_cast<size_t>(P_pages) * 512;
+    DevBuf<uint8_t> d_Ku2(kv_slots * 64);
+    DevBuf<uint8_t> d_Vu2(kv_slots * 64);
+    DevBuf<float>   d_Ksc(kv_slots);
+    DevBuf<float>   d_Vsc(kv_slots);
+    DevBuf<uint8_t> d_scratch(nope_mqa_decode_scratch_bytes(T_pf, Hq, D, kNopeMqaDecodeSplits));
+    DevBuf<__half>  d_out_dec(static_cast<size_t>(T_dec) * Hq * D);
+    DevBuf<__half>  d_out_pf(static_cast<size_t>(T_pf) * Hq * D);
+
+    // Helper: compute exact FP64 attention reference given dequantized K_ref[S_kv, D] and V_ref[S_kv, D]
+    auto ref_mqa_f64 = [&](const std::vector<__half>& Q,
+                           const std::vector<double>& K_ref,
+                           const std::vector<double>& V_ref,
+                           const std::vector<int32_t>& pos_ids,
+                           const int32_t* sparse_ptr,
+                           int T_n) -> std::vector<double> {
+        std::vector<double> out(static_cast<size_t>(T_n) * Hq * D, 0.0);
+        for (int t = 0; t < T_n; ++t) {
+            const int clen = pos_ids[t] + 1;
+            const bool use_sp = (sparse_ptr != nullptr) && (clen > TOPK);
+            const int n_it = use_sp ? TOPK : clen;
+            for (int h = 0; h < Hq; ++h) {
+                std::vector<double> sc(n_it, -1e30);
+                double smax = -1e30;
+                for (int i = 0; i < n_it; ++i) {
+                    const int p = use_sp ? sparse_ptr[static_cast<size_t>(t) * TOPK + i] : i;
+                    if (p < 0 || p >= clen) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(__half2float(Q[(static_cast<size_t>(t) * Hq + h) * D + d])) *
+                               K_ref[static_cast<size_t>(p) * D + d];
+                    }
+                    sc[i] = dot * static_cast<double>(scale);
+                    if (sc[i] > smax) smax = sc[i];
+                }
+                double lsum = 0.0;
+                for (int i = 0; i < n_it; ++i) {
+                    if (sc[i] > -1e29) { sc[i] = std::exp(sc[i] - smax); lsum += sc[i]; }
+                    else sc[i] = 0.0;
+                }
+                const double inv_l = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int i = 0; i < n_it; ++i) {
+                        if (sc[i] == 0.0) continue;
+                        const int p = use_sp ? sparse_ptr[static_cast<size_t>(t) * TOPK + i] : i;
+                        acc += sc[i] * V_ref[static_cast<size_t>(p) * D + d];
+                    }
+                    out[(static_cast<size_t>(t) * Hq + h) * D + d] = acc * inv_l;
+                }
+            }
+        }
+        return out;
+    };
+
+    auto cmp_stats = [](const std::vector<__half>& got, const std::vector<double>& ref,
+                        double& max_abs, double& cos_sim) {
+        max_abs = 0.0;
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            const double g = static_cast<double>(__half2float(got[i]));
+            const double r = ref[i];
+            max_abs = std::max(max_abs, std::fabs(g - r));
+            dot += g * r; na += g * g; nb += r * r;
+        }
+        cos_sim = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+    };
+
+    // Build exact Mode 1 (DKM1) FP64 dequantized K_ref & V_ref AND raw unquantized K_raw & V_raw
+    std::vector<double> K_raw(static_cast<size_t>(S_kv) * D), V_raw(static_cast<size_t>(S_kv) * D);
+    std::vector<double> K_dkm1(static_cast<size_t>(S_kv) * D), V_dkm1(static_cast<size_t>(S_kv) * D);
+    std::vector<double> K_m0(static_cast<size_t>(S_kv) * D),   V_m0(static_cast<size_t>(S_kv) * D);
+    for (int t = 0; t < S_kv; ++t) {
+        for (int d = 0; d < D; ++d) {
+            K_raw[static_cast<size_t>(t) * D + d] = static_cast<double>(__half2float(h_K[static_cast<size_t>(t) * D + d]));
+            V_raw[static_cast<size_t>(t) * D + d] = static_cast<double>(__half2float(h_V[static_cast<size_t>(t) * D + d]));
+        }
+        // Mode 1 K: exact 2D-VQ nearest centroid per pair p=0..127
+        for (int p = 0; p < 128; ++p) {
+            const double x = K_raw[static_cast<size_t>(t) * D + 2 * p + 0];
+            const double y = K_raw[static_cast<size_t>(t) * D + 2 * p + 1];
+            double best_d2 = 1e300;
+            float2 best_c = make_float2(0.f, 0.f);
+            for (int k = 0; k < 16; ++k) {
+                const float2 c = __half22float2(h_cb[static_cast<size_t>(p) * 16 + k]);
+                const double dx = x - static_cast<double>(c.x);
+                const double dy = y - static_cast<double>(c.y);
+                const double d2 = dx * dx + dy * dy;
+                if (d2 < best_d2) { best_d2 = d2; best_c = c; }
+            }
+            K_dkm1[static_cast<size_t>(t) * D + 2 * p + 0] = static_cast<double>(best_c.x);
+            K_dkm1[static_cast<size_t>(t) * D + 2 * p + 1] = static_cast<double>(best_c.y);
+        }
+        // Mode 1 V: H64 * D_64 + 4x FP16 quarter-scale LM2
+        double v_rot[D];
+        for (int d = 0; d < D; ++d) v_rot[d] = V_raw[static_cast<size_t>(t) * D + d] * rademacher_host(d);
+        for (int q = 0; q < 4; ++q) {
+            fwht_inplace(v_rot + q * 64, 64);
+            double ss = 0.0;
+            for (int i = 0; i < 64; ++i) ss += v_rot[q * 64 + i] * v_rot[q * 64 + i];
+            const float sc_f = std::min(std::max(static_cast<float>(std::sqrt(ss / 64.0)), 1e-6f), 43000.0f);
+            const double sc_h = static_cast<double>(__half2float(__float2half_rn(sc_f)));
+            for (int i = 0; i < 64; ++i) v_rot[q * 64 + i] = lm2_quant_dequant(v_rot[q * 64 + i], sc_h);
+            fwht_inplace(v_rot + q * 64, 64);
+        }
+        for (int d = 0; d < D; ++d) V_dkm1[static_cast<size_t>(t) * D + d] = v_rot[d] * rademacher_host(d);
+
+        // Mode 0 K & V: H128 * D_128 + 2x FP16 half-scale LM2
+        double kr[D], vr[D];
+        for (int d = 0; d < D; ++d) {
+            kr[d] = K_raw[static_cast<size_t>(t) * D + d] * rademacher_host(d);
+            vr[d] = V_raw[static_cast<size_t>(t) * D + d] * rademacher_host(d);
+        }
+        for (int h = 0; h < 2; ++h) {
+            fwht_inplace(kr + h * 128, 128);
+            fwht_inplace(vr + h * 128, 128);
+            double ssk = 0.0, ssv = 0.0;
+            for (int i = 0; i < 128; ++i) {
+                ssk += kr[h * 128 + i] * kr[h * 128 + i];
+                ssv += vr[h * 128 + i] * vr[h * 128 + i];
+            }
+            const float ksc_f = std::min(std::max(static_cast<float>(std::sqrt(ssk / 128.0)), 1e-6f), 43000.0f);
+            const float vsc_f = std::min(std::max(static_cast<float>(std::sqrt(ssv / 128.0)), 1e-6f), 43000.0f);
+            const double ksc_h = static_cast<double>(__half2float(__float2half_rn(ksc_f)));
+            const double vsc_h = static_cast<double>(__half2float(__float2half_rn(vsc_f)));
+            for (int i = 0; i < 128; ++i) {
+                kr[h * 128 + i] = lm2_quant_dequant(kr[h * 128 + i], ksc_h);
+                vr[h * 128 + i] = lm2_quant_dequant(vr[h * 128 + i], vsc_h);
+            }
+            fwht_inplace(kr + h * 128, 128);
+            fwht_inplace(vr + h * 128, 128);
+        }
+        for (int d = 0; d < D; ++d) {
+            K_m0[static_cast<size_t>(t) * D + d] = kr[d] * rademacher_host(d);
+            V_m0[static_cast<size_t>(t) * D + d] = vr[d] * rademacher_host(d);
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // (A) Mode 0 Zero-Cal (`cb_k == nullptr`) regression check
+    // ------------------------------------------------------------------------
+    d_Ku2.zero(); d_Vu2.zero(); d_Ksc.zero(); d_Vsc.zero();
+    nope_mqa_kv_scatter_defect<__half>(
+        d_K.ptr, d_V.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+        d_pt.ptr, d_spos.ptr, S_kv, nullptr, nullptr);
+    nope_mqa_decode_defect<__half, __half>(
+        d_Q_dec.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+        d_pt.ptr, d_dpos.ptr, nullptr, TOPK,
+        d_scratch.ptr, d_out_dec.ptr, T_dec, Hq, kNopeMqaDecodeSplits, scale, nullptr, nullptr);
+    nope_mqa_prefill_defect<__half, __half>(
+        d_Q_pf.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+        d_pt.ptr, d_ppos.ptr, nullptr, TOPK,
+        d_out_pf.ptr, T_pf, Hq, scale, nullptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    {
+        std::vector<__half> h_od, h_op;
+        d_out_dec.d2h(h_od);
+        d_out_pf.d2h(h_op);
+        const auto ref_d = ref_mqa_f64(h_Q_dec, K_m0, V_m0, h_dec_pos, nullptr, T_dec);
+        const auto ref_p = ref_mqa_f64(h_Q_pf,  K_m0, V_m0, h_pf_pos,  nullptr, T_pf);
+        double ma_d = 0.0, cs_d = 0.0, ma_p = 0.0, cs_p = 0.0;
+        cmp_stats(h_od, ref_d, ma_d, cs_d);
+        cmp_stats(h_op, ref_p, ma_p, cs_p);
+        printf("  [Mode 0 ZeroCal] decode max_abs=%.4e cos=%.6f | prefill max_abs=%.4e cos=%.6f\n",
+               ma_d, cs_d, ma_p, cs_p);
+        CHECK(ma_d < 5e-3 && cs_d > 0.9995, "Mode 0 decode parity fail: ma=%.4e cos=%.6f", ma_d, cs_d);
+        CHECK(ma_p < 8e-3 && cs_p > 0.9990, "Mode 0 prefill parity fail: ma=%.4e cos=%.6f", ma_p, cs_p);
+    }
+
+    // ------------------------------------------------------------------------
+    // (B) Mode 1 Calibrated NoPE DKM1 (`cb_k != nullptr`): Scatter + Decode + Prefill + Tree
+    // ------------------------------------------------------------------------
+    d_Ku2.zero(); d_Vu2.zero(); d_Ksc.zero(); d_Vsc.zero();
+    nope_mqa_kv_scatter_defect<__half>(
+        d_K.ptr, d_V.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+        d_pt.ptr, d_spos.ptr, S_kv, nullptr, d_cb.ptr);
+
+    // Dense Decode & Sparse Decode
+    for (int sparse_mode = 0; sparse_mode < 2; ++sparse_mode) {
+        const int32_t* d_sp_ptr = sparse_mode ? d_dsp.ptr : nullptr;
+        const int32_t* h_sp_ptr = sparse_mode ? h_dec_sparse.data() : nullptr;
+        nope_mqa_decode_defect<__half, __half>(
+            d_Q_dec.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_dpos.ptr, d_sp_ptr, TOPK,
+            d_scratch.ptr, d_out_dec.ptr, T_dec, Hq, kNopeMqaDecodeSplits, scale, nullptr, d_cb.ptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> h_od;
+        d_out_dec.d2h(h_od);
+        const auto ref_d = ref_mqa_f64(h_Q_dec, K_dkm1, V_dkm1, h_dec_pos, h_sp_ptr, T_dec);
+        const auto ref_raw = ref_mqa_f64(h_Q_dec, K_raw, V_raw, h_dec_pos, h_sp_ptr, T_dec);
+        double ma = 0.0, cs = 0.0, ma_raw = 0.0, cs_raw = 0.0;
+        cmp_stats(h_od, ref_d, ma, cs);
+        cmp_stats(h_od, ref_raw, ma_raw, cs_raw);
+        printf("  [Mode 1 DKM1 Decode %s] vs_f64_deq max_abs=%.4e cos=%.6f | vs_raw_fp64 cos=%.6f\n",
+               sparse_mode ? "sparse" : "dense ", ma, cs, cs_raw);
+        CHECK(ma < 5e-3 && cs > 0.9995, "Mode 1 DKM1 decode (%d) parity fail: ma=%.4e cos=%.6f", sparse_mode, ma, cs);
+        // 2-bit LM2 theoretical SQNR on i.i.d. V gives cos ~= sqrt(1 - 0.1175) ~= 0.939
+        CHECK(cs_raw > 0.90, "Mode 1 DKM1 decode (%d) raw attention quality too low: cos=%.6f", sparse_mode, cs_raw);
+    }
+
+    // Dense Prefill & Sparse Prefill (Blackwell TC m16n8k16)
+    for (int sparse_mode = 0; sparse_mode < 2; ++sparse_mode) {
+        const int32_t* d_sp_ptr = sparse_mode ? d_psp.ptr : nullptr;
+        const int32_t* h_sp_ptr = sparse_mode ? h_pf_sparse.data() : nullptr;
+        nope_mqa_prefill_defect<__half, __half>(
+            d_Q_pf.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_ppos.ptr, d_sp_ptr, TOPK,
+            d_out_pf.ptr, T_pf, Hq, scale, nullptr, d_cb.ptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> h_op;
+        d_out_pf.d2h(h_op);
+        const auto ref_p = ref_mqa_f64(h_Q_pf, K_dkm1, V_dkm1, h_pf_pos, h_sp_ptr, T_pf);
+        double ma = 0.0, cs = 0.0;
+        cmp_stats(h_op, ref_p, ma, cs);
+        printf("  [Mode 1 DKM1 Prefill %s] vs_f64_deq max_abs=%.4e cos=%.6f\n",
+               sparse_mode ? "sparse" : "dense ", ma, cs);
+        CHECK(ma < 8e-3 && cs > 0.9990, "Mode 1 DKM1 prefill (%d) parity fail: ma=%.4e cos=%.6f", sparse_mode, ma, cs);
+    }
+
+    // Tree-DFlash2 Decode (Mode 1 DKM1)
+    {
+        constexpr int T_tree = 8;
+        constexpr int P_anc  = S_kv - T_tree; // 632
+        optc::kernels::DFlash2TreePlanDevice h_plan{};
+        h_plan.size = T_tree;
+        const int parents[T_tree] = {-1, 0, 1, 2, 0, 4, 1, 6};
+        for (int i = 0; i < T_tree; ++i) {
+            h_plan.kv_slot[i] = P_anc + i;
+            if (i == 0) {
+                h_plan.depth[i] = 0;
+                h_plan.ancestor_mask[i] = 1u;
+            } else {
+                const int p = parents[i];
+                h_plan.depth[i] = h_plan.depth[p] + 1;
+                h_plan.ancestor_mask[i] = h_plan.ancestor_mask[p] | (1u << i);
+            }
+        }
+        DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+        CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+        DevBuf<__half> d_out_tree(static_cast<size_t>(T_tree) * Hq * D);
+        nope_mqa_decode_defect_tree_plan<optc::kernels::DFlash2TreePlanDevice, __half, __half>(
+            d_Q_pf.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_plan.ptr, nullptr, TOPK,
+            d_scratch.ptr, d_out_tree.ptr, T_tree, Hq, kNopeMqaDecodeSplits, scale, nullptr, d_cb.ptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        std::vector<__half> h_ot;
+        d_out_tree.d2h(h_ot);
+
+        // FP64 tree attention reference
+        std::vector<double> ref_tree(static_cast<size_t>(T_tree) * Hq * D, 0.0);
+        for (int t = 0; t < T_tree; ++t) {
+            std::vector<int> vis;
+            vis.reserve(P_anc + T_tree);
+            for (int p = 0; p < P_anc; ++p) vis.push_back(p);
+            for (int j = 0; j < T_tree; ++j) {
+                if ((h_plan.ancestor_mask[t] >> j) & 1u) vis.push_back(P_anc + j);
+            }
+            for (int h = 0; h < Hq; ++h) {
+                std::vector<double> sc(vis.size());
+                double smax = -1e30;
+                for (size_t i = 0; i < vis.size(); ++i) {
+                    const int p = vis[i];
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(__half2float(h_Q_pf[(static_cast<size_t>(t) * Hq + h) * D + d])) *
+                               K_dkm1[static_cast<size_t>(p) * D + d];
+                    }
+                    sc[i] = dot * static_cast<double>(scale);
+                    if (sc[i] > smax) smax = sc[i];
+                }
+                double lsum = 0.0;
+                for (size_t i = 0; i < vis.size(); ++i) { sc[i] = std::exp(sc[i] - smax); lsum += sc[i]; }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (size_t i = 0; i < vis.size(); ++i) acc += sc[i] * V_dkm1[static_cast<size_t>(vis[i]) * D + d];
+                    ref_tree[(static_cast<size_t>(t) * Hq + h) * D + d] = acc / lsum;
+                }
+            }
+        }
+        double ma_t = 0.0, cs_t = 0.0;
+        cmp_stats(h_ot, ref_tree, ma_t, cs_t);
+        printf("  [Mode 1 DKM1 Tree-Decode] vs_f64_deq max_abs=%.4e cos=%.6f\n", ma_t, cs_t);
+        CHECK(ma_t < 5e-3 && cs_t > 0.9995, "Mode 1 DKM1 tree decode parity fail: ma=%.4e cos=%.6f", ma_t, cs_t);
+    }
+
+    // ------------------------------------------------------------------------
+    // (C) 10x CUDA Graph Determinism (`diff_bits == 0`) for Scatter + Decode + Prefill
+    // ------------------------------------------------------------------------
+    {
+        cudaStream_t st = nullptr;
+        CUDA_CHECK(cudaStreamCreate(&st));
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t exec = nullptr;
+
+        CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+        nope_mqa_kv_scatter_defect<__half>(
+            d_K.ptr, d_V.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_spos.ptr, S_kv, st, d_cb.ptr);
+        nope_mqa_decode_defect<__half, __half>(
+            d_Q_dec.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_dpos.ptr, d_dsp.ptr, TOPK,
+            d_scratch.ptr, d_out_dec.ptr, T_dec, Hq, kNopeMqaDecodeSplits, scale, st, d_cb.ptr);
+        nope_mqa_prefill_defect<__half, __half>(
+            d_Q_pf.ptr, d_Ku2.ptr, d_Vu2.ptr, d_Ksc.ptr, d_Vsc.ptr,
+            d_pt.ptr, d_ppos.ptr, d_psp.ptr, TOPK,
+            d_out_pf.ptr, T_pf, Hq, scale, st, d_cb.ptr);
+        CUDA_CHECK(cudaStreamEndCapture(st, &g));
+        CUDA_CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+        CUDA_CHECK(cudaGraphDestroy(g));
+
+        std::vector<__half> ref_d, ref_p, cur_d, cur_p;
+        int total_diff_bits = 0;
+        for (int rep = 0; rep < 10; ++rep) {
+            CUDA_CHECK(cudaGraphLaunch(exec, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            d_out_dec.d2h(cur_d);
+            d_out_pf.d2h(cur_p);
+            if (rep == 0) {
+                ref_d = cur_d;
+                ref_p = cur_p;
+            } else {
+                for (size_t i = 0; i < ref_d.size(); ++i) {
+                    if (__half_as_ushort(cur_d[i]) != __half_as_ushort(ref_d[i])) ++total_diff_bits;
+                }
+                for (size_t i = 0; i < ref_p.size(); ++i) {
+                    if (__half_as_ushort(cur_p[i]) != __half_as_ushort(ref_p[i])) ++total_diff_bits;
+                }
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(exec));
+        CUDA_CHECK(cudaStreamDestroy(st));
+        printf("  [Mode 1 DKM1 10x CUDA Graph] diff_bits=%d\n", total_diff_bits);
+        CHECK(total_diff_bits == 0, "Mode 1 DKM1 10x CUDA Graph diff_bits=%d (expected 0)", total_diff_bits);
+    }
+
+    printf("  [PASS] Track E E8-1 Nano NoPE DEFECT DKM1 verified!\n");
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::string oracle_path;
@@ -6320,7 +6775,7 @@ int main(int argc, char** argv) {
     }
 
     if (!bench_only) {
-        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 + Wave N4 + Wave N5 NemoChonk Ops Unit Test ===\n");
+        printf("=== Phase 2B + Wave N1 + Wave N2 + Wave N3 + Wave N4 + Wave N5 + E8-1 NemoChonk Ops Unit Test ===\n");
         test_wide_residual();
         test_gdp_p3();
         test_clamped_relu2_and_latent_norm();
@@ -6333,6 +6788,7 @@ int main(int argc, char** argv) {
         test_wave_n4_tree_dflash2();
         test_wave_n5_levers();
         test_wave_n6_l4_sparse();
+        test_e8_1_nope_defect_dkm1();
         test_phase_d_sam_and_long_ctx();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);
