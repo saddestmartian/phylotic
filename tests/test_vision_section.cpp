@@ -244,6 +244,10 @@ static void test_enum_and_config() {
     bad.num_attention_heads = 3; // does not divide 32
     std::string err;
     EXPECT_TRUE(!bad.validate(err), "non-divisible heads must fail validate()");
+
+    auto bad_img = make_cfg(optc::VisionArch::MUSE_VISION);
+    bad_img.image_size = 8196; // > 8192 cap
+    EXPECT_TRUE(!bad_img.validate(err), "image_size > 8192 must fail validate()");
 }
 
 static void test_standalone_and_embedded(const std::filesystem::path& tmpdir) {
@@ -358,6 +362,79 @@ static void test_standalone_and_embedded(const std::filesystem::path& tmpdir) {
         std::string err;
         EXPECT_TRUE(rd.validate_tensors(err), "structural check passes before checksum");
         EXPECT_TRUE(!rd.verify_checksums(err), "bit-flip must fail verify_checksums()");
+    }
+
+    // 7) MUSE_VISION pos_embed with n_patches + 1 CLS row -> fails closed!
+    {
+        auto cfg = make_cfg(optc::VisionArch::MUSE_VISION);
+        auto tensors = build_canonical_tensors(cfg, "vision.pos_embed.weight");
+        const uint32_t n_patches = static_cast<uint32_t>((cfg.image_size / cfg.patch_size) * (cfg.image_size / cfg.patch_size));
+        tensors.push_back(make_tensor("vision.pos_embed.weight", cfg.weight_dtype, {n_patches + 1u, static_cast<uint32_t>(cfg.hidden_size)}, 33));
+        const std::string meta = "{\"schema_version\":2,\"section\":\"vision\",\"vision_config\":" + cfg.to_json() + "}";
+        const auto fpath = tmpdir / "cls_pos_embed.jane";
+        write_container(fpath, tensors, meta);
+
+        optc::VisionSectionReader rd(fpath.string());
+        std::string err;
+        EXPECT_TRUE(!rd.validate_tensors(err), "n_patches + 1 CLS row in pos_embed must fail validate_tensors()");
+    }
+
+    // 8) OptcReader header bounds & duplicate tensor name fail-closed checks
+    {
+        auto cfg = make_cfg(optc::VisionArch::MUSE_VISION);
+        auto tensors = build_canonical_tensors(cfg);
+        const std::string meta = "{\"schema_version\":2,\"section\":\"vision\",\"vision_config\":" + cfg.to_json() + "}";
+        const auto fpath = tmpdir / "bad_hdr.jane";
+        write_container(fpath, tensors, meta);
+
+        // Corrupt total_file_bytes != actual file size
+        {
+            std::fstream fs(fpath, std::ios::in | std::ios::out | std::ios::binary);
+            optc::OptcFileHeader hdr{};
+            fs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+            hdr.total_file_bytes += 256;
+            fs.seekp(0);
+            fs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        }
+        bool threw = false;
+        try {
+            optc::OptcReader rd(fpath.string());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw, "OptcReader must reject total_file_bytes != file_size");
+
+        // Duplicate tensor name must be rejected by OptcReader
+        const auto dup_path = tmpdir / "dup_name.jane";
+        std::vector<TensorBuf> dup_tensors;
+        dup_tensors.push_back(make_tensor("vision.dup.weight", optc::QuantFormat::FP32, {4}, 1));
+        dup_tensors.push_back(make_tensor("vision.dup.weight", optc::QuantFormat::FP32, {4}, 2));
+        write_container(dup_path, dup_tensors, "{\"schema_version\":2}");
+        threw = false;
+        try {
+            optc::OptcReader rd(dup_path.string());
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        EXPECT_TRUE(threw, "OptcReader must reject duplicate tensor names");
+
+        // Tensor data_offset < header.data_offset must be rejected by VisionSectionReader::validate_tensors
+        const auto pre_data_path = tmpdir / "pre_data_off.jane";
+        write_container(pre_data_path, tensors, meta);
+        {
+            std::fstream fs(pre_data_path, std::ios::in | std::ios::out | std::ios::binary);
+            optc::OptcFileHeader hdr{};
+            fs.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
+            fs.seekg(static_cast<std::streamoff>(hdr.directory_offset));
+            optc::OptcTensorEntry ent{};
+            fs.read(reinterpret_cast<char*>(&ent), sizeof(ent));
+            ent.data_offset = 0; // < hdr.data_offset (still 256-aligned)
+            fs.seekp(static_cast<std::streamoff>(hdr.directory_offset));
+            fs.write(reinterpret_cast<const char*>(&ent), sizeof(ent));
+        }
+        optc::VisionSectionReader rd_pre(pre_data_path.string());
+        std::string err;
+        EXPECT_TRUE(!rd_pre.validate_tensors(err), "data_offset < header.data_offset must fail validate_tensors()");
     }
 }
 

@@ -28,8 +28,8 @@ enum class VitActMode : int32_t {
 };
 
 enum class VitRopeMode : int32_t {
-    QWEN_VL_SPLIT       = 0, // First D/2 dims use row (H), second D/2 dims use col (W); rotate-half within each D/2
-    PIXTRAL_INTERLEAVED = 1, // Even freq pairs use row (H), odd freq pairs use col (W); rotate-half across D/2
+    QWEN_VL_SPLIT       = 0, // HF Qwen-VL: emb=cat([h,w,h,w]), rotate_half (j, j+D/2), inv_freq=theta^(-2k/(D/2))
+    PIXTRAL_INTERLEAVED = 1, // HF Pixtral: freqs=cat([h*f[::2],w*f[1::2]]), rotate_half (j, j+D/2), inv_freq=theta^(-2*(2k|2k+1)/D)
 };
 
 namespace vit_detail {
@@ -229,10 +229,10 @@ inline void launch_vit_linear(
 // ============================================================================
 static __global__ __launch_bounds__(256, 4)
 void vit_layernorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ X,      // [N_tok, H]
+    const __nv_bfloat16*              X,      // [N_tok, H] (may alias Y for in-place norm)
     const float* __restrict__         weight, // [H]
     const float* __restrict__         bias,   // [H] or nullptr
-    __nv_bfloat16* __restrict__       Y,      // [N_tok, H]
+    __nv_bfloat16*                    Y,      // [N_tok, H]
     int32_t N_tok, int32_t H, float eps)
 {
     const int tok = static_cast<int>(blockIdx.x);
@@ -261,6 +261,7 @@ void vit_layernorm_bf16_kernel(
     }
     __syncthreads();
     const float mean = sm[0];
+    __syncthreads();
 
     float var = 0.0f;
     for (int i = tid; i < H; i += 256) {
@@ -288,9 +289,9 @@ void vit_layernorm_bf16_kernel(
 
 static __global__ __launch_bounds__(256, 4)
 void vit_rmsnorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ X,      // [N_tok, H]
+    const __nv_bfloat16*              X,      // [N_tok, H] (may alias Y for in-place norm)
     const float* __restrict__         weight, // [H]
-    __nv_bfloat16* __restrict__       Y,      // [N_tok, H]
+    __nv_bfloat16*                    Y,      // [N_tok, H]
     int32_t N_tok, int32_t H, float eps)
 {
     const int tok = static_cast<int>(blockIdx.x);
@@ -429,27 +430,26 @@ void vit_apply_2d_rope_qkv_kernel(
         const int h = idx / half_d;
         const int j = idx - h * half_d; // 0 .. half_d - 1
 
-        int d0 = 0, d1 = 0;
-        float angle = 0.0f;
+        const bool is_w = (j >= quarter_d);
+        const int k = is_w ? (j - quarter_d) : j;
+        float inv_freq = 0.0f;
 
         if (rope_mode == static_cast<int32_t>(VitRopeMode::QWEN_VL_SPLIT)) {
-            // First half [0..half_d): H-pos rotated with pair (k, k + quarter_d)
-            // Second half [half_d..head_dim): W-pos rotated with pair (half_d + k, half_d + k + quarter_d)
-            const bool is_w = (j >= quarter_d);
-            const int k = is_w ? (j - quarter_d) : j;
-            const float inv_freq = powf(rope_theta, -static_cast<float>(2 * k) / static_cast<float>(half_d));
-            angle = (is_w ? pos_x : pos_y) * inv_freq;
-            const int seg = is_w ? half_d : 0;
-            d0 = seg + k;
-            d1 = seg + k + quarter_d;
+            // Upstream HF Qwen2/2.5/3-VL: emb = cat([freqs_h, freqs_w, freqs_h, freqs_w]) with rotate_half:
+            //   - 0 <= k < quarter_d: pair (k, k + half_d) with H-freq theta^(-2*k / half_d)
+            //   - 0 <= k < quarter_d: pair (quarter_d + k, quarter_d + k + half_d) with W-freq theta^(-2*k / half_d)
+            inv_freq = powf(rope_theta, -static_cast<float>(2 * k) / static_cast<float>(half_d));
         } else {
-            // PIXTRAL_INTERLEAVED: j in [0..half_d), even j uses pos_y, odd j uses pos_x;
-            // inv_freq[j] = theta^(-2*j / head_dim), rotate-half pairs (j, j + half_d)
-            const float inv_freq = powf(rope_theta, -static_cast<float>(2 * j) / static_cast<float>(head_dim));
-            angle = ((j & 1) == 0 ? pos_y : pos_x) * inv_freq;
-            d0 = j;
-            d1 = j + half_d;
+            // Upstream HF Pixtral: freqs = cat([outer(h, inv_freq[::2]), outer(w, inv_freq[1::2])]),
+            // emb = cat([freqs, freqs]) with rotate_half pairs (j, j + half_d):
+            //   - H uses inv_freq[2*k]   = theta^(-2*(2*k) / head_dim)
+            //   - W uses inv_freq[2*k+1] = theta^(-2*(2*k+1) / head_dim)
+            const int freq_idx = is_w ? (2 * k + 1) : (2 * k);
+            inv_freq = powf(rope_theta, -static_cast<float>(2 * freq_idx) / static_cast<float>(head_dim));
         }
+        const float angle = (is_w ? pos_x : pos_y) * inv_freq;
+        const int d0 = j;
+        const int d1 = j + half_d;
 
         float s = 0.0f, c = 0.0f;
         __sincosf(angle, &s, &c);
@@ -626,8 +626,8 @@ void vit_swiglu_gate_up_bf16_kernel(
     __nv_bfloat16* __restrict__       out,     // [N_tok, I]
     int32_t N_tok, int32_t I)
 {
-    const int tok = static_cast<int>(blockIdx.y);
-    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    const int tok = static_cast<int>(blockIdx.x);
+    const int col = static_cast<int>(blockIdx.y) * 256 + static_cast<int>(threadIdx.x);
     if (tok >= N_tok || col >= I) return;
 
     const int64_t row_in  = static_cast<int64_t>(tok) * (2 * I);
@@ -646,7 +646,7 @@ inline void launch_vit_swiglu_gate_up(
 {
     if (N_tok <= 0 || I <= 0) return;
     dim3 block(256);
-    dim3 grid((I + 255) / 256, N_tok);
+    dim3 grid(N_tok, (I + 255) / 256);
     vit_swiglu_gate_up_bf16_kernel<<<grid, block, 0, stream>>>(gate_up, out, N_tok, I);
 }
 

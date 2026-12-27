@@ -1255,6 +1255,16 @@ def _load_pack_vocab_block_module() -> Any:
     return mod
 
 
+def _load_pack_vision_jane_module() -> Any:
+    mod_path = TOOLS_DIR / "pack_vision_jane.py"
+    spec = importlib.util.spec_from_file_location("pack_vision_jane", mod_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load {mod_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _read_bf16_embed_u16(input_path: Path) -> Any:
     import numpy as np
 
@@ -1460,17 +1470,29 @@ def _verify_jane_container(path: Path, size: int) -> dict[str, Any]:
                     f"{path.name}: tensor {tname!r} payload [{off}, {off + nbytes}) out of bounds (data_off={data_off}, size={size})"
                 )
 
+    header_info: dict[str, Any] = {
+        "version": int(ver),
+        "n_tensors": int(n_tens),
+        "arch": meta.get("arch"),
+        "arch_family": meta.get("arch_family"),
+        "schema_version": meta.get("schema_version", 1),
+    }
+
+    if meta.get("section") == "vision":
+        pvj = _load_pack_vision_jane_module()
+        try:
+            vinfo = pvj.verify_vision_jane(path)
+        except Exception as exc:
+            raise VerificationError(f"{path.name}: vision section deep verification failed: {exc}") from exc
+        header_info["section"] = "vision"
+        header_info["vision_arch"] = vinfo.get("arch")
+        header_info["text_hidden_size"] = vinfo.get("text_hidden_size")
+
     return {
         "format_kind": "jane",
         "magic_group": "jane",
         "magic": magic.decode("ascii"),
-        "header": {
-            "version": int(ver),
-            "n_tensors": int(n_tens),
-            "arch": meta.get("arch"),
-            "arch_family": meta.get("arch_family"),
-            "schema_version": meta.get("schema_version", 1),
-        },
+        "header": header_info,
     }
 
 

@@ -138,6 +138,14 @@ inline void optc_read_exact_handle_direct(
     }
 }
 
+inline uint64_t optc_file_size_handle(HANDLE h, const std::string& path) {
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(h, &fsz) || fsz.QuadPart < 0) {
+        throw std::runtime_error("failed to query file size: " + path);
+    }
+    return static_cast<uint64_t>(fsz.QuadPart);
+}
+
 inline void optc_read_exact_handle(HANDLE h, uint64_t offset, void* dst, size_t nbytes, const std::string& ctx) {
     auto* out = static_cast<uint8_t*>(dst);
     size_t done = 0;
@@ -162,6 +170,14 @@ inline int optc_open_read_fd(const std::string& path) {
         throw std::runtime_error("failed to open: " + path);
     }
     return fd;
+}
+
+inline uint64_t optc_file_size_fd(int fd, const std::string& path) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || st.st_size < 0) {
+        throw std::runtime_error("failed to query file size: " + path);
+    }
+    return static_cast<uint64_t>(st.st_size);
 }
 
 inline void optc_read_exact_fd(int fd, uint64_t offset, void* dst, size_t nbytes, const std::string& ctx) {
@@ -260,11 +276,36 @@ public:
         fd_ = detail::optc_open_read_fd(path_);
 #endif
         try {
+#ifdef _WIN32
+            const uint64_t file_size = detail::optc_file_size_handle(h_file_, path_);
+#else
+            const uint64_t file_size = detail::optc_file_size_fd(fd_, path_);
+#endif
+            if (file_size < sizeof(OptcFileHeader))
+                throw std::runtime_error("truncated .jane/.optc header");
+
             read_at_unlocked(0, &hdr_, sizeof(hdr_), "header in " + path_);
             const bool magic_ok = (std::memcmp(hdr_.magic, kJaneMagic, 8) == 0) ||
                                   (std::memcmp(hdr_.magic, kOptcMagic, 8) == 0);
             if (!magic_ok || hdr_.version != 1)
                 throw std::runtime_error("invalid .jane/.optc magic/version");
+
+            static constexpr uint64_t kMaxMetadataJsonBytes = 64ULL << 20; // 64 MiB
+            static constexpr uint32_t kMaxTensorCount       = 262144u;
+            if (hdr_.total_file_bytes != file_size)
+                throw std::runtime_error("header total_file_bytes does not match actual file size");
+            if (hdr_.metadata_json_bytes > kMaxMetadataJsonBytes)
+                throw std::runtime_error("metadata_json_bytes exceeds 64 MiB limit");
+            if (hdr_.metadata_json_offset > file_size ||
+                hdr_.metadata_json_bytes > file_size - hdr_.metadata_json_offset)
+                throw std::runtime_error("metadata JSON range exceeds file bounds");
+            if (hdr_.tensor_count > kMaxTensorCount)
+                throw std::runtime_error("tensor_count exceeds 262144 limit");
+            const uint64_t dir_bytes = static_cast<uint64_t>(hdr_.tensor_count) * sizeof(OptcTensorEntry);
+            if (hdr_.directory_offset > file_size || dir_bytes > file_size - hdr_.directory_offset)
+                throw std::runtime_error("tensor directory range exceeds file bounds");
+            if (hdr_.data_offset > file_size)
+                throw std::runtime_error("data_offset exceeds file bounds");
 
             metadata_json_.resize(static_cast<size_t>(hdr_.metadata_json_bytes));
             if (hdr_.metadata_json_bytes > 0) {
@@ -275,13 +316,22 @@ public:
             entries_.resize(hdr_.tensor_count);
             if (hdr_.tensor_count > 0) {
                 read_at_unlocked(hdr_.directory_offset, entries_.data(),
-                                 sizeof(OptcTensorEntry) * hdr_.tensor_count, "directory in " + path_);
+                                 static_cast<size_t>(dir_bytes), "directory in " + path_);
             }
             index_.reserve(entries_.size() * 2 + 1);
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if ((entries_[i].data_offset % kOptcAlign) != 0)
                     throw std::runtime_error("unaligned tensor offset in .optc");
-                index_[std::string(entries_[i].name)] = i;
+                if (entries_[i].data_offset > file_size ||
+                    entries_[i].nbytes > file_size - entries_[i].data_offset)
+                    throw std::runtime_error("tensor payload range exceeds file bounds in .optc");
+                const size_t name_len = ::strnlen(entries_[i].name, sizeof(entries_[i].name));
+                if (name_len == 0)
+                    throw std::runtime_error("empty tensor name in .optc");
+                std::string tname(entries_[i].name, name_len);
+                auto [it, inserted] = index_.emplace(std::move(tname), i);
+                if (!inserted)
+                    throw std::runtime_error("duplicate tensor name in .optc: " + it->first);
             }
         } catch (...) {
             close_handle();

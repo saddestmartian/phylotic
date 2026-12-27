@@ -1139,6 +1139,15 @@ class TestVerificationAndSha256Manifest(unittest.TestCase):
             v0 = res["verifications"][0]
             self.assertEqual(v0["magic"], "JANEv001")
             self.assertTrue(v0["verified"])
+            self.assertEqual(v0["header"].get("section"), "vision")
+            self.assertEqual(v0["header"].get("vision_arch"), "muse_vision")
+
+            # Deep vision verification regression: 1-byte bit-flip inside vision payload MUST fail convert_auto --verify!
+            corrupted = bytearray(out_jane.read_bytes())
+            corrupted[-16] ^= 0xFF
+            out_jane.write_bytes(bytes(corrupted))
+            with self.assertRaises(ca.VerificationError):
+                ca.verify_artifact(out_jane, expected_magic_group="jane")
 
 
 if __name__ == "__main__":

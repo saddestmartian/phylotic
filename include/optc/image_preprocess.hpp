@@ -112,6 +112,8 @@ inline constexpr uint64_t kVisionMaxEncodedBytes     = 32ULL * 1024ULL * 1024ULL
 inline constexpr uint64_t kVisionMaxDecodedBytes     = 24ULL * 1024ULL * 1024ULL; // 24 MiB raw encoded image bytes
 inline constexpr int32_t  kVisionMaxImageDim         = 8192;
 inline constexpr uint64_t kVisionMaxPixels           = 8192ULL * 8192ULL;         // 67,108,864 pixels max
+inline constexpr int64_t  kVisionMaxBatchPatches     = 262144;                    // total patches cap per batch
+inline constexpr uint64_t kVisionMaxBatchPatchBytes  = 256ULL * 1024ULL * 1024ULL; // 256 MiB BF16 batch buffer cap
 
 // ============================================================================
 // Pure C++20 IEEE-754 Float <-> BF16 / FP16 Helpers (Zero CUDA Headers)
@@ -389,6 +391,24 @@ inline bool decode_pnm_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
     const bool is_bin   = (fmt == '5' || fmt == '6');
     const size_t npix   = static_cast<size_t>(w) * static_cast<size_t>(h);
     const int comps     = is_color ? 3 : 1;
+    const size_t rem    = len - pos;
+
+    if (is_bin) {
+        const size_t bps  = (maxval > 255) ? 2 : 1;
+        const size_t need = npix * static_cast<size_t>(comps) * bps;
+        if (rem < need) {
+            err_out = "Truncated binary PNM pixel data";
+            return false;
+        }
+    } else {
+        // Each ASCII sample requires >= 1 digit and consecutive samples require >= 1 separator byte.
+        const size_t n_samples = npix * static_cast<size_t>(comps);
+        const size_t min_ascii_bytes = (n_samples > 0) ? (2 * n_samples - 1) : 0;
+        if (rem < min_ascii_bytes) {
+            err_out = "Truncated ASCII PNM pixel data";
+            return false;
+        }
+    }
 
     out.width  = static_cast<int32_t>(w);
     out.height = static_cast<int32_t>(h);
@@ -403,12 +423,6 @@ inline bool decode_pnm_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
 
     if (is_bin) {
         const size_t bps = (maxval > 255) ? 2 : 1;
-        const size_t need = npix * static_cast<size_t>(comps) * bps;
-        if (pos + need > len) {
-            err_out = "Truncated binary PNM pixel data";
-            out.rgb.clear();
-            return false;
-        }
         for (size_t i = 0; i < npix; ++i) {
             if (is_color) {
                 for (int c = 0; c < 3; ++c) {
@@ -436,6 +450,8 @@ inline bool decode_pnm_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
                     int64_t v = 0;
                     if (!read_uint(v)) {
                         err_out = "Truncated ASCII PPM pixel data";
+                        out.width = 0;
+                        out.height = 0;
                         out.rgb.clear();
                         return false;
                     }
@@ -445,6 +461,8 @@ inline bool decode_pnm_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
                 int64_t v = 0;
                 if (!read_uint(v)) {
                     err_out = "Truncated ASCII PGM pixel data";
+                    out.width = 0;
+                    out.height = 0;
                     out.rgb.clear();
                     return false;
                 }
@@ -461,14 +479,20 @@ inline bool decode_pnm_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
 // ============================================================================
 // Pure-C++20 BMP Decoder (8/24/32-bit, BI_RGB & BI_BITFIELDS)
 // ============================================================================
-inline bool decode_bmp_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out, std::string& err_out) {
+inline bool decode_bmp_rgb(
+    const uint8_t* data, size_t len,
+    DecodedImageRGB& out,
+    bool& unsupported_variant,
+    std::string& err_out)
+{
+    unsupported_variant = false;
     if (len < 54 || data[0] != 'B' || data[1] != 'M') {
         err_out = "Not a valid BMP file";
         return false;
     }
     const uint32_t pix_off  = read_le32(data + 10);
     const uint32_t dib_size = read_le32(data + 14);
-    if (dib_size < 40 || static_cast<size_t>(14) + dib_size > len || pix_off > len) {
+    if (dib_size < 40 || static_cast<size_t>(dib_size) > len - 14 || static_cast<size_t>(pix_off) > len) {
         err_out = "Invalid BMP DIB header or pixel offset";
         return false;
     }
@@ -488,17 +512,19 @@ inline bool decode_bmp_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
         return false;
     }
     if (bpp != 8 && bpp != 24 && bpp != 32) {
+        unsupported_variant = true;
         err_out = "Unsupported BMP bit depth (supported: 8, 24, 32)";
         return false;
     }
     if (compression != 0 && !(compression == 3 && bpp == 32)) {
+        unsupported_variant = true;
         err_out = "Unsupported BMP compression";
         return false;
     }
 
     const uint64_t row_bytes = ((static_cast<uint64_t>(w) * bpp + 31ULL) / 32ULL) * 4ULL;
-    const uint64_t total_need = static_cast<uint64_t>(pix_off) + row_bytes * static_cast<uint64_t>(h);
-    if (total_need > len) {
+    const uint64_t img_bytes = row_bytes * static_cast<uint64_t>(h);
+    if (img_bytes > static_cast<uint64_t>(len - static_cast<size_t>(pix_off))) {
         err_out = "Truncated BMP pixel data";
         return false;
     }
@@ -506,9 +532,9 @@ inline bool decode_bmp_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
     // Optional 8-bit palette
     std::array<uint8_t, 256 * 3> pal{};
     if (bpp == 8) {
-        const size_t pal_off = 14 + dib_size;
+        const size_t pal_off = 14 + static_cast<size_t>(dib_size);
         const uint32_t n_pal = (clr_used > 0 && clr_used <= 256) ? clr_used : 256;
-        if (pal_off + static_cast<size_t>(n_pal) * 4 > len) {
+        if (pal_off > len || static_cast<size_t>(n_pal) * 4 > len - pal_off) {
             err_out = "Truncated BMP palette";
             return false;
         }
@@ -523,21 +549,23 @@ inline bool decode_bmp_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
     uint32_t r_mask = 0x00FF0000u, g_mask = 0x0000FF00u, b_mask = 0x000000FFu;
     int r_shift = 16, g_shift = 8, b_shift = 0;
     if (compression == 3 && bpp == 32) {
-        const size_t mask_off = (dib_size >= 52) ? 54 : (14 + dib_size);
-        if (mask_off + 12 <= len) {
-            r_mask = read_le32(data + mask_off + 0);
-            g_mask = read_le32(data + mask_off + 4);
-            b_mask = read_le32(data + mask_off + 8);
-            auto mask_shift = [](uint32_t m) -> int {
-                if (m == 0) return 0;
-                int s = 0;
-                while (((m >> s) & 1u) == 0u && s < 31) ++s;
-                return s;
-            };
-            r_shift = mask_shift(r_mask);
-            g_shift = mask_shift(g_mask);
-            b_shift = mask_shift(b_mask);
+        const size_t mask_off = (dib_size >= 52) ? 54 : (14 + static_cast<size_t>(dib_size));
+        if (mask_off > len || 12 > len - mask_off) {
+            err_out = "Truncated BMP BI_BITFIELDS mask table";
+            return false;
         }
+        r_mask = read_le32(data + mask_off + 0);
+        g_mask = read_le32(data + mask_off + 4);
+        b_mask = read_le32(data + mask_off + 8);
+        auto mask_shift = [](uint32_t m) -> int {
+            if (m == 0) return 0;
+            int s = 0;
+            while (((m >> s) & 1u) == 0u && s < 31) ++s;
+            return s;
+        };
+        r_shift = mask_shift(r_mask);
+        g_shift = mask_shift(g_mask);
+        b_shift = mask_shift(b_mask);
     }
 
     out.width  = static_cast<int32_t>(w);
@@ -617,7 +645,7 @@ struct InflateBitReader {
             bit_cnt -= 8;
             --n;
         }
-        if (byte_pos + n > len) return false;
+        if (n > len - byte_pos) return false;
         if (n > 0) {
             std::memcpy(dst, data + byte_pos, n);
             byte_pos += n;
@@ -708,7 +736,7 @@ inline bool zlib_inflate_exact(
     }
 
     InflateBitReader br{zdata + hdr_len, zlen - hdr_len - 4, 0, 0, 0};
-    out.reserve(max_out_bytes);
+    out.reserve(std::min<size_t>(max_out_bytes, std::max<size_t>(zlen * 4, 4096)));
 
     static constexpr uint16_t kLenBase[29] = {
         3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,
@@ -749,7 +777,7 @@ inline bool zlib_inflate_exact(
                 err_out = "Corrupt stored DEFLATE block length";
                 return false;
             }
-            if (out.size() + blen > max_out_bytes) {
+            if (static_cast<size_t>(blen) > max_out_bytes - out.size()) {
                 err_out = "PNG inflate output exceeds expected image byte size (decompression bomb guard)";
                 return false;
             }
@@ -884,7 +912,7 @@ inline bool zlib_inflate_exact(
                         err_out = "Invalid DEFLATE back-reference distance";
                         return false;
                     }
-                    if (out.size() + match_len > max_out_bytes) {
+                    if (match_len > max_out_bytes - out.size()) {
                         err_out = "PNG inflate match exceeds expected image byte size (decompression bomb guard)";
                         return false;
                     }
@@ -899,6 +927,23 @@ inline bool zlib_inflate_exact(
             return false;
         }
     } while (bfinal == 0);
+
+    // Verify RFC 1950 Adler-32 trailer (big-endian 4 bytes at end of zlib stream)
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    for (uint8_t b : out) {
+        s1 += b;
+        if (s1 >= 65521u) s1 -= 65521u;
+        s2 += s1;
+        if (s2 >= 65521u) s2 -= 65521u;
+    }
+    const uint32_t got_adler = (s2 << 16) | s1;
+    const uint32_t exp_adler = read_be32(zdata + zlen - 4);
+    if (got_adler != exp_adler) {
+        err_out = "PNG zlib Adler-32 checksum mismatch";
+        out.clear();
+        return false;
+    }
 
     return true;
 }
@@ -935,11 +980,11 @@ inline bool decode_png_rgb_pure(
     std::vector<uint8_t> palette;
     std::vector<uint8_t> idat;
 
-    while (pos + 12 <= len) {
+    while (len - pos >= 12) {
         const uint32_t clen = read_be32(data + pos);
         const uint8_t* ctype = data + pos + 4;
         const size_t cdata_off = pos + 8;
-        if (cdata_off + static_cast<size_t>(clen) + 4 > len) {
+        if (static_cast<size_t>(clen) > len - cdata_off || 4 > len - cdata_off - static_cast<size_t>(clen)) {
             err_out = "Truncated PNG chunk";
             return false;
         }
@@ -982,7 +1027,7 @@ inline bool decode_png_rgb_pure(
             palette.assign(cdata, cdata + clen);
         } else if (std::memcmp(ctype, "IDAT", 4) == 0) {
             if (!got_ihdr) { err_out = "PNG IDAT before IHDR"; return false; }
-            if (idat.size() + clen > kVisionMaxDecodedBytes) {
+            if (static_cast<size_t>(clen) > static_cast<size_t>(kVisionMaxDecodedBytes) - idat.size()) {
                 err_out = "PNG IDAT stream exceeds max decoded cap";
                 return false;
             }
@@ -1050,6 +1095,8 @@ inline bool decode_png_rgb_pure(
                 case 4: recon = static_cast<uint8_t>(scan[x] + png_paeth_predictor(left, up, upleft)); break;
                 default:
                     err_out = "Invalid PNG scanline filter type " + std::to_string(ftype);
+                    out.width = 0;
+                    out.height = 0;
                     out.rgb.clear();
                     return false;
             }
@@ -1085,6 +1132,8 @@ inline bool decode_png_rgb_pure(
                 const size_t idx = cur_row[x];
                 if (idx >= n_entries) {
                     err_out = "PNG palette index out of range";
+                    out.width = 0;
+                    out.height = 0;
                     out.rgb.clear();
                     return false;
                 }
@@ -1178,6 +1227,22 @@ inline bool decode_wic_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
         return false;
     }
 
+    GUID container_fmt{};
+    hr = decoder->GetContainerFormat(&container_fmt);
+    if (FAILED(hr)) {
+        err_out = "WIC GetContainerFormat failed";
+        return false;
+    }
+    const bool fmt_allowed =
+        ::IsEqualGUID(container_fmt, GUID_ContainerFormatPng) ||
+        ::IsEqualGUID(container_fmt, GUID_ContainerFormatJpeg) ||
+        ::IsEqualGUID(container_fmt, GUID_ContainerFormatWebp) ||
+        ::IsEqualGUID(container_fmt, GUID_ContainerFormatBmp);
+    if (!fmt_allowed) {
+        err_out = "WIC container format not in allowlist (allowed: PNG, JPEG, WebP, BMP)";
+        return false;
+    }
+
     ComPtrGuard<IWICBitmapFrameDecode> frame;
     hr = decoder->GetFrame(0, frame.put());
     if (FAILED(hr) || !frame) {
@@ -1223,12 +1288,52 @@ inline bool decode_wic_rgb(const uint8_t* data, size_t len, DecodedImageRGB& out
     hr = converter->CopyPixels(nullptr, stride, static_cast<UINT>(total_bytes), out.rgb.data());
     if (FAILED(hr)) {
         err_out = "WIC CopyPixels failed";
+        out.width = 0;
+        out.height = 0;
         out.rgb.clear();
         return false;
     }
     return true;
 }
 #endif // _WIN32
+
+inline std::string normalize_image_media_type(std::string_view raw) {
+    size_t start = 0;
+    while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) {
+        ++start;
+    }
+    size_t end = raw.find(';', start);
+    if (end == std::string_view::npos) end = raw.size();
+    while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) {
+        --end;
+    }
+    std::string lo;
+    lo.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        const char c = raw[i];
+        lo.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    if (lo == "image/png") return "image/png";
+    if (lo == "image/jpeg" || lo == "image/jpg") return "image/jpeg";
+    if (lo == "image/webp") return "image/webp";
+    if (lo == "image/bmp" || lo == "image/x-ms-bmp" || lo == "image/x-bmp") return "image/bmp";
+    if (lo == "image/ppm" || lo == "image/pgm" || lo == "image/pnm" ||
+        lo == "image/x-portable-pixmap" || lo == "image/x-portable-graymap" || lo == "image/x-portable-anymap") {
+        return "image/ppm";
+    }
+    return {};
+}
+
+inline std::string sniff_image_media_type(const uint8_t* data, size_t len) {
+    if (!data || len < 2) return {};
+    static constexpr uint8_t kPngSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (len >= 8 && std::memcmp(data, kPngSig, 8) == 0) return "image/png";
+    if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) return "image/jpeg";
+    if (len >= 12 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WEBP", 4) == 0) return "image/webp";
+    if (data[0] == 'B' && data[1] == 'M') return "image/bmp";
+    if (data[0] == 'P' && (data[1] == '2' || data[1] == '3' || data[1] == '5' || data[1] == '6')) return "image/ppm";
+    return {};
+}
 
 } // namespace vision_detail
 
@@ -1254,23 +1359,35 @@ inline bool decode_image_bytes_rgb(
         return false;
     }
 
+    auto fail_clear = [&]() -> bool {
+        out.width = 0;
+        out.height = 0;
+        out.rgb.clear();
+        return false;
+    };
+
     // 1. Pure-C++ PPM/PGM
     if (data[0] == 'P' && (data[1] == '2' || data[1] == '3' || data[1] == '5' || data[1] == '6')) {
-        return vision_detail::decode_pnm_rgb(data, len, out, err_out);
+        if (vision_detail::decode_pnm_rgb(data, len, out, err_out)) return true;
+        return fail_clear();
     }
 
     // 2. Pure-C++ BMP
     if (data[0] == 'B' && data[1] == 'M') {
-        if (vision_detail::decode_bmp_rgb(data, len, out, err_out)) return true;
+        bool unsupported_variant = false;
+        if (vision_detail::decode_bmp_rgb(data, len, out, unsupported_variant, err_out)) return true;
 #ifdef _WIN32
-        // If BMP uses an exotic RLE/bitfield encoding, fall through to WIC
-        std::string wic_err;
-        if (vision_detail::decode_wic_rgb(data, len, out, wic_err)) {
-            err_out.clear();
-            return true;
+        // Only fall through to WIC for unsupported BMP variants (e.g. RLE), NEVER on dimension bombs or corrupt headers!
+        if (unsupported_variant) {
+            std::string wic_err;
+            if (vision_detail::decode_wic_rgb(data, len, out, wic_err)) {
+                err_out.clear();
+                return true;
+            }
+            err_out = wic_err;
         }
 #endif
-        return false;
+        return fail_clear();
     }
 
     // 3. Pure-C++ PNG (8-bit non-interlaced Gray/RGB/Palette/GrayA/RGBA, all 5 filters)
@@ -1290,15 +1407,16 @@ inline bool decode_image_bytes_rgb(
             err_out = wic_err;
         }
 #endif
-        return false;
+        return fail_clear();
     }
 
-    // 4. JPEG / WebP / GIF / TIFF via Windows WIC on _WIN32
+    // 4. JPEG / WebP via Windows WIC on _WIN32 (strictly allowlisted container formats)
 #ifdef _WIN32
-    return vision_detail::decode_wic_rgb(data, len, out, err_out);
+    if (vision_detail::decode_wic_rgb(data, len, out, err_out)) return true;
+    return fail_clear();
 #else
     err_out = "Unsupported image format on non-Windows host (supported pure-C++: PNG, BMP, PPM/PGM)";
-    return false;
+    return fail_clear();
 #endif
 }
 
@@ -1307,9 +1425,25 @@ inline bool decode_image_base64_rgb(
     DecodedImageRGB& out,
     std::string& err_out)
 {
+    out.width = 0;
+    out.height = 0;
+    out.rgb.clear();
     std::vector<uint8_t> raw_bytes;
     if (!base64_decode_strict(img.data_base64, raw_bytes, err_out)) {
         return false;
+    }
+    if (!img.media_type.empty()) {
+        const std::string declared = vision_detail::normalize_image_media_type(img.media_type);
+        if (declared.empty()) {
+            err_out = "Unsupported declared media_type: '" + img.media_type + "'";
+            return false;
+        }
+        const std::string sniffed = vision_detail::sniff_image_media_type(raw_bytes.data(), raw_bytes.size());
+        if (sniffed.empty() || sniffed != declared) {
+            err_out = "Declared media_type '" + img.media_type + "' does not match image magic bytes ('" +
+                      (sniffed.empty() ? "unknown" : sniffed) + "')";
+            return false;
+        }
     }
     return decode_image_bytes_rgb(raw_bytes.data(), raw_bytes.size(), out, err_out);
 }
@@ -1344,8 +1478,14 @@ inline bool compute_smart_resize_dims(
         return false;
     }
 
+    if (cfg.max_image_size > kVisionMaxImageDim) {
+        err_out = "max_image_size exceeds limit " + std::to_string(kVisionMaxImageDim);
+        return false;
+    }
+
     if (cfg.arch == VisionArch::MUSE_VISION) {
         const int32_t sz = (cfg.image_size > 0) ? cfg.image_size : 384;
+        if (!vision_detail::validate_image_dims(sz, sz, err_out)) return false;
         if ((sz % cfg.patch_size) != 0) {
             err_out = "MUSE_VISION image_size must be divisible by patch_size";
             return false;
@@ -1361,6 +1501,10 @@ inline bool compute_smart_resize_dims(
         const int32_t max_edge = (cfg.max_image_size > 0)
             ? cfg.max_image_size
             : ((cfg.image_size > 0) ? cfg.image_size : 1024);
+        if (max_edge > kVisionMaxImageDim) {
+            err_out = "PIXTRAL max_image_size exceeds limit " + std::to_string(kVisionMaxImageDim);
+            return false;
+        }
         double ratio = std::max(static_cast<double>(src_h) / max_edge,
                                 static_cast<double>(src_w) / max_edge);
         int32_t h = src_h;
@@ -1373,6 +1517,7 @@ inline bool compute_smart_resize_dims(
         const int32_t max_aligned = std::max<int32_t>(p, (max_edge / p) * p);
         h = std::clamp<int32_t>(static_cast<int32_t>(std::lround(static_cast<double>(h) / p)) * p, p, max_aligned);
         w = std::clamp<int32_t>(static_cast<int32_t>(std::lround(static_cast<double>(w) / p)) * p, p, max_aligned);
+        if (!vision_detail::validate_image_dims(w, h, err_out)) return false;
         out_h = h;
         out_w = w;
         return true;
@@ -1618,23 +1763,61 @@ inline bool preprocess_image_inputs_batch(
     out.grid_thw.reserve(images.size() * 3);
     out.tokens_per_image.reserve(images.size());
 
+    int64_t  total_patches_64  = 0;
+    int64_t  total_vis_64      = 0;
+    uint64_t total_patch_bytes = 0;
+
     for (size_t i = 0; i < images.size(); ++i) {
         DecodedImageRGB decoded;
         std::string sub_err;
         if (!decode_image_base64_rgb(images[i], decoded, sub_err)) {
+            out = PreprocessedBatch{};
             err_out = "Image[" + std::to_string(i) + "] decode failed: " + sub_err;
             return false;
         }
         PreprocessedImage prep;
         if (!preprocess_decoded_rgb(decoded, cfg, prep, sub_err)) {
+            out = PreprocessedBatch{};
             err_out = "Image[" + std::to_string(i) + "] preprocess failed: " + sub_err;
             return false;
         }
-        if (i == 0) out.patch_dim = prep.patch_dim;
+        if (prep.num_patches <= 0 || prep.num_vis_tokens <= 0 || prep.patch_dim <= 0) {
+            out = PreprocessedBatch{};
+            err_out = "Image[" + std::to_string(i) + "] produced invalid patch dimensions";
+            return false;
+        }
+        if (i == 0) {
+            out.patch_dim = prep.patch_dim;
+        } else if (prep.patch_dim != out.patch_dim) {
+            out = PreprocessedBatch{};
+            err_out = "Image[" + std::to_string(i) + "] patch_dim mismatch across batch";
+            return false;
+        }
+        if (static_cast<int64_t>(prep.num_patches) > kVisionMaxBatchPatches - total_patches_64) {
+            out = PreprocessedBatch{};
+            err_out = "Batch total patches exceeds limit (" + std::to_string(kVisionMaxBatchPatches) + ")";
+            return false;
+        }
+        const uint64_t img_patch_bytes = static_cast<uint64_t>(prep.patches_bf16.size()) * sizeof(uint16_t);
+        if (img_patch_bytes > kVisionMaxBatchPatchBytes - total_patch_bytes) {
+            out = PreprocessedBatch{};
+            err_out = "Batch BF16 patch buffer exceeds limit (" + std::to_string(kVisionMaxBatchPatchBytes) + " bytes)";
+            return false;
+        }
+        if (static_cast<int64_t>(prep.num_vis_tokens) >
+            static_cast<int64_t>((std::numeric_limits<int32_t>::max)()) - total_vis_64) {
+            out = PreprocessedBatch{};
+            err_out = "Batch total visual token count overflow";
+            return false;
+        }
+        total_patches_64  += static_cast<int64_t>(prep.num_patches);
+        total_vis_64      += static_cast<int64_t>(prep.num_vis_tokens);
+        total_patch_bytes += img_patch_bytes;
+
         out.patches_bf16.insert(out.patches_bf16.end(), prep.patches_bf16.begin(), prep.patches_bf16.end());
         out.pos_hw.insert(out.pos_hw.end(), prep.pos_hw.begin(), prep.pos_hw.end());
-        out.total_patches    += prep.num_patches;
-        out.total_vis_tokens += prep.num_vis_tokens;
+        out.total_patches    = static_cast<int32_t>(total_patches_64);
+        out.total_vis_tokens = static_cast<int32_t>(total_vis_64);
         out.cu_seqlens.push_back(out.total_patches);
         out.grid_thw.push_back(prep.grid_t);
         out.grid_thw.push_back(prep.grid_h);

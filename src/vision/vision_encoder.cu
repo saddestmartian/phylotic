@@ -145,6 +145,35 @@ public:
         return reader_.read_tensor(name, verify);
     }
 
+    bool verify_checksums(std::string& err_out) const {
+        err_out.clear();
+        if (!has_vision_) {
+            err_out = "Container does not contain a vision section";
+            return false;
+        }
+        for (const auto& e : reader_.entries()) {
+            const size_t nlen = ::strnlen(e.name, sizeof(e.name));
+            std::string name(e.name, nlen);
+            if (name.rfind("vision.", 0) != 0) continue;
+            if (e.fnv1a_64 == 0 && e.nbytes > 0) {
+                err_out = "Vision tensor '" + name + "' is missing FNV-1a-64 checksum (fnv1a_64 == 0)";
+                return false;
+            }
+            if (e.nbytes == 0) continue;
+            try {
+                auto buf = reader_.read_tensor(name, true);
+                if (fnv1a_64(buf.data(), buf.size()) != e.fnv1a_64) {
+                    err_out = "FNV-1a-64 checksum mismatch for vision tensor '" + name + "'";
+                    return false;
+                }
+            } catch (const std::exception& ex) {
+                err_out = ex.what();
+                return false;
+            }
+        }
+        return true;
+    }
+
 private:
     static int32_t get_i32(const JsonVal* obj, const char* k, int32_t def_v) {
         if (!obj) return def_v;
@@ -249,8 +278,16 @@ struct DevBuf {
         }
     }
 
-    bool ensure(size_t need_bytes, std::string& err_out) {
+    bool ensure(size_t need_bytes, std::string& err_out, cudaEvent_t sync_ev = nullptr) {
         if (need_bytes <= bytes && ptr != nullptr) return true;
+        if (ptr != nullptr && sync_ev != nullptr) {
+            const cudaError_t sync_st = cudaEventSynchronize(sync_ev);
+            if (sync_st != cudaSuccess) {
+                err_out = std::string("cudaEventSynchronize failed before buffer realloc: ") +
+                          cudaGetErrorString(sync_st);
+                return false;
+            }
+        }
         reset();
         if (need_bytes == 0) return true;
         const cudaError_t st = cudaMalloc(&ptr, need_bytes);
@@ -459,7 +496,15 @@ inline void dispatch_linear(
 class CudaVisionEncoder final : public IVisionEncoder {
 public:
     CudaVisionEncoder() = default;
-    ~CudaVisionEncoder() override = default;
+    ~CudaVisionEncoder() override {
+        if (done_ev_ != nullptr) {
+            if (done_ev_recorded_) {
+                cudaEventSynchronize(done_ev_);
+            }
+            cudaEventDestroy(done_ev_);
+            done_ev_ = nullptr;
+        }
+    }
 
     bool init_from_jane(
         const std::string& vision_jane_path,
@@ -468,6 +513,14 @@ public:
     {
         err_out.clear();
         try {
+            if (done_ev_ == nullptr) {
+                const cudaError_t ev_st = cudaEventCreateWithFlags(&done_ev_, cudaEventDisableTiming);
+                if (ev_st != cudaSuccess) {
+                    err_out = std::string("cudaEventCreateWithFlags failed: ") + cudaGetErrorString(ev_st);
+                    return false;
+                }
+            }
+
             VisionSectionReader vr(vision_jane_path);
             if (!vr.has_vision()) {
                 err_out = "No vision section found in: " + vision_jane_path;
@@ -478,6 +531,7 @@ public:
                 ? expected_text_hidden_size
                 : vr.config().text_hidden_size;
             if (!vr.validate_against_text_hidden(check_hidden, err_out)) return false;
+            if (!vr.verify_checksums(err_out)) return false;
 
             cfg_ = vr.config();
             const int32_t H_v = cfg_.hidden_size;
@@ -678,21 +732,32 @@ public:
                                               batch.cu_seqlens[static_cast<size_t>(i)]);
         }
 
+        cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+        if (done_ev_ != nullptr && done_ev_recorded_) {
+            const cudaError_t wait_st = cudaStreamWaitEvent(stream, done_ev_, 0);
+            if (wait_st != cudaSuccess) {
+                err_out = std::string("cudaStreamWaitEvent failed: ") + cudaGetErrorString(wait_st);
+                return false;
+            }
+        }
+
         // Lazy grow-only scratch VRAM allocations (0 B idle before first multimodal request!)
+        // Synchronize `done_ev_` BEFORE any `DevBuf::ensure()` `cudaFree` realloc!
+        const cudaEvent_t sync_ev = done_ev_recorded_ ? done_ev_ : nullptr;
         const size_t mlp_buf_cols = cfg_.use_swiglu ? static_cast<size_t>(2 * mlp_inter_) : static_cast<size_t>(mlp_inter_);
-        if (!d_patches_.ensure(static_cast<size_t>(N_tok) * P_dim * sizeof(__nv_bfloat16), err_out) ||
-            !d_pos_hw_.ensure(static_cast<size_t>(N_tok) * 2 * sizeof(int32_t), err_out) ||
-            !d_cu_seqlens_.ensure(static_cast<size_t>(N_img + 1) * sizeof(int32_t), err_out) ||
-            !d_grid_thw_.ensure(static_cast<size_t>(N_img) * 3 * sizeof(int32_t), err_out) ||
-            !d_x_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out) ||
-            !d_norm_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out) ||
-            !d_qkv_.ensure(static_cast<size_t>(N_tok) * 3 * H_v * sizeof(__nv_bfloat16), err_out) ||
-            !d_attn_out_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out) ||
-            !d_mlp_mid_.ensure(static_cast<size_t>(N_tok) * mlp_buf_cols * sizeof(__nv_bfloat16), err_out) ||
-            !d_mlp_act_.ensure(static_cast<size_t>(N_tok) * mlp_inter_ * sizeof(__nv_bfloat16), err_out) ||
-            !d_proj_tmp_.ensure(static_cast<size_t>(N_vis) * std::max(H_v, M_in) * sizeof(__nv_bfloat16), err_out) ||
-            !d_proj_mid_.ensure(static_cast<size_t>(N_vis) * P_mid * sizeof(__nv_bfloat16), err_out) ||
-            !d_out_embeds_.ensure(static_cast<size_t>(N_vis) * H_text * sizeof(__nv_bfloat16), err_out)) {
+        if (!d_patches_.ensure(static_cast<size_t>(N_tok) * P_dim * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_pos_hw_.ensure(static_cast<size_t>(N_tok) * 2 * sizeof(int32_t), err_out, sync_ev) ||
+            !d_cu_seqlens_.ensure(static_cast<size_t>(N_img + 1) * sizeof(int32_t), err_out, sync_ev) ||
+            !d_grid_thw_.ensure(static_cast<size_t>(N_img) * 3 * sizeof(int32_t), err_out, sync_ev) ||
+            !d_x_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_norm_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_qkv_.ensure(static_cast<size_t>(N_tok) * 3 * H_v * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_attn_out_.ensure(static_cast<size_t>(N_tok) * H_v * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_mlp_mid_.ensure(static_cast<size_t>(N_tok) * mlp_buf_cols * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_mlp_act_.ensure(static_cast<size_t>(N_tok) * mlp_inter_ * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_proj_tmp_.ensure(static_cast<size_t>(N_vis) * std::max(H_v, M_in) * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_proj_mid_.ensure(static_cast<size_t>(N_vis) * P_mid * sizeof(__nv_bfloat16), err_out, sync_ev) ||
+            !d_out_embeds_.ensure(static_cast<size_t>(N_vis) * H_text * sizeof(__nv_bfloat16), err_out, sync_ev)) {
             return false;
         }
 
@@ -702,7 +767,6 @@ public:
         h_cu_seqlens_ = std::move(batch.cu_seqlens);
         h_grid_thw_   = std::move(batch.grid_thw);
 
-        cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
         auto h2d = [&](void* dst, const void* src, size_t nbytes) -> bool {
             if (nbytes == 0) return true;
             const cudaError_t st = cudaMemcpyAsync(dst, src, nbytes, cudaMemcpyHostToDevice, stream);
@@ -732,7 +796,7 @@ public:
 
         auto run_norm = [&](const __nv_bfloat16* in_p, const DevVecF32& w, const DevVecF32& b,
                             __nv_bfloat16* out_p, int32_t rows, int32_t dim) {
-            if (cfg_.use_rms_norm && !b.valid()) {
+            if (cfg_.use_rms_norm) {
                 kernels::vit_rmsnorm_bf16_kernel<<<rows, 256, 0, stream>>>(
                     in_p, w.ptr(), out_p, rows, dim, cfg_.layer_norm_eps);
             } else {
@@ -854,6 +918,14 @@ public:
             err_out = std::string("CUDA error during ViT forward: ") + cudaGetErrorString(launch_err);
             return false;
         }
+        if (done_ev_ != nullptr) {
+            const cudaError_t rec_err = cudaEventRecord(done_ev_, stream);
+            if (rec_err != cudaSuccess) {
+                err_out = std::string("cudaEventRecord failed: ") + cudaGetErrorString(rec_err);
+                return false;
+            }
+            done_ev_recorded_ = true;
+        }
 
         out.d_embeds         = out_buf;
         out.total_vis_tokens = N_vis;
@@ -865,6 +937,8 @@ public:
 
 private:
     std::mutex mu_;
+    cudaEvent_t done_ev_          = nullptr;
+    bool        done_ev_recorded_ = false;
     VisionSectionConfig   cfg_{};
     ImagePreprocessConfig prep_cfg_{};
     int32_t pos_grid_src_ = 0;

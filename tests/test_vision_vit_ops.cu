@@ -327,6 +327,85 @@ static void test_image_preprocessor() {
         CHECK_TRUE(!decode_image_bytes_rgb(bomb_png.data(), bomb_png.size(), dec, err),
                    "9000x9000 PNG bomb must be rejected");
 
+        // 1d-2. PNG bad Adler-32 trailer rejected & out.width/height reset to 0
+        {
+            auto bad_adl = encode_png_rgb_all_filters(rgb.data(), 8, 8);
+            // IEND chunk is 12 bytes at end; IDAT CRC is 4 bytes before IEND; Adler-32 is 4 bytes before IDAT CRC
+            bad_adl[bad_adl.size() - 12 - 4 - 1] ^= 0xFF;
+            DecodedImageRGB d_adl;
+            d_adl.width = 99;
+            d_adl.height = 99;
+            CHECK_TRUE(!decode_image_bytes_rgb(bad_adl.data(), bad_adl.size(), d_adl, err),
+                       "PNG with corrupt Adler-32 must be rejected");
+            CHECK_TRUE(d_adl.width == 0 && d_adl.height == 0 && d_adl.rgb.empty(),
+                       "Failed decode must reset out.width/height to 0");
+        }
+
+        // 1d-3. PNG header-claim bomb (8192x8192 with tiny truncated zlib) rejected without 256 MiB OOM
+        {
+            auto tiny_png = encode_png_rgb_all_filters(rgb.data(), 4, 4);
+            const uint32_t dim8k = 8192;
+            tiny_png[16] = (dim8k >> 24) & 0xFF; tiny_png[17] = (dim8k >> 16) & 0xFF;
+            tiny_png[18] = (dim8k >> 8) & 0xFF;  tiny_png[19] = dim8k & 0xFF;
+            tiny_png[20] = (dim8k >> 24) & 0xFF; tiny_png[21] = (dim8k >> 16) & 0xFF;
+            tiny_png[22] = (dim8k >> 8) & 0xFF;  tiny_png[23] = dim8k & 0xFF;
+            DecodedImageRGB d_bomb;
+            CHECK_TRUE(!decode_image_bytes_rgb(tiny_png.data(), tiny_png.size(), d_bomb, err),
+                       "8192x8192 PNG with tiny zlib must be rejected cleanly");
+            CHECK_TRUE(d_bomb.width == 0 && d_bomb.height == 0 && d_bomb.rgb.empty(),
+                       "8192x8192 PNG bomb must not leave dims set");
+        }
+
+        // 1d-4. PNM P6 & P3 truncation bomb (8192x8192 with tiny payload) rejected BEFORE resize
+        {
+            const std::string p6_bomb = "P6\n8192 8192\n255\nABC";
+            DecodedImageRGB d_p6;
+            CHECK_TRUE(!decode_image_bytes_rgb(reinterpret_cast<const uint8_t*>(p6_bomb.data()), p6_bomb.size(), d_p6, err),
+                       "8192x8192 truncated P6 bomb must be rejected before allocation");
+            CHECK_TRUE(d_p6.width == 0 && d_p6.height == 0, "P6 bomb must reset dims");
+
+            const std::string p3_bomb = "P3\n8192 8192\n255\n0 0 0\n";
+            DecodedImageRGB d_p3;
+            CHECK_TRUE(!decode_image_bytes_rgb(reinterpret_cast<const uint8_t*>(p3_bomb.data()), p3_bomb.size(), d_p3, err),
+                       "8192x8192 truncated P3 bomb must be rejected before allocation");
+            CHECK_TRUE(d_p3.width == 0 && d_p3.height == 0, "P3 bomb must reset dims");
+        }
+
+        // 1d-5. Declared media_type vs sniffed magic mismatch rejected
+        {
+            auto png_ok = encode_png_rgb_all_filters(rgb.data(), 8, 8);
+            ImageInput mismatch_inp;
+            mismatch_inp.media_type  = "image/jpeg";
+            mismatch_inp.data_base64 = base64_encode(png_ok.data(), png_ok.size());
+            DecodedImageRGB d_mm;
+            CHECK_TRUE(!decode_image_base64_rgb(mismatch_inp, d_mm, err),
+                       "PNG bytes declared as image/jpeg must be rejected");
+
+            ImageInput match_inp;
+            match_inp.media_type  = "image/png";
+            match_inp.data_base64 = base64_encode(png_ok.data(), png_ok.size());
+            CHECK_TRUE(decode_image_base64_rgb(match_inp, d_mm, err),
+                       "PNG bytes declared as image/png must succeed: " + err);
+        }
+
+        // 1d-6. Truncated BMP BI_BITFIELDS mask table rejected
+        {
+            std::vector<uint8_t> bf_bmp(54 + 4, 0);
+            bf_bmp[0] = 'B'; bf_bmp[1] = 'M';
+            uint32_t pix_off = 54, dib_sz = 40, w1 = 1, h1 = 1, comp = 3;
+            uint16_t planes = 1, bpp = 32;
+            std::memcpy(bf_bmp.data() + 10, &pix_off, 4);
+            std::memcpy(bf_bmp.data() + 14, &dib_sz, 4);
+            std::memcpy(bf_bmp.data() + 18, &w1, 4);
+            std::memcpy(bf_bmp.data() + 22, &h1, 4);
+            std::memcpy(bf_bmp.data() + 26, &planes, 2);
+            std::memcpy(bf_bmp.data() + 28, &bpp, 2);
+            std::memcpy(bf_bmp.data() + 30, &comp, 4);
+            DecodedImageRGB d_bf;
+            CHECK_TRUE(!decode_image_bytes_rgb(bf_bmp.data(), bf_bmp.size(), d_bf, err),
+                       "BMP with truncated BI_BITFIELDS mask table must be rejected");
+        }
+
         // > 16 images/request rejected
         std::vector<ImageInput> too_many(17);
         ImagePreprocessConfig cfg;
@@ -360,6 +439,14 @@ static void test_image_preprocessor() {
         mcfg.image_size = 384 - 6; // 378 = 27 * 14
         CHECK_TRUE(compute_smart_resize_dims(100, 200, mcfg, oh, ow, err), "Muse smart_resize failed");
         CHECK_TRUE(oh == 378 && ow == 378, "Muse must resize to fixed image_size");
+
+        // image_size / max_image_size > 8192 rejected
+        mcfg.image_size = 14 * 600; // 8400 > 8192
+        CHECK_TRUE(!compute_smart_resize_dims(100, 100, mcfg, oh, ow, err),
+                   "Muse image_size > 8192 must be rejected");
+        pcfg.max_image_size = 16384;
+        CHECK_TRUE(!compute_smart_resize_dims(100, 100, pcfg, oh, ow, err),
+                   "Pixtral max_image_size > 8192 must be rejected");
     }
     std::cout << "  -> Suite 1 passed checks.\n";
 }
@@ -614,7 +701,7 @@ struct CpuSyntheticVit {
         for (int m = 0; m < M; ++m) {
             const float* xr = X.data() + static_cast<size_t>(m) * H;
             float* yr = Y.data() + static_cast<size_t>(m) * H;
-            if (rms && b.empty()) {
+            if (rms) {
                 double ss = 0.0;
                 for (int i = 0; i < H; ++i) ss += static_cast<double>(xr[i]) * xr[i];
                 const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + eps);
@@ -694,28 +781,30 @@ struct CpuSyntheticVit {
                 for (int tok = 0; tok < N_tok; ++tok) {
                     const float py = static_cast<float>(batch.pos_hw[tok * 2 + 0]);
                     const float px = static_cast<float>(batch.pos_hw[tok * 2 + 1]);
+                    // Literal upstream HF `emb = cat([freqs_h, freqs_w, freqs_h, freqs_w])` + `rotate_half`
+                    std::vector<float> emb(D, 0.0f);
+                    for (int k = 0; k < quarter_d; ++k) {
+                        float fh = 0.0f, fw = 0.0f;
+                        if (arch == VisionArch::PIXTRAL) {
+                            fh = py * std::pow(rope_theta, -static_cast<float>(2 * (2 * k)) / D);
+                            fw = px * std::pow(rope_theta, -static_cast<float>(2 * (2 * k + 1)) / D);
+                        } else {
+                            const float inv_f = std::pow(rope_theta, -static_cast<float>(2 * k) / half_d);
+                            fh = py * inv_f;
+                            fw = px * inv_f;
+                        }
+                        emb[k]                  = fh;
+                        emb[quarter_d + k]      = fw;
+                        emb[half_d + k]         = fh;
+                        emb[half_d + quarter_d + k] = fw;
+                    }
                     for (int h = 0; h < n_heads; ++h) {
-                        for (int j = 0; j < half_d; ++j) {
-                            int d0 = 0, d1 = 0;
-                            float angle = 0.0f;
-                            if (arch == VisionArch::PIXTRAL) {
-                                const float inv_f = std::pow(rope_theta, -static_cast<float>(2 * j) / D);
-                                angle = ((j & 1) == 0 ? py : px) * inv_f;
-                                d0 = j; d1 = j + half_d;
-                            } else {
-                                const bool is_w = (j >= quarter_d);
-                                const int k = is_w ? (j - quarter_d) : j;
-                                const float inv_f = std::pow(rope_theta, -static_cast<float>(2 * k) / half_d);
-                                angle = (is_w ? px : py) * inv_f;
-                                const int seg = is_w ? half_d : 0;
-                                d0 = seg + k; d1 = seg + k + quarter_d;
-                            }
-                            const float s = std::sin(angle), c = std::cos(angle);
-                            for (int qk = 0; qk < 2; ++qk) {
-                                size_t base = static_cast<size_t>(tok) * 3 * H_v + qk * H_v + h * D;
-                                float v0 = qkv[base + d0], v1 = qkv[base + d1];
-                                qkv[base + d0] = v0 * c - v1 * s;
-                                qkv[base + d1] = v0 * s + v1 * c;
+                        for (int qk = 0; qk < 2; ++qk) {
+                            size_t base = static_cast<size_t>(tok) * 3 * H_v + qk * H_v + h * D;
+                            std::vector<float> orig(qkv.begin() + base, qkv.begin() + base + D);
+                            for (int d = 0; d < D; ++d) {
+                                const float rot_half = (d < half_d) ? -orig[d + half_d] : orig[d - half_d];
+                                qkv[base + d] = orig[d] * std::cos(emb[d]) + rot_half * std::sin(emb[d]);
                             }
                         }
                     }
@@ -912,10 +1001,13 @@ static void run_arch_parity_suite(const char* label, const CpuSyntheticVit& vit,
 
     // Cross-image block-diagonal cu_seqlens isolation check (solo img 0 == batch slice 0 to 0-bit!)
     if (inputs.size() > 1) {
+        // Run solo on a SECOND stream to exercise done_ev_ cross-stream synchronization & realloc safety
+        cudaStream_t stream2 = nullptr;
+        cudaStreamCreate(&stream2);
         std::vector<ImageInput> solo_in = {inputs[0]};
         VisionEncodeOutput solo_out;
-        CHECK_TRUE(enc->encode_images(solo_in, stream, solo_out, err), "Solo encode_images failed");
-        cudaStreamSynchronize(stream);
+        CHECK_TRUE(enc->encode_images(solo_in, stream2, solo_out, err), "Solo encode_images failed");
+        cudaStreamSynchronize(stream2);
         const size_t solo_elems = static_cast<size_t>(solo_out.total_vis_tokens) * solo_out.text_hidden_size;
         std::vector<uint16_t> solo_bf16(solo_elems);
         cudaMemcpy(solo_bf16.data(), solo_out.d_embeds, solo_elems * 2, cudaMemcpyDeviceToHost);
@@ -924,10 +1016,176 @@ static void run_arch_parity_suite(const char* label, const CpuSyntheticVit& vit,
         CHECK_TRUE(bit_exact_iso, std::string(label) + ": cross-image attention leakage (solo != batch[0])");
         std::cout << "  -> " << label << ": 5x determinism=0-bit, cu_seqlens solo-vs-batch isolation="
                   << (bit_exact_iso ? "0-bit EXACT" : "MISMATCH") << "\n";
+        cudaStreamDestroy(stream2);
     }
 
     cudaStreamDestroy(stream);
     std::filesystem::remove(jane_path);
+}
+
+// ============================================================================
+// Suite 3b: Regression Tests (HF 2D RoPE, SwiGLU > 65535 tok, In-Place Norm, Checksum Reject)
+// ============================================================================
+static void test_pro_review_kernel_regressions() {
+    std::cout << "[Suite 3b] Pro-Review Kernel Regressions (HF 2D RoPE, SwiGLU N_tok=70000, In-Place LN, Checksum)...\n";
+    std::mt19937 rng(4242);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+
+    // 1. SwiGLU N_tok = 70000 (> 65535 gridDim.y limit)
+    {
+        const int32_t N_tok = 70000;
+        const int32_t I = 64;
+        std::vector<uint16_t> h_gu(static_cast<size_t>(N_tok) * 2 * I);
+        for (size_t idx = 0; idx < h_gu.size(); ++idx) {
+            h_gu[idx] = float_to_bf16_bits(dist(rng));
+        }
+        __nv_bfloat16 *d_gu = nullptr, *d_out = nullptr;
+        cudaMalloc(&d_gu, h_gu.size() * 2);
+        cudaMalloc(&d_out, static_cast<size_t>(N_tok) * I * 2);
+        cudaMemcpy(d_gu, h_gu.data(), h_gu.size() * 2, cudaMemcpyHostToDevice);
+        kernels::launch_vit_swiglu_gate_up(d_gu, d_out, N_tok, I, nullptr);
+        const cudaError_t launch_st = cudaGetLastError();
+        CHECK_TRUE(launch_st == cudaSuccess,
+                   std::string("SwiGLU N_tok=70000 launch failed: ") + cudaGetErrorString(launch_st));
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> h_out(static_cast<size_t>(N_tok) * I);
+        cudaMemcpy(h_out.data(), d_out, h_out.size() * 2, cudaMemcpyDeviceToHost);
+        double max_err = 0.0;
+        for (int32_t t : {0, 12345, 65535, 65536, 69999}) {
+            for (int32_t c = 0; c < I; ++c) {
+                const float g = bf16_bits_to_float(h_gu[static_cast<size_t>(t) * 2 * I + c]);
+                const float u = bf16_bits_to_float(h_gu[static_cast<size_t>(t) * 2 * I + I + c]);
+                const float ref = (g / (1.0f + std::exp(-g))) * u;
+                const float got = bf16_bits_to_float(h_out[static_cast<size_t>(t) * I + c]);
+                max_err = std::max(max_err, static_cast<double>(std::fabs(got - ref)));
+            }
+        }
+        std::cout << "  -> SwiGLU N_tok=70000 (>65535) launch OK, max_abs_err=" << max_err << "\n";
+        CHECK_TRUE(max_err < 0.05, "SwiGLU N_tok=70000 numerical mismatch");
+        cudaFree(d_gu);
+        cudaFree(d_out);
+    }
+
+    // 2. Direct literal HF rotate_half 2D RoPE check for BOTH Qwen-VL and Pixtral
+    for (int mode = 0; mode <= 1; ++mode) {
+        const int32_t N_tok = 16, n_heads = 3, D = 72, H = n_heads * D;
+        const int32_t half_d = D / 2, quarter_d = D / 4;
+        const float theta = 10000.0f;
+        std::vector<uint16_t> h_qkv(static_cast<size_t>(N_tok) * 3 * H);
+        std::vector<int32_t> h_pos(static_cast<size_t>(N_tok) * 2);
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = float_to_bf16_bits(dist(rng));
+        for (int t = 0; t < N_tok; ++t) { h_pos[t * 2 + 0] = t / 4; h_pos[t * 2 + 1] = t % 4; }
+
+        std::vector<float> ref(h_qkv.size());
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = bf16_bits_to_float(h_qkv[i]);
+        for (int t = 0; t < N_tok; ++t) {
+            const float py = static_cast<float>(h_pos[t * 2 + 0]);
+            const float px = static_cast<float>(h_pos[t * 2 + 1]);
+            std::vector<float> emb(D, 0.0f);
+            for (int k = 0; k < quarter_d; ++k) {
+                float fh = (mode == 0)
+                    ? py * std::pow(theta, -static_cast<float>(2 * k) / half_d)
+                    : py * std::pow(theta, -static_cast<float>(2 * (2 * k)) / D);
+                float fw = (mode == 0)
+                    ? px * std::pow(theta, -static_cast<float>(2 * k) / half_d)
+                    : px * std::pow(theta, -static_cast<float>(2 * (2 * k + 1)) / D);
+                emb[k] = fh; emb[quarter_d + k] = fw;
+                emb[half_d + k] = fh; emb[half_d + quarter_d + k] = fw;
+            }
+            for (int h = 0; h < n_heads; ++h) {
+                for (int qk = 0; qk < 2; ++qk) {
+                    size_t base = static_cast<size_t>(t) * 3 * H + qk * H + h * D;
+                    std::vector<float> orig(ref.begin() + base, ref.begin() + base + D);
+                    for (int d = 0; d < D; ++d) {
+                        const float rh = (d < half_d) ? -orig[d + half_d] : orig[d - half_d];
+                        ref[base + d] = orig[d] * std::cos(emb[d]) + rh * std::sin(emb[d]);
+                    }
+                }
+            }
+        }
+
+        __nv_bfloat16* d_qkv = nullptr;
+        int32_t* d_pos = nullptr;
+        cudaMalloc(&d_qkv, h_qkv.size() * 2);
+        cudaMalloc(&d_pos, h_pos.size() * 4);
+        cudaMemcpy(d_qkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * 4, cudaMemcpyHostToDevice);
+        kernels::vit_apply_2d_rope_qkv_kernel<<<N_tok, 256>>>(d_qkv, d_pos, N_tok, n_heads, D, theta, mode);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> out_bf16(h_qkv.size());
+        cudaMemcpy(out_bf16.data(), d_qkv, out_bf16.size() * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> got(out_bf16.size());
+        for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_bits_to_float(out_bf16[i]);
+        const double cos = cosine_sim(got, ref);
+        std::cout << "  -> Direct HF 2D RoPE mode=" << mode << " (D=72) cos=" << cos << "\n";
+        CHECK_TRUE(cos > 0.9999, "Direct HF 2D RoPE parity <= 0.9999");
+        cudaFree(d_qkv);
+        cudaFree(d_pos);
+    }
+
+    // 3. In-place vit_layernorm_bf16_kernel parity across 256 tokens (WAR race regression)
+    {
+        const int32_t N_tok = 256, H = 768;
+        const float eps = 1e-6f;
+        std::vector<uint16_t> h_x(static_cast<size_t>(N_tok) * H);
+        std::vector<float> h_w(H), h_b(H), h_xf(static_cast<size_t>(N_tok) * H);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = float_to_bf16_bits(dist(rng) + 2.5f);
+            h_xf[i] = bf16_bits_to_float(h_x[i]);
+        }
+        for (int i = 0; i < H; ++i) { h_w[i] = 1.0f + 0.1f * dist(rng); h_b[i] = 0.05f * dist(rng); }
+        auto ref = CpuSyntheticVit::cpu_norm(h_xf, h_w, h_b, N_tok, H, eps, false);
+
+        __nv_bfloat16* d_x = nullptr;
+        float *d_w = nullptr, *d_b = nullptr;
+        cudaMalloc(&d_x, h_x.size() * 2);
+        cudaMalloc(&d_w, h_w.size() * 4);
+        cudaMalloc(&d_b, h_b.size() * 4);
+        cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_b, h_b.data(), h_b.size() * 4, cudaMemcpyHostToDevice);
+        // In-place: X == Y
+        kernels::vit_layernorm_bf16_kernel<<<N_tok, 256>>>(d_x, d_w, d_b, d_x, N_tok, H, eps);
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> out_bf16(h_x.size());
+        cudaMemcpy(out_bf16.data(), d_x, out_bf16.size() * 2, cudaMemcpyDeviceToHost);
+        std::vector<float> got(out_bf16.size());
+        for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_bits_to_float(out_bf16[i]);
+        const double cos = cosine_sim(got, ref);
+        std::cout << "  -> In-place vit_layernorm_bf16_kernel (256x768) cos=" << cos << "\n";
+        CHECK_TRUE(cos > 0.9999, "In-place LayerNorm parity <= 0.9999");
+        cudaFree(d_x); cudaFree(d_w); cudaFree(d_b);
+    }
+
+    // 4. Corrupt weight checksum rejected by create_cuda_vision_encoder
+    {
+        CpuSyntheticVit v;
+        v.arch = VisionArch::MUSE_VISION;
+        v.H_v = 64; v.I_v = 128; v.L = 1; v.n_heads = 2; v.patch_size = 8; v.image_size = 16;
+        v.pos_grid_src = 2; v.P_mid = 64; v.H_text = 64; v.use_abs_pos_embed = true;
+        v.init_random(777);
+        const auto p = (std::filesystem::temp_directory_path() / "test_vit_corrupt_chk.jane").string();
+        v.write_jane(p);
+        uint64_t flip_off = 0;
+        {
+            OptcReader rd(p);
+            flip_off = rd.entry("vision.patch_embed.weight").data_offset;
+        }
+        {
+            std::fstream fs(p, std::ios::in | std::ios::out | std::ios::binary);
+            fs.seekg(static_cast<std::streamoff>(flip_off));
+            char c = 0;
+            fs.read(&c, 1);
+            c ^= 0x5A;
+            fs.seekp(static_cast<std::streamoff>(flip_off));
+            fs.write(&c, 1);
+        }
+        std::string err;
+        auto enc = create_cuda_vision_encoder(p, 64, err);
+        CHECK_TRUE(enc == nullptr && !err.empty(), "Corrupt weight checksum must fail create_cuda_vision_encoder");
+        std::filesystem::remove(p);
+    }
 }
 
 // ============================================================================
@@ -1142,6 +1400,7 @@ int main() {
     }
 
     test_flash_attn_maxd256();
+    test_pro_review_kernel_regressions();
 
     if (g_failures == 0) {
         std::cout << "\n[ALL PASS] D4 ViT Kernels + Pure-C++20 Image Preprocessor (all 3 architectures + WIC + DoS guards)\n";

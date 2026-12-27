@@ -403,6 +403,121 @@ class TestPackVisionJane(unittest.TestCase):
         rc_vf = pvj.main(["--verify", "--out", str(out)])
         self.assertEqual(rc_vf, 0)
 
+    def test_shard_index_path_traversal_and_extension_rejected(self) -> None:
+        outside = self.tmp_dir / "escape.safetensors"
+        _write_safetensors(outside, {"x": ("F32", np.zeros((2,), dtype=np.float32))})
+
+        # Relative traversal
+        ckpt = self.tmp_dir / "trav_ckpt"
+        ckpt.mkdir()
+        (ckpt / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x": "../escape.safetensors"}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "Path traversal"):
+            pvj.SafetensorsIndex(ckpt)
+
+        # Absolute path
+        (ckpt / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x": str(outside.resolve())}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "absolute"):
+            pvj.SafetensorsIndex(ckpt)
+
+        # Bad suffix
+        (ckpt / "secret.txt").write_text("hi", encoding="utf-8")
+        (ckpt / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"x": "secret.txt"}}),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "extension"):
+            pvj.SafetensorsIndex(ckpt)
+
+    def test_safetensors_header_bounds_and_config_finiteness_rejected(self) -> None:
+        # Huge safetensors header length rejected
+        ckpt = self.tmp_dir / "bad_st_hdr"
+        ckpt.mkdir()
+        (ckpt / "model.safetensors").write_bytes(struct.pack("<Q", 512 * 1024 * 1024) + b"{}")
+        with self.assertRaisesRegex(ValueError, "Invalid safetensors header length"):
+            pvj.SafetensorsIndex(ckpt)
+
+        # Non-finite / non-positive config fields rejected
+        base_vc = {
+            "arch": "muse_vision",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "patch_size": 4,
+            "image_size": 16,
+            "in_channels": 3,
+            "spatial_merge_size": 1,
+            "temporal_patch_size": 1,
+            "text_hidden_size": 64,
+            "layer_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "mean": [0.5, 0.5, 0.5],
+            "std": [0.5, 0.5, 0.5],
+        }
+        pvj._validate_vision_config_dict(base_vc)
+        for field, bad_val in (
+            ("layer_norm_eps", float("nan")),
+            ("layer_norm_eps", 0.0),
+            ("rope_theta", float("inf")),
+            ("rope_theta", -1.0),
+            ("mean", [float("nan"), 0.5, 0.5]),
+            ("std", [0.5, float("inf"), 0.5]),
+            ("image_size", 16384),
+        ):
+            bad_vc = dict(base_vc)
+            bad_vc[field] = bad_val
+            with self.assertRaises(ValueError, msg=f"{field}={bad_val!r} should fail"):
+                pvj._validate_vision_config_dict(bad_vc)
+
+    def test_verify_vision_jane_rejects_bad_ndim_predata_and_duplicate_names(self) -> None:
+        ckpt = self.tmp_dir / "vf_ckpt"
+        ckpt.mkdir()
+        _make_muse_ckpt(ckpt, self.rng)
+        out = self.tmp_dir / "vf_valid.jane"
+        pvj.pack_vision_jane(ckpt, out_path=out, arch="muse_vision", dtype="bf16", verify=True)
+
+        orig = out.read_bytes()
+        magic, ver, nt, dir_off, data_off, meta_off, meta_b, total_b = struct.unpack(
+            pvj.HDR_FMT, orig[:pvj.HDR_SIZE]
+        )
+
+        # 1) ndim == 0 rejected
+        bad_ndim = bytearray(orig)
+        nb, fmt, ndim, res, s0, s1, s2, s3, toff, nbytes, chk = struct.unpack(
+            pvj.ENT_FMT, bad_ndim[dir_off:dir_off + pvj.ENT_SIZE]
+        )
+        bad_ndim[dir_off:dir_off + pvj.ENT_SIZE] = struct.pack(
+            pvj.ENT_FMT, nb, fmt, 0, res, s0, s1, s2, s3, toff, nbytes, chk
+        )
+        p1 = self.tmp_dir / "bad_ndim.jane"
+        p1.write_bytes(bytes(bad_ndim))
+        with self.assertRaisesRegex(ValueError, "invalid ndim"):
+            pvj.verify_vision_jane(p1)
+
+        # 2) toff < data_off rejected
+        bad_off = bytearray(orig)
+        bad_off[dir_off:dir_off + pvj.ENT_SIZE] = struct.pack(
+            pvj.ENT_FMT, nb, fmt, ndim, res, s0, s1, s2, s3, 0, nbytes, chk
+        )
+        p2 = self.tmp_dir / "bad_off.jane"
+        p2.write_bytes(bytes(bad_off))
+        with self.assertRaisesRegex(ValueError, "precedes data_offset"):
+            pvj.verify_vision_jane(p2)
+
+        # 3) duplicate tensor name rejected
+        bad_dup = bytearray(orig)
+        bad_dup[dir_off + pvj.ENT_SIZE:dir_off + 2 * pvj.ENT_SIZE] = bad_dup[dir_off:dir_off + pvj.ENT_SIZE]
+        p3 = self.tmp_dir / "bad_dup.jane"
+        p3.write_bytes(bytes(bad_dup))
+        with self.assertRaisesRegex(ValueError, "Duplicate tensor name"):
+            pvj.verify_vision_jane(p3)
+
 
 if __name__ == "__main__":
     unittest.main()

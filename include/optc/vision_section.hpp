@@ -265,8 +265,8 @@ struct VisionSectionConfig {
             err_out = "vision_config.text_hidden_size out of range: " + std::to_string(text_hidden_size);
             return false;
         }
-        if (image_size < 0 || image_size > 16384) {
-            err_out = "vision_config.image_size out of range: " + std::to_string(image_size);
+        if (image_size < 0 || image_size > 8192) {
+            err_out = "vision_config.image_size out of range (max 8192): " + std::to_string(image_size);
             return false;
         }
         if (arch == VisionArch::MUSE_VISION && image_size > 0 && (image_size % patch_size) != 0) {
@@ -563,6 +563,7 @@ public:
         }
 
         const uint64_t total_file_bytes = reader_.header().total_file_bytes;
+        const uint64_t data_section_off = reader_.header().data_offset;
 
         auto check_tensor = [&](const std::string& name,
                                 uint8_t expect_ndim,
@@ -623,8 +624,9 @@ public:
                           std::to_string(expect_bytes) + ", got " + std::to_string(e.nbytes);
                 return false;
             }
-            if (e.data_offset > total_file_bytes || e.nbytes > total_file_bytes - e.data_offset) {
-                err_out = "vision tensor '" + name + "' exceeds container total_file_bytes";
+            if (e.data_offset < data_section_off || e.data_offset > total_file_bytes ||
+                e.nbytes > total_file_bytes - e.data_offset) {
+                err_out = "vision tensor '" + name + "' data range out of container data section bounds";
                 return false;
             }
             return true;
@@ -642,15 +644,24 @@ public:
 
         // 2) Absolute position embedding
         if (!check_tensor("vision.pos_embed.weight", 2, {0u, H_v}, true, cfg_.use_abs_pos_embed)) return false;
-        if (reader_.has("vision.pos_embed.weight") &&
-            cfg_.arch == VisionArch::MUSE_VISION && cfg_.image_size > 0) {
-            const uint32_t grid = static_cast<uint32_t>(cfg_.image_size / cfg_.patch_size);
-            const uint32_t n_patches = grid * grid;
+        if (reader_.has("vision.pos_embed.weight")) {
             const uint32_t n_pos = reader_.entry("vision.pos_embed.weight").shape[0];
-            if (n_pos != n_patches && n_pos != n_patches + 1) {
-                err_out = "muse_vision pos_embed rows (" + std::to_string(n_pos) +
-                          ") mismatch grid^2 (" + std::to_string(n_patches) + ")";
-                return false;
+            if (cfg_.arch == VisionArch::MUSE_VISION && cfg_.image_size > 0) {
+                const uint32_t grid = static_cast<uint32_t>(cfg_.image_size / cfg_.patch_size);
+                const uint32_t n_patches = grid * grid;
+                if (n_pos != n_patches) {
+                    err_out = "muse_vision pos_embed rows (" + std::to_string(n_pos) +
+                              ") must equal exact grid^2 (" + std::to_string(n_patches) +
+                              ", CLS row not supported)";
+                    return false;
+                }
+            } else {
+                const uint32_t g = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(n_pos))));
+                if (g == 0 || g * g != n_pos) {
+                    err_out = "vision.pos_embed.weight rows (" + std::to_string(n_pos) +
+                              ") must form a perfect square grid";
+                    return false;
+                }
             }
         }
 
@@ -739,12 +750,14 @@ public:
         constexpr size_t kChunk = 4ULL << 20; // 4 MiB streaming buffer
         std::vector<uint8_t> buf;
         const uint64_t total_file_bytes = reader_.header().total_file_bytes;
+        const uint64_t data_section_off = reader_.header().data_offset;
 
         for (const auto& e : reader_.entries()) {
             const std::string name = vision_detail::bounded_tensor_name(e.name);
             if (!vision_detail::starts_with(name, "vision.")) continue;
-            if (e.data_offset > total_file_bytes || e.nbytes > total_file_bytes - e.data_offset) {
-                err_out = "vision tensor '" + name + "' exceeds container bounds during checksum check";
+            if (e.data_offset < data_section_off || e.data_offset > total_file_bytes ||
+                e.nbytes > total_file_bytes - e.data_offset) {
+                err_out = "vision tensor '" + name + "' exceeds container data section bounds during checksum check";
                 return false;
             }
             if (e.fnv1a_64 == 0 && e.nbytes > 0) {

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import struct
 import sys
@@ -80,13 +81,16 @@ def align_up(v: int, a: int = ALIGN) -> int:
     return (v + a - 1) & ~(a - 1)
 
 
-def fnv1a_64(data: bytes | memoryview) -> int:
-    h = 14695981039346656037
+def fnv1a_64_update(h: int, data: bytes | memoryview) -> int:
     mask = 0xFFFFFFFFFFFFFFFF
     for b in data:
         h ^= b
         h = (h * 1099511628211) & mask
     return h
+
+
+def fnv1a_64(data: bytes | memoryview) -> int:
+    return fnv1a_64_update(14695981039346656037, data)
 
 
 def f32_to_bf16_bytes(arr: np.ndarray) -> bytes:
@@ -140,6 +144,28 @@ def elem_bytes_for_fmt(fmt: int) -> int:
     raise ValueError(f"Unsupported vision container QuantFormat: {fmt}")
 
 
+_MAX_ST_HEADER_BYTES = 256 * 1024 * 1024  # 256 MiB
+_MAX_JANE_META_BYTES = 64 * 1024 * 1024   # 64 MiB
+_MAX_JANE_TENSORS = 262144
+_ST_DTYPE_BYTES = {
+    "BOOL": 1,
+    "U8": 1,
+    "I8": 1,
+    "F8_E4M3": 1,
+    "F8_E5M2": 1,
+    "U16": 2,
+    "I16": 2,
+    "F16": 2,
+    "BF16": 2,
+    "U32": 4,
+    "I32": 4,
+    "F32": 4,
+    "U64": 8,
+    "I64": 8,
+    "F64": 8,
+}
+
+
 class SafetensorsIndex:
     """Lightweight pure-Python multi-shard safetensors reader (header-only until tensor read)."""
 
@@ -149,42 +175,95 @@ class SafetensorsIndex:
         self._load_index()
 
     def _load_index(self) -> None:
+        base = self.ckpt_dir.resolve()
         shard_files: list[Path] = []
         for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
             idx_path = self.ckpt_dir / idx_name
             if idx_path.is_file():
-                wm = json.loads(idx_path.read_text(encoding="utf-8")).get("weight_map", {})
-                seen: set[str] = set()
+                idx_obj = json.loads(idx_path.read_text(encoding="utf-8"))
+                wm = idx_obj.get("weight_map", {})
+                if not isinstance(wm, dict):
+                    raise ValueError(f"Invalid weight_map in {idx_path}")
+                seen: set[Path] = set()
                 for fname in wm.values():
-                    if fname not in seen:
-                        seen.add(fname)
-                        sp = self.ckpt_dir / fname
+                    if not isinstance(fname, str) or not fname.strip():
+                        raise ValueError(f"Invalid shard filename in {idx_name}: {fname!r}")
+                    p_rel = Path(fname)
+                    if p_rel.is_absolute():
+                        raise ValueError(f"Unsafe absolute shard path in {idx_name}: {fname!r}")
+                    sp = (base / p_rel).resolve()
+                    if not sp.is_relative_to(base):
+                        raise ValueError(f"Path traversal detected in {idx_name}: {fname!r}")
+                    if sp.suffix != ".safetensors":
+                        raise ValueError(f"Invalid shard extension in {idx_name} (expected .safetensors): {fname!r}")
+                    if sp not in seen:
+                        seen.add(sp)
                         if sp.is_file():
                             shard_files.append(sp)
                 break
         if not shard_files:
-            shard_files = sorted(self.ckpt_dir.glob("*.safetensors"))
+            for cand in sorted(self.ckpt_dir.glob("*.safetensors")):
+                sp = cand.resolve()
+                if not sp.is_relative_to(base):
+                    raise ValueError(f"Symlink path traversal detected for shard: {cand.name!r}")
+                if sp.is_file():
+                    shard_files.append(sp)
         if not shard_files:
             raise FileNotFoundError(f"No .safetensors files found in {self.ckpt_dir}")
 
         for sp in shard_files:
+            file_size = sp.stat().st_size
             with sp.open("rb") as f:
                 hlen_raw = f.read(8)
                 if len(hlen_raw) != 8:
                     raise ValueError(f"Truncated safetensors header in {sp}")
                 hlen = struct.unpack("<Q", hlen_raw)[0]
-                hdr = json.loads(f.read(hlen).decode("utf-8"))
+                if hlen == 0 or hlen > _MAX_ST_HEADER_BYTES or 8 + hlen > file_size:
+                    raise ValueError(f"Invalid safetensors header length {hlen} in {sp} (file_size={file_size})")
+                hdr_bytes = f.read(hlen)
+                if len(hdr_bytes) != hlen:
+                    raise ValueError(f"Truncated safetensors JSON header in {sp}")
+                hdr = json.loads(hdr_bytes.decode("utf-8"))
+                if not isinstance(hdr, dict):
+                    raise ValueError(f"Safetensors header must be a JSON object in {sp}")
                 data_base = 8 + hlen
                 for k, info in hdr.items():
                     if k == "__metadata__":
                         continue
-                    off0, off1 = info["data_offsets"]
+                    if not isinstance(info, dict):
+                        raise ValueError(f"Malformed tensor metadata for '{k}' in {sp}")
+                    offsets = info.get("data_offsets")
+                    if not isinstance(offsets, list) or len(offsets) != 2:
+                        raise ValueError(f"Malformed data_offsets for '{k}' in {sp}")
+                    off0, off1 = int(offsets[0]), int(offsets[1])
+                    if off0 < 0 or off1 < off0 or data_base + off1 > file_size:
+                        raise ValueError(
+                            f"Tensor '{k}' data_offsets [{off0}, {off1}) out of bounds in {sp} (file_size={file_size})"
+                        )
+                    raw_shape = info.get("shape")
+                    if not isinstance(raw_shape, list):
+                        raise ValueError(f"Malformed shape for '{k}' in {sp}")
+                    shp = [int(d) for d in raw_shape]
+                    if any(d < 0 for d in shp):
+                        raise ValueError(f"Negative dimension in shape {shp} for '{k}' in {sp}")
+                    dt = str(info["dtype"])
+                    nbytes = off1 - off0
+                    dt_bytes = _ST_DTYPE_BYTES.get(dt.upper())
+                    if dt_bytes is not None:
+                        elems = 1
+                        for d in shp:
+                            elems *= d
+                        if nbytes != elems * dt_bytes:
+                            raise ValueError(
+                                f"Tensor '{k}' byte count mismatch in {sp}: offsets span {nbytes} B != "
+                                f"shape {shp} * {dt} ({elems * dt_bytes} B)"
+                            )
                     self._entries[k] = (
                         sp,
-                        str(info["dtype"]),
-                        [int(d) for d in info["shape"]],
-                        data_base + int(off0),
-                        int(off1 - off0),
+                        dt,
+                        shp,
+                        data_base + off0,
+                        nbytes,
                     )
 
     def keys(self) -> list[str]:
@@ -722,12 +801,32 @@ def _validate_vision_config_dict(vc: dict[str, Any]) -> None:
             raise ValueError(f"vision_config.{key} must be > 0, got {vc[key]}")
     if vc["hidden_size"] % vc["num_attention_heads"] != 0:
         raise ValueError("vision_config.hidden_size must be divisible by num_attention_heads")
-    if not (1 <= vc["in_channels"] <= 4):
+    img_sz = int(vc.get("image_size", 0))
+    if img_sz < 0 or img_sz > 8192:
+        raise ValueError(f"vision_config.image_size out of range (0..8192): {img_sz}")
+    if not (1 <= int(vc["in_channels"]) <= 4):
         raise ValueError(f"vision_config.in_channels out of range: {vc['in_channels']}")
-    if not (1 <= vc["spatial_merge_size"] <= 8):
+    if not (1 <= int(vc["spatial_merge_size"]) <= 8):
         raise ValueError(f"vision_config.spatial_merge_size out of range: {vc['spatial_merge_size']}")
-    if len(vc["mean"]) != 3 or len(vc["std"]) != 3 or any(x <= 0.0 for x in vc["std"]):
-        raise ValueError("vision_config.mean/std must be 3-element arrays with std > 0")
+    if not (1 <= int(vc.get("temporal_patch_size", 1)) <= 8):
+        raise ValueError(f"vision_config.temporal_patch_size out of range: {vc.get('temporal_patch_size')}")
+    eps = float(vc.get("layer_norm_eps", 1e-6))
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"vision_config.layer_norm_eps must be finite and > 0, got {eps!r}")
+    rope_theta = float(vc.get("rope_theta", 10000.0))
+    if not math.isfinite(rope_theta) or rope_theta <= 0.0:
+        raise ValueError(f"vision_config.rope_theta must be finite and > 0, got {rope_theta!r}")
+    mean = vc.get("mean")
+    std = vc.get("std")
+    if (
+        not isinstance(mean, list)
+        or not isinstance(std, list)
+        or len(mean) != 3
+        or len(std) != 3
+        or any(not math.isfinite(float(x)) for x in mean)
+        or any(not math.isfinite(float(x)) or float(x) <= 0.0 for x in std)
+    ):
+        raise ValueError("vision_config.mean/std must be 3-element finite arrays with std > 0")
 
 
 def _compute_planned_shapes(st: SafetensorsIndex, plan: dict[str, Any], vc: dict[str, Any]) -> dict[str, list[int]]:
@@ -861,60 +960,127 @@ def _validate_planned_tensor_shapes(shapes: dict[str, list[int]], vc: dict[str, 
 
 
 def verify_vision_jane(path: str | Path) -> dict[str, Any]:
-    """Verify a `.jane` vision section container (header, alignment, metadata, shapes, FNV-1a-64)."""
+    """Stream-verify a `.jane` vision section container (header, non-overlap, alignment, metadata, shapes, FNV-1a-64)."""
     p = Path(path)
-    raw = p.read_bytes()
-    if len(raw) < HDR_SIZE:
-        raise ValueError(f"File too small for JANEv001 header: {len(raw)} bytes")
-    magic, version, tensor_count, dir_off, data_off, meta_off, meta_bytes, total_bytes = struct.unpack(
-        HDR_FMT, raw[:HDR_SIZE]
-    )
-    if magic != JANE_MAGIC:
-        raise ValueError(f"Expected JANEv001 magic, got {magic!r}")
-    if version != 1:
-        raise ValueError(f"Unsupported container version: {version}")
-    if total_bytes != len(raw):
-        raise ValueError(f"Header total_file_bytes={total_bytes} != actual file size {len(raw)}")
-    if (meta_off % ALIGN) != 0 or (dir_off % ALIGN) != 0 or (data_off % ALIGN) != 0:
-        raise ValueError("Unaligned header section offsets (must be 256-byte aligned)")
-    if meta_off > total_bytes or meta_bytes > total_bytes - meta_off:
-        raise ValueError("Metadata JSON range exceeds file bounds")
-    if dir_off > total_bytes or tensor_count * ENT_SIZE > total_bytes - dir_off:
-        raise ValueError("Tensor directory range exceeds file bounds")
+    file_size = p.stat().st_size
+    if file_size < HDR_SIZE:
+        raise ValueError(f"File too small for JANEv001 header: {file_size} bytes")
 
-    meta = json.loads(raw[meta_off:meta_off + meta_bytes].decode("utf-8"))
-    if meta.get("section") != "vision":
-        raise ValueError(f"Expected metadata section=='vision', got {meta.get('section')!r}")
-    vc = meta.get("vision_config")
-    if not isinstance(vc, dict):
-        raise ValueError("Missing vision_config object in metadata")
-    _validate_vision_config_dict(vc)
-
-    shapes: dict[str, list[int]] = {}
-    for i in range(tensor_count):
-        eoff = dir_off + i * ENT_SIZE
-        nb, fmt, ndim, _, s0, s1, s2, s3, toff, nbytes, chk = struct.unpack(
-            ENT_FMT, raw[eoff:eoff + ENT_SIZE]
+    with p.open("rb") as f:
+        hdr_raw = f.read(HDR_SIZE)
+        if len(hdr_raw) != HDR_SIZE:
+            raise ValueError(f"Short read on JANEv001 header: {len(hdr_raw)} bytes")
+        magic, version, tensor_count, dir_off, data_off, meta_off, meta_bytes, total_bytes = struct.unpack(
+            HDR_FMT, hdr_raw
         )
-        name = nb.split(b"\x00", 1)[0].decode("utf-8")
-        if (toff % ALIGN) != 0:
-            raise ValueError(f"Tensor '{name}' offset {toff} is not 256-byte aligned")
-        if toff + nbytes > total_bytes:
-            raise ValueError(f"Tensor '{name}' exceeds file bounds")
-        shp = [s0, s1, s2, s3][:ndim]
-        elems = 1
-        for d in shp:
-            elems *= d
-        eb = elem_bytes_for_fmt(fmt)
-        if nbytes != elems * eb:
-            raise ValueError(f"Tensor '{name}' nbytes={nbytes} != expected {elems * eb}")
-        payload = raw[toff:toff + nbytes]
-        if chk == 0 and nbytes > 0:
-            raise ValueError(f"Tensor '{name}' missing FNV-1a-64 checksum")
-        got_chk = fnv1a_64(payload)
-        if got_chk != chk:
-            raise ValueError(f"FNV-1a-64 mismatch on '{name}': expected {chk:#x}, got {got_chk:#x}")
-        shapes[name] = shp
+        if magic != JANE_MAGIC:
+            raise ValueError(f"Expected JANEv001 magic, got {magic!r}")
+        if version != 1:
+            raise ValueError(f"Unsupported container version: {version}")
+        if total_bytes != file_size:
+            raise ValueError(f"Header total_file_bytes={total_bytes} != actual file size {file_size}")
+        if (meta_off % ALIGN) != 0 or (dir_off % ALIGN) != 0 or (data_off % ALIGN) != 0:
+            raise ValueError("Unaligned header section offsets (must be 256-byte aligned)")
+        if meta_bytes == 0 or meta_bytes > _MAX_JANE_META_BYTES:
+            raise ValueError(f"Metadata JSON size out of range: {meta_bytes}")
+        if tensor_count > _MAX_JANE_TENSORS:
+            raise ValueError(f"tensor_count exceeds limit ({tensor_count} > {_MAX_JANE_TENSORS})")
+        dir_bytes = tensor_count * ENT_SIZE
+        if meta_off < HDR_SIZE or meta_off > total_bytes or meta_bytes > total_bytes - meta_off:
+            raise ValueError("Metadata JSON range exceeds file bounds")
+        if dir_off < HDR_SIZE or dir_off > total_bytes or dir_bytes > total_bytes - dir_off:
+            raise ValueError("Tensor directory range exceeds file bounds")
+        if data_off < HDR_SIZE or data_off > total_bytes:
+            raise ValueError("Data section offset exceeds file bounds")
+
+        # Verify sections [header, metadata, directory, data] do not overlap
+        sections = [
+            ("header", 0, HDR_SIZE),
+            ("metadata", meta_off, meta_off + meta_bytes),
+            ("directory", dir_off, dir_off + dir_bytes),
+            ("data", data_off, total_bytes),
+        ]
+        sections_sorted = sorted(sections, key=lambda x: (x[1], x[2]))
+        for (n1, s1, e1), (n2, s2, e2) in zip(sections_sorted, sections_sorted[1:]):
+            if e1 > s2:
+                raise ValueError(f"Overlapping container sections: {n1}[{s1},{e1}) overlaps {n2}[{s2},{e2})")
+
+        f.seek(meta_off)
+        meta_raw = f.read(meta_bytes)
+        if len(meta_raw) != meta_bytes:
+            raise ValueError("Truncated metadata JSON payload")
+        meta = json.loads(meta_raw.decode("utf-8"))
+        if not isinstance(meta, dict) or meta.get("section") != "vision":
+            raise ValueError(f"Expected metadata section=='vision', got {meta.get('section') if isinstance(meta, dict) else type(meta)!r}")
+        vc = meta.get("vision_config")
+        if not isinstance(vc, dict):
+            raise ValueError("Missing vision_config object in metadata")
+        _validate_vision_config_dict(vc)
+
+        f.seek(dir_off)
+        dir_raw = f.read(dir_bytes)
+        if len(dir_raw) != dir_bytes:
+            raise ValueError("Truncated tensor directory")
+
+        shapes: dict[str, list[int]] = {}
+        tensor_spans: list[tuple[int, int, str, int, int]] = []
+        for i in range(tensor_count):
+            eoff = i * ENT_SIZE
+            nb, fmt, ndim, _, s0, s1, s2, s3, toff, nbytes, chk = struct.unpack(
+                ENT_FMT, dir_raw[eoff:eoff + ENT_SIZE]
+            )
+            name = nb.split(b"\x00", 1)[0].decode("utf-8")
+            if not name:
+                raise ValueError(f"Empty tensor name at directory entry #{i}")
+            if name in shapes:
+                raise ValueError(f"Duplicate tensor name '{name}' in vision container")
+            if not (1 <= ndim <= 4):
+                raise ValueError(f"Tensor '{name}' invalid ndim={ndim} (expected 1..4)")
+            if toff < data_off:
+                raise ValueError(f"Tensor '{name}' offset {toff} precedes data_offset {data_off}")
+            if (toff % ALIGN) != 0:
+                raise ValueError(f"Tensor '{name}' offset {toff} is not 256-byte aligned")
+            if toff > total_bytes or nbytes > total_bytes - toff:
+                raise ValueError(f"Tensor '{name}' exceeds file bounds")
+            shp = [s0, s1, s2, s3][:ndim]
+            if any(d <= 0 for d in shp):
+                raise ValueError(f"Tensor '{name}' has non-positive dim in shape {shp}")
+            elems = 1
+            for d in shp:
+                elems *= d
+            eb = elem_bytes_for_fmt(fmt)
+            if nbytes != elems * eb:
+                raise ValueError(f"Tensor '{name}' nbytes={nbytes} != expected {elems * eb}")
+            if chk == 0 and nbytes > 0:
+                raise ValueError(f"Tensor '{name}' missing FNV-1a-64 checksum")
+            shapes[name] = shp
+            tensor_spans.append((toff, toff + nbytes, name, nbytes, chk))
+
+        # Check non-overlapping tensor payloads & stream-verify FNV-1a-64 in offset order
+        tensor_spans.sort(key=lambda x: (x[0], x[1]))
+        prev_end = data_off
+        prev_name = "<data_start>"
+        chunk_sz = 4 * 1024 * 1024  # 4 MiB streaming buffer
+        for toff, tend, name, nbytes, chk in tensor_spans:
+            if toff < prev_end:
+                raise ValueError(
+                    f"Overlapping tensor payloads: '{prev_name}' ends at {prev_end} > '{name}' start {toff}"
+                )
+            prev_end = tend
+            prev_name = name
+            if nbytes == 0:
+                continue
+            f.seek(toff)
+            h = 14695981039346656037
+            rem = nbytes
+            while rem > 0:
+                buf = f.read(min(chunk_sz, rem))
+                if not buf:
+                    raise ValueError(f"Short read while verifying tensor '{name}'")
+                h = fnv1a_64_update(h, buf)
+                rem -= len(buf)
+            if h != chk:
+                raise ValueError(f"FNV-1a-64 mismatch on '{name}': expected {chk:#x}, got {h:#x}")
 
     _validate_planned_tensor_shapes(shapes, vc)
     return {
