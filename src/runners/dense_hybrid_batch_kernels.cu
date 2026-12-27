@@ -11,6 +11,7 @@
 #include "dense_hybrid_batch_attn.cuh"
 #include "dflash2_batch_drafter.cuh"
 #include "gpu_top_logprobs.cuh"
+#include "token_mask.cuh"
 
 #include <cstddef>
 #include <type_traits>
@@ -99,8 +100,9 @@ static_assert(offsetof(SampleParamsDevice, temperature)       == offsetof(kb::Sa
 static_assert(offsetof(SampleParamsDevice, top_p)             == offsetof(kb::SampleParamsDevice, top_p));
 static_assert(offsetof(SampleParamsDevice, min_p)             == offsetof(kb::SampleParamsDevice, min_p));
 static_assert(offsetof(SampleParamsDevice, seed)              == offsetof(kb::SampleParamsDevice, seed));
-static_assert(offsetof(SampleParamsDevice, presence_penalty)  == offsetof(kb::SampleParamsDevice, presence_penalty));
-static_assert(offsetof(SampleParamsDevice, frequency_penalty) == offsetof(kb::SampleParamsDevice, frequency_penalty));
+static_assert(offsetof(SampleParamsDevice, presence_penalty)   == offsetof(kb::SampleParamsDevice, presence_penalty));
+static_assert(offsetof(SampleParamsDevice, frequency_penalty)  == offsetof(kb::SampleParamsDevice, frequency_penalty));
+static_assert(offsetof(SampleParamsDevice, repetition_penalty) == offsetof(kb::SampleParamsDevice, repetition_penalty));
 
 // Exact ABI parity: `optc::dense_launch::DFlash2BatchIngestDesc` <-> `optc::kernels::DFlash2BatchIngestDesc`
 static_assert(kDFlash2BatchMaxSlots   == kd::kDFlash2BatchMaxSlots);
@@ -539,6 +541,30 @@ void launch_dense_gpu_top_logprobs(
     kd::launch_gpu_top_logprobs(
         d_logits, d_row_indices, d_chosen_ids, d_top_ks, d_out,
         n_rows, vocab_size, row_stride, uniform_top_k, stream);
+}
+
+void launch_dense_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream
+) {
+    kd::launch_apply_token_bitmask(d_logits, d_bitmask, vocab_size, stream);
+}
+
+void launch_dense_apply_token_bitmask_batch(
+    float* d_logits,
+    const uint32_t* d_bitmasks,
+    int n_rows,
+    int vocab_size,
+    size_t logit_row_stride,
+    size_t mask_row_stride_words,
+    const uint8_t* d_row_active,
+    cudaStream_t stream
+) {
+    kd::launch_apply_token_bitmask_batch(
+        d_logits, d_bitmasks, n_rows, vocab_size,
+        logit_row_stride, mask_row_stride_words, d_row_active, stream);
 }
 
 } // namespace optc::dense_launch

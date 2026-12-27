@@ -926,6 +926,7 @@ public:
 
     // Safely detach runner-owned telemetry callback before destroying the active IModelRunner!
     void detach_runner_callbacks() {
+        response_format_supported_.store(false, std::memory_order_release);
         std::lock_guard<std::mutex> lk(meta_mu_);
         telemetry_extra_cb_ = nullptr;
         tokenize_cb_ = nullptr;

@@ -15,6 +15,7 @@
 #include "vocab_block_v1.cuh"
 #include "cold_kv_deepselect.cuh"
 #include "gpu_top_logprobs.cuh"
+#include "token_mask.cuh"
 
 #include <cstddef>
 #include <cstring>
@@ -2317,6 +2318,30 @@ void launch_nemo_gpu_top_logprobs(
     optc::kernels::launch_gpu_top_logprobs(
         d_logits, d_row_indices, d_chosen_ids, d_top_ks, d_out,
         n_rows, vocab_size, row_stride, uniform_top_k, stream);
+}
+
+void launch_nemo_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream
+) {
+    optc::kernels::launch_apply_token_bitmask(d_logits, d_bitmask, vocab_size, stream);
+}
+
+void launch_nemo_apply_token_bitmask_batch(
+    float* d_logits,
+    const uint32_t* d_bitmasks,
+    int n_rows,
+    int vocab_size,
+    size_t logit_row_stride,
+    size_t mask_row_stride_words,
+    const uint8_t* d_row_active,
+    cudaStream_t stream
+) {
+    optc::kernels::launch_apply_token_bitmask_batch(
+        d_logits, d_bitmasks, n_rows, vocab_size,
+        logit_row_stride, mask_row_stride_words, d_row_active, stream);
 }
 
 void launch_while_init(

@@ -31,6 +31,7 @@
 #include "hc_dec_u1.cuh"
 #include "tidar_dual_mode.cuh"
 #include "gpu_top_logprobs.cuh"
+#include "token_mask.cuh"
 #include "../../src/runners/qwen4_batch_launchers.hpp"
 
 #include <array>
@@ -4267,6 +4268,7 @@ public:
     bool     use_lmhead_fused_topk256   = false; // OPTC_LMHEAD_FUSED_TOPK256: online 256-CTA Top-20 inside TC LMHead (rejected +0.09ms at T<=8)
     bool     use_lmhead_fused_topk680   = false; // OPTC_LMHEAD_FUSED_TOPK680: 680-CTA (170 SMs x 4) online Top-20 (-0.050ms @ T=16 vs TC+s20; opt-in, default 0 for T=8 smem8w & 256-blk server compat)
     bool     suppress_fused_topk_logits_ = false; // Track D5: forces full FP32 rt.scratch.logits when req.logprobs == true
+    const uint32_t* solo_token_bitmask_  = nullptr; // Track D5: active TVD=0 FSM bitmask for eager solo step (nullptr -> 0% overhead)
 
     // Track D5: Lazy GPU Top-K Logprobs Scratch (0 B idle; allocated ONLY on first logprobs call!)
     static constexpr int kGpuLogprobsMaxRows_ = 64;
@@ -10432,9 +10434,10 @@ public:
                                && (T_lm >= 6) && (T_lm <= 16)
                                && (lm_head.qlo != nullptr) && (lm_head.H >= 256) && ((lm_head.H % 256) == 0);
         const bool use_lm_tc = can_use_lmhead_tc(T_lm, force_tc_lmhead);
-        const bool use_lm_fused_topk680 = !extract_dist && !suppress_fused_topk_logits_ && allow_fused_topk256 && use_lmhead_fused_topk680
+        const bool has_solo_mask = (solo_token_bitmask_ != nullptr && T_lm == 1);
+        const bool use_lm_fused_topk680 = !extract_dist && !suppress_fused_topk_logits_ && !has_solo_mask && allow_fused_topk256 && use_lmhead_fused_topk680
                                        && use_lm_tc && (T_lm <= 16);
-        const bool use_lm_fused_topk256 = !extract_dist && !suppress_fused_topk_logits_ && allow_fused_topk256 && !use_lm_fused_topk680 && use_lmhead_fused_topk256
+        const bool use_lm_fused_topk256 = !extract_dist && !suppress_fused_topk_logits_ && !has_solo_mask && allow_fused_topk256 && !use_lm_fused_topk680 && use_lmhead_fused_topk256
                                        && use_lm_tc && (T_lm <= 16);
         int32_t* out_tok_dst = (out_tok_override != nullptr) ? out_tok_override : select_out_tokens(T_lm);
 
@@ -10471,6 +10474,9 @@ public:
                 kernels::launch_lm_head_int6_g32(
                     dY_lm, lm_head.qlo, lm_head.qhi, lm_head.sc, rt.scratch.logits,
                     T_lm, lm_head.V, lm_head.H, st_main);
+            }
+            if (has_solo_mask) {
+                kernels::launch_apply_token_bitmask(rt.scratch.logits, solo_token_bitmask_, lm_head.V, st_main);
             }
             if (extract_dist) {
                 kernels::TargetTopKDist* dist_dst = (d_topk_dist_mapped != nullptr) ? d_topk_dist_mapped : d_topk_dist_fallback;
@@ -10525,6 +10531,9 @@ public:
                     dY_lm, lm_head.qlo, lm_head.qhi, lm_head.sc, rt.scratch.logits,
                     T_lm, lm_head.V, lm_head.H, st_main);
             }
+            if (has_solo_mask) {
+                kernels::launch_apply_token_bitmask(rt.scratch.logits, solo_token_bitmask_, lm_head.V, st_main);
+            }
             const float eff_rep_pen = (sample_repetition_penalty > 0.0f && sample_repetition_penalty != 1.0f)
                                     ? sample_repetition_penalty : 0.0f;
             if (sample_top_k > kernels::kMaxGumbelTopK) {
@@ -10539,6 +10548,20 @@ public:
                     dPos_lm, out_tok_dst, T_lm, lm_head.V, sample_top_k, sample_temperature, sample_top_p, sample_seed, st_main,
                     dTokenCounts, dTokIn, sample_presence_penalty, sample_frequency_penalty, apply_batch_pen, sample_min_p, eff_rep_pen);
             }
+        } else if (has_solo_mask) {
+            if (use_lm_t1_v2) {
+                kernels::launch_lm_head_int6_g32_t1_v2(
+                    dY_lm, lm_head.qlo, lm_head.qhi, lm_head.sc, rt.scratch.logits,
+                    lm_head.V, lm_head.H, st_main);
+            } else {
+                kernels::launch_lm_head_int6_g32(
+                    dY_lm, lm_head.qlo, lm_head.qhi, lm_head.sc, rt.scratch.logits,
+                    T_lm, lm_head.V, lm_head.H, st_main);
+            }
+            kernels::launch_apply_token_bitmask(rt.scratch.logits, solo_token_bitmask_, lm_head.V, st_main);
+            kernels::launch_argmax_248k(
+                rt.scratch.logits, rt.scratch.argmax_blk_val, rt.scratch.argmax_blk_idx,
+                out_tok_dst, T_lm, lm_head.V, st_main);
         } else if (use_lm_r2_s1) {
             kernels::launch_lm_head_int6_g32(
                 dY_lm, lm_head.qlo, lm_head.qhi, lm_head.sc, rt.scratch.logits,
@@ -19398,7 +19421,7 @@ public:
         // decode_graphs[T] captures argmax_only=false, spec_read_only=false -> writes full FP32 rt.scratch.logits
         // unless fused top-k env overrides were enabled at capture time.
         const bool fused_topk_conflict = need_logits && (use_lmhead_fused_topk256 || use_lmhead_fused_topk680);
-        const bool use_graph = (!cold_kv_blocks_graph() && !need_topk64 && !fused_topk_conflict
+        const bool use_graph = (!cold_kv_blocks_graph() && !need_topk64 && !fused_topk_conflict && (solo_token_bitmask_ == nullptr)
                                 && git != decode_graphs.end()
                                 && (!graph_l0_overlap_ple || l0_overlap_valid));
         const bool use_l0_overlap = use_graph && l0_overlap_valid;
@@ -20096,6 +20119,34 @@ public:
         d_logprobs_raw_stash_rows_ = alloc_rows;
     }
 
+    // Track D5: Solo FSM bitmask helpers (0% overhead when solo_token_bitmask_ == nullptr)
+    void set_solo_token_bitmask(const uint32_t* d_mask) noexcept {
+        solo_token_bitmask_ = d_mask;
+    }
+
+    void apply_token_bitmask_on_logits(const uint32_t* d_mask) {
+        if (d_mask == nullptr || rt.scratch.logits == nullptr || rt.shape.vocab_size <= 0) return;
+        wait_pending_commit_on(st_main);
+        wait_pending_prefix_d2h_on(st_main);
+        kernels::launch_apply_token_bitmask(rt.scratch.logits, d_mask, rt.shape.vocab_size, st_main);
+    }
+
+    int32_t apply_token_bitmask_and_argmax_current_logits(const uint32_t* d_mask) {
+        if (rt.scratch.logits == nullptr || rt.shape.vocab_size <= 0) return 0;
+        wait_pending_commit_on(st_main);
+        wait_pending_prefix_d2h_on(st_main);
+        if (d_mask != nullptr) {
+            kernels::launch_apply_token_bitmask(rt.scratch.logits, d_mask, rt.shape.vocab_size, st_main);
+        }
+        kernels::launch_argmax_248k(
+            rt.scratch.logits, rt.scratch.argmax_blk_val, rt.scratch.argmax_blk_idx,
+            rt.scratch.out_tokens, 1, rt.shape.vocab_size, st_main);
+        int32_t tok = 0;
+        OPTC_CK(cudaMemcpyAsync(&tok, rt.scratch.out_tokens, sizeof(int32_t), cudaMemcpyDeviceToHost, st_main));
+        OPTC_CK(cudaStreamSynchronize(st_main));
+        return tok;
+    }
+
     // Track D5: On-GPU FP64 LSE Top-K Logprobs Extractor (`176 B/tok` D2H, 0 B idle!).
     void extract_top_logprobs(
         const int32_t* h_row_indices, // optional (nullptr => identity 0..n_rows-1)
@@ -20344,6 +20395,9 @@ public:
 #endif
         , const int32_t* raw_stash_emit_rows = nullptr
         , int n_raw_stash = 0
+        , const uint32_t* d_fsm_masks = nullptr
+        , size_t fsm_mask_stride = 0
+        , const uint8_t* d_fsm_active = nullptr
     ) {
         const auto& s = rt.shape;
         const int H     = s.hidden_size;
@@ -21035,15 +21089,28 @@ public:
             for (int si = 0; si < n_raw_stash; ++si) {
                 const int e_row = raw_stash_emit_rows[si];
                 if (e_row >= 0 && e_row < n_emit) {
+                    float* dst_row = d_logprobs_raw_stash_ + static_cast<size_t>(si) * static_cast<size_t>(lm_head.V);
                     OPTC_CK(cudaMemcpyAsync(
-                        d_logprobs_raw_stash_ + static_cast<size_t>(si) * static_cast<size_t>(lm_head.V),
+                        dst_row,
                         rt.scratch.logits + static_cast<size_t>(e_row) * static_cast<size_t>(lm_head.V),
                         row_bytes, cudaMemcpyDeviceToDevice, st_main));
+                    if (d_fsm_masks != nullptr && d_fsm_active != nullptr) {
+                        kernels::launch_apply_token_bitmask_batch(
+                            dst_row,
+                            d_fsm_masks + static_cast<size_t>(e_row) * fsm_mask_stride,
+                            1, lm_head.V, static_cast<size_t>(lm_head.V), fsm_mask_stride,
+                            d_fsm_active + e_row, st_main);
+                    }
                 }
             }
         }
         q4_batch::launch_qwen4_batch_apply_sparse_penalties(
             rt.scratch.logits, d_batch_sp_, d_emit_slots, penalties, n_emit, lm_head.V, st_main);
+        if (d_fsm_masks != nullptr && d_fsm_active != nullptr) {
+            kernels::launch_apply_token_bitmask_batch(
+                rt.scratch.logits, d_fsm_masks, n_emit, lm_head.V,
+                static_cast<size_t>(lm_head.V), fsm_mask_stride, d_fsm_active, st_main);
+        }
         q4_batch::launch_qwen4_batch_sample(
             rt.scratch.logits,
             rt.scratch.argmax_blk_val, rt.scratch.argmax_blk_idx,
@@ -21341,7 +21408,10 @@ public:
         PleNgramHistory* slot_ple_histories,
         int32_t* out_tokens,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* lp_out = nullptr
+        GpuTokenLogprobPod* lp_out = nullptr,
+        const uint32_t* d_fsm_masks = nullptr,
+        size_t fsm_mask_stride = 0,
+        const uint8_t* d_fsm_active = nullptr
     ) {
         if (B <= 0 || B > q4_batch::kQwen4BatchMaxSlots) {
             throw std::invalid_argument("OptcEngine::run_batched_decode_step: invalid B=" + std::to_string(B));
@@ -21378,7 +21448,8 @@ public:
             if (q4_batch::kQwen4BatchBuckets[bi] == B) { bucket_idx = bi; break; }
         }
         const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(q4_batch::kQwen4BatchGraphPenEntriesCap));
-        const bool use_graph = (bucket_idx >= 0) && (n_raw_stash == 0) && !pen_will_overflow && !canonical_prefix_invariant
+        const bool has_fsm_mask = (d_fsm_masks != nullptr && d_fsm_active != nullptr);
+        const bool use_graph = (bucket_idx >= 0) && (n_raw_stash == 0) && !pen_will_overflow && !has_fsm_mask && !canonical_prefix_invariant
                             && !optc_env_bool("OPTC_QWEN4_BATCH_NO_GRAPH", false);
         if (use_graph) {
             // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
@@ -21427,7 +21498,8 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
                                       , nullptr, nullptr
 #endif
-                                      , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash);
+                                      , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash
+                                      , d_fsm_masks, fsm_mask_stride, d_fsm_active);
         }
 
         if (any_lp) {
@@ -21467,7 +21539,10 @@ public:
         int32_t* out_tokens,
         void* single_seq_slot_ptr = nullptr,
         const int32_t* lp_top_ks = nullptr,
-        GpuTokenLogprobPod* lp_out = nullptr
+        GpuTokenLogprobPod* lp_out = nullptr,
+        const uint32_t* d_fsm_masks = nullptr,
+        size_t fsm_mask_stride = 0,
+        const uint8_t* d_fsm_active = nullptr
     ) {
         const int varlen_cap = batch_varlen_max_T();
         if (n_rows <= 0 || n_rows > varlen_cap || n_rows > q4_batch::kQwen4BatchMaxTokBudget ||
@@ -21557,7 +21632,8 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
                                   , nullptr, nullptr
 #endif
-                                  , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash);
+                                  , (n_raw_stash > 0) ? raw_stash_emit_rows.data() : nullptr, n_raw_stash
+                                  , d_fsm_masks, fsm_mask_stride, d_fsm_active);
         if (d_batch_stride_step_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
         }

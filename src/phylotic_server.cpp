@@ -1534,6 +1534,7 @@ private:
         srv_->set_tokenize_cb([tok_ref](const std::string& text) -> std::vector<int32_t> {
             return tok_ref ? tok_ref->encode(text) : std::vector<int32_t>{};
         });
+        srv_->set_response_format_supported(raw->batch_capabilities().supports_response_format);
     }
 
     std::string active_model_path_copy() const {

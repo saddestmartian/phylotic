@@ -742,6 +742,22 @@ extern void launch_nemo_gpu_top_logprobs(
     int uniform_top_k,
     cudaStream_t stream);
 
+extern void launch_nemo_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream);
+
+extern void launch_nemo_apply_token_bitmask_batch(
+    float* d_logits,
+    const uint32_t* d_bitmasks,
+    int n_rows,
+    int vocab_size,
+    size_t logit_row_stride,
+    size_t mask_row_stride_words,
+    const uint8_t* d_row_active,
+    cudaStream_t stream);
+
 extern void launch_while_init(
     WhileControlDevice* d_ctrl, SampleParamsDevice* d_sp,
     int32_t* d_tok_in, int32_t* d_pos_ids, int32_t* d_token_counts,

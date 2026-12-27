@@ -28,6 +28,9 @@
 #include "optc/json_mini.hpp"
 #include "optc/json_schema_fsm.hpp"
 #include "optc/model_runner.hpp"
+#ifdef __CUDACC__
+#include "optc/fsm_gpu_runtime.hpp"
+#endif
 #include "optc/tokenizer.hpp"
 
 #ifdef __CUDACC__
@@ -880,7 +883,85 @@ void test_json_schema_fsm_core(const std::string& fixtures_dir) {
         cfsm->bind_tokenizer(syn2);
         CHECK(cfsm->compute_allowed_mask(m2) > 0);
         CHECK(cfsm->cache_size() == 1u);
-        std::printf("[PASS] JsonSchemaFsm chained-$ref/cycle/nested-oneOf/num-spelling/cache-invalidation\n");
+
+        // Unsatisfiable required `false` property must be rejected at compile time (fail-closed HTTP 400).
+        {
+            std::string uerr;
+            auto unsat = JsonSchemaFsm::from_schema_json(
+                R"({"type":"object","properties":{"x":false},"required":["x"]})", nullptr, &uerr);
+            CHECK(unsat == nullptr && !uerr.empty());
+        }
+
+        // Optional thinking token (Mistral `[THINK]...[/THINK]` path): allows EITHER `[THINK]` -> InThinking -> `[/THINK]` -> JSON
+        // OR direct JSON at token 0 without deadlocking! Also verify compute_allowed_mask() bit + LRU key separation + reset().
+        auto vidx1 = JsonSchemaFsm::build_vocab_index(syn1);
+        auto opt_fsm = JsonSchemaFsm::from_schema_json(R"({"type":"object","properties":{"k":{"type":"integer"}},"required":["k"],"additionalProperties":false})");
+        CHECK(opt_fsm != nullptr);
+        opt_fsm->bind_vocab_index(syn1, vidx1);
+        const int32_t t_open_spec = syn1.non_eos_special_id();
+        opt_fsm->allow_optional_thinking_token(t_open_spec, "</think>");
+        CHECK(!opt_fsm->in_thinking_prefix());
+        CHECK(opt_fsm->is_token_allowed(t_open_spec));
+        CHECK(opt_fsm->is_token_allowed(static_cast<int32_t>('{')));
+        std::vector<uint32_t> opt_mask0, opt_mask1, opt_mask_reset;
+        CHECK(opt_fsm->compute_allowed_mask(opt_mask0) > 0u);
+        CHECK((opt_mask0[static_cast<size_t>(t_open_spec) >> 5] & (1u << (t_open_spec & 31))) != 0u);
+        // Branch A: skip thinking -> emit whitespace or '{' -> open-think bit MUST clear and NOT collide in LRU cache!
+        {
+            auto direct = opt_fsm->clone();
+            CHECK(direct.advance_token(static_cast<int32_t>(' ')));
+            CHECK(direct.compute_allowed_mask(opt_mask1) > 0u);
+            CHECK((opt_mask1[static_cast<size_t>(t_open_spec) >> 5] & (1u << (t_open_spec & 31))) == 0u);
+            CHECK(!direct.is_token_allowed(t_open_spec));
+            CHECK(direct.advance_token(static_cast<int32_t>('{')));
+            CHECK(direct.advance_bytes(R"("k":7})"));
+            CHECK(direct.is_accepting());
+            // reset() restores at_start=true so open-think token is allowed again
+            direct.reset();
+            CHECK(direct.compute_allowed_mask(opt_mask_reset) > 0u);
+            CHECK((opt_mask_reset[static_cast<size_t>(t_open_spec) >> 5] & (1u << (t_open_spec & 31))) != 0u);
+        }
+        // Branch B: emit optional open-think token at token 0 -> enters InThinking -> closes `</think>` -> enforces JSON!
+        {
+            auto with_think = opt_fsm->clone();
+            CHECK(with_think.advance_token(t_open_spec));
+            CHECK(with_think.in_thinking_prefix());
+            CHECK(with_think.advance_bytes("reasoning freely... </think>"));
+            CHECK(!with_think.in_thinking_prefix());
+            CHECK(!with_think.can_advance_bytes("not_json"));
+            CHECK(with_think.advance_bytes(R"({"k":9})"));
+            CHECK(with_think.is_accepting());
+        }
+#ifdef __CUDACC__
+        // FsmVocabCache + create_configured_fsm + fail-closed FsmGpuMaskBuffer checks
+        {
+            FsmVocabCache vc;
+            ResponseFormatSpec rfs;
+            rfs.kind = ResponseFormatKind::JsonSchema;
+            rfs.schema_json = R"({"type":"object","properties":{"k":{"type":"integer"}},"required":["k"],"additionalProperties":false})";
+            auto f_q4 = create_configured_fsm(rfs, syn1, vc, "qwen4_exp", /*enable_thinking=*/true, /*use_raw_prompt=*/false);
+            CHECK(f_q4 != nullptr && f_q4->in_thinking_prefix());
+            auto f_raw = create_configured_fsm(rfs, syn1, vc, "qwen4_exp", /*enable_thinking=*/true, /*use_raw_prompt=*/true);
+            CHECK(f_raw != nullptr && !f_raw->in_thinking_prefix());
+            auto f_fn = create_configured_fsm(rfs, syn1, vc, "flash_next_exl3", /*enable_thinking=*/true, /*use_raw_prompt=*/false);
+            CHECK(f_fn != nullptr && f_fn->in_thinking_prefix());
+            auto f_dh = create_configured_fsm(rfs, syn1, vc, "dense_hybrid", /*enable_thinking=*/false, /*use_raw_prompt=*/false);
+            CHECK(f_dh != nullptr && !f_dh->in_thinking_prefix());
+
+            // Fail-closed check: dead FSM must throw instead of silently returning nullptr (unmasked TVD>0).
+            CHECK(!f_raw->advance_bytes("NOT_JSON"));
+            CHECK(f_raw->is_dead());
+            FsmGpuMaskBuffer buf;
+            bool threw_dead = false;
+            try {
+                (void)buf.upload_single(*f_raw, syn1.vocab_size(), nullptr);
+            } catch (const std::runtime_error&) {
+                threw_dead = true;
+            }
+            CHECK(threw_dead);
+        }
+#endif
+        std::printf("[PASS] JsonSchemaFsm chained-$ref/cycle/nested-oneOf/num-spelling/cache-invalidation/opt-think/fail-closed\n");
     }
 
     // 5. Exact Token-Mask Oracle Verification + LRU Cache O(1) Hit + Speculative TVD=0 Snapshot/Restore

@@ -136,6 +136,7 @@ struct SampleParamsDevice {
     uint64_t seed;
     float    presence_penalty;
     float    frequency_penalty;
+    float    repetition_penalty;
 };
 
 struct alignas(64) WhileControlDevice {
@@ -1042,6 +1043,22 @@ void launch_dense_gpu_top_logprobs(
     int vocab_size,
     size_t row_stride,
     int uniform_top_k,
+    cudaStream_t stream = nullptr);
+
+void launch_dense_apply_token_bitmask(
+    float* d_logits,
+    const uint32_t* d_bitmask,
+    int vocab_size,
+    cudaStream_t stream = nullptr);
+
+void launch_dense_apply_token_bitmask_batch(
+    float* d_logits,
+    const uint32_t* d_bitmasks,
+    int n_rows,
+    int vocab_size,
+    size_t logit_row_stride,
+    size_t mask_row_stride_words,
+    const uint8_t* d_row_active,
     cudaStream_t stream = nullptr);
 
 } // namespace optc::dense_launch

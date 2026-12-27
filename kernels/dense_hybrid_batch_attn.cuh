@@ -117,6 +117,7 @@ struct SampleParamsDevice {
     uint64_t seed;
     float    presence_penalty;
     float    frequency_penalty;
+    float    repetition_penalty;
 };
 
 namespace detail {
@@ -2638,7 +2639,7 @@ void dense_batch_sample_topk_stage1_kernel(
         sp = d_sp[t];
     } else {
         sp.top_k = 1; sp.temperature = 0.0f; sp.top_p = 1.0f; sp.min_p = 0.0f;
-        sp.seed = 0ULL; sp.presence_penalty = 0.0f; sp.frequency_penalty = 0.0f;
+        sp.seed = 0ULL; sp.presence_penalty = 0.0f; sp.frequency_penalty = 0.0f; sp.repetition_penalty = 1.0f;
     }
 
     const int K = (sp.temperature <= 0.0f) ? 1 : max(1, min(sp.top_k, kMaxTopK));
@@ -2674,9 +2675,10 @@ void dense_batch_sample_topk_stage1_kernel(
     __shared__ uint32_t sh_eq_cnt;
 
     const bool has_csr  = (penalties.entries != nullptr && penalties.row_offsets != nullptr);
+    const bool has_rep  = (sp.repetition_penalty > 0.0f && sp.repetition_penalty != 1.0f);
     const bool pen_flag = (penalties.use_pen != nullptr)
         ? (__ldg(penalties.use_pen + t) != 0)
-        : (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f);
+        : (sp.presence_penalty != 0.0f || sp.frequency_penalty != 0.0f || has_rep);
     const int32_t pen_beg = (has_csr && pen_flag) ? __ldg(penalties.row_offsets + t) : 0;
     const int32_t pen_end = (has_csr && pen_flag) ? __ldg(penalties.row_offsets + t + 1) : 0;
     const int32_t n_pen   = (pen_end > pen_beg) ? (pen_end - pen_beg) : 0;
@@ -2716,6 +2718,9 @@ void dense_batch_sample_topk_stage1_kernel(
                 }
             }
             if (c > 0) {
+                if (has_rep) {
+                    v = (v > 0.0f) ? (v / sp.repetition_penalty) : (v * sp.repetition_penalty);
+                }
                 v -= sp.presence_penalty + sp.frequency_penalty * static_cast<float>(c);
             }
         }
@@ -3013,7 +3018,7 @@ void dense_batch_sample_topk_stage2_kernel(
         sp = d_sp[t];
     } else {
         sp.top_k = 1; sp.temperature = 0.0f; sp.top_p = 1.0f; sp.min_p = 0.0f;
-        sp.seed = 0ULL; sp.presence_penalty = 0.0f; sp.frequency_penalty = 0.0f;
+        sp.seed = 0ULL; sp.presence_penalty = 0.0f; sp.frequency_penalty = 0.0f; sp.repetition_penalty = 1.0f;
     }
     const int K = (sp.temperature <= 0.0f) ? 1 : max(1, min(sp.top_k, kMaxTopK));
 
