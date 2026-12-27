@@ -699,6 +699,71 @@ extern cudaError_t qsa_compact_tree_all_layers(
     int n_qsa_layers, int Hkv, int tail_pages, int max_idx_blocks, int raw_ring_mask,
     float rope_theta, float eps, int host_n_commit, int host_pre_anchor, cudaStream_t stream);
 
+// E8-2 (`nvfp4` Block-16) & E8-3 (`k6v4` Asymmetric 6b K / 4b V) Flash-Next QSA KV Launchers
+extern void qsa_nvfp4_tail_write_kv(
+    const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
+    uint8_t* KV_pages_nvfp4, float* KV_pages_sc, const int32_t* page_table,
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream);
+
+extern cudaError_t qsa_nvfp4_tail_decode(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
+    int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+
+extern cudaError_t qsa_nvfp4_tail_sparse_prefill(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream);
+
+extern cudaError_t qsa_nvfp4_tree_decode_plan(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K_tree, const __nv_bfloat16* V_tree,
+    const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    const __half* K_tail, const __half* V_tail, const int32_t* tail_page_ids, int tail_pages,
+    const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
+    const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
+    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+
+extern cudaError_t qsa_nvfp4_compact_tree_all_layers(
+    const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,
+    const int32_t* win_path, const int32_t* d_n_commit, const int32_t* d_pre_anchor,
+    int n_qsa_layers, int Hkv, int tail_pages, int max_idx_blocks, int raw_ring_mask,
+    float rope_theta, float eps, int host_n_commit, int host_pre_anchor, cudaStream_t stream);
+
+extern void qsa_k6v4_tail_write_kv(
+    const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
+    uint8_t* KV_pages_k6v4, float* KV_pages_sc, const int32_t* page_table,
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream);
+
+extern cudaError_t qsa_k6v4_tail_decode(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
+    int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+
+extern cudaError_t qsa_k6v4_tail_sparse_prefill(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream);
+
+extern cudaError_t qsa_k6v4_tree_decode_plan(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K_tree, const __nv_bfloat16* V_tree,
+    const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    const __half* K_tail, const __half* V_tail, const int32_t* tail_page_ids, int tail_pages,
+    const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
+    const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
+    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream);
+
+extern cudaError_t qsa_k6v4_compact_tree_all_layers(
+    const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,
+    const int32_t* win_path, const int32_t* d_n_commit, const int32_t* d_pre_anchor,
+    int n_qsa_layers, int Hkv, int tail_pages, int max_idx_blocks, int raw_ring_mask,
+    float rope_theta, float eps, int host_n_commit, int host_pre_anchor, cudaStream_t stream);
+
 extern void qsa_k_raw_tail_xfer(
     float* k_raw_ring, float* packed_rem, int start_pos, int rem_cnt,
     int raw_ring_mask, bool to_ring, cudaStream_t stream);
@@ -876,8 +941,16 @@ extern void ple_store_fetch_row_ids_async_h2d(
     uint16_t* d_dst_u16, cudaStream_t stream);
 
 // ============================================================================
-// Group D: Track D3b (`A7-v2`) DeepSelect v2 + StrideKV Bridge (`flash_next_ops_kernels.cu`)
+// Group D: Track D3b (`A7-v2`) & D3a-3 (Tier-3 NVMe Spill) DeepSelect v2 Bridge (`flash_next_ops_kernels.cu`)
 // ============================================================================
+struct ColdKvTier3ConfigPod {
+    bool        enabled           = false;
+    const char* spill_dir         = nullptr;
+    size_t      ram_budget_bytes  = 0;
+    size_t      nvme_budget_bytes = 0;
+    size_t      staging_mb        = 16;
+};
+
 struct ColdKvV2Handle;
 extern ColdKvV2Handle* cold_kv_v2_create();
 extern void cold_kv_v2_destroy(ColdKvV2Handle* h) noexcept;
@@ -890,7 +963,12 @@ extern void cold_kv_v2_init_k4v4(
     int max_bs,
     int max_topk,
     int io_depth,
-    int stride_s);
+    int stride_s,
+    const ColdKvTier3ConfigPod* tier3 = nullptr);
+extern bool cold_kv_v2_tier3_enabled(const ColdKvV2Handle* h) noexcept;
+extern bool cold_kv_v2_stage_tier3_blocks(
+    ColdKvV2Handle* h, int qi, const int32_t* host_needed_blks, int count, cudaStream_t stream = nullptr);
+extern int32_t* cold_kv_v2_d_blk_to_ram_slot(const ColdKvV2Handle* h, int qi) noexcept;
 extern void cold_kv_v2_reset(ColdKvV2Handle* h);
 extern void cold_kv_v2_reset_layer(ColdKvV2Handle* h, int qi, cudaStream_t stream);
 extern void cold_kv_v2_flush_linear_k4v4_to_uva(

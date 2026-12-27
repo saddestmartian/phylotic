@@ -104,22 +104,25 @@ static bool vec_contains(const std::vector<RequestedKvMode>& v, RequestedKvMode 
 static void test_supported_modes_table() {
     const auto qwen4 = supported_kv_modes_for_arch(ArchFamily::QWEN4_EXP);
     CHECK(qwen4 == (std::vector<RequestedKvMode>{
-        RequestedKvMode::Bf16, RequestedKvMode::K8v8, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+        RequestedKvMode::Bf16, RequestedKvMode::K8v8, RequestedKvMode::Nvfp4,
+        RequestedKvMode::K6v4, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
 
     const auto muse = supported_kv_modes_for_arch(ArchFamily::DENSE_HYBRID);
     CHECK(muse == (std::vector<RequestedKvMode>{
-        RequestedKvMode::Bf16, RequestedKvMode::K8v8, RequestedKvMode::Nvfp4, RequestedKvMode::K4v4}));
+        RequestedKvMode::Bf16, RequestedKvMode::K8v8, RequestedKvMode::Nvfp4,
+        RequestedKvMode::K6v4, RequestedKvMode::K4v4}));
 
     const auto nano = supported_kv_modes_for_arch(ArchFamily::NEMOCHONK_LATENT_MOE);
     CHECK(nano == (std::vector<RequestedKvMode>{
-        RequestedKvMode::Fp16, RequestedKvMode::K8v8, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+        RequestedKvMode::Fp16, RequestedKvMode::K8v8, RequestedKvMode::Nvfp4,
+        RequestedKvMode::K6v4, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
 
     const auto fn = supported_kv_modes_for_arch(ArchFamily::FLASH_NEXT_EXL3);
     CHECK(fn == (std::vector<RequestedKvMode>{
-        RequestedKvMode::K4v4, RequestedKvMode::Defect}));
+        RequestedKvMode::Nvfp4, RequestedKvMode::K6v4, RequestedKvMode::K4v4, RequestedKvMode::Defect}));
 
     const auto muse_names = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
-    CHECK(muse_names == (std::vector<std::string>{"bf16", "k8v8", "nvfp4", "k4v4"}));
+    CHECK(muse_names == (std::vector<std::string>{"bf16", "k8v8", "nvfp4", "k6v4", "k4v4"}));
 
     const auto bad_arch = supported_kv_modes_for_arch(static_cast<ArchFamily>(99));
     CHECK(bad_arch.empty());
@@ -172,24 +175,31 @@ static void test_validate_kv_mode_matrix() {
         }
     }
 
-    // Explicit regression assertions for all 5 previously silent fallback bugs:
+    // Explicit regression assertions for Wave 2 E8-2/E8-3 parity + fail-closed unsupported modes:
     std::string err;
-    // Bug 1: Qwen4 + nvfp4 previously fell back to bf16
-    CHECK(!validate_kv_mode_for_arch(ArchFamily::QWEN4_EXP, RequestedKvMode::Nvfp4, err));
-    CHECK(err.find("qwen4_exp") != std::string::npos && err.find("nvfp4") != std::string::npos);
-    // Bug 2: Muse + defect previously warned and fell back to nvfp4
+    // E8-2/E8-3: NVFP4 and K6V4 are now accepted across ALL 4 architectures!
+    for (ArchFamily arch : all_arches) {
+        CHECK(validate_kv_mode_for_arch(arch, RequestedKvMode::Nvfp4, err));
+        CHECK(err.empty());
+        CHECK(validate_kv_mode_for_arch(arch, RequestedKvMode::K6v4, err));
+        CHECK(err.empty());
+    }
+    // Unsupported pairs MUST still fail closed with full supported-mode enumeration:
+    // Qwen4 + fp16
+    CHECK(!validate_kv_mode_for_arch(ArchFamily::QWEN4_EXP, RequestedKvMode::Fp16, err));
+    CHECK(err.find("qwen4_exp") != std::string::npos && err.find("fp16") != std::string::npos);
+    // Muse + defect (and fp16)
     CHECK(!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, RequestedKvMode::Defect, err));
     CHECK(err.find("dense_hybrid") != std::string::npos && err.find("defect") != std::string::npos);
-    // Bug 3: Nano + bf16 previously silently aliased to fp16
+    // Nano + bf16
     CHECK(!validate_kv_mode_for_arch(ArchFamily::NEMOCHONK_LATENT_MOE, RequestedKvMode::Bf16, err));
     CHECK(err.find("nemochonk_latent_moe") != std::string::npos && err.find("fp16") != std::string::npos);
-    // Bug 4: Nano + nvfp4 previously fell back to fp16
-    CHECK(!validate_kv_mode_for_arch(ArchFamily::NEMOCHONK_LATENT_MOE, RequestedKvMode::Nvfp4, err));
-    // Bug 5: Flash-Next + bf16/k8v8/nvfp4 previously silently ignored -> k4v4
+    // Flash-Next + bf16/fp16/k8v8
     CHECK(!validate_kv_mode_for_arch(ArchFamily::FLASH_NEXT_EXL3, RequestedKvMode::Bf16, err));
+    CHECK(!validate_kv_mode_for_arch(ArchFamily::FLASH_NEXT_EXL3, RequestedKvMode::Fp16, err));
     CHECK(!validate_kv_mode_for_arch(ArchFamily::FLASH_NEXT_EXL3, RequestedKvMode::K8v8, err));
-    CHECK(!validate_kv_mode_for_arch(ArchFamily::FLASH_NEXT_EXL3, RequestedKvMode::Nvfp4, err));
-    CHECK(err.find("flash_next_exl3") != std::string::npos && err.find("k4v4") != std::string::npos && err.find("defect") != std::string::npos);
+    CHECK(err.find("flash_next_exl3") != std::string::npos && err.find("nvfp4") != std::string::npos &&
+          err.find("k6v4") != std::string::npos && err.find("k4v4") != std::string::npos && err.find("defect") != std::string::npos);
 
     // Unknown architecture must fail closed even for Auto.
     CHECK(!validate_kv_mode_for_arch(static_cast<ArchFamily>(99), RequestedKvMode::Auto, err));
@@ -236,6 +246,11 @@ static void test_server_config_sync_and_d3a_fields() {
     CHECK(!cfg.nvfp4_kv && !cfg.defect_kv && !cfg.k4v4_only_kv && !cfg.k8v8_only_kv && cfg.k8v8_only_explicit_off);
     CHECK(effective_requested_kv_mode(cfg) == RequestedKvMode::Fp16);
 
+    apply_requested_kv_mode(cfg, RequestedKvMode::K6v4);
+    CHECK(cfg.requested_kv_mode == RequestedKvMode::K6v4);
+    CHECK(!cfg.nvfp4_kv && !cfg.defect_kv && !cfg.k4v4_only_kv && !cfg.k8v8_only_kv && cfg.k8v8_only_explicit_off);
+    CHECK(effective_requested_kv_mode(cfg) == RequestedKvMode::K6v4);
+
     apply_requested_kv_mode(cfg, RequestedKvMode::Auto);
     CHECK(cfg.requested_kv_mode == RequestedKvMode::Auto);
     CHECK(!cfg.nvfp4_kv && !cfg.defect_kv && !cfg.k4v4_only_kv && !cfg.k8v8_only_kv && !cfg.k8v8_only_explicit_off);
@@ -247,7 +262,7 @@ static void test_server_config_sync_and_d3a_fields() {
 
     RunnerInfo ri;
     ri.supported_kv_modes = supported_kv_mode_names_for_arch(ArchFamily::QWEN4_EXP);
-    CHECK(ri.supported_kv_modes.size() == 4);
+    CHECK(ri.supported_kv_modes.size() == 6);
     std::printf("  [PASS 4/4] ServerConfig KV-flag sync + legacy bool fallback + D3a fields + RunnerInfo::supported_kv_modes\n");
 }
 

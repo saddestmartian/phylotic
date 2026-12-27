@@ -672,6 +672,8 @@ struct EngineProxy {
     bool& k8v8_only_kv;
     bool& k4v4_only_kv;
     bool& defect_only_kv;
+    bool& nvfp4_only_kv;
+    bool& k6v4_only_kv;
     bool& vocab_block_embed;
     uint64_t& defect_kv_cb_hash;
     bool& use_lsa_indexer;
@@ -679,6 +681,10 @@ struct EngineProxy {
     int& cold_kv_hot_blocks;
     bool& cold_kv_prefetch;
     int& kv_retrieve_stride;
+    std::string& cold_kv_spill_dir;
+    double& cold_kv_ram_gb;
+    double& cold_kv_nvme_gb;
+    size_t& prefix_ram_mb;
     int& sample_top_k;
     float& sample_temperature;
     float& sample_top_p;
@@ -741,7 +747,7 @@ struct EngineProxy {
     void attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox> store, size_t vram_cache_mb = 0, bool start_bg_warm = true);
     void enable_ple_vram_cache(size_t cache_mb);
     void prefetch_anchor_ple_async(int32_t anchor_tok);
-    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false);
+    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false, bool nvfp4_only = false, bool k6v4_only = false);
     const __nv_bfloat16* last_layer_dX() const noexcept;
     const __nv_bfloat16* embed_weight_device() const noexcept;
     LmHeadInt6View lm_head_int6_view() const noexcept;
@@ -762,6 +768,7 @@ struct EngineProxy {
     bool save_prefix_checkpoint_z1(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1, bool save_l2 = false);
     void save_prefix_snapshot(const std::vector<int32_t>& ids, int logits_row = 0, int tap_T = -1);
     bool try_restore_prefix(const std::vector<int32_t>& ids);
+    int try_restore_longest_prefix(const std::vector<int32_t>& ids, bool* out_is_exact = nullptr);
     void configure_disk_kv_cache(const std::string& cache_dir, size_t max_gb, const std::string& model_fingerprint, const std::string& kv_mode);
     size_t flush_prefix_cache_to_disk();
     size_t warm_prefix_cache_from_disk();

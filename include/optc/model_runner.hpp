@@ -117,6 +117,8 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
             return {
                 RequestedKvMode::Bf16,
                 RequestedKvMode::K8v8,
+                RequestedKvMode::Nvfp4,
+                RequestedKvMode::K6v4,
                 RequestedKvMode::K4v4,
                 RequestedKvMode::Defect,
             };
@@ -125,17 +127,22 @@ inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch)
                 RequestedKvMode::Bf16,
                 RequestedKvMode::K8v8,
                 RequestedKvMode::Nvfp4,
+                RequestedKvMode::K6v4,
                 RequestedKvMode::K4v4,
             };
         case ArchFamily::NEMOCHONK_LATENT_MOE:
             return {
                 RequestedKvMode::Fp16,
                 RequestedKvMode::K8v8,
+                RequestedKvMode::Nvfp4,
+                RequestedKvMode::K6v4,
                 RequestedKvMode::K4v4,
                 RequestedKvMode::Defect,
             };
         case ArchFamily::FLASH_NEXT_EXL3:
             return {
+                RequestedKvMode::Nvfp4,
+                RequestedKvMode::K6v4,
                 RequestedKvMode::K4v4,
                 RequestedKvMode::Defect,
             };

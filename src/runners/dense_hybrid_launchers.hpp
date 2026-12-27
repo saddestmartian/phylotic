@@ -74,6 +74,7 @@ enum DenseKvMode : int {
     DENSE_KV_K8V8  = 1,
     DENSE_KV_K4V4  = 2,
     DENSE_KV_NVFP4 = 3,
+    DENSE_KV_K6V4  = 4,
 };
 
 struct DFlash2Nvfp4KvSliceBatchDesc {
