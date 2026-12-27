@@ -3844,6 +3844,59 @@ static void run_suite7_2seg_cuda_graph_determinism() {
           pool.stats().active_pages, slab.stats().active_slots);
 }
 
+// ============================================================================
+// Suite 8 (Wave F3-0): Vectorized `uint4` PLE Wait/Copy Bit-Exact Parity
+// ============================================================================
+void run_suite8_f3_ple_wait_copy_fast() {
+    std::printf("\n--- Suite 8 (Wave F3-0): ple_wait_copy fast uint4 vs legacy scalar ---\n");
+    namespace fl = optc::fn_launch;
+    fl::PleServiceMappedIO* h_io = nullptr;
+    fl::PleServiceMappedIO* d_io = nullptr;
+    fl::PleHistDevice* d_hist = nullptr;
+    uint16_t* d_dst_slow = nullptr;
+    uint16_t* d_dst_fast = nullptr;
+
+    CHECK_CUDA(cudaHostAlloc(&h_io, sizeof(fl::PleServiceMappedIO), cudaHostAllocMapped));
+    std::memset(h_io, 0, sizeof(fl::PleServiceMappedIO));
+    CHECK_CUDA(cudaHostGetDevicePointer(&d_io, h_io, 0));
+    CHECK_CUDA(cudaMalloc(&d_hist, sizeof(fl::PleHistDevice)));
+    const size_t max_u16 = static_cast<size_t>(fl::kMaxSpecCap) * 16ULL * 31ULL;
+    CHECK_CUDA(cudaMalloc(&d_dst_slow, max_u16 * sizeof(uint16_t)));
+    CHECK_CUDA(cudaMalloc(&d_dst_fast, max_u16 * sizeof(uint16_t)));
+
+    uint32_t rng = 0xF3005123u;
+    for (size_t i = 0; i < max_u16; ++i) {
+        h_io->raw_u16[i] = static_cast<uint16_t>(xorshift32(rng) & 0xFFFFu);
+    }
+
+    for (int T : {1, 8, 16, 64}) {
+        fl::PleHistDevice hh{0, 0, 7u, 0u};
+        CHECK_CUDA(cudaMemcpy(d_hist, &hh, sizeof(hh), cudaMemcpyHostToDevice));
+        h_io->ack_seq = 7u;
+        CHECK_CUDA(cudaMemset(d_dst_slow, 0, max_u16 * sizeof(uint16_t)));
+        CHECK_CUDA(cudaMemset(d_dst_fast, 0, max_u16 * sizeof(uint16_t)));
+
+        fl::ple_wait_copy(d_hist, d_io, d_dst_slow, T, nullptr, nullptr, /*fast_mode=*/false);
+        fl::ple_wait_copy(d_hist, d_io, d_dst_fast, T, nullptr, nullptr, /*fast_mode=*/true);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        const size_t n = static_cast<size_t>(T) * 16ULL * 31ULL;
+        std::vector<uint16_t> h_slow(n), h_fast(n);
+        CHECK_CUDA(cudaMemcpy(h_slow.data(), d_dst_slow, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_fast.data(), d_dst_fast, n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+        CHECK(std::memcmp(h_slow.data(), h_fast.data(), n * sizeof(uint16_t)) == 0,
+              "ple_wait_copy fast_mode mismatch at T=%d", T);
+        CHECK(std::memcmp(h_io->raw_u16, h_fast.data(), n * sizeof(uint16_t)) == 0,
+              "ple_wait_copy fast_mode source mismatch at T=%d", T);
+    }
+
+    CHECK_CUDA(cudaFree(d_dst_fast));
+    CHECK_CUDA(cudaFree(d_dst_slow));
+    CHECK_CUDA(cudaFree(d_hist));
+    CHECK_CUDA(cudaFreeHost(h_io));
+    std::printf("[PASS] Suite 8: ple_wait_copy fast uint4 bit-exact across T={1,8,16,64}\n");
+}
+
 } // namespace
 
 int main() {
@@ -3862,8 +3915,9 @@ int main() {
     run_suite5_coalesced_nvme_ple();
     run_suite6_penalties_and_sampler();
     run_suite7_2seg_cuda_graph_determinism();
+    run_suite8_f3_ple_wait_copy_fast();
 
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("\nALL 7 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
+    std::printf("\nALL 8 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
     return 0;
 }

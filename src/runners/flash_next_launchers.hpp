@@ -100,7 +100,6 @@ struct alignas(64) SpecWhileMappedIO {
 
 struct alignas(64) PleServiceMappedIO {
     volatile uint32_t req_seq;
-    volatile uint32_t ack_seq;
     volatile uint32_t root_req_seq;
     volatile int32_t  root_tok;
     volatile int32_t  root_hist_prev1;
@@ -111,6 +110,7 @@ struct alignas(64) PleServiceMappedIO {
     volatile int32_t  hist_prev2;
     volatile int32_t  tok_ids[kMaxSpecCap];
     volatile int32_t  parent_idx[kPleTreeMaxT];
+    alignas(64) volatile uint32_t ack_seq; // Isolated cache line: eliminates GPU poll <-> host write snooping!
     alignas(64) uint16_t raw_u16[kMaxSpecCap * 16 * 31];
 };
 
@@ -507,7 +507,8 @@ extern void ple_req_publish(
 
 extern void ple_wait_copy(
     const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
-    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq, cudaStream_t stream);
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq, cudaStream_t stream,
+    bool fast_mode = false);
 
 // Router Top-K CSR
 extern cudaError_t router_topk_csr(
@@ -532,6 +533,14 @@ extern cudaError_t gdn_step_tree_dfs_plan(
     const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const DFlash2TreePlanPod* plan, const __half* z_in, const float* norm_w,
     __half* Y_out, int T, int Hk, int Hv, float eps,
+    const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
+    float* dec_dst, float* beta_dst, cudaStream_t stream);
+
+extern cudaError_t gdn_step_tree_wy_plan(
+    const float* S_live,
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const DFlash2TreePlanPod* plan, const __half* z_in, const float* norm_w,
+    float* Y_raw_scratch, __half* Y_out, int T, int Hk, int Hv, float eps,
     const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
     float* dec_dst, float* beta_dst, cudaStream_t stream);
 
@@ -566,6 +575,14 @@ extern void gdn_tc_prefill_ck16(
     float* S, void* ws, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const float* decay, const float* beta, float* Y_raw,
     int T, int Hk, int Hv, cudaStream_t stream);
+
+extern void gdn_sam_ck64_ro_a5_sigmoid(
+    const float* S_live, void* ws_raw,
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const float* decay, const float* beta,
+    const __half* Z_in, const float* norm_w,
+    __nv_bfloat16* Y_raw_bf16, __half* Y_out,
+    int T, int Hk, int Hv, float eps, cudaStream_t stream);
 
 extern void gdn_prefill_ck64_v2_sigmoid(
     float* S, void* ws_raw,
@@ -751,13 +768,15 @@ extern void while_init(
     int32_t* d_tok_in, int32_t* d_pos_ids, int32_t* d_token_counts, PleHistDevice* d_ple_hist,
     SampleParamsDevice sp_val, WhileControlDevice ctrl_val,
     int32_t init_tok, int32_t init_pos, int32_t hist_prev1, int32_t hist_prev2,
-    uint32_t init_req_seq, cudaStream_t stream);
+    uint32_t init_req_seq, cudaStream_t stream,
+    PleServiceMappedIO* d_ple_io_early = nullptr);
 
 extern void while_epilogue(
     const int32_t* d_out_tok, int32_t* d_tok_in, int32_t* d_pos_ids,
     int32_t* d_token_counts, PleHistDevice* d_ple_hist, WhileControlDevice* d_ctrl,
     volatile int32_t* mapped_ring, const volatile int32_t* host_cancel,
-    cudaGraphConditionalHandle while_handle, cudaStream_t stream);
+    cudaGraphConditionalHandle while_handle, cudaStream_t stream,
+    PleServiceMappedIO* d_ple_io_early = nullptr);
 
 extern void spec_while_init(
     SpecWhileControlDevice* d_ctrl, SampleParamsDevice* d_sp,
@@ -837,6 +856,9 @@ extern uint64_t ple_store_submit_ng3_root(
 extern void ple_store_fetch_ng3_inline(
     PleStoreHandle* h, const int32_t* toks, int T, PleNgramHistoryPod hist,
     uint16_t* dst_u16, uint32_t seq, volatile uint32_t* ack_ptr);
+extern void ple_store_fetch_ng3_tree_tokens_inline(
+    PleStoreHandle* h, const int32_t* toks, const int32_t* parent_idx, int T,
+    PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr);
 extern void ple_store_submit_ng3_tree_tokens(
     PleStoreHandle* h, const int32_t* toks, const int32_t* parent_idx, int T,
     PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr);

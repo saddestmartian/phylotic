@@ -1692,6 +1692,40 @@ void fn_ple_wait_copy_kernel(
     }
 }
 
+// Wave F3-0: Fast PLE wait + coalesced `uint4` (16B) PCIe copy (`T * 992 B = T * 62` exact `uint4` loads!)
+//   - Polls isolated `ack_seq` cache line with 128 ns `__nanosleep` backoff to eliminate PCIe snoop contention!
+static __global__ __launch_bounds__(256)
+void fn_ple_wait_copy_fast_kernel(
+    const PleHistDevice*      __restrict__ d_ple_hist,
+    const PleServiceMappedIO* __restrict__ d_ple_io,
+    uint16_t*                 __restrict__ d_ple_raw_u16,
+    int T,
+    const uint32_t*           __restrict__ d_direct_seq = nullptr
+) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid == 0) {
+        const uint32_t want = (d_direct_seq != nullptr) ? *d_direct_seq : d_ple_hist->req_seq;
+        uint32_t* ack_addr = const_cast<uint32_t*>(reinterpret_cast<const volatile uint32_t*>(&d_ple_io->ack_seq));
+        uint32_t cur = 0u;
+        asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cur) : "l"(ack_addr) : "memory");
+        while (cur < want) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+            __nanosleep(128u);
+#endif
+            asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cur) : "l"(ack_addr) : "memory");
+        }
+    }
+    __syncthreads();
+    // 16 heads * 31 uint16 = 496 uint16 = 992 bytes = 62 exact uint4 per token!
+    const int n_u4 = T * 62;
+    const uint4* src4 = reinterpret_cast<const uint4*>(
+        const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16)));
+    uint4* dst4 = reinterpret_cast<uint4*>(d_ple_raw_u16);
+    for (int i = tid; i < n_u4; i += 256) {
+        dst4[i] = src4[i];
+    }
+}
+
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
 static __global__ __launch_bounds__(32)
 void fn_set_idx_cond_handles_kernel(
@@ -1724,6 +1758,7 @@ void fn_while_init_kernel(
     int32_t*            __restrict__ d_pos_ids,
     int32_t*            __restrict__ d_token_counts,
     PleHistDevice*      __restrict__ d_ple_hist,
+    PleServiceMappedIO* __restrict__ d_ple_io_early,
     SampleParamsDevice               sp_val,
     WhileControlDevice               ctrl_val,
     int32_t                          init_tok,
@@ -1743,6 +1778,19 @@ void fn_while_init_kernel(
         if (ctrl_val.use_pen != 0 && init_tok >= 0 && init_tok < ctrl_val.vocab_size) {
             d_token_counts[init_tok] += 1;
         }
+        // Wave F3-0: Early PLE publish for step 0 BEFORE WHILE loop starts!
+        if (d_ple_io_early != nullptr) {
+            const uint32_t next_seq     = init_req_seq + 1u;
+            d_ple_hist->req_seq         = next_seq;
+            d_ple_io_early->tok_ids[0]  = init_tok;
+            d_ple_io_early->parent_idx[0] = -1;
+            d_ple_io_early->req_T       = 1;
+            d_ple_io_early->req_is_tree = 0;
+            d_ple_io_early->hist_prev1  = hist_prev1;
+            d_ple_io_early->hist_prev2  = hist_prev2;
+            __threadfence_system();
+            d_ple_io_early->req_seq     = next_seq;
+        }
     }
 }
 
@@ -1753,6 +1801,7 @@ void fn_while_epilogue_kernel(
     int32_t*            __restrict__ d_pos_ids,
     int32_t*            __restrict__ d_token_counts,
     PleHistDevice*      __restrict__ d_ple_hist,
+    PleServiceMappedIO* __restrict__ d_ple_io_early,
     WhileControlDevice* __restrict__ d_ctrl,
     volatile int32_t*                mapped_ring,
     const volatile int32_t*          host_cancel,
@@ -1765,10 +1814,6 @@ void fn_while_epilogue_kernel(
 
         d_ple_hist->prev2 = d_ple_hist->prev1;
         d_ple_hist->prev1 = fed_tok;
-
-        __threadfence_system();
-        mapped_ring[step] = tok;
-        __threadfence_system();
 
         d_ctrl->steps_executed = step + 1u;
         d_tok_in[0]  = tok;
@@ -1789,6 +1834,26 @@ void fn_while_epilogue_kernel(
                          : "=r"(cancel) : "l"(const_cast<int32_t*>(host_cancel)) : "memory");
             if (cancel != 0) stop = true;
         }
+
+        // Wave F3-0: Publish NEXT step's PLE request BEFORE `mapped_ring[step] = tok` so host services
+        // NVMe fetch ahead of tokenizer/HTTP and overlapped with WHILE back-edge + embed + Layer 0!
+        if (!stop && d_ple_io_early != nullptr) {
+            const uint32_t next_seq       = d_ple_hist->req_seq + 1u;
+            d_ple_hist->req_seq           = next_seq;
+            d_ple_io_early->tok_ids[0]    = tok;
+            d_ple_io_early->parent_idx[0] = -1;
+            d_ple_io_early->req_T         = 1;
+            d_ple_io_early->req_is_tree   = 0;
+            d_ple_io_early->hist_prev1    = d_ple_hist->prev1;
+            d_ple_io_early->hist_prev2    = d_ple_hist->prev2;
+            __threadfence_system();
+            d_ple_io_early->req_seq       = next_seq;
+        }
+
+        __threadfence_system();
+        mapped_ring[step] = tok;
+        __threadfence_system();
+
         cudaGraphSetConditional(while_handle, stop ? 0u : 1u);
     }
 }
@@ -2163,14 +2228,28 @@ void ple_req_publish(
 
 void ple_wait_copy(
     const PleHistDevice* d_ple_hist, const PleServiceMappedIO* d_ple_io,
-    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq, cudaStream_t stream
+    uint16_t* d_ple_raw_u16, int T, const uint32_t* d_direct_seq, cudaStream_t stream,
+    bool fast_mode
 ) {
+    if (fast_mode) {
+        fn_ple_wait_copy_fast_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
+        return;
+    }
     fn_ple_wait_copy_kernel<<<1, 256, 0, stream>>>(d_ple_hist, d_ple_io, d_ple_raw_u16, T, d_direct_seq);
 }
 
 // ============================================================================
 // Router Top-K CSR Launcher
 // ============================================================================
+static inline bool fn_ops_fast_router_t1_enabled() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_FLASH_NEXT_FAST_ROUTER_T1");
+        if (!v || !*v) return false;
+        return (std::atoi(v) != 0);
+    }();
+    return enabled;
+}
+
 cudaError_t router_topk_csr(
     const __half* X, const __half* W_gate, void* d_router_ws,
     int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active, int32_t* d_active_exp,
@@ -2187,7 +2266,12 @@ cudaError_t router_topk_csr(
     cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
     if (err != cudaSuccess) return err;
 
-    if (T == 1) {
+    if (T == 1 && E <= 512 && top_k <= 16 && fn_ops_fast_router_t1_enabled()) {
+        return flash_next_router_topk_csr_t1(
+            logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
+            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
+            E, top_k, 1.0f, stream);
+    } else if (T == 1) {
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,
             nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
@@ -2266,6 +2350,19 @@ cudaError_t gdn_step_tree_dfs_plan(
     return kernels::flash_next::flash_next_gdn_step_tree_dfs_plan<DFlash2TreePlanPod, __half, __half>(
         S_live, S_fork_stack, Q, K, V, nullptr, nullptr, plan, z_in, norm_w, Y_out,
         T, Hk, Hv, eps, a_raw, b_raw, A_log, dt_bias, dec_dst, beta_dst, nullptr, stream);
+}
+
+cudaError_t gdn_step_tree_wy_plan(
+    const float* S_live,
+    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const DFlash2TreePlanPod* plan, const __half* z_in, const float* norm_w,
+    float* Y_raw_scratch, __half* Y_out, int T, int Hk, int Hv, float eps,
+    const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
+    float* dec_dst, float* beta_dst, cudaStream_t stream
+) {
+    return kernels::flash_next::flash_next_gdn_step_tree_wy_plan<DFlash2TreePlanPod, __half, __half>(
+        S_live, Q, K, V, plan, z_in, norm_w, Y_raw_scratch, Y_out,
+        T, Hk, Hv, eps, a_raw, b_raw, A_log, dt_bias, dec_dst, beta_dst, nullptr, nullptr, stream);
 }
 
 cudaError_t gdn_decode_fused_t1(
@@ -2707,10 +2804,11 @@ void while_init(
     int32_t* d_tok_in, int32_t* d_pos_ids, int32_t* d_token_counts, PleHistDevice* d_ple_hist,
     SampleParamsDevice sp_val, WhileControlDevice ctrl_val,
     int32_t init_tok, int32_t init_pos, int32_t hist_prev1, int32_t hist_prev2,
-    uint32_t init_req_seq, cudaStream_t stream
+    uint32_t init_req_seq, cudaStream_t stream,
+    PleServiceMappedIO* d_ple_io_early
 ) {
     fn_while_init_kernel<<<1, 32, 0, stream>>>(
-        d_ctrl, d_sp, d_tok_in, d_pos_ids, d_token_counts, d_ple_hist,
+        d_ctrl, d_sp, d_tok_in, d_pos_ids, d_token_counts, d_ple_hist, d_ple_io_early,
         sp_val, ctrl_val, init_tok, init_pos, hist_prev1, hist_prev2, init_req_seq);
 }
 
@@ -2718,10 +2816,11 @@ void while_epilogue(
     const int32_t* d_out_tok, int32_t* d_tok_in, int32_t* d_pos_ids,
     int32_t* d_token_counts, PleHistDevice* d_ple_hist, WhileControlDevice* d_ctrl,
     volatile int32_t* mapped_ring, const volatile int32_t* host_cancel,
-    cudaGraphConditionalHandle while_handle, cudaStream_t stream
+    cudaGraphConditionalHandle while_handle, cudaStream_t stream,
+    PleServiceMappedIO* d_ple_io_early
 ) {
     fn_while_epilogue_kernel<<<1, 32, 0, stream>>>(
-        d_out_tok, d_tok_in, d_pos_ids, d_token_counts, d_ple_hist,
+        d_out_tok, d_tok_in, d_pos_ids, d_token_counts, d_ple_hist, d_ple_io_early,
         d_ctrl, mapped_ring, host_cancel, while_handle);
 }
 
@@ -2852,12 +2951,16 @@ bool ple_store_open_ng3(
     PleStoreHandle* h, const char* ple_path, size_t max_cache_bytes,
     size_t staging_max_rows, bool start_async_prefetcher
 ) {
+    const bool ple_fast = []() -> bool {
+        const char* v = std::getenv("OPTC_FLASH_NEXT_PLE_FAST");
+        return (v != nullptr && *v != '\0' && std::atoi(v) != 0);
+    }();
     DirectNvmeCacheConfig dcfg{};
     dcfg.max_cache_bytes        = max_cache_bytes;
     dcfg.row_bytes              = kOpNg3RowBytes; // 62 B/row
     dcfg.io_queue_depth         = 128;
     dcfg.io_submit_threads      = 6;
-    dcfg.io_min_parallel_reads  = 16;
+    dcfg.io_min_parallel_reads  = ple_fast ? 4 : 16;
     dcfg.io_spin_us             = 2000;
     dcfg.use_compact_32bit_keys = true;
     dcfg.staging_max_rows       = staging_max_rows;
@@ -2935,6 +3038,14 @@ void ple_store_fetch_ng3_inline(
 ) {
     const PleNgramHistory ph{hist.prev1, hist.prev2};
     h->prefetcher.fetch_ng3_tokens_inline(toks, T, ph, dst_u16, nullptr, seq, ack_ptr);
+}
+
+void ple_store_fetch_ng3_tree_tokens_inline(
+    PleStoreHandle* h, const int32_t* toks, const int32_t* parent_idx, int T,
+    PleNgramHistoryPod hist, uint16_t* dst_u16, uint32_t seq, int start_idx, volatile uint32_t* ack_ptr
+) {
+    const PleNgramHistory ph{hist.prev1, hist.prev2};
+    h->prefetcher.fetch_ng3_tree_tokens_inline(toks, parent_idx, T, ph, dst_u16, nullptr, seq, start_idx, ack_ptr);
 }
 
 void ple_store_submit_ng3_tree_tokens(

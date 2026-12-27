@@ -3127,18 +3127,30 @@ void run_wave_f2_paired_microbenchmarks() {
                 if (T <= 16) {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<16, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
-                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 16>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 16, false>,
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T,
+                        static_cast<__nv_bfloat16*>(nullptr), static_cast<const __half*>(nullptr),
+                        static_cast<const __half*>(nullptr), static_cast<const float*>(nullptr),
+                        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), 0, 0));
                 } else if (T <= 32) {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<32, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
-                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 32>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 32, false>,
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T,
+                        static_cast<__nv_bfloat16*>(nullptr), static_cast<const __half*>(nullptr),
+                        static_cast<const __half*>(nullptr), static_cast<const float*>(nullptr),
+                        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), 0, 0));
                 } else {
                     CUDA_CHECK(detail::launch_pdl(dim3(164), dim3(128), 0, st, detail::hc_down_inj_int8_tc_cluster_kernel<64, true>,
                         xq, xs, d_Wd.ptr, d_Wds.ptr, d_Wi.ptr, d_Wis.ptr, zb, d_p.ptr, T));
-                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 64>,
-                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T));
+                    CUDA_CHECK(detail::launch_pdl(dim3(320), dim3(128), 0, st, detail::hc_up_mix_int8_tc_small_t_kernel<__half, 64, false>,
+                        zb, d_Wu.ptr, d_Wus.ptr, xn, d_h.ptr, T,
+                        static_cast<__nv_bfloat16*>(nullptr), static_cast<const __half*>(nullptr),
+                        static_cast<const __half*>(nullptr), static_cast<const float*>(nullptr),
+                        static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+                        static_cast<__nv_bfloat16*>(nullptr), 0, 0));
                 }
             } else {
                 CUDA_CHECK(detail::launch_pdl(dim3(11, (T + 31) / 32), dim3(128), 0, st, detail::hc_down_inj_int8_tc_prefill_kernel<true>,
@@ -3409,6 +3421,255 @@ void run_wave_f2_paired_microbenchmarks() {
     CUDA_CHECK(cudaEventDestroy(ev1));
 }
 
+// ============================================================================
+// WAVE F3 PARITY & 10x CUDA GRAPH DETERMINISM:
+//   - F3-4: 2-Launch HC (`mode=1` at T=1 & T=8; `mode=2` cluster4 at T=8) vs 3-Launch (`mode=0`)
+//           including `y_add != nullptr`, `tap_out != nullptr`, and aliased `prev_post_w == next_post_out`!
+//   - F3-2: Ported Qwen4 B2 `0 MiB` `Tree-WY` GDN (`flash_next_gdn_step_tree_wy_plan`, Hv=48, Hk=16)
+//           vs `flash_next_gdn_step_tree_dfs_plan` on branching B=8 and B=16 trees + 10x CUDA Graph!
+// ============================================================================
+void test_wave_f3_parity() {
+    std::printf("\n=== [Wave F3] Parity & 10x CUDA Graph Determinism (F3-4 2-Launch HC + F3-2 Tree-WY GDN) ===\n");
+    uint32_t rng = 0xF3002026u;
+
+    // 1) F3-4: 2-Launch HC (`mode=1` T=1 & T=8, `mode=2` T=8) vs 3-Launch (`mode=0`)
+    {
+        std::vector<float>  h_gamma(kHcFlatDim);
+        for (auto& v : h_gamma) v = 0.8f + rand_sym(rng, 0.25f);
+        std::vector<int8_t> h_Wd(static_cast<size_t>(kHcRank) * kHcFlatDim);
+        for (auto& v : h_Wd) v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        std::vector<int8_t> h_Wu(static_cast<size_t>(kHcFlatDim) * kHcRank);
+        for (auto& v : h_Wu) v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        std::vector<int8_t> h_Wi(static_cast<size_t>(kHcStreams) * kHcFlatDim);
+        for (auto& v : h_Wi) v = static_cast<int8_t>(static_cast<int>(xorshift32(rng) % 127) - 63);
+        std::vector<float> h_Wds(kHcRank, 2.5e-4f), h_Wus(kHcFlatDim, 4.0e-4f), h_Wis(kHcStreams, 2.5e-4f);
+
+        DevBuf<float>  d_gam; d_gam.h2d(h_gamma);
+        DevBuf<int8_t> d_Wd;  d_Wd.h2d(h_Wd);   DevBuf<float> d_Wds; d_Wds.h2d(h_Wds);
+        DevBuf<int8_t> d_Wu;  d_Wu.h2d(h_Wu);   DevBuf<float> d_Wus; d_Wus.h2d(h_Wus);
+        DevBuf<int8_t> d_Wi;  d_Wi.h2d(h_Wi);   DevBuf<float> d_Wis; d_Wis.h2d(h_Wis);
+        HcWeightView Wdv{d_Wd.ptr, d_Wds.ptr, nullptr, nullptr};
+        HcWeightView Wuv{d_Wu.ptr, d_Wus.ptr, nullptr, nullptr};
+        HcWeightView Wiv{d_Wi.ptr, d_Wis.ptr, nullptr, nullptr};
+
+        for (int T : {1, 8}) {
+            std::vector<__nv_bfloat16> h_X0(static_cast<size_t>(T) * kHcFlatDim);
+            std::vector<__half>        h_yout(static_cast<size_t>(T) * kHiddenSize);
+            std::vector<__half>        h_yadd(static_cast<size_t>(T) * kHiddenSize);
+            std::vector<float>         h_post0(static_cast<size_t>(T) * kHcStreams);
+            for (auto& v : h_X0)    v = __float2bfloat16_rn(rand_sym(rng, 0.8f));
+            for (auto& v : h_yout)  v = __float2half_rn(rand_sym(rng, 0.4f));
+            for (auto& v : h_yadd)  v = __float2half_rn(rand_sym(rng, 0.3f));
+            for (auto& v : h_post0) v = 1.0f + rand_sym(rng, 0.5f);
+
+            DevBuf<__half> d_yout; d_yout.h2d(h_yout);
+            DevBuf<__half> d_yadd; d_yadd.h2d(h_yadd);
+            DevBuf<uint8_t> d_ws(hc_workspace_bytes(T));
+
+            // (a) flash_next_hc_read parity (mode=1 vs mode=0, and mode=2 at T=8)
+            DevBuf<__nv_bfloat16> d_Xr; d_Xr.h2d(h_X0);
+            DevBuf<__half> d_h0(static_cast<size_t>(T) * kHiddenSize);
+            DevBuf<__half> d_h1(static_cast<size_t>(T) * kHiddenSize);
+            DevBuf<float>  d_p0(static_cast<size_t>(T) * kHcStreams);
+            DevBuf<float>  d_p1(static_cast<size_t>(T) * kHcStreams);
+
+            CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, false>(
+                d_Xr.ptr, d_gam.ptr, Wdv, Wuv, Wiv, d_h0.ptr, d_p0.ptr, d_ws.ptr, T, 1e-6f, nullptr, /*override=*/0)));
+            for (int mode : {1, 2}) {
+                if (T == 1 && mode == 2) continue;
+                CUDA_CHECK((flash_next_hc_read<__nv_bfloat16, __half, float, false>(
+                    d_Xr.ptr, d_gam.ptr, Wdv, Wuv, Wiv, d_h1.ptr, d_p1.ptr, d_ws.ptr, T, 1e-6f, nullptr, mode)));
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<__half> g_h0, g_h1; d_h0.d2h(g_h0); d_h1.d2h(g_h1);
+                std::vector<float>  g_p0, g_p1; d_p0.d2h(g_p0); d_p1.d2h(g_p1);
+                float max_h = 0.0f, max_p = 0.0f;
+                for (size_t i = 0; i < g_h0.size(); ++i)
+                    max_h = std::max(max_h, std::fabs(__half2float(g_h0[i]) - __half2float(g_h1[i])));
+                for (size_t i = 0; i < g_p0.size(); ++i)
+                    max_p = std::max(max_p, std::fabs(g_p0[i] - g_p1[i]));
+                std::printf("  [F3-4 HC Read] T=%d mode=%d vs 3-launch: max_h=%.3e max_post=%.3e\n", T, mode, max_h, max_p);
+                CHECK(max_h < 2e-3f && max_p < 2e-3f, "F3-4 HC Read parity FAILED (T=%d mode=%d): max_h=%.3e max_p=%.3e", T, mode, max_h, max_p);
+            }
+
+            // (b) flash_next_hc_write_and_read parity WITH y_add, tap_out, AND aliased prev_post_w == next_post_out!
+            DevBuf<__nv_bfloat16> d_X0; d_X0.h2d(h_X0);
+            DevBuf<float>         d_pa0; d_pa0.h2d(h_post0);
+            DevBuf<__nv_bfloat16> d_tap0(static_cast<size_t>(T) * 5 * kHiddenSize); d_tap0.zero();
+            CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+                d_X0.ptr, d_yout.ptr, d_pa0.ptr, d_gam.ptr, Wdv, Wuv, Wiv, d_h0.ptr, d_pa0.ptr,
+                d_ws.ptr, T, d_yadd.ptr, d_tap0.ptr, 2, 5, 1e-6f, nullptr, /*override=*/0)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+            std::vector<__nv_bfloat16> ref_X, ref_tap; d_X0.d2h(ref_X); d_tap0.d2h(ref_tap);
+            std::vector<__half>        ref_h;          d_h0.d2h(ref_h);
+            std::vector<float>         ref_p;          d_pa0.d2h(ref_p);
+
+            for (int mode : {1, 2}) {
+                if (T == 1 && mode == 2) continue;
+                DevBuf<__nv_bfloat16> d_X1; d_X1.h2d(h_X0);
+                DevBuf<float>         d_pa1; d_pa1.h2d(h_post0);
+                DevBuf<__nv_bfloat16> d_tap1(static_cast<size_t>(T) * 5 * kHiddenSize); d_tap1.zero();
+                CUDA_CHECK((flash_next_hc_write_and_read<__nv_bfloat16, __half, float, false, __half, __half>(
+                    d_X1.ptr, d_yout.ptr, d_pa1.ptr, d_gam.ptr, Wdv, Wuv, Wiv, d_h1.ptr, d_pa1.ptr,
+                    d_ws.ptr, T, d_yadd.ptr, d_tap1.ptr, 2, 5, 1e-6f, nullptr, mode)));
+                CUDA_CHECK(cudaDeviceSynchronize());
+                std::vector<__nv_bfloat16> got_X, got_tap; d_X1.d2h(got_X); d_tap1.d2h(got_tap);
+                std::vector<__half>        got_h;          d_h1.d2h(got_h);
+                std::vector<float>         got_p;          d_pa1.d2h(got_p);
+
+                float max_x = 0.0f, max_t = 0.0f, max_h = 0.0f, max_p = 0.0f;
+                for (size_t i = 0; i < ref_X.size(); ++i)
+                    max_x = std::max(max_x, std::fabs(__bfloat162float(ref_X[i]) - __bfloat162float(got_X[i])));
+                for (size_t i = 0; i < ref_tap.size(); ++i)
+                    max_t = std::max(max_t, std::fabs(__bfloat162float(ref_tap[i]) - __bfloat162float(got_tap[i])));
+                for (size_t i = 0; i < ref_h.size(); ++i)
+                    max_h = std::max(max_h, std::fabs(__half2float(ref_h[i]) - __half2float(got_h[i])));
+                for (size_t i = 0; i < ref_p.size(); ++i)
+                    max_p = std::max(max_p, std::fabs(ref_p[i] - got_p[i]));
+                std::printf("  [F3-4 HC WB+Read aliased+tap] T=%d mode=%d vs 3-launch: max_X=%.3e max_tap=%.3e max_h=%.3e max_post=%.3e\n",
+                            T, mode, max_x, max_t, max_h, max_p);
+                CHECK(max_x == 0.0f && max_t <= 1e-3f && max_h < 2e-3f && max_p < 2e-3f,
+                      "F3-4 HC WB+Read parity FAILED (T=%d mode=%d)", T, mode);
+            }
+        }
+    }
+
+    // 2) F3-2: Ported Qwen4 B2 `0 MiB` `Tree-WY` GDN (`Hv=48, Hk=16`) vs `Tree-DFS` on branching B=8 & B=16 trees!
+    {
+        constexpr int Hk = kGdnHk, Hv = kGdnHv, D = kGdnD;
+        const std::vector<std::vector<int32_t>> trees = {
+            {-1, 0, 1, 2, 1, 4, 0, 6},                                           // B=8 multi-branch
+            {-1, 0, 1, 2, 3, 1, 5, 6, 0, 8, 9, 8, 11, 2, 13, 14}                 // B=16 deep branching
+        };
+        for (const auto& parents : trees) {
+            const int T = static_cast<int>(parents.size());
+            MockTreePlan plan = build_mock_tree_plan(parents, 256);
+            DevBuf<MockTreePlan> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &plan, sizeof(MockTreePlan), cudaMemcpyHostToDevice));
+
+            std::vector<float>         h_S0(static_cast<size_t>(Hv) * D * D);
+            std::vector<__nv_bfloat16> h_Q(static_cast<size_t>(T) * Hk * D);
+            std::vector<__nv_bfloat16> h_K(static_cast<size_t>(T) * Hk * D);
+            std::vector<__nv_bfloat16> h_V(static_cast<size_t>(T) * Hv * D);
+            std::vector<__half>        h_Z(static_cast<size_t>(T) * Hv * D);
+            std::vector<__half>        h_a(static_cast<size_t>(T) * Hv);
+            std::vector<__half>        h_b(static_cast<size_t>(T) * Hv);
+            std::vector<float>         h_Alog(Hv), h_dt(Hv), h_nw(D);
+
+            for (auto& v : h_S0) v = rand_sym(rng, 0.15f);
+            // Unit-normalized Q/K to match real post-L2-norm GDN inputs!
+            for (int t = 0; t < T; ++t) {
+                for (int hk = 0; hk < Hk; ++hk) {
+                    float nq = 0.0f, nk = 0.0f;
+                    float qv[D], kv[D];
+                    for (int d = 0; d < D; ++d) {
+                        qv[d] = rand_sym(rng, 1.0f); kv[d] = rand_sym(rng, 1.0f);
+                        nq += qv[d] * qv[d]; nk += kv[d] * kv[d];
+                    }
+                    const float sq = kGdnQScale / std::sqrt(nq + 1e-6f);
+                    const float sk = 1.0f / std::sqrt(nk + 1e-6f);
+                    for (int d = 0; d < D; ++d) {
+                        h_Q[(static_cast<size_t>(t) * Hk + hk) * D + d] = __float2bfloat16_rn(qv[d] * sq);
+                        h_K[(static_cast<size_t>(t) * Hk + hk) * D + d] = __float2bfloat16_rn(kv[d] * sk);
+                    }
+                }
+            }
+            for (auto& v : h_V)    v = __float2bfloat16_rn(rand_sym(rng, 0.5f));
+            for (auto& v : h_Z)    v = __float2half_rn(rand_sym(rng, 1.5f));
+            for (auto& v : h_a)    v = __float2half_rn(rand_sym(rng, 0.8f));
+            for (auto& v : h_b)    v = __float2half_rn(rand_sym(rng, 0.8f));
+            for (auto& v : h_Alog) v = -2.0f + rand_sym(rng, 0.5f);
+            for (auto& v : h_dt)   v = -1.0f + rand_sym(rng, 0.5f);
+            for (auto& v : h_nw)   v = 0.9f + rand_sym(rng, 0.2f);
+
+            DevBuf<float>         d_S; d_S.h2d(h_S0);
+            DevBuf<float>         d_fork(gdn_tree_fork_stack_bytes(T, Hv, D) / sizeof(float));
+            DevBuf<__nv_bfloat16> d_Q; d_Q.h2d(h_Q);
+            DevBuf<__nv_bfloat16> d_K; d_K.h2d(h_K);
+            DevBuf<__nv_bfloat16> d_V; d_V.h2d(h_V);
+            DevBuf<__half>        d_Z; d_Z.h2d(h_Z);
+            DevBuf<__half>        d_a; d_a.h2d(h_a);
+            DevBuf<__half>        d_b; d_b.h2d(h_b);
+            DevBuf<float>         d_Al; d_Al.h2d(h_Alog);
+            DevBuf<float>         d_dt; d_dt.h2d(h_dt);
+            DevBuf<float>         d_nw; d_nw.h2d(h_nw);
+
+            DevBuf<float>  d_dec_dfs(static_cast<size_t>(T) * Hv), d_bet_dfs(static_cast<size_t>(T) * Hv);
+            DevBuf<float>  d_dec_wy(static_cast<size_t>(T) * Hv),  d_bet_wy(static_cast<size_t>(T) * Hv);
+            DevBuf<float>  d_Yraw(static_cast<size_t>(T) * Hv * D);
+            DevBuf<__half> d_Y_dfs(static_cast<size_t>(T) * Hv * D);
+            DevBuf<__half> d_Y_wy(static_cast<size_t>(T) * Hv * D);
+
+            CUDA_CHECK((flash_next_gdn_step_tree_dfs_plan<MockTreePlan, __half, __half>(
+                d_S.ptr, d_fork.ptr, d_Q.ptr, d_K.ptr, d_V.ptr, nullptr, nullptr, d_plan.ptr,
+                d_Z.ptr, d_nw.ptr, d_Y_dfs.ptr, T, Hk, Hv, 1e-6f,
+                d_a.ptr, d_b.ptr, d_Al.ptr, d_dt.ptr, d_dec_dfs.ptr, d_bet_dfs.ptr, nullptr, nullptr)));
+            CUDA_CHECK((flash_next_gdn_step_tree_wy_plan<MockTreePlan, __half, __half>(
+                d_S.ptr, d_Q.ptr, d_K.ptr, d_V.ptr, d_plan.ptr,
+                d_Z.ptr, d_nw.ptr, d_Yraw.ptr, d_Y_wy.ptr, T, Hk, Hv, 1e-6f,
+                d_a.ptr, d_b.ptr, d_Al.ptr, d_dt.ptr, d_dec_wy.ptr, d_bet_wy.ptr, nullptr, nullptr, nullptr)));
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half> g_dfs, g_wy; d_Y_dfs.d2h(g_dfs); d_Y_wy.d2h(g_wy);
+            std::vector<float>  g_d0, g_d1, g_b0, g_b1, g_S_after;
+            d_dec_dfs.d2h(g_d0); d_dec_wy.d2h(g_d1);
+            d_bet_dfs.d2h(g_b0); d_bet_wy.d2h(g_b1);
+            d_S.d2h(g_S_after);
+
+            // S_live MUST remain 100% bit-identical (strictly read-only)!
+            CHECK(std::memcmp(h_S0.data(), g_S_after.data(), h_S0.size() * sizeof(float)) == 0,
+                  "F3-2 Tree-WY mutated S_live!");
+
+            float max_dec = 0.0f, max_bet = 0.0f;
+            for (size_t i = 0; i < g_d0.size(); ++i) {
+                max_dec = std::max(max_dec, std::fabs(g_d0[i] - g_d1[i]));
+                max_bet = std::max(max_bet, std::fabs(g_b0[i] - g_b1[i]));
+            }
+            double dot = 0.0, n0 = 0.0, n1 = 0.0;
+            float max_y = 0.0f;
+            for (size_t i = 0; i < g_dfs.size(); ++i) {
+                const float a = __half2float(g_dfs[i]);
+                const float b = __half2float(g_wy[i]);
+                dot += static_cast<double>(a) * b;
+                n0  += static_cast<double>(a) * a;
+                n1  += static_cast<double>(b) * b;
+                max_y = std::max(max_y, std::fabs(a - b));
+            }
+            const double cos_sim = dot / (std::sqrt(n0 * n1) + 1e-12);
+            std::printf("  [F3-2 Tree-WY vs DFS] B=%2d (Hv=48,Hk=16): cos=%.7f max_Y=%.3e max_dec=%.3e max_beta=%.3e\n",
+                        T, cos_sim, max_y, max_dec, max_bet);
+            CHECK(cos_sim >= 0.9999 && max_y < 5e-3f && max_dec < 1e-6f && max_bet < 1e-6f,
+                  "F3-2 Tree-WY parity FAILED (B=%d): cos=%.7f max_Y=%.3e", T, cos_sim, max_y);
+
+            // 10x CUDA Graph determinism for Tree-WY (`diff_bits == 0`)!
+            cudaStream_t gs = nullptr;
+            CUDA_CHECK(cudaStreamCreate(&gs));
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ex = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeThreadLocal));
+            CUDA_CHECK((flash_next_gdn_step_tree_wy_plan<MockTreePlan, __half, __half>(
+                d_S.ptr, d_Q.ptr, d_K.ptr, d_V.ptr, d_plan.ptr,
+                d_Z.ptr, d_nw.ptr, d_Yraw.ptr, d_Y_wy.ptr, T, Hk, Hv, 1e-6f,
+                d_a.ptr, d_b.ptr, d_Al.ptr, d_dt.ptr, d_dec_wy.ptr, d_bet_wy.ptr, nullptr, nullptr, gs)));
+            CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0));
+            std::vector<__half> ref_g;
+            int diff_bits = 0;
+            for (int rep = 0; rep < 10; ++rep) {
+                CUDA_CHECK(cudaGraphLaunch(ex, gs));
+                CUDA_CHECK(cudaStreamSynchronize(gs));
+                std::vector<__half> cur_g; d_Y_wy.d2h(cur_g);
+                if (rep == 0) ref_g = cur_g;
+                else if (std::memcmp(ref_g.data(), cur_g.data(), ref_g.size() * sizeof(__half)) != 0) ++diff_bits;
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ex));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            CUDA_CHECK(cudaStreamDestroy(gs));
+            CHECK(diff_bits == 0, "F3-2 Tree-WY 10x CUDA Graph diff_bits=%d (B=%d)", diff_bits, T);
+            std::printf("  [F3-2 Tree-WY 10x Graph] B=%2d: diff_bits=%d\n", T, diff_bits);
+        }
+    }
+    std::printf("[PASS] Wave F3 Parity & 10x CUDA Graph Determinism\n");
+}
+
 } // namespace
 
 int main() {
@@ -3428,10 +3689,11 @@ int main() {
     test_wave_f1_10x_cuda_graph();
     test_wave_f2_parity();
     test_wave_f2_10x_cuda_graph();
+    test_wave_f3_parity();
     run_cold_l2_microbenchmarks();
     run_wave_f1_paired_microbenchmarks();
     run_wave_f2_paired_microbenchmarks();
 
-    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 FLASH-NEXT OPS TESTS PASSED!\n");
+    std::printf("\nALL PHASE 3 + WAVE F1 + WAVE F2 + WAVE F3 FLASH-NEXT OPS TESTS PASSED!\n");
     return 0;
 }

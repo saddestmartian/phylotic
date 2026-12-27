@@ -540,21 +540,28 @@ public:
             }
             // Do NOT cross-pollute SAM_BURST obs_steps from SAM_SHORT outcomes.
         } else if (out.action == SpecActionKind::SAM_BURST) {
-            auto& burst_bank = source_banks_[static_cast<int>(SpecSource::SAM_BURST)];
+            const int m = out.is_sampled ? 1 : 0;
+            auto& burst_mode_bank = sam_burst_mode_banks_[m];
+            auto& burst_bank      = source_banks_[static_cast<int>(SpecSource::SAM_BURST)];
+            update_bank(burst_mode_bank);
             update_bank(burst_bank);
             if (acc < 4) {
-                ++sam_burst_consec_fails_;
+                ++sam_burst_consec_fails_[m];
             } else {
-                sam_burst_consec_fails_ = 0;
+                sam_burst_consec_fails_[m] = 0;
             }
             // Fast backoff on consecutive complete SAM_BURST misses (`acc == 0`) so genuine empirical
-            // failures drop below DRAFTER once `sam_burst_consec_fails_ >= sam_burst_backoff_min_obs`.
+            // failures drop below DRAFTER once `sam_burst_consec_fails_[m] >= sam_burst_backoff_min_obs`.
             if (acc == 0) {
-                burst_bank.pool_a *= 0.60;
-                burst_bank.pool_b += 2.0;
-                for (int j = 0; j < kMaxSlots; ++j) {
-                    burst_bank.slot_a[j] *= 0.60;
-                }
+                auto decay_burst_miss = [&](SlotPosteriorBank& bk) {
+                    bk.pool_a *= 0.60;
+                    bk.pool_b += 2.0;
+                    for (int j = 0; j < kMaxSlots; ++j) {
+                        bk.slot_a[j] *= 0.60;
+                    }
+                };
+                decay_burst_miss(burst_mode_bank);
+                decay_burst_miss(burst_bank);
             }
             // Confirmed SAM_BURST successes warm the conservative strong-match SAM_SHORT bucket
             // (`Beta(2, 2)` -> coding/repetitive sessions unlock calibrated `SAM_SHORT K=4..15` drafter-skip!).
@@ -814,8 +821,9 @@ private:
             best.best_sam_burst_score = score;
             best.best_sam_burst_k     = k_burst;
 
+            const int m_burst = q.is_sampled ? 1 : 0;
             const bool burst_not_failed_out =
-                (sam_burst_consec_fails_ < static_cast<uint64_t>((std::max)(1, cfg_.sam_burst_backoff_min_obs)));
+                (sam_burst_consec_fails_[m_burst] < static_cast<uint64_t>((std::max)(1, cfg_.sam_burst_backoff_min_obs)));
             if (k_burst > 0 && (burst_not_failed_out || score > non_sam_best_score)) {
                 best.action           = SpecActionKind::SAM_BURST;
                 best.width_k          = k_burst;
@@ -901,12 +909,15 @@ private:
     }
 
     void reset_sam_posteriors() noexcept {
-        sam_burst_consec_fails_ = 0;
+        sam_burst_consec_fails_.fill(0);
         init_bank(source_banks_[static_cast<int>(SpecSource::SAM_SHORT)],
                   cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
+        const double burst_decay = clamp_d(cfg_.sam_burst_depth_decay, 0.999, 1.0);
         init_bank(source_banks_[static_cast<int>(SpecSource::SAM_BURST)],
-                  cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta,
-                  clamp_d(cfg_.sam_burst_depth_decay, 0.999, 1.0));
+                  cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta, burst_decay);
+        // Mode-split SAM_BURST posteriors: [0] = greedy, [1] = sampled (prevents cross-mode poisoning!)
+        init_bank(sam_burst_mode_banks_[0], cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta, burst_decay);
+        init_bank(sam_burst_mode_banks_[1], cfg_.sam_burst_prior_alpha, cfg_.sam_burst_prior_beta, burst_decay);
         // Specificity-split SAM_SHORT posteriors: [0] = short match (< strong), [1] = strong match (>= strong)
         init_bank(sam_short_bucket_banks_[0], cfg_.sam_short_prior_alpha, cfg_.sam_short_prior_beta, 0.995);
         init_bank(sam_short_bucket_banks_[1], cfg_.sam_short_strong_prior_alpha, cfg_.sam_short_strong_prior_beta, 0.995);
@@ -915,6 +926,9 @@ private:
     const SlotPosteriorBank& select_bank(SpecSource src, bool is_sampled, int sam_match_len) const noexcept {
         if (src == SpecSource::DRAFTER) {
             return drafter_mode_banks_[is_sampled ? 1 : 0];
+        }
+        if (src == SpecSource::SAM_BURST) {
+            return sam_burst_mode_banks_[is_sampled ? 1 : 0];
         }
         if (src == SpecSource::SAM_SHORT) {
             const int bk = (sam_match_len >= cfg_.sam_strong_match_len) ? 1 : 0;
@@ -942,6 +956,7 @@ private:
 
     std::array<SlotPosteriorBank, static_cast<size_t>(SpecSource::kCount)> source_banks_{};
     std::array<SlotPosteriorBank, 2> drafter_mode_banks_{};
+    std::array<SlotPosteriorBank, 2> sam_burst_mode_banks_{};
     std::array<SlotPosteriorBank, 2> sam_short_bucket_banks_{};
 
     double ema_greedy_top1_   = 0.70;
@@ -956,7 +971,7 @@ private:
 
     uint64_t decision_steps_ = 0;
     uint64_t probe_count_    = 0;
-    uint64_t sam_burst_consec_fails_ = 0;
+    std::array<uint64_t, 2> sam_burst_consec_fails_{0, 0};
     int      next_probe_sign_ = +1;
 };
 

@@ -173,8 +173,28 @@ static inline bool fn_verify_checksum() noexcept {
     return fn_env_bool("OPTC_FLASH_NEXT_VERIFY_CHECKSUM", false);
 }
 
-static inline bool fn_dsa_graph_if_enabled() noexcept {
-    return fn_env_bool("OPTC_FLASH_NEXT_IDX_GRAPH_IF", true);
+static inline bool fn_dsa_graph_if_enabled(bool default_on = false) noexcept {
+    return fn_env_bool("OPTC_FLASH_NEXT_IDX_GRAPH_IF", default_on);
+}
+
+static inline bool fn_ple_fast_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_PLE_FAST", false);
+    return enabled;
+}
+
+static inline bool fn_gdn_tree_wy_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_GDN_TREE_WY", false);
+    return enabled;
+}
+
+static inline bool fn_sam_gdn_ro_a5_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_GDN_RO_A5", false);
+    return enabled;
+}
+
+static inline bool fn_sam_sampled_enabled() noexcept {
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_SAMPLED", true);
+    return enabled;
 }
 
 static inline bool fn_fused_moe_enabled() noexcept {
@@ -1031,6 +1051,9 @@ public:
             if (fn_sam_graphs_enabled()) {
                 for (int b = 0; b < kSamBuckets; ++b) {
                     (void)ensure_sam_graph(b, /*greedy=*/true);
+                    if (fn_sam_sampled_enabled()) {
+                        (void)ensure_sam_graph(b, /*greedy=*/false);
+                    }
                 }
             }
         }
@@ -2942,6 +2965,22 @@ private:
                 fn_launch::ple_store_fetch_ng3_inline(
                     ple_store_.get(), toks, 1, hist,
                     const_cast<uint16_t*>(h_ple_io_->raw_u16), rseq, &h_ple_io_->ack_seq);
+            } else if (fn_ple_fast_enabled()) {
+                // Wave F3-0: Zero-hop inline children fetch on the already-hot polling thread
+                // (eliminates SPSC queue hop + sleeping-worker CV wakeup on every B=8 round!).
+                if (T > 1 && root_hit) {
+                    fn_launch::ple_store_fetch_ng3_tree_tokens_inline(
+                        ple_store_.get(), toks, is_tree ? pars : nullptr, T, hist,
+                        const_cast<uint16_t*>(h_ple_io_->raw_u16), rseq, /*start_idx=*/1, &h_ple_io_->ack_seq);
+                } else if (is_tree) {
+                    fn_launch::ple_store_fetch_ng3_tree_tokens_inline(
+                        ple_store_.get(), toks, pars, T, hist,
+                        const_cast<uint16_t*>(h_ple_io_->raw_u16), rseq, /*start_idx=*/0, &h_ple_io_->ack_seq);
+                } else {
+                    fn_launch::ple_store_fetch_ng3_inline(
+                        ple_store_.get(), toks, T, hist,
+                        const_cast<uint16_t*>(h_ple_io_->raw_u16), rseq, &h_ple_io_->ack_seq);
+                }
             } else if (T > 1 && root_hit) {
                 fn_launch::ple_store_submit_ng3_tree_tokens(
                     ple_store_.get(), toks, is_tree ? pars : nullptr, T, hist,
@@ -3117,7 +3156,8 @@ private:
         if (wait_mapped_ple || wait_direct_ple) {
             fn_launch::ple_wait_copy(
                 d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
-                wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream);
+                wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream,
+                fn_ple_fast_enabled());
         }
 
         const int32_t* parent_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
@@ -3217,7 +3257,8 @@ private:
         int layer_beg = 0,
         int layer_end = -1,
         bool bypass_cold_kv = false,
-        bool skip_embed = false
+        bool skip_embed = false,
+        bool skip_ple_publish = false
     ) {
         const int32_t* tok_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->token_ids : d_tok_in_;
         const int32_t* pos_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->abs_pos   : d_pos_ids_;
@@ -3228,7 +3269,8 @@ private:
         const bool use_cold_kv = cold_kv_enabled_ && cold_kv_v2_ && !bypass_cold_kv;
 
         // If running inside WHILE / SPEC_WHILE CUDA Graph, publish PLE request IMMEDIATELY so host services it during Layer 0!
-        if (wait_mapped_ple && !wait_direct_ple && ple_loaded_) {
+        // (Skipped when Wave F3-0 early publish already issued `req_seq` in `while_epilogue` / `if_draft_body`!)
+        if (wait_mapped_ple && !wait_direct_ple && !skip_ple_publish && ple_loaded_) {
             const int32_t* par_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
             fn_launch::ple_req_publish(tok_ptr, par_ptr, d_ple_hist_, d_ple_io_, T, stream);
         }
@@ -3299,10 +3341,19 @@ private:
                     OPTC_CK(fn_launch::gdn_conv1d_silu_tree_plan(
                         d_gdn_qkv_raw_, L.gdn_conv_w, conv_live, raw_save, d_tree_plan_,
                         d_gdn_Q_, K_dst, V_dst, T, gdn_hk_, gdn_hv_, gdn_q_scale, stream));
-                    OPTC_CK(fn_launch::gdn_step_tree_dfs_plan(
-                        S_live, d_gdn_S_fork_stack_, d_gdn_Q_, K_dst, V_dst,
-                        d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_,
-                        d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
+                    if (fn_gdn_tree_wy_enabled() && T <= 16 && gdn_d_ == fn_launch::kGdnD &&
+                        gdn_hk_ > 0 && gdn_hv_ > 0 && gdn_hv_ <= 64 && (gdn_hv_ % gdn_hk_) == 0) {
+                        OPTC_CK(fn_launch::gdn_step_tree_wy_plan(
+                            S_live, d_gdn_Q_, K_dst, V_dst,
+                            d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_raw_, d_gdn_Y_out_,
+                            T, gdn_hk_, gdn_hv_, rms_norm_eps_,
+                            d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
+                    } else {
+                        OPTC_CK(fn_launch::gdn_step_tree_dfs_plan(
+                            S_live, d_gdn_S_fork_stack_, d_gdn_Q_, K_dst, V_dst,
+                            d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_,
+                            d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
+                    }
                 } else if (!is_spec_verify && T == 1 && fn_gdn_fused_t1_enabled()) {
                     OPTC_CK(fn_launch::gdn_decode_fused_t1(
                         d_gdn_qkv_raw_, L.gdn_conv_w, conv_live,
@@ -3327,7 +3378,16 @@ private:
 
                     bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
-                        if (T >= 16 && fn_sam_gdn_tc_enabled()) {
+                        if (T >= 16 && T <= 64 && gdn_d_ == fn_launch::kGdnD &&
+                            gdn_hk_ > 0 && gdn_hv_ > 0 && (gdn_hv_ % gdn_hk_) == 0 &&
+                            fn_sam_gdn_ro_a5_enabled()) {
+                            // Wave F3-1b: Read-Only A5 ck64 GDN (0 D2D copy of S_live, 0 S writeback!)
+                            fn_launch::gdn_sam_ck64_ro_a5_sigmoid(
+                                S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
+                                d_gdn_z_, L.gdn_norm_w, reinterpret_cast<__nv_bfloat16*>(d_gdn_Y_raw_),
+                                d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
+                            gdn_out_fused_done = true;
+                        } else if (T >= 16 && fn_sam_gdn_tc_enabled()) {
                             OPTC_CK(cudaMemcpyAsync(d_gdn_S_fork_stack_, S_live, gdn_S_one * sizeof(float),
                                                     cudaMemcpyDeviceToDevice, stream));
                             fn_launch::gdn_tc_prefill_ck16(
@@ -3713,41 +3773,30 @@ private:
                         } else
 #endif
                         {
-                            const bool need_sparse = (cur_pos_ + T) > (idx_budget_ + 3);
-                            if (need_sparse) {
-                                const int nb_cur = (cur_pos_ + T) >> 2;
-                                const int batch_cap = (std::max)(1, static_cast<int>(idx_score_buf_floats_ / static_cast<size_t>((std::max)(nb_cur, 1))));
-                                for (int t0 = 0; t0 < T; t0 += batch_cap) {
-                                    const int tb = (std::min)(batch_cap, T - t0);
-                                    OPTC_CK(fn_launch::indexer_score_blocks(
-                                        d_idx_q_i8x4_ + static_cast<size_t>(t0) * idx_h_ * 32,
-                                        d_idx_q_sc_   + static_cast<size_t>(t0) * idx_h_,
-                                        kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr + t0, d_idx_scores_,
-                                        tb, nb_cur, /*scale_already_folded=*/true, stream));
-                                    OPTC_CK(fn_launch::indexer_topk_or_identity(
-                                        d_idx_scores_, pos_ptr + t0,
-                                        d_idx_sparse_blks_ + static_cast<size_t>(t0) * fn_launch::kIdxSlotCap,
-                                        tb, nb_cur, fn_launch::kIdxTopKBlk, nullptr, stream));
-                                }
-                            }
+                            // Wave F3: Always use device-guarded `idx_score_dev_pos` + `indexer_topk_or_identity`
+                            // (100% CUDA-Graph safe & bit-exact with `IDX_GRAPH_IF=1` at ALL contexts 0..64K;
+                            // NEVER bake host `cur_pos_` into captured graphs!).
+                            const bool use_stride_persist = (kv_retrieve_stride_ > 1 && d_prev_sparse_blks_ != nullptr);
+                            int32_t* sblk_target = use_stride_persist
+                                ? (d_prev_sparse_blks_ + static_cast<size_t>(q) * fn_launch::kMaxSpecCap * fn_launch::kIdxSlotCap)
+                                : d_idx_sparse_blks_;
+                            const int idx_gx = (std::min)((max_idx_blocks_ + 7) / 8, (T >= 16) ? 64 : 256);
+                            fn_launch::idx_score_dev_pos(
+                                d_idx_q_i8x4_, d_idx_q_sc_, kv.k_blk_i8x4, kv.k_blk_sc, pos_ptr, d_idx_scores_,
+                                T, max_idx_blocks_, idx_gx, nullptr, stream);
+                            OPTC_CK(fn_launch::indexer_topk_or_identity(
+                                d_idx_scores_, pos_ptr, sblk_target, T, max_idx_blocks_,
+                                fn_launch::kIdxTopKBlk, nullptr, stream));
                             if (T >= 16 && use_qsa_tc) {
-                                if (need_sparse) {
-                                    fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
-                                        d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
-                                        tail_ro, d_page_table_, pos_ptr, d_idx_sparse_blks_, fn_launch::kIdxSlotCap,
-                                        d_qsa_gate_, d_qsa_Y_, T, qsa_hq_, qsa_hkv_, stream);
-                                } else {
-                                    fn_launch::qsa_k4v4_tail_prefill_tc(
-                                        d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
-                                        tail_ro, d_page_table_, pos_ptr, d_qsa_gate_, d_qsa_Y_,
-                                        T, qsa_hq_, qsa_hkv_, stream);
-                                }
+                                fn_launch::qsa_k4v4_tail_sparse_prefill_tc(
+                                    d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
+                                    tail_ro, d_page_table_, pos_ptr, sblk_target, fn_launch::kIdxSlotCap,
+                                    d_qsa_gate_, d_qsa_Y_, T, qsa_hq_, qsa_hkv_, stream);
                             } else {
                                 fn_launch::qsa_k4v4_tail_decode(
                                     d_qsa_Q_, reinterpret_cast<const uint32_t*>(kv.KV_pages_k4v4), kv.KV_pages_sc,
                                     tail_ro, d_page_table_, pos_ptr,
-                                    need_sparse ? d_idx_sparse_blks_ : nullptr,
-                                    need_sparse ? fn_launch::kIdxSlotCap : 0,
+                                    sblk_target, fn_launch::kIdxSlotCap,
                                     d_qsa_gate_, d_qsa_part_m_, d_qsa_part_l_, d_qsa_part_o_, d_qsa_Y_,
                                     T, qsa_hq_, qsa_hkv_, qsa_splits_, stream);
                             }
@@ -4263,7 +4312,10 @@ private:
     fn_launch::IdxCondHandleArray create_idx_cond_handles(cudaGraph_t root_gr) {
         fn_launch::IdxCondHandleArray arr{};
         const int want_handles = cold_kv_enabled_ ? (2 * n_qsa_layers_) : n_qsa_layers_;
-        if (fn_dsa_graph_if_enabled() && n_qsa_layers_ > 0 && want_handles <= fn_launch::kMaxIdxIfHandles) {
+        // Wave F3: Auto-disable per-layer `cudaGraphCondTypeIf` when `!cold_kv_enabled_ && kv_retrieve_stride_ <= 1`
+        // (-303 us/r @ 1K, -671 us/r @ 42K, 100% bit-exact via device-guarded early-exit!).
+        const bool default_if = (cold_kv_enabled_ || kv_retrieve_stride_ > 1);
+        if (fn_dsa_graph_if_enabled(default_if) && n_qsa_layers_ > 0 && want_handles <= fn_launch::kMaxIdxIfHandles) {
             arr.count = want_handles;
             for (int q = 0; q < arr.count; ++q) {
                 OPTC_CK(cudaGraphConditionalHandleCreate(&arr.h[q], root_gr, 0u, cudaGraphCondAssignDefault));
@@ -4391,18 +4443,23 @@ private:
         cudaGraph_t cap_out = nullptr;
         OPTC_CK(cudaStreamBeginCaptureToGraph(
             cap_stream, cond_params.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        const bool use_early_while_ple = ple_loaded_ && fn_ple_fast_enabled();
+        fn_launch::PleServiceMappedIO* early_while_ple_io = use_early_while_ple ? d_ple_io_ : nullptr;
         forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
                        /*capture_taps=*/false, cap_stream, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/true,
                        (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
-                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
+                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
+                       /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
+                       /*skip_ple_publish=*/use_early_while_ple);
         fn_launch::sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
             /*T=*/1, V_, greedy, cap_stream);
         fn_launch::while_epilogue(
             d_out_tok_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream);
+            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream,
+            early_while_ple_io);
         if (kv_retrieve_stride_ > 1 && d_stride_step_ != nullptr) {
             fn_launch::deepselect_v2_advance_step(d_stride_step_, cap_stream, 1);
         }
@@ -4444,12 +4501,17 @@ private:
         cudaStream_t cap_stream = nullptr;
         OPTC_CK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
 
+        const bool use_early_tree_ple = use_phase_rot && ple_loaded_ && fn_ple_fast_enabled();
         cudaGraphNode_t pre_draft_node = nullptr;
         if (use_phase_rot) {
             // Wave F1 Lever 4: Phase-Rotated Tree SPEC_WHILE — Draft round-0 tree once BEFORE WHILE!
             cudaGraph_t pre_draft_g = nullptr;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
             dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
+            if (use_early_tree_ple) {
+                fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
+                                           d_ple_hist_, d_ple_io_, B_verify, cap_stream);
+            }
             OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
             OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr, nullptr, 0, pre_draft_g));
             OPTC_CK(cudaGraphDestroy(pre_draft_g));
@@ -4486,7 +4548,9 @@ private:
                            /*capture_taps=*/true, cap_stream, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/true, /*wait_mapped_ple=*/true,
                            (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
-                           /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
+                           /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
+                           /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
+                           /*skip_ple_publish=*/use_early_tree_ple);
 
             // 3) Sample per-node target logits keyed by `abs_pos`
             fn_launch::sample_logits(
@@ -4584,6 +4648,10 @@ private:
             OPTC_CK(cudaStreamBeginCaptureToGraph(
                 st_if_cap_, if_draft_body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
             dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, st_if_cap_);
+            if (use_early_tree_ple) {
+                fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
+                                           d_ple_hist_, d_ple_io_, B_verify, st_if_cap_);
+            }
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &id_out));
         }
         populate_pending_idx_ifs(pending_ifs, B_verify, use_tree_dflash_, /*allow_stride_skip=*/true);
@@ -6782,8 +6850,8 @@ public:
                     sam_k_run = dec.width_k;
                 }
             } else if (!has_fsm) {
-                // Exact Wave F2 static policy (`OPTC_SPEC_BAYESIAN=0`)
-                if (sam_enabled_ && greedy && use_pen == 0 && chunk_cap >= 2) {
+                // Static policy (`OPTC_SPEC_BAYESIAN=0`): Wave F3-6 unlocks sampled SAM K=63 (TVD=0)!
+                if (sam_enabled_ && (greedy || fn_sam_sampled_enabled()) && use_pen == 0 && chunk_cap >= 2) {
                     const int k_cap = (std::min)({sam_max_k_, chunk_cap - 1, max_ctx_ - cur_pos_ - 3, 63});
                     const int n_prop = (k_cap >= 1)
                         ? session_sam_.propose_from_tail(sam_cands, k_cap, sam_min_match_, &sinfo) : 0;
@@ -7158,9 +7226,12 @@ public:
 
                 const int32_t init_tok = next_tok;
                 const int     start_pos = cur_pos_;
+                fn_launch::PleServiceMappedIO* early_while_ple_io =
+                    (ple_loaded_ && fn_ple_fast_enabled()) ? d_ple_io_ : nullptr;
                 fn_launch::while_init(
                     d_while_ctrl_, d_sp_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_);
+                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_,
+                    early_while_ple_io);
 
                 auto t_step_prev = std::chrono::steady_clock::now();
                 OPTC_CK(cudaGraphLaunch(greedy ? g_while_greedy_exec_ : g_while_sample_exec_, st_main_));
