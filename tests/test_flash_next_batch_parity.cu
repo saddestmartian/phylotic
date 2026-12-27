@@ -4077,6 +4077,161 @@ void run_suite8_f3_ple_wait_copy_fast() {
     std::printf("[PASS] Suite 8: ple_wait_copy fast uint4 bit-exact + 3x(SAM64 + 64-step WHILE + 16xTree8) 0 mismatches!\n");
 }
 
+// ============================================================================
+// Suite 9 (Wave F3-1c): 0-Bit Exact Read-Only `ck16` SAM GDN (`gdn_tc_prefill_ck16_ro`)
+//   - Bit-exact `Y_raw` parity vs `cudaMemcpyAsync(S_fork, S_live) + gdn_tc_prefill_ck16`
+//   - Zero mutation (`0 B`) of `S_live` across `T = {16, 24, 32, 48, 64}` (`Hk=16, Hv=48, D=128`)
+//   - Paired `CTL1 -> CAND -> CTL2` 36-layer SAM `T=64` burst latency microbench
+// ============================================================================
+void run_suite9_f3_sam_gdn_ck16_ro() {
+    std::printf("\n--- Suite 9 (Wave F3-1c): SAM Read-Only ck16 GDN (`gdn_tc_prefill_ck16_ro`) 0-Bit Parity & Microbench ---\n");
+    namespace fl = optc::fn_launch;
+    constexpr int kHk   = 16;
+    constexpr int kHv   = 48;
+    constexpr int kD    = 128;
+    constexpr int kMaxT = 64;
+
+    const size_t s_elems  = static_cast<size_t>(kHv) * kD * kD;
+    const size_t s_bytes  = s_elems * sizeof(float);
+    const size_t qk_elems = static_cast<size_t>(kMaxT) * kHk * kD;
+    const size_t v_elems  = static_cast<size_t>(kMaxT) * kHv * kD;
+    const size_t g_elems  = static_cast<size_t>(kMaxT) * kHv;
+    const size_t ws_bytes = fl::gdn_tc_prefill_workspace_bytes(kMaxT, kHv);
+
+    uint32_t rng = 0xF31C6400u;
+    std::vector<float> h_S(s_elems);
+    for (auto& v : h_S) v = rand_sym(rng, 0.05f);
+    std::vector<__nv_bfloat16> h_Q(qk_elems), h_K(qk_elems), h_V(v_elems);
+    for (int t = 0; t < kMaxT; ++t) {
+        for (int h = 0; h < kHk; ++h) {
+            float qf[kD], kf[kD], qn = 0.0f, kn = 0.0f;
+            for (int d = 0; d < kD; ++d) {
+                qf[d] = rand_sym(rng, 1.0f); qn += qf[d] * qf[d];
+                kf[d] = rand_sym(rng, 1.0f); kn += kf[d] * kf[d];
+            }
+            const float iq = fl::kGdnQScale / std::sqrt(qn + 1e-6f);
+            const float ik = 1.0f / std::sqrt(kn + 1e-6f);
+            const size_t base = (static_cast<size_t>(t) * kHk + h) * kD;
+            for (int d = 0; d < kD; ++d) {
+                h_Q[base + d] = __float2bfloat16_rn(qf[d] * iq);
+                h_K[base + d] = __float2bfloat16_rn(kf[d] * ik);
+            }
+        }
+    }
+    for (auto& v : h_V) v = __float2bfloat16_rn(rand_sym(rng, 0.25f));
+    std::vector<float> h_decay(g_elems), h_beta(g_elems);
+    for (size_t i = 0; i < g_elems; ++i) {
+        h_decay[i] = -0.01f - 0.30f * rand_uniform(rng); // log-decay <= 0
+        h_beta[i]  = 0.05f + 0.90f * rand_uniform(rng);
+    }
+
+    float *d_S_live = nullptr, *d_S_copy = nullptr, *d_decay = nullptr, *d_beta = nullptr;
+    float *d_Y_ref = nullptr, *d_Y_ro = nullptr;
+    __nv_bfloat16 *d_Q = nullptr, *d_K = nullptr, *d_V = nullptr;
+    void* d_ws = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_S_live, s_bytes));
+    CHECK_CUDA(cudaMalloc(&d_S_copy, s_bytes));
+    CHECK_CUDA(cudaMalloc(&d_Q, qk_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_K, qk_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_V, v_elems * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_decay, g_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_beta, g_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_Y_ref, v_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_Y_ro, v_elems * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_ws, ws_bytes));
+
+    CHECK_CUDA(cudaMemcpy(d_S_live, h_S.data(), s_bytes, cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_Q, h_Q.data(), qk_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_K, h_K.data(), qk_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_V, h_V.data(), v_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_decay, h_decay.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_beta, h_beta.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+
+    std::vector<uint8_t> s_before(s_bytes), s_after(s_bytes);
+    std::memcpy(s_before.data(), h_S.data(), s_bytes);
+
+    for (int T : {16, 24, 32, 48, 64}) {
+        const size_t y_elems = static_cast<size_t>(T) * kHv * kD;
+        CHECK_CUDA(cudaMemset(d_Y_ref, 0x5A, y_elems * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_Y_ro,  0xA5, y_elems * sizeof(float)));
+
+        // Reference: D2D S_live -> S_copy + standard ck16
+        CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+        fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, T, kHk, kHv, nullptr);
+
+        // Candidate: Read-Only ck16 directly on S_live (0 D2D copy, 0 S writeback!)
+        fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, T, kHk, kHv, nullptr);
+        CHECK_CUDA(cudaDeviceSynchronize());
+
+        std::vector<float> h_Y_ref(y_elems), h_Y_ro(y_elems);
+        CHECK_CUDA(cudaMemcpy(h_Y_ref.data(), d_Y_ref, y_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(h_Y_ro.data(),  d_Y_ro,  y_elems * sizeof(float), cudaMemcpyDeviceToHost));
+        CHECK_CUDA(cudaMemcpy(s_after.data(), d_S_live, s_bytes, cudaMemcpyDeviceToHost));
+
+        const DiffMetrics dy = compare_f32(h_Y_ro.data(), h_Y_ref.data(), y_elems);
+        const size_t s_diffs = count_byte_diffs(s_before, s_after);
+        CHECK(dy.n_nan_inf == 0 && dy.diff_bits == 0,
+              "Suite 9 gdn_tc_prefill_ck16_ro mismatch at T=%d: diff_bits=%zu max_abs=%.3e",
+              T, dy.diff_bits, dy.max_abs);
+        CHECK(s_diffs == 0,
+              "Suite 9 gdn_tc_prefill_ck16_ro mutated S_live at T=%d (%zu bytes)!", T, s_diffs);
+        std::printf("  [PASS] T=%2d (Hk=16,Hv=48,D=128): Y_raw diff_bits=0 (0-bit exact!), S_live diffs=0B\n", T);
+    }
+
+    // Paired CTL1 -> CAND -> CTL2 microbench for 36 GDN layers (1 full 125B SAM K=63 burst, T=64)
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    CHECK_CUDA(cudaEventCreate(&ev0));
+    CHECK_CUDA(cudaEventCreate(&ev1));
+    auto bench_36L = [&](bool ro) -> float {
+        constexpr int kWarm = 5, kIters = 20, kLayers = 36;
+        for (int w = 0; w < kWarm; ++w) {
+            if (ro) {
+                fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, 64, kHk, kHv, nullptr);
+            } else {
+                CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+                fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, 64, kHk, kHv, nullptr);
+            }
+        }
+        CHECK_CUDA(cudaDeviceSynchronize());
+        CHECK_CUDA(cudaEventRecord(ev0));
+        for (int it = 0; it < kIters; ++it) {
+            for (int l = 0; l < kLayers; ++l) {
+                if (ro) {
+                    fl::gdn_tc_prefill_ck16_ro(d_S_live, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ro, 64, kHk, kHv, nullptr);
+                } else {
+                    CHECK_CUDA(cudaMemcpyAsync(d_S_copy, d_S_live, s_bytes, cudaMemcpyDeviceToDevice, nullptr));
+                    fl::gdn_tc_prefill_ck16(d_S_copy, d_ws, d_Q, d_K, d_V, d_decay, d_beta, d_Y_ref, 64, kHk, kHv, nullptr);
+                }
+            }
+        }
+        CHECK_CUDA(cudaEventRecord(ev1));
+        CHECK_CUDA(cudaEventSynchronize(ev1));
+        float ms = 0.0f;
+        CHECK_CUDA(cudaEventElapsedTime(&ms, ev0, ev1));
+        return ms / static_cast<float>(kIters);
+    };
+    const float ctl1_ms = bench_36L(false);
+    const float cand_ms = bench_36L(true);
+    const float ctl2_ms = bench_36L(false);
+    const float ctl_avg = 0.5f * (ctl1_ms + ctl2_ms);
+    std::printf("  [BENCH 36L SAM T=64] CTL1=%.3f ms | CAND(RO)=%.3f ms | CTL2=%.3f ms (delta=%.3f ms / %.1f%%)\n",
+                ctl1_ms, cand_ms, ctl2_ms, cand_ms - ctl_avg, 100.0f * (ctl_avg - cand_ms) / ctl_avg);
+
+    CHECK_CUDA(cudaEventDestroy(ev1));
+    CHECK_CUDA(cudaEventDestroy(ev0));
+    CHECK_CUDA(cudaFree(d_ws));
+    CHECK_CUDA(cudaFree(d_Y_ro));
+    CHECK_CUDA(cudaFree(d_Y_ref));
+    CHECK_CUDA(cudaFree(d_beta));
+    CHECK_CUDA(cudaFree(d_decay));
+    CHECK_CUDA(cudaFree(d_V));
+    CHECK_CUDA(cudaFree(d_K));
+    CHECK_CUDA(cudaFree(d_Q));
+    CHECK_CUDA(cudaFree(d_S_copy));
+    CHECK_CUDA(cudaFree(d_S_live));
+    std::printf("[PASS] Suite 9: gdn_tc_prefill_ck16_ro 0-bit exact + 0B S_live mutation across T={16,24,32,48,64}!\n");
+}
+
 } // namespace
 
 int main() {
@@ -4096,8 +4251,9 @@ int main() {
     run_suite6_penalties_and_sampler();
     run_suite7_2seg_cuda_graph_determinism();
     run_suite8_f3_ple_wait_copy_fast();
+    run_suite9_f3_sam_gdn_ck16_ro();
 
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("\nALL 8 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
+    std::printf("\nALL 9 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
     return 0;
 }

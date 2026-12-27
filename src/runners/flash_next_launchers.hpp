@@ -292,9 +292,7 @@ extern cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
     const __half* X, const Exl3ExpertWeightsPod& ew_gate, const Exl3ExpertWeightsPod& ew_up,
     const Exl3MoeCsrDescPod& csr, __half* Y_act, int max_slots, int K, int I, int bits_x2,
     void* ws, size_t ws_bytes, cudaStream_t stream,
-    const Exl3ExpertWeightsPod* ew_down_next = nullptr, float* out_row_amax = nullptr,
-    void* dual_ws_extra = nullptr, size_t dual_ws_extra_bytes = 0,
-    int pf_dual_had_override = -1);
+    const Exl3ExpertWeightsPod* ew_down_next, float* out_row_amax);
 
 extern cudaError_t exl3_moe_csr_gemm_f16(
     const __half* X, const Exl3ExpertWeightsPod& ew, const Exl3MoeCsrDescPod& csr,
@@ -567,6 +565,11 @@ extern void gdn_step_splitdv(
 
 extern void gdn_tc_prefill_ck16(
     float* S, void* ws, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
+    const float* decay, const float* beta, float* Y_raw,
+    int T, int Hk, int Hv, cudaStream_t stream);
+
+extern void gdn_tc_prefill_ck16_ro(
+    const float* S_live, void* ws, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const float* decay, const float* beta, float* Y_raw,
     int T, int Hk, int Hv, cudaStream_t stream);
 

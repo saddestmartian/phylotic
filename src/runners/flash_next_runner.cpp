@@ -178,7 +178,14 @@ static inline bool fn_dsa_graph_if_enabled(bool default_on = false) noexcept {
 }
 
 static inline bool fn_ple_fast_enabled() noexcept {
-    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_PLE_FAST", false);
+    // Promoted default ON in Wave F3 Iter 3, scoped strictly to `T in [2..16]` (B=8 spec verify)!
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_PLE_FAST", true);
+    return enabled;
+}
+
+static inline bool fn_sam_gdn_ck16_ro_enabled() noexcept {
+    // Wave F3-1c: 0-bit exact Read-Only `ck16` GDN for SAM K<=63 (`-339.6 MB/burst` HBM, default `0` for A/B!)
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_GDN_CK16_RO", false);
     return enabled;
 }
 
@@ -2955,9 +2962,8 @@ private:
                 fn_launch::ple_store_fetch_ng3_inline(
                     ple_store_.get(), toks, 1, hist,
                     const_cast<uint16_t*>(h_ple_io_->raw_u16), rseq, &h_ple_io_->ack_seq);
-            } else if (fn_ple_fast_enabled()) {
-                // Wave F3-0: Zero-hop inline children fetch on the already-hot polling thread
-                // (eliminates SPSC queue hop + sleeping-worker CV wakeup on every B=8 round!).
+            } else if (T >= 2 && T <= 16 && fn_ple_fast_enabled()) {
+                // Wave F3-0 (Scoped `T in [2..16]`): Zero-hop inline children fetch on hot polling thread!
                 if (T > 1 && root_hit) {
                     fn_launch::ple_store_fetch_ng3_tree_tokens_inline(
                         ple_store_.get(), toks, is_tree ? pars : nullptr, T, hist,
@@ -3144,10 +3150,13 @@ private:
     ) {
         if (!ple_loaded_) return;
         if (wait_mapped_ple || wait_direct_ple) {
+            // Wave F3-0 Scoped Gate: Fast `LDG.E.128.STRONG.SYS` wait/copy ONLY for `T in [2..16]` (B=8 verify);
+            // keep original path for `T=1` & `SAM T>=32` (avoids 128 KB SAM PCIe stall & T=1 regressions!).
+            const bool use_ple_fast_wait = fn_ple_fast_enabled() && (T >= 2 && T <= 16);
             fn_launch::ple_wait_copy(
                 d_ple_hist_, d_ple_io_, d_ple_raw_u16_, T,
                 wait_direct_ple ? d_ple_wait_seq_ : nullptr, stream,
-                fn_ple_fast_enabled());
+                use_ple_fast_wait);
         }
 
         const int32_t* parent_ptr = (is_tree_verify && drafter_enabled_) ? d_tree_plan_->parent_idx : nullptr;
@@ -3359,7 +3368,12 @@ private:
 
                     bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
-                        if (T >= 16 && fn_sam_gdn_tc_enabled()) {
+                        if (T >= 16 && T <= 64 && fn_sam_gdn_tc_enabled() && fn_sam_gdn_ck16_ro_enabled()) {
+                            // Wave F3-1c: 0-bit exact Read-Only `ck16` GDN (`0` D2D copy, `0` S writeback!)
+                            fn_launch::gdn_tc_prefill_ck16_ro(
+                                S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
+                                d_gdn_Y_raw_, T, gdn_hk_, gdn_hv_, stream);
+                        } else if (T >= 16 && fn_sam_gdn_tc_enabled()) {
                             OPTC_CK(cudaMemcpyAsync(d_gdn_S_fork_stack_, S_live, gdn_S_one * sizeof(float),
                                                     cudaMemcpyDeviceToDevice, stream));
                             fn_launch::gdn_tc_prefill_ck16(
@@ -3928,11 +3942,10 @@ private:
             if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
                 const bool use_amax_chain = (max_slots >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
                 float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
-                const size_t moe_down_bytes = static_cast<size_t>(max_slots) * static_cast<size_t>(H_) * sizeof(__half);
                 OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
                     d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots, H_, moe_inter_,
                     L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr, d_moe_down_, moe_down_bytes));
+                    &ew_down, amax_ptr));
                 OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
                     d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
                     L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
@@ -4416,23 +4429,19 @@ private:
         cudaGraph_t cap_out = nullptr;
         OPTC_CK(cudaStreamBeginCaptureToGraph(
             cap_stream, cond_params.conditional.phGraph_out[0], nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-        const bool use_early_while_ple = ple_loaded_ && fn_ple_fast_enabled();
-        fn_launch::PleServiceMappedIO* early_while_ple_io = use_early_while_ple ? d_ple_io_ : nullptr;
+        // Wave F3-0 Scoped Gate: Keep legacy `T=1` WHILE publish path (`PLE_FAST` scoped strictly to `T in [2..16]`!)
         forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
                        /*capture_taps=*/false, cap_stream, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/true,
                        (idx_handles.count > 0) ? &idx_handles : nullptr, &pending_ifs,
-                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true,
-                       /*layer_beg=*/0, /*layer_end=*/-1, /*bypass_cold_kv=*/false, /*skip_embed=*/false,
-                       /*skip_ple_publish=*/use_early_while_ple);
+                       /*wait_direct_ple=*/false, /*allow_stride_skip=*/true);
         fn_launch::sample_logits(
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
             /*T=*/1, V_, greedy, cap_stream);
         fn_launch::while_epilogue(
             d_out_tok_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream,
-            early_while_ple_io);
+            d_while_ctrl_, &d_while_io_->out_ring[0], &d_while_io_->host_cancel, handle, cap_stream);
         if (kv_retrieve_stride_ > 1 && d_stride_step_ != nullptr) {
             fn_launch::deepselect_v2_advance_step(d_stride_step_, cap_stream, 1);
         }
@@ -4474,7 +4483,7 @@ private:
         cudaStream_t cap_stream = nullptr;
         OPTC_CK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
 
-        const bool use_early_tree_ple = use_phase_rot && ple_loaded_ && fn_ple_fast_enabled();
+        const bool use_early_tree_ple = use_phase_rot && ple_loaded_ && (B_verify >= 2 && B_verify <= 16) && fn_ple_fast_enabled();
         cudaGraphNode_t pre_draft_node = nullptr;
         if (use_phase_rot) {
             // Wave F1 Lever 4: Phase-Rotated Tree SPEC_WHILE — Draft round-0 tree once BEFORE WHILE!
@@ -7201,12 +7210,9 @@ public:
 
                 const int32_t init_tok = next_tok;
                 const int     start_pos = cur_pos_;
-                fn_launch::PleServiceMappedIO* early_while_ple_io =
-                    (ple_loaded_ && fn_ple_fast_enabled()) ? d_ple_io_ : nullptr;
                 fn_launch::while_init(
                     d_while_ctrl_, d_sp_, d_tok_in_, d_pos_ids_, d_token_counts_, d_ple_hist_,
-                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_,
-                    early_while_ple_io);
+                    sp, ctrl, init_tok, start_pos, ple_hist_.prev1, ple_hist_.prev2, ple_seq_counter_, st_main_);
 
                 auto t_step_prev = std::chrono::steady_clock::now();
                 OPTC_CK(cudaGraphLaunch(greedy ? g_while_greedy_exec_ : g_while_sample_exec_, st_main_));
@@ -10218,11 +10224,10 @@ private:
             if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
                 const bool use_amax_chain = (max_slots_moe >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
                 float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
-                const size_t moe_down_bytes = static_cast<size_t>(max_slots_moe) * static_cast<size_t>(H_) * sizeof(__half);
                 OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
                     d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots_moe, H_, moe_inter_,
                     L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr, d_moe_down_, moe_down_bytes));
+                    &ew_down, amax_ptr));
                 OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
                     d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
                     L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,

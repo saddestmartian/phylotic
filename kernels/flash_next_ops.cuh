@@ -9472,11 +9472,12 @@ inline cudaError_t hc_dispatch_int8_down_up(
             : launch_pdl(dgrid, dim3(320), 0, stream, hc_down_inj_int8_dec_kernel<16, false>,
                          x_q8, x_sc, W_down.q8, W_down.sc, nullptr, nullptr, nullptr, z_buf, nullptr, T);
     } else {
-        // Wave F3-5b: Optional Fused Group-64 Z Quantization inside `hc_down_inj_int8_tc_prefill_bn64_kernel`
-        // (`OPTC_FLASH_NEXT_HC_FUSED_QUANT={0|1}`, default `0` for isolated paired A/B!).
+        // Wave F3-5b: Fused Group-64 Z Quantization inside `hc_down_inj_int8_tc_prefill_bn64_kernel`
+        // (`OPTC_FLASH_NEXT_HC_FUSED_QUANT={0|1}`, promoted default `1`, overridable via env `=0`!).
         static const bool env_fused_quant = []() -> bool {
             const char* v = std::getenv("OPTC_FLASH_NEXT_HC_FUSED_QUANT");
-            return (v != nullptr && *v != '\0' && std::atoi(v) != 0);
+            if (v == nullptr || *v == '\0') return true;
+            return (std::atoi(v) != 0);
         }();
         const bool use_fused_quant = (fuse_quant_z_override >= 0) ? (fuse_quant_z_override != 0) : env_fused_quant;
         const bool inj_tc = has_inj && W_inj.is_int8();
