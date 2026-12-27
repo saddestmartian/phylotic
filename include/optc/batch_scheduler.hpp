@@ -692,11 +692,15 @@ public:
         } in_flight_guard{this};
 
         // Pre-queue tokenization & context/KV room fail-fast (when runner supports tokenize_for_batch).
+        // Multimodal requests (`!req.images.empty()`) MUST run exclusively on the SOLO fast path:
+        // BatchSlotInit does not carry image payloads, and text-only tokenization under-counts
+        // expanded visual tokens in evaluate_admission().
         std::vector<int32_t> prompt_tokens;
         bool tokenized = false;
-        bool solo_only = false;
+        const bool req_has_images = !req.images.empty();
+        bool solo_only = req_has_images;
         int required_pages = 0;
-        {
+        if (!req_has_images) {
             std::string tok_err;
             bool tok_ok = false;
             try {
@@ -759,9 +763,12 @@ public:
                 (solo_ticket_ != nullptr &&
                  (solo_ticket_->solo_only ||
                   (solo_ticket_->req != nullptr &&
-                   (solo_ticket_->req->logprobs || solo_ticket_->req->response_format.active()))));
+                   (!solo_ticket_->req->images.empty() ||
+                    solo_ticket_->req->logprobs ||
+                    solo_ticket_->req->response_format.active()))));
             if (mode_ == SchedulerMode::SOLO && solo_running_ &&
                 !active_solo_is_solo_only && !ticket->solo_only &&
+                !req_has_images &&
                 caps.supports_solo_promotion &&
                 resolve_effective_max_slots(caps, cfg_) > 1) {
                 solo_promote_signaled_ = true;
@@ -1688,17 +1695,23 @@ private:
             std::lock_guard<std::mutex> lk(mu_);
             eff_max      = resolve_effective_max_slots(caps, cfg_);
             was_signaled = solo_promote_signaled_;
-            has_waiting  = !queue_.empty() && !draining_ && !stopping_;
+            has_waiting  = !queue_.empty() &&
+                           queue_.front() != nullptr &&
+                           !queue_.front()->solo_only &&
+                           (queue_.front()->req == nullptr || queue_.front()->req->images.empty()) &&
+                           !draining_ && !stopping_;
             stopping_now = stopping_;
         }
 
         const bool solo_stop_matched_early =
             (ticket->progress && ticket->progress->stop_matched.load(std::memory_order_acquire));
+        const bool solo_req_images = (ticket->req != nullptr && !ticket->req->images.empty());
         const bool solo_req_logprobs = (ticket->req != nullptr && ticket->req->logprobs);
         const bool solo_req_rf = (ticket->req != nullptr && ticket->req->response_format.active());
         const bool should_try_promote =
             !had_error &&
             !ticket->solo_only &&
+            !solo_req_images &&
             !solo_req_logprobs &&
             !solo_req_rf &&
             caps.supports_solo_promotion &&
@@ -2057,8 +2070,8 @@ private:
                         dropped->ticket_cv.notify_all();
                         continue;
                     }
-                    if (front->solo_only) {
-                        // Long-context solo-only request exceeds shared batch KV pool: wait for batch
+                    if (front->solo_only || (front->req != nullptr && !front->req->images.empty())) {
+                        // Long-context or multimodal solo-only request: wait for batch
                         // to drain cleanly to idle, then scheduler_loop runs it in SOLO mode!
                         break;
                     }
@@ -2925,8 +2938,10 @@ private:
                 cfg    = cfg_;
                 const int eff_max = resolve_effective_max_slots(caps, cfg);
 
-                // Choose SOLO fast path vs BATCH mode (solo_only long-context requests always run SOLO!).
-                const bool front_solo_only = (!queue_.empty() && queue_.front() != nullptr && queue_.front()->solo_only);
+                // Choose SOLO fast path vs BATCH mode (solo_only long-context/multimodal requests always run SOLO!).
+                const bool front_solo_only = (!queue_.empty() && queue_.front() != nullptr &&
+                    (queue_.front()->solo_only ||
+                     (queue_.front()->req != nullptr && !queue_.front()->req->images.empty())));
                 if (queue_.size() == 1 || front_solo_only || eff_max == 1 || !caps.supports_continuous_batching) {
                     solo_ticket = pop_live_queued_locked();
                     if (!solo_ticket) {

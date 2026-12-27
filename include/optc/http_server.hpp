@@ -1502,16 +1502,66 @@ public:
         }
         // Optional Anthropic top-level "system" (string OR content-block array!)
         if (const auto* sys = root.get("system")) {
+            if (sys->kind == JsonVal::JArr) {
+                for (const auto& sblk : sys->arr) {
+                    if (sblk.kind == JsonVal::JObj) {
+                        const auto* stp = sblk.get("type");
+                        if (stp && stp->kind == JsonVal::JStr &&
+                            (stp->str == "image" || stp->str == "image_url")) {
+                            err_out = "Image content parts are only supported on 'user' and 'tool' messages";
+                            return false;
+                        }
+                    }
+                }
+            }
             std::string sc = flatten_content_blocks(*sys);
             if (!sc.empty()) req.messages.push_back({"system", std::move(sc)});
         }
         // Parse "messages": OpenAI strings/arrays (incl. image_url) AND Anthropic content blocks (text, image, thinking, tool_use, tool_result)
         size_t total_images_seen = 0;
+        size_t total_image_b64_bytes = 0;
+        auto accept_parsed_image = [&](const JsonVal& blk, bool is_anthropic, int32_t part_idx,
+                                       std::vector<ImageInput>& target_msg_images,
+                                       std::vector<ChatContentPart>& target_parts) -> bool {
+            if (total_images_seen >= kMaxImagesPerRequest) {
+                err_out = "Too many images in request (max 16 images per request)";
+                return false;
+            }
+            if (total_image_b64_bytes >= kMaxTotalImageBase64Bytes) {
+                err_out = "Total image base64 payload exceeds 64 MiB aggregate request limit";
+                return false;
+            }
+            ImageInput img;
+            const bool ok = is_anthropic
+                ? parse_anthropic_image_block(blk, part_idx, img, err_out)
+                : parse_openai_image_url_block(blk, part_idx, img, err_out);
+            if (!ok) return false;
+            if (img.data_base64.size() > kMaxTotalImageBase64Bytes ||
+                total_image_b64_bytes > kMaxTotalImageBase64Bytes - img.data_base64.size()) {
+                err_out = "Total image base64 payload exceeds 64 MiB aggregate request limit";
+                return false;
+            }
+            ++total_images_seen;
+            total_image_b64_bytes += img.data_base64.size();
+            const int32_t local_idx = static_cast<int32_t>(target_msg_images.size());
+            target_msg_images.push_back(std::move(img));
+            target_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
+            return true;
+        };
         auto push_message_with_images = [&](ChatMessage&& msg) {
             const int32_t midx = static_cast<int32_t>(req.messages.size());
             for (auto& img : msg.images) {
                 img.msg_index = midx;
-                req.images.push_back(img);
+                ImageInput full_img;
+                full_img.media_type  = img.media_type;
+                full_img.data_base64 = std::move(img.data_base64);
+                full_img.detail      = img.detail;
+                full_img.msg_index   = midx;
+                full_img.part_index  = img.part_index;
+                // Keep lightweight metadata-only entry on msg.images so RAM is never doubled!
+                img.data_base64.clear();
+                img.data_base64.shrink_to_fit();
+                req.images.push_back(std::move(full_img));
             }
             req.messages.push_back(std::move(msg));
         };
@@ -1595,19 +1645,9 @@ public:
                                             const auto* ttp = tb.get("type");
                                             const std::string tbt = (ttp && ttp->kind == JsonVal::JStr) ? ttp->str : "";
                                             if (tbt == "image" || tbt == "image_url") {
-                                                ImageInput img;
-                                                const bool ok = (tbt == "image")
-                                                    ? parse_anthropic_image_block(tb, static_cast<int32_t>(tr_pi), img, err_out)
-                                                    : parse_openai_image_url_block(tb, static_cast<int32_t>(tr_pi), img, err_out);
-                                                if (!ok) return false;
-                                                ++total_images_seen;
-                                                if (total_images_seen > kMaxImagesPerRequest) {
-                                                    err_out = "Too many images in request (max 16 images per request)";
+                                                if (!accept_parsed_image(tb, tbt == "image", static_cast<int32_t>(tr_pi), tr.images, tr_parts)) {
                                                     return false;
                                                 }
-                                                const int32_t local_idx = static_cast<int32_t>(tr.images.size());
-                                                tr.images.push_back(std::move(img));
-                                                tr_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
                                             } else if (tbt.empty() || tbt == "text") {
                                                 if (const auto* ttx = tb.get("text"); ttx && ttx->kind == JsonVal::JStr) {
                                                     tr_text += ttx->str;
@@ -1627,32 +1667,14 @@ public:
                                 }
                             }
                             tool_results.push_back(std::move(tr));
-                        } else if (btype == "image_url") {
-                            ImageInput img;
-                            if (!parse_openai_image_url_block(blk, static_cast<int32_t>(part_i), img, err_out)) {
+                        } else if (btype == "image_url" || btype == "image") {
+                            if (cm.role != "user" && cm.role != "tool") {
+                                err_out = "Image content parts are only supported on 'user' and 'tool' messages";
                                 return false;
                             }
-                            ++total_images_seen;
-                            if (total_images_seen > kMaxImagesPerRequest) {
-                                err_out = "Too many images in request (max 16 images per request)";
+                            if (!accept_parsed_image(blk, btype == "image", static_cast<int32_t>(part_i), cm.images, ordered_parts)) {
                                 return false;
                             }
-                            const int32_t local_idx = static_cast<int32_t>(cm.images.size());
-                            cm.images.push_back(std::move(img));
-                            ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
-                        } else if (btype == "image") {
-                            ImageInput img;
-                            if (!parse_anthropic_image_block(blk, static_cast<int32_t>(part_i), img, err_out)) {
-                                return false;
-                            }
-                            ++total_images_seen;
-                            if (total_images_seen > kMaxImagesPerRequest) {
-                                err_out = "Too many images in request (max 16 images per request)";
-                                return false;
-                            }
-                            const int32_t local_idx = static_cast<int32_t>(cm.images.size());
-                            cm.images.push_back(std::move(img));
-                            ordered_parts.push_back(ChatContentPart{ChatContentPart::Kind::Image, "", local_idx});
                         } else if (btype.empty() || btype == "text") {
                             if (const auto* tx = blk.get("text"); tx && tx->kind == JsonVal::JStr) {
                                 text_accum += tx->str;
@@ -1690,27 +1712,46 @@ public:
     static bool parse_completions_request_json_checked(
         const std::string& body,
         const std::string& def_model,
-        GenerateRequest& req)
+        GenerateRequest& req,
+        std::string& err_out)
     {
-        if (!parse_request_json_checked(body, def_model, req)) {
+        if (!parse_request_json_checked(body, def_model, req, err_out)) {
+            return false;
+        }
+        if (!req.images.empty()) {
+            err_out = "Image inputs are not supported on /v1/completions; use /v1/chat/completions or /v1/messages";
             return false;
         }
         JsonVal root;
         if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+            err_out = "Invalid JSON request body";
             return false;
         }
         const JsonVal* p = root.get("prompt");
-        if (!p) return false;
+        if (!p) {
+            err_out = "Missing required 'prompt' field";
+            return false;
+        }
         if (p->kind == JsonVal::JStr) {
             req.raw_prompt = p->str;
         } else if (p->kind == JsonVal::JArr && p->arr.size() == 1 && p->arr[0].kind == JsonVal::JStr) {
             req.raw_prompt = p->arr[0].str;
         } else {
+            err_out = "Invalid 'prompt' field (expected string or single-element string array)";
             return false;
         }
         req.use_raw_prompt = true;
         req.enable_thinking = false;
         return true;
+    }
+
+    static bool parse_completions_request_json_checked(
+        const std::string& body,
+        const std::string& def_model,
+        GenerateRequest& req)
+    {
+        std::string unused_err;
+        return parse_completions_request_json_checked(body, def_model, req, unused_err);
     }
 
     static bool parse_json_root_public(const std::string& s, JsonVal& out) {
@@ -2744,8 +2785,11 @@ private:
                 text_to_tok = p->str;
             } else if (const auto* m = root.get("messages"); m && m->kind == JsonVal::JArr) {
                 GenerateRequest tmp_req;
-                if (!parse_request_json_checked(body, cur_model_id, tmp_req)) {
-                    send_json(s, 400, "Bad Request", "{\"error\":\"Invalid messages payload\"}");
+                std::string parse_err;
+                if (!parse_request_json_checked(body, cur_model_id, tmp_req, parse_err)) {
+                    const std::string err_msg = parse_err.empty() ? "Invalid messages payload" : parse_err;
+                    send_json(s, 400, "Bad Request",
+                              "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"" + json_escape(err_msg) + "\"}}");
                     return;
                 }
                 text_to_tok = tmpl ? tmpl->format_prompt(tmp_req.messages, tmp_req.enable_thinking, tmp_req.tools_json)
@@ -2783,8 +2827,18 @@ private:
                 cur_esc_model_id = escaped_model_id_;
             }
             GenerateRequest req;
-            if (!parse_completions_request_json_checked(body, cur_model_id, req)) {
-                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body or missing 'prompt'\"}");
+            std::string parse_err;
+            if (!parse_completions_request_json_checked(body, cur_model_id, req, parse_err)) {
+                const std::string err_msg = parse_err.empty()
+                    ? "Invalid JSON request body or missing 'prompt'"
+                    : parse_err;
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"" + json_escape(err_msg) + "\"}}");
+                return;
+            }
+            if (!req.images.empty()) {
+                send_json(s, 400, "Bad Request",
+                          "{\"error\":{\"code\":\"invalid_request_error\",\"message\":\"Image inputs are not supported on /v1/completions; use /v1/chat/completions or /v1/messages\"}}");
                 return;
             }
             if (req.response_format.active() && !response_format_supported_.load(std::memory_order_acquire)) {

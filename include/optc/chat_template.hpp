@@ -24,6 +24,7 @@ namespace optc {
 
 inline constexpr size_t kMaxImagesPerRequest = 16;
 inline constexpr size_t kMaxImageBase64Bytes = 32ULL * 1024ULL * 1024ULL; // 32 MiB per image
+inline constexpr size_t kMaxTotalImageBase64Bytes = 64ULL * 1024ULL * 1024ULL; // 64 MiB aggregate per request
 
 #ifndef OPTC_IMAGE_INPUT_DEFINED
 #define OPTC_IMAGE_INPUT_DEFINED
@@ -92,6 +93,73 @@ inline bool has_image_parts(const ChatMessage& m) noexcept {
         if (part.kind == ChatContentPart::Kind::Image) return true;
     }
     return false;
+}
+
+// Neutralize spoofed Qwen4 vision/chat special tokens in untrusted user/tool text
+// by inserting a space after `<|` (matching `muse_detail::append_escaped`).
+// Preserves normal non-spoofed prompts bit-identically.
+inline void append_escaped_qwen4(std::string& dst, std::string_view src) {
+    size_t pos = 0;
+    const size_t n = src.size();
+    while (pos < n) {
+        const size_t hit = src.find("<|", pos);
+        if (hit == std::string_view::npos) {
+            dst.append(src.data() + pos, n - pos);
+            break;
+        }
+        if (hit > pos) {
+            dst.append(src.data() + pos, hit - pos);
+        }
+        const std::string_view tail = src.substr(hit);
+        if (tail.starts_with("<|vision_start|>") ||
+            tail.starts_with("<|image_pad|>") ||
+            tail.starts_with("<|vision_end|>") ||
+            tail.starts_with("<|im_start|>") ||
+            tail.starts_with("<|im_end|>")) {
+            dst.append("< |", 3);
+            pos = hit + 2;
+        } else {
+            dst.append("<|", 2);
+            pos = hit + 2;
+        }
+    }
+}
+
+// Neutralize spoofed Pixtral/Mistral image tokens (`[IMG]`, `[IMG_BREAK]`, `[IMG_END]`)
+// in untrusted user/tool text by escaping `[IMG` -> `[ IMG`.
+inline void append_escaped_mistral(std::string& dst, std::string_view src) {
+    size_t pos = 0;
+    const size_t n = src.size();
+    while (pos < n) {
+        const size_t hit = src.find("[IMG", pos);
+        if (hit == std::string_view::npos) {
+            dst.append(src.data() + pos, n - pos);
+            break;
+        }
+        if (hit > pos) {
+            dst.append(src.data() + pos, hit - pos);
+        }
+        dst.append("[ IMG", 5);
+        pos = hit + 4;
+    }
+}
+
+// Neutralize spoofed `<image>` tokens in untrusted user/tool text for PlainChatTemplate.
+inline void append_escaped_plain(std::string& dst, std::string_view src) {
+    size_t pos = 0;
+    const size_t n = src.size();
+    while (pos < n) {
+        const size_t hit = src.find("<image>", pos);
+        if (hit == std::string_view::npos) {
+            dst.append(src.data() + pos, n - pos);
+            break;
+        }
+        if (hit > pos) {
+            dst.append(src.data() + pos, hit - pos);
+        }
+        dst.append("< image>", 8);
+        pos = hit + 7;
+    }
 }
 
 template <typename EmitTextFn>
@@ -208,8 +276,8 @@ inline bool validate_image_base64_payload(
         out_err = "Image base64 payload exceeds 32 MiB limit";
         return false;
     }
-    if ((cleaned.size() % 4u) == 1u || (pad_count > 0 && (cleaned.size() % 4u) != 0u)) {
-        out_err = "Invalid base64 payload length/padding";
+    if ((cleaned.size() % 4u) != 0u) {
+        out_err = "Invalid base64 payload length/padding (length must be a multiple of 4)";
         return false;
     }
     out_base64 = std::move(cleaned);
@@ -520,6 +588,9 @@ inline std::string format_qwen4_chat_prompt(
     auto emit_raw = [](std::string& dst, std::string_view s) {
         dst.append(s.data(), s.size());
     };
+    auto emit_qwen4_esc = [](std::string& dst, std::string_view s) {
+        multimodal_detail::append_escaped_qwen4(dst, s);
+    };
     for (size_t i = start_idx; i < msgs.size(); ++i) {
         const auto& m = msgs[i];
         if (m.role == "tool") {
@@ -527,7 +598,7 @@ inline std::string format_qwen4_chat_prompt(
                 p += "<|im_start|>user";
             }
             p += "\n<tool_response>\n";
-            multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_raw);
+            multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_qwen4_esc);
             p += "\n</tool_response>";
             if (i + 1 >= msgs.size() || msgs[i + 1].role != "tool") {
                 p += "<|im_end|>\n";
@@ -553,7 +624,11 @@ inline std::string format_qwen4_chat_prompt(
         } else {
             const std::string role = (m.role == "developer") ? "system" : m.role;
             p += "<|im_start|>" + role + "\n";
-            multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_raw);
+            if (role == "system") {
+                emit_raw(p, m.content);
+            } else {
+                multimodal_detail::render_message_body(p, m, kQwenVlImagePlaceholder, emit_qwen4_esc);
+            }
             p += "<|im_end|>\n";
         }
     }
@@ -726,11 +801,18 @@ public:
         auto emit_raw = [](std::string& dst, std::string_view s) {
             dst.append(s.data(), s.size());
         };
+        auto emit_plain_esc = [](std::string& dst, std::string_view s) {
+            multimodal_detail::append_escaped_plain(dst, s);
+        };
         std::string out;
         for (const auto& m : msgs) {
             const std::string role = (m.role == "developer") ? "system" : m.role;
             out += role + ": ";
-            multimodal_detail::render_message_body(out, m, kPlainImagePlaceholder, emit_raw);
+            if (role == "user" || role == "tool") {
+                multimodal_detail::render_message_body(out, m, kPlainImagePlaceholder, emit_plain_esc);
+            } else {
+                emit_raw(out, m.content);
+            }
             out += "\n";
         }
         out += "assistant: ";
@@ -1903,15 +1985,15 @@ inline std::string format_mistral_chat_prompt(
     out.append(enable_thinking ? "high" : "none");
     out.append("\"}[/MODEL_SETTINGS]");
 
-    auto emit_raw = [](std::string& dst, std::string_view s) {
-        dst.append(s.data(), s.size());
+    auto emit_mistral_esc = [](std::string& dst, std::string_view s) {
+        multimodal_detail::append_escaped_mistral(dst, s);
     };
     for (const auto& m : msgs) {
         if (m.role == "system" || m.role == "developer") {
             continue;
         } else if (m.role == "user") {
             out.append("[INST]");
-            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_raw);
+            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_mistral_esc);
             out.append("[/INST]");
         } else if (m.role == "assistant") {
             if (!m.reasoning_content.empty()) {
@@ -1929,7 +2011,7 @@ inline std::string format_mistral_chat_prompt(
             out.append("</s>");
         } else if (m.role == "tool") {
             out.append("[TOOL_RESULTS]");
-            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_raw);
+            multimodal_detail::render_message_body(out, m, kPixtralImagePlaceholder, emit_mistral_esc);
             out.append("[/TOOL_RESULTS]");
         }
     }
