@@ -182,16 +182,6 @@ static inline bool fn_ple_fast_enabled() noexcept {
     return enabled;
 }
 
-static inline bool fn_gdn_tree_wy_enabled() noexcept {
-    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_GDN_TREE_WY", false);
-    return enabled;
-}
-
-static inline bool fn_sam_gdn_ro_a5_enabled() noexcept {
-    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_GDN_RO_A5", false);
-    return enabled;
-}
-
 static inline bool fn_sam_sampled_enabled() noexcept {
     static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_SAMPLED", true);
     return enabled;
@@ -2924,9 +2914,9 @@ private:
 
         // 1) Check Split-Root early prefetch request (published at verify epilogue, hidden behind Drafter 5L!)
         if (ple_prefetcher_running_ && fn_ple_split_root_enabled()) {
-            const uint32_t rrseq = h_ple_io_->root_req_seq;
+            const uint32_t rrseq = std::atomic_ref<uint32_t>(
+                *const_cast<uint32_t*>(&h_ple_io_->root_req_seq)).load(std::memory_order_acquire);
             if (rrseq != last_serviced_root_seq_) {
-                std::atomic_thread_fence(std::memory_order_acquire);
                 const int32_t rtok = h_ple_io_->root_tok;
                 const fn_launch::PleNgramHistoryPod rhist{h_ple_io_->root_hist_prev1, h_ple_io_->root_hist_prev2};
                 last_root_ticket_ = fn_launch::ple_store_submit_ng3_root(
@@ -2939,9 +2929,9 @@ private:
         }
 
         // 2) Check full/children batch request (published right before embed + Layer 0)
-        const uint32_t rseq = h_ple_io_->req_seq;
+        const uint32_t rseq = std::atomic_ref<uint32_t>(
+            *const_cast<uint32_t*>(&h_ple_io_->req_seq)).load(std::memory_order_acquire);
         if (rseq == last_serviced_ple_seq_) return;
-        std::atomic_thread_fence(std::memory_order_acquire);
 
         const bool is_tree = (h_ple_io_->req_is_tree != 0);
         const int max_T    = is_tree ? fn_launch::kPleTreeMaxT : fn_launch::kMaxSpecCap;
@@ -3341,19 +3331,10 @@ private:
                     OPTC_CK(fn_launch::gdn_conv1d_silu_tree_plan(
                         d_gdn_qkv_raw_, L.gdn_conv_w, conv_live, raw_save, d_tree_plan_,
                         d_gdn_Q_, K_dst, V_dst, T, gdn_hk_, gdn_hv_, gdn_q_scale, stream));
-                    if (fn_gdn_tree_wy_enabled() && T <= 16 && gdn_d_ == fn_launch::kGdnD &&
-                        gdn_hk_ > 0 && gdn_hv_ > 0 && gdn_hv_ <= 64 && (gdn_hv_ % gdn_hk_) == 0) {
-                        OPTC_CK(fn_launch::gdn_step_tree_wy_plan(
-                            S_live, d_gdn_Q_, K_dst, V_dst,
-                            d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_raw_, d_gdn_Y_out_,
-                            T, gdn_hk_, gdn_hv_, rms_norm_eps_,
-                            d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
-                    } else {
-                        OPTC_CK(fn_launch::gdn_step_tree_dfs_plan(
-                            S_live, d_gdn_S_fork_stack_, d_gdn_Q_, K_dst, V_dst,
-                            d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_,
-                            d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
-                    }
+                    OPTC_CK(fn_launch::gdn_step_tree_dfs_plan(
+                        S_live, d_gdn_S_fork_stack_, d_gdn_Q_, K_dst, V_dst,
+                        d_tree_plan_, d_gdn_z_, L.gdn_norm_w, d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_,
+                        d_gdn_a_raw_, d_gdn_b_raw_, L.gdn_A_log, L.gdn_dt_bias, dec_dst, beta_dst, stream));
                 } else if (!is_spec_verify && T == 1 && fn_gdn_fused_t1_enabled()) {
                     OPTC_CK(fn_launch::gdn_decode_fused_t1(
                         d_gdn_qkv_raw_, L.gdn_conv_w, conv_live,
@@ -3378,16 +3359,7 @@ private:
 
                     bool gdn_out_fused_done = false;
                     if (is_spec_verify) {
-                        if (T >= 16 && T <= 64 && gdn_d_ == fn_launch::kGdnD &&
-                            gdn_hk_ > 0 && gdn_hv_ > 0 && (gdn_hv_ % gdn_hk_) == 0 &&
-                            fn_sam_gdn_ro_a5_enabled()) {
-                            // Wave F3-1b: Read-Only A5 ck64 GDN (0 D2D copy of S_live, 0 S writeback!)
-                            fn_launch::gdn_sam_ck64_ro_a5_sigmoid(
-                                S_live, d_gdn_tc_ws_, d_gdn_Q_, K_dst, V_dst, dec_dst, beta_dst,
-                                d_gdn_z_, L.gdn_norm_w, reinterpret_cast<__nv_bfloat16*>(d_gdn_Y_raw_),
-                                d_gdn_Y_out_, T, gdn_hk_, gdn_hv_, rms_norm_eps_, stream);
-                            gdn_out_fused_done = true;
-                        } else if (T >= 16 && fn_sam_gdn_tc_enabled()) {
+                        if (T >= 16 && fn_sam_gdn_tc_enabled()) {
                             OPTC_CK(cudaMemcpyAsync(d_gdn_S_fork_stack_, S_live, gdn_S_one * sizeof(float),
                                                     cudaMemcpyDeviceToDevice, stream));
                             fn_launch::gdn_tc_prefill_ck16(
@@ -3956,10 +3928,11 @@ private:
             if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
                 const bool use_amax_chain = (max_slots >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
                 float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
+                const size_t moe_down_bytes = static_cast<size_t>(max_slots) * static_cast<size_t>(H_) * sizeof(__half);
                 OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
                     d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots, H_, moe_inter_,
                     L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr));
+                    &ew_down, amax_ptr, d_moe_down_, moe_down_bytes));
                 OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
                     d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots, moe_inter_, H_,
                     L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
@@ -6960,6 +6933,7 @@ public:
 
                 h_ple_io_->req_seq      = ple_seq_counter_;
                 h_ple_io_->root_req_seq = last_serviced_root_seq_;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 last_serviced_ple_seq_  = ple_seq_counter_;
                 last_root_valid_        = false;
                 fn_launch::PleServiceMappedIO* split_root_io =
@@ -7221,6 +7195,7 @@ public:
                 for (int s = 0; s < steps; ++s) h_while_io_->out_ring[s] = -1;
 
                 h_ple_io_->req_seq     = ple_seq_counter_;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 last_serviced_ple_seq_ = ple_seq_counter_;
                 last_root_valid_       = false;
 
@@ -7594,6 +7569,7 @@ public:
 
                 h_ple_io_->req_seq      = ple_seq_counter_;
                 h_ple_io_->root_req_seq = last_serviced_root_seq_;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 last_serviced_ple_seq_  = ple_seq_counter_;
                 last_root_valid_        = false;
                 fn_launch::PleServiceMappedIO* split_root_io =
@@ -10242,10 +10218,11 @@ private:
             if (use_fused_moe && L.experts_gate.bits_x2 == L.experts_up.bits_x2) {
                 const bool use_amax_chain = (max_slots_moe >= 2048) && (L.experts_gate.bits_x2 <= 10) && (L.experts_down.bits_x2 <= 10);
                 float* amax_ptr = use_amax_chain ? d_moe_w1_row_amax_ : nullptr;
+                const size_t moe_down_bytes = static_cast<size_t>(max_slots_moe) * static_cast<size_t>(H_) * sizeof(__half);
                 OPTC_CK(fn_launch::exl3_moe_csr_gate_up_swiglu_f16(
                     d_h_in_, ew_gate, ew_up, csr, d_moe_act_, max_slots_moe, H_, moe_inter_,
                     L.experts_gate.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,
-                    &ew_down, amax_ptr));
+                    &ew_down, amax_ptr, d_moe_down_, moe_down_bytes));
                 OPTC_CK(fn_launch::exl3_moe_csr_gemm_f16(
                     d_moe_act_, ew_down, csr_down, d_moe_down_, max_slots_moe, moe_inter_, H_,
                     L.experts_down.bits_x2, d_exl3_ws_, exl3_ws_bytes_, stream,

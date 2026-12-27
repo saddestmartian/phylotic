@@ -195,7 +195,8 @@ void fn_tree_spec_while_epilogue_kernel(
             d_ple_io_split_root->root_hist_prev1 = d_ple_hist->prev1;
             d_ple_io_split_root->root_hist_prev2 = d_ple_hist->prev2;
             __threadfence_system();
-            d_ple_io_split_root->root_req_seq    = next_rseq;
+            uint32_t* rseq_raw = const_cast<uint32_t*>(&d_ple_io_split_root->root_req_seq);
+            asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(rseq_raw), "r"(next_rseq) : "memory");
         }
         const unsigned int keep = stop ? 0u : 1u;
         cudaGraphSetConditional(while_handle, keep);
@@ -280,17 +281,264 @@ cudaError_t exl3_gemm_decode_bf16_f32(
         X, trellis, suh, svh, Y, M, K, N, bits_x2, ws, ws_bytes, stream);
 }
 
+// Wave F3-5a: 4-Warp (`128T`) Unwindowed Single-X-Read Dual-Bank `input_had_i8` for Flash-Next MoE Prefill!
+//   - Strictly 4 warps/CTA (`128T`, NOT 2-warp `dual_win` — Dead-End #26!) with `40,960 B <= 48 KB` SMEM (`K=2560`)!
+//   - Reads `X[tok, 0..K-1]` ONCE from HBM (halving input HBM traffic!) and emits BOTH `X_q_gate/scale_gate`
+//     AND `X_q_up/scale_up` in 1 single unwindowed pass (`128 -> 64` launches/chunk), 0-bit identical to 2-pass!
+template <typename InT>
+static __global__ __launch_bounds__(128, 2)
+void fn_exl3_moe_csr_input_had_i8_dual_4w_kernel(
+    const InT*                       __restrict__ X,
+    kernels::exl3::Exl3ExpertWeights              gate_weights,
+    kernels::exl3::Exl3ExpertWeights              up_weights,
+    kernels::exl3::Exl3MoeCsrDesc                 csr,
+    int8_t*                          __restrict__ X_q_gate,
+    float*                           __restrict__ scale_gate,
+    int8_t*                          __restrict__ X_q_up,
+    float*                           __restrict__ scale_up,
+    const int                                     K
+) {
+    namespace xd = kernels::exl3::detail;
+    xd::pdl_wait();
+    const int U = *csr.d_u_active;
+    if (U <= 0) {
+        xd::pdl_trigger();
+        return;
+    }
+
+    const int p_start = csr.tok_offsets[0];
+    const int p_end   = csr.tok_offsets[U];
+    const int warp    = static_cast<int>(threadIdx.x) >> 5;
+    const int lane    = static_cast<int>(threadIdx.x) & 31;
+    const int local_p = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int p       = p_start + local_p;
+    if (p >= p_end) {
+        xd::pdl_trigger();
+        return;
+    }
+
+    int lo = 0;
+    int hi = U;
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (csr.tok_offsets[mid + 1] <= p) lo = mid + 1;
+        else hi = mid;
+    }
+    const int u = lo;
+
+    extern __shared__ __half s_fn_dual_xh[];
+    __half* const sh_g = s_fn_dual_xh + static_cast<size_t>(warp) * static_cast<size_t>(2 * K);
+    __half* const sh_u = sh_g + K;
+    const uint4* const sh_g_u4 = reinterpret_cast<const uint4*>(sh_g);
+    const uint4* const sh_u_u4 = reinterpret_cast<const uint4*>(sh_u);
+
+    const int e    = csr.active_exp[u];
+    const int n_ch = K >> 7;
+    const int k_u4 = K >> 3;
+    const __half* const suh_g = xd::get_expert_suh(gate_weights, e, K);
+    const __half* const suh_u = xd::get_expert_suh(up_weights, e, K);
+    const int tok = (csr.tok_ids != nullptr) ? csr.tok_ids[p] : p;
+    const InT* const x_row = X + static_cast<size_t>(tok) * static_cast<size_t>(K);
+
+    __half2 hmax_g = __float2half2_rn(0.0f);
+    __half2 hmax_u = __float2half2_rn(0.0f);
+    for (int ch = 0; ch < n_ch; ++ch) {
+        float x0, x1, x2, x3;
+        xd::load4_f32(x_row + ch * 128, lane, x0, x1, x2, x3);
+
+        // Bank 0: gate (`x * suh_g -> had_128`)
+        float g0 = x0, g1 = x1, g2 = x2, g3 = x3;
+        if (suh_g != nullptr) {
+            float sg0, sg1, sg2, sg3;
+            xd::load4_f32(suh_g + ch * 128, lane, sg0, sg1, sg2, sg3);
+            g0 *= sg0; g1 *= sg1; g2 *= sg2; g3 *= sg3;
+        }
+        kernels::exl3::had_128_warp_f32(g0, g1, g2, g3, lane, kernels::exl3::kHad128Scale);
+        const __half2 hg01 = __floats2half2_rn(g0, g1);
+        const __half2 hg23 = __floats2half2_rn(g2, g3);
+        hmax_g = __hmax2(hmax_g, __habs2(hg01));
+        hmax_g = __hmax2(hmax_g, __habs2(hg23));
+        uint2 rg2;
+        rg2.x = *reinterpret_cast<const uint32_t*>(&hg01);
+        rg2.y = *reinterpret_cast<const uint32_t*>(&hg23);
+        reinterpret_cast<uint2*>(sh_g + ch * 128)[lane] = rg2;
+
+        // Bank 1: up (`x * suh_u -> had_128`) — ZERO second HBM read of `X`!
+        float u0 = x0, u1 = x1, u2 = x2, u3 = x3;
+        if (suh_u != nullptr) {
+            float su0, su1, su2, su3;
+            xd::load4_f32(suh_u + ch * 128, lane, su0, su1, su2, su3);
+            u0 *= su0; u1 *= su1; u2 *= su2; u3 *= su3;
+        }
+        kernels::exl3::had_128_warp_f32(u0, u1, u2, u3, lane, kernels::exl3::kHad128Scale);
+        const __half2 hu01 = __floats2half2_rn(u0, u1);
+        const __half2 hu23 = __floats2half2_rn(u2, u3);
+        hmax_u = __hmax2(hmax_u, __habs2(hu01));
+        hmax_u = __hmax2(hmax_u, __habs2(hu23));
+        uint2 ru2;
+        ru2.x = *reinterpret_cast<const uint32_t*>(&hu01);
+        ru2.y = *reinterpret_cast<const uint32_t*>(&hu23);
+        reinterpret_cast<uint2*>(sh_u + ch * 128)[lane] = ru2;
+    }
+
+    float am_g = fmaxf(__low2float(hmax_g), __high2float(hmax_g));
+    float am_u = fmaxf(__low2float(hmax_u), __high2float(hmax_u));
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        am_g = fmaxf(am_g, __shfl_xor_sync(0xffffffffu, am_g, o));
+        am_u = fmaxf(am_u, __shfl_xor_sync(0xffffffffu, am_u, o));
+    }
+    __syncwarp();
+
+    if (lane == 0) {
+        scale_gate[local_p] = am_g * (1.0f / 127.0f);
+        scale_up[local_p]   = am_u * (1.0f / 127.0f);
+    }
+    const float inv_g = (am_g > 0.0f) ? (127.0f / am_g) : 0.0f;
+    const float inv_u = (am_u > 0.0f) ? (127.0f / am_u) : 0.0f;
+    uint2* const dst_g = reinterpret_cast<uint2*>(X_q_gate + static_cast<size_t>(local_p) * static_cast<size_t>(K));
+    uint2* const dst_u = reinterpret_cast<uint2*>(X_q_up   + static_cast<size_t>(local_p) * static_cast<size_t>(K));
+    for (int c = lane; c < k_u4; c += 32) {
+        const uint4 raw_g = sh_g_u4[c];
+        uint2 qg;
+        qg.x = xd::quant4_h2_to_i8_u32(raw_g.x, raw_g.y, inv_g, true);
+        qg.y = xd::quant4_h2_to_i8_u32(raw_g.z, raw_g.w, inv_g, true);
+        dst_g[c] = qg;
+
+        const uint4 raw_u = sh_u_u4[c];
+        uint2 qu;
+        qu.x = xd::quant4_h2_to_i8_u32(raw_u.x, raw_u.y, inv_u, true);
+        qu.y = xd::quant4_h2_to_i8_u32(raw_u.z, raw_u.w, inv_u, true);
+        dst_u[c] = qu;
+    }
+    xd::pdl_trigger();
+}
+
+static inline bool fn_pf_dual_had_env() noexcept {
+    static const bool enabled = []() -> bool {
+        const char* v = std::getenv("OPTC_FLASH_NEXT_PF_DUAL_HAD");
+        return (v != nullptr && *v != '\0' && std::atoi(v) != 0);
+    }();
+    return enabled;
+}
+
 cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
     const __half* X, const Exl3ExpertWeightsPod& ew_gate, const Exl3ExpertWeightsPod& ew_up,
     const Exl3MoeCsrDescPod& csr, __half* Y_act, int max_slots, int K, int I, int bits_x2,
     void* ws, size_t ws_bytes, cudaStream_t stream,
-    const Exl3ExpertWeightsPod* ew_down_next, float* out_row_amax
+    const Exl3ExpertWeightsPod* ew_down_next, float* out_row_amax,
+    void* dual_ws_extra, size_t dual_ws_extra_bytes,
+    int pf_dual_had_override
 ) {
     const auto g = to_exl3_ew(ew_gate);
     const auto u = to_exl3_ew(ew_up);
     const auto c = to_exl3_csr(csr);
     kernels::exl3::Exl3ExpertWeights dn{};
     if (ew_down_next != nullptr) dn = to_exl3_ew(*ew_down_next);
+
+    // Wave F3-5a: 4-warp unwindowed dual `input_had_i8` (`OPTC_FLASH_NEXT_PF_DUAL_HAD={0|1}`, default `0`)
+    // Uses `ws` for `X_q_gate + scale_gate + worklist` and `dual_ws_extra` (idle `d_moe_down_`) for `X_q_up + scale_up`!
+    const bool want_dual = (pf_dual_had_override >= 0) ? (pf_dual_had_override != 0) : fn_pf_dual_had_env();
+    if (want_dual && dual_ws_extra != nullptr && ws != nullptr &&
+        c.max_active > 0 && max_slots >= 2048 && K > 0 && I > 0 &&
+        (K & 127) == 0 && (I & 127) == 0 && bits_x2 <= 10 &&
+        kernels::exl3::is_supported_bits_x2(bits_x2)) {
+        namespace xd = kernels::exl3::detail;
+        const auto& ctrl = kernels::exl3::dispatch_control();
+        const int tc_mode_top = ctrl.moe_prefill_tc_mode;
+        const bool use_rows8_top = (max_slots <= c.max_active * 4);
+        const bool tc_elig_top = (tc_mode_top != 0) &&
+                                 ((tc_mode_top == 1) || (tc_mode_top < 0 && !use_rows8_top && max_slots >= 2048));
+        const size_t dual_smem = 4ULL * 2ULL * static_cast<size_t>(K) * sizeof(__half); // 40,960 B @ K=2560 <= 48 KB!
+        auto align_ptr = [](void* p, size_t bytes, size_t& rem) -> uint8_t* {
+            const uintptr_t raw = reinterpret_cast<uintptr_t>(p);
+            const uintptr_t al  = (raw + 255ULL) & ~255ULL;
+            const size_t pad    = static_cast<size_t>(al - raw);
+            if (pad >= bytes) { rem = 0ULL; return nullptr; }
+            rem = bytes - pad;
+            return reinterpret_cast<uint8_t*>(al);
+        };
+        size_t ws_rem = 0ULL, ex_rem = 0ULL;
+        uint8_t* ws_base = align_ptr(ws, ws_bytes, ws_rem);
+        uint8_t* ex_base = align_ptr(dual_ws_extra, dual_ws_extra_bytes, ex_rem);
+        const int max_tiles   = c.max_active + (max_slots / 64);
+        const size_t wl_bytes = kernels::exl3::align_up_256(16ULL + static_cast<size_t>(max_tiles) * sizeof(xd::MoeTileWork));
+        const size_t xq_bytes = kernels::exl3::align_up_256(static_cast<size_t>(max_slots) * static_cast<size_t>(K));
+        const size_t sc_bytes = kernels::exl3::align_up_256(static_cast<size_t>(max_slots) * sizeof(float));
+
+        if (tc_elig_top && dual_smem <= 49152ULL &&
+            ws_base != nullptr && ws_rem >= xq_bytes + sc_bytes + wl_bytes &&
+            ex_base != nullptr && ex_rem >= xq_bytes + sc_bytes) {
+            const bool enable_pdl = (ctrl.enable_pdl != 0);
+            int8_t*  x_q_g = reinterpret_cast<int8_t*>(ws_base);
+            float*   sc_g  = reinterpret_cast<float*>(ws_base + xq_bytes);
+            uint8_t* wl_p  = ws_base + xq_bytes + sc_bytes;
+            int32_t* d_total_tiles = reinterpret_cast<int32_t*>(wl_p);
+            xd::MoeTileWork* d_work = reinterpret_cast<xd::MoeTileWork*>(wl_p + 16ULL);
+            int8_t*  x_q_u = reinterpret_cast<int8_t*>(ex_base);
+            float*   sc_u  = reinterpret_cast<float*>(ex_base + xq_bytes);
+
+            xd::Exl3PostHadDesc post_had{};
+            if (ew_down_next != nullptr) {
+                post_had.suh_base = dn.suh_base;
+                post_had.suh_ptrs = dn.suh_ptrs;
+                post_had.enabled  = 1;
+            }
+
+            const dim3 hgrid(static_cast<unsigned int>((max_slots + 3) >> 2));
+            cudaError_t eq = xd::launch_exl3_kernel(
+                enable_pdl, hgrid, dim3(128), dual_smem, stream,
+                fn_exl3_moe_csr_input_had_i8_dual_4w_kernel<__half>,
+                X, g, u, c, x_q_g, sc_g, x_q_u, sc_u, K);
+            if (eq != cudaSuccess) return eq;
+
+            cudaError_t ew = xd::launch_exl3_kernel(
+                enable_pdl, dim3(1), dim3(512), 0, stream,
+                xd::build_moe_tile_worklist_kernel<64>,
+                c, d_total_tiles, d_work, max_tiles, out_row_amax,
+                static_cast<int32_t*>(nullptr), static_cast<int32_t*>(nullptr), 0, 0);
+            if (ew != cudaSuccess) return ew;
+
+            const int n_chunks = I >> 7;
+            auto launch_i8 = [&](auto ph_tag, auto swiglu_tag, int8_t* xq_use, float* sc_use,
+                                 const kernels::exl3::Exl3ExpertWeights& w_use,
+                                 const xd::Exl3PostHadDesc& ph_use, float* amax_use) -> cudaError_t {
+                constexpr bool PH = decltype(ph_tag)::value;
+                constexpr bool SW = decltype(swiglu_tag)::value;
+                return xd::dispatch_bits_x2(bits_x2, [&](auto tag) -> cudaError_t {
+                    constexpr int BX2 = decltype(tag)::value;
+                    if constexpr (BX2 <= 10) {
+                        auto kfn = xd::exl3_mul1_moe_csr_i8tc_bm64_kernel<BX2, true, PH, __half, SW>;
+                        static bool carveout_done = false;
+                        if (!carveout_done) {
+                            cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                            if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st == cudaStreamCaptureStatusNone) {
+                                cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                     cudaSharedmemCarveoutMaxShared);
+                                carveout_done = true;
+                            }
+                        }
+                        const dim3 grid(static_cast<unsigned int>(n_chunks), static_cast<unsigned int>(max_tiles), 1);
+                        return xd::launch_exl3_kernel(
+                            enable_pdl, grid, dim3(256), 0, stream,
+                            kfn,
+                            xq_use, nullptr, sc_use, nullptr, w_use, c, d_total_tiles, d_work, Y_act,
+                            K, I, -1, kernels::exl3::Exl3Epilogue::NONE, 16.0f, 1.0f / 16.0f, ph_use,
+                            amax_use, nullptr);
+                    }
+                    return cudaErrorInvalidValue;
+                });
+            };
+
+            cudaError_t eg1 = launch_i8(std::false_type{}, std::false_type{}, x_q_g, sc_g, g, xd::Exl3PostHadDesc{}, nullptr);
+            if (eg1 != cudaSuccess) return eg1;
+            if (post_had.enabled) {
+                return launch_i8(std::true_type{}, std::true_type{}, x_q_u, sc_u, u, post_had, out_row_amax);
+            }
+            return launch_i8(std::false_type{}, std::true_type{}, x_q_u, sc_u, u, xd::Exl3PostHadDesc{}, out_row_amax);
+        }
+    }
+
     return kernels::exl3::exl3_mul1_moe_csr_gate_up_swiglu<__half, __half>(
         X, g, u, c, Y_act, max_slots, K, I, bits_x2, ws, ws_bytes, stream,
         ew_down_next != nullptr ? &dn : nullptr, out_row_amax);

@@ -1637,6 +1637,11 @@ void fn_set_verify_pos_kernel(
     if (i < B) d_pos_ids[i] = *d_anchor_pos + i;
 }
 
+static __device__ __forceinline__ void fn_st_release_sys_u32(volatile uint32_t* addr, uint32_t val) {
+    uint32_t* raw = const_cast<uint32_t*>(addr);
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(raw), "r"(val) : "memory");
+}
+
 static __global__ __launch_bounds__(32)
 void fn_ple_req_publish_kernel(
     const int32_t*      __restrict__ d_toks,
@@ -1661,7 +1666,7 @@ void fn_ple_req_publish_kernel(
         d_ple_io->hist_prev1  = d_ple_hist->prev1;
         d_ple_io->hist_prev2  = d_ple_hist->prev2;
         __threadfence_system();
-        d_ple_io->req_seq     = next_seq;
+        fn_st_release_sys_u32(&d_ple_io->req_seq, next_seq);
     }
 }
 
@@ -1692,19 +1697,25 @@ void fn_ple_wait_copy_kernel(
     }
 }
 
-// Wave F3-0: Fast PLE wait + coalesced `uint4` (16B) PCIe copy (`T * 992 B = T * 62` exact `uint4` loads!)
-//   - Polls isolated `ack_seq` cache line with 128 ns `__nanosleep` backoff to eliminate PCIe snoop contention!
+// Wave F3-0 (Iter 2 Salvage): System-coherent fast PLE wait + coalesced `uint4` (16B) PCIe copy!
+//   - Loads `want` via coherent `ld.global.u32` BEFORE polling (eliminates `LDG.E.CONSTANT` stale RO-cache
+//     hazard across `WHILE` / `SPEC_WHILE` CUDA Graph iterations!).
+//   - Polls isolated `ack_seq` cache line with `ld.acquire.sys.global.u32` + 128 ns `__nanosleep` backoff.
+//   - Copies `T * 992 B = T * 62` exact `uint4`s via `ld.relaxed.sys.global.v4.u32` (`LDG.E.128.STRONG.SYS`),
+//     architecturally bypassing L1/L2 so multi-lane host NVMe writes to mapped PCIe memory are 100% coherent!
 static __global__ __launch_bounds__(256)
 void fn_ple_wait_copy_fast_kernel(
-    const PleHistDevice*      __restrict__ d_ple_hist,
-    const PleServiceMappedIO* __restrict__ d_ple_io,
+    const PleHistDevice*      d_ple_hist,
+    const PleServiceMappedIO* d_ple_io,
     uint16_t*                 __restrict__ d_ple_raw_u16,
     int T,
-    const uint32_t*           __restrict__ d_direct_seq = nullptr
+    const uint32_t*           d_direct_seq = nullptr
 ) {
     const int tid = static_cast<int>(threadIdx.x);
     if (tid == 0) {
-        const uint32_t want = (d_direct_seq != nullptr) ? *d_direct_seq : d_ple_hist->req_seq;
+        const uint32_t* want_addr = (d_direct_seq != nullptr) ? d_direct_seq : &d_ple_hist->req_seq;
+        uint32_t want = 0u;
+        asm volatile("ld.global.u32 %0, [%1];" : "=r"(want) : "l"(want_addr) : "memory");
         uint32_t* ack_addr = const_cast<uint32_t*>(reinterpret_cast<const volatile uint32_t*>(&d_ple_io->ack_seq));
         uint32_t cur = 0u;
         asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(cur) : "l"(ack_addr) : "memory");
@@ -1722,7 +1733,12 @@ void fn_ple_wait_copy_fast_kernel(
         const_cast<const uint16_t*>(reinterpret_cast<const volatile uint16_t*>(d_ple_io->raw_u16)));
     uint4* dst4 = reinterpret_cast<uint4*>(d_ple_raw_u16);
     for (int i = tid; i < n_u4; i += 256) {
-        dst4[i] = src4[i];
+        uint4 v;
+        asm volatile("ld.relaxed.sys.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "l"(src4 + i)
+                     : "memory");
+        dst4[i] = v;
     }
 }
 
@@ -1780,16 +1796,16 @@ void fn_while_init_kernel(
         }
         // Wave F3-0: Early PLE publish for step 0 BEFORE WHILE loop starts!
         if (d_ple_io_early != nullptr) {
-            const uint32_t next_seq     = init_req_seq + 1u;
-            d_ple_hist->req_seq         = next_seq;
-            d_ple_io_early->tok_ids[0]  = init_tok;
+            const uint32_t next_seq       = init_req_seq + 1u;
+            d_ple_hist->req_seq           = next_seq;
+            d_ple_io_early->tok_ids[0]    = init_tok;
             d_ple_io_early->parent_idx[0] = -1;
-            d_ple_io_early->req_T       = 1;
-            d_ple_io_early->req_is_tree = 0;
-            d_ple_io_early->hist_prev1  = hist_prev1;
-            d_ple_io_early->hist_prev2  = hist_prev2;
+            d_ple_io_early->req_T         = 1;
+            d_ple_io_early->req_is_tree   = 0;
+            d_ple_io_early->hist_prev1    = hist_prev1;
+            d_ple_io_early->hist_prev2    = hist_prev2;
             __threadfence_system();
-            d_ple_io_early->req_seq     = next_seq;
+            fn_st_release_sys_u32(&d_ple_io_early->req_seq, next_seq);
         }
     }
 }
@@ -1847,7 +1863,7 @@ void fn_while_epilogue_kernel(
             d_ple_io_early->hist_prev1    = d_ple_hist->prev1;
             d_ple_io_early->hist_prev2    = d_ple_hist->prev2;
             __threadfence_system();
-            d_ple_io_early->req_seq       = next_seq;
+            fn_st_release_sys_u32(&d_ple_io_early->req_seq, next_seq);
         }
 
         __threadfence_system();
@@ -1900,7 +1916,7 @@ void fn_spec_while_init_kernel(
             d_ple_io_split_root->root_hist_prev1 = hist_prev1;
             d_ple_io_split_root->root_hist_prev2 = hist_prev2;
             __threadfence_system();
-            d_ple_io_split_root->root_req_seq    = next_rseq;
+            fn_st_release_sys_u32(&d_ple_io_split_root->root_req_seq, next_rseq);
         }
     }
 }
@@ -1993,7 +2009,7 @@ void fn_linear_spec_while_epilogue_kernel(
             d_ple_io_split_root->root_hist_prev1 = d_ple_hist->prev1;
             d_ple_io_split_root->root_hist_prev2 = d_ple_hist->prev2;
             __threadfence_system();
-            d_ple_io_split_root->root_req_seq    = next_rseq;
+            fn_st_release_sys_u32(&d_ple_io_split_root->root_req_seq, next_rseq);
         }
         cudaGraphSetConditional(while_handle, stop ? 0u : 1u);
     }
@@ -2241,15 +2257,6 @@ void ple_wait_copy(
 // ============================================================================
 // Router Top-K CSR Launcher
 // ============================================================================
-static inline bool fn_ops_fast_router_t1_enabled() noexcept {
-    static const bool enabled = []() -> bool {
-        const char* v = std::getenv("OPTC_FLASH_NEXT_FAST_ROUTER_T1");
-        if (!v || !*v) return false;
-        return (std::atoi(v) != 0);
-    }();
-    return enabled;
-}
-
 cudaError_t router_topk_csr(
     const __half* X, const __half* W_gate, void* d_router_ws,
     int32_t* d_raw_exp, float* d_raw_w, int32_t* d_U_active, int32_t* d_active_exp,
@@ -2266,12 +2273,7 @@ cudaError_t router_topk_csr(
     cudaError_t err = flash_next_router_proj<__half, __half, float>(X, W_gate, logits, T, E, H, stream);
     if (err != cudaSuccess) return err;
 
-    if (T == 1 && E <= 512 && top_k <= 16 && fn_ops_fast_router_t1_enabled()) {
-        return flash_next_router_topk_csr_t1(
-            logits, d_raw_exp, d_raw_w, d_U_active, d_active_exp,
-            d_tok_offsets, d_tok_ids, d_tok_weights, d_slot_map,
-            E, top_k, 1.0f, stream);
-    } else if (T == 1) {
+    if (T == 1) {
         nemo_launch_pdl(
             dim3(1), dim3(512), 0, stream,
             nemochonk_router_topk_csr_t1_kernel<RouterMode::SOFTMAX_TOPK>,
@@ -2350,19 +2352,6 @@ cudaError_t gdn_step_tree_dfs_plan(
     return kernels::flash_next::flash_next_gdn_step_tree_dfs_plan<DFlash2TreePlanPod, __half, __half>(
         S_live, S_fork_stack, Q, K, V, nullptr, nullptr, plan, z_in, norm_w, Y_out,
         T, Hk, Hv, eps, a_raw, b_raw, A_log, dt_bias, dec_dst, beta_dst, nullptr, stream);
-}
-
-cudaError_t gdn_step_tree_wy_plan(
-    const float* S_live,
-    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
-    const DFlash2TreePlanPod* plan, const __half* z_in, const float* norm_w,
-    float* Y_raw_scratch, __half* Y_out, int T, int Hk, int Hv, float eps,
-    const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
-    float* dec_dst, float* beta_dst, cudaStream_t stream
-) {
-    return kernels::flash_next::flash_next_gdn_step_tree_wy_plan<DFlash2TreePlanPod, __half, __half>(
-        S_live, Q, K, V, plan, z_in, norm_w, Y_raw_scratch, Y_out,
-        T, Hk, Hv, eps, a_raw, b_raw, A_log, dt_bias, dec_dst, beta_dst, nullptr, nullptr, stream);
 }
 
 cudaError_t gdn_decode_fused_t1(

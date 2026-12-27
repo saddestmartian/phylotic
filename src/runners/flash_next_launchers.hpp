@@ -292,7 +292,9 @@ extern cudaError_t exl3_moe_csr_gate_up_swiglu_f16(
     const __half* X, const Exl3ExpertWeightsPod& ew_gate, const Exl3ExpertWeightsPod& ew_up,
     const Exl3MoeCsrDescPod& csr, __half* Y_act, int max_slots, int K, int I, int bits_x2,
     void* ws, size_t ws_bytes, cudaStream_t stream,
-    const Exl3ExpertWeightsPod* ew_down_next, float* out_row_amax);
+    const Exl3ExpertWeightsPod* ew_down_next = nullptr, float* out_row_amax = nullptr,
+    void* dual_ws_extra = nullptr, size_t dual_ws_extra_bytes = 0,
+    int pf_dual_had_override = -1);
 
 extern cudaError_t exl3_moe_csr_gemm_f16(
     const __half* X, const Exl3ExpertWeightsPod& ew, const Exl3MoeCsrDescPod& csr,
@@ -536,14 +538,6 @@ extern cudaError_t gdn_step_tree_dfs_plan(
     const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
     float* dec_dst, float* beta_dst, cudaStream_t stream);
 
-extern cudaError_t gdn_step_tree_wy_plan(
-    const float* S_live,
-    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
-    const DFlash2TreePlanPod* plan, const __half* z_in, const float* norm_w,
-    float* Y_raw_scratch, __half* Y_out, int T, int Hk, int Hv, float eps,
-    const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
-    float* dec_dst, float* beta_dst, cudaStream_t stream);
-
 extern cudaError_t gdn_decode_fused_t1(
     const __half* qkv_raw, const __nv_bfloat16* conv_w, __nv_bfloat16* conv_live,
     const __half* a_raw, const __half* b_raw, const float* A_log, const float* dt_bias,
@@ -575,14 +569,6 @@ extern void gdn_tc_prefill_ck16(
     float* S, void* ws, const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
     const float* decay, const float* beta, float* Y_raw,
     int T, int Hk, int Hv, cudaStream_t stream);
-
-extern void gdn_sam_ck64_ro_a5_sigmoid(
-    const float* S_live, void* ws_raw,
-    const __nv_bfloat16* Q, const __nv_bfloat16* K, const __nv_bfloat16* V,
-    const float* decay, const float* beta,
-    const __half* Z_in, const float* norm_w,
-    __nv_bfloat16* Y_raw_bf16, __half* Y_out,
-    int T, int Hk, int Hv, float eps, cudaStream_t stream);
 
 extern void gdn_prefill_ck64_v2_sigmoid(
     float* S, void* ws_raw,
