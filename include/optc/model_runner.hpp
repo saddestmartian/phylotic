@@ -13,11 +13,27 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace optc {
+
+#ifndef OPTC_IMAGE_INPUT_DEFINED
+#define OPTC_IMAGE_INPUT_DEFINED
+struct ImageInput {
+    std::string media_type;   // e.g. "image/png", "image/jpeg", "image/webp", "image/bmp", "image/ppm"
+    std::string data_base64;  // raw base64 payload (data URI prefix already stripped)
+    std::string detail;       // optional OpenAI "auto" | "low" | "high"
+    int32_t     msg_index  = -1;
+    int32_t     part_index = -1;
+};
+#endif
+
+// Forward declaration keeps `model_runner.hpp` free of vision & CUDA headers.
+class IVisionEncoder;
 
 using ResponseFormat = ResponseFormatSpec;
 
@@ -306,6 +322,10 @@ struct ServerConfig {
     int         check_request_prompt  = 0;     // Prompt tokens for --check-request
     int         check_request_max_gen = 0;     // Max gen tokens for --check-request
     int         check_request_slots   = 1;     // Simulated concurrency for --check-request
+
+    // Pluggable `.jane` sections (Track D4 Vision & Track E10 generic `--section <name>=<path>`)
+    std::string                                  vision_section_path;
+    std::unordered_map<std::string, std::string> sections;
 };
 
 // Synchronizes `ServerConfig::requested_kv_mode` and all 5 backward-compat KV booleans cleanly.
@@ -364,6 +384,8 @@ struct RunnerInfo {
     std::string kv_label;
     std::string drafter_label;
     std::vector<std::string> supported_kv_modes;
+    bool supports_vision = false;
+    std::string vision_arch; // e.g. "muse_vision", "pixtral", "qwen_vl", or ""
 };
 
 struct RunnerDiagnostics {
@@ -742,6 +764,13 @@ public:
     virtual void stop_background_warmup() = 0;
     virtual size_t flush_prefix_cache_to_disk() { return 0; }
     virtual size_t warm_prefix_cache_from_disk() { return 0; }
+
+    // --- Optional Multimodal Vision Encoder Hook (Track D4 / E10) ---
+    // Default fails closed so text-only runners require zero modifications.
+    virtual bool attach_vision_encoder(std::shared_ptr<IVisionEncoder> /*enc*/, std::string& err_out) {
+        err_out = "Vision encoder not supported by this runner";
+        return false;
+    }
 
     // --- Optional Continuous Batching Seam (Phylotic v3 D1) ---
     // Default stubs keep all 4 GPU runners + TokenizerOnlyRunner compiling untouched in Phase 1.
