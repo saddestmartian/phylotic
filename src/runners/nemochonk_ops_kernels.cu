@@ -2129,11 +2129,12 @@ void nope_mqa_kv_scatter_defect(
     uint8_t* K_pages_u2, uint8_t* V_pages_u2,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream
+    int T, cudaStream_t stream,
+    const __half2* cb_k
 ) {
     kernels::nemochonk::nope_mqa_kv_scatter_defect<__half>(
         K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales,
-        page_table, pos_ids, T, stream);
+        page_table, pos_ids, T, stream, cb_k);
 }
 
 void nope_mqa_decode_defect_tree_plan(
@@ -2141,12 +2142,13 @@ void nope_mqa_decode_defect_tree_plan(
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
     const int32_t* sparse_idx, int topk, void* scratch, __half* out,
-    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream,
+    const __half2* cb_k
 ) {
     kernels::nemochonk::nope_mqa_decode_defect_tree_plan<DFlash2TreePlanDevice, __half, __half>(
         Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
         page_table, d_plan, sparse_idx, topk, scratch, out,
-        T_cap, Hq, n_splits, scale, stream);
+        T_cap, Hq, n_splits, scale, stream, cb_k);
 }
 
 void nope_mqa_decode_defect(
@@ -2154,12 +2156,13 @@ void nope_mqa_decode_defect(
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_idx, int topk, void* scratch, __half* out,
-    int T, int Hq, int n_splits, float scale, cudaStream_t stream
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream,
+    const __half2* cb_k
 ) {
     kernels::nemochonk::nope_mqa_decode_defect<__half, __half>(
         Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
         page_table, pos_ids, sparse_idx, topk, scratch, out,
-        T, Hq, n_splits, scale, stream);
+        T, Hq, n_splits, scale, stream, cb_k);
 }
 
 void nope_mqa_prefill_defect(
@@ -2167,12 +2170,13 @@ void nope_mqa_prefill_defect(
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_idx, int topk, __half* out,
-    int T, int Hq, float scale, cudaStream_t stream
+    int T, int Hq, float scale, cudaStream_t stream,
+    const __half2* cb_k
 ) {
     kernels::nemochonk::nope_mqa_prefill_defect<__half, __half>(
         Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
         page_table, pos_ids, sparse_idx, topk, out,
-        T, Hq, scale, stream);
+        T, Hq, scale, stream, cb_k);
 }
 
 void nope_mqa_decode_tree_plan(
