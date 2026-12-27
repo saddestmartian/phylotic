@@ -1312,8 +1312,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         fprintf(stderr, "[OPTC-SERVER] Error: --ple-file and --ple-df11 are mutually exclusive\n");
         return false;
     }
-    if (cfg.nvfp4_kv && cfg.cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv and --cold-kv are mutually exclusive (--cold-kv runs on K8V8/K4V4/DEFECT)\n");
+    if ((cfg.nvfp4_kv || cfg.requested_kv_mode == RequestedKvMode::K6v4) && cfg.cold_kv_enabled) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode %s and --cold-kv/--cold-kv-prefetch are mutually exclusive (--cold-kv runs on K8V8/K4V4/DEFECT)\n",
+                kv_mode_name(effective_requested_kv_mode(cfg)));
         return false;
     }
     if (cfg.defect_kv && cfg.cold_kv_enabled && !cfg.cold_kv_prefetch) {
@@ -1944,6 +1945,13 @@ private:
             } else {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
             }
+        } else if (base_cfg.requested_kv_mode == RequestedKvMode::K6v4) {
+            std::string tmp_err;
+            if (validate_kv_mode_for_arch(target.arch_family_enum, RequestedKvMode::K6v4, tmp_err)) {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::K6v4);
+            } else {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
+            }
         } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
             apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
         }
@@ -1960,11 +1968,13 @@ private:
         // Reconcile inherited --cold-kv with incompatible KV overrides BEFORE unloading the active runner!
         const bool arch_defect_cold_incompat =
             next_cfg.defect_kv && (target.family == "flash-next" || target.family == "mistral5-nano");
-        const bool is_uncompressed_kv =
-            (next_cfg.requested_kv_mode == RequestedKvMode::Bf16 || next_cfg.requested_kv_mode == RequestedKvMode::Fp16);
+        const bool is_uncompressed_or_k6v4_kv =
+            (next_cfg.requested_kv_mode == RequestedKvMode::Bf16 ||
+             next_cfg.requested_kv_mode == RequestedKvMode::Fp16 ||
+             next_cfg.requested_kv_mode == RequestedKvMode::K6v4);
         const bool cold_kv_incompat = next_cfg.cold_kv_prefetch
-            ? (next_cfg.nvfp4_kv || is_uncompressed_kv || arch_defect_cold_incompat)
-            : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || is_uncompressed_kv);
+            ? (next_cfg.nvfp4_kv || is_uncompressed_or_k6v4_kv || arch_defect_cold_incompat)
+            : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || is_uncompressed_or_k6v4_kv);
         const bool explicit_kv_override = ov.has_kv_mode || ov.has_nvfp4 || ov.has_k4v4;
         if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
             if (explicit_kv_override) {
