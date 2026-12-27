@@ -120,6 +120,8 @@ struct QsaTreeLayerDesc {
     uint8_t*             d_host_kv_uva = nullptr; // [max_blocks, Hkv, 1024 B]
     float*               d_host_sc_uva = nullptr; // [max_blocks, Hkv, 8]
     const int32_t*       d_blk_to_slot = nullptr; // [max_blocks]
+    // Track E8-1: Optional DEFECT Track 2 Mode 1 DKM1 codebook `[Hkv, 128, 16]` __half2 (nullptr = Mode 0 Zero-Cal)
+    const __half2*       defect_cb_k   = nullptr;
 };
 
 // Weight view for GatedResidual HC projections (supports INT8_ROW fast path AND exact FP16/BF16).
@@ -7566,8 +7568,15 @@ void qsa_compact_tree_all_layers_kernel(
             if (L.KV_pages_sc != nullptr) {
                 qsa_quantize_store_k4v4_d256(kf, vf, lane, L.KV_pages_k4v4, L.KV_pages_sc, dst_phys, hkv, Hkv, blk_in_pg, tok_in_blk);
             } else {
+                const __half2* cb_hkv = (L.defect_cb_k != nullptr)
+                    ? (L.defect_cb_k + static_cast<size_t>(hkv) * optc::kernels::qsa_defect::kCodebookElemsPerHkv)
+                    : nullptr;
+                if (cb_hkv != nullptr) {
+                    const int old_pos = old_lp * kQsaPageTokens + slot_tok;
+                    optc::kernels::qsa_defect::detail::apply_partial_imrope_vec8_d256<64, -1>(kf, lane, old_pos, rope_theta);
+                }
                 optc::kernels::qsa_defect::detail::quantize_store_defect_token_d256<64>(
-                    kf, vf, lane, reinterpret_cast<uint32_t*>(L.KV_pages_k4v4), nullptr, dst_phys, hkv, Hkv, blk_in_pg, tok_in_blk);
+                    kf, vf, lane, reinterpret_cast<uint32_t*>(L.KV_pages_k4v4), cb_hkv, dst_phys, hkv, Hkv, blk_in_pg, tok_in_blk);
             }
         }
     };
@@ -7651,8 +7660,14 @@ void qsa_compact_tree_all_layers_kernel(
                 if (L.KV_pages_sc != nullptr) {
                     qsa_quantize_store_k4v4_d256(kf, vf, lane, L.KV_pages_k4v4, L.KV_pages_sc, phys, hkv, Hkv, (pos & 511) >> 2, pos & 3);
                 } else {
+                    const __half2* cb_hkv = (L.defect_cb_k != nullptr)
+                        ? (L.defect_cb_k + static_cast<size_t>(hkv) * optc::kernels::qsa_defect::kCodebookElemsPerHkv)
+                        : nullptr;
+                    if (cb_hkv != nullptr) {
+                        optc::kernels::qsa_defect::detail::apply_partial_imrope_vec8_d256<64, -1>(kf, lane, pos, rope_theta);
+                    }
                     optc::kernels::qsa_defect::detail::quantize_store_defect_token_d256<64>(
-                        kf, vf, lane, reinterpret_cast<uint32_t*>(L.KV_pages_k4v4), nullptr, phys, hkv, Hkv, (pos & 511) >> 2, pos & 3);
+                        kf, vf, lane, reinterpret_cast<uint32_t*>(L.KV_pages_k4v4), cb_hkv, phys, hkv, Hkv, (pos & 511) >> 2, pos & 3);
                 }
             }
         }
@@ -7737,8 +7752,8 @@ void qsa_compact_tree_all_layers_kernel(
 //     - Up to `128` adaptive splits saturate all 170 SMs (`eff_splits = clamp(S_splits, 1, (n_blks + 1)/2)`).
 //     - Split 0 also attends active tree ancestors `v in ancestor_mask[u]` from BF16 `K_tree_cur / V_tree_cur`,
 //       rotates into H256 space ONCE, and merges cleanly into `part_m / part_l / part_o`!
-template <typename TailT = __half, bool IS_DEFECT = false>
-__global__ __launch_bounds__(384, 2)
+template <typename TailT = __half, bool IS_DEFECT = false, bool USE_CB = false>
+__global__ __launch_bounds__(384, USE_CB ? 1 : 2)
 void qsa_tree_decode_split_kernel(
     const __nv_bfloat16* __restrict__ Q,              // [T_cap, Hq, 256]
     const __nv_bfloat16* __restrict__ K_tree_cur,     // [T_cap, Hkv, 256]
@@ -7757,9 +7772,11 @@ void qsa_tree_decode_split_kernel(
     int n_sparse_blocks,
     float*               __restrict__ part_m,         // [T_cap, Hq, S_splits]
     float*               __restrict__ part_l,         // [T_cap, Hq, S_splits]
-    float*               __restrict__ part_o,         // [T_cap, Hq, S_splits, 256] (in H256 space)
+    float*               __restrict__ part_o,         // [T_cap, Hq, S_splits, 256] (in H256/H128/H64 space)
     int T_cap, int Hq, int Hkv, float scale, int S_splits,
-    const int32_t*       __restrict__ blk_phys_slots = nullptr
+    const int32_t*       __restrict__ blk_phys_slots = nullptr,
+    const __half2*       __restrict__ defect_cb_k    = nullptr,
+    float                             rope_theta     = kQsaRopeTheta
 ) {
     constexpr float kLog2e = 1.44269504088896340736f;
     constexpr float kLn2   = 0.69314718055994530942f;
@@ -7776,7 +7793,20 @@ void qsa_tree_decode_split_kernel(
     const int lane     = static_cast<int>(threadIdx.x) & 31;
     const int hq_sub0  = (n_hq_grp == 1) ? 0   : (hq_grp * 8);
     const int hq_cnt   = (n_hq_grp == 1) ? gqa : min(8, gqa - hq_sub0);
-    if (u >= T_cap || hkv >= Hkv || warp >= hq_cnt || sp >= S_splits) {
+    if (u >= T_cap || hkv >= Hkv || sp >= S_splits) {
+        pdl_trigger();
+        return;
+    }
+
+    __shared__ __align__(16) __half2 sh_cb_k[(IS_DEFECT && USE_CB) ? optc::kernels::qsa_defect::kCodebookElemsPerHkv : 1];
+    if constexpr (IS_DEFECT && USE_CB) {
+        optc::kernels::qsa_defect::detail::load_cb_k_smem(
+            sh_cb_k, defect_cb_k + static_cast<size_t>(hkv) * optc::kernels::qsa_defect::kCodebookElemsPerHkv,
+            static_cast<int>(threadIdx.x), static_cast<int>(blockDim.x));
+        __syncthreads();
+    }
+
+    if (warp >= hq_cnt) {
         pdl_trigger();
         return;
     }
@@ -7837,7 +7867,30 @@ void qsa_tree_decode_split_kernel(
             const int t_beg = max(g_beg, hist_blks), t_end = g_end;
 
             if (h_beg < h_end) {
-                if constexpr (IS_DEFECT) {
+                if constexpr (IS_DEFECT && USE_CB) {
+                    float q_sc[8];
+                    load8_f32(q_ptr, q_sc);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) q_sc[i] *= scale_log2e;
+                    float qx[4], qy[4];
+                    optc::kernels::qsa_defect::detail::gather_4pairs_from_vec8_d256<64>(q_sc, lane, qx, qy);
+                    double r_freq[4];
+                    float r_cs[4], r_sn[4];
+                    if (lane < 8) {
+                        #pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const int p = lane * 4 + s;
+                            r_freq[s] = optc::kernels::qsa_defect::detail::rope_inv_freq_d64_f64(p, rope_theta);
+                            sincosf(static_cast<float>(r_freq[s]), &r_sn[s], &r_cs[s]);
+                        }
+                    }
+                    for (int blk_id = h_beg; blk_id < h_end; ++blk_id) {
+                        const int page_id = __ldg(page_table + (blk_id >> 7));
+                        optc::kernels::qsa_defect::detail::defect_block_step_dkm1_d256<64>(
+                            KV_pages_k4v4, sh_cb_k, page_id, blk_id & 127, hkv, Hkv,
+                            blk_id << 2, past_len, lane, qx, qy, r_freq, r_cs, r_sn, o_h256, m_h, l_h);
+                    }
+                } else if constexpr (IS_DEFECT) {
                     float q_rot[8];
                     load8_f32(q_ptr, q_rot);
                     #pragma unroll
@@ -7882,7 +7935,10 @@ void qsa_tree_decode_split_kernel(
                         blk_id << 2, past_len, lane, pq, o_h256, m_h, l_h);
                 }
                 if (l_h > 0.0f) {
-                    if constexpr (IS_DEFECT) {
+                    if constexpr (IS_DEFECT && USE_CB) {
+                        optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
+                        optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(o_h256, lane);
+                    } else if constexpr (IS_DEFECT) {
                         optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
                         optc::kernels::qsa_defect::detail::wht128_half_warp_8(o_h256, lane);
                     } else {
@@ -7918,7 +7974,36 @@ void qsa_tree_decode_split_kernel(
                 }
             }
             if (any_hist) {
-                if constexpr (IS_DEFECT) {
+                if constexpr (IS_DEFECT && USE_CB) {
+                    float q_sc[8];
+                    load8_f32(q_ptr, q_sc);
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) q_sc[i] *= scale_log2e;
+                    float qx[4], qy[4];
+                    optc::kernels::qsa_defect::detail::gather_4pairs_from_vec8_d256<64>(q_sc, lane, qx, qy);
+                    double r_freq[4];
+                    float r_cs[4], r_sn[4];
+                    if (lane < 8) {
+                        #pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const int p = lane * 4 + s;
+                            r_freq[s] = optc::kernels::qsa_defect::detail::rope_inv_freq_d64_f64(p, rope_theta);
+                            sincosf(static_cast<float>(r_freq[s]), &r_sn[s], &r_cs[s]);
+                        }
+                    }
+                    for (int bi = g_beg; bi < g_end; ++bi) {
+                        const int blk_id = __ldg(sblk + bi);
+                        if (blk_id < 0 || (blk_id << 2) >= past_len) continue;
+                        if (any_tail) {
+                            const int lp = blk_id >> 7;
+                            if (qsa_sel_tail_pid(qsa_ring_slot(lp, tp_cnt), tp0, tp1, tp2, tp3) == lp) continue;
+                        }
+                        const int page_id = __ldg(page_table + (blk_id >> 7));
+                        optc::kernels::qsa_defect::detail::defect_block_step_dkm1_d256<64>(
+                            KV_pages_k4v4, sh_cb_k, page_id, blk_id & 127, hkv, Hkv,
+                            blk_id << 2, past_len, lane, qx, qy, r_freq, r_cs, r_sn, o_h256, m_h, l_h);
+                    }
+                } else if constexpr (IS_DEFECT) {
                     float q_rot[8];
                     load8_f32(q_ptr, q_rot);
                     #pragma unroll
@@ -7980,7 +8065,10 @@ void qsa_tree_decode_split_kernel(
                         blk_id << 2, past_len, lane, pq, o_h256, m_h, l_h);
                 }
                 if (l_h > 0.0f) {
-                    if constexpr (IS_DEFECT) {
+                    if constexpr (IS_DEFECT && USE_CB) {
+                        optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
+                        optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(o_h256, lane);
+                    } else if constexpr (IS_DEFECT) {
                         optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
                         optc::kernels::qsa_defect::detail::wht128_half_warp_8(o_h256, lane);
                     } else {
@@ -8044,7 +8132,10 @@ void qsa_tree_decode_split_kernel(
                 for (int i = 0; i < 8; ++i) o_h256[i] = fmaf(w, vf[i], o_h256[i] * alpha);
             }
             if (l_h > 0.0f) {
-                if constexpr (IS_DEFECT) {
+                if constexpr (IS_DEFECT && USE_CB) {
+                    optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
+                    optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(o_h256, lane);
+                } else if constexpr (IS_DEFECT) {
                     optc::kernels::qsa_defect::detail::apply_rademacher_8(o_h256, lane * 8);
                     optc::kernels::qsa_defect::detail::wht128_half_warp_8(o_h256, lane);
                 } else {
@@ -8080,8 +8171,8 @@ void qsa_tree_decode_split_kernel(
     pdl_trigger();
 }
 
-// 6C) Adaptive Split-KV Tree QSA Reduce + Inverse H256/H128*D128 + Sigmoid Gate (`S_splits <= 128`, PDL!)
-template <bool IS_DEFECT = false>
+// 6C) Adaptive Split-KV Tree QSA Reduce + Inverse H256/H128*D128/H64*D64 + Sigmoid Gate (`S_splits <= 128`, PDL!)
+template <bool IS_DEFECT = false, bool USE_CB = false>
 __global__ __launch_bounds__(128, 6)
 void qsa_tree_decode_reduce_gate_kernel(
     const float*         __restrict__ part_m,
@@ -8165,7 +8256,11 @@ void qsa_tree_decode_reduce_gate_kernel(
 
     qsa_wht64_warp2_unscaled(o0, o1, lane);
     float y0, y1;
-    if constexpr (IS_DEFECT) {
+    if constexpr (IS_DEFECT && USE_CB) {
+        const float sc64 = inv_l * 0.125f; // 1 / sqrt(64)
+        y0 = o0 * sc64 * optc::kernels::qsa_defect::detail::rademacher_sign(tid * 2 + 0);
+        y1 = o1 * sc64 * optc::kernels::qsa_defect::detail::rademacher_sign(tid * 2 + 1);
+    } else if constexpr (IS_DEFECT) {
         const float sc128 = inv_l * 0.08838834764831845f; // 1 / sqrt(128)
         sh_o[tid * 2 + 0] = o0 * sc128;
         sh_o[tid * 2 + 1] = o1 * sc128;
@@ -10307,7 +10402,9 @@ inline cudaError_t flash_next_qsa_tree_decode_adaptive(
     int                  S_splits         = 32,
     const int32_t*       d_tree_size      = nullptr,
     cudaStream_t         stream           = nullptr,
-    const int32_t*       blk_phys_slots   = nullptr
+    const int32_t*       blk_phys_slots   = nullptr,
+    const __half2*       defect_cb_k      = nullptr,
+    float                rope_theta       = kQsaRopeTheta
 ) {
     if (T_cap <= 0 || Hq <= 0 || Hkv <= 0) return cudaSuccess;
     if (S_splits < 1) S_splits = 1;
@@ -10325,35 +10422,54 @@ inline cudaError_t flash_next_qsa_tree_decode_adaptive(
     const int threads   = (n_hq_grp == 1) ? (gqa * 32) : 256;
 
     if (KV_pages_sc == nullptr) {
+        if (defect_cb_k != nullptr) {
+            cudaError_t err = detail::launch_pdl(
+                dim3(static_cast<unsigned int>(S_splits * n_hq_grp), static_cast<unsigned int>(Hkv), static_cast<unsigned int>(T_cap)),
+                dim3(static_cast<unsigned int>(threads)), 0, stream,
+                detail::qsa_tree_decode_split_kernel<TailT, true, true>,
+                Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
+                K_tail, V_tail, tail_page_ids, tail_pages, page_table,
+                d_anchor_pos, d_ancestor_mask, d_tree_size, sparse_blocks, n_sparse_blocks,
+                part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots,
+                defect_cb_k, rope_theta);
+            if (err != cudaSuccess) return err;
+
+            return detail::launch_pdl(
+                dim3(static_cast<unsigned int>(Hq), static_cast<unsigned int>(T_cap)), dim3(128), 0, stream,
+                detail::qsa_tree_decode_reduce_gate_kernel<true, true>,
+                part_m, part_l, part_o, gate, d_tree_size, Y_out, T_cap, Hq, S_splits);
+        }
         cudaError_t err = detail::launch_pdl(
             dim3(static_cast<unsigned int>(S_splits * n_hq_grp), static_cast<unsigned int>(Hkv), static_cast<unsigned int>(T_cap)),
             dim3(static_cast<unsigned int>(threads)), 0, stream,
-            detail::qsa_tree_decode_split_kernel<TailT, true>,
+            detail::qsa_tree_decode_split_kernel<TailT, true, false>,
             Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
             K_tail, V_tail, tail_page_ids, tail_pages, page_table,
             d_anchor_pos, d_ancestor_mask, d_tree_size, sparse_blocks, n_sparse_blocks,
-            part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots);
+            part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots,
+            static_cast<const __half2*>(nullptr), rope_theta);
         if (err != cudaSuccess) return err;
 
         return detail::launch_pdl(
             dim3(static_cast<unsigned int>(Hq), static_cast<unsigned int>(T_cap)), dim3(128), 0, stream,
-            detail::qsa_tree_decode_reduce_gate_kernel<true>,
+            detail::qsa_tree_decode_reduce_gate_kernel<true, false>,
             part_m, part_l, part_o, gate, d_tree_size, Y_out, T_cap, Hq, S_splits);
     }
 
     cudaError_t err = detail::launch_pdl(
         dim3(static_cast<unsigned int>(S_splits * n_hq_grp), static_cast<unsigned int>(Hkv), static_cast<unsigned int>(T_cap)),
         dim3(static_cast<unsigned int>(threads)), 0, stream,
-        detail::qsa_tree_decode_split_kernel<TailT, false>,
+        detail::qsa_tree_decode_split_kernel<TailT, false, false>,
         Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
         K_tail, V_tail, tail_page_ids, tail_pages, page_table,
         d_anchor_pos, d_ancestor_mask, d_tree_size, sparse_blocks, n_sparse_blocks,
-        part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots);
+        part_m, part_l, part_o, T_cap, Hq, Hkv, scale, S_splits, blk_phys_slots,
+        static_cast<const __half2*>(nullptr), rope_theta);
     if (err != cudaSuccess) return err;
 
     return detail::launch_pdl(
         dim3(static_cast<unsigned int>(Hq), static_cast<unsigned int>(T_cap)), dim3(128), 0, stream,
-        detail::qsa_tree_decode_reduce_gate_kernel<false>,
+        detail::qsa_tree_decode_reduce_gate_kernel<false, false>,
         part_m, part_l, part_o, gate, d_tree_size, Y_out, T_cap, Hq, S_splits);
 }
 
@@ -10382,7 +10498,9 @@ inline cudaError_t flash_next_qsa_tree_decode_plan(
     int                  Hkv              = kQsaKvHeads,
     int                  S_splits         = 32,
     cudaStream_t         stream           = nullptr,
-    const int32_t*       blk_phys_slots   = nullptr
+    const int32_t*       blk_phys_slots   = nullptr,
+    const __half2*       defect_cb_k      = nullptr,
+    float                rope_theta       = kQsaRopeTheta
 ) {
     return flash_next_qsa_tree_decode_adaptive<TailT>(
         Q, K_tree_cur, V_tree_cur, KV_pages_k4v4, KV_pages_sc,
@@ -10392,7 +10510,7 @@ inline cudaError_t flash_next_qsa_tree_decode_plan(
         sparse_blocks, n_sparse_blocks, gate, workspace, Y_out,
         T_cap, Hq, Hkv, S_splits,
         detail::tree_plan_field_ptr<int32_t>(d_plan, offsetof(TreePlanT, size)),
-        stream, blk_phys_slots);
+        stream, blk_phys_slots, defect_cb_k, rope_theta);
 }
 
 // ============================================================================
