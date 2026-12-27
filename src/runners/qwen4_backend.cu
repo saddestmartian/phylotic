@@ -818,6 +818,8 @@ EngineProxy::EngineProxy(OptcEngine* r)
       k8v8_only_kv(r->k8v8_only_kv),
       k4v4_only_kv(r->k4v4_only_kv),
       defect_only_kv(r->defect_only_kv),
+      nvfp4_only_kv(r->nvfp4_only_kv),
+      k6v4_only_kv(r->k6v4_only_kv),
       vocab_block_embed(r->vocab_block_embed),
       defect_kv_cb_hash(r->defect_kv_cb_hash),
       use_lsa_indexer(r->use_lsa_indexer),
@@ -825,6 +827,10 @@ EngineProxy::EngineProxy(OptcEngine* r)
       cold_kv_hot_blocks(r->cold_kv_hot_blocks),
       cold_kv_prefetch(r->cold_kv_prefetch),
       kv_retrieve_stride(r->kv_retrieve_stride),
+      cold_kv_spill_dir(r->cold_kv_spill_dir),
+      cold_kv_ram_gb(r->cold_kv_ram_gb),
+      cold_kv_nvme_gb(r->cold_kv_nvme_gb),
+      prefix_ram_mb(r->prefix_ram_mb),
       sample_top_k(r->sample_top_k),
       sample_temperature(r->sample_temperature),
       sample_top_p(r->sample_top_p),
@@ -981,8 +987,8 @@ void EngineProxy::attach_preloaded_host_ple_df11(std::unique_ptr<HostPleStoreBox
 }
 void EngineProxy::enable_ple_vram_cache(size_t cache_mb) { raw->enable_ple_vram_cache(cache_mb); }
 void EngineProxy::prefetch_anchor_ple_async(int32_t anchor_tok) { raw->prefetch_anchor_ple_async(anchor_tok); }
-void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only, bool defect_only) {
-    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only, defect_only);
+void EngineProxy::load_optc(const std::string& path, int max_seq_tokens, int max_batch_T, bool verify, int max_tc_prefill_T, bool force_k8v8_kv, bool k8v8_only, bool k4v4_only, bool defect_only, bool nvfp4_only, bool k6v4_only) {
+    raw->load_optc(path, max_seq_tokens, max_batch_T, verify, max_tc_prefill_T, force_k8v8_kv, k8v8_only, k4v4_only, defect_only, nvfp4_only, k6v4_only);
 }
 const __nv_bfloat16* EngineProxy::last_layer_dX() const noexcept { return raw->last_layer_dX(); }
 const __nv_bfloat16* EngineProxy::embed_weight_device() const noexcept { return raw->embed_weight_device(); }
@@ -1019,6 +1025,7 @@ void EngineProxy::save_prefix_snapshot(const std::vector<int32_t>& ids, int logi
     raw->save_prefix_snapshot(ids, logits_row, tap_T);
 }
 bool EngineProxy::try_restore_prefix(const std::vector<int32_t>& ids) { return raw->try_restore_prefix(ids); }
+int EngineProxy::try_restore_longest_prefix(const std::vector<int32_t>& ids, bool* out_is_exact) { return raw->try_restore_longest_prefix(ids, out_is_exact); }
 void EngineProxy::configure_disk_kv_cache(const std::string& cache_dir, size_t max_gb, const std::string& model_fingerprint, const std::string& kv_mode) {
     raw->configure_disk_kv_cache(cache_dir, max_gb, model_fingerprint, kv_mode);
 }

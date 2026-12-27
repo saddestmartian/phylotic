@@ -1503,10 +1503,6 @@ public:
         if (!tok_) {
             throw std::invalid_argument("Qwen4Runner requires a non-null ITokenizer");
         }
-        if (cfg_.nvfp4_kv) {
-            throw std::invalid_argument(
-                "Qwen4Runner: --nvfp4-kv is not supported on Qwen4 (supported KV modes: K8V8, K4V4, BF16, DEFECT)");
-        }
         if (!chat_tmpl_) {
             chat_tmpl_ = create_chat_template("qwen4");
         }
@@ -1567,12 +1563,15 @@ public:
         max_ctx_override              = cfg_.max_ctx_override;
         vram_mb_override              = cfg_.vram_mb_override;
         prefill_chunk_override        = cfg_.prefill_chunk_override;
-        k8v8_only_kv                  = cfg_.k8v8_only_kv;
-        k8v8_only_explicit_off        = cfg_.k8v8_only_explicit_off;
-        k4v4_only_kv                  = cfg_.k4v4_only_kv;
-        defect_only_kv                = cfg_.defect_kv;
+        const RequestedKvMode req_kv  = effective_requested_kv_mode(cfg_);
+        k8v8_only_kv                  = cfg_.k8v8_only_kv || (req_kv == RequestedKvMode::K8v8);
+        k8v8_only_explicit_off        = cfg_.k8v8_only_explicit_off || (req_kv == RequestedKvMode::Bf16);
+        k4v4_only_kv                  = cfg_.k4v4_only_kv || (req_kv == RequestedKvMode::K4v4);
+        defect_only_kv                = cfg_.defect_kv || (req_kv == RequestedKvMode::Defect);
+        nvfp4_only_kv                 = cfg_.nvfp4_kv || (req_kv == RequestedKvMode::Nvfp4);
+        k6v4_only_kv                  = (req_kv == RequestedKvMode::K6v4);
         defect_kv_codebook_path       = cfg_.defect_kv_codebook_path;
-        cold_kv_prefetch              = cfg_.cold_kv_prefetch || optc_env_bool("OPTC_COLD_KV_PREFETCH", false);
+        cold_kv_prefetch              = cfg_.cold_kv_prefetch || !cfg_.cold_kv_spill_dir.empty() || optc_env_bool("OPTC_COLD_KV_PREFETCH", false);
         cold_kv_enabled               = cfg_.cold_kv_enabled || cold_kv_prefetch;
         kv_retrieve_stride            = std::max(1, (cfg_.kv_retrieve_stride > 1) ? cfg_.kv_retrieve_stride : optc_env_int("OPTC_KV_RETRIEVE_STRIDE", 1));
         vocab_block_embed_            = cfg_.vocab_block_embed || optc_env_bool("OPTC_VOCAB_BLOCK", false);
@@ -1715,7 +1714,7 @@ public:
 
         if (max_ctx_override > 0) max_ctx = max_ctx_override;
         else if (shape.n_layers >= 40) max_ctx = 16384;
-        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv && !defect_only_kv) {
+        if (shape.n_layers >= 40 && max_ctx > 16384 && !k8v8_only_kv && !k8v8_only_explicit_off && !k4v4_only_kv && !defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv) {
             k8v8_only_kv = true;
             printf("[OPTC-SERVER] Auto-enabled --k8v8-only-kv for long max_ctx=%d (saves BF16 KV duplication)\n", max_ctx);
         }
@@ -1760,6 +1759,12 @@ public:
             const size_t hkv = static_cast<size_t>(shape.qsa_kv_heads);
             if (defect_only_kv) {
                 return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * 544ULL;
+            }
+            if (nvfp4_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1152ULL + 8ULL * sizeof(float));
+            }
+            if (k6v4_only_kv) {
+                return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1280ULL + 8ULL * sizeof(float));
             }
             if (k4v4_only_kv) {
                 return static_cast<size_t>(eff_qsa_slots) * mp * hkv * 128ULL * (1024ULL + 8ULL * sizeof(float));
@@ -1820,7 +1825,7 @@ public:
                 if (ab > eff_cap) ab = eff_cap;
             } else {
                 if (!applied_tight_vmm && shape.n_layers >= 40 && (max_ctx > 16384 || !drafter_v3_path.empty())) {
-                    size_t min_long_arena = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
+                    size_t min_long_arena = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && max_ctx >= 524288) ? (29000ULL << 20) : (27500ULL << 20);
                     if (want_vmm_kv && qsa_vmm_offload_bytes > 0) {
                         const size_t floor_arena = 24576ULL << 20;
                         min_long_arena = (min_long_arena > qsa_vmm_offload_bytes + floor_arena)
@@ -1840,7 +1845,7 @@ public:
                     : 0ULL;
                 const bool dmtp_kv_capped   = (dmtp::dmtp_prefill_tail_window() > 0 || dmtp::dmtp_max_kv_env() > 0);
                 const size_t dmtp_extra     = !drafter_dmtp_path.empty() ? ((dmtp_kv_capped ? 1350ULL : 1600ULL) << 20) : 0ULL;
-                const size_t base_wddm      = ((k4v4_only_kv || defect_only_kv) && max_ctx >= 524288)
+                const size_t base_wddm      = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && max_ctx >= 524288)
                                                ? (1024ULL << 20)
                                                : ((!drafter_v3_path.empty() || !drafter_dmtp_path.empty() || max_ctx > 16384)
                                                   ? (1536ULL << 20) : (3584ULL << 20));
@@ -1897,6 +1902,10 @@ public:
             }
             engine->cold_kv_prefetch   = cold_kv_prefetch;
             engine->kv_retrieve_stride = kv_retrieve_stride;
+            engine->cold_kv_spill_dir  = cfg_.cold_kv_spill_dir;
+            engine->cold_kv_ram_gb     = cfg_.cold_kv_ram_gb;
+            engine->cold_kv_nvme_gb    = cfg_.cold_kv_nvme_gb;
+            engine->prefix_ram_mb      = cfg_.prefix_ram_mb;
             if (vocab_block_embed_ && drafter_path.empty() && drafter_v3_path.empty() && solospec_lora_path.empty()) {
                 engine->vocab_block_embed = true;
             }
@@ -1981,13 +1990,20 @@ public:
             }
 #endif
 
-            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk, /*force_k8v8_kv=*/(!k4v4_only_kv && !defect_only_kv), /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv, /*defect_only=*/defect_only_kv);
+            engine->load_optc(model_path, max_ctx, /*max_batch_T=*/32, false, /*max_tc_prefill_T=*/try_chunk,
+                              /*force_k8v8_kv=*/(!k4v4_only_kv && !defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv),
+                              /*k8v8_only=*/k8v8_only_kv, /*k4v4_only=*/k4v4_only_kv, /*defect_only=*/defect_only_kv,
+                              /*nvfp4_only=*/nvfp4_only_kv, /*k6v4_only=*/k6v4_only_kv);
             engine->preopened_optc_reader = nullptr;
             printf("[OPTC-SERVER] VMM Lazy KV: %s (committed=%.1f MiB / reserved=%.1f MiB)\n",
                    engine->vmm_kv_active() ? "ON" : "OFF",
                    static_cast<double>(engine->vmm_kv_committed_bytes()) / (1024.0 * 1024.0),
                    static_cast<double>(engine->vmm_kv_reserved_bytes()) / (1024.0 * 1024.0));
-            disk_kv_mode_ = engine->defect_only_kv ? "defect" : (engine->k4v4_only_kv ? "k4v4" : (engine->k8v8_only_kv ? "k8v8" : "bf16"));
+            disk_kv_mode_ = engine->defect_only_kv ? "defect"
+                          : (engine->nvfp4_only_kv ? "nvfp4"
+                          : (engine->k6v4_only_kv  ? "k6v4"
+                          : (engine->k4v4_only_kv  ? "k4v4"
+                          : (engine->k8v8_only_kv  ? "k8v8" : "bf16"))));
             if (engine->defect_only_kv && engine->defect_kv_cb_hash != 0ULL) {
                 char hbuf[24];
                 std::snprintf(hbuf, sizeof(hbuf), "_dkm1_%08x", static_cast<uint32_t>(engine->defect_kv_cb_hash & 0xFFFFFFFFu));
@@ -2695,10 +2711,15 @@ public:
             info_.kv_label = defect_only_kv ? "DEFECT-544 DeepSelect-v2"
                            : (k4v4_only_kv  ? "K4V4 DeepSelect-v2"
                                             : "K8V8 DeepSelect-v2");
+            if (!cfg_.cold_kv_spill_dir.empty()) {
+                info_.kv_label += " + Tier3-NVMe";
+            }
         } else {
             info_.kv_label = defect_only_kv ? "DEFECT-544 (2.13 BPE)"
+                           : (nvfp4_only_kv ? "NVFP4-g16 (4.50 BPE)"
+                           : (k6v4_only_kv  ? "K6V4 (5.00 BPE)"
                            : (k4v4_only_kv  ? "K4V4 (1M/24GB)"
-                                            : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"));
+                                            : (cold_kv_enabled ? "K8V8 Cold-KV" : "K8V8 Lossless"))));
         }
         if (kv_retrieve_stride > 1) {
             info_.kv_label += " + StrideKV(s=" + std::to_string(kv_retrieve_stride) + ")";
@@ -2876,7 +2897,7 @@ public:
         RunnerDiagnostics d;
         std::lock_guard<std::mutex> lk(eng_mu);
         if (!engine) return d;
-        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv || engine->defect_only_kv);
+        d.k8v8_or_k4v4_only = (engine->k8v8_only_kv || engine->k4v4_only_kv || engine->defect_only_kv || engine->nvfp4_only_kv || engine->k6v4_only_kv);
         // P2-3: Wait for any async prefix archive before inspecting host capacities
         engine->wait_prefix_archive_done();
         d.leaked_bf16_snapshot_bytes += engine->leaked_bf16_snapshot_bytes();
@@ -3373,15 +3394,16 @@ public:
                 bool saved_inplace_eng = false;
                 bool engine_l2_handled = false;
                 if (short_ttft_z1) {
+                    const bool want_eng_l2 = (L_cur <= 4096 || cfg_.prefix_ram_mb > 0);
                     if (z1_eng_ckpt_started) {
                         engine->finalize_prefix_checkpoint_z1(logits_row_arg);
                         z1_eng_ckpt_started = false;
                         saved_inplace_eng = true;
-                        engine_l2_handled = (L_cur <= 4096);
+                        engine_l2_handled = want_eng_l2;
                     } else {
                         saved_inplace_eng = engine->save_prefix_checkpoint_z1(
-                            safe_ids, logits_row_arg, tap_T_arg, /*save_l2=*/(L_cur <= 4096));
-                        engine_l2_handled = saved_inplace_eng && (L_cur <= 4096);
+                            safe_ids, logits_row_arg, tap_T_arg, /*save_l2=*/want_eng_l2);
+                        engine_l2_handled = saved_inplace_eng && want_eng_l2;
                     }
                 } else {
                     saved_inplace_eng = engine->save_inplace_prefix_checkpoint(safe_ids, logits_row_arg, tap_T_arg);
@@ -3659,7 +3681,7 @@ public:
                                     if (is_last && short_ttft_z1) {
                                         z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
                                             safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
-                                            /*save_l2=*/(L_new <= 4096), /*defer_argmax_and_archive=*/true);
+                                            /*save_l2=*/(L_new <= 4096 || cfg_.prefix_ram_mb > 0), /*defer_argmax_and_archive=*/true);
                                     }
 
                                     const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L_new);
@@ -3752,7 +3774,7 @@ public:
                                         if (is_last && short_ttft_z1) {
                                             z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
                                                 safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
-                                                /*save_l2=*/(L_new <= 4096), /*defer_argmax_and_archive=*/true);
+                                                /*save_l2=*/(L_new <= 4096 || cfg_.prefix_ram_mb > 0), /*defer_argmax_and_archive=*/true);
                                         }
 
                                         const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
@@ -3842,17 +3864,68 @@ public:
                         st.cache_n = restored_len;
                         if (short_ttft_z1) {
                             const bool saved_z1 = engine->save_prefix_checkpoint_z1(
-                                safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096));
-                            if (!saved_z1 && safe_ids.size() <= 4096) {
+                                safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0));
+                            if (!saved_z1 && (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0)) {
                                 engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                             }
                         } else {
                             engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                            if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                            if (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                         }
                         ext_guard.committed = true;
                         next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                         prefill_handled = true;
+                    }
+                } else if (!will_use_dmtp) {
+                    // Track D3a-2: Multi-Branch RadixPrefixPool O(L) longest-prefix restore for diverging branches!
+                    bool radix_exact = false;
+                    const int restored_len = engine->try_restore_longest_prefix(safe_ids, &radix_exact);
+                    if (restored_len > 0) {
+                        if (radix_exact && restored_len == static_cast<int>(safe_ids.size())) {
+                            st.cache_n = st.prompt_tokens;
+                            last_T = engine->last_tap_T;
+                            last_pos_off = 0;
+                            next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                            prefill_handled = true;
+                        } else if (restored_len < static_cast<int>(safe_ids.size())) {
+                            if (drafter_v3 || drafter_dmtp) engine->tap_capture_all_prefill = false;
+                            const size_t prethink_pos = find_prethink_split_pos(safe_ids, static_cast<size_t>(restored_len));
+                            size_t off = static_cast<size_t>(restored_len);
+                            while (off < safe_ids.size()) {
+                                size_t len = std::min(step_sz, safe_ids.size() - off);
+                                if (prethink_pos > off && prethink_pos < off + len) {
+                                    len = prethink_pos - off;
+                                }
+                                const bool is_prethink_cut = (prethink_pos > 0 && off + len == prethink_pos);
+                                const bool is_last = (off + len >= safe_ids.size());
+                                const size_t next_off = off + len;
+                                const int32_t* next_ptr = (next_off < safe_ids.size()) ? (safe_ids.data() + next_off) : nullptr;
+                                const int next_len = (next_off < safe_ids.size()) ? static_cast<int>(std::min(step_sz, safe_ids.size() - next_off)) : 0;
+                                std::vector<int32_t> chunk(safe_ids.begin() + off, safe_ids.begin() + off + len);
+                                if (off > static_cast<size_t>(restored_len) && is_last) start_async_sam_build();
+                                next_tok = engine->prefill_tokens(chunk, /*skip_head=*/!is_last, next_ptr, next_len);
+                                last_T = engine->last_tap_T;
+                                last_pos_off = static_cast<int>(len) - 1;
+                                if (is_prethink_cut) {
+                                    std::vector<int32_t> pt_ids(safe_ids.begin(), safe_ids.begin() + prethink_pos);
+                                    (void)engine->save_prethink_prefix_checkpoint(pt_ids, /*tap_T=*/last_T);
+                                }
+                                off += len;
+                            }
+                            st.cache_n = restored_len;
+                            if (short_ttft_z1) {
+                                const bool saved_z1 = engine->save_prefix_checkpoint_z1(
+                                    safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0));
+                                if (!saved_z1 && (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0)) {
+                                    engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                                }
+                            } else {
+                                engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                                if (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                            }
+                            next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
+                            prefill_handled = true;
+                        }
                     }
                 }
             }
@@ -3929,7 +4002,7 @@ public:
                                 if (is_last && short_ttft_z1) {
                                     z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
                                         safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
-                                        /*save_l2=*/(L <= 4096), /*defer_argmax_and_archive=*/true);
+                                        /*save_l2=*/(L <= 4096 || cfg_.prefix_ram_mb > 0), /*defer_argmax_and_archive=*/true);
                                 }
 
                                 const int rel_off = static_cast<int>(ov_start) - dmtp_pos_base;
@@ -4009,7 +4082,7 @@ public:
                             if (is_last && short_ttft_z1) {
                                 z1_eng_ckpt_started = engine->begin_prefix_checkpoint_z1(
                                     safe_ids, /*logits_row=*/0, /*tap_T=*/last_T,
-                                    /*save_l2=*/(L <= 4096), /*defer_argmax_and_archive=*/true);
+                                    /*save_l2=*/(L <= 4096 || cfg_.prefix_ram_mb > 0), /*defer_argmax_and_archive=*/true);
                             }
 
                             const bool skip_swa = (off + len + static_cast<size_t>(dmtp::kDmtpRing) <= L);
@@ -4133,13 +4206,13 @@ public:
                     }
                     if (short_ttft_z1) {
                         const bool saved_z1 = engine->save_prefix_checkpoint_z1(
-                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096));
-                        if (!saved_z1 && safe_ids.size() <= 4096) {
+                            safe_ids, /*logits_row=*/0, /*tap_T=*/last_T, /*save_l2=*/(safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0));
+                        if (!saved_z1 && (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0)) {
                             engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                         }
                     } else {
                         engine->save_inplace_prefix_checkpoint(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
-                        if (safe_ids.size() <= 4096) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
+                        if (safe_ids.size() <= 4096 || cfg_.prefix_ram_mb > 0) engine->save_prefix_snapshot(safe_ids, /*logits_row=*/0, /*tap_T=*/last_T);
                     }
                     next_tok = sample_from_current_logits(req, last_pos_off, eff_pres_pen, eff_freq_pen);
                 }
@@ -10012,6 +10085,8 @@ private:
         if (engine->has_causal_ema_router()) { disable_batching("causal_ema_router_enabled"); return; }
         if (engine->use_defect_kidx_z2) { disable_batching("defect_kidx_z2_enabled"); return; }
         if (engine->defect_only_kv) { disable_batching("defect_kv_enabled"); return; }
+        if (engine->nvfp4_only_kv)  { disable_batching("nvfp4_kv_enabled"); return; }
+        if (engine->k6v4_only_kv)   { disable_batching("k6v4_kv_enabled"); return; }
         if (slab_info_.base_ptr == nullptr || slab_info_.total_bytes == 0ULL) {
             disable_batching("solo_recurrent_slab_unavailable");
             return;
@@ -10552,6 +10627,8 @@ private:
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
     bool defect_only_kv = false;
+    bool nvfp4_only_kv = false;
+    bool k6v4_only_kv = false;
     std::string defect_kv_codebook_path;
     bool cold_kv_enabled = false;
     bool cold_kv_prefetch = false;

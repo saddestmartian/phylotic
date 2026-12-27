@@ -17,10 +17,14 @@
 #include "optc/loop_adapter.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/disk_kv_cache.hpp"
+#include "optc/disk_kv_dma.hpp"
+#include "optc/radix_prefix_pool.hpp"
 #include "qsa_flash_decode.cuh"
 #include "qsa_prefill_k8v8.cuh"
 #include "qsa_k4v4.cuh"
 #include "qsa_defect_kv.cuh"
+#include "qsa_nvfp4.cuh"
+#include "qsa_k6v4.cuh"
 #include "vocab_block_v1.cuh"
 #include "qsa_lsa_ward.cuh"
 #include "ple_embed_conv.cuh"
@@ -1797,7 +1801,11 @@ optc_loop_gate_mirror_qsa_kv_idx_kernel(
     const uint8_t*       __restrict__ only_easy_mask, // nullptr = mirror all tokens
     int T, int Hkv, int D, int tail_pages, int idx_head_dim, int idx_raw_ring_mask,
     const __half2*       __restrict__ def_cb_k_src = nullptr,
-    const __half2*       __restrict__ def_cb_k_dst = nullptr
+    const __half2*       __restrict__ def_cb_k_dst = nullptr,
+    const uint32_t*      __restrict__ Nv_src = nullptr,
+    uint32_t*            __restrict__ Nv_dst = nullptr,
+    const uint32_t*      __restrict__ K6_src = nullptr,
+    uint32_t*            __restrict__ K6_dst = nullptr
 ) {
     const int t   = static_cast<int>(blockIdx.x);
     const int by  = static_cast<int>(blockIdx.y);
@@ -1908,6 +1916,35 @@ optc_loop_gate_mirror_qsa_kv_idx_kernel(
         if (tid < 2) {
             bd[kernels::qsa_defect::kDefectMetaOffU32 + tok_in_blk * 2 + tid] =
                 bs[kernels::qsa_defect::kDefectMetaOffU32 + tok_in_blk * 2 + tid];
+        }
+    } else if (Nv_src != nullptr && Nv_dst != nullptr) {
+        const uint32_t* bs = Nv_src + blk_idx * kernels::qsa_nvfp4::kNvfp4BlockU32;
+        uint32_t*       bd = Nv_dst + blk_idx * kernels::qsa_nvfp4::kNvfp4BlockU32;
+        if (tid < 32) {
+            bd[tok_in_blk * 32 + tid]       = bs[tok_in_blk * 32 + tid];
+            bd[128 + tok_in_blk * 32 + tid] = bs[128 + tok_in_blk * 32 + tid];
+        }
+        if (tid < 4) {
+            bd[256 + tok_in_blk * 4 + tid] = bs[256 + tok_in_blk * 4 + tid];
+            bd[272 + tok_in_blk * 4 + tid] = bs[272 + tok_in_blk * 4 + tid];
+        }
+        if (tid == 0 && KV_sc_src != nullptr && KV_sc_dst != nullptr) {
+            KV_sc_dst[blk_idx * 8 + tok_in_blk]     = KV_sc_src[blk_idx * 8 + tok_in_blk];
+            KV_sc_dst[blk_idx * 8 + 4 + tok_in_blk] = KV_sc_src[blk_idx * 8 + 4 + tok_in_blk];
+        }
+    } else if (K6_src != nullptr && K6_dst != nullptr) {
+        const uint32_t* bs = K6_src + blk_idx * kernels::qsa_k6v4::kK6V4BlockU32;
+        uint32_t*       bd = K6_dst + blk_idx * kernels::qsa_k6v4::kK6V4BlockU32;
+        if (tid < 32) {
+            bd[tok_in_blk * 32 + tid]       = bs[tok_in_blk * 32 + tid];
+            bd[192 + tok_in_blk * 32 + tid] = bs[192 + tok_in_blk * 32 + tid];
+        }
+        if (tid < 16) {
+            bd[128 + tok_in_blk * 16 + tid] = bs[128 + tok_in_blk * 16 + tid];
+        }
+        if (tid == 0 && KV_sc_src != nullptr && KV_sc_dst != nullptr) {
+            KV_sc_dst[blk_idx * 8 + tok_in_blk]     = KV_sc_src[blk_idx * 8 + tok_in_blk];
+            KV_sc_dst[blk_idx * 8 + 4 + tok_in_blk] = KV_sc_src[blk_idx * 8 + 4 + tok_in_blk];
         }
     }
 }
@@ -3393,6 +3430,8 @@ public:
     std::vector<uint8_t*> qsa_KV_k8v8;           // per QSA layer: [max_pages, Hkv, 128, 2048] persistent scaled K8V8 blocks
     std::vector<uint8_t*> qsa_KV_k4v4;           // per QSA layer: [max_pages, Hkv, 128, 1024] persistent H256-rotated K4V4 blocks
     std::vector<uint32_t*> qsa_KV_defect;        // per QSA layer: [max_pages, Hkv, 128, 136] u32 DEFECT Track 2 (544 B/blk, 0 B external scales!)
+    std::vector<uint32_t*> qsa_KV_nvfp4;         // per QSA layer: [max_pages, Hkv, 128, 288] u32 Block-16 NVFP4 (1,152 B/blk + qsa_KV_sc!)
+    std::vector<uint32_t*> qsa_KV_k6v4;          // per QSA layer: [max_pages, Hkv, 128, 320] u32 H256-rotated K6V4 (1,280 B/blk + qsa_KV_sc!)
     std::vector<kernels::qsa_defect::DefectMainKvLayerDesc> qsa_defect_kv_descs;
     __half2* d_defect_kv_cb = nullptr;           // [n_qsa_slots, Hkv, 128, 16] __half2 (DKM1 calibrated codebook, optional)
     uint64_t defect_kv_cb_hash = 0;              // FNV-1a 64-bit hash of loaded DKM1 codebook (0 if Zero-Cal)
@@ -3499,11 +3538,12 @@ public:
     __nv_bfloat16*                              lazy_spec_ple_gvn_             = nullptr;
     float*                                      lazy_spec_qsa_idx_k_raw_all_   = nullptr;
     size_t                                      lazy_batch_spec_bytes_         = 0;
-    // Wave M6 Lever #5: Persistent NVMe Disk KV Cache (`--kv-cache-dir`)
-    std::unique_ptr<DiskKvCache> disk_kv_cache_;
-    std::string                  disk_model_fp_;
-    std::string                  disk_kv_mode_;
-    mutable std::mutex           disk_kv_mu_;
+    // Wave M6 Lever #5 + Track D3a-1: Persistent NVMe Disk KV Cache (`--kv-cache-dir`) + lazy DMA staging ring (0 B idle!)
+    std::unique_ptr<DiskKvCache>          disk_kv_cache_;
+    std::unique_ptr<DiskKvDmaStagingRing> disk_kv_dma_ring_;
+    std::string                           disk_model_fp_;
+    std::string                           disk_kv_mode_;
+    mutable std::mutex                    disk_kv_mu_;
     // Wave Z5: Rolling FP16 KV Tail (allocated ONLY when k4v4_only_kv == true -> 0 B / 0% K8V8 impact!)
     int                   qsa_k4v4_tail_pages    = 0;
     __half*               qsa_K_tail_all         = nullptr; // [n_qsa, tail_pages, Hkv, 512, D]
@@ -4106,9 +4146,13 @@ public:
         const size_t bf16_bpp = static_cast<size_t>(s.qsa_kv_heads) * 512ULL * s.qsa_head_dim * sizeof(__nv_bfloat16);
         const size_t kv_bpp   = !qsa_KV_defect.empty()
             ? (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_defect::kDefectBlockBytes)
-            : (!qsa_KV_k4v4.empty()
-                ? (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL)
-                : (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL));
+            : (!qsa_KV_nvfp4.empty()
+                ? (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_nvfp4::kNvfp4BlockBytes)
+                : (!qsa_KV_k6v4.empty()
+                    ? (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * kernels::qsa_k6v4::kK6V4BlockBytes)
+                    : (!qsa_KV_k4v4.empty()
+                        ? (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 1024ULL)
+                        : (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 2048ULL))));
         const size_t sc_bpp   = !qsa_KV_defect.empty()
             ? 0ULL
             : (static_cast<size_t>(s.qsa_kv_heads) * 128ULL * 8ULL * sizeof(float));
@@ -4325,6 +4369,8 @@ public:
     bool     k8v8_only_kv               = false; // Optional: skip allocating BF16 KV pages completely (-10 GiB @ 512K!)
     bool     k4v4_only_kv               = false; // Opt-in: 100% GPU-resident H256-rotated K4V4 KV cache (5.16 GiB @ 1M ctx!)
     bool     defect_only_kv             = false; // Opt-in: DEFECT Track 2 (544 B/blk, 2.13 BPE) Main QSA KV cache (2.0M-2.77M ctx!)
+    bool     nvfp4_only_kv              = false; // Track E8-2: Block-16 NVFP4 (1,152 B/blk, 4.50 BPE) Main QSA KV cache!
+    bool     k6v4_only_kv               = false; // Track E8-3: H256-rotated K6V4 (1,280 B/blk, 5.00 BPE) Main QSA KV cache!
     bool     single_stream_t1           = false; // Bucket B Strike 5: A/B toggle for T=1 single-stream vs dual-stream graph
     bool     use_lsa_indexer            = false; // Option 3A: 2-Stage GPU LSA Ward-16 QSA Indexer (opt-in!)
     int      lsa_P_buckets              = 256;   // Top-P Ward-16 buckets expanded in Stage 2 (256=4K leaves, 512=8K leaves)
@@ -4333,6 +4379,11 @@ public:
     bool     cold_kv_prefetch           = false; // Track D3b (`A7-v2`): DeepSelect v2 L-3 async prefetch + score_resident_i8 + price[q]
     int      cold_kv_hot_blocks         = 4096;  // Hot blocks per QSA layer in VRAM (2048=80MiB, 4096=160MiB across 10L)
     int      kv_retrieve_stride         = 1;     // Track D3b: StrideKV batch-synchronized retrieval stride (1=exact, 2=skip odd steps)
+    // Track D3a-2 & D3a-3: Multi-Branch Radix Prefix RAM cap & Tier-3 Cold-KV NVMe Spill
+    std::string cold_kv_spill_dir;
+    double   cold_kv_ram_gb             = 0.0;
+    double   cold_kv_nvme_gb            = 0.0;
+    size_t   prefix_ram_mb              = 0;
     int      sample_top_k               = 1;
     float    sample_temperature         = 0.0f;
     float    sample_top_p               = 1.0f;
@@ -4410,10 +4461,87 @@ public:
     int                                      last_tidar_T_ver = 0;
     int                                      last_tidar_T_tot = 0;
 
-    // Bounded LRU prefix-cache (FNV-1a hash of token prefix -> immutable shared_ptr to saved GDN/Conv1d/KV states!)
+    // Track D3a-2: Multi-Branch Radix Prefix Pool (O(L) longest-prefix hits, 0 B idle VRAM, leaf-first LRU eviction!)
+    // `prefix_cache` mirrors payload-bearing entries by FNV-1a key for backward-compat diagnostics/tests.
+    RadixPrefixPool<std::shared_ptr<PrefixSnapshot>> prefix_radix_pool_{1};
     std::unordered_map<uint64_t, std::shared_ptr<PrefixSnapshot>> prefix_cache;
-    std::vector<uint64_t> prefix_cache_lru; // oldest at front, MRU at back
+    std::vector<uint64_t> prefix_cache_lru; // oldest at front, MRU at back (legacy mirror)
     size_t max_prefix_cache_entries = 16;
+
+    static size_t estimate_prefix_snapshot_bytes_(const PrefixSnapshot& snap) noexcept {
+        size_t bytes = sizeof(PrefixSnapshot);
+        bytes += snap.token_ids.size()         * sizeof(int32_t);
+        bytes += snap.last_logits_host.size()  * sizeof(float);
+        bytes += snap.last_taps_host.size()    * sizeof(__nv_bfloat16);
+        bytes += snap.gdn_states_host.size()   * sizeof(float);
+        bytes += snap.conv_states_host.size()  * sizeof(__nv_bfloat16);
+        bytes += snap.qsa_k_host.size()        * sizeof(__nv_bfloat16);
+        bytes += snap.qsa_v_host.size()        * sizeof(__nv_bfloat16);
+        bytes += snap.qsa_k8v8_host.size()     * sizeof(uint8_t);
+        bytes += snap.qsa_k4v4_host.size()     * sizeof(uint8_t);
+        bytes += snap.qsa_kv_sc_host.size()    * sizeof(float);
+        bytes += snap.qsa_k_tail_host.size()   * sizeof(__half);
+        bytes += snap.qsa_v_tail_host.size()   * sizeof(__half);
+        bytes += snap.qsa_tail_ids_host.size() * sizeof(int32_t);
+        bytes += snap.ple_conv_host.size()     * sizeof(__nv_bfloat16);
+        bytes += snap.idx_k_raw_host.size()    * sizeof(float);
+        bytes += snap.idx_k_i8_host.size()     * sizeof(int32_t);
+        bytes += snap.idx_k_sc_host.size()     * sizeof(float);
+        bytes += snap.idx_k_defect_host.size() * sizeof(uint8_t);
+        bytes += snap.fo_gdn_k_host.size()     * sizeof(__nv_bfloat16);
+        bytes += snap.fo_gdn_v_host.size()     * sizeof(__nv_bfloat16);
+        bytes += snap.fo_gdn_dec_host.size()   * sizeof(float);
+        bytes += snap.fo_gdn_beta_host.size()  * sizeof(float);
+        bytes += snap.router_ema_host.size()   * sizeof(float);
+        return bytes;
+    }
+
+    // Caller MUST hold `prefix_archive_.mu`!
+    void insert_prefix_snapshot_locked_(
+        uint64_t key,
+        std::shared_ptr<PrefixSnapshot> snap_ptr,
+        const std::string& disk_hash = ""
+    ) {
+        if (!snap_ptr || snap_ptr->token_ids.empty()) return;
+        if (prefix_ram_mb == 0 && max_prefix_cache_entries == 0) return;
+
+        const size_t snap_bytes = estimate_prefix_snapshot_bytes_(*snap_ptr);
+        (void)prefix_radix_pool_.insert(
+            std::span<const int32_t>(snap_ptr->token_ids.data(), snap_ptr->token_ids.size()),
+            snap_ptr,
+            snap_bytes,
+            /*vram_bytes=*/0u,
+            /*kv_page_id=*/-1,
+            disk_hash);
+
+        auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
+        if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
+        prefix_cache[key] = std::move(snap_ptr);
+        prefix_cache_lru.push_back(key);
+
+        auto on_evict = [&](const RadixPrefixPool<std::shared_ptr<PrefixSnapshot>>::Node& evicted) {
+            if (evicted.payload.has_value() && *evicted.payload) {
+                const uint64_t ek = hash_prefix((*evicted.payload)->token_ids);
+                prefix_cache.erase(ek);
+                auto it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), ek);
+                if (it != prefix_cache_lru.end()) prefix_cache_lru.erase(it);
+            }
+        };
+
+        if (prefix_ram_mb > 0) {
+            const size_t budget_bytes = prefix_ram_mb << 20;
+            prefix_radix_pool_.evict_to_budget(budget_bytes, 0u, on_evict);
+        } else {
+            // Preserve existing entry-count budget cleanly when `prefix_ram_mb == 0`
+            while (prefix_cache.size() > max_prefix_cache_entries &&
+                   prefix_radix_pool_.evictable_leaf_count() > 0 &&
+                   prefix_radix_pool_.total_ram_bytes() > 0) {
+                const size_t cur_ram = prefix_radix_pool_.total_ram_bytes();
+                const size_t evicted_n = prefix_radix_pool_.evict_to_budget(cur_ram - 1u, 0u, on_evict);
+                if (evicted_n == 0) break;
+            }
+        }
+    }
 
     // Single active Zero-VRAM In-Place GPU Prefix Checkpoint (O(1) host RAM, works up to 1M tokens!)
     InplacePrefixCheckpoint inplace_prefix_;
@@ -4444,6 +4572,7 @@ public:
         wait_prethink_d2h_host();
         {
             std::lock_guard<std::mutex> lk(prefix_archive_.mu);
+            prefix_radix_pool_.clear();
             prefix_cache.clear();
             prefix_cache_lru.clear();
         }
@@ -4858,7 +4987,7 @@ public:
     }
 
     inline bool cold_kv_blocks_graph() const noexcept {
-        return cold_kv_enabled && (cold_kv == nullptr || !cold_kv->graphed_mode);
+        return cold_kv_enabled && (cold_kv == nullptr || !cold_kv->graphed_mode || cold_kv->tier3_enabled());
     }
     inline bool can_use_z4b_chain_decode() const noexcept {
 #if !defined(CUDART_VERSION) || (CUDART_VERSION < 12040)
@@ -5154,7 +5283,98 @@ public:
         if (!decode_graphs.empty() || !spec_verify_graphs.empty()) clear_ple_dependent_graphs();
     }
 
-    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false) {
+    ColdKvTier3Config build_cold_kv_tier3_config_(
+        int n_qsa_slots, int hkv, size_t kv_blk_bytes, int total_logical_blks, int hot_blks
+    ) const {
+        ColdKvTier3Config t3{};
+        if (cold_kv_spill_dir.empty()) {
+            return t3;
+        }
+        t3.enabled   = true;
+        t3.spill_dir = cold_kv_spill_dir;
+        const size_t per_blk_all_layers = static_cast<size_t>(std::max(1, n_qsa_slots))
+                                        * static_cast<size_t>(std::max(1, hkv))
+                                        * kv_blk_bytes;
+        const size_t min_ram_blks = static_cast<size_t>(hot_blks + 64);
+        const size_t min_ram_bytes = min_ram_blks * per_blk_all_layers;
+        if (cold_kv_ram_gb > 0.0) {
+            t3.ram_budget_bytes = static_cast<size_t>(cold_kv_ram_gb * static_cast<double>(1ULL << 30));
+        } else {
+            t3.ram_budget_bytes = std::max(min_ram_bytes, static_cast<size_t>(8ULL << 30));
+        }
+        const size_t blk_kv_total = static_cast<size_t>(std::max(1, hkv)) * kv_blk_bytes;
+        const size_t nvme_stride  = ((blk_kv_total + ColdKvStore::kT3SectorBytes - 1ULL) / ColdKvStore::kT3SectorBytes)
+                                  * ColdKvStore::kT3SectorBytes;
+        const size_t req_nvme_bytes = static_cast<size_t>(std::max(1, n_qsa_slots))
+                                    * static_cast<size_t>(std::max(1, total_logical_blks))
+                                    * nvme_stride;
+        if (cold_kv_nvme_gb > 0.0) {
+            t3.nvme_budget_bytes = static_cast<size_t>(cold_kv_nvme_gb * static_cast<double>(1ULL << 30));
+        } else {
+            t3.nvme_budget_bytes = req_nvme_bytes;
+        }
+        return t3;
+    }
+
+    void stage_cold_kv_tier3_pos_blocks_(
+        ColdKvStore& store, int qi, const int32_t* d_pos_ids, int count, cudaStream_t st
+    ) {
+        if (!store.tier3_enabled() || count <= 0 || d_pos_ids == nullptr) return;
+        std::vector<int32_t> h_pos(static_cast<size_t>(count));
+        OPTC_CK(cudaMemcpyAsync(h_pos.data(), d_pos_ids, static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        OPTC_CK(cudaStreamSynchronize(st));
+        std::vector<int32_t> h_blks;
+        h_blks.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count; ++i) {
+            if (h_pos[static_cast<size_t>(i)] >= 0) {
+                h_blks.push_back(h_pos[static_cast<size_t>(i)] >> 2);
+            }
+        }
+        if (!h_blks.empty()) {
+            if (!store.stage_tier3_blocks(qi, h_blks.data(), static_cast<int>(h_blks.size()), st)) {
+                throw std::runtime_error("ColdKvStore::stage_tier3_blocks failed during scatter (layer=" + std::to_string(qi) + ")");
+            }
+        }
+    }
+
+    void stage_cold_kv_tier3_block_ids_(
+        ColdKvStore& store, int qi, const int32_t* d_blk_ids, int count, cudaStream_t st
+    ) {
+        if (!store.tier3_enabled() || count <= 0 || d_blk_ids == nullptr) return;
+        std::vector<int32_t> h_blks(static_cast<size_t>(count));
+        OPTC_CK(cudaMemcpyAsync(h_blks.data(), d_blk_ids, static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        OPTC_CK(cudaStreamSynchronize(st));
+        if (!store.stage_tier3_blocks(qi, h_blks.data(), count, st)) {
+            throw std::runtime_error("ColdKvStore::stage_tier3_blocks failed during attention/prefetch (layer=" + std::to_string(qi) + ")");
+        }
+    }
+
+    void stage_cold_kv_tier3_dense_pos_(
+        ColdKvStore& store, int qi, const int32_t* d_pos_ids, int count, int B_budget, cudaStream_t st
+    ) {
+        if (!store.tier3_enabled() || count <= 0 || d_pos_ids == nullptr) return;
+        std::vector<int32_t> h_pos(static_cast<size_t>(count));
+        OPTC_CK(cudaMemcpyAsync(h_pos.data(), d_pos_ids, static_cast<size_t>(count) * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        OPTC_CK(cudaStreamSynchronize(st));
+        int min_p = 0x7fffffff;
+        int max_p = -1;
+        for (int i = 0; i < count; ++i) {
+            if (h_pos[static_cast<size_t>(i)] >= 0) {
+                min_p = std::min(min_p, h_pos[static_cast<size_t>(i)]);
+                max_p = std::max(max_p, h_pos[static_cast<size_t>(i)]);
+            }
+        }
+        if (max_p < 0 || (min_p + 1) > B_budget * 4) return;
+        const int n_blks = std::min(B_budget, (max_p + 4) >> 2);
+        if (n_blks <= 0) return;
+        std::vector<int32_t> h_blks(static_cast<size_t>(n_blks));
+        for (int b = 0; b < n_blks; ++b) h_blks[static_cast<size_t>(b)] = b;
+        if (!store.stage_tier3_blocks(qi, h_blks.data(), n_blks, st)) {
+            throw std::runtime_error("ColdKvStore::stage_tier3_blocks failed during dense attention (layer=" + std::to_string(qi) + ")");
+        }
+    }
+
+    void load_optc(const std::string& path, int max_seq_tokens = 4096, int max_batch_T = 12, bool verify = true, int max_tc_prefill_T = 0, bool force_k8v8_kv = false, bool k8v8_only = false, bool k4v4_only = false, bool defect_only = false, bool nvfp4_only = false, bool k6v4_only = false) {
         std::unique_ptr<OptcReader> owned_rd;
         OptcReader* rd_ptr = preopened_optc_reader;
         if (rd_ptr == nullptr) {
@@ -5641,6 +5861,10 @@ public:
             gdn_S[i]    = gdn_S_all    + static_cast<size_t>(i) * gdn_s_elems;
             gdn_conv[i] = gdn_conv_all + static_cast<size_t>(i) * gdn_c_elems;
         }
+        if (!cold_kv_spill_dir.empty()) {
+            cold_kv_prefetch = true;
+            cold_kv_enabled  = true;
+        }
         if (!cold_kv_prefetch && optc_env_bool("OPTC_COLD_KV_PREFETCH", false)) {
             cold_kv_prefetch = true;
         }
@@ -5658,19 +5882,29 @@ public:
         const bool use_cold_kv_v2 = (use_cold_kv && cold_kv_prefetch);
         const bool want_defect = (defect_only || defect_only_kv);
         const bool req_k4v4    = (k4v4_only || k4v4_only_kv);
-        if (want_defect && req_k4v4) {
-            throw std::invalid_argument("OptcEngine::load_optc: defect_only_kv and k4v4_only_kv are mutually exclusive");
+        const bool want_nvfp4  = (nvfp4_only || nvfp4_only_kv);
+        const bool want_k6v4   = (k6v4_only || k6v4_only_kv);
+        const int  n_comp_modes = (want_defect ? 1 : 0) + (req_k4v4 ? 1 : 0) + (want_nvfp4 ? 1 : 0) + (want_k6v4 ? 1 : 0);
+        if (n_comp_modes > 1) {
+            throw std::invalid_argument("OptcEngine::load_optc: defect_only_kv, k4v4_only_kv, nvfp4_only_kv, and k6v4_only_kv are mutually exclusive");
         }
         const bool want_k4v4   = req_k4v4;
         if ((want_k4v4 || want_defect) && use_cold_kv && !use_cold_kv_v2) {
             throw std::invalid_argument("OptcEngine::load_optc: k4v4_only_kv / defect_only_kv is mutually exclusive with cold_kv_enabled");
         }
+        if ((want_nvfp4 || want_k6v4) && use_cold_kv) {
+            throw std::invalid_argument("OptcEngine::load_optc: nvfp4_only_kv / k6v4_only_kv is mutually exclusive with cold_kv_enabled");
+        }
         defect_only_kv = (want_defect && s.qsa_head_dim == 256 && (!use_cold_kv || use_cold_kv_v2));
-        k4v4_only_kv   = (!defect_only_kv) && (want_k4v4 && s.qsa_head_dim == 256 && (!use_cold_kv || use_cold_kv_v2));
-        k8v8_only_kv   = (!defect_only_kv && !k4v4_only_kv) && ((k8v8_only || use_cold_kv) && s.qsa_head_dim == 256);
+        nvfp4_only_kv  = (!defect_only_kv) && (want_nvfp4 && s.qsa_head_dim == 256 && !use_cold_kv);
+        k6v4_only_kv   = (!defect_only_kv && !nvfp4_only_kv) && (want_k6v4 && s.qsa_head_dim == 256 && !use_cold_kv);
+        k4v4_only_kv   = (!defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv) && (want_k4v4 && s.qsa_head_dim == 256 && (!use_cold_kv || use_cold_kv_v2));
+        k8v8_only_kv   = (!defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv && !k4v4_only_kv) && ((k8v8_only || use_cold_kv) && s.qsa_head_dim == 256);
         const bool alloc_defect = defect_only_kv;
+        const bool alloc_nvfp4  = nvfp4_only_kv;
+        const bool alloc_k6v4   = k6v4_only_kv;
         const bool alloc_k4v4   = k4v4_only_kv;
-        const bool alloc_k8v8   = (!alloc_defect && !alloc_k4v4) && (s.qsa_head_dim == 256) && (max_tc_prefill_T >= 32 || force_k8v8_kv || k8v8_only_kv);
+        const bool alloc_k8v8   = (!alloc_defect && !alloc_nvfp4 && !alloc_k6v4 && !alloc_k4v4) && (s.qsa_head_dim == 256) && (max_tc_prefill_T >= 32 || force_k8v8_kv || k8v8_only_kv);
         const int min_v2_hot_pages = std::max(1, (std::max(1, s.idx_budget / 4) + 127) / 128);
         vram_kv_pages = use_cold_kv
             ? (use_cold_kv_v2 ? std::max(min_v2_hot_pages, (cold_kv_hot_blocks + 127) / 128)
@@ -5686,7 +5920,7 @@ public:
         const bool use_vmm_qsa = vmm_kv_enabled_ && !use_cold_kv && (n_qsa_slots > 0);
         qsa_K_pages.assign(n_qsa_slots, nullptr);
         qsa_V_pages.assign(n_qsa_slots, nullptr);
-        if (!k8v8_only_kv && !k4v4_only_kv && !defect_only_kv) {
+        if (!k8v8_only_kv && !k4v4_only_kv && !defect_only_kv && !nvfp4_only_kv && !k6v4_only_kv) {
             size_t page_elems = static_cast<size_t>(max_pages) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
             if (use_vmm_qsa) {
                 vmm_qsa_k_bf16_.resize(n_qsa_slots);
@@ -5712,6 +5946,8 @@ public:
         qsa_KV_k8v8.clear();
         qsa_KV_k4v4.clear();
         qsa_KV_defect.clear();
+        qsa_KV_nvfp4.clear();
+        qsa_KV_k6v4.clear();
         qsa_KV_k8v8_pool_   = nullptr;
         qsa_KV_k4v4_pool_   = nullptr;
         qsa_KV_defect_pool_ = nullptr;
@@ -5831,6 +6067,71 @@ public:
                     }
                 }
             }
+        } else if (alloc_nvfp4 || alloc_k6v4) {
+            const size_t blk_bytes = alloc_nvfp4
+                ? static_cast<size_t>(kernels::qsa_nvfp4::kNvfp4BlockBytes)
+                : static_cast<size_t>(kernels::qsa_k6v4::kK6V4BlockBytes);
+            const size_t q_bytes   = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128ULL * blk_bytes;
+            const size_t sc_floats = static_cast<size_t>(vram_kv_pages) * s.qsa_kv_heads * 128ULL * 8ULL;
+            auto& dst_vec = alloc_nvfp4 ? qsa_KV_nvfp4 : qsa_KV_k6v4;
+            dst_vec.resize(n_qsa_slots);
+            qsa_KV_sc.resize(n_qsa_slots);
+            if (use_vmm_qsa) {
+                vmm_qsa_kv_.resize(n_qsa_slots);
+                vmm_qsa_sc_.resize(n_qsa_slots);
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    if (!vmm_qsa_kv_[i].reserve(q_bytes)) {
+                        throw std::runtime_error("OptcEngine::load_optc: VMM NVFP4/K6V4 KV reserve failed: " + vmm_qsa_kv_[i].last_error());
+                    }
+                    if (!vmm_qsa_sc_[i].reserve(sc_floats * sizeof(float))) {
+                        throw std::runtime_error("OptcEngine::load_optc: VMM NVFP4/K6V4 KV_sc reserve failed: " + vmm_qsa_sc_[i].last_error());
+                    }
+                    dst_vec[i]   = vmm_qsa_kv_[i].data_as<uint32_t>();
+                    qsa_KV_sc[i] = vmm_qsa_sc_[i].data_as<float>();
+                }
+            } else {
+                for (int i = 0; i < n_qsa_slots; ++i) {
+                    dst_vec[i]   = rt.arena.alloc_typed<uint32_t>(q_bytes / sizeof(uint32_t));
+                    qsa_KV_sc[i] = rt.arena.alloc_typed<float>(sc_floats);
+                }
+            }
+            const char* tp_env = std::getenv("OPTC_K4V4_TAIL_PAGES");
+            const bool tp_explicit = (tp_env != nullptr && tp_env[0] != '\0');
+            int want_tp = tp_explicit ? std::atoi(tp_env) : kernels::qsa_k4v4::kDefaultTailPages;
+            if (want_tp <= 0) want_tp = 0;
+            else if (want_tp == 1) want_tp = 1;
+            else if (want_tp <= 2) want_tp = 2;
+            else want_tp = 4;
+            if (want_tp > 0 && n_qsa_slots > 0) {
+                if (!tp_explicit) {
+                    const size_t rem_b = (rt.arena.capacity_bytes() > rt.arena.used_bytes())
+                        ? (rt.arena.capacity_bytes() - rt.arena.used_bytes()) : 0ULL;
+                    const size_t need2 = static_cast<size_t>(n_qsa_slots) * 2ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                    const size_t need1 = static_cast<size_t>(n_qsa_slots) * 1ULL * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half) * 2ULL;
+                    if (want_tp >= 2 && rem_b < need2 + (96ULL << 20)) want_tp = 1;
+                    if (want_tp == 1 && rem_b < need1 + (64ULL << 20)) want_tp = 0;
+                }
+                if (want_tp > 0) {
+                    qsa_k4v4_tail_pages = want_tp;
+                    const size_t per_layer_elems = static_cast<size_t>(want_tp) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
+                    qsa_K_tail_all        = rt.arena.alloc_typed<__half>(static_cast<size_t>(n_qsa_slots) * per_layer_elems);
+                    qsa_V_tail_all        = rt.arena.alloc_typed<__half>(static_cast<size_t>(n_qsa_slots) * per_layer_elems);
+                    qsa_tail_page_ids_all = rt.arena.alloc_typed<int32_t>(static_cast<size_t>(n_qsa_slots) * kernels::qsa_k4v4::kMaxTailPages);
+                    qsa_K_tail.resize(n_qsa_slots);
+                    qsa_V_tail.resize(n_qsa_slots);
+                    qsa_tail_page_ids.resize(n_qsa_slots);
+                    for (int i = 0; i < n_qsa_slots; ++i) {
+                        qsa_K_tail[i]        = qsa_K_tail_all + static_cast<size_t>(i) * per_layer_elems;
+                        qsa_V_tail[i]        = qsa_V_tail_all + static_cast<size_t>(i) * per_layer_elems;
+                        qsa_tail_page_ids[i] = qsa_tail_page_ids_all + static_cast<size_t>(i) * kernels::qsa_k4v4::kMaxTailPages;
+                    }
+                }
+            }
+            std::printf("[OPTC] %s Main QSA KV (%zu B/blk + FP32 scales, tail_pages=%d, %.1f MiB reserved @ %d pages)\n",
+                        alloc_nvfp4 ? "NVFP4 Block-16 (E8-2)" : "K6V4 Asymmetric (E8-3)",
+                        blk_bytes, qsa_k4v4_tail_pages,
+                        (static_cast<double>(q_bytes + sc_floats * sizeof(float)) * n_qsa_slots) / (1024.0 * 1024.0),
+                        vram_kv_pages);
         } else if (alloc_k4v4) {
             qsa_KV_k4v4.resize(n_qsa_slots);
             qsa_KV_sc.resize(n_qsa_slots);
@@ -5945,13 +6246,19 @@ public:
                 codec_spec.Hkv = s.qsa_kv_heads;
                 const int total_logical_blks = (max_seq_tokens + 3) / 4;
                 const int topk_blks = std::max(1, s.idx_budget / 4);
-                cold_kv->init_v2(
+                const ColdKvTier3Config t3_cfg = build_cold_kv_tier3_config_(
+                    n_qsa_slots, s.qsa_kv_heads, static_cast<size_t>(codec_spec.kv_blk_bytes),
+                    total_logical_blks, vram_kv_pages * 128);
+                if (!cold_kv->init_v2(
                     n_qsa_slots, codec_spec, total_logical_blks, vram_kv_pages * 128,
                     /*max_bs=*/std::max(64, max_batch_cap), /*max_topk=*/topk_blks,
-                    /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride);
-                std::printf("[ColdKvStore] DeepSelect v2 ACTIVE (codec=%s, %d layers x %d hot blks, stride_s=%d, L-3 async UVA)\n",
+                    /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride, t3_cfg)) {
+                    throw std::runtime_error("OptcEngine::load_optc: ColdKvStore::init_v2 failed (check --cold-kv-spill-dir / --cold-kv-ram-gb / --cold-kv-nvme-gb)");
+                }
+                std::printf("[ColdKvStore] DeepSelect v2 ACTIVE (codec=%s, %d layers x %d hot blks, stride_s=%d, tier3=%s, L-3 async UVA)\n",
                             defect_only_kv ? "DEFECT544_4TOK_H2" : (k4v4_only_kv ? "K4V4_4TOK_H2" : "K8V8_4TOK_H2"),
-                            n_qsa_slots, cold_kv->hot_cap, kv_retrieve_stride);
+                            n_qsa_slots, cold_kv->hot_cap, kv_retrieve_stride,
+                            cold_kv->tier3_enabled() ? "ON" : "OFF");
             } else {
                 cold_kv->init(n_qsa_slots, s.qsa_kv_heads, max_seq_tokens, vram_kv_pages * 128, std::max(64, max_batch_cap));
             }
@@ -6761,6 +7068,21 @@ public:
                 if (bk > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_defect[i], 0, bk, st_main));
             }
         }
+        if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && zero_kv_p > 0) {
+            const bool is_nv = !qsa_KV_nvfp4.empty();
+            const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
+            const size_t q_bytes  = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128ULL
+                                  * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
+            const size_t sc_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+            for (size_t i = 0; i < vec.size(); ++i) {
+                const size_t bk = (vmm_kv_active_ && i < vmm_qsa_kv_.size()) ? std::min(q_bytes, vmm_qsa_kv_[i].committed_bytes()) : q_bytes;
+                if (bk > 0) OPTC_CK(cudaMemsetAsync(vec[i], 0, bk, st_main));
+            }
+            for (size_t i = 0; i < qsa_KV_sc.size(); ++i) {
+                const size_t bs = (vmm_kv_active_ && i < vmm_qsa_sc_.size()) ? std::min(sc_bytes, vmm_qsa_sc_[i].committed_bytes()) : sc_bytes;
+                if (bs > 0) OPTC_CK(cudaMemsetAsync(qsa_KV_sc[i], 0, bs, st_main));
+            }
+        }
         if (!qsa_KV_k4v4.empty() && zero_kv_p > 0) {
             const size_t k4_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 1024;
             const size_t sc_bytes = static_cast<size_t>(zero_kv_p) * s.qsa_kv_heads * 128 * 8 * sizeof(float);
@@ -7058,6 +7380,10 @@ public:
                             // Never touch qsa_k_host/qsa_v_host in K4V4-only mode (0 BF16 capacity invariant!)
                             assign_pod_bytes_(snap.qsa_k4v4_host,  j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
                             assign_pod_bytes_(snap.qsa_kv_sc_host, j.qsa_slab + j.off_qsa_b, j.bytes_qsa_b);
+                        } else if ((j.qsa_kv_kind == 5 || j.qsa_kv_kind == 6) && j.qsa_slab != nullptr) {
+                            // Never touch qsa_k_host/qsa_v_host in NVFP4/K6V4-only modes (0 BF16 capacity invariant!)
+                            assign_pod_bytes_(snap.qsa_k4v4_host,  j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
+                            assign_pod_bytes_(snap.qsa_kv_sc_host, j.qsa_slab + j.off_qsa_b, j.bytes_qsa_b);
                         } else if (j.qsa_kv_kind == 3 && j.qsa_slab != nullptr) {
                             // Never touch qsa_k_host/qsa_v_host in K8V8-only mode (0 BF16 capacity invariant!)
                             assign_pod_bytes_(snap.qsa_k8v8_host,  j.qsa_slab + j.off_qsa_a, j.bytes_qsa_a);
@@ -7094,20 +7420,13 @@ public:
                         }
 
                         std::shared_ptr<const PrefixSnapshot> disk_snap;
+                        const std::string disk_hash_str = (disk_kv_cache_ != nullptr)
+                            ? DiskKvCache::hash_tokens_hex(snap_ptr->token_ids) : std::string{};
                         {
                             std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
-                            if (!prefix_archive_.stop && max_prefix_cache_entries > 0) {
-                                auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), j.key);
-                                if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
-                                while (prefix_cache.find(j.key) == prefix_cache.end() &&
-                                       prefix_cache.size() >= max_prefix_cache_entries &&
-                                       !prefix_cache_lru.empty()) {
-                                    prefix_cache.erase(prefix_cache_lru.front());
-                                    prefix_cache_lru.erase(prefix_cache_lru.begin());
-                                }
+                            if (!prefix_archive_.stop && (max_prefix_cache_entries > 0 || prefix_ram_mb > 0)) {
                                 disk_snap = snap_ptr;
-                                prefix_cache[j.key] = std::move(snap_ptr);
-                                prefix_cache_lru.push_back(j.key);
+                                insert_prefix_snapshot_locked_(j.key, std::move(snap_ptr), disk_hash_str);
                             }
                         }
                         if (disk_snap && disk_kv_cache_ != nullptr) {
@@ -7222,7 +7541,7 @@ public:
         const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
         const size_t idx_i8_per  = want_idx ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
         const size_t idx_sc_per  = (want_idx && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
-        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
+        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
         const size_t k4_tail_kv_bytes  = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half)) : 0ULL;
         const size_t k4_tail_ids_bytes = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages) * sizeof(int32_t)) : 0ULL;
 
@@ -7257,7 +7576,7 @@ public:
         uint8_t* slab = ck.pinned_slab;
         auto* scalars = reinterpret_cast<int32_t*>(slab + ck.off_scalars);
 
-        const bool do_l2 = save_l2 && (max_prefix_cache_entries > 0);
+        const bool do_l2 = save_l2 && (max_prefix_cache_entries > 0 || prefix_ram_mb > 0);
         int qsa_kv_kind = 0;
         size_t qsa_a_per = 0, qsa_b_per = 0, qsa_a_tot = 0, qsa_b_tot = 0;
         size_t qsa_off_a = 0, qsa_off_b = 0, qsa_off_i8 = 0, qsa_off_sc = 0;
@@ -7280,6 +7599,18 @@ public:
                     qsa_b_per = 0ULL;
                     qsa_a_tot = qsa_KV_defect.size() * qsa_a_per;
                     qsa_b_tot = 0ULL;
+                } else if (!qsa_KV_nvfp4.empty()) {
+                    qsa_kv_kind = 5;
+                    qsa_a_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_nvfp4::kNvfp4BlockBytes;
+                    qsa_b_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                    qsa_a_tot = qsa_KV_nvfp4.size() * qsa_a_per;
+                    qsa_b_tot = qsa_KV_sc.size() * qsa_b_per;
+                } else if (!qsa_KV_k6v4.empty()) {
+                    qsa_kv_kind = 6;
+                    qsa_a_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_k6v4::kK6V4BlockBytes;
+                    qsa_b_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                    qsa_a_tot = qsa_KV_k6v4.size() * qsa_a_per;
+                    qsa_b_tot = qsa_KV_sc.size() * qsa_b_per;
                 } else if (!qsa_KV_k4v4.empty()) {
                     qsa_kv_kind = 2;
                     qsa_a_per = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 1024ULL;
@@ -7404,6 +7735,16 @@ public:
             } else if (qsa_kv_kind == 4) {
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_defect[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            } else if (qsa_kv_kind == 5) {
+                for (size_t i = 0; i < qsa_KV_nvfp4.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_nvfp4[i], qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                }
+            } else if (qsa_kv_kind == 6) {
+                for (size_t i = 0; i < qsa_KV_k6v4.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_a + i * qsa_a_per, qsa_KV_k6v4[i],  qsa_a_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
+                    OPTC_CK(cudaMemcpyAsync(qsa_snap_pinned_ + qsa_off_b + i * qsa_b_per, qsa_KV_sc[i],    qsa_b_per, cudaMemcpyDeviceToHost, st_prefix_d2h));
                 }
             } else if (qsa_kv_kind == 2) {
                 for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
@@ -7610,6 +7951,16 @@ public:
                     for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
                         OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_defect[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
                     }
+                } else if (j.qsa_kv_kind == 5) {
+                    for (size_t i = 0; i < qsa_KV_nvfp4.size(); ++i) {
+                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_nvfp4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                    }
+                } else if (j.qsa_kv_kind == 6) {
+                    for (size_t i = 0; i < qsa_KV_k6v4.size(); ++i) {
+                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k6v4[i],  pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_b + i * pending_z1_dbg_qsa_bp_, qsa_KV_sc[i],    pending_z1_dbg_qsa_bp_, cudaMemcpyDeviceToHost, st_main));
+                    }
                 } else if (j.qsa_kv_kind == 2) {
                     for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
                         OPTC_CK(cudaMemcpyAsync(rq + j.off_qsa_a + i * pending_z1_dbg_qsa_ap_, qsa_KV_k4v4[i], pending_z1_dbg_qsa_ap_, cudaMemcpyDeviceToHost, st_main));
@@ -7646,7 +7997,7 @@ public:
                 std::lock_guard<std::mutex> lk(prefix_archive_.mu);
                 // Synchronously evict LRU / existing key BEFORE releasing control so eviction semantics
                 // are 100% deterministic immediately on return, and hand any unshared slot to the worker!
-                if (pending_z1_job_.commit_l2 && max_prefix_cache_entries > 0) {
+                if (pending_z1_job_.commit_l2 && prefix_ram_mb == 0 && max_prefix_cache_entries > 0) {
                     const uint64_t jkey = pending_z1_job_.key;
                     auto existing_it = prefix_cache.find(jkey);
                     if (existing_it != prefix_cache.end()) {
@@ -7658,17 +8009,28 @@ public:
                             pending_z1_job_.reuse_snap = std::move(old_ptr);
                         }
                     } else {
-                        while (prefix_cache.size() >= max_prefix_cache_entries && !prefix_cache_lru.empty()) {
-                            const uint64_t evict_key = prefix_cache_lru.front();
-                            prefix_cache_lru.erase(prefix_cache_lru.begin());
-                            auto ev_it = prefix_cache.find(evict_key);
-                            if (ev_it != prefix_cache.end()) {
-                                auto old_ptr = std::move(ev_it->second);
-                                prefix_cache.erase(ev_it);
-                                if (!pending_z1_job_.reuse_snap && old_ptr && old_ptr.use_count() == 1) {
-                                    pending_z1_job_.reuse_snap = std::move(old_ptr);
+                        auto on_pre_evict = [&](const RadixPrefixPool<std::shared_ptr<PrefixSnapshot>>::Node& evicted) {
+                            if (evicted.payload.has_value() && *evicted.payload) {
+                                const uint64_t ek = hash_prefix((*evicted.payload)->token_ids);
+                                auto ev_it = prefix_cache.find(ek);
+                                if (ev_it != prefix_cache.end()) {
+                                    auto old_ptr = std::move(ev_it->second);
+                                    prefix_cache.erase(ev_it);
+                                    if (!pending_z1_job_.reuse_snap && old_ptr && old_ptr.use_count() == 2) {
+                                        // use_count==2 here because evicted.payload still holds a copy until erased right after callback
+                                        pending_z1_job_.reuse_snap = std::move(old_ptr);
+                                    }
                                 }
+                                auto lit = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), ek);
+                                if (lit != prefix_cache_lru.end()) prefix_cache_lru.erase(lit);
                             }
+                        };
+                        while (prefix_cache.size() >= max_prefix_cache_entries &&
+                               prefix_radix_pool_.evictable_leaf_count() > 0 &&
+                               prefix_radix_pool_.total_ram_bytes() > 0) {
+                            const size_t cur_ram = prefix_radix_pool_.total_ram_bytes();
+                            const size_t ev_n = prefix_radix_pool_.evict_to_budget(cur_ram - 1u, 0u, on_pre_evict);
+                            if (ev_n == 0) break;
                         }
                     }
                 }
@@ -7694,30 +8056,9 @@ public:
         size_t c_cnt = static_cast<size_t>(2 * s.gdn_k_heads * s.gdn_head_dim + s.gdn_v_heads * s.gdn_head_dim) * 3;
         int n_pages_used = (cur_pos + 511) / 512;
         size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
-        if (max_prefix_cache_entries == 0) return;
+        if (max_prefix_cache_entries == 0 && prefix_ram_mb == 0) return;
         const uint64_t key = hash_prefix(ids);
-        std::shared_ptr<PrefixSnapshot> snap_ptr;
-        // Reuse already-committed host buffers when updating an existing key or evicting LRU (avoids 60+ MiB VirtualAlloc zero-faults!)
-        if (use_short_prefill_y1) {
-            auto existing_it = prefix_cache.find(key);
-            if (existing_it != prefix_cache.end()) {
-                auto old_ptr = std::move(existing_it->second);
-                prefix_cache.erase(existing_it);
-                auto lit = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
-                if (lit != prefix_cache_lru.end()) prefix_cache_lru.erase(lit);
-                if (old_ptr && old_ptr.use_count() == 1) snap_ptr = std::move(old_ptr);
-            } else if (prefix_cache.size() >= max_prefix_cache_entries && !prefix_cache_lru.empty()) {
-                const uint64_t evict_key = prefix_cache_lru.front();
-                auto ev_it = prefix_cache.find(evict_key);
-                if (ev_it != prefix_cache.end()) {
-                    auto old_ptr = std::move(ev_it->second);
-                    prefix_cache.erase(ev_it);
-                    if (old_ptr && old_ptr.use_count() == 1) snap_ptr = std::move(old_ptr);
-                }
-                prefix_cache_lru.erase(prefix_cache_lru.begin());
-            }
-        }
-        if (!snap_ptr) snap_ptr = std::make_shared<PrefixSnapshot>();
+        std::shared_ptr<PrefixSnapshot> snap_ptr = std::make_shared<PrefixSnapshot>();
         PrefixSnapshot& snap = *snap_ptr;
         snap.kv_len = cur_pos;
         snap.token_ids = ids;
@@ -7817,6 +8158,39 @@ public:
                 snap.qsa_kv_sc_host.clear();
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * def_cnt, qsa_KV_defect[i], def_cnt, cudaMemcpyDeviceToHost, st_main));
+                }
+                if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
+                    const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
+                    const size_t ids_elems  = qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages);
+                    snap.qsa_k_tail_host.resize(tail_elems);
+                    snap.qsa_v_tail_host.resize(tail_elems);
+                    snap.qsa_tail_ids_host.resize(ids_elems);
+                    if (reuse_inplace_slab && ck.has_qsa_k4v4_tail && ck.bytes_qsa_k_tail == tail_elems * sizeof(__half) && ck.bytes_qsa_tail_ids == ids_elems * sizeof(int32_t)) {
+                        std::memcpy(snap.qsa_k_tail_host.data(),   ck.pinned_slab + ck.off_qsa_k_tail,   ck.bytes_qsa_k_tail);
+                        std::memcpy(snap.qsa_v_tail_host.data(),   ck.pinned_slab + ck.off_qsa_v_tail,   ck.bytes_qsa_v_tail);
+                        std::memcpy(snap.qsa_tail_ids_host.data(), ck.pinned_slab + ck.off_qsa_tail_ids, ck.bytes_qsa_tail_ids);
+                    } else {
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_k_tail_host.data(),   qsa_K_tail_all,        tail_elems * sizeof(__half),  cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_v_tail_host.data(),   qsa_V_tail_all,        tail_elems * sizeof(__half),  cudaMemcpyDeviceToHost, st_main));
+                        OPTC_CK(cudaMemcpyAsync(snap.qsa_tail_ids_host.data(), qsa_tail_page_ids_all, ids_elems * sizeof(int32_t), cudaMemcpyDeviceToHost, st_main));
+                    }
+                } else {
+                    snap.qsa_k_tail_host.clear();
+                    snap.qsa_v_tail_host.clear();
+                    snap.qsa_tail_ids_host.clear();
+                }
+                async_d2h_issued = true;
+            } else if (!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) {
+                const bool is_nv = !qsa_KV_nvfp4.empty();
+                const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
+                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
+                                    * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL;
+                snap.qsa_k4v4_host.resize(vec.size() * q_cnt);
+                snap.qsa_kv_sc_host.resize(qsa_KV_sc.size() * sc_cnt);
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(snap.qsa_k4v4_host.data() + i * q_cnt, vec[i], q_cnt, cudaMemcpyDeviceToHost, st_main));
+                    OPTC_CK(cudaMemcpyAsync(snap.qsa_kv_sc_host.data() + i * sc_cnt, qsa_KV_sc[i], sc_cnt * sizeof(float), cudaMemcpyDeviceToHost, st_main));
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -7960,23 +8334,19 @@ public:
         if (async_d2h_issued) {
             OPTC_CK(cudaStreamSynchronize(st_main));
         }
-        auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
-        if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
-        while (prefix_cache.find(key) == prefix_cache.end() &&
-               prefix_cache.size() >= max_prefix_cache_entries &&
-               !prefix_cache_lru.empty()) {
-            prefix_cache.erase(prefix_cache_lru.front());
-            prefix_cache_lru.erase(prefix_cache_lru.begin());
-        }
         std::shared_ptr<const PrefixSnapshot> disk_snap = snap_ptr;
-        prefix_cache[key] = std::move(snap_ptr);
-        prefix_cache_lru.push_back(key);
+        const std::string disk_hash_str = (disk_kv_cache_ != nullptr)
+            ? DiskKvCache::hash_tokens_hex(snap_ptr->token_ids) : std::string{};
+        {
+            std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
+            insert_prefix_snapshot_locked_(key, std::move(snap_ptr), disk_hash_str);
+        }
         if (disk_snap && disk_kv_cache_ != nullptr) {
             (void)write_prefix_snapshot_to_disk_(*disk_snap);
         }
     }
 
-    // Wave M6 Lever #5: Persistent NVMe Disk KV Cache (`--kv-cache-dir`)
+    // Wave M6 Lever #5 + Track D3a-1: Persistent NVMe Disk KV Cache (`--kv-cache-dir`)
     void configure_disk_kv_cache(
         const std::string& cache_dir,
         size_t max_gb,
@@ -7986,6 +8356,7 @@ public:
         std::lock_guard<std::mutex> lk(disk_kv_mu_);
         if (cache_dir.empty()) {
             disk_kv_cache_.reset();
+            disk_kv_dma_ring_.reset();
             disk_model_fp_.clear();
             disk_kv_mode_.clear();
             return;
@@ -7997,82 +8368,204 @@ public:
         disk_kv_mode_  = kv_mode;
     }
 
+    struct Q4SnapSection {
+        uint64_t offset = 0;
+        uint64_t bytes  = 0;
+    };
+
+    struct Q4SnapV2Header {
+        char     magic[8];
+        uint32_t ver;
+        uint32_t header_bytes;
+        int32_t  n_layers;
+        int32_t  hidden_size;
+        int32_t  vocab_size;
+        int32_t  gdn_k_heads;
+        int32_t  gdn_v_heads;
+        int32_t  gdn_head_dim;
+        int32_t  qsa_kv_heads;
+        int32_t  qsa_head_dim;
+        int32_t  idx_head_dim;
+        int32_t  n_qsa;
+        int32_t  n_gdn;
+        int32_t  tail_pages;
+        uint32_t mflags;
+        uint32_t has_last_logits;
+        uint64_t defect_kv_cb_hash;
+        int32_t  kv_len;
+        int32_t  last_argmax;
+        int32_t  idx_raw_row0;
+        int32_t  idx_raw_rows;
+        int32_t  ple_prev1;
+        int32_t  ple_prev2;
+        Q4SnapSection sec[23];
+    };
+    static_assert(sizeof(Q4SnapV2Header) == 472, "Q4SnapV2Header layout must remain packed 472 bytes");
+
+    uint32_t current_snapshot_mflags_() const noexcept {
+        return (k4v4_only_kv ? 1u : 0u) |
+               (k8v8_only_kv ? 2u : 0u) |
+               (use_defect_kidx_z2 ? 4u : 0u) |
+               (defect_only_kv ? 8u : 0u) |
+               (d_defect_kv_cb != nullptr ? 16u : 0u) |
+               (nvfp4_only_kv ? 32u : 0u) |
+               (k6v4_only_kv ? 64u : 0u);
+    }
+
     bool serialize_prefix_snapshot_(const PrefixSnapshot& snap, std::vector<uint8_t>& out) const {
         out.clear();
         if (snap.kv_len <= 0 || snap.token_ids.empty()) return false;
         const auto& s = rt.shape;
-        auto append_raw = [&](const void* p, size_t n) {
-            if (n == 0) return;
-            const size_t off = out.size();
-            out.resize(off + n);
-            std::memcpy(out.data() + off, p, n);
-        };
-        auto append_u32 = [&](uint32_t v) { append_raw(&v, sizeof(v)); };
-        auto append_i32 = [&](int32_t v) { append_raw(&v, sizeof(v)); };
-        auto append_u64 = [&](uint64_t v) { append_raw(&v, sizeof(v)); };
-        auto append_vec = [&](const auto& vec) {
-            const uint64_t n_bytes = static_cast<uint64_t>(vec.size()) * sizeof(typename std::decay_t<decltype(vec)>::value_type);
-            append_u64(n_bytes);
-            if (n_bytes > 0) append_raw(vec.data(), static_cast<size_t>(n_bytes));
-        };
 
-        static constexpr char kMagic[8] = {'Q', '4', 'S', 'N', '0', '0', '0', '1'};
-        append_raw(kMagic, 8);
-        append_u32(1u); // version
-        // Model shape + mode signature
-        append_i32(s.n_layers);
-        append_i32(s.hidden_size);
-        append_i32(s.vocab_size);
-        append_i32(s.gdn_k_heads);
-        append_i32(s.gdn_v_heads);
-        append_i32(s.gdn_head_dim);
-        append_i32(s.qsa_kv_heads);
-        append_i32(s.qsa_head_dim);
-        append_i32(s.idx_head_dim);
-        append_i32(static_cast<int32_t>(qsa_K_pages.size()));
-        append_i32(static_cast<int32_t>(gdn_S.size()));
-        append_i32(qsa_k4v4_tail_pages);
-        append_u32((k4v4_only_kv ? 1u : 0u) | (k8v8_only_kv ? 2u : 0u) | (use_defect_kidx_z2 ? 4u : 0u) |
-                   (defect_only_kv ? 8u : 0u) | (d_defect_kv_cb != nullptr ? 16u : 0u));
-        if (d_defect_kv_cb != nullptr) {
-            append_u64(defect_kv_cb_hash);
+        Q4SnapV2Header hdr{};
+        std::memcpy(hdr.magic, "Q4SN0002", 8);
+        hdr.ver               = 2u;
+        hdr.header_bytes      = static_cast<uint32_t>(sizeof(Q4SnapV2Header));
+        hdr.n_layers          = s.n_layers;
+        hdr.hidden_size       = s.hidden_size;
+        hdr.vocab_size        = s.vocab_size;
+        hdr.gdn_k_heads       = s.gdn_k_heads;
+        hdr.gdn_v_heads       = s.gdn_v_heads;
+        hdr.gdn_head_dim      = s.gdn_head_dim;
+        hdr.qsa_kv_heads      = s.qsa_kv_heads;
+        hdr.qsa_head_dim      = s.qsa_head_dim;
+        hdr.idx_head_dim      = s.idx_head_dim;
+        hdr.n_qsa             = static_cast<int32_t>(qsa_K_pages.size());
+        hdr.n_gdn             = static_cast<int32_t>(gdn_S.size());
+        hdr.tail_pages        = qsa_k4v4_tail_pages;
+        hdr.mflags            = current_snapshot_mflags_();
+        hdr.has_last_logits   = snap.has_last_logits ? 1u : 0u;
+        hdr.defect_kv_cb_hash = (d_defect_kv_cb != nullptr) ? defect_kv_cb_hash : 0ULL;
+        hdr.kv_len            = snap.kv_len;
+        hdr.last_argmax       = snap.last_argmax;
+        hdr.idx_raw_row0      = snap.idx_raw_row0;
+        hdr.idx_raw_rows      = snap.idx_raw_rows;
+        hdr.ple_prev1         = snap.ple_history.prev1;
+        hdr.ple_prev2         = snap.ple_history.prev2;
+
+        struct VecSpan { const void* ptr; uint64_t bytes; };
+        auto mk = [](const auto& v) -> VecSpan {
+            using ElemT = typename std::decay_t<decltype(v)>::value_type;
+            return VecSpan{ v.empty() ? nullptr : static_cast<const void*>(v.data()),
+                            static_cast<uint64_t>(v.size()) * sizeof(ElemT) };
+        };
+        const VecSpan vecs[23] = {
+            mk(snap.token_ids),
+            mk(snap.last_logits_host),
+            mk(snap.last_taps_host),
+            mk(snap.gdn_states_host),
+            mk(snap.conv_states_host),
+            mk(snap.qsa_k_host),
+            mk(snap.qsa_v_host),
+            mk(snap.qsa_k8v8_host),
+            mk(snap.qsa_k4v4_host),
+            mk(snap.qsa_kv_sc_host),
+            mk(snap.qsa_k_tail_host),
+            mk(snap.qsa_v_tail_host),
+            mk(snap.qsa_tail_ids_host),
+            mk(snap.ple_conv_host),
+            mk(snap.idx_k_raw_host),
+            mk(snap.idx_k_i8_host),
+            mk(snap.idx_k_sc_host),
+            mk(snap.idx_k_defect_host),
+            mk(snap.fo_gdn_k_host),
+            mk(snap.fo_gdn_v_host),
+            mk(snap.fo_gdn_dec_host),
+            mk(snap.fo_gdn_beta_host),
+            mk(snap.router_ema_host),
+        };
+        uint64_t cur_off = sizeof(Q4SnapV2Header);
+        for (int i = 0; i < 23; ++i) {
+            hdr.sec[i].offset = cur_off;
+            hdr.sec[i].bytes  = vecs[i].bytes;
+            cur_off += vecs[i].bytes;
         }
-        // Scalars
-        append_i32(snap.kv_len);
-        append_i32(snap.last_argmax);
-        append_u32(snap.has_last_logits ? 1u : 0u);
-        append_i32(snap.idx_raw_row0);
-        append_i32(snap.idx_raw_rows);
-        append_i32(snap.ple_history.prev1);
-        append_i32(snap.ple_history.prev2);
-        // Vectors
-        append_vec(snap.token_ids);
-        append_vec(snap.last_logits_host);
-        append_vec(snap.last_taps_host);
-        append_vec(snap.gdn_states_host);
-        append_vec(snap.conv_states_host);
-        append_vec(snap.qsa_k_host);
-        append_vec(snap.qsa_v_host);
-        append_vec(snap.qsa_k8v8_host);
-        append_vec(snap.qsa_k4v4_host);
-        append_vec(snap.qsa_kv_sc_host);
-        append_vec(snap.qsa_k_tail_host);
-        append_vec(snap.qsa_v_tail_host);
-        append_vec(snap.qsa_tail_ids_host);
-        append_vec(snap.ple_conv_host);
-        append_vec(snap.idx_k_raw_host);
-        append_vec(snap.idx_k_i8_host);
-        append_vec(snap.idx_k_sc_host);
-        append_vec(snap.idx_k_defect_host);
-        append_vec(snap.fo_gdn_k_host);
-        append_vec(snap.fo_gdn_v_host);
-        append_vec(snap.fo_gdn_dec_host);
-        append_vec(snap.fo_gdn_beta_host);
-        append_vec(snap.router_ema_host);
+        out.resize(static_cast<size_t>(cur_off));
+        std::memcpy(out.data(), &hdr, sizeof(Q4SnapV2Header));
+        for (int i = 0; i < 23; ++i) {
+            if (vecs[i].bytes > 0 && vecs[i].ptr != nullptr) {
+                std::memcpy(out.data() + static_cast<size_t>(hdr.sec[i].offset),
+                            vecs[i].ptr, static_cast<size_t>(vecs[i].bytes));
+            }
+        }
+        return true;
+    }
+
+    bool validate_snap_v2_header_(const Q4SnapV2Header& hdr, uint64_t payload_bytes) const noexcept {
+        if (std::memcmp(hdr.magic, "Q4SN0002", 8) != 0) return false;
+        if (hdr.ver != 2u || hdr.header_bytes != sizeof(Q4SnapV2Header)) return false;
+        const auto& s = rt.shape;
+        const uint32_t exp_flags = current_snapshot_mflags_();
+        if (hdr.n_layers != s.n_layers || hdr.hidden_size != s.hidden_size || hdr.vocab_size != s.vocab_size ||
+            hdr.gdn_k_heads != s.gdn_k_heads || hdr.gdn_v_heads != s.gdn_v_heads || hdr.gdn_head_dim != s.gdn_head_dim ||
+            hdr.qsa_kv_heads != s.qsa_kv_heads || hdr.qsa_head_dim != s.qsa_head_dim || hdr.idx_head_dim != s.idx_head_dim ||
+            hdr.n_qsa != static_cast<int32_t>(qsa_K_pages.size()) || hdr.n_gdn != static_cast<int32_t>(gdn_S.size()) ||
+            hdr.tail_pages != qsa_k4v4_tail_pages || hdr.mflags != exp_flags) {
+            return false;
+        }
+        if ((hdr.mflags & 16u) != 0u && hdr.defect_kv_cb_hash != defect_kv_cb_hash) return false;
+        if (hdr.kv_len <= 0 || hdr.kv_len > max_seq_cap) return false;
+        if (hdr.sec[0].bytes != static_cast<uint64_t>(hdr.kv_len) * sizeof(int32_t)) return false;
+        for (int i = 0; i < 23; ++i) {
+            if (hdr.sec[i].offset < sizeof(Q4SnapV2Header) ||
+                hdr.sec[i].offset > payload_bytes ||
+                hdr.sec[i].bytes > (payload_bytes - hdr.sec[i].offset)) {
+                return false;
+            }
+        }
         return true;
     }
 
     bool deserialize_prefix_snapshot_(const std::vector<uint8_t>& buf, PrefixSnapshot& snap) const {
+        if (buf.size() >= sizeof(Q4SnapV2Header) && std::memcmp(buf.data(), "Q4SN0002", 8) == 0) {
+            Q4SnapV2Header hdr{};
+            std::memcpy(&hdr, buf.data(), sizeof(Q4SnapV2Header));
+            if (!validate_snap_v2_header_(hdr, static_cast<uint64_t>(buf.size()))) return false;
+            snap.kv_len            = hdr.kv_len;
+            snap.last_argmax       = hdr.last_argmax;
+            snap.has_last_logits   = (hdr.has_last_logits != 0u);
+            snap.idx_raw_row0      = hdr.idx_raw_row0;
+            snap.idx_raw_rows      = hdr.idx_raw_rows;
+            snap.ple_history.prev1 = hdr.ple_prev1;
+            snap.ple_history.prev2 = hdr.ple_prev2;
+            auto load_sec = [&](int idx, auto& vec) -> bool {
+                using ElemT = typename std::decay_t<decltype(vec)>::value_type;
+                const uint64_t nb = hdr.sec[idx].bytes;
+                if ((nb % sizeof(ElemT)) != 0) return false;
+                if (nb == 0) return true; // Keep 0-capacity invariant for BF16 vectors in quantized modes!
+                vec.resize(static_cast<size_t>(nb / sizeof(ElemT)));
+                std::memcpy(vec.data(), buf.data() + static_cast<size_t>(hdr.sec[idx].offset), static_cast<size_t>(nb));
+                return true;
+            };
+            if (!load_sec(0,  snap.token_ids) ||
+                !load_sec(1,  snap.last_logits_host) ||
+                !load_sec(2,  snap.last_taps_host) ||
+                !load_sec(3,  snap.gdn_states_host) ||
+                !load_sec(4,  snap.conv_states_host) ||
+                !load_sec(5,  snap.qsa_k_host) ||
+                !load_sec(6,  snap.qsa_v_host) ||
+                !load_sec(7,  snap.qsa_k8v8_host) ||
+                !load_sec(8,  snap.qsa_k4v4_host) ||
+                !load_sec(9,  snap.qsa_kv_sc_host) ||
+                !load_sec(10, snap.qsa_k_tail_host) ||
+                !load_sec(11, snap.qsa_v_tail_host) ||
+                !load_sec(12, snap.qsa_tail_ids_host) ||
+                !load_sec(13, snap.ple_conv_host) ||
+                !load_sec(14, snap.idx_k_raw_host) ||
+                !load_sec(15, snap.idx_k_i8_host) ||
+                !load_sec(16, snap.idx_k_sc_host) ||
+                !load_sec(17, snap.idx_k_defect_host) ||
+                !load_sec(18, snap.fo_gdn_k_host) ||
+                !load_sec(19, snap.fo_gdn_v_host) ||
+                !load_sec(20, snap.fo_gdn_dec_host) ||
+                !load_sec(21, snap.fo_gdn_beta_host) ||
+                !load_sec(22, snap.router_ema_host)) {
+                return false;
+            }
+            return static_cast<int>(snap.token_ids.size()) == snap.kv_len;
+        }
+
+        // Backward compatibility for v1 (`Q4SN0001`) payloads
         size_t pos = 0;
         auto read_raw = [&](void* dst, size_t n) -> bool {
             if (n > buf.size() - pos) return false;
@@ -8110,8 +8603,7 @@ public:
             !read_i32(nq) || !read_i32(ng) || !read_i32(tp) || !read_u32(mflags)) {
             return false;
         }
-        const uint32_t exp_flags = (k4v4_only_kv ? 1u : 0u) | (k8v8_only_kv ? 2u : 0u) | (use_defect_kidx_z2 ? 4u : 0u) |
-                                   (defect_only_kv ? 8u : 0u) | (d_defect_kv_cb != nullptr ? 16u : 0u);
+        const uint32_t exp_flags = current_snapshot_mflags_();
         if (nl != s.n_layers || hs != s.hidden_size || vs != s.vocab_size ||
             gkh != s.gdn_k_heads || gvh != s.gdn_v_heads || ghd != s.gdn_head_dim ||
             qkh != s.qsa_kv_heads || qhd != s.qsa_head_dim || ihd != s.idx_head_dim ||
@@ -8168,7 +8660,7 @@ public:
         const std::string phex = DiskKvCache::hash_tokens_hex(snap.token_ids);
         std::lock_guard<std::mutex> dlk(disk_kv_mu_);
         if (!disk_kv_cache_) return false;
-        return disk_kv_cache_->put(
+        return disk_kv_cache_->put_parallel_hash(
             disk_model_fp_, phex, disk_kv_mode_,
             static_cast<uint64_t>(snap.token_ids.size()),
             payload.data(), payload.size()) == DiskKvStatus::kOk;
@@ -8203,14 +8695,15 @@ public:
             kv_m = disk_kv_mode_;
             entries = disk_kv_cache_->list_entries(fp);
         }
-        if (entries.empty() || max_prefix_cache_entries == 0) return 0;
+        if (entries.empty() || (max_prefix_cache_entries == 0 && prefix_ram_mb == 0)) return 0;
 
-        // entries are MRU-first; pick up to max_prefix_cache_entries matching kv_mode, then insert oldest-first
+        // entries are MRU-first; pick matching kv_mode entries, then insert oldest-first
         std::vector<DiskKvEntryMeta> chosen;
+        const size_t max_warm = (prefix_ram_mb > 0) ? entries.size() : max_prefix_cache_entries;
         for (const auto& m : entries) {
             if (m.kv_mode != kv_m) continue;
             chosen.push_back(m);
-            if (chosen.size() >= max_prefix_cache_entries) break;
+            if (chosen.size() >= max_warm) break;
         }
         size_t warmed = 0;
         for (auto it = chosen.rbegin(); it != chosen.rend(); ++it) {
@@ -8219,23 +8712,28 @@ public:
             {
                 std::lock_guard<std::mutex> dlk(disk_kv_mu_);
                 if (!disk_kv_cache_) break;
-                st = disk_kv_cache_->get(fp, it->prefix_hash_hex, kv_m, payload);
+                DiskKvEntryMeta smeta;
+                StreamReadOptions sopt;
+                sopt.queue_depth  = 4;
+                sopt.hash_threads = 4;
+                if (it->payload_bytes > 0) payload.resize(static_cast<size_t>(it->payload_bytes));
+                st = disk_kv_cache_->get_streamed(
+                    fp, it->prefix_hash_hex, kv_m, smeta, sopt,
+                    [&](const uint8_t* chunk, size_t len, uint64_t payload_off, int /*buf_idx*/) -> bool {
+                        if (payload_off + len > payload.size()) payload.resize(static_cast<size_t>(payload_off + len));
+                        if (len > 0) std::memcpy(payload.data() + payload_off, chunk, len);
+                        return true;
+                    });
+                if (st == DiskKvStatus::kOk && smeta.payload_bytes != payload.size()) {
+                    payload.resize(static_cast<size_t>(smeta.payload_bytes));
+                }
             }
             if (st != DiskKvStatus::kOk) continue;
             auto snap_ptr = std::make_shared<PrefixSnapshot>();
             if (!deserialize_prefix_snapshot_(payload, *snap_ptr)) continue;
             const uint64_t key = hash_prefix(snap_ptr->token_ids);
             std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
-            auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
-            if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
-            while (prefix_cache.find(key) == prefix_cache.end() &&
-                   prefix_cache.size() >= max_prefix_cache_entries &&
-                   !prefix_cache_lru.empty()) {
-                prefix_cache.erase(prefix_cache_lru.front());
-                prefix_cache_lru.erase(prefix_cache_lru.begin());
-            }
-            prefix_cache[key] = std::move(snap_ptr);
-            prefix_cache_lru.push_back(key);
+            insert_prefix_snapshot_locked_(key, std::move(snap_ptr), it->prefix_hash_hex);
             ++warmed;
         }
         return warmed;
@@ -8253,59 +8751,294 @@ public:
         }
     }
 
-    bool try_restore_prefix(const std::vector<int32_t>& ids) {
-        wait_pending_commit_on(st_main);
-        const uint64_t key = hash_prefix(ids);
-        // Wave Z1c (R1): Grab immutable shared_ptr under lock; wait ONLY if an in-flight archive IS for `key`!
-        // Never stall on an unrelated in-flight archive and never stage through `ck.pinned_slab`!
-        std::shared_ptr<const PrefixSnapshot> snap_ptr;
+    // Track D3a-1: Direct NVMe -> pinned staging ring -> GPU device spans async DMA restore for `PHYLKV02`/`Q4SN0002`!
+    // Keeps `disk_kv_dma_ring_` unallocated (0 B pinned RAM) until first disk KV restore hit, and falls back
+    // seamlessly to `DiskKvCache::get_streamed` + host buffer for legacy `PHYLKV01` / `Q4SN0001` entries!
+    bool try_restore_disk_kv_dma_(const std::vector<int32_t>& ids) {
+        if (ids.empty()) return false;
+        const std::string phex = DiskKvCache::hash_tokens_hex(ids);
+        DiskKvEntryMeta meta;
+        std::filesystem::path entry_p;
+        std::string fp, kv_m;
         {
-            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
-            if (prefix_archive_.active && prefix_archive_.active_key == key) {
-                prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
-            }
-            auto it = prefix_cache.find(key);
-            if (it != prefix_cache.end() && it->second && it->second->token_ids == ids) {
-                auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
-                if (lru_it != prefix_cache_lru.end()) {
-                    prefix_cache_lru.erase(lru_it);
-                    prefix_cache_lru.push_back(key);
-                }
-                snap_ptr = it->second;
-            }
+            std::lock_guard<std::mutex> dlk(disk_kv_mu_);
+            if (!disk_kv_cache_) return false;
+            fp = disk_model_fp_;
+            kv_m = disk_kv_mode_;
+            entry_p = disk_kv_cache_->entry_path(fp, phex);
+            if (!disk_kv_cache_->read_entry_meta(entry_p, meta)) return false;
         }
-        // Wave M6 Lever #5: Prefix-miss NVMe Disk KV Cache fallback restore
-        if (!snap_ptr && disk_kv_cache_ != nullptr && !ids.empty()) {
-            std::vector<uint8_t> payload;
-            DiskKvStatus dst = DiskKvStatus::kNotFound;
+        if (meta.model_fingerprint != fp || meta.kv_mode != kv_m) return false;
+
+        // Fast path: `PHYLKV02` + `Q4SN0002` direct IOCP -> CUDA DMA straight into GPU buffers!
+        if (meta.format_version == DiskKvCache::kFormatVersionV2 && meta.payload_bytes >= sizeof(Q4SnapV2Header)) {
+            Q4SnapV2Header hdr{};
+            bool hdr_ok = false;
             {
-                std::lock_guard<std::mutex> dlk(disk_kv_mu_);
-                if (disk_kv_cache_) {
-                    dst = disk_kv_cache_->get(disk_model_fp_, DiskKvCache::hash_tokens_hex(ids), disk_kv_mode_, payload);
+                std::ifstream ifs(entry_p, std::ios::binary);
+                if (ifs.is_open()) {
+                    ifs.seekg(static_cast<std::streamoff>(meta.payload_offset), std::ios::beg);
+                    ifs.read(reinterpret_cast<char*>(&hdr), static_cast<std::streamsize>(sizeof(Q4SnapV2Header)));
+                    hdr_ok = ifs.good();
                 }
             }
-            if (dst == DiskKvStatus::kOk) {
-                auto loaded = std::make_shared<PrefixSnapshot>();
-                if (deserialize_prefix_snapshot_(payload, *loaded) && loaded->token_ids == ids) {
-                    std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
-                    if (max_prefix_cache_entries > 0) {
-                        auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
-                        if (lru_it != prefix_cache_lru.end()) prefix_cache_lru.erase(lru_it);
-                        while (prefix_cache.find(key) == prefix_cache.end() &&
-                               prefix_cache.size() >= max_prefix_cache_entries &&
-                               !prefix_cache_lru.empty()) {
-                            prefix_cache.erase(prefix_cache_lru.front());
-                            prefix_cache_lru.erase(prefix_cache_lru.begin());
-                        }
-                        prefix_cache[key] = loaded;
-                        prefix_cache_lru.push_back(key);
+            if (hdr_ok && validate_snap_v2_header_(hdr, meta.payload_bytes) && hdr.kv_len == static_cast<int32_t>(ids.size())) {
+                const auto& s = rt.shape;
+                const size_t s_cnt = static_cast<size_t>(s.gdn_v_heads) * s.gdn_head_dim * s.gdn_head_dim;
+                const size_t c_cnt = static_cast<size_t>(2 * s.gdn_k_heads * s.gdn_head_dim + s.gdn_v_heads * s.gdn_head_dim) * 3;
+                const int n_pages_used = (hdr.kv_len + 511) / 512;
+                const size_t kv_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 512 * s.qsa_head_dim;
+
+                std::vector<int32_t> restored_ids(static_cast<size_t>(hdr.kv_len), 0);
+                std::vector<DiskKvDeviceSpan> spans;
+                spans.reserve(128);
+                auto add_span = [&](void* dst, uint64_t off, uint64_t bytes, cudaMemcpyKind kind = cudaMemcpyHostToDevice) {
+                    if (dst != nullptr && bytes > 0) {
+                        spans.push_back(DiskKvDeviceSpan{dst, static_cast<size_t>(off), static_cast<size_t>(bytes), kind});
                     }
-                    snap_ptr = loaded;
+                };
+
+                bool layout_ok = true;
+                // Section 0: token_ids (host verification)
+                add_span(restored_ids.data(), hdr.sec[0].offset, hdr.sec[0].bytes, cudaMemcpyHostToHost);
+                // Section 1: last_logits
+                if (hdr.has_last_logits && hdr.sec[1].bytes > 0) {
+                    if (rt.scratch.logits == nullptr || hdr.sec[1].bytes != static_cast<uint64_t>(s.vocab_size) * sizeof(float)) layout_ok = false;
+                    else add_span(rt.scratch.logits, hdr.sec[1].offset, hdr.sec[1].bytes);
+                }
+                // Section 2: last_taps
+                if (dTapBuf != nullptr && hdr.sec[2].bytes > 0) {
+                    if (hdr.sec[2].bytes != 5ULL * static_cast<uint64_t>(s.hidden_size) * sizeof(__nv_bfloat16)) layout_ok = false;
+                    else add_span(dTapBuf, hdr.sec[2].offset, hdr.sec[2].bytes);
+                }
+                // Sections 3, 4: GDN states & conv
+                if (!gdn_S.empty() && hdr.sec[3].bytes > 0) {
+                    const uint64_t exp_b = static_cast<uint64_t>(gdn_S.size()) * s_cnt * sizeof(float);
+                    if (hdr.sec[3].bytes != exp_b) layout_ok = false;
+                    else if (gdn_S_all != nullptr) add_span(gdn_S_all, hdr.sec[3].offset, exp_b);
+                    else {
+                        for (size_t i = 0; i < gdn_S.size(); ++i)
+                            add_span(gdn_S[i], hdr.sec[3].offset + static_cast<uint64_t>(i) * s_cnt * sizeof(float), s_cnt * sizeof(float));
+                    }
+                }
+                if (!gdn_conv.empty() && hdr.sec[4].bytes > 0) {
+                    const uint64_t exp_b = static_cast<uint64_t>(gdn_conv.size()) * c_cnt * sizeof(__nv_bfloat16);
+                    if (hdr.sec[4].bytes != exp_b) layout_ok = false;
+                    else if (gdn_conv_all != nullptr) add_span(gdn_conv_all, hdr.sec[4].offset, exp_b);
+                    else {
+                        for (size_t i = 0; i < gdn_conv.size(); ++i)
+                            add_span(gdn_conv[i], hdr.sec[4].offset + static_cast<uint64_t>(i) * c_cnt * sizeof(__nv_bfloat16), c_cnt * sizeof(__nv_bfloat16));
+                    }
+                }
+                // Sections 18..21: Fixed-Origin GDN
+                if (fo_gdn_K_all != nullptr && hdr.sec[18].bytes > 0) {
+                    add_span(fo_gdn_K_all,    hdr.sec[18].offset, hdr.sec[18].bytes);
+                    add_span(fo_gdn_V_all,    hdr.sec[19].offset, hdr.sec[19].bytes);
+                    add_span(fo_gdn_dec_all,  hdr.sec[20].offset, hdr.sec[20].bytes);
+                    add_span(fo_gdn_beta_all, hdr.sec[21].offset, hdr.sec[21].bytes);
+                }
+                // Sections 5..12: QSA KV pages (+ scales + rolling tail)
+                bool need_bf16_k8_repack = false;
+                bool need_tail_reset     = false;
+                if (layout_ok && kv_cnt > 0 && !qsa_K_pages.empty()) {
+                    if (!ensure_vmm_kv_committed(hdr.kv_len, st_main)) return false;
+                    if (qsa_K_pages[0] != nullptr && hdr.sec[5].bytes > 0) {
+                        const uint64_t per_b = static_cast<uint64_t>(kv_cnt) * sizeof(__nv_bfloat16);
+                        if (hdr.sec[5].bytes != qsa_K_pages.size() * per_b || hdr.sec[6].bytes != qsa_V_pages.size() * per_b) {
+                            layout_ok = false;
+                        } else {
+                            for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
+                                add_span(qsa_K_pages[i], hdr.sec[5].offset + i * per_b, per_b);
+                                add_span(qsa_V_pages[i], hdr.sec[6].offset + i * per_b, per_b);
+                                if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
+                            }
+                        }
+                    } else if (!qsa_KV_defect.empty() && hdr.sec[8].bytes > 0) {
+                        const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
+                        if (hdr.sec[8].bytes < qsa_KV_defect.size() * per_b) layout_ok = false;
+                        else {
+                            for (size_t i = 0; i < qsa_KV_defect.size(); ++i)
+                                add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, per_b);
+                        }
+                    } else if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && hdr.sec[8].bytes > 0) {
+                        const bool is_nv = !qsa_KV_nvfp4.empty();
+                        const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
+                        const uint64_t per_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
+                                              * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
+                        const uint64_t sc_b   = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                        if (hdr.sec[8].bytes < vec.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                            layout_ok = false;
+                        } else {
+                            for (size_t i = 0; i < vec.size(); ++i) {
+                                add_span(vec[i],       hdr.sec[8].offset + i * per_b, per_b);
+                                add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b,  sc_b);
+                            }
+                        }
+                    } else if (!qsa_KV_k4v4.empty() && hdr.sec[8].bytes > 0) {
+                        const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 1024ULL;
+                        const uint64_t sc_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                        if (hdr.sec[8].bytes < qsa_KV_k4v4.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                            layout_ok = false;
+                        } else {
+                            for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
+                                add_span(qsa_KV_k4v4[i], hdr.sec[8].offset + i * per_b, per_b);
+                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                            }
+                        }
+                    } else if (!qsa_KV_k8v8.empty() && hdr.sec[7].bytes > 0) {
+                        const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 2048ULL;
+                        const uint64_t sc_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
+                        if (hdr.sec[7].bytes < qsa_KV_k8v8.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                            layout_ok = false;
+                        } else {
+                            for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
+                                add_span(qsa_KV_k8v8[i], hdr.sec[7].offset + i * per_b, per_b);
+                                add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
+                            }
+                        }
+                    }
+                    if (layout_ok && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr &&
+                        qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
+                        const uint64_t tail_b = qsa_K_tail.size() * static_cast<uint64_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half);
+                        const uint64_t ids_b  = qsa_K_tail.size() * static_cast<uint64_t>(kernels::qsa_k4v4::kMaxTailPages) * sizeof(int32_t);
+                        if (hdr.sec[10].bytes == tail_b && hdr.sec[11].bytes == tail_b && hdr.sec[12].bytes == ids_b) {
+                            add_span(qsa_K_tail_all,        hdr.sec[10].offset, tail_b);
+                            add_span(qsa_V_tail_all,        hdr.sec[11].offset, tail_b);
+                            add_span(qsa_tail_page_ids_all, hdr.sec[12].offset, ids_b);
+                        } else {
+                            need_tail_reset = true;
+                        }
+                    }
+                }
+                // Section 13: PLE conv; Section 22: router EMA
+                if (dPleConvState != nullptr && hdr.sec[13].bytes > 0) {
+                    add_span(dPleConvState, hdr.sec[13].offset, hdr.sec[13].bytes);
+                }
+                if (d_router_ema_state != nullptr && hdr.sec[22].bytes > 0) {
+                    add_span(d_router_ema_state, hdr.sec[22].offset, hdr.sec[22].bytes);
+                }
+                // Sections 14..17: QSA Indexer
+                if (layout_ok && !qsa_idx_K_raw.empty() && hdr.sec[14].bytes > 0) {
+                    const int n_blks_used = (hdr.kv_len + 3) / 4;
+                    const uint64_t i8_b   = static_cast<uint64_t>(n_blks_used) * (s.idx_head_dim >> 2) * sizeof(int32_t);
+                    const uint64_t sc_b   = static_cast<uint64_t>(n_blks_used) * sizeof(float);
+                    const uint64_t def_b  = use_defect_kidx_z2 ? kernels::defect_kidx_buf_bytes(n_blks_used) : 0ULL;
+                    const uint64_t raw_per = (hdr.idx_raw_rows > 0)
+                        ? (static_cast<uint64_t>(hdr.idx_raw_rows) * s.idx_head_dim * sizeof(float))
+                        : (static_cast<uint64_t>(idx_raw_ring_cap) * s.idx_head_dim * sizeof(float));
+                    if (hdr.sec[14].bytes != qsa_idx_K_raw.size() * raw_per) {
+                        layout_ok = false;
+                    } else {
+                        for (size_t i = 0; i < qsa_idx_K_raw.size(); ++i) {
+                            float* raw_dst = (hdr.idx_raw_rows > 0)
+                                ? (qsa_idx_K_raw[i] + static_cast<size_t>(hdr.idx_raw_row0) * s.idx_head_dim)
+                                : qsa_idx_K_raw[i];
+                            add_span(raw_dst, hdr.sec[14].offset + i * raw_per, raw_per);
+                            if (use_defect_kidx_z2) {
+                                if (hdr.sec[17].bytes < qsa_idx_K_defect.size() * def_b) { layout_ok = false; break; }
+                                add_span(qsa_idx_K_defect[i], hdr.sec[17].offset + i * def_b, def_b);
+                            } else {
+                                if (hdr.sec[15].bytes < qsa_idx_K_i8.size() * i8_b || hdr.sec[16].bytes < qsa_idx_K_sc.size() * sc_b) {
+                                    layout_ok = false; break;
+                                }
+                                add_span(qsa_idx_K_i8[i], hdr.sec[15].offset + i * i8_b, i8_b);
+                                add_span(qsa_idx_K_sc[i], hdr.sec[16].offset + i * sc_b, sc_b);
+                            }
+                        }
+                    }
+                }
+
+                if (layout_ok) {
+                    invalidate_inplace_prefix();
+                    ensure_fixed_origin_gdn();
+                    DiskKvStatus dma_st = DiskKvStatus::kNotFound;
+                    {
+                        std::lock_guard<std::mutex> dlk(disk_kv_mu_);
+                        if (disk_kv_cache_) {
+                            if (!disk_kv_dma_ring_) {
+                                disk_kv_dma_ring_ = std::make_unique<DiskKvDmaStagingRing>();
+                            }
+                            DiskKvDmaRestoreOptions dma_opts;
+                            dma_opts.queue_depth  = 4;
+                            dma_opts.hash_threads = 4;
+                            dma_opts.sync_stream  = true;
+                            dma_st = disk_kv_dma_ring_->restore_spans_async(
+                                *disk_kv_cache_, fp, phex, kv_m, spans, st_main, nullptr, dma_opts, nullptr);
+                        }
+                    }
+                    if (dma_st != DiskKvStatus::kOk || restored_ids != ids) {
+                        reset_state();
+                        return false;
+                    }
+                    if (need_bf16_k8_repack) {
+                        for (size_t i = 0; i < qsa_K_pages.size(); ++i) {
+                            if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) {
+                                kernels::qsa_quantize_bf16_pages_to_k8v8_v2_kernel<256><<<dim3(n_pages_used, s.qsa_kv_heads, 512), 256, 0, st_main>>>(
+                                    qsa_K_pages[i], qsa_V_pages[i], qsa_KV_k8v8[i], qsa_KV_sc[i], n_pages_used, s.qsa_kv_heads);
+                            }
+                        }
+                    }
+                    if (need_tail_reset) {
+                        kernels::qsa_k4v4::launch_qsa_k4v4_tail_reset_batched(
+                            qsa_tail_page_ids_all, static_cast<int>(qsa_K_tail.size()), qsa_k4v4_tail_pages,
+                            st_main, kernels::qsa_k4v4::kMaxTailPages);
+                    }
+                    int32_t p_last = (hdr.kv_len > 0) ? (hdr.kv_len - 1) : 0;
+                    if (hdr.has_last_logits && hdr.sec[1].bytes > 0) {
+                        OPTC_CK(cudaMemcpyAsync(rt.scratch.out_tokens, &hdr.last_argmax,
+                                                sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                        if (h_out_mapped != nullptr) h_out_mapped[0] = hdr.last_argmax;
+                        OPTC_CK(cudaMemcpyAsync(dPosIds, &p_last, sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    }
+                    if (dTapBuf != nullptr && hdr.sec[2].bytes > 0) {
+                        last_tap_T = 1;
+                    }
+                    cur_pos = hdr.kv_len;
+                    note_kv_high_water(cur_pos);
+                    ple_history = PleNgramHistory{hdr.ple_prev1, hdr.ple_prev2};
+                    reset_d3b_decode_ephemeral_state_(st_main);
+                    invalidate_anchor_ple_prefetch();
+                    sync_pending_prefill_ple_io();
+                    OPTC_CK(cudaStreamSynchronize(st_main));
+                    return true;
                 }
             }
         }
-        if (!snap_ptr) return false;
-        const auto& snap = *snap_ptr;
+
+        // Backward-compatible fallback for v1 (`PHYLKV01`) or `Q4SN0001` via `DiskKvCache::get_streamed`
+        std::vector<uint8_t> payload;
+        if (meta.payload_bytes > 0) payload.resize(static_cast<size_t>(meta.payload_bytes));
+        DiskKvStatus dst = DiskKvStatus::kNotFound;
+        {
+            std::lock_guard<std::mutex> dlk(disk_kv_mu_);
+            if (disk_kv_cache_) {
+                DiskKvEntryMeta smeta;
+                StreamReadOptions sopt;
+                sopt.queue_depth  = 4;
+                sopt.hash_threads = 4;
+                dst = disk_kv_cache_->get_streamed(
+                    fp, phex, kv_m, smeta, sopt,
+                    [&](const uint8_t* chunk, size_t len, uint64_t payload_off, int /*buf_idx*/) -> bool {
+                        if (payload_off + len > payload.size()) payload.resize(static_cast<size_t>(payload_off + len));
+                        if (len > 0) std::memcpy(payload.data() + payload_off, chunk, len);
+                        return true;
+                    });
+                if (dst == DiskKvStatus::kOk && smeta.payload_bytes != payload.size()) {
+                    payload.resize(static_cast<size_t>(smeta.payload_bytes));
+                }
+            }
+        }
+        if (dst != DiskKvStatus::kOk) return false;
+        auto loaded = std::make_shared<PrefixSnapshot>();
+        if (!deserialize_prefix_snapshot_(payload, *loaded) || loaded->token_ids != ids) return false;
+        {
+            std::lock_guard<std::mutex> mlk(prefix_archive_.mu);
+            insert_prefix_snapshot_locked_(hash_prefix(ids), loaded, phex);
+        }
+        return restore_prefix_snapshot_to_gpu_(*loaded);
+    }
+
+    bool restore_prefix_snapshot_to_gpu_(const PrefixSnapshot& snap) {
         // Restoring a host PrefixSnapshot overwrites GPU QSA KV pages & indexer blocks -> invalidate in-place checkpoint!
         // Note: `invalidate_inplace_prefix()` does NOT touch `ck.pinned_slab` or `qsa_snap_pinned_`, so any unrelated
         // background archive reading those slabs concurrently remains 100% race-free!
@@ -8351,6 +9084,30 @@ public:
                 if (snap.qsa_k4v4_host.size() < qsa_KV_defect.size() * def_cnt) return false;
                 for (size_t i = 0; i < qsa_KV_defect.size(); ++i) {
                     OPTC_CK(cudaMemcpyAsync(qsa_KV_defect[i], snap.qsa_k4v4_host.data() + i * def_cnt, def_cnt, cudaMemcpyHostToDevice, st_main));
+                }
+                if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
+                    const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
+                    const size_t ids_elems  = qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages);
+                    if (snap.qsa_k_tail_host.size() == tail_elems && snap.qsa_v_tail_host.size() == tail_elems && snap.qsa_tail_ids_host.size() == ids_elems) {
+                        OPTC_CK(cudaMemcpyAsync(qsa_K_tail_all,        snap.qsa_k_tail_host.data(),   tail_elems * sizeof(__half),  cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_V_tail_all,        snap.qsa_v_tail_host.data(),   tail_elems * sizeof(__half),  cudaMemcpyHostToDevice, st_main));
+                        OPTC_CK(cudaMemcpyAsync(qsa_tail_page_ids_all, snap.qsa_tail_ids_host.data(), ids_elems * sizeof(int32_t), cudaMemcpyHostToDevice, st_main));
+                    } else {
+                        kernels::qsa_k4v4::launch_qsa_k4v4_tail_reset_batched(
+                            qsa_tail_page_ids_all, static_cast<int>(qsa_K_tail.size()), qsa_k4v4_tail_pages,
+                            st_main, kernels::qsa_k4v4::kMaxTailPages);
+                    }
+                }
+            } else if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && !snap.qsa_k4v4_host.empty()) {
+                const bool is_nv = !qsa_KV_nvfp4.empty();
+                const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
+                const size_t q_cnt  = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
+                                    * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
+                const size_t sc_cnt = static_cast<size_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL;
+                if (snap.qsa_k4v4_host.size() < vec.size() * q_cnt || snap.qsa_kv_sc_host.size() < qsa_KV_sc.size() * sc_cnt) return false;
+                for (size_t i = 0; i < vec.size(); ++i) {
+                    OPTC_CK(cudaMemcpyAsync(vec[i], snap.qsa_k4v4_host.data() + i * q_cnt, q_cnt, cudaMemcpyHostToDevice, st_main));
+                    OPTC_CK(cudaMemcpyAsync(qsa_KV_sc[i], snap.qsa_kv_sc_host.data() + i * sc_cnt, sc_cnt * sizeof(float), cudaMemcpyHostToDevice, st_main));
                 }
                 if (qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty()) {
                     const size_t tail_elems = qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim;
@@ -8453,6 +9210,101 @@ public:
         return true;
     }
 
+    // Track D3a-2: O(L) longest-prefix restore from Multi-Branch RadixPrefixPool (exact or shared-system ancestor)
+    // with Track D3a-1 async IOCP/DMA Disk KV restore on exact RAM miss!
+    // Returns restored token count (`== ids.size()` for exact hit, `> 0 && < ids.size()` for partial branch hit, `0` on miss).
+    int try_restore_longest_prefix(const std::vector<int32_t>& ids, bool* out_is_exact = nullptr) {
+        if (out_is_exact) *out_is_exact = false;
+        if (ids.empty()) return 0;
+        wait_pending_commit_on(st_main);
+        const uint64_t key = hash_prefix(ids);
+        std::shared_ptr<const PrefixSnapshot> exact_snap;
+        std::shared_ptr<const PrefixSnapshot> partial_snap;
+        {
+            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
+            if (prefix_archive_.active && prefix_archive_.active_key == key) {
+                prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
+            }
+            const auto res = prefix_radix_pool_.match_longest(std::span<const int32_t>(ids.data(), ids.size()));
+            if (res.deepest_with_payload_node != RadixPrefixPool<std::shared_ptr<PrefixSnapshot>>::kInvalidNode &&
+                res.matched_payload_tokens > 0) {
+                if (const auto* pp = prefix_radix_pool_.get_payload(res.deepest_with_payload_node)) {
+                    if (*pp) {
+                        const auto& sp = *pp;
+                        if (res.matched_payload_tokens == ids.size() && sp->token_ids == ids) {
+                            exact_snap = sp;
+                        } else if (res.matched_payload_tokens < ids.size() &&
+                                   sp->token_ids.size() == res.matched_payload_tokens &&
+                                   std::memcmp(sp->token_ids.data(), ids.data(), res.matched_payload_tokens * sizeof(int32_t)) == 0) {
+                            partial_snap = sp;
+                        }
+                    }
+                }
+            }
+        }
+        if (exact_snap) {
+            if (restore_prefix_snapshot_to_gpu_(*exact_snap)) {
+                if (out_is_exact) *out_is_exact = true;
+                return exact_snap->kv_len;
+            }
+            return 0;
+        }
+        // Exact RAM miss -> try direct async IOCP/DMA Disk KV restore for exact prompt before falling back to partial RAM prefix!
+        if (disk_kv_cache_ != nullptr && try_restore_disk_kv_dma_(ids)) {
+            if (out_is_exact) *out_is_exact = true;
+            return static_cast<int>(ids.size());
+        }
+        if (partial_snap) {
+            if (restore_prefix_snapshot_to_gpu_(*partial_snap)) {
+                if (out_is_exact) *out_is_exact = false;
+                return partial_snap->kv_len;
+            }
+        }
+        return 0;
+    }
+
+    bool try_restore_prefix(const std::vector<int32_t>& ids) {
+        if (ids.empty()) return false;
+        wait_pending_commit_on(st_main);
+        const uint64_t key = hash_prefix(ids);
+        // Wave Z1c (R1) + D3a-2: Grab immutable shared_ptr under lock; wait ONLY if an in-flight archive IS for `key`!
+        std::shared_ptr<const PrefixSnapshot> snap_ptr;
+        {
+            std::unique_lock<std::mutex> lk(prefix_archive_.mu);
+            if (prefix_archive_.active && prefix_archive_.active_key == key) {
+                prefix_archive_.cv_done.wait(lk, [&]() { return !prefix_archive_.active; });
+            }
+            const auto res = prefix_radix_pool_.match_longest(std::span<const int32_t>(ids.data(), ids.size()));
+            if (res.matched_payload_tokens == ids.size() &&
+                res.deepest_with_payload_node != RadixPrefixPool<std::shared_ptr<PrefixSnapshot>>::kInvalidNode) {
+                if (const auto* pp = prefix_radix_pool_.get_payload(res.deepest_with_payload_node)) {
+                    if (*pp && (*pp)->token_ids == ids) {
+                        snap_ptr = *pp;
+                    }
+                }
+            }
+            if (!snap_ptr) {
+                auto it = prefix_cache.find(key);
+                if (it != prefix_cache.end() && it->second && it->second->token_ids == ids) {
+                    auto lru_it = std::find(prefix_cache_lru.begin(), prefix_cache_lru.end(), key);
+                    if (lru_it != prefix_cache_lru.end()) {
+                        prefix_cache_lru.erase(lru_it);
+                        prefix_cache_lru.push_back(key);
+                    }
+                    snap_ptr = it->second;
+                }
+            }
+        }
+        if (snap_ptr) {
+            return restore_prefix_snapshot_to_gpu_(*snap_ptr);
+        }
+        // Wave M6 Lever #5 + Track D3a-1: Direct async IOCP/DMA Disk KV restore (with PHYLKV01 fallback)
+        if (disk_kv_cache_ != nullptr) {
+            return try_restore_disk_kv_dma_(ids);
+        }
+        return false;
+    }
+
     InplacePrefixMatch match_inplace_prefix_primary(const std::vector<int32_t>& ids, bool allow_extension = true) const noexcept {
         if (!inplace_prefix_.valid || cold_kv_enabled || inplace_prefix_.kv_len <= 0 || ids.empty()) {
             return InplacePrefixMatch::NONE;
@@ -8544,7 +9396,7 @@ public:
         const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
         const size_t idx_i8_per  = want_idx ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
         const size_t idx_sc_per  = (want_idx && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
-        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
+        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
         const size_t k4_tail_kv_bytes  = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half)) : 0ULL;
         const size_t k4_tail_ids_bytes = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages) * sizeof(int32_t)) : 0ULL;
 
@@ -8710,7 +9562,7 @@ public:
         const size_t idx_raw_per = (n_qsa > 0) ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
         const size_t idx_i8_per  = (n_qsa > 0) ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
         const size_t idx_sc_per  = (n_qsa > 0 && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
-        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
+        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
         const size_t k4_tail_kv_bytes  = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half)) : 0ULL;
         const size_t k4_tail_ids_bytes = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages) * sizeof(int32_t)) : 0ULL;
 
@@ -8809,7 +9661,7 @@ public:
         const size_t idx_raw_per = want_idx ? (static_cast<size_t>(idx_rows) * s.idx_head_dim * sizeof(float)) : 0ULL;
         const size_t idx_i8_per  = want_idx ? (use_defect_kidx_z2 ? 1024ULL : (static_cast<size_t>(s.idx_head_dim >> 2) * sizeof(int32_t))) : 0ULL;
         const size_t idx_sc_per  = (want_idx && !use_defect_kidx_z2) ? sizeof(float) : 0ULL;
-        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
+        const bool want_k4_tail  = ((k4v4_only_kv || defect_only_kv || nvfp4_only_kv || k6v4_only_kv) && qsa_k4v4_tail_pages > 0 && qsa_K_tail_all != nullptr && qsa_V_tail_all != nullptr && qsa_tail_page_ids_all != nullptr && !qsa_K_tail.empty());
         const size_t k4_tail_kv_bytes  = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(qsa_k4v4_tail_pages) * s.qsa_kv_heads * 512ULL * s.qsa_head_dim * sizeof(__half)) : 0ULL;
         const size_t k4_tail_ids_bytes = want_k4_tail ? (qsa_K_tail.size() * static_cast<size_t>(kernels::qsa_k4v4::kMaxTailPages) * sizeof(int32_t)) : 0ULL;
 
@@ -10699,6 +11551,28 @@ public:
                                 tail1.K_tail, tail1.V_tail, tail1.tail_page_ids, qsa_KV_defect[qi1],
                                 qsa_defect_kv_descs[qi1], d_page_table, dPosIds, T, s.qsa_kv_heads, tail1.tail_pages, 1);
                     }
+                } else if (!qsa_KV_nvfp4.empty() && qsa_KV_nvfp4[qi1] != nullptr) {
+                    kernels::qsa_nvfp4::qsa_nvfp4_flush_tail_page_if_needed_kernel<256, __half>
+                        <<<dim3(kernels::qsa_nvfp4::kBlocksPerPage / 2, s.qsa_kv_heads), 256, 0, st_main>>>(
+                            tail1.K_tail, tail1.V_tail, tail1.tail_page_ids, qsa_KV_nvfp4[qi1], qsa_KV_sc[qi1],
+                            d_page_table, dPosIds, T, s.qsa_kv_heads, tail1.tail_pages, 0);
+                    if (T > 1) {
+                        kernels::qsa_nvfp4::qsa_nvfp4_flush_tail_page_if_needed_kernel<256, __half>
+                            <<<dim3(kernels::qsa_nvfp4::kBlocksPerPage / 2, s.qsa_kv_heads), 256, 0, st_main>>>(
+                                tail1.K_tail, tail1.V_tail, tail1.tail_page_ids, qsa_KV_nvfp4[qi1], qsa_KV_sc[qi1],
+                                d_page_table, dPosIds, T, s.qsa_kv_heads, tail1.tail_pages, 1);
+                    }
+                } else if (!qsa_KV_k6v4.empty() && qsa_KV_k6v4[qi1] != nullptr) {
+                    kernels::qsa_k6v4::qsa_k6v4_flush_tail_page_if_needed_kernel<256, __half>
+                        <<<dim3(kernels::qsa_k6v4::kBlocksPerPage / 2, s.qsa_kv_heads), 256, 0, st_main>>>(
+                            tail1.K_tail, tail1.V_tail, tail1.tail_page_ids, qsa_KV_k6v4[qi1], qsa_KV_sc[qi1],
+                            d_page_table, dPosIds, T, s.qsa_kv_heads, tail1.tail_pages, 0);
+                    if (T > 1) {
+                        kernels::qsa_k6v4::qsa_k6v4_flush_tail_page_if_needed_kernel<256, __half>
+                            <<<dim3(kernels::qsa_k6v4::kBlocksPerPage / 2, s.qsa_kv_heads), 256, 0, st_main>>>(
+                                tail1.K_tail, tail1.V_tail, tail1.tail_page_ids, qsa_KV_k6v4[qi1], qsa_KV_sc[qi1],
+                                d_page_table, dPosIds, T, s.qsa_kv_heads, tail1.tail_pages, 1);
+                    }
                 } else if (!qsa_KV_k4v4.empty() && qsa_KV_k4v4[qi1] != nullptr) {
                     kernels::qsa_k4v4::qsa_k4v4_flush_tail_page_if_needed_kernel<256, __half>
                         <<<dim3(kernels::qsa_k4v4::kBlocksPerPage / 2, s.qsa_kv_heads), 256, 0, st_main>>>(
@@ -10717,6 +11591,10 @@ public:
             uint8_t*             k4_dst   = (qi1 < static_cast<int>(qsa_KV_k4v4.size())) ? qsa_KV_k4v4[qi1] : nullptr;
             const uint32_t*      def_src  = (qi0 < static_cast<int>(qsa_KV_defect.size())) ? qsa_KV_defect[qi0] : nullptr;
             uint32_t*            def_dst  = (qi1 < static_cast<int>(qsa_KV_defect.size())) ? qsa_KV_defect[qi1] : nullptr;
+            const uint32_t*      nv_src   = (qi0 < static_cast<int>(qsa_KV_nvfp4.size()))  ? qsa_KV_nvfp4[qi0]  : nullptr;
+            uint32_t*            nv_dst   = (qi1 < static_cast<int>(qsa_KV_nvfp4.size()))  ? qsa_KV_nvfp4[qi1]  : nullptr;
+            const uint32_t*      k6_src   = (qi0 < static_cast<int>(qsa_KV_k6v4.size()))   ? qsa_KV_k6v4[qi0]   : nullptr;
+            uint32_t*            k6_dst   = (qi1 < static_cast<int>(qsa_KV_k6v4.size()))   ? qsa_KV_k6v4[qi1]   : nullptr;
             const float*         sc_src   = (qi0 < static_cast<int>(qsa_KV_sc.size())) ? qsa_KV_sc[qi0] : nullptr;
             float*               sc_dst   = (qi1 < static_cast<int>(qsa_KV_sc.size())) ? qsa_KV_sc[qi1] : nullptr;
             const __half*        kt_src   = (qsa_k4v4_tail_pages > 0 && qi0 < static_cast<int>(qsa_K_tail.size())) ? qsa_K_tail[qi0] : nullptr;
@@ -10739,7 +11617,7 @@ public:
                 sc_src, sc_dst, kt_src, kt_dst, vt_src, vt_dst, tp_dst,
                 kr_src, kr_dst, d_page_table, dPosIds, only_easy_mask,
                 T, s.qsa_kv_heads, s.qsa_head_dim, qsa_k4v4_tail_pages, s.idx_head_dim, idx_raw_ring_mask,
-                def_cb_src, def_cb_dst);
+                def_cb_src, def_cb_dst, nv_src, nv_dst, k6_src, k6_dst);
 
             if (layers[li].qsa_idx_qk != nullptr && kr_dst != nullptr) {
                 if (use_defect_kidx_z2) {
@@ -10896,6 +11774,9 @@ public:
         uint8_t* hot_kv = nullptr;
         float*   hot_sc = nullptr;
         cold_kv_layer_hot_ptrs(tqi, hot_kv, hot_sc);
+        if (cold_kv->tier3_enabled()) {
+            stage_cold_kv_tier3_block_ids_(*cold_kv, tqi, dSparseBlocks, T * B_budget, stream);
+        }
         auto desc = cold_kv->make_ds_v2_desc(tqi, hot_kv, hot_sc);
         desc.d_prev_hot_slots = nullptr; // L-3 never overwrites Layer-L persistent d_prev_hot_slots!
         kernels::deepselect::launch_deepselect_v2_prefetch_plan(
@@ -10956,6 +11837,9 @@ public:
         uint8_t* hot_kv = nullptr;
         float*   hot_sc = nullptr;
         cold_kv_layer_hot_ptrs(qi, hot_kv, hot_sc);
+        if (cold_kv->tier3_enabled()) {
+            stage_cold_kv_tier3_dense_pos_(*cold_kv, qi, pos_override ? pos_override : dPosIds, T, B_budget, stream);
+        }
         auto desc = cold_kv->make_ds_v2_desc(qi, hot_kv, hot_sc);
         desc.d_prev_hot_slots = nullptr; // Never clobber persistent sparse slots when valid_k == 0!
         kernels::deepselect::launch_deepselect_v2_prefetch_plan(
@@ -11667,7 +12551,7 @@ public:
                 // for future decode steps, but skip redundant scoring/topk and run FlashAttention-2 TC directly!
                 const bool dense_causal_prefill = ((use_tc_prefill || short_pf_y1) && T >= 32 && (cur_pos + T) <= eff_idx_budget);
                 const bool mixed_causal_prefill = (use_w2_prefill && use_tc_prefill && !canonical_prefix_invariant
-                                                   && !use_cold_kv && (!qsa_KV_k8v8.empty() || !qsa_KV_k4v4.empty() || !qsa_KV_defect.empty())
+                                                   && !use_cold_kv && (!qsa_KV_k8v8.empty() || !qsa_KV_k4v4.empty() || !qsa_KV_defect.empty() || !qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty())
                                                    && T >= 32 && cur_pos < eff_idx_budget && (cur_pos + T) > eff_idx_budget);
                 const int t_idx_start = mixed_causal_prefill ? (eff_idx_budget - cur_pos) : 0;
                 int qsa_shared_idx_group = 1;
@@ -11769,7 +12653,7 @@ public:
                             qsa_idx_K_raw[qi], lw.qsa_idx_kn, dPosIds, qsa_idx_K_i8[qi], qsa_idx_K_sc[qi], T, s.rope_theta, 1e-6f, idx_raw_ring_mask);
                     }
                     if (!dense_causal_prefill) {
-                        const bool need_sorted_topk = (T >= 32) && ((qsa_KV_k8v8.empty() && qsa_KV_k4v4.empty() && qsa_KV_defect.empty()) || canonical_prefix_invariant);
+                        const bool need_sorted_topk = (T >= 32) && ((qsa_KV_k8v8.empty() && qsa_KV_k4v4.empty() && qsa_KV_defect.empty() && qsa_KV_nvfp4.empty() && qsa_KV_k6v4.empty()) || canonical_prefix_invariant);
                         const bool run_lsa = use_lsa_indexer && !qsa_lsa_cent_i8.empty()
                                           && (lsa_n_clusters >= lsa_min_clusters) && !canonical_prefix_invariant;
                         const size_t qi8_stride = static_cast<size_t>(s.idx_n_heads) * (s.idx_head_dim >> 2);
@@ -12016,6 +12900,8 @@ public:
                 uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
                 uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+                uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+                uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                 const bool d3b_pf_joined = use_cold_kv_v2 && (qi >= 0 && qi < kMaxQsaIdxIfHandles && pf_launched[qi]);
                 if (use_cold_kv_v2) {
@@ -12034,6 +12920,9 @@ public:
                     const int C_kv = s.qsa_kv_heads * s.qsa_head_dim;
                     for (int t0 = 0; t0 < T; t0 += max_scat_T) {
                         const int tc = std::min(max_scat_T, T - t0);
+                        if (cold_kv->tier3_enabled()) {
+                            stage_cold_kv_tier3_pos_blocks_(*cold_kv, qi, dPosIds + t0, tc, st_main);
+                        }
                         cold_kv->prepare_scatter_slots_v2_gpu(qi, dPosIds + t0, nullptr, nullptr, tc, hot_kv, hot_sc, st_main);
                         const int32_t* s_phys = cold_kv->d_scatter_phys_blk;
                         if (def_ptr != nullptr) {
@@ -12076,6 +12965,18 @@ public:
                             dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
                             def_ptr, qsa_defect_kv_descs[qi], d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
                             1e-6f, st_main, nullptr);
+                    } else if (nv_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                            nv_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                            s.rope_theta, 1e-6f, st_main, nullptr);
+                    } else if (k6_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        kernels::qsa_k6v4::launch_qsa_k6v4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                            dTmp, dTmp2, dQ, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                            k6_ptr, sc_ptr, d_page_table, dPosIds, T, s.qsa_q_heads, s.qsa_kv_heads,
+                            s.rope_theta, 1e-6f, st_main, nullptr);
                     } else if (k4_ptr != nullptr) {
                         if (qsa_k4v4_tail_pages > 0) {
                             const auto tail_v = qsa_k4v4_tail_view(qi);
@@ -12154,6 +13055,9 @@ public:
                         if (sp_sub != nullptr) {
                             kernels::qwen4_d3b::qwen4_d3b_compute_row_lens_kernel<<<1, 64, 0, st_main>>>(
                                 dPosIds + t0, d_pf_row_lens_, d_pf_valid_k_, tc, max_idx_blocks, B_budget, /*stride_s=*/1, nullptr);
+                            if (cold_kv->tier3_enabled()) {
+                                stage_cold_kv_tier3_block_ids_(*cold_kv, qi, sp_sub, tc * B_budget, st_main);
+                            }
                             kernels::deepselect::launch_deepselect_v2_prefetch_plan(
                                 desc, sp_sub, d_pf_valid_k_, nullptr, cold_kv->d_sparse_hot_slots,
                                 tc, B_budget, st_main, nullptr, /*stride_s_override=*/1, nullptr, 0, nullptr, /*run_update_price=*/false);
@@ -12373,6 +13277,136 @@ public:
                                     dQ, def_ptr, def_desc, tail_ro, d_page_table, dPosIds,
                                     sparse_ptr, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
                                     kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                            }
+                        }
+                    } else if (nv_ptr != nullptr) {
+                        const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                        if (T >= 32) {
+                            if (mixed_causal_prefill) {
+                                const int t_split = t_idx_start;
+                                const int t_rem   = T - t_split;
+                                const int32_t* sp_rem = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t_split) * B_budget) : nullptr;
+                                const int eff_ig_rem = ((t_split & 1) == 0) ? qsa_shared_idx_group : 1;
+                                if (qsa_rot) {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_prefill_tc<256, __half, true>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_sparse_prefill_tc<256, __half, true>(
+                                        dQ + static_cast<size_t>(t_split) * C_q, nv_ptr, sc_ptr, tail_ro,
+                                        d_page_table, dPosIds + t_split, sp_rem, B_budget,
+                                        dTmp + static_cast<size_t>(t_split) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t_split) * C_q, t_rem, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, eff_ig_rem);
+                                } else {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_prefill_tc<256, __half, false>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_sparse_prefill_tc<256, __half, false>(
+                                        dQ + static_cast<size_t>(t_split) * C_q, nv_ptr, sc_ptr, tail_ro,
+                                        d_page_table, dPosIds + t_split, sp_rem, B_budget,
+                                        dTmp + static_cast<size_t>(t_split) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t_split) * C_q, t_rem, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, eff_ig_rem);
+                                }
+                            } else if (dense_causal_prefill || sparse_ptr == nullptr) {
+                                if (qsa_rot) {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_prefill_tc<256, __half, true>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                } else {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_prefill_tc<256, __half, false>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                }
+                            } else {
+                                if (qsa_rot) {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_sparse_prefill_tc<256, __half, true>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        sparse_ptr, B_budget, dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, qsa_shared_idx_group);
+                                } else {
+                                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_sparse_prefill_tc<256, __half, false>(
+                                        dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        sparse_ptr, B_budget, dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, qsa_shared_idx_group);
+                                }
+                            }
+                        } else {
+                            if (qsa_rot) {
+                                kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode<256, __half, true>(
+                                    dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                    sparse_ptr, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                    kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                            } else {
+                                kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode<256, __half, false>(
+                                    dQ, nv_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                    sparse_ptr, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                    kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                            }
+                        }
+                    } else if (k6_ptr != nullptr) {
+                        const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                        if (T >= 32) {
+                            if (mixed_causal_prefill) {
+                                const int t_split = t_idx_start;
+                                const int t_rem   = T - t_split;
+                                const int32_t* sp_rem = sparse_ptr ? (sparse_ptr + static_cast<size_t>(t_split) * B_budget) : nullptr;
+                                const int eff_ig_rem = ((t_split & 1) == 0) ? qsa_shared_idx_group : 1;
+                                if (qsa_rot) {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_prefill_tc<256, __half, true>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_sparse_prefill_tc<256, __half, true>(
+                                        dQ + static_cast<size_t>(t_split) * C_q, k6_ptr, sc_ptr, tail_ro,
+                                        d_page_table, dPosIds + t_split, sp_rem, B_budget,
+                                        dTmp + static_cast<size_t>(t_split) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t_split) * C_q, t_rem, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, eff_ig_rem);
+                                } else {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_prefill_tc<256, __half, false>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, t_split, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_sparse_prefill_tc<256, __half, false>(
+                                        dQ + static_cast<size_t>(t_split) * C_q, k6_ptr, sc_ptr, tail_ro,
+                                        d_page_table, dPosIds + t_split, sp_rem, B_budget,
+                                        dTmp + static_cast<size_t>(t_split) * (2 * C_q) + C_q, 2 * C_q,
+                                        dAttnRot + static_cast<size_t>(t_split) * C_q, t_rem, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, eff_ig_rem);
+                                }
+                            } else if (dense_causal_prefill || sparse_ptr == nullptr) {
+                                if (qsa_rot) {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_prefill_tc<256, __half, true>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                } else {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_prefill_tc<256, __half, false>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads, st_main);
+                                }
+                            } else {
+                                if (qsa_rot) {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_sparse_prefill_tc<256, __half, true>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        sparse_ptr, B_budget, dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, qsa_shared_idx_group);
+                                } else {
+                                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_sparse_prefill_tc<256, __half, false>(
+                                        dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                        sparse_ptr, B_budget, dTmp + C_q, 2 * C_q, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                        st_main, qsa_shared_idx_group);
+                                }
+                            }
+                        } else {
+                            if (qsa_rot) {
+                                kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode<256, __half, true>(
+                                    dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                    sparse_ptr, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                    kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
+                            } else {
+                                kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode<256, __half, false>(
+                                    dQ, k6_ptr, sc_ptr, tail_ro, d_page_table, dPosIds,
+                                    sparse_ptr, B_budget, dTmp + C_q, dPm, dPl, dPo, dAttnRot, T, s.qsa_q_heads, s.qsa_kv_heads,
+                                    kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
                             }
                         }
                     } else if (k4_ptr != nullptr) {
@@ -13246,6 +14280,8 @@ public:
                 uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
                 uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+                uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+                uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                 for (int b = 0; b < B_br; ++b) {
                     const size_t t_off = static_cast<size_t>(b * L_br);
@@ -13269,6 +14305,18 @@ public:
                             qg_b, kv_b, dQ_b, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
                             def_ptr, qsa_defect_kv_descs[qi], d_page_table, pos_b, L_br, s.qsa_q_heads, s.qsa_kv_heads,
                             1e-6f, st_main, nullptr);
+                    } else if (nv_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                            qg_b, kv_b, dQ_b, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                            nv_ptr, sc_ptr, d_page_table, pos_b, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                            s.rope_theta, 1e-6f, st_main, nullptr);
+                    } else if (k6_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        kernels::qsa_k6v4::launch_qsa_k6v4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                            qg_b, kv_b, dQ_b, lw.qsa_q_norm, lw.qsa_k_norm, tail_v,
+                            k6_ptr, sc_ptr, d_page_table, pos_b, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                            s.rope_theta, 1e-6f, st_main, nullptr);
                     } else if (k4_ptr != nullptr) {
                         if (qsa_k4v4_tail_pages > 0) {
                             const auto tail_v = qsa_k4v4_tail_view(qi);
@@ -13335,6 +14383,36 @@ public:
                                 sp_b, B_budget, qg_b + C_q, dPm, dPl, dPo,
                                 dAttnRot + t_off * C_q, L_br, s.qsa_q_heads, s.qsa_kv_heads,
                                 kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                        }
+                    } else if (nv_ptr != nullptr) {
+                        const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                        if (qsa_rot) {
+                            kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode<256, __half, true>(
+                                dQ_b, nv_ptr, sc_ptr, tail_ro, d_page_table, pos_b,
+                                sp_b, B_budget, qg_b + C_q, dPm, dPl, dPo,
+                                dAttnRot + t_off * C_q, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                        } else {
+                            kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode<256, __half, false>(
+                                dQ_b, nv_ptr, sc_ptr, tail_ro, d_page_table, pos_b,
+                                sp_b, B_budget, qg_b + C_q, dPm, dPl, dPo,
+                                dAttnRot + t_off * C_q, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                        }
+                    } else if (k6_ptr != nullptr) {
+                        const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                        if (qsa_rot) {
+                            kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode<256, __half, true>(
+                                dQ_b, k6_ptr, sc_ptr, tail_ro, d_page_table, pos_b,
+                                sp_b, B_budget, qg_b + C_q, dPm, dPl, dPo,
+                                dAttnRot + t_off * C_q, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
+                        } else {
+                            kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode<256, __half, false>(
+                                dQ_b, k6_ptr, sc_ptr, tail_ro, d_page_table, pos_b,
+                                sp_b, B_budget, qg_b + C_q, dPm, dPl, dPo,
+                                dAttnRot + t_off * C_q, L_br, s.qsa_q_heads, s.qsa_kv_heads,
+                                kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
                         }
                     } else if (k4_ptr != nullptr) {
                         if (qsa_k4v4_tail_pages > 0) {
@@ -15012,6 +16090,8 @@ public:
                     uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                     uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
                     uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+                    uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+                    uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
                     float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
                     const int32_t* scatter_phys_ptr = nullptr;
                     if (use_cold_kv && k8_ptr != nullptr) {
@@ -15033,6 +16113,30 @@ public:
                             kernels::qsa_defect::qsa_kv_only_norm_rope_scatter_defect_kernel<256, 64><<<dim3((n_commit + 3) / 4, s.qsa_kv_heads), 128, 0, st_main>>>(
                                 kv_win, lw.qsa_k_norm, def_ptr, qsa_defect_kv_descs[qi], d_page_table, dPosIds,
                                 n_commit, s.qsa_kv_heads, 1e-6f);
+                        }
+                    } else if (nv_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        if (qsa_k4v4_tail_pages > 0) {
+                            kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                                nullptr, kv_win, nullptr, nullptr, lw.qsa_k_norm, tail_v,
+                                nv_ptr, sc_ptr, d_page_table, dPosIds, n_commit, /*Hq=*/0, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        } else {
+                            kernels::qsa_nvfp4::qsa_kv_only_norm_rope_scatter_nvfp4_kernel<256, 64><<<dim3((n_commit + 3) / 4, s.qsa_kv_heads), 128, 0, st_main>>>(
+                                kv_win, lw.qsa_k_norm, nv_ptr, sc_ptr, d_page_table, dPosIds,
+                                n_commit, s.qsa_kv_heads, s.rope_theta, 1e-6f);
+                        }
+                    } else if (k6_ptr != nullptr) {
+                        const auto tail_v = qsa_k4v4_tail_view(qi);
+                        if (qsa_k4v4_tail_pages > 0) {
+                            kernels::qsa_k6v4::launch_qsa_k6v4_tail_fused_norm_rope_write_kv<256, 64, __half>(
+                                nullptr, kv_win, nullptr, nullptr, lw.qsa_k_norm, tail_v,
+                                k6_ptr, sc_ptr, d_page_table, dPosIds, n_commit, /*Hq=*/0, s.qsa_kv_heads,
+                                s.rope_theta, 1e-6f, st_main, nullptr);
+                        } else {
+                            kernels::qsa_k6v4::qsa_kv_only_norm_rope_scatter_k6v4_kernel<256, 64><<<dim3((n_commit + 3) / 4, s.qsa_kv_heads), 128, 0, st_main>>>(
+                                kv_win, lw.qsa_k_norm, k6_ptr, sc_ptr, d_page_table, dPosIds,
+                                n_commit, s.qsa_kv_heads, s.rope_theta, 1e-6f);
                         }
                     } else if (k4_ptr != nullptr) {
                         if (qsa_k4v4_tail_pages > 0) {
@@ -15399,6 +16503,8 @@ public:
                 }
 
                 uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+                uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+                uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
                 uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
                 uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
                 float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
@@ -15426,6 +16532,50 @@ public:
                             dTmp + C_q, dPm, dPl, dPo, dAttnRot,
                             T, s.qsa_q_heads, s.qsa_kv_heads,
                             kernels::qsa_defect::kDefectFlashSplits, st_main, 2 * C_q);
+                    }
+                } else if (nv_ptr != nullptr && sc_ptr != nullptr) {
+                    if (canonical_prefix_invariant) {
+                        throw std::runtime_error("OptcEngine::enqueue_tree_verify_body: canonical_prefix_invariant is unsupported with NVFP4 KV tree verify");
+                    }
+                    const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                    if (qsa_rot) {
+                        kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode_tree<256, __half, true>(
+                            dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                            nv_ptr, sc_ptr, tail_ro, d_page_table,
+                            dTreeCommittedPos, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                            dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                            T, s.qsa_q_heads, s.qsa_kv_heads,
+                            kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                    } else {
+                        kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_decode_tree<256, __half, false>(
+                            dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                            nv_ptr, sc_ptr, tail_ro, d_page_table,
+                            dTreeCommittedPos, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                            dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                            T, s.qsa_q_heads, s.qsa_kv_heads,
+                            kernels::qsa_nvfp4::kNvfp4FlashSplits, st_main, 2 * C_q);
+                    }
+                } else if (k6_ptr != nullptr && sc_ptr != nullptr) {
+                    if (canonical_prefix_invariant) {
+                        throw std::runtime_error("OptcEngine::enqueue_tree_verify_body: canonical_prefix_invariant is unsupported with K6V4 KV tree verify");
+                    }
+                    const kernels::qsa_k4v4::RollingTailConstView<__half> tail_ro(qsa_k4v4_tail_view(qi));
+                    if (qsa_rot) {
+                        kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode_tree<256, __half, true>(
+                            dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                            k6_ptr, sc_ptr, tail_ro, d_page_table,
+                            dTreeCommittedPos, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                            dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                            T, s.qsa_q_heads, s.qsa_kv_heads,
+                            kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
+                    } else {
+                        kernels::qsa_k6v4::launch_qsa_k6v4_tail_decode_tree<256, __half, false>(
+                            dQsaBuf, dQsaTreeK[qi], dQsaTreeV[qi],
+                            k6_ptr, sc_ptr, tail_ro, d_page_table,
+                            dTreeCommittedPos, dTreeBasePos, dTreeAncestorMask, sparse_ptr, B_budget,
+                            dTmp + C_q, dPm, dPl, dPo, dAttnRot,
+                            T, s.qsa_q_heads, s.qsa_kv_heads,
+                            kernels::qsa_k6v4::kK6V4FlashSplits, st_main, 2 * C_q);
                     }
                 } else if (k4_ptr != nullptr && sc_ptr != nullptr) {
                     if (canonical_prefix_invariant) {
@@ -16187,12 +17337,14 @@ public:
             if (li < 0) continue;
             const auto& lw = layers[li];
             uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+            uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+            uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
             uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
             uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
             float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
-            if (def_ptr != nullptr || (k4_ptr != nullptr && sc_ptr != nullptr)) {
+            if (def_ptr != nullptr || ((nv_ptr != nullptr || k6_ptr != nullptr || k4_ptr != nullptr) && sc_ptr != nullptr)) {
                 if (s.qsa_head_dim != 256) {
-                    throw std::runtime_error("OptcEngine::commit_spec_state_tree: K4V4/DEFECT tree commit requires qsa_head_dim == 256");
+                    throw std::runtime_error("OptcEngine::commit_spec_state_tree: K4V4/DEFECT/NVFP4/K6V4 tree commit requires qsa_head_dim == 256");
                 }
                 __nv_bfloat16* k_stage = dTmp2;
                 __nv_bfloat16* v_stage = dTmp2 + static_cast<size_t>(n_commit) * C_kv;
@@ -16201,6 +17353,14 @@ public:
                 if (def_ptr != nullptr) {
                     kernels::qsa_defect::launch_qsa_defect_tail_write_kv<256, 64, __half, __nv_bfloat16>(
                         k_stage, v_stage, qsa_k4v4_tail_view(qi), def_ptr, qsa_defect_kv_descs[qi],
+                        d_page_table, dTreeCommitPos, n_commit, s.qsa_kv_heads, cst);
+                } else if (nv_ptr != nullptr) {
+                    kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_write_kv<256, __half, __nv_bfloat16>(
+                        k_stage, v_stage, qsa_k4v4_tail_view(qi), nv_ptr, sc_ptr,
+                        d_page_table, dTreeCommitPos, n_commit, s.qsa_kv_heads, cst);
+                } else if (k6_ptr != nullptr) {
+                    kernels::qsa_k6v4::launch_qsa_k6v4_tail_write_kv<256, __half, __nv_bfloat16>(
+                        k_stage, v_stage, qsa_k4v4_tail_view(qi), k6_ptr, sc_ptr,
                         d_page_table, dTreeCommitPos, n_commit, s.qsa_kv_heads, cst);
                 } else {
                     kernels::qsa_k4v4::launch_qsa_k4v4_tail_write_kv<256, __half, __nv_bfloat16>(
@@ -18789,12 +19949,22 @@ public:
             if (li < 0) continue;
             const auto& lw = layers[li];
             uint32_t* def_ptr = (!qsa_KV_defect.empty()) ? qsa_KV_defect[qi] : nullptr;
+            uint32_t* nv_ptr  = (!qsa_KV_nvfp4.empty())  ? qsa_KV_nvfp4[qi]  : nullptr;
+            uint32_t* k6_ptr  = (!qsa_KV_k6v4.empty())   ? qsa_KV_k6v4[qi]   : nullptr;
             uint8_t*  k4_ptr  = (!qsa_KV_k4v4.empty())   ? qsa_KV_k4v4[qi]   : nullptr;
             uint8_t*  k8_ptr  = (!qsa_KV_k8v8.empty())   ? qsa_KV_k8v8[qi]   : nullptr;
             float*    sc_ptr  = (!qsa_KV_sc.empty())     ? qsa_KV_sc[qi]     : nullptr;
             if (def_ptr != nullptr) {
                 kernels::qsa_defect::launch_qsa_defect_tail_write_kv<256, 64, __half, __nv_bfloat16>(
                     dQsaTreeK[qi], dQsaTreeV[qi], qsa_k4v4_tail_view(qi), def_ptr, qsa_defect_kv_descs[qi],
+                    d_page_table, dTreeCommitPos, n_accept, s.qsa_kv_heads, st_main);
+            } else if (nv_ptr != nullptr && sc_ptr != nullptr) {
+                kernels::qsa_nvfp4::launch_qsa_nvfp4_tail_write_kv<256, __half, __nv_bfloat16>(
+                    dQsaTreeK[qi], dQsaTreeV[qi], qsa_k4v4_tail_view(qi), nv_ptr, sc_ptr,
+                    d_page_table, dTreeCommitPos, n_accept, s.qsa_kv_heads, st_main);
+            } else if (k6_ptr != nullptr && sc_ptr != nullptr) {
+                kernels::qsa_k6v4::launch_qsa_k6v4_tail_write_kv<256, __half, __nv_bfloat16>(
+                    dQsaTreeK[qi], dQsaTreeV[qi], qsa_k4v4_tail_view(qi), k6_ptr, sc_ptr,
                     d_page_table, dTreeCommitPos, n_accept, s.qsa_kv_heads, st_main);
             } else if (k4_ptr != nullptr && sc_ptr != nullptr) {
                 kernels::qsa_k4v4::launch_qsa_k4v4_tail_write_kv<256, __half, __nv_bfloat16>(
@@ -20055,9 +21225,13 @@ public:
         constexpr int kMaxS = q4_batch::kQwen4BatchMaxSlots;
 
         auto store = std::make_unique<ColdKvStore>();
-        store->init_v2(
-            n_qsa, codec_spec, total_logical_blks, hot_blks,
-            /*max_bs=*/kMaxS, /*max_topk=*/B_bud, /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride);
+        const ColdKvTier3Config t3_cfg = build_cold_kv_tier3_config_(
+            n_qsa, s.qsa_kv_heads, blk_bytes, total_logical_blks, hot_blks);
+        if (!store->init_v2(
+                n_qsa, codec_spec, total_logical_blks, hot_blks,
+                /*max_bs=*/kMaxS, /*max_topk=*/B_bud, /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride, t3_cfg)) {
+            throw std::runtime_error("ColdKvStore::init_v2 (batch Tier-3) failed");
+        }
 
         const size_t q_prev_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(kMaxS)
                                   * static_cast<size_t>(std::max(1, s.idx_n_heads))
@@ -21203,6 +22377,9 @@ public:
                         batch_pf_launched[static_cast<size_t>(active_io_qi)] = false;
                         active_io_qi = -1;
                     }
+                    if (batch_cold_kv_->tier3_enabled()) {
+                        stage_cold_kv_tier3_block_ids_(*batch_cold_kv_, qi, d_batch_pf_global_blks_, T * B_budget, st_main);
+                    }
                     batch_cold_kv_->prefetch_plan_v2_gpu(
                         qi, d_batch_pf_global_blks_, d_batch_pf_valid_k_, nullptr, nullptr,
                         T, B_budget, cold_desc.d_hot_kv, cold_desc.d_hot_sc, st_main,
@@ -21506,6 +22683,9 @@ public:
                         d_batch_meta_->row_to_slot, d_batch_meta_->row_pos,
                         d_batch_pf_global_blks_, d_batch_pf_valid_k_,
                         T, B_budget, tcold.max_blocks, s.idx_budget, st_main);
+                    if (batch_cold_kv_->tier3_enabled()) {
+                        stage_cold_kv_tier3_block_ids_(*batch_cold_kv_, tqi, d_batch_pf_global_blks_, T * B_budget, st_main);
+                    }
                     batch_cold_kv_->prefetch_plan_v2_gpu(
                         tqi, d_batch_pf_global_blks_, d_batch_pf_valid_k_, nullptr, nullptr,
                         T, B_budget, tcold.d_hot_kv, tcold.d_hot_sc, st_main,
@@ -21805,6 +22985,9 @@ public:
         }
         init_batch_engine_scratch();
         ensure_batch_cold_kv(kv_desc);
+        if (batch_cold_kv_ && batch_cold_kv_->tier3_enabled()) {
+            return nullptr;
+        }
         if (batch_graph_kv_pool_base_ != kv_desc.pool_base ||
             batch_graph_block_tables_ != kv_desc.d_block_tables ||
             batch_graph_max_slots_    != kv_desc.max_slots ||
@@ -22021,7 +23204,8 @@ public:
         }
         const bool pen_will_overflow = (n_pen_entries > static_cast<size_t>(q4_batch::kQwen4BatchGraphPenEntriesCap));
         const bool has_fsm_mask = (d_fsm_masks != nullptr && d_fsm_active != nullptr);
-        const bool use_graph = (bucket_idx >= 0) && (n_raw_stash == 0) && !pen_will_overflow && !has_fsm_mask && !canonical_prefix_invariant
+        const bool tier3_active = (batch_cold_kv_ != nullptr && batch_cold_kv_->tier3_enabled());
+        const bool use_graph = (bucket_idx >= 0) && (n_raw_stash == 0) && !pen_will_overflow && !has_fsm_mask && !tier3_active && !canonical_prefix_invariant
                             && !optc_env_bool("OPTC_QWEN4_BATCH_NO_GRAPH", false);
         if (use_graph) {
             // Capture BEFORE uploading real step inputs so dummy capture never clobbers real metadata/tokens!
