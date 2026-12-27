@@ -1324,38 +1324,56 @@ public:
             throw std::runtime_error("DenseHybridRunner supports SWA and GLOBAL_NOPE layers only");
         }
 
-        // Choose Global NoPE KV storage mode (env OPTC_MUSE_KV_MODE=nvfp4|k4v4|k8v8|bf16 overrides CLI defaults)
+        // Choose Global NoPE KV storage mode (env OPTC_MUSE_KV_MODE=nvfp4|k4v4|k8v8|bf16 overrides CLI defaults; fail-closed)
+        RequestedKvMode chosen_kv = RequestedKvMode::Auto;
         const char* env_kv_raw = std::getenv("OPTC_MUSE_KV_MODE");
-        std::string env_kv;
         if (env_kv_raw && *env_kv_raw) {
-            for (const char* p = env_kv_raw; *p; ++p) {
-                char c = *p;
-                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                env_kv.push_back(c);
+            RequestedKvMode env_mode = RequestedKvMode::Auto;
+            if (!parse_kv_mode(env_kv_raw, env_mode)) {
+                throw std::invalid_argument(
+                    std::string("[DENSE-HYBRID] Invalid OPTC_MUSE_KV_MODE '") + env_kv_raw +
+                    "' (expected auto|bf16|k8v8|nvfp4|k4v4)");
             }
+            std::string env_kv_err;
+            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, env_mode, env_kv_err)) {
+                throw std::invalid_argument("[DENSE-HYBRID] " + env_kv_err);
+            }
+            chosen_kv = env_mode;
         }
-        if (env_kv == "nvfp4" || env_kv == "nvfp4-g16" || env_kv == "nvfp4_g16") {
-            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
-        } else if (env_kv == "k4v4") {
-            kv_mode_ = dense_launch::DENSE_KV_K4V4;
-        } else if (env_kv == "k8v8") {
-            kv_mode_ = dense_launch::DENSE_KV_K8V8;
-        } else if (env_kv == "bf16") {
-            kv_mode_ = dense_launch::DENSE_KV_BF16;
-        } else if (cfg_.nvfp4_kv) {
-            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
-        } else if (cfg_.defect_kv) {
-            fprintf(stderr, "[DENSE-HYBRID] Warning: --kv-mode defect is QSA-only; using NVFP4-g16 KV on Muse.\n");
-            kv_mode_ = dense_launch::DENSE_KV_NVFP4;
-        } else if (cfg_.k4v4_only_kv) {
-            kv_mode_ = dense_launch::DENSE_KV_K4V4;
-        } else if (cfg_.k8v8_only_kv) {
-            kv_mode_ = dense_launch::DENSE_KV_K8V8;
-        } else if (!cfg_.k8v8_only_explicit_off && shape_.n_layers >= 32) {
-            // Default K8V8 for full-scale 30B (1M ctx fits easily on 31.84 GiB RTX 5090!)
-            kv_mode_ = dense_launch::DENSE_KV_K8V8;
-        } else {
-            kv_mode_ = dense_launch::DENSE_KV_BF16;
+        if (chosen_kv == RequestedKvMode::Auto) {
+            const RequestedKvMode req_kv = effective_requested_kv_mode(cfg_);
+            std::string kv_err;
+            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, req_kv, kv_err)) {
+                throw std::invalid_argument("[DENSE-HYBRID] " + kv_err);
+            }
+            chosen_kv = req_kv;
+        }
+        switch (chosen_kv) {
+            case RequestedKvMode::Nvfp4:
+                kv_mode_ = dense_launch::DENSE_KV_NVFP4;
+                break;
+            case RequestedKvMode::K4v4:
+                kv_mode_ = dense_launch::DENSE_KV_K4V4;
+                break;
+            case RequestedKvMode::K8v8:
+                kv_mode_ = dense_launch::DENSE_KV_K8V8;
+                break;
+            case RequestedKvMode::Bf16:
+                kv_mode_ = dense_launch::DENSE_KV_BF16;
+                break;
+            case RequestedKvMode::Auto:
+                if (!cfg_.k8v8_only_explicit_off && shape_.n_layers >= 32) {
+                    // Default K8V8 for full-scale 30B (1M ctx fits easily on 31.84 GiB RTX 5090!)
+                    kv_mode_ = dense_launch::DENSE_KV_K8V8;
+                } else {
+                    kv_mode_ = dense_launch::DENSE_KV_BF16;
+                }
+                break;
+            default: {
+                std::string kv_err;
+                (void)validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, chosen_kv, kv_err);
+                throw std::invalid_argument("[DENSE-HYBRID] " + kv_err);
+            }
         }
         use_vmm_kv_         = optc_muse_vmm_kv() && (n_global_ > 0);
         disk_kv_min_tokens_ = optc_muse_disk_kv_min_tokens();
@@ -1533,6 +1551,7 @@ public:
                           : (kv_mode_ == dense_launch::DENSE_KV_K4V4)  ? "SWA-BF16+Global-K4V4"
                           : (kv_mode_ == dense_launch::DENSE_KV_K8V8)  ? "SWA-BF16+Global-K8V8"
                                                                        : "SWA-BF16+Global-BF16";
+        info_.supported_kv_modes = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
         if (has_drafter_) {
             info_.drafter_label = use_tree_dflash_
                 ? ("Tree-DFlash2-B" + std::to_string(dflash_tree_verify_size_) +

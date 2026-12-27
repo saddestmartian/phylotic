@@ -8,7 +8,7 @@
 // Usage:
 //   phylotic-server --model <path.jane> [--drafter <drafter.jane>] [--models-dir <dir>]
 //                   [--model-preset <qwen4|muse-glimmer|mistral5-nano|flash-next>] [--24gb]
-//                   [--kv-mode <bf16|k8v8|k4v4|defect|nvfp4>] [--nvfp4-kv] [--kv-cache-dir <dir>]
+//                   [--kv-mode <auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>] [--nvfp4-kv] [--kv-cache-dir <dir>]
 //                   [--tokenizer <tokenizer.json>] --host 127.0.0.1 --port 8099
 //   phylotic-server --smoke-self-test [--model <mini_m8.jane>] [--drafter <drafter.jane>] [--sam] --tokenizer <tokenizer.json>
 
@@ -110,6 +110,50 @@ bool parse_strict_int(const char* raw, int& out) noexcept {
     if (v < -2147483647L || v > 2147483647L) return false;
     out = static_cast<int>(v);
     return true;
+}
+
+bool parse_strict_double(const char* raw, double& out) noexcept {
+    if (!raw || *raw == '\0') return false;
+    if (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n') return false;
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    if (end == raw || *end != '\0' || !std::isfinite(v)) return false;
+    out = v;
+    return true;
+}
+
+bool parse_strict_size_t(const char* raw, size_t& out) noexcept {
+    if (!raw || *raw == '\0') return false;
+    if (*raw < '0' || *raw > '9') return false;
+    size_t acc = 0;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        const size_t digit = static_cast<size_t>(*p - '0');
+        if (acc > ((std::numeric_limits<size_t>::max)() - digit) / 10u) return false;
+        acc = acc * 10u + digit;
+    }
+    out = acc;
+    return true;
+}
+
+std::string format_string_array_json(const std::vector<std::string>& items) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << json_escape(items[i]) << "\"";
+    }
+    oss << "]";
+    return oss.str();
+}
+
+bool try_arch_family_from_str(const std::string& arch_str, ArchFamily& out) {
+    const std::string a = ascii_lower_str(arch_str);
+    if (a == "qwen4_exp")            { out = ArchFamily::QWEN4_EXP;            return true; }
+    if (a == "dense_hybrid")         { out = ArchFamily::DENSE_HYBRID;         return true; }
+    if (a == "nemochonk_latent_moe") { out = ArchFamily::NEMOCHONK_LATENT_MOE; return true; }
+    if (a == "flash_next_exl3")      { out = ArchFamily::FLASH_NEXT_EXL3;      return true; }
+    return false;
 }
 
 std::string normalize_preset_name(const std::string& raw) {
@@ -222,6 +266,8 @@ struct CatalogEntry {
     std::string catalog_key;
     std::string family;
     std::string arch_family;
+    ArchFamily arch_family_enum = ArchFamily::QWEN4_EXP;
+    std::vector<std::string> supported_kv_modes;
     std::string full_path;
     std::string filename;
     uint64_t file_size_bytes = 0;
@@ -405,6 +451,8 @@ std::vector<CatalogEntry> scan_models_catalog(
                 ce.catalog_key = fname;
             }
             ce.arch_family = arch_family_name(pm.shape.arch_family);
+            ce.arch_family_enum = pm.shape.arch_family;
+            ce.supported_kv_modes = supported_kv_mode_names_for_arch(pm.shape.arch_family);
             ce.family = family_from_arch(pm.shape.arch_family);
             ce.n_layers = pm.shape.n_layers;
             ce.tokenizer_type = pm.shape.tokenizer_type;
@@ -548,6 +596,7 @@ std::string serialize_catalog_json(const std::vector<CatalogEntry>& models) {
             << "\",\"quant_recipe\":\"" << json_escape(m.quant_recipe)
             << "\",\"hf_repo_url\":\"" << json_escape(m.hf_repo_url)
             << "\",\"active\":" << (m.active ? "true" : "false")
+            << ",\"supported_kv_modes\":" << format_string_array_json(m.supported_kv_modes)
             << ",\"capabilities\":{"
             << "\"supports_sam\":" << (m.capabilities.supports_sam ? "true" : "false")
             << ",\"supports_drafter\":" << (m.capabilities.supports_drafter ? "true" : "false")
@@ -720,8 +769,8 @@ static void print_cli_usage(const char* prog) {
         "  --check-slots <C>              Simulated concurrent slots for --check-request dry-run\n"
         "\n"
         "KV Cache Options:\n"
-        "  --kv-mode <bf16|k8v8|k4v4|defect|nvfp4>\n"
-        "                                 Select KV cache storage mode (mutually exclusive)\n"
+        "  --kv-mode <auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect>\n"
+        "                                 Select KV cache storage mode (fail-closed per model family)\n"
         "  --nvfp4-kv                     Enable QAT-exact block-16 NVFP4 global KV cache (shorthand for --kv-mode nvfp4)\n"
         "  --k8v8-only-kv                 Enable K8V8-only KV cache (no BF16 pages)\n"
         "  --no-k8v8-only-kv              Disable automatic K8V8-only KV promotion\n"
@@ -733,6 +782,10 @@ static void print_cli_usage(const char* prog) {
         "  --cold-kv                      Enable K8V8 Cold-KV paging (Qwen4/Nano)\n"
         "  --cold-kv-blocks <N>           Hot-LRU GPU block budget per QSA layer for Cold-KV (default: 4096 Qwen4/FN, 16384 Nano)\n"
         "  --cold-kv-prefetch             Enable DeepSelect v2 L-3/L-4 async Cold-KV prefetch + adaptive price + score_resident (Qwen4 K8V8/K4V4/DEFECT, Nano K8V8/K4V4, Flash-Next K4V4)\n"
+        "  --cold-kv-spill-dir <dir>      Opt-in Tier-3 NVMe spill directory for DeepSelect v2 Cold-KV (D3a)\n"
+        "  --cold-kv-ram-gb <GB>          Tier-2 pinned host RAM budget in GiB for DeepSelect v2 Cold-KV (0 = auto)\n"
+        "  --cold-kv-nvme-gb <GB>         Tier-3 NVMe spill file byte cap in GiB for DeepSelect v2 Cold-KV (0 = auto)\n"
+        "  --prefix-ram-mb <MiB>          RadixPrefixPool host RAM budget in MiB (0 = auto)\n"
         "  --kv-retrieve-stride <1|2>     StrideKV batch-synchronized sparse retrieval stride (1=every step, 2=skip odd steps)\n"
         "  --kv-cache-dir <dir>           Persistent NVMe disk prefix KV cache directory (env: OPTC_KV_CACHE_DIR)\n"
         "  --kv-cache-max-gb <GB>         Persistent disk KV cache byte cap in GiB (default: 32)\n"
@@ -1017,62 +1070,99 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--loop-gate-mode") == 0 && i + 1 < argc) cfg.loop_gate_mode = ascii_lower_str(argv[++i]);
         else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));
-        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) { cfg.k8v8_only_kv = true; cfg.k8v8_only_explicit_off = false; opts.explicit_kv_mode = true; }
-        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) { cfg.k8v8_only_kv = false; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
-        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) { cfg.k4v4_only_kv = true; opts.explicit_kv_mode = true; }
-        else if (std::strcmp(argv[i], "--defect-kv") == 0) { cfg.defect_kv = true; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) {
+            cfg.k8v8_only_kv = true;
+            cfg.k8v8_only_explicit_off = false;
+            cfg.requested_kv_mode = RequestedKvMode::K8v8;
+            opts.explicit_kv_mode = true;
+        }
+        else if (std::strcmp(argv[i], "--no-k8v8-only-kv") == 0) {
+            cfg.k8v8_only_kv = false;
+            cfg.k8v8_only_explicit_off = true;
+            if (cfg.requested_kv_mode == RequestedKvMode::K8v8) {
+                cfg.requested_kv_mode = RequestedKvMode::Auto;
+            }
+            opts.explicit_kv_mode = true;
+        }
+        else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) {
+            cfg.k4v4_only_kv = true;
+            cfg.requested_kv_mode = RequestedKvMode::K4v4;
+            opts.explicit_kv_mode = true;
+        }
+        else if (std::strcmp(argv[i], "--defect-kv") == 0) {
+            cfg.defect_kv = true;
+            cfg.k8v8_only_explicit_off = true;
+            cfg.requested_kv_mode = RequestedKvMode::Defect;
+            opts.explicit_kv_mode = true;
+        }
         else if (std::strcmp(argv[i], "--vocab-block") == 0) { cfg.vocab_block_embed = true; }
-        else if (std::strcmp(argv[i], "--nvfp4-kv") == 0) { cfg.nvfp4_kv = true; cfg.k8v8_only_explicit_off = true; opts.explicit_kv_mode = true; }
+        else if (std::strcmp(argv[i], "--nvfp4-kv") == 0) {
+            cfg.nvfp4_kv = true;
+            cfg.k8v8_only_explicit_off = true;
+            cfg.requested_kv_mode = RequestedKvMode::Nvfp4;
+            opts.explicit_kv_mode = true;
+        }
         else if (std::strcmp(argv[i], "--kv-mode") == 0) {
             if (i + 1 >= argc) {
-                fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode requires a value (bf16|k8v8|k4v4|defect|nvfp4)\n");
+                fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode requires a value (auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect)\n");
                 return false;
             }
-            const std::string kv_mode = ascii_lower_str(argv[++i]);
-            if (kv_mode == "bf16") {
-                cfg.nvfp4_kv = false;
-                cfg.defect_kv = false;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
-                opts.explicit_kv_mode = true;
-            } else if (kv_mode == "k8v8") {
-                cfg.nvfp4_kv = false;
-                cfg.defect_kv = false;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = true;
-                cfg.k8v8_only_explicit_off = false;
-                opts.explicit_kv_mode = true;
-            } else if (kv_mode == "k4v4") {
-                cfg.nvfp4_kv = false;
-                cfg.defect_kv = false;
-                cfg.k4v4_only_kv = true;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
-                opts.explicit_kv_mode = true;
-            } else if (kv_mode == "defect" || kv_mode == "defect2" || kv_mode == "defect-544") {
-                cfg.nvfp4_kv = false;
-                cfg.defect_kv = true;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
-                opts.explicit_kv_mode = true;
-            } else if (kv_mode == "nvfp4" || kv_mode == "nvfp4-g16" || kv_mode == "nvfp4_g16") {
-                cfg.nvfp4_kv = true;
-                cfg.defect_kv = false;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
-                opts.explicit_kv_mode = true;
-            } else {
-                fprintf(stderr, "[OPTC-SERVER] Invalid --kv-mode '%s' (expected bf16|k8v8|k4v4|defect|nvfp4)\n",
-                        kv_mode.c_str());
+            const char* raw_kv = argv[++i];
+            RequestedKvMode parsed_mode = RequestedKvMode::Auto;
+            if (!parse_kv_mode(raw_kv, parsed_mode)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --kv-mode '%s' (expected auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect)\n",
+                        raw_kv);
                 return false;
             }
+            apply_requested_kv_mode(cfg, parsed_mode);
+            opts.explicit_kv_mode = (parsed_mode != RequestedKvMode::Auto);
         }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
         else if (std::strcmp(argv[i], "--cold-kv-prefetch") == 0) { cfg.cold_kv_enabled = true; cfg.cold_kv_prefetch = true; }
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
+        else if (std::strcmp(argv[i], "--cold-kv-spill-dir") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "[OPTC-SERVER] Error: --cold-kv-spill-dir requires a non-empty directory path\n");
+                return false;
+            }
+            cfg.cold_kv_spill_dir = argv[++i];
+        }
+        else if (std::strcmp(argv[i], "--cold-kv-ram-gb") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --cold-kv-ram-gb requires a finite non-negative number (GiB)\n");
+                return false;
+            }
+            double v = 0.0;
+            if (!parse_strict_double(argv[++i], v) || v < 0.0) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --cold-kv-ram-gb '%s' (expected finite non-negative number)\n", argv[i]);
+                return false;
+            }
+            cfg.cold_kv_ram_gb = v;
+        }
+        else if (std::strcmp(argv[i], "--cold-kv-nvme-gb") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --cold-kv-nvme-gb requires a finite non-negative number (GiB)\n");
+                return false;
+            }
+            double v = 0.0;
+            if (!parse_strict_double(argv[++i], v) || v < 0.0) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --cold-kv-nvme-gb '%s' (expected finite non-negative number)\n", argv[i]);
+                return false;
+            }
+            cfg.cold_kv_nvme_gb = v;
+        }
+        else if (std::strcmp(argv[i], "--prefix-ram-mb") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --prefix-ram-mb requires a non-negative integer (MiB)\n");
+                return false;
+            }
+            size_t v = 0;
+            if (!parse_strict_size_t(argv[++i], v)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --prefix-ram-mb '%s' (expected non-negative integer)\n", argv[i]);
+                return false;
+            }
+            cfg.prefix_ram_mb = v;
+        }
         else if (std::strcmp(argv[i], "--kv-retrieve-stride") == 0 && i + 1 < argc) { cfg.kv_retrieve_stride = (std::max)(1, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) cfg.kv_cache_dir = argv[++i];
         else if (std::strcmp(argv[i], "--kv-cache-max-gb") == 0 && i + 1 < argc) {
@@ -1144,34 +1234,25 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     }
 
     if (opts.mem_preset == "24gb") {
-        if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
+        if (!opts.explicit_kv_mode) { apply_requested_kv_mode(cfg, RequestedKvMode::K4v4); }
         if (!opts.explicit_prefill_chunk) cfg.prefill_chunk_override = 4096;
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
             cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "24gb", 40, 262144, cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         }
     } else if (opts.mem_preset == "1m") {
-        if (!opts.explicit_kv_mode) { cfg.k4v4_only_kv = true; cfg.k8v8_only_kv = false; }
+        if (!opts.explicit_kv_mode) { apply_requested_kv_mode(cfg, RequestedKvMode::K4v4); }
         if (!opts.explicit_max_ctx && cfg.max_ctx_override <= 0) {
             cfg.max_ctx_override = recommended_max_ctx(opts.model_preset.empty() ? "qwen4" : opts.model_preset, "1m", 40, 1064960, cfg.cold_kv_enabled || cfg.cold_kv_prefetch);
         }
     } else if (opts.mem_preset == "2m") {
         if (!opts.explicit_kv_mode) {
             if (opts.model_preset == "muse-glimmer") {
-                cfg.nvfp4_kv = true;
-                cfg.defect_kv = false;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
+                apply_requested_kv_mode(cfg, RequestedKvMode::Nvfp4);
             } else if ((cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
                        (opts.model_preset == "flash-next" || opts.model_preset == "mistral5-nano")) {
-                cfg.k4v4_only_kv = true;
-                cfg.defect_kv = false;
-                cfg.k8v8_only_kv = false;
+                apply_requested_kv_mode(cfg, RequestedKvMode::K4v4);
             } else {
-                cfg.defect_kv = true;
-                cfg.k4v4_only_kv = false;
-                cfg.k8v8_only_kv = false;
-                cfg.k8v8_only_explicit_off = true;
+                apply_requested_kv_mode(cfg, RequestedKvMode::Defect);
             }
         } else if (!cfg.defect_kv && !(opts.model_preset == "muse-glimmer" && cfg.nvfp4_kv) &&
                    !(cfg.cold_kv_enabled || cfg.cold_kv_prefetch)) {
@@ -1216,7 +1297,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
     if (cfg.k4v4_only_kv && cfg.k8v8_only_kv) {
         fprintf(cfg.check_request_only ? stderr : stdout,
                 "[OPTC-SERVER] Note: both --k4v4-only-kv and --k8v8-only-kv passed -> preferring --k4v4-only-kv (disabling --k8v8-only-kv)\n");
-        cfg.k8v8_only_kv = false;
+        apply_requested_kv_mode(cfg, RequestedKvMode::K4v4);
     }
 
     // Reconcile `--spec-tree-size` and `--v3-max-nodes` cleanly (supporting Wave 8A Tree-32!)
@@ -1285,6 +1366,13 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
         has_parsed_meta = true;
         if (!parsed_meta.shape.tokenizer_type.empty()) tokenizer_type = parsed_meta.shape.tokenizer_type;
         if (!parsed_meta.shape.chat_template.empty())  chat_template_name = parsed_meta.shape.chat_template;
+
+        // Fail-closed KV mode validation BEFORE tokenizer load / GPU runner construction (E8-0).
+        const RequestedKvMode req_kv = effective_requested_kv_mode(cfg);
+        std::string kv_err;
+        if (!validate_kv_mode_for_arch(parsed_meta.shape.arch_family, req_kv, kv_err)) {
+            throw std::invalid_argument(kv_err);
+        }
     }
 
     cfg.tok_path = auto_discover_tokenizer_path(cfg, tokenizer_type);
@@ -1329,6 +1417,9 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
 
     LoadedModelBundle b;
     b.rinfo = runner->info();
+    if (b.rinfo.supported_kv_modes.empty() && has_parsed_meta) {
+        b.rinfo.supported_kv_modes = supported_kv_mode_names_for_arch(parsed_meta.shape.arch_family);
+    }
     b.runner = std::move(runner);
     b.tok = std::move(tok);
     b.chat_tmpl = std::move(chat_tmpl);
@@ -1480,7 +1571,9 @@ private:
         bool k4v4_only_kv = false;
         bool has_nvfp4 = false;
         bool nvfp4_kv = false;
-        std::string kv_mode; // optional: "bf16" | "k8v8" | "k4v4" | "nvfp4"
+        bool has_kv_mode = false;
+        RequestedKvMode kv_mode_enum = RequestedKvMode::Auto;
+        std::string kv_mode; // optional: "auto" | "bf16" | "fp16" | "k8v8" | "nvfp4" | "k6v4" | "k4v4" | "defect"
         int max_ctx = 0;
     };
 
@@ -1515,7 +1608,19 @@ private:
                 }
             }
         });
-        const std::string health_extra = raw->health_extra_json();
+        std::string health_extra = raw->health_extra_json();
+        if (health_extra.find("\"supported_kv_modes\"") == std::string::npos) {
+            std::vector<std::string> skv = bundle_.rinfo.supported_kv_modes;
+            if (skv.empty()) {
+                ArchFamily af{};
+                if (try_arch_family_from_str(bundle_.rinfo.arch_family, af)) {
+                    skv = supported_kv_mode_names_for_arch(af);
+                }
+            }
+            const std::string skv_json = "\"supported_kv_modes\":" + format_string_array_json(skv);
+            if (!health_extra.empty()) health_extra += ",";
+            health_extra += skv_json;
+        }
         ActiveModelMeta am = build_active_model_meta(bundle_.rinfo, bundle_.cfg, *bundle_.chat_tmpl, health_extra);
         if (scheduler_) {
             am.capabilities.limits = scheduler_->active_limits();
@@ -1637,16 +1742,13 @@ private:
             ov.has_nvfp4 = true;
         }
         if (const auto* v = root.get("kv_mode"); v && v->kind == JsonVal::JStr && !v->str.empty()) {
-            const std::string km = ascii_lower_str(v->str);
-            if (km == "bf16" || km == "k8v8" || km == "k4v4") {
-                ov.kv_mode = km;
-            } else if (km == "defect" || km == "defect2" || km == "defect-544") {
-                ov.kv_mode = "defect";
-            } else if (km == "nvfp4" || km == "nvfp4-g16" || km == "nvfp4_g16") {
-                ov.kv_mode = "nvfp4";
-            } else {
-                return {400, "{\"error\":\"Invalid 'kv_mode' (expected bf16|k8v8|k4v4|defect|nvfp4)\"}"};
+            RequestedKvMode parsed_km = RequestedKvMode::Auto;
+            if (!parse_kv_mode(v->str, parsed_km)) {
+                return {400, "{\"error\":\"Invalid 'kv_mode' (expected auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect)\"}"};
             }
+            ov.has_kv_mode = true;
+            ov.kv_mode_enum = parsed_km;
+            ov.kv_mode = kv_mode_name(parsed_km);
         }
         if (ov.kv_mode.empty() && ov.has_nvfp4 && ov.nvfp4_kv && ov.has_k4v4 && ov.k4v4_only_kv) {
             return {400, "{\"error\":\"'nvfp4_kv' and 'k4v4_only_kv' are mutually exclusive\"}"};
@@ -1725,6 +1827,10 @@ private:
         next_cfg.cold_kv_enabled = base_cfg.cold_kv_enabled;
         next_cfg.cold_kv_prefetch = base_cfg.cold_kv_prefetch;
         next_cfg.cold_kv_hot_blocks = base_cfg.cold_kv_hot_blocks;
+        next_cfg.cold_kv_spill_dir = base_cfg.cold_kv_spill_dir;
+        next_cfg.cold_kv_ram_gb = base_cfg.cold_kv_ram_gb;
+        next_cfg.cold_kv_nvme_gb = base_cfg.cold_kv_nvme_gb;
+        next_cfg.prefix_ram_mb = base_cfg.prefix_ram_mb;
         next_cfg.kv_retrieve_stride = base_cfg.kv_retrieve_stride;
         next_cfg.model_path = target.full_path;
         next_cfg.drafter_path = target.drafter_path;
@@ -1739,101 +1845,67 @@ private:
         next_cfg.sam_enabled = true;
         next_cfg.sam_max_k = 63;
         next_cfg.sam_max_k_explicit = true;
-        if (!ov.kv_mode.empty()) {
-            if (ov.kv_mode == "bf16") {
-                next_cfg.nvfp4_kv = false;
-                next_cfg.defect_kv = false;
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
-            } else if (ov.kv_mode == "k8v8") {
-                next_cfg.nvfp4_kv = false;
-                next_cfg.defect_kv = false;
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = true;
-                next_cfg.k8v8_only_explicit_off = false;
-            } else if (ov.kv_mode == "k4v4") {
-                next_cfg.nvfp4_kv = false;
-                next_cfg.defect_kv = false;
-                next_cfg.k4v4_only_kv = true;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
-            } else if (ov.kv_mode == "defect") {
-                if (target.family == "muse-glimmer") {
-                    next_cfg.nvfp4_kv = true;
-                    next_cfg.defect_kv = false;
-                } else {
-                    next_cfg.nvfp4_kv = false;
-                    next_cfg.defect_kv = true;
-                    next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
-                }
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
-            } else if (ov.kv_mode == "nvfp4") {
-                next_cfg.nvfp4_kv = true;
-                next_cfg.defect_kv = false;
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
+        if (ov.has_kv_mode) {
+            apply_requested_kv_mode(next_cfg, ov.kv_mode_enum);
+            if (ov.kv_mode_enum == RequestedKvMode::Defect) {
+                next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
             }
         } else if (ov.has_nvfp4 || ov.has_k4v4) {
             if (ov.has_nvfp4 && ov.nvfp4_kv) {
-                next_cfg.nvfp4_kv = true;
-                next_cfg.k4v4_only_kv = false;
-                next_cfg.k8v8_only_kv = false;
-                next_cfg.k8v8_only_explicit_off = true;
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
             } else if (ov.has_k4v4) {
-                next_cfg.nvfp4_kv = false;
-                next_cfg.k4v4_only_kv = ov.k4v4_only_kv;
                 if (ov.k4v4_only_kv) {
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
+                    apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
+                } else {
+                    apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
                 }
             } else {
-                next_cfg.nvfp4_kv = false;
                 if (opts_.mem_preset == "2m") {
                     if (target.family == "muse-glimmer") {
-                        next_cfg.nvfp4_kv = true;
-                        next_cfg.defect_kv = false;
+                        apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
                     } else {
-                        next_cfg.defect_kv = true;
+                        apply_requested_kv_mode(next_cfg, RequestedKvMode::Defect);
                         next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
                     }
-                    next_cfg.k4v4_only_kv = false;
-                    next_cfg.k8v8_only_kv = false;
-                    next_cfg.k8v8_only_explicit_off = true;
                 } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
-                    next_cfg.k4v4_only_kv = true;
+                    apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
                 }
             }
         } else if (base_cfg.defect_kv || opts_.mem_preset == "2m") {
             if (target.family == "muse-glimmer") {
-                next_cfg.nvfp4_kv = true;
-                next_cfg.defect_kv = false;
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
             } else {
-                next_cfg.defect_kv = true;
-                next_cfg.nvfp4_kv = false;
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Defect);
                 next_cfg.defect_kv_codebook_path = base_cfg.defect_kv_codebook_path;
             }
-            next_cfg.k4v4_only_kv = false;
-            next_cfg.k8v8_only_kv = false;
-            next_cfg.k8v8_only_explicit_off = true;
         } else if (base_cfg.nvfp4_kv) {
-            next_cfg.nvfp4_kv = true;
-            next_cfg.k4v4_only_kv = false;
-            next_cfg.k8v8_only_kv = false;
-            next_cfg.k8v8_only_explicit_off = true;
+            std::string tmp_err;
+            if (validate_kv_mode_for_arch(target.arch_family_enum, RequestedKvMode::Nvfp4, tmp_err)) {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
+            } else {
+                apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
+            }
         } else if (opts_.mem_preset == "24gb" || opts_.mem_preset == "1m") {
-            next_cfg.k4v4_only_kv = true;
+            apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
+        }
+
+        // Fail-closed KV mode validation for target architecture BEFORE unloading the active runner (E8-0).
+        {
+            std::string kv_err;
+            if (!validate_kv_mode_for_arch(target.arch_family_enum, effective_requested_kv_mode(next_cfg), kv_err)) {
+                out_err = kv_err;
+                return next_cfg;
+            }
         }
 
         // Reconcile inherited --cold-kv with incompatible KV overrides BEFORE unloading the active runner!
         const bool arch_defect_cold_incompat =
             next_cfg.defect_kv && (target.family == "flash-next" || target.family == "mistral5-nano");
+        const bool is_uncompressed_kv =
+            (next_cfg.requested_kv_mode == RequestedKvMode::Bf16 || next_cfg.requested_kv_mode == RequestedKvMode::Fp16);
         const bool cold_kv_incompat = next_cfg.cold_kv_prefetch
-            ? (next_cfg.nvfp4_kv || ov.kv_mode == "bf16" || arch_defect_cold_incompat)
-            : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || ov.kv_mode == "bf16");
+            ? (next_cfg.nvfp4_kv || is_uncompressed_kv || arch_defect_cold_incompat)
+            : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || is_uncompressed_kv);
         if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
             fprintf(stdout,
                     "[PHYLOTIC] Note: disabling inherited --cold-kv for model switch '%s' (incompatible with requested KV mode)\n",

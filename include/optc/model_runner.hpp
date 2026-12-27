@@ -4,6 +4,7 @@
 // metadata/diagnostics structs, and RAII warmup guard (`RunnerWarmupGuard`).
 
 #include "http_server.hpp"
+#include "model_shape.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -13,11 +14,170 @@
 #include <cstdlib>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace optc {
 
 using ResponseFormat = ResponseFormatSpec;
+
+enum class RequestedKvMode : uint8_t {
+    Auto   = 0,
+    Bf16   = 1,
+    Fp16   = 2,
+    K8v8   = 3,
+    Nvfp4  = 4,
+    K6v4   = 5,
+    K4v4   = 6,
+    Defect = 7,
+};
+
+inline const char* kv_mode_name(RequestedKvMode m) noexcept {
+    switch (m) {
+        case RequestedKvMode::Auto:   return "auto";
+        case RequestedKvMode::Bf16:   return "bf16";
+        case RequestedKvMode::Fp16:   return "fp16";
+        case RequestedKvMode::K8v8:   return "k8v8";
+        case RequestedKvMode::Nvfp4:  return "nvfp4";
+        case RequestedKvMode::K6v4:   return "k6v4";
+        case RequestedKvMode::K4v4:   return "k4v4";
+        case RequestedKvMode::Defect: return "defect";
+    }
+    return "unknown";
+}
+
+namespace detail {
+
+inline bool kv_mode_iequals(std::string_view s, const char* lower_lit) noexcept {
+    size_t i = 0;
+    while (i < s.size() && lower_lit[i] != '\0') {
+        char c = s[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != lower_lit[i]) return false;
+        ++i;
+    }
+    return (i == s.size()) && (lower_lit[i] == '\0');
+}
+
+inline const char* kv_arch_family_name(ArchFamily arch) noexcept {
+    switch (arch) {
+        case ArchFamily::QWEN4_EXP:            return "qwen4_exp";
+        case ArchFamily::DENSE_HYBRID:         return "dense_hybrid";
+        case ArchFamily::NEMOCHONK_LATENT_MOE: return "nemochonk_latent_moe";
+        case ArchFamily::FLASH_NEXT_EXL3:      return "flash_next_exl3";
+    }
+    return "unknown";
+}
+
+} // namespace detail
+
+inline bool parse_kv_mode(std::string_view s, RequestedKvMode& out) noexcept {
+    if (detail::kv_mode_iequals(s, "auto")) {
+        out = RequestedKvMode::Auto;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "bf16")) {
+        out = RequestedKvMode::Bf16;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "fp16")) {
+        out = RequestedKvMode::Fp16;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "k8v8")) {
+        out = RequestedKvMode::K8v8;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "nvfp4") ||
+        detail::kv_mode_iequals(s, "nvfp4-g16") ||
+        detail::kv_mode_iequals(s, "nvfp4_g16")) {
+        out = RequestedKvMode::Nvfp4;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "k6v4")) {
+        out = RequestedKvMode::K6v4;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "k4v4")) {
+        out = RequestedKvMode::K4v4;
+        return true;
+    }
+    if (detail::kv_mode_iequals(s, "defect") ||
+        detail::kv_mode_iequals(s, "defect2") ||
+        detail::kv_mode_iequals(s, "defect-544")) {
+        out = RequestedKvMode::Defect;
+        return true;
+    }
+    return false;
+}
+
+inline std::vector<RequestedKvMode> supported_kv_modes_for_arch(ArchFamily arch) {
+    switch (arch) {
+        case ArchFamily::QWEN4_EXP:
+            return {
+                RequestedKvMode::Bf16,
+                RequestedKvMode::K8v8,
+                RequestedKvMode::K4v4,
+                RequestedKvMode::Defect,
+            };
+        case ArchFamily::DENSE_HYBRID:
+            return {
+                RequestedKvMode::Bf16,
+                RequestedKvMode::K8v8,
+                RequestedKvMode::Nvfp4,
+                RequestedKvMode::K4v4,
+            };
+        case ArchFamily::NEMOCHONK_LATENT_MOE:
+            return {
+                RequestedKvMode::Fp16,
+                RequestedKvMode::K8v8,
+                RequestedKvMode::K4v4,
+                RequestedKvMode::Defect,
+            };
+        case ArchFamily::FLASH_NEXT_EXL3:
+            return {
+                RequestedKvMode::K4v4,
+                RequestedKvMode::Defect,
+            };
+    }
+    return {};
+}
+
+inline std::vector<std::string> supported_kv_mode_names_for_arch(ArchFamily arch) {
+    const std::vector<RequestedKvMode> modes = supported_kv_modes_for_arch(arch);
+    std::vector<std::string> names;
+    names.reserve(modes.size());
+    for (RequestedKvMode m : modes) {
+        names.emplace_back(kv_mode_name(m));
+    }
+    return names;
+}
+
+inline bool validate_kv_mode_for_arch(ArchFamily arch, RequestedKvMode req, std::string& err_out) {
+    err_out.clear();
+    const std::vector<RequestedKvMode> supported = supported_kv_modes_for_arch(arch);
+    if (supported.empty()) {
+        err_out = "Unsupported or unknown model architecture for KV mode validation.";
+        return false;
+    }
+    if (req == RequestedKvMode::Auto) {
+        return true;
+    }
+    for (RequestedKvMode m : supported) {
+        if (m == req) {
+            return true;
+        }
+    }
+    std::string list;
+    for (size_t i = 0; i < supported.size(); ++i) {
+        if (i > 0) list += ", ";
+        list += kv_mode_name(supported[i]);
+    }
+    err_out = std::string("Unsupported KV mode '") + kv_mode_name(req) +
+              "' for architecture '" + detail::kv_arch_family_name(arch) +
+              "'. Supported modes: " + list + ".";
+    return false;
+}
 
 inline constexpr uint64_t kWave8BHcNvfp42TMask12L = 0x001fc0000003fULL;
 inline constexpr int kServerTreeVerifyMaxNodes = 32;
@@ -88,6 +248,7 @@ struct ServerConfig {
     int max_ctx_override = 0;
     int vram_mb_override = 0;
     int prefill_chunk_override = 0;
+    RequestedKvMode requested_kv_mode = RequestedKvMode::Auto;
     bool k8v8_only_kv = false;
     bool k8v8_only_explicit_off = false;
     bool k4v4_only_kv = false;
@@ -97,6 +258,11 @@ struct ServerConfig {
     bool cold_kv_prefetch = false; // Track D3b: DeepSelect v2 L-3/L-4 async prefetch + score_resident + adaptive price
     int cold_kv_hot_blocks = 0;
     int kv_retrieve_stride = 1;    // Track D3b: StrideKV batch-synchronized retrieval stride (1=exact, 2=skip odd steps)
+    // Track D3a: DeepSelect v2 Tier-3 NVMe spill & RadixPrefixPool host RAM cap
+    std::string cold_kv_spill_dir;
+    double cold_kv_ram_gb = 0.0;
+    double cold_kv_nvme_gb = 0.0;
+    size_t prefix_ram_mb = 0;
     bool lsa_indexer_enabled = false;
     bool vocab_block_embed = false;
     std::string defect_kidx_codebook_path;
@@ -135,6 +301,52 @@ struct ServerConfig {
     int         check_request_slots   = 1;     // Simulated concurrency for --check-request
 };
 
+// Synchronizes `ServerConfig::requested_kv_mode` and all 5 backward-compat KV booleans cleanly.
+inline void apply_requested_kv_mode(ServerConfig& cfg, RequestedKvMode mode) noexcept {
+    cfg.requested_kv_mode      = mode;
+    cfg.nvfp4_kv               = false;
+    cfg.defect_kv              = false;
+    cfg.k4v4_only_kv           = false;
+    cfg.k8v8_only_kv           = false;
+    cfg.k8v8_only_explicit_off = false;
+    switch (mode) {
+        case RequestedKvMode::Auto:
+            break;
+        case RequestedKvMode::Bf16:
+        case RequestedKvMode::Fp16:
+        case RequestedKvMode::K6v4:
+            cfg.k8v8_only_explicit_off = true;
+            break;
+        case RequestedKvMode::K8v8:
+            cfg.k8v8_only_kv = true;
+            break;
+        case RequestedKvMode::Nvfp4:
+            cfg.nvfp4_kv = true;
+            cfg.k8v8_only_explicit_off = true;
+            break;
+        case RequestedKvMode::K4v4:
+            cfg.k4v4_only_kv = true;
+            cfg.k8v8_only_explicit_off = true;
+            break;
+        case RequestedKvMode::Defect:
+            cfg.defect_kv = true;
+            cfg.k8v8_only_explicit_off = true;
+            break;
+    }
+}
+
+// Resolves the effective requested KV mode from `requested_kv_mode` (preferred) or legacy bools.
+inline RequestedKvMode effective_requested_kv_mode(const ServerConfig& cfg) noexcept {
+    if (cfg.requested_kv_mode != RequestedKvMode::Auto) {
+        return cfg.requested_kv_mode;
+    }
+    if (cfg.defect_kv)    return RequestedKvMode::Defect;
+    if (cfg.nvfp4_kv)     return RequestedKvMode::Nvfp4;
+    if (cfg.k4v4_only_kv) return RequestedKvMode::K4v4;
+    if (cfg.k8v8_only_kv) return RequestedKvMode::K8v8;
+    return RequestedKvMode::Auto;
+}
+
 struct RunnerInfo {
     std::string model_id;
     std::string arch_family;
@@ -144,6 +356,7 @@ struct RunnerInfo {
     std::string gpu_label;
     std::string kv_label;
     std::string drafter_label;
+    std::vector<std::string> supported_kv_modes;
 };
 
 struct RunnerDiagnostics {
