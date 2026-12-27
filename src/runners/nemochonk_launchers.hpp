@@ -646,6 +646,62 @@ extern void nope_mqa_prefill_k4v4(
     const int32_t* sparse_idx, int topk, __half* out,
     int T, int Hq, float scale, cudaStream_t stream);
 
+extern void nope_mqa_kv_scatter_nvfp4(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_nvfp4, uint8_t* V_pages_nvfp4,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream);
+
+extern void nope_mqa_decode_nvfp4_tree_plan(
+    const __half* Q, const uint8_t* K_pages_nvfp4, const uint8_t* V_pages_nvfp4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode_nvfp4(
+    const __half* Q, const uint8_t* K_pages_nvfp4, const uint8_t* V_pages_nvfp4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_prefill_nvfp4(
+    const __half* Q, const uint8_t* K_pages_nvfp4, const uint8_t* V_pages_nvfp4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+
+extern void nope_mqa_kv_scatter_k6v4(
+    const __half* K_in, const __half* V_in,
+    uint8_t* K_pages_k6, uint8_t* V_pages_u4,
+    float* K_scales, float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    int T, cudaStream_t stream);
+
+extern void nope_mqa_decode_k6v4_tree_plan(
+    const __half* Q, const uint8_t* K_pages_k6, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_decode_k6v4(
+    const __half* Q, const uint8_t* K_pages_k6, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, void* scratch, __half* out,
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+
+extern void nope_mqa_prefill_k6v4(
+    const __half* Q, const uint8_t* K_pages_k6, const uint8_t* V_pages_u4,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+
 extern void nope_mqa_kv_scatter_defect(
     const __half* K_in, const __half* V_in,
     uint8_t* K_pages_u2, uint8_t* V_pages_u2,
@@ -718,7 +774,7 @@ extern void nope_mqa_compact_tree_kv_all_layers(
     const int32_t* page_table,
     const int32_t* d_win_path, const int32_t* d_n_commit, const int32_t* d_anchor_pos,
     int n_qsa_layers, int host_n_commit, int host_anchor_pos, cudaStream_t stream,
-    int kv_u4_bytes = 128);
+    int kv_u4_bytes = 128, int kv_v_u4_bytes = -1);
 
 extern void nemochonk_tree_verify_commit_and_clamp_plan(
     const int32_t* d_out_tok, const DFlash2TreePlanDevice* d_plan,
@@ -880,12 +936,31 @@ extern void launch_nemo_stride_patch_self_tokens_tree_plan(
     const int32_t* d_stride_step, const int32_t* d_stride_prev_pos,
     int T_cap, int topk, int stride_s, bool force_patch, cudaStream_t stream);
 
+// Track D3a-3: Opt-in Tier-3 Safe File-Backed NVMe Spill config (pure C++20 mirror of ColdKvTier3Config)
+struct ColdKvTier3Params {
+    bool        enabled           = false;
+    const char* spill_dir         = nullptr;
+    size_t      ram_budget_bytes  = 0;
+    size_t      nvme_budget_bytes = 0;
+    size_t      staging_mb        = 16;
+};
+
 struct ColdKvV2Handle;
 extern ColdKvV2Handle* create_cold_kv_v2(
     int n_qsa_layers, bool is_k4v4, int total_logical_blocks, int hot_blocks_per_layer,
     int max_bs, int max_topk, int io_depth, int stride_s, int max_scatter_T,
-    size_t* out_vram_bytes, size_t* out_host_bytes);
+    size_t* out_vram_bytes, size_t* out_host_bytes,
+    const ColdKvTier3Params* tier3 = nullptr);
 extern void destroy_cold_kv_v2(ColdKvV2Handle* handle) noexcept;
+extern bool cold_kv_v2_tier3_enabled(const ColdKvV2Handle* handle) noexcept;
+extern int  cold_kv_v2_tier3_ram_blocks(const ColdKvV2Handle* handle) noexcept;
+extern bool cold_kv_v2_stage_tier3_blocks(
+    ColdKvV2Handle* handle, int qi, const int32_t* host_needed_blks, int count,
+    cudaStream_t stream = nullptr);
+extern bool cold_kv_v2_stage_tier3_device_blocks(
+    ColdKvV2Handle* handle, int qi,
+    const int32_t* d_pos_or_ids, const int32_t* d_req_ids, const int32_t* d_req_bases,
+    int count, bool is_positions, cudaStream_t stream = nullptr);
 extern void reset_cold_kv_v2(ColdKvV2Handle* handle, cudaStream_t stream = nullptr, bool reset_step_idx = false);
 extern void reset_cold_kv_v2_layer(ColdKvV2Handle* handle, int qi, cudaStream_t stream = nullptr, bool reset_step_idx = false);
 extern int  cold_kv_v2_n_qsa(const ColdKvV2Handle* handle) noexcept;
