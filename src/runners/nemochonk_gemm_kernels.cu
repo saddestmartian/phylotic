@@ -213,6 +213,10 @@ cudaError_t exl3_moe_csr_input_had_f16(
     return kernels::exl3::exl3_moe_csr_input_had<__half>(X, w_k, csr_k, X_had, K, stream);
 }
 
+void exl3_set_moe_w2_prefill_mode(int mode) noexcept {
+    kernels::exl3::dispatch_control().moe_w2_prefill_mode = mode;
+}
+
 // ============================================================================
 // DFlash-2 Drafter + NVFP4 Dense Launchers
 // ============================================================================

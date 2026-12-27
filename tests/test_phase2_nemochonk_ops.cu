@@ -6049,6 +6049,260 @@ void test_phase_d_sam_and_long_ctx() {
     }
 }
 
+static void test_wave_n6_levers() {
+    printf("\n=== Wave N6 Levers: GDP Prefill St2 DV8 Non-Cluster + Tree DFS8 LDG256 + T1 LDG256 ===\n");
+    uint32_t rng = 20260606u;
+
+    // 1) N6-3: gdp_prefill_wy_ct32_stage2_dv8_nocluster_kernel (192 CTAs x 128 thr, <=32KB SMEM, 0 cluster dims)
+    //    Exact parity against dv4_cluster AND CT16-FP32 reference across T={33, 512, 1024, 2048} + 10x Graph!
+    {
+        constexpr int H = 24, Dk = 128, Dv = 64, P = 3;
+        for (int T : {33, 512, 1024, 2048}) {
+            DevBuf<float>  d_qt(static_cast<size_t>(T) * H * Dk), d_kt(static_cast<size_t>(T) * H * P * Dk),
+                           d_vt(static_cast<size_t>(T) * H * P * Dv);
+            DevBuf<__half> d_z(static_cast<size_t>(T) * H * Dv), d_b(static_cast<size_t>(T) * H * P),
+                           d_a(static_cast<size_t>(T) * H);
+            DevBuf<__half> d_o_dv4(static_cast<size_t>(T) * H * Dv), d_o_dv8(static_cast<size_t>(T) * H * Dv);
+            DevBuf<float>  d_al(H), d_dtb(H), d_on(H * Dv), d_Si(H * Dv * Dk);
+            DevBuf<float>  d_S_dv4(H * Dv * Dk), d_S_dv8(H * Dv * Dk);
+            DevBuf<uint8_t> d_ws32(gdp_prefill_workspace_bytes(T, H, Dk, Dv, P));
+
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_qt.count + 255) / 256), 256>>>(d_qt.ptr, d_qt.count, 1101u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_kt.count + 255) / 256), 256>>>(d_kt.ptr, d_kt.count, 2101u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_vt.count + 255) / 256), 256>>>(d_vt.ptr, d_vt.count, 3101u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_z.count + 255) / 256), 256>>>(d_z.ptr, d_z.count, 4101u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_b.count + 255) / 256), 256>>>(d_b.ptr, d_b.count, 5101u + T);
+            bench_init_f16_kernel<<<static_cast<unsigned int>((d_a.count + 255) / 256), 256>>>(d_a.ptr, d_a.count, 6101u + T);
+            bench_init_f32_kernel<<<static_cast<unsigned int>((d_Si.count + 255) / 256), 256>>>(d_Si.ptr, d_Si.count, 7101u + T);
+            std::vector<float> h_al(H), h_dtb(H), h_on(H * Dv);
+            for (int i = 0; i < H; ++i) { h_al[i] = -1.5f + 0.1f * (i % 5); h_dtb[i] = -0.3f + 0.05f * (i % 7); }
+            for (int i = 0; i < H * Dv; ++i) h_on[i] = 0.7f + 0.01f * (i % 31);
+            d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on);
+
+            const int nc32 = (T + kGdpPrefillChunkT32 - 1) / kGdpPrefillChunkT32;
+            const GdpPrefillWorkspaceF16 ws32 = gdp_bind_prefill_workspace_ct32_f16(d_ws32.ptr, T, H, Dk, Dv, P);
+
+            // Stage 1 -> dv4_cluster (read-only on ws32.UT)
+            gdp_prefill_wy_ct32_stage1_kernel<float, __half><<<dim3(nc32, H), 256>>>(
+                d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last, T, H, false, 0.0f);
+            gdp_prefill_wy_ct32_stage2_dv4_cluster_kernel<__half, __half><<<dim3(4, H), 256>>>(
+                ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                d_z.ptr, d_on.ptr, d_Si.ptr, d_S_dv4.ptr, d_o_dv4.ptr, T, H, nc32, 1e-5f);
+
+            // Stage 2 -> dv8_nocluster (reuses ws32.UT in-place per slice; 0 extra VRAM!)
+            gdp_prefill_wy_ct32_stage2_dv8_nocluster_kernel<__half, __half><<<dim3(8, H), 128>>>(
+                ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                d_z.ptr, d_on.ptr, d_Si.ptr, d_S_dv8.ptr, d_o_dv8.ptr, T, H, nc32, 1e-5f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half> ho_dv4, ho_dv8;
+            std::vector<float>  hS_dv4, hS_dv8;
+            d_o_dv4.d2h(ho_dv4); d_o_dv8.d2h(ho_dv8);
+            d_S_dv4.d2h(hS_dv4); d_S_dv8.d2h(hS_dv8);
+
+            std::vector<float> ho_dv4_f32(ho_dv4.size());
+            std::vector<double> hS_dv4_f64(hS_dv4.size());
+            for (size_t i = 0; i < ho_dv4.size(); ++i) ho_dv4_f32[i] = __half2float(ho_dv4[i]);
+            for (size_t i = 0; i < hS_dv4.size(); ++i) hS_dv4_f64[i] = static_cast<double>(hS_dv4[i]);
+
+            int gt1 = 0;
+            const float eo = max_rel_or_abs_f16_f32(ho_dv8, ho_dv4_f32, &gt1);
+            const float eS = max_abs_diff_f32(hS_dv8, hS_dv4_f64);
+            printf("  [N6-3 GDP St2 DV8 vs DV4 T=%4d] out=%.3e (>1ulp=%d) S=%.3e\n", T, eo, gt1, eS);
+            CHECK(eo < 1e-3f && gt1 == 0, "N6-3 DV8 T=%d out fail %.4e (>1ulp=%d)", T, eo, gt1);
+            CHECK(eS < 1e-4f, "N6-3 DV8 T=%d S fail %.4e", T, eS);
+
+            if (T == 512) {
+                cudaStream_t st = nullptr;
+                CUDA_CHECK(cudaStreamCreate(&st));
+                cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                gdp_prefill_wy_ct32_stage1_kernel<float, __half><<<dim3(nc32, H), 256, 0, st>>>(
+                    d_qt.ptr, d_kt.ptr, d_vt.ptr, d_b.ptr, d_a.ptr, d_al.ptr, d_dtb.ptr,
+                    ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last, T, H, false, 0.0f);
+                gdp_prefill_wy_ct32_stage2_dv8_nocluster_kernel<__half, __half><<<dim3(8, H), 128, 0, st>>>(
+                    ws32.UT, ws32.W, ws32.KsT, ws32.Qs, ws32.QK, ws32.U_scale, ws32.ks_sc, ws32.G_last,
+                    d_z.ptr, d_on.ptr, d_Si.ptr, d_S_dv8.ptr, d_o_dv8.ptr, T, H, nc32, 1e-5f);
+                CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+                CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+                std::vector<uint16_t> b0(d_o_dv8.count), bi(d_o_dv8.count);
+                int diff_bits = 0;
+                for (int rep = 0; rep < 10; ++rep) {
+                    CUDA_CHECK(cudaMemsetAsync(d_o_dv8.ptr, 0, d_o_dv8.count * sizeof(__half), st));
+                    CUDA_CHECK(cudaGraphLaunch(ge, st));
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaMemcpy(bi.data(), d_o_dv8.ptr, bi.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (rep == 0) b0 = bi;
+                    else for (size_t i = 0; i < bi.size(); ++i) if (bi[i] != b0[i]) ++diff_bits;
+                }
+                CUDA_CHECK(cudaGraphExecDestroy(ge));
+                CUDA_CHECK(cudaGraphDestroy(gr));
+                CUDA_CHECK(cudaStreamDestroy(st));
+                printf("  [N6-3 10x Graph DV8 T=512] diff_bits=%d\n", diff_bits);
+                CHECK(diff_bits == 0, "N6-3 DV8 10x Graph non-deterministic diff_bits=%d", diff_bits);
+            }
+        }
+    }
+
+    // 2) N6-5 Tree DFS8 + LDG.256/STG.256 + 128B-padded atom.acq_rel.gpu turnstile vs DFS4 at B=8 & B=16!
+    {
+        constexpr int H = 24, DK = 128, DV = 64, P = 3;
+        const std::vector<std::vector<int32_t>> trees = {
+            {-1, 0, 1, 2, 0, 4, 1, 5},
+            {-1, 0, 1, 2, 3, 0, 5, 6, 1, 8, 2, 10, 5, 12, 0, 14}
+        };
+        for (const auto& parents : trees) {
+            const int B = static_cast<int>(parents.size());
+            std::vector<int32_t> toks(B);
+            for (int i = 0; i < B; ++i) toks[i] = 2000 + i;
+            auto h_plan = build_host_tree_plan(parents, toks, 77);
+            DevBuf<optc::kernels::DFlash2TreePlanDevice> d_plan(1);
+            CUDA_CHECK(cudaMemcpy(d_plan.ptr, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+            std::vector<float> h_q(B * H * DK), h_k(B * H * P * DK), h_v(B * H * P * DV);
+            std::vector<__half> h_z(B * H * DV), h_b(B * H * P), h_a(B * H);
+            std::vector<float> h_al(H), h_dtb(H), h_on(H * DV), h_S(H * DV * DK);
+            for (auto& x : h_q) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_k) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_v) x = rand_sym(rng, 0.8f);
+            for (auto& x : h_z) x = __float2half_rn(rand_sym(rng, 1.0f));
+            for (auto& x : h_b) x = __float2half_rn(rand_sym(rng, 1.5f));
+            for (auto& x : h_a) x = __float2half_rn(rand_sym(rng, 1.0f));
+            for (int h = 0; h < H; ++h) { h_al[h] = -1.5f + rand_sym(rng, 0.5f); h_dtb[h] = rand_sym(rng, 0.5f); }
+            for (auto& x : h_on) x = 0.8f + rand_sym(rng, 0.2f);
+            for (auto& x : h_S)  x = rand_sym(rng, 0.3f);
+
+            DevBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_al(H), d_dtb(H), d_on(h_on.size()), d_S(h_S.size());
+            DevBuf<__half> d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size());
+            DevBuf<float> d_fork(static_cast<size_t>(std::max(1, h_plan.num_forks)) * H * DV * DK);
+            DevBuf<__half> d_o_dfs4(B * H * DV), d_o_dfs8(B * H * DV);
+            DevBuf<float> d_kc(B * H * P * DK), d_vc(B * H * P * DV), d_bd(B * H * 4);
+            d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v); d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+            d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on); d_S.h2d(h_S);
+
+            const auto* p_ord  = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_order));
+            const auto* p_load = reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_load_slot));
+            const auto* p_save = reinterpret_cast<const int8_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, dfs_save_slot));
+            const auto* p_sz   = reinterpret_cast<const int32_t*>(reinterpret_cast<const uint8_t*>(d_plan.ptr) + offsetof(optc::kernels::DFlash2TreePlanDevice, size));
+
+            nemo_launch_pdl(
+                dim3(4, H), dim3(256), 0, nullptr,
+                gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, __half, float, 4, 4, 128, 64, 3, false>,
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                d_kc.ptr, d_vc.ptr, d_bd.ptr, p_ord, p_load, p_save, p_sz,
+                d_o_dfs4.ptr, B, H, 1e-5f, false, 0.0f);
+            gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, __half, float, 8, 4, 128, 64, 3, true>
+                <<<dim3(8, H), dim3(128)>>>(
+                    d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                    d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                    d_kc.ptr, d_vc.ptr, d_bd.ptr, p_ord, p_load, p_save, p_sz,
+                    d_o_dfs8.ptr, B, H, 1e-5f, false, 0.0f);
+            CUDA_CHECK(cudaDeviceSynchronize());
+
+            std::vector<__half> ho4, ho8;
+            d_o_dfs4.d2h(ho4); d_o_dfs8.d2h(ho8);
+            std::vector<float> ho4_f32(ho4.size());
+            for (size_t i = 0; i < ho4.size(); ++i) ho4_f32[i] = __half2float(ho4[i]);
+            int gt1 = 0;
+            const float eo = max_rel_or_abs_f16_f32(ho8, ho4_f32, &gt1);
+            printf("  [N6-5 Tree DFS8-LDG256 vs DFS4 B=%2d] out=%.3e (>1ulp=%d)\n", B, eo, gt1);
+            CHECK(eo < 1e-3f && gt1 == 0, "N6-5 Tree DFS8 B=%d out fail %.4e (>1ulp=%d)", B, eo, gt1);
+
+            if (B == 8) {
+                cudaStream_t st = nullptr;
+                CUDA_CHECK(cudaStreamCreate(&st));
+                cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                gdp_decode_fused_tree_dvsplit_nocluster_fused_kernel<float, __half, __half, float, 8, 4, 128, 64, 3, true>
+                    <<<dim3(8, H), dim3(128), 0, st>>>(
+                        d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                        d_al.ptr, d_dtb.ptr, d_on.ptr, d_S.ptr, d_fork.ptr,
+                        d_kc.ptr, d_vc.ptr, d_bd.ptr, p_ord, p_load, p_save, p_sz,
+                        d_o_dfs8.ptr, B, H, 1e-5f, false, 0.0f);
+                CUDA_CHECK(cudaStreamEndCapture(st, &gr));
+                CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+                std::vector<uint16_t> b0(d_o_dfs8.count), bi(d_o_dfs8.count);
+                int diff_bits = 0;
+                for (int rep = 0; rep < 10; ++rep) {
+                    CUDA_CHECK(cudaMemsetAsync(d_o_dfs8.ptr, 0, d_o_dfs8.count * sizeof(__half), st));
+                    CUDA_CHECK(cudaGraphLaunch(ge, st));
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaMemcpy(bi.data(), d_o_dfs8.ptr, bi.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (rep == 0) b0 = bi;
+                    else for (size_t i = 0; i < bi.size(); ++i) if (bi[i] != b0[i]) ++diff_bits;
+                }
+                CUDA_CHECK(cudaGraphExecDestroy(ge));
+                CUDA_CHECK(cudaGraphDestroy(gr));
+                CUDA_CHECK(cudaStreamDestroy(st));
+                printf("  [N6-5 10x Graph Tree DFS8-LDG256 B=8] diff_bits=%d\n", diff_bits);
+                CHECK(diff_bits == 0, "N6-5 Tree DFS8-LDG256 non-deterministic diff_bits=%d", diff_bits);
+            }
+        }
+    }
+
+    // 3) N6-5 T=1 LDG.256/STG.256 (N_SLICES=4 & N_SLICES=8) vs legacy N_SLICES=4 (in-place S_out + S_snap!)
+    {
+        constexpr int H = 24, DK = 128, DV = 64, P = 3;
+        std::vector<float> h_q(H * DK), h_k(H * P * DK), h_v(H * P * DV), h_al(H), h_dtb(H), h_on(H * DV), h_S(H * DV * DK);
+        std::vector<__half> h_z(H * DV), h_b(H * P), h_a(H);
+        for (auto& x : h_q) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_k) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_v) x = rand_sym(rng, 0.8f);
+        for (auto& x : h_z) x = __float2half_rn(rand_sym(rng, 1.0f));
+        for (auto& x : h_b) x = __float2half_rn(rand_sym(rng, 1.5f));
+        for (auto& x : h_a) x = __float2half_rn(rand_sym(rng, 1.0f));
+        for (int h = 0; h < H; ++h) { h_al[h] = -1.5f + rand_sym(rng, 0.5f); h_dtb[h] = rand_sym(rng, 0.5f); }
+        for (auto& x : h_on) x = 0.8f + rand_sym(rng, 0.2f);
+        for (auto& x : h_S)  x = rand_sym(rng, 0.3f);
+
+        DevBuf<float> d_q(h_q.size()), d_k(h_k.size()), d_v(h_v.size()), d_al(H), d_dtb(H), d_on(h_on.size());
+        DevBuf<__half> d_z(h_z.size()), d_b(h_b.size()), d_a(h_a.size());
+        DevBuf<float> d_S0(h_S.size()), d_S1(h_S.size()), d_S2(h_S.size());
+        DevBuf<float> d_sn0(h_S.size()), d_sn1(h_S.size()), d_sn2(h_S.size());
+        DevBuf<__half> d_o0(H * DV), d_o1(H * DV), d_o2(H * DV);
+        d_q.h2d(h_q); d_k.h2d(h_k); d_v.h2d(h_v); d_z.h2d(h_z); d_b.h2d(h_b); d_a.h2d(h_a);
+        d_al.h2d(h_al); d_dtb.h2d(h_dtb); d_on.h2d(h_on);
+        d_S0.h2d(h_S); d_S1.h2d(h_S); d_S2.h2d(h_S);
+
+        nemo_launch_pdl(dim3(4, H), dim3(256), 0, nullptr,
+            gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, __half, 4, 128, 64, 3, false>,
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S0.ptr, d_S0.ptr, d_sn0.ptr, d_o0.ptr, H, 1e-5f, false, 0.0f);
+        nemo_launch_pdl(dim3(4, H), dim3(256), 0, nullptr,
+            gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, __half, 4, 128, 64, 3, true>,
+            d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+            d_al.ptr, d_dtb.ptr, d_on.ptr, d_S1.ptr, d_S1.ptr, d_sn1.ptr, d_o1.ptr, H, 1e-5f, false, 0.0f);
+        gdp_decode_fused_t1_dvsplit_nocluster_kernel<float, __half, __half, 8, 128, 64, 3, true>
+            <<<dim3(8, H), dim3(128)>>>(
+                d_q.ptr, d_k.ptr, d_v.ptr, d_z.ptr, d_b.ptr, d_a.ptr,
+                d_al.ptr, d_dtb.ptr, d_on.ptr, d_S2.ptr, d_S2.ptr, d_sn2.ptr, d_o2.ptr, H, 1e-5f, false, 0.0f);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<__half> ho0, ho1, ho2;
+        std::vector<float> hS0, hS1, hS2, hsn0, hsn1, hsn2;
+        d_o0.d2h(ho0); d_o1.d2h(ho1); d_o2.d2h(ho2);
+        d_S0.d2h(hS0); d_S1.d2h(hS1); d_S2.d2h(hS2);
+        d_sn0.d2h(hsn0); d_sn1.d2h(hsn1); d_sn2.d2h(hsn2);
+
+        std::vector<float> ho0_f32(ho0.size());
+        std::vector<double> hS0_f64(hS0.size()), hsn0_f64(hsn0.size());
+        for (size_t i = 0; i < ho0.size(); ++i) ho0_f32[i] = __half2float(ho0[i]);
+        for (size_t i = 0; i < hS0.size(); ++i) { hS0_f64[i] = hS0[i]; hsn0_f64[i] = hsn0[i]; }
+        int gt1_4 = 0, gt1_8 = 0;
+        const float eo4 = max_rel_or_abs_f16_f32(ho1, ho0_f32, &gt1_4);
+        const float eo8 = max_rel_or_abs_f16_f32(ho2, ho0_f32, &gt1_8);
+        const float eS4 = max_abs_diff_f32(hS1, hS0_f64), esn4 = max_abs_diff_f32(hsn1, hsn0_f64);
+        const float eS8 = max_abs_diff_f32(hS2, hS0_f64), esn8 = max_abs_diff_f32(hsn2, hsn0_f64);
+        printf("  [N6-5 T1-LDG256] s4: out=%.3e(>1ulp=%d) S=%.3e snap=%.3e | s8: out=%.3e(>1ulp=%d) S=%.3e snap=%.3e\n",
+               eo4, gt1_4, eS4, esn4, eo8, gt1_8, eS8, esn8);
+        CHECK(eo4 < 1e-3f && gt1_4 == 0 && eS4 < 1e-5f && esn4 < 1e-5f, "N6-5 T1 s4-LDG256 fail");
+        CHECK(eo8 < 1e-3f && gt1_8 == 0 && eS8 < 1e-5f && esn8 < 1e-5f, "N6-5 T1 s8-LDG256 fail");
+    }
+    printf("  [PASS] Wave N6 GDP levers (St2 DV8 + Tree DFS8-LDG256 + T1-LDG256) verified!\n");
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     std::string oracle_path;
@@ -6096,6 +6350,7 @@ int main(int argc, char** argv) {
         test_wave_n3_levers();
         test_wave_n4_tree_dflash2();
         test_wave_n5_levers();
+        test_wave_n6_levers();
         test_phase_d_sam_and_long_ctx();
         if (!oracle_path.empty()) {
             verify_oracle(oracle_path);

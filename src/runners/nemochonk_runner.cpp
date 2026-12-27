@@ -233,8 +233,36 @@ inline int optc_nemo_async_dsa_mask() noexcept {
     return val;
 }
 
-inline bool optc_nemo_dsa_graph_if() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_DSA_GRAPH_IF", true);
+// Wave N6: Tri-state DSA Graph If control (`-1`=auto: OFF when !cold_kv && stride<=1, ON otherwise; `0`=OFF, `1`=ON)
+inline int optc_nemo_dsa_graph_if_mode() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_DSA_GRAPH_IF");
+        if (!v || !*v) return -1;
+        if ((v[0] == '0' && v[1] == '\0') || v[0] == 'f' || v[0] == 'F' || v[0] == 'n' || v[0] == 'N' ||
+            std::strcmp(v, "off") == 0 || std::strcmp(v, "OFF") == 0) {
+            return 0;
+        }
+        return 1;
+    }();
+    return val;
+}
+
+// Wave N6-2: Zero-VRAM MoE W2 prefill mode (`-1`=auto/legacy default, `0`=PREQUANT_A=false,
+// `1`=unwindowed PREQUANT_A=true, `2`=L2-hot tile-windowed `can_win_pq` in existing 24 MiB ws).
+inline int optc_nemo_exl3_w2_prefill_mode() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_NANO_EXL3_W2_PREFILL_MODE");
+        if (!v || !*v) return -1;
+        const int parsed = std::atoi(v);
+        if (parsed == -1 || parsed == 0 || parsed == 1 || parsed == 2) return parsed;
+        return -1;
+    }();
+    return val;
+}
+
+// Wave N6-6a: Allow SAM T=64 (>32) to use batched INT8-TC / decode_t64 instead of unbatched FP16_TC fallback.
+inline bool optc_nemo_sam_t64_i8tc() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_SAM_T64_I8TC", false);
     return enabled;
 }
 
@@ -1145,6 +1173,9 @@ public:
         }
         use_fp8_dsa_ = optc_nemo_fp8_dsa();
         use_vmm_kv_  = optc_nemo_env_flag("OPTC_VMM_KV", true);
+        if (const int w2_pf_mode = optc_nemo_exl3_w2_prefill_mode(); w2_pf_mode != -1) {
+            nemo_launch::exl3_set_moe_w2_prefill_mode(w2_pf_mode);
+        }
         vocab_block_embed_ = cfg_.vocab_block_embed || optc_nemo_env_flag("OPTC_VOCAB_BLOCK", false);
         kv_retrieve_stride_ = (cfg_.kv_retrieve_stride > 1)
             ? cfg_.kv_retrieve_stride
@@ -3593,7 +3624,8 @@ private:
         const int l_beg = std::max(0, layer_beg);
         const int l_end = (layer_end < 0 || layer_end > n_layers_) ? n_layers_ : layer_end;
 
-        const bool sam_exact_fp16 = is_sam_verify && (T <= 64);
+        const bool sam_t64_i8tc   = optc_nemo_sam_t64_i8tc();
+        const bool sam_exact_fp16 = is_sam_verify && (T <= 64) && !(sam_t64_i8tc && T > 32);
         const PrefillMode proj_pf_mode = (sam_exact_fp16 && T > 32) ? PrefillMode::FP16_TC : PrefillMode::AUTO;
 
         const bool use_taps = capture_taps && drafter_enabled_;
@@ -4694,7 +4726,10 @@ private:
         const int need_cnt = (want_early && (n_qsa_layers_ + n_early_tap_layers_ <= nemo_launch::kMaxDsaCondHandles))
             ? (n_qsa_layers_ + n_early_tap_layers_)
             : n_qsa_layers_;
-        if (optc_nemo_dsa_graph_if() && use_fp8_dsa_ &&
+        const int dsa_if_mode = optc_nemo_dsa_graph_if_mode();
+        const bool use_dsa_graph_if =
+            (dsa_if_mode >= 0) ? (dsa_if_mode != 0) : (cold_kv_enabled_ || kv_retrieve_stride_ > 1);
+        if (use_dsa_graph_if && use_fp8_dsa_ &&
             n_qsa_layers_ > 0 && need_cnt <= nemo_launch::kMaxDsaCondHandles) {
             arr.count = need_cnt;
             for (int q = 0; q < arr.count; ++q) {

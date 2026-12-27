@@ -299,6 +299,8 @@ extern cudaError_t exl3_moe_csr_input_had_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
     __half* X_had, int K, cudaStream_t stream);
 
+extern void exl3_set_moe_w2_prefill_mode(int mode) noexcept;
+
 extern void launch_dflash2_nvfp4_linear(
     const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
     __nv_bfloat16* Y_bf16, int T, int N, int K, cudaStream_t stream);
