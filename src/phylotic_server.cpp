@@ -19,7 +19,10 @@
 #include "optc/model_metadata.hpp"
 #include "optc/model_runner.hpp"
 #include "optc/runner_factory.hpp"
+#include "optc/runner_registry.hpp"
+#include "optc/template_runner_ref.hpp"
 #include "optc/tokenizer.hpp"
+#include "optc/vision_encoder.hpp"
 
 #if defined(__has_include)
 #if __has_include(<cuda_runtime.h>)
@@ -100,6 +103,151 @@ std::string ascii_lower_str(std::string s) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
     }
     return s;
+}
+
+std::string ascii_trim_str(std::string_view s) {
+    auto is_ws = [](char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    size_t b = 0;
+    while (b < s.size() && is_ws(s[b])) ++b;
+    size_t e = s.size();
+    while (e > b && is_ws(s[e - 1])) --e;
+    return std::string(s.substr(b, e - b));
+}
+
+bool validate_kv_mode_registry_first(
+    const std::string& explicit_runner_key,
+    const std::string& shape_name,
+    bool has_arch_family,
+    ArchFamily arch_family,
+    RequestedKvMode req_kv,
+    std::string& err_out)
+{
+    auto& reg = RunnerRegistry::instance();
+    if (!explicit_runner_key.empty()) {
+        return reg.validate_kv_mode_for_arch_key(explicit_runner_key, req_kv, err_out);
+    }
+    if (!shape_name.empty() && reg.contains(shape_name)) {
+        return reg.validate_kv_mode_for_arch_key(shape_name, req_kv, err_out);
+    }
+    if (has_arch_family && reg.contains(arch_family)) {
+        return reg.validate_kv_mode_for_arch_key(
+            detail::kv_arch_family_name(arch_family), req_kv, err_out);
+    }
+    if (has_arch_family) {
+        return validate_kv_mode_for_arch(arch_family, req_kv, err_out);
+    }
+    err_out.clear();
+    return true;
+}
+
+bool resolve_confined_vision_section_path(
+    const std::string& models_dir,
+    const std::string& raw_rel_path,
+    std::string& resolved_out,
+    std::string& err_out)
+{
+    namespace fs = std::filesystem;
+    resolved_out.clear();
+    err_out.clear();
+
+    if (models_dir.empty()) {
+        err_out = "Cannot resolve vision_section: server models_dir is not configured";
+        return false;
+    }
+    if (raw_rel_path.find('\0') != std::string::npos) {
+        err_out = "Invalid vision_section: embedded NUL character is not allowed";
+        return false;
+    }
+    const std::string trimmed = ascii_trim_str(raw_rel_path);
+    if (trimmed.empty()) {
+        err_out = "Invalid vision_section: path must be non-empty";
+        return false;
+    }
+    // Reject UNC prefixes (`\\`, `//`), leading slashes/absolute roots, and drive letters/colons (`:`).
+    if (trimmed[0] == '\\' || trimmed[0] == '/') {
+        err_out = "Invalid vision_section: absolute or UNC path is not allowed";
+        return false;
+    }
+    if (trimmed.find(':') != std::string::npos) {
+        err_out = "Invalid vision_section: drive letters and colons are not allowed";
+        return false;
+    }
+    // Reject any `..` traversal segment across both `/` and `\` separators.
+    size_t seg_start = 0;
+    while (seg_start <= trimmed.size()) {
+        const size_t sep = trimmed.find_first_of("/\\", seg_start);
+        const std::string_view seg = (sep == std::string::npos)
+            ? std::string_view(trimmed).substr(seg_start)
+            : std::string_view(trimmed).substr(seg_start, sep - seg_start);
+        if (seg == "..") {
+            err_out = "Invalid vision_section: parent traversal ('..') is not allowed";
+            return false;
+        }
+        if (sep == std::string::npos) break;
+        seg_start = sep + 1;
+    }
+
+    const fs::path rel_p(trimmed);
+    if (rel_p.is_absolute() || rel_p.has_root_name() || rel_p.has_root_directory() || rel_p.has_root_path()) {
+        err_out = "Invalid vision_section: absolute path is not allowed";
+        return false;
+    }
+    if (ascii_lower_str(rel_p.extension().string()) != ".jane") {
+        err_out = "Invalid vision_section: file must have a .jane extension";
+        return false;
+    }
+
+    std::error_code ec;
+    const fs::path base_dir = fs::weakly_canonical(fs::path(models_dir), ec);
+    if (ec || base_dir.empty() || !fs::exists(base_dir, ec) || ec || !fs::is_directory(base_dir, ec) || ec) {
+        err_out = "Invalid vision_section: server models_dir is unavailable";
+        return false;
+    }
+    const fs::path candidate = fs::weakly_canonical(base_dir / rel_p, ec);
+    if (ec || candidate.empty()) {
+        err_out = "Invalid vision_section: failed to canonicalize path";
+        return false;
+    }
+
+    auto canonical_parts = [](const fs::path& p) {
+        std::vector<std::string> parts;
+        for (const auto& comp : p) {
+            std::string s = comp.string();
+            if (s.empty() || s == ".") continue;
+            if (s == "\\") s = "/";
+#ifdef _WIN32
+            s = ascii_lower_str(s);
+#endif
+            parts.push_back(std::move(s));
+        }
+        return parts;
+    };
+    const auto base_parts = canonical_parts(base_dir);
+    const auto cand_parts = canonical_parts(candidate);
+    if (base_parts.empty() || cand_parts.size() <= base_parts.size()) {
+        err_out = "Invalid vision_section: resolved path must be strictly inside models_dir";
+        return false;
+    }
+    for (size_t i = 0; i < base_parts.size(); ++i) {
+        if (cand_parts[i] != base_parts[i]) {
+            err_out = "Invalid vision_section: resolved path escapes models_dir";
+            return false;
+        }
+    }
+
+    if (ascii_lower_str(candidate.extension().string()) != ".jane") {
+        err_out = "Invalid vision_section: resolved target must have a .jane extension";
+        return false;
+    }
+    if (!fs::exists(candidate, ec) || ec || !fs::is_regular_file(candidate, ec) || ec) {
+        err_out = "Invalid vision_section: file does not exist inside models_dir";
+        return false;
+    }
+
+    resolved_out = candidate.string();
+    return true;
 }
 
 bool parse_strict_int(const char* raw, int& out) noexcept {
@@ -263,6 +411,7 @@ struct ServerCliOptions {
 
 struct CatalogEntry {
     std::string id;
+    std::string shape_name;
     std::string catalog_key;
     std::string family;
     std::string arch_family;
@@ -283,6 +432,7 @@ struct CatalogEntry {
     std::string quant_recipe;
     std::string hf_repo_url;
     int n_layers = 0;
+    int hidden_size = 0;
     int default_max_ctx = 0;
     bool active = false;
     ActiveModelCapabilities capabilities;
@@ -450,11 +600,23 @@ std::vector<CatalogEntry> scan_models_catalog(
             } else {
                 ce.catalog_key = fname;
             }
+            ce.shape_name = pm.shape.name;
             ce.arch_family = arch_family_name(pm.shape.arch_family);
             ce.arch_family_enum = pm.shape.arch_family;
-            ce.supported_kv_modes = supported_kv_mode_names_for_arch(pm.shape.arch_family);
+            {
+                auto& reg = RunnerRegistry::instance();
+                if (!pm.shape.name.empty() && reg.contains(pm.shape.name)) {
+                    ce.supported_kv_modes = reg.supported_kv_mode_names_for_arch_key(pm.shape.name);
+                } else if (reg.contains(pm.shape.arch_family)) {
+                    ce.supported_kv_modes = reg.supported_kv_mode_names_for_arch_key(
+                        detail::kv_arch_family_name(pm.shape.arch_family));
+                } else {
+                    ce.supported_kv_modes = supported_kv_mode_names_for_arch(pm.shape.arch_family);
+                }
+            }
             ce.family = family_from_arch(pm.shape.arch_family);
             ce.n_layers = pm.shape.n_layers;
+            ce.hidden_size = pm.shape.hidden_size;
             ce.tokenizer_type = pm.shape.tokenizer_type;
             ce.chat_template = pm.shape.chat_template;
             ce.default_max_ctx = recommended_max_ctx(ce.family, mem_preset, pm.shape.n_layers, pm.default_max_ctx, cold_kv_enabled);
@@ -637,6 +799,8 @@ ActiveModelMeta build_active_model_meta(
     am.capabilities.supports_drafter = (rinfo.arch_family != "tokenizer_only");
     am.capabilities.supports_k4v4 = (rinfo.arch_family != "tokenizer_only");
     am.capabilities.supports_thinking = chat_tmpl.tags().supports_thinking;
+    am.capabilities.supports_vision = rinfo.supports_vision;
+    am.capabilities.vision_arch = rinfo.vision_arch;
     am.capabilities.max_ctx = rinfo.max_context;
     return am;
 }
@@ -752,6 +916,8 @@ static void print_cli_usage(const char* prog) {
         "  --ple-cache-mb <MiB>           Host PLE cache budget in MiB (Flash-Next CLOCK / Qwen4 low-RAM Zipf)\n"
         "  --ple-low-ram                  Enable <128 MB Zipf-pinned low-RAM PLE mode (auto on <=28 GB RAM)\n"
         "  --no-ple-low-ram               Disable automatic low-RAM PLE mode\n"
+        "  --section <name>=<path>        Attach pluggable section (repeatable, e.g. --section vision=<path.jane>, --section runner=<arch>)\n"
+        "  --vision-section <path.jane>   Convenience alias for --section vision=<path.jane>\n"
         "  --tokenizer <path.json>        Tokenizer JSON (tokenizer.json / tekken.json)\n"
         "  --host <addr>                  Bind address (default: 127.0.0.1)\n"
         "  --port <port>                  Bind port (default: 8099)\n"
@@ -1215,6 +1381,43 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         else if (std::strcmp(argv[i], "--lsa-indexer") == 0) cfg.lsa_indexer_enabled = true;
         else if (std::strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) cfg.model_id_override = argv[++i];
+        else if (std::strcmp(argv[i], "--section") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --section requires <name>=<path>\n");
+                return false;
+            }
+            const std::string raw = argv[++i];
+            const size_t eq = raw.find('=');
+            if (eq == std::string::npos) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --section '%s' (expected <non-empty-name>=<non-empty-path>)\n",
+                        raw.c_str());
+                return false;
+            }
+            const std::string sec_name = ascii_lower_str(ascii_trim_str(std::string_view(raw).substr(0, eq)));
+            const std::string sec_path = ascii_trim_str(std::string_view(raw).substr(eq + 1));
+            if (sec_name.empty() || sec_path.empty()) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --section '%s' (expected <non-empty-name>=<non-empty-path>)\n",
+                        raw.c_str());
+                return false;
+            }
+            cfg.sections[sec_name] = sec_path;
+            if (sec_name == "vision") {
+                cfg.vision_section_path = sec_path;
+            }
+        }
+        else if (std::strcmp(argv[i], "--vision-section") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --vision-section requires a non-empty .jane path\n");
+                return false;
+            }
+            const std::string vp = ascii_trim_str(argv[++i]);
+            if (vp.empty()) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --vision-section requires a non-empty .jane path\n");
+                return false;
+            }
+            cfg.vision_section_path = vp;
+            cfg.sections["vision"] = cfg.vision_section_path;
+        }
         else if (std::strcmp(argv[i], "--smoke-self-test") == 0) cfg.smoke_test = true;
     }
 
@@ -1396,11 +1599,27 @@ struct LoadedModelBundle {
 };
 
 static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
+    // Anchor Track E10 reference runner static registration against dead-stripping.
+    (void)reference_modular_runner_registered();
+
     ServerConfig cfg = in_cfg;
     bool has_parsed_meta = false;
     ParsedModelMeta parsed_meta;
     std::string tokenizer_type = "qwen4_bpe";
     std::string chat_template_name = "qwen4";
+
+    std::string explicit_runner_key;
+    if (auto it = cfg.sections.find("runner"); it != cfg.sections.end()) {
+        explicit_runner_key = RunnerRegistry::normalize_key(it->second);
+        if (explicit_runner_key.empty()) {
+            throw std::invalid_argument("Invalid --section runner: runner key must be non-empty");
+        }
+        if (!RunnerRegistry::instance().contains(explicit_runner_key)) {
+            throw std::runtime_error(
+                "Requested runner section '" + explicit_runner_key +
+                "' is not registered in RunnerRegistry");
+        }
+    }
 
     if (!cfg.model_path.empty()) {
         OptcReader rd(cfg.model_path);
@@ -1413,16 +1632,30 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
         has_parsed_meta = true;
         if (!parsed_meta.shape.tokenizer_type.empty()) tokenizer_type = parsed_meta.shape.tokenizer_type;
         if (!parsed_meta.shape.chat_template.empty())  chat_template_name = parsed_meta.shape.chat_template;
+    }
 
-        // Fail-closed KV mode validation BEFORE tokenizer load / GPU runner construction (E8-0).
+    // Fail-closed KV mode validation BEFORE tokenizer load / GPU runner construction (E8-0 / E10).
+    // Consult `RunnerRegistry::instance()` first (`--section runner=<key>` or registered `shape.name`),
+    // then fall back to built-in `validate_kv_mode_for_arch(arch_family, ...)`.
+    if (!explicit_runner_key.empty() || has_parsed_meta) {
         const RequestedKvMode req_kv = effective_requested_kv_mode(cfg);
         std::string kv_err;
-        if (!validate_kv_mode_for_arch(parsed_meta.shape.arch_family, req_kv, kv_err)) {
+        if (!validate_kv_mode_registry_first(
+                explicit_runner_key,
+                has_parsed_meta ? parsed_meta.shape.name : std::string{},
+                has_parsed_meta,
+                parsed_meta.shape.arch_family,
+                req_kv,
+                kv_err))
+        {
             throw std::invalid_argument(kv_err);
         }
-        if (cfg.defect_kv && (cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
+        if (has_parsed_meta && explicit_runner_key.empty() &&
+            !RunnerRegistry::instance().contains(parsed_meta.shape.name) &&
+            cfg.defect_kv && (cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
             (parsed_meta.shape.arch_family == ArchFamily::FLASH_NEXT_EXL3 ||
-             parsed_meta.shape.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE)) {
+             parsed_meta.shape.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE))
+        {
             throw std::invalid_argument(
                 std::string("--defect-kv with --cold-kv/--cold-kv-prefetch is not supported on '") +
                 arch_family_name(parsed_meta.shape.arch_family) + "' (use --kv-mode k4v4 or k8v8)");
@@ -1468,6 +1701,41 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
     std::unique_ptr<IModelRunner> runner = create_model_runner(
         cfg, tok, finish_tok_load, chat_tmpl, has_parsed_meta ? &parsed_meta : nullptr);
     finish_tok_load();
+
+    if (!cfg.vision_section_path.empty()) {
+        int32_t expected_hidden = has_parsed_meta ? static_cast<int32_t>(parsed_meta.shape.hidden_size) : 0;
+        if (expected_hidden <= 0) {
+            if (const auto* rb = dynamic_cast<const RunnerBase*>(runner.get())) {
+                expected_hidden = rb->expected_text_hidden_size();
+            }
+        }
+        if (expected_hidden <= 0) {
+            throw std::invalid_argument(
+                "Cannot load vision section '" + cfg.vision_section_path +
+                "': active model/runner does not declare a positive expected_text_hidden_size");
+        }
+        std::string vis_err;
+        std::unique_ptr<IVisionEncoder> vis_enc = create_cuda_vision_encoder(
+            cfg.vision_section_path, expected_hidden, vis_err);
+        if (!vis_enc) {
+            throw std::invalid_argument(
+                "Failed to load vision section '" + cfg.vision_section_path + "': " +
+                (vis_err.empty() ? "unknown error" : vis_err));
+        }
+        std::shared_ptr<IVisionEncoder> shared_enc(std::move(vis_enc));
+        std::string attach_err;
+        if (!runner->attach_vision_encoder(std::move(shared_enc), attach_err)) {
+            throw std::invalid_argument(
+                "Failed to attach vision section '" + cfg.vision_section_path + "' to active runner: " +
+                (attach_err.empty() ? "runner does not support vision" : attach_err));
+        }
+        const RunnerInfo post_attach = runner->info();
+        fprintf(cfg.check_request_only ? stderr : stdout,
+                "[OPTC-SERVER] Attached vision section: %s (arch=%s, supports_vision=%s)\n",
+                cfg.vision_section_path.c_str(),
+                post_attach.vision_arch.empty() ? "unknown" : post_attach.vision_arch.c_str(),
+                post_attach.supports_vision ? "true" : "false");
+    }
 
     LoadedModelBundle b;
     b.rinfo = runner->info();
@@ -1629,6 +1897,8 @@ private:
         RequestedKvMode kv_mode_enum = RequestedKvMode::Auto;
         std::string kv_mode; // optional: "auto" | "bf16" | "fp16" | "k8v8" | "nvfp4" | "k6v4" | "k4v4" | "defect"
         int max_ctx = 0;
+        bool has_vision_section = false;
+        std::string vision_section_path;
     };
 
     LoadedModelBundle bundle_;
@@ -1689,6 +1959,7 @@ private:
             std::move(am),
             health_extra,
             [raw]() -> std::string { return raw->telemetry_extra_json(); });
+        srv_->set_vision_capability_from_runner_info(bundle_.rinfo);
         std::shared_ptr<ITokenizer> tok_ref = bundle_.tok;
         srv_->set_tokenize_cb([tok_ref](const std::string& text) -> std::vector<int32_t> {
             return tok_ref ? tok_ref->encode(text) : std::vector<int32_t>{};
@@ -1817,6 +2088,13 @@ private:
         if (const auto* v = root.get("max_ctx"); v && v->kind == JsonVal::JNum && v->num > 0) {
             ov.max_ctx = static_cast<int>(v->num);
         }
+        if (const auto* v = root.get("vision_section"); v && v->kind != JsonVal::JNull) {
+            if (v->kind != JsonVal::JStr) {
+                return {400, "{\"error\":\"Invalid 'vision_section' (expected string)\"}"};
+            }
+            ov.has_vision_section = true;
+            ov.vision_section_path = v->str;
+        }
 
         bool expected = false;
         if (!in_progress_.compare_exchange_strong(expected, true)) {
@@ -1941,14 +2219,16 @@ private:
             }
         } else if (base_cfg.nvfp4_kv) {
             std::string tmp_err;
-            if (validate_kv_mode_for_arch(target.arch_family_enum, RequestedKvMode::Nvfp4, tmp_err)) {
+            if (validate_kv_mode_registry_first(
+                    std::string{}, target.shape_name, true, target.arch_family_enum, RequestedKvMode::Nvfp4, tmp_err)) {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Nvfp4);
             } else {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
             }
         } else if (base_cfg.requested_kv_mode == RequestedKvMode::K6v4) {
             std::string tmp_err;
-            if (validate_kv_mode_for_arch(target.arch_family_enum, RequestedKvMode::K6v4, tmp_err)) {
+            if (validate_kv_mode_registry_first(
+                    std::string{}, target.shape_name, true, target.arch_family_enum, RequestedKvMode::K6v4, tmp_err)) {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::K6v4);
             } else {
                 apply_requested_kv_mode(next_cfg, RequestedKvMode::Auto);
@@ -1957,10 +2237,13 @@ private:
             apply_requested_kv_mode(next_cfg, RequestedKvMode::K4v4);
         }
 
-        // Fail-closed KV mode validation for target architecture BEFORE unloading the active runner (E8-0).
+        // Fail-closed KV mode validation for target architecture BEFORE unloading the active runner (E8-0 / E10).
         {
             std::string kv_err;
-            if (!validate_kv_mode_for_arch(target.arch_family_enum, effective_requested_kv_mode(next_cfg), kv_err)) {
+            if (!validate_kv_mode_registry_first(
+                    std::string{}, target.shape_name, true, target.arch_family_enum,
+                    effective_requested_kv_mode(next_cfg), kv_err))
+            {
                 out_err = kv_err;
                 return next_cfg;
             }
@@ -2011,6 +2294,67 @@ private:
         next_cfg.loop_gate_mode      = base_cfg.loop_gate_mode;
         next_cfg.loop_gate_tau       = base_cfg.loop_gate_tau;
         next_cfg.loop_gate_target    = base_cfg.loop_gate_target;
+        // Propagate generic non-runner, non-vision sections; keep vision_section_path empty
+        // on model switch unless explicitly requested (and validated against target hidden_size).
+        for (const auto& kv : base_cfg.sections) {
+            if (kv.first != "vision" && kv.first != "runner") {
+                next_cfg.sections[kv.first] = kv.second;
+            }
+        }
+        if (ov.has_vision_section) {
+            std::string resolved_vis_path;
+            std::string path_err;
+            if (!resolve_confined_vision_section_path(
+                    opts_.models_dir, ov.vision_section_path, resolved_vis_path, path_err))
+            {
+                out_err = path_err;
+                return next_cfg;
+            }
+
+            // Verify target runner supports pluggable vision sections BEFORE opening/draining/unloading.
+            auto& reg = RunnerRegistry::instance();
+            std::optional<RunnerDescriptor> target_desc;
+            if (!target.shape_name.empty()) {
+                target_desc = reg.find(target.shape_name);
+            }
+            if (!target_desc.has_value()) {
+                target_desc = reg.find(target.arch_family_enum);
+            }
+            if (!target_desc.has_value() || !target_desc->supports_vision_section) {
+                out_err = "Target model '" + target.id + "' (arch='" + target.arch_family +
+                          "') does not support pluggable vision sections";
+                return next_cfg;
+            }
+
+            // Fail closed if target model does not declare a positive hidden_size.
+            if (target.hidden_size <= 0) {
+                out_err = "Invalid vision_section for '" + target.id +
+                          "': target model metadata does not declare a positive hidden_size";
+                return next_cfg;
+            }
+
+            try {
+                VisionSectionReader vrd(resolved_vis_path);
+                std::string vis_err;
+                if (!vrd.has_vision()) {
+                    out_err = "Invalid vision_section '" + ov.vision_section_path + "': missing vision section";
+                    return next_cfg;
+                }
+                if (!vrd.validate_against_text_hidden(target.hidden_size, vis_err)) {
+                    out_err = "Invalid vision_section for '" + target.id + "': " + vis_err;
+                    return next_cfg;
+                }
+                if (!vrd.validate_tensors(vis_err)) {
+                    out_err = "Invalid vision_section tensors for '" + target.id + "': " + vis_err;
+                    return next_cfg;
+                }
+            } catch (const std::exception& e) {
+                out_err = std::string("Failed to validate vision_section '") + ov.vision_section_path + "': " + e.what();
+                return next_cfg;
+            }
+            next_cfg.vision_section_path = resolved_vis_path;
+            next_cfg.sections["vision"] = resolved_vis_path;
+        }
         if (opts_.mem_preset == "24gb") {
             next_cfg.prefill_chunk_override = 4096;
         }
@@ -2170,7 +2514,7 @@ static int run_smoke_self_test(
 
     {
         auto r_chunked = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
-        auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108864\r\n\r\n");
+        auto r_big     = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 134217728\r\n\r\n");
         auto r_bad_cl  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc123\r\n\r\n");
         auto r_bad_js  = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\n{notjson}");
         auto r_trunc   = http_exchange(p, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 500\r\n\r\n{\"model\":\"m\"}", /*half_close_tx=*/true);
@@ -2181,7 +2525,7 @@ static int run_smoke_self_test(
             fprintf(stderr, "FAIL HTTP hardening!\n");
             return 1;
         }
-        printf("  [PASS 7/9] HTTP Hardening (chunked->501, >32MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
+        printf("  [PASS 7/9] HTTP Hardening (chunked->501, >64MiB->413, bad-CL/JSON/trunc->400, X-hdr->200)\n");
     }
 
     if (rinfo.is_gpu_engine) {

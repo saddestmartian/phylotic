@@ -2,6 +2,7 @@
 // ZERO CUDA headers or runtime calls!
 
 #include "optc/runner_factory.hpp"
+#include "optc/runner_registry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -210,7 +211,33 @@ std::unique_ptr<IModelRunner> create_model_runner(
     std::shared_ptr<const IChatTemplate> chat_tmpl,
     const ParsedModelMeta* parsed_meta)
 {
+    auto& registry = RunnerRegistry::instance();
+
+    // Check explicit `--section runner=<arch_key>` override first (even for synthetic/reference runs).
+    std::string explicit_runner_key;
+    if (auto it = cfg.sections.find("runner"); it != cfg.sections.end()) {
+        explicit_runner_key = RunnerRegistry::normalize_key(it->second);
+        if (explicit_runner_key.empty()) {
+            throw std::invalid_argument(
+                "create_model_runner: requested runner section key is empty or whitespace-only");
+        }
+    }
+
     if (cfg.model_path.empty() && parsed_meta == nullptr) {
+        if (!explicit_runner_key.empty()) {
+            const auto desc = registry.find(explicit_runner_key);
+            if (!desc.has_value() || desc->factory == nullptr) {
+                throw std::runtime_error(
+                    "create_model_runner: requested runner section '" + explicit_runner_key +
+                    "' is not registered in RunnerRegistry");
+            }
+            ParsedModelMeta synthetic_meta;
+            synthetic_meta.shape.name = desc->arch_key;
+            synthetic_meta.shape.chat_template = desc->default_chat_template;
+            synthetic_meta.shape.tokenizer_type = desc->default_tokenizer_type;
+            return desc->factory(
+                cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), synthetic_meta);
+        }
         return std::make_unique<TokenizerOnlyRunner>(
             cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl));
     }
@@ -218,6 +245,37 @@ std::unique_ptr<IModelRunner> create_model_runner(
         throw std::invalid_argument("create_model_runner: parsed_meta is required when --model is specified");
     }
 
+    // 1. Explicit `--section runner=<arch_key>` override (fail-closed if unknown).
+    if (!explicit_runner_key.empty()) {
+        const auto desc = registry.find(explicit_runner_key);
+        if (!desc.has_value() || desc->factory == nullptr) {
+            throw std::runtime_error(
+                "create_model_runner: requested runner section '" + explicit_runner_key +
+                "' is not registered in RunnerRegistry");
+        }
+        return desc->factory(
+            cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
+    }
+
+    // 2. Pluggable Runner #5+ lookup by string `parsed_meta->shape.name` (case-insensitive).
+    if (!parsed_meta->shape.name.empty()) {
+        if (const auto desc = registry.find(parsed_meta->shape.name);
+            desc.has_value() && desc->factory != nullptr)
+        {
+            return desc->factory(
+                cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
+        }
+    }
+
+    // 3. Dynamic override lookup by `ArchFamily` canonical key in `RunnerRegistry`.
+    if (const auto desc = registry.find(parsed_meta->shape.arch_family);
+        desc.has_value() && desc->factory != nullptr)
+    {
+        return desc->factory(
+            cfg, std::move(tok), std::move(finish_tok_load), std::move(chat_tmpl), *parsed_meta);
+    }
+
+    // 4. Built-in flagship runner fallback (100% backward compatible).
     switch (parsed_meta->shape.arch_family) {
         case ArchFamily::QWEN4_EXP:
             return create_qwen4_runner(

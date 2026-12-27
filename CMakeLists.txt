@@ -148,8 +148,12 @@ if(PHYLOTIC_ENABLE_FLASH_NEXT)
     list(APPEND _phylotic_server_runner_sources ${PHYLOTIC_FLASH_NEXT_SOURCES})
 endif()
 
+set(PHYLOTIC_VISION_SOURCES src/vision/vision_encoder.cu)
+
 add_library(phylotic-runners OBJECT
     src/runners/runner_factory.cpp
+    src/runners/template_runner_ref.cpp
+    ${PHYLOTIC_VISION_SOURCES}
     ${_phylotic_server_runner_sources}
 )
 
@@ -209,7 +213,7 @@ target_compile_options(phylotic-server PRIVATE
 target_link_libraries(phylotic-server PRIVATE
     CUDA::cudart
     CUDA::cublas
-    $<$<PLATFORM_ID:Windows>:ws2_32>
+    $<$<PLATFORM_ID:Windows>:ws2_32;ole32;windowscodecs>
     $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
 )
 
@@ -220,11 +224,13 @@ set(PHYLOTIC_PTXAS_LOG_DIR "${CMAKE_BINARY_DIR}/ptxas_logs")
 set(PHYLOTIC_PTXAS_DENSE_HYBRID_LOG "${CMAKE_BINARY_DIR}/ptxas_dense_hybrid.log")
 set(PHYLOTIC_PTXAS_NEMOCHONK_LOG "${CMAKE_BINARY_DIR}/ptxas_nemochonk.log")
 set(PHYLOTIC_PTXAS_FLASH_NEXT_LOG "${CMAKE_BINARY_DIR}/ptxas_flash_next.log")
+set(PHYLOTIC_PTXAS_VISION_LOG "${CMAKE_BINARY_DIR}/ptxas_vision.log")
 
 set(PHYLOTIC_PTXAS_QWEN4_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/qwen4.objs.txt")
 set(PHYLOTIC_PTXAS_MUSE_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/muse.objs.txt")
 set(PHYLOTIC_PTXAS_NANO_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/nano.objs.txt")
 set(PHYLOTIC_PTXAS_FLASH_NEXT_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/flash_next.objs.txt")
+set(PHYLOTIC_PTXAS_VISION_OBJS "${PHYLOTIC_PTXAS_LOG_DIR}/vision.objs.txt")
 
 function(_phylotic_json_escape raw_str out_var)
     string(REPLACE "\\" "\\\\" _s "${raw_str}")
@@ -299,6 +305,8 @@ if(PHYLOTIC_PTXAS_GATE)
         _phylotic_manifest_add_runner(_ptxas_manifest_json "flash_next"
             "${PHYLOTIC_PTXAS_FLASH_NEXT_LOG}" "${PHYLOTIC_PTXAS_FLASH_NEXT_OBJS}" ${PHYLOTIC_FLASH_NEXT_SOURCES})
     endif()
+    _phylotic_manifest_add_runner(_ptxas_manifest_json "vision"
+        "${PHYLOTIC_PTXAS_VISION_LOG}" "${PHYLOTIC_PTXAS_VISION_OBJS}" ${PHYLOTIC_VISION_SOURCES})
 
     set(PHYLOTIC_PTXAS_MANIFEST "${PHYLOTIC_PTXAS_LOG_DIR}/manifest.json")
     file(WRITE "${PHYLOTIC_PTXAS_MANIFEST}" "${_ptxas_manifest_json}\n")
@@ -554,6 +562,44 @@ if(PHYLOTIC_BUILD_TESTS)
             $<$<PLATFORM_ID:Windows>:ws2_32>
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
+
+        # Track D4 / E10 Pure-CPU Multimodal, Vision Section & Runner SDK Conformance Tests
+        phylotic_add_cpu_test(test_vision_section tests/test_vision_section.cpp inner core)
+
+        add_test(NAME py_pack_vision_jane
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pack_vision_jane.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        )
+        set_tests_properties(py_pack_vision_jane PROPERTIES
+            LABELS "inner;core;cpu"
+            ENVIRONMENT "OPTC_TEST_VISION_SECTION_BIN=$<TARGET_FILE:test_vision_section>"
+        )
+
+        phylotic_add_cpu_test(test_multimodal_api tests/test_multimodal_api.cpp inner core)
+        target_link_libraries(test_multimodal_api PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+
+        add_executable(test_runner_sdk_conformance
+            tests/test_runner_sdk_conformance.cpp
+            src/runners/runner_factory.cpp
+            src/runners/template_runner_ref.cpp
+        )
+        target_include_directories(test_runner_sdk_conformance PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_options(test_runner_sdk_conformance PRIVATE
+            $<$<CXX_COMPILER_ID:MSVC>:$<IF:$<CONFIG:Debug>,/Od,/O2> /EHsc /utf-8 /bigobj /UNDEBUG>
+            $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-O3 -UNDEBUG>
+        )
+        target_link_libraries(test_runner_sdk_conformance PRIVATE
+            $<$<PLATFORM_ID:Windows>:ws2_32;ole32;windowscodecs>
+            $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
+        )
+        add_test(NAME test_runner_sdk_conformance COMMAND $<TARGET_FILE:test_runner_sdk_conformance>)
+        set_tests_properties(test_runner_sdk_conformance PROPERTIES LABELS "inner;core;cpu")
+        list(APPEND _phylotic_inner_build_targets test_runner_sdk_conformance)
     endif()
 
     if(_scope_core OR _scope_nano)
@@ -688,6 +734,21 @@ if(PHYLOTIC_BUILD_TESTS)
                 LABELS "inner;flash_next;cpu;gpu"
             )
         endif()
+
+        if(_scope_core)
+            add_test(NAME ptxas_vision_spill_smem_gate
+                COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_ptxas_gate.py"
+                    --check "${PHYLOTIC_PTXAS_VISION_LOG}"
+                    --budgets "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/ptxas_budgets.json"
+                    --check-dynamic-smem-audit
+                    --check-sass-list "${PHYLOTIC_PTXAS_VISION_OBJS}"
+                    ${_cuobjdump_args}
+                    --repo-root "${CMAKE_CURRENT_SOURCE_DIR}"
+            )
+            set_tests_properties(ptxas_vision_spill_smem_gate PROPERTIES
+                LABELS "inner;core;cpu;gpu"
+            )
+        endif()
     endif()
 
     # =========================================================================
@@ -810,6 +871,11 @@ if(PHYLOTIC_BUILD_TESTS)
         phylotic_add_cuda_test(test_disk_kv_dma tests/test_disk_kv_dma.cu inner core)
         phylotic_add_cuda_test(test_cold_kv_tier3 tests/test_cold_kv_tier3.cu inner core)
         phylotic_add_cuda_test(test_d5_gpu_top_logprobs tests/test_d5_gpu_top_logprobs.cu inner core)
+        phylotic_add_cuda_test(test_vision_vit_ops tests/test_vision_vit_ops.cu inner core)
+        target_sources(test_vision_vit_ops PRIVATE src/vision/vision_encoder.cu)
+        target_link_libraries(test_vision_vit_ops PRIVATE
+            $<$<PLATFORM_ID:Windows>:ole32;windowscodecs>
+        )
     endif()
 
     # =========================================================================
@@ -1045,7 +1111,7 @@ if(PHYLOTIC_BUILD_TESTS)
         target_link_libraries(test_batch_spec_l2 PRIVATE
             CUDA::cudart
             CUDA::cublas
-            $<$<PLATFORM_ID:Windows>:ws2_32>
+            $<$<PLATFORM_ID:Windows>:ws2_32;ole32;windowscodecs>
             $<$<NOT:$<PLATFORM_ID:Windows>>:pthread>
         )
         add_test(NAME test_batch_spec_l2
