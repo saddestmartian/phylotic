@@ -651,28 +651,32 @@ extern void nope_mqa_kv_scatter_defect(
     uint8_t* K_pages_u2, uint8_t* V_pages_u2,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream);
+    int T, cudaStream_t stream,
+    const __half2* cb_k = nullptr);
 
 extern void nope_mqa_decode_defect_tree_plan(
     const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const DFlash2TreePlanDevice* d_plan,
     const int32_t* sparse_idx, int topk, void* scratch, __half* out,
-    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream);
+    int T_cap, int Hq, int n_splits, float scale, cudaStream_t stream,
+    const __half2* cb_k = nullptr);
 
 extern void nope_mqa_decode_defect(
     const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_idx, int topk, void* scratch, __half* out,
-    int T, int Hq, int n_splits, float scale, cudaStream_t stream);
+    int T, int Hq, int n_splits, float scale, cudaStream_t stream,
+    const __half2* cb_k = nullptr);
 
 extern void nope_mqa_prefill_defect(
     const __half* Q, const uint8_t* K_pages_u2, const uint8_t* V_pages_u2,
     const float* K_scales, const float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
     const int32_t* sparse_idx, int topk, __half* out,
-    int T, int Hq, float scale, cudaStream_t stream);
+    int T, int Hq, float scale, cudaStream_t stream,
+    const __half2* cb_k = nullptr);
 
 extern void nope_mqa_decode_tree_plan(
     bool use_k8v8,

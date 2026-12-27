@@ -11332,17 +11332,20 @@ inline void nope_mqa_decode_k4v4(
     }
 }
 
-// 5e-2) Track A A3: DEFECT-544 (Zero-Cal H128*D_128 + Lloyd-Max 2-bit, 136 B/tok/L, -48.5% Main KV VRAM)
+// 5e-2) Track A A3 + Track E E8-1: DEFECT-544 (`136 B/tok/L`, `-48.5%` Main KV VRAM)
+//       - Mode 0 (`USE_CB=false`, `cb_k==nullptr`): Zero-Cal H128*D_128 + Lloyd-Max 2-bit (`32.1 KiB` SMEM)
+//       - Mode 1 (`USE_CB=true`,  `cb_k!=nullptr`): NoPE (`N_ROT=0`) DKM1 2D-VQ K (8 KiB SMEM codebook, 0 RoPE trig)
+//                                                   + H64*D_64 LM2 V with 4x FP16 quarter-scales (`40.1 KiB` SMEM)
 //       Split-KV FlashDecode kernel (`BK = 16`, 2 B/lane coalesced K/V load, 0 WHT inside KV loop, PDL!).
 //       Reuses `nope_mqa_decode_combine_adaptive_kernel` / `nope_mqa_decode_combine_kernel` unchanged!
-template <typename QInT = __half>
+template <typename QInT = __half, bool USE_CB = false>
 __global__ __launch_bounds__(512)
 void nope_mqa_decode_defect_split_kernel(
     const QInT* __restrict__ Q,             // [T, Hq, 256]
     const uint8_t* __restrict__ K_pages_u2, // [P, 512, 64]
     const uint8_t* __restrict__ V_pages_u2, // [P, 512, 64]
-    const float* __restrict__ K_scales,     // [P, 512] (reinterpreted as __half2: half0/half1 RMS)
-    const float* __restrict__ V_scales,     // [P, 512] (reinterpreted as __half2: half0/half1 RMS)
+    const float* __restrict__ K_scales,     // [P, 512] (Mode 0: K half0/1 RMS; Mode 1: V qtr0/1 RMS)
+    const float* __restrict__ V_scales,     // [P, 512] (Mode 0: V half0/1 RMS; Mode 1: V qtr2/3 RMS)
     const int32_t* __restrict__ page_table, // [max_pages]
     const int32_t* __restrict__ pos_ids,    // [T]
     const int32_t* __restrict__ sparse_idx, // optional [T, topk]
@@ -11350,7 +11353,8 @@ void nope_mqa_decode_defect_split_kernel(
     float* __restrict__ part_m,             // [T, Hq, n_splits]
     float* __restrict__ part_l,             // [T, Hq, n_splits]
     float* __restrict__ part_o,             // [T, Hq, n_splits, 256]
-    int T, int Hq, float scale
+    int T, int Hq, float scale,
+    const __half2* __restrict__ cb_k        // optional [128, 16] __half2 (DKM1 Mode 1)
 ) {
     constexpr int D  = 256;
     constexpr int BK = 16;
@@ -11395,6 +11399,11 @@ void nope_mqa_decode_defect_split_kernel(
         return;
     }
 
+    __shared__ __align__(16) __half2 sh_cb_k[USE_CB ? optc::kernels::qsa_defect::kCodebookElemsPerHkv : 1];
+    if constexpr (USE_CB) {
+        optc::kernels::qsa_defect::detail::load_cb_k_smem(sh_cb_k, cb_k, tid, 512);
+    }
+
     float4 q_lo = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 q_hi = make_float4(0.f, 0.f, 0.f, 0.f);
     if (hq < Hq) {
@@ -11402,8 +11411,10 @@ void nope_mqa_decode_defect_split_kernel(
         float qf[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) qf[i] = to_f32(qptr[i]) * scale;
-        optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, lane * 8);
-        optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+        if constexpr (!USE_CB) {
+            optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, lane * 8);
+            optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+        }
         q_lo = make_float4(qf[0], qf[1], qf[2], qf[3]);
         q_hi = make_float4(qf[4], qf[5], qf[6], qf[7]);
     }
@@ -11419,6 +11430,7 @@ void nope_mqa_decode_defect_split_kernel(
 
     const int32_t* srow = use_sparse ? (sparse_idx + static_cast<size_t>(t) * topk) : nullptr;
     const bool is_hi    = (lane >= 16);
+    const int  qtr_id   = lane >> 3; // 0..3
 
     for (int base = beg; base < end; base += BK) {
         const int n_cur = min(BK, end - base);
@@ -11439,19 +11451,34 @@ void nope_mqa_decode_defect_split_kernel(
             const int page_id    = __ldg(page_table + (pos >> 9));
             const int slot       = pos & 511;
             const size_t tok_idx = static_cast<size_t>(page_id) * 512 + slot;
-            const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
-            const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
-            const float2 ksc2 = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
-            const float2 vsc2 = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
-            const float ksc = is_hi ? ksc2.y : ksc2.x;
-            const float vsc = is_hi ? vsc2.y : vsc2.x;
-            const uint32_t kw32 = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (lane >> 1));
-            const uint32_t vw32 = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (lane >> 1));
-            const uint32_t kw   = (lane & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
-            const uint32_t vw   = (lane & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
+            const uint32_t kw32  = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (lane >> 1));
+            const uint32_t vw32  = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (lane >> 1));
+            const uint32_t kw    = (lane & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
+            const uint32_t vw    = (lane & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
             float kf[8], vf[8];
-            optc::kernels::qsa_defect::detail::unpack8_lm2(kw, ksc, kf);
-            optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            if constexpr (!USE_CB) {
+                const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
+                const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
+                const float2 ksc2 = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
+                const float2 vsc2 = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                const float ksc = is_hi ? ksc2.y : ksc2.x;
+                const float vsc = is_hi ? vsc2.y : vsc2.x;
+                optc::kernels::qsa_defect::detail::unpack8_lm2(kw, ksc, kf);
+                optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            } else {
+                const int cb_base = lane * 64;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const float2 cv = __half22float2(sh_cb_k[cb_base + s * 16 + ((kw >> (4 * s)) & 0xFu)]);
+                    kf[2 * s + 0] = cv.x;
+                    kf[2 * s + 1] = cv.y;
+                }
+                const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(
+                    ((qtr_id >= 2) ? V_scales : K_scales) + tok_idx));
+                const float2 vsc2 = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                const float vsc   = (qtr_id & 1) ? vsc2.y : vsc2.x;
+                optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            }
             *reinterpret_cast<float4*>(&sh_K[k_j][d0 + 0]) = make_float4(kf[0], kf[1], kf[2], kf[3]);
             *reinterpret_cast<float4*>(&sh_K[k_j][d0 + 4]) = make_float4(kf[4], kf[5], kf[6], kf[7]);
             *reinterpret_cast<float4*>(&sh_V[k_j][d0 + 0]) = make_float4(vf[0], vf[1], vf[2], vf[3]);
@@ -11493,7 +11520,11 @@ void nope_mqa_decode_defect_split_kernel(
 
     if (hq < Hq) {
         float of[8] = {o_lo.x, o_lo.y, o_lo.z, o_lo.w, o_hi.x, o_hi.y, o_hi.z, o_hi.w};
-        optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+        if constexpr (!USE_CB) {
+            optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+        } else {
+            optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(of, lane);
+        }
         optc::kernels::qsa_defect::detail::apply_rademacher_8(of, lane * 8);
         const size_t sp_idx = (static_cast<size_t>(t) * Hq + hq) * n_splits + sp;
         if (lane == 0) { part_m[sp_idx] = m_i; part_l[sp_idx] = l_i; }
@@ -11514,19 +11545,29 @@ inline void nope_mqa_decode_defect(
     void* scratch, OutT* out,
     int T, int Hq = 16, int n_splits = kNopeMqaDecodeSplits,
     float scale = 0.0625f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __half2* cb_k = nullptr
 ) {
     if (T <= 0 || Hq <= 0 || Hq > 16) return;
     int eff_splits = (T > 4 && n_splits > 64) ? 64 : n_splits;
     if (eff_splits > 256) eff_splits = 256;
     const NopeMqaDecodeScratch sc = nope_mqa_bind_decode_scratch(scratch, T, Hq, 256, eff_splits);
     dim3 g_sp(eff_splits, T);
-    nemo_launch_pdl(
-        g_sp, dim3(512), 0, stream,
-        nope_mqa_decode_defect_split_kernel<QInT>,
-        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
-        page_table, pos_ids, sparse_idx, topk, eff_splits,
-        sc.part_m, sc.part_l, sc.part_o, T, Hq, scale);
+    if (cb_k != nullptr) {
+        nemo_launch_pdl(
+            g_sp, dim3(512), 0, stream,
+            nope_mqa_decode_defect_split_kernel<QInT, true>,
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, pos_ids, sparse_idx, topk, eff_splits,
+            sc.part_m, sc.part_l, sc.part_o, T, Hq, scale, cb_k);
+    } else {
+        nemo_launch_pdl(
+            g_sp, dim3(512), 0, stream,
+            nope_mqa_decode_defect_split_kernel<QInT, false>,
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, pos_ids, sparse_idx, topk, eff_splits,
+            sc.part_m, sc.part_l, sc.part_o, T, Hq, scale, static_cast<const __half2*>(nullptr));
+    }
     if (eff_splits <= 256) {
         dim3 g_cb(Hq * 4, T);
         nemo_launch_pdl(
@@ -12107,19 +12148,22 @@ inline void nope_mqa_prefill_k4v4(
         page_table, pos_ids, sparse_idx, topk, out, T, Hq, scale);
 }
 
-// 5h) Track A A3: DEFECT-544 Paged KV Scatter + Blackwell Tensor-Core Prefill (`136 B/tok/L`, 0 WHT in KV loop!)
-template <typename InT>
+// 5h) Track A A3 + Track E E8-1: DEFECT-544 Paged KV Scatter + Blackwell Tensor-Core Prefill
+//     - Mode 0 (`USE_CB=false`, `cb_k==nullptr`): Zero-Cal H128*D_128 + LM2 (`28.2 KiB` prefill SMEM)
+//     - Mode 1 (`USE_CB=true`,  `cb_k!=nullptr`): NoPE (`N_ROT=0`) DKM1 2D-VQ K + H64*D_64 LM2 V (`36.2 KiB` prefill SMEM)
+template <typename InT, bool USE_CB = false>
 __global__ __launch_bounds__(32, 8)
 void nope_mqa_kv_scatter_defect_kernel(
     const InT* __restrict__ K_in,          // [T, 256]
     const InT* __restrict__ V_in,          // [T, 256]
     uint8_t* __restrict__ K_pages_u2,      // [num_pages, 512, 64]
     uint8_t* __restrict__ V_pages_u2,      // [num_pages, 512, 64]
-    float* __restrict__ K_scales,          // [num_pages, 512] (__half2 half0/half1 RMS)
-    float* __restrict__ V_scales,          // [num_pages, 512] (__half2 half0/half1 RMS)
+    float* __restrict__ K_scales,          // [num_pages, 512] (Mode 0: K half0/1; Mode 1: V qtr0/1)
+    float* __restrict__ V_scales,          // [num_pages, 512] (Mode 0: V half0/1; Mode 1: V qtr2/3)
     const int32_t* __restrict__ page_table,// [max_pages]
     const int32_t* __restrict__ pos_ids,   // [T]
-    int T
+    int T,
+    const __half2* __restrict__ cb_k       // optional [128, 16] __half2 (DKM1 Mode 1)
 ) {
     const int t    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 0..31 (8 dims/lane)
@@ -12139,31 +12183,59 @@ void nope_mqa_kv_scatter_defect_kernel(
         vf[i] = to_f32(V_in[src_off + i]);
     }
 
-    optc::kernels::qsa_defect::detail::apply_rademacher_8(kf, d0);
-    optc::kernels::qsa_defect::detail::apply_rademacher_8(vf, d0);
-    optc::kernels::qsa_defect::detail::wht128_half_warp_8(kf, lane);
-    optc::kernels::qsa_defect::detail::wht128_half_warp_8(vf, lane);
+    if constexpr (!USE_CB) {
+        optc::kernels::qsa_defect::detail::apply_rademacher_8(kf, d0);
+        optc::kernels::qsa_defect::detail::apply_rademacher_8(vf, d0);
+        optc::kernels::qsa_defect::detail::wht128_half_warp_8(kf, lane);
+        optc::kernels::qsa_defect::detail::wht128_half_warp_8(vf, lane);
 
-    const float k_sc_f = optc::kernels::qsa_defect::detail::compute_rms_half128(kf);
-    const float v_sc_f = optc::kernels::qsa_defect::detail::compute_rms_half128(vf);
-    const float k_sc_h = __half2float(__float2half_rn(k_sc_f));
-    const float v_sc_h = __half2float(__float2half_rn(v_sc_f));
+        const float k_sc_f = optc::kernels::qsa_defect::detail::compute_rms_half128(kf);
+        const float v_sc_f = optc::kernels::qsa_defect::detail::compute_rms_half128(vf);
+        const float k_sc_h = __half2float(__float2half_rn(k_sc_f));
+        const float v_sc_h = __half2float(__float2half_rn(v_sc_f));
 
-    const uint16_t k_u16 = optc::kernels::qsa_defect::detail::pack8_lm2(kf, 1.0f / fmaxf(k_sc_h, 1e-7f));
-    const uint16_t v_u16 = optc::kernels::qsa_defect::detail::pack8_lm2(vf, 1.0f / fmaxf(v_sc_h, 1e-7f));
+        const uint16_t k_u16 = optc::kernels::qsa_defect::detail::pack8_lm2(kf, 1.0f / fmaxf(k_sc_h, 1e-7f));
+        const uint16_t v_u16 = optc::kernels::qsa_defect::detail::pack8_lm2(vf, 1.0f / fmaxf(v_sc_h, 1e-7f));
 
-    optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
-        reinterpret_cast<uint32_t*>(K_pages_u2 + tok_idx * 64), k_u16, lane);
-    optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
-        reinterpret_cast<uint32_t*>(V_pages_u2 + tok_idx * 64), v_u16, lane);
+        optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
+            reinterpret_cast<uint32_t*>(K_pages_u2 + tok_idx * 64), k_u16, lane);
+        optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
+            reinterpret_cast<uint32_t*>(V_pages_u2 + tok_idx * 64), v_u16, lane);
 
-    const float k_sc_hi = __shfl_sync(0xffffffffu, k_sc_f, 16);
-    const float v_sc_hi = __shfl_sync(0xffffffffu, v_sc_f, 16);
-    if (lane == 0) {
-        reinterpret_cast<uint32_t*>(K_scales)[tok_idx] =
-            optc::kernels::qsa_defect::detail::pack_f2_half2_u32(k_sc_f, k_sc_hi);
-        reinterpret_cast<uint32_t*>(V_scales)[tok_idx] =
-            optc::kernels::qsa_defect::detail::pack_f2_half2_u32(v_sc_f, v_sc_hi);
+        const float k_sc_hi = __shfl_sync(0xffffffffu, k_sc_f, 16);
+        const float v_sc_hi = __shfl_sync(0xffffffffu, v_sc_f, 16);
+        if (lane == 0) {
+            reinterpret_cast<uint32_t*>(K_scales)[tok_idx] =
+                optc::kernels::qsa_defect::detail::pack_f2_half2_u32(k_sc_f, k_sc_hi);
+            reinterpret_cast<uint32_t*>(V_scales)[tok_idx] =
+                optc::kernels::qsa_defect::detail::pack_f2_half2_u32(v_sc_f, v_sc_hi);
+        }
+    } else {
+        // Mode 1: Calibrated NoPE (N_ROT=0) DKM1 2D-VQ K + H64*D_64 LM2 V with 4x FP16 quarter-scales
+        float px[4], py[4];
+        optc::kernels::qsa_defect::detail::gather_4pairs_from_vec8_d256<0>(kf, lane, px, py);
+        const uint16_t k_u16 = optc::kernels::qsa_defect::detail::encode_4pairs_vq16(px, py, cb_k, lane);
+        optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
+            reinterpret_cast<uint32_t*>(K_pages_u2 + tok_idx * 64), k_u16, lane);
+
+        optc::kernels::qsa_defect::detail::apply_rademacher_8(vf, d0);
+        optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(vf, lane);
+        const float v_sc_f = optc::kernels::qsa_defect::detail::compute_rms_qtr64(vf);
+        const float v_sc_h = __half2float(__float2half_rn(v_sc_f));
+        const uint16_t v_u16 = optc::kernels::qsa_defect::detail::pack8_lm2(vf, 1.0f / fmaxf(v_sc_h, 1e-7f));
+        optc::kernels::qsa_defect::detail::store_warp_u16_as_u32x16(
+            reinterpret_cast<uint32_t*>(V_pages_u2 + tok_idx * 64), v_u16, lane);
+
+        const float vs0 = __shfl_sync(0xffffffffu, v_sc_f, 0);
+        const float vs1 = __shfl_sync(0xffffffffu, v_sc_f, 8);
+        const float vs2 = __shfl_sync(0xffffffffu, v_sc_f, 16);
+        const float vs3 = __shfl_sync(0xffffffffu, v_sc_f, 24);
+        if (lane == 0) {
+            reinterpret_cast<uint32_t*>(K_scales)[tok_idx] =
+                optc::kernels::qsa_defect::detail::pack_f2_half2_u32(vs0, vs1);
+            reinterpret_cast<uint32_t*>(V_scales)[tok_idx] =
+                optc::kernels::qsa_defect::detail::pack_f2_half2_u32(vs2, vs3);
+        }
     }
 }
 
@@ -12173,27 +12245,34 @@ inline void nope_mqa_kv_scatter_defect(
     uint8_t* K_pages_u2, uint8_t* V_pages_u2,
     float* K_scales, float* V_scales,
     const int32_t* page_table, const int32_t* pos_ids,
-    int T, cudaStream_t stream = nullptr
+    int T, cudaStream_t stream = nullptr,
+    const __half2* cb_k = nullptr
 ) {
     if (T <= 0) return;
-    nope_mqa_kv_scatter_defect_kernel<InT><<<T, 32, 0, stream>>>(
-        K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T);
+    if (cb_k != nullptr) {
+        nope_mqa_kv_scatter_defect_kernel<InT, true><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, cb_k);
+    } else {
+        nope_mqa_kv_scatter_defect_kernel<InT, false><<<T, 32, 0, stream>>>(
+            K_in, V_in, K_pages_u2, V_pages_u2, K_scales, V_scales, page_table, pos_ids, T, nullptr);
+    }
 }
 
-template <typename QInT, typename OutT>
+template <typename QInT, typename OutT, bool USE_CB = false>
 __global__ __launch_bounds__(128)
 void nope_mqa_prefill_defect_tc_kernel(
     const QInT* __restrict__ Q,             // [T, Hq, 256]
     const uint8_t* __restrict__ K_pages_u2, // [P, 512, 64]
     const uint8_t* __restrict__ V_pages_u2, // [P, 512, 64]
-    const float* __restrict__ K_scales,     // [P, 512] (__half2)
-    const float* __restrict__ V_scales,     // [P, 512] (__half2)
+    const float* __restrict__ K_scales,     // [P, 512] (Mode 0: K half0/1; Mode 1: V qtr0/1)
+    const float* __restrict__ V_scales,     // [P, 512] (Mode 0: V half0/1; Mode 1: V qtr2/3)
     const int32_t* __restrict__ page_table, // [max_pages]
     const int32_t* __restrict__ pos_ids,    // [T]
     const int32_t* __restrict__ sparse_idx, // optional [T, topk]
     int topk,
     OutT* __restrict__ out,                 // [T, Hq, 256]
-    int T, int Hq, float scale
+    int T, int Hq, float scale,
+    const __half2* __restrict__ cb_k        // optional [128, 16] __half2 (DKM1 Mode 1)
 ) {
     constexpr int HQ_MAX = 16;
     constexpr int D      = 256;
@@ -12214,6 +12293,7 @@ void nope_mqa_prefill_defect_tc_kernel(
     const int total_items = use_sparse ? topk : causal_len;
     const int32_t* srow   = use_sparse ? (sparse_idx + static_cast<size_t>(t) * topk) : nullptr;
 
+    __shared__ __align__(16) __half2 sh_cb_k[USE_CB ? optc::kernels::qsa_defect::kCodebookElemsPerHkv : 1]; // 8,192 B (Mode 1)
     __shared__ __align__(16) __half sh_Q[HQ_MAX][D_PAD]; //  8,448 B
     __shared__ __align__(16) union {
         struct {
@@ -12227,9 +12307,13 @@ void nope_mqa_prefill_defect_tc_kernel(
     __shared__ float   sh_m[HQ_MAX];                     //     64 B
     __shared__ float   sh_l[HQ_MAX];                     //     64 B
     __shared__ float   sh_alpha[HQ_MAX];                 //     64 B
-    __shared__ int32_t sh_valid[BK];                     //     64 B (total ~28.2 KB <= 48 KB!)
+    __shared__ int32_t sh_valid[BK];                     //     64 B (Mode 0: ~28.2 KB; Mode 1: ~36.4 KB <= 48 KB!)
 
-    // Load & rotate Q[0..Hq-1] ONCE into H128 * D_128 space (each warp owns 4 Q rows!)
+    if constexpr (USE_CB) {
+        optc::kernels::qsa_defect::detail::load_cb_k_smem(sh_cb_k, cb_k, tid, 128);
+    }
+
+    // Load Q[0..Hq-1] ONCE (Mode 0: rotate into H128*D_128 space; Mode 1 DKM1: raw NoPE Q * scale!)
     const QInT* q_tok = Q + static_cast<size_t>(t) * Hq * D;
     const int d0_lane = lane * 8;
     #pragma unroll
@@ -12240,8 +12324,10 @@ void nope_mqa_prefill_defect_tc_kernel(
             const QInT* qp = q_tok + static_cast<size_t>(r) * D + d0_lane;
             #pragma unroll
             for (int i = 0; i < 8; ++i) qf[i] = to_f32(qp[i]) * scale;
-            optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, d0_lane);
-            optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+            if constexpr (!USE_CB) {
+                optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, d0_lane);
+                optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+            }
             uint4 q_u4;
             auto* h2 = reinterpret_cast<__half2*>(&q_u4);
             h2[0] = __floats2half2_rn(qf[0], qf[1]);
@@ -12298,21 +12384,39 @@ void nope_mqa_prefill_defect_tc_kernel(
             const int d0    = w_idx << 3;    // 0, 8, ..., 248
             const int pos   = sh_valid[j];
             if (pos >= 0) {
-                const int page_id     = __ldg(page_table + (pos >> 9));
-                const int slot        = pos & 511;
-                const size_t tok_idx  = static_cast<size_t>(page_id) * 512 + slot;
-                const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
-                const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
-                const float2 ksc2     = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
-                const float2 vsc2     = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
-                const float ksc       = (w_idx >= 16) ? ksc2.y : ksc2.x;
-                const float vsc       = (w_idx >= 16) ? vsc2.y : vsc2.x;
-                const uint32_t kw32   = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (w_idx >> 1));
-                const uint32_t vw32   = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (w_idx >> 1));
-                const uint32_t kw     = (w_idx & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
-                const uint32_t vw     = (w_idx & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
-                *reinterpret_cast<uint4*>(&sh_u.kv.K[j][d0]) = unpack8_lm2_to_u4(kw, ksc);
-                *reinterpret_cast<uint4*>(&sh_u.kv.V[j][d0]) = unpack8_lm2_to_u4(vw, vsc);
+                const int page_id    = __ldg(page_table + (pos >> 9));
+                const int slot       = pos & 511;
+                const size_t tok_idx = static_cast<size_t>(page_id) * 512 + slot;
+                const uint32_t kw32  = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (w_idx >> 1));
+                const uint32_t vw32  = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (w_idx >> 1));
+                const uint32_t kw    = (w_idx & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
+                const uint32_t vw    = (w_idx & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
+                if constexpr (!USE_CB) {
+                    const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
+                    const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
+                    const float2 ksc2     = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
+                    const float2 vsc2     = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                    const float ksc       = (w_idx >= 16) ? ksc2.y : ksc2.x;
+                    const float vsc       = (w_idx >= 16) ? vsc2.y : vsc2.x;
+                    *reinterpret_cast<uint4*>(&sh_u.kv.K[j][d0]) = unpack8_lm2_to_u4(kw, ksc);
+                    *reinterpret_cast<uint4*>(&sh_u.kv.V[j][d0]) = unpack8_lm2_to_u4(vw, vsc);
+                } else {
+                    const int cb_base = w_idx * 64;
+                    uint4 k_u4;
+                    auto* kh2 = reinterpret_cast<__half2*>(&k_u4);
+                    kh2[0] = sh_cb_k[cb_base +  0 + ((kw >>  0) & 0xFu)];
+                    kh2[1] = sh_cb_k[cb_base + 16 + ((kw >>  4) & 0xFu)];
+                    kh2[2] = sh_cb_k[cb_base + 32 + ((kw >>  8) & 0xFu)];
+                    kh2[3] = sh_cb_k[cb_base + 48 + ((kw >> 12) & 0xFu)];
+                    *reinterpret_cast<uint4*>(&sh_u.kv.K[j][d0]) = k_u4;
+
+                    const int qtr_id      = w_idx >> 3; // 0..3
+                    const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(
+                        ((qtr_id >= 2) ? V_scales : K_scales) + tok_idx));
+                    const float2 vsc2     = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                    const float vsc       = (qtr_id & 1) ? vsc2.y : vsc2.x;
+                    *reinterpret_cast<uint4*>(&sh_u.kv.V[j][d0]) = unpack8_lm2_to_u4(vw, vsc);
+                }
             } else {
                 *reinterpret_cast<uint4*>(&sh_u.kv.K[j][d0]) = make_uint4(0u, 0u, 0u, 0u);
                 *reinterpret_cast<uint4*>(&sh_u.kv.V[j][d0]) = make_uint4(0u, 0u, 0u, 0u);
@@ -12320,7 +12424,7 @@ void nope_mqa_prefill_defect_tc_kernel(
         }
         __syncthreads();
 
-        // 1) Q[16, 256] @ K[16, 256]^T via Blackwell m16n8k16 (in H128*D_128 space!)
+        // 1) Q[16, 256] @ K[16, 256]^T via Blackwell m16n8k16
         {
             const int n_off = (warp >> 1) * 8;
             const int k_beg = (warp & 1) * 128;
@@ -12405,7 +12509,7 @@ void nope_mqa_prefill_defect_tc_kernel(
         __syncthreads();
     }
 
-    // 4) Normalize into FP32 sh_u.O_rot, then inverse H128 * D_128 per row -> OutT[t, Hq, 256]
+    // 4) Normalize into FP32 sh_u.O_rot, then inverse (H128*D_128 for Mode 0 / H64*D_64 for Mode 1) -> OutT[t, Hq, 256]
     const float inv_l0 = (sh_l[g] > 0.0f)     ? (1.0f / sh_l[g])     : 0.0f;
     const float inv_l1 = (sh_l[g + 8] > 0.0f) ? (1.0f / sh_l[g + 8]) : 0.0f;
     const int w_d0 = warp * 64;
@@ -12427,7 +12531,11 @@ void nope_mqa_prefill_defect_tc_kernel(
             const float4 v0 = *reinterpret_cast<const float4*>(&sh_u.O_rot[r][d0_lane + 0]);
             const float4 v1 = *reinterpret_cast<const float4*>(&sh_u.O_rot[r][d0_lane + 4]);
             float of[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
-            optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+            if constexpr (!USE_CB) {
+                optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+            } else {
+                optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(of, lane);
+            }
             optc::kernels::qsa_defect::detail::apply_rademacher_8(of, d0_lane);
             OutT* dst = o_tok + static_cast<size_t>(r) * D + d0_lane;
             #pragma unroll
@@ -12447,12 +12555,19 @@ inline void nope_mqa_prefill_defect(
     int T,
     int Hq = 16,
     float scale = 0.0625f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __half2* cb_k = nullptr
 ) {
     if (T <= 0 || Hq <= 0 || Hq > 16) return;
-    nope_mqa_prefill_defect_tc_kernel<QInT, OutT><<<T, 128, 0, stream>>>(
-        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
-        page_table, pos_ids, sparse_idx, topk, out, T, Hq, scale);
+    if (cb_k != nullptr) {
+        nope_mqa_prefill_defect_tc_kernel<QInT, OutT, true><<<T, 128, 0, stream>>>(
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, pos_ids, sparse_idx, topk, out, T, Hq, scale, cb_k);
+    } else {
+        nope_mqa_prefill_defect_tc_kernel<QInT, OutT, false><<<T, 128, 0, stream>>>(
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, pos_ids, sparse_idx, topk, out, T, Hq, scale, nullptr);
+    }
 }
 
 // ============================================================================
@@ -16045,15 +16160,16 @@ inline void nope_mqa_decode_k4v4_tree_plan(
         sparse_idx, topk, scratch, out, T_cap, Hq, n_splits, scale, stream);
 }
 
-// Track A A3: DEFECT-544 Tree-DFlash2 Split-KV Decode (reuses `nope_mqa_decode_combine_adaptive_kernel` unchanged!)
-template <typename QInT = __half>
+// Track A A3 + Track E E8-1: DEFECT-544 Tree-DFlash2 Split-KV Decode (Mode 0 Zero-Cal & Mode 1 NoPE DKM1)
+// Reuses `nope_mqa_decode_combine_adaptive_kernel` unchanged!
+template <typename QInT = __half, bool USE_CB = false>
 static __global__ __launch_bounds__(512)
 void nope_mqa_decode_defect_tree_split_kernel(
     const QInT* __restrict__ Q,                  // [T_cap, Hq, 256]
     const uint8_t* __restrict__ K_pages_u2,      // [P, 512, 64]
     const uint8_t* __restrict__ V_pages_u2,      // [P, 512, 64]
-    const float* __restrict__ K_scales,          // [P, 512] (__half2)
-    const float* __restrict__ V_scales,          // [P, 512] (__half2)
+    const float* __restrict__ K_scales,          // [P, 512] (Mode 0: K half0/1; Mode 1: V qtr0/1)
+    const float* __restrict__ V_scales,          // [P, 512] (Mode 0: V half0/1; Mode 1: V qtr2/3)
     const int32_t* __restrict__ page_table,      // [max_pages]
     const int32_t* __restrict__ d_anchor_pos,    // [1]
     const int32_t* __restrict__ d_tree_depth,    // [T_cap]
@@ -16064,7 +16180,8 @@ void nope_mqa_decode_defect_tree_split_kernel(
     float* __restrict__ part_m,                  // [T_cap, Hq, n_splits]
     float* __restrict__ part_l,                  // [T_cap, Hq, n_splits]
     float* __restrict__ part_o,                  // [T_cap, Hq, n_splits, 256]
-    int T_cap, int Hq, float scale
+    int T_cap, int Hq, float scale,
+    const __half2* __restrict__ cb_k             // optional [128, 16] __half2 (DKM1 Mode 1)
 ) {
     constexpr int D  = 256;
     constexpr int BK = 16;
@@ -16126,6 +16243,11 @@ void nope_mqa_decode_defect_tree_split_kernel(
         return;
     }
 
+    __shared__ __align__(16) __half2 sh_cb_k[USE_CB ? optc::kernels::qsa_defect::kCodebookElemsPerHkv : 1];
+    if constexpr (USE_CB) {
+        optc::kernels::qsa_defect::detail::load_cb_k_smem(sh_cb_k, cb_k, tid, 512);
+    }
+
     float4 q_lo = make_float4(0.f, 0.f, 0.f, 0.f);
     float4 q_hi = make_float4(0.f, 0.f, 0.f, 0.f);
     if (hq < Hq) {
@@ -16133,8 +16255,10 @@ void nope_mqa_decode_defect_tree_split_kernel(
         float qf[8];
         #pragma unroll
         for (int i = 0; i < 8; ++i) qf[i] = to_f32(qptr[i]) * scale;
-        optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, lane * 8);
-        optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+        if constexpr (!USE_CB) {
+            optc::kernels::qsa_defect::detail::apply_rademacher_8(qf, lane * 8);
+            optc::kernels::qsa_defect::detail::wht128_half_warp_8(qf, lane);
+        }
         q_lo = make_float4(qf[0], qf[1], qf[2], qf[3]);
         q_hi = make_float4(qf[4], qf[5], qf[6], qf[7]);
     }
@@ -16150,6 +16274,7 @@ void nope_mqa_decode_defect_tree_split_kernel(
 
     const int32_t* srow = use_sparse ? (sparse_idx + static_cast<size_t>(t) * topk) : nullptr;
     const bool is_hi    = (lane >= 16);
+    const int  qtr_id   = lane >> 3; // 0..3
 
     for (int base = beg; base < end; base += BK) {
         const int n_cur = min(BK, end - base);
@@ -16177,22 +16302,37 @@ void nope_mqa_decode_defect_tree_split_kernel(
         const int d0  = lane * 8;
         const int pos = sh_valid[k_j];
         if (pos >= 0) {
-            const int page_id     = __ldg(page_table + (pos >> 9));
-            const int slot        = pos & 511;
-            const size_t tok_idx  = static_cast<size_t>(page_id) * 512 + slot;
-            const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
-            const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
-            const float2 ksc2     = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
-            const float2 vsc2     = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
-            const float ksc       = is_hi ? ksc2.y : ksc2.x;
-            const float vsc       = is_hi ? vsc2.y : vsc2.x;
-            const uint32_t kw32   = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (lane >> 1));
-            const uint32_t vw32   = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (lane >> 1));
-            const uint32_t kw     = (lane & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
-            const uint32_t vw     = (lane & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
+            const int page_id    = __ldg(page_table + (pos >> 9));
+            const int slot       = pos & 511;
+            const size_t tok_idx = static_cast<size_t>(page_id) * 512 + slot;
+            const uint32_t kw32  = __ldg(reinterpret_cast<const uint32_t*>(K_pages_u2 + tok_idx * 64) + (lane >> 1));
+            const uint32_t vw32  = __ldg(reinterpret_cast<const uint32_t*>(V_pages_u2 + tok_idx * 64) + (lane >> 1));
+            const uint32_t kw    = (lane & 1) ? (kw32 >> 16) : (kw32 & 0xFFFFu);
+            const uint32_t vw    = (lane & 1) ? (vw32 >> 16) : (vw32 & 0xFFFFu);
             float kf[8], vf[8];
-            optc::kernels::qsa_defect::detail::unpack8_lm2(kw, ksc, kf);
-            optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            if constexpr (!USE_CB) {
+                const uint32_t ks_u32 = __ldg(reinterpret_cast<const uint32_t*>(K_scales + tok_idx));
+                const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(V_scales + tok_idx));
+                const float2 ksc2     = __half22float2(*reinterpret_cast<const __half2*>(&ks_u32));
+                const float2 vsc2     = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                const float ksc       = is_hi ? ksc2.y : ksc2.x;
+                const float vsc       = is_hi ? vsc2.y : vsc2.x;
+                optc::kernels::qsa_defect::detail::unpack8_lm2(kw, ksc, kf);
+                optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            } else {
+                const int cb_base = lane * 64;
+                #pragma unroll
+                for (int s = 0; s < 4; ++s) {
+                    const float2 cv = __half22float2(sh_cb_k[cb_base + s * 16 + ((kw >> (4 * s)) & 0xFu)]);
+                    kf[2 * s + 0] = cv.x;
+                    kf[2 * s + 1] = cv.y;
+                }
+                const uint32_t vs_u32 = __ldg(reinterpret_cast<const uint32_t*>(
+                    ((qtr_id >= 2) ? V_scales : K_scales) + tok_idx));
+                const float2 vsc2 = __half22float2(*reinterpret_cast<const __half2*>(&vs_u32));
+                const float vsc   = (qtr_id & 1) ? vsc2.y : vsc2.x;
+                optc::kernels::qsa_defect::detail::unpack8_lm2(vw, vsc, vf);
+            }
             *reinterpret_cast<float4*>(&sh_K[k_j][d0 + 0]) = make_float4(kf[0], kf[1], kf[2], kf[3]);
             *reinterpret_cast<float4*>(&sh_K[k_j][d0 + 4]) = make_float4(kf[4], kf[5], kf[6], kf[7]);
             *reinterpret_cast<float4*>(&sh_V[k_j][d0 + 0]) = make_float4(vf[0], vf[1], vf[2], vf[3]);
@@ -16234,7 +16374,11 @@ void nope_mqa_decode_defect_tree_split_kernel(
 
     if (hq < Hq) {
         float of[8] = {o_lo.x, o_lo.y, o_lo.z, o_lo.w, o_hi.x, o_hi.y, o_hi.z, o_hi.w};
-        optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+        if constexpr (!USE_CB) {
+            optc::kernels::qsa_defect::detail::wht128_half_warp_8(of, lane);
+        } else {
+            optc::kernels::qsa_defect::detail::wht64_qtr_warp_8(of, lane);
+        }
         optc::kernels::qsa_defect::detail::apply_rademacher_8(of, lane * 8);
         const size_t sp_idx = (static_cast<size_t>(t) * Hq + hq) * n_splits + sp;
         if (lane == 0) { part_m[sp_idx] = m_i; part_l[sp_idx] = l_i; }
@@ -16257,20 +16401,31 @@ inline void nope_mqa_decode_defect_tree(
     void* scratch, OutT* out,
     int T_cap, int Hq = 16, int n_splits = kNopeMqaDecodeSplits,
     float scale = 0.0625f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __half2* cb_k = nullptr
 ) {
     if (T_cap <= 0 || Hq <= 0 || Hq > 16) return;
     int eff_splits = (T_cap > 4 && n_splits > 64) ? 64 : n_splits;
     if (eff_splits > 256) eff_splits = 256;
     const NopeMqaDecodeScratch sc = nope_mqa_bind_decode_scratch(scratch, T_cap, Hq, 256, eff_splits);
     dim3 g_sp(eff_splits, T_cap);
-    nemo_launch_pdl(
-        g_sp, dim3(512), 0, stream,
-        nope_mqa_decode_defect_tree_split_kernel<QInT>,
-        Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
-        page_table, d_anchor_pos, d_tree_depth, d_ancestor_mask, d_tree_size,
-        sparse_idx, topk, eff_splits,
-        sc.part_m, sc.part_l, sc.part_o, T_cap, Hq, scale);
+    if (cb_k != nullptr) {
+        nemo_launch_pdl(
+            g_sp, dim3(512), 0, stream,
+            nope_mqa_decode_defect_tree_split_kernel<QInT, true>,
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, d_anchor_pos, d_tree_depth, d_ancestor_mask, d_tree_size,
+            sparse_idx, topk, eff_splits,
+            sc.part_m, sc.part_l, sc.part_o, T_cap, Hq, scale, cb_k);
+    } else {
+        nemo_launch_pdl(
+            g_sp, dim3(512), 0, stream,
+            nope_mqa_decode_defect_tree_split_kernel<QInT, false>,
+            Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
+            page_table, d_anchor_pos, d_tree_depth, d_ancestor_mask, d_tree_size,
+            sparse_idx, topk, eff_splits,
+            sc.part_m, sc.part_l, sc.part_o, T_cap, Hq, scale, static_cast<const __half2*>(nullptr));
+    }
     if (eff_splits <= 256) {
         dim3 g_cb(Hq * 4, T_cap);
         nemo_launch_pdl(
@@ -16300,7 +16455,8 @@ inline void nope_mqa_decode_defect_tree_plan(
     void* scratch, OutT* out,
     int T_cap, int Hq = 16, int n_splits = kNopeMqaDecodeSplits,
     float scale = 0.0625f,
-    cudaStream_t stream = nullptr
+    cudaStream_t stream = nullptr,
+    const __half2* cb_k = nullptr
 ) {
     nope_mqa_decode_defect_tree<QInT, OutT>(
         Q, K_pages_u2, V_pages_u2, K_scales, V_scales,
@@ -16309,7 +16465,7 @@ inline void nope_mqa_decode_defect_tree_plan(
         tree_plan_field_ptr<int32_t>(d_plan, offsetof(TreePlanT, depth)),
         tree_plan_field_ptr<uint32_t>(d_plan, offsetof(TreePlanT, ancestor_mask)),
         tree_plan_field_ptr<int32_t>(d_plan, offsetof(TreePlanT, size)),
-        sparse_idx, topk, scratch, out, T_cap, Hq, n_splits, scale, stream);
+        sparse_idx, topk, scratch, out, T_cap, Hq, n_splits, scale, stream, cb_k);
 }
 
 // ----------------------------------------------------------------------------

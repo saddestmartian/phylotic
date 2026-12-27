@@ -60,6 +60,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -657,6 +658,16 @@ inline bool optc_nemo_batch_no_graph() noexcept {
     return disabled;
 }
 
+inline bool optc_nemo_batch_draft_graph() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_BATCH_DRAFT_GRAPH", true);
+    return enabled;
+}
+
+inline bool optc_nemo_batch_spec_graph() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_BATCH_SPEC_GRAPH", true);
+    return enabled;
+}
+
 struct StopStringFilter {
     const std::vector<std::string>* stops = nullptr;
     size_t max_stop_len = 0;
@@ -838,6 +849,7 @@ struct QsaKvLayerState {
     __half*  K_idx_pages        = nullptr; // [P, 512, 128] FP16 (legacy fallback when OPTC_NANO_FP8_DSA=0)
     uint8_t* K_idx_pages_fp8    = nullptr; // [P, 512, 128] FP8 E4M3 (default OPTC_NANO_FP8_DSA=1)
     uint8_t* K_idx_scales_ue8m0 = nullptr; // [P, 512] UE8M0 (default OPTC_NANO_FP8_DSA=1)
+    const __half2* defect_cb_k  = nullptr; // optional [128, 16] __half2 (NoPE DEFECT Mode 1 DKM1)
 };
 
 // Wave 2B Lever #4: Per-layer CUDA VMM lazy physical backing for QSA KV & DSA pools
@@ -1174,6 +1186,11 @@ public:
     {
         auto t_boot0 = std::chrono::steady_clock::now();
 
+        if (cfg_.nvfp4_kv) {
+            throw std::runtime_error(
+                "NemoChonkRunner: --kv-mode nvfp4 is not yet supported on Mistral 5 Nano "
+                "(supported: fp16, k8v8, k4v4, defect)");
+        }
         if (cfg_.defect_kv) {
             kv_mode_ = KvMode::DEFECT;
         } else if (cfg_.k4v4_only_kv) {
@@ -1182,6 +1199,10 @@ public:
             kv_mode_ = KvMode::FP16;
         } else {
             kv_mode_ = KvMode::K8V8;
+        }
+        if (!cfg_.defect_kv_codebook_path.empty() && kv_mode_ != KvMode::DEFECT) {
+            fprintf(stderr,
+                    "[nemochonk] Warning: --defect-kv-codebook ignored because --kv-mode defect is not active.\n");
         }
         use_fp8_dsa_ = optc_nemo_fp8_dsa();
         use_vmm_kv_  = optc_nemo_env_flag("OPTC_VMM_KV", true);
@@ -1470,7 +1491,7 @@ public:
             std::string(cold_kv_enabled_ ? (cold_kv_prefetch_ ? " + ColdKV-v2(8tok,L-3/4)" : " + ColdKV-v2(8tok)") : "") +
             ((kv_retrieve_stride_ > 1) ? (" + StrideKV(s=" + std::to_string(kv_retrieve_stride_) + ")") : "");
         info_.kv_label      = ((kv_mode_ == KvMode::DEFECT)
-                                ? (std::string("DEFECT-544 (2.13 BPE, 8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
+                                ? (std::string(d_defect_kv_cb_ != nullptr ? "DEFECT-544 DKM1 (2.13 BPE, 8L NoPE Sparse MQA " : "DEFECT-544 (2.13 BPE, 8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
                             : (kv_mode_ == KvMode::K8V8)
                                 ? (std::string("K8V8-only (8L NoPE Sparse MQA ") + dsa_tag + " + 32L GDP P=3)")
                             : (kv_mode_ == KvMode::K4V4)
@@ -1508,7 +1529,15 @@ public:
             if (!ec) model_file_size = static_cast<uint64_t>(sz);
             disk_model_fp_ = DiskKvCache::make_model_fingerprint(
                 info_.model_id, info_.arch_family, model_file_size);
+            std::string defect_cb_tag;
+            if (kv_mode_ == KvMode::DEFECT && defect_kv_cb_hash_ != 0ULL) {
+                char hbuf[32];
+                std::snprintf(hbuf, sizeof(hbuf), "_dkm1_%08x",
+                              static_cast<uint32_t>(defect_kv_cb_hash_ & 0xFFFFFFFFu));
+                defect_cb_tag = hbuf;
+            }
             disk_kv_mode_ = std::string(kv_mode_ == KvMode::DEFECT ? "defect" : (kv_mode_ == KvMode::K8V8 ? "k8v8" : (kv_mode_ == KvMode::K4V4 ? "k4v4" : "fp16")))
+                          + defect_cb_tag
                           + (use_fp8_dsa_ ? "_fp8dsa" : "_fp16dsa")
                           + (drafter_enabled_ ? ("_df2_" + std::to_string(dflash_cfg_.n_layers) + "l") : "_nodf2");
             if (!cfg_.kv_cache_dir.empty()) {
@@ -1556,7 +1585,7 @@ public:
             "Drafter=%s | VRAM %.2f / %.2f GiB\n",
             info_.model_id.c_str(), n_layers_, n_gdp_layers_, n_qsa_layers_,
             n_moe_layers_, E_, top_k_, H_, V_, boot_ms_,
-            (kv_mode_ == KvMode::DEFECT ? "DEFECT-544" : (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16"))),
+            (kv_mode_ == KvMode::DEFECT ? (d_defect_kv_cb_ != nullptr ? "DEFECT-544(DKM1)" : "DEFECT-544") : (kv_mode_ == KvMode::K8V8 ? "K8V8" : (kv_mode_ == KvMode::K4V4 ? "K4V4" : "FP16"))),
             dsa_tag, max_ctx_, prefill_chunk_,
             vmm_kv_active_ ? "ON" : (use_vmm_kv_ ? "FALLBACK" : "OFF"),
             static_cast<double>(vmm_res_b) / 1048576.0,
@@ -2362,6 +2391,64 @@ private:
                 std::max(1, std::min(nemo_batch::kNemoBatchMaxSlots, want_cap)));
         }
 
+        // Track E E8-1: Optional calibrated NoPE (`N_ROT=0`) DKM1 2D-VQ codebook (`--defect-kv-codebook` or `OPTC_DEFECT_KV_CODEBOOK`).
+        // Fail closed on missing/malformed/mismatched codebook BEFORE allocating runtime VRAM!
+        std::vector<__half2> h_defect_kv_cb;
+        std::string defect_dkm_path;
+        d_defect_kv_cb_    = nullptr;
+        defect_kv_cb_hash_ = 0ULL;
+        if (kv_mode_ == KvMode::DEFECT && n_qsa_layers_ > 0) {
+            defect_dkm_path = cfg_.defect_kv_codebook_path;
+            if (defect_dkm_path.empty()) {
+                if (const char* env_dkm = std::getenv("OPTC_DEFECT_KV_CODEBOOK")) {
+                    if (env_dkm[0] != '\0') defect_dkm_path = env_dkm;
+                }
+            }
+            if (!defect_dkm_path.empty()) {
+                std::ifstream f(defect_dkm_path, std::ios::binary);
+                if (!f) {
+                    throw std::runtime_error("NemoChonk DEFECT Main KV: cannot open DKM1 codebook: " + defect_dkm_path);
+                }
+                char magic[4] = {};
+                uint32_t hdr_u[6] = {};
+                float cb_theta = 0.0f;
+                uint32_t res[4] = {};
+                f.read(magic, 4);
+                f.read(reinterpret_cast<char*>(hdr_u), sizeof(hdr_u));
+                f.read(reinterpret_cast<char*>(&cb_theta), sizeof(float));
+                f.read(reinterpret_cast<char*>(res), sizeof(res));
+                if (!f || std::memcmp(magic, "DKM1", 4) != 0 ||
+                    hdr_u[0] != 1u ||
+                    hdr_u[1] != static_cast<uint32_t>(n_qsa_layers_) ||
+                    hdr_u[2] != static_cast<uint32_t>(qsa_hkv_) ||
+                    hdr_u[3] != 256u ||
+                    hdr_u[4] != 0u ||
+                    hdr_u[5] != 16u ||
+                    !std::isfinite(cb_theta)) {
+                    throw std::runtime_error(
+                        "NemoChonk DEFECT Main KV: invalid or mismatched NoPE (n_rot=0) DKM1 codebook header in " +
+                        defect_dkm_path + " (expected DKM1 v1, n_layers=" + std::to_string(n_qsa_layers_) +
+                        ", Hkv=" + std::to_string(qsa_hkv_) + ", D=256, n_rot=0, K=16)");
+                }
+                constexpr size_t kElemsPerHkv = 128ULL * 16ULL; // 2,048 __half2 = 8 KiB
+                const size_t n_h2 = static_cast<size_t>(n_qsa_layers_) * static_cast<size_t>(qsa_hkv_) * kElemsPerHkv;
+                h_defect_kv_cb.resize(n_h2);
+                f.read(reinterpret_cast<char*>(h_defect_kv_cb.data()),
+                       static_cast<std::streamsize>(n_h2 * sizeof(__half2)));
+                if (!f) {
+                    throw std::runtime_error(
+                        "NemoChonk DEFECT Main KV: truncated DKM1 centroid payload in " + defect_dkm_path);
+                }
+                uint64_t h64 = 14695981039346656037ULL;
+                const uint8_t* cb_bytes = reinterpret_cast<const uint8_t*>(h_defect_kv_cb.data());
+                for (size_t bi = 0; bi < n_h2 * sizeof(__half2); ++bi) {
+                    h64 ^= static_cast<uint64_t>(cb_bytes[bi]);
+                    h64 *= 1099511628211ULL;
+                }
+                defect_kv_cb_hash_ = (h64 == 0ULL) ? 1ULL : h64;
+            }
+        }
+
         // Compute exact runtime VRAM budget for a given `pf_chunk`, auto-shrinking `prefill_chunk_`
         // (`2048 -> 1024 -> 512 -> 256`) at high context (`256K-1M`) to keep peak VRAM <= 30.8 GiB!
         auto compute_arena_need = [&](int pf_chunk, int& out_T_max, int& out_dsa_batch,
@@ -2440,6 +2527,9 @@ private:
             add_sz(static_cast<size_t>(num_kv_pages_) * sizeof(int32_t));
             if (drafter_enabled_ && use_tree_dflash_ && n_qsa_layers_ > 0) {
                 add_sz(static_cast<size_t>(n_qsa_layers_) * sizeof(void*) * 8);
+            }
+            if (!h_defect_kv_cb.empty()) {
+                add_sz(h_defect_kv_cb.size() * sizeof(__half2));
             }
 
             // 3) Target activation & kernel workspaces
@@ -2832,6 +2922,24 @@ private:
                     kv.K_idx_scales_ue8m0 = nullptr;
                 }
             }
+        }
+
+        if (!h_defect_kv_cb.empty() && n_qsa_layers_ > 0) {
+            constexpr size_t kElemsPerHkv = 128ULL * 16ULL;
+            d_defect_kv_cb_ = runtime_arena_->alloc_typed<__half2>(h_defect_kv_cb.size());
+            OPTC_CK(cudaMemcpyAsync(
+                d_defect_kv_cb_, h_defect_kv_cb.data(),
+                h_defect_kv_cb.size() * sizeof(__half2), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+            for (int q = 0; q < n_qsa_layers_; ++q) {
+                qsa_kv_[static_cast<size_t>(q)].defect_cb_k =
+                    d_defect_kv_cb_ + static_cast<size_t>(q) * static_cast<size_t>(qsa_hkv_) * kElemsPerHkv;
+            }
+            std::fprintf(stderr,
+                "[nemochonk] DEFECT Track 2 Main KV (NoPE N_ROT=0, 136 B/tok) loaded calibrated DKM1 codebook: %s (%.1f KiB, hash=%08x)\n",
+                defect_dkm_path.c_str(),
+                static_cast<double>(h_defect_kv_cb.size() * sizeof(__half2)) / 1024.0,
+                static_cast<uint32_t>(defect_kv_cb_hash_ & 0xFFFFFFFFu));
         }
 
         // Track D3b (`A7-v2`): Initialize solo 8-token micro-page Cold-KV (`NANO_K8V8_8TOK_H1` / `NANO_K4V4_8TOK_H1`)
@@ -4100,7 +4208,7 @@ private:
                     nope_mqa_kv_scatter_defect(
                         d_qsa_k_, d_qsa_v_,
                         kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
-                        d_page_table_, scatter_pos_ptr, T, stream);
+                        d_page_table_, scatter_pos_ptr, T, stream, kv.defect_cb_k);
                 } else {
                     nope_mqa_kv_scatter_k4v4(
                         d_qsa_k_, d_qsa_v_,
@@ -4180,18 +4288,18 @@ private:
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_tree_plan_, d_topk_dst, idx_budget_,
                             d_qsa_dec_scratch_, d_qsa_o_,
-                            T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream);
+                            T, qsa_hq_, kNopeMqaDecodeSplits, attn_scale, stream, kv.defect_cb_k);
                     } else if (use_mqa_decode_path) {
                         nope_mqa_decode_defect(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_pos_ids_, d_topk_dst, idx_budget_,
                             d_qsa_dec_scratch_, d_qsa_o_,
-                            T, qsa_hq_, mqa_dec_splits, attn_scale, stream);
+                            T, qsa_hq_, mqa_dec_splits, attn_scale, stream, kv.defect_cb_k);
                     } else {
                         nope_mqa_prefill_defect(
                             d_qsa_q_, kv.K_pages_u4, kv.V_pages_u4, kv.K_scales, kv.V_scales,
                             d_page_table_, d_pos_ids_, d_topk_dst, idx_budget_,
-                            d_qsa_o_, T, qsa_hq_, attn_scale, stream);
+                            d_qsa_o_, T, qsa_hq_, attn_scale, stream, kv.defect_cb_k);
                     }
                 } else if (kv_mode_ == KvMode::K4V4) {
                     if (is_tree_verify) {
@@ -10750,6 +10858,24 @@ private:
             cudaMemcpyDeviceToHost, stream));
     }
 
+    void destroy_batch_spec_graphs() noexcept {
+        for (auto& kv : batch_draft_graphs_) {
+            if (kv.second != nullptr) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        batch_draft_graphs_.clear();
+        for (auto& kv : batch_spec_verify_graphs_) {
+            if (kv.second != nullptr) {
+                cudaGraphExecDestroy(kv.second);
+            }
+        }
+        batch_spec_verify_graphs_.clear();
+        batch_graph_spec_arena_      = nullptr;
+        batch_graph_draft_slab_ptrs_ = nullptr;
+        batch_graph_spec_logits_     = nullptr;
+    }
+
     void destroy_batch_graphs() noexcept {
         for (int b = 0; b < nemo_batch::kNemoBatchNumBuckets; ++b) {
             if (batch_decode_graphs_[b].exec) {
@@ -10761,11 +10887,13 @@ private:
                 batch_decode_graphs_[b].graph = nullptr;
             }
         }
+        destroy_batch_spec_graphs();
         batch_graph_kv_pool_base_ = nullptr;
         batch_graph_block_tables_ = nullptr;
         batch_graph_max_slots_    = 0;
         batch_graph_bt_stride_    = 0;
         batch_graph_slab_ptrs_    = nullptr;
+        batch_graph_cold_kv_      = nullptr;
     }
 
     static int batch_bucket_index(int B) noexcept {
@@ -11396,13 +11524,14 @@ private:
     cudaGraphExec_t ensure_batch_decode_graph(int bucket_idx, const nemo_batch::NemoBatchKvPoolDesc& kv_desc) {
         if (bucket_idx < 0 || bucket_idx >= nemo_batch::kNemoBatchNumBuckets) return nullptr;
 
-        // Invalidate cached graphs if backing pool/slab descriptors changed
+        // Invalidate cached graphs if backing pool/slab/Cold-KV descriptors changed
         if (batch_graph_kv_pool_base_ != kv_desc.pool_base ||
             batch_graph_block_tables_ != kv_desc.d_block_tables ||
             batch_graph_max_slots_    != kv_desc.max_slots ||
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
             batch_graph_slab_ptrs_    != slab_desc_.d_slot_ptrs ||
-            batch_graph_kv_mode_      != batch_kv_mode_) {
+            batch_graph_kv_mode_      != batch_kv_mode_ ||
+            batch_graph_cold_kv_      != batch_cold_kv_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
             batch_graph_block_tables_ = kv_desc.d_block_tables;
@@ -11410,6 +11539,7 @@ private:
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab_desc_.d_slot_ptrs;
             batch_graph_kv_mode_      = batch_kv_mode_;
+            batch_graph_cold_kv_      = batch_cold_kv_.get();
         }
 
         auto& entry = batch_decode_graphs_[static_cast<size_t>(bucket_idx)];
@@ -11726,6 +11856,7 @@ private:
     }
 
     void release_batch_spec_resources_locked() noexcept {
+        destroy_batch_spec_graphs();
         for (int s = 0; s < nemo_batch::kNemoBatchMaxSlots; ++s) {
             auto& sl = batch_slots_[static_cast<size_t>(s)];
             sl.draft_kv_slab_id  = -1;
@@ -12181,6 +12312,215 @@ private:
             /*scored_is_compacted=*/true, stream);
     }
 
+    // Track D D3b A1 (`OPTC_NANO_BATCH_DRAFT_GRAPH`): Capture batched DFlash-2 draft CUDA Graph
+    // keyed by `(T_draft<<16)|(n_draft_seqs<<8)|max_b_per_seq` (cap 64) with safe dummy `slot=-1`
+    // metadata BEFORE uploading real step inputs.
+    cudaGraphExec_t ensure_batch_draft_graph_locked(
+        int n_draft_seqs,
+        int T_draft,
+        int max_b_per_seq
+    ) {
+        using namespace nemo_batch;
+        if (n_draft_seqs <= 0 || n_draft_seqs > kNemoBatchSpecMaxSlots ||
+            T_draft <= 0 || T_draft > kNemoBatchSpecMaxTokens ||
+            max_b_per_seq <= 0 || max_b_per_seq > kNemoBatchSpecMaxTokens ||
+            d_batch_spec_arena_ == nullptr || !draft_kv_slab_.is_valid()) {
+            return nullptr;
+        }
+        if (batch_graph_spec_arena_      != d_batch_spec_arena_ ||
+            batch_graph_draft_slab_ptrs_ != draft_kv_slab_.d_slot_ptrs() ||
+            batch_graph_spec_logits_     != d_batch_spec_logits_) {
+            destroy_batch_spec_graphs();
+            batch_graph_spec_arena_      = d_batch_spec_arena_;
+            batch_graph_draft_slab_ptrs_ = draft_kv_slab_.d_slot_ptrs();
+            batch_graph_spec_logits_     = d_batch_spec_logits_;
+        }
+
+        const uint32_t gkey = (static_cast<uint32_t>(T_draft) << 16)
+                            | (static_cast<uint32_t>(n_draft_seqs) << 8)
+                            | static_cast<uint32_t>(max_b_per_seq);
+        auto it = batch_draft_graphs_.find(gkey);
+        if (it != batch_draft_graphs_.end()) return it->second;
+        if (batch_draft_graphs_.size() >= 64) return nullptr;
+
+        // Safe dummy `slot = -1` metadata in heap temp so pinned real step metadata is never clobbered!
+        auto dummy_dmeta = std::make_unique<NemoBatchSpecDraftMetaDevice>();
+        std::memset(dummy_dmeta.get(), 0, sizeof(NemoBatchSpecDraftMetaDevice));
+        for (int s = 0; s < kNemoBatchSpecMaxSlots; ++s) {
+            dummy_dmeta->draft_slot_id[s]          = -1;
+            dummy_dmeta->verify_draft_row_start[s] = -1;
+        }
+        const int base_len = T_draft / n_draft_seqs;
+        const int rem_len  = T_draft % n_draft_seqs;
+        dummy_dmeta->draft_row_start[0] = 0;
+        for (int s = 0; s < n_draft_seqs; ++s) {
+            dummy_dmeta->draft_row_start[s + 1] =
+                dummy_dmeta->draft_row_start[s] + base_len + (s < rem_len ? 1 : 0);
+        }
+        OPTC_CK(cudaMemcpyAsync(d_batch_spec_draft_meta_, dummy_dmeta.get(),
+                                sizeof(NemoBatchSpecDraftMetaDevice), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        struct CaptureGuard {
+            cudaStream_t st;
+            bool active = false;
+            ~CaptureGuard() {
+                if (active) {
+                    cudaGraph_t g_abort = nullptr;
+                    (void)cudaStreamEndCapture(st, &g_abort);
+                    if (g_abort) (void)cudaGraphDestroy(g_abort);
+                }
+            }
+        } cap_guard{st_main_, false};
+
+        OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+        cap_guard.active = true;
+        run_dflash2_draft_batched_locked(n_draft_seqs, T_draft, max_b_per_seq, st_main_);
+        OPTC_CK(cudaStreamEndCapture(st_main_, &graph));
+        cap_guard.active = false;
+        OPTC_CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        OPTC_CK(cudaGraphDestroy(graph));
+        batch_draft_graphs_[gkey] = exec;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        return exec;
+    }
+
+    // Track D D3b A1 (`OPTC_NANO_BATCH_SPEC_GRAPH`): Capture read-only batched spec verify CUDA Graph
+    // wrapping `launch_nemo_batch_spec_scatter_verify_toks` + `forward_target_batch(..., spec_read_only=true, capture_taps=true)`!
+    // Keyed by `(T_verify<<12)|(n_decode_ops<<4)|(sparse_mode<<2)|(has_draft<<1)|cold_kv_active` (cap 64).
+    // Zero PLE dependency -> Draft Graph + Verify Graph launch back-to-back on `st_main_` with 1 total host wait!
+    cudaGraphExec_t ensure_batch_spec_verify_graph_locked(
+        int T_verify,
+        int n_decode_ops,
+        bool sparse_mode,
+        bool has_draft,
+        bool cold_kv_active,
+        const nemo_batch::NemoBatchKvPoolDesc& kv_desc
+    ) {
+        using namespace nemo_batch;
+        if (T_verify <= 0 || T_verify > kNemoBatchSpecMaxTokens ||
+            n_decode_ops <= 0 || n_decode_ops > kNemoBatchSpecMaxSlots ||
+            d_batch_spec_arena_ == nullptr) {
+            return nullptr;
+        }
+        if (batch_graph_kv_pool_base_ != kv_desc.pool_base ||
+            batch_graph_block_tables_ != kv_desc.d_block_tables ||
+            batch_graph_max_slots_    != kv_desc.max_slots ||
+            batch_graph_bt_stride_    != kv_desc.bt_stride ||
+            batch_graph_slab_ptrs_    != slab_desc_.d_slot_ptrs ||
+            batch_graph_kv_mode_      != batch_kv_mode_ ||
+            batch_graph_cold_kv_      != batch_cold_kv_.get()) {
+            destroy_batch_graphs();
+            batch_graph_kv_pool_base_ = kv_desc.pool_base;
+            batch_graph_block_tables_ = kv_desc.d_block_tables;
+            batch_graph_max_slots_    = kv_desc.max_slots;
+            batch_graph_bt_stride_    = kv_desc.bt_stride;
+            batch_graph_slab_ptrs_    = slab_desc_.d_slot_ptrs;
+            batch_graph_kv_mode_      = batch_kv_mode_;
+            batch_graph_cold_kv_      = batch_cold_kv_.get();
+        }
+        if (batch_graph_spec_arena_      != d_batch_spec_arena_ ||
+            batch_graph_draft_slab_ptrs_ != draft_kv_slab_.d_slot_ptrs() ||
+            batch_graph_spec_logits_     != d_batch_spec_logits_) {
+            destroy_batch_spec_graphs();
+            batch_graph_spec_arena_      = d_batch_spec_arena_;
+            batch_graph_draft_slab_ptrs_ = draft_kv_slab_.d_slot_ptrs();
+            batch_graph_spec_logits_     = d_batch_spec_logits_;
+        }
+
+        const uint32_t gkey = (static_cast<uint32_t>(T_verify) << 12)
+                            | (static_cast<uint32_t>(n_decode_ops) << 4)
+                            | (sparse_mode ? 4u : 0u)
+                            | (has_draft ? 2u : 0u)
+                            | (cold_kv_active ? 1u : 0u);
+        auto it = batch_spec_verify_graphs_.find(gkey);
+        if (it != batch_spec_verify_graphs_.end()) return it->second;
+        if (batch_spec_verify_graphs_.size() >= 64) return nullptr;
+
+        // Safe dummy `slot = -1` descriptors in heap temps so pinned real step inputs are untouched!
+        auto dummy_dmeta = std::make_unique<NemoBatchSpecDraftMetaDevice>();
+        std::memset(dummy_dmeta.get(), 0, sizeof(NemoBatchSpecDraftMetaDevice));
+        for (int s = 0; s < kNemoBatchSpecMaxSlots; ++s) {
+            dummy_dmeta->draft_slot_id[s]          = -1;
+            dummy_dmeta->verify_draft_row_start[s] = -1;
+        }
+        dummy_dmeta->verify_row_start[n_decode_ops] = T_verify;
+
+        auto dummy_desc = std::make_unique<NemoBatchStepDescDevice>();
+        std::memset(dummy_desc.get(), 0, sizeof(NemoBatchStepDescDevice));
+        for (int r = 0; r < kNemoBatchMaxTokBudget; ++r) {
+            dummy_desc->row_slot_ids[r] = -1;
+            dummy_desc->row_pos_ids[r]  = -1;
+        }
+        for (int s = 0; s < kNemoBatchMaxSlots; ++s) {
+            dummy_desc->seq_slot_ids[s]  = -1;
+            dummy_desc->emit_slot_ids[s] = -1;
+        }
+        dummy_desc->n_rows = T_verify;
+        dummy_desc->n_seqs = n_decode_ops;
+        dummy_desc->n_emit = T_verify;
+
+        OPTC_CK(cudaMemcpyAsync(d_batch_spec_draft_meta_, dummy_dmeta.get(),
+                                sizeof(NemoBatchSpecDraftMetaDevice), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_batch_step_desc_, dummy_desc.get(),
+                                sizeof(NemoBatchStepDescDevice), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemsetAsync(d_tok_in_, 0, static_cast<size_t>(T_verify) * sizeof(int32_t), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_sp_, 0,
+                                static_cast<size_t>(T_verify) * sizeof(NemoBatchSampleParamsDevice), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_pen_row_offsets_, 0,
+                                static_cast<size_t>(kNemoBatchMaxSlots + 1) * sizeof(int32_t), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_pen_use_pen_, 0,
+                                static_cast<size_t>(kNemoBatchMaxSlots) * sizeof(int32_t), st_main_));
+        OPTC_CK(cudaMemsetAsync(d_batch_pen_overflow_flags_, 0,
+                                static_cast<size_t>(kNemoBatchMaxSlots) * sizeof(int32_t), st_main_));
+        batch_pen_device_zeroed_ = true;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+
+        NemoBatchPenaltyCsrDesc graph_csr{};
+        graph_csr.entries     = d_batch_pen_entries_;
+        graph_csr.row_offsets = d_batch_pen_row_offsets_;
+        graph_csr.use_pen     = d_batch_pen_use_pen_;
+        graph_csr.overflow    = d_batch_pen_overflow_flags_;
+
+        const int graph_max_pos = sparse_mode ? max_ctx_ : 0;
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        struct CaptureGuard {
+            cudaStream_t st;
+            bool active = false;
+            ~CaptureGuard() {
+                if (active) {
+                    cudaGraph_t g_abort = nullptr;
+                    (void)cudaStreamEndCapture(st, &g_abort);
+                    if (g_abort) (void)cudaGraphDestroy(g_abort);
+                }
+            }
+        } cap_guard{st_main_, false};
+
+        OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
+        cap_guard.active = true;
+        launch_nemo_batch_spec_scatter_verify_toks(
+            d_batch_spec_draft_meta_->verify_row_start,
+            d_batch_spec_draft_meta_->verify_anchor_tok,
+            d_batch_spec_draft_meta_->verify_draft_row_start,
+            has_draft ? d_batch_draft_verify_toks_ : nullptr,
+            d_tok_in_, d_batch_spec_verify_toks_mapped_,
+            n_decode_ops, T_verify, V_, st_main_);
+        forward_target_batch(
+            T_verify, n_decode_ops, T_verify, /*is_decode=*/false, graph_max_pos,
+            kv_desc, graph_csr, d_batch_out_tok_mapped_, st_main_,
+            /*spec_read_only=*/true, /*capture_taps=*/true);
+        OPTC_CK(cudaStreamEndCapture(st_main_, &graph));
+        cap_guard.active = false;
+        OPTC_CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        OPTC_CK(cudaGraphDestroy(graph));
+        batch_spec_verify_graphs_[gkey] = exec;
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        return exec;
+    }
+
     // Compact accepted BF16 target taps -> fc + hidden_norm -> multi-layer KV slice -> varlen `draft_kv_slab_` ingest
     void dflash2_ingest_ctx_kv_batched_locked(
         int n_ingest_seqs,
@@ -12555,7 +12895,23 @@ private:
             }
         }
 
-        // 3) Upload metadata + Draft + Scatter + Read-Only Target Verify (1 host wait total!)
+        // 3) Capture/validate Draft & Verify CUDA Graphs BEFORE uploading real step inputs,
+        //    then upload metadata + launch Draft & Verify back-to-back on `st_main_` (1 host wait total!)
+        const bool has_draft         = (n_draft_seqs > 0);
+        const bool sparse_mode       = (max_pos_step >= idx_budget_);
+        const bool cold_kv_active    = cold_kv_enabled_ && (batch_cold_kv_ != nullptr) && (batch_cold_blks_per_slot_ > 0);
+        const bool pen_exceeds_graph = (pen_entries.size() > static_cast<size_t>(kNemoBatchGraphPenEntriesCap));
+
+        cudaGraphExec_t draft_exec = nullptr;
+        if (has_draft && !optc_nemo_batch_no_graph() && optc_nemo_batch_draft_graph()) {
+            draft_exec = ensure_batch_draft_graph_locked(n_draft_seqs, T_draft, max_b_per_seq);
+        }
+        cudaGraphExec_t verify_exec = nullptr;
+        if (!pen_exceeds_graph && !optc_nemo_batch_no_graph() && optc_nemo_batch_spec_graph()) {
+            verify_exec = ensure_batch_spec_verify_graph_locked(
+                T_verify, n_decode_ops, sparse_mode, has_draft, cold_kv_active, kv_desc);
+        }
+
         OPTC_CK(cudaMemcpyAsync(d_batch_spec_draft_meta_, h_batch_spec_draft_meta_pinned_,
                                 sizeof(NemoBatchSpecDraftMetaDevice), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_batch_step_desc_, h_batch_step_desc_pinned_,
@@ -12565,31 +12921,42 @@ private:
                                 cudaMemcpyHostToDevice, st_main_));
 
         NemoBatchPenaltyCsrDesc pen_csr{};
-        (void)upload_batch_sparse_penalties_locked(
+        const bool uploaded_overflow = upload_batch_sparse_penalties_locked(
             T_verify, pen_entries.data(), pen_entries.size(),
             pen_row_offsets.data(), pen_use_pen.data(), pen_overflow.data(), pen_csr);
+        if (uploaded_overflow) {
+            verify_exec = nullptr;
+        }
 
         for (int e = 0; e < T_verify; ++e) {
             h_batch_out_tok_mapped_[e]          = -1;
             h_batch_spec_verify_toks_mapped_[e] = -1;
         }
 
-        if (n_draft_seqs > 0) {
-            run_dflash2_draft_batched_locked(n_draft_seqs, T_draft, max_b_per_seq, st_main_);
+        if (has_draft) {
+            if (draft_exec != nullptr) {
+                OPTC_CK(cudaGraphLaunch(draft_exec, st_main_));
+            } else {
+                run_dflash2_draft_batched_locked(n_draft_seqs, T_draft, max_b_per_seq, st_main_);
+            }
         }
 
-        launch_nemo_batch_spec_scatter_verify_toks(
-            d_batch_spec_draft_meta_->verify_row_start,
-            d_batch_spec_draft_meta_->verify_anchor_tok,
-            d_batch_spec_draft_meta_->verify_draft_row_start,
-            (n_draft_seqs > 0) ? d_batch_draft_verify_toks_ : nullptr,
-            d_tok_in_, d_batch_spec_verify_toks_mapped_,
-            n_decode_ops, T_verify, V_, st_main_);
+        if (verify_exec != nullptr) {
+            OPTC_CK(cudaGraphLaunch(verify_exec, st_main_));
+        } else {
+            launch_nemo_batch_spec_scatter_verify_toks(
+                d_batch_spec_draft_meta_->verify_row_start,
+                d_batch_spec_draft_meta_->verify_anchor_tok,
+                d_batch_spec_draft_meta_->verify_draft_row_start,
+                has_draft ? d_batch_draft_verify_toks_ : nullptr,
+                d_tok_in_, d_batch_spec_verify_toks_mapped_,
+                n_decode_ops, T_verify, V_, st_main_);
 
-        forward_target_batch(
-            T_verify, n_decode_ops, T_verify, /*is_decode=*/false, max_pos_step,
-            kv_desc, pen_csr, d_batch_out_tok_mapped_, st_main_,
-            /*spec_read_only=*/true, /*capture_taps=*/true);
+            forward_target_batch(
+                T_verify, n_decode_ops, T_verify, /*is_decode=*/false, max_pos_step,
+                kv_desc, pen_csr, d_batch_out_tok_mapped_, st_main_,
+                /*spec_read_only=*/true, /*capture_taps=*/true);
+        }
 
         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
         wddm_safe_wait_event(ev_done_);
@@ -13291,6 +13658,8 @@ private:
     int                          cur_pos_ = 0;
     std::vector<GdpLayerState>   gdp_state_;
     std::vector<QsaKvLayerState> qsa_kv_;
+    __half2*                     d_defect_kv_cb_ = nullptr; // optional [n_qsa_layers, Hkv, 128, 16] __half2 (DKM1)
+    uint64_t                     defect_kv_cb_hash_ = 0;    // FNV-1a 64-bit hash of loaded DKM1 codebook (0 if Zero-Cal)
     float**                      d_gdp_S_live_ptrs_ = nullptr;
     float**                      d_gdp_S_snap_ptrs_ = nullptr;
     __nv_bfloat16**              d_gdp_conv_live_ptrs_ = nullptr;
@@ -13640,18 +14009,24 @@ private:
     FsmGpuMaskBuffer     fsm_mask_buf_;
     int                  lp_raw_logits_rows_     = 0;
 
-    // 11-Bucket Decode CUDA Graphs ({1,2,4,8,16,24,32,40,48,56,64}) + invalidation keys
+    // 11-Bucket Decode CUDA Graphs ({1,2,4,8,16,24,32,40,48,56,64}) + D3b A1 Batched-Spec Draft/Verify Graphs
     struct BatchDecodeGraphEntry {
         cudaGraph_t     graph = nullptr;
         cudaGraphExec_t exec  = nullptr;
     };
     std::array<BatchDecodeGraphEntry, nemo_batch::kNemoBatchNumBuckets> batch_decode_graphs_{};
-    uint8_t*                    batch_graph_kv_pool_base_ = nullptr;
-    int32_t*                    batch_graph_block_tables_ = nullptr;
-    int32_t                     batch_graph_max_slots_    = 0;
-    int32_t                     batch_graph_bt_stride_    = 0;
-    void* const*                batch_graph_slab_ptrs_    = nullptr;
-    nemo_batch::NemoBatchKvMode batch_graph_kv_mode_      = nemo_batch::NEMO_KV_K8V8;
+    std::unordered_map<uint32_t, cudaGraphExec_t> batch_draft_graphs_;
+    std::unordered_map<uint32_t, cudaGraphExec_t> batch_spec_verify_graphs_;
+    uint8_t*                    batch_graph_kv_pool_base_    = nullptr;
+    int32_t*                    batch_graph_block_tables_    = nullptr;
+    int32_t                     batch_graph_max_slots_       = 0;
+    int32_t                     batch_graph_bt_stride_       = 0;
+    void* const*                batch_graph_slab_ptrs_       = nullptr;
+    nemo_batch::NemoBatchKvMode batch_graph_kv_mode_         = nemo_batch::NEMO_KV_K8V8;
+    const void*                 batch_graph_cold_kv_         = nullptr;
+    const uint8_t*              batch_graph_spec_arena_      = nullptr;
+    void* const*                batch_graph_draft_slab_ptrs_ = nullptr;
+    const float*                batch_graph_spec_logits_     = nullptr;
 
     // Host-pinned GDP CoW prefix cache (reusable pinned slabs + per-entry `cudaEvent_t` sync before recycle)
     size_t                                           max_cow_gdp_bytes_   = 0;
