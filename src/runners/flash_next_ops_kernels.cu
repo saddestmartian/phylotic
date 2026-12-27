@@ -18,7 +18,12 @@
 #include "token_mask.cuh"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -2933,6 +2938,127 @@ cudaError_t qsa_compact_tree_all_layers(
         rope_theta, eps, host_n_commit, host_pre_anchor, stream);
 }
 
+// ============================================================================
+// E8-2 (`nvfp4` Block-16) & E8-3 (`k6v4` Asymmetric 6b K / 4b V) QSA Launchers
+// ============================================================================
+void qsa_nvfp4_tail_write_kv(
+    const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
+    uint8_t* KV_pages_nvfp4, float* KV_pages_sc, const int32_t* page_table,
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream
+) {
+    kernels::flash_next::fn_qsa_scatter_nvfp4<__half, __nv_bfloat16>(
+        K, V, tail_rw.K_tail, tail_rw.V_tail, tail_rw.tail_page_ids, tail_rw.tail_pages,
+        KV_pages_nvfp4, KV_pages_sc, page_table, pos_ids, T, Hkv, stream);
+}
+
+cudaError_t qsa_nvfp4_tail_decode(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
+    int T, int Hq, int Hkv, int splits, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_decode_nvfp4<__half>(
+        Q, KV_pages_nvfp4, KV_pages_sc, tail_ro.K_tail, tail_ro.V_tail, tail_ro.tail_page_ids, tail_ro.tail_pages,
+        page_table, pos_ids, sparse_blks, sblk_stride, gate, part_m, part_l, part_o, Y, T, Hq, Hkv, splits, stream);
+}
+
+cudaError_t qsa_nvfp4_tail_sparse_prefill(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_sparse_prefill_nvfp4<__half>(
+        Q, KV_pages_nvfp4, KV_pages_sc, tail_ro.K_tail, tail_ro.V_tail, tail_ro.tail_page_ids, tail_ro.tail_pages,
+        page_table, pos_ids, sparse_blks, sblk_stride, gate, Y, T, Hq, Hkv, stream);
+}
+
+cudaError_t qsa_nvfp4_tree_decode_plan(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K_tree, const __nv_bfloat16* V_tree,
+    const uint32_t* KV_pages_nvfp4, const float* KV_pages_sc,
+    const __half* K_tail, const __half* V_tail, const int32_t* tail_page_ids, int tail_pages,
+    const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
+    const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
+    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_tree_verify_nvfp4<DFlash2TreePlanPod, __half>(
+        Q, K_tree, V_tree, KV_pages_nvfp4, KV_pages_sc, K_tail, V_tail, tail_page_ids, tail_pages,
+        page_table, d_anchor_pos, plan, sblk_ptr, sblk_stride, gate, ws, Y, T, Hq, Hkv, splits, stream);
+}
+
+cudaError_t qsa_nvfp4_compact_tree_all_layers(
+    const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,
+    const int32_t* win_path, const int32_t* d_n_commit, const int32_t* d_pre_anchor,
+    int n_qsa_layers, int Hkv, int tail_pages, int max_idx_blocks, int raw_ring_mask,
+    float rope_theta, float eps, int host_n_commit, int host_pre_anchor, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_compact_tree_all_layers_nvfp4<false, true>(
+        reinterpret_cast<const kernels::flash_next::QsaTreeLayerDesc*>(d_descs),
+        page_table, win_path, d_n_commit, d_pre_anchor,
+        n_qsa_layers, Hkv, tail_pages, max_idx_blocks, raw_ring_mask,
+        rope_theta, eps, host_n_commit, host_pre_anchor, stream);
+}
+
+void qsa_k6v4_tail_write_kv(
+    const __nv_bfloat16* K, const __nv_bfloat16* V, RollingTailViewPod tail_rw,
+    uint8_t* KV_pages_k6v4, float* KV_pages_sc, const int32_t* page_table,
+    const int32_t* pos_ids, int T, int Hkv, cudaStream_t stream
+) {
+    kernels::flash_next::fn_qsa_scatter_k6v4<__half, __nv_bfloat16>(
+        K, V, tail_rw.K_tail, tail_rw.V_tail, tail_rw.tail_page_ids, tail_rw.tail_pages,
+        KV_pages_k6v4, KV_pages_sc, page_table, pos_ids, T, Hkv, stream);
+}
+
+cudaError_t qsa_k6v4_tail_decode(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    float* part_m, float* part_l, float* part_o, __nv_bfloat16* Y,
+    int T, int Hq, int Hkv, int splits, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_decode_k6v4<__half>(
+        Q, KV_pages_k6v4, KV_pages_sc, tail_ro.K_tail, tail_ro.V_tail, tail_ro.tail_page_ids, tail_ro.tail_pages,
+        page_table, pos_ids, sparse_blks, sblk_stride, gate, part_m, part_l, part_o, Y, T, Hq, Hkv, splits, stream);
+}
+
+cudaError_t qsa_k6v4_tail_sparse_prefill(
+    const __nv_bfloat16* Q, const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    RollingTailConstViewPod tail_ro, const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_blks, int sblk_stride, const __nv_bfloat16* gate,
+    __nv_bfloat16* Y, int T, int Hq, int Hkv, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_sparse_prefill_k6v4<__half>(
+        Q, KV_pages_k6v4, KV_pages_sc, tail_ro.K_tail, tail_ro.V_tail, tail_ro.tail_page_ids, tail_ro.tail_pages,
+        page_table, pos_ids, sparse_blks, sblk_stride, gate, Y, T, Hq, Hkv, stream);
+}
+
+cudaError_t qsa_k6v4_tree_decode_plan(
+    const __nv_bfloat16* Q, const __nv_bfloat16* K_tree, const __nv_bfloat16* V_tree,
+    const uint32_t* KV_pages_k6v4, const float* KV_pages_sc,
+    const __half* K_tail, const __half* V_tail, const int32_t* tail_page_ids, int tail_pages,
+    const int32_t* page_table, const int32_t* d_anchor_pos, const DFlash2TreePlanPod* plan,
+    const int32_t* sblk_ptr, int sblk_stride, const __nv_bfloat16* gate,
+    void* ws, __nv_bfloat16* Y, int T, int Hq, int Hkv, int splits, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_tree_verify_k6v4<DFlash2TreePlanPod, __half>(
+        Q, K_tree, V_tree, KV_pages_k6v4, KV_pages_sc, K_tail, V_tail, tail_page_ids, tail_pages,
+        page_table, d_anchor_pos, plan, sblk_ptr, sblk_stride, gate, ws, Y, T, Hq, Hkv, splits, stream);
+}
+
+cudaError_t qsa_k6v4_compact_tree_all_layers(
+    const QsaTreeLayerDescPod* d_descs, const int32_t* page_table,
+    const int32_t* win_path, const int32_t* d_n_commit, const int32_t* d_pre_anchor,
+    int n_qsa_layers, int Hkv, int tail_pages, int max_idx_blocks, int raw_ring_mask,
+    float rope_theta, float eps, int host_n_commit, int host_pre_anchor, cudaStream_t stream
+) {
+    return kernels::flash_next::fn_qsa_compact_tree_all_layers_k6v4<false, true>(
+        reinterpret_cast<const kernels::flash_next::QsaTreeLayerDesc*>(d_descs),
+        page_table, win_path, d_n_commit, d_pre_anchor,
+        n_qsa_layers, Hkv, tail_pages, max_idx_blocks, raw_ring_mask,
+        rope_theta, eps, host_n_commit, host_pre_anchor, stream);
+}
+
 void qsa_k_raw_tail_xfer(
     float* k_raw_ring, float* packed_rem, int start_pos, int rem_cnt,
     int raw_ring_mask, bool to_ring, cudaStream_t stream
@@ -3786,17 +3912,26 @@ void fn_stride_patch_tail_blk_kernel(
 
 struct ColdKvV2Handle {
     struct LayerDir {
-        uint8_t*  h_kv           = nullptr;
-        float*    h_sc           = nullptr;
-        uint8_t*  d_host_kv_uva  = nullptr;
-        float*    d_host_sc_uva  = nullptr;
-        int32_t*  d_blk_to_slot  = nullptr;
-        int32_t*  d_slot_to_blk  = nullptr;
-        uint8_t*  d_slot_dirty   = nullptr;
-        uint8_t*  d_slot_ref     = nullptr;
-        uint32_t* d_slot_pin_gen = nullptr;
-        int32_t*  d_clock_hand   = nullptr;
-        uint32_t* d_cur_pin_gen  = nullptr;
+        uint8_t*  h_kv               = nullptr;
+        float*    h_sc               = nullptr;
+        uint8_t*  d_host_kv_uva      = nullptr;
+        float*    d_host_sc_uva      = nullptr;
+        int32_t*  d_blk_to_slot      = nullptr;
+        int32_t*  d_slot_to_blk      = nullptr;
+        uint8_t*  d_slot_dirty       = nullptr;
+        uint8_t*  d_slot_ref         = nullptr;
+        uint32_t* d_slot_pin_gen     = nullptr;
+        int32_t*  d_clock_hand       = nullptr;
+        uint32_t* d_cur_pin_gen      = nullptr;
+        // Track D3a-3 opt-in Tier-3 NVMe Spill (0 B idle when disabled!)
+        int32_t*              d_blk_to_ram_slot = nullptr;
+        std::vector<int32_t>  blk_to_ram_slot;
+        std::vector<int32_t>  ram_slot_to_blk;
+        std::vector<uint8_t>  ram_ref;
+        std::vector<uint8_t>  blk_on_nvme;
+        std::vector<uint32_t> ram_pin_gen;
+        uint32_t              ram_cur_pin_gen = 0;
+        int                   ram_clock_hand  = 0;
     };
 
     int n_layers        = 0;
@@ -3813,6 +3948,17 @@ struct ColdKvV2Handle {
     int tok_shift       = 2;
     int page_shift      = 7;
     int raw_miss_cap    = 0;
+
+    // Track D3a-3 opt-in Tier-3 NVMe Spill state (0 B overhead when disabled)
+    bool                  tier3_enabled        = false;
+    int                   tier3_ram_blocks     = 0;
+    size_t                tier3_blk_kv_bytes   = 0;
+    size_t                tier3_blk_sc_bytes   = 0;
+    size_t                tier3_record_bytes   = 0;
+    std::filesystem::path tier3_spill_path;
+    std::fstream          tier3_file;
+    std::vector<int32_t>  t3_vram_slot_to_blk;
+    std::vector<int32_t>  t3_unique_needed;
 
     std::vector<LayerDir> layers;
     int32_t* d_evict_slot     = nullptr;
@@ -3834,16 +3980,32 @@ struct ColdKvV2Handle {
 
     void destroy() noexcept {
         if (st_io) { (void)cudaStreamSynchronize(st_io); }
+        if (tier3_file.is_open()) {
+            tier3_file.close();
+        }
+        if (!tier3_spill_path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(tier3_spill_path, ec);
+            tier3_spill_path.clear();
+        }
+        tier3_enabled      = false;
+        tier3_ram_blocks   = 0;
+        tier3_blk_kv_bytes = 0;
+        tier3_blk_sc_bytes = 0;
+        tier3_record_bytes = 0;
+        t3_vram_slot_to_blk.clear();
+        t3_unique_needed.clear();
         for (auto& ld : layers) {
-            if (ld.h_kv)           { cudaFreeHost(ld.h_kv);       ld.h_kv = nullptr; }
-            if (ld.h_sc)           { cudaFreeHost(ld.h_sc);       ld.h_sc = nullptr; }
-            if (ld.d_blk_to_slot)  { cudaFree(ld.d_blk_to_slot);  ld.d_blk_to_slot = nullptr; }
-            if (ld.d_slot_to_blk)  { cudaFree(ld.d_slot_to_blk);  ld.d_slot_to_blk = nullptr; }
-            if (ld.d_slot_dirty)   { cudaFree(ld.d_slot_dirty);   ld.d_slot_dirty = nullptr; }
-            if (ld.d_slot_ref)     { cudaFree(ld.d_slot_ref);     ld.d_slot_ref = nullptr; }
-            if (ld.d_slot_pin_gen) { cudaFree(ld.d_slot_pin_gen); ld.d_slot_pin_gen = nullptr; }
-            if (ld.d_clock_hand)   { cudaFree(ld.d_clock_hand);   ld.d_clock_hand = nullptr; }
-            if (ld.d_cur_pin_gen)  { cudaFree(ld.d_cur_pin_gen);  ld.d_cur_pin_gen = nullptr; }
+            if (ld.h_kv)              { cudaFreeHost(ld.h_kv);          ld.h_kv = nullptr; }
+            if (ld.h_sc)              { cudaFreeHost(ld.h_sc);          ld.h_sc = nullptr; }
+            if (ld.d_blk_to_slot)     { cudaFree(ld.d_blk_to_slot);     ld.d_blk_to_slot = nullptr; }
+            if (ld.d_slot_to_blk)     { cudaFree(ld.d_slot_to_blk);     ld.d_slot_to_blk = nullptr; }
+            if (ld.d_slot_dirty)      { cudaFree(ld.d_slot_dirty);      ld.d_slot_dirty = nullptr; }
+            if (ld.d_slot_ref)        { cudaFree(ld.d_slot_ref);        ld.d_slot_ref = nullptr; }
+            if (ld.d_slot_pin_gen)    { cudaFree(ld.d_slot_pin_gen);    ld.d_slot_pin_gen = nullptr; }
+            if (ld.d_clock_hand)      { cudaFree(ld.d_clock_hand);      ld.d_clock_hand = nullptr; }
+            if (ld.d_cur_pin_gen)     { cudaFree(ld.d_cur_pin_gen);     ld.d_cur_pin_gen = nullptr; }
+            if (ld.d_blk_to_ram_slot) { cudaFree(ld.d_blk_to_ram_slot); ld.d_blk_to_ram_slot = nullptr; }
             ld.d_host_kv_uva = nullptr;
             ld.d_host_sc_uva = nullptr;
         }
@@ -3865,17 +4027,196 @@ struct ColdKvV2Handle {
         int32_t* prev_layer = (d_prev_hot_slots != nullptr)
             ? (d_prev_hot_slots + static_cast<size_t>(qi) * static_cast<size_t>(max_bs) * static_cast<size_t>(max_topk))
             : nullptr;
-        return kernels::deepselect::DeepSelectV2LayerDesc{
-            d_hot_kv, d_hot_sc, ld.d_host_kv_uva, ld.d_host_sc_uva,
-            ld.d_blk_to_slot, ld.d_slot_to_blk, ld.d_slot_dirty, ld.d_slot_ref,
-            ld.d_slot_pin_gen, ld.d_clock_hand, ld.d_cur_pin_gen,
-            d_evict_slot, d_evict_blk, d_miss_slot, d_miss_blk,
-            d_raw_miss_idx, d_raw_miss_blk, d_xfer_counts,
-            nullptr, d_price, prev_layer, nullptr,
-            max_blocks, hot_cap, Hkv, raw_miss_cap,
-            kv_blk_bytes, sc_floats, blk_shift, tok_shift, page_shift,
-            qi, io_depth, stride_s
+        kernels::deepselect::DeepSelectV2LayerDesc desc{};
+        desc.d_hot_kv          = d_hot_kv;
+        desc.d_hot_sc          = d_hot_sc;
+        desc.d_host_kv_uva     = ld.d_host_kv_uva;
+        desc.d_host_sc_uva     = ld.d_host_sc_uva;
+        desc.d_blk_to_slot     = ld.d_blk_to_slot;
+        desc.d_slot_to_blk     = ld.d_slot_to_blk;
+        desc.d_slot_dirty      = ld.d_slot_dirty;
+        desc.d_slot_ref        = ld.d_slot_ref;
+        desc.d_slot_pin_gen    = ld.d_slot_pin_gen;
+        desc.d_clock_hand      = ld.d_clock_hand;
+        desc.d_cur_pin_gen     = ld.d_cur_pin_gen;
+        desc.d_evict_slot      = d_evict_slot;
+        desc.d_evict_blk       = d_evict_blk;
+        desc.d_miss_slot       = d_miss_slot;
+        desc.d_miss_blk        = d_miss_blk;
+        desc.d_raw_miss_idx    = d_raw_miss_idx;
+        desc.d_raw_miss_blk    = d_raw_miss_blk;
+        desc.d_xfer_counts     = d_xfer_counts;
+        desc.d_req_bases       = nullptr;
+        desc.d_price           = d_price;
+        desc.d_prev_hot_slots  = prev_layer;
+        desc.d_step_idx        = nullptr;
+        desc.max_blocks        = max_blocks;
+        desc.hot_cap           = hot_cap;
+        desc.Hkv               = Hkv;
+        desc.raw_miss_cap      = raw_miss_cap;
+        desc.kv_blk_bytes      = kv_blk_bytes;
+        desc.sc_floats         = sc_floats;
+        desc.blk_shift         = blk_shift;
+        desc.tok_shift         = tok_shift;
+        desc.page_shift        = page_shift;
+        desc.layer_q           = qi;
+        desc.io_depth          = io_depth;
+        desc.stride_s          = stride_s;
+        desc.d_blk_to_ram_slot = tier3_enabled ? ld.d_blk_to_ram_slot : nullptr;
+        return desc;
+    }
+
+    uint64_t tier3_file_offset(int qi, int blk) const noexcept {
+        return (static_cast<uint64_t>(qi) * static_cast<uint64_t>(max_blocks) + static_cast<uint64_t>(blk)) *
+               static_cast<uint64_t>(tier3_record_bytes);
+    }
+
+    bool tier3_write_block(int qi, int blk, int ram_slot) {
+        if (!tier3_file.is_open()) return false;
+        const auto& ld = layers[static_cast<size_t>(qi)];
+        const uint64_t off = tier3_file_offset(qi, blk);
+        tier3_file.seekp(static_cast<std::streamoff>(off), std::ios::beg);
+        tier3_file.write(reinterpret_cast<const char*>(ld.h_kv + static_cast<size_t>(ram_slot) * tier3_blk_kv_bytes),
+                         static_cast<std::streamsize>(tier3_blk_kv_bytes));
+        if (tier3_blk_sc_bytes > 0 && ld.h_sc != nullptr) {
+            tier3_file.write(reinterpret_cast<const char*>(reinterpret_cast<const uint8_t*>(ld.h_sc) +
+                             static_cast<size_t>(ram_slot) * tier3_blk_sc_bytes),
+                             static_cast<std::streamsize>(tier3_blk_sc_bytes));
+        }
+        return tier3_file.good();
+    }
+
+    bool tier3_read_block(int qi, int blk, int ram_slot) {
+        if (!tier3_file.is_open()) return false;
+        auto& ld = layers[static_cast<size_t>(qi)];
+        const uint64_t off = tier3_file_offset(qi, blk);
+        tier3_file.seekg(static_cast<std::streamoff>(off), std::ios::beg);
+        tier3_file.read(reinterpret_cast<char*>(ld.h_kv + static_cast<size_t>(ram_slot) * tier3_blk_kv_bytes),
+                        static_cast<std::streamsize>(tier3_blk_kv_bytes));
+        if (tier3_blk_sc_bytes > 0 && ld.h_sc != nullptr) {
+            tier3_file.read(reinterpret_cast<char*>(reinterpret_cast<uint8_t*>(ld.h_sc) +
+                            static_cast<size_t>(ram_slot) * tier3_blk_sc_bytes),
+                            static_cast<std::streamsize>(tier3_blk_sc_bytes));
+        }
+        return tier3_file.good();
+    }
+
+    bool stage_tier3_blocks(int qi, const int32_t* host_needed_blks, int count, cudaStream_t stream) {
+        if (!tier3_enabled || count <= 0 || host_needed_blks == nullptr) return true;
+        if (qi < 0 || qi >= n_layers) return false;
+        auto& ld = layers[static_cast<size_t>(qi)];
+        uint32_t pgen = ld.ram_cur_pin_gen + 1u;
+        if (pgen == 0u) {
+            std::fill(ld.ram_pin_gen.begin(), ld.ram_pin_gen.end(), 0u);
+            pgen = 1u;
+        }
+        ld.ram_cur_pin_gen = pgen;
+
+        t3_unique_needed.clear();
+        for (int i = 0; i < count; ++i) {
+            const int32_t b = host_needed_blks[i];
+            if (b < 0 || b >= max_blocks) continue;
+            const int32_t rs = ld.blk_to_ram_slot[static_cast<size_t>(b)];
+            if (rs >= 0) {
+                ld.ram_pin_gen[static_cast<size_t>(rs)] = pgen;
+                ld.ram_ref[static_cast<size_t>(rs)]     = 1;
+            } else {
+                t3_unique_needed.push_back(b);
+            }
+        }
+        if (t3_unique_needed.empty()) return true;
+
+        std::sort(t3_unique_needed.begin(), t3_unique_needed.end());
+        t3_unique_needed.erase(std::unique(t3_unique_needed.begin(), t3_unique_needed.end()), t3_unique_needed.end());
+
+        if (cudaStreamSynchronize(stream) != cudaSuccess) return false;
+        if (st_io != nullptr && st_io != stream && cudaStreamSynchronize(st_io) != cudaSuccess) return false;
+
+        // Pin every block currently resident in Tier-1 VRAM so GPU UVA evictions always have a valid RAM slot
+        if (cudaMemcpy(t3_vram_slot_to_blk.data(), ld.d_slot_to_blk,
+                       static_cast<size_t>(hot_cap) * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return false;
+        }
+        for (int s = 0; s < hot_cap; ++s) {
+            const int32_t vb = t3_vram_slot_to_blk[static_cast<size_t>(s)];
+            if (vb >= 0 && vb < max_blocks) {
+                const int32_t rs = ld.blk_to_ram_slot[static_cast<size_t>(vb)];
+                if (rs >= 0) {
+                    ld.ram_pin_gen[static_cast<size_t>(rs)] = pgen;
+                    ld.ram_ref[static_cast<size_t>(rs)]     = 1;
+                }
+            }
+        }
+
+        auto pick_victim = [&]() -> int32_t {
+            int hand = ld.ram_clock_hand;
+            if (hand < 0 || hand >= tier3_ram_blocks) hand = 0;
+            for (int step = 0; step < tier3_ram_blocks; ++step) {
+                const int s = (hand + step) % tier3_ram_blocks;
+                if (ld.ram_pin_gen[static_cast<size_t>(s)] != pgen && ld.ram_slot_to_blk[static_cast<size_t>(s)] < 0) {
+                    ld.ram_clock_hand = (s + 1 < tier3_ram_blocks) ? (s + 1) : 0;
+                    return s;
+                }
+            }
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int step = 0; step < tier3_ram_blocks; ++step) {
+                    const int s = hand;
+                    hand = (hand + 1 < tier3_ram_blocks) ? (hand + 1) : 0;
+                    if (ld.ram_pin_gen[static_cast<size_t>(s)] == pgen) continue;
+                    if (pass == 0 && ld.ram_ref[static_cast<size_t>(s)] != 0) {
+                        ld.ram_ref[static_cast<size_t>(s)] = 0;
+                        continue;
+                    }
+                    ld.ram_clock_hand = hand;
+                    return s;
+                }
+            }
+            ld.ram_clock_hand = hand;
+            return -1;
         };
+
+        for (const int32_t blk : t3_unique_needed) {
+            const int32_t vic = pick_victim();
+            if (vic < 0) return false;
+            const int32_t old_blk = ld.ram_slot_to_blk[static_cast<size_t>(vic)];
+            if (old_blk >= 0) {
+                if (!tier3_write_block(qi, old_blk, vic)) return false;
+                ld.blk_on_nvme[static_cast<size_t>(old_blk)]     = 1;
+                ld.blk_to_ram_slot[static_cast<size_t>(old_blk)] = -1;
+            }
+            if (ld.blk_on_nvme[static_cast<size_t>(blk)] != 0) {
+                if (!tier3_read_block(qi, blk, vic)) return false;
+            }
+            ld.ram_slot_to_blk[static_cast<size_t>(vic)] = blk;
+            ld.blk_to_ram_slot[static_cast<size_t>(blk)] = vic;
+            ld.ram_pin_gen[static_cast<size_t>(vic)]     = pgen;
+            ld.ram_ref[static_cast<size_t>(vic)]         = 1;
+        }
+        tier3_file.flush();
+        return cudaMemcpyAsync(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                               static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    }
+
+    void reset_tier3_dirs() {
+        if (!tier3_enabled) return;
+        for (int qi = 0; qi < n_layers; ++qi) {
+            auto& ld = layers[static_cast<size_t>(qi)];
+            std::fill(ld.blk_to_ram_slot.begin(), ld.blk_to_ram_slot.end(), -1);
+            std::fill(ld.ram_slot_to_blk.begin(), ld.ram_slot_to_blk.end(), -1);
+            std::fill(ld.ram_ref.begin(), ld.ram_ref.end(), static_cast<uint8_t>(0));
+            std::fill(ld.blk_on_nvme.begin(), ld.blk_on_nvme.end(), static_cast<uint8_t>(0));
+            std::fill(ld.ram_pin_gen.begin(), ld.ram_pin_gen.end(), 0u);
+            ld.ram_cur_pin_gen = 0;
+            ld.ram_clock_hand  = 0;
+            const int init_map = (std::min)(tier3_ram_blocks, max_blocks);
+            for (int b = 0; b < init_map; ++b) {
+                ld.blk_to_ram_slot[static_cast<size_t>(b)] = b;
+                ld.ram_slot_to_blk[static_cast<size_t>(b)] = b;
+            }
+            (void)cudaMemcpy(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                             static_cast<size_t>(max_blocks) * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
     }
 };
 
@@ -3891,7 +4232,8 @@ void cold_kv_v2_init_k4v4(
     int max_bs,
     int max_topk,
     int io_depth,
-    int stride_s
+    int stride_s,
+    const ColdKvTier3ConfigPod* tier3
 ) {
     if (!h) return;
     h->destroy();
@@ -3914,13 +4256,51 @@ void cold_kv_v2_init_k4v4(
 
     const size_t blk_kv_b = static_cast<size_t>(Hkv) * static_cast<size_t>(h->kv_blk_bytes);
     const size_t blk_sc_f = static_cast<size_t>(Hkv) * static_cast<size_t>(h->sc_floats);
+    const size_t blk_sc_b = blk_sc_f * sizeof(float);
 
+    int ram_blocks_per_layer = h->max_blocks;
+    const bool want_t3 = (tier3 != nullptr) && (tier3->spill_dir != nullptr) && (tier3->spill_dir[0] != '\0');
+    if (want_t3) {
+        const size_t rec_b = blk_kv_b + blk_sc_b;
+        const size_t per_layer_ram_b = (tier3->ram_budget_bytes > 0ULL && n_sparse_layers > 0)
+            ? (tier3->ram_budget_bytes / static_cast<size_t>(n_sparse_layers)) : 0ULL;
+        if (per_layer_ram_b > 0ULL && rec_b > 0ULL) {
+            const int cap_blks = static_cast<int>(per_layer_ram_b / rec_b);
+            ram_blocks_per_layer = (std::max)(h->hot_cap + h->max_bs * h->max_topk, (std::min)(h->max_blocks, cap_blks));
+        }
+        if (ram_blocks_per_layer < h->max_blocks) {
+            static std::atomic<uint64_t> s_t3_seq{0};
+            std::filesystem::path dir(tier3->spill_dir);
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            if (!ec) {
+                const uint64_t seq = s_t3_seq.fetch_add(1, std::memory_order_relaxed);
+                h->tier3_spill_path = dir / ("fn_cold_kv_tier3_" + std::to_string(seq) + ".spill");
+                h->tier3_file.open(h->tier3_spill_path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
+                if (h->tier3_file.is_open()) {
+                    h->tier3_enabled      = true;
+                    h->tier3_ram_blocks   = ram_blocks_per_layer;
+                    h->tier3_blk_kv_bytes = blk_kv_b;
+                    h->tier3_blk_sc_bytes = blk_sc_b;
+                    h->tier3_record_bytes = rec_b;
+                    h->t3_vram_slot_to_blk.resize(static_cast<size_t>(h->hot_cap), -1);
+                } else {
+                    h->tier3_spill_path.clear();
+                    ram_blocks_per_layer = h->max_blocks;
+                }
+            } else {
+                ram_blocks_per_layer = h->max_blocks;
+            }
+        }
+    }
+
+    const int alloc_ram_blks = h->tier3_enabled ? h->tier3_ram_blocks : h->max_blocks;
     h->layers.resize(static_cast<size_t>(n_sparse_layers));
     for (int qi = 0; qi < n_sparse_layers; ++qi) {
         auto& ld = h->layers[static_cast<size_t>(qi)];
-        if (cudaHostAlloc(&ld.h_kv, static_cast<size_t>(h->max_blocks) * blk_kv_b, cudaHostAllocMapped) != cudaSuccess ||
+        if (cudaHostAlloc(&ld.h_kv, static_cast<size_t>(alloc_ram_blks) * blk_kv_b, cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(&ld.d_host_kv_uva, ld.h_kv, 0) != cudaSuccess ||
-            cudaHostAlloc(&ld.h_sc, static_cast<size_t>(h->max_blocks) * blk_sc_f * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&ld.h_sc, static_cast<size_t>(alloc_ram_blks) * blk_sc_f * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(&ld.d_host_sc_uva, ld.h_sc, 0) != cudaSuccess ||
             cudaMalloc(&ld.d_blk_to_slot,  static_cast<size_t>(h->max_blocks) * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&ld.d_slot_to_blk,  static_cast<size_t>(h->hot_cap) * sizeof(int32_t))    != cudaSuccess ||
@@ -3931,6 +4311,17 @@ void cold_kv_v2_init_k4v4(
             cudaMalloc(&ld.d_cur_pin_gen,  sizeof(uint32_t))                                     != cudaSuccess) {
             h->destroy();
             throw std::runtime_error("ColdKvV2Handle: allocation failed for Host-RAM UVA slab or layer directory");
+        }
+        if (h->tier3_enabled) {
+            if (cudaMalloc(&ld.d_blk_to_ram_slot, static_cast<size_t>(h->max_blocks) * sizeof(int32_t)) != cudaSuccess) {
+                h->destroy();
+                throw std::runtime_error("ColdKvV2Handle: allocation failed for Tier-3 d_blk_to_ram_slot");
+            }
+            ld.blk_to_ram_slot.assign(static_cast<size_t>(h->max_blocks), -1);
+            ld.ram_slot_to_blk.assign(static_cast<size_t>(h->tier3_ram_blocks), -1);
+            ld.ram_ref.assign(static_cast<size_t>(h->tier3_ram_blocks), static_cast<uint8_t>(0));
+            ld.blk_on_nvme.assign(static_cast<size_t>(h->max_blocks), static_cast<uint8_t>(0));
+            ld.ram_pin_gen.assign(static_cast<size_t>(h->tier3_ram_blocks), 0u);
         }
     }
 
@@ -3965,8 +4356,25 @@ void cold_kv_v2_init_k4v4(
     cold_kv_v2_reset(h);
 }
 
+bool cold_kv_v2_tier3_enabled(const ColdKvV2Handle* h) noexcept {
+    return (h != nullptr) && h->tier3_enabled;
+}
+
+bool cold_kv_v2_stage_tier3_blocks(
+    ColdKvV2Handle* h, int qi, const int32_t* host_needed_blks, int count, cudaStream_t stream
+) {
+    if (!h || !h->tier3_enabled) return true;
+    return h->stage_tier3_blocks(qi, host_needed_blks, count, stream);
+}
+
+int32_t* cold_kv_v2_d_blk_to_ram_slot(const ColdKvV2Handle* h, int qi) noexcept {
+    if (!h || !h->tier3_enabled || qi < 0 || qi >= h->n_layers) return nullptr;
+    return h->layers[static_cast<size_t>(qi)].d_blk_to_ram_slot;
+}
+
 void cold_kv_v2_reset(ColdKvV2Handle* h) {
     if (!h) return;
+    h->reset_tier3_dirs();
     for (int qi = 0; qi < h->n_layers; ++qi) {
         kernels::deepselect::launch_deepselect_v2_reset(h->make_desc(qi, nullptr, nullptr), nullptr, false);
     }

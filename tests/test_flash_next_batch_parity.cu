@@ -5075,6 +5075,615 @@ void run_suite10_defect_dkm1_and_graphed_batch_spec() {
     std::printf("[PASS] Suite 10: DEFECT DKM1 Mode 1 + custom rope_theta + Graphed 2-Segment Batch-Spec Verify ALL PASS!\n");
 }
 
+// ============================================================================
+// Suite 11 (Track E8-2 NVFP4 Block-16 & Track E8-3 K6V4 Asymmetric 6b K / 4b V):
+//   - Full 125B geometry (`Hq=24, Hkv=2, D=256`), custom `rope_theta=500000.0f`
+//   - Both `tail_pages=0` (100% quantized!) AND `tail_pages=2` (rolling FP16 tail + flushed Page 0)
+//   - Scatter + Decode (dense & sparse), Sparse & Dense Prefill (`T=32`), Branching Tree-Verify
+//     (`V_tree=8`) + `compact_tree_all_layers` commit + post-commit decode verification
+//   - Exact FP32 unquantized reference: `cos > 0.995` (nvfp4), `cos > 0.999` (k6v4), 0 NaNs/Infs
+//   - CUDA Graph capture + 5x replay 0-bit determinism for decode AND tree-verify!
+// ============================================================================
+static void cpu_qsa_tree_attention_ref(
+    const std::vector<__nv_bfloat16>& h_Q,
+    const std::vector<__nv_bfloat16>& h_K_hist,
+    const std::vector<__nv_bfloat16>& h_V_hist,
+    const std::vector<__nv_bfloat16>& h_K_tree,
+    const std::vector<__nv_bfloat16>& h_V_tree,
+    const std::vector<__nv_bfloat16>& h_gate,
+    int past_len,
+    const fl::DFlash2TreePlanPod& plan,
+    int Hq, int Hkv,
+    const std::vector<int32_t>* sparse_blks_per_q,
+    int sblk_stride,
+    std::vector<float>& out_f32
+) {
+    constexpr int D = 256;
+    const int V_tree = plan.size;
+    const int gqa = Hq / Hkv;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    out_f32.assign(static_cast<size_t>(V_tree) * Hq * D, 0.0f);
+
+    for (int u = 0; u < V_tree; ++u) {
+        std::vector<int> hist_positions;
+        if (sparse_blks_per_q != nullptr && sblk_stride > 0) {
+            for (int bi = 0; bi < sblk_stride; ++bi) {
+                const int blk = (*sparse_blks_per_q)[static_cast<size_t>(u) * sblk_stride + bi];
+                if (blk < 0) continue;
+                for (int k = 0; k < 4; ++k) {
+                    const int p = blk * 4 + k;
+                    if (p < past_len) hist_positions.push_back(p);
+                }
+            }
+        } else {
+            hist_positions.resize(static_cast<size_t>(past_len));
+            std::iota(hist_positions.begin(), hist_positions.end(), 0);
+        }
+        const uint32_t amask = plan.ancestor_mask[u];
+        std::vector<int> anc_nodes;
+        for (int v = 0; v < V_tree; ++v) {
+            if ((amask >> v) & 1u) anc_nodes.push_back(v);
+        }
+
+        for (int hq = 0; hq < Hq; ++hq) {
+            const int hkv = hq / gqa;
+            const __nv_bfloat16* qp = &h_Q[(static_cast<size_t>(u) * Hq + hq) * D];
+            const __nv_bfloat16* gp = &h_gate[(static_cast<size_t>(u) * Hq + hq) * D];
+
+            float m_val = -1e30f;
+            std::vector<float> h_scores(hist_positions.size(), 0.0f);
+            for (size_t i = 0; i < hist_positions.size(); ++i) {
+                const __nv_bfloat16* kp = &h_K_hist[(static_cast<size_t>(hist_positions[i]) * Hkv + hkv) * D];
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += static_cast<double>(__bfloat162float(qp[d])) * static_cast<double>(__bfloat162float(kp[d]));
+                const float s = static_cast<float>(dot) * scale;
+                h_scores[i] = s;
+                if (s > m_val) m_val = s;
+            }
+            std::vector<float> t_scores(anc_nodes.size(), 0.0f);
+            for (size_t i = 0; i < anc_nodes.size(); ++i) {
+                const __nv_bfloat16* kp = &h_K_tree[(static_cast<size_t>(anc_nodes[i]) * Hkv + hkv) * D];
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += static_cast<double>(__bfloat162float(qp[d])) * static_cast<double>(__bfloat162float(kp[d]));
+                const float s = static_cast<float>(dot) * scale;
+                t_scores[i] = s;
+                if (s > m_val) m_val = s;
+            }
+
+            double l_sum = 0.0;
+            std::vector<double> acc(D, 0.0);
+            for (size_t i = 0; i < hist_positions.size(); ++i) {
+                const double w = std::exp(static_cast<double>(h_scores[i] - m_val));
+                l_sum += w;
+                const __nv_bfloat16* vp = &h_V_hist[(static_cast<size_t>(hist_positions[i]) * Hkv + hkv) * D];
+                for (int d = 0; d < D; ++d) acc[static_cast<size_t>(d)] += w * static_cast<double>(__bfloat162float(vp[d]));
+            }
+            for (size_t i = 0; i < anc_nodes.size(); ++i) {
+                const double w = std::exp(static_cast<double>(t_scores[i] - m_val));
+                l_sum += w;
+                const __nv_bfloat16* vp = &h_V_tree[(static_cast<size_t>(anc_nodes[i]) * Hkv + hkv) * D];
+                for (int d = 0; d < D; ++d) acc[static_cast<size_t>(d)] += w * static_cast<double>(__bfloat162float(vp[d]));
+            }
+
+            const double inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+            float* op = &out_f32[(static_cast<size_t>(u) * Hq + hq) * D];
+            for (int d = 0; d < D; ++d) {
+                const float gv = __bfloat162float(gp[d]);
+                const float sig = 1.0f / (1.0f + std::exp(-gv));
+                op[d] = static_cast<float>(acc[static_cast<size_t>(d)] * inv_l) * sig;
+            }
+        }
+    }
+}
+
+void run_suite11_e8_nvfp4_and_k6v4_parity() {
+    std::printf("\n=== [SUITE 11] Track E8-2 (NVFP4 Block-16) & E8-3 (K6V4 6b K / 4b V) GPU Parity + CUDA Graph ===\n");
+
+    constexpr int   kHq        = 24;
+    constexpr int   kHkv       = 2;
+    constexpr int   kD         = 256;
+    constexpr int   kNumPages  = 4;
+    constexpr int   kHistToks  = 1152; // Page 0 [0..511] flushed even when tail_pages=2; Pages 1..2 in tail!
+    constexpr int   kPrefT     = 32;
+    constexpr int   kTreeV     = 8;
+    constexpr int   kTotToks   = kHistToks + kPrefT + kTreeV;
+    constexpr int   kSplits    = 8;
+    constexpr int   kTestSparseCap = 81; // < (kHistToks >> 2) = 288 so true sparse mode engages!
+    constexpr float kCustomTheta = 500000.0f;
+
+    struct E8ModeCfg {
+        bool        is_k6v4;
+        const char* name;
+        double      cos_thresh;
+        size_t      blk_bytes;
+        size_t      sc_bytes;
+    };
+    const E8ModeCfg modes[2] = {
+        {false, "nvfp4", 0.995, 1152ULL, 8ULL * sizeof(float)},
+        {true,  "k6v4",  0.999, 1344ULL, 8ULL * sizeof(float)},
+    };
+    const int tail_cfgs[2] = {0, 2};
+
+    uint32_t rng = 0xE8020311u;
+
+    // Shared normalized RoPE test weights (`q_norm`, `k_norm`) for custom `rope_theta=500000.0f`
+    std::vector<float> h_qn(kD), h_kn(kD);
+    for (int d = 0; d < kD; ++d) {
+        h_qn[static_cast<size_t>(d)] = 0.90f + 0.20f * std::sin(static_cast<float>(d) * 0.13f);
+        h_kn[static_cast<size_t>(d)] = 0.92f + 0.18f * std::cos(static_cast<float>(d) * 0.17f);
+    }
+    float *d_qn = nullptr, *d_kn = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_qn, kD * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_kn, kD * sizeof(float)));
+    CHECK_CUDA(cudaMemcpy(d_qn, h_qn.data(), kD * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_kn, h_kn.data(), kD * sizeof(float), cudaMemcpyHostToDevice));
+
+    // Generate raw pre-RoPE QG, K, V and transform via `fl::qsa_qk_norm_rope(..., kCustomTheta, kEps)`!
+    std::vector<__half> h_qg_raw(static_cast<size_t>(kTotToks) * kHq * 2 * kD);
+    std::vector<__half> h_k_raw(static_cast<size_t>(kTotToks) * kHkv * kD);
+    std::vector<__half> h_v_raw(static_cast<size_t>(kTotToks) * kHkv * kD);
+    std::vector<int32_t> h_pos_all(kTotToks);
+    for (int p = 0; p < kTotToks; ++p) h_pos_all[static_cast<size_t>(p)] = p;
+    // Realistic structured LLM Q/K/V subspace + per-token dither (matches test_muse_nvfp4_kv.cu):
+    // constructive multi-key matches across Page 0 (quantized) + Page 1 (tail when tail_pages=2)
+    for (int p = 0; p < kTotToks; ++p) {
+        for (int hq = 0; hq < kHq; ++hq) {
+            const int hkv = hq / (kHq / kHkv);
+            for (int d = 0; d < kD; ++d) {
+                const float ph = static_cast<float>(d) * 0.13f + static_cast<float>(hkv * 3 + (hq % 3)) * 0.27f;
+                const float qv = 1.2f * std::cos(ph) + 0.6f * std::sin(ph * 0.5f) + 0.25f * rand_sym(rng, 1.0f);
+                const float gv = rand_sym(rng, 1.5f);
+                h_qg_raw[(static_cast<size_t>(p) * kHq + hq) * (2 * kD) + d]      = __float2half_rn(qv);
+                h_qg_raw[(static_cast<size_t>(p) * kHq + hq) * (2 * kD) + kD + d] = __float2half_rn(gv);
+            }
+        }
+        for (int hkv = 0; hkv < kHkv; ++hkv) {
+            for (int d = 0; d < kD; ++d) {
+                const float ph = static_cast<float>(d) * 0.13f + static_cast<float>(hkv * 3) * 0.27f;
+                const float kv = ((p & 3) == 0)
+                    ? (1.3f * std::cos(ph) + 0.5f * std::sin(ph * 0.5f) + 0.20f * rand_sym(rng, 1.0f))
+                    : (0.9f * std::cos(ph + static_cast<float>(p & 7) * 0.35f) +
+                       0.6f * std::sin(static_cast<float>(d) * 0.09f + static_cast<float>(p & 15) * 0.20f) +
+                       0.20f * rand_sym(rng, 1.0f));
+                const float blk_amp = ((d >> 4) == 5) ? 2.0f : (0.75f + 0.45f * std::fabs(std::sin(static_cast<float>(d >> 4) * 0.9f + static_cast<float>(hkv))));
+                const float dither  = 0.20f * std::sin(static_cast<float>(d) * 1.31f + static_cast<float>(p) * 0.73f)
+                                    + 0.18f * rand_sym(rng, 1.0f);
+                const float vv = (1.1f * std::sin(static_cast<float>(d) * 0.19f + static_cast<float>(hkv) * 0.5f)
+                                + 0.45f * std::cos(static_cast<float>(d) * 0.11f + static_cast<float>(hkv) * 0.3f)
+                                + dither) * blk_amp;
+                h_k_raw[(static_cast<size_t>(p) * kHkv + hkv) * kD + d] = __float2half_rn(kv);
+                h_v_raw[(static_cast<size_t>(p) * kHkv + hkv) * kD + d] = __float2half_rn(vv);
+            }
+        }
+    }
+
+    __half *d_qg_raw = nullptr, *d_k_raw = nullptr, *d_v_raw = nullptr;
+    __nv_bfloat16 *d_Q_all = nullptr, *d_G_all = nullptr, *d_K_all = nullptr, *d_V_all = nullptr;
+    int32_t* d_pos_all = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_qg_raw, h_qg_raw.size() * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_k_raw,  h_k_raw.size()  * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_v_raw,  h_v_raw.size()  * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_Q_all,  static_cast<size_t>(kTotToks) * kHq  * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_G_all,  static_cast<size_t>(kTotToks) * kHq  * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_K_all,  static_cast<size_t>(kTotToks) * kHkv * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_V_all,  static_cast<size_t>(kTotToks) * kHkv * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_pos_all, kTotToks * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpy(d_qg_raw,  h_qg_raw.data(),  h_qg_raw.size() * sizeof(__half),  cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_k_raw,   h_k_raw.data(),   h_k_raw.size()  * sizeof(__half),  cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_v_raw,   h_v_raw.data(),   h_v_raw.size()  * sizeof(__half),  cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pos_all, h_pos_all.data(), kTotToks * sizeof(int32_t),        cudaMemcpyHostToDevice));
+
+    fl::qsa_qk_norm_rope(
+        d_qg_raw, d_k_raw, d_qn, d_kn, d_pos_all,
+        d_Q_all, d_G_all, d_K_all,
+        kTotToks, kHq, kHkv, kCustomTheta, kEps, nullptr);
+    fl::f16_to_bf16(d_v_raw, d_V_all, kTotToks * kHkv * kD, nullptr);
+    CHECK_CUDA(cudaDeviceSynchronize());
+
+    std::vector<__nv_bfloat16> h_Q_all(static_cast<size_t>(kTotToks) * kHq * kD);
+    std::vector<__nv_bfloat16> h_G_all(static_cast<size_t>(kTotToks) * kHq * kD);
+    std::vector<__nv_bfloat16> h_K_all(static_cast<size_t>(kTotToks) * kHkv * kD);
+    std::vector<__nv_bfloat16> h_V_all(static_cast<size_t>(kTotToks) * kHkv * kD);
+    CHECK_CUDA(cudaMemcpy(h_Q_all.data(), d_Q_all, h_Q_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_G_all.data(), d_G_all, h_G_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_K_all.data(), d_K_all, h_K_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+    CHECK_CUDA(cudaMemcpy(h_V_all.data(), d_V_all, h_V_all.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+
+    // Shared scratch buffers
+    __half *d_K_tail = nullptr, *d_V_tail = nullptr;
+    int32_t *d_tpid = nullptr, *d_pt = nullptr, *d_sblks = nullptr;
+    __nv_bfloat16 *d_Y0 = nullptr, *d_Y1 = nullptr;
+    float *d_pm = nullptr, *d_pl = nullptr, *d_po = nullptr;
+    const size_t max_tail_elems = 2ULL * kHkv * 512ULL * kD;
+    CHECK_CUDA(cudaMalloc(&d_K_tail, max_tail_elems * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_V_tail, max_tail_elems * sizeof(__half)));
+    CHECK_CUDA(cudaMalloc(&d_tpid,   2 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pt,     kNumPages * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_sblks,  static_cast<size_t>(kPrefT) * kTestSparseCap * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_Y0,     static_cast<size_t>(kPrefT) * kHq * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_Y1,     static_cast<size_t>(kPrefT) * kHq * kD * sizeof(__nv_bfloat16)));
+    CHECK_CUDA(cudaMalloc(&d_pm,     static_cast<size_t>(kPrefT) * kHq * kSplits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_pl,     static_cast<size_t>(kPrefT) * kHq * kSplits * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_po,     static_cast<size_t>(kPrefT) * kHq * kSplits * kD * sizeof(float)));
+    std::array<int32_t, kNumPages> h_pt{0, 1, 2, 3};
+    CHECK_CUDA(cudaMemcpy(d_pt, h_pt.data(), sizeof(h_pt), cudaMemcpyHostToDevice));
+
+    // Branching V_tree=8 plan:
+    //   0 (root, depth 0) -> 1 (d1) -> 3 (d2) -> 6 (d3)
+    //                     -> 1 (d1) -> 4 (d2)
+    //                     -> 2 (d1) -> 5 (d2) -> 7 (d3)
+    fl::DFlash2TreePlanPod h_plan{};
+    h_plan.size = kTreeV;
+    const int parents[kTreeV] = {-1, 0, 0, 1, 1, 2, 3, 5};
+    const int depths[kTreeV]  = { 0, 1, 1, 2, 2, 2, 3, 3};
+    for (int u = 0; u < kTreeV; ++u) {
+        h_plan.parent_idx[u] = parents[u];
+        h_plan.depth[u]      = depths[u];
+        uint32_t mask = 0u;
+        int cur = u;
+        while (cur >= 0) {
+            mask |= (1u << cur);
+            cur = parents[cur];
+        }
+        h_plan.ancestor_mask[u] = mask;
+    }
+    fl::DFlash2TreePlanPod* d_plan = nullptr;
+    int32_t* d_anchor_pos = nullptr;
+    int32_t* d_win_path   = nullptr;
+    int32_t* d_n_commit   = nullptr;
+    void*    d_tree_ws    = nullptr;
+    fl::QsaTreeLayerDescPod* d_layer_desc = nullptr;
+    const size_t tree_ws_b = fl::qsa_tree_decode_workspace_bytes(kTreeV, kHq, kSplits, kD);
+    CHECK_CUDA(cudaMalloc(&d_plan, sizeof(h_plan)));
+    CHECK_CUDA(cudaMalloc(&d_anchor_pos, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_win_path, 4 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_n_commit, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_tree_ws, tree_ws_b));
+    CHECK_CUDA(cudaMalloc(&d_layer_desc, sizeof(fl::QsaTreeLayerDescPod)));
+    CHECK_CUDA(cudaMemcpy(d_plan, &h_plan, sizeof(h_plan), cudaMemcpyHostToDevice));
+
+    // Precompute FP32 exact reference outputs (independent of KV quantization mode!)
+    const int dec_T = 4;
+    std::vector<__nv_bfloat16> h_Q_dec(h_Q_all.begin() + static_cast<size_t>(kHistToks) * kHq * kD,
+                                       h_Q_all.begin() + static_cast<size_t>(kHistToks + dec_T) * kHq * kD);
+    std::vector<__nv_bfloat16> h_G_dec(h_G_all.begin() + static_cast<size_t>(kHistToks) * kHq * kD,
+                                       h_G_all.begin() + static_cast<size_t>(kHistToks + dec_T) * kHq * kD);
+    std::vector<int32_t> h_qpos_dec(dec_T);
+    for (int t = 0; t < dec_T; ++t) h_qpos_dec[static_cast<size_t>(t)] = kHistToks + t;
+
+    std::vector<__nv_bfloat16> h_Q_pref(h_Q_all.begin() + static_cast<size_t>(kHistToks) * kHq * kD,
+                                        h_Q_all.begin() + static_cast<size_t>(kHistToks + kPrefT) * kHq * kD);
+    std::vector<__nv_bfloat16> h_G_pref(h_G_all.begin() + static_cast<size_t>(kHistToks) * kHq * kD,
+                                        h_G_all.begin() + static_cast<size_t>(kHistToks + kPrefT) * kHq * kD);
+    std::vector<int32_t> h_qpos_pref(kPrefT);
+    for (int t = 0; t < kPrefT; ++t) h_qpos_pref[static_cast<size_t>(t)] = kHistToks + t;
+
+    std::vector<int32_t> h_sblks_pref(static_cast<size_t>(kPrefT) * kTestSparseCap, -1);
+    for (int t = 0; t < kPrefT; ++t) {
+        int c = 0;
+        for (int b = 0; b < 64; ++b) h_sblks_pref[static_cast<size_t>(t) * kTestSparseCap + (c++)] = b * 2; // Page 0 quantized
+        for (int b = 128; b < 144; ++b) h_sblks_pref[static_cast<size_t>(t) * kTestSparseCap + (c++)] = b;  // Page 1
+        h_sblks_pref[static_cast<size_t>(t) * kTestSparseCap + (c++)] = (kHistToks + t) >> 2;               // Self block
+    }
+    CHECK_CUDA(cudaMemcpy(d_sblks, h_sblks_pref.data(), h_sblks_pref.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+    std::vector<float> ref_dec_dense, ref_dec_sparse, ref_pref_dense, ref_pref_sparse;
+    cpu_qsa_attention_ref(h_Q_dec,  h_K_all, h_V_all, h_G_dec,  h_qpos_dec,  dec_T,  kHq, kHkv, nullptr, 0, ref_dec_dense);
+    cpu_qsa_attention_ref(h_Q_dec,  h_K_all, h_V_all, h_G_dec,  h_qpos_dec,  dec_T,  kHq, kHkv, &h_sblks_pref, kTestSparseCap, ref_dec_sparse);
+    cpu_qsa_attention_ref(h_Q_pref, h_K_all, h_V_all, h_G_pref, h_qpos_pref, kPrefT, kHq, kHkv, nullptr, 0, ref_pref_dense);
+    cpu_qsa_attention_ref(h_Q_pref, h_K_all, h_V_all, h_G_pref, h_qpos_pref, kPrefT, kHq, kHkv, &h_sblks_pref, kTestSparseCap, ref_pref_sparse);
+
+    const int tree_base = kHistToks + kPrefT;
+    std::vector<__nv_bfloat16> h_Q_tree(h_Q_all.begin() + static_cast<size_t>(tree_base) * kHq * kD,
+                                        h_Q_all.begin() + static_cast<size_t>(tree_base + kTreeV) * kHq * kD);
+    std::vector<__nv_bfloat16> h_G_tree(h_G_all.begin() + static_cast<size_t>(tree_base) * kHq * kD,
+                                        h_G_all.begin() + static_cast<size_t>(tree_base + kTreeV) * kHq * kD);
+    std::vector<__nv_bfloat16> h_K_tree(h_K_all.begin() + static_cast<size_t>(tree_base) * kHkv * kD,
+                                        h_K_all.begin() + static_cast<size_t>(tree_base + kTreeV) * kHkv * kD);
+    std::vector<__nv_bfloat16> h_V_tree(h_V_all.begin() + static_cast<size_t>(tree_base) * kHkv * kD,
+                                        h_V_all.begin() + static_cast<size_t>(tree_base + kTreeV) * kHkv * kD);
+    std::vector<float> ref_tree_dense, ref_tree_sparse;
+    cpu_qsa_tree_attention_ref(
+        h_Q_tree, h_K_all, h_V_all, h_K_tree, h_V_tree, h_G_tree,
+        kHistToks + kPrefT, h_plan, kHq, kHkv, nullptr, 0, ref_tree_dense);
+    cpu_qsa_tree_attention_ref(
+        h_Q_tree, h_K_all, h_V_all, h_K_tree, h_V_tree, h_G_tree,
+        kHistToks + kPrefT, h_plan, kHq, kHkv, &h_sblks_pref, kTestSparseCap, ref_tree_sparse);
+
+    cudaStream_t st = nullptr;
+    CHECK_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    for (const auto& mc : modes) {
+        const size_t kv_bytes = static_cast<size_t>(kNumPages) * kHkv * 128ULL * mc.blk_bytes;
+        const size_t sc_bytes = static_cast<size_t>(kNumPages) * kHkv * 128ULL * mc.sc_bytes;
+        uint8_t* d_kv_pages = nullptr;
+        float*   d_kv_sc    = nullptr;
+        CHECK_CUDA(cudaMalloc(&d_kv_pages, kv_bytes));
+        if (sc_bytes > 0) CHECK_CUDA(cudaMalloc(&d_kv_sc, sc_bytes));
+
+        for (int tail_pages : tail_cfgs) {
+            CHECK_CUDA(cudaMemset(d_kv_pages, 0, kv_bytes));
+            if (d_kv_sc) CHECK_CUDA(cudaMemset(d_kv_sc, 0, sc_bytes));
+            fl::RollingTailViewPod tv_rw{
+                tail_pages > 0 ? d_K_tail : nullptr,
+                tail_pages > 0 ? d_V_tail : nullptr,
+                tail_pages > 0 ? d_tpid   : nullptr,
+                tail_pages};
+            fl::RollingTailConstViewPod tv_ro{tv_rw.K_tail, tv_rw.V_tail, tv_rw.tail_page_ids, tail_pages};
+            if (tail_pages > 0) fl::qsa_k4v4_tail_reset(tv_rw, st);
+
+            auto write_kv = [&](int start_p, int count) {
+                if (mc.is_k6v4) {
+                    fl::qsa_k6v4_tail_write_kv(
+                        d_K_all + static_cast<size_t>(start_p) * kHkv * kD,
+                        d_V_all + static_cast<size_t>(start_p) * kHkv * kD,
+                        tv_rw, d_kv_pages, d_kv_sc, d_pt, d_pos_all + start_p, count, kHkv, st);
+                } else {
+                    fl::qsa_nvfp4_tail_write_kv(
+                        d_K_all + static_cast<size_t>(start_p) * kHkv * kD,
+                        d_V_all + static_cast<size_t>(start_p) * kHkv * kD,
+                        tv_rw, d_kv_pages, d_kv_sc, d_pt, d_pos_all + start_p, count, kHkv, st);
+                }
+            };
+
+            // 1) Scatter history [0..kHistToks) + incremental decode [kHistToks..kHistToks+dec_T)
+            write_kv(0, kHistToks);
+            write_kv(kHistToks, dec_T);
+
+            auto run_decode = [&](const int32_t* sblks_ptr, int sblk_str, __nv_bfloat16* d_out, cudaStream_t s) {
+                if (mc.is_k6v4) {
+                    CHECK_CUDA(fl::qsa_k6v4_tail_decode(
+                        d_Q_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                        d_pos_all + kHistToks, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        d_pm, d_pl, d_po, d_out, dec_T, kHq, kHkv, kSplits, s));
+                } else {
+                    CHECK_CUDA(fl::qsa_nvfp4_tail_decode(
+                        d_Q_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                        d_pos_all + kHistToks, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        d_pm, d_pl, d_po, d_out, dec_T, kHq, kHkv, kSplits, s));
+                }
+            };
+
+            const size_t y_dec_n = static_cast<size_t>(dec_T) * kHq * kD;
+            std::vector<__nv_bfloat16> h_Y0(y_dec_n), h_Y1(y_dec_n);
+            run_decode(nullptr, 0, d_Y0, st);
+            run_decode(nullptr, 0, d_Y1, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Y0.data(), d_Y0, y_dec_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_Y1.data(), d_Y1, y_dec_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            const DiffMetrics m_dec_det = compare_bf16(h_Y0.data(), h_Y1.data(), y_dec_n);
+            const DiffMetrics m_dec_dn  = compare_bf16_vs_f32(h_Y0.data(), ref_dec_dense.data(), y_dec_n);
+            CHECK(m_dec_det.n_nan_inf == 0 && m_dec_det.diff_bits == 0,
+                  "Suite 11 %s (tail=%d) dense decode non-deterministic: diff_bits=%zu", mc.name, tail_pages, m_dec_det.diff_bits);
+            CHECK(m_dec_dn.n_nan_inf == 0 && m_dec_dn.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) dense decode parity fail: cos=%.6f (need >%.3f) max_abs=%.4f",
+                  mc.name, tail_pages, m_dec_dn.cos_sim, mc.cos_thresh, m_dec_dn.max_abs);
+
+            // Sparse decode
+            run_decode(d_sblks, kTestSparseCap, d_Y0, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Y0.data(), d_Y0, y_dec_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            const DiffMetrics m_dec_sp = compare_bf16_vs_f32(h_Y0.data(), ref_dec_sparse.data(), y_dec_n);
+            CHECK(m_dec_sp.n_nan_inf == 0 && m_dec_sp.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) sparse decode parity fail: cos=%.6f (need >%.3f)",
+                  mc.name, tail_pages, m_dec_sp.cos_sim, mc.cos_thresh);
+
+            // 2) Scatter remaining prefill tokens [kHistToks+dec_T .. kHistToks+kPrefT) + Dense & Sparse Prefill (T=32)
+            write_kv(kHistToks + dec_T, kPrefT - dec_T);
+            auto run_prefill = [&](const int32_t* sblks_ptr, int sblk_str, __nv_bfloat16* d_out) {
+                if (mc.is_k6v4) {
+                    CHECK_CUDA(fl::qsa_k6v4_tail_sparse_prefill(
+                        d_Q_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                        d_pos_all + kHistToks, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        d_out, kPrefT, kHq, kHkv, st));
+                } else {
+                    CHECK_CUDA(fl::qsa_nvfp4_tail_sparse_prefill(
+                        d_Q_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                        d_pos_all + kHistToks, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(kHistToks) * kHq * kD,
+                        d_out, kPrefT, kHq, kHkv, st));
+                }
+            };
+            const size_t y_pref_n = static_cast<size_t>(kPrefT) * kHq * kD;
+            std::vector<__nv_bfloat16> h_Yp0(y_pref_n), h_Yp1(y_pref_n);
+            run_prefill(nullptr, 0, d_Y0);
+            run_prefill(nullptr, 0, d_Y1);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Yp0.data(), d_Y0, y_pref_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_Yp1.data(), d_Y1, y_pref_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            const DiffMetrics m_pf_det = compare_bf16(h_Yp0.data(), h_Yp1.data(), y_pref_n);
+            const DiffMetrics m_pf_dn  = compare_bf16_vs_f32(h_Yp0.data(), ref_pref_dense.data(), y_pref_n);
+            CHECK(m_pf_det.n_nan_inf == 0 && m_pf_det.diff_bits == 0 && m_pf_dn.n_nan_inf == 0 && m_pf_dn.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) dense prefill fail: det=%zu cos=%.6f", mc.name, tail_pages, m_pf_det.diff_bits, m_pf_dn.cos_sim);
+
+            run_prefill(d_sblks, kTestSparseCap, d_Y0);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Yp0.data(), d_Y0, y_pref_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            const DiffMetrics m_pf_sp = compare_bf16_vs_f32(h_Yp0.data(), ref_pref_sparse.data(), y_pref_n);
+            CHECK(m_pf_sp.n_nan_inf == 0 && m_pf_sp.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) sparse prefill fail: cos=%.6f", mc.name, tail_pages, m_pf_sp.cos_sim);
+
+            // 3) Branching Tree-Verify (`V_tree=8`, dense & sparse)
+            const int32_t past_len_h = kHistToks + kPrefT;
+            CHECK_CUDA(cudaMemcpyAsync(d_anchor_pos, &past_len_h, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            auto run_tree = [&](const int32_t* sblks_ptr, int sblk_str, __nv_bfloat16* d_out, cudaStream_t s) {
+                if (mc.is_k6v4) {
+                    CHECK_CUDA(fl::qsa_k6v4_tree_decode_plan(
+                        d_Q_all + static_cast<size_t>(tree_base) * kHq * kD,
+                        d_K_all + static_cast<size_t>(tree_base) * kHkv * kD,
+                        d_V_all + static_cast<size_t>(tree_base) * kHkv * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc,
+                        tv_ro.K_tail, tv_ro.V_tail, tv_ro.tail_page_ids, tail_pages, d_pt,
+                        d_anchor_pos, d_plan, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(tree_base) * kHq * kD,
+                        d_tree_ws, d_out, kTreeV, kHq, kHkv, kSplits, s));
+                } else {
+                    CHECK_CUDA(fl::qsa_nvfp4_tree_decode_plan(
+                        d_Q_all + static_cast<size_t>(tree_base) * kHq * kD,
+                        d_K_all + static_cast<size_t>(tree_base) * kHkv * kD,
+                        d_V_all + static_cast<size_t>(tree_base) * kHkv * kD,
+                        reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc,
+                        tv_ro.K_tail, tv_ro.V_tail, tv_ro.tail_page_ids, tail_pages, d_pt,
+                        d_anchor_pos, d_plan, sblks_ptr, sblk_str,
+                        d_G_all + static_cast<size_t>(tree_base) * kHq * kD,
+                        d_tree_ws, d_out, kTreeV, kHq, kHkv, kSplits, s));
+                }
+            };
+            const size_t y_tree_n = static_cast<size_t>(kTreeV) * kHq * kD;
+            std::vector<__nv_bfloat16> h_Yt_eager(y_tree_n), h_Yt_sp(y_tree_n);
+            run_tree(nullptr, 0, d_Y0, st);
+            run_tree(d_sblks, kTestSparseCap, d_Y1, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Yt_eager.data(), d_Y0, y_tree_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            CHECK_CUDA(cudaMemcpy(h_Yt_sp.data(),    d_Y1, y_tree_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            const DiffMetrics m_tr_dn = compare_bf16_vs_f32(h_Yt_eager.data(), ref_tree_dense.data(), y_tree_n);
+            const DiffMetrics m_tr_sp = compare_bf16_vs_f32(h_Yt_sp.data(),    ref_tree_sparse.data(), y_tree_n);
+            CHECK(m_tr_dn.n_nan_inf == 0 && m_tr_dn.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) dense tree-verify fail: cos=%.6f", mc.name, tail_pages, m_tr_dn.cos_sim);
+            CHECK(m_tr_sp.n_nan_inf == 0 && m_tr_sp.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) sparse tree-verify fail: cos=%.6f", mc.name, tail_pages, m_tr_sp.cos_sim);
+
+            // 4) CUDA Graph Capture + 5x Replay Determinism for BOTH Decode AND Tree-Verify!
+            cudaGraph_t gr_dec = nullptr, gr_tree = nullptr;
+            cudaGraphExec_t ex_dec = nullptr, ex_tree = nullptr;
+            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            run_decode(nullptr, 0, d_Y1, st);
+            CHECK_CUDA(cudaStreamEndCapture(st, &gr_dec));
+            CHECK_CUDA(cudaGraphInstantiate(&ex_dec, gr_dec, nullptr, nullptr, 0));
+            CHECK_CUDA(cudaGraphDestroy(gr_dec));
+
+            CHECK_CUDA(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            run_tree(nullptr, 0, d_Y1, st);
+            CHECK_CUDA(cudaStreamEndCapture(st, &gr_tree));
+            CHECK_CUDA(cudaGraphInstantiate(&ex_tree, gr_tree, nullptr, nullptr, 0));
+            CHECK_CUDA(cudaGraphDestroy(gr_tree));
+
+            // Eager decode reference at current state
+            run_decode(nullptr, 0, d_Y0, st);
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            CHECK_CUDA(cudaMemcpy(h_Y0.data(), d_Y0, y_dec_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            for (int it = 0; it < 5; ++it) {
+                CHECK_CUDA(cudaMemsetAsync(d_Y1, 0, y_dec_n * sizeof(__nv_bfloat16), st));
+                CHECK_CUDA(cudaGraphLaunch(ex_dec, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK_CUDA(cudaMemcpy(h_Y1.data(), d_Y1, y_dec_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                const DiffMetrics mg = compare_bf16(h_Y1.data(), h_Y0.data(), y_dec_n);
+                CHECK(mg.diff_bits == 0, "Suite 11 %s (tail=%d) graphed decode drift iter=%d: diff_bits=%zu",
+                      mc.name, tail_pages, it, mg.diff_bits);
+            }
+            for (int it = 0; it < 5; ++it) {
+                CHECK_CUDA(cudaMemsetAsync(d_Y1, 0, y_tree_n * sizeof(__nv_bfloat16), st));
+                CHECK_CUDA(cudaGraphLaunch(ex_tree, st));
+                CHECK_CUDA(cudaStreamSynchronize(st));
+                CHECK_CUDA(cudaMemcpy(h_Yt_sp.data(), d_Y1, y_tree_n * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+                const DiffMetrics mgt = compare_bf16(h_Yt_sp.data(), h_Yt_eager.data(), y_tree_n);
+                CHECK(mgt.diff_bits == 0, "Suite 11 %s (tail=%d) graphed tree-verify drift iter=%d: diff_bits=%zu",
+                      mc.name, tail_pages, it, mgt.diff_bits);
+            }
+            CHECK_CUDA(cudaGraphExecDestroy(ex_tree));
+            CHECK_CUDA(cudaGraphExecDestroy(ex_dec));
+
+            // 5) Commit winning path {0, 1, 3, 6} via `compact_tree_all_layers` & verify post-commit decode!
+            const int32_t h_win[4] = {0, 1, 3, 6};
+            const int32_t h_nc = 4;
+            CHECK_CUDA(cudaMemcpyAsync(d_win_path, h_win, sizeof(h_win), cudaMemcpyHostToDevice, st));
+            CHECK_CUDA(cudaMemcpyAsync(d_n_commit, &h_nc, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            fl::QsaTreeLayerDescPod h_ld{};
+            h_ld.K_tree_spec   = d_K_all + static_cast<size_t>(tree_base) * kHkv * kD;
+            h_ld.V_tree_spec   = d_V_all + static_cast<size_t>(tree_base) * kHkv * kD;
+            h_ld.K_tail        = tv_rw.K_tail;
+            h_ld.V_tail        = tv_rw.V_tail;
+            h_ld.tail_page_ids = tv_rw.tail_page_ids;
+            h_ld.KV_pages_k4v4 = d_kv_pages;
+            h_ld.KV_pages_sc   = d_kv_sc;
+            CHECK_CUDA(cudaMemcpyAsync(d_layer_desc, &h_ld, sizeof(h_ld), cudaMemcpyHostToDevice, st));
+
+            if (mc.is_k6v4) {
+                CHECK_CUDA(fl::qsa_k6v4_compact_tree_all_layers(
+                    d_layer_desc, d_pt, d_win_path, d_n_commit, d_anchor_pos,
+                    /*n_qsa_layers=*/1, kHkv, tail_pages, /*max_idx_blocks=*/512, /*raw_ring_mask=*/0,
+                    kCustomTheta, kEps, /*host_n_commit=*/4, /*host_pre_anchor=*/past_len_h, st));
+            } else {
+                CHECK_CUDA(fl::qsa_nvfp4_compact_tree_all_layers(
+                    d_layer_desc, d_pt, d_win_path, d_n_commit, d_anchor_pos,
+                    /*n_qsa_layers=*/1, kHkv, tail_pages, /*max_idx_blocks=*/512, /*raw_ring_mask=*/0,
+                    kCustomTheta, kEps, /*host_n_commit=*/4, /*host_pre_anchor=*/past_len_h, st));
+            }
+
+            // Decode at the committed leaf position `past_len_h + 3` (`win[3] == 6`)!
+            const int32_t post_pos = past_len_h + 3;
+            int32_t* d_post_pos = d_anchor_pos;
+            CHECK_CUDA(cudaMemcpyAsync(d_post_pos, &post_pos, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            if (mc.is_k6v4) {
+                CHECK_CUDA(fl::qsa_k6v4_tail_decode(
+                    d_Q_all + static_cast<size_t>(tree_base + 6) * kHq * kD,
+                    reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                    d_post_pos, nullptr, 0,
+                    d_G_all + static_cast<size_t>(tree_base + 6) * kHq * kD,
+                    d_pm, d_pl, d_po, d_Y0, 1, kHq, kHkv, kSplits, st));
+            } else {
+                CHECK_CUDA(fl::qsa_nvfp4_tail_decode(
+                    d_Q_all + static_cast<size_t>(tree_base + 6) * kHq * kD,
+                    reinterpret_cast<const uint32_t*>(d_kv_pages), d_kv_sc, tv_ro, d_pt,
+                    d_post_pos, nullptr, 0,
+                    d_G_all + static_cast<size_t>(tree_base + 6) * kHq * kD,
+                    d_pm, d_pl, d_po, d_Y0, 1, kHq, kHkv, kSplits, st));
+            }
+            CHECK_CUDA(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> h_Y_post(static_cast<size_t>(kHq) * kD);
+            CHECK_CUDA(cudaMemcpy(h_Y_post.data(), d_Y0, h_Y_post.size() * sizeof(__nv_bfloat16), cudaMemcpyDeviceToHost));
+            // Exact FP32 reference for node 6 in the tree equals exact decode over `hist + winning path {0,1,3,6}`!
+            const DiffMetrics m_commit = compare_bf16_vs_f32(
+                h_Y_post.data(), ref_tree_dense.data() + static_cast<size_t>(6) * kHq * kD, h_Y_post.size());
+            CHECK(m_commit.n_nan_inf == 0 && m_commit.cos_sim > mc.cos_thresh,
+                  "Suite 11 %s (tail=%d) post-compact_tree decode fail: cos=%.6f", mc.name, tail_pages, m_commit.cos_sim);
+
+            std::printf("  [PASS] %-5s tail=%d (theta=5e5): dec_dn=%.6f dec_sp=%.6f pref_dn=%.6f pref_sp=%.6f tree_dn=%.6f tree_sp=%.6f commit=%.6f | Graph 5x=0-bit\n",
+                        mc.name, tail_pages, m_dec_dn.cos_sim, m_dec_sp.cos_sim, m_pf_dn.cos_sim, m_pf_sp.cos_sim,
+                        m_tr_dn.cos_sim, m_tr_sp.cos_sim, m_commit.cos_sim);
+        }
+
+        if (d_kv_sc) CHECK_CUDA(cudaFree(d_kv_sc));
+        CHECK_CUDA(cudaFree(d_kv_pages));
+    }
+
+    CHECK_CUDA(cudaStreamDestroy(st));
+    CHECK_CUDA(cudaFree(d_layer_desc));
+    CHECK_CUDA(cudaFree(d_tree_ws));
+    CHECK_CUDA(cudaFree(d_n_commit));
+    CHECK_CUDA(cudaFree(d_win_path));
+    CHECK_CUDA(cudaFree(d_anchor_pos));
+    CHECK_CUDA(cudaFree(d_plan));
+    CHECK_CUDA(cudaFree(d_po));
+    CHECK_CUDA(cudaFree(d_pl));
+    CHECK_CUDA(cudaFree(d_pm));
+    CHECK_CUDA(cudaFree(d_Y1));
+    CHECK_CUDA(cudaFree(d_Y0));
+    CHECK_CUDA(cudaFree(d_sblks));
+    CHECK_CUDA(cudaFree(d_pt));
+    CHECK_CUDA(cudaFree(d_tpid));
+    CHECK_CUDA(cudaFree(d_V_tail));
+    CHECK_CUDA(cudaFree(d_K_tail));
+    CHECK_CUDA(cudaFree(d_pos_all));
+    CHECK_CUDA(cudaFree(d_V_all));
+    CHECK_CUDA(cudaFree(d_K_all));
+    CHECK_CUDA(cudaFree(d_G_all));
+    CHECK_CUDA(cudaFree(d_Q_all));
+    CHECK_CUDA(cudaFree(d_v_raw));
+    CHECK_CUDA(cudaFree(d_k_raw));
+    CHECK_CUDA(cudaFree(d_qg_raw));
+    CHECK_CUDA(cudaFree(d_kn));
+    CHECK_CUDA(cudaFree(d_qn));
+    std::printf("[PASS] Suite 11: E8-2 NVFP4 (cos>0.995) & E8-3 K6V4 (cos>0.999) + custom rope_theta + CUDA Graph ALL PASS!\n");
+}
+
 } // namespace
 
 int main() {
@@ -5096,8 +5705,9 @@ int main() {
     run_suite8_f3_ple_wait_copy_fast();
     run_suite9_f3_sam_gdn_ck16_ro();
     run_suite10_defect_dkm1_and_graphed_batch_spec();
+    run_suite11_e8_nvfp4_and_k6v4_parity();
 
     CHECK_CUDA(cudaDeviceSynchronize());
-    std::printf("\nALL 10 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
+    std::printf("\nALL 11 FLASH-NEXT BATCH L1 PARITY SUITES PASSED!\n");
     return 0;
 }
