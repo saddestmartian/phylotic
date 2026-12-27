@@ -973,6 +973,30 @@ extern void launch_cold_kv_v2_compact_tree_all_layers(
 extern void launch_cold_kv_v2_ensure_dense_resident(
     ColdKvV2Handle* handle, int qi, int n_tokens, cudaStream_t stream);
 
+// Wave N6-6b: O(1) Long-Context DFlash-2 Layer-4 Sparse Attention (`SWA-2048 U Layer-36 QSA Top-2048`)
+extern size_t dflash2_l4_sparse_attn_scratch_bytes(int B, int Hq, int splits = 16) noexcept;
+extern void launch_nemo_copy_dsa_topk_win_row(
+    const int32_t* src_topk,
+    const int32_t* d_win_path,
+    const int32_t* d_n_commit,
+    const int32_t* d_last_acc,
+    int32_t* dst_topk,
+    int topk, int T_cap, int fixed_row,
+    cudaStream_t stream);
+extern void launch_dflash2_l4_sparse_attn(
+    const __nv_bfloat16* Q_block,
+    const __nv_bfloat16* K_ctx_ring,
+    const __nv_bfloat16* V_ctx_ring,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    const int32_t*       d_qsa_topk,
+    __nv_bfloat16*       Out,
+    const int32_t*       d_anchor_pos,
+    void*                scratch,
+    int B, int Hq, int Hkv, int full_window, int ring_cap,
+    int local_swa, int topk_len,
+    cudaStream_t stream);
+
 // Bulk tensor upload & Windows overlapped boot wrappers (container.hpp / nemochonk_fast_loader.hpp
 // guard CUDA upload helpers behind __CUDACC__, so these live in nemochonk_ops_kernels.cu).
 struct TensorUploadJobPod {

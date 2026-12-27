@@ -5820,6 +5820,102 @@ void test_wave_n6_features() {
         dispatch_control() = saved_ctrl;
     }
     printf("  [PASS] Wave N6-4 EXL3 tests (4-Warp MoE Reduce + ROWS=8 FSK) 100%% bit-exact!\n");
+
+    // 3) N6 Iter 2: OPTC_EXL3_T64_CLUSTER=1 (SK in {2,4} only!) + OPTC_EXL3_T64_WIDE_N=1 at SAM T=64!
+    {
+        struct BatT64Case { const char* name; int K, P, N[4], bx2; };
+        const BatT64Case cases[] = {
+            {"Nano GDP QKVZ  3072->18432", 3072, 4, { 6144, 6144, 4608, 1536}, 6},
+            {"Nano QSA QKV   3072-> 4608", 3072, 3, { 4096,  256,  256,    0}, 6},
+            {"Flash GDN QKVZ 2560->16384", 2560, 2, {10240, 6144,    0,    0}, 10},
+        };
+        const int T = 64;
+        const size_t ws_bytes = 64ULL << 20;
+        void* d_ws = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ws, ws_bytes));
+        cudaStream_t gs = nullptr;
+        CUDA_CHECK(cudaStreamCreate(&gs));
+
+        for (const auto& c : cases) {
+            std::vector<half> h_x(static_cast<size_t>(T) * c.K);
+            fill_random_half(h_x, rng, 0.5f);
+            half* d_x = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * sizeof(half)));
+            CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(half), cudaMemcpyHostToDevice));
+
+            uint16_t* d_t[4] = {}; half *d_su[4] = {}, *d_sv[4] = {}, *d_y0[4] = {}, *d_y1[4] = {};
+            Exl3BatchedProjItem<half> it0[4]{}, it1[4]{};
+            for (int p = 0; p < c.P; ++p) {
+                const size_t tu = trellis_u16_count(c.K, c.N[p], c.bx2);
+                std::vector<uint16_t> ht(tu);
+                std::vector<half> hsu(c.K), hsv(c.N[p]);
+                fill_random_trellis(ht, rng);
+                fill_random_signs_and_scale(hsu, rng, 0.05f);
+                fill_random_signs_and_scale(hsv, rng, 0.05f);
+                CUDA_CHECK(cudaMalloc(&d_t[p],  tu * sizeof(uint16_t)));
+                CUDA_CHECK(cudaMalloc(&d_su[p], c.K * sizeof(half)));
+                CUDA_CHECK(cudaMalloc(&d_sv[p], c.N[p] * sizeof(half)));
+                CUDA_CHECK(cudaMalloc(&d_y0[p], static_cast<size_t>(T) * c.N[p] * sizeof(half)));
+                CUDA_CHECK(cudaMalloc(&d_y1[p], static_cast<size_t>(T) * c.N[p] * sizeof(half)));
+                CUDA_CHECK(cudaMemcpy(d_t[p],  ht.data(),  tu * sizeof(uint16_t), cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_su[p], hsu.data(), c.K * sizeof(half),    cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(d_sv[p], hsv.data(), c.N[p] * sizeof(half), cudaMemcpyHostToDevice));
+                it0[p] = {d_t[p], d_su[p], d_sv[p], nullptr, d_y0[p], c.N[p], c.bx2, Exl3Epilogue::NONE, 16.0f};
+                it1[p] = {d_t[p], d_su[p], d_sv[p], nullptr, d_y1[p], c.N[p], c.bx2, Exl3Epilogue::NONE, 16.0f};
+            }
+
+            dispatch_control() = saved_ctrl;
+            dispatch_control().t64_wide_n  = 1;
+            dispatch_control().t64_cluster = 0;
+            CUDA_CHECK((exl3_mul1_gemm_batched_proj<half, half>(d_x, it0, c.P, T, c.K, d_ws, ws_bytes, nullptr)));
+
+            dispatch_control().t64_cluster = 1;
+            cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(gs, cudaStreamCaptureModeGlobal));
+            CUDA_CHECK((exl3_mul1_gemm_batched_proj<half, half>(d_x, it1, c.P, T, c.K, d_ws, ws_bytes, gs)));
+            CUDA_CHECK(cudaStreamEndCapture(gs, &gr));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0));
+
+            CUDA_CHECK(cudaDeviceSynchronize());
+            int diff_ref = 0, diff_rep = 0;
+            std::vector<std::vector<uint16_t>> b0(c.P), b1_first(c.P);
+            for (int p = 0; p < c.P; ++p) {
+                b0[p].resize(static_cast<size_t>(T) * c.N[p]);
+                CUDA_CHECK(cudaMemcpy(b0[p].data(), d_y0[p], b0[p].size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            }
+            for (int rep = 0; rep < 10; ++rep) {
+                for (int p = 0; p < c.P; ++p) CUDA_CHECK(cudaMemsetAsync(d_y1[p], 0, b0[p].size() * sizeof(uint16_t), gs));
+                CUDA_CHECK(cudaGraphLaunch(ge, gs));
+                CUDA_CHECK(cudaStreamSynchronize(gs));
+                for (int p = 0; p < c.P; ++p) {
+                    std::vector<uint16_t> cur(b0[p].size());
+                    CUDA_CHECK(cudaMemcpy(cur.data(), d_y1[p], cur.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+                    if (rep == 0) {
+                        b1_first[p] = cur;
+                        for (size_t i = 0; i < cur.size(); ++i) if (cur[i] != b0[p][i]) ++diff_ref;
+                    } else {
+                        for (size_t i = 0; i < cur.size(); ++i) if (cur[i] != b1_first[p][i]) ++diff_rep;
+                    }
+                }
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(ge));
+            CUDA_CHECK(cudaGraphDestroy(gr));
+            printf("  [N6-Iter2 T64-Cluster+WideN %s] diff_vs_hbm=%d diff_10x_graph=%d\n",
+                   c.name, diff_ref, diff_rep);
+            if (diff_ref != 0 || diff_rep != 0) {
+                fprintf(stderr, "FAIL: N6-Iter2 T64-Cluster mismatch (ref=%d, rep=%d)\n", diff_ref, diff_rep);
+                std::exit(1);
+            }
+            cudaFree(d_x);
+            for (int p = 0; p < c.P; ++p) {
+                cudaFree(d_t[p]); cudaFree(d_su[p]); cudaFree(d_sv[p]); cudaFree(d_y0[p]); cudaFree(d_y1[p]);
+            }
+        }
+        cudaStreamDestroy(gs);
+        cudaFree(d_ws);
+        dispatch_control() = saved_ctrl;
+    }
+    printf("  [PASS] Wave N6 Iter 2 EXL3 T64-Cluster + WideN (0-bit exact + 10x Graph)!\n");
 }
 
 } // namespace
