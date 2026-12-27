@@ -540,11 +540,12 @@ public:
             Node& n = nodes_[i];
             if (!n.alive) continue;
             if (n.kv_page_id >= 0 || n.vram_bytes > 0) {
-                on_release_cb(n);
+                const Node snap = n;
                 total_vram_bytes_ -= n.vram_bytes;
                 n.vram_bytes = 0;
                 n.kv_page_id = -1;
                 ++released;
+                on_release_cb(snap);
             }
         }
         return released;

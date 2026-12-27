@@ -1071,6 +1071,13 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         else if (std::strcmp(argv[i], "--loop-gate-tau") == 0 && i + 1 < argc) cfg.loop_gate_tau = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--loop-gate-target") == 0 && i + 1 < argc) cfg.loop_gate_target = static_cast<float>(std::atof(argv[++i]));
         else if (std::strcmp(argv[i], "--k8v8-only-kv") == 0) {
+            if (cfg.defect_kv || cfg.nvfp4_kv ||
+                (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::K8v8 &&
+                 cfg.requested_kv_mode != RequestedKvMode::K4v4 && cfg.requested_kv_mode != RequestedKvMode::Auto)) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --k8v8-only-kv conflicts with previously specified KV mode '%s'\n",
+                        kv_mode_name(cfg.requested_kv_mode));
+                return false;
+            }
             cfg.k8v8_only_kv = true;
             cfg.k8v8_only_explicit_off = false;
             cfg.requested_kv_mode = RequestedKvMode::K8v8;
@@ -1085,11 +1092,25 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             opts.explicit_kv_mode = true;
         }
         else if (std::strcmp(argv[i], "--k4v4-only-kv") == 0) {
+            if (cfg.defect_kv || cfg.nvfp4_kv ||
+                (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::K4v4 &&
+                 cfg.requested_kv_mode != RequestedKvMode::K8v8 && cfg.requested_kv_mode != RequestedKvMode::Auto)) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --k4v4-only-kv conflicts with previously specified KV mode '%s'\n",
+                        kv_mode_name(cfg.requested_kv_mode));
+                return false;
+            }
             cfg.k4v4_only_kv = true;
             cfg.requested_kv_mode = RequestedKvMode::K4v4;
             opts.explicit_kv_mode = true;
         }
         else if (std::strcmp(argv[i], "--defect-kv") == 0) {
+            if (cfg.k4v4_only_kv || cfg.k8v8_only_kv || cfg.nvfp4_kv ||
+                (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::Defect &&
+                 cfg.requested_kv_mode != RequestedKvMode::Auto)) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --defect-kv conflicts with previously specified KV mode '%s'\n",
+                        kv_mode_name(cfg.requested_kv_mode));
+                return false;
+            }
             cfg.defect_kv = true;
             cfg.k8v8_only_explicit_off = true;
             cfg.requested_kv_mode = RequestedKvMode::Defect;
@@ -1097,6 +1118,13 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         }
         else if (std::strcmp(argv[i], "--vocab-block") == 0) { cfg.vocab_block_embed = true; }
         else if (std::strcmp(argv[i], "--nvfp4-kv") == 0) {
+            if (cfg.k4v4_only_kv || cfg.k8v8_only_kv || cfg.defect_kv ||
+                (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::Nvfp4 &&
+                 cfg.requested_kv_mode != RequestedKvMode::Auto)) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --nvfp4-kv conflicts with previously specified KV mode '%s'\n",
+                        kv_mode_name(cfg.requested_kv_mode));
+                return false;
+            }
             cfg.nvfp4_kv = true;
             cfg.k8v8_only_explicit_off = true;
             cfg.requested_kv_mode = RequestedKvMode::Nvfp4;
@@ -1112,6 +1140,12 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             if (!parse_kv_mode(raw_kv, parsed_mode)) {
                 fprintf(stderr, "[OPTC-SERVER] Invalid --kv-mode '%s' (expected auto|bf16|fp16|k8v8|nvfp4|k6v4|k4v4|defect)\n",
                         raw_kv);
+                return false;
+            }
+            if (opts.explicit_kv_mode && cfg.requested_kv_mode != RequestedKvMode::Auto &&
+                parsed_mode != RequestedKvMode::Auto && parsed_mode != cfg.requested_kv_mode) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode '%s' conflicts with previously specified KV mode '%s'\n",
+                        kv_mode_name(parsed_mode), kv_mode_name(cfg.requested_kv_mode));
                 return false;
             }
             apply_requested_kv_mode(cfg, parsed_mode);
@@ -1163,7 +1197,18 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             }
             cfg.prefix_ram_mb = v;
         }
-        else if (std::strcmp(argv[i], "--kv-retrieve-stride") == 0 && i + 1 < argc) { cfg.kv_retrieve_stride = (std::max)(1, std::atoi(argv[++i])); }
+        else if (std::strcmp(argv[i], "--kv-retrieve-stride") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "[OPTC-SERVER] Error: --kv-retrieve-stride requires a value (1 or 2)\n");
+                return false;
+            }
+            size_t v = 0;
+            if (!parse_strict_size_t(argv[++i], v) || (v != 1 && v != 2)) {
+                fprintf(stderr, "[OPTC-SERVER] Invalid --kv-retrieve-stride '%s' (expected 1 or 2)\n", argv[i]);
+                return false;
+            }
+            cfg.kv_retrieve_stride = static_cast<int>(v);
+        }
         else if (std::strcmp(argv[i], "--kv-cache-dir") == 0 && i + 1 < argc) cfg.kv_cache_dir = argv[++i];
         else if (std::strcmp(argv[i], "--kv-cache-max-gb") == 0 && i + 1 < argc) {
             cfg.kv_cache_max_gb = static_cast<size_t>((std::max)(1ULL, static_cast<unsigned long long>(std::strtoull(argv[++i], nullptr, 10))));
@@ -1372,6 +1417,13 @@ static LoadedModelBundle load_model_bundle(const ServerConfig& in_cfg) {
         std::string kv_err;
         if (!validate_kv_mode_for_arch(parsed_meta.shape.arch_family, req_kv, kv_err)) {
             throw std::invalid_argument(kv_err);
+        }
+        if (cfg.defect_kv && (cfg.cold_kv_enabled || cfg.cold_kv_prefetch) &&
+            (parsed_meta.shape.arch_family == ArchFamily::FLASH_NEXT_EXL3 ||
+             parsed_meta.shape.arch_family == ArchFamily::NEMOCHONK_LATENT_MOE)) {
+            throw std::invalid_argument(
+                std::string("--defect-kv with --cold-kv/--cold-kv-prefetch is not supported on '") +
+                arch_family_name(parsed_meta.shape.arch_family) + "' (use --kv-mode k4v4 or k8v8)");
         }
     }
 
@@ -1647,8 +1699,14 @@ private:
         return bundle_.cfg.model_path;
     }
 
+    bool active_cold_kv_copy() const {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        return bundle_.cfg.cold_kv_enabled || bundle_.cfg.cold_kv_prefetch;
+    }
+
     std::string build_catalog_json() const {
-        const auto models = scan_models_catalog(opts_.models_dir, active_model_path_copy(), opts_.mem_preset);
+        const auto models = scan_models_catalog(
+            opts_.models_dir, active_model_path_copy(), opts_.mem_preset, active_cold_kv_copy());
         return serialize_catalog_json(models);
     }
 
@@ -1713,7 +1771,8 @@ private:
             return {400, "{\"error\":\"Missing 'catalog_key', 'model_id', or 'family'\"}"};
         }
 
-        const auto catalog = scan_models_catalog(opts_.models_dir, active_model_path_copy(), opts_.mem_preset);
+        const auto catalog = scan_models_catalog(
+            opts_.models_dir, active_model_path_copy(), opts_.mem_preset, active_cold_kv_copy());
         CatalogEntry target;
         bool found = false;
         for (const auto& m : catalog) {
@@ -1906,7 +1965,14 @@ private:
         const bool cold_kv_incompat = next_cfg.cold_kv_prefetch
             ? (next_cfg.nvfp4_kv || is_uncompressed_kv || arch_defect_cold_incompat)
             : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || is_uncompressed_kv);
+        const bool explicit_kv_override = ov.has_kv_mode || ov.has_nvfp4 || ov.has_k4v4;
         if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
+            if (explicit_kv_override) {
+                out_err = "Invalid switch config: requested kv_mode '" +
+                    std::string(kv_mode_name(effective_requested_kv_mode(next_cfg))) +
+                    "' is incompatible with active --cold-kv/--cold-kv-prefetch on '" + target.id + "'";
+                return next_cfg;
+            }
             fprintf(stdout,
                     "[PHYLOTIC] Note: disabling inherited --cold-kv for model switch '%s' (incompatible with requested KV mode)\n",
                     target.id.c_str());

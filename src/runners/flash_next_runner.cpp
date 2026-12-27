@@ -9697,6 +9697,7 @@ private:
         batch_graph_max_slots_    = 0;
         batch_graph_bt_stride_    = 0;
         batch_graph_slab_ptrs_    = nullptr;
+        batch_graph_cold_kv_v2_   = nullptr;
     }
 
     void free_batch_engine_scratch() noexcept {
@@ -10508,13 +10509,15 @@ private:
             batch_graph_block_tables_ != kv_desc.d_block_tables ||
             batch_graph_max_slots_    != kv_desc.max_slots ||
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
-            batch_graph_slab_ptrs_    != slab.d_slot_ptrs) {
+            batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
+            batch_graph_cold_kv_v2_   != batch_cold_kv_v2_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
             batch_graph_block_tables_ = kv_desc.d_block_tables;
             batch_graph_max_slots_    = kv_desc.max_slots;
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
+            batch_graph_cold_kv_v2_   = batch_cold_kv_v2_.get();
         }
         if (g_batch_dec_post_ple_[bucket_idx] != nullptr) return;
 
@@ -10749,6 +10752,16 @@ private:
         for (int s = 0; s < fn_batch::kFnBatchSpecMaxSlots; ++s) {
             h_bspec_meta_pinned_->draft_slot_id[s] = -1;
         }
+        {
+            const int base = T_draft / n_spec_seqs;
+            const int rem  = T_draft % n_spec_seqs;
+            int cur = 0;
+            for (int s = 0; s < n_spec_seqs; ++s) {
+                h_bspec_meta_pinned_->draft_row_start[s] = cur;
+                cur += base + (s < rem ? 1 : 0);
+            }
+            h_bspec_meta_pinned_->draft_row_start[n_spec_seqs] = cur;
+        }
         OPTC_CK(cudaMemcpyAsync(d_bspec_meta_, h_bspec_meta_pinned_,
                                 sizeof(fn_batch::FlashNextBatchSpecMetaDevice),
                                 cudaMemcpyHostToDevice, st_main_));
@@ -10807,13 +10820,15 @@ private:
             batch_graph_block_tables_ != kv_desc.d_block_tables ||
             batch_graph_max_slots_    != kv_desc.max_slots ||
             batch_graph_bt_stride_    != kv_desc.bt_stride ||
-            batch_graph_slab_ptrs_    != slab.d_slot_ptrs) {
+            batch_graph_slab_ptrs_    != slab.d_slot_ptrs ||
+            batch_graph_cold_kv_v2_   != batch_cold_kv_v2_.get()) {
             destroy_batch_graphs();
             batch_graph_kv_pool_base_ = kv_desc.pool_base;
             batch_graph_block_tables_ = kv_desc.d_block_tables;
             batch_graph_max_slots_    = kv_desc.max_slots;
             batch_graph_bt_stride_    = kv_desc.bt_stride;
             batch_graph_slab_ptrs_    = slab.d_slot_ptrs;
+            batch_graph_cold_kv_v2_   = batch_cold_kv_v2_.get();
         }
         if (batch_spec_graph_tap_buf_ != d_bspec_tap_buf_ ||
             batch_spec_graph_idx_raw_ != d_bspec_idx_k_raw_spec_) {
@@ -12361,7 +12376,10 @@ private:
         batch_caps_.supports_batch_speculation     = drafter_enabled_ &&
                                                      (dflash_cfg_.n_layers > 0) &&
                                                      (dflash_cfg_.n_layers <= fn_batch::kFnBatchDFlash2MaxLayers);
-        batch_caps_.batch_spec_default_on          = false;
+        // Track D3b A1 live RTX 5090 paired A/B: graphed batch-spec beats plain graphed decode across c=2..8
+        // (+38.2% @ c=2, +10.6% @ c=4, +15.8% @ c=8). Keep off if verify graph is disabled (Dead-End #9).
+        batch_caps_.batch_spec_default_on          = batch_caps_.supports_batch_speculation &&
+                                                     fn_batch_draft_graph() && fn_batch_spec_graph();
         batch_caps_.batch_spec_max_slots           = fn_batch::kFnBatchSpecMaxSlots;
         batch_caps_.batch_spec_auto_max_slots      = fn_batch::kFnBatchSpecMaxSlots;
         batch_caps_.batch_spec_max_k_low           = 7;
@@ -12931,6 +12949,7 @@ private:
     int32_t      batch_graph_max_slots_    = 0;
     int32_t      batch_graph_bt_stride_    = 0;
     void* const* batch_graph_slab_ptrs_    = nullptr;
+    const void*  batch_graph_cold_kv_v2_   = nullptr;
 
     // VMM Paged K4V4 Pool, Lazy Slot State Slab & Per-Slot Batch State
     size_t                                                              total_vram_bytes_           = 0;

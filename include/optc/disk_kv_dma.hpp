@@ -374,6 +374,9 @@ inline DiskKvStatus restore_spans_async(
                 const cudaError_t ce = cudaMemcpyAsync(dst_ptr, src_ptr, ov_len, sp.kind, st_dma);
                 if (ce != cudaSuccess) {
                     cuda_err = ce;
+                    if (did_dma) {
+                        (void)ring.record_slot(buf_idx, st_dma);
+                    }
                     return false;
                 }
                 did_dma = true;
@@ -397,11 +400,15 @@ inline DiskKvStatus restore_spans_async(
         expected_model_fingerprint, prefix_hash_hex, expected_kv_mode, meta, sopt, on_chunk);
 
     const auto t_tail0 = std::chrono::steady_clock::now();
-    // On ANY error (including kErrCorruptPayload) or when sync_stream==true, synchronize all in-flight
-    // DMA events before returning so staging buffers are safe to reuse/destroy and GPU buffers are ready.
+    // On ANY error (including kErrCorruptPayload or CUDA error) or when sync_stream==true, synchronize
+    // all in-flight DMA events AND st_dma before returning so staging buffers are safe to reuse/destroy.
     cudaError_t sync_err = cudaSuccess;
-    if (st != DiskKvStatus::kOk) {
+    if (st != DiskKvStatus::kOk || cuda_err != cudaSuccess) {
         sync_err = ring.sync_all_slots();
+        if (dma_copies > 0) {
+            const cudaError_t se = cudaStreamSynchronize(st_dma);
+            if (sync_err == cudaSuccess) sync_err = se;
+        }
     } else if (dma_opts.sync_stream) {
         sync_err = ring.sync_all_slots();
         if (sync_err == cudaSuccess && dma_copies > 0) {

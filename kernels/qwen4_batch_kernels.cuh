@@ -5800,7 +5800,8 @@ void qwen4_batch_qsa_split_cold_kernel(
             if (pp < 0) return false;
             global_blk = pp * 128 + (blk_id & 127);
         }
-        if (global_blk < 0 || global_blk >= cold_desc.max_blocks) return false;
+        if (global_blk < 0 || global_blk >= cold_desc.max_blocks ||
+            cold_desc.d_host_kv_uva == nullptr || cold_desc.d_host_sc_uva == nullptr) return false;
         const size_t host_bidx = static_cast<size_t>(global_blk) * Hkv + hkv;
         blk_u32 = reinterpret_cast<const uint32_t*>(cold_desc.d_host_kv_uva) + host_bidx * kBlkU32;
         sc_ptr  = cold_desc.d_host_sc_uva + host_bidx * 8ULL;

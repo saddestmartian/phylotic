@@ -2439,6 +2439,13 @@ private:
                     throw std::runtime_error(
                         "NemoChonk DEFECT Main KV: truncated DKM1 centroid payload in " + defect_dkm_path);
                 }
+                for (size_t ci = 0; ci < n_h2; ++ci) {
+                    const float2 fv = __half22float2(h_defect_kv_cb[ci]);
+                    if (!std::isfinite(fv.x) || !std::isfinite(fv.y)) {
+                        throw std::runtime_error(
+                            "NemoChonk DEFECT Main KV: non-finite centroid entry in DKM1 codebook " + defect_dkm_path);
+                    }
+                }
                 uint64_t h64 = 14695981039346656037ULL;
                 const uint8_t* cb_bytes = reinterpret_cast<const uint8_t*>(h_defect_kv_cb.data());
                 for (size_t bi = 0; bi < n_h2 * sizeof(__half2); ++bi) {
@@ -13431,7 +13438,7 @@ private:
             pcfg.vmm_chunk_bytes            = chunk;
             pcfg.device                     = 0;
             pcfg.force_cuda_malloc_fallback = force_malloc_fallback;
-            pcfg.enable_cow_prefix_cache    = true;
+            pcfg.enable_cow_prefix_cache    = !cold_kv_enabled_;
 
             if (!qsa_kv_pool_.init(pcfg)) {
                 state_slab_.reset();

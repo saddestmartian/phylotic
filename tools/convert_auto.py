@@ -404,7 +404,7 @@ def _detect_source_format(
         if has_mul1:
             signals.append("safetensors:*.mul1")
             return "exl3_mul1", signals
-        return "exl3_mul1", signals
+        return "exl3", signals
 
     if has_w_scale and has_w_scale2:
         signals.append("safetensors:*.weight_scale+weight_scale_2")
@@ -519,9 +519,8 @@ def inspect_input(input_path: Path) -> InputInspection:
         if (input_path / "ngram_embedding.safetensors").is_file():
             has_ngram_st = True
 
-        for sp in found_st[:4]:
-            if sp.name == "abliteration_edit.safetensors":
-                continue
+        inspect_st = [p for p in found_st if p.name != "abliteration_edit.safetensors"][:4]
+        for sp in inspect_st:
             try:
                 hdr, md = _read_safetensors_header(sp)
             except (OSError, ValueError, struct.error, json.JSONDecodeError):
@@ -1103,6 +1102,11 @@ def build_conversion_plan(
     elif spec.family == "qwen4_mdd":
         argv = [sys.executable, str(packer_path)]
         if det.optimize_optc:
+            if fmt_norm != "auto":
+                raise AutoDetectError(
+                    f"--format {fmt!r} is not supported when optimizing an existing .jane/.optc container "
+                    f"(use --format auto with --optimize-optc)"
+                )
             argv.extend(["--optimize-optc", str(effective_input), "--out", str(out_path)])
         else:
             argv.extend(["--ckpt-dir", str(effective_input), "--out", str(out_path)])
@@ -1247,16 +1251,36 @@ def _read_bf16_embed_u16(input_path: Path) -> Any:
         if info["dtype"] != "BF16" or len(info["shape"]) != 2:
             raise ValueError(f"{embed_key}: expected 2D BF16, got {info['dtype']} {info['shape']}")
         v_dim, h_dim = int(info["shape"][0]), int(info["shape"][1])
-        s_off, e_off = info["data_offsets"]
+        if v_dim <= 0 or h_dim <= 0:
+            raise ValueError(f"{embed_key}: invalid shape {info['shape']} in {input_path.name}")
+        offsets = info.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2:
+            raise ValueError(f"{embed_key}: missing/invalid data_offsets in {input_path.name}")
+        s_off, e_off = int(offsets[0]), int(offsets[1])
+        expected_bytes = v_dim * h_dim * 2
+        if s_off < 0 or e_off < s_off or (e_off - s_off) != expected_bytes:
+            raise ValueError(
+                f"{embed_key}: invalid byte range [{s_off}, {e_off}) for {v_dim}x{h_dim} BF16 "
+                f"(expected {expected_bytes} B) in {input_path.name}"
+            )
+        file_size = input_path.stat().st_size
         with input_path.open("rb") as fh:
             hdr_len = struct.unpack("<Q", fh.read(8))[0]
-            fh.seek(8 + hdr_len + int(s_off))
-            raw = fh.read(int(e_off - s_off))
+            abs_start = 8 + hdr_len + s_off
+            if abs_start + expected_bytes > file_size:
+                raise ValueError(
+                    f"{embed_key}: payload [{abs_start}, {abs_start + expected_bytes}) exceeds file size {file_size}"
+                )
+            fh.seek(abs_start)
+            raw = fh.read(expected_bytes)
+            if len(raw) != expected_bytes:
+                raise ValueError(f"{embed_key}: short read ({len(raw)} < {expected_bytes} B) in {input_path.name}")
         return np.frombuffer(raw, dtype=np.uint16).reshape(v_dim, h_dim).copy()
 
     # Check if input is an existing `.jane`/`.optc` container containing `embed_tokens.weight` (FMT_BF16=0)
     peek = _peek_jane_header_and_meta(input_path)
     if peek is not None:
+        file_size = input_path.stat().st_size
         with input_path.open("rb") as fh:
             _, _, n_tens, dir_off, _, _, _, _ = struct.unpack(JANE_HDR_FMT, fh.read(JANE_HDR_SIZE))
             fh.seek(dir_off)
@@ -1268,8 +1292,15 @@ def _read_bf16_embed_u16(input_path: Path) -> Any:
                 if nm == "embed_tokens.weight":
                     if fmt_id != 0 or ndim != 2:
                         raise ValueError(f"embed_tokens.weight in {input_path.name} is not 2D BF16 (fmt={fmt_id}, ndim={ndim})")
+                    expected_bytes = int(s0) * int(s1) * 2
+                    if int(s0) <= 0 or int(s1) <= 0 or int(nbytes) != expected_bytes or int(off) + int(nbytes) > file_size:
+                        raise ValueError(
+                            f"embed_tokens.weight in {input_path.name} has invalid bounds (shape=({s0},{s1}), off={off}, nbytes={nbytes}, size={file_size})"
+                        )
                     fh.seek(off)
-                    raw = fh.read(nbytes)
+                    raw = fh.read(expected_bytes)
+                    if len(raw) != expected_bytes:
+                        raise ValueError(f"embed_tokens.weight in {input_path.name}: short read ({len(raw)} < {expected_bytes} B)")
                     return np.frombuffer(raw, dtype=np.uint16).reshape(s0, s1).copy()
         raise ValueError(f"Container {input_path.name} does not contain embed_tokens.weight")
 
@@ -1373,18 +1404,21 @@ def _verify_jane_container(path: Path, size: int) -> dict[str, Any]:
             raise VerificationError(
                 f"{path.name}: header total_bytes ({total_bytes}) != actual file size ({size})"
             )
-        if meta_bytes == 0 or meta_off + meta_bytes > size:
+        if meta_bytes == 0 or meta_off < JANE_HDR_SIZE or meta_off + meta_bytes > size:
             raise VerificationError(
                 f"{path.name}: metadata range [{meta_off}, {meta_off + meta_bytes}) out of bounds ({size})"
             )
         dir_end = dir_off + n_tens * JANE_ENT_SIZE
-        if dir_end > size or data_off > size:
+        if dir_off < JANE_HDR_SIZE or data_off < JANE_HDR_SIZE or dir_end > size or data_off > size:
             raise VerificationError(
-                f"{path.name}: directory/data offsets out of bounds (dir_end={dir_end}, data_off={data_off}, size={size})"
+                f"{path.name}: directory/data offsets out of bounds (dir_off={dir_off}, dir_end={dir_end}, data_off={data_off}, size={size})"
             )
         fh.seek(meta_off)
+        meta_raw = fh.read(meta_bytes)
+        if len(meta_raw) != meta_bytes:
+            raise VerificationError(f"{path.name}: truncated metadata JSON ({len(meta_raw)} < {meta_bytes})")
         try:
-            meta = json.loads(fh.read(meta_bytes).decode("utf-8"))
+            meta = json.loads(meta_raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise VerificationError(f"{path.name}: corrupted metadata JSON: {exc}") from exc
         if not isinstance(meta, dict):
@@ -1454,8 +1488,8 @@ def _verify_ple_df11(path: Path, size: int) -> dict[str, Any]:
         ("row_len", rl_off, rl_bytes),
         ("exp_stream", exp_off, exp_pad_bytes),
     ):
-        if off + nb > size:
-            raise VerificationError(f"{path.name}: OPDF11v1 section {label} [{off}, {off + nb}) exceeds size {size}")
+        if off < OPDF11_HDR_SIZE or off + nb > size:
+            raise VerificationError(f"{path.name}: OPDF11v1 section {label} [{off}, {off + nb}) out of bounds ({size})")
     if exp_bytes > exp_pad_bytes:
         raise VerificationError(f"{path.name}: OPDF11v1 exp_stream_bytes ({exp_bytes}) > padded ({exp_pad_bytes})")
     return {
@@ -1491,11 +1525,11 @@ def _verify_ple_ng3(path: Path, size: int) -> dict[str, Any]:
     calc_crc = fnv1a_64(hdr_raw[:OPNG3_PRE_CRC_SIZE])
     if calc_crc != crc:
         raise VerificationError(f"{path.name}: OPNG3v01 header CRC mismatch 0x{calc_crc:016X} != 0x{crc:016X}")
-    if (data_off % SECTOR_ALIGN) != 0 or data_bytes != total_rows * row_bytes:
+    if data_off < OPNG3_HDR_SIZE or (data_off % SECTOR_ALIGN) != 0 or data_bytes != total_rows * row_bytes:
         raise VerificationError(f"{path.name}: OPNG3v01 invalid data_offset={data_off} or data_bytes={data_bytes}")
     expected_size = align_up(data_off + data_bytes, SECTOR_ALIGN)
-    if size != expected_size or hb_off + hb_bytes > data_off:
-        raise VerificationError(f"{path.name}: OPNG3v01 size {size} != expected {expected_size}")
+    if size != expected_size or (hb_bytes > 0 and hb_off < OPNG3_HDR_SIZE) or hb_off + hb_bytes > data_off:
+        raise VerificationError(f"{path.name}: OPNG3v01 size {size} != expected {expected_size} or invalid header_bias bounds")
     return {
         "format_kind": "ple_ng3",
         "magic_group": "ple",
@@ -1534,6 +1568,14 @@ def _verify_vblk(path: Path, size: int) -> dict[str, Any]:
         raise VerificationError(f"{path.name}: VBLKv001 invalid geometry V={v_dim}, H={h_dim}, chunk={chunk_elems}")
     if lut_b != VBLK_LUT_BYTES:
         raise VerificationError(f"{path.name}: VBLKv001 dec_lut_bytes ({lut_b}) != {VBLK_LUT_BYTES}")
+    expected_sm8_b = v_dim * h_dim
+    expected_row_b = (v_dim + 1) * 4
+    expected_chk_b = v_dim * (h_dim // chunk_elems) * 2
+    if sm8_b != expected_sm8_b or row_b != expected_row_b or chk_b != expected_chk_b:
+        raise VerificationError(
+            f"{path.name}: VBLKv001 section size mismatch (sm8={sm8_b} vs {expected_sm8_b}, "
+            f"row={row_b} vs {expected_row_b}, chk={chk_b} vs {expected_chk_b})"
+        )
     for label, off, nb in (
         ("sm8", sm8_off, sm8_b),
         ("exp_stream", exp_off, exp_b),

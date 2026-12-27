@@ -3471,6 +3471,8 @@ public:
     void* const*                                batch_graph_slab_ptrs_         = nullptr;
     q4_batch::Qwen4BatchKvMode                  batch_graph_kv_mode_           = q4_batch::QWEN4_KV_K8V8;
     // Track D3b A2: Batched Cold-KV DeepSelect-v2 (`c>1`, lazy init, 0 B extra hot VRAM!)
+    enum class ColdHotLruOwner : uint8_t { None = 0, Solo = 1, Batch = 2 };
+    ColdHotLruOwner                             cold_hot_lru_owner_            = ColdHotLruOwner::None;
     std::unique_ptr<ColdKvStore>                batch_cold_kv_;
     int                                         batch_cold_kv_pool_pages_      = 0;
     const ColdKvStore*                          batch_graph_cold_kv_ptr_       = nullptr;
@@ -3481,6 +3483,8 @@ public:
     int32_t*                                    d_batch_cold_hot_slots_        = nullptr; // [64, B_budget]
     int32_t*                                    d_batch_cold_prev_sparse_      = nullptr; // [n_qsa, 64, B_budget]
     int32_t*                                    d_batch_cold_stride_step_      = nullptr; // [1]
+    int                                         last_batch_cold_stride_B_      = -1;
+    std::array<int32_t, q4_batch::kQwen4BatchMaxSlots> last_batch_cold_stride_slots_{};
     // PR #39 Batched Speculation (`c=2..8`): Commit metadata + lazy fallback scratch (ONLY if spec_T_cap < 32 -> 0 B on 35B!)
     static constexpr int                        kBatchSpecMaxT_                = 32;
     int32_t*                                    d_batch_seq_n_commit_          = nullptr; // [64]
@@ -6791,9 +6795,16 @@ public:
             if (batch_cold_kv_->io_stream()) OPTC_CK(cudaStreamSynchronize(batch_cold_kv_->io_stream()));
             batch_cold_kv_->reset();
         }
+        cold_hot_lru_owner_ = ColdHotLruOwner::None;
+        last_batch_cold_stride_B_ = -1;
         if (d_batch_idx_q_prev_valid_ != nullptr && !qsa_layer_of_slot.empty()) {
             OPTC_CK(cudaMemsetAsync(d_batch_idx_q_prev_valid_, 0,
                 qsa_layer_of_slot.size() * static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots) * sizeof(int32_t), st_main));
+        }
+        if (d_batch_cold_prev_sparse_ != nullptr && !qsa_layer_of_slot.empty()) {
+            const size_t B_bud = static_cast<size_t>(std::max(1, s.idx_budget / 4));
+            const size_t prev_sp_elems = qsa_layer_of_slot.size() * static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots) * B_bud;
+            OPTC_CK(cudaMemsetAsync(d_batch_cold_prev_sparse_, 0xFF, prev_sp_elems * sizeof(int32_t), st_main));
         }
         if (d_batch_cold_stride_step_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
@@ -6806,9 +6817,6 @@ public:
         }
         if (d_batch_stride_step_ != nullptr) {
             OPTC_CK(cudaMemsetAsync(d_batch_stride_step_, 0, sizeof(int32_t), st_main));
-        }
-        if (d_batch_cold_stride_step_ != nullptr) {
-            OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
         }
         lsa_clustered_blks = 0;
         lsa_n_clusters = 0;
@@ -11047,6 +11055,9 @@ public:
                                   ? dHcPrefillDone : nullptr;
         const bool use_cold_kv    = (!bypass_cold_kv && cold_kv_enabled && cold_kv != nullptr);
         const bool use_cold_kv_v2 = (use_cold_kv && cold_kv_prefetch && cold_kv->v2_enabled);
+        if (!body_capturing && use_cold_kv) {
+            acquire_cold_hot_lru_owner(ColdHotLruOwner::Solo);
+        }
         const int  eff_stride     = (!use_tc_prefill && !spec_read_only && !bypass_cold_kv && !skip_embed
                                      && kv_retrieve_stride > 1 && d_stride_step_ != nullptr)
                                     ? kv_retrieve_stride : 1;
@@ -19955,6 +19966,31 @@ public:
     }
 
     // Track D3b A2: Batched Cold-KV DeepSelect-v2 helpers (lazy init, 0 B extra hot VRAM!)
+    void acquire_cold_hot_lru_owner(ColdHotLruOwner next_owner) {
+        if (cold_hot_lru_owner_ == next_owner) return;
+        if (cold_hot_lru_owner_ == ColdHotLruOwner::Solo && next_owner == ColdHotLruOwner::Batch) {
+            if (cold_kv && cold_kv->io_stream()) {
+                OPTC_CK(cudaStreamSynchronize(cold_kv->io_stream()));
+            }
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            if (batch_cold_kv_) batch_cold_kv_->reset();
+            if (d_batch_cold_stride_step_ != nullptr) {
+                OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
+            }
+            last_batch_cold_stride_B_ = -1;
+        } else if (cold_hot_lru_owner_ == ColdHotLruOwner::Batch && next_owner == ColdHotLruOwner::Solo) {
+            if (batch_cold_kv_ && batch_cold_kv_->io_stream()) {
+                OPTC_CK(cudaStreamSynchronize(batch_cold_kv_->io_stream()));
+            }
+            OPTC_CK(cudaStreamSynchronize(st_main));
+            if (cold_kv) cold_kv->reset();
+            if (d_stride_step_ != nullptr) {
+                OPTC_CK(cudaMemsetAsync(d_stride_step_, 0, sizeof(int32_t), st_main));
+            }
+        }
+        cold_hot_lru_owner_ = next_owner;
+    }
+
     void set_batch_cold_kv_pool_pages(int total_pages) noexcept {
         batch_cold_kv_pool_pages_ = std::max(0, total_pages);
     }
@@ -19965,14 +20001,26 @@ public:
 
     void reset_batch_cold_kv_slot(int32_t slot_id) {
         if (slot_id < 0 || slot_id >= q4_batch::kQwen4BatchMaxSlots) return;
-        if (d_batch_idx_q_prev_valid_ != nullptr && !qsa_layer_of_slot.empty()) {
-            const size_t n_qsa = qsa_layer_of_slot.size();
+        const size_t n_qsa = qsa_layer_of_slot.size();
+        if (d_batch_idx_q_prev_valid_ != nullptr && n_qsa > 0) {
             for (size_t qi = 0; qi < n_qsa; ++qi) {
                 OPTC_CK(cudaMemsetAsync(
                     d_batch_idx_q_prev_valid_ + qi * static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots) + static_cast<size_t>(slot_id),
                     0, sizeof(int32_t), st_main));
             }
         }
+        if (d_batch_cold_prev_sparse_ != nullptr && n_qsa > 0) {
+            const size_t B_bud = static_cast<size_t>(std::max(1, rt.shape.idx_budget / 4));
+            for (size_t qi = 0; qi < n_qsa; ++qi) {
+                const size_t off = (qi * static_cast<size_t>(q4_batch::kQwen4BatchMaxSlots) + static_cast<size_t>(slot_id)) * B_bud;
+                OPTC_CK(cudaMemsetAsync(
+                    d_batch_cold_prev_sparse_ + off, 0xFF, B_bud * sizeof(int32_t), st_main));
+            }
+        }
+        if (d_batch_cold_stride_step_ != nullptr) {
+            OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
+        }
+        last_batch_cold_stride_B_ = -1;
     }
 
     void ensure_batch_cold_kv(const q4_batch::Qwen4BatchQsaKvDesc& kv_desc) {
@@ -20032,7 +20080,7 @@ public:
             const size_t prev_sp_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(kMaxS) * static_cast<size_t>(B_bud);
             OPTC_CK(cudaMalloc(&d_batch_cold_prev_sparse_, prev_sp_elems * sizeof(int32_t)));
             OPTC_CK(cudaMalloc(&d_batch_cold_stride_step_, sizeof(int32_t)));
-            OPTC_CK(cudaMemsetAsync(d_batch_cold_prev_sparse_, 0, prev_sp_elems * sizeof(int32_t), st_main));
+            OPTC_CK(cudaMemsetAsync(d_batch_cold_prev_sparse_, 0xFF, prev_sp_elems * sizeof(int32_t), st_main));
             OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
         }
 
@@ -21920,6 +21968,27 @@ public:
         }
         init_batch_engine_scratch();
         ensure_batch_cold_kv(kv_desc);
+        if (has_batch_cold_kv()) {
+            acquire_cold_hot_lru_owner(ColdHotLruOwner::Batch);
+            if (d_batch_cold_stride_step_ != nullptr) {
+                bool batch_changed = (last_batch_cold_stride_B_ != B);
+                if (!batch_changed) {
+                    for (int r = 0; r < B; ++r) {
+                        if (last_batch_cold_stride_slots_[static_cast<size_t>(r)] != meta.row_to_slot[r]) {
+                            batch_changed = true;
+                            break;
+                        }
+                    }
+                }
+                if (batch_changed) {
+                    OPTC_CK(cudaMemsetAsync(d_batch_cold_stride_step_, 0, sizeof(int32_t), st_main));
+                    last_batch_cold_stride_B_ = B;
+                    for (int r = 0; r < B; ++r) {
+                        last_batch_cold_stride_slots_[static_cast<size_t>(r)] = meta.row_to_slot[r];
+                    }
+                }
+            }
+        }
         wait_pending_commit_on(st_main);
         wait_prethink_d2h_on(st_main);
         sync_pending_prefill_ple_io();
@@ -22057,6 +22126,9 @@ public:
         }
         init_batch_engine_scratch();
         ensure_batch_cold_kv(kv_desc);
+        if (has_batch_cold_kv()) {
+            acquire_cold_hot_lru_owner(ColdHotLruOwner::Batch);
+        }
         wait_pending_commit_on(st_main);
         wait_prethink_d2h_on(st_main);
         sync_pending_prefill_ple_io();
@@ -22196,6 +22268,9 @@ public:
         }
         init_batch_engine_scratch();
         ensure_batch_cold_kv(kv_desc);
+        if (has_batch_cold_kv()) {
+            acquire_cold_hot_lru_owner(ColdHotLruOwner::Batch);
+        }
         if (!ensure_batch_spec_scratch()) {
             throw std::runtime_error("OptcEngine::run_batched_spec_verify_step: failed to allocate batch spec scratch");
         }

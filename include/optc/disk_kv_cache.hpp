@@ -1065,15 +1065,21 @@ public:
                 const DiskKvStatus sst = get_streamed(
                     expected_model_fingerprint, prefix_hash_hex, expected_kv_mode, meta, sopt,
                     [&](const uint8_t* chunk, size_t len, uint64_t payload_off, int /*buf_idx*/) -> bool {
+                        if (payload_off > buf.size() || len > buf.size() - payload_off) {
+                            return false;
+                        }
                         std::memcpy(buf.data() + payload_off, chunk, len);
                         return true;
                     });
                 if (sst != DiskKvStatus::kOk) {
                     return sst;
                 }
+                if (meta.payload_bytes != buf.size()) {
+                    return DiskKvStatus::kErrIo;
+                }
                 out_payload = std::move(buf);
-                if (out_token_count) *out_token_count = parsed.token_count;
-                if (out_flags) *out_flags = parsed.flags;
+                if (out_token_count) *out_token_count = meta.token_count;
+                if (out_flags) *out_flags = meta.flags;
                 return DiskKvStatus::kOk;
             }
 
@@ -1746,6 +1752,15 @@ private:
             out_fallback_to_buffered = true;
             return DiskKvStatus::kErrIo;
         }
+        {
+            FILE_STORAGE_INFO storage_info{};
+            if (GetFileInformationByHandleEx(h, FileStorageInfo, &storage_info, sizeof(storage_info)) &&
+                storage_info.LogicalBytesPerSector > kSectorAlign) {
+                CloseHandle(h);
+                out_fallback_to_buffered = true;
+                return DiskKvStatus::kErrIo;
+            }
+        }
         SetFileCompletionNotificationModes(h, FILE_SKIP_SET_EVENT_ON_HANDLE);
 
         static constexpr ULONG_PTR kIoReadKey   = 1;
@@ -1866,6 +1881,9 @@ private:
             if (!ok) {
                 const DWORD err = GetLastError();
                 if (err != ERROR_IO_PENDING) {
+                    if (err == ERROR_INVALID_PARAMETER && next_chunk == 0 && in_flight == 0) {
+                        out_fallback_to_buffered = true;
+                    }
                     had_io_err = true;
                     return false;
                 }
@@ -1902,9 +1920,11 @@ private:
                 }
                 while (in_flight > 0 || pending_hash > 0) {
                     ULONG drained = 0;
-                    if (!GetQueuedCompletionStatusEx(iocp, ents, kMaxBatch, &drained, 1000, FALSE) || drained == 0) {
+                    if (!GetQueuedCompletionStatusEx(iocp, ents, kMaxBatch, &drained, 5000, FALSE)) {
+                        if (GetLastError() == WAIT_TIMEOUT) continue;
                         break;
                     }
+                    if (drained == 0) continue;
                     for (ULONG d = 0; d < drained; ++d) {
                         if (ents[d].lpCompletionKey == kSlotFreeKey) {
                             if (pending_hash > 0) --pending_hash;
@@ -2390,17 +2410,22 @@ private:
     // recency ordering is strictly deterministic even across rapid sub-millisecond cache ops.
     void touch_monotonic_mtime(const std::filesystem::path& p) noexcept {
         std::error_code ec;
-        auto now = std::filesystem::file_time_type::clock::now();
-        if (has_last_mtime_ && now <= last_mtime_) {
-            now = last_mtime_ + std::chrono::milliseconds(1);
+        std::filesystem::file_time_type now;
+        {
+            std::lock_guard<std::mutex> lk(mtime_mu_);
+            now = std::filesystem::file_time_type::clock::now();
+            if (has_last_mtime_ && now <= last_mtime_) {
+                now = last_mtime_ + std::chrono::milliseconds(1);
+            }
+            last_mtime_ = now;
+            has_last_mtime_ = true;
         }
-        last_mtime_ = now;
-        has_last_mtime_ = true;
         std::filesystem::last_write_time(p, now, ec);
     }
 
     std::filesystem::path root_dir_;
     uint64_t max_bytes_ = kDefaultMaxGb * 1024ULL * 1024ULL * 1024ULL;
+    mutable std::mutex mtime_mu_;
     std::filesystem::file_time_type last_mtime_{};
     bool has_last_mtime_ = false;
     std::atomic<uint64_t> temp_seq_{1};

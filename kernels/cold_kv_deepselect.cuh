@@ -685,7 +685,7 @@ void deepselect_v2_uva_evict_kernel(DeepSelectV2LayerDesc desc) {
         const int uva_idx = (desc.d_blk_to_ram_slot != nullptr)
             ? ((blk >= 0 && blk < desc.max_blocks) ? __ldg(desc.d_blk_to_ram_slot + blk) : -1)
             : blk;
-        if (uva_idx < 0) continue;
+        if (uva_idx < 0 || uva_idx >= desc.max_blocks) continue;
         uva_copy_hot_to_host_blk_v2(
             desc.d_hot_kv, desc.d_hot_sc, desc.d_host_kv_uva, desc.d_host_sc_uva,
             slot, uva_idx, blk, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);
@@ -703,7 +703,7 @@ void deepselect_v2_uva_load_kernel(DeepSelectV2LayerDesc desc) {
         const int uva_idx = (desc.d_blk_to_ram_slot != nullptr)
             ? ((blk >= 0 && blk < desc.max_blocks) ? __ldg(desc.d_blk_to_ram_slot + blk) : -1)
             : blk;
-        if (uva_idx < 0) continue;
+        if (uva_idx < 0 || uva_idx >= desc.max_blocks) continue;
         uva_copy_host_to_hot_blk_v2(
             desc.d_host_kv_uva, desc.d_host_sc_uva, desc.d_hot_kv, desc.d_hot_sc,
             uva_idx, blk, slot, desc.Hkv, desc.kv_blk_bytes, desc.sc_floats, desc.page_shift, tid);

@@ -638,8 +638,9 @@ public:
                 return false;
             }
 
-            // Bounded 2x pinned 4096 B-aligned staging buffers (`staging_mb` total budget across both)
-            const size_t req_stage_total = (tier3.staging_mb > 0 ? tier3.staging_mb : 16ULL) << 20;
+            // Bounded 2x pinned 4096 B-aligned staging buffers (`staging_mb` total budget across both, capped <= 128 MiB)
+            const size_t clamped_stage_mb = std::min<size_t>(tier3.staging_mb > 0 ? tier3.staging_mb : 16ULL, 128ULL);
+            const size_t req_stage_total = clamped_stage_mb << 20;
             size_t per_buf = std::max<size_t>(nvme_stride, ((req_stage_total / 2ULL) / nvme_stride) * nvme_stride);
             const size_t max_single_layer_bytes = static_cast<size_t>(max_blocks) * nvme_stride;
             if (max_single_layer_bytes >= nvme_stride && per_buf > max_single_layer_bytes) {
@@ -1129,6 +1130,10 @@ public:
 
     bool open_tier3_backing_file_(const std::filesystem::path& dir_path, uint64_t required_bytes) {
         close_tier3_backing_file_();
+        if (required_bytes == 0 ||
+            required_bytes > static_cast<uint64_t>((std::numeric_limits<int64_t>::max)())) {
+            return false;
+        }
         static std::atomic<uint64_t> s_next_file_id{1};
         const uint64_t id = s_next_file_id.fetch_add(1, std::memory_order_relaxed);
 #ifdef _WIN32
@@ -1207,6 +1212,9 @@ public:
             tier3_spill_file_path_.clear();
             return false;
         }
+        // Unlink immediately for crash-safe delete-on-close semantics matching Win32 FILE_FLAG_DELETE_ON_CLOSE
+        ::unlink(tier3_spill_file_path_.c_str());
+        tier3_spill_file_path_.clear();
         t3_fd_ = fd;
         tier3_direct_iocp_ = false;
         return true;
@@ -1281,11 +1289,16 @@ public:
             while ((drain_all ? (in_flight[0] + in_flight[1]) : in_flight[target_buf]) > 0) {
                 ULONG removed = 0;
                 if (!GetQueuedCompletionStatusEx(
-                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, INFINITE, FALSE) ||
-                    removed == 0) {
+                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, 5000, FALSE)) {
+                    const DWORD err = GetLastError();
+                    if (err == WAIT_TIMEOUT) continue;
                     had_err = true;
-                    break;
+                    if (!drain_all) break;
+                    // Fatal IOCP failure while draining cancelled IRPs: cancel again and break only if handle invalid
+                    if (err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
+                    continue;
                 }
+                if (removed == 0) continue;
                 for (ULONG c = 0; c < removed; ++c) {
                     auto* op = reinterpret_cast<T3OverlappedOp*>(ents[c].lpOverlapped);
                     if (op && (op->buf_idx == 0 || op->buf_idx == 1)) {
@@ -1419,11 +1432,15 @@ public:
             while ((drain_all ? (in_flight[0] + in_flight[1]) : in_flight[target_buf]) > 0) {
                 ULONG removed = 0;
                 if (!GetQueuedCompletionStatusEx(
-                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, INFINITE, FALSE) ||
-                    removed == 0) {
+                        t3_iocp_, ents, static_cast<ULONG>(kT3MaxOpsPerBuf * 2), &removed, 5000, FALSE)) {
+                    const DWORD err = GetLastError();
+                    if (err == WAIT_TIMEOUT) continue;
                     had_err = true;
-                    break;
+                    if (!drain_all) break;
+                    if (err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
+                    continue;
                 }
+                if (removed == 0) continue;
                 for (ULONG c = 0; c < removed; ++c) {
                     auto* op = reinterpret_cast<T3OverlappedOp*>(ents[c].lpOverlapped);
                     if (op && (op->buf_idx == 0 || op->buf_idx == 1)) {
@@ -1624,12 +1641,53 @@ public:
         t3_evict_items_.clear();
         t3_fill_items_.clear();
 
+        struct T3DirUndo {
+            int32_t  vic         = -1;
+            int32_t  old_blk     = -1;
+            int32_t  new_blk     = -1;
+            uint8_t  old_dirty   = 0;
+            uint8_t  old_ref     = 0;
+            uint32_t old_pin_gen = 0;
+            bool     is_fill     = false;
+        };
+        const int saved_clock_hand = ls.ram_clock_hand;
+        std::vector<T3DirUndo> undo_log;
+        undo_log.reserve(t3_unique_needed_.size());
+
+        auto rollback_directory = [&](bool fills_may_have_clobbered_ram) {
+            for (auto it = undo_log.rbegin(); it != undo_log.rend(); ++it) {
+                ls.blk_to_ram_slot[it->new_blk] = -1;
+                if (fills_may_have_clobbered_ram && it->is_fill) {
+                    // `h_kv[vic]` may be partially overwritten by a failed NVMe read; old_blk is safe on NVMe.
+                    ls.ram_slot_to_blk[it->vic] = -1;
+                    ls.ram_dirty[it->vic]       = 0;
+                    ls.ram_ref[it->vic]         = 0;
+                    ls.ram_pin_gen[it->vic]     = 0;
+                } else {
+                    ls.ram_slot_to_blk[it->vic] = it->old_blk;
+                    if (it->old_blk >= 0) {
+                        ls.blk_to_ram_slot[it->old_blk] = it->vic;
+                    }
+                    ls.ram_dirty[it->vic]   = it->old_dirty;
+                    ls.ram_ref[it->vic]     = it->old_ref;
+                    ls.ram_pin_gen[it->vic] = it->old_pin_gen;
+                }
+            }
+            ls.ram_clock_hand = saved_clock_hand;
+        };
+
         for (const int32_t blk : t3_unique_needed_) {
             const int32_t vic = pick_ram_victim();
-            if (vic < 0) return false;
+            if (vic < 0) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/false);
+                return false;
+            }
+            const int32_t old_blk = ls.ram_slot_to_blk[vic];
+            const bool is_fill = (ls.blk_on_nvme[blk] != 0);
+            undo_log.push_back(T3DirUndo{
+                vic, old_blk, blk, ls.ram_dirty[vic], ls.ram_ref[vic], ls.ram_pin_gen[vic], is_fill});
             ls.ram_pin_gen[vic] = pin_gen;
 
-            const int32_t old_blk = ls.ram_slot_to_blk[vic];
             if (old_blk >= 0) {
                 bool need_wb = (ls.ram_dirty[vic] != 0) || (ls.blk_on_nvme[old_blk] == 0);
                 if (!need_wb) {
@@ -1648,7 +1706,7 @@ public:
             ls.ram_slot_to_blk[vic] = blk;
             ls.blk_to_ram_slot[blk] = vic;
             ls.ram_ref[vic]         = 1;
-            if (ls.blk_on_nvme[blk] != 0) {
+            if (is_fill) {
                 t3_fill_items_.push_back(T3IoItem{blk, vic});
                 ls.ram_dirty[vic] = 0;
             } else {
@@ -1661,6 +1719,7 @@ public:
             std::sort(t3_evict_items_.begin(), t3_evict_items_.end(),
                       [](const T3IoItem& a, const T3IoItem& b) { return a.blk < b.blk; });
             if (!tier3_nvme_write_batch_(layer, t3_evict_items_)) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/false);
                 return false;
             }
             for (const auto& it : t3_evict_items_) {
@@ -1676,6 +1735,10 @@ public:
             std::sort(t3_fill_items_.begin(), t3_fill_items_.end(),
                       [](const T3IoItem& a, const T3IoItem& b) { return a.blk < b.blk; });
             if (!tier3_nvme_read_batch_(layer, t3_fill_items_)) {
+                rollback_directory(/*fills_may_have_clobbered_ram=*/true);
+                (void)cudaMemcpyAsync(ls.d_blk_to_ram_slot, ls.blk_to_ram_slot.data(),
+                                      static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice, stream);
                 return false;
             }
             for (const auto& it : t3_fill_items_) {
@@ -1693,6 +1756,7 @@ public:
         if (cudaMemcpyAsync(ls.d_blk_to_ram_slot, ls.blk_to_ram_slot.data(),
                             static_cast<size_t>(max_blocks) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            rollback_directory(/*fills_may_have_clobbered_ram=*/!t3_fill_items_.empty());
             return false;
         }
         return true;
