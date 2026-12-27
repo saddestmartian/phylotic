@@ -128,6 +128,19 @@ struct Qwen4SoloQsaLayerSrc {
     const int32_t* k4_tail_pids = nullptr; // solo qsa_tail_page_ids[qi] (nullable if tail_pages == 0)
 };
 
+// Track D3b A2: Per-QSA-layer Batched Cold-KV descriptor (VRAM Hot-LRU + Zero-Copy Host-RAM UVA).
+struct Qwen4BatchColdKvDesc {
+    uint8_t*         d_hot_kv      = nullptr; // [hot_pages, Hkv, 128, 2048|1024 B] VRAM Hot-LRU
+    float*           d_hot_sc      = nullptr; // [hot_pages, Hkv, 128, 8]           VRAM Hot-LRU scales
+    uint8_t*         d_host_kv_uva = nullptr; // [max_blocks, Hkv, 2048|1024 B]     Zero-copy Host-RAM UVA
+    float*           d_host_sc_uva = nullptr; // [max_blocks, Hkv, 8]               Zero-copy Host-RAM UVA scales
+    const int32_t*   d_blk_to_slot = nullptr; // [max_blocks] -> hot_slot [0..hot_cap-1] or -1
+    int32_t          hot_cap       = 0;
+    int32_t          max_blocks    = 0;
+    int32_t          Hkv           = 2;
+    Qwen4BatchKvMode kv_mode       = QWEN4_KV_K8V8;
+};
+
 // ============================================================================
 // Group A — Batched Layer-1 PLE Dilated Conv1d (Kernels 1 & 2)
 // ============================================================================
@@ -386,7 +399,8 @@ void launch_qwen4_batch_qsa_idx_score_paged(
     __half*                    d_scores_fp16, // [n_rows, scores_stride]
     int n_rows, int scores_stride,
     int idx_budget = 2048, int H_idx = 4, int D_idx = 128,
-    cudaStream_t stream = nullptr);
+    cudaStream_t stream = nullptr,
+    bool exclude_unwritten_self_blk = false);
 
 // 10b. Batched QSA Indexer Top-K Block Selector (`B_budget = 512`, CUDA-Graph safe, per-row dense bypass).
 //      Exact 9+7-bit radix histogram + deterministic ascending block-ID tie-break matching `qsa_topk_z2_single_reg_kernel`.
@@ -497,5 +511,127 @@ void launch_qwen4_migrate_solo_qsa_kv_to_paged(
     int32_t                        idx_raw_ring_mask, // solo's idx_raw_ring_cap - 1
     int32_t                        k4v4_tail_pages,   // solo's qsa_k4v4_tail_pages (0 if disabled)
     cudaStream_t                   stream = nullptr);
+
+// ============================================================================
+// Group E — Track D3b A2: Batched Cold-KV DeepSelect-v2 (`K8V8` & `K4V4`)
+// ============================================================================
+
+// E1. Batched QSA QK-RMSNorm + Partial IMRoPE(64) + Cold-KV Write-Through Scatter (`K8V8` & `K4V4`).
+//     Writes quantized KV + scales to `d_host_kv_uva`/`d_host_sc_uva` AND write-through mirrors into
+//     `d_hot_kv`/`d_hot_sc` whenever `d_blk_to_slot[global_blk] >= 0` (0 dirty evictions!).
+void launch_qwen4_batch_qsa_norm_rope_scatter_cold(
+    const __nv_bfloat16*        QG_in,         // [n_rows, 2*Hq*256]
+    const __nv_bfloat16*        KV_in,         // [n_rows, 2*Hkv*256]
+    __nv_bfloat16*              Q_out,         // [n_rows, Hq, 256]
+    const float*                q_gamma,       // [256]
+    const float*                k_gamma,       // [256]
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot, // [n_rows] (< 0 -> skip)
+    const int32_t*              d_row_pos,     // [n_rows]
+    int n_rows, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    cudaStream_t stream = nullptr);
+
+// E2. Batched QSA Indexer Q RMSNorm + Partial IMRoPE(64) + Optional 0.5 Rotated-Q Lerp (`D_idx=128`).
+//     Supports both L-3 Q-only projection (`qk_row_stride = H_idx * D_idx`) and Layer-L QK projection
+//     (`qk_row_stride = (H_idx + 1) * D_idx`).
+void launch_qwen4_batch_qsa_idx_q_norm_rope_lerp(
+    const __nv_bfloat16* QK_raw,               // [n_rows, qk_row_stride]
+    const float*         q_norm_w,             // [D_idx]
+    const int32_t*       d_row_to_slot,        // [n_rows] (< 0 -> skip)
+    const int32_t*       d_row_pos,            // [n_rows]
+    int32_t*             Q_i8x4,               // [n_rows, H_idx, D_idx / 4]
+    float*               Q_sc,                 // [n_rows, H_idx]
+    __half*              d_q_prev_slots,       // [max_slots, H_idx, D_idx] (nullable)
+    int32_t*             d_q_prev_valid_slots, // [max_slots] (nullable)
+    int n_rows, int qk_row_stride, int H_idx = 4, int D_idx = 128,
+    float rope_theta = 10000000.0f,
+    float eps        = 1e-6f,
+    bool lerp_prev   = false,
+    bool save_prev   = false,
+    cudaStream_t stream = nullptr);
+
+// E3. Batched Paged Residency Bonus on FP16 Indexer Scores (`delta = (base_scale + price[qi]) * max(mean, 0.1)`).
+void launch_qwen4_batch_qsa_idx_add_residency_paged(
+    __half*                    d_scores_fp16, // [n_rows, scores_stride]
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_blk_to_slot, // [max_blocks]
+    const float*               d_price,       // [n_qsa_layers] (nullable)
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_to_slot, // [n_rows]
+    const int32_t*             d_row_pos,     // [n_rows]
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget = 2048, float base_scale = 0.05f,
+    cudaStream_t stream = nullptr);
+
+// E4. Map Per-Row Logical Sparse Block IDs `[n_rows, B_budget]` -> Global Cold-KV Block IDs (`phys_page*128 + blk_in_page`).
+void launch_qwen4_batch_qsa_idx_map_to_global_blks(
+    const int32_t*             d_sparse_blocks, // [n_rows, B_budget]
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_row_to_slot,   // [n_rows]
+    const int32_t*             d_row_pos,       // [n_rows]
+    int32_t*                   d_global_blks,   // [n_rows, B_budget]
+    int32_t*                   d_row_valid_k,   // [n_rows]
+    int n_rows, int B_budget, int max_blocks,
+    int idx_budget = 2048,
+    cudaStream_t stream = nullptr);
+
+// E5. Cold-Skipping Resident-Only Paged Indexer Scorer (writes `-inf` for cold blocks without reading `sub[2..3]`).
+void launch_qwen4_batch_qsa_idx_score_resident_paged(
+    const int32_t*             Q_i8x4,        // [n_rows, H_idx, D_idx / 4]
+    const float*               Q_sc,          // [n_rows, H_idx]
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_blk_to_slot, // [max_blocks]
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_to_slot, // [n_rows]
+    const int32_t*             d_row_pos,     // [n_rows]
+    __half*                    d_scores_fp16, // [n_rows, scores_stride]
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget = 2048, int H_idx = 4, int D_idx = 128,
+    int stride_s = 1, const int32_t* d_step_idx = nullptr,
+    cudaStream_t stream = nullptr);
+
+// E6. Batched QSA Decode Attention over Cold-KV (`K8V8` & `K4V4`, `fuse_h64_rot` false/true, CUDA-Graph safe).
+//     Reads `d_hot_kv` on Hot-LRU hit (`hot_slot >= 0`), transparently falls back to `d_host_kv_uva` on miss (`hot_slot < 0`)!
+void launch_qwen4_batch_qsa_decode_cold(
+    const __nv_bfloat16*        Q,                  // [B, Hq, 256]
+    const __nv_bfloat16*        gate,               // [B, gate_row_stride] or nullptr
+    int                         gate_row_stride,
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot,      // [B]
+    const int32_t*              d_row_pos,          // [B]
+    const int32_t*              d_sparse_blocks,    // optional [B, idx_budget_blocks]
+    const int32_t*              d_sparse_hot_slots, // optional [B, idx_budget_blocks] (-1 -> UVA fallback)
+    int                         idx_budget_blocks,
+    void*                       split_scratch,
+    size_t                      split_scratch_bytes,
+    int                         max_splits,
+    __nv_bfloat16*              Y,                  // [B, Hq, 256] BF16 (or __half* if fuse_h64_rot)
+    int B, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    bool fuse_h64_rot = false,
+    cudaStream_t stream = nullptr);
+
+// E7. Batched QSA Varlen Prefill Attention over Cold-KV (`K8V8` & `K4V4`, `fuse_h64_rot` false/true).
+void launch_qwen4_batch_qsa_varlen_prefill_cold(
+    const __nv_bfloat16*        Q,                  // [n_rows, Hq, 256]
+    const __nv_bfloat16*        gate,               // [n_rows, gate_row_stride] or nullptr
+    int                         gate_row_stride,
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot,      // [n_rows]
+    const int32_t*              d_row_pos,          // [n_rows]
+    const int32_t*              d_sparse_blocks,    // optional [n_rows, idx_budget_blocks]
+    const int32_t*              d_sparse_hot_slots, // optional [n_rows, idx_budget_blocks]
+    int                         idx_budget_blocks,
+    void*                       split_scratch,
+    size_t                      split_scratch_bytes,
+    int                         max_splits,
+    __nv_bfloat16*              Y,                  // [n_rows, Hq, 256] BF16 (or __half* if fuse_h64_rot)
+    int n_rows, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    bool fuse_h64_rot = false,
+    cudaStream_t stream = nullptr);
 
 } // namespace optc::q4_batch

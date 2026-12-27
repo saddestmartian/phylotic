@@ -130,6 +130,20 @@ static_assert(offsetof(Qwen4SoloQsaLayerSrc, k4_k_tail)    == offsetof(kb::Qwen4
 static_assert(offsetof(Qwen4SoloQsaLayerSrc, k4_v_tail)    == offsetof(kb::Qwen4SoloQsaLayerSrc, k4_v_tail));
 static_assert(offsetof(Qwen4SoloQsaLayerSrc, k4_tail_pids) == offsetof(kb::Qwen4SoloQsaLayerSrc, k4_tail_pids));
 
+static_assert(std::is_standard_layout_v<Qwen4BatchColdKvDesc>);
+static_assert(std::is_standard_layout_v<kb::Qwen4BatchColdKvDesc>);
+static_assert(sizeof(Qwen4BatchColdKvDesc)  == sizeof(kb::Qwen4BatchColdKvDesc));
+static_assert(alignof(Qwen4BatchColdKvDesc) == alignof(kb::Qwen4BatchColdKvDesc));
+static_assert(offsetof(Qwen4BatchColdKvDesc, d_hot_kv)      == offsetof(kb::Qwen4BatchColdKvDesc, d_hot_kv));
+static_assert(offsetof(Qwen4BatchColdKvDesc, d_hot_sc)      == offsetof(kb::Qwen4BatchColdKvDesc, d_hot_sc));
+static_assert(offsetof(Qwen4BatchColdKvDesc, d_host_kv_uva) == offsetof(kb::Qwen4BatchColdKvDesc, d_host_kv_uva));
+static_assert(offsetof(Qwen4BatchColdKvDesc, d_host_sc_uva) == offsetof(kb::Qwen4BatchColdKvDesc, d_host_sc_uva));
+static_assert(offsetof(Qwen4BatchColdKvDesc, d_blk_to_slot) == offsetof(kb::Qwen4BatchColdKvDesc, d_blk_to_slot));
+static_assert(offsetof(Qwen4BatchColdKvDesc, hot_cap)       == offsetof(kb::Qwen4BatchColdKvDesc, hot_cap));
+static_assert(offsetof(Qwen4BatchColdKvDesc, max_blocks)    == offsetof(kb::Qwen4BatchColdKvDesc, max_blocks));
+static_assert(offsetof(Qwen4BatchColdKvDesc, Hkv)           == offsetof(kb::Qwen4BatchColdKvDesc, Hkv));
+static_assert(offsetof(Qwen4BatchColdKvDesc, kv_mode)       == offsetof(kb::Qwen4BatchColdKvDesc, kv_mode));
+
 namespace {
 
 inline kb::Qwen4BatchQsaKvDesc to_kb(const Qwen4BatchQsaKvDesc& d) noexcept {
@@ -171,6 +185,20 @@ inline kb::Qwen4BatchSparsePenalties to_kb(const Qwen4BatchSparsePenalties& p) n
     out.entries     = reinterpret_cast<const kb::Qwen4SparsePenaltyEntry*>(p.entries);
     out.row_offsets = p.row_offsets;
     out.use_pen     = p.use_pen;
+    return out;
+}
+
+inline kb::Qwen4BatchColdKvDesc to_kb(const Qwen4BatchColdKvDesc& c) noexcept {
+    kb::Qwen4BatchColdKvDesc out{};
+    out.d_hot_kv      = c.d_hot_kv;
+    out.d_hot_sc      = c.d_hot_sc;
+    out.d_host_kv_uva = c.d_host_kv_uva;
+    out.d_host_sc_uva = c.d_host_sc_uva;
+    out.d_blk_to_slot = c.d_blk_to_slot;
+    out.hot_cap       = c.hot_cap;
+    out.max_blocks    = c.max_blocks;
+    out.Hkv           = c.Hkv;
+    out.kv_mode       = static_cast<kb::Qwen4BatchKvMode>(c.kv_mode);
     return out;
 }
 
@@ -490,12 +518,14 @@ void launch_qwen4_batch_qsa_idx_score_paged(
     __half*                    d_scores_fp16,
     int n_rows, int scores_stride,
     int idx_budget, int H_idx, int D_idx,
-    cudaStream_t stream
+    cudaStream_t stream,
+    bool exclude_unwritten_self_blk
 ) {
     kb::launch_qwen4_batch_qsa_idx_score_paged(
         Q_i8x4, Q_sc, to_kb(kv_desc), qsa_layer_idx,
         d_row_to_slot, d_row_pos, d_scores_fp16,
-        n_rows, scores_stride, idx_budget, H_idx, D_idx, stream);
+        n_rows, scores_stride, idx_budget, H_idx, D_idx, stream,
+        exclude_unwritten_self_blk);
 }
 
 void launch_qwen4_batch_qsa_idx_topk(
@@ -635,6 +665,160 @@ void launch_qwen4_migrate_solo_qsa_kv_to_paged(
         to_kb(kv_desc), to_kb(slab), slot_id, committed_pos, Hkv,
         static_cast<kb::Qwen4BatchKvMode>(kv_mode), any_qsa_idx,
         idx_head_dim, idx_raw_ring_mask, k4v4_tail_pages, stream);
+}
+
+// ============================================================================
+// Group E — Track D3b A2: Batched Cold-KV DeepSelect-v2 (`K8V8` & `K4V4`)
+// ============================================================================
+
+void launch_qwen4_batch_qsa_norm_rope_scatter_cold(
+    const __nv_bfloat16*        QG_in,
+    const __nv_bfloat16*        KV_in,
+    __nv_bfloat16*              Q_out,
+    const float*                q_gamma,
+    const float*                k_gamma,
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot,
+    const int32_t*              d_row_pos,
+    int n_rows, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    float rope_theta,
+    float eps,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_norm_rope_scatter_cold(
+        QG_in, KV_in, Q_out, q_gamma, k_gamma, to_kb(kv_desc), to_kb(cold_desc),
+        d_row_to_slot, d_row_pos, n_rows, Hq, Hkv,
+        static_cast<kb::Qwen4BatchKvMode>(kv_mode), rope_theta, eps, stream);
+}
+
+void launch_qwen4_batch_qsa_idx_q_norm_rope_lerp(
+    const __nv_bfloat16* QK_raw,
+    const float*         q_norm_w,
+    const int32_t*       d_row_to_slot,
+    const int32_t*       d_row_pos,
+    int32_t*             Q_i8x4,
+    float*               Q_sc,
+    __half*              d_q_prev_slots,
+    int32_t*             d_q_prev_valid_slots,
+    int n_rows, int qk_row_stride, int H_idx, int D_idx,
+    float rope_theta,
+    float eps,
+    bool lerp_prev,
+    bool save_prev,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_q_norm_rope_lerp(
+        QK_raw, q_norm_w, d_row_to_slot, d_row_pos, Q_i8x4, Q_sc,
+        d_q_prev_slots, d_q_prev_valid_slots, n_rows, qk_row_stride, H_idx, D_idx,
+        rope_theta, eps, lerp_prev, save_prev, stream);
+}
+
+void launch_qwen4_batch_qsa_idx_add_residency_paged(
+    __half*                    d_scores_fp16,
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_blk_to_slot,
+    const float*               d_price,
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_to_slot,
+    const int32_t*             d_row_pos,
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget, float base_scale,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_add_residency_paged(
+        d_scores_fp16, to_kb(kv_desc), d_blk_to_slot, d_price, qsa_layer_idx,
+        d_row_to_slot, d_row_pos, n_rows, scores_stride, max_blocks,
+        idx_budget, base_scale, stream);
+}
+
+void launch_qwen4_batch_qsa_idx_map_to_global_blks(
+    const int32_t*             d_sparse_blocks,
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_row_to_slot,
+    const int32_t*             d_row_pos,
+    int32_t*                   d_global_blks,
+    int32_t*                   d_row_valid_k,
+    int n_rows, int B_budget, int max_blocks,
+    int idx_budget,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_map_to_global_blks(
+        d_sparse_blocks, to_kb(kv_desc), d_row_to_slot, d_row_pos,
+        d_global_blks, d_row_valid_k, n_rows, B_budget, max_blocks,
+        idx_budget, stream);
+}
+
+void launch_qwen4_batch_qsa_idx_score_resident_paged(
+    const int32_t*             Q_i8x4,
+    const float*               Q_sc,
+    const Qwen4BatchQsaKvDesc& kv_desc,
+    const int32_t*             d_blk_to_slot,
+    int                        qsa_layer_idx,
+    const int32_t*             d_row_to_slot,
+    const int32_t*             d_row_pos,
+    __half*                    d_scores_fp16,
+    int n_rows, int scores_stride, int max_blocks,
+    int idx_budget, int H_idx, int D_idx,
+    int stride_s, const int32_t* d_step_idx,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_idx_score_resident_paged(
+        Q_i8x4, Q_sc, to_kb(kv_desc), d_blk_to_slot, qsa_layer_idx,
+        d_row_to_slot, d_row_pos, d_scores_fp16, n_rows, scores_stride, max_blocks,
+        idx_budget, H_idx, D_idx, stride_s, d_step_idx, stream);
+}
+
+void launch_qwen4_batch_qsa_decode_cold(
+    const __nv_bfloat16*        Q,
+    const __nv_bfloat16*        gate,
+    int                         gate_row_stride,
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot,
+    const int32_t*              d_row_pos,
+    const int32_t*              d_sparse_blocks,
+    const int32_t*              d_sparse_hot_slots,
+    int                         idx_budget_blocks,
+    void*                       split_scratch,
+    size_t                      split_scratch_bytes,
+    int                         max_splits,
+    __nv_bfloat16*              Y,
+    int B, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    bool fuse_h64_rot,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_decode_cold(
+        Q, gate, gate_row_stride, to_kb(kv_desc), to_kb(cold_desc),
+        d_row_to_slot, d_row_pos, d_sparse_blocks, d_sparse_hot_slots, idx_budget_blocks,
+        split_scratch, split_scratch_bytes, max_splits, Y,
+        B, Hq, Hkv, static_cast<kb::Qwen4BatchKvMode>(kv_mode), fuse_h64_rot, stream);
+}
+
+void launch_qwen4_batch_qsa_varlen_prefill_cold(
+    const __nv_bfloat16*        Q,
+    const __nv_bfloat16*        gate,
+    int                         gate_row_stride,
+    const Qwen4BatchQsaKvDesc&  kv_desc,
+    const Qwen4BatchColdKvDesc& cold_desc,
+    const int32_t*              d_row_to_slot,
+    const int32_t*              d_row_pos,
+    const int32_t*              d_sparse_blocks,
+    const int32_t*              d_sparse_hot_slots,
+    int                         idx_budget_blocks,
+    void*                       split_scratch,
+    size_t                      split_scratch_bytes,
+    int                         max_splits,
+    __nv_bfloat16*              Y,
+    int n_rows, int Hq, int Hkv, Qwen4BatchKvMode kv_mode,
+    bool fuse_h64_rot,
+    cudaStream_t stream
+) {
+    kb::launch_qwen4_batch_qsa_varlen_prefill_cold(
+        Q, gate, gate_row_stride, to_kb(kv_desc), to_kb(cold_desc),
+        d_row_to_slot, d_row_pos, d_sparse_blocks, d_sparse_hot_slots, idx_budget_blocks,
+        split_scratch, split_scratch_bytes, max_splits, Y,
+        n_rows, Hq, Hkv, static_cast<kb::Qwen4BatchKvMode>(kv_mode), fuse_h64_rot, stream);
 }
 
 } // namespace optc::q4_batch
