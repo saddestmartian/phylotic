@@ -128,18 +128,19 @@ cudaError_t exl3_mul1_gemm_f16_f16(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     __half* Y, int T, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
-    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64
+    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
+    uint32_t* fsk_done
 ) {
     const auto ep = to_exl3_epilogue(epilogue);
     if (force_decode_t64 && T <= 64) {
         return kernels::exl3::exl3_mul1_gemm_decode<__half, __half>(
             X, trellis, suh, svh, Y, T, K, N, bits_x2,
-            workspace, workspace_bytes, stream, nullptr, false, ep, epilogue_param);
+            workspace, workspace_bytes, stream, nullptr, false, ep, epilogue_param, fsk_done);
     }
     return kernels::exl3::exl3_mul1_gemm<__half, __half>(
         X, trellis, suh, svh, Y, T, K, N, bits_x2,
         workspace, workspace_bytes, stream, nullptr,
-        kernels::exl3::PrefillMode::AUTO, ep, epilogue_param);
+        kernels::exl3::PrefillMode::AUTO, ep, epilogue_param, fsk_done);
 }
 
 cudaError_t exl3_mul1_gemm_decode_f16_f32(
@@ -187,7 +188,8 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
     __half* Y, int max_slots, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
-    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax
+    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax,
+    int moe_w2_prefill_mode_ovr
 ) {
     const auto w_k   = to_exl3_expert_weights(weights);
     const auto csr_k = to_exl3_moe_csr(csr);
@@ -201,7 +203,7 @@ cudaError_t exl3_mul1_moe_csr_gemm_f16(
         X, w_k, csr_k, Y, max_slots, K, N, bits_x2,
         workspace, workspace_bytes, stream,
         to_exl3_epilogue(epilogue), epilogue_param, x_is_pre_rotated,
-        next_ptr, out_row_amax, in_row_amax);
+        next_ptr, out_row_amax, in_row_amax, moe_w2_prefill_mode_ovr);
 }
 
 cudaError_t exl3_moe_csr_input_had_f16(

@@ -271,7 +271,8 @@ extern cudaError_t exl3_mul1_gemm_f16_f16(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
     __half* Y, int T, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
-    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64);
+    Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
+    uint32_t* fsk_done = nullptr);
 
 extern cudaError_t exl3_mul1_gemm_decode_f16_f32(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
@@ -293,7 +294,8 @@ extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
     __half* Y, int max_slots, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool x_is_pre_rotated,
-    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax);
+    const Exl3ExpertWeights* next_suh_weights, float* out_row_amax, const float* in_row_amax,
+    int moe_w2_prefill_mode_ovr = -1);
 
 extern cudaError_t exl3_moe_csr_input_had_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
@@ -970,6 +972,30 @@ extern void launch_cold_kv_v2_compact_tree_all_layers(
     int host_n_commit, int host_anchor_pos, cudaStream_t stream);
 extern void launch_cold_kv_v2_ensure_dense_resident(
     ColdKvV2Handle* handle, int qi, int n_tokens, cudaStream_t stream);
+
+// Wave N6-6b: O(1) Long-Context DFlash-2 Layer-4 Sparse Attention (`SWA-2048 U Layer-36 QSA Top-2048`)
+extern size_t dflash2_l4_sparse_attn_scratch_bytes(int B, int Hq, int splits = 16) noexcept;
+extern void launch_nemo_copy_dsa_topk_win_row(
+    const int32_t* src_topk,
+    const int32_t* d_win_path,
+    const int32_t* d_n_commit,
+    const int32_t* d_last_acc,
+    int32_t* dst_topk,
+    int topk, int T_cap, int fixed_row,
+    cudaStream_t stream);
+extern void launch_dflash2_l4_sparse_attn(
+    const __nv_bfloat16* Q_block,
+    const __nv_bfloat16* K_ctx_ring,
+    const __nv_bfloat16* V_ctx_ring,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    const int32_t*       d_qsa_topk,
+    __nv_bfloat16*       Out,
+    const int32_t*       d_anchor_pos,
+    void*                scratch,
+    int B, int Hq, int Hkv, int full_window, int ring_cap,
+    int local_swa, int topk_len,
+    cudaStream_t stream);
 
 // Bulk tensor upload & Windows overlapped boot wrappers (container.hpp / nemochonk_fast_loader.hpp
 // guard CUDA upload helpers behind __CUDACC__, so these live in nemochonk_ops_kernels.cu).

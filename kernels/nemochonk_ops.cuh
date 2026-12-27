@@ -18751,4 +18751,754 @@ inline void nemo_stride_patch_self_tokens(
         d_stride_step, d_stride_prev_pos, T_cap, topk, stride_s, is_tree, force_patch);
 }
 
+// ============================================================================
+// Wave N6-6b: O(1) Long-Context DFlash-2 Layer-4 Sparse Attention
+//             (`SWA-2048 U Layer-36 QSA Top-2048` -> <= 4,096 + B keys flat at 32K-64K!)
+//   - Eliminates 268.4 MB full-64K BF16 KV read on DFlash-2 Layer 4 (`<= 16.8 MB` flat!).
+//   - At `anchor_pos <= 2048`: `swa_lo == 0`, `n_distant == 0` -> scans exact `[0..anchor_pos+B-1]`
+//     with IDENTICAL `m16n8k16` BF16 TC tile loop & log2-space reduce (`diff_bits == 0` vs dense!).
+//   - Zero static BSS VRAM: reuses caller scratch (`d_exl3_ws_`, idle during DFlash-2 draft!).
+// ============================================================================
+static __global__ __launch_bounds__(256)
+void nemo_copy_dsa_topk_win_row_kernel(
+    const int32_t* __restrict__ src_topk,    // [T_cap, topk]
+    const int32_t* __restrict__ d_win_path,  // optional [T_cap] (tree verify)
+    const int32_t* __restrict__ d_n_commit,  // optional [1] (tree verify)
+    const int32_t* __restrict__ d_last_acc,  // optional [1] (linear spec verify)
+    int32_t*       __restrict__ dst_topk,    // [topk]
+    int topk, int T_cap, int fixed_row
+) {
+    int row = fixed_row;
+    if (row < 0) {
+        if (d_win_path != nullptr && d_n_commit != nullptr) {
+            const int nc  = __ldg(d_n_commit);
+            const int idx = (nc > 0) ? (nc - 1) : 0;
+            row = __ldg(d_win_path + idx);
+        } else if (d_last_acc != nullptr) {
+            row = __ldg(d_last_acc);
+        } else {
+            row = 0;
+        }
+    }
+    if (row < 0) row = 0;
+    if (row >= T_cap) row = T_cap - 1;
+    const int32_t* src = src_topk + static_cast<size_t>(row) * static_cast<size_t>(topk);
+    const int tid = static_cast<int>(threadIdx.x);
+
+    // Wave N6-6b Pro-Review Fix (H2): `dsa_topk_select_fast_vec_kernel` & StrideKV tail-patch can emit
+    // unsorted/duplicate token indices, whereas `nemo_dflash2_l4_sparse_attn_split_kernel` binary-searches
+    // `d_qsa_topk`. Sort + deduplicate + `-1`-pad in-SMEM (16 KiB, ~1.4 us) so `dst_topk` is ALWAYS
+    // strictly ascending, unique, non-negative, and `-1`-tailed (and safe for any `topk` alignment)!
+    if (topk <= 2048) {
+        constexpr int kInf = 0x7FFFFFFF;
+        __shared__ int32_t sh_a[2048];
+        __shared__ int32_t sh_b[2048];
+        __shared__ int32_t sh_blk[256];
+
+        for (int i = tid; i < 2048; i += 256) {
+            const int32_t v = (i < topk) ? __ldg(src + i) : -1;
+            sh_a[i] = (v >= 0) ? v : kInf;
+        }
+        __shared__ int s_needs_sort;
+        if (tid == 0) s_needs_sort = 0;
+        __syncthreads();
+
+        // O(1) fast path (~0.8 us vs ~25 us bitonic sort): check if `sh_a[0..topk-1]` is already strictly
+        // ascending, unique, and `-1`-tailed (true for 100% of <=2K rounds and sorted tree-plan outputs!).
+        int bad = 0;
+        for (int i = tid; i < topk; i += 256) {
+            if (i > 0) {
+                const int32_t prev = sh_a[i - 1];
+                const int32_t cur  = sh_a[i];
+                if (prev == kInf) {
+                    if (cur != kInf) bad = 1;
+                } else if (cur != kInf && cur <= prev) {
+                    bad = 1;
+                }
+            }
+        }
+        if (__any_sync(0xffffffffu, bad) && (tid & 31) == 0) {
+            atomicOr(&s_needs_sort, 1);
+        }
+        __syncthreads();
+
+        if (!s_needs_sort) {
+            for (int i = tid; i < topk; i += 256) {
+                const int32_t v = sh_a[i];
+                dst_topk[i] = (v < kInf) ? v : -1;
+            }
+            return;
+        }
+
+        // 2048-element ascending bitonic sort (256 threads x 4 pairs/step = 1024 disjoint pairs)
+        for (int k = 2; k <= 2048; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                const int mask = j - 1;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int pair = (p << 8) | tid;
+                    const int lo   = ((pair & ~mask) << 1) | (pair & mask);
+                    const int hi   = lo | j;
+                    const int32_t a = sh_a[lo];
+                    const int32_t b = sh_a[hi];
+                    const bool asc = ((lo & k) == 0);
+                    if (asc ? (a > b) : (a < b)) {
+                        sh_a[lo] = b;
+                        sh_a[hi] = a;
+                    }
+                }
+                __syncthreads();
+            }
+        }
+
+        // Deduplicate & compact unique valid entries to the front; pad remainder with -1
+        for (int i = tid; i < 2048; i += 256) {
+            const int32_t v = sh_a[i];
+            const bool keep = (v < kInf) && (i == 0 || v != sh_a[i - 1]);
+            sh_b[i] = keep ? 1 : 0;
+        }
+        __syncthreads();
+
+        const int base = tid << 3;
+        int local_sum = 0;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int flag = sh_b[base + r];
+            sh_b[base + r] = local_sum;
+            local_sum += flag;
+        }
+        sh_blk[tid] = local_sum;
+        __syncthreads();
+
+        // Inclusive Hillis-Steele scan over 256 block totals
+        for (int off = 1; off < 256; off <<= 1) {
+            const int v = (tid >= off) ? sh_blk[tid - off] : 0;
+            __syncthreads();
+            sh_blk[tid] += v;
+            __syncthreads();
+        }
+        const int blk_off   = (tid > 0) ? sh_blk[tid - 1] : 0;
+        const int n_unique  = sh_blk[255];
+
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const int idx = base + r;
+            const int32_t v = sh_a[idx];
+            if (v < kInf && (idx == 0 || v != sh_a[idx - 1])) {
+                const int out_pos = blk_off + sh_b[idx];
+                if (out_pos < topk) dst_topk[out_pos] = v;
+            }
+        }
+        for (int i = n_unique + tid; i < topk; i += 256) {
+            dst_topk[i] = -1;
+        }
+        return;
+    }
+
+    for (int i = tid; i < topk; i += 256) {
+        dst_topk[i] = __ldg(src + i);
+    }
+}
+
+inline void nemo_copy_dsa_topk_win_row(
+    const int32_t* src_topk,
+    const int32_t* d_win_path,
+    const int32_t* d_n_commit,
+    const int32_t* d_last_acc,
+    int32_t* dst_topk,
+    int topk, int T_cap, int fixed_row = -1,
+    cudaStream_t stream = nullptr
+) {
+    if (src_topk == nullptr || dst_topk == nullptr || topk <= 0 || T_cap <= 0) return;
+    nemo_copy_dsa_topk_win_row_kernel<<<1, 256, 0, stream>>>(
+        src_topk, d_win_path, d_n_commit, d_last_acc, dst_topk, topk, T_cap, fixed_row);
+}
+
+__device__ __forceinline__ int nemo_df_swz128_chunk(int row, int chunk) {
+    return (chunk ^ (row & 7)) << 3;
+}
+
+__device__ __forceinline__ void nemo_df_cp_async_cg_16_pred(void* smem_dst, const void* gmem_src, int src_bytes) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_dst));
+    asm volatile("cp.async.cg.shared.global.L2::256B [%0], [%1], 16, %2;\n"
+                 :: "r"(saddr), "l"(gmem_src), "r"(src_bytes) : "memory");
+#else
+    if (src_bytes >= 16) *reinterpret_cast<uint4*>(smem_dst) = __ldg(reinterpret_cast<const uint4*>(gmem_src));
+    else *reinterpret_cast<uint4*>(smem_dst) = make_uint4(0u, 0u, 0u, 0u);
+#endif
+}
+
+__device__ __forceinline__ void nemo_df_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+
+template <int N>
+__device__ __forceinline__ void nemo_df_cp_async_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if constexpr (N == 0) {
+        asm volatile("cp.async.wait_all;\n" ::: "memory");
+    } else {
+        asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+    }
+#endif
+}
+
+__device__ __forceinline__ void nemo_df_ldmatrix_x4_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, uint32_t smem_addr
+) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void nemo_df_ldmatrix_x2_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t smem_addr
+) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ void nemo_df_ldmatrix_x2_trans_bf16(
+    uint32_t& r0, uint32_t& r1, uint32_t smem_addr
+) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                 : "=r"(r0), "=r"(r1) : "r"(smem_addr));
+}
+
+__device__ __forceinline__ uint32_t nemo_df_pack_f2_bf162_u32(float a, float b) {
+    const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+__device__ __forceinline__ int nemo_df_ring_slot_mod(int pos, int rcap) {
+    return ((rcap & (rcap - 1)) == 0) ? (pos & (rcap - 1)) : (pos % rcap);
+}
+
+// Lower-bound in sorted ascending `arr[lo..hi)` where negative entries (`< 0`) are treated as +INF.
+__device__ __forceinline__ int nemo_df_topk_lower_bound(
+    const int32_t* __restrict__ arr, int lo, int hi, int target
+) {
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        const int v   = __ldg(arr + mid);
+        if (v >= 0 && v < target) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+template <int S_SPLITS, int BM_Q = 64>
+static __global__ __launch_bounds__((BM_Q / 16) * 32, 2)
+void nemo_dflash2_l4_sparse_attn_split_kernel(
+    const __nv_bfloat16* __restrict__ Q_block,     // [B, Hq, 128]
+    const __nv_bfloat16* __restrict__ K_ctx_ring,  // [Hkv, rcap, 128]
+    const __nv_bfloat16* __restrict__ V_ctx_ring,  // [Hkv, rcap, 128]
+    const __nv_bfloat16* __restrict__ K_block,     // [B, Hkv, 128]
+    const __nv_bfloat16* __restrict__ V_block,     // [B, Hkv, 128]
+    const int32_t*       __restrict__ d_qsa_topk,  // [topk_len] ascending Layer-36 token positions (or nullptr)
+    float*               __restrict__ part_m,      // [B, Hq, S_SPLITS]
+    float*               __restrict__ part_l,      // [B, Hq, S_SPLITS]
+    float*               __restrict__ part_o,      // [B, Hq, S_SPLITS, 128]
+    const int32_t*       __restrict__ d_anchor_pos,// [1]
+    int B, int Hq, int Hkv, int full_window, int rcap, int local_swa, int topk_len
+) {
+    static_assert(BM_Q == 32 || BM_Q == 64, "BM_Q must be 32 or 64");
+    static_assert(S_SPLITS > 1, "S_SPLITS must be > 1");
+    constexpr int D             = 128;
+    constexpr int kWarps        = BM_Q / 16;          // 2 (40 KiB SMEM) or 4 (48 KiB SMEM)
+    constexpr int kThreads      = kWarps * 32;        // 64 or 128
+    constexpr int BKV           = 32;
+    constexpr int kLoadRowsPerP = kThreads / 16;      // 4 or 8
+    constexpr int kLoadPasses   = BKV / kLoadRowsPerP;// 8 or 4
+    constexpr float kScaleLog2E = 0.08838834764831844f * 1.44269504088896340736f;
+
+    const int gqa     = Hq / Hkv;
+    const int total_q = B * gqa;
+    const int q_base  = static_cast<int>(blockIdx.x) * BM_Q;
+    const int split   = static_cast<int>(blockIdx.y);
+    const int hkv     = static_cast<int>(blockIdx.z);
+    if (q_base >= total_q || hkv >= Hkv) return;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int wp   = tid >> 5;
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t4   = lane & 3;
+
+    __shared__ alignas(16) __nv_bfloat16 sh_q[kWarps][16][D]; // 8 KiB (32) or 16 KiB (64)
+    __shared__ union {
+        struct {
+            alignas(16) __nv_bfloat16 k[2][BKV][D]; // 16,384 B
+            alignas(16) __nv_bfloat16 v[2][BKV][D]; // 16,384 B
+        } kv;
+        alignas(16) float ep[kWarps][16][D];        // 16 KiB (32) or 32 KiB (64)
+    } sh;
+
+    nemo_pdl_wait();
+
+    const int anchor_pos = __ldg(d_anchor_pos);
+    int ctx_min = anchor_pos - (full_window - 1);
+    if (ctx_min < 0) ctx_min = 0;
+    if (ctx_min > anchor_pos) ctx_min = anchor_pos;
+
+    int swa_lo = anchor_pos - local_swa;
+    if (swa_lo < ctx_min) swa_lo = ctx_min;
+    if (swa_lo > anchor_pos) swa_lo = anchor_pos;
+
+    int lo_i = 0;
+    int hi_i = 0;
+    if (swa_lo > ctx_min && d_qsa_topk != nullptr && topk_len > 0) {
+        const int first_v = __ldg(d_qsa_topk);
+        if (first_v >= 0) {
+            lo_i = (ctx_min > 0) ? nemo_df_topk_lower_bound(d_qsa_topk, 0, topk_len, ctx_min) : 0;
+            hi_i = nemo_df_topk_lower_bound(d_qsa_topk, lo_i, topk_len, swa_lo);
+        }
+    }
+    const int n_distant   = hi_i - lo_i;
+    const int ctx_cnt     = anchor_pos - swa_lo;
+    const int total_kv    = n_distant + ctx_cnt + B;
+    const int total_tiles = (total_kv + BKV - 1) / BKV;
+    const int n_act_cta   = (total_tiles < S_SPLITS) ? total_tiles : S_SPLITS;
+
+    int tile_beg = 0;
+    int tile_cnt = 0;
+    if (split < n_act_cta && n_act_cta > 0) {
+        const int base_t = total_tiles / n_act_cta;
+        const int rem_t  = total_tiles - base_t * n_act_cta;
+        tile_beg = split * base_t + min(split, rem_t);
+        tile_cnt = base_t + ((split < rem_t) ? 1 : 0);
+    }
+
+    if (tile_cnt <= 0) {
+        if (lane < 16) {
+            const int q_idx = q_base + wp * 16 + lane;
+            if (q_idx < total_q) {
+                const int qb = q_idx / gqa;
+                const int lq = q_idx - qb * gqa;
+                const int hq = hkv * gqa + lq;
+                const size_t sp_idx = (static_cast<size_t>(qb) * Hq + hq) * S_SPLITS + split;
+                part_m[sp_idx] = -1e30f;
+                part_l[sp_idx] = 0.0f;
+            }
+        }
+        nemo_pdl_trigger();
+        return;
+    }
+
+    const int ld_c8 = tid & 15;
+    const int ld_r0 = tid >> 4;
+    const int distant_plus_ctx = n_distant + ctx_cnt;
+
+    auto issue_kv_tile = [&](int stage, int tile_idx0) {
+        const int tile_n = min(BKV, total_kv - tile_idx0);
+        #pragma unroll
+        for (int p = 0; p < kLoadPasses; ++p) {
+            const int tk = p * kLoadRowsPerP + ld_r0;
+            bool valid = (tk < tile_n);
+            const __nv_bfloat16* k_src = K_block;
+            const __nv_bfloat16* v_src = V_block;
+            if (valid) {
+                const int idx = tile_idx0 + tk;
+                if (idx < n_distant) {
+                    const int pos = __ldg(d_qsa_topk + lo_i + idx);
+                    if (pos >= ctx_min && pos < swa_lo) {
+                        const int slot = nemo_df_ring_slot_mod(pos, rcap);
+                        const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * D + ld_c8 * 8;
+                        k_src = K_ctx_ring + off;
+                        v_src = V_ctx_ring + off;
+                    } else {
+                        valid = false;
+                    }
+                } else if (idx < distant_plus_ctx) {
+                    const int pos  = swa_lo + (idx - n_distant);
+                    const int slot = nemo_df_ring_slot_mod(pos, rcap);
+                    const size_t off = (static_cast<size_t>(hkv) * rcap + slot) * D + ld_c8 * 8;
+                    k_src = K_ctx_ring + off;
+                    v_src = V_ctx_ring + off;
+                } else {
+                    const int kb = idx - distant_plus_ctx;
+                    const size_t off = (static_cast<size_t>(kb) * Hkv + hkv) * D + ld_c8 * 8;
+                    k_src = K_block + off;
+                    v_src = V_block + off;
+                }
+            }
+            const int swz_c = nemo_df_swz128_chunk(tk, ld_c8);
+            nemo_df_cp_async_cg_16_pred(&sh.kv.k[stage][tk][swz_c], k_src, valid ? 16 : 0);
+            nemo_df_cp_async_cg_16_pred(&sh.kv.v[stage][tk][swz_c], v_src, valid ? 16 : 0);
+        }
+        nemo_df_cp_async_commit();
+    };
+
+    int cur_tile_idx0 = tile_beg * BKV;
+    issue_kv_tile(0, cur_tile_idx0);
+
+    {
+        const int c8   = lane & 15;
+        const int r_hi = lane >> 4;
+        #pragma unroll
+        for (int p = 0; p < 8; ++p) {
+            const int r     = p * 2 + r_hi;
+            const int q_idx = q_base + wp * 16 + r;
+            uint4 qv = make_uint4(0u, 0u, 0u, 0u);
+            if (q_idx < total_q) {
+                const int qb = q_idx / gqa;
+                const int lq = q_idx - qb * gqa;
+                const int hq = hkv * gqa + lq;
+                qv = __ldg(reinterpret_cast<const uint4*>(
+                    Q_block + (static_cast<size_t>(qb) * Hq + hq) * D + c8 * 8));
+            }
+            *reinterpret_cast<uint4*>(&sh_q[wp][r][nemo_df_swz128_chunk(r, c8)]) = qv;
+        }
+    }
+
+    float m_lo = -1e30f, l_lo = 0.0f;
+    float m_hi = -1e30f, l_hi = 0.0f;
+    float o[16][4];
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        o[dt][0] = 0.0f; o[dt][1] = 0.0f; o[dt][2] = 0.0f; o[dt][3] = 0.0f;
+    }
+
+    const int rq   = lane & 15;
+    const int cq_h = lane >> 4;
+    const int rk   = lane & 7;
+    const int ck_h = (lane >> 3) & 1;
+    const int rv   = lane & 15;
+
+    int cur_stage = 0;
+    for (int it = 0; it < tile_cnt; ++it) {
+        const int tile_idx0 = cur_tile_idx0;
+        const int tile_n    = min(BKV, total_kv - tile_idx0);
+
+        if (it + 1 < tile_cnt) {
+            const int nxt_stage = cur_stage ^ 1;
+            const int nxt_idx0  = tile_idx0 + BKV;
+            issue_kv_tile(nxt_stage, nxt_idx0);
+            cur_tile_idx0 = nxt_idx0;
+            nemo_df_cp_async_wait<1>();
+        } else {
+            nemo_df_cp_async_wait<0>();
+        }
+        __syncthreads();
+
+        float s[4][4] = {};
+        #pragma unroll
+        for (int kd = 0; kd < 8; ++kd) {
+            uint32_t a0, a1, a2, a3;
+            const uint32_t aq = static_cast<uint32_t>(__cvta_generic_to_shared(
+                &sh_q[wp][rq][nemo_df_swz128_chunk(rq, kd * 2 + cq_h)]));
+            nemo_df_ldmatrix_x4_bf16(a0, a1, a2, a3, aq);
+
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                uint32_t b0, b1;
+                const int r_k = nt * 8 + rk;
+                const uint32_t ak = static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh.kv.k[cur_stage][r_k][nemo_df_swz128_chunk(r_k, kd * 2 + ck_h)]));
+                nemo_df_ldmatrix_x2_bf16(b0, b1, ak);
+                mma_m16n8k16_bf16(
+                    s[nt][0], s[nt][1], s[nt][2], s[nt][3], a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        // Wave N6-6b Pro-Review Fix (H3, 0 B extra SMEM): On distant tiles (`tile_idx0 < n_distant`),
+        // verify per-key `[ctx_min, swa_lo)` validity so any rejected/zero-filled distant slot is masked
+        // to `-1e30f` rather than diluting softmax with score `0.0`!
+        const bool is_distant_tile = (tile_idx0 < n_distant);
+        const bool full_valid      = (tile_n == BKV) && !is_distant_tile;
+        float mt_lo = -1e30f;
+        float mt_hi = -1e30f;
+        if (full_valid) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                s[nt][0] *= kScaleLog2E;
+                s[nt][1] *= kScaleLog2E;
+                s[nt][2] *= kScaleLog2E;
+                s[nt][3] *= kScaleLog2E;
+                mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+            }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int tk0 = nt * 8 + t4 * 2;
+                const int tk1 = tk0 + 1;
+                bool v0 = (tk0 < tile_n);
+                bool v1 = (tk1 < tile_n);
+                if (is_distant_tile) {
+                    if (v0 && (tile_idx0 + tk0) < n_distant) {
+                        const int pos0 = __ldg(d_qsa_topk + lo_i + tile_idx0 + tk0);
+                        v0 = (pos0 >= ctx_min && pos0 < swa_lo);
+                    }
+                    if (v1 && (tile_idx0 + tk1) < n_distant) {
+                        const int pos1 = __ldg(d_qsa_topk + lo_i + tile_idx0 + tk1);
+                        v1 = (pos1 >= ctx_min && pos1 < swa_lo);
+                    }
+                }
+                s[nt][0] = v0 ? (s[nt][0] * kScaleLog2E) : -1e30f;
+                s[nt][1] = v1 ? (s[nt][1] * kScaleLog2E) : -1e30f;
+                s[nt][2] = v0 ? (s[nt][2] * kScaleLog2E) : -1e30f;
+                s[nt][3] = v1 ? (s[nt][3] * kScaleLog2E) : -1e30f;
+                mt_lo = fmaxf(mt_lo, fmaxf(s[nt][0], s[nt][1]));
+                mt_hi = fmaxf(mt_hi, fmaxf(s[nt][2], s[nt][3]));
+            }
+        }
+        mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xffffffffu, mt_lo, 1));
+        mt_lo = fmaxf(mt_lo, __shfl_xor_sync(0xffffffffu, mt_lo, 2));
+        mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xffffffffu, mt_hi, 1));
+        mt_hi = fmaxf(mt_hi, __shfl_xor_sync(0xffffffffu, mt_hi, 2));
+
+        const bool any_lo = full_valid || (mt_lo > -1e29f);
+        const bool any_hi = full_valid || (mt_hi > -1e29f);
+        const float mn_lo = any_lo ? fmaxf(m_lo, mt_lo) : m_lo;
+        const float mn_hi = any_hi ? fmaxf(m_hi, mt_hi) : m_hi;
+        const float al_lo = any_lo ? ((l_lo > 0.0f) ? exp2f(m_lo - mn_lo) : 0.0f) : 1.0f;
+        const float al_hi = any_hi ? ((l_hi > 0.0f) ? exp2f(m_hi - mn_hi) : 0.0f) : 1.0f;
+
+        if ((any_lo && l_lo > 0.0f) || (any_hi && l_hi > 0.0f)) {
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                o[dt][0] *= al_lo; o[dt][1] *= al_lo;
+                o[dt][2] *= al_hi; o[dt][3] *= al_hi;
+            }
+        }
+
+        float ps_lo = 0.0f, ps_hi = 0.0f;
+        uint32_t pa[2][4];
+        if (full_valid) {
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int n0 = ks * 2;
+                const int n1 = n0 + 1;
+                const float p00 = exp2f(s[n0][0] - mn_lo);
+                const float p01 = exp2f(s[n0][1] - mn_lo);
+                const float p10 = exp2f(s[n1][0] - mn_lo);
+                const float p11 = exp2f(s[n1][1] - mn_lo);
+                ps_lo += (p00 + p01) + (p10 + p11);
+
+                const float p02 = exp2f(s[n0][2] - mn_hi);
+                const float p03 = exp2f(s[n0][3] - mn_hi);
+                const float p12 = exp2f(s[n1][2] - mn_hi);
+                const float p13 = exp2f(s[n1][3] - mn_hi);
+                ps_hi += (p02 + p03) + (p12 + p13);
+
+                pa[ks][0] = nemo_df_pack_f2_bf162_u32(p00, p01);
+                pa[ks][1] = nemo_df_pack_f2_bf162_u32(p02, p03);
+                pa[ks][2] = nemo_df_pack_f2_bf162_u32(p10, p11);
+                pa[ks][3] = nemo_df_pack_f2_bf162_u32(p12, p13);
+            }
+        } else {
+            #pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                const int n0 = ks * 2;
+                const int n1 = n0 + 1;
+                const float p00 = (s[n0][0] > -1e29f) ? exp2f(s[n0][0] - mn_lo) : 0.0f;
+                const float p01 = (s[n0][1] > -1e29f) ? exp2f(s[n0][1] - mn_lo) : 0.0f;
+                const float p10 = (s[n1][0] > -1e29f) ? exp2f(s[n1][0] - mn_lo) : 0.0f;
+                const float p11 = (s[n1][1] > -1e29f) ? exp2f(s[n1][1] - mn_lo) : 0.0f;
+                ps_lo += (p00 + p01) + (p10 + p11);
+
+                const float p02 = (s[n0][2] > -1e29f) ? exp2f(s[n0][2] - mn_hi) : 0.0f;
+                const float p03 = (s[n0][3] > -1e29f) ? exp2f(s[n0][3] - mn_hi) : 0.0f;
+                const float p12 = (s[n1][2] > -1e29f) ? exp2f(s[n1][2] - mn_hi) : 0.0f;
+                const float p13 = (s[n1][3] > -1e29f) ? exp2f(s[n1][3] - mn_hi) : 0.0f;
+                ps_hi += (p02 + p03) + (p12 + p13);
+
+                pa[ks][0] = nemo_df_pack_f2_bf162_u32(p00, p01);
+                pa[ks][1] = nemo_df_pack_f2_bf162_u32(p02, p03);
+                pa[ks][2] = nemo_df_pack_f2_bf162_u32(p10, p11);
+                pa[ks][3] = nemo_df_pack_f2_bf162_u32(p12, p13);
+            }
+        }
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 1);
+        ps_lo += __shfl_xor_sync(0xffffffffu, ps_lo, 2);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 1);
+        ps_hi += __shfl_xor_sync(0xffffffffu, ps_hi, 2);
+        if (any_lo) { l_lo = l_lo * al_lo + ps_lo; m_lo = mn_lo; }
+        if (any_hi) { l_hi = l_hi * al_hi + ps_hi; m_hi = mn_hi; }
+
+        #pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+            const int r_v = ks * 16 + rv;
+            #pragma unroll
+            for (int dt = 0; dt < 16; ++dt) {
+                uint32_t vb0, vb1;
+                const uint32_t av = static_cast<uint32_t>(__cvta_generic_to_shared(
+                    &sh.kv.v[cur_stage][r_v][nemo_df_swz128_chunk(r_v, dt)]));
+                nemo_df_ldmatrix_x2_trans_bf16(vb0, vb1, av);
+                mma_m16n8k16_bf16(
+                    o[dt][0], o[dt][1], o[dt][2], o[dt][3],
+                    pa[ks][0], pa[ks][1], pa[ks][2], pa[ks][3], vb0, vb1);
+            }
+        }
+
+        if (it + 1 < tile_cnt) __syncthreads();
+        cur_stage ^= 1;
+    }
+
+    __syncthreads();
+    nemo_pdl_trigger();
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        sh.ep[wp][g][dt * 8 + t4 * 2 + 0]     = o[dt][0];
+        sh.ep[wp][g][dt * 8 + t4 * 2 + 1]     = o[dt][1];
+        sh.ep[wp][g + 8][dt * 8 + t4 * 2 + 0] = o[dt][2];
+        sh.ep[wp][g + 8][dt * 8 + t4 * 2 + 1] = o[dt][3];
+    }
+    __syncwarp();
+
+    for (int r = 0; r < 16; ++r) {
+        const int src_lane = (r & 7) * 4;
+        const float m_r = __shfl_sync(0xffffffffu, (r < 8) ? m_lo : m_hi, src_lane);
+        const float l_r = __shfl_sync(0xffffffffu, (r < 8) ? l_lo : l_hi, src_lane);
+        const int q_idx = q_base + wp * 16 + r;
+        if (q_idx >= total_q) continue;
+
+        const int qb = q_idx / gqa;
+        const int lq = q_idx - qb * gqa;
+        const int hq = hkv * gqa + lq;
+        const size_t sp_idx = (static_cast<size_t>(qb) * Hq + hq) * S_SPLITS + split;
+        if (lane == 0) {
+            part_m[sp_idx] = (l_r > 0.0f) ? m_r : -1e30f;
+            part_l[sp_idx] = l_r;
+        }
+        if (l_r > 0.0f) {
+            *reinterpret_cast<float4*>(part_o + sp_idx * D + lane * 4) =
+                *reinterpret_cast<const float4*>(&sh.ep[wp][r][lane * 4]);
+        }
+    }
+}
+
+template <int S_SPLITS>
+static __global__ __launch_bounds__(128, 8)
+void nemo_dflash2_l4_sparse_attn_reduce_kernel(
+    const float*   __restrict__ part_m, // [B, Hq, S_SPLITS]
+    const float*   __restrict__ part_l, // [B, Hq, S_SPLITS]
+    const float*   __restrict__ part_o, // [B, Hq, S_SPLITS, 128]
+    __nv_bfloat16* __restrict__ Out,    // [B, Hq, 128]
+    int B, int Hq
+) {
+    static_assert(S_SPLITS > 0 && S_SPLITS <= 32 && ((S_SPLITS & (S_SPLITS - 1)) == 0),
+                  "S_SPLITS must be a power of 2 in [1, 32]");
+    constexpr int D = 128;
+    const int wp   = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int hq   = static_cast<int>(blockIdx.x) * 4 + wp;
+    const int b    = static_cast<int>(blockIdx.y);
+    if (hq >= Hq || b >= B) return;
+
+    nemo_pdl_wait();
+
+    const size_t base_ml = (static_cast<size_t>(b) * Hq + hq) * S_SPLITS;
+    const size_t base_o  = base_ml * D + lane * 4;
+
+    const float ls_lane = (lane < S_SPLITS) ? __ldg(part_l + base_ml + lane) : 0.0f;
+    const float ms_lane = (lane < S_SPLITS && ls_lane > 0.0f) ? __ldg(part_m + base_ml + lane) : -1e30f;
+
+    float m_max = ms_lane;
+    #pragma unroll
+    for (int off = (S_SPLITS >> 1); off > 0; off >>= 1) {
+        m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
+    }
+    m_max = __shfl_sync(0xffffffffu, m_max, 0);
+
+    const float w_lane = (lane < S_SPLITS && ls_lane > 0.0f) ? exp2f(ms_lane - m_max) : 0.0f;
+    float l_tot = ls_lane * w_lane;
+    #pragma unroll
+    for (int off = (S_SPLITS >> 1); off > 0; off >>= 1) {
+        l_tot += __shfl_xor_sync(0xffffffffu, l_tot, off);
+    }
+    l_tot = __shfl_sync(0xffffffffu, l_tot, 0);
+    const float inv_l   = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+    const float sc_lane = w_lane * inv_l;
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    for (int s = 0; s < S_SPLITS; ++s) {
+        const float sc = __shfl_sync(0xffffffffu, sc_lane, s);
+        if (sc != 0.0f) {
+            const float4 ov = __ldg(reinterpret_cast<const float4*>(part_o + base_o + static_cast<size_t>(s) * D));
+            o0 = fmaf(sc, ov.x, o0);
+            o1 = fmaf(sc, ov.y, o1);
+            o2 = fmaf(sc, ov.z, o2);
+            o3 = fmaf(sc, ov.w, o3);
+        }
+    }
+
+    uint2 out_raw;
+    auto* ob = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+    ob[0] = __floats2bfloat162_rn(o0, o1);
+    ob[1] = __floats2bfloat162_rn(o2, o3);
+    nemo_pdl_trigger();
+    *reinterpret_cast<uint2*>(Out + (static_cast<size_t>(b) * Hq + hq) * D + lane * 4) = out_raw;
+}
+
+inline size_t nemo_dflash2_l4_sparse_attn_scratch_bytes(int B, int Hq, int splits = 16) noexcept {
+    const size_t ml = ((static_cast<size_t>(B) * Hq * splits * sizeof(float)) + 255ULL) & ~255ULL;
+    const size_t po = ((static_cast<size_t>(B) * Hq * splits * 128ULL * sizeof(float)) + 255ULL) & ~255ULL;
+    return 2ULL * ml + po + 256ULL;
+}
+
+inline void nemo_dflash2_l4_sparse_attn(
+    const __nv_bfloat16* Q_block,
+    const __nv_bfloat16* K_ctx_ring,
+    const __nv_bfloat16* V_ctx_ring,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    const int32_t*       d_qsa_topk,
+    __nv_bfloat16*       Out,
+    const int32_t*       d_anchor_pos,
+    void*                scratch,
+    int B, int Hq, int Hkv, int full_window, int ring_cap,
+    int local_swa = 2048, int topk_len = 2048,
+    cudaStream_t stream = nullptr
+) {
+    if (B <= 0 || Hq <= 0 || Hkv <= 0 || full_window <= 0 || scratch == nullptr) return;
+    const int rcap    = (ring_cap > 0) ? ring_cap : full_window;
+    const int gqa     = Hq / Hkv;
+    const int total_q = B * gqa;
+    const int q_tiles = (total_q + 63) / 64;
+    const bool use_s8 = (q_tiles >= 2);
+    const int splits  = use_s8 ? 8 : 16;
+
+    const uintptr_t base = (reinterpret_cast<uintptr_t>(scratch) + 255ULL) & ~255ULL;
+    const size_t ml_bytes = ((static_cast<size_t>(B) * Hq * splits * sizeof(float)) + 255ULL) & ~255ULL;
+    float* pm = reinterpret_cast<float*>(base);
+    float* pl = reinterpret_cast<float*>(base + ml_bytes);
+    float* po = reinterpret_cast<float*>(base + 2ULL * ml_bytes);
+
+    if (use_s8) {
+        nemo_launch_pdl(
+            dim3(q_tiles, 8, Hkv), dim3(128), 0, stream,
+            nemo_dflash2_l4_sparse_attn_split_kernel<8, 64>,
+            Q_block, K_ctx_ring, V_ctx_ring, K_block, V_block, d_qsa_topk,
+            pm, pl, po, d_anchor_pos, B, Hq, Hkv, full_window, rcap, local_swa, topk_len);
+        nemo_launch_pdl(
+            dim3((Hq + 3) / 4, B), dim3(128), 0, stream,
+            nemo_dflash2_l4_sparse_attn_reduce_kernel<8>,
+            pm, pl, po, Out, B, Hq);
+    } else if (total_q <= 32) {
+        nemo_launch_pdl(
+            dim3(1, 16, Hkv), dim3(64), 0, stream,
+            nemo_dflash2_l4_sparse_attn_split_kernel<16, 32>,
+            Q_block, K_ctx_ring, V_ctx_ring, K_block, V_block, d_qsa_topk,
+            pm, pl, po, d_anchor_pos, B, Hq, Hkv, full_window, rcap, local_swa, topk_len);
+        nemo_launch_pdl(
+            dim3((Hq + 3) / 4, B), dim3(128), 0, stream,
+            nemo_dflash2_l4_sparse_attn_reduce_kernel<16>,
+            pm, pl, po, Out, B, Hq);
+    } else {
+        nemo_launch_pdl(
+            dim3(q_tiles, 16, Hkv), dim3(128), 0, stream,
+            nemo_dflash2_l4_sparse_attn_split_kernel<16, 64>,
+            Q_block, K_ctx_ring, V_ctx_ring, K_block, V_block, d_qsa_topk,
+            pm, pl, po, d_anchor_pos, B, Hq, Hkv, full_window, rcap, local_swa, topk_len);
+        nemo_launch_pdl(
+            dim3((Hq + 3) / 4, B), dim3(128), 0, stream,
+            nemo_dflash2_l4_sparse_attn_reduce_kernel<16>,
+            pm, pl, po, Out, B, Hq);
+    }
+}
+
 } // namespace optc::kernels::nemochonk

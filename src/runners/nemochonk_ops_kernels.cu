@@ -3358,6 +3358,42 @@ void bulk_upload_tensors(
     optc::OptcCudaBulkUploader::upload_all(rd, std::move(v), verify_checksum, stream);
 }
 
+size_t dflash2_l4_sparse_attn_scratch_bytes(int B, int Hq, int splits) noexcept {
+    return kernels::nemochonk::nemo_dflash2_l4_sparse_attn_scratch_bytes(B, Hq, splits);
+}
+
+void launch_nemo_copy_dsa_topk_win_row(
+    const int32_t* src_topk,
+    const int32_t* d_win_path,
+    const int32_t* d_n_commit,
+    const int32_t* d_last_acc,
+    int32_t* dst_topk,
+    int topk, int T_cap, int fixed_row,
+    cudaStream_t stream
+) {
+    kernels::nemochonk::nemo_copy_dsa_topk_win_row(
+        src_topk, d_win_path, d_n_commit, d_last_acc, dst_topk, topk, T_cap, fixed_row, stream);
+}
+
+void launch_dflash2_l4_sparse_attn(
+    const __nv_bfloat16* Q_block,
+    const __nv_bfloat16* K_ctx_ring,
+    const __nv_bfloat16* V_ctx_ring,
+    const __nv_bfloat16* K_block,
+    const __nv_bfloat16* V_block,
+    const int32_t*       d_qsa_topk,
+    __nv_bfloat16*       Out,
+    const int32_t*       d_anchor_pos,
+    void*                scratch,
+    int B, int Hq, int Hkv, int full_window, int ring_cap,
+    int local_swa, int topk_len,
+    cudaStream_t stream
+) {
+    kernels::nemochonk::nemo_dflash2_l4_sparse_attn(
+        Q_block, K_ctx_ring, V_ctx_ring, K_block, V_block, d_qsa_topk,
+        Out, d_anchor_pos, scratch, B, Hq, Hkv, full_window, ring_cap, local_swa, topk_len, stream);
+}
+
 #if defined(_WIN32)
 struct OverlappedBootLoaderHandle {
     optc::fast_boot::OverlappedJaneBootLoader impl;

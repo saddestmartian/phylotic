@@ -692,6 +692,79 @@ static void test_cross_request_isolation_and_burst_non_cannibalization() {
     std::printf("[PASS] 8/8 Cross-request begin_new_request() isolation (EWMAs kept, SAM reset) & SAM_BURST K=63 non-cannibalization\n");
 }
 
+static void test_sam_burst_mode_split_isolation() {
+    // Wave F3-6: `SAM_BURST` posteriors & consecutive-failure backoff counters MUST be split by `is_sampled`
+    // so high-temperature sampled rejections NEVER poison greedy `SAM_BURST` (and vice versa!).
+    BayesianSpecConfig cfg;
+    cfg.probe_interval_steps    = 0;
+    cfg.drafter_widths          = {7};
+    cfg.base_verify_ms          = 5.0;
+    cfg.verify_per_tok_ms       = 0.12;
+    cfg.drafter_fixed_ms        = 1.2;
+    cfg.drafter_per_tok_ms      = 0.05;
+    cfg.sam_burst_min_match_len = 6;
+    cfg.sam_burst_backoff_min_obs = 3;
+
+    BayesianSpecController ctrl(cfg);
+    // Warm DRAFTER in both greedy and sampled modes
+    for (int i = 0; i < 10; ++i) {
+        ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::DRAFTER, 7, 3, false, 0, 7.0, nullptr, 0});
+        ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::DRAFTER, 7, 3, true,  0, 7.0, nullptr, 0});
+    }
+
+    SpecStepQuery q_greedy{};
+    q_greedy.is_sampled           = false;
+    q_greedy.drafter_available    = true;
+    q_greedy.drafter_is_tree      = true;
+    q_greedy.sam_available        = true;
+    q_greedy.sam_available_k      = 63;
+    q_greedy.sam_match_len        = 10;
+    q_greedy.max_tokens_remaining = 64;
+
+    SpecStepQuery q_sampled = q_greedy;
+    q_sampled.is_sampled = true;
+
+    // 4 consecutive sampled SAM_BURST misses -> sampled backs off cleanly to DRAFTER
+    for (int m = 0; m < 4; ++m) {
+        ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::SAM_BURST, 63, 0, /*is_sampled=*/true, 10, 15.0, nullptr, 0});
+    }
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/true) == 4);
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/false) == 0);
+
+    const SpecDecision d_sampled = ctrl.select_action(q_sampled);
+    CHECK(d_sampled.action == SpecActionKind::DRAFTER);
+
+    // Greedy SAM_BURST MUST stay completely unpoisoned and immediately select full K=63!
+    const SpecDecision d_greedy = ctrl.select_action(q_greedy);
+    CHECK(d_greedy.action == SpecActionKind::SAM_BURST);
+    CHECK(d_greedy.width_k == 63);
+
+    // After begin_new_request(), sampled SAM_BURST resets cleanly back to full K=63!
+    ctrl.begin_new_request();
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/true) == 0);
+    const SpecDecision d_sampled_reset = ctrl.select_action(q_sampled);
+    CHECK(d_sampled_reset.action == SpecActionKind::SAM_BURST);
+    CHECK(d_sampled_reset.width_k == 63);
+
+    // Pro-Review M3: Greedy SAM_BURST success MUST NOT cross-warm sampled SAM_SHORT strong bucket!
+    for (int h = 0; h < 6; ++h) {
+        ctrl.observe_outcome(SpecStepOutcome{SpecActionKind::SAM_BURST, 63, 40, /*is_sampled=*/false, 12, 18.0, nullptr, 0});
+    }
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/false) == 6);
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_BURST, /*is_sampled=*/true) == 0);
+    SpecStepQuery q_short_sampled{};
+    q_short_sampled.is_sampled           = true;
+    q_short_sampled.drafter_available    = true;
+    q_short_sampled.sam_available        = true;
+    q_short_sampled.sam_available_k      = 10;
+    q_short_sampled.sam_match_len        = 12;
+    q_short_sampled.max_tokens_remaining = 64;
+    // Sampled strong SAM_SHORT bucket remains cold (0 obs) despite greedy SAM_BURST hits
+    CHECK(ctrl.source_obs_steps(SpecSource::SAM_SHORT, /*is_sampled=*/true, 12) == 0);
+
+    std::printf("[PASS] 9/9 Wave F3-6 SAM_BURST & SAM_SHORT greedy/sampled mode-split posterior & backoff isolation\n");
+}
+
 int main() {
     test_causal_invariance_and_features();
     test_greedy_and_sampled_posterior_convergence();
@@ -701,6 +774,7 @@ int main() {
     test_env_overrides();
     test_step5b_salvage_regressions();
     test_cross_request_isolation_and_burst_non_cannibalization();
-    std::printf("[PASS] test_bayesian_spec_controller: ALL 8 suites verified!\n");
+    test_sam_burst_mode_split_isolation();
+    std::printf("[PASS] test_bayesian_spec_controller: ALL 9 suites verified!\n");
     return 0;
 }
