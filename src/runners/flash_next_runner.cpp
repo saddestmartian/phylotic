@@ -10290,7 +10290,7 @@ private:
         fn_launch::cold_kv_v2_init_k4v4(
             batch_cold_kv_v2_.get(), n_qsa_layers_, qsa_hkv_, total_blks,
             cold_kv_hot_blocks_, fn_batch::kFnBatchMaxSlots, fn_batch::kFnBatchIdxSlotCapMax,
-            /*io_depth=*/256, kv_retrieve_stride_, &t3_cfg);
+            /*io_depth=*/256, kv_retrieve_stride_, t3_cfg.enabled ? &t3_cfg : nullptr);
     }
 
     int batch_qsa_max_splits(int n_rows, int Hq) const noexcept {
@@ -13014,11 +13014,18 @@ private:
 
     fn_launch::ColdKvTier3ConfigPod build_cold_kv_tier3_config() const noexcept {
         fn_launch::ColdKvTier3ConfigPod t3{};
-        t3.spill_dir         = cfg_.cold_kv_spill_dir.empty() ? nullptr : cfg_.cold_kv_spill_dir.c_str();
-        t3.ram_budget_bytes  = (cfg_.cold_kv_ram_gb > 0.0)
-            ? static_cast<size_t>(cfg_.cold_kv_ram_gb * 1073741824.0) : 0ULL;
-        t3.nvme_budget_bytes = (cfg_.cold_kv_nvme_gb > 0.0)
-            ? static_cast<size_t>(cfg_.cold_kv_nvme_gb * 1073741824.0) : 0ULL;
+        // Flash-Next Cold-KV uses linear UVA rolling-tail flush & sparse TC prefill (`qsa_k4v4_tail_write_kv_uva` /
+        // `qsa_k4v4_tail_sparse_prefill_tc`) without `d_blk_to_ram_slot` indirection yet -> keep Tier-3 disabled so
+        // Flash-Next stays strictly on Tier-2 pinned Host-RAM UVA without OOB UVA indexing.
+        if (!cfg_.cold_kv_spill_dir.empty()) {
+            std::fprintf(stderr,
+                "[FLASH-NEXT] Note: --cold-kv-spill-dir requested, but Flash-Next Cold-KV currently runs on Tier-2 "
+                "pinned Host-RAM UVA (linear UVA rolling-tail kernels); ignoring Tier-3 NVMe spill.\n");
+        }
+        t3.enabled           = false;
+        t3.spill_dir         = nullptr;
+        t3.ram_budget_bytes  = 0ULL;
+        t3.nvme_budget_bytes = 0ULL;
         return t3;
     }
 
@@ -13032,7 +13039,7 @@ private:
         if (!h || !d_blk_ids || count <= 0 || !fn_launch::cold_kv_v2_tier3_enabled(h)) return;
         cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
         if (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) {
-            return;
+            throw std::runtime_error("FlashNextRunner: Tier-3 Cold-KV staging attempted during CUDA Graph capture");
         }
         std::vector<int32_t> h_ids(static_cast<size_t>(count));
         OPTC_CK(cudaMemcpyAsync(h_ids.data(), d_blk_ids, static_cast<size_t>(count) * sizeof(int32_t),
@@ -13045,7 +13052,9 @@ private:
             }
         }
         if (valid > 0) {
-            (void)fn_launch::cold_kv_v2_stage_tier3_blocks(h, q, h_ids.data(), valid);
+            if (!fn_launch::cold_kv_v2_stage_tier3_blocks(h, q, h_ids.data(), valid, stream)) {
+                throw std::runtime_error("FlashNextRunner: Tier-3 Cold-KV staging failed");
+            }
         }
     }
 

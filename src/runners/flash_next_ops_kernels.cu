@@ -27,6 +27,14 @@
 #include <string>
 #include <type_traits>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace optc::fn_launch {
 
@@ -4078,12 +4086,11 @@ struct ColdKvV2Handle {
         tier3_file.seekp(static_cast<std::streamoff>(off), std::ios::beg);
         tier3_file.write(reinterpret_cast<const char*>(ld.h_kv + static_cast<size_t>(ram_slot) * tier3_blk_kv_bytes),
                          static_cast<std::streamsize>(tier3_blk_kv_bytes));
-        if (tier3_blk_sc_bytes > 0 && ld.h_sc != nullptr) {
-            tier3_file.write(reinterpret_cast<const char*>(reinterpret_cast<const uint8_t*>(ld.h_sc) +
-                             static_cast<size_t>(ram_slot) * tier3_blk_sc_bytes),
-                             static_cast<std::streamsize>(tier3_blk_sc_bytes));
+        if (!tier3_file.good()) {
+            tier3_file.clear();
+            return false;
         }
-        return tier3_file.good();
+        return true;
     }
 
     bool tier3_read_block(int qi, int blk, int ram_slot) {
@@ -4093,12 +4100,11 @@ struct ColdKvV2Handle {
         tier3_file.seekg(static_cast<std::streamoff>(off), std::ios::beg);
         tier3_file.read(reinterpret_cast<char*>(ld.h_kv + static_cast<size_t>(ram_slot) * tier3_blk_kv_bytes),
                         static_cast<std::streamsize>(tier3_blk_kv_bytes));
-        if (tier3_blk_sc_bytes > 0 && ld.h_sc != nullptr) {
-            tier3_file.read(reinterpret_cast<char*>(reinterpret_cast<uint8_t*>(ld.h_sc) +
-                            static_cast<size_t>(ram_slot) * tier3_blk_sc_bytes),
-                            static_cast<std::streamsize>(tier3_blk_sc_bytes));
+        if (!tier3_file.good()) {
+            tier3_file.clear();
+            return false;
         }
-        return tier3_file.good();
+        return true;
     }
 
     bool stage_tier3_blocks(int qi, const int32_t* host_needed_blks, int count, cudaStream_t stream) {
@@ -4148,6 +4154,13 @@ struct ColdKvV2Handle {
             }
         }
 
+        // Upfront atomic capacity check before mutating host directory
+        size_t unpinned = 0;
+        for (int s = 0; s < tier3_ram_blocks; ++s) {
+            if (ld.ram_pin_gen[static_cast<size_t>(s)] != pgen) ++unpinned;
+        }
+        if (unpinned < t3_unique_needed.size()) return false;
+
         auto pick_victim = [&]() -> int32_t {
             int hand = ld.ram_clock_hand;
             if (hand < 0 || hand >= tier3_ram_blocks) hand = 0;
@@ -4175,17 +4188,45 @@ struct ColdKvV2Handle {
             return -1;
         };
 
+        struct Undo { int32_t vic, old_blk, new_blk; uint8_t old_ref; uint32_t old_pin; bool clobbered; };
+        const int saved_hand = ld.ram_clock_hand;
+        std::vector<Undo> undo_log;
+        undo_log.reserve(t3_unique_needed.size());
+
+        auto rollback = [&]() {
+            for (auto it = undo_log.rbegin(); it != undo_log.rend(); ++it) {
+                if (it->new_blk >= 0) ld.blk_to_ram_slot[static_cast<size_t>(it->new_blk)] = -1;
+                if (it->clobbered) {
+                    ld.ram_slot_to_blk[static_cast<size_t>(it->vic)] = -1;
+                    ld.ram_ref[static_cast<size_t>(it->vic)]         = 0;
+                    ld.ram_pin_gen[static_cast<size_t>(it->vic)]     = 0;
+                } else {
+                    ld.ram_slot_to_blk[static_cast<size_t>(it->vic)] = it->old_blk;
+                    if (it->old_blk >= 0) ld.blk_to_ram_slot[static_cast<size_t>(it->old_blk)] = it->vic;
+                    ld.ram_ref[static_cast<size_t>(it->vic)]     = it->old_ref;
+                    ld.ram_pin_gen[static_cast<size_t>(it->vic)] = it->old_pin;
+                }
+            }
+            ld.ram_clock_hand = saved_hand;
+            (void)cudaMemcpyAsync(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                                  static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream);
+        };
+
         for (const int32_t blk : t3_unique_needed) {
             const int32_t vic = pick_victim();
-            if (vic < 0) return false;
+            if (vic < 0) { rollback(); return false; }
             const int32_t old_blk = ld.ram_slot_to_blk[static_cast<size_t>(vic)];
+            undo_log.push_back(Undo{vic, old_blk, blk, ld.ram_ref[static_cast<size_t>(vic)],
+                                    ld.ram_pin_gen[static_cast<size_t>(vic)], false});
             if (old_blk >= 0) {
-                if (!tier3_write_block(qi, old_blk, vic)) return false;
+                if (!tier3_write_block(qi, old_blk, vic)) { rollback(); return false; }
                 ld.blk_on_nvme[static_cast<size_t>(old_blk)]     = 1;
                 ld.blk_to_ram_slot[static_cast<size_t>(old_blk)] = -1;
             }
             if (ld.blk_on_nvme[static_cast<size_t>(blk)] != 0) {
-                if (!tier3_read_block(qi, blk, vic)) return false;
+                undo_log.back().clobbered = true;
+                if (!tier3_read_block(qi, blk, vic)) { rollback(); return false; }
             }
             ld.ram_slot_to_blk[static_cast<size_t>(vic)] = blk;
             ld.blk_to_ram_slot[static_cast<size_t>(blk)] = vic;
@@ -4193,29 +4234,49 @@ struct ColdKvV2Handle {
             ld.ram_ref[static_cast<size_t>(vic)]         = 1;
         }
         tier3_file.flush();
-        return cudaMemcpyAsync(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
-                               static_cast<size_t>(max_blocks) * sizeof(int32_t),
-                               cudaMemcpyHostToDevice, stream) == cudaSuccess;
+        if (!tier3_file.good()) {
+            tier3_file.clear();
+            rollback();
+            return false;
+        }
+        if (cudaMemcpyAsync(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                            static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+            rollback();
+            return false;
+        }
+        return true;
+    }
+
+    void reset_tier3_layer_dir(int qi, cudaStream_t stream = nullptr) {
+        if (!tier3_enabled || qi < 0 || qi >= n_layers) return;
+        auto& ld = layers[static_cast<size_t>(qi)];
+        std::fill(ld.blk_to_ram_slot.begin(), ld.blk_to_ram_slot.end(), -1);
+        std::fill(ld.ram_slot_to_blk.begin(), ld.ram_slot_to_blk.end(), -1);
+        std::fill(ld.ram_ref.begin(), ld.ram_ref.end(), static_cast<uint8_t>(0));
+        std::fill(ld.blk_on_nvme.begin(), ld.blk_on_nvme.end(), static_cast<uint8_t>(0));
+        std::fill(ld.ram_pin_gen.begin(), ld.ram_pin_gen.end(), 0u);
+        ld.ram_cur_pin_gen = 0;
+        ld.ram_clock_hand  = 0;
+        const int init_map = (std::min)(tier3_ram_blocks, max_blocks);
+        for (int b = 0; b < init_map; ++b) {
+            ld.blk_to_ram_slot[static_cast<size_t>(b)] = b;
+            ld.ram_slot_to_blk[static_cast<size_t>(b)] = b;
+        }
+        if (stream != nullptr) {
+            (void)cudaMemcpyAsync(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                                  static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream);
+        } else {
+            (void)cudaMemcpy(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
+                             static_cast<size_t>(max_blocks) * sizeof(int32_t), cudaMemcpyHostToDevice);
+        }
     }
 
     void reset_tier3_dirs() {
         if (!tier3_enabled) return;
         for (int qi = 0; qi < n_layers; ++qi) {
-            auto& ld = layers[static_cast<size_t>(qi)];
-            std::fill(ld.blk_to_ram_slot.begin(), ld.blk_to_ram_slot.end(), -1);
-            std::fill(ld.ram_slot_to_blk.begin(), ld.ram_slot_to_blk.end(), -1);
-            std::fill(ld.ram_ref.begin(), ld.ram_ref.end(), static_cast<uint8_t>(0));
-            std::fill(ld.blk_on_nvme.begin(), ld.blk_on_nvme.end(), static_cast<uint8_t>(0));
-            std::fill(ld.ram_pin_gen.begin(), ld.ram_pin_gen.end(), 0u);
-            ld.ram_cur_pin_gen = 0;
-            ld.ram_clock_hand  = 0;
-            const int init_map = (std::min)(tier3_ram_blocks, max_blocks);
-            for (int b = 0; b < init_map; ++b) {
-                ld.blk_to_ram_slot[static_cast<size_t>(b)] = b;
-                ld.ram_slot_to_blk[static_cast<size_t>(b)] = b;
-            }
-            (void)cudaMemcpy(ld.d_blk_to_ram_slot, ld.blk_to_ram_slot.data(),
-                             static_cast<size_t>(max_blocks) * sizeof(int32_t), cudaMemcpyHostToDevice);
+            reset_tier3_layer_dir(qi, nullptr);
         }
     }
 };
@@ -4259,29 +4320,36 @@ void cold_kv_v2_init_k4v4(
     const size_t blk_sc_b = blk_sc_f * sizeof(float);
 
     int ram_blocks_per_layer = h->max_blocks;
-    const bool want_t3 = (tier3 != nullptr) && (tier3->spill_dir != nullptr) && (tier3->spill_dir[0] != '\0');
+    const bool want_t3 = (tier3 != nullptr) && tier3->enabled && (tier3->spill_dir != nullptr) && (tier3->spill_dir[0] != '\0');
     if (want_t3) {
-        const size_t rec_b = blk_kv_b + blk_sc_b;
+        const size_t rec_b = blk_kv_b; // h_sc stays resident across all max_blocks (logical blk indexing on GPU!)
+        const uint64_t required_nvme_b = static_cast<uint64_t>(n_sparse_layers) * static_cast<uint64_t>(h->max_blocks) * static_cast<uint64_t>(rec_b);
+        const bool nvme_ok = (tier3->nvme_budget_bytes == 0ULL) || (required_nvme_b <= tier3->nvme_budget_bytes);
         const size_t per_layer_ram_b = (tier3->ram_budget_bytes > 0ULL && n_sparse_layers > 0)
             ? (tier3->ram_budget_bytes / static_cast<size_t>(n_sparse_layers)) : 0ULL;
-        if (per_layer_ram_b > 0ULL && rec_b > 0ULL) {
+        if (nvme_ok && per_layer_ram_b > 0ULL && rec_b > 0ULL) {
             const int cap_blks = static_cast<int>(per_layer_ram_b / rec_b);
             ram_blocks_per_layer = (std::max)(h->hot_cap + h->max_bs * h->max_topk, (std::min)(h->max_blocks, cap_blks));
         }
-        if (ram_blocks_per_layer < h->max_blocks) {
+        if (nvme_ok && ram_blocks_per_layer < h->max_blocks) {
             static std::atomic<uint64_t> s_t3_seq{0};
             std::filesystem::path dir(tier3->spill_dir);
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
             if (!ec) {
                 const uint64_t seq = s_t3_seq.fetch_add(1, std::memory_order_relaxed);
-                h->tier3_spill_path = dir / ("fn_cold_kv_tier3_" + std::to_string(seq) + ".spill");
+#ifdef _WIN32
+                const uint64_t pid = static_cast<uint64_t>(GetCurrentProcessId());
+#else
+                const uint64_t pid = static_cast<uint64_t>(::getpid());
+#endif
+                h->tier3_spill_path = dir / ("fn_cold_kv_tier3_" + std::to_string(pid) + "_" + std::to_string(seq) + ".spill");
                 h->tier3_file.open(h->tier3_spill_path, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
                 if (h->tier3_file.is_open()) {
                     h->tier3_enabled      = true;
                     h->tier3_ram_blocks   = ram_blocks_per_layer;
                     h->tier3_blk_kv_bytes = blk_kv_b;
-                    h->tier3_blk_sc_bytes = blk_sc_b;
+                    h->tier3_blk_sc_bytes = 0ULL;
                     h->tier3_record_bytes = rec_b;
                     h->t3_vram_slot_to_blk.resize(static_cast<size_t>(h->hot_cap), -1);
                 } else {
@@ -4300,7 +4368,7 @@ void cold_kv_v2_init_k4v4(
         auto& ld = h->layers[static_cast<size_t>(qi)];
         if (cudaHostAlloc(&ld.h_kv, static_cast<size_t>(alloc_ram_blks) * blk_kv_b, cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(&ld.d_host_kv_uva, ld.h_kv, 0) != cudaSuccess ||
-            cudaHostAlloc(&ld.h_sc, static_cast<size_t>(alloc_ram_blks) * blk_sc_f * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
+            cudaHostAlloc(&ld.h_sc, static_cast<size_t>(h->max_blocks) * blk_sc_f * sizeof(float), cudaHostAllocMapped) != cudaSuccess ||
             cudaHostGetDevicePointer(&ld.d_host_sc_uva, ld.h_sc, 0) != cudaSuccess ||
             cudaMalloc(&ld.d_blk_to_slot,  static_cast<size_t>(h->max_blocks) * sizeof(int32_t)) != cudaSuccess ||
             cudaMalloc(&ld.d_slot_to_blk,  static_cast<size_t>(h->hot_cap) * sizeof(int32_t))    != cudaSuccess ||
@@ -4383,6 +4451,7 @@ void cold_kv_v2_reset(ColdKvV2Handle* h) {
 
 void cold_kv_v2_reset_layer(ColdKvV2Handle* h, int qi, cudaStream_t stream) {
     if (!h || qi < 0 || qi >= h->n_layers) return;
+    h->reset_tier3_layer_dir(qi, stream);
     kernels::deepselect::launch_deepselect_v2_reset(h->make_desc(qi, nullptr, nullptr), stream, false);
 }
 

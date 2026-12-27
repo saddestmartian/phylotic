@@ -8505,6 +8505,10 @@ public:
         }
         if ((hdr.mflags & 16u) != 0u && hdr.defect_kv_cb_hash != defect_kv_cb_hash) return false;
         if (hdr.kv_len <= 0 || hdr.kv_len > max_seq_cap) return false;
+        if (hdr.idx_raw_row0 < 0 || hdr.idx_raw_rows < 0 || hdr.idx_raw_rows > idx_raw_ring_cap ||
+            (hdr.idx_raw_rows > 0 && static_cast<int64_t>(hdr.idx_raw_row0) + hdr.idx_raw_rows > idx_raw_ring_cap)) {
+            return false;
+        }
         if (hdr.sec[0].bytes != static_cast<uint64_t>(hdr.kv_len) * sizeof(int32_t)) return false;
         for (int i = 0; i < 23; ++i) {
             if (hdr.sec[i].offset < sizeof(Q4SnapV2Header) ||
@@ -8624,6 +8628,10 @@ public:
         }
         snap.has_last_logits = (has_lg != 0u);
         if (snap.kv_len <= 0 || snap.kv_len > max_seq_cap) return false;
+        if (snap.idx_raw_row0 < 0 || snap.idx_raw_rows < 0 || snap.idx_raw_rows > idx_raw_ring_cap ||
+            (snap.idx_raw_rows > 0 && static_cast<int64_t>(snap.idx_raw_row0) + snap.idx_raw_rows > idx_raw_ring_cap)) {
+            return false;
+        }
 
         if (!read_vec(snap.token_ids) ||
             !read_vec(snap.last_logits_host) ||
@@ -8801,8 +8809,8 @@ public:
                 bool layout_ok = true;
                 // Section 0: token_ids (host verification)
                 add_span(restored_ids.data(), hdr.sec[0].offset, hdr.sec[0].bytes, cudaMemcpyHostToHost);
-                // Section 1: last_logits
-                if (hdr.has_last_logits && hdr.sec[1].bytes > 0) {
+                // Section 1: last_logits (required whenever has_last_logits is set)
+                if (hdr.has_last_logits) {
                     if (rt.scratch.logits == nullptr || hdr.sec[1].bytes != static_cast<uint64_t>(s.vocab_size) * sizeof(float)) layout_ok = false;
                     else add_span(rt.scratch.logits, hdr.sec[1].offset, hdr.sec[1].bytes);
                 }
@@ -8811,8 +8819,8 @@ public:
                     if (hdr.sec[2].bytes != 5ULL * static_cast<uint64_t>(s.hidden_size) * sizeof(__nv_bfloat16)) layout_ok = false;
                     else add_span(dTapBuf, hdr.sec[2].offset, hdr.sec[2].bytes);
                 }
-                // Sections 3, 4: GDN states & conv
-                if (!gdn_S.empty() && hdr.sec[3].bytes > 0) {
+                // Sections 3, 4: GDN states & conv (required when GDN layers present)
+                if (!gdn_S.empty()) {
                     const uint64_t exp_b = static_cast<uint64_t>(gdn_S.size()) * s_cnt * sizeof(float);
                     if (hdr.sec[3].bytes != exp_b) layout_ok = false;
                     else if (gdn_S_all != nullptr) add_span(gdn_S_all, hdr.sec[3].offset, exp_b);
@@ -8821,7 +8829,7 @@ public:
                             add_span(gdn_S[i], hdr.sec[3].offset + static_cast<uint64_t>(i) * s_cnt * sizeof(float), s_cnt * sizeof(float));
                     }
                 }
-                if (!gdn_conv.empty() && hdr.sec[4].bytes > 0) {
+                if (!gdn_conv.empty()) {
                     const uint64_t exp_b = static_cast<uint64_t>(gdn_conv.size()) * c_cnt * sizeof(__nv_bfloat16);
                     if (hdr.sec[4].bytes != exp_b) layout_ok = false;
                     else if (gdn_conv_all != nullptr) add_span(gdn_conv_all, hdr.sec[4].offset, exp_b);
@@ -8830,19 +8838,31 @@ public:
                             add_span(gdn_conv[i], hdr.sec[4].offset + static_cast<uint64_t>(i) * c_cnt * sizeof(__nv_bfloat16), c_cnt * sizeof(__nv_bfloat16));
                     }
                 }
-                // Sections 18..21: Fixed-Origin GDN
-                if (fo_gdn_K_all != nullptr && hdr.sec[18].bytes > 0) {
-                    add_span(fo_gdn_K_all,    hdr.sec[18].offset, hdr.sec[18].bytes);
-                    add_span(fo_gdn_V_all,    hdr.sec[19].offset, hdr.sec[19].bytes);
-                    add_span(fo_gdn_dec_all,  hdr.sec[20].offset, hdr.sec[20].bytes);
-                    add_span(fo_gdn_beta_all, hdr.sec[21].offset, hdr.sec[21].bytes);
+                // Sections 18..21: Fixed-Origin GDN (ensure allocated BEFORE span check; verify exact byte sizes!)
+                if (layout_ok && !gdn_S.empty() && hdr.sec[18].bytes > 0) {
+                    ensure_fixed_origin_gdn();
+                    const uint64_t n_gdn = static_cast<uint64_t>(gdn_S.size());
+                    const uint64_t fk_b  = n_gdn * 16ULL * s.gdn_k_heads * s.gdn_head_dim * sizeof(__nv_bfloat16);
+                    const uint64_t fv_b  = n_gdn * 16ULL * s.gdn_v_heads * s.gdn_head_dim * sizeof(__nv_bfloat16);
+                    const uint64_t fd_b  = n_gdn * 16ULL * s.gdn_v_heads * sizeof(float);
+                    if (fo_gdn_K_all == nullptr || fo_gdn_V_all == nullptr ||
+                        fo_gdn_dec_all == nullptr || fo_gdn_beta_all == nullptr ||
+                        hdr.sec[18].bytes != fk_b || hdr.sec[19].bytes != fv_b ||
+                        hdr.sec[20].bytes != fd_b || hdr.sec[21].bytes != fd_b) {
+                        layout_ok = false;
+                    } else {
+                        add_span(fo_gdn_K_all,    hdr.sec[18].offset, fk_b);
+                        add_span(fo_gdn_V_all,    hdr.sec[19].offset, fv_b);
+                        add_span(fo_gdn_dec_all,  hdr.sec[20].offset, fd_b);
+                        add_span(fo_gdn_beta_all, hdr.sec[21].offset, fd_b);
+                    }
                 }
                 // Sections 5..12: QSA KV pages (+ scales + rolling tail)
                 bool need_bf16_k8_repack = false;
                 bool need_tail_reset     = false;
                 if (layout_ok && kv_cnt > 0 && !qsa_K_pages.empty()) {
                     if (!ensure_vmm_kv_committed(hdr.kv_len, st_main)) return false;
-                    if (qsa_K_pages[0] != nullptr && hdr.sec[5].bytes > 0) {
+                    if (qsa_K_pages[0] != nullptr) {
                         const uint64_t per_b = static_cast<uint64_t>(kv_cnt) * sizeof(__nv_bfloat16);
                         if (hdr.sec[5].bytes != qsa_K_pages.size() * per_b || hdr.sec[6].bytes != qsa_V_pages.size() * per_b) {
                             layout_ok = false;
@@ -8853,20 +8873,20 @@ public:
                                 if (i < qsa_KV_k8v8.size() && qsa_KV_k8v8[i] != nullptr) need_bf16_k8_repack = true;
                             }
                         }
-                    } else if (!qsa_KV_defect.empty() && hdr.sec[8].bytes > 0) {
+                    } else if (!qsa_KV_defect.empty()) {
                         const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * kernels::qsa_defect::kDefectBlockBytes;
-                        if (hdr.sec[8].bytes < qsa_KV_defect.size() * per_b) layout_ok = false;
+                        if (hdr.sec[8].bytes != qsa_KV_defect.size() * per_b) layout_ok = false;
                         else {
                             for (size_t i = 0; i < qsa_KV_defect.size(); ++i)
                                 add_span(qsa_KV_defect[i], hdr.sec[8].offset + i * per_b, per_b);
                         }
-                    } else if ((!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) && hdr.sec[8].bytes > 0) {
+                    } else if (!qsa_KV_nvfp4.empty() || !qsa_KV_k6v4.empty()) {
                         const bool is_nv = !qsa_KV_nvfp4.empty();
                         const auto& vec  = is_nv ? qsa_KV_nvfp4 : qsa_KV_k6v4;
                         const uint64_t per_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL
                                               * (is_nv ? kernels::qsa_nvfp4::kNvfp4BlockBytes : kernels::qsa_k6v4::kK6V4BlockBytes);
                         const uint64_t sc_b   = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
-                        if (hdr.sec[8].bytes < vec.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                        if (hdr.sec[8].bytes != vec.size() * per_b || hdr.sec[9].bytes != qsa_KV_sc.size() * sc_b) {
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < vec.size(); ++i) {
@@ -8874,10 +8894,10 @@ public:
                                 add_span(qsa_KV_sc[i], hdr.sec[9].offset + i * sc_b,  sc_b);
                             }
                         }
-                    } else if (!qsa_KV_k4v4.empty() && hdr.sec[8].bytes > 0) {
+                    } else if (!qsa_KV_k4v4.empty()) {
                         const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 1024ULL;
                         const uint64_t sc_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
-                        if (hdr.sec[8].bytes < qsa_KV_k4v4.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                        if (hdr.sec[8].bytes != qsa_KV_k4v4.size() * per_b || hdr.sec[9].bytes != qsa_KV_sc.size() * sc_b) {
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k4v4.size(); ++i) {
@@ -8885,10 +8905,10 @@ public:
                                 add_span(qsa_KV_sc[i],   hdr.sec[9].offset + i * sc_b,  sc_b);
                             }
                         }
-                    } else if (!qsa_KV_k8v8.empty() && hdr.sec[7].bytes > 0) {
+                    } else if (!qsa_KV_k8v8.empty()) {
                         const uint64_t per_b = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 2048ULL;
                         const uint64_t sc_b  = static_cast<uint64_t>(n_pages_used) * s.qsa_kv_heads * 128ULL * 8ULL * sizeof(float);
-                        if (hdr.sec[7].bytes < qsa_KV_k8v8.size() * per_b || hdr.sec[9].bytes < qsa_KV_sc.size() * sc_b) {
+                        if (hdr.sec[7].bytes != qsa_KV_k8v8.size() * per_b || hdr.sec[9].bytes != qsa_KV_sc.size() * sc_b) {
                             layout_ok = false;
                         } else {
                             for (size_t i = 0; i < qsa_KV_k8v8.size(); ++i) {
@@ -8910,15 +8930,19 @@ public:
                         }
                     }
                 }
-                // Section 13: PLE conv; Section 22: router EMA
-                if (dPleConvState != nullptr && hdr.sec[13].bytes > 0) {
-                    add_span(dPleConvState, hdr.sec[13].offset, hdr.sec[13].bytes);
+                // Section 13: PLE conv; Section 22: router EMA (exact size bounds checks!)
+                if (layout_ok && dPleConvState != nullptr) {
+                    const uint64_t ple_b = static_cast<uint64_t>(4 * s.hidden_size) * 12ULL * sizeof(__nv_bfloat16);
+                    if (hdr.sec[13].bytes != ple_b) layout_ok = false;
+                    else add_span(dPleConvState, hdr.sec[13].offset, ple_b);
                 }
-                if (d_router_ema_state != nullptr && hdr.sec[22].bytes > 0) {
-                    add_span(d_router_ema_state, hdr.sec[22].offset, hdr.sec[22].bytes);
+                if (layout_ok && has_causal_ema_router_ && d_router_ema_state != nullptr) {
+                    const uint64_t ema_b = static_cast<uint64_t>(s.n_layers) * static_cast<uint64_t>(s.n_experts) * sizeof(float);
+                    if (hdr.sec[22].bytes != ema_b) layout_ok = false;
+                    else add_span(d_router_ema_state, hdr.sec[22].offset, ema_b);
                 }
-                // Sections 14..17: QSA Indexer
-                if (layout_ok && !qsa_idx_K_raw.empty() && hdr.sec[14].bytes > 0) {
+                // Sections 14..17: QSA Indexer (required when qsa_idx_K_raw non-empty)
+                if (layout_ok && !qsa_idx_K_raw.empty()) {
                     const int n_blks_used = (hdr.kv_len + 3) / 4;
                     const uint64_t i8_b   = static_cast<uint64_t>(n_blks_used) * (s.idx_head_dim >> 2) * sizeof(int32_t);
                     const uint64_t sc_b   = static_cast<uint64_t>(n_blks_used) * sizeof(float);
@@ -8935,10 +8959,10 @@ public:
                                 : qsa_idx_K_raw[i];
                             add_span(raw_dst, hdr.sec[14].offset + i * raw_per, raw_per);
                             if (use_defect_kidx_z2) {
-                                if (hdr.sec[17].bytes < qsa_idx_K_defect.size() * def_b) { layout_ok = false; break; }
+                                if (hdr.sec[17].bytes != qsa_idx_K_defect.size() * def_b) { layout_ok = false; break; }
                                 add_span(qsa_idx_K_defect[i], hdr.sec[17].offset + i * def_b, def_b);
                             } else {
-                                if (hdr.sec[15].bytes < qsa_idx_K_i8.size() * i8_b || hdr.sec[16].bytes < qsa_idx_K_sc.size() * sc_b) {
+                                if (hdr.sec[15].bytes != qsa_idx_K_i8.size() * i8_b || hdr.sec[16].bytes != qsa_idx_K_sc.size() * sc_b) {
                                     layout_ok = false; break;
                                 }
                                 add_span(qsa_idx_K_i8[i], hdr.sec[15].offset + i * i8_b, i8_b);
@@ -9242,7 +9266,8 @@ public:
                 }
             }
         }
-        if (exact_snap) {
+        if (exact_snap && exact_snap->has_last_logits &&
+            exact_snap->last_logits_host.size() == static_cast<size_t>(rt.shape.vocab_size)) {
             if (restore_prefix_snapshot_to_gpu_(*exact_snap)) {
                 if (out_is_exact) *out_is_exact = true;
                 return exact_snap->kv_len;
@@ -21225,12 +21250,13 @@ public:
         constexpr int kMaxS = q4_batch::kQwen4BatchMaxSlots;
 
         auto store = std::make_unique<ColdKvStore>();
-        const ColdKvTier3Config t3_cfg = build_cold_kv_tier3_config_(
-            n_qsa, s.qsa_kv_heads, blk_bytes, total_logical_blks, hot_blks);
+        // Batch Qwen4 Cold-KV kernels (`qwen4_batch_kernels.cuh`) index `d_host_kv_uva` linearly by `global_blk`,
+        // so keep batch Cold-KV strictly on Tier-2 pinned Host-RAM UVA (pass disabled Tier-3 config).
+        const ColdKvTier3Config t3_disabled{};
         if (!store->init_v2(
                 n_qsa, codec_spec, total_logical_blks, hot_blks,
-                /*max_bs=*/kMaxS, /*max_topk=*/B_bud, /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride, t3_cfg)) {
-            throw std::runtime_error("ColdKvStore::init_v2 (batch Tier-3) failed");
+                /*max_bs=*/kMaxS, /*max_topk=*/B_bud, /*io_depth=*/256, /*stride_s=*/kv_retrieve_stride, t3_disabled)) {
+            throw std::runtime_error("ColdKvStore::init_v2 (batch) failed");
         }
 
         const size_t q_prev_elems = static_cast<size_t>(n_qsa) * static_cast<size_t>(kMaxS)

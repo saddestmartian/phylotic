@@ -4184,11 +4184,13 @@ private:
                             for (int t0 = 0; t0 < T; t0 += tile_bs) {
                                 const int nt = std::min(tile_bs, T - t0);
                                 if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
-                                    (void)nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
-                                        cold_kv_.get(), L.qsa_idx,
-                                        d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
-                                        nullptr, nullptr,
-                                        nt * idx_budget_, /*is_positions=*/true, dsa_st);
+                                    if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
+                                            cold_kv_.get(), L.qsa_idx,
+                                            d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
+                                            nullptr, nullptr,
+                                            nt * idx_budget_, /*is_positions=*/true, dsa_st)) {
+                                        throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (tree DSA)");
+                                    }
                                 }
                                 launch_cold_kv_v2_prefetch_plan(
                                     cold_kv_.get(), L.qsa_idx,
@@ -4221,11 +4223,13 @@ private:
                             for (int t0 = 0; t0 < T; t0 += tile_bs) {
                                 const int nt = std::min(tile_bs, T - t0);
                                 if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
-                                    (void)nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
-                                        cold_kv_.get(), L.qsa_idx,
-                                        d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
-                                        nullptr, nullptr,
-                                        nt * idx_budget_, /*is_positions=*/true, dsa_st);
+                                    if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
+                                            cold_kv_.get(), L.qsa_idx,
+                                            d_topk_dst + static_cast<size_t>(t0) * idx_budget_,
+                                            nullptr, nullptr,
+                                            nt * idx_budget_, /*is_positions=*/true, dsa_st)) {
+                                        throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (tree DSA)");
+                                    }
                                 }
                                 launch_cold_kv_v2_prefetch_plan(
                                     cold_kv_.get(), L.qsa_idx,
@@ -4290,9 +4294,11 @@ private:
 
                 if (use_cold_kv) {
                     if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
-                        (void)nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
-                            cold_kv_.get(), L.qsa_idx, scatter_pos_ptr, nullptr, nullptr, T,
-                            /*is_positions=*/true, stream);
+                        if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
+                                cold_kv_.get(), L.qsa_idx, scatter_pos_ptr, nullptr, nullptr, T,
+                                /*is_positions=*/true, stream)) {
+                            throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (scatter)");
+                        }
                     }
                     if (cold_linear_pool_blks > 0) {
                         launch_cold_kv_v2_scatter_linear(
@@ -4374,8 +4380,10 @@ private:
                                 const int n_blks_dense = (prefill_kv_len + 7) / 8;
                                 std::vector<int32_t> blks(static_cast<size_t>(n_blks_dense));
                                 for (int bi = 0; bi < n_blks_dense; ++bi) blks[static_cast<size_t>(bi)] = bi;
-                                (void)nemo_launch::cold_kv_v2_stage_tier3_blocks(
-                                    cold_kv_.get(), L.qsa_idx, blks.data(), n_blks_dense, stream);
+                                if (!nemo_launch::cold_kv_v2_stage_tier3_blocks(
+                                        cold_kv_.get(), L.qsa_idx, blks.data(), n_blks_dense, stream)) {
+                                    throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (dense prefill)");
+                                }
                             }
                             launch_cold_kv_v2_ensure_dense_resident(cold_kv_.get(), L.qsa_idx, prefill_kv_len, stream);
                             launch_cold_kv_v2_prefill(
@@ -4384,9 +4392,11 @@ private:
                                 T, qsa_hq_, attn_scale, stream);
                         } else {
                             if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
-                                (void)nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
-                                    cold_kv_.get(), L.qsa_idx, d_topk_dst, nullptr, nullptr, T * idx_budget_,
-                                    /*is_positions=*/true, stream);
+                                if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
+                                        cold_kv_.get(), L.qsa_idx, d_topk_dst, nullptr, nullptr, T * idx_budget_,
+                                        /*is_positions=*/true, stream)) {
+                                    throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (sparse prefill)");
+                                }
                             }
                             // Track D3b Direct Hot-LRU + UVA Fallback TC Prefill:
                             // Reads resident micro-pages from fast VRAM Hot-LRU (100% hit <= 131K!) and
@@ -4667,9 +4677,11 @@ private:
                             }
                         }
                         if (nemo_launch::cold_kv_v2_tier3_enabled(cold_kv_.get())) {
-                            (void)nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
-                                cold_kv_.get(), tq, d_dsa_topk_, nullptr, nullptr, T * idx_budget_,
-                                /*is_positions=*/true, st_dsa_);
+                            if (!nemo_launch::cold_kv_v2_stage_tier3_device_blocks(
+                                    cold_kv_.get(), tq, d_dsa_topk_, nullptr, nullptr, T * idx_budget_,
+                                    /*is_positions=*/true, st_dsa_)) {
+                                throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (prefetch)");
+                            }
                         }
                         launch_cold_kv_v2_prefetch_plan(
                             cold_kv_.get(), tq, d_dsa_topk_, nullptr, nullptr,
@@ -6967,8 +6979,11 @@ private:
             spans.push_back(DiskKvDeviceSpan{hdr_and_toks.data(), 0ULL, data_off, cudaMemcpyHostToHost});
 
             // Optional overlapping RAM cache mirror in the exact same NVMe read pass
+            // Evict prefix_pool_ BEFORE allocating snap.buf to stay strictly within max_snap_ram!
             const size_t max_snap_ram = effective_prefix_snap_max_bytes();
             if (max_snap_ram > 0 && expected_data_bytes <= max_snap_ram) {
+                const size_t target_ram = (max_snap_ram > expected_data_bytes) ? (max_snap_ram - expected_data_bytes) : 0ULL;
+                (void)prefix_pool_.evict_to_budget(target_ram, /*max_vram_bytes=*/0);
                 if (snap.buf.alloc(expected_data_bytes)) {
                     spans.push_back(DiskKvDeviceSpan{
                         snap.buf.raw(), data_off, expected_data_bytes, cudaMemcpyHostToHost});
@@ -7811,14 +7826,14 @@ public:
         const bool live_exact_usable =
             live_is_prefix && (live_len == prompt_n) &&
             ((!bypass_greedy_reuse && greedy && use_pen == 0 && live_has_next_tok_) || live_has_logits_);
-        const int eff_live_len =
+        int eff_live_len =
             (live_is_prefix && (live_len < prompt_n || live_exact_usable)) ? live_len : 0;
 
         const PrefixSnapshot* best_snap = find_best_prefix_snapshot_locked(prompt_ids);
         int best_snap_len = best_snap ? best_snap->prefix_len : 0;
 
         // O(1) In-Place VRAM GDP-Only Prefix Checkpoint match (covers 256K-1M without host KV copy!)
-        const int inplace_len =
+        int inplace_len =
             (inplace_prefix_.valid &&
              inplace_prefix_.has_drafter == drafter_enabled_ &&
              inplace_prefix_.fp8_dsa == use_fp8_dsa_ &&
@@ -7837,6 +7852,9 @@ public:
             const PrefixSnapshot* disk_snap = try_load_prefix_snapshot_from_disk_locked(
                 prompt_ids, std::max({eff_live_len, best_snap_len, inplace_len}),
                 transient_disk_snap, disk_restored_to_gpu, /*restore_logits_on_exact=*/true);
+            // Re-validate live / inplace cache lengths in case a failed direct GPU stream restore wiped live state!
+            if (!live_valid_) eff_live_len = 0;
+            if (!inplace_prefix_.valid) inplace_len = 0;
             if (disk_snap != nullptr && disk_snap->prefix_len > best_snap_len) {
                 best_snap = disk_snap;
                 best_snap_len = disk_snap->prefix_len;
@@ -11814,8 +11832,10 @@ private:
                             }
                         }
                         if (!blks.empty()) {
-                            (void)nemo_launch::cold_kv_v2_stage_tier3_blocks(
-                                batch_cold_kv_.get(), L.qsa_idx, blks.data(), static_cast<int>(blks.size()), stream);
+                            if (!nemo_launch::cold_kv_v2_stage_tier3_blocks(
+                                    batch_cold_kv_.get(), L.qsa_idx, blks.data(), static_cast<int>(blks.size()), stream)) {
+                                throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (batch scatter)");
+                            }
                         }
                     }
                     launch_cold_kv_v2_scatter(
@@ -11866,8 +11886,10 @@ private:
                                     }
                                 }
                                 if (!blks.empty()) {
-                                    (void)nemo_launch::cold_kv_v2_stage_tier3_blocks(
-                                        batch_cold_kv_.get(), L.qsa_idx, blks.data(), static_cast<int>(blks.size()), stream);
+                                    if (!nemo_launch::cold_kv_v2_stage_tier3_blocks(
+                                            batch_cold_kv_.get(), L.qsa_idx, blks.data(), static_cast<int>(blks.size()), stream)) {
+                                        throw std::runtime_error("NemochonkRunner: Tier-3 Cold-KV staging failed (batch prefetch)");
+                                    }
                                 }
                             }
                             launch_cold_kv_v2_prefetch_plan(

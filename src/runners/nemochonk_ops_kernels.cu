@@ -2932,8 +2932,7 @@ struct ColdKvV2Handle {
                     const DWORD err = GetLastError();
                     if (err == WAIT_TIMEOUT) continue;
                     had_err = true;
-                    if (!drain_all || err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
-                    continue;
+                    break;
                 }
                 for (ULONG c = 0; c < removed; ++c) {
                     auto* op = reinterpret_cast<T3Op*>(ents[c].lpOverlapped);
@@ -3035,8 +3034,7 @@ struct ColdKvV2Handle {
                     const DWORD err = GetLastError();
                     if (err == WAIT_TIMEOUT) continue;
                     had_err = true;
-                    if (!drain_all || err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0) break;
-                    continue;
+                    break;
                 }
                 for (ULONG c = 0; c < removed; ++c) {
                     auto* op = reinterpret_cast<T3Op*>(ents[c].lpOverlapped);
@@ -3270,6 +3268,9 @@ struct ColdKvV2Handle {
                             static_cast<size_t>(max_blocks) * sizeof(int32_t),
                             cudaMemcpyHostToDevice, stream) != cudaSuccess) {
             rollback(!t3_fill_items.empty());
+            (void)cudaMemcpyAsync(ls.d_blk_to_ram_slot, ls.blk_to_ram_slot.data(),
+                                  static_cast<size_t>(max_blocks) * sizeof(int32_t),
+                                  cudaMemcpyHostToDevice, stream);
             return false;
         }
         return true;

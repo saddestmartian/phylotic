@@ -1341,8 +1341,7 @@ public:
                     "' (expected auto|bf16|k8v8|nvfp4|k6v4|k4v4)");
             }
             std::string env_kv_err;
-            if (env_mode != RequestedKvMode::K6v4 &&
-                !validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, env_mode, env_kv_err)) {
+            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, env_mode, env_kv_err)) {
                 throw std::invalid_argument("[DENSE-HYBRID] " + env_kv_err);
             }
             chosen_kv = env_mode;
@@ -1350,8 +1349,7 @@ public:
         if (chosen_kv == RequestedKvMode::Auto) {
             const RequestedKvMode req_kv = effective_requested_kv_mode(cfg_);
             std::string kv_err;
-            if (req_kv != RequestedKvMode::K6v4 &&
-                !validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, req_kv, kv_err)) {
+            if (!validate_kv_mode_for_arch(ArchFamily::DENSE_HYBRID, req_kv, kv_err)) {
                 throw std::invalid_argument("[DENSE-HYBRID] " + kv_err);
             }
             chosen_kv = req_kv;
@@ -1564,10 +1562,6 @@ public:
                           : (kv_mode_ == dense_launch::DENSE_KV_K8V8)  ? "SWA-BF16+Global-K8V8"
                                                                        : "SWA-BF16+Global-BF16";
         info_.supported_kv_modes = supported_kv_mode_names_for_arch(ArchFamily::DENSE_HYBRID);
-        if (std::find(info_.supported_kv_modes.begin(), info_.supported_kv_modes.end(), "k6v4") ==
-            info_.supported_kv_modes.end()) {
-            info_.supported_kv_modes.emplace_back("k6v4");
-        }
         if (has_drafter_) {
             info_.drafter_label = use_tree_dflash_
                 ? ("Tree-DFlash2-B" + std::to_string(dflash_tree_verify_size_) +
@@ -3374,14 +3368,24 @@ public:
         const bool prefer_tier2_exact =
             tier2_has_exact_logits && !tier1_has_exact_logits &&
             (tier2_reuse_n >= best_snap_lcp) && (tier2_reuse_n >= disk_snap_lcp);
-        const bool prefer_disk_exact =
+        bool prefer_disk_exact =
             (disk_snap_lcp == prompt_n) && !tier1_has_exact_logits && !tier2_has_exact_logits && (best_snap_lcp < prompt_n);
+        bool disk_exact_restored = false;
+        if (prefer_disk_exact) {
+            if (restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)) {
+                disk_exact_restored = true;
+            } else {
+                // Corrupt/unreadable NVMe entry -> clear disk candidate so valid Tier 1/2/3 hits still apply!
+                prefer_disk_exact = false;
+                disk_snap_lcp = 0;
+            }
+        }
 
         const int draft_extra_headroom = has_drafter_
             ? std::max(0, draft_swa_ring_cap_ - std::max(1, dflash2_cfg_.swa_window))
             : 0;
 
-        if (!prefer_tier2_exact && !prefer_disk_exact && tier1_reuse_n > 0 &&
+        if (!disk_exact_restored && !prefer_tier2_exact && tier1_reuse_n > 0 &&
             tier1_reuse_n >= tier2_reuse_n && tier1_reuse_n >= best_snap_lcp && tier1_reuse_n >= disk_snap_lcp) {
             // Tier 1: Pure Live VRAM hit (ZERO D2H/H2D copy!)
             cache_n = tier1_reuse_n;
@@ -3403,7 +3407,7 @@ public:
                     }
                 }
             }
-        } else if (!prefer_disk_exact && tier2_best_slot >= 0 && tier2_reuse_n > 0 &&
+        } else if (!disk_exact_restored && tier2_best_slot >= 0 && tier2_reuse_n > 0 &&
                    tier2_reuse_n >= best_snap_lcp && tier2_reuse_n >= disk_snap_lcp) {
             // Tier 2: Pinned SWA Checkpoint + Live VRAM Global KV (ZERO Global KV copy!)
             cache_n = tier2_reuse_n;
@@ -3439,7 +3443,7 @@ public:
             } else {
                 exact_ckpt_hit = true;
             }
-        } else if (!prefer_disk_exact && best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
+        } else if (!disk_exact_restored && best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
                    best_snap_lcp >= disk_snap_lcp) {
             // Tier 3: O(L) Multi-Branch Radix Prefix Pool restore
             const DensePrefixSnapshot* snap_ptr = prefix_pool_.get_payload(best_snap_node);
@@ -3463,8 +3467,9 @@ public:
                         : std::max(live_draft_max_written_, prompt_n);
                 }
             }
-        } else if (disk_snap_lcp > 0 &&
-                   restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids)) {
+        } else if (disk_exact_restored ||
+                   (disk_snap_lcp > 0 &&
+                    restore_disk_kv_via_dma_locked(disk_hit_hash, disk_hit_meta, prompt_ids))) {
             // Tier 4: D3a-1 Async IOCP/DMA Direct NVMe -> GPU Restore (PHYLKV02 / PHYLKV01)
             cache_n = disk_snap_lcp;
             ++disk_kv_hits_;

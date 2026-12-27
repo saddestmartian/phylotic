@@ -1312,8 +1312,9 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
         fprintf(stderr, "[OPTC-SERVER] Error: --ple-file and --ple-df11 are mutually exclusive\n");
         return false;
     }
-    if ((cfg.nvfp4_kv || cfg.requested_kv_mode == RequestedKvMode::K6v4) && cfg.cold_kv_enabled) {
-        fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode %s and --cold-kv/--cold-kv-prefetch are mutually exclusive (--cold-kv runs on K8V8/K4V4/DEFECT)\n",
+    const bool any_cold_kv = cfg.cold_kv_enabled || cfg.cold_kv_prefetch || !cfg.cold_kv_spill_dir.empty();
+    if ((cfg.nvfp4_kv || cfg.requested_kv_mode == RequestedKvMode::K6v4) && any_cold_kv) {
+        fprintf(stderr, "[OPTC-SERVER] Error: --kv-mode %s and --cold-kv/--cold-kv-prefetch/--cold-kv-spill-dir are mutually exclusive (--cold-kv runs on K8V8/K4V4/DEFECT)\n",
                 kv_mode_name(effective_requested_kv_mode(cfg)));
         return false;
     }
@@ -1976,11 +1977,12 @@ private:
             ? (next_cfg.nvfp4_kv || is_uncompressed_or_k6v4_kv || arch_defect_cold_incompat)
             : (next_cfg.k4v4_only_kv || next_cfg.defect_kv || next_cfg.nvfp4_kv || is_uncompressed_or_k6v4_kv);
         const bool explicit_kv_override = ov.has_kv_mode || ov.has_nvfp4 || ov.has_k4v4;
-        if (next_cfg.cold_kv_enabled && cold_kv_incompat) {
+        const bool next_any_cold_kv = next_cfg.cold_kv_enabled || next_cfg.cold_kv_prefetch || !next_cfg.cold_kv_spill_dir.empty();
+        if (next_any_cold_kv && cold_kv_incompat) {
             if (explicit_kv_override) {
                 out_err = "Invalid switch config: requested kv_mode '" +
                     std::string(kv_mode_name(effective_requested_kv_mode(next_cfg))) +
-                    "' is incompatible with active --cold-kv/--cold-kv-prefetch on '" + target.id + "'";
+                    "' is incompatible with active --cold-kv/--cold-kv-prefetch/--cold-kv-spill-dir on '" + target.id + "'";
                 return next_cfg;
             }
             fprintf(stdout,
@@ -1988,12 +1990,16 @@ private:
                     target.id.c_str());
             next_cfg.cold_kv_enabled = false;
             next_cfg.cold_kv_prefetch = false;
+            next_cfg.cold_kv_spill_dir.clear();
+            next_cfg.cold_kv_ram_gb = 0.0;
+            next_cfg.cold_kv_nvme_gb = 0.0;
         }
 
         if (next_cfg.defect_kv && next_cfg.k4v4_only_kv) {
             out_err = "Invalid switch config: defect_kv and k4v4_only_kv are mutually exclusive";
-        } else if (next_cfg.cold_kv_enabled &&
-                   (next_cfg.nvfp4_kv || (!next_cfg.cold_kv_prefetch && (next_cfg.k4v4_only_kv || next_cfg.defect_kv)))) {
+        } else if ((next_cfg.cold_kv_enabled || next_cfg.cold_kv_prefetch || !next_cfg.cold_kv_spill_dir.empty()) &&
+                   (next_cfg.nvfp4_kv || next_cfg.requested_kv_mode == RequestedKvMode::K6v4 ||
+                    (!next_cfg.cold_kv_prefetch && (next_cfg.k4v4_only_kv || next_cfg.defect_kv)))) {
             out_err = "Invalid switch config: cold_kv_enabled is mutually exclusive with requested KV mode";
         }
 
