@@ -184,8 +184,8 @@ static inline bool fn_ple_fast_enabled() noexcept {
 }
 
 static inline bool fn_sam_gdn_ck16_ro_enabled() noexcept {
-    // Wave F3-1c: 0-bit exact Read-Only `ck16` GDN for SAM K<=63 (`-339.6 MB/burst` HBM, default `0` for A/B!)
-    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_GDN_CK16_RO", false);
+    // Wave F3-1c: 0-bit exact Read-Only `ck16` GDN for SAM K<=63 (`-339.6 MB/burst` HBM, promoted default ON!)
+    static const bool enabled = fn_env_bool("OPTC_FLASH_NEXT_SAM_GDN_CK16_RO", true);
     return enabled;
 }
 
