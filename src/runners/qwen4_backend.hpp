@@ -720,6 +720,9 @@ struct EngineProxy {
     void clear_loop_gate_draft_p1(int T, cudaStream_t st = nullptr);
     void set_defect_kidx_codebook(const std::string& path);
     bool cold_kv_blocks_graph() const noexcept;
+    bool cold_kv_v2_active() const noexcept;
+    void set_batch_cold_kv_pool_pages(int total_pages) noexcept;
+    void reset_batch_cold_kv_slot(int32_t slot_id);
     void set_defect_kv_codebook(const std::string& path);
     void wait_pending_commit_on(cudaStream_t target_st = nullptr);
     void record_commit_fork_on(cudaStream_t src_st = nullptr);
