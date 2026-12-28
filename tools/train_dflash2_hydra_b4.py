@@ -2,9 +2,9 @@
 """
 Track B Rank 4 (B4): Cross-Model On-Policy `Hydra-EAGLE` (`Arch C`) Trainer & `.jane` Packer
 Supports:
-  - Muse-Glimmer-1.5-30B (H=2688/3072, V_draft=32K)
-  - Mistral 5 Nano 95B   (H=4096, V_draft=48K)
-  - Qwen 3.8 Flash-Next  (H=4096, V_draft=32K)
+  - Muse-Glimmer-1.5-30B (H=6656, V_draft=32K)
+  - Mistral 5 Nano 95B   (H=3072, V_draft=48K)
+  - Qwen 3.8 Flash-Next  (H=2560, V_draft=32K)
   - Qwen4-35B-A3B        (H=2048, V_draft=32K)
 
 Packs `arch="hydra_eagle_archc_v1"` containers matching `kernels/hydra_eagle_archc.cuh`:
@@ -37,9 +37,9 @@ from train_eagle3_b1 import compute_first_rejection_loss_np, f32_to_bf16_bytes
 
 
 MODEL_PRESETS = {
-    "muse":       {"hidden_size": 2688, "rank": 512, "n_heads": 8, "v_draft": 32768},
-    "nano":       {"hidden_size": 4096, "rank": 512, "n_heads": 8, "v_draft": 49152},
-    "flash_next": {"hidden_size": 4096, "rank": 512, "n_heads": 8, "v_draft": 32768},
+    "muse":       {"hidden_size": 6656, "rank": 512, "n_heads": 8, "v_draft": 32768},
+    "nano":       {"hidden_size": 3072, "rank": 512, "n_heads": 8, "v_draft": 49152},
+    "flash_next": {"hidden_size": 2560, "rank": 512, "n_heads": 8, "v_draft": 32768},
     "qwen4":      {"hidden_size": 2048, "rank": 512, "n_heads": 8, "v_draft": 32768},
 }
 
@@ -51,9 +51,11 @@ def pack_hydra_eagle_archc_jane(
     rank: int = 512,
     n_heads: int = 8,
     v_draft: int = 32768,
+    rms_norm_eps: float | None = None,
     seed: int = 20261224,
 ) -> dict:
     rng = np.random.default_rng(seed)
+    eff_eps = float(rms_norm_eps) if rms_norm_eps is not None else (1e-5 if target_family == "muse" else 1e-6)
     meta = {
         "arch": "hydra_eagle_archc_v1",
         "version": 1,
@@ -62,7 +64,7 @@ def pack_hydra_eagle_archc_jane(
         "rank": rank,
         "n_heads": n_heads,
         "draft_vocab_size": v_draft,
-        "rms_norm_eps": 1e-6,
+        "rms_norm_eps": eff_eps,
     }
     w = po.OptcContainerWriter()
     for k in range(n_heads):
