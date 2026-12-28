@@ -958,6 +958,7 @@ static void print_cli_usage(const char* prog) {
         "\n"
         "Speculation & Self-Test:\n"
         "  --sam / --no-sam               Enable or disable Suffix Automaton speculative drafting (--sam-max-k <K>)\n"
+        "  --enable-tap-extract           Opt-in internal /v1/internal/{embed-rows,extract-taps} endpoints for Stage-1 [5xH] drafter tap extraction\n"
         "  --smoke-self-test              Run live loopback HTTP/SSE/determinism smoke self-test\n"
         "  -h, --help                     Show this usage message and exit\n",
         exe, exe, exe);
@@ -1318,6 +1319,7 @@ static bool parse_cli_args(int argc, char** argv, ServerConfig& cfg, ServerCliOp
             opts.explicit_kv_mode = (parsed_mode != RequestedKvMode::Auto);
         }
         else if (std::strcmp(argv[i], "--cold-kv") == 0) cfg.cold_kv_enabled = true;
+        else if (std::strcmp(argv[i], "--enable-tap-extract") == 0) cfg.enable_tap_extract = true;
         else if (std::strcmp(argv[i], "--cold-kv-prefetch") == 0) { cfg.cold_kv_enabled = true; cfg.cold_kv_prefetch = true; }
         else if (std::strcmp(argv[i], "--cold-kv-blocks") == 0 && i + 1 < argc) { cfg.cold_kv_enabled = true; cfg.cold_kv_hot_blocks = (std::max)(128, std::atoi(argv[++i])); }
         else if (std::strcmp(argv[i], "--cold-kv-spill-dir") == 0) {
@@ -1964,6 +1966,67 @@ private:
         srv_->set_tokenize_cb([tok_ref](const std::string& text) -> std::vector<int32_t> {
             return tok_ref ? tok_ref->encode(text) : std::vector<int32_t>{};
         });
+        const bool tap_ext_on = bundle_.cfg.enable_tap_extract;
+        srv_->set_tap_extract_cbs(
+            tap_ext_on,
+            [raw](const std::vector<int32_t>& token_ids, std::string& out_bin, std::string& err_out) -> bool {
+                int H = 0;
+                std::vector<uint16_t> bf16;
+                if (!raw->extract_embed_rows_bf16(token_ids, H, bf16, err_out)) return false;
+                if (H <= 0 || token_ids.size() > 32768 || bf16.size() != token_ids.size() * static_cast<size_t>(H)) {
+                    err_out = "Invalid embed_rows dimensions";
+                    return false;
+                }
+                const uint32_t hdr[4] = {
+                    0x31424D45u, // "EMB1"
+                    static_cast<uint32_t>(token_ids.size()),
+                    static_cast<uint32_t>(H),
+                    0u,
+                };
+                out_bin.resize(sizeof(hdr) + bf16.size() * sizeof(uint16_t));
+                std::memcpy(out_bin.data(), hdr, sizeof(hdr));
+                if (!bf16.empty()) {
+                    std::memcpy(out_bin.data() + sizeof(hdr), bf16.data(), bf16.size() * sizeof(uint16_t));
+                }
+                return true;
+            },
+            [raw](const std::vector<int32_t>& token_ids,
+                  const std::vector<int32_t>& anchor_positions,
+                  const std::vector<int>& tap_layers,
+                  const std::string& tap_mode,
+                  std::string& out_bin,
+                  std::string& err_out) -> bool {
+                auto res = raw->extract_hidden_taps_bf16(token_ids, anchor_positions, tap_layers, tap_mode);
+                if (!res.error.empty()) {
+                    err_out = res.error;
+                    return false;
+                }
+                if (res.n_anchors <= 0 || res.n_taps <= 0 || res.hidden_size <= 0) {
+                    err_out = "Invalid tap extraction dimensions";
+                    return false;
+                }
+                const uint32_t hdr[4] = {
+                    0x31504154u, // "TAP1"
+                    static_cast<uint32_t>(res.n_anchors),
+                    static_cast<uint32_t>(res.n_taps),
+                    static_cast<uint32_t>(res.hidden_size),
+                };
+                const size_t taps_bytes = res.anchor_taps_bf16.size() * sizeof(uint16_t);
+                const size_t hid_bytes  = res.anchor_hidden_bf16.size() * sizeof(uint16_t);
+                if (taps_bytes + hid_bytes > 512ULL * 1024ULL * 1024ULL) {
+                    err_out = "Tap extraction payload exceeds 512 MiB cap";
+                    return false;
+                }
+                out_bin.resize(sizeof(hdr) + taps_bytes + hid_bytes);
+                std::memcpy(out_bin.data(), hdr, sizeof(hdr));
+                if (taps_bytes > 0) {
+                    std::memcpy(out_bin.data() + sizeof(hdr), res.anchor_taps_bf16.data(), taps_bytes);
+                }
+                if (hid_bytes > 0) {
+                    std::memcpy(out_bin.data() + sizeof(hdr) + taps_bytes, res.anchor_hidden_bf16.data(), hid_bytes);
+                }
+                return true;
+            });
         srv_->set_response_format_supported(raw->batch_capabilities().supports_response_format);
     }
 
@@ -2158,6 +2221,7 @@ private:
         next_cfg.max_queue_depth = base_cfg.max_queue_depth;
         next_cfg.queue_timeout_s = base_cfg.queue_timeout_s;
         next_cfg.demote_hysteresis_ms = base_cfg.demote_hysteresis_ms;
+        next_cfg.enable_tap_extract = base_cfg.enable_tap_extract;
         next_cfg.ple_low_ram = base_cfg.ple_low_ram;
         next_cfg.ple_low_ram_explicit = base_cfg.ple_low_ram_explicit;
         next_cfg.ple_cache_mb = base_cfg.ple_cache_mb;

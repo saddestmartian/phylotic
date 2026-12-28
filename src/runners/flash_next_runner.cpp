@@ -9590,6 +9590,169 @@ public:
             : 0ULL;
     }
 
+    bool extract_embed_rows_bf16(
+        const std::vector<int32_t>& token_ids,
+        int& hidden_size_out,
+        std::vector<uint16_t>& out_bf16,
+        std::string& err_out) override
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V_) {
+                err_out = "FlashNextRunner: token_id out of vocab range in embed-rows";
+                return false;
+            }
+        }
+        hidden_size_out = H_;
+        out_bf16.resize(token_ids.size() * static_cast<size_t>(H_));
+        const int n_total = static_cast<int>(token_ids.size());
+        const int chunk_cap = (std::max)(1, prefill_chunk_);
+        for (int off = 0; off < n_total; off += chunk_cap) {
+            const int len = (std::min)(chunk_cap, n_total - off);
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, token_ids.data() + off,
+                                    static_cast<size_t>(len) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(fn_launch::embed_exl3_k4_bf16(
+                d_tok_in_, embed_trellis_, embed_signs_, d_x_hc4_, len, V_, H_, /*expand_hc4=*/false, st_main_));
+            OPTC_CK(cudaMemcpyAsync(
+                out_bf16.data() + static_cast<size_t>(off) * static_cast<size_t>(H_),
+                d_x_hc4_,
+                static_cast<size_t>(len) * static_cast<size_t>(H_) * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost, st_main_));
+            OPTC_CK(cudaStreamSynchronize(st_main_));
+        }
+        return true;
+    }
+
+    TapExtractResult extract_hidden_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_override,
+        const std::string& tap_mode_override) override
+    {
+        TapExtractResult res;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!drafter_enabled_ || d_tap_buf_ == nullptr || dflash_cfg_.target_layer_ids.empty()) {
+            res.error = "FlashNextRunner: d_tap_buf_ requires --drafter + --enable-tap-extract";
+            return res;
+        }
+        if (!tap_layers_override.empty() && tap_layers_override != dflash_cfg_.target_layer_ids) {
+            res.error = "FlashNextRunner: tap_layers_override does not match configured drafter target_layer_ids";
+            return res;
+        }
+        if (!tap_mode_override.empty() && tap_mode_override != "hc_mean") {
+            res.error = "FlashNextRunner: only tap_mode='hc_mean' is supported";
+            return res;
+        }
+        const int T = static_cast<int>(token_ids.size());
+        const int n_taps = static_cast<int>(dflash_cfg_.target_layer_ids.size());
+        if (T <= 0 || T > max_ctx_) {
+            res.error = "FlashNextRunner: token_ids length out of [1, max_ctx]";
+            return res;
+        }
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V_) { res.error = "FlashNextRunner: token_id out of vocab range"; return res; }
+        }
+        for (int32_t ap : anchor_positions) {
+            if (ap < 0 || ap >= T) { res.error = "FlashNextRunner: anchor_position out of [0, T-1]"; return res; }
+        }
+
+        const int n_anchors = static_cast<int>(anchor_positions.size());
+        res.n_anchors = n_anchors;
+        res.n_taps = n_taps;
+        res.hidden_size = H_;
+        res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_));
+        res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H_));
+
+        struct FnTapGuard {
+            FlashNextRunner* self;
+            ~FnTapGuard() {
+                if (self) {
+                    cudaStreamSynchronize(self->st_main_);
+                    self->invalidate_solo_live_state_locked();
+                    self->reset_live_state_locked();
+                }
+            }
+        } guard{this};
+
+        invalidate_solo_live_state_locked();
+        reset_live_state_locked();
+        ensure_vmm_kv_committed_for_len_locked(T);
+        const int eff_chunk = (std::max)(1, prefill_chunk_);
+        std::vector<int32_t> pos_buf(static_cast<size_t>(eff_chunk));
+        std::vector<uint16_t> hc4_row(4ULL * static_cast<size_t>(H_));
+
+        auto bf16_to_f32 = [](uint16_t u) noexcept -> float {
+            uint32_t bits = static_cast<uint32_t>(u) << 16;
+            float f = 0.0f;
+            std::memcpy(&f, &bits, sizeof(float));
+            return f;
+        };
+        auto f32_to_bf16 = [](float f) noexcept -> uint16_t {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(float));
+            if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+            const uint32_t lsb = (bits >> 16) & 1u;
+            return static_cast<uint16_t>((bits + 0x7FFFu + lsb) >> 16);
+        };
+
+        for (int off = 0; off < T; off += eff_chunk) {
+            const int len = (std::min)(eff_chunk, T - off);
+            for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = cur_pos_ + i;
+
+            prefetch_ple_host_tokens(token_ids.data() + off, len, ple_hist_, st_main_);
+            for (int i = 0; i < len; ++i) advance_ple_hist(ple_hist_, token_ids[static_cast<size_t>(off + i)]);
+
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, token_ids.data() + off,
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            forward_target(len, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
+                           /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/cur_pos_ + len,
+                           /*compute_logits=*/false, /*is_tree_verify=*/false, /*wait_mapped_ple=*/false);
+            cur_pos_ += len;
+
+            std::vector<int> chunk_anchors;
+            for (int ai = 0; ai < n_anchors; ++ai) {
+                const int ap = anchor_positions[static_cast<size_t>(ai)];
+                if (ap >= off && ap < off + len) chunk_anchors.push_back(ai);
+            }
+            if (!chunk_anchors.empty()) {
+                std::vector<uint16_t> hc4_chunk(chunk_anchors.size() * 4ULL * static_cast<size_t>(H_));
+                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                    const int ai = chunk_anchors[ci];
+                    const int r = anchor_positions[static_cast<size_t>(ai)] - off;
+                    OPTC_CK(cudaMemcpyAsync(
+                        res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                        d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                        static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, st_main_));
+                    OPTC_CK(cudaMemcpyAsync(
+                        hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_),
+                        d_x_hc4_ + static_cast<size_t>(r) * 4ULL * static_cast<size_t>(H_),
+                        4ULL * static_cast<size_t>(H_) * sizeof(uint16_t),
+                        cudaMemcpyDeviceToHost, st_main_));
+                }
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                for (size_t ci = 0; ci < chunk_anchors.size(); ++ci) {
+                    const int ai = chunk_anchors[ci];
+                    const uint16_t* hc4_row_ptr = hc4_chunk.data() + ci * 4ULL * static_cast<size_t>(H_);
+                    uint16_t* dst_h = res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_);
+                    for (int h = 0; h < H_; ++h) {
+                        const float m = 0.25f * (
+                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[2ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)]) +
+                            bf16_to_f32(hc4_row_ptr[3ULL * static_cast<size_t>(H_) + static_cast<size_t>(h)])
+                        );
+                        dst_h[h] = f32_to_bf16(m);
+                    }
+                }
+            }
+        }
+        return res;
+    }
+
 private:
     // =========================================================================
     // Section 4k: Phase 4b Continuous Batching Helpers, 2-Segment Decode Graphs & CoW Cache

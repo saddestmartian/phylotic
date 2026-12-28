@@ -9642,6 +9642,169 @@ public:
             : 0ULL;
     }
 
+    bool extract_embed_rows_bf16(
+        const std::vector<int32_t>& token_ids,
+        int& hidden_size_out,
+        std::vector<uint16_t>& out_bf16,
+        std::string& err_out) override
+    {
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (!engine || engine->embed_tokens == nullptr) {
+            err_out = "Qwen4Runner: embed_tokens not resident on GPU (disable --vocab-block for tap extraction)";
+            return false;
+        }
+        const int H = engine->rt.shape.hidden_size;
+        const int V = engine->rt.shape.vocab_size;
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V) {
+                err_out = "Qwen4Runner: token_id out of range in embed-rows";
+                return false;
+            }
+        }
+        hidden_size_out = H;
+        out_bf16.resize(token_ids.size() * static_cast<size_t>(H));
+        for (size_t i = 0; i < token_ids.size(); ++i) {
+            const int32_t tid = token_ids[i];
+            OPTC_CK(cudaMemcpyAsync(
+                out_bf16.data() + i * static_cast<size_t>(H),
+                engine->embed_tokens + static_cast<size_t>(tid) * static_cast<size_t>(H),
+                static_cast<size_t>(H) * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost, engine->st_main));
+        }
+        OPTC_CK(cudaStreamSynchronize(engine->st_main));
+        return true;
+    }
+
+    TapExtractResult extract_hidden_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_override,
+        const std::string& tap_mode_override) override
+    {
+        TapExtractResult res;
+        std::lock_guard<std::mutex> lk(eng_mu);
+        if (!engine) {
+            res.error = "Qwen4Runner: engine not initialized";
+            return res;
+        }
+        const int T = static_cast<int>(token_ids.size());
+        const int H = engine->rt.shape.hidden_size;
+        const int V = engine->rt.shape.vocab_size;
+        const int L = engine->rt.shape.n_layers;
+        if (T <= 0 || T > engine->max_seq_cap) {
+            res.error = "Qwen4Runner: token_ids length out of range [1, max_ctx]";
+            return res;
+        }
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V) { res.error = "Qwen4Runner: token_id out of vocab range"; return res; }
+        }
+        for (int32_t ap : anchor_positions) {
+            if (ap < 0 || ap >= T) { res.error = "Qwen4Runner: anchor_position out of [0, T-1]"; return res; }
+        }
+
+        std::array<int, 5> eff_layers = {19, 24, 29, 34, 39};
+        if (!tap_layers_override.empty()) {
+            if (tap_layers_override.size() != 5) {
+                res.error = "Qwen4Runner: tap_layers_override must contain exactly 5 layer indices";
+                return res;
+            }
+            for (int i = 0; i < 5; ++i) {
+                if (tap_layers_override[static_cast<size_t>(i)] < 0 || tap_layers_override[static_cast<size_t>(i)] >= L) {
+                    res.error = "Qwen4Runner: tap_layers_override index out of [0, n_layers-1]";
+                    return res;
+                }
+                eff_layers[static_cast<size_t>(i)] = tap_layers_override[static_cast<size_t>(i)];
+            }
+        }
+        if (!tap_mode_override.empty() && tap_mode_override != "attn_gr") {
+            res.error = "Qwen4Runner: only tap_mode='attn_gr' supports full multi-row prefill tap capture";
+            return res;
+        }
+
+        const int chunk_cap = (std::min)(512, (std::max)(1, engine->max_batch_cap));
+        if (engine->dTapBuf == nullptr || engine->tap_buf_cap < chunk_cap) {
+            engine->enable_drafter_taps(chunk_cap);
+        }
+        const auto saved_layers = engine->tap_layers;
+        const bool saved_all    = engine->tap_capture_all_prefill;
+        const int  saved_tail   = engine->tap_capture_tail_n;
+        const bool changed_cfg  = (saved_layers != eff_layers);
+        struct TapGuard {
+            q4::EngineProxy* eng;
+            std::array<int, 5> layers;
+            bool all_pf;
+            int tail_n;
+            bool restore_cfg;
+            ~TapGuard() {
+                if (eng) {
+                    cudaStreamSynchronize(eng->st_main);
+                    eng->reset_state();
+                    eng->tap_capture_all_prefill = all_pf;
+                    eng->tap_capture_tail_n = tail_n;
+                    if (restore_cfg) {
+                        eng->set_tap_config(layers, /*attn_gr=*/true);
+                    }
+                }
+            }
+        } guard{engine.get(), saved_layers, saved_all, saved_tail, changed_cfg};
+
+        if (changed_cfg) {
+            engine->set_tap_config(eff_layers, /*attn_gr=*/true);
+        }
+        engine->tap_capture_all_prefill = true;
+        engine->tap_capture_tail_n = 0;
+        engine->reset_state();
+        engine->reset_token_counts();
+
+        const int n_anchors = static_cast<int>(anchor_positions.size());
+        res.n_anchors = n_anchors;
+        res.n_taps = 5;
+        res.hidden_size = H;
+        res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * 5ULL * static_cast<size_t>(H));
+        res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H));
+
+        const int eff_chunk = (std::min)(chunk_cap, (std::max)(1, engine->tap_buf_cap));
+        for (int off = 0; off < T; off += eff_chunk) {
+            const int len = (std::min)(eff_chunk, T - off);
+            std::vector<int32_t> chunk_ids(token_ids.begin() + off, token_ids.begin() + off + len);
+            (void)engine->prefill_tokens(chunk_ids, /*skip_head=*/true);
+            const int tap_T = engine->last_tap_T;
+            std::vector<int> chunk_anchors;
+            for (int ai = 0; ai < n_anchors; ++ai) {
+                const int ap = anchor_positions[static_cast<size_t>(ai)];
+                if (ap < off || ap >= off + len) continue;
+                if ((ap - off) >= tap_T) {
+                    res.error = "Qwen4Runner: dTapBuf last_tap_T smaller than chunk anchor row";
+                    return res;
+                }
+                chunk_anchors.push_back(ai);
+            }
+            if (!chunk_anchors.empty()) {
+                for (int ai : chunk_anchors) {
+                    const int r = anchor_positions[static_cast<size_t>(ai)] - off;
+                    for (int tp = 0; tp < 5; ++tp) {
+                        const __nv_bfloat16* src = engine->dTapBuf +
+                            (static_cast<size_t>(tp) * static_cast<size_t>(tap_T) + static_cast<size_t>(r)) * static_cast<size_t>(H);
+                        uint16_t* dst = res.anchor_taps_bf16.data() +
+                            (static_cast<size_t>(ai) * 5ULL + static_cast<size_t>(tp)) * static_cast<size_t>(H);
+                        OPTC_CK(cudaMemcpyAsync(dst, src, static_cast<size_t>(H) * sizeof(uint16_t),
+                                                cudaMemcpyDeviceToHost, engine->st_main));
+                    }
+                }
+                OPTC_CK(cudaStreamSynchronize(engine->st_main));
+                for (int ai : chunk_anchors) {
+                    const uint16_t* last_tap = res.anchor_taps_bf16.data() +
+                        (static_cast<size_t>(ai) * 5ULL + 4ULL) * static_cast<size_t>(H);
+                    std::memcpy(
+                        res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H),
+                        last_tap,
+                        static_cast<size_t>(H) * sizeof(uint16_t));
+                }
+            }
+        }
+        return res;
+    }
+
 private:
     int32_t batch_ple_eos_id() const noexcept {
         if (engine && engine->host_ple && engine->host_ple->is_loaded()) {

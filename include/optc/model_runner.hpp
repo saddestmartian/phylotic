@@ -318,6 +318,7 @@ struct ServerConfig {
     int         max_queue_depth       = 128;   // Max waiting queue before HTTP 429 (--max-queue)
     int         queue_timeout_s       = 300;   // Queue wait timeout -> HTTP 503 (--queue-timeout)
     int         demote_hysteresis_ms  = 50;    // Continuous solo+empty-queue window before BATCH -> SOLO
+    bool        enable_tap_extract    = false; // Opt-in `--enable-tap-extract` for /v1/internal/{embed-rows,extract-taps}
     bool        check_request_only    = false; // Dry-run admission check & exit (--check-request)
     int         check_request_prompt  = 0;     // Prompt tokens for --check-request
     int         check_request_max_gen = 0;     // Max gen tokens for --check-request
@@ -841,6 +842,40 @@ public:
     // Minimum physical VMM bytes currently pinned by active (non-evictable) KV pages.
     // Prevents new dynamic slab commits from colliding with pinned high-index KV pages.
     virtual size_t batch_pinned_kv_bytes() const noexcept { return 0; }
+
+    // Opt-in Stage-1 `[5 x H]` hidden-state tap & target `embed_tokens` extraction
+    // (exposed ONLY when `--enable-tap-extract` is set on the server CLI).
+    struct TapExtractResult {
+        int                   n_anchors   = 0;
+        int                   n_taps      = 0;
+        int                   hidden_size = 0;
+        std::vector<uint16_t> anchor_taps_bf16;   // [n_anchors, n_taps, H]
+        std::vector<uint16_t> anchor_hidden_bf16; // [n_anchors, H]
+        std::string           error;
+    };
+
+    virtual bool extract_embed_rows_bf16(
+        const std::vector<int32_t>& token_ids,
+        int& hidden_size_out,
+        std::vector<uint16_t>& out_bf16,
+        std::string& err_out)
+    {
+        (void)token_ids; hidden_size_out = 0; out_bf16.clear();
+        err_out = "embed_tokens extraction not implemented for active runner";
+        return false;
+    }
+
+    virtual TapExtractResult extract_hidden_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_override = {},
+        const std::string& tap_mode_override = "")
+    {
+        (void)token_ids; (void)anchor_positions; (void)tap_layers_override; (void)tap_mode_override;
+        TapExtractResult r;
+        r.error = "hidden-state tap extraction not implemented for active runner";
+        return r;
+    }
 };
 
 // Numerically stable FP32 top-K log-softmax extractor over a single [vocab_size] logits vector.

@@ -11044,6 +11044,154 @@ public:
             : 0ULL;
     }
 
+    bool extract_embed_rows_bf16(
+        const std::vector<int32_t>& token_ids,
+        int& hidden_size_out,
+        std::vector<uint16_t>& out_bf16,
+        std::string& err_out) override
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (d_embed_w_ == nullptr) {
+            err_out = "NemoChonkRunner: d_embed_w_ not resident on GPU (disable --vocab-block for tap extraction)";
+            return false;
+        }
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V_) {
+                err_out = "NemoChonkRunner: token_id out of vocab range in embed-rows";
+                return false;
+            }
+        }
+        hidden_size_out = H_;
+        out_bf16.resize(token_ids.size() * static_cast<size_t>(H_));
+        for (size_t i = 0; i < token_ids.size(); ++i) {
+            const int32_t tid = token_ids[i];
+            OPTC_CK(cudaMemcpyAsync(
+                out_bf16.data() + i * static_cast<size_t>(H_),
+                d_embed_w_ + static_cast<size_t>(tid) * static_cast<size_t>(H_),
+                static_cast<size_t>(H_) * sizeof(uint16_t),
+                cudaMemcpyDeviceToHost, st_main_));
+        }
+        OPTC_CK(cudaStreamSynchronize(st_main_));
+        return true;
+    }
+
+    TapExtractResult extract_hidden_taps_bf16(
+        const std::vector<int32_t>& token_ids,
+        const std::vector<int32_t>& anchor_positions,
+        const std::vector<int>& tap_layers_override,
+        const std::string& tap_mode_override) override
+    {
+        TapExtractResult res;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!drafter_enabled_ || d_tap_buf_ == nullptr || dflash_cfg_.target_layer_ids.empty()) {
+            res.error = "NemoChonkRunner: d_tap_buf_ requires --drafter + --enable-tap-extract";
+            return res;
+        }
+        if (!tap_mode_override.empty()) {
+            const NemoTapMode cur_mode = optc_nemo_tap_mode();
+            const bool mode_ok =
+                ((tap_mode_override == "block_readout" || tap_mode_override == "readout") && cur_mode == NemoTapMode::READOUT) ||
+                (tap_mode_override == "mean" && cur_mode == NemoTapMode::MEAN) ||
+                (tap_mode_override == "next_reader" && cur_mode == NemoTapMode::NEXT_READER);
+            if (!mode_ok) {
+                res.error = "NemoChonkRunner: tap_mode_override='" + tap_mode_override +
+                            "' mismatches active OPTC_NEMOCHONK_TAP_MODE (set OPTC_NEMOCHONK_TAP_MODE=readout for block_readout)";
+                return res;
+            }
+        }
+        if (!tap_layers_override.empty() && tap_layers_override != dflash_cfg_.target_layer_ids) {
+            res.error = "NemoChonkRunner: tap_layers_override does not match configured drafter target_layer_ids";
+            return res;
+        }
+        if (dflash_cfg_.target_layer_ids.back() != (n_layers_ - 1)) {
+            res.error = "NemoChonkRunner: final tap layer must be n_layers-1 to provide exact h_last readout";
+            return res;
+        }
+        const int T = static_cast<int>(token_ids.size());
+        const int n_taps = static_cast<int>(dflash_cfg_.target_layer_ids.size());
+        if (T <= 0 || T > max_ctx_) {
+            res.error = "NemoChonkRunner: token_ids length out of [1, max_ctx]";
+            return res;
+        }
+        for (int32_t tid : token_ids) {
+            if (tid < 0 || tid >= V_) { res.error = "NemoChonkRunner: token_id out of vocab range"; return res; }
+        }
+        for (int32_t ap : anchor_positions) {
+            if (ap < 0 || ap >= T) { res.error = "NemoChonkRunner: anchor_position out of [0, T-1]"; return res; }
+        }
+
+        const int n_anchors = static_cast<int>(anchor_positions.size());
+        res.n_anchors = n_anchors;
+        res.n_taps = n_taps;
+        res.hidden_size = H_;
+        res.anchor_taps_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_));
+        res.anchor_hidden_bf16.resize(static_cast<size_t>(n_anchors) * static_cast<size_t>(H_));
+
+        struct NemoTapGuard {
+            NemoChonkRunner* self;
+            ~NemoTapGuard() {
+                if (self) {
+                    cudaStreamSynchronize(self->st_main_);
+                    self->live_valid_ = false;
+                    self->live_tokens_.clear();
+                    self->live_has_logits_ = false;
+                    self->live_has_next_tok_ = false;
+                    self->reset_live_state_locked();
+                }
+            }
+        } guard{this};
+
+        live_valid_ = false;
+        live_tokens_.clear();
+        live_has_logits_ = false;
+        live_has_next_tok_ = false;
+        reset_live_state_locked();
+        ensure_qsa_kv_committed_locked(T);
+        const int eff_chunk = (std::max)(1, prefill_chunk_);
+        std::vector<int32_t> pos_buf(static_cast<size_t>(eff_chunk));
+
+        for (int off = 0; off < T; off += eff_chunk) {
+            const int len = (std::min)(eff_chunk, T - off);
+            for (int i = 0; i < len; ++i) pos_buf[static_cast<size_t>(i)] = cur_pos_ + i;
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, token_ids.data() + off,
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, pos_buf.data(),
+                                    static_cast<size_t>(len) * sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
+            forward_target(len, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
+                           /*capture_taps=*/true, st_main_, /*prefill_kv_len=*/cur_pos_ + len,
+                           /*compute_logits=*/false);
+            cur_pos_ += len;
+
+            bool any_in_chunk = false;
+            for (int ai = 0; ai < n_anchors; ++ai) {
+                const int ap = anchor_positions[static_cast<size_t>(ai)];
+                if (ap < off || ap >= off + len) continue;
+                any_in_chunk = true;
+                const int r = ap - off;
+                OPTC_CK(cudaMemcpyAsync(
+                    res.anchor_taps_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                    d_tap_buf_ + static_cast<size_t>(r) * static_cast<size_t>(n_taps) * static_cast<size_t>(H_),
+                    static_cast<size_t>(n_taps) * static_cast<size_t>(H_) * sizeof(uint16_t),
+                    cudaMemcpyDeviceToHost, st_main_));
+            }
+            if (any_in_chunk) {
+                OPTC_CK(cudaStreamSynchronize(st_main_));
+                for (int ai = 0; ai < n_anchors; ++ai) {
+                    const int ap = anchor_positions[static_cast<size_t>(ai)];
+                    if (ap < off || ap >= off + len) continue;
+                    // Slot n_taps - 1 (layer 39 = final layer) is the exact pre-final_norm readout h_last!
+                    const uint16_t* last_tap = res.anchor_taps_bf16.data() +
+                        (static_cast<size_t>(ai) * static_cast<size_t>(n_taps) + static_cast<size_t>(n_taps - 1)) * static_cast<size_t>(H_);
+                    std::memcpy(
+                        res.anchor_hidden_bf16.data() + static_cast<size_t>(ai) * static_cast<size_t>(H_),
+                        last_tap,
+                        static_cast<size_t>(H_) * sizeof(uint16_t));
+                }
+            }
+        }
+        return res;
+    }
+
 private:
     // ========================================================================
     // Phase 4a Continuous Batching Helpers, Forward Pass, 11-Bucket CUDA Graphs

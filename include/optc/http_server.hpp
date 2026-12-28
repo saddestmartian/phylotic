@@ -78,6 +78,10 @@ struct TokenLogprobStep {
 
 using LogprobCallback = std::function<void(const TokenLogprobStep&)>;
 using TokenizeFn      = std::function<std::vector<int32_t>(const std::string&)>;
+using EmbedExtractFn  = std::function<bool(const std::vector<int32_t>&, std::string& out_bin, std::string& err_out)>;
+using TapExtractFn    = std::function<bool(const std::vector<int32_t>&, const std::vector<int32_t>&,
+                                           const std::vector<int>&, const std::string&,
+                                           std::string& out_bin, std::string& err_out)>;
 
 struct GenerateRequest {
     std::vector<ChatMessage> messages;
@@ -790,6 +794,13 @@ public:
         tokenize_cb_ = std::move(cb);
     }
 
+    void set_tap_extract_cbs(bool enabled, EmbedExtractFn embed_cb, TapExtractFn tap_cb) {
+        std::lock_guard<std::mutex> lk(meta_mu_);
+        tap_extract_enabled_ = enabled;
+        embed_extract_cb_ = std::move(embed_cb);
+        tap_extract_cb_ = std::move(tap_cb);
+    }
+
     ~OptcHttpServer() {
         stop();
     }
@@ -955,6 +966,9 @@ public:
         std::lock_guard<std::mutex> lk(meta_mu_);
         telemetry_extra_cb_ = nullptr;
         tokenize_cb_ = nullptr;
+        tap_extract_enabled_ = false;
+        embed_extract_cb_ = nullptr;
+        tap_extract_cb_ = nullptr;
         health_extra_json_.clear();
         active_meta_.capabilities.supports_vision = false;
         active_meta_.capabilities.vision_arch.clear();
@@ -1806,6 +1820,9 @@ private:
     std::function<std::pair<int, std::string>(const std::string&)> switch_model_cb_;
     std::function<std::string()> switch_status_cb_;
     TokenizeFn tokenize_cb_;
+    bool tap_extract_enabled_ = false;
+    EmbedExtractFn embed_extract_cb_;
+    TapExtractFn tap_extract_cb_;
 
     // Live mid-generation & rolling session telemetry (zero GPU sync overhead)
     std::atomic<bool> response_format_supported_{false};
@@ -2397,7 +2414,8 @@ private:
         constexpr int kSendFlags = 0;
 #endif
         while (sent < data.size()) {
-            int n = send(s, data.data() + sent, static_cast<int>(data.size() - sent), kSendFlags);
+            const int chunk = static_cast<int>((std::min<size_t>)(data.size() - sent, 16ULL * 1024ULL * 1024ULL));
+            int n = send(s, data.data() + sent, chunk, kSendFlags);
             if (n <= 0) return false;
             sent += static_cast<size_t>(n);
         }
@@ -2412,6 +2430,17 @@ private:
             << "Connection: close\r\n\r\n"
             << body;
         send_all(s, oss.str());
+    }
+
+    static void send_binary(optc_sock_t s, int code, const std::string& status, const std::string& body) {
+        std::ostringstream oss;
+        oss << "HTTP/1.1 " << code << " " << status << "\r\n"
+            << "Content-Type: application/octet-stream\r\n"
+            << "Content-Length: " << body.size() << "\r\n"
+            << "Connection: close\r\n\r\n";
+        if (send_all(s, oss.str()) && !body.empty()) {
+            send_all(s, body);
+        }
     }
 
     static void send_json_retry(optc_sock_t s, int code, const std::string& status,
@@ -2683,16 +2712,18 @@ private:
             return;
         }
         if (req_line.rfind("GET /health", 0) == 0) {
-            std::string esc_arch, h_extra, vis_arch;
+            std::string esc_arch, esc_mid, h_extra, vis_arch;
             bool sup_vis = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 esc_arch = escaped_arch_;
+                esc_mid = escaped_model_id_;
                 h_extra = health_extra_json_;
                 sup_vis = active_meta_.capabilities.supports_vision;
                 vis_arch = active_meta_.capabilities.vision_arch;
             }
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"model_id\":\"" + esc_mid +
+                                  "\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
             if (h_extra.find("\"supports_vision\"") == std::string::npos) {
                 payload += ",\"supports_vision\":";
                 payload += (sup_vis ? "true" : "false");
@@ -2714,16 +2745,18 @@ private:
                 std::lock_guard<std::mutex> lk(status_mu_);
                 lt = last_timings_json_;
             }
-            std::string esc_arch, h_extra, vis_arch;
+            std::string esc_arch, esc_mid, h_extra, vis_arch;
             bool sup_vis = false;
             {
                 std::lock_guard<std::mutex> mlk(meta_mu_);
                 esc_arch = escaped_arch_;
+                esc_mid = escaped_model_id_;
                 h_extra = health_extra_json_;
                 sup_vis = active_meta_.capabilities.supports_vision;
                 vis_arch = active_meta_.capabilities.vision_arch;
             }
-            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
+            std::string payload = "{\"status\":\"ok\",\"engine\":\"phylotic\",\"model_id\":\"" + esc_mid +
+                                  "\",\"arch\":\"" + esc_arch + "\",\"sm\":\"sm_120a\"";
             if (h_extra.find("\"supports_vision\"") == std::string::npos) {
                 payload += ",\"supports_vision\":";
                 payload += (sup_vis ? "true" : "false");
@@ -2754,6 +2787,141 @@ private:
                 ",\"vision_arch\":\"" + json_escape(caps.vision_arch) +
                 "\",\"capabilities\":" +
                 format_capabilities_json(caps) + "}]}");
+            return;
+        }
+        if (req_line.rfind("POST /v1/internal/embed-rows ", 0) == 0 ||
+            req_line.rfind("POST /v1/internal/embed-rows?", 0) == 0) {
+            auto drain = acquire_drain_guard();
+            if (switching_.load(std::memory_order_acquire)) {
+                send_json_retry(s, 503, "Service Unavailable",
+                                "{\"error\":\"Model switch in progress; retry once ready\"}", 2);
+                return;
+            }
+            bool enabled = false;
+            EmbedExtractFn emb_cb;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                enabled = tap_extract_enabled_;
+                emb_cb = embed_extract_cb_;
+            }
+            if (!enabled || !emb_cb) {
+                send_json(s, 403, "Forbidden",
+                          "{\"error\":\"Tap extraction disabled; restart server with --enable-tap-extract\"}");
+                return;
+            }
+            JsonVal root;
+            if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+                return;
+            }
+            const JsonVal* tids_v = root.get("token_ids");
+            if (!tids_v || tids_v->kind != JsonVal::JArr || tids_v->arr.empty() || tids_v->arr.size() > 32768) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-empty 'token_ids' array (1..32768)\"}");
+                return;
+            }
+            std::vector<int32_t> token_ids;
+            token_ids.reserve(tids_v->arr.size());
+            for (const auto& el : tids_v->arr) {
+                if (el.kind != JsonVal::JNum || !el.has_u64 || el.u64 > static_cast<uint64_t>(INT32_MAX)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-negative 32-bit integer in 'token_ids'\"}");
+                    return;
+                }
+                token_ids.push_back(static_cast<int32_t>(el.u64));
+            }
+            std::string bin_out, err_out;
+            try {
+                if (!emb_cb(token_ids, bin_out, err_out)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(err_out) + "\"}");
+                    return;
+                }
+            } catch (const std::exception& e) {
+                send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+                return;
+            }
+            send_binary(s, 200, "OK", bin_out);
+            return;
+        }
+        if (req_line.rfind("POST /v1/internal/extract-taps ", 0) == 0 ||
+            req_line.rfind("POST /v1/internal/extract-taps?", 0) == 0) {
+            auto drain = acquire_drain_guard();
+            if (switching_.load(std::memory_order_acquire)) {
+                send_json_retry(s, 503, "Service Unavailable",
+                                "{\"error\":\"Model switch in progress; retry once ready\"}", 2);
+                return;
+            }
+            bool enabled = false;
+            TapExtractFn tap_cb;
+            {
+                std::lock_guard<std::mutex> mlk(meta_mu_);
+                enabled = tap_extract_enabled_;
+                tap_cb = tap_extract_cb_;
+            }
+            if (!enabled || !tap_cb) {
+                send_json(s, 403, "Forbidden",
+                          "{\"error\":\"Tap extraction disabled; restart server with --enable-tap-extract\"}");
+                return;
+            }
+            JsonVal root;
+            if (!parse_json_root_public(body, root) || root.kind != JsonVal::JObj) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Invalid JSON request body\"}");
+                return;
+            }
+            const JsonVal* tids_v = root.get("token_ids");
+            const JsonVal* apos_v = root.get("anchor_positions");
+            if (!tids_v || tids_v->kind != JsonVal::JArr || tids_v->arr.empty() || tids_v->arr.size() > 131072) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-empty 'token_ids' array (1..131072)\"}");
+                return;
+            }
+            if (!apos_v || apos_v->kind != JsonVal::JArr || apos_v->arr.empty() || apos_v->arr.size() > 16384) {
+                send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-empty 'anchor_positions' array (1..16384)\"}");
+                return;
+            }
+            std::vector<int32_t> token_ids, anchor_positions;
+            token_ids.reserve(tids_v->arr.size());
+            anchor_positions.reserve(apos_v->arr.size());
+            for (const auto& el : tids_v->arr) {
+                if (el.kind != JsonVal::JNum || !el.has_u64 || el.u64 > static_cast<uint64_t>(INT32_MAX)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-negative 32-bit integer in 'token_ids'\"}");
+                    return;
+                }
+                token_ids.push_back(static_cast<int32_t>(el.u64));
+            }
+            for (const auto& el : apos_v->arr) {
+                if (el.kind != JsonVal::JNum || !el.has_u64 || el.u64 > static_cast<uint64_t>(INT32_MAX)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-negative 32-bit integer in 'anchor_positions'\"}");
+                    return;
+                }
+                anchor_positions.push_back(static_cast<int32_t>(el.u64));
+            }
+            std::vector<int> tap_layers;
+            if (const JsonVal* tl_v = root.get("tap_layers")) {
+                if (tl_v->kind != JsonVal::JArr || tl_v->arr.size() > 16) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"Invalid 'tap_layers' array\"}");
+                    return;
+                }
+                for (const auto& el : tl_v->arr) {
+                    if (el.kind != JsonVal::JNum || !el.has_u64 || el.u64 > static_cast<uint64_t>(INT32_MAX)) {
+                        send_json(s, 400, "Bad Request", "{\"error\":\"Expected non-negative integer in 'tap_layers'\"}");
+                        return;
+                    }
+                    tap_layers.push_back(static_cast<int>(el.u64));
+                }
+            }
+            std::string tap_mode;
+            if (const JsonVal* tm_v = root.get("tap_mode"); tm_v && tm_v->kind == JsonVal::JStr) {
+                tap_mode = tm_v->str;
+            }
+            std::string bin_out, err_out;
+            try {
+                if (!tap_cb(token_ids, anchor_positions, tap_layers, tap_mode, bin_out, err_out)) {
+                    send_json(s, 400, "Bad Request", "{\"error\":\"" + json_escape(err_out) + "\"}");
+                    return;
+                }
+            } catch (const std::exception& e) {
+                send_json(s, 500, "Internal Server Error", "{\"error\":\"" + json_escape(e.what()) + "\"}");
+                return;
+            }
+            send_binary(s, 200, "OK", bin_out);
             return;
         }
         if (req_line.rfind("POST /v1/tokenize ", 0) == 0 ||

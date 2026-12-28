@@ -351,6 +351,7 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             "NumpyDrafterModel",
             "VocabTable",
             "FrozenTeacherTapExtractor",
+            "PhyloticHttpTapExtractor",
         ):
             self.assertIn(expected_cls, class_names)
         for expected_fn in (
@@ -776,12 +777,20 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             self.assertEqual(info_b1["meta"]["teacher_model_id"], "mock/phylotic-teacher-5xh")
 
             # Verify `drafter.tap_fuse.weight` actively moved away from init & `embed_tokens` stayed bit-exact frozen!
-            init_probe = tr.NumpyDrafterModel("eagle3_b1", cfg_b1, tr.VocabTable.from_dict(s1["manifest"]["vocab"]).total_vocab_size, seed=55)
-            ckpt_npz = tr.np.load(Path(res_b1["checkpoint_path"]).with_suffix(".npz"), allow_pickle=False)
-            self.assertNotIn("p::embed_tokens", ckpt_npz, "Frozen teacher embed_tokens must be excluded from trainable params")
-            tap_fuse_diff = float(tr.np.max(tr.np.abs(ckpt_npz["p::drafter.tap_fuse.weight"] - init_probe.weights["drafter.tap_fuse.weight"])))
-            self.assertGreater(tap_fuse_diff, 1e-4, "drafter.tap_fuse.weight must receive real [5 x H] tap gradients")
-            ckpt_npz.close()
+            if res_b1["backend"].startswith("torch:"):
+                ck_pt = tr.torch.load(Path(res_b1["checkpoint_path"]), map_location="cpu", weights_only=True)
+                with tr.np.load(tap_dir / "embed_tokens_bf16.npz", allow_pickle=False) as emb_npz:
+                    exp_emb = tr.bf16_u16_to_f32(emb_npz["embed_tokens_bf16"])
+                got_emb = ck_pt["model"]["embed_tokens.weight"].detach().float().cpu().numpy()[: exp_emb.shape[0]]
+                self.assertTrue(tr.np.allclose(got_emb, exp_emb, atol=0.0, rtol=0.0), "Frozen teacher embed_tokens must stay bit-exact")
+                self.assertGreater(float(ck_pt["model"]["tap_fuse.weight"].abs().max()), 1e-4)
+            else:
+                init_probe = tr.NumpyDrafterModel("eagle3_b1", cfg_b1, tr.VocabTable.from_dict(s1["manifest"]["vocab"]).total_vocab_size, seed=55)
+                ckpt_npz = tr.np.load(Path(res_b1["checkpoint_path"]).with_suffix(".npz"), allow_pickle=False)
+                self.assertNotIn("p::embed_tokens", ckpt_npz, "Frozen teacher embed_tokens must be excluded from trainable params")
+                tap_fuse_diff = float(tr.np.max(tr.np.abs(ckpt_npz["p::drafter.tap_fuse.weight"] - init_probe.weights["drafter.tap_fuse.weight"])))
+                self.assertGreater(tap_fuse_diff, 1e-4, "drafter.tap_fuse.weight must receive real [5 x H] tap gradients")
+                ckpt_npz.close()
 
             # 3) Stage 2B: Train `hydra_b4` (k=4 matching k_draft=4 in tap_dir) from real pre-final_norm `h_last` taps + frozen embeddings
             cfg_b4 = {
@@ -954,6 +963,216 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 tr.attach_tap_cache_to_windows([fake_win], tap_map)
+
+    def test_13_phylotic_http_tap_extractor_loopback(self) -> None:
+        """Pure-CPU loopback HTTP test verifying `PhyloticHttpTapExtractor` (`EMB1` / `TAP1` / `/v1/tokenize`)
+        feeds Stage-1 extraction and Stage-2 training end-to-end with zero HF transformers dependency."""
+        import http.server
+        import struct
+        import threading
+
+        H = 64
+        N_TAPS = 5
+        rng = tr.np.random.default_rng(909)
+        fake_embed = tr.f32_to_bf16_u16(rng.normal(0.0, 0.2, size=(256, H)).astype(tr.np.float32))
+        embed_f32 = tr.bf16_u16_to_f32(fake_embed)
+
+        class _MockPhyloticHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                del format, args
+
+            def do_GET(self) -> None:
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok", "model": "mock-qwen4-jane"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                n = int(self.headers.get("Content-Length", "0"))
+                req = json.loads(self.rfile.read(n).decode("utf-8"))
+                if self.path == "/v1/tokenize":
+                    # Deterministic mini-tokenizer returning 3 prefix IDs
+                    body = json.dumps({"tokens": [1, 2, 3], "count": 3}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v1/internal/embed-rows":
+                    tids = [int(x) for x in req["token_ids"]]
+                    rows = fake_embed[[t % 256 for t in tids]]
+                    hdr = struct.pack("<4I", 0x31424D45, len(tids), H, 0)
+                    body = hdr + rows.tobytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/v1/internal/extract-taps":
+                    tids = [int(x) for x in req["token_ids"]]
+                    apos = [int(x) for x in req["anchor_positions"]]
+                    seq = embed_f32[[t % 256 for t in tids]]
+                    taps = tr.np.zeros((len(apos), N_TAPS, H), dtype=tr.np.float32)
+                    hid = tr.np.zeros((len(apos), H), dtype=tr.np.float32)
+                    for i, p in enumerate(apos):
+                        base = seq[max(0, p - 2): p + 1].mean(axis=0)
+                        for tp in range(N_TAPS):
+                            taps[i, tp] = base * (1.0 + 0.1 * tp)
+                        hid[i] = taps[i, -1]
+                    hdr = struct.pack("<4I", 0x31504154, len(apos), N_TAPS, H)
+                    body = hdr + tr.f32_to_bf16_u16(taps).tobytes() + tr.f32_to_bf16_u16(hid).tobytes()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockPhyloticHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                trace_file = tr.generate_synthetic_traces_jsonl(td_path / "loop.jsonl", n_per_domain=2, n_steps=20)
+                # Build matching HF tokenizer.json for the synthetic trace tokens
+                hf_vocab: dict[str, int] = {}
+                nxt = 10
+                for rec in tr.load_trace_records([trace_file]):
+                    for st in rec["steps"]:
+                        for tok in [st["token"], *(st.get("top_tokens") or [])]:
+                            if tok not in hf_vocab and nxt < 200:
+                                hf_vocab[tok] = nxt
+                                nxt += 1
+                for i in range(nxt, 250):
+                    hf_vocab[f"pad_{i}"] = i
+                tok_json = td_path / "tokenizer.json"
+                tok_json.write_text(json.dumps({"model": {"vocab": hf_vocab}, "added_tokens": []}), encoding="utf-8")
+
+                cfg_b4 = {
+                    "target_family": "nano",
+                    "hidden_size": H,
+                    "rank": 16,
+                    "n_heads": 4,
+                    "n_taps": N_TAPS,
+                    "tap_layers": [0, 10, 19, 29, 39],
+                    "tap_mode": "block_readout",
+                    "draft_vocab_size": 48,
+                    "rms_norm_eps": 1e-6,
+                }
+                tap_dir = td_path / "phylotic_taps"
+                s1 = tr.train_drafter(
+                    arch="hydra_b4",
+                    cfg=cfg_b4,
+                    trace_inputs=[trace_file],
+                    out_jane=td_path / "unused.jane",
+                    work_dir=td_path / "work_s1",
+                    tokenizer_path=tok_json,
+                    phylotic_url=f"http://127.0.0.1:{port}",
+                    tap_cache=tap_dir,
+                    extract_taps_only=True,
+                    device_arg="cpu",
+                )
+                self.assertEqual(s1["manifest"]["teacher_model_id"], "phylotic:mock-qwen4-jane")
+                self.assertEqual(s1["manifest"]["anchor_offset"], -2)
+
+                out_jane = td_path / "nano_phylotic_taps.jane"
+                res = tr.train_drafter(
+                    arch="hydra_b4",
+                    cfg=cfg_b4,
+                    trace_inputs=[trace_file],
+                    out_jane=out_jane,
+                    work_dir=td_path / "work_s2",
+                    tap_cache=tap_dir,
+                    require_real_taps=True,
+                    steps=12,
+                    batch_size=8,
+                    lr=3e-2,
+                    min_lr=3e-3,
+                    warmup_steps=2,
+                    eval_every=6,
+                    save_every=12,
+                    device_arg="cpu",
+                )
+                self.assertEqual(res["training_mode"], "target_hidden_taps")
+                self.assertTrue(res["frozen_teacher_embeddings"])
+                self.assertEqual(res["teacher_model_id"], "phylotic:mock-qwen4-jane")
+                self.assertLess(res["final_loss"], res["initial_loss"] * 0.75)
+                info = tr.verify_jane_contract(out_jane, expected_arch="hydra_b4")
+                self.assertEqual(info["meta"]["teacher_model_id"], "phylotic:mock-qwen4-jane")
+                self.assertEqual(s1["manifest"]["tap_payload"], "hidden_only")
+                # Fail-closed guard: hidden_only tap cache must reject eagle3_b1
+                with self.assertRaises(ValueError):
+                    tr._validate_tap_cache_compatibility(
+                        s1["manifest"],
+                        expected_hidden_size=H,
+                        expected_n_taps=N_TAPS,
+                        expected_arch="eagle3_b1",
+                    )
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_14_pro_review_guards_byte_bpe_causal_oov_record_split_and_repartition(self) -> None:
+        """Verify Pro-review fixes: full GPT-2 byte-BPE decode, record-level train/val split (zero leakage),
+        causal oov_list (zero future leakage), and VocabTable.repartition_with_embeddings (16k/32k reuse)."""
+        # 1) Full GPT-2 byte-BPE decoding (tab, CR, UTF-8 multi-byte)
+        self.assertEqual(tr._decode_bpe_token_str("\u0109"), "\t")
+        self.assertEqual(tr._decode_bpe_token_str("\u010d\u010a"), "\r\n")
+        self.assertEqual(tr._decode_bpe_token_str("\u0120return"), " return")
+        # UTF-8 'é' = 0xC3 0xA9 -> GPT-2 unicode chars '\u00c3\u00a9'
+        self.assertEqual(tr._decode_bpe_token_str("\u00c3\u00a9"), "\u00e9")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            trace_file = tr.generate_synthetic_traces_jsonl(td_path / "rec_split.jsonl", n_per_domain=6, n_steps=24)
+            records = tr.load_trace_records([trace_file])
+            vocab = tr.VocabTable.from_traces(records, draft_vocab_size=32)
+            windows = tr.build_trace_windows(records, vocab, k_steps=4, stride=4)
+
+            # 2) Record-level stratified split: zero shared record_idx between train and val
+            tr_w, va_w = tr.split_train_val_stratified(windows, val_frac=0.25, seed=42)
+            tr_recs = {w.record_idx for w in tr_w}
+            va_recs = {w.record_idx for w in va_w}
+            self.assertGreater(len(tr_recs), 0)
+            self.assertGreater(len(va_recs), 0)
+            self.assertEqual(tr_recs & va_recs, set(), "Train/val split leaked overlapping record_idx")
+
+            # 3) Causal oov_list: future OOV token must NOT appear in earlier window's oov_ids
+            # In synthetic traces, per-record `ident_<dom>_<rep>` occurs ONLY at t=5, 14, 23 (never at t<5).
+            for w in windows:
+                rec = records[w.record_idx]
+                ident_tok = f"ident_{rec['domain']}_{int(rec['prompt_id'].split('-')[-1]):02d}"
+                ident_id = vocab.tok_to_id[ident_tok]
+                self.assertGreaterEqual(ident_id, vocab.draft_vocab_size)
+                if w.start_pos <= 5:
+                    self.assertNotIn(ident_id, w.oov_ids, f"Future OOV token leaked into start={w.start_pos}")
+                else:
+                    self.assertIn(ident_id, w.oov_ids, f"Past OOV token missing from start={w.start_pos}")
+
+            # 4) VocabTable.repartition_with_embeddings preserves target_id sorting & exact embedding rows
+            H = 16
+            rng = tr.np.random.default_rng(123)
+            orig_emb = rng.integers(0, 0x7F00, size=(vocab.total_vocab_size, H), dtype=tr.np.uint16)
+            rep_vocab, rep_emb = vocab.repartition_with_embeddings(records, 16, orig_emb)
+            self.assertEqual(rep_vocab.draft_vocab_size, 16)
+            self.assertIsNotNone(rep_emb)
+            self.assertEqual(rep_vocab.draft_vocab_ids.tolist(), sorted(rep_vocab.draft_vocab_ids.tolist()))
+            for tok, new_lid in rep_vocab.tok_to_id.items():
+                old_lid = vocab.tok_to_id[tok]
+                self.assertEqual(int(rep_vocab.local_to_target_id[new_lid]), int(vocab.local_to_target_id[old_lid]))
+                self.assertTrue(tr.np.array_equal(rep_emb[new_lid], orig_emb[old_lid]))
 
 
 if __name__ == "__main__":
