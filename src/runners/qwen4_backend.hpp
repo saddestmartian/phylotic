@@ -1228,5 +1228,23 @@ cudaGraphExec_t build_dmtp_spec_while_graph(
     EngineProxy& eng, DmtpDrafterProxy& drafter, const DmtpSpecWhileGraphArgs& args,
     int T_while, bool is_sampled);
 
+// Track D1b Wide Batched Speculation (`c=2..64`, `T_verify <= 512`)
+int    engine_batch_spec_max_T(const EngineProxy& eng) noexcept;
+size_t engine_estimate_batch_spec_scratch_bytes(const EngineProxy& eng, int need_T) noexcept;
+void   engine_destroy_batch_spec_graphs(EngineProxy& eng) noexcept;
+size_t dmtp_wide_batch_scratch_bytes(const DmtpDrafterProxy& d) noexcept;
+size_t dmtp_wide_batch_estimate_bytes(const DmtpDrafterProxy& d, int max_slots) noexcept;
+void   dmtp_wide_batch_free(DmtpDrafterProxy& d) noexcept;
+void   dmtp_wide_destroy_graphs(DmtpDrafterProxy& d) noexcept;
+bool   dmtp_wide_ingest_batched(
+    DmtpDrafterProxy& d, const __nv_bfloat16* d_taps_5xTxH,
+    const __nv_bfloat16* d_x_Tx4H, int32_t T_verify,
+    const DmtpBatchKvSlabDesc& kv_slab,
+    const DmtpBatchIngestSeq* seqs, int32_t n_seqs, cudaStream_t stream);
+bool   dmtp_wide_draft_batched(
+    DmtpDrafterProxy& d, const DmtpBatchKvSlabDesc& kv_slab,
+    const DmtpBatchDraftSeq* seqs, int32_t n_seqs,
+    int32_t* h_out_drafts_nx8, cudaStream_t stream);
+
 } // namespace q4
 } // namespace optc

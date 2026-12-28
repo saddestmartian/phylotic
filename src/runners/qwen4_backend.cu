@@ -625,6 +625,153 @@ static __global__ void dmtp_spec_while_copy_taps_and_x_dev_n_kernel(
     }
 }
 
+struct WideDmtpAnchorPairs64 {
+    int32_t src_row[64];
+    int32_t dst_slot[64];
+};
+
+struct WideDmtpGroupSlots8 {
+    int32_t id[8];
+};
+
+static __global__ void wide_dmtp_save_anchors_kernel(
+    const __nv_bfloat16* __restrict__ d_x_Tx4H,
+    __nv_bfloat16* __restrict__ d_wide_anchor_x,
+    WideDmtpAnchorPairs64 pairs,
+    int n_seqs,
+    int H4,
+    int max_slots
+) {
+    const int q = static_cast<int>(blockIdx.x);
+    if (q >= n_seqs) return;
+    const int srow  = pairs.src_row[q];
+    const int dslot = pairs.dst_slot[q];
+    if (srow < 0 || dslot < 0 || dslot >= max_slots) return;
+    const int vec_n = H4 >> 3;
+    const uint4* src = reinterpret_cast<const uint4*>(d_x_Tx4H + static_cast<size_t>(srow) * H4);
+    uint4* dst       = reinterpret_cast<uint4*>(d_wide_anchor_x + static_cast<size_t>(dslot) * H4);
+    for (int i = static_cast<int>(threadIdx.x); i < vec_n; i += static_cast<int>(blockDim.x)) {
+        dst[i] = __ldg(src + i);
+    }
+}
+
+static __global__ void wide_dmtp_gather_slot_ptrs_kernel(
+    void* const* __restrict__ all_slot_ptrs,
+    void** __restrict__ out_group_ptrs,
+    WideDmtpGroupSlots8 slots,
+    int g_sz,
+    int max_all_slots
+) {
+    const int i = static_cast<int>(threadIdx.x);
+    if (i < g_sz) {
+        const int sid = slots.id[i];
+        out_group_ptrs[i] = (sid >= 0 && sid < max_all_slots) ? all_slot_ptrs[sid] : nullptr;
+    } else if (i < 8) {
+        out_group_ptrs[i] = nullptr;
+    }
+}
+
+struct WideDmtpState {
+    __nv_bfloat16* d_anchor_x        = nullptr; // [max_slots, 4*H]
+    void**         d_group_slot_ptrs = nullptr; // [8] fixed device pointer array -> 100% DMTP draft graph reuse!
+    int            max_slots         = 0;
+    int            H4                = 0;
+    size_t         vram_bytes        = 0;
+    uint8_t        dirty_anchor_mask = 0;       // bit s in [0..7] = local batch_sc_.d_slot_anchor_x[s] needs restore from d_anchor_x[s]
+
+    void free_all(OptcDmtpDrafter* raw = nullptr) noexcept {
+        if (d_group_slot_ptrs != nullptr && raw != nullptr) {
+            raw->destroy_batch_draft_graphs();
+        }
+        if (d_anchor_x != nullptr)        { cudaFree(d_anchor_x);        d_anchor_x = nullptr; }
+        if (d_group_slot_ptrs != nullptr) { cudaFree(d_group_slot_ptrs); d_group_slot_ptrs = nullptr; }
+        max_slots         = 0;
+        H4                = 0;
+        vram_bytes        = 0;
+        dirty_anchor_mask = 0;
+    }
+
+    bool ensure(int need_slots, int need_H4, OptcDmtpDrafter* raw, cudaStream_t stream) noexcept {
+        if (need_slots <= 0 || need_H4 <= 0) return false;
+        const int eff_slots = std::min(64, std::max(need_slots, 8));
+        if (d_anchor_x != nullptr && d_group_slot_ptrs != nullptr && max_slots >= eff_slots && H4 == need_H4) {
+            return true;
+        }
+        const size_t anc_bytes = static_cast<size_t>(eff_slots) * static_cast<size_t>(need_H4) * sizeof(__nv_bfloat16);
+        const size_t ptr_bytes = 8ULL * sizeof(void*);
+        __nv_bfloat16* new_anc = nullptr;
+        if (cudaMalloc(&new_anc, anc_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (cudaMemsetAsync(new_anc, 0, anc_bytes, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(new_anc);
+            return false;
+        }
+        const bool preserving_rows = (d_anchor_x != nullptr && H4 == need_H4 && max_slots > 0);
+        if (preserving_rows) {
+            const int copy_slots = std::min(max_slots, eff_slots);
+            const size_t copy_bytes = static_cast<size_t>(copy_slots) * static_cast<size_t>(need_H4) * sizeof(__nv_bfloat16);
+            if (cudaMemcpyAsync(new_anc, d_anchor_x, copy_bytes, cudaMemcpyDeviceToDevice, stream) != cudaSuccess) {
+                (void)cudaGetLastError();
+                cudaFree(new_anc);
+                return false;
+            }
+        }
+        void** new_ptrs = nullptr;
+        if (cudaMalloc(&new_ptrs, ptr_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(new_anc);
+            return false;
+        }
+        if (cudaMemsetAsync(new_ptrs, 0, ptr_bytes, stream) != cudaSuccess) {
+            (void)cudaGetLastError();
+            cudaFree(new_anc);
+            cudaFree(new_ptrs);
+            return false;
+        }
+        if (d_anchor_x != nullptr || d_group_slot_ptrs != nullptr) {
+            (void)cudaStreamSynchronize(stream);
+            if (d_group_slot_ptrs != nullptr && raw != nullptr) {
+                raw->destroy_batch_draft_graphs();
+            }
+            if (d_anchor_x != nullptr)        { cudaFree(d_anchor_x);        d_anchor_x = nullptr; }
+            if (d_group_slot_ptrs != nullptr) { cudaFree(d_group_slot_ptrs); d_group_slot_ptrs = nullptr; }
+        }
+        d_anchor_x        = new_anc;
+        d_group_slot_ptrs = new_ptrs;
+        max_slots         = eff_slots;
+        H4                = need_H4;
+        vram_bytes        = anc_bytes + ptr_bytes;
+        if (!preserving_rows) {
+            dirty_anchor_mask = 0;
+        }
+        return true;
+    }
+};
+
+static std::mutex& wide_dmtp_mu() {
+    static std::mutex mu;
+    return mu;
+}
+
+static std::unordered_map<const OptcDmtpDrafter*, WideDmtpState>& wide_dmtp_states() {
+    static std::unordered_map<const OptcDmtpDrafter*, WideDmtpState> mp;
+    return mp;
+}
+
+static void wide_dmtp_free_for_raw(OptcDmtpDrafter* raw) noexcept {
+    if (raw == nullptr) return;
+    std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+    auto& mp = wide_dmtp_states();
+    auto it = mp.find(raw);
+    if (it != mp.end()) {
+        it->second.free_all(raw);
+        mp.erase(it);
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -1400,7 +1547,10 @@ std::unique_ptr<DmtpDrafterProxy> DmtpDrafterProxy::create() {
     auto* r = new OptcDmtpDrafter();
     return std::unique_ptr<DmtpDrafterProxy>(new DmtpDrafterProxy(r));
 }
-DmtpDrafterProxy::~DmtpDrafterProxy() { delete raw; }
+DmtpDrafterProxy::~DmtpDrafterProxy() {
+    wide_dmtp_free_for_raw(raw);
+    delete raw;
+}
 size_t DmtpDrafterProxy::vram_bytes() const noexcept { return raw->vram_bytes(); }
 ContiguousWeightSlice DmtpDrafterProxy::prepare_contiguous_load(const OptcReader& rd, int max_ctx_tokens, const __nv_bfloat16* target_embed_ptr, const LmHeadInt6View& target_lm_head_view, cudaStream_t stream, bool use_full_layer_fp8, bool init_oov_from_reader) {
     const auto s = raw->prepare_contiguous_load(rd, max_ctx_tokens, target_embed_ptr, *reinterpret_cast<const optc::LmHeadInt6View*>(&target_lm_head_view), stream, use_full_layer_fp8, init_oov_from_reader);
@@ -1464,6 +1614,7 @@ void DmtpDrafterProxy::ensure_batch_scratch(cudaStream_t stream) {
 }
 
 void DmtpDrafterProxy::free_batch_scratch() noexcept {
+    wide_dmtp_free_for_raw(raw);
     raw->free_batch_scratch();
 }
 
@@ -1954,6 +2105,285 @@ cudaGraphExec_t build_dmtp_spec_while_graph(
     OPTC_CK(cudaStreamSynchronize(eng.st_main));
     return exec;
 #endif
+}
+
+// ============================================================================
+// Track D1b: Wide `c=2..64` Graphed Continuous Batch-Spec Helpers (0 B Idle!)
+// ============================================================================
+int engine_batch_spec_max_T(const EngineProxy& eng) noexcept {
+    return (eng.raw != nullptr) ? OptcEngine::kBatchSpecMaxT_ : 32;
+}
+
+size_t engine_estimate_batch_spec_scratch_bytes(const EngineProxy& eng, int need_T) noexcept {
+    return (eng.raw != nullptr) ? eng.raw->estimate_batch_spec_scratch_bytes(need_T) : 0ULL;
+}
+
+void engine_destroy_batch_spec_graphs(EngineProxy& eng) noexcept {
+    if (eng.raw != nullptr) eng.raw->destroy_batch_spec_graphs();
+}
+
+size_t dmtp_wide_batch_scratch_bytes(const DmtpDrafterProxy& d) noexcept {
+    if (d.raw == nullptr) return 0ULL;
+    std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+    const auto& mp = wide_dmtp_states();
+    auto it = mp.find(d.raw);
+    return (it != mp.end()) ? it->second.vram_bytes : 0ULL;
+}
+
+size_t dmtp_wide_batch_estimate_bytes(const DmtpDrafterProxy& d, int max_slots) noexcept {
+    if (d.raw == nullptr || max_slots <= 8) return 0ULL;
+    const int eff_slots = std::min(64, max_slots);
+    const size_t anc_b = static_cast<size_t>(eff_slots) * static_cast<size_t>(4 * d.H) * sizeof(__nv_bfloat16) + 8ULL * sizeof(void*);
+    const size_t cur_b = dmtp_wide_batch_scratch_bytes(d);
+    return (anc_b > cur_b) ? (anc_b - cur_b) : 0ULL;
+}
+
+void dmtp_wide_batch_free(DmtpDrafterProxy& d) noexcept {
+    wide_dmtp_free_for_raw(d.raw);
+}
+
+void dmtp_wide_destroy_graphs(DmtpDrafterProxy& d) noexcept {
+    if (d.raw != nullptr) d.raw->destroy_batch_draft_graphs();
+}
+
+bool dmtp_wide_ingest_batched(
+    DmtpDrafterProxy& d,
+    const __nv_bfloat16* d_taps_5xTxH,
+    const __nv_bfloat16* d_x_Tx4H,
+    int32_t T_verify,
+    const DmtpBatchKvSlabDesc& kv_slab,
+    const DmtpBatchIngestSeq* seqs,
+    int32_t n_seqs,
+    cudaStream_t stream
+) {
+    if (d.raw == nullptr || n_seqs <= 0 || seqs == nullptr) return false;
+    const auto& raw_slab = *reinterpret_cast<const dmtp::DmtpBatchKvSlabDesc*>(&kv_slab);
+    const auto* raw_seqs = reinterpret_cast<const dmtp::DmtpBatchIngestSeq*>(seqs);
+
+    bool need_wide_chunk = (n_seqs > dmtp::kDmtpBatchMaxSlots);
+    int32_t tot_taps = 0;
+    int32_t tot_mtp  = 0;
+    for (int32_t i = 0; i < n_seqs; ++i) {
+        if (seqs[i].kv_slot >= dmtp::kDmtpBatchMaxSlots) need_wide_chunk = true;
+        tot_taps += std::max<int32_t>(0, seqs[i].n_commit);
+        tot_mtp  += std::max<int32_t>(0, seqs[i].n_commit - 1);
+    }
+    if (tot_taps > dmtp::kDmtpBatchMaxDraftT || tot_mtp > dmtp::kDmtpBatchMaxDraftT) {
+        need_wide_chunk = true;
+    }
+
+    // Whenever `kv_slab.max_slots > 8`, mirror ALL committed anchors into `d_anchor_x[global_kv_slot]` (1 MiB lazy)
+    // so growing/shrinking concurrency across `c <= 8 <-> c >= 9` NEVER loses any slot's anchor!
+    WideDmtpState* ws_ptr = nullptr;
+    __nv_bfloat16* d_anchor_x_cur = nullptr;
+    void** d_group_ptrs_cur = nullptr;
+    int ws_max_slots = 0;
+    if (kv_slab.max_slots > dmtp::kDmtpBatchMaxSlots || need_wide_chunk) {
+        std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+        auto& st = wide_dmtp_states()[d.raw];
+        if (st.ensure(std::max(kv_slab.max_slots, dmtp::kDmtpBatchMaxSlots), 4 * d.H, d.raw, stream)) {
+            ws_ptr           = &st;
+            d_anchor_x_cur   = st.d_anchor_x;
+            d_group_ptrs_cur = st.d_group_slot_ptrs;
+            ws_max_slots     = st.max_slots;
+        }
+    }
+
+    if (ws_ptr != nullptr && d_x_Tx4H != nullptr) {
+        WideDmtpAnchorPairs64 pairs{};
+        int32_t n_anc = 0;
+        for (int32_t i = 0; i < n_seqs && n_anc < 64; ++i) {
+            if (seqs[i].kv_slot >= 0 && seqs[i].n_commit > 0) {
+                pairs.src_row[n_anc]  = seqs[i].row_start + seqs[i].n_commit - 1;
+                pairs.dst_slot[n_anc] = seqs[i].kv_slot;
+                ++n_anc;
+            }
+        }
+        if (n_anc > 0) {
+            wide_dmtp_save_anchors_kernel<<<static_cast<unsigned>(n_anc), 256, 0, stream>>>(
+                d_x_Tx4H, d_anchor_x_cur, pairs, n_anc, 4 * d.H, ws_max_slots);
+        }
+    }
+
+    if (!need_wide_chunk) {
+        d.raw->ingest_taps_and_mtp_batched(d_taps_5xTxH, d_x_Tx4H, T_verify, raw_slab, raw_seqs, n_seqs, stream);
+        if (ws_ptr != nullptr && d_x_Tx4H != nullptr) {
+            uint8_t clear_mask = 0;
+            for (int32_t i = 0; i < n_seqs; ++i) {
+                const int32_t s = seqs[i].kv_slot;
+                if (s >= 0 && s < dmtp::kDmtpBatchMaxSlots && seqs[i].n_commit > 0) {
+                    clear_mask |= static_cast<uint8_t>(1u << static_cast<unsigned>(s));
+                }
+            }
+            if (clear_mask != 0u) {
+                std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+                ws_ptr->dirty_anchor_mask &= static_cast<uint8_t>(~clear_mask);
+            }
+        }
+        return true;
+    }
+    if (ws_ptr == nullptr) return false;
+
+    dmtp::DmtpBatchKvSlabDesc local_slab = raw_slab;
+    local_slab.d_slot_ptrs = d_group_ptrs_cur;
+    local_slab.max_slots   = dmtp::kDmtpBatchMaxSlots;
+
+    uint8_t dirty_added = 0;
+    int32_t idx = 0;
+    while (idx < n_seqs) {
+        dmtp::DmtpBatchIngestSeq grp[dmtp::kDmtpBatchMaxSlots]{};
+        WideDmtpGroupSlots8 gslots{};
+        int32_t g_sz   = 0;
+        int32_t g_taps = 0;
+        while (idx < n_seqs && g_sz < dmtp::kDmtpBatchMaxSlots) {
+            const int32_t nc = std::max<int32_t>(1, seqs[idx].n_commit);
+            if (g_sz > 0 && g_taps + nc > dmtp::kDmtpBatchMaxDraftT) break;
+            gslots.id[g_sz]   = seqs[idx].kv_slot;
+            grp[g_sz]         = raw_seqs[idx];
+            grp[g_sz].kv_slot = g_sz;
+            g_taps += nc;
+            ++g_sz;
+            ++idx;
+        }
+        wide_dmtp_gather_slot_ptrs_kernel<<<1, 32, 0, stream>>>(
+            raw_slab.d_slot_ptrs, d_group_ptrs_cur, gslots, g_sz, raw_slab.max_slots);
+        d.raw->ingest_taps_and_mtp_batched(d_taps_5xTxH, d_x_Tx4H, T_verify, local_slab, grp, g_sz, stream);
+        if (g_sz > 0) {
+            dirty_added |= static_cast<uint8_t>((1u << static_cast<unsigned>(g_sz)) - 1u);
+        }
+    }
+    if (dirty_added != 0u) {
+        std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+        ws_ptr->dirty_anchor_mask |= dirty_added;
+    }
+    return true;
+}
+
+bool dmtp_wide_draft_batched(
+    DmtpDrafterProxy& d,
+    const DmtpBatchKvSlabDesc& kv_slab,
+    const DmtpBatchDraftSeq* seqs,
+    int32_t n_seqs,
+    int32_t* h_out_drafts_nx8,
+    cudaStream_t stream
+) {
+    if (d.raw == nullptr || n_seqs <= 0 || seqs == nullptr || h_out_drafts_nx8 == nullptr) return false;
+    const auto& raw_slab = *reinterpret_cast<const dmtp::DmtpBatchKvSlabDesc*>(&kv_slab);
+    const auto* raw_seqs = reinterpret_cast<const dmtp::DmtpBatchDraftSeq*>(seqs);
+
+    bool need_wide_chunk = (n_seqs > dmtp::kDmtpBatchMaxSlots);
+    int32_t tot_dmtp_rows = 0;
+    for (int32_t i = 0; i < n_seqs; ++i) {
+        if (seqs[i].kv_slot >= dmtp::kDmtpBatchMaxSlots) need_wide_chunk = true;
+        if (seqs[i].k_draft >= 2) tot_dmtp_rows += (seqs[i].k_draft + 1);
+    }
+    if (tot_dmtp_rows > dmtp::kDmtpBatchMaxDraftT) need_wide_chunk = true;
+
+    WideDmtpState* ws_ptr = nullptr;
+    __nv_bfloat16* d_anchor_x_cur = nullptr;
+    void** d_group_ptrs_cur = nullptr;
+    int ws_max_slots = 0;
+    {
+        std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+        auto& mp = wide_dmtp_states();
+        auto it = mp.find(d.raw);
+        if (it != mp.end() && it->second.d_anchor_x != nullptr && !need_wide_chunk) {
+            ws_ptr           = &it->second;
+            d_anchor_x_cur   = it->second.d_anchor_x;
+            d_group_ptrs_cur = it->second.d_group_slot_ptrs;
+            ws_max_slots     = it->second.max_slots;
+        } else if (need_wide_chunk) {
+            auto& st = mp[d.raw];
+            if (st.ensure(std::max(kv_slab.max_slots, dmtp::kDmtpBatchMaxSlots), 4 * d.H, d.raw, stream)) {
+                ws_ptr           = &st;
+                d_anchor_x_cur   = st.d_anchor_x;
+                d_group_ptrs_cur = st.d_group_slot_ptrs;
+                ws_max_slots     = st.max_slots;
+            }
+        }
+    }
+
+    if (!need_wide_chunk) {
+        if (ws_ptr != nullptr) {
+            // Restore only dirty local slots from `d_anchor_x[kv_slot]` into `batch_sc_.d_slot_anchor_x[kv_slot]`
+            // and clear ONLY those restored bits in `dirty_anchor_mask`!
+            dmtp::DmtpBatchIngestSeq anc_seqs[dmtp::kDmtpBatchMaxSlots]{};
+            int32_t n_restore = 0;
+            uint8_t restore_mask = 0;
+            {
+                std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+                const uint8_t dm = ws_ptr->dirty_anchor_mask;
+                if (dm != 0u) {
+                    for (int32_t i = 0; i < n_seqs; ++i) {
+                        const int32_t s = seqs[i].kv_slot;
+                        if (s >= 0 && s < dmtp::kDmtpBatchMaxSlots) {
+                            const uint8_t bit = static_cast<uint8_t>(1u << static_cast<unsigned>(s));
+                            if ((dm & bit) != 0u && (restore_mask & bit) == 0u) {
+                                anc_seqs[n_restore].kv_slot   = s;
+                                anc_seqs[n_restore].row_start = s;
+                                anc_seqs[n_restore].n_commit  = 1;
+                                ++n_restore;
+                                restore_mask |= bit;
+                            }
+                        }
+                    }
+                    ws_ptr->dirty_anchor_mask &= static_cast<uint8_t>(~restore_mask);
+                }
+            }
+            if (n_restore > 0) {
+                d.raw->ingest_taps_and_mtp_batched(
+                    nullptr, d_anchor_x_cur, ws_max_slots, raw_slab, anc_seqs, n_restore, stream);
+            }
+        }
+        d.raw->draft_step_batched(raw_slab, raw_seqs, n_seqs, h_out_drafts_nx8, stream);
+        return true;
+    }
+    if (ws_ptr == nullptr) return false;
+
+    dmtp::DmtpBatchKvSlabDesc local_slab = raw_slab;
+    local_slab.d_slot_ptrs = d_group_ptrs_cur;
+    local_slab.max_slots   = dmtp::kDmtpBatchMaxSlots;
+
+    uint8_t dirty_added = 0;
+    int32_t idx = 0;
+    while (idx < n_seqs) {
+        dmtp::DmtpBatchDraftSeq  grp[dmtp::kDmtpBatchMaxSlots]{};
+        dmtp::DmtpBatchIngestSeq anc_seqs[dmtp::kDmtpBatchMaxSlots]{};
+        WideDmtpGroupSlots8 gslots{};
+        int32_t g_sz   = 0;
+        int32_t g_rows = 0;
+        const int32_t grp_beg = idx;
+        while (idx < n_seqs && g_sz < dmtp::kDmtpBatchMaxSlots) {
+            const int32_t b_len = (seqs[idx].k_draft >= 2) ? (seqs[idx].k_draft + 1) : 0;
+            if (g_sz > 0 && g_rows + b_len > dmtp::kDmtpBatchMaxDraftT) break;
+            gslots.id[g_sz]          = seqs[idx].kv_slot;
+            grp[g_sz]                = raw_seqs[idx];
+            grp[g_sz].kv_slot        = g_sz;
+            anc_seqs[g_sz].kv_slot   = g_sz;
+            anc_seqs[g_sz].row_start = seqs[idx].kv_slot;
+            anc_seqs[g_sz].n_commit  = 1;
+            g_rows += b_len;
+            ++g_sz;
+            ++idx;
+        }
+        // Gather fixed 8-slot pointers (100% cached DMTP draft graph hit rate across ALL groups!)
+        wide_dmtp_gather_slot_ptrs_kernel<<<1, 32, 0, stream>>>(
+            raw_slab.d_slot_ptrs, d_group_ptrs_cur, gslots, g_sz, raw_slab.max_slots);
+        // Load group's `d_anchor_x[global_kv_slot]` -> `batch_sc_.d_slot_anchor_x[0..g_sz-1]` (1 kernel, zero KV touch!)
+        d.raw->ingest_taps_and_mtp_batched(
+            nullptr, d_anchor_x_cur, ws_max_slots, local_slab, anc_seqs, g_sz, stream);
+        // Replay cached DMTP draft CUDA Graph for this group!
+        d.raw->draft_step_batched(
+            local_slab, grp, g_sz, h_out_drafts_nx8 + static_cast<size_t>(grp_beg) * 8, stream);
+        if (g_sz > 0) {
+            dirty_added |= static_cast<uint8_t>((1u << static_cast<unsigned>(g_sz)) - 1u);
+        }
+    }
+    if (dirty_added != 0u) {
+        std::lock_guard<std::mutex> lk(wide_dmtp_mu());
+        ws_ptr->dirty_anchor_mask |= dirty_added;
+    }
+    return true;
 }
 
 } // namespace optc::q4

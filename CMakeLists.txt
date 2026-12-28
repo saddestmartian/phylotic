@@ -600,6 +600,22 @@ if(PHYLOTIC_BUILD_TESTS)
         add_test(NAME test_runner_sdk_conformance COMMAND $<TARGET_FILE:test_runner_sdk_conformance>)
         set_tests_properties(test_runner_sdk_conformance PROPERTIES LABELS "inner;core;cpu")
         list(APPEND _phylotic_inner_build_targets test_runner_sdk_conformance)
+
+        # Track E5: Native Blackwell MXFP4 (E2M1 g32 UE8M0) CPU/Packer/GPU tests
+        phylotic_add_cpu_test(test_mxfp4_ue8m0_cpu tests/test_mxfp4_ue8m0_cpu.cpp inner core)
+        add_test(NAME py_pack_mxfp4_jane_selftest
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tools/pack_mxfp4_jane.py" --self-test
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(py_pack_mxfp4_jane_selftest PROPERTIES LABELS "inner;core;cpu")
+        phylotic_add_cuda_test(test_mxfp4_ue8m0_gpu tests/test_mxfp4_ue8m0_gpu.cu inner core)
+
+        # Track B1/B4: Google Colab GPU drafter trainer & 3-band trace packager tests (CPU-only)
+        add_test(NAME py_train_drafter_colab
+            COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_train_drafter_colab.py"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(py_train_drafter_colab PROPERTIES
+            LABELS "inner;core;cpu"
+            ENVIRONMENT "CUDA_VISIBLE_DEVICES=")
     endif()
 
     if(_scope_core OR _scope_nano)

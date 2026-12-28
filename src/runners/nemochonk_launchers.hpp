@@ -272,7 +272,8 @@ extern cudaError_t exl3_mul1_gemm_f16_f16(
     __half* Y, int T, int K, int N, int bits_x2,
     void* workspace, size_t workspace_bytes, cudaStream_t stream,
     Exl3Epilogue epilogue, float epilogue_param, bool force_decode_t64,
-    uint32_t* fsk_done = nullptr);
+    uint32_t* fsk_done = nullptr,
+    bool narrow_bm64 = false);
 
 extern cudaError_t exl3_mul1_gemm_decode_f16_f32(
     const __half* X, const uint16_t* trellis, const __half* suh, const __half* svh,
@@ -300,6 +301,21 @@ extern cudaError_t exl3_mul1_moe_csr_gemm_f16(
 extern cudaError_t exl3_moe_csr_input_had_f16(
     const __half* X, const Exl3ExpertWeights& weights, const Exl3MoeCsrDesc& csr,
     __half* X_had, int K, cudaStream_t stream);
+
+// Wave N7-1: Fused Block-128 INT8 MoE W1 -> W2 Prefill (0 B extra VRAM, 2x less W1->W2 HBM traffic,
+// eliminates 18.3M atomicMaxes + 364 quant_tile_win launches + 13-window W2 tail waves!)
+extern cudaError_t exl3_mul1_moe_csr_w1_w2_blk128_i8_f16(
+    const __half* X,
+    const Exl3ExpertWeights& w1_weights, const Exl3ExpertWeights& w2_weights,
+    const Exl3MoeCsrDesc& csr,
+    void* blk128_buf, size_t blk128_buf_bytes,
+    __half* Y_w2,
+    int max_slots, int L_dim, int I_dim,
+    int w1_bits_x2, int w2_bits_x2,
+    void* workspace, size_t workspace_bytes,
+    cudaStream_t stream,
+    Exl3Epilogue w1_epilogue, float w1_epilogue_param,
+    bool w1_bm128 = false);
 
 extern void launch_dflash2_nvfp4_linear(
     const __nv_bfloat16* X_bf16, const uint64_t* W_q4, const uint8_t* W_s1, const float* W_s2,
@@ -1075,6 +1091,56 @@ extern void launch_dflash2_l4_sparse_attn(
     int B, int Hq, int Hkv, int full_window, int ring_cap,
     int local_swa, int topk_len,
     cudaStream_t stream);
+
+// Wave N7: Nano Cold Prefill + Cold-KV Row-Major `layer_prefill` Accelerators
+extern void launch_n7_warmup_prefill_maxshared();
+
+extern void launch_n7_nope_mqa_prefill_k8v8(
+    const __half* Q,
+    const int8_t* K_pages_i8, const int8_t* V_pages_i8,
+    const float* K_scales, const float* V_scales,
+    const int32_t* page_table, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, float scale, cudaStream_t stream);
+
+extern void launch_n7_cold_kv_v2_prefill_k8v8(
+    ColdKvV2Handle* handle, int qi,
+    const __half* Q, const int32_t* pos_ids,
+    const int32_t* sparse_idx, int topk, __half* out,
+    int T, int Hq, int linear_group_blks, float scale, cudaStream_t stream);
+
+extern void launch_n7_dsa_score_and_topk_fp8(
+    const __half* q_idx, const __half* w_idx,
+    const uint8_t* K_idx_pages_fp8, const uint8_t* K_idx_scales_ue8m0,
+    const int32_t* page_table, const int32_t* pos_ids,
+    void* scores_buf, int32_t* topk_indices,
+    int T, int kv_len, int score_stride, int topk, float weight_scale,
+    bool use_fp16_scores, cudaStream_t stream);
+
+extern void launch_n7_small_fp16_proj_dual_pf(
+    const __half* X,
+    const __half* W0, __half* Y0, int N0,
+    const __half* W1, __half* Y1, int N1,
+    int T, int H, cudaStream_t stream);
+
+extern void launch_n7_small_fp16_proj_triple_pf(
+    const __half* X,
+    const __half* W0, __half* Y0, int N0,
+    const __half* W1, __half* Y1, int N1,
+    const __half* W2, __half* Y2, int N2,
+    int T, int H, cudaStream_t stream);
+
+extern void launch_n7_nemochonk_router_topk_csr_pf(
+    const __half* X, const __half* W_gate, const float* router_biases, void* workspace,
+    int32_t* raw_exp, float* raw_w, int32_t* d_U_active, int32_t* active_exp,
+    int32_t* tok_offsets, int32_t* tok_ids, float* tok_weights, int32_t* tok_slot_map,
+    int T, int H, int E, int K, RouterMode mode, float routed_scale, cudaStream_t stream);
+
+extern void launch_n7_cast_f32_to_bf16(
+    const float* src, __nv_bfloat16* dst, size_t n_elems, cudaStream_t stream);
+
+extern void launch_n7_cast_bf16_to_f32(
+    const __nv_bfloat16* src, float* dst, size_t n_elems, cudaStream_t stream);
 
 // Bulk tensor upload & Windows overlapped boot wrappers (container.hpp / nemochonk_fast_loader.hpp
 // guard CUDA upload helpers behind __CUDACC__, so these live in nemochonk_ops_kernels.cu).

@@ -219,6 +219,16 @@ FAMILY_SPECS: dict[str, FamilySpec] = {
         aliases=("vision", "vision_section", "vit", "muse_vision", "pixtral", "qwen_vl"),
         description="Standalone pluggable ViT vision section (Muse/SigLIP, Pixtral, Qwen-VL -> .jane v2)",
     ),
+    "mxfp4_ue8m0": FamilySpec(
+        family="mxfp4_ue8m0",
+        role="target",
+        packer="pack_mxfp4_jane.py",
+        dispatch_mode="subprocess",
+        expected_magic_group="jane",
+        supported_formats=("auto", "mxfp4", "mxfp4_ue8m0_g32"),
+        aliases=("mxfp4", "mxfp4_ue8m0", "mxfp4_ue8m0_g32", "mistral5_mxfp4"),
+        description="Native Blackwell MXFP4 (E2M1 g32 UE8M0) + optional --h2-protect -> .jane v2",
+    ),
 }
 
 _ALIAS_TO_FAMILY: dict[str, str] = {}
@@ -1207,6 +1217,13 @@ def build_conversion_plan(
             ov_norm = family_override.strip().lower()
             if ov_norm in ("muse_vision", "pixtral", "qwen_vl"):
                 argv.extend(["--arch", ov_norm])
+    elif spec.family == "mxfp4_ue8m0":
+        if not effective_input.exists():
+            missing_required.append("mxfp4_input")
+            warnings.append("pack_mxfp4_jane.py requires a safetensors directory or file as --input.")
+        argv = [sys.executable, str(packer_path), "--input", str(effective_input), "--out", str(out_path)]
+        if not _extra_has_flag(extra, "--verify"):
+            argv.append("--verify")
     else:
         raise AutoDetectError(f"Unhandled family {spec.family!r}")
 

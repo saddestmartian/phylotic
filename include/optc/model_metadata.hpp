@@ -235,7 +235,7 @@ inline LayerFfnType parse_layer_ffn_type(const JsonVal& v) {
 inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
     if (v.kind == JsonVal::JNum) {
         const int iv = parse_meta_int(v, field);
-        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::FP16)) {
+        if (iv >= 0 && iv <= static_cast<int>(QuantFormat::MXFP4_UE8M0_G32)) {
             return static_cast<QuantFormat>(iv);
         }
         throw std::invalid_argument(std::string("unknown ") + field + " enum value: " + std::to_string(iv));
@@ -254,6 +254,7 @@ inline QuantFormat parse_quant_format(const JsonVal& v, const char* field) {
         if (s == "fp8_e4m3") return QuantFormat::FP8_E4M3;
         if (s == "exl3_mul1") return QuantFormat::EXL3_MUL1;
         if (s == "fp16") return QuantFormat::FP16;
+        if (s == "mxfp4" || s == "mxfp4_ue8m0_g32") return QuantFormat::MXFP4_UE8M0_G32;
         throw std::invalid_argument(std::string("unknown ") + field + ": " + v.str);
     }
     throw std::invalid_argument(std::string("metadata field '") + field + "' must be string or int");
