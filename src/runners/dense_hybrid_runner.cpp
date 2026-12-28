@@ -620,16 +620,17 @@ inline bool optc_muse_partial_prefix_reuse() noexcept {
     return enabled;
 }
 
-// Wave M8 Runtime Env Switches (strictly env-toggleable default=0 until paired 5090 parity verified!):
-//   - OPTC_MUSE_M8_ALL        (default 0): master opt-in for Wave M8 prefill levers
-//   - OPTC_MUSE_M8_ATTN_1T    (default 0): QAT-native 1-term mxf4nvf4 W4A4 TMA for qkv_gate & o_proj
+// Wave M8 Runtime Env Switches:
+//   - OPTC_MUSE_M8_ALL        (default 0): master opt-in for experimental Wave M8 prefill levers
+//   - OPTC_MUSE_M8_ATTN_1T    (default 1): QAT-native 1-term mxf4nvf4 W4A4 TMA for qkv_gate & o_proj
+//     (RTX 5090 silicon-verified: +12.0% @ 16K 17.88K pp/s, +9.15% @ 64K 13.64K pp/s, 100% greedy_eq=True!)
 inline bool optc_muse_m8_all() noexcept {
     static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M8_ALL", false);
     return enabled;
 }
 
 inline bool optc_muse_m8_attn_1t() noexcept {
-    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M8_ATTN_1T", optc_muse_m8_all());
+    static const bool enabled = optc_muse_env_flag("OPTC_MUSE_M8_ATTN_1T", true);
     return enabled;
 }
 

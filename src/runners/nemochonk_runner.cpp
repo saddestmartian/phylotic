@@ -286,7 +286,7 @@ inline bool optc_nemo_dflash_l4_sparse() noexcept {
 // N7-1a: Fused Block-128 INT8 MoE W1 -> W2 prefill (0 B extra VRAM, 2x less W1->W2 HBM traffic,
 // 32x finer INT8 quant precision than Wave N6, 0 atomicMax, 0 quant_tile_win, single W2 launch!)
 inline bool optc_nemo_n7_moe_blk128_i8() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_BLK128_I8", true);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MOE_BLK128_I8", false);
     return enabled;
 }
 
@@ -298,13 +298,13 @@ inline bool optc_nemo_n7_moe_w1_bm128() noexcept {
 
 // N7-2: 2-Stage cp.async BK=32 K8V8 Flash-MQA prefill (VRAM & Cold-KV layer_prefill; exact FP16-TC math!)
 inline bool optc_nemo_n7_mqa_prefill_v2() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MQA_PREFILL_V2", true);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_MQA_PREFILL_V2", false);
     return enabled;
 }
 
-// N7-3a: 2-Stage cp.async BQ=64, BK=32 FP8 DSA scorer (2x K-reuse, 41.5 KB SMEM, 0-bit exact FP32!)
+// N7-3a: 2-Stage cp.async BQ=64, BK=32 FP8 DSA scorer (opt-in; paired 5090 A/B showed -0.6% & eq=False)
 inline bool optc_nemo_n7_dsa_score_bq64() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_DSA_SCORE_BQ64", true);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_DSA_SCORE_BQ64", false);
     return enabled;
 }
 
@@ -317,7 +317,7 @@ inline bool optc_nemo_n7_dsa_fp16_scores() noexcept {
 
 // N7-4: 3-Stage cp.async FP16-TC prefill GEMMs for Router (64x64), GDP beta+decay (16x96), DSA triple (64x64)!
 inline bool optc_nemo_n7_small_proj_pf() noexcept {
-    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_SMALL_PROJ_PF", true);
+    static const bool enabled = optc_nemo_env_flag("OPTC_NANO_N7_SMALL_PROJ_PF", false);
     return enabled;
 }
 

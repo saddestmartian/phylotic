@@ -11221,9 +11221,9 @@ public:
                 : nullptr;
             // Track E3b (Wave Z7): Zero-copy 1-Term MXF4 activation reuse (skips duplicate quant_bf16_to_nvfp4!)
             // + Async-mbarrier 3D TMA GU + 2-CTA/SM 40.1 KiB 2D+3D TMA Down in H-striped deterministic mode!
-            static const bool z7_prefill_moe_en  = optc_env_bool("OPTC_QWEN4_Z7_PREFILL_MOE", true);
-            static const bool z7_moe_reuse_x_en  = optc_env_bool("OPTC_QWEN4_Z7_MOE_REUSE_X", true);
-            static const bool z7_moe_tma_down_en = optc_env_bool("OPTC_QWEN4_Z7_MOE_TMA_DOWN", true);
+            static const bool z7_prefill_moe_en  = optc_env_bool("OPTC_QWEN4_Z7_PREFILL_MOE", false);
+            static const bool z7_moe_reuse_x_en  = optc_env_bool("OPTC_QWEN4_Z7_MOE_REUSE_X", false);
+            static const bool z7_moe_tma_down_en = optc_env_bool("OPTC_QWEN4_Z7_MOE_TMA_DOWN", false);
             const auto z7_gu_hook   = kernels::moe_nvfp4_tma_gu_1t_hook().load(std::memory_order_acquire);
             const auto z7_down_hook = kernels::moe_nvfp4_tma_down_1t_hook().load(std::memory_order_acquire);
             const bool z7_run_rv2   = (ema_ptr == nullptr) && rt.use_w3c_router_prefill_v2 && (T >= 512)

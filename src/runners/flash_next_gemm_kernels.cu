@@ -251,7 +251,7 @@ static inline bool fn_f4_all_enabled() noexcept {
 }
 
 static inline bool fn_moe_w2_win_enabled() noexcept {
-    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_W2_WIN", true);
+    static const bool v = fn_gemm_env_bool("OPTC_FN_MOE_W2_WIN", fn_f4_all_enabled());
     return v;
 }
 

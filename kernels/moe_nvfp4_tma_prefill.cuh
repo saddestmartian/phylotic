@@ -1717,7 +1717,7 @@ void moe_nvfp4_tma_down_bm128_bn128_1t_2s_2cta_kernel(
 inline bool optc_moe_tma_gu_async_mbar() noexcept {
     static const bool en = []() -> bool {
         const char* v = std::getenv("OPTC_MOE_TMA_GU_ASYNC_MBAR");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false;
         return std::atoi(v) != 0;
     }();
     return en;
@@ -1726,7 +1726,7 @@ inline bool optc_moe_tma_gu_async_mbar() noexcept {
 inline bool optc_moe_tma_down_2cta() noexcept {
     static const bool en = []() -> bool {
         const char* v = std::getenv("OPTC_MOE_TMA_DOWN_2CTA");
-        if (!v || !*v) return true;
+        if (!v || !*v) return false;
         return std::atoi(v) != 0;
     }();
     return en;

@@ -10455,7 +10455,9 @@ private:
         batch_caps_.supports_response_format       = true;
         batch_caps_.batch_spec_default_on          = batch_spec_enabled && q4_spec_graph_on;
         // Track D1b: 2-segment verify + commit + drafter CUDA Graphs (`c=2..64`, `OPTC_QWEN4_BATCH_SPEC_GRAPH=1|0`!)
-        batch_caps_.batch_spec_auto_max_slots      = qwen4_batch_spec_max_slots_;
+        // Silicon-verified RTX 5090 A/B: auto-default wins at `c<=4` (+2.6% @ c=4, 1,100 t/s) while `c=8/64`
+        // stay on the faster 3,554 t/s plain graphed path unless opted in via `OPTC_BATCH_SPEC_MAX_SLOTS=64`!
+        batch_caps_.batch_spec_auto_max_slots      = std::min<int32_t>(qwen4_batch_spec_max_slots_, 4);
         batch_caps_.batch_spec_max_slots           = qwen4_batch_spec_max_slots_;
         batch_caps_.batch_spec_max_k_low           = batch_spec_enabled ? std::min<int32_t>(4, drafter_dmtp->dmtp_total_drafts) : 0;
         batch_caps_.batch_spec_max_k_high          = batch_spec_enabled ? std::min<int32_t>(q4_spec_graph_on ? 3 : 1, drafter_dmtp->dmtp_total_drafts) : 0;

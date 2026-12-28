@@ -550,6 +550,7 @@ def package_traces(
     min_top_k: int = 1,
     prob_sum_tol: float = 0.05,
     dataset_name: str = "phylotic_onpolicy_traces",
+    skip_pii_flagged: bool = False,
 ) -> dict[str, Any]:
     """Validate, stratify, compress, and write upload-ready shards + SHA-256 `manifest.json`."""
     if codec not in ("gzip", "zstd"):
@@ -570,6 +571,7 @@ def package_traces(
     max_raw_bytes = int(max_shard_mb * 1024 * 1024)
 
     total_records = 0
+    skipped_pii_records = 0
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_top_k_sum = 0
@@ -634,6 +636,9 @@ def package_traces(
                         rec, src_desc, prob_sum_tol=prob_sum_tol, min_top_k=min_top_k
                     )
                     if errs:
+                        if skip_pii_flagged and all("PII/secret" in e for e in errs):
+                            skipped_pii_records += 1
+                            continue
                         all_errors.extend(errs)
                         if len(all_errors) >= 32:
                             break
@@ -699,6 +704,7 @@ def package_traces(
         "validation": {
             "top_logprobs_valid_pct": 100.0,
             "pii_violations": 0,
+            "skipped_pii_records": skipped_pii_records,
             "required_bands": list(REQUIRED_CONTEXT_BANDS),
             "present_bands": sorted(band_records.keys()),
             "all_required_bands_present": len(missing_bands) == 0,
@@ -940,6 +946,8 @@ def main() -> None:
     ap.add_argument("--require-all-bands", action="store_true", help="Fail unless all 3 bands (2k_8k, 16k_32k, 64k_128k) are present")
     ap.add_argument("--min-top-k", type=int, default=1, help="Minimum top_logprobs entries required per step (default: 1)")
     ap.add_argument("--dataset-name", type=str, default="phylotic_onpolicy_traces")
+    ap.add_argument("--skip-pii-flagged", action="store_true",
+                    help="Quarantine/skip individual records matching PII/CIDR regexes (e.g. SSRF unit-test fixtures) instead of aborting")
     ap.add_argument("--verify-manifest", type=str, default="", help="Verify an existing manifest.json + shard SHA-256s")
     ap.add_argument("--deep-verify", action="store_true", help="With --verify-manifest, re-validate every JSONL record")
     args = ap.parse_args()
@@ -971,6 +979,7 @@ def main() -> None:
         require_all_bands=args.require_all_bands,
         min_top_k=args.min_top_k,
         dataset_name=args.dataset_name,
+        skip_pii_flagged=args.skip_pii_flagged,
     )
     t = manifest["totals"]
     v = manifest["validation"]
