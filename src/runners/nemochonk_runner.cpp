@@ -157,6 +157,23 @@ inline bool optc_nemo_sam_graphs_enabled() noexcept {
     return enabled;
 }
 
+inline bool optc_nemo_hydra_overlap() noexcept {
+    static const bool enabled = optc_nemo_env_flag("OPTC_HYDRA_OVERLAP", true);
+    return enabled;
+}
+
+inline int optc_nemo_hydra_copy_window() noexcept {
+    static const int val = []() -> int {
+        const char* v = std::getenv("OPTC_HYDRA_COPY_WINDOW");
+        if (!v || !*v) return 512;
+        const int parsed = std::atoi(v);
+        if (parsed < 32) return 32;
+        if (parsed > 4096) return 4096;
+        return parsed;
+    }();
+    return val;
+}
+
 inline bool optc_nemo_fp8_dsa() noexcept {
     static const bool enabled = optc_nemo_env_flag("OPTC_NANO_FP8_DSA", true);
     return enabled;
@@ -1458,6 +1475,7 @@ public:
         OPTC_CK(cudaStreamCreateWithFlags(&st_rtr_,    cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_if_cap_, cudaStreamNonBlocking));
         OPTC_CK(cudaStreamCreateWithFlags(&st_snap_,   cudaStreamNonBlocking));
+        OPTC_CK(cudaStreamCreateWithFlags(&st_hydra_,  cudaStreamNonBlocking));
         OPTC_CK(cudaEventCreateWithFlags(&ev_done_,          cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_fork_,          cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_join_,          cudaEventDisableTiming));
@@ -1471,6 +1489,7 @@ public:
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_start_,    cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_gdp_done_, cudaEventDisableTiming));
         OPTC_CK(cudaEventCreateWithFlags(&ev_snap_all_done_, cudaEventDisableTiming));
+        OPTC_CK(cudaEventCreateWithFlags(&ev_hydra_h0_done_, cudaEventDisableTiming));
         auto t_cu1 = std::chrono::steady_clock::now();
 
         double vram_alloc_ms   = 0.0;
@@ -1717,6 +1736,7 @@ public:
         disk_kv_dma_ring_.release();
         snap_pool_buf_.reset();
         snap_small_pool_buf_.reset();
+        if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
         if (st_main_) (void)cudaStreamSynchronize(st_main_);
         destroy_graphs();
         release_batch_spec_resources_locked();
@@ -1728,11 +1748,13 @@ public:
         draft_kv_slab_.reset();
         cold_kv_.reset();
         batch_cold_kv_.reset();
+        if (st_hydra_) (void)cudaStreamSynchronize(st_hydra_);
         if (st_main_) (void)cudaStreamSynchronize(st_main_);
         qsa_vmm_.clear();
         if (h_mapped_io_) cudaFreeHost(h_mapped_io_);
         if (h_while_io_) cudaFreeHost(h_while_io_);
         if (h_spec_while_io_) cudaFreeHost(h_spec_while_io_);
+        if (ev_hydra_h0_done_) cudaEventDestroy(ev_hydra_h0_done_);
         if (ev_snap_all_done_) cudaEventDestroy(ev_snap_all_done_);
         if (ev_snap_gdp_done_) cudaEventDestroy(ev_snap_gdp_done_);
         if (ev_snap_start_) cudaEventDestroy(ev_snap_start_);
@@ -1746,6 +1768,7 @@ public:
         if (ev_join_) cudaEventDestroy(ev_join_);
         if (ev_fork_) cudaEventDestroy(ev_fork_);
         if (ev_done_) cudaEventDestroy(ev_done_);
+        if (st_hydra_) cudaStreamDestroy(st_hydra_);
         if (st_snap_) cudaStreamDestroy(st_snap_);
         if (st_if_cap_) cudaStreamDestroy(st_if_cap_);
         if (st_rtr_) cudaStreamDestroy(st_rtr_);
@@ -1862,6 +1885,7 @@ public:
             }
             trim_qsa_kv_vmm_locked(nemo_launch::kKvPageSize);
         } else {
+            sync_hydra_h0_to_main_locked();
             OPTC_CK(cudaStreamSynchronize(st_main_));
         }
     }
@@ -1875,11 +1899,17 @@ public:
 
     void start_background_warmup() override {
         stop_background_warmup();
-        if (!sam_enabled_ || !optc_nemo_sam_graphs_enabled() || max_ctx_ > 131072 || cold_kv_tier3_active()) return;
+        if ((!sam_enabled_ && !hydra_enabled_) || !optc_nemo_sam_graphs_enabled() || max_ctx_ > 131072 || cold_kv_tier3_active()) return;
         bg_warmup_stop_.store(false, std::memory_order_relaxed);
         bg_warmup_thread_ = std::thread([this]() {
             if (cudaSetDevice(0) != cudaSuccess) return;
-            for (int b = 0; b < nemo_launch::kSamBuckets; ++b) {
+            const int raw_cap = std::max(
+                sam_enabled_ ? (sam_max_k_ + 1) : 0,
+                hydra_enabled_ ? hydra_.block_size() : 0);
+            const int b_hi = (raw_cap > 0) ? choose_sam_bucket(std::min(raw_cap, nemo_launch::kMaxSamTokens)) : -1;
+            const int warmup_cap = (b_hi >= 0) ? sam_bucket_size(b_hi) : 0;
+            for (int b = 0; b < kNumSamBuckets; ++b) {
+                if (sam_bucket_size(b) > warmup_cap) continue;
                 if (bg_warmup_stop_.load(std::memory_order_acquire)) break;
                 std::lock_guard<std::mutex> lk(mu_);
                 if (bg_warmup_stop_.load(std::memory_order_acquire)) break;
@@ -1975,6 +2005,18 @@ public:
     }
 
 private:
+    static constexpr int kNumSamBuckets = 7; // Exact {4, 8, 16, 24, 32, 48, 64} verify buckets (SS-2)
+
+    struct LocalGraphGuard {
+        cudaGraph_t g = nullptr;
+        ~LocalGraphGuard() noexcept {
+            if (g != nullptr) {
+                (void)cudaGraphDestroy(g);
+                g = nullptr;
+            }
+        }
+    };
+
     size_t kv_k_bytes_per_tok() const noexcept {
         switch (kv_mode_) {
             case KvMode::FP16:   return static_cast<size_t>(qsa_d_) * sizeof(__half);
@@ -2572,9 +2614,13 @@ private:
         const int B_spec = drafter_enabled_
             ? std::max(dflash_cfg_.block_size, B_verify_cfg)
             : 16;
-        const int sam_cap = std::max(
+        int sam_cap = std::max(
             sam_enabled_ ? (sam_max_k_ + 1) : 0,
             hydra_enabled_ ? hydra_.block_size() : 0);
+        if (sam_cap > 0) {
+            const int sb = choose_sam_bucket(std::min(sam_cap, nemo_launch::kMaxSamTokens));
+            if (sb >= 0) sam_cap = std::max(sam_cap, sam_bucket_size(sb));
+        }
         const bool need_tree_gdp_commit = (n_gdp_layers_ > 0) && drafter_enabled_ && use_tree_dflash_;
         const bool need_sam_gdp_commit  = (n_gdp_layers_ > 0) && (sam_enabled_ || hydra_enabled_);
         const size_t kv_slots = static_cast<size_t>(num_kv_pages_) * nemo_launch::kKvPageSize;
@@ -3663,7 +3709,15 @@ private:
         }
     }
 
+    void sync_hydra_h0_to_main_locked() {
+        if (hydra_h0_event_pending_) {
+            OPTC_CK(cudaStreamWaitEvent(st_main_, ev_hydra_h0_done_, 0));
+            hydra_h0_event_pending_ = false;
+        }
+    }
+
     void reset_live_state_locked() {
+        sync_hydra_h0_to_main_locked();
         const size_t s_layer_bytes    = static_cast<size_t>(gdp_h_) * gdp_dv_ * gdp_dk_ * sizeof(float);
         const size_t conv_layer_bytes = static_cast<size_t>(3) * gdp_d_tot_ * sizeof(__nv_bfloat16);
         for (int g = 0; g < n_gdp_layers_; ++g) {
@@ -3688,21 +3742,20 @@ private:
     }
 
     void destroy_graphs() {
-        auto free_g = [](cudaGraphExec_t& ge, cudaGraph_t& g) {
+        auto free_ge = [](cudaGraphExec_t& ge) {
             if (ge) { cudaGraphExecDestroy(ge); ge = nullptr; }
-            if (g)  { cudaGraphDestroy(g); g = nullptr; }
         };
-        free_g(g_dec_greedy_exec_, g_dec_greedy_);
-        free_g(g_dec_sample_exec_, g_dec_sample_);
-        free_g(g_while_greedy_exec_, g_while_greedy_);
-        free_g(g_while_sample_exec_, g_while_sample_);
-        free_g(g_spec_greedy_exec_, g_spec_greedy_);
-        free_g(g_spec_sample_exec_, g_spec_sample_);
-        free_g(g_spec_while_greedy_exec_, g_spec_while_greedy_);
-        free_g(g_spec_while_sample_exec_, g_spec_while_sample_);
-        for (int b = 0; b < nemo_launch::kSamBuckets; ++b) {
-            free_g(g_sam_greedy_exec_[b], g_sam_greedy_[b]);
-            free_g(g_sam_sample_exec_[b], g_sam_sample_[b]);
+        free_ge(g_dec_greedy_exec_);
+        free_ge(g_dec_sample_exec_);
+        free_ge(g_while_greedy_exec_);
+        free_ge(g_while_sample_exec_);
+        free_ge(g_spec_greedy_exec_);
+        free_ge(g_spec_sample_exec_);
+        free_ge(g_spec_while_greedy_exec_);
+        free_ge(g_spec_while_sample_exec_);
+        for (int b = 0; b < kNumSamBuckets; ++b) {
+            free_ge(g_sam_greedy_exec_[b]);
+            free_ge(g_sam_sample_exec_[b]);
         }
         destroy_batch_graphs();
     }
@@ -5483,10 +5536,11 @@ private:
 
     void ensure_decode_graph(bool greedy) {
         cudaGraphExec_t& exec = greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_;
-        cudaGraph_t&     gr   = greedy ? g_dec_greedy_      : g_dec_sample_;
         if (exec != nullptr) return;
         ensure_qsa_kv_committed_locked(std::max(cur_pos_ + 1, nemo_launch::kKvPageSize));
 
+        LocalGraphGuard gr_guard{};
+        cudaGraph_t& gr = gr_guard.g;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
         const auto dsa_handles = create_dsa_cond_handles(gr);
@@ -5526,10 +5580,11 @@ private:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
     void ensure_while_graph(bool greedy) {
         cudaGraphExec_t& exec = greedy ? g_while_greedy_exec_ : g_while_sample_exec_;
-        cudaGraph_t&     gr   = greedy ? g_while_greedy_      : g_while_sample_;
         if (exec != nullptr) return;
         ensure_qsa_kv_committed_locked(std::max(cur_pos_ + 1, nemo_launch::kKvPageSize));
 
+        LocalGraphGuard gr_guard{};
+        cudaGraph_t& gr = gr_guard.g;
         OPTC_CK(cudaGraphCreate(&gr, 0));
         cudaGraphConditionalHandle handle{};
         OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr, 1, cudaGraphCondAssignDefault));
@@ -5626,7 +5681,6 @@ private:
     void ensure_spec_while_graph(bool greedy) {
         if (!drafter_enabled_) return;
         cudaGraphExec_t& exec = greedy ? g_spec_while_greedy_exec_ : g_spec_while_sample_exec_;
-        cudaGraph_t&     gr   = greedy ? g_spec_while_greedy_      : g_spec_while_sample_;
         if (exec != nullptr) return;
 
         const int B_draft  = dflash_cfg_.block_size;
@@ -5634,6 +5688,8 @@ private:
         const bool use_async_commit = use_tree_dflash_ && optc_nemo_async_tree_commit();
         ensure_qsa_kv_committed_locked(std::max(cur_pos_ + B_verify, nemo_launch::kKvPageSize));
 
+        LocalGraphGuard gr_guard{};
+        cudaGraph_t& gr = gr_guard.g;
         OPTC_CK(cudaGraphCreate(&gr, 0));
         cudaGraphConditionalHandle handle{};
         OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr, 1, cudaGraphCondAssignDefault));
@@ -5827,12 +5883,13 @@ private:
     void ensure_spec_graph(bool greedy) {
         if (!drafter_enabled_) return;
         cudaGraphExec_t& exec = greedy ? g_spec_greedy_exec_ : g_spec_sample_exec_;
-        cudaGraph_t&     gr   = greedy ? g_spec_greedy_      : g_spec_sample_;
         if (exec != nullptr) return;
 
         const int B_draft  = dflash_cfg_.block_size;
         const int B_verify = use_tree_dflash_ ? dflash_tree_verify_size_ : B_draft;
         ensure_qsa_kv_committed_locked(std::max(cur_pos_ + B_verify, nemo_launch::kKvPageSize));
+        LocalGraphGuard gr_guard{};
+        cudaGraph_t& gr = gr_guard.g;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
         const auto dsa_handles = create_dsa_cond_handles(gr, /*T_graph=*/B_verify, /*is_sam_graph=*/false);
@@ -5938,18 +5995,22 @@ private:
     }
 
     // ========================================================================
-    // Phase D: Bucketed `SAM K=63` Code-Edit Speculation (`T_b in {8, 16, 32, 64}`)
+    // Phase D + SS-2: Bucketed `SAM K=63` / Hydra Verify (`T_b in {4, 8, 16, 24, 32, 48, 64}`)
+    // Exact `T=4` avoids padding Hydra K=3 (`n_verify=4`) into `T_b=8` (-0.93 ms ceiling win!).
     // ========================================================================
     static int sam_bucket_size(int b) noexcept {
-        static constexpr int kSizes[nemo_launch::kSamBuckets] = {8, 16, 32, 64};
+        static constexpr int kSizes[kNumSamBuckets] = {4, 8, 16, 24, 32, 48, 64};
         return kSizes[b];
     }
 
     static int choose_sam_bucket(int T) noexcept {
-        if (T <= 8)  return 0;
-        if (T <= 16) return 1;
-        if (T <= 32) return 2;
-        if (T <= 64) return 3;
+        if (T <= 4)  return 0;
+        if (T <= 8)  return 1;
+        if (T <= 16) return 2;
+        if (T <= 24) return 3;
+        if (T <= 32) return 4;
+        if (T <= 48) return 5;
+        if (T <= 64) return 6;
         return -1;
     }
 
@@ -5976,17 +6037,24 @@ private:
 
     cudaGraphExec_t ensure_sam_graph(int bucket, bool greedy) {
         if (cold_kv_tier3_active()) return nullptr;
+        if (bucket < 0 || bucket >= kNumSamBuckets) return nullptr;
         cudaGraphExec_t& exec = greedy ? g_sam_greedy_exec_[bucket] : g_sam_sample_exec_[bucket];
-        cudaGraph_t&     gr   = greedy ? g_sam_greedy_[bucket]      : g_sam_sample_[bucket];
         if (exec != nullptr) return exec;
+
+        const int T = sam_bucket_size(bucket);
+        if (T > T_max_ || T > logits_rows_ ||
+            (n_gdp_layers_ > 0 && T > gdp_sam_commit_cache_.T_cap)) {
+            return nullptr;
+        }
 
         size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (256ULL << 20)) {
             return nullptr; // VRAM tight (e.g. 512K-1M): cleanly fall back to eager SAM verify!
         }
 
-        const int T = sam_bucket_size(bucket);
         ensure_qsa_kv_committed_locked(std::max(cur_pos_ + T, nemo_launch::kKvPageSize));
+        LocalGraphGuard gr_guard{};
+        cudaGraph_t& gr = gr_guard.g;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
         OPTC_CK(cudaGraphCreate(&gr, 0));
         const auto dsa_handles = create_dsa_cond_handles(gr, /*T_graph=*/T, /*is_sam_graph=*/true);
@@ -6021,78 +6089,100 @@ private:
         return exec;
     }
 
-    // Lossless `SAM K<=63` Burst Verification (`TVD = 0` exact for greedy & stochastic!)
-    // Uses read-only GDP verify + 1-launch 32L `gdp_commit_linear_all_layers` + zero-rollback NoPE KV
-    // + exact-`n_commit` DFlash-2 KV ring ingest so Tree-DFlash2 resumes seamlessly on prose!
-    int sam_verify_burst_locked(
+    struct SamVerifyInFlight {
+        int32_t toks[nemo_launch::kMaxSamTokens]{};
+        int32_t poss[nemo_launch::kMaxSamTokens]{};
+        int32_t draft_cands[nemo_launch::kMaxSamTokens]{};
+        nemo_launch::SampleParamsDevice sp{};
+        int32_t zpen = 0;
+        int K = 0;
+        int n_verify = 0;
+    };
+
+    void sam_verify_launch_locked(
         int32_t anchor,
         const int32_t* draft_cands,
         int K,
         const nemo_launch::SampleParamsDevice& sp,
         bool greedy,
-        int32_t* out_emitted, // [K + 1]
-        int& out_accepted
+        SamVerifyInFlight& st_in
     ) {
-        const int n_verify = K + 1;
-        int32_t toks[nemo_launch::kMaxSamTokens];
-        int32_t poss[nemo_launch::kMaxSamTokens];
-        toks[0] = anchor;
-        for (int i = 0; i < K; ++i) toks[1 + i] = draft_cands[i];
-        for (int i = 0; i < n_verify; ++i) poss[i] = cur_pos_ + i;
+        sync_hydra_h0_to_main_locked();
+        st_in.K        = K;
+        st_in.n_verify = K + 1;
+        st_in.sp       = sp;
+        st_in.zpen     = 0;
+        st_in.toks[0]  = anchor;
+        for (int i = 0; i < K; ++i) {
+            st_in.draft_cands[i] = draft_cands[i];
+            st_in.toks[1 + i]    = draft_cands[i];
+        }
+        for (int i = 0; i < st_in.n_verify; ++i) {
+            st_in.poss[i] = cur_pos_ + i;
+        }
 
-        const int32_t zpen = 0;
-        OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
-        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &zpen, sizeof(zpen), cudaMemcpyHostToDevice, st_main_));
-
-        bool ran_graphed = false;
-        const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(n_verify) : -1;
+        const int bucket = optc_nemo_sam_graphs_enabled() ? choose_sam_bucket(st_in.n_verify) : -1;
         const int sam_commit_slots = cur_pos_ + std::max(
-            n_verify,
-            (bucket >= 0 && cur_pos_ + sam_bucket_size(bucket) <= max_ctx_) ? sam_bucket_size(bucket) : n_verify);
+            st_in.n_verify,
+            (bucket >= 0 && cur_pos_ + sam_bucket_size(bucket) <= max_ctx_)
+                ? sam_bucket_size(bucket) : st_in.n_verify);
         ensure_qsa_kv_committed_locked(sam_commit_slots);
+
+        cudaGraphExec_t exec = nullptr;
+        int T_b = st_in.n_verify;
         if (bucket >= 0) {
-            const int T_b = sam_bucket_size(bucket);
-            if (cur_pos_ + T_b <= max_ctx_) {
-                for (int i = n_verify; i < T_b; ++i) {
-                    toks[i] = toks[n_verify - 1];
-                    poss[i] = cur_pos_ + i;
-                }
-                OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(T_b) * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, st_main_));
-                OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(T_b) * sizeof(int32_t),
-                                        cudaMemcpyHostToDevice, st_main_));
-                cudaGraphExec_t exec = ensure_sam_graph(bucket, greedy);
-                if (exec != nullptr) {
-                    OPTC_CK(cudaGraphLaunch(exec, st_main_));
-                    ran_graphed = true;
-                }
+            const int cand_tb = sam_bucket_size(bucket);
+            if (cur_pos_ + cand_tb <= max_ctx_) {
+                exec = ensure_sam_graph(bucket, greedy);
+                if (exec != nullptr) T_b = cand_tb;
             }
         }
-        if (!ran_graphed) {
-            OPTC_CK(cudaMemcpyAsync(d_tok_in_, toks, static_cast<size_t>(n_verify) * sizeof(int32_t),
+
+        OPTC_CK(cudaMemcpyAsync(d_sp_, &st_in.sp, sizeof(st_in.sp), cudaMemcpyHostToDevice, st_main_));
+        OPTC_CK(cudaMemcpyAsync(d_use_pen_, &st_in.zpen, sizeof(st_in.zpen), cudaMemcpyHostToDevice, st_main_));
+
+        if (exec != nullptr) {
+            for (int i = st_in.n_verify; i < T_b; ++i) {
+                st_in.toks[i] = st_in.toks[st_in.n_verify - 1];
+                st_in.poss[i] = cur_pos_ + i;
+            }
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(T_b) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
-            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, poss, static_cast<size_t>(n_verify) * sizeof(int32_t),
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(T_b) * sizeof(int32_t),
                                     cudaMemcpyHostToDevice, st_main_));
-            forward_target(n_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
+            OPTC_CK(cudaGraphLaunch(exec, st_main_));
+        } else {
+            OPTC_CK(cudaMemcpyAsync(d_tok_in_, st_in.toks, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main_));
+            OPTC_CK(cudaMemcpyAsync(d_pos_ids_, st_in.poss, static_cast<size_t>(st_in.n_verify) * sizeof(int32_t),
+                                    cudaMemcpyHostToDevice, st_main_));
+            forward_target(st_in.n_verify, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                            /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                            /*compute_logits=*/true, /*is_tree_verify=*/false,
                            nullptr, nullptr, /*is_sam_verify=*/true);
             nemo_launch::launch_sample_logits(
                 d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
                 d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
-                n_verify, V_, greedy, st_main_);
+                st_in.n_verify, V_, greedy, st_main_);
         }
         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+    }
+
+    int sam_verify_finish_locked(
+        const SamVerifyInFlight& st_in,
+        int32_t* out_emitted, // [K + 1]
+        int& out_accepted
+    ) {
         wddm_safe_wait_event(ev_done_);
 
         int accepted = 0;
-        for (int i = 0; i < K; ++i) {
+        for (int i = 0; i < st_in.K; ++i) {
             const int32_t pt = h_mapped_io_->out_tok[i];
             out_emitted[i] = pt;
             if (is_eos_token(pt)) {
                 break;
             }
-            if (pt == draft_cands[i]) {
+            if (pt == st_in.draft_cands[i]) {
                 accepted += 1;
             } else {
                 break;
@@ -6109,30 +6199,55 @@ private:
                 gdp_sam_commit_cache_, nullptr, n_commit, st_main_);
         }
         if (hydra_enabled_) {
+            // OP-1/3: Extract Hydra h0 on `st_hydra_` CONCURRENTLY with 32L GDP commit on `st_main_`!
+            // `ev_done_` already synced `d_streams_` on host, and `sync_hydra_h0_to_main_locked()`
+            // protects `d_streams_` before any non-Hydra overwrite on `st_main_`.
+            cudaStream_t h_st = (optc_nemo_hydra_overlap() && st_hydra_ != nullptr) ? st_hydra_ : st_main_;
             OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
-                d_streams_, d_readout_logit_, accepted, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                d_streams_, d_readout_logit_, accepted, T_max_, hydra_.d_h0_bf16(), H_, h_st));
             hydra_.set_h0_valid(true);
+            if (h_st != st_main_) {
+                OPTC_CK(cudaEventRecord(ev_hydra_h0_done_, h_st));
+                hydra_h0_event_pending_ = true;
+            }
         }
         // Sync DFlash-2 5L context KV rings with ONLY `n_commit` accepted taps (`d_pos_ids_[0..n_commit-1]` is intact!)
         if (drafter_enabled_) {
             dflash2_ingest_ctx_kv(n_commit, d_pos_ids_, st_main_);
             if (optc_nemo_dflash_l4_sparse() && d_dflash_l4_topk_ != nullptr &&
                 n_qsa_layers_ > 0 && cur_pos_ + accepted >= idx_budget_) {
-                const bool stride_on = (kv_retrieve_stride_ > 1) && (n_verify <= stride_topk_cap_) && (d_dsa_topk_prev_ != nullptr);
+                const bool stride_on = (kv_retrieve_stride_ > 1) && (st_in.n_verify <= stride_topk_cap_) && (d_dsa_topk_prev_ != nullptr);
                 const int32_t* last_qsa_topk = stride_on
                     ? (d_dsa_topk_prev_ + static_cast<size_t>(n_qsa_layers_ - 1) * stride_topk_layer_elems_)
                     : d_dsa_topk_;
                 nemo_launch::launch_nemo_copy_dsa_topk_win_row(
                     last_qsa_topk, nullptr, nullptr, nullptr,
-                    d_dflash_l4_topk_, idx_budget_, n_verify, accepted, st_main_);
+                    d_dflash_l4_topk_, idx_budget_, st_in.n_verify, accepted, st_main_);
             }
         }
         cur_pos_ += n_commit;
         if (live_valid_) {
-            live_tokens_.insert(live_tokens_.end(), toks, toks + n_commit);
+            live_tokens_.insert(live_tokens_.end(), st_in.toks, st_in.toks + n_commit);
             if (static_cast<int>(live_tokens_.size()) != cur_pos_) live_valid_ = false;
         }
         return n_commit;
+    }
+
+    // Lossless `SAM K<=63` Burst Verification (`TVD = 0` exact for greedy & stochastic!)
+    // Uses read-only GDP verify + 1-launch 32L `gdp_commit_linear_all_layers` + zero-rollback NoPE KV
+    // + exact-`n_commit` DFlash-2 KV ring ingest so Tree-DFlash2 resumes seamlessly on prose!
+    int sam_verify_burst_locked(
+        int32_t anchor,
+        const int32_t* draft_cands,
+        int K,
+        const nemo_launch::SampleParamsDevice& sp,
+        bool greedy,
+        int32_t* out_emitted, // [K + 1]
+        int& out_accepted
+    ) {
+        SamVerifyInFlight inflight{};
+        sam_verify_launch_locked(anchor, draft_cands, K, sp, greedy, inflight);
+        return sam_verify_finish_locked(inflight, out_emitted, out_accepted);
     }
 
     // ========================================================================
@@ -7759,6 +7874,7 @@ private:
         bool greedy,
         int32_t use_pen
     ) {
+        sync_hydra_h0_to_main_locked();
         OPTC_CK(cudaMemcpyAsync(d_sp_, &sp, sizeof(sp), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_use_pen_, &use_pen, sizeof(use_pen), cudaMemcpyHostToDevice, st_main_));
 
@@ -7819,7 +7935,7 @@ private:
                         }
                         if (hydra_enabled_) {
                             OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
-                                d_streams_, d_readout_logit_, total - 1, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                                d_streams_, d_readout_logit_, total - 1, T_max_, hydra_.d_h0_bf16(), H_, st_main_));
                             hydra_.set_h0_valid(true);
                         }
                         OPTC_CK(cudaMemcpyAsync(
@@ -7876,7 +7992,7 @@ private:
             if (is_last_chunk) {
                 if (hydra_enabled_) {
                     OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
-                        d_streams_, d_readout_logit_, len - 1, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                        d_streams_, d_readout_logit_, len - 1, T_max_, hydra_.d_h0_bf16(), H_, st_main_));
                     hydra_.set_h0_valid(true);
                 }
                 nemo_launch::launch_sample_logits(
@@ -7913,6 +8029,7 @@ private:
         bool greedy,
         int32_t use_pen
     ) {
+        sync_hydra_h0_to_main_locked();
         ensure_qsa_kv_committed_locked(cur_pos_ + 1);
         const int32_t pos = cur_pos_;
         OPTC_CK(cudaMemcpyAsync(d_tok_in_, &in_tok, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
@@ -7949,7 +8066,7 @@ private:
         OPTC_CK(cudaGraphLaunch(greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_, st_main_));
         if (hydra_enabled_) {
             OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
-                d_streams_, d_readout_logit_, 0, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                d_streams_, d_readout_logit_, 0, T_max_, hydra_.d_h0_bf16(), H_, st_main_));
             hydra_.set_h0_valid(true);
         }
         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
@@ -7970,6 +8087,7 @@ private:
         JsonSchemaFsm* solo_fsm = nullptr
     ) {
         if (out_raw_stashed != nullptr) *out_raw_stashed = false;
+        sync_hydra_h0_to_main_locked();
         hydra_.invalidate_h0();
         init_batch_scratch_locked();
         ensure_qsa_kv_committed_locked(cur_pos_ + 1);
@@ -8417,7 +8535,34 @@ public:
             st.token_logprobs.reserve(static_cast<size_t>(std::min(max_gen, 8192)));
         }
 
-        auto emit_token = [&](int32_t tid, const GpuTokenLogprobPod* precomputed_pod = nullptr) -> bool {
+        // Exp #4: Training-free context-copy logit bias ring (0 B / 0 ns when OPTC_HYDRA_COPY_BIAS == 0!)
+        const bool hydra_copy_bias_on = hydra_enabled_ && (hydra_.config().default_copy_bias > 0.0f);
+        const int  hydra_copy_window  = hydra_copy_bias_on ? optc_nemo_hydra_copy_window() : 0;
+        std::vector<int32_t> hydra_copy_ring;
+        bool hydra_copy_dirty = false;
+        auto hydra_copy_push_span = [&](const int32_t* ptr, size_t n) {
+            if (!hydra_copy_bias_on || ptr == nullptr || n == 0) return;
+            const size_t w = static_cast<size_t>(hydra_copy_window);
+            if (n >= w) {
+                hydra_copy_ring.assign(ptr + (n - w), ptr + n);
+            } else {
+                hydra_copy_ring.insert(hydra_copy_ring.end(), ptr, ptr + n);
+                if (hydra_copy_ring.size() > w) {
+                    hydra_copy_ring.erase(
+                        hydra_copy_ring.begin(),
+                        hydra_copy_ring.begin() + static_cast<ptrdiff_t>(hydra_copy_ring.size() - w));
+                }
+            }
+            hydra_copy_dirty = true;
+        };
+        if (hydra_copy_bias_on) {
+            hydra_.clear_copy_context();
+            hydra_copy_ring.reserve(static_cast<size_t>(hydra_copy_window) + 64ULL);
+            hydra_copy_push_span(prompt_ids.data(), prompt_ids.size());
+        }
+
+        auto emit_token = [&](int32_t tid, const GpuTokenLogprobPod* precomputed_pod = nullptr,
+                              bool push_sam = true, bool push_hydra_copy = true) -> bool {
             if (is_eos_token(tid)) {
                 hit_eos = true;
                 return false;
@@ -8442,7 +8587,8 @@ public:
                 if (req.on_token_logprob) req.on_token_logprob(lstep);
                 st.token_logprobs.push_back(std::move(lstep));
             }
-            if (sam_active) session_sam_->push_token(tid);
+            if (sam_active && push_sam) session_sam_->push_token(tid);
+            if (hydra_copy_bias_on && push_hydra_copy) hydra_copy_push_span(&tid, 1);
             solo_emitted_ids.push_back(tid);
             if (solo_fsm) {
                 (void)solo_fsm->advance_token(tid);
@@ -8554,6 +8700,9 @@ public:
             }
             if (sam_active && !wrap_safe_ids.empty()) {
                 session_sam_->push_tokens(wrap_safe_ids.data(), wrap_safe_ids.size());
+            }
+            if (hydra_copy_bias_on && !wrap_safe_ids.empty()) {
+                hydra_copy_push_span(wrap_safe_ids.data(), wrap_safe_ids.size());
             }
             if (live_valid_) {
                 live_tokens_.insert(live_tokens_.end(), inject_seq.begin(), inject_seq.end());
@@ -8747,45 +8896,154 @@ public:
             }
 
             // Path A0: Hydra-EAGLE Arch C (`hydra_eagle_archc_v1`) CUDA-Graphed Chain + Bucketed Linear Verify
+            // OP-1/3: Overlaps `st_hydra_` (`extract_h0 + Hydra graph`) || `st_main_` (32L GDP commit), AND
+            // pipelines next round's `sam_verify_launch_locked` on `st_main_` before host `emit_token` SSE callbacks!
+            // Exp #4: Feeds recent context tokens into `hydra_.set_copy_context(...)` when `OPTC_HYDRA_COPY_BIAS > 0`.
             if (hydra_enabled_ && hydra_.h0_valid() && d_embed_w_ != nullptr && greedy && !has_fsm &&
                 use_pen == 0 && !cold_kv_tier3_active() && chunk_token_cap >= 2 &&
                 cur_pos_ + hydra_.block_size() + 2 <= max_ctx_) {
+                const bool hydra_ovl_on = optc_nemo_hydra_overlap() && (st_hydra_ != nullptr);
+                cudaStream_t hydra_st = hydra_ovl_on ? st_hydra_ : st_main_;
+                auto sync_hydra_copy_ctx = [&]() {
+                    if (hydra_copy_bias_on && hydra_copy_dirty) {
+                        hydra_.set_copy_context(
+                            hydra_copy_ring.data(), static_cast<int>(hydra_copy_ring.size()), hydra_st);
+                        hydra_copy_dirty = false;
+                    }
+                };
+
                 int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
                 int hydra_k = 0;
-                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, nullptr, st_main_);
+                sync_hydra_copy_ctx();
+                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, nullptr, hydra_st);
+                if (hydra_st == st_hydra_) hydra_h0_event_pending_ = false;
                 const int k_run = std::min(hydra_k, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
                 if (k_run >= 1) {
-                    int32_t hydra_emitted[nemo_launch::kMaxSamTokens];
-                    int hydra_acc = 0;
-                    const int n_commit = sam_verify_burst_locked(
-                        next_tok, hydra_cands, k_run, sp, /*greedy=*/true, hydra_emitted, hydra_acc);
-                    st.spec_rounds   += 1;
-                    st.spec_drafted  += k_run;
-                    st.spec_accepted += hydra_acc;
-                    st.spec_emitted  += n_commit;
-                    if (req.logprobs && n_commit > 0) {
-                        const int lp_n = std::min(n_commit, kLogprobsMaxRows);
-                        nemo_launch::launch_nemo_gpu_top_logprobs(
-                            d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
-                            lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
-                        OPTC_CK(cudaMemcpyAsync(
-                            h_lp_out_pinned_, d_lp_out_,
-                            static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
-                            cudaMemcpyDeviceToHost, st_main_));
-                        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
-                        wddm_safe_wait_event(ev_done_);
+                    const bool can_pipeline_loop =
+                        hydra_ovl_on && !req.logprobs && !stop_filter.active() && !in_think;
+                    if (!can_pipeline_loop) {
+                        int32_t hydra_emitted[nemo_launch::kMaxSamTokens];
+                        int hydra_acc = 0;
+                        const int n_commit = sam_verify_burst_locked(
+                            next_tok, hydra_cands, k_run, sp, /*greedy=*/true, hydra_emitted, hydra_acc);
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += k_run;
+                        st.spec_accepted += hydra_acc;
+                        st.spec_emitted  += n_commit;
+                        if (req.logprobs && n_commit > 0) {
+                            const int lp_n = std::min(n_commit, kLogprobsMaxRows);
+                            nemo_launch::launch_nemo_gpu_top_logprobs(
+                                d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                                lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
+                            OPTC_CK(cudaMemcpyAsync(
+                                h_lp_out_pinned_, d_lp_out_,
+                                static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
+                                cudaMemcpyDeviceToHost, st_main_));
+                            OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                            wddm_safe_wait_event(ev_done_);
+                        }
+                        for (int k = 0; k < n_commit; ++k) {
+                            next_tok = hydra_emitted[k];
+                            if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
+                            if (st.completion_tokens >= max_gen) break;
+                        }
+                        if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                            st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
+                            hit_eos = false;
+                            next_tok = inject_think_wrap(/*pending_anchor=*/-1);
+                            if (client_ok && st.completion_tokens < max_gen) {
+                                (void)emit_token(next_tok);
+                            }
+                        }
+                        continue;
                     }
-                    for (int k = 0; k < n_commit; ++k) {
-                        next_tok = hydra_emitted[k];
-                        if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
-                        if (st.completion_tokens >= max_gen) break;
-                    }
-                    if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
-                        st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
-                        hit_eos = false;
-                        next_tok = inject_think_wrap(/*pending_anchor=*/-1);
-                        if (client_ok && st.completion_tokens < max_gen) {
-                            (void)emit_token(next_tok);
+
+                    // Pipelined OP-1/3 loop:
+                    //   1) `sam_verify_finish_locked` launches 32L GDP commit (`st_main_`) || `extract_h0` (`st_hydra_`)
+                    //   2) Next Hydra graph runs on `st_hydra_` CONCURRENTLY with 32L GDP commit on `st_main_`
+                    //   3) Next `sam_verify_launch_locked` starts on `st_main_` BEFORE CPU `emit_token` SSE callbacks!
+                    SamVerifyInFlight inflight{};
+                    sam_verify_launch_locked(next_tok, hydra_cands, k_run, sp, /*greedy=*/true, inflight);
+                    while (true) {
+                        int32_t hydra_emitted[nemo_launch::kMaxSamTokens];
+                        int hydra_acc = 0;
+                        const int n_commit = sam_verify_finish_locked(inflight, hydra_emitted, hydra_acc);
+                        st.spec_rounds   += 1;
+                        st.spec_drafted  += inflight.K;
+                        st.spec_accepted += hydra_acc;
+                        st.spec_emitted  += n_commit;
+
+                        bool eos_in_batch = false;
+                        for (int k = 0; k < n_commit; ++k) {
+                            if (is_eos_token(hydra_emitted[k])) {
+                                eos_in_batch = true;
+                                break;
+                            }
+                        }
+                        const int rem_after = max_gen - (st.completion_tokens + n_commit);
+                        const bool basic_next_ok =
+                            !eos_in_batch &&
+                            (rem_after >= 2) &&
+                            (cur_pos_ + hydra_.block_size() + 2 <= max_ctx_) &&
+                            !can_promote_solo_now();
+
+                        bool pushed_sam = false;
+                        bool sam_wants_next = false;
+                        if (basic_next_ok && sam_active) {
+                            session_sam_->push_tokens(hydra_emitted, static_cast<size_t>(n_commit));
+                            pushed_sam = true;
+                            if (rem_after >= sam_min_k_prop + 1) {
+                                const int probe_rem = std::min(
+                                    sam_max_k_, std::min(rem_after - 1, max_ctx_ - cur_pos_ - 3));
+                                if (probe_rem >= sam_min_k_prop) {
+                                    int32_t probe_buf[nemo_launch::kMaxSamTokens];
+                                    SamMatchInfo pinfo{};
+                                    const int kp = sam_propose_bounded(
+                                        probe_buf, probe_rem, eff_sam_min_match, &pinfo);
+                                    if (kp >= sam_min_k_prop &&
+                                        (!bayesian_on || bayesian_would_prefer_sam_const(
+                                            /*is_sampled=*/false, can_use_dflash, kp, pinfo.match_len, probe_rem))) {
+                                        sam_wants_next = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        bool pushed_copy = false;
+                        if (basic_next_ok && !sam_wants_next && hydra_copy_bias_on) {
+                            hydra_copy_push_span(hydra_emitted, static_cast<size_t>(n_commit));
+                            pushed_copy = true;
+                        }
+
+                        bool launched_next = false;
+                        if (basic_next_ok && !sam_wants_next) {
+                            const int32_t next_anchor = hydra_emitted[n_commit - 1];
+                            sync_hydra_copy_ctx();
+                            int32_t next_cands[hydra_launch::kMaxHydraHeads];
+                            int next_k = 0;
+                            hydra_.draft_chain_to_host(next_anchor, next_cands, next_k, d_embed_w_, nullptr, hydra_st);
+                            hydra_h0_event_pending_ = false;
+                            const int next_k_run = std::min(next_k, std::min(rem_after - 1, max_ctx_ - cur_pos_ - 3));
+                            if (next_k_run >= 1) {
+                                sam_verify_launch_locked(next_anchor, next_cands, next_k_run, sp, /*greedy=*/true, inflight);
+                                launched_next = true;
+                            }
+                        }
+
+                        for (int k = 0; k < n_commit; ++k) {
+                            next_tok = hydra_emitted[k];
+                            if (!emit_token(next_tok, nullptr, /*push_sam=*/!pushed_sam, /*push_hydra_copy=*/!pushed_copy)) break;
+                            if (st.completion_tokens >= max_gen) break;
+                        }
+
+                        if (!launched_next) {
+                            break;
+                        }
+                        if (!client_ok || hit_eos || hit_user_stop || st.completion_tokens >= max_gen) {
+                            wddm_safe_wait_event(ev_done_);
+                            live_valid_ = false;
+                            hydra_.invalidate_h0();
+                            break;
                         }
                     }
                     continue;
@@ -9146,6 +9404,7 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             if (!req.logprobs && !has_fsm && !drafter_enabled_ && !use_solo_rep_pen &&
                 optc_nemo_while_decode() && !cold_kv_tier3_active() && chunk_token_cap >= 2) {
+                sync_hydra_h0_to_main_locked();
                 hydra_.invalidate_h0();
                 const int steps = std::min(chunk_token_cap, sam_hot ? 1 : effective_while_chunk_steps(cur_pos_));
                 ensure_qsa_kv_committed_locked(cur_pos_ + steps);
@@ -9321,6 +9580,7 @@ public:
 
         auto t_dec1 = std::chrono::steady_clock::now();
         st.decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+        sync_hydra_h0_to_main_locked();
 
         // Zero-loss c=1 -> c=2 Promotion Handoff (DO NOT flush utf8_carry / stop_filter!)
         if (promoted_out) {
@@ -9819,6 +10079,7 @@ public:
                 return true;
             };
 
+            if (sam_max_k_ >= 3 && !check_sam_parity(sp, /*is_greedy_chk=*/true, 3, "greedy-b4")) return false;
             if (!check_sam_parity(sp, /*is_greedy_chk=*/true, 7, "greedy-b8")) return false;
             if (sam_max_k_ >= 31 && max_ctx_ >= 64) {
                 if (!check_sam_parity(sp, /*is_greedy_chk=*/true, 31, "greedy-b32")) return false;
@@ -10264,6 +10525,7 @@ public:
 
     BatchStepResult submit_batch_step(const BatchStepPlan& plan) override {
         std::lock_guard<std::mutex> lk(mu_);
+        sync_hydra_h0_to_main_locked();
         const auto t_step0 = std::chrono::steady_clock::now();
         BatchStepResult res{};
         if (!batch_ready_) {
@@ -10994,6 +11256,7 @@ public:
         }
 
         sync_pending_snapshot_locked();
+        sync_hydra_h0_to_main_locked();
         if (st_main_) {
             OPTC_CK(cudaStreamSynchronize(st_main_));
         }
@@ -11918,10 +12181,6 @@ private:
                 cudaGraphExecDestroy(batch_decode_graphs_[b].exec);
                 batch_decode_graphs_[b].exec = nullptr;
             }
-            if (batch_decode_graphs_[b].graph) {
-                cudaGraphDestroy(batch_decode_graphs_[b].graph);
-                batch_decode_graphs_[b].graph = nullptr;
-            }
         }
         destroy_batch_spec_graphs();
         batch_graph_kv_pool_base_ = nullptr;
@@ -12650,12 +12909,13 @@ private:
         graph_csr.use_pen     = d_batch_pen_use_pen_;
         graph_csr.overflow    = d_batch_pen_overflow_flags_;
 
+        LocalGraphGuard gr_guard{};
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_target_batch(
             /*R_total=*/B, /*n_seqs=*/0, /*n_emit=*/B, /*is_decode=*/true,
             /*max_pos_in_step=*/0, kv_desc, graph_csr, d_batch_out_tok_mapped_, st_main_);
-        OPTC_CK(cudaStreamEndCapture(st_main_, &entry.graph));
-        OPTC_CK(cudaGraphInstantiate(&entry.exec, entry.graph, nullptr, nullptr, 0));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr_guard.g));
+        OPTC_CK(cudaGraphInstantiate(&entry.exec, gr_guard.g, nullptr, nullptr, 0));
         return entry.exec;
     }
 
@@ -14689,6 +14949,7 @@ private:
     cudaStream_t st_rtr_    = nullptr;
     cudaStream_t st_if_cap_ = nullptr;
     cudaStream_t st_snap_   = nullptr;
+    cudaStream_t st_hydra_  = nullptr;
     cudaEvent_t  ev_done_          = nullptr;
     cudaEvent_t  ev_fork_          = nullptr;
     cudaEvent_t  ev_join_          = nullptr;
@@ -14702,6 +14963,8 @@ private:
     cudaEvent_t  ev_snap_start_    = nullptr;
     cudaEvent_t  ev_snap_gdp_done_ = nullptr;
     cudaEvent_t  ev_snap_all_done_ = nullptr;
+    cudaEvent_t  ev_hydra_h0_done_ = nullptr;
+    bool         hydra_h0_event_pending_ = false;
     bool         snap_in_flight_      = false;
     bool         snap_phase2_pending_ = false;
     PinnedHostBuf snap_pool_buf_;
@@ -14934,27 +15197,17 @@ private:
     nemo_launch::SpecWhileIoMapped* h_spec_while_io_ = nullptr;
     nemo_launch::SpecWhileIoMapped* d_spec_while_io_ = nullptr;
 
-    // CUDA Graphs
-    cudaGraph_t     g_dec_greedy_ = nullptr;
+    // CUDA Graphs (SS-1: raw cudaGraph_t templates destroyed immediately after cudaGraphInstantiate!)
     cudaGraphExec_t g_dec_greedy_exec_ = nullptr;
-    cudaGraph_t     g_dec_sample_ = nullptr;
     cudaGraphExec_t g_dec_sample_exec_ = nullptr;
-    cudaGraph_t     g_while_greedy_ = nullptr;
     cudaGraphExec_t g_while_greedy_exec_ = nullptr;
-    cudaGraph_t     g_while_sample_ = nullptr;
     cudaGraphExec_t g_while_sample_exec_ = nullptr;
-    cudaGraph_t     g_spec_greedy_ = nullptr;
     cudaGraphExec_t g_spec_greedy_exec_ = nullptr;
-    cudaGraph_t     g_spec_sample_ = nullptr;
     cudaGraphExec_t g_spec_sample_exec_ = nullptr;
-    cudaGraph_t     g_spec_while_greedy_ = nullptr;
     cudaGraphExec_t g_spec_while_greedy_exec_ = nullptr;
-    cudaGraph_t     g_spec_while_sample_ = nullptr;
     cudaGraphExec_t g_spec_while_sample_exec_ = nullptr;
-    cudaGraph_t     g_sam_greedy_[nemo_launch::kSamBuckets]{};
-    cudaGraphExec_t g_sam_greedy_exec_[nemo_launch::kSamBuckets]{};
-    cudaGraph_t     g_sam_sample_[nemo_launch::kSamBuckets]{};
-    cudaGraphExec_t g_sam_sample_exec_[nemo_launch::kSamBuckets]{};
+    cudaGraphExec_t g_sam_greedy_exec_[kNumSamBuckets]{};
+    cudaGraphExec_t g_sam_sample_exec_[kNumSamBuckets]{};
     std::unique_ptr<SessionSam> session_sam_;
     std::thread                 bg_warmup_thread_;
     std::atomic<bool>           bg_warmup_stop_{false};
@@ -15103,8 +15356,7 @@ private:
 
     // 11-Bucket Decode CUDA Graphs ({1,2,4,8,16,24,32,40,48,56,64}) + D3b A1 Batched-Spec Draft/Verify Graphs
     struct BatchDecodeGraphEntry {
-        cudaGraph_t     graph = nullptr;
-        cudaGraphExec_t exec  = nullptr;
+        cudaGraphExec_t exec = nullptr;
     };
     std::array<BatchDecodeGraphEntry, nemo_batch::kNemoBatchNumBuckets> batch_decode_graphs_{};
     std::unordered_map<uint32_t, cudaGraphExec_t> batch_draft_graphs_;
