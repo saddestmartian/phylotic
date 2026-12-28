@@ -21,6 +21,7 @@
 #include "optc/tokenizer.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
+#include "optc/hydra_drafter_runtime.hpp"
 
 #include "dense_hybrid_launchers.hpp"
 
@@ -1329,11 +1330,22 @@ public:
         // Open container and inspect exact weight footprint
         OptcReader rd(cfg_.model_path);
         std::unique_ptr<OptcReader> draft_rd;
+        size_t hydra_est_bytes = 0ULL;
         if (!cfg_.drafter_path.empty()) {
             draft_rd = std::make_unique<OptcReader>(cfg_.drafter_path);
-            dflash2_cfg_ = parse_dflash2_config(*draft_rd, shape_);
-            has_drafter_ = true;
-            n_taps_ = static_cast<int>(dflash2_cfg_.target_layer_ids.size());
+            if (is_hydra_archc_metadata(draft_rd->metadata_json())) {
+                has_hydra_   = true;
+                has_drafter_ = false;
+                n_taps_      = static_cast<int>(shape_.tap_layers.size());
+                for (const auto& e : draft_rd->entries()) {
+                    hydra_est_bytes += ((static_cast<size_t>(e.nbytes) + 255ULL) & ~255ULL);
+                }
+                hydra_est_bytes += (16ULL << 20); // scratch + margin
+            } else {
+                dflash2_cfg_ = parse_dflash2_config(*draft_rd, shape_);
+                has_drafter_ = true;
+                n_taps_ = static_cast<int>(dflash2_cfg_.target_layer_ids.size());
+            }
         } else {
             n_taps_ = static_cast<int>(shape_.tap_layers.size());
         }
@@ -1461,7 +1473,7 @@ public:
         // Exact SWA ring buffer bytes (fixed BF16, fits in 96 MiB L2 for 30B!)
         // Wave M5 Pillar 2: Reserve W+64 (`2112` on 30B, `+2.1 MiB`) so SAM K=63 rollback AND
         // bucketed Warm Short-Suffix Graphs (`T_bucket <= 64`) copy 0 bytes with zero ring corruption!
-        const int sam_pad = (has_drafter_ || sam_enabled_ || use_warm_graphs_)
+        const int sam_pad = (has_drafter_ || has_hydra_ || sam_enabled_ || use_warm_graphs_)
             ? std::max(64, has_drafter_ ? dflash2_cfg_.block_size : 64)
             : 0;
         use_zero_rollback_swa_ = (sam_pad > 0) && optc_muse_zero_rollback_swa() &&
@@ -1509,21 +1521,27 @@ public:
         const size_t want_kv = (n_global_ > 0) ? (static_cast<size_t>(want_pages) * global_per_page_bytes) : 0ULL;
         size_t scratch_bytes = compute_scratch_bytes(max_prefill_chunk_);
         size_t base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
+        if (has_hydra_ && vram_cap <= hydra_est_bytes) {
+            throw std::runtime_error(
+                "DenseHybridRunner VRAM cap (" + std::to_string(vram_cap >> 20) +
+                " MiB) exceeded by Hydra drafter (" + std::to_string(hydra_est_bytes >> 20) + " MiB)");
+        }
+        const size_t vram_budget_eff = vram_cap - hydra_est_bytes;
         if (cfg_.prefill_chunk_override <= 0) {
-            while (max_prefill_chunk_ > 256 && (base_fixed + want_kv) > vram_cap) {
+            while (max_prefill_chunk_ > 256 && (base_fixed + want_kv) > vram_budget_eff) {
                 max_prefill_chunk_ >>= 1;
                 scratch_bytes = compute_scratch_bytes(max_prefill_chunk_);
                 base_fixed = weights_bytes + swa_total_bytes + scratch_bytes + (48ULL << 20);
             }
         }
-        if (base_fixed > vram_cap) {
+        if (base_fixed > vram_budget_eff) {
             throw std::runtime_error("DenseHybridRunner VRAM budget exceeded before KV pool: need " +
                                      std::to_string(base_fixed >> 20) + " MiB, cap " +
-                                     std::to_string(vram_cap >> 20) + " MiB");
+                                     std::to_string(vram_budget_eff >> 20) + " MiB");
         }
         int num_pages = want_pages;
         if (n_global_ > 0 && global_per_page_bytes > 0) {
-            const size_t avail_for_kv = vram_cap - base_fixed;
+            const size_t avail_for_kv = vram_budget_eff - base_fixed;
             const int max_fit_pages = static_cast<int>(avail_for_kv / global_per_page_bytes);
             if (max_fit_pages < 1) {
                 throw std::runtime_error("DenseHybridRunner insufficient VRAM for even 1 Global KV page");
@@ -1549,6 +1567,8 @@ public:
         load_weights(rd);
         if (has_drafter_) {
             load_dflash2_weights(*draft_rd);
+        } else if (has_hydra_ && draft_rd) {
+            hydra_.load(*draft_rd, shape_.hidden_size, shape_.vocab_size, "layer_out", nullptr, 0ULL, 0ULL, st_main_);
         }
 
         // Allocate SWA ring buffers, Global NoPE paged KV, and execution scratch
@@ -1582,6 +1602,8 @@ public:
                    (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : ""))
                 : ("DFlash-2-B" + std::to_string(dflash2_cfg_.block_size) +
                    (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : ""));
+        } else if (has_hydra_) {
+            info_.drafter_label = hydra_.label() + (sam_enabled_ ? ("+SAM-K" + std::to_string(sam_max_k_)) : "");
         } else {
             info_.drafter_label = sam_enabled_ ? ("SAM-K" + std::to_string(sam_max_k_)) : "none";
         }
@@ -3420,6 +3442,8 @@ public:
                         live_draft_max_written_ = std::max(live_draft_max_written_, prompt_n + draft_extra_headroom);
                     }
                 }
+            } else {
+                hydra_.invalidate_h0();
             }
         } else if (!disk_exact_restored && tier2_best_slot >= 0 && tier2_reuse_n > 0 &&
                    tier2_reuse_n >= best_snap_lcp && tier2_reuse_n >= disk_snap_lcp) {
@@ -3456,6 +3480,7 @@ public:
                 }
             } else {
                 exact_ckpt_hit = true;
+                hydra_.invalidate_h0();
             }
         } else if (!disk_exact_restored && best_snap_node != RadixPrefixPool<DensePrefixSnapshot>::kInvalidNode &&
                    best_snap_lcp >= disk_snap_lcp) {
@@ -3480,6 +3505,8 @@ public:
                         ? (prompt_n + draft_extra_headroom)
                         : std::max(live_draft_max_written_, prompt_n);
                 }
+            } else {
+                hydra_.invalidate_h0();
             }
         } else if (disk_exact_restored ||
                    (disk_snap_lcp > 0 &&
@@ -3505,6 +3532,8 @@ public:
                         ? (prompt_n + draft_extra_headroom)
                         : std::max(live_draft_max_written_, prompt_n);
                 }
+            } else {
+                hydra_.invalidate_h0();
             }
         } else {
             // Cold prefill from position 0
@@ -3680,9 +3709,12 @@ public:
                 if (can_promote_now(cur_pos, emitted, max_gen)) {
                     promote_anchor_tok = next_tok;
                     promoted_out       = true;
-                } else if (cfg_.sam_enabled && sam_active && max_steps > 0) {
-                    // Lever #3: Persistent cross-request Online Bayesian Speculation Controller for SAM-only mode
-                    const bool use_bayesian = spec_ctrl_.config().bayesian_enabled;
+                } else if (((cfg_.sam_enabled && sam_active) ||
+                            (has_hydra_ && greedy_req && !has_fsm && !use_pen &&
+                             swa_ring_cap_ >= shape_.swa_window + hydra_.block_size() &&
+                             hydra_.block_size() <= max_prefill_chunk_)) && max_steps > 0) {
+                    // Lever #3: Persistent cross-request Online Bayesian Speculation Controller + Hydra-EAGLE Arch C
+                    const bool use_bayesian = cfg_.sam_enabled && sam_active && spec_ctrl_.config().bayesian_enabled;
                     int32_t cur_tok = next_tok;
                     while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
                         if (can_promote_now(cur_pos, emitted, max_gen)) {
@@ -3695,7 +3727,7 @@ public:
                         int32_t sam_draft[dense_sampler::kMaxSamTokens];
                         SamMatchInfo minfo{};
                         int k_prop = 0;
-                        if (max_k >= 2) {
+                        if (cfg_.sam_enabled && sam_active && max_k >= 2) {
                             const int probe_min_match = (use_bayesian && spec_ctrl_.config().sam_short_hit_enabled &&
                                                          !cfg_.sam_min_match_explicit)
                                 ? std::min(sam_min_match_, spec_ctrl_.config().sam_short_min_match_len)
@@ -3771,6 +3803,53 @@ public:
                             if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
                             continue;
                         }
+                        if (has_hydra_ && hydra_.h0_valid() && greedy_req && !has_fsm && !use_pen &&
+                            swa_ring_cap_ >= shape_.swa_window + hydra_.block_size() &&
+                            hydra_.block_size() <= max_prefill_chunk_ &&
+                            rem >= 2 && cur_pos + hydra_.block_size() + 2 <= max_ctx_) {
+                            int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
+                            int hydra_k = 0;
+                            // Parity note: matches Stage-1 `extract_embed_rows_bf16` (`apply_scaleless_norm=false`).
+                            auto decode_nvfp4_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
+                                dense_launch::launch_nvfp4_embed_lookup_norm(
+                                    d_tok, embed_.q4, embed_.s1, embed_.s2, d_row_out,
+                                    /*T=*/1, shape_.vocab_size, shape_.hidden_size,
+                                    /*apply_scaleless_norm=*/false, rms_norm_eps_, st_cb);
+                            };
+                            hydra_.draft_chain_to_host(cur_tok, hydra_cands, hydra_k, embed_.bf16, decode_nvfp4_1tok, st_main_);
+                            const int k_run = std::min(hydra_k, std::min(rem - 1, (max_ctx_ - 1) - cur_pos));
+                            if (k_run >= 1) {
+                                int32_t hydra_pred[dense_sampler::kMaxSamTokens];
+                                int n_commit = 0, bucket_t = 0;
+                                sam_verify_burst_locked(cur_tok, cur_pos, hydra_cands, k_run, /*greedy=*/true,
+                                                        hydra_pred, n_commit, bucket_t);
+                                const int acc = n_commit - 1;
+                                st.spec_rounds   += 1;
+                                st.spec_drafted  += k_run;
+                                st.spec_accepted += acc;
+                                live_tokens_.push_back(cur_tok);
+                                for (int j = 0; j < acc; ++j) live_tokens_.push_back(hydra_cands[j]);
+                                live_swa_max_written_ = std::max(live_swa_max_written_, cur_pos + bucket_t);
+                                live_logits_valid_    = (n_commit == 1);
+                                live_logits_pos_      = (n_commit == 1) ? cur_pos : -1;
+                                if (req.logprobs && n_commit > 0) {
+                                    extract_solo_gpu_logprobs_locked(nullptr, d_out_tok_, n_commit, req.top_logprobs);
+                                }
+                                bool keep_going = true;
+                                for (int j = 0; j < n_commit; ++j) {
+                                    if (emitted >= max_gen) { keep_going = false; break; }
+                                    st.spec_emitted += 1;
+                                    if (!emit_token(hydra_pred[j], req.logprobs ? &h_lp_out_pinned_[j] : nullptr)) {
+                                        keep_going = false;
+                                        break;
+                                    }
+                                }
+                                cur_pos += n_commit;
+                                cur_tok  = hydra_pred[acc];
+                                if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
+                                continue;
+                            }
+                        }
                         const int32_t fed_tok = cur_tok;
                         const auto t_p0 = std::chrono::steady_clock::now();
                         cur_tok = run_t1_graphed_step(fed_tok, cur_pos, use_pen);
@@ -3793,6 +3872,7 @@ public:
                         if (!emit_token(cur_tok)) break;
                     }
                 } else if (!req.logprobs && !has_fsm && max_steps > 0 && can_use_while_decode() && decode_graph_while_exec_[gi_req] != nullptr) {
+                    hydra_.invalidate_h0();
                     int32_t cur_tok = next_tok;
                     int rem_steps   = max_steps;
                     bool stop_early = false;
@@ -3904,6 +3984,7 @@ public:
                             break;
                         }
                         const int32_t fed_tok = next_tok;
+                        if (has_fsm) hydra_.invalidate_h0();
                         next_tok = has_fsm
                             ? run_t1_masked_step(fed_tok, cur_pos, *solo_fsm, use_pen)
                             : run_t1_graphed_step(fed_tok, cur_pos, use_pen);
@@ -6705,6 +6786,7 @@ private:
     }
 
     void reset_kv_only() {
+        hydra_.invalidate_h0();
         // Strict causal masking protects all reads from uninitialized future SWA slots,
         // so skip the 118 MiB memset by default (enable OPTC_MUSE_ZERO_KV_RESET=1 for debug).
         if (!optc_muse_zero_kv_reset()) return;
@@ -6724,6 +6806,7 @@ private:
         reset_kv_only();
         OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(shape_.vocab_size) * sizeof(int32_t), st_main_));
         token_counts_dirty_ = false;
+        hydra_.invalidate_h0();
     }
 
     void run_linear(
@@ -7213,6 +7296,15 @@ private:
                     if (has_drafter_) {
                         update_dflash2_ctx_kv(n_toks, st_main_);
                     }
+                    if (has_hydra_) {
+                        if (n_toks <= max_prefill_chunk_) {
+                            OPTC_CK(hydra_launch::select_row_bf16(
+                                d_h_, n_toks - 1, max_prefill_chunk_, hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+                            hydra_.set_h0_valid(true);
+                        } else {
+                            hydra_.invalidate_h0();
+                        }
+                    }
                     last_prefill_swa_max_written_ = start_pos + T_b;
                     return;
                 }
@@ -7235,6 +7327,11 @@ private:
                                     cudaMemcpyHostToDevice, st_main_));
             if (is_last_chunk) {
                 forward_tokens(chunk, /*head_last_only=*/true, /*capture_taps=*/need_draft_taps);
+                if (has_hydra_) {
+                    OPTC_CK(hydra_launch::select_row_bf16(
+                        d_h_, chunk - 1, max_prefill_chunk_, hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+                    hydra_.set_h0_valid(true);
+                }
             } else {
                 forward_layers(chunk, /*capture_taps=*/need_draft_taps, /*apply_final_norm=*/false);
             }
@@ -8077,6 +8174,15 @@ private:
         if (has_drafter_) {
             update_dflash2_ctx_kv(out_n_commit, st_main_);
         }
+        if (has_hydra_) {
+            if (acc < max_prefill_chunk_) {
+                OPTC_CK(hydra_launch::select_row_bf16(
+                    d_h_, acc, max_prefill_chunk_, hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+                hydra_.set_h0_valid(true);
+            } else {
+                hydra_.invalidate_h0();
+            }
+        }
     }
 
     // Wave M4-4b: Dynamic context-aware Spec-WHILE round chunking to guarantee < 200 ms/launch
@@ -8558,6 +8664,11 @@ private:
             std::atomic_thread_fence(std::memory_order_release);
 
             OPTC_CK(cudaGraphLaunch(decode_graph_t1_mapped_exec_[gi], st_main_));
+            if (has_hydra_) {
+                OPTC_CK(hydra_launch::select_row_bf16(
+                    d_h_, 0, max_prefill_chunk_, hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+                hydra_.set_h0_valid(true);
+            }
             wait_mapped_out_spin(1);
             return *reinterpret_cast<const volatile int32_t*>(&h_io_mapped_->out_tok[0]);
         }
@@ -8571,6 +8682,11 @@ private:
         OPTC_CK(cudaMemcpyAsync(d_tok_in_, &tok_id, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaMemcpyAsync(d_pos_ids_, &pos, sizeof(int32_t), cudaMemcpyHostToDevice, st_main_));
         OPTC_CK(cudaGraphLaunch(decode_graph_t1_exec_[gi], st_main_));
+        if (has_hydra_) {
+            OPTC_CK(hydra_launch::select_row_bf16(
+                d_h_, 0, max_prefill_chunk_, hydra_.d_h0_bf16(), shape_.hidden_size, st_main_));
+            hydra_.set_h0_valid(true);
+        }
         OPTC_CK(cudaEventRecord(ev_step_, st_main_));
         wddm_safe_wait_event(ev_step_);
         int32_t out_tok = 0;
@@ -9430,6 +9546,7 @@ private:
         live_logits_valid_      = false;
         live_logits_pos_        = -1;
         invalidate_all_swa_ckpts();
+        hydra_.invalidate_h0();
     }
 
     void sync_swa_ckpt_if_pending() {
@@ -11958,6 +12075,8 @@ private:
     dense_launch::SampleParamsDevice           pending_solo_sp_{};
     bool                                       pending_solo_use_pen_       = false;
     std::map<int32_t, int32_t>                 pending_solo_pen_counts_;
+    HydraEagleArchCRuntime                     hydra_;
+    bool                                       has_hydra_                  = false;
 };
 
 } // namespace

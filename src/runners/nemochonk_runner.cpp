@@ -46,6 +46,7 @@
 #include "optc/tokenizer.hpp"
 #include "optc/vmm_kv_arena.hpp"
 #include "optc/fsm_gpu_runtime.hpp"
+#include "optc/hydra_drafter_runtime.hpp"
 
 #include "nemochonk_launchers.hpp"
 #include "nemochonk_batch_launchers.hpp"
@@ -1490,7 +1491,7 @@ public:
             if (draft_rd) {
                 drafter_weight_arena_ = std::make_unique<StaticVramArena>(static_cast<size_t>(drf_payload) + 4096ULL);
                 uint8_t* d_drf_base = drafter_weight_arena_->alloc_typed<uint8_t>(static_cast<size_t>(drf_payload));
-                load_drafter_weights(*draft_rd, d_drf_base, drf_fstart);
+                load_drafter_weights(*draft_rd, d_drf_base, drf_fstart, static_cast<size_t>(drf_payload));
                 d_dsts.push_back(d_drf_base);
             }
             auto t_va1 = std::chrono::steady_clock::now();
@@ -1614,7 +1615,9 @@ public:
                    ? (", head=" + std::to_string(dflash_cfg_.draft_head_vocab_size) + "-NVFP4")
                    : ", head=full-EXL3") +
                (sam_enabled_ ? (" + SAM K=" + std::to_string(sam_max_k_)) : "") + ")")
-            : (sam_enabled_ ? ("SessionSam K=" + std::to_string(sam_max_k_)) : "OFF");
+            : (hydra_enabled_
+                ? (hydra_.label() + (sam_enabled_ ? (" + SAM K=" + std::to_string(sam_max_k_)) : ""))
+                : (sam_enabled_ ? ("SessionSam K=" + std::to_string(sam_max_k_)) : "OFF"));
 
         // Wave 2B Lever #3: Online Bayesian Speculation Controller + Short-Hit SAM K=4..15
         init_bayesian_spec_controller();
@@ -1768,8 +1771,9 @@ public:
             "\"hc_nvfp4_2t_mask\":\"0x0\",\"loop_depth\":1,\"boot_ms\":%.1f,"
             "\"vmm_kv\":%s,\"bayesian_spec\":%s,\"sam_short_hit\":%s,\"disk_kv\":%s",
             drafter_enabled_ ? "true" : "false",
-            drafter_enabled_ ? "nemochonk_dflash2" : "none",
-            drafter_enabled_ ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size) : 1,
+            drafter_enabled_ ? "nemochonk_dflash2" : (hydra_enabled_ ? "hydra_eagle_archc_v1" : "none"),
+            drafter_enabled_ ? (use_tree_dflash_ ? dflash_tree_verify_size_ : dflash_cfg_.block_size)
+                             : (hydra_enabled_ ? hydra_.block_size() : 1),
             sam_enabled_ ? sam_max_k_ : 0,
             boot_ms_,
             vmm_kv_active_ ? "true" : "false",
@@ -2313,7 +2317,26 @@ private:
         }
     }
 
-    void load_drafter_weights(const OptcReader& drd, uint8_t* contiguous_base = nullptr, uint64_t contiguous_fstart = 0ULL) {
+    void load_drafter_weights(
+        const OptcReader& drd,
+        uint8_t* contiguous_base = nullptr,
+        uint64_t contiguous_fstart = 0ULL,
+        size_t contiguous_payload_bytes = 0ULL
+    ) {
+        if (is_hydra_archc_metadata(drd.metadata_json())) {
+            if (d_embed_w_ == nullptr) {
+                std::fprintf(stderr,
+                    "[nemochonk] WARNING: Hydra-EAGLE Arch C requires dense BF16 embed_tokens "
+                    "(incompatible with --vocab-block); disabling Hydra drafter\n");
+                hydra_enabled_ = false;
+                drafter_enabled_ = false;
+                return;
+            }
+            hydra_.load(drd, H_, V_, "block_readout", contiguous_base, contiguous_fstart, contiguous_payload_bytes, st_main_);
+            hydra_enabled_ = true;
+            drafter_enabled_ = false;
+            return;
+        }
         JsonVal root;
         if (!parse_json_root_public(drd.metadata_json(), root) || root.kind != JsonVal::JObj) {
             throw std::runtime_error("NemoChonkRunner: invalid DFlash-2 drafter metadata JSON");
@@ -2549,9 +2572,11 @@ private:
         const int B_spec = drafter_enabled_
             ? std::max(dflash_cfg_.block_size, B_verify_cfg)
             : 16;
-        const int sam_cap = sam_enabled_ ? (sam_max_k_ + 1) : 0;
+        const int sam_cap = std::max(
+            sam_enabled_ ? (sam_max_k_ + 1) : 0,
+            hydra_enabled_ ? hydra_.block_size() : 0);
         const bool need_tree_gdp_commit = (n_gdp_layers_ > 0) && drafter_enabled_ && use_tree_dflash_;
-        const bool need_sam_gdp_commit  = (n_gdp_layers_ > 0) && sam_enabled_;
+        const bool need_sam_gdp_commit  = (n_gdp_layers_ > 0) && (sam_enabled_ || hydra_enabled_);
         const size_t kv_slots = static_cast<size_t>(num_kv_pages_) * nemo_launch::kKvPageSize;
 
         // Guarantee `out_logits_rows >= want_batch_logits_rows` even when `--no-sam` is passed!
@@ -2658,7 +2683,7 @@ private:
                     }
                 }
             }
-            if ((drafter_enabled_ || sam_enabled_) && n_gdp_layers_ > 0) {
+            if ((drafter_enabled_ || sam_enabled_ || hydra_enabled_) && n_gdp_layers_ > 0) {
                 add_sz(static_cast<size_t>(n_gdp_layers_) * sizeof(float*));
                 add_sz(static_cast<size_t>(n_gdp_layers_) * sizeof(__nv_bfloat16*));
                 if (drafter_enabled_ && use_tree_dflash_) {
@@ -2968,7 +2993,7 @@ private:
                     runtime_arena_->alloc_typed<__nv_bfloat16>(static_cast<size_t>(B_spec) * 3 * gdp_d_tot_);
             }
         }
-        if ((drafter_enabled_ || sam_enabled_) && n_gdp_layers_ > 0) {
+        if ((drafter_enabled_ || sam_enabled_ || hydra_enabled_) && n_gdp_layers_ > 0) {
             d_gdp_S_live_ptrs_    = runtime_arena_->alloc_typed<float*>(static_cast<size_t>(n_gdp_layers_));
             d_gdp_conv_live_ptrs_ = runtime_arena_->alloc_typed<__nv_bfloat16*>(static_cast<size_t>(n_gdp_layers_));
             std::vector<float*> hs_live(n_gdp_layers_);
@@ -3659,6 +3684,7 @@ private:
         cur_pos_ = 0;
         inplace_prefix_.valid = false;
         inplace_prefix_.tokens.clear();
+        hydra_.invalidate_h0();
     }
 
     void destroy_graphs() {
@@ -6082,6 +6108,11 @@ private:
                 d_gdp_S_live_ptrs_, d_gdp_conv_live_ptrs_,
                 gdp_sam_commit_cache_, nullptr, n_commit, st_main_);
         }
+        if (hydra_enabled_) {
+            OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
+                d_streams_, d_readout_logit_, accepted, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+            hydra_.set_h0_valid(true);
+        }
         // Sync DFlash-2 5L context KV rings with ONLY `n_commit` accepted taps (`d_pos_ids_[0..n_commit-1]` is intact!)
         if (drafter_enabled_) {
             dflash2_ingest_ctx_kv(n_commit, d_pos_ids_, st_main_);
@@ -7746,6 +7777,7 @@ private:
         // Row-Major `layer_prefill` auto-route for Cold-KV (`hot_cap < prompt_blks <= n_qsa * hot_cap`, 0 PCIe readbacks!)
         bool lp_use_bf16 = false;
         if (should_use_layer_prefill(total, &lp_use_bf16)) {
+            hydra_.invalidate_h0();
             return prefill_tokens_layer_grouped_locked(ids_ptr, total, greedy, lp_use_bf16);
         }
         last_layer_prefill_passes_    = 1;
@@ -7784,6 +7816,11 @@ private:
                         }
                         if (drafter_enabled_) {
                             dflash2_ingest_ctx_kv(total, d_pos_ids_, st_main_);
+                        }
+                        if (hydra_enabled_) {
+                            OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
+                                d_streams_, d_readout_logit_, total - 1, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                            hydra_.set_h0_valid(true);
                         }
                         OPTC_CK(cudaMemcpyAsync(
                             d_logits_,
@@ -7837,6 +7874,11 @@ private:
             cur_pos_ += len;
 
             if (is_last_chunk) {
+                if (hydra_enabled_) {
+                    OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
+                        d_streams_, d_readout_logit_, len - 1, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+                    hydra_.set_h0_valid(true);
+                }
                 nemo_launch::launch_sample_logits(
                     d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_ + (len - 1),
                     d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, nullptr,
@@ -7882,6 +7924,7 @@ private:
         }
 
         if (cold_kv_tier3_active()) {
+            hydra_.invalidate_h0();
             // Tier-3 NVMe spill requires host IOCP staging (cannot run inside CUDA Graph capture).
             forward_target(1, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
                            /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
@@ -7904,6 +7947,11 @@ private:
         volatile int32_t* out_slot = &h_mapped_io_->out_tok[0];
         *out_slot = -1;
         OPTC_CK(cudaGraphLaunch(greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_, st_main_));
+        if (hydra_enabled_) {
+            OPTC_CK(hydra_launch::extract_wide_res_row_bf16(
+                d_streams_, d_readout_logit_, 0, prefill_chunk_, hydra_.d_h0_bf16(), H_, st_main_));
+            hydra_.set_h0_valid(true);
+        }
         OPTC_CK(cudaEventRecord(ev_done_, st_main_));
         wddm_safe_wait_event(ev_done_);
         cur_pos_ += 1;
@@ -7922,6 +7970,7 @@ private:
         JsonSchemaFsm* solo_fsm = nullptr
     ) {
         if (out_raw_stashed != nullptr) *out_raw_stashed = false;
+        hydra_.invalidate_h0();
         init_batch_scratch_locked();
         ensure_qsa_kv_committed_locked(cur_pos_ + 1);
         const int32_t pos = cur_pos_;
@@ -8145,6 +8194,7 @@ public:
             OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
             st.cache_n = eff_live_len;
             if (eff_live_len == prompt_n) {
+                hydra_.invalidate_h0();
                 if (!bypass_greedy_reuse && greedy && use_pen == 0 && live_has_next_tok_) {
                     next_tok = live_next_tok_;
                     need_sync_main = true;
@@ -8177,6 +8227,7 @@ public:
             restore_inplace_checkpoint_locked(/*restore_logits=*/exact_ck && !reuse_ck_greedy);
             st.cache_n = inplace_len;
             if (exact_ck) {
+                hydra_.invalidate_h0();
                 live_tokens_ = prompt_ids;
                 live_valid_  = true;
                 if (reuse_ck_greedy) {
@@ -8210,6 +8261,7 @@ public:
             }
             st.cache_n = best_snap_len;
             if (exact_snap) {
+                hydra_.invalidate_h0();
                 live_tokens_ = prompt_ids;
                 live_valid_  = true;
                 if (reuse_snap_greedy) {
@@ -8694,6 +8746,52 @@ public:
                 }
             }
 
+            // Path A0: Hydra-EAGLE Arch C (`hydra_eagle_archc_v1`) CUDA-Graphed Chain + Bucketed Linear Verify
+            if (hydra_enabled_ && hydra_.h0_valid() && d_embed_w_ != nullptr && greedy && !has_fsm &&
+                use_pen == 0 && !cold_kv_tier3_active() && chunk_token_cap >= 2 &&
+                cur_pos_ + hydra_.block_size() + 2 <= max_ctx_) {
+                int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
+                int hydra_k = 0;
+                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, nullptr, st_main_);
+                const int k_run = std::min(hydra_k, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
+                if (k_run >= 1) {
+                    int32_t hydra_emitted[nemo_launch::kMaxSamTokens];
+                    int hydra_acc = 0;
+                    const int n_commit = sam_verify_burst_locked(
+                        next_tok, hydra_cands, k_run, sp, /*greedy=*/true, hydra_emitted, hydra_acc);
+                    st.spec_rounds   += 1;
+                    st.spec_drafted  += k_run;
+                    st.spec_accepted += hydra_acc;
+                    st.spec_emitted  += n_commit;
+                    if (req.logprobs && n_commit > 0) {
+                        const int lp_n = std::min(n_commit, kLogprobsMaxRows);
+                        nemo_launch::launch_nemo_gpu_top_logprobs(
+                            d_logits_, nullptr, d_out_tok_, nullptr, d_lp_out_,
+                            lp_n, V_, static_cast<size_t>(V_), req_lp_top_k, st_main_);
+                        OPTC_CK(cudaMemcpyAsync(
+                            h_lp_out_pinned_, d_lp_out_,
+                            static_cast<size_t>(lp_n) * sizeof(GpuTokenLogprobPod),
+                            cudaMemcpyDeviceToHost, st_main_));
+                        OPTC_CK(cudaEventRecord(ev_done_, st_main_));
+                        wddm_safe_wait_event(ev_done_);
+                    }
+                    for (int k = 0; k < n_commit; ++k) {
+                        next_tok = hydra_emitted[k];
+                        if (!emit_token(next_tok, (req.logprobs && k < kLogprobsMaxRows) ? &h_lp_out_pinned_[k] : nullptr)) break;
+                        if (st.completion_tokens >= max_gen) break;
+                    }
+                    if (hit_eos && in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
+                        st.completion_tokens + static_cast<int>(wrap_safe_ids.size()) + 1 < max_gen) {
+                        hit_eos = false;
+                        next_tok = inject_think_wrap(/*pending_anchor=*/-1);
+                        if (client_ok && st.completion_tokens < max_gen) {
+                            (void)emit_token(next_tok);
+                        }
+                    }
+                    continue;
+                }
+            }
+
             // Path A: DFlash-2 SPEC_WHILE multi-round CUDA Graph
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             if (!req.logprobs && can_use_dflash && optc_nemo_spec_while() && !cold_kv_tier3_active() &&
@@ -9048,6 +9146,7 @@ public:
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
             if (!req.logprobs && !has_fsm && !drafter_enabled_ && !use_solo_rep_pen &&
                 optc_nemo_while_decode() && !cold_kv_tier3_active() && chunk_token_cap >= 2) {
+                hydra_.invalidate_h0();
                 const int steps = std::min(chunk_token_cap, sam_hot ? 1 : effective_while_chunk_steps(cur_pos_));
                 ensure_qsa_kv_committed_locked(cur_pos_ + steps);
                 ensure_while_graph(greedy);
@@ -15057,6 +15156,8 @@ private:
         }
     };
     PendingSoloThinkState pending_solo_think_{};
+    HydraEagleArchCRuntime hydra_;
+    bool hydra_enabled_ = false;
 };
 
 } // namespace

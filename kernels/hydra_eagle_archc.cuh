@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_step_proj_kernel(
     const __nv_bfloat16* __restrict__ W_gate,      // [R, H] BF16
     const __nv_bfloat16* __restrict__ W_up,        // [R, H] BF16
     __nv_bfloat16*       __restrict__ mid_out,     // [R] BF16
-    int H, int R, float eps = 1e-6f
+    int H, int R, float eps = 1e-6f, int V_target = 0
 ) {
     extern __shared__ float sh_x[]; // [H]
     __shared__ float sm_red[8];
@@ -51,7 +51,7 @@ __global__ void __launch_bounds__(256, 2) hydra_eagle_step_proj_kernel(
     const int warp = tid >> 5;    // 0..7
     const int lane = tid & 31;    // 0..31
     const int raw_tok = __ldg(d_prev_tok);
-    const int tok     = (raw_tok >= 0) ? raw_tok : 0;
+    const int tok     = (raw_tok >= 0 && (V_target <= 0 || raw_tok < V_target)) ? raw_tok : 0;
     const __nv_bfloat16* e_row = embed_table + static_cast<size_t>(tok) * H;
 
     // 1) Coalesced sum `h_prev + embed[tok]` + RMSNorm into sh_x[H]
@@ -304,11 +304,12 @@ inline void launch_hydra_eagle_step(
     int32_t* d_out_tok,
     int H, int R, int V_draft,
     cudaStream_t stream = nullptr,
-    float eps = 1e-6f
+    float eps = 1e-6f,
+    int V_target = 0
 ) {
-    if (H <= 0 || R <= 0 || V_draft <= 0 || (H & 7) != 0 || (R & 7) != 0 || H > 12288) return;
+    if (H <= 0 || R <= 0 || V_draft <= 0 || (H & 7) != 0 || (R & 7) != 0 || H > 12288 || R > 12288) return;
     hydra_eagle_step_proj_kernel<<<(R + 7) / 8, 256, static_cast<size_t>(H) * sizeof(float), stream>>>(
-        h_prev, embed_table, d_prev_tok, norm_w, W_gate, W_up, d_mid, H, R, eps);
+        h_prev, embed_table, d_prev_tok, norm_w, W_gate, W_up, d_mid, H, R, eps, V_target);
     hydra_eagle_step_down_kernel<<<(H + 7) / 8, 256, static_cast<size_t>(R) * sizeof(float), stream>>>(
         h_prev, d_mid, W_down, h_next, H, R);
     const int n_blks = (V_draft + kHydraHeadBlkRows - 1) / kHydraHeadBlkRows;

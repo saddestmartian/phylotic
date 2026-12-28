@@ -392,6 +392,8 @@ bool is_drafter_metadata(const std::string& meta_json) {
         s.find("\"arch_family\": \"flash_next_dflash2\"") != std::string::npos ||
         s.find("dmtp_v1") != std::string::npos ||
         s.find("qwen4_dmtp") != std::string::npos ||
+        s.find("hydra_eagle_archc_v1") != std::string::npos ||
+        s.find("rolling_kv_ar_v3") != std::string::npos ||
         s.find("dflash2\"") != std::string::npos) {
         return true;
     }

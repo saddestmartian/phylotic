@@ -1080,7 +1080,7 @@ def _collapse_multistream_tap(
             for attr in ("readout_logit", "final_readout_logit", "block_readout_logit"):
                 logit = getattr(owner, attr, None)
                 if logit is not None and hasattr(logit, "numel") and int(logit.numel()) == int(h.shape[-2]):
-                    w = torch.softmax(logit.detach().float().to(h.device), dim=-1).view(1, 1, -1, 1)
+                    w = torch.sigmoid(logit.detach().float().to(h.device)).view(1, 1, -1, 1)
                     return (h.float() * w).sum(dim=-2).to(h.dtype)
     # Default for hc_mean (4-stream) or fallback readout
     return h.float().mean(dim=-2).to(h.dtype)

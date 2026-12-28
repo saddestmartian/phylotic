@@ -153,6 +153,7 @@ set(PHYLOTIC_VISION_SOURCES src/vision/vision_encoder.cu)
 add_library(phylotic-runners OBJECT
     src/runners/runner_factory.cpp
     src/runners/template_runner_ref.cpp
+    src/runners/hydra_drafter_kernels.cu
     ${PHYLOTIC_VISION_SOURCES}
     ${_phylotic_server_runner_sources}
 )
