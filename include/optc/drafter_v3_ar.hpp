@@ -392,7 +392,7 @@ __global__ void v3_eagle3_fuse_input_kernel(
         } else if (p_slot >= 0) {
             src = TreeHOut + static_cast<size_t>(p_slot) * H;
         } else {
-            const int tap_slot = (st->anchor_pos - 1) % ring_size;
+            const int tap_slot = (st->anchor_pos > 0) ? ((st->anchor_pos - 1) % ring_size) : 0;
             src = RingTapCtx + static_cast<size_t>(tap_slot) * H;
         }
         nw = fusion_h_norm;
@@ -5553,8 +5553,9 @@ __global__ void v3_fast_chain_init_kernel(
 // (13i) 256-Thread Sorted-Block-Cursor Exact Top-8 + LSE Merge (+ in-kernel `FastChain` advance!)
 //       Exploits strict descending sort of each head block's Top-8 (`blk_val[blk][0..7]`):
 //       reads ONLY `blk[0]` up front (87.5% fewer global loads!), advances cursor `++p` ONLY on the 1 winning block!
-//       8 warps (256 threads), 256 B SMEM, 0B stack/spills, handles `n_blocks <= 512` and `n_oov <= 512`!
-template <bool IS_CHAIN>
+//       8 warps (256 threads), 256 B SMEM, 0B stack/spills, handles `n_blocks <= 256 * MAX_HEAD_SLOTS`
+//       (`<= 512` for MAX_HEAD_SLOTS=2, `<= 1024` for MAX_HEAD_SLOTS=4 i.e. V_draft <= 32768) and `n_oov <= 512`!
+template <bool IS_CHAIN, int MAX_HEAD_SLOTS = 2>
 __global__ void __launch_bounds__(256, 4) v3_archb_merge_top8_kernel(
     const float*               __restrict__ blk_val,         // [B, n_blocks, 8] (sorted descending per block)
     const int32_t*             __restrict__ blk_idx,         // [B, n_blocks, 8]
@@ -5572,6 +5573,8 @@ __global__ void __launch_bounds__(256, 4) v3_archb_merge_top8_kernel(
     FastChainOutputMapped*     __restrict__ chain_out,       // used when IS_CHAIN
     int B, int n_blocks, int V_draft, int chain_step_idx
 ) {
+    static_assert(MAX_HEAD_SLOTS == 2 || MAX_HEAD_SLOTS == 4,
+                  "v3_archb_merge_top8_kernel: MAX_HEAD_SLOTS must be 2 (<=512 blocks) or 4 (<=1024 blocks)");
     const int eff_B = v3_eff_batch(st, B);
     const int b = blockIdx.x;
     if (b >= eff_B) {
@@ -5600,48 +5603,67 @@ __global__ void __launch_bounds__(256, 4) v3_archb_merge_top8_kernel(
 
     const float*   bm_row   = blk_m + static_cast<size_t>(b) * n_blocks;
     const float*   bl_row   = blk_l + static_cast<size_t>(b) * n_blocks;
-    const float*   sv       = blk_val + static_cast<size_t>(b) * n_cand;
-    const int32_t* si       = blk_idx + static_cast<size_t>(b) * n_cand;
+    const float*   sv0      = blk_val + static_cast<size_t>(b) * n_cand + tid * kTopKOut;
+    const int32_t* si0      = blk_idx + static_cast<size_t>(b) * n_cand + tid * kTopKOut;
     const float*   copy_row = (n_oov > 0) ? (CopyLogits + static_cast<size_t>(b) * kMaxOovTokens) : nullptr;
 
     float lm = -1e30f, ll = 0.0f;
+    // Pack up to 4 per-slot cursors (each in 0..8) into 4-bit nibbles of one u32 register -> 0B spills!
+    uint32_t cursors = 0u;
 
-    // Slot 0: head block `b0 = tid` (reads ONLY index 0 up front!)
-    const int b0 = tid;
-    int p0 = 0;
+    // Head slot 0: block `tid` (reads ONLY index 0 up front!)
     float   v0 = -FLT_MAX;
     int32_t i0 = -1;
-    if (b0 < n_blocks) {
-        v3_lse_merge(lm, ll, bm_row[b0], bl_row[b0]);
-        v0 = sv[b0 * kTopKOut];
-        i0 = si[b0 * kTopKOut];
+    if (tid < n_blocks) {
+        v3_lse_merge(lm, ll, bm_row[tid], bl_row[tid]);
+        v0 = sv0[0];
+        i0 = si0[0];
     }
 
-    // Slot 1: head block `b1 = tid + 256` (for V_draft > 8192, e.g. 12K -> 384 blocks)
-    const int b1 = tid + 256;
-    int p1 = 0;
+    // Head slot 1: block `tid + 256` (for V_draft > 8192, e.g. 12K -> 384 blocks, 16K -> 512 blocks)
     float   v1 = -FLT_MAX;
     int32_t i1 = -1;
-    if (b1 < n_blocks) {
-        v3_lse_merge(lm, ll, bm_row[b1], bl_row[b1]);
-        v1 = sv[b1 * kTopKOut];
-        i1 = si[b1 * kTopKOut];
+    if (tid + 256 < n_blocks) {
+        v3_lse_merge(lm, ll, bm_row[tid + 256], bl_row[tid + 256]);
+        v1 = sv0[256 * kTopKOut];
+        i1 = si0[256 * kTopKOut];
     }
 
-    // Slots 2 & 3: up to 2 OOV copy tokens (`u0 = tid * 2`, `u1 = tid * 2 + 1`)
-    float   v2 = -FLT_MAX, v3 = -FLT_MAX;
-    int32_t i2 = -1,       i3 = -1;
+    // Head slots 2 & 3: blocks `tid + 512`, `tid + 768` (for V_draft > 16384 up to 32768 -> <= 1024 blocks)
+    float   v2 = -FLT_MAX;
+    int32_t i2 = -1;
+    if constexpr (MAX_HEAD_SLOTS > 2) {
+        if (tid + 512 < n_blocks) {
+            v3_lse_merge(lm, ll, bm_row[tid + 512], bl_row[tid + 512]);
+            v2 = sv0[512 * kTopKOut];
+            i2 = si0[512 * kTopKOut];
+        }
+    }
+
+    float   v3 = -FLT_MAX;
+    int32_t i3 = -1;
+    if constexpr (MAX_HEAD_SLOTS > 3) {
+        if (tid + 768 < n_blocks) {
+            v3_lse_merge(lm, ll, bm_row[tid + 768], bl_row[tid + 768]);
+            v3 = sv0[768 * kTopKOut];
+            i3 = si0[768 * kTopKOut];
+        }
+    }
+
+    // OOV slots (best_s = 4, 5): up to 2 OOV copy tokens (`u0 = tid * 2`, `u1 = tid * 2 + 1`)
+    float   vo0 = -FLT_MAX, vo1 = -FLT_MAX;
+    int32_t io0 = -1,       io1 = -1;
     if (n_oov > 0) {
         const int u0 = tid * 2;
         if (u0 + 1 < n_oov) {
             const float2 cv = *reinterpret_cast<const float2*>(copy_row + u0);
-            v2 = cv.x; i2 = V_draft + u0;
-            v3 = cv.y; i3 = V_draft + u0 + 1;
-            v3_lse_add(lm, ll, v2);
-            v3_lse_add(lm, ll, v3);
+            vo0 = cv.x; io0 = V_draft + u0;
+            vo1 = cv.y; io1 = V_draft + u0 + 1;
+            v3_lse_add(lm, ll, vo0);
+            v3_lse_add(lm, ll, vo1);
         } else if (u0 < n_oov) {
-            v2 = copy_row[u0]; i2 = V_draft + u0;
-            v3_lse_add(lm, ll, v2);
+            vo0 = copy_row[u0]; io0 = V_draft + u0;
+            v3_lse_add(lm, ll, vo0);
         }
     }
 
@@ -5658,8 +5680,14 @@ __global__ void __launch_bounds__(256, 4) v3_archb_merge_top8_kernel(
     int32_t best_i = i0;
     int     best_s = 0;
     if (i1 >= 0 && v3_top_better(v1, i1, best_v, best_i)) { best_v = v1; best_i = i1; best_s = 1; }
-    if (i2 >= 0 && v3_top_better(v2, i2, best_v, best_i)) { best_v = v2; best_i = i2; best_s = 2; }
-    if (i3 >= 0 && v3_top_better(v3, i3, best_v, best_i)) { best_v = v3; best_i = i3; best_s = 3; }
+    if constexpr (MAX_HEAD_SLOTS > 2) {
+        if (i2 >= 0 && v3_top_better(v2, i2, best_v, best_i)) { best_v = v2; best_i = i2; best_s = 2; }
+    }
+    if constexpr (MAX_HEAD_SLOTS > 3) {
+        if (i3 >= 0 && v3_top_better(v3, i3, best_v, best_i)) { best_v = v3; best_i = i3; best_s = 3; }
+    }
+    if (io0 >= 0 && v3_top_better(vo0, io0, best_v, best_i)) { best_v = vo0; best_i = io0; best_s = 4; }
+    if (io1 >= 0 && v3_top_better(vo1, io1, best_v, best_i)) { best_v = vo1; best_i = io1; best_s = 5; }
 
     float   log_z    = 0.0f;
     int32_t top1_tid = -1;
@@ -5726,22 +5754,44 @@ __global__ void __launch_bounds__(256, 4) v3_archb_merge_top8_kernel(
 
         if (m + 1 < kTopKOut && bi >= 0 && best_i == bi) {
             if (best_s == 0) {
-                ++p0;
-                if (p0 < kTopKOut) { v0 = sv[b0 * kTopKOut + p0]; i0 = si[b0 * kTopKOut + p0]; }
-                else               { v0 = -FLT_MAX; i0 = -1; }
+                cursors += 1u;
+                const int p = static_cast<int>(cursors & 0xFu);
+                if (p < kTopKOut) { v0 = sv0[p]; i0 = si0[p]; }
+                else              { v0 = -FLT_MAX; i0 = -1; }
             } else if (best_s == 1) {
-                ++p1;
-                if (p1 < kTopKOut) { v1 = sv[b1 * kTopKOut + p1]; i1 = si[b1 * kTopKOut + p1]; }
-                else               { v1 = -FLT_MAX; i1 = -1; }
-            } else if (best_s == 2) {
-                v2 = -FLT_MAX; i2 = -1;
-            } else {
-                v3 = -FLT_MAX; i3 = -1;
+                cursors += 0x10u;
+                const int p = static_cast<int>((cursors >> 4) & 0xFu);
+                if (p < kTopKOut) { v1 = sv0[256 * kTopKOut + p]; i1 = si0[256 * kTopKOut + p]; }
+                else              { v1 = -FLT_MAX; i1 = -1; }
+            } else if (best_s == 4) {
+                vo0 = -FLT_MAX; io0 = -1;
+            } else if (best_s == 5) {
+                vo1 = -FLT_MAX; io1 = -1;
+            } else if constexpr (MAX_HEAD_SLOTS > 2) {
+                if (best_s == 2) {
+                    cursors += 0x100u;
+                    const int p = static_cast<int>((cursors >> 8) & 0xFu);
+                    if (p < kTopKOut) { v2 = sv0[512 * kTopKOut + p]; i2 = si0[512 * kTopKOut + p]; }
+                    else              { v2 = -FLT_MAX; i2 = -1; }
+                } else if constexpr (MAX_HEAD_SLOTS > 3) {
+                    if (best_s == 3) {
+                        cursors += 0x1000u;
+                        const int p = static_cast<int>((cursors >> 12) & 0xFu);
+                        if (p < kTopKOut) { v3 = sv0[768 * kTopKOut + p]; i3 = si0[768 * kTopKOut + p]; }
+                        else              { v3 = -FLT_MAX; i3 = -1; }
+                    }
+                }
             }
             best_v = v0; best_i = i0; best_s = 0;
             if (i1 >= 0 && v3_top_better(v1, i1, best_v, best_i)) { best_v = v1; best_i = i1; best_s = 1; }
-            if (i2 >= 0 && v3_top_better(v2, i2, best_v, best_i)) { best_v = v2; best_i = i2; best_s = 2; }
-            if (i3 >= 0 && v3_top_better(v3, i3, best_v, best_i)) { best_v = v3; best_i = i3; best_s = 3; }
+            if constexpr (MAX_HEAD_SLOTS > 2) {
+                if (i2 >= 0 && v3_top_better(v2, i2, best_v, best_i)) { best_v = v2; best_i = i2; best_s = 2; }
+            }
+            if constexpr (MAX_HEAD_SLOTS > 3) {
+                if (i3 >= 0 && v3_top_better(v3, i3, best_v, best_i)) { best_v = v3; best_i = i3; best_s = 3; }
+            }
+            if (io0 >= 0 && v3_top_better(vo0, io0, best_v, best_i)) { best_v = vo0; best_i = io0; best_s = 4; }
+            if (io1 >= 0 && v3_top_better(vo1, io1, best_v, best_i)) { best_v = vo1; best_i = io1; best_s = 5; }
         }
     }
 
@@ -6154,6 +6204,7 @@ public:
     bool use_archb_l2_cache    = true; // Keep 37-51 MB 1L AR weights in RTX 5090 96 MB L2 across Steps 0..7 (`OPTC_V3_ARCHB_L2_CACHE=0/1`)!
     bool use_archb_copy_fork   = true;  // Fork-join DynamicCopyHead in parallel with H64-INT6 Draft Head inside single CUDA Graph!
     bool use_archb_persistent  = false; // Track B B1.1 opt-in (`OPTC_V3_ARCHB_PERSISTENT=1`): default OFF — 6-launch CUDA Graph (0.154 ms) beats 1-CTA/SM persistent (0.639 ms) on sm_120a!
+    bool use_fresh_kv          = false; // Opt-in (`OPTC_V3_FRESH_KV=1`): ctx_len=0 fresh-KV mode — keep only latest 1 anchor tap at slot 0, blocks[0] attends strictly to [0..k]!
     mutable std::array<std::array<cudaGraphExec_t, v3::kMaxFrontier + 1>, 2> step_graphs{};
     mutable std::array<std::array<cudaGraphExec_t, v3::kMaxFrontier + 1>, 2> step_graphs_logits{};
     mutable const __nv_bfloat16* step_graph_embed = nullptr;
@@ -6204,6 +6255,9 @@ public:
         }
         if (const char* env_ps = std::getenv("OPTC_V3_ARCHB_PERSISTENT")) {
             if (env_ps[0] != '\0') use_archb_persistent = (std::atoi(env_ps) != 0);
+        }
+        if (const char* env_fkv = std::getenv("OPTC_V3_FRESH_KV")) {
+            if (env_fkv[0] != '\0') use_fresh_kv = (std::atoi(env_fkv) != 0);
         }
     }
     RollingKvArDrafterV3(const RollingKvArDrafterV3&) = delete;
@@ -6794,6 +6848,31 @@ public:
 
     void ingest_taps(const __nv_bfloat16* d_taps, int T, cudaStream_t stream) {
         if (T <= 0) return;
+        if (use_fresh_kv) {
+            // Fresh-KV (`ctx_len=0`) mode: reset rolling KV to position 0 (preserving session OOV table)
+            // and ingest ONLY the latest 1 anchor tap into dRingTapCtx[0].
+            const __nv_bfloat16* last_tap = d_taps + static_cast<size_t>(T - 1) * n_taps * H;
+            min_pos = 0;
+            cur_pos = 0;
+            n_evict_win = 0;
+            next_ward_pos = 0;
+            ward_base_win = 0;
+            if (use_cuda_graph && v3::kMaxGraphedIngest >= 1) {
+                if (last_tap != dIngestTapFlat) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        dIngestTapFlat, last_tap,
+                        static_cast<size_t>(n_taps) * H * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+                upload_ingest_state_async(0, 1, 1, 0, stream);
+                if (!ingest_body_graphs[1]) capture_ingest_body_graph(1, stream);
+                OPTC_CK(cudaGraphLaunch(ingest_body_graphs[1], stream));
+            } else {
+                enqueue_ingest_body(last_tap, 1, nullptr, 0, stream);
+            }
+            cur_pos = 1;
+            return;
+        }
         int off = 0;
         while (off < T) {
             int tc = std::min({v3::kMaxIngestChunk, ring_size, T - off});
@@ -6839,6 +6918,11 @@ public:
 
     void ingest_taps_from_engine(const __nv_bfloat16* dTapBuf, int tap_T, int n_take, cudaStream_t stream) {
         if (n_take <= 0) return;
+        if (use_fresh_kv) {
+            gather_engine_taps_flat(dTapBuf, tap_T, 1, stream, n_take - 1);
+            ingest_taps(dIngestTapFlat, 1, stream);
+            return;
+        }
         int done = 0;
         while (done < n_take) {
             const int c = std::min(v3::kMaxIngestChunk, n_take - done);
@@ -7009,10 +7093,10 @@ public:
         }
 
         // 3) Draft Head + Optional DynamicCopyHead (parallel CUDA-Graph fork-join when enabled & n_oov > 0!)
-        //    Note: `v3_archb_merge_top8_kernel<IS_CHAIN=true>` supports up to 512 blocks (V_draft <= 16384),
-        //    so keep `fast_head` gated to <= 16384 under IS_CHAIN so `draft_chain_fast` never drops chain state!
+        //    SS-3 / NEW#4 fix: `v3_archb_merge_top8_kernel<IS_CHAIN, 4>` supports up to 1024 blocks (V_draft <= 32768),
+        //    enabling `fast_head` + `fork_copy` for `v32k` checkpoints under BOTH Tree and FastChain!
         const int V_stride = draft_vocab_size + v3::kMaxOovTokens;
-        const bool fast_head = can_use_archb_head() && (!IS_CHAIN || draft_vocab_size <= 16384);
+        const bool fast_head = can_use_archb_head();
         const bool fast_copy = run_copy_head && copy_head.enabled &&
                                ((copy_head.rank % 512) == 0) &&
                                ptr_aligned_32(copy_head.w_down) &&
@@ -7095,7 +7179,16 @@ public:
         const float* copy_logits_ptr = (run_copy_head && copy_head.enabled) ? dCopyLogits : nullptr;
 
         if (eff_head_n_blocks <= 512) {
-            v3::archb::v3_archb_merge_top8_kernel<IS_CHAIN><<<B, 256, 0, stream>>>(
+            v3::archb::v3_archb_merge_top8_kernel<IS_CHAIN, 2><<<B, 256, 0, stream>>>(
+                dHeadBlkVal, dHeadBlkIdx, dHeadBlkM, dHeadBlkL,
+                copy_logits_ptr, draft_vocab_ids, dActiveOovIds, dStepState,
+                out_tids_ptr, out_logp_ptr, out_logits_ptr,
+                IS_CHAIN ? dFastChainInit : nullptr,
+                IS_CHAIN ? dFastChainState : nullptr,
+                IS_CHAIN ? chain_out_dst : nullptr,
+                B, eff_head_n_blocks, draft_vocab_size, chain_step_idx);
+        } else if (eff_head_n_blocks <= 1024) {
+            v3::archb::v3_archb_merge_top8_kernel<IS_CHAIN, 4><<<B, 256, 0, stream>>>(
                 dHeadBlkVal, dHeadBlkIdx, dHeadBlkM, dHeadBlkL,
                 copy_logits_ptr, draft_vocab_ids, dActiveOovIds, dStepState,
                 out_tids_ptr, out_logp_ptr, out_logits_ptr,
@@ -7368,6 +7461,16 @@ public:
 
     // Helper: fill rolling-KV / Ward-16 window bounds for `anchor_pos` into `ArStepStateDevice`
     void fill_ctx_bounds(v3::ArStepStateDevice& st, int anchor_pos) const {
+        if (use_fresh_kv) {
+            // Fresh-KV (`ctx_len=0`) mode: attend strictly to draft tree/chain slots [0..k]
+            // at RoPE positions [0..k] while reading the latest 1 anchor tap from RingTapCtx[0].
+            st.anchor_pos         = 0;
+            st.ring_start_swa     = 0;
+            st.ring_start_l4      = 0;
+            st.n_active_ward_cent = 0;
+            st.n_oov              = active_oov_count();
+            return;
+        }
         st.anchor_pos = anchor_pos;
         st.ring_start_swa = std::max(min_pos, anchor_pos - swa_window);
         if (l4_ward_centroids && ward_window > 0) {
@@ -7508,8 +7611,8 @@ public:
         std::vector<float>* out_logits_all = nullptr,
         const int32_t* forced_tokens = nullptr // optional teacher-forced tokens [k_steps] for step-by-step parity!
     ) const {
-        const int pos0 = cur_pos;
-        if (pos0 < 1 && d_anchor_h_tap == nullptr) {
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
+        if (cur_pos < 1 && d_anchor_h_tap == nullptr) {
             throw std::runtime_error("RollingKvArDrafterV3::draft_greedy: cur_pos must be >= 1 or provide d_anchor_h_tap");
         }
         const int V_eff = draft_vocab_size + active_oov_count();
@@ -7631,7 +7734,7 @@ public:
         float draft_temp = 1.0f,
         uint64_t rng_seed = 0ULL
     ) const {
-        const int pos0 = cur_pos;
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
         const int cap_d = std::max(1, std::min(depth, v3::kMaxFastChainDepth));
         const __nv_bfloat16* emb = (d_embed_table != nullptr) ? d_embed_table : bound_embed_tokens;
         if (emb == nullptr) {
@@ -7846,7 +7949,7 @@ public:
         cudaStream_t stream,
         const __nv_bfloat16* d_embed_table = nullptr
     ) const {
-        const int pos0 = cur_pos;
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
         const int max_nodes = std::max(2, std::min(tcfg.max_nodes, kTreeVerifyMaxNodes));
         const int max_depth = std::max(1, std::min(tcfg.max_depth, kTreeVerifyMaxNodes - 1));
         const int beam_w    = std::max(1, std::min(tcfg.beam_width, v3::kMaxFrontier));
@@ -7998,8 +8101,8 @@ public:
         const __nv_bfloat16* d_embed_table = nullptr,
         int* out_stopped_depth = nullptr
     ) const {
-        const int pos0 = cur_pos;
-        if (pos0 < 1 && d_anchor_h_tap == nullptr) {
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
+        if (cur_pos < 1 && d_anchor_h_tap == nullptr) {
             throw std::runtime_error("RollingKvArDrafterV3::draft_tree_16: cur_pos must be >= 1 or provide d_anchor_h_tap");
         }
         if (use_gpu_tree && can_use_gpu_tree()) {

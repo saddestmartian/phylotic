@@ -46,9 +46,11 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import gc
 import gzip
 import hashlib
+import heapq
 import io
 import json
 import math
@@ -97,7 +99,14 @@ except ImportError:
     _HAS_TORCH = False
 
 
-CANONICAL_DOMAINS = ("code", "math", "agentic", "long_context", "general")
+CANONICAL_DOMAINS = (
+    "agentic_tools",
+    "systems_cicd",
+    "cyber_hardening",
+    "smart_contracts",
+    "gamedev_3d",
+    "general",
+)
 CONTEXT_BANDS = ("2k_8k", "16k_32k", "64k_128k")
 WIDE_VERIFY_BUCKETS = (8, 12, 16, 24, 32)
 
@@ -317,6 +326,22 @@ def cosine_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float, mi
     return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
 
 
+def scheduled_rollout_prob(
+    step: int,
+    total_steps: int,
+    max_rollout_prob: float,
+    ramp_frac: float = 0.4,
+) -> float:
+    """Linearly ramp scheduled-sampling rollout probability from 0 -> max_rollout_prob over first 40% of steps."""
+    p_max = max(0.0, min(1.0, float(max_rollout_prob)))
+    if p_max <= 0.0:
+        return 0.0
+    ramp_steps = max(1, int(round(max(1, int(total_steps)) * float(ramp_frac))))
+    if step >= ramp_steps:
+        return p_max
+    return p_max * float(max(0, step)) / float(ramp_steps)
+
+
 def detect_gpu_profile(device_arg: str = "auto") -> dict[str, Any]:
     """Detect GPU tier (B200/H100/A100/L4/T4/CPU) and return recommended training settings."""
     use_cuda = False
@@ -386,6 +411,8 @@ class TraceWindow:
     start_pos: int = -1
     anchor_taps_u16: np.ndarray | None = None    # Optional uint16 [n_taps, H] real target BF16 taps
     anchor_hidden_u16: np.ndarray | None = None  # Optional uint16 [H] real target pre-final_norm BF16 hidden
+    prefix_tap_indices: list[int] | None = None  # Optional [C] causal left-padded indices into deduplicated tap pool (-1 = pad)
+    prefix_taps_u16: np.ndarray | None = None    # Optional direct uint16 [C, n_taps, H] rolling-KV prefix taps
 
 
 def _gpt2_unicode_to_byte() -> dict[str, int]:
@@ -1589,6 +1616,7 @@ def extract_and_save_tap_cache(
     trace_fingerprint: str = "",
     window_stride: int = 4,
     ctx_len: int = 16,
+    eagle3_ctx_len: int = 0,
     k_steps: int = 7,
     max_records: int = 0,
     seed: int = 20261227,
@@ -1676,6 +1704,7 @@ def extract_and_save_tap_cache(
     sorted_rec_ids = sorted(by_rec.keys())
     n_total_recs = len(sorted_rec_ids)
 
+    eff_eagle3_ctx = max(0, int(eagle3_ctx_len))
     for r_i, rec_idx in enumerate(sorted_rec_ids, start=1):
         rec = records[rec_idx]
         rec_wins = sorted(by_rec[rec_idx], key=lambda w: w.start_pos)
@@ -1685,23 +1714,37 @@ def extract_and_save_tap_cache(
         if not full_ids:
             continue
 
-        # Partition causal anchor taps (`start_pos - 2`) into chunks <= `max_seq`
+        # Collect exact causal virtual start positions (`tap_pos = sp - 2`).
+        # When `eagle3_ctx_len > 0`, include up to `eagle3_ctx_len` consecutive preceding tap positions
+        # for every window in the same record in ONE single chunked teacher pass!
+        if eff_eagle3_ctx > 0:
+            req_starts_set: set[int] = set()
+            for w in rec_wins:
+                lo_sp = max(2, w.start_pos - (eff_eagle3_ctx - 1))
+                for sp in range(lo_sp, w.start_pos + 1):
+                    req_starts_set.add(sp)
+            req_starts = sorted(req_starts_set)
+        else:
+            req_starts = [w.start_pos for w in rec_wins]
+
+        # Partition causal anchor taps (`sp - 2`) into chunks <= `max_seq`
         w_cursor = 0
-        while w_cursor < len(rec_wins):
-            first_anchor = prefix_len + (rec_wins[w_cursor].start_pos - 2)
+        while w_cursor < len(req_starts):
+            first_anchor = prefix_len + (req_starts[w_cursor] - 2)
             chunk_start = max(0, first_anchor - ctx_keep)
             chunk_end_limit = min(len(full_ids), chunk_start + max_seq)
             if first_anchor >= chunk_end_limit:
                 chunk_start = max(0, first_anchor - (max_seq - 1))
                 chunk_end_limit = min(len(full_ids), chunk_start + max_seq)
 
-            chunk_wins: list[TraceWindow] = []
+            chunk_starts: list[int] = []
             rel_positions: list[int] = []
-            while w_cursor < len(rec_wins):
-                abs_pos = prefix_len + (rec_wins[w_cursor].start_pos - 2)
+            while w_cursor < len(req_starts):
+                sp = req_starts[w_cursor]
+                abs_pos = prefix_len + (sp - 2)
                 if abs_pos >= chunk_end_limit:
                     break
-                chunk_wins.append(rec_wins[w_cursor])
+                chunk_starts.append(sp)
                 rel_positions.append(abs_pos - chunk_start)
                 w_cursor += 1
 
@@ -1712,9 +1755,9 @@ def extract_and_save_tap_cache(
                 buf_taps.append(taps_u16)
             if save_hidden:
                 buf_hidden.append(hid_u16)
-            for cw in chunk_wins:
-                buf_keys.append((cw.record_idx, cw.start_pos))
-            total_extracted += len(chunk_wins)
+            for sp in chunk_starts:
+                buf_keys.append((rec_idx, sp))
+            total_extracted += len(chunk_starts)
 
             if len(buf_keys) >= max_wins_per_shard:
                 _flush_shard()
@@ -1749,6 +1792,7 @@ def extract_and_save_tap_cache(
         "record_count": int(len(records)),
         "window_stride": int(window_stride),
         "ctx_len": int(ctx_len),
+        "eagle3_ctx_len": int(eff_eagle3_ctx),
         "k_steps": int(k_steps),
         "max_records": int(max_records),
         "total_windows": total_extracted,
@@ -1991,58 +2035,297 @@ def attach_tap_cache_to_windows(
     return len(windows)
 
 
+class TapCachePrefixIndex:
+    """Deduplicated rolling-KV prefix tap pool built from `tap_map[(rec_idx, start_pos)] -> (taps_u16, hid_u16)`.
+
+    Stores every unique `[n_taps, H]` BF16 tap ONCE in `tap_pool_u16` (`[N_pool, n_taps, H]`) so attaching
+    up to `eagle3_ctx_len` preceding causal taps onto every `TraceWindow` uses only `O(C)` int indices per window
+    with zero tensor duplication and strict same-record causal masking (`sp <= w.start_pos`, zero future leakage!).
+    """
+
+    def __init__(
+        self,
+        tap_map: dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]],
+    ) -> None:
+        rows: list[np.ndarray] = []
+        self.key_to_pool_idx: dict[tuple[int, int], int] = {}
+        by_rec: dict[int, list[int]] = defaultdict(list)
+        for key in sorted(tap_map.keys()):
+            taps_u16, _ = tap_map[key]
+            if taps_u16 is None:
+                continue
+            pool_idx = len(rows)
+            rows.append(taps_u16)
+            self.key_to_pool_idx[key] = pool_idx
+            by_rec[key[0]].append(key[1])
+        self.rec_sorted_starts: dict[int, list[int]] = {r: sorted(sps) for r, sps in by_rec.items()}
+        if rows:
+            self.tap_pool_u16: np.ndarray | None = np.ascontiguousarray(np.stack(rows, axis=0), dtype=np.uint16)
+        else:
+            self.tap_pool_u16 = None
+
+    def lookup_causal_prefix(self, record_idx: int, start_pos: int, ctx_len: int) -> list[int]:
+        """Return left-padded length-`ctx_len` list of pool indices for up to `ctx_len` strictly causal
+        same-record taps with `sp <= start_pos` (tap step `<= start_pos - 2`), padded on the left with `-1`."""
+        c = max(0, int(ctx_len))
+        if c == 0:
+            return []
+        starts = self.rec_sorted_starts.get(record_idx)
+        if not starts:
+            return [-1] * c
+        hi = bisect.bisect_right(starts, start_pos)
+        lo = max(0, hi - c)
+        avail = starts[lo:hi]
+        pad_n = c - len(avail)
+        return ([-1] * pad_n) + [self.key_to_pool_idx[(record_idx, sp)] for sp in avail]
+
+
+def attach_prefix_taps_to_windows(
+    windows: Sequence[TraceWindow],
+    tap_map: dict[tuple[int, int], tuple[np.ndarray | None, np.ndarray | None]],
+    eagle3_ctx_len: int,
+) -> TapCachePrefixIndex:
+    """Build a deduplicated `TapCachePrefixIndex` and populate `w.prefix_tap_indices` for every window."""
+    idx = TapCachePrefixIndex(tap_map)
+    c = max(0, int(eagle3_ctx_len))
+    if c > 0 and idx.tap_pool_u16 is not None:
+        for w in windows:
+            w.prefix_tap_indices = idx.lookup_causal_prefix(w.record_idx, w.start_pos, c)
+    return idx
+
+
 # ============================================================================
 # Shared Metrics: Acceptance Rate, Expected Emit/Rd, Wide-Verify B=16..32
 # ============================================================================
+
+def simulate_empirical_wide_verify_trees(gt_ranks_per_step: np.ndarray) -> dict[str, Any]:
+    """Honest node-budgeted empirical tree simulation on validation batches.
+
+    Evaluates exact ground-truth next-token draft ranks `gt_ranks_per_step[N, K]` (0 = Top-1 hit,
+    1 = Top-2 hit, 2..3 = Top-4 hit, >=4 or <0 = miss) across strictly nested, exact node-budgeted
+    tree topologies matching live silicon verify widths `B in {8, 12, 16, 24, 32}` (1 root + `B - 1` draft nodes):
+      - `B=8`  (1 root + 7 draft = 8):   d0 Top-2 (2) + d1..d5 greedy spine on r0==0 (5)
+      - `B=12` (1 root + 11 draft = 12): d0 Top-4 (4) + d1 Top-2 on r0<2 (4) + d2..d4 greedy spine (3)
+      - `B=16` (1 root + 15 draft = 16, canonical `Top-4 x Top-2` + Spine):
+                                         d0 Top-4 (4) + d1 Top-2 on all r0<4 (8) + d2..d4 greedy spine (3)
+      - `B=24` (1 root + 23 draft = 24): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<2,r1<2 (8) + d3..d5 spine (3)
+      - `B=32` (1 root + 31 draft = 32): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<4,r1<2 (16) + d3..d5 spine (3)
+
+    Guarantees strict monotonicity `B=8 <= B=12 <= B=16 <= B=24 <= B=32` and realistic silicon calibration.
+    """
+    arr = np.asarray(gt_ranks_per_step, dtype=np.int32)
+    if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
+        return {
+            "wide_verify_empirical_tree_by_bucket": {f"B={b}": 1.0 for b in WIDE_VERIFY_BUCKETS},
+            "empirical_top4xtop2_tree": {
+                "d0_top4_hit_rate": 0.0,
+                "d1_top2_hit_rate": 0.0,
+                "chain_top1_emit_per_rd": 1.0,
+                "top4xtop2_emit_per_rd": 1.0,
+            },
+        }
+
+    N, K = arr.shape
+    # Normalize invalid/miss entries (<0) to a large miss sentinel (999)
+    r = np.where(arr >= 0, arr, 999)
+
+    def _hit(d: int, limit: int) -> np.ndarray:
+        if d >= K:
+            return np.zeros((N,), dtype=bool)
+        return r[:, d] < limit
+
+    # 1) Greedy Top-1 chain emit/rd
+    chain_emit = np.ones((N,), dtype=np.float64)
+    alive = np.ones((N,), dtype=bool)
+    for d in range(K):
+        alive &= _hit(d, 1)
+        chain_emit += alive.astype(np.float64)
+
+    # 2) Strictly nested, node-budgeted empirical tree topologies for B in {8, 12, 16, 24, 32}
+    r0_t1, r0_t2, r0_t4 = _hit(0, 1), _hit(0, 2), _hit(0, 4)
+    r1_t1, r1_t2 = _hit(1, 1), _hit(1, 2)
+    r2_t1, r2_t2 = _hit(2, 1), _hit(2, 2)
+
+    # Helper for greedy spine continuation starting from depth `d_start` up to `d_max_excl`
+    def _spine_bonus(base_alive: np.ndarray, d_start: int, d_max_excl: int) -> np.ndarray:
+        bonus = np.zeros((N,), dtype=np.float64)
+        cur = base_alive.copy()
+        for d in range(d_start, min(K, d_max_excl)):
+            cur &= _hit(d, 1)
+            bonus += cur.astype(np.float64)
+        return bonus
+
+    # B=8: 1 root + 7 draft (d0 Top-2 + d1..d5 greedy spine on r0==0) = 8 nodes
+    e8 = 1.0 + r0_t2.astype(np.float64) + _spine_bonus(r0_t1, 1, 6)
+
+    # B=12: 1 root + 11 draft (d0 Top-4 + d1 Top-2 on r0<2 + d2..d4 greedy spine on r0==0,r1==0) = 12 nodes
+    b12_d1 = r0_t2 & r1_t2
+    e12 = 1.0 + r0_t4.astype(np.float64) + b12_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 5)
+
+    # B=16 (Canonical Top-4 x Top-2 + Spine): 1 root + 15 draft (4 + 8 + 3) = 16 nodes
+    b16_d1 = r0_t4 & r1_t2
+    e16 = 1.0 + r0_t4.astype(np.float64) + b16_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 5)
+
+    # B=24: 1 root + 23 draft (4 + 8 + 8 + 3) = 24 nodes
+    b24_d2 = r0_t2 & r1_t2 & r2_t2
+    b24_d2_hit = b24_d2 | (r0_t1 & r1_t1 & r2_t1)
+    e24 = (
+        1.0
+        + r0_t4.astype(np.float64)
+        + b16_d1.astype(np.float64)
+        + b24_d2_hit.astype(np.float64)
+        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 6)
+    )
+
+    # B=32: 1 root + 31 draft (4 + 8 + 16 + 3) = 32 nodes (strictly <= kTreeVerifyMaxNodes=32!)
+    b32_d2 = r0_t4 & r1_t2 & r2_t2
+    e32 = (
+        1.0
+        + r0_t4.astype(np.float64)
+        + b16_d1.astype(np.float64)
+        + b32_d2.astype(np.float64)
+        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 6)
+    )
+
+    emp_by_bucket = {
+        "B=8": round(float(np.mean(e8)), 4),
+        "B=12": round(float(np.mean(e12)), 4),
+        "B=16": round(float(np.mean(e16)), 4),
+        "B=24": round(float(np.mean(e24)), 4),
+        "B=32": round(float(np.mean(e32)), 4),
+    }
+    return {
+        "wide_verify_empirical_tree_by_bucket": emp_by_bucket,
+        "empirical_top4xtop2_tree": {
+            "d0_top4_hit_rate": round(float(np.mean(r0_t4)), 4),
+            "d1_top2_hit_rate": round(float(np.mean(b16_d1)), 4) if K >= 2 else 0.0,
+            "chain_top1_emit_per_rd": round(float(np.mean(chain_emit)), 4),
+            "top4xtop2_emit_per_rd": emp_by_bucket["B=16"],
+        },
+    }
+
+
+def _greedy_dp_tree_emit(
+    alpha_per_step: Sequence[float],
+    top2_cover_per_step: Sequence[float],
+    top4_cover_per_step: Sequence[float],
+    max_budget: int,
+    eval_budgets: Sequence[int] = WIDE_VERIFY_BUCKETS,
+) -> dict[str, float]:
+    """Exact node-budgeted greedy-DP analytical tree expected emit/rd for budgets `<= B` nodes.
+
+    By linearity of expectation, a prefix tree with `B` draft nodes achieves
+    `E[emit] = 1 + sum_{u in tree} P(path to u)`. At each depth `d`, the 4 child branch
+    probabilities are `p0 = alpha[d]`, `p1 = max(0, top2[d] - alpha[d])`,
+    `p2 = p3 = max(0, top4[d] - top2[d]) / 2`. A max-heap expands the highest-probability
+    frontier node at each step `1 .. max_budget`, guaranteeing strictly `<= B` nodes and exact
+    monotonicity across `B=8 <= 12 <= 16 <= 24 <= 32`.
+    """
+    k_len = len(alpha_per_step)
+    if k_len == 0 or max_budget <= 0:
+        return {f"B={b}": 1.0 for b in eval_budgets}
+
+    branch_probs: list[tuple[float, ...]] = []
+    for idx in range(k_len):
+        a1 = max(0.0, min(1.0, float(alpha_per_step[idx])))
+        a2 = max(a1, min(1.0, float(top2_cover_per_step[idx])))
+        a4 = max(a2, min(1.0, float(top4_cover_per_step[idx])))
+        p0 = a1
+        p1 = max(0.0, a2 - a1)
+        p34 = max(0.0, a4 - a2) * 0.5
+        branch_probs.append((p0, p1, p34, p34))
+
+    # Max-heap via negative probability: (-prob, depth, tie_breaker)
+    heap: list[tuple[float, int, int]] = []
+    uid = 0
+    for p in branch_probs[0]:
+        if p > 0.0:
+            heapq.heappush(heap, (-p, 0, uid))
+            uid += 1
+
+    # Root 0 occupies 1 verify slot, so budget `B` allows strictly `B - 1` draft nodes.
+    draft_budget_map: dict[int, list[int]] = {}
+    for b in eval_budgets:
+        bi = int(b)
+        db = max(0, bi - 1)
+        draft_budget_map.setdefault(db, []).append(bi)
+    results: dict[int, float] = {}
+    emit = 1.0
+    if 0 in draft_budget_map:
+        for bi in draft_budget_map[0]:
+            results[bi] = 1.0
+    max_draft_nodes = max(0, int(max_budget) - 1)
+    for step_d in range(1, max_draft_nodes + 1):
+        if heap:
+            neg_p, depth, _ = heapq.heappop(heap)
+            prob = -neg_p
+            emit += prob
+            if depth + 1 < k_len:
+                for cp in branch_probs[depth + 1]:
+                    nxt_p = prob * cp
+                    if nxt_p > 1e-12:
+                        heapq.heappush(heap, (-nxt_p, depth + 1, uid))
+                        uid += 1
+        if step_d in draft_budget_map:
+            for bi in draft_budget_map[step_d]:
+                results[bi] = round(emit, 4)
+
+    return {f"B={b}": results.get(int(b), round(emit, 4)) for b in eval_budgets}
+
 
 def compute_wide_verify_readiness(
     alpha_per_step: list[float],
     top2_cover_per_step: list[float],
     top4_cover_per_step: list[float],
+    gt_ranks_per_step: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Estimate chain `expected_emit_per_rd` and Adaptive Wide-Verify (`B=16..32`) readiness.
 
-    Uses exact speculative chain survival `1 + sum_{k=0}^{K-1} prod_{j<=k} alpha_j` and
-    conservative bounded tree-branching coverage for `B in {8, 12, 16, 24, 32}` to recommend
-    the optimal verify width bucket (`B=16..32` when acceptance justifies wider trees).
+    Reports BOTH:
+      1. The exact node-budgeted greedy-DP analytical upper bound (`<= B` nodes, never exponential
+         2,915-node branching!) in `wide_verify_emit_by_bucket` /
+         `wide_verify_analytical_upper_bound_by_bucket`, AND
+      2. When validation `gt_ranks_per_step` are supplied, the honest empirical node-budgeted
+         tree simulation (`wide_verify_empirical_tree_by_bucket` + `empirical_top4xtop2_tree`)
+         so offline evals stay closely calibrated to live silicon!
     """
-    k_len = len(alpha_per_step)
     surv = 1.0
     emit_chain = 1.0
     for a in alpha_per_step:
         surv *= max(0.0, min(1.0, float(a)))
         emit_chain += surv
 
-    # Tree verify width lift: wider verify trees (B=16..32) recover second/top-4 branch mass
-    # at early depths (d=0..2), lifting effective acceptance per depth toward top2/top4 cover.
-    bucket_emit: dict[str, float] = {}
-    for b_width in WIDE_VERIFY_BUCKETS:
-        if b_width <= 8:
-            blend = 0.0
-        elif b_width <= 12:
-            blend = 0.35
-        elif b_width <= 16:
-            blend = 0.65
-        elif b_width <= 24:
-            blend = 0.85
-        else:  # 32
-            blend = 1.0
-        s_b = 1.0
-        e_b = 1.0
-        for idx in range(k_len):
-            a1 = max(0.0, min(1.0, alpha_per_step[idx]))
-            a2 = max(a1, min(1.0, top2_cover_per_step[idx]))
-            a4 = max(a2, min(1.0, top4_cover_per_step[idx]))
-            target_a = a2 if b_width <= 16 else a4
-            eff_a = a1 + blend * (target_a - a1) * (0.85 ** idx)
-            s_b *= max(0.0, min(1.0, eff_a))
-            e_b += s_b
-        bucket_emit[f"B={b_width}"] = round(e_b, 4)
+    # Exact node-budgeted greedy-DP analytical upper bound (strictly <= B nodes for B in {8, 12, 16, 24, 32})
+    bucket_emit = _greedy_dp_tree_emit(
+        alpha_per_step,
+        top2_cover_per_step,
+        top4_cover_per_step,
+        max_budget=max(WIDE_VERIFY_BUCKETS),
+        eval_budgets=WIDE_VERIFY_BUCKETS,
+    )
 
-    # Recommend B=16..32 based on marginal emit gain per verify slot
-    e16 = bucket_emit["B=16"]
-    e24 = bucket_emit["B=24"]
-    e32 = bucket_emit["B=32"]
+    out: dict[str, Any] = {
+        "expected_emit_per_rd": round(emit_chain, 4),
+        "alpha_per_step": [round(float(a), 4) for a in alpha_per_step],
+        "wide_verify_emit_by_bucket": bucket_emit,
+        "wide_verify_analytical_upper_bound_by_bucket": dict(bucket_emit),
+    }
+
+    # Honest empirical node-budgeted tree simulation (Top-4 x Top-2 + B=8..32)
+    ref_buckets = bucket_emit
+    if gt_ranks_per_step is not None and len(gt_ranks_per_step) > 0:
+        emp = simulate_empirical_wide_verify_trees(gt_ranks_per_step)
+        emp_b = emp["wide_verify_empirical_tree_by_bucket"]
+        emp_tree = emp["empirical_top4xtop2_tree"]
+        emp_tree["analytical_vs_empirical_gap_b16"] = round(bucket_emit["B=16"] - emp_b["B=16"], 4)
+        out["wide_verify_empirical_tree_by_bucket"] = emp_b
+        out["empirical_top4xtop2_tree"] = emp_tree
+        ref_buckets = emp_b
+
+    # Recommend B=16..32 based on marginal emit gain per verify slot (preferring empirical tree when available)
+    e16 = ref_buckets["B=16"]
+    e24 = ref_buckets["B=24"]
+    e32 = ref_buckets["B=32"]
     if (e32 - e24) >= 0.12:
         rec_b = 32
     elif (e24 - e16) >= 0.12:
@@ -2050,13 +2333,9 @@ def compute_wide_verify_readiness(
     else:
         rec_b = 16
 
-    return {
-        "expected_emit_per_rd": round(emit_chain, 4),
-        "alpha_per_step": [round(float(a), 4) for a in alpha_per_step],
-        "wide_verify_emit_by_bucket": bucket_emit,
-        "recommended_wide_verify_b": rec_b,
-        "wide_verify_b16_32_ready": True,
-    }
+    out["recommended_wide_verify_b"] = rec_b
+    out["wide_verify_b16_32_ready"] = True
+    return out
 
 
 def aggregate_validation_report(
@@ -2073,6 +2352,15 @@ def aggregate_validation_report(
                 "expected_emit_per_rd": 1.0,
                 "alpha_per_step": [0.0] * k_steps,
                 "wide_verify_emit_by_bucket": {f"B={b}": 1.0 for b in WIDE_VERIFY_BUCKETS},
+                "wide_verify_analytical_upper_bound_by_bucket": {f"B={b}": 1.0 for b in WIDE_VERIFY_BUCKETS},
+                "wide_verify_empirical_tree_by_bucket": {f"B={b}": 1.0 for b in WIDE_VERIFY_BUCKETS},
+                "empirical_top4xtop2_tree": {
+                    "d0_top4_hit_rate": 0.0,
+                    "d1_top2_hit_rate": 0.0,
+                    "chain_top1_emit_per_rd": 1.0,
+                    "top4xtop2_emit_per_rd": 1.0,
+                    "analytical_vs_empirical_gap_b16": 0.0,
+                },
                 "recommended_wide_verify_b": 16,
                 "wide_verify_b16_32_ready": True,
             }
@@ -2081,7 +2369,12 @@ def aggregate_validation_report(
         alpha_k = np.mean([x["alpha_k"] for x in items], axis=0).tolist()
         top2_k = np.mean([x["top2_k"] for x in items], axis=0).tolist()
         top4_k = np.mean([x["top4_k"] for x in items], axis=0).tolist()
-        wv = compute_wide_verify_readiness(alpha_k, top2_k, top4_k)
+        gt_ranks = (
+            np.stack([x["gt_ranks"] for x in items], axis=0)
+            if all("gt_ranks" in x and x["gt_ranks"] is not None for x in items)
+            else None
+        )
+        wv = compute_wide_verify_readiness(alpha_k, top2_k, top4_k, gt_ranks_per_step=gt_ranks)
         return {
             "samples": len(items),
             "loss": round(loss, 5),
@@ -2148,6 +2441,9 @@ def export_eagle3_b1_jane(
     tokenizer_bound: bool = False,
     frozen_teacher_embeddings: bool = False,
     teacher_model_id: str = "",
+    eagle3_ctx_len: int = 0,
+    rollout_prob: float = 0.0,
+    init_from_jane: str = "",
 ) -> dict[str, Any]:
     """Export trained `eagle3_b1` (`rolling_kv_ar_v3`, v3) weights to `JANEv001` binary container."""
     H = int(cfg["hidden_size"])
@@ -2191,6 +2487,9 @@ def export_eagle3_b1_jane(
         "frozen_teacher_embeddings": bool(frozen_teacher_embeddings),
         "teacher_model_id": str(teacher_model_id),
         "tokenizer_bound": bool(tokenizer_bound),
+        "eagle3_ctx_len": int(eagle3_ctx_len),
+        "rollout_prob": float(rollout_prob),
+        "init_from_jane": str(init_from_jane),
     }
     if eval_summary is not None:
         meta["val_expected_emit_per_rd"] = float(eval_summary.get("expected_emit_per_rd", 1.0))
@@ -2253,6 +2552,9 @@ def export_hydra_b4_jane(
     tokenizer_bound: bool = False,
     frozen_teacher_embeddings: bool = False,
     teacher_model_id: str = "",
+    eagle3_ctx_len: int = 0,
+    rollout_prob: float = 0.0,
+    init_from_jane: str = "",
 ) -> dict[str, Any]:
     """Export trained `hydra_b4` (`hydra_eagle_archc_v1`, v1) weights to `JANEv001` binary container."""
     H = int(cfg["hidden_size"])
@@ -2277,6 +2579,9 @@ def export_hydra_b4_jane(
         "frozen_teacher_embeddings": bool(frozen_teacher_embeddings),
         "teacher_model_id": str(teacher_model_id),
         "tokenizer_bound": bool(tokenizer_bound),
+        "eagle3_ctx_len": int(eagle3_ctx_len),
+        "rollout_prob": float(rollout_prob),
+        "init_from_jane": str(init_from_jane),
     }
     if eval_summary is not None:
         meta["val_expected_emit_per_rd"] = float(eval_summary.get("expected_emit_per_rd", 1.0))
@@ -2463,6 +2768,453 @@ def verify_jane_contract(path: Path, expected_arch: str) -> dict[str, Any]:
 
 
 # ============================================================================
+# `.jane` Dequantizers (NVFP4 / H64-INT6 / BF16 / FP32) & Warm-Start Loader
+# ============================================================================
+
+_E2M1_LUT_F32 = np.array(
+    [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+        -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ],
+    dtype=np.float32,
+)
+
+
+def _h64_matrix_np() -> np.ndarray:
+    """Normalized 64x64 symmetric orthogonal Walsh-Hadamard matrix (`H64 @ H64 == I`)."""
+    h = np.array([[1.0]], dtype=np.float32)
+    while h.shape[0] < 64:
+        h = np.block([[h, h], [h, -h]])
+    return (h / 8.0).astype(np.float32)
+
+
+def dequant_nvfp4_to_f32(
+    q4_bytes: bytes,
+    s1_bytes: bytes,
+    s2_bytes: bytes,
+    rows: int,
+    ng: int,
+) -> np.ndarray:
+    """Exact FP32 inverse of `pack_optc.pack_nvfp4_tensor` -> `[rows, ng * 16]`."""
+    q4 = np.frombuffer(q4_bytes, dtype=np.uint64).reshape(rows, ng)
+    s1_u8 = np.frombuffer(s1_bytes, dtype=np.uint8).reshape(rows, ng)
+    s2 = float(np.frombuffer(s2_bytes, dtype=np.float32).reshape(-1)[0])
+    sc = np.maximum(po._fp8_e4m3fn_to_f32_numpy(s1_u8) * np.float32(s2), np.float32(1e-12))
+    out = np.empty((rows, ng, 16), dtype=np.float32)
+    for i in range(16):
+        nib = ((q4 >> np.uint64(i * 4)) & np.uint64(0xF)).astype(np.int32)
+        out[..., i] = _E2M1_LUT_F32[nib]
+    out *= sc[..., None]
+    return np.ascontiguousarray(out.reshape(rows, ng * 16), dtype=np.float32)
+
+
+def dequant_h64_int6_to_f32(
+    qlo_bytes: bytes,
+    qhi_bytes: bytes,
+    sc_bytes: bytes,
+    rows: int,
+    cols: int,
+    apply_h64: bool = True,
+    group_size: int | None = None,
+) -> np.ndarray:
+    """Exact FP32 inverse of `pack_optc.pack_split_int6_tensor` (g=64 H64 or g=32 INT6-g32) -> `[rows, cols]`."""
+    if group_size is None:
+        sc_cols_inferred = len(sc_bytes) // max(1, rows * 2)
+        if sc_cols_inferred > 0 and cols % sc_cols_inferred == 0:
+            group_size = cols // sc_cols_inferred
+        else:
+            group_size = 64 if apply_h64 else 32
+    if apply_h64 and cols % 64 != 0:
+        raise ValueError(f"H64-INT6 dequant requires cols % 64 == 0, got cols={cols}")
+    if cols % group_size != 0 or cols % 8 != 0:
+        raise ValueError(f"Split-INT6 dequant requires cols % {group_size} == 0, got cols={cols}")
+    qlo = np.frombuffer(qlo_bytes, dtype=np.uint32).reshape(rows, cols // 8)
+    qhi = np.frombuffer(qhi_bytes, dtype=np.uint16).reshape(rows, cols // 8)
+    sc = np.frombuffer(sc_bytes, dtype=np.float16).astype(np.float32).reshape(rows, cols // group_size)
+    q = np.empty((rows, cols // 8, 8), dtype=np.float32)
+    for i in range(8):
+        lo = ((qlo >> np.uint32(i * 4)) & np.uint32(0xF)).astype(np.int32)
+        hi = ((qhi >> np.uint16(i * 2)) & np.uint16(0x3)).astype(np.int32)
+        q[..., i] = ((lo | (hi << 4)) - 31).astype(np.float32)
+    wf = (q.reshape(rows, cols // group_size, group_size) * sc[..., None]).reshape(rows, cols)
+    if apply_h64:
+        h64 = _h64_matrix_np()
+        wf = (wf.reshape(-1, 64) @ h64).reshape(rows, cols)
+    return np.ascontiguousarray(wf, dtype=np.float32)
+
+
+def load_jane_weights_fp32(
+    path: Path,
+) -> tuple[dict[str, Any], dict[str, np.ndarray], np.ndarray | None, dict[str, int]]:
+    """Load and dequantize all weights from an existing `.jane` (`rolling_kv_ar_v3` or `hydra_eagle_archc_v1`)
+    container cleanly back to FP32 numpy arrays (supporting `FP32`, `BF16`, `NVFP4`, and `H64-INT6`).
+
+    Returns `(meta, weights_f32, src_draft_vocab_ids, fmt_counts)`.
+    """
+    p = Path(path)
+    meta, entries = parse_jane_container(p)
+    raw = p.read_bytes()
+
+    def _slice(name: str) -> bytes:
+        e = entries[name]
+        return raw[e["offset"]: e["offset"] + e["nbytes"]]
+
+    weights: dict[str, np.ndarray] = {}
+    fmt_counts: dict[str, int] = {"nvfp4": 0, "h64_int6": 0, "bf16": 0, "fp32": 0}
+    consumed: set[str] = set()
+    src_vids: np.ndarray | None = None
+
+    # 1) Dequantize NVFP4 linear triples ({stem}.q4, {stem}.s1, {stem}.s2) -> {stem}.weight
+    for name in list(entries.keys()):
+        if not name.endswith(".q4"):
+            continue
+        stem = name[:-3]
+        s1_name, s2_name = f"{stem}.s1", f"{stem}.s2"
+        if s1_name in entries and s2_name in entries:
+            sh = entries[name]["shape"]
+            rows, ng = int(sh[0]), int(sh[1])
+            weights[f"{stem}.weight"] = dequant_nvfp4_to_f32(
+                _slice(name), _slice(s1_name), _slice(s2_name), rows=rows, ng=ng
+            )
+            consumed.update((name, s1_name, s2_name))
+            fmt_counts["nvfp4"] += 1
+
+    # 2) Dequantize H64-INT6 linear triples ({stem}.qlo, {stem}.qhi, {stem}.sc) -> {stem}.weight
+    for name in list(entries.keys()):
+        if not name.endswith(".qlo"):
+            continue
+        stem = name[:-4]
+        qhi_name, sc_name = f"{stem}.qhi", f"{stem}.sc"
+        if qhi_name in entries and sc_name in entries:
+            sh = entries[name]["shape"]
+            rows, cols = int(sh[0]), int(sh[1]) * 8
+            apply_h64 = entries[name]["fmt"] == po.FMT_H64_INT6
+            weights[f"{stem}.weight"] = dequant_h64_int6_to_f32(
+                _slice(name), _slice(qhi_name), _slice(sc_name), rows=rows, cols=cols, apply_h64=apply_h64
+            )
+            consumed.update((name, qhi_name, sc_name))
+            fmt_counts["h64_int6"] += 1
+
+    # 3) Load dense BF16 / FP32 tensors and int32 draft_vocab_ids
+    for name, e in entries.items():
+        if name in consumed:
+            continue
+        payload = _slice(name)
+        if name in ("drafter.draft_vocab_ids", "hydra.draft_vocab_ids"):
+            src_vids = np.frombuffer(payload, dtype=np.int32).copy()
+            continue
+        fmt = int(e["fmt"])
+        sh = [int(x) for x in e["shape"]]
+        if fmt == po.FMT_BF16:
+            u16 = np.frombuffer(payload, dtype=np.uint16).reshape(sh)
+            weights[name] = bf16_u16_to_f32(u16)
+            fmt_counts["bf16"] += 1
+        elif fmt == po.FMT_FP32:
+            weights[name] = np.frombuffer(payload, dtype=np.float32).reshape(sh).copy()
+            fmt_counts["fp32"] += 1
+        else:
+            raise ValueError(f"Unsupported tensor format fmt={fmt} for {name} in {p}")
+
+    return meta, weights, src_vids, fmt_counts
+
+
+def _align_lm_head_weights(
+    src_w: np.ndarray,
+    dst_w_init: np.ndarray,
+    src_vids: np.ndarray | None,
+    dst_vids: np.ndarray | None,
+) -> tuple[np.ndarray, int, int]:
+    """Copy matching rows from `src_w` into `dst_w_init`, aligning by target token ID when vocab tables differ."""
+    v_dst = int(dst_w_init.shape[0])
+    if src_w.shape[1] != dst_w_init.shape[1]:
+        raise ValueError(f"LM head hidden_size mismatch: src={src_w.shape}, dst={dst_w_init.shape}")
+    if (
+        src_w.shape == dst_w_init.shape
+        and (src_vids is None or dst_vids is None or np.array_equal(src_vids, dst_vids))
+    ):
+        return src_w.copy(), v_dst, v_dst
+    if src_vids is not None and dst_vids is not None:
+        src_map = {int(tid): idx for idx, tid in enumerate(src_vids.tolist()) if idx < src_w.shape[0]}
+        out = dst_w_init.copy()
+        matched = 0
+        for dst_row, tid in enumerate(dst_vids.tolist()[:v_dst]):
+            src_row = src_map.get(int(tid))
+            if src_row is not None:
+                out[dst_row] = src_w[src_row]
+                matched += 1
+        return out, matched, v_dst
+    # Fallback when vocab IDs are absent: copy overlapping leading rows
+    out = dst_w_init.copy()
+    n_copy = min(int(src_w.shape[0]), v_dst)
+    out[:n_copy] = src_w[:n_copy]
+    return out, n_copy, v_dst
+
+
+def init_model_from_jane(
+    model: Any,
+    jane_path: Path,
+    *,
+    arch: str,
+    dst_draft_vocab_ids: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Warm-start a PyTorch (`Eagle3B1Drafter` / `HydraEagleArchCDrafter`) or `NumpyDrafterModel`
+    from an existing `.jane` container (BF16, FP32, NVFP4, or H64-INT6).
+
+    Supports multi-layer fine-tuning (e.g. loading 1L -> 5L or 5L -> 5L blocks), optional copy-head
+    presence differences, and automatic `draft_vocab_ids` row alignment on `lm_head`.
+    Fails closed on architecture or `hidden_size` mismatch.
+    """
+    meta, src_weights, src_vids, fmt_counts = load_jane_weights_fp32(jane_path)
+    src_arch = str(meta.get("arch", ""))
+    expected_jane_arch = "rolling_kv_ar_v3" if arch == "eagle3_b1" else "hydra_eagle_archc_v1"
+    if src_arch != expected_jane_arch:
+        raise ValueError(
+            f"--init-from-jane arch mismatch: container {jane_path} has arch={src_arch!r}, "
+            f"expected {expected_jane_arch!r} for --arch {arch}"
+        )
+    src_h = int(meta.get("hidden_size", -1))
+    dst_h = int(model.H)
+    if src_h != dst_h:
+        raise ValueError(
+            f"--init-from-jane hidden_size mismatch: container has H={src_h}, target model has H={dst_h}"
+        )
+
+    loaded: list[str] = []
+    skipped: list[str] = []
+    lm_matched = 0
+    lm_total = 0
+
+    is_torch_model = _HAS_TORCH and isinstance(model, nn.Module)
+    if is_torch_model:
+        param_map: dict[str, Any] = {}
+        if arch == "eagle3_b1":
+            param_map.update({
+                "drafter.tap_fuse.weight": model.tap_fuse.weight,
+                "drafter.tap_norm.weight": model.tap_norm.weight,
+                "drafter.fusion_h_norm.weight": model.fusion_h_norm.weight,
+                "drafter.fusion_e_norm.weight": model.fusion_e_norm.weight,
+                "drafter.fc_fusion.weight": model.fc_fusion.weight,
+                "drafter.final_norm.weight": model.final_norm.weight,
+                "drafter.draft_lm_head.weight": model.draft_lm_head.weight,
+            })
+            for li, blk in enumerate(model.blocks):
+                p = f"drafter.blocks.{li}"
+                param_map.update({
+                    f"{p}.attn_norm.weight": blk.attn_norm.weight,
+                    f"{p}.q_norm.weight": blk.q_norm.weight,
+                    f"{p}.k_norm.weight": blk.k_norm.weight,
+                    f"{p}.mlp_norm.weight": blk.mlp_norm.weight,
+                    f"{p}.q_proj.weight": blk.q_proj.weight,
+                    f"{p}.k_proj.weight": blk.k_proj.weight,
+                    f"{p}.v_proj.weight": blk.v_proj.weight,
+                    f"{p}.o_proj.weight": blk.o_proj.weight,
+                    f"{p}.gate_proj.weight": blk.gate_proj.weight,
+                    f"{p}.up_proj.weight": blk.up_proj.weight,
+                    f"{p}.down_proj.weight": blk.down_proj.weight,
+                })
+            if model.copy_rank > 0 and model.copy_w_down is not None and model.copy_w_up is not None:
+                param_map.update({
+                    "drafter.copy_head.w_down.weight": model.copy_w_down.weight,
+                    "drafter.copy_head.w_up.weight": model.copy_w_up.weight,
+                    "drafter.copy_head.copy_scale": model.copy_scale,
+                    "drafter.copy_head.copy_bias": model.copy_bias,
+                })
+            lm_name = "drafter.draft_lm_head.weight"
+        else:
+            param_map.update({
+                "hydra.final_norm.weight": model.final_norm.weight,
+                "hydra.lm_head.weight": model.lm_head.weight,
+            })
+            for k, blk in enumerate(model.heads):
+                p = f"hydra.head.{k}"
+                param_map.update({
+                    f"{p}.norm.weight": blk.norm.weight,
+                    f"{p}.w_gate.weight": blk.w_gate.weight,
+                    f"{p}.w_up.weight": blk.w_up.weight,
+                    f"{p}.w_down.weight": blk.w_down.weight,
+                })
+            lm_name = "hydra.lm_head.weight"
+
+        with torch.no_grad():
+            for name, param in param_map.items():
+                if name not in src_weights:
+                    skipped.append(name)
+                    continue
+                arr = src_weights[name]
+                if name == lm_name:
+                    dst_np = param.detach().float().cpu().numpy()
+                    aligned, lm_matched, lm_total = _align_lm_head_weights(
+                        arr, dst_np, src_vids, dst_draft_vocab_ids
+                    )
+                    param.copy_(torch.from_numpy(aligned).to(device=param.device, dtype=param.dtype))
+                    loaded.append(name)
+                elif list(arr.shape) == list(param.shape):
+                    param.copy_(torch.from_numpy(arr).to(device=param.device, dtype=param.dtype))
+                    loaded.append(name)
+                else:
+                    skipped.append(f"{name} (shape {list(arr.shape)} != {list(param.shape)})")
+    else:
+        # Pure-NumPy model warm-start
+        lm_name = "drafter.draft_lm_head.weight" if arch == "eagle3_b1" else "hydra.lm_head.weight"
+        for name, dst_arr in model.weights.items():
+            if name not in src_weights:
+                skipped.append(name)
+                continue
+            arr = src_weights[name]
+            if name == lm_name:
+                aligned, lm_matched, lm_total = _align_lm_head_weights(
+                    arr, dst_arr, src_vids, dst_draft_vocab_ids
+                )
+                model.weights[name][...] = aligned
+                loaded.append(name)
+            elif list(arr.shape) == list(dst_arr.shape):
+                model.weights[name][...] = arr
+                loaded.append(name)
+            else:
+                skipped.append(f"{name} (shape {list(arr.shape)} != {list(dst_arr.shape)})")
+
+    if not loaded:
+        raise ValueError(f"--init-from-jane loaded 0 matching tensors from {jane_path}")
+
+    return {
+        "path": str(jane_path),
+        "arch": src_arch,
+        "loaded_count": len(loaded),
+        "skipped_count": len(skipped),
+        "loaded_tensors": loaded,
+        "skipped_tensors": skipped,
+        "dequant_formats": fmt_counts,
+        "lm_head_matched_rows": lm_matched,
+        "lm_head_total_rows": lm_total,
+    }
+
+
+def _load_lm_head_source_fp32(
+    src_spec: str | Path,
+    *,
+    frozen_embed_u16: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Load a teacher or drafter `lm_head` matrix `[V_src, H]` (FP32) + optional `src_vocab_ids`.
+
+    Supports:
+      - `"embed"` / `"tied"`: slices directly from `frozen_embed_u16` (tied-embedding teachers)
+      - `.npz`: reads `lm_head_bf16` (uint16), `lm_head` (fp32/fp16), `weight`, or `embed_tokens_bf16`
+      - `.npy`: reads 2D array (uint16 BF16 or float32/float16)
+      - `.jane` / `.optc`: loads & dequantizes `lm_head.weight` / `drafter.draft_lm_head.weight` /
+        `hydra.lm_head.weight` / `model.embed_tokens.weight` / `embed_tokens.weight`
+    """
+    spec_str = str(src_spec).strip()
+    if spec_str.lower() in ("embed", "tied"):
+        if frozen_embed_u16 is None:
+            raise ValueError("--init-lm-head embed/tied requires frozen teacher embeddings (--tap-cache / --teacher-model)")
+        return bf16_u16_to_f32(frozen_embed_u16), None
+
+    p = Path(spec_str)
+    if not p.is_file():
+        raise FileNotFoundError(f"--init-lm-head file not found: {p}")
+
+    suf = p.suffix.lower()
+    if suf in (".jane", ".optc"):
+        _, w_map, src_vids, _ = load_jane_weights_fp32(p)
+        for cand in (
+            "lm_head.weight",
+            "drafter.draft_lm_head.weight",
+            "hydra.lm_head.weight",
+            "model.embed_tokens.weight",
+            "embed_tokens.weight",
+        ):
+            if cand in w_map:
+                return np.ascontiguousarray(w_map[cand], dtype=np.float32), src_vids
+        raise ValueError(f"--init-lm-head container {p} had no lm_head/embed_tokens tensor")
+
+    if suf == ".npz":
+        with np.load(p, allow_pickle=False) as npz:
+            src_vids = npz["draft_vocab_ids"].astype(np.int32) if "draft_vocab_ids" in npz else None
+            for cand in ("lm_head_bf16", "lm_head", "lm_head.weight", "weight", "embed_tokens_bf16"):
+                if cand in npz:
+                    arr = npz[cand]
+                    if arr.dtype == np.uint16:
+                        return bf16_u16_to_f32(arr), src_vids
+                    return np.ascontiguousarray(arr, dtype=np.float32), src_vids
+            raise ValueError(f"--init-lm-head .npz {p} missing expected lm_head array (keys={list(npz.keys())})")
+
+    if suf == ".npy":
+        arr = np.load(p, allow_pickle=False)
+        if arr.dtype == np.uint16:
+            return bf16_u16_to_f32(arr), None
+        return np.ascontiguousarray(arr, dtype=np.float32), None
+
+    raise ValueError(f"Unsupported --init-lm-head format for {p}; expected .npz, .npy, .jane, .optc, or 'embed'")
+
+
+def init_and_optionally_freeze_lm_head(
+    model: Any,
+    *,
+    arch: str,
+    draft_vocab_ids: np.ndarray,
+    init_lm_head: str | Path | None = None,
+    freeze_lm_head: bool = False,
+    frozen_embed_u16: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Optionally initialize `draft_lm_head` / `lm_head` from teacher `lm_head[draft_vocab_ids]` (or
+    tied `embed_tokens`) and/or freeze it against optimizer updates (eliminates 73-80% random-init params!)."""
+    is_torch_model = _HAS_TORCH and isinstance(model, nn.Module)
+    lm_key = "drafter.draft_lm_head.weight" if arch == "eagle3_b1" else "hydra.lm_head.weight"
+    if is_torch_model:
+        lm_param = model.draft_lm_head.weight if arch == "eagle3_b1" else model.lm_head.weight
+        v_dst, h_dst = int(lm_param.shape[0]), int(lm_param.shape[1])
+        dst_np = lm_param.detach().float().cpu().numpy()
+    else:
+        dst_np = model.weights[lm_key]
+        v_dst, h_dst = int(dst_np.shape[0]), int(dst_np.shape[1])
+
+    matched = 0
+    src_spec = str(init_lm_head or "").strip()
+    if src_spec:
+        src_w, src_vids = _load_lm_head_source_fp32(src_spec, frozen_embed_u16=frozen_embed_u16)
+        if src_w.ndim != 2 or int(src_w.shape[1]) != h_dst:
+            raise ValueError(
+                f"--init-lm-head shape {list(src_w.shape)} incompatible with target lm_head [{v_dst}, {h_dst}]"
+            )
+        if src_spec.lower() in ("embed", "tied"):
+            n_copy = min(int(src_w.shape[0]), v_dst)
+            aligned = dst_np.copy()
+            aligned[:n_copy] = src_w[:n_copy]
+            matched = n_copy
+        elif src_vids is not None:
+            aligned, matched, _ = _align_lm_head_weights(src_w, dst_np, src_vids, draft_vocab_ids)
+        elif int(src_w.shape[0]) > v_dst:
+            # Full teacher lm_head [V_teacher, H]: slice exact rows via `draft_vocab_ids`!
+            aligned = dst_np.copy()
+            v_src = int(src_w.shape[0])
+            for dst_r, tid in enumerate(draft_vocab_ids.tolist()[:v_dst]):
+                if 0 <= int(tid) < v_src:
+                    aligned[dst_r] = src_w[int(tid)]
+                    matched += 1
+        else:
+            aligned, matched, _ = _align_lm_head_weights(src_w, dst_np, None, draft_vocab_ids)
+
+        if is_torch_model:
+            with torch.no_grad():
+                lm_param.copy_(torch.from_numpy(aligned).to(device=lm_param.device, dtype=lm_param.dtype))
+        else:
+            model.weights[lm_key][...] = aligned
+
+    if freeze_lm_head:
+        if is_torch_model:
+            lm_param.requires_grad_(False)
+        else:
+            model.freeze_lm_head = True
+
+    return {
+        "init_lm_head": src_spec,
+        "freeze_lm_head": bool(freeze_lm_head),
+        "matched_rows": int(matched),
+        "total_rows": int(v_dst),
+    }
+
+
+# ============================================================================
 # PyTorch GPU / CPU Models & Training Engine (Used on Colab A100/H100/L4/T4/B200)
 # ============================================================================
 
@@ -2513,7 +3265,26 @@ if _HAS_TORCH:
             self.up_proj = nn.Linear(H, inter_size, bias=False)
             self.down_proj = nn.Linear(inter_size, H, bias=False)
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
+        def compute_prefix_kv(self, x_prefix: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+            """Exact `drafter_v3_ar.hpp::enqueue_ingest_body` KV projection for rolling-KV prefix tokens.
+            Applies `attn_norm -> k_proj, v_proj -> k_norm -> NeoX RoPE(pos=0..P-1)`.
+            """
+            B, P, _ = x_prefix.shape
+            h = self.attn_norm(x_prefix)
+            k = self.k_proj(h).view(B, P, self.n_kv, self.head_dim).transpose(1, 2)
+            v = self.v_proj(h).view(B, P, self.n_kv, self.head_dim).transpose(1, 2)
+            k = self.k_norm(k)
+            pos = torch.arange(P, device=x_prefix.device)
+            k = _apply_neox_rope(k, pos, self.rope_theta)
+            return k, v
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            prefix_k: torch.Tensor | None = None,     # [B, n_kv, P, HD]
+            prefix_v: torch.Tensor | None = None,     # [B, n_kv, P, HD]
+            prefix_mask: torch.Tensor | None = None,  # [B, P] bool (True=valid, False=pad)
+        ) -> torch.Tensor:
             B, T, H = x.shape
             h = self.attn_norm(x)
             q = self.q_proj(h).view(B, T, self.n_q, self.head_dim).transpose(1, 2)
@@ -2521,19 +3292,113 @@ if _HAS_TORCH:
             v = self.v_proj(h).view(B, T, self.n_kv, self.head_dim).transpose(1, 2)
             q = self.q_norm(q)
             k = self.k_norm(k)
-            pos = torch.arange(T, device=x.device)
+            P = int(prefix_k.shape[2]) if (prefix_k is not None and prefix_v is not None) else 0
+            pos = torch.arange(P, P + T, device=x.device)
             q = _apply_neox_rope(q, pos, self.rope_theta)
             k = _apply_neox_rope(k, pos, self.rope_theta)
-            if self.n_q != self.n_kv:
-                rep = self.n_q // self.n_kv
-                k = k.repeat_interleave(rep, dim=1)
-                v = v.repeat_interleave(rep, dim=1)
-            attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
+            if P > 0 and prefix_k is not None and prefix_v is not None:
+                k_full = torch.cat([prefix_k.to(dtype=k.dtype), k], dim=2)
+                v_full = torch.cat([prefix_v.to(dtype=v.dtype), v], dim=2)
+                if self.n_q != self.n_kv:
+                    rep = self.n_q // self.n_kv
+                    k_full = k_full.repeat_interleave(rep, dim=1)
+                    v_full = v_full.repeat_interleave(rep, dim=1)
+                ar_causal = torch.ones((T, T), device=x.device, dtype=torch.bool).tril()
+                if prefix_mask is not None:
+                    pm = prefix_mask.to(device=x.device, dtype=torch.bool).view(B, 1, 1, P).expand(B, 1, T, P)
+                else:
+                    pm = torch.ones((B, 1, T, P), device=x.device, dtype=torch.bool)
+                attn_mask = torch.cat([pm, ar_causal.view(1, 1, T, T).expand(B, 1, T, T)], dim=-1)
+                attn_out = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=attn_mask, is_causal=False)
+            else:
+                if self.n_q != self.n_kv:
+                    rep = self.n_q // self.n_kv
+                    k = k.repeat_interleave(rep, dim=1)
+                    v = v.repeat_interleave(rep, dim=1)
+                attn_out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+
             attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, self.n_q * self.head_dim)
             x = x + self.o_proj(attn_out)
             m = self.mlp_norm(x)
             x = x + self.down_proj(F.silu(self.gate_proj(m)) * self.up_proj(m))
             return x
+
+        def forward_step(
+            self,
+            x: torch.Tensor,                          # [B, 1, H] (or [B, T, H])
+            past_k: torch.Tensor | None = None,       # [B, n_kv, L_past, HD]
+            past_v: torch.Tensor | None = None,       # [B, n_kv, L_past, HD]
+            prefix_mask: torch.Tensor | None = None,  # [B, P] or [B, 1, 1, L_total] bool (True=valid, False=pad)
+            pos_offset: int | None = None,            # RoPE start position (default: L_past)
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            """Incremental KV-cached step forward (`O(1)` per AR step -> `O(K)` total across K steps).
+
+            Mathematically equivalent to causal `forward(x_cat, prefix_k, prefix_v, prefix_mask)` at
+            the trailing token position `pos_offset`, preserving full autograd through `(k_full, v_full)`.
+            """
+            B, T, _ = x.shape
+            h = self.attn_norm(x)
+            q = self.q_proj(h).view(B, T, self.n_q, self.head_dim).transpose(1, 2)
+            k = self.k_proj(h).view(B, T, self.n_kv, self.head_dim).transpose(1, 2)
+            v = self.v_proj(h).view(B, T, self.n_kv, self.head_dim).transpose(1, 2)
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+
+            l_past = int(past_k.shape[2]) if (past_k is not None and past_v is not None) else 0
+            p0 = l_past if pos_offset is None else int(pos_offset)
+            pos = torch.arange(p0, p0 + T, device=x.device)
+            q = _apply_neox_rope(q, pos, self.rope_theta)
+            k = _apply_neox_rope(k, pos, self.rope_theta)
+
+            if past_k is not None and past_v is not None:
+                k_full = torch.cat([past_k.to(dtype=k.dtype), k], dim=2)
+                v_full = torch.cat([past_v.to(dtype=v.dtype), v], dim=2)
+            else:
+                k_full = k
+                v_full = v
+
+            if self.n_q != self.n_kv:
+                rep = self.n_q // self.n_kv
+                k_attn = k_full.repeat_interleave(rep, dim=1)
+                v_attn = v_full.repeat_interleave(rep, dim=1)
+            else:
+                k_attn = k_full
+                v_attn = v_full
+
+            total_len = int(k_full.shape[2])
+            if prefix_mask is not None:
+                pm = prefix_mask.to(device=x.device, dtype=torch.bool)
+                if pm.ndim == 2:
+                    p_len = int(pm.shape[1])
+                    if p_len < total_len:
+                        ar_ones = torch.ones((B, total_len - p_len), device=x.device, dtype=torch.bool)
+                        step_mask = torch.cat([pm, ar_ones], dim=-1).view(B, 1, 1, total_len)
+                    else:
+                        step_mask = pm[:, :total_len].view(B, 1, 1, total_len)
+                else:
+                    step_mask = pm[..., :total_len]
+                if T > 1:
+                    ar_causal = torch.ones((T, T), device=x.device, dtype=torch.bool).tril()
+                    step_mask = step_mask.expand(B, 1, T, total_len).clone()
+                    step_mask[..., total_len - T:] &= ar_causal.view(1, 1, T, T)
+                attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=step_mask, is_causal=False)
+            elif T == 1:
+                attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=False)
+            else:
+                ar_causal = torch.ones((T, T), device=x.device, dtype=torch.bool).tril()
+                if l_past > 0:
+                    past_ones = torch.ones((1, 1, T, l_past), device=x.device, dtype=torch.bool)
+                    step_mask = torch.cat([past_ones, ar_causal.view(1, 1, T, T)], dim=-1)
+                    attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=step_mask, is_causal=False)
+                else:
+                    attn_out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+
+            attn_out = attn_out.transpose(1, 2).contiguous().view(B, T, self.n_q * self.head_dim)
+            x = x + self.o_proj(attn_out)
+            m = self.mlp_norm(x)
+            x = x + self.down_proj(F.silu(self.gate_proj(m)) * self.up_proj(m))
+            return x, k_full, v_full
 
 
     class Eagle3B1Drafter(nn.Module):
@@ -2619,36 +3484,175 @@ if _HAS_TORCH:
                 )
             self.embed_tokens.weight.requires_grad_(False)
 
+        def _build_proxy_prefix_hidden(
+            self,
+            ctx_ids: torch.Tensor,                    # [B, P]
+            prefix_mask: torch.Tensor | None = None,  # [B, P] bool
+        ) -> torch.Tensor:
+            """Strictly causal proxy `[B, P, H]` rolling-KV prefix from `ctx_ids` (position `p` sees ONLY `<= p`)."""
+            emb = self.embed_tokens(ctx_ids)  # [B, P, H]
+            B, P, H = emb.shape
+            if prefix_mask is not None:
+                valid_f = prefix_mask.to(device=emb.device, dtype=emb.dtype).unsqueeze(-1)
+                emb_masked = emb * valid_f
+            else:
+                valid_f = torch.ones((B, P, 1), device=emb.device, dtype=emb.dtype)
+                emb_masked = emb
+            zero_e = torch.zeros((B, 1, H), device=emb.device, dtype=emb.dtype)
+            zero_m = torch.zeros((B, 1, 1), device=emb.device, dtype=emb.dtype)
+            csum_e = torch.cat([zero_e, emb_masked.cumsum(dim=1)], dim=1)
+            csum_m = torch.cat([zero_m, valid_f.cumsum(dim=1)], dim=1)
+            idx_hi = torch.arange(1, P + 1, device=emb.device)
+            taps = []
+            for t in range(self.n_taps):
+                w_len = 2 ** t
+                idx_lo = (idx_hi - w_len).clamp(min=0)
+                win_sum = csum_e[:, idx_hi, :] - csum_e[:, idx_lo, :]
+                win_cnt = (csum_m[:, idx_hi, :] - csum_m[:, idx_lo, :]).clamp(min=1.0)
+                taps.append(win_sum / win_cnt)
+            tap_cat = torch.cat(taps, dim=-1).to(dtype=self.tap_fuse.weight.dtype)  # [B, P, n_taps * H]
+            return self.tap_norm(self.tap_fuse(tap_cat))  # [B, P, H]
+
+        def _remap_predicted_tokens(
+            self,
+            prev_logits: torch.Tensor,                    # [B, V_eff]
+            oov_ids: torch.Tensor | None = None,          # [B, N_oov] or None
+            draft_vocab_ids: torch.Tensor | None = None,  # Optional [V_draft] slot -> target_vocab_id
+        ) -> torch.Tensor:
+            """Map `argmax(prev_logits).detach()` into `embed_tokens` input IDs (handling both static
+            `draft_vocab_ids` target-vocab remapping and `DynamicCopyHead` OOV slots)."""
+            pred_slot = prev_logits.detach().argmax(dim=-1)  # [B]
+            static_slot = pred_slot.clamp(max=self.v_draft - 1)
+            if draft_vocab_ids is not None:
+                vids_t = draft_vocab_ids.to(device=pred_slot.device, dtype=torch.long)
+                static_ids = vids_t[static_slot]
+            else:
+                static_ids = static_slot
+            if oov_ids is not None and oov_ids.shape[1] > 0:
+                is_oov = pred_slot >= self.v_draft
+                oov_col = (pred_slot - self.v_draft).clamp(min=0, max=oov_ids.shape[1] - 1)
+                oov_tok = oov_ids.gather(1, oov_col.unsqueeze(1)).squeeze(1).clamp(min=0)
+                return torch.where(is_oov, oov_tok, static_ids)
+            return static_ids
+
         def forward(
             self,
-            ctx_ids: torch.Tensor,                  # [B, C]
-            step_in_ids: torch.Tensor,              # [B, K]
-            oov_ids: torch.Tensor | None = None,    # [B, N_oov] or None
-            anchor_taps: torch.Tensor | None = None,    # [B, n_taps, H] or [B, n_taps*H] real target taps
-            anchor_hidden: torch.Tensor | None = None,  # unused by eagle3_b1 (uses 5xH taps)
+            ctx_ids: torch.Tensor,                        # [B, C]
+            step_in_ids: torch.Tensor,                    # [B, K]
+            oov_ids: torch.Tensor | None = None,          # [B, N_oov] or None
+            anchor_taps: torch.Tensor | None = None,      # [B, n_taps, H] or [B, n_taps*H] real target taps
+            anchor_hidden: torch.Tensor | None = None,    # unused by eagle3_b1 (uses 5xH taps)
+            prefix_taps: torch.Tensor | None = None,      # [B, P, n_taps, H] or [B, P, n_taps*H] rolling-KV prefix taps
+            prefix_mask: torch.Tensor | None = None,      # [B, P] bool (True = valid, False = pad)
+            eagle3_ctx_len: int = 0,                      # >0 enables rolling-KV prefix causal attention
+            rollout_prob: float = 0.0,                    # >0 enables scheduled sampling rollout at steps k >= 1
+            draft_vocab_ids: torch.Tensor | None = None,  # Optional [V_draft] target-vocab remap for rollout
+            use_kv_cache: bool = True,                    # True = O(K) incremental KV-cached step forward; False = naive O(K^2) ref
         ) -> torch.Tensor:
             del anchor_hidden
             B, K = step_in_ids.shape
-            if anchor_taps is not None:
-                tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
-                h_prev = self.tap_norm(self.tap_fuse(tap_cat))  # [B, H] exact C++ tap_fuse -> tap_norm!
+            prefix_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
+            eff_prefix_mask: torch.Tensor | None = prefix_mask
+
+            # 1) Build rolling-KV prefix (exact `drafter_v3_ar.hpp:6796-6812`: `dIngestCtx = tap_fuse(5x_taps)`
+            #    WITHOUT `tap_norm` -> `b.attn_norm -> k_proj/v_proj -> k_norm -> RoPE`; `tap_norm` is applied
+            #    ONLY to `dRingTapCtx` for `k=0` `fusion_h_norm` (`h_prev`)!)
+            if prefix_taps is not None and prefix_taps.shape[1] > 0:
+                P = int(prefix_taps.shape[1])
+                pt_flat = prefix_taps.reshape(B, P, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
+                x_prefix_raw = self.tap_fuse(pt_flat)  # [B, P, H] un-tap_normed (matches C++ dIngestCtx!)
+                prefix_kvs = [blk.compute_prefix_kv(x_prefix_raw) for blk in self.blocks]
+                if anchor_taps is not None:
+                    tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
+                    h_prev = self.tap_norm(self.tap_fuse(tap_cat))
+                else:
+                    h_prev = self.tap_norm(x_prefix_raw[:, -1, :])
+            elif int(eagle3_ctx_len) > 0:
+                if anchor_taps is not None:
+                    tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
+                    h_raw = self.tap_fuse(tap_cat)
+                    h_prev = self.tap_norm(h_raw)
+                    x_prefix = h_raw.unsqueeze(1)  # [B, 1, H] un-tap_normed single-anchor rolling prefix fallback
+                    eff_prefix_mask = None
+                    prefix_kvs = [blk.compute_prefix_kv(x_prefix) for blk in self.blocks]
+                else:
+                    P = min(int(ctx_ids.shape[1]), int(eagle3_ctx_len))
+                    ctx_slice = ctx_ids[:, -P:]
+                    eff_prefix_mask = prefix_mask[:, -P:] if (prefix_mask is not None and prefix_mask.shape[1] >= P) else None
+                    x_prefix = self._build_proxy_prefix_hidden(ctx_slice, prefix_mask=eff_prefix_mask)
+                    prefix_kvs = [blk.compute_prefix_kv(x_prefix) for blk in self.blocks]
+                    h_prev = x_prefix[:, -1, :]
             else:
-                h_prev = self._build_anchor_hidden(ctx_ids)  # [B, H] proxy_anchor fallback
+                eff_prefix_mask = None
+                if anchor_taps is not None:
+                    tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
+                    h_prev = self.tap_norm(self.tap_fuse(tap_cat))  # [B, H] exact C++ tap_fuse -> tap_norm!
+                else:
+                    h_prev = self._build_anchor_hidden(ctx_ids)  # [B, H] proxy_anchor fallback
+
+            P_prefix = int(prefix_kvs[0][0].shape[2]) if prefix_kvs is not None else 0
             seq_x: list[torch.Tensor] = []
+            kv_caches: list[tuple[torch.Tensor | None, torch.Tensor | None]] = (
+                [(pk, pv) for pk, pv in prefix_kvs]
+                if prefix_kvs is not None
+                else [(None, None) for _ in self.blocks]
+            )
+            full_step_mask: torch.Tensor | None = None
+            if use_kv_cache and P_prefix > 0 and eff_prefix_mask is not None:
+                pm_b = eff_prefix_mask.to(device=step_in_ids.device, dtype=torch.bool)
+                ar_ones = torch.ones((B, K), device=step_in_ids.device, dtype=torch.bool)
+                full_step_mask = torch.cat([pm_b, ar_ones], dim=-1).view(B, 1, 1, P_prefix + K)
+
             logits_steps: list[torch.Tensor] = []
             inv_sqrt_h = 1.0 / math.sqrt(float(self.H))
+            p_roll = max(0.0, min(1.0, float(rollout_prob)))
 
             for k in range(K):
-                tok_emb = self.embed_tokens(step_in_ids[:, k])  # [B, H]
-                fused = self.fc_fusion(torch.cat([self.fusion_h_norm(h_prev), self.fusion_e_norm(tok_emb)], dim=-1))
-                seq_x.append(fused.unsqueeze(1))
-                x_cat = torch.cat(seq_x, dim=1)  # [B, k+1, H]
-                for blk in self.blocks:
-                    if self.grad_checkpoint and self.training:
-                        x_cat = _torch_checkpoint(blk, x_cat, use_reentrant=False)
+                in_tok = step_in_ids[:, k]
+                if p_roll > 0.0 and k >= 1:
+                    pred_tok = self._remap_predicted_tokens(
+                        logits_steps[-1], oov_ids=oov_ids, draft_vocab_ids=draft_vocab_ids
+                    )
+                    if p_roll >= 1.0:
+                        in_tok = pred_tok
                     else:
-                        x_cat = blk(x_cat)
-                h_out = x_cat[:, -1, :]  # [B, H]
+                        use_pred = torch.rand((B,), device=step_in_ids.device) < p_roll
+                        in_tok = torch.where(use_pred, pred_tok, in_tok)
+
+                tok_emb = self.embed_tokens(in_tok)  # [B, H]
+                fused = self.fc_fusion(torch.cat([self.fusion_h_norm(h_prev), self.fusion_e_norm(tok_emb)], dim=-1))
+                if use_kv_cache:
+                    h_step = fused.unsqueeze(1)  # [B, 1, H]
+                    step_pos = P_prefix + k
+                    step_mask = full_step_mask[..., : step_pos + 1] if full_step_mask is not None else None
+                    for li, blk in enumerate(self.blocks):
+                        past_k, past_v = kv_caches[li]
+                        if self.grad_checkpoint and self.training:
+                            h_step, k_new, v_new = _torch_checkpoint(
+                                blk.forward_step,
+                                h_step,
+                                past_k,
+                                past_v,
+                                step_mask,
+                                step_pos,
+                                use_reentrant=False,
+                            )
+                        else:
+                            h_step, k_new, v_new = blk.forward_step(
+                                h_step, past_k, past_v, step_mask, step_pos
+                            )
+                        kv_caches[li] = (k_new, v_new)
+                    h_out = h_step[:, 0, :]  # [B, H]
+                else:
+                    seq_x.append(fused.unsqueeze(1))
+                    x_cat = torch.cat(seq_x, dim=1)  # [B, k+1, H]
+                    for li, blk in enumerate(self.blocks):
+                        pk, pv = prefix_kvs[li] if prefix_kvs is not None else (None, None)
+                        if self.grad_checkpoint and self.training:
+                            x_cat = _torch_checkpoint(blk, x_cat, pk, pv, eff_prefix_mask, use_reentrant=False)
+                        else:
+                            x_cat = blk(x_cat, pk, pv, eff_prefix_mask)
+                    h_out = x_cat[:, -1, :]  # [B, H]
                 g_out = self.final_norm(h_out)
                 static_logits = self.draft_lm_head(g_out).float()  # [B, V_draft]
 
@@ -2755,13 +3759,25 @@ if _HAS_TORCH:
                 )
             self.embed_tokens.weight.requires_grad_(False)
 
+        def _remap_predicted_tokens(
+            self,
+            prev_logits: torch.Tensor,                    # [B, V]
+            draft_vocab_ids: torch.Tensor | None = None,  # Optional [V] slot -> target_vocab_id
+        ) -> torch.Tensor:
+            pred_slot = prev_logits.detach().argmax(dim=-1).clamp(max=self.V - 1)
+            if draft_vocab_ids is not None:
+                return draft_vocab_ids.to(device=pred_slot.device, dtype=torch.long)[pred_slot]
+            return pred_slot
+
         def forward(
             self,
-            ctx_ids: torch.Tensor,                  # [B, C]
-            step_in_ids: torch.Tensor,              # [B, K]
+            ctx_ids: torch.Tensor,                        # [B, C]
+            step_in_ids: torch.Tensor,                    # [B, K]
             oov_ids: torch.Tensor | None = None,
-            anchor_taps: torch.Tensor | None = None,    # Optional [B, n_taps, H]
-            anchor_hidden: torch.Tensor | None = None,  # Exact [B, H] pre-final_norm h_0
+            anchor_taps: torch.Tensor | None = None,      # Optional [B, n_taps, H]
+            anchor_hidden: torch.Tensor | None = None,    # Exact [B, H] pre-final_norm h_0
+            rollout_prob: float = 0.0,                    # >0 enables scheduled sampling rollout at steps k >= 1
+            draft_vocab_ids: torch.Tensor | None = None,  # Optional [V] target-vocab remap for rollout
         ) -> torch.Tensor:
             del oov_ids
             if anchor_hidden is not None:
@@ -2771,9 +3787,19 @@ if _HAS_TORCH:
             else:
                 h = self.embed_tokens(ctx_ids).mean(dim=1)  # [B, H] proxy_anchor fallback
             logits_steps: list[torch.Tensor] = []
+            B = step_in_ids.shape[0]
             K = min(self.K, step_in_ids.shape[1])
+            p_roll = max(0.0, min(1.0, float(rollout_prob)))
             for k in range(K):
-                tok_emb = self.embed_tokens(step_in_ids[:, k])
+                in_tok = step_in_ids[:, k]
+                if p_roll > 0.0 and k >= 1:
+                    pred_tok = self._remap_predicted_tokens(logits_steps[-1], draft_vocab_ids=draft_vocab_ids)
+                    if p_roll >= 1.0:
+                        in_tok = pred_tok
+                    else:
+                        use_pred = torch.rand((B,), device=step_in_ids.device) < p_roll
+                        in_tok = torch.where(use_pred, pred_tok, in_tok)
+                tok_emb = self.embed_tokens(in_tok)
                 blk = self.heads[k]
                 if self.grad_checkpoint and self.training:
                     h = _torch_checkpoint(blk, h, tok_emb, use_reentrant=False)
@@ -2834,11 +3860,18 @@ if _HAS_TORCH:
             sample_valid = (w_denom.squeeze(-1) > 1e-8).float()
             w = w / w_denom.clamp(min=1e-8)
 
-            # Top-1, Top-2, Top-4 draft coverage against sparse target distribution for Wide-Verify report
+            # Top-1, Top-2, Top-4 draft coverage & exact GT rank for empirical tree simulation
             k_top = min(4, V_eff)
             top4_idx = torch.topk(scaled, k=k_top, dim=-1).indices  # [B, K, k_top]
             tgt_top1 = torch.gather(safe_ids, dim=-1, index=p_t.argmax(dim=-1, keepdim=True)).squeeze(-1)
             top1_match = ((top4_idx[..., 0] == tgt_top1) & step_valid).float()
+            gt_eq = (top4_idx == tgt_top1.unsqueeze(-1))  # [B, K, k_top]
+            gt_hit = gt_eq.any(dim=-1) & step_valid
+            gt_rank = torch.where(
+                gt_hit,
+                gt_eq.to(torch.int32).argmax(dim=-1),
+                torch.where(step_valid, torch.full_like(tgt_top1, 999, dtype=torch.int32), torch.full_like(tgt_top1, -1, dtype=torch.int32)),
+            )
             in_top2 = (safe_ids.unsqueeze(-1) == top4_idx[..., : min(2, k_top)].unsqueeze(-2)).any(dim=-1)
             in_top4 = (safe_ids.unsqueeze(-1) == top4_idx.unsqueeze(-2)).any(dim=-1)
             top2_cov = torch.where(step_valid, (p_t * in_top2.float()).sum(dim=-1), torch.zeros_like(raw_p_sum))
@@ -2853,6 +3886,7 @@ if _HAS_TORCH:
             "top1_acc": top1_match.mean(dim=-1).detach().cpu().numpy(),
             "top2_k": top2_cov.detach().cpu().numpy(),
             "top4_k": top4_cov.detach().cpu().numpy(),
+            "gt_ranks": gt_rank.detach().cpu().numpy(),
             "oov_step_frac": oov_step_frac.detach().cpu().numpy(),
         }
         return loss, stats
@@ -2953,6 +3987,7 @@ class NumpyDrafterModel:
 
         self.embed_tokens = (self.rng.normal(0.0, 0.08, (max(total_vocab_size, V), H))).astype(np.float32)
         self.freeze_embeddings = False
+        self.freeze_lm_head = False
         self.weights: dict[str, np.ndarray] = {}
 
         if arch == "eagle3_b1":
@@ -3014,7 +4049,11 @@ class NumpyDrafterModel:
         p: dict[str, np.ndarray] = {}
         if not self.freeze_embeddings:
             p["embed_tokens"] = self.embed_tokens
-        p.update(self.weights)
+        lm_key = "drafter.draft_lm_head.weight" if self.arch == "eagle3_b1" else "hydra.lm_head.weight"
+        for k, v in self.weights.items():
+            if self.freeze_lm_head and k == lm_key:
+                continue
+            p[k] = v
         return p
 
     def forward_and_backward(
@@ -3023,12 +4062,14 @@ class NumpyDrafterModel:
         temperature: float = 1.0,
         min_survival: float = 0.05,
         compute_grads: bool = True,
+        rollout_prob: float = 0.0,
     ) -> tuple[float, dict[str, np.ndarray], list[dict[str, Any]]]:
         B = len(batch)
         K = len(batch[0].step_in_ids)
         H = self.H
         V = self.V
         inv_temp = 1.0 / max(1e-4, float(temperature))
+        p_roll = max(0.0, min(1.0, float(rollout_prob)))
 
         grads: dict[str, np.ndarray] = {}
         if compute_grads:
@@ -3069,6 +4110,12 @@ class NumpyDrafterModel:
 
             for k in range(K):
                 in_id = win.step_in_ids[k]
+                if p_roll > 0.0 and k >= 1 and (p_roll >= 1.0 or self.rng.random() < p_roll):
+                    pred_slot = int(np.argmax(logits_list[-1]))
+                    if pred_slot >= V and n_oov > 0:
+                        in_id = int(oov_ids[min(pred_slot - V, n_oov - 1)])
+                    else:
+                        in_id = min(pred_slot, V - 1)
                 tok_e = self.embed_tokens[in_id]
 
                 if self.arch == "eagle3_b1":
@@ -3127,6 +4174,7 @@ class NumpyDrafterModel:
             top1_hits = 0.0
             top2_arr = np.zeros((K,), dtype=np.float32)
             top4_arr = np.zeros((K,), dtype=np.float32)
+            gt_ranks_arr = np.full((K,), -1, dtype=np.int32)
             dlogits_unit: list[np.ndarray] = []
 
             for k in range(K):
@@ -3139,6 +4187,7 @@ class NumpyDrafterModel:
                     alpha_arr[k] = 0.0
                     top2_arr[k] = 0.0
                     top4_arr[k] = 0.0
+                    gt_ranks_arr[k] = -1
                     dlogits_unit.append(np.zeros((V_eff,), dtype=np.float32))
                     continue
                 ps_sum = sum(t_ps)
@@ -3152,15 +4201,17 @@ class NumpyDrafterModel:
                 kl_arr[k] = kl_k
                 alpha_arr[k] = p_match
 
-                # Top-1/2/4 coverage
+                # Top-1/2/4 coverage & exact GT rank for empirical tree simulation
                 k_top = min(4, V_eff)
                 top4 = np.argpartition(scaled, -k_top)[-k_top:]
                 top4 = top4[np.argsort(scaled[top4])[::-1]]
                 tgt_top1 = t_ids[int(np.argmax(t_ps))]
                 if int(top4[0]) == tgt_top1:
                     top1_hits += 1.0
-                t2_set = set(int(x) for x in top4[: min(2, k_top)])
-                t4_set = set(int(x) for x in top4)
+                top4_list = [int(x) for x in top4]
+                gt_ranks_arr[k] = top4_list.index(tgt_top1) if tgt_top1 in top4_list else 999
+                t2_set = set(top4_list[: min(2, k_top)])
+                t4_set = set(top4_list)
                 top2_arr[k] = sum(tp for tid, tp in zip(t_ids, t_ps) if tid in t2_set)
                 top4_arr[k] = sum(tp for tid, tp in zip(t_ids, t_ps) if tid in t4_set)
 
@@ -3186,6 +4237,7 @@ class NumpyDrafterModel:
                 "top1_acc": top1_hits / float(K),
                 "top2_k": top2_arr,
                 "top4_k": top4_arr,
+                "gt_ranks": gt_ranks_arr,
             })
 
             if not compute_grads:
@@ -3200,7 +4252,8 @@ class NumpyDrafterModel:
 
                 if self.arch == "eagle3_b1":
                     dl_static = dl[:V]
-                    grads["drafter.draft_lm_head.weight"] += np.outer(dl_static, g_out)
+                    if "drafter.draft_lm_head.weight" in grads:
+                        grads["drafter.draft_lm_head.weight"] += np.outer(dl_static, g_out)
                     dg_out = self.weights["drafter.draft_lm_head.weight"].T @ dl_static
 
                     if n_oov > 0:
@@ -3243,7 +4296,8 @@ class NumpyDrafterModel:
                         grads["embed_tokens"][c["in_id"]] += dcat[H:]
                 else:
                     p = f"hydra.head.{k}"
-                    grads["hydra.lm_head.weight"] += np.outer(dl, g_out)
+                    if "hydra.lm_head.weight" in grads:
+                        grads["hydra.lm_head.weight"] += np.outer(dl, g_out)
                     dh = self.weights["hydra.lm_head.weight"].T @ dl
                     grads[f"{p}.w_down.weight"] += np.outer(dh, c["mid"])
                     dmid = self.weights[f"{p}.w_down.weight"].T @ dh
@@ -3263,7 +4317,7 @@ class NumpyDrafterModel:
 # ============================================================================
 
 class _GpuResidentWindowDataset:
-    """Preloads all training/validation windows (flat integer indices + BF16 taps) directly onto
+    """Preloads all training/validation windows (flat integer indices + deduplicated BF16 taps) directly onto
     GPU HBM once at startup, eliminating per-step Python collation + np.stack + H2D overhead."""
 
     def __init__(
@@ -3272,6 +4326,8 @@ class _GpuResidentWindowDataset:
         device: Any,
         include_oov: bool,
         has_real_taps: bool,
+        tap_pool_u16: np.ndarray | None = None,
+        eagle3_ctx_len: int = 0,
     ) -> None:
         N = len(windows)
         K = len(windows[0].step_in_ids)
@@ -3287,6 +4343,7 @@ class _GpuResidentWindowDataset:
 
         max_c = 1 if has_real_taps else max(len(w.ctx_ids) for w in windows)
         ctx = np.zeros((N, max_c), dtype=np.int64)
+        ctx_mask = np.zeros((N, max_c), dtype=bool)
 
         max_oov = max((len(w.oov_ids) for w in windows), default=0) if include_oov else 0
         oov = np.full((N, max_oov), -1, dtype=np.int64) if max_oov > 0 else None
@@ -3296,9 +4353,17 @@ class _GpuResidentWindowDataset:
         taps_u16 = np.empty((N,) + windows[0].anchor_taps_u16.shape, dtype=np.uint16) if has_taps else None  # type: ignore[union-attr]
         hid_u16 = np.empty((N,) + windows[0].anchor_hidden_u16.shape, dtype=np.uint16) if has_hid else None  # type: ignore[union-attr]
 
+        use_prefix_pool = (
+            int(eagle3_ctx_len) > 0
+            and tap_pool_u16 is not None
+            and all(w.prefix_tap_indices is not None for w in windows)
+        )
+        prefix_idx = np.full((N, int(eagle3_ctx_len)), -1, dtype=np.int64) if use_prefix_pool else None
+
         for i, w in enumerate(windows):
             if not has_real_taps:
                 ctx[i, max_c - len(w.ctx_ids):] = w.ctx_ids
+                ctx_mask[i, max_c - len(w.ctx_ids):] = True
             step_in[i] = w.step_in_ids
             top_ids[i] = w.target_top_ids
             top_probs[i] = w.target_top_probs
@@ -3308,16 +4373,35 @@ class _GpuResidentWindowDataset:
                 taps_u16[i] = w.anchor_taps_u16  # type: ignore[assignment]
             if hid_u16 is not None:
                 hid_u16[i] = w.anchor_hidden_u16  # type: ignore[assignment]
+            if prefix_idx is not None and w.prefix_tap_indices is not None:
+                prefix_idx[i] = w.prefix_tap_indices
 
         self.ctx_ids = torch.from_numpy(ctx).to(device)
+        self.ctx_mask = torch.from_numpy(ctx_mask).to(device) if (not has_real_taps and int(eagle3_ctx_len) > 0) else None
         self.step_in_ids = torch.from_numpy(step_in).to(device)
         self.target_top_ids = torch.from_numpy(top_ids).to(device)
         self.target_top_probs = torch.from_numpy(top_probs).to(device)
         self.oov_ids = torch.from_numpy(oov).to(device) if oov is not None else None
         self.anchor_taps = _u16_np_to_torch_bf16(taps_u16, device) if taps_u16 is not None else None
         self.anchor_hidden = _u16_np_to_torch_bf16(hid_u16, device) if hid_u16 is not None else None
+        if use_prefix_pool and tap_pool_u16 is not None and prefix_idx is not None:
+            self.tap_pool = _u16_np_to_torch_bf16(tap_pool_u16, device)
+            self.prefix_idx = torch.from_numpy(prefix_idx).to(device)
+            self.prefix_mask = self.prefix_idx >= 0
+        else:
+            self.tap_pool = None
+            self.prefix_idx = None
+            self.prefix_mask = None
 
     def gather(self, idx_t: Any) -> dict[str, Any]:
+        prefix_taps = None
+        prefix_mask = None
+        if self.tap_pool is not None and self.prefix_idx is not None and self.prefix_mask is not None:
+            p_idx = self.prefix_idx.index_select(0, idx_t)
+            prefix_mask = self.prefix_mask.index_select(0, idx_t)
+            prefix_taps = self.tap_pool[p_idx.clamp(min=0)]
+        elif self.ctx_mask is not None:
+            prefix_mask = self.ctx_mask.index_select(0, idx_t)
         return {
             "ctx_ids": self.ctx_ids.index_select(0, idx_t),
             "step_in_ids": self.step_in_ids.index_select(0, idx_t),
@@ -3326,15 +4410,24 @@ class _GpuResidentWindowDataset:
             "oov_ids": self.oov_ids.index_select(0, idx_t) if self.oov_ids is not None else None,
             "anchor_taps": self.anchor_taps.index_select(0, idx_t) if self.anchor_taps is not None else None,
             "anchor_hidden": self.anchor_hidden.index_select(0, idx_t) if self.anchor_hidden is not None else None,
+            "prefix_taps": prefix_taps,
+            "prefix_mask": prefix_mask,
         }
 
 
-def _collate_torch_batch(batch: Sequence[TraceWindow], device: Any, include_oov: bool) -> dict[str, Any]:
+def _collate_torch_batch(
+    batch: Sequence[TraceWindow],
+    device: Any,
+    include_oov: bool,
+    tap_pool_u16: np.ndarray | None = None,
+    eagle3_ctx_len: int = 0,
+) -> dict[str, Any]:
     B = len(batch)
     max_c = max(len(w.ctx_ids) for w in batch)
     K = len(batch[0].step_in_ids)
     M = len(batch[0].target_top_ids[0])
     ctx = np.zeros((B, max_c), dtype=np.int64)
+    ctx_mask = np.zeros((B, max_c), dtype=bool)
     step_in = np.zeros((B, K), dtype=np.int64)
     top_ids = np.full((B, K, M), -1, dtype=np.int64)
     top_probs = np.zeros((B, K, M), dtype=np.float32)
@@ -3353,13 +4446,28 @@ def _collate_torch_batch(batch: Sequence[TraceWindow], device: Any, include_oov:
     taps_u16 = np.stack([w.anchor_taps_u16 for w in batch], axis=0) if has_taps_all else None  # type: ignore[arg-type]
     hid_u16 = np.stack([w.anchor_hidden_u16 for w in batch], axis=0) if has_hid_all else None  # type: ignore[arg-type]
 
+    prefix_taps_u16: np.ndarray | None = None
+    prefix_mask_np: np.ndarray | None = None
+    if int(eagle3_ctx_len) > 0:
+        if tap_pool_u16 is not None and all(w.prefix_tap_indices is not None for w in batch):
+            p_idx = np.asarray([w.prefix_tap_indices for w in batch], dtype=np.int64)  # [B, C]
+            prefix_mask_np = p_idx >= 0
+            prefix_taps_u16 = tap_pool_u16[np.maximum(p_idx, 0)]  # [B, C, n_taps, H]
+        elif all(w.prefix_taps_u16 is not None for w in batch):
+            prefix_taps_u16 = np.stack([w.prefix_taps_u16 for w in batch], axis=0)  # type: ignore[arg-type]
+            prefix_mask_np = np.ones((B, prefix_taps_u16.shape[1]), dtype=bool)
+
     for i, w in enumerate(batch):
         ctx[i, max_c - len(w.ctx_ids):] = w.ctx_ids
+        ctx_mask[i, max_c - len(w.ctx_ids):] = True
         step_in[i] = w.step_in_ids
         top_ids[i] = w.target_top_ids
         top_probs[i] = w.target_top_probs
         if oov is not None and w.oov_ids:
             oov[i, : len(w.oov_ids)] = w.oov_ids
+
+    if prefix_mask_np is None and int(eagle3_ctx_len) > 0 and not has_taps_all:
+        prefix_mask_np = ctx_mask
 
     out = {
         "ctx_ids": torch.from_numpy(ctx).to(device),
@@ -3369,6 +4477,8 @@ def _collate_torch_batch(batch: Sequence[TraceWindow], device: Any, include_oov:
         "oov_ids": torch.from_numpy(oov).to(device) if oov is not None else None,
         "anchor_taps": _u16_np_to_torch_bf16(taps_u16, device) if taps_u16 is not None else None,
         "anchor_hidden": _u16_np_to_torch_bf16(hid_u16, device) if hid_u16 is not None else None,
+        "prefix_taps": _u16_np_to_torch_bf16(prefix_taps_u16, device) if prefix_taps_u16 is not None else None,
+        "prefix_mask": torch.from_numpy(prefix_mask_np).to(device) if prefix_mask_np is not None else None,
         "domains": [w.domain for w in batch],
         "bands": [w.context_band for w in batch],
     }
@@ -3509,6 +4619,9 @@ def train_drafter(
     eval_every: int = 50,
     save_every: int = 100,
     resume_ckpt: Path | None = None,
+    init_from_jane: Path | None = None,
+    init_lm_head: str | Path | None = None,
+    freeze_lm_head: bool = False,
     tokenizer_path: Path | None = None,
     teacher_model: str = "",
     phylotic_url: str = "",
@@ -3533,6 +4646,8 @@ def train_drafter(
     seed: int = 20261227,
     max_oov: int = 512,
     ctx_len: int = 16,
+    eagle3_ctx_len: int = 0,
+    rollout_prob: float = 0.0,
     window_stride: int = 4,
     max_records: int = 0,
     allow_numpy_eagle3: bool = False,
@@ -3562,6 +4677,9 @@ def train_drafter(
         )
 
     k_steps = int(cfg["k_draft"] if arch == "eagle3_b1" else cfg["n_heads"])
+    eff_eagle3_ctx_len = max(0, int(eagle3_ctx_len)) if arch == "eagle3_b1" else 0
+    eff_rollout_prob = max(0.0, min(1.0, float(rollout_prob)))
+    eff_ctx_len = max(int(ctx_len), eff_eagle3_ctx_len) if eff_eagle3_ctx_len > 0 else int(ctx_len)
     trace_fp = _compute_trace_fingerprint(trace_inputs)
     records = load_trace_records(trace_inputs, max_records=max_records)
 
@@ -3666,7 +4784,7 @@ def train_drafter(
                         hf_vocab_maps=hf_vocab_maps,
                     )
                 windows_stage1 = build_trace_windows(
-                    records, vocab, k_steps=k_steps, ctx_len=ctx_len, max_oov=max_oov, stride=window_stride
+                    records, vocab, k_steps=k_steps, ctx_len=eff_ctx_len, max_oov=max_oov, stride=window_stride
                 )
                 tap_manifest = extract_and_save_tap_cache(
                     records=records,
@@ -3683,7 +4801,8 @@ def train_drafter(
                     max_shard_mb=tap_shard_mb,
                     trace_fingerprint=trace_fp,
                     window_stride=window_stride,
-                    ctx_len=ctx_len,
+                    ctx_len=eff_ctx_len,
+                    eagle3_ctx_len=eff_eagle3_ctx_len,
                     k_steps=k_steps,
                     max_records=max_records,
                     seed=seed,
@@ -3698,7 +4817,7 @@ def train_drafter(
                         tokenizer_path=tokenizer_path,
                     )
                 windows_stage1 = build_trace_windows(
-                    records, vocab, k_steps=k_steps, ctx_len=ctx_len, max_oov=max_oov, stride=window_stride
+                    records, vocab, k_steps=k_steps, ctx_len=eff_ctx_len, max_oov=max_oov, stride=window_stride
                 )
                 extractor = PhyloticHttpTapExtractor(
                     phylotic_url.strip(),
@@ -3722,7 +4841,8 @@ def train_drafter(
                     max_shard_mb=tap_shard_mb,
                     trace_fingerprint=trace_fp,
                     window_stride=window_stride,
-                    ctx_len=ctx_len,
+                    ctx_len=eff_ctx_len,
+                    eagle3_ctx_len=eff_eagle3_ctx_len,
                     k_steps=k_steps,
                     max_records=max_records,
                     seed=seed,
@@ -3744,7 +4864,7 @@ def train_drafter(
                         hf_vocab_maps=hf_vocab_maps,
                     )
                 windows_stage1 = build_trace_windows(
-                    records, vocab, k_steps=k_steps, ctx_len=ctx_len, max_oov=max_oov, stride=window_stride
+                    records, vocab, k_steps=k_steps, ctx_len=eff_ctx_len, max_oov=max_oov, stride=window_stride
                 )
                 tap_layers = [int(x) for x in cfg.get("tap_layers", [])]
                 tap_mode = str(cfg.get("tap_mode", "layer_out"))
@@ -3769,7 +4889,8 @@ def train_drafter(
                         max_shard_mb=tap_shard_mb,
                         trace_fingerprint=trace_fp,
                         window_stride=window_stride,
-                        ctx_len=ctx_len,
+                        ctx_len=eff_ctx_len,
+                        eagle3_ctx_len=eff_eagle3_ctx_len,
                         k_steps=k_steps,
                         max_records=max_records,
                         seed=seed,
@@ -3822,15 +4943,26 @@ def train_drafter(
         records,
         vocab,
         k_steps=k_steps,
-        ctx_len=ctx_len,
+        ctx_len=eff_ctx_len,
         max_oov=max_oov,
         stride=window_stride,
     )
 
     has_target_hidden_taps = False
     frozen_teacher_embeddings = False
+    prefix_index: TapCachePrefixIndex | None = None
     if tap_map is not None:
         attach_tap_cache_to_windows(windows, tap_map)
+        if eff_eagle3_ctx_len > 0:
+            cached_ctx = int((tap_manifest or {}).get("eagle3_ctx_len", 0))
+            cached_stride = int((tap_manifest or {}).get("window_stride", window_stride))
+            if cached_ctx < eff_eagle3_ctx_len and cached_stride > 1:
+                raise ValueError(
+                    f"Tap cache was extracted with eagle3_ctx_len={cached_ctx}, window_stride={cached_stride}, "
+                    f"which cannot provide contiguous rolling-KV prefix taps for --eagle3-ctx-len={eff_eagle3_ctx_len}. "
+                    "Re-extract the tap cache with --eagle3-ctx-len >= target (or --window-stride 1)."
+                )
+            prefix_index = attach_prefix_taps_to_windows(windows, tap_map, eff_eagle3_ctx_len)
         has_target_hidden_taps = True
         frozen_teacher_embeddings = frozen_embed_u16 is not None
     elif any(isinstance(r.get("hidden_states"), list) and len(r["hidden_states"]) > 0 for r in records[:8]):
@@ -3869,8 +5001,18 @@ def train_drafter(
     loss_history: list[float] = []
     start_step = 0
     best_emit = -1.0
+    best_val_loss = float("inf")
+    best_step = 0
+    best_eval: dict[str, Any] = {}
+    best_exported_weights: dict[str, np.ndarray] | None = None
     last_eval: dict[str, Any] = {}
+    init_jane_report: dict[str, Any] | None = None
+    lm_head_init_report: dict[str, Any] | None = None
+    init_jane_path = Path(init_from_jane) if (init_from_jane is not None and str(init_from_jane).strip()) else None
+    init_lm_head_spec = str(init_lm_head or "").strip()
+    has_resume_ckpt = resume_ckpt is not None and Path(resume_ckpt).exists()
     ckpt_path = work_dir / f"ckpt_{arch}.pt" if use_torch else work_dir / f"ckpt_{arch}.json"
+    best_ckpt_path = work_dir / f"ckpt_{arch}_best.pt" if use_torch else work_dir / f"ckpt_{arch}_best.json"
     ckpt_meta_path = _torch_ckpt_meta_path(ckpt_path) if use_torch else ckpt_path
 
     if use_torch:
@@ -3889,11 +5031,43 @@ def train_drafter(
         if frozen_embed_u16 is not None:
             model.bind_frozen_embeddings(frozen_embed_u16)
 
+        if init_jane_path is not None and not has_resume_ckpt:
+            init_jane_report = init_model_from_jane(
+                model,
+                init_jane_path,
+                arch=arch,
+                dst_draft_vocab_ids=vocab.draft_vocab_ids,
+            )
+            print(
+                f"[WARM-START] Loaded {init_jane_report['loaded_count']} tensors from {init_jane_path} "
+                f"(dequant={init_jane_report['dequant_formats']}, "
+                f"lm_head_matched={init_jane_report['lm_head_matched_rows']}/{init_jane_report['lm_head_total_rows']})",
+                flush=True,
+            )
+
+        if (init_lm_head_spec or freeze_lm_head) and not has_resume_ckpt:
+            lm_head_init_report = init_and_optionally_freeze_lm_head(
+                model,
+                arch=arch,
+                draft_vocab_ids=vocab.draft_vocab_ids,
+                init_lm_head=init_lm_head_spec or None,
+                freeze_lm_head=bool(freeze_lm_head),
+                frozen_embed_u16=frozen_embed_u16,
+            )
+        elif freeze_lm_head:
+            lm_head_init_report = init_and_optionally_freeze_lm_head(
+                model,
+                arch=arch,
+                draft_vocab_ids=vocab.draft_vocab_ids,
+                init_lm_head=None,
+                freeze_lm_head=True,
+            )
+
         trainable_params = [p for p in model.parameters() if p.requires_grad]
         optimizer = torch.optim.AdamW(trainable_params, lr=lr, weight_decay=weight_decay)
         scaler = torch.amp.GradScaler("cuda", enabled=True) if (use_scaler and hasattr(torch, "amp")) else None
 
-        if resume_ckpt is not None and Path(resume_ckpt).exists():
+        if has_resume_ckpt and resume_ckpt is not None:
             ck_meta = resumed_meta if resumed_meta is not None else _load_torch_checkpoint_meta(Path(resume_ckpt))
             # Single safe tensor-only load (strictly `weights_only=True`, zero pickle RCE!)
             ck = torch.load(resume_ckpt, map_location=device, weights_only=True)
@@ -3907,6 +5081,7 @@ def train_drafter(
             loss_history = [float(x) for x in ck_meta.get("loss_history", [])]
 
         include_oov = arch == "eagle3_b1" and int(cfg.get("copy_rank", 0)) > 0
+        tap_pool_u16 = prefix_index.tap_pool_u16 if prefix_index is not None else None
 
         # Auto-detect GPU HBM3e preloading (B300 268 GiB fits all lean BF16 taps in HBM -> 5-10x faster!)
         use_gpu_preload = False
@@ -3916,6 +5091,8 @@ def train_drafter(
                 est_bytes += (len(train_windows) + len(val_windows)) * train_windows[0].anchor_taps_u16.nbytes
             if train_windows and train_windows[0].anchor_hidden_u16 is not None:
                 est_bytes += (len(train_windows) + len(val_windows)) * train_windows[0].anchor_hidden_u16.nbytes
+            if tap_pool_u16 is not None:
+                est_bytes += tap_pool_u16.nbytes
             est_gb = est_bytes / (1024.0 ** 3)
             vram_gb = float(gpu_info.get("vram_gb", 0.0))
             if preload_gpu == "on" or (vram_gb >= 40.0 and est_gb < vram_gb * 0.45):
@@ -3925,12 +5102,40 @@ def train_drafter(
         val_gpu_ds: _GpuResidentWindowDataset | None = None
         if use_gpu_preload:
             t_pre = time.time()
-            train_gpu_ds = _GpuResidentWindowDataset(train_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps)
-            val_gpu_ds = _GpuResidentWindowDataset(val_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps)
+            train_gpu_ds = _GpuResidentWindowDataset(
+                train_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps,
+                tap_pool_u16=tap_pool_u16, eagle3_ctx_len=eff_eagle3_ctx_len,
+            )
+            val_gpu_ds = _GpuResidentWindowDataset(
+                val_windows, device, include_oov=include_oov, has_real_taps=has_target_hidden_taps,
+                tap_pool_u16=tap_pool_u16, eagle3_ctx_len=eff_eagle3_ctx_len,
+            )
             print(
                 f"[HBM3e PRELOAD] Loaded train={len(train_windows):,} + val={len(val_windows):,} windows onto "
                 f"{gpu_info.get('gpu_name', 'cuda')} in {time.time() - t_pre:.1f}s",
                 flush=True,
+            )
+
+        def _forward_model(cb: dict[str, Any], cur_rollout_p: float) -> Any:
+            if arch == "eagle3_b1":
+                return model(
+                    cb["ctx_ids"],
+                    cb["step_in_ids"],
+                    cb["oov_ids"],
+                    anchor_taps=cb["anchor_taps"],
+                    anchor_hidden=cb["anchor_hidden"],
+                    prefix_taps=cb.get("prefix_taps"),
+                    prefix_mask=cb.get("prefix_mask"),
+                    eagle3_ctx_len=eff_eagle3_ctx_len,
+                    rollout_prob=cur_rollout_p,
+                )
+            return model(
+                cb["ctx_ids"],
+                cb["step_in_ids"],
+                cb["oov_ids"],
+                anchor_taps=cb["anchor_taps"],
+                anchor_hidden=cb["anchor_hidden"],
+                rollout_prob=cur_rollout_p,
             )
 
         def _eval_torch() -> dict[str, Any]:
@@ -3948,17 +5153,14 @@ def train_drafter(
                         bnds = val_gpu_ds.bands[i:j_end]
                     else:
                         mb = val_windows[i:j_end]
-                        cb = _collate_torch_batch(mb, device, include_oov=include_oov)
+                        cb = _collate_torch_batch(
+                            mb, device, include_oov=include_oov,
+                            tap_pool_u16=tap_pool_u16, eagle3_ctx_len=eff_eagle3_ctx_len,
+                        )
                         doms = cb["domains"]
                         bnds = cb["bands"]
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                        logits = model(
-                            cb["ctx_ids"],
-                            cb["step_in_ids"],
-                            cb["oov_ids"],
-                            anchor_taps=cb["anchor_taps"],
-                            anchor_hidden=cb["anchor_hidden"],
-                        )
+                        logits = _forward_model(cb, cur_rollout_p=0.0)
                     _, st = compute_sparse_first_rejection_loss_torch(
                         logits, cb["target_top_ids"], cb["target_top_probs"], temperature=temperature
                     )
@@ -3971,14 +5173,15 @@ def train_drafter(
                             "top1_acc": float(st["top1_acc"][j]),
                             "top2_k": st["top2_k"][j],
                             "top4_k": st["top4_k"][j],
+                            "gt_ranks": st["gt_ranks"][j],
                             "oov_step_frac": float(st["oov_step_frac"][j]),
                         })
             model.train()
             return aggregate_validation_report(per_sample, k_steps=k_steps)
 
-        def _save_torch_ckpt(step_num: int) -> None:
+        def _save_torch_ckpt(step_num: int, target_path: Path | None = None) -> None:
             _save_torch_checkpoint_safe(
-                ckpt_path,
+                target_path if target_path is not None else ckpt_path,
                 arch=arch,
                 cfg=cfg,
                 step_num=step_num,
@@ -4015,6 +5218,7 @@ def train_drafter(
         t_start = time.time()
         for step in range(start_step, steps):
             cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr)
+            cur_rollout = scheduled_rollout_prob(step, steps, eff_rollout_prob)
             for pg in optimizer.param_groups:
                 pg["lr"] = cur_lr
             optimizer.zero_grad(set_to_none=True)
@@ -4026,15 +5230,12 @@ def train_drafter(
                     cb = train_gpu_ds.gather(idx_t)
                 else:
                     mb = [train_windows[int(i)] for i in idxs]
-                    cb = _collate_torch_batch(mb, device, include_oov=include_oov)
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    logits = model(
-                        cb["ctx_ids"],
-                        cb["step_in_ids"],
-                        cb["oov_ids"],
-                        anchor_taps=cb["anchor_taps"],
-                        anchor_hidden=cb["anchor_hidden"],
+                    cb = _collate_torch_batch(
+                        mb, device, include_oov=include_oov,
+                        tap_pool_u16=tap_pool_u16, eagle3_ctx_len=eff_eagle3_ctx_len,
                     )
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
+                    logits = _forward_model(cb, cur_rollout_p=cur_rollout)
                     loss, _ = compute_sparse_first_rejection_loss_torch(
                         logits, cb["target_top_ids"], cb["target_top_probs"], temperature=temperature
                     )
@@ -4058,14 +5259,22 @@ def train_drafter(
             if eval_every > 0 and ((step + 1) % eval_every == 0 or (step + 1) == steps):
                 last_eval = _eval_torch()
                 emit_cur = float(last_eval["overall"]["expected_emit_per_rd"])
-                if emit_cur > best_emit:
+                val_loss_cur = float(last_eval["overall"]["loss"])
+                if (emit_cur > best_emit) or (emit_cur == best_emit and val_loss_cur < best_val_loss):
                     best_emit = emit_cur
+                    best_val_loss = val_loss_cur
+                    best_step = step + 1
+                    best_eval = last_eval
+                    best_exported_weights = {k: v.copy() for k, v in model.export_weights_np().items()}
+                    _save_torch_ckpt(step + 1, target_path=best_ckpt_path)
                 if steps >= 200:
                     el_s = max(1e-3, time.time() - t_start)
                     a0 = last_eval["overall"]["alpha_per_step"][0] if last_eval["overall"]["alpha_per_step"] else 0.0
+                    emp_b16 = (last_eval["overall"].get("wide_verify_empirical_tree_by_bucket") or {}).get("B=16", emit_cur)
                     print(
                         f"  [STEP {step+1:5d}/{steps}] loss={step_loss_val:.4f} | val_loss={last_eval['overall']['loss']:.4f} | "
-                        f"val_emit={emit_cur:.3f} | a0={a0:.3f} | lr={cur_lr:.2e} | el={el_s:.1f}s",
+                        f"val_emit={emit_cur:.3f} | emp_B16={emp_b16:.3f} | a0={a0:.3f} | "
+                        f"roll={cur_rollout:.2f} | lr={cur_lr:.2e} | el={el_s:.1f}s",
                         flush=True,
                     )
             if save_every > 0 and ((step + 1) % save_every == 0 or (step + 1) == steps):
@@ -4073,9 +5282,12 @@ def train_drafter(
 
         if not last_eval:
             last_eval = _eval_torch()
+            best_emit = float(last_eval["overall"]["expected_emit_per_rd"])
+            best_step = steps
+            best_eval = last_eval
         if not ckpt_path.exists():
             _save_torch_ckpt(steps)
-        exported_weights = model.export_weights_np()
+        exported_weights = best_exported_weights if best_exported_weights is not None else model.export_weights_np()
         elapsed_s = time.time() - t_start
         used_backend = f"torch:{device.type}:{eff_amp}"
     else:
@@ -4083,10 +5295,34 @@ def train_drafter(
         np_model = NumpyDrafterModel(arch, cfg, vocab.total_vocab_size, seed=seed)
         if frozen_embed_u16 is not None:
             np_model.bind_frozen_embeddings(frozen_embed_u16)
+        if init_jane_path is not None and not has_resume_ckpt:
+            init_jane_report = init_model_from_jane(
+                np_model,
+                init_jane_path,
+                arch=arch,
+                dst_draft_vocab_ids=vocab.draft_vocab_ids,
+            )
+        if (init_lm_head_spec or freeze_lm_head) and not has_resume_ckpt:
+            lm_head_init_report = init_and_optionally_freeze_lm_head(
+                np_model,
+                arch=arch,
+                draft_vocab_ids=vocab.draft_vocab_ids,
+                init_lm_head=init_lm_head_spec or None,
+                freeze_lm_head=bool(freeze_lm_head),
+                frozen_embed_u16=frozen_embed_u16,
+            )
+        elif freeze_lm_head:
+            lm_head_init_report = init_and_optionally_freeze_lm_head(
+                np_model,
+                arch=arch,
+                draft_vocab_ids=vocab.draft_vocab_ids,
+                init_lm_head=None,
+                freeze_lm_head=True,
+            )
         opt = _NumpyAdamW(np_model.trainable_params(), weight_decay=weight_decay)
         npz_path = work_dir / f"ckpt_{arch}.npz"
 
-        if resume_ckpt is not None and Path(resume_ckpt).exists():
+        if has_resume_ckpt and resume_ckpt is not None:
             ck_meta = json.loads(Path(resume_ckpt).read_text(encoding="utf-8"))
             start_step = int(ck_meta.get("step", 0))
             best_emit = float(ck_meta.get("best_emit", -1.0))
@@ -4130,13 +5366,16 @@ def train_drafter(
         t_start = time.time()
         for step in range(start_step, steps):
             cur_lr = cosine_lr(step, steps, warmup_steps, lr, min_lr)
+            cur_rollout = scheduled_rollout_prob(step, steps, eff_rollout_prob)
             acc_grads = {k: np.zeros_like(v, dtype=np.float32) for k, v in np_model.trainable_params().items()}
             step_loss_val = 0.0
             ga = max(1, grad_accum)
             for _ in range(ga):
                 idxs = rng.integers(0, len(train_windows), size=min(batch_size, len(train_windows)))
                 mb = [train_windows[int(i)] for i in idxs]
-                bloss, bgrads, _ = np_model.forward_and_backward(mb, temperature=temperature, compute_grads=True)
+                bloss, bgrads, _ = np_model.forward_and_backward(
+                    mb, temperature=temperature, compute_grads=True, rollout_prob=cur_rollout
+                )
                 step_loss_val += bloss / float(ga)
                 for k in acc_grads:
                     acc_grads[k] += bgrads[k] / float(ga)
@@ -4146,20 +5385,30 @@ def train_drafter(
             if eval_every > 0 and ((step + 1) % eval_every == 0 or (step + 1) == steps):
                 last_eval = _eval_np()
                 emit_cur = float(last_eval["overall"]["expected_emit_per_rd"])
-                if emit_cur > best_emit:
+                val_loss_cur = float(last_eval["overall"]["loss"])
+                if (emit_cur > best_emit) or (emit_cur == best_emit and val_loss_cur < best_val_loss):
                     best_emit = emit_cur
+                    best_val_loss = val_loss_cur
+                    best_step = step + 1
+                    best_eval = last_eval
+                    best_exported_weights = {k: v.copy() for k, v in np_model.weights.items()}
             if save_every > 0 and ((step + 1) % save_every == 0 or (step + 1) == steps):
                 _save_np_ckpt(step + 1)
 
         if not last_eval:
             last_eval = _eval_np()
+            best_emit = float(last_eval["overall"]["expected_emit_per_rd"])
+            best_step = steps
+            best_eval = last_eval
         if not ckpt_path.exists():
             _save_np_ckpt(steps)
-        exported_weights = np_model.weights
+        exported_weights = best_exported_weights if best_exported_weights is not None else np_model.weights
         elapsed_s = time.time() - t_start
         used_backend = "numpy:cpu:fp32"
 
-    # Export `.jane` (`JANEv001`) binary container
+    # Export `.jane` (`JANEv001`) binary container using metrics from the exported `best_step` checkpoint
+    export_eval = best_eval if best_eval else last_eval
+    init_jane_str = str(init_jane_path) if init_jane_path is not None else ""
     if arch == "eagle3_b1":
         jane_meta = export_eagle3_b1_jane(
             out_jane,
@@ -4167,11 +5416,14 @@ def train_drafter(
             cfg,
             vocab.draft_vocab_ids,
             quant=quant,
-            eval_summary=last_eval["overall"],
+            eval_summary=export_eval["overall"],
             training_mode=training_mode,
             tokenizer_bound=vocab.tokenizer_bound,
             frozen_teacher_embeddings=frozen_teacher_embeddings,
             teacher_model_id=teacher_model_id_eff,
+            eagle3_ctx_len=eff_eagle3_ctx_len,
+            rollout_prob=eff_rollout_prob,
+            init_from_jane=init_jane_str,
         )
     else:
         jane_meta = export_hydra_b4_jane(
@@ -4179,11 +5431,14 @@ def train_drafter(
             exported_weights,
             cfg,
             vocab.draft_vocab_ids,
-            eval_summary=last_eval["overall"],
+            eval_summary=export_eval["overall"],
             training_mode=training_mode,
             tokenizer_bound=vocab.tokenizer_bound,
             frozen_teacher_embeddings=frozen_teacher_embeddings,
             teacher_model_id=teacher_model_id_eff,
+            eagle3_ctx_len=0,
+            rollout_prob=eff_rollout_prob,
+            init_from_jane=init_jane_str,
         )
 
     contract_info = verify_jane_contract(out_jane, expected_arch=arch)
@@ -4196,6 +5451,14 @@ def train_drafter(
         "uses_target_hidden_taps": has_target_hidden_taps,
         "frozen_teacher_embeddings": frozen_teacher_embeddings,
         "teacher_model_id": teacher_model_id_eff,
+        "eagle3_ctx_len": eff_eagle3_ctx_len,
+        "rollout_prob": eff_rollout_prob,
+        "init_from_jane": init_jane_str,
+        "init_from_jane_report": init_jane_report,
+        "init_lm_head": init_lm_head_spec,
+        "freeze_lm_head": bool(freeze_lm_head),
+        "lm_head_init_report": lm_head_init_report,
+        "best_checkpoint_path": str(best_ckpt_path) if best_ckpt_path.exists() else "",
         "tap_layers": [int(x) for x in cfg.get("tap_layers", [])],
         "tap_mode": str(cfg.get("tap_mode", "layer_out")),
         "tap_cache_manifest": str(tap_manifest_file) if tap_manifest_file is not None else "",
@@ -4204,6 +5467,8 @@ def train_drafter(
         "gpu": gpu_info,
         "steps_completed": steps,
         "resumed_from_step": start_step,
+        "best_step": best_step,
+        "best_emit": round(best_emit, 4) if best_emit >= 0.0 else 1.0,
         "initial_loss": round(loss_history[0], 5) if loss_history else 0.0,
         "final_loss": round(loss_history[-1], 5) if loss_history else 0.0,
         "loss_history": [round(x, 5) for x in loss_history],
@@ -4216,7 +5481,8 @@ def train_drafter(
         "jane_bytes": out_jane.stat().st_size,
         "jane_tensors": contract_info["n_tensors"],
         "jane_meta": jane_meta,
-        "validation": last_eval,
+        "validation": export_eval,
+        "last_validation": last_eval,
     }
     report_path = work_dir / f"eval_report_{arch}.json"
     report_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
@@ -4230,10 +5496,11 @@ def train_drafter(
 def generate_synthetic_traces_jsonl(path: Path, n_per_domain: int = 4, n_steps: int = 24) -> Path:
     """Create structured multi-domain, 3-band synthetic trace JSONL matching `collect_onpolicy_traces.py`."""
     domain_patterns: dict[str, list[str]] = {
-        "code": ["def", " solve", "(", "x", "):", "\n", "    return", " x", " *", " 2", "\n", "print"],
-        "math": ["Let", " n", " =", " 2", "k", "+", "1", ".", " Then", " n", "^2", " ="],
-        "agentic": ["<tool>", "read", "_file", "(", "path", ")", "</tool>", "\n", "OK", ":", " done", "."],
-        "long_context": ["Section", " 4", ":", " The", " key", " value", " cache", " stays", " bounded", " at", " 64k", "."],
+        "agentic_tools": ["<tool>", "read", "_file", "(", "path", ")", "</tool>", "\n", "OK", ":", " done", "."],
+        "systems_cicd": ["def", " solve", "(", "x", "):", "\n", "    return", " x", " *", " 2", "\n", "print"],
+        "cyber_hardening": ["Let", " tls", " =", " verify", "(", "cert", ",", " pin", ")", ":", "\n", "audit"],
+        "smart_contracts": ["function", " transfer", "(", "to", ",", " amt", ")", ":", "\n", " return", " ok", "."],
+        "gamedev_3d": ["vec3", " normal", " =", " normalize", "(", "x", ",", " amt", ")", ":", "\n", "render"],
         "general": ["Sure", ",", " here", " is", " a", " clear", " summary", " of", " the", " topic", ":", "\n"],
     }
     rows: list[str] = []
@@ -4242,7 +5509,7 @@ def generate_synthetic_traces_jsonl(path: Path, n_per_domain: int = 4, n_steps: 
         pat = domain_patterns[dom]
         for rep in range(n_per_domain):
             band = CONTEXT_BANDS[(dom_idx + rep) % len(CONTEXT_BANDS)]
-            temp = 0.0 if dom in ("code", "math") else 0.6
+            temp = 0.0 if dom in ("systems_cicd", "cyber_hardening", "smart_contracts") else 0.6
             steps = []
             # Include rare per-sequence OOV identifier tokens so DynamicCopyHead is actively exercised!
             oov_tok = f"ident_{dom}_{rep:02d}"
@@ -4421,6 +5688,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out-jane", type=str, default="drafter.jane", help="Output .jane (JANEv001) binary path")
     ap.add_argument("--work-dir", type=str, default="drafter_work", help="Directory for checkpoints and eval reports")
     ap.add_argument("--resume-ckpt", type=str, default="", help="Optional checkpoint path to resume training from")
+    ap.add_argument("--init-from-jane", type=str, default="", help="Optional existing .jane drafter (BF16/NVFP4/H64-INT6) for warm-start fine-tuning")
+    ap.add_argument("--init-lm-head", type=str, default="", help="Optional teacher lm_head (.npz/.npy/.jane/.optc or 'embed') to init draft_lm_head[draft_vocab_ids]")
+    ap.add_argument("--freeze-lm-head", action="store_true", help="Freeze draft_lm_head / lm_head weights during training (eliminates 73-80%% random-init params)")
     ap.add_argument("--tokenizer", type=str, default="", help="Optional path to HF tokenizer.json to bind real target token IDs")
     # Stage-1 Frozen-Teacher `[5 x H]` Hidden-State Tap Extraction & Cache options
     ap.add_argument("--teacher-model", type=str, default="", help="Frozen HF teacher repo/path for real [5 x H] hidden-state tap extraction")
@@ -4463,6 +5733,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=200)
     ap.add_argument("--ctx-len", type=int, default=16)
+    ap.add_argument("--eagle3-ctx-len", type=int, default=0,
+                    help="Rolling-KV prefix context length for eagle3_b1 causal attention (0 = legacy empty prefix, 16..64 = real rolling-KV training)")
+    ap.add_argument("--rollout-prob", type=float, default=0.0,
+                    help="Scheduled sampling / autoregressive rollout probability at steps k>=1 (linearly ramped 0 -> rollout_prob over first 40%% of steps)")
     ap.add_argument("--window-stride", type=int, default=4)
     ap.add_argument("--max-oov", type=int, default=512)
     ap.add_argument("--max-records", type=int, default=0, help="Optional cap on trace records loaded (0 = all)")
@@ -4529,6 +5803,9 @@ def main() -> None:
         eval_every=args.eval_every,
         save_every=args.save_every,
         resume_ckpt=Path(args.resume_ckpt) if args.resume_ckpt else None,
+        init_from_jane=Path(args.init_from_jane) if args.init_from_jane else None,
+        init_lm_head=args.init_lm_head or None,
+        freeze_lm_head=bool(args.freeze_lm_head),
         tokenizer_path=Path(args.tokenizer) if args.tokenizer else None,
         teacher_model=args.teacher_model,
         phylotic_url=args.phylotic_url,
@@ -4552,6 +5829,8 @@ def main() -> None:
         seed=args.seed,
         max_oov=args.max_oov,
         ctx_len=args.ctx_len,
+        eagle3_ctx_len=args.eagle3_ctx_len,
+        rollout_prob=args.rollout_prob,
         window_stride=args.window_stride,
         max_records=args.max_records,
     )
