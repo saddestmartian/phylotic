@@ -620,7 +620,7 @@ private:
     void update_latency_model(SpecActionKind action, int k, double obs_ms) noexcept {
         const double a = clamp_d(cfg_.latency_ewma_alpha, 0.01, 0.5);
         if (action == SpecActionKind::PLAIN || k == 0) {
-            est_base_verify_ms_ = (1.0 - a) * est_base_verify_ms_ + a * obs_ms;
+            est_base_verify_ms_ = (1.0 - a) * est_base_verify_ms_ + a * clamp_d(obs_ms, 0.05, 200.0);
             return;
         }
         if (action == SpecActionKind::SAM_SHORT || action == SpecActionKind::SAM_BURST) {
@@ -630,12 +630,22 @@ private:
             return;
         }
         if (action == SpecActionKind::DRAFTER) {
-            const double ver_part = est_base_verify_ms_ + est_verify_per_tok_ms_ * static_cast<double>(k);
-            const double draft_total = (std::max)(0.0, obs_ms - ver_part);
-            const double pred_draft = est_drafter_fixed_ms_ + est_drafter_per_tok_ms_ * static_cast<double>(k);
-            const double err = draft_total - pred_draft;
-            est_drafter_fixed_ms_ = (std::max)(0.0, est_drafter_fixed_ms_ + a * 0.6 * err);
-            est_drafter_per_tok_ms_ = (std::max)(0.0, est_drafter_per_tok_ms_ + a * 0.4 * (err / static_cast<double>(k)));
+            // OA-3 fix: Update `est_verify_per_tok_ms_` online on DRAFTER rounds too (not only SAM rounds),
+            // splitting the residual across verify slope (0.45), drafter fixed (0.35), and drafter slope (0.20)
+            // with sanity clamping and EWMA smoothing.
+            const double kd = static_cast<double>(k);
+            const double pred_draft = est_drafter_fixed_ms_ + est_drafter_per_tok_ms_ * kd;
+            const double ver_extra = (std::max)(0.0, obs_ms - est_base_verify_ms_ - pred_draft);
+            const double ver_per_tok = clamp_d(ver_extra / kd, 0.001, 2.0);
+
+            const double pred_ver = est_base_verify_ms_ + est_verify_per_tok_ms_ * kd;
+            const double draft_total = (std::max)(0.0, obs_ms - pred_ver);
+            const double draft_err = clamp_d(draft_total - pred_draft, -20.0, 20.0);
+
+            const double a_ver = a * 0.45;
+            est_verify_per_tok_ms_  = clamp_d((1.0 - a_ver) * est_verify_per_tok_ms_ + a_ver * ver_per_tok, 0.001, 2.0);
+            est_drafter_fixed_ms_   = clamp_d(est_drafter_fixed_ms_ + a * 0.35 * draft_err, 0.0, 50.0);
+            est_drafter_per_tok_ms_ = clamp_d(est_drafter_per_tok_ms_ + a * 0.20 * (draft_err / kd), 0.0, 2.0);
         }
     }
 

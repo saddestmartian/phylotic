@@ -738,7 +738,7 @@ static inline BayesianSpecConfig make_qwen4_bayesian_cfg(
     cfg.drafter_widths               = {4, 7, 15};
     cfg.default_static_drafter_width = 7;
     cfg.base_verify_ms               = 3.20;
-    cfg.verify_per_tok_ms            = 0.06;
+    cfg.verify_per_tok_ms            = 0.142; // OA-3: measured Qwen4 MoE verify slope (142 us/tok)
     cfg.drafter_fixed_ms             = 1.00;
     cfg.drafter_per_tok_ms           = 0.03;
     cfg.sam_strong_match_len         = 10;
