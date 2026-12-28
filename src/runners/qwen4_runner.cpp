@@ -517,6 +517,15 @@ static inline float dmtp_spec_conf_gamma() noexcept {
     return val;
 }
 
+static inline bool v3_fresh_kv_enabled() noexcept {
+    static const bool enabled = [] {
+        const char* e = std::getenv("OPTC_V3_FRESH_KV");
+        if (!e || !*e) return false;
+        return std::atoi(e) != 0;
+    }();
+    return enabled;
+}
+
 static inline bool qwen4_prethink_prefix_enabled() noexcept {
     static const bool enabled = [] {
         const char* e = std::getenv("OPTC_QWEN4_PRETHINK_PREFIX");
@@ -2563,8 +2572,9 @@ public:
                        drafter_v3->use_copy_head, drafter_v3->copy_rank,
                        drafter_v3->tap_layers[0], drafter_v3->tap_layers[1], drafter_v3->tap_layers[2],
                        drafter_v3->tap_layers[3], drafter_v3->tap_layers[4], drafter_v3->tap_mode.c_str());
-                printf("[OPTC-SERVER] DrafterV3 Config: gpu_tree=%d overlap_ingest=%d archb_chain=%d(depth=%d,stoch=%d) max_depth=%d beam=%d tree_size=%d conf=%.2f sam=%s(max_k=%d) greedy_only=%d | graphs: flat=2..%d tree=4..%d(step4) ingest=1..%d\n",
+                printf("[OPTC-SERVER] DrafterV3 Config: gpu_tree=%d overlap_ingest=%d fresh_kv=%d archb_chain=%d(depth=%d,stoch=%d) max_depth=%d beam=%d tree_size=%d conf=%.2f sam=%s(max_k=%d) greedy_only=%d | graphs: flat=2..%d tree=4..%d(step4) ingest=1..%d\n",
                        drafter_v3->use_gpu_tree ? 1 : 0, v3_overlap_ingest ? 1 : 0,
+                       v3_fresh_kv_enabled() ? 1 : 0,
                        v3_use_archb_chain ? 1 : 0, v3_archb_depth, v3_stoch_chain ? 1 : 0,
                        v3_max_depth, v3_beam_width, v3_max_nodes, v3_conf_thresh,
                        v3_use_sam ? "ON" : "OFF", sam_max_k, v3_greedy_only ? 1 : 0,
@@ -5098,6 +5108,7 @@ public:
                 SampledSpecRng spec_rng(req.seed, 0x576176653642ULL);
                 uint64_t archb_round_seq = 0ULL;
                 const bool v3_single_sync_ver = verify_single_sync_enabled();
+                const bool v3_fresh_kv = v3_fresh_kv_enabled();
 
                 auto run_v3_spec_phase = [&](int32_t start_tok, int phase_budget,
                                              const std::function<bool(const std::vector<int32_t>&)>& stop_fn,
@@ -5282,10 +5293,17 @@ public:
                                                       (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
                             if (v3_overlap_ingest) {
                                 if (need_ingest) {
-                                    drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
-                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
-                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
-                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    if (v3_fresh_kv) {
+                                        drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, 1, engine->st_main, n_commit - 1);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, 1, engine->st_aux);
+                                    } else {
+                                        drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    }
                                     const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
                                     if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
                                     OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));
@@ -5428,10 +5446,17 @@ public:
                                                       (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
                             if (v3_overlap_ingest) {
                                 if (need_ingest) {
-                                    engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
-                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
-                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
-                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    if (v3_fresh_kv) {
+                                        engine->gather_winning_path_taps(&win_nodes.back(), 1, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, 1, engine->st_aux);
+                                    } else {
+                                        engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    }
                                     const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
                                     if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
                                     OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));
@@ -5440,8 +5465,13 @@ public:
                                 if (n_commit > 0) engine->commit_spec_state_tree(plan, win_nodes);
                             } else {
                                 if (need_ingest) {
-                                    engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
-                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_main);
+                                    if (v3_fresh_kv) {
+                                        engine->gather_winning_path_taps(&win_nodes.back(), 1, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, 1, engine->st_main);
+                                    } else {
+                                        engine->gather_winning_path_taps(win_nodes.data(), n_commit, drafter_v3->dIngestTapFlat, engine->st_main, drafter_v3->n_taps);
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_main);
+                                    }
                                     const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
                                     if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_main);
                                 }
@@ -5513,10 +5543,17 @@ public:
                                                       (need_wrap || static_cast<int>(phase_ids.size()) < phase_budget));
                             if (v3_overlap_ingest) {
                                 if (need_ingest) {
-                                    drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
-                                    OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
-                                    OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
-                                    drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    if (v3_fresh_kv) {
+                                        drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, 1, engine->st_main, n_commit - 1);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, 1, engine->st_aux);
+                                    } else {
+                                        drafter_v3->gather_engine_taps_flat(engine->dTapBuf, T_ver, n_commit, engine->st_main);
+                                        OPTC_CK(cudaEventRecord(ev_gather_done, engine->st_main));
+                                        OPTC_CK(cudaStreamWaitEvent(engine->st_aux, ev_gather_done, 0));
+                                        drafter_v3->ingest_taps(drafter_v3->dIngestTapFlat, n_commit, engine->st_aux);
+                                    }
                                     const int obs_n = wrap_from_eos ? std::max(0, static_cast<int>(newly_emitted.size()) - 1) : static_cast<int>(newly_emitted.size());
                                     if (obs_n > 0) drafter_v3->observe_tokens(newly_emitted.data(), obs_n, engine->st_aux);
                                     OPTC_CK(cudaEventRecord(ev_ingest_done, engine->st_aux));

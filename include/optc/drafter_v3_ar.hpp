@@ -392,7 +392,7 @@ __global__ void v3_eagle3_fuse_input_kernel(
         } else if (p_slot >= 0) {
             src = TreeHOut + static_cast<size_t>(p_slot) * H;
         } else {
-            const int tap_slot = (st->anchor_pos - 1) % ring_size;
+            const int tap_slot = (st->anchor_pos > 0) ? ((st->anchor_pos - 1) % ring_size) : 0;
             src = RingTapCtx + static_cast<size_t>(tap_slot) * H;
         }
         nw = fusion_h_norm;
@@ -6154,6 +6154,7 @@ public:
     bool use_archb_l2_cache    = true; // Keep 37-51 MB 1L AR weights in RTX 5090 96 MB L2 across Steps 0..7 (`OPTC_V3_ARCHB_L2_CACHE=0/1`)!
     bool use_archb_copy_fork   = true;  // Fork-join DynamicCopyHead in parallel with H64-INT6 Draft Head inside single CUDA Graph!
     bool use_archb_persistent  = false; // Track B B1.1 opt-in (`OPTC_V3_ARCHB_PERSISTENT=1`): default OFF — 6-launch CUDA Graph (0.154 ms) beats 1-CTA/SM persistent (0.639 ms) on sm_120a!
+    bool use_fresh_kv          = false; // Opt-in (`OPTC_V3_FRESH_KV=1`): ctx_len=0 fresh-KV mode — keep only latest 1 anchor tap at slot 0, blocks[0] attends strictly to [0..k]!
     mutable std::array<std::array<cudaGraphExec_t, v3::kMaxFrontier + 1>, 2> step_graphs{};
     mutable std::array<std::array<cudaGraphExec_t, v3::kMaxFrontier + 1>, 2> step_graphs_logits{};
     mutable const __nv_bfloat16* step_graph_embed = nullptr;
@@ -6204,6 +6205,9 @@ public:
         }
         if (const char* env_ps = std::getenv("OPTC_V3_ARCHB_PERSISTENT")) {
             if (env_ps[0] != '\0') use_archb_persistent = (std::atoi(env_ps) != 0);
+        }
+        if (const char* env_fkv = std::getenv("OPTC_V3_FRESH_KV")) {
+            if (env_fkv[0] != '\0') use_fresh_kv = (std::atoi(env_fkv) != 0);
         }
     }
     RollingKvArDrafterV3(const RollingKvArDrafterV3&) = delete;
@@ -6794,6 +6798,31 @@ public:
 
     void ingest_taps(const __nv_bfloat16* d_taps, int T, cudaStream_t stream) {
         if (T <= 0) return;
+        if (use_fresh_kv) {
+            // Fresh-KV (`ctx_len=0`) mode: reset rolling KV to position 0 (preserving session OOV table)
+            // and ingest ONLY the latest 1 anchor tap into dRingTapCtx[0].
+            const __nv_bfloat16* last_tap = d_taps + static_cast<size_t>(T - 1) * n_taps * H;
+            min_pos = 0;
+            cur_pos = 0;
+            n_evict_win = 0;
+            next_ward_pos = 0;
+            ward_base_win = 0;
+            if (use_cuda_graph && v3::kMaxGraphedIngest >= 1) {
+                if (last_tap != dIngestTapFlat) {
+                    OPTC_CK(cudaMemcpyAsync(
+                        dIngestTapFlat, last_tap,
+                        static_cast<size_t>(n_taps) * H * sizeof(__nv_bfloat16),
+                        cudaMemcpyDeviceToDevice, stream));
+                }
+                upload_ingest_state_async(0, 1, 1, 0, stream);
+                if (!ingest_body_graphs[1]) capture_ingest_body_graph(1, stream);
+                OPTC_CK(cudaGraphLaunch(ingest_body_graphs[1], stream));
+            } else {
+                enqueue_ingest_body(last_tap, 1, nullptr, 0, stream);
+            }
+            cur_pos = 1;
+            return;
+        }
         int off = 0;
         while (off < T) {
             int tc = std::min({v3::kMaxIngestChunk, ring_size, T - off});
@@ -6839,6 +6868,11 @@ public:
 
     void ingest_taps_from_engine(const __nv_bfloat16* dTapBuf, int tap_T, int n_take, cudaStream_t stream) {
         if (n_take <= 0) return;
+        if (use_fresh_kv) {
+            gather_engine_taps_flat(dTapBuf, tap_T, 1, stream, n_take - 1);
+            ingest_taps(dIngestTapFlat, 1, stream);
+            return;
+        }
         int done = 0;
         while (done < n_take) {
             const int c = std::min(v3::kMaxIngestChunk, n_take - done);
@@ -7368,6 +7402,16 @@ public:
 
     // Helper: fill rolling-KV / Ward-16 window bounds for `anchor_pos` into `ArStepStateDevice`
     void fill_ctx_bounds(v3::ArStepStateDevice& st, int anchor_pos) const {
+        if (use_fresh_kv) {
+            // Fresh-KV (`ctx_len=0`) mode: attend strictly to draft tree/chain slots [0..k]
+            // at RoPE positions [0..k] while reading the latest 1 anchor tap from RingTapCtx[0].
+            st.anchor_pos         = 0;
+            st.ring_start_swa     = 0;
+            st.ring_start_l4      = 0;
+            st.n_active_ward_cent = 0;
+            st.n_oov              = active_oov_count();
+            return;
+        }
         st.anchor_pos = anchor_pos;
         st.ring_start_swa = std::max(min_pos, anchor_pos - swa_window);
         if (l4_ward_centroids && ward_window > 0) {
@@ -7508,8 +7552,8 @@ public:
         std::vector<float>* out_logits_all = nullptr,
         const int32_t* forced_tokens = nullptr // optional teacher-forced tokens [k_steps] for step-by-step parity!
     ) const {
-        const int pos0 = cur_pos;
-        if (pos0 < 1 && d_anchor_h_tap == nullptr) {
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
+        if (cur_pos < 1 && d_anchor_h_tap == nullptr) {
             throw std::runtime_error("RollingKvArDrafterV3::draft_greedy: cur_pos must be >= 1 or provide d_anchor_h_tap");
         }
         const int V_eff = draft_vocab_size + active_oov_count();
@@ -7631,7 +7675,7 @@ public:
         float draft_temp = 1.0f,
         uint64_t rng_seed = 0ULL
     ) const {
-        const int pos0 = cur_pos;
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
         const int cap_d = std::max(1, std::min(depth, v3::kMaxFastChainDepth));
         const __nv_bfloat16* emb = (d_embed_table != nullptr) ? d_embed_table : bound_embed_tokens;
         if (emb == nullptr) {
@@ -7846,7 +7890,7 @@ public:
         cudaStream_t stream,
         const __nv_bfloat16* d_embed_table = nullptr
     ) const {
-        const int pos0 = cur_pos;
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
         const int max_nodes = std::max(2, std::min(tcfg.max_nodes, kTreeVerifyMaxNodes));
         const int max_depth = std::max(1, std::min(tcfg.max_depth, kTreeVerifyMaxNodes - 1));
         const int beam_w    = std::max(1, std::min(tcfg.beam_width, v3::kMaxFrontier));
@@ -7998,8 +8042,8 @@ public:
         const __nv_bfloat16* d_embed_table = nullptr,
         int* out_stopped_depth = nullptr
     ) const {
-        const int pos0 = cur_pos;
-        if (pos0 < 1 && d_anchor_h_tap == nullptr) {
+        const int pos0 = use_fresh_kv ? 0 : cur_pos;
+        if (cur_pos < 1 && d_anchor_h_tap == nullptr) {
             throw std::runtime_error("RollingKvArDrafterV3::draft_tree_16: cur_pos must be >= 1 or provide d_anchor_h_tap");
         }
         if (use_gpu_tree && can_use_gpu_tree()) {
