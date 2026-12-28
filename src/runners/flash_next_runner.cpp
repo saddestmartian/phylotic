@@ -4696,18 +4696,28 @@ private:
     }
 #endif
 
+    struct LocalGraphGuard {
+        cudaGraph_t g = nullptr;
+        ~LocalGraphGuard() {
+            if (g) (void)cudaGraphDestroy(g);
+        }
+        LocalGraphGuard() = default;
+        LocalGraphGuard(const LocalGraphGuard&) = delete;
+        LocalGraphGuard& operator=(const LocalGraphGuard&) = delete;
+    };
+
     void ensure_decode_graph(bool greedy) {
         cudaGraphExec_t& exec = greedy ? g_dec_greedy_exec_ : g_dec_sample_exec_;
         if (exec != nullptr) return;
         ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + 1, 512));
 
-        cudaGraph_t gr = nullptr;
+        LocalGraphGuard gr_guard;
 #if defined(CUDART_VERSION) && (CUDART_VERSION >= 12040)
-        OPTC_CK(cudaGraphCreate(&gr, 0));
-        const auto idx_handles = create_idx_cond_handles(gr);
+        OPTC_CK(cudaGraphCreate(&gr_guard.g, 0));
+        const auto idx_handles = create_idx_cond_handles(gr_guard.g);
         std::vector<PendingIdxIfCapture> pending_ifs;
         cudaGraph_t cap_out = nullptr;
-        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr_guard.g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
         forward_target(/*T=*/1, /*is_spec_verify=*/false, /*compute_all_logits=*/true,
                        /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false, /*wait_mapped_ple=*/false,
@@ -4723,8 +4733,7 @@ private:
         }
         OPTC_CK(cudaStreamEndCapture(st_main_, &cap_out));
         populate_pending_idx_ifs(pending_ifs, /*T=*/1, /*is_tree=*/false, /*allow_stride_skip=*/true);
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaGraphInstantiate(&exec, gr_guard.g, nullptr, nullptr, 0));
 #else
         OPTC_CK(cudaStreamBeginCapture(st_main_, cudaStreamCaptureModeThreadLocal));
         forward_target(1, false, true, drafter_enabled_, st_main_);
@@ -4733,9 +4742,8 @@ private:
             d_logits_, d_token_counts_, d_sp_, d_use_pen_, d_pos_ids_,
             d_samp_blk_val_, d_samp_blk_idx_, d_out_tok_, &d_mapped_io_->out_tok[0],
             1, V_, greedy, st_main_);
-        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr_guard.g));
+        OPTC_CK(cudaGraphInstantiate(&exec, gr_guard.g, nullptr, nullptr, 0));
 #endif
     }
 
@@ -4745,11 +4753,11 @@ private:
         if (exec != nullptr) return;
         ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + 1, 512));
 
-        cudaGraph_t gr = nullptr;
-        OPTC_CK(cudaGraphCreate(&gr, 0));
+        LocalGraphGuard gr_guard;
+        OPTC_CK(cudaGraphCreate(&gr_guard.g, 0));
         cudaGraphConditionalHandle handle{};
-        OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr, 1, cudaGraphCondAssignDefault));
-        const auto idx_handles = create_idx_cond_handles(gr);
+        OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr_guard.g, 1, cudaGraphCondAssignDefault));
+        const auto idx_handles = create_idx_cond_handles(gr_guard.g);
         std::vector<PendingIdxIfCapture> pending_ifs;
 
         cudaGraphNodeParams cond_params{};
@@ -4758,7 +4766,7 @@ private:
         cond_params.conditional.type   = cudaGraphCondTypeWhile;
         cond_params.conditional.size   = 1;
         cudaGraphNode_t cond_node = nullptr;
-        OPTC_CK(cudaGraphAddNode(&cond_node, gr, nullptr, nullptr, 0, &cond_params));
+        OPTC_CK(cudaGraphAddNode(&cond_node, gr_guard.g, nullptr, nullptr, 0, &cond_params));
 
         cudaStream_t cap_stream = nullptr;
         OPTC_CK(cudaStreamCreateWithFlags(&cap_stream, cudaStreamNonBlocking));
@@ -4784,8 +4792,7 @@ private:
         OPTC_CK(cudaStreamEndCapture(cap_stream, &cap_out));
         OPTC_CK(cudaStreamDestroy(cap_stream));
         populate_pending_idx_ifs(pending_ifs, /*T=*/1, /*is_tree=*/false, /*allow_stride_skip=*/true);
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaGraphInstantiate(&exec, gr_guard.g, nullptr, nullptr, 0));
     }
 
     void ensure_spec_graph_impl(bool greedy, bool is_while) {
@@ -4795,7 +4802,7 @@ private:
             : (greedy ? g_spec_greedy_exec_       : g_spec_sample_exec_);
         if (exec != nullptr) return;
 
-        cudaGraph_t gr = nullptr;
+        LocalGraphGuard gr_guard;
 
         const int B_draft  = dflash_cfg_.block_size;
         const int B_verify = use_tree_dflash_ ? dflash_tree_verify_size_ : B_draft;
@@ -4804,16 +4811,16 @@ private:
         fn_launch::PleServiceMappedIO* split_root_io =
             (ple_loaded_ && ple_prefetcher_running_ && fn_ple_split_root_enabled()) ? d_ple_io_ : nullptr;
 
-        OPTC_CK(cudaGraphCreate(&gr, 0));
+        OPTC_CK(cudaGraphCreate(&gr_guard.g, 0));
         cudaGraphConditionalHandle handle{};
         cudaGraphConditionalHandle if_draft_handle{};
         if (is_while) {
-            OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr, 1, cudaGraphCondAssignDefault));
+            OPTC_CK(cudaGraphConditionalHandleCreate(&handle, gr_guard.g, 1, cudaGraphCondAssignDefault));
         }
         if (use_phase_rot) {
-            OPTC_CK(cudaGraphConditionalHandleCreate(&if_draft_handle, gr, 1, cudaGraphCondAssignDefault));
+            OPTC_CK(cudaGraphConditionalHandleCreate(&if_draft_handle, gr_guard.g, 1, cudaGraphCondAssignDefault));
         }
-        const auto idx_handles = create_idx_cond_handles(gr);
+        const auto idx_handles = create_idx_cond_handles(gr_guard.g);
         std::vector<PendingIdxIfCapture> pending_ifs;
 
         cudaStream_t cap_stream = nullptr;
@@ -4823,19 +4830,18 @@ private:
         cudaGraphNode_t pre_draft_node = nullptr;
         if (use_phase_rot) {
             // Wave F1 Lever 4: Phase-Rotated Tree SPEC_WHILE — Draft round-0 tree once BEFORE WHILE!
-            cudaGraph_t pre_draft_g = nullptr;
+            LocalGraphGuard pre_draft_guard;
             OPTC_CK(cudaStreamBeginCapture(cap_stream, cudaStreamCaptureModeThreadLocal));
             dflash2_run_draft_block(B_draft, 0.0f, 0ULL, d_draft_temp_, d_draft_seed_, cap_stream);
             if (use_early_tree_ple) {
                 fn_launch::ple_req_publish(d_tree_plan_->token_ids, d_tree_plan_->parent_idx,
                                            d_ple_hist_, d_ple_io_, B_verify, cap_stream);
             }
-            OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_g));
-            OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr, nullptr, 0, pre_draft_g));
-            OPTC_CK(cudaGraphDestroy(pre_draft_g));
+            OPTC_CK(cudaStreamEndCapture(cap_stream, &pre_draft_guard.g));
+            OPTC_CK(cudaGraphAddChildGraphNode(&pre_draft_node, gr_guard.g, nullptr, 0, pre_draft_guard.g));
         }
 
-        cudaGraph_t body_graph = gr;
+        cudaGraph_t body_graph = gr_guard.g;
         if (is_while) {
             cudaGraphNodeParams cond_params{};
             cond_params.type = cudaGraphNodeTypeConditional;
@@ -4843,7 +4849,7 @@ private:
             cond_params.conditional.type   = cudaGraphCondTypeWhile;
             cond_params.conditional.size   = 1;
             cudaGraphNode_t cond_node = nullptr;
-            OPTC_CK(cudaGraphAddNode(&cond_node, gr,
+            OPTC_CK(cudaGraphAddNode(&cond_node, gr_guard.g,
                                      (pre_draft_node != nullptr) ? &pre_draft_node : nullptr,
                                      nullptr,
                                      (pre_draft_node != nullptr) ? 1 : 0,
@@ -4973,8 +4979,7 @@ private:
             OPTC_CK(cudaStreamEndCapture(st_if_cap_, &id_out));
         }
         populate_pending_idx_ifs(pending_ifs, B_verify, use_tree_dflash_, /*allow_stride_skip=*/true);
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaGraphInstantiate(&exec, gr_guard.g, nullptr, nullptr, 0));
     }
 
     // Wave F2 + SS-2: Bucketed SAM / Hydra / Warm-Suffix CUDA Graphs (`T_bucket in {4, 8, 16, 24, 32, 48, 64}`)
@@ -5004,13 +5009,13 @@ private:
         ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + T, 512));
         const bool direct_ple = ple_loaded_ && ple_prefetcher_running_;
 
-        cudaGraph_t gr = nullptr;
-        OPTC_CK(cudaGraphCreate(&gr, 0));
-        const auto idx_handles = create_idx_cond_handles(gr);
+        LocalGraphGuard gr_guard;
+        OPTC_CK(cudaGraphCreate(&gr_guard.g, 0));
+        const auto idx_handles = create_idx_cond_handles(gr_guard.g);
         std::vector<PendingIdxIfCapture> pending_ifs;
 
         cudaGraph_t cap_out = nullptr;
-        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr_guard.g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
         forward_target(T, /*is_spec_verify=*/true, /*compute_all_logits=*/true,
                        /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                        /*compute_logits=*/true, /*is_tree_verify=*/false,
@@ -5023,8 +5028,7 @@ private:
             T, V_, greedy, st_main_);
         OPTC_CK(cudaStreamEndCapture(st_main_, &cap_out));
         populate_pending_idx_ifs(pending_ifs, T, /*is_tree=*/false);
-        OPTC_CK(cudaGraphInstantiate(&exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaGraphInstantiate(&exec, gr_guard.g, nullptr, nullptr, 0));
         return exec;
     }
 
@@ -5047,12 +5051,12 @@ private:
         ensure_vmm_kv_committed_for_len_locked((std::max)(cur_pos_ + T, 512));
         const bool direct_ple = want_logits && ple_loaded_ && ple_prefetcher_running_;
 
-        cudaGraph_t gr = nullptr;
-        OPTC_CK(cudaGraphCreate(&gr, 0));
-        const auto idx_handles = create_idx_cond_handles(gr);
+        LocalGraphGuard gr_guard;
+        OPTC_CK(cudaGraphCreate(&gr_guard.g, 0));
+        const auto idx_handles = create_idx_cond_handles(gr_guard.g);
         std::vector<PendingIdxIfCapture> pending_ifs;
         cudaGraph_t cap_out = nullptr;
-        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+        OPTC_CK(cudaStreamBeginCaptureToGraph(st_main_, gr_guard.g, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
         forward_target(T, /*is_spec_verify=*/false, /*compute_all_logits=*/false,
                        /*capture_taps=*/drafter_enabled_, st_main_, /*prefill_kv_len=*/0,
                        /*compute_logits=*/want_logits, /*is_tree_verify=*/false,
@@ -5070,8 +5074,7 @@ private:
         }
         OPTC_CK(cudaStreamEndCapture(st_main_, &cap_out));
         populate_pending_idx_ifs(pending_ifs, T, /*is_tree=*/false);
-        OPTC_CK(cudaGraphInstantiate(&spg.exec, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        OPTC_CK(cudaGraphInstantiate(&spg.exec, gr_guard.g, nullptr, nullptr, 0));
         short_pf_graphs_.push_back(spg);
         return spg.exec;
     }
@@ -5173,10 +5176,9 @@ private:
             }
         }
         OPTC_CK(cudaMemsetAsync(d_token_counts_, 0, static_cast<size_t>(V_) * sizeof(int32_t), st_main_));
-        cudaGraph_t gr = nullptr;
-        OPTC_CK(cudaStreamEndCapture(st_main_, &gr));
-        OPTC_CK(cudaGraphInstantiate(&g_vckpt_restore_exec_, gr, nullptr, nullptr, 0));
-        OPTC_CK(cudaGraphDestroy(gr));
+        LocalGraphGuard gr_guard;
+        OPTC_CK(cudaStreamEndCapture(st_main_, &gr_guard.g));
+        OPTC_CK(cudaGraphInstantiate(&g_vckpt_restore_exec_, gr_guard.g, nullptr, nullptr, 0));
         return g_vckpt_restore_exec_;
     }
 
@@ -7604,6 +7606,8 @@ public:
             ? bayesian_spec_.config().sam_short_min_k
             : bayesian_spec_.config().sam_burst_min_k;
         (void)sam_min_k_check;
+        const std::vector<int32_t>* hydra_copy_last_src = nullptr;
+        size_t hydra_copy_last_len = SIZE_MAX;
 
         while (!promoted_out && client_ok && !hit_eos && !hit_user_stop && st.completion_tokens < max_gen && cur_pos_ + 2 < max_ctx_) {
             const bool need_wrap_now = in_think && !wrap_triggered && !wrap_safe_ids.empty() &&
@@ -7727,33 +7731,48 @@ public:
                 chunk_cap >= 2 && cur_pos_ + hydra_.block_size() + 2 <= max_ctx_) {
                 const bool overlap_hydra = fn_hydra_overlap_enabled() && (st_hydra_ != nullptr);
                 cudaStream_t hydra_st = overlap_hydra ? st_hydra_ : st_main_;
-                if (overlap_hydra && ev_hydra_h0_ != nullptr) {
-                    OPTC_CK(cudaStreamWaitEvent(hydra_st, ev_hydra_h0_, 0));
-                }
-                if (hydra_.config().default_copy_bias > 0.0f) {
-                    const int copy_win = fn_hydra_copy_window();
-                    const std::vector<int32_t>& ctx_src =
-                        (live_valid_ && !live_tokens_.empty())
-                            ? live_tokens_
-                            : (!solo_emitted_ids.empty() ? solo_emitted_ids : prompt_ids);
-                    const size_t n_ctx = (std::min)(ctx_src.size(), static_cast<size_t>(copy_win));
-                    if (n_ctx > 0) {
-                        hydra_.set_copy_context(
-                            ctx_src.data() + (ctx_src.size() - n_ctx),
-                            static_cast<int>(n_ctx),
-                            hydra_st);
-                    } else {
-                        hydra_.clear_copy_context();
-                    }
-                }
+                bool hydra_st_queued = false;
                 int32_t hydra_cands[hydra_launch::kMaxHydraHeads];
                 int hydra_k = 0;
-                auto decode_exl3_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
-                    fn_launch::embed_exl3_k4_bf16(
-                        d_tok, embed_trellis_, embed_signs_, d_row_out,
-                        /*T=*/1, V_, H_, /*expand_hc4=*/false, st_cb);
-                };
-                hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, nullptr, decode_exl3_1tok, hydra_st);
+                try {
+                    if (overlap_hydra && ev_hydra_h0_ != nullptr) {
+                        OPTC_CK(cudaStreamWaitEvent(hydra_st, ev_hydra_h0_, 0));
+                    }
+                    if (hydra_.config().default_copy_bias > 0.0f) {
+                        const int copy_win = fn_hydra_copy_window();
+                        const std::vector<int32_t>& ctx_src =
+                            (live_valid_ && !live_tokens_.empty())
+                                ? live_tokens_
+                                : (!solo_emitted_ids.empty() ? solo_emitted_ids : prompt_ids);
+                        const size_t n_ctx = (std::min)(ctx_src.size(), static_cast<size_t>(copy_win));
+                        if (&ctx_src != hydra_copy_last_src || ctx_src.size() != hydra_copy_last_len) {
+                            if (n_ctx > 0) {
+                                hydra_.set_copy_context(
+                                    ctx_src.data() + (ctx_src.size() - n_ctx),
+                                    static_cast<int>(n_ctx),
+                                    hydra_st);
+                                hydra_st_queued = true;
+                            } else {
+                                hydra_.clear_copy_context();
+                            }
+                            hydra_copy_last_src = &ctx_src;
+                            hydra_copy_last_len = ctx_src.size();
+                        }
+                    }
+                    auto decode_exl3_1tok = [&](const int32_t* d_tok, __nv_bfloat16* d_row_out, cudaStream_t st_cb) {
+                        fn_launch::embed_exl3_k4_bf16(
+                            d_tok, embed_trellis_, embed_signs_, d_row_out,
+                            /*T=*/1, V_, H_, /*expand_hc4=*/false, st_cb);
+                    };
+                    hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, nullptr, decode_exl3_1tok, hydra_st);
+                    if (overlap_hydra && hydra_st_queued && hydra_k == 0) {
+                        // M-2: Ensure async `set_copy_context` on `st_hydra_` completes before `st_main_` continues
+                        OPTC_CK(cudaStreamSynchronize(st_hydra_));
+                    }
+                } catch (...) {
+                    if (overlap_hydra) (void)cudaStreamSynchronize(st_hydra_);
+                    throw;
+                }
                 const int k_run = (std::min)({hydra_k, chunk_cap - 1, max_ctx_ - cur_pos_ - 3});
                 if (k_run >= 1) {
                     int32_t emitted[16];

@@ -1738,13 +1738,14 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
     def test_18_honest_wide_verify_empirical_tree_calibration(self) -> None:
         """Verify `compute_wide_verify_readiness` reports BOTH analytical upper bound AND honest
         node-budgeted empirical `Top-4 x Top-2` tree simulation matching live silicon."""
-        # Case A: All Top-1 hits for K=6 -> chain=7.0, empirical B=16=7.0
+        # Case A: All Top-1 hits for K=6 -> chain=7.0; empirical B=16 (1 root + 4+8+3=15 draft nodes, max depth 5) = 6.0
         ranks_perfect = tr.np.zeros((10, 6), dtype=tr.np.int32)
         emp_perf = tr.simulate_empirical_wide_verify_trees(ranks_perfect)
         self.assertAlmostEqual(emp_perf["empirical_top4xtop2_tree"]["chain_top1_emit_per_rd"], 7.0, places=4)
         self.assertAlmostEqual(emp_perf["empirical_top4xtop2_tree"]["d0_top4_hit_rate"], 1.0, places=4)
         self.assertAlmostEqual(emp_perf["empirical_top4xtop2_tree"]["d1_top2_hit_rate"], 1.0, places=4)
-        self.assertAlmostEqual(emp_perf["wide_verify_empirical_tree_by_bucket"]["B=16"], 7.0, places=4)
+        self.assertAlmostEqual(emp_perf["wide_verify_empirical_tree_by_bucket"]["B=16"], 6.0, places=4)
+        self.assertAlmostEqual(emp_perf["wide_verify_empirical_tree_by_bucket"]["B=32"], 7.0, places=4)
 
         # Case B: Exact discrimination of Top-4 x Top-2 topology:
         # d0 rank=2 (in Top-4, NOT Top-2), d1 rank=1 (in Top-2), d2..d5 miss (rank=999)
@@ -1811,6 +1812,8 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
                 "--freeze-lm-head must keep teacher lm_head bit-exact across training steps!",
             )
             ov = res["validation"]["overall"]
+            self.assertIn("last_validation", res)
+            self.assertAlmostEqual(res["jane_meta"]["val_expected_emit_per_rd"], ov["expected_emit_per_rd"], places=4)
             self.assertIn("wide_verify_analytical_upper_bound_by_bucket", ov)
             self.assertIn("wide_verify_empirical_tree_by_bucket", ov)
             self.assertIn("empirical_top4xtop2_tree", ov)
@@ -1863,6 +1866,7 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             ("ctx8_real_1L", 1, 8, True, False, 0.0, True),
             ("ctx8_real_2L", 2, 8, True, False, 0.0, True),
             ("ctx8_real_1L_gradckpt", 1, 8, True, True, 0.0, False),
+            ("ctx8_real_2L_gradckpt_roll1_oov", 2, 8, True, True, 1.0, True),
             ("ctx8_proxy_1L_rollout1", 1, 8, False, False, 1.0, True),
         ]
 
@@ -1956,6 +1960,24 @@ class TestTrackB1B4ColabPipeline(unittest.TestCase):
             for must_grad in ("tap_fuse.weight", "fc_fusion.weight", "blocks.0.q_proj.weight", "blocks.0.k_proj.weight", "blocks.0.v_proj.weight", "draft_lm_head.weight"):
                 self.assertIn(must_grad, grads_fast, f"[{label}] missing grad for {must_grad}")
                 self.assertGreater(float(grads_fast[must_grad].abs().max()), 1e-7, f"[{label}] zero grad for {must_grad}")
+
+        # C-1 Parity Regression Guard: verify prefix KV uses un-`tap_norm`ed `tap_fuse(taps)` (matching C++ `dIngestCtx`)
+        # while `h_prev` applies `tap_norm` (`dRingTapCtx`), so scaling `tap_norm.weight` MUST NOT change `prefix_kvs`!
+        torch.manual_seed(1999)
+        m_c1 = tr.Eagle3B1Drafter(dict(base_cfg, n_layers=1), total_vocab_size=V_total)
+        m_c1.eval()
+        with torch.no_grad():
+            pt = torch.randn(B, 4, N_TAPS, H)
+            x_raw = m_c1.tap_fuse(pt.reshape(B, 4, N_TAPS * H))
+            pk_ref, pv_ref = m_c1.blocks[0].compute_prefix_kv(x_raw)
+            # Perturb tap_norm.weight non-uniformly: prefix KV computed from x_raw MUST remain identical,
+            # while `tap_norm(x_raw)` would have changed significantly.
+            m_c1.tap_norm.weight.copy_(torch.linspace(0.5, 2.5, H))
+            pk_after, pv_after = m_c1.blocks[0].compute_prefix_kv(m_c1.tap_fuse(pt.reshape(B, 4, N_TAPS * H)))
+            pk_normed, _ = m_c1.blocks[0].compute_prefix_kv(m_c1.tap_norm(x_raw))
+            self.assertTrue(torch.allclose(pk_ref, pk_after, atol=0.0))
+            self.assertTrue(torch.allclose(pv_ref, pv_after, atol=0.0))
+            self.assertGreater(float((pk_ref - pk_normed).abs().max()), 1e-3)
 
     def test_20_extract_teacher_lm_head_all_formats_and_init_lm_head(self) -> None:
         """Verify `tools/extract_teacher_lm_head.py` across ALL flagship `.jane` lm_head formats

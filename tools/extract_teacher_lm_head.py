@@ -305,23 +305,35 @@ def detect_lm_head_spec(
         tr_name = f"{stem}.trellis"
         if tr_name in entries:
             te = entries[tr_name]
+            if te["fmt"] != FMT_EXL3_MUL1:
+                raise ValueError(f"Expected FMT_EXL3_MUL1 ({FMT_EXL3_MUL1}) for {tr_name}, got fmt={te['fmt']}")
             sh = te["shape"]
             if len(sh) != 3 or sh[2] % 8 != 0:
                 raise ValueError(f"Invalid EXL3 trellis shape for {tr_name}: {sh}")
             bits_x2 = sh[2] // 8
             if bits_x2 not in VALID_EXL3_BITS_X2:
                 raise ValueError(f"Unsupported EXL3 bits_x2={bits_x2} for {tr_name}")
+            exp_tr_bytes = int(sh[0]) * int(sh[1]) * int(sh[2]) * 2
+            if te["nbytes"] != exp_tr_bytes:
+                raise ValueError(f"EXL3 trellis nbytes mismatch for {tr_name}: {te['nbytes']} != {exp_tr_bytes}")
             H = sh[0] * 16
             V = sh[1] * 16
             if H % 128 != 0 or V % 128 != 0:
                 raise ValueError(f"EXL3 had_128 requires H,V % 128 == 0, got H={H}, V={V} for {tr_name}")
             tnames = [tr_name]
             tot_b = te["nbytes"]
-            for suf in (".suh", ".svh"):
+            for suf, exp_dim in ((".suh", H), (".svh", V)):
                 sn = f"{stem}{suf}"
                 if sn in entries:
+                    se = entries[sn]
+                    if se["fmt"] != FMT_FP16:
+                        raise ValueError(f"Expected FMT_FP16 ({FMT_FP16}) for {sn}, got fmt={se['fmt']}")
+                    if se["nbytes"] != exp_dim * 2 or (se["shape"] and int(np.prod(se["shape"])) != exp_dim):
+                        raise ValueError(
+                            f"EXL3 scale {sn} shape/nbytes mismatch: shape={se['shape']}, nbytes={se['nbytes']} != {exp_dim * 2}"
+                        )
                     tnames.append(sn)
-                    tot_b += entries[sn]["nbytes"]
+                    tot_b += se["nbytes"]
             return LmHeadSpec(
                 stem=stem,
                 kind="exl3_mul1",
@@ -336,16 +348,23 @@ def detect_lm_head_spec(
         q4_name, s1_name, s2_name = f"{stem}.q4", f"{stem}.s1", f"{stem}.s2"
         if q4_name in entries and s1_name in entries and s2_name in entries:
             e_q4, e_s1, e_s2 = entries[q4_name], entries[s1_name], entries[s2_name]
-            if len(e_s1["shape"]) != 2:
-                raise ValueError(f"Expected 2D s1 shape for {s1_name}, got {e_s1['shape']}")
+            if e_q4["fmt"] != FMT_NVFP4 or e_s1["fmt"] != FMT_NVFP4 or e_s2["fmt"] != FMT_FP32:
+                raise ValueError(
+                    f"Unexpected NVFP4 format tags for {stem}: "
+                    f"q4={e_q4['fmt']}, s1={e_s1['fmt']}, s2={e_s2['fmt']}"
+                )
+            if len(e_s1["shape"]) != 2 or len(e_q4["shape"]) != 2:
+                raise ValueError(f"Expected 2D NVFP4 shapes for {stem}, got q4={e_q4['shape']}, s1={e_s1['shape']}")
             V, ng = e_s1["shape"][0], e_s1["shape"][1]
+            if e_q4["shape"][0] != V or e_q4["shape"][1] != ng:
+                raise ValueError(f"NVFP4 q4/s1 shape mismatch for {stem}: q4={e_q4['shape']} vs s1={e_s1['shape']}")
             H = ng * 16
             if e_q4["nbytes"] != V * ng * 8:
                 raise ValueError(f"NVFP4 q4 nbytes mismatch for {q4_name}: {e_q4['nbytes']} != {V * ng * 8}")
             if e_s1["nbytes"] != V * ng:
                 raise ValueError(f"NVFP4 s1 nbytes mismatch for {s1_name}: {e_s1['nbytes']} != {V * ng}")
-            if e_s2["nbytes"] < 4:
-                raise ValueError(f"NVFP4 s2 too small for {s2_name}: {e_s2['nbytes']}")
+            if e_s2["nbytes"] != 4:
+                raise ValueError(f"NVFP4 s2 nbytes mismatch for {s2_name}: {e_s2['nbytes']} != 4")
             return LmHeadSpec(
                 stem=stem,
                 kind="nvfp4",
@@ -360,15 +379,25 @@ def detect_lm_head_spec(
         qlo_name, qhi_name, sc_name = f"{stem}.qlo", f"{stem}.qhi", f"{stem}.sc"
         if qlo_name in entries and qhi_name in entries and sc_name in entries:
             e_lo, e_hi, e_sc = entries[qlo_name], entries[qhi_name], entries[sc_name]
-            if len(e_lo["shape"]) != 2 or len(e_sc["shape"]) != 2:
-                raise ValueError(f"Expected 2D split-INT6 shapes for {stem}: qlo={e_lo['shape']}, sc={e_sc['shape']}")
+            if len(e_lo["shape"]) != 2 or len(e_hi["shape"]) != 2 or len(e_sc["shape"]) != 2:
+                raise ValueError(
+                    f"Expected 2D split-INT6 shapes for {stem}: qlo={e_lo['shape']}, qhi={e_hi['shape']}, sc={e_sc['shape']}"
+                )
             V = e_lo["shape"][0]
             H = e_lo["shape"][1] * 8
+            if e_hi["shape"] != e_lo["shape"] or e_sc["shape"][0] != V:
+                raise ValueError(
+                    f"Split-INT6 shape mismatch for {stem}: qlo={e_lo['shape']}, qhi={e_hi['shape']}, sc={e_sc['shape']}"
+                )
             sc_cols = e_sc["shape"][1]
             if sc_cols <= 0 or H % sc_cols != 0:
                 raise ValueError(f"Invalid split-INT6 sc shape {e_sc['shape']} for H={H}")
             group_size = H // sc_cols
             fmt = e_lo["fmt"]
+            if e_hi["fmt"] != fmt or e_sc["fmt"] != fmt:
+                raise ValueError(
+                    f"Split-INT6 fmt mismatch for {stem}: qlo={fmt}, qhi={e_hi['fmt']}, sc={e_sc['fmt']}"
+                )
             if fmt == FMT_H64_INT6:
                 kind = "h64_int6"
                 apply_h64 = True
@@ -400,7 +429,17 @@ def detect_lm_head_spec(
         fp8_name = f"{stem}.fp8"
         if fp8_name in entries and sc_name in entries:
             e_fp8, e_sc = entries[fp8_name], entries[sc_name]
+            if e_fp8["fmt"] != FMT_FP8_E4M3 or e_sc["fmt"] != FMT_FP32:
+                raise ValueError(
+                    f"Unexpected FP8-E4M3 format tags for {stem}: fp8={e_fp8['fmt']}, sc={e_sc['fmt']}"
+                )
+            if len(e_fp8["shape"]) != 2:
+                raise ValueError(f"Expected 2D shape for {fp8_name}, got {e_fp8['shape']}")
             V, H = e_fp8["shape"][0], e_fp8["shape"][1]
+            if e_fp8["nbytes"] != V * H:
+                raise ValueError(f"FP8-E4M3 nbytes mismatch for {fp8_name}: {e_fp8['nbytes']} != {V * H}")
+            if e_sc["nbytes"] != V * 4:
+                raise ValueError(f"FP8-E4M3 per-row sc nbytes mismatch for {sc_name}: {e_sc['nbytes']} != {V * 4}")
             return LmHeadSpec(
                 stem=stem,
                 kind="fp8_e4m3",
@@ -414,7 +453,15 @@ def detect_lm_head_spec(
         q8_name = f"{stem}.q8"
         if q8_name in entries and sc_name in entries and entries[q8_name]["fmt"] == FMT_INT8_ROW:
             e_q8, e_sc = entries[q8_name], entries[sc_name]
+            if e_sc["fmt"] != FMT_FP32:
+                raise ValueError(f"Expected FMT_FP32 per-row scale for {sc_name}, got fmt={e_sc['fmt']}")
+            if len(e_q8["shape"]) != 2:
+                raise ValueError(f"Expected 2D shape for {q8_name}, got {e_q8['shape']}")
             V, H = e_q8["shape"][0], e_q8["shape"][1]
+            if e_q8["nbytes"] != V * H:
+                raise ValueError(f"INT8-row nbytes mismatch for {q8_name}: {e_q8['nbytes']} != {V * H}")
+            if e_sc["nbytes"] != V * 4:
+                raise ValueError(f"INT8-row per-row sc nbytes mismatch for {sc_name}: {e_sc['nbytes']} != {V * 4}")
             return LmHeadSpec(
                 stem=stem,
                 kind="int8_row",

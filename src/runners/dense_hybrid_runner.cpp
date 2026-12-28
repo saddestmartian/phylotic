@@ -3958,7 +3958,7 @@ public:
                     promote_anchor_tok = next_tok;
                     promoted_out       = true;
                 } else if (((cfg_.sam_enabled && sam_active) ||
-                            (has_hydra_tree_ && !has_fsm && !use_pen) ||
+                            (has_hydra_tree_ && greedy_req && !has_fsm && !use_pen) ||
                             (has_hydra_ && greedy_req && !has_fsm && !use_pen &&
                              swa_ring_cap_ >= shape_.swa_window + hydra_.block_size() &&
                              hydra_.block_size() <= max_prefill_chunk_)) && max_steps > 0) {
@@ -4060,7 +4060,7 @@ public:
                             if (!keep_going || emitted >= max_gen || cur_pos >= max_ctx_ - 1) break;
                             continue;
                         }
-                        if (has_hydra_tree_ && hydra_.h0_valid() && !has_fsm && !use_pen &&
+                        if (has_hydra_tree_ && greedy_req && hydra_.h0_valid() && !has_fsm && !use_pen &&
                             rem >= 2 && (cur_pos + 2 <= max_ctx_)) {
                             HydraTreeRoundResult htr{};
                             run_hydra_tree_spec_round(cur_tok, cur_pos, rem, greedy_req, req.logprobs, htr);
@@ -4349,6 +4349,7 @@ public:
             int      st_gate_dflash_rounds    = 0;
             int      st_gate_reprobes         = 0;
             double   st_gate_st_tps           = 0.0;
+            supertree_baseline_tps_ewma_      = 0.0; // M-1: per-request baseline avoids cross-context poisoning
             if (emit_token(anchor)) {
                 wait_swa_ckpt_on_main();
                 while (emitted < max_gen && cur_pos < max_ctx_ - 1) {
@@ -4536,10 +4537,12 @@ public:
                         supertree_dflash_wins_total_       += sr.dflash_win ? 1ULL : 0ULL;
                         supertree_hydra_rescue_wins_total_ += sr.hydra_rescue_win ? 1ULL : 0ULL;
 
-                        st_gate_rounds  += 1;
-                        st_gate_emitted += static_cast<uint64_t>(n_commit);
-                        st_gate_ms      += st_ms;
-                        if (sr.hydra_rescue_win) ++st_gate_rescues;
+                        if (sr.hydra_ran) {
+                            st_gate_rounds  += 1;
+                            st_gate_emitted += static_cast<uint64_t>(n_commit);
+                            st_gate_ms      += st_ms;
+                            if (sr.hydra_rescue_win) ++st_gate_rescues;
+                        }
                         if (use_supertree_auto_gate_ && use_tree_dflash_ && can_use_spec_while() &&
                             st_gate_rounds >= supertree_gate_warmup_) {
                             const double rescue_rate = static_cast<double>(st_gate_rescues) / static_cast<double>(st_gate_rounds);
@@ -4645,7 +4648,7 @@ public:
                                     spec_ctrl_.observe_outcome(out);
                                 }
 
-                                if (has_supertree_ && r > 0 && round_ms >= 0.5) {
+                                if (has_supertree_ && (r > 0 || chunk_rounds == 1) && round_ms >= 0.5) {
                                     const double r_tps = static_cast<double>(n_commit) * 1000.0 / round_ms;
                                     supertree_baseline_tps_ewma_ = (supertree_baseline_tps_ewma_ <= 0.0)
                                         ? r_tps
@@ -6582,8 +6585,24 @@ private:
             tot += align256(B * 256ULL * dense_launch::kDFlash2MaxTopK32 * sizeof(int32_t));        // d_draft_topk_idx_
             tot += align256(B * dense_launch::kDFlash2MaxTopK32 * sizeof(float));                   // d_draft_cand_unary_
             tot += align256(B * dense_launch::kDFlash2MaxTopK32 * sizeof(int32_t));                 // d_draft_cand_ids_
-        } else if (n_taps_ > 0) {
-            tot += align256(static_cast<size_t>(n_taps_) * 16ULL * H * sizeof(__nv_bfloat16));
+        } else {
+            if (n_taps_ > 0) {
+                tot += align256(static_cast<size_t>(n_taps_) * 16ULL * H * sizeof(__nv_bfloat16));
+            }
+            if (has_hydra_tree_) {
+                if (n_swa_ > 0) {
+                    const size_t tree_elems = static_cast<size_t>(hydra_tree_max_nodes_) * C_kv;
+                    tot += align256(tree_elems * sizeof(__nv_bfloat16)) * static_cast<size_t>(n_swa_) * 2ULL;
+                    tot += align256(static_cast<size_t>(n_swa_) * sizeof(__nv_bfloat16*)) * 4ULL;
+                }
+                if (n_global_ > 0) {
+                    const size_t ng = static_cast<size_t>(n_global_);
+                    tot += align256(ng * sizeof(void*)) * 2ULL;
+                }
+                tot += align256(sizeof(int32_t)) * 3ULL; // d_draft_anchor_pos_, d_tree_n_commit_, d_tree_pre_anchor_pos_
+                tot += align256(sizeof(dense_launch::DFlash2TreePlanDevice));
+                tot += align256(static_cast<size_t>(dense_sampler::kTreeMaxNodes) * sizeof(int32_t)) * 2ULL;
+            }
         }
         tot += 6ULL << 20; // misc tiny structs + ptr tables + tree plan
         return tot;
@@ -8492,6 +8511,7 @@ private:
         int     hydra_acc_toks    = 0;
         bool    dflash_win        = false;
         bool    hydra_rescue_win  = false;
+        bool    hydra_ran         = false;
         bool    hit_eos           = false;
     };
 
@@ -8729,6 +8749,7 @@ private:
 
         // 1. Kick off DFlash-2 draft tree on `st_main_` while overlapping Hydra-ArchC chain on `st_aux_`!
         const bool run_hydra_now = hydra_.is_loaded() && hydra_.h0_valid();
+        out.hydra_ran = run_hydra_now;
         if (run_hydra_now) {
             OPTC_CK(cudaEventRecord(ev_tap_ready_, st_main_));
             OPTC_CK(cudaStreamWaitEvent(st_aux_, ev_tap_ready_, 0));

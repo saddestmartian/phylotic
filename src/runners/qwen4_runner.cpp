@@ -737,9 +737,9 @@ static inline BayesianSpecConfig make_qwen4_bayesian_cfg(
     BayesianSpecConfig cfg = BayesianSpecConfig::from_env();
     cfg.drafter_widths               = {4, 7, 15};
     cfg.default_static_drafter_width = 7;
-    cfg.base_verify_ms               = 3.20;
+    cfg.base_verify_ms               = 2.62;  // Wave Y4 measured T=1 base verify
     cfg.verify_per_tok_ms            = 0.142; // OA-3: measured Qwen4 MoE verify slope (142 us/tok)
-    cfg.drafter_fixed_ms             = 1.00;
+    cfg.drafter_fixed_ms             = 0.69;  // Wave Y4 measured DMTP fixed draft overhead
     cfg.drafter_per_tok_ms           = 0.03;
     cfg.sam_strong_match_len         = 10;
     cfg.sam_burst_min_match_len      = sam_min_match_explicit

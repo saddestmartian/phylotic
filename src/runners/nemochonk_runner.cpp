@@ -8916,7 +8916,7 @@ public:
                 int hydra_k = 0;
                 sync_hydra_copy_ctx();
                 hydra_.draft_chain_to_host(next_tok, hydra_cands, hydra_k, d_embed_w_, nullptr, hydra_st);
-                if (hydra_st == st_hydra_) hydra_h0_event_pending_ = false;
+                if (hydra_st == st_hydra_ && hydra_k > 0) hydra_h0_event_pending_ = false;
                 const int k_run = std::min(hydra_k, std::min(chunk_token_cap - 1, max_ctx_ - cur_pos_ - 3));
                 if (k_run >= 1) {
                     const bool can_pipeline_loop =
@@ -9022,7 +9022,7 @@ public:
                             int32_t next_cands[hydra_launch::kMaxHydraHeads];
                             int next_k = 0;
                             hydra_.draft_chain_to_host(next_anchor, next_cands, next_k, d_embed_w_, nullptr, hydra_st);
-                            hydra_h0_event_pending_ = false;
+                            if (hydra_st == st_hydra_ && next_k > 0) hydra_h0_event_pending_ = false;
                             const int next_k_run = std::min(next_k, std::min(rem_after - 1, max_ctx_ - cur_pos_ - 3));
                             if (next_k_run >= 1) {
                                 sam_verify_launch_locked(next_anchor, next_cands, next_k_run, sp, /*greedy=*/true, inflight);

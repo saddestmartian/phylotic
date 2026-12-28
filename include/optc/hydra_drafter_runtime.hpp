@@ -848,6 +848,8 @@ public:
         const float req_bias = (tree_cfg.copy_bias >= 0.0f) ? tree_cfg.copy_bias : cfg_.default_copy_bias;
         if (recent_ctx_toks != nullptr && n_recent_ctx > 0 && req_bias > 0.0f) {
             set_copy_context(recent_ctx_toks, n_recent_ctx, st);
+        } else if (recent_ctx_toks == nullptr || n_recent_ctx <= 0) {
+            clear_copy_context();
         }
         const float eff_cb = (req_bias > 0.0f && copy_mask_active_) ? req_bias : 0.0f;
         const uint32_t* mask_ptr = (eff_cb > 0.0f) ? d_copy_mask_ : nullptr;

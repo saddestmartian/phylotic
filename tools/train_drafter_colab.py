@@ -2103,13 +2103,13 @@ def simulate_empirical_wide_verify_trees(gt_ranks_per_step: np.ndarray) -> dict[
 
     Evaluates exact ground-truth next-token draft ranks `gt_ranks_per_step[N, K]` (0 = Top-1 hit,
     1 = Top-2 hit, 2..3 = Top-4 hit, >=4 or <0 = miss) across strictly nested, exact node-budgeted
-    tree topologies matching live silicon verify widths `B in {8, 12, 16, 24, 32}`:
-      - `B=8`  (<= 8 nodes):  d0 Top-2 (2) + d1..d5 greedy spine on r0==0 (5)
-      - `B=12` (<= 12 nodes): d0 Top-4 (4) + d1 Top-2 on r0<2 (4) + d2..d5 greedy spine (4)
-      - `B=16` (<= 16 nodes, canonical `Top-4 x Top-2` + Spine):
-                              d0 Top-4 (4) + d1 Top-2 on all r0<4 (8) + d2..d5 greedy spine (4)
-      - `B=24` (<= 24 nodes): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<2,r1<2 (8) + d3..d6 spine (4)
-      - `B=32` (<= 32 nodes): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<4,r1<2 (16) + d3..d6 spine (4)
+    tree topologies matching live silicon verify widths `B in {8, 12, 16, 24, 32}` (1 root + `B - 1` draft nodes):
+      - `B=8`  (1 root + 7 draft = 8):   d0 Top-2 (2) + d1..d5 greedy spine on r0==0 (5)
+      - `B=12` (1 root + 11 draft = 12): d0 Top-4 (4) + d1 Top-2 on r0<2 (4) + d2..d4 greedy spine (3)
+      - `B=16` (1 root + 15 draft = 16, canonical `Top-4 x Top-2` + Spine):
+                                         d0 Top-4 (4) + d1 Top-2 on all r0<4 (8) + d2..d4 greedy spine (3)
+      - `B=24` (1 root + 23 draft = 24): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<2,r1<2 (8) + d3..d5 spine (3)
+      - `B=32` (1 root + 31 draft = 32): d0 Top-4 (4) + d1 Top-2 on r0<4 (8) + d2 Top-2 on r0<4,r1<2 (16) + d3..d5 spine (3)
 
     Guarantees strict monotonicity `B=8 <= B=12 <= B=16 <= B=24 <= B=32` and realistic silicon calibration.
     """
@@ -2155,18 +2155,18 @@ def simulate_empirical_wide_verify_trees(gt_ranks_per_step: np.ndarray) -> dict[
             bonus += cur.astype(np.float64)
         return bonus
 
-    # B=8: d0 Top-2 + d1..d5 greedy spine on r0==0 (<= 7 nodes)
+    # B=8: 1 root + 7 draft (d0 Top-2 + d1..d5 greedy spine on r0==0) = 8 nodes
     e8 = 1.0 + r0_t2.astype(np.float64) + _spine_bonus(r0_t1, 1, 6)
 
-    # B=12: d0 Top-4 + d1 Top-2 on r0<2 + d2..d5 greedy spine on r0==0,r1==0 (<= 12 nodes)
+    # B=12: 1 root + 11 draft (d0 Top-4 + d1 Top-2 on r0<2 + d2..d4 greedy spine on r0==0,r1==0) = 12 nodes
     b12_d1 = r0_t2 & r1_t2
-    e12 = 1.0 + r0_t4.astype(np.float64) + b12_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 6)
+    e12 = 1.0 + r0_t4.astype(np.float64) + b12_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 5)
 
-    # B=16 (Canonical Top-4 x Top-2 + Spine): d0 Top-4 + d1 Top-2 on r0<4 + d2..d5 spine (<= 16 nodes)
+    # B=16 (Canonical Top-4 x Top-2 + Spine): 1 root + 15 draft (4 + 8 + 3) = 16 nodes
     b16_d1 = r0_t4 & r1_t2
-    e16 = 1.0 + r0_t4.astype(np.float64) + b16_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 6)
+    e16 = 1.0 + r0_t4.astype(np.float64) + b16_d1.astype(np.float64) + _spine_bonus(r0_t1 & r1_t1, 2, 5)
 
-    # B=24: d0 Top-4 + d1 Top-2 on r0<4 + d2 Top-2 on r0<2,r1<2 + d3..d6 spine (<= 24 nodes)
+    # B=24: 1 root + 23 draft (4 + 8 + 8 + 3) = 24 nodes
     b24_d2 = r0_t2 & r1_t2 & r2_t2
     b24_d2_hit = b24_d2 | (r0_t1 & r1_t1 & r2_t1)
     e24 = (
@@ -2174,17 +2174,17 @@ def simulate_empirical_wide_verify_trees(gt_ranks_per_step: np.ndarray) -> dict[
         + r0_t4.astype(np.float64)
         + b16_d1.astype(np.float64)
         + b24_d2_hit.astype(np.float64)
-        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 7)
+        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 6)
     )
 
-    # B=32: d0 Top-4 + d1 Top-2 on r0<4 + d2 Top-2 on r0<4,r1<2 + d3..d6 spine (<= 32 nodes)
+    # B=32: 1 root + 31 draft (4 + 8 + 16 + 3) = 32 nodes (strictly <= kTreeVerifyMaxNodes=32!)
     b32_d2 = r0_t4 & r1_t2 & r2_t2
     e32 = (
         1.0
         + r0_t4.astype(np.float64)
         + b16_d1.astype(np.float64)
         + b32_d2.astype(np.float64)
-        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 7)
+        + _spine_bonus(r0_t1 & r1_t1 & r2_t1, 3, 6)
     )
 
     emp_by_bucket = {
@@ -2243,10 +2243,19 @@ def _greedy_dp_tree_emit(
             heapq.heappush(heap, (-p, 0, uid))
             uid += 1
 
-    budget_set = set(int(b) for b in eval_budgets)
+    # Root 0 occupies 1 verify slot, so budget `B` allows strictly `B - 1` draft nodes.
+    draft_budget_map: dict[int, list[int]] = {}
+    for b in eval_budgets:
+        bi = int(b)
+        db = max(0, bi - 1)
+        draft_budget_map.setdefault(db, []).append(bi)
     results: dict[int, float] = {}
     emit = 1.0
-    for step_b in range(1, max_budget + 1):
+    if 0 in draft_budget_map:
+        for bi in draft_budget_map[0]:
+            results[bi] = 1.0
+    max_draft_nodes = max(0, int(max_budget) - 1)
+    for step_d in range(1, max_draft_nodes + 1):
         if heap:
             neg_p, depth, _ = heapq.heappop(heap)
             prob = -neg_p
@@ -2257,8 +2266,9 @@ def _greedy_dp_tree_emit(
                     if nxt_p > 1e-12:
                         heapq.heappush(heap, (-nxt_p, depth + 1, uid))
                         uid += 1
-        if step_b in budget_set:
-            results[step_b] = round(emit, 4)
+        if step_d in draft_budget_map:
+            for bi in draft_budget_map[step_d]:
+                results[bi] = round(emit, 4)
 
     return {f"B={b}": results.get(int(b), round(emit, 4)) for b in eval_budgets}
 
@@ -3544,22 +3554,25 @@ if _HAS_TORCH:
             prefix_kvs: list[tuple[torch.Tensor, torch.Tensor]] | None = None
             eff_prefix_mask: torch.Tensor | None = prefix_mask
 
-            # 1) Build rolling-KV prefix (exact `drafter_v3_ar.hpp::enqueue_ingest_body`: tap_fuse -> tap_norm -> block K/V)
+            # 1) Build rolling-KV prefix (exact `drafter_v3_ar.hpp:6796-6812`: `dIngestCtx = tap_fuse(5x_taps)`
+            #    WITHOUT `tap_norm` -> `b.attn_norm -> k_proj/v_proj -> k_norm -> RoPE`; `tap_norm` is applied
+            #    ONLY to `dRingTapCtx` for `k=0` `fusion_h_norm` (`h_prev`)!)
             if prefix_taps is not None and prefix_taps.shape[1] > 0:
                 P = int(prefix_taps.shape[1])
                 pt_flat = prefix_taps.reshape(B, P, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
-                x_prefix = self.tap_norm(self.tap_fuse(pt_flat))  # [B, P, H]
-                prefix_kvs = [blk.compute_prefix_kv(x_prefix) for blk in self.blocks]
+                x_prefix_raw = self.tap_fuse(pt_flat)  # [B, P, H] un-tap_normed (matches C++ dIngestCtx!)
+                prefix_kvs = [blk.compute_prefix_kv(x_prefix_raw) for blk in self.blocks]
                 if anchor_taps is not None:
                     tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
                     h_prev = self.tap_norm(self.tap_fuse(tap_cat))
                 else:
-                    h_prev = x_prefix[:, -1, :]
+                    h_prev = self.tap_norm(x_prefix_raw[:, -1, :])
             elif int(eagle3_ctx_len) > 0:
                 if anchor_taps is not None:
                     tap_cat = anchor_taps.reshape(B, self.n_taps * self.H).to(dtype=self.tap_fuse.weight.dtype)
-                    h_prev = self.tap_norm(self.tap_fuse(tap_cat))
-                    x_prefix = h_prev.unsqueeze(1)  # [B, 1, H] single-anchor rolling prefix fallback
+                    h_raw = self.tap_fuse(tap_cat)
+                    h_prev = self.tap_norm(h_raw)
+                    x_prefix = h_raw.unsqueeze(1)  # [B, 1, H] un-tap_normed single-anchor rolling prefix fallback
                     eff_prefix_mask = None
                     prefix_kvs = [blk.compute_prefix_kv(x_prefix) for blk in self.blocks]
                 else:
@@ -4941,6 +4954,14 @@ def train_drafter(
     if tap_map is not None:
         attach_tap_cache_to_windows(windows, tap_map)
         if eff_eagle3_ctx_len > 0:
+            cached_ctx = int((tap_manifest or {}).get("eagle3_ctx_len", 0))
+            cached_stride = int((tap_manifest or {}).get("window_stride", window_stride))
+            if cached_ctx < eff_eagle3_ctx_len and cached_stride > 1:
+                raise ValueError(
+                    f"Tap cache was extracted with eagle3_ctx_len={cached_ctx}, window_stride={cached_stride}, "
+                    f"which cannot provide contiguous rolling-KV prefix taps for --eagle3-ctx-len={eff_eagle3_ctx_len}. "
+                    "Re-extract the tap cache with --eagle3-ctx-len >= target (or --window-stride 1)."
+                )
             prefix_index = attach_prefix_taps_to_windows(windows, tap_map, eff_eagle3_ctx_len)
         has_target_hidden_taps = True
         frozen_teacher_embeddings = frozen_embed_u16 is not None
@@ -4980,6 +5001,7 @@ def train_drafter(
     loss_history: list[float] = []
     start_step = 0
     best_emit = -1.0
+    best_val_loss = float("inf")
     best_step = 0
     best_eval: dict[str, Any] = {}
     best_exported_weights: dict[str, np.ndarray] | None = None
@@ -5237,8 +5259,10 @@ def train_drafter(
             if eval_every > 0 and ((step + 1) % eval_every == 0 or (step + 1) == steps):
                 last_eval = _eval_torch()
                 emit_cur = float(last_eval["overall"]["expected_emit_per_rd"])
-                if emit_cur >= best_emit:
+                val_loss_cur = float(last_eval["overall"]["loss"])
+                if (emit_cur > best_emit) or (emit_cur == best_emit and val_loss_cur < best_val_loss):
                     best_emit = emit_cur
+                    best_val_loss = val_loss_cur
                     best_step = step + 1
                     best_eval = last_eval
                     best_exported_weights = {k: v.copy() for k, v in model.export_weights_np().items()}
@@ -5361,8 +5385,10 @@ def train_drafter(
             if eval_every > 0 and ((step + 1) % eval_every == 0 or (step + 1) == steps):
                 last_eval = _eval_np()
                 emit_cur = float(last_eval["overall"]["expected_emit_per_rd"])
-                if emit_cur >= best_emit:
+                val_loss_cur = float(last_eval["overall"]["loss"])
+                if (emit_cur > best_emit) or (emit_cur == best_emit and val_loss_cur < best_val_loss):
                     best_emit = emit_cur
+                    best_val_loss = val_loss_cur
                     best_step = step + 1
                     best_eval = last_eval
                     best_exported_weights = {k: v.copy() for k, v in np_model.weights.items()}
@@ -5380,7 +5406,8 @@ def train_drafter(
         elapsed_s = time.time() - t_start
         used_backend = "numpy:cpu:fp32"
 
-    # Export `.jane` (`JANEv001`) binary container
+    # Export `.jane` (`JANEv001`) binary container using metrics from the exported `best_step` checkpoint
+    export_eval = best_eval if best_eval else last_eval
     init_jane_str = str(init_jane_path) if init_jane_path is not None else ""
     if arch == "eagle3_b1":
         jane_meta = export_eagle3_b1_jane(
@@ -5389,7 +5416,7 @@ def train_drafter(
             cfg,
             vocab.draft_vocab_ids,
             quant=quant,
-            eval_summary=last_eval["overall"],
+            eval_summary=export_eval["overall"],
             training_mode=training_mode,
             tokenizer_bound=vocab.tokenizer_bound,
             frozen_teacher_embeddings=frozen_teacher_embeddings,
@@ -5404,7 +5431,7 @@ def train_drafter(
             exported_weights,
             cfg,
             vocab.draft_vocab_ids,
-            eval_summary=last_eval["overall"],
+            eval_summary=export_eval["overall"],
             training_mode=training_mode,
             tokenizer_bound=vocab.tokenizer_bound,
             frozen_teacher_embeddings=frozen_teacher_embeddings,
@@ -5454,7 +5481,8 @@ def train_drafter(
         "jane_bytes": out_jane.stat().st_size,
         "jane_tensors": contract_info["n_tensors"],
         "jane_meta": jane_meta,
-        "validation": last_eval,
+        "validation": export_eval,
+        "last_validation": last_eval,
     }
     report_path = work_dir / f"eval_report_{arch}.json"
     report_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
